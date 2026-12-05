@@ -19,26 +19,79 @@ const CLUSTER_NOT_PLAIN: u8 =
 /// [`super::GlyphSpan`] keep of a place in it. Positions of one text compare
 /// in logical order; what is at one, which comes next and how many are
 /// between two are for the text to say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ClusterPosition(pub(super) usize);
-
-/// `range` as the clusters' numbers.
-#[inline]
-pub(super) fn indices(range: &Range<ClusterPosition>) -> Range<usize> {
-    range.start.0..range.end.0
+///
+/// It is a byte offset in the text the clusters were shaped from (Blink's
+/// `ShapeResult` is read by text offsets too): the place belongs to the
+/// text, whatever the shaping keeps of it. The cluster at one is the first
+/// that starts there or after; a cluster's own is where it starts, and the
+/// one after a cluster or a run is where its bytes end.
+///
+/// With the byte goes where the text that gave the position kept that
+/// cluster, so that giving it back is not a search (Blink's
+/// `ShapeResultView` resolves its offsets to glyphs once, when it is
+/// made). It is only a hint: a text checks it, and searches when it is of
+/// another shaping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClusterPosition {
+    byte: u32,
+    hint: u32,
 }
 
-/// `range` of the clusters' numbers as positions.
-#[inline]
-pub(super) fn positions(range: &Range<usize>) -> Range<ClusterPosition> {
-    ClusterPosition(range.start)..ClusterPosition(range.end)
+impl ClusterPosition {
+    /// Byte `byte` of the text, where the cluster numbered `index` is.
+    #[inline]
+    fn new(byte: usize, index: usize) -> Self {
+        // A text's bytes and clusters are counted in u32s; a position past
+        // them is the text's end, and a hint past them is checked as any.
+        Self {
+            byte: u32::try_from(byte).unwrap_or(u32::MAX),
+            hint: u32::try_from(index).unwrap_or(u32::MAX),
+        }
+    }
+
+    #[inline]
+    fn byte(self) -> usize {
+        self.byte as usize
+    }
+}
+
+/// By the byte alone: the hint is where to look, not where it is.
+impl PartialEq for ClusterPosition {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.byte == other.byte
+    }
+}
+
+impl Eq for ClusterPosition {}
+
+impl PartialOrd for ClusterPosition {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ClusterPosition {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.byte.cmp(&other.byte)
+    }
+}
+
+impl std::hash::Hash for ClusterPosition {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.byte.hash(state);
+    }
 }
 
 impl ShapedRun {
     /// Its clusters, in logical order.
     #[inline]
     pub fn clusters(&self) -> Range<ClusterPosition> {
-        positions(&self.cluster_range)
+        ClusterPosition::new(self.text_range.start, self.cluster_range.start)
+            ..ClusterPosition::new(self.text_range.end, self.cluster_range.end)
     }
 }
 
@@ -46,23 +99,118 @@ impl ShapedText {
     /// Every cluster, in logical order.
     #[inline]
     pub fn all_clusters(&self) -> Range<ClusterPosition> {
-        ClusterPosition(0)..ClusterPosition(self.clusters.len())
+        let end = self.clusters.last().map_or(0, |last| last.byte_range().end);
+        ClusterPosition::new(0, 0)..ClusterPosition::new(end, self.clusters.len())
+    }
+
+    /// The number of the cluster at `at`: the first that starts there or
+    /// after, and the count of them past the last.
+    #[inline]
+    pub(super) fn index_of(&self, at: ClusterPosition) -> usize {
+        self.index_and_searched_of(at).0
+    }
+
+    /// [`Self::index_of`], and how many clusters were searched for it:
+    /// `None` when it is where the position says.
+    #[inline]
+    pub(super) fn index_and_searched_of(&self, at: ClusterPosition) -> (usize, Option<usize>) {
+        // Where the text that gave the position kept it, which this one
+        // does too unless it is another shaping: a cluster that starts
+        // there, or the first to start after it.
+        let clusters = self.clusters.as_slice();
+        let (byte, hint) = (at.byte(), at.hint as usize);
+        let starts_before = |index: usize| {
+            clusters
+                .get(index)
+                .is_some_and(|cluster| cluster.byte_range().start < byte)
+        };
+        let found = match clusters.get(hint).map(|cluster| cluster.byte_range().start) {
+            Some(start) if start == byte => true,
+            Some(start) if start < byte => false,
+            // The first to start after it, or past the last.
+            _ => hint.checked_sub(1).is_none_or(starts_before),
+        };
+        let (index, searched) = if found {
+            (hint, None)
+        } else {
+            let (index, searched) = self.index_and_searched(byte);
+            (index, Some(searched))
+        };
+        debug_assert_eq!(
+            index,
+            clusters.partition_point(|cluster| cluster.byte_range().start < byte),
+            "the cluster at byte {byte} of the text"
+        );
+        (index, searched)
+    }
+
+    /// The number of the cluster at byte `byte`, and how many clusters were
+    /// searched for it: for a position this text didn't give.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        reason = "byte offsets and counts of clusters are u32s widened, so their product is in \
+                  a u64; the guess is below the count, its distances are within the slice"
+    )]
+    pub(super) fn index_and_searched(&self, byte: usize) -> (usize, usize) {
+        let clusters = self.clusters.as_slice();
+        let start_of = |index: usize| clusters[index].byte_range().start;
+        // Past the last one: where a run or the text ends.
+        let Some(last) = clusters.last().map(ShapedCluster::byte_range) else {
+            return (0, 0);
+        };
+        if last.start < byte {
+            return (clusters.len(), 0);
+        }
+        // As far into the clusters as into the bytes, which is where it is
+        // when the clusters before it are as long as those after: text of
+        // one script. A cluster starts at least a byte after the one
+        // before, so it is no further from there than the guess's start is
+        // from the byte.
+        let guess = (byte as u64 * clusters.len() as u64 / last.end as u64) as usize;
+        let found = start_of(guess);
+        let within = if found < byte {
+            guess + 1..(guess + (byte - found)).min(clusters.len() - 1)
+        } else {
+            guess.saturating_sub(found - byte)..guess
+        };
+        let searched = within.len();
+        let index = within.start
+            + clusters[within].partition_point(|cluster| cluster.byte_range().start < byte);
+        (index, searched)
+    }
+
+    /// `range` as the clusters' numbers.
+    #[inline]
+    pub(super) fn indices(&self, range: &Range<ClusterPosition>) -> Range<usize> {
+        self.index_of(range.start)..self.index_of(range.end)
+    }
+
+    /// Where the cluster numbered `index` is, or where the last one ends
+    /// for the count of them.
+    #[inline]
+    pub(super) fn position_of(&self, index: usize) -> ClusterPosition {
+        match self.clusters.get(index) {
+            Some(cluster) => ClusterPosition::new(cluster.byte_range().start, index),
+            None => self.all_clusters().end,
+        }
     }
 
     /// The cluster at `at`, which is one of this text's.
     #[inline]
     pub fn cluster(&self, at: ClusterPosition) -> Cluster<'_> {
+        let index = self.index_of(at);
         Cluster {
             shaped: self,
-            at: at.0,
-            record: &self.clusters[at.0],
+            at: index,
+            record: &self.clusters[index],
         }
     }
 
     /// The clusters of `range`, in logical order.
     #[inline]
     pub fn clusters(&self, range: Range<ClusterPosition>) -> Clusters<'_> {
-        let range = indices(&range);
+        let range = self.indices(&range);
         Clusters {
             shaped: self,
             first: range.start,
@@ -73,7 +221,7 @@ impl ShapedText {
     /// How many clusters `range` has.
     #[inline]
     pub fn cluster_count(&self, range: &Range<ClusterPosition>) -> usize {
-        range.end.0.saturating_sub(range.start.0)
+        self.indices(range).len()
     }
 
     /// What `run`'s first character is, or `None` for a run of none.
@@ -154,20 +302,22 @@ impl ShapedText {
         byte_end: usize,
         mut visit: impl FnMut(PlainCluster) -> bool,
     ) -> (ClusterPosition, PlainEnd) {
-        let range = indices(&range);
+        let end = range.end;
+        let range = self.indices(&range);
         let bytes = text.as_bytes();
         let chars = self.analysis.chars.as_slice();
         let byte_end = u32::try_from(byte_end).unwrap_or(u32::MAX);
-        for (at, record) in (range.start..).zip(&self.clusters[range.clone()]) {
+        for (index, record) in (range.start..).zip(&self.clusters[range.clone()]) {
+            let at = ClusterPosition::new(record.byte_range().start, index);
             if record.text_range.start >= byte_end {
-                return (ClusterPosition(at), PlainEnd::End);
+                return (at, PlainEnd::End);
             }
             if record.flags & CLUSTER_NOT_PLAIN != 0 {
-                return (ClusterPosition(at), PlainEnd::NotPlain);
+                return (at, PlainEnd::NotPlain);
             }
             let first = chars[record.char_range.start as usize];
             let plain = PlainCluster {
-                position: ClusterPosition(at),
+                position: at,
                 advance: record.advance,
                 is_grapheme_start: first.is_grapheme_start(),
                 breaks_before: first.is_grapheme_start() && first.is_line_break_opportunity(),
@@ -175,10 +325,10 @@ impl ShapedText {
                 is_default_ignorable: record.flags & CLUSTER_DEFAULT_IGNORABLE != 0,
             };
             if !visit(plain) {
-                return (ClusterPosition(at), PlainEnd::Stopped);
+                return (at, PlainEnd::Stopped);
             }
         }
-        (ClusterPosition(range.end), PlainEnd::End)
+        (end, PlainEnd::End)
     }
 }
 
@@ -211,13 +361,27 @@ impl ShapedText {
     /// The position of the cluster numbered `index` in logical order.
     #[doc(hidden)]
     pub fn position_for_testing(&self, index: usize) -> ClusterPosition {
-        ClusterPosition(index)
+        self.position_of(index)
     }
 
     /// The number, in logical order, of the cluster at `at`.
     #[doc(hidden)]
     pub fn index_for_testing(&self, at: ClusterPosition) -> usize {
-        at.0
+        self.index_of(at)
+    }
+
+    /// The number of the cluster at `at`, and how many clusters were
+    /// searched for it: `None` when it is where the position says.
+    #[doc(hidden)]
+    pub fn index_and_searched_for_testing(&self, at: ClusterPosition) -> (usize, Option<usize>) {
+        self.index_and_searched_of(at)
+    }
+
+    /// Byte `offset` of the text as a position that says nothing of where
+    /// its cluster is kept.
+    #[doc(hidden)]
+    pub fn unhinted_position_for_testing(&self, offset: usize) -> ClusterPosition {
+        ClusterPosition::new(offset, usize::MAX)
     }
 }
 
@@ -245,14 +409,14 @@ pub struct Cluster<'a> {
 impl<'a> Cluster<'a> {
     #[inline]
     pub fn position(&self) -> ClusterPosition {
-        ClusterPosition(self.at)
+        ClusterPosition::new(self.record.byte_range().start, self.at)
     }
 
     /// Where the cluster after this one is, or the end of the text's.
     #[inline]
     pub fn next_position(&self) -> ClusterPosition {
         // A cluster's number is below the count of them, a `Vec`'s length.
-        ClusterPosition(self.at.saturating_add(1))
+        ClusterPosition::new(self.record.byte_range().end, self.at.wrapping_add(1))
     }
 
     /// Its bytes in the text.

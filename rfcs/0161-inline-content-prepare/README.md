@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 5 段的 5a）
+- 狀態：🚧 已排程：2026-12-05（第 5 段的 5b）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -208,7 +208,11 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 - **tab、換行、inline object 留在 shaped text 裡**（Blink 把它們切成各自的 inline item，不進 `ShapeResult`）：`layout` 的 item 和 fragment 的切法不變。
 - **glyph id 超過 16 bit 的**（OpenType 現在的表放不下，只有 HarfBuzz 實驗性的延伸有）當成沒有這個 glyph，和 Blink 一樣。
 
-查的成本：`layout` 幾乎都是從一個位置往後逐個走（iterator），和現在一樣是走一個陣列，只是一筆 8 byte 而不是三張表。從位置找到那一筆（一段的開頭）：run 是 `GlyphSpan` 記著的，run 裡面先猜「位移就是第幾筆」（每個字元一個 byte、一個 glyph 時一次就中），不中再二分搜尋。cluster 中間的 grapheme 邊界（ligature 裡的游標）從那個 bit 讀。
+查的成本：`layout` 幾乎都是從一個位置往後逐個走（iterator），和現在一樣是走一個陣列，只是一筆 8 byte 而不是三張表。從位置找到那一筆（一段的開頭）：位置除了 byte 位移，還帶著給出它的那份文字把那個 cluster 放在第幾筆的提示，交回去時先驗證提示（讀一筆，位移對就是它；不對時再看前一筆，確認它是「從那裡或之後開始的第一個」），不對才搜尋。位置的相等、大小和 hash 只看 byte。Blink 的 `ShapeResultView` 是同一個想法：建的時候把文字位移解成 glyph 的範圍存著。cluster 中間的 grapheme 邊界（ligature 裡的游標）從那個 bit 讀。
+
+提示是 5a 量出來才加的（`progress.md`）：第一版只猜「第幾個 byte 就是第幾筆」，前面有一個 ligature 或非 ASCII 的字元就全部落空，Editor-TipTap 慢 3.6%；搜尋的那條路改成按比例估（byte 位置佔全文多少就估在第幾筆，在估計和實際差的 byte 數裡找）之後剩 0.7%，取樣上查找還佔 1.4%；加了提示才從取樣上消失。搜尋的那條路留給提示不對的時候（另一次 shaping 的結果、測試裡沒有提示的位置）。
+
+位置不要求 cluster 把文字切滿：找不到任何字型的字元（字型還在下載）沒有 cluster，也不在任何 run 裡。位置可以落在這種洞裡，指的是洞後面的第一個 cluster；run 的結尾是它的 byte 範圍的結尾，不一定等於下一個 run 的開頭。依賴的前提只有：cluster 照 byte 的順序、互不重疊，每個 run 的 cluster 在 run 自己的 byte 範圍裡，run 也照順序；debug build 每段文字 shaping 完檢查。5c 的 cluster 範圍「到下一個位移為止」因此要以 run 的結尾為界。
 
 換的過程：每一步把一張表對所有文字換掉，debug build 同時建舊的表、每次讀都比對；整段換完、檢查都過了才把舊的表和建它的程式拿掉。既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著，比的是新的形狀。
 

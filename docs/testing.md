@@ -86,6 +86,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_chars`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
 | 文字 fragment 共用的紀錄留給之後的 layout（`layout` 的 `InlineContent::shared_run`） | 用了留著的那一份時，也照現在的 shaped text、字型和樣式重做一份，比對內容相同 |
+| 從文字裡的位置找到 cluster（`text` 的 `ShapedText::index_of`：先驗證位置帶的提示，不對才按比例估、在誤差裡找） | 每次查都和整張表的二分搜尋比對；每段文字 shaping 完檢查位置依賴的前提（cluster 照 byte 的順序、互不重疊，每個 run 的 cluster 在它自己的 byte 範圍裡，run 也照順序） |
 | 行內內容裡一段普通的 cluster 一次處理（`layout` 的 `InlineLayout::try_line`、`compute_content_widths`） | 每一行、每次量內容寬度也逐個 cluster 走一遍，比對排出來的行（斷在哪、寬度、行高、每一段）和兩個寬度完全相同；沒有 atomic inline 的內容只走一遍就得到兩個寬度時，也照 max-content 再走一遍比對 |
 | 斷行機會的快速表（`text` 的 `analysis::line_table`） | 預設斷行規則下每段也跑一次完整的 ICU4X `LineSegmenter` 比對斷行點 |
 | 清單的編號和 CSS counters（`layout`） | 每次建完、更新完也跑一次整份文件的 pass，比對每個 marker 和 `counter()` 的文字 |

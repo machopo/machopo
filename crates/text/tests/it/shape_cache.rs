@@ -199,7 +199,7 @@ fn inline_object_and_tab_advances_copy_on_write_without_mutating_shared_cache() 
 
     // Copy-on-write mutation leaves cached Arc untouched.
     let mut owned = Arc::clone(&shared);
-    Arc::make_mut(&mut owned).set_inline_object_advance(obj_cluster, 42.0);
+    Arc::make_mut(&mut owned).set_cluster_advance(obj_cluster, 42.0);
     assert_eq!(owned.cluster(obj_cluster).advance(), 42.0);
     assert_eq!(shared.cluster(obj_cluster).advance(), 0.0);
 

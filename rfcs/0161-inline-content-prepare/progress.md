@@ -13,8 +13,8 @@
 | 4b. 簡單的行找行尾；內容寬度 | ✅ | 2026-12-06 |
 | 4c. 一行的 run 和 fragment | ✅ | 2026-12-06 |
 | 4d. 真的排版時不必要的內容寬度 | ✅ | 2026-12-06 |
-| 5a. 位置換成文字位移 | 🚧 | |
-| 5b. 分析的結果不建每個字元一筆 | | |
+| 5a. 位置換成文字位移 | ✅ | 2026-12-06 |
+| 5b. 分析的結果不建每個字元一筆 | 🚧 | |
 | 5c. glyph 一筆 8 byte、cluster 不另外存 | | |
 | 5d. text node 的字元表照範圍存 | | |
 | 5e. 收尾：拿掉舊的表；整套量測 | | |
@@ -32,6 +32,7 @@
 | 同一個 shaped run、同一個樣式的文字 fragment 共用一份紀錄，重新斷行時不重做；樣式或 shaped text 換了才重做 | `cargo test -p layout text_fragments`（`LayoutUpdate` 的 `text_runs_made`、`space_advances_read`）；debug build 每次取用留著的那一份都重做一份比對 |
 | 一個 run 在它的 text node 裡的頭尾、cluster 的位置，從上一次查到的地方找起，和整張表的二分搜尋相同 | debug build 每次查都比對；`cargo test -p layout a_text_sources_characters_are_looked_for_from_the_last`（每個起點、每個 byte 的結果，和搜尋了多少字元） |
 | taffy 給了寬度的盒子真的排版時不量內容寬度；沒有 atomic inline 和 float 的內容，高度變了不重量、不重斷行；排出來的結果和可捲動溢出範圍不變 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths`、`what_shrinks_to_fit_breaks_its_lines_at_its_width`、`a_stretched_items_atomic_inlines_are_sized_of_its_height`；`css/css-overflow`、`css/css-flexbox`、`css/css-grid`、`css/css-sizing` 的 WPT |
+| 文字裡的位置是 byte 位移：在某個位置的 cluster 是從那裡或之後開始的第一個；帶的提示不對（另一次 shaping 的）或沒有時結果相同；一份文字自己給的位置不必搜尋 | `cargo test -p text shape_read`（`a_position_is_a_byte_of_the_text`）；debug build 每次查都和整張表的二分搜尋比對、每段文字 shaping 完檢查前提；`cargo test -p layout`、reftest、WPT 走到 |
 | 兩個文字 fragment 照值比較 | `cargo test -p layout text_fragments_are_compared_by_value` |
 
 ## 做過的檢查
@@ -372,4 +373,34 @@ TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
 | `line-layout` | runs/s | 1420 | 923 | 0.65 |
 
 阿拉伯文、日文和 `line-layout` 三頁現在就比 Chrome 快；慢的是印地文（1.55 倍）和 Latin 的長文（2.13 倍）。各一次、沒有重複，只當第 5 段各步比較的起點。
+
+### 第 5 段 5a：位置換成文字位移（2026-12-06，Linux x86_64）
+
+`ClusterPosition` 裡面從 cluster 的編號換成它開頭的 byte 位移，加一個提示（給出位置的那份文字把這個 cluster 放在第幾筆）。只改 `text`；`layout` 沒有動（4a 之後它不對位置做算術）。表還是原本的三張。
+
+**前提和預想的不同**：原本要確認「cluster 把整段文字不留空隙地切完」，不成立。找不到任何字型的字元（`layout` 的 `font_service::files_are_asked_for_sixteen_at_a_time`：字型還沒送到）沒有 cluster，也不在任何 run 裡。位置的定義因此是「從那裡或之後開始的第一個 cluster」，依賴的只有順序和不重疊（debug build 每段文字 shaping 完檢查），5c 要照這個設計 run 的結尾。
+
+**做了三版**（都對 `96a23d71`，`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against 96a23d71`，ms，中位數和四分位）：
+
+| 版本 | Editor-TipTap | | TodoMVC-Preact-Complex-DOM | | 取樣上查找自己的 cycles |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 一、猜「第幾個 byte 就是第幾筆」，不中就對整張表二分搜尋（7 次） | 56.5 → 58.5 | +3.6% | 14.9 → 14.9 | 0.0% | `ShapedText::clusters`、`GlyphSpan::text_range`、`first_cluster` 合計約 60 個樣本（2%），`Painter::contents` 另多 35 |
+| 二、不中時按比例估、在誤差裡找（7 次） | 56.6 → 57.0 | +0.7% | 14.9 → 15.0 | +1.0% | 42.5 個樣本（1.4%） |
+| 三、位置帶提示，先驗證、不對才走二（7 次；第 6 次兩個 suite 都有離群值） | 56.6 → 57.2 | +1.1% | 14.9 → 15.4 | +3.0% | 不在增加最多的函式裡 |
+| 三，重量（9 次） | 56.6（56.2–57.0）→ 56.9（56.2–57.2） | +0.6% | 15.0（14.8–15.2）→ 14.9（14.6–15.2） | −0.7% | |
+
+- 第一版慢的原因：猜法只在「前面每個字元都是一個 byte、一個 cluster」時中，前面有一個 ligature 或非 ASCII 的字元，後面的位置就全部落空。
+- 最後一版在雜訊裡（範圍重疊），但三次量到的 TipTap 都是略慢（+0.6% 到 +1.1%），可能有約 0.3 ms 的真實成本：每次查多讀一筆、多比一次。5c 換存法時查的是 glyph 的紀錄，那時重量。
+- 取樣（第三版對 `96a23d71`，各 2 次）：cycles 2892.5 → 2927.5（+1.2%），指令數 +0.4%。
+
+**發現**：
+
+- `ShapedText::set_inline_object_advance` 沒有人呼叫（`layout` 把 atomic inline 的寬度放在自己的 item 上），只有 `shape_cache.rs` 的一個測試用。第一版裡它把 byte 位移當 cluster 的編號用，測試和 mutation test 都沒抓到（測試的文字是 ASCII，兩者相同）。拿掉了，那個測試改用 `set_cluster_advance`。
+- 第一版的 mutation test 16 條全抓到、相關的檢查全過，慢是量測才看到的：這一類改動（讀的路上多一次查找）要量。
+
+**新的測試**：`text` 的 `shape_read.rs` 的 `a_position_is_a_byte_of_the_text`：兩個 byte 的字元和一個 byte 的混著時，每個 cluster 的位置、下一個位置、run 和整段的範圍；每個 byte（cluster 的開頭、中間、最後一個之後）對到第幾個 cluster；沒有提示時搜尋了幾個 cluster（逐一寫明，ASCII 是 0）；拿另一份文字的位置來問（提示太後面、太前面兩個方向）結果相同，而且是搜尋來的；一份文字自己給的位置（cluster 的、下一個、run 的、頭尾）都不搜尋；位置照 byte 比較和 hash；改一個 cluster 的寬度照位置找。
+
+**mutation test**（`mutants-5a.toml`，23 條）：全部抓到（一部分是 debug build 的比對抓的）。第三版第一次跑 25 條漏 3 條：「提示永遠不用」結果相同、只是慢，補了「自己的位置不搜尋」；「提示指到太前面的 cluster 也接受」補了反方向的過期提示；「提示超過 cluster 的數目也接受」是多餘的條件（前一筆不存在時本來就不接受），從程式裡拿掉。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer -p ui -p dom_api`（1469 個通過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-pseudo css/selectors editing selection svg/text html/canvas`（52249 個檢查），都沒有非預期的。
 

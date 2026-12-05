@@ -15,6 +15,15 @@ fn shape(family: &str, text: &str, options: AnalysisOptions) -> Arc<ShapedText> 
     ShapeContext::new().shape(&mut fonts, &ShapeInput::single(text, &style, options))
 }
 
+/// The number of the cluster at `byte` of `shaped`'s text, asked by a
+/// position that doesn't say where it is kept, and how many clusters were
+/// searched for it.
+fn searched(shaped: &ShapedText, byte: usize) -> (usize, usize) {
+    let (index, searched) =
+        shaped.index_and_searched_for_testing(shaped.unhinted_position_for_testing(byte));
+    (index, searched.expect("searched for"))
+}
+
 fn all(shaped: &ShapedText) -> Vec<Cluster<'_>> {
     shaped.clusters(shaped.all_clusters()).collect()
 }
@@ -117,6 +126,160 @@ fn clusters_are_read_in_order_one_or_a_range_at_a_time() {
         e == upper,
         e.glyphs().next().unwrap().id == upper.glyphs().next().unwrap().id
     );
+}
+
+/// A position is a byte of the text: a cluster's is where its bytes start,
+/// the one after it where they end, and a run's are its bytes. The cluster
+/// at a byte is the one that starts there, or the next one for a byte
+/// inside a cluster; it is found without searching where each character
+/// before it is a byte, and past the last cluster, and by searching no more
+/// clusters than there are bytes before it.
+#[test]
+fn a_position_is_a_byte_of_the_text() {
+    // U+00E9 is two bytes, and a cluster of Ahem's as any other.
+    let mut shaped = shape("Ahem", "a\u{e9} b\u{e9}", AnalysisOptions::default());
+    let at = |shaped: &ShapedText, index| shaped.position_for_testing(index);
+    let clusters = all(&shaped);
+    assert_eq!(clusters.len(), 5);
+    for (index, cluster) in clusters.iter().enumerate() {
+        let bytes = cluster.byte_range();
+        assert_eq!(cluster.position(), at(&shaped, index));
+        assert_eq!(cluster.next_position(), at(&shaped, index + 1));
+        assert_eq!(shaped.index_for_testing(cluster.position()), index);
+        assert_eq!(shaped.cluster(cluster.position()), *cluster);
+        // Where it starts and where it ends are both its bytes'.
+        assert_eq!(searched(&shaped, bytes.start).0, index);
+        assert_eq!(searched(&shaped, bytes.end).0, index + 1);
+    }
+    assert_eq!(
+        clusters.iter().map(|c| c.byte_range()).collect::<Vec<_>>(),
+        [0..1, 1..3, 3..4, 4..5, 5..7]
+    );
+    // The number of the cluster at each byte: inside a cluster, the one
+    // after it; past the last, the count of them.
+    let found: Vec<usize> = (0..9).map(|byte| searched(&shaped, byte).0).collect();
+    assert_eq!(found, [0, 1, 2, 2, 3, 4, 5, 5, 5]);
+
+    assert_eq!(shaped.all_clusters(), at(&shaped, 0)..at(&shaped, 5));
+    assert_eq!(shaped.cluster_count(&shaped.all_clusters()), 5);
+    assert_eq!(shaped.cluster_count(&(at(&shaped, 1)..at(&shaped, 4))), 3);
+    let run = &shaped.runs[0];
+    assert_eq!(run.clusters(), shaped.all_clusters());
+    assert_eq!(run.text_range, 0..7);
+
+    // Clusters of two bytes and then of one: the cluster at a byte is
+    // guessed as far into the clusters as the byte is into the text, and
+    // searched for among as many clusters as the guess is bytes off.
+    let mixed = shape(
+        "Ahem",
+        "\u{e9}\u{e9}\u{e9}\u{e9}abcdef",
+        AnalysisOptions::default(),
+    );
+    let found: Vec<(usize, usize)> = (0..16).map(|byte| searched(&mixed, byte)).collect();
+    assert_eq!(
+        found,
+        [
+            (0, 0),
+            (1, 0),
+            (1, 0),
+            (2, 1),
+            (2, 0),
+            (3, 1),
+            (3, 2),
+            (4, 2),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (10, 0),
+        ]
+    );
+
+    // In text of a byte a character, no cluster is searched for.
+    let ascii = shape("Ahem", "ab c d", AnalysisOptions::default());
+    for byte in 0..8 {
+        assert_eq!(searched(&ascii, byte), (byte.min(6), 0));
+    }
+
+    // A position says where its text kept the cluster, which is checked:
+    // one of another text, or of none, is the byte it is all the same.
+    let other = shape("Ahem", "abcdefghijklmnop", AnalysisOptions::default());
+    for byte in 0..16 {
+        let expected = searched(&mixed, byte).0;
+        // Of the text of a byte a cluster: the cluster numbered as the
+        // byte, which this text keeps later or not at all.
+        let stale = other.position_for_testing(byte);
+        let (index, how) = mixed.index_and_searched_for_testing(stale);
+        assert_eq!(index, expected, "byte {byte}");
+        // It is searched for unless that happens to be where it is.
+        assert_eq!(how.is_none(), byte == expected, "byte {byte}");
+        // The same place by their bytes, wherever they are from.
+        assert_eq!(stale, mixed.unhinted_position_for_testing(byte));
+        if byte < 14 {
+            assert_eq!(
+                mixed.cluster(stale),
+                mixed.cluster(mixed.position_for_testing(expected))
+            );
+        }
+    }
+    // And the other way: of the text whose clusters are longer, the hint
+    // is of a cluster too early.
+    for index in 0..=10 {
+        let stale = mixed.position_for_testing(index);
+        let byte = [0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14][index];
+        let (found, how) = other.index_and_searched_for_testing(stale);
+        assert_eq!(found, byte, "cluster {index}");
+        assert_eq!(how.is_none(), index == byte, "cluster {index}");
+    }
+    // A text's own positions are where they say: its clusters', the one
+    // after each, its runs' and its ends.
+    for shaped in [&mixed, &other] {
+        let clusters = all(shaped);
+        for (index, cluster) in clusters.iter().enumerate() {
+            assert_eq!(
+                shaped.index_and_searched_for_testing(cluster.position()),
+                (index, None)
+            );
+            assert_eq!(
+                shaped.index_and_searched_for_testing(cluster.next_position()),
+                (index + 1, None)
+            );
+            assert_eq!(
+                shaped.index_and_searched_for_testing(shaped.position_for_testing(index)),
+                (index, None)
+            );
+        }
+        let count = clusters.len();
+        for at in [
+            shaped.all_clusters().end,
+            shaped.runs[0].clusters().end,
+            shaped.position_for_testing(count),
+        ] {
+            assert_eq!(shaped.index_and_searched_for_testing(at), (count, None));
+        }
+        for at in [shaped.all_clusters().start, shaped.runs[0].clusters().start] {
+            assert_eq!(shaped.index_and_searched_for_testing(at), (0, None));
+        }
+    }
+    assert!(other.position_for_testing(3) < mixed.unhinted_position_for_testing(4));
+    assert!(other.position_for_testing(5) > mixed.unhinted_position_for_testing(4));
+    let hash = |at: text::ClusterPosition| {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(at)
+    };
+    assert_eq!(
+        hash(other.position_for_testing(4)),
+        hash(mixed.unhinted_position_for_testing(4))
+    );
+
+    // A cluster's advance is set by where it is.
+    let space = at(&shaped, 2);
+    Arc::make_mut(&mut shaped).set_cluster_advance(space, 25.0);
+    let advances: Vec<f32> = all(&shaped).iter().map(Cluster::advance).collect();
+    assert_eq!(advances, [10.0, 10.0, 25.0, 10.0, 10.0]);
 }
 
 #[test]

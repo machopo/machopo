@@ -359,10 +359,51 @@ impl ShapedText {
         self.normalized_coords.truncate(mark.normalized_coords);
     }
 
+    /// Checks what a position in the text stands on: the clusters are
+    /// pieces of its bytes in order, none over another, and each run's are
+    /// in the run's own bytes, the runs in order too. Bytes no font was
+    /// found for are in no cluster.
+    #[cfg(debug_assertions)]
+    fn debug_check_positions(&self, text_len: usize) {
+        let mut at = 0;
+        for (index, cluster) in self.clusters.iter().enumerate() {
+            let range = cluster.byte_range();
+            assert!(
+                range.start >= at && range.end > range.start,
+                "cluster {index} is bytes {range:?}, after one ending at {at}"
+            );
+            at = range.end;
+        }
+        assert!(at <= text_len, "the clusters end in the text");
+        let mut at = 0;
+        let mut clusters = 0;
+        for (index, run) in self.runs.iter().enumerate() {
+            assert!(
+                run.text_range.start >= at && run.cluster_range.start == clusters,
+                "run {index} is bytes {:?} and clusters {:?}, after one ending at {at} and \
+                 {clusters}",
+                run.text_range,
+                run.cluster_range
+            );
+            for cluster in &self.clusters[run.cluster_range.clone()] {
+                let range = cluster.byte_range();
+                assert!(
+                    range.start >= run.text_range.start && range.end <= run.text_range.end,
+                    "run {index} of bytes {:?} has a cluster of bytes {range:?}",
+                    run.text_range
+                );
+            }
+            at = run.text_range.end;
+            clusters = run.cluster_range.end;
+        }
+        assert_eq!(clusters, self.clusters.len(), "every cluster is in a run");
+    }
+
     /// Overrides a cluster's advance (used for tab-stop expansion in CSS line
     /// breaking), adjusting the cluster's first glyph advance to match.
     pub fn set_cluster_advance(&mut self, at: ClusterPosition, advance: f32) {
-        let Some(cluster) = self.clusters.get_mut(at.0) else {
+        let index = self.index_of(at);
+        let Some(cluster) = self.clusters.get_mut(index) else {
             return;
         };
         let diff = advance - cluster.advance;
@@ -372,13 +413,6 @@ impl ShapedText {
             && let Some(first) = self.glyphs.get_mut(glyphs.start)
         {
             first.advance += diff;
-        }
-    }
-
-    /// Overrides an inline object cluster's advance to its laid-out width.
-    pub fn set_inline_object_advance(&mut self, at: ClusterPosition, width: f32) {
-        if let Some(cluster) = self.clusters.get_mut(at.0) {
-            cluster.advance = width;
         }
     }
 
@@ -605,7 +639,7 @@ impl GlyphSpan {
     /// Total visual advance of this span including spacing.
     pub fn advance(&self, shaped: &ShapedText) -> f32 {
         let mut sum = 0.0_f32;
-        for cluster in &shaped.clusters[read::indices(&self.cluster_range)] {
+        for cluster in &shaped.clusters[shaped.indices(&self.cluster_range)] {
             sum += self.spacing.advance_of(cluster);
         }
         sum
@@ -613,7 +647,7 @@ impl GlyphSpan {
 
     /// Byte range in the source text covered by this span, or `None` if empty.
     pub fn text_range(&self, shaped: &ShapedText) -> Option<Range<usize>> {
-        let clusters = &shaped.clusters[read::indices(&self.cluster_range)];
+        let clusters = &shaped.clusters[shaped.indices(&self.cluster_range)];
         let first = clusters.first()?;
         let last = clusters.last()?;
         Some(first.byte_range().start..last.byte_range().end)
@@ -628,7 +662,7 @@ impl GlyphSpan {
 
     /// Visits every cluster in visual left-to-right order without allocating.
     pub fn for_each_cluster(&self, shaped: &ShapedText, mut f: impl FnMut(SpanCluster)) {
-        let clusters = &shaped.clusters[read::indices(&self.cluster_range)];
+        let clusters = &shaped.clusters[shaped.indices(&self.cluster_range)];
         if self.is_rtl {
             for c in clusters.iter().rev() {
                 f(SpanCluster {
@@ -651,7 +685,7 @@ impl GlyphSpan {
     /// Returns the first cluster in visual left-to-right order without
     /// walking the rest of the span.
     pub fn first_cluster(&self, shaped: &ShapedText) -> Option<SpanCluster> {
-        let clusters = &shaped.clusters[read::indices(&self.cluster_range)];
+        let clusters = &shaped.clusters[shaped.indices(&self.cluster_range)];
         let c = if self.is_rtl {
             clusters.last()?
         } else {
@@ -674,7 +708,7 @@ impl GlyphSpan {
     /// Visits every glyph in visual left-to-right order with spacing applied,
     /// without allocating.
     pub fn for_each_glyph(&self, shaped: &ShapedText, mut f: impl FnMut(ShapedGlyph)) {
-        let clusters = &shaped.clusters[read::indices(&self.cluster_range)];
+        let clusters = &shaped.clusters[shaped.indices(&self.cluster_range)];
         if self.is_rtl {
             // Reversing both clusters and per-cluster glyphs restores exact
             // HarfBuzz visual order.
@@ -996,6 +1030,8 @@ impl ShapeContext {
             self.fallback_font_queries = self.fallback_font_queries.saturating_add(queries);
         }
 
+        #[cfg(debug_assertions)]
+        shaped.debug_check_positions(input.text.len());
         shaped
     }
 
