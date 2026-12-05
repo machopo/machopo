@@ -206,7 +206,7 @@ pub enum TransitionBehavior {
 /// are as many transitions as `transition-property` has names, the other
 /// lists repeated or cut to match (css-transitions 1, Blink's
 /// `CSSTransitionData`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Transitions {
     pub property: Arc<[TransitionProperty]>,
     /// In seconds, not negative.
@@ -215,6 +215,23 @@ pub struct Transitions {
     /// In seconds.
     pub delay: Arc<[f32]>,
     pub behavior: Arc<[TransitionBehavior]>,
+}
+
+impl PartialEq for Transitions {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            property,
+            duration,
+            timing_function,
+            delay,
+            behavior,
+        } = self;
+        crate::arc_eq(property, &other.property)
+            && crate::arc_eq(duration, &other.duration)
+            && crate::arc_eq(timing_function, &other.timing_function)
+            && crate::arc_eq(delay, &other.delay)
+            && crate::arc_eq(behavior, &other.behavior)
+    }
 }
 
 impl Transitions {

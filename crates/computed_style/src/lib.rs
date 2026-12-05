@@ -51,6 +51,16 @@ use gfx::{Color, FillRule, RectF, SizeF, Transform};
 
 pub use crate::path_data::{absolute_path, append_path_data, segment_is_abs};
 
+/// Compares two `Arc` values with a pointer-equality fast path.
+///
+/// Standard `Arc::eq` only specializes `Arc::ptr_eq` for `T: Eq`, so groups
+/// containing `f32` would otherwise compare every field even when both styles
+/// share the same `Arc` (all floats stored in `ComputedStyle` censor `NaN`).
+#[inline(always)]
+pub(crate) fn arc_eq<T: ?Sized + PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || *a == *b
+}
+
 /// The longest length a computed value holds, either way, in px: Blink's
 /// `kMaxValueForCssLength` (`INT_MAX / 64 - 2`, what its `LayoutUnit`
 /// holds) as an f32 has it. Layout, paint and text never get an infinite
@@ -2500,10 +2510,11 @@ pub enum PathSegment {
     ClosePath,
 }
 
-/// The SVG properties (Blink's `SVGComputedStyle`): painting, which is
-/// inherited, and the geometry of shapes, which isn't.
+/// The inherited SVG painting properties (Blink's `SVGComputedStyle`
+/// inherited group; Stylo's `InheritedSVG`): shared with the parent until one
+/// is set (`ComputedStyle::svg_mut`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct SvgStyle {
+pub struct SvgInherited {
     pub fill: SvgPaint,
     /// 0 to 1.
     pub fill_opacity: f32,
@@ -2525,6 +2536,33 @@ pub struct SvgStyle {
     pub stroke_dashoffset: LengthPercentage,
     /// SVG's text (inherited).
     pub text_anchor: TextAnchor,
+}
+
+impl SvgInherited {
+    pub fn initial() -> Self {
+        Self {
+            fill: SvgPaint::Color(StyleColor::Rgba(Color::BLACK)),
+            fill_opacity: 1.0,
+            fill_rule: FillRule::NonZero,
+            clip_rule: FillRule::NonZero,
+            stroke: SvgPaint::None,
+            stroke_opacity: 1.0,
+            stroke_width: LengthPercentage::Px(1.0),
+            stroke_linecap: StrokeLinecap::Butt,
+            stroke_linejoin: StrokeLinejoin::Miter,
+            stroke_miterlimit: 4.0,
+            stroke_dasharray: Arc::new([]),
+            stroke_dashoffset: LengthPercentage::ZERO,
+            text_anchor: TextAnchor::Start,
+        }
+    }
+}
+
+/// The non-inherited SVG properties (gradient stops and shape geometry;
+/// Blink's `SVGComputedStyle` non-inherited group; Stylo's `SVG`): shared with
+/// `INITIAL` until one is set (`ComputedStyle::svg_non_inherited_mut`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgNonInherited {
     /// A gradient's `<stop>`'s color and opacity (not inherited).
     pub stop_color: StyleColor,
     /// 0 to 1.
@@ -2543,22 +2581,9 @@ pub struct SvgStyle {
     pub d: Option<Arc<[PathSegment]>>,
 }
 
-impl SvgStyle {
+impl SvgNonInherited {
     pub fn initial() -> Self {
         Self {
-            fill: SvgPaint::Color(StyleColor::Rgba(Color::BLACK)),
-            fill_opacity: 1.0,
-            fill_rule: FillRule::NonZero,
-            clip_rule: FillRule::NonZero,
-            stroke: SvgPaint::None,
-            stroke_opacity: 1.0,
-            stroke_width: LengthPercentage::Px(1.0),
-            stroke_linecap: StrokeLinecap::Butt,
-            stroke_linejoin: StrokeLinejoin::Miter,
-            stroke_miterlimit: 4.0,
-            stroke_dasharray: Arc::new([]),
-            stroke_dashoffset: LengthPercentage::ZERO,
-            text_anchor: TextAnchor::Start,
             stop_color: StyleColor::Rgba(Color::BLACK),
             stop_opacity: 1.0,
             cx: LengthPercentage::ZERO,
@@ -2571,57 +2596,11 @@ impl SvgStyle {
             d: None,
         }
     }
-
-    /// The inherited properties of `parent`, the geometry initial.
-    #[allow(clippy::clone_on_copy)]
-    pub fn inherit(parent: &Self) -> Self {
-        macro_rules! from_parent {
-            ($($field:ident),*) => {
-                Self {
-                    $($field: parent.$field.clone(),)*
-                    ..Self::initial()
-                }
-            };
-        }
-        svg_inherited!(from_parent)
-    }
-
-    /// Whether the inherited properties are the same in both.
-    pub fn same_inherited(&self, other: &Self) -> bool {
-        macro_rules! same {
-            ($($field:ident),*) => { true $(&& self.$field == other.$field)* };
-        }
-        svg_inherited!(same)
-    }
 }
 
-/// The inherited properties of `SvgStyle`: one list, so that `inherit` and
+/// The inherited properties of `ComputedStyle` (`font`, `rare_inherited`,
+/// and `svg` are shared whole): one list, so that `inherit` and
 /// `same_inherited` can't disagree.
-macro_rules! svg_inherited {
-    ($then:ident) => {
-        $then!(
-            fill,
-            fill_opacity,
-            fill_rule,
-            clip_rule,
-            stroke,
-            stroke_opacity,
-            stroke_width,
-            stroke_linecap,
-            stroke_linejoin,
-            stroke_miterlimit,
-            stroke_dasharray,
-            stroke_dashoffset,
-            text_anchor
-        )
-    };
-}
-use svg_inherited;
-
-/// The inherited properties of `ComputedStyle` (`font` and
-/// `rare_inherited`, which are shared whole, and `svg`'s apart:
-/// `svg_inherited`): one list, so that `inherit` and `same_inherited` can't
-/// disagree.
 macro_rules! inherited {
     ($then:ident) => {
         $then!(
@@ -2915,7 +2894,7 @@ pub struct Backgrounds {
 }
 
 /// The computed style of one element.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
     /// `display` before blockification (Blink's `OriginalDisplay`): an
@@ -3026,7 +3005,11 @@ pub struct ComputedStyle {
     /// The inherited properties most elements leave as their parent's:
     /// shared with it until one is set (Blink's `StyleRareInheritedData`).
     pub rare_inherited: Arc<RareInherited>,
-    pub svg: Arc<SvgStyle>,
+    /// Inherited SVG painting properties, shared with the parent until set.
+    pub svg: Arc<SvgInherited>,
+    /// Non-inherited SVG stop and shape geometry properties, shared with
+    /// `INITIAL` until set.
+    pub svg_non_inherited: Arc<SvgNonInherited>,
     /// Custom properties, with `var()` substituted; they all inherit.
     pub variables: StyleVariables,
     /// A value of it came from a viewport unit (`vw`): it is styled again
@@ -3051,6 +3034,161 @@ pub struct ComputedStyle {
     /// The background layers' lists (`background-color` apart): shared
     /// until one is set (Blink's `StyleBackgroundData`).
     pub backgrounds: Arc<Backgrounds>,
+}
+
+impl PartialEq for ComputedStyle {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            display,
+            original_display,
+            box_sizing,
+            width,
+            height,
+            min_width,
+            min_height,
+            max_width,
+            max_height,
+            margin,
+            position,
+            float,
+            clear,
+            inset,
+            padding,
+            border_width,
+            border_style,
+            border_color,
+            box_shadow,
+            background_color,
+            text_decoration_line,
+            opacity,
+            overflow_x,
+            overflow_y,
+            transform,
+            flex_direction,
+            flex_wrap,
+            flex_grow,
+            flex_shrink,
+            flex_basis,
+            order,
+            justify_content,
+            align_content,
+            align_items,
+            align_self,
+            row_gap,
+            column_gap,
+            justify_items,
+            justify_self,
+            z_index,
+            effective_z_index,
+            vertical_align,
+            table_layout,
+            transitions,
+            color,
+            font,
+            line_height,
+            text_align,
+            white_space_collapse,
+            text_wrap_mode,
+            text_transform,
+            list_style_position,
+            text_overflow,
+            appearance,
+            effective_appearance,
+            visibility,
+            pointer_events,
+            inside_blocking_wheel_event_handler,
+            border_collapse,
+            caption_side,
+            unicode_bidi,
+            empty_cells,
+            rare_inherited,
+            svg,
+            svg_non_inherited,
+            variables,
+            has_viewport_units,
+            explicit_inheritance,
+            outline_width,
+            outline_style,
+            outline_color,
+            outline_offset,
+            rare,
+            backgrounds,
+        } = self;
+        *display == other.display
+            && *original_display == other.original_display
+            && *box_sizing == other.box_sizing
+            && *width == other.width
+            && *height == other.height
+            && *min_width == other.min_width
+            && *min_height == other.min_height
+            && *max_width == other.max_width
+            && *max_height == other.max_height
+            && *margin == other.margin
+            && *position == other.position
+            && *float == other.float
+            && *clear == other.clear
+            && *inset == other.inset
+            && *padding == other.padding
+            && *border_width == other.border_width
+            && *border_style == other.border_style
+            && *border_color == other.border_color
+            && arc_eq(box_shadow, &other.box_shadow)
+            && *background_color == other.background_color
+            && *text_decoration_line == other.text_decoration_line
+            && *opacity == other.opacity
+            && *overflow_x == other.overflow_x
+            && *overflow_y == other.overflow_y
+            && arc_eq(transform, &other.transform)
+            && *flex_direction == other.flex_direction
+            && *flex_wrap == other.flex_wrap
+            && *flex_grow == other.flex_grow
+            && *flex_shrink == other.flex_shrink
+            && *flex_basis == other.flex_basis
+            && *order == other.order
+            && *justify_content == other.justify_content
+            && *align_content == other.align_content
+            && *align_items == other.align_items
+            && *align_self == other.align_self
+            && *row_gap == other.row_gap
+            && *column_gap == other.column_gap
+            && *justify_items == other.justify_items
+            && *justify_self == other.justify_self
+            && *z_index == other.z_index
+            && *effective_z_index == other.effective_z_index
+            && *vertical_align == other.vertical_align
+            && *table_layout == other.table_layout
+            && *transitions == other.transitions
+            && *color == other.color
+            && arc_eq(font, &other.font)
+            && *line_height == other.line_height
+            && *text_align == other.text_align
+            && *white_space_collapse == other.white_space_collapse
+            && *text_wrap_mode == other.text_wrap_mode
+            && *text_transform == other.text_transform
+            && *list_style_position == other.list_style_position
+            && *text_overflow == other.text_overflow
+            && *appearance == other.appearance
+            && *effective_appearance == other.effective_appearance
+            && *visibility == other.visibility
+            && *pointer_events == other.pointer_events
+            && *inside_blocking_wheel_event_handler == other.inside_blocking_wheel_event_handler
+            && *border_collapse == other.border_collapse
+            && *caption_side == other.caption_side
+            && *unicode_bidi == other.unicode_bidi
+            && *empty_cells == other.empty_cells
+            && arc_eq(rare_inherited, &other.rare_inherited)
+            && arc_eq(svg, &other.svg)
+            && arc_eq(svg_non_inherited, &other.svg_non_inherited)
+            && *variables == other.variables
+            && *has_viewport_units == other.has_viewport_units
+            && *explicit_inheritance == other.explicit_inheritance
+            && *outline_width == other.outline_width
+            && *outline_style == other.outline_style
+            && *outline_color == other.outline_color
+            && *outline_offset == other.outline_offset
+            && arc_eq(rare, &other.rare)
+            && arc_eq(backgrounds, &other.backgrounds)
+    }
 }
 
 thread_local! {
@@ -3196,7 +3334,8 @@ impl ComputedStyle {
                 caret_color: CaretColor::Auto,
                 highlight: None,
             }),
-            svg: Arc::new(SvgStyle::initial()),
+            svg: Arc::new(SvgInherited::initial()),
+            svg_non_inherited: Arc::new(SvgNonInherited::initial()),
             variables: StyleVariables::new(),
             has_viewport_units: false,
             explicit_inheritance: false,
@@ -3265,21 +3404,13 @@ impl ComputedStyle {
     /// where cascading an element starts.
     #[allow(clippy::clone_on_copy)]
     pub fn inherit(parent: &Self) -> Self {
-        // The parent's SVG properties, if its non-inherited ones are
-        // initial too: most elements' (and the root's parent's).
-        let svg = SvgStyle::inherit(&parent.svg);
-        let svg = if svg == *parent.svg {
-            parent.svg.clone()
-        } else {
-            Arc::new(svg)
-        };
         macro_rules! from_parent {
             ($($field:ident),*) => {
                 Self {
                     $($field: parent.$field.clone(),)*
                     font: parent.font.clone(),
                     rare_inherited: parent.rare_inherited.clone(),
-                    svg,
+                    svg: parent.svg.clone(),
                     ..Self::initial()
                 }
             };
@@ -3310,9 +3441,15 @@ impl ComputedStyle {
         Arc::make_mut(&mut self.backgrounds)
     }
 
-    /// The SVG properties, to set one: this style's own copy.
-    pub fn svg_mut(&mut self) -> &mut SvgStyle {
+    /// The inherited SVG properties, to set one: this style's own copy.
+    pub fn svg_mut(&mut self) -> &mut SvgInherited {
         Arc::make_mut(&mut self.svg)
+    }
+
+    /// The non-inherited SVG properties (gradient stops and shape geometry),
+    /// to set one: this style's own copy.
+    pub fn svg_non_inherited_mut(&mut self) -> &mut SvgNonInherited {
+        Arc::make_mut(&mut self.svg_non_inherited)
     }
 
     /// Whether the inherited properties are the same in both: if they are,
@@ -3325,10 +3462,9 @@ impl ComputedStyle {
             ($($field:ident),*) => { true $(&& self.$field == other.$field)* };
         }
         inherited!(same)
-            && (Arc::ptr_eq(&self.font, &other.font) || self.font == other.font)
-            && (Arc::ptr_eq(&self.rare_inherited, &other.rare_inherited)
-                || self.rare_inherited == other.rare_inherited)
-            && (Arc::ptr_eq(&self.svg, &other.svg) || self.svg.same_inherited(&other.svg))
+            && arc_eq(&self.font, &other.font)
+            && arc_eq(&self.rare_inherited, &other.rare_inherited)
+            && arc_eq(&self.svg, &other.svg)
     }
 
     /// Feeds a compact summary of core scalar inherited properties into
@@ -3792,5 +3928,115 @@ mod tests {
         let mut diff_svg = ComputedStyle::initial();
         diff_svg.svg_mut().fill = SvgPaint::None;
         assert!(!base.same_inherited(&diff_svg));
+    }
+
+    #[test]
+    fn partial_eq_detects_every_arc_group_and_transitions_field() {
+        let base = ComputedStyle::initial();
+        // Distinct Arc clones with equal values compare equal.
+        let mut cloned = base.clone();
+        cloned.font_mut();
+        cloned.rare_inherited_mut();
+        cloned.svg_mut();
+        cloned.svg_non_inherited_mut();
+        cloned.rare_mut();
+        cloned.backgrounds_mut();
+        cloned.box_shadow = Arc::new([]);
+        cloned.transform = Arc::new([]);
+        cloned.transitions = Transitions::initial();
+        assert!(!Arc::ptr_eq(&base.font, &cloned.font));
+        assert!(!Arc::ptr_eq(&base.svg, &cloned.svg));
+        assert!(!Arc::ptr_eq(
+            &base.svg_non_inherited,
+            &cloned.svg_non_inherited
+        ));
+        assert!(!Arc::ptr_eq(&base.rare, &cloned.rare));
+        assert!(!Arc::ptr_eq(&base.backgrounds, &cloned.backgrounds));
+        assert_eq!(base, cloned);
+
+        // Mutating each Arc group or Transitions slice makes styles unequal.
+        let mut s = base.clone();
+        s.font_mut().size = 24.0;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.rare_inherited_mut().direction = Direction::Rtl;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.svg_mut().fill = SvgPaint::None;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.svg_non_inherited_mut().x = LengthPercentage::Px(5.0);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.rare_mut().resize = Resize::Both;
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.box_shadow = Arc::new([BoxShadow {
+            inset: false,
+            x: 1.0,
+            y: 2.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: StyleColor::CurrentColor,
+        }]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transform = Arc::new([TransformOperation::Rotate(1.0)]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions.property = Arc::new([TransitionProperty::None]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions.duration = Arc::new([0.5]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions.timing_function = Arc::new([EasingFunction::Linear]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions.delay = Arc::new([0.25]);
+        assert_ne!(base, s);
+
+        let mut s = base.clone();
+        s.transitions.behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+        assert_ne!(base, s);
+    }
+
+    #[test]
+    fn inherit_shares_svg_inherited_and_isolates_svg_non_inherited() {
+        let mut parent = ComputedStyle::initial();
+        parent.svg_mut().fill = SvgPaint::Color(StyleColor::Rgba(Color::rgb(10, 20, 30)));
+        parent.svg_non_inherited_mut().x = LengthPercentage::Px(42.0);
+        parent.svg_non_inherited_mut().stop_opacity = 0.5;
+
+        let child = ComputedStyle::inherit(&parent);
+        assert!(
+            Arc::ptr_eq(&child.svg, &parent.svg),
+            "inherited SVG group is shared directly with parent"
+        );
+        assert!(
+            !Arc::ptr_eq(&child.svg_non_inherited, &parent.svg_non_inherited),
+            "non-inherited SVG group is not inherited from parent"
+        );
+        assert_eq!(child.svg_non_inherited.x, LengthPercentage::ZERO);
+        assert_eq!(child.svg_non_inherited.stop_opacity, 1.0);
+        assert!(child.same_inherited(&parent));
+        assert!(
+            !parent.same_inherited(&ComputedStyle::initial()),
+            "same_inherited detects inherited SVG changes"
+        );
     }
 }

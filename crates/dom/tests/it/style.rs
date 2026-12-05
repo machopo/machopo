@@ -151,10 +151,7 @@ fn an_attribute_change_is_noted_for_style() {
         assert_eq!(cx.style_flags(div), S::ATTRIBUTES_CHANGED);
         // Its later siblings are the style's sibling sets', not marked.
         assert_eq!(cx.style_flags(next), S::CLEAN);
-        assert_eq!(
-            cx.style_flags(body),
-            S::CHILDREN_ATTRIBUTES_CHANGED | S::CHILD_NEEDS_STYLE_RECALC
-        );
+        assert_eq!(cx.style_flags(body), S::CHILD_NEEDS_STYLE_RECALC);
         let changes = cx.take_attribute_changes(div).unwrap();
         assert_eq!(
             changes.attributes,
@@ -273,18 +270,56 @@ fn text_changes_mark_the_parent_and_the_texts_boxes() {
         let text = cx.create_text(document, "one");
         cx.append_child(body, text).unwrap();
         clear(cx, document);
+        // Non-empty to non-empty never changes `:empty` or child indices, so
+        // style flags stay clean while layout still rebuilds the text box.
         cx.set_data(text, "two");
-        assert!(cx.style_flags(body).contains(S::CHILDREN_CHANGED));
+        assert_eq!(cx.style_flags(body), S::CLEAN);
         assert_eq!(cx.layout_tree_flags(text), L::NEEDS_REATTACH);
         clear(cx, document);
         cx.append_data(text, " three");
-        assert!(cx.style_flags(body).contains(S::CHILDREN_CHANGED));
+        assert_eq!(cx.style_flags(body), S::CLEAN);
+        assert_eq!(cx.layout_tree_flags(text), L::NEEDS_REATTACH);
+        clear(cx, document);
+        // Toggling between empty and non-empty marks `EMPTY_CHANGED` (not
+        // `CHILDREN_CHANGED`, so `:nth-child` siblings are unaffected).
+        cx.set_data(text, "");
+        assert_eq!(cx.style_flags(body), S::EMPTY_CHANGED);
+        assert!(!cx.style_flags(body).contains(S::CHILDREN_CHANGED));
+        clear(cx, document);
+        cx.append_data(text, "back");
+        assert_eq!(cx.style_flags(body), S::EMPTY_CHANGED);
+        clear(cx, document);
+        cx.replace_data(text, 0, 4, "");
+        assert_eq!(cx.style_flags(body), S::EMPTY_CHANGED);
+        clear(cx, document);
+        cx.replace_data(text, 0, 0, "x");
+        assert_eq!(cx.style_flags(body), S::EMPTY_CHANGED);
         // A comment's data is no one's style.
         let comment = cx.create_comment(document, "c");
         cx.append_child(body, comment).unwrap();
         clear(cx, document);
         cx.set_data(comment, "d");
         assert_eq!(cx.style_flags(body), S::CLEAN);
+    });
+}
+
+#[test]
+fn link_colors_flag_tracks_link_and_alink_attributes() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (_, _, body) = page(cx);
+        assert!(!cx.has_seen_link_colors());
+        cx.set_attribute(body, "class", "a");
+        assert!(!cx.has_seen_link_colors());
+        cx.set_attribute(body, "link", "red");
+        assert!(cx.has_seen_link_colors());
+    });
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (_, _, body) = page(cx);
+        assert!(!cx.has_seen_link_colors());
+        cx.set_attribute(body, "alink", "green");
+        assert!(cx.has_seen_link_colors());
     });
 }
 

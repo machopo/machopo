@@ -729,7 +729,7 @@ fn keyboard_scroll_chain<'gc>(
         document = cx.document_of(owner);
         start = Some(owner);
     }
-    cx.with_layout(top, |layout| {
+    cx.with_all_layout(top, |layout| {
         layout.keyboard_scroll(&chain, key.as_dom_key(), shift)
     })
     .unwrap_or(false)
@@ -1083,7 +1083,7 @@ fn point_in_frame<H: ScriptHost>(
             return Some(point);
         }
         let document = cx.node_id(document);
-        cx.with_layout(top, |layout| layout.point_in_frame(document, point))
+        cx.with_all_layout(top, |layout| layout.point_in_frame(document, point))
             .flatten()
     })
 }

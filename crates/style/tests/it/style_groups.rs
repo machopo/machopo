@@ -37,16 +37,37 @@ fn a_group_is_shared_until_one_of_its_properties_is_set() {
     assert!(!Arc::ptr_eq(&s["a"].rare, &s["image"].rare));
 }
 
-/// The SVG properties of an element whose own are its parent's (the
-/// inherited ones, and the rest initial) are its parent's copy.
+/// The inherited SVG properties share the parent's `Arc` even when the
+/// parent sets non-inherited SVG geometry (`x`, `r`, `d`), while the child's
+/// non-inherited SVG group stays shared with the initial copy.
 #[test]
 fn the_svg_properties_are_the_parents_if_the_same() {
     let s = styles(
-        "<!DOCTYPE html><div id=a></div><div id=red style='fill: red'><span id=child></span>\
+        "<!DOCTYPE html><div id=a></div><div id=red style='fill: red; x: 10px'>\
+         <span id=child></span><span id=geom style='r: 5px'></span>\
          <span id=x style='stroke: blue'></span></div>",
     );
     assert!(!Arc::ptr_eq(&s["a"].svg, &s["red"].svg), "its own fill");
-    assert!(Arc::ptr_eq(&s["red"].svg, &s["child"].svg), "the parent's");
+    assert!(
+        Arc::ptr_eq(&s["red"].svg, &s["child"].svg),
+        "inherited SVG group shared with parent even when parent sets geometry"
+    );
+    assert!(
+        Arc::ptr_eq(&s["red"].svg, &s["geom"].svg),
+        "setting SVG geometry does not clone inherited SVG group"
+    );
+    assert!(
+        Arc::ptr_eq(&s["a"].svg_non_inherited, &s["child"].svg_non_inherited),
+        "child non-inherited SVG group shares INITIAL, not parent's geometry"
+    );
+    assert!(
+        !Arc::ptr_eq(&s["a"].svg_non_inherited, &s["red"].svg_non_inherited),
+        "parent has its own x"
+    );
+    assert!(
+        !Arc::ptr_eq(&s["a"].svg_non_inherited, &s["geom"].svg_non_inherited),
+        "child has its own r"
+    );
     assert!(!Arc::ptr_eq(&s["red"].svg, &s["x"].svg), "its own stroke");
     assert_eq!(s["child"].svg.fill, s["red"].svg.fill);
 }
@@ -107,13 +128,27 @@ fn styles_compare_by_the_groups_values() {
     copied.rare_mut();
     copied.backgrounds_mut();
     copied.svg_mut();
+    copied.svg_non_inherited_mut();
     copied.rare_inherited_mut();
     assert!(!Arc::ptr_eq(&initial.rare, &copied.rare));
+    assert!(!Arc::ptr_eq(&initial.svg, &copied.svg));
+    assert!(!Arc::ptr_eq(
+        &initial.svg_non_inherited,
+        &copied.svg_non_inherited
+    ));
     assert!(!Arc::ptr_eq(
         &initial.rare_inherited,
         &copied.rare_inherited
     ));
     assert!(initial.same_inherited(&copied));
+    assert_eq!(initial, copied);
+    copied.svg_non_inherited_mut().x = computed_style::LengthPercentage::Px(4.0);
+    assert!(
+        initial.same_inherited(&copied),
+        "non-inherited SVG change does not affect same_inherited"
+    );
+    assert_ne!(initial, copied);
+    copied.svg_non_inherited_mut().x = computed_style::LengthPercentage::ZERO;
     assert_eq!(initial, copied);
     copied.rare_mut().counter_reset = Arc::new([]);
     assert_eq!(initial, copied, "the initial value again");

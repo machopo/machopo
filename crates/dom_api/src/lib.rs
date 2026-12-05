@@ -306,9 +306,24 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
     }
 
     /// `f` with the layout of `node`'s document's frame, its style and
-    /// layout brought up to date first; none if it has no frame (another
-    /// document, or no layout at all) or `node` isn't in its tree.
+    /// layout brought up to date along the ancestor chain to that frame first;
+    /// none if it has no frame (another document, or no layout at all) or
+    /// `node` isn't in its tree.
     pub(crate) fn with_layout<R>(
+        &self,
+        node: NodeRef<'gc>,
+        f: impl FnOnce(&mut dyn FrameLayout) -> R,
+    ) -> Option<R> {
+        self.lend_layout(node, |layout| {
+            layout.update_style_and_layout_for_selected(self.dom);
+            f(layout)
+        })
+    }
+
+    /// Like [`Self::with_layout`], but updates the entire frame tree (needed
+    /// for hit testing through child iframes and cross-frame coordinate
+    /// mapping).
+    pub(crate) fn with_all_layout<R>(
         &self,
         node: NodeRef<'gc>,
         f: impl FnOnce(&mut dyn FrameLayout) -> R,

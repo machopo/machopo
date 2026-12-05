@@ -9,7 +9,7 @@
 
 承接 RFC 0154（將 Speedometer 3.1 的 `recalc_style` 由 `85.1 ms` 壓至 `55.4 ms`，對照 Chrome `32.2 ms`）並作為「單核資料模型重構 → 平行 Style 引擎」兩份 RFC 路線的第一步，在**維持純 safe Rust、單執行緒與現有 crate 邊界**的前提下，透過四個階段重塑 `ComputedStyle` 資料模型並消除實測盤點出的殘餘單核熱點：
 
-1. **低風險止血與高頻小重算加速**：為 `ComputedStyle::PartialEq` 補上 `Arc::ptr_eq` 短路、將 `SvgStyle` 拆分為 `SvgInherited` 與 `SvgGeometry`（消除純 HTML 元素每次 `cascade_start` 的 `Arc::new([])` 配置）、替 `Walk::element` 加入 clean 兄弟 O(1) 早退、移除廢棄旗標 `StyleFlags::CHILDREN_ATTRIBUTES_CHANGED`、修正文字節點 `data_changed` 誤設 `CHILDREN_CHANGED`、`hints::text_link_colors` 單調旗標早退，並將 `Frame::update_style_and_layout` 改為單鏈更新與替 `BoxTree::update` 加 `LayoutTreeFlags::CLEAN` 早退；
+1. **低風險止血與高頻小重算加速**：為 `ComputedStyle::PartialEq`（與 `Transitions::PartialEq`）補上 `Arc::ptr_eq` 短路、將 `SvgStyle` 拆分為 `SvgInherited` 與 `SvgNonInherited`（消除純 HTML 元素每次 `cascade_start` 的 `Arc::new([])` 配置）、替 `Walk::element` 加入 clean 兄弟 O(1) 早退、將廢棄旗標 `StyleFlags::CHILDREN_ATTRIBUTES_CHANGED` 改作 `StyleFlags::EMPTY_CHANGED` 並讓文字節點 `data_changed` 僅於長度在 `0` 與 `> 0` 切換時標記（不誤觸 `:nth-child`）、`hints::text_link_colors` 單調旗標早退，並將 `Frame::update_style_and_layout` 拆出單鏈更新 `update_style_and_layout_for` 與替 `BoxTree::update` 加 `LayoutTreeFlags::CLEAN` 早退；
 2. **`ComputedStyle` 分組重構**：將 `ComputedStyle` 由 584 bytes（73 個頂層欄位）瘦身至 ~152–176 bytes（將 `Surround`、`BoxSizing`、`Transitions`、`Flex`、`Border`、`Outline` 與 `box_shadow`/`transform` 移入 `Arc` 群組，保留熱度最高的 `display`/`position` 與核心繼承純量於頂層），同步簡化 `layout::StyleDifference::between`；
 3. **`MatchedPropertiesCache` partial hit（Blink 路線）與 `GroupCache`（Ladybird 路線）**：利用 `CssPropertyValueSet::flags` 剩餘 3 個位元預計算 `has_var`／`has_inherited`、`ComputeContext` 追蹤 `has_em_units`，實作父繼承值變動時複製非繼承群組並僅補算繼承宣告的 partial hit，並實測評估於 `StyleEngine` 層新增符合 `elise::External` 規範的群組 `GroupCache`；
 4. **SVG Presentation Hints 深度優化**：重啟或重構只寫不讀的 `ElementStyle::presentation` 與整元素 `Arc<CssPropertyValueSet>` 快取（使 MPC `Arc::ptr_eq` 命中）、將 128-byte `Value::BorderImageWidth` 裝箱以大幅縮小 `Declaration`／`PropertyValue`、為無單位 SVG 數值補上零失敗直譯路徑、讓 `<path d>` 單趟絕對化免二次 `Arc` 配置，並避免 `Walk::cascade` 因 presentation hints 重新排序。
@@ -59,33 +59,33 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 - **`ComputedStyle` 分組與純資料約束**：維持 `Send + Sync + 'static` 且無自訂 `Drop`（符合 `elise::External` 規則）；`ComputedStyle::PartialEq` 以 `Arc::ptr_eq` 短路所有群組（仰賴所有存入 `ComputedStyle` 的 `f32` 皆已濾除 `NaN`）；`SvgInherited` 與 `SvgNonInherited` 分離，繼承不觸發堆配置；非核心大塊非繼承欄位改走群組存取與 `*_mut()` CoW 寫入。
 - **`MatchedPropertiesCache` partial hit 與 `GroupCache`**：`CssPropertyValueSet` 預計算 `has_var` 與 `has_inherited` 旗標；`ComputeContext` 追蹤是否使用 `em` 單位；partial hit 僅在 `em`、`flow_relative`、`var()`、`PseudoId::Marker` 與 `SearchFieldCancelButton` 相依條件全數守住時才複製非繼承群組，且 debug build 每次 partial hit 皆重跑完整 cascade＋adjust 逐欄比對。`GroupCache` 僅存活於 `StyleEngine`（非全域／TLS、無自訂 `Drop`）。
-- **SVG hints 與高頻小重算不變式**：`ElementStyle::presentation` 快取於屬性變更時同步作廢（debug build 交叉驗證與重解析一致）；`Walk::element` clean 兄弟早退嚴格守住 `StyleFlags::CLEAN`、`down` 無任務、非動畫推進、非首次樣式與非移除回歸（debug build 交叉核對）；`Frame::update_style_and_layout` 僅 flush 查詢目標所相依的祖先／自身路徑。
+- **SVG hints 與高頻小重算不變式**：`ElementStyle::presentation` 快取於屬性變更時同步作廢（debug build 交叉驗證與重解析一致）；`Walk::element` clean 兄弟早退嚴格守住 `StyleFlags::CLEAN`、`down` 無任務、非動畫推進、非首次樣式且無父樣式變動（並以 `debug_assert!` 斷言 `viewport_used`、`!removed_since_styled` 與無待取 `AttributeChanges`）；`Frame::update_style_and_layout_for` 僅 flush 查詢目標所相依的祖先／自身路徑（跨 frame hit test 與座標換算改走 `ApiCx::with_all_layout`）。
 
 ## 詳細設計
 
 ### 第 1 段：低風險立效清理與高頻小重算止血
 
-改動模組：`crates/computed_style/src/lib.rs`、`crates/css/src/properties.rs`、`crates/css/src/computed.rs`、`crates/css/src/interpolate.rs`、`crates/layout/src/lib.rs`、`crates/layout/src/svg.rs`、`crates/layout/src/tree_builder.rs`、`crates/paint/src/lib.rs`、`crates/paint/src/svg.rs`、`crates/dom/src/style.rs`、`crates/style/src/lib.rs`、`crates/style/src/hints.rs`、`crates/renderer/src/frame_view.rs`。
+改動模組：`crates/computed_style/src/lib.rs`、`crates/computed_style/src/animation.rs`、`crates/css/src/properties.rs`、`crates/css/src/computed.rs`、`crates/css/src/interpolate.rs`、`crates/layout/src/svg.rs`、`crates/layout/src/svg_gradient.rs`、`crates/dom/src/style.rs`、`crates/dom/src/lib.rs`、`crates/dom/src/form.rs`、`crates/dom/src/animations.rs`、`crates/dom_api/src/layout.rs`、`crates/dom_api/src/lib.rs`、`crates/dom_api/src/geometry.rs`、`crates/dom_api/src/input.rs`、`crates/dom_api/src/webdriver.rs`、`crates/style/src/lib.rs`、`crates/style/src/hints.rs`、`crates/renderer/src/frame_view.rs`。
 
 #### 選項 1A：`ComputedStyle::PartialEq` 短路與 `SvgStyle` 拆分（已確認採 **1A-a**）
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **1A-a（採用）** | 手寫 `ComputedStyle::PartialEq`（先對所有 `Arc` 群組與 `Arc<[_]>` 跑 `Arc::ptr_eq` 再進內容比對）＋將 `SvgStyle`（216 B）拆為 `svg: Arc<SvgInherited>`（112 B）與 `svg_geometry: Arc<SvgGeometry>`（112 B），徹底移除 `SvgStyle::inherit` 的 `Arc::new([])` 分配與比對 | 改動小（僅 SVG 幾何 10 欄位讀寫點 < 60 處），零風險直接砍掉 `PartialEq` ~1.8 ms 大半與純 HTML 元素每次 `cascade_start` 的無謂 heap 配置，且讓第 3 段 partial hit 可直接 `Arc::clone` SVG 非繼承群組 | **Blink** 拆 `StyleSVGData`（`SVGInherited` / `SVGRare`）並以 `DataRef::operator==` 先比指標；**Stylo** 拆 `InheritedSVG` / `SVG` 並以 `Arc::ptr_eq` 短路；**WebKit** 拆 `SVGRenderStyle` 的 `inherited` / `nonInherited`（`DataRef` 指標短路）；**Ladybird** `StyleGroups` 以指標短路並分離繼承群組 |
+| **1A-a（採用）** | 手寫 `ComputedStyle::PartialEq` 與 `Transitions::PartialEq`（先對所有 `Arc` 群組與 `Arc<[_]>` 跑 `Arc::ptr_eq` 再進內容比對）＋將 `SvgStyle`（216 B）拆為 `svg: Arc<SvgInherited>`（112 B）與 `svg_non_inherited: Arc<SvgNonInherited>`（112 B；原草稿擬名 `SvgGeometry`，實作時因與 `crates/gfx` 既有的 `gfx::SvgGeometry` 重名且 10 欄除形狀幾何外尚含漸層 `stop_color`/`stop_opacity`，故改名 `SvgNonInherited` 對齊 `RareInherited`/`RareNonInherited`），徹底移除 `SvgStyle::inherit` 的 `Arc::new([])` 分配與比對 | 改動小（僅 SVG 非繼承 10 欄位讀寫點 < 60 處），零風險直接砍掉 `PartialEq` ~1.8 ms 大半與純 HTML 元素每次 `cascade_start` 的無謂 heap 配置，且讓第 3 段 partial hit 可直接 `Arc::clone` SVG 非繼承群組 | **Blink** 拆 `StyleSVGData`（`SVGInherited` / `SVGRare`）並以 `DataRef::operator==` 先比指標；**Stylo** 拆 `InheritedSVG` / `SVG` 並以 `Arc::ptr_eq` 短路；**WebKit** 拆 `SVGRenderStyle` 的 `inherited` / `nonInherited`（`DataRef` 指標短路）；**Ladybird** `StyleGroups` 以指標短路並分離繼承群組 |
 | **1A-b** | 只手寫 `ComputedStyle::PartialEq` 短路，保留單一 `SvgStyle` 並只修 `SvgStyle::inherit` 的 `Arc::new([])` | 改動更小，但每次 SVG 元素改幾何（如 `x`/`y`/`d`）仍需複製整個 216 B 結構且無法在 partial hit 單獨複製 SVG 非繼承群組 | 仍落後四大瀏覽器，且第 3 段 partial hit 時 `SvgStyle` 無法靠群組指標直接複製非繼承部分 |
 
 #### 選項 1B-1：`style`／`dom` 的走樹早退與旗標修正（已確認採 **1B-1a**）
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **1B-1a（採用）** | (1) `Walk::element` 開頭對完全乾淨兄弟加 O(1) 早退（免 `invalidate`、免 `Arc::clone`、免 `clear_style_flags`）；(2) 移除只寫不讀的廢棄旗標 `StyleFlags::CHILDREN_ATTRIBUTES_CHANGED`；(3) 文字 `data_changed` 僅在長度於 `0` 與 `> 0` 切換時通知 style（只影響 `:empty`，不觸發 `:nth-child` 的 `structural` 全子元素重算）；(4) `hints::text_link_colors` 以 `dom` 單調旗標守衛免每次非 noop 重算走訪 `document → html → body` | 改動集中且小（~80–120 行），直擊 `Walk::children` 4.2 ms clean 兄弟開銷與文字更新誤重算，各項皆配單元測試與 debug 斷言守衛 | **Blink** 跳過無 dirty bit 兄弟、文字節點僅透過 `AffectedByEmpty` 觸發 `:empty`、`HTMLBodyElement` 寫入時推送 `TextLinkColors`；**Stylo** 直接跳過無 dirty bit 兄弟；**WebKit** 同 Blink 分離 `:empty` 與 child index；**Ladybird** 僅遍歷髒節點 |
+| **1B-1a（採用）** | (1) `Walk::element` 開頭對完全乾淨兄弟加 O(1) 早退（免 `invalidate`、免 `Arc::clone`、免 `clear_style_flags`，並以 `Cx::animations_moved_on` 只讀檢查動畫推進；因 `Walk::viewport_used` 由 `StyleEngine::viewport_used` 承接且移除回歸必帶髒旗標或 `Mode::Subtree`，兩項提昇為 `debug_assert!`）；(2) 移除只寫不讀的 `StyleFlags::CHILDREN_ATTRIBUTES_CHANGED`，將其 bit 3 重用為 `StyleFlags::EMPTY_CHANGED`；(3) 文字 `data_changed` 僅在長度於 `0` 與 `> 0` 切換時標 `EMPTY_CHANGED`（只影響 `:empty` 與 `:empty` 兄弟集，不觸發 `:nth-child` 的 `structural` 全子元素重算）；(4) `FormState::seen` 擴為 `u32` 並增 `LINK_COLORS_SEEN` 供 `hints::text_link_colors` 早退（debug build 交叉斷言），同時將 `form_inserted`/`form_removed` 守衛收窄為 `FORM_SUBTREE_SEEN \| PICTURES_SEEN` | 改動集中且小，直擊 `Walk::children` 4.2 ms clean 兄弟開銷與文字更新誤重算，各項皆配單元測試與 debug 斷言守衛 | **Blink** 跳過無 dirty bit 兄弟、文字節點僅透過 `AffectedByEmpty` 觸發 `:empty`、`HTMLBodyElement` 寫入時推送 `TextLinkColors`；**Stylo** 直接跳過無 dirty bit 兄弟；**WebKit** 同 Blink 分離 `:empty` 與 child index；**Ladybird** 僅遍歷髒節點 |
 | **1B-1b** | 只做 (1) `Walk::element` 早退與 (2) 刪廢棄旗標，不動文字 `data_changed` 與 `text_link_colors` | 改動更小，但保留文字更新誤重算 `:nth-child` 子元素與每次非 noop 重掃 `<body>` 的浪費 | 落後四大瀏覽器對文字節點與 `TextLinkColors` 的處理 |
 
 #### 選項 1B-2：`renderer` 單鏈 flush 與 `BoxTree::update` 早退（已確認採 **1B-2a**）
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **1B-2a（採用）** | (1) `Frame::update_style_and_layout` 新增 `update_style_and_layout_for(selected)`，依查詢目標僅沿「頂層 → … → `selected`」祖先鏈更新（跳過無關兄弟 iframe 與底下子 iframe；`paint()`／`begin_main_frame()` 維持全樹）；(2) `BoxTree::update` 在 `LayoutTreeFlags::CLEAN` 時 O(1) 早退（debug build 斷言 `document_boxes` 未變）。**不改動 `dom_api` 的 `clientWidth`／`Element.scrollTop` flush 語意**（實測非 noop 次數與 Chrome 一致，維持規範與 CSS 轉場測試相容） | 改動小（~50 行）、100% 符合規範不破 WPT，立刻消掉 Speedometer 子 iframe 查詢時對無關 frame 與乾淨頂層 document 的大量重複 `BoxTree::update` 開銷 | **Blink** `Document::UpdateStyleAndLayoutTreeForNode` 只沿父 frame 鏈更新、clean 即 O(1) 返回；**Stylo** `FlushPendingNotifications` 只沿 parent document 鏈更新；**WebKit** `updateLayoutIgnorePendingStylesheets` 僅沿 owner frame 鏈更新；**Ladybird** 僅更新目標 navigable 鏈 |
+| **1B-2a（採用）** | (1) `FrameView` 新增 `update_style_and_layout_for(document)` 並於 `FrameLayout` 增 `update_style_and_layout_for_selected`（`ApiCx::with_layout` 走單鏈更新，僅沿「頂層 → … → 目標 frame」祖先鏈更新、跳過無關兄弟與子孫 iframe；跨 frame hit test 與座標換算改走 `ApiCx::with_all_layout`、`paint()`／`begin_main_frame()` 維持全樹）；(2) `FrameView::update_style_and_layout_only` 在 `LayoutTreeFlags::CLEAN` 時於 release 跳過 `BoxTree::update`（debug build 仍執行並斷言回傳空更新）。**不改動 `dom_api` 的 `clientWidth`／`Element.scrollTop` flush 語意**（實測非 noop 次數與 Chrome 一致，維持規範與 CSS 轉場測試相容） | 改動小、100% 符合規範不破 WPT，立刻消掉 Speedometer 子 iframe 查詢時對無關 frame 與乾淨頂層 document 的大量重複 `BoxTree::update` 開銷 | **Blink** `Document::UpdateStyleAndLayoutTreeForNode` 只沿父 frame 鏈更新、clean 即 O(1) 返回；**Stylo** `FlushPendingNotifications` 只沿 parent document 鏈更新；**WebKit** `updateLayoutIgnorePendingStylesheets` 僅沿 owner frame 鏈更新；**Ladybird** 僅更新目標 navigable 鏈 |
 | **1B-2b** | 不動 `renderer` 與 `BoxTree::update`，第 1 段只做 `1A-a` + `1B-1a` | 零跨 crate 改動，但子 iframe 查詢時仍重跑無關子 frame 與乾淨頂層的 `BoxTree::update` | 仍保留不必要的跨 frame flush 浪費 |
 
 ---
@@ -132,7 +132,7 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **3B-a（2026-12-04 的看法：第 3 段末實測決定，保留開關評估）** | 在 `StyleEngine` 上為高重複率且獨立於父樣式的非繼承群組（如 `BoxData`、`SurroundData`、`BorderData`、`FlexData`、`SvgGeometry`）維護固定容量組相聯 `GroupCache`（只持標準 `Arc<G>`、無自訂 `Drop`，完全符合 `elise::External`），僅在 cascade 實際 `make_mut` 過該群組時才 intern 去重，配 Speedometer AC 實測決定留存或撤回 | 對含 inline `style`（MPC 跳過）或 MPC miss 的元素仍能共享 `Arc<G>`，進一步拉高 `PartialEq` 與 `StyleDifference::between` 的 `Arc::ptr_eq` 命中率、降低記憶體；但每次新建群組多一次 hash 查詢，須比照 RFC 0154 第 4 段的紀律以實測淨益決定去留 | **Ladybird** `GroupCache`（對所有 `StyleGroups` 跨元素 intern，是其低記憶體與高快取命中核心之一）；**Blink**／**WebKit**／**Stylo** 不做通用群組 hash intern（Blink 靠 MPC，Stylo 靠 Rule Tree） |
+| **3B-a（2026-12-04 的看法：第 3 段末實測決定，保留開關評估）** | 在 `StyleEngine` 上為高重複率且獨立於父樣式的非繼承群組（如 `BoxData`、`SurroundData`、`BorderData`、`FlexData`、`SvgNonInherited`）維護固定容量組相聯 `GroupCache`（只持標準 `Arc<G>`、無自訂 `Drop`，完全符合 `elise::External`），僅在 cascade 實際 `make_mut` 過該群組時才 intern 去重，配 Speedometer AC 實測決定留存或撤回 | 對含 inline `style`（MPC 跳過）或 MPC miss 的元素仍能共享 `Arc<G>`，進一步拉高 `PartialEq` 與 `StyleDifference::between` 的 `Arc::ptr_eq` 命中率、降低記憶體；但每次新建群組多一次 hash 查詢，須比照 RFC 0154 第 4 段的紀律以實測淨益決定去留 | **Ladybird** `GroupCache`（對所有 `StyleGroups` 跨元素 intern，是其低記憶體與高快取命中核心之一）；**Blink**／**WebKit**／**Stylo** 不做通用群組 hash intern（Blink 靠 MPC，Stylo 靠 Rule Tree） |
 | **3B-b** | 不做 `GroupCache`，僅依賴 MPC full + partial hit | 零額外 hash 成本與維護複雜度，但對 inline `style`（React/Chart 大量使用）與不同規則產生同結果的群組無法去重 | **Blink** / **WebKit** |
 
 ---
@@ -154,7 +154,7 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 - **既有回歸測試**：`cargo test -p computed_style -p css -p style_resolver -p style -p layout -p paint -p dom -p dom_api -p renderer`，以及相關 WPT（`css/css-variables`、`css/css-values`、`css/css-pseudo`、`css/css-text`、`css/selectors`、`css/cssom-view`、`svg/`）與 reftest。
 - **Debug build 全量交叉檢查**：
-  - `ComputedStyle::PartialEq` 與 `SvgInherited`/`SvgGeometry` 拆分：單元測試驗證 `NaN` 保護與 `Arc::ptr_eq` 語意一致；
+  - `ComputedStyle::PartialEq` 與 `SvgInherited`/`SvgNonInherited` 拆分：單元測試驗證 `Arc::ptr_eq` 短路、每個群組欄位差異偵測與繼承隔離；
   - `Walk::element` clean 兄弟早退與文字 `data_changed`：debug build 交叉驗證跳過節點重新 cascade 與舊 style 一致；
   - `MatchedPropertiesCache` partial hit：debug build 每次 partial hit 皆重跑完整 `cascade_declarations + adjust` 斷言完全相等（`debug_assert_eq!`）；
   - SVG ASCII 快速解析與 `ElementStyle::presentation` 快取：debug build 交叉比對 `cssparser` 與重新收集結果。
@@ -194,7 +194,7 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 ## 已決定的事項
 
-1. **2026-12-04（第 1 段 決定 1A 選 1A-a）**：手寫 `ComputedStyle::PartialEq` 為所有 `Arc` 群組與 `Arc<[_]>` 加入 `Arc::ptr_eq` 短路，並將 `SvgStyle` 拆為 `svg: Arc<SvgInherited>`（13 個繼承欄位）與 `svg_geometry: Arc<SvgGeometry>`（10 個非繼承欄位），徹底消除純 HTML 元素每次 `cascade_start` 的 `Arc::new([])` 堆配置與 216 B 比對，同時替第 3 段 partial hit 鋪平 SVG 非繼承群組複製；不選維持單一 `SvgStyle` 的 1A-b。
+1. **2026-12-04（第 1 段 決定 1A 選 1A-a；2026-12-05 命名調整）**：手寫 `ComputedStyle::PartialEq` 與 `Transitions::PartialEq` 為所有 `Arc` 群組與 `Arc<[_]>` 加入 `Arc::ptr_eq` 短路，並將 `SvgStyle` 拆為 `svg: Arc<SvgInherited>`（13 個繼承欄位）與 `svg_non_inherited: Arc<SvgNonInherited>`（10 個非繼承欄位；原擬名 `SvgGeometry`，因與 `gfx::SvgGeometry` 重名且涵蓋 `stop_color`/`stop_opacity`，實作時改名 `SvgNonInherited` 對齊 `RareNonInherited`），徹底消除純 HTML 元素每次 `cascade_start` 的 `Arc::new([])` 堆配置與 216 B 比對，同時替第 3 段 partial hit 鋪平 SVG 非繼承群組複製；不選維持單一 `SvgStyle` 的 1A-b。
 2. **2026-12-04（第 1 段 決定 1B-1 選 1B-1a）**：一併實作 `Walk::element` clean 兄弟 O(1) 早退、移除只寫不讀的 `StyleFlags::CHILDREN_ATTRIBUTES_CHANGED`、修正文字節點 `data_changed` 僅於長度在 `0` 與 `> 0` 切換時通知 `:empty`（不觸發 `:nth-child` 的 `structural` 重算）以及 `hints::text_link_colors` 單調旗標早退；不選跳過文字與 `text_link_colors` 的 1B-1b。
 3. **2026-12-04（第 1 段 決定 1B-2 選 1B-2a）**：實作單鏈 `Frame::update_style_and_layout_for(selected)`（僅更新「頂層 → 目標 frame」祖先鏈，跳過無關兄弟與子孫 iframe）與 `BoxTree::update` 的 `LayoutTreeFlags::CLEAN` O(1) 早退（附 debug 斷言），並撤回原草稿對 `dom_api` `clientWidth`/`Element.scrollTop` 跳過 flush 的提議（核對 Chrome 實測非 noop 次數後確認 Chrome 同樣 flush，維持規範與 CSS 轉場測試相容）；不選保留全樹 flush 的 1B-2b。
 

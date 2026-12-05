@@ -91,6 +91,8 @@ const CONTENTEDITABLE_ATTRIBUTE: QualifiedName =
 const DIR_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::DIR);
 const VALUE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::VALUE);
 const TYPE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::TYPE);
+const LINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::LINK);
+const ALINK_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::ALINK);
 
 /// The elements whose sheets are their document's: HTML's and SVG's
 /// `<style>`, and `<link>`.
@@ -113,13 +115,14 @@ impl StyleFlags {
     /// style phase goes down this way. Every ancestor of a marked node has
     /// it.
     pub const CHILD_NEEDS_STYLE_RECALC: Self = Self(1 << 1);
-    /// Children were inserted or removed, or a child's text changed: what
-    /// structural selectors (siblings, `:nth-child`, `:empty`) match below
-    /// it may have changed.
+    /// Children were inserted or removed: what structural selectors
+    /// (siblings, `:nth-child`, `:empty`) match below or on it may have
+    /// changed.
     pub const CHILDREN_CHANGED: Self = Self(1 << 2);
-    /// A child's attributes changed (which in its `AttributeChanges`): for
-    /// selectors across siblings.
-    pub const CHILDREN_ATTRIBUTES_CHANGED: Self = Self(1 << 3);
+    /// A child text node switched between empty and non-empty: affects
+    /// `:empty` (and `:empty + ...` siblings) on this element without
+    /// invalidating element-index structural selectors (`:nth-child`, etc.).
+    pub const EMPTY_CHANGED: Self = Self(1 << 3);
     /// A document's: its stylesheets may have changed (a `<style>` or a
     /// `<link>` came, went or changed), so the style phase collects them
     /// again (Blink's `StyleEngine::MarkTreeScopeDirty`).
@@ -1574,8 +1577,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// An attribute named `name` was added to `element`: an `id`, `style` or
-    /// `contenteditable` sets its monotonic fast-check flag.
+    /// An attribute named `name` was added to `element`: an `id`, `style`,
+    /// `contenteditable`, `link`, or `alink` sets its monotonic fast-check
+    /// flag.
     #[inline]
     pub(crate) fn attribute_added(&self, element: NodeRef<'gc>, name: QualifiedName) {
         if name == ID_ATTRIBUTE {
@@ -1584,7 +1588,16 @@ impl<'gc> Cx<'_, 'gc> {
             element.more.set(element.more.get() | HAS_STYLE_ATTRIBUTE);
         } else if name == CONTENTEDITABLE_ATTRIBUTE {
             self.see(crate::form::EDITING_SEEN);
+        } else if name == LINK_ATTRIBUTE || name == ALINK_ATTRIBUTE {
+            self.see(crate::form::LINK_COLORS_SEEN);
         }
+    }
+
+    /// Whether any element in this DOM has ever had a `link` or `alink`
+    /// attribute: until then a document's text link colors are the defaults.
+    #[inline]
+    pub fn has_seen_link_colors(&self) -> bool {
+        self.has_seen(crate::form::LINK_COLORS_SEEN)
     }
 
     /// `element`'s id changed from `old` in its document's tree: its
@@ -1801,7 +1814,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// What `note` notes of `element`'s change kept for the style phase,
-    /// and it, its next sibling and its parent marked.
+    /// and it marked.
     fn note_for_style(&self, element: NodeRef<'gc>, note: impl FnOnce(&mut AttributeChanges)) {
         let data = self.element_data(element);
         let mut changes = data.changes.get().take().unwrap_or_default();
@@ -1810,15 +1823,13 @@ impl<'gc> Cx<'_, 'gc> {
         // Its later siblings: what the style's sibling invalidation sets
         // find of them as the walk passes it (no mark here).
         self.mark_style(element, StyleFlags::ATTRIBUTES_CHANGED);
-        if let Some(parent) = self.parent(element) {
-            self.mark_style(parent, StyleFlags::CHILDREN_ATTRIBUTES_CHANGED);
-        }
     }
 
-    /// A character data node's data changed: its parent's children did
-    /// (`:empty`), its boxes are built again, a `<style>`'s text is a new
-    /// sheet, a textarea's may be a new value, an option's a new label.
-    pub(crate) fn data_changed(&self, node: NodeRef<'gc>) {
+    /// A character data node's data changed: if a text node toggled between
+    /// empty and non-empty (`emptiness_changed`), its parent's `:empty` state
+    /// may have changed; its boxes are built again, a `<style>`'s text is a
+    /// new sheet, a textarea's may be a new value, an option's a new label.
+    pub(crate) fn data_changed(&self, node: NodeRef<'gc>, emptiness_changed: bool) {
         self.tree_changed();
         if self.dom_changes_wanted() {
             self.note_character_data(node);
@@ -1837,7 +1848,9 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(parent) = self.parent(node) else {
             return;
         };
-        self.mark_style(parent, StyleFlags::CHILDREN_CHANGED);
+        if emptiness_changed {
+            self.mark_style(parent, StyleFlags::EMPTY_CHANGED);
+        }
         if self.owns_style_sheets(parent) {
             self.style_children_changed(parent);
             self.style_sheets_changed(parent);

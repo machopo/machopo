@@ -32,9 +32,18 @@ pub trait FrameLayout: Any {
     /// point), until the next call.
     fn shows(&mut self, document: NodeId) -> bool;
 
-    /// Style and layout of the document brought up to date, in the
-    /// member's operation (Blink's `Document::UpdateStyleAndLayout`).
+    /// Style and layout of the whole frame tree brought up to date, in the
+    /// member's operation (for queries that traverse child frames, such as hit
+    /// testing and cross-frame coordinate mapping).
     fn update_style_and_layout(&mut self, cx: &Cx<'_, '_>);
+
+    /// Style and layout brought up to date along the ancestor chain from the
+    /// local root to the selected document's frame only (Blink's
+    /// `Document::UpdateStyleAndLayoutTreeForNode`): skips unrelated sibling
+    /// and descendant iframes.
+    fn update_style_and_layout_for_selected(&mut self, cx: &Cx<'_, '_>) {
+        self.update_style_and_layout(cx);
+    }
 
     /// Style of the document brought up to date, nothing laid out (Blink's
     /// `Document::UpdateStyleAndLayoutTreeForElement`): what

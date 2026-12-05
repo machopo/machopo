@@ -738,14 +738,10 @@ impl StyleEngine {
         let initial = &self.initial;
         // What `rem` is: the initial font size for the root element
         // itself, then the root's.
-        let root_font_size = cx
-            .first_child(document)
-            .into_iter()
-            .chain(std::iter::successors(cx.first_child(document), |node| {
-                cx.next_sibling(*node)
-            }))
-            .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
-            .unwrap_or(initial.font.size);
+        let root_font_size =
+            std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
+                .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
+                .unwrap_or(initial.font.size);
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
@@ -797,7 +793,7 @@ impl StyleEngine {
             #[cfg(debug_assertions)]
             passed_over: Vec::new(),
             viewport_changed,
-            viewport_used: false,
+            viewport_used: self.viewport_used,
         };
         let mode = if force { Mode::Subtree } else { Mode::Clean };
         let parents = Parents {
@@ -1517,6 +1513,7 @@ fn next_in_tree_order<'gc>(
 /// moved (`positional`), its sibling sets, whether every later sibling is
 /// to be styled again (`later`: what the sets don't say), and whether the
 /// debug build checks them (`verify_later`).
+#[derive(Default)]
 struct Visited<'s> {
     positional: bool,
     siblings: Vec<&'s SiblingInvalidation>,
@@ -2036,6 +2033,38 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         token: &mut LocalToken,
     ) -> Visited<'s> {
         let flags = self.cx.style_flags(element);
+        // O(1) clean-sibling fast path: while walking down a
+        // `CHILD_NEEDS_STYLE_RECALC` path toward a single dirty descendant,
+        // skip untouched siblings without running `invalidate`, cloning
+        // `Arc<ComputedStyle>`, or touching `clear_style_flags`.
+        if flags.is_clean()
+            && down.mode == Mode::Clean
+            && down.below.is_none()
+            && siblings_below.is_none()
+            && !down.verify
+            && !down.look
+            && !self.viewport_changed
+            && self.rules.is_none()
+            && self.shadow_changes.is_empty()
+            && !parents.moved
+            && !parents.changed
+            && let Some(_existing) = self.cx.computed_style(element, token)
+            && (!self.cx.has_seen_animations() || !self.cx.animations_moved_on(element))
+        {
+            debug_assert!(
+                self.viewport_used || !self.uses_viewport(element, Some(_existing), token),
+                "clean element uses viewport units or animations without engine viewport_used"
+            );
+            debug_assert!(
+                !self.cx.removed_since_styled(element),
+                "clean element was removed since last styled"
+            );
+            debug_assert!(
+                self.cx.take_attribute_changes(element).is_none(),
+                "clean element must not have pending attribute changes"
+            );
+            return Visited::default();
+        }
         let invalidation = self.invalidate(element, flags, down);
         let existing = self.cx.computed_style(element, token).cloned();
         // Its animations: moved on since (a frame's time), which their
@@ -2260,7 +2289,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 index.sets.invalidated(changes, &mut invalidated);
             }
         }
-        if flags.contains(StyleFlags::CHILDREN_CHANGED) {
+        if flags.contains(StyleFlags::CHILDREN_CHANGED) || flags.contains(StyleFlags::EMPTY_CHANGED)
+        {
             for index in self.element_indexes(element) {
                 index.sets.empty_changed(&mut invalidated);
             }
@@ -2327,8 +2357,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             || found.subtree
             || hinted
             || (by_position && self.sibling_mode() == Mode::Subtree);
-        // Its children changed: its `:empty`.
-        let empty = flags.contains(StyleFlags::CHILDREN_CHANGED)
+        // Its children changed (or a child text toggled empty/non-empty): its `:empty`.
+        let empty = (flags.contains(StyleFlags::CHILDREN_CHANGED)
+            || flags.contains(StyleFlags::EMPTY_CHANGED))
             && selector_flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR);
         // One whose position changed: an element's or shadow root's
         // children's change chooses it or not (`children_to_restyle`); a

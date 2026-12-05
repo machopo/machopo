@@ -242,8 +242,10 @@ fn stops(gradient: SvgElement<'_, '_>) -> Vec<(f32, Color)> {
             let style = stop
                 .computed_style()
                 .unwrap_or_else(|| Arc::new(ComputedStyle::initial()));
-            let color = style.resolve(style.svg.stop_color);
-            let alpha = base::numerics::clamp_round(f32::from(color.a) * style.svg.stop_opacity);
+            let color = style.resolve(style.svg_non_inherited.stop_color);
+            let alpha = base::numerics::clamp_round(
+                f32::from(color.a) * style.svg_non_inherited.stop_opacity,
+            );
             (offset, Color { a: alpha, ..color })
         })
         .collect()

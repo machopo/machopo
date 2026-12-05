@@ -2974,8 +2974,9 @@ impl<'gc> Cx<'_, 'gc> {
             let old = self.character_data_of(node).data.get().borrow().utf16_len();
             self.live_ranges_data_replaced(node, 0, utf16_u32(old), utf16_u32(utf16_len(data)));
         }
+        let was_empty = self.character_data_of(node).data.get().borrow().is_empty();
         *self.character_data_of(node).data.get().borrow_mut() = DomString::new(data);
-        self.data_changed(node);
+        self.data_changed(node, was_empty != data.is_empty());
     }
 
     /// DOM's "replace data": `count` UTF-16 code units of a character data
@@ -3001,9 +3002,11 @@ impl<'gc> Cx<'_, 'gc> {
                 utf16_u32(utf16_len(data)),
             );
         }
+        let was_empty = old.is_empty();
         let new = old.utf16_splice(offset, count, data);
+        let is_empty = new.is_empty();
         *self.character_data_of(node).data.get().borrow_mut() = DomString::from(new);
-        self.data_changed(node);
+        self.data_changed(node, was_empty != is_empty);
     }
 
     /// `more` appended to a character data node's data (the parser's text
@@ -3015,10 +3018,12 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn append_data(&self, node: NodeRef<'gc>, more: &str) {
         let data = self.character_data_of(node);
         let mut data = data.data.get().borrow_mut();
+        let was_empty = data.is_empty();
         let joined = format!("{}{more}", data.to_str());
+        let is_empty = joined.is_empty();
         *data = DomString::from(joined);
         drop(data);
-        self.data_changed(node);
+        self.data_changed(node, was_empty != is_empty);
     }
 
     /// `textContent`'s getter: a character data node's data; an element's

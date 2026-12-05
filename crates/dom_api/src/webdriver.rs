@@ -248,7 +248,8 @@ pub fn answer<'gc>(
                 .ok_or(WebDriverQueryError::NothingToCapture)
         }
         WebDriverQuery::Viewport => {
-            let size = viewport(cx, document)
+            let size = cx
+                .with_all_layout(document, |layout| layout.viewport())
                 .ok_or(WebDriverQueryError::NotShown)?
                 .size;
             let origin = point_in_top(cx, document, PointF::new(0.0, 0.0))
@@ -302,7 +303,7 @@ fn point_in_top<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>, point: PointF)
         return Some(point);
     }
     let id = cx.node_id(document);
-    cx.with_layout(top, |layout| layout.point_from_frame(id, point))
+    cx.with_all_layout(top, |layout| layout.point_from_frame(id, point))
         .flatten()
 }
 
@@ -383,9 +384,9 @@ fn in_view_center<'gc>(
         center
     } else {
         let id = cx.node_id(document);
-        cx.with_layout(top, |layout| layout.point_in_frame(id, center))??
+        cx.with_all_layout(top, |layout| layout.point_in_frame(id, center))??
     };
-    cx.with_layout(document, |layout| layout.elements_at(at))?
+    cx.with_all_layout(document, |layout| layout.elements_at(at))?
         .into_iter()
         .any(|hit| is_inclusive_ancestor(cx, element, hit))
         .then_some(center)

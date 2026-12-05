@@ -657,3 +657,18 @@ fn the_presentation_attribute_cache_starts_again() {
     let page = Page::new(&format!("<svg>{rects}</svg>"));
     assert_eq!(page.engine.presentation_attributes_for_testing(), 1);
 }
+
+#[test]
+fn inherited_svg_change_propagates_to_children() {
+    let mut page = Page::new("<svg><g id=g fill=red><rect id=r></rect></g></svg>");
+    assert_eq!(
+        computed_value(&page.style("r"), "fill").unwrap(),
+        "rgb(255, 0, 0)"
+    );
+    page.with("g", |cx, g| cx.set_attribute(g, "fill", "blue"));
+    page.recalc();
+    assert_eq!(
+        computed_value(&page.style("r"), "fill").unwrap(),
+        "rgb(0, 0, 255)"
+    );
+}

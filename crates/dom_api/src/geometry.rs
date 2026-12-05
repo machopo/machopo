@@ -695,7 +695,7 @@ fn hit_at<'gc>(
     point: PointF,
     in_viewport_only: bool,
 ) -> Option<Hit> {
-    cx.with_layout(document, |layout| {
+    cx.with_all_layout(document, |layout| {
         let size = layout.viewport().size;
         if in_viewport_only
             && !((0.0..size.width).contains(&point.x) && (0.0..size.height).contains(&point.y))
@@ -823,7 +823,7 @@ fn elements_at<'gc>(
     point: PointF,
 ) -> Vec<NodeRef<'gc>> {
     let Some(hits) = cx
-        .with_layout(document, |layout| {
+        .with_all_layout(document, |layout| {
             let size = layout.viewport().size;
             ((0.0..size.width).contains(&point.x) && (0.0..size.height).contains(&point.y))
                 .then(|| layout.elements_at(point))

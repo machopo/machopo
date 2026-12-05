@@ -4817,8 +4817,10 @@ pub fn apply(
         (Stroke, Value::Paint(v)) => style.svg_mut().stroke = v.compute(cx),
         (FillOpacity, Value::Opacity(v)) => style.svg_mut().fill_opacity = v.clamp(0.0, 1.0),
         (StrokeOpacity, Value::Opacity(v)) => style.svg_mut().stroke_opacity = v.clamp(0.0, 1.0),
-        (StopColor, Value::Color(v)) => style.svg_mut().stop_color = v.compute(cx),
-        (StopOpacity, Value::Opacity(v)) => style.svg_mut().stop_opacity = v.clamp(0.0, 1.0),
+        (StopColor, Value::Color(v)) => style.svg_non_inherited_mut().stop_color = v.compute(cx),
+        (StopOpacity, Value::Opacity(v)) => {
+            style.svg_non_inherited_mut().stop_opacity = v.clamp(0.0, 1.0)
+        }
         (FillRule, Value::FillRule(v)) => style.svg_mut().fill_rule = v,
         (ClipRule, Value::FillRule(v)) => style.svg_mut().clip_rule = v,
         (TextAnchor, Value::TextAnchor(v)) => style.svg_mut().text_anchor = v,
@@ -4835,14 +4837,16 @@ pub fn apply(
         (StrokeDashoffset, Value::LengthPercentage(v)) => {
             style.svg_mut().stroke_dashoffset = v.compute(cx)
         }
-        (Cx, Value::LengthPercentage(v)) => style.svg_mut().cx = v.compute(cx),
-        (Cy, Value::LengthPercentage(v)) => style.svg_mut().cy = v.compute(cx),
-        (R, Value::LengthPercentage(v)) => style.svg_mut().r = v.compute(cx),
-        (Rx, Value::AutoOr(v)) => style.svg_mut().rx = auto_or(v),
-        (Ry, Value::AutoOr(v)) => style.svg_mut().ry = auto_or(v),
-        (X, Value::LengthPercentage(v)) => style.svg_mut().x = v.compute(cx),
-        (Y, Value::LengthPercentage(v)) => style.svg_mut().y = v.compute(cx),
-        (D, Value::Path(v)) => style.svg_mut().d = v.map(|segments| absolute_path(&segments)),
+        (Cx, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().cx = v.compute(cx),
+        (Cy, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().cy = v.compute(cx),
+        (R, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().r = v.compute(cx),
+        (Rx, Value::AutoOr(v)) => style.svg_non_inherited_mut().rx = auto_or(v),
+        (Ry, Value::AutoOr(v)) => style.svg_non_inherited_mut().ry = auto_or(v),
+        (X, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().x = v.compute(cx),
+        (Y, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().y = v.compute(cx),
+        (D, Value::Path(v)) => {
+            style.svg_non_inherited_mut().d = v.map(|segments| absolute_path(&segments))
+        }
         (Visibility, Value::Visibility(v)) => style.visibility = v,
         (WebkitTextSecurity, Value::TextSecurity(v)) => {
             style.rare_inherited_mut().text_security = v
@@ -5255,22 +5259,24 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextAnchor => to.svg_mut().text_anchor = from.svg.text_anchor,
         Stroke => to.svg_mut().stroke = from.svg.stroke.clone(),
         StrokeOpacity => to.svg_mut().stroke_opacity = from.svg.stroke_opacity,
-        StopColor => to.svg_mut().stop_color = from.svg.stop_color,
-        StopOpacity => to.svg_mut().stop_opacity = from.svg.stop_opacity,
+        StopColor => to.svg_non_inherited_mut().stop_color = from.svg_non_inherited.stop_color,
+        StopOpacity => {
+            to.svg_non_inherited_mut().stop_opacity = from.svg_non_inherited.stop_opacity
+        }
         StrokeWidth => to.svg_mut().stroke_width = from.svg.stroke_width,
         StrokeLinecap => to.svg_mut().stroke_linecap = from.svg.stroke_linecap,
         StrokeLinejoin => to.svg_mut().stroke_linejoin = from.svg.stroke_linejoin,
         StrokeMiterlimit => to.svg_mut().stroke_miterlimit = from.svg.stroke_miterlimit,
         StrokeDasharray => to.svg_mut().stroke_dasharray = from.svg.stroke_dasharray.clone(),
         StrokeDashoffset => to.svg_mut().stroke_dashoffset = from.svg.stroke_dashoffset,
-        Cx => to.svg_mut().cx = from.svg.cx,
-        Cy => to.svg_mut().cy = from.svg.cy,
-        R => to.svg_mut().r = from.svg.r,
-        Rx => to.svg_mut().rx = from.svg.rx,
-        Ry => to.svg_mut().ry = from.svg.ry,
-        X => to.svg_mut().x = from.svg.x,
-        Y => to.svg_mut().y = from.svg.y,
-        D => to.svg_mut().d = from.svg.d.clone(),
+        Cx => to.svg_non_inherited_mut().cx = from.svg_non_inherited.cx,
+        Cy => to.svg_non_inherited_mut().cy = from.svg_non_inherited.cy,
+        R => to.svg_non_inherited_mut().r = from.svg_non_inherited.r,
+        Rx => to.svg_non_inherited_mut().rx = from.svg_non_inherited.rx,
+        Ry => to.svg_non_inherited_mut().ry = from.svg_non_inherited.ry,
+        X => to.svg_non_inherited_mut().x = from.svg_non_inherited.x,
+        Y => to.svg_non_inherited_mut().y = from.svg_non_inherited.y,
+        D => to.svg_non_inherited_mut().d = from.svg_non_inherited.d.clone(),
         Visibility => to.visibility = from.visibility,
         WebkitTextSecurity => {
             to.rare_inherited_mut().text_security = from.rare_inherited.text_security

@@ -432,6 +432,23 @@ pub(crate) fn text_link_colors<'gc>(
     cx: &Cx<'_, 'gc>,
     document: NodeRef<'gc>,
 ) -> css::values::TextLinkColors {
+    let defaults = css::values::TextLinkColors::DEFAULT;
+    if !cx.has_seen_link_colors() {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            text_link_colors_slow(cx, document),
+            defaults,
+            "body link/alink present without LINK_COLORS_SEEN"
+        );
+        return defaults;
+    }
+    text_link_colors_slow(cx, document)
+}
+
+fn text_link_colors_slow<'gc>(
+    cx: &Cx<'_, 'gc>,
+    document: NodeRef<'gc>,
+) -> css::values::TextLinkColors {
     use names::local;
     let children =
         |node| std::iter::successors(cx.first_child(node), |&child| cx.next_sibling(child));

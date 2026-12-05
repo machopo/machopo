@@ -28,7 +28,7 @@
 - **現有 5 個 `Arc` 群組估算大小**：
   - `FontDescription`（23 欄位）：**136 B**
   - `RareInherited`（24 欄位）：**176 B**
-  - `SvgStyle`（23 欄位，混裝 13 繼承 + 10 非繼承）：**216 B**（拆開後 `SvgInherited` **112 B**、`SvgGeometry` **112 B**）
+  - `SvgStyle`（23 欄位，混裝 13 繼承 + 10 非繼承）：**216 B**（拆開後 `SvgInherited` **112 B**、`SvgNonInherited` **112 B**）
   - `Backgrounds`（8 × `Arc<[_]>`）：**128 B**
   - `RareNonInherited`（41 欄位）：**904 B**（內含 `Animations` 176 B、`BorderImage` 152 B、`grid_*` ~224 B、`border_radius` 96 B）
 
@@ -40,7 +40,7 @@
    - Soundness 檢查：`clamp_css_length`、`css::calc::{censor, clamp_angle}`、`FontSize::compute` 皆已將進入 `ComputedStyle` 的 `NaN` 歸零，且 `same_inherited` 本來就對 `font`/`rare_inherited`/`svg` 使用 `Arc::ptr_eq`，手寫 `PartialEq` 先做 `Arc::ptr_eq` 安全無虞。
 2. **`SvgStyle::inherit` 每次 `cascade_start` 白做 heap 配置**：
    - `ComputedStyle::inherit` 對每個元素呼叫 `SvgStyle::inherit(&parent.svg)`，其展開 `..Self::initial()` 內的 `stroke_dasharray: Arc::new([])` 每次都在 heap 配置 16 B `ArcInner` 又立刻 drop（隨即被 `parent.stroke_dasharray.clone()` 覆蓋），再在 stack 建構 216 B `SvgStyle` 並逐欄比對 `svg == *parent.svg`。
-   - 拆分為 `SvgInherited` + `SvgGeometry` 後，繼承退化為單純 `parent.svg_inherited.clone()` 與 `INITIAL.svg_geometry.clone()`。
+   - 拆分為 `SvgInherited` + `SvgNonInherited` 後，繼承退化為單純 `parent.svg.clone()` 與 `INITIAL.svg_non_inherited.clone()`。
 
 ### 3. 全工作區非測試 `src/` 呼叫點精確統計（總計 1,469 處）
 
@@ -106,7 +106,7 @@
 
 | 項目 | Chrome / Blink | Firefox / Stylo | Safari / WebKit | Ladybird | RFC 0157 設計 |
 | --- | --- | --- | --- | --- | --- |
-| **`ComputedStyle` 分組** | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Visual`/`Rare`/`SVG`） | ~25 組 `Arc` style struct（全外移，含獨立 `InheritedSVG`/`SVG`） | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Rare`/`SVG`） | CoW `StyleGroups`（全外移） | **2A-a**：核心內聯＋分組 `Arc`（本體 584 → ~152–176 B）＋`SvgInherited`/`SvgGeometry` 分離 |
+| **`ComputedStyle` 分組** | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Visual`/`Rare`/`SVG`） | ~25 組 `Arc` style struct（全外移，含獨立 `InheritedSVG`/`SVG`） | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Rare`/`SVG`） | CoW `StyleGroups`（全外移） | **2A-a**：核心內聯＋分組 `Arc`（本體 584 → ~152–176 B）＋`SvgInherited`/`SvgNonInherited` 分離 |
 | **樣式比對短路** | `DataRef::operator==` 先比指標 | `Arc::ptr_eq` 短路 | `DataRef::operator==` 先比指標 | 群組指標短路 | **1A-a**：手寫 `ComputedStyle::PartialEq` 先跑 `Arc::ptr_eq` |
 | **快取 partial hit / 群組去重** | `MatchedPropertiesCache` 單表 full + partial hit（key 不含 parent） | Rule Tree 分離繼承與 reset | `MatchedDeclarationsCache` 支援 non-inherited partial hit | 兩階段 MDC＋跨元素 **`GroupCache`** | **3A-a + 3B-a**：MPC 單表 full + partial hit，並實測評估 `GroupCache` |
 | **SVG Presentation Hints** | 整元素 `PresentationAttributeCache`＋元素快取＋快速解析 | 內建快速解析 | 整元素 `PresentationAttributeCache`＋快速解析 | 靜態／預解析值免大宣告中介 | **4A-a**：`Value` 瘦身、無單位數值快路徑、整元素／元素快取與 `<path d>` 單趟絕對化 |

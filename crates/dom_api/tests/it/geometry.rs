@@ -57,6 +57,9 @@ pub(crate) struct Fake {
     pub(crate) over_text: bool,
     /// What a key scrolls: whether it moves anything.
     pub(crate) key_scrolls: bool,
+    /// Distinguishes full-tree (`"all"`) vs selected-chain (`"selected"`)
+    /// layout flushes.
+    pub(crate) flush_kinds: Vec<&'static str>,
 }
 
 impl FrameLayout for Fake {
@@ -80,6 +83,15 @@ impl FrameLayout for Fake {
 
     fn update_style_and_layout(&mut self, _: &Cx<'_, '_>) {
         self.log.borrow_mut().push("layout".to_owned());
+        self.flush_kinds.push("all");
+        if let Some(width) = self.unknown_width.take() {
+            self.viewport.size.width = width;
+        }
+    }
+
+    fn update_style_and_layout_for_selected(&mut self, _: &Cx<'_, '_>) {
+        self.log.borrow_mut().push("layout".to_owned());
+        self.flush_kinds.push("selected");
         if let Some(width) = self.unknown_width.take() {
             self.viewport.size.width = width;
         }
@@ -289,6 +301,7 @@ pub(crate) fn page(quirks: bool, children: &[&str]) -> (TestDom, Vec<Rc<NodeRoot
         unselectable: Vec::new(),
         over_text: false,
         key_scrolls: true,
+        flush_kinds: Vec::new(),
     })));
     (dom, nodes, log)
 }
@@ -1016,4 +1029,46 @@ fn the_windows_viewport() {
         "whole CSS px, toward 0"
     );
     assert!(log.borrow().is_empty(), "no layout: {:?}", log.borrow());
+}
+
+#[test]
+fn single_frame_queries_flush_selected_and_hit_tests_flush_all() {
+    let (mut dom, nodes, _) = page(false, &["div"]);
+    let div = nodes[3].clone();
+    let doc = nodes[0].clone();
+    let _ = call(
+        &mut dom,
+        &div,
+        "Element",
+        "clientWidth",
+        MemberKind::Getter,
+        &[],
+    );
+    let _ = call(
+        &mut dom,
+        &div,
+        "Element",
+        "getBoundingClientRect",
+        MemberKind::Method,
+        &[],
+    );
+    let _ = call(
+        &mut dom,
+        &doc,
+        "Document",
+        "elementFromPoint",
+        MemberKind::Method,
+        &[Arg::Number(5.0), Arg::Number(5.0)],
+    );
+    let _ = call(
+        &mut dom,
+        &doc,
+        "Document",
+        "elementsFromPoint",
+        MemberKind::Method,
+        &[Arg::Number(5.0), Arg::Number(5.0)],
+    );
+    let mut kinds = Vec::new();
+    fake(&dom, |f| kinds = f.flush_kinds.clone());
+    assert_eq!(kinds, ["selected", "selected", "all", "all"]);
 }

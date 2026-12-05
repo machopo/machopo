@@ -208,6 +208,13 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Whether `element`'s animations moved on since style last looked
+    /// (its style is their values at an earlier time), without clearing.
+    pub fn animations_moved_on(&self, element: NodeRef<'gc>) -> bool {
+        self.element_animations(element)
+            .is_some_and(|data| data.moved_on.get())
+    }
+
+    /// Whether `element`'s animations moved on since style last looked
     /// (its style is their values at an earlier time); cleared.
     pub fn take_animations_moved_on(&self, element: NodeRef<'gc>) -> bool {
         self.element_animations(element)

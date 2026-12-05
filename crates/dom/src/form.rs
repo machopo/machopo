@@ -60,57 +60,64 @@ pub(crate) const TEXTAREA: u8 = 1 << 7;
 /// became a radio button. An input or a textarea was made: connected
 /// subtrees are looked at for controls whose UA shadow tree is to be built
 /// (`ua_shadow`; not a bit `form_inserted` reads).
-const FORMS_SEEN: u16 = 1 << 0;
-const FIELDSETS_SEEN: u16 = 1 << 1;
-pub(crate) const RADIOS_SEEN: u16 = 1 << 2;
-pub(crate) const CONTROLS_SEEN: u16 = 1 << 3;
+const FORMS_SEEN: u32 = 1 << 0;
+const FIELDSETS_SEEN: u32 = 1 << 1;
+pub(crate) const RADIOS_SEEN: u32 = 1 << 2;
+pub(crate) const CONTROLS_SEEN: u32 = 1 << 3;
 /// A select was made: subtrees inserted and removed are looked at for
 /// options (`select`).
-pub(crate) const SELECTS_SEEN: u16 = 1 << 4;
+pub(crate) const SELECTS_SEEN: u32 = 1 << 4;
 /// A `<picture>` was made: what is inserted into and removed from one is
 /// looked at for `<img>`s and `<source>`s (`image`, out of line in
 /// `form_inserted` and `form_removed`).
-pub(crate) const PICTURES_SEEN: u16 = 1 << 5;
+pub(crate) const PICTURES_SEEN: u32 = 1 << 5;
 /// An `<iframe>` was made: what is connected, removed and changed is
 /// looked at for iframes (`frame`; the word insertion reads for
 /// `CONTROLS_SEEN` already).
-pub(crate) const IFRAMES_SEEN: u16 = 1 << 6;
+pub(crate) const IFRAMES_SEEN: u32 = 1 << 6;
 /// A live range or a node iterator was made: inserting, removing and
 /// changing data look at their document's (`range`, `traversal`).
-pub(crate) const LIVE_SEEN: u16 = 1 << 7;
+pub(crate) const LIVE_SEEN: u32 = 1 << 7;
 /// A script element was made that may run as it is inserted (not
 /// parser-inserted, not already started: script made it, or the parser
 /// left one unprepared): what is connected is looked at for script
 /// elements, what is inserted into a connected one too (`script`; the
 /// word insertion reads for `IFRAMES_SEEN` already, one test for both).
 /// The parser's scripts don't set it.
-pub(crate) const SCRIPTS_SEEN: u16 = 1 << 8;
+pub(crate) const SCRIPTS_SEEN: u32 = 1 << 8;
 /// A `<link>` was given a `rel` with `modulepreload`: what is connected,
 /// and its attributes changed while connected, are looked at for such
 /// links (`script`; the word the iframes' checks read, one test for all).
-pub(crate) const PRELOADS_SEEN: u16 = 1 << 9;
+pub(crate) const PRELOADS_SEEN: u32 = 1 << 9;
 /// A `<base>` was made: what is connected, removed and changed is looked
 /// at for them (`base`; the word the iframes' checks read).
-pub(crate) const BASES_SEEN: u16 = 1 << 10;
+pub(crate) const BASES_SEEN: u32 = 1 << 10;
 /// An HTML `embed`, `form`, `iframe`, `img` or `object` was given a
 /// `name`: what is connected and removed is looked at for their names
 /// (`ids`' tables for the window's named access).
-pub(crate) const NAMES_SEEN: u16 = 1 << 11;
+pub(crate) const NAMES_SEEN: u32 = 1 << 11;
 /// An element was given an `autofocus` attribute: what is connected is
 /// looked at for it (`frame`'s connection steps; the word they read).
-pub(crate) const AUTOFOCUS_SEEN: u16 = 1 << 12;
+pub(crate) const AUTOFOCUS_SEEN: u32 = 1 << 12;
 /// An element was given an `http-equiv` attribute: what is connected, and
 /// its attributes changed while connected, are looked at for a
 /// `<meta http-equiv="content-language">` (`language`; few pages have one,
 /// most a `<meta>`).
-pub(crate) const PRAGMAS_SEEN: u16 = 1 << 13;
+pub(crate) const PRAGMAS_SEEN: u32 = 1 << 13;
 /// An element was given a `dir` attribute, or a `<bdi>` was made: what is
 /// inserted, removed and changed is looked at for directionality
 /// (`directionality`); until then every element's is `ltr`.
-pub(crate) const DIRS_SEEN: u16 = 1 << 14;
+pub(crate) const DIRS_SEEN: u32 = 1 << 14;
 /// An element was given a `contenteditable` attribute: until then every HTML
 /// element's editability is `Inherit` and no node is editable (`editing`).
-pub(crate) const EDITING_SEEN: u16 = 1 << 15;
+pub(crate) const EDITING_SEEN: u32 = 1 << 15;
+/// An element was given a `link` or `alink` attribute: until then every
+/// document's text link colors are the defaults (`TextLinkColors::DEFAULT`).
+pub(crate) const LINK_COLORS_SEEN: u32 = 1 << 16;
+
+/// Bits in `FormState::seen` that require walking inserted/removed subtrees
+/// for form ownership, fieldset disabled state, radio groups, or select options.
+const FORM_SUBTREE_SEEN: u32 = FORMS_SEEN | FIELDSETS_SEEN | RADIOS_SEEN | SELECTS_SEEN;
 
 /// `FormAssociation::ancestor_disabled`'s.
 const UNKNOWN: u8 = 0;
@@ -223,7 +230,7 @@ pub(crate) struct FormState {
     /// What has been seen (`FORMS_SEEN`, `FIELDSETS_SEEN`, `RADIOS_SEEN`):
     /// from then on, subtrees inserted and removed are looked at for it.
     /// Never unset.
-    pub(crate) seen: Cell<u16>,
+    pub(crate) seen: Cell<u32>,
     /// The listed elements with a `form` attribute (by id, weak): reset
     /// when an id may name another form, as a connected subtree comes or
     /// goes or an id changes (Blink's `IdTargetObserver` finds those an id
@@ -272,12 +279,12 @@ impl<'gc> Cx<'_, 'gc> {
         self.form_kind(node) & FORM != 0
     }
 
-    pub(crate) fn see(&self, seen: u16) {
+    pub(crate) fn see(&self, seen: u32) {
         let state = &self.changes.forms.seen;
         state.set(state.get() | seen);
     }
 
-    pub(crate) fn has_seen(&self, seen: u16) -> bool {
+    pub(crate) fn has_seen(&self, seen: u32) -> bool {
         self.changes.forms.seen.get() & seen != 0
     }
 
@@ -500,7 +507,7 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         next: Option<NodeRef<'gc>>,
     ) {
-        if self.changes.forms.seen.get() & !CONTROLS_SEEN != 0 {
+        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN) != 0 {
             self.form_subtree_inserted(parent, node, next);
         }
     }
@@ -517,7 +524,7 @@ impl<'gc> Cx<'_, 'gc> {
         if self.has_seen(PICTURES_SEEN) {
             self.picture_children_changed(parent, node, next);
         }
-        if self.changes.forms.seen.get() & !(CONTROLS_SEEN | PICTURES_SEEN) == 0 {
+        if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
         let (forms, fieldsets, radios) = (
@@ -585,7 +592,7 @@ impl<'gc> Cx<'_, 'gc> {
         next: Option<NodeRef<'gc>>,
         was_connected: bool,
     ) {
-        if self.changes.forms.seen.get() & !CONTROLS_SEEN != 0 {
+        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN) != 0 {
             self.form_subtree_removed(parent, node, next, was_connected);
         }
     }
@@ -603,7 +610,7 @@ impl<'gc> Cx<'_, 'gc> {
         if self.has_seen(PICTURES_SEEN) {
             self.picture_children_changed(parent, node, next);
         }
-        if self.changes.forms.seen.get() & !(CONTROLS_SEEN | PICTURES_SEEN) == 0 {
+        if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
         let fieldsets = self.has_seen(FIELDSETS_SEEN);

@@ -1242,71 +1242,131 @@ impl FrameView {
         viewport: SizeF,
         device_scale_factor: f32,
     ) {
+        self.update_style_and_layout_inner(cx, token, text, viewport, device_scale_factor, None);
+    }
+
+    /// Style and layout brought up to date only along the ancestor chain from
+    /// this view down to `document` (Blink's
+    /// `Document::UpdateStyleAndLayoutTreeForNode`): skips unrelated sibling
+    /// iframes and any child iframes below `document`.
+    pub(crate) fn update_style_and_layout_for(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        token: &mut LocalToken,
+        text: &mut TextContext,
+        viewport: SizeF,
+        device_scale_factor: f32,
+        document: NodeId,
+    ) {
+        self.update_style_and_layout_inner(
+            cx,
+            token,
+            text,
+            viewport,
+            device_scale_factor,
+            Some(document),
+        );
+    }
+
+    fn update_style_and_layout_inner(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        token: &mut LocalToken,
+        text: &mut TextContext,
+        viewport: SizeF,
+        device_scale_factor: f32,
+        target: Option<NodeId>,
+    ) {
         self.update_style_and_layout_only(cx, token, text, viewport, device_scale_factor);
-        // Each child frame's, at its iframe's content box (0×0 where the
-        // iframe has no box: Blink still styles and lays out such a frame
-        // of the same process); laid out again, the frames are pre-painted
-        // again.
-        let mut children = std::mem::take(&mut self.children);
-        for child in &mut children {
-            let child_viewport = child_viewport(
-                self.box_tree.as_ref(),
-                self.fragment.as_deref(),
-                child.owner,
-            );
-            child.scrolling_off = child.owner.is_some_and(|(owner, _)| {
-                cx.node_by_id(owner).is_some_and(|iframe| {
-                    cx.attribute_value_ns(iframe, None, "scrolling")
-                        .is_some_and(|value| scrolling_off(&value.borrow().to_str()))
-                })
-            });
-            let before = child.fragment.clone();
-            if child.viewport != child_viewport
-                && let Some((_, frame)) = child.owner
-            {
-                self.resized.push(frame);
+        if target != Some(self.document_node) {
+            // Each child frame's (or, when `target` is set, only the child
+            // frame whose subtree contains `target`), at its iframe's content
+            // box (0×0 where the iframe has no box: Blink still styles and
+            // lays out such a frame of the same process); laid out again, the
+            // frames are pre-painted again.
+            let mut children = std::mem::take(&mut self.children);
+            for child in &mut children {
+                if let Some(doc) = target
+                    && child.view_of(doc).is_none()
+                {
+                    continue;
+                }
+                let child_viewport = child_viewport(
+                    self.box_tree.as_ref(),
+                    self.fragment.as_deref(),
+                    child.owner,
+                );
+                child.scrolling_off = child.owner.is_some_and(|(owner, _)| {
+                    cx.node_by_id(owner).is_some_and(|iframe| {
+                        cx.attribute_value_ns(iframe, None, "scrolling")
+                            .is_some_and(|value| scrolling_off(&value.borrow().to_str()))
+                    })
+                });
+                let before = child.fragment.clone();
+                if child.viewport != child_viewport
+                    && let Some((_, frame)) = child.owner
+                {
+                    self.resized.push(frame);
+                }
+                // A child frame whose document isn't to be rendered yet (a sheet
+                // that blocks its rendering loads, or its parser hasn't made its
+                // body: `Cx::render_blocked`, asked now) is neither styled nor
+                // laid out, so it doesn't show unstyled (and its transitions
+                // don't start from that style), shown as it last was. Its
+                // viewport follows its iframe all the same, so its media
+                // queries see its size (Blink's child frame has it from its
+                // owner's layout before it is styled). The top-level frame's
+                // rendering waits as a whole (`RenderThread::render_blocked`).
+                if cx
+                    .node_by_id(child.document_node)
+                    .is_some_and(|document| cx.render_blocked(document))
+                {
+                    child.set_viewport_unstyled(child_viewport, device_scale_factor);
+                    if target.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                child.update_style_and_layout_inner(
+                    cx,
+                    token,
+                    text,
+                    child_viewport,
+                    device_scale_factor,
+                    target,
+                );
+                self.resized.append(&mut child.resized);
+                let laid_out = match (&before, &child.fragment) {
+                    (Some(before), Some(after)) => !Arc::ptr_eq(before, after),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if laid_out || child.paint_dirty {
+                    self.needs_pre_paint = true;
+                    self.paint_dirty = true;
+                }
+                // Scrolled alone: pre-painted again; painted again only if what
+                // moved isn't a layer (`containers_moved`,
+                // `apply_compositor_scroll`) or a sticky box in it stuck
+                // elsewhere (`paint`), as the top-level frame's scrolls are.
+                if child.needs_pre_paint || child.scroll.needs_pre_paint {
+                    self.needs_pre_paint = true;
+                }
+                // It is pre-painted and painted with this frame (`child_frames`),
+                // never on its own: what it needed, this frame does now.
+                child.paint_dirty = false;
+                child.needs_pre_paint = false;
+                child.scroll.needs_pre_paint = false;
+                if target.is_some() {
+                    break;
+                }
             }
-            // A child frame whose document isn't to be rendered yet (a sheet
-            // that blocks its rendering loads, or its parser hasn't made its
-            // body: `Cx::render_blocked`, asked now) is neither styled nor
-            // laid out, so it doesn't show unstyled (and its transitions
-            // don't start from that style), shown as it last was. Its
-            // viewport follows its iframe all the same, so its media
-            // queries see its size (Blink's child frame has it from its
-            // owner's layout before it is styled). The top-level frame's
-            // rendering waits as a whole (`RenderThread::render_blocked`).
-            if cx
-                .node_by_id(child.document_node)
-                .is_some_and(|document| cx.render_blocked(document))
-            {
-                child.set_viewport_unstyled(child_viewport, device_scale_factor);
-                continue;
-            }
-            child.update_style_and_layout(cx, token, text, child_viewport, device_scale_factor);
-            self.resized.append(&mut child.resized);
-            let laid_out = match (&before, &child.fragment) {
-                (Some(before), Some(after)) => !Arc::ptr_eq(before, after),
-                (None, None) => false,
-                _ => true,
-            };
-            if laid_out || child.paint_dirty {
-                self.needs_pre_paint = true;
-                self.paint_dirty = true;
-            }
-            // Scrolled alone: pre-painted again; painted again only if what
-            // moved isn't a layer (`containers_moved`,
-            // `apply_compositor_scroll`) or a sticky box in it stuck
-            // elsewhere (`paint`), as the top-level frame's scrolls are.
-            if child.needs_pre_paint || child.scroll.needs_pre_paint {
-                self.needs_pre_paint = true;
-            }
-            // It is pre-painted and painted with this frame (`child_frames`),
-            // never on its own: what it needed, this frame does now.
-            child.paint_dirty = false;
-            child.needs_pre_paint = false;
-            child.scroll.needs_pre_paint = false;
+            self.children = children;
         }
-        self.children = children;
+        self.finish_scrolls();
+    }
+
+    fn finish_scrolls(&mut self) {
         if let Some(fragment) = &self.fragment {
             for (_, element) in std::mem::take(&mut self.container_scrolls) {
                 if self
@@ -1516,13 +1576,26 @@ impl FrameView {
                 Some(tree) => {
                     // Anything flagged for the boxes: a change that only took
                     // content out (built nothing, shaped nothing) counts too.
-                    let flagged = cx.layout_tree_flags(document) != dom::LayoutTreeFlags::CLEAN;
-                    let update = tree.update(cx, token, document, text);
-                    flagged
-                        || update.full
-                        || update.built > 0
-                        || update.shaped > 0
-                        || update.restyled > 0
+                    // When the document has no layout tree flags, skip
+                    // `BoxTree::update` in release builds (debug builds verify
+                    // it produces an empty update).
+                    if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
+                        #[cfg(debug_assertions)]
+                        {
+                            let update = tree.update(cx, token, document, text);
+                            debug_assert!(
+                                !update.full
+                                    && update.built == 0
+                                    && update.shaped == 0
+                                    && update.restyled == 0,
+                                "clean document produced unexpected box tree update: {update:?}"
+                            );
+                        }
+                        false
+                    } else {
+                        let _ = tree.update(cx, token, document, text);
+                        true
+                    }
                 }
                 None => {
                     *box_tree = Some(BoxTree::build(cx, token, document, text));
@@ -3051,6 +3124,27 @@ impl dom_api::FrameLayout for Frame {
         } = self;
         shared.with_both(|token, text| {
             view.update_style_and_layout(cx, token, text, *viewport, *device_scale_factor);
+        });
+    }
+
+    fn update_style_and_layout_for_selected(&mut self, cx: &Cx<'_, '_>) {
+        let selected = self.selected;
+        let Self {
+            view,
+            shared,
+            viewport,
+            device_scale_factor,
+            ..
+        } = self;
+        shared.with_both(|token, text| {
+            view.update_style_and_layout_for(
+                cx,
+                token,
+                text,
+                *viewport,
+                *device_scale_factor,
+                selected,
+            );
         });
     }
 
@@ -6199,5 +6293,187 @@ mod tests {
                 embed_token: embed_vis_new,
             })
         );
+    }
+
+    #[test]
+    fn update_style_and_layout_for_updates_only_target_chain_and_skips_clean_box_tree() {
+        use dom_api::FrameId;
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <iframe id=fa style='display: block; width: 100px; height: 50px; border: 0'></iframe>\
+             <iframe id=fb style='display: block; width: 100px; height: 50px; border: 0'></iframe>",
+        );
+        let top = page.view.document.clone();
+        let top_node = page.view.document_node;
+        let (iframe_a, iframe_b) = page.dom.read(|cx| {
+            let doc = top.get(cx.gc);
+            (
+                cx.node_id(cx.element_by_id(doc, "fa").unwrap()),
+                cx.node_id(cx.element_by_id(doc, "fb").unwrap()),
+            )
+        });
+        let make_child = |page: &mut Page, html: &str| {
+            let document = html::parser::parse_document(&mut page.dom, html, true)
+                .root()
+                .clone();
+            let node = page.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+            (
+                FrameView::new(
+                    document,
+                    node,
+                    DocumentId::default(),
+                    gfx::SystemColors::DEFAULT,
+                ),
+                node,
+            )
+        };
+        let (view_a, node_a) = make_child(
+            &mut page,
+            "<!doctype html><body style='margin: 0'><div id=a style='width: 10px; height: 10px'></div>",
+        );
+        let (view_b, node_b) = make_child(
+            &mut page,
+            "<!doctype html><body style='margin: 0'><div id=b style='width: 10px; height: 10px'></div>",
+        );
+        page.view
+            .show_child(None, view_a.into_child(FrameId(1), iframe_a));
+        page.view
+            .show_child(None, view_b.into_child(FrameId(2), iframe_b));
+        page.update(SIZE, 1.0);
+
+        let width_of = |page: &Page, doc_node: NodeId, id: &str| {
+            let view = page.view.view_of(doc_node).unwrap();
+            let elem = page
+                .dom
+                .read(|cx| cx.node_id(cx.element_by_id(view.document.get(cx.gc), id).unwrap()));
+            view.element_box(elem).unwrap().border_box.width
+        };
+        assert_eq!(width_of(&page, node_a, "a"), 10.0);
+        assert_eq!(width_of(&page, node_b, "b"), 10.0);
+
+        // Mutate both iframes, then update only iframe A's chain: A updates,
+        // unrelated sibling B stays dirty and retains its old layout box.
+        let doc_a = page.view.view_of(node_a).unwrap().document.clone();
+        let doc_b = page.view.view_of(node_b).unwrap().document.clone();
+        page.dom.mutate(|cx| {
+            let a = cx.element_by_id(doc_a.get(cx.gc), "a").unwrap();
+            cx.set_attribute(a, "style", "width: 40px; height: 10px");
+            let b = cx.element_by_id(doc_b.get(cx.gc), "b").unwrap();
+            cx.set_attribute(b, "style", "width: 70px; height: 10px");
+        });
+        let top_frag_before = page.view.fragment.clone().unwrap();
+        let b_frag_before = page.view.view_of(node_b).unwrap().fragment.clone().unwrap();
+        assert!(
+            page.view.box_tree.as_ref().unwrap().last_layout().laid_out > 0,
+            "initial layout laid out top-level boxes"
+        );
+        page.dom.read(|cx| {
+            page.view.update_style_and_layout_for(
+                cx,
+                &mut page.token,
+                &mut page.text,
+                SIZE,
+                1.0,
+                node_a,
+            );
+        });
+        assert_eq!(width_of(&page, node_a, "a"), 40.0);
+        assert_eq!(
+            width_of(&page, node_b, "b"),
+            10.0,
+            "sibling iframe B was skipped"
+        );
+        assert!(
+            Arc::ptr_eq(&top_frag_before, page.view.fragment.as_ref().unwrap()),
+            "clean parent fragment was reused"
+        );
+        assert!(
+            page.view.box_tree.as_ref().unwrap().last_layout().laid_out > 0,
+            "clean parent skipped BoxTree::update and BoxTree::layout"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &b_frag_before,
+                page.view
+                    .view_of(node_b)
+                    .unwrap()
+                    .fragment
+                    .as_ref()
+                    .unwrap()
+            ),
+            "sibling iframe B fragment was untouched"
+        );
+
+        // Mutate iframe A again, then update only iframe B (second child): B
+        // updates while earlier dirty sibling A is skipped.
+        page.dom.mutate(|cx| {
+            let a = cx.element_by_id(doc_a.get(cx.gc), "a").unwrap();
+            cx.set_attribute(a, "style", "width: 55px; height: 10px");
+        });
+        page.dom.read(|cx| {
+            page.view.update_style_and_layout_for(
+                cx,
+                &mut page.token,
+                &mut page.text,
+                SIZE,
+                1.0,
+                node_b,
+            );
+        });
+        assert_eq!(width_of(&page, node_b, "b"), 70.0);
+        assert_eq!(
+            width_of(&page, node_a, "a"),
+            40.0,
+            "earlier sibling iframe A was skipped when updating B"
+        );
+
+        // Mutate iframe B, then update top only: both child iframes stay skipped.
+        page.dom.mutate(|cx| {
+            let b = cx.element_by_id(doc_b.get(cx.gc), "b").unwrap();
+            cx.set_attribute(b, "style", "width: 85px; height: 10px");
+        });
+        page.dom.read(|cx| {
+            page.view.update_style_and_layout_for(
+                cx,
+                &mut page.token,
+                &mut page.text,
+                SIZE,
+                1.0,
+                top_node,
+            );
+        });
+        assert_eq!(width_of(&page, node_a, "a"), 40.0);
+        assert_eq!(width_of(&page, node_b, "b"), 70.0);
+
+        // Resizing iframe A in the parent and updating for A lays out the parent
+        // first so A gets its new viewport width, while B still stays skipped.
+        page.dom.mutate(|cx| {
+            let fa = cx.element_by_id(top.get(cx.gc), "fa").unwrap();
+            cx.set_attribute(
+                fa,
+                "style",
+                "display: block; width: 180px; height: 50px; border: 0",
+            );
+        });
+        page.dom.read(|cx| {
+            page.view.update_style_and_layout_for(
+                cx,
+                &mut page.token,
+                &mut page.text,
+                SIZE,
+                1.0,
+                node_a,
+            );
+        });
+        assert_eq!(page.view.view_of(node_a).unwrap().viewport.width, 180.0);
+        assert_eq!(width_of(&page, node_a, "a"), 55.0);
+        assert_eq!(width_of(&page, node_b, "b"), 70.0);
+
+        // Full update brings sibling B up to date.
+        page.dom.read(|cx| {
+            page.view
+                .update_style_and_layout(cx, &mut page.token, &mut page.text, SIZE, 1.0);
+        });
+        assert_eq!(width_of(&page, node_b, "b"), 85.0);
     }
 }

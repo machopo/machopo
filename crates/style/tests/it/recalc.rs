@@ -244,3 +244,129 @@ fn cascade_merges_hints_rules_inline_and_animation_keyframe_in_order() {
     let before = page.pseudo("t").and_then(|p| p.before).expect("::before");
     assert_eq!(before.color, Color::rgb(1, 2, 3));
 }
+
+#[test]
+fn text_emptiness_only_invalidates_empty_and_not_nth_child() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         #box:empty { color: rgb(255, 0, 0) }\
+         #box:empty + #sib { color: rgb(0, 255, 0) }\
+         #list > span:nth-child(2) { color: rgb(0, 0, 255) }\
+         </style>\
+         <div id=box>hello</div><p id=sib>s</p>\
+         <div id=list>hello<span id=c1>a</span><span id=c2>b</span></div>",
+    );
+    let box_before = page.style("box");
+    let sib_before = page.style("sib");
+    let c1_before = page.style("c1");
+    let c2_before = page.style("c2");
+
+    // Non-empty to non-empty text update must not restyle `:empty` or `:nth-child`.
+    page.with("box", |cx, b| {
+        let t = cx.first_child(b).unwrap();
+        cx.set_data(t, "world");
+    });
+    page.with("list", |cx, l| {
+        let t = cx.first_child(l).unwrap();
+        cx.set_data(t, "world");
+    });
+    page.recalc();
+    assert!(Arc::ptr_eq(&box_before, &page.style("box")));
+    assert!(Arc::ptr_eq(&sib_before, &page.style("sib")));
+    assert!(Arc::ptr_eq(&c1_before, &page.style("c1")));
+    assert!(Arc::ptr_eq(&c2_before, &page.style("c2")));
+
+    // Emptying text toggles `:empty` on `#box` and `#box:empty + #sib`,
+    // while `#list`'s text becoming empty must NOT restyle `:nth-child` children.
+    page.with("box", |cx, b| {
+        let t = cx.first_child(b).unwrap();
+        cx.set_data(t, "");
+    });
+    page.with("list", |cx, l| {
+        let t = cx.first_child(l).unwrap();
+        cx.set_data(t, "");
+    });
+    page.recalc();
+    assert_eq!(page.style("box").color, Color::rgb(255, 0, 0));
+    assert_eq!(page.style("sib").color, Color::rgb(0, 255, 0));
+    assert!(Arc::ptr_eq(&c1_before, &page.style("c1")));
+    assert!(Arc::ptr_eq(&c2_before, &page.style("c2")));
+
+    // Restoring non-empty text flips `:empty` and `:empty + #sib` back.
+    page.with("box", |cx, b| {
+        let t = cx.first_child(b).unwrap();
+        cx.set_data(t, "again");
+    });
+    page.recalc();
+    assert_ne!(page.style("box").color, Color::rgb(255, 0, 0));
+    assert_ne!(page.style("sib").color, Color::rgb(0, 255, 0));
+}
+
+#[test]
+fn clean_sibling_fast_path_skips_untouched_siblings_and_preserves_viewport_and_animations() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .red { color: rgb(255, 0, 0) }\
+         #vw { width: 50vw }\
+         #anim { width: 0px; transition: width 1s linear }\
+         #anim.wide { width: 100px }\
+         </style>\
+         <div id=clean>a</div><div id=vw>b</div><div id=dirty>c</div><div id=anim>d</div>",
+    );
+    let clean_before = page.style("clean");
+    let vw_before = page.style("vw");
+
+    // Mutate `#dirty` only: clean siblings take the fast path and keep their `Arc`.
+    page.with("dirty", |cx, d| cx.set_attribute(d, "class", "red"));
+    page.recalc();
+    assert!(Arc::ptr_eq(&clean_before, &page.style("clean")));
+    assert!(Arc::ptr_eq(&vw_before, &page.style("vw")));
+    assert_eq!(page.style("dirty").color, Color::rgb(255, 0, 0));
+
+    // A fresh engine styling an already-styled document still records
+    // `viewport_used` on clean `#vw` so a subsequent viewport resize updates it.
+    page.engine = style::StyleEngine::new();
+    page.engine.set_viewport(gfx::SizeF::new(400.0, 300.0), 1.0);
+    page.recalc();
+    page.with("dirty", |cx, d| cx.set_attribute(d, "class", ""));
+    page.recalc();
+    page.engine.set_viewport(gfx::SizeF::new(800.0, 300.0), 1.0);
+    page.recalc();
+    assert_eq!(
+        page.style("vw").width,
+        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(400.0))
+    );
+
+    // Once animations are seen, a clean sibling whose animation moved on must
+    // NOT be skipped by the fast path (and must not lose its `moved_on` bit).
+    page.with("anim", |cx, a| cx.set_attribute(a, "class", "wide"));
+    page.recalc();
+    let clean_mid = page.style("clean");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        cx.start_pending_animations(doc);
+        cx.tick_animations(doc, 500.0);
+    });
+    page.recalc();
+    assert!(Arc::ptr_eq(&clean_mid, &page.style("clean")));
+    assert_eq!(
+        page.style("anim").width,
+        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(50.0))
+    );
+}
+
+#[test]
+fn clean_sibling_fast_path_respects_sibling_descendant_invalidation() {
+    // Without debug verification (`verify == false`), an earlier sibling's
+    // sibling-descendant invalidation set (`siblings_below`) must still
+    // descend through a clean sibling element to restyle its matching child.
+    let mut sib_page = Page::new(
+        "<!doctype html><style>.on + .wrap .target { color: rgb(0, 128, 0) }</style>\
+         <div id=trig></div><div class=wrap><span id=target class=target>x</span></div>",
+    );
+    sib_page.engine.set_verify_for_testing(false);
+    assert_ne!(sib_page.style("target").color, Color::rgb(0, 128, 0));
+    sib_page.with("trig", |cx, t| cx.set_attribute(t, "class", "on"));
+    sib_page.recalc();
+    assert_eq!(sib_page.style("target").color, Color::rgb(0, 128, 0));
+}

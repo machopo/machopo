@@ -630,8 +630,10 @@ impl SourceNode {
             SourceKind::Hidden => SvgNodeKind::Hidden(self.lay_out_children(viewport)),
             // Placed at its `x` and `y`, after its own `transform`.
             SourceKind::Use(width, height) => {
-                content_transform =
-                    Transform::translate(units.x(style.svg.x), units.y(style.svg.y));
+                content_transform = Transform::translate(
+                    units.x(style.svg_non_inherited.x),
+                    units.y(style.svg_non_inherited.y),
+                );
                 SvgNodeKind::Container(
                     self.children
                         .iter()
@@ -649,8 +651,8 @@ impl SourceNode {
                     None => base,
                 };
                 let rect = RectF::new(
-                    units.x(style.svg.x),
-                    units.y(style.svg.y),
+                    units.x(style.svg_non_inherited.x),
+                    units.y(style.svg_non_inherited.y),
                     size_of(style.width, sized_by.and_then(|(w, _)| w), viewport.width),
                     size_of(style.height, sized_by.and_then(|(_, h)| h), viewport.height),
                 );
@@ -969,7 +971,7 @@ pub(crate) fn unrendered_shape_path(
 /// `LayoutSVGRect` and `LayoutSVGEllipse` keep these as their bounding
 /// boxes, whatever they draw). `None` for the other shapes.
 fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option<RectF> {
-    let svg = &style.svg;
+    let svg = &style.svg_non_inherited;
     let (rx, ry) = match kind {
         SourceKind::Rect => {
             let length = |size: Size, base: f32| match size {
@@ -1005,7 +1007,7 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
 
 /// A shape's path in its user space; `None` where it renders nothing.
 fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option<Path> {
-    let svg = &style.svg;
+    let svg = &style.svg_non_inherited;
     let mut path = Path::new();
     match kind {
         SourceKind::Rect => {
@@ -1094,7 +1096,7 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             return None;
         }
     }
-    Some(path.with_fill_rule(svg.fill_rule))
+    Some(path.with_fill_rule(style.svg.fill_rule))
 }
 
 fn auto_or(

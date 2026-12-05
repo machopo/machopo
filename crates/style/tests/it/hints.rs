@@ -257,7 +257,7 @@ fn svg_presentation_attributes() {
          <path id=p d='M0 0 L5 5'></path><animate id=a fill=freeze></animate><g id=g></g></svg>",
     );
     let circle = page.style("c");
-    assert_eq!(circle.svg.r, LengthPercentage::Px(5.0));
+    assert_eq!(circle.svg_non_inherited.r, LengthPercentage::Px(5.0));
     assert_eq!(circle.svg.fill, SvgPaint::Color(StyleColor::Rgba(GREEN)));
     assert_eq!(
         circle.svg.stroke_width,
@@ -265,13 +265,17 @@ fn svg_presentation_attributes() {
         "a rule wins over a presentation attribute"
     );
     let rect = page.style("r");
-    assert_eq!(rect.svg.r, LengthPercentage::Px(0.0), "no `r` on a rect");
+    assert_eq!(
+        rect.svg_non_inherited.r,
+        LengthPercentage::Px(0.0),
+        "no `r` on a rect"
+    );
     assert_eq!(rect.width, px(10.0));
-    assert_eq!(rect.svg.x, LengthPercentage::Px(2.0));
+    assert_eq!(rect.svg_non_inherited.x, LengthPercentage::Px(2.0));
     let none = page.style("g").svg.fill.clone();
     assert_eq!(rect.svg.fill, none, "nonsense ignored");
     assert!(!rect.transform.is_empty());
-    assert!(page.style("p").svg.d.is_some());
+    assert!(page.style("p").svg_non_inherited.d.is_some());
     assert_eq!(
         page.style("a").svg.fill,
         none,
@@ -279,7 +283,10 @@ fn svg_presentation_attributes() {
     );
     page.with("c", |cx, c| cx.set_attribute(c, "r", "9"));
     page.recalc();
-    assert_eq!(page.style("c").svg.r, LengthPercentage::Px(9.0));
+    assert_eq!(
+        page.style("c").svg_non_inherited.r,
+        LengthPercentage::Px(9.0)
+    );
 }
 
 #[test]

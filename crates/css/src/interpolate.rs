@@ -1541,7 +1541,10 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
         },
         FillOpacity => style.svg_mut().fill_opacity = style.svg.fill_opacity.clamp(0.0, 1.0),
         StrokeOpacity => style.svg_mut().stroke_opacity = style.svg.stroke_opacity.clamp(0.0, 1.0),
-        StopOpacity => style.svg_mut().stop_opacity = style.svg.stop_opacity.clamp(0.0, 1.0),
+        StopOpacity => {
+            style.svg_non_inherited_mut().stop_opacity =
+                style.svg_non_inherited.stop_opacity.clamp(0.0, 1.0)
+        }
         StrokeWidth => lp(&mut style.svg_mut().stroke_width),
         StrokeMiterlimit => {
             style.svg_mut().stroke_miterlimit = style.svg.stroke_miterlimit.max(1.0)
@@ -1551,9 +1554,9 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
             dashes.iter_mut().for_each(lp);
             style.svg_mut().stroke_dasharray = dashes.into();
         }
-        R => lp(&mut style.svg_mut().r),
-        Rx => lp_or_auto(&mut style.svg_mut().rx),
-        Ry => lp_or_auto(&mut style.svg_mut().ry),
+        R => lp(&mut style.svg_non_inherited_mut().r),
+        Rx => lp_or_auto(&mut style.svg_non_inherited_mut().rx),
+        Ry => lp_or_auto(&mut style.svg_non_inherited_mut().ry),
         BackgroundSize => {
             let mut sizes = style.backgrounds.background_size.to_vec();
             for size in &mut sizes {
@@ -1622,6 +1625,9 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
             field!(@ [backgrounds . $($f)+] [backgrounds_mut() . $($f)+])
         };
         (svg . $($f:tt)+) => { field!(@ [svg . $($f)+] [svg_mut() . $($f)+]) };
+        (svg_non_inherited . $($f:tt)+) => {
+            field!(@ [svg_non_inherited . $($f)+] [svg_non_inherited_mut() . $($f)+])
+        };
         ($($f:tt)+) => { field!(@ [$($f)+] [$($f)+]) };
     }
     match physical {
@@ -1792,16 +1798,16 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         StrokeDasharray => field!(svg.stroke_dasharray),
         StrokeDashoffset => field!(svg.stroke_dashoffset),
         TextAnchor => field!(svg.text_anchor),
-        StopColor => field!(svg.stop_color),
-        StopOpacity => field!(svg.stop_opacity),
-        Cx => field!(svg.cx),
-        Cy => field!(svg.cy),
-        R => field!(svg.r),
-        Rx => field!(svg.rx),
-        Ry => field!(svg.ry),
-        X => field!(svg.x),
-        Y => field!(svg.y),
-        D => field!(svg.d),
+        StopColor => field!(svg_non_inherited.stop_color),
+        StopOpacity => field!(svg_non_inherited.stop_opacity),
+        Cx => field!(svg_non_inherited.cx),
+        Cy => field!(svg_non_inherited.cy),
+        R => field!(svg_non_inherited.r),
+        Rx => field!(svg_non_inherited.rx),
+        Ry => field!(svg_non_inherited.ry),
+        X => field!(svg_non_inherited.x),
+        Y => field!(svg_non_inherited.y),
+        D => field!(svg_non_inherited.d),
         Visibility => field!(visibility),
         WebkitTextSecurity => field!(rare_inherited.text_security),
         PointerEvents => field!(pointer_events),
