@@ -449,6 +449,10 @@ pub struct LayoutUpdate {
     /// floats: next to some, or putting their own into the block
     /// formatting context they share (the cache keys on its inputs alone).
     pub laid_out_beside_floats: usize,
+    /// Times an inline formatting context's content was gone over for its
+    /// content widths: once for both, twice with atomic inlines (their
+    /// min-content and max-content widths differ), none when kept.
+    pub content_widths_measured: usize,
     /// Text clusters and glyphs placed (`text-overflow` needs them): the
     /// rest are placed when asked, by paint and hit testing.
     pub clusters_placed: usize,
@@ -1486,6 +1490,7 @@ impl BoxTree {
             lines_broken_for_fragments = self.last_layout.lines_broken_for_fragments,
             lines_broken_again_beside_floats = self.last_layout.lines_broken_again_beside_floats,
             laid_out_beside_floats = self.last_layout.laid_out_beside_floats,
+            content_widths_measured = self.last_layout.content_widths_measured,
             clusters_placed = self.last_layout.clusters_placed,
             glyphs_placed = self.last_layout.glyphs_placed,
             "layout"
@@ -4245,6 +4250,10 @@ impl AtomicInlines for InlineChildren<'_, '_, '_> {
         self.tree.count_line_break();
     }
 
+    fn count_content_widths(&mut self) {
+        self.tree.count_content_widths();
+    }
+
     fn count_line_broken_again(&mut self) {
         self.tree.count_line_broken_again();
     }
@@ -4308,6 +4317,11 @@ fn keyword_space(style: &ComputedStyle, space: AvailableSpace) -> AvailableSpace
 impl AtomicInlines for BoxTree {
     fn count_line_break(&mut self) {
         self.last_layout.lines_broken = self.last_layout.lines_broken.wrapping_add(1);
+    }
+
+    fn count_content_widths(&mut self) {
+        let update = &mut self.last_layout;
+        update.content_widths_measured = update.content_widths_measured.wrapping_add(1);
     }
 
     fn count_line_broken_again(&mut self) {

@@ -6,7 +6,7 @@ mod read;
 pub mod space;
 pub mod words;
 
-pub use self::read::{Cluster, ClusterPosition, Clusters, RunStart};
+pub use self::read::{Cluster, ClusterPosition, Clusters, PlainCluster, PlainEnd, RunStart};
 
 use std::ops::Range;
 use std::str::FromStr;

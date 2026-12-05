@@ -10,8 +10,8 @@
 | 2. 段落快取不命中時的分析 | ✅ | 2026-12-05 |
 | 3. 重建行內內容時重讀、重建的東西 | ✅ | 2026-12-05 |
 | 4a. 讀的邊界 | ✅ | 2026-12-05 |
-| 4b. 簡單的行找行尾；內容寬度 | 🚧 | |
-| 4c. 一行的 run 和 fragment | | |
+| 4b. 簡單的行找行尾；內容寬度 | ✅ | 2026-12-06 |
+| 4c. 一行的 run 和 fragment | 🚧 | |
 | 4d. 真的排版時不必要的內容寬度 | | |
 | 5. 簡單的文字不建每個字元、每個 cluster 的紀錄 | | |
 
@@ -23,6 +23,8 @@
 | 簡單的文字一趟分析出來的和一趟一趟分析的相同（每個字元的 byte、script、level 和旗標） | `cargo test -p text analysis`（範圍裡的每個字元單獨、夾在字母中間、全部排在一起各比對一次；debug build 每次走這條路都比對）、`cargo test -p layout`、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 | 重建行內內容時不重做的四項結果不變：metrics 和重讀的相同（debug build 每次用到留著的都重讀比對）、收集出來的文字、run、tag 和來源位置 | `cargo test -p text fonts`、`cargo test -p text font_service`、`cargo test -p layout`（`collapse_white_space` 的 unit test、`shaping`）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 | 讀 shaping 的結果只經過 `text` 的問法，讀到的和原本直接拿表的相同 | `cargo test -p text shape_read`（位置、一個和一段 cluster、旗標、glyph、spacing、grapheme、方向、run 的開頭）、`cargo test -p layout`（`TextStyles` 的 unit test；排成行、fragment、SVG 文字的既有測試）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
+| 一段普通的 cluster 一次處理，排出來的行和內容寬度與逐個 cluster 的相同 | debug build 的每一行、每次量內容寬度都比對（`cargo test -p layout`、reftest、WPT 都走到）；`cargo test -p layout plain_clusters`、`a_stretch`（哪些 cluster 一次處理、哪些逐個）；`cargo test -p text shape_read`（`plain_clusters`） |
+| 沒有 atomic inline 的內容，兩個內容寬度只走一遍 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths` |
 
 ## 做過的檢查
 
@@ -185,3 +187,45 @@ TipTap 對 Chrome（46.1 ms）從 1.68 倍到 1.51 倍。其他 suite 的尖峰�
 第一版的 4a 慢了：TipTap 64.8 → 65.5 ms，取樣上指令數多 2.7%，都在逐個 cluster 的迴圈（`compute_content_widths` +10%、`try_line` +13%、`break_lines` 裡做 glyph run 的部分 +22%）。原因是樣式的查法：原本是每個字元一格的陣列、一次索引；換成範圍之後，第一版每個 cluster 帶著 hint 查（兩次取範圍、兩次比較，right-to-left 的 run 倒著走時每個都退回二分搜尋），而且每個 item 重新開始。改成游標（`StyleCursor`）：記著上一個 cluster 所在範圍的頭尾，還在裡面就只比兩次，出去了先看前後相鄰的範圍；游標放在 item 的迴圈外面。`Clusters` 也從「編號的範圍、每個再索引一次」改成直接走陣列。改完取樣：指令數比 4a 之前少 0.3%（收集文字時不再填每個字元一格的樣式，省的比迴圈多花的多），`compute_content_widths` 還多約 3%（4b 重寫這一段）。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts`（7301 個檢查），都沒有非預期的。
+
+### 第 4 段 4b：簡單的行找行尾；內容寬度（2026-12-06，Linux x86_64）
+
+三件事：`text` 的 `plain_clusters`（走一段普通的 cluster）；`layout` 的 `try_line` 和 `compute_content_widths` 各多一條一段一次處理的路，debug build 兩條都走、比對相同；內容寬度沒有 atomic inline 時只走一遍。
+
+**條件改過一次**（RFC「已決定的事項」第 12 條）。第一版照 RFC 原本的條件（`overflow-wrap: normal`、不是 `break-spaces`）做，量到：
+
+| TipTap，對 4a（取樣，各 2 次） | 4a | 第一版 | 放寬之後 |
+| --- | ---: | ---: | ---: |
+| 指令數（百萬個一個樣本） | 8968 | 8719（−2.8%） | 7336（−18.1%） |
+| cycles | 3238 | 3227（−0.3%） | 2982（−8.0%） |
+| `compute_content_widths` | 1231 | 672 | 363 |
+| `try_line` | 890 | 1247 | 290 |
+| `append_text_cluster` | 134 | — | 1 |
+
+第一版的 `try_line` 反而多了 40%，計時沒有變（63.5 對 63.7 ms）：TipTap 的文字是 `white-space: break-spaces` 加 `word-wrap: break-word`（ProseMirror 自己的樣式），快的路一行都沒走到，逐個 cluster 的那條路又因為迴圈改寫多了判斷；內容寬度少的一半全是「只走一遍」。放寬到這兩種樣式之後才是上表右邊那一欄。逐個 cluster 那條路在 TipTap 上的成本，大頭是 `overflow-wrap` 不是 `normal` 時每個 cluster 存一次行的狀態（緊急斷行用）；快的路一段最多存兩次。
+
+**量測**（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against ecd0d9e3 --runs 7`，ms，中位數和四分位）：
+
+| suite | 4a | 4b | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap | 64.1（63.2–64.5） | 58.2（57.8–58.6） | −9.2% |
+| TodoMVC-Preact-Complex-DOM | 15.1（14.8–15.3） | 14.9（14.6–15.1） | −1.7%（範圍重疊） |
+
+TipTap 對 Chrome（46.1 ms）從 1.41 倍到 1.26 倍。尖峰記憶體沒有變（476 對 477 MB）。整套 Speedometer 沒有量。
+
+**新的測試**：
+
+- `text` 的 `shape_read`：`plain_clusters_are_walked_until_one_is_not`（每個 cluster 的位置、寬度和性質對照 `Cluster`；只有 U+0020 和 U+3000 是會掛的空白；tab、soft hyphen、強制換行、inline object 各自停下一次走訪；範圍的結尾、`byte_end`、`visit` 說停）、`a_plain_cluster_inside_a_grapheme_cluster_starts_none`（Devanagari 的 conjunct 在 Ahem 是三個 cluster、一個 grapheme）。
+- `layout` 的 `inline.rs` 的 unit test（直接呼叫兩條路、比對行相同，並數逐個處理的 cluster）：`plain_clusters_of_a_line_are_taken_at_once`（普通的文字 0 個；tab、soft hyphen、強制換行各 1 個；行頭一個比行寬的字整行逐個；剛好排滿；`break-spaces` 的空白佔寬度、後面可斷，括號前也可以；`overflow-wrap` 斷在字中間、有斷行機會時斷在那裡、不斷在 grapheme 中間、不斷在行頭）、`a_stretch_of_plain_clusters_ends_with_its_style`（同一個 run 裡樣式換成不換行的）、`a_stretch_that_fits_leaves_where_the_line_could_end`（放得下的一段留下的兩個可以斷的地方，被後面不換行的文字用到）、`plain_clusters_are_measured_at_once`（內容寬度）。
+- `layout` 的 `inline`（整合）：`a_line_ends_at_an_opportunity_before_text_that_does_not_wrap`、`a_line_may_start_after_a_space_that_breaks`、`content_is_gone_over_once_for_both_content_widths`（`LayoutUpdate` 的 `content_widths_measured`：沒有 atomic inline 1 次，有 2 次加它自己的）。
+
+**mutation test**（`mutants-4b.toml`，59 條）：全部抓到。分類：`plain_clusters`（13）、找行尾（27）、內容寬度（17）、只走一遍（2）。漏掉、補了測試之後抓到的 7 條：inline object 當成普通的、剛好排滿行寬算放不下、`break-spaces` 的空白後面的斷行（找行尾和內容寬度各一）、樣式延續到文字結尾、cluster 都當成 grapheme 的開頭、斷在 grapheme 中間。「位置從文字的第一個 cluster 算起」那一條用 `layout` 的測試跑會卡住（行永遠不結束），spec 裡指定它只跑 `text` 的測試。
+
+**等價、沒有放進 spec 的**（`docs/test-gaps.md` 的「排成行時一段普通的 cluster 一次處理的幾件省事」）：放不下又沒有地方斷時這一行改成逐個（`plain = false`）；最後一個斷行機會之前的「字中間可以斷的地方」不存；停在不普通的 cluster 時直接逐個處理它；內容寬度裡不掛的 cluster 把「有條件地掛」的旗標清掉（掛出去的寬度同時歸零，旗標不影響結果）。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/css-sizing css/CSS2 css/css-writing-modes css/css-flexbox`（16207 個檢查；debug build，每一行都比對兩條路），都沒有非預期的。
+
+**發現**：
+
+- 一個沒有內容決定寬度的 block（`width: 100px`）也量了內容寬度（`content_widths_measured` 是 1）：這是 4d 要拿掉的那一次，測試現在記的是 1。
+- 這套測試字型裡 cluster 幾乎都是 grapheme 的開頭（harfrust 把 mark 併進 base）；不是的要用字型沒有 glyph 的複雜文字（Devanagari 的 conjunct 在 Ahem）。

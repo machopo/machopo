@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 4 段的 4b）
+- 狀態：🚧 已排程：2026-12-05（第 4 段的 4c）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -172,7 +172,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 4a 做成的樣子，和上面不一樣的地方：
 
 - `text` 的 `shape/read.rs`：`ClusterPosition`（位置）、`Cluster`（一個 cluster；它是指著文字的一個小的值，各個性質問到才讀，不是先把全部抄出來：建 fragment 只問 glyph 的地方不必去讀字元那張表）、`Clusters`（一段，可以從兩頭走）、`RunStart`（run 的第一個字元：atomic inline 和 tag 後面要問）、`bidi_level_at`、`paragraph_level`。`ShapedText` 的 `clusters`、`glyphs`、`analysis` 和 `ShapedRun` 的 `cluster_range`、`char_range` 只在 crate 裡看得到；`CharInfo` 還是公開的，它是 `Analyzer` 的輸出，但從 `ShapedText` 拿不到。`*_for_testing` 給 shaping 自己的測試看存的東西（字詞拼回一段的測試逐項比對 cluster 和 glyph 的表）。
-- **範圍的問法還沒加**：4a 沒有用到它們的地方，和用它們的 4b 一起加、一起測。
+- **範圍的問法是一個**（4b 加的）：`plain_clusters(text, range, byte_end, visit)`，把一段普通的 cluster 逐個交給 `visit`，遇到不普通的（強制換行、tab、soft hyphen、inline object）、`visit` 說停、或過了 `byte_end`（樣式的範圍到哪）就停。原本列的四個（能放進多少寬度、之前最近的斷行機會、一段的寬度、下一個特別的 cluster）是它的呼叫方各自的迴圈：「放不放得下」「掛不掛」是 `layout` 的規則，留在 `layout` 給的 `visit` 裡；走表的迴圈在 `text`，換存法時只換它（generic，在 `layout` 裡展開成一個迴圈，沒有每個 cluster 一次的呼叫）。寬度要逐個加（結果要和逐個 cluster 的那條路逐位元相同），所以沒有「一段的寬度」這種一次回答的問法。
 - **tab 的寬度沒有搬**：排成行時回頭改 cluster 的寬度（`set_cluster_advance`）還在，改成收位置。它是邊界上的一個寫入；簡單的存法怎麼處理（有 tab 要對齊的文字不算簡單，或改的時候轉成存表）在第 5 段定。原本想在 4a 把 tab 的寬度搬進行自己的資料，但那要讓一個 tab 自己成為一段 fragment，會改到 fragment 的切法和游標，不是「行為不變」的一步。
 - `layout` 每個字元一格的 `char_styles` 換成 `TextStyles`（照 byte 位置的範圍，收集文字時每個 run 推一筆），讀的時候用游標（`StyleCursor`：記著上一個 cluster 所在的範圍，還在裡面就不找；逐個帶 hint 查的第一版量到變慢，`progress.md`）；`InlineBreakToken` 的 cluster 位置從 `usize::MAX` 當「從頭」改成 `Option`。
 
@@ -196,13 +196,15 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 現在 `try_line` 對每個 cluster 做一樣多的事：讀三張表、判斷樣式和旗標、把它加進行的狀態（`append_text_cluster`，含這個 cluster 的字型對行高的影響），每個斷行機會存一份狀態。一行 80 個字元就是 80 次。
 
-簡單的那一段（wrap、沒有 `letter-spacing`／`word-spacing`、`overflow-wrap: normal`、不是 `break-spaces`，而且到下一個特別的 cluster 之前）改成一次做完：
+簡單的那一段（樣式會換行、run 沒有 `letter-spacing`／`word-spacing`、前一個 cluster 沒留下 soft hyphen、不是黏在 tag 後面的第一個 cluster，而且到下一個特別的 cluster 或樣式的範圍結束之前）改成一次做完。原本的條件還要 `overflow-wrap: normal`、不是 `break-spaces`；照那個條件做出來在 TipTap 上一行都沒走到（ProseMirror 的文字是 `white-space: break-spaces` 加 `word-wrap: break-word`，定條件時沒有去看），所以把這兩種放進來（「已決定的事項」第 12 條）：`break-spaces` 的空白不掛、佔寬度，每個後面可以斷；`overflow-wrap` 在放不下又沒有斷行機會時斷在字中間，所以除了最後一個斷行機會，還記最後一個「字中間可以斷的地方」。
+
+做法：
 
 1. 從行的開頭一路加寬度，到放不下的那個 cluster 為止（行尾會掛出去的空白照現在的規則不算放不下）。
-2. 往回找它之前最近的斷行機會。
+2. 行斷在它之前最近的斷行機會：一路上記著最後一個（和最後一個字中間可以斷的地方），不必往回找。
 3. 這一段對行的狀態的影響一次加進去：每個樣式的範圍加一次（不是每個 cluster 一次），只在選定的斷點存狀態。
 
-不是簡單的那一段（或簡單的那一段裡找不到斷行機會、要用到緊急斷行）走現在逐個 cluster 的路。debug build 兩條路都走、比對排出來的行相同。
+不是簡單的那一段走現在逐個 cluster 的路；一行放不下、這一段和它之前都沒有地方可以斷時（一個比行寬的字在行頭），這一行剩下的部分也是。debug build 兩條路都走、比對排出來的行相同。
 
 找「放不下的那個 cluster」有兩個做法：
 
@@ -215,7 +217,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 選 **A**（「已決定的事項」第 10 條）：成本的大頭是每個 cluster 做的那些事，不是加法本身；A 拿掉那些事而結果逐位元不變，debug 的比對最強。Blink 的位置是定點數，前綴和相減沒有誤差；我們是浮點數，B 要結果一致就得在找到候選之後再逐個加一次，那一次就是 A 的成本。做完取樣，如果「一路加」本身還看得到，再加位置表（那時是邊界後面的事，不動 `layout`）。
 
-內容寬度（`compute_content_widths`）同樣改：簡單的那一段用範圍的問法（每個斷行機會之間的寬度），不逐個 cluster 判斷。
+內容寬度（`compute_content_widths`）同樣改：簡單的那一段用同一個問法，每個 cluster 只剩「前面能不能斷」和兩次加法（加的順序不變，寬度逐位元相同），不逐個判斷樣式、soft hyphen 和 tab。另外，兩個寬度原本各把整段走一遍（先把 atomic inline 量成 min-content 走一遍取 min，再量成 max-content 走一遍取 max）；沒有 atomic inline 時兩遍的輸入相同，走一遍就得到兩個（debug build 還是走第二遍比對）。
 
 **四、一行的 run 和 fragment**（第 4 段第三步）
 
@@ -281,6 +283,8 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 10. 簡單的行找行尾照「目標的形狀」的第三節，找放不下的那個 cluster 用 A（從行頭一路加 glyph 的寬度）。不選 B（位置表上二分搜尋，Blink 的做法）：寬度是兩個前綴和相減，浮點數下和逐個加的結果差在最後一位，要結果一致就得再逐個加一次確認，只省下「找」；每個 glyph 多 4 byte。A 的結果逐位元不變，debug build 兩條路都走、要求排出來的行完全相等。B 之後可以加在邊界後面（同一段文字在很多寬度下反覆排、段落又很長時才贏），取樣看得到加法的成本再做。
 
 11. 第 4 段分四步，順序 4a 讀的邊界 → 4b 簡單的行找行尾和內容寬度 → 4c 一行的 run 和 fragment → 4d 真的排版時不必要的內容寬度；每一步各自有測試和 mutation test、各自 commit。4a 一定在前（4b、4c 建在上面）；4b 在 4c 前（目標最大，也是 TodoMVC-Preact-Complex-DOM 要重新量的地方）；4d 最後（估計最小、不依賴邊界，而且要先確認 taffy 算的可捲動溢出範圍不變，確認不過就不做、記進 `docs/performance-gaps.md`）。量測：4a 做完量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM 兩個 suite 確認沒有變慢（約 60 處從直接索引改成呼叫函式）；4b 做完對 TipTap 取樣一次，決定要不要加位置表、4c 和 4d 還剩多少。
+
+12. （2026-12-06）4b 的「簡單的那一段」的條件放寬成「樣式會換行、沒有 `letter-spacing`／`word-spacing`」，`break-spaces` 和 `overflow-wrap` 不是 `normal` 的也走快的路（「目標的形狀」第三節）。原本排除它們是為了讓快的路只有一種空白的規則、沒有緊急斷行；做完量到 TipTap 的 `try_line` 沒有變快，才發現 ProseMirror 的文字正是這兩種，這份 RFC 要解決的 suite 一行都沒走到。放寬的代價是快的路多記兩件事（前一個是不是 `break-spaces` 的空白、最後一個字中間可以斷的地方），debug build 的逐行比對不變。4b 另外加了一項原本沒列的：內容寬度沒有 atomic inline 時只走一遍（讀程式時發現兩遍的輸入相同）。
 
 ## 待決定
 

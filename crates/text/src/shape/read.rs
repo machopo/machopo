@@ -6,7 +6,14 @@
 
 use std::ops::Range;
 
-use super::{RunSpacing, ShapedCluster, ShapedGlyph, ShapedRun, ShapedText};
+use super::{
+    CLUSTER_DEFAULT_IGNORABLE, CLUSTER_INLINE_OBJECT, CLUSTER_MANDATORY_BREAK, CLUSTER_SOFT_HYPHEN,
+    CLUSTER_TAB, RunSpacing, ShapedCluster, ShapedGlyph, ShapedRun, ShapedText,
+};
+
+/// What makes a cluster one a line treats on its own.
+const CLUSTER_NOT_PLAIN: u8 =
+    CLUSTER_MANDATORY_BREAK | CLUSTER_TAB | CLUSTER_SOFT_HYPHEN | CLUSTER_INLINE_OBJECT;
 
 /// Where a cluster is in a [`ShapedText`]: what a line, a break token and a
 /// [`super::GlyphSpan`] keep of a place in it. Positions of one text compare
@@ -94,6 +101,84 @@ impl ShapedText {
         chars
             .get(index)
             .map_or(self.analysis.paragraph_level, |c| c.bidi_level)
+    }
+}
+
+/// A cluster a line treats as any other: not a forced break, a tab, a soft
+/// hyphen or an inline object. What breaking a line and measuring a text
+/// need of one, and no more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlainCluster {
+    pub position: ClusterPosition,
+    /// Its advance in px without spacing.
+    pub advance: f32,
+    /// Whether a grapheme cluster starts with it: a line can only end
+    /// before one that does.
+    pub is_grapheme_start: bool,
+    /// Whether a line may break before it: a grapheme cluster starts with
+    /// it, at a line break opportunity.
+    pub breaks_before: bool,
+    /// Whether it is a space that hangs at a line's end: U+0020 or U+3000.
+    pub is_space: bool,
+    pub is_default_ignorable: bool,
+}
+
+/// Why [`ShapedText::plain_clusters`] went no further.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainEnd {
+    /// The range, or the bytes asked for, ended.
+    End,
+    /// The next cluster isn't a plain one.
+    NotPlain,
+    /// The visitor said to stop at the next cluster.
+    Stopped,
+}
+
+impl ShapedText {
+    /// Gives `visit` each plain cluster of `range` that starts before
+    /// `byte_end` of `text` (the text this was shaped from), in logical
+    /// order, until one isn't plain or `visit` returns `false`. Returns the
+    /// position it went no further than (the cluster not visited, or
+    /// refused), and why.
+    ///
+    /// This is the loop a line of ordinary text is broken and measured
+    /// with: it reads the least a text keeps of each cluster, and is the
+    /// text's to write for however it keeps them (Blink's
+    /// `ShapingLineBreaker` walks a `ShapeResult` for `LineBreaker` in the
+    /// same way).
+    #[inline]
+    pub fn plain_clusters(
+        &self,
+        text: &str,
+        range: Range<ClusterPosition>,
+        byte_end: usize,
+        mut visit: impl FnMut(PlainCluster) -> bool,
+    ) -> (ClusterPosition, PlainEnd) {
+        let range = indices(&range);
+        let bytes = text.as_bytes();
+        let chars = self.analysis.chars.as_slice();
+        let byte_end = u32::try_from(byte_end).unwrap_or(u32::MAX);
+        for (at, record) in (range.start..).zip(&self.clusters[range.clone()]) {
+            if record.text_range.start >= byte_end {
+                return (ClusterPosition(at), PlainEnd::End);
+            }
+            if record.flags & CLUSTER_NOT_PLAIN != 0 {
+                return (ClusterPosition(at), PlainEnd::NotPlain);
+            }
+            let first = chars[record.char_range.start as usize];
+            let plain = PlainCluster {
+                position: ClusterPosition(at),
+                advance: record.advance,
+                is_grapheme_start: first.is_grapheme_start(),
+                breaks_before: first.is_grapheme_start() && first.is_line_break_opportunity(),
+                is_space: matches!(bytes.get(record.byte_range()), Some(b" " | b"\xE3\x80\x80")),
+                is_default_ignorable: record.flags & CLUSTER_DEFAULT_IGNORABLE != 0,
+            };
+            if !visit(plain) {
+                return (ClusterPosition(at), PlainEnd::Stopped);
+            }
+        }
+        (ClusterPosition(range.end), PlainEnd::End)
     }
 }
 

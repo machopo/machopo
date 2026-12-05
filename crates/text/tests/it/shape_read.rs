@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use text::{
-    AnalysisOptions, BaseDirection, Cluster, FontContext, FontFamily, RunSpacing, RunStart,
-    ShapeContext, ShapeInput, ShapeStyle, ShapedText,
+    AnalysisOptions, BaseDirection, Cluster, FontContext, FontFamily, PlainCluster, PlainEnd,
+    RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStyle, ShapedText,
 };
 
 fn shape(family: &str, text: &str, options: AnalysisOptions) -> Arc<ShapedText> {
@@ -231,4 +231,162 @@ fn a_byte_s_direction_and_a_run_s_start_are_the_text_s_to_say() {
     assert!(empty.all_clusters().is_empty());
     assert_eq!(all(&empty).len(), 0);
     assert_eq!(empty.bidi_level_at(0), 0);
+}
+
+/// The plain clusters of `range` before `byte_end`, the first `limit` of
+/// them, and where and why the walk went no further.
+fn plain(
+    shaped: &ShapedText,
+    text: &str,
+    range: std::ops::Range<usize>,
+    byte_end: usize,
+    limit: usize,
+) -> (Vec<PlainCluster>, usize, PlainEnd) {
+    let mut seen = Vec::new();
+    let range = shaped.position_for_testing(range.start)..shaped.position_for_testing(range.end);
+    let (stop, end) = shaped.plain_clusters(text, range, byte_end, |cluster| {
+        if seen.len() == limit {
+            return false;
+        }
+        seen.push(cluster);
+        true
+    });
+    (seen, shaped.index_for_testing(stop), end)
+}
+
+#[test]
+fn plain_clusters_are_walked_until_one_is_not() {
+    // A space, an ideographic space, a no-break space, a zero width space,
+    // a tab, a soft hyphen, a forced break and an inline object among
+    // letters. Ahem: a cluster a character.
+    let text = "ab c\u{3000}d\u{A0}e\u{200B}f\tg\u{AD}h\ni\u{FFFC}j";
+    let shaped = shape("Ahem", text, AnalysisOptions::default());
+    let starts: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    let count = starts.len();
+    assert_eq!(all(&shaped).len(), count);
+    let tab = text.find('\t').unwrap();
+    let tab_at = starts.iter().position(|&byte| byte == tab).unwrap();
+
+    // Up to the tab: each with its position, advance and what it is.
+    let (seen, stop, end) = plain(&shaped, text, 0..count, usize::MAX, usize::MAX);
+    assert_eq!((stop, end), (tab_at, PlainEnd::NotPlain));
+    assert_eq!(seen.len(), tab_at);
+    for (index, (cluster, whole)) in seen.iter().zip(all(&shaped)).enumerate() {
+        assert_eq!(cluster.position, shaped.position_for_testing(index));
+        assert_eq!(cluster.advance, whole.advance(), "cluster {index}");
+        assert_eq!(cluster.is_grapheme_start, whole.is_grapheme_start());
+        assert_eq!(
+            cluster.breaks_before,
+            whole.is_grapheme_start() && whole.breaks_before(),
+            "cluster {index}"
+        );
+        assert_eq!(
+            cluster.is_default_ignorable,
+            whole.is_default_ignorable(),
+            "cluster {index}"
+        );
+        // Only U+0020 and U+3000 are spaces that hang.
+        let character = text[starts[index]..].chars().next().unwrap();
+        assert_eq!(
+            cluster.is_space,
+            matches!(character, ' ' | '\u{3000}'),
+            "{character:?}"
+        );
+    }
+    // A line may break after the spaces, not inside a word.
+    assert!(seen[3].breaks_before && seen[5].breaks_before);
+    assert!(!seen[0].breaks_before && !seen[1].breaks_before && !seen[2].breaks_before);
+    assert!(seen.iter().any(|c| c.is_default_ignorable));
+    assert!(!seen[0].is_default_ignorable);
+
+    // Each of the tab, the soft hyphen, the forced break and the inline
+    // object stops a walk that starts at it, and the walk after it goes on
+    // to the next.
+    let mut from = 0;
+    let mut stops = Vec::new();
+    loop {
+        let (seen, stop, end) = plain(&shaped, text, from..count, usize::MAX, usize::MAX);
+        assert_eq!(seen.len(), stop - from);
+        if end == PlainEnd::End {
+            assert_eq!(stop, count);
+            break;
+        }
+        assert_eq!(end, PlainEnd::NotPlain);
+        // Asked again from there, it visits nothing.
+        assert_eq!(
+            plain(&shaped, text, stop..count, usize::MAX, usize::MAX),
+            (vec![], stop, PlainEnd::NotPlain)
+        );
+        stops.push(text[starts[stop]..].chars().next().unwrap());
+        from = stop + 1;
+    }
+    assert_eq!(stops, ['\t', '\u{AD}', '\n', '\u{FFFC}']);
+
+    // The range's end, and the bytes': a cluster that starts at `byte_end`
+    // isn't visited, one that starts before it is.
+    assert_eq!(plain(&shaped, text, 1..3, usize::MAX, usize::MAX).1, 3);
+    assert_eq!(
+        plain(&shaped, text, 1..3, usize::MAX, usize::MAX).2,
+        PlainEnd::End
+    );
+    assert_eq!(
+        plain(&shaped, text, 1..3, usize::MAX, usize::MAX).0.len(),
+        2
+    );
+    assert_eq!(plain(&shaped, text, 3..3, usize::MAX, usize::MAX).0, vec![]);
+    let (seen, stop, end) = plain(&shaped, text, 0..count, 3, usize::MAX);
+    assert_eq!((seen.len(), stop, end), (3, 3, PlainEnd::End));
+    // Inside the ideographic space (bytes 4 to 7): it started before.
+    let (seen, stop, end) = plain(&shaped, text, 0..count, 5, usize::MAX);
+    assert_eq!((seen.len(), stop, end), (5, 5, PlainEnd::End));
+    let (seen, stop, end) = plain(&shaped, text, 2..count, 2, usize::MAX);
+    assert_eq!((seen.len(), stop, end), (0, 2, PlainEnd::End));
+    // The bytes' end comes before what the cluster there is.
+    let (_, stop, end) = plain(&shaped, text, tab_at..count, tab, usize::MAX);
+    assert_eq!((stop, end), (tab_at, PlainEnd::End));
+
+    // The visitor's: the cluster it refuses is where the walk stopped.
+    let (seen, stop, end) = plain(&shaped, text, 1..count, usize::MAX, 2);
+    assert_eq!((seen.len(), stop, end), (2, 3, PlainEnd::Stopped));
+    assert_eq!(seen[0].position, shaped.position_for_testing(1));
+    let (seen, stop, end) = plain(&shaped, text, 1..count, usize::MAX, 0);
+    assert_eq!((seen.len(), stop, end), (0, 1, PlainEnd::Stopped));
+}
+
+#[test]
+fn a_plain_cluster_inside_a_grapheme_cluster_starts_none() {
+    // An `e` with a combining acute, then a letter: where the font makes a
+    // cluster of the accent, it starts no grapheme cluster and no line.
+    for family in ["Lato", "Ahem"] {
+        let text = "e\u{301}x";
+        let shaped = shape(family, text, AnalysisOptions::default());
+        let count = all(&shaped).len();
+        let (seen, stop, end) = plain(&shaped, text, 0..count, usize::MAX, usize::MAX);
+        assert_eq!((seen.len(), stop, end), (count, count, PlainEnd::End));
+        for (cluster, whole) in seen.iter().zip(all(&shaped)) {
+            let start = whole.byte_range().start;
+            assert_eq!(
+                cluster.is_grapheme_start,
+                start == 0 || start == 3,
+                "{family} at byte {start}"
+            );
+            assert!(!cluster.breaks_before, "{family} at byte {start}");
+        }
+    }
+    // A Devanagari conjunct, which Ahem has no glyphs for: three clusters
+    // of its four characters, and one grapheme cluster. No line starts
+    // inside it, where `line-break: anywhere` breaks between characters too.
+    let text = "\u{0928}\u{094D}\u{0926}\u{0940}";
+    for line_break in [text::LineBreakRule::Normal, text::LineBreakRule::BreakAll] {
+        let options = AnalysisOptions {
+            line_break,
+            ..AnalysisOptions::default()
+        };
+        let shaped = shape("Ahem", text, options);
+        let (seen, stop, end) = plain(&shaped, text, 0..3, usize::MAX, usize::MAX);
+        assert_eq!((seen.len(), stop, end), (3, 3, PlainEnd::End));
+        let starts: Vec<bool> = seen.iter().map(|c| c.is_grapheme_start).collect();
+        assert_eq!(starts, [true, false, false]);
+        assert!(seen.iter().all(|c| !c.breaks_before));
+    }
 }

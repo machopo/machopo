@@ -922,6 +922,101 @@ fn lines_are_broken_once_for_their_fragments() {
     }
 }
 
+/// A line ends at the last opportunity in ordinary text when what follows
+/// it, in a style that doesn't wrap, doesn't fit; and what follows text
+/// that doesn't wrap can't start a line of its own.
+#[test]
+fn a_line_ends_at_an_opportunity_before_text_that_does_not_wrap() {
+    let ahem = "<style>body { margin: 0; font: 20px/1 Ahem } \
+                s { white-space: nowrap; text-decoration: none }</style>";
+    let laid = lay_out(&format!(
+        "{ahem}<div style='width: 100px'>XX XX<s>XX XX</s></div>"
+    ));
+    let l = lines(&laid);
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].rect, RectF::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(l[1].rect, RectF::new(0.0, 20.0, 140.0, 20.0));
+
+    // The space is the nowrap text's: no line starts after it.
+    let laid = lay_out(&format!(
+        "{ahem}<div style='width: 100px'><s>XXX </s>XXX XX</div>"
+    ));
+    let l = lines(&laid);
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].rect, RectF::new(0.0, 0.0, 140.0, 20.0));
+    assert_eq!(l[1].rect, RectF::new(0.0, 20.0, 40.0, 20.0));
+}
+
+/// After a space that `break-spaces` keeps, a line may start before what
+/// follows it in another style, a closing bracket too, which no line starts
+/// with after an ordinary space.
+#[test]
+fn a_line_may_start_after_a_space_that_breaks() {
+    let ahem = "<style>body { margin: 0; font: 20px/1 Ahem } \
+                s { white-space: break-spaces; text-decoration: none }</style>";
+    for (html, widths) in [
+        ("<s>XX </s>)X", [60.0, 40.0]),
+        ("<s>XX </s>X)", [60.0, 40.0]),
+    ] {
+        let laid = lay_out(&format!("{ahem}<div style='width: 60px'>{html}</div>"));
+        let l = lines(&laid);
+        assert_eq!(l.len(), 2, "{html}");
+        assert_eq!([l[0].rect.width, l[1].rect.width], widths, "{html}");
+        // And its min-content width is the wider of the two.
+        let laid = crate::page::lay_out(&format!(
+            "{ahem}<div id=t style='width: min-content'>{html}</div>"
+        ));
+        assert_eq!(laid.rects["t"].width, 60.0, "{html}");
+    }
+    // The line ends there when what doesn't fit comes after the text the
+    // bracket starts, in a style that doesn't wrap.
+    let laid = lay_out(&format!(
+        "{ahem}<div style='width: 100px'><s>XX </s>)X\
+         <span style='white-space: nowrap'>XXX</span></div>"
+    ));
+    let l = lines(&laid);
+    assert_eq!(l.len(), 2);
+    assert_eq!([l[0].rect.width, l[1].rect.width], [60.0, 100.0]);
+    // With an ordinary space, the bracket stays with the word before it.
+    let laid = crate::page::lay_out(&format!(
+        "{ahem}<div id=t style='width: min-content'>XX )X</div>"
+    ));
+    assert_eq!(laid.rects["t"].width, 100.0);
+}
+
+/// An inline formatting context's content is gone over once for its
+/// min-content and max-content widths, and twice with an atomic inline in
+/// it, whose own two widths differ. A box of a given width is measured too.
+#[test]
+fn content_is_gone_over_once_for_both_content_widths() {
+    let ahem = "<style>body { margin: 0; font: 20px/1 Ahem }</style>";
+    for (html, measured, width) in [
+        ("<div id=t style='float: left'>XX XXX X</div>", 1, 160.0),
+        (
+            "<div id=t style='float: left'>XX <span>XXX</span> X</div>",
+            1,
+            160.0,
+        ),
+        (
+            "<div id=t style='width: min-content'>XX XXX X</div>",
+            1,
+            60.0,
+        ),
+        (
+            "<div id=t style='float: left'>XX \
+             <span style='display: inline-block'>XXX X</span></div>",
+            // The float's, twice; and the inline block's own.
+            3,
+            160.0,
+        ),
+        ("<div id=t style='width: 100px'>XX XXX X</div>", 1, 100.0),
+    ] {
+        let laid = crate::page::lay_out(&format!("{ahem}{html}"));
+        assert_eq!(laid.layout.content_widths_measured, measured, "{html}");
+        assert_eq!(laid.rects["t"].width, width, "{html}");
+    }
+}
+
 /// A float in more room than its content fills: its lines are broken at
 /// its own width, where they are aligned.
 #[test]

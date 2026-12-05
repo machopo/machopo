@@ -771,6 +771,11 @@ pub(crate) trait AtomicInlines {
     /// ([`crate::LayoutUpdate`]'s `lines_broken_again_beside_floats`).
     fn count_line_broken_again(&mut self);
 
+    /// Counts an inline formatting context's content gone over once for
+    /// its content widths ([`crate::LayoutUpdate`]'s
+    /// `content_widths_measured`).
+    fn count_content_widths(&mut self);
+
     /// Lays atomic inline `id` out in `space`: the containing block's
     /// width, or none for a max-content size; `height` is the containing
     /// block's height, if definite.
@@ -2029,9 +2034,26 @@ impl InlineContent {
         // resolves it against an indefinite width).
         let indent = indent_px(self.text_indent, None);
         self.resize_for_widths(AvailableSpace::MinContent, atomics);
-        let mut min = self.layout.compute_content_widths(indent).0;
-        self.resize_for_widths(AvailableSpace::MaxContent, atomics);
-        let mut max = self.layout.compute_content_widths(indent).1;
+        atomics.count_content_widths();
+        let (mut min, mut max) = self.layout.compute_content_widths(indent);
+        // The atomic inlines' widths are all the two sizes differ in: with
+        // none, going over the content once gives both.
+        if self.atomics.is_empty() {
+            #[cfg(debug_assertions)]
+            {
+                self.resize_for_widths(AvailableSpace::MaxContent, atomics);
+                let again = self.layout.compute_content_widths(indent).1;
+                debug_assert!(
+                    max == again || (max.is_nan() && again.is_nan()),
+                    "max-content width {max} with the items sized for min-content, {again} \
+                     for max-content"
+                );
+            }
+        } else {
+            self.resize_for_widths(AvailableSpace::MaxContent, atomics);
+            atomics.count_content_widths();
+            max = self.layout.compute_content_widths(indent).1;
+        }
         if !self.floats.is_empty() {
             let floats: Vec<taffy::NodeId> = self.floats.iter().map(|f| f.id).collect();
             min = min.max(atomics.float_widths(&floats, AvailableSpace::MinContent));
