@@ -1261,6 +1261,42 @@ class SampleReadingTests(unittest.TestCase):
         self.assertEqual([(time, kind, name) for _, time, _, kind, name, _ in events],
                          [(1_005_000, 1, "Work"), (1_008_000, 2, ""), (1_000_004_000, 3, "m")])
 
+    def test_a_packet_without_an_event_moves_the_incremental_clock(self):
+        # Perfetto writes a track's descriptor in a packet of its own before
+        # the first event on that track, with its time since the sequence's
+        # last packet like any other: the events after it count from there.
+        # An absolute time (a mark's) moves nothing.
+        def varint(n):
+            out = b""
+            while True:
+                out += bytes([(n & 0x7f) | (0x80 if n > 0x7f else 0)])
+                n >>= 7
+                if not n:
+                    return out
+
+        def message(*fields):
+            return b"".join(varint(number << 3) + varint(value) if isinstance(value, int)
+                            else varint(number << 3 | 2) + varint(len(value)) + value for number, value in fields)
+
+        incremental = speedometer.INCREMENTAL_CLOCK
+        def packet(*fields):
+            return message((1, message((10, 1), *fields)))
+
+        trace = (
+            packet((6, message((1, message((1, incremental), (2, 1000), (4, 1))))), (59, message((58, incremental))))
+            + packet((8, 5), (11, message((9, 1), (23, b"Before"))))
+            + packet((8, 800), (60, message((1, 7))))
+            + packet((8, 2), (11, message((9, 2))))
+            + packet((8, 5000), (58, 6), (11, message((9, 3), (23, b"m"))))
+            + packet((8, 3), (11, message((9, 1), (23, b"After"))))
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.pftrace"
+            path.write_bytes(trace)
+            _, events = speedometer.perfetto_track_events(path)
+        self.assertEqual([(time, kind, name) for _, time, _, kind, name, _ in events],
+                         [(1005, 1, "Before"), (1807, 2, ""), (5000, 3, "m"), (1810, 1, "After")])
+
     def test_marks_first_then_frames(self):
         slices = [(0, "ProxyMain::BeginMainFrame"), (1, "FireAnimationFrame"), (2, None),
                   (2, "FireAnimationFrame"), (3, None), (4, None), (5, "TimerFire"), (6, None)]

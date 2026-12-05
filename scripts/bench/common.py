@@ -1576,7 +1576,8 @@ def perfetto_track_packets(path: Path, threads: dict[int, str] | None = None, lo
     """Each track event of a Perfetto trace, as Perfetto's SDK writes them,
     `(track, time, sequence, entries, name, categories, interned)`: its
     time in ns (CLOCK_BOOTTIME, or what the event says; an incremental
-    clock's in its unit, which is µs in Chrome's), the packet's sequence,
+    clock's in its unit, which is µs in Chrome's, moved by every packet of
+    the sequence), the packet's sequence,
     the `TrackEvent`'s fields in order, its name (an end's empty), its
     categories, and its sequence's interned debug annotation names by
     iid. Fills `threads` with the threads' names by their tracks,
@@ -1628,13 +1629,17 @@ def perfetto_track_packets(path: Path, threads: dict[int, str] | None = None, lo
             if 8 in track and counter_tracks is not None:  # a counter's
                 name = track.get(10, track.get(2, b""))  # static_name, name
                 counter_tracks[track.get(1)] = name.decode() if isinstance(name, bytes) else ""
+        # Every packet of a sequence moves its incremental clock, not the
+        # track events alone: Perfetto writes each as its time since the
+        # sequence's last (`TrackEventInternal::NewTracePacket`), a track's
+        # descriptor too, which comes before the first event on that track.
+        time = fields.get(8, 0)
+        if fields.get(58, state["clock"]) == INCREMENTAL_CLOCK:
+            state["time"] += time * state["unit"]
+            time = state["time"]
         if 11 in fields:  # track_event
             entries = list(protobuf_fields(fields[11]))
             event = dict(entries)
-            time = fields.get(8, 0)
-            if fields.get(58, state["clock"]) == INCREMENTAL_CLOCK:
-                state["time"] += time * state["unit"]
-                time = state["time"]
             name = event[23].decode() if 23 in event else state["names"].get(event.get(10), "")
             categories = [state["categories"].get(value) if key == 3 else value.decode()
                           for key, value in entries if key in (3, 22)]  # category_iids, categories
