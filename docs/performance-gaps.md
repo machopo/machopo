@@ -116,7 +116,8 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 946.7 ms、Chrome 677.9 ms；�
    - `InlineContent::new` 自己和配置、複製 19 對約 10 ms。
    - canvas 的 `measureText` 6 對 0.4 ms：每次把每個 glyph 的外框讀一遍算墨水的範圍。
    - 以字為單位 shaping 時每個字查 cache、接 glyph、組 cluster 的成本 18 對 14 ms。
-   - 一次修改之後有多少 block 重建行內內容，取樣數不出來，要用 trace 數：Blink 的 `InlineNode` 對沒變的 item 重用上一次的 `ShapeResult`，`ShapeResultView` 是段落結果的一段、不重組。
+   - 一次修改之後重新收集行內內容的 block，用計數量過：TipTap 以外的 19 個 suite 裡 55% 的文字是「新的 block、文字看過」（framework 重做 DOM），段落 cache 幾乎都命中；同一個 block 只改了一部分文字的不到 1%。TipTap 的兩步都把整份文件（244 KB）重新 shaping（一步換新的 DOM，一步全選改粗體），Chrome 也是。所以 Blink 在 block 上沿用沒變的 item 的 `ShapeResult` 那一套，在這裡幾乎用不到。
+   - 斷行和算內容寬度做的次數比收集的多：19 個 suite 斷行的文字是收集的 2.1 倍（NewsSite 2.6 倍以上），算內容寬度的 1.8 倍，原因還沒查。
 2. **JS**（+65 ms）：每個函式各慢 1.2 到 1.5 倍，是 V8 的 build（沒有 PGO），不重編 V8 就沒有可以做的。
 3. **DOM 和 bindings**（合計 +57 ms）：binding 每次呼叫剩下的固定成本是進出 callback 存的暫存器、型別的 tag 不是編譯期的常數（這兩項寫法上還能拿掉）、unwrap 比 tag、cage 的檢查、`read_weak` 的 barrier（unwrap 照 Blink 的 `ToWrappableUnsafe` 不比要改 `bindings` 的 `unsafe` 論證）；V8 那一側還有兩個 front（會跑 script 的呼叫在另一個上面跑），可以併成一個。DOM 那一側：照 id 查屬性（`attribute_value_by_id`）、插入時的連結、名稱的查找（每次呼叫用名稱的文字查固定名稱表）、`cssText`、`innerHTML` 的序列化、`style` 的宣告的解析、`matches` 的 selector、`textContent`（blink_perf 上各是 Chrome 的 1.7 到 3.2 倍）。**DOM 的資料怎麼配置也在這裡**：取樣算在 GC 的約 10 ms 是配置，`HeapVector` 和它的 store 每次兩個物件（Blink 的屬性存在元素的陣列裡），屬性和文字節點各一次 `alloc_at`。
 4. **style**（+31 ms，2026-11-10 是 +78）：單執行緒的比對、快取和直接套用 cascade 做完之後剩下的。再下去是侵入性高的：`ComputedStyle` 全部分組（對齊 Chromium `ComputedStyleBase` 的 `DataRef` 群組與 `MatchedPropertiesCache` partial hit）、規則級增量重比對，或 SoA 投影＋多執行緒平行化。

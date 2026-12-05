@@ -1,12 +1,15 @@
 # RFC 0160：文字 shaping 外面每次重做的工作
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程
+- 狀態：✅ 已完成：2026-12-05（五段；驗收結果見 `progress.md`）
 - 細節：`details.md`
+- 進度和驗收：`progress.md`
 
 ## 摘要
 
 Speedometer 上文字是和 Chrome 差最多的一類（每個 iteration 156 對 43 ms）。慢的不是 shaping 本身（harfrust 15 ms，Chrome 的 HarfBuzz 13 ms），是它外面的事：文字分析（40 對不到 1 ms）在段落的 shaping 快取命中時也先做完一次，而且每個字元的成本高；這台機器（Linux）預設的無襯線字型被判成「不能以字為單位 shaping」，字詞快取幾乎沒有作用；整段 shaping 時每個 grapheme 選一次字型（21 對不到 1 ms）。這份 RFC 分五段依序處理，每段做完量一次；字詞快取救回來之後，以字為單位 shaping 時每個字的固定成本成了最大的一項，也在裡面。
+
+做完之後 20 個 suite 合計 −6.3%（Editor-TipTap 118.5 → 77.3 ms），文字一類 156 → 93 ms。還比 Chrome 多的 50 ms 大半在這份範圍之外（斷行、fragment、內容寬度和行內內容自己的配置），見 `progress.md` 和「之後的可能」。
 
 ## 動機
 
@@ -44,7 +47,7 @@ TipTap 的段落快取不命中是已知的（[RFC 0083](../0083-text-layout-wor
 - 加大段落快取、或改它的淘汰方式。
 - 斷行和 fragment（22 ms）、內容寬度（8 ms）、`InlineContent::new` 自己的配置和複製、canvas 的文字算 ink bounds：各自是另一塊，這份做完再看剩多少。
 - 整段 shaping 時每個 grapheme 選一次字型：字詞快取救回來之後只剩 4 ms（「已決定的事項」第 2 條）。
-- 一次修改之後有多少 block 重建行內內容（Blink 的 `ReusingTextShaper` 對沒變的 item 沿用上一次的結果）：要改 box tree 怎麼留住行內內容，範圍大，另外開。
+- 在 block 上留住上一次的 shaping 結果（Blink 的 `ReusingTextShaper` 對沒變的 item 沿用）：要改 box tree 怎麼留住行內內容，範圍大。五段做完之後量了有多少用得上，見「之後的可能」。
 - harfrust 本身。
 
 要解決的 `docs/limitations.md` 裡的限制：無。
@@ -57,10 +60,12 @@ TipTap 的段落快取不命中是已知的（[RFC 0083](../0083-text-layout-wor
 
 - 段落快取的 key 不再包含分析的結果，改成包含決定分析的輸入（文字、分析的選項、每個字元的斷行規則）。分析的結果跟著快取的 `ShapedText` 存。新增會影響分析的輸入時，要加進 key。
 - `space_reach` 能判成 `Beside` 的字型變多；debug build 照舊拿字詞 shaping 的結果和整段的比對。
+- 分析有三條不查表的路（沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme），各是一組寫死的字元範圍，由測試對 ICU 的資料驗證；升級 ICU 之後測試失敗時，把不再符合的字元從範圍裡拿掉。
+- `FontContext::first_available_font` 記住每組 family 和屬性的答案，跟著 `generation` 清掉；之後有新的輸入影響這個查詢時，要加進它的 key。
 
 ## 詳細設計
 
-分五段，每段的做法在開始前確認。
+分五段。
 
 ### 第 1 段：快取命中時不做分析
 
@@ -127,18 +132,20 @@ canvas 的文字（`measureText`）真正花時間的是算墨水的範圍：每
 ### 分階段
 
 1. 快取命中時不做分析。
-2. Liberation Sans 的 `space_reach`：先查原因，再決定。
-3. 分析每個字元的成本：emoji、script、bidi、斷行的機會。
+2. Liberation Sans 的 `space_reach`。
+3. 分析每個字元的成本：emoji、script、grapheme。
 4. 以字為單位 shaping 時每個字的固定成本。
 5. 找第一個可用字型。
 
-第 2 段的調查可以先做，不影響第 1 段。
+五段都在 2026-12-05 做完，每段的數字在 `progress.md`。
 
 ## 缺點
 
-- 段落快取的 key 改成跟著分析的輸入：之後新增影響分析的輸入而忘了加進 key，會沿用錯的分析。現在的 key 比對分析的結果，沒有這個風險。用 debug build 的交叉檢查和測試守。
+- 段落快取的 key 改成跟著分析的輸入：之後新增影響分析的輸入而忘了加進 key，會沿用錯的分析。原本的 key 比對分析的結果，沒有這個風險。用 debug build 的交叉檢查和測試守。
 - 放寬 `space_reach` 是在「和整段逐位相同」的邊界上動，錯了是字距或 ligature 不對，肉眼不容易看出來。靠 debug build 的交叉檢查。
-- 效果是估的：字詞快取在 Linux 上救不救得回來，要到第 2 段才知道。
+- 字詞快取用得上之後，長文件的記憶體多了：TipTap 的尖峰 466 → 503 MB。
+- 分析的三條路各靠一組寫死的範圍：範圍太小只是比較慢，沒有測試會發現（`docs/test-gaps.md` 的「沒有計數守著的優化」）。
+- 做完文字還是比 Chrome 多約 50 ms：剩下的在斷行、fragment、內容寬度和每個字元一定走一遍的分析，這份的做法（能沿用就不重算）碰不到。
 
 ## 理由和其他做法
 
@@ -186,7 +193,8 @@ canvas 的文字（`measureText`）真正花時間的是算墨水的範圍：每
 
 ## 之後的可能
 
-- 在 block 上留住上一次的行內內容和 shaping 結果，文字和字型沒變就沿用（Blink 的 `ReusingTextShaper`）。
+- 在 block 上留住上一次的行內內容和 shaping 結果，文字和字型沒變就沿用（Blink 的 `ReusingTextShaper`）：五段做完之後量過（`details.md` 的「重建行內內容的計數」），Speedometer 上幾乎沒有它能多沿用的（19 個 suite 合計 3% 的文字，TipTap 沒有），不值得為它改 box tree。
+- 斷行和算內容寬度的次數：19 個 suite 斷行的文字是收集的 2.1 倍、算內容寬度的 1.8 倍（同一節）。為什麼幾乎每個行內內容都被問內容寬度、NewsSite 為什麼斷兩次以上，還沒查。
 - 斷行、內容寬度、fragment、`InlineContent::new` 自己的配置和複製。
 - canvas 的 `measureText` 算墨水範圍時每次把每個 glyph 的外框讀一遍（`raster::ink_bounds`）：照字型、大小和 glyph 留住每個 glyph 的範圍（Skia 的 strike 快取也留）。
 - 以字為單位 shaping 時，字詞快取存的是 harfrust 的輸出，每次還要換算成 cluster 和 glyph；直接存換算好的可以再省，但併字重新 shaping 時要能退回去。
