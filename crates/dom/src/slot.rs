@@ -47,10 +47,12 @@ const LISTED: u8 = 1 << 2;
 
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `node` is a slot: an HTML `<slot>` in a shadow tree.
+    #[inline]
     pub fn is_slot(&self, node: NodeRef<'gc>) -> bool {
-        self.containing_shadow_root(node).is_some() && self.is_slot_element(node)
+        node.scope.get() & crate::shadow::IN_SHADOW_TREE != 0 && self.is_slot_element(node)
     }
 
+    #[inline]
     fn is_slot_element(&self, node: NodeRef<'gc>) -> bool {
         self.element_name(node).is_some_and(|name| {
             name.namespace == names::HTML_NAMESPACE && name.local == names::local::SLOT
@@ -278,6 +280,7 @@ impl<'gc> Cx<'_, 'gc> {
         // styles one assigned to none as the host's child), inherits from
         // elsewhere now: styled again, with what is below it. The slots'
         // own styles don't change.
+        let mut any_moved = false;
         for (node, old) in before {
             let new = self.assigned_slot(node);
             let moved = match (old, new) {
@@ -285,9 +288,18 @@ impl<'gc> Cx<'_, 'gc> {
                 (None, None) => false,
                 _ => true,
             };
-            if moved && self.kind(node) == NodeKind::Element {
-                self.set_needs_style_recalc(node);
+            if moved {
+                any_moved = true;
+                if self.kind(node) == NodeKind::Element {
+                    self.set_needs_style_recalc(node);
+                }
             }
+        }
+        if any_moved && self.is_connected(host) {
+            // A node moving across slots can leave `CHILD_NEEDS_STYLE_RECALC`
+            // on its old slot's ancestors; fall back conservatively to the
+            // document root for this recalc.
+            self.fallback_style_recalc_root(self.document_of(host));
         }
     }
 

@@ -172,7 +172,17 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `element`'s shadow pseudo id, if it is an element of a UA shadow
     /// tree that has one: which pseudo-element of the host it is.
+    #[inline]
     pub fn shadow_pseudo_id(&self, element: NodeRef<'gc>) -> Option<crate::DomString> {
+        if element.scope.get() & crate::shadow::IN_SHADOW_TREE == 0 {
+            return None;
+        }
+        self.shadow_pseudo_id_in_shadow(element)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shadow_pseudo_id_in_shadow(&self, element: NodeRef<'gc>) -> Option<crate::DomString> {
         if self.kind(element) != NodeKind::Element {
             return None;
         }

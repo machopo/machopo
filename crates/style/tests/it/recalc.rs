@@ -370,3 +370,196 @@ fn clean_sibling_fast_path_respects_sibling_descendant_invalidation() {
     sib_page.recalc();
     assert_eq!(sib_page.style("target").color, Color::rgb(0, 128, 0));
 }
+
+#[test]
+fn style_recalc_root_walks_deep_leaf_and_lca_with_bloom_and_siblings() {
+    // Sibling `+` / `~` / `:empty +` propagation directly from `StyleRecalcRoot`
+    // (without any `:nth-last-child` selector that would trigger a second pass).
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .outer .inner span.on { color: rgb(255, 0, 0) }\
+         .hit + .adj { color: rgb(0, 200, 0) }\
+         .hit ~ .far { color: rgb(0, 0, 200) }\
+         .empty-box:empty + .after-empty { color: rgb(120, 60, 0) }\
+         </style>\
+         <div id=untouched><p><span>clean</span></p></div>\
+         <div class=outer id=outer>\
+           <div class=inner id=inner>\
+             <span id=s0>0</span>\
+             <span id=s1>1</span>\
+             <span id=s2 class=adj>2</span>\
+             <span id=s3 class=far>3</span>\
+           </div>\
+           <div id=branch2>\
+             <div id=eb class=empty-box>hi</div>\
+             <span id=ae class=after-empty>ae</span>\
+           </div>\
+         </div>",
+    );
+    let untouched_before = page.style("untouched");
+    let s0_before = page.style("s0");
+    let walks_before = page.engine.recalc_root_walks_for_testing();
+
+    // 1. Deep single-leaf mutation: takes `StyleRecalcRoot`, preserves `StyleBloom`
+    //    for `.outer .inner span.on`, and propagates `+` and `~` to later siblings
+    //    without touching `#s0` or `#untouched`.
+    page.with("s1", |cx, s| cx.set_attribute(s, "class", "on hit"));
+    page.recalc();
+    assert_eq!(
+        page.engine.recalc_root_walks_for_testing(),
+        walks_before + 1
+    );
+    assert!(Arc::ptr_eq(&untouched_before, &page.style("untouched")));
+    assert!(Arc::ptr_eq(&s0_before, &page.style("s0")));
+    assert_eq!(page.style("s1").color, Color::rgb(255, 0, 0));
+    assert_eq!(page.style("s2").color, Color::rgb(0, 200, 0));
+    assert_eq!(page.style("s3").color, Color::rgb(0, 0, 200));
+
+    // 2. Two sibling branches under `#outer` dirty together -> LCA is `#outer`
+    //    (still takes `StyleRecalcRoot` without scanning `#untouched`).
+    page.with("s0", |cx, s| cx.set_attribute(s, "class", "on"));
+    page.with("eb", |cx, eb| {
+        let t = cx.first_child(eb).unwrap();
+        cx.set_data(t, "");
+    });
+    page.recalc();
+    assert_eq!(
+        page.engine.recalc_root_walks_for_testing(),
+        walks_before + 2
+    );
+    assert!(Arc::ptr_eq(&untouched_before, &page.style("untouched")));
+    assert_eq!(page.style("s0").color, Color::rgb(255, 0, 0));
+    assert_eq!(page.style("ae").color, Color::rgb(120, 60, 0));
+
+    // 3. Earlier-sibling invalidation (`:nth-last-child(2 of .hit)`) triggered
+    //    from `StyleRecalcRoot`: second pass restyles `#a` even though `#c` was root.
+    drop(page);
+    let mut earlier_page = Page::new(
+        "<!doctype html><style>\
+         .nth:nth-last-child(2 of .hit) { background-color: rgb(90, 0, 90) }\
+         </style>\
+         <div id=wrap>\
+           <span id=a class='nth hit'>a</span>\
+           <span id=b class=nth>b</span>\
+           <span id=c class=nth>c</span>\
+         </div>",
+    );
+    let earlier_walks = earlier_page.engine.recalc_root_walks_for_testing();
+    earlier_page.with("c", |cx, s| cx.set_attribute(s, "class", "nth hit"));
+    earlier_page.recalc();
+    assert_eq!(
+        earlier_page.engine.recalc_root_walks_for_testing(),
+        earlier_walks + 1
+    );
+    assert_eq!(
+        earlier_page.style("a").background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(90, 0, 90))
+    );
+}
+
+#[test]
+fn style_recalc_root_preserves_display_none_and_display_contents_parents() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         #flex { display: flex }\
+         #contents { display: contents }\
+         #item { display: inline }\
+         #item.on { color: rgb(10, 20, 30) }\
+         #hidden { display: none }\
+         #hid-child { width: 0px; transition: width 1s linear }\
+         #hid-child.wide { width: 100px }\
+         </style>\
+         <div id=flex><div id=contents><span id=item>x</span></div></div>\
+         <div id=hidden><div id=hid-child>y</div></div>",
+    );
+    assert_eq!(page.style("item").display, computed_style::Display::Block);
+    let walks_before = page.engine.recalc_root_walks_for_testing();
+
+    // Under `display: contents` inside `display: flex`, `layout_parent` must
+    // still be `#flex` so `#item` stays blockified.
+    page.with("item", |cx, el| cx.set_attribute(el, "class", "on"));
+    page.recalc();
+    assert_eq!(
+        page.engine.recalc_root_walks_for_testing(),
+        walks_before + 1
+    );
+    assert_eq!(page.style("item").display, computed_style::Display::Block);
+    assert_eq!(page.style("item").color, Color::rgb(10, 20, 30));
+
+    // Under `display: none`, `parents.rendered` must stay `false` so no
+    // transition starts.
+    page.with("hid-child", |cx, el| cx.set_attribute(el, "class", "wide"));
+    page.recalc();
+    assert_eq!(
+        page.engine.recalc_root_walks_for_testing(),
+        walks_before + 2
+    );
+    page.with("hid-child", |cx, el| {
+        assert!(!cx.element_has_animations(el));
+    });
+}
+
+#[test]
+fn explicit_inheritance_bit_propagates_and_clears_lazily() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         #p { padding-left: 10px }\
+         #p.wide { padding-left: 30px }\
+         #p.wider { padding-left: 50px }\
+         #c.inh { padding-left: inherit }\
+         </style>\
+         <div id=p><span id=c class=inh>x</span><span id=plain>y</span></div>",
+    );
+    assert_eq!(
+        page.style("c").surround.padding.left,
+        computed_style::LengthPercentage::Px(10.0)
+    );
+    page.with("p", |cx, p| assert!(cx.child_has_explicit_inheritance(p)));
+
+    // Parent non-inherited property changes -> child with `inherit` updates.
+    page.with("p", |cx, p| cx.set_attribute(p, "class", "wide"));
+    page.recalc();
+    assert_eq!(
+        page.style("c").surround.padding.left,
+        computed_style::LengthPercentage::Px(30.0)
+    );
+
+    // Child drops `inherit`: next parent change scans, sees none, clears the bit,
+    // and leaves `#c` untouched.
+    page.with("c", |cx, c| cx.set_attribute(c, "class", ""));
+    page.recalc();
+    let c_before = page.style("c");
+    page.with("p", |cx, p| cx.set_attribute(p, "class", "wider"));
+    page.recalc();
+    assert!(Arc::ptr_eq(&c_before, &page.style("c")));
+    page.with("p", |cx, p| assert!(!cx.child_has_explicit_inheritance(p)));
+}
+
+#[test]
+fn leaf_and_single_text_child_elements_clear_text_flags_and_skip_bloom() {
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .a { color: rgb(1, 2, 3) }\
+         .parent .child { color: rgb(4, 5, 6) }\
+         </style>\
+         <div id=empty></div>\
+         <div id=single>hello</div>\
+         <div id=parent class=parent>text<span id=child class=child>world</span></div>",
+    );
+    page.with("empty", |cx, e| cx.set_attribute(e, "class", "a"));
+    page.with("single", |cx, s| {
+        cx.set_attribute(s, "class", "a");
+        let text = cx.create_text(cx.document_of(s), "fresh");
+        let old = cx.first_child(s).unwrap();
+        cx.remove(old);
+        cx.append_child(s, text).unwrap();
+    });
+    page.recalc();
+    assert_eq!(page.style("empty").color, Color::rgb(1, 2, 3));
+    assert_eq!(page.style("single").color, Color::rgb(1, 2, 3));
+    assert_eq!(page.style("child").color, Color::rgb(4, 5, 6));
+    page.with("single", |cx, s| {
+        let text = cx.first_child(s).unwrap();
+        assert_eq!(cx.style_flags(text), dom::StyleFlags::CLEAN);
+    });
+}

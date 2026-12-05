@@ -39,7 +39,7 @@ impl LonghandId {
     /// specially, with `@starting-style`), nor are the grid track lists,
     /// `d` and the background images, which Chrome interpolates in only
     /// some cases.
-    pub fn animation_type(self) -> AnimationType {
+    pub const fn animation_type(self) -> AnimationType {
         use LonghandId::*;
         match self.physical() {
             Display
@@ -172,6 +172,309 @@ enum Op<'a> {
     Interpolable,
     /// Writes the value at a progress into the style.
     Write(f64, &'a mut ComputedStyle),
+}
+
+/// Bitmask of `ComputedStyle` storage groups (`Arc` sub-structs plus inline
+/// fields) that may differ between two styles. Used by transitions to skip
+/// `same_value` checks for entire pointer-identical `Arc` groups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StyleGroupMask(u16);
+
+impl StyleGroupMask {
+    pub const NONE: Self = Self(0);
+    pub const INLINE: Self = Self(1 << 0);
+    pub const BOX_DATA: Self = Self(1 << 1);
+    pub const SURROUND: Self = Self(1 << 2);
+    pub const BORDER: Self = Self(1 << 3);
+    pub const FLEX: Self = Self(1 << 4);
+    pub const EFFECTS: Self = Self(1 << 5);
+    pub const FONT: Self = Self(1 << 6);
+    pub const BACKGROUNDS: Self = Self(1 << 7);
+    pub const RARE: Self = Self(1 << 8);
+    pub const RARE_INHERITED: Self = Self(1 << 9);
+    pub const SVG: Self = Self(1 << 10);
+    pub const SVG_NON_INHERITED: Self = Self(1 << 11);
+
+    #[inline]
+    pub fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Returns a bitmask of `ComputedStyle` storage groups that may hold a
+/// different animatable property value between `a` and `b`. Groups whose
+/// `Arc` pointers match are guaranteed identical for every property in that
+/// group.
+pub fn diff_groups(a: &ComputedStyle, b: &ComputedStyle) -> StyleGroupMask {
+    if std::ptr::eq(a, b) {
+        return StyleGroupMask::NONE;
+    }
+    let mut mask = 0u16;
+    if a.position != b.position
+        || a.float != b.float
+        || a.clear != b.clear
+        || a.background_color != b.background_color
+        || a.text_decoration_line != b.text_decoration_line
+        || a.opacity != b.opacity
+        || a.overflow_x != b.overflow_x
+        || a.overflow_y != b.overflow_y
+        || a.color != b.color
+        || a.line_height != b.line_height
+        || a.text_align != b.text_align
+        || a.white_space_collapse != b.white_space_collapse
+        || a.text_wrap_mode != b.text_wrap_mode
+        || a.text_transform != b.text_transform
+        || a.text_overflow != b.text_overflow
+        || a.appearance != b.appearance
+        || a.visibility != b.visibility
+        || a.pointer_events != b.pointer_events
+        || a.table_layout != b.table_layout
+    {
+        mask |= StyleGroupMask::INLINE.0;
+    }
+    if !Arc::ptr_eq(&a.box_data, &b.box_data) {
+        mask |= StyleGroupMask::BOX_DATA.0;
+    }
+    if !Arc::ptr_eq(&a.surround, &b.surround) {
+        mask |= StyleGroupMask::SURROUND.0;
+    }
+    if !Arc::ptr_eq(&a.border, &b.border) {
+        mask |= StyleGroupMask::BORDER.0;
+    }
+    if !Arc::ptr_eq(&a.flex, &b.flex) {
+        mask |= StyleGroupMask::FLEX.0;
+    }
+    if !Arc::ptr_eq(&a.effects, &b.effects) {
+        mask |= StyleGroupMask::EFFECTS.0;
+    }
+    if !Arc::ptr_eq(&a.font, &b.font) {
+        mask |= StyleGroupMask::FONT.0;
+    }
+    if !Arc::ptr_eq(&a.backgrounds, &b.backgrounds) {
+        mask |= StyleGroupMask::BACKGROUNDS.0;
+    }
+    if !Arc::ptr_eq(&a.rare, &b.rare) {
+        mask |= StyleGroupMask::RARE.0;
+    }
+    if !Arc::ptr_eq(&a.rare_inherited, &b.rare_inherited) {
+        mask |= StyleGroupMask::RARE_INHERITED.0;
+    }
+    if !Arc::ptr_eq(&a.svg, &b.svg) {
+        mask |= StyleGroupMask::SVG.0;
+    }
+    if !Arc::ptr_eq(&a.svg_non_inherited, &b.svg_non_inherited) {
+        mask |= StyleGroupMask::SVG_NON_INHERITED.0;
+    }
+    StyleGroupMask(mask)
+}
+
+/// Which `ComputedStyle` storage group holds the computed value of `id`.
+/// Exhaustive over all physical `LonghandId`s so newly added properties must
+/// be classified alongside [`visit`].
+pub const fn style_group(id: LonghandId) -> StyleGroupMask {
+    use LonghandId::*;
+    match id.physical() {
+        crate::properties::logical_longhands!() => panic!("mapped to a physical longhand"),
+        // Non-animatable or constant-value properties never differ for transitions.
+        Display
+        | Direction
+        | UnicodeBidi
+        | Contain
+        | ListStyleImage
+        | TransitionProperty
+        | TransitionDuration
+        | TransitionTimingFunction
+        | TransitionDelay
+        | TransitionBehavior
+        | AnimationDuration
+        | AnimationTimingFunction
+        | AnimationDelay
+        | AnimationIterationCount
+        | AnimationDirection
+        | AnimationFillMode
+        | AnimationPlayState
+        | AnimationName
+        | AnimationTimeline
+        | AnimationRangeStart
+        | AnimationRangeEnd => StyleGroupMask::NONE,
+
+        Position | Float | Clear | BackgroundColor | TextDecorationLine | Opacity | OverflowX
+        | OverflowY | Color | LineHeight | TextAlign | WhiteSpaceCollapse | TextWrapMode
+        | TextTransform | TextOverflow | Appearance | Visibility | PointerEvents | TableLayout => {
+            StyleGroupMask::INLINE
+        }
+
+        BoxSizing | Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight | ZIndex
+        | VerticalAlign => StyleGroupMask::BOX_DATA,
+
+        Top | Right | Bottom | Left | MarginTop | MarginRight | MarginBottom | MarginLeft
+        | PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => StyleGroupMask::SURROUND,
+
+        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth
+        | BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle
+        | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
+            StyleGroupMask::BORDER
+        }
+
+        FlexDirection | FlexWrap | FlexGrow | FlexShrink | FlexBasis | Order | JustifyContent
+        | AlignContent | AlignItems | AlignSelf | RowGap | ColumnGap | JustifyItems
+        | JustifySelf => StyleGroupMask::FLEX,
+
+        BoxShadow | Transform | TransformOrigin | TransformBox => StyleGroupMask::EFFECTS,
+
+        FontFamily
+        | FontSize
+        | FontWeight
+        | FontStyle
+        | FontStretch
+        | FontVariantLigatures
+        | FontVariantNumeric
+        | FontVariantEastAsian
+        | FontVariantCaps
+        | FontVariantAlternates
+        | FontVariantPosition
+        | FontVariantEmoji
+        | FontSizeAdjust
+        | FontLanguageOverride
+        | FontKerning
+        | FontOpticalSizing
+        | FontFeatureSettings
+        | FontVariationSettings
+        | FontSynthesisWeight
+        | FontSynthesisStyle
+        | FontSynthesisSmallCaps
+        | TextRendering
+        | WebkitFontSmoothing => StyleGroupMask::FONT,
+
+        BackgroundImage | BackgroundPositionX | BackgroundPositionY | BackgroundSize
+        | BackgroundRepeat | BackgroundAttachment | BackgroundClip | BackgroundOrigin => {
+            StyleGroupMask::BACKGROUNDS
+        }
+
+        Content
+        | CounterReset
+        | CounterIncrement
+        | CounterSet
+        | BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius
+        | OutlineColor
+        | OutlineStyle
+        | OutlineWidth
+        | OutlineOffset
+        | TextDecorationStyle
+        | TextDecorationColor
+        | TextDecorationThickness
+        | Filter
+        | Isolation
+        | ObjectFit
+        | ObjectPosition
+        | Clip
+        | ClipPath
+        | WebkitBoxOrient
+        | WebkitBoxDirection
+        | WebkitBoxPack
+        | WebkitBoxAlign
+        | WebkitBoxFlex
+        | WebkitBoxOrdinalGroup
+        | WebkitLineClamp
+        | GridTemplateColumns
+        | GridTemplateRows
+        | GridAutoColumns
+        | GridAutoRows
+        | GridAutoFlow
+        | GridTemplateAreas
+        | GridRowStart
+        | GridRowEnd
+        | GridColumnStart
+        | GridColumnEnd
+        | Resize
+        | ScrollBehavior
+        | OverflowAnchor
+        | BorderImageSource
+        | BorderImageSlice
+        | BorderImageWidth
+        | BorderImageOutset
+        | BorderImageRepeat => StyleGroupMask::RARE,
+
+        TextUnderlineOffset
+        | TextUnderlinePosition
+        | TextShadow
+        | WebkitTextFillColor
+        | ListStyleType
+        | ListStylePosition
+        | LetterSpacing
+        | WordSpacing
+        | TabSize
+        | TextIndent
+        | WordBreak
+        | OverflowWrap
+        | WebkitTextSecurity
+        | BorderCollapse
+        | WebkitBorderHorizontalSpacing
+        | WebkitBorderVerticalSpacing
+        | CaptionSide
+        | EmptyCells
+        | UserSelect
+        | WebkitUserModify
+        | Hyphens
+        | ForcedColorAdjust
+        | WebkitTapHighlightColor
+        | CaretColor
+        | TextSizeAdjust
+        | Cursor => StyleGroupMask::RARE_INHERITED,
+
+        Fill | FillOpacity | FillRule | ClipRule | Stroke | StrokeOpacity | StrokeWidth
+        | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray
+        | StrokeDashoffset | TextAnchor => StyleGroupMask::SVG,
+
+        StopColor | StopOpacity | Cx | Cy | R | Rx | Ry | X | Y | D => {
+            StyleGroupMask::SVG_NON_INHERITED
+        }
+    }
+}
+
+const PHYSICAL_ANIMATABLE_COUNT: usize = {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !id.is_logical() && !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            count = count.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    count
+};
+
+const PHYSICAL_ANIMATABLE_TABLE: [(LonghandId, StyleGroupMask); PHYSICAL_ANIMATABLE_COUNT] = {
+    let mut out = [(LonghandId::Display, StyleGroupMask::NONE); PHYSICAL_ANIMATABLE_COUNT];
+    let mut i = 0usize;
+    let mut dst = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !id.is_logical() && !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            out[dst] = (id, style_group(id));
+            dst = dst.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+};
+
+/// All physical animatable longhands in [`LonghandId::ALL`] order paired with
+/// their [`StyleGroupMask`]. Precomputed at compile time so
+/// `transition-property: all` avoids mapping logical longhands and checking
+/// `animation_type` per element without any process-wide mutable static.
+#[inline]
+pub const fn physical_animatable_all() -> &'static [(LonghandId, StyleGroupMask)] {
+    &PHYSICAL_ANIMATABLE_TABLE
 }
 
 /// Whether `a` and `b` have the same computed value of `id`.
@@ -1882,5 +2185,130 @@ discrete!(
 impl Animate for Arc<[f32]> {
     fn animate(&self, _: &Self, _: f64, _: Context) -> Option<Self> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_animatable_all_matches_filtered_longhands_in_order() {
+        let expected: Vec<LonghandId> = LonghandId::ALL
+            .into_iter()
+            .filter(|id| !id.is_logical() && id.animation_type() != AnimationType::NotAnimatable)
+            .collect();
+        let actual: Vec<LonghandId> = physical_animatable_all()
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(actual, expected);
+        for &(id, group) in physical_animatable_all() {
+            assert_eq!(group, style_group(id));
+            if id != LonghandId::ListStyleImage {
+                assert!(!group.is_empty(), "{id:?} must belong to a style group");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_groups_detects_inline_and_every_arc_group_and_skips_shared() {
+        let base = ComputedStyle::initial();
+        assert_eq!(diff_groups(&base, &base), StyleGroupMask::NONE);
+
+        // Pointer-shared clone has no differing groups.
+        let cloned = base.clone();
+        assert_eq!(diff_groups(&base, &cloned), StyleGroupMask::NONE);
+
+        // Inline field change sets ONLY INLINE.
+        let mut inline_changed = base.clone();
+        inline_changed.opacity = 0.5;
+        assert_eq!(diff_groups(&base, &inline_changed), StyleGroupMask::INLINE);
+
+        // Each of the 11 Arc groups sets ONLY its own bit when mutated alone.
+        let mut cases: Vec<(&str, ComputedStyle, StyleGroupMask, LonghandId)> = Vec::new();
+
+        let mut s = base.clone();
+        s.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(42.0));
+        cases.push(("box_data", s, StyleGroupMask::BOX_DATA, LonghandId::Width));
+
+        let mut s = base.clone();
+        s.surround_mut().margin.left =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(8.0));
+        cases.push((
+            "surround",
+            s,
+            StyleGroupMask::SURROUND,
+            LonghandId::MarginLeft,
+        ));
+
+        let mut s = base.clone();
+        s.border_mut().width.top = 3.0;
+        cases.push((
+            "border",
+            s,
+            StyleGroupMask::BORDER,
+            LonghandId::BorderTopWidth,
+        ));
+
+        let mut s = base.clone();
+        s.flex_mut().flex_grow = 2.0;
+        cases.push(("flex", s, StyleGroupMask::FLEX, LonghandId::FlexGrow));
+
+        let mut s = base.clone();
+        s.effects_mut().transform = Arc::new([TransformOperation::Translate(
+            LengthPercentage::Px(10.0),
+            LengthPercentage::Px(0.0),
+        )]);
+        cases.push(("effects", s, StyleGroupMask::EFFECTS, LonghandId::Transform));
+
+        let mut s = base.clone();
+        s.font_mut().size = 24.0;
+        cases.push(("font", s, StyleGroupMask::FONT, LonghandId::FontSize));
+
+        let mut s = base.clone();
+        s.backgrounds_mut().background_position_x = Arc::new([PositionComponent {
+            from_end: false,
+            offset: LengthPercentage::Px(5.0),
+        }]);
+        cases.push((
+            "backgrounds",
+            s,
+            StyleGroupMask::BACKGROUNDS,
+            LonghandId::BackgroundPositionX,
+        ));
+
+        let mut s = base.clone();
+        s.rare_mut().outline_width = 4.0;
+        cases.push(("rare", s, StyleGroupMask::RARE, LonghandId::OutlineWidth));
+
+        let mut s = base.clone();
+        s.rare_inherited_mut().letter_spacing = Some(2.0);
+        cases.push((
+            "rare_inherited",
+            s,
+            StyleGroupMask::RARE_INHERITED,
+            LonghandId::LetterSpacing,
+        ));
+
+        let mut s = base.clone();
+        s.svg_mut().fill_opacity = 0.25;
+        cases.push(("svg", s, StyleGroupMask::SVG, LonghandId::FillOpacity));
+
+        let mut s = base.clone();
+        s.svg_non_inherited_mut().stop_opacity = 0.5;
+        cases.push((
+            "svg_non_inherited",
+            s,
+            StyleGroupMask::SVG_NON_INHERITED,
+            LonghandId::StopOpacity,
+        ));
+
+        for (label, mutated, expected_mask, id) in cases {
+            let diff = diff_groups(&base, &mutated);
+            assert_eq!(diff, expected_mask, "diff_groups for {label}");
+            assert!(diff.intersects(style_group(id)), "style_group for {id:?}");
+            assert!(!same_value(id, &base, &mutated));
+        }
     }
 }

@@ -662,3 +662,253 @@ fn adopted_sheets_and_their_changes() {
         assert_eq!(cx.style_flags(document), S::CLEAN);
     });
 }
+
+/// `StyleRecalcRoot` tracks the lowest common ancestor of connected style-dirty
+/// nodes, ignores disconnected nodes, promotes unassigned shadow-host children
+/// to their host, and falls back conservatively to `document` on removals of
+/// the tracked root, `attach_shadow`, and slot reassignment.
+#[test]
+fn style_recalc_root_tracks_lca_and_conservative_fallbacks() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (document, html, body) = page(cx);
+        let left = cx.create_element(document, QualName::html("div"));
+        let left_leaf = cx.create_element(document, QualName::html("span"));
+        let right = cx.create_element(document, QualName::html("div"));
+        let right_leaf = cx.create_element(document, QualName::html("span"));
+        let detached = cx.create_element(document, QualName::html("p"));
+        cx.append_child(body, left).unwrap();
+        cx.append_child(left, left_leaf).unwrap();
+        cx.append_child(body, right).unwrap();
+        cx.append_child(right, right_leaf).unwrap();
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        assert!(cx.style_recalc_root(document).is_none());
+
+        // Disconnected mutation does not set the document's recalc root.
+        cx.set_needs_style_recalc(detached);
+        assert!(cx.style_recalc_root(document).is_none());
+
+        // Single connected dirty node -> root is that node itself.
+        cx.set_needs_style_recalc(left_leaf);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left_leaf
+        ));
+
+        // Marking a strict ancestor of the current root moves root up to it.
+        cx.set_needs_style_recalc(left);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left
+        ));
+
+        // Marking a descendant of the current root keeps root where it is.
+        cx.set_needs_style_recalc(left_leaf);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left
+        ));
+
+        // Marking a node in a sibling subtree widens root to their exact LCA (`body`).
+        cx.set_needs_style_recalc(right_leaf);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            body
+        ));
+
+        // `take_style_recalc_root` returns and clears it.
+        let taken = cx.take_style_recalc_root(document).unwrap();
+        assert!(elise::Gc::ptr_eq(taken, body));
+        assert!(cx.style_recalc_root(document).is_none());
+        clear(cx, document);
+
+        // Removing the current recalc root falls back conservatively to `document`.
+        cx.set_needs_style_recalc(left_leaf);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left_leaf
+        ));
+        cx.remove(left_leaf);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            document
+        ));
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // Re-insert `left_leaf` into `left`: root is `left` (parent), not `document`.
+        cx.append_child(left, left_leaf).unwrap();
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left
+        ));
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // Removing an unrelated sibling merges its parent with the surviving root.
+        let extra = cx.create_element(document, QualName::html("i"));
+        cx.append_child(right, extra).unwrap();
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        cx.set_needs_style_recalc(left_leaf);
+        cx.remove(extra);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            body
+        ));
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // `attach_shadow` on a connected host while a root is pending falls back to `document`.
+        cx.set_needs_style_recalc(left_leaf);
+        let shadow = cx.attach_shadow(
+            left,
+            dom::ShadowRootInit {
+                mode: dom::ShadowRootMode::Open,
+                delegates_focus: false,
+                slot_assignment: dom::SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            document
+        ));
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // Inserting into an unassigned light-DOM child subtree promotes root to the host
+        // and still marks `document` with `CHILD_NEEDS_STYLE_RECALC`.
+        let inner = cx.create_element(document, QualName::html("b"));
+        cx.append_child(left_leaf, inner).unwrap();
+        assert!(
+            cx.style_flags(document)
+                .contains(S::CHILD_NEEDS_STYLE_RECALC)
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            left
+        ));
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // Slot reassignment moving a node across slots falls back to `document`.
+        let slot = cx.create_element(document, QualName::html("slot"));
+        cx.append_child(shadow, slot).unwrap();
+        cx.recalc_slot_assignments();
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            document
+        ));
+        let _ = html;
+    });
+}
+
+/// Per-node animation bits (`HAS_ANIMATIONS`, `HAS_PSEUDO_ANIMATIONS`),
+/// `CHILD_HAS_EXPLICIT_INHERITANCE`, `removed_since_styled` (without
+/// allocating a heap id on fresh nodes), and `clear_style_flags` fast paths.
+#[test]
+fn node_more_animation_and_explicit_inheritance_flags() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (document, _, body) = page(cx);
+        let el = cx.create_element(document, QualName::html("div"));
+        let other = cx.create_element(document, QualName::html("span"));
+        cx.append_child(body, el).unwrap();
+        cx.append_child(body, other).unwrap();
+        clear(cx, document);
+
+        assert!(!cx.element_has_animations(el));
+        assert!(!cx.element_has_pseudo_animations(el));
+        assert!(!cx.has_animated_elements(document));
+        assert!(!cx.removed_since_styled(other));
+
+        // Setting a pseudo-element target sets BOTH HAS_ANIMATIONS and HAS_PSEUDO_ANIMATIONS.
+        cx.style_change_animations(el, Some(computed_style::PseudoId::Before), |slot, _| {
+            *slot = Some(animation::AnimatedStyle {
+                animations: Default::default(),
+                base: Arc::new(ComputedStyle::initial()),
+            });
+        });
+        assert!(cx.element_has_animations(el));
+        assert!(cx.element_has_pseudo_animations(el));
+        assert!(cx.has_animated_elements(document));
+
+        // Removing `el` after animations are seen records `el` in `removed`,
+        // while `removed_since_styled` on `other` (which has no id yet) returns false.
+        cx.remove(el);
+        assert!(cx.removed_since_styled(el));
+        assert!(!cx.removed_since_styled(other));
+        cx.forget_removed(&[]);
+        assert!(cx.removed_since_styled(el));
+        cx.forget_removed(&[cx.node_id(el)]);
+        assert!(!cx.removed_since_styled(el));
+
+        // Clearing the pseudo target clears `HAS_PSEUDO_ANIMATIONS`, while
+        // an active `moved_on` flag alone must still keep `HAS_ANIMATIONS` set
+        // until `take_animations_moved_on` consumes it.
+        cx.append_child(body, el).unwrap();
+        let anim = animation::Animation::idle(
+            1,
+            None,
+            Arc::new(animation::KeyframeEffect::transition(
+                css::properties::LonghandId::Opacity,
+                Arc::new(ComputedStyle::initial()),
+                Arc::new(ComputedStyle::initial()),
+            )),
+            animation::Timing {
+                delay: 0.0,
+                end_delay: 0.0,
+                fill: computed_style::FillMode::None,
+                iteration_start: 0.0,
+                iterations: 1.0,
+                duration: 1000.0,
+                direction: computed_style::PlaybackDirection::Normal,
+                easing: computed_style::EasingFunction::Linear,
+            },
+            animation::Owner::Script,
+        );
+        cx.put_animation(
+            document,
+            Some((el, Some(computed_style::PseudoId::Before))),
+            anim,
+            || Arc::new(ComputedStyle::initial()),
+        );
+        assert!(cx.animations_moved_on(el));
+        cx.style_change_animations(el, Some(computed_style::PseudoId::Before), |slot, _| {
+            *slot = None;
+        });
+        assert!(!cx.element_has_pseudo_animations(el));
+        assert!(cx.element_has_animations(el));
+        assert!(cx.take_animations_moved_on(el));
+        assert!(!cx.element_has_animations(el));
+
+        // `keep_detached_animations` with an empty vec is a no-op.
+        cx.keep_detached_animations(document, Vec::new());
+
+        // `CHILD_HAS_EXPLICIT_INHERITANCE` bit toggles cleanly.
+        assert!(!cx.child_has_explicit_inheritance(body));
+        cx.set_child_has_explicit_inheritance(body);
+        assert!(cx.child_has_explicit_inheritance(body));
+        cx.clear_child_has_explicit_inheritance(body);
+        assert!(!cx.child_has_explicit_inheritance(body));
+
+        // `clear_style_flags` clears pending `AttributeChanges` when `ATTRIBUTES_CHANGED` is set
+        // and is a safe no-op when already clean.
+        cx.set_style_names(
+            document,
+            dom::StyleNames {
+                everything: true,
+                ..Default::default()
+            },
+        );
+        cx.set_attribute(other, "class", "a");
+        assert!(cx.style_flags(other).contains(S::ATTRIBUTES_CHANGED));
+        cx.clear_style_flags(other);
+        assert_eq!(cx.style_flags(other), S::CLEAN);
+        assert!(cx.take_attribute_changes(other).is_none());
+        cx.clear_style_flags(other);
+    });
+}

@@ -550,3 +550,60 @@ fn transitions_beat_important() {
     page.frame(500.0);
     assert_eq!(page.value("t", "width"), "50px");
 }
+
+/// Restyling a `transition: all` element whose computed style does not change
+/// skips creating animation state; changing a property starts a transition,
+/// and ticking it takes the `StyleRecalcRoot` fast path.
+#[test]
+fn transition_all_unchanged_style_skips_animation_state_and_tick_uses_recalc_root() {
+    let mut page = Page::timed(
+        "<style>\
+         #t { opacity: 1; transition: all 1s linear }\
+         #t.noop { opacity: 1 }\
+         #t.fade { opacity: 0 }\
+         </style>\
+         <div id=sibling>clean</div><div id=t></div>",
+    );
+    page.with("t", |cx, t| assert!(!cx.element_has_animations(t)));
+
+    // Restyle with identical computed style: no `ElementAnimationsData` created.
+    page.set_class("t", "noop");
+    page.with("t", |cx, t| assert!(!cx.element_has_animations(t)));
+    assert!(!page.animations_on("t", None));
+
+    // Actual change starts the transition and sets `HAS_ANIMATIONS`.
+    page.set_class("t", "fade");
+    page.with("t", |cx, t| assert!(cx.element_has_animations(t)));
+    let walks_before = page.engine.recalc_root_walks_for_testing();
+    let sibling_before = page.style("sibling");
+    page.frame(500.0);
+    assert_eq!(
+        page.engine.recalc_root_walks_for_testing(),
+        walks_before + 1
+    );
+    assert!(Arc::ptr_eq(&sibling_before, &page.style("sibling")));
+    assert_eq!(page.value("t", "opacity"), "0.5");
+}
+
+/// When an unrelated animation exists elsewhere in the document, changing a
+/// parent's style still updates an animated child while skipping untouched
+/// non-animated children via the clean fast path.
+#[test]
+fn animated_child_updates_while_non_animated_sibling_stays_fast() {
+    let mut page = Page::timed(
+        "<style>\
+         @keyframes take { from { padding-left: inherit } to { padding-left: 100px } }\
+         #p { padding-left: 10px }\
+         #p.big { padding-left: 40px }\
+         #anim { animation: take 1s linear }\
+         </style>\
+         <div id=p><div id=anim></div><div id=plain></div></div>",
+    );
+    page.frame(0.0);
+    assert_eq!(page.value("anim", "padding-left"), "10px");
+    let plain_before = page.style("plain");
+
+    page.set_class("p", "big");
+    assert_eq!(page.value("anim", "padding-left"), "40px");
+    assert!(Arc::ptr_eq(&plain_before, &page.style("plain")));
+}

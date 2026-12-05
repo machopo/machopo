@@ -11,7 +11,9 @@ use computed_style::{
     ComputedStyle, EasingFunction, FillMode, PlaybackDirection, TransitionBehavior,
     TransitionProperty,
 };
-use css::interpolate::{AnimationType, interpolable, same_value};
+use css::interpolate::{
+    AnimationType, diff_groups, interpolable, physical_animatable_all, same_value, style_group,
+};
 use css::properties::{LonghandId, longhands_of};
 
 use crate::animation::{Animation, Owner, ReplaceState, TransitionOwner};
@@ -82,11 +84,7 @@ fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
     // A flow-relative one names the physical one of the element's writing
     // direction.
     let writing_direction = style.writing_direction();
-    let mut add = |id: LonghandId, i: usize| {
-        let id = id.physical_for(writing_direction);
-        if id.animation_type() == AnimationType::NotAnimatable {
-            return;
-        }
+    let mut add_physical = |id: LonghandId, i: usize| {
         if at.is_empty() {
             at.resize(LonghandId::COUNT, None);
         }
@@ -101,15 +99,20 @@ fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
     for (i, property) in style.transitions.property.iter().enumerate() {
         match property {
             TransitionProperty::None => {}
-            // A flow-relative longhand is its physical one's: listed once.
+            // Every physical animatable longhand appears in `LonghandId::ALL`
+            // before its logical counterparts, so the precomputed table yields
+            // the exact same deduplicated list without per-element remapping.
             TransitionProperty::All => {
-                for id in LonghandId::ALL {
-                    add(id, i);
+                for &(id, _) in physical_animatable_all() {
+                    add_physical(id, i);
                 }
             }
             TransitionProperty::Name(name) => {
                 for id in longhands_of(name).unwrap_or_default() {
-                    add(id, i);
+                    let id = id.physical_for(writing_direction);
+                    if id.animation_type() != AnimationType::NotAnimatable {
+                        add_physical(id, i);
+                    }
                 }
             }
         }
@@ -240,22 +243,71 @@ impl ElementAnimations {
         order: &mut u64,
         events: &mut Vec<AnimationEvent>,
     ) {
+        let diff = diff_groups(before, after);
+        // Fast path for the common `transition: <duration>` (`transition-property: all`)
+        // case with no running or completed transitions: skip allocating
+        // `matching_transitions` and only inspect physical properties whose
+        // `ComputedStyle` group actually differs between `before` and `after`.
+        if self.transitions.is_empty()
+            && self.completed.is_empty()
+            && matches!(&*after.transitions.property, [TransitionProperty::All])
+        {
+            let (duration, easing, delay, behavior) = after.transitions.timing(0);
+            let (duration, delay) = (milliseconds(duration), milliseconds(delay));
+            let combined = duration.max(0.0) + delay;
+            if combined <= 0.0 || diff.is_empty() {
+                #[cfg(debug_assertions)]
+                if combined > 0.0 {
+                    for &(property, _) in physical_animatable_all() {
+                        debug_assert!(
+                            same_value(property, before, after),
+                            "diff_groups missed changed property {property:?}"
+                        );
+                    }
+                }
+                return;
+            }
+            let generation = *order;
+            for &(property, group) in physical_animatable_all() {
+                if !diff.intersects(group) {
+                    debug_assert!(
+                        same_value(property, before, after),
+                        "diff_groups missed changed property {property:?}"
+                    );
+                    continue;
+                }
+                if !same_value(property, before, after)
+                    && (interpolable(property, before, after)
+                        || behavior == TransitionBehavior::AllowDiscrete)
+                {
+                    self.start(
+                        property, before, after, before, 1.0, delay, duration, easing, now, order,
+                        generation, events,
+                    );
+                }
+            }
+            return;
+        }
         let matched = matching_transitions(after);
         let generation = *order;
         // A running transition no entry matches any more is canceled; a
         // completed one forgotten.
         let mut canceled = Vec::new();
-        let mut kept = Vec::new();
-        for t in std::mem::take(&mut self.transitions) {
-            if matched.iter().any(|(id, _)| *id == owner(&t).property) {
-                kept.push(t);
-            } else {
-                canceled.push(t);
+        if !self.transitions.is_empty() {
+            let mut kept = Vec::new();
+            for t in std::mem::take(&mut self.transitions) {
+                if matched.iter().any(|(id, _)| *id == owner(&t).property) {
+                    kept.push(t);
+                } else {
+                    canceled.push(t);
+                }
             }
+            self.transitions = kept;
         }
-        self.transitions = kept;
-        self.completed
-            .retain(|(id, _)| matched.iter().any(|(other, _)| other == id));
+        if !self.completed.is_empty() {
+            self.completed
+                .retain(|(id, _)| matched.iter().any(|(other, _)| other == id));
+        }
         // Each listed transition's times, worked out once for all the
         // properties it has.
         let mut times: Vec<Option<(f64, f64)>> = Vec::new();
@@ -279,13 +331,22 @@ impl ElementAnimations {
                 interpolable(property, from, to) || behavior == TransitionBehavior::AllowDiscrete
             };
             // A completed transition to another value is forgotten.
-            self.completed
-                .retain(|(id, end)| *id != property || same_value(property, end, after));
+            if !self.completed.is_empty() {
+                self.completed
+                    .retain(|(id, end)| *id != property || same_value(property, end, after));
+            }
             let running = self
                 .transitions
                 .iter()
                 .position(|t| owner(t).property == property);
             let Some(r) = running else {
+                if !diff.intersects(style_group(property)) {
+                    debug_assert!(
+                        same_value(property, before, after),
+                        "diff_groups missed changed property {property:?}"
+                    );
+                    continue;
+                }
                 let completed_here = self.completed.iter().any(|(id, _)| *id == property);
                 if !same_value(property, before, after)
                     && !completed_here
@@ -307,7 +368,8 @@ impl ElementAnimations {
             let old_owner = owner(&old).clone();
             let progress = old.computed(now).progress.unwrap_or(0.0);
             canceled.push(old);
-            if same_value(property, before, after)
+            if !diff.intersects(style_group(property))
+                || same_value(property, before, after)
                 || !transitionable(before, after)
                 || combined <= 0.0
             {
@@ -346,7 +408,9 @@ impl ElementAnimations {
             t.disassociate();
             self.others.push(t);
         }
-        self.transitions.sort_by_key(|t| t.id);
+        if self.transitions.len() > 1 {
+            self.transitions.sort_by_key(|t| t.id);
+        }
     }
 
     /// The CSS animations style canceled since (their `animation-name`
@@ -501,8 +565,10 @@ impl ElementAnimations {
         self.css_animations.apply(now, &mut style);
         // Then the others, script's in composite order: after the CSS
         // animations, by their places in the global animation list.
-        for animation in self.others_in_order() {
-            animation.apply(now, &mut style);
+        if !self.others.is_empty() {
+            for animation in self.others_in_order() {
+                animation.apply(now, &mut style);
+            }
         }
         style
     }
@@ -510,7 +576,9 @@ impl ElementAnimations {
     /// The others in composite order.
     fn others_in_order(&self) -> Vec<&Animation> {
         let mut others: Vec<&Animation> = self.others.iter().collect();
-        others.sort_by_key(|a| a.global_order);
+        if others.len() > 1 {
+            others.sort_by_key(|a| a.global_order);
+        }
         others
     }
 

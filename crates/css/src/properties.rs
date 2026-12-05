@@ -1327,14 +1327,60 @@ impl LonghandId {
     /// horizontal text, itself for any other: what the property is, as
     /// far as its type and group go ([`Self::physical_for`] maps an
     /// element's).
-    pub fn physical(self) -> Self {
-        self.physical_for(computed_style::WritingDirectionMode::default())
+    #[inline]
+    pub const fn physical(self) -> Self {
+        match self {
+            MarginBlockStart => MarginTop,
+            MarginBlockEnd => MarginBottom,
+            MarginInlineStart => MarginLeft,
+            MarginInlineEnd => MarginRight,
+            PaddingBlockStart => PaddingTop,
+            PaddingBlockEnd => PaddingBottom,
+            PaddingInlineStart => PaddingLeft,
+            PaddingInlineEnd => PaddingRight,
+            InsetBlockStart => Top,
+            InsetBlockEnd => Bottom,
+            InsetInlineStart => Left,
+            InsetInlineEnd => Right,
+            BorderBlockStartWidth => BorderTopWidth,
+            BorderBlockEndWidth => BorderBottomWidth,
+            BorderInlineStartWidth => BorderLeftWidth,
+            BorderInlineEndWidth => BorderRightWidth,
+            BorderBlockStartStyle => BorderTopStyle,
+            BorderBlockEndStyle => BorderBottomStyle,
+            BorderInlineStartStyle => BorderLeftStyle,
+            BorderInlineEndStyle => BorderRightStyle,
+            BorderBlockStartColor => BorderTopColor,
+            BorderBlockEndColor => BorderBottomColor,
+            BorderInlineStartColor => BorderLeftColor,
+            BorderInlineEndColor => BorderRightColor,
+            BorderStartStartRadius => BorderTopLeftRadius,
+            BorderStartEndRadius => BorderTopRightRadius,
+            BorderEndStartRadius => BorderBottomLeftRadius,
+            BorderEndEndRadius => BorderBottomRightRadius,
+            InlineSize => Width,
+            BlockSize => Height,
+            MinInlineSize => MinWidth,
+            MinBlockSize => MinHeight,
+            MaxInlineSize => MaxWidth,
+            MaxBlockSize => MaxHeight,
+            _ => self,
+        }
     }
 
     /// The physical longhand a flow-relative one sets on an element of
     /// `writing_direction` (css-logical's mapping, Blink's
     /// `CSSDirectionAwareResolver`), itself for any other.
+    #[inline]
     pub fn physical_for(self, writing_direction: computed_style::WritingDirectionMode) -> Self {
+        if !self.is_logical() {
+            return self;
+        }
+        self.physical_for_logical(writing_direction)
+    }
+
+    #[cold]
+    fn physical_for_logical(self, writing_direction: computed_style::WritingDirectionMode) -> Self {
         use computed_style::{Direction, WritingMode};
         #[derive(Clone, Copy, PartialEq)]
         enum Side {
@@ -1447,9 +1493,11 @@ impl LonghandId {
         }
     }
 
-    /// Whether this is a flow-relative longhand.
-    pub fn is_logical(self) -> bool {
-        self.physical() != self
+    /// Whether this is a flow-relative longhand (all flow-relative variants
+    /// are placed contiguously starting at `MarginBlockStart`).
+    #[inline]
+    pub const fn is_logical(self) -> bool {
+        (self as usize) >= (Self::MarginBlockStart as usize)
     }
 
     /// The logical property group this longhand is in (css-logical), as
@@ -5589,5 +5637,28 @@ mod tests {
         }
         // The last variant is the last one listed.
         assert_eq!(MaxBlockSize.index(), LonghandId::COUNT - 1);
+    }
+
+    #[test]
+    fn is_logical_matches_physical_mapping_for_every_longhand() {
+        let rtl = computed_style::WritingDirectionMode {
+            writing_mode: computed_style::WritingMode::HorizontalTb,
+            direction: computed_style::Direction::Rtl,
+        };
+        let vertical = computed_style::WritingDirectionMode {
+            writing_mode: computed_style::WritingMode::VerticalRl,
+            direction: computed_style::Direction::Ltr,
+        };
+        for id in LonghandId::ALL {
+            let mapped = id.physical_for_logical(computed_style::WritingDirectionMode::default());
+            assert_eq!(
+                id.is_logical(),
+                mapped != id,
+                "is_logical mismatch for {id:?}"
+            );
+            assert_eq!(id.physical(), mapped);
+            assert_eq!(id.physical_for(rtl), id.physical_for_logical(rtl));
+            assert_eq!(id.physical_for(vertical), id.physical_for_logical(vertical));
+        }
     }
 }

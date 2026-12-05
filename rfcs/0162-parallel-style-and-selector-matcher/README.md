@@ -1,8 +1,9 @@
 # RFC 0162：統一 Bytecode Selector Matcher、Style 膠合層瘦身與按需 `FlatTree` 平行 Style 引擎
 
 - 開始日期：2026-12-06
-- 狀態：👍 已接受：2026-12-06
+- 狀態：🚧 已排程：2026-12-06
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 

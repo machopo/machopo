@@ -288,8 +288,13 @@ pub struct Node {
     /// of fields in its 56): the layout tree's flag
     /// `LayoutTreeFlags::CONTROL_STATE_CHANGED` (`style::CONTROL_STATE`),
     /// an element's directionality (`directionality`'s two), whether it has
-    /// ever had a `style` attribute (`style::HAS_STYLE_ATTRIBUTE`), and
-    /// whether `ElementStyle::presentation` is valid (`style::PRESENTATION_VALID`).
+    /// ever had a `style` attribute (`style::HAS_STYLE_ATTRIBUTE`), whether
+    /// `ElementStyle::presentation` is valid (`style::PRESENTATION_VALID`),
+    /// whether it currently has active or moved-on animations
+    /// (`style::HAS_ANIMATIONS`), whether any of its pseudo-elements has
+    /// active animations (`style::HAS_PSEUDO_ANIMATIONS`), and whether any
+    /// direct child used explicit `inherit`
+    /// (`style::CHILD_HAS_EXPLICIT_INHERITANCE`): the byte is full.
     more: Cell<u8>,
     /// The bits of its subtree's attribute names and classes (`bloom`,
     /// Blink's `attribute_or_class_bloom_`): room the ring of previous
@@ -441,6 +446,10 @@ pub struct DocumentData {
     /// What style reads of its elements (`style::StyleNames`), none until
     /// it is first styled.
     pub(crate) style_names: Member<StyleNamesData>,
+    /// Lowest common ancestor of all connected nodes with dirty style flags
+    /// or moved-on animations in this document (Blink's `StyleRecalcRoot`),
+    /// or `document` itself as the conservative fallback; `None` when clean.
+    pub(crate) style_recalc_root: Member<Node>,
     /// Its adopted sheets (`adoptedStyleSheets`), once it has had some.
     pub(crate) adopted: Member<HeapVector<style_sheet::CssStyleSheet>>,
     /// Its shadow roots whose sheets may have changed (`style`), and the

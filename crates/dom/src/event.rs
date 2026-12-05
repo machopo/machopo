@@ -2054,16 +2054,41 @@ impl<'gc> Cx<'_, 'gc> {
     /// root has (it is over its tree): what style adds to what the element
     /// inherits of `inside_blocking_wheel_event_handler` (Blink's
     /// `LayoutObject::InsideBlockingWheelEventHandler` from its node's).
+    #[inline]
     pub fn has_own_blocking_wheel_listener(&self, element: NodeRef<'gc>) -> bool {
         if self.changes.wheel_listeners.get() == 0 {
             return false;
         }
+        if element.flags.get() & HAS_LISTENERS == 0 {
+            let Some(parent) = self.parent(element) else {
+                return false;
+            };
+            if self.kind(parent) == NodeKind::Element {
+                return false;
+            }
+            return self.parent_blocks_wheel(parent);
+        }
+        self.has_own_blocking_wheel_listener_slow(element)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_own_blocking_wheel_listener_slow(&self, element: NodeRef<'gc>) -> bool {
         if self.has_blocking_wheel_listener(TargetRef::Node(element)) {
             return true;
         }
         let Some(parent) = self.parent(element) else {
             return false;
         };
+        if self.kind(parent) == NodeKind::Element {
+            return false;
+        }
+        self.parent_blocks_wheel(parent)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parent_blocks_wheel(&self, parent: NodeRef<'gc>) -> bool {
         if self.kind(parent) != NodeKind::Document {
             return self.is_shadow_root(parent)
                 && self.has_blocking_wheel_listener(TargetRef::Node(parent));

@@ -24,6 +24,7 @@ use animation::{AnimatedStyle, Animation, AnimationEvent};
 use computed_style::PseudoId;
 use elise::{External, Gc, GcObject, HeapVector, LocalExternal};
 
+use crate::style::{HAS_ANIMATIONS, HAS_PSEUDO_ANIMATIONS};
 use crate::{Cx, DomString, Event, NodeId, NodeIdHashSet, NodeRef, sites};
 
 /// An element's animations and its pseudo-elements' (by [`slot`]), and
@@ -104,6 +105,7 @@ pub struct AnimationEventFields<'a> {
 pub(crate) struct AnimationState {
     pub(crate) order: Cell<u64>,
     seen: Cell<bool>,
+    has_removed: Cell<bool>,
     removed: RefCell<NodeIdHashSet>,
     /// The animations' objects with notices for their promises
     /// (`push_animation_notice`).
@@ -117,6 +119,60 @@ impl<'gc> Cx<'_, 'gc> {
     /// `element`'s data, if it ever had animations.
     fn element_animations(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, ElementAnimationsData>> {
         self.node_rare(element, false)?.animations.get(self.gc)
+    }
+
+    /// Synchronizes `HAS_ANIMATIONS` and `HAS_PSEUDO_ANIMATIONS` on
+    /// `element.more` with `data`.
+    fn sync_animation_flags(&self, element: NodeRef<'gc>, data: Gc<'gc, ElementAnimationsData>) {
+        let targets = data.targets.borrow();
+        let has_pseudo = targets[1..].iter().any(Option::is_some);
+        let has_any = targets[0].is_some() || has_pseudo || data.moved_on.get();
+        let mut more = element.more.get() & !(HAS_ANIMATIONS | HAS_PSEUDO_ANIMATIONS);
+        if has_any {
+            more |= HAS_ANIMATIONS;
+        }
+        if has_pseudo {
+            more |= HAS_PSEUDO_ANIMATIONS;
+        }
+        element.more.set(more);
+    }
+
+    /// Whether `element` currently has any active animation targets or
+    /// `moved_on` set (O(1) bit check on `Node::more`).
+    #[inline]
+    pub fn element_has_animations(&self, element: NodeRef<'gc>) -> bool {
+        let has = element.more.get() & HAS_ANIMATIONS != 0;
+        debug_assert_eq!(
+            has,
+            self.element_animations(element).is_some_and(|data| {
+                data.moved_on.get() || data.targets.borrow().iter().any(Option::is_some)
+            }),
+            "HAS_ANIMATIONS bit out of sync with ElementAnimationsData"
+        );
+        has
+    }
+
+    /// Whether any pseudo-element of `element` (`::before`, `::after`,
+    /// `::marker`) currently has active animations (O(1) bit check).
+    #[inline]
+    pub fn element_has_pseudo_animations(&self, element: NodeRef<'gc>) -> bool {
+        let has = element.more.get() & HAS_PSEUDO_ANIMATIONS != 0;
+        debug_assert_eq!(
+            has,
+            self.element_animations(element)
+                .is_some_and(|data| data.targets.borrow()[1..].iter().any(Option::is_some)),
+            "HAS_PSEUDO_ANIMATIONS bit out of sync with ElementAnimationsData"
+        );
+        has
+    }
+
+    /// Whether `document` currently has any elements in its active animated
+    /// list (`DocumentData::animated`).
+    #[inline]
+    pub fn has_animated_elements(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .and_then(|data| data.animated.get(self.gc))
+            .is_some_and(|list| !list.is_empty())
     }
 
     /// The style change event of `element` (or its pseudo-element
@@ -180,16 +236,21 @@ impl<'gc> Cx<'_, 'gc> {
             list.push(self.gc, element);
             data.listed.set(true);
         }
+        self.sync_animation_flags(element, data);
         result
     }
 
     /// `element`'s animations and its pseudo-elements' (`None` for a
-    /// target without), read by `read`; `None` if it never had any.
+    /// target without), read by `read`; `None` if it has none.
+    #[inline]
     pub fn read_animations<R>(
         &self,
         element: NodeRef<'gc>,
         read: impl FnOnce(&[Option<AnimatedStyle>; 4]) -> R,
     ) -> Option<R> {
+        if !self.element_has_animations(element) {
+            return None;
+        }
         let data = self.element_animations(element)?;
         Some(read(&data.targets.borrow()))
     }
@@ -203,22 +264,37 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Whether an element has had animations: until then, the style phase
     /// needn't look for what they need.
+    #[inline]
     pub fn has_seen_animations(&self) -> bool {
         self.changes.animations.seen.get()
     }
 
     /// Whether `element`'s animations moved on since style last looked
     /// (its style is their values at an earlier time), without clearing.
+    #[inline]
     pub fn animations_moved_on(&self, element: NodeRef<'gc>) -> bool {
+        if !self.element_has_animations(element) {
+            return false;
+        }
         self.element_animations(element)
             .is_some_and(|data| data.moved_on.get())
     }
 
     /// Whether `element`'s animations moved on since style last looked
     /// (its style is their values at an earlier time); cleared.
+    #[inline]
     pub fn take_animations_moved_on(&self, element: NodeRef<'gc>) -> bool {
-        self.element_animations(element)
-            .is_some_and(|data| data.moved_on.replace(false))
+        if !self.element_has_animations(element) {
+            return false;
+        }
+        let Some(data) = self.element_animations(element) else {
+            return false;
+        };
+        let moved = data.moved_on.replace(false);
+        if moved {
+            self.sync_animation_flags(element, data);
+        }
+        moved
     }
 
     /// `document`'s timeline's time, in milliseconds: as of its last frame
@@ -272,18 +348,37 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Whether `node` was removed from its tree since it was styled (its
     /// style is from before): the root of such a subtree.
+    #[inline]
     pub fn removed_since_styled(&self, node: NodeRef<'gc>) -> bool {
-        let removed = self.changes.animations.removed.borrow();
-        !removed.is_empty() && removed.contains(&self.node_id(node))
+        let state = &self.changes.animations;
+        debug_assert_eq!(
+            state.has_removed.get(),
+            !state.removed.borrow().is_empty(),
+            "AnimationState::has_removed out of sync"
+        );
+        // `animations_removed` assigned an id when inserting into `removed`,
+        // so a node with `id == 0` cannot be in the set (and must not have a
+        // heap id allocated just to check).
+        let id = node.id.get();
+        if id == 0 || !state.has_removed.get() {
+            return false;
+        }
+        state.removed.borrow().contains(&NodeId::from_raw(id))
     }
 
     /// The removed subtrees whose roots are `roots` were styled again in
     /// their trees: their styles are new.
+    #[inline]
     pub fn forget_removed(&self, roots: &[NodeId]) {
-        let mut removed = self.changes.animations.removed.borrow_mut();
+        let state = &self.changes.animations;
+        if roots.is_empty() || !state.has_removed.get() {
+            return;
+        }
+        let mut removed = state.removed.borrow_mut();
         for root in roots {
             removed.remove(root);
         }
+        state.has_removed.set(!removed.is_empty());
     }
 
     /// `node` was removed from its tree: once an element has had
@@ -294,6 +389,7 @@ impl<'gc> Cx<'_, 'gc> {
         let state = &self.changes.animations;
         if state.seen.get() && self.kind(node) == crate::NodeKind::Element {
             state.removed.borrow_mut().insert(self.node_id(node));
+            state.has_removed.set(true);
         }
     }
 
@@ -310,11 +406,11 @@ impl<'gc> Cx<'_, 'gc> {
         };
         data.animation_time.set(Some(now));
         // The removed subtrees collected.
-        self.changes
-            .animations
-            .removed
-            .borrow_mut()
-            .retain(|id| self.node_by_id(*id).is_some());
+        if self.changes.animations.has_removed.get() {
+            let mut removed = self.changes.animations.removed.borrow_mut();
+            removed.retain(|id| self.node_by_id(*id).is_some());
+            self.changes.animations.has_removed.set(!removed.is_empty());
+        }
         // Script's objects alive: what they hold is kept.
         let held = self.animation_object_ids(document);
         let mut running = self.tick_detached(document, now, &held);
@@ -378,6 +474,7 @@ impl<'gc> Cx<'_, 'gc> {
                 animations.listed.set(false);
                 list.remove(self.gc, index);
             }
+            self.sync_animation_flags(element, animations);
         }
         // Then, every one moved on, those others replaced are removed.
         for index in 0..list.len() {
@@ -506,7 +603,17 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `removed`, animations that left their element (canceled, replaced,
     /// done), kept off any element while script holds their objects.
+    #[inline]
     pub fn keep_detached_animations(&self, document: NodeRef<'gc>, removed: Vec<Animation>) {
+        if removed.is_empty() {
+            return;
+        }
+        self.keep_detached_animations_slow(document, removed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_detached_animations_slow(&self, document: NodeRef<'gc>, removed: Vec<Animation>) {
         let kept: Vec<Animation> = removed
             .into_iter()
             .filter(|animation| {
@@ -605,6 +712,7 @@ impl<'gc> Cx<'_, 'gc> {
                 let result = f(animation, place);
                 drop(targets);
                 data.moved_on.set(true);
+                self.sync_animation_flags(element, data);
                 self.mark_style_path(element);
                 result
             }
@@ -702,6 +810,7 @@ impl<'gc> Cx<'_, 'gc> {
         });
         if let Some(data) = self.element_animations(element) {
             data.moved_on.set(true);
+            self.sync_animation_flags(element, data);
         }
         self.mark_style_path(element);
     }

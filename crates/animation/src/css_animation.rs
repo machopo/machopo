@@ -432,6 +432,14 @@ impl CssAnimations {
         effect: &mut EffectFor<'_>,
         events: &mut Vec<AnimationEvent>,
     ) {
+        let names = &style.rare.animations.name;
+        if self.animations.is_empty()
+            && !names
+                .iter()
+                .any(|name| matches!(name, AnimationName::Name(_)))
+        {
+            return;
+        }
         let mut old = std::mem::take(&mut self.animations);
         // Where each was in `animation-name`: a canceled one's events go
         // in that order (css-animations 2's composite order then).
@@ -440,7 +448,6 @@ impl CssAnimations {
         // The animation each name keeps: from the ends of both lists, the
         // last of a name keeps the last of that name, and so on
         // (css-animations 1, `animation-name`).
-        let names = &style.rare.animations.name;
         let mut kept: Vec<Option<Animation>> = names.iter().map(|_| None).collect();
         for (i, name) in names.iter().enumerate().rev() {
             if let AnimationName::Name(name) = name

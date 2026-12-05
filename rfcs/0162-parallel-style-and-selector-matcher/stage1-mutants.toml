@@ -1,0 +1,579 @@
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+timeout = 180
+
+# --- crates/css ---
+
+[[mutant]]
+name = "css: is_logical boundary off-by-one"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "properties::tests::"]
+from = '''(self as usize) >= (Self::MarginBlockStart as usize)'''
+to = '''(self as usize) > (Self::MarginBlockStart as usize)'''
+
+[[mutant]]
+name = "css: physical_for skips logical mapping"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "properties::tests::"]
+from = '''    pub fn physical_for(self, writing_direction: computed_style::WritingDirectionMode) -> Self {
+        if !self.is_logical() {
+            return self;
+        }
+        self.physical_for_logical(writing_direction)
+    }'''
+to = '''    pub fn physical_for(self, _writing_direction: computed_style::WritingDirectionMode) -> Self {
+        self
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops opacity inline check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''        || a.opacity != b.opacity'''
+to = '''        || false'''
+
+[[mutant]]
+name = "css: diff_groups drops box_data check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.box_data, &b.box_data) {
+        mask |= StyleGroupMask::BOX_DATA.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::BOX_DATA.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops surround check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.surround, &b.surround) {
+        mask |= StyleGroupMask::SURROUND.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::SURROUND.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops border check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.border, &b.border) {
+        mask |= StyleGroupMask::BORDER.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::BORDER.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops effects check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.effects, &b.effects) {
+        mask |= StyleGroupMask::EFFECTS.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::EFFECTS.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops font check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.font, &b.font) {
+        mask |= StyleGroupMask::FONT.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::FONT.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops rare check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.rare, &b.rare) {
+        mask |= StyleGroupMask::RARE.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::RARE.0;
+    }'''
+
+[[mutant]]
+name = "css: diff_groups drops svg check"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''    if !Arc::ptr_eq(&a.svg, &b.svg) {
+        mask |= StyleGroupMask::SVG.0;
+    }'''
+to = '''    if false {
+        mask |= StyleGroupMask::SVG.0;
+    }'''
+
+[[mutant]]
+name = "css: physical_animatable_all includes logical longhands"
+file = "crates/css/src/interpolate.rs"
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "interpolate::tests::"]
+from = '''const PHYSICAL_ANIMATABLE_COUNT: usize = {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !id.is_logical() && !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            count = count.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    count
+};
+
+const PHYSICAL_ANIMATABLE_TABLE: [(LonghandId, StyleGroupMask); PHYSICAL_ANIMATABLE_COUNT] = {
+    let mut out = [(LonghandId::Display, StyleGroupMask::NONE); PHYSICAL_ANIMATABLE_COUNT];
+    let mut i = 0usize;
+    let mut dst = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !id.is_logical() && !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            out[dst] = (id, style_group(id));
+            dst = dst.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+};'''
+to = '''const PHYSICAL_ANIMATABLE_COUNT: usize = {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            count = count.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    count
+};
+
+const PHYSICAL_ANIMATABLE_TABLE: [(LonghandId, StyleGroupMask); PHYSICAL_ANIMATABLE_COUNT] = {
+    let mut out = [(LonghandId::Display, StyleGroupMask::NONE); PHYSICAL_ANIMATABLE_COUNT];
+    let mut i = 0usize;
+    let mut dst = 0usize;
+    while i < LonghandId::ALL.len() {
+        let id = LonghandId::ALL[i];
+        if !matches!(id.animation_type(), AnimationType::NotAnimatable) {
+            out[dst] = (id, style_group(id));
+            dst = dst.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+};'''
+
+# --- crates/animation ---
+
+[[mutant]]
+name = "animation: CssAnimations early return skips canceling existing animations"
+file = "crates/animation/src/css_animation.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "animations::"]
+from = '''        if self.animations.is_empty()
+            && !names
+                .iter()
+                .any(|name| matches!(name, AnimationName::Name(_)))
+        {'''
+to = '''        if !names
+                .iter()
+                .any(|name| matches!(name, AnimationName::Name(_)))
+        {'''
+
+[[mutant]]
+name = "animation: transition all fast path skips combined <= 0 check"
+file = "crates/animation/src/transition.rs"
+test = ["cargo", "test", "-q", "-p", "animation", "--test", "it", "transitions::"]
+from = '''            if combined <= 0.0 || diff.is_empty() {'''
+to = '''            if diff.is_empty() {'''
+
+[[mutant]]
+name = "animation: transition all fast path drops allow-discrete"
+file = "crates/animation/src/transition.rs"
+test = ["cargo", "test", "-q", "-p", "animation", "--test", "it", "transitions::"]
+from = '''                if !same_value(property, before, after)
+                    && (interpolable(property, before, after)
+                        || behavior == TransitionBehavior::AllowDiscrete)
+                {'''
+to = '''                if !same_value(property, before, after)
+                    && interpolable(property, before, after)
+                {'''
+
+[[mutant]]
+name = "animation: transition all fast path runs even when transitions non-empty"
+file = "crates/animation/src/transition.rs"
+test = ["cargo", "test", "-q", "-p", "animation", "--test", "it", "transitions::"]
+from = '''        if self.transitions.is_empty()
+            && self.completed.is_empty()
+            && matches!(&*after.transitions.property, [TransitionProperty::All])
+        {'''
+to = '''        if self.completed.is_empty()
+            && matches!(&*after.transitions.property, [TransitionProperty::All])
+        {'''
+
+[[mutant]]
+name = "animation: transition all fast path runs even when completed non-empty"
+file = "crates/animation/src/transition.rs"
+test = ["cargo", "test", "-q", "-p", "animation", "--test", "it", "transitions::"]
+from = '''        if self.transitions.is_empty()
+            && self.completed.is_empty()
+            && matches!(&*after.transitions.property, [TransitionProperty::All])
+        {'''
+to = '''        if self.transitions.is_empty()
+            && matches!(&*after.transitions.property, [TransitionProperty::All])
+        {'''
+
+[[mutant]]
+name = "animation: others_in_order skips sorting"
+file = "crates/animation/src/transition.rs"
+test = ["cargo", "test", "-q", "-p", "animation", "--test", "it", "transitions::"]
+from = '''        if others.len() > 1 {
+            others.sort_by_key(|a| a.global_order);
+        }'''
+to = '''        if false {
+            others.sort_by_key(|a| a.global_order);
+        }'''
+
+# --- crates/style_resolver ---
+
+[[mutant]]
+name = "style_resolver: may_start_change drops !rendered guard"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    if !rendered {
+        return false;
+    }'''
+to = '''    let _ = rendered;'''
+
+[[mutant]]
+name = "style_resolver: may_start_change drops may_animate check"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    if may_animate(base) {
+        return true;
+    }'''
+to = '''    if false && may_animate(base) {
+        return true;
+    }'''
+
+[[mutant]]
+name = "style_resolver: may_start_change drops moved guard"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    if moved {
+        return false;
+    }'''
+to = '''    let _ = moved;'''
+
+[[mutant]]
+name = "style_resolver: may_start_change drops old Display::None check"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    if old.display == Display::None || Arc::ptr_eq(old, base) {'''
+to = '''    if Arc::ptr_eq(old, base) {'''
+
+[[mutant]]
+name = "style_resolver: may_start_change drops value equality check"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    may_transition(base) && **old != **base'''
+to = '''    may_transition(base)'''
+
+[[mutant]]
+name = "style_resolver: may_transition drops delay check"
+file = "crates/style_resolver/src/animation_style.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "animation_style::tests::"]
+from = '''    (transitions.duration.iter().any(|d| *d > 0.0) || transitions.delay.iter().any(|d| *d > 0.0))'''
+to = '''    transitions.duration.iter().any(|d| *d > 0.0)'''
+
+# --- crates/dom ---
+
+[[mutant]]
+name = "dom: clear_style_flags skips clearing AttributeChanges"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::"]
+from = '''        if style & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0
+            && let Some(data) = self.existing_element_data(node)
+        {
+            data.changes.get().set(None);
+        }'''
+to = '''        if false
+            && let Some(data) = self.existing_element_data(node)
+        {
+            data.changes.get().set(None);
+        }'''
+
+[[mutant]]
+name = "dom: update_style_recalc_root drops strict ancestor check"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''            if Gc::ptr_eq(ancestor, target) {
+                data.style_recalc_root.set(self.gc, Some(target));
+                return;
+            }'''
+to = '''            if false && Gc::ptr_eq(ancestor, target) {
+                data.style_recalc_root.set(self.gc, Some(target));
+                return;
+            }'''
+
+[[mutant]]
+name = "dom: update_style_recalc_root drops sibling LCA check"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''            if Gc::ptr_eq(ancestor, stop_node) {
+                let lca ='''
+to = '''            if false && Gc::ptr_eq(ancestor, stop_node) {
+                let lca ='''
+
+[[mutant]]
+name = "dom: removed_connected skips disconnected recalc root fallback"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''        if self
+            .style_recalc_root(document)
+            .is_some_and(|root| !self.is_connected(root))
+        {
+            // The previous recalc root was inside the removed subtree; its
+            // remaining connected ancestors may still hold
+            // `CHILD_NEEDS_STYLE_RECALC`, so fall back to `document`.
+            self.fallback_style_recalc_root(document);
+        }'''
+to = '''        if false {
+            self.fallback_style_recalc_root(document);
+        }'''
+
+[[mutant]]
+name = "dom: shadow_attached drops recalc root fallback"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''        if self.is_connected(host) {
+            self.fallback_style_recalc_root(self.document_of(host));
+            self.set_needs_reattach(host);
+        }'''
+to = '''        if self.is_connected(host) {
+            self.set_needs_reattach(host);
+        }'''
+
+[[mutant]]
+name = "dom: mark_ancestors drops unassigned shadow-host child promotion"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''        if at.is_none() && self.style_parent(cur).is_some() {'''
+to = '''        if false && at.is_none() && self.style_parent(cur).is_some() {'''
+
+[[mutant]]
+name = "dom: assign_slottables drops recalc root fallback"
+file = "crates/dom/src/slot.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::style_recalc_root"]
+from = '''        if any_moved && self.is_connected(host) {
+            // A node moving across slots can leave `CHILD_NEEDS_STYLE_RECALC`
+            // on its old slot's ancestors; fall back conservatively to the
+            // document root for this recalc.
+            self.fallback_style_recalc_root(self.document_of(host));
+        }'''
+to = '''        if false && any_moved && self.is_connected(host) {
+            self.fallback_style_recalc_root(self.document_of(host));
+        }'''
+
+[[mutant]]
+name = "dom: sync_animation_flags drops HAS_PSEUDO_ANIMATIONS"
+file = "crates/dom/src/animations.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::node_more_animation"]
+from = '''        if has_pseudo {
+            more |= HAS_PSEUDO_ANIMATIONS;
+        }'''
+to = '''        if false && has_pseudo {
+            more |= HAS_PSEUDO_ANIMATIONS;
+        }'''
+
+[[mutant]]
+name = "dom: sync_animation_flags drops moved_on from HAS_ANIMATIONS"
+file = "crates/dom/src/animations.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::node_more_animation"]
+from = '''        let has_any = targets[0].is_some() || has_pseudo || data.moved_on.get();'''
+to = '''        let has_any = targets[0].is_some() || has_pseudo;'''
+
+[[mutant]]
+name = "dom: removed_since_styled always false"
+file = "crates/dom/src/animations.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::node_more_animation"]
+from = '''        if id == 0 || !state.has_removed.get() {
+            return false;
+        }'''
+to = '''        if id == 0 || true {
+            return false;
+        }'''
+
+[[mutant]]
+name = "dom: forget_removed skips updating has_removed"
+file = "crates/dom/src/animations.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::node_more_animation"]
+from = '''        state.has_removed.set(!removed.is_empty());
+    }
+
+    /// `node` was removed from its tree: once an element has had'''
+to = '''        let _ = removed;
+    }
+
+    /// `node` was removed from its tree: once an element has had'''
+
+[[mutant]]
+name = "dom: shadow_pseudo_id inverts IN_SHADOW_TREE check"
+file = "crates/dom/src/ua_shadow.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "ua_shadow::"]
+from = '''        if element.scope.get() & crate::shadow::IN_SHADOW_TREE == 0 {
+            return None;
+        }'''
+to = '''        if element.scope.get() & crate::shadow::IN_SHADOW_TREE != 0 {
+            return None;
+        }'''
+
+[[mutant]]
+name = "dom: has_own_blocking_wheel_listener skips non-element parent check"
+file = "crates/dom/src/event.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "events::wheel_listeners"]
+from = '''            if self.kind(parent) == NodeKind::Element {
+                return false;
+            }
+            return self.parent_blocks_wheel(parent);'''
+to = '''            let _ = parent;
+            return false;'''
+
+# --- crates/style ---
+
+[[mutant]]
+name = "style: recalc_style disables StyleRecalcRoot fast path"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''            walk.try_recalc_from_root(document, root, initial, token)'''
+to = '''            let _ = (root, initial);
+            false'''
+
+[[mutant]]
+name = "style: try_recalc_from_root skips StyleBloom push"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''            self.bloom.push(cx, ancestor);
+            cx.clear_style_flags(ancestor);'''
+to = '''            cx.clear_style_flags(ancestor);'''
+
+[[mutant]]
+name = "style: try_recalc_from_root drops display:none rendered propagation"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''            rendered &= ancestor_style.display != Display::None;'''
+to = '''            let _ = &ancestor_style.display;'''
+
+[[mutant]]
+name = "style: try_recalc_from_root ignores display:contents layout parent"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''            if ancestor_style.display != Display::Contents {
+                layout_node = Some(ancestor);
+            }'''
+to = '''            layout_node = Some(ancestor);'''
+
+[[mutant]]
+name = "style: try_recalc_from_root skips sibling propagation"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''        if !siblings.is_empty() {
+            let flat_parent = ancestors.first().copied().unwrap_or(document);
+            self.propagate_siblings_after(flat_parent, root, parents, &mut siblings, token);
+        }'''
+to = '''        if false {
+            let flat_parent = ancestors.first().copied().unwrap_or(document);
+            self.propagate_siblings_after(flat_parent, root, parents, &mut siblings, token);
+        }'''
+
+[[mutant]]
+name = "style: try_recalc_from_root skips clearing ancestor style flags"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::style_recalc_root"]
+from = '''            self.bloom.push(cx, ancestor);
+            cx.clear_style_flags(ancestor);'''
+to = '''            self.bloom.push(cx, ancestor);'''
+
+[[mutant]]
+name = "style: a_child_inherits_explicitly skips lazy bit clear"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::explicit_inheritance_bit"]
+from = '''        if !found {
+            self.cx.clear_child_has_explicit_inheritance(element);
+        }'''
+to = '''        if false && !found {
+            self.cx.clear_child_has_explicit_inheritance(element);
+        }'''
+
+[[mutant]]
+name = "style: restyle skips setting CHILD_HAS_EXPLICIT_INHERITANCE"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::explicit_inheritance_bit"]
+from = '''        if style.explicit_inheritance
+            && let Some(parent) = self.cx.style_parent(element)
+        {
+            self.cx.set_child_has_explicit_inheritance(parent);
+        }'''
+to = '''        if false && style.explicit_inheritance
+            && let Some(parent) = self.cx.style_parent(element)
+        {
+            self.cx.set_child_has_explicit_inheritance(parent);
+        }'''
+
+[[mutant]]
+name = "style: single-text-child leaf fast path skips clearing text flags"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::leaf_and_single_text_child"]
+from = '''                        // Single non-element child (typically a lone `Text` node):
+                        // clear its flags directly without pushing `StyleBloom`.
+                        self.cx.clear_style_flags(first);'''
+to = '''                        let _ = first;'''
+
+[[mutant]]
+name = "style: clean fast path skips animated child when parent style changed"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "animations::animated_child_updates"]
+from = '''            && (!parents.changed || !self.cx.element_has_animations(element))'''
+to = '''            && (!parents.changed || true)'''
+
+[[mutant]]
+name = "style: cascade skips forget_pseudo_animations"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "animations::pseudo_elements_transition"]
+from = '''        if change.is_some() && self.cx.element_has_pseudo_animations(element) {
+            for pseudo in [PseudoId::Before, PseudoId::After, PseudoId::Marker] {
+                if pseudo_styles.get(pseudo).is_none() {
+                    self.forget_pseudo_animations(element, pseudo);
+                }
+            }
+        }'''
+to = '''        if false {
+            for pseudo in [PseudoId::Before, PseudoId::After, PseudoId::Marker] {
+                if pseudo_styles.get(pseudo).is_none() {
+                    self.forget_pseudo_animations(element, pseudo);
+                }
+            }
+        }'''
+
+[[mutant]]
+name = "style: cascade own animate drops element_has_animations guard"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "animations::"]
+from = '''            Some(change)
+                if self.cx.element_has_animations(element)
+                    || animation_style::may_start_change(
+                        change.old,
+                        &style,
+                        element_rendered,
+                        change.moved,
+                    ) =>'''
+to = '''            Some(change)
+                if animation_style::may_start_change(
+                        change.old,
+                        &style,
+                        element_rendered,
+                        change.moved,
+                    ) =>'''

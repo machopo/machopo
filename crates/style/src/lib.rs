@@ -245,6 +245,9 @@ struct Testing {
     /// Every tree scope's sheets collected at each recalc, as if the DOM
     /// had marked them all.
     collect_every_tree_scope: bool,
+    /// Recalc passes that started directly at `document`'s style recalc root
+    /// rather than walking from `document`.
+    recalc_root_walks: usize,
 }
 
 /// The document's `<style>` sheets as last collected, in runs (`SheetGroup`)
@@ -515,6 +518,12 @@ impl StyleEngine {
         self.testing.collected_tree_scopes
     }
 
+    /// How many `recalc_style` passes started directly at `document`'s style
+    /// recalc root rather than walking from `document`, so far.
+    pub fn recalc_root_walks_for_testing(&self) -> usize {
+        self.testing.recalc_root_walks
+    }
+
     /// How many rule indexes the document's own sheets and its adopted
     /// ones are cascaded with as last collected: one, or none with nothing
     /// in it.
@@ -657,6 +666,10 @@ impl StyleEngine {
             #[cfg(debug_assertions)]
             {
                 debug_assert!(
+                    cx.style_recalc_root(document).is_none(),
+                    "clean document must not have a pending style_recalc_root"
+                );
+                debug_assert!(
                     cx.sheet_changed_roots(document)
                         .iter()
                         .all(|&root| !cx.is_connected(root)),
@@ -719,6 +732,7 @@ impl StyleEngine {
             self.give_names(cx, document);
         }
         force |= matches!(change, SheetsChange::Everything);
+        let recalc_root = cx.take_style_recalc_root(document);
         cx.clear_style_flags(document);
         // The `<body>`'s `link` or `alink` changed: every style that has
         // `-webkit-link` or `-webkit-activelink` (every link's) changes
@@ -799,10 +813,11 @@ impl StyleEngine {
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
             background_image_urls: Vec::new(),
-            url_context: self.url_context.clone(),
+            url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
             now: cx.animation_time(document),
+            has_animated_elements: cx.has_animated_elements(document),
             met: Vec::new(),
             linear: self.testing.linear_matching,
             matched: 0,
@@ -832,17 +847,41 @@ impl StyleEngine {
             look: false,
             chosen: None,
         };
-        walk.children(document, parents, down(mode), token);
+        let used_recalc_root = if !force
+            && !viewport_changed
+            && rules.is_none()
+            && shadow_changes.is_empty()
+            && passed_over.is_empty()
+            && flags == StyleFlags::CHILD_NEEDS_STYLE_RECALC
+            && let Some(root) = recalc_root
+            && cx.kind(root) == NodeKind::Element
+            && cx.is_connected(root)
+            && ::elise::Gc::ptr_eq(cx.document_of(root), document)
+        {
+            walk.try_recalc_from_root(document, root, initial, token)
+        } else {
+            false
+        };
+        if used_recalc_root {
+            self.testing.recalc_root_walks = self.testing.recalc_root_walks.wrapping_add(1);
+        } else {
+            walk.children(document, parents, down(mode), token);
+        }
         // What the walk marked behind itself (an assigned node's siblings
         // that an earlier slot shows): a walk down the marked paths alone.
         if cx
             .style_flags(document)
             .contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
         {
+            let _ = cx.take_style_recalc_root(document);
             cx.clear_style_flags(document);
             walk.rules = None;
             walk.shadow_changes = &no_shadow_changes;
             walk.children(document, parents, down(Mode::Clean), token);
+        }
+        #[cfg(debug_assertions)]
+        if used_recalc_root {
+            assert_tree_style_clean(cx, document);
         }
         self.viewport_used |= walk.viewport_used;
         for name in std::mem::take(&mut walk.attr_names) {
@@ -974,10 +1013,11 @@ impl StyleEngine {
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
             background_image_urls: Vec::new(),
-            url_context: self.url_context.clone(),
+            url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
             now: 0.0,
+            has_animated_elements: false,
             met: Vec::new(),
             linear: self.testing.linear_matching,
             matched: 0,
@@ -1006,7 +1046,7 @@ impl StyleEngine {
         let presentation = hints::declarations(
             cx,
             element,
-            walk.url_context.as_ref(),
+            walk.url_context,
             &mut walk.presentation,
             &mut walk.whole_presentation,
         );
@@ -1623,10 +1663,30 @@ impl Default for Siblings<'_> {
 }
 
 impl<'s> Siblings<'s> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.later == Mode::Clean && self.pending.is_empty() && !self.verify_later
+    }
+
     /// What the earlier children's changes make of `node`, the next: what
     /// is styled again of it (at least `mode`), and the descendant sets
     /// for its children.
+    #[inline]
     fn next<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        node: NodeRef<'gc>,
+        mode: Mode,
+    ) -> (Mode, Option<InvalidationFeatures>) {
+        if self.pending.is_empty() {
+            return (mode.max(self.later), None);
+        }
+        self.next_with_pending(cx, node, mode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_with_pending<'gc>(
         &mut self,
         cx: &Cx<'_, 'gc>,
         node: NodeRef<'gc>,
@@ -1648,6 +1708,7 @@ impl<'s> Siblings<'s> {
             }
             if let Some(left) = left {
                 *left = left.saturating_sub(1);
+                return *left > 0;
             }
             true
         });
@@ -1838,15 +1899,18 @@ struct Walk<'s, 'a, 'gc> {
     background_image_urls: Vec<(gfx::NodeId, computed_style::ImageUrl)>,
     /// What the `url()` of a `background` attribute's hint resolves
     /// against (`StyleEngine::set_url_context`).
-    url_context: Option<css::UrlContext>,
+    url_context: Option<&'s css::UrlContext>,
     /// `StyleEngine::presentation_attributes`, for the walk.
     presentation: style_resolver::PresentationAttributeCache<dom::NameId>,
     /// `StyleEngine::whole_presentation`, for the walk.
     whole_presentation: hints::WholeElementPresentationCache,
-    /// The document timeline's time, and the roots of removed subtrees
-    /// back in the document the walk came to (`Cx::forget_removed` once
-    /// they are styled).
+    /// The document timeline's time, whether `document` currently has any
+    /// element with active animations (avoids descending into children of
+    /// style-changed elements when no element in the document is animated),
+    /// and the roots of removed subtrees back in the document the walk came
+    /// to (`Cx::forget_removed` once they are styled).
     now: f64,
+    has_animated_elements: bool,
     met: Vec<gfx::NodeId>,
     /// `StyleEngine::set_linear_matching_for_testing`'s mode, and the
     /// selectors matched in full (`matched_selectors_for_testing`).
@@ -1879,12 +1943,259 @@ struct Walk<'s, 'a, 'gc> {
 }
 
 impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
+    /// Attempts to run the walk rooted directly at `root` (`document`'s
+    /// style recalc root) after verifying all strict flat-tree ancestors are
+    /// styled and clean except `CHILD_NEEDS_STYLE_RECALC`. Returns `false` if
+    /// any precondition fails so the caller falls back to walking `document`.
+    fn try_recalc_from_root(
+        &mut self,
+        document: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        initial: &Arc<ComputedStyle>,
+        token: &mut LocalToken,
+    ) -> bool {
+        let cx = self.cx;
+        let mut ancestors: smallvec::SmallVec<[NodeRef<'gc>; 16]> = smallvec::SmallVec::new();
+        let mut at = cx.flat_tree_parent(root);
+        let mut reached_document = false;
+        while let Some(ancestor) = at {
+            if ::elise::Gc::ptr_eq(ancestor, document) {
+                reached_document = true;
+                break;
+            }
+            if cx.kind(ancestor) != NodeKind::Element {
+                return false;
+            }
+            if cx.style_flags(ancestor) != StyleFlags::CHILD_NEEDS_STYLE_RECALC {
+                return false;
+            }
+            if let Some(sr) = cx.shadow_root(ancestor)
+                && cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED)
+            {
+                return false;
+            }
+            if cx.computed_style(ancestor, token).is_none()
+                || cx.animations_moved_on(ancestor)
+                || cx.removed_since_styled(ancestor)
+            {
+                return false;
+            }
+            ancestors.push(ancestor);
+            at = cx.flat_tree_parent(ancestor);
+        }
+        if !reached_document {
+            return false;
+        }
+        let mut rendered = true;
+        let mut layout_node: Option<NodeRef<'gc>> = None;
+        for &ancestor in ancestors.iter().rev() {
+            let ancestor_style = cx
+                .computed_style(ancestor, token)
+                .expect("verified styled ancestor");
+            rendered &= ancestor_style.display != Display::None;
+            if ancestor_style.display != Display::Contents {
+                layout_node = Some(ancestor);
+            }
+            self.bloom.push(cx, ancestor);
+            cx.clear_style_flags(ancestor);
+        }
+        let parent_style = ancestors
+            .first()
+            .and_then(|&parent| cx.computed_style(parent, token).cloned())
+            .unwrap_or_else(|| initial.clone());
+        let layout_style = match layout_node {
+            Some(node)
+                if ancestors
+                    .first()
+                    .is_some_and(|&p| ::elise::Gc::ptr_eq(p, node)) =>
+            {
+                parent_style.clone()
+            }
+            Some(node) => cx
+                .computed_style(node, token)
+                .expect("verified styled ancestor")
+                .clone(),
+            None => initial.clone(),
+        };
+        let parents = Parents {
+            style: &parent_style,
+            layout: &layout_style,
+            rendered,
+            moved: false,
+            changed: false,
+        };
+        let visited = self.element(
+            root,
+            parents,
+            Down {
+                mode: Mode::Clean,
+                below: None,
+                verify: false,
+                look: false,
+                chosen: None,
+            },
+            None,
+            token,
+        );
+        let mut siblings = Siblings::default();
+        self.record_visited_siblings(visited, &mut siblings);
+        if !siblings.is_empty() {
+            let flat_parent = ancestors.first().copied().unwrap_or(document);
+            self.propagate_siblings_after(flat_parent, root, parents, &mut siblings, token);
+        }
+        for _ in 0..ancestors.len() {
+            self.bloom.pop();
+        }
+        true
+    }
+
+    #[inline]
+    fn record_visited_siblings(&self, visited: Visited<'s>, siblings: &mut Siblings<'s>) {
+        if visited.later
+            || (visited.positional && self.features().any(|features| features.later_siblings))
+        {
+            siblings.later = siblings.later.max(self.sibling_mode());
+        }
+        if !visited.siblings.is_empty() {
+            siblings
+                .pending
+                .extend(visited.siblings.into_iter().map(|set| (set, set.reach)));
+        }
+        siblings.verify_later |= visited.verify_later;
+    }
+
+    /// Propagates sibling invalidations emitted by `root` to its following
+    /// flat-tree siblings, stopping early as soon as `siblings` empties (all
+    /// remaining siblings are clean because `root` was the recalc LCA).
+    #[cold]
+    #[inline(never)]
+    fn propagate_siblings_after(
+        &mut self,
+        flat_parent: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        parents: Parents<'_>,
+        siblings: &mut Siblings<'s>,
+        token: &mut LocalToken,
+    ) {
+        let cx = self.cx;
+        let visit_one = |walk: &mut Self,
+                         node: NodeRef<'gc>,
+                         siblings: &mut Siblings<'s>,
+                         token: &mut LocalToken| {
+            let (mode, siblings_below) = siblings.next(cx, node, Mode::Clean);
+            let visited = walk.element(
+                node,
+                parents,
+                Down {
+                    mode,
+                    below: None,
+                    verify: siblings.verify_later,
+                    look: false,
+                    chosen: None,
+                },
+                siblings_below.as_ref(),
+                token,
+            );
+            walk.record_visited_siblings(visited, siblings);
+        };
+        if !cx.is_slot(flat_parent) {
+            let mut next = cx.next_sibling(root);
+            while let Some(node) = next {
+                next = cx.next_sibling(node);
+                if cx.kind(node) != NodeKind::Element {
+                    continue;
+                }
+                visit_one(self, node, siblings, token);
+                if siblings.is_empty() {
+                    break;
+                }
+            }
+            return;
+        }
+        let mut past_root = false;
+        for node in cx.flat_tree_children(flat_parent) {
+            if !past_root {
+                past_root = ::elise::Gc::ptr_eq(node, root);
+                continue;
+            }
+            if cx.kind(node) != NodeKind::Element {
+                continue;
+            }
+            visit_one(self, node, siblings, token);
+            if siblings.is_empty() {
+                break;
+            }
+        }
+    }
+
     /// `parent`'s children: each element visited with what `down` hands
     /// it and what the earlier children's changes do to it (`Siblings`);
     /// every other node's flags cleared. A child that came or moved styles
     /// again every later sibling with `~` among the rules (a run of `+` is
     /// the parent's selector flags': its children changed, all of them).
     fn children(
+        &mut self,
+        parent: NodeRef<'gc>,
+        parents: Parents<'_>,
+        down: Down<'_>,
+        token: &mut LocalToken,
+    ) {
+        if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
+            self.children_direct(parent, parents, down, token);
+        } else {
+            self.children_flat(parent, parents, down, token);
+        }
+    }
+
+    /// Fast child loop for ordinary parents (not a shadow host or `<slot>`):
+    /// walks `first_child`/`next_sibling` directly without `FlatChildren` or
+    /// `Chain`/`Filter`/`Map` iterator adapters.
+    fn children_direct(
+        &mut self,
+        parent: NodeRef<'gc>,
+        parents: Parents<'_>,
+        down: Down<'_>,
+        token: &mut LocalToken,
+    ) {
+        let cx = self.cx;
+        let mut siblings = Siblings::default();
+        let mut next = cx.first_child(parent);
+        while let Some(node) = next {
+            next = cx.next_sibling(node);
+            if cx.kind(node) != NodeKind::Element {
+                cx.clear_style_flags(node);
+                continue;
+            }
+            let mode = if down
+                .chosen
+                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
+            {
+                down.mode.max(Mode::Element)
+            } else {
+                down.mode
+            };
+            let (mode, siblings_below) = siblings.next(cx, node, mode);
+            let visited = self.element(
+                node,
+                parents,
+                Down {
+                    mode,
+                    below: down.below,
+                    verify: down.verify || siblings.verify_later,
+                    look: down.look,
+                    chosen: None,
+                },
+                siblings_below.as_ref(),
+                token,
+            );
+            self.record_visited_siblings(visited, &mut siblings);
+        }
+    }
+
+    /// Flat-tree child loop for shadow hosts (shadow tree children plus
+    /// unassigned light-DOM children) and `<slot>` elements.
+    #[cold]
+    fn children_flat(
         &mut self,
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
@@ -1898,9 +2209,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // styles one as `getComputedStyle` asks, `EnsureComputedStyle`,
         // alike). One loop: the walk is as deep as the tree, a frame a
         // level.
-        let unassigned = cx
-            .shadow_root(parent)
-            .is_some()
+        let is_host = cx.is_shadow_host(parent);
+        let unassigned = is_host
             .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))
             .into_iter()
             .flatten()
@@ -1908,8 +2218,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             .map(|node| (node, true));
         // A host's shadow root's children changed: those the change chose by
         // the root's selector flags (none: all of them).
-        let root_chosen = cx
-            .shadow_root(parent)
+        let root_chosen = is_host
+            .then(|| cx.shadow_root(parent))
+            .flatten()
             .filter(|&root| cx.style_flags(root).contains(StyleFlags::CHILDREN_CHANGED))
             .map(|root| {
                 let chosen = self.children_to_restyle(root);
@@ -1963,29 +2274,47 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 siblings_below.as_ref(),
                 token,
             );
-            if visited.later
-                || (visited.positional && self.features().any(|features| features.later_siblings))
-            {
-                siblings.later = siblings.later.max(self.sibling_mode());
-            }
-            siblings
-                .pending
-                .extend(visited.siblings.into_iter().map(|set| (set, set.reach)));
-            siblings.verify_later |= visited.verify_later;
+            self.record_visited_siblings(visited, &mut siblings);
         }
     }
 
     /// Whether a child of `element` in the flat tree (or one assigned to
     /// no slot) took a value that doesn't inherit with `inherit`, as last
-    /// styled.
+    /// styled. Guarded by the per-parent `CHILD_HAS_EXPLICIT_INHERITANCE` bit
+    /// so elements without explicit-inherit children skip scanning children.
     fn a_child_inherits_explicitly(&self, element: NodeRef<'gc>, token: &LocalToken) -> bool {
+        if !self.cx.child_has_explicit_inheritance(element) {
+            debug_assert!(
+                !self.scan_child_inherits_explicitly(element, token, true),
+                "parent missing CHILD_HAS_EXPLICIT_INHERITANCE bit for styled child"
+            );
+            return false;
+        }
+        let found = self.scan_child_inherits_explicitly(element, token, false);
+        if !found {
+            self.cx.clear_child_has_explicit_inheritance(element);
+        }
+        found
+    }
+
+    fn scan_child_inherits_explicitly(
+        &self,
+        element: NodeRef<'gc>,
+        token: &LocalToken,
+        clean_only: bool,
+    ) -> bool {
         let cx = self.cx;
         let explicit = |node| {
-            cx.computed_style(node, token)
-                .is_some_and(|style| style.explicit_inheritance)
+            (!clean_only
+                || !cx
+                    .style_flags(node)
+                    .contains(StyleFlags::NEEDS_STYLE_RECALC))
+                && cx
+                    .computed_style(node, token)
+                    .is_some_and(|style| style.explicit_inheritance)
         };
         cx.flat_tree_children(element).any(explicit)
-            || (cx.shadow_root(element).is_some()
+            || (cx.is_shadow_host(element)
                 && std::iter::successors(cx.first_child(element), |&node| cx.next_sibling(node))
                     .any(|node| cx.assigned_slot(node).is_none() && explicit(node)))
     }
@@ -2075,9 +2404,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             && self.rules.is_none()
             && self.shadow_changes.is_empty()
             && !parents.moved
-            && !parents.changed
+            && (!parents.changed || !self.cx.element_has_animations(element))
             && let Some(_existing) = self.cx.computed_style(element, token)
-            && (!self.cx.has_seen_animations() || !self.cx.animations_moved_on(element))
+            && !self.cx.animations_moved_on(element)
         {
             debug_assert!(
                 self.viewport_used || !self.uses_viewport(element, Some(_existing), token),
@@ -2136,14 +2465,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 (sampled, false)
             }
             Some(style) if !own => {
-                if down.verify && !moved_on && self.cx.read_animations(element, |_| ()).is_none() {
+                if down.verify && !moved_on && !self.cx.element_has_animations(element) {
                     self.verify(element, parents, &style);
                 }
                 (style, false)
             }
             existing => {
+                let is_root = element_is_root(self.cx, element);
                 let old = existing.clone();
-                let style = self.restyle(element, parents, moved, existing, token);
+                let style = self.restyle(element, parents, moved, is_root, existing, token);
                 // What its children inherit, or how they are laid out in
                 // it (blockified in a flex container), changed; or, a
                 // `display: contents` element styled again with its
@@ -2160,7 +2490,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }) || (style.display == Display::Contents
                     && down.mode != Mode::Clean);
                 // `rem` changed: everything below.
-                if element_is_root(self.cx, element)
+                if is_root
                     && old
                         .as_ref()
                         .is_some_and(|old| old.font.size != style.font.size)
@@ -2233,10 +2563,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         let verify_children = down.verify || invalidation.verify_below;
         let look = down.look || invalidation.hosts_change;
-        // Its style changed, once there are animations: its children with
-        // some look (their keyframes may take its values).
+        // Its style changed, while the document has active animations: its
+        // children with animations look (their keyframes may take its values).
         let changed = before != Some(Arc::as_ptr(&style));
-        let animated_children = changed && self.cx.has_seen_animations();
+        let animated_children = changed && self.has_animated_elements;
         // A change of rules: each element looks its features up.
         if below_mode != Mode::Clean
             || animated_children
@@ -2247,31 +2577,75 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             || look
             || self.viewport_changed
         {
-            let layout_parent = if style.display == Display::Contents {
-                parents.layout.clone()
+            if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
+                match self.cx.first_child(element) {
+                    None => {
+                        // Leaf element: no children to visit, skip `StyleBloom`
+                        // push/pop and `ComputedStyle` cloning.
+                    }
+                    Some(first)
+                        if self.cx.kind(first) != NodeKind::Element
+                            && self.cx.next_sibling(first).is_none() =>
+                    {
+                        // Single non-element child (typically a lone `Text` node):
+                        // clear its flags directly without pushing `StyleBloom`.
+                        self.cx.clear_style_flags(first);
+                    }
+                    Some(_) => {
+                        let layout_parent = if style.display == Display::Contents {
+                            parents.layout.clone()
+                        } else {
+                            style.clone()
+                        };
+                        self.bloom.push(self.cx, element);
+                        self.children_direct(
+                            element,
+                            Parents {
+                                style: &style,
+                                layout: &layout_parent,
+                                rendered: parents.rendered && style.display != Display::None,
+                                moved,
+                                changed,
+                            },
+                            Down {
+                                mode: below_mode,
+                                below: children_below,
+                                verify: verify_children,
+                                look,
+                                chosen: chosen.as_ref(),
+                            },
+                            token,
+                        );
+                        self.bloom.pop();
+                    }
+                }
             } else {
-                style.clone()
-            };
-            self.bloom.push(self.cx, element);
-            self.children(
-                element,
-                Parents {
-                    style: &style,
-                    layout: &layout_parent,
-                    rendered: parents.rendered && style.display != Display::None,
-                    moved,
-                    changed,
-                },
-                Down {
-                    mode: below_mode,
-                    below: children_below,
-                    verify: verify_children,
-                    look,
-                    chosen: chosen.as_ref(),
-                },
-                token,
-            );
-            self.bloom.pop();
+                let layout_parent = if style.display == Display::Contents {
+                    parents.layout.clone()
+                } else {
+                    style.clone()
+                };
+                self.bloom.push(self.cx, element);
+                self.children_flat(
+                    element,
+                    Parents {
+                        style: &style,
+                        layout: &layout_parent,
+                        rendered: parents.rendered && style.display != Display::None,
+                        moved,
+                        changed,
+                    },
+                    Down {
+                        mode: below_mode,
+                        below: children_below,
+                        verify: verify_children,
+                        look,
+                        chosen: chosen.as_ref(),
+                    },
+                    token,
+                );
+                self.bloom.pop();
+            }
         }
         Visited {
             positional: own && invalidation.moved,
@@ -2600,7 +2974,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         token: &LocalToken,
     ) -> bool {
         style.is_some_and(|style| style.has_viewport_units)
-            || self.cx.read_animations(element, |_| ()).is_some()
+            || self.cx.element_has_animations(element)
             || self
                 .cx
                 .element_style(element, token)
@@ -2639,14 +3013,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let presentation = hints::declarations(
             self.cx,
             element,
-            self.url_context.as_ref(),
+            self.url_context,
             &mut self.presentation,
             &mut self.whole_presentation,
         );
         let (again, _) = self.cascade(
             element,
-            parents.style,
-            parents.layout,
+            parents,
+            element_is_root(self.cx, element),
             inline.as_ref(),
             presentation.as_ref(),
             None,
@@ -2673,6 +3047,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         element: NodeRef<'gc>,
         parents: Parents<'_>,
         moved: bool,
+        is_root: bool,
         old: Option<Arc<ComputedStyle>>,
         token: &mut LocalToken,
     ) -> Arc<ComputedStyle> {
@@ -2695,7 +3070,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     let fresh = hints::declarations(
                         self.cx,
                         element,
-                        self.url_context.as_ref(),
+                        self.url_context,
                         &mut self.presentation,
                         &mut self.whole_presentation,
                     );
@@ -2720,15 +3095,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             None => hints::declarations(
                 self.cx,
                 element,
-                self.url_context.as_ref(),
+                self.url_context,
                 &mut self.presentation,
                 &mut self.whole_presentation,
             ),
         };
         let (style, pseudo) = self.cascade(
             element,
-            parents.style,
-            parents.layout,
+            parents,
+            is_root,
             inline.as_ref(),
             presentation.as_ref(),
             Some(StyleChangeOf {
@@ -2757,7 +3132,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     .extend(urls.map(|url| (id, url.clone())));
             }
         }
-        if element_is_root(self.cx, element) {
+        if is_root {
             self.root_font_size = style.font.size;
         }
         let pseudo = (pseudo != PseudoStyles::default()).then(|| Box::new(pseudo));
@@ -2771,6 +3146,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         if hints::can_cache_on_element(self.cx, element) {
             self.cx.set_presentation_valid(element);
         }
+        if style.explicit_inheritance
+            && let Some(parent) = self.cx.style_parent(element)
+        {
+            self.cx.set_child_has_explicit_inheritance(parent);
+        }
         written.computed = Some(style.clone());
         style
     }
@@ -2781,15 +3161,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// events queued in its document. The animations that leave it
     /// (canceled, replaced, done) stay off it while script holds them.
     fn animate(
-        &self,
+        &mut self,
         element: NodeRef<'gc>,
         target: TargetChange<'_>,
         base: Arc<ComputedStyle>,
         restyle: &dyn Restyle,
     ) -> Arc<ComputedStyle> {
         let cx = self.cx;
-        let find = |name: &str| self.find_keyframes(element, name);
-        let (style, sent, removed) =
+        let (style, sent, removed) = {
+            let find = |name: &str| self.find_keyframes(element, name);
             cx.style_change_animations(element, target.pseudo, |slot, order| {
                 if slot.is_none() && !animation_style::may_start(&base) {
                     return (base, Vec::new(), Vec::new());
@@ -2813,9 +3193,17 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     },
                 );
                 (style, sent, removed)
-            });
-        cx.queue_animation_events(element, target.pseudo, sent);
-        cx.keep_detached_animations(cx.document_of(element), removed);
+            })
+        };
+        if !self.has_animated_elements && cx.element_has_animations(element) {
+            self.has_animated_elements = true;
+        }
+        if !sent.is_empty() {
+            cx.queue_animation_events(element, target.pseudo, sent);
+        }
+        if !removed.is_empty() {
+            cx.keep_detached_animations(cx.document_of(element), removed);
+        }
         style
     }
 
@@ -2834,9 +3222,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
                 (sent, removed)
             });
-        self.cx.queue_animation_events(element, Some(pseudo), sent);
-        self.cx
-            .keep_detached_animations(self.cx.document_of(element), removed);
+        if !sent.is_empty() {
+            self.cx.queue_animation_events(element, Some(pseudo), sent);
+        }
+        if !removed.is_empty() {
+            self.cx
+                .keep_detached_animations(self.cx.document_of(element), removed);
+        }
     }
 
     /// `element` at a frame where only its animations moved on (and they
@@ -3005,12 +3397,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     fn cascade(
         &mut self,
         element: NodeRef<'gc>,
-        parent: &Arc<ComputedStyle>,
-        layout_parent: &ComputedStyle,
+        parents: Parents<'_>,
+        is_root: bool,
         inline: Option<&Arc<CssPropertyValueSet>>,
         presentation: Option<&(Arc<CssPropertyValueSet>, Option<std::num::NonZeroU64>)>,
         change: Option<StyleChangeOf<'_>>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
+        let (parent, layout_parent) = (parents.style, &**parents.layout);
         self.collect_rule_blocks(element, None);
         let matched = std::mem::take(&mut self.matched_rules);
         let mut merged_own: Blocks<'_>;
@@ -3073,7 +3466,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // Its pseudo-elements inherit its own.
         let blocking_wheel = self.cx.has_own_blocking_wheel_listener(element);
         let cache = self.cache;
-        let is_root = element_is_root(self.cx, element);
         // The root's own `rem` can't be its last font size: a root of
         // `2rem` would double each time it is styled again.
         let rem = if is_root {
@@ -3102,18 +3494,28 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             .as_ref()
             .is_some_and(|change| change.rendered && style.display != Display::None);
         let style = match &change {
-            Some(change) => self.animate(
-                element,
-                TargetChange {
-                    pseudo: None,
-                    old: change.old,
-                    rendered: element_rendered,
-                    moved: change.moved,
-                },
-                style,
-                &own_cascade,
-            ),
-            None => style,
+            Some(change)
+                if self.cx.element_has_animations(element)
+                    || animation_style::may_start_change(
+                        change.old,
+                        &style,
+                        element_rendered,
+                        change.moved,
+                    ) =>
+            {
+                self.animate(
+                    element,
+                    TargetChange {
+                        pseudo: None,
+                        old: change.old,
+                        rendered: element_rendered,
+                        moved: change.moved,
+                    },
+                    style,
+                    &own_cascade,
+                )
+            }
+            _ => style,
         };
         // Its `::selection`'s, from its own rules and its parent's (which it
         // has inherited); one no rule matches shares the parent's (Blink's
@@ -3207,17 +3609,21 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     && pseudo_style.display != Display::None
                     && (marker || pseudo_style.rare.content != Content::None);
                 let old = change.old_pseudo.and_then(|old| old.get(pseudo));
-                pseudo_style = self.animate(
-                    element,
-                    TargetChange {
-                        pseudo: Some(pseudo),
-                        old,
-                        rendered,
-                        moved: change.moved,
-                    },
-                    pseudo_style,
-                    &pseudo_cascade,
-                );
+                if self.cx.element_has_pseudo_animations(element)
+                    || animation_style::may_start_change(old, &pseudo_style, rendered, change.moved)
+                {
+                    pseudo_style = self.animate(
+                        element,
+                        TargetChange {
+                            pseudo: Some(pseudo),
+                            old,
+                            rendered,
+                            moved: change.moved,
+                        },
+                        pseudo_style,
+                        &pseudo_cascade,
+                    );
+                }
             }
             let slot = match pseudo {
                 PseudoId::Before => &mut pseudo_styles.before,
@@ -3227,7 +3633,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             *slot = Some(pseudo_style);
         }
         // A pseudo-element no longer there: its animations are canceled.
-        if change.is_some() {
+        if change.is_some() && self.cx.element_has_pseudo_animations(element) {
             for pseudo in [PseudoId::Before, PseudoId::After, PseudoId::Marker] {
                 if pseudo_styles.get(pseudo).is_none() {
                     self.forget_pseudo_animations(element, pseudo);
@@ -3730,6 +4136,46 @@ fn find_keyframes<'gc>(
 }
 
 /// Whether `element` is its document's root element.
+/// Debug-build invariant check after a `StyleRecalcRoot`-rooted recalc:
+/// verifies that no reachable node in `document` (flat tree plus unassigned
+/// light-DOM children of shadow hosts) still holds dirty style flags or
+/// unconsumed moved-on animations.
+#[cfg(debug_assertions)]
+fn assert_tree_style_clean<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) {
+    assert_eq!(
+        cx.style_flags(node),
+        StyleFlags::CLEAN,
+        "node #{} still has dirty style flags after style_recalc_root recalc",
+        cx.node_id(node).get()
+    );
+    if cx.kind(node) == NodeKind::Element {
+        assert!(
+            !cx.animations_moved_on(node),
+            "element #{} still has animations_moved_on after style_recalc_root recalc",
+            cx.node_id(node).get()
+        );
+        if let Some(sr) = cx.shadow_root(node) {
+            assert!(
+                !cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED),
+                "shadow root #{} still has CHILDREN_CHANGED after style_recalc_root recalc",
+                cx.node_id(sr).get()
+            );
+        }
+    }
+    for child in cx.flat_tree_children(node) {
+        assert_tree_style_clean(cx, child);
+    }
+    if cx.is_shadow_host(node) {
+        let mut child = cx.first_child(node);
+        while let Some(at) = child {
+            child = cx.next_sibling(at);
+            if cx.assigned_slot(at).is_none() {
+                assert_tree_style_clean(cx, at);
+            }
+        }
+    }
+}
+
 fn element_is_root<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.parent(element)
         .is_some_and(|parent| cx.kind(parent) == NodeKind::Document)

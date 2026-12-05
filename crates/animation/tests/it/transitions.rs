@@ -511,3 +511,120 @@ fn an_end_reached_within_the_tolerance_goes_before_the_finish() {
         .collect();
     assert_eq!(order, [(Some(End), now), (None, now)]);
 }
+
+/// Fast path for `transition: all`: skips pointer-identical `Arc` groups,
+/// respects zero/negative combined duration and `allow-discrete`, starts
+/// nothing on unchanged styles, and keeps general-path transitions working
+/// when running or completed transitions already exist.
+#[test]
+fn transition_all_fast_path_respects_groups_timing_and_discrete() {
+    // Same style (both Arc::ptr_eq and value-equal): no transition started.
+    let base = styled(0.0, "all", 1.0, 0.0);
+    let mut e = Element::new(base.clone());
+    e.change(base.clone(), 0.0);
+    assert!(e.animations.is_empty());
+    e.change(Arc::new((*base).clone()), 0.0);
+    assert!(e.animations.is_empty());
+
+    // Zero duration + negative delay -> combined <= 0 -> no transition started.
+    let mut e = Element::new(styled(0.0, "all", 0.0, -0.5));
+    e.change(styled(100.0, "all", 0.0, -0.5), 0.0);
+    assert!(e.animations.is_empty());
+
+    // Inline property (`opacity`) changes while all Arc groups stay pointer-shared.
+    let mut after_opacity = (*base).clone();
+    after_opacity.opacity = 0.2;
+    let after_opacity = Arc::new(after_opacity);
+    let mut e = Element::new(base.clone());
+    e.change(after_opacity.clone(), 0.0);
+    assert_eq!(e.animations.transitions.len(), 1);
+    assert!(e.animations.animates(LonghandId::Opacity));
+    e.tick(500.0);
+    assert!((e.style.opacity - 0.6).abs() < 1e-5);
+
+    // Grouped property (`width` in `box_data`) changes while inline fields match.
+    let mut e = Element::new(base.clone());
+    let wide = styled(100.0, "all", 1.0, 0.0);
+    e.change(wide.clone(), 0.0);
+    assert_eq!(e.animations.transitions.len(), 1);
+    assert!(e.animations.animates(LonghandId::Width));
+
+    // Discrete property (`position`) requires `allow-discrete`.
+    let mut discrete_after = (*base).clone();
+    discrete_after.position = computed_style::Position::Absolute;
+    let mut e = Element::new(base.clone());
+    e.change(Arc::new(discrete_after.clone()), 0.0);
+    assert!(e.animations.is_empty());
+    let mut e = Element::new(base.clone());
+    discrete_after.transitions_mut().behavior =
+        Arc::new([computed_style::TransitionBehavior::AllowDiscrete]);
+    e.change(Arc::new(discrete_after), 0.0);
+    assert_eq!(e.animations.transitions.len(), 1);
+    assert!(e.animations.animates(LonghandId::Position));
+
+    // General path when a transition is already running: a second property in
+    // another group starts alongside it and unchanged groups are skipped.
+    let mut e = Element::new(base.clone());
+    e.change(wide.clone(), 0.0);
+    e.tick(250.0);
+    let mut wide_and_faded = (*wide).clone();
+    wide_and_faded.opacity = 0.0;
+    e.change(Arc::new(wide_and_faded), 250.0);
+    assert_eq!(e.animations.transitions.len(), 2);
+    assert!(e.animations.animates(LonghandId::Width));
+    assert!(e.animations.animates(LonghandId::Opacity));
+
+    // Completed transition prevents restarting to the same end value even on
+    // `transition: all` when `before != after` (e.g. a CSS animation overrode
+    // the before-change style), and forgets it when changing to a new value.
+    e.tick(1500.0);
+    assert!(!e.animations.is_running());
+    let mut after_same_end = (*wide).clone();
+    after_same_end.opacity = 0.0;
+    let after_same_end = Arc::new(after_same_end);
+    // `base` has width 0 / opacity 1, while `after_same_end` has width 100 /
+    // opacity 0 — both match `completed` end values, so neither may restart.
+    let mut order = 100;
+    let mut events = Vec::new();
+    e.animations
+        .style_change(&base, &after_same_end, 1500.0, &mut order, &mut events);
+    assert!(
+        e.animations.transitions.is_empty(),
+        "completed transitions must block restart on transition: all"
+    );
+}
+
+/// `apply_css_animations` skips sorting when `others` is empty or has one
+/// animation, and applies multiple `others` in `global_order` when unsorted.
+#[test]
+fn others_apply_in_global_order_across_zero_one_and_many() {
+    let base = styled(0.0, "width", 1.0, 0.0);
+    let mut e = Element::new(base.clone());
+    // Zero `others`.
+    assert_eq!(width(&e.animations.apply_css_animations(0.0, &base)), 0.0);
+    // Start and finish two transitions so they move into `others`, then flip
+    // their `global_order` so the later one in `others` has a lower order.
+    e.change(styled(100.0, "width", 1.0, 0.0), 0.0);
+    e.tick(1000.0);
+    let first = e.animations.others.pop().expect("finished transition");
+    e.change(styled(200.0, "width", 1.0, 0.0), 1000.0);
+    e.tick(2000.0);
+    let mut second = e
+        .animations
+        .others
+        .pop()
+        .expect("second finished transition");
+    let mut first = first;
+    // Give `first` (width 100) a higher `global_order` than `second` (width 200)
+    // and push `first` first so sorting is required to pick `first` on top.
+    first.global_order = 20;
+    second.global_order = 10;
+    first.timing.fill = computed_style::FillMode::Forwards;
+    second.timing.fill = computed_style::FillMode::Forwards;
+    e.animations.others.push(first);
+    e.animations.others.push(second);
+    assert_eq!(
+        width(&e.animations.apply_css_animations(2000.0, &base)),
+        100.0
+    );
+}

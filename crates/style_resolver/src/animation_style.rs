@@ -184,6 +184,35 @@ pub fn may_start(style: &ComputedStyle) -> bool {
     may_animate(style) || may_transition(style)
 }
 
+/// Tighter pre-check for a target with no existing animations (`slot` is
+/// empty): skips entering `style_change` when the target is not rendered, has
+/// no `animation-name` and either has no prior rendered style (new or moved),
+/// has no nonzero transition timing, or has an unchanged computed style.
+#[inline]
+pub fn may_start_change(
+    old: Option<&Arc<ComputedStyle>>,
+    base: &Arc<ComputedStyle>,
+    rendered: bool,
+    moved: bool,
+) -> bool {
+    if !rendered {
+        return false;
+    }
+    if may_animate(base) {
+        return true;
+    }
+    if moved {
+        return false;
+    }
+    let Some(old) = old else {
+        return false;
+    };
+    if old.display == Display::None || Arc::ptr_eq(old, base) {
+        return false;
+    }
+    may_transition(base) && **old != **base
+}
+
 /// `change`'s target's style change event, its animations in `slot` (none
 /// if it has none, and none once it has none left): its style with their
 /// values.
@@ -239,7 +268,12 @@ pub fn style_change(
         resampled.as_ref().or(old)
     };
     let was_rendered = old.is_some_and(|old| old.display != Display::None);
-    if slot.is_none() && !may_animate(&base) && !(was_rendered && may_transition(&base)) {
+    if slot.is_none()
+        && !may_animate(&base)
+        && !(was_rendered
+            && may_transition(&base)
+            && old.is_some_and(|old| !Arc::ptr_eq(old, &base) && **old != *base))
+    {
         return base;
     }
     let entry = slot.get_or_insert_with(|| AnimatedStyle {
@@ -445,6 +479,7 @@ fn computed_effect(
 }
 
 /// Whether a style's `animation-name` names something.
+#[inline]
 fn may_animate(style: &ComputedStyle) -> bool {
     style
         .rare
@@ -456,11 +491,123 @@ fn may_animate(style: &ComputedStyle) -> bool {
 
 /// Whether a style's `transition` could start one: some entry with time
 /// (a duration or a delay above 0) for some property.
+#[inline]
 fn may_transition(style: &ComputedStyle) -> bool {
     let transitions = &style.transitions;
-    !matches!(
-        &*transitions.property,
-        [computed_style::TransitionProperty::None]
-    ) && (transitions.duration.iter().any(|d| *d > 0.0)
-        || transitions.delay.iter().any(|d| *d > 0.0))
+    (transitions.duration.iter().any(|d| *d > 0.0) || transitions.delay.iter().any(|d| *d > 0.0))
+        && !matches!(
+            &*transitions.property,
+            [computed_style::TransitionProperty::None]
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use computed_style::TransitionProperty;
+
+    struct DummyRestyle(ComputedStyle);
+    impl Restyle for DummyRestyle {
+        fn with_font_size(&self, _: f32) -> ComputedStyle {
+            self.0.clone()
+        }
+        fn with_keyframe(&self, _: &CssPropertyValueSet) -> ComputedStyle {
+            self.0.clone()
+        }
+        fn parent(&self) -> &ComputedStyle {
+            &self.0
+        }
+        fn root_font_size(&self) -> f32 {
+            16.0
+        }
+        fn viewport(&self) -> (f32, f32) {
+            (800.0, 600.0)
+        }
+    }
+
+    fn with_transition_all(opacity: f32, duration: f32, delay: f32) -> Arc<ComputedStyle> {
+        let mut s = ComputedStyle::initial();
+        s.opacity = opacity;
+        let t = s.transitions_mut();
+        t.property = Arc::new([TransitionProperty::All]);
+        t.duration = Arc::new([duration]);
+        t.delay = Arc::new([delay]);
+        Arc::new(s)
+    }
+
+    #[test]
+    fn may_start_change_guards_every_non_starting_condition() {
+        let base = with_transition_all(1.0, 1.0, 0.0);
+        let changed = with_transition_all(0.5, 1.0, 0.0);
+        let equal_clone = Arc::new((*base).clone());
+
+        // Not rendered -> false even with animation-name.
+        let mut animated = (*base).clone();
+        animated.rare_mut().animations.name = Arc::new([AnimationName::Name("fade".into())]);
+        let animated = Arc::new(animated);
+        assert!(!may_start_change(Some(&base), &animated, false, false));
+        // Rendered + animation-name -> true even when new or moved.
+        assert!(may_start_change(None, &animated, true, false));
+        assert!(may_start_change(Some(&base), &animated, true, true));
+
+        // Transitions: never on new element, moved element, display: none old,
+        // pointer-equal style, value-equal style, or zero duration/delay.
+        assert!(!may_start_change(None, &changed, true, false));
+        assert!(!may_start_change(Some(&base), &changed, true, true));
+        let mut hidden = (*base).clone();
+        hidden.display = Display::None;
+        let hidden = Arc::new(hidden);
+        assert!(!may_start_change(Some(&hidden), &changed, true, false));
+        assert!(!may_start_change(Some(&base), &base, true, false));
+        assert!(!may_start_change(Some(&base), &equal_clone, true, false));
+
+        let zero = with_transition_all(0.5, 0.0, 0.0);
+        assert!(!may_start_change(Some(&base), &zero, true, false));
+        let delayed = with_transition_all(0.5, 0.0, 0.5);
+        assert!(may_start_change(Some(&base), &delayed, true, false));
+        let mut prop_none = (*changed).clone();
+        prop_none.transitions_mut().property = Arc::new([TransitionProperty::None]);
+        assert!(!may_start_change(
+            Some(&base),
+            &Arc::new(prop_none),
+            true,
+            false
+        ));
+
+        // Actual transition candidate -> true.
+        assert!(may_start_change(Some(&base), &changed, true, false));
+    }
+
+    #[test]
+    fn style_change_returns_early_without_allocating_slot_on_unchanged_transition_all() {
+        let old = with_transition_all(1.0, 1.0, 0.0);
+        let same_value = Arc::new((*old).clone());
+        let restyle = DummyRestyle(ComputedStyle::initial());
+        let find = |_: &str| None;
+        let mut slot = None;
+        let mut order = 0;
+        let mut sent = Vec::new();
+        let mut removed = Vec::new();
+        let out = style_change(
+            &mut slot,
+            StyleChange {
+                old: Some(&old),
+                base: same_value.clone(),
+                rendered: true,
+                moved: false,
+                restyle: &restyle,
+                find: &find,
+            },
+            &mut Timeline {
+                now: 0.0,
+                order: &mut order,
+                sent: &mut sent,
+                removed: &mut removed,
+            },
+        );
+        assert!(Arc::ptr_eq(&out, &same_value));
+        assert!(slot.is_none());
+        assert_eq!(order, 0);
+        assert!(sent.is_empty() && removed.is_empty());
+    }
 }

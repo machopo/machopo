@@ -1708,6 +1708,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         focused: None,
         implementation: None,
         style_names: None,
+        style_recalc_root: None,
         adopted: None,
         sheet_changed_roots: None,
         changed_sheets: None,
