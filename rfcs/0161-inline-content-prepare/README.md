@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 5 段）
+- 狀態：🚧 已排程：2026-12-05（第 5 段的 5a）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -326,19 +326,13 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 
 17. （2026-12-06）第 5 段改成一種存法，用在所有文字：Blink 的形狀（每個 glyph 一筆 8 byte、cluster 不另外存、位置是文字位移），擴充這份 RFC 來做（「目標的形狀」第二節）。改掉第 6 條的「兩種並存」、第 9 條的「簡單的文字才用」，第 8 條留到收尾才評估的「位置換成文字位移」變成第一步。理由：兩種存法只有 Latin 受惠，其他文字（中日韓、西里爾、阿拉伯、emoji）維持每個字元約 89 byte，Speedometer 量不到但下限沒有動；「每個 cluster 一個 glyph」「有 tab 不算」這些條件都是位置用 cluster 編號造成的。不選「第 5 段照原計畫、單一存法另開 RFC」：兩種存法和 debug 的比對要先建起來、之後再拆。代價：第 5 段從「簡單文字多一種存法」變成換掉整個文字引擎存結果的方式，是這份 RFC 最大的一段；非 Latin 的收益要另外量（Speedometer 沒有）。
 
+18. （2026-12-06）第 5 段分五步，各自有測試、mutation test 和量測，各自 commit：5a 位置換成文字位移（`ClusterPosition` 裡面從 cluster 的編號換成它開頭的 byte 位移，表不動，`layout` 不改；先確認 cluster 的開頭嚴格遞增、沒有長度是 0 的 cluster）→ 5b 分析的結果（`CharInfo` 的表換成每個 byte 一個 bit 的三份和排好序的特別字元，script 和 level 從 run 讀）→ 5c glyph 一筆 8 byte、cluster 不另外存，字詞快取裡存的也是，太長的 run 切開 → 5d `layout` 的 text node 字元表照範圍存 → 5e 收尾。不選先做 5c（最大的一步）：它要位置先換好，否則 cluster 的編號要另外建索引；5b 和 5c 互不依賴，5b 小、先做，把「debug build 新舊兩份逐次比對」的做法先在小的一步上走通。
+19. （2026-12-06）舊的表和建它的程式在 5e 拿掉，不留在 debug build 當比對。留著的話每次讀都有比對，但 `text` 的 shaping 大半要永遠維護兩份，正是一種存法要省掉的。換的過程中（5b、5c）debug build 兩份都建、每次讀都比對；既有的兩個交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著。
+20. （2026-12-06）第 5 段的量測：每一步量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM、TipTap 取樣；整套 Speedometer 在 5e 量一次。非 Latin 的用 `blink-perf` 的 `layout/` 裡現成的頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`）：開始前量一次當基準，5b、5c、5e 各量一次。
+
 ## 待決定
 
-第 5 段開始前（第 17 條之後重列；原本列的「有 tab 的文字怎麼辦」和「計數」在一種存法下不存在了）：
-
-1. **分成幾步、什麼順序**。建議五步，各自有測試、mutation test 和量測，各自 commit：
-   - 5a 位置換成文字位移：`ClusterPosition` 裡面從 cluster 的編號換成它開頭的 byte 位移，表不動。`layout` 不改（4a 之後它不對位置做算術）；先確認 cluster 的開頭嚴格遞增、沒有長度是 0 的 cluster。行為不變，量有沒有變慢。
-   - 5b 分析的結果：`CharInfo` 的表換成每個 byte 一個 bit 的三份（斷行機會、grapheme 的開頭、空白）和排好序的特別字元；script 和 level 從 run 讀。
-   - 5c glyph 一筆 8 byte、cluster 不另外存，字詞快取裡存的也是；太長的 run 切開。最大的一步，TipTap 上接字詞的成本（取樣約 18%）在這裡。
-   - 5d `layout` 的 text node 字元表照範圍存（第 16 條）。
-   - 5e 收尾：拿掉 debug build 的舊表和建它的程式；整套量測；整個 workspace 的檢查。
-   不選先做 5c：它要位置先換好（否則 cluster 的編號要另外建索引）。5b 和 5c 互不依賴，5b 小、先做，先把「debug build 兩份比對」的做法在小的一步上走通。
-2. **舊的表留不留在 debug build**。建議 5e 拿掉。留著的話每次讀都有比對，但建舊表的程式（現在 `text` 的 shaping 大半）要永遠維護兩份，正是一種存法要省掉的。既有的兩個交叉檢查（字詞快取、段落快取）留著。
-3. **量測**。建議：每一步量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM、TipTap 取樣；整套 Speedometer 在 5e 量一次。非 Latin 的用 `blink-perf` 的 `layout/` 裡現成的頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`）：開始前量一次當基準（也看 machopo 跑不跑得起來），5b、5c 和 5e 各量一次。
+（目前沒有。）
 
 ## 之後的可能
 
