@@ -29,7 +29,7 @@ pub enum LineBreakRule {
 }
 
 /// Options for [`Analyzer::analyze`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AnalysisOptions {
     pub base_direction: BaseDirection,
     pub line_break: LineBreakRule,
@@ -229,8 +229,14 @@ impl Analyzer {
             }
         }
 
+        // A text of characters that are each a grapheme cluster of their own
+        // (most are: Latin and its punctuation) isn't given to the segmenter,
+        // but for the debug build to check it against.
+        let alone = text.chars().all(alone_in_grapheme);
         let grapheme_seg = GraphemeClusterSegmenter::new();
-        let mut gb_iter = grapheme_seg.segment_str(text).peekable();
+        let mut gb_iter =
+            (!alone || cfg!(debug_assertions)).then(|| grapheme_seg.segment_str(text).peekable());
+        let mut after_carriage_return = false;
         let word_seg = options
             .word_boundaries
             .then(|| WordSegmenter::new_auto(WordBreakInvariantOptions::default()));
@@ -243,15 +249,30 @@ impl Analyzer {
         let mut chars = Vec::with_capacity(char_count);
 
         for (char_idx, (byte_pos, ch)) in text.char_indices().enumerate() {
-            while let Some(&g) = gb_iter.peek()
-                && g < byte_pos
-            {
-                let _ = gb_iter.next();
-            }
-            let is_grapheme = gb_iter.peek() == Some(&byte_pos);
-            if is_grapheme {
-                let _ = gb_iter.next();
-            }
+            let segmented = gb_iter.as_mut().map(|gb_iter| {
+                while let Some(&g) = gb_iter.peek()
+                    && g < byte_pos
+                {
+                    let _ = gb_iter.next();
+                }
+                let starts = gb_iter.peek() == Some(&byte_pos);
+                if starts {
+                    let _ = gb_iter.next();
+                }
+                starts
+            });
+            let is_grapheme = if alone {
+                // Only a line feed stays with the carriage return before it.
+                let starts = !(ch == '\n' && after_carriage_return);
+                debug_assert!(
+                    segmented.is_none_or(|segmented| segmented == starts),
+                    "a character alone in its grapheme cluster isn't, at {byte_pos} of {text:?}"
+                );
+                starts
+            } else {
+                segmented.unwrap_or(true)
+            };
+            after_carriage_return = ch == '\r';
 
             let mut is_word = false;
             if let Some(wb) = &mut wb_iter {
@@ -294,7 +315,8 @@ impl Analyzer {
             if ch.is_whitespace() {
                 flags |= FLAG_WHITESPACE;
             }
-            if ignorables.contains(ch) {
+            // No ASCII character is one.
+            if !ch.is_ascii() && ignorables.contains(ch) {
                 flags |= FLAG_DEFAULT_IGNORABLE;
             }
             if ch == '\u{FFFC}' {
@@ -342,6 +364,18 @@ impl Analyzer {
             chars,
         }
     }
+}
+
+/// Whether `ch` is a grapheme cluster of its own wherever it is among such
+/// characters, but a line feed after a carriage return: one that UAX #29
+/// joins to nothing (`Grapheme_Cluster_Break` is `Other`, `Control`, `CR` or
+/// `LF`). The rules that join such characters all need one that isn't (an
+/// extending mark, ZWJ, a regional indicator, a Hangul syllable part, a
+/// prepended mark). Whole blocks, for a check that reads no table: everything
+/// before the combining marks, and General Punctuation from the dashes to
+/// U+205E.
+fn alone_in_grapheme(ch: char) -> bool {
+    matches!(ch, '\0'..='\u{2FF}' | '\u{2010}'..='\u{205E}')
 }
 
 fn make_line_segmenter(rule: LineBreakRule) -> icu_segmenter::LineSegmenterBorrowed<'static> {
@@ -428,4 +462,72 @@ pub fn next_word_boundary(text: &str, offset: usize) -> usize {
         idx = idx.wrapping_add(1);
     }
     text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::GraphemeClusterBreak;
+
+    use super::*;
+
+    #[test]
+    fn the_characters_alone_in_their_grapheme_are_by_the_data() {
+        let breaks = CodePointMapData::<GraphemeClusterBreak>::new();
+        let ignorables = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+        let mut all = String::new();
+        let mut others = Vec::new();
+        for ch in ('\0'..='\u{205E}').filter(|&ch| alone_in_grapheme(ch)) {
+            if !matches!(
+                breaks.get(ch),
+                GraphemeClusterBreak::Other
+                    | GraphemeClusterBreak::Control
+                    | GraphemeClusterBreak::CR
+                    | GraphemeClusterBreak::LF
+            ) {
+                others.push(format!("U+{:04X}", u32::from(ch)));
+            }
+            assert!(!(ch.is_ascii() && ignorables.contains(ch)), "{ch:?}");
+            all.push(ch);
+        }
+        assert!(others.is_empty(), "these join their neighbors: {others:?}");
+        // Those just outside don't count: a combining mark, ZWJ.
+        assert!(!alone_in_grapheme('\u{300}') && !alone_in_grapheme('\u{200D}'));
+
+        // And the segmenter says so, of all of them in one text: every
+        // character starts a cluster.
+        let analysis = Analyzer::new().analyze(&all, AnalysisOptions::default());
+        assert!(analysis.chars.iter().all(|info| info.is_grapheme_start()));
+    }
+
+    #[test]
+    fn a_line_feed_stays_with_its_carriage_return() {
+        let starts = |text: &str| -> Vec<bool> {
+            Analyzer::new()
+                .analyze(text, AnalysisOptions::default())
+                .chars
+                .iter()
+                .map(|info| info.is_grapheme_start())
+                .collect()
+        };
+        assert_eq!(
+            starts("a\r\nb\n\r\r\n"),
+            [true, true, false, true, true, true, true, false]
+        );
+        // With a character that joins its neighbor, the segmenter decides
+        // all of them: the mark and the line feed alike.
+        assert_eq!(starts("e\u{301}\r\nb"), [true, false, true, false, true]);
+        assert_eq!(starts("\u{201C}e\u{2014}"), [true, true, true]);
+    }
+
+    #[test]
+    fn characters_ignored_by_default_are_flagged_outside_ascii_alone() {
+        let analysis = Analyzer::new().analyze("a\u{AD}\u{200B}b", AnalysisOptions::default());
+        let flagged: Vec<bool> = analysis
+            .chars
+            .iter()
+            .map(|info| info.is_default_ignorable())
+            .collect();
+        assert_eq!(flagged, [false, true, true, false]);
+    }
 }

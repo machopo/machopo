@@ -29,16 +29,47 @@ fn is_keycap_base(ch: char) -> bool {
     matches!(ch, '0'..='9' | '#' | '*')
 }
 
+/// The first character with `Emoji_Presentation` (U+231A WATCH). Every
+/// character that makes a sequence one of emoji presentation is here or
+/// after it (a base with `Emoji_Presentation`, VS16, an emoji modifier, a
+/// regional indicator, the black flag), but for the two [`may_make_emoji`]
+/// names.
+const FIRST_EMOJI_PRESENTATION: char = '\u{231A}';
+
+/// Whether a text with `ch` in it may have an emoji-presentation sequence:
+/// one without any such character has none, whatever else is in it (digits,
+/// `#`, `*`, U+00A9 and the other characters with `Emoji` that default to
+/// text). Blink's `Character::MaybeEmojiPresentation` asks the same of each
+/// character before its scanner looks at it.
+fn may_make_emoji(ch: char) -> bool {
+    ch >= FIRST_EMOJI_PRESENTATION || ch == ZWJ || ch == COMBINING_ENCLOSING_KEYCAP
+}
+
 /// Scans `text` and returns one `bool` per `char`: `true` if that character
 /// belongs to an emoji-presentation sequence (UTS #51).
 pub fn scan_emoji_presentation(text: &str) -> Vec<bool> {
+    let mut len: usize = 0;
+    let mut may_have = false;
+    for ch in text.chars() {
+        len = len.saturating_add(1);
+        may_have |= may_make_emoji(ch);
+    }
+    if !may_have {
+        debug_assert!(
+            !scan_sequences(text).contains(&true),
+            "an emoji-presentation sequence in a text without a character that makes one: {text:?}"
+        );
+        return vec![false; len];
+    }
+    scan_sequences(text)
+}
+
+/// [`scan_emoji_presentation`], looking at every character.
+fn scan_sequences(text: &str) -> Vec<bool> {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     if len == 0 {
         return Vec::new();
-    }
-    if text.is_ascii() {
-        return vec![false; len];
     }
 
     let emoji_set = CodePointSetData::new::<Emoji>();
@@ -256,5 +287,54 @@ mod tests {
         // Keycap '1' + VS16 + U+20E3.
         let keycap = "1\u{FE0F}\u{20E3}";
         assert_eq!(scan_emoji_presentation(keycap), [true, true, true]);
+    }
+
+    #[test]
+    fn the_characters_that_make_a_sequence_emoji_are_looked_for() {
+        // Each has one of them and nothing else that would have the text
+        // looked into: the first character with emoji presentation, a
+        // keycap without VS16, two that default to text joined by ZWJ.
+        assert_eq!(scan_emoji_presentation("a\u{231A}"), [false, true]);
+        assert_eq!(scan_emoji_presentation("1\u{20E3}"), [true, true]);
+        assert_eq!(
+            scan_emoji_presentation("\u{A9}\u{200D}\u{AE}"),
+            [true, true, true]
+        );
+        // The one before the first with emoji presentation isn't one.
+        assert_eq!(scan_emoji_presentation("a\u{2319}"), [false, false]);
+    }
+
+    #[test]
+    fn no_other_character_makes_a_sequence_emoji() {
+        // What the scan reads of the data: none of these properties is on a
+        // character that isn't looked for.
+        let presentation = CodePointSetData::new::<EmojiPresentation>();
+        let modifier = CodePointSetData::new::<EmojiModifier>();
+        let below = || ('\0'..FIRST_EMOJI_PRESENTATION).filter(|&ch| !may_make_emoji(ch));
+        for ch in below() {
+            assert!(!presentation.contains(ch), "{ch:?}");
+            assert!(!modifier.contains(ch), "{ch:?}");
+            assert!(!is_regional_indicator(ch) && ch != VS16_EMOJI && ch != BLACK_FLAG);
+        }
+        assert!(presentation.contains(FIRST_EMOJI_PRESENTATION));
+
+        // And the scan itself: each alone, and beside the characters with
+        // `Emoji` among them (keycap bases, and those that default to text),
+        // on either side.
+        let emoji = CodePointSetData::new::<Emoji>();
+        let pictographic = CodePointSetData::new::<ExtendedPictographic>();
+        let candidates: Vec<char> = below()
+            .filter(|&ch| emoji.contains(ch) || pictographic.contains(ch))
+            .collect();
+        assert!(candidates.contains(&'1') && candidates.contains(&'\u{A9}'));
+        let mut text = String::new();
+        for ch in below() {
+            text.clear();
+            text.push(ch);
+            for &other in &candidates {
+                text.extend([other, ch, other, other, ch, ch]);
+            }
+            assert!(!scan_sequences(&text).contains(&true), "{ch:?}");
+        }
     }
 }

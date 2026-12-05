@@ -61,22 +61,58 @@ pub struct Beside {
     pub space_ligatures: bool,
 }
 
-/// Sorted glyph IDs taken together with an adjacent space before or after them.
+/// Glyphs taken together with an adjacent space before or after them: a bit
+/// for each glyph ID up to the last of them, as every word shaped on its own
+/// asks of the glyphs at its ends.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sides {
-    before: Box<[u32]>,
-    after: Box<[u32]>,
+    before: GlyphBits,
+    after: GlyphBits,
 }
 
 impl Sides {
     /// Whether shaping may take `glyph` together with a following space.
     pub fn before(&self, glyph: u32) -> bool {
-        self.before.binary_search(&glyph).is_ok()
+        self.before.has(glyph)
     }
 
     /// Whether shaping may take `glyph` together with a preceding space.
     pub fn after(&self, glyph: u32) -> bool {
-        self.after.binary_search(&glyph).is_ok()
+        self.after.has(glyph)
+    }
+}
+
+/// A set of glyph IDs, a bit each. No longer than its last glyph needs, so
+/// that two of the same glyphs are equal.
+#[derive(Debug, PartialEq, Eq)]
+struct GlyphBits(Box<[u64]>);
+
+impl GlyphBits {
+    const WORD: u32 = u64::BITS;
+
+    fn of(glyphs: &[u32]) -> Self {
+        let words = glyphs.iter().max().map_or(0, |&last| {
+            usize::try_from(last / Self::WORD)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+        });
+        let mut bits = vec![0u64; words];
+        for &glyph in glyphs {
+            if let Some(word) = usize::try_from(glyph / Self::WORD)
+                .ok()
+                .and_then(|index| bits.get_mut(index))
+            {
+                *word |= 1u64.wrapping_shl(glyph % Self::WORD);
+            }
+        }
+        Self(bits.into_boxed_slice())
+    }
+
+    fn has(&self, glyph: u32) -> bool {
+        usize::try_from(glyph / Self::WORD)
+            .ok()
+            .and_then(|index| self.0.get(index))
+            .is_some_and(|word| word & 1u64.wrapping_shl(glyph % Self::WORD) != 0)
     }
 }
 
@@ -85,7 +121,8 @@ impl Sides {
 /// A font without a space glyph never shapes one (the space falls back to
 /// another font, splitting the run anyway), returning [`SpaceReach::Apart`].
 /// AAT tables (`morx`, `mort`, `kerx`), unreadable tables, lookups skipping
-/// base glyphs, and rules reaching further than a single neighbor return
+/// base glyphs (but for positioning lookups that attach marks or adjust
+/// single glyphs), and rules reaching further than a single neighbor return
 /// [`SpaceReach::Across`].
 pub fn space_reach(font: &FontRef<'_>) -> SpaceReach {
     let Some(space) = font.charmap().map(' ') else {
@@ -229,9 +266,11 @@ fn reach(font: &FontRef<'_>, space: GlyphId) -> Result<SpaceReach, ReadError> {
             }
         }
     }
+    let bits =
+        |glyphs: &GlyphSet| GlyphBits::of(&glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>());
     let sides = |reached: &Reached| Sides {
-        before: reached.before.iter().map(GlyphId::to_u32).collect(),
-        after: reached.after.iter().map(GlyphId::to_u32).collect(),
+        before: bits(&reached.before),
+        after: bits(&reached.after),
     };
     Ok(SpaceReach::Beside(Beside {
         moved: sides(&by_position),
@@ -641,7 +680,22 @@ impl FontSpace<'_> {
         reached: &mut Reached,
     ) -> Result<(), ReadError> {
         let flag = lookup.lookup_flag();
-        if skips_bases(flag) {
+        let subtables = lookup.subtables()?;
+        // A lookup that skips base glyphs takes glyphs together across the
+        // bases between them, a space among them. Not one that attaches
+        // marks: the shaper finds what a mark attaches to its own way (back
+        // past marks alone for a base or a ligature, past none that the
+        // lookup's mark filter keeps for a mark), whatever the lookup's flag
+        // skips. Nor one that adjusts single glyphs, which looks at no other.
+        let alone = matches!(
+            subtables,
+            PositionSubtables::Single(_)
+                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToBase(_)
+                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );
+        if skips_bases(flag) && !alone {
             reached.across = true;
             return Ok(());
         }
@@ -650,7 +704,7 @@ impl FontSpace<'_> {
                 .iter()
                 .any(|&space| coverage.get(space).is_some())
         };
-        match lookup.subtables()? {
+        match subtables {
             PositionSubtables::Single(_) | PositionSubtables::EmptyExtension => {}
             PositionSubtables::Pair(subtables) => {
                 for table in subtables.iter() {
@@ -1064,4 +1118,28 @@ fn moves(value: &ValueRecord<'_>) -> bool {
                 .device_offset(device)
                 .is_some_and(|offset| !offset.is_null())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GlyphBits;
+
+    #[test]
+    fn glyph_bits_have_the_glyphs_they_are_made_of() {
+        let glyphs = [0u32, 1, 63, 64, 65, 127, 128, 2619, 65535];
+        let bits = GlyphBits::of(&glyphs);
+        for glyph in 0..=70_000 {
+            assert_eq!(bits.has(glyph), glyphs.contains(&glyph), "{glyph}");
+        }
+        assert!(!bits.has(u32::MAX));
+        // The same glyphs in another order are the same set; none is empty.
+        let mut backwards = glyphs;
+        backwards.reverse();
+        assert_eq!(bits, GlyphBits::of(&backwards));
+        let none = GlyphBits::of(&[]);
+        assert!(none.0.is_empty() && !none.has(0));
+        // One glyph short of a second word is one word.
+        assert_eq!(GlyphBits::of(&[63]).0.len(), 1);
+        assert_eq!(GlyphBits::of(&[64]).0.len(), 2);
+    }
 }

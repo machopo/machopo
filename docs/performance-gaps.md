@@ -110,11 +110,13 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 946.7 ms、Chrome 677.9 ms；�
 
 依估計的影響排（2026-12-05 的取樣）。GC、bindings、JS 的設定、DOM、style 各做過一到兩輪：
 
-1. **文字**（+114 ms，TipTap 一個 suite +72）：慢的不在 shaping 本身，在它外面每次都重做的事。取樣看得到的：
-   - 分析（emoji、script、斷行的規則）在查段落 cache 之前做，cache 命中也付一次；一般的拉丁文字也走 emoji 的掃描。
-   - TipTap 的段落走整段不切字詞的那條路，每個 grapheme 選一次字型，字詞 cache 幾乎沒用到：是哪一個條件擋掉的（emoji、tab、字型的空白會不會和鄰字互動）還沒查。
-   - 一次修改之後有多少 block 重建行內內容，取樣數不出來，要用 trace 數：Blink 的 `InlineNode` 對沒變的 item 重用上一次的 `ShapeResult`，`ShapeResultView` 是段落結果的一段、不重組；字詞層有 `ShapeCache`。
-   - shaping cache 的 key 的比較、內容寬度、斷行、canvas 的文字找第一個可用的字型。
+1. **文字**（取樣的時候 +114 ms，TipTap 一個 suite +72；之後做過一輪，剩 +50 ms，TipTap +30）：慢的不在 shaping 本身（harfrust 加字詞 cache 5 對 HarfBuzz 13 ms），在它外面的事。那一輪做了：段落 cache 命中時不分析；Linux 上 Liberation Sans（Arial、Helvetica 對到的）能以字為單位 shaping，字詞 cache 用得上；簡單的文字分析時不查 emoji、script、grapheme 的表；找第一個可用字型的結果留著。20 個 suite 合計 −57 ms（−6.3%），TipTap 118.5 → 77.3 ms。剩下的：
+   - 斷行、fragment、內容寬度 30 對約 14 ms。
+   - 分析 12 對不到 1 ms：大半在 TipTap，段落 cache 不命中的段落每個字元還是走一次（Chrome 不事先算斷行的機會和 grapheme 的邊界，排到才算）。
+   - `InlineContent::new` 自己和配置、複製 19 對約 10 ms。
+   - canvas 的 `measureText` 6 對 0.4 ms：每次把每個 glyph 的外框讀一遍算墨水的範圍。
+   - 以字為單位 shaping 時每個字查 cache、接 glyph、組 cluster 的成本 18 對 14 ms。
+   - 一次修改之後有多少 block 重建行內內容，取樣數不出來，要用 trace 數：Blink 的 `InlineNode` 對沒變的 item 重用上一次的 `ShapeResult`，`ShapeResultView` 是段落結果的一段、不重組。
 2. **JS**（+65 ms）：每個函式各慢 1.2 到 1.5 倍，是 V8 的 build（沒有 PGO），不重編 V8 就沒有可以做的。
 3. **DOM 和 bindings**（合計 +57 ms）：binding 每次呼叫剩下的固定成本是進出 callback 存的暫存器、型別的 tag 不是編譯期的常數（這兩項寫法上還能拿掉）、unwrap 比 tag、cage 的檢查、`read_weak` 的 barrier（unwrap 照 Blink 的 `ToWrappableUnsafe` 不比要改 `bindings` 的 `unsafe` 論證）；V8 那一側還有兩個 front（會跑 script 的呼叫在另一個上面跑），可以併成一個。DOM 那一側：照 id 查屬性（`attribute_value_by_id`）、插入時的連結、名稱的查找（每次呼叫用名稱的文字查固定名稱表）、`cssText`、`innerHTML` 的序列化、`style` 的宣告的解析、`matches` 的 selector、`textContent`（blink_perf 上各是 Chrome 的 1.7 到 3.2 倍）。**DOM 的資料怎麼配置也在這裡**：取樣算在 GC 的約 10 ms 是配置，`HeapVector` 和它的 store 每次兩個物件（Blink 的屬性存在元素的陣列裡），屬性和文字節點各一次 `alloc_at`。
 4. **style**（+31 ms，2026-11-10 是 +78）：單執行緒的比對、快取和直接套用 cascade 做完之後剩下的。再下去是侵入性高的：`ComputedStyle` 全部分組（對齊 Chromium `ComputedStyleBase` 的 `DataRef` 群組與 `MatchedPropertiesCache` partial hit）、規則級增量重比對，或 SoA 投影＋多執行緒平行化。

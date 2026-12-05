@@ -1,0 +1,68 @@
+# Mutation test of what each word shaped on its own costs: the glyphs beside a
+# space as bits, and a cached word under the one style of its characters:
+# python3 scripts/test.py mutate rfcs/0160-text-shaping-reuse/mutants-4.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "shape"]
+timeout = 600
+
+[[mutant]]
+name = "bits: a glyph is in the set when its bit isn't"
+file = "crates/text/src/shape/space.rs"
+from = '''.is_some_and(|word| word & 1u64.wrapping_shl(glyph % Self::WORD) != 0)'''
+to = '''.is_some_and(|word| word & 1u64.wrapping_shl(glyph % Self::WORD) == 0)'''
+
+[[mutant]]
+name = "bits: every glyph of a word that has one is in the set"
+file = "crates/text/src/shape/space.rs"
+from = '''.is_some_and(|word| word & 1u64.wrapping_shl(glyph % Self::WORD) != 0)'''
+to = '''.is_some_and(|word| *word != 0)'''
+
+[[mutant]]
+name = "bits: only the last glyph of a word of bits stays"
+file = "crates/text/src/shape/space.rs"
+from = '''                *word |= 1u64.wrapping_shl(glyph % Self::WORD);'''
+to = '''                *word = 1u64.wrapping_shl(glyph % Self::WORD);'''
+
+[[mutant]]
+name = "bits: the set stops a word short of its last glyph"
+file = "crates/text/src/shape/space.rs"
+from = '''                .unwrap_or(usize::MAX)
+                .saturating_add(1)'''
+to = '''                .unwrap_or(usize::MAX)
+                .saturating_add(0)'''
+
+[[mutant]]
+name = "bits: the set is a word longer than its last glyph needs"
+file = "crates/text/src/shape/space.rs"
+from = '''                .unwrap_or(usize::MAX)
+                .saturating_add(1)'''
+to = '''                .unwrap_or(usize::MAX)
+                .saturating_add(2)'''
+
+[[mutant]]
+name = "bits: the glyphs before a space are the ones after it"
+file = "crates/text/src/shape/space.rs"
+from = '''        before: bits(&reached.before),'''
+to = '''        before: bits(&reached.after),'''
+
+[[mutant]]
+name = "bits: the glyphs after a space are the ones before it"
+file = "crates/text/src/shape/space.rs"
+from = '''        after: bits(&reached.after),'''
+to = '''        after: bits(&reached.before),'''
+
+[[mutant]]
+name = "words: every word is looked up under the first style"
+file = "crates/text/src/shape/mod.rs"
+from = '''words.get(options_id, word_text, font_style_id)'''
+to = '''words.get(options_id, word_text, 0)'''
+
+[[mutant]]
+name = "words: every word is kept under the first style"
+file = "crates/text/src/shape/mod.rs"
+from = '''                word_text,
+                font_style_id,
+                word_runs,'''
+to = '''                word_text,
+                0,
+                word_runs,'''

@@ -1,0 +1,124 @@
+# Mutation test of the analysis's checks that spare a text the tables: no
+# emoji scan, no script lookup, no grapheme segmenter:
+# python3 scripts/test.py mutate rfcs/0160-text-shaping-reuse/mutants-3.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "analysis"]
+timeout = 600
+
+# emoji
+
+[[mutant]]
+name = "emoji: the first character with emoji presentation isn't looked for"
+file = "crates/text/src/analysis/emoji.rs"
+from = '''    ch >= FIRST_EMOJI_PRESENTATION || ch == ZWJ'''
+to = '''    ch > FIRST_EMOJI_PRESENTATION || ch == ZWJ'''
+
+[[mutant]]
+name = "emoji: ZWJ isn't looked for"
+file = "crates/text/src/analysis/emoji.rs"
+from = '''    ch >= FIRST_EMOJI_PRESENTATION || ch == ZWJ || ch == COMBINING_ENCLOSING_KEYCAP'''
+to = '''    ch >= FIRST_EMOJI_PRESENTATION || ch == COMBINING_ENCLOSING_KEYCAP'''
+
+[[mutant]]
+name = "emoji: the keycap isn't looked for"
+file = "crates/text/src/analysis/emoji.rs"
+from = '''    ch >= FIRST_EMOJI_PRESENTATION || ch == ZWJ || ch == COMBINING_ENCLOSING_KEYCAP'''
+to = '''    ch >= FIRST_EMOJI_PRESENTATION || ch == ZWJ'''
+
+[[mutant]]
+name = "emoji: only the last character is looked at"
+file = "crates/text/src/analysis/emoji.rs"
+from = '''        may_have |= may_make_emoji(ch);'''
+to = '''        may_have = may_make_emoji(ch);'''
+
+[[mutant]]
+name = "emoji: the texts that may have one are the ones not scanned"
+file = "crates/text/src/analysis/emoji.rs"
+from = '''    if !may_have {
+        debug_assert!('''
+to = '''    if may_have {
+        debug_assert!('''
+
+# script
+
+[[mutant]]
+name = "script: only the last character is looked at"
+file = "crates/text/src/analysis/script.rs"
+from = '''        latin &= stays_latin(ch);'''
+to = '''        latin = stays_latin(ch);'''
+
+[[mutant]]
+name = "script: the texts that stay Latin are the ones looked into"
+file = "crates/text/src/analysis/script.rs"
+from = '''    if latin {
+        debug_assert!('''
+to = '''    if !latin {
+        debug_assert!('''
+
+[[mutant]]
+name = "script: the IPA extensions stay Latin"
+file = "crates/text/src/analysis/script.rs"
+from = ''''\0'..='\u{24F}''''
+to = ''''\0'..='\u{250}''''
+
+[[mutant]]
+name = "script: all of General Punctuation stays Latin"
+file = "crates/text/src/analysis/script.rs"
+from = '''| '\u{2000}'..='\u{204E}''''
+to = '''| '\u{2000}'..='\u{206F}''''
+
+[[mutant]]
+name = "script: the letterlike symbols stay Latin"
+file = "crates/text/src/analysis/script.rs"
+from = '''| '\u{20A0}'..='\u{20CF}''''
+to = '''| '\u{20A0}'..='\u{214F}''''
+
+[[mutant]]
+name = "script: what follows the mathematical operators stays Latin"
+file = "crates/text/src/analysis/script.rs"
+from = '''| '\u{2190}'..='\u{22FF}''''
+to = '''| '\u{2190}'..='\u{2300}''''
+
+# graphemes
+
+[[mutant]]
+name = "graphemes: every text is one of characters alone"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        let alone = text.chars().all(alone_in_grapheme);'''
+to = '''        let alone = text.chars().all(alone_in_grapheme) || true;'''
+
+[[mutant]]
+name = "graphemes: a line feed starts a cluster after a carriage return"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                let starts = !(ch == '\n' && after_carriage_return);'''
+to = '''                let starts = true;'''
+
+[[mutant]]
+name = "graphemes: the carriage return isn't remembered"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            after_carriage_return = ch == '\r';'''
+to = '''            after_carriage_return = false;'''
+
+[[mutant]]
+name = "graphemes: every line feed stays with what is before it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            after_carriage_return = ch == '\r';'''
+to = '''            after_carriage_return = true;'''
+
+[[mutant]]
+name = "graphemes: the combining marks are alone"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    matches!(ch, '\0'..='\u{2FF}' | '\u{2010}'..='\u{205E}')'''
+to = '''    matches!(ch, '\0'..='\u{300}' | '\u{2010}'..='\u{205E}')'''
+
+[[mutant]]
+name = "graphemes: ZWNJ and ZWJ are alone"
+file = "crates/text/src/analysis/mod.rs"
+from = '''    matches!(ch, '\0'..='\u{2FF}' | '\u{2010}'..='\u{205E}')'''
+to = '''    matches!(ch, '\0'..='\u{2FF}' | '\u{200C}'..='\u{205E}')'''
+
+[[mutant]]
+name = "ignorables: only ASCII is looked up"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            if !ch.is_ascii() && ignorables.contains(ch) {'''
+to = '''            if ch.is_ascii() && ignorables.contains(ch) {'''

@@ -41,15 +41,49 @@ struct BracketEntry {
     script: Option<IcuScript>,
 }
 
+/// Whether `ch` is one of the characters a text of which, and of nothing
+/// else, is Latin throughout: each is Latin itself, or takes the script of
+/// what it is among and may be among Latin (its script is Common or
+/// Inherited, and its script extensions, if it has any, have Latin). Whole
+/// blocks, for a check that reads no table: Latin and its punctuation up to
+/// Latin Extended-B, General Punctuation up to U+204E (three of those after
+/// it are of other scripts alone), the currency signs, arrows and
+/// mathematical operators. Blink's `ScriptRunIterator` keeps such a set for
+/// each script, of the characters that leave a run of it going.
+fn stays_latin(ch: char) -> bool {
+    matches!(
+        ch,
+        '\0'..='\u{24F}'
+            | '\u{2000}'..='\u{204E}'
+            | '\u{20A0}'..='\u{20CF}'
+            | '\u{2190}'..='\u{22FF}'
+    )
+}
+
 /// Resolves one concrete [`fontique::Script`] per `char` of `text` following
 /// UAX #24 with paired-bracket script propagation.
 pub fn resolve_scripts(text: &str) -> Vec<FontiqueScript> {
+    let mut char_count: usize = 0;
+    let mut latin = true;
+    for ch in text.chars() {
+        char_count = char_count.saturating_add(1);
+        latin &= stays_latin(ch);
+    }
+    if latin {
+        debug_assert!(
+            resolve_each(text).iter().all(|&script| script == LATIN),
+            "a script other than Latin in a text of characters that stay Latin: {text:?}"
+        );
+        return vec![LATIN; char_count];
+    }
+    resolve_each(text)
+}
+
+/// [`resolve_scripts`], looking at every character.
+fn resolve_each(text: &str) -> Vec<FontiqueScript> {
     let char_count = text.chars().count();
     if char_count == 0 {
         return Vec::new();
-    }
-    if text.is_ascii() {
-        return vec![LATIN; char_count];
     }
 
     let scx = ScriptWithExtensions::new();
@@ -170,6 +204,53 @@ mod tests {
     #[test]
     fn common_only_text_defaults_to_latin() {
         assert_eq!(resolve_scripts("12345 !?"), vec![LATIN; 8]);
+    }
+
+    #[test]
+    fn the_characters_that_stay_latin_do_by_the_data() {
+        let scx = ScriptWithExtensions::new();
+        let mut all = String::new();
+        let mut others = Vec::new();
+        for ch in ('\0'..='\u{22FF}').filter(|&ch| stays_latin(ch)) {
+            let script = scx.get_script_val(ch);
+            let extensions = scx.get_script_extensions_val(ch);
+            if script != IcuScript::Latin
+                && !(is_neutral(script)
+                    && (extensions.contains(&IcuScript::Latin)
+                        || extensions.iter().all(is_neutral)))
+            {
+                others.push(format!("U+{:04X}", u32::from(ch)));
+            }
+            all.push(ch);
+        }
+        assert!(others.is_empty(), "these don't stay Latin: {others:?}");
+        // And looking at every character says so: all of them in one text,
+        // in order and backwards (the punctuation before any letter).
+        assert!(resolve_each(&all).iter().all(|&script| script == LATIN));
+        let backwards: String = all.chars().rev().collect();
+        assert!(
+            resolve_each(&backwards)
+                .iter()
+                .all(|&script| script == LATIN)
+        );
+    }
+
+    #[test]
+    fn a_character_of_another_script_has_every_character_looked_at() {
+        let greek = FontiqueScript::from_bytes(*b"Grek");
+        // Characters outside the blocks that stay Latin: the first IPA
+        // extension, a combining mark, a semicolon of Arabic and Adlam, the
+        // Greek ohm sign, the first after the mathematical operators.
+        for other in ['\u{250}', '\u{300}', '\u{204F}', '\u{2126}', '\u{2300}'] {
+            assert!(!stays_latin(other), "{other:?}");
+        }
+        // A text with one Greek letter among characters that stay Latin.
+        assert_eq!(resolve_scripts("\u{201C}\u{3B1}\u{2014}"), vec![greek; 3]);
+        // And one of those characters alone is a text of Latin.
+        assert_eq!(
+            resolve_scripts("\u{201C}a\u{2014}\u{E9}\u{20AC}\u{2192}"),
+            vec![LATIN; 6]
+        );
     }
 
     #[test]

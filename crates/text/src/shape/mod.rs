@@ -716,7 +716,6 @@ struct PlanKey {
 #[derive(Default)]
 struct WordScratch {
     run_glyphs: Vec<HarfGlyph>,
-    styles: Vec<u32>,
     word_glyphs: Vec<HarfGlyph>,
 }
 
@@ -822,10 +821,10 @@ impl ShapeContext {
             self.font_generation = fonts.generation();
         }
 
-        let analysis =
-            self.analyzer
-                .analyze_with_char_rules(input.text, input.analysis, char_line_breaks);
         if input.text.is_empty() || input.styles.is_empty() {
+            let analysis =
+                self.analyzer
+                    .analyze_with_char_rules(input.text, input.analysis, char_line_breaks);
             return Arc::new(ShapedText {
                 analysis,
                 has_safe_to_concat_flags: input.produce_unsafe_to_concat,
@@ -833,14 +832,23 @@ impl ShapeContext {
             });
         }
 
-        let font_styles = self.cache.font_styles(input.styles, &mut self.words);
-        let key = CacheKey::new(input, &analysis, self.cache.hasher());
+        // Looked up before the text is analyzed: a text shaped before has its
+        // analysis with it, and most texts were shaped before.
+        let key = CacheKey::new(input, char_line_breaks, self.cache.hasher());
 
         if let Some(cached) = self.cache.get(&key) {
             let result = Arc::clone(cached);
             self.cache.reused = self.cache.reused.saturating_add(1);
             #[cfg(debug_assertions)]
             {
+                // With an analyzer of its own, for the counters to read the
+                // same as in a build without this check.
+                let analysis = Analyzer::new().analyze_with_char_rules(
+                    input.text,
+                    input.analysis,
+                    char_line_breaks,
+                );
+                let font_styles = self.cache.font_styles(input.styles, &mut self.words);
                 let was_words = self.words.enabled;
                 self.words.enabled = false;
                 let fresh = self.shape_uncached(fonts, input, &analysis, &font_styles, false);
@@ -853,6 +861,11 @@ impl ShapeContext {
             }
             return result;
         }
+
+        let analysis =
+            self.analyzer
+                .analyze_with_char_rules(input.text, input.analysis, char_line_breaks);
+        let font_styles = self.cache.font_styles(input.styles, &mut self.words);
 
         #[cfg(debug_assertions)]
         let words_before = (self.words.reused, self.words.shaped, self.words.joined);
@@ -1684,33 +1697,29 @@ fn shape_words(
         let space_marks = space && word_chars.len() > 1;
         let keep = word_chars.len() <= MAX_WORD_CHARS;
 
-        if keep {
-            scratch.styles.clear();
-            scratch.styles.resize(word_chars.len(), font_style_id);
-            if let Some((word_runs, glyphs)) = words.get(options_id, word_text, &scratch.styles) {
-                let mut byte = word_bytes.start;
-                let mut ch = word_chars.start;
-                for (index, wr) in word_runs.iter().enumerate() {
-                    let b_end = byte.saturating_add(wr.bytes);
-                    let c_end = ch.saturating_add(wr.chars);
-                    runs.push(
-                        harf,
-                        &wr.font,
-                        byte..b_end,
-                        ch..c_end,
-                        &glyphs[wr.glyphs.clone()],
-                        &wr.coords,
-                        words.known_reach(&wr.font),
-                        index == 0,
-                        space,
-                        space_marks,
-                    );
-                    byte = b_end;
-                    ch = c_end;
-                }
-                reused = reused.saturating_add(1);
-                continue;
+        if keep && let Some((word_runs, glyphs)) = words.get(options_id, word_text, font_style_id) {
+            let mut byte = word_bytes.start;
+            let mut ch = word_chars.start;
+            for (index, wr) in word_runs.iter().enumerate() {
+                let b_end = byte.saturating_add(wr.bytes);
+                let c_end = ch.saturating_add(wr.chars);
+                runs.push(
+                    harf,
+                    &wr.font,
+                    byte..b_end,
+                    ch..c_end,
+                    &glyphs[wr.glyphs.clone()],
+                    &wr.coords,
+                    words.known_reach(&wr.font),
+                    index == 0,
+                    space,
+                    space_marks,
+                );
+                byte = b_end;
+                ch = c_end;
             }
+            reused = reused.saturating_add(1);
+            continue;
         }
 
         // Collect grapheme boundaries inside this word before mutably borrowing
@@ -1800,7 +1809,7 @@ fn shape_words(
             words.insert(
                 options_id,
                 word_text,
-                &scratch.styles,
+                font_style_id,
                 word_runs,
                 &scratch.word_glyphs,
             );

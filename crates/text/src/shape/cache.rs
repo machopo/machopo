@@ -2,17 +2,21 @@
 //!
 //! Keeps the `Arc<ShapedText>` produced for a paragraph keyed by its text,
 //! scale, coalesced shaping-relevant styles, out-of-flow split points, and
-//! Unicode analysis. Layouts that differ only in paint or line-breaking styles
-//! (color, decorations, line-height, alignment) reuse the cached
-//! `Arc<ShapedText>` directly without re-shaping or copying.
+//! what its Unicode analysis is made from. Layouts that differ only in paint
+//! or line-breaking styles (color, decorations, line-height, alignment) reuse
+//! the cached `Arc<ShapedText>` directly without re-shaping or copying, and
+//! without analyzing the text: the analysis is in the `ShapedText`, and the
+//! key holds its inputs rather than its result so that a lookup doesn't need
+//! it.
 
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use fontique::{FamilyId, FontStyle};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
-use crate::analysis::{CharInfo, TextAnalysis};
+use crate::analysis::{AnalysisOptions, LineBreakRule};
 
 use super::words::Words;
 use super::{FontFeature, ShapeInput, ShapeStyle, ShapedText};
@@ -85,6 +89,38 @@ impl RunStyle {
             word_spacing: style.word_spacing.to_bits(),
         }
     }
+
+    /// Whether this is what [`Self::of`] makes of `style`, without making it.
+    fn is(&self, style: &ShapeStyle<'_>) -> bool {
+        // Every field by name: one added to the struct doesn't compile until
+        // it is compared here.
+        let Self {
+            families,
+            font_size,
+            font_width,
+            font_style,
+            font_weight,
+            variations,
+            features,
+            language,
+            letter_spacing,
+            word_spacing,
+        } = self;
+        **families == *style.families
+            && *font_size == style.font_size.to_bits()
+            && *font_width == style.font_width.ratio().to_bits()
+            && *font_style == encode_font_style(style.font_style)
+            && *font_weight == style.font_weight.value().to_bits()
+            && variations.len() == style.variations.len()
+            && variations
+                .iter()
+                .zip(style.variations)
+                .all(|(kept, v)| kept.0 == v.tag && kept.1 == v.value.to_bits())
+            && **features == *style.features
+            && language.as_deref() == style.language
+            && *letter_spacing == style.letter_spacing.to_bits()
+            && *word_spacing == style.word_spacing.to_bits()
+    }
 }
 
 struct Entry {
@@ -92,49 +128,82 @@ struct Entry {
     scale: u32,
     runs: Vec<(usize, RunStyle)>,
     out_of_flow_boxes: Vec<usize>,
-    chars: Vec<CharInfo>,
-    paragraph_level: u8,
+    analysis: AnalysisOptions,
+    char_line_breaks: Box<[LineBreakRule]>,
     produce_unsafe_to_concat: bool,
     shaped: Arc<ShapedText>,
 }
 
+/// What a text's shaping follows from: the text, the styles of its runs, and
+/// everything its analysis is made from (the text again, `analysis` and
+/// `char_line_breaks`). Borrowed from the input, so that looking a text up
+/// copies no style.
 pub(crate) struct CacheKey<'a> {
     text: &'a str,
     scale: u32,
-    runs: Vec<(usize, RunStyle)>,
+    styles: &'a [ShapeStyle<'a>],
+    /// Where each run of one style ends, in characters, and the index in
+    /// `styles` of a style it has. Neighbors never have styles alike.
+    runs: SmallVec<[(usize, usize); 4]>,
     out_of_flow_boxes: &'a [usize],
-    analysis: &'a TextAnalysis,
+    analysis: AnalysisOptions,
+    char_line_breaks: &'a [LineBreakRule],
     produce_unsafe_to_concat: bool,
+    chars: usize,
     hash: u64,
 }
 
 impl<'a> CacheKey<'a> {
+    /// `input.styles` must not be empty.
     pub(crate) fn new(
         input: &ShapeInput<'a>,
-        analysis: &'a TextAnalysis,
+        char_line_breaks: &'a [LineBreakRule],
         hasher: &impl BuildHasher,
     ) -> Self {
-        let run_styles: Vec<RunStyle> = input.styles.iter().map(RunStyle::of).collect();
-        let mut runs: Vec<(usize, RunStyle)> = Vec::new();
-        let char_count = analysis.chars.len();
+        let chars = input.text.chars().count();
+        let mut runs: SmallVec<[(usize, usize); 4]> = SmallVec::new();
         if input.char_style_indices.is_empty() {
-            if let Some(first) = run_styles.first()
-                && char_count > 0
-            {
-                runs.push((char_count, first.clone()));
+            if chars > 0 {
+                runs.push((chars, 0));
             }
         } else {
-            for (i, &style_index) in input.char_style_indices.iter().take(char_count).enumerate() {
-                let idx = usize::try_from(style_index)
+            // The style of the run being read, made once a character under
+            // another index has to be compared with it: characters under one
+            // index, nearly all of them, compare nothing.
+            let mut run_style: Option<RunStyle> = None;
+            let mut covered: usize = 0;
+            for (i, &style_index) in input.char_style_indices.iter().take(chars).enumerate() {
+                covered = i.saturating_add(1);
+                let index = usize::try_from(style_index)
                     .ok()
-                    .filter(|&k| k < run_styles.len())
+                    .filter(|&k| k < input.styles.len())
                     .unwrap_or(0);
-                let style = &run_styles[idx];
-                let end_next = i.saturating_add(1);
-                match runs.last_mut() {
-                    Some((end, last)) if last == style => *end = end_next,
-                    _ => runs.push((end_next, style.clone())),
+                let Some(&(_, last)) = runs.last() else {
+                    runs.push((covered, index));
+                    continue;
+                };
+                if last == index {
+                    continue;
                 }
+                let (Some(last_style), Some(style)) =
+                    (input.styles.get(last), input.styles.get(index))
+                else {
+                    continue;
+                };
+                if run_style
+                    .get_or_insert_with(|| RunStyle::of(last_style))
+                    .is(style)
+                {
+                    continue;
+                }
+                if let Some(run) = runs.last_mut() {
+                    run.0 = i;
+                }
+                runs.push((covered, index));
+                run_style = None;
+            }
+            if let Some(run) = runs.last_mut() {
+                run.0 = covered;
             }
         }
 
@@ -143,22 +212,28 @@ impl<'a> CacheKey<'a> {
         input.text.hash(&mut state);
         scale_bits.hash(&mut state);
         input.out_of_flow_boxes.hash(&mut state);
-        analysis.paragraph_level.hash(&mut state);
+        input.analysis.hash(&mut state);
+        char_line_breaks.hash(&mut state);
         input.produce_unsafe_to_concat.hash(&mut state);
-        for (end, style) in &runs {
+        for &(end, index) in &runs {
             end.hash(&mut state);
-            style.families.hash(&mut state);
-            style.font_size.hash(&mut state);
-            style.font_weight.hash(&mut state);
+            if let Some(style) = input.styles.get(index) {
+                style.families.hash(&mut state);
+                style.font_size.to_bits().hash(&mut state);
+                style.font_weight.value().to_bits().hash(&mut state);
+            }
         }
 
         Self {
             text: input.text,
             scale: scale_bits,
+            styles: input.styles,
             runs,
             out_of_flow_boxes: input.out_of_flow_boxes,
-            analysis,
+            analysis: input.analysis,
+            char_line_breaks,
             produce_unsafe_to_concat: input.produce_unsafe_to_concat,
+            chars,
             hash: state.finish(),
         }
     }
@@ -169,10 +244,17 @@ impl Entry {
         &*self.text == key.text
             && self.scale == key.scale
             && self.out_of_flow_boxes == key.out_of_flow_boxes
-            && self.runs == key.runs
-            && self.chars == key.analysis.chars
-            && self.paragraph_level == key.analysis.paragraph_level
+            && self.analysis == key.analysis
+            && *self.char_line_breaks == *key.char_line_breaks
             && self.produce_unsafe_to_concat == key.produce_unsafe_to_concat
+            && self.runs.len() == key.runs.len()
+            && self
+                .runs
+                .iter()
+                .zip(&key.runs)
+                .all(|((end, style), &(key_end, index))| {
+                    *end == key_end && key.styles.get(index).is_some_and(|s| style.is(s))
+                })
     }
 }
 
@@ -223,7 +305,7 @@ impl ShapeCache {
     }
 
     pub(crate) fn insert(&mut self, key: CacheKey<'_>, shaped: Arc<ShapedText>) {
-        let char_count = key.analysis.chars.len();
+        let char_count = key.chars;
         if self.characters.saturating_add(char_count) > CHARACTERS {
             self.entries.clear();
             self.characters = 0;
@@ -232,10 +314,14 @@ impl ShapeCache {
         self.entries.entry(key.hash).or_default().push(Entry {
             text: key.text.into(),
             scale: key.scale,
-            runs: key.runs,
+            runs: key
+                .runs
+                .iter()
+                .filter_map(|&(end, index)| Some((end, RunStyle::of(key.styles.get(index)?))))
+                .collect(),
             out_of_flow_boxes: key.out_of_flow_boxes.to_vec(),
-            chars: key.analysis.chars.clone(),
-            paragraph_level: key.analysis.paragraph_level,
+            analysis: key.analysis,
+            char_line_breaks: key.char_line_breaks.into(),
             produce_unsafe_to_concat: key.produce_unsafe_to_concat,
             shaped,
         });
@@ -259,4 +345,135 @@ pub(crate) fn same_shaping(a: &ShapedText, b: &ShapedText) -> bool {
                 && fa.synthesis == fb.synthesis
                 && (std::ptr::eq(ba, bb) || ba == bb)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::Arc;
+
+    use fontique::FontWeight;
+
+    use super::{CacheKey, ShapeCache};
+    use crate::analysis::{AnalysisOptions, BaseDirection, LineBreakRule};
+    use crate::shape::{ShapeInput, ShapeStyle, ShapedText};
+
+    /// Every key under one hash: only comparing tells two of them apart,
+    /// as it has to when two hashes happen to be one.
+    struct OneHash;
+
+    struct Zero;
+
+    impl Hasher for Zero {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, _: &[u8]) {}
+    }
+
+    impl BuildHasher for OneHash {
+        type Hasher = Zero;
+
+        fn build_hasher(&self) -> Zero {
+            Zero
+        }
+    }
+
+    #[test]
+    fn texts_under_one_hash_are_told_apart() {
+        let style = ShapeStyle::new(&[], 20.0);
+        let bold = ShapeStyle {
+            font_weight: FontWeight::BOLD,
+            ..style
+        };
+        let styles = [style, bold];
+        let rules = [LineBreakRule::BreakAll; 7];
+        let base = ShapeInput::single("aaa bbb", &style, AnalysisOptions::default());
+        // The first, and others each differing from it in one part of the
+        // key. The one with styles for its first four characters only comes
+        // before the one whose first run is those four.
+        let inputs: [(ShapeInput<'_>, &[LineBreakRule]); 11] = [
+            (base, &[]),
+            (
+                ShapeInput {
+                    text: "aaa bbc",
+                    ..base
+                },
+                &[],
+            ),
+            (ShapeInput { scale: 2.0, ..base }, &[]),
+            (
+                ShapeInput {
+                    out_of_flow_boxes: &[3],
+                    ..base
+                },
+                &[],
+            ),
+            (
+                ShapeInput {
+                    analysis: AnalysisOptions {
+                        base_direction: BaseDirection::Rtl,
+                        ..AnalysisOptions::default()
+                    },
+                    ..base
+                },
+                &[],
+            ),
+            (base, &rules),
+            (
+                ShapeInput {
+                    produce_unsafe_to_concat: true,
+                    ..base
+                },
+                &[],
+            ),
+            (
+                ShapeInput {
+                    char_style_indices: &[0, 0, 0, 0],
+                    ..base
+                },
+                &[],
+            ),
+            (
+                ShapeInput {
+                    styles: &styles,
+                    char_style_indices: &[0, 0, 0, 0, 1, 1, 1],
+                    ..base
+                },
+                &[],
+            ),
+            (
+                ShapeInput {
+                    styles: &styles,
+                    char_style_indices: &[0, 0, 0, 1, 1, 1, 1],
+                    ..base
+                },
+                &[],
+            ),
+            (
+                ShapeInput {
+                    styles: &styles[1..],
+                    ..base
+                },
+                &[],
+            ),
+        ];
+
+        let mut cache = ShapeCache::default();
+        let shaped: Vec<Arc<ShapedText>> = inputs
+            .iter()
+            .map(|_| Arc::new(ShapedText::default()))
+            .collect();
+        for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate() {
+            let key = CacheKey::new(input, rules, &OneHash);
+            assert!(cache.get(&key).is_none(), "input {index}");
+            cache.insert(key, Arc::clone(shaped));
+        }
+        for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate() {
+            let key = CacheKey::new(input, rules, &OneHash);
+            let found = cache.get(&key).expect("it was put in");
+            assert!(Arc::ptr_eq(found, shaped), "input {index}");
+        }
+    }
 }

@@ -12,6 +12,7 @@ use icu_properties::CodePointSetData;
 use icu_properties::props::DefaultIgnorableCodePoint;
 use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
+use rustc_hash::FxHashMap;
 use skrifa::MetadataProvider;
 
 use crate::font_families::{FontFallbackMap, FontFamily};
@@ -229,6 +230,54 @@ pub struct FontContext {
     /// Incremented whenever fonts or generic mappings change so shaping caches
     /// invalidate automatically.
     generation: u64,
+    first_available: FirstAvailable,
+}
+
+/// The most first available fonts kept before starting over: more styles
+/// than a page has.
+const MAX_FIRST_AVAILABLE: usize = 1 << 10;
+
+/// The first available fonts found before, for as long as the fonts are the
+/// ones they were found among (Blink's `FontFallbackList` keeps its primary
+/// font so, until the font selector's version moves on). Every inline span
+/// asks for its style's each time its block is laid out, and a query copies
+/// every face of the families it goes through to answer.
+#[derive(Default)]
+struct FirstAvailable {
+    /// The [`FontContext::generation`] these were found in.
+    generation: u64,
+    /// By the families asked for.
+    fonts: FxHashMap<Box<[FamilyId]>, Vec<FoundWith>>,
+    count: usize,
+    /// How many were looked for among the fonts, for tests.
+    queries: usize,
+}
+
+/// What a list of families has for the attributes it was asked with: a few
+/// to a list.
+type FoundWith = (Attributes, Option<SelectedFont>);
+
+impl FirstAvailable {
+    fn get(&self, families: &[FamilyId], attrs: Attributes) -> Option<&Option<SelectedFont>> {
+        let (_, found) = self
+            .fonts
+            .get(families)?
+            .iter()
+            .find(|(a, _)| *a == attrs)?;
+        Some(found)
+    }
+
+    fn insert(&mut self, families: &[FamilyId], attrs: Attributes, found: Option<SelectedFont>) {
+        if self.count >= MAX_FIRST_AVAILABLE {
+            self.fonts.clear();
+            self.count = 0;
+        }
+        self.fonts
+            .entry(families.into())
+            .or_default()
+            .push((attrs, found));
+        self.count = self.count.saturating_add(1);
+    }
 }
 
 impl FontContext {
@@ -244,6 +293,7 @@ impl FontContext {
             families: FontFallbackMap::default(),
             served: None,
             generation: 0,
+            first_available: FirstAvailable::default(),
         }
     }
 
@@ -274,6 +324,7 @@ impl FontContext {
             families: FontFallbackMap::default(),
             served: None,
             generation: 0,
+            first_available: FirstAvailable::default(),
         }
     }
 
@@ -393,6 +444,40 @@ impl FontContext {
     /// `attrs` (CSS Fonts 4 "first available font", used for line-box strut
     /// and inline span metrics).
     pub fn first_available_font(
+        &mut self,
+        families: &[FamilyId],
+        attrs: Attributes,
+    ) -> Option<SelectedFont> {
+        if self.first_available.generation != self.generation {
+            self.first_available.fonts.clear();
+            self.first_available.count = 0;
+            self.first_available.generation = self.generation;
+        }
+        if let Some(found) = self.first_available.get(families, attrs) {
+            let found = found.clone();
+            debug_assert!(
+                match (&found, &self.query_first_available(families, attrs)) {
+                    (Some(kept), Some(now)) => kept.family == now.family && kept.same_face(now),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "the first available font kept isn't the one found now"
+            );
+            return found;
+        }
+        let found = self.query_first_available(families, attrs);
+        self.first_available.queries = self.first_available.queries.saturating_add(1);
+        self.first_available.insert(families, attrs, found.clone());
+        found
+    }
+
+    /// How many first available fonts were looked for among the fonts (not
+    /// answered from the ones kept) since the last call.
+    pub fn take_first_available_queries(&mut self) -> usize {
+        std::mem::take(&mut self.first_available.queries)
+    }
+
+    fn query_first_available(
         &mut self,
         families: &[FamilyId],
         attrs: Attributes,

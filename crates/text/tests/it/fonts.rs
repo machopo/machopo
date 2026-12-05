@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use fontique::Blob;
+use fontique::{Blob, FontInfoOverride};
 use text::{
-    AHEM, Attributes, BaseDirection, FontContext, FontFamily, LATO, ShapeContext, ShapeStyle,
-    font_has_usable_em, gfx_font_metrics, needs_synthetic_bold, scaled_metrics,
+    AHEM, Attributes, BaseDirection, FontContext, FontFamily, FontWeight, LATO, ShapeContext,
+    ShapeStyle, font_has_usable_em, gfx_font_metrics, needs_synthetic_bold, scaled_metrics,
     selected_font_metrics, shape_line,
 };
 
@@ -133,4 +133,112 @@ fn metrics_and_synthetic_bold_match_expected_values() {
     assert_eq!(zero_sel, text::ScaledMetrics::default());
     let neg_sel = selected_font_metrics(&face, -10.0, &[]);
     assert_eq!(neg_sel, text::ScaledMetrics::default());
+}
+
+fn bold() -> Attributes {
+    Attributes {
+        weight: FontWeight::BOLD,
+        ..Attributes::default()
+    }
+}
+
+#[test]
+fn the_first_available_font_is_looked_for_once_for_its_families_and_attributes() {
+    let mut cx = FontContext::new_test_fonts();
+    let ahem = cx.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let lato = cx.resolve_families_direct(&[FontFamily::named("Lato")]);
+    let ahem_then_lato = [ahem[0], lato[0]];
+    let lato_then_ahem = [lato[0], ahem[0]];
+    let regular = Attributes::default();
+    assert_eq!(cx.take_first_available_queries(), 0);
+
+    let first = cx.first_available_font(&ahem, regular).unwrap();
+    assert_eq!(first.family, ahem[0]);
+    assert_eq!(cx.take_first_available_queries(), 1);
+    let again = cx.first_available_font(&ahem, regular).unwrap();
+    assert!(again.same_face(&first) && again.family == first.family);
+    assert_eq!(cx.take_first_available_queries(), 0);
+
+    // Other families and other attributes are looked for themselves, each
+    // once.
+    let of_lato = cx.first_available_font(&lato, regular).unwrap();
+    let of_lato_bold = cx.first_available_font(&lato, bold()).unwrap();
+    assert_eq!((of_lato.family, of_lato_bold.family), (lato[0], lato[0]));
+    // A list that starts with another's family, and one with its families
+    // the other way around, are lists of their own.
+    let of_both = cx.first_available_font(&ahem_then_lato, regular).unwrap();
+    let of_both_reversed = cx.first_available_font(&lato_then_ahem, regular).unwrap();
+    assert_eq!(of_both.family, ahem[0]);
+    assert_eq!(of_both_reversed.family, lato[0]);
+    // No font is an answer kept as well.
+    assert!(cx.first_available_font(&[], regular).is_none());
+    assert_eq!(cx.take_first_available_queries(), 5);
+
+    assert!(cx.first_available_font(&[], regular).is_none());
+    for (families, attrs, found) in [
+        (&ahem[..], regular, &first),
+        (&lato[..], regular, &of_lato),
+        (&lato[..], bold(), &of_lato_bold),
+        (&ahem_then_lato[..], regular, &of_both),
+        (&lato_then_ahem[..], regular, &of_both_reversed),
+    ] {
+        let kept = cx.first_available_font(families, attrs).unwrap();
+        assert!(kept.same_face(found) && kept.family == found.family);
+    }
+    assert_eq!(cx.take_first_available_queries(), 0);
+}
+
+#[test]
+fn the_first_available_font_is_looked_for_again_once_the_fonts_change() {
+    let mut cx = FontContext::new_empty();
+    let named = |weight| FontInfoOverride {
+        family_name: Some("Made"),
+        weight: Some(weight),
+        ..FontInfoOverride::default()
+    };
+    cx.register_fonts(Blob::new(Arc::new(LATO)), Some(named(FontWeight::NORMAL)));
+    let made = cx.resolve_families_direct(&[FontFamily::named("Made")]);
+    let regular = cx.first_available_font(&made, bold()).unwrap();
+    assert!(regular.synthesis.embolden());
+    assert_eq!(cx.take_first_available_queries(), 1);
+
+    // A bold face of the same family comes: the answer kept is of the fonts
+    // as they were, and the family has a better one now.
+    let bold_face = Blob::new(Arc::new(patched_lato(Some(1000), false)));
+    let bold_id = bold_face.id();
+    cx.register_fonts(bold_face, Some(named(FontWeight::BOLD)));
+    assert_eq!(
+        cx.resolve_families_direct(&[FontFamily::named("Made")]),
+        made
+    );
+    let now = cx.first_available_font(&made, bold()).unwrap();
+    assert_eq!(now.blob.id(), bold_id);
+    assert!(!now.synthesis.embolden());
+    assert_eq!(cx.take_first_available_queries(), 1);
+
+    // So many are kept, and then none of them: the next is looked for again.
+    let regular_attrs = Attributes::default();
+    cx.first_available_font(&made, regular_attrs).unwrap();
+    assert_eq!(cx.take_first_available_queries(), 1);
+    for weight in 0..1022u16 {
+        let attrs = Attributes {
+            weight: FontWeight::new(f32::from(weight) + 1000.0),
+            ..Attributes::default()
+        };
+        cx.first_available_font(&made, attrs).unwrap();
+    }
+    assert_eq!(cx.take_first_available_queries(), 1022);
+    cx.first_available_font(&made, regular_attrs).unwrap();
+    assert_eq!(cx.take_first_available_queries(), 0);
+    let one_more = Attributes {
+        weight: FontWeight::new(3000.0),
+        ..Attributes::default()
+    };
+    cx.first_available_font(&made, one_more).unwrap();
+    cx.first_available_font(&made, regular_attrs).unwrap();
+    assert_eq!(cx.take_first_available_queries(), 2);
+    // Starting over is counting from none: these two stay.
+    cx.first_available_font(&made, one_more).unwrap();
+    cx.first_available_font(&made, regular_attrs).unwrap();
+    assert_eq!(cx.take_first_available_queries(), 0);
 }

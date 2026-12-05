@@ -10,7 +10,7 @@ use write_fonts::tables::gpos::{
     AnchorTable, BaseArray, BaseRecord, Class1Record, Class2Record, ComponentRecord, CursivePos,
     EntryExitRecord, LigatureArray, LigatureAttach, Mark2Array, Mark2Record, MarkArray,
     MarkBasePos, MarkLigPos, MarkMarkPos, MarkRecord, PairPos, PairSet, PairValueRecord,
-    PositionChainContext, PositionLookup, PositionSequenceContext, ValueRecord,
+    PositionChainContext, PositionLookup, PositionSequenceContext, SinglePos, ValueRecord,
 };
 use write_fonts::tables::gsub::{
     Gsub, Ligature, LigatureSet, LigatureSubst, MultipleSubst, ReverseChainSingleSubst, Sequence,
@@ -870,9 +870,140 @@ fn rules_reaching_further_shape_text_whole() {
             aat: true,
             ..Default::default()
         },
+        // Lookups that skip base glyphs and take two glyphs together: the
+        // two marks around a space are as good as side by side.
+        Rules {
+            gpos: vec![pair(
+                g('\u{301}'),
+                g('\u{301}'),
+                LookupFlag::IGNORE_BASE_GLYPHS,
+            )],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![PositionLookup::Cursive(Lookup::new(
+                LookupFlag::IGNORE_BASE_GLYPHS,
+                vec![CursivePos::format_1(
+                    coverage(&[g('\u{301}')]),
+                    vec![EntryExitRecord::new(Some(anchor()), Some(anchor()))],
+                )],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![
+                PositionLookup::Contextual(Lookup::new(
+                    LookupFlag::IGNORE_BASE_GLYPHS,
+                    vec![PositionSequenceContext::from(SequenceContext::format_3(
+                        vec![coverage(&[g('\u{301}')]), coverage(&[g('\u{301}')])],
+                        second_at(1),
+                    ))],
+                )),
+                pair(g('a'), g('b'), LookupFlag::empty()),
+            ],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![PositionLookup::ChainContextual(Lookup::new(
+                LookupFlag::IGNORE_BASE_GLYPHS,
+                vec![PositionChainContext::from(
+                    ChainedSequenceContext::format_3(
+                        vec![coverage(&[g('\u{301}')])],
+                        vec![coverage(&[g('\u{301}')])],
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                )],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
     ];
     for rules in rule_fonts {
         assert_eq!(joined(rules, &["aa bb", "aT Tb"]), WHOLE);
+    }
+}
+
+#[test]
+fn marks_attached_by_a_lookup_that_skips_bases_stay_with_their_word() {
+    // The shaper looks back for what a mark attaches to past marks alone,
+    // whatever the lookup skips: no further than with a lookup that skips
+    // nothing, so words are shaped on their own all the same. A single
+    // adjustment looks at one glyph.
+    let skip = LookupFlag::IGNORE_BASE_GLYPHS;
+    let mark = g('\u{301}');
+    let marks = || MarkArray::new(vec![MarkRecord::new(0, anchor())]);
+    let rule_fonts = [
+        Rules {
+            gpos: vec![PositionLookup::MarkToBase(Lookup::new(
+                skip,
+                vec![MarkBasePos::format_1(
+                    coverage(&[mark]),
+                    coverage(&[g(' '), g('a')]),
+                    marks(),
+                    BaseArray::new(vec![
+                        BaseRecord::new(vec![Some(anchor())]),
+                        BaseRecord::new(vec![Some(anchor())]),
+                    ]),
+                )],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![PositionLookup::MarkToLig(Lookup::new(
+                skip,
+                vec![MarkLigPos::format_1(
+                    coverage(&[mark]),
+                    coverage(&[g(' '), g('a')]),
+                    marks(),
+                    LigatureArray::new(vec![
+                        LigatureAttach::new(vec![ComponentRecord::new(vec![Some(anchor())])]),
+                        LigatureAttach::new(vec![ComponentRecord::new(vec![Some(anchor())])]),
+                    ]),
+                )],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![PositionLookup::MarkToMark(Lookup::new(
+                skip,
+                vec![MarkMarkPos::format_1(
+                    coverage(&[mark]),
+                    coverage(&[mark]),
+                    marks(),
+                    Mark2Array::new(vec![Mark2Record::new(vec![Some(anchor())])]),
+                )],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
+        Rules {
+            gpos: vec![PositionLookup::Single(Lookup::new(
+                skip,
+                vec![SinglePos::format_1(coverage(&[mark]), moved(-300))],
+            ))],
+            marks: true,
+            ..Default::default()
+        },
+    ];
+    for rules in rule_fonts {
+        assert_eq!(
+            joined(
+                rules,
+                &[
+                    "aa\u{301} bb",
+                    "a\u{301} \u{301}b",
+                    "aa \u{301}\u{301}b",
+                    "a\u{301}\u{301} a\u{301}"
+                ]
+            ),
+            [Some(0); 4]
+        );
     }
 }
 

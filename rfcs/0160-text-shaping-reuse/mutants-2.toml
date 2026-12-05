@@ -1,0 +1,104 @@
+# Mutation test of which positioning lookups that skip base glyphs keep a
+# font's text from being shaped word by word:
+# python3 scripts/test.py mutate rfcs/0160-text-shaping-reuse/mutants-2.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "shape_words_space"]
+timeout = 600
+
+[[mutant]]
+name = "every lookup that skips bases reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''        if skips_bases(flag) && !alone {'''
+to = '''        if skips_bases(flag) {'''
+
+[[mutant]]
+name = "no lookup that skips bases reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''        if skips_bases(flag) && !alone {'''
+to = '''        if skips_bases(flag) && !alone && false {'''
+
+[[mutant]]
+name = "the lookups that reach across are those that look at glyphs alone"
+file = "crates/text/src/shape/space.rs"
+from = '''        if skips_bases(flag) && !alone {'''
+to = '''        if skips_bases(flag) && alone {'''
+
+[[mutant]]
+name = "a single adjustment reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''            PositionSubtables::Single(_)
+                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToBase(_)'''
+to = '''            PositionSubtables::EmptyExtension
+                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToBase(_)'''
+
+[[mutant]]
+name = "mark to base reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToBase(_)
+                | PositionSubtables::MarkToLig(_)'''
+to = '''                | PositionSubtables::EmptyExtension
+                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToLig(_)'''
+
+[[mutant]]
+name = "mark to ligature reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::EmptyExtension
+                | PositionSubtables::MarkToMark(_)
+        );'''
+
+[[mutant]]
+name = "mark to mark reaches across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::EmptyExtension
+        );'''
+
+[[mutant]]
+name = "a pair doesn't reach across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_) | PositionSubtables::Pair(_)
+        );'''
+
+[[mutant]]
+name = "a cursive attachment doesn't reach across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_) | PositionSubtables::Cursive(_)
+        );'''
+
+[[mutant]]
+name = "a context doesn't reach across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_) | PositionSubtables::Contextual(_)
+        );'''
+
+[[mutant]]
+name = "a chained context doesn't reach across"
+file = "crates/text/src/shape/space.rs"
+from = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_)
+        );'''
+to = '''                | PositionSubtables::MarkToLig(_)
+                | PositionSubtables::MarkToMark(_) | PositionSubtables::ChainContextual(_)
+        );'''

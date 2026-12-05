@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use fontique::Blob;
 use text::{
-    AHEM, AnalysisOptions, FontContext, FontFamily, FontWeight, GlyphSpan, RunSpacing,
-    ShapeContext, ShapeInput, ShapeStyle, ShapedText,
+    AHEM, AnalysisOptions, Analyzer, BaseDirection, FontContext, FontFamily, FontFeature,
+    FontStyle, FontWeight, FontWidth, GlyphSpan, LineBreakRule, RunSpacing, ShapeContext,
+    ShapeInput, ShapeStyle, ShapedText,
 };
 
 fn make_contexts() -> (FontContext, ShapeContext, Vec<text::FamilyId>) {
@@ -283,4 +284,313 @@ fn registering_a_new_font_automatically_invalidates_shaping_caches() {
     let after_reg_again = shaper.shape(&mut fonts, &input);
     assert_eq!(shaper.stats().layouts_reused, 2);
     assert!(Arc::ptr_eq(&after_reg, &after_reg_again));
+}
+
+/// `text` in `styles`, each character in the one `indices` says.
+fn styled<'a>(text: &'a str, styles: &'a [ShapeStyle<'a>], indices: &'a [u32]) -> ShapeInput<'a> {
+    ShapeInput {
+        text,
+        styles,
+        char_style_indices: indices,
+        out_of_flow_boxes: &[],
+        scale: 1.0,
+        analysis: AnalysisOptions::default(),
+        produce_unsafe_to_concat: false,
+    }
+}
+
+#[test]
+fn a_text_shaped_before_is_not_analyzed_again() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let style = ShapeStyle::new(&lato, 20.0);
+    let input = ShapeInput::single("aaa bb ccc", &style, AnalysisOptions::default());
+
+    let first = shaper.shape(&mut fonts, &input);
+    assert_eq!(shaper.stats().line_breaks_looked_up, 1);
+    // The analysis it is given is the text's all the same.
+    assert_eq!(
+        first.analysis,
+        Analyzer::new().analyze("aaa bb ccc", AnalysisOptions::default())
+    );
+
+    let second = shaper.shape(&mut fonts, &input);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(shaper.stats().line_breaks_looked_up, 1);
+
+    // One not shaped before is.
+    let other = ShapeInput::single("aaa bb ccd", &style, AnalysisOptions::default());
+    let _ = shaper.shape(&mut fonts, &other);
+    assert_eq!(shaper.stats().line_breaks_looked_up, 2);
+}
+
+#[test]
+fn a_text_analyzed_another_way_is_shaped_anew() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let style = ShapeStyle::new(&lato, 20.0);
+    let text = "aaa bb ccc";
+    let plain = AnalysisOptions::default();
+    let break_all = [LineBreakRule::BreakAll; 10];
+    let mut keep_some = [LineBreakRule::Normal; 10];
+    keep_some[4] = LineBreakRule::KeepAll;
+    // Each differs from the first in one of the things an analysis is made
+    // from, and from the others.
+    let ways: [(AnalysisOptions, &[LineBreakRule]); 7] = [
+        (plain, &[]),
+        (
+            AnalysisOptions {
+                base_direction: BaseDirection::Rtl,
+                ..plain
+            },
+            &[],
+        ),
+        (
+            AnalysisOptions {
+                line_break: LineBreakRule::BreakAll,
+                ..plain
+            },
+            &[],
+        ),
+        (
+            AnalysisOptions {
+                word_boundaries: true,
+                ..plain
+            },
+            &[],
+        ),
+        (plain, &break_all),
+        (plain, &keep_some),
+        (plain, &break_all[..9]),
+    ];
+
+    let mut shaped = Vec::new();
+    for (options, rules) in ways {
+        let input = ShapeInput::single(text, &style, options);
+        let result = shaper.shape_with_line_breaks(&mut fonts, &input, rules);
+        assert_eq!(shaper.stats().layouts_reused, 0, "{options:?} {rules:?}");
+        assert_eq!(
+            result.analysis,
+            Analyzer::new().analyze_with_char_rules(text, options, rules),
+            "{options:?} {rules:?}"
+        );
+        shaped.push(result);
+    }
+    // Each is found again, and is its own.
+    for (index, (options, rules)) in ways.into_iter().enumerate() {
+        let input = ShapeInput::single(text, &style, options);
+        let result = shaper.shape_with_line_breaks(&mut fonts, &input, rules);
+        assert_eq!(shaper.stats().layouts_reused, index + 1);
+        assert!(
+            Arc::ptr_eq(&result, &shaped[index]),
+            "{options:?} {rules:?}"
+        );
+    }
+}
+
+#[test]
+fn every_property_of_a_style_that_shaping_reads_is_in_the_key() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let base = ShapeStyle::new(&lato, 20.0);
+    let small_caps = [FontFeature::new(*b"smcp", 1)];
+    let no_ligatures = [FontFeature::new(*b"liga", 0)];
+    let weight_500 = [gfx::FontVariation {
+        tag: *b"wght",
+        value: 500.0,
+    }];
+    let weight_600 = [gfx::FontVariation {
+        tag: *b"wght",
+        value: 600.0,
+    }];
+    let width_500 = [gfx::FontVariation {
+        tag: *b"wdth",
+        value: 500.0,
+    }];
+    let weight_500_twice = [weight_500[0], weight_500[0]];
+    // The first, and others each differing from it (and from each other) in
+    // one property.
+    let styles = [
+        base,
+        ShapeStyle {
+            families: &ahem,
+            ..base
+        },
+        ShapeStyle {
+            font_size: 21.0,
+            ..base
+        },
+        ShapeStyle {
+            font_weight: FontWeight::BOLD,
+            ..base
+        },
+        ShapeStyle {
+            font_width: FontWidth::CONDENSED,
+            ..base
+        },
+        ShapeStyle {
+            font_style: FontStyle::Italic,
+            ..base
+        },
+        ShapeStyle {
+            features: &small_caps,
+            ..base
+        },
+        ShapeStyle {
+            features: &no_ligatures,
+            ..base
+        },
+        ShapeStyle {
+            variations: &weight_500,
+            ..base
+        },
+        ShapeStyle {
+            variations: &weight_600,
+            ..base
+        },
+        ShapeStyle {
+            variations: &width_500,
+            ..base
+        },
+        ShapeStyle {
+            variations: &weight_500_twice,
+            ..base
+        },
+        ShapeStyle {
+            language: Some("ja"),
+            ..base
+        },
+        ShapeStyle {
+            language: Some("ar"),
+            ..base
+        },
+        ShapeStyle {
+            letter_spacing: 1.0,
+            ..base
+        },
+        ShapeStyle {
+            word_spacing: 1.0,
+            ..base
+        },
+    ];
+
+    // A text all in one of them is none of the others'.
+    let mut shaped = Vec::new();
+    for style in &styles {
+        let input = ShapeInput::single("aaa bbb", style, AnalysisOptions::default());
+        shaped.push(shaper.shape(&mut fonts, &input));
+        assert_eq!(shaper.stats().layouts_reused, 0, "{style:?}");
+    }
+    for (index, style) in styles.iter().enumerate() {
+        let input = ShapeInput::single("aaa bbb", style, AnalysisOptions::default());
+        let again = shaper.shape(&mut fonts, &input);
+        assert_eq!(shaper.stats().layouts_reused, index + 1, "{style:?}");
+        assert!(Arc::ptr_eq(&again, &shaped[index]), "{style:?}");
+    }
+
+    // And a text with a run in another of them isn't the text all in the
+    // first: the two runs aren't taken for one.
+    let reused = shaper.stats().layouts_reused;
+    for other in &styles[1..] {
+        let pair = [base, *other];
+        let input = styled("aaa bbb", &pair, &[0, 0, 0, 0, 1, 1, 1]);
+        let result = shaper.shape(&mut fonts, &input);
+        assert_eq!(shaper.stats().layouts_reused, reused, "{other:?}");
+        assert!(!Arc::ptr_eq(&result, &shaped[0]), "{other:?}");
+    }
+}
+
+#[test]
+fn runs_of_styles_alike_are_one_run_however_they_are_numbered() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let a = ShapeStyle::new(&lato, 20.0);
+    let b = ShapeStyle {
+        font_weight: FontWeight::BOLD,
+        ..a
+    };
+    let text = "aaa bbb";
+
+    let first = shaper.shape(&mut fonts, &styled(text, &[a, b], &[0, 0, 0, 0, 1, 1, 1]));
+    assert_eq!(shaper.stats().layouts_reused, 0);
+
+    // The same two runs, under other numbers: each run in several styles
+    // alike, the styles in another order, a number past the last style
+    // (taken for the first).
+    let alike: [(&[ShapeStyle<'_>], [u32; 7]); 4] = [
+        (&[a, a, b, b], [0, 1, 1, 0, 2, 3, 2]),
+        (&[b, a], [1, 1, 1, 1, 0, 0, 0]),
+        (&[a, b], [9, 0, 0, 0, 1, 1, 1]),
+        (&[a, b, a, b], [0, 2, 0, 2, 1, 3, 3]),
+    ];
+    for (index, (styles, indices)) in alike.into_iter().enumerate() {
+        let again = shaper.shape(&mut fonts, &styled(text, styles, &indices));
+        assert_eq!(shaper.stats().layouts_reused, index + 1, "{indices:?}");
+        assert!(Arc::ptr_eq(&again, &first), "{indices:?}");
+    }
+
+    // Runs that end elsewhere, or more of them, are another text: the
+    // second run a character earlier, the first style back after the
+    // second, the second style all the way to the end and then alike.
+    let reused = shaper.stats().layouts_reused;
+    let others: [(&[ShapeStyle<'_>], [u32; 7]); 3] = [
+        (&[a, b], [0, 0, 0, 1, 1, 1, 1]),
+        (&[a, b, a], [0, 0, 0, 0, 1, 1, 2]),
+        (&[a, b, b], [0, 0, 1, 1, 1, 2, 2]),
+    ];
+    for (styles, indices) in others {
+        let result = shaper.shape(&mut fonts, &styled(text, styles, &indices));
+        assert_eq!(shaper.stats().layouts_reused, reused, "{indices:?}");
+        assert!(!Arc::ptr_eq(&result, &first), "{indices:?}");
+    }
+    // The last of them, with its second run numbered as one.
+    let _ = shaper.shape(&mut fonts, &styled(text, &[a, b], &[0, 0, 1, 1, 1, 1, 1]));
+    assert_eq!(shaper.stats().layouts_reused, reused + 1);
+}
+
+#[test]
+fn styles_for_fewer_characters_than_the_text_has_are_another_text() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let style = ShapeStyle::new(&lato, 20.0);
+    let text = "aaa bbb";
+
+    let whole = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 7]));
+    // No numbers at all: every character in the first style, the same text.
+    let unnumbered = shaper.shape(&mut fonts, &styled(text, &[style], &[]));
+    assert!(Arc::ptr_eq(&whole, &unnumbered));
+    // More numbers than characters: the rest aren't read.
+    let longer = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 9]));
+    assert!(Arc::ptr_eq(&whole, &longer));
+    assert_eq!(shaper.stats().layouts_reused, 2);
+
+    let short = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 3]));
+    assert_eq!(shaper.stats().layouts_reused, 2);
+    assert!(!Arc::ptr_eq(&whole, &short));
+    let short_again = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 3]));
+    assert!(Arc::ptr_eq(&short, &short_again));
+}
+
+#[test]
+fn the_cache_starts_over_past_so_many_characters() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let style = ShapeStyle::new(&lato, 20.0);
+    // Characters, not bytes: each of these is two bytes.
+    let most: String = "\u{e9}\u{e9}\u{e9} ".repeat(1 << 16);
+    let all_but_one = &most[..most.len() - 1];
+    assert_eq!(all_but_one.chars().count(), (1 << 18) - 1);
+
+    // One character short of all it holds, and one more: both stay.
+    let long = ShapeInput::single(all_but_one, &style, AnalysisOptions::default());
+    let one = ShapeInput::single("a", &style, AnalysisOptions::default());
+    let first = shaper.shape(&mut fonts, &long);
+    let _ = shaper.shape(&mut fonts, &one);
+    let again = shaper.shape(&mut fonts, &long);
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(shaper.stats().layouts_reused, 1);
+
+    // One more than it holds: everything goes, this one stays.
+    let another = ShapeInput::single("b", &style, AnalysisOptions::default());
+    let _ = shaper.shape(&mut fonts, &another);
+    let _ = shaper.shape(&mut fonts, &another);
+    assert_eq!(shaper.stats().layouts_reused, 2);
+    let anew = shaper.shape(&mut fonts, &long);
+    assert_eq!(shaper.stats().layouts_reused, 2);
+    assert!(!Arc::ptr_eq(&first, &anew));
 }

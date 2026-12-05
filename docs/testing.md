@@ -74,8 +74,10 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | selector 快速比對（`style` 的 `covered`、`EasySelector`、`subject_bloom`、`key_bits`） | 每次 `covered` 命中、`EasySelector` 真假結果與 `subject_bloom` 拒絕皆以無副作用的 `StyleElement::verify_only` 跑完整 `matches_selector` 核對；`key_bits` 跳桶則斷言對應桶表確實無該鍵 |
 | descendant invalidation set（`style`：屬性、state 改了只重算 set 找到的後代） | 以前會重算整棵子樹、set 跳過的元素，不帶動畫的重新 cascade 一次（不設 selector 旗標），比對 style 和 pseudo-element 的 style 相同；為了檢查才往下走的元素不套用任何 set，和 release build 重算的範圍一樣 |
 | stylesheet 改動只重算特徵找到的元素（`style` 的 `rule_set_invalidation`） | 沒被找到、也沒有因為別的原因重算的元素（規則變了的 tree scope 裡的），逐一比對多了、少了的規則，確認一條都不符合 |
-| shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對 |
+| shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對；命中時連文字的分析也重做一次比對（命中不分析，沿用存下的） |
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |
+| 記住的第一個可用字型（`text` 的 `FontContext::first_available_font`） | 用了記住的答案時，也跑一次 query，比對 family、字型、index 和 synthesis |
+| 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | 斷行機會的快速表（`text` 的 `analysis::line_table`） | 預設斷行規則下每段也跑一次完整的 ICU4X `LineSegmenter` 比對斷行點 |
 | 清單的編號和 CSS counters（`layout`） | 每次建完、更新完也跑一次整份文件的 pass，比對每個 marker 和 `counter()` 的文字 |
 | 瀏覽器 UI 的 view 留著的錄製（`ui` 的 `ViewTree::paint`） | 每次 paint 之後每個 view 重錄一次，比對和留著的相同（改了卻沒要求重畫的 view 會被找到）；`ui` 自己數 paint 次數的測試關掉它（`set_check_recordings`） |

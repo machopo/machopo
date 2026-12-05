@@ -2,7 +2,7 @@
 //!
 //! Splits LTR segments on spaces (`' '`) and inline objects (`'\u{FFFC}'`) at
 //! grapheme boundaries, caches shaped words by `(options_id, word_text,
-//! char_font_styles)`, and inspects each font's GSUB/GPOS/`kern` tables via
+//! font_style_id)`, and inspects each font's GSUB/GPOS/`kern` tables via
 //! [`space_reach`] so words whose glyphs interact with an adjacent space are
 //! transparently reshaped together as one run.
 
@@ -27,8 +27,9 @@ const MAX_WORDS: usize = 1 << 15;
 /// Maximum distinct shaping option sets before resetting options + words.
 const MAX_OPTIONS: usize = 1 << 12;
 
-/// Cached word shapings keyed by text, per-character font-style IDs, and
-/// shaping options.
+/// Cached word shapings keyed by text, the font-style ID of the word's
+/// characters (a word is all in one style: segments end where the style
+/// does), and shaping options.
 pub(crate) struct Words {
     pub(crate) enabled: bool,
     buckets: FxHashMap<u64, Vec<Word>>,
@@ -44,7 +45,7 @@ pub(crate) struct Words {
 struct Word {
     options: u32,
     text: Box<str>,
-    styles: Box<[u32]>,
+    style: u32,
     runs: Box<[WordRun]>,
     glyphs: Box<[HarfGlyph]>,
 }
@@ -153,11 +154,11 @@ impl Words {
         self.fonts.get(&(font.blob.id(), font.index))
     }
 
-    fn hash_key(&self, options: u32, text: &str, styles: &[u32]) -> u64 {
+    fn hash_key(&self, options: u32, text: &str, style: u32) -> u64 {
         let mut state = self.hasher.build_hasher();
         options.hash(&mut state);
+        style.hash(&mut state);
         text.hash(&mut state);
-        styles.hash(&mut state);
         state.finish()
     }
 
@@ -165,13 +166,13 @@ impl Words {
         &self,
         options: u32,
         text: &str,
-        styles: &[u32],
+        style: u32,
     ) -> Option<(&[WordRun], &[HarfGlyph])> {
-        let hash = self.hash_key(options, text, styles);
+        let hash = self.hash_key(options, text, style);
         let bucket = self.buckets.get(&hash)?;
         bucket
             .iter()
-            .find(|w| w.options == options && &*w.text == text && &*w.styles == styles)
+            .find(|w| w.options == options && w.style == style && &*w.text == text)
             .map(|w| (&*w.runs, &*w.glyphs))
     }
 
@@ -179,7 +180,7 @@ impl Words {
         &mut self,
         options: u32,
         text: &str,
-        styles: &[u32],
+        style: u32,
         runs: Vec<WordRun>,
         glyphs: &[HarfGlyph],
     ) {
@@ -187,11 +188,11 @@ impl Words {
             self.buckets.clear();
             self.word_count = 0;
         }
-        let hash = self.hash_key(options, text, styles);
+        let hash = self.hash_key(options, text, style);
         self.buckets.entry(hash).or_default().push(Word {
             options,
             text: text.into(),
-            styles: styles.into(),
+            style,
             runs: runs.into(),
             glyphs: glyphs.into(),
         });
