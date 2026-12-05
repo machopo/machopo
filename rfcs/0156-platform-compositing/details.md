@@ -1,6 +1,6 @@
 # RFC 0156 的細節：Viz 平台視窗合成與系統真實 VSync
 
-這份是 `README.md` 的技術補充，集中記錄：(1) 2026-12-04 `main`（`c6049e63`）現況盤點；(2) Chrome（Chromium）與 Ladybird 三平台視窗合成與 VSync 逐項對照；(3) `viz_platform` 介面與 `VizCompositorThread`／`CrGpuMain` 雙執行緒狀態機草案；(4) 設計選項完整比較與 Chromium 類別對照。結論與定案以 `README.md` 為準。
+這份是 `README.md` 的技術補充，集中記錄：(1) 2026-12-04 `main`（`c6049e63`）現況盤點；(2) Chrome（Chromium）與 Ladybird 三平台視窗合成與 VSync 逐項對照；(3) `viz_platform` 介面與 `VizCompositorThread`／`CrGpuMain` 雙執行緒狀態機草案；(4) 設計選項完整比較與 Chromium 類別對照。第 1、3、4 節是開工前的盤點和草案，留著當時的樣子：各段實際怎麼做（例如 macOS 只用 `CADisplayLink`、Linux 用子 surface）以 `README.md` 的「詳細設計」和「已決定的事項」為準。
 
 ---
 
@@ -156,10 +156,10 @@ pub trait PlatformPresenter: Send + 'static {
 - **VSync**：偵測到 `RawDisplayHandle::Wayland` 時，直接掛 `wl_surface.frame` callback（需在獨立或共用 Wayland event queue 上正確 dispatch，且只在有 client 請求 `BeginFrame` 時掛下一個 callback，避免閒置空轉）；若環境為 X11、XWayland 或 headless，自動退回 `SoftwareVSyncSource`。
 - **與 `winit` 0.30 的邊界**：
   - `winit` 0.30（`smithay-client-toolkit`）控制主視窗的 `xdg_toplevel` 與 `xdg_surface.ack_configure`。
-  - 第 4 段先在 Fedora／Ubuntu Wayland 實機做小原型比較兩種做法：
+  - 第 4 段開工前在 Fedora Wayland 實機做了小原型比較兩種做法（選了 L2，實作見 `README.md` 的「詳細設計」第 4 節）：
     - **方案 L1**：沿用主 `wl_surface` 搭配 `wl_surface.frame` VSync、修掉 `RedrawRequested → ForceRedraw` 與 `Outdated` 原地重試；
     - **方案 L2**：在父 `wl_surface` 下建立自有 `wl_subsurface` + `wp_viewport` 承接 `wgpu` Vulkan surface（避開與 `winit` 父 surface 搶 commit），同時特別驗證半透明視窗 compositor（如 Hyprland）不出現舊幀殘影、分數縮放（133% / 150%）與 `ASKED_SIZE_KEPT` 真視窗情境全數通過。
-  - 依 `2C`，若實測 `vkCreateSwapchainKHR` 耗時仍是主要瓶頸，再單獨評估 Vulkan `VK_EXT_external_memory_dma_buf` + `zwp_linux_dmabuf_v1` BufferQueue。
+  - 依 `2C`，若實測 `vkCreateSwapchainKHR` 耗時仍是主要瓶頸，再單獨評估 Vulkan `VK_EXT_external_memory_dma_buf` + `zwp_linux_dmabuf_v1` BufferQueue；實測不是（下面的數字），沒有做。Hyprland 等半透明視窗的 compositor 沒有環境，沒有驗。
 - **原型的結果**（2026-12-05，Fedora 45、GNOME 51 Mutter、Radeon 890M RADV、Mesa 26.2.8、60 Hz、縮放 1.3333；選了 L2，理由見 `README.md` 的決定 4.1–4.4）：
   - compositor 有的 globals：`wl_compositor` 6、`wl_subcompositor` 1、`wp_viewporter` 1、`wp_single_pixel_buffer_manager_v1` 1、`wp_presentation` 2、`wp_fractional_scale_manager_v1` 1、`wp_fifo_manager_v1` 1、`wp_commit_timing_manager_v1` 1、`zwp_linux_dmabuf_v1` 5；沒有 `zxdg_decoration_manager_v1`。
   - `winit` 0.30.13 的 Wayland 後端（讀原始碼）：有 `wp_viewporter` 就在主 surface 建 `wp_viewport`，resize 時 `set_destination(視窗邏輯大小)`＋`set_window_geometry`（pending）；初始 commit 之後自己不再 commit 主 surface，靠 app 的 present；`ack_configure` 立刻回；`request_inner_size` 立刻套用。

@@ -1,7 +1,8 @@
 # RFC 0156：Viz 平台視窗合成與系統真實 VSync
 
 - 開始日期：2026-12-04
-- 狀態：🚧 進行中（2026-12-04 完成第 1、2 段；2026-12-05 完成第 3 段 macOS 與第 4 段 Linux；四段都做完，還沒收尾和 merge）
+- 狀態：✅ 已完成：2026-12-05（四段：跨平台底座、Windows DirectComposition、macOS Core Animation、Linux Wayland；驗收結果見 `progress.md`）
+- 進度和驗收：`progress.md`
 - 細節：`details.md`
 
 承接 [RFC 0155](../0155-smooth-resize/README.md) 的純管線底座，將 Viz 的呈現輸出與系統真實顯示器 VSync 原生接軌至 Windows（DirectComposition）、macOS（Core Animation）與 Linux（Wayland，X11 保留退路），並將阻塞式 GPU 呈現移出 `VizCompositorThread` 排程迴圈，徹底解決三平台連續 resize 時的畫面拉伸、邊緣黑閃、高刷新率（120Hz+）跟手度不足與 swapchain 重建反咬排程問題。
@@ -11,10 +12,10 @@
 本份在維持純 Rust 自繪 Chrome UI（`crates/ui` + `crates/shell`）與嚴格 renderer OS sandbox 的前提下，依五項已確認的架構決定推進：
 
 1. **獨立安全邊界 `viz_platform`（`1A`）**：新增職責單一的小 crate `viz_platform` 隔離全部平台呈現與 VSync 的 `unsafe` 程式碼（附專屬 `soundness.md` 並納入 `scripts/sanity.py` 白名單），只接受標準 `raw-window-handle` 原生 handle、**嚴格禁止依賴 `winit`**，讓 `viz`、`shell`、`browser` 維持 100% safe Rust，且未來替換 `winit` 時 `viz_platform` 可零改動沿用。
-2. **統一 `PlatformPresenter` 抽象，先以原生層注入 `wgpu::Surface` 打通三平台、再按實測局部升級 BufferQueue（`2C`）**：上層 `WgpuRenderer` 只透過 `viz_platform::PlatformPresenter` 呈現；先以 `SurfaceTargetUnsafe` 注入自有原生層（macOS `CAMetalLayer`、Windows `IDCompositionVisual`、Linux Wayland surface/subsurface）快速消除拉伸與對齊真實 VSync，實測若某平台仍受 `ResizeBuffers` / `vkCreateSwapchainKHR` 拖累，再單獨把該平台的 presenter 升級為超額 swapchain `SetSourceSize` 或 `wgpu-hal` BufferQueue。
+2. **統一 `PlatformPresenter` 抽象，先以原生層注入 `wgpu::Surface` 打通三平台、再按實測局部升級 BufferQueue（`2C`）**：上層 `WgpuRenderer` 只透過 `viz_platform::PlatformPresenter` 呈現；先以 `SurfaceTargetUnsafe` 注入自有原生層（macOS `CAMetalLayer`、Windows `IDCompositionVisual`、Linux Wayland surface/subsurface）快速消除拉伸與對齊真實 VSync，實測若某平台仍受 `ResizeBuffers` / `vkCreateSwapchainKHR` 拖累，再單獨把該平台的 presenter 升級為超額 swapchain `SetSourceSize` 或 `wgpu-hal` BufferQueue。實測之後三個平台都停在第一步：Windows 的 `SetSourceSize` 留在「之後的可能」，Linux 的 swapchain 重建夠快（決定 4.4），macOS 沒有這個問題。
 3. **純主題底色層＋單一內容層，預留多層 OS 合成樹擴展（`3A`）**：由系統合成器直接鋪滿與 Light/Dark 主題一致的純色背景層消除放大瞬間黑邊／透底，Chrome UI 與網頁內容維持由 Viz 合成至單一內容層，不破壞側邊欄圓角卡片、`over_surfaces`（`<select>`、popup 氣泡、收合浮出側邊欄）與 `--window` 截圖讀回，介面設計預留日後疊加多層 `OverlayProcessor` 的擴展點。
-4. **三平台真實 `VSyncSource`、`BeginFrameArgs` 攜帶 `interval`/`deadline` 與 `VizCompositorThread`／`CrGpuMain` 雙執行緒分離（`4A`）**：以系統真實 VSync（Windows `DCompositionWaitForCompositorClock`、macOS `CVDisplayLink`/`CADisplayLink`、Linux Wayland `wl_surface.frame`，X11／headless 維持 `advance_interval` 軟體計時器）驅動 Viz 節拍與動態 commit deadline；導入精簡 `DisplayScheduler`（`pending_swaps` 防積壓）並將阻塞式 GPU 上傳／swapchain 重建／present 拆至獨立 `CrGpuMain` 執行緒，不讓驅動阻塞卡死 `BeginFrame` 派發與 `FrameTokenChanged` 解除背壓。
-5. **分四段依序落地（`5A`）**：第 1 段先做跨平台底座與止血（`viz_platform` 骨架、雙執行緒分離、精簡 `DisplayScheduler`、修掉無條件 `RedrawRequested → ForceRedraw` 與 `Outdated` 丟幀），接著依序推進第 2 段 Windows、第 3 段 macOS、第 4 段 Linux Wayland（＋X11 退路），每段獨立驗收與階段 merge。
+4. **三平台真實 `VSyncSource`、`BeginFrameArgs` 攜帶 `interval`/`deadline` 與 `VizCompositorThread`／`CrGpuMain` 雙執行緒分離（`4A`）**：以系統真實 VSync（Windows `DCompositionWaitForCompositorClock`、macOS 14+ `CADisplayLink`、Linux Wayland `wl_surface.frame`，X11／headless 維持 `advance_interval` 軟體計時器）驅動 Viz 節拍與動態 commit deadline；導入精簡 `DisplayScheduler`（`pending_swaps` 防積壓）並將阻塞式 GPU 上傳／swapchain 重建／present 拆至獨立 `CrGpuMain` 執行緒，不讓驅動阻塞卡死 `BeginFrame` 派發與 `FrameTokenChanged` 解除背壓。
+5. **分四段依序落地（`5A`）**：第 1 段先做跨平台底座與止血（`viz_platform` 骨架、雙執行緒分離、精簡 `DisplayScheduler`、修掉無條件 `RedrawRequested → ForceRedraw` 與 `Outdated` 丟幀），接著依序推進第 2 段 Windows、第 3 段 macOS、第 4 段 Linux Wayland（＋X11 退路），每段在對應的實機上獨立驗收。
 
 ## 動機
 
@@ -49,8 +50,8 @@
 
 要解決的 `docs/limitations.md` 的限制：
 
-- 「Compositor、layer 和 input」中「視窗模式的 `BeginFrame` 照固定的 16.7 ms，不跟 vsync；headless 一回答就送下一個」改寫為已對齊三平台系統真實 VSync（X11 與 headless 維持既有模式）。
-- 「Viz、GPU 和記憶體」中「Viz 呈現輸出尚未與各作業系統的原生視窗合成器與真實顯示器 VSync 接軌……」於四段全數完成後刪除（各段完成時逐步縮減至剩餘平台）。
+- 「Compositor、layer 和 input」中「視窗模式的 `BeginFrame` 照固定的 16.7 ms，不跟 vsync；headless 一回答就送下一個」：改寫成跟三個平台的系統 VSync，只列出仍用計時器的情況（macOS 13 以下、X11、缺協定的 Wayland compositor）。
+- 「Viz、GPU 和記憶體」中「Viz 呈現輸出尚未與各作業系統的原生視窗合成器與真實顯示器 VSync 接軌……」：改寫成接上之後還沒做到的幾項（每次改變大小仍重建 swapchain、X11 與缺協定的 compositor 的退路、Wayland 的 `ack_configure` 不在自己手上、只驗過的環境）。
 
 ## 設計概要
 
@@ -58,7 +59,7 @@
 
 - **macOS（含 120 Hz ProMotion）**：拖拉視窗邊緣時文字與工具列不再被拉扁彈回，放大空隙顯示平順主題底色，捲動、動畫與拖曳幀率對齊真實顯示器更新率（120 Hz）。
 - **Windows 11（含高刷新率／多螢幕）**：拖拉視窗邊緣與折返點無 DWM 拉伸、無黑邊閃爍，對齊系統 Compositor Clock 真實更新率，且 `ResizeBuffers` 不再反咬卡死排程器。
-- **Linux（Wayland，X11 保留退路）**：Wayland 幀提交對齊 `wl_surface.frame` 真實刷新率，不再因 `Outdated` 丟幀或盲目 `ForceRedraw` 抽搐，縮放視覺更穩定。
+- **Linux（Wayland，X11 保留退路）**：Wayland 上拖拉視窗邊緣時畫面不再被拉成新的大小，放大的空隙先補主題底色，節拍對齊 compositor 的 `wl_surface.frame`；不再因 `Outdated` 丟幀或盲目 `ForceRedraw` 抽搐。X11 維持原本的呈現和 60 Hz 計時器。
 
 對維護 `viz_platform`、`viz`、`compositor`、`shell` 的開發者而言：
 
@@ -73,7 +74,7 @@
 ### 1. Crate 邊界與 `unsafe` 隔離（決定 1：`1A`）
 
 - 新增 workspace member `viz_platform`（對應 Chromium 的 `//ui/gfx`、`//ui/gl`、`//components/viz/service/display_embedder` 平台層）：
-  - 依賴：`base`、`gfx`、`raw-window-handle`、`wgpu`（必要時加上特定平台 `wgpu-hal`）、`tracing`，以及各平台條件依賴（Windows：`windows`／`windows-sys`；macOS：`objc2`、`objc2-app-kit`、`objc2-quartz-core`、`objc2-metal`、`objc2-core-video`；Linux：`wayland-client`、`wayland-protocols`）——多數已在 `Cargo.lock` 中。
+  - 依賴：`base`、`gfx`、`raw-window-handle`、`wgpu`（必要時加上特定平台 `wgpu-hal`）、`tracing`，`crossbeam-channel`，以及各平台條件依賴（Windows：`windows`；macOS：`objc2`、`objc2-app-kit`、`objc2-core-foundation`、`objc2-core-graphics`、`objc2-foundation`、`objc2-quartz-core`；Linux：`wayland-backend`、`wayland-client`、`wayland-protocols`、`rustix`）——全部已在 `Cargo.lock` 中，沒有新增外部 crate。
   - **嚴格禁止依賴 `winit`、`browser`、`renderer`、`dom`、`shell`**，於 `scripts/sanity.py` 的 `deps` 檢查強制守住。
   - `scripts/sanity.py` 的 `UNSAFE_ALLOWED` 新增 `viz_platform` crate root 與測試目錄；建立 `viz_platform` 專屬 `soundness.md`（比照 `crates/bindings/soundness.md` 與 `crates/ipc/soundness.md` 記錄平台 handle 生命週期、執行緒歸屬、Drop 順序與每處 `unsafe` 論證）。
   - `crates/viz`、`crates/shell`、`crates/browser` 維持 `unsafe_code = "deny"`。
@@ -91,7 +92,8 @@
     - `set_background_color(&mut self, color: Color)`：同步 Light/Dark 主題底色至 OS 合成器底色層（`CALayer.backgroundColor` / DComp 純色 `IDCompositionVisual`），使放大瞬間未覆蓋區域為平順主題底色。
     - `acquire_target(&mut self, device: &wgpu::Device) -> Result<FrameTarget, PresentError>`：對 `CurrentSurfaceTexture::Outdated` 於當幀自動 `reconfigure()` 並重試一次，不再白白丟棄整張已準備好的幀；回傳可渲染的 `wgpu::Texture` 介面（隱藏底層是 `wgpu::SurfaceTexture` 或未來升級的 `wgpu-hal` BufferQueue texture）。
     - `present(&mut self, queue: &wgpu::Queue, target: FrameTarget)`：提交呈現並於需要時執行 OS 原子提交（例如 `IDCompositionDevice::Commit()`）。
-    - `recreate_after_device_lost(&mut self, ...)`：相容 `about:gpucrash` 與 WARP／lavapipe CPU adapter。
+    - `prepare_for_device_lost(&mut self, instance)` 與 `configure_for_device(...)`：GPU device 遺失後在同一個原生層上原地重建 surface 並重新設定，相容 `about:gpucrash` 與 WARP／lavapipe CPU adapter。
+    - `flush_background(...)`：沒有新的一幀時也把換過的底色送給系統合成器（深淺色切換）。
   - 視窗建立時由 `crates/shell/src/window.rs` 在 UI 執行緒透過 `raw-window-handle` 交給 `viz_platform` 建立原生宿主物件（各平台對 UI thread 建層的要求於 `soundness.md` 明確規範）。
 
 ### 3. `VizCompositorThread` 與 `CrGpuMain` 雙執行緒分離與精簡 `DisplayScheduler`（決定 4：`4A`）
@@ -111,15 +113,15 @@
   - `crates/shell/src/window.rs`：收到 `WindowEvent::RedrawRequested` 時，不再於互動 resize 等待同步期間無條件送 `DisplayMsg::ForceRedraw`（僅於視窗初次呈現、從最小化／遮擋恢復、或確實需要補畫時要求重繪）。
   - `crates/viz/src/wgpu_renderer.rs`：修正 `CurrentSurfaceTexture::Outdated` 直接 `return Err(CopyFailure::NotDrawn)` 丟幀行為，改為原地 `reconfigure()` 並重試一次 `get_current_texture()`。
 
-### 4. 三平台原生接軌設計（第 2–4 段，每段開始前確認細項）
+### 4. 三平台原生接軌設計（第 2–4 段）
 
 - **第 2 段 — Windows（DirectComposition + Compositor Clock）**：
   - 視窗啟用 `WS_EX_NOREDIRECTIONBITMAP`（透過 `with_no_redirection_bitmap(true)` 避免 `winit` `hbrBackground = NULL` 冗餘黑色 GDI redirection surface；設 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時自動關閉以配合 RenderDoc 等 HWND 除錯工具）。
   - `viz_platform::windows` 以 `LoadLibraryW`／`GetProcAddress` 動態載入 `dcomp.dll`（不產生靜態匯入，保護 renderer AppContainer sandbox），建立並持有 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ `root_visual` →（底層 1×1 DX12 `bg_visual` 配 `IDCompositionScaleTransform(32768, 32768)`＋`NearestNeighbor` 繪製主題底色，僅於啟動、Light/Dark 主題切換與 device lost 重建時重畫一次；上層 `content_visual` 透過 `SurfaceTargetUnsafe::CompositionVisual` 交給 `wgpu`，DX12 `CreateSwapChainForComposition` + `CompositeAlphaMode::Opaque` + 硬體 VSync 下 `PresentMode::Mailbox`／軟體 VSync 下 `AutoVsync`，並於 `CrGpuMain` 原地重建 device lost swapchain）。
-  - `VSyncSource` 採用獨立 `VizVSyncWin` 執行緒呼叫 Windows 11 的 **`DCompositionWaitForCompositorClock`**（搭配手動重設 Win32 event 實現 0% 閒置休眠與即時關閉，並於喚醒首拍及每 60 拍查 `DwmGetCompositionTimingInfo` 取得精確刷新週期；不支援或失敗時依序退回 `IDXGIOutput::WaitForVBlank` 與軟體 60 Hz），自動追蹤高刷新率與多螢幕；實測完若 `ResizeBuffers()` 尖峰在拆開 `CrGpuMain` 後仍造成可見卡頓，依 `2C` 評估升級超額 swapchain + `IDXGISwapChain2::SetSourceSize`。
+  - `VSyncSource` 採用獨立 `VizVSyncWin` 執行緒呼叫 Windows 11 的 **`DCompositionWaitForCompositorClock`**（搭配手動重設 Win32 event 實現 0% 閒置休眠與即時關閉，並於喚醒首拍及每 60 拍查 `DwmGetCompositionTimingInfo` 取得精確刷新週期；不支援或失敗時依序退回 `IDXGIOutput::WaitForVBlank` 與軟體 60 Hz），自動追蹤高刷新率與多螢幕。`ResizeBuffers()` 仍在每次改變大小時呼叫：實機驗收後決定不在這一份追加超額 swapchain + `IDXGISwapChain2::SetSourceSize`（「之後的可能」）。
 - **第 3 段 — macOS（Core Animation + `CADisplayLink`）**：
   - `viz_platform::macos` 維持 layer-backed `NSView`（`wantsLayer = YES`），於 `root_layer` 下建立並掛載自有 `CAMetalLayer` 子類（以 KVO 即時同步 `root_layer` 的 `bounds` 與真實螢幕 `contentsScale`，不受 `--scale` 覆寫影響），依 `contentsAreFlipped()` 設為視覺左上角 `contentsGravity`（消除 `WinitView::isFlipped == true` 下預設 `kCAGravityResize` 拉伸）、設定 `actions = NSNull` 字典與顯式 `CATransaction::setDisableActions(true)` 徹底關閉隱式動畫，並將主題底色同步至 `CAMetalLayer`、`root_layer` 與初始 `NSWindow`（每幀底色 GPU 開銷為 0）。
-  - 透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`（`CompositeAlphaMode::Opaque`、`presentsWithTransaction = false`、預設 `PresentMode::Fifo`／`displaySyncEnabled = true`，實測若出現雙重 VSync 卡拍再對照 `Immediate`），並支援 Metal 原地 `about:gpucrash` 重建。
+  - 透過 `SurfaceTargetUnsafe::CoreAnimationLayer` 交給 `wgpu`（`CompositeAlphaMode::Opaque`、`presentsWithTransaction = false`、預設 `PresentMode::Fifo`／`displaySyncEnabled = true`；實機驗收沒有出現雙重 VSync 卡拍，沒有改用 `Immediate`），並支援 Metal 原地 `about:gpucrash` 重建。
   - `VSyncSource` 採用 macOS 14+ **`CADisplayLink`**（由 `NSView::displayLinkWithTarget:selector:` 建立，依螢幕 `NSScreen::maximumFramesPerSecond` 配置 `preferredFrameRateRange` 協商 ProMotion／高刷更新率並自動追蹤跨螢幕移動），移交至獨立 `VizVSyncMac` 背景 `CFRunLoop`/`NSRunLoop` 執行緒（閒置 `setPaused(true)` 0% CPU、關窗 `invalidate()` + `CFRunLoopStop` 零死鎖）；每拍以 `targetTimestamp - timestamp`（退回 `duration`）更新 `BeginFrameArgs.interval_ms`，不支援（macOS 13 以下）或無顯示器環境自動退回 `SoftwareVSyncSource`。
 - **第 4 段 — Linux（Wayland 原生呈現與 `wl_surface.frame` + X11 退路）**：
   - **都有或都沒有**：`viz_platform::linux::create_wayland_window` 在視窗是 Wayland 的、而且 compositor 有 `wl_compositor`、`wl_subcompositor`、`wp_viewporter`、`wp_single_pixel_buffer_manager_v1` 時，一起建立 presenter 和 `VSyncSource`（`wp_presentation` 可有可無）；X11（含 XWayland）或缺任何一個時回 `Err`、不在視窗上留下東西，`shell` 退回既有的 `SurfacePresenter`＋60 Hz `SoftwareVSyncSource`。兩者分開退的組合（子 surface 配計時器、主 surface 配 frame callback）不做：present mode 的選擇和 commit 的排序都假設兩者同在。
@@ -146,7 +148,7 @@
 
 ### 分階段
 
-依決定 5（`5A`），每段開始前只確認該段「待決定」細項，完成並通過驗證後可獨立階段 merge 回 `main`：
+依決定 5（`5A`）分四段做，每段開始前只確認該段的細項。四段都做完了（第 1、2 段 2026-12-04，第 3、4 段 2026-12-05），各段的驗收和做過的檢查見 `progress.md`：
 
 1. **第 1 段（跨平台底座與止血）**：
    - 建立 `viz_platform` crate 骨架、`VSyncSource` / `PlatformPresenter` trait、`SoftwareVSyncSource`、專屬 `soundness.md` 與 `scripts/sanity.py` 規則；
@@ -156,10 +158,10 @@
    - 跑全套單元／整合／突變測試與真視窗情境確認零退步。
 2. **第 2 段（Windows DirectComposition + Compositor Clock）**：
    - 實作 `viz_platform` Windows 後端（`IDCompositionDevice` / `Target` / 底色 visual + 內容 visual、`WS_EX_NOREDIRECTIONBITMAP`、`DCompositionWaitForCompositorClock` + `WaitForVBlank` 退路）；
-   - Windows 11 實機以 RX 7900 XTX、WARP、`about:gpucrash` 與 release `MACHOPO_TRACE` 驗收；依實測結果決定是否追加 `IDXGISwapChain2::SetSourceSize` 超額 swapchain。
+   - Windows 11 實機以 RX 7900 XTX、WARP、`about:gpucrash` 與 release `MACHOPO_TRACE` 驗收；驗收後不追加 `IDXGISwapChain2::SetSourceSize` 超額 swapchain。
 3. **第 3 段（macOS Core Animation + `DisplayLink`）**：
-   - 實作 `viz_platform` macOS 後端（根 `CALayer` 主題底色 + 自有 `CAMetalLayer` 設 `kCAGravityTopLeft`／`contentsScale`、`CATransaction` 關隱式動畫、`CVDisplayLink`／`CADisplayLink`）；
-   - macOS（Apple Silicon，120 Hz ProMotion）實機驗收無拉伸、高刷流暢度、`about:gpucrash` 與 `--window` 情境。
+   - 實作 `viz_platform` macOS 後端（根 `CALayer` 主題底色 + 自有 `CAMetalLayer` 設 `kCAGravityTopLeft`／`contentsScale`、`CATransaction` 關隱式動畫、`CADisplayLink`）；
+   - macOS（Apple Silicon）實機驗收無拉伸、`about:gpucrash` 與 `--window` 情境（驗收機是 60 Hz，120 Hz ProMotion 沒有硬體可驗）。
 4. **第 4 段（Linux Wayland 原生呈現與 `wl_surface.frame` + X11 退路）**：
    - 先於 Linux Wayland 實機做小原型確認主 surface vs `wl_subsurface` + `wp_viewport` 與 `wl_surface.frame` 節拍（結果見決定 4.1–4.3）；
    - 實作 `viz_platform` Linux Wayland 後端與 X11 自動退路，於 Linux 實機驗收 `--window` 情境、分數縮放與拖拉流暢度；實測 swapchain 重建夠快，不做 DMA-BUF BufferQueue（決定 4.4）。
@@ -169,7 +171,7 @@
 - **新增一個允許 `unsafe` 的 crate（`viz_platform`）**：打破過去「`unsafe` 僅限 `bindings` 與 `ipc`」的兩項清單，須維護三平台 FFI 的 `soundness.md` 與跨平台人工審查清單；不過因嚴格隔離於獨立小 crate，不污染 `viz`、`shell`、`browser`。
 - **多一條 `CrGpuMain` 執行緒與（部分平台）一條 VSync 執行緒**：增加跨執行緒同步複雜度（`CreateSharedImage` 保序、`pending_swaps`、`CopyOutputRequest` 與 `about:gpucrash` 重建狀態機），必須靠決定性單元測試與 mutation test 嚴格守住。
 - **Linux Wayland 留在 `winit` 上仍有 `xdg_surface.ack_configure` 天花板**：在未替換 `winit` 前，主視窗的 `configure` 應答仍由 `winit` 內部的 `smithay-client-toolkit` 控制，無法完全複製 Chromium `WaylandWindow` 的延遲原子 `ack_configure`；但因 `viz_platform` 不依賴 `winit`，日後另開 RFC 替換視窗宿主時即可直接接上。
-- **跨平台實機驗收依賴三台不同作業系統機器**：第 2、3、4 段分別需在 Windows 11、macOS 與 Linux 實機編譯驗證，無法僅靠單一平台或無顯示器 CI 驗證真實呈現手感。
+- **跨平台實機驗收依賴三台不同作業系統機器**：第 2、3、4 段分別需在 Windows 11、macOS 與 Linux 實機編譯驗證，無法僅靠單一平台或無顯示器 CI 驗證真實呈現手感。三台驗收機都是 60 Hz，Linux 只有 GNOME：高更新率、多螢幕和其他 Wayland compositor 沒有驗過（`docs/test-gaps.md`）。
 
 ## 理由和其他做法
 
