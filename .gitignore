@@ -1,6 +1,7 @@
 /target
-# A prototype kept with an RFC is a Cargo project of its own.
-rfcs/**/target/
+# A Cargo project of its own kept in the tree (a prototype, a fuzz crate)
+# builds into its own.
+**/target/
 *.png
 !tests/**/*.png
 __pycache__/
