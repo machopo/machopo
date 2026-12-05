@@ -14,6 +14,7 @@ use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
 use rustc_hash::FxHashMap;
 use skrifa::MetadataProvider;
+use smallvec::SmallVec;
 
 use crate::font_families::{FontFallbackMap, FontFamily};
 use crate::font_service::{FontDataService, FontNames, ServedFonts};
@@ -231,7 +232,33 @@ pub struct FontContext {
     /// invalidate automatically.
     generation: u64,
     first_available: FirstAvailable,
+    metrics: KeptMetrics,
 }
+
+/// How many metrics are kept of each kind before all are dropped: a page has
+/// a few fonts at a few sizes.
+const MAX_METRICS: usize = 1 << 10;
+
+/// The metrics read of a face at a size, under its variation coordinates or
+/// its variation settings: a function of those alone (a blob's id is of its
+/// bytes), so one kept is never out of date. Every inline layout asks for
+/// those of its spans and runs, and reading them goes through several of the
+/// font's tables (Blink's `SimpleFontData` reads its `FontMetrics` when it is
+/// made).
+#[derive(Default)]
+struct KeptMetrics {
+    by_coords: FxHashMap<CoordsKey, ScaledMetrics>,
+    by_settings: FxHashMap<SettingsKey, ScaledMetrics>,
+    read: usize,
+}
+
+/// A blob's id, the face's index in it, the size's bits and the normalized
+/// variation coordinates.
+type CoordsKey = (u64, u32, u32, SmallVec<[i16; 4]>);
+
+/// A blob's id, the face's index in it, the size's bits and the variation
+/// settings: each an axis tag and its value's bits.
+type SettingsKey = (u64, u32, u32, SmallVec<[(u32, u32); 2]>);
 
 /// The most first available fonts kept before starting over: more styles
 /// than a page has.
@@ -294,6 +321,7 @@ impl FontContext {
             served: None,
             generation: 0,
             first_available: FirstAvailable::default(),
+            metrics: KeptMetrics::default(),
         }
     }
 
@@ -325,6 +353,7 @@ impl FontContext {
             served: None,
             generation: 0,
             first_available: FirstAvailable::default(),
+            metrics: KeptMetrics::default(),
         }
     }
 
@@ -469,6 +498,87 @@ impl FontContext {
         self.first_available.queries = self.first_available.queries.saturating_add(1);
         self.first_available.insert(families, attrs, found.clone());
         found
+    }
+
+    /// [`scaled_metrics`] of face `index` of `blob` at `size` px under the
+    /// normalized variation coordinates `coords`, read from the font the
+    /// first time it is asked for.
+    pub fn scaled_metrics(
+        &mut self,
+        blob: &Blob<u8>,
+        index: u32,
+        size: f32,
+        coords: &[i16],
+    ) -> ScaledMetrics {
+        let read = || {
+            let coords: SmallVec<[skrifa::instance::NormalizedCoord; 4]> = coords
+                .iter()
+                .map(|&bits| skrifa::instance::NormalizedCoord::from_bits(bits))
+                .collect();
+            scaled_metrics(blob.data(), index, size, &coords)
+        };
+        let key = (
+            blob.id(),
+            index,
+            size.to_bits(),
+            SmallVec::from_slice(coords),
+        );
+        if let Some(&kept) = self.metrics.by_coords.get(&key) {
+            debug_assert_eq!(kept, read(), "the metrics kept aren't the font's");
+            return kept;
+        }
+        let metrics = read();
+        self.metrics.read = self.metrics.read.saturating_add(1);
+        if self.metrics.by_coords.len() >= MAX_METRICS {
+            self.metrics.by_coords.clear();
+        }
+        self.metrics.by_coords.insert(key, metrics);
+        metrics
+    }
+
+    /// [`selected_font_metrics`] of `font` at `size` px with `variations`,
+    /// read from the font the first time it is asked for.
+    pub fn selected_font_metrics(
+        &mut self,
+        font: &SelectedFont,
+        size: f32,
+        variations: &[gfx::FontVariation],
+    ) -> ScaledMetrics {
+        // In the order they apply: the synthesized settings, then the
+        // style's.
+        let settings = font
+            .synthesis
+            .variation_settings()
+            .iter()
+            .map(|&(tag, value)| (u32::from_be_bytes(tag.to_be_bytes()), value.to_bits()))
+            .chain(
+                variations
+                    .iter()
+                    .map(|v| (u32::from_be_bytes(v.tag), v.value.to_bits())),
+            )
+            .collect();
+        let key = (font.blob.id(), font.index, size.to_bits(), settings);
+        if let Some(&kept) = self.metrics.by_settings.get(&key) {
+            debug_assert_eq!(
+                kept,
+                selected_font_metrics(font, size, variations),
+                "the metrics kept aren't the font's"
+            );
+            return kept;
+        }
+        let metrics = selected_font_metrics(font, size, variations);
+        self.metrics.read = self.metrics.read.saturating_add(1);
+        if self.metrics.by_settings.len() >= MAX_METRICS {
+            self.metrics.by_settings.clear();
+        }
+        self.metrics.by_settings.insert(key, metrics);
+        metrics
+    }
+
+    /// How many metrics were read from a font (not answered from the ones
+    /// kept) since the last call.
+    pub fn take_metrics_read(&mut self) -> usize {
+        std::mem::take(&mut self.metrics.read)
     }
 
     /// How many first available fonts were looked for among the fonts (not

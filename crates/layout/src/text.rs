@@ -17,8 +17,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use computed_style::{
-    ComputedStyle, Display, Hyphens, LengthPercentage, LengthPercentageOrAuto, LineHeight,
-    OverflowWrap, Position, PseudoId, Sides, TextAlign, TextTransform, UnicodeBidi,
+    ComputedStyle, Display, FontDescription, Hyphens, LengthPercentage, LengthPercentageOrAuto,
+    LineHeight, OverflowWrap, Position, PseudoId, Sides, TextAlign, TextTransform, UnicodeBidi,
     WhiteSpaceCollapse, WordBreak,
 };
 use gfx::NodeId;
@@ -46,6 +46,8 @@ use crate::inline::{
 pub struct TextContext {
     fonts: FontContext,
     shaper: ShapeContext,
+    /// How many font descriptions were converted for the shaper, for tests.
+    fonts_converted: usize,
 }
 
 impl TextContext {
@@ -75,6 +77,7 @@ impl TextContext {
         Self {
             fonts,
             shaper: ShapeContext::new(),
+            fonts_converted: 0,
         }
     }
 
@@ -101,6 +104,18 @@ impl TextContext {
     /// asks the system as it shapes.
     pub(crate) fn resolve_text(&mut self, text: &str) {
         self.fonts.resolve_text(text);
+    }
+
+    /// How many font descriptions inline contents converted for the shaper:
+    /// one for the spans of a content that share theirs, for tests.
+    pub fn fonts_converted_for_testing(&self) -> usize {
+        self.fonts_converted
+    }
+
+    /// How many font metrics were read from a font's tables (not answered
+    /// from the ones kept) since the last call, for tests.
+    pub fn take_font_metrics_read_for_testing(&mut self) -> usize {
+        self.fonts.take_metrics_read()
     }
 
     /// How many layouts took the shaping of one alike (the shaper keeps what
@@ -155,8 +170,9 @@ impl TextContext {
 /// U+FFFC OBJECT REPLACEMENT CHARACTER: an atomic inline in the text.
 const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
-/// Owned storage backing a [`ShapeStyle`] slice before calling the shaper.
-struct OwnedShapeStyle {
+/// Owned storage backing the [`ShapeStyle`]s and [`SpanFontSpec`]s of a font
+/// description: what the shaper takes of it.
+struct OwnedFont {
     families: Vec<FamilyId>,
     font_size: f32,
     font_weight: FontWeight,
@@ -164,28 +180,24 @@ struct OwnedShapeStyle {
     font_style: text::FontStyle,
     features: Vec<FontFeature>,
     variations: Vec<gfx::FontVariation>,
-    letter_spacing: f32,
-    word_spacing: f32,
 }
 
-impl OwnedShapeStyle {
-    fn from_css(fonts: &FontContext, style: &ComputedStyle) -> Self {
-        let converted = to_text_families(&style.font.family);
+impl OwnedFont {
+    fn from_css(fonts: &FontContext, font: &FontDescription) -> Self {
+        let converted = to_text_families(&font.family);
         let families = fonts.resolved_families(&converted).to_vec();
         Self {
             families,
-            font_size: style.font.size,
-            font_weight: FontWeight::new(style.font.weight),
-            font_width: FontWidth::from_ratio(style.font.stretch / 100.0),
-            font_style: to_text_style(style.font.style),
-            features: crate::font_features::features(&style.font),
-            variations: crate::font_features::variations(&style.font),
-            letter_spacing: style.rare_inherited.letter_spacing.unwrap_or(0.0),
-            word_spacing: style.rare_inherited.word_spacing,
+            font_size: font.size,
+            font_weight: FontWeight::new(font.weight),
+            font_width: FontWidth::from_ratio(font.stretch / 100.0),
+            font_style: to_text_style(font.style),
+            features: crate::font_features::features(font),
+            variations: crate::font_features::variations(font),
         }
     }
 
-    fn as_shape_style(&self) -> ShapeStyle<'_> {
+    fn as_shape_style(&self, letter_spacing: f32, word_spacing: f32) -> ShapeStyle<'_> {
         ShapeStyle {
             families: &self.families,
             font_size: self.font_size,
@@ -195,8 +207,8 @@ impl OwnedShapeStyle {
             features: &self.features,
             variations: &self.variations,
             language: None,
-            letter_spacing: self.letter_spacing,
-            word_spacing: self.word_spacing,
+            letter_spacing,
+            word_spacing,
         }
     }
 
@@ -210,6 +222,109 @@ impl OwnedShapeStyle {
             },
             variations: &self.variations,
         }
+    }
+}
+
+/// The letter and word spacing `style` asks the shaper for.
+fn spacing_of(style: &ComputedStyle) -> (f32, f32) {
+    (
+        style.rare_inherited.letter_spacing.unwrap_or(0.0),
+        style.rare_inherited.word_spacing,
+    )
+}
+
+/// Owned storage backing a [`ShapeStyle`] before calling the shaper.
+struct OwnedShapeStyle {
+    font: OwnedFont,
+    letter_spacing: f32,
+    word_spacing: f32,
+}
+
+impl OwnedShapeStyle {
+    fn from_css(fonts: &FontContext, style: &ComputedStyle) -> Self {
+        let (letter_spacing, word_spacing) = spacing_of(style);
+        Self {
+            font: OwnedFont::from_css(fonts, &style.font),
+            letter_spacing,
+            word_spacing,
+        }
+    }
+
+    fn as_shape_style(&self) -> ShapeStyle<'_> {
+        self.font
+            .as_shape_style(self.letter_spacing, self.word_spacing)
+    }
+}
+
+/// How many of the fonts made last a span's font description is looked for
+/// among: a few are in use at a time, and one made twice is only made twice.
+const FONTS_LOOKED_AT: usize = 8;
+
+/// The fonts of an inline content's spans and of the styles its text is
+/// shaped in. A font description is converted once for the spans that share
+/// it (an element's and its text's, and those of the elements that inherit
+/// it), where each span's and each run's had its own made.
+#[derive(Default)]
+struct SpanFonts {
+    fonts: Vec<OwnedFont>,
+    /// The description each of `fonts` is of. Compared, never read: the
+    /// styles are all borrowed for as long as the content is being made, so
+    /// no two of them are at one address.
+    descriptions: Vec<*const FontDescription>,
+    /// Each span's font, a number in `fonts`.
+    spans: Vec<u32>,
+    /// Each shaping style's font, letter spacing and word spacing.
+    shape_styles: Vec<(u32, f32, f32)>,
+}
+
+impl SpanFonts {
+    fn font(&mut self, fonts: &FontContext, style: &ComputedStyle) -> u32 {
+        let description = Arc::as_ptr(&style.font);
+        let from = self.descriptions.len().saturating_sub(FONTS_LOOKED_AT);
+        let made = self
+            .descriptions
+            .iter()
+            .skip(from)
+            .position(|&made| std::ptr::eq(made, description))
+            .map(|at| from.saturating_add(at));
+        let index = made.unwrap_or_else(|| {
+            self.descriptions.push(description);
+            self.fonts.push(OwnedFont::from_css(fonts, &style.font));
+            self.fonts.len().saturating_sub(1)
+        });
+        // A font per span at most: fewer than 2^32.
+        u32::try_from(index).unwrap_or(u32::MAX)
+    }
+
+    /// The next span is in `style`.
+    fn push_span(&mut self, fonts: &FontContext, style: &ComputedStyle) {
+        let font = self.font(fonts, style);
+        self.spans.push(font);
+    }
+
+    /// The number of a shaping style of `style`.
+    fn push_shape_style(&mut self, fonts: &FontContext, style: &ComputedStyle) -> u32 {
+        let id = u32::try_from(self.shape_styles.len()).unwrap_or(u32::MAX);
+        let font = self.font(fonts, style);
+        let (letter_spacing, word_spacing) = spacing_of(style);
+        self.shape_styles.push((font, letter_spacing, word_spacing));
+        id
+    }
+
+    fn shape_styles(&self) -> Vec<ShapeStyle<'_>> {
+        self.shape_styles
+            .iter()
+            .map(|&(font, letter_spacing, word_spacing)| {
+                self.fonts[font as usize].as_shape_style(letter_spacing, word_spacing)
+            })
+            .collect()
+    }
+
+    fn font_specs(&self) -> Vec<SpanFontSpec<'_>> {
+        self.spans
+            .iter()
+            .map(|&font| self.fonts[font as usize].as_font_spec())
+            .collect()
     }
 }
 
@@ -399,7 +514,7 @@ fn substitute_fragment(
     let mut cursor_x = 0.0_f32;
     for (run_index, run) in shaped.runs.iter().enumerate() {
         let font = &shaped.fonts[run.font_index];
-        let run_metrics = shaped.run_metrics(run_index);
+        let run_metrics = shaped.run_metrics_kept(&mut cx.fonts, run_index);
         if glyphs.is_empty() {
             let (ul_off, ul_size, st_off, st_size) = decoration_metrics(run_metrics, run.font_size);
             fragment.font = font.to_gfx_font();
@@ -1094,9 +1209,9 @@ impl InlineContent {
         // shaping style table, per-char style & line-break indices, and
         // non-atomic out-of-flow split offsets.
         let mut span_styles: Vec<SpanStyle> = Vec::new();
-        let mut span_owned_fonts: Vec<OwnedShapeStyle> = Vec::new();
-        let mut shape_styles_owned: Vec<OwnedShapeStyle> = Vec::new();
-        let mut push_span = |style: &ComputedStyle,
+        let mut span_fonts = SpanFonts::default();
+        let mut push_span = |span_fonts: &mut SpanFonts,
+                             style: &ComputedStyle,
                              parent: u32,
                              valign: VerticalAlign,
                              brush: u32,
@@ -1104,16 +1219,24 @@ impl InlineContent {
          -> u32 {
             let id = u32::try_from(span_styles.len()).unwrap_or(u32::MAX);
             span_styles.push(make_span_style(style, parent, valign, brush, block));
-            span_owned_fonts.push(OwnedShapeStyle::from_css(fonts, style));
+            span_fonts.push_span(fonts, style);
             id
         };
 
-        let root_span = push_span(container, 0, VerticalAlign::Baseline, 0, &cx.fonts);
-        shape_styles_owned.push(OwnedShapeStyle::from_css(&cx.fonts, container));
+        let root_span = push_span(
+            &mut span_fonts,
+            container,
+            0,
+            VerticalAlign::Baseline,
+            0,
+            &cx.fonts,
+        );
+        span_fonts.push_shape_style(&cx.fonts, container);
         let mut open_spans: Vec<u32> = vec![root_span];
         for &element in &open_at_start {
             let parent = *open_spans.last().expect("root span stays open");
             let id = push_span(
+                &mut span_fonts,
                 &elements[element].style,
                 parent,
                 element_aligns[element],
@@ -1142,8 +1265,7 @@ impl InlineContent {
                             open_spans: &[u32],
                             runs: &mut VecDeque<(usize, RunItem<'_>)>,
                             span_styles: &mut Vec<SpanStyle>,
-                            span_owned_fonts: &mut Vec<OwnedShapeStyle>,
-                            shape_styles_owned: &mut Vec<OwnedShapeStyle>,
+                            span_fonts: &mut SpanFonts,
                             char_styles: &mut Vec<u32>,
                             char_shape_styles: &mut Vec<u32>,
                             char_line_breaks: &mut Vec<LineBreakRule>,
@@ -1169,10 +1291,8 @@ impl InlineContent {
                     brush,
                     block,
                 ));
-                span_owned_fonts.push(OwnedShapeStyle::from_css(fonts, style));
-
-                let shape_id = u32::try_from(shape_styles_owned.len()).unwrap_or(u32::MAX);
-                shape_styles_owned.push(OwnedShapeStyle::from_css(fonts, style));
+                span_fonts.push_span(fonts, style);
+                let shape_id = span_fonts.push_shape_style(fonts, style);
 
                 let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
                 for _ in text[range].chars() {
@@ -1191,8 +1311,7 @@ impl InlineContent {
                 &open_spans,
                 &mut runs,
                 &mut span_styles,
-                &mut span_owned_fonts,
-                &mut shape_styles_owned,
+                &mut span_fonts,
                 &mut char_styles,
                 &mut char_shape_styles,
                 &mut char_line_breaks,
@@ -1215,10 +1334,7 @@ impl InlineContent {
                         0,
                         block,
                     ));
-                    span_owned_fonts.push(OwnedShapeStyle::from_css(
-                        &cx.fonts,
-                        &elements[element].style,
-                    ));
+                    span_fonts.push_span(&cx.fonts, &elements[element].style);
                     open_spans.push(id);
                     out_of_flow_boxes.push(byte_index);
                     tag_metas.push((
@@ -1298,8 +1414,7 @@ impl InlineContent {
             &open_spans,
             &mut runs,
             &mut span_styles,
-            &mut span_owned_fonts,
-            &mut shape_styles_owned,
+            &mut span_fonts,
             &mut char_styles,
             &mut char_shape_styles,
             &mut char_line_breaks,
@@ -1329,10 +1444,7 @@ impl InlineContent {
             computed_style::Direction::Ltr => BaseDirection::Ltr,
             computed_style::Direction::Rtl => BaseDirection::Rtl,
         };
-        let shape_styles: Vec<ShapeStyle<'_>> = shape_styles_owned
-            .iter()
-            .map(OwnedShapeStyle::as_shape_style)
-            .collect();
+        let shape_styles = span_fonts.shape_styles();
         let shaped = cx.shaper.shape_with_line_breaks(
             &mut cx.fonts,
             &ShapeInput {
@@ -1413,10 +1525,8 @@ impl InlineContent {
             tag_i = tag_i.saturating_add(1);
         }
 
-        let font_specs: Vec<SpanFontSpec<'_>> = span_owned_fonts
-            .iter()
-            .map(OwnedShapeStyle::as_font_spec)
-            .collect();
+        cx.fonts_converted = cx.fonts_converted.wrapping_add(span_fonts.fonts.len());
+        let font_specs = span_fonts.font_specs();
         let layout = InlineLayout::new(
             &mut cx.fonts,
             text,
@@ -3376,23 +3486,23 @@ fn insert_bidi_controls<'a>(
 /// [`inline`] handles. Tags are transparent to all of this: `a <b> b` keeps the
 /// first space, before the tag, and a removed space takes no tag with it.
 fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)> {
-    // Each output character with the item it came from, so removing one
-    // never leaves a run pointing at the wrong text, and where it starts
-    // and ends in the item's text (UTF-16).
-    let mut chars: Vec<(char, usize, u32, u32)> = Vec::new();
-    // Each tag's position, in characters, with its item.
-    let mut tags: Vec<(usize, usize)> = Vec::new();
+    // As much room as the items' text: most of it is kept, and each
+    // character as it is. Only room asked for: saturating changes nothing.
+    let room = items.iter().fold(0_usize, |room, item| match item {
+        InlineItem::Text(data, ..) => room.saturating_add(data.len()),
+        _ => room.saturating_add(1),
+    });
+    let mut out = Collapsed {
+        items,
+        text: String::with_capacity(room),
+        runs: Vec::new(),
+        tags: Vec::new(),
+        last_item: usize::MAX,
+    };
     // Whether the last character is a space that collapsing produced.
     let mut last_collapsible = false;
     // At the start of a line, collapsible spaces are removed.
     let mut line_start = true;
-    // Removes the last character; tags after it move back with it.
-    let pop = |chars: &mut Vec<(char, usize, u32, u32)>, tags: &mut Vec<(usize, usize)>| {
-        chars.pop();
-        for tag in tags.iter_mut() {
-            tag.0 = tag.0.min(chars.len());
-        }
-    };
     // The character before the current text, for `capitalize` (Blink's
     // `Capitalize` takes it too): a word going on from the previous text
     // node isn't a new one. A break or an atomic inline starts one.
@@ -3420,7 +3530,7 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
                         utf16 += c.len_utf16() as u32;
                     }
                     if let Some(mask) = mask {
-                        chars.push((mask, index, at, utf16));
+                        out.push(mask, index, at, utf16);
                         last_collapsible = false;
                         line_start = false;
                         continue;
@@ -3430,14 +3540,14 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
                     }
                     if c == '\n' && ws.preserves_newlines() {
                         if last_collapsible {
-                            pop(&mut chars, &mut tags);
+                            out.pop();
                         }
-                        chars.push(('\n', index, at, utf16));
+                        out.push('\n', index, at, utf16);
                         last_collapsible = false;
                         line_start = true;
                     } else if is_space(c) && ws.collapses_spaces() {
                         if !last_collapsible && !line_start {
-                            chars.push((' ', index, at, utf16));
+                            out.push(' ', index, at, utf16);
                             last_collapsible = true;
                         }
                     } else {
@@ -3449,7 +3559,7 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
                             .as_ref()
                             .is_some_and(|starts| starts.binary_search(&byte).is_ok());
                         for c in transformed(c, transform, starts_word) {
-                            chars.push((c, index, at, utf16));
+                            out.push(c, index, at, utf16);
                         }
                         last_collapsible = false;
                         line_start = false;
@@ -3461,9 +3571,9 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
             }
             InlineItem::Break(..) => {
                 if last_collapsible {
-                    pop(&mut chars, &mut tags);
+                    out.pop();
                 }
-                chars.push(('\n', index, 0, 0));
+                out.push('\n', index, 0, 0);
                 last_collapsible = false;
                 line_start = true;
                 previous = None;
@@ -3473,14 +3583,14 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
             InlineItem::Open(..)
             | InlineItem::Close(..)
             | InlineItem::OutOfFlow(..)
-            | InlineItem::Float(_) => tags.push((chars.len(), index)),
+            | InlineItem::Float(_) => out.tags.push((out.text.len(), index)),
             // Content: spaces around it don't collapse into each other.
             // Inline layout tracks an in-flow box via the object replacement
             // character at its place in the text (Blink's `InlineItemsBuilder`
             // appends one too), so every offset indexes into the shaped text.
             InlineItem::Atomic(..) => {
-                tags.push((chars.len(), index));
-                chars.push((OBJECT_REPLACEMENT, index, 0, 0));
+                out.tags.push((out.text.len(), index));
+                out.push(OBJECT_REPLACEMENT, index, 0, 0);
                 last_collapsible = false;
                 line_start = false;
                 previous = None;
@@ -3488,12 +3598,12 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
         }
     }
     if last_collapsible {
-        pop(&mut chars, &mut tags);
+        out.pop();
     }
     // Nothing to lay out: no text, no atomic inline (one alone still
     // makes a line), and no out-of-flow box or float to place.
-    if chars.is_empty()
-        && !tags.iter().any(|&(_, item)| {
+    if out.text.is_empty()
+        && !out.tags.iter().any(|&(_, item)| {
             matches!(
                 items[item],
                 InlineItem::Atomic(..) | InlineItem::OutOfFlow(..) | InlineItem::Float(_)
@@ -3502,29 +3612,40 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
     {
         return None;
     }
+    Some((out.text, out.runs, out.tags))
+}
 
-    let mut text = String::new();
-    let mut runs: Runs<'_> = Vec::new();
-    // The byte offset of each character, and of the end.
-    // Only room asked for: saturating changes nothing.
-    let mut offsets = Vec::with_capacity(chars.len().saturating_add(1));
-    let mut last_item = usize::MAX;
-    for (c, item, from, to) in chars {
-        let start = text.len();
-        offsets.push(start);
-        text.push(c);
+/// The processed text as [`collapse_white_space`] writes it, a character at
+/// a time: the text, the run of each item that has characters left in it,
+/// and where each tag is.
+struct Collapsed<'a> {
+    items: &'a [InlineItem],
+    text: String,
+    runs: Runs<'a>,
+    tags: Tags,
+    /// The item of the last character, while that item's run is the last
+    /// one: its next character goes on with the run.
+    last_item: usize,
+}
+
+impl Collapsed<'_> {
+    /// Adds `c`, of `item`, which stands for `from..to` of the item's text
+    /// (UTF-16).
+    fn push(&mut self, c: char, item: usize, from: u32, to: u32) {
+        let start = self.text.len();
+        self.text.push(c);
         // An atomic inline's placeholder character belongs to its own
         // `PreparedItem::Atomic`, not a text run.
-        if matches!(items[item], InlineItem::Atomic(..)) {
-            last_item = item;
-            continue;
+        if matches!(self.items[item], InlineItem::Atomic(..)) {
+            self.last_item = item;
+            return;
         }
-        match runs.last_mut() {
-            Some((range, ..)) if item == last_item => range.end = text.len(),
+        match self.runs.last_mut() {
+            Some((range, ..)) if item == self.last_item => range.end = self.text.len(),
             // A new run: its item's text node, and the length of its data
             // (counted once a run, not once a character).
             _ => {
-                let (style, node, source) = match &items[item] {
+                let (style, node, source) = match &self.items[item] {
                     InlineItem::Text(data, style, node, text_node) => {
                         let source = text_node.map(|node| TextSource {
                             node,
@@ -3542,10 +3663,11 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
                         unreachable!("tags and boxes have no run")
                     }
                 };
-                runs.push((start..text.len(), style, node, source));
+                self.runs
+                    .push((start..self.text.len(), style, node, source));
             }
         }
-        if let Some((.., Some(source))) = runs.last_mut() {
+        if let Some((.., Some(source))) = self.runs.last_mut() {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "a byte offset into the text: past u32 only past 4 GB of it"
@@ -3553,14 +3675,32 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
             let start = start as u32;
             source.chars.push((start, from, to));
         }
-        last_item = item;
+        self.last_item = item;
     }
-    offsets.push(text.len());
-    let tags = tags
-        .into_iter()
-        .map(|(char_index, item)| (offsets[char_index], item))
-        .collect();
-    Some((text, runs, tags))
+
+    /// Removes the last character, a space that collapsing produced: tags
+    /// after it move back with it, and a run left with nothing goes, so
+    /// that no run points at text that isn't its own.
+    fn pop(&mut self) {
+        let popped = self.text.pop();
+        debug_assert_eq!(popped, Some(' '), "only a collapsible space is removed");
+        // The space is a text's, so the last run's: nothing made a run
+        // after it.
+        if let Some((range, .., source)) = self.runs.last_mut() {
+            range.end = self.text.len();
+            if let Some(source) = source {
+                source.chars.pop();
+            }
+            if range.start == range.end {
+                self.runs.pop();
+                // Whatever comes next starts a run, the same item's too.
+                self.last_item = usize::MAX;
+            }
+        }
+        for tag in &mut self.tags {
+            tag.0 = tag.0.min(self.text.len());
+        }
+    }
 }
 
 fn css_line_break_rule(word_break: WordBreak) -> LineBreakRule {
@@ -3764,7 +3904,7 @@ pub(crate) fn control_font_metrics(
             .map(|head| {
                 (f32::from(head.x_max()) - f32::from(head.x_min())) / f32::from(head.units_per_em())
             });
-        metrics = Some(shaped.run_metrics(0));
+        metrics = Some(shaped.run_metrics_kept(&mut cx.fonts, 0));
         let spacing = RunSpacing {
             letter_spacing: run.letter_spacing,
             word_spacing: run.word_spacing,
@@ -3807,7 +3947,7 @@ fn normal_line_height(cx: &mut TextContext, style: &ComputedStyle) -> f32 {
     if shaped.runs.is_empty() {
         return style.font.size;
     }
-    let metrics = shaped.run_metrics(0);
+    let metrics = shaped.run_metrics_kept(&mut cx.fonts, 0);
     metrics.ascent + metrics.descent + metrics.leading
 }
 
@@ -4023,6 +4163,136 @@ mod tests {
         );
         // Tags alone are nothing to lay out.
         assert!(InlineItem::is_collapsible_space_only(&[open(), close()]));
+    }
+
+    /// A text with a text node: its run keeps where each character is in
+    /// the node's data.
+    fn node_text(ws: WhiteSpace, data: &str, node: u32) -> InlineItem {
+        InlineItem::Text(data.into(), style(ws), None, Some(NodeId::from_raw(node)))
+    }
+
+    /// Each run's byte range, its text node and its characters' places.
+    fn runs_of(items: &[InlineItem]) -> (String, Vec<RunPlaces>) {
+        let (text, runs, _) = collapse_white_space(items).unwrap();
+        let runs = runs
+            .into_iter()
+            .map(|(range, _, _, source)| {
+                let (node, chars) =
+                    source.map_or((None, Vec::new()), |s| (Some(s.node), s.chars.clone()));
+                (range, node, chars)
+            })
+            .collect();
+        (text, runs)
+    }
+
+    type RunPlaces = (std::ops::Range<usize>, Option<NodeId>, Vec<(u32, u32, u32)>);
+
+    #[test]
+    fn a_removed_space_leaves_the_runs_with_their_own_text() {
+        let n = |raw| Some(NodeId::from_raw(raw));
+        let br = || InlineItem::Break(style(Normal), NodeId::from_raw(9));
+
+        // The space ends a run that goes on without it: the run is shorter,
+        // and has no place for the space.
+        let (text, runs) = runs_of(&[node_text(Normal, "a ", 1), br(), node_text(Normal, "b", 2)]);
+        assert_eq!(text, "a\nb");
+        assert_eq!(
+            runs,
+            [
+                (0..1, n(1), vec![(0, 0, 1)]),
+                (1..2, None, vec![]),
+                (2..3, n(2), vec![(2, 0, 1)]),
+            ]
+        );
+
+        // The space is all of a run: the run goes, and the text after the
+        // break is a run of its own, not the removed one's.
+        let (text, runs) = runs_of(&[
+            node_text(Normal, "a", 1),
+            node_text(Normal, " ", 2),
+            br(),
+            node_text(Normal, "b", 3),
+        ]);
+        assert_eq!(text, "a\nb");
+        assert_eq!(
+            runs,
+            [
+                (0..1, n(1), vec![(0, 0, 1)]),
+                (1..2, None, vec![]),
+                (2..3, n(3), vec![(2, 0, 1)]),
+            ]
+        );
+
+        // A text whose first space is removed by its own preserved newline
+        // starts again at the newline, with the places of what it kept.
+        let (text, runs) = runs_of(&[node_text(Normal, "a", 1), node_text(PreLine, " \nb", 2)]);
+        assert_eq!(text, "a\nb");
+        assert_eq!(
+            runs,
+            [
+                (0..1, n(1), vec![(0, 0, 1)]),
+                (1..3, n(2), vec![(1, 1, 2), (2, 2, 3)]),
+            ]
+        );
+
+        // The space of the text before, removed by the next text's newline
+        // before that text has any character.
+        let (text, runs) = runs_of(&[node_text(Normal, "a ", 1), node_text(PreLine, "\nb", 2)]);
+        assert_eq!(text, "a\nb");
+        assert_eq!(
+            runs,
+            [
+                (0..1, n(1), vec![(0, 0, 1)]),
+                (1..3, n(2), vec![(1, 0, 1), (2, 1, 2)]),
+            ]
+        );
+
+        // At the end of the content, with characters of two and three
+        // bytes before it: byte offsets, and UTF-16 places.
+        let (text, runs) = runs_of(&[node_text(Normal, "\u{E9}\u{2014}\u{1F600} ", 1)]);
+        assert_eq!(text, "\u{E9}\u{2014}\u{1F600}");
+        assert_eq!(runs, [(0..9, n(1), vec![(0, 0, 1), (2, 1, 2), (5, 2, 4)])]);
+
+        // A run that is all a space at the end of the content goes.
+        let (text, runs) = runs_of(&[node_text(Normal, "a", 1), node_text(Normal, " ", 2)]);
+        assert_eq!(text, "a");
+        assert_eq!(runs, [(0..1, n(1), vec![(0, 0, 1)])]);
+    }
+
+    #[test]
+    fn tags_are_at_bytes_of_the_text() {
+        // After characters of two and three bytes.
+        assert_eq!(
+            with_tags(&[
+                text(Normal, "\u{E9}\u{2014} "),
+                open(),
+                text(Normal, "b"),
+                close()
+            ]),
+            "\u{E9}\u{2014} <1>b</3>"
+        );
+        let (_, _, tags) = collapse_white_space(&[
+            text(Normal, "\u{E9}\u{2014} "),
+            open(),
+            text(Normal, "b"),
+            close(),
+        ])
+        .unwrap();
+        assert_eq!(tags, [(6, 1), (7, 3)]);
+        // Tags after a removed space move back to where the text ends,
+        // those before it stay.
+        let br = InlineItem::Break(style(Normal), NodeId::from_raw(9));
+        let (text, _, tags) = collapse_white_space(&[
+            open(),
+            text(Normal, "\u{E9} "),
+            close(),
+            open(),
+            br,
+            close(),
+        ])
+        .unwrap();
+        assert_eq!(text, "\u{E9}\n");
+        assert_eq!(tags, [(0, 0), (2, 2), (2, 3), (3, 5)]);
     }
 
     #[test]

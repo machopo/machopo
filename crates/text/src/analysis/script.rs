@@ -50,7 +50,7 @@ struct BracketEntry {
 /// it are of other scripts alone), the currency signs, arrows and
 /// mathematical operators. Blink's `ScriptRunIterator` keeps such a set for
 /// each script, of the characters that leave a run of it going.
-fn stays_latin(ch: char) -> bool {
+pub(crate) fn stays_latin(ch: char) -> bool {
     matches!(
         ch,
         '\0'..='\u{24F}'

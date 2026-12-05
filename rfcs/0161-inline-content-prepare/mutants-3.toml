@@ -1,0 +1,297 @@
+# Mutation test of what building an inline content no longer does again: the
+# script of each character of a text that stays Latin, a font description
+# converted for each span that has it, a font's metrics read for each layout,
+# and the processed text written a character at a time through a list:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-3.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "-p", "layout"]
+timeout = 900
+
+[[mutant]]
+name = "scripts: every text asks for Latin's fallback alone"
+file = "crates/text/src/font_service.rs"
+from = '''        if text.is_ascii() || text.chars().all(crate::analysis::script::stays_latin) {'''
+to = '''        if text.is_ascii() || !text.is_empty() {'''
+
+[[mutant]]
+name = "scripts: a text with one character that stays Latin asks for Latin's alone"
+file = "crates/text/src/font_service.rs"
+from = '''        if text.is_ascii() || text.chars().all(crate::analysis::script::stays_latin) {'''
+to = '''        if text.is_ascii() || text.chars().any(crate::analysis::script::stays_latin) {'''
+
+[[mutant]]
+name = "fonts: a font description is converted for every span"
+file = "crates/layout/src/text.rs"
+from = '''            .position(|&made| std::ptr::eq(made, description))'''
+to = '''            .position(|&made| std::ptr::eq(made, description) && false)'''
+
+[[mutant]]
+name = "fonts: every span has the font made last"
+file = "crates/layout/src/text.rs"
+from = '''            .position(|&made| std::ptr::eq(made, description))'''
+to = '''            .position(|&made| !made.is_null())'''
+
+[[mutant]]
+name = "fonts: a font found is counted from the first, not from where it was looked for"
+file = "crates/layout/src/text.rs"
+from = '''            .map(|at| from.saturating_add(at));'''
+to = '''            .map(|at| at);'''
+
+[[mutant]]
+name = "fonts: every font made is looked at"
+file = "crates/layout/src/text.rs"
+from = '''        let from = self.descriptions.len().saturating_sub(FONTS_LOOKED_AT);'''
+to = '''        let from = 0;'''
+
+[[mutant]]
+name = "fonts: one fewer of the fonts made last is looked at"
+file = "crates/layout/src/text.rs"
+from = '''const FONTS_LOOKED_AT: usize = 8;'''
+to = '''const FONTS_LOOKED_AT: usize = 7;'''
+
+[[mutant]]
+name = "fonts: a font made has the number of the first"
+file = "crates/layout/src/text.rs"
+from = '''            self.fonts.len().saturating_sub(1)
+        });'''
+to = '''            0
+        });'''
+
+[[mutant]]
+name = "fonts: a span has no font of its own"
+file = "crates/layout/src/text.rs"
+from = '''        let font = self.font(fonts, style);
+        self.spans.push(font);'''
+to = '''        let _ = self.font(fonts, style);
+        self.spans.push(0);'''
+
+[[mutant]]
+name = "fonts: a shaping style has the first font"
+file = "crates/layout/src/text.rs"
+from = '''        self.shape_styles.push((font, letter_spacing, word_spacing));'''
+to = '''        self.shape_styles.push((0, letter_spacing, word_spacing));'''
+
+[[mutant]]
+name = "fonts: a shaping style has no letter spacing"
+file = "crates/layout/src/text.rs"
+from = '''        self.shape_styles.push((font, letter_spacing, word_spacing));'''
+to = '''        self.shape_styles.push((font, 0.0, word_spacing));'''
+
+[[mutant]]
+name = "fonts: a shaping style has its letter spacing between words"
+file = "crates/layout/src/text.rs"
+from = '''        self.shape_styles.push((font, letter_spacing, word_spacing));'''
+to = '''        self.shape_styles.push((font, letter_spacing, letter_spacing));'''
+
+[[mutant]]
+name = "fonts: every run is shaped in the first style"
+file = "crates/layout/src/text.rs"
+from = '''        let id = u32::try_from(self.shape_styles.len()).unwrap_or(u32::MAX);
+        let font = self.font(fonts, style);'''
+to = '''        let id = 0;
+        let font = self.font(fonts, style);'''
+
+[[mutant]]
+name = "fonts: the fonts converted aren't counted"
+file = "crates/layout/src/text.rs"
+from = '''        cx.fonts_converted = cx.fonts_converted.wrapping_add(span_fonts.fonts.len());'''
+to = '''        cx.fonts_converted = cx.fonts_converted.wrapping_add(0);'''
+
+[[mutant]]
+name = "metrics: by coordinates, kept whatever the size"
+file = "crates/text/src/fonts.rs"
+from = '''            size.to_bits(),
+            SmallVec::from_slice(coords),'''
+to = '''            0,
+            SmallVec::from_slice(coords),'''
+
+[[mutant]]
+name = "metrics: by coordinates, kept whatever the coordinates"
+file = "crates/text/src/fonts.rs"
+from = '''            size.to_bits(),
+            SmallVec::from_slice(coords),'''
+to = '''            size.to_bits(),
+            SmallVec::new(),'''
+
+[[mutant]]
+name = "metrics: by coordinates, kept whatever the font"
+file = "crates/text/src/fonts.rs"
+from = '''        let key = (
+            blob.id(),'''
+to = '''        let key = (
+            0,'''
+
+[[mutant]]
+name = "metrics: by coordinates, read ones aren't counted"
+file = "crates/text/src/fonts.rs"
+from = '''        let metrics = read();
+        self.metrics.read = self.metrics.read.saturating_add(1);'''
+to = '''        let metrics = read();
+        self.metrics.read = self.metrics.read.saturating_add(0);'''
+
+[[mutant]]
+name = "metrics: by coordinates, never dropped"
+file = "crates/text/src/fonts.rs"
+from = '''        if self.metrics.by_coords.len() >= MAX_METRICS {'''
+to = '''        if self.metrics.by_coords.len() > usize::MAX - 1 {'''
+
+[[mutant]]
+name = "metrics: by coordinates, dropped one early"
+file = "crates/text/src/fonts.rs"
+from = '''        if self.metrics.by_coords.len() >= MAX_METRICS {'''
+to = '''        if self.metrics.by_coords.len() >= MAX_METRICS - 1 {'''
+
+[[mutant]]
+name = "metrics: by coordinates, not kept"
+file = "crates/text/src/fonts.rs"
+from = '''        self.metrics.by_coords.insert(key, metrics);'''
+to = '''        let _ = key;'''
+
+[[mutant]]
+name = "metrics: by settings, kept whatever the size"
+file = "crates/text/src/fonts.rs"
+from = '''        let key = (font.blob.id(), font.index, size.to_bits(), settings);'''
+to = '''        let key = (font.blob.id(), font.index, 0, settings);'''
+
+[[mutant]]
+name = "metrics: by settings, kept whatever the font"
+file = "crates/text/src/fonts.rs"
+from = '''        let key = (font.blob.id(), font.index, size.to_bits(), settings);'''
+to = '''        let key = (0, font.index, size.to_bits(), settings);'''
+
+[[mutant]]
+name = "metrics: by settings, kept whatever a setting's value"
+file = "crates/text/src/fonts.rs"
+from = '''                    .map(|v| (u32::from_be_bytes(v.tag), v.value.to_bits())),'''
+to = '''                    .map(|v| (u32::from_be_bytes(v.tag), 0)),'''
+
+[[mutant]]
+name = "metrics: by settings, kept whatever a setting's axis"
+file = "crates/text/src/fonts.rs"
+from = '''                    .map(|v| (u32::from_be_bytes(v.tag), v.value.to_bits())),'''
+to = '''                    .map(|v| (0, v.value.to_bits())),'''
+
+[[mutant]]
+name = "metrics: by settings, read ones aren't counted"
+file = "crates/text/src/fonts.rs"
+from = '''        let metrics = selected_font_metrics(font, size, variations);
+        self.metrics.read = self.metrics.read.saturating_add(1);'''
+to = '''        let metrics = selected_font_metrics(font, size, variations);
+        self.metrics.read = self.metrics.read.saturating_add(0);'''
+
+[[mutant]]
+name = "metrics: by settings, never dropped"
+file = "crates/text/src/fonts.rs"
+from = '''        if self.metrics.by_settings.len() >= MAX_METRICS {'''
+to = '''        if self.metrics.by_settings.len() > usize::MAX - 1 {'''
+
+[[mutant]]
+name = "metrics: by settings, not kept"
+file = "crates/text/src/fonts.rs"
+from = '''        self.metrics.by_settings.insert(key, metrics);'''
+to = '''        let _ = key;'''
+
+[[mutant]]
+name = "metrics: a layout reads its runs' from the font"
+file = "crates/layout/src/inline.rs"
+from = '''            .map(|i| shaped.run_metrics_kept(fonts, i))'''
+to = '''            .map(|i| shaped.run_metrics(i))'''
+
+[[mutant]]
+name = "metrics: a layout reads its spans' from the font"
+file = "crates/layout/src/inline.rs"
+from = '''                        fonts.selected_font_metrics(&font, span.font_size, spec.variations)'''
+to = '''                        text::selected_font_metrics(&font, span.font_size, spec.variations)'''
+
+[[mutant]]
+name = "metrics: a run's are of its first coordinates' range in the text"
+file = "crates/text/src/shape/mod.rs"
+from = '''            &self.normalized_coords[run.normalized_coords_range.clone()],
+        )'''
+to = '''            &self.normalized_coords[..0],
+        )'''
+
+[[mutant]]
+name = "text: a removed space stays in its run"
+file = "crates/layout/src/text.rs"
+from = '''            range.end = self.text.len();
+            if let Some(source) = source {'''
+to = '''            if let Some(source) = source {'''
+
+[[mutant]]
+name = "text: a removed space keeps its place in its text node"
+file = "crates/layout/src/text.rs"
+from = '''            if let Some(source) = source {
+                source.chars.pop();
+            }'''
+to = '''            let _ = source;'''
+
+[[mutant]]
+name = "text: a run left with nothing stays"
+file = "crates/layout/src/text.rs"
+from = '''            if range.start == range.end {
+                self.runs.pop();'''
+to = '''            if range.start == range.end {'''
+
+[[mutant]]
+name = "text: every run with a space removed goes"
+file = "crates/layout/src/text.rs"
+from = '''            if range.start == range.end {
+                self.runs.pop();'''
+to = '''            if range.start <= range.end {
+                self.runs.pop();'''
+
+[[mutant]]
+name = "text: an item whose run went goes on with the run before"
+file = "crates/layout/src/text.rs"
+from = '''                // Whatever comes next starts a run, the same item's too.
+                self.last_item = usize::MAX;'''
+to = '''                // Whatever comes next starts a run, the same item's too.'''
+
+[[mutant]]
+name = "text: tags after a removed space stay past the text"
+file = "crates/layout/src/text.rs"
+from = '''            tag.0 = tag.0.min(self.text.len());'''
+to = '''            tag.0 = tag.0.min(usize::MAX);'''
+
+[[mutant]]
+name = "text: tags before a removed space move to the text's end"
+file = "crates/layout/src/text.rs"
+from = '''            tag.0 = tag.0.min(self.text.len());'''
+to = '''            tag.0 = self.text.len();'''
+
+[[mutant]]
+name = "text: every character goes on with the last run"
+file = "crates/layout/src/text.rs"
+from = '''            Some((range, ..)) if item == self.last_item => range.end = self.text.len(),'''
+to = '''            Some((range, ..)) if item >= self.last_item => range.end = self.text.len(),'''
+
+[[mutant]]
+name = "text: a run's characters are at the text's start"
+file = "crates/layout/src/text.rs"
+from = '''            let start = start as u32;
+            source.chars.push((start, from, to));'''
+to = '''            let start = 0;
+            source.chars.push((start, from, to));'''
+
+[[mutant]]
+name = "text: a tag is at the text's start"
+file = "crates/layout/src/text.rs"
+from = '''            | InlineItem::Float(_) => out.tags.push((out.text.len(), index)),'''
+to = '''            | InlineItem::Float(_) => out.tags.push((0, index)),'''
+
+[[mutant]]
+name = "text: an atomic inline's tag is at the text's start"
+file = "crates/layout/src/text.rs"
+from = '''                out.tags.push((out.text.len(), index));
+                out.push(OBJECT_REPLACEMENT, index, 0, 0);'''
+to = '''                out.tags.push((0, index));
+                out.push(OBJECT_REPLACEMENT, index, 0, 0);'''
+
+[[mutant]]
+name = "text: a text left with nothing is something to lay out"
+file = "crates/layout/src/text.rs"
+from = '''    if out.text.is_empty()
+        && !out.tags.iter().any(|&(_, item)| {'''
+to = '''    if out.text.len() > usize::MAX - 1
+        && !out.tags.iter().any(|&(_, item)| {'''

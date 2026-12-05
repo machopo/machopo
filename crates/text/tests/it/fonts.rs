@@ -242,3 +242,111 @@ fn the_first_available_font_is_looked_for_again_once_the_fonts_change() {
     cx.first_available_font(&made, regular_attrs).unwrap();
     assert_eq!(cx.take_first_available_queries(), 0);
 }
+
+#[test]
+fn a_face_s_metrics_are_read_once_for_a_size_and_its_variation() {
+    let mut cx = FontContext::new_test_fonts();
+    let ahem = cx.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let lato = cx.resolve_families_direct(&[FontFamily::named("Lato")]);
+    let ahem = cx
+        .first_available_font(&ahem, Attributes::default())
+        .unwrap();
+    let lato = cx
+        .first_available_font(&lato, Attributes::default())
+        .unwrap();
+    assert_eq!(cx.take_metrics_read(), 0);
+
+    // By variation coordinates, as a shaped run has them.
+    let read = scaled_metrics(lato.blob.data(), lato.index, 20.0, &[]);
+    assert!(read.ascent > 0.0 && read.descent > 0.0);
+    assert_eq!(cx.scaled_metrics(&lato.blob, lato.index, 20.0, &[]), read);
+    assert_eq!(cx.take_metrics_read(), 1);
+    assert_eq!(cx.scaled_metrics(&lato.blob, lato.index, 20.0, &[]), read);
+    assert_eq!(cx.take_metrics_read(), 0);
+    // Another size, another face and other coordinates are read themselves.
+    let larger = cx.scaled_metrics(&lato.blob, lato.index, 30.0, &[]);
+    assert_eq!(
+        larger,
+        scaled_metrics(lato.blob.data(), lato.index, 30.0, &[])
+    );
+    assert!(larger.ascent > read.ascent * 1.49 && larger.ascent < read.ascent * 1.51);
+    let of_ahem = cx.scaled_metrics(&ahem.blob, ahem.index, 20.0, &[]);
+    assert_eq!(
+        of_ahem,
+        scaled_metrics(ahem.blob.data(), ahem.index, 20.0, &[])
+    );
+    assert_ne!(of_ahem, read);
+    assert_eq!(cx.take_metrics_read(), 2);
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 20.0, &[1 << 13]);
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 20.0, &[1 << 13, 0]);
+    assert_eq!(cx.take_metrics_read(), 2);
+    for (blob, index, size, coords, kept) in [
+        (&lato.blob, lato.index, 20.0, &[][..], read),
+        (&lato.blob, lato.index, 30.0, &[][..], larger),
+        (&ahem.blob, ahem.index, 20.0, &[][..], of_ahem),
+    ] {
+        assert_eq!(cx.scaled_metrics(blob, index, size, coords), kept);
+    }
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 20.0, &[1 << 13]);
+    assert_eq!(cx.take_metrics_read(), 0);
+
+    // By variation settings, as a span's style has them: kept apart from
+    // those by coordinates.
+    let weight = gfx::FontVariation {
+        tag: *b"wght",
+        value: 600.0,
+    };
+    let width = gfx::FontVariation {
+        tag: *b"wdth",
+        value: 600.0,
+    };
+    let selected = cx.selected_font_metrics(&lato, 20.0, &[]);
+    assert_eq!(selected, selected_font_metrics(&lato, 20.0, &[]));
+    assert_eq!(cx.take_metrics_read(), 1);
+    assert_eq!(cx.selected_font_metrics(&lato, 20.0, &[]), selected);
+    assert_eq!(cx.take_metrics_read(), 0);
+    // Another size, face, setting, value and order of settings.
+    let selected_larger = cx.selected_font_metrics(&lato, 30.0, &[]);
+    assert_eq!(selected_larger, selected_font_metrics(&lato, 30.0, &[]));
+    let selected_ahem = cx.selected_font_metrics(&ahem, 20.0, &[]);
+    assert_eq!(selected_ahem, selected_font_metrics(&ahem, 20.0, &[]));
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[weight]);
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[width]);
+    let lighter = gfx::FontVariation {
+        value: 500.0,
+        ..weight
+    };
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[lighter]);
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[weight, width]);
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[width, weight]);
+    assert_eq!(cx.take_metrics_read(), 7);
+    assert_eq!(cx.selected_font_metrics(&lato, 30.0, &[]), selected_larger);
+    assert_eq!(cx.selected_font_metrics(&ahem, 20.0, &[]), selected_ahem);
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[weight]);
+    let _ = cx.selected_font_metrics(&lato, 20.0, &[weight, width]);
+    assert_eq!(cx.take_metrics_read(), 0);
+}
+
+#[test]
+fn the_metrics_kept_are_dropped_when_there_are_many() {
+    let mut cx = FontContext::new_test_fonts();
+    let lato = cx.resolve_families_direct(&[FontFamily::named("Lato")]);
+    let lato = cx
+        .first_available_font(&lato, Attributes::default())
+        .unwrap();
+    // As many sizes as are kept: the first is still there.
+    for size in 1..=1024_u16 {
+        let _ = cx.scaled_metrics(&lato.blob, lato.index, f32::from(size), &[]);
+        let _ = cx.selected_font_metrics(&lato, f32::from(size), &[]);
+    }
+    assert_eq!(cx.take_metrics_read(), 2048);
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 1.0, &[]);
+    let _ = cx.selected_font_metrics(&lato, 1.0, &[]);
+    assert_eq!(cx.take_metrics_read(), 0);
+    // One more, and they are read again.
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 2000.0, &[]);
+    let _ = cx.selected_font_metrics(&lato, 2000.0, &[]);
+    let _ = cx.scaled_metrics(&lato.blob, lato.index, 1.0, &[]);
+    let _ = cx.selected_font_metrics(&lato, 1.0, &[]);
+    assert_eq!(cx.take_metrics_read(), 4);
+}

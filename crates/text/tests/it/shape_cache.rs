@@ -594,3 +594,61 @@ fn the_cache_starts_over_past_so_many_characters() {
     assert_eq!(shaper.stats().layouts_reused, 2);
     assert!(!Arc::ptr_eq(&first, &anew));
 }
+
+#[test]
+fn a_run_s_kept_metrics_are_by_its_own_font_size_and_coordinates() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+    let styles = [ShapeStyle::new(&lato, 20.0), ShapeStyle::new(&ahem, 30.0)];
+    let shaped = shaper.shape(
+        &mut fonts,
+        &ShapeInput {
+            text: "aa bb",
+            styles: &styles,
+            char_style_indices: &[0, 0, 0, 1, 1],
+            out_of_flow_boxes: &[],
+            scale: 1.0,
+            analysis: AnalysisOptions::default(),
+            produce_unsafe_to_concat: false,
+        },
+    );
+    assert_eq!(shaped.runs.len(), 2);
+    let _ = fonts.take_metrics_read();
+    for run in 0..2 {
+        assert_eq!(
+            shaped.run_metrics_kept(&mut fonts, run),
+            shaped.run_metrics(run)
+        );
+    }
+    assert_ne!(shaped.run_metrics(0), shaped.run_metrics(1));
+    assert_eq!(fonts.take_metrics_read(), 2);
+    for run in 0..2 {
+        assert_eq!(
+            shaped.run_metrics_kept(&mut fonts, run),
+            shaped.run_metrics(run)
+        );
+    }
+    assert_eq!(fonts.take_metrics_read(), 0);
+    // A run past the last has none, and reads none.
+    assert_eq!(
+        shaped.run_metrics_kept(&mut fonts, 2),
+        shaped.run_metrics(2)
+    );
+    assert_eq!(fonts.take_metrics_read(), 0);
+
+    // A run under variation coordinates (as a variable font's has): its own
+    // part of the text's coordinates, kept apart from the run without.
+    let mut varied = ShapedText::clone(&shaped);
+    varied.normalized_coords = vec![1 << 12, 1 << 13];
+    varied.runs[0].normalized_coords_range = 0..1;
+    varied.runs[1].normalized_coords_range = 1..2;
+    let _ = varied.run_metrics_kept(&mut fonts, 0);
+    let _ = varied.run_metrics_kept(&mut fonts, 1);
+    assert_eq!(fonts.take_metrics_read(), 2);
+    // The second run with the first's coordinates is another again.
+    varied.runs[1].normalized_coords_range = 0..1;
+    let _ = varied.run_metrics_kept(&mut fonts, 0);
+    assert_eq!(fonts.take_metrics_read(), 0);
+    let _ = varied.run_metrics_kept(&mut fonts, 1);
+    assert_eq!(fonts.take_metrics_read(), 1);
+}

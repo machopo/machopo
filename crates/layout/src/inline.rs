@@ -22,7 +22,7 @@ use std::sync::Arc;
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
     Attributes, FamilyId, FontContext, GlyphSpan, RunSpacing, ScaledMetrics, SelectedFont,
-    ShapedCluster, ShapedText, reorder_visual, selected_font_metrics,
+    ShapedCluster, ShapedText, reorder_visual,
 };
 
 /// How far past the available width a line may run before breaking (one Blink
@@ -238,7 +238,7 @@ fn resolve_style_metrics(
             .map(|font| {
                 shaped_run_metrics(shaped, run_metrics, &font, span.font_size, spec.variations)
                     .unwrap_or_else(|| {
-                        selected_font_metrics(&font, span.font_size, spec.variations)
+                        fonts.selected_font_metrics(&font, span.font_size, spec.variations)
                     })
             })
             .unwrap_or_else(|| fallback_font_metrics(span.font_size));
@@ -593,7 +593,7 @@ impl InlineLayout {
         line_after_final_break: bool,
     ) -> Self {
         let run_metrics: Vec<ScaledMetrics> = (0..shaped.runs.len())
-            .map(|i| shaped.run_metrics(i))
+            .map(|i| shaped.run_metrics_kept(fonts, i))
             .collect();
         let style_metrics =
             resolve_style_metrics(fonts, &span_styles, font_specs, &shaped, &run_metrics);

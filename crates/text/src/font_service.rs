@@ -368,7 +368,11 @@ impl ServedFonts {
             new.push(HAN);
         }
         let mut any_script = false;
-        if text.is_ascii() {
+        // A text of Latin and of what takes the script around it (most are:
+        // letters with quotes and dashes) asks for Latin's alone, whether a
+        // letter of its own or none makes it so, without a script looked up
+        // for each of its characters.
+        if text.is_ascii() || text.chars().all(crate::analysis::script::stays_latin) {
             any_script = true;
             if !self.scripts.contains(&LATIN) {
                 new.push(LATIN);

@@ -28,6 +28,11 @@ struct Line {
     glyph_x: Vec<f32>,
 }
 
+/// Where each glyph of `html`'s first line starts.
+pub(crate) fn first_line_glyph_x(html: &str) -> Vec<f32> {
+    lines(&lay_out(html)).swap_remove(0).glyph_x
+}
+
 fn lines(view: &BoxFragment) -> Vec<Line> {
     fn walk(fragment: &BoxFragment, origin: PointF, out: &mut Vec<Line>) {
         for line in &fragment.lines {

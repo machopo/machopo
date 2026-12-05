@@ -134,3 +134,70 @@ fn served_fonts_loads_families_lazily_and_bumps_generation() {
     assert_eq!(*file_calls.lock().unwrap(), 2);
     assert_ne!(fonts.generation(), gen1);
 }
+
+/// A service of no fonts that writes down the scripts whose fallback
+/// families it is asked for.
+struct AskedScripts(Arc<Mutex<Vec<[u8; 4]>>>);
+
+impl FontDataService for AskedScripts {
+    fn family(&mut self, _family: u32) -> Option<FontFamilyFaces> {
+        None
+    }
+
+    fn files(&mut self, files: &[u32]) -> Vec<Option<FontFileBytes>> {
+        files.iter().map(|_| None).collect()
+    }
+
+    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
+        self.0.lock().unwrap().push(script);
+        Vec::new()
+    }
+}
+
+fn asking_for_scripts() -> (FontContext, Arc<Mutex<Vec<[u8; 4]>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let names = FontNames {
+        names: Vec::new(),
+        families: 0,
+        generics: fontique::GenericFamily::all()
+            .iter()
+            .map(|_| Vec::new())
+            .collect(),
+    };
+    let service = AskedScripts(Arc::clone(&asked));
+    (
+        FontContext::with_font_service(names, Box::new(service)),
+        asked,
+    )
+}
+
+#[test]
+fn a_text_asks_for_the_fallbacks_of_its_scripts_once() {
+    let (mut fonts, asked) = asking_for_scripts();
+    let take = |asked: &Mutex<Vec<[u8; 4]>>| std::mem::take(&mut *asked.lock().unwrap());
+
+    // Quotes and a dash, of no script of their own: Latin's, after Han's
+    // that every text asks for.
+    fonts.resolve_text("\u{201C}\u{2014}\u{201D}");
+    assert_eq!(take(&asked), [*b"Hani", *b"Latn"]);
+    // Latin with letters past ASCII, punctuation and signs: asked already.
+    fonts.resolve_text("caf\u{E9} \u{201C}\u{17F}\u{2014}\u{20AC}\u{2192}\u{201D}");
+    assert_eq!(take(&asked), [[0u8; 4]; 0]);
+    // A letter of another script among them is looked at, wherever it is.
+    fonts.resolve_text("\u{201C}caf\u{E9}\u{201D} \u{3B1}");
+    assert_eq!(take(&asked), [*b"Grek"]);
+    fonts.resolve_text("\u{5D0} caf\u{E9}");
+    assert_eq!(take(&asked), [*b"Hebr"]);
+    fonts.resolve_text("\u{3B1}\u{5D0}\u{4E2D}");
+    assert_eq!(take(&asked), [[0u8; 4]; 0]);
+}
+
+#[test]
+fn a_text_of_another_script_alone_asks_for_no_latin() {
+    let (mut fonts, asked) = asking_for_scripts();
+    fonts.resolve_text("\u{3B1}\u{3B2} \u{2014}");
+    assert_eq!(*asked.lock().unwrap(), [*b"Hani", *b"Grek"]);
+    // And one with a Latin letter past ASCII asks for Latin's.
+    fonts.resolve_text("\u{3B1}\u{E9}");
+    assert_eq!(*asked.lock().unwrap(), [*b"Hani", *b"Grek", *b"Latn"]);
+}

@@ -82,6 +82,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對；命中時連文字的分析也重做一次比對（命中不分析，沿用存下的） |
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |
 | 記住的第一個可用字型（`text` 的 `FontContext::first_available_font`） | 用了記住的答案時，也跑一次 query，比對 family、字型、index 和 synthesis |
+| 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`、`selected_font_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_chars`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
 | 斷行機會的快速表（`text` 的 `analysis::line_table`） | 預設斷行規則下每段也跑一次完整的 ICU4X `LineSegmenter` 比對斷行點 |

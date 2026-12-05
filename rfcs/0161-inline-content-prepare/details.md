@@ -118,6 +118,26 @@ Editor-TipTap（35.4 ms；括號裡是自己的，不含底下的）：
 - 文字一樣、只有樣式變了的時候，block 要不要重新收集（`NeedsCollectInlines` 由誰設）。
 - `SimpleFontData` 是不是建的時候讀一次 `FontMetrics`、之後只拿；舊的以字為單位的 `CachingWordShaper` 現在還有沒有用。
 
+## 資料的形狀
+
+2026-12-05，第 2 段之後整理的。
+
+| | machopo | Blink |
+| --- | --- | --- |
+| 文字 | UTF-8 的字串，另存每個字元的 byte 位移 | 8-bit 或 UTF-16 的字串，字元的編號就是位置 |
+| 樣式 | 每個字元一格（樣式、shaping 樣式、斷行規則三個陣列） | 每個 item 一筆（起訖位移和樣式） |
+| 分析 | 每個字元一筆 `CharInfo`（12 byte） | bidi、script 的範圍；簡單的文字整段一個範圍 |
+| shaping 的結果 | 每個 glyph 16 byte，每個 cluster 另一筆 32 byte | 每個 glyph 一筆，沒有 cluster 的紀錄（glyph 那一筆的大小是記得的，沒讀原文） |
+| 斷行機會 | 事先算好，在 `CharInfo` 裡 | 不存，排到才問 |
+| 找行尾 | 逐個 cluster 加寬度 | 位置表上二分搜尋（第一次用時才建） |
+| 一行的結果 | 逐個 cluster 分組後建 fragment，共用的用 `Arc` | 原結果上的一個範圍，物件由 GC 管 |
+
+machopo 的形狀好在：讀的程式簡單、各處一致（斷行、內容寬度、hit test、游標、選取讀同一張表，O(1)）；複雜的文字（混 script、bidi、emoji、combining mark）本來就需要逐字元的資訊，一條路全包；斷行機會跟著段落快取留著，換寬度重排不重算；字詞快取是 Blink 沒有的，字都看過時不需要 shaper（第 1 段之後 shaping 的 11.1 ms 裡只有 1.5 ms 是真的在 shaping，Blink 整段 8.4 ms）。
+
+差在：簡單的文字付了複雜文字的價錢（Blink 是簡單的走範圍、複雜的才逐字元）；UTF-8 的 byte 位置不等於字元編號，多了位移表（harfrust 吃 UTF-8，換不掉；純 ASCII 兩者相等）；建 fragment 時 `Arc` 的 atomic 計數。
+
+估計（不是量的）：TipTap 的文字第 2 段之後約 40 對 20 ms；第 3 段做完約 35，排成行不重複走之後約 30，剩下的 10 ms 上下是寫這些表、走這些表。
+
 ## 參考資料
 
 - Chromium：`third_party/blink/renderer/core/layout/inline/inline_node.cc`、`core/layout/length_utils.cc`、`core/layout/block_node.cc`、`platform/fonts/shaping/harfbuzz_shaper.cc`。

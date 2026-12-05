@@ -7,9 +7,10 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 字詞拼回一段 | ✅ | 2026-12-05 |
-| 2. 段落快取不命中時的分析 | ✅（Speedometer 還沒量） | 2026-12-05 |
-| 3. 重建行內內容時重讀、重建的東西 | | |
-| 4. 排成行和內容寬度（量了再決定） | | |
+| 2. 段落快取不命中時的分析 | ✅ | 2026-12-05 |
+| 3. 重建行內內容時重讀、重建的東西 | ✅（Speedometer 還沒量） | 2026-12-05 |
+| 4. 讀和存分開；簡單的行在新的形狀上排成行；內容寬度 | | |
+| 5. 簡單的文字不建每個字元、每個 cluster 的紀錄 | | |
 
 ## 驗收
 
@@ -17,6 +18,7 @@
 | --- | --- |
 | 以字為單位 shaping 的結果和整段 shaping 的相同（run、cluster、glyph 逐項） | `cargo test -p text`（`shape_words`、`shape_words_space` 逐項比對；debug build 每次用到字詞快取都再整段 shaping 一次比對）、`cargo test -p layout`、`python3 scripts/test.py reftest`、`python3 scripts/test.py wpt css/css-text css/css-fonts` |
 | 簡單的文字一趟分析出來的和一趟一趟分析的相同（每個字元的 byte、script、level 和旗標） | `cargo test -p text analysis`（範圍裡的每個字元單獨、夾在字母中間、全部排在一起各比對一次；debug build 每次走這條路都比對）、`cargo test -p layout`、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
+| 重建行內內容時不重做的四項結果不變：metrics 和重讀的相同（debug build 每次用到留著的都重讀比對）、收集出來的文字、run、tag 和來源位置 | `cargo test -p text fonts`、`cargo test -p text font_service`、`cargo test -p layout`（`collapse_white_space` 的 unit test、`shaping`）、reftest、`css/css-text`、`css/css-fonts` 的 WPT |
 
 ## 做過的檢查
 
@@ -91,6 +93,41 @@ TipTap 對 Chrome（46.1 ms）從 1.68 倍到 1.51 倍。其他 suite 的尖峰�
 **和原本說的不一樣的一處**：說的是「一趟做完」，做出來是兩趟：斷行的表（`line_table::line_breaks`）還是在前面自己走一趟。它照字走、表決定不了的字整個交給 ICU4X，和每個字元填一筆的迴圈合不起來；併起來記在 RFC 的「之後的可能」。
 
 **計時**（和第 1 段同一個臨時的測試，沒有 commit）：每輪 19.3 → 13.4 ms（三次：13.8、13.4、14.0）；分析在取樣上約 15%，2 ms 上下。
+
+**Speedometer**（`bench.py speedometer --against main --runs 5`，`main` 是 `8c7ee1f6`，這一段是 `9d7e6fdc`，所以是第 1、2 段合計；中位數和範圍）：
+
+| | `main` | 第 1、2 段 | 變化 | 只有第 1 段時 |
+| --- | --- | --- | --- | --- |
+| Editor-TipTap，ms | 77.4（76.6–78.3） | 66.9（66.4–67.8） | −13.6% | 69.6 |
+| 其他 19 個 suite 合計，ms | 780.9 | 779.5 | −0.2%（每個都在 ±2% 以內） | 780.8 |
+| 20 個 suite 合計，ms | 858.3 | 846.4 | −1.4%（幾何平均 −0.9%） | 850.4 |
+| Editor-TipTap 的尖峰記憶體 | 499 MB | 481 MB | −3.6% | 477 MB |
+
+這一段在 TipTap 上是 69.6 → 66.9 ms（−2.7），和估計的「分析 5.8 → 3 ms 上下」相符。TipTap 對 Chrome（46.1 ms）是 1.45 倍，還差約 21 ms。其他 suite 的尖峰記憶體在 −2.3% 到 +2.4% 之間。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts`（7301 個檢查），都沒有非預期的。
+
+### 第 3 段：重建行內內容時重讀、重建的東西（2026-12-05，Linux x86_64）
+
+**新的測試**：
+
+- `text` 的 `font_service`：`a_text_asks_for_the_fallbacks_of_its_scripts_once`、`a_text_of_another_script_alone_asks_for_no_latin`（一個記下被問了哪些 script 的假 service：只有引號和破折號的文字要 Latin；Latin 的文字裡有一個別的 script 的字母時還是逐字元看；只有別的 script 的文字不要 Latin）。
+- `text` 的 `fonts`：`a_face_s_metrics_are_read_once_for_a_size_and_its_variation`（兩張表各自：同一個 key 讀一次，大小、字型、座標、設定的 axis、值、順序不同的各讀一次，值和直接讀的相同）、`the_metrics_kept_are_dropped_when_there_are_many`（1024 筆時第一筆還在，再多一筆就全部重讀）。
+- `text` 的 `shape_cache`：`a_run_s_kept_metrics_are_by_its_own_font_size_and_coordinates`（兩個 run 兩個字型；測試用的字型沒有 variable 的，variation 的座標是把 shaped text 複製一份、手動填的）。
+- `layout` 的 `shaping`：`spans_that_share_a_font_have_it_converted_once`（元素、它的文字、繼承它的元素共用一份；不同大小、weight 各一份，重複出現的不重做）、`a_font_looked_for_among_the_last_few_is_the_one_found`（9 個大小之後重複最後一個：找到的是它、不是前面的；剛好第 8 份找得到、第 9 份找不到）、`a_font_s_metrics_are_read_once_for_the_layouts_that_have_it`（第二次排版同一個字型不讀；讀的次數寫死）。
+- `layout` 的 `text.rs` 的 unit test：`a_removed_space_leaves_the_runs_with_their_own_text`（被拿掉的空白是 run 的結尾、是整個 run、是同一個文字自己的換行拿掉的、是前一個文字的；兩個、三個、四個 byte 的字元的 byte 位移和 UTF-16 位置）、`tags_are_at_bytes_of_the_text`。
+
+**mutation test**（`mutants-3.toml`，43 條）：全部抓到，其中 2 條補了測試之後抓到：找字型時只看最近 7 份（測試沒有釘住 8；補了剛好第 8 份的案例）、run 的 metrics 不看它自己的 variation 座標（測試用的字型都不是 variable 的；補了手動填座標的測試）。分類：fallback 的 script（2）、共用的字型（12）、metrics（17）、收集文字（12）。
+
+**結果一樣、只是慢的**（`docs/test-gaps.md`）：留在 Latin 的文字還是逐字元查 script。
+
+**對到行時發現的**：
+
+- 每個 span 的樣式都帶 optical size（`opsz`）的 variation 設定，所以 `shaped_run_metrics`（span 沿用 run 的 metrics）對一般的文字從來沒走到：每個 span 每次排版都呼叫 `selected_font_metrics`，重算 variation 的位置、重讀 metrics。現在照設定留著。
+- 兄弟元素各自用 inline style 設同樣的字型時，`FontDescription` 不是同一個 `Arc`（規則比對出來的才共用），各轉一份：結果一樣，沒有處理。
+- 每個文字節點另有一份每個字元 12 byte 的來源位置（`TextSource::chars`，對應 Blink 的 `OffsetMapping`，它是用範圍存的），屬於第 5 段。
+
+**計時**：這一段的四項主要在 `layout`，臨時的計時測試（只量 `text` 的 shaping）量不到，沒有數字。
 
 **Speedometer**：還沒量（使用者要求時量）。
 

@@ -388,6 +388,20 @@ impl ShapedText {
         scaled_metrics(font.blob.data(), font.index, run.font_size, &coords)
     }
 
+    /// [`Self::run_metrics`], from the ones `fonts` keeps.
+    pub fn run_metrics_kept(&self, fonts: &mut FontContext, run_index: usize) -> ScaledMetrics {
+        let Some(run) = self.runs.get(run_index) else {
+            return ScaledMetrics::default();
+        };
+        let font = &self.fonts[run.font_index];
+        fonts.scaled_metrics(
+            &font.blob,
+            font.index,
+            run.font_size,
+            &self.normalized_coords[run.normalized_coords_range.clone()],
+        )
+    }
+
     fn intern_font(&mut self, font: &SelectedFont) -> usize {
         if let Some(pos) = self.fonts.iter().position(|f| f.same_face(font)) {
             return pos;

@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 2 段）
+- 狀態：🚧 已排程：2026-12-05（第 3 段）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -99,7 +99,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 考慮過的做法：
 
 - **B1：簡單的文字一趟做完**（選這個，「已決定的事項」第 2 條）。
-- **不建每個字元的紀錄、斷行排到才算**，照 Chrome。要改 `layout` 和 shaping 讀 `CharInfo` 的每個地方（約 35 處），斷行的成本只是搬到排成行；等第 4 段做完再看（「已決定的事項」第 3 條）。
+- **不建每個字元的紀錄、斷行排到才算**，照 Chrome。要改 `layout` 和 shaping 讀 `CharInfo` 的每個地方（約 35 處），斷行的成本只是搬到排成行；這一段不做，之後定成第 4、5 段（「已決定的事項」第 6 條）。
 - **字詞快取的一筆帶著那個字的分析結果**：字裡面的旗標只和字自己有關，但字的邊界上的斷行機會、script 的傳遞要另外算，省的不比 B1 多，沒有做。
 
 做成的樣子（`text` 的 `analysis/mod.rs`）：
@@ -115,19 +115,39 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 ### 第 3 段：重建行內內容時重讀、重建的東西
 
-其他 19 個 suite 上段落快取多半命中，剩下的是 `InlineContent::new` 自己的工作：
+兩組成本，都在 `InlineContent::new` 周圍（第 2 段之後對到行的）：
 
-- 字型的 metrics 每次從字型的表讀（`text::fonts::selected_font_metrics`、`ShapedText::run_metrics` → `scaled_metrics` → `FontRef::table_data`，合計 2.4 ms）。Blink 的 `SimpleFontData` 建的時候讀一次 `FontMetrics`，之後只拿（記得的，還沒核對）。候選：跟著 `SelectedFont`（或 `FontContext` 裡照字型和大小）留著，像 RFC 0160 的 `first_available_font`。
-- 每個 span 的 computed style 換成 `OwnedShapeStyle`（`from_css`，連同兩個 closure 2.4 ms）。候選：照 computed style 的身分留著換好的結果，或讓段落快取的 key 直接用樣式的號碼、不先建出整個樣式。
-- 比對段落快取的 key（`memcmp` 0.8 ms、`RunStyle::is` 0.5 ms）、`Vec` 長大（0.5 ms）、`substitute_fragment`（0.8 ms）、`resolve_families`（0.5 ms）。
+- **其他 19 個 suite**（段落快取多半命中，剩下的是重建行內內容自己的工作）：字型的 metrics 每次從字型的表讀（`text::fonts::selected_font_metrics`、`ShapedText::run_metrics` → `scaled_metrics` → `FontRef::table_data`，合計 2.4 ms）；每個 span 的 computed style 換成 `OwnedShapeStyle`（`from_css`，連同兩個 closure 2.4 ms，同一個 run 連著建兩份一樣的）。
+- **TipTap**（「準備的其他部分」10.9 ms，Chrome 對應的約 3.8 ms）：收集文字走兩趟，先把每個字元存成一筆 24 byte 的 `(char, item, 來源的 UTF-16 起訖)`、再一筆一筆搬進字串和位移表（`InlineContent::new` 自己 3.7 ms，陣列長大 0.9 ms）；每個字元各推一筆樣式、shaping 樣式、斷行規則（0.9 ms）；切 segment 和段落快取的 key（2.5 ms）；準備 fallback 字型時非 ASCII 的文字逐字元查 script（`ServedFonts::prepare_text`，1.3 ms：TipTap 的文字有彎引號，每段都走到）。
 
-每一項都小，做哪些、怎麼留，開始前對到行再定。
+做保留現在資料形狀、之後改形狀也留得住的四項（「已決定的事項」第 5 條）：
 
-### 第 4 段（量了再決定）：排成行和內容寬度
+1. 字型的 metrics 照字型、大小和 variation 留著，不重讀。
+2. `OwnedShapeStyle` 一個 run 只建一次，同一個 computed style 不重建。
+3. 收集文字直接寫進字串，不經過中間那份每個字元一筆的紀錄。
+4. 簡單的文字（第 2 段的範圍）不逐字元查 script。
 
-- 真的排版時不必要的內容寬度：`compute_inline` 的 measure 只在 box 由內容決定寬度時才算 `fit`。要先確認 taffy 拿回報的寬度算的可捲動溢出範圍不變。上限約 1 到 2 ms。
-- TipTap 的排成行 10.0 對 4.5 ms：還沒有細分。
-- 前三段做完再量一次，剩下的值得做才做。
+每個字元一格的三個陣列不在這一段動：第 5 段會拿掉。
+
+做成的樣子：
+
+1. **metrics**：`text` 的 `FontContext` 留著讀過的（`KeptMetrics`），兩張表：照 blob、index、大小和 variation 的座標（shaped run 的，`FontContext::scaled_metrics`、`ShapedText::run_metrics_kept`），照 blob、index、大小、synthesis 和樣式的 variation 設定（span 的，`FontContext::selected_font_metrics`）。metrics 只由 key 決定，不隨字型集合失效；各 1024 筆，滿了全部丟掉。對到行時發現的：每個 span 的樣式都帶 `opsz`（optical size）的設定，所以「span 沿用 run 的 metrics」那條捷徑對一般的文字從來沒走到，每個 span 每次排版都重算 variation 的位置、重讀 metrics。
+2. **`OwnedShapeStyle`**：拆成字型的部分（`OwnedFont`：families、大小、weight、width、style、features、variations）和 letter-spacing、word-spacing。一份行內內容裡（`SpanFonts`）字型的部分照 computed style 的 `font`（`Arc<FontDescription>`）的位址共用：元素和它的文字、繼承它的子元素都是同一個 `Arc`，原本每個 span 一份、每個 run 再一份。只在最近做的 8 份裡找（一段裡同時在用的字型不多；找不到就再做一份，結果一樣）。不跨行內內容留著：位址在樣式重算之後會換人，要留就得連同 `Arc` 一起留、字型集合變了還要清，這一項的成本主要是同一份裡的重複，先不做。
+3. **收集文字**（`collapse_white_space`）：直接寫進字串、run 和 tag 的位置（`Collapsed`），不經過每個字元一筆的 `Vec` 和 byte 位移表。拿掉一個收合出來的空白（在強制換行前、內容的結尾）時：字串去掉最後一個 byte，最後一個 run 跟著縮短、它在文字節點裡的位置去掉一筆，縮到空的 run 拿掉，後面的 tag 往回移。每個文字節點每個字元的來源位置（`TextSource::chars`，12 byte）還在，屬於第 5 段。
+4. **fallback 字型**（`ServedFonts::prepare_text`）：每個字元都在分析用的「留在 Latin」的範圍裡的文字要的就是 Latin（有 Latin 的字母，或都沒有 script 而預設 Latin），不逐字元查 script。
+
+### 第 4、5 段：資料的形狀
+
+第 1 段之後 TipTap 的文字是 43 對 20 ms；前三段和「排成行不重複走」做完，估計還剩 10 ms 上下（估計，不是量的），是形狀本身的成本：一個普通的 Latin 字元留下約 77 byte（`CharInfo` 12、`ShapedCluster` 32、`ShapedGlyph` 16、byte 位移 8、三個樣式的陣列 9），每一階段把這些表走一遍；Blink 對簡單的文字只存範圍（`details.md` 的「資料的形狀」）。
+
+方向（「已決定的事項」第 6 條）：
+
+- **先把讀和存分開**：`layout` 和 shaping 讀每個字元、每個 cluster 的地方（約 60 處）改成經過存取函式和 iterator，不直接拿陣列。介面不能假設後面是一張表：不回傳整段 `CharInfo` 或 cluster 的 slice，只有「問第幾個的某個性質」和 iterator。這一步行為和效能都不變。
+- **再換簡單文字的存法**：邊界後面，簡單的文字用範圍表示（整段一個 script、一個 level；樣式照 run 的範圍；一個字元一個 glyph 時 cluster 從 glyph 推，不另外存），其他的文字照舊存表。一段文字只用一種；debug build 兩種都建、比對讀出來的相同。
+- **第 4 段**：立邊界；簡單的行在新的形狀上找行尾（位置表上二分搜尋，照 Blink 的 `ShapingLineBreaker`）、一行的 run 用範圍表示、建 fragment 不複製 `Arc`；真的排版時不必要的內容寬度（`compute_inline` 的 measure 只在 box 由內容決定寬度時才算 `fit`，要先確認 taffy 拿回報的寬度算的可捲動溢出範圍不變）。
+- **第 5 段**：簡單的文字不再建 cluster 的紀錄、`CharInfo` 和每個字元一格的樣式陣列。
+
+第 4 段開始前，目標的形狀（邊界的介面、簡單的文字存什麼、哪些讀的地方要改）寫成這一節的內容給使用者確認。
 
 ### 測試
 
@@ -142,7 +162,8 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 1. 字詞拼回一段。
 2. 段落快取不命中時的分析。
 3. 重建行內內容時重讀、重建的東西。
-4. 排成行和內容寬度（量了再決定）。
+4. 讀和存分開；簡單的行在新的形狀上排成行；內容寬度。
+5. 簡單的文字不建每個字元、每個 cluster 的紀錄。
 
 每一段開始前只決定那一段的事。
 
@@ -174,16 +195,19 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 3. 順序不變（分析 → 準備的其他部分 → 排成行）。第 1 段之後的取樣上 TipTap 還差 23 ms，四項都有：shaping 2.7、分析 5.8、準備的其他部分 7.1、排成行 5.8、內容寬度 1.2（`details.md`）。「不建每個字元的紀錄」等第 4 段收尾時重新取樣再決定：分析還剩 2 ms 以上、讀那張表的地方已經不多，就在這份 RFC 加一段；剩不到 1 ms 就記進 `docs/performance-gaps.md`、不做。
 4. 每一段做完不各自 merge，整份做完才 merge 回 `main`。
 
+5. 第 3 段做四項保留現在資料形狀的（metrics 留著、`OwnedShapeStyle` 一個 run 建一次、收集文字直接寫進字串、簡單的文字不逐字元查 script）。不在這一段把每個字元一格的樣式陣列改成範圍：單獨做只多省不到 1 ms，而且是下一條的一部分。
+6. 資料的形狀要改，現在就承諾（改掉第 3 條的「第 4 段收尾時再決定」）：簡單的文字用範圍表示，其他的文字照舊存表，兩種並存，debug build 比對。理由：每個字元一筆紀錄的形狀決定下限，簡單的文字付了複雜文字的價錢；第 4 段本來就要引進新的形狀（位置表），不先定目標會建在 cluster 的紀錄上、之後重寫。先立讀取的邊界，再換邊界後面的存法。不選「全部換成 Blink 的形狀、只留一種」：複雜的文字本來就需要逐字元的資訊，改動從簡單文字的存法變成整個文字引擎的存法；有了邊界，之後可以一類一類擴大（「之後的可能」）。代價：邊界後面的程式和測試多一份；立邊界動到的檔案多。
+
 ## 待決定
 
-1. 第 3 段的做法：那一段開始前在取樣上對到行、列選項。
-2. 第 4 段的做法：方向在 `details.md`（簡單的行用位置表跳到行尾、一行的 run 用範圍表示、建 fragment 不複製 `Arc`），開始前列選項。
-3. 每一段做完要不要量 Speedometer（第 1 段量了）。
+1. 第 4 段開始前：目標的形狀（邊界的介面、簡單的文字存什麼、哪些讀的地方要改）。
+2. 每一段做完要不要量 Speedometer（第 1、2 段量了）。
 
 ## 之後的可能
 
 - taffy 的 flex 在兩個寬度各排一次 item 的原因。
 - canvas 的 `measureText` 算墨水範圍的成本。
-- 不建每個字元的 `CharInfo`、簡單的文字用一個範圍代替整張表（「已決定的事項」第 3 條的條件）。
+- 邊界後面省的存法一類一類擴大：加上 inline object、多種 script 但全部 LTR 的文字（script 存成幾個範圍）、有 bidi 的文字（level 存成範圍）；用表的那條路沒剩多少文字在走時，評估要不要全部換成 Blink 的形狀、只留一種。換不掉的差別：文字是 UTF-8（非 ASCII 的文字仍需要 byte 和字元的對應）、字詞快取。
+- 轉給 shaper 的字型跨行內內容留著（現在只在一份裡共用），以及照值而不是照位址共用（兄弟元素各自用 inline style 設同樣的字型時各轉一份）。
 - 簡單的文字裡容許 U+FFFC（inline object）：Blink 的範圍有它；要在那一趟裡補上它前後的斷行機會。
 - 斷行的表和填每個字元併成一趟。
