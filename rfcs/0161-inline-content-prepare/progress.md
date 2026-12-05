@@ -358,3 +358,18 @@ TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
 - 其他 suite 都在 ±2.4% 以內。變慢最多的是 TodoMVC-Preact-Complex-DOM（+2.4%，14.6 → 15.0，範圍重疊；第 3 段時是 +4.1%，那 0.5 ms 沒有查）和 TodoMVC-React-Complex-DOM（+2.1%，第 3 段時 +1.8%）、Charts-chartjs（+1.8%，第 3 段時 +2.1%，當時單獨重量是雜訊）。
 - 其他 suite 的尖峰記憶體在 −2.3% 到 +2.1% 之間。
 
+### 第 5 段開始前：非 Latin 文字的基準（2026-12-06，Linux x86_64）
+
+`bench.py blink-perf --pages layout/ArabicLineLayout.html,layout/hindi-line-layout.html,layout/japanese-kokoro-insert.html,layout/character_fallback.html,layout/latin-ebook.html,layout/line-layout.html --timeout 180`，machopo 是 `3d08ef58`（和 `96a23d71` 同樣的程式），Chrome for Testing 152.0.7977.82。六頁 machopo 都跑得起來、結果有效：
+
+| 頁 | 單位 | machopo | Chrome | machopo 慢幾倍 |
+| --- | --- | ---: | ---: | ---: |
+| `ArabicLineLayout` | runs/s | 928 | 605 | 0.65 |
+| `hindi-line-layout` | runs/s | 1579 | 2444 | 1.55 |
+| `japanese-kokoro-insert` | ms | 26.3 | 43.7 | 0.60 |
+| `character_fallback` | ms | 4.6 | 24.8 | 0.19（工具標成可疑：快超過 2 倍，兩邊做的事可能不一樣，沒有查） |
+| `latin-ebook` | ms | 90.6 | 42.6 | 2.13 |
+| `line-layout` | runs/s | 1420 | 923 | 0.65 |
+
+阿拉伯文、日文和 `line-layout` 三頁現在就比 Chrome 快；慢的是印地文（1.55 倍）和 Latin 的長文（2.13 倍）。各一次、沒有重複，只當第 5 段各步比較的起點。
+
