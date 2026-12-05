@@ -336,3 +336,21 @@ TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
 
 **跑過的檢查**（整個第 4 段做完的那一次）：`cargo test --workspace`（6181 個通過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-flexbox css/css-grid css/css-sizing css/css-align css/css-position css/css-contain css/css-multicol css/css-tables`（30121 個檢查），都沒有非預期的。之後只改了測試（上面補的那一個），再跑 `cargo test -p layout` 和 mutation test。
 
+### 第 4 段合計：整套 Speedometer（2026-12-06，Linux x86_64）
+
+`bench.py speedometer --against main --runs 5`，`main` 是 `8c7ee1f6`，這一段是 `96a23d71`，所以是第 1 到 4 段合計；中位數和範圍，ms：
+
+| | `main` | 第 1–4 段 | 變化 | 只到第 3 段時 |
+| --- | --- | --- | --- | --- |
+| Editor-TipTap | 77.1（76.3–77.5） | 56.7（56.1–57.1） | −26.4% | 64.9 |
+| NewsSite-Next | 74.9（73.7–76.7） | 72.4（72.0–73.7） | −3.4% | 75.1 |
+| NewsSite-Nuxt | 64.0（63.1–65.2） | 61.7（60.7–62.4） | −3.5% | 63.6 |
+| 其他 19 個 suite 合計 | 776.8 | 773.0 | −0.5% | 778.5 |
+| 20 個 suite 合計 | 853.9 | 829.7 | −2.8%（幾何平均 −1.8%） | 843.4 |
+| Editor-TipTap 的尖峰記憶體 | 508 MB | 482 MB | −5.0% | 481 MB |
+
+- TipTap 對 Chrome（46.1 ms）是 1.23 倍，還差約 10.6 ms（第 3 段做完時 1.41 倍、約 19 ms）。
+- NewsSite 的兩個 suite 在第 4 段各快了約 2–2.7 ms（範圍和 `main` 的幾乎不重疊）。是 4b、4c 還是 4d 的沒有分開量：4b、4c 只量了 TipTap 和 TodoMVC-Preact-Complex-DOM；NewsSite 有 flex 的 item 重斷行（4d 減半的那一種），也有大量文字（4b）。
+- 其他 suite 都在 ±2.4% 以內。變慢最多的是 TodoMVC-Preact-Complex-DOM（+2.4%，14.6 → 15.0，範圍重疊；第 3 段時是 +4.1%，那 0.5 ms 沒有查）和 TodoMVC-React-Complex-DOM（+2.1%，第 3 段時 +1.8%）、Charts-chartjs（+1.8%，第 3 段時 +2.1%，當時單獨重量是雜訊）。
+- 其他 suite 的尖峰記憶體在 −2.3% 到 +2.1% 之間。
+
