@@ -173,6 +173,10 @@ pub struct StyleEngine {
     /// SVG presentation attributes' declarations by attribute and value
     /// (`hints`): moved into each recalc's walk and back.
     presentation_attributes: style_resolver::PresentationAttributeCache<dom::NameId>,
+    /// Whole-element SVG presentation attribute cache (`hints`): shares one
+    /// `Arc<CssPropertyValueSet>` across elements with identical presentation
+    /// attributes so new elements allocate nothing and hit MPC via `Arc::ptr_eq`.
+    whole_presentation: hints::WholeElementPresentationCache,
     /// The images the backgrounds of the elements styled since the host
     /// last took them show, by element (`take_background_image_urls`).
     background_image_urls: Vec<(gfx::NodeId, computed_style::ImageUrl)>,
@@ -402,6 +406,7 @@ impl StyleEngine {
             bloom: None,
             matched_multi: Vec::new(),
             presentation_attributes: style_resolver::PresentationAttributeCache::default(),
+            whole_presentation: hints::WholeElementPresentationCache::default(),
             background_image_urls: Vec::new(),
             url_context: None,
             #[cfg(debug_assertions)]
@@ -547,6 +552,16 @@ impl StyleEngine {
     /// How many attribute values the presentation attribute cache keeps.
     pub fn presentation_attributes_for_testing(&self) -> usize {
         self.presentation_attributes.len_for_testing()
+    }
+
+    /// How many whole-element SVG presentation cache hits have occurred so far.
+    pub fn whole_presentation_hits_for_testing(&self) -> usize {
+        self.whole_presentation.hits
+    }
+
+    /// How many entries the whole-element SVG presentation cache keeps.
+    pub fn whole_presentation_len_for_testing(&self) -> usize {
+        self.whole_presentation.len_for_testing()
     }
 
     /// Whether the next recalc styles everything again for what viewport
@@ -786,6 +801,7 @@ impl StyleEngine {
             background_image_urls: Vec::new(),
             url_context: self.url_context.clone(),
             presentation: std::mem::take(&mut self.presentation_attributes),
+            whole_presentation: std::mem::take(&mut self.whole_presentation),
             now: cx.animation_time(document),
             met: Vec::new(),
             linear: self.testing.linear_matching,
@@ -835,6 +851,7 @@ impl StyleEngine {
         self.background_image_urls
             .append(&mut walk.background_image_urls);
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
+        self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
         cx.forget_removed(&walk.met);
         // Before the debug build's checks below, which match again.
         self.testing.matched_selectors = self.testing.matched_selectors.wrapping_add(walk.matched);
@@ -959,6 +976,7 @@ impl StyleEngine {
             background_image_urls: Vec::new(),
             url_context: self.url_context.clone(),
             presentation: std::mem::take(&mut self.presentation_attributes),
+            whole_presentation: std::mem::take(&mut self.whole_presentation),
             now: 0.0,
             met: Vec::new(),
             linear: self.testing.linear_matching,
@@ -990,11 +1008,13 @@ impl StyleEngine {
             element,
             walk.url_context.as_ref(),
             &mut walk.presentation,
+            &mut walk.whole_presentation,
         );
         let mut provenance = Vec::new();
         walk.collect_rule_blocks(element, Some(&mut provenance));
         let matched = walk.matched_selectors.take().unwrap_or_default();
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
+        self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
         // Each target's rules: the element's own, then its pseudo-elements'.
         let mut explained = walk
             .matched_rules
@@ -1821,6 +1841,8 @@ struct Walk<'s, 'a, 'gc> {
     url_context: Option<css::UrlContext>,
     /// `StyleEngine::presentation_attributes`, for the walk.
     presentation: style_resolver::PresentationAttributeCache<dom::NameId>,
+    /// `StyleEngine::whole_presentation`, for the walk.
+    whole_presentation: hints::WholeElementPresentationCache,
     /// The document timeline's time, and the roots of removed subtrees
     /// back in the document the walk came to (`Cx::forget_removed` once
     /// they are styled).
@@ -2608,13 +2630,18 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// cascades as its style is.
     fn verify(&mut self, element: NodeRef<'gc>, parents: Parents<'_>, style: &Arc<ComputedStyle>) {
         // The check's work isn't the walk's: the counts as they were.
-        let (matched, hits) = (self.matched, self.cache.borrow().hits);
+        let (matched, hits, whole_hits) = (
+            self.matched,
+            self.cache.borrow().hits,
+            self.whole_presentation.hits,
+        );
         let inline = self.cx.inline_style(element);
         let presentation = hints::declarations(
             self.cx,
             element,
             self.url_context.as_ref(),
             &mut self.presentation,
+            &mut self.whole_presentation,
         );
         let (again, _) = self.cascade(
             element,
@@ -2636,6 +2663,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         );
         self.matched = matched;
         self.cache.borrow_mut().hits = hits;
+        self.whole_presentation.hits = whole_hits;
     }
 
     /// `element`'s style worked out again and written: its old one kept
@@ -2653,18 +2681,50 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // The element's one copy (the DOM's: CSSOM's, or parsed from the
         // attribute the first time and kept).
         let inline = self.cx.inline_style(element);
-        let presentation = hints::declarations(
-            self.cx,
-            element,
-            self.url_context.as_ref(),
-            &mut self.presentation,
-        );
+        let existing = self.cx.element_style(element, token);
+        let cached_presentation = (!moved && self.cx.has_valid_presentation(element))
+            .then(|| existing.and_then(|written| written.presentation.clone()));
         // Its style change event: its animations' and its
         // pseudo-elements' start, change or stop, and give their values.
-        let old_pseudo = self
-            .cx
-            .element_style(element, token)
-            .and_then(|written| written.pseudo.as_deref());
+        let old_pseudo = existing.and_then(|written| written.pseudo.as_deref());
+        let presentation = match cached_presentation {
+            Some(cached) => {
+                #[cfg(debug_assertions)]
+                {
+                    let whole_hits = self.whole_presentation.hits;
+                    let fresh = hints::declarations(
+                        self.cx,
+                        element,
+                        self.url_context.as_ref(),
+                        &mut self.presentation,
+                        &mut self.whole_presentation,
+                    );
+                    self.whole_presentation.hits = whole_hits;
+                    let same = match (&cached, &fresh) {
+                        (None, None) => true,
+                        (Some((a, da)), Some((b, db))) => {
+                            da == db
+                                && (Arc::ptr_eq(a, b)
+                                    || a.with_urls_as_written() == b.with_urls_as_written())
+                        }
+                        _ => false,
+                    };
+                    debug_assert!(
+                        same,
+                        "stale cached ElementStyle::presentation on node #{}",
+                        self.cx.node_id(element).get()
+                    );
+                }
+                cached
+            }
+            None => hints::declarations(
+                self.cx,
+                element,
+                self.url_context.as_ref(),
+                &mut self.presentation,
+                &mut self.whole_presentation,
+            ),
+        };
         let (style, pseudo) = self.cascade(
             element,
             parents.style,
@@ -2708,6 +2768,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         written.inline = inline;
         written.presentation = presentation;
+        if hints::can_cache_on_element(self.cx, element) {
+            self.cx.set_presentation_valid(element);
+        }
         written.computed = Some(style.clone());
         style
     }
@@ -2945,32 +3008,42 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         parent: &Arc<ComputedStyle>,
         layout_parent: &ComputedStyle,
         inline: Option<&Arc<CssPropertyValueSet>>,
-        presentation: Option<&(Arc<CssPropertyValueSet>, u64)>,
+        presentation: Option<&(Arc<CssPropertyValueSet>, Option<std::num::NonZeroU64>)>,
         change: Option<StyleChangeOf<'_>>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
         self.collect_rule_blocks(element, None);
         let matched = std::mem::take(&mut self.matched_rules);
         let mut merged_own: Blocks<'_>;
         let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
-            merged_own = Blocks::with_capacity(matched[0].len().saturating_add(4));
+            // `matched[0]` is already sorted by `CascadePriority`
+            // (`collect_rule_blocks`). Collect the 1–3 element-own blocks in
+            // ascending priority order and splice them directly without sorting.
+            let mut extra: smallvec::SmallVec<[Block<'_>; 3]> = smallvec::SmallVec::new();
             // Author level, specificity 0, and before every rule: order 0 is a
             // UA rule's at most, and those are a level below.
             if let Some((hints, digest)) = presentation {
+                debug_assert!(
+                    !hints.has_important(),
+                    "presentation hints must not contain !important declarations"
+                );
+                let source = match digest {
+                    Some(digest) => BlockSource::Hints(hints, digest.get()),
+                    None => BlockSource::Own,
+                };
                 push_block(
-                    |block| merged_own.push(block),
+                    |block| extra.push(block),
                     Origin::Author,
                     0,
                     false,
                     0,
                     0,
                     hints,
-                    BlockSource::Hints(hints, *digest),
+                    source,
                 );
             }
-            merged_own.extend_from_slice(&matched[0]);
             if let Some(inline) = inline {
                 push_block(
-                    |block| merged_own.push(block),
+                    |block| extra.push(block),
                     Origin::Author,
                     0,
                     true,
@@ -2980,7 +3053,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     BlockSource::Own,
                 );
             }
-            merged_own.sort_by_key(|(priority, ..)| *priority);
+            debug_assert!(extra.is_sorted_by_key(|(priority, ..)| *priority));
+            let base = &matched[0];
+            merged_own = Blocks::with_capacity(base.len().saturating_add(extra.len()));
+            let mut cursor = 0;
+            for block in extra {
+                let offset = base[cursor..].partition_point(|(priority, ..)| *priority < block.0);
+                let next = cursor.saturating_add(offset);
+                merged_own.extend_from_slice(&base[cursor..next]);
+                merged_own.push(block);
+                cursor = next;
+            }
+            merged_own.extend_from_slice(&base[cursor..]);
+            debug_assert!(merged_own.is_sorted_by_key(|(priority, ..)| *priority));
             &merged_own
         } else {
             &matched[0]

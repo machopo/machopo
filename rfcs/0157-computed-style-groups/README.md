@@ -146,8 +146,9 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 
 | 選項 | 做法 | 優缺點與成本 | 四大瀏覽器對照 |
 | --- | --- | --- | --- |
-| **4A-a（2026-12-04 的看法：傾向採用，全套根治）** | (1) 將 `Value::BorderImageWidth`（128 B）改為 `Box<[SpecifiedBorderImageWidth; 4]>`，並檢查其他撐大 `enum Value` 的罕見變體，將 `Declaration` 由 ~136 B 壓回 ≤ 48 B；(2) 為無單位 SVG 長度／數值屬性（`x`/`y`/`width`/`height`/`cx`/`cy`/`r`/`rx`/`ry`/`stroke-width`/`opacity`/`fill-opacity`/`stroke-opacity`/`font-size`）新增純 ASCII 快速解析路徑，徹底消除「先開必敗 `cssparser` → `format!`/`Vec`/`join` → 重開第二次 `cssparser`」；(3) 不讓唯一數值座標（`x`/`y`/`width`/`height`/`cx`/`cy`/`r`/`transform` 含數字）洗爆 `PresentationAttributeCache`（或改 LRU 淘汰，避免整表 `clear()` 把 `fill="none"` 洗掉），並以 `DomString::addr()` 或單層鍵查快取；(4) 啟用並正確維護 `ElementStyle::presentation` 快取（或改整元素 `Arc<CssPropertyValueSet>` 輕量快取讓 MPC `Arc::ptr_eq` 命中）；(5) `<path d>` 解析時直接輸出絕對化 `Arc<[PathSegment]>` 並跳過對長 `d` 字串算無意義 `digest`；(6) `Walk::cascade` 直接以 `partition_point` 有序插入 presentation hints 免複製排序 | 直接對症下藥解決 `details.md` 盤點的全部 8 項根因；`Value` 瘦身同時加速全站 CSS 解析、`CSSPropertySetterGetter` 與所有 cascade；所有快路徑皆可在 debug build 交叉核對完整 `cssparser` | **Blink** `PresentationAttributeCache`（整元素 `MutableCSSPropertyValueSet` 快取＋`Element::EnsurePresentationAttributeStyle` 真的重用＋`CSSParserFastPaths` 直接解析簡單數值／顏色）；**WebKit** `PresentationAttributeCache` 整元素快取＋快速數值解析；**Stylo** 內建 fast-path SVG attr 解析；**Ladybird** 直接轉型為靜態／預解析值不經大宣告中介 |
-| **4A-b（只修快路徑與 `Value` 瘦身，移除廢棄 `ElementStyle::presentation`）** | 做上述 (1)(2)(3)(5)(6)，但不啟用元素上存 `presentation`，直接刪掉只寫不讀的 `ElementStyle::presentation`（幫每個 `ElementData` 省回 24 B） | `ElementData` 更小且省去一個作廢不變式；但既有 SVG 元素在 hover/父樣式變更重算時仍須重跑 SVG hints，且無法靠整元素 `Arc<CssPropertyValueSet>` 命中 MPC `Arc::ptr_eq` | 較精簡但對動態互動 SVG 圖表重算較慢 |
+| **4A-a（採用，全套根治）** | (1) 壓縮 `LengthUnit`（將 16 種 viewport 單位由 `&'static str` 改為 1-byte enum、`Length`/`LengthPercentage` 減半）、封裝 `CssUrlData` 為 8 B 並將 `Value::BorderImageWidth`/`BorderImageOutset`/`BorderImageSlice`/`Clip`/`TransformOrigin`/`ObjectPosition`/`TrackList`/`CornerRadius` 等大變體裝箱，將 `Declaration` 由 ~136 B 壓至 ≤ 32 B；(2) 為無單位 SVG 長度／數值／顏色／關鍵字屬性新增純 ASCII 快速解析路徑，徹底消除「先開必敗 `cssparser` → `format!`/`Vec`/`join` → 重開第二次 `cssparser`」；(3) 以 `NameId` 直接派發 SVG presentation 屬性並跳過非 presentation 屬性讀值，將 `PresentationAttributeCache` 改為固定組相聯防全清洗爆，新增帶 2-sighting 過濾之整元素 `Arc<CssPropertyValueSet>` 快取（直接以 `DomString` 為鍵免複製、命中 MPC `Arc::ptr_eq`）；(4) 以 `Node::more` 剩餘 bit (`PRESENTATION_VALID`) 真正啟用並維護 `ElementStyle::presentation`（屬性變更、`directionality` 翻轉、`moved` 與 HTML `<td>`/`<th>` 正確作廢，debug build 交叉斷言）；(5) `<path d>` 單趟直接輸出絕對化 `Arc<[PathSegment]>`（`Value::AbsolutePath` 免 `apply` 二次配置）並對長 `d` 跳過全文 `digest` 與快取污染；(6) `Walk::cascade` 直接依 `CascadePriority` 有序插入 hints 免複製排序 | 直接對症下藥解決 `details.md` 盤點的全部 8 項根因；`Value` 瘦身同時加速全站 CSS 解析、`CSSPropertySetterGetter` 與所有 cascade；所有快路徑與快取皆於 debug build 交叉核對完整路徑 | **Blink** `PresentationAttributeCache`（整元素 `MutableCSSPropertyValueSet` 快取＋`Element::EnsurePresentationAttributeStyle` 真的重用＋`CSSParserFastPaths` 直接解析簡單數值／顏色）；**WebKit** `PresentationAttributeCache` 整元素快取＋快速數值解析；**Stylo** 元素快取映射宣告＋內建 fast-path SVG attr 解析；**Ladybird** 直接轉型為預解析值＋元素快取免大宣告中介 |
+| **4A-b（整元素快取＋刪除 `ElementStyle::presentation`）** | 做上述 (1)(2)(3)(5)(6) 與整元素快取，但刪除 `ElementStyle::presentation`（幫每個 `ElementData` 省回 16 B） | `ElementData` 省 16 B 且省去元素級作廢不變式；但既有帶長 `<path d>` 或唯一座標的 SVG 在 hover／class／父樣式變更重算時仍須重跑快速解析 | 介於 Blink 與無狀態重建之間（四大瀏覽器實務上皆保留元素級快取） |
+| **4A-c（極簡：不加整元素快取＋刪除 `ElementStyle::presentation`）** | 做上述 (1)(2)(5)(6) 與改良單屬性快取，不加整元素快取並刪除 `ElementStyle::presentation` | 實作最簡、`ElementData` 省 16 B；但新建重複 SVG 仍逐個配置 `Arc<CssPropertyValueSet>` 且 MPC 無法 `Arc::ptr_eq` 短路 | 精簡過渡版，四家主力瀏覽器皆未採此低配 |
 
 ---
 
@@ -202,12 +203,11 @@ RFC 0154 落地後（2026-12-04，Apple M4、AC 供電、`perf` profile），Spe
 5. **2026-12-05（第 2 段 決定 2B 選 2B-a）**：沿用既有的具名 `pub Arc<Group>` 欄位＋`*_mut()` CoW helper（`box_data`/`surround`/`border`/`flex`/`transitions`/`effects`），與既有 6 個群組保持一致；不選新增上百個 boilerplate getter 的 2B-b。
 6. **2026-12-05（第 3 段 決定 3A 選 3A-b）**：採主副雙表＋前綴複用雜湊＋共用 `Arc<CacheEntry>`（主表維持 `1024 × 4` 用 `H_full` 100% 保住多父 full hit 零抖動、副表 `1024 × 2` 用 `H_base` 僅 32 KB 於 full miss 時提供 non-inherited partial hit 並立即回填主表，且以 `CssPropertyValueSet` 3 個剩餘 bit 預計算 `has_inherited`／`has_non_inherited_var`、`ComputeContext` 追蹤非繼承 `em` 與 `viewport`）；不選會把既有跨父 full hit 降級或引發同桶競爭的單表 3A-a1／3A-a2。
 7. **2026-12-05（第 3 段 決定 3B 選 3B-b）**：暫不做跨元素 `GroupCache`（對齊 Blink／WebKit／Stylo，避免在無 stack `StyleBuilder` 下付出臨時配置與雜湊成本），先專注完成 `3A-b` 並以實測驗證；不選先做實驗性 `GroupCache` 的 3B-a。
+8. **2026-12-05（第 4 段 決定 4A 選 4A-a）**：全套落地 SVG Presentation Hints 深度優化——瘦身 `Value`／`Declaration`（`LengthUnit` 1-byte enum、`CssUrlData` 8 B 與大變體裝箱）、純 ASCII SVG 數值／長度／顏色／關鍵字快路徑、`NameId` 直接派發＋固定組相聯單屬性快取＋2-sighting 過濾之整元素 `Arc<CssPropertyValueSet>` 快取（命中 MPC `Arc::ptr_eq`）、以 `Node::more` 的 `PRESENTATION_VALID` 真正啟用並維護 `ElementStyle::presentation`（對齊 Blink／WebKit，守住長 `<path d>` 與互動圖表重算）、`<path d>` 單趟直接輸出絕對化 `Arc<[PathSegment]>` 並跳過長 `d` 雜湊／快取污染，以及 `Walk::cascade` 有序插入 hints 免排序；不選刪除 `ElementStyle::presentation` 的 4A-b／4A-c。
 
 ## 待決定
 
-每段開始前逐段確認，不一次拍板全部：
-
-- **第 4 段開始前**：確認 **選項 4A**（是否啟用 `ElementStyle::presentation`／整元素快取或刪除該欄位）。
+全部 4 段設計決定均已確認。
 
 ## 之後的可能
 

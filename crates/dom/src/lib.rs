@@ -287,8 +287,9 @@ pub struct Node {
     /// The bits past the flag word, in the padding too (a node is 54 bytes
     /// of fields in its 56): the layout tree's flag
     /// `LayoutTreeFlags::CONTROL_STATE_CHANGED` (`style::CONTROL_STATE`),
-    /// an element's directionality (`directionality`'s two), and whether it
-    /// has ever had a `style` attribute (`style::HAS_STYLE_ATTRIBUTE`).
+    /// an element's directionality (`directionality`'s two), whether it has
+    /// ever had a `style` attribute (`style::HAS_STYLE_ATTRIBUTE`), and
+    /// whether `ElementStyle::presentation` is valid (`style::PRESENTATION_VALID`).
     more: Cell<u8>,
     /// The bits of its subtree's attribute names and classes (`bloom`,
     /// Blink's `attribute_or_class_bloom_`): room the ring of previous

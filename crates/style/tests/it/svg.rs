@@ -602,14 +602,19 @@ fn presentation_attributes_lose_to_css_and_are_svgs_only() {
 /// An SVG element's presentation attributes are parsed once and kept on
 /// it: another value of one is parsed again, another `class` keeps them;
 /// elements with the same attribute and value share its parse, but for a
-/// path's `d`. (In a debug build what is kept is also parsed again and
-/// compared, in every test.)
+/// Slow-parsed SVG presentation attributes are cached per-attribute while
+/// fast-pathed attributes bypass the cache; `ElementStyle::presentation` is
+/// reused across real restyles (`PRESENTATION_VALID`) until a presentation
+/// attribute or directionality changes.
 #[test]
 fn presentation_attributes_are_kept_until_they_change() {
-    let mut page = Page::new(
-        "<svg><rect id=a fill=red width=10></rect>\
-         <path id=b fill=red d='M0 0L10 10'></path></svg>",
-    );
+    let long_d = "M 0 0 L 10 10 L 20 5 L 30 15 L 40 0 L 50 20 L 60 10 L 70 25 L 80 15";
+    assert!(long_d.len() > 64);
+    let mut page = Page::new(&format!(
+        "<style>.x {{ opacity: 0.5; }}</style>\
+         <svg><rect id=a fill=red width=10 stroke-dasharray='4 2'></rect>\
+         <path id=b fill=red stroke-dasharray='4 2' d='{long_d}'></path></svg>"
+    ));
     let value = |page: &mut Page, id: &str, property: &str| {
         computed_value(&page.style(id), property).unwrap()
     };
@@ -627,35 +632,204 @@ fn presentation_attributes_are_kept_until_they_change() {
                 .presentation
                 .clone()
                 .unwrap()
-                .0
         })
     };
     assert_eq!(value(&mut page, "a", "fill"), "rgb(255, 0, 0)");
-    // `fill="red"` once for both, `width="10"`; not `d`.
-    assert_eq!(page.engine.presentation_attributes_for_testing(), 2);
+    assert_eq!(value(&mut page, "a", "opacity"), "1");
+    // Only slow-parsed `stroke-dasharray="4 2"` enters the per-attribute cache
+    // (once for both elements); fast-pathed `fill`/`width` and `d` bypass it.
+    assert_eq!(page.engine.presentation_attributes_for_testing(), 1);
+    // Long `<path d>` omits its MPC digest (`None`), while `#a` has `Some`.
+    assert!(kept(&mut page, "a").1.is_some());
+    assert!(kept(&mut page, "b").1.is_none());
 
-    let before = kept(&mut page, "a");
+    // Toggling `.x` triggers a real `restyle()` (opacity 1 -> 0.5), yet both
+    // elements reuse the exact same `Arc<CssPropertyValueSet>` via `PRESENTATION_VALID`.
+    let before_a = kept(&mut page, "a").0;
+    let before_b = kept(&mut page, "b").0;
     page.with("a", |cx, a| cx.set_attribute(a, "class", "x"));
+    page.with("b", |cx, b| cx.set_attribute(b, "class", "x"));
     page.recalc();
-    assert!(Arc::ptr_eq(&before, &kept(&mut page, "a")), "kept");
+    assert_eq!(value(&mut page, "a", "opacity"), "0.5");
+    assert_eq!(value(&mut page, "b", "opacity"), "0.5");
+    assert!(Arc::ptr_eq(&before_a, &kept(&mut page, "a").0), "kept a");
+    assert!(Arc::ptr_eq(&before_b, &kept(&mut page, "b").0), "kept b");
 
+    // Mutating presentation attributes invalidates `PRESENTATION_VALID` and updates styles.
     page.with("a", |cx, a| cx.set_attribute(a, "fill", "blue"));
     page.with("b", |cx, b| cx.set_attribute(b, "d", "M0 0L20 20"));
     page.recalc();
     assert_eq!(value(&mut page, "a", "fill"), "rgb(0, 0, 255)");
     assert_eq!(value(&mut page, "b", "d"), "path(\"M 0 0 L 20 20\")");
-    assert_eq!(page.engine.presentation_attributes_for_testing(), 3);
+    assert!(!Arc::ptr_eq(&before_a, &kept(&mut page, "a").0));
+    assert!(!Arc::ptr_eq(&before_b, &kept(&mut page, "b").0));
+    // Short `d` now produces an MPC digest (`Some`).
+    assert!(kept(&mut page, "b").1.is_some());
+    // Fast-pathed `fill="blue"` still does not grow the per-attribute cache.
+    assert_eq!(page.engine.presentation_attributes_for_testing(), 1);
 }
 
-/// The presentation attribute cache starts again once it keeps 4096
-/// values.
+/// Unique SVG coordinates neither pollute the per-attribute / whole-element
+/// caches nor wipe hot shared entries; distinct slow-parsed attributes stay
+/// bounded by the 2-way LRU capacity (1,024).
 #[test]
-fn the_presentation_attribute_cache_starts_again() {
+fn the_presentation_attribute_cache_stays_bounded_and_preserves_hot_entries() {
     let rects: String = (0..4097)
         .map(|i| format!("<rect width={i}></rect>"))
         .collect();
-    let page = Page::new(&format!("<svg>{rects}</svg>"));
+    let page = Page::new(&format!(
+        "<svg><rect stroke-dasharray='4 2'></rect>{rects}</svg>"
+    ));
+    // 4,097 unique `width` values use the ASCII fast path and never pollute
+    // either the per-attribute cache or the 2-sighting whole-element cache.
     assert_eq!(page.engine.presentation_attributes_for_testing(), 1);
+    assert_eq!(page.engine.whole_presentation_len_for_testing(), 0);
+    drop(page);
+
+    // Inserting more than 1,024 distinct slow-parsed values stays bounded
+    // without clearing the whole table back to 1.
+    let dashed: String = (0..1500)
+        .map(|i| format!("<rect stroke-dasharray='{i} 1'></rect>"))
+        .collect();
+    let page = Page::new(&format!("<svg>{dashed}</svg>"));
+    let len = page.engine.presentation_attributes_for_testing();
+    assert!(
+        len > 512 && len <= 1024,
+        "expected bounded 2-way cache size in (512, 1024], got {len}"
+    );
+}
+
+/// Repeated SVG elements with identical presentation attributes share one
+/// `Arc<CssPropertyValueSet>` from the whole-element cache (even when
+/// non-presentation attributes like `x1`/`y2`/`dy` differ) and hit MPC;
+/// external `url(...)` hints that resolve against document base URL skip
+/// whole-element caching, and `> 8` presentation attributes skip caching.
+#[test]
+fn whole_element_presentation_cache_shares_arc_and_ignores_non_hint_attrs() {
+    let mut page = Page::new(
+        "<svg>\
+         <line id=l1 stroke=currentColor x1=1 y1=0 x2=1 y2=10></line>\
+         <line id=l2 stroke=currentColor x1=2 y1=0 x2=2 y2=20></line>\
+         <line id=l3 stroke=currentColor x1=3 y1=0 x2=3 y2=30></line>\
+         <line id=l4 stroke=currentColor x1=4 y1=0 x2=4 y2=40></line>\
+         <text id=t1 fill=currentColor x=10 y=9 dy='0.71em'>a</text>\
+         <text id=t2 fill=currentColor x=20 y=9 dy='0.71em'>b</text>\
+         <text id=t3 fill=currentColor x=30 y=9 dy='0.71em'>c</text>\
+         <path id=p1 fill=red d='M0 0L10 10'></path>\
+         <path id=p2 fill=red d='M0 0L10 10'></path>\
+         <path id=p3 fill=red d='M0 0L10 10'></path>\
+         <rect id=u1 fill='url(other.svg#g)'></rect>\
+         <rect id=u2 fill='url(other.svg#g)'></rect>\
+         <rect id=u3 fill='url(other.svg#g)'></rect>\
+         <rect id=m1 x=1 y=2 width=3 height=4 rx=1 ry=1 fill=red stroke=blue opacity=0.5></rect>\
+         <rect id=m2 x=1 y=2 width=3 height=4 rx=1 ry=1 fill=red stroke=blue opacity=0.5></rect>\
+         <rect id=m3 x=1 y=2 width=3 height=4 rx=1 ry=1 fill=red stroke=blue opacity=0.5></rect>\
+         </svg>",
+    );
+    let kept_arc = |page: &mut Page, id: &str| {
+        let Page {
+            dom,
+            document,
+            token,
+            ..
+        } = page;
+        dom.read(|cx| {
+            let element = crate::find(cx, document.get(cx.gc), id).unwrap();
+            cx.element_style(element, token)
+                .unwrap()
+                .presentation
+                .clone()
+                .unwrap()
+                .0
+        })
+    };
+    // Sighting #1 records hash, #2 admits into whole_cache, #3+ hit and share Arc.
+    assert!(Arc::ptr_eq(
+        &kept_arc(&mut page, "l2"),
+        &kept_arc(&mut page, "l3")
+    ));
+    assert!(Arc::ptr_eq(
+        &kept_arc(&mut page, "l2"),
+        &kept_arc(&mut page, "l4")
+    ));
+    assert!(Arc::ptr_eq(
+        &kept_arc(&mut page, "t2"),
+        &kept_arc(&mut page, "t3")
+    ));
+    assert!(Arc::ptr_eq(
+        &kept_arc(&mut page, "p2"),
+        &kept_arc(&mut page, "p3")
+    ));
+    // External unresolved `url(...)` and `> 8` presentation attributes skip whole_cache.
+    assert!(!Arc::ptr_eq(
+        &kept_arc(&mut page, "u2"),
+        &kept_arc(&mut page, "u3")
+    ));
+    assert!(!Arc::ptr_eq(
+        &kept_arc(&mut page, "m2"),
+        &kept_arc(&mut page, "m3")
+    ));
+    // `<line>`, `<text>`, and short `<path>` each occupy 1 whole-cache entry
+    // and produce >= 4 hits (`l3`, `l4`, `t3`, `p3`).
+    assert_eq!(page.engine.whole_presentation_len_for_testing(), 3);
+    assert!(page.engine.whole_presentation_hits_for_testing() >= 4);
+    // All four `<line>`s share identical computed styles via MPC full hits.
+    assert!(Arc::ptr_eq(&page.style("l1"), &page.style("l4")));
+    assert!(Arc::ptr_eq(&page.style("t1"), &page.style("t3")));
+}
+
+/// HTML `dir=auto` directionality flips and `<table>` cell hints invalidate
+/// correctly when `PRESENTATION_VALID` is enabled, and ordered insertion in
+/// `Walk::cascade` preserves UA < hints < author < inline < !important order.
+#[test]
+fn presentation_invalidation_and_cascade_ordered_insertion() {
+    let mut page = Page::new(
+        "<!doctype html>\
+         <style>\
+           #s { width: 30px; height: 40px !important; opacity: 0.4; }\
+         </style>\
+         <div id=d dir=auto>abc</div>\
+         <table id=tbl cellpadding=4><tr><td id=cell>x</td></tr></table>\
+         <svg><rect id=s width=10 height=20 fill=red opacity=0.2 \
+                    style='fill: green; height: 50px; opacity: 0.8 !important'></rect></svg>",
+    );
+    assert_eq!(
+        computed_value(&page.style("d"), "direction").unwrap(),
+        "ltr"
+    );
+    assert_eq!(
+        computed_value(&page.style("cell"), "padding-left").unwrap(),
+        "4px"
+    );
+    // Precedence check on `#s` (combines hints + author + inline + author !important + inline !important):
+    // - width: author `30px` beats hint `10px`
+    // - fill: inline `green` beats hint `red`
+    // - height: author `40px !important` beats inline normal `50px` and hint `20px`
+    // - opacity: inline `0.8 !important` beats author `0.4` and hint `0.2`
+    assert_eq!(computed_value(&page.style("s"), "width").unwrap(), "30px");
+    assert_eq!(
+        computed_value(&page.style("s"), "fill").unwrap(),
+        "rgb(0, 128, 0)"
+    );
+    assert_eq!(computed_value(&page.style("s"), "height").unwrap(), "40px");
+    assert_eq!(computed_value(&page.style("s"), "opacity").unwrap(), "0.8");
+
+    // Flipping text under `dir=auto` changes directionality without mutating attributes.
+    page.with("d", |cx, d| {
+        let text = cx.first_child(d).unwrap();
+        cx.set_data(text, "\u{05D0}");
+    });
+    // Mutating ancestor `<table>`'s `cellpadding` updates `<td>`'s hints.
+    page.with("tbl", |cx, tbl| cx.set_attribute(tbl, "cellpadding", "9"));
+    page.recalc();
+    assert_eq!(
+        computed_value(&page.style("d"), "direction").unwrap(),
+        "rtl"
+    );
+    assert_eq!(
+        computed_value(&page.style("cell"), "padding-left").unwrap(),
+        "9px"
+    );
 }
 
 #[test]

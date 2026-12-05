@@ -18,6 +18,7 @@
 //! so that no write overlaps a read, with no count and no flag a borrow.
 
 use std::cell::Cell;
+use std::num::NonZeroU64;
 use std::ops::BitOr;
 use std::sync::Arc;
 
@@ -76,6 +77,11 @@ const CONTROL_STATE: u8 = 1;
 /// inline style. Set monotonically so `Cx::inline_style` skips both
 /// `ElementData` and attribute scans on elements without one.
 const HAS_STYLE_ATTRIBUTE: u8 = 1 << 3;
+/// An element's (in `Node::more`): `ElementStyle::presentation` holds its
+/// current presentational hints (Blink's inverted
+/// `presentation_attribute_style_is_dirty_`). Cleared whenever a non-`id`/
+/// `class`/`style` attribute changes or its directionality flips.
+pub(crate) const PRESENTATION_VALID: u8 = 1 << 4;
 
 const STYLE_SHIFT: u32 = 12;
 const LAYOUT_SHIFT: u32 = 20;
@@ -308,8 +314,9 @@ pub struct ElementStyle {
     /// (`AttributeChanges` says when it changed).
     pub inline: Option<Arc<CssPropertyValueSet>>,
     /// Its presentation attributes' declarations and a digest of the
-    /// attributes they are of.
-    pub presentation: Option<(Arc<CssPropertyValueSet>, u64)>,
+    /// attributes they are of (`None` when omitted from MPC, e.g. long
+    /// `<path d>`).
+    pub presentation: Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)>,
 }
 
 /// A class of an element's `class` attribute (Blink's `SpaceSplitString`
@@ -801,6 +808,20 @@ impl<'gc> Cx<'_, 'gc> {
         'gc: 't,
     {
         self.element_style(element, token)?.computed.as_ref()
+    }
+
+    /// Whether `ElementStyle::presentation` holds `element`'s current
+    /// presentational hints (cleared on non-`id`/`class`/`style` attribute
+    /// mutations and directionality flips).
+    #[inline]
+    pub fn has_valid_presentation(&self, element: NodeRef<'gc>) -> bool {
+        element.more.get() & PRESENTATION_VALID != 0
+    }
+
+    /// Marks `ElementStyle::presentation` as up to date for `element`.
+    #[inline]
+    pub fn set_presentation_valid(&self, element: NodeRef<'gc>) {
+        element.more.set(element.more.get() | PRESENTATION_VALID);
     }
 
     /// `element`'s style, written while `token` is: the style phase's.
@@ -1312,6 +1333,13 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if element.flags.get() & HAS_INLINE_STYLE != 0 && name == STYLE_ATTRIBUTE {
             self.inline_style_attribute_changed(element);
+        }
+        if element.more.get() & PRESENTATION_VALID != 0
+            && name != CLASS_ATTRIBUTE
+            && name != ID_ATTRIBUTE
+            && name != STYLE_ATTRIBUTE
+        {
+            element.more.set(element.more.get() & !PRESENTATION_VALID);
         }
         // A plain name's number is its local name's: one read of a table.
         if names::handler_entry(name.raw()) != 0 {

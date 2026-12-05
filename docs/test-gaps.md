@@ -619,6 +619,7 @@
 - dedicated worker 的 `importScripts()` 等載入時收到結束的 task 照樣停下（`renderer` 的 `worker_thread.rs` 的 `GlobalHost::load` 把它留給 loop）：拿掉時也一樣，`terminate()` 在送出結束的 task 之前就設了停下的旗標，等載入的迴圈每收到一個 task 都看旗標、loop 一開始也看，兩處都會停；留著是為了不靠設旗標和送 task 的先後。
 - 新文件畫不了的等待時間到時，只在它還被擋住時才要空的 frame（`renderer` 的 `new_content_rendering_timeout` 的 `render_blocked`）：等待在文件第一次畫出來時就停了，時間到時文件一定還沒畫出來；沒被擋住（例如分頁藏著、沒有 `BeginFrame`）時要了也只是 rendering update 走正常的那條路、清掉這個要求。
 - `renderer` 單鏈更新 `FrameView::update_style_and_layout_inner` 開頭的 `target != Some(self.document_node)` 守衛：拿掉時仍會進迴圈並由 `child.view_of(doc).is_none()` 跳過每個子 frame（樹沒有環，子樹裡不可能有自己），行為完全等價，只省下走過子 frame 清單的迴圈。
+- `style_resolver` 的 `parse_ascii_css_number_f64` 裡 `i == exp_start`（缺少指數數字如 `1e`/`1e+`）早退檢查：拿掉時緊接在後的 `str::parse::<f64>()` 同樣回傳 `Err`，行為完全等價，僅提早拒絕避免呼叫浮點解析。
 
 **網路和載入**
 

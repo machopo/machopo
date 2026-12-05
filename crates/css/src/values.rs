@@ -129,7 +129,7 @@ impl TextLinkColors {
 pub enum LengthUnit {
     /// `vw`, `vh`, `vmin`, `vmax` and their `s`, `l` and `d` forms (small,
     /// large and dynamic viewports, which are the same on a desktop).
-    Viewport(ViewportAxis, &'static str),
+    Viewport(ViewportUnit),
     Px,
     Em,
     Rem,
@@ -153,36 +153,88 @@ pub enum ViewportAxis {
     Max,
 }
 
-/// The viewport units: each name and its axis.
-const VIEWPORT_UNITS: [(&str, ViewportAxis); 16] = {
-    use ViewportAxis::*;
-    [
-        ("vw", Width),
-        ("svw", Width),
-        ("lvw", Width),
-        ("dvw", Width),
-        ("vh", Height),
-        ("svh", Height),
-        ("lvh", Height),
-        ("dvh", Height),
-        ("vmin", Min),
-        ("svmin", Min),
-        ("lvmin", Min),
-        ("dvmin", Min),
-        ("vmax", Max),
-        ("svmax", Max),
-        ("lvmax", Max),
-        ("dvmax", Max),
-    ]
-};
+/// One of the 16 viewport length units, kept as a 1-byte enum instead of
+/// `&'static str` so `LengthUnit` stays 1 byte and `Length`/`LengthPercentage`
+/// stay 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportUnit {
+    Vw,
+    Svw,
+    Lvw,
+    Dvw,
+    Vh,
+    Svh,
+    Lvh,
+    Dvh,
+    Vmin,
+    Svmin,
+    Lvmin,
+    Dvmin,
+    Vmax,
+    Svmax,
+    Lvmax,
+    Dvmax,
+}
+
+impl ViewportUnit {
+    pub fn axis(self) -> ViewportAxis {
+        use ViewportAxis::*;
+        match self {
+            Self::Vw | Self::Svw | Self::Lvw | Self::Dvw => Width,
+            Self::Vh | Self::Svh | Self::Lvh | Self::Dvh => Height,
+            Self::Vmin | Self::Svmin | Self::Lvmin | Self::Dvmin => Min,
+            Self::Vmax | Self::Svmax | Self::Lvmax | Self::Dvmax => Max,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vw => "vw",
+            Self::Svw => "svw",
+            Self::Lvw => "lvw",
+            Self::Dvw => "dvw",
+            Self::Vh => "vh",
+            Self::Svh => "svh",
+            Self::Lvh => "lvh",
+            Self::Dvh => "dvh",
+            Self::Vmin => "vmin",
+            Self::Svmin => "svmin",
+            Self::Lvmin => "lvmin",
+            Self::Dvmin => "dvmin",
+            Self::Vmax => "vmax",
+            Self::Svmax => "svmax",
+            Self::Lvmax => "lvmax",
+            Self::Dvmax => "dvmax",
+        }
+    }
+
+    fn from_name(unit: &str) -> Option<Self> {
+        Some(match_ignore_ascii_case! { unit,
+            "vw" => Self::Vw,
+            "svw" => Self::Svw,
+            "lvw" => Self::Lvw,
+            "dvw" => Self::Dvw,
+            "vh" => Self::Vh,
+            "svh" => Self::Svh,
+            "lvh" => Self::Lvh,
+            "dvh" => Self::Dvh,
+            "vmin" => Self::Vmin,
+            "svmin" => Self::Svmin,
+            "lvmin" => Self::Lvmin,
+            "dvmin" => Self::Dvmin,
+            "vmax" => Self::Vmax,
+            "svmax" => Self::Svmax,
+            "lvmax" => Self::Lvmax,
+            "dvmax" => Self::Dvmax,
+            _ => return None,
+        })
+    }
+}
 
 impl LengthUnit {
     pub fn from_name(unit: &str) -> Option<Self> {
-        if let Some(&(name, axis)) = VIEWPORT_UNITS
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(unit))
-        {
-            return Some(Self::Viewport(axis, name));
+        if let Some(viewport) = ViewportUnit::from_name(unit) {
+            return Some(Self::Viewport(viewport));
         }
         Some(match_ignore_ascii_case! { unit,
             "px" => Self::Px,
@@ -226,7 +278,7 @@ impl LengthUnit {
             Self::Pt => "pt",
             Self::Pc => "pc",
             Self::Number => "",
-            Self::Viewport(_, name) => name,
+            Self::Viewport(unit) => unit.name(),
         }
     }
 }
@@ -267,12 +319,12 @@ impl Length {
                     v * cx.font_size
                 }
                 LengthUnit::Rem => v * cx.root_font_size,
-                LengthUnit::Viewport(axis, _) => {
+                LengthUnit::Viewport(unit) => {
                     let Some((size, used)) = cx.viewport else {
                         return 0.0;
                     };
                     used.set(true);
-                    let side = match axis {
+                    let side = match unit.axis() {
                         ViewportAxis::Width => size.width,
                         ViewportAxis::Height => size.height,
                         ViewportAxis::Min => size.width.min(size.height),
@@ -462,11 +514,11 @@ impl LineWidth {
 
 /// A `<color>` or `currentcolor` as written: Chrome keeps a named color's
 /// name, and writes the others as `rgb()` / `rgba()`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecifiedColor {
     CurrentColor,
-    /// A named color or `transparent`, lowercase.
-    Named(Arc<str>, Color),
+    /// A CSS named color, `transparent`, or `-webkit-focus-ring-color`.
+    Named(NamedColor),
     /// Hex, `rgb()` or `rgba()`.
     Rgba(Color),
     /// A system color, which computes to the platform's (Blink's
@@ -477,13 +529,12 @@ pub enum SpecifiedColor {
 
 impl SpecifiedColor {
     pub(crate) const TRANSPARENT: &str = "transparent";
-    pub(crate) const FOCUS_RING: &str = "-webkit-focus-ring-color";
-    pub(crate) const FOCUS_RING_COLOR: Color = Color::rgb(16, 16, 16);
 
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
         match *self {
             Self::CurrentColor => StyleColor::CurrentColor,
-            Self::Named(_, color) | Self::Rgba(color) => StyleColor::Rgba(color),
+            Self::Named(named) => StyleColor::Rgba(named.color()),
+            Self::Rgba(color) => StyleColor::Rgba(color),
             Self::System(SystemColor::WebkitLink) => StyleColor::Rgba(cx.link_colors.link),
             Self::System(SystemColor::WebkitActiveLink) => {
                 StyleColor::Rgba(cx.link_colors.active_link)
@@ -492,19 +543,204 @@ impl SpecifiedColor {
         }
     }
 
-    /// `transparent`, the initial `background-color`.
-    pub(crate) fn transparent() -> Self {
-        Self::Named(Self::TRANSPARENT.into(), Color::TRANSPARENT)
-    }
-
-    pub(crate) fn to_css(&self, dest: &mut String) {
+    pub(crate) fn to_css(self, dest: &mut String) {
         match self {
             Self::CurrentColor => dest.push_str("currentcolor"),
-            Self::Named(name, _) => dest.push_str(name),
-            Self::Rgba(color) => write_rgba(dest, *color),
+            Self::Named(named) => dest.push_str(named.name()),
+            Self::Rgba(color) => write_rgba(dest, color),
             Self::System(system) => dest.push_str(system.name()),
         }
     }
+}
+
+macro_rules! named_colors {
+    ($($variant:ident = ($name:literal, $r:expr, $g:expr, $b:expr, $a:expr),)*) => {
+        /// A CSS Color 4 named color, `transparent`, or Chrome's
+        /// `-webkit-focus-ring-color`: 1 byte and `Copy`, avoiding per-color
+        /// `Arc<str>` allocation and keeping `SpecifiedColor` at 8 bytes.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum NamedColor {
+            $($variant,)*
+        }
+
+        impl NamedColor {
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            pub(crate) fn color(self) -> Color {
+                match self {
+                    $(Self::$variant => Color::rgba($r, $g, $b, $a),)*
+                }
+            }
+
+            pub(crate) fn from_css_named(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+named_colors! {
+    Transparent = ("transparent", 0, 0, 0, 0),
+    WebkitFocusRingColor = ("-webkit-focus-ring-color", 16, 16, 16, 255),
+    Aliceblue = ("aliceblue", 240, 248, 255, 255),
+    Antiquewhite = ("antiquewhite", 250, 235, 215, 255),
+    Aqua = ("aqua", 0, 255, 255, 255),
+    Aquamarine = ("aquamarine", 127, 255, 212, 255),
+    Azure = ("azure", 240, 255, 255, 255),
+    Beige = ("beige", 245, 245, 220, 255),
+    Bisque = ("bisque", 255, 228, 196, 255),
+    Black = ("black", 0, 0, 0, 255),
+    Blanchedalmond = ("blanchedalmond", 255, 235, 205, 255),
+    Blue = ("blue", 0, 0, 255, 255),
+    Blueviolet = ("blueviolet", 138, 43, 226, 255),
+    Brown = ("brown", 165, 42, 42, 255),
+    Burlywood = ("burlywood", 222, 184, 135, 255),
+    Cadetblue = ("cadetblue", 95, 158, 160, 255),
+    Chartreuse = ("chartreuse", 127, 255, 0, 255),
+    Chocolate = ("chocolate", 210, 105, 30, 255),
+    Coral = ("coral", 255, 127, 80, 255),
+    Cornflowerblue = ("cornflowerblue", 100, 149, 237, 255),
+    Cornsilk = ("cornsilk", 255, 248, 220, 255),
+    Crimson = ("crimson", 220, 20, 60, 255),
+    Cyan = ("cyan", 0, 255, 255, 255),
+    Darkblue = ("darkblue", 0, 0, 139, 255),
+    Darkcyan = ("darkcyan", 0, 139, 139, 255),
+    Darkgoldenrod = ("darkgoldenrod", 184, 134, 11, 255),
+    Darkgray = ("darkgray", 169, 169, 169, 255),
+    Darkgreen = ("darkgreen", 0, 100, 0, 255),
+    Darkgrey = ("darkgrey", 169, 169, 169, 255),
+    Darkkhaki = ("darkkhaki", 189, 183, 107, 255),
+    Darkmagenta = ("darkmagenta", 139, 0, 139, 255),
+    Darkolivegreen = ("darkolivegreen", 85, 107, 47, 255),
+    Darkorange = ("darkorange", 255, 140, 0, 255),
+    Darkorchid = ("darkorchid", 153, 50, 204, 255),
+    Darkred = ("darkred", 139, 0, 0, 255),
+    Darksalmon = ("darksalmon", 233, 150, 122, 255),
+    Darkseagreen = ("darkseagreen", 143, 188, 143, 255),
+    Darkslateblue = ("darkslateblue", 72, 61, 139, 255),
+    Darkslategray = ("darkslategray", 47, 79, 79, 255),
+    Darkslategrey = ("darkslategrey", 47, 79, 79, 255),
+    Darkturquoise = ("darkturquoise", 0, 206, 209, 255),
+    Darkviolet = ("darkviolet", 148, 0, 211, 255),
+    Deeppink = ("deeppink", 255, 20, 147, 255),
+    Deepskyblue = ("deepskyblue", 0, 191, 255, 255),
+    Dimgray = ("dimgray", 105, 105, 105, 255),
+    Dimgrey = ("dimgrey", 105, 105, 105, 255),
+    Dodgerblue = ("dodgerblue", 30, 144, 255, 255),
+    Firebrick = ("firebrick", 178, 34, 34, 255),
+    Floralwhite = ("floralwhite", 255, 250, 240, 255),
+    Forestgreen = ("forestgreen", 34, 139, 34, 255),
+    Fuchsia = ("fuchsia", 255, 0, 255, 255),
+    Gainsboro = ("gainsboro", 220, 220, 220, 255),
+    Ghostwhite = ("ghostwhite", 248, 248, 255, 255),
+    Gold = ("gold", 255, 215, 0, 255),
+    Goldenrod = ("goldenrod", 218, 165, 32, 255),
+    Gray = ("gray", 128, 128, 128, 255),
+    Green = ("green", 0, 128, 0, 255),
+    Greenyellow = ("greenyellow", 173, 255, 47, 255),
+    Grey = ("grey", 128, 128, 128, 255),
+    Honeydew = ("honeydew", 240, 255, 240, 255),
+    Hotpink = ("hotpink", 255, 105, 180, 255),
+    Indianred = ("indianred", 205, 92, 92, 255),
+    Indigo = ("indigo", 75, 0, 130, 255),
+    Ivory = ("ivory", 255, 255, 240, 255),
+    Khaki = ("khaki", 240, 230, 140, 255),
+    Lavender = ("lavender", 230, 230, 250, 255),
+    Lavenderblush = ("lavenderblush", 255, 240, 245, 255),
+    Lawngreen = ("lawngreen", 124, 252, 0, 255),
+    Lemonchiffon = ("lemonchiffon", 255, 250, 205, 255),
+    Lightblue = ("lightblue", 173, 216, 230, 255),
+    Lightcoral = ("lightcoral", 240, 128, 128, 255),
+    Lightcyan = ("lightcyan", 224, 255, 255, 255),
+    Lightgoldenrodyellow = ("lightgoldenrodyellow", 250, 250, 210, 255),
+    Lightgray = ("lightgray", 211, 211, 211, 255),
+    Lightgreen = ("lightgreen", 144, 238, 144, 255),
+    Lightgrey = ("lightgrey", 211, 211, 211, 255),
+    Lightpink = ("lightpink", 255, 182, 193, 255),
+    Lightsalmon = ("lightsalmon", 255, 160, 122, 255),
+    Lightseagreen = ("lightseagreen", 32, 178, 170, 255),
+    Lightskyblue = ("lightskyblue", 135, 206, 250, 255),
+    Lightslategray = ("lightslategray", 119, 136, 153, 255),
+    Lightslategrey = ("lightslategrey", 119, 136, 153, 255),
+    Lightsteelblue = ("lightsteelblue", 176, 196, 222, 255),
+    Lightyellow = ("lightyellow", 255, 255, 224, 255),
+    Lime = ("lime", 0, 255, 0, 255),
+    Limegreen = ("limegreen", 50, 205, 50, 255),
+    Linen = ("linen", 250, 240, 230, 255),
+    Magenta = ("magenta", 255, 0, 255, 255),
+    Maroon = ("maroon", 128, 0, 0, 255),
+    Mediumaquamarine = ("mediumaquamarine", 102, 205, 170, 255),
+    Mediumblue = ("mediumblue", 0, 0, 205, 255),
+    Mediumorchid = ("mediumorchid", 186, 85, 211, 255),
+    Mediumpurple = ("mediumpurple", 147, 112, 219, 255),
+    Mediumseagreen = ("mediumseagreen", 60, 179, 113, 255),
+    Mediumslateblue = ("mediumslateblue", 123, 104, 238, 255),
+    Mediumspringgreen = ("mediumspringgreen", 0, 250, 154, 255),
+    Mediumturquoise = ("mediumturquoise", 72, 209, 204, 255),
+    Mediumvioletred = ("mediumvioletred", 199, 21, 133, 255),
+    Midnightblue = ("midnightblue", 25, 25, 112, 255),
+    Mintcream = ("mintcream", 245, 255, 250, 255),
+    Mistyrose = ("mistyrose", 255, 228, 225, 255),
+    Moccasin = ("moccasin", 255, 228, 181, 255),
+    Navajowhite = ("navajowhite", 255, 222, 173, 255),
+    Navy = ("navy", 0, 0, 128, 255),
+    Oldlace = ("oldlace", 253, 245, 230, 255),
+    Olive = ("olive", 128, 128, 0, 255),
+    Olivedrab = ("olivedrab", 107, 142, 35, 255),
+    Orange = ("orange", 255, 165, 0, 255),
+    Orangered = ("orangered", 255, 69, 0, 255),
+    Orchid = ("orchid", 218, 112, 214, 255),
+    Palegoldenrod = ("palegoldenrod", 238, 232, 170, 255),
+    Palegreen = ("palegreen", 152, 251, 152, 255),
+    Paleturquoise = ("paleturquoise", 175, 238, 238, 255),
+    Palevioletred = ("palevioletred", 219, 112, 147, 255),
+    Papayawhip = ("papayawhip", 255, 239, 213, 255),
+    Peachpuff = ("peachpuff", 255, 218, 185, 255),
+    Peru = ("peru", 205, 133, 63, 255),
+    Pink = ("pink", 255, 192, 203, 255),
+    Plum = ("plum", 221, 160, 221, 255),
+    Powderblue = ("powderblue", 176, 224, 230, 255),
+    Purple = ("purple", 128, 0, 128, 255),
+    Rebeccapurple = ("rebeccapurple", 102, 51, 153, 255),
+    Red = ("red", 255, 0, 0, 255),
+    Rosybrown = ("rosybrown", 188, 143, 143, 255),
+    Royalblue = ("royalblue", 65, 105, 225, 255),
+    Saddlebrown = ("saddlebrown", 139, 69, 19, 255),
+    Salmon = ("salmon", 250, 128, 114, 255),
+    Sandybrown = ("sandybrown", 244, 164, 96, 255),
+    Seagreen = ("seagreen", 46, 139, 87, 255),
+    Seashell = ("seashell", 255, 245, 238, 255),
+    Sienna = ("sienna", 160, 82, 45, 255),
+    Silver = ("silver", 192, 192, 192, 255),
+    Skyblue = ("skyblue", 135, 206, 235, 255),
+    Slateblue = ("slateblue", 106, 90, 205, 255),
+    Slategray = ("slategray", 112, 128, 144, 255),
+    Slategrey = ("slategrey", 112, 128, 144, 255),
+    Snow = ("snow", 255, 250, 250, 255),
+    Springgreen = ("springgreen", 0, 255, 127, 255),
+    Steelblue = ("steelblue", 70, 130, 180, 255),
+    Tan = ("tan", 210, 180, 140, 255),
+    Teal = ("teal", 0, 128, 128, 255),
+    Thistle = ("thistle", 216, 191, 216, 255),
+    Tomato = ("tomato", 255, 99, 71, 255),
+    Turquoise = ("turquoise", 64, 224, 208, 255),
+    Violet = ("violet", 238, 130, 238, 255),
+    Wheat = ("wheat", 245, 222, 179, 255),
+    White = ("white", 255, 255, 255, 255),
+    Whitesmoke = ("whitesmoke", 245, 245, 245, 255),
+    Yellow = ("yellow", 255, 255, 0, 255),
+    Yellowgreen = ("yellowgreen", 154, 205, 50, 255),
 }
 
 macro_rules! system_colors {
@@ -624,42 +860,6 @@ impl SystemColor {
     }
 }
 
-/// Fast-path result of parsing a simple CSS `<color>` or `currentcolor`
-/// directly from ASCII bytes (Blink's `CSSParserFastPaths::ParseColor`),
-/// without constructing a `cssparser::Parser`. `Copy` and heap-free so
-/// Canvas 2D never allocates for named colors, while CSSOM can still turn
-/// `Named` into `SpecifiedColor::Named` with its lowercase text preserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SimpleColor {
-    CurrentColor,
-    Transparent,
-    Rgba(Color),
-    System(SystemColor),
-    Named {
-        /// ASCII lowercase name bytes; the longest CSS named color is
-        /// `lightgoldenrodyellow` (20 bytes).
-        bytes: [u8; 24],
-        len: u8,
-        color: Color,
-    },
-}
-
-impl SimpleColor {
-    pub(crate) fn into_specified(self) -> SpecifiedColor {
-        match self {
-            Self::CurrentColor => SpecifiedColor::CurrentColor,
-            Self::Transparent => SpecifiedColor::transparent(),
-            Self::Rgba(color) => SpecifiedColor::Rgba(color),
-            Self::System(system) => SpecifiedColor::System(system),
-            Self::Named { bytes, len, color } => {
-                let name =
-                    std::str::from_utf8(&bytes[..usize::from(len)]).expect("ASCII color name");
-                SpecifiedColor::Named(name.into(), color)
-            }
-        }
-    }
-}
-
 #[inline]
 fn is_css_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
@@ -773,12 +973,12 @@ fn parse_simple_rgb(inner: &[u8]) -> Option<Color> {
 /// (Blink's `CSSParserFastPaths::ParseColor`). Returns `None` for anything
 /// complex, unknown or invalid so callers fall back to `cssparser` and keep
 /// exact CSS Syntax / CSS Color parity.
-pub(crate) fn parse_simple_color(text: &str) -> Option<SimpleColor> {
+pub fn parse_simple_color(text: &str) -> Option<SpecifiedColor> {
     let bytes = trim_css_whitespace(text.as_bytes());
     let &first = bytes.first()?;
     if first == b'#' {
         let (r, g, b, a) = cssparser::color::parse_hash_color(&bytes[1..]).ok()?;
-        return Some(SimpleColor::Rgba(Color::rgba(r, g, b, alpha(a))));
+        return Some(SpecifiedColor::Rgba(Color::rgba(r, g, b, alpha(a))));
     }
     if matches!(first, b'r' | b'R')
         && let Some(without_close) = bytes.strip_suffix(b")")
@@ -792,7 +992,7 @@ pub(crate) fn parse_simple_color(text: &str) -> Option<SimpleColor> {
             None
         };
         if let Some(inner) = inner {
-            return parse_simple_rgb(inner).map(SimpleColor::Rgba);
+            return parse_simple_rgb(inner).map(SpecifiedColor::Rgba);
         }
     }
     if bytes.len() <= 24 && bytes.iter().all(u8::is_ascii_alphabetic) {
@@ -802,25 +1002,13 @@ pub(crate) fn parse_simple_color(text: &str) -> Option<SimpleColor> {
         }
         let lower = std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII letters");
         if lower == "currentcolor" {
-            return Some(SimpleColor::CurrentColor);
-        }
-        if lower == SpecifiedColor::TRANSPARENT {
-            return Some(SimpleColor::Transparent);
+            return Some(SpecifiedColor::CurrentColor);
         }
         if let Some(system) = SystemColor::from_name(lower) {
-            return Some(SimpleColor::System(system));
+            return Some(SpecifiedColor::System(system));
         }
-        if let Ok((r, g, b)) = cssparser::color::parse_named_color(lower) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "bytes.len() <= 24 checked above"
-            )]
-            let len = bytes.len() as u8;
-            return Some(SimpleColor::Named {
-                bytes: buf,
-                len,
-                color: Color::rgb(r, g, b),
-            });
+        if let Some(named) = NamedColor::from_css_named(lower) {
+            return Some(SpecifiedColor::Named(named));
         }
     }
     None
@@ -852,24 +1040,12 @@ pub(crate) fn parse_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Spe
         }
         Token::Ident(ref name) => {
             let name = name.to_ascii_lowercase();
-            if name == SpecifiedColor::TRANSPARENT {
-                return Ok(SpecifiedColor::transparent());
-            }
-            // The platform's focus ring color, as Chrome's on Windows and
-            // Linux (`LayoutTheme::FocusRingColor`; macOS's follows the
-            // system's accent color).
-            if name == SpecifiedColor::FOCUS_RING {
-                return Ok(SpecifiedColor::Named(
-                    name.into(),
-                    SpecifiedColor::FOCUS_RING_COLOR,
-                ));
-            }
             if let Some(system) = SystemColor::from_name(&name) {
                 return Ok(SpecifiedColor::System(system));
             }
-            match cssparser::color::parse_named_color(&name) {
-                Ok((r, g, b)) => Ok(SpecifiedColor::Named(name.into(), Color::rgb(r, g, b))),
-                Err(()) => invalid(),
+            match NamedColor::from_css_named(&name) {
+                Some(named) => Ok(SpecifiedColor::Named(named)),
+                None => invalid(),
             }
         }
         Token::Function(ref name)
@@ -1298,6 +1474,33 @@ mod tests {
         em_used.set(false);
         assert_eq!(px("2rem"), Some(ComputedLengthPercentage::Px(32.0)));
         assert!(!em_used.get());
+
+        // Viewport units preserve exact axis and lowercase unit name.
+        let vp_used = Cell::new(false);
+        let vp_cx = ComputeContext {
+            viewport: Some((gfx::SizeF::new(800.0, 600.0), &vp_used)),
+            ..cx
+        };
+        assert_eq!(
+            lp("10vw", true).map(|v| v.compute(&vp_cx)),
+            Some(ComputedLengthPercentage::Px(80.0))
+        );
+        assert_eq!(
+            lp("10vh", true).map(|v| v.compute(&vp_cx)),
+            Some(ComputedLengthPercentage::Px(60.0))
+        );
+        assert_eq!(
+            lp("10vmin", true).map(|v| v.compute(&vp_cx)),
+            Some(ComputedLengthPercentage::Px(60.0))
+        );
+        assert_eq!(
+            lp("10vmax", true).map(|v| v.compute(&vp_cx)),
+            Some(ComputedLengthPercentage::Px(80.0))
+        );
+        assert!(vp_used.get());
+        let mut serialized = String::new();
+        lp("10dvh", true).unwrap().to_css(&mut serialized);
+        assert_eq!(serialized, "10dvh");
         assert_eq!(px("1in"), Some(ComputedLengthPercentage::Px(96.0)));
         assert_eq!(px("2.54cm"), Some(ComputedLengthPercentage::Px(96.0)));
         assert_eq!(px("25.4mm"), Some(ComputedLengthPercentage::Px(96.0)));
@@ -1368,10 +1571,22 @@ mod tests {
         for text in fast_cases {
             let fast = parse_simple_color(text)
                 .unwrap_or_else(|| panic!("expected fast path for {text:?}"));
+            assert_eq!(Some(fast), slow(text), "fast path diverged for {text:?}");
+        }
+        for &named in NamedColor::ALL {
+            assert_eq!(NamedColor::from_css_named(named.name()), Some(named));
+            if matches!(
+                named,
+                NamedColor::Transparent | NamedColor::WebkitFocusRingColor
+            ) {
+                continue;
+            }
+            let (r, g, b) = cssparser::color::parse_named_color(named.name())
+                .unwrap_or_else(|()| panic!("unknown named color {}", named.name()));
+            assert_eq!(named.color(), Color::rgb(r, g, b), "{}", named.name());
             assert_eq!(
-                Some(fast.into_specified()),
-                slow(text),
-                "fast path diverged for {text:?}"
+                parse_simple_color(named.name()),
+                Some(SpecifiedColor::Named(named))
             );
         }
 

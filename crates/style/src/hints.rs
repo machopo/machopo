@@ -8,11 +8,14 @@
 //! once; a path's `d` isn't (rarely the same twice).
 
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use css::CssPropertyValueSet;
-use dom::{ContentEditable, Cx, NameId, NodeRef, QualifiedName, names};
-use style_resolver::{HintAttribute, HintElement, HintSource};
+use dom::{ContentEditable, Cx, DomString, NameId, NodeRef, QualifiedName, StrRef, names};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use style_resolver::{HintAttribute, HintElement, HintSource, SvgHint};
 
 /// An element of the DOM as its hints read it.
 struct Source<'c, 'a, 'gc> {
@@ -174,18 +177,302 @@ fn hint_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<HintElem
     hint_element_local(name.local())
 }
 
+/// Number of sets in the 2-way LRU whole-element presentation cache
+/// (`512 × 2 = 1,024` entries).
+const WHOLE_CACHE_SETS: usize = 512;
+const WHOLE_CACHE_SET_MASK: usize = WHOLE_CACHE_SETS - 1;
+/// Size of the 2-sighting admission filter (8 KiB, lazily allocated): unique
+/// per-bar SVG elements (`<rect x="12.5" y="40.2" ...>`) never allocate cache
+/// keys or evict hot shared elements (`<line stroke="currentColor">`).
+const RECENT_HASH_SLOTS: usize = 1024;
+const RECENT_HASH_MASK: usize = RECENT_HASH_SLOTS - 1;
+/// `<path d>` longer than this skips hashing `d`, whole-element caching, and
+/// MPC caching (still cached per-element in `ElementStyle::presentation`).
+const LONG_D_THRESHOLD: usize = 64;
+/// Maximum presentation attributes cached as a whole-element entry.
+const WHOLE_MAX_ATTRS: usize = 8;
+
+#[inline]
+fn nonzero_hash(hash: u64) -> NonZeroU64 {
+    NonZeroU64::new(hash).unwrap_or(NonZeroU64::MIN)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "masked with WHOLE_CACHE_SET_MASK (9 bits), always < WHOLE_CACHE_SETS"
+)]
+fn whole_set_index(hash: u64) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & WHOLE_CACHE_SET_MASK
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "masked with RECENT_HASH_MASK (10 bits), always < RECENT_HASH_SLOTS"
+)]
+fn recent_hash_index(hash: u64) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & RECENT_HASH_MASK
+}
+
+struct WholeEntry {
+    digest: NonZeroU64,
+    attrs: SmallVec<[(NameId, DomString); 4]>,
+    declarations: Arc<CssPropertyValueSet>,
+}
+
+/// Whole-element SVG presentation cache (Blink's `PresentationAttributeCache`):
+/// elements whose presentation attributes match share one `Arc<CssPropertyValueSet>`
+/// so new elements allocate nothing and hit `MatchedPropertiesCache` via `Arc::ptr_eq`.
+/// Guarded by a 2-sighting filter so unique geometry elements never thrash it.
+#[derive(Default)]
+pub(crate) struct WholeElementPresentationCache {
+    buckets: Vec<[Option<WholeEntry>; 2]>,
+    recent_hashes: Vec<u64>,
+    svg_table: Option<SvgHintTable>,
+    len: usize,
+    pub(crate) hits: usize,
+}
+
+impl WholeElementPresentationCache {
+    fn get(
+        &mut self,
+        digest: NonZeroU64,
+        attrs: &[(NameId, SvgAttrSpec, StrRef<'_>)],
+    ) -> Option<Arc<CssPropertyValueSet>> {
+        let bucket = self.buckets.get_mut(whole_set_index(digest.get()))?;
+        let matches = |entry: &WholeEntry| {
+            entry.digest == digest
+                && entry.attrs.len() == attrs.len()
+                && entry
+                    .attrs
+                    .iter()
+                    .zip(attrs)
+                    .all(|((k1, v1), (k2, _, v2))| k1 == k2 && *v1 == *v2.borrow())
+        };
+        if let Some(entry) = &bucket[0]
+            && matches(entry)
+        {
+            self.hits = self.hits.wrapping_add(1);
+            return Some(entry.declarations.clone());
+        }
+        if let Some(entry) = &bucket[1]
+            && matches(entry)
+        {
+            self.hits = self.hits.wrapping_add(1);
+            let declarations = entry.declarations.clone();
+            bucket.swap(0, 1);
+            return Some(declarations);
+        }
+        None
+    }
+
+    fn record_and_should_admit(&mut self, digest: NonZeroU64) -> bool {
+        if self.recent_hashes.is_empty() {
+            self.recent_hashes = vec![0; RECENT_HASH_SLOTS];
+        }
+        let slot = &mut self.recent_hashes[recent_hash_index(digest.get())];
+        if *slot == digest.get() {
+            true
+        } else {
+            *slot = digest.get();
+            false
+        }
+    }
+
+    fn insert(
+        &mut self,
+        digest: NonZeroU64,
+        attrs: &[(NameId, SvgAttrSpec, StrRef<'_>)],
+        declarations: Arc<CssPropertyValueSet>,
+    ) {
+        if self.buckets.is_empty() {
+            self.buckets = std::iter::repeat_with(|| [None, None])
+                .take(WHOLE_CACHE_SETS)
+                .collect();
+        }
+        let key: SmallVec<[(NameId, DomString); 4]> = attrs
+            .iter()
+            .map(|(local, _, value)| (*local, value.to_owned()))
+            .collect();
+        let bucket = &mut self.buckets[whole_set_index(digest.get())];
+        let evicted = bucket[1].take();
+        bucket[1] = bucket[0].take();
+        bucket[0] = Some(WholeEntry {
+            digest,
+            attrs: key,
+            declarations,
+        });
+        if evicted.is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    fn svg_table(&mut self) -> &SvgHintTable {
+        self.svg_table.get_or_insert_with(SvgHintTable::new)
+    }
+
+    pub(crate) fn len_for_testing(&self) -> usize {
+        self.len
+    }
+}
+
+const TAG_PATH: u16 = 1 << 0;
+const TAG_TRANSFORM: u16 = 1 << 1;
+const TAG_GRADIENT: u16 = 1 << 2;
+const TAG_PATTERN: u16 = 1 << 3;
+const TAG_ANIMATION: u16 = 1 << 4;
+const TAG_CX_CY: u16 = 1 << 5;
+const TAG_CIRCLE: u16 = 1 << 6;
+const TAG_RX_RY: u16 = 1 << 7;
+const TAG_XY: u16 = 1 << 8;
+const TAG_WH: u16 = 1 << 9;
+
+#[derive(Clone, Copy)]
+struct SvgAttrSpec {
+    hint: SvgHint,
+    name: &'static str,
+    required_tag_bit: u16,
+    forbid_tag_bit: u16,
+}
+
+/// Per-thread `NameId` lookup table for SVG presentation attributes, built once
+/// from `style_resolver::svg_hint_attribute_names()` so non-presentation SVG
+/// attributes (`x1`, `y1`, `dx`, `dy`, `points`, `id`, `class`, `style`) are
+/// skipped by integer comparison without touching strings or reading values.
+struct SvgHintTable {
+    tag_masks: FxHashMap<NameId, u16>,
+    attrs: FxHashMap<NameId, SvgAttrSpec>,
+}
+
+impl SvgHintTable {
+    fn new() -> Self {
+        let mut tag_masks: FxHashMap<NameId, u16> = FxHashMap::default();
+        let mut add = |tags: &[&str], bit: u16| {
+            for &tag in tags {
+                *tag_masks.entry(names::intern(tag)).or_insert(0) |= bit;
+            }
+        };
+        add(&["path"], TAG_PATH);
+        add(
+            &[
+                "a",
+                "circle",
+                "clipPath",
+                "defs",
+                "ellipse",
+                "foreignObject",
+                "g",
+                "image",
+                "line",
+                "path",
+                "polygon",
+                "polyline",
+                "rect",
+                "svg",
+                "switch",
+                "symbol",
+                "text",
+                "use",
+            ],
+            TAG_TRANSFORM,
+        );
+        add(&["linearGradient", "radialGradient"], TAG_GRADIENT);
+        add(&["pattern"], TAG_PATTERN);
+        add(
+            &["animate", "animateMotion", "animateTransform", "set"],
+            TAG_ANIMATION,
+        );
+        add(&["circle", "ellipse"], TAG_CX_CY);
+        add(&["circle"], TAG_CIRCLE);
+        add(&["ellipse", "rect"], TAG_RX_RY);
+        add(
+            &[
+                "foreignObject",
+                "image",
+                "mask",
+                "rect",
+                "svg",
+                "symbol",
+                "use",
+            ],
+            TAG_XY,
+        );
+        add(
+            &["foreignObject", "image", "mask", "rect", "svg", "symbol"],
+            TAG_WH,
+        );
+
+        let mut attrs: FxHashMap<NameId, SvgAttrSpec> = FxHashMap::default();
+        for attr in style_resolver::svg_hint_attribute_names() {
+            let (hint, required_tag_bit, forbid_tag_bit) = match attr {
+                "d" => (SvgHint::D, TAG_PATH, 0),
+                "transform" => (SvgHint::Transform, TAG_TRANSFORM, 0),
+                "gradientTransform" => (SvgHint::Transform, TAG_GRADIENT, 0),
+                "patternTransform" => (SvgHint::Transform, TAG_PATTERN, 0),
+                "fill" => (SvgHint::Property, 0, TAG_ANIMATION),
+                "cx" | "cy" => (SvgHint::Property, TAG_CX_CY, 0),
+                "r" => (SvgHint::Property, TAG_CIRCLE, 0),
+                "rx" | "ry" => (SvgHint::Property, TAG_RX_RY, 0),
+                "x" | "y" => (SvgHint::Property, TAG_XY, 0),
+                "width" | "height" => (SvgHint::Property, TAG_WH, 0),
+                _ => (SvgHint::Property, 0, 0),
+            };
+            attrs.insert(
+                names::intern(attr),
+                SvgAttrSpec {
+                    hint,
+                    name: attr,
+                    required_tag_bit,
+                    forbid_tag_bit,
+                },
+            );
+        }
+        Self { tag_masks, attrs }
+    }
+
+    #[inline]
+    fn tag_mask(&self, local: NameId) -> u16 {
+        self.tag_masks.get(&local).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn lookup(&self, tag_mask: u16, attr_local: NameId) -> Option<SvgAttrSpec> {
+        let spec = *self.attrs.get(&attr_local)?;
+        if (spec.required_tag_bit == 0 || tag_mask & spec.required_tag_bit != 0)
+            && tag_mask & spec.forbid_tag_bit == 0
+        {
+            Some(spec)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether `element`'s presentation hints depend only on its own attributes
+/// (and directionality), so `ElementStyle::presentation` can be cached across
+/// restyles via `PRESENTATION_VALID`. HTML `<td>` and `<th>` also read their
+/// ancestor `<table>`'s `cellpadding`/`border`/`bordercolor` and stay uncached.
+pub(crate) fn can_cache_on_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    let Some(name) = cx.qualified_name(element) else {
+        return false;
+    };
+    !(name.namespace() == names::HTML_NAMESPACE
+        && matches!(name.local(), names::local::TD | names::local::TH))
+}
+
 /// `element`'s presentational hints, as declarations, and a digest of the
-/// attributes they are of (the matched properties cache's key); `None` if
-/// it has none. Worked out each time it is styled, as few elements have
-/// them (a cell's are its table's too).
+/// attributes they are of (the matched properties cache's key; `None` when
+/// omitted from MPC, e.g. long `<path d>`). `None` if it has none.
 pub(crate) fn declarations<'gc>(
     cx: &Cx<'_, 'gc>,
     element: NodeRef<'gc>,
     base: Option<&css::UrlContext>,
     cache: &mut style_resolver::PresentationAttributeCache<NameId>,
-) -> Option<(Arc<CssPropertyValueSet>, u64)> {
+    whole_cache: &mut WholeElementPresentationCache,
+) -> Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)> {
     let name = cx.qualified_name(element)?;
-    let (hints, hints_digest) = match name.namespace() {
+    match name.namespace() {
         names::HTML_NAMESPACE => {
             let local = name.local();
             let kind = hint_element_local(local);
@@ -228,25 +515,25 @@ pub(crate) fn declarations<'gc>(
             if hints.is_empty() {
                 return None;
             }
-            (hints, digest(cx, element, name, attr_count))
+            let mut set = CssPropertyValueSet::from_declarations(hints);
+            // A `background`'s `url()` against the document's URL.
+            if set.has_unresolved_urls()
+                && let Some(base) = base
+            {
+                set.resolve_urls(base);
+            }
+            let hints_digest = nonzero_hash(digest(cx, element, name, attr_count));
+            Some((Arc::new(set), Some(hints_digest)))
         }
         names::SVG_NAMESPACE => {
             let attr_count = cx.attribute_count(element);
             if attr_count == 0 {
                 return None;
             }
-            svg_declarations(cx, element, name, attr_count, cache)?
+            svg_declarations(cx, element, name, attr_count, base, cache, whole_cache)
         }
-        _ => return None,
-    };
-    let mut set = CssPropertyValueSet::from_declarations(hints);
-    // A `background`'s `url()` against the document's URL.
-    if set.has_unresolved_urls()
-        && let Some(base) = base
-    {
-        set.resolve_urls(base);
+        _ => None,
     }
-    Some((Arc::new(set), hints_digest))
 }
 
 /// An HTML element's `dir` (Blink's `HTMLElement::
@@ -316,68 +603,133 @@ fn is_non_hint_plain_attribute(name: QualifiedName) -> bool {
         || name == QualifiedName::plain(names::local::STYLE)
 }
 
-/// An SVG element's presentation attributes as declarations together with
-/// their attribute digest (computed in the same single attribute pass), or
-/// `None` if the element has no presentation attributes.
+/// An SVG element's presentation attributes as a shared declaration set
+/// together with its presentation-only digest (omitted for long `<path d>`),
+/// or `None` if the element has no presentation attributes.
 fn svg_declarations<'gc>(
     cx: &Cx<'_, 'gc>,
     element: NodeRef<'gc>,
     name: QualifiedName,
     attr_count: usize,
+    base: Option<&css::UrlContext>,
     cache: &mut style_resolver::PresentationAttributeCache<NameId>,
-) -> Option<(Vec<css::properties::Declaration>, u64)> {
-    let local_owned;
-    let local: &str = match names::fixed_text(name.local()) {
-        Some(text) => text,
-        None => {
-            local_owned = names::get(name.local());
-            &local_owned
+    whole_cache: &mut WholeElementPresentationCache,
+) -> Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)> {
+    let mut attrs: SmallVec<[(NameId, SvgAttrSpec, StrRef<'gc>); 8]> = SmallVec::new();
+    let mut has_long_d = false;
+    {
+        let table = whole_cache.svg_table();
+        let tag_mask = table.tag_mask(name.local());
+        for at in 0..attr_count {
+            let Some(attribute) = cx.attribute_name_at(element, at) else {
+                continue;
+            };
+            if attribute.namespace() != names::NONE {
+                continue;
+            }
+            let attr_local = attribute.local();
+            let spec = table.lookup(tag_mask, attr_local);
+            #[cfg(debug_assertions)]
+            {
+                let local_str = names::get(name.local());
+                let attr_str = names::get(attr_local);
+                debug_assert_eq!(
+                    spec.map(|s| s.hint),
+                    style_resolver::svg_hint(&local_str, &attr_str),
+                    "SvgHintTable diverged for <{local_str} {attr_str}>"
+                );
+            }
+            let Some(spec) = spec else {
+                continue;
+            };
+            let Some(value) = cx.attribute_value_at(element, at) else {
+                continue;
+            };
+            if spec.hint == SvgHint::D && value.borrow().len() > LONG_D_THRESHOLD {
+                has_long_d = true;
+            }
+            attrs.push((attr_local, spec, value));
         }
+    }
+    if attrs.is_empty() {
+        return None;
+    }
+
+    let hints_digest = if has_long_d {
+        None
+    } else {
+        let mut hasher = rustc_hash::FxHasher::default();
+        for &(attr_local, _, value) in &attrs {
+            attr_local.hash(&mut hasher);
+            value.borrow().to_str().hash(&mut hasher);
+        }
+        Some(nonzero_hash(hasher.finish()))
     };
-    let mut out = Vec::new();
-    let mut hasher = rustc_hash::FxHasher::default();
-    Some(name).hash(&mut hasher);
-    for at in 0..attr_count {
-        let Some(attribute) = cx.attribute_name_at(element, at) else {
-            continue;
-        };
-        if is_non_hint_plain_attribute(attribute) {
-            continue;
-        }
-        attribute.hash(&mut hasher);
-        let Some(value) = cx.attribute_value_at(element, at) else {
-            continue;
-        };
+
+    if let Some(digest) = hints_digest
+        && let Some(cached) = whole_cache.get(digest, &attrs)
+    {
+        return Some((cached, Some(digest)));
+    }
+
+    let mut out = Vec::with_capacity(attrs.len());
+    for &(attr_local, spec, value) in &attrs {
         let borrowed = value.borrow();
         let text = borrowed.to_str();
-        text.hash(&mut hasher);
-        if attribute.namespace() != names::NONE {
-            continue;
-        }
-        let attr_owned;
-        let attribute_name: &str = match names::fixed_text(attribute.local()) {
-            Some(text) => text,
-            None => {
-                attr_owned = names::get(attribute.local());
-                &attr_owned
+        match spec.hint {
+            SvgHint::D => {
+                if let Some(segments) = css::parse_d_attribute(&text) {
+                    out.push(css::properties::Declaration {
+                        id: css::properties::LonghandId::D,
+                        value: css::properties::Value::AbsolutePath(segments),
+                    });
+                }
             }
-        };
-        let Some(hint) = style_resolver::svg_hint(local, attribute_name) else {
-            continue;
-        };
-        let parse = || style_resolver::svg_hint_declarations(hint, attribute_name, &text);
-        if hint == style_resolver::SvgHint::D {
-            out.extend(parse());
-        } else {
-            cache.extend_declarations(&attribute.local(), &text, parse, &mut out);
+            SvgHint::Transform => {
+                if let Some(functions) = css::svg::parse_transform_attribute(&text) {
+                    out.push(css::properties::Declaration {
+                        id: css::properties::LonghandId::Transform,
+                        value: css::properties::Value::Transform(functions),
+                    });
+                }
+            }
+            SvgHint::Property => {
+                if let Some(declaration) = style_resolver::try_fast_svg_property(spec.name, &text) {
+                    out.push(declaration);
+                } else {
+                    cache.extend_declarations(
+                        &attr_local,
+                        &text,
+                        || {
+                            style_resolver::svg_hint_declarations(
+                                SvgHint::Property,
+                                spec.name,
+                                &text,
+                            )
+                        },
+                        &mut out,
+                    );
+                }
+            }
         }
     }
     if out.is_empty() {
         return None;
     }
-    let result_digest = hasher.finish();
-    debug_assert_eq!(result_digest, digest(cx, element, name, attr_count));
-    Some((out, result_digest))
+    let mut set = CssPropertyValueSet::from_declarations(out);
+    let had_unresolved_urls = set.has_unresolved_urls();
+    if had_unresolved_urls && let Some(base) = base {
+        set.resolve_urls(base);
+    }
+    let declarations = Arc::new(set);
+    if let Some(digest) = hints_digest
+        && !had_unresolved_urls
+        && attrs.len() <= WHOLE_MAX_ATTRS
+        && whole_cache.record_and_should_admit(digest)
+    {
+        whole_cache.insert(digest, &attrs, declarations.clone());
+    }
+    Some((declarations, hints_digest))
 }
 
 /// A digest of the attributes `element`'s hints are of: all of them but
@@ -467,5 +819,69 @@ fn text_link_colors_slow<'gc>(
     css::values::TextLinkColors {
         link: color(local::LINK).unwrap_or(defaults.link),
         active_link: color(local::ALINK).unwrap_or(defaults.active_link),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_element_cache_rejects_hash_collision_and_promotes_lru() {
+        let mut dom = dom::Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let make_rect = |fill: &str| {
+                let el = cx.create_element(
+                    doc,
+                    dom::QualName {
+                        namespace: Some("http://www.w3.org/2000/svg"),
+                        prefix: None,
+                        local: "rect",
+                    },
+                );
+                cx.set_attribute(el, "fill", fill);
+                el
+            };
+            let r_red = make_rect("red");
+            let r_blue = make_rect("blue");
+            let r_green = make_rect("green");
+            let fill_id = names::intern("fill");
+            let spec = SvgAttrSpec {
+                hint: SvgHint::Property,
+                name: "fill",
+                required_tag_bit: 0,
+                forbid_tag_bit: TAG_ANIMATION,
+            };
+            let attr_of = |el| [(fill_id, spec, cx.attribute_value_at(el, 0).unwrap())];
+            let a_red = attr_of(r_red);
+            let a_blue = attr_of(r_blue);
+            let a_green = attr_of(r_green);
+
+            let set_red = Arc::new(CssPropertyValueSet::parse("fill: red;"));
+            let set_blue = Arc::new(CssPropertyValueSet::parse("fill: blue;"));
+            let set_green = Arc::new(CssPropertyValueSet::parse("fill: green;"));
+
+            let mut cache = WholeElementPresentationCache::default();
+            // Same digest on different values must NOT falsely hit (guards `*v1 == *v2.borrow()`).
+            let d1 = NonZeroU64::new(1).unwrap();
+            cache.insert(d1, &a_red, set_red.clone());
+            assert!(cache.get(d1, &a_blue).is_none());
+            assert!(Arc::ptr_eq(&cache.get(d1, &a_red).unwrap(), &set_red));
+
+            // Insert `blue` into the same 2-way set (`d2 = 1 + 512`, same set index as `d1`),
+            // then hit `red` (way 1) to promote `red` to MRU, then insert `green` (`d3 = 1 + 1024`)
+            // which must evict LRU `blue` while preserving promoted `red`.
+            let d2 = NonZeroU64::new(1 + WHOLE_CACHE_SETS as u64).unwrap();
+            let d3 = NonZeroU64::new(1 + 2 * WHOLE_CACHE_SETS as u64).unwrap();
+            assert_eq!(whole_set_index(d1.get()), whole_set_index(d2.get()));
+            assert_eq!(whole_set_index(d1.get()), whole_set_index(d3.get()));
+            cache.insert(d2, &a_blue, set_blue.clone());
+            assert!(Arc::ptr_eq(&cache.get(d1, &a_red).unwrap(), &set_red));
+            cache.insert(d3, &a_green, set_green.clone());
+            assert!(Arc::ptr_eq(&cache.get(d1, &a_red).unwrap(), &set_red));
+            assert!(cache.get(d2, &a_blue).is_none());
+            assert!(Arc::ptr_eq(&cache.get(d3, &a_green).unwrap(), &set_green));
+        });
     }
 }

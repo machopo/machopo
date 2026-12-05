@@ -37,8 +37,10 @@ impl UrlContext {
     }
 }
 
+/// Stored behind an `Arc` so `CssUrlData` is a single pointer (8 bytes)
+/// inside `Value` and cloning shares all three strings with one refcount.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CssUrlData {
+struct CssUrlDataInner {
     specified: Arc<str>,
     /// `None` until resolved, and if it doesn't resolve.
     absolute: Option<Arc<str>>,
@@ -46,56 +48,68 @@ pub struct CssUrlData {
     referrer: Option<Arc<str>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CssUrlData {
+    inner: Arc<CssUrlDataInner>,
+}
+
 impl CssUrlData {
     /// As parsed: not resolved yet.
     pub(crate) fn new(specified: &str) -> Self {
         Self {
-            specified: specified.into(),
-            absolute: None,
-            referrer: None,
+            inner: Arc::new(CssUrlDataInner {
+                specified: specified.into(),
+                absolute: None,
+                referrer: None,
+            }),
         }
     }
 
     pub fn specified(&self) -> &Arc<str> {
-        &self.specified
+        &self.inner.specified
     }
 
     /// Resolves it in `context`, unless it was already.
     pub(crate) fn resolve(&mut self, context: &UrlContext) {
-        if self.absolute.is_none() {
-            self.absolute = context
+        if self.inner.absolute.is_none() {
+            let inner = Arc::make_mut(&mut self.inner);
+            inner.absolute = context
                 .base
-                .join(&self.specified)
+                .join(&inner.specified)
                 .ok()
                 .map(|url| url.as_str().into());
-            self.referrer = Some(context.referrer.clone());
+            inner.referrer = Some(context.referrer.clone());
         }
     }
 
     /// Who it is fetched for, if it was resolved.
     pub(crate) fn referrer(&self) -> Option<&Arc<str>> {
-        self.referrer.as_ref()
+        self.inner.referrer.as_ref()
     }
 
     pub(crate) fn is_resolved(&self) -> bool {
-        self.absolute.is_some()
+        self.inner.absolute.is_some()
     }
 
     /// What it computes to: the URL it resolved to; as written if it was
     /// parsed with no base URL or doesn't resolve, which the renderer then
     /// fails to load.
     pub(crate) fn computed(&self) -> Arc<str> {
-        self.absolute.as_ref().unwrap_or(&self.specified).clone()
+        self.inner
+            .absolute
+            .as_ref()
+            .unwrap_or(&self.inner.specified)
+            .clone()
     }
 
     /// A fragment alone: an element of the same document, which stays as
     /// written (Blink's `CSSUrlData::IsLocal`).
     pub(crate) fn is_local(&self) -> bool {
-        self.specified.starts_with('#')
+        self.inner.specified.starts_with('#')
     }
 
     /// Itself as if not resolved yet, for comparing what was written.
     pub(crate) fn as_written(&self) -> Self {
-        Self::new(&self.specified)
+        Self::new(&self.inner.specified)
     }
 }

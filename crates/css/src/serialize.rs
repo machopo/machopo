@@ -62,7 +62,8 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Color(v) => v.to_css(dest),
         Value::CaretColor(None) => keyword(dest, "auto"),
         Value::CaretColor(Some(v)) => v.to_css(dest),
-        Value::CornerRadius(x, y) => {
+        Value::CornerRadius(radii) => {
+            let (x, y) = &**radii;
             x.to_css(dest);
             if let Some(y) = y.as_ref().filter(|y| *y != x) {
                 dest.push(' ');
@@ -170,6 +171,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::StrokeLinejoin(v) => keyword(dest, stroke_linejoin_name(*v)),
         Value::Dasharray(v) => dasharray_to_css(v.as_deref(), dest),
         Value::Path(v) => d_to_css(v.as_deref(), dest),
+        Value::AbsolutePath(v) => d_to_css(Some(v), dest),
         Value::Visibility(v) => keyword(dest, visibility_name(*v)),
         Value::TextSecurity(v) => keyword(dest, text_security_name(*v)),
         Value::PointerEvents(v) => keyword(dest, pointer_events_name(*v)),
@@ -375,7 +377,7 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
                 parts.push(text(0));
             }
             match values[2].0 {
-                Value::ListStyleType(ListStyleType::Disc) => {}
+                Value::ListStyleType(kind) if **kind == ListStyleType::Disc => {}
                 _ => parts.push(kind),
             }
             if parts.is_empty() {
@@ -538,8 +540,10 @@ fn background_to_css(values: &[(&Value, bool)]) -> Option<String> {
         }
         let transparent = matches!(
             lists.color,
-            Value::Color(SpecifiedColor::Named(_, color) | SpecifiedColor::Rgba(color))
-                if *color == gfx::Color::TRANSPARENT
+            Value::Color(SpecifiedColor::Named(named)) if named.color() == gfx::Color::TRANSPARENT
+        ) || matches!(
+            lists.color,
+            Value::Color(SpecifiedColor::Rgba(color)) if *color == gfx::Color::TRANSPARENT
         );
         if Some(i) == n.checked_sub(1) && !transparent {
             parts.push(value_text(lists.color));
@@ -589,9 +593,10 @@ fn border_radius_to_css(values: &[(&Value, bool)]) -> String {
     let mut xs: [String; 4] = Default::default();
     let mut ys: [String; 4] = Default::default();
     for (i, (value, _)) in values.iter().enumerate() {
-        let Value::CornerRadius(x, y) = value else {
+        let Value::CornerRadius(radii) = value else {
             unreachable!("border-radius's longhands")
         };
+        let (x, y) = &**radii;
         let mut text = String::new();
         x.to_css(&mut text);
         xs[i] = text;
@@ -711,7 +716,7 @@ fn grid_lines<'a>(values: &[(&'a Value, bool)]) -> Option<Vec<&'a GridLine>> {
     values
         .iter()
         .map(|(value, _)| match value {
-            Value::GridLine(line) => Some(line),
+            Value::GridLine(line) => Some(&**line),
             _ => None,
         })
         .collect()

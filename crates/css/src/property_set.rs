@@ -49,17 +49,15 @@ pub(crate) enum PropertyDeclaration {
     Longhand(Declaration),
     /// `--name: value`, with the value as written, without the white space
     /// around it: the cascade computes it (`variables`), CSSOM reads it.
-    Custom {
-        name: Arc<str>,
-        value: Arc<str>,
-    },
+    /// Boxed so `PropertyDeclaration` stays the same size as `Declaration`.
+    Custom(Box<(Arc<str>, Arc<str>)>),
 }
 
 impl PropertyDeclaration {
     fn key(&self) -> PropertyKey<'_> {
         match self {
             Self::Longhand(declaration) => PropertyKey::Longhand(declaration.id),
-            Self::Custom { name, .. } => PropertyKey::Custom(name),
+            Self::Custom(custom) => PropertyKey::Custom(&custom.0),
         }
     }
 }
@@ -202,7 +200,7 @@ impl CssPropertyValueSet {
                 flags |= FLAG_IMPORTANT;
             }
             match &value.declaration {
-                PropertyDeclaration::Custom { .. } => {
+                PropertyDeclaration::Custom(_) => {
                     flags |= if value.important {
                         FLAG_IMPORTANT_CUSTOM
                     } else {
@@ -324,7 +322,7 @@ impl CssPropertyValueSet {
     pub fn has_unresolved_urls(&self) -> bool {
         self.values.iter().any(|value| match &value.declaration {
             PropertyDeclaration::Longhand(declaration) => declaration.has_unresolved_urls(),
-            PropertyDeclaration::Custom { .. } => false,
+            PropertyDeclaration::Custom(_) => false,
         })
     }
 
@@ -361,8 +359,8 @@ impl CssPropertyValueSet {
         self.values
             .iter()
             .filter_map(move |value| match &value.declaration {
-                PropertyDeclaration::Custom { name, value: v } if value.important == important => {
-                    Some((name, v))
+                PropertyDeclaration::Custom(custom) if value.important == important => {
+                    Some((&custom.0, &custom.1))
                 }
                 _ => None,
             })
@@ -434,7 +432,7 @@ impl CssPropertyValueSet {
             .get(index)
             .map(|value| match &value.declaration {
                 PropertyDeclaration::Longhand(declaration) => declaration.id.name(),
-                PropertyDeclaration::Custom { name, .. } => name,
+                PropertyDeclaration::Custom(custom) => &custom.0,
             })
     }
 
@@ -456,7 +454,7 @@ impl CssPropertyValueSet {
             Some(PropertyName::Custom(name)) => {
                 self.find(PropertyKey::Custom(name))
                     .map(|value| match &value.declaration {
-                        PropertyDeclaration::Custom { value, .. } => value.to_string(),
+                        PropertyDeclaration::Custom(custom) => custom.1.to_string(),
                         PropertyDeclaration::Longhand(_) => unreachable!("found by name"),
                     })
             }
@@ -481,8 +479,8 @@ impl CssPropertyValueSet {
             .iter()
             .map(|value| {
                 let (name, text) = match &value.declaration {
-                    PropertyDeclaration::Custom { name, value } => {
-                        (name.to_string(), value.to_string())
+                    PropertyDeclaration::Custom(custom) => {
+                        (custom.0.to_string(), custom.1.to_string())
                     }
                     PropertyDeclaration::Longhand(declaration) => (
                         declaration.id.name().to_owned(),
@@ -553,11 +551,11 @@ impl CssPropertyValueSet {
         }
         if let PropertyName::Longhand(id) = property
             && id.is_simple_color()
-            && let Some(simple) = parse_simple_color(value)
+            && let Some(color) = parse_simple_color(value)
         {
             let declaration = Declaration {
                 id,
-                value: Value::Color(simple.into_specified()),
+                value: Value::Color(color),
             };
             #[cfg(debug_assertions)]
             {
@@ -589,10 +587,7 @@ impl CssPropertyValueSet {
                 return false;
             };
             return self.set(PropertyValue {
-                declaration: PropertyDeclaration::Custom {
-                    name: name.into(),
-                    value: value.into(),
-                },
+                declaration: PropertyDeclaration::Custom(Box::new((name.into(), value.into()))),
                 important,
                 implicit: false,
                 shorthand: None,
@@ -706,7 +701,7 @@ impl CssPropertyValueSet {
             .into_iter()
             .map(|id| match &self.find_longhand(id)?.declaration {
                 PropertyDeclaration::Longhand(declaration) => Some((&declaration.value, false)),
-                PropertyDeclaration::Custom { .. } => None,
+                PropertyDeclaration::Custom(_) => None,
             })
             .collect::<Option<_>>()?;
         background_computed_to_css(&values)
@@ -748,7 +743,7 @@ impl CssPropertyValueSet {
             .iter()
             .map(|v| match &v.declaration {
                 PropertyDeclaration::Longhand(declaration) => (&declaration.value, v.implicit),
-                PropertyDeclaration::Custom { .. } => unreachable!("found by id"),
+                PropertyDeclaration::Custom(_) => unreachable!("found by id"),
             })
             .collect();
         let wide = |value: &Value| match value {
@@ -780,9 +775,7 @@ impl CssPropertyValueSet {
         let mut parts = Vec::new();
         for value in &self.values {
             let (name, text) = match &value.declaration {
-                PropertyDeclaration::Custom { name, value } => {
-                    (name.to_string(), value.to_string())
-                }
+                PropertyDeclaration::Custom(custom) => (custom.0.to_string(), custom.1.to_string()),
                 PropertyDeclaration::Longhand(declaration) => {
                     if serialized.contains(&declaration.id) {
                         continue;
@@ -865,10 +858,7 @@ pub(crate) fn parse_property<'i>(
         let important = input.try_parse(parse_important).is_ok();
         input.expect_exhausted()?;
         return Ok(vec![PropertyValue {
-            declaration: PropertyDeclaration::Custom {
-                name: name.into(),
-                value: value.into(),
-            },
+            declaration: PropertyDeclaration::Custom(Box::new((name.into(), value.into()))),
             important,
             implicit: false,
             shorthand: None,
@@ -966,5 +956,28 @@ mod tests {
         // Setting a non-inherited `var()` sets `has_non_inherited_var` again.
         assert!(vars.set_property("margin-top", "var(--m)", ""));
         assert!(vars.has_non_inherited_var());
+    }
+
+    #[test]
+    fn declaration_types_stay_compact() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<crate::values::LengthUnit>(), 1);
+        assert_eq!(size_of::<crate::values::Length>(), 16);
+        assert_eq!(size_of::<crate::values::LengthPercentage>(), 16);
+        assert_eq!(size_of::<crate::css_url_data::CssUrlData>(), 8);
+        assert!(size_of::<crate::values::SpecifiedColor>() <= 8);
+        assert!(size_of::<crate::svg::SpecifiedPaint>() <= 16);
+        assert!(size_of::<Shorthand>() <= 2);
+        assert!(size_of::<Value>() <= 24, "Value={}", size_of::<Value>());
+        assert!(
+            size_of::<Declaration>() <= 32,
+            "Declaration={}",
+            size_of::<Declaration>()
+        );
+        assert!(
+            size_of::<PropertyValue>() <= 40,
+            "PropertyValue={}",
+            size_of::<PropertyValue>()
+        );
     }
 }

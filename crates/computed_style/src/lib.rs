@@ -49,7 +49,7 @@ pub use crate::variables::StyleVariables;
 
 use gfx::{Color, FillRule, RectF, SizeF, Transform};
 
-pub use crate::path_data::{absolute_path, append_path_data, segment_is_abs};
+pub use crate::path_data::{PathAbsoluter, absolute_path, append_path_data, segment_is_abs};
 
 /// Compares two `Arc` values with a pointer-equality fast path.
 ///

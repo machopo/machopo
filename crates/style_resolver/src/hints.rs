@@ -15,44 +15,58 @@
 //! presentation attributes are these too (SVG 2, "Presentation
 //! attributes"; Blink's `SVGElement::CollectStyleForPresentationAttribute`).
 
+use std::hash::{Hash, Hasher};
+
 use cssparser::{Parser, ParserInput};
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHasher;
 
+use css::font::FontSize as FontSizeValue;
 use css::properties::{Declaration, LonghandId, SizeValue, Value, parse_declaration};
-use css::svg::{parse_d_attribute, parse_transform_attribute};
-use css::values::{Length, LengthPercentage, LineWidth};
+use css::svg::{SpecifiedPaint, parse_d_attribute, parse_transform_attribute};
+use css::values::{Length, LengthPercentage, LengthUnit, LineWidth, parse_simple_color};
 
-/// SVG presentation attributes' declarations by the attribute's name and
-/// value: elements alike (a chart's many `fill="none"`s, React making them
-/// anew) parse each once. Which element takes which attribute is decided
-/// before, so the element isn't part of the key. Blink's
-/// `PresentationAttributeCache` keeps an element's all together; one by
-/// one, an element that differs in one still shares the rest. A path's
-/// `d`, rarely the same twice, isn't kept here (only on its element).
-/// Keyed by the attribute's name as the DOM has it (`K`: in `style`,
-/// the name's number).
+/// Number of sets in the 2-way LRU per-attribute cache (512 × 2 = 1,024 entries).
+const ATTR_CACHE_SETS: usize = 512;
+const ATTR_CACHE_SET_MASK: usize = ATTR_CACHE_SETS - 1;
+
+struct AttrCacheEntry<K> {
+    hash: u64,
+    name: K,
+    value: Box<str>,
+    declarations: Box<[Declaration]>,
+}
+
+/// Slow-parsed SVG presentation attributes' declarations by attribute name and
+/// value: fixed 2-way LRU set-associative cache (`512 × 2`, lazily allocated
+/// so HTML-only documents allocate nothing) with zero whole-table clears so
+/// unique values can never evict hot shared attributes.
 pub struct PresentationAttributeCache<K> {
-    entries: FxHashMap<K, FxHashMap<Box<str>, Box<[Declaration]>>>,
+    buckets: Vec<[Option<AttrCacheEntry<K>>; 2]>,
     len: usize,
 }
 
 impl<K> Default for PresentationAttributeCache<K> {
     fn default() -> Self {
         Self {
-            entries: FxHashMap::default(),
+            buckets: Vec::new(),
             len: 0,
         }
     }
 }
 
-/// How many values the presentation attribute cache keeps before it
-/// starts again (Blink's keeps 4096 elements').
-const PRESENTATION_ATTRIBUTE_CACHE_SIZE: usize = 4096;
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "masked with ATTR_CACHE_SET_MASK (9 bits), always < ATTR_CACHE_SETS"
+)]
+fn attr_set_index(hash: u64) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & ATTR_CACHE_SET_MASK
+}
 
-impl<K: Clone + Eq + std::hash::Hash> PresentationAttributeCache<K> {
+impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
     /// Appends attribute `name`'s declarations with `value` to `out`, parsing
-    /// via `parse` on a cache miss. Single map lookup on hit with no `Arc`
-    /// refcount traffic.
+    /// via `parse` on a cache miss. Single flat bucket lookup on hit with LRU
+    /// promotion and no whole-table clears.
     pub fn extend_declarations(
         &mut self,
         name: &K,
@@ -60,26 +74,51 @@ impl<K: Clone + Eq + std::hash::Hash> PresentationAttributeCache<K> {
         parse: impl FnOnce() -> Vec<Declaration>,
         out: &mut Vec<Declaration>,
     ) {
-        if let Some(found) = self.entries.get(name).and_then(|values| values.get(value)) {
-            out.extend_from_slice(found);
-            return;
+        let mut hasher = FxHasher::default();
+        name.hash(&mut hasher);
+        value.hash(&mut hasher);
+        let hash = hasher.finish();
+        let set = attr_set_index(hash);
+
+        if let Some(bucket) = self.buckets.get_mut(set) {
+            if let Some(entry) = &bucket[0]
+                && entry.hash == hash
+                && entry.name == *name
+                && &*entry.value == value
+            {
+                out.extend_from_slice(&entry.declarations);
+                return;
+            }
+            if let Some(entry) = &bucket[1]
+                && entry.hash == hash
+                && entry.name == *name
+                && &*entry.value == value
+            {
+                out.extend_from_slice(&entry.declarations);
+                bucket.swap(0, 1);
+                return;
+            }
         }
-        if self.len >= PRESENTATION_ATTRIBUTE_CACHE_SIZE {
-            self.entries.clear();
-            self.len = 0;
-        }
+
         let declarations: Box<[Declaration]> = parse().into_boxed_slice();
         out.extend_from_slice(&declarations);
-        self.entries
-            .entry(name.clone())
-            .or_default()
-            .insert(value.into(), declarations);
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "below PRESENTATION_ATTRIBUTE_CACHE_SIZE: cleared when it gets there"
-        )]
-        {
-            self.len += 1;
+
+        if self.buckets.is_empty() {
+            self.buckets = std::iter::repeat_with(|| [None, None])
+                .take(ATTR_CACHE_SETS)
+                .collect();
+        }
+        let bucket = &mut self.buckets[set];
+        let evicted = bucket[1].take();
+        bucket[1] = bucket[0].take();
+        bucket[0] = Some(AttrCacheEntry {
+            hash,
+            name: name.clone(),
+            value: value.into(),
+            declarations,
+        });
+        if evicted.is_none() {
+            self.len = self.len.saturating_add(1);
         }
     }
 
@@ -448,7 +487,7 @@ fn list_declarations(element: HintElement, source: &impl HintSource, out: &mut V
     if let Some(style) = style {
         out.push(Declaration {
             id: LonghandId::ListStyleType,
-            value: Value::ListStyleType(style),
+            value: Value::ListStyleType(Box::new(style)),
         });
     }
 }
@@ -1014,7 +1053,7 @@ pub fn svg_hint_declarations(hint: SvgHint, attribute: &str, value: &str) -> Vec
         SvgHint::D => parse_d_attribute(value)
             .map(|segments| Declaration {
                 id: LonghandId::D,
-                value: Value::Path(Some(segments)),
+                value: Value::AbsolutePath(segments),
             })
             .into_iter()
             .collect(),
@@ -1029,10 +1068,427 @@ pub fn svg_hint_declarations(hint: SvgHint, attribute: &str, value: &str) -> Vec
     }
 }
 
+#[inline]
+fn trim_css_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if !matches!(first, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r') {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if !matches!(last, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r') {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Parses an ASCII CSS `<number>` (CSS Syntax 3 §4.3.3, optional sign,
+/// integer/fraction with no trailing dot, optional exponent) as `f64` without
+/// opening `cssparser`. Returns `None` on anything invalid, non-finite, or
+/// outside plain `<number>` syntax so callers fall back to `cssparser`.
+fn parse_ascii_css_number_f64(bytes: &[u8]) -> Option<f64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = usize::from(matches!(bytes[0], b'+' | b'-'));
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i = i.saturating_add(1);
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i = i.saturating_add(1);
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i = i.saturating_add(1);
+        }
+        has_frac = i > frac_start;
+        // CSS rejects a trailing dot with no fractional digits (`1.`).
+        if !has_frac {
+            return None;
+        }
+    }
+    if !has_int && !has_frac {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i = i.saturating_add(1);
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i = i.saturating_add(1);
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i = i.saturating_add(1);
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let value = text.parse::<f64>().ok()?;
+    base::numerics::f32_from_f64(value)
+        .is_finite()
+        .then_some(value)
+}
+
+fn parse_ascii_css_number(bytes: &[u8]) -> Option<f32> {
+    parse_ascii_css_number_f64(bytes).map(base::numerics::f32_from_f64)
+}
+
+/// Parses a plain ASCII `<number>`, `<number>px`, or `<number>%` SVG length.
+/// `plain_as_px`: `true` for CSS properties that don't accept unitless numbers
+/// (`width`, `height`, `font-size`), where SVG presentation attributes map
+/// plain numbers to `px`; `false` for SVG length properties that keep
+/// `LengthUnit::Number`.
+fn parse_ascii_svg_length_percentage(
+    bytes: &[u8],
+    negative: bool,
+    plain_as_px: bool,
+) -> Option<LengthPercentage> {
+    if let Some(num) = bytes.strip_suffix(b"%") {
+        let value = parse_ascii_css_number_f64(num)?;
+        // Match `cssparser`'s `Token::Percentage { unit_value }` + `* 100.0`.
+        let unit_value = base::numerics::f32_from_f64(value / 100.0);
+        let percent = unit_value * 100.0;
+        if !negative && percent < 0.0 {
+            return None;
+        }
+        return Some(LengthPercentage::Percent(percent));
+    }
+    if bytes.len() >= 2 && bytes[bytes.len().saturating_sub(2)..].eq_ignore_ascii_case(b"px") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(2)])?;
+        if !negative && value < 0.0 {
+            return None;
+        }
+        return Some(LengthPercentage::Length(Length::px(value)));
+    }
+    let value = parse_ascii_css_number(bytes)?;
+    if !negative && value < 0.0 {
+        return None;
+    }
+    let unit = if plain_as_px {
+        LengthUnit::Px
+    } else {
+        LengthUnit::Number
+    };
+    Some(LengthPercentage::Length(Length::Dimension { value, unit }))
+}
+
+fn parse_ascii_font_size(bytes: &[u8]) -> Option<FontSizeValue> {
+    if bytes.len() >= 3 && bytes[bytes.len().saturating_sub(3)..].eq_ignore_ascii_case(b"rem") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(3)])?;
+        if value < 0.0 {
+            return None;
+        }
+        return Some(FontSizeValue::LengthPercentage(LengthPercentage::Length(
+            Length::Dimension {
+                value,
+                unit: LengthUnit::Rem,
+            },
+        )));
+    }
+    if bytes.len() >= 2 && bytes[bytes.len().saturating_sub(2)..].eq_ignore_ascii_case(b"em") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(2)])?;
+        if value < 0.0 {
+            return None;
+        }
+        return Some(FontSizeValue::LengthPercentage(LengthPercentage::Length(
+            Length::Dimension {
+                value,
+                unit: LengthUnit::Em,
+            },
+        )));
+    }
+    parse_ascii_svg_length_percentage(bytes, false, true).map(FontSizeValue::LengthPercentage)
+}
+
+fn parse_ascii_alpha(bytes: &[u8]) -> Option<f32> {
+    if let Some(num) = bytes.strip_suffix(b"%") {
+        let percent = parse_ascii_css_number_f64(num)?;
+        // Match `cssparser`'s `Token::Percentage::unit_value` (`(value / 100.0) as f32`).
+        return Some(base::numerics::f32_from_f64(percent / 100.0));
+    }
+    parse_ascii_css_number(bytes)
+}
+
+fn parse_ascii_svg_paint(bytes: &[u8], text: &str) -> Option<SpecifiedPaint> {
+    if bytes.eq_ignore_ascii_case(b"none") {
+        return Some(SpecifiedPaint::None);
+    }
+    parse_simple_color(text).map(SpecifiedPaint::Color)
+}
+
+/// Fast, allocation-free ASCII parser for common SVG presentation attributes
+/// (Blink's `CSSParserFastPaths` for SVG attributes): avoids opening
+/// `cssparser` and eliminates the double-parse + `format!`/`Vec`/`join` path
+/// for unitless lengths (`width`, `height`, `font-size`). Returns `None` for
+/// complex/unsupported syntax so callers fall back to `cssparser` (and the
+/// per-attribute cache).
+pub fn try_fast_svg_property(name: &str, value: &str) -> Option<Declaration> {
+    let bytes = trim_css_whitespace(value.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+    let declaration = match name {
+        "x" => Declaration {
+            id: LonghandId::X,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, true, false)?),
+        },
+        "y" => Declaration {
+            id: LonghandId::Y,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, true, false)?),
+        },
+        "cx" => Declaration {
+            id: LonghandId::Cx,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, true, false)?),
+        },
+        "cy" => Declaration {
+            id: LonghandId::Cy,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, true, false)?),
+        },
+        "r" => Declaration {
+            id: LonghandId::R,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, false, false)?),
+        },
+        "stroke-width" => Declaration {
+            id: LonghandId::StrokeWidth,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, false, false)?),
+        },
+        "stroke-dashoffset" => Declaration {
+            id: LonghandId::StrokeDashoffset,
+            value: Value::LengthPercentage(parse_ascii_svg_length_percentage(bytes, true, false)?),
+        },
+        "rx" => Declaration {
+            id: LonghandId::Rx,
+            value: Value::AutoOr(if bytes.eq_ignore_ascii_case(b"auto") {
+                None
+            } else {
+                Some(parse_ascii_svg_length_percentage(bytes, false, false)?)
+            }),
+        },
+        "ry" => Declaration {
+            id: LonghandId::Ry,
+            value: Value::AutoOr(if bytes.eq_ignore_ascii_case(b"auto") {
+                None
+            } else {
+                Some(parse_ascii_svg_length_percentage(bytes, false, false)?)
+            }),
+        },
+        "width" => Declaration {
+            id: LonghandId::Width,
+            value: Value::Size(if bytes.eq_ignore_ascii_case(b"auto") {
+                SizeValue::Auto
+            } else {
+                SizeValue::LengthPercentage(parse_ascii_svg_length_percentage(bytes, false, true)?)
+            }),
+        },
+        "height" => Declaration {
+            id: LonghandId::Height,
+            value: Value::Size(if bytes.eq_ignore_ascii_case(b"auto") {
+                SizeValue::Auto
+            } else {
+                SizeValue::LengthPercentage(parse_ascii_svg_length_percentage(bytes, false, true)?)
+            }),
+        },
+        "font-size" => Declaration {
+            id: LonghandId::FontSize,
+            value: Value::FontSize(parse_ascii_font_size(bytes)?),
+        },
+        "opacity" => Declaration {
+            id: LonghandId::Opacity,
+            value: Value::Opacity(parse_ascii_alpha(bytes)?),
+        },
+        "fill-opacity" => Declaration {
+            id: LonghandId::FillOpacity,
+            value: Value::Opacity(parse_ascii_alpha(bytes)?),
+        },
+        "stroke-opacity" => Declaration {
+            id: LonghandId::StrokeOpacity,
+            value: Value::Opacity(parse_ascii_alpha(bytes)?),
+        },
+        "stop-opacity" => Declaration {
+            id: LonghandId::StopOpacity,
+            value: Value::Opacity(parse_ascii_alpha(bytes)?),
+        },
+        "stroke-miterlimit" => {
+            let v = parse_ascii_css_number(bytes)?;
+            if v < 0.0 {
+                return None;
+            }
+            Declaration {
+                id: LonghandId::StrokeMiterlimit,
+                value: Value::Number(v),
+            }
+        }
+        "fill" => Declaration {
+            id: LonghandId::Fill,
+            value: Value::Paint(parse_ascii_svg_paint(bytes, value)?),
+        },
+        "stroke" => Declaration {
+            id: LonghandId::Stroke,
+            value: Value::Paint(parse_ascii_svg_paint(bytes, value)?),
+        },
+        "stop-color" => Declaration {
+            id: LonghandId::StopColor,
+            value: Value::Color(parse_simple_color(value)?),
+        },
+        "color" => Declaration {
+            id: LonghandId::Color,
+            value: Value::Color(parse_simple_color(value)?),
+        },
+        "text-anchor" => {
+            let anchor = if bytes.eq_ignore_ascii_case(b"start") {
+                computed_style::TextAnchor::Start
+            } else if bytes.eq_ignore_ascii_case(b"middle") {
+                computed_style::TextAnchor::Middle
+            } else if bytes.eq_ignore_ascii_case(b"end") {
+                computed_style::TextAnchor::End
+            } else {
+                return None;
+            };
+            Declaration {
+                id: LonghandId::TextAnchor,
+                value: Value::TextAnchor(anchor),
+            }
+        }
+        "fill-rule" | "clip-rule" => {
+            let rule = if bytes.eq_ignore_ascii_case(b"nonzero") {
+                gfx::FillRule::NonZero
+            } else if bytes.eq_ignore_ascii_case(b"evenodd") {
+                gfx::FillRule::EvenOdd
+            } else {
+                return None;
+            };
+            Declaration {
+                id: if name == "fill-rule" {
+                    LonghandId::FillRule
+                } else {
+                    LonghandId::ClipRule
+                },
+                value: Value::FillRule(rule),
+            }
+        }
+        "stroke-linecap" => {
+            let cap = if bytes.eq_ignore_ascii_case(b"butt") {
+                computed_style::StrokeLinecap::Butt
+            } else if bytes.eq_ignore_ascii_case(b"round") {
+                computed_style::StrokeLinecap::Round
+            } else if bytes.eq_ignore_ascii_case(b"square") {
+                computed_style::StrokeLinecap::Square
+            } else {
+                return None;
+            };
+            Declaration {
+                id: LonghandId::StrokeLinecap,
+                value: Value::StrokeLinecap(cap),
+            }
+        }
+        "stroke-linejoin" => {
+            let join = if bytes.eq_ignore_ascii_case(b"miter") {
+                computed_style::StrokeLinejoin::Miter
+            } else if bytes.eq_ignore_ascii_case(b"round") {
+                computed_style::StrokeLinejoin::Round
+            } else if bytes.eq_ignore_ascii_case(b"bevel") {
+                computed_style::StrokeLinejoin::Bevel
+            } else {
+                return None;
+            };
+            Declaration {
+                id: LonghandId::StrokeLinejoin,
+                value: Value::StrokeLinejoin(join),
+            }
+        }
+        "display" => {
+            let display = if bytes.eq_ignore_ascii_case(b"none") {
+                computed_style::Display::None
+            } else if bytes.eq_ignore_ascii_case(b"inline") {
+                computed_style::Display::Inline
+            } else if bytes.eq_ignore_ascii_case(b"block") {
+                computed_style::Display::Block
+            } else {
+                return None;
+            };
+            Declaration {
+                id: LonghandId::Display,
+                value: Value::Display(display),
+            }
+        }
+        "visibility" => {
+            let vis = if bytes.eq_ignore_ascii_case(b"visible") {
+                computed_style::Visibility::Visible
+            } else if bytes.eq_ignore_ascii_case(b"hidden") {
+                computed_style::Visibility::Hidden
+            } else if bytes.eq_ignore_ascii_case(b"collapse") {
+                computed_style::Visibility::Collapse
+            } else {
+                return None;
+            };
+            Declaration {
+                id: LonghandId::Visibility,
+                value: Value::Visibility(vis),
+            }
+        }
+        "pointer-events" => {
+            use computed_style::PointerEvents::*;
+            let pe = if bytes.eq_ignore_ascii_case(b"none") {
+                None
+            } else if bytes.eq_ignore_ascii_case(b"auto") {
+                Auto
+            } else if bytes.eq_ignore_ascii_case(b"all") {
+                All
+            } else if bytes.eq_ignore_ascii_case(b"visiblepainted") {
+                VisiblePainted
+            } else if bytes.eq_ignore_ascii_case(b"visiblefill") {
+                VisibleFill
+            } else if bytes.eq_ignore_ascii_case(b"visiblestroke") {
+                VisibleStroke
+            } else if bytes.eq_ignore_ascii_case(b"visible") {
+                Visible
+            } else if bytes.eq_ignore_ascii_case(b"painted") {
+                Painted
+            } else if bytes.eq_ignore_ascii_case(b"fill") {
+                Fill
+            } else if bytes.eq_ignore_ascii_case(b"stroke") {
+                Stroke
+            } else if bytes.eq_ignore_ascii_case(b"bounding-box") {
+                BoundingBox
+            } else {
+                return Option::None;
+            };
+            Declaration {
+                id: LonghandId::PointerEvents,
+                value: Value::PointerEvents(pe),
+            }
+        }
+        _ => return None,
+    };
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        vec![declaration.clone()],
+        svg_attribute_declarations_slow(name, value),
+        "fast SVG parser diverged from cssparser for {name}={value:?}"
+    );
+    Some(declaration)
+}
+
 /// Attribute `name`'s value parsed as the property of that name's, each
 /// plain number taken as px where the property's CSS has no numbers
 /// (`transform-origin="75 center"`).
 fn svg_attribute_declarations(name: &str, value: &str) -> Vec<Declaration> {
+    if let Some(declaration) = try_fast_svg_property(name, value) {
+        return vec![declaration];
+    }
+    svg_attribute_declarations_slow(name, value)
+}
+
+fn svg_attribute_declarations_slow(name: &str, value: &str) -> Vec<Declaration> {
     let parse = |value: &str| {
         let mut input = ParserInput::new(value);
         let mut parser = Parser::new(&mut input);
@@ -1160,5 +1616,204 @@ mod tests {
         assert_eq!(parses, 1);
         assert_eq!(out.len(), 2);
         assert_eq!(cache.len_for_testing(), 1);
+    }
+
+    #[test]
+    fn fast_svg_property_matches_cssparser_and_declines_complex_or_invalid() {
+        use super::{svg_attribute_declarations_slow, try_fast_svg_property};
+        let fast_cases = [
+            ("x", "0"),
+            ("x", "-0"),
+            ("x", "12.5"),
+            ("x", " -12.5 "),
+            ("x", ".5"),
+            ("x", "+.25"),
+            ("x", "1.23e-16"),
+            ("x", "123.45678901234567"),
+            ("x", "10px"),
+            ("x", "10PX"),
+            ("x", "50%"),
+            ("y", "-3.5%"),
+            ("cx", "42"),
+            ("cy", "42.25px"),
+            ("r", "0"),
+            ("r", "3.5"),
+            ("r", "50%"),
+            ("rx", "auto"),
+            ("rx", "AUTO"),
+            ("rx", "4"),
+            ("ry", "4px"),
+            ("width", "auto"),
+            ("width", "0"),
+            ("width", "12.5"),
+            ("width", "100%"),
+            ("width", "80px"),
+            ("height", "200"),
+            ("stroke-width", "1.5"),
+            ("stroke-width", "2px"),
+            ("stroke-dashoffset", "-4"),
+            ("font-size", "10"),
+            ("font-size", "12.5px"),
+            ("font-size", "0.8em"),
+            ("font-size", "1.2rem"),
+            ("font-size", "120%"),
+            ("opacity", "0.5"),
+            ("opacity", "50%"),
+            ("opacity", "33%"),
+            ("opacity", "7%"),
+            ("fill-opacity", "0"),
+            ("stroke-opacity", "1"),
+            ("stop-opacity", "0.25"),
+            ("stroke-miterlimit", "4"),
+            ("fill", "none"),
+            ("fill", "NONE"),
+            ("fill", "currentColor"),
+            ("fill", "steelblue"),
+            ("fill", "#1f77b4"),
+            ("fill", "rgb(31, 119, 180)"),
+            ("stroke", "none"),
+            ("stroke", "currentColor"),
+            ("stop-color", "#fff"),
+            ("color", "red"),
+            ("text-anchor", "start"),
+            ("text-anchor", "MIDDLE"),
+            ("text-anchor", "end"),
+            ("fill-rule", "evenodd"),
+            ("clip-rule", "nonzero"),
+            ("stroke-linecap", "round"),
+            ("stroke-linejoin", "bevel"),
+            ("display", "none"),
+            ("display", "inline"),
+            ("display", "block"),
+            ("visibility", "hidden"),
+            ("visibility", "collapse"),
+            ("pointer-events", "none"),
+            ("pointer-events", "bounding-box"),
+            ("pointer-events", "visiblePainted"),
+        ];
+        for (name, value) in fast_cases {
+            let decl = try_fast_svg_property(name, value)
+                .unwrap_or_else(|| panic!("expected fast path for {name}={value:?}"));
+            assert_eq!(
+                vec![decl],
+                svg_attribute_declarations_slow(name, value),
+                "fast path diverged for {name}={value:?}"
+            );
+        }
+
+        let fallback_cases = [
+            ("width", "-5"),
+            ("height", "-1px"),
+            ("r", "-2"),
+            ("rx", "-1"),
+            ("stroke-width", "-1"),
+            ("font-size", "-10"),
+            ("font-size", "-1em"),
+            ("font-size", "-1rem"),
+            ("font-size", "large"),
+            ("stroke-miterlimit", "-1"),
+            ("x", ""),
+            ("x", "   "),
+            ("x", "1."),
+            ("x", "1e"),
+            ("x", "1e+"),
+            ("x", "inf"),
+            ("x", "NaN"),
+            ("x", "1e50"),
+            ("x", "10 px"),
+            ("x", "10em"),
+            ("x", "calc(10px + 5px)"),
+            ("x", "var(--x)"),
+            ("x", "inherit"),
+            ("width", "10px /* comment */"),
+            ("fill", "url(#grad)"),
+            ("fill", "inherit"),
+            ("display", "flex"),
+            ("stroke-dasharray", "4 2"),
+            ("font-family", "sans-serif"),
+        ];
+        for (name, value) in fallback_cases {
+            assert_eq!(
+                try_fast_svg_property(name, value),
+                None,
+                "expected fallback for {name}={value:?}"
+            );
+        }
+
+        // Single-pass `<path d>` produces `Value::AbsolutePath` with all segments absolute.
+        let d = svg_hint_declarations(SvgHint::D, "d", "m 10 20 l 5 -5 h 3 v 4 z");
+        assert_eq!(d.len(), 1);
+        match &d[0].value {
+            css::properties::Value::AbsolutePath(segments) => {
+                assert!(segments.iter().all(|&s| computed_style::segment_is_abs(s)));
+                assert_eq!(segments.len(), 5);
+            }
+            other => panic!("expected AbsolutePath, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn presentation_attribute_cache_two_way_lru_promotes_and_evicts() {
+        use std::hash::{Hash, Hasher};
+
+        use super::{ATTR_CACHE_SETS, attr_set_index};
+        let key_set = |val: &str| {
+            let mut h = rustc_hash::FxHasher::default();
+            "stroke-dasharray".hash(&mut h);
+            val.hash(&mut h);
+            attr_set_index(h.finish())
+        };
+        // Find 3 distinct dasharray strings that map to the same 2-way set.
+        let target_set = key_set("1 1");
+        let mut colliding = vec!["1 1".to_owned()];
+        for i in 2..10_000 {
+            let candidate = format!("{i} 1");
+            if key_set(&candidate) == target_set {
+                colliding.push(candidate);
+                if colliding.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 3);
+        let [a, b, c] = [&colliding[0], &colliding[1], &colliding[2]];
+
+        let mut cache = PresentationAttributeCache::default();
+        let mut parses = 0;
+        let lookup = |cache: &mut PresentationAttributeCache<&str>, parses: &mut usize, v: &str| {
+            let mut out = Vec::new();
+            cache.extend_declarations(
+                &"stroke-dasharray",
+                v,
+                || {
+                    *parses += 1;
+                    svg_hint_declarations(SvgHint::Property, "stroke-dasharray", v)
+                },
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+        };
+
+        // Insert a, then b (way 0 = b, way 1 = a).
+        lookup(&mut cache, &mut parses, a);
+        lookup(&mut cache, &mut parses, b);
+        assert_eq!(parses, 2);
+        assert_eq!(cache.len_for_testing(), 2);
+
+        // Hit way 1 (`a`), promoting `a` to MRU (way 0 = a, way 1 = b).
+        lookup(&mut cache, &mut parses, a);
+        assert_eq!(parses, 2);
+
+        // Insert `c`, evicting LRU `b` while keeping promoted `a`!
+        lookup(&mut cache, &mut parses, c);
+        assert_eq!(parses, 3);
+        assert_eq!(cache.len_for_testing(), 2);
+        assert!(cache.len_for_testing() <= ATTR_CACHE_SETS * 2);
+
+        // `a` must still hit without re-parsing; `b` was evicted and re-parses.
+        lookup(&mut cache, &mut parses, a);
+        assert_eq!(parses, 3);
+        lookup(&mut cache, &mut parses, b);
+        assert_eq!(parses, 4);
     }
 }

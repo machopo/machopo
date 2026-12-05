@@ -18,8 +18,8 @@ use crate::values::{ComputeContext, Length, LengthPercentage, ParseResult, write
 // --- clip -----------------------------------------------------------------
 
 /// `clip` as written: `None` is `auto`; each edge of `rect()` (top, right,
-/// bottom, left) `None` for `auto`.
-pub type SpecifiedClip = Option<[Option<Length>; 4]>;
+/// bottom, left) `None` for `auto`. Boxed so rare `clip` does not inflate `Value`.
+pub type SpecifiedClip = Option<Box<[Option<Length>; 4]>>;
 
 /// `auto | rect(<top>, <right>, <bottom>, <left>)`, each edge a length or
 /// `auto`, separated by commas or (all of them) by spaces.
@@ -43,12 +43,12 @@ pub(crate) fn parse_clip<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Spec
             }
             *slot = edge(i)?;
         }
-        Ok(Some(edges))
+        Ok(Some(Box::new(edges)))
     })
 }
 
 pub(crate) fn compute_clip(clip: &SpecifiedClip, cx: &ComputeContext<'_>) -> Option<ClipRect> {
-    clip.as_ref().map(|edges| {
+    clip.as_deref().map(|edges| {
         edges
             .each_ref()
             .map(|edge| edge.as_ref().map(|l| l.to_px(cx)))
@@ -80,7 +80,7 @@ fn clip_to_css<T>(
 }
 
 pub(crate) fn specified_clip_to_css(clip: &SpecifiedClip, dest: &mut String) {
-    clip_to_css(clip.as_ref(), dest, Length::to_css);
+    clip_to_css(clip.as_deref(), dest, Length::to_css);
 }
 
 pub(crate) fn computed_clip_to_css(clip: Option<&ClipRect>, dest: &mut String) {

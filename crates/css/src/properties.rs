@@ -1737,11 +1737,11 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            Content => Value::Content(parse_content(input)?),
+            Content => Value::Content(Box::new(parse_content(input)?)),
             CounterReset => Value::CounterReset(parse_counter_reset(input)?),
             CounterIncrement => Value::CounterChanges(parse_counter_changes(input, 1)?),
             CounterSet => Value::CounterChanges(parse_counter_changes(input, 0)?),
-            ListStyleType => Value::ListStyleType(parse_list_style_type(input)?),
+            ListStyleType => Value::ListStyleType(Box::new(parse_list_style_type(input)?)),
             ListStylePosition => Value::ListStylePosition(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
                     "outside" => computed_style::ListStylePosition::Outside,
@@ -1819,7 +1819,7 @@ impl LonghandId {
             | BorderBottomLeftRadius => {
                 let x = LengthPercentage::parse(input, false)?;
                 let y = input.try_parse(|i| LengthPercentage::parse(i, false)).ok();
-                Value::CornerRadius(x, y)
+                Value::CornerRadius(Box::new((x, y)))
             }
             BackgroundImage => Value::BackgroundImages(parse_list(input, parse_image)?),
             BackgroundPositionX => Value::PositionsX(parse_list(input, |i| {
@@ -1868,7 +1868,7 @@ impl LonghandId {
                 })
             })?),
             Transform => Value::Transform(parse_transform(input)?),
-            TransformOrigin => Value::TransformOrigin(parse_transform_origin(input)?),
+            TransformOrigin => Value::TransformOrigin(Box::new(parse_transform_origin(input)?)),
             TransformBox => Value::TransformBox(parse_transform_box(input)?),
             ObjectFit => Value::ObjectFit(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
@@ -1880,7 +1880,9 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            ObjectPosition => Value::ObjectPosition(SpecifiedPosition::parse_position(input)?),
+            ObjectPosition => {
+                Value::ObjectPosition(Box::new(SpecifiedPosition::parse_position(input)?))
+            }
             // Blink's keywords: no `inline-axis` and `block-axis`.
             WebkitBoxOrient => Value::BoxOrient(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
@@ -1989,12 +1991,14 @@ impl LonghandId {
                     Some(LengthPercentage::parse(input, false)?)
                 },
             ),
-            GridTemplateColumns | GridTemplateRows => Value::TrackList(parse_track_list(input)?),
+            GridTemplateColumns | GridTemplateRows => {
+                Value::TrackList(Box::new(parse_track_list(input)?))
+            }
             GridTemplateAreas => Value::Areas(parse_template_areas(input)?),
             GridAutoColumns | GridAutoRows => Value::TrackSizes(parse_track_sizes(input)?),
             GridAutoFlow => Value::GridAutoFlow(parse_auto_flow(input)?),
             GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd => {
-                Value::GridLine(parse_grid_line(input)?)
+                Value::GridLine(Box::new(parse_grid_line(input)?))
             }
             FontFamily => Value::FontFamily(parse_font_family(input)?),
             FontSize => Value::FontSize(FontSizeValue::parse(input)?),
@@ -2351,7 +2355,9 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
-            BorderImageSource => Value::BorderImageSource(crate::background::parse_image(input)?),
+            BorderImageSource => {
+                Value::BorderImageSource(Box::new(crate::background::parse_image(input)?))
+            }
             BorderImageSlice => crate::border_image::parse_slice(input)?,
             BorderImageWidth => crate::border_image::parse_width(input)?,
             BorderImageOutset => crate::border_image::parse_outset(input)?,
@@ -2372,7 +2378,7 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
-            Cursor => Value::Cursor(crate::cursor::parse(input)?),
+            Cursor => Value::Cursor(Box::new(crate::cursor::parse(input)?)),
             TransitionProperty => Value::TransitionProperties(parse_transition_property(input)?),
             TransitionDuration => Value::Times(parse_list(input, |i| parse_time(i, true))?),
             TransitionTimingFunction => Value::Easings(parse_list(input, parse_easing)?),
@@ -2965,11 +2971,11 @@ pub enum Value {
     Position(computed_style::Position),
     Float(computed_style::Float),
     Clear(computed_style::Clear),
-    Content(computed_style::Content),
+    Content(Box<computed_style::Content>),
     CounterReset(Arc<[computed_style::CounterReset]>),
     /// `counter-increment` and `counter-set`.
     CounterChanges(Arc<[computed_style::CounterChange]>),
-    ListStyleType(computed_style::ListStyleType),
+    ListStyleType(Box<computed_style::ListStyleType>),
     ListStylePosition(computed_style::ListStylePosition),
     /// `list-style-image: none`, the only value machopo takes.
     ListStyleImage,
@@ -2989,8 +2995,9 @@ pub enum Value {
     Color(SpecifiedColor),
     /// `caret-color`: `None` is `auto`.
     CaretColor(Option<SpecifiedColor>),
-    /// A corner's horizontal radius, and its vertical one if written.
-    CornerRadius(LengthPercentage, Option<LengthPercentage>),
+    /// A corner's horizontal radius, and its vertical one if written. Boxed
+    /// so every declaration's `Value` stays compact.
+    CornerRadius(Box<(LengthPercentage, Option<LengthPercentage>)>),
     /// The background longhands: one item per layer.
     BackgroundImages(Arc<[SpecifiedImage]>),
     /// `background-position-x` / `-y`: each axis has its own keywords.
@@ -3020,11 +3027,11 @@ pub enum Value {
     /// `row-gap` / `column-gap`; `None` is `normal`.
     Gap(Option<LengthPercentage>),
     Transform(Arc<[TransformFunction]>),
-    TransformOrigin(SpecifiedTransformOrigin),
+    TransformOrigin(Box<SpecifiedTransformOrigin>),
     TransformBox(computed_style::TransformBox),
     TabSize(SpecifiedTabSize),
     ObjectFit(computed_style::ObjectFit),
-    ObjectPosition(SpecifiedPosition),
+    ObjectPosition(Box<SpecifiedPosition>),
     BoxOrient(computed_style::BoxOrient),
     BoxDirection(computed_style::BoxDirection),
     BoxPack(computed_style::BoxPack),
@@ -3044,12 +3051,12 @@ pub enum Value {
     ItemAlignment(computed_style::ItemAlignment),
     /// `None` is `auto`.
     AlignSelf(Option<computed_style::ItemAlignment>),
-    TrackList(SpecifiedTrackList),
+    TrackList(Box<SpecifiedTrackList>),
     /// `None` is `none`.
     Areas(Option<Arc<computed_style::GridTemplateAreas>>),
     TrackSizes(Arc<[computed_style::TrackSize<LengthPercentage>]>),
     GridAutoFlow(computed_style::GridAutoFlow),
-    GridLine(computed_style::GridLine),
+    GridLine(Box<computed_style::GridLine>),
     FontFamily(Arc<[computed_style::FontFamily]>),
     FontSize(FontSizeValue),
     FontWeight(FontWeightValue),
@@ -3101,6 +3108,9 @@ pub enum Value {
     Dasharray(Option<Arc<[LengthPercentage]>>),
     /// The path data as written; `None` is `none`.
     Path(Option<Arc<[computed_style::PathSegment]>>),
+    /// Pre-absolutized path data (from an SVG `d` presentation attribute):
+    /// cascade shares the `Arc` directly without copying.
+    AbsolutePath(Arc<[computed_style::PathSegment]>),
     Visibility(computed_style::Visibility),
     TextSecurity(computed_style::TextSecurity),
     PointerEvents(computed_style::PointerEvents),
@@ -3118,12 +3128,12 @@ pub enum Value {
     Resize(computed_style::Resize),
     ScrollBehavior(computed_style::ScrollBehavior),
     OverflowAnchor(computed_style::OverflowAnchor),
-    Cursor(crate::cursor::SpecifiedCursor),
-    BorderImageSource(SpecifiedImage),
-    BorderImageSlice(computed_style::BorderImageSlice),
+    Cursor(Box<crate::cursor::SpecifiedCursor>),
+    BorderImageSource(Box<SpecifiedImage>),
+    BorderImageSlice(Box<computed_style::BorderImageSlice>),
     /// Top, right, bottom, left.
-    BorderImageWidth([crate::border_image::SpecifiedBorderImageWidth; 4]),
-    BorderImageOutset([crate::border_image::SpecifiedBorderImageOutset; 4]),
+    BorderImageWidth(Box<[crate::border_image::SpecifiedBorderImageWidth; 4]>),
+    BorderImageOutset(Box<[crate::border_image::SpecifiedBorderImageOutset; 4]>),
     /// Horizontal, vertical.
     BorderImageRepeat(
         computed_style::BorderImageRepeat,
@@ -3225,8 +3235,10 @@ impl Declaration {
             Value::BackgroundImages(images) => {
                 Value::BackgroundImages(images.iter().map(SpecifiedImage::as_written).collect())
             }
-            Value::BorderImageSource(image) => Value::BorderImageSource(image.as_written()),
-            Value::Cursor(cursor) => Value::Cursor(cursor.as_written()),
+            Value::BorderImageSource(image) => {
+                Value::BorderImageSource(Box::new(image.as_written()))
+            }
+            Value::Cursor(cursor) => Value::Cursor(Box::new(cursor.as_written())),
             Value::Paint(SpecifiedPaint::Url(url, fallback)) => {
                 Value::Paint(SpecifiedPaint::Url(url.as_written(), fallback.clone()))
             }
@@ -3260,12 +3272,12 @@ pub enum DeclarationError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shorthand {
-    /// `margin`, `padding`, `border-width` / `-style` / `-color`: one to
-    /// four values for these longhands.
-    Sides([LonghandId; 4]),
+    /// `margin`, `padding`, `inset`, `border-width` / `-style` / `-color`:
+    /// index into `SIDES_SHORTHANDS`.
+    Sides(u8),
     /// `border-top` etc.: `<line-width> || <line-style> || <color>` for
     /// one side (index into the side arrays).
-    BorderSide(usize),
+    BorderSide(u8),
     /// `border`: the same, for every side.
     Border,
     /// `outline`: `<outline-color> || <outline-style> || <outline-width>`.
@@ -3317,9 +3329,8 @@ pub enum Shorthand {
     /// `gap` (and its legacy name `grid-gap`): the row gap, then the
     /// column gap (the same if omitted).
     Gap,
-    /// `grid-row` / `grid-column`: the start, then the end after a `/`
-    /// (if omitted: the start if it is only a name, `auto` otherwise).
-    GridLines([LonghandId; 2]),
+    /// `grid-row` (0) / `grid-column` (1): index into `GRID_LINES_SHORTHANDS`.
+    GridLines(u8),
     /// `grid-area`: row start, column start, row end, column end, each
     /// after a `/` (if omitted: as for `grid-row`, from the row start for
     /// the column start and row end, from the column start for the column
@@ -3328,18 +3339,17 @@ pub enum Shorthand {
     /// `grid-template`: `none`, rows `/` columns, or each row's area
     /// string with its line names and size, then `/` and the columns.
     GridTemplate,
-    /// `place-content` / `-items` / `-self`: the `align-*` value, then the
-    /// `justify-*` one (the same if omitted).
-    Place([LonghandId; 2]),
-    /// `margin-block`, `border-inline-width` and their kin (`PAIRS`): the
-    /// start, then the end (the same if omitted).
-    Pair([LonghandId; 2]),
+    /// `place-content` (0) / `-items` (1) / `-self` (2): index into
+    /// `PLACE_SHORTHANDS`.
+    Place(u8),
+    /// `margin-block`, `border-inline-width` and their kin: index into `PAIRS`.
+    Pair(u8),
     /// `border-block-start` etc.: `border-top`'s value for one
     /// flow-relative side (index into the `FLOW_BORDER_*` arrays).
-    FlowBorderSide(usize),
+    FlowBorderSide(u8),
     /// `border-block` (0) and `border-inline` (1): the same, for both
     /// sides of the axis.
-    BorderAxis(usize),
+    BorderAxis(u8),
     /// `<single-transition>#`.
     Transition,
     /// `<single-animation>#`.
@@ -3348,18 +3358,46 @@ pub enum Shorthand {
     AnimationRange,
 }
 
+const SIDES_SHORTHANDS: [(&str, [LonghandId; 4]); 6] = [
+    ("margin", MARGIN),
+    ("padding", PADDING),
+    ("inset", INSET),
+    ("border-width", BORDER_WIDTH),
+    ("border-style", BORDER_STYLE),
+    ("border-color", BORDER_COLOR),
+];
+
+const GRID_LINES_SHORTHANDS: [(&str, [LonghandId; 2]); 2] = [
+    ("grid-row", [GridRowStart, GridRowEnd]),
+    ("grid-column", [GridColumnStart, GridColumnEnd]),
+];
+
+const PLACE_SHORTHANDS: [(&str, [LonghandId; 2]); 3] = [
+    ("place-content", [AlignContent, JustifyContent]),
+    ("place-items", [AlignItems, JustifyItems]),
+    ("place-self", [AlignSelf, JustifySelf]),
+];
+
 impl Shorthand {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        if let Some((_, ids)) = PAIRS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            return Some(Self::Pair(*ids));
+        if let Some((i, _)) = PAIRS
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n.eq_ignore_ascii_case(name))
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "PAIRS has 12 entries, which always fits in u8"
+            )]
+            return Some(Self::Pair(i as u8));
         }
         Some(match_ignore_ascii_case! { name,
-            "margin" => Self::Sides(MARGIN),
-            "padding" => Self::Sides(PADDING),
-            "inset" => Self::Sides(INSET),
-            "border-width" => Self::Sides(BORDER_WIDTH),
-            "border-style" => Self::Sides(BORDER_STYLE),
-            "border-color" => Self::Sides(BORDER_COLOR),
+            "margin" => Self::Sides(0),
+            "padding" => Self::Sides(1),
+            "inset" => Self::Sides(2),
+            "border-width" => Self::Sides(3),
+            "border-style" => Self::Sides(4),
+            "border-color" => Self::Sides(5),
             "border-top" => Self::BorderSide(0),
             "border-right" => Self::BorderSide(1),
             "border-bottom" => Self::BorderSide(2),
@@ -3382,13 +3420,13 @@ impl Shorthand {
             "flex-flow" => Self::FlexFlow,
             "list-style" => Self::ListStyle,
             "gap" | "grid-gap" => Self::Gap,
-            "grid-row" => Self::GridLines([GridRowStart, GridRowEnd]),
-            "grid-column" => Self::GridLines([GridColumnStart, GridColumnEnd]),
+            "grid-row" => Self::GridLines(0),
+            "grid-column" => Self::GridLines(1),
             "grid-area" => Self::GridArea,
             "grid-template" => Self::GridTemplate,
-            "place-content" => Self::Place([AlignContent, JustifyContent]),
-            "place-items" => Self::Place([AlignItems, JustifyItems]),
-            "place-self" => Self::Place([AlignSelf, JustifySelf]),
+            "place-content" => Self::Place(0),
+            "place-items" => Self::Place(1),
+            "place-self" => Self::Place(2),
             "border-block-start" => Self::FlowBorderSide(0),
             "border-block-end" => Self::FlowBorderSide(1),
             "border-inline-start" => Self::FlowBorderSide(2),
@@ -3405,15 +3443,9 @@ impl Shorthand {
     /// The shorthand's name (for an alias, the standard one).
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Sides(MARGIN) => "margin",
-            Self::Sides(PADDING) => "padding",
-            Self::Sides(BORDER_WIDTH) => "border-width",
-            Self::Sides(BORDER_STYLE) => "border-style",
-            Self::Sides(BORDER_COLOR) => "border-color",
-            Self::Sides(INSET) => "inset",
-            Self::Sides(_) => unreachable!("not a shorthand"),
+            Self::Sides(i) => SIDES_SHORTHANDS[usize::from(i)].0,
             Self::BorderSide(i) => {
-                ["border-top", "border-right", "border-bottom", "border-left"][i]
+                ["border-top", "border-right", "border-bottom", "border-left"][usize::from(i)]
             }
             Self::Border => "border",
             Self::BorderRadius => "border-radius",
@@ -3433,27 +3465,18 @@ impl Shorthand {
             Self::FlexFlow => "flex-flow",
             Self::ListStyle => "list-style",
             Self::Gap => "gap",
-            Self::GridLines([GridRowStart, _]) => "grid-row",
-            Self::GridLines(_) => "grid-column",
+            Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].0,
             Self::GridArea => "grid-area",
             Self::GridTemplate => "grid-template",
-            Self::Place([AlignContent, _]) => "place-content",
-            Self::Place([AlignItems, _]) => "place-items",
-            Self::Place(_) => "place-self",
-            Self::Pair(ids) => {
-                PAIRS
-                    .iter()
-                    .find(|(_, pair)| *pair == ids)
-                    .expect("a shorthand")
-                    .0
-            }
+            Self::Place(i) => PLACE_SHORTHANDS[usize::from(i)].0,
+            Self::Pair(i) => PAIRS[usize::from(i)].0,
             Self::FlowBorderSide(i) => [
                 "border-block-start",
                 "border-block-end",
                 "border-inline-start",
                 "border-inline-end",
-            ][i],
-            Self::BorderAxis(axis) => ["border-block", "border-inline"][axis],
+            ][usize::from(i)],
+            Self::BorderAxis(axis) => ["border-block", "border-inline"][usize::from(axis)],
             Self::Transition => "transition",
             Self::Animation => "animation",
             Self::AnimationRange => "animation-range",
@@ -3462,12 +3485,12 @@ impl Shorthand {
 
     /// Every shorthand, each once.
     pub(crate) const ALL: [Self; 56] = [
-        Self::Sides(MARGIN),
-        Self::Sides(PADDING),
-        Self::Sides(INSET),
-        Self::Sides(BORDER_WIDTH),
-        Self::Sides(BORDER_STYLE),
-        Self::Sides(BORDER_COLOR),
+        Self::Sides(0),
+        Self::Sides(1),
+        Self::Sides(2),
+        Self::Sides(3),
+        Self::Sides(4),
+        Self::Sides(5),
         Self::BorderSide(0),
         Self::BorderSide(1),
         Self::BorderSide(2),
@@ -3490,25 +3513,25 @@ impl Shorthand {
         Self::FlexFlow,
         Self::ListStyle,
         Self::Gap,
-        Self::GridLines([GridRowStart, GridRowEnd]),
-        Self::GridLines([GridColumnStart, GridColumnEnd]),
+        Self::GridLines(0),
+        Self::GridLines(1),
         Self::GridArea,
         Self::GridTemplate,
-        Self::Place([AlignContent, JustifyContent]),
-        Self::Place([AlignItems, JustifyItems]),
-        Self::Place([AlignSelf, JustifySelf]),
-        Self::Pair(MARGIN_BLOCK),
-        Self::Pair(MARGIN_INLINE),
-        Self::Pair(PADDING_BLOCK),
-        Self::Pair(PADDING_INLINE),
-        Self::Pair(INSET_BLOCK),
-        Self::Pair(INSET_INLINE),
-        Self::Pair(BORDER_BLOCK_WIDTH),
-        Self::Pair(BORDER_BLOCK_STYLE),
-        Self::Pair(BORDER_BLOCK_COLOR),
-        Self::Pair(BORDER_INLINE_WIDTH),
-        Self::Pair(BORDER_INLINE_STYLE),
-        Self::Pair(BORDER_INLINE_COLOR),
+        Self::Place(0),
+        Self::Place(1),
+        Self::Place(2),
+        Self::Pair(0),
+        Self::Pair(1),
+        Self::Pair(2),
+        Self::Pair(3),
+        Self::Pair(4),
+        Self::Pair(5),
+        Self::Pair(6),
+        Self::Pair(7),
+        Self::Pair(8),
+        Self::Pair(9),
+        Self::Pair(10),
+        Self::Pair(11),
         Self::FlowBorderSide(0),
         Self::FlowBorderSide(1),
         Self::FlowBorderSide(2),
@@ -3530,8 +3553,11 @@ impl Shorthand {
 
     pub(crate) fn longhands(self) -> Vec<LonghandId> {
         match self {
-            Self::Sides(sides) => sides.to_vec(),
-            Self::BorderSide(i) => vec![BORDER_WIDTH[i], BORDER_STYLE[i], BORDER_COLOR[i]],
+            Self::Sides(i) => SIDES_SHORTHANDS[usize::from(i)].1.to_vec(),
+            Self::BorderSide(i) => {
+                let i = usize::from(i);
+                vec![BORDER_WIDTH[i], BORDER_STYLE[i], BORDER_COLOR[i]]
+            }
             // It resets `border-image` too (css-backgrounds 3).
             Self::Border => [
                 &BORDER_WIDTH[..],
@@ -3569,8 +3595,11 @@ impl Shorthand {
             Self::FlexFlow => vec![FlexDirection, FlexWrap],
             Self::ListStyle => vec![ListStylePosition, ListStyleImage, ListStyleType],
             Self::Gap => vec![RowGap, ColumnGap],
-            Self::GridLines(ids) | Self::Place(ids) | Self::Pair(ids) => ids.to_vec(),
+            Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].1.to_vec(),
+            Self::Place(i) => PLACE_SHORTHANDS[usize::from(i)].1.to_vec(),
+            Self::Pair(i) => PAIRS[usize::from(i)].1.to_vec(),
             Self::FlowBorderSide(i) => {
+                let i = usize::from(i);
                 vec![
                     FLOW_BORDER_WIDTH[i],
                     FLOW_BORDER_STYLE[i],
@@ -3579,6 +3608,7 @@ impl Shorthand {
             }
             // As `border`'s: the widths, then the styles, then the colors.
             Self::BorderAxis(axis) => {
+                let axis = usize::from(axis);
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "an axis is 0 or 1: its sides are 0 and 1, or 2 and 3"
@@ -3614,6 +3644,7 @@ impl Shorthand {
                 .chain(BORDER_IMAGE)
                 .collect(),
             Self::BorderAxis(axis) => {
+                let axis = usize::from(axis);
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "an axis is 0 or 1: its sides are 0 and 1, or 2 and 3"
@@ -3699,7 +3730,7 @@ impl Shorthand {
             | Self::BackgroundPosition => {
                 unreachable!("parsed by Shorthand::parse")
             }
-            Self::Sides(sides) => parse_sides(input, sides[0]),
+            Self::Sides(i) => parse_sides(input, SIDES_SHORTHANDS[usize::from(i)].1[0]),
             Self::Font => parse_font(input),
             Self::FontVariant => crate::font_features::parse_font_variant(input),
             Self::FontSynthesis => Ok(crate::font_features::parse_synthesis(input)?
@@ -3770,7 +3801,7 @@ impl Shorthand {
                 }
                 // Each `none` is the image's or the type's, whichever
                 // nothing else gave.
-                let none_type = Value::ListStyleType(computed_style::ListStyleType::None);
+                let none_type = Value::ListStyleType(Box::new(computed_style::ListStyleType::None));
                 match (nones, kind.is_some()) {
                     (0, _) => {}
                     (1, false) => kind = Some(none_type),
@@ -3788,7 +3819,9 @@ impl Shorthand {
                         computed_style::ListStylePosition::Outside,
                     )),
                     image.unwrap_or(Value::ListStyleImage),
-                    kind.unwrap_or(Value::ListStyleType(computed_style::ListStyleType::Disc)),
+                    kind.unwrap_or_else(|| {
+                        Value::ListStyleType(Box::new(computed_style::ListStyleType::Disc))
+                    }),
                 ])
             }
             Self::Gap => {
@@ -3823,13 +3856,22 @@ impl Shorthand {
                 }
                 Ok(lines
                     .into_iter()
-                    .map(|(line, _)| Value::GridLine(line))
+                    .map(|(line, _)| Value::GridLine(Box::new(line)))
                     .collect())
             }
             Self::GridTemplate => parse_grid_template(input),
             Self::Transition => parse_transition(input),
             Self::AnimationRange => parse_animation_range(input),
-            Self::Place([align, justify]) | Self::Pair([align, justify]) => {
+            Self::Place(i) => {
+                let [align, justify] = PLACE_SHORTHANDS[usize::from(i)].1;
+                let first = align.parse_value(input)?;
+                let second = input
+                    .try_parse(|i| justify.parse_value(i))
+                    .unwrap_or_else(|_| first.clone());
+                Ok(vec![first, second])
+            }
+            Self::Pair(i) => {
+                let [align, justify] = PAIRS[usize::from(i)].1;
                 let first = align.parse_value(input)?;
                 let second = input
                     .try_parse(|i| justify.parse_value(i))
@@ -4201,8 +4243,8 @@ fn parse_grid_template<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Va
         .is_ok()
     {
         return Ok(vec![
-            Value::TrackList(TrackList::none()),
-            Value::TrackList(TrackList::none()),
+            Value::TrackList(Box::new(TrackList::none())),
+            Value::TrackList(Box::new(TrackList::none())),
             Value::Areas(None),
         ]);
     }
@@ -4211,8 +4253,8 @@ fn parse_grid_template<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Va
         i.expect_delim('/')?;
         let columns = parse_track_list(i)?;
         Ok::<_, cssparser::ParseError<'i, ()>>(vec![
-            Value::TrackList(rows),
-            Value::TrackList(columns),
+            Value::TrackList(Box::new(rows)),
+            Value::TrackList(Box::new(columns)),
             Value::Areas(None),
         ])
     }) {
@@ -4257,8 +4299,8 @@ fn parse_grid_template<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Va
         },
     };
     Ok(vec![
-        Value::TrackList(rows),
-        Value::TrackList(columns),
+        Value::TrackList(Box::new(rows)),
+        Value::TrackList(Box::new(columns)),
         Value::Areas(Some(areas)),
     ])
 }
@@ -4290,7 +4332,12 @@ fn parse_border_radius<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(V
         x.clone()
     };
     Ok((0..4)
-        .map(|i| (Value::CornerRadius(x[i].clone(), Some(y[i].clone())), false))
+        .map(|i| {
+            (
+                Value::CornerRadius(Box::new((x[i].clone(), Some(y[i].clone())))),
+                false,
+            )
+        })
         .collect())
 }
 
@@ -4397,7 +4444,7 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
     let (attachments, attachments_implicit) = list(&layers, |l| l.attachment, Attachment::Scroll);
     let (origins, origins_implicit) = list(&layers, |l| l.boxes.first().copied(), Box::PaddingBox);
     let (clips, clips_implicit) = list(&layers, |l| l.boxes.last().copied(), Box::BorderBox);
-    let color = layers.last().and_then(|layer| layer.color.clone());
+    let color = layers.last().and_then(|layer| layer.color);
     let color_implicit = color.is_none();
     Ok(vec![
         (Value::BackgroundImages(images), images_implicit),
@@ -4551,11 +4598,11 @@ pub fn apply(
         (Position, Value::Position(v)) => style.position = v,
         (Float, Value::Float(v)) => style.float = v,
         (Clear, Value::Clear(v)) => style.clear = v,
-        (Content, Value::Content(v)) => style.rare_mut().content = v,
+        (Content, Value::Content(v)) => style.rare_mut().content = *v,
         (CounterReset, Value::CounterReset(v)) => style.rare_mut().counter_reset = v,
         (CounterIncrement, Value::CounterChanges(v)) => style.rare_mut().counter_increment = v,
         (CounterSet, Value::CounterChanges(v)) => style.rare_mut().counter_set = v,
-        (ListStyleType, Value::ListStyleType(v)) => style.rare_inherited_mut().list_style_type = v,
+        (ListStyleType, Value::ListStyleType(v)) => style.rare_inherited_mut().list_style_type = *v,
         (ListStylePosition, Value::ListStylePosition(v)) => {
             set_rare_inherited!(style, list_style_position, v)
         }
@@ -4631,8 +4678,9 @@ pub fn apply(
             | BorderTopRightRadius
             | BorderBottomRightRadius
             | BorderBottomLeftRadius,
-            Value::CornerRadius(x, y),
+            Value::CornerRadius(radii),
         ) => {
+            let (x, y) = *radii;
             let x = x.compute(cx);
             let radius = computed_style::CornerRadius {
                 x,
@@ -4771,10 +4819,10 @@ pub fn apply(
             style.rare_mut().grid_auto_rows = compute_track_sizes(&v, cx)
         }
         (GridAutoFlow, Value::GridAutoFlow(v)) => style.rare_mut().grid_auto_flow = v,
-        (GridRowStart, Value::GridLine(v)) => style.rare_mut().grid_row_start = v,
-        (GridRowEnd, Value::GridLine(v)) => style.rare_mut().grid_row_end = v,
-        (GridColumnStart, Value::GridLine(v)) => style.rare_mut().grid_column_start = v,
-        (GridColumnEnd, Value::GridLine(v)) => style.rare_mut().grid_column_end = v,
+        (GridRowStart, Value::GridLine(v)) => style.rare_mut().grid_row_start = *v,
+        (GridRowEnd, Value::GridLine(v)) => style.rare_mut().grid_row_end = *v,
+        (GridColumnStart, Value::GridLine(v)) => style.rare_mut().grid_column_start = *v,
+        (GridColumnEnd, Value::GridLine(v)) => style.rare_mut().grid_column_end = *v,
         (JustifyItems, Value::ItemAlignment(v)) => set_flex!(style, justify_items, v),
         (JustifySelf, Value::AlignSelf(v)) => set_flex!(style, justify_self, v),
         (FontFamily, Value::FontFamily(v)) => set_font!(style, family, v),
@@ -4922,7 +4970,19 @@ pub fn apply(
         (X, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().x = v.compute(cx),
         (Y, Value::LengthPercentage(v)) => style.svg_non_inherited_mut().y = v.compute(cx),
         (D, Value::Path(v)) => {
-            style.svg_non_inherited_mut().d = v.map(|segments| absolute_path(&segments))
+            style.svg_non_inherited_mut().d = v.map(|segments| {
+                if segments
+                    .iter()
+                    .all(|&segment| computed_style::segment_is_abs(segment))
+                {
+                    segments
+                } else {
+                    absolute_path(&segments)
+                }
+            })
+        }
+        (D, Value::AbsolutePath(segments)) => {
+            style.svg_non_inherited_mut().d = Some(segments);
         }
         (Visibility, Value::Visibility(v)) => style.visibility = v,
         (WebkitTextSecurity, Value::TextSecurity(v)) => {
@@ -4983,7 +5043,7 @@ pub fn apply(
             set_rare!(style, border_image.source, v.compute(cx))
         }
         (BorderImageSlice, Value::BorderImageSlice(v)) => {
-            set_rare!(style, border_image.slice, v)
+            set_rare!(style, border_image.slice, *v)
         }
         (BorderImageWidth, Value::BorderImageWidth(v)) => set_rare!(
             style,

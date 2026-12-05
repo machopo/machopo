@@ -45,7 +45,7 @@ mod theme;
 pub use crate::cascade::pseudo_style_without_rules;
 pub use crate::hints::{
     HintAttribute, HintElement, HintSource, PresentationAttributeCache, SvgHint, html_hints,
-    svg_hint, svg_hint_attribute_names, svg_hint_declarations,
+    svg_hint, svg_hint_attribute_names, svg_hint_declarations, try_fast_svg_property,
 };
 pub use crate::intersection_observer::{parse_intersection_margin, serialize_intersection_margin};
 // A form control's native look, of an element the style engine names.

@@ -10,8 +10,8 @@ use gfx::Color;
 
 use crate::font::{FontShorthand, canvas_font_family_to_css, parse_font_shorthand};
 use crate::values::{
-    ComputeContext, Length, LengthUnit, SimpleColor, SpecifiedColor, parse_simple_color,
-    parse_style_color, write_number,
+    ComputeContext, Length, LengthUnit, SpecifiedColor, parse_simple_color, parse_style_color,
+    write_number,
 };
 
 /// A canvas color as it is set: a color, or `currentcolor`, which the
@@ -26,14 +26,12 @@ pub enum CanvasColor {
 /// allowed, a system color the platform's in `system_colors`; `None` if it
 /// is anything else (the context keeps the color it has).
 pub fn parse_canvas_color(text: &str, system_colors: &gfx::SystemColors) -> Option<CanvasColor> {
-    if let Some(simple) = parse_simple_color(text) {
-        let fast = match simple {
-            SimpleColor::CurrentColor => CanvasColor::CurrentColor,
-            SimpleColor::Transparent => CanvasColor::Color(Color::TRANSPARENT),
-            SimpleColor::Rgba(color) | SimpleColor::Named { color, .. } => {
-                CanvasColor::Color(color)
-            }
-            SimpleColor::System(system) => CanvasColor::Color(system.color(system_colors)),
+    if let Some(color) = parse_simple_color(text) {
+        let fast = match color {
+            SpecifiedColor::CurrentColor => CanvasColor::CurrentColor,
+            SpecifiedColor::Named(named) => CanvasColor::Color(named.color()),
+            SpecifiedColor::Rgba(color) => CanvasColor::Color(color),
+            SpecifiedColor::System(system) => CanvasColor::Color(system.color(system_colors)),
         };
         #[cfg(debug_assertions)]
         assert_eq!(
@@ -53,7 +51,8 @@ fn parse_canvas_color_slow(text: &str, system_colors: &gfx::SystemColors) -> Opt
     parser.expect_exhausted().ok()?;
     Some(match color {
         SpecifiedColor::CurrentColor => CanvasColor::CurrentColor,
-        SpecifiedColor::Named(_, color) | SpecifiedColor::Rgba(color) => CanvasColor::Color(color),
+        SpecifiedColor::Named(named) => CanvasColor::Color(named.color()),
+        SpecifiedColor::Rgba(color) => CanvasColor::Color(color),
         SpecifiedColor::System(system) => CanvasColor::Color(system.color(system_colors)),
     })
 }

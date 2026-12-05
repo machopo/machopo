@@ -97,6 +97,12 @@
 7. **`<path d>` 雙重配置與浪費雜湊**：`parse_d_attribute` 建完第一個 `Arc<[PathSegment]>` 後，`properties::apply` 又無條件呼叫 `absolute_path` 建第二份 `Arc`；且 `svg_declarations` 對長達數 KB 的 `d` 全文跑 `FxHasher` 算無意義 `digest`。
 8. **`Walk::cascade` 無謂排序**：凡 `presentation.is_some()` 必複製 `matched[0]` 再 `sort_by_key`，明明 hints 優先級固定位於 UA normal 與 Author normal 之間。
 
+#### 第 4 段完成後 CSS 宣告型別實測大小（64-bit `repr(Rust)`）
+
+- **`LengthUnit`**：24 B → **1 B**（16 種 viewport 單位由 `&'static str` 改為 `ViewportUnit` 1-byte enum）；**`Length`**／**`LengthPercentage`**：32–40 B → **16 B**
+- **`CssUrlData`**：48 B → **8 B**（`Arc<CssUrlDataInner>`）；**`SpecifiedColor`**：24 B → **5 B**（`NamedColor` 1-byte `Copy`，全 150 個具名色零 heap 配置）；**`SpecifiedPaint`**：64 B → **16 B**；**`Shorthand`**：16 B → **2 B**
+- **`Value`**：~136 B → **24 B**（−82.4%）；**`Declaration`**：~144 B → **32 B**（−77.8%）；**`PropertyValue`**：~152 B → **40 B**（−73.7%）
+
 ## 高頻小 `UpdateStyle` 觸發與走樹成本分析
 
 對照 RFC 0154 實測（NewsSite-Next 624 次含 471 noop、小呼叫 6.72 ms vs Chrome 2.11 ms；NewsSite-Nuxt 635 次含 481 noop、小呼叫 6.67 ms vs Chrome 2.81 ms；Perf-Dashboard 2,942 次含 2,810 noop、小呼叫 3.75 ms vs Chrome 0.84 ms）：

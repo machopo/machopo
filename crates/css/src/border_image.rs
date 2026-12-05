@@ -85,10 +85,10 @@ pub(crate) fn parse_slice<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Val
     if !fill {
         fill = input.try_parse(|i| i.expect_ident_matching("fill")).is_ok();
     }
-    Ok(Value::BorderImageSlice(BorderImageSlice {
+    Ok(Value::BorderImageSlice(Box::new(BorderImageSlice {
         sides: sides(values),
         fill,
-    }))
+    })))
 }
 
 /// `[<length-percentage [0,∞]> | <number [0,∞]> | auto]{1,4}`: a number
@@ -105,7 +105,7 @@ pub(crate) fn parse_width<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Val
             LengthPercentage::parse(input, false)?,
         ))
     })?;
-    Ok(Value::BorderImageWidth(values))
+    Ok(Value::BorderImageWidth(Box::new(values)))
 }
 
 /// `[<length [0,∞]> | <number [0,∞]>]{1,4}`.
@@ -118,7 +118,7 @@ pub(crate) fn parse_outset<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Va
             input, false,
         )?))
     })?;
-    Ok(Value::BorderImageOutset(values))
+    Ok(Value::BorderImageOutset(Box::new(values)))
 }
 
 fn parse_one_repeat<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, BorderImageRepeat> {
@@ -145,13 +145,17 @@ pub(crate) fn parse_repeat<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Va
 /// slice, width, outset, repeat.
 pub(crate) fn initial_values() -> [Value; 5] {
     [
-        Value::BorderImageSource(SpecifiedImage::None),
-        Value::BorderImageSlice(BorderImageSlice {
+        Value::BorderImageSource(Box::new(SpecifiedImage::None)),
+        Value::BorderImageSlice(Box::new(BorderImageSlice {
             sides: Sides::all(NumberOrPercentage::Percent(100.0)),
             fill: false,
-        }),
-        Value::BorderImageWidth([const { SpecifiedBorderImageWidth::Number(1.0) }; 4]),
-        Value::BorderImageOutset([const { SpecifiedBorderImageOutset::Number(0.0) }; 4]),
+        })),
+        Value::BorderImageWidth(Box::new(
+            [const { SpecifiedBorderImageWidth::Number(1.0) }; 4],
+        )),
+        Value::BorderImageOutset(Box::new(
+            [const { SpecifiedBorderImageOutset::Number(0.0) }; 4],
+        )),
         Value::BorderImageRepeat(BorderImageRepeat::Stretch, BorderImageRepeat::Stretch),
     ]
 }
@@ -168,7 +172,7 @@ pub(crate) fn parse_border_image<'i>(
         if values[0].is_none()
             && let Ok(image) = input.try_parse(parse_image)
         {
-            values[0] = Some(Value::BorderImageSource(image));
+            values[0] = Some(Value::BorderImageSource(Box::new(image)));
             continue;
         }
         if values[1].is_none()

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use base::numerics::f32_from_f64;
+use computed_style::{PathAbsoluter, segment_is_abs};
 use computed_style::{PathSegment, SvgPaint, SvgPaintFallback};
-use computed_style::{absolute_path, segment_is_abs};
 use cssparser::{Parser, Token};
 use gfx::Path;
 
@@ -163,10 +163,19 @@ pub(crate) fn parse_d<'i>(
 }
 
 /// The `d` attribute: path data as far as it is valid (SVG 2's "error
-/// handling in path data": everything up to the first error is drawn);
-/// `None` where nothing is.
+/// handling in path data": everything up to the first error is drawn),
+/// converted to absolute coordinates in a single pass so cascade and
+/// `Path2D` reuse the `Arc` without allocating a second copy; `None` where
+/// nothing is.
 pub fn parse_d_attribute(data: &str) -> Option<Arc<[PathSegment]>> {
-    let segments = path_data(data, false)?;
+    let mut segments = Vec::new();
+    let mut absoluter = PathAbsoluter::default();
+    for segment in svgtypes::PathParser::from(data) {
+        match segment {
+            Ok(segment) => segments.push(absoluter.push(path_segment(segment))),
+            Err(_) => break,
+        }
+    }
     (!segments.is_empty()).then(|| segments.into())
 }
 
@@ -383,7 +392,7 @@ pub fn parse_transform_attribute(text: &str) -> Option<Arc<[TransformFunction]>>
 pub fn path_from_string(data: &str) -> Path {
     let mut path = Path::new();
     if let Some(segments) = parse_d_attribute(data) {
-        computed_style::append_path_data(&mut path, &absolute_path(&segments));
+        computed_style::append_path_data(&mut path, &segments);
     }
     path
 }

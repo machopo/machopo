@@ -780,7 +780,7 @@ fn parse_color_stop_list<'i>(
         let second = first
             .as_ref()
             .and_then(|_| input.try_parse(|i| LengthPercentage::parse(i, true)).ok());
-        items.push(SpecifiedGradientItem::Stop(color.clone(), first));
+        items.push(SpecifiedGradientItem::Stop(color, first));
         if let Some(second) = second {
             items.push(SpecifiedGradientItem::Stop(color, Some(second)));
         }

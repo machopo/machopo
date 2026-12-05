@@ -184,26 +184,30 @@ fn svg_arc(
     }
 }
 
-/// Every command made absolute, as Blink computes `d`: a relative one's
-/// points offset from the current point, which a close puts back at the
-/// subpath's start.
-pub fn absolute_path(segments: &[PathSegment]) -> Arc<[PathSegment]> {
-    let (mut cx, mut cy) = (0.0, 0.0);
-    let (mut sx, mut sy) = (0.0, 0.0);
-    let mut out = Vec::with_capacity(segments.len());
-    for &segment in segments {
+/// Streaming converter that turns relative SVG path commands into absolute
+/// ones in a single pass (Blink computes `d` to absolute coordinates).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PathAbsoluter {
+    cx: f32,
+    cy: f32,
+    sx: f32,
+    sy: f32,
+}
+
+impl PathAbsoluter {
+    pub fn push(&mut self, segment: PathSegment) -> PathSegment {
         let (dx, dy) = if segment_is_abs(segment) {
             (0.0, 0.0)
         } else {
-            (cx, cy)
+            (self.cx, self.cy)
         };
         let absolute = match segment {
             PathSegment::MoveTo { x, y, .. } => {
-                (sx, sy) = (x + dx, y + dy);
+                (self.sx, self.sy) = (x + dx, y + dy);
                 PathSegment::MoveTo {
                     abs: true,
-                    x: sx,
-                    y: sy,
+                    x: self.sx,
+                    y: self.sy,
                 }
             }
             PathSegment::LineTo { x, y, .. } => PathSegment::LineTo {
@@ -276,7 +280,7 @@ pub fn absolute_path(segments: &[PathSegment]) -> Arc<[PathSegment]> {
             },
             PathSegment::ClosePath => PathSegment::ClosePath,
         };
-        (cx, cy) = match absolute {
+        (self.cx, self.cy) = match absolute {
             PathSegment::MoveTo { x, y, .. }
             | PathSegment::LineTo { x, y, .. }
             | PathSegment::CurveTo { x, y, .. }
@@ -284,11 +288,22 @@ pub fn absolute_path(segments: &[PathSegment]) -> Arc<[PathSegment]> {
             | PathSegment::Quadratic { x, y, .. }
             | PathSegment::SmoothQuadratic { x, y, .. }
             | PathSegment::EllipticalArc { x, y, .. } => (x, y),
-            PathSegment::HorizontalLineTo { x, .. } => (x, cy),
-            PathSegment::VerticalLineTo { y, .. } => (cx, y),
-            PathSegment::ClosePath => (sx, sy),
+            PathSegment::HorizontalLineTo { x, .. } => (x, self.cy),
+            PathSegment::VerticalLineTo { y, .. } => (self.cx, y),
+            PathSegment::ClosePath => (self.sx, self.sy),
         };
-        out.push(absolute);
+        absolute
+    }
+}
+
+/// Every command made absolute, as Blink computes `d`: a relative one's
+/// points offset from the current point, which a close puts back at the
+/// subpath's start.
+pub fn absolute_path(segments: &[PathSegment]) -> Arc<[PathSegment]> {
+    let mut absoluter = PathAbsoluter::default();
+    let mut out = Vec::with_capacity(segments.len());
+    for &segment in segments {
+        out.push(absoluter.push(segment));
     }
     out.into()
 }

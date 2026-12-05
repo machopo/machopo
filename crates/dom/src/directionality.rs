@@ -197,6 +197,9 @@ impl<'gc> Cx<'_, 'gc> {
             if new == old {
                 continue;
             }
+            if (old ^ new) & RTL != 0 {
+                new &= !crate::style::PRESENTATION_VALID;
+            }
             element.more.set(new);
             if restyle && (old ^ new) & RTL != 0 {
                 self.state_changed(element, crate::AttributeChanges::DIRECTIONALITY);

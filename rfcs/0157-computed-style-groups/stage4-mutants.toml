@@ -1,0 +1,382 @@
+# RFC 0157 Stage 4 mutation test spec (4A-a).
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::"]
+timeout = 180
+
+# --- computed_style/path_data: PathAbsoluter ---
+
+[[mutant]]
+name = "computed_style/path_data: PathAbsoluter drops relative offset"
+file = "crates/computed_style/src/path_data.rs"
+from = '''        let (dx, dy) = if segment_is_abs(segment) {
+            (0.0, 0.0)
+        } else {
+            (self.cx, self.cy)
+        };'''
+to = '''        let (dx, dy) = if segment_is_abs(segment) {
+            (0.0, 0.0)
+        } else {
+            (0.0, 0.0)
+        };'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::path_data_is_computed_absolute"]
+
+[[mutant]]
+name = "computed_style/path_data: PathAbsoluter forgets ClosePath reset to subpath start"
+file = "crates/computed_style/src/path_data.rs"
+from = '''            PathSegment::ClosePath => (self.sx, self.sy),'''
+to = '''            PathSegment::ClosePath => (self.cx, self.cy),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::path_data_is_computed_absolute"]
+
+# --- css: ViewportUnit, NamedColor, CssUrlData, Value::AbsolutePath ---
+
+[[mutant]]
+name = "css/values: ViewportUnit::axis maps Vh to Width"
+file = "crates/css/src/values.rs"
+from = '''            Self::Vh | Self::Svh | Self::Lvh | Self::Dvh => Height,'''
+to = '''            Self::Vh | Self::Svh | Self::Lvh | Self::Dvh => Width,'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::tests::lengths"]
+
+[[mutant]]
+name = "css/values: ViewportUnit::name breaks Dvh serialization"
+file = "crates/css/src/values.rs"
+from = '''            Self::Dvh => "dvh",'''
+to = '''            Self::Dvh => "vw",'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::tests::lengths"]
+
+[[mutant]]
+name = "css/values: parse_simple_color skips NamedColor lookup"
+file = "crates/css/src/values.rs"
+from = '''        if let Some(named) = NamedColor::from_css_named(lower) {
+            return Some(SpecifiedColor::Named(named));
+        }'''
+to = '''        if let Some(_named) = NamedColor::from_css_named(lower) {
+            return None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "values::tests::parse_simple_color"]
+
+[[mutant]]
+name = "css/css_url_data: resolve skips Arc::make_mut write"
+file = "crates/css/src/css_url_data.rs"
+from = '''        if self.inner.absolute.is_none() {
+            let inner = Arc::make_mut(&mut self.inner);'''
+to = '''        if false {
+            let inner = Arc::make_mut(&mut self.inner);'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "cascade::a_border_images_url_resolves_against_the_base_url"]
+
+[[mutant]]
+name = "css/properties: apply drops Value::AbsolutePath"
+file = "crates/css/src/properties.rs"
+from = '''        (D, Value::AbsolutePath(segments)) => {
+            style.svg_non_inherited_mut().d = Some(segments);
+        }'''
+to = '''        (D, Value::AbsolutePath(_segments)) => {
+            style.svg_non_inherited_mut().d = None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::the_d_attribute_is_drawn_up_to_its_first_error"]
+
+[[mutant]]
+name = "css/properties: apply skips absolute_path on relative Value::Path"
+file = "crates/css/src/properties.rs"
+from = '''                if segments
+                    .iter()
+                    .all(|&segment| computed_style::segment_is_abs(segment))
+                {
+                    segments
+                } else {
+                    absolute_path(&segments)
+                }'''
+to = '''                segments'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::path_data_is_computed_absolute"]
+
+# --- style_resolver/hints: PresentationAttributeCache 2-way LRU & fast ASCII SVG parser ---
+
+[[mutant]]
+name = "style_resolver/hints: PresentationAttributeCache omits way-1 LRU swap"
+file = "crates/style_resolver/src/hints.rs"
+from = '''                out.extend_from_slice(&entry.declarations);
+                bucket.swap(0, 1);
+                return;'''
+to = '''                out.extend_from_slice(&entry.declarations);
+                return;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "presentation_attribute_cache_two_way_lru"]
+
+[[mutant]]
+name = "style_resolver/hints: PresentationAttributeCache omits value check on way 0"
+file = "crates/style_resolver/src/hints.rs"
+from = '''            if let Some(entry) = &bucket[0]
+                && entry.hash == hash
+                && entry.name == *name
+                && &*entry.value == value'''
+to = '''            if let Some(entry) = &bucket[0]
+                && entry.name == *name'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "presentation_attribute_cache_two_way_lru"]
+
+[[mutant]]
+name = "style_resolver/hints: PresentationAttributeCache increments len even on eviction"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        if evicted.is_none() {
+            self.len = self.len.saturating_add(1);
+        }'''
+to = '''        let _ = evicted;
+        self.len = self.len.saturating_add(1);'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "presentation_attribute_cache_two_way_lru"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_css_number accepts trailing dot"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        // CSS rejects a trailing dot with no fractional digits (`1.`).
+        if !has_frac {
+            return None;
+        }'''
+to = '''        let _ = has_frac;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_font_size drops negative check on rem"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    if bytes.len() >= 3 && bytes[bytes.len().saturating_sub(3)..].eq_ignore_ascii_case(b"rem") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(3)])?;
+        if value < 0.0 {
+            return None;
+        }'''
+to = '''    if bytes.len() >= 3 && bytes[bytes.len().saturating_sub(3)..].eq_ignore_ascii_case(b"rem") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(3)])?;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_css_number omits is_finite check"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    base::numerics::f32_from_f64(value)
+        .is_finite()
+        .then_some(value)'''
+to = '''    Some(value)'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_svg_length_percentage drops negative check on plain number"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    let value = parse_ascii_css_number(bytes)?;
+    if !negative && value < 0.0 {
+        return None;
+    }
+    let unit = if plain_as_px {'''
+to = '''    let value = parse_ascii_css_number(bytes)?;
+    let _ = negative;
+    let unit = if plain_as_px {'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_svg_length_percentage flips plain_as_px unit"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    let unit = if plain_as_px {
+        LengthUnit::Px
+    } else {
+        LengthUnit::Number
+    };'''
+to = '''    let unit = if !plain_as_px {
+        LengthUnit::Px
+    } else {
+        LengthUnit::Number
+    };'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_font_size drops negative check on em"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    if bytes.len() >= 2 && bytes[bytes.len().saturating_sub(2)..].eq_ignore_ascii_case(b"em") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(2)])?;
+        if value < 0.0 {
+            return None;
+        }'''
+to = '''    if bytes.len() >= 2 && bytes[bytes.len().saturating_sub(2)..].eq_ignore_ascii_case(b"em") {
+        let value = parse_ascii_css_number(&bytes[..bytes.len().saturating_sub(2)])?;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: parse_ascii_alpha forgets dividing percentage by 100"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        // Match `cssparser`'s `Token::Percentage::unit_value` (`(value / 100.0) as f32`).
+        return Some(base::numerics::f32_from_f64(percent / 100.0));'''
+to = '''        return Some(base::numerics::f32_from_f64(percent));'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+[[mutant]]
+name = "style_resolver/hints: try_fast_svg_property drops negative check on stroke-miterlimit"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        "stroke-miterlimit" => {
+            let v = parse_ascii_css_number(bytes)?;
+            if v < 0.0 {
+                return None;
+            }'''
+to = '''        "stroke-miterlimit" => {
+            let v = parse_ascii_css_number(bytes)?;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "fast_svg_property_matches_cssparser"]
+
+# --- dom: PRESENTATION_VALID invalidation ---
+
+[[mutant]]
+name = "dom/style: attribute_changed skips clearing PRESENTATION_VALID"
+file = "crates/dom/src/style.rs"
+from = '''        if element.more.get() & PRESENTATION_VALID != 0
+            && name != CLASS_ATTRIBUTE
+            && name != ID_ATTRIBUTE
+            && name != STYLE_ATTRIBUTE
+        {
+            element.more.set(element.more.get() & !PRESENTATION_VALID);
+        }'''
+to = '''        let _ = PRESENTATION_VALID;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "dom/style: attribute_changed clears PRESENTATION_VALID on class change"
+file = "crates/dom/src/style.rs"
+from = '''        if element.more.get() & PRESENTATION_VALID != 0
+            && name != CLASS_ATTRIBUTE
+            && name != ID_ATTRIBUTE
+            && name != STYLE_ATTRIBUTE'''
+to = '''        if element.more.get() & PRESENTATION_VALID != 0
+            && name != ID_ATTRIBUTE
+            && name != STYLE_ATTRIBUTE'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "dom/directionality: update_directionality skips clearing PRESENTATION_VALID on RTL flip"
+file = "crates/dom/src/directionality.rs"
+from = '''            if (old ^ new) & RTL != 0 {
+                new &= !crate::style::PRESENTATION_VALID;
+            }'''
+to = '''            let _ = crate::style::PRESENTATION_VALID;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_invalidation_and_cascade_ordered_insertion"]
+
+# --- style/hints: WholeElementPresentationCache, SvgHintTable, long d, can_cache_on_element ---
+
+[[mutant]]
+name = "style/hints: can_cache_on_element wrongly caches HTML td/th"
+file = "crates/style/src/hints.rs"
+from = '''    !(name.namespace() == names::HTML_NAMESPACE
+        && matches!(name.local(), names::local::TD | names::local::TH))'''
+to = '''    let _ = name; true'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_invalidation_and_cascade_ordered_insertion"]
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache admits on first sighting"
+file = "crates/style/src/hints.rs"
+from = '''        if *slot == digest.get() {
+            true
+        } else {
+            *slot = digest.get();
+            false
+        }'''
+to = '''        *slot = digest.get();
+        true'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::the_presentation_attribute_cache_stays_bounded_and_preserves_hot_entries"]
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache skips way-0 hit"
+file = "crates/style/src/hints.rs"
+from = '''        if let Some(entry) = &bucket[0]
+            && matches(entry)
+        {
+            self.hits = self.hits.wrapping_add(1);
+            return Some(entry.declarations.clone());
+        }'''
+to = '''        let _ = (&bucket[0], &matches);'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::whole_element_presentation_cache_shares_arc_and_ignores_non_hint_attrs"]
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache skips attribute value check"
+file = "crates/style/src/hints.rs"
+from = '''                    .all(|((k1, v1), (k2, _, v2))| k1 == k2 && *v1 == *v2.borrow())'''
+to = '''                    .all(|((k1, _v1), (k2, _, _v2))| k1 == k2)'''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "hints::tests::whole_element_cache"]
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache omits way-1 LRU swap"
+file = "crates/style/src/hints.rs"
+from = '''            let declarations = entry.declarations.clone();
+            bucket.swap(0, 1);
+            return Some(declarations);'''
+to = '''            let declarations = entry.declarations.clone();
+            return Some(declarations);'''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "hints::tests::whole_element_cache"]
+
+[[mutant]]
+name = "style/hints: svg_declarations drops LONG_D_THRESHOLD check"
+file = "crates/style/src/hints.rs"
+from = '''            if spec.hint == SvgHint::D && value.borrow().len() > LONG_D_THRESHOLD {
+                has_long_d = true;
+            }'''
+to = '''            let _ = LONG_D_THRESHOLD;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "style/hints: svg_declarations drops try_fast_svg_property fast path"
+file = "crates/style/src/hints.rs"
+from = '''            SvgHint::Property => {
+                if let Some(declaration) = style_resolver::try_fast_svg_property(spec.name, &text) {
+                    out.push(declaration);
+                } else {'''
+to = '''            SvgHint::Property => {
+                if false {
+                    unreachable!();
+                } else {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "style/hints: svg_declarations drops !had_unresolved_urls guard on whole cache"
+file = "crates/style/src/hints.rs"
+from = '''    if let Some(digest) = hints_digest
+        && !had_unresolved_urls
+        && attrs.len() <= WHOLE_MAX_ATTRS
+        && whole_cache.record_and_should_admit(digest)'''
+to = '''    if let Some(digest) = hints_digest
+        && attrs.len() <= WHOLE_MAX_ATTRS
+        && whole_cache.record_and_should_admit(digest)'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::whole_element_presentation_cache_shares_arc_and_ignores_non_hint_attrs"]
+
+[[mutant]]
+name = "style/hints: svg_declarations drops WHOLE_MAX_ATTRS guard on whole cache"
+file = "crates/style/src/hints.rs"
+from = '''    if let Some(digest) = hints_digest
+        && !had_unresolved_urls
+        && attrs.len() <= WHOLE_MAX_ATTRS
+        && whole_cache.record_and_should_admit(digest)'''
+to = '''    if let Some(digest) = hints_digest
+        && !had_unresolved_urls
+        && whole_cache.record_and_should_admit(digest)'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::whole_element_presentation_cache_shares_arc_and_ignores_non_hint_attrs"]
+
+# --- style/lib: ElementStyle::presentation reuse & Walk::cascade ordered insertion ---
+
+[[mutant]]
+name = "style/lib: restyle skips reusing valid ElementStyle::presentation"
+file = "crates/style/src/lib.rs"
+from = '''        let cached_presentation = (!moved && self.cx.has_valid_presentation(element))
+            .then(|| existing.and_then(|written| written.presentation.clone()));'''
+to = '''        let cached_presentation: Option<Option<(Arc<CssPropertyValueSet>, Option<std::num::NonZeroU64>)>> = None;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "style/lib: restyle omits set_presentation_valid"
+file = "crates/style/src/lib.rs"
+from = '''        if hints::can_cache_on_element(self.cx, element) {
+            self.cx.set_presentation_valid(element);
+        }'''
+to = '''        let _ = hints::can_cache_on_element(self.cx, element);'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_attributes_are_kept_until_they_change"]
+
+[[mutant]]
+name = "style/lib: Walk::cascade ordered insertion puts extra blocks at end instead of partition_point"
+file = "crates/style/src/lib.rs"
+from = '''            for block in extra {
+                let offset = base[cursor..].partition_point(|(priority, ..)| *priority < block.0);
+                let next = cursor.saturating_add(offset);
+                merged_own.extend_from_slice(&base[cursor..next]);
+                merged_own.push(block);
+                cursor = next;
+            }'''
+to = '''            merged_own.extend_from_slice(base);
+            cursor = base.len();
+            for block in extra {
+                merged_own.push(block);
+            }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "svg::presentation_invalidation_and_cascade_ordered_insertion"]
