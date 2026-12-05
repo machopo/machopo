@@ -633,19 +633,58 @@ fn a_column_that_wraps_shrinks_to_fit_its_room() {
 
 /// A row or a grid that shrinks to fit is measured for its width
 /// without its items' lines: each is broken into lines only at the width
-/// it gets, twice (for its height there, and laid out).
+/// it gets, once, for its height there, and laid out with those lines.
+/// Stretched to the row's height since, a row's item is given its width
+/// and asked for no content width; a grid's is asked for one again, its
+/// columns sized once more when its rows are, which is the one it had:
+/// text is as wide in a box of any height. Finding a content width drops
+/// the lines.
 #[test]
 fn what_shrinks_to_fit_breaks_its_lines_at_its_width() {
-    let page = |container: &str| {
+    let page = |container: &str, items: &str| {
         lay_out(&format!(
-            "{AHEM}<div style='width: 100px'><div class=f style='{container}'>\
-             <div>XX XX XX</div><div>XX XX</div></div></div>"
+            "{AHEM}<div style='width: 100px'><div class=f style='{container}'>{items}</div></div>"
         ))
         .layout
-        .lines_broken
     };
-    assert_eq!(page("display: flex"), 4);
-    assert_eq!(page("display: grid; grid-template-columns: 1fr 1fr"), 4);
+    let text = "<div>XX XX XX</div><div>XX XX</div>";
+    let grid = "display: grid; grid-template-columns: 1fr 1fr";
+    assert_eq!(page("display: flex", text).lines_broken, 2);
+    assert_eq!(page(grid, text).lines_broken, 2);
+    // Each item's content widths are found once.
+    assert_eq!(page("display: flex", text).content_widths_measured, 2);
+    assert_eq!(page(grid, text).content_widths_measured, 2);
+}
+
+/// An atomic inline or a float whose height is a percentage is as high
+/// as that of the height its row stretches its block to, which the block
+/// is only given once its lines were broken for the row's height, the
+/// height of the item beside it: they are sized again then.
+#[test]
+fn a_stretched_items_atomic_inlines_are_sized_of_its_height() {
+    let page = |item: &str| {
+        lay_out(&format!(
+            "{AHEM}<div style='display: flex; width: 200px'>{item}\
+             <div style='height: 100px'></div></div>"
+        ))
+    };
+    for child in [
+        "display: inline-block; width: 20px",
+        "float: left; width: 20px",
+    ] {
+        let laid = page(&format!(
+            "<div id=item>XX<span id=child style='{child}; height: 50%'></span></div>"
+        ));
+        assert_eq!(laid.rect("item").size(), SizeF::new(60.0, 100.0), "{child}");
+        assert_eq!(laid.rect("child").height, 50.0, "{child}");
+    }
+    // The lines beside the float are those its height reaches.
+    let laid = page(
+        "<div id=item style='width: 100px'>\
+         <span style='float: left; width: 20px; height: 50%'></span>XX XX XX</div>",
+    );
+    let beside: Vec<f32> = laid.lines("item").iter().map(|line| line.x).collect();
+    assert_eq!(beside, [20.0, 20.0, 20.0]);
 }
 
 /// An editor's page: a row whose item is a column of paragraphs. The row

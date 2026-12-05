@@ -12,7 +12,7 @@
 | 4a. 讀的邊界 | ✅ | 2026-12-05 |
 | 4b. 簡單的行找行尾；內容寬度 | ✅ | 2026-12-06 |
 | 4c. 一行的 run 和 fragment | ✅ | 2026-12-06 |
-| 4d. 真的排版時不必要的內容寬度 | 🚧 | |
+| 4d. 真的排版時不必要的內容寬度 | ✅ | 2026-12-06 |
 | 5. 簡單的文字不建每個字元、每個 cluster 的紀錄 | | |
 
 ## 驗收
@@ -27,6 +27,7 @@
 | 沒有 atomic inline 的內容，兩個內容寬度只走一遍 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths` |
 | 同一個 shaped run、同一個樣式的文字 fragment 共用一份紀錄，重新斷行時不重做；樣式或 shaped text 換了才重做 | `cargo test -p layout text_fragments`（`LayoutUpdate` 的 `text_runs_made`、`space_advances_read`）；debug build 每次取用留著的那一份都重做一份比對 |
 | 一個 run 在它的 text node 裡的頭尾、cluster 的位置，從上一次查到的地方找起，和整張表的二分搜尋相同 | debug build 每次查都比對；`cargo test -p layout a_text_sources_characters_are_looked_for_from_the_last`（每個起點、每個 byte 的結果，和搜尋了多少字元） |
+| taffy 給了寬度的盒子真的排版時不量內容寬度；沒有 atomic inline 和 float 的內容，高度變了不重量、不重斷行；排出來的結果和可捲動溢出範圍不變 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths`、`what_shrinks_to_fit_breaks_its_lines_at_its_width`、`a_stretched_items_atomic_inlines_are_sized_of_its_height`；`css/css-overflow`、`css/css-flexbox`、`css/css-grid`、`css/css-sizing` 的 WPT |
 | 兩個文字 fragment 照值比較 | `cargo test -p layout text_fragments_are_compared_by_value` |
 
 ## 做過的檢查
@@ -300,3 +301,38 @@ TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
 **等價、沒有放進 spec 的**（`docs/test-gaps.md` 的「建文字 fragment 時，run 在 text node 裡的頭尾從上一次查到的地方找起」）：`run_source` 不傳上一次的位置、各個 brush 共用一個、開頭不歸零，結果都相同。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes`（14426 個檢查），都沒有非預期的。
+
+### 第 4 段 4d：真的排版時不必要的內容寬度（2026-12-06，Linux x86_64）
+
+**前置的確認**：taffy 的 leaf 把 measure 回報的寬度用在兩個地方：box 沒有別的寬度時當它的寬度，和它自己那份可捲動溢出範圍。taffy 給了寬度時只剩後者。那一份會變（已決定的事項第 15 條）；`layout` 的可捲動溢出範圍是從 fragment 算的，`css/css-overflow` 的 WPT 沒有變化。
+
+**做了兩件事**：
+
+- `compute_inline` 的 measure：`inputs.known_dimensions.width` 有值時不算 `fit`。
+- `InlineContent::set_height`：沒有 atomic inline 也沒有 float 時，高度變了不丟掉內容寬度和 item 的大小。這是改既有測試的預期時看到的：flex 的 item 被拉到列高時 measure 拿到新的高度，原本因此重量內容寬度，而量內容寬度會丟掉斷好的行；grid 在列高定了之後還會再問一次內容寬度（帶著高度），同樣丟掉。
+
+**計數的變化**（`LayoutUpdate`）：
+
+| | 之前 | 之後 |
+| --- | ---: | ---: |
+| 給了寬度的 block、一般的 block：`content_widths_measured` | 1 | 0 |
+| shrink-to-fit 的 flex 裡兩個 item：`lines_broken` | 4 | 2 |
+| shrink-to-fit 的 grid 裡兩個 item：`lines_broken` | 4 | 2 |
+
+**量測**（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against c68a21c6 --runs 7`，ms，中位數和四分位）：
+
+| | 之前 | 4d | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap | 56.7（56.2–57.1） | 56.8（56.2–57.2） | +0.1% |
+| TodoMVC-Preact-Complex-DOM | 14.7（14.4–14.9） | 14.5（14.4–15.0） | −1.0%（範圍重疊） |
+
+**這兩個 suite 上量不到差別**，和估的（TipTap 量內容寬度剩下的約 3.3% 是上限）不同。原因：TipTap 的每一段先被 `body`（flex）問 min-content 寬度，量好的寬度留著，真的排版時算 `fit` 讀的是留著的那一份，沒有再走一遍內容；剩下的那 3.3% 是 flex 問的那一次，Chrome 也算。4d 省到的是沒有人先問過內容寬度的 block（一般 block 流裡的段落）和被拉高的 flex、grid item 的重斷行，要看整套 Speedometer 才知道有沒有 suite 受惠。
+
+**新的測試**：`inline.rs` 的 `content_is_gone_over_once_for_both_content_widths` 加兩種（給了寬度的 block、一般的 block，都是 0 次）；`flex.rs` 的 `what_shrinks_to_fit_breaks_its_lines_at_its_width`（flex 和 grid 的 item 各斷一次行、各量一次內容寬度）；`a_stretched_items_atomic_inlines_are_sized_of_its_height`（列高由旁邊的 item 決定時，被拉高的 item 裡百分比高度的 inline-block 和 float 照新的高度重新排，float 旁邊的行跟著它的高度）。
+
+**mutation test**（`mutants-4d.toml`，7 條）：全部抓到。第一次跑漏 1 條（只有 float 時高度變了不重排）：測試裡的 flex container 自己有高度，item 一開始拿到的就是那個高度，沒有「變」；改成列高由旁邊的 item 決定之後抓到。
+
+**發現**（既有的行為，和這一步無關，沒有動）：被拉高的 flex item 裡 `height: 50%; aspect-ratio: 1` 的 inline-block 寬度是 0（高度是對的）。Chrome 是照高度算出寬度。
+
+**跑過的檢查**（整個第 4 段做完的那一次）：`cargo test --workspace`（6181 個通過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-flexbox css/css-grid css/css-sizing css/css-align css/css-position css/css-contain css/css-multicol css/css-tables`（30121 個檢查），都沒有非預期的。之後只改了測試（上面補的那一個），再跑 `cargo test -p layout` 和 mutation test。
+

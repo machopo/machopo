@@ -1702,7 +1702,11 @@ impl InlineContent {
     pub(crate) fn set_height(&mut self, height: Option<f32>) {
         if height != self.height {
             self.height = height;
-            self.atomics_changed();
+            // Only they are sized of it: text alone is as wide, and its
+            // lines the same, in a box of any height.
+            if !(self.atomics.is_empty() && self.floats.is_empty()) {
+                self.atomics_changed();
+            }
         }
     }
 

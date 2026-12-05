@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 4 段的 4d）
+- 狀態：🚧 已排程：2026-12-05（第 5 段）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -144,7 +144,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 - **先把讀和存分開**：`layout` 和 shaping 讀每個字元、每個 cluster 的地方（約 60 處）改成經過存取函式和 iterator，不直接拿陣列。介面不能假設後面是一張表：不回傳整段 `CharInfo` 或 cluster 的 slice，只有「問第幾個的某個性質」和 iterator。這一步行為和效能都不變。
 - **再換簡單文字的存法**：邊界後面，簡單的文字用範圍表示（整段一個 script、一個 level；樣式照 run 的範圍；一個字元一個 glyph 時 cluster 從 glyph 推，不另外存），其他的文字照舊存表。一段文字只用一種；debug build 兩種都建、比對讀出來的相同。
-- **第 4 段**：立邊界；簡單的行在新的形狀上找行尾（位置表上二分搜尋，照 Blink 的 `ShapingLineBreaker`）、一行的 run 用範圍表示、建 fragment 不複製 `Arc`；真的排版時不必要的內容寬度（`compute_inline` 的 measure 只在 box 由內容決定寬度時才算 `fit`，要先確認 taffy 拿回報的寬度算的可捲動溢出範圍不變）。
+- **第 4 段**：立邊界；簡單的行在新的形狀上找行尾（位置表上二分搜尋，照 Blink 的 `ShapingLineBreaker`）、一行的 run 用範圍表示、建 fragment 不複製 `Arc`；真的排版時不必要的內容寬度（`compute_inline` 的 measure 在 taffy 給了 box 寬度的真的排版時不算 `fit`；`layout` 自己從 fragment 算的可捲動溢出範圍不變，taffy 拿回報的寬度算的那一份會變、沒有人讀，見已決定的事項第 15 條）。
 - **第 5 段**：簡單的文字不再建 cluster 的紀錄、`CharInfo` 和每個字元一格的樣式陣列。
 
 #### 目標的形狀
@@ -233,7 +233,11 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 - **每一行的行尾**也各拿一份 glyph 的計數，而且每行重讀一次字型的 `cmap` 和 `hmtx` 算空白的寬度（選取蓋到行尾時畫的那一格）。行尾改成只記「這一行的第幾個 run」（`LineEnd::x`、`kind` 要傳那一行的 `runs`），空白的寬度放在共用的紀錄裡、每份讀一次。`<br>` 的行尾也用它那個 run 的紀錄，不再每行把字型包一次。
 - fragment 的相等原本是 derive 的，現在 shaped text 在共用的紀錄裡、那一段 glyph 在 fragment 裡，要兩邊一起看，改成手寫：照值比，欄位在比較裡全部列出來（加欄位時沒列會編譯不過）。
 
-**五、真的排版時不必要的內容寬度**（第 4 段第四步）：照上面原本寫的，先確認 taffy 的可捲動溢出範圍不變。
+**五、真的排版時不必要的內容寬度**（第 4 段第四步）：taffy 的 leaf 在真的排版時（`PerformLayout`）不把已知的寬度傳給 measure，而是把它當成空間；measure 原本這時一律先算 `fit`（要內容寬度），再照 box 是不是由內容決定寬度來用它。taffy 給了寬度（`known_dimensions.width`）時，box 就是那個寬度，回報的寬度只流進 taffy 自己的可捲動溢出範圍；這時不算 `fit`，回報最寬的一行。條件只取「taffy 給了寬度」這一種：style 的寬度、`aspect-ratio` 算出來的寬度 taffy 不一定解得出來（百分比對不確定的寬度），解不出來時回報的寬度就是 box 的寬度，照舊算。
+
+原本寫的條件是「taffy 的可捲動溢出範圍不變，確認不過就不做」。確認的結果是它會變（它就是從回報的寬度算的），但 `layout` 的可捲動溢出範圍是自己從 fragment 算的，taffy 的那一份在 `layout`、`renderer`、`dom_api` 沒有人讀（`ui` 讀的是它自己的 taffy tree，不經過這個 measure）。條件改成「`layout` 自己算的不變」（已決定的事項第 15 條）。
+
+做的時候另外看到的一項：行內內容記著 box 的高度（atomic inline 和 float 的百分比高度用），高度一變就丟掉量好的內容寬度和 item 的大小。沒有 atomic inline 也沒有 float 的內容不受高度影響，不丟。flex 和 grid 被拉高的 item 原本因此重量一次內容寬度（量的時候會丟掉斷好的行）、重斷一次行。
 
 **第 4 段分成四步**，每一步各自有測試和 mutation test：4a 讀的邊界 → 4b 簡單的行找行尾、內容寬度 → 4c 一行的 run 和 fragment → 4d 不必要的內容寬度。4b 在現在的存法上做（邊界後面還是三張表）；第 5 段換存法時 `layout` 不用再改。
 
@@ -295,6 +299,8 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 12. （2026-12-06）4b 的「簡單的那一段」的條件放寬成「樣式會換行、沒有 `letter-spacing`／`word-spacing`」，`break-spaces` 和 `overflow-wrap` 不是 `normal` 的也走快的路（「目標的形狀」第三節）。原本排除它們是為了讓快的路只有一種空白的規則、沒有緊急斷行；做完量到 TipTap 的 `try_line` 沒有變快，才發現 ProseMirror 的文字正是這兩種，這份 RFC 要解決的 suite 一行都沒走到。放寬的代價是快的路多記兩件事（前一個是不是 `break-spaces` 的空白、最後一個字中間可以斷的地方），debug build 的逐行比對不變。4b 另外加了一項原本沒列的：內容寬度沒有 atomic inline 時只走一遍（讀程式時發現兩遍的輸入相同）。
 13. （2026-12-06）一個文字 fragment 拿一個計數的指標：同一個 shaped run、同一個樣式的 fragment 共用一份紀錄（「目標的形狀」第四節）。不選 fragment 只存索引、共用的表掛在所屬的 box 上（零個計數，和 Blink 的成本相同）：fragment 離開所屬的 box 就讀不了，paint、hit test、選取、DevTools 的 overlay 約兩百個讀的地方都要多傳一個 box，比這個做法多省的只是每個 fragment 一次不競爭的原子加減；之後量到這個計數時再做，讀的地方要再改一次。不選只把每個 run 算一次的東西存起來、形狀不變：留下一次配置和五個計數。
 14. （2026-12-06）整套 Speedometer 等 4d 做完、整個第 4 段一起量一次；4b、4c 各自只量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM（這幾步只動行內的排版）。
+15. （2026-12-06）4d 的條件改成「`layout` 自己從 fragment 算的可捲動溢出範圍不變」（WPT 的 `css/css-overflow` 驗證），照做。不選原本的「taffy 算的那一份不變，否則不做」：那一份一定會變（它從 measure 回報的寬度算），但在 `layout`、`renderer`、`dom_api` 沒有人讀。代價：之後有人改去讀 taffy 的那一份時，給了寬度的行內 box 的值是最寬的一行，不是 fit-content 的寬度；`compute_inline` 的註解和 `docs/architecture.md` 寫著。
+16. （2026-12-06）text node 的字元表在簡單文字上不存的做法，併進第 5 段一起設計（同一個想法：簡單的文字用範圍表示），不另外先做。
 
 ## 待決定
 

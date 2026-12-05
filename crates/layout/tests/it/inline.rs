@@ -986,7 +986,8 @@ fn a_line_may_start_after_a_space_that_breaks() {
 
 /// An inline formatting context's content is gone over once for its
 /// min-content and max-content widths, and twice with an atomic inline in
-/// it, whose own two widths differ. A box of a given width is measured too.
+/// it, whose own two widths differ; and not at all for a box whose width
+/// its content doesn't make, a block in its container's.
 #[test]
 fn content_is_gone_over_once_for_both_content_widths() {
     let ahem = "<style>body { margin: 0; font: 20px/1 Ahem }</style>";
@@ -1009,7 +1010,8 @@ fn content_is_gone_over_once_for_both_content_widths() {
             3,
             160.0,
         ),
-        ("<div id=t style='width: 100px'>XX XXX X</div>", 1, 100.0),
+        ("<div id=t style='width: 100px'>XX XXX X</div>", 0, 100.0),
+        ("<div id=t>XX XXX X</div>", 0, 800.0),
     ] {
         let laid = crate::page::lay_out(&format!("{ahem}{html}"));
         assert_eq!(laid.layout.content_widths_measured, measured, "{html}");

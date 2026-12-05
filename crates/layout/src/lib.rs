@@ -1921,6 +1921,7 @@ impl BoxTree {
         let sized_by_content = inputs.known_dimensions.width.is_none()
             && (style.size.width.is_auto() || fit_content)
             && style.aspect_ratio.is_none();
+        let given_width = inputs.known_dimensions.width.is_some();
         let mut output = compute_leaf_layout(
             inputs,
             &style,
@@ -1931,9 +1932,17 @@ impl BoxTree {
                 // Not given a width, it is as wide as the room, but no
                 // narrower than its min-content width nor wider than its
                 // max-content one (css-sizing 3, "fit-content size"), not
-                // only as wide as its widest line there.
+                // only as wide as its widest line there. A box laid out
+                // for real in a width it was given has none here, taffy's
+                // leaf having made that width the room, and is that wide
+                // whatever is measured: its content widths, which take
+                // going over all its content, are not found for it (Blink
+                // computes a block's min and max sizes only where its
+                // inline size is of them). What it measures is then its
+                // widest line, which only taffy's own scrollable overflow
+                // of it is made of: the one read here is the fragments'.
                 let fit = match (known.width, available.width) {
-                    (None, AvailableSpace::Definite(room)) => {
+                    (None, AvailableSpace::Definite(room)) if !given_width => {
                         let (min, max) = inline.content_widths(self);
                         Some(room.min(max).max(min))
                     }
