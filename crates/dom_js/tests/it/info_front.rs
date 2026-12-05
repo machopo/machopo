@@ -1295,9 +1295,11 @@ fn a_nodes_wrapper_is_copied_from_its_realms_boilerplate_with_no_scope() {
          var n = html.appendChild(d.createElement('body')); n.nodeType; \
          var root = d.createElement('div'); n.appendChild(root); \
          root.innerHTML = '<i></i><i></i><i></i><b></b>text<!--c-->'; var got; \
-         root.firstChild;",
+         var held = [root.firstChild];",
     );
-    // (The first `<i>` made `HTMLElement`'s boilerplate.)
+    // (The first `<i>` made `HTMLElement`'s boilerplate; holding it and
+    // each sibling reached stops V8's scavenge from dropping their
+    // unmodified wrappers between iterations.)
     for (source, value, wrappers) in [
         ("got = root.firstChild.nextSibling", "I", 1),
         ("got = root.firstChild.nextSibling", "I", 0),
@@ -1312,7 +1314,7 @@ fn a_nodes_wrapper_is_copied_from_its_realms_boilerplate_with_no_scope() {
         let made = only_scopes(&mut env, source);
         assert_eq!(made, 0, "{source}: no scope");
         assert_eq!(env.wrappers_made() - made_before, wrappers, "{source}");
-        assert_eq!(env.eval("got.nodeName"), value, "{source}");
+        assert_eq!(env.eval("held.push(got); got.nodeName"), value, "{source}");
     }
     // Another interface's first: its boilerplate, in a scope; the next of
     // it with none.
@@ -1333,7 +1335,7 @@ fn a_nodes_wrapper_is_copied_from_its_realms_boilerplate_with_no_scope() {
         ),
         "true,true,true"
     );
-    env.eval("second = null; got = null;");
+    env.eval("second = null; got = null; held = null;");
     env.full_gc();
     assert_eq!(
         env.eval("root.firstChild.nextSibling.mark + ' ' + root.firstChild.nextSibling.nodeName"),

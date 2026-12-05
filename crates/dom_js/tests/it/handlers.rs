@@ -407,11 +407,14 @@ fn a_callback_is_its_arguments_handle() {
 #[test]
 fn a_value_rest_arguments_and_a_signal_are_handles() {
     let mut engine = page();
+    // `signal` holds `controller.signal`'s wrapper so V8's scavenge
+    // doesn't drop it before `controller.signal.reason` is read below.
     run(
         &mut engine,
         "var f = () => log.push('f'); var g = (...more) => log.push('g' + more.join('')); \
          var fire = (type) => (d.dispatchEvent(new Event(type)), log.splice(0).join()); \
-         var controller = new AbortController(); var aborted = AbortSignal.abort(); \
+         var controller = new AbortController(); var signal = controller.signal; \
+         var aborted = AbortSignal.abort(); \
          var custom = new CustomEvent('c'); var detail = { a: 1 }; \
          var fresh = new CustomEvent('n'); var unaborted = new AbortController().signal; \
          var walker = document.createTreeWalker(d); var registry = customElements; \
@@ -1428,9 +1431,12 @@ fn a_number_that_is_no_small_integer_is_returned_with_no_scope() {
 #[test]
 fn a_member_that_needs_a_scope_is_given_the_info_and_makes_it() {
     let mut engine = page();
+    // `loc` and `href` hold `location`'s wrapper and cached string so V8's
+    // scavenge doesn't drop either before `location.href` is read below.
     run(
         &mut engine,
-        "var blob = new Blob(['ab']); var got = []; location.href; new Image(); d.id;",
+        "var blob = new Blob(['ab']); var got = []; var loc = location; var href = loc.href; \
+         new Image(); d.id;",
     );
     for (source, value) in [
         // A cross-origin property, on this window.

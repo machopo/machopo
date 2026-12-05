@@ -581,8 +581,9 @@ fn a_new_string_is_made_with_no_scope() {
     // strings'.)
     let _ = scopes_before;
     // Empty text is V8's own empty string: nothing asked of it. (The
-    // style's wrapper made first: that one is a scope's.)
-    env.eval("q.style");
+    // style's wrapper made and held first: making it is a scope's, and
+    // V8's scavenge drops an unheld one.)
+    env.eval("var qStyle = q.style;");
     let (scopes_before, handles_before) = (scopes(), handles());
     assert_eq!(
         env.eval("q.innerHTML + q.style.cssText + q.style.color"),
