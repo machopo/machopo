@@ -56,6 +56,24 @@ pub struct ConsoleMessage {
 /// Where an engine's `console` messages go (the host's console).
 pub type ConsoleSink = Box<dyn Fn(ConsoleMessage)>;
 
+/// How soon the host's thread is to run an engine's platform task (V8's
+/// foreground tasks; Blink's scheduler has a task queue for each of V8's
+/// priorities, of two queue priorities).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformTaskPriority {
+    /// As the thread's other tasks, in its turn.
+    Normal,
+    /// Once the thread has no other task due: what the engine would rather
+    /// do when there is time (a GC ahead of need).
+    Low,
+}
+
+/// What wakes the host's thread for an engine's platform tasks of a
+/// priority, from any thread: one ready now (`None`), or one delayed till
+/// the instant given.
+pub type PlatformTaskWaker =
+    std::sync::Arc<dyn Fn(PlatformTaskPriority, Option<std::time::Instant>) + Send + Sync>;
+
 /// The host's side of the loads script asks for, as it asks, before the
 /// call returns (Blink's `FetchManager` starts its loader in `fetch()`; a
 /// blob URL is the registry's at once): so that a `fetch()` and a blob
@@ -1750,20 +1768,18 @@ pub trait ScriptEngine: ParserHost {
     /// (`report_loop_error`).
     fn report_resize_loop_error(&mut self, frame: crate::FrameId);
 
-    /// Runs the engine's platform tasks that are ready (incremental
-    /// marking steps, GC finalization), from the outermost loop: whether
-    /// any ran (the host performs a checkpoint after them).
-    fn run_platform_tasks(&mut self) -> bool;
+    /// Runs the engine's platform tasks of `priority` that are ready
+    /// (incremental marking steps, GC finalization), from the outermost
+    /// loop: whether any ran (the host performs a checkpoint after them).
+    fn run_platform_tasks(&mut self, priority: PlatformTaskPriority) -> bool;
 
-    /// What wakes the host's thread for the engine's platform tasks (none
-    /// is due: now; else the instant the next is), as they are posted from
-    /// any thread: the host runs them in a task of its own
-    /// (`run_platform_tasks`). Nothing by default: an engine whose
-    /// platform's tasks the host's loop looks for itself.
-    fn set_platform_task_waker(
-        &mut self,
-        waker: std::sync::Arc<dyn Fn(Option<std::time::Instant>) + Send + Sync>,
-    ) {
+    /// What wakes the host's thread for the engine's platform tasks of a
+    /// priority (none is due: now; else the instant the next is), as they
+    /// are posted from any thread: the host runs them in a task of its own
+    /// (`run_platform_tasks`), which its scheduler orders by that priority.
+    /// Nothing by default: an engine whose platform's tasks the host's loop
+    /// looks for itself.
+    fn set_platform_task_waker(&mut self, waker: PlatformTaskWaker) {
         let _ = waker;
     }
 
@@ -1991,18 +2007,18 @@ pub trait WorkerEngine {
     /// checkpoint after. Nothing if it was aborted.
     fn fetch_response(&mut self, id: u64, response: Result<crate::FetchedResponse, ()>);
 
-    /// Runs its engine's platform tasks that are due (V8's foreground
-    /// tasks), from its outermost loop: whether any ran. None by default.
-    fn run_platform_tasks(&mut self) -> bool {
+    /// Runs its engine's platform tasks of `priority` that are due (V8's
+    /// foreground tasks), from its outermost loop: whether any ran. None
+    /// by default.
+    fn run_platform_tasks(&mut self, priority: PlatformTaskPriority) -> bool {
+        let _ = priority;
         false
     }
 
-    /// What wakes its thread for its engine's platform tasks, as they are
-    /// posted from any thread (`ScriptEngine::set_platform_task_waker`).
-    fn set_platform_task_waker(
-        &mut self,
-        waker: std::sync::Arc<dyn Fn(Option<std::time::Instant>) + Send + Sync>,
-    ) {
+    /// What wakes its thread for its engine's platform tasks of a priority,
+    /// as they are posted from any thread
+    /// (`ScriptEngine::set_platform_task_waker`).
+    fn set_platform_task_waker(&mut self, waker: PlatformTaskWaker) {
         let _ = waker;
     }
 

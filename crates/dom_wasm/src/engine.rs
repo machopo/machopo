@@ -1823,7 +1823,7 @@ impl ScriptEngine for WasmEngine {
     fn report_resize_loop_error(&mut self, _: FrameId) {}
 
     // The DOM's heap's GC runs on its own workers: no platform tasks.
-    fn run_platform_tasks(&mut self) -> bool {
+    fn run_platform_tasks(&mut self, _: dom_api::PlatformTaskPriority) -> bool {
         false
     }
 

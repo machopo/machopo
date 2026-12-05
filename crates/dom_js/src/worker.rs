@@ -393,21 +393,21 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
-    fn run_platform_tasks(&mut self) -> bool {
+    fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) -> bool {
         // V8's own tasks may run script (a finalization registry's cleanup).
         let _entry = bindings::trace::enter_script();
-        let ran = self.data.pump_platform_tasks();
+        let ran = self
+            .data
+            .pump_platform_tasks(crate::platform_tasks::to_v8(priority));
         if ran {
             self.perform_microtask_checkpoint();
         }
         ran
     }
 
-    fn set_platform_task_waker(
-        &mut self,
-        waker: std::sync::Arc<dyn Fn(Option<std::time::Instant>) + Send + Sync>,
-    ) {
-        self.data.set_platform_task_waker(waker);
+    fn set_platform_task_waker(&mut self, waker: dom_api::PlatformTaskWaker) {
+        self.data
+            .set_platform_task_waker(crate::platform_tasks::waker(waker));
     }
 
     fn set_task_waker(&mut self, waker: dom::TaskWaker) {

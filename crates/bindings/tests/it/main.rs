@@ -20,6 +20,7 @@ mod heap_snapshot;
 mod isolate_state;
 mod modules;
 mod out_of_memory;
+mod platform_tasks;
 mod promise_resolvers;
 mod remote_context;
 mod stack_traces;

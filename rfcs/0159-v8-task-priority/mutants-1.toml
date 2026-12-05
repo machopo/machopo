@@ -1,0 +1,267 @@
+# Mutation test of the priority of V8's foreground tasks, from the fork's
+# platform to the schedulers (link the V8 built from the fork's checkout:
+# RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts):
+# python3 scripts/test.py mutate rfcs/0159-v8-task-priority/mutants-1.toml
+# The C++ mutants rebuild V8 (`ci.py v8`) and leave the mutant's library
+# behind: build it again once the run is over.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "base", "sequence_manager"]
+timeout = 600
+
+# base::sequence_manager
+
+[[mutant]]
+name = "base: priority is not looked at"
+file = "crates/base/src/sequence_manager.rs"
+from = '''            .min_by_key(|&(priority, sequence, _)| (priority, sequence))'''
+to = '''            .min_by_key(|&(_priority, sequence, _)| sequence)'''
+
+[[mutant]]
+name = "base: the lower priority first"
+file = "crates/base/src/sequence_manager.rs"
+from = '''                Some((Reverse(S::priority(queue)), sequence, queue))'''
+to = '''                Some((S::priority(queue), sequence, queue))'''
+
+[[mutant]]
+name = "base: the order posted is not looked at within a priority"
+file = "crates/base/src/sequence_manager.rs"
+from = '''            .min_by_key(|&(priority, sequence, _)| (priority, sequence))'''
+to = '''            .min_by_key(|&(priority, _sequence, _)| priority)'''
+
+# bindings
+
+[[mutant]]
+name = "bindings: kUserVisible is the thread's own"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''            v8::TaskPriority::UserBlocking => Self::Normal,
+            v8::TaskPriority::UserVisible | v8::TaskPriority::BestEffort => Self::Low,'''
+to = '''            v8::TaskPriority::UserBlocking | v8::TaskPriority::UserVisible => Self::Normal,
+            v8::TaskPriority::BestEffort => Self::Low,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+[[mutant]]
+name = "bindings: kUserBlocking is of the lower priority"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''            v8::TaskPriority::UserBlocking => Self::Normal,'''
+to = '''            v8::TaskPriority::UserBlocking => Self::Low,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+[[mutant]]
+name = "bindings: every task waits with the thread's own"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''        let waiting = isolate.waiting(priority);
+        match due {'''
+to = '''        let waiting = isolate.waiting(PlatformTaskPriority::Normal);
+        match due {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+[[mutant]]
+name = "bindings: a pump takes the other priority's tasks"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''    let waiting = isolate.waiting(priority);
+    let mut due: Vec<v8::Task> = waiting.ready.drain(..).collect();'''
+to = '''    let waiting = isolate.waiting(PlatformTaskPriority::Low);
+    let mut due: Vec<v8::Task> = waiting.ready.drain(..).collect();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+[[mutant]]
+name = "bindings: the thread is woken as for its own tasks"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''        waker(priority, due);
+    }
+}'''
+to = '''        waker(PlatformTaskPriority::Normal, due);
+    }
+}'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+[[mutant]]
+name = "bindings: a waker set is not told of the lower-priority tasks waiting"
+file = "crates/bindings/src/platform_tasks.rs"
+from = '''        if ready {
+            waker(priority, None);
+        }'''
+to = '''        if ready && priority == PlatformTaskPriority::Normal {
+            waker(priority, None);
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "bindings", "--test", "it", "platform_tasks"]
+
+# dom_js
+
+[[mutant]]
+name = "dom_js: the host's lower priority pumps the thread's own"
+file = "crates/dom_js/src/platform_tasks.rs"
+from = '''        dom_api::PlatformTaskPriority::Low => bindings::PlatformTaskPriority::Low,'''
+to = '''        dom_api::PlatformTaskPriority::Low => bindings::PlatformTaskPriority::Normal,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "platform_tasks_through"]
+
+[[mutant]]
+name = "dom_js: the host's own priority pumps the lower"
+file = "crates/dom_js/src/platform_tasks.rs"
+from = '''        dom_api::PlatformTaskPriority::Normal => bindings::PlatformTaskPriority::Normal,'''
+to = '''        dom_api::PlatformTaskPriority::Normal => bindings::PlatformTaskPriority::Low,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "platform_tasks_through"]
+
+[[mutant]]
+name = "dom_js: the host is woken for the lower priority as for its own"
+file = "crates/dom_js/src/platform_tasks.rs"
+from = '''        bindings::PlatformTaskPriority::Low => dom_api::PlatformTaskPriority::Low,'''
+to = '''        bindings::PlatformTaskPriority::Low => dom_api::PlatformTaskPriority::Normal,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "platform_tasks_through"]
+
+[[mutant]]
+name = "dom_js: the host is woken for its own priority as for the lower"
+file = "crates/dom_js/src/platform_tasks.rs"
+from = '''        bindings::PlatformTaskPriority::Normal => dom_api::PlatformTaskPriority::Normal,'''
+to = '''        bindings::PlatformTaskPriority::Normal => dom_api::PlatformTaskPriority::Low,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "platform_tasks_through"]
+
+# renderer: the main thread
+
+[[mutant]]
+name = "main: the lower-priority platform tasks go to the internal queue"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            Self::PlatformTasks(PlatformTaskPriority::Low) => TaskQueue::LowPriorityPlatform,'''
+to = '''            Self::PlatformTasks(PlatformTaskPriority::Low) => TaskQueue::Internal,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: the platform queue is of the others' priority"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            Self::LowPriorityPlatform => QueuePriority::Low,
+            Self::Browser'''
+to = '''            Self::LowPriorityPlatform => QueuePriority::Normal,
+            Self::Browser'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: the scheduler is not told the queues' priorities"
+file = "crates/renderer/src/task_queue.rs"
+from = '''    fn priority(queue: TaskQueue) -> QueuePriority {
+        queue.priority()
+    }'''
+to = '''    fn priority(_: TaskQueue) -> QueuePriority {
+        QueuePriority::Normal
+    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: the event loop does not take the platform queue"
+file = "crates/renderer/src/task_queue.rs"
+from = '''    pub(crate) const ALL: Self = Self(0b1_1111_1111);'''
+to = '''    pub(crate) const ALL: Self = Self(0b0_1111_1111);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: one flag for both priorities' task posted"
+file = "crates/renderer/src/task_queue.rs"
+from = '''            PlatformTaskPriority::Low => &self.low,
+        }
+    }
+}'''
+to = '''            PlatformTaskPriority::Low => &self.normal,
+        }
+    }
+}'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: a task for those ready is posted each time"
+file = "crates/renderer/src/task_queue.rs"
+from = '''                    if !scheduler
+                        .platform_tasks_posted
+                        .of(priority)
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {'''
+to = '''                    if !scheduler
+                        .platform_tasks_posted
+                        .of(priority)
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "main: a delayed lower-priority task is the thread's own"
+file = "crates/renderer/src/task_queue.rs"
+from = '''        self.post_at(task.queue(), MainThreadTask::Internal(task), at);'''
+to = '''        self.post_at(TaskQueue::Internal, MainThreadTask::Internal(task), at);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+# renderer: a worker
+
+[[mutant]]
+name = "worker: the lower-priority platform tasks go to the internal queue"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
+                WorkerQueue::LowPriorityPlatform
+            }'''
+to = '''            Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
+                WorkerQueue::Internal
+            }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "worker: the platform queue is of the others' priority"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            WorkerQueue::LowPriorityPlatform => QueuePriority::Low,'''
+to = '''            WorkerQueue::LowPriorityPlatform => QueuePriority::Normal,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+[[mutant]]
+name = "worker: a task for those ready is posted each time"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                if !posted.of(priority).swap(true, Ordering::AcqRel) {'''
+to = '''                if !posted.of(priority).swap(false, Ordering::AcqRel) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "platform_tasks"]
+
+# The fork's Rust
+
+[[mutant]]
+name = "fork: kUserVisible read as the most urgent"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      1 => Self::UserVisible,'''
+to = '''      1 => Self::UserBlocking,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "--manifest-path", "../third_party/rusty_v8/Cargo.toml",
+        "--features", "v8_enable_pointer_compression",
+        "--test", "test_custom_platform_priority", "--test", "test_custom_platform"]
+
+[[mutant]]
+name = "fork: a task posted with no delay is said delayed"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''    delayed.then_some(delay_in_seconds),'''
+to = '''    Some(delay_in_seconds),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "--manifest-path", "../third_party/rusty_v8/Cargo.toml",
+        "--features", "v8_enable_pointer_compression",
+        "--test", "test_custom_platform_priority", "--test", "test_custom_platform"]
+
+[[mutant]]
+name = "fork: the default drops a task posted with no delay"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      (true, None) => self.post_task(isolate_ptr, task),'''
+to = '''      (true, None) => drop(task),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "--manifest-path", "../third_party/rusty_v8/Cargo.toml",
+        "--features", "v8_enable_pointer_compression",
+        "--test", "test_custom_platform_priority", "--test", "test_custom_platform"]

@@ -1,15 +1,19 @@
 //! A thread's task queues (Chromium's `base::sequence_manager::
 //! SequenceManager`, with its `ThreadController`'s wait): any thread posts,
 //! the one thread that owns them takes, a task at a time, the earliest
-//! posted among the queues it asks for. Each thread that runs tasks so has
-//! one of its own (the renderer's main thread, each dedicated worker's).
+//! posted among the queues it asks for, those of a higher priority first.
+//! Each thread that runs tasks so has one of its own (the renderer's main
+//! thread, each dedicated worker's).
 //!
 //! What a user says of its queues is a [`Spec`]: their kinds, its tasks,
 //! the answers its thread's calls wait for ([`SequenceManager::sync_wait`]),
 //! and what it keeps of its own under the same lock.
 //!
 //! The order: tasks are numbered as they are queued, and the earliest
-//! numbered among the queues asked for is taken. A task posted for later
+//! numbered among the queues asked for is taken, of those of the highest
+//! priority that have one ([`QueuePriority`]): a queue of a lower priority
+//! waits for as long as one of a higher has a task, with no bound (Chromium's
+//! `TaskQueueSelector` picks so). A task posted for later
 //! ([`SequenceManager::post_at`]) is queued once it is due, as the next
 //! task is taken, not as it comes due (Chromium moves its ready delayed
 //! tasks as it selects the next one): a task posted while another ran past
@@ -19,6 +23,19 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// How soon a queue's tasks are taken among the queues asked for
+/// (Chromium's `TaskQueue::QueuePriority`, which has more).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum QueuePriority {
+    /// Taken only while no queue of a higher priority among those asked for
+    /// has a task due (Blink's `kLowPriority`): work to do when there is
+    /// time, which whatever else is due comes before.
+    Low,
+    /// Every other queue's.
+    #[default]
+    Normal,
+}
 
 /// What a [`SequenceManager`]'s user says of it.
 pub trait Spec {
@@ -36,6 +53,12 @@ pub trait Spec {
 
     /// `queue`'s place in [`QUEUES`](Self::QUEUES).
     fn index(queue: Self::Queue) -> usize;
+
+    /// How soon `queue`'s tasks are taken: as any other's, unless said.
+    fn priority(queue: Self::Queue) -> QueuePriority {
+        let _ = queue;
+        QueuePriority::Normal
+    }
 
     /// `task` was taken to run: what `extra` keeps of it may go.
     fn taken(extra: &mut Self::Extra, task: &Self::Task) {
@@ -180,15 +203,19 @@ impl<S: Spec> State<S> {
         }
     }
 
-    /// The queue among those `wanted` whose first task was posted earliest.
+    /// The queue among those `wanted` whose first task was posted earliest,
+    /// of those of the highest priority that have a task.
     fn earliest(&self, wanted: &impl Fn(S::Queue) -> bool) -> Option<S::Queue> {
         S::QUEUES
             .iter()
             .copied()
             .filter(|&queue| wanted(queue))
-            .filter_map(|queue| Some((self.queues.get(S::index(queue))?.front()?.sequence, queue)))
-            .min_by_key(|&(sequence, _)| sequence)
-            .map(|(_, queue)| queue)
+            .filter_map(|queue| {
+                let sequence = self.queues.get(S::index(queue))?.front()?.sequence;
+                Some((Reverse(S::priority(queue)), sequence, queue))
+            })
+            .min_by_key(|&(priority, sequence, _)| (priority, sequence))
+            .map(|(_, _, queue)| queue)
     }
 
     /// `queue`'s first task, taken.
@@ -455,9 +482,12 @@ mod tests {
     enum Queue {
         A,
         B,
+        /// Of a lower priority than the other two.
+        Low,
     }
 
-    /// Two queues; it counts the tasks taken, and a call may give up.
+    /// Two queues and one of a lower priority; it counts the tasks taken,
+    /// and a call may give up.
     struct Test;
 
     #[derive(Default)]
@@ -472,10 +502,17 @@ mod tests {
         type Reply = &'static str;
         type Extra = Extra;
 
-        const QUEUES: &'static [Queue] = &[Queue::A, Queue::B];
+        const QUEUES: &'static [Queue] = &[Queue::A, Queue::B, Queue::Low];
 
         fn index(queue: Queue) -> usize {
             queue as usize
+        }
+
+        fn priority(queue: Queue) -> QueuePriority {
+            match queue {
+                Queue::A | Queue::B => QueuePriority::Normal,
+                Queue::Low => QueuePriority::Low,
+            }
         }
 
         fn taken(extra: &mut Extra, task: &u32) {
@@ -523,6 +560,57 @@ mod tests {
             [2, 1, 3, 4]
         );
         assert!(!manager.has_task(all));
+    }
+
+    /// A queue of a lower priority gives way to the others' tasks, those
+    /// posted after its own too, and keeps the order posted in itself; it
+    /// is taken from once the others asked for have none, or are not asked
+    /// for.
+    #[test]
+    fn a_lower_priority_queue_waits_for_the_others() {
+        let manager = SequenceManager::<Test>::default();
+        for (queue, task) in [
+            (Queue::Low, 1),
+            (Queue::A, 2),
+            (Queue::Low, 3),
+            (Queue::B, 4),
+        ] {
+            manager.post(queue, task).unwrap();
+        }
+        assert_eq!(manager.wait_for(all), Queue::A);
+        assert_eq!(manager.try_next(all), Some(2));
+        // The others not asked for: its own first task, with theirs waiting.
+        assert_eq!(manager.try_next(|queue| queue == Queue::Low), Some(1));
+        manager.post(Queue::A, 5).unwrap();
+        assert_eq!(drain(&manager), [4, 5, 3]);
+    }
+
+    /// What a lower-priority queue's task waits for is a task due: one of
+    /// another queue not due yet does not hold it back, and one that has
+    /// come due as the next is taken does. A delayed task of its own is of
+    /// its priority still once due.
+    #[test]
+    fn a_lower_priority_task_waits_for_what_is_due_alone() {
+        let manager = SequenceManager::<Test>::default();
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        manager.post(Queue::Low, 1).unwrap();
+        manager.post(Queue::Low, 2).unwrap();
+        manager.post_at(Queue::A, 3, now + hour).unwrap();
+        manager.post_at(Queue::Low, 4, now + hour).unwrap();
+        assert_eq!(
+            manager.try_next_by(all, now),
+            Some(1),
+            "nothing else is due"
+        );
+        // The timer has come due by the next take: it is first, though the
+        // lower-priority task was queued long before it.
+        assert_eq!(manager.try_next_by(all, now + hour), Some(3));
+        manager.post(Queue::B, 5).unwrap();
+        assert_eq!(manager.try_next_by(all, now + hour), Some(5));
+        assert_eq!(manager.try_next_by(all, now + hour), Some(2));
+        assert_eq!(manager.try_next_by(all, now + hour), Some(4));
+        assert_eq!(manager.try_next_by(all, now + hour), None);
     }
 
     /// A delayed task takes its place as the next task is taken once it is

@@ -1,0 +1,45 @@
+# Mutation test of the fork's `post_prioritized_task`'s default and of
+# reading a priority's value (the fork's own unit tests; link the V8 built
+# from its checkout: RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts):
+# python3 scripts/test.py mutate rfcs/0159-v8-task-priority/mutants-2.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "--manifest-path", "../third_party/rusty_v8/Cargo.toml",
+        "--features", "v8_enable_pointer_compression", "--lib", "platform::"]
+timeout = 600
+
+[[mutant]]
+name = "fork: the default drops a task posted with no delay"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      (true, None) => self.post_task(isolate_ptr, task),'''
+to = '''      (true, None) => std::mem::forget(task),'''
+
+[[mutant]]
+name = "fork: the default posts a non-nestable task as nestable"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      (false, None) => self.post_non_nestable_task(isolate_ptr, task),'''
+to = '''      (false, None) => self.post_task(isolate_ptr, task),'''
+
+[[mutant]]
+name = "fork: the default posts a delayed task with no delay"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      (true, Some(delay)) => self.post_delayed_task(isolate_ptr, task, delay),'''
+to = '''      (true, Some(_delay)) => self.post_task(isolate_ptr, task),'''
+
+[[mutant]]
+name = "fork: the default posts a non-nestable delayed task as nestable"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''        self.post_non_nestable_delayed_task(isolate_ptr, task, delay);'''
+to = '''        self.post_delayed_task(isolate_ptr, task, delay);'''
+
+[[mutant]]
+name = "fork: kBestEffort read as kUserVisible"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      0 => Self::BestEffort,'''
+to = '''      0 => Self::UserVisible,'''
+
+[[mutant]]
+name = "fork: a priority not known is the least urgent"
+file = "../third_party/rusty_v8/src/platform.rs"
+from = '''      _ => Self::UserBlocking,'''
+to = '''      2 => Self::UserBlocking,
+      _ => Self::BestEffort,'''

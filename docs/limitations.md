@@ -49,7 +49,6 @@
 ## GC 和 `dom`
 
 - 同一個 thread 上只有最新建立的 isolate 能用：`v8` crate 建立 isolate 時就 enter 它。renderer 一個 thread 只有一個 isolate，所以只影響測試。
-- JS 文件的 V8 platform task（incremental marking 的步驟、GC 的收尾）只在有別的 task 叫醒 renderer 的 event loop 時才執行：頁面閒下來時，做到一半的 GC 會停在那裡，寫入照樣走 barrier、垃圾也不釋放。V8 的 platform 放進 task 時不通知 machopo。之後讓 V8 的 platform 放進 task 時也叫醒 loop。
 - **renderer 的 DOM heap（JS 文件，V8 驅動的那個）沒有 nursery**：有 wrapper 的物件本來就一開始在 old（V8 記著它的位址），掛在節點上的資料跟著放 old，剩下的短命物件（事件的資料和路徑、暫時的陣列）也放 old，只在 V8 發動的 full GC 回收；Speedometer 上和有 nursery 一樣快、記憶體的高峰不變或更低。配置走只 bump、寫 header 的快路，不看 `Site`；write barrier 每次還是檢查目標是不是 young（讀一次頁的表）。GC 照樣分代、會搬動（之後 wasm GC 的物件配在 DOM 的 heap 上時要它）；事件很多的長時間頁面上，兩次 full GC 之間短命物件累積多少也還沒量。下面和 scavenge、nursery 有關的幾項只影響不是 engine 驅動的 heap（測試、`gc_bench`，和之後接上 renderer 的 wasm 文件）。
 - 新的 GC（elise，`gc_bench` 在 microbenchmark 上量，也在以前的 DOM（cppgc 上的）錄下的工作上量過；錄製和重播已經拿掉，現在的 DOM 不錄）的這些做法只在那些工作上量過，要等跑真的頁面時再量、再決定：
   - **沒有 compaction**：old 的頁不搬動。marking 開始時（V8 挑要搬空的頁的時候）照 V8 的挑法（`CollectEvacuationCandidates`：空的至少 70%、活的少的先、最多搬 4 MiB、放不掉頁就不搬）能放掉的頁，量過的工作中位數都不到 10%（多數是 0，ids 1%，old 只有 11 頁的 gc-mini-tree 的錄製 6.2%；sweep 剛做完時 churn 放大 10 倍有 11%，之後的配置先填最滿的頁的空格子，到下一次 marking 時填回了）；長時間反覆增刪的頁面（單頁應用）沒量過。用 `HeapStats::fragmentation_at_marking`（`gc_bench` 的報告）量，中位數到了 old 的 committed 的 10% 再做。

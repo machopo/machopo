@@ -36,6 +36,7 @@ mod modules;
 mod named;
 mod observable_array;
 mod pairs;
+mod platform_tasks;
 mod serialize;
 mod state;
 pub mod strings;

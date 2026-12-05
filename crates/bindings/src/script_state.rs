@@ -170,31 +170,55 @@ impl V8PerIsolateData {
             );
     }
 
-    /// Runs the V8 platform tasks that are ready, e.g. incremental marking
-    /// steps and GC finalization. Some of them GC with `kNoHeapPointers`
-    /// (no stack scan), so this must only be called from the outermost event
-    /// loop, never while unrooted GC pointers are on the stack. Taking
-    /// `&mut self` guarantees no DOM scope is alive. Whether any task ran.
-    pub fn pump_platform_tasks(&mut self) -> bool {
+    /// Runs the V8 platform tasks of `priority` that are ready, e.g.
+    /// incremental marking steps and GC finalization. Some of them GC with
+    /// `kNoHeapPointers` (no stack scan), so this must only be called from
+    /// the outermost event loop, never while unrooted GC pointers are on the
+    /// stack. Taking `&mut self` guarantees no DOM scope is alive. Whether
+    /// any task ran.
+    pub fn pump_platform_tasks(&mut self, priority: crate::PlatformTaskPriority) -> bool {
         // Those V8 posted to the embedder (`platform_tasks`) that are due by
         // now; those they post wait for the next pump, as the thread's next
         // task (Blink runs each as a task of its own).
         let mut ran = false;
-        for task in crate::platform_tasks::take_due(self.isolate_key()) {
+        for task in crate::platform_tasks::take_due(self.isolate_key(), priority) {
             task.run();
             ran = true;
         }
-        let platform = v8::V8::get_current_platform();
-        #[allow(clippy::disallowed_methods)] // This is the sanctioned wrapper.
-        while v8::Platform::pump_message_loop(&platform, &self.isolate, false) {
-            ran = true;
+        // The default platform's own loop: the embedder's runners pass it
+        // nothing, so it is looked at with the tasks of the thread's turn
+        // alone.
+        if priority == crate::PlatformTaskPriority::Normal {
+            let platform = v8::V8::get_current_platform();
+            #[allow(clippy::disallowed_methods)] // This is the sanctioned wrapper.
+            while v8::Platform::pump_message_loop(&platform, &self.isolate, false) {
+                ran = true;
+            }
         }
         ran
     }
 
-    /// What wakes the isolate's thread for its platform tasks (the
-    /// thread's scheduler: a task of its own, which pumps them), from now
-    /// on; those waiting already wake it now.
+    /// Runs the platform tasks of every priority that are ready, the more
+    /// urgent first (`pump_platform_tasks`): for a caller with no loop of
+    /// its own to order them in (a test, a tool). Whether any task ran.
+    pub fn pump_all_platform_tasks(&mut self) -> bool {
+        let mut ran = false;
+        for priority in crate::PlatformTaskPriority::ALL {
+            ran |= self.pump_platform_tasks(priority);
+        }
+        ran
+    }
+
+    /// How many platform tasks of `priority` posted with no delay wait for
+    /// the isolate's thread: where V8 posted them, for tests.
+    pub fn platform_tasks_ready(&self, priority: crate::PlatformTaskPriority) -> usize {
+        crate::platform_tasks::ready(self.isolate_key(), priority)
+    }
+
+    /// What wakes the isolate's thread for its platform tasks of a priority
+    /// (the thread's scheduler: a task of its own in a queue of that
+    /// priority, which pumps them), from now on; those waiting already wake
+    /// it now.
     pub fn set_platform_task_waker(&mut self, waker: crate::PlatformTaskWaker) {
         crate::platform_tasks::set_waker(self.isolate_key(), waker);
     }

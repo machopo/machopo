@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use base::sequence_manager::{SequenceManager, Spec};
+use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 
 use dom_api::{ClassicScript, EngineSettings, WorkerEngine, WorkerError, WorkerStart};
 use protocol::control_channel::BrowserSender;
@@ -80,9 +80,9 @@ pub(crate) enum WorkerTask {
     /// From another thread: its DOM's message ports may have messages
     /// (`dom::PortWaker`), numbered as the task ends.
     PortMessages,
-    /// From any thread: its engine has platform tasks ready (V8's
-    /// foreground tasks).
-    PlatformTasks,
+    /// From any thread: its engine has platform tasks of a priority ready
+    /// (V8's foreground tasks), in the queue of that priority.
+    PlatformTasks(dom_api::PlatformTaskPriority),
     /// Its DOM's task numbered so (`dom::TaskWaker`): its token.
     DomTask { number: u64 },
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
@@ -98,13 +98,19 @@ impl WorkerTask {
             Self::Message(_) | Self::Child { .. } => WorkerQueue::Owner,
             Self::Browser(_) => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
-            Self::PortMessages | Self::PlatformTasks => WorkerQueue::Internal,
+            Self::PortMessages | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => {
+                WorkerQueue::Internal
+            }
+            Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
+                WorkerQueue::LowPriorityPlatform
+            }
         }
     }
 }
 
 /// A worker's thread's task queues (Blink's `WorkerThreadScheduler`, its
-/// task queues by type), each in the order posted, of the same priority.
+/// task queues by type), each in the order posted, of the same priority
+/// but the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkerQueue {
     /// Being terminated.
@@ -119,6 +125,11 @@ pub(crate) enum WorkerQueue {
     /// Its own work: its engine's platform tasks, its ports' messages from
     /// other threads to number.
     Internal,
+    /// Its engine's platform tasks that are to run once nothing else is
+    /// due (Blink's worker scheduler's `V8UserVisibleTaskRunner` and
+    /// `V8BestEffortTaskRunner`, in one): of a lower priority than the
+    /// others, as the main thread's.
+    LowPriorityPlatform,
 }
 
 /// A worker's queues as `base::sequence_manager` takes them.
@@ -136,10 +147,22 @@ impl Spec for WorkerSpec {
         WorkerQueue::Browser,
         WorkerQueue::Dom,
         WorkerQueue::Internal,
+        WorkerQueue::LowPriorityPlatform,
     ];
 
     fn index(queue: WorkerQueue) -> usize {
         queue as usize
+    }
+
+    fn priority(queue: WorkerQueue) -> QueuePriority {
+        match queue {
+            WorkerQueue::LowPriorityPlatform => QueuePriority::Low,
+            WorkerQueue::Control
+            | WorkerQueue::Owner
+            | WorkerQueue::Browser
+            | WorkerQueue::Dom
+            | WorkerQueue::Internal => QueuePriority::Normal,
+        }
     }
 }
 
@@ -150,6 +173,35 @@ pub(crate) type WorkerScheduler = SequenceManager<WorkerSpec>;
 /// dropped once its thread has gone.
 pub(crate) fn post_task(tasks: &WorkerScheduler, task: WorkerTask) {
     let _ = tasks.post(task.queue(), task);
+}
+
+/// What wakes the worker whose scheduler `tasks` is for its engine's
+/// platform tasks of a priority, as V8 posts them, from any thread: one
+/// task in the queue of that priority while none waits there for those
+/// ready (`posted`, cleared as the thread takes it), one as each delayed
+/// one is due (as the main thread's).
+fn platform_task_waker(
+    tasks: &Arc<WorkerScheduler>,
+    posted: &Arc<crate::task_queue::PlatformTasksPosted>,
+) -> dom_api::PlatformTaskWaker {
+    let tasks = Arc::downgrade(tasks);
+    let posted = posted.clone();
+    Arc::new(move |priority, at| {
+        let Some(tasks) = tasks.upgrade() else {
+            return;
+        };
+        let task = WorkerTask::PlatformTasks(priority);
+        match at {
+            Some(at) => {
+                let _ = tasks.post_at(task.queue(), task, at);
+            }
+            None => {
+                if !posted.of(priority).swap(true, Ordering::AcqRel) {
+                    post_task(&tasks, task);
+                }
+            }
+        }
+    })
 }
 
 /// The thread that made a worker, which hears from it.
@@ -706,28 +758,9 @@ fn run(thread: WorkerThread) {
     } = thread;
     let mut engine = make(settings);
     // Its engine's platform tasks wake it as V8 posts them, from any
-    // thread: one task while none waits for those ready, one as each
-    // delayed one is due (as the main thread's).
-    let platform_posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let tasks = Arc::downgrade(&tasks);
-        let posted = platform_posted.clone();
-        engine.set_platform_task_waker(Arc::new(move |at| {
-            let Some(tasks) = tasks.upgrade() else {
-                return;
-            };
-            match at {
-                Some(at) => {
-                    let _ = tasks.post_at(WorkerQueue::Internal, WorkerTask::PlatformTasks, at);
-                }
-                None => {
-                    if !posted.swap(true, Ordering::AcqRel) {
-                        post_task(&tasks, WorkerTask::PlatformTasks);
-                    }
-                }
-            }
-        }));
-    }
+    // thread.
+    let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
+    engine.set_platform_task_waker(platform_task_waker(&tasks, &platform_posted));
     // Its DOM's tasks, each a task of its scheduler's in its turn with its
     // own (Blink's worker task runners).
     {
@@ -905,9 +938,9 @@ fn run(thread: WorkerThread) {
             }
             // Each a task of the DOM's, numbered now (a token each).
             WorkerTask::PortMessages => engine.port_messages_arrived(),
-            WorkerTask::PlatformTasks => {
-                platform_posted.store(false, Ordering::Release);
-                engine.run_platform_tasks();
+            WorkerTask::PlatformTasks(priority) => {
+                platform_posted.of(priority).store(false, Ordering::Release);
+                engine.run_platform_tasks(priority);
             }
             // What a worker it made sends its `Worker`, as the main thread
             // takes it (`RenderThread::worker_event`).
@@ -1132,5 +1165,63 @@ mod tests {
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));
+    }
+
+    /// What a task of a worker's is, in short.
+    fn kind(task: &WorkerTask) -> String {
+        match task {
+            WorkerTask::DomTask { number } => format!("dom {number}"),
+            WorkerTask::PlatformTasks(priority) => format!("platform {priority:?}"),
+            WorkerTask::PortMessages => "ports".to_owned(),
+            _ => "other".to_owned(),
+        }
+    }
+
+    fn taken(tasks: &WorkerScheduler) -> Vec<String> {
+        std::iter::from_fn(|| tasks.try_next(|_| true))
+            .map(|task| kind(&task))
+            .collect()
+    }
+
+    /// A worker's engine's platform tasks of the lower priority wait for
+    /// its other tasks due, those posted after them too, as the main
+    /// thread's: one task for those ready of each priority until its thread
+    /// takes it, a delayed one of its priority once due.
+    #[test]
+    fn a_workers_lower_priority_platform_tasks_wait_for_its_other_tasks() {
+        use dom_api::PlatformTaskPriority::{Low, Normal};
+        let tasks = Arc::new(WorkerScheduler::default());
+        let posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
+        let platform = platform_task_waker(&tasks, &posted);
+        let due = std::time::Instant::now();
+
+        platform(Low, None);
+        platform(Low, None);
+        post_task(&tasks, WorkerTask::DomTask { number: 1 });
+        platform(Normal, None);
+        platform(Normal, None);
+        post_task(&tasks, WorkerTask::PortMessages);
+        assert_eq!(
+            taken(&tasks),
+            ["dom 1", "platform Normal", "ports", "platform Low"]
+        );
+
+        // Neither said taken: no other is posted. Then each for itself.
+        platform(Low, None);
+        platform(Normal, None);
+        assert!(taken(&tasks).is_empty());
+        posted.of(Low).store(false, Ordering::Release);
+        platform(Low, None);
+        platform(Normal, None);
+        assert_eq!(taken(&tasks), ["platform Low"]);
+        posted.of(Normal).store(false, Ordering::Release);
+        platform(Low, None);
+        platform(Normal, None);
+        assert_eq!(taken(&tasks), ["platform Normal"]);
+
+        platform(Low, Some(due));
+        platform(Normal, Some(due));
+        post_task(&tasks, WorkerTask::DomTask { number: 2 });
+        assert_eq!(taken(&tasks), ["platform Normal", "dom 2", "platform Low"]);
     }
 }

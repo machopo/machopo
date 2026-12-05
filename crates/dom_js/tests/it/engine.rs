@@ -327,7 +327,7 @@ fn timers_through_the_engine() {
     assert_eq!(report(&mut engine, "log.join()"), "string");
     let wait = engine.until_next_timer().unwrap();
     assert!(wait > Duration::from_secs(5), "{wait:?}");
-    let _ = engine.run_platform_tasks();
+    let _ = engine.run_platform_tasks(dom_api::PlatformTaskPriority::Normal);
 }
 
 /// Element tasks through the engine: due at once when queued, each run with
@@ -354,7 +354,65 @@ fn element_tasks_through_the_engine() {
     let wait = engine.until_next_timer().unwrap();
     assert!(wait > Duration::from_secs(5), "{wait:?}");
     assert!(!engine.run_due_tasks());
-    let _ = engine.run_platform_tasks();
+    let _ = engine.run_platform_tasks(dom_api::PlatformTaskPriority::Normal);
+}
+
+/// The engine's platform tasks by priority, as its host names it: the
+/// scavenge V8 asks for ahead of need (the young generation most of the way
+/// full) wakes the host for a task of the lower priority, which running
+/// those of its thread's turn leaves and running the lower-priority ones
+/// runs; a `FinalizationRegistry`'s cleanup wakes it for one of its turn.
+#[test]
+fn platform_tasks_through_the_engine_by_priority() {
+    use dom_api::PlatformTaskPriority::{Low, Normal};
+    // V8 told to GC at its own times scavenges before the task would.
+    if crate::env::v8_gcs_at_its_own_times() {
+        return;
+    }
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    engine
+        .create_window(engine.top_frame(), "about:blank", Instant::now())
+        .expect("a window");
+    // What making the window left.
+    while engine.run_platform_tasks(Normal) || engine.run_platform_tasks(Low) {}
+    let woken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let woken = woken.clone();
+        engine.set_platform_task_waker(std::sync::Arc::new(move |priority, at| {
+            if at.is_none() {
+                woken.lock().unwrap().push(priority);
+            }
+        }));
+    }
+    let take = || std::mem::take(&mut *woken.lock().unwrap());
+
+    let mut asked = Vec::new();
+    for _ in 0..2000 {
+        run(
+            &mut engine,
+            "for (let i = 0; i < 2000; i++) globalThis.kept = [i, {}, 'x' + i];",
+        );
+        asked = take();
+        if !asked.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(asked, [Low], "the scavenge ahead of need");
+    assert!(!engine.run_platform_tasks(Normal));
+    assert!(engine.run_platform_tasks(Low));
+
+    let _ = take();
+    run(
+        &mut engine,
+        "globalThis.cleaned = 0; \
+         globalThis.registry = new FinalizationRegistry(() => { globalThis.cleaned++; }); \
+         (() => registry.register({}, 0))(); gc();",
+    );
+    assert!(take().contains(&Normal), "the cleanup");
+    while engine.run_platform_tasks(Low) {}
+    assert_eq!(report(&mut engine, "String(cleaned)"), "0");
+    assert!(engine.run_platform_tasks(Normal));
+    assert_eq!(report(&mut engine, "String(cleaned)"), "1");
 }
 
 /// What changes the DOM out of script (the parser) is delivered to its

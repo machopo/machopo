@@ -2118,16 +2118,15 @@ impl ScriptEngine for V8Engine {
             .mutate(|cx| cx.storage_change_failed(area, key, value));
     }
 
-    fn run_platform_tasks(&mut self) -> bool {
+    fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) -> bool {
         let _entry = bindings::trace::enter_script();
-        self.data.pump_platform_tasks()
+        self.data
+            .pump_platform_tasks(crate::platform_tasks::to_v8(priority))
     }
 
-    fn set_platform_task_waker(
-        &mut self,
-        waker: std::sync::Arc<dyn Fn(Option<std::time::Instant>) + Send + Sync>,
-    ) {
-        self.data.set_platform_task_waker(waker);
+    fn set_platform_task_waker(&mut self, waker: dom_api::PlatformTaskWaker) {
+        self.data
+            .set_platform_task_waker(crate::platform_tasks::waker(waker));
     }
 
     fn terminator(&mut self) -> Box<dyn Fn() + Send> {

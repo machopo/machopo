@@ -4294,11 +4294,11 @@ impl RenderThread {
         engine.dom_mut().mutate(|cx| cx.canvas_encoded(id, file));
     }
 
-    pub(super) fn run_platform_tasks(&mut self) {
+    pub(super) fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) {
         let Some(engine) = &mut self.engine else {
             return;
         };
-        if engine.run_platform_tasks() {
+        if engine.run_platform_tasks(priority) {
             engine.perform_microtask_checkpoint();
             self.send_harness_results();
         }

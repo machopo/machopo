@@ -942,11 +942,11 @@ impl RenderThread {
                 }
             }
             InternalTask::Guests => self.run_due_guests(),
-            InternalTask::PlatformTasks => {
-                self.thread.scheduler.platform_tasks_taken();
+            InternalTask::PlatformTasks(priority) => {
+                self.thread.scheduler.platform_tasks_taken(priority);
                 trace_event::in_scope(
                     trace_event::trace_event!("RenderThread::run_platform_tasks"),
-                    || self.run_platform_tasks(),
+                    || self.run_platform_tasks(priority),
                 );
             }
         }
@@ -3935,7 +3935,7 @@ mod tests {
             dom_api::ResizeObserverRound::default()
         }
         fn report_resize_loop_error(&mut self, _: dom_api::FrameId) {}
-        fn run_platform_tasks(&mut self) -> bool {
+        fn run_platform_tasks(&mut self, _: dom_api::PlatformTaskPriority) -> bool {
             false
         }
         fn terminator(&mut self) -> Box<dyn Fn() + Send> {

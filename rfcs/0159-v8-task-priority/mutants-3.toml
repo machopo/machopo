@@ -1,0 +1,30 @@
+# Mutation test of the fork's C++ (each mutant builds V8 again, `ci.py v8`;
+# RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts). The run leaves
+# the last mutant's library there: build it again afterwards
+# (`python3 scripts/ci.py v8 --profile release`).
+# python3 scripts/test.py mutate rfcs/0159-v8-task-priority/mutants-3.toml
+test = ["sh", "-c", "python3 scripts/ci.py v8 --profile release >/dev/null 2>&1 && systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 cargo test -q -p bindings --test it platform_tasks"]
+timeout = 1800
+
+[[mutant]]
+name = "fork C++: a runner says the most urgent priority whatever its own"
+file = "../third_party/rusty_v8/src/binding.cc"
+from = '''        priority_(static_cast<uint8_t>(priority)) {}'''
+to = '''        priority_(static_cast<uint8_t>(v8::TaskPriority::kUserBlocking)) {}'''
+
+[[mutant]]
+name = "fork C++: the platform makes every runner with the default priority"
+file = "../third_party/rusty_v8/src/binding.cc"
+from = '''    auto custom = std::make_shared<CustomTaskRunner>(original, context_,
+                                                     isolate, priority);'''
+to = '''    auto custom = std::make_shared<CustomTaskRunner>(
+        original, context_, isolate, v8::TaskPriority::kUserBlocking);'''
+
+[[mutant]]
+name = "fork C++: a task that may not run nested is said nestable"
+file = "../third_party/rusty_v8/src/binding.cc"
+from = '''        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        false, false, 0.0);'''
+to = '''        context_, static_cast<void*>(isolate_), task.release(), priority_,
+        true, false, 0.0);'''
+test = ["sh", "-c", "python3 scripts/ci.py v8 --profile release >/dev/null 2>&1 && systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 cargo test -q --manifest-path ../third_party/rusty_v8/Cargo.toml --features v8_enable_pointer_compression --test test_custom_platform_priority"]

@@ -17,11 +17,11 @@ V8 貼給嵌入端的 foreground task 帶著優先權（`v8::TaskPriority`）：
 
 | 觸發的原因 | machopo | Chrome |
 | --- | --- | --- |
-| 配置失敗（新生代滿了） | 16.2 次，11.3 ms | 22.0 次，11.6 ms |
-| `MinorGCJob` task，在計時區間裡 | 9.6 次，15.6 ms | 1.4 次，0.9 ms |
-| `MinorGCJob` task，在兩個區間之間 | 5.5 次，7.4 ms | 20.2 次，16.3 ms |
+| 配置失敗（新生代滿了） | 16.2 次，11.3 ms | 21.8 次，11.4 ms |
+| `MinorGCJob` task，在計時區間裡 | 9.1 次，14.4 ms | 0 次 |
+| `MinorGCJob` task，在兩個區間之間 | 6.0 次，8.7 ms | 21.5 次，17.1 ms |
 
-Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但幾乎都在計時區間之外；machopo 的落在區間裡，而且每次比較貴（1.62 對 0.81 ms）。
+Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但都在計時區間之外；machopo 的落在區間裡，而且每次比較貴（1.58 對 0.80 ms）。
 
 原因是排程：
 
@@ -42,7 +42,7 @@ Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但幾乎都在計時
 - Blink 排程器的其他優先權（input 最高、compositor 隨 use case 調整、frame 的 throttling）和 idle task（`requestIdleCallback` 的 deadline）。
 - V8 的 worker thread 上的 job 的優先權（`PostJob`）：那是 platform 的 thread pool，已經照優先權。
 
-**預期的效果不大，而且還不確定**：把 `MinorGCJob` 整個關掉（`--no-minor-gc-task`）量兩輪，Speedometer 合計 947.4 → 940.5 ms（−0.7%，幾何平均 0.994），在一次量測的起伏之內。關掉和排到後面不一樣（關掉之後那些垃圾改由計時區間裡配置觸發的 scavenge 收，排到後面則是在區間之外收），所以這個修改的效果應該在它和「區間裡 task 觸發的 15.6 ms 全部移出去」之間：每個 iteration 7 到 15 ms，0.7% 到 1.6%。這個幅度是做之前就知道的（「已決定的事項」第 1 條）。
+**預期的效果不大，而且還不確定**：把 `MinorGCJob` 整個關掉（`--no-minor-gc-task`）量兩輪，Speedometer 合計 947.4 → 940.5 ms（−0.7%，幾何平均 0.994），在一次量測的起伏之內。關掉和排到後面不一樣（關掉之後那些垃圾改由計時區間裡配置觸發的 scavenge 收，排到後面則是在區間之外收），所以這個修改的效果應該在它和「區間裡 task 觸發的 14.4 ms 全部移出去」之間：每個 iteration 7 到 14 ms，0.7% 到 1.5%。這個幅度是做之前就知道的（「已決定的事項」第 1 條）。做完之後量到的是 −20.4 ms、−2.2%（`progress.md` 的「Speedometer」），比估的多。
 
 要解決的 `docs/limitations.md` 裡的限制：無。那裡有一條已經不成立的（「JS 文件的 V8 platform task……只在有別的 task 叫醒 renderer 的 event loop 時才執行」：2026-11-24 起 platform 放進 task 時就叫醒 loop），做的時候一起刪掉。
 
@@ -68,19 +68,20 @@ Chrome 做的 task 觸發的 scavenge 比 machopo 還多，但幾乎都在計時
 upstream 的 `CustomPlatform::GetForegroundTaskRunner(isolate, priority)` 已經照 `(isolate, priority)` 各建一個 `CustomTaskRunner`，但 runner 不記得自己的優先權，呼叫 Rust 時也不傳。
 
 - `CustomTaskRunner` 記下它的 `v8::TaskPriority`。
-- `PlatformImpl` 加**一個**有預設實作的新 method（「已決定的事項」第 5 條）（收 task、優先權、延後的秒數、能不能巢狀），預設轉給現有的四個 `post_*`；C++ 的四個 `Post*Impl` 改呼叫它。upstream 的 trait 的四個 method 簽名不動，fork 的差異最小，沒有覆寫新 method 的使用者行為不變。
+- Rust 這一側多一個 `v8::TaskPriority`（`BestEffort`、`UserVisible`、`UserBlocking`，照 V8 的值；C++ 用 `static_assert` 釘住）。不認得的值（V8 之後加的優先權）當成最急的：不會把東西錯排到後面。
+- `PlatformImpl` 加**一個**有預設實作的新 method（「已決定的事項」第 5 條）（收 task、優先權、延後的秒數、能不能巢狀），預設轉給現有的四個 `post_*`；C++ 的四個 `Post*Impl` 改呼叫它。新的 method 是 `post_prioritized_task(isolate, task, priority, nestable, delay_in_seconds: Option<f64>)`，C++ 經過一個新的 callback（`v8__Platform__CustomPlatform__BASE__PostPrioritizedTask`）呼叫它；upstream 原本的四個 callback 留著（C++ 不再呼叫）。upstream 的 trait 的四個 method 簽名不動，fork 的差異最小，沒有覆寫新 method 的使用者行為不變。
 - 照約定標上 `machopo:`、更新 fork 的 `README.machopo.md` 和 `third_party.toml`，先 push fork。
 
 ### `bindings`
 
-- `platform_tasks` 的 `EmbedderPlatform` 覆寫新的 method，把 V8 的三級收成兩級：`kUserBlocking` 是一般，`kUserVisible` 和 `kBestEffort` 是低（「已決定的事項」第 3 條）。
+- `platform_tasks` 的 `EmbedderPlatform` 覆寫新的 method，把 V8 的三級收成兩級：`kUserBlocking` 是一般，`kUserVisible` 和 `kBestEffort` 是低（「已決定的事項」第 3 條）。upstream 的四個 `post_*` 也照舊覆寫（收成一般的那一級）：新的 platform 不會呼叫它們，但它們的預設實作是在貼的那條 thread 上當場跑 task，萬一連結到傳優先權之前的 V8 library（C++ 還呼叫舊的 callback），task 照舊留給 isolate 的 thread，不會在別的 thread 上跑。
 - 每個 isolate 的 `ready` 和 `delayed` 各分兩級存；waker 多帶一個優先權（`Fn(PlatformTaskPriority, Option<Instant>)`），thread 才知道要排哪一種 task。
-- `V8PerIsolateData::pump_platform_tasks` 收一個優先權，只取那一級到期的。`DefaultPlatform` 自己的 message loop（`pump_message_loop`）照舊在一般那一級裡抽：`CustomTaskRunner` 不把 task 轉給它，那裡平常是空的。
+- `V8PerIsolateData::pump_platform_tasks` 收一個優先權，只取那一級到期的；沒有自己的 loop 的呼叫端（測試、`gc_bench`）用 `pump_all_platform_tasks`，兩級都抽、一般的先。測試讀得到某一級有幾個不延後的 task 在等（`platform_tasks_ready`）。`DefaultPlatform` 自己的 message loop（`pump_message_loop`）照舊在一般那一級裡抽：`CustomTaskRunner` 不把 task 轉給它，那裡平常是空的。
 - 不增加 `unsafe`：FFI 在 fork 裡。
 
 ### `dom_api`
 
-`ScriptEngine` 和 `WorkerEngine` 的 `run_platform_tasks`、`set_platform_task_waker` 多帶優先權。型別放在 `dom_api`（和 engine 無關的兩級 enum）：`renderer` 不認得 V8 的型別。`dom_wasm` 沒有 platform task，照舊回 `false`。
+`ScriptEngine` 和 `WorkerEngine` 的 `run_platform_tasks`、`set_platform_task_waker` 多帶優先權。型別放在 `dom_api`（和 engine 無關的兩級 enum `PlatformTaskPriority`，和 waker 的型別 `PlatformTaskWaker`）：`renderer` 不認得 V8 的型別；`dom_js` 在兩邊的 enum 之間轉（`platform_tasks.rs`）。`dom_wasm` 沒有 platform task，照舊回 `false`。
 
 ### `base::sequence_manager`
 
@@ -91,7 +92,7 @@ upstream 的 `CustomPlatform::GetForegroundTaskRunner(isolate, priority)` 已經
 
 ### `renderer`
 
-- main thread：`TaskQueue` 多一個低優先權的 queue，`InternalTask` 多一個「低優先權的 platform task」；`platform_task_waker` 照優先權貼到對應的 queue，「同時只排一個」的旗標各一個。script 停在斷點時不取它（和 `Internal` 一樣）。
+- main thread：`TaskQueue` 多一個低優先權的 queue（`LowPriorityPlatform`），`InternalTask::PlatformTasks` 帶著優先權，照它決定貼到哪個 queue（`InternalTask::queue`：貼的地方選不錯 queue）；「同時只排一個」的旗標各一個。script 停在斷點時不取它（和 `Internal` 一樣）。
 - worker：`WorkerQueue` 和 `WorkerTask` 照樣各多一個，`worker_thread` 的 waker 照優先權分。
 - 低優先權的 platform task 跑完之後照舊做 checkpoint。
 
@@ -103,7 +104,7 @@ upstream 的 `CustomPlatform::GetForegroundTaskRunner(isolate, priority)` 已經
 - rusty_v8 的 fork：它自己的 platform 測試加一條，新的 method 收到正確的優先權，預設實作轉給原本的四個。
 - 上面每一條跑 mutation test。
 - 隨機 GC 旗標的那個 job（`MACHOPO_V8_FLAGS`）照舊要過：GC 的時機變了，不能有東西依賴舊的時機。
-- **量測當驗收，到時候由使用者決定要不要量**：`bench.py speedometer --trace` 之後照 `details.md` 的方法數計時區間裡 task 觸發的 scavenge（預期從每個 iteration 9.6 次降到接近 Chrome 的 1.4 次）；`bench.py speedometer --against main` 看合計。
+- **量測當驗收，到時候由使用者決定要不要量**：`bench.py speedometer --trace` 之後照 `details.md` 的方法數計時區間裡 task 觸發的 scavenge（預期從每個 iteration 9.1 次降到 Chrome 的 0 次）；`bench.py speedometer --against main` 看合計。
 
 ### 分階段
 

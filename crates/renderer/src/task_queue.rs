@@ -1,21 +1,24 @@
 //! The renderer main thread's scheduler (Blink's `MainThreadSchedulerImpl`
-//! over a `SequenceManager`, without priorities yet): everything the main
-//! thread does arrives as one task at a time, whichever thread posted it,
-//! in task queues by where it comes from. Each task is numbered as it is
-//! posted, and the thread takes the earliest of the queues it runs: the
-//! event loop all of them, in the order they were posted; script paused at
-//! a breakpoint only DevTools' and the rendering's (Blink's nested loop
-//! runs the same scheduler with the page's queues paused), the others
-//! staying where they are, in order.
+//! over a `SequenceManager`): everything the main thread does arrives as
+//! one task at a time, whichever thread posted it, in task queues by where
+//! it comes from. Each task is numbered as it is posted, and the thread
+//! takes the earliest of the queues it runs: the event loop all of them,
+//! in the order they were posted; script paused at a breakpoint only
+//! DevTools' and the rendering's (Blink's nested loop runs the same
+//! scheduler with the page's queues paused), the others staying where they
+//! are, in order. One queue is of a lower priority than the rest, taken
+//! from while none of them has a task due: the engine's platform tasks
+//! that are to run when there is time (`TaskQueue::LowPriorityPlatform`).
+//! The others are all of one priority (Blink's differ further).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
-use base::sequence_manager::{SequenceManager, Spec};
+use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
-use dom_api::{DevToolsInterrupter, DevToolsQueued};
+use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, send_over, to_renderer};
 use protocol::renderer::{RendererMsg, Routed};
@@ -95,14 +98,35 @@ pub(crate) enum InternalTask {
     /// The main frame's new document's delay to be drawn is up
     /// (`RenderWidgetHostImpl`'s `TimeoutMonitor`).
     NewContentTimeout(LocalFrameToken),
-    /// The engine's platform tasks that are due (V8's foreground tasks:
-    /// Blink's `kMainThreadTaskQueueV8`).
-    PlatformTasks,
+    /// The engine's platform tasks of a priority that are due (V8's
+    /// foreground tasks: Blink's `kMainThreadTaskQueueV8`, and its
+    /// `kMainThreadTaskQueueV8UserVisible` and `…V8BestEffort` for the
+    /// lower), in the queue of that priority (`queue`).
+    PlatformTasks(PlatformTaskPriority),
     /// A document's network may have been quiet long enough (Blink's
     /// `IdlenessDetector`'s timer).
     NetworkIdle(LocalFrameToken),
     /// The engine's guests whose waits are over (a wasm guest's).
     Guests,
+}
+
+impl InternalTask {
+    /// The queue it is posted to: the renderer's own work's, but for what
+    /// is to wait for every other task due.
+    fn queue(self) -> TaskQueue {
+        match self {
+            Self::PlatformTasks(PlatformTaskPriority::Low) => TaskQueue::LowPriorityPlatform,
+            Self::PlatformTasks(PlatformTaskPriority::Normal)
+            | Self::ChildCommit(..)
+            | Self::RetryBlockedScripts(_)
+            | Self::CaretBlink(_)
+            | Self::Intersections(_)
+            | Self::NavigationCancellationWindowEnded(..)
+            | Self::NewContentTimeout(_)
+            | Self::NetworkIdle(_)
+            | Self::Guests => TaskQueue::Internal,
+        }
+    }
 }
 
 /// The scheduler's task queues (Blink's task queues by type), each in the
@@ -131,10 +155,17 @@ pub(crate) enum TaskQueue {
     /// The renderer's own work (`InternalTask`): Blink's internal and
     /// networking task queues, in one, of the same priority.
     Internal,
+    /// The engine's platform tasks that are to run once nothing else is
+    /// due (V8's scavenge ahead of need, its marking steps, its memory
+    /// reducer): Blink's `kMainThreadTaskQueueV8UserVisible` and
+    /// `kMainThreadTaskQueueV8BestEffort`, in one. The one queue of a lower
+    /// priority (`priority`): a task that measures how long script takes
+    /// has its timer run before the collection its allocation asked for.
+    LowPriorityPlatform,
 }
 
 impl TaskQueue {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Browser,
         Self::Rendering,
         Self::Input,
@@ -143,32 +174,50 @@ impl TaskQueue {
         Self::Worker,
         Self::Dom,
         Self::Internal,
+        Self::LowPriorityPlatform,
     ];
 
     fn index(self) -> usize {
         self as usize
     }
+
+    /// How soon its tasks are taken among the queues a wait asks for
+    /// (Blink's `MainThreadSchedulerImpl::ComputePriority`, which tells
+    /// more apart).
+    fn priority(self) -> QueuePriority {
+        match self {
+            Self::LowPriorityPlatform => QueuePriority::Low,
+            Self::Browser
+            | Self::Rendering
+            | Self::Input
+            | Self::DevTools
+            | Self::Canvas
+            | Self::Worker
+            | Self::Dom
+            | Self::Internal => QueuePriority::Normal,
+        }
+    }
 }
 
 /// Which task queues a wait takes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TaskQueues(u8);
+pub(crate) struct TaskQueues(u16);
 
 impl TaskQueues {
     /// The event loop's: every queue.
-    pub(crate) const ALL: Self = Self(0b1111_1111);
+    pub(crate) const ALL: Self = Self(0b1_1111_1111);
     /// DevTools' alone.
-    pub(crate) const DEVTOOLS: Self = Self(1 << TaskQueue::DevTools as u8);
+    pub(crate) const DEVTOOLS: Self = Self(1 << TaskQueue::DevTools as u16);
     /// The rendering's alone.
-    pub(crate) const RENDERING: Self = Self(1 << TaskQueue::Rendering as u8);
+    pub(crate) const RENDERING: Self = Self(1 << TaskQueue::Rendering as u16);
     /// The input's alone.
-    pub(crate) const INPUT: Self = Self(1 << TaskQueue::Input as u8);
+    pub(crate) const INPUT: Self = Self(1 << TaskQueue::Input as u16);
     /// Script paused's: DevTools' and the rendering's, which run no script.
     pub(crate) const PAUSED: Self =
-        Self((1 << TaskQueue::DevTools as u8) | (1 << TaskQueue::Rendering as u8));
+        Self((1 << TaskQueue::DevTools as u16) | (1 << TaskQueue::Rendering as u16));
 
     fn has(self, queue: TaskQueue) -> bool {
-        self.0 & (1 << queue as u8) != 0
+        self.0 & (1 << queue as u16) != 0
     }
 }
 
@@ -216,6 +265,10 @@ impl Spec for MainSpec {
         queue.index()
     }
 
+    fn priority(queue: TaskQueue) -> QueuePriority {
+        queue.priority()
+    }
+
     /// The next of the same renderer's own task posted for the earliest
     /// is posted anew.
     fn taken(extra: &mut MainExtra, task: &Queued) {
@@ -251,8 +304,26 @@ pub struct MainThreadScheduler {
     /// (`sync_call`), from 1.
     call_ids: CallIds,
     /// A task for the engine's platform tasks ready waits
-    /// (`platform_task_waker`): V8 posts many at once, from its threads.
-    platform_tasks_posted: std::sync::atomic::AtomicBool,
+    /// (`platform_task_waker`), of each priority: V8 posts many at once,
+    /// from its threads.
+    platform_tasks_posted: PlatformTasksPosted,
+}
+
+/// Whether a task for an engine's platform tasks ready waits in its
+/// thread's queue, of each priority (the main thread's, a worker's).
+#[derive(Debug, Default)]
+pub(crate) struct PlatformTasksPosted {
+    normal: std::sync::atomic::AtomicBool,
+    low: std::sync::atomic::AtomicBool,
+}
+
+impl PlatformTasksPosted {
+    pub(crate) fn of(&self, priority: PlatformTaskPriority) -> &std::sync::atomic::AtomicBool {
+        match priority {
+            PlatformTaskPriority::Normal => &self.normal,
+            PlatformTaskPriority::Low => &self.low,
+        }
+    }
 }
 
 /// The numbers of the calls that wait, from 1.
@@ -387,48 +458,50 @@ impl MainThreadScheduler {
         let _ = self.state.post_at(queue, task, at);
     }
 
-    /// What wakes the main thread for its engine's platform tasks, from any
-    /// thread (`ScriptEngine::set_platform_task_waker`): one task while
-    /// none waits for those ready, one as each delayed one is due.
-    pub(crate) fn platform_task_waker(
-        self: &Arc<Self>,
-    ) -> std::sync::Arc<dyn Fn(Option<Instant>) + Send + Sync> {
+    /// What wakes the main thread for its engine's platform tasks of a
+    /// priority, from any thread (`ScriptEngine::set_platform_task_waker`):
+    /// one task in the queue of that priority while none waits there for
+    /// those ready, one as each delayed one is due.
+    pub(crate) fn platform_task_waker(self: &Arc<Self>) -> dom_api::PlatformTaskWaker {
         let scheduler = Arc::downgrade(self);
-        std::sync::Arc::new(move |at| {
+        std::sync::Arc::new(move |priority, at| {
             let Some(scheduler) = scheduler.upgrade() else {
                 return;
             };
+            let task = InternalTask::PlatformTasks(priority);
             match at {
-                Some(at) => scheduler.post_internal_at(InternalTask::PlatformTasks, at),
+                Some(at) => scheduler.post_internal_at(task, at),
                 None => {
                     if !scheduler
                         .platform_tasks_posted
+                        .of(priority)
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
-                        scheduler.post_internal(InternalTask::PlatformTasks);
+                        scheduler.post_internal(task);
                     }
                 }
             }
         })
     }
 
-    /// The main thread takes the platform tasks' task: those posted from
-    /// now on post another.
-    pub(crate) fn platform_tasks_taken(&self) {
+    /// The main thread takes the task of the platform tasks of `priority`:
+    /// those posted from now on post another.
+    pub(crate) fn platform_tasks_taken(&self, priority: PlatformTaskPriority) {
         self.platform_tasks_posted
+            .of(priority)
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The renderer's own work, a task of its own, after every task posted
     /// before (Blink's `PostTask` to an internal task runner).
     pub(crate) fn post_internal(&self, task: InternalTask) {
-        let _ = self.post(TaskQueue::Internal, MainThreadTask::Internal(task), false);
+        let _ = self.post(task.queue(), MainThreadTask::Internal(task), false);
     }
 
     /// The renderer's own work, a task of its own as `at` comes (Blink's
     /// `PostDelayedTask`, a timer's).
     pub(crate) fn post_internal_at(&self, task: InternalTask, at: Instant) {
-        self.post_at(TaskQueue::Internal, MainThreadTask::Internal(task), at);
+        self.post_at(task.queue(), MainThreadTask::Internal(task), at);
     }
 
     /// The renderer's own work as `at` comes, unless the same is posted
@@ -451,11 +524,12 @@ impl MainThreadScheduler {
             }
             extra.posted_once.retain(|&(posted, _)| posted != task);
             extra.posted_once.push((task, at));
+            let queue = task.queue();
             let task = Queued {
                 task: MainThreadTask::Internal(task),
                 interrupt: false,
             };
-            Some((TaskQueue::Internal, task, Some(at)))
+            Some((queue, task, Some(at)))
         });
     }
 
@@ -1462,6 +1536,65 @@ mod tests {
         assert_eq!(
             scheduler.try_next(TaskQueues::ALL).map(|task| kind(&task)),
             Some(expected_r1)
+        );
+    }
+
+    fn taken(scheduler: &MainThreadScheduler, queues: TaskQueues) -> Vec<String> {
+        std::iter::from_fn(|| scheduler.try_next(queues))
+            .map(|task| kind(&task))
+            .collect()
+    }
+
+    /// The engine's platform tasks of the lower priority wait for every
+    /// other task due, those posted after them too (a DOM task, a timer
+    /// that has come due, the platform tasks of the thread's turn), and
+    /// script paused takes none of them. One task waits for those ready of
+    /// each priority, whatever waits for the other, until the thread takes
+    /// it; a delayed one is of its priority once due.
+    #[test]
+    fn lower_priority_platform_tasks_wait_for_the_other_tasks() {
+        const LOW: &str = "internal PlatformTasks(Low)";
+        const NORMAL: &str = "internal PlatformTasks(Normal)";
+        let (_sender, _compositor, receiver) = channel();
+        let scheduler = &receiver.scheduler;
+        let platform = scheduler.platform_task_waker();
+        let dom = scheduler.dom_task_waker();
+        let due = Instant::now();
+
+        platform(PlatformTaskPriority::Low, None);
+        platform(PlatformTaskPriority::Low, None);
+        dom(1, None);
+        platform(PlatformTaskPriority::Normal, None);
+        platform(PlatformTaskPriority::Normal, None);
+        dom(2, Some(due));
+        assert!(scheduler.try_next(TaskQueues::PAUSED).is_none());
+        assert_eq!(
+            taken(scheduler, TaskQueues::ALL),
+            ["dom 1", NORMAL, "dom 2", LOW]
+        );
+
+        // Neither said taken: no other is posted. Then each for itself.
+        platform(PlatformTaskPriority::Low, None);
+        platform(PlatformTaskPriority::Normal, None);
+        assert!(taken(scheduler, TaskQueues::ALL).is_empty());
+        scheduler.platform_tasks_taken(PlatformTaskPriority::Low);
+        platform(PlatformTaskPriority::Low, None);
+        platform(PlatformTaskPriority::Normal, None);
+        assert_eq!(taken(scheduler, TaskQueues::ALL), [LOW]);
+        scheduler.platform_tasks_taken(PlatformTaskPriority::Normal);
+        platform(PlatformTaskPriority::Low, None);
+        platform(PlatformTaskPriority::Normal, None);
+        assert_eq!(taken(scheduler, TaskQueues::ALL), [NORMAL]);
+
+        // Delayed ones, due by now: each a task of its own, in the queue of
+        // its priority.
+        platform(PlatformTaskPriority::Low, Some(due));
+        platform(PlatformTaskPriority::Low, Some(due));
+        platform(PlatformTaskPriority::Normal, Some(due));
+        dom(3, None);
+        assert_eq!(
+            taken(scheduler, TaskQueues::ALL),
+            [NORMAL, "dom 3", LOW, LOW]
         );
     }
 }

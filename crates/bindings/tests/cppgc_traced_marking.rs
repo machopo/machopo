@@ -178,7 +178,7 @@ fn slot_writes_interleaved_with_marking() {
         }
         drop(garbage);
         // Top of the "event loop": let V8 run marking steps / finalization.
-        data.pump_platform_tasks();
+        data.pump_all_platform_tasks();
 
         let isolate = data.isolate();
         v8::scope_with_context!(let scope, isolate, &context);

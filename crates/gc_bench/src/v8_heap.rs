@@ -49,14 +49,14 @@ impl EventLoop {
         let stats = sizes(data);
         self.peak_committed = self.peak_committed.max(stats.committed_size_bytes);
         self.peak_used = self.peak_used.max(stats.used_size_bytes);
-        data.pump_platform_tasks();
+        data.pump_all_platform_tasks();
     }
 
     /// Runs the tasks V8 posted until none is left, then measures.
     fn finish(&mut self, data: &mut V8PerIsolateData) {
         // Bounded: a heap that keeps posting is a bug the numbers show.
         for _ in 0..10_000 {
-            if !data.pump_platform_tasks() {
+            if !data.pump_all_platform_tasks() {
                 break;
             }
         }
