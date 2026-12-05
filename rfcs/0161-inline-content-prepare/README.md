@@ -1,8 +1,9 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：👍 已接受：2026-12-05（第 1 段的方向；其餘各段開始前決定）
+- 狀態：🚧 已排程：2026-12-05（第 1 段）
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -67,21 +68,33 @@ TipTap 的兩步（換新的 DOM、全選改粗體）都把整份文件重新 sh
 
 ### 第 1 段：字詞拼回一段
 
-現在的流程（`text::shape::shape_words`）：`collect_word_ranges` 把 segment 在每個空白的前後切開（空白自己也是一個「字」），存成一個 `Vec`；每個字算雜湊、查 `Words`、比對文字；命中的把它的 `HarfGlyph` 複製到 run 的暫存裡、每個 glyph 的 cluster 加上位移（`WordRuns::push`，先用 `joins` 看空白兩邊要不要一起重新 shaping）；一個 run 收完，`flush` 呼叫 `push_run`，`process_shaped_clusters` 再把 `HarfGlyph` 換算成 `ShapedGlyph` 和 `ShapedCluster`（照 CSS 的單位、標上空白、斷點的旗標）。TipTap 一個 iteration 約 49 萬 byte，估計十幾萬個字（含空白；沒有數過），每個字付一次這些。
+原本的流程（`text::shape::shape_words`）：`collect_word_ranges` 把 segment 在每個空白的前後切開（空白自己也是一個「字」），存成一個 `Vec`；每個字算雜湊、查 `Words`、比對文字；命中的把它的 `HarfGlyph` 複製到 run 的暫存裡、每個 glyph 的 cluster 加上位移（`WordRuns::push`，先用 `joins` 看空白兩邊要不要一起重新 shaping）；一個 run 收完，`flush` 呼叫 `push_run`，`process_shaped_clusters` 再把 `HarfGlyph` 換算成 `ShapedGlyph` 和 `ShapedCluster`（照 CSS 的單位、標上空白、斷點的旗標）。TipTap 一個 iteration 約 49 萬 byte，估計十幾萬個字（含空白；沒有數過），每個字付一次這些。
 
-三個做法：
+考慮過三個做法：
 
-- **A1：讓接起來便宜**。字詞快取存換算好的 `ShapedGlyph` 和 `ShapedCluster`（位置相對於字的開頭），接到段落上是複製加位移，不再對整個 run 跑 `process_shaped_clusters`；單一個空白不查雜湊表（每個字型和大小的空白只有一種結果，跟著 run 留著）；`collect_word_ranges` 不配置，邊走邊給。要處理的：空白兩邊要一起重新 shaping 的（`Join::Last`、`LastTwo`）得把已經接上的收回來；cluster 的旗標裡看得到相鄰字元的那幾個（safe to break、safe to concat）在字的邊界上要和整段 shaping 的一樣。
+- **A1：讓接起來便宜**（選這個，「已決定的事項」第 1 條）。
 - **A2：長的段落整段交給 harfrust**，照 Chrome。同一天的實驗：把字詞那條路關掉，TipTap 77.3 → 95.2 ms（+17.9），其他 19 個 suite 在雜訊範圍內。整段那條路現在比較貴：harfrust 自己約 8 ms（RFC 0160 取樣時 7.8），其餘是每個 grapheme 選字型和把結果轉成 run。要它比 A1 好，得把那條路降到只比 harfrust 多一點，底是 8 ms。
 - **A3：加大段落快取**。不在範圍內（見上）。
 
-2026-12-05 決定：A1（「已決定的事項」第 1 條）。字都在快取裡時不需要 shaper，底比 A2 低；A2 的 8 ms 是 Chrome 現在付的。A1 的風險在「做好的結果接起來和整段 shaping 一樣」，這件事已經有交叉檢查守著（debug build 每次用到字詞快取都整段再 shaping 一次比對）。
+做成的樣子：
+
+- **字詞快取存做好的結果**。`Words` 的一筆（`Word`）存 `ShapedGlyph` 和 `ShapedCluster`，就是 `ShapedText` 裡的樣子（換算成 px、標好旗標），只是 cluster 的 byte、字元、glyph 的範圍從這個字（字裡每個字型的那一段，`WordRun`）自己的開頭算。字第一次 shaping 時用同一個 `process_shaped_clusters` 換算，再把範圍減掉字的開頭。
+- **接到段落上是複製加位移**（`append_word`）：glyph 整段複製，cluster 的三個範圍各加上字在段落裡的位置。`WordRuns` 直接寫進 `ShapedText` 的 `glyphs` 和 `clusters`，沒有中間的暫存；run 結束時（`flush`）只記 run 自己的那一筆（`ShapedText::close_run`），不再換算。
+- **為什麼 cluster 可以照抄**：cluster 的旗標（空白、強制換行、soft hyphen、default ignorable）都只看字元本身；「這個 cluster 之後是不是 grapheme 的結尾」要看後面的字元，但 segment（`itemize`）、字（`WordRanges`）和字裡每個字型的那一段都只在 grapheme 的邊界切開，字後面一定是 grapheme 的開頭或文字的結尾，所以也只由字自己的文字決定。`append_word` 用 debug assert 守著這個前提。
+- **空白兩邊要一起重新 shaping 時**（`Join::Last`、`LastTwo`）：把 `ShapedText` 的 glyph 和 cluster 切回那個字開始的地方（`RunWord` 記著），把合起來的範圍 shaping 一次、直接換算進去。
+- **單一個空白每個 segment 只查一次**（`SpaceWord`）：一個 segment 的字都在同一個樣式和選項底下，空白查到之後留一份，之後不再算雜湊。
+- **字帶著字型的 `space_reach` 的號碼**（`WordRun::reach`、`Words::reach`），不每次照字型查一次雜湊表。
+- **切字不配置**（`WordRanges`）：一次給一個字；看字元的 byte offset 上是不是空白的那個 byte，不解 UTF-8。
+- **`Words` 的雜湊表的值是 `SmallVec<[Word; 1]>`**：一個雜湊底下通常只有一個字，直接放在表裡，少一次指標。
+- 順帶的兩項（不在字詞那條路上，同一個入口）：沒命中段落快取時分析的結果搬進 `ShapedText`，不再複製一份；`ShapedText` 的 `glyphs` 和 `clusters` 先照字元數留好空間。
 
 對照 Chromium：`HarfBuzzShaper` 以 item 為單位整段 shaping；它的 shape cache 只收短的文字，長的每次重做。以字為單位接起來的路這次在讀到的部分沒有看到（舊的 `CachingWordShaper` 是以字為單位的，現在還有沒有用沒有核對）。
 
 ### 第 2 段：段落快取不命中時的分析
 
 TipTap 5.7 ms，其中 `analyze_with_char_rules` 自己 3.7 ms（RFC 0160 之後 emoji、script、grapheme 的三條不查表的路都走得到，剩下的是每個字元填 `CharInfo`、斷行的規則、bidi）。Chrome 在這一步幾乎不花時間；RFC 0160 核對過它用 `LazyLineBreakIterator` 排到才算斷行的機會，`SegmentText` 對 8-bit 字串有沒有快路這次沒讀到原文（`details.md` 的「和 Chrome 的對照」）。
+
+第 1 段的計時裡另外看到：每次分析都重新向 ICU 的資料要一次斷行用的東西（`zerotrie` 的查找和 `with_southeast_asian_lstms`，在那個計時裡約佔一成），Speedometer 的取樣上是不是也這麼多，這一段開始時對到行確認。
 
 候選：字詞快取的一筆帶著那個字的分析結果（字裡面的 `CharInfo` 只和字自己的文字有關的部分），段落的分析只算字的邊界上的；或把斷行的機會改成排到才算。兩個都動到 `ShapedText::analysis` 的形狀和 `layout` 讀它的地方，開始前對到行再列選項。
 

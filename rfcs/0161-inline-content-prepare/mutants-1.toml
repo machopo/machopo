@@ -1,0 +1,269 @@
+# Mutation test of putting kept words back together as a paragraph: a kept
+# word's glyphs and clusters copied in where it is, the space looked up once
+# a segment, a word's font's reach kept with it, words split one at a time:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-1.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "shape"]
+timeout = 600
+
+[[mutant]]
+name = "copy: a kept word's clusters keep the bytes of where it was first"
+file = "crates/text/src/shape/mod.rs"
+from = '''            text_range: at(&c.text_range, byte),'''
+to = '''            text_range: at(&c.text_range, 0),'''
+
+[[mutant]]
+name = "copy: a kept word's clusters are moved by bytes, not characters"
+file = "crates/text/src/shape/mod.rs"
+from = '''            char_range: at(&c.char_range, ch),'''
+to = '''            char_range: at(&c.char_range, byte),'''
+
+[[mutant]]
+name = "copy: a kept word's clusters keep its own glyph numbers"
+file = "crates/text/src/shape/mod.rs"
+from = '''            glyph_range: at(&c.glyph_range, glyph),'''
+to = '''            glyph_range: at(&c.glyph_range, 0),'''
+
+[[mutant]]
+name = "copy: a kept word's glyphs are left out"
+file = "crates/text/src/shape/mod.rs"
+from = '''    shaped.glyphs.extend_from_slice(word.glyphs);'''
+to = '''    let _ = word.glyphs;'''
+
+[[mutant]]
+name = "keep: a word is kept with the bytes of where it was shaped"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    cluster.text_range = from(&cluster.text_range, byte);'''
+to = '''                    cluster.text_range = from(&cluster.text_range, 0);'''
+
+[[mutant]]
+name = "keep: a word is kept with the characters of where it was shaped"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    cluster.char_range = from(&cluster.char_range, ch);'''
+to = '''                    cluster.char_range = from(&cluster.char_range, 0);'''
+
+[[mutant]]
+name = "keep: a word's second font's glyphs are numbered from the word's first"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    cluster.glyph_range = from(&cluster.glyph_range, glyph);'''
+to = '''                    cluster.glyph_range = from(&cluster.glyph_range, 0);'''
+
+[[mutant]]
+name = "keep: a word is scaled without the text's scale"
+file = "crates/text/src/shape/mod.rs"
+from = '''                let scale_factor = units_scale(&font, style.font_size * scale);'''
+to = '''                let scale_factor = units_scale(&font, style.font_size);'''
+
+[[mutant]]
+name = "join: the clusters of the words shaped again stay"
+file = "crates/text/src/shape/mod.rs"
+from = '''                clusters.truncate(start.cluster);'''
+to = '''                let _ = start.cluster;'''
+
+[[mutant]]
+name = "join: the glyphs of the words shaped again stay"
+file = "crates/text/src/shape/mod.rs"
+from = '''                glyphs.truncate(start.glyph);'''
+to = '''                let _ = start.glyph;'''
+
+[[mutant]]
+name = "join: the words shaped again are scaled without the text's scale"
+file = "crates/text/src/shape/mod.rs"
+from = '''                let scale_factor = units_scale(font, self.style.font_size * self.scale);'''
+to = '''                let scale_factor = units_scale(font, self.style.font_size);'''
+
+[[mutant]]
+name = "join: the words shaped again are given the last word's characters only"
+file = "crates/text/src/shape/mod.rs"
+from = '''                let chars = start.char_idx..char_range.end;'''
+to = '''                let chars = char_range.start..char_range.end;'''
+
+[[mutant]]
+name = "join: a run's first two words shaped as one cut back to the text's start"
+file = "crates/text/src/shape/mod.rs"
+from = '''                        glyph: pending.glyph_start,
+                        cluster: pending.cluster_start,'''
+to = '''                        glyph: 0,
+                        cluster: 0,'''
+
+[[mutant]]
+name = "join: a run's first word starts at the text's first glyph and cluster"
+file = "crates/text/src/shape/mod.rs"
+from = '''                glyph: glyph_start,
+                cluster: cluster_start,
+                byte: byte_range.start,'''
+to = '''                glyph: 0,
+                cluster: 0,
+                byte: byte_range.start,'''
+
+[[mutant]]
+name = "join: a word after the first starts where the run does"
+file = "crates/text/src/shape/mod.rs"
+from = '''                        glyph: self.shaped.glyphs.len(),
+                        cluster: self.shaped.clusters.len(),'''
+to = '''                        glyph: pending.glyph_start,
+                        cluster: pending.cluster_start,'''
+
+[[mutant]]
+name = "run: a run's clusters start at the text's first"
+file = "crates/text/src/shape/mod.rs"
+from = '''                &pending.coords,
+                pending.cluster_start,'''
+to = '''                &pending.coords,
+                0,'''
+
+[[mutant]]
+name = "space: any word that starts with a space is the space looked up"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if word_text == " "
+            && let Some(word) = &space_word
+        {'''
+to = '''        if space
+            && let Some(word) = &space_word
+        {'''
+
+[[mutant]]
+name = "space: any kept word of one run is taken for the space"
+file = "crates/text/src/shape/mod.rs"
+from = '''            if word_text == " "
+                && let [wr] = word.runs
+            {'''
+to = '''            if !word_text.is_empty()
+                && let [wr] = word.runs
+            {'''
+
+[[mutant]]
+name = "space: the space looked up is put in as a word's later part"
+file = "crates/text/src/shape/mod.rs"
+from = '''                words.reach(word.reach),
+                true,
+                true,
+                false,'''
+to = '''                words.reach(word.reach),
+                false,
+                true,
+                false,'''
+
+[[mutant]]
+name = "space: the space looked up is not said to be a space"
+file = "crates/text/src/shape/mod.rs"
+from = '''                words.reach(word.reach),
+                true,
+                true,
+                false,'''
+to = '''                words.reach(word.reach),
+                true,
+                false,
+                false,'''
+
+[[mutant]]
+name = "space: the space looked up is not counted"
+file = "crates/text/src/shape/mod.rs"
+from = '''                false,
+            );
+            reused = reused.saturating_add(1);
+            continue;'''
+to = '''                false,
+            );
+            reused = reused.saturating_add(0);
+            continue;'''
+
+[[mutant]]
+name = "reach: a kept word joins by the first font's reach"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    words.reach(wr.reach),'''
+to = '''                    words.reach(0),'''
+
+[[mutant]]
+name = "reach: a word is kept with the first font's reach"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    reach: reach_id,'''
+to = '''                    reach: 0,'''
+
+[[mutant]]
+name = "reach: the space looked up joins by the first font's reach"
+file = "crates/text/src/shape/mod.rs"
+from = '''                words.reach(word.reach),
+                true,'''
+to = '''                words.reach(0),
+                true,'''
+
+[[mutant]]
+name = "reach: every font's reach is the first one's"
+file = "crates/text/src/shape/words.rs"
+from = '''        self.reaches.get(id as usize).unwrap_or(&SpaceReach::Across)'''
+to = '''        self.reaches.first().unwrap_or(&SpaceReach::Across)'''
+
+[[mutant]]
+name = "reach: a font's number is one past its reach"
+file = "crates/text/src/shape/words.rs"
+from = '''            let id = u32::try_from(self.reaches.len()).unwrap_or(u32::MAX);'''
+to = '''            let id = u32::try_from(self.reaches.len().saturating_add(1)).unwrap_or(u32::MAX);'''
+
+[[mutant]]
+name = "split: no word starts after a space"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);'''
+to = '''        let split = grapheme_start && (space || self.is_obj || self.prev_obj);'''
+
+[[mutant]]
+name = "split: no word starts at a space"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);'''
+to = '''        let split = grapheme_start && (self.prev_space || self.is_obj || self.prev_obj);'''
+
+[[mutant]]
+name = "split: no word starts after an object"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);'''
+to = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj);'''
+
+[[mutant]]
+name = "split: no word starts at an object"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);'''
+to = '''        let split = grapheme_start && (space || self.prev_space || self.prev_obj);'''
+
+[[mutant]]
+name = "split: a word starts inside a grapheme cluster"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);'''
+to = '''        let split = space || self.prev_space || self.is_obj || self.prev_obj;'''
+
+[[mutant]]
+name = "split: the character before is always taken for a space's"
+file = "crates/text/src/shape/mod.rs"
+from = '''        self.prev_space = space;
+        split'''
+to = '''        self.prev_space = true;
+        split'''
+
+[[mutant]]
+name = "split: a word starts at the character's number, not its byte"
+file = "crates/text/src/shape/mod.rs"
+from = '''                self.byte = chars[idx].byte_offset as usize;'''
+to = '''                self.byte = idx;'''
+
+[[mutant]]
+name = "split: a segment's first character is not taken in"
+file = "crates/text/src/shape/mod.rs"
+from = '''            let _ = ranges.splits_before(text, chars, ranges.ch);'''
+to = '''            let _ = (text, chars);'''
+
+[[mutant]]
+name = "split: the last word ends a character short"
+file = "crates/text/src/shape/mod.rs"
+from = '''        Some((start_byte..self.byte_end, start_char..self.char_end))'''
+to = '''        Some((start_byte..self.byte_end, start_char..self.char_end.saturating_sub(1)))'''
+
+[[mutant]]
+name = "room: no room for glyphs up front"
+file = "crates/text/src/shape/mod.rs"
+from = '''            glyphs: Vec::with_capacity(chars),'''
+to = '''            glyphs: Vec::new(),'''
+
+[[mutant]]
+name = "room: no room for clusters up front"
+file = "crates/text/src/shape/mod.rs"
+from = '''            clusters: Vec::with_capacity(chars),'''
+to = '''            clusters: Vec::new(),'''

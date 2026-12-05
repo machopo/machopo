@@ -12,11 +12,12 @@ use std::ops::Range;
 use fontique::Script;
 use read_fonts::FontRef;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use smallvec::SmallVec;
 
 use crate::fonts::SelectedFont;
 
 use super::space::{SpaceReach, asks_for_rare_features, space_reach};
-use super::{FontFeature, HarfGlyph, ShapeStyle};
+use super::{FontFeature, ShapeStyle, ShapedCluster, ShapedGlyph};
 
 /// Longest word cached (in Unicode scalar values); longer words rarely repeat.
 pub(crate) const MAX_WORD_CHARS: usize = 32;
@@ -32,11 +33,15 @@ const MAX_OPTIONS: usize = 1 << 12;
 /// does), and shaping options.
 pub(crate) struct Words {
     pub(crate) enabled: bool,
-    buckets: FxHashMap<u64, Vec<Word>>,
+    /// By the hash of a word's key. Two words under one hash are rare: the
+    /// first is in the table itself, not behind another pointer.
+    buckets: FxHashMap<u64, SmallVec<[Word; 1]>>,
     word_count: usize,
     hasher: FxBuildHasher,
     options: FxHashMap<OptionsKey, u32>,
-    fonts: FxHashMap<(u64, u32), SpaceReach>,
+    /// Where in `reaches` a font's is.
+    fonts: FxHashMap<(u64, u32), u32>,
+    reaches: Vec<SpaceReach>,
     pub(crate) reused: usize,
     pub(crate) shaped: usize,
     pub(crate) joined: usize,
@@ -47,16 +52,30 @@ struct Word {
     text: Box<str>,
     style: u32,
     runs: Box<[WordRun]>,
-    glyphs: Box<[HarfGlyph]>,
+    glyphs: Box<[ShapedGlyph]>,
+    clusters: Box<[ShapedCluster]>,
 }
 
-/// One single-font run within a cached shaped word.
+/// A cached word: its runs, and the glyphs and clusters they are ranges of.
+pub(crate) struct ShapedWord<'a> {
+    pub(crate) runs: &'a [WordRun],
+    pub(crate) glyphs: &'a [ShapedGlyph],
+    pub(crate) clusters: &'a [ShapedCluster],
+}
+
+/// One single-font run within a cached shaped word. Its glyphs and clusters
+/// are as a shaped text holds them, scaled and flagged, with the clusters'
+/// ranges from the run's own first byte, character and glyph: a word met
+/// again is copied into the text it is in.
 pub(crate) struct WordRun {
     pub(crate) font: SelectedFont,
     pub(crate) bytes: usize,
     pub(crate) chars: usize,
     pub(crate) glyphs: Range<usize>,
+    pub(crate) clusters: Range<usize>,
     pub(crate) coords: Box<[i16]>,
+    /// Its font's [`Words::reach`].
+    pub(crate) reach: u32,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -79,6 +98,7 @@ impl Default for Words {
             hasher: FxBuildHasher,
             options: FxHashMap::default(),
             fonts: FxHashMap::default(),
+            reaches: Vec::new(),
             reused: 0,
             shaped: 0,
             joined: 0,
@@ -140,18 +160,27 @@ impl Words {
         id
     }
 
-    /// Computes (and caches) how far shaping with `font` reaches across a space.
-    pub(crate) fn reach(&mut self, font: &SelectedFont) -> &SpaceReach {
+    /// Computes (and caches) how far shaping with `font` reaches across a
+    /// space: the number [`Words::reach`] gives it for, which a cached word
+    /// keeps in place of looking its font up each time it is met.
+    pub(crate) fn reach_id(&mut self, font: &SelectedFont) -> u32 {
         let key = (font.blob.id(), font.index);
-        self.fonts.entry(key).or_insert_with(|| {
-            FontRef::from_index(font.blob.data(), font.index)
-                .map_or(SpaceReach::Across, |face| space_reach(&face))
+        *self.fonts.entry(key).or_insert_with(|| {
+            // As many as fonts, each a font file in memory: far fewer than
+            // `u32::MAX`.
+            let id = u32::try_from(self.reaches.len()).unwrap_or(u32::MAX);
+            self.reaches.push(
+                FontRef::from_index(font.blob.data(), font.index)
+                    .map_or(SpaceReach::Across, |face| space_reach(&face)),
+            );
+            id
         })
     }
 
-    /// Returns the previously computed [`SpaceReach`] for `font`, if known.
-    pub(crate) fn known_reach(&self, font: &SelectedFont) -> Option<&SpaceReach> {
-        self.fonts.get(&(font.blob.id(), font.index))
+    /// The [`SpaceReach`] [`Words::reach_id`] numbered `id`.
+    pub(crate) fn reach(&self, id: u32) -> &SpaceReach {
+        // A number is of a reach pushed, and both go when the words do.
+        self.reaches.get(id as usize).unwrap_or(&SpaceReach::Across)
     }
 
     fn hash_key(&self, options: u32, text: &str, style: u32) -> u64 {
@@ -162,18 +191,17 @@ impl Words {
         state.finish()
     }
 
-    pub(crate) fn get(
-        &self,
-        options: u32,
-        text: &str,
-        style: u32,
-    ) -> Option<(&[WordRun], &[HarfGlyph])> {
+    pub(crate) fn get(&self, options: u32, text: &str, style: u32) -> Option<ShapedWord<'_>> {
         let hash = self.hash_key(options, text, style);
         let bucket = self.buckets.get(&hash)?;
         bucket
             .iter()
             .find(|w| w.options == options && w.style == style && &*w.text == text)
-            .map(|w| (&*w.runs, &*w.glyphs))
+            .map(|w| ShapedWord {
+                runs: &w.runs,
+                glyphs: &w.glyphs,
+                clusters: &w.clusters,
+            })
     }
 
     pub(crate) fn insert(
@@ -182,7 +210,8 @@ impl Words {
         text: &str,
         style: u32,
         runs: Vec<WordRun>,
-        glyphs: &[HarfGlyph],
+        glyphs: &[ShapedGlyph],
+        clusters: &[ShapedCluster],
     ) {
         if self.word_count >= MAX_WORDS {
             self.buckets.clear();
@@ -195,6 +224,7 @@ impl Words {
             style,
             runs: runs.into(),
             glyphs: glyphs.into(),
+            clusters: clusters.into(),
         });
         self.word_count = self.word_count.saturating_add(1);
     }
@@ -204,5 +234,6 @@ impl Words {
         self.word_count = 0;
         self.options.clear();
         self.fonts.clear();
+        self.reaches.clear();
     }
 }
