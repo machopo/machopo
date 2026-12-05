@@ -37,6 +37,7 @@ rfcs/
 - **`details.md`**：支撐 `README.md` 的細節：實測紀錄、和其他實作（Chromium、V8、wasmtime…）的逐項比較、沒選的做法的完整分析、留給之後參考的研究、參考資料。
 - **`progress.md`**：排程（開始實作）時從範本複製。每一步的狀態、驗收（測了什麼、怎麼驗證）、做過的檢查（mutation test、手動確認、找到的 bug）和測試數字；怎麼更新見 `docs/README.md` 的「完成一步時」。目前仍然成立的限制不寫在這裡，寫在 `docs/limitations.md`。
 - **待釐清的問題**（需要時，例如 `0001-wasm-scripts/wasmtime-questions.md`）：實作前要用原型回答的問題，每題寫為什麼重要、目前知道什麼、怎麼釐清、狀態。一題有了結論就併進 `README.md` 或 `details.md`，這裡只留結論和指過去的位置。
+- **mutation spec**（`test.py mutate` 的 TOML）：做的時候放在同一個資料夾，RFC 做完時刪掉，結果留在 `progress.md`（`docs/testing.md` 的「Mutation test」）。2026-12-05 之前做完的 RFC 的 spec 也在那一天刪了，`progress.md` 裡寫到的 spec 路徑在 `e6c33666` 和它之前的歷史裡找得到。
 - 圖或原型程式需要的話也放在同一個資料夾，原型不合併。RFC 做完時，結論都寫進文件之後，原型可以刪掉（寫明在哪個 commit 找得到），還有用的移到需要它的 RFC。
 - **`pre-rfcs/`** 不是 RFC：MVP 時期的規劃、各階段的設計和進度，2026-10-04 起凍結（見它的 README）。
 

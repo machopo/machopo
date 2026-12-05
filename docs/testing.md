@@ -90,7 +90,7 @@ paint 的快取另外由測試的 harness 守著（`paint` 的 `paint_controller
 
 暫時弄壞實作，確認有測試失敗；沒抓到的補測試，或說明為什麼是等價的。
 
-- **用 `python3 scripts/test.py mutate <spec>` 跑**：spec 是 TOML，列出每條 mutation（檔案、原文、改成什麼）和要跑的測試指令，格式見 `test.py mutate -h`。spec 放在那份 RFC 的資料夾，之後要重跑或補一條時照樣用。下面幾條它都會做：
+- **用 `python3 scripts/test.py mutate <spec>` 跑**：spec 是 TOML，列出每條 mutation（檔案、原文、改成什麼）和要跑的測試指令，格式見 `test.py mutate -h`。spec 是做那份 RFC 時的工作檔：放在它的資料夾，RFC 還在做的時候重跑或補一條照樣用，RFC 做完時刪掉（`docs/README.md` 的「一份 RFC 做完時」）。它綁的是程式碼的原文，程式一改就套不上，留不住：留下來的是它逼出來的測試，和 `progress.md` 裡的紀錄。下面幾條它都會做：
   - **先確認原本的程式通過**每個測試指令：不然編不過或本來就失敗時，每一條都會被當成「抓到」。
   - **原文在檔案裡要剛好出現一次**，不對就在動任何檔案之前停下。
   - 結果分成抓到、卡住（超過 spec 的 `timeout`，連同底下的 process 一起結束，也算抓到）、沒抓到和編不過。**編不過不算抓到**：mutation 要編得過才測得到東西，改寫那一條。
