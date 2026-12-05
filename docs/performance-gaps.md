@@ -111,13 +111,15 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 946.7 ms、Chrome 677.9 ms；�
 依估計的影響排（2026-12-05 的取樣）。GC、bindings、JS 的設定、DOM、style 各做過一到兩輪：
 
 1. **文字**（取樣的時候 +114 ms，TipTap 一個 suite +72；之後做過一輪，剩 +50 ms，TipTap +30）：慢的不在 shaping 本身（harfrust 加字詞 cache 5 對 HarfBuzz 13 ms），在它外面的事。那一輪做了：段落 cache 命中時不分析；Linux 上 Liberation Sans（Arial、Helvetica 對到的）能以字為單位 shaping，字詞 cache 用得上；簡單的文字分析時不查 emoji、script、grapheme 的表；找第一個可用字型的結果留著。20 個 suite 合計 −57 ms（−6.3%），TipTap 118.5 → 77.3 ms。剩下的：
-   - 斷行、fragment、內容寬度 30 對約 14 ms。
+   - 照階段分（每個樣本算給 stack 上最外面的階段；不含 canvas 的文字）：準備行內內容（收集、分析、shaping）54 對 22 ms，其中 TipTap 35 對 12；算最小和最大內容寬度 7.5 對 4.4；排成行（斷行、建行、fragment）23 對 18.5，多的都在 TipTap（10 對 4.5），其他 19 個 suite 合計 12.8 對 14.0。差距大半在準備，不在斷行。
+   - TipTap 的準備裡，把字詞 cache 裡的字拼回一段 18 ms（harfrust 只有 0.5 ms）；Chrome 整段交給 HarfBuzz 是 8.4 ms。把字詞那條路關掉、整段交給 harfrust 量過，TipTap 反而多 18 ms。
+   - 其他 19 個 suite 的準備 19 ms 裡，shaping（多半命中段落 cache）5.5 ms，其餘是每次重建行內內容都重做的：每個 span 的樣式換成 shaping 的樣式、從字型的表讀 metrics（各約 2.4 ms）、比對 cache 的 key、配置。
    - 分析 12 對不到 1 ms：大半在 TipTap，段落 cache 不命中的段落每個字元還是走一次（Chrome 不事先算斷行的機會和 grapheme 的邊界，排到才算）。
    - `InlineContent::new` 自己和配置、複製 19 對約 10 ms。
    - canvas 的 `measureText` 6 對 0.4 ms：每次把每個 glyph 的外框讀一遍算墨水的範圍。
    - 以字為單位 shaping 時每個字查 cache、接 glyph、組 cluster 的成本 18 對 14 ms。
    - 一次修改之後重新收集行內內容的 block，用計數量過：TipTap 以外的 19 個 suite 裡 55% 的文字是「新的 block、文字看過」（framework 重做 DOM），段落 cache 幾乎都命中；同一個 block 只改了一部分文字的不到 1%。TipTap 的兩步都把整份文件（244 KB）重新 shaping（一步換新的 DOM，一步全選改粗體），Chrome 也是。所以 Blink 在 block 上沿用沒變的 item 的 `ShapeResult` 那一套，在這裡幾乎用不到。
-   - 斷行和算內容寬度做的次數比收集的多：19 個 suite 斷行的文字是收集的 2.1 倍（NewsSite 2.6 倍以上），算內容寬度的 1.8 倍，原因還沒查。
+   - 斷行和算內容寬度做的次數比收集的多（19 個 suite 斷行的文字是收集的 2.1 倍，算內容寬度的 1.8 倍），用計數查過：TipTap 的每一段都被問內容寬度是 `body`（flex）要 item 的 min-content 寬度，Chrome 也算；真的排版時 inline 的 measure 每次都先算內容寬度，寬度不由內容決定的 box 用不到（Blink 的一般 block 不算）；NewsSite 的重斷行是 flex 的 item 在兩個寬度各排一次，taffy 為什麼這樣還沒查。這幾項的上限都小（見上面照階段分的數字）。
 2. **JS**（+65 ms）：每個函式各慢 1.2 到 1.5 倍，是 V8 的 build（沒有 PGO），不重編 V8 就沒有可以做的。
 3. **DOM 和 bindings**（合計 +57 ms）：binding 每次呼叫剩下的固定成本是進出 callback 存的暫存器、型別的 tag 不是編譯期的常數（這兩項寫法上還能拿掉）、unwrap 比 tag、cage 的檢查、`read_weak` 的 barrier（unwrap 照 Blink 的 `ToWrappableUnsafe` 不比要改 `bindings` 的 `unsafe` 論證）；V8 那一側還有兩個 front（會跑 script 的呼叫在另一個上面跑），可以併成一個。DOM 那一側：照 id 查屬性（`attribute_value_by_id`）、插入時的連結、名稱的查找（每次呼叫用名稱的文字查固定名稱表）、`cssText`、`innerHTML` 的序列化、`style` 的宣告的解析、`matches` 的 selector、`textContent`（blink_perf 上各是 Chrome 的 1.7 到 3.2 倍）。**DOM 的資料怎麼配置也在這裡**：取樣算在 GC 的約 10 ms 是配置，`HeapVector` 和它的 store 每次兩個物件（Blink 的屬性存在元素的陣列裡），屬性和文字節點各一次 `alloc_at`。
 4. **style**（+31 ms，2026-11-10 是 +78）：單執行緒的比對、快取和直接套用 cascade 做完之後剩下的。再下去是侵入性高的：`ComputedStyle` 全部分組（對齊 Chromium `ComputedStyleBase` 的 `DataRef` 群組與 `MatchedPropertiesCache` partial hit）、規則級增量重比對，或 SoA 投影＋多執行緒平行化。

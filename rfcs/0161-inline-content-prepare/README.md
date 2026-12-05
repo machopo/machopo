@@ -1,0 +1,156 @@
+# RFC 0161：行內內容的準備
+
+- 開始日期：2026-12-05
+- 狀態：👍 已接受：2026-12-05（第 1 段的方向；其餘各段開始前決定）
+- 細節：`details.md`
+
+## 摘要
+
+[RFC 0160](../0160-text-shaping-reuse/README.md) 做完之後，Speedometer 上文字還比 Chrome 多約 42 ms（每個 iteration 88 對 45 ms，不含 canvas 的文字）。照階段分，多的 32 ms 在「準備」：`InlineContent::new` 收集文字、分析、shaping，54 對 22 ms；排成行（斷行、建行、fragment）只在 Editor-TipTap 上多 5.5 ms，其他 19 個 suite 合計不比 Chrome 多；算內容寬度多 3 ms。
+
+準備裡最大的一項是把字詞快取裡的字拼回一段：TipTap 上 18 ms，其中真的在 shaping 的（harfrust）只有 0.5 ms，而 Chrome 把同樣的文字整段交給 HarfBuzz 只要 8.4 ms。這份 RFC 分段處理準備裡的三件事：字詞拼回一段的成本、沒命中段落快取時的分析、每次重建行內內容時重讀的字型 metrics 和重建的樣式；排成行和內容寬度量過，放在最後、量了再決定做不做。
+
+## 動機
+
+2026-12-05 的取樣，照階段分（`details.md` 的「照階段分」）：
+
+| 每個 iteration，ms | machopo：Editor-TipTap | Chrome：Editor-TipTap | machopo：其他 19 個 | Chrome：其他 19 個 |
+| --- | --- | --- | --- | --- |
+| 準備（收集、分析、shaping） | 35.4 | 12.2 | 19.0 | 10.1 |
+| 最小和最大內容寬度 | 4.7 | 3.3 | 2.8 | 1.1 |
+| 排成行（斷行、建行、fragment） | 10.0 | 4.5 | 12.8 | 14.0 |
+| 其他 | 0.4 | | 2.3 | |
+| 合計 | 50.5 | 20.0 | 37.0 | 25.2 |
+
+RFC 0160 收尾時留下兩個問題，原本以為下一步是斷行和內容寬度；同一天加臨時的計數查了（`details.md` 的「誰問內容寬度、為什麼重斷行」），答案是：
+
+1. TipTap 的每一段都被問內容寬度，是頁面的 `body`（`display: flex`）要 item 的 min-content 寬度；Chrome 也算（3.3 ms）。這不是多做的。
+2. 真的排版時 `compute_inline` 的 measure 每次都先算內容寬度，一般的 block 用不到（Blink 的一般 block 不算，讀原始碼核對過）。這是多做的，但內容寬度整類只比 Chrome 多 3 ms。
+3. NewsSite 同一份內容斷行兩次，是 flex 的 item 在兩個寬度各排一次。排成行在這 19 個 suite 上已經不比 Chrome 多。
+
+所以差距不在那裡，在準備。準備裡面（`details.md` 的「準備裡面」）：
+
+- **TipTap（35.4 ms）**：`shape_words` 18.1 ms：把每個字從字詞快取拿出來、接到 run 上、再把 run 的 glyph 換算成 cluster（`WordRuns::push` 3.4、`flush` 5.6、它自己 7.5），harfrust 0.5 ms。分析 5.7 ms（段落快取不命中，每個字元走一次）。`InlineContent::new` 自己 3.8 ms。
+- **其他 19 個 suite（18.9 ms）**：段落快取多半命中，`shape_with_line_breaks` 只有 5.5 ms；其餘 13 ms 是每次重建行內內容都重做的事：每個 span 的樣式換成 shaping 的樣式（2.4 ms）、從字型的表讀 metrics（`selected_font_metrics`、`run_metrics`，2.4 ms）、比對快取的 key、配置。
+
+TipTap 的兩步（換新的 DOM、全選改粗體）都把整份文件重新 shaping，Chrome 也是（RFC 0160 的 `details.md`）：這裡比的是「一段文字從頭準備一次要多久」，不是重用。
+
+目標：
+
+- 以字為單位 shaping、字都在快取裡時，一段文字的準備不比整段交給 shaper 貴：TipTap 的 `shape_words` 從 18 ms 降到 Chrome 整段 shaping 的 8 ms 上下或更少。
+- 段落快取不命中時，分析的成本降下來（TipTap 5.7 ms；Chrome 不到 1 ms）。
+- 重建行內內容時，字型和樣式沒變的不重讀字型的表、不重建 shaping 的樣式。
+- shaping 和排版的結果不變：每一段都靠 debug build 的交叉檢查和既有的 reftest、WPT 守著。
+
+不在範圍內：
+
+- 加大段落快取讓 TipTap 命中：RFC 0083 和 RFC 0160 都決定不做，Chrome 也不快取長的段落。
+- 在 block 上留住上一次的 shaping 結果：RFC 0160 量過，Speedometer 上幾乎用不到。
+- canvas 的 `measureText`（約 6 ms，在 `raster::ink_bounds`）。
+- taffy 的 flex 為什麼在兩個寬度各排一次：要改 fork，另外處理。
+
+這份 RFC 不對應 `docs/limitations.md` 的限制；現況記在 `docs/performance-gaps.md`。
+
+## 設計概要
+
+網頁看不到差別：同樣的文字、字型和樣式，shaping 和排版的結果和現在完全一樣，只是比較快。
+
+對之後改這部分程式的人：
+
+- 字詞快取裡的一筆是「做好的」一段 run：接到段落上不需要再換算一次。
+- 分析的結果哪些是 shaping 之前就要的、哪些排到才要，會寫清楚；不需要的不事先算。
+- 字型的 metrics 跟著字型留著，shaping 的樣式跟著 computed style 留著，`InlineContent::new` 只拿，不重算。
+
+## 詳細設計
+
+每一段開始前先在 TipTap 的取樣上對到行（`perf annotate`），再決定那一段的做法；下面寫的是 2026-12-05 的看法，不是決定。
+
+### 第 1 段：字詞拼回一段
+
+現在的流程（`text::shape::shape_words`）：`collect_word_ranges` 把 segment 在每個空白的前後切開（空白自己也是一個「字」），存成一個 `Vec`；每個字算雜湊、查 `Words`、比對文字；命中的把它的 `HarfGlyph` 複製到 run 的暫存裡、每個 glyph 的 cluster 加上位移（`WordRuns::push`，先用 `joins` 看空白兩邊要不要一起重新 shaping）；一個 run 收完，`flush` 呼叫 `push_run`，`process_shaped_clusters` 再把 `HarfGlyph` 換算成 `ShapedGlyph` 和 `ShapedCluster`（照 CSS 的單位、標上空白、斷點的旗標）。TipTap 一個 iteration 約 49 萬 byte，估計十幾萬個字（含空白；沒有數過），每個字付一次這些。
+
+三個做法：
+
+- **A1：讓接起來便宜**。字詞快取存換算好的 `ShapedGlyph` 和 `ShapedCluster`（位置相對於字的開頭），接到段落上是複製加位移，不再對整個 run 跑 `process_shaped_clusters`；單一個空白不查雜湊表（每個字型和大小的空白只有一種結果，跟著 run 留著）；`collect_word_ranges` 不配置，邊走邊給。要處理的：空白兩邊要一起重新 shaping 的（`Join::Last`、`LastTwo`）得把已經接上的收回來；cluster 的旗標裡看得到相鄰字元的那幾個（safe to break、safe to concat）在字的邊界上要和整段 shaping 的一樣。
+- **A2：長的段落整段交給 harfrust**，照 Chrome。同一天的實驗：把字詞那條路關掉，TipTap 77.3 → 95.2 ms（+17.9），其他 19 個 suite 在雜訊範圍內。整段那條路現在比較貴：harfrust 自己約 8 ms（RFC 0160 取樣時 7.8），其餘是每個 grapheme 選字型和把結果轉成 run。要它比 A1 好，得把那條路降到只比 harfrust 多一點，底是 8 ms。
+- **A3：加大段落快取**。不在範圍內（見上）。
+
+2026-12-05 決定：A1（「已決定的事項」第 1 條）。字都在快取裡時不需要 shaper，底比 A2 低；A2 的 8 ms 是 Chrome 現在付的。A1 的風險在「做好的結果接起來和整段 shaping 一樣」，這件事已經有交叉檢查守著（debug build 每次用到字詞快取都整段再 shaping 一次比對）。
+
+對照 Chromium：`HarfBuzzShaper` 以 item 為單位整段 shaping；它的 shape cache 只收短的文字，長的每次重做。以字為單位接起來的路這次在讀到的部分沒有看到（舊的 `CachingWordShaper` 是以字為單位的，現在還有沒有用沒有核對）。
+
+### 第 2 段：段落快取不命中時的分析
+
+TipTap 5.7 ms，其中 `analyze_with_char_rules` 自己 3.7 ms（RFC 0160 之後 emoji、script、grapheme 的三條不查表的路都走得到，剩下的是每個字元填 `CharInfo`、斷行的規則、bidi）。Chrome 在這一步幾乎不花時間；RFC 0160 核對過它用 `LazyLineBreakIterator` 排到才算斷行的機會，`SegmentText` 對 8-bit 字串有沒有快路這次沒讀到原文（`details.md` 的「和 Chrome 的對照」）。
+
+候選：字詞快取的一筆帶著那個字的分析結果（字裡面的 `CharInfo` 只和字自己的文字有關的部分），段落的分析只算字的邊界上的；或把斷行的機會改成排到才算。兩個都動到 `ShapedText::analysis` 的形狀和 `layout` 讀它的地方，開始前對到行再列選項。
+
+### 第 3 段：重建行內內容時重讀、重建的東西
+
+其他 19 個 suite 上段落快取多半命中，剩下的是 `InlineContent::new` 自己的工作：
+
+- 字型的 metrics 每次從字型的表讀（`text::fonts::selected_font_metrics`、`ShapedText::run_metrics` → `scaled_metrics` → `FontRef::table_data`，合計 2.4 ms）。Blink 的 `SimpleFontData` 建的時候讀一次 `FontMetrics`，之後只拿（記得的，還沒核對）。候選：跟著 `SelectedFont`（或 `FontContext` 裡照字型和大小）留著，像 RFC 0160 的 `first_available_font`。
+- 每個 span 的 computed style 換成 `OwnedShapeStyle`（`from_css`，連同兩個 closure 2.4 ms）。候選：照 computed style 的身分留著換好的結果，或讓段落快取的 key 直接用樣式的號碼、不先建出整個樣式。
+- 比對段落快取的 key（`memcmp` 0.8 ms、`RunStyle::is` 0.5 ms）、`Vec` 長大（0.5 ms）、`substitute_fragment`（0.8 ms）、`resolve_families`（0.5 ms）。
+
+每一項都小，做哪些、怎麼留，開始前對到行再定。
+
+### 第 4 段（量了再決定）：排成行和內容寬度
+
+- 真的排版時不必要的內容寬度：`compute_inline` 的 measure 只在 box 由內容決定寬度時才算 `fit`。要先確認 taffy 拿回報的寬度算的可捲動溢出範圍不變。上限約 1 到 2 ms。
+- TipTap 的排成行 10.0 對 4.5 ms：還沒有細分。
+- 前三段做完再量一次，剩下的值得做才做。
+
+### 測試
+
+- **等價**：debug build 既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次比對；段落快取命中時重新 shaping 比對）每一段都要繼續通過，`cargo test --workspace` 和 reftest、WPT 的 `css/css-text`、`css/css-fonts` 在 debug build 下跑到的文字都經過它。新留著的東西（metrics、shaping 的樣式）各加自己的交叉檢查。
+- **有沒有少做**：每一段加計數的測試（例如接字詞時沒有再跑整個 run 的換算、字型的 metrics 讀的次數），照 RFC 0160 的寫法。
+- **mutation test**：每一段一份 spec，弄壞新的路（位移、旗標、失效的條件），確認測試或交叉檢查抓得到。
+- **只能手動確認的**：這台機器上真的字型（Liberation Sans）的結果，照 RFC 0160 的做法在 debug build 跑 TipTap 的頁面。
+- Speedometer 只在使用者要求時量；每一段做完要不要量由使用者決定。
+
+### 分階段
+
+1. 字詞拼回一段。
+2. 段落快取不命中時的分析。
+3. 重建行內內容時重讀、重建的東西。
+4. 排成行和內容寬度（量了再決定）。
+
+每一段開始前只決定那一段的事。
+
+## 缺點
+
+- 字詞快取的一筆變大（存換算好的 glyph 和 cluster，不只 shaper 的輸出）；RFC 0160 之後 TipTap 的尖峰記憶體已經從 466 升到 503 MB。
+- 接起來的結果要和整段 shaping 的逐位元一樣，邊界上的旗標是最容易錯的地方；錯了不會 crash，是斷行或游標位置不對。靠交叉檢查和 mutation test。
+- 多幾份留著的資料（metrics、shaping 的樣式），各要一個失效的條件（字型換了、樣式換了）。
+- 目標是 Speedometer 上一個 suite 佔大半的差距；一般的頁面（段落快取命中）拿到的是第 3 段的那幾 ms。
+
+## 理由和其他做法
+
+- 為什麼先做準備、不先做斷行：量出來差距在準備（32 對 10 ms）。
+- 為什麼不照 Chrome 整段 shaping（A2）：見第 1 段；實驗量過，現在那條路比較貴，底也比 A1 高。
+- 不做會怎樣：文字維持比 Chrome 多約 42 ms，TipTap 維持 1.7 倍。
+
+## 先例
+
+- Blink：一般的 block 不算內容寬度；內容寬度留在 box 上；shaping 以 item 為單位整段做，重新準備時沿用字型和方向沒變的 item 的 `ShapeResult`；`SimpleFontData` 留著 `FontMetrics`（這一項是記得的，沒有核對）。細節和沒核對到的項目在 `details.md` 的「和 Chrome 的對照」。
+- Firefox：`gfxFont` 有以字為單位的 shaped word cache（`gfxShapedWord`），接成 `gfxTextRun` 時複製 glyph 的紀錄；這次沒有讀原始碼核對，第 1 段開始前讀。
+
+## 已決定的事項
+
+2026-12-05：
+
+1. 第 1 段做 A1：字詞快取裡的字接回一段要便宜（存換算好的結果、空白不查表、不為字的範圍配置），不改成長的段落整段交給 harfrust（A2）。理由：字都在快取裡時不需要 shaper，下限比 A2 低；關掉字詞那條路量過，TipTap 多 17.9 ms，A2 要先把整段那條路降到接近 harfrust 自己的 8 ms，也只是和 Chrome 打平。不加大段落快取（A3）維持之前的決定。細節（18 ms 裡各佔多少、先做哪一項）在取樣上對到行之後定。
+
+## 待決定
+
+1. 第 1 段的細節：在取樣上對到行，確認 18 ms 裡各佔多少，再定存什麼、先做哪一項。
+2. 第 2、3 段各自的做法：那一段開始前列選項。
+3. 第 4 段做不做：前三段做完量了再決定。
+4. 每一段做完要不要量 Speedometer。
+
+## 之後的可能
+
+- taffy 的 flex 在兩個寬度各排一次 item 的原因。
+- canvas 的 `measureText` 算墨水範圍的成本。
+- 排成行在 TipTap 上的 5.5 ms，如果第 4 段沒有做。
