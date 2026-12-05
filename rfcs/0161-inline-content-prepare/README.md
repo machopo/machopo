@@ -190,7 +190,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 | 對回文字節點的位置（`layout` 的 `TextSource::chars`） | 12 byte | 照範圍：一段連續、沒有被收合的文字一筆 |
 | 合計（普通的 Latin） | 約 89 byte | 約 9 byte |
 
-和 Blink 的 `ShapeResult::RunInfo` 同一個形狀（每個 glyph 一筆，帶字元位移；cluster 從相鄰 glyph 的位移推），一筆也是同樣大小（它的欄位配置是記得的，第 5 段開始前對原文核對）。Blink 只有一種存法，run 太長時切開；我們裝不下的退回存表。其他差別：位置是 UTF-8 的 byte（Blink 是 UTF-16 的 code unit）；斷行機會是算好存著的（Blink 排到才問 ICU；我們已經有那張表，留著比較便宜）。
+和 Blink 的 `ShapeResult::RunInfo` 同一個形狀（每個 glyph 一筆，帶字元位移；cluster 從相鄰 glyph 的位移推），一筆也是同樣的配置（2026-12-06 對 Chromium `main` 的 `glyph_data.h` 核對：`HarfBuzzRunGlyphData` 是 glyph 16 bit、`character_index` 15 bit、`unsafe_to_break_before` 1 bit，加一個 `TextRunLayoutUnit` 的 `advance`；一個 run 最多 32768 個字元和 glyph；x/y 位移不在這一筆裡，`ShapeResultRun::GlyphDataCollection` 的 `RareData` 只在 run 有非零的位移時另外配置，grapheme 的資料也是）。Blink 只有一種存法，run 太長時切開；我們裝不下的退回存表。其他差別：位置是 UTF-8 的 byte（Blink 是 UTF-16 的 code unit）；斷行機會是算好存著的（Blink 排到才問 ICU；我們已經有那張表，留著比較便宜）。
 
 **三、簡單的行怎麼找行尾**（第 4 段第二步）
 
@@ -304,7 +304,17 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 
 ## 待決定
 
-（目前沒有。）
+第 5 段開始前：
+
+1. **分成幾步、什麼順序**。建議五步，各自有測試、mutation test 和量測，各自 commit：
+   - 5a 計數：每一段文字照「簡單的文字」的每個條件各數一次（分析是不是簡單的、每個 cluster 是不是一個 glyph、有沒有 inline object、run 的長度裝不裝得下、有沒有要對齊的 tab），行為不變；帶著計數跑一次整套 Speedometer，得到各個條件有多少文字會退回存表。下面第 2 項和位置欄位的 bit 數用這個數字定。
+   - 5b `layout` 的 text node 字元表照範圍存（第 16 條）：和 `text` 的存法無關，最小，先做。
+   - 5c 簡單的文字不建每個字元的分析結果（`CharInfo`）：整段一個 script、一個 level，斷行機會存成排好序的位置。
+   - 5d 簡單的文字的 glyph 一筆 8 byte、不建 cluster 的紀錄，字詞快取裡存的也是；debug build 兩種都建、比對讀出來的相同。
+   - 5e 收尾：評估位置要不要換成文字位移（第 8 條）；整套 Speedometer；整個 workspace 的檢查。
+   不選先做 5d（最大的一塊）：它要 5a 的數字定條件，也建在 5c 的「這一段是簡單的」之上。
+2. **有 tab 的文字**（排成行時回頭改 tab 那個 cluster 的寬度）。建議：有要對齊的 tab 的文字不算簡單，整段照舊存表（`white-space` 會留下 tab 的才算，其他的 tab 收集時已經變成空白）。不選「改的時候轉成存表」：要多一條把省的存法展開的路，而且排到一半位置的意義會變。5a 的計數看得到有多少文字因此退回；多的話（程式碼編輯器）再回來看。
+3. **量測**。建議和第 4 段一樣：每一步量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM、TipTap 取樣；整套在 5e 量一次。另外 5a 要帶計數跑一次整套（只收計數，不比時間）。
 
 ## 之後的可能
 
