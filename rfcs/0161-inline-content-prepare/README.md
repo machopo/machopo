@@ -304,6 +304,7 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 
 - taffy 的 flex 在兩個寬度各排一次 item 的原因。
 - 文字 fragment 剩下的計數：paint 每個 fragment 把字型和 variations 各複製一次進 display list（`DrawGlyphs` 自己拿一份）；每一行的行尾拿一份樣式；fragment 自己的那一個（「已決定的事項」第 13 條）。
+- text node 的字元表（`TextSource` 的每個留下來的字元一筆：byte 位移和它在 data 裡的 UTF-16 範圍）在「每個字元一個 byte、沒有空白被折疊」的文字上不必存：位置差一個常數。收集文字時每個字元 push 一筆（`Collapsed::push` 在 Editor-TipTap 的取樣上佔指令數約 6%，這張表是其中一部分），查的時候也不必猜。和第 5 段的省的存法是同一個想法，換到這張表上。查這張表在 4c 之後的取樣上還有約 1.3%（建 fragment 和 editing host 取得 focus 時各讀每個 run 的一兩筆，讀的是不在快取裡的表）。
 - 只要 atomic inline 的位置時不建文字 fragment（`InlineContent::atomics_placed`，atomic inline 往上交 out-of-flow 的 box 時才走到）。
 - canvas 的 `measureText` 算墨水範圍的成本。
 - 文字裡的位置從 cluster 的編號換成文字位移（「已決定的事項」第 8 條，第 5 段收尾時評估）。

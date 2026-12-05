@@ -1039,14 +1039,18 @@ pub(crate) struct InlineContent {
     clamp: Option<usize>,
 }
 
-/// What the fragments of each shaped run in each style share, by the
-/// run's index and the brush, and how many were made and how many fonts
-/// read for a space's advance since they were last taken.
+/// What making an inline content's fragments keeps: what the fragments of
+/// each shaped run in each style share, by the run's index and the brush,
+/// and how many were made and how many fonts read for a space's advance
+/// since they were last taken.
 #[derive(Default)]
 struct SharedRuns {
     runs: FxHashMap<(usize, u32), Arc<SharedTextRun>>,
     made: usize,
     space_advances_read: usize,
+    /// Where each brush's text source was last looked in, as the
+    /// fragments being made are: its next run is looked for from there.
+    looked_from: Vec<usize>,
 }
 
 struct InlineElement {
@@ -2392,6 +2396,8 @@ impl InlineContent {
         origin: PointF,
         shared: &mut SharedRuns,
     ) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
+        shared.looked_from.clear();
+        shared.looked_from.resize(self.sources.len(), 0);
         let mut lines = Vec::new();
         let mut text = TextPlaced::default();
         let mut placed = vec![origin; self.atomics.len()];
@@ -2832,9 +2838,9 @@ impl InlineContent {
         let text = &self.sources[brush];
         let run = self.shared_run(span.run_index, glyph_run.brush, shared);
         let x = origin.x + glyph_run.offset;
-        let source = text
-            .as_ref()
-            .and_then(|text| text.run_source(span.text_range(shaped)));
+        let source = text.as_ref().and_then(|text| {
+            text.run_source(span.text_range(shaped), &mut shared.looked_from[brush])
+        });
         let advance = glyph_run.advance.min(content_end - x).max(0.0);
         TextFragment {
             node: owner.map(|owner| owner.node),
@@ -3213,11 +3219,17 @@ impl TextSource {
         clippy::cast_possible_truncation,
         reason = "byte offsets into the text: past u32 only past 4 GB of it"
     )]
-    fn run_source(&self, text: Option<std::ops::Range<usize>>) -> RunSource {
+    fn run_source(&self, text: Option<std::ops::Range<usize>>, hint: &mut usize) -> RunSource {
         let range = text?;
-        let first = self
-            .char_at(range.start as u32)
-            .map_or(self.length, |&(_, start, _)| start);
+        // From where the node's run before this one was looked for
+        // (`hint`): a line's run starts where the last line's ended.
+        let mut at = |byte: u32| {
+            let index = self.index_from(byte, hint);
+            self.chars
+                .get(index)
+                .map_or(self.length, |&(_, start, _)| start)
+        };
+        let first = at(range.start as u32);
         let start = if self
             .chars
             .first()
@@ -3228,9 +3240,7 @@ impl TextSource {
             first
         };
         // The next character kept after the run, else the data's end.
-        let end = self
-            .char_at(range.end as u32)
-            .map_or(self.length, |&(_, start, _)| start);
+        let end = at(range.end as u32);
         Some((self.node, start..end))
     }
 
@@ -3293,49 +3303,58 @@ impl TextSource {
         )
     }
 
-    /// The kept character at `byte` or after it.
-    fn char_at(&self, byte: u32) -> Option<&(u32, u32, u32)> {
-        let index = self.chars.partition_point(|&(b, ..)| b < byte);
-        self.chars.get(index)
-    }
-
     /// How many kept characters are before `byte` (`partition_point`),
-    /// looked for from `hint`, the last lookup's, which it then becomes:
-    /// a few steps on when `byte` is at or past the character before it,
-    /// a binary search otherwise (right-to-left text) or once those few
-    /// steps don't reach it. A run's two binary searches a cluster, over
-    /// all of a long text node's characters, were most of the time its
-    /// fragments took.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "index - 1 only when index > 0, index + 1 only while index < chars.len(), \
-                  and steps up to STEPS"
-    )]
+    /// looked for from `hint`, the last lookup's, which it then becomes.
+    /// The characters are in the order of their bytes, each a byte or more
+    /// after the one before: `byte` is no more characters past the hint's
+    /// than it is bytes past it, and exactly as many where each character
+    /// between is a byte long (ASCII), which is looked at first. Else the
+    /// characters that near are searched, and those before the hint when
+    /// `byte` is before it (right-to-left text). A binary search of all of
+    /// a long text node's characters, twice a run and twice a cluster, was
+    /// most of the time its fragments and its clusters took.
     fn index_from(&self, byte: u32, hint: &mut usize) -> usize {
-        /// Steps taken one by one before the rest is searched.
-        const STEPS: usize = 8;
-        let chars = &self.chars;
-        let mut index = *hint;
-        if index > chars.len() || (index > 0 && chars[index - 1].0 >= byte) {
-            index = chars.partition_point(|&(b, ..)| b < byte);
-        } else {
-            let mut steps = 0;
-            while index < chars.len() && chars[index].0 < byte {
-                index += 1;
-                steps += 1;
-                if steps == STEPS {
-                    index += chars[index..].partition_point(|&(b, ..)| b < byte);
-                    break;
-                }
-            }
-        }
+        let (index, _) = self.index_and_searched(byte, *hint);
         debug_assert_eq!(
             index,
-            chars.partition_point(|&(b, ..)| b < byte),
+            self.chars.partition_point(|&(b, ..)| b < byte),
             "the kept characters before a byte, looked for from the last"
         );
         *hint = index;
         index
+    }
+
+    /// [`Self::index_from`] `from`, and how many characters were searched
+    /// for it: none when it is where it was looked at first.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "from - 1 only when from > 0, from + 1 only when from < chars.len(), \
+                  byte - at only when at < byte, and a range's start plus a point in it"
+    )]
+    fn index_and_searched(&self, byte: u32, from: usize) -> (usize, usize) {
+        let chars = &self.chars;
+        let search = |range: std::ops::Range<usize>| {
+            let searched = range.len();
+            let index = range.start + chars[range].partition_point(|&(b, ..)| b < byte);
+            (index, searched)
+        };
+        // A hint from a longer text is its end.
+        let from = from.min(chars.len());
+        if from > 0 && chars[from - 1].0 >= byte {
+            return search(0..from);
+        }
+        match chars.get(from) {
+            Some(&(at, ..)) if at < byte => {
+                let guess = from.saturating_add((byte - at) as usize);
+                match chars.get(guess) {
+                    Some(&(b, ..)) if b == byte => (guess, 0),
+                    // Past the last character.
+                    None if chars.last().is_some_and(|&(b, ..)| b < byte) => (chars.len(), 0),
+                    _ => search(from + 1..guess.min(chars.len())),
+                }
+            }
+            _ => (from, 0),
+        }
     }
 }
 
@@ -4718,5 +4737,83 @@ mod tests {
         let mut again = none.clone();
         again.run = Arc::new(SharedTextRun::clone(&none.run));
         assert_eq!(none, again);
+    }
+
+    /// The kept characters before a byte are found from the last lookup:
+    /// the same as a search of them all finds, and without one where each
+    /// character on the way is a byte long.
+    #[test]
+    fn a_text_sources_characters_are_looked_for_from_the_last() {
+        let source = |bytes: &[u32]| TextSource {
+            node: NodeId::from_raw(1),
+            chars: bytes.iter().map(|&byte| (byte, byte, byte + 1)).collect(),
+            length: 0,
+        };
+        // Characters a byte long from byte 5, three of three bytes, and
+        // two more of one after a gap (another node's text between).
+        let ascii: Vec<u32> = (5..25).collect();
+        let mixed: Vec<u32> = [5, 6, 7, 10, 13, 16, 17, 30, 31].to_vec();
+        for bytes in [&ascii[..], &mixed[..], &[][..], &[9][..]] {
+            let source = source(bytes);
+            for from in 0..=bytes.len() + 2 {
+                for byte in 0..40 {
+                    let want = bytes.partition_point(|&b| b < byte);
+                    let (index, searched) = source.index_and_searched(byte, from);
+                    assert_eq!(index, want, "{bytes:?} {byte} from {from}");
+                    // No more characters than it is bytes past the
+                    // hint's, or than are before the hint when it is.
+                    let near = from.min(bytes.len());
+                    let most = match bytes.get(near) {
+                        _ if want < near => near,
+                        Some(&at) => byte.saturating_sub(at) as usize,
+                        None => 0,
+                    };
+                    assert!(searched <= most, "{bytes:?} {byte} from {from}: {searched}");
+                    let mut hint = from;
+                    assert_eq!(source.index_from(byte, &mut hint), want);
+                    assert_eq!(hint, want);
+                }
+            }
+        }
+        // Each a byte long: found without a search from anywhere before
+        // it, past the last one too.
+        let source = source(&ascii);
+        for (from, &first) in ascii.iter().enumerate() {
+            for byte in first..40 {
+                assert_eq!(
+                    source.index_and_searched(byte, from).1,
+                    0,
+                    "{byte} from {from}"
+                );
+            }
+        }
+        // Before the hint: those before it are searched, all of them.
+        assert_eq!(source.index_and_searched(10, 12), (5, 12));
+        assert_eq!(source.index_and_searched(10, 99), (5, 20));
+        assert_eq!(source.index_and_searched(99, 99), (20, 0));
+        // Longer characters: only those as near as the byte is.
+        let source = mixed_source();
+        // From the first, byte 13 is at most 8 characters on: the seven
+        // between are searched.
+        assert_eq!(source.index_and_searched(13, 0), (4, 7));
+        // From the third (byte 7), byte 16 is at most 9 on, and 6 are left.
+        assert_eq!(source.index_and_searched(16, 2), (5, 6));
+        // From the fourth (byte 10), byte 13 is at most 3 on: the next two.
+        assert_eq!(source.index_and_searched(13, 3), (4, 2));
+        // Where the hint is, or the character there is past it.
+        assert_eq!(source.index_and_searched(10, 3), (3, 0));
+        assert_eq!(source.index_and_searched(8, 3), (3, 0));
+        assert_eq!(source.index_and_searched(99, 9), (9, 0));
+    }
+
+    fn mixed_source() -> TextSource {
+        TextSource {
+            node: NodeId::from_raw(1),
+            chars: [5, 6, 7, 10, 13, 16, 17, 30, 31]
+                .into_iter()
+                .map(|byte| (byte, byte, byte + 1))
+                .collect(),
+            length: 0,
+        }
     }
 }

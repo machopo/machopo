@@ -1,0 +1,89 @@
+# Mutation test of looking a text node's kept characters up from the last
+# lookup, for a run's part of its data and for its clusters:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-4c-lookup.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout"]
+timeout = 900
+
+[[mutant]]
+name = "lookup: a hint past the end is looked at"
+file = "crates/layout/src/text.rs"
+from = '''        let from = from.min(chars.len());
+'''
+to = ''''''
+
+[[mutant]]
+name = "lookup: a byte at the character before the hint is past it"
+file = "crates/layout/src/text.rs"
+from = '''        if from > 0 && chars[from - 1].0 >= byte {'''
+to = '''        if from > 0 && chars[from - 1].0 > byte {'''
+
+[[mutant]]
+name = "lookup: before the hint, every character is searched"
+file = "crates/layout/src/text.rs"
+from = '''            return search(0..from);'''
+to = '''            return search(0..chars.len());'''
+
+[[mutant]]
+name = "lookup: a byte is never where each character is a byte long"
+file = "crates/layout/src/text.rs"
+from = '''                    Some(&(b, ..)) if b == byte => (guess, 0),
+'''
+to = ''''''
+
+[[mutant]]
+name = "lookup: a byte is where the guess is at or past it"
+file = "crates/layout/src/text.rs"
+from = '''                    Some(&(b, ..)) if b == byte => (guess, 0),'''
+to = '''                    Some(&(b, ..)) if b >= byte => (guess, 0),'''
+
+[[mutant]]
+name = "lookup: a byte past the last character is searched for"
+file = "crates/layout/src/text.rs"
+from = '''                    None if chars.last().is_some_and(|&(b, ..)| b < byte) => (chars.len(), 0),
+'''
+to = ''''''
+
+[[mutant]]
+name = "lookup: the last character's byte is past it"
+file = "crates/layout/src/text.rs"
+from = '''                    None if chars.last().is_some_and(|&(b, ..)| b < byte) => (chars.len(), 0),'''
+to = '''                    None if chars.last().is_some_and(|&(b, ..)| b <= byte) => (chars.len(), 0),'''
+
+[[mutant]]
+name = "lookup: every character after the hint is searched"
+file = "crates/layout/src/text.rs"
+from = '''                    _ => search(from + 1..guess.min(chars.len())),'''
+to = '''                    _ => search(from + 1..chars.len()),'''
+
+[[mutant]]
+name = "lookup: a search finds a place in what it searched, not in the text"
+file = "crates/layout/src/text.rs"
+from = '''            let index = range.start + chars[range].partition_point(|&(b, ..)| b < byte);'''
+to = '''            let index = chars[range].partition_point(|&(b, ..)| b < byte);'''
+
+[[mutant]]
+name = "lookup: a byte past the hint's character is at the hint"
+file = "crates/layout/src/text.rs"
+from = '''            Some(&(at, ..)) if at < byte => {'''
+to = '''            Some(&(at, ..)) if at < byte && false => {'''
+
+[[mutant]]
+name = "lookup: the hint stays where it was"
+file = "crates/layout/src/text.rs"
+from = '''        *hint = index;
+        index
+    }
+
+    /// [`Self::index_from`]'''
+to = '''        index
+    }
+
+    /// [`Self::index_from`]'''
+
+[[mutant]]
+name = "lookup: a brush's text source has nowhere it was last looked in"
+file = "crates/layout/src/text.rs"
+from = '''        shared.looked_from.resize(self.sources.len(), 0);
+'''
+to = ''''''

@@ -26,6 +26,7 @@
 | 一段普通的 cluster 一次處理，排出來的行和內容寬度與逐個 cluster 的相同 | debug build 的每一行、每次量內容寬度都比對（`cargo test -p layout`、reftest、WPT 都走到）；`cargo test -p layout plain_clusters`、`a_stretch`（哪些 cluster 一次處理、哪些逐個）；`cargo test -p text shape_read`（`plain_clusters`） |
 | 沒有 atomic inline 的內容，兩個內容寬度只走一遍 | `cargo test -p layout content_is_gone_over_once_for_both_content_widths` |
 | 同一個 shaped run、同一個樣式的文字 fragment 共用一份紀錄，重新斷行時不重做；樣式或 shaped text 換了才重做 | `cargo test -p layout text_fragments`（`LayoutUpdate` 的 `text_runs_made`、`space_advances_read`）；debug build 每次取用留著的那一份都重做一份比對 |
+| 一個 run 在它的 text node 裡的頭尾、cluster 的位置，從上一次查到的地方找起，和整張表的二分搜尋相同 | debug build 每次查都比對；`cargo test -p layout a_text_sources_characters_are_looked_for_from_the_last`（每個起點、每個 byte 的結果，和搜尋了多少字元） |
 | 兩個文字 fragment 照值比較 | `cargo test -p layout text_fragments_are_compared_by_value` |
 
 ## 做過的檢查
@@ -267,3 +268,35 @@ TipTap 對 Chrome（46.1 ms）從 1.41 倍到 1.26 倍。尖峰記憶體沒有�
 **等價、沒有放進 spec 的**（`docs/test-gaps.md` 的「比較兩個文字 fragment 時的幾條捷徑」）：同一份紀錄不逐欄比、同一份 shaped text 的同一段不逐個 glyph 比（`Arc::ptr_eq` 的捷徑各自拿掉結果相同）；`first_cluster_start` 在 cluster 算過時直接讀；`line_end` 裡 `<br>` 的 run 編號不在 shaped text 裡時回傳 `None`（不會發生，留著是因為建紀錄會用它索引）。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui`（14296 個檢查），都沒有非預期的。量測是在加 debug build 的交叉檢查之前跑的（那個檢查不在 release build 裡）。
+
+### 第 4 段 4c 之後：run 在 text node 裡的頭尾從上一次的位置找起（2026-12-06，Linux x86_64）
+
+4c 的取樣對到指令看到的：建 fragment 自己的時間約七成是 `TextSource::run_source` 的兩次二分搜尋（在 text node 留下來的字元的表裡找 run 的頭和尾）。改成：
+
+- `index_from`（算 cluster 的那條路原本就在用）先看「從上一次的位置起每個字元都是一個 byte」時它該在的地方（ASCII 的文字一次就中，也認得「在最後一個字元之後」），不中再搜尋：字元一個比一個至少晚一個 byte，所以只要找「相隔的 byte 數」那麼多個字元，不是整張表。原本是往後走 8 步、走不到就搜尋後面全部。
+- `run_source` 用它，每個 brush 的 text source 記著上一次查到哪裡（一行的 run 從上一行的結尾開始）。
+
+**量測**（對 4c 的 `5accf6d8`）：
+
+| Editor-TipTap，取樣各 2 次（cycles 的樣本） | 4c | 之後 |
+| --- | ---: | ---: |
+| 全部 | 2957 | 2901（−1.9%） |
+| 建 fragment（含查表） | 152 | 99 |
+| 其中建 fragment 的函式自己 | 102 | 32.5 |
+
+| `bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against 5accf6d8 --runs 7`（ms） | 4c | 之後 | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap | 57.5（57.0–57.8） | 56.5（56.3–57.2） | −1.7% |
+| TodoMVC-Preact-Complex-DOM | 15.1（14.7–15.3） | 14.9（14.7–15.1） | −1.3%（範圍重疊） |
+
+TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
+
+**發現**：改完之後查這張表還有約 40 個樣本（1.3%）：建 fragment 時 23 個，editing host 取得 focus 時看每個 run 的第一個 cluster（`caret` 的 `LaidOut::add`）16 個。每次查只讀兩三筆，所以剩下的是讀到沒在快取裡的表本身；TipTap 的文字是 ASCII、空白都留著，這張表在這種文字上每一筆都是「前一筆加一」。不存它的做法記在 RFC 的「之後的可能」。
+
+**新的測試**：`layout` 的 unit test `a_text_sources_characters_are_looked_for_from_the_last`：四種表（全是一個 byte 的、混著三個 byte 的和中間有空缺的、空的、一筆的）上，每個起點（包括超過結尾的）、每個 byte 的結果和整張表的二分搜尋相同，搜尋的字元數不超過相隔的 byte 數（往回時不超過起點之前的）；全是一個 byte 的不搜尋；幾個點的搜尋範圍逐一寫明。
+
+**mutation test**（`mutants-4c-lookup.toml`，12 條）：全部抓到。
+
+**等價、沒有放進 spec 的**（`docs/test-gaps.md` 的「建文字 fragment 時，run 在 text node 裡的頭尾從上一次查到的地方找起」）：`run_source` 不傳上一次的位置、各個 brush 共用一個、開頭不歸零，結果都相同。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes`（14426 個檢查），都沒有非預期的。
