@@ -557,7 +557,7 @@ macro_rules! named_colors {
     ($($variant:ident = ($name:literal, $r:expr, $g:expr, $b:expr, $a:expr),)*) => {
         /// A CSS Color 4 named color, `transparent`, or Chrome's
         /// `-webkit-focus-ring-color`: 1 byte and `Copy`, avoiding per-color
-        /// `Arc<str>` allocation and keeping `SpecifiedColor` at 8 bytes.
+        /// `Arc<str>` allocation and keeping `SpecifiedColor` at 5 bytes.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         #[repr(u8)]
         pub enum NamedColor {

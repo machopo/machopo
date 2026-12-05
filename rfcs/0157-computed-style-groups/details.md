@@ -8,7 +8,7 @@
 
 1. **為何將「資料模型重構（本份）」與「多執行緒執行模型（下一份）」分為兩份 RFC**：
    - 本份主要改動 `computed_style`、`style_resolver`、`layout`、`paint`，下一份主要改動 `dom`、`style`、`style_resolver`；兩者正交，分開易於歸因與階段 merge。
-   - 本份先將 `ComputedStyle` 從 584 B 壓至 ~152–176 B 並定型 partial-hit／群組快取結構，可讓下一份的 `FlatTree` 與並發 MPC 一次到位、避免返工。
+   - 本份先將 `ComputedStyle` 從 592 B 壓至 152 B 並定型雙表 partial-hit 結構，可讓下一份的 `FlatTree` 與並發 MPC 一次到位、避免返工。
    - 不在本份大舉擴充舊 `StyleElement(NodeRef<'gc>)` 上的 `EasySelector`（目前 `selectors::matches_selector` 仍佔 `9.99 ms`），留待下一份直接在連續純值的 `FlatTree` 上實作完整 bytecode matcher，避免寫兩套。
 2. **純 safe Rust 多執行緒路線篩選結果**（留作下一份 RFC 起點）：
    - `dom::Node`（56 B + 8 B header = 64 B GC slot）無剩餘空間，但 `ElementData`（160 B / 176 B slot）內含 4 B 免費 padding + 8 B slot 餘裕；
@@ -50,18 +50,18 @@
 
 | 群組 | 欄位數 | 佔用 bytes | 非測試呼叫點 | 2A-a 處置 |
 | --- | ---: | ---: | ---: | --- |
-| 非繼承核心（`display`/`position`/`float`/`clear`/`overflow_*`/`z_index`/flags 等） | 16 | ~32 B | 246（`display` 佔 118） | 保留頂層（零解參照） |
+| 非繼承核心（`display`/`position`/`float`/`clear`/`overflow_*`/flags 等） | 14 | ~28 B | 246（`display` 佔 118） | 保留頂層（零解參照；`z_index`/`effective_z_index` 併入 `BoxData`） |
 | 繼承核心純量（`color`/`line_height`/`text_*`/`visibility`/`pointer_events`/wheel） | 9 | ~20 B | 97 | 保留頂層（零解參照） |
-| 繼承 `variables` | 1 | 24 B | 4 | 保留頂層（或視實測調整） |
+| 繼承 `variables` | 1 | 24 B | 4 | 保留頂層，實作壓縮為 8 B `Option<Arc<VariablesInner>>` |
 | 繼承表格／清單（`list_style_position`/`border_collapse`/`caption_side`/`empty_cells`） | 4 | 4 B | 25 | 併入 `RareInherited` |
 | `SurroundData`（`margin`/`padding`/`inset`） | 3 | 144 B | 90 | 外移 `Arc`（−136 B） |
-| `BoxData`（`box_sizing`/`width`/`height`/`min-*`/`max-*`/`vertical_align`） | 8 | 85 B | 123 | 外移 `Arc`（−77 B） |
+| `BoxData`（`box_sizing`/`width`/`height`/`min-*`/`max-*`/`vertical_align`/`z_index`/`effective_z_index`） | 10 | 104 B | 123 | 外移 `Arc`（−96 B） |
 | `Transitions`（5 × `Arc<[_]>`） | 1 | 80 B | 22 | 外移 `Arc`（−72 B，省 5 次 refcount） |
-| `FlexData`（`flex_*`/`order`/`justify_*`/`align_*`/`*_gap`） | 14 | 58 B | 83 | 外移 `Arc`（−50 B） |
-| `BorderData`（`border_width`/`style`/`color`） | 3 | 40 B | 62 | 外移 `Arc`（−32 B） |
-| `Outline`（`outline_*`） | 4 | 14 B | 29 | 併入 `BorderData` 或 `RareNonInherited`（−14 B） |
-| `box_shadow` + `transform`（2 × `Arc<[_]>`） | 2 | 32 B | 21 | 外移 `Arc`（−32 B，省 2 次 refcount） |
-| Paint 常用純量（`background_color`/`opacity`/`text_decoration_line`） | 3 | 13 B | 35 | 保留頂層或隨 `EffectsData` 外移 |
+| `FlexData`（`flex_*`/`order`/`justify_*`/`align_*`/`*_gap`） | 14 | 56 B | 83 | 外移 `Arc`（−48 B） |
+| `BorderData`（`border_width`/`style`/`color`） | 3 | 40 B | 62 | 外移 `Arc`（−32 B，雙單例零配置） |
+| `Outline`（`outline_*`） | 4 | 14 B | 29 | 併入 `RareNonInherited`（−14 B） |
+| `EffectsData`（`box_shadow`/`transform`/`transform_origin`/`transform_box`） | 4 | 64 B | 21 | 獨立外移 `Arc`（省 2 次 refcount 並保護動畫） |
+| Paint 常用純量（`background_color`/`opacity`/`text_decoration_line`） | 3 | 13 B | 35 | 保留頂層（零解參照） |
 | 現有 5 個 `Arc` 群組（`font`/`rare_inherited`/`svg`/`rare`/`backgrounds`） | 5 | 40 B | 632 | 沿用（僅拆分 `svg` 非繼承 10 欄位） |
 
 合計 2A-a 僅需改動 **~430 處**（若把繼承表格／清單 25 處計入則 ~455 處），即可把本體由 **584–592 B → 152 B（−74.3%）**，且同步讓 `layout::StyleDifference::between` 擺脫 592 B 整份 clone 與 904 B `RareNonInherited` 臨時配置。
@@ -76,11 +76,11 @@
 
 逐檔檢查 `crates/style_resolver/src/cascade.rs`、`crates/style_resolver/src/theme.rs` 與 `crates/css/src/`（`properties.rs`、`values.rs`、`calc.rs`、`font.rs`、`shadow.rs`、`filter.rs`、`background.rs`、`border_image.rs`、`masking.rs`、`svg.rs`、`effects.rs`、`grid.rs`、`text_decor.rs`），確認非繼承屬性（含 `adjust` 與 `theme::adjust_style`）對繼承值／父狀態的所有相依點如下：
 
-1. **相對長度單位**：`crates/css/src/values.rs` 確認目前僅實作 `Em`、`Rem`、`Viewport` 三種相對單位（尚無 `ex`/`ch`/`lh`/`rlh`/`cap`/`ic`）。`Rem` 已在鍵值（`root_font_size`）、`Viewport` 已由 `sync_environment` 管理；`Em` 可在 `ComputeContext` 新增 `Cell<bool>` 追蹤 `has_em_units`，且當計算後 `style.font.size == entry.style.font.size` 時即使含 `em` 仍可合法複製。
+1. **相對長度單位**：`crates/css/src/values.rs` 確認目前僅實作 `Em`、`Rem`、`Viewport` 三種相對單位（尚無 `ex`/`ch`/`lh`/`rlh`/`cap`/`ic`）。`Rem` 已在鍵值（`root_font_size`）、`Viewport` 已由 `sync_environment` 管理；`Em` 由 `ComputeContext::em_used`（`Option<&Cell<bool>>`）追蹤並記為 `CacheEntry::has_non_inherited_em()`，當計算後 `style.font.size == entry.style.font.size` 時即使含 `em` 仍可合法複製。
 2. **表單主題調整（`theme::adjust_style`）**：僅 `EffectiveAppearance::SearchFieldCancelButton` 讀 `style.font.size` 設定非繼承 `width`/`height`；同受 `style.font.size == entry.style.font.size` 保護（`adjust_menu_list_inner` 已於 `MatchedPropertiesCache::takes` 排除）。
 3. **Flow-relative（邏輯）屬性**：全部 34 個 flow-relative longhand 均為非繼承屬性，映射方向取決於繼承來的 `writing_direction()`（目前僅 `rare_inherited.direction`）；`cascade_as` 已回傳 `flow_relative: bool`。條件：`!entry.has_flow_relative || style.writing_direction() == entry.style.writing_direction()`。
-4. **`var()` 自訂屬性代換（`Value::Unparsed`）**：相依於繼承來的 `parent.variables`。`CssPropertyValueSet::flags` 目前僅使用 bits 0–4，尚餘 **3 個免費 bits**，可預計算 `FLAG_HAS_VAR`、`FLAG_NORMAL_INHERITED`、`FLAG_IMPORTANT_INHERITED`。條件：`!entry.has_var || parent.variables == entry.parent.variables`。
-5. **`PseudoId::Marker`**：`adjust` 依繼承屬性 `parent.list_style_position` 改寫非繼承屬性 `display`。條件：`position.pseudo != Some(PseudoId::Marker) || parent.list_style_position == entry.parent.list_style_position`。
+4. **`var()` 自訂屬性代換（`Value::Unparsed`）**：相依於繼承來的 `parent.variables`。`CssPropertyValueSet::flags` 原僅使用 bits 0–4，尚餘 **3 個免費 bits**，實作時用於預計算 `FLAG_NON_INHERITED_VAR`（僅標記非繼承宣告的 `var()`，讓僅繼承屬性用 `var()` 者仍可跨主題 partial hit）、`FLAG_NORMAL_INHERITED`、`FLAG_IMPORTANT_INHERITED`。條件：`!entry.has_non_inherited_var() || parent.variables == entry.parent.variables`。
+5. **`PseudoId::Marker`**：`adjust` 依繼承屬性 `parent.rare_inherited.list_style_position` 改寫非繼承屬性 `display`。條件：`position.pseudo != Some(PseudoId::Marker) || parent.rare_inherited.list_style_position == entry.parent.rare_inherited.list_style_position`。
 6. **`explicit_inheritance`**：已在 `add_hashed` 排除不入快取。
 7. **`currentcolor`**：經逐一核對，所有非繼承顏色欄位皆保留 `StyleColor::CurrentColor` 延後至 paint/layout 解析；唯一在 cascade 解析 `currentcolor` 處是寫入繼承欄位 `rare_inherited.applied_text_decorations`（可在 partial hit 的繼承補算階段正常重算，不影響非繼承群組複製）。
 
@@ -90,7 +90,7 @@
 
 1. **`ElementStyle::presentation` 只寫不讀**：`style/src/lib.rs` 寫入 `Option<(Arc<CssPropertyValueSet>, u64)>` 卻從未在 `restyle()` 讀取，既有 SVG 元素每次重算均全重跑。
 2. **無整元素 `Arc<CssPropertyValueSet>` 快取**：每次新建 SVG 元素做 3 次 heap 配置（`Vec<Declaration>` → `Vec<PropertyValue>` → `Arc<CssPropertyValueSet>`），且因每次為新 `Arc`，`MatchedPropertiesCache` 內的 `Arc::ptr_eq` 恆失敗、被迫深比對全部 `PropertyValue`。
-3. **`Declaration`（~136 B）／`PropertyValue`（~144 B）過大**：`Value::BorderImageWidth([SpecifiedBorderImageWidth; 4])` 未裝箱佔 128 B，連帶撐爆整個 `enum Value`。
+3. **`Value`（136 B）／`Declaration`（144 B）／`PropertyValue`（152 B）過大**：`Value::BorderImageWidth([SpecifiedBorderImageWidth; 4])` 未裝箱佔 128 B，加上未壓縮的 `LengthUnit`（24 B）、`SpecifiedColor`（24 B）與 `CssUrlData`（48 B），連帶撐爆整個 `enum Value`。
 4. **無單位 SVG 數值必敗兩次解析**：`<rect width="12.5" height="80">` 先開 `cssparser` 失敗，再做 `format!("{word}px")` → `Vec<String>` → `.join(" ")` 三次 heap 配置，再重開第二次 `cssparser`。
 5. **唯一座標洗爆 `PresentationAttributeCache`**：圖表每個 bar/tick 的唯一 `x`/`y`/`width`/`height`/`cx`/`cy`/`r`/`transform` 撐滿 4,096 筆即整表 `clear()`，把高命中的 `fill="none"`、`stroke="currentColor"` 一併清掉。
 6. **雙層 `FxHashMap` 與字串查表**：每屬性先取 `&str` 進 `svg_hint` 字串比對，再查兩層 `FxHashMap<NameId, FxHashMap<Box<str>, Box<[Declaration]>>>`，未善用已 intern 的 `DomString::addr()`。
@@ -118,7 +118,7 @@
 
 | 項目 | Chrome / Blink | Firefox / Stylo | Safari / WebKit | Ladybird | RFC 0157 設計 |
 | --- | --- | --- | --- | --- | --- |
-| **`ComputedStyle` 分組** | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Visual`/`Rare`/`SVG`） | ~25 組 `Arc` style struct（全外移，含獨立 `InheritedSVG`/`SVG`） | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Rare`/`SVG`） | CoW `StyleGroups`（全外移） | **2A-a**：核心內聯＋分組 `Arc`（本體 584 → ~152–176 B）＋`SvgInherited`/`SvgNonInherited` 分離 |
+| **`ComputedStyle` 分組** | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Visual`/`Rare`/`SVG`） | ~25 組 `Arc` style struct（全外移，含獨立 `InheritedSVG`/`SVG`） | 核心內聯＋`DataRef` 分組（`Box`/`Surround`/`Flex`/`Rare`/`SVG`） | CoW `StyleGroups`（全外移） | **2A-a**：核心內聯＋分組 `Arc`（本體 592 → 152 B）＋`SvgInherited`/`SvgNonInherited` 分離 |
 | **樣式比對短路** | `DataRef::operator==` 先比指標 | `Arc::ptr_eq` 短路 | `DataRef::operator==` 先比指標 | 群組指標短路 | **1A-a**：手寫 `ComputedStyle::PartialEq` 先跑 `Arc::ptr_eq` |
 | **快取 partial hit / 群組去重** | `MatchedPropertiesCache` 單表 full + partial hit（key 不含 parent） | Rule Tree 分離繼承與 reset | `MatchedDeclarationsCache` 支援 non-inherited partial hit | 兩階段 MDC＋跨元素 **`GroupCache`** | **3A-b + 3B-b**：主表 `1024 × 4` full hit ＋副表 `1024 × 2` partial hit（前綴複用雜湊、共用 `Arc<CacheEntry>`）；暫不做 `GroupCache` |
 | **SVG Presentation Hints** | 整元素 `PresentationAttributeCache`＋元素快取＋快速解析 | 內建快速解析 | 整元素 `PresentationAttributeCache`＋快速解析 | 靜態／預解析值免大宣告中介 | **4A-a**：`Value` 瘦身、無單位數值快路徑、整元素／元素快取與 `<path d>` 單趟絕對化 |

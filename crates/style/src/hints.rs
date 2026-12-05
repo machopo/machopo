@@ -336,7 +336,7 @@ struct SvgAttrSpec {
     forbid_tag_bit: u16,
 }
 
-/// Per-thread `NameId` lookup table for SVG presentation attributes, built once
+/// Per-`StyleEngine` `NameId` lookup table for SVG presentation attributes, built once
 /// from `style_resolver::svg_hint_attribute_names()` so non-presentation SVG
 /// attributes (`x1`, `y1`, `dx`, `dy`, `points`, `id`, `class`, `style`) are
 /// skipped by integer comparison without touching strings or reading values.
