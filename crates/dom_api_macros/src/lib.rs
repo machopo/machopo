@@ -120,8 +120,8 @@ struct InterfaceDef {
 
 /// The globals an interface may be exposed in (WebIDL's names, as Blink's
 /// IDL writes them): a document's window, any worker's global, a dedicated
-/// worker's.
-const GLOBALS: [&str; 3] = ["Window", "Worker", "DedicatedWorker"];
+/// worker's, or a shared worker's.
+const GLOBALS: [&str; 4] = ["Window", "Worker", "DedicatedWorker", "SharedWorker"];
 
 /// Whether an interface is exposed in `Window`'s realms alone: its members'
 /// functions may be given the window (`#[window]`).
@@ -477,7 +477,7 @@ fn globals(attr: &Attribute) -> syn::Result<Vec<Ident>> {
         if !GLOBALS.iter().any(|name| global == name) {
             return Err(syn::Error::new(
                 global.span(),
-                "an interface is exposed in `Window`, `Worker` or `DedicatedWorker`",
+                "an interface is exposed in `Window`, `Worker`, `DedicatedWorker` or `SharedWorker`",
             ));
         }
     }
@@ -953,15 +953,17 @@ struct Entry<'a> {
 fn exposed_desc(exposed: &[Ident]) -> Tokens {
     let api = api();
     let exposed_in = |global: &str| exposed.iter().any(|exposed| exposed == global);
-    let (window, worker, dedicated_worker) = (
+    let (window, worker, dedicated_worker, shared_worker) = (
         exposed_in("Window"),
         exposed_in("Worker"),
         exposed_in("DedicatedWorker"),
+        exposed_in("SharedWorker"),
     );
     quote!(#api::declare::Exposed {
         window: #window,
         worker: #worker,
         dedicated_worker: #dedicated_worker,
+        shared_worker: #shared_worker,
     })
 }
 
@@ -1293,12 +1295,13 @@ fn check(table: &Table) -> syn::Result<()> {
         let mut methods: Vec<(String, Option<Vec<String>>)> = Vec::new();
         for (member, exposed) in interface.members.iter().zip(&interface.member_exposed) {
             // WebIDL: a member is exposed in no global its interface isn't
-            // in (a dedicated worker's is a worker's).
+            // in (a dedicated or shared worker's global is a worker's).
             let outside = exposed.iter().flatten().find(|global| {
-                !interface
-                    .exposed
-                    .iter()
-                    .any(|of| of == *global || (of == "Worker" && *global == "DedicatedWorker"))
+                !interface.exposed.iter().any(|of| {
+                    of == *global
+                        || (of == "Worker"
+                            && (*global == "DedicatedWorker" || *global == "SharedWorker"))
+                })
             });
             if let Some(global) = outside {
                 fail(syn::Error::new(
@@ -3003,7 +3006,7 @@ mod tests {
     fn an_interface_is_exposed_in_a_known_global() {
         assert_eq!(
             error("#[exposed(Window, ServiceWorker)] interface A [] {}"),
-            "an interface is exposed in `Window`, `Worker` or `DedicatedWorker`"
+            "an interface is exposed in `Window`, `Worker`, `DedicatedWorker` or `SharedWorker`"
         );
     }
 
@@ -3022,14 +3025,21 @@ mod tests {
             ),
             "`A` isn't exposed in `Worker`"
         );
-        // A dedicated worker's global is a worker's.
-        for exposed in ["Window", "DedicatedWorker"] {
+        // A dedicated or shared worker's global is a worker's.
+        for exposed in ["Window", "DedicatedWorker", "SharedWorker"] {
             let table = format!(
                 "#[exposed(Window, Worker)] interface A [type = dom::A] {{ \
                  #[exposed({exposed})] attribute a: u32, get = a::a; }}"
             );
             expand(&syn::parse_str::<Table>(&table).unwrap()).unwrap();
         }
+        assert_eq!(
+            error(
+                "#[exposed(SharedWorker)] interface A [type = dom::A] { \
+                 #[exposed(DedicatedWorker)] method f() = a::f; }"
+            ),
+            "`A` isn't exposed in `DedicatedWorker`"
+        );
     }
 
     #[test]
@@ -3080,7 +3090,11 @@ mod tests {
             assert!(exposed(entry).contains("window:true,worker:true,"));
         }
         for entry in &entries[2..] {
-            assert!(exposed(entry).contains("window:true,worker:false,dedicated_worker:false"));
+            assert!(
+                exposed(entry).contains(
+                    "window:true,worker:false,dedicated_worker:false,shared_worker:false"
+                )
+            );
         }
     }
 

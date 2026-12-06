@@ -273,6 +273,35 @@ impl BlobUrls {
         }
     }
 
+    /// Tells the browser immediately about any pending revocation matching
+    /// `url` (ignoring `#fragment`), preserving strict channel ordering ahead
+    /// of synchronous requests such as `ConnectSharedWorker` without flushing
+    /// unrelated deferred revocations from the same task.
+    pub(crate) fn flush_revoked_url(&self, url: &url::Url) {
+        let mut stripped = url.clone();
+        stripped.set_fragment(None);
+        let key = stripped.as_str();
+        let mut matching = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            let mut i = 0;
+            while i < state.revoked.len() {
+                if state.revoked[i].1 == key {
+                    matching.push(state.revoked.remove(i));
+                } else {
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+        for (loader, url) in matching {
+            let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
+                worker: None,
+                loader,
+                url,
+            });
+        }
+    }
+
     /// Tells the browser of the URLs revoked since it last heard: after the
     /// loads the tasks that revoked them asked for.
     pub(crate) fn flush_revoked(&self) {

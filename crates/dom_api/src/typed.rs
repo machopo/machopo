@@ -4145,6 +4145,52 @@ impl ArgType for RequestInfo {
     }
 }
 
+/// `SharedWorker`'s constructor `options` argument: WebIDL's
+/// `optional (DOMString or WorkerOptions) options = {}`. Null, undefined, and
+/// objects convert to `WorkerOptions`; all other values convert to `DOMString`
+/// as the worker's name.
+pub struct SharedWorkerOptionsArg;
+
+pub enum SharedWorkerOptionsTaken<S> {
+    Dict(crate::interfaces::WorkerOptions),
+    Name(S),
+}
+
+pub enum SharedWorkerOptionsInput<'a> {
+    Dict(&'a crate::interfaces::WorkerOptions),
+    Name(&'a str),
+}
+
+impl ArgType for SharedWorkerOptionsArg {
+    const DESC: TypeDesc = TypeDesc::StringOr(&["WorkerOptions"]);
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = SharedWorkerOptionsTaken<T::Str>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = SharedWorkerOptionsInput<'a>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<SharedWorkerOptionsTaken<F::Str>> {
+        if front.is_dictionary_like(index) {
+            <crate::interfaces::WorkerOptions as Dictionary>::read(front, index)
+                .map(SharedWorkerOptionsTaken::Dict)
+        } else {
+            front.string_arg(index).map(SharedWorkerOptionsTaken::Name)
+        }
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a SharedWorkerOptionsTaken<O::Str>,
+        _: usize,
+    ) -> Result<SharedWorkerOptionsInput<'a>, ApiError> {
+        Ok(match taken {
+            SharedWorkerOptionsTaken::Dict(dict) => SharedWorkerOptionsInput::Dict(dict),
+            SharedWorkerOptionsTaken::Name(name) => {
+                SharedWorkerOptionsInput::Name(op.str_param(name))
+            }
+        })
+    }
+}
+
 /// `BodyInit?` whose default is null (`new Response(body)`'s): none for
 /// null or undefined (`Front::body_arg`).
 pub struct NullableBody;
@@ -5512,6 +5558,29 @@ impl ObjectType for WorkerObject {
         debug_assert!(
             cx.is_worker(worker),
             "the front end's checks: `this` is a `Worker`"
+        );
+        worker
+    }
+
+    fn object<'gc>(worker: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(worker)
+    }
+}
+
+/// `SharedWorker`'s objects: event targets with a shared worker's data.
+pub struct SharedWorkerObject;
+
+impl ObjectType for SharedWorkerObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let worker = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_shared_worker(worker),
+            "the front end's checks: `this` is a `SharedWorker`"
         );
         worker
     }
@@ -7453,6 +7522,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_worker(target) => {
             const { crate::declare::interface_index("Worker") }
         }
+        ObjectRef::EventTarget(target) if cx.is_shared_worker(target) => {
+            const { crate::declare::interface_index("SharedWorker") }
+        }
         ObjectRef::EventTarget(target) if cx.is_message_port(target) => {
             const { crate::declare::interface_index("MessagePort") }
         }
@@ -7478,9 +7550,14 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         // Its realm's global object, which the engine makes with the realm
         // as a window's.
-        ObjectRef::WorkerGlobal(_) => {
-            const { crate::declare::interface_index("DedicatedWorkerGlobalScope") }
-        }
+        ObjectRef::WorkerGlobal(global) => match cx.worker_global_kind(global) {
+            dom::WorkerKind::Dedicated => {
+                const { crate::declare::interface_index("DedicatedWorkerGlobalScope") }
+            }
+            dom::WorkerKind::Shared => {
+                const { crate::declare::interface_index("SharedWorkerGlobalScope") }
+            }
+        },
         ObjectRef::Location(location) if cx.location_worker(location).is_some() => {
             const { crate::declare::interface_index("WorkerLocation") }
         }

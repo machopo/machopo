@@ -18,7 +18,7 @@ use url::Url;
 use crate::css_style_sheet::dom_error;
 use crate::interfaces::WorkerOptions;
 use crate::message::MessageParam;
-use crate::typed::{DomStr, OpFront, ScriptHost};
+use crate::typed::{DomStr, OpFront, ScriptHost, SharedWorkerOptionsInput};
 use crate::{ApiCx, ApiError, ExceptionName};
 
 /// A dedicated worker to start (HTML's "run a worker"'s inputs).
@@ -51,14 +51,43 @@ pub struct WorkerStart {
     pub owner_agent_cluster: Box<dom::AgentCluster>,
 }
 
-/// What starts the dedicated workers a realm makes and carries what goes to
-/// them (Blink's `DedicatedWorkerMessagingProxy`): the engine's host's,
-/// called in a member's operation (its methods `&self`: what they do goes
-/// to another thread).
+/// A shared worker connection request (HTML's `new SharedWorker()` inputs).
+pub struct SharedWorkerStart {
+    /// Its script's URL, parsed against the API base URL of the realm that
+    /// made it.
+    pub url: Url,
+    /// Its name (`options` string or `WorkerOptions.name`).
+    pub name: String,
+    /// Whether `options.type` is `"module"`.
+    pub module: bool,
+    /// `WorkerOptions.credentials`, preserved even for classic workers so the
+    /// browser can detect options mismatches across connecting clients.
+    pub credentials: dom::ScriptCors,
+    /// The origin of the realm that made it.
+    pub owner_origin: Option<url::Origin>,
+    /// The number of the document whose window made it.
+    pub owner_document: Option<dom::NodeId>,
+    /// That document's loader (`Cx::document_loader`).
+    pub owner_loader: Option<u64>,
+    /// The worker-side end of the newly entangled `MessageChannel` pair.
+    pub port: dom::PortEnd,
+}
+
+/// What starts the dedicated (and shared) workers a realm makes and carries
+/// what goes to them (Blink's `DedicatedWorkerMessagingProxy` /
+/// `SharedWorkerClientHolder`): the engine's host's, called in a member's
+/// operation (its methods `&self`: what they do goes to another thread).
 pub trait WorkerHost {
     /// A new dedicated worker of `start`: the number it is known by from
     /// now on. Messages posted to it before it runs wait for it.
     fn start_worker(&self, start: WorkerStart) -> u64;
+
+    /// Connects to (or creates) a `SharedWorker` of `start`, returning the
+    /// client handle id known to the host, or `None` if shared workers aren't
+    /// supported by this host.
+    fn start_shared_worker(&self, _start: SharedWorkerStart) -> Option<u64> {
+        None
+    }
 
     /// `message` posted to the worker `id` (`Worker.postMessage`).
     fn post_to_worker(&self, id: u64, message: SerializedMessage);
@@ -210,8 +239,14 @@ pub(crate) fn fire_worker_error<H: ScriptHost>(
         return;
     };
     let reported = crate::report_exception(host, &global, info, None);
-    // A worker's global, not canceled: on up to its own `Worker`.
-    if reported != crate::Reported::Canceled && matches!(global, dom::GlobalRoot::WorkerGlobal(_)) {
+    // A dedicated worker's global, not canceled: on up to its own `Worker`.
+    // Shared worker globals never propagate runtime errors to clients.
+    if reported != crate::Reported::Canceled
+        && let dom::GlobalRoot::WorkerGlobal(ref worker_global) = global
+        && host.read(|cx| {
+            cx.worker_global_kind(worker_global.get(cx.gc)) == dom::WorkerKind::Dedicated
+        })
+    {
         host.report_to_worker_owner(info);
     }
 }
@@ -281,6 +316,151 @@ pub(crate) fn construct<'gc, O: OpFront>(
         .ok_or_else(|| dom_error(ExceptionName::NotSupported, "Workers can't be made here."))?;
     let id = host.start_worker(start);
     Ok(cx.create_worker_object(context, id))
+}
+
+/// `new SharedWorker(scriptURL, options)`: converts `options` (a string worker
+/// name or `WorkerOptions` dictionary), parses `scriptURL` against the current
+/// realm's API base URL (throwing `SyntaxError` on failure), creates a fresh
+/// `MessagePort` pair, and asks the host to connect. Cross-origin and
+/// unsupported-scheme failures are reported asynchronously via `onerror`.
+pub(crate) fn construct_shared<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    script_url: &str,
+    options: SharedWorkerOptionsInput<'_>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let context = op.current_context(cx).ok_or_else(|| {
+        dom_error(
+            ExceptionName::NotSupported,
+            "SharedWorkers can't be made here.",
+        )
+    })?;
+    let (name, module, credentials) = match options {
+        SharedWorkerOptionsInput::Name(name) => {
+            (name.to_owned(), false, dom::ScriptCors::Anonymous)
+        }
+        SharedWorkerOptionsInput::Dict(options) => {
+            let credentials = match options.credentials.as_str() {
+                "same-origin" => dom::ScriptCors::Anonymous,
+                "include" => dom::ScriptCors::UseCredentials,
+                "omit" => dom::ScriptCors::Omit,
+                other => {
+                    return Err(ApiError::Type(format!(
+                        "Failed to construct 'SharedWorker': The provided value '{other}' is not a valid enum value of type RequestCredentials."
+                    )));
+                }
+            };
+            let module = match options.r#type.as_str() {
+                "classic" => false,
+                "module" => true,
+                other => {
+                    return Err(ApiError::Type(format!(
+                        "Failed to construct 'SharedWorker': The provided value '{other}' is not a valid enum value of type WorkerType."
+                    )));
+                }
+            };
+            (options.name.clone(), module, credentials)
+        }
+    };
+    let base = cx.context_base_url(context);
+    let url = Url::options()
+        .base_url(base.as_ref())
+        .parse(script_url)
+        .map_err(|_| {
+            dom_error(
+                ExceptionName::Syntax,
+                format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
+            )
+        })?;
+    let owner_document = cx.context_document_id(context);
+    let owner_loader = owner_document
+        .and_then(|document| cx.node_by_id(document))
+        .and_then(|document| {
+            cx.document_loader(document)
+                .or_else(|| cx.document_loader(cx.origin_document(document)))
+        })
+        .map(|loader| loader.loader);
+    let (client_end, worker_end) = dom::PortEnd::pair();
+    let host = op.worker_host().ok_or_else(|| {
+        dom_error(
+            ExceptionName::NotSupported,
+            "SharedWorkers can't be made here.",
+        )
+    })?;
+    let start = SharedWorkerStart {
+        url,
+        name,
+        module,
+        credentials,
+        owner_origin: cx.context_origin(context),
+        owner_document,
+        owner_loader,
+        port: worker_end,
+    };
+    let id = host.start_shared_worker(start).ok_or_else(|| {
+        dom_error(
+            ExceptionName::NotSupported,
+            "SharedWorkers can't be made here.",
+        )
+    })?;
+    let port = cx
+        .receive_message_ports(context, vec![client_end])
+        .into_iter()
+        .next()
+        .expect("one client port created");
+    Ok(cx.create_shared_worker_object(context, id, port))
+}
+
+/// `SharedWorker.port`.
+pub(crate) fn shared_port<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    Ok(cx.shared_worker_port(this))
+}
+
+/// Fires a trusted `connect` `MessageEvent` at a `SharedWorkerGlobalScope`
+/// carrying a newly created `MessagePort` wrapping `port_end`. `empty_data`
+/// must be the JS empty string `""` (HTML specifies `data` initialized to `""`,
+/// `source` and `ports` set to `[port]`, and the port left unstarted until
+/// script calls `start()` or sets `onmessage`).
+pub fn dispatch_connect<H: ScriptHost>(
+    host: &mut H,
+    global: &Persistent<WorkerGlobalScope>,
+    port_end: dom::PortEnd,
+    empty_data: H::Value,
+) {
+    let event = host.mutate_storing(|cx, store| {
+        let global = global.get(cx.gc);
+        let context = cx.worker_global_context(global);
+        let port = cx
+            .receive_message_ports(context, vec![port_end])
+            .into_iter()
+            .next()
+            .expect("one worker port created");
+        let event = cx.create_message_event(
+            dom::names::event::CONNECT,
+            dom::EventFlags {
+                trusted: true,
+                ..dom::EventFlags::default()
+            },
+            Some(context),
+            dom::MessageEventInit {
+                remote_source: None,
+                origin: dom::DomString::new(""),
+                last_event_id: dom::DomString::new(""),
+                source: Some(TargetRef::EventTarget(port)),
+                ports: vec![port],
+            },
+        );
+        let data = cx
+            .message_event_data(event)
+            .expect("a newly created MessageEvent has MessageEventData");
+        store(cx.message_data_edge(data), empty_data);
+        Persistent::new(cx.gc, event)
+    });
+    let target = dom::TargetRoot::WorkerGlobal(global.clone());
+    crate::dispatch(host, &target, &event);
 }
 
 /// `Worker.postMessage(message, transfer)`: the message serialized (by the

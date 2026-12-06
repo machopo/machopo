@@ -8,7 +8,9 @@
 //! what runs its tasks are the worker's.
 
 use bindings::V8PerIsolateData;
-use dom_api::{ClassicScript, ConsoleMessage, ConsoleSink, EngineSettings, WorkerEngine};
+use dom_api::{
+    ClassicScript, ConsoleMessage, ConsoleSink, EngineSettings, ScriptRunOutcome, WorkerEngine,
+};
 use elise::Persistent;
 
 use crate::front::wrap_new_object;
@@ -18,6 +20,7 @@ use crate::templates::{self, GlobalKind};
 
 pub struct V8WorkerEngine {
     settings: EngineSettings,
+    kind: dom::WorkerKind,
     /// A context of no global, to make the realm in (as a window's engine's).
     bootstrap: v8::Global<v8::Context>,
     /// Its realm and its global, once made (`create_global`).
@@ -28,10 +31,17 @@ pub struct V8WorkerEngine {
     data: V8PerIsolateData,
 }
 
+fn global_kind(kind: dom::WorkerKind) -> GlobalKind {
+    match kind {
+        dom::WorkerKind::Dedicated => GlobalKind::DedicatedWorker,
+        dom::WorkerKind::Shared => GlobalKind::SharedWorker,
+    }
+}
+
 impl V8WorkerEngine {
-    pub fn new(settings: EngineSettings) -> Self {
+    pub fn new(settings: EngineSettings, kind: dom::WorkerKind) -> Self {
         let mut data = V8PerIsolateData::new();
-        state::install(data.isolate(), GlobalKind::DedicatedWorker);
+        state::install(data.isolate(), global_kind(kind));
         let bootstrap = {
             let isolate = data.isolate();
             v8::scope!(let scope, isolate);
@@ -40,6 +50,7 @@ impl V8WorkerEngine {
         };
         Self {
             settings,
+            kind,
             bootstrap,
             context: None,
             global: None,
@@ -47,8 +58,8 @@ impl V8WorkerEngine {
         }
     }
 
-    pub fn boxed(settings: EngineSettings) -> Box<dyn WorkerEngine> {
-        Box::new(Self::new(settings))
+    pub fn boxed(settings: EngineSettings, kind: dom::WorkerKind) -> Box<dyn WorkerEngine> {
+        Box::new(Self::new(settings, kind))
     }
 
     fn state(&mut self) -> &mut State {
@@ -164,17 +175,23 @@ pub(crate) fn worker_script_failed_in(
 /// `queueMicrotask`; `testRunner` too with web tests.
 fn create_worker_realm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    kind: dom::WorkerKind,
     params: dom_api::WorkerGlobalParams,
     web_tests: bool,
 ) -> (
     v8::Local<'s, v8::Context>,
     Persistent<dom::WorkerGlobalScope>,
 ) {
-    state::install(scope, GlobalKind::DedicatedWorker);
+    let gkind = global_kind(kind);
+    state::install(scope, gkind);
+    let interface_name = match kind {
+        dom::WorkerKind::Dedicated => "DedicatedWorkerGlobalScope",
+        dom::WorkerKind::Shared => "SharedWorkerGlobalScope",
+    };
     let index = dom_api::INTERFACES
         .iter()
-        .position(|interface| interface.name == "DedicatedWorkerGlobalScope")
-        .expect("the table's DedicatedWorkerGlobalScope");
+        .position(|interface| interface.name == interface_name)
+        .expect("the table's worker global interface");
     let template = {
         let mut scope = state::scope(scope).expect("installed");
         templates::template(&mut scope, index)
@@ -193,7 +210,8 @@ fn create_worker_realm<'s>(
         let mut scope = state::scope(scope).expect("installed");
         let (state, mut no_gc) = scope.state_mut();
         state.dom.mutate(|cx| {
-            let global = cx.create_worker_global(
+            let global = cx.create_worker_global_with_kind(
+                kind,
                 params.url,
                 params.origin,
                 dom::DomString::new(&params.name),
@@ -211,7 +229,7 @@ fn create_worker_realm<'s>(
             Persistent::new(cx.gc, global)
         })
     };
-    templates::install(scope, proxy, GlobalKind::DedicatedWorker);
+    templates::install(scope, proxy, gkind);
     crate::window::install_queue_microtask(scope, proxy);
     if web_tests {
         crate::engine::install_test_runner(scope, proxy);
@@ -305,12 +323,13 @@ impl WorkerEngine for V8WorkerEngine {
             .dom
             .set_agent(&params.user_agent, params.webdriver);
         let web_tests = self.settings.web_tests;
+        let kind = self.kind;
         let (context, global) = {
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let bootstrap = v8::Local::new(scope, &self.bootstrap);
             let scope = &mut v8::ContextScope::new(scope, bootstrap);
-            let (context, global) = create_worker_realm(scope, params, web_tests);
+            let (context, global) = create_worker_realm(scope, kind, params, web_tests);
             (v8::Global::new(scope, context), global)
         };
         self.context = Some(context.clone());
@@ -318,15 +337,15 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().worker_realm = Some(crate::modules::WorkerRealm::new(context, global));
     }
 
-    fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> bool {
-        let parsed = self.in_realm(|scope| {
+    fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> ScriptRunOutcome {
+        let outcome = self.in_realm(|scope| {
             let global = scope.get_current_context().global(scope);
             v8::tc_scope!(let scope, scope);
             let (Some(source), Some(name)) = (
                 v8::String::new(scope, script.source),
                 v8::String::new(scope, script.url),
             ) else {
-                return false;
+                return ScriptRunOutcome::ParseError;
             };
             let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
             let options = bindings::script_options(
@@ -353,19 +372,19 @@ impl WorkerEngine for V8WorkerEngine {
             let span = trace_event::trace_event!("EvaluateScript");
             // Not parsed: its error is dropped, not reported (HTML's "run a
             // worker", as Blink's `WorkerGlobalScope::EvaluateClassicScript`
-            // tells its `Worker` it failed).
+            // tells its client(s) it failed).
             let Some(compiled) = v8::Script::compile(scope, source, Some(&origin)) else {
-                return false;
+                return ScriptRunOutcome::ParseError;
             };
             let ran = compiled.run(scope);
             drop(span);
             if ran.is_none() {
                 report_caught(scope, ReportAt::Global(global));
             }
-            true
+            ScriptRunOutcome::Ran
         });
         self.perform_microtask_checkpoint();
-        parsed.unwrap_or(false)
+        outcome.unwrap_or(ScriptRunOutcome::ParseError)
     }
 
     fn post_message(&mut self, message: dom::SerializedMessage) {
@@ -375,6 +394,22 @@ impl WorkerEngine for V8WorkerEngine {
         self.state()
             .dom
             .mutate(|cx| cx.post_worker_global_message(global.get(cx.gc), message));
+    }
+
+    fn dispatch_connect(&mut self, port: dom::PortEnd) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.in_realm(|scope| {
+            let empty: v8::Local<'_, v8::Value> = v8::String::empty(scope).into();
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::dispatch_connect(&mut host, &global, port, empty);
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
     }
 
     fn fetch_response(&mut self, id: u64, response: Result<dom_api::FetchedResponse, ()>) {

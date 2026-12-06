@@ -26,8 +26,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "MessageChannel",
             "MessagePort",
             "Worker",
+            "SharedWorker",
             "WorkerGlobalScope",
             "DedicatedWorkerGlobalScope",
+            "SharedWorkerGlobalScope",
             "WorkerLocation",
             "WorkerNavigator",
             "CSS",
@@ -439,8 +441,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "TreeWalker"
                 | "Selection"
                 | "Worker"
+                | "SharedWorker"
                 | "WorkerGlobalScope"
                 | "DedicatedWorkerGlobalScope"
+                | "SharedWorkerGlobalScope"
                 | "WorkerLocation"
                 | "WorkerNavigator"
         );
@@ -520,6 +524,7 @@ fn interfaces_are_exposed_in_their_globals() {
         [
             "WorkerGlobalScope",
             "DedicatedWorkerGlobalScope",
+            "SharedWorkerGlobalScope",
             "WorkerLocation",
             "WorkerNavigator"
         ]
@@ -530,8 +535,28 @@ fn interfaces_are_exposed_in_their_globals() {
         .map(|desc| desc.name)
         .collect();
     assert_eq!(dedicated_only, ["DedicatedWorkerGlobalScope"]);
+    let shared_only: Vec<_> = INTERFACES
+        .iter()
+        .filter(|desc| desc.exposed.shared_worker)
+        .map(|desc| desc.name)
+        .collect();
+    assert_eq!(shared_only, ["SharedWorkerGlobalScope"]);
+    let mut in_shared: Vec<_> = INTERFACES
+        .iter()
+        .filter(|desc| desc.exposed.in_shared_worker())
+        .map(|desc| desc.name)
+        .collect();
+    in_shared.sort_unstable();
+    let mut expected_shared = in_workers;
+    expected_shared.retain(|&name| name != "DedicatedWorkerGlobalScope");
+    expected_shared.push("SharedWorkerGlobalScope");
+    expected_shared.sort_unstable();
+    assert_eq!(in_shared, expected_shared);
+    assert!(interface("SharedWorker").exposed.window);
+    assert!(!interface("SharedWorker").exposed.in_dedicated_worker());
+    assert!(!interface("SharedWorker").exposed.in_shared_worker());
     let node = interface("Node").exposed;
-    assert!(node.window && !node.in_dedicated_worker());
+    assert!(node.window && !node.in_dedicated_worker() && !node.in_shared_worker());
 }
 
 /// Each member in its interface's globals but those whose IDL exposes it
@@ -546,7 +571,8 @@ fn members_are_exposed_in_their_interface_s_globals_or_fewer() {
             assert!(
                 (of.window || !its.window)
                     && (of.worker || !its.worker)
-                    && (of.in_dedicated_worker() || !its.in_dedicated_worker()),
+                    && (of.in_dedicated_worker() || !its.in_dedicated_worker())
+                    && (of.in_shared_worker() || !its.in_shared_worker()),
                 "{}.{}",
                 desc.name,
                 member.name

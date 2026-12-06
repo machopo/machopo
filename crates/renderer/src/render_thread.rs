@@ -208,10 +208,10 @@ pub struct ScriptEngineFactory {
     /// `dom_wasm::WasmEngine`; with none, such a document is as any other
     /// (its wasm scripts don't run).
     pub wasm_engine: Option<fn(dom_api::EngineSettings) -> Box<dyn dom_api::ScriptEngine>>,
-    /// A dedicated worker's engine (`dom_api::WorkerEngine`), made on the
-    /// worker's thread, such as `dom_js::V8WorkerEngine`; with none,
-    /// `new Worker()` makes one that never runs (an `error` at it).
-    pub worker_engine: Option<fn(dom_api::EngineSettings) -> Box<dyn dom_api::WorkerEngine>>,
+    /// A worker's engine (`dom_api::WorkerEngine`), made on the worker's
+    /// thread, such as `dom_js::V8WorkerEngine::boxed`; with none, dedicated
+    /// and shared workers fail script startup (an `error` event at the client).
+    pub worker_engine: Option<crate::worker_thread::WorkerEngineMake>,
     /// The cross-process `MessagePort` codec, needing no isolate: installed
     /// on the renderer's `PortBridge` before any page engine is created so a
     /// worker-only process can exchange port messages immediately.
@@ -451,6 +451,7 @@ pub(super) struct OpenedRootFactory {
     scheduler: Arc<MainThreadScheduler>,
     request_urls: crate::loader::RequestUrls,
     blob_urls: BlobUrls,
+    loader_roots: Rc<RefCell<std::collections::HashMap<u64, LocalFrameToken>>>,
     pending: RefCell<Vec<PendingOpenedRoot>>,
 }
 
@@ -467,6 +468,9 @@ impl OpenedRootFactory {
         focused: bool,
         initial_loader: u64,
     ) -> dom_api::OpenedPage {
+        self.loader_roots
+            .borrow_mut()
+            .insert(initial_loader, local_root);
         let bound = self.process_to_browser.bound(local_root);
         let log_agent = Rc::new(log_agent::LogAgent::new(bound.clone()));
         let network_agent = Rc::new(network_agent::NetworkAgent::new(
@@ -571,6 +575,9 @@ struct ThreadState {
     canvas_encoder: CanvasEncoder,
     /// The dedicated workers its documents made (`worker_thread`).
     workers: Rc<crate::worker_thread::Workers>,
+    /// Browser-owned `SharedWorker` threads hosted in this renderer process,
+    /// independent of any `LocalRoot`.
+    shared_workers: crate::worker_thread::SharedWorkers,
     /// Per-renderer lazy style worker pool shared across this renderer's frames.
     style_pool: Arc<style::StylePool>,
     /// Unbound browser sender for process-level messages and binding per local
@@ -747,6 +754,7 @@ impl Drop for RenderThread {
         // The workers end first, their threads waited for (each lets go
         // of its own engine, on itself).
         self.thread.workers.terminate_all();
+        self.thread.shared_workers.terminate_all();
         self.thread.devtools_views.clear();
         self.thread.opened_roots.clear();
         for root in &self.local_roots {
@@ -807,12 +815,37 @@ impl RenderThread {
                 .unwrap_or_else(style::StylePool::default_num_threads),
         ));
         let request_urls = crate::loader::RequestUrls::default();
+        let worker_settings = dom_api::EngineSettings {
+            web_tests: flags.web_tests,
+        };
+        let worker_agent = crate::worker_thread::Agent {
+            user_agent: flags.user_agent.clone(),
+            webdriver: flags.automation,
+        };
+        let workers = Rc::new(crate::worker_thread::Workers::new(
+            script_engine.worker_engine,
+            worker_settings,
+            worker_agent.clone(),
+            scheduler.clone(),
+            to_browser.clone(),
+            crate::worker_thread::Owner::Main,
+            crate::worker_thread::WorkerLoaders::Documents,
+        ));
+        workers.set_blob_urls(blob_urls.clone());
+        let shared_workers = crate::worker_thread::SharedWorkers::new(
+            script_engine.worker_engine,
+            worker_settings,
+            worker_agent,
+            scheduler.clone(),
+            to_browser.clone(),
+        );
         let opened_roots = Rc::new(OpenedRootFactory {
             process_to_browser: to_browser.clone(),
             id_prefix,
             scheduler: scheduler.clone(),
             request_urls: request_urls.clone(),
             blob_urls: blob_urls.clone(),
+            loader_roots: workers.loader_roots(),
             pending: RefCell::new(Vec::new()),
         });
         Self {
@@ -823,20 +856,8 @@ impl RenderThread {
             thread: ThreadState {
                 shared,
                 canvas_encoder: CanvasEncoder::new(scheduler.clone()),
-                workers: Rc::new(crate::worker_thread::Workers::new(
-                    script_engine.worker_engine,
-                    dom_api::EngineSettings {
-                        web_tests: flags.web_tests,
-                    },
-                    crate::worker_thread::Agent {
-                        user_agent: flags.user_agent.clone(),
-                        webdriver: flags.automation,
-                    },
-                    scheduler.clone(),
-                    to_browser.clone(),
-                    crate::worker_thread::Owner::Main,
-                    crate::worker_thread::WorkerLoaders::Documents,
-                )),
+                workers,
+                shared_workers,
                 style_pool,
                 process_to_browser: to_browser,
                 viz,
@@ -1179,6 +1200,10 @@ impl RenderThread {
             }
             MainThreadTask::Worker { id, event } => {
                 self.worker_event(id, event);
+                true
+            }
+            MainThreadTask::SharedWorkerConnect { worker, port } => {
+                self.thread.shared_workers.connect(worker, port);
                 true
             }
             MainThreadTask::PortMessages => {
@@ -1980,6 +2005,7 @@ impl RenderThread {
                 );
             }
             RendererMsg::DestroyLocalRoot { local_root, swap } => {
+                self.thread.workers.forget_local_root_loaders(local_root);
                 self.handle_destroy_local_root(local_root, swap.map(|swap| *swap));
             }
             RendererMsg::CreateRemoteFrame {
@@ -2135,6 +2161,7 @@ impl RenderThread {
                 if !self.local_roots.iter().any(|r| r.token == target) {
                     return true;
                 }
+                self.thread.workers.record_loader_root(loader, target);
                 let wasm = self.thread.script_engine.wasm_engine.is_some()
                     && script_engine == ScriptEngineKind::Wasm;
                 if self.engine.is_none() {
@@ -2266,7 +2293,20 @@ impl RenderThread {
             | RendererMsg::ResourceResponse {
                 worker: Some(_), ..
             }
-            | RendererMsg::DedicatedWorkerScript { .. } => {}
+            | RendererMsg::DedicatedWorkerScript { .. }
+            | RendererMsg::SharedWorkerConnect { .. } => {}
+            RendererMsg::CreateSharedWorker(init) => {
+                self.thread.shared_workers.create(*init);
+            }
+            RendererMsg::TerminateSharedWorker { worker } => {
+                self.thread.shared_workers.terminate(worker);
+            }
+            RendererMsg::SharedWorkerError { client_id } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.shared_worker_error(client_id);
+                    self.send_harness_results();
+                }
+            }
             RendererMsg::UpdateVisualProperties(props) => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     let prev_intersection = active.root.visual_properties.viewport_intersection;
@@ -4414,6 +4454,7 @@ mod tests {
             scheduler: receiver.scheduler.clone(),
             request_urls: crate::loader::RequestUrls::default(),
             blob_urls: BlobUrls::new(bound.clone()),
+            loader_roots: Default::default(),
             pending: RefCell::new(Vec::new()),
         });
 

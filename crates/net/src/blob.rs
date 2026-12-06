@@ -217,6 +217,27 @@ impl BlobUrlRegistry {
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
     ) -> LoadResult {
+        self.load_inner(request, requester, true)
+    }
+
+    /// Loads `request` within `requester`'s partition using UI-thread revoke
+    /// ordering (`forget` removes the entry on the UI thread strictly after
+    /// earlier messages such as `ConnectSharedWorker`, so an IO-thread
+    /// `revoke` sent after `new SharedWorker(blobUrl)` does not race ahead).
+    pub(crate) fn load_ui_ordered(
+        &self,
+        request: &ResourceRequest,
+        requester: &BlobPartition,
+    ) -> LoadResult {
+        self.load_inner(request, Some(requester), false)
+    }
+
+    fn load_inner(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+        check_revoked: bool,
+    ) -> LoadResult {
         let not_found = || NetError::new(NetErrorCode::FileNotFound, request.url.clone());
         let key = key(&request.url).ok_or_else(not_found)?;
         let (mime_type, bytes) = {
@@ -224,8 +245,9 @@ impl BlobUrlRegistry {
             let entry = entries
                 .get(&key)
                 .filter(|entry| {
-                    requester
-                        .is_none_or(|requester| entry.partition == *requester && !entry.revoked)
+                    requester.is_none_or(|requester| {
+                        entry.partition == *requester && (!check_revoked || !entry.revoked)
+                    })
                 })
                 .ok_or_else(not_found)?;
             (entry.mime_type.clone(), entry.bytes.clone())

@@ -13,7 +13,7 @@
 //! port doesn't wait on the main thread, as Blink's (each `MessagePort`
 //! bound to its own thread's pipe) doesn't.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use dom::PortEnd;
@@ -45,10 +45,10 @@ struct Ports {
     /// The page's ends of the ports a message just brought, till the
     /// message is deserialized (`import`).
     arriving: HashMap<PortId, PortEnd>,
-    /// The ports this renderer is giving back (`ReleasePort`), with what
-    /// reached each and no script took, and what the router had sent
-    /// before it heard.
-    releasing: HashMap<PortId, Vec<TransferableMessage>>,
+    /// The ports this renderer is giving back (`ReleasePort`), queued in FIFO
+    /// order so a boomerang transfer (`A -> B -> A -> C`) before the first
+    /// `PortReleased` never overwrites the earlier release's pending messages.
+    releasing: HashMap<PortId, VecDeque<Vec<TransferableMessage>>>,
 }
 
 pub(crate) struct PortBridge {
@@ -239,6 +239,17 @@ impl PortBridge {
         }
     }
 
+    /// Accepts a port `id` handed directly to this renderer by the browser
+    /// (such as a `SharedWorker` connection port), installing its bridge end
+    /// immediately without staging the returned local [`PortEnd`] in
+    /// `arriving`. Dropping the returned end notifies the bridge to remove it
+    /// and send `ClosePort`.
+    pub(crate) fn accept(&self, id: PortId) -> PortEnd {
+        let (page, bridge) = PortEnd::pair();
+        self.hold(id, bridge);
+        page
+    }
+
     /// The router's message, as it arrives. False for one that isn't the
     /// router's.
     pub(crate) fn on_message(&self, msg: &RendererMsg) -> bool {
@@ -276,7 +287,14 @@ impl PortBridge {
                 }
             }
             RendererMsg::PortReleased { port } => {
-                let pending = self.lock().releasing.remove(port);
+                let pending = {
+                    let mut ports = self.lock();
+                    let next = ports.releasing.get_mut(port).and_then(VecDeque::pop_front);
+                    if ports.releasing.get(port).is_some_and(VecDeque::is_empty) {
+                        ports.releasing.remove(port);
+                    }
+                    next
+                };
                 if let Some(pending) = pending {
                     self.send(RendererHostMsg::PortReleaseDone {
                         port: *port,
@@ -300,7 +318,7 @@ impl PortBridge {
         // it goes back with the rest, the ports it ships with it.
         {
             let mut ports = self.lock();
-            if let Some(pending) = ports.releasing.get_mut(&to) {
+            if let Some(pending) = ports.releasing.get_mut(&to).and_then(VecDeque::front_mut) {
                 pending.push(message);
                 return;
             }
@@ -349,7 +367,11 @@ impl dom_api::PortBridge for PortBridge {
                     .collect(),
                 None => Vec::new(),
             };
-            self.lock().releasing.insert(id, pending);
+            self.lock()
+                .releasing
+                .entry(id)
+                .or_default()
+                .push_back(pending);
             self.send(RendererHostMsg::ReleasePort { port: id });
             drop(end);
             drop(bridged);
@@ -817,5 +839,75 @@ mod tests {
             outgoing.as_slice(),
             [RendererHostMsg::PostPortMessage { from, .. }] if *from == id
         ));
+    }
+
+    #[test]
+    fn accept_bridges_immediately_and_closes_when_dropped() {
+        let (bridge, to_browser) = bridge();
+        let id = PortId([8; 16]);
+        let page = bridge.accept(id);
+        assert!(bridge.lock().arriving.is_empty());
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("first", &[]),
+        }));
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("second", &[]),
+        }));
+        assert_eq!(got(&page), ["first", "second"]);
+        drop(page);
+        assert!(bridge.lock().bridged.is_empty());
+        let outgoing = sent(&to_browser);
+        assert!(matches!(
+            outgoing.as_slice(),
+            [RendererHostMsg::ClosePort { port }] if *port == id
+        ));
+    }
+
+    #[test]
+    fn boomerang_release_preserves_first_release_pending_messages() {
+        let (bridge, to_browser) = bridge();
+        let id = PortId([9; 16]);
+        let first_end = bridge.accept(id);
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("m1", &[]),
+        }));
+        assert_eq!(bridge.export(first_end), id);
+        // Port returns before first PortReleased and is immediately re-exported.
+        let second_end = bridge.accept(id);
+        // In-flight message arriving before second export and another arriving
+        // after second export (while two releases are queued) both belong to
+        // the first release (front of queue).
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("m2", &[]),
+        }));
+        assert_eq!(bridge.export(second_end), id);
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("m3", &[]),
+        }));
+        let _ = sent(&to_browser);
+        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        let first_done = sent(&to_browser);
+        match first_done.as_slice() {
+            [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id => {
+                let texts: Vec<_> = pending
+                    .iter()
+                    .map(|m| String::from_utf8(m.data.to_vec()).unwrap())
+                    .collect();
+                assert_eq!(texts, ["m1", "m2", "m3"]);
+            }
+            other => panic!("expected first PortReleaseDone with [m1, m2, m3], got {other:?}"),
+        }
+        assert!(bridge.on_message(&RendererMsg::PortReleased { port: id }));
+        let second_done = sent(&to_browser);
+        assert!(matches!(
+            second_done.as_slice(),
+            [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id && pending.is_empty()
+        ));
+        assert!(bridge.lock().releasing.is_empty());
     }
 }

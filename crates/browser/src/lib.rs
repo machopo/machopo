@@ -47,6 +47,7 @@ mod navigation_request;
 mod port_router;
 mod profile;
 mod render_process_host;
+mod shared_worker;
 pub mod shutdown;
 mod site_info;
 mod site_instance;

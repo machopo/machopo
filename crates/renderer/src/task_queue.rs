@@ -21,7 +21,7 @@ use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use protocol::control_channel::{ChannelLink, send_over, to_renderer};
 use protocol::renderer::{RendererMsg, Routed};
-use protocol::{DedicatedWorkerToken, LocalFrameToken, WorkerToken};
+use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -53,6 +53,12 @@ pub(crate) enum MainThreadTask {
     Worker {
         id: u64,
         event: crate::worker_thread::WorkerEvent,
+    },
+    /// A `SharedWorker` client port accepted on the IO thread before
+    /// `CreateSharedWorker` registered the worker's route on the main thread.
+    SharedWorkerConnect {
+        worker: SharedWorkerToken,
+        port: dom::PortEnd,
     },
     /// From another thread: the DOM's message ports may have messages
     /// (`dom::PortWaker`), which the DOM numbers as its tasks as this one
@@ -591,6 +597,22 @@ impl MainThreadScheduler {
         }
     }
 
+    /// Tries to deliver a newly accepted `SharedWorker` client `port` directly
+    /// to `worker`'s thread; returns `Err(port)` if the worker's route is not
+    /// currently registered (e.g. startup race right behind `CreateSharedWorker`).
+    pub(crate) fn try_send_worker_connect(
+        &self,
+        worker: SharedWorkerToken,
+        port: dom::PortEnd,
+    ) -> Result<(), dom::PortEnd> {
+        let routes = self.lock_routes();
+        let Some(tasks) = routes.get(&WorkerToken::Shared(worker)) else {
+            return Err(port);
+        };
+        crate::worker_thread::post_task(tasks, crate::worker_thread::WorkerTask::Connect(port));
+        Ok(())
+    }
+
     /// A new dedicated worker's local number, from 1, for the JS `Worker`
     /// object in whichever thread made it.
     pub(crate) fn next_worker_id(&self) -> u64 {
@@ -924,6 +946,20 @@ impl RendererSender {
                 bridge.on_port_message(to, message);
                 return Ok(());
             }
+            (RendererMsg::SharedWorkerConnect { worker, port }, Some(bridge)) => {
+                // Accept the port synchronously on the IO thread so any
+                // immediately following `PortMessage` / `PortClosed` from
+                // `PortRouting::deliver_and_arrive` finds it in `bridged`.
+                let end = bridge.accept(port);
+                if let Err(end) = scheduler.try_send_worker_connect(worker, end) {
+                    let _ = scheduler.post(
+                        TaskQueue::Browser,
+                        MainThreadTask::SharedWorkerConnect { worker, port: end },
+                        false,
+                    );
+                }
+                return Ok(());
+            }
             (msg, _) => msg,
         };
         if let Some(bridge) = bridge {
@@ -1129,6 +1165,7 @@ mod tests {
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
+            MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),
             MainThreadTask::PortMessages => "ports".to_owned(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),

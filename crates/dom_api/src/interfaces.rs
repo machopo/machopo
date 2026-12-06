@@ -37,11 +37,11 @@ use crate::typed::{
     PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
     PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderResult,
     Records, RelatedTarget, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
-    Serialized, SignalMember, SignalObject, Slottables, StaticRangeInitArg, StorageAreaObject,
-    StorageEventObject, StringOrNumber, StringPairs, Strings, TargetObject, TextEventObject,
-    TimelineArg, TimerHandler, TransitionEventObject, U16Default302, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WhatToShow,
-    WheelEventObject, WindowProxy, WorkerObject,
+    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
+    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler, TransitionEventObject,
+    U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
+    WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -261,6 +261,17 @@ crate::declare! {
         attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
     }
 
+    // HTML's shared workers (`worker.rs`): a client handle in a `Window` realm
+    // communicating with the browser-owned `SharedWorker` via `port`.
+    #[exposed(Window)]
+    interface SharedWorker : EventTarget [type = SharedWorkerObject] {
+        #[front]
+        constructor(scriptURL: DomString, options?: SharedWorkerOptionsArg) = worker::construct_shared;
+        attribute port: MessagePort, get = worker::shared_port;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+    }
+
     dictionary WorkerOptions {
         credentials: String = String::from("same-origin"),
         name: String = String::new(),
@@ -315,6 +326,17 @@ crate::declare! {
         attribute onmessage: EventHandler, get = handlers::worker_global_handler::<{ event_type::MESSAGE }>, set = handlers::set_worker_global_handler::<_, { event_type::MESSAGE }>;
         #[front]
         attribute onmessageerror: EventHandler, get = handlers::worker_global_handler::<{ event_type::MESSAGEERROR }>, set = handlers::set_worker_global_handler::<_, { event_type::MESSAGEERROR }>;
+    }
+
+    #[global]
+    #[exposed(SharedWorker)]
+    interface SharedWorkerGlobalScope : WorkerGlobalScope [type = dom::WorkerGlobalScope] {
+        #[replaceable]
+        attribute name: DomString, get = worker::name;
+        #[front]
+        method close() = worker::close;
+        #[front]
+        attribute onconnect: EventHandler, get = handlers::worker_global_handler::<{ event_type::CONNECT }>, set = handlers::set_worker_global_handler::<_, { event_type::CONNECT }>;
     }
 
     // HTML's `WorkerLocation`: a worker's global's URL and its parts, read

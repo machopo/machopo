@@ -1698,11 +1698,20 @@ fn report(
         }
         None => Reported::NotCanceled,
     };
-    // A worker's, not canceled: its `Worker`'s too (HTML's "report an
-    // exception" of a worker's global); one thrown while its global
+    // A dedicated worker's, not canceled: its `Worker`'s too (HTML's "report
+    // an exception" of a worker's global); one thrown while its global
     // reported another (by its `onerror`) too, its event not fired there.
+    // Shared worker runtime errors stay on the global scope.
+    let is_dedicated_worker = match &at {
+        Some(dom::GlobalRoot::WorkerGlobal(global)) => scope
+            .state()
+            .0
+            .dom
+            .read(|cx| cx.worker_global_kind(global.get(cx.gc)) == dom::WorkerKind::Dedicated),
+        _ => false,
+    };
     if reported != Reported::Canceled
-        && matches!(at, Some(dom::GlobalRoot::WorkerGlobal(_)))
+        && is_dedicated_worker
         && let Some(host) = scope.state().0.caches.worker_global_host.as_deref()
     {
         host.report_error(dom_api::WorkerError {

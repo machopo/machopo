@@ -25,6 +25,9 @@ pub(crate) const PORT_QUEUE_LIMIT: usize = 64 << 20;
 /// What one renderer's messages may hold of it, over every port they wait
 /// for: many ports don't get past the first limit.
 pub(crate) const SENDER_QUEUE_LIMIT: usize = 256 << 20;
+/// Maximum number of queued re-releases (`ReleasePort`) allowed while an
+/// earlier release is still waiting for `PortReleaseDone`.
+pub(crate) const MAX_PENDING_RELEASES: usize = 64;
 
 /// What a call asks of its caller.
 #[derive(Debug, PartialEq)]
@@ -61,6 +64,9 @@ struct Port {
     home: Option<RendererId>,
     carrier: Option<RendererId>,
     held: Option<RendererId>,
+    /// Subsequent renderers that received and immediately re-released this end
+    /// before `held` completed `PortReleaseDone`, served in strict FIFO order.
+    pending_releases: VecDeque<RendererId>,
     /// The end it is entangled with is closed: told as it arrives.
     peer_gone: bool,
     queue: VecDeque<Queued>,
@@ -82,6 +88,7 @@ impl Port {
             home: None,
             carrier: None,
             held: None,
+            pending_releases: VecDeque::new(),
             peer_gone: false,
             queue: VecDeque::new(),
             queued: 0,
@@ -92,7 +99,10 @@ impl Port {
 
     /// Whether `renderer` has anything of it.
     fn concerns(&self, renderer: RendererId) -> bool {
-        self.home == Some(renderer) || self.carrier == Some(renderer) || self.held == Some(renderer)
+        self.home == Some(renderer)
+            || self.carrier == Some(renderer)
+            || self.held == Some(renderer)
+            || self.pending_releases.contains(&renderer)
     }
 }
 
@@ -156,6 +166,25 @@ impl PortRouter {
                 .is_some_and(|port| port.carrier == Some(renderer))
                 && !ports.iter().take(at).any(|before| before == id)
         })
+    }
+
+    /// Atomically checks [`Self::ships`] for `renderer` and clears `carrier` on
+    /// every port in `ports` so the browser holds them while an asynchronous
+    /// handoff (such as fetching a shared worker's main script) runs.
+    ///
+    /// Once claimed, `renderer` can neither ship nor close those ends and
+    /// `renderer_gone(renderer)` will not remove them directly; the caller must
+    /// eventually call [`Self::arrived_at`] or [`Self::dropped`].
+    pub(crate) fn claim(&mut self, renderer: RendererId, ports: &[PortId]) -> bool {
+        if !self.ships(renderer, ports) {
+            return false;
+        }
+        for &id in ports {
+            if let Some(port) = self.ports.get_mut(&id) {
+                port.carrier = None;
+            }
+        }
+        true
     }
 
     /// `PostPortMessage`: `renderer` posted `message` through `from`.
@@ -351,8 +380,18 @@ impl PortRouter {
             // is dropped.
             return vec![Action::Released(renderer, port)];
         };
-        if found.home != Some(renderer) || found.held.is_some() {
+        if found.home != Some(renderer) {
             return vec![Action::Bad(renderer)];
+        }
+        if found.held.is_some() {
+            if found.pending_releases.len() >= MAX_PENDING_RELEASES {
+                return vec![Action::Bad(renderer)];
+            }
+            found.home = None;
+            found.carrier = Some(renderer);
+            found.told = None;
+            found.pending_releases.push_back(renderer);
+            return Vec::new();
         }
         found.home = None;
         found.carrier = Some(renderer);
@@ -430,6 +469,17 @@ impl PortRouter {
                 nested.home = None;
                 nested.carrier = None;
             }
+        }
+        if let Some(next) = self
+            .ports
+            .get_mut(&port)
+            .and_then(|found| found.pending_releases.pop_front())
+        {
+            if let Some(found) = self.ports.get_mut(&port) {
+                found.held = Some(next);
+            }
+            actions.push(Action::Released(next, port));
+            return actions;
         }
         self.flush(port, &mut actions);
         self.tell(port, &mut actions);
@@ -601,6 +651,12 @@ impl PortRouting {
     /// Whether `renderer` may ship `ports` in a message (`PortRouter::ships`).
     pub(crate) fn ships(&self, renderer: RendererId, ports: &[PortId]) -> bool {
         self.lock().router.ships(renderer, ports)
+    }
+
+    /// Atomically verifies and claims ownership of `ports` from `renderer`
+    /// (`PortRouter::claim`).
+    pub(crate) fn claim(&self, renderer: RendererId, ports: &[PortId]) -> bool {
+        self.lock().router.claim(renderer, ports)
     }
 }
 
@@ -1244,5 +1300,128 @@ mod tests {
             )),
             "B's immediate reply must reach A: {a_msgs:?}"
         );
+    }
+
+    #[test]
+    fn claim_prevents_double_ship_and_client_close_while_queuing_messages() {
+        let mut router = PortRouter::default();
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        assert!(!router.claim(A, &[id(2), id(2)]));
+        assert!(!router.claim(B, &[id(2)]));
+        assert!(router.claim(A, &[id(2)]));
+        // Once claimed, A may not re-claim, re-ship, or close `id(2)`.
+        assert!(!router.ships(A, &[id(2)]));
+        assert!(!router.claim(A, &[id(2)]));
+        assert_eq!(router.close(A, id(2)), [Action::Bad(A)]);
+        // Messages posted on A's staying peer `id(1)` queue cleanly while `id(2)` is claimed.
+        assert!(router.post(A, id(1), message("early-1", &[])).is_empty());
+        assert!(router.post(A, id(1), message("early-2", &[])).is_empty());
+        // Delivering `id(2)` to B flushes the queued messages in FIFO order.
+        let delivered = router.arrived_at(B, &[id(2)]);
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|a| matches!(a, Action::Message(..)))
+                .collect::<Vec<_>>(),
+            vec![
+                &Action::Message(B, id(2), message("early-1", &[])),
+                &Action::Message(B, id(2), message("early-2", &[])),
+            ]
+        );
+
+        // Claimed port aborted via `dropped()` informs peer and frees table state.
+        assert!(router.export(A, id(4), id(3)).is_empty());
+        assert!(router.claim(A, &[id(4)]));
+        assert!(router.post(A, id(3), message("never", &[])).is_empty());
+        assert_eq!(router.dropped(&[id(4)]), [Action::Closed(A, id(3))]);
+        assert!(!router.ports.contains_key(&id(4)));
+        assert!(router.ports[&id(3)].peer_gone);
+
+        // If A dies while `id(6)` is claimed, `id(6)` itself stays until caller calls `dropped`,
+        // keeping its queued messages intact with `peer_gone = true`.
+        let mut router = PortRouter::default();
+        assert!(router.export(A, id(6), id(5)).is_empty());
+        assert!(router.claim(A, &[id(6)]));
+        assert!(router.post(A, id(5), message("last-wish", &[])).is_empty());
+        assert!(router.renderer_gone(A).is_empty());
+        assert!(router.ports.contains_key(&id(6)));
+        assert!(router.ports[&id(6)].peer_gone);
+        assert!(router.dropped(&[id(6)]).is_empty());
+        assert!(!router.ports.contains_key(&id(6)));
+    }
+
+    #[test]
+    fn rapid_re_release_queues_fifo_for_chain_and_boomerang() {
+        let mut router = PortRouter::default();
+        // Pipe (1 in D, 2 initially in A).
+        const D: RendererId = RendererId(4);
+        assert!(router.export(D, id(2), id(1)).is_empty());
+        let _ = router.arrived_at(A, &[id(2)]);
+        // A releases `id(2)` -> D must leave its lane first, so A stays `held`.
+        let rel_a = router.release(A, id(2));
+        let serial = match rel_a.as_slice() {
+            [Action::Lane(D, p, None, s)] if *p == id(1) => *s,
+            other => panic!("expected Lane teardown from D, got {other:?}"),
+        };
+        // Message ships `id(2)` to B before A finishes release.
+        assert!(router.arrived_at(B, &[id(2)]).is_empty());
+        // B immediately re-releases `id(2)` to ship back to A (boomerang).
+        assert!(router.release(B, id(2)).is_empty());
+        assert!(router.ships(B, &[id(2)]));
+        // Duplicate release from B fails because home was cleared.
+        assert_eq!(router.release(B, id(2)), [Action::Bad(B)]);
+        // Message brings `id(2)` back to A, which immediately re-releases to C.
+        assert!(router.arrived_at(A, &[id(2)]).is_empty());
+        assert!(router.release(A, id(2)).is_empty());
+        assert!(router.arrived_at(C, &[id(2)]).is_empty());
+        // D finishes lane teardown and posts a late message `m3` after leaving.
+        assert_eq!(router.lane_left(D, serial), [Action::Released(A, id(2))]);
+        assert!(router.post(D, id(1), message("m3", &[])).is_empty());
+        // A's first release_done returns [m1, m2]; router hands off to B without flushing yet.
+        assert_eq!(
+            router.release_done(A, id(2), vec![message("m1", &[]), message("m2", &[])]),
+            [Action::Released(B, id(2))]
+        );
+        // Out-of-order release_done from A fails while B is held.
+        assert_eq!(router.release_done(A, id(2), vec![]), [Action::Bad(A)]);
+        // B's release_done advances to A's second release.
+        assert_eq!(
+            router.release_done(B, id(2), vec![]),
+            [Action::Released(A, id(2))]
+        );
+        // A's second release_done drains all messages to C in strict FIFO order.
+        let flushed = router.release_done(A, id(2), vec![]);
+        let texts: Vec<_> = flushed
+            .iter()
+            .filter_map(|a| match a {
+                Action::Message(to, port, m) if *to == C && *port == id(2) => {
+                    Some(String::from_utf8(m.data.to_vec()).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["m1", "m2", "m3"]);
+    }
+
+    #[test]
+    fn rapid_re_release_rejects_past_cap_and_handles_renderer_gone() {
+        let mut router = PortRouter::default();
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        let _ = router.arrived_at(B, &[id(2)]);
+        // Start first release on B (held = Some(B)).
+        let _ = router.release(B, id(2));
+        for i in 0..MAX_PENDING_RELEASES {
+            let hop = RendererId(100 + i as u64);
+            assert!(router.arrived_at(hop, &[id(2)]).is_empty());
+            assert!(router.release(hop, id(2)).is_empty());
+        }
+        let overflow = RendererId(999);
+        assert!(router.arrived_at(overflow, &[id(2)]).is_empty());
+        assert_eq!(router.release(overflow, id(2)), [Action::Bad(overflow)]);
+
+        // If a queued pending-release renderer crashes, the port closes cleanly.
+        let mid = RendererId(105);
+        assert_eq!(router.renderer_gone(mid), [Action::Closed(A, id(1))]);
+        assert!(!router.ports.contains_key(&id(2)));
     }
 }

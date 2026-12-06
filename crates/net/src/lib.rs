@@ -715,6 +715,25 @@ impl NetworkContext {
             response
         })
     }
+
+    /// Loads the `blob:` URL `request` within `requester`'s partition for a
+    /// UI-thread-ordered consumer (such as `SharedWorker` script resolution):
+    /// still enforces partition ownership, while relying on UI-thread
+    /// [`Self::forget_blob_url`] ordering rather than the earlier IO-thread
+    /// `revoked` flag.
+    pub fn load_blob_url_ui_ordered(
+        &self,
+        request: &ResourceRequest,
+        requester: &BlobPartition,
+    ) -> LoadResult {
+        let start = ipc::TimeTicks::now();
+        self.blob_urls
+            .load_ui_ordered(request, requester)
+            .map(|mut response| {
+                response.head.timing = Some(url_loader::local_timing(start));
+                response
+            })
+    }
 }
 
 /// One load's task on the `NetworkService` thread: loads `request` and tells

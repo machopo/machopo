@@ -4,9 +4,19 @@
 
 use std::time::Instant;
 
+use base::AtomicSequenceNumber;
 use net::{NetworkContext, NetworkContextParams};
 
 use crate::{ContentSettings, DomStorageContext, Profile, shutdown};
+
+/// Unique identifier for a [`StoragePartition`] instance, used to keep
+/// per-partition browser services (such as `SharedWorkerService`) isolated
+/// inside the global [`RenderProcessHosts`](crate::RenderProcessHosts) table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StoragePartitionId(u64);
+
+static STORAGE_PARTITION_IDS: AtomicSequenceNumber<u64> =
+    AtomicSequenceNumber::<u64>::starting_at(1);
 
 /// The HTTP cache's folder in the profile's cache folder (Chromium's
 /// `chrome::kCacheDirname`).
@@ -14,6 +24,7 @@ const CACHE_DIRNAME: &str = "Cache";
 
 #[derive(Clone)]
 pub struct StoragePartition {
+    id: StoragePartitionId,
     network: NetworkContext,
     dom_storage: DomStorageContext,
     /// The router of the message pipes between its renderers.
@@ -28,6 +39,7 @@ impl StoragePartition {
     /// cache folder (`ProfileImpl`'s `GetUserCacheDirectory`).
     pub fn new(profile: &Profile, network: NetworkContextParams) -> std::io::Result<Self> {
         Ok(Self {
+            id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network: NetworkContext::start(NetworkContextParams {
                 data_directory: profile.dir().map(std::path::Path::to_path_buf),
                 http_cache_directory: profile.cache_dir().map(|dir| dir.join(CACHE_DIRNAME)),
@@ -37,6 +49,10 @@ impl StoragePartition {
             ports: crate::port_router::PortRouting::default(),
             content_settings: ContentSettings::new(profile)?,
         })
+    }
+
+    pub(crate) fn id(&self) -> StoragePartitionId {
+        self.id
     }
 
     pub fn network(&self) -> &NetworkContext {

@@ -17,13 +17,14 @@ use std::rc::{Rc, Weak};
 
 use base::AtomicSequenceNumber;
 use protocol::prescan::ScriptEngineKind;
-use protocol::renderer::RendererHostMsg;
+use protocol::renderer::{RendererHostMsg, RendererMsg};
 use protocol::viz::{EmbedToken, FrameSinkId};
-use protocol::{LocalFrameToken, TabId};
+use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 
 use crate::bad_message::BadMessageReason;
 use crate::frame_tree::FrameTreeNodeId;
-use crate::render_process_host::{RenderProcessHost, RendererId};
+use crate::render_process_host::{LoaderParams, RenderProcessHost, RendererId};
+use crate::shared_worker::{ConnectRequest, SharedWorkerService};
 use crate::site_info::SiteInfo;
 
 /// `content::BrowsingInstance`, by its number: browsing contexts that may
@@ -202,11 +203,126 @@ impl OriginAgentClusterState {
     }
 }
 
+/// Split-borrow view over [`RenderProcessHosts::hosts`] passed into
+/// [`SharedWorkerService`] so shared-worker coordination stays lock-free on
+/// the UI thread without interior mutability.
+pub(crate) struct WorkerHostPool<'a> {
+    hosts: &'a mut HashMap<RendererId, Hosted>,
+    shutting_down: bool,
+}
+
+impl WorkerHostPool<'_> {
+    pub(crate) fn loader_params(&self, renderer: RendererId, loader: u64) -> Option<LoaderParams> {
+        self.hosts
+            .get(&renderer)
+            .and_then(|hosted| hosted.host.loader_params(loader))
+    }
+
+    pub(crate) fn send_to_root(
+        &self,
+        renderer: RendererId,
+        local_root: LocalFrameToken,
+        msg: RendererMsg,
+    ) {
+        if let Some(hosted) = self.hosts.get(&renderer) {
+            hosted.host.send_to_root(local_root, msg);
+        }
+    }
+
+    pub(crate) fn send_process(&self, renderer: RendererId, msg: RendererMsg) {
+        if let Some(hosted) = self.hosts.get(&renderer) {
+            hosted.host.send_process(msg);
+        }
+    }
+
+    pub(crate) fn sender(&self, renderer: RendererId) -> Option<renderer::RendererSender> {
+        self.hosts.get(&renderer).map(|hosted| hosted.host.sender())
+    }
+
+    pub(crate) fn increment_worker_ref(&mut self, renderer: RendererId) -> bool {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return false;
+        };
+        if hosted.host.is_ending() {
+            return false;
+        }
+        let Some(next) = hosted.worker_ref_count.checked_add(1) else {
+            return false;
+        };
+        hosted.worker_ref_count = next;
+        true
+    }
+
+    pub(crate) fn add_worker_host(&mut self, host: RenderProcessHost) -> RendererId {
+        self.hosts.retain(|_, hosted| hosted.in_use());
+        let renderer = host.id();
+        self.hosts.insert(
+            renderer,
+            Hosted {
+                host,
+                site_instances: Vec::new(),
+                local_roots: Vec::new(),
+                worker_ref_count: 1,
+                retired_roots: HashSet::new(),
+            },
+        );
+        renderer
+    }
+
+    pub(crate) fn register_shared_worker(
+        &self,
+        renderer: RendererId,
+        token: SharedWorkerToken,
+        params: LoaderParams,
+        opaque: bool,
+    ) {
+        if let Some(hosted) = self.hosts.get(&renderer) {
+            hosted.host.register_shared_worker(token, params, opaque);
+        }
+    }
+
+    pub(crate) fn unregister_shared_worker(&self, renderer: RendererId, token: SharedWorkerToken) {
+        if let Some(hosted) = self.hosts.get(&renderer) {
+            hosted.host.unregister_shared_worker(token);
+        }
+    }
+
+    /// Decrements `renderer`'s worker ref count. Returns `true` when the host
+    /// is no longer reusable for future shared workers (unloaded now during
+    /// normal execution, or left in the table for `wait_for_remaining_shutdown`
+    /// during whole-browser shutdown).
+    pub(crate) fn release_worker_ref(&mut self, renderer: RendererId) -> bool {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return true;
+        };
+        let Some(next) = hosted.worker_ref_count.checked_sub(1) else {
+            return true;
+        };
+        hosted.worker_ref_count = next;
+        if hosted.worker_ref_count > 0 || !hosted.local_roots.is_empty() {
+            return false;
+        }
+        if self.shutting_down {
+            return true;
+        }
+        if let Some(removed) = self.hosts.remove(&renderer) {
+            removed.host.unload();
+        }
+        true
+    }
+}
+
 /// The browser-wide table of live [`RenderProcessHost`]s, keyed by
 /// [`RendererId`]. Every tab of the embedder shares the same table.
 #[derive(Default)]
 pub struct RenderProcessHosts {
     hosts: HashMap<RendererId, Hosted>,
+    /// Lock-free UI-thread coordinator for `SharedWorker` instances across all
+    /// `StoragePartition`s (partitioned by `StoragePartitionId`).
+    shared_workers: SharedWorkerService,
+    /// Set by [`Self::ask_all_to_shut_down`] so worker-only hosts stay in
+    /// `hosts` for bounded joining in [`Self::wait_for_remaining_shutdown`].
+    shutting_down: bool,
     /// Per-`BrowsingInstance` historical agent cluster keying map (HTML's
     /// historical agent cluster key map; Chromium's
     /// `ChildProcessSecurityPolicyImpl::BrowsingInstanceState`): shared across
@@ -323,12 +439,88 @@ impl RenderProcessHosts {
             .and_then(|hosted| hosted.host.blob_partition(worker, loader, url))
     }
 
+    /// Connects a `Window` document to a `SharedWorker` via the embedded
+    /// [`SharedWorkerService`].
+    pub(crate) fn connect_shared_worker(
+        &mut self,
+        request: ConnectRequest,
+    ) -> Result<(), BadMessageReason> {
+        let mut pool = WorkerHostPool {
+            hosts: &mut self.hosts,
+            shutting_down: self.shutting_down,
+        };
+        let result = self.shared_workers.connect(&mut pool, request);
+        self.prune_origin_agent_clusters();
+        result
+    }
+
+    /// Completes a browser-initiated `SharedWorker` main-script fetch on the UI
+    /// thread (`ContentsEvent::SharedWorkerScriptFetched`).
+    pub fn on_shared_worker_script_fetched(
+        &mut self,
+        worker: SharedWorkerToken,
+        result: protocol::network::LoadResult,
+    ) {
+        let mut pool = WorkerHostPool {
+            hosts: &mut self.hosts,
+            shutting_down: self.shutting_down,
+        };
+        self.shared_workers
+            .on_script_fetched(&mut pool, worker, result);
+        self.prune_origin_agent_clusters();
+    }
+
+    /// Removes all `SharedWorker` client registrations owned by document
+    /// `(renderer, loader)` and immediately terminates any worker whose owner
+    /// set becomes empty.
+    pub(crate) fn shared_worker_document_gone(&mut self, renderer: RendererId, loader: u64) {
+        let mut pool = WorkerHostPool {
+            hosts: &mut self.hosts,
+            shutting_down: self.shutting_down,
+        };
+        self.shared_workers
+            .document_gone(&mut pool, renderer, loader);
+        self.prune_origin_agent_clusters();
+    }
+
+    /// Number of currently tracked `SharedWorker` hosts across all partitions.
+    #[cfg(test)]
+    pub(crate) fn shared_worker_count(&self) -> usize {
+        self.shared_workers.len()
+    }
+
+    /// Number of pooled worker-only renderer processes tracked by
+    /// `SharedWorkerService`.
+    #[cfg(test)]
+    pub(crate) fn shared_worker_process_count(&self) -> usize {
+        self.shared_workers.worker_process_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_worker_tokens_for_testing(&self) -> Vec<SharedWorkerToken> {
+        self.shared_workers.tokens_for_testing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_worker_renderer_for_testing(
+        &self,
+        token: SharedWorkerToken,
+    ) -> Option<RendererId> {
+        self.shared_workers.renderer_for_testing(token)
+    }
+
+    /// Number of live renderer hosts currently held in this table.
+    pub fn host_count(&self) -> usize {
+        self.hosts.len()
+    }
+
     /// Applies process-level UI-thread bookkeeping for `msg` from `renderer`
     /// regardless of whether any tab hosts a local root on `renderer`.
     ///
     /// Embedders call this before iterating the `tabs` of [`Route::Renderer`]
-    /// so tabless worker-only renderers still forget revoked blob URLs, reap
-    /// exited processes on `RendererGone`, and drop their table entry.
+    /// so tabless worker-only renderers still forget revoked blob URLs, update
+    /// `SharedWorker` lifecycle state, reap exited processes on `RendererGone`,
+    /// and drop their table entry.
     pub fn handle_process_message(&mut self, renderer: RendererId, msg: &RendererHostMsg) {
         match msg {
             RendererHostMsg::RevokeBlobUrl {
@@ -340,6 +532,31 @@ impl RenderProcessHosts {
                     hosted.host.forget_blob_url(*worker, *loader, url);
                 }
             }
+            RendererHostMsg::SharedWorkerStarted { worker } => {
+                let mut pool = WorkerHostPool {
+                    hosts: &mut self.hosts,
+                    shutting_down: self.shutting_down,
+                };
+                self.shared_workers.on_started(&mut pool, renderer, *worker);
+            }
+            RendererHostMsg::SharedWorkerScriptFailed { worker } => {
+                let mut pool = WorkerHostPool {
+                    hosts: &mut self.hosts,
+                    shutting_down: self.shutting_down,
+                };
+                self.shared_workers
+                    .on_script_failed(&mut pool, renderer, *worker);
+                self.prune_origin_agent_clusters();
+            }
+            RendererHostMsg::SharedWorkerGone { worker } => {
+                let mut pool = WorkerHostPool {
+                    hosts: &mut self.hosts,
+                    shutting_down: self.shutting_down,
+                };
+                self.shared_workers
+                    .on_worker_gone(&mut pool, renderer, *worker);
+                self.prune_origin_agent_clusters();
+            }
             RendererHostMsg::RendererGone => {
                 let remove = if let Some(hosted) = self.hosts.get_mut(&renderer) {
                     hosted.host.ended();
@@ -350,8 +567,13 @@ impl RenderProcessHosts {
                 };
                 if remove {
                     self.hosts.remove(&renderer);
-                    self.prune_origin_agent_clusters();
                 }
+                let mut pool = WorkerHostPool {
+                    hosts: &mut self.hosts,
+                    shutting_down: self.shutting_down,
+                };
+                self.shared_workers.renderer_gone(&mut pool, renderer);
+                self.prune_origin_agent_clusters();
             }
             _ => {}
         }
@@ -376,14 +598,20 @@ impl RenderProcessHosts {
         hosted.worker_ref_count = 0;
         if hosted.local_roots.is_empty() {
             self.hosts.remove(&renderer);
-            self.prune_origin_agent_clusters();
         }
+        let mut pool = WorkerHostPool {
+            hosts: &mut self.hosts,
+            shutting_down: self.shutting_down,
+        };
+        self.shared_workers.renderer_gone(&mut pool, renderer);
+        self.prune_origin_agent_clusters();
         true
     }
 
     /// Phase 1 of browser shutdown: asks every live host in the table (including
     /// tabless worker-only hosts) to shut down without waiting.
-    pub fn ask_all_to_shut_down(&self) {
+    pub fn ask_all_to_shut_down(&mut self) {
+        self.shutting_down = true;
         for hosted in self.hosts.values() {
             hosted.host.ask_to_shut_down();
         }
@@ -398,6 +626,7 @@ impl RenderProcessHosts {
         asked: std::time::Instant,
         deadline: std::time::Instant,
     ) -> Option<crate::GaveUp> {
+        self.shared_workers.clear_all();
         let mut ids: Vec<RendererId> = self.hosts.keys().copied().collect();
         ids.sort_unstable();
         let mut first_gave_up = None;
@@ -699,7 +928,16 @@ impl RenderProcessHosts {
         local_root: LocalFrameToken,
         swap: Option<protocol::renderer::RemoteMainFrame>,
     ) -> Option<RenderProcessHost> {
-        let hosted = self.hosts.get_mut(&instance.renderer)?;
+        let renderer = instance.renderer;
+        {
+            let mut pool = WorkerHostPool {
+                hosts: &mut self.hosts,
+                shutting_down: self.shutting_down,
+            };
+            self.shared_workers
+                .local_root_gone(&mut pool, renderer, local_root);
+        }
+        let hosted = self.hosts.get_mut(&renderer)?;
         let before = hosted.local_roots.len();
         hosted
             .local_roots

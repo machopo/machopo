@@ -46,13 +46,19 @@ use std::thread::JoinHandle;
 
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 
-use dom_api::{ClassicScript, EngineSettings, WorkerEngine, WorkerError, WorkerStart};
+use dom_api::{
+    ClassicScript, EngineSettings, ScriptRunOutcome, SharedWorkerStart, WorkerEngine, WorkerError,
+    WorkerStart,
+};
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, ResponseTainting,
 };
-use protocol::renderer::{RendererHostMsg, RendererMsg};
-use protocol::{DedicatedWorkerToken, WorkerToken};
+use protocol::renderer::{RendererHostMsg, RendererMsg, SharedWorkerInit};
+use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
+
+/// Constructor callback for a dedicated or shared [`WorkerEngine`].
+pub type WorkerEngineMake = fn(EngineSettings, dom::WorkerKind) -> Box<dyn WorkerEngine>;
 
 use crate::task_queue::MainThreadScheduler;
 
@@ -72,6 +78,8 @@ pub(crate) enum WorkerEvent {
 pub(crate) enum WorkerTask {
     /// A message from its `Worker`.
     Message(dom::SerializedMessage),
+    /// A newly connected client's `MessagePort` for a `SharedWorker`.
+    Connect(dom::PortEnd),
     /// Terminated: its loop ends.
     Stop,
     /// What the browser answers it: its main script
@@ -96,7 +104,7 @@ impl WorkerTask {
     fn queue(&self) -> WorkerQueue {
         match self {
             Self::Stop => WorkerQueue::Control,
-            Self::Message(_) | Self::Child { .. } => WorkerQueue::Owner,
+            Self::Message(_) | Self::Connect(_) | Self::Child { .. } => WorkerQueue::Owner,
             Self::Browser(_) => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => {
@@ -213,6 +221,9 @@ pub(crate) enum Owner {
     /// The worker identified by `WorkerToken`: a task in its channel (through
     /// the scheduler's routes: none once it is no more).
     Worker(WorkerToken),
+    /// A browser-owned `SharedWorker`: has no single owner thread (`postMessage`
+    /// and runtime error propagation do not apply).
+    Shared,
 }
 
 impl Owner {
@@ -227,6 +238,7 @@ impl Owner {
                     event: Box::new(event),
                 },
             ),
+            Self::Shared => {}
         }
     }
 }
@@ -271,7 +283,7 @@ struct Running {
 pub(crate) struct Workers {
     /// What makes a worker's engine (on its thread); none: workers can't
     /// be made.
-    engine: Option<fn(EngineSettings) -> Box<dyn WorkerEngine>>,
+    engine: Option<WorkerEngineMake>,
     settings: EngineSettings,
     /// The browser's user agent string and whether automation controls it,
     /// for each worker's `navigator` (as the page's is told).
@@ -284,6 +296,13 @@ pub(crate) struct Workers {
     home: Owner,
     /// The loaders their loads go through: their creators'.
     loaders: WorkerLoaders,
+    /// Maps each committed document `loader` in this renderer to its owning
+    /// `LocalFrameToken` so `new SharedWorker()` stamps `ConnectSharedWorker`
+    /// with the right local root (populated on the main thread only).
+    loader_roots: Rc<RefCell<HashMap<u64, LocalFrameToken>>>,
+    /// Main-thread `BlobUrls` registry, flushed selectively ahead of
+    /// `ConnectSharedWorker` for `blob:` URLs revoked earlier in the same task.
+    blob_urls: RefCell<Option<crate::loader::BlobUrls>>,
     running: RefCell<HashMap<u64, Running>>,
     /// The workers' threads, joined as the renderer goes (each ends soon
     /// after it is stopped).
@@ -292,7 +311,7 @@ pub(crate) struct Workers {
 
 impl Workers {
     pub(crate) fn new(
-        engine: Option<fn(EngineSettings) -> Box<dyn WorkerEngine>>,
+        engine: Option<WorkerEngineMake>,
         settings: EngineSettings,
         agent: Agent,
         scheduler: Arc<MainThreadScheduler>,
@@ -308,9 +327,35 @@ impl Workers {
             to_browser,
             home,
             loaders,
+            loader_roots: Rc::new(RefCell::new(HashMap::new())),
+            blob_urls: RefCell::new(None),
             running: RefCell::new(HashMap::new()),
             threads: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Returns a shared handle to the main thread's `loader -> local_root` map
+    /// (for synchronous `window.open()` initial loaders).
+    pub(crate) fn loader_roots(&self) -> Rc<RefCell<HashMap<u64, LocalFrameToken>>> {
+        self.loader_roots.clone()
+    }
+
+    /// Records that `loader` belongs to `local_root`.
+    pub(crate) fn record_loader_root(&self, loader: u64, local_root: LocalFrameToken) {
+        self.loader_roots.borrow_mut().insert(loader, local_root);
+    }
+
+    /// Attaches the main thread's [`BlobUrls`](crate::loader::BlobUrls) table
+    /// so same-task `revokeObjectURL` calls flush before `ConnectSharedWorker`.
+    pub(crate) fn set_blob_urls(&self, blob_urls: crate::loader::BlobUrls) {
+        *self.blob_urls.borrow_mut() = Some(blob_urls);
+    }
+
+    /// Removes loader mappings belonging to a destroyed `local_root`.
+    pub(crate) fn forget_local_root_loaders(&self, local_root: LocalFrameToken) {
+        self.loader_roots
+            .borrow_mut()
+            .retain(|_, root| *root != local_root);
     }
 
     /// Their thread's engine's host of them: an `Rc` of the same, as the
@@ -378,7 +423,7 @@ impl Workers {
         };
         let token = MainThreadScheduler::new_dedicated_worker_token();
         let parent_worker = match self.home {
-            Owner::Main => None,
+            Owner::Main | Owner::Shared => None,
             Owner::Worker(parent) => Some(parent),
         };
         let tasks = Arc::new(WorkerScheduler::default());
@@ -452,6 +497,180 @@ impl Workers {
             post_task(&worker.tasks, WorkerTask::Message(message));
         }
     }
+
+    fn start_shared(&self, start: SharedWorkerStart) -> Option<u64> {
+        if self.home != Owner::Main {
+            return None;
+        }
+        let loader = start.owner_loader?;
+        let local_root = self.loader_roots.borrow().get(&loader).copied()?;
+        if start.url.scheme() == "blob"
+            && let Some(blob_urls) = self.blob_urls.borrow().as_ref()
+        {
+            blob_urls.flush_revoked_url(&start.url);
+        }
+        let bridge = self.scheduler.port_bridge()?;
+        // Export writes `ExportPort` on the same control channel strictly
+        // before `ConnectSharedWorker`.
+        let port = dom_api::PortBridge::export(bridge.as_ref(), start.port);
+        let client_id = self.scheduler.next_worker_id();
+        let _ = self
+            .to_browser
+            .bound(local_root)
+            .send(RendererHostMsg::ConnectSharedWorker {
+                loader,
+                client_id,
+                url: start.url.into(),
+                name: start.name,
+                module: start.module,
+                credentials: crate::loader::script_credentials(start.credentials),
+                port,
+            });
+        Some(client_id)
+    }
+}
+
+struct RunningShared {
+    tasks: Arc<WorkerScheduler>,
+    shared: Arc<Shared>,
+}
+
+/// Browser-owned `SharedWorker` threads hosted inside this renderer process,
+/// independent of any `LocalRoot`.
+pub(crate) struct SharedWorkers {
+    engine: Option<WorkerEngineMake>,
+    settings: EngineSettings,
+    agent: Agent,
+    scheduler: Arc<MainThreadScheduler>,
+    to_browser: BrowserSender,
+    running: HashMap<SharedWorkerToken, RunningShared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl SharedWorkers {
+    pub(crate) fn new(
+        engine: Option<WorkerEngineMake>,
+        settings: EngineSettings,
+        agent: Agent,
+        scheduler: Arc<MainThreadScheduler>,
+        to_browser: BrowserSender,
+    ) -> Self {
+        Self {
+            engine,
+            settings,
+            agent,
+            scheduler,
+            to_browser,
+            running: HashMap::new(),
+            threads: Vec::new(),
+        }
+    }
+
+    /// Launches a classic `SharedWorker` thread for `init`.
+    pub(crate) fn create(&mut self, init: SharedWorkerInit) {
+        self.reap_finished();
+        let token = init.worker;
+        let Some(engine) = self.engine else {
+            let _ = self
+                .to_browser
+                .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+            return;
+        };
+        if self.running.contains_key(&token) {
+            return;
+        }
+        let tasks = Arc::new(WorkerScheduler::default());
+        let shared = Arc::new(Shared::default());
+        let time_origin = std::time::Instant::now();
+        // Register the route before spawning so any early responses or
+        // `SharedWorkerConnect` handoffs find the scheduler immediately.
+        self.scheduler
+            .add_worker_route(WorkerToken::Shared(token), tasks.clone());
+        let thread = std::thread::Builder::new()
+            .name("SharedWorker thread".into())
+            .spawn({
+                let tasks = tasks.clone();
+                let shared = shared.clone();
+                let scheduler = self.scheduler.clone();
+                let to_browser = self.to_browser.clone();
+                let settings = self.settings;
+                let agent = self.agent.clone();
+                move || {
+                    run_shared(SharedWorkerThread {
+                        token,
+                        init,
+                        time_origin,
+                        agent,
+                        make: engine,
+                        settings,
+                        tasks,
+                        shared,
+                        to_browser,
+                        scheduler,
+                    });
+                }
+            });
+        match thread {
+            Ok(thread) => {
+                self.threads.push(thread);
+                self.running.insert(token, RunningShared { tasks, shared });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no thread for a shared worker");
+                self.scheduler
+                    .remove_worker_route(WorkerToken::Shared(token));
+                let _ = self
+                    .to_browser
+                    .send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+            }
+        }
+    }
+
+    /// Delivers a `SharedWorkerConnect` port that arrived on the main thread's
+    /// fallback queue; dropping `port` if `worker` is no longer running causes
+    /// `PortBridge` to send `ClosePort`.
+    pub(crate) fn connect(&self, worker: SharedWorkerToken, port: dom::PortEnd) {
+        let _ = self.scheduler.try_send_worker_connect(worker, port);
+    }
+
+    /// Stops `worker` immediately when commanded by the browser
+    /// (`RendererMsg::TerminateSharedWorker`).
+    pub(crate) fn terminate(&mut self, worker: SharedWorkerToken) {
+        if let Some(running) = self.running.remove(&worker) {
+            running.shared.stop();
+            post_task(&running.tasks, WorkerTask::Stop);
+            self.scheduler
+                .remove_worker_route(WorkerToken::Shared(worker));
+        }
+        self.reap_finished();
+    }
+
+    /// Stops and joins every shared worker thread hosted in this renderer.
+    pub(crate) fn terminate_all(&mut self) {
+        let tokens: Vec<SharedWorkerToken> = self.running.keys().copied().collect();
+        for token in tokens {
+            if let Some(running) = self.running.remove(&token) {
+                running.shared.stop();
+                post_task(&running.tasks, WorkerTask::Stop);
+                self.scheduler
+                    .remove_worker_route(WorkerToken::Shared(token));
+            }
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        let mut i = 0;
+        while i < self.threads.len() {
+            if self.threads[i].is_finished() {
+                let _ = self.threads.swap_remove(i).join();
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
 }
 
 /// The loaders of the workers a thread makes: the main thread's, their
@@ -482,6 +701,10 @@ impl dom_api::WorkerHost for WorkersHost {
         self.0.start(start)
     }
 
+    fn start_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
+        self.0.start_shared(start)
+    }
+
     fn post_to_worker(&self, id: u64, message: dom::SerializedMessage) {
         self.0.post(id, message);
     }
@@ -492,7 +715,7 @@ impl dom_api::WorkerHost for WorkersHost {
 
     fn port_waker(&self) -> Option<dom::PortWaker> {
         Some(match self.0.home {
-            Owner::Main => self.0.scheduler.port_waker(),
+            Owner::Main | Owner::Shared => self.0.scheduler.port_waker(),
             Owner::Worker(id) => self.0.scheduler.worker_port_waker(id),
         })
     }
@@ -718,7 +941,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     /// worker's blob URL. URLs with a `#fragment` are ignored (W3C File API
     /// revokes exact matches only).
     fn revoke_blob_url(&self, url: &str) {
-        if self.loader == 0 || crate::loader::has_url_fragment(url) {
+        if crate::loader::has_url_fragment(url) {
             return;
         }
         self.blob_urls.borrow_mut().remove(url);
@@ -750,7 +973,7 @@ struct WorkerThread {
     start: WorkerStart,
     time_origin: std::time::Instant,
     agent: Agent,
-    make: fn(EngineSettings) -> Box<dyn WorkerEngine>,
+    make: WorkerEngineMake,
     settings: EngineSettings,
     /// Its thread's scheduler.
     tasks: Arc<WorkerScheduler>,
@@ -785,44 +1008,12 @@ fn run(thread: WorkerThread) {
         loader,
     } = thread;
     let worker_token = WorkerToken::Dedicated(token);
-    let mut engine = make(settings);
-    // Its engine's platform tasks wake it as V8 posts them, from any
-    // thread.
-    let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
-    engine.set_platform_task_waker(platform_task_waker(&tasks, &platform_posted));
-    // Its DOM's tasks, each a task of its scheduler's in its turn with its
-    // own (Blink's worker task runners).
-    {
-        let tasks = Arc::downgrade(&tasks);
-        engine.set_task_waker(Box::new(move |number, at| {
-            let Some(tasks) = tasks.upgrade() else {
-                return;
-            };
-            let task = WorkerTask::DomTask { number };
-            match at {
-                Some(at) => {
-                    let _ = tasks.post_at(WorkerQueue::Dom, task, at);
-                }
-                None => post_task(&tasks, task),
-            }
-        }));
-    }
-    *shared
-        .terminator
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(engine.terminator());
+    let (mut engine, platform_posted) =
+        setup_worker_engine(make, settings, dom::WorkerKind::Dedicated, &tasks, &shared);
     // Terminated before its engine was there to stop.
     if shared.stopping() {
         return;
     }
-    engine.set_console_sink(Box::new(|message| {
-        let kind = if message.uncaught {
-            "uncaught"
-        } else {
-            "console"
-        };
-        crate::render_thread::print_console(kind, &message.text, &message.url, message.line);
-    }));
     // Its script; what its `Worker` posts meanwhile stays queued till it
     // has run (HTML enables its port's queue then).
     let script = |queue| matches!(queue, WorkerQueue::Control | WorkerQueue::Browser);
@@ -916,14 +1107,16 @@ fn run(thread: WorkerThread) {
     // fires a plain `error` at its `Worker`, and it runs no more), or a
     // module graph whose modules are yet to come (none).
     let ran = match main {
-        MainScript::Classic(script) => Some(engine.run_classic_script(&ClassicScript {
-            source: &script.source,
-            url: script.url.as_str(),
-            base_url: None,
-            line: 1,
-            muted: false,
-            use_credentials: false,
-        })),
+        MainScript::Classic(script) => Some(
+            engine.run_classic_script(&ClassicScript {
+                source: &script.source,
+                url: script.url.as_str(),
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+            }) == ScriptRunOutcome::Ran,
+        ),
         MainScript::Module(root, credentials) => {
             engine.run_module_graph(&start.url, root, credentials)
         }
@@ -934,7 +1127,230 @@ fn run(thread: WorkerThread) {
     }
     // What its `Worker` posts waits in its queue till its script has run:
     // a module worker's graph may be yet to come.
-    let mut ran = ran == Some(true);
+    let failed = run_worker_loop(
+        &mut *engine,
+        &tasks,
+        &shared,
+        &closing,
+        &platform_posted,
+        &workers,
+        &fetches,
+        &module_fetches,
+        &to_browser,
+        worker_token,
+        ran == Some(true),
+    );
+    // The workers it made end with it (HTML: no owner left; Blink's
+    // `DedicatedWorker::Dispose` terminates each), before its engine goes.
+    workers.terminate_all();
+    if failed {
+        owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
+    } else if closing.get() && !shared.stopping() {
+        owner.post(&scheduler, id, WorkerEvent::Closed);
+    }
+}
+
+struct SharedWorkerThread {
+    token: SharedWorkerToken,
+    init: SharedWorkerInit,
+    time_origin: std::time::Instant,
+    agent: Agent,
+    make: WorkerEngineMake,
+    settings: EngineSettings,
+    tasks: Arc<WorkerScheduler>,
+    shared: Arc<Shared>,
+    to_browser: BrowserSender,
+    scheduler: Arc<MainThreadScheduler>,
+}
+
+fn run_shared(thread: SharedWorkerThread) {
+    let SharedWorkerThread {
+        token,
+        init,
+        time_origin,
+        agent,
+        make,
+        settings,
+        tasks,
+        shared,
+        to_browser,
+        scheduler,
+    } = thread;
+    let worker_token = WorkerToken::Shared(token);
+    let (mut engine, platform_posted) =
+        setup_worker_engine(make, settings, dom::WorkerKind::Shared, &tasks, &shared);
+    if shared.stopping() {
+        return;
+    }
+    let Ok(url) = url::Url::parse(&init.url) else {
+        scheduler.remove_worker_route(worker_token);
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+        return;
+    };
+    let origin = if init.opaque {
+        url::Origin::new_opaque()
+    } else {
+        url::Url::parse(&init.origin)
+            .map(|origin_url| origin_url.origin())
+            .unwrap_or_else(|_| url.origin())
+    };
+    let origin_str = if init.opaque {
+        "null".to_owned()
+    } else {
+        origin.ascii_serialization()
+    };
+    let closing = Rc::new(Cell::new(false));
+    let fetches = Rc::new(RefCell::new(HashMap::new()));
+    let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let host = GlobalHost {
+        id: 0,
+        token: worker_token,
+        owner: Owner::Shared,
+        scheduler: scheduler.clone(),
+        to_browser: to_browser.clone(),
+        tasks: tasks.clone(),
+        origin: origin_str.clone(),
+        loader: 0,
+        owner_origin: origin_str,
+        last_request: Cell::new(0),
+        fetches: fetches.clone(),
+        module_fetches: module_fetches.clone(),
+        blob_urls: RefCell::new(HashSet::new()),
+        closing: closing.clone(),
+        shared: shared.clone(),
+    };
+    engine.create_global(
+        dom_api::WorkerGlobalParams {
+            url: url.clone(),
+            origin,
+            name: init.name,
+            time_origin,
+            user_agent: agent.user_agent.clone(),
+            webdriver: agent.webdriver,
+            module: false,
+            cross_origin_isolated: init.cross_origin_isolated,
+            // Each SharedWorker lives in its own unique agent cluster, shared
+            // only with its own nested dedicated workers.
+            agent_cluster: dom::AgentCluster::unique(),
+        },
+        Box::new(host),
+    );
+    let workers = Rc::new(Workers::new(
+        Some(make),
+        settings,
+        agent,
+        scheduler.clone(),
+        to_browser.clone(),
+        Owner::Worker(worker_token),
+        WorkerLoaders::Worker(0),
+    ));
+    engine.set_worker_host(workers.host());
+    let outcome = engine.run_classic_script(&ClassicScript {
+        source: &init.source,
+        url: url.as_str(),
+        base_url: None,
+        line: 1,
+        muted: false,
+        use_credentials: false,
+    });
+    if shared.stopping() {
+        workers.terminate_all();
+        return;
+    }
+    if outcome == ScriptRunOutcome::ParseError {
+        workers.terminate_all();
+        scheduler.remove_worker_route(worker_token);
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+        return;
+    }
+    if closing.get() {
+        tasks.close();
+        workers.terminate_all();
+        scheduler.remove_worker_route(worker_token);
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
+        return;
+    }
+    let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
+    let _ = run_worker_loop(
+        &mut *engine,
+        &tasks,
+        &shared,
+        &closing,
+        &platform_posted,
+        &workers,
+        &fetches,
+        &module_fetches,
+        &to_browser,
+        worker_token,
+        true,
+    );
+    workers.terminate_all();
+    if closing.get() && !shared.stopping() {
+        scheduler.remove_worker_route(worker_token);
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
+    }
+}
+
+fn setup_worker_engine(
+    make: WorkerEngineMake,
+    settings: EngineSettings,
+    kind: dom::WorkerKind,
+    tasks: &Arc<WorkerScheduler>,
+    shared: &Shared,
+) -> (
+    Box<dyn WorkerEngine>,
+    Arc<crate::task_queue::PlatformTasksPosted>,
+) {
+    let mut engine = make(settings, kind);
+    let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
+    engine.set_platform_task_waker(platform_task_waker(tasks, &platform_posted));
+    {
+        let tasks = Arc::downgrade(tasks);
+        engine.set_task_waker(Box::new(move |number, at| {
+            let Some(tasks) = tasks.upgrade() else {
+                return;
+            };
+            let task = WorkerTask::DomTask { number };
+            match at {
+                Some(at) => {
+                    let _ = tasks.post_at(WorkerQueue::Dom, task, at);
+                }
+                None => post_task(&tasks, task),
+            }
+        }));
+    }
+    *shared
+        .terminator
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(engine.terminator());
+    engine.set_console_sink(Box::new(|message| {
+        let kind = if message.uncaught {
+            "uncaught"
+        } else {
+            "console"
+        };
+        crate::render_thread::print_console(kind, &message.text, &message.url, message.line);
+    }));
+    (engine, platform_posted)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared worker event loop takes the thread-owned engine, queues, fetch tables, and child worker registry"
+)]
+fn run_worker_loop(
+    engine: &mut dyn WorkerEngine,
+    tasks: &WorkerScheduler,
+    shared: &Shared,
+    closing: &Cell<bool>,
+    platform_posted: &crate::task_queue::PlatformTasksPosted,
+    workers: &Workers,
+    fetches: &RefCell<HashMap<u64, u64>>,
+    module_fetches: &RefCell<HashSet<u64>>,
+    to_browser: &BrowserSender,
+    worker_token: WorkerToken,
+    mut ran: bool,
+) -> bool {
     let mut failed = false;
     loop {
         if shared.stopping() {
@@ -962,6 +1378,7 @@ fn run(thread: WorkerThread) {
         };
         match task {
             WorkerTask::Message(message) => engine.post_message(message),
+            WorkerTask::Connect(port) => engine.dispatch_connect(port),
             WorkerTask::Stop => break,
             WorkerTask::DomTask { number } => {
                 engine.run_dom_task(number);
@@ -1022,14 +1439,7 @@ fn run(thread: WorkerThread) {
             },
         }
     }
-    // The workers it made end with it (HTML: no owner left; Blink's
-    // `DedicatedWorker::Dispose` terminates each), before its engine goes.
-    workers.terminate_all();
-    if failed {
-        owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
-    } else if closing.get() && !shared.stopping() {
-        owner.post(&scheduler, id, WorkerEvent::Closed);
-    }
+    failed
 }
 
 /// A worker's main script, as it came: a classic script, or a module
@@ -1084,6 +1494,21 @@ struct WorkerScript {
 /// `data:` or `blob:` URL's, whose text the worker could have had anyway.
 /// Its text decoded as a `<script>`'s with UTF-8 to fall back on (a BOM,
 /// the response's charset; HTML decodes it as UTF-8 whatever it says).
+/// Validates a fetched classic `SharedWorker` main script (HTTP 2xx, strict
+/// JavaScript MIME type for `http:`/`https:` per HTML's "fetch a classic
+/// worker script", allowing any MIME type for `data:` and `blob:`) and decodes
+/// its text using BOM/charset with UTF-8 fallback. Returns `(source, final_url)`.
+pub fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
+    let response = result.as_ref().ok()?;
+    let script = worker_script(result)?;
+    if matches!(script.url.scheme(), "http" | "https")
+        && !dom_api::is_javascript_mime_type(response.head.mime_type.as_str())
+    {
+        return None;
+    }
+    Some((script.source, script.url))
+}
+
 fn worker_script(result: &LoadResult) -> Option<WorkerScript> {
     let response = result.as_ref().ok()?;
     if !(200..300).contains(&response.head.status) {
@@ -1128,8 +1553,8 @@ mod tests {
         ) {
         }
 
-        fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> bool {
-            true
+        fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+            ScriptRunOutcome::Ran
         }
 
         fn post_message(&mut self, _: dom::SerializedMessage) {}
@@ -1166,7 +1591,7 @@ mod tests {
         }
     }
 
-    fn slow(_: EngineSettings) -> Box<dyn WorkerEngine> {
+    fn slow(_: EngineSettings, _: dom::WorkerKind) -> Box<dyn WorkerEngine> {
         Box::new(Slow)
     }
 

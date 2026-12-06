@@ -180,7 +180,10 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
 
     let sent = Arc::new(Mutex::new(Vec::new()));
     let url = url::Url::parse("https://a.example.test/worker.js").unwrap();
-    let mut worker = V8WorkerEngine::new(EngineSettings { web_tests: true });
+    let mut worker = V8WorkerEngine::new(
+        EngineSettings { web_tests: true },
+        dom::WorkerKind::Dedicated,
+    );
     worker.create_global(
         WorkerGlobalParams {
             url: url.clone(),
@@ -195,14 +198,17 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
         },
         Box::new(NoopWorkerHost(sent.clone())),
     );
-    assert!(worker.run_classic_script(&ClassicScript {
-        source: "postMessage(('originAgentCluster' in self) ? 'PRESENT' : 'ABSENT');",
-        url: url.as_str(),
-        base_url: None,
-        line: 1,
-        muted: false,
-        use_credentials: false,
-    }));
+    assert_eq!(
+        worker.run_classic_script(&ClassicScript {
+            source: "postMessage(('originAgentCluster' in self) ? 'PRESENT' : 'ABSENT');",
+            url: url.as_str(),
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+        }),
+        dom_api::ScriptRunOutcome::Ran
+    );
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1);
     assert!(

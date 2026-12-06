@@ -1459,6 +1459,7 @@ pub(crate) fn new_wrapper_unwrapped<'s>(
 pub enum GlobalKind {
     Window,
     DedicatedWorker,
+    SharedWorker,
 }
 
 impl GlobalKind {
@@ -1467,6 +1468,7 @@ impl GlobalKind {
         match self {
             Self::Window => exposed.window,
             Self::DedicatedWorker => exposed.in_dedicated_worker(),
+            Self::SharedWorker => exposed.in_shared_worker(),
         }
     }
 }

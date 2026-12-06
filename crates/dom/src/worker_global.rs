@@ -14,11 +14,22 @@ use url::Url;
 
 use crate::{Cx, DomString, ExecutionContext, Listener, sites};
 
+/// Which kind of worker a [`WorkerGlobalScope`] or worker client object
+/// represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerKind {
+    Dedicated,
+    Shared,
+}
+
 #[derive(GcObject)]
 pub struct WorkerGlobalScope {
     /// Its execution context (Blink's `WorkerGlobalScope` is one, inheriting
     /// `WorkerOrWorkletGlobalScope`).
     pub(crate) context: Member<ExecutionContext>,
+    /// Whether this global is a `SharedWorkerGlobalScope` (`false` for
+    /// `DedicatedWorkerGlobalScope`).
+    shared: Cell<bool>,
     /// Its URL (HTML's worker global scope's url): its script's response's
     /// URL, its API base URL.
     url: LocalExternal<Url>,
@@ -38,11 +49,24 @@ pub struct WorkerGlobalScope {
 }
 
 impl<'gc> Cx<'_, 'gc> {
-    /// A new worker's global, its URL `url`, its origin `origin` and its
-    /// name `name`, with an execution context of its own, its time origin
+    /// A new dedicated worker's global, its URL `url`, its origin `origin` and
+    /// its name `name`, with an execution context of its own, its time origin
     /// now.
     pub fn create_worker_global(
         &self,
+        url: Url,
+        origin: url::Origin,
+        name: DomString,
+    ) -> Gc<'gc, WorkerGlobalScope> {
+        self.create_worker_global_with_kind(WorkerKind::Dedicated, url, origin, name)
+    }
+
+    /// A new worker's global of `kind` (`Dedicated` or `Shared`), its URL
+    /// `url`, its origin `origin` and its name `name`, with an execution
+    /// context of its own.
+    pub fn create_worker_global_with_kind(
+        &self,
+        kind: WorkerKind,
         url: Url,
         origin: url::Origin,
         name: DomString,
@@ -52,6 +76,7 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             WorkerGlobalScopeInit {
                 context: Some(context),
+                shared: Cell::new(kind == WorkerKind::Shared),
                 url: LocalExternal::new(url),
                 origin: LocalExternal::new(origin),
                 name: LocalExternal::new(name),
@@ -64,6 +89,15 @@ impl<'gc> Cx<'_, 'gc> {
         );
         self.set_context_worker_global(context, global);
         global
+    }
+
+    /// Whether `global` is a dedicated or shared worker global scope.
+    pub fn worker_global_kind(&self, global: Gc<'gc, WorkerGlobalScope>) -> WorkerKind {
+        if global.shared.get() {
+            WorkerKind::Shared
+        } else {
+            WorkerKind::Dedicated
+        }
     }
 
     /// `global`'s execution context.

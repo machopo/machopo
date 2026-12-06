@@ -130,6 +130,13 @@ pub enum ContentsEvent {
         navigation_id: u64,
         result: LoadResult,
     },
+    /// Main script fetch completion for browser-owned `SharedWorker` `worker`
+    /// (posted with `tab = None` so it still resolves even if the initiating
+    /// tab closed mid-fetch).
+    SharedWorkerScriptFetched {
+        worker: protocol::SharedWorkerToken,
+        result: Box<LoadResult>,
+    },
     /// The browser refused navigation `navigation_id` of child frame
     /// `frame` the response it had (its `frame-ancestors` or
     /// `X-Frame-Options` doesn't allow the frames it would be in, Chromium's
@@ -1344,6 +1351,7 @@ impl WebContents {
         );
         frame_tree.set_main_frame_sandbox(params.sandbox);
         frame_tree.set_initial_origin(params.initiator.clone(), params.policy_container);
+        frame_tree.set_initial_loader(handle.id(), initial_loader);
         frame_tree.set_name(root, params.name.clone());
         if frame_tree.may_open_local_files(root) {
             handle.set_file_access(true);
@@ -4930,6 +4938,13 @@ impl WebContents {
             sandbox,
             document.policy_container,
         );
+        self.frame_tree.set_committing_loader(
+            frame,
+            local_frame,
+            navigation_id,
+            target_handle.id(),
+            loader,
+        );
         let before = self.frame_tree.take_any_document_load(frame);
         let place = self.controller.commit_place(navigation_id);
         let heard = self
@@ -5028,6 +5043,9 @@ impl WebContents {
                 result,
                 ..
             } => self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result),
+            ContentsEvent::SharedWorkerScriptFetched { worker, result } => {
+                hosts.on_shared_worker_script_fetched(worker, *result);
+            }
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
             ContentsEvent::FrameTokenChanged(sink, token, local_surface_id) => {
                 self.on_frame_token_changed(sink, token, local_surface_id);
@@ -7582,6 +7600,7 @@ impl WebContents {
                         );
                     }
                 };
+                let previous_loader = self.frame_tree.current_loader(node);
                 let replaced =
                     match self
                         .frame_tree
@@ -7592,6 +7611,11 @@ impl WebContents {
                             return self.received_bad_message_from(hosts, renderer, reason);
                         }
                     };
+                if let Some((old_renderer, old_loader)) = previous_loader
+                    && self.frame_tree.current_loader(node) != Some((old_renderer, old_loader))
+                {
+                    hosts.shared_worker_document_gone(old_renderer, old_loader);
+                }
                 if let Some(old_host) = replaced {
                     self.finish_speculative_promotion(hosts, node, old_host);
                 }
@@ -7986,6 +8010,50 @@ impl WebContents {
                     );
                 }
             }
+            RendererHostMsg::ConnectSharedWorker {
+                loader,
+                client_id,
+                url,
+                name,
+                module,
+                credentials,
+                port,
+            } => {
+                let Some(client_root) = local_root else {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::UnknownLocalRoot,
+                    );
+                };
+                let request = crate::shared_worker::ConnectRequest {
+                    client: crate::shared_worker::ClientEntry {
+                        renderer,
+                        local_root: client_root,
+                        loader: *loader,
+                        client_id: *client_id,
+                    },
+                    url: url.clone(),
+                    name: name.clone(),
+                    module: *module,
+                    credentials: *credentials,
+                    port: *port,
+                    launch: crate::shared_worker::WorkerProcessLaunch {
+                        flags: self.launch.flags.clone(),
+                        launcher: self.launch.launcher.clone(),
+                        viz: self.viz.clone(),
+                        partition: self.partition.clone(),
+                        on_event: self.launch.on_event.clone(),
+                    },
+                };
+                if let Err(reason) = hosts.connect_shared_worker(request) {
+                    self.received_bad_message_from(hosts, renderer, reason);
+                }
+            }
+            // Handled at process level by `RenderProcessHosts::handle_process_message`.
+            RendererHostMsg::SharedWorkerStarted { .. }
+            | RendererHostMsg::SharedWorkerScriptFailed { .. }
+            | RendererHostMsg::SharedWorkerGone { .. } => {}
             // The IO thread answers these itself.
             RendererHostMsg::FetchResource { .. }
             | RendererHostMsg::CancelResource { .. }
@@ -8405,6 +8473,9 @@ impl WebContents {
         removed: Vec<crate::frame_tree::RemovedNode>,
     ) {
         for node in removed {
+            if let Some((old_renderer, old_loader)) = node.current_loader {
+                hosts.shared_worker_document_gone(old_renderer, old_loader);
+            }
             for nav_id in node.pending_navigations {
                 self.controller.did_stop(nav_id);
             }

@@ -322,6 +322,23 @@ impl V8Engine {
         })
     }
 
+    /// The `SharedWorker` client object numbered `id`, and the realm of the
+    /// frame whose window owns it.
+    fn shared_worker_object(
+        &mut self,
+        id: u64,
+    ) -> Option<(v8::Global<v8::Context>, Persistent<dom::EventTargetImpl>)> {
+        let frames = self.frames_as_made();
+        let dom = &self.state().dom;
+        dom.read(|cx| {
+            frames.iter().find_map(|(_, context, document)| {
+                let window = cx.window_of(document.get(cx.gc))?;
+                let worker = cx.context_shared_worker(cx.window_context(window), id)?;
+                Some((context.clone(), Persistent::new(cx.gc, worker)))
+            })
+        })
+    }
+
     /// Whether `test` holds of any frame's window across the isolate.
     fn any_window(
         &mut self,
@@ -2027,6 +2044,15 @@ impl ScriptEngine for V8Engine {
 
     fn worker_script_failed(&mut self, id: u64) {
         let Some((context, worker)) = self.worker_object(id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            crate::worker::worker_script_failed_in(scope, &worker);
+        });
+    }
+
+    fn shared_worker_error(&mut self, id: u64) {
+        let Some((context, worker)) = self.shared_worker_object(id) else {
             return;
         };
         self.in_context(&context, |scope| {

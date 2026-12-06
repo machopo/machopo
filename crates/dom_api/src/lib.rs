@@ -165,7 +165,7 @@ pub use engine::{
     FrameClient, LoadFrame, LoadSink, MessageCodec, NavigationAsked, NewWindow, NewWindowAsked,
     NoPortBridge, OpenedPage, PageId, PlatformTaskPriority, PlatformTaskWaker, PortBridge,
     RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
-    TransferableMessage, WasmScript, WorkerEngine, WorkerGlobalParams,
+    ScriptRunOutcome, TransferableMessage, WasmScript, WorkerEngine, WorkerGlobalParams,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
@@ -270,8 +270,8 @@ pub use window::{
     NamedProperty, named_property, named_property_collection, window_document_gets_for_testing,
 };
 pub use worker::{
-    ImportError, ImportedScript, WorkerError, WorkerGlobalHost, WorkerHost, WorkerStart,
-    worker_error,
+    ImportError, ImportedScript, SharedWorkerStart, WorkerError, WorkerGlobalHost, WorkerHost,
+    WorkerStart, dispatch_connect, worker_error,
 };
 
 /// A member's call: the DOM's operation (`dom::Cx`, which it derefs

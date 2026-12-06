@@ -1,7 +1,7 @@
 # RFC 0165：通用 worker 底座與 SharedWorker
 
 - 開始日期：2026-12-06
-- 狀態：🚧 實作中：2026-12-06（第 1 段完成；整體架構決定 1A-1、2B、3A／3.2-a、4A 與第 1 段 1-a-1、1-b-1、1-c-1 已確認）
+- 狀態：🚧 實作中：2026-12-06（第 1、2 段完成，第 3 段待開始；整體架構與第 1、2 段細部決定皆已確認）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -203,14 +203,14 @@ self.onconnect = (e) => {
 5. **第 1 段 1-a 採 1-a-1：純 worker 行程 `ChildInit.fonts` 傳 `None`，`RenderThread` 的 `TextContext` 延後至首次 `CreateLocalRoot` 才建立**。不選 1-a-2（沿用 `FontNames` 傳遞）：省去複製系統字型清單與建立 `TextContext` 的開銷，且避免在 sandbox 內誤觸 `FindHere` 掃描。
 6. **第 1 段 1-b 採 1-b-1：`BlobUrlRegistry` 授權與回收解耦，回收記 `(owner_renderer, Option<WorkerToken>)`；授權對 tuple origin 用 `StorageKey`，對 opaque origin 限同建立者環境 `(owner_renderer, owner_loader, Option<WorkerToken>)`（`data:` worker 及其非 `data:` 子 worker 共享根 `data:` worker token）；`revoke`/`forget` 依 W3C File API 採完全比對（帶 `#fragment` 不撤銷，`load`/`is_revoked` 仍忽略 fragment）**。不選 1-b-2（只按 `url::Origin` 分區）：對齊 Chromium Storage Partitioning（opaque 帶獨立 nonce），避免破壞第三方儲存分區隔離。（2026-12-06 依 WPT `FileAPI/url/url-with-fetch.any.js` 修正初版草稿對 `revokeObjectURL` 去除 fragment 的誤記。）
 7. **第 1 段 1-c 採 1-c-1：保留現有 `Route::Renderer(Vec<TabId>)`／`Route::Bad(Vec<TabId>, _)` 變體，在 `BrowserView` 與 `headless.rs` 一律先執行行程級動作（`kill`、`ended`、`forget_blob_url`），再對 `tabs`（若有）與 worker 服務通知**。不選 1-c-2（新增 `Route::WorkerOnly`）：避免 0 tab 與多 tab 形成兩條平行分支而日後漂移。
+8. **第 2 段 2-a 採 2-a-1：`SharedWorkerService` 作為 UI thread 獨佔、無鎖 struct 內嵌於 `RenderProcessHosts` 內，並為 `StoragePartition` 配發遞增的 `StoragePartitionId(u64)` 作為分區 key**。不選 2-a-1b（embedder 並列手動同步）：避免各 embedder 與測試 harness 漏接行程崩潰／關閉清理；不選 2-a-2（`Arc<Mutex<SharedWorkerService>>` 掛 `StoragePartition`）：保留 Chromium「UI thread 獨佔無鎖＋行程結束必同步清理」的實質架構與單向鎖序。
+9. **第 2 段 2-b-1 採 2-b-1-a：以 Document（`(RendererId, loader, client_id)`）作為 client owner（對齊 HTML owner set 與 Chromium `SharedWorkerClientHolder`），`port.close()` 不移 owner；文件卸載／frame detach／關頁／崩潰時移除並對 pending port 呼叫 `ports.dropped()`，最後一個 client 離開時立即終止**。不選 2-b-1-b（短暫延遲）與 2-b-1-c（`port.close()` 終止）：兩者皆違背無 `extendedLifetime` 之 HTML 規範與 Chrome 預設行為。
+10. **第 2 段 2-b-2 採 2-b-2-a：`PortRouter` 以 `pending_releases: VecDeque<RendererId>`（附上限）排隊重疊的 `ReleasePort` 交棒**。`release()` 僅驗 `found.home == Some(renderer)`，前一手 `PortReleaseDone` 補回前段訊息後再依序推進下一手的 `Action::Released`，全部排空後才 `flush` 與建 lane；同時支援 `A → B → C` 與 `A → B → A` 迴力鏢連轉不誤殺。不選 2-b-2-b（拒絕迴力鏢）與 2-b-2-c（暫緩）。
+11. **第 2 段 2-c 採 2-c-1：`WorkerEngine::run_classic_script` 改回傳具名 `ScriptRunOutcome::{Ran, ParseError}`，Browser 將 `pending_ports` 留於 `PortRouter::claim` 暫管，待 worker 回報 `SharedWorkerStarted` 再 `deliver_and_arrive` 送出 `SharedWorkerConnect`**。網路／非 2xx／MIME／COEP 錯誤於 Browser 攔下、頂層語法錯誤（含 classic 內靜態 `import`）回報 `SharedWorkerScriptFailed`，兩者皆對所有等待 client 派發 plain `Event("error")`（非 `ErrorEvent`）並 `ports.dropped()`；執行期例外（含 `eval()`／`JSON.parse()` 的 `SyntaxError`）僅於 `SharedWorkerGlobalScope` 觸發 `onerror` 與 console、不冒泡且 worker 繼續服務。不選 2-c-1b（不等 `Started` 先送 port）與 2-c-2（語法錯誤吞在 global）。
 
 ## 待決定
 
-1. **第 2 段開工前**：
-   - `SharedWorkerService` 的所有權掛載方式（由 `BrowserView`／`headless` 與 `RenderProcessHosts` 並列持有，或經輕量 handle 掛在 `StoragePartition` 上並保持 `StoragePartition: Clone + Send + Sync`）。
-   - Client 端 `SharedWorker` 物件如何處理連線前文件卸載、所有連線關閉後立即終止 vs 短暫延遲、`PortRouter` 快速 re-release 時的 `held` 競態防護細節。
-   - Classic `SharedWorker` 主腳本語法錯誤 vs 網路／MIME 錯誤在 `V8WorkerEngine::run_classic_script` 的回報介面。
-2. **第 3 段開工前**：
+1. **第 3 段開工前**：
    - Module `SharedWorker` 的 `parse_error` 與 fetch 失敗在 `module_graph_done()` 的區分細節。
    - COEP `credentialless` 頁面連線至 `SharedWorker` 時的詳細相容矩陣（逐條核對 WPT `html/cross-origin-embedder-policy/credentialless/shared-worker.https.window.js`）。
 

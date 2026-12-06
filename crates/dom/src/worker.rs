@@ -6,14 +6,20 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, LocalExternal};
+use elise::{Gc, GcObject, LocalExternal, Member};
 
 use crate::{Cx, ErrorInfo, EventTargetImpl, ExecutionContext, sites};
 
 #[derive(GcObject)]
 pub struct WorkerObjectData {
-    /// The number its host knows its worker by.
+    /// Whether this target represents a `SharedWorker` (`false` for a
+    /// dedicated `Worker`).
+    shared: Cell<bool>,
+    /// The number its host knows its worker (or shared-worker client) by.
     id: Cell<u64>,
+    /// The client-side `MessagePort` for `SharedWorker.port`; `None` for a
+    /// dedicated `Worker`.
+    port: Member<EventTargetImpl>,
     /// Whether it was terminated (`terminate()`): nothing more goes to its
     /// worker, nor comes from it.
     terminated: Cell<bool>,
@@ -38,13 +44,50 @@ impl<'gc> Cx<'_, 'gc> {
         let data = self.gc.alloc_in(
             &sites::OTHER,
             WorkerObjectDataInit {
+                shared: Cell::new(false),
                 id: Cell::new(id),
+                port: None,
                 terminated: Cell::new(false),
                 closed: Cell::new(false),
                 errors: LocalExternal::new(Cell::new(Vec::new())),
             },
         );
         target.worker.set(self.gc, Some(data));
+        self.record_worker_object(context, target);
+        target
+    }
+
+    /// A new `SharedWorker` of `context`'s realm, holding client `port` and
+    /// known to the host as client `id`.
+    pub fn create_shared_worker_object(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        id: u64,
+        port: Gc<'gc, EventTargetImpl>,
+    ) -> Gc<'gc, EventTargetImpl> {
+        let target = self.create_event_target();
+        self.set_event_target_context(target, Some(context));
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            WorkerObjectDataInit {
+                shared: Cell::new(true),
+                id: Cell::new(id),
+                port: Some(port),
+                terminated: Cell::new(false),
+                closed: Cell::new(false),
+                errors: LocalExternal::new(Cell::new(Vec::new())),
+            },
+        );
+        target.worker.set(self.gc, Some(data));
+        self.record_worker_object(context, target);
+        target
+    }
+
+    fn record_worker_object(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        target: Gc<'gc, EventTargetImpl>,
+    ) {
         let workers = match context.workers.get(self.gc) {
             Some(workers) => workers,
             None => {
@@ -54,10 +97,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
         };
         workers.push(self.gc, target);
-        target
     }
 
-    /// `context`'s `Worker`s not terminated, in the order made.
+    /// `context`'s dedicated `Worker`s not terminated, in the order made.
     pub fn context_workers(
         &self,
         context: Gc<'gc, ExecutionContext>,
@@ -68,12 +110,12 @@ impl<'gc> Cx<'_, 'gc> {
             .map_or_else(Vec::new, |workers| {
                 (0..workers.len())
                     .filter_map(|index| workers.get(self.gc, index))
+                    .filter(|&target| self.is_worker(target))
                     .collect()
             })
     }
 
-    /// `context`'s `Worker` of the worker numbered `id`, if it isn't
-    /// terminated.
+    /// `context`'s dedicated `Worker` numbered `id`, if it isn't terminated.
     pub fn context_worker(
         &self,
         context: Gc<'gc, ExecutionContext>,
@@ -82,12 +124,48 @@ impl<'gc> Cx<'_, 'gc> {
         let workers = context.workers.get(self.gc)?;
         (0..workers.len())
             .filter_map(|index| workers.get(self.gc, index))
-            .find(|&worker| self.worker_id(worker) == id)
+            .find(|&worker| self.is_worker(worker) && self.worker_id(worker) == id)
     }
 
-    /// Whether `target` is a `Worker`.
+    /// `context`'s `SharedWorker` client object numbered `id`, if still
+    /// tracked.
+    pub fn context_shared_worker(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        id: u64,
+    ) -> Option<Gc<'gc, EventTargetImpl>> {
+        let workers = context.workers.get(self.gc)?;
+        (0..workers.len())
+            .filter_map(|index| workers.get(self.gc, index))
+            .find(|&worker| self.is_shared_worker(worker) && self.worker_id(worker) == id)
+    }
+
+    /// Whether `target` is a dedicated `Worker`.
     pub fn is_worker(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
-        target.worker.get(self.gc).is_some()
+        target
+            .worker
+            .get(self.gc)
+            .is_some_and(|data| !data.shared.get())
+    }
+
+    /// Whether `target` is a `SharedWorker`.
+    pub fn is_shared_worker(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
+        target
+            .worker
+            .get(self.gc)
+            .is_some_and(|data| data.shared.get())
+    }
+
+    /// `SharedWorker.port`.
+    ///
+    /// # Panics
+    ///
+    /// If `worker` is no `SharedWorker`.
+    pub fn shared_worker_port(&self, worker: Gc<'gc, EventTargetImpl>) -> Gc<'gc, EventTargetImpl> {
+        self.worker_data(worker)
+            .port
+            .get(self.gc)
+            .expect("a `SharedWorker` has a port")
     }
 
     /// The number `worker`'s host knows its worker by.

@@ -63,3 +63,4 @@ pub use render_thread::{
     RendererFlags, ScriptEngineFactory, SystemFontSource, spawn_renderer_main_thread,
 };
 pub use task_queue::{RendererGone, RendererReceiver, RendererSender, channel};
+pub use worker_thread::decode_classic_worker_script;

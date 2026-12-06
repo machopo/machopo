@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dom_api::{
-    ClassicScript, EngineSettings, ScriptEngine, WorkerEngine, WorkerError, WorkerGlobalHost,
-    WorkerHost, WorkerStart,
+    ClassicScript, EngineSettings, ScriptEngine, ScriptRunOutcome, SharedWorkerStart, WorkerEngine,
+    WorkerError, WorkerGlobalHost, WorkerHost, WorkerStart,
 };
 use dom_js::V8WorkerEngine;
 
@@ -125,7 +125,16 @@ fn worker_of_kind(
     time_origin: Instant,
     module: bool,
 ) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
-    let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true });
+    worker_with_global_kind(dom::WorkerKind::Dedicated, url, time_origin, module)
+}
+
+fn worker_with_global_kind(
+    kind: dom::WorkerKind,
+    url: &str,
+    time_origin: Instant,
+    module: bool,
+) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
+    let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
     TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
     let sent = Rc::new(RefCell::new(Sent::default()));
     let url = url::Url::parse(url).unwrap();
@@ -577,10 +586,16 @@ fn a_worker_s_script_that_doesn_t_parse_runs_nothing() {
         muted: false,
         use_credentials: false,
     };
-    assert!(!engine.run_classic_script(&script("postMessage(1); (")));
+    assert_eq!(
+        engine.run_classic_script(&script("postMessage(1); (")),
+        ScriptRunOutcome::ParseError
+    );
     assert!(sent.borrow().messages.is_empty());
     assert!(sent.borrow().errors.is_empty());
-    assert!(engine.run_classic_script(&script("throw 1;")));
+    assert_eq!(
+        engine.run_classic_script(&script("throw 1;")),
+        ScriptRunOutcome::Ran
+    );
     assert_eq!(sent.borrow().errors.len(), 1);
 }
 
@@ -752,6 +767,7 @@ enum Asked {
 struct Workers {
     asked: RefCell<Vec<Asked>>,
     posted: RefCell<Vec<dom::SerializedMessage>>,
+    shared: RefCell<Vec<SharedWorkerStart>>,
 }
 
 struct OwnerHost(Rc<Workers>);
@@ -767,6 +783,12 @@ impl WorkerHost for OwnerHost {
                 .count(),
         )
         .unwrap()
+    }
+
+    fn start_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
+        let mut shared = self.0.shared.borrow_mut();
+        shared.push(start);
+        Some(u64::try_from(shared.len()).unwrap())
     }
 
     fn post_to_worker(&self, id: u64, message: dom::SerializedMessage) {
@@ -1161,4 +1183,229 @@ fn a_worker_imports_modules() {
     run(&mut engine, "importScripts('https://other.test/x.js');");
     assert_eq!(result(&mut engine, "got.pop()"), "muted TypeError");
     assert_eq!(sent.borrow().modules.len(), 2);
+}
+
+#[test]
+fn shared_worker_global_scope_and_connect_event() {
+    let (mut engine, sent) = worker_with_global_kind(
+        dom::WorkerKind::Shared,
+        "https://example.test/sw.js",
+        Instant::now(),
+        false,
+    );
+    assert_eq!(
+        result(
+            &mut engine,
+            "[self instanceof SharedWorkerGlobalScope, \
+              self instanceof WorkerGlobalScope, \
+              'DedicatedWorkerGlobalScope' in self, \
+              'SharedWorker' in self, \
+              'Worker' in self, \
+              'postMessage' in self, \
+              'onmessage' in self, \
+              'onconnect' in self, \
+              self.name].join()"
+        ),
+        "true,true,false,false,true,false,false,true,fib"
+    );
+    // All exposed interfaces match `Exposed::in_shared_worker()`.
+    let pairs: Vec<_> = dom_api::INTERFACES
+        .iter()
+        .map(|desc| format!("[{:?}, {}]", desc.name, desc.exposed.in_shared_worker()))
+        .collect();
+    assert_eq!(
+        result(
+            &mut engine,
+            &format!(
+                "[{}].filter(([n, want]) => (n in self) !== want).map(([n]) => n).join()",
+                pairs.join(",")
+            )
+        ),
+        ""
+    );
+    // Static import in classic script is a top-level parse error; eval() /
+    // JSON.parse() SyntaxError is a runtime error that stays on the global
+    // and never calls `host.report_error`.
+    let script = |source| ClassicScript {
+        source,
+        url: "https://example.test/sw.js",
+        base_url: None,
+        line: 1,
+        muted: false,
+        use_credentials: false,
+    };
+    assert_eq!(
+        engine.run_classic_script(&script("import './x.js';")),
+        ScriptRunOutcome::ParseError
+    );
+    assert!(sent.borrow().errors.is_empty());
+    run(
+        &mut engine,
+        "globalThis.seenErrors = []; \
+         self.addEventListener('error', e => seenErrors.push(e.message));",
+    );
+    assert_eq!(
+        engine.run_classic_script(&script("eval('(');")),
+        ScriptRunOutcome::Ran
+    );
+    assert_eq!(
+        engine.run_classic_script(&script("JSON.parse('{');")),
+        ScriptRunOutcome::Ran
+    );
+    assert_eq!(result(&mut engine, "seenErrors.length"), "2");
+    assert!(
+        sent.borrow().errors.is_empty(),
+        "shared worker runtime errors must not propagate to host"
+    );
+    // Uncaught errors from a nested dedicated Worker report on the
+    // SharedWorkerGlobalScope without propagating out to `host.report_error`.
+    let nested = Rc::new(Workers::default());
+    engine.set_worker_host(Box::new(OwnerHost(nested)));
+    run(&mut engine, "globalThis.child = new Worker('child.js');");
+    engine.worker_error(
+        1,
+        &WorkerError {
+            message: "Uncaught Error: nested".to_owned(),
+            filename: "https://example.test/child.js".to_owned(),
+            lineno: 1,
+            colno: 1,
+        },
+    );
+    run_tasks_till_idle(&mut engine);
+    assert_eq!(result(&mut engine, "seenErrors.length"), "3");
+    assert!(
+        sent.borrow().errors.is_empty(),
+        "nested dedicated worker errors must not propagate past SharedWorkerGlobalScope"
+    );
+    // `connect` MessageEvent has data === "", source === ports[0], trusted,
+    // and leaves the port unstarted until script enables it.
+    run(
+        &mut engine,
+        "globalThis.connected = ''; \
+         self.onconnect = e => { \
+           connected = [e.isTrusted, e.type, e.data === '', typeof e.data, \
+             e.ports.length, e.source === e.ports[0], e.origin === '', \
+             e.lastEventId === '', e instanceof MessageEvent].join(); \
+           globalThis.connectedPort = e.ports[0]; \
+         };",
+    );
+    let (_client_end, worker_end) = dom::PortEnd::pair();
+    engine.dispatch_connect(worker_end);
+    assert_eq!(
+        result(&mut engine, "connected"),
+        "true,connect,true,string,1,true,true,true,true"
+    );
+    // `name` is `[Replaceable]`.
+    run(&mut engine, "self.name = 'custom';");
+    assert_eq!(result(&mut engine, "self.name"), "custom");
+    // `close()` notifies the host.
+    run(&mut engine, "close();");
+    assert!(sent.borrow().closed);
+}
+
+#[test]
+fn shared_worker_constructor_options_and_plain_error_event() {
+    let (mut engine, workers) = page();
+    assert_eq!(
+        page_result(
+            &mut engine,
+            "(() => { \
+               globalThis.w1 = new SharedWorker('a.js'); \
+               globalThis.w2 = new SharedWorker('b.js', 'named'); \
+               globalThis.w3 = new SharedWorker('c.js', null); \
+               globalThis.w4 = new SharedWorker('d.js', { name: 'opt', type: 'classic', credentials: 'omit' }); \
+               globalThis.w5 = new SharedWorker('e.js', { type: 'module', credentials: 'include' }); \
+               return [w1 instanceof SharedWorker, w1.port instanceof MessagePort, \
+                 w1.port === w1.port, 'terminate' in w1, 'postMessage' in w1].join(); \
+             })()"
+        ),
+        "true,true,true,false,false"
+    );
+    let summary: Vec<_> = workers
+        .shared
+        .borrow()
+        .iter()
+        .map(|s| {
+            (
+                s.url.as_str().to_owned(),
+                s.name.clone(),
+                s.module,
+                s.credentials,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "https://example.test/a.js".to_owned(),
+                String::new(),
+                false,
+                dom::ScriptCors::Anonymous
+            ),
+            (
+                "https://example.test/b.js".to_owned(),
+                "named".to_owned(),
+                false,
+                dom::ScriptCors::Anonymous
+            ),
+            (
+                "https://example.test/c.js".to_owned(),
+                String::new(),
+                false,
+                dom::ScriptCors::Anonymous
+            ),
+            (
+                "https://example.test/d.js".to_owned(),
+                "opt".to_owned(),
+                false,
+                dom::ScriptCors::Omit
+            ),
+            (
+                "https://example.test/e.js".to_owned(),
+                String::new(),
+                true,
+                dom::ScriptCors::UseCredentials
+            ),
+        ]
+    );
+    // Invalid URL throws SyntaxError; invalid enum throws TypeError.
+    assert!(page_result(&mut engine, "new SharedWorker('http://[')").contains("SyntaxError"));
+    assert!(
+        page_result(&mut engine, "new SharedWorker('a.js', { type: 'bogus' })")
+            .contains("TypeError")
+    );
+    assert!(
+        page_result(
+            &mut engine,
+            "new SharedWorker('a.js', { credentials: 'bogus' })"
+        )
+        .contains("TypeError")
+    );
+    // `shared_worker_error` fires a plain trusted Event('error') (not ErrorEvent)
+    // and never triggers window.onerror.
+    page_result(
+        &mut engine,
+        "(() => { \
+           globalThis.errLog = []; \
+           globalThis.winErr = 0; \
+           window.onerror = () => { winErr++; }; \
+           w1.onerror = e => errLog.push([e.type, e.isTrusted, e.bubbles, e.cancelable, e instanceof Event, e instanceof ErrorEvent].join()); \
+         })()",
+    );
+    engine.shared_worker_error(1);
+    engine.shared_worker_error(1);
+    assert_eq!(
+        page_result(&mut engine, "errLog.join('|') + ':' + winErr"),
+        "error,true,false,false,true,false:0"
+    );
+    // Navigating away does not send dedicated-worker `terminate` for SharedWorker objects.
+    engine
+        .create_window(
+            engine.top_frame(),
+            "https://example.test/next.html",
+            Instant::now(),
+        )
+        .expect("a window");
+    assert!(workers.asked.borrow().is_empty());
 }

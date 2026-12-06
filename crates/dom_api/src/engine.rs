@@ -1895,6 +1895,13 @@ pub trait ScriptEngine: ParserHost {
         let _ = id;
     }
 
+    /// A `SharedWorker` connection numbered `id` failed (fetch, MIME, COEP,
+    /// options mismatch, or top-level script parse error): dispatches a plain
+    /// trusted `error` `Event` at the `SharedWorker` client object.
+    fn shared_worker_error(&mut self, id: u64) {
+        let _ = id;
+    }
+
     /// Whether the host is waiting for its next task (`idle`) or in one,
     /// though not in script, for DevTools' `Profiler` to tell the two
     /// apart (`(idle)`, `(program)`), as Blink tells V8's inspector around
@@ -1982,26 +1989,44 @@ pub struct WorkerGlobalParams {
     pub agent_cluster: dom::AgentCluster,
 }
 
-/// A dedicated worker's engine, on the worker's thread (Blink's
+/// Outcome of running a worker's classic main script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptRunOutcome {
+    /// Compiled and evaluated (including when evaluation threw a runtime
+    /// exception, which was already reported at the worker global scope).
+    Ran,
+    /// Failed to compile (e.g. top-level syntax error or static `import` in a
+    /// classic script). Nothing ran or was reported at the global scope.
+    ParseError,
+}
+
+/// A worker's engine, on the worker's thread (Blink's
 /// `WorkerOrWorkletScriptController`, of the worker's global): its realm,
-/// whose global is a worker's global, and what runs its script and its
-/// tasks. The worker's thread's loop drives it, as a frame's drives a
-/// `ScriptEngine`, one task at a time.
+/// whose global is a dedicated or shared worker's global, and what runs its
+/// script and its tasks. The worker's thread's loop drives it, as a frame's
+/// drives a `ScriptEngine`, one task at a time.
 pub trait WorkerEngine {
-    /// Its realm, made: its global a dedicated worker's global of `params`,
-    /// what it sends to its `Worker` going to `host`.
+    /// Its realm, made: its global a worker's global of `params`,
+    /// what it sends to its host going to `host`.
     fn create_global(&mut self, params: WorkerGlobalParams, host: Box<dyn crate::WorkerGlobalHost>);
 
     /// Runs its classic script (its main script's), what it throws reported
     /// at its global (HTML's "run a classic script"); a microtask
-    /// checkpoint after. False if it didn't parse: nothing ran or was
-    /// reported (HTML's "run a worker" then fires a plain `error` at its
-    /// `Worker`, as for a script that couldn't be had).
-    fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> bool;
+    /// checkpoint after. Returns [`ScriptRunOutcome::ParseError`] if it didn't
+    /// compile: nothing ran or was reported (HTML's "run a worker" then fires
+    /// a plain `error` event at its client object(s)).
+    fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> ScriptRunOutcome;
 
     /// A message from its `Worker`: a task of its global's, a `message` at
     /// it as it runs.
     fn post_message(&mut self, message: dom::SerializedMessage);
+
+    /// A new client connected to this `SharedWorker`: fires a trusted
+    /// `connect` `MessageEvent` with a fresh unstarted `MessagePort` wrapping
+    /// `port`, followed by a microtask checkpoint.
+    fn dispatch_connect(&mut self, port: dom::PortEnd) {
+        let _ = port;
+    }
 
     /// The response to its `fetch()` numbered `id` (`Err` a network
     /// error), in a task of its own: its promise settled, a microtask

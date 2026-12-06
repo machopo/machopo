@@ -248,7 +248,7 @@ pub use window::{
     NativeTimer, Timer, TimerState, Window,
 };
 pub use worker::WorkerObjectData;
-pub use worker_global::{GlobalRef, GlobalRoot, WorkerGlobalScope};
+pub use worker_global::{GlobalRef, GlobalRoot, WorkerGlobalScope, WorkerKind};
 
 pub use elise::LocalToken;
 pub use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet};

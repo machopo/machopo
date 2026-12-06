@@ -2153,6 +2153,10 @@ impl BrowserView {
                 self.bad_message_on(tabs, renderer, reason);
                 Vec::new()
             }
+            ContentsEvent::SharedWorkerScriptFetched { worker, result } => {
+                self.hosts.on_shared_worker_script_fetched(worker, *result);
+                Vec::new()
+            }
             // For DevTools.
             ContentsEvent::NavigationStarted(_) => Vec::new(),
             // Aggregated visual state confirmed by Viz across all live

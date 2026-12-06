@@ -962,3 +962,575 @@ fn nested_worker_inherits_parent_worker_coep() {
         "blocked,ok"
     );
 }
+
+#[test]
+fn shared_worker_connect_options_data_blob_and_errors() {
+    assert_eq!(
+        report_served(
+            "(async () => { \
+               let winErrors = 0; \
+               window.onerror = () => { winErrors++; }; \
+               const ask = (port, msg) => new Promise(resolve => { \
+                 port.onmessage = e => resolve(e.data); \
+                 port.postMessage(msg); \
+               }); \
+               const waitErr = w => new Promise(resolve => { \
+                 w.onerror = e => resolve([e.type, e.isTrusted, e instanceof Event, e instanceof ErrorEvent].join(':')); \
+               }); \
+               const w1 = new SharedWorker('/counter.js', 'cnt'); \
+               const w2 = new SharedWorker('/counter.js', { name: 'cnt', type: 'classic', credentials: 'same-origin' }); \
+               const r1 = await ask(w1.port, 'inc'); \
+               const r2 = await ask(w2.port, 'inc'); \
+               const mismatchCreds = await waitErr(new SharedWorker('/counter.js', { name: 'cnt', credentials: 'omit' })); \
+               const mismatchType = await waitErr(new SharedWorker('/counter.js', { name: 'cnt', type: 'module' })); \
+               const crossOrigin = await waitErr(new SharedWorker(OTHER + '/counter.js')); \
+               const badAbout = await waitErr(new SharedWorker('about:blank')); \
+               const badJs = await waitErr(new SharedWorker('javascript:1')); \
+               const missing = await waitErr(new SharedWorker('/missing.js')); \
+               const wrongMime = await waitErr(new SharedWorker('/plain.txt')); \
+               const syntaxErr = await waitErr(new SharedWorker('/syntax.js')); \
+               const staticImport = await waitErr(new SharedWorker('/import.js')); \
+               const rt = new SharedWorker('/runtime.js'); \
+               let rtErrFired = false; \
+               rt.onerror = () => { rtErrFired = true; }; \
+               const rtReply = await ask(rt.port, 'check'); \
+               const dSrc = 'data:,let n=0;onconnect=e=>{n++;e.ports[0].postMessage(n+\":\"+self.location.origin);};'; \
+               const d1 = new SharedWorker(dSrc); \
+               const d2 = new SharedWorker(dSrc); \
+               const dr1 = await new Promise(r => d1.port.onmessage = e => r(e.data)); \
+               const dr2 = await new Promise(r => d2.port.onmessage = e => r(e.data)); \
+               const blobUrl = URL.createObjectURL(new Blob(['onconnect=e=>e.ports[0].postMessage(\"blob-ok\");'])); \
+               const bw = new SharedWorker(blobUrl); \
+               URL.revokeObjectURL(blobUrl); \
+               const br = await new Promise(r => bw.port.onmessage = e => r(e.data)); \
+               const revokedUrl = URL.createObjectURL(new Blob(['onconnect=e=>e.ports[0].postMessage(\"bad\");'])); \
+               URL.revokeObjectURL(revokedUrl); \
+               const revokedErr = await waitErr(new SharedWorker(revokedUrl)); \
+               const redir = new SharedWorker('/redir.js'); \
+               const redirReply = await new Promise(r => redir.port.onmessage = e => r(e.data)); \
+               const r3 = await ask(w1.port, 'close'); \
+               await new Promise(r => setTimeout(r, 80)); \
+               const w3 = new SharedWorker('/counter.js', 'cnt'); \
+               const r4 = await ask(w3.port, 'inc'); \
+               report([ \
+                 r1, r2, r3, r4, \
+                 mismatchCreds, mismatchType, crossOrigin, badAbout, badJs, missing, wrongMime, syntaxErr, staticImport, \
+                 rtReply + ':' + rtErrFired, \
+                 dr1, dr2, br, revokedErr, redirReply, \
+                 'win=' + winErrors \
+               ].join('|')); \
+             })();",
+            |_| {
+                vec![
+                    (
+                        "/counter.js",
+                        js("let count = 0; \
+                            onconnect = e => { \
+                              const meta = [e.isTrusted, e.data === '', e.source === e.ports[0], self.name].join(','); \
+                              const p = e.ports[0]; \
+                              p.onmessage = m => { \
+                                if (m.data === 'close') { p.postMessage('closing'); close(); return; } \
+                                count++; \
+                                p.postMessage(count + ':' + meta); \
+                              }; \
+                            };"),
+                    ),
+                    (
+                        "/plain.txt",
+                        Route::ok("text/plain", "onconnect = () => {};"),
+                    ),
+                    ("/syntax.js", js("onconnect = () => {}; (((")),
+                    ("/import.js", js("import './counter.js';")),
+                    (
+                        "/runtime.js",
+                        js("let errs = 0; \
+                            let pending = null; \
+                            const maybeReply = () => { if (pending && errs === 3) { pending.postMessage('rt=' + errs); pending = null; } }; \
+                            self.addEventListener('error', () => { errs++; maybeReply(); }); \
+                            onconnect = e => { \
+                              e.ports[0].onmessage = () => { pending = e.ports[0]; maybeReply(); }; \
+                            }; \
+                            setTimeout(() => { eval('('); }, 0); \
+                            setTimeout(() => { JSON.parse('{'); }, 0); \
+                            throw new Error('top-level-boom');"),
+                    ),
+                    ("/redir.js", Route::redirect(302, "/sub/final.js")),
+                    (
+                        "/sub/final.js",
+                        js("importScripts('dep.js'); \
+                            onconnect = e => e.ports[0].postMessage(location.pathname + ':' + globalThis.DEP);"),
+                    ),
+                    ("/sub/dep.js", js("globalThis.DEP = 'loaded';")),
+                ]
+            },
+            &[("/counter.js", js("onconnect = () => {};"))],
+        ),
+        "1:true,true,true,cnt|2:true,true,true,cnt|closing|1:true,true,true,cnt|\
+         error:true:true:false|error:true:true:false|error:true:true:false|\
+         error:true:true:false|error:true:true:false|error:true:true:false|\
+         error:true:true:false|error:true:true:false|error:true:true:false|\
+         rt=3:false|1:null|1:null|blob-ok|error:true:true:false|/sub/final.js:loaded|win=0"
+    );
+}
+
+#[test]
+fn shared_worker_nested_dedicated_worker_and_blob_revoke() {
+    assert_eq!(
+        report_served(
+            "(async () => { \
+               let clientErr = 0; \
+               const w = new SharedWorker('/sw.js'); \
+               w.onerror = () => { clientErr++; }; \
+               const res = await new Promise(r => w.port.onmessage = e => r(e.data)); \
+               report(res + ':clientErr=' + clientErr); \
+             })();",
+            |_| {
+                vec![
+                    (
+                        "/sw.js",
+                        js("let swErr = 0; \
+                            self.addEventListener('error', () => { swErr++; }); \
+                            onconnect = async e => { \
+                              const port = e.ports[0]; \
+                              const u1 = URL.createObjectURL(new Blob(['sw-blob'])); \
+                              const ok1 = await fetch(u1).then(r => r.text()); \
+                              URL.revokeObjectURL(u1); \
+                              const gone1 = await fetch(u1).then(() => false, () => true); \
+                              const child = new Worker('/child.js'); \
+                              const childRes = await new Promise(r => child.onmessage = m => r(m.data)); \
+                              setTimeout(() => port.postMessage([ok1, gone1, childRes, 'swErr=' + swErr].join(',')), 50); \
+                            };"),
+                    ),
+                    (
+                        "/child.js",
+                        js("(async () => { \
+                              const u2 = URL.createObjectURL(new Blob(['child-blob'])); \
+                              const ok2 = await fetch(u2).then(r => r.text()); \
+                              URL.revokeObjectURL(u2); \
+                              const gone2 = await fetch(u2).then(() => false, () => true); \
+                              postMessage(ok2 + ':' + gone2); \
+                              setTimeout(() => { throw new Error('nested-boom'); }, 0); \
+                            })();"),
+                    ),
+                ]
+            },
+            &[],
+        ),
+        "sw-blob,true,child-blob:true,swErr=1:clientErr=0"
+    );
+}
+
+fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
+    use std::time::Instant;
+
+    use browser::{
+        ContentsEvent, NetworkContextParams, NewWindowParams, Profile, RenderProcessHosts,
+        RendererFlags, StoragePartition, WebContents,
+    };
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use gfx::Size;
+    use protocol::TabId;
+    use protocol::viz::VizMsg;
+    use shell::browser_view::{BrowserView, TabFactory};
+    use shell::omnibox::Clipboard;
+    use viz::BeginFrameSource;
+
+    struct NoClip;
+    impl Clipboard for NoClip {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: &str) {}
+    }
+
+    struct Tabs {
+        launcher: browser::RendererLauncher,
+        flags: RendererFlags,
+        viz: Sender<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+        partition: StoragePartition,
+    }
+
+    impl TabFactory for Tabs {
+        fn create(
+            &mut self,
+            hosts: &mut RenderProcessHosts,
+            tab: TabId,
+        ) -> Result<WebContents, String> {
+            let host = self.host.clone();
+            let contents = WebContents::new(
+                tab,
+                hosts,
+                self.flags.clone(),
+                self.launcher.clone(),
+                self.viz.clone(),
+                None,
+                self.partition.clone(),
+                Box::new(move |t, ev| {
+                    let _ = host.send((t, ev));
+                }),
+            )
+            .map_err(|e| format!("failed to start renderer: {e}"))?;
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+                contents.frame_sink_id(),
+                contents.begin_frame_observer(),
+            ));
+            Ok(contents)
+        }
+
+        fn create_window(
+            &mut self,
+            hosts: &mut RenderProcessHosts,
+            tab: TabId,
+            opener: &WebContents,
+            params: &NewWindowParams,
+        ) -> Result<(WebContents, u64), String> {
+            let host = self.host.clone();
+            let (contents, initial_loader) = WebContents::new_window_in(
+                hosts,
+                tab,
+                opener,
+                params,
+                self.flags.clone(),
+                self.launcher.clone(),
+                self.viz.clone(),
+                Box::new(move |t, ev| {
+                    let _ = host.send((t, ev));
+                }),
+            )
+            .ok_or_else(|| "opener gone".to_owned())?;
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+                contents.frame_sink_id(),
+                contents.begin_frame_observer(),
+            ));
+            Ok((contents, initial_loader))
+        }
+
+        fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
+            let sink = contents.frame_sink_id();
+            contents.shutdown(hosts);
+            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+        }
+    }
+
+    let sw_code = "let count = 0; \
+        let waiters = []; \
+        let relayed = []; \
+        onconnect = e => { \
+          const p = e.ports[0]; \
+          p.onmessage = m => { \
+            if (m.data === 'inc') { count++; p.postMessage('c=' + count); } \
+            else if (m.data === 'relay') { \
+              const x = m.ports[0]; \
+              if (waiters.length > 0) waiters.shift().postMessage('got-port', [x]); \
+              else relayed.push(x); \
+              p.postMessage('relayed'); \
+            } else if (m.data === 'wait-port') { \
+              if (relayed.length > 0) p.postMessage('got-port', [relayed.shift()]); \
+              else waiters.push(p); \
+            } \
+          }; \
+        };";
+
+    let server_a = serve(&[
+        ("/sw.js", js(sw_code)),
+        (
+            "/sw2.js",
+            js("onconnect = e => e.ports[0].postMessage('sw2-ok');"),
+        ),
+        (
+            "/tab1",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>\
+                 const w = new SharedWorker('/sw.js', 'shared'); \
+                 const w2 = new SharedWorker('/sw2.js', 'second'); \
+                 let step = 0; \
+                 const ch = new MessageChannel(); \
+                 ch.port1.postMessage('p1'); \
+                 ch.port1.postMessage('p2'); \
+                 ch.port1.postMessage('p3'); \
+                 w.port.onmessage = e => { \
+                   if (step === 0) { \
+                     step = 1; \
+                     w.port.postMessage('relay', [ch.port2]); \
+                   } else if (step === 1) { \
+                     w2.port.onmessage = e2 => { \
+                       w.port.close(); \
+                       document.title = 't1:' + e.data + ':' + e2.data; \
+                     }; \
+                   } \
+                 }; \
+                 w.port.postMessage('inc'); \
+                 </script>",
+            ),
+        ),
+        (
+            "/tab2",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>\
+                 const w = new SharedWorker('/sw.js', 'shared'); \
+                 const got = []; \
+                 let cnt = ''; \
+                 w.port.onmessage = e => { \
+                   if (typeof e.data === 'string' && e.data.startsWith('c=')) { \
+                     cnt = e.data; \
+                     w.port.postMessage('wait-port'); \
+                   } else if (e.data === 'got-port') { \
+                     const rp = e.ports[0]; \
+                     rp.onmessage = m => { \
+                       got.push(m.data); \
+                       if (got.length === 3) document.title = 't2:' + cnt + ':' + got.join(','); \
+                     }; \
+                   } \
+                 }; \
+                 w.port.postMessage('inc'); \
+                 </script>",
+            ),
+        ),
+        (
+            "/tab2-check",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>\
+                 const w = new SharedWorker('/sw.js', 'shared'); \
+                 w.port.onmessage = e => { document.title = 't2b:' + e.data; }; \
+                 w.port.postMessage('inc'); \
+                 </script>",
+            ),
+        ),
+        (
+            "/blank",
+            Route::ok("text/html", "<!DOCTYPE html><title>blank</title>"),
+        ),
+    ]);
+    let server_b = serve(&[
+        (
+            "/sw.js",
+            js("onconnect = e => e.ports[0].postMessage('b-ok');"),
+        ),
+        (
+            "/page",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>\
+                 const w = new SharedWorker('/sw.js', 'shared'); \
+                 w.port.onmessage = e => { document.title = 'tb:' + e.data; }; \
+                 </script>",
+            ),
+        ),
+    ]);
+
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let partition = StoragePartition::new(
+        &Profile::in_memory(),
+        NetworkContextParams {
+            user_agent: browser::user_agent(),
+            ..Default::default()
+        },
+    )
+    .expect("partition starts");
+    let flags = RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: true,
+        automation: false,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: Duration::ZERO,
+    };
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = Tabs {
+        launcher,
+        flags,
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition: partition.clone(),
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
+    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    view.set_tab_factory(Box::new(factory));
+    view.resize(Size::new(640, 480), 1.0);
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients = HashMap::new();
+    let mut frame_time = 0.0;
+
+    fn pump_until(
+        view: &mut BrowserView,
+        viz_rx: &Receiver<VizMsg>,
+        host_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
+        begin_frames: &mut BeginFrameSource,
+        clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+        frame_time: &mut f64,
+        mut cond: impl FnMut(&BrowserView) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond(view) {
+            while let Ok(msg) = viz_rx.try_recv() {
+                match msg {
+                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                        let o = obs.clone();
+                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                        clients.insert(sink, obs);
+                    }
+                    VizMsg::InvalidateFrameSinkId(sink) => {
+                        begin_frames.remove_client(sink);
+                        clients.remove(&sink);
+                    }
+                    VizMsg::FrameSink(sink, msg) => {
+                        if let protocol::viz::CompositorFrameSinkMsg::SubmitCompositorFrame {
+                            local_surface_id,
+                            frame,
+                        } = &msg
+                            && let Some(c) = clients.get(&sink)
+                        {
+                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        }
+                        begin_frames.did_receive(sink, &msg);
+                    }
+                    _ => {}
+                }
+            }
+            if begin_frames.wants_begin_frame() {
+                begin_frames.issue(*frame_time);
+                *frame_time += 1000.0 / 60.0;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out (hosts={}, tabs={})",
+                view.hosts().host_count(),
+                view.tab_count()
+            );
+            if let Ok((tab, ev)) = host_rx.recv_timeout(rem.min(Duration::from_millis(20))) {
+                let _ = view.on_contents_event(tab, ev);
+            }
+        }
+    }
+
+    // Tab 1 launches TWO differently named SharedWorkers on origin A -> shares ONE worker-only host (1 tab + 1 worker = 2 hosts).
+    view.navigate(&server_a.url("/tab1"));
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(TabId(0)).map(WebContents::title) == Some("t1:relayed:sw2-ok"),
+    );
+    // Closing `w.port` in Tab 1 must NOT terminate the SharedWorker!
+    assert_eq!(
+        view.hosts().host_count(),
+        2,
+        "two SharedWorkers on same origin share 1 worker-only host and survive port.close()"
+    );
+
+    // Tab 2 on origin A connects to the same SharedWorker, increments count to 2, and receives relayed port messages in order.
+    let tab2 = view.open_tab(&server_a.url("/tab2"), false).expect("tab 2");
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(tab2).map(WebContents::title) == Some("t2:c=2:p1,p2,p3"),
+    );
+    assert_eq!(
+        view.hosts().host_count(),
+        3,
+        "2 tab hosts + 1 shared worker-only host"
+    );
+
+    // Close creator Tab 1: SharedWorker stays alive because Tab 2 still owns it!
+    assert!(view.close(TabId(0)));
+    assert_eq!(
+        view.hosts().host_count(),
+        2,
+        "Tab 2 + surviving SharedWorker host"
+    );
+
+    // Open Tab 3 on origin A to confirm counter stayed at 2 -> increments to 3.
+    let tab3 = view
+        .open_tab(&server_a.url("/tab2-check"), false)
+        .expect("tab 3");
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(tab3).map(WebContents::title) == Some("t2b:c=3"),
+    );
+
+    // Different origin B gets its own worker-only host.
+    let tab_b = view.open_tab(&server_b.url("/page"), false).expect("tab b");
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(tab_b).map(WebContents::title) == Some("tb:b-ok"),
+    );
+    assert_eq!(
+        view.hosts().host_count(),
+        5,
+        "Tab2 + Tab3 + WorkerA + TabB + WorkerB"
+    );
+
+    // Closing Tab 3 and navigating Tab 2 away drops all owners of origin A's SharedWorker -> immediate host release.
+    assert!(view.close(tab3));
+    assert!(view.activate(tab2));
+    view.navigate(&server_a.url("/blank"));
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(tab2).map(WebContents::title) == Some("blank"),
+    );
+    assert_eq!(
+        view.hosts().host_count(),
+        3,
+        "WorkerA terminated immediately when last origin-A owner document navigated away"
+    );
+
+    view.shutdown();
+    partition.close();
+}
+
+#[test]
+fn shared_worker_multi_tab_and_process_reuse_in_process() {
+    run_shared_worker_multi_tab_scenario(browser::RendererLauncher::InProcess(
+        shell::SCRIPT_ENGINES,
+    ));
+}
+
+#[test]
+fn shared_worker_multi_tab_and_process_reuse_multi_process() {
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    run_shared_worker_multi_tab_scenario(browser::RendererLauncher::Process {
+        start: Arc::new(|| {
+            let mut command = Command::new(crate::renderer_process::MACHOPO);
+            command
+                .arg(shell::RENDERER_PROCESS_SWITCH)
+                .stdin(Stdio::null());
+            browser::RendererProcess::new(command)
+        }),
+        wasm_engine: false,
+    });
+}

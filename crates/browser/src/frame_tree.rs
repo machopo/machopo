@@ -185,6 +185,9 @@ pub(crate) struct RemovedNode {
     /// captured before detachment, so the caller can revoke embed authorization
     /// and unregister Viz `FrameSinkHierarchy`.
     pub(crate) parent_embedder: Option<(RendererId, FrameSinkId)>,
+    /// The browser-assigned `(renderer, loader)` of the node's committed
+    /// document, if one was registered on this node.
+    pub(crate) current_loader: Option<(RendererId, u64)>,
 }
 
 /// Converts a browser `url::Origin` into a serializable [`ReplicatedOrigin`].
@@ -280,6 +283,10 @@ struct FrameTreeNode {
     /// Latest browser-assigned navigation id committed on this node (`None`
     /// before the first non-renderer commit).
     last_committed_navigation_id: Option<u64>,
+    /// The `(renderer, loader)` granted for this node's currently committed
+    /// document (or initial `window.open` `about:blank`), used to release
+    /// `SharedWorker` client ownership when replaced or detached.
+    current_loader: Option<(RendererId, u64)>,
     /// Whether `DidFinishLoad` has been observed for
     /// `last_committed_navigation_id`.
     finished_load: bool,
@@ -299,6 +306,7 @@ struct Committing {
     origin: CommittedOrigin,
     sandbox: SandboxFlags,
     policy_container: PolicyContainer,
+    loader: Option<(RendererId, u64)>,
 }
 
 /// The frame isn't in the tree: it went.
@@ -365,6 +373,7 @@ impl FrameTreeNode {
             document_load: None,
             child_reported_geometry: None,
             last_committed_navigation_id: None,
+            current_loader: None,
             finished_load: false,
             told_loading: None,
         }
@@ -1683,8 +1692,40 @@ impl FrameTree {
                 origin,
                 sandbox,
                 policy_container,
+                loader: None,
             });
         }
+    }
+
+    /// Associates a browser-registered `(renderer, loader)` with an already
+    /// recorded committing navigation entry on `frame`.
+    pub(crate) fn set_committing_loader(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+        renderer: RendererId,
+        loader: u64,
+    ) {
+        if let Some(node) = self.node_mut(frame)
+            && let Some(entry) =
+                node.committing.iter_mut().rev().find(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                })
+        {
+            entry.loader = Some((renderer, loader));
+        }
+    }
+
+    /// Records the initial browser-registered loader for a script-opened
+    /// window's root `about:blank` document.
+    pub(crate) fn set_initial_loader(&mut self, renderer: RendererId, loader: u64) {
+        self.root_node.current_loader = Some((renderer, loader));
+    }
+
+    /// Returns the `(renderer, loader)` currently committed on `frame`, if any.
+    pub(crate) fn current_loader(&self, frame: FrameTreeNodeId) -> Option<(RendererId, u64)> {
+        self.node(frame)?.current_loader
     }
 
     /// Convenience wrapper recording a commit sent to `frame`'s `current` host.
@@ -1775,11 +1816,11 @@ impl FrameTree {
             }
         };
 
-        let (origin, sandbox, policy_container, parent) = {
+        let (origin, sandbox, policy_container, committed_loader, parent) = {
             let Some(node) = self.node_mut(frame) else {
                 return Err(BadMessageReason::CommitOfUnknownFrame);
             };
-            let (origin, sandbox, policy_container) =
+            let (origin, sandbox, policy_container, committed_loader) =
                 if navigation_id == protocol::renderer::RENDERER_COMMIT {
                     let javascript = url
                         .split_once(':')
@@ -1795,6 +1836,7 @@ impl FrameTree {
                         CommittedOrigin::opaque(),
                         node.sandbox,
                         node.policy_container,
+                        None,
                     )
                 } else {
                     let Some(at) = node.committing.iter().position(|sent| {
@@ -1820,9 +1862,20 @@ impl FrameTree {
                             keep
                         });
                     }
-                    (sent.origin, sent.sandbox, sent.policy_container)
+                    (
+                        sent.origin,
+                        sent.sandbox,
+                        sent.policy_container,
+                        sent.loader,
+                    )
                 };
-            (origin, sandbox, policy_container, node.parent)
+            (
+                origin,
+                sandbox,
+                policy_container,
+                committed_loader,
+                node.parent,
+            )
         };
 
         let storage_key = self.storage_key_in(parent, &origin.origin);
@@ -1844,6 +1897,7 @@ impl FrameTree {
             node.policy_container = policy_container;
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
+            node.current_loader = committed_loader;
             if navigation_id != protocol::renderer::RENDERER_COMMIT {
                 node.last_committed_navigation_id = Some(navigation_id);
                 node.finished_load = false;
@@ -2134,6 +2188,7 @@ impl FrameTree {
                     proxies: node.proxies,
                     pending_navigations,
                     parent_embedder,
+                    current_loader: node.current_loader,
                 });
             }
         }

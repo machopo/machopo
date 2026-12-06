@@ -302,6 +302,26 @@ impl TransferableMessage {
     }
 }
 
+/// Startup payload for a classic `SharedWorker` launched inside a
+/// worker-only renderer (`RendererMsg::CreateSharedWorker`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedWorkerInit {
+    pub worker: crate::SharedWorkerToken,
+    /// Final response URL after redirects (`self.location.href` and API base URL).
+    pub url: String,
+    /// Worker name (`self.name`).
+    pub name: String,
+    /// Serialized origin (`"null"` when `opaque` is `true`).
+    pub origin: String,
+    /// Whether the worker executes with a unique opaque origin (`data:` URL or
+    /// opaque creator context).
+    pub opaque: bool,
+    /// Decoded classic main script source.
+    pub source: String,
+    /// Whether the worker global scope has `crossOriginIsolated == true`.
+    pub cross_origin_isolated: bool,
+}
+
 /// A message routed to or from a single local root instance inside a
 /// renderer process (`Some(token)`), or belonging to the renderer process
 /// itself (`None`): the routing envelope over the fixed 2-destination
@@ -709,6 +729,23 @@ pub enum RendererMsg {
         worker: crate::DedicatedWorkerToken,
         result: LoadResult,
     },
+    /// Launches a classic `SharedWorker` thread inside this renderer process
+    /// (Chromium's `blink::mojom::SharedWorkerFactory::CreateSharedWorker`).
+    /// Process-level (`local_root: None`).
+    CreateSharedWorker(Box<SharedWorkerInit>),
+    /// Delivers a newly connected client's `MessagePort` end to `worker`,
+    /// firing a trusted `connect` `MessageEvent` on its
+    /// `SharedWorkerGlobalScope`. Process-level (`local_root: None`).
+    SharedWorkerConnect {
+        worker: crate::SharedWorkerToken,
+        port: crate::PortId,
+    },
+    /// Terminates `worker` immediately (all owner documents have gone).
+    /// Process-level (`local_root: None`).
+    TerminateSharedWorker { worker: crate::SharedWorkerToken },
+    /// Dispatches a plain trusted `error` `Event` on the `SharedWorker` client
+    /// handle `client_id` owned by this local root.
+    SharedWorkerError { client_id: u64 },
     /// The answer to `RendererHostMsg::OpenStorageArea` (`StorageArea`'s
     /// binding and its `GetAll`): the frame's area, or none if its
     /// document may have none (an opaque origin's) or the frame has gone.
@@ -1597,6 +1634,35 @@ pub enum RendererHostMsg {
     DedicatedWorkerGone {
         worker: crate::DedicatedWorkerToken,
     },
+    /// Connects a `Window` document (`loader`, `client_id`) to a `SharedWorker`
+    /// (Chromium's `blink::mojom::SharedWorkerConnector::Connect`), carrying
+    /// the newly exported worker-side `port`. Routed to the owning `local_root`.
+    ConnectSharedWorker {
+        loader: u64,
+        client_id: u64,
+        url: String,
+        name: String,
+        module: bool,
+        credentials: crate::network::CredentialsMode,
+        port: crate::PortId,
+    },
+    /// Reports that classic `SharedWorker` `worker` compiled and evaluated its
+    /// main script and is ready to receive `SharedWorkerConnect` ports.
+    /// Process-level (`local_root: None`).
+    SharedWorkerStarted {
+        worker: crate::SharedWorkerToken,
+    },
+    /// Reports that `SharedWorker` `worker` failed top-level classic script
+    /// compilation (`ParseError`) and exited without running. Process-level
+    /// (`local_root: None`).
+    SharedWorkerScriptFailed {
+        worker: crate::SharedWorkerToken,
+    },
+    /// Reports that `SharedWorker` `worker` closed itself (`self.close()`) and
+    /// exited. Process-level (`local_root: None`).
+    SharedWorkerGone {
+        worker: crate::SharedWorkerToken,
+    },
     /// `BlobURLStore::Register` (`URL.createObjectURL`): `url` stands for
     /// a blob of `bytes` and `mime_type` (its type, maybe empty), scoped to
     /// the creator's `StorageKey` (or opaque creator context) for subresources
@@ -1818,6 +1884,9 @@ impl RendererHostMsg {
             Self::RendererReady
                 | Self::RendererGone
                 | Self::RevokeBlobUrl { .. }
+                | Self::SharedWorkerStarted { .. }
+                | Self::SharedWorkerScriptFailed { .. }
+                | Self::SharedWorkerGone { .. }
                 | Self::ExportPort { .. }
                 | Self::PostPortMessage { .. }
                 | Self::ReleasePort { .. }
