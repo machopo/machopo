@@ -566,6 +566,25 @@ fn styles_for_fewer_characters_than_the_text_has_are_another_text() {
 }
 
 #[test]
+fn a_text_all_under_one_number_is_the_text_in_that_style_alone() {
+    let (mut fonts, mut shaper, lato) = make_contexts();
+    let style = ShapeStyle::new(&lato, 20.0);
+    let larger = ShapeStyle::new(&lato, 30.0);
+    let text = "aaa bbb";
+
+    // Every character in the second of two styles, and the text given with
+    // that style and no numbers: one text.
+    let numbered = shaper.shape(&mut fonts, &styled(text, &[style, larger], &[1; 7]));
+    let alone = shaper.shape(&mut fonts, &styled(text, &[larger], &[]));
+    assert!(Arc::ptr_eq(&numbered, &alone));
+    assert_eq!(shaper.stats().layouts_reused, 1);
+    // And not the text in the first.
+    let other = shaper.shape(&mut fonts, &styled(text, &[style], &[]));
+    assert!(!Arc::ptr_eq(&numbered, &other));
+    assert_eq!(shaper.stats().layouts_reused, 1);
+}
+
+#[test]
 fn a_text_is_dropped_when_the_cache_fills_twice_without_it() {
     let (mut fonts, mut shaper, lato) = make_contexts();
     let style = ShapeStyle::new(&lato, 20.0);

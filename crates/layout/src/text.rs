@@ -258,6 +258,71 @@ impl OwnedShapeStyle {
     }
 }
 
+/// A value for each character of a text, kept as one value while every
+/// character so far has the same. Most texts are in one font under one
+/// `word-break`: nothing is written for each of their characters, and the
+/// shaper, given one style and no number for each character, reads none.
+struct PerCharacter<T> {
+    /// What every character has, while `each` is empty.
+    all: Option<T>,
+    /// How many characters there are.
+    len: usize,
+    /// Every character's, once two of them differ.
+    each: Vec<T>,
+    /// Every character's, whatever they are: what the above has to say.
+    #[cfg(debug_assertions)]
+    plain: Vec<T>,
+}
+
+impl<T: Copy + PartialEq + std::fmt::Debug> PerCharacter<T> {
+    fn new() -> Self {
+        Self {
+            all: None,
+            len: 0,
+            each: Vec::new(),
+            #[cfg(debug_assertions)]
+            plain: Vec::new(),
+        }
+    }
+
+    /// The next `count` characters have `value`.
+    fn push(&mut self, value: T, count: usize) {
+        if count == 0 {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        self.plain.extend(std::iter::repeat_n(value, count));
+        if self.each.is_empty() {
+            match self.all {
+                None => self.all = Some(value),
+                Some(all) if all == value => {}
+                // The first that differs: the ones before it are written.
+                Some(all) => self.each.resize(self.len, all),
+            }
+        }
+        if !self.each.is_empty() {
+            self.each.extend(std::iter::repeat_n(value, count));
+        }
+        self.len = self.len.saturating_add(count);
+        #[cfg(debug_assertions)]
+        match self.all() {
+            Some(all) => debug_assert!(self.plain.iter().all(|&value| value == all)),
+            None => debug_assert_eq!(self.each, self.plain),
+        }
+    }
+
+    /// What every character has, when they all have the same (and there is
+    /// one).
+    fn all(&self) -> Option<T> {
+        if self.each.is_empty() { self.all } else { None }
+    }
+
+    /// Each character's, or nothing when they all have the same.
+    fn each(&self) -> &[T] {
+        &self.each
+    }
+}
+
 /// How many of the fonts made last a span's font description is looked for
 /// among: a few are in use at a time, and one made twice is only made twice.
 const FONTS_LOOKED_AT: usize = 8;
@@ -304,13 +369,29 @@ impl SpanFonts {
         self.spans.push(font);
     }
 
-    /// The number of a shaping style of `style`.
+    /// The number of the shaping style of `style`: one made before when it
+    /// is the same font with the same spacing (among the last few), so that
+    /// a text whose runs are shaped alike has one style.
     fn push_shape_style(&mut self, fonts: &FontContext, style: &ComputedStyle) -> u32 {
-        let id = u32::try_from(self.shape_styles.len()).unwrap_or(u32::MAX);
         let font = self.font(fonts, style);
         let (letter_spacing, word_spacing) = spacing_of(style);
-        self.shape_styles.push((font, letter_spacing, word_spacing));
-        id
+        let from = self.shape_styles.len().saturating_sub(FONTS_LOOKED_AT);
+        let made = self
+            .shape_styles
+            .iter()
+            .skip(from)
+            .position(|&(of, letter, word)| {
+                of == font
+                    && letter.to_bits() == letter_spacing.to_bits()
+                    && word.to_bits() == word_spacing.to_bits()
+            })
+            .map(|at| from.saturating_add(at));
+        let index = made.unwrap_or_else(|| {
+            self.shape_styles.push((font, letter_spacing, word_spacing));
+            self.shape_styles.len().saturating_sub(1)
+        });
+        // A shaping style per run at most: fewer than 2^32.
+        u32::try_from(index).unwrap_or(u32::MAX)
     }
 
     fn shape_styles(&self) -> Vec<ShapeStyle<'_>> {
@@ -1312,10 +1393,9 @@ impl InlineContent {
             open_spans.push(id);
         }
 
-        let char_count = text.chars().count();
         let mut char_styles = TextStyles::default();
-        let mut char_shape_styles: Vec<u32> = Vec::with_capacity(char_count);
-        let mut char_line_breaks: Vec<LineBreakRule> = Vec::with_capacity(char_count);
+        let mut char_shape_styles: PerCharacter<u32> = PerCharacter::new();
+        let mut char_line_breaks: PerCharacter<LineBreakRule> = PerCharacter::new();
         let mut out_of_flow_boxes: Vec<usize> = Vec::new();
 
         let mut styles = Vec::with_capacity(runs.len());
@@ -1333,8 +1413,8 @@ impl InlineContent {
                             span_styles: &mut Vec<SpanStyle>,
                             span_fonts: &mut SpanFonts,
                             char_styles: &mut TextStyles,
-                            char_shape_styles: &mut Vec<u32>,
-                            char_line_breaks: &mut Vec<LineBreakRule>,
+                            char_shape_styles: &mut PerCharacter<u32>,
+                            char_line_breaks: &mut PerCharacter<LineBreakRule>,
                             styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
                             sources: &mut Vec<Option<Arc<TextSource>>>,
                             fonts: &FontContext| {
@@ -1362,10 +1442,9 @@ impl InlineContent {
 
                 let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
                 char_styles.push(range.start, span_id);
-                for _ in text[range].chars() {
-                    char_shape_styles.push(shape_id);
-                    char_line_breaks.push(lb_rule);
-                }
+                let chars = text[range].chars().count();
+                char_shape_styles.push(shape_id, chars);
+                char_line_breaks.push(lb_rule, chars);
                 styles.push((style.clone(), node));
                 sources.push(source.map(Arc::new));
             }
@@ -1434,8 +1513,8 @@ impl InlineContent {
                     let parent_style = *open_spans.last().expect("root span stays open");
                     let atomic_index = atomics.len();
                     char_styles.push(byte_index, parent_style);
-                    char_shape_styles.push(0);
-                    char_line_breaks.push(LineBreakRule::Normal);
+                    char_shape_styles.push(0, 1);
+                    char_line_breaks.push(LineBreakRule::Normal, 1);
                     tag_metas.push((
                         byte_index,
                         TagMeta::Atomic {
@@ -1489,8 +1568,8 @@ impl InlineContent {
             &cx.fonts,
         );
         debug_assert_eq!(
-            char_shape_styles.len(),
-            char_count,
+            char_shape_styles.len,
+            text.chars().count(),
             "every character in processed text has a span style"
         );
         out_of_flow_boxes.dedup();
@@ -1498,12 +1577,11 @@ impl InlineContent {
         // Uniform `word-break` across all characters uses the single
         // `AnalysisOptions::line_break` (enabling the fast pair table when
         // `Normal`); mixed rules fall back to per-char ICU4X segmentation.
+        let per_char_lb = char_line_breaks.each();
         let first_lb = char_line_breaks
-            .first()
-            .copied()
+            .all()
+            .or_else(|| per_char_lb.first().copied())
             .unwrap_or(LineBreakRule::Normal);
-        let uniform_lb = char_line_breaks.iter().all(|&r| r == first_lb);
-        let per_char_lb: &[LineBreakRule] = if uniform_lb { &[] } else { &char_line_breaks };
 
         let base_direction = match container.rare_inherited.direction {
             _ if container.unicode_bidi == UnicodeBidi::Plaintext => BaseDirection::Auto,
@@ -1511,12 +1589,21 @@ impl InlineContent {
             computed_style::Direction::Rtl => BaseDirection::Rtl,
         };
         let shape_styles = span_fonts.shape_styles();
+        // A text all in one style is given to the shaper as that: with the
+        // one style, and no number for each character.
+        let (shaped_in, char_style_indices): (&[ShapeStyle<'_>], &[u32]) = match char_shape_styles
+            .all()
+            .and_then(|all| shape_styles.get(all as usize..(all as usize).saturating_add(1)))
+        {
+            Some(one) => (one, &[]),
+            None => (&shape_styles, char_shape_styles.each()),
+        };
         let shaped = cx.shaper.shape_with_line_breaks(
             &mut cx.fonts,
             &ShapeInput {
                 text: &text,
-                styles: &shape_styles,
-                char_style_indices: &char_shape_styles,
+                styles: shaped_in,
+                char_style_indices,
                 out_of_flow_boxes: &out_of_flow_boxes,
                 scale: 1.0,
                 analysis: AnalysisOptions {
@@ -4295,6 +4382,33 @@ mod tests {
     use text::{LATO, needs_synthetic_bold};
 
     use super::*;
+
+    #[test]
+    fn characters_all_alike_are_kept_as_one_value() {
+        let mut values: PerCharacter<u32> = PerCharacter::new();
+        assert_eq!(values.all(), None);
+        assert!(values.each().is_empty());
+        values.push(7, 3);
+        values.push(7, 0);
+        values.push(7, 2);
+        assert_eq!(values.all(), Some(7));
+        assert!(values.each().is_empty());
+        assert_eq!(values.len, 5);
+    }
+
+    #[test]
+    fn characters_that_differ_are_each_written() {
+        let mut values: PerCharacter<u32> = PerCharacter::new();
+        values.push(7, 2);
+        // None of another value: still all alike.
+        values.push(1, 0);
+        assert_eq!(values.all(), Some(7));
+        values.push(1, 1);
+        values.push(7, 2);
+        assert_eq!(values.all(), None);
+        assert_eq!(values.each(), [7, 7, 1, 7, 7]);
+        assert_eq!(values.len, 5);
+    }
 
     fn style(white_space: WhiteSpace) -> Arc<ComputedStyle> {
         let (white_space_collapse, text_wrap_mode) = white_space.longhands();

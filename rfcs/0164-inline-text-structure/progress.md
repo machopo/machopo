@@ -425,3 +425,21 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 
 第一次時 shaping 整個（周邊、函式庫、裡面的選字型）是 141 對 Chrome 的 69：harfrust 只花 HarfBuzz 的一半（同一輪裡重複的字只 shaping 一次），但以字為單位的那套比它省下的還貴。`shape_words` 自己 27.6、它的 closure 9.0、`records_of` 6.0、`WordRuns::push` 5.6；選字型在 `shape_words` 裡 28.4，其中 `FontSelector::select` 每個 grapheme 一次（23.4），裡面 `cluster_coverage` 16.2（`Charmap::map` 6.8、每次重新取 charmap 3.0）。Blink 整個 run 先用第一個字型 shaping，再找沒有 glyph 的範圍換字型，不逐字查涵蓋。
 
+## 每份行內內容的固定成本（2026-12-06 起）
+
+「已決定的事項」第 9 條。一項一個 commit，各自量。
+
+### 整段同一個樣式時不替每個字元寫（2026-12-06）
+
+`layout` 的 `text.rs`。`InlineContent::new` 原本替每個字元各寫一筆 shaping 樣式的號碼和一筆斷行規則（兩個 `Vec`，每個字元各 push 一次），再整個掃一遍看斷行規則是不是都一樣；`text` 拿到每個字元的號碼後，算段落快取的 key 和切 segment 也各掃一遍。排版交過去的一直是每個字元一格（每個 run 一個號碼，容器是 0），所以 `CacheKey::new` 和 `itemize` 裡「沒有號碼」的快路從來沒走到。
+
+- `PerCharacter<T>`：每個字元都一樣時只記那一個值，出現第二種才展開成每個字元一格。debug build 同時留著每個字元一格的那份，每次 push 比對。
+- `SpanFonts::push_shape_style`：字型、letter spacing、word spacing 都相同的（往回看最近 8 個）用同一個號碼，所以只改顏色的 `<span>` 不讓一段文字變成兩種。
+- 整段一種時交給 shaper 的是那一個樣式（`shape_styles[k..=k]`）和空的號碼；斷行規則一樣時是空的規則和那一個值（原本掃一遍才知道）。
+
+**測試**：`text.rs` 的 `characters_all_alike_are_kept_as_one_value`、`characters_that_differ_are_each_written`；`text` 的 `a_text_all_under_one_number_is_the_text_in_that_style_alone`（每個字元都在第二個樣式，和只給那個樣式、不給號碼，是段落快取裡的同一筆）。`cargo test -p layout` 60 + 505、`-p text` 49 + 110 個通過（debug build 命中段落快取時整段重新 shaping 比對）。
+
+**mutation test**（`mutants-prepare.toml`，9 條，`cargo test -p layout`）：9 條都抓到。`PerCharacter` 3 條（第一個不同的之前的沒寫出來；零個也算不同；有兩種還說都一樣）；整段一種時用了容器的樣式；號碼不看字型／letter spacing／word spacing 各 1 條；斷行規則都一樣時當成 normal；有兩種時只用第一種。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout -p text --all-targets -- -D warnings`、`sanity.py` 的七項。
+

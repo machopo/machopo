@@ -1,0 +1,71 @@
+# Mutation test of what an inline content is prepared with:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-prepare.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "per character: the ones before the first that differs aren't written"
+file = "crates/layout/src/text.rs"
+from = """                Some(all) => self.each.resize(self.len, all),"""
+to = """                Some(_) => {}"""
+
+[[mutant]]
+name = "per character: none of a value counts as one that differs"
+file = "crates/layout/src/text.rs"
+from = """        if count == 0 {
+            return;
+        }
+        #[cfg(debug_assertions)]"""
+to = """        #[cfg(debug_assertions)]"""
+
+[[mutant]]
+name = "per character: all alike though two differ"
+file = "crates/layout/src/text.rs"
+from = """        if self.each.is_empty() { self.all } else { None }"""
+to = """        self.all"""
+
+[[mutant]]
+name = "one style: the text is shaped in the block's"
+file = "crates/layout/src/text.rs"
+from = """            .and_then(|all| shape_styles.get(all as usize..(all as usize).saturating_add(1)))"""
+to = """            .and_then(|_| shape_styles.get(0..1))"""
+
+[[mutant]]
+name = "shaping style: one for fonts that differ"
+file = "crates/layout/src/text.rs"
+from = """                of == font
+                    && letter.to_bits() == letter_spacing.to_bits()"""
+to = """                letter.to_bits() == letter_spacing.to_bits()"""
+
+[[mutant]]
+name = "shaping style: one for letter spacings that differ"
+file = "crates/layout/src/text.rs"
+from = """                of == font
+                    && letter.to_bits() == letter_spacing.to_bits()
+                    && word.to_bits() == word_spacing.to_bits()"""
+to = """                of == font && word.to_bits() == word_spacing.to_bits()"""
+
+[[mutant]]
+name = "shaping style: one for word spacings that differ"
+file = "crates/layout/src/text.rs"
+from = """                of == font
+                    && letter.to_bits() == letter_spacing.to_bits()
+                    && word.to_bits() == word_spacing.to_bits()"""
+to = """                of == font && letter.to_bits() == letter_spacing.to_bits()"""
+
+[[mutant]]
+name = "line breaks: a text all under one rule is under the normal one"
+file = "crates/layout/src/text.rs"
+from = """        let first_lb = char_line_breaks
+            .all()
+            .or_else(|| per_char_lb.first().copied())"""
+to = """        let first_lb = per_char_lb
+            .first()
+            .copied()"""
+
+[[mutant]]
+name = "line breaks: a text under two rules is under its first"
+file = "crates/layout/src/text.rs"
+from = """        let per_char_lb = char_line_breaks.each();"""
+to = """        let per_char_lb: &[LineBreakRule] = &[];"""
