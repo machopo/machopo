@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use base::numerics::{clamp_floor, clamp_round, f32_from_f64};
+use base::numerics::{clamp_floor, clamp_round};
 use computed_style::{LengthPercentage as ComputedLengthPercentage, StyleColor};
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
@@ -513,42 +513,56 @@ impl LineWidth {
 }
 
 /// A `<color>` or `currentcolor` as written: Chrome keeps a named color's
-/// name, and writes the others as `rgb()` / `rgba()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// name, collapses resolved legacy sRGB values to `Rgba(Color)`, and keeps
+/// non-legacy color spaces, missing (`none`) components, and deferred `calc()`
+/// expressions behind `Arc<ExtendedSpecifiedColor>`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpecifiedColor {
     CurrentColor,
     /// A CSS named color, `transparent`, or `-webkit-focus-ring-color`.
     Named(NamedColor),
-    /// Hex, `rgb()` or `rgba()`.
+    /// Legacy hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, or `hwb()` with no
+    /// `none` components or element-dependent `calc()`.
     Rgba(Color),
     /// A system color, which computes to the platform's (Blink's
     /// `StyleColor` keeps the keyword till style resolution, so the same
     /// sheet follows each document's colors).
     System(SystemColor),
+    /// Non-legacy color space, legacy color with `none`, or color function
+    /// containing preserved `calc()` terms.
+    Extended(Arc<crate::color::ExtendedSpecifiedColor>),
 }
+
+const _: () = assert!(std::mem::size_of::<SpecifiedColor>() == 16);
 
 impl SpecifiedColor {
     pub(crate) const TRANSPARENT: &str = "transparent";
 
+    pub(crate) fn extended(color: crate::color::ExtendedSpecifiedColor) -> Self {
+        Self::Extended(Arc::new(color))
+    }
+
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
-        match *self {
+        match self {
             Self::CurrentColor => StyleColor::CurrentColor,
             Self::Named(named) => StyleColor::Rgba(named.color()),
-            Self::Rgba(color) => StyleColor::Rgba(color),
+            Self::Rgba(color) => StyleColor::Rgba(*color),
             Self::System(SystemColor::WebkitLink) => StyleColor::Rgba(cx.link_colors.link),
             Self::System(SystemColor::WebkitActiveLink) => {
                 StyleColor::Rgba(cx.link_colors.active_link)
             }
             Self::System(system) => StyleColor::Rgba(system.color(cx.system_colors)),
+            Self::Extended(color) => color.compute(cx),
         }
     }
 
-    pub(crate) fn to_css(self, dest: &mut String) {
+    pub(crate) fn to_css(&self, dest: &mut String) {
         match self {
             Self::CurrentColor => dest.push_str("currentcolor"),
             Self::Named(named) => dest.push_str(named.name()),
-            Self::Rgba(color) => write_rgba(dest, color),
+            Self::Rgba(color) => write_rgba(dest, *color),
             Self::System(system) => dest.push_str(system.name()),
+            Self::Extended(color) => color.to_css(dest),
         }
     }
 }
@@ -557,7 +571,7 @@ macro_rules! named_colors {
     ($($variant:ident = ($name:literal, $r:expr, $g:expr, $b:expr, $a:expr),)*) => {
         /// A CSS Color 4 named color, `transparent`, or Chrome's
         /// `-webkit-focus-ring-color`: 1 byte and `Copy`, avoiding per-color
-        /// `Arc<str>` allocation and keeping `SpecifiedColor` at 5 bytes.
+        /// `Arc<str>` allocation.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         #[repr(u8)]
         pub enum NamedColor {
@@ -1025,8 +1039,8 @@ pub(crate) fn parse_style_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'
     parse_color(input)
 }
 
-/// `<color>`: named colors, `transparent`, system colors, hex, `rgb()` /
-/// `rgba()` (`currentcolor` is [`parse_style_color`]'s).
+/// `<color>`: named colors, `transparent`, system colors, hex, and CSS Color 4
+/// functional notations (`currentcolor` is [`parse_style_color`]'s).
 pub(crate) fn parse_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
     let location = input.current_source_location();
     let token = input.next()?.clone();
@@ -1048,13 +1062,7 @@ pub(crate) fn parse_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Spe
                 None => invalid(),
             }
         }
-        Token::Function(ref name)
-            if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") =>
-        {
-            input
-                .parse_nested_block(parse_rgb)
-                .map(SpecifiedColor::Rgba)
-        }
+        Token::Function(ref name) => crate::color::parse_color_function(name, input),
         _ => invalid(),
     }
 }
@@ -1134,52 +1142,6 @@ fn alpha(a: f32) -> u8 {
     clamp_round(a.clamp(0.0, 1.0) * 255.0)
 }
 
-/// The inside of `rgb()` / `rgba()`, in either syntax:
-/// `rgb(255, 0, 0[, 0.5])` or `rgb(255 0 0[ / 50%])`. In the legacy
-/// (comma) syntax the three channels must all be numbers or all be
-/// percentages.
-fn parse_rgb<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Color> {
-    // A channel as 0-255, and whether it was a percentage.
-    fn channel<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (f32, bool)> {
-        match *input.next()? {
-            Token::Number { value, .. } => Ok((value, false)),
-            Token::Percentage { unit_value, .. } => Ok((unit_value * 255.0, true)),
-            _ => invalid(input),
-        }
-    }
-    fn alpha_value<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, f32> {
-        match *input.next()? {
-            Token::Number { value, .. } => Ok(value),
-            Token::Percentage { unit_value, .. } => Ok(unit_value),
-            _ => invalid(input),
-        }
-    }
-    let to_u8 = |v: f32| clamp_round::<u8>(v.clamp(0.0, 255.0));
-
-    let (r, r_percent) = channel(input)?;
-    let legacy = input.try_parse(|i| i.expect_comma()).is_ok();
-    let (g, g_percent) = channel(input)?;
-    if legacy {
-        input.expect_comma()?;
-    }
-    let (b, b_percent) = channel(input)?;
-    if legacy && !(r_percent == g_percent && g_percent == b_percent) {
-        return invalid(input);
-    }
-    let a = if input.is_exhausted() {
-        1.0
-    } else {
-        if legacy {
-            input.expect_comma()?;
-        } else {
-            input.expect_delim('/')?;
-        }
-        alpha_value(input)?
-    };
-    input.expect_exhausted()?;
-    Ok(Color::rgba(to_u8(r), to_u8(g), to_u8(b), alpha(a)))
-}
-
 /// Writes a number as Chrome does (`String::Number`, like C's `%g`): six
 /// significant digits, without trailing zeros, in exponent form below
 /// 1e-4 and from 1e6.
@@ -1237,27 +1199,32 @@ fn trim_fraction(number: &str) -> &str {
     }
 }
 
+/// Writes the shortest decimal alpha that round-trips back to the same 8-bit
+/// byte (CSS Color 4 § 15, "Serializing alpha values").
+pub(crate) fn write_alpha(dest: &mut String, alpha: u8) {
+    for places in 0..3 {
+        let scale = 10f64.powi(places);
+        let rounded = (f64::from(alpha) / 255.0 * scale).round() / scale;
+        if clamp_round::<u8>(rounded * 255.0) == alpha {
+            write_number(dest, rounded);
+            return;
+        }
+    }
+    write_number(dest, (f64::from(alpha) / 255.0 * 1000.0).round() / 1000.0);
+}
+
 /// `rgb(r, g, b)`, or `rgba(r, g, b, a)` if not opaque (css-color 4,
 /// "serializing sRGB values").
 pub(crate) fn write_rgba(dest: &mut String, color: Color) {
     use std::fmt::Write;
 
     let Color { r, g, b, a } = color;
-    if a == 255 {
+    if a == u8::MAX {
         write!(dest, "rgb({r}, {g}, {b})").unwrap();
         return;
     }
     write!(dest, "rgba({r}, {g}, {b}, ").unwrap();
-    // The fewest decimals, two or three, that give back the same 8-bit
-    // alpha.
-    let a = f64::from(a) / 255.0;
-    let two = (a * 100.0).round() / 100.0;
-    let alpha = if alpha(f32_from_f64(two)) == color.a {
-        two
-    } else {
-        (a * 1000.0).round() / 1000.0
-    };
-    write_number(dest, alpha);
+    write_alpha(dest, a);
     dest.push(')');
 }
 
@@ -1308,6 +1275,9 @@ mod tests {
         };
         match parse(css, parse_color)?.compute(&cx) {
             StyleColor::Rgba(color) => Some(color),
+            StyleColor::Extended(ext) => {
+                Some(ext.resolve_srgb(&computed_style::ComputedColor::BLACK))
+            }
             StyleColor::CurrentColor => unreachable!("not a <color>"),
         }
     }
@@ -1433,6 +1403,7 @@ mod tests {
             Some(Color::rgba(0, 0, 255, 128))
         );
         assert_eq!(color("rgb(300, -5, 0)"), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(color("hsl(0, 0%, 0%)"), Some(Color::rgb(0, 0, 0)));
         for css in [
             "#ff",
             "#12345",
@@ -1441,7 +1412,7 @@ mod tests {
             "rgb(1, 2)",
             "rgb(1 2 3, 4)",
             "currentcolor",
-            "hsl(0, 0%, 0%)",
+            "hsl(0, 0, 0)",
         ] {
             assert_eq!(color(css), None, "{css}");
         }

@@ -409,13 +409,12 @@ pub fn cascade_highlight(
     let own = HighlightStyle::of(&cascaded);
     let declared = |id: LonghandId| winner(id).is_some();
     let color_winner = winner(LonghandId::Color);
-    let color = match color_winner {
-        None | Some(HighlightWinner::InheritOrUnset) => inherited.color,
-        Some(HighlightWinner::CurrentColor) => StyleColor::CurrentColor,
-        Some(HighlightWinner::Declared) => own.color,
-    };
     let mut highlight = inherited;
-    highlight.color = color;
+    match color_winner {
+        None | Some(HighlightWinner::InheritOrUnset) => {}
+        Some(HighlightWinner::CurrentColor) => highlight.color = StyleColor::CurrentColor,
+        Some(HighlightWinner::Declared) => highlight.color = own.color,
+    }
     highlight.author_colors |= color_winner.is_some() || declared(LonghandId::BackgroundColor);
     if declared(LonghandId::BackgroundColor) {
         highlight.background_color = own.background_color;
@@ -2823,8 +2822,12 @@ mod tests {
             ".a { width: 50px; padding: 8px; border: 1px solid red; flex-grow: 2; transform: rotate(1deg); }",
         );
         let b_box = [block_of(&r_box, 1, false)];
-        let p_red = parent_with(|s| s.color = gfx::Color::rgb(255, 0, 0));
-        let p_blue = parent_with(|s| s.color = gfx::Color::rgb(0, 0, 255));
+        let p_red = parent_with(|s| {
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(255, 0, 0))
+        });
+        let p_blue = parent_with(|s| {
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(0, 0, 255))
+        });
 
         let s1 = run(&mut cache, &b_box, &p_red, test_position());
         assert_eq!((cache.hits, cache.partial_hits), (0, 0));
@@ -2876,19 +2879,19 @@ mod tests {
         let b_em = [block_of(&r_em, 1, false)];
         let p16_a = parent_with(|s| {
             s.font_mut().size = 16.0;
-            s.color = gfx::Color::rgb(1, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(1, 0, 0));
         });
         let p16_b = parent_with(|s| {
             s.font_mut().size = 16.0;
-            s.color = gfx::Color::rgb(2, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(2, 0, 0));
         });
         let p20_a = parent_with(|s| {
             s.font_mut().size = 20.0;
-            s.color = gfx::Color::rgb(3, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(3, 0, 0));
         });
         let p16_c = parent_with(|s| {
             s.font_mut().size = 16.0;
-            s.color = gfx::Color::rgb(4, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(4, 0, 0));
         });
         let se1 = run(&mut cache, &b_em, &p16_a, test_position());
         let before = cache.partial_hits;
@@ -2989,15 +2992,15 @@ mod tests {
         let b_nvar = [block_of(&r_nvar, 1, false)];
         let p_w10_a = parent_with(|s| {
             s.variables.set("--w".into(), Some("10px".into()));
-            s.color = gfx::Color::rgb(10, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(10, 0, 0));
         });
         let p_w10_b = parent_with(|s| {
             s.variables.set("--w".into(), Some("10px".into()));
-            s.color = gfx::Color::rgb(20, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(20, 0, 0));
         });
         let p_w20 = parent_with(|s| {
             s.variables.set("--w".into(), Some("20px".into()));
-            s.color = gfx::Color::rgb(30, 0, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(30, 0, 0));
         });
         let snv1 = run(&mut cache, &b_nvar, &p_w10_a, test_position());
         let before = cache.partial_hits;
@@ -3020,7 +3023,7 @@ mod tests {
             ..test_position()
         };
         let p_out_indent = parent_with(|s| {
-            s.color = gfx::Color::rgb(0, 128, 0);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(0, 128, 0));
             s.rare_inherited_mut().text_indent = LengthPercentage::Px(15.0);
         });
         let p_inside = parent_with(|s| {
@@ -3056,7 +3059,7 @@ mod tests {
             ..test_position()
         };
         let p_lh = parent_with(|s| {
-            s.color = gfx::Color::rgb(5, 5, 5);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(5, 5, 5));
             s.line_height = computed_style::LineHeight::Px(30.0);
         });
         let _sml1 = run(&mut cache, &b_auto, &p_red, menu_pos);
@@ -3093,7 +3096,7 @@ mod tests {
         let p_px = parent_with(|s| s.variables.set("--s".into(), Some("10px".into())));
         let p_vw2 = parent_with(|s| {
             s.variables.set("--s".into(), Some("6vw".into()));
-            s.color = gfx::Color::rgb(7, 7, 7);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(7, 7, 7));
         });
         let siv1 = run(&mut cache, &b_ivw, &p_vw, test_position());
         assert!(siv1.has_viewport_units);
@@ -3149,7 +3152,7 @@ mod tests {
         }
         let parent_with_color = |r, g, b| {
             let mut s = ComputedStyle::initial();
-            s.color = gfx::Color::rgb(r, g, b);
+            s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(r, g, b));
             Arc::new(s)
         };
 
@@ -3344,11 +3347,11 @@ mod tests {
         let env = test_env();
         let pos = test_position();
         let mut p_red = ComputedStyle::initial();
-        p_red.color = gfx::Color::rgb(200, 0, 0);
+        p_red.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(200, 0, 0));
         let p_red = Arc::new(p_red);
 
         let mut p_blue = ComputedStyle::initial();
-        p_blue.color = gfx::Color::rgb(0, 0, 200);
+        p_blue.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(0, 0, 200));
         let p_blue = Arc::new(p_blue);
 
         let r_margin = parse_rule("div { width: 40px; margin-top: 12px }");
@@ -3515,7 +3518,7 @@ mod tests {
         let pos = test_position();
         let p_a = Arc::new(ComputedStyle::initial());
         let mut p_b = ComputedStyle::initial();
-        p_b.color = gfx::Color::rgb(10, 20, 30);
+        p_b.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(10, 20, 30));
         let p_b = Arc::new(p_b);
 
         let rules: Vec<Arc<StyleRule>> = (0..20)
@@ -3670,7 +3673,7 @@ mod tests {
         };
 
         let mut parent = ComputedStyle::initial();
-        parent.color = gfx::Color::rgb(1, 2, 3);
+        parent.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(1, 2, 3));
         parent.font_mut().size = 16.0;
 
         // 1. `revert` in Author (normal, !important) and Animation skips presentational hints
@@ -4014,7 +4017,7 @@ mod tests {
         }
         let mut parent = ComputedStyle::initial();
         parent.font_mut().size = 16.0;
-        parent.color = gfx::Color::rgb(7, 8, 9);
+        parent.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(7, 8, 9));
         parent
             .variables
             .set(Arc::from("--inherited"), Some(Arc::from("from-parent")));
@@ -4213,10 +4216,10 @@ mod tests {
         let diff_tree = [rule_block(&r1, 1, 1, 0), rule_block(&r2, 0, 1, 1)];
 
         let mut p_a = ComputedStyle::initial();
-        p_a.color = gfx::Color::rgb(11, 22, 33);
+        p_a.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(11, 22, 33));
         let p_a = Arc::new(p_a);
         let mut p_b = ComputedStyle::initial();
-        p_b.color = gfx::Color::rgb(44, 55, 66);
+        p_b.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(44, 55, 66));
         let p_b = Arc::new(p_b);
 
         let env = test_env();

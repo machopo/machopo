@@ -19,16 +19,21 @@ use crate::values::{
 
 /// `fill` or `stroke` as written: `none`, a color, or a `url()` and
 /// what to paint if it isn't to a paint server.
+///
+/// The uncommon fallback case is boxed so `SpecifiedPaint` stays 16 bytes
+/// alongside 16-byte [`SpecifiedColor`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecifiedPaint {
     None,
     Color(SpecifiedColor),
-    Url(CssUrlData, SpecifiedFallback),
+    UrlOnly(CssUrlData),
+    UrlWithFallback(Box<(CssUrlData, SpecifiedFallback)>),
 }
+
+const _: () = assert!(std::mem::size_of::<SpecifiedPaint>() <= 16);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecifiedFallback {
-    Absent,
     None,
     Color(SpecifiedColor),
 }
@@ -44,14 +49,19 @@ impl SpecifiedPaint {
         let Ok(url) = input.try_parse(parse_url) else {
             return Ok(Self::Color(parse_style_color(input)?));
         };
-        let fallback = if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-            SpecifiedFallback::None
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+            Ok(Self::UrlWithFallback(Box::new((
+                url,
+                SpecifiedFallback::None,
+            ))))
         } else if let Ok(color) = input.try_parse(parse_style_color) {
-            SpecifiedFallback::Color(color)
+            Ok(Self::UrlWithFallback(Box::new((
+                url,
+                SpecifiedFallback::Color(color),
+            ))))
         } else {
-            SpecifiedFallback::Absent
-        };
-        Ok(Self::Url(url, fallback))
+            Ok(Self::UrlOnly(url))
+        }
     }
 
     /// A URL is what it resolved to, as a background image's is; a fragment
@@ -61,14 +71,14 @@ impl SpecifiedPaint {
         match self {
             Self::None => SvgPaint::None,
             Self::Color(color) => SvgPaint::Color(color.compute(cx)),
-            Self::Url(url, fallback) => {
-                let url = url.computed();
+            Self::UrlOnly(url) => SvgPaint::Url(url.computed(), SvgPaintFallback::Absent),
+            Self::UrlWithFallback(pair) => {
+                let (url, fallback) = &**pair;
                 let fallback = match fallback {
-                    SpecifiedFallback::Absent => SvgPaintFallback::Absent,
                     SpecifiedFallback::None => SvgPaintFallback::None,
                     SpecifiedFallback::Color(color) => SvgPaintFallback::Color(color.compute(cx)),
                 };
-                SvgPaint::Url(url, fallback)
+                SvgPaint::Url(url.computed(), fallback)
             }
         }
     }
@@ -77,10 +87,11 @@ impl SpecifiedPaint {
         match self {
             Self::None => dest.push_str("none"),
             Self::Color(color) => color.to_css(dest),
-            Self::Url(url, fallback) => {
+            Self::UrlOnly(url) => url_to_css(url.specified(), dest),
+            Self::UrlWithFallback(pair) => {
+                let (url, fallback) = &**pair;
                 url_to_css(url.specified(), dest);
                 match fallback {
-                    SpecifiedFallback::Absent => {}
                     SpecifiedFallback::None => dest.push_str(" none"),
                     SpecifiedFallback::Color(color) => {
                         dest.push(' ');
@@ -88,6 +99,32 @@ impl SpecifiedPaint {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn url(&self) -> Option<&CssUrlData> {
+        match self {
+            Self::UrlOnly(url) => Some(url),
+            Self::UrlWithFallback(pair) => Some(&pair.0),
+            Self::None | Self::Color(_) => None,
+        }
+    }
+
+    pub(crate) fn url_mut(&mut self) -> Option<&mut CssUrlData> {
+        match self {
+            Self::UrlOnly(url) => Some(url),
+            Self::UrlWithFallback(pair) => Some(&mut pair.0),
+            Self::None | Self::Color(_) => None,
+        }
+    }
+
+    pub(crate) fn as_written(&self) -> Self {
+        match self {
+            Self::UrlOnly(url) => Self::UrlOnly(url.as_written()),
+            Self::UrlWithFallback(pair) => {
+                Self::UrlWithFallback(Box::new((pair.0.as_written(), pair.1.clone())))
+            }
+            other => other.clone(),
         }
     }
 }

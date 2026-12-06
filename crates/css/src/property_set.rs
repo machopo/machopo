@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(size_of::<crate::values::Length>(), 16);
         assert_eq!(size_of::<crate::values::LengthPercentage>(), 16);
         assert_eq!(size_of::<crate::css_url_data::CssUrlData>(), 8);
-        assert!(size_of::<crate::values::SpecifiedColor>() <= 8);
+        assert!(size_of::<crate::values::SpecifiedColor>() <= 16);
         assert!(size_of::<crate::svg::SpecifiedPaint>() <= 16);
         assert!(size_of::<Shorthand>() <= 2);
         assert!(size_of::<Value>() <= 24, "Value={}", size_of::<Value>());

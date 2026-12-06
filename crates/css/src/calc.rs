@@ -377,6 +377,13 @@ impl Calc {
         evaluate(&self.node, cx)
     }
 
+    /// Whether evaluating this math function requires element context
+    /// (font-relative or viewport lengths). Percentages in color channels are
+    /// resolved against fixed channel scales and do not need an element.
+    pub(crate) fn needs_element_units(&self) -> bool {
+        needs_element(&self.node, false)
+    }
+
     /// As CSSOM writes it (css-values-4, "serialize a math function"): a
     /// function at the top as itself. (Chrome 152 writes an `atan2()` there
     /// in a `calc()`; machopo keeps none: an angle is worked out as parsed.)
@@ -1382,6 +1389,20 @@ pub(crate) fn parse_percentage<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i
         ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&NO_ELEMENT).percent)),
         _ => Err(input.new_custom_error(())),
     }
+}
+
+/// A math function inside a CSS Color 4 channel: keeps element-dependent
+/// expressions (such as `sign(1em - 10px)`) and uncensored `±infinity`/`NaN`
+/// so the caller can serialize and compute them per CSS Color 4.
+pub(crate) fn parse_color_calc<'i>(
+    input: &mut Parser<'i, '_>,
+    allowed: &[Kind],
+) -> ParseResult<'i, Calc> {
+    let name = input.expect_function()?.clone();
+    if !is_math_function(&name) {
+        return Err(input.new_custom_error(()));
+    }
+    Calc::parse_function(&name, input, allowed, false)
 }
 
 #[cfg(test)]

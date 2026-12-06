@@ -228,7 +228,7 @@ pub(crate) fn filter_to_css(functions: &[SpecifiedFilter], dest: &mut String) {
 pub(crate) fn computed_filter_to_css(
     functions: &[FilterFunction],
     dest: &mut String,
-    color: &dyn Fn(computed_style::StyleColor, &mut String),
+    color: &dyn Fn(&computed_style::StyleColor, &mut String),
 ) {
     if functions.is_empty() {
         dest.push_str("none");
@@ -238,22 +238,22 @@ pub(crate) fn computed_filter_to_css(
         if i > 0 {
             dest.push(' ');
         }
-        let (name, value) = match *function {
+        let (name, value) = match function {
             FilterFunction::Blur(px) => {
                 dest.push_str("blur(");
-                write_number(dest, px.into());
+                write_number(dest, (*px).into());
                 dest.push_str("px)");
                 continue;
             }
             FilterFunction::HueRotate(degrees) => {
                 dest.push_str("hue-rotate(");
-                write_number(dest, degrees.into());
+                write_number(dest, (*degrees).into());
                 dest.push_str("deg)");
                 continue;
             }
             FilterFunction::DropShadow(shadow) => {
                 dest.push_str("drop-shadow(");
-                color(shadow.color, dest);
+                color(&shadow.color, dest);
                 for length in [shadow.x, shadow.y, shadow.blur] {
                     dest.push(' ');
                     write_number(dest, length.into());
@@ -272,7 +272,7 @@ pub(crate) fn computed_filter_to_css(
         };
         dest.push_str(name);
         dest.push('(');
-        write_number(dest, value.into());
+        write_number(dest, (*value).into());
         dest.push(')');
     }
 }

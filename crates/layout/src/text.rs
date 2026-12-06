@@ -4858,7 +4858,7 @@ mod tests {
             ("strikethrough_size", |r| r.strikethrough_size += 1.0),
             ("style", |r| {
                 r.style = Arc::new(ComputedStyle {
-                    color: gfx::Color::rgb(1, 2, 3),
+                    color: computed_style::ComputedColor::Rgba(gfx::Color::rgb(1, 2, 3)),
                     ..ComputedStyle::default()
                 });
             }),

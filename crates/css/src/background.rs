@@ -18,7 +18,7 @@ use cssparser::{Parser, Token, match_ignore_ascii_case};
 use crate::css_url_data::CssUrlData;
 use crate::values::{
     ComputeContext, Length, LengthPercentage, ParseResult, SpecifiedColor, parse_style_color,
-    write_number, write_rgba,
+    write_number,
 };
 
 fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
@@ -780,9 +780,11 @@ fn parse_color_stop_list<'i>(
         let second = first
             .as_ref()
             .and_then(|_| input.try_parse(|i| LengthPercentage::parse(i, true)).ok());
-        items.push(SpecifiedGradientItem::Stop(color, first));
         if let Some(second) = second {
+            items.push(SpecifiedGradientItem::Stop(color.clone(), first));
             items.push(SpecifiedGradientItem::Stop(color, Some(second)));
+        } else {
+            items.push(SpecifiedGradientItem::Stop(color, first));
         }
         if input.is_exhausted() {
             break;
@@ -861,15 +863,15 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
         dest.push_str(&prelude.join(" "));
         dest.push_str(", ");
     }
-    list_to_css(&gradient.items, dest, |item, dest| match *item {
+    list_to_css(&gradient.items, dest, |item, dest| match item {
         GradientItem::Stop(color, position) => {
-            write_rgba(dest, style.resolve(color));
-            if let Some(position) = position {
+            crate::color::write_css_color(dest, &style.resolve_css(color));
+            if let Some(position) = *position {
                 dest.push(' ');
                 length_percentage_to_css(position, dest);
             }
         }
-        GradientItem::Hint(position) => length_percentage_to_css(position, dest),
+        GradientItem::Hint(position) => length_percentage_to_css(*position, dest),
     });
     dest.push(')');
 }

@@ -7,12 +7,11 @@
 //! The values that depend on the box (`width`'s used size, say) are the
 //! caller's: this takes only the style, and writes the computed value.
 
-use base::numerics::clamp_round;
 use computed_style::{
-    ComputedStyle, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone, Overflow,
-    Size, StyleColor, SvgPaint, SvgPaintFallback, TransformOperation,
+    ComputedColor, ComputedStyle, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone,
+    Overflow, Size, StyleColor, SvgPaint, SvgPaintFallback, TransformOperation,
 };
-use gfx::{Color, SizeF};
+use gfx::SizeF;
 
 use crate::animation::{
     animation_name_to_css, easing_to_css, fill_mode_name, iteration_count_to_css, play_state_name,
@@ -206,7 +205,7 @@ pub fn shorthand_from_style(style: &ComputedStyle, property: &str) -> Option<Str
         });
     }
     if rare.text_decoration_color != StyleColor::CurrentColor {
-        part(&|dest| style_color_to_css(style, rare.text_decoration_color, dest));
+        part(&|dest| style_color_to_css(style, &rare.text_decoration_color, dest));
     }
     if parts.is_empty() {
         parts.push("none".to_owned());
@@ -320,45 +319,34 @@ pub(crate) fn px_to_css(px: f32, dest: &mut String) {
     dest.push_str("px");
 }
 
-/// A resolved color: `rgb(r, g, b)`, or `rgba(r, g, b, a)` when it isn't
-/// opaque (Blink's `CSSColor::SerializeAsCSSComponentValue`).
-fn color_to_css(color: Color, dest: &mut String) {
-    let (r, g, b) = (color.r, color.g, color.b);
-    if color.a == u8::MAX {
-        dest.push_str(&format!("rgb({r}, {g}, {b})"));
-        return;
+/// A resolved `ComputedColor`: legacy sRGB uses `rgb()` / `rgba()`, while
+/// extended colors serialize per CSS Color 4 § 15 (Blink's
+/// `CSSColor::SerializeAsCSSComponentValue`).
+fn computed_color_to_css(color: &ComputedColor, dest: &mut String) {
+    match color {
+        ComputedColor::Rgba(rgba) => crate::values::write_rgba(dest, *rgba),
+        ComputedColor::Extended(ext) => crate::color::write_css_color(dest, &ext.color),
     }
-    dest.push_str(&format!("rgba({r}, {g}, {b}, "));
-    dest.push_str(&alpha_to_css(color.a));
-    dest.push(')');
 }
 
 /// The shortest alpha that comes back to the same byte (CSS Color 4's
-/// "serializing alpha values"): 128 is `0.502`, not `0.501961`.
+/// "serializing alpha values").
 pub(crate) fn alpha_to_css(alpha: u8) -> String {
-    for places in 0..3 {
-        let scale = 10f64.powi(places);
-        let rounded = (f64::from(alpha) / 255.0 * scale).round() / scale;
-        if clamp_round::<u8>(rounded * 255.0) == alpha {
-            let mut out = String::new();
-            write_number(&mut out, rounded);
-            return out;
-        }
-    }
     let mut out = String::new();
-    write_number(
-        &mut out,
-        (f64::from(alpha) / 255.0 * 1000.0).round() / 1000.0,
-    );
+    crate::values::write_alpha(&mut out, alpha);
     out
 }
 
 /// `currentcolor` resolves to the element's own `color` (Blink's
 /// `ComputedStyleUtils::CurrentColorOrValidColor`).
-fn style_color_to_css(style: &ComputedStyle, value: StyleColor, dest: &mut String) {
+fn style_color_to_css(style: &ComputedStyle, value: &StyleColor, dest: &mut String) {
     match value {
-        StyleColor::CurrentColor => color_to_css(style.color, dest),
-        StyleColor::Rgba(color) => color_to_css(color, dest),
+        StyleColor::CurrentColor => computed_color_to_css(&style.color, dest),
+        StyleColor::Rgba(color) => crate::values::write_rgba(dest, *color),
+        StyleColor::Extended(ext) => {
+            let css = ext.resolve_css(&style.color);
+            crate::color::write_css_color(dest, &css);
+        }
     }
 }
 
@@ -510,10 +498,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BorderRightStyle => dest.push_str(border_style_name(style.border.style.right)),
         BorderBottomStyle => dest.push_str(border_style_name(style.border.style.bottom)),
         BorderLeftStyle => dest.push_str(border_style_name(style.border.style.left)),
-        BorderTopColor => style_color_to_css(style, style.border.color.top, dest),
-        BorderRightColor => style_color_to_css(style, style.border.color.right, dest),
-        BorderBottomColor => style_color_to_css(style, style.border.color.bottom, dest),
-        BorderLeftColor => style_color_to_css(style, style.border.color.left, dest),
+        BorderTopColor => style_color_to_css(style, &style.border.color.top, dest),
+        BorderRightColor => style_color_to_css(style, &style.border.color.right, dest),
+        BorderBottomColor => style_color_to_css(style, &style.border.color.bottom, dest),
+        BorderLeftColor => style_color_to_css(style, &style.border.color.left, dest),
         BorderTopLeftRadius => corner_radius_to_css(style.rare.border_radius.top_left, dest),
         BorderTopRightRadius => corner_radius_to_css(style.rare.border_radius.top_right, dest),
         BorderBottomRightRadius => {
@@ -521,11 +509,11 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         }
         BorderBottomLeftRadius => corner_radius_to_css(style.rare.border_radius.bottom_left, dest),
         BoxShadow => shadows_to_css(style, &style.effects.box_shadow, true, dest),
-        OutlineColor => style_color_to_css(style, style.rare.outline_color, dest),
+        OutlineColor => style_color_to_css(style, &style.rare.outline_color, dest),
         OutlineStyle => dest.push_str(outline_style_name(style.rare.outline_style)),
         OutlineWidth => px_to_css(style.rare.outline_width, dest),
         OutlineOffset => px_to_css(style.rare.outline_offset, dest),
-        BackgroundColor => style_color_to_css(style, style.background_color, dest),
+        BackgroundColor => style_color_to_css(style, &style.background_color, dest),
         BackgroundImage => images_to_css(style, dest),
         BackgroundPositionX => {
             position_components_to_css(&style.backgrounds.background_position_x, dest)
@@ -542,7 +530,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         TextDecorationStyle => dest.push_str(crate::text_decor::text_decoration_style_name(
             style.rare.text_decoration_style,
         )),
-        TextDecorationColor => style_color_to_css(style, style.rare.text_decoration_color, dest),
+        TextDecorationColor => style_color_to_css(style, &style.rare.text_decoration_color, dest),
         TextDecorationThickness => {
             crate::text_decor::computed_thickness_to_css(style.rare.text_decoration_thickness, dest)
         }
@@ -556,7 +544,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         ),
         TextShadow => shadows_to_css(style, &style.rare_inherited.text_shadow, false, dest),
         WebkitTextFillColor => {
-            style_color_to_css(style, style.rare_inherited.text_fill_color, dest)
+            style_color_to_css(style, &style.rare_inherited.text_fill_color, dest)
         }
         Filter => {
             crate::filter::computed_filter_to_css(&style.rare.filter, dest, &|color, dest| {
@@ -641,7 +629,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             None => dest.push_str("auto"),
             Some(index) => dest.push_str(&index.to_string()),
         },
-        Color => color_to_css(style.color, dest),
+        Color => computed_color_to_css(&style.color, dest),
         FontFamily => font_family_to_css(&style.font.family, dest),
         FontSize => px_to_css(style.font.size, dest),
         FontWeight => write_number(dest, style.font.weight.into()),
@@ -730,7 +718,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         Stroke => paint_to_css(style, &style.svg.stroke, dest),
         FillOpacity => write_number(dest, style.svg.fill_opacity.into()),
         StrokeOpacity => write_number(dest, style.svg.stroke_opacity.into()),
-        StopColor => style_color_to_css(style, style.svg_non_inherited.stop_color, dest),
+        StopColor => style_color_to_css(style, &style.svg_non_inherited.stop_color, dest),
         StopOpacity => write_number(dest, style.svg_non_inherited.stop_opacity.into()),
         FillRule => dest.push_str(fill_rule_name(style.svg.fill_rule)),
         ClipRule => dest.push_str(fill_rule_name(style.svg.clip_rule)),
@@ -781,10 +769,13 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             style.rare_inherited.forced_color_adjust,
         )),
         WebkitTapHighlightColor => {
-            style_color_to_css(style, style.rare_inherited.tap_highlight_color, dest)
+            style_color_to_css(style, &style.rare_inherited.tap_highlight_color, dest)
         }
         // `auto` reads back as `currentcolor` does (Chrome).
-        CaretColor => color_to_css(style.rare_inherited.caret_color.resolve(style.color), dest),
+        CaretColor => match &style.rare_inherited.caret_color {
+            computed_style::CaretColor::Auto => computed_color_to_css(&style.color, dest),
+            computed_style::CaretColor::Color(color) => style_color_to_css(style, color, dest),
+        },
         TextSizeAdjust => match style.rare_inherited.text_size_adjust {
             computed_style::TextSizeAdjust::Auto => dest.push_str("auto"),
             computed_style::TextSizeAdjust::Percent(percent) => percent_to_css(percent, dest),
@@ -882,7 +873,7 @@ fn list_to_css<T>(list: &[T], dest: &mut String, mut item: impl FnMut(&T, &mut S
 fn paint_to_css(style: &ComputedStyle, paint: &SvgPaint, dest: &mut String) {
     match paint {
         SvgPaint::None => dest.push_str("none"),
-        SvgPaint::Color(color) => style_color_to_css(style, *color, dest),
+        SvgPaint::Color(color) => style_color_to_css(style, color, dest),
         SvgPaint::Url(url, fallback) => {
             url_to_css(url, dest);
             match fallback {
@@ -890,7 +881,7 @@ fn paint_to_css(style: &ComputedStyle, paint: &SvgPaint, dest: &mut String) {
                 SvgPaintFallback::None => dest.push_str(" none"),
                 SvgPaintFallback::Color(color) => {
                     dest.push(' ');
-                    style_color_to_css(style, *color, dest);
+                    style_color_to_css(style, color, dest);
                 }
             }
         }
@@ -914,7 +905,7 @@ fn shadows_to_css(
         if i > 0 {
             dest.push_str(", ");
         }
-        style_color_to_css(style, shadow.color, dest);
+        style_color_to_css(style, &shadow.color, dest);
         let lengths = [shadow.x, shadow.y, shadow.blur, shadow.spread];
         for length in &lengths[..if spread { 4 } else { 3 }] {
             dest.push(' ');

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use canvas::CanvasColorStop;
 use compositor_paint::{PaintFlags, PaintOp};
+use computed_style::ComputedColor;
 use dom::{
     CanvasGradient, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageData,
     ImageForCanvas, NodeRef, Path2d, names,
@@ -447,8 +448,8 @@ pub(crate) fn set_global_composite_operation<'gc>(
 
 fn style_of(state: &CanvasDrawingState, target: CanvasStyleTarget) -> CanvasStyle {
     match target {
-        CanvasStyleTarget::Fill => state.fill_style,
-        CanvasStyleTarget::Stroke => state.stroke_style,
+        CanvasStyleTarget::Fill => state.fill_style.clone(),
+        CanvasStyleTarget::Stroke => state.stroke_style.clone(),
     }
 }
 
@@ -462,7 +463,7 @@ fn style<'gc>(
     let style = with_data(cx, this, |data| style_of(data.state(), target));
     Ok(match style {
         CanvasStyle::Color(color) => {
-            CanvasStyleRet::String(DomStr::fresh(css::canvas::serialize_canvas_color(color)))
+            CanvasStyleRet::String(DomStr::fresh(css::canvas::serialize_canvas_color(&color)))
         }
         CanvasStyle::Gradient | CanvasStyle::Pattern => CanvasStyleRet::Object(
             cx.canvas_style_object(this, target)
@@ -485,7 +486,7 @@ fn parse_color<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CanvasRenderingContext2d>,
     value: &str,
-) -> Option<Color> {
+) -> Option<ComputedColor> {
     let system_colors = system_colors(cx);
     match css::canvas::parse_canvas_color(value, &system_colors)? {
         css::canvas::CanvasColor::Color(color) => Some(color),
@@ -578,7 +579,7 @@ fn flags<'gc>(
 ) -> PaintFlags {
     let style = with_data(cx, this, |data| style_of(data.state(), target));
     let (color, shader) = match style {
-        CanvasStyle::Color(color) => (color, None),
+        CanvasStyle::Color(color) => (color.to_srgb(), None),
         CanvasStyle::Gradient | CanvasStyle::Pattern => {
             let shader = match cx
                 .canvas_style_object(this, target)
@@ -665,8 +666,8 @@ pub(crate) fn shadow_color<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CanvasRenderingContext2d>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    let color = with_data(cx, this, |data| data.state().shadow_color);
-    Ok(DomStr::fresh(css::canvas::serialize_canvas_color(color)))
+    let color = with_data(cx, this, |data| data.state().shadow_color.clone());
+    Ok(DomStr::fresh(css::canvas::serialize_canvas_color(&color)))
 }
 
 /// Parsed as `fillStyle`'s colors are (`currentcolor` too); ignored
@@ -749,7 +750,7 @@ pub(crate) fn add_color_stop<'gc>(
     }
     let color = match css::canvas::parse_canvas_color(color, &system_colors(cx)) {
         Some(css::canvas::CanvasColor::Color(color)) => color,
-        Some(css::canvas::CanvasColor::CurrentColor) => Color::BLACK,
+        Some(css::canvas::CanvasColor::CurrentColor) => ComputedColor::BLACK,
         None => {
             return Err(ApiError::Dom(DomException {
                 name: ExceptionName::Syntax,

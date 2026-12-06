@@ -206,7 +206,7 @@ fn menu_list_arrow(ops: &mut Vec<PaintOp>, fragment: &BoxFragment, rect: RectF, 
     arrow.line_to(PointF::new(x + ARROW_WIDTH, top));
     ops.push(PaintOp::DrawPath {
         path: arrow,
-        flags: PaintFlags::stroke(fragment.style.color, 2.0 / scale),
+        flags: PaintFlags::stroke(fragment.style.color.to_srgb(), 2.0 / scale),
     });
 }
 

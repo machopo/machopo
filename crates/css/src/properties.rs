@@ -3248,7 +3248,13 @@ impl Declaration {
                 }
             }
             Value::Cursor(cursor) if cursor.has_unresolved_urls() => cursor.resolve_urls(base),
-            Value::Paint(SpecifiedPaint::Url(url, _)) if !url.is_local() => url.resolve(base),
+            Value::Paint(paint) => {
+                if let Some(url) = paint.url_mut()
+                    && !url.is_local()
+                {
+                    url.resolve(base);
+                }
+            }
             Value::ClipPath(crate::masking::SpecifiedClipPath::Url(url)) if !url.is_local() => {
                 url.resolve(base)
             }
@@ -3277,8 +3283,10 @@ impl Declaration {
             Value::BackgroundImages(images) => images.iter().any(unresolved_image),
             Value::BorderImageSource(image) => unresolved_image(image),
             Value::Cursor(cursor) => cursor.has_unresolved_urls(),
-            Value::Paint(SpecifiedPaint::Url(url, _))
-            | Value::ClipPath(crate::masking::SpecifiedClipPath::Url(url)) => {
+            Value::Paint(paint) => paint
+                .url()
+                .is_some_and(|url| !url.is_local() && !url.is_resolved()),
+            Value::ClipPath(crate::masking::SpecifiedClipPath::Url(url)) => {
                 !url.is_local() && !url.is_resolved()
             }
             Value::Unparsed(value) => value.url_context.is_none(),
@@ -3296,9 +3304,7 @@ impl Declaration {
                 Value::BorderImageSource(Box::new(image.as_written()))
             }
             Value::Cursor(cursor) => Value::Cursor(Box::new(cursor.as_written())),
-            Value::Paint(SpecifiedPaint::Url(url, fallback)) => {
-                Value::Paint(SpecifiedPaint::Url(url.as_written(), fallback.clone()))
-            }
+            Value::Paint(paint) => Value::Paint(paint.as_written()),
             Value::ClipPath(crate::masking::SpecifiedClipPath::Url(url)) => {
                 Value::ClipPath(crate::masking::SpecifiedClipPath::Url(url.as_written()))
             }
@@ -4668,7 +4674,7 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
     let (attachments, attachments_implicit) = list(&layers, |l| l.attachment, Attachment::Scroll);
     let (origins, origins_implicit) = list(&layers, |l| l.boxes.first().copied(), Box::PaddingBox);
     let (clips, clips_implicit) = list(&layers, |l| l.boxes.last().copied(), Box::BorderBox);
-    let color = layers.last().and_then(|layer| layer.color);
+    let color = layers.last().and_then(|layer| layer.color.clone());
     let color_implicit = color.is_none();
     Ok(vec![
         (Value::BackgroundImages(images), images_implicit),
@@ -4950,7 +4956,15 @@ pub fn apply(
             style.backgrounds_mut().background_origin = v
         }
         // `color: currentcolor` means the inherited color.
-        (Color, Value::Color(v)) => style.color = parent.resolve(v.compute(cx)),
+        (Color, Value::Color(v)) => {
+            style.color = match v.compute(cx) {
+                computed_style::StyleColor::CurrentColor => parent.color.clone(),
+                computed_style::StyleColor::Rgba(c) => computed_style::ComputedColor::Rgba(c),
+                computed_style::StyleColor::Extended(ext) => {
+                    computed_style::ComputedColor::from_css(ext.resolve_css(&parent.color))
+                }
+            };
+        }
         (TextDecorationLine, Value::TextDecorationLine(v)) => style.text_decoration_line = v,
         (TextDecorationStyle, Value::TextDecorationStyle(v)) => {
             style.rare_mut().text_decoration_style = v
@@ -5378,7 +5392,7 @@ pub fn finish(style: &mut ComputedStyle, parent: &ComputedStyle) {
     if computed_style::BorderData::is_cascade_start(&style.border)
         || (style.border.style == computed_style::Sides::all(computed_style::BorderStyle::None)
             && style.border.color
-                == computed_style::Sides::all(computed_style::StyleColor::CurrentColor))
+                == computed_style::Sides::all_cloned(computed_style::StyleColor::CurrentColor))
     {
         style.border = computed_style::BorderData::initial_arc();
     } else if (0..4)
@@ -5494,9 +5508,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         BoxShadow => set_effects!(to, box_shadow, from.effects.box_shadow.clone()),
         OutlineWidth => set_rare!(to, outline_width, from.rare.outline_width),
         OutlineStyle => set_rare!(to, outline_style, from.rare.outline_style),
-        OutlineColor => set_rare!(to, outline_color, from.rare.outline_color),
+        OutlineColor => set_rare!(to, outline_color, from.rare.outline_color.clone()),
         OutlineOffset => set_rare!(to, outline_offset, from.rare.outline_offset),
-        BackgroundColor => to.background_color = from.background_color,
+        BackgroundColor => to.background_color = from.background_color.clone(),
         BackgroundImage => {
             to.backgrounds_mut().background_image = from.backgrounds.background_image.clone()
         }
@@ -5529,7 +5543,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_mut().text_decoration_style = from.rare.text_decoration_style
         }
         TextDecorationColor => {
-            to.rare_mut().text_decoration_color = from.rare.text_decoration_color
+            to.rare_mut().text_decoration_color = from.rare.text_decoration_color.clone()
         }
         TextDecorationThickness => {
             to.rare_mut().text_decoration_thickness = from.rare.text_decoration_thickness
@@ -5544,7 +5558,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         TextShadow => to.rare_inherited_mut().text_shadow = from.rare_inherited.text_shadow.clone(),
         WebkitTextFillColor => {
-            to.rare_inherited_mut().text_fill_color = from.rare_inherited.text_fill_color
+            to.rare_inherited_mut().text_fill_color = from.rare_inherited.text_fill_color.clone()
         }
         Filter => to.rare_mut().filter = from.rare.filter.clone(),
         Isolation => to.rare_mut().isolation = from.rare.isolation,
@@ -5595,7 +5609,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         GridColumnEnd => to.rare_mut().grid_column_end = from.rare.grid_column_end.clone(),
         JustifyItems => set_flex!(to, justify_items, from.flex.justify_items),
         JustifySelf => set_flex!(to, justify_self, from.flex.justify_self),
-        Color => to.color = from.color,
+        Color => to.color = from.color.clone(),
         FontFamily => set_font!(to, family, from.font.family.clone()),
         FontSize => set_font!(to, size, from.font.size),
         FontWeight => set_font!(to, weight, from.font.weight),
@@ -5652,7 +5666,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextAnchor => to.svg_mut().text_anchor = from.svg.text_anchor,
         Stroke => to.svg_mut().stroke = from.svg.stroke.clone(),
         StrokeOpacity => to.svg_mut().stroke_opacity = from.svg.stroke_opacity,
-        StopColor => to.svg_non_inherited_mut().stop_color = from.svg_non_inherited.stop_color,
+        StopColor => {
+            to.svg_non_inherited_mut().stop_color = from.svg_non_inherited.stop_color.clone()
+        }
         StopOpacity => {
             to.svg_non_inherited_mut().stop_opacity = from.svg_non_inherited.stop_opacity
         }
@@ -5696,9 +5712,10 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_inherited_mut().forced_color_adjust = from.rare_inherited.forced_color_adjust
         }
         WebkitTapHighlightColor => {
-            to.rare_inherited_mut().tap_highlight_color = from.rare_inherited.tap_highlight_color
+            to.rare_inherited_mut().tap_highlight_color =
+                from.rare_inherited.tap_highlight_color.clone()
         }
-        CaretColor => to.rare_inherited_mut().caret_color = from.rare_inherited.caret_color,
+        CaretColor => to.rare_inherited_mut().caret_color = from.rare_inherited.caret_color.clone(),
         TextSizeAdjust => {
             to.rare_inherited_mut().text_size_adjust = from.rare_inherited.text_size_adjust
         }
@@ -5790,9 +5807,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
                     *side_mut(&mut to.border_mut().style, i) = value;
                 }
             } else if let Some(i) = side_of(BORDER_COLOR) {
-                let value = *side(&from.border.color, i);
-                if *side(&to.border.color, i) != value {
-                    *side_mut(&mut to.border_mut().color, i) = value;
+                let value = side(&from.border.color, i);
+                if side(&to.border.color, i) != value {
+                    *side_mut(&mut to.border_mut().color, i) = value.clone();
                 }
             } else if BORDER_RADIUS.contains(&id) {
                 let i = corner(id);

@@ -42,6 +42,7 @@ pub mod background;
 pub mod border_image;
 pub mod calc;
 pub mod canvas;
+pub mod color;
 pub mod computed;
 pub mod css_namespace;
 pub mod css_url_data;

@@ -82,7 +82,7 @@ fn the_uas_and_the_authors_rules() {
         let root = cx.shadow_root(host).unwrap();
         let inner = crate::by_id(cx, root, "inner").unwrap();
         let holder = cx.placeholder_element(inner).unwrap();
-        cx.computed_style(holder, token).unwrap().color
+        cx.computed_style(holder, token).unwrap().color.clone()
     });
     assert_eq!(color, Color::rgb(4, 5, 6));
 }

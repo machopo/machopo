@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use base::numerics::{clamp_floor, clamp_round, f32_from_f64};
 use computed_style::{
-    BackgroundSize, BoxShadow, ComputedStyle, CornerRadius, FlexBasis, LengthPercentage,
-    LengthPercentageOrAuto, LengthPercentageOrNone, LineHeight, PositionComponent, Size,
-    StyleColor, SvgPaint, TransformOperation, VerticalAlign, Visibility,
+    BackgroundSize, BoxShadow, ColorSpace, ComputedColor, ComputedStyle, CornerRadius, FlexBasis,
+    HueInterpolationMethod, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone,
+    LineHeight, PositionComponent, Size, StyleColor, SvgPaint, TransformOperation, VerticalAlign,
+    Visibility,
 };
 use gfx::Color;
 
@@ -507,22 +508,22 @@ pub fn interpolate(
 
 /// The colors `currentcolor` stands for in each style.
 #[derive(Clone, Copy)]
-struct Context {
-    from: Color,
-    to: Color,
+struct Context<'a> {
+    from: &'a ComputedColor,
+    to: &'a ComputedColor,
 }
 
 /// A computed value that interpolates with another: `None` if the pair
 /// can't (it then steps).
 trait Animate: Sized {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self>;
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self>;
 }
 
 /// A value that is only ever a discrete step.
 trait Discrete {}
 
 impl<T: Discrete> Animate for T {
-    fn animate(&self, _: &Self, _: f64, _: Context) -> Option<Self> {
+    fn animate(&self, _: &Self, _: f64, _: Context<'_>) -> Option<Self> {
         None
     }
 }
@@ -633,7 +634,7 @@ fn lerp(a: f64, b: f64, progress: f64) -> f64 {
 }
 
 impl Animate for f32 {
-    fn animate(&self, other: &Self, progress: f64, _: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, _: Context<'_>) -> Option<Self> {
         Some(f32_from_f64(lerp(
             (*self).into(),
             (*other).into(),
@@ -645,7 +646,7 @@ impl Animate for f32 {
 /// css-values 4: integers interpolate as numbers, rounded to the nearest
 /// (halves toward positive infinity).
 impl Animate for i32 {
-    fn animate(&self, other: &Self, progress: f64, _: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, _: Context<'_>) -> Option<Self> {
         Some(clamp_floor(
             lerp((*self).into(), (*other).into(), progress) + 0.5,
         ))
@@ -654,7 +655,7 @@ impl Animate for i32 {
 
 /// `z-index`: `auto` doesn't interpolate.
 impl Animate for Option<i32> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Some(a), Some(b)) => Some(a.animate(b, progress, cx)),
             _ => None,
@@ -665,7 +666,7 @@ impl Animate for Option<i32> {
 /// `letter-spacing`: `normal` is 0 (css-text 3), but an end stays as
 /// it is (Chrome's: `normal` at 0).
 impl Animate for Option<f32> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         if self.is_none() && other.is_none() {
             return Some(None);
         }
@@ -686,7 +687,7 @@ impl Animate for Option<f32> {
 /// values (filter-effects 1, "Interpolation of Filters"); each amount at
 /// least 0, at most 1 where it stops there.
 impl Animate for Arc<[computed_style::FilterFunction]> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::FilterFunction as F;
         fn initial(function: &F) -> F {
             match function {
@@ -697,8 +698,9 @@ impl Animate for Arc<[computed_style::FilterFunction]> {
                     x: 0.0,
                     y: 0.0,
                     blur: 0.0,
+                    spread: shadow.spread,
                     color: StyleColor::Rgba(Color::TRANSPARENT),
-                    ..*shadow
+                    inset: shadow.inset,
                 }),
                 F::Grayscale(_) => F::Grayscale(0.0),
                 F::HueRotate(_) => F::HueRotate(0.0),
@@ -712,9 +714,9 @@ impl Animate for Arc<[computed_style::FilterFunction]> {
         (0..n)
             .map(|i| {
                 let (a, b) = match (self.get(i), other.get(i)) {
-                    (Some(a), Some(b)) => (*a, *b),
-                    (Some(a), None) => (*a, initial(a)),
-                    (None, Some(b)) => (initial(b), *b),
+                    (Some(a), Some(b)) => (a.clone(), b.clone()),
+                    (Some(a), None) => (a.clone(), initial(a)),
+                    (None, Some(b)) => (initial(b), b.clone()),
                     (None, None) => unreachable!("within the longer list"),
                 };
                 let amount =
@@ -737,7 +739,7 @@ impl Animate for Arc<[computed_style::FilterFunction]> {
                         let (a, b): (Arc<[computed_style::BoxShadow]>, Arc<[_]>) =
                             (Arc::from([a]), Arc::from([b]));
                         let shadows = a.animate(&b, progress, cx)?;
-                        F::DropShadow(shadows[0])
+                        F::DropShadow(shadows[0].clone())
                     }
                     _ => return None,
                 })
@@ -748,7 +750,7 @@ impl Animate for Arc<[computed_style::FilterFunction]> {
 
 /// `text-underline-offset`: `auto` doesn't interpolate.
 impl Animate for Option<LengthPercentage> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Some(a), Some(b)) => Some(Some(a.animate(b, progress, cx)?)),
             (None, None) => Some(None),
@@ -761,7 +763,7 @@ impl Animate for Option<LengthPercentage> {
 /// `CSSTextDecorationThicknessInterpolationType` takes `auto` and
 /// `from-font` as steps).
 impl Animate for computed_style::TextDecorationThickness {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::TextDecorationThickness::Length;
         match (self, other) {
             (Length(a), Length(b)) => Some(Length(a.animate(b, progress, cx)?)),
@@ -773,7 +775,7 @@ impl Animate for computed_style::TextDecorationThickness {
 /// px plus a percentage: the mix of a length and a percentage is a
 /// `calc()` of both (`0%` and `20px` make `calc(0% + 20px)`).
 impl Animate for LengthPercentage {
-    fn animate(&self, other: &Self, progress: f64, _: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, _: Context<'_>) -> Option<Self> {
         Some(animate_length_percentage(self, other, progress, false))
     }
 }
@@ -815,7 +817,7 @@ fn animate_length_percentage(
 }
 
 impl Animate for LengthPercentageOrAuto {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
                 Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
@@ -826,7 +828,7 @@ impl Animate for LengthPercentageOrAuto {
 }
 
 impl Animate for LengthPercentageOrNone {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
                 Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
@@ -837,7 +839,7 @@ impl Animate for LengthPercentageOrNone {
 }
 
 impl Animate for Size {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
                 Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
@@ -848,7 +850,7 @@ impl Animate for Size {
 }
 
 impl Animate for FlexBasis {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::Size(a), Self::Size(b)) => Some(Self::Size(a.animate(b, progress, cx)?)),
             _ => None,
@@ -857,7 +859,7 @@ impl Animate for FlexBasis {
 }
 
 impl Animate for CornerRadius {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         Some(Self {
             x: self.x.animate(&other.x, progress, cx)?,
             y: self.y.animate(&other.y, progress, cx)?,
@@ -883,7 +885,7 @@ fn animate_sides<T: Copy>(
 /// percentages, side by side, the same `fill` (Blink's
 /// `CSSBorderImageLengthBoxInterpolationType` and its kin).
 impl Animate for computed_style::BorderImageSlice {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::NumberOrPercentage::*;
         if self.fill != other.fill {
             return None;
@@ -902,7 +904,7 @@ impl Animate for computed_style::BorderImageSlice {
 /// `border-image-width`: numbers with numbers, lengths and percentages
 /// with lengths and percentages, side by side; `auto` only with `auto`.
 impl Animate for computed_style::Sides<computed_style::BorderImageWidth> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::BorderImageWidth::*;
         animate_sides(self, other, |a, b| match (a, b) {
             (Number(a), Number(b)) => Some(Number(a.animate(b, progress, cx)?)),
@@ -917,7 +919,7 @@ impl Animate for computed_style::Sides<computed_style::BorderImageWidth> {
 
 /// `border-image-outset`: numbers with numbers, lengths with lengths.
 impl Animate for computed_style::Sides<computed_style::BorderImageOutset> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::BorderImageOutset::*;
         animate_sides(self, other, |a, b| match (a, b) {
             (Number(a), Number(b)) => Some(Number(a.animate(b, progress, cx)?)),
@@ -930,7 +932,7 @@ impl Animate for computed_style::Sides<computed_style::BorderImageOutset> {
 /// `font-variation-settings`: the same axes, in the same order (Chrome's),
 /// each value interpolated; `normal` only steps.
 impl Animate for Arc<[computed_style::FontVariationSetting]> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         if self.len() != other.len()
             || self.is_empty()
             || self.iter().zip(other.iter()).any(|(a, b)| a.tag != b.tag)
@@ -952,7 +954,7 @@ impl Animate for Arc<[computed_style::FontVariationSetting]> {
 /// `font-size-adjust`: numbers for the same metric; `none` and
 /// `from-font` only step.
 impl Animate for computed_style::FontSizeAdjust {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::FontSizeAdjust::Adjust;
         match (self, other) {
             (Adjust(a_metric, Some(a)), Adjust(b_metric, Some(b))) if a_metric == b_metric => {
@@ -965,7 +967,7 @@ impl Animate for computed_style::FontSizeAdjust {
 
 /// `text-size-adjust`: percentages with percentages; `auto` only steps.
 impl Animate for computed_style::TextSizeAdjust {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::TextSizeAdjust::Percent;
         match (self, other) {
             (Percent(a), Percent(b)) => Some(Percent(a.animate(b, progress, cx)?)),
@@ -976,7 +978,7 @@ impl Animate for computed_style::TextSizeAdjust {
 
 /// `line-height`: numbers with numbers, lengths with lengths.
 impl Animate for LineHeight {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => Some(Self::Number(a.animate(b, progress, cx)?)),
             (Self::Px(a), Self::Px(b)) => Some(Self::Px(a.animate(b, progress, cx)?)),
@@ -988,7 +990,7 @@ impl Animate for LineHeight {
 /// `vertical-align`: lengths and percentages, `baseline` among them as
 /// `0px` (Blink's `CSSLengthInterpolationType` for it).
 impl Animate for VerticalAlign {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         let length = |v: &Self| match v {
             Self::Length(length) => Some(*length),
             Self::Baseline => Some(LengthPercentage::ZERO),
@@ -1025,34 +1027,48 @@ fn mix(a: Color, b: Color, progress: f64) -> Color {
     }
 }
 
-impl Animate for Color {
-    fn animate(&self, other: &Self, progress: f64, _: Context) -> Option<Self> {
-        Some(mix(*self, *other, progress))
+impl Animate for ComputedColor {
+    fn animate(&self, other: &Self, progress: f64, _: Context<'_>) -> Option<Self> {
+        match (self, other) {
+            (Self::Rgba(a), Self::Rgba(b)) => Some(Self::Rgba(mix(*a, *b, progress))),
+            _ => {
+                // CSS Color 4 § 12: when either endpoint is non-legacy (or carries
+                // `none`), default color interpolation happens in premultiplied
+                // `oklab` — even at progress 0 or 1.
+                let mixed = self.to_css_color().interpolate(
+                    &other.to_css_color(),
+                    progress,
+                    ColorSpace::Oklab,
+                    HueInterpolationMethod::Shorter,
+                );
+                Some(Self::from_css(mixed))
+            }
+        }
     }
 }
 
 /// `currentcolor` is its style's `color`; two of it stay the keyword
 /// (and so follow `color` as it animates).
 impl Animate for StyleColor {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
-        let resolve = |c: &Self, current: Color| match c {
-            Self::CurrentColor => current,
-            Self::Rgba(color) => *color,
-        };
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         if *self == Self::CurrentColor && *other == Self::CurrentColor {
             return Some(Self::CurrentColor);
         }
-        Some(Self::Rgba(mix(
-            resolve(self, cx.from),
-            resolve(other, cx.to),
-            progress,
-        )))
+        let resolve = |c: &Self, current: &ComputedColor| match c {
+            Self::CurrentColor => current.clone(),
+            Self::Rgba(color) => ComputedColor::Rgba(*color),
+            Self::Extended(ext) => ComputedColor::from_css(ext.resolve_css(current)),
+        };
+        let a = resolve(self, cx.from);
+        let b = resolve(other, cx.to);
+        let mixed = a.animate(&b, progress, cx)?;
+        Some(StyleColor::from_computed(&mixed))
     }
 }
 
 /// `caret-color`: colors interpolate as colors; `auto` steps (css-ui 4).
 impl Animate for computed_style::CaretColor {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::Color(a), Self::Color(b)) => Some(Self::Color(a.animate(b, progress, cx)?)),
             _ => None,
@@ -1062,7 +1078,7 @@ impl Animate for computed_style::CaretColor {
 
 /// `fill`, `stroke`: colors interpolate, the other paints step.
 impl Animate for SvgPaint {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::Color(a), Self::Color(b)) => Some(Self::Color(a.animate(b, progress, cx)?)),
             _ => None,
@@ -1073,7 +1089,7 @@ impl Animate for SvgPaint {
 /// `visibility`: `visible` all the way between 0 and 1 if either end is
 /// (web-animations 1), else a step.
 impl Animate for Visibility {
-    fn animate(&self, other: &Self, progress: f64, _: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, _: Context<'_>) -> Option<Self> {
         if *self != Self::Visible && *other != Self::Visible {
             return None;
         }
@@ -1090,7 +1106,7 @@ impl Animate for Visibility {
 /// `box-shadow`: shadow by shadow, the shorter list padded with
 /// transparent zero shadows; one `inset` against one not steps.
 impl Animate for Arc<[BoxShadow]> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         let n = self.len().max(other.len());
         let none = |like: &BoxShadow| BoxShadow {
             x: 0.0,
@@ -1103,9 +1119,9 @@ impl Animate for Arc<[BoxShadow]> {
         (0..n)
             .map(|i| {
                 let (a, b) = match (self.get(i), other.get(i)) {
-                    (Some(a), Some(b)) => (*a, *b),
-                    (Some(a), None) => (*a, none(a)),
-                    (None, Some(b)) => (none(b), *b),
+                    (Some(a), Some(b)) => (a.clone(), b.clone()),
+                    (Some(a), None) => (a.clone(), none(a)),
+                    (None, Some(b)) => (none(b), b.clone()),
                     (None, None) => unreachable!("within the longer list"),
                 };
                 if a.inset != b.inset {
@@ -1133,7 +1149,12 @@ impl Animate for Arc<[BoxShadow]> {
               common multiple is at most the product of two lengths of lists in memory, \
               which a 64-bit usize holds"
 )]
-fn repeatable_list<T: Animate>(a: &[T], b: &[T], progress: f64, cx: Context) -> Option<Arc<[T]>> {
+fn repeatable_list<T: Animate>(
+    a: &[T],
+    b: &[T],
+    progress: f64,
+    cx: Context<'_>,
+) -> Option<Arc<[T]>> {
     if a.is_empty() || b.is_empty() {
         return (a.is_empty() && b.is_empty()).then(|| Arc::new([]) as Arc<[T]>);
     }
@@ -1152,7 +1173,7 @@ fn repeatable_list<T: Animate>(a: &[T], b: &[T], progress: f64, cx: Context) -> 
 /// A `background-position` component, from the end or not: as an
 /// offset from the start (`right 10px` is `calc(100% - 10px)`).
 impl Animate for PositionComponent {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         let from_start = |c: &Self| {
             if !c.from_end {
                 return c.offset;
@@ -1179,7 +1200,7 @@ impl Animate for PositionComponent {
 }
 
 impl Animate for BackgroundSize {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::Explicit(aw, ah), Self::Explicit(bw, bh)) => {
                 let axis = |a: &LengthPercentageOrAuto, b: &LengthPercentageOrAuto| match (a, b) {
@@ -1201,7 +1222,7 @@ impl Animate for BackgroundSize {
 macro_rules! repeatable {
     ($($ty:ty),*) => {$(
         impl Animate for Arc<[$ty]> {
-            fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+            fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
                 repeatable_list(self, other, progress, cx)
             }
         }
@@ -1218,7 +1239,7 @@ repeatable!(PositionComponent, BackgroundSize, LengthPercentage);
 /// needs the box for its matrix (a percentage) is kept as
 /// `Interpolated`, resolved when the box is known.
 impl Animate for Arc<[TransformOperation]> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         if self.is_empty() && other.is_empty() {
             return Some(self.clone());
         }
@@ -1323,7 +1344,7 @@ fn depends_on_box(op: &TransformOperation) -> bool {
 }
 
 impl Animate for TransformOperation {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         Some(match (self, other) {
             (Self::Translate(ax, ay), Self::Translate(bx, by)) => Self::Translate(
                 animate_length_percentage(ax, bx, progress, true),
@@ -1349,7 +1370,7 @@ impl Animate for TransformOperation {
 
 /// `tab-size`: numbers with numbers, lengths with lengths.
 impl Animate for computed_style::TabSize {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::TabSize::{Px, Spaces};
         match (self, other) {
             (Spaces(a), Spaces(b)) => Some(Spaces(a.animate(b, progress, cx)?.max(0.0))),
@@ -1361,7 +1382,7 @@ impl Animate for computed_style::TabSize {
 
 /// `object-position`: each axis.
 impl Animate for computed_style::Position2D {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         Some(Self {
             x: self.x.animate(&other.x, progress, cx)?,
             y: self.y.animate(&other.y, progress, cx)?,
@@ -1372,7 +1393,7 @@ impl Animate for computed_style::Position2D {
 /// `clip`: each edge, where both are lengths or both `auto` (Blink's
 /// `CSSClipInterpolationType`).
 impl Animate for Option<computed_style::ClipRect> {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         let (Some(a), Some(b)) = (self, other) else {
             return (self.is_none() && other.is_none()).then_some(None);
         };
@@ -1391,7 +1412,7 @@ impl Animate for Option<computed_style::ClipRect> {
 /// `clip-path`: a shape with one of its kind on the same box (Blink's
 /// `BasicShapeInterpolationFunctions`); anything else steps.
 impl Animate for computed_style::ClipPath {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::ClipPath::*;
         match (self, other) {
             (None, None) => Some(None),
@@ -1404,7 +1425,7 @@ impl Animate for computed_style::ClipPath {
 }
 
 impl Animate for computed_style::BasicShape {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         use computed_style::BasicShape::*;
         let lp = |a: &LengthPercentage, b: &LengthPercentage| {
             animate_length_percentage(a, b, progress, false)
@@ -1707,7 +1728,7 @@ fn non_negative(v: LengthPercentage) -> LengthPercentage {
 
 /// `transform-origin`: each length.
 impl Animate for computed_style::TransformOrigin {
-    fn animate(&self, other: &Self, progress: f64, cx: Context) -> Option<Self> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         Some(Self {
             x: animate_length_percentage(&self.x, &other.x, progress, true),
             y: animate_length_percentage(&self.y, &other.y, progress, true),
@@ -1884,8 +1905,8 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
 fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -> bool {
     use LonghandId::*;
     let cx = Context {
-        from: from.color,
-        to: to.color,
+        from: &from.color,
+        to: &to.color,
     };
     let physical = id.physical();
     // A field in one of the style's shared groups is written through its
@@ -2185,7 +2206,7 @@ discrete!(
 /// The `transition-*` and `animation-*` times and counts are never
 /// animated.
 impl Animate for Arc<[f32]> {
-    fn animate(&self, _: &Self, _: f64, _: Context) -> Option<Self> {
+    fn animate(&self, _: &Self, _: f64, _: Context<'_>) -> Option<Self> {
         None
     }
 }

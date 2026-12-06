@@ -398,6 +398,44 @@ fn colors() {
     );
     assert_at("fill", "red", "blue", &[(0.5, "rgb(128, 0, 128)")]);
     assert!(!interpolates("fill", "none", "blue"));
+
+    // CSS Color 4: when either endpoint is non-legacy, default interpolation
+    // uses premultiplied `oklab` even at progress 0 and 1, clamping `L` to [0, 1].
+    assert_at(
+        "color",
+        "rgb(0 0 0)",
+        "color(srgb 1 1 1)",
+        &[
+            (-0.3, "oklab(0 0 0)"),
+            (0.0, "oklab(0 0 0)"),
+            (0.3, "oklab(0.3 0 0)"),
+            (1.0, "oklab(1 0 0)"),
+            (1.5, "oklab(1 0 0)"),
+        ],
+    );
+    assert_at(
+        "background-color",
+        "color(srgb 0 0 0)",
+        "white",
+        &[(0.0, "oklab(0 0 0)"), (0.5, "oklab(0.5 0 0)")],
+    );
+    assert_at(
+        "caret-color",
+        "oklab(0.2 0 0)",
+        "oklab(0.8 0 0)",
+        &[(0.5, "oklab(0.5 0 0)")],
+    );
+    // `currentcolor` resolving to an extended `color` also triggers `oklab`.
+    let (a, b) = (
+        style("color: oklch(0 0 0); border-top-color: currentcolor"),
+        style("color: white; border-top-color: white"),
+    );
+    let mut out = a.clone();
+    interpolate(id("border-top-color"), &a, &b, 0.5, &mut out);
+    assert_eq!(
+        computed_value(&out, "border-top-color").as_deref(),
+        Some("oklab(0.5 0 0)")
+    );
 }
 
 /// `visible` all the way between 0 and 1 when either end is.

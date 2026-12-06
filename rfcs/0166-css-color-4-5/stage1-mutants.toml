@@ -1,0 +1,358 @@
+# Stage 1 mutation test for CSS Color 4 core, parser, serialization, canvas, and oklab interpolation:
+# python3 scripts/test.py mutate --keep-going rfcs/0166-css-color-4-5/stage1-mutants.toml
+test = ["cargo", "test", "-p", "computed_style", "--lib", "color_space", "--", "--quiet"]
+timeout = 180
+
+# --- computed_style::color_space ---
+
+[[mutant]]
+name = "skip -0.0 canonicalization in CssColor::new"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            } else if *c == 0.0 {
+                // Canonicalize -0.0 to +0.0 for deterministic Eq/Hash/serialization.
+                *c = 0.0;
+            }'''
+to = '''            } else if false && *c == 0.0 {
+                *c = 0.0;
+            }'''
+
+[[mutant]]
+name = "skip D50 to D65 Bradford chromatic adaptation"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            (from, to) if is_d50_space(from) => {
+                let d65 = mul_mat(&D50_TO_D65, to_xyz_d50(from, c));
+                from_xyz_d65(d65, to)
+            }'''
+to = '''            (from, to) if is_d50_space(from) => {
+                from_xyz_d65(to_xyz_d50(from, c), to)
+            }'''
+
+[[mutant]]
+name = "skip D65 to D50 Bradford chromatic adaptation"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            (from, to) if is_d50_space(to) => {
+                let d50 = mul_mat(&D65_TO_D50, to_xyz_d65(from, c));
+                from_xyz_d50(d50, to)
+            }'''
+to = '''            (from, to) if is_d50_space(to) => {
+                from_xyz_d50(to_xyz_d65(from, c), to)
+            }'''
+
+[[mutant]]
+name = "drop analogous missing component carry-forward"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                    if self.is_missing(src) && self.space.analogous(src) == Some(cat) {
+                        out_missing |= missing_bit(dst);
+                        *slot = 0.0;
+                    }'''
+to = '''                    if false && self.is_missing(src) && self.space.analogous(src) == Some(cat) {
+                        out_missing |= missing_bit(dst);
+                        *slot = 0.0;
+                    }'''
+
+[[mutant]]
+name = "drop clamping in to_srgb_u8"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                clamp_round(f64::from(v.clamp(0.0, 1.0)) * 255.0)'''
+to = '''                clamp_round(f64::from(v.min(0.5)) * 255.0)'''
+
+[[mutant]]
+name = "drop srgb_to_lin linear ramp branch"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if abs <= 0.04045 {
+        v / 12.92
+    } else {'''
+to = '''    if false && abs <= 0.04045 {
+        v / 12.92
+    } else {'''
+
+[[mutant]]
+name = "drop prophoto_to_lin linear ramp branch"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if abs <= 16.0 / 512.0 {
+        v / 16.0
+    } else {'''
+to = '''    if false && abs <= 16.0 / 512.0 {
+        v / 16.0
+    } else {'''
+
+[[mutant]]
+name = "drop rec2020_to_lin linear ramp branch"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if abs < REC2020_BETA * 4.5 {
+        v / 4.5
+    } else {'''
+to = '''    if false && abs < REC2020_BETA * 4.5 {
+        v / 4.5
+    } else {'''
+
+[[mutant]]
+name = "revert hwb_to_srgb to 0..1 subtraction with 1-ULP rounding bug"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    let scale = 100.0 - sum;
+    [
+        (rgb[0] * scale + w) / 100.0,
+        (rgb[1] * scale + w) / 100.0,
+        (rgb[2] * scale + w) / 100.0,
+    ]'''
+to = '''    let (wf, bf) = (w / 100.0, b / 100.0);
+    let scale = 1.0 - wf - bf;
+    [
+        rgb[0] * scale + wf,
+        rgb[1] * scale + wf,
+        rgb[2] * scale + wf,
+    ]'''
+
+[[mutant]]
+name = "drop hwb_to_srgb achromatic gray branch when w + b >= 100"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if sum >= 100.0 {
+        let gray = w / sum;
+        return [gray, gray, gray];
+    }'''
+to = '''    if sum > 200.0 {
+        let gray = w / sum;
+        return [gray, gray, gray];
+    }'''
+
+[[mutant]]
+name = "skip powerless hue detection in rect_to_polar"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if chroma <= eps {
+        ([c[0], chroma, 0.0], MISSING_C2)
+    } else {'''
+to = '''    if chroma < 0.0 {
+        ([c[0], chroma, 0.0], MISSING_C2)
+    } else {'''
+
+[[mutant]]
+name = "skip missing component substitution from other endpoint in interpolate"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                (true, false) => {
+                    let v = f64::from(b.components[i]);
+                    ca[i] = v;
+                    cb[i] = v;
+                }'''
+to = '''                (true, false) => {
+                    ca[i] = 0.0;
+                    cb[i] = f64::from(b.components[i]);
+                }'''
+
+[[mutant]]
+name = "use unpremultiplied interpolation instead of premultiplied"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                let premul = w1 * (ca[i] * ca[3]) + w2 * (cb[i] * cb[3]);
+                out[i] = premul / alpha_unclamped;'''
+to = '''                out[i] = w1 * ca[i] + w2 * cb[i];'''
+
+[[mutant]]
+name = "skip zero-alpha unpremultiplied fallback in interpolate"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            } else if out_missing & MISSING_ALPHA != 0 || alpha_unclamped == 0.0 {
+                out[i] = w1 * ca[i] + w2 * cb[i];'''
+to = '''            } else if out_missing & MISSING_ALPHA != 0 || alpha_unclamped == 0.0 {
+                out[i] = 0.0;'''
+
+[[mutant]]
+name = "drop oklab L overshoot clamp"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            ColorSpace::Oklab | ColorSpace::Oklch => {
+                if out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 1.0);
+                }'''
+to = '''            ColorSpace::Oklab | ColorSpace::Oklch => {
+                if false && out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 1.0);
+                }'''
+
+[[mutant]]
+name = "drop lab/lch L overshoot clamp"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            ColorSpace::Lab | ColorSpace::Lch => {
+                if out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 100.0);
+                }'''
+to = '''            ColorSpace::Lab | ColorSpace::Lch => {
+                if false && out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 100.0);
+                }'''
+
+[[mutant]]
+name = "drop lch chroma non-negative clamp on overshoot"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                if space == ColorSpace::Lch && out_missing & MISSING_C1 == 0 {
+                    out[1] = out[1].max(0.0);
+                }'''
+to = '''                if false && space == ColorSpace::Lch && out_missing & MISSING_C1 == 0 {
+                    out[1] = out[1].max(0.0);
+                }'''
+
+[[mutant]]
+name = "break shorter hue wrap-around"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            if diff > 180.0 {
+                a += 360.0;
+            } else if diff < -180.0 {'''
+to = '''            if diff > 360.0 {
+                a += 360.0;
+            } else if diff < -180.0 {'''
+
+[[mutant]]
+name = "break longer hue adjustment"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            if diff > 0.0 && diff < 180.0 {
+                a += 360.0;
+            } else if diff > -180.0 && diff <= 0.0 {'''
+to = '''            if diff > 0.0 && diff < 360.0 {
+                a += 360.0;
+            } else if diff > -180.0 && diff <= 0.0 {'''
+
+[[mutant]]
+name = "equate Extended ComputedColor with legacy gfx::Color"
+file = "crates/computed_style/src/color_space.rs"
+from = '''impl PartialEq<Color> for ComputedColor {
+    fn eq(&self, other: &Color) -> bool {
+        matches!(self, Self::Rgba(c) if c == other)
+    }
+}'''
+to = '''impl PartialEq<Color> for ComputedColor {
+    fn eq(&self, other: &Color) -> bool {
+        self.to_srgb() == *other
+    }
+}'''
+
+[[mutant]]
+name = "perturb LMS_TO_OKLAB white row sum"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    [1.9779985324311684, -2.42859224204858, 0.4505937096174115],'''
+to = '''    [1.9779985324311684, -2.42859224204858, 0.4505937096174110],'''
+test = ["cargo", "test", "-p", "style", "--test", "it", "interpolation::colors", "--", "--quiet"]
+
+# --- css::color ---
+
+[[mutant]]
+name = "allow mixed number and percent in legacy comma rgb()"
+file = "crates/css/src/color.rs"
+from = '''    if legacy && !(r_pct == g_pct && g_pct == b_pct) {
+        return invalid(input);
+    }'''
+to = '''    if false && legacy && !(r_pct == g_pct && g_pct == b_pct) {
+        return invalid(input);
+    }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "allow none in first channel of legacy comma rgb()"
+file = "crates/css/src/color.rs"
+from = '''    if legacy && r.is_none() {
+        return invalid(input);
+    }'''
+to = '''    if false && legacy && r.is_none() {
+        return invalid(input);
+    }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "allow unitless saturation in legacy comma hsl()"
+file = "crates/css/src/color.rs"
+from = '''    let mut s = if legacy {
+        parse_pct_only(input, 100.0)?
+    } else {
+        parse_num_or_pct(input, 100.0, true)?.0
+    };'''
+to = '''    let mut s = parse_num_or_pct(input, 100.0, !legacy)?.0;'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "allow none in first channel of legacy comma hsl()"
+file = "crates/css/src/color.rs"
+from = '''    if legacy && h.is_none() {
+        return invalid(input);
+    }'''
+to = '''    if false && legacy && h.is_none() {
+        return invalid(input);
+    }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "omit percent sign when serializing hsl/hwb with none"
+file = "crates/css/src/color.rs"
+from = '''    let append_percent = matches!(space, ColorSpace::Hsl | ColorSpace::Hwb);'''
+to = '''    let append_percent = false;'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "serialize rgb with none as rgb() instead of color(srgb ...)"
+file = "crates/css/src/color.rs"
+from = '''                    StyleColor::from_css(CssColor::new(
+                        ColorSpace::Srgb,
+                        [
+                            f32_from_f64(r / 255.0),'''
+to = '''                    StyleColor::from_css(CssColor::new(
+                        ColorSpace::SrgbLinear,
+                        [
+                            f32_from_f64(r / 255.0),'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "drop calc(infinity) serialization in write_color_number"
+file = "crates/css/src/color.rs"
+from = '''    if value == f32::INFINITY {
+        dest.push_str("calc(infinity)");'''
+to = '''    if value == f32::INFINITY {
+        dest.push('0');'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "collapse element-dependent calc() eagerly in finish_legacy"
+file = "crates/css/src/color.rs"
+from = '''    if has_elem_calc {
+        return SpecifiedColor::extended(ExtendedSpecifiedColor::Function(
+            SpecifiedColorFunction { space, channels },
+        ));
+    }'''
+to = '''    if false && has_elem_calc {
+        return SpecifiedColor::extended(ExtendedSpecifiedColor::Function(
+            SpecifiedColorFunction { space, channels },
+        ));
+    }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+# --- css::canvas, css::computed, css::interpolate ---
+
+[[mutant]]
+name = "clip extended canvas color to hex instead of CSS Color 4"
+file = "crates/css/src/canvas.rs"
+from = '''        ComputedColor::Extended(ext) => {
+            let mut out = String::new();
+            crate::color::write_css_color(&mut out, &ext.color);
+            out
+        }'''
+to = '''        ComputedColor::Extended(ext) => {
+            let Color { r, g, b, .. } = ext.srgb;
+            format!("#{r:02x}{g:02x}{b:02x}")
+        }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "clip caret-color: auto to legacy sRGB in computed serialization"
+file = "crates/css/src/computed.rs"
+from = '''        CaretColor => match &style.rare_inherited.caret_color {
+            computed_style::CaretColor::Auto => computed_color_to_css(&style.color, dest),
+            computed_style::CaretColor::Color(color) => style_color_to_css(style, color, dest),
+        },'''
+to = '''        CaretColor => crate::values::write_rgba(dest, style.color.to_srgb()),'''
+test = ["cargo", "test", "-p", "style", "--test", "it", "cascade::color4_mpc_selection_caret_and_parallel_parity", "--", "--quiet"]
+
+[[mutant]]
+name = "interpolate non-legacy ComputedColor in legacy sRGB instead of oklab"
+file = "crates/css/src/interpolate.rs"
+from = '''                let mixed = self.to_css_color().interpolate(
+                    &other.to_css_color(),
+                    progress,
+                    ColorSpace::Oklab,
+                    HueInterpolationMethod::Shorter,
+                );
+                Some(Self::from_css(mixed))'''
+to = '''                Some(Self::Rgba(mix(self.to_srgb(), other.to_srgb(), progress)))'''
+test = ["cargo", "test", "-p", "style", "--test", "it", "interpolation::colors", "--", "--quiet"]

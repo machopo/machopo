@@ -264,13 +264,14 @@ fn nesting_parallel_four_thread_parity() {
         .map(|i| {
             let id = format!("i{i}");
             (
-                serial.style(&id).color,
+                serial.style(&id).color.to_srgb(),
                 serial
                     .pseudo(&id)
                     .unwrap()
                     .get(PseudoId::Marker)
                     .unwrap()
-                    .color,
+                    .color
+                    .to_srgb(),
             )
         })
         .collect();
@@ -288,7 +289,8 @@ fn nesting_parallel_four_thread_parity() {
             .unwrap()
             .get(PseudoId::Marker)
             .unwrap()
-            .color;
+            .color
+            .clone();
         assert_eq!(p_marker, GREEN, "::marker at #{id}");
         assert_eq!(p_marker, s_marker, "::marker parity at #{id}");
     }

@@ -3436,7 +3436,7 @@ fn text_fragments_share_what_their_run_and_style_give() {
     let view = page.view();
     let colors: Vec<gfx::Color> = text_runs(&view)
         .iter()
-        .map(|run| run.style().color)
+        .map(|run| run.style().color.to_srgb())
         .collect();
     let (black, blue) = (gfx::Color::rgb(0, 0, 0), gfx::Color::rgb(0, 0, 255));
     assert_eq!(colors, [black, black, black, blue, black, black]);

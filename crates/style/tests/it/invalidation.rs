@@ -1246,13 +1246,13 @@ mod selection {
         let green = StyleColor::Rgba(Color::rgb(0, 128, 0));
         let a = highlight(&mut page, "a").expect("its own");
         assert_eq!(
-            (a.background_color, a.color),
-            (green, StyleColor::Rgba(Color::rgb(0, 0, 255)))
+            (&a.background_color, &a.color),
+            (&green, &StyleColor::Rgba(Color::rgb(0, 0, 255)))
         );
         let b = highlight(&mut page, "b").expect("its own");
         assert_eq!(
-            (b.background_color, b.color),
-            (green, StyleColor::Rgba(Color::rgb(255, 0, 0))),
+            (&b.background_color, &b.color),
+            (&green, &StyleColor::Rgba(Color::rgb(255, 0, 0))),
             "its parent's background"
         );
         let c = highlight(&mut page, "c").expect("inherited");

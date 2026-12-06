@@ -1,0 +1,1569 @@
+//! CSS Color 4 color spaces, `f64` conversion matrices, missing/powerless
+//! component handling, premultiplied interpolation, and compact 16-byte
+//! computed color types (`blink::Color` / `blink::StyleColor`).
+
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use base::numerics::{clamp_round, f32_from_f64};
+use gfx::Color;
+
+/// Bitmask of missing (`none`) components in [`CssColor`].
+pub const MISSING_C0: u8 = 1 << 0;
+pub const MISSING_C1: u8 = 1 << 1;
+pub const MISSING_C2: u8 = 1 << 2;
+pub const MISSING_ALPHA: u8 = 1 << 3;
+
+#[inline]
+pub const fn missing_bit(index: usize) -> u8 {
+    match index {
+        0 => MISSING_C0,
+        1 => MISSING_C1,
+        2 => MISSING_C2,
+        3 => MISSING_ALPHA,
+        _ => 0,
+    }
+}
+
+/// Every CSS Color 4 color space (15 distinct spaces plus legacy 8-bit sRGB).
+/// `xyz` in `color(xyz ...)` is parsed as [`Self::XyzD65`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ColorSpace {
+    SrgbLegacy,
+    Srgb,
+    SrgbLinear,
+    Hsl,
+    Hwb,
+    Lab,
+    Lch,
+    Oklab,
+    Oklch,
+    DisplayP3,
+    DisplayP3Linear,
+    A98Rgb,
+    ProphotoRgb,
+    Rec2020,
+    XyzD50,
+    XyzD65,
+}
+
+impl ColorSpace {
+    /// Whether this is one of the RGB rectangular spaces whose components are
+    /// `[r, g, b]` in `0..=1` (nominal).
+    pub const fn is_rgb(self) -> bool {
+        matches!(
+            self,
+            Self::SrgbLegacy
+                | Self::Srgb
+                | Self::SrgbLinear
+                | Self::DisplayP3
+                | Self::DisplayP3Linear
+                | Self::A98Rgb
+                | Self::ProphotoRgb
+                | Self::Rec2020
+        )
+    }
+
+    /// Index of the hue component in polar spaces (`hsl`, `hwb`, `lch`, `oklch`).
+    pub const fn hue_index(self) -> Option<usize> {
+        match self {
+            Self::Hsl | Self::Hwb => Some(0),
+            Self::Lch | Self::Oklch => Some(2),
+            _ => None,
+        }
+    }
+
+    /// The CSS keyword inside `color(<space> ...)` for predefined spaces.
+    pub const fn color_function_name(self) -> Option<&'static str> {
+        match self {
+            Self::Srgb => Some("srgb"),
+            Self::SrgbLinear => Some("srgb-linear"),
+            Self::DisplayP3 => Some("display-p3"),
+            Self::DisplayP3Linear => Some("display-p3-linear"),
+            Self::A98Rgb => Some("a98-rgb"),
+            Self::ProphotoRgb => Some("prophoto-rgb"),
+            Self::Rec2020 => Some("rec2020"),
+            Self::XyzD50 => Some("xyz-d50"),
+            Self::XyzD65 => Some("xyz-d65"),
+            _ => None,
+        }
+    }
+
+    /// Parses the CSS keyword of `color(<space> ...)`, mapping `xyz` to `XyzD65`.
+    pub fn from_color_function_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("srgb") {
+            Some(Self::Srgb)
+        } else if name.eq_ignore_ascii_case("srgb-linear") {
+            Some(Self::SrgbLinear)
+        } else if name.eq_ignore_ascii_case("display-p3") {
+            Some(Self::DisplayP3)
+        } else if name.eq_ignore_ascii_case("display-p3-linear") {
+            Some(Self::DisplayP3Linear)
+        } else if name.eq_ignore_ascii_case("a98-rgb") {
+            Some(Self::A98Rgb)
+        } else if name.eq_ignore_ascii_case("prophoto-rgb") {
+            Some(Self::ProphotoRgb)
+        } else if name.eq_ignore_ascii_case("rec2020") {
+            Some(Self::Rec2020)
+        } else if name.eq_ignore_ascii_case("xyz-d50") {
+            Some(Self::XyzD50)
+        } else if name.eq_ignore_ascii_case("xyz-d65") || name.eq_ignore_ascii_case("xyz") {
+            Some(Self::XyzD65)
+        } else {
+            None
+        }
+    }
+
+    /// Analogous component category (CSS Color 4 § 12.2) for missing-component
+    /// carry-forward across conversions.
+    const fn analogous(self, index: usize) -> Option<Analogous> {
+        match (self, index) {
+            (_, 3) => Some(Analogous::Alpha),
+            (s, 0) if s.is_rgb() => Some(Analogous::Red),
+            (s, 1) if s.is_rgb() => Some(Analogous::Green),
+            (s, 2) if s.is_rgb() => Some(Analogous::Blue),
+            (Self::Lab | Self::Lch | Self::Oklab | Self::Oklch, 0) | (Self::Hsl, 2) => {
+                Some(Analogous::Lightness)
+            }
+            (Self::Hsl | Self::Lch | Self::Oklch, 1) => Some(Analogous::Colorfulness),
+            (Self::Hsl | Self::Hwb, 0) | (Self::Lch | Self::Oklch, 2) => Some(Analogous::Hue),
+            (Self::Lab | Self::Oklab, 1) => Some(Analogous::OpponentA),
+            (Self::Lab | Self::Oklab, 2) => Some(Analogous::OpponentB),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Analogous {
+    Red,
+    Green,
+    Blue,
+    Lightness,
+    Colorfulness,
+    Hue,
+    OpponentA,
+    OpponentB,
+    Alpha,
+}
+
+/// Polar hue interpolation direction (CSS Color 4 § 12.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum HueInterpolationMethod {
+    #[default]
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+}
+
+/// High-precision computed CSS Color 4 color (20 bytes, `Copy`, `Eq`, `Hash`).
+///
+/// Missing (`none`) components always store `0.0`, `-0.0` is canonicalized to
+/// `0.0`, and `NaN` is canonicalized to `0.0` so bitwise equality and hashing
+/// are reflexive and safe for `MatchedPropertiesCache`. Unbounded channels may
+/// store `±f32::INFINITY` (serialized as `calc(infinity)` / `calc(-infinity)`).
+#[derive(Debug, Clone, Copy)]
+pub struct CssColor {
+    pub space: ColorSpace,
+    pub missing: u8,
+    pub components: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<CssColor>() == 20);
+
+impl CssColor {
+    /// Builds a normalized [`CssColor`], zeroing missing components, converting
+    /// `NaN` and `-0.0` to `0.0`, and clamping alpha to `[0.0, 1.0]`.
+    pub fn new(space: ColorSpace, mut components: [f32; 4], missing: u8) -> Self {
+        let missing = missing & 0b1111;
+        for (i, c) in components.iter_mut().enumerate() {
+            if missing & missing_bit(i) != 0 || c.is_nan() {
+                *c = 0.0;
+            } else if *c == 0.0 {
+                // Canonicalize -0.0 to +0.0 for deterministic Eq/Hash/serialization.
+                *c = 0.0;
+            }
+        }
+        if missing & MISSING_ALPHA == 0 {
+            components[3] = components[3].clamp(0.0, 1.0);
+        }
+        Self {
+            space,
+            missing,
+            components,
+        }
+    }
+
+    /// Wraps a legacy 8-bit sRGB color.
+    pub fn from_legacy_srgb(color: Color) -> Self {
+        Self {
+            space: ColorSpace::SrgbLegacy,
+            missing: 0,
+            components: [
+                f32::from(color.r) / 255.0,
+                f32::from(color.g) / 255.0,
+                f32::from(color.b) / 255.0,
+                f32::from(color.a) / 255.0,
+            ],
+        }
+    }
+
+    pub const fn is_missing(&self, index: usize) -> bool {
+        (self.missing & missing_bit(index)) != 0
+    }
+
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self.space, ColorSpace::SrgbLegacy) && self.missing == 0
+    }
+
+    /// Converts to `target` color space using `f64` math with CSS Color 4 § 4.4
+    /// powerless-component and § 12.2 analogous missing-component rules.
+    pub fn convert(&self, target: ColorSpace) -> Self {
+        if self.space == target {
+            return *self;
+        }
+        let c = [
+            if self.is_missing(0) {
+                0.0
+            } else {
+                f64::from(self.components[0])
+            },
+            if self.is_missing(1) {
+                0.0
+            } else {
+                f64::from(self.components[1])
+            },
+            if self.is_missing(2) {
+                0.0
+            } else {
+                f64::from(self.components[2])
+            },
+        ];
+        let alpha = self.components[3];
+
+        let (mut out, mut out_missing) = match (self.space, target) {
+            (ColorSpace::SrgbLegacy, ColorSpace::Srgb)
+            | (ColorSpace::Srgb, ColorSpace::SrgbLegacy) => (c, 0),
+            (ColorSpace::SrgbLegacy | ColorSpace::Srgb, ColorSpace::Hsl) => srgb_to_hsl(c),
+            (ColorSpace::Hsl, ColorSpace::SrgbLegacy | ColorSpace::Srgb) => (hsl_to_srgb(c), 0),
+            (ColorSpace::SrgbLegacy | ColorSpace::Srgb, ColorSpace::Hwb) => srgb_to_hwb(c),
+            (ColorSpace::Hwb, ColorSpace::SrgbLegacy | ColorSpace::Srgb) => (hwb_to_srgb(c), 0),
+            (ColorSpace::Hsl, ColorSpace::Hwb) => srgb_to_hwb(hsl_to_srgb(c)),
+            (ColorSpace::Hwb, ColorSpace::Hsl) => srgb_to_hsl(hwb_to_srgb(c)),
+            (ColorSpace::Lab, ColorSpace::Lch) => rect_to_polar(c, LAB_ACHROMATIC_EPS),
+            (ColorSpace::Lch, ColorSpace::Lab) => (polar_to_rect(c), 0),
+            (ColorSpace::Oklab, ColorSpace::Oklch) => rect_to_polar(c, OKLAB_ACHROMATIC_EPS),
+            (ColorSpace::Oklch, ColorSpace::Oklab) => (polar_to_rect(c), 0),
+            (ColorSpace::SrgbLegacy | ColorSpace::Srgb, ColorSpace::SrgbLinear) => {
+                ([srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2])], 0)
+            }
+            (ColorSpace::SrgbLinear, ColorSpace::SrgbLegacy | ColorSpace::Srgb) => {
+                ([lin_to_srgb(c[0]), lin_to_srgb(c[1]), lin_to_srgb(c[2])], 0)
+            }
+            (ColorSpace::DisplayP3, ColorSpace::DisplayP3Linear) => {
+                ([srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2])], 0)
+            }
+            (ColorSpace::DisplayP3Linear, ColorSpace::DisplayP3) => {
+                ([lin_to_srgb(c[0]), lin_to_srgb(c[1]), lin_to_srgb(c[2])], 0)
+            }
+            (from, to) if is_d50_space(from) && is_d50_space(to) => {
+                from_xyz_d50(to_xyz_d50(from, c), to)
+            }
+            (from, to) if is_d50_space(from) => {
+                let d65 = mul_mat(&D50_TO_D65, to_xyz_d50(from, c));
+                from_xyz_d65(d65, to)
+            }
+            (from, to) if is_d50_space(to) => {
+                let d50 = mul_mat(&D65_TO_D50, to_xyz_d65(from, c));
+                from_xyz_d50(d50, to)
+            }
+            (from, to) => from_xyz_d65(to_xyz_d65(from, c), to),
+        };
+
+        // Carry forward analogous missing components (CSS Color 4 § 12.2).
+        for (dst, slot) in out.iter_mut().enumerate() {
+            if let Some(cat) = target.analogous(dst) {
+                for src in 0..3 {
+                    if self.is_missing(src) && self.space.analogous(src) == Some(cat) {
+                        out_missing |= missing_bit(dst);
+                        *slot = 0.0;
+                    }
+                }
+            }
+        }
+        if self.is_missing(3) {
+            out_missing |= MISSING_ALPHA;
+        }
+
+        Self::new(
+            target,
+            [
+                f32_from_f64(out[0]),
+                f32_from_f64(out[1]),
+                f32_from_f64(out[2]),
+                alpha,
+            ],
+            out_missing,
+        )
+    }
+
+    /// Converts to clipped 8-bit sRGB for rasterization / canvas bitmaps.
+    /// Intermediate and computed values remain unclamped; only final sRGB output
+    /// clips channels directly to `[0.0, 1.0]` (matching Blink/Skia and Gecko).
+    pub fn to_srgb_u8(&self) -> Color {
+        let srgb = match self.space {
+            ColorSpace::SrgbLegacy | ColorSpace::Srgb => *self,
+            _ => self.convert(ColorSpace::Srgb),
+        };
+        let chan = |i: usize| -> u8 {
+            if srgb.is_missing(i) {
+                return 0;
+            }
+            let v = srgb.components[i];
+            if v.is_nan() {
+                0
+            } else {
+                clamp_round(f64::from(v.clamp(0.0, 1.0)) * 255.0)
+            }
+        };
+        Color::rgba(chan(0), chan(1), chan(2), chan(3))
+    }
+
+    /// Premultiplied CSS Color 4 § 12 interpolation between `self` and `other`
+    /// at `progress` (which may lie outside `[0, 1]` for easing overshoot).
+    pub fn interpolate(
+        &self,
+        other: &Self,
+        progress: f64,
+        space: ColorSpace,
+        hue_method: HueInterpolationMethod,
+    ) -> Self {
+        let a = self.convert(space);
+        let b = other.convert(space);
+
+        let mut out_missing = 0u8;
+        let mut ca = [0.0f64; 4];
+        let mut cb = [0.0f64; 4];
+        for i in 0..4 {
+            match (a.is_missing(i), b.is_missing(i)) {
+                (true, true) => {
+                    out_missing |= missing_bit(i);
+                }
+                (true, false) => {
+                    let v = f64::from(b.components[i]);
+                    ca[i] = v;
+                    cb[i] = v;
+                }
+                (false, true) => {
+                    let v = f64::from(a.components[i]);
+                    ca[i] = v;
+                    cb[i] = v;
+                }
+                (false, false) => {
+                    ca[i] = f64::from(a.components[i]);
+                    cb[i] = f64::from(b.components[i]);
+                }
+            }
+        }
+
+        let w1 = 1.0 - progress;
+        let w2 = progress;
+        let alpha_unclamped = if out_missing & MISSING_ALPHA != 0 {
+            1.0
+        } else {
+            w1 * ca[3] + w2 * cb[3]
+        };
+        let hue_idx = space.hue_index();
+        let mut out = [0.0f64; 4];
+
+        for i in 0..3 {
+            if out_missing & missing_bit(i) != 0 {
+                continue;
+            }
+            if hue_idx == Some(i) {
+                out[i] = interpolate_hue(ca[i], cb[i], progress, hue_method);
+            } else if out_missing & MISSING_ALPHA != 0 || alpha_unclamped == 0.0 {
+                out[i] = w1 * ca[i] + w2 * cb[i];
+            } else {
+                let premul = w1 * (ca[i] * ca[3]) + w2 * (cb[i] * cb[3]);
+                out[i] = premul / alpha_unclamped;
+            }
+        }
+
+        // Clamp bounded channels after interpolation (e.g. overshoot easing in
+        // `oklab` clamps L to `[0, 1]` and `lab` clamps L to `[0, 100]`).
+        match space {
+            ColorSpace::Lab | ColorSpace::Lch => {
+                if out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 100.0);
+                }
+                if space == ColorSpace::Lch && out_missing & MISSING_C1 == 0 {
+                    out[1] = out[1].max(0.0);
+                }
+            }
+            ColorSpace::Oklab | ColorSpace::Oklch => {
+                if out_missing & MISSING_C0 == 0 {
+                    out[0] = out[0].clamp(0.0, 1.0);
+                }
+                if space == ColorSpace::Oklch && out_missing & MISSING_C1 == 0 {
+                    out[1] = out[1].max(0.0);
+                }
+            }
+            _ => {}
+        }
+
+        out[3] = if out_missing & MISSING_ALPHA != 0 {
+            0.0
+        } else {
+            alpha_unclamped.clamp(0.0, 1.0)
+        };
+
+        Self::new(
+            space,
+            [
+                f32_from_f64(out[0]),
+                f32_from_f64(out[1]),
+                f32_from_f64(out[2]),
+                f32_from_f64(out[3]),
+            ],
+            out_missing,
+        )
+    }
+}
+
+impl PartialEq for CssColor {
+    fn eq(&self, other: &Self) -> bool {
+        self.space == other.space
+            && self.missing == other.missing
+            && self.components[0].to_bits() == other.components[0].to_bits()
+            && self.components[1].to_bits() == other.components[1].to_bits()
+            && self.components[2].to_bits() == other.components[2].to_bits()
+            && self.components[3].to_bits() == other.components[3].to_bits()
+    }
+}
+
+impl Eq for CssColor {}
+
+impl Hash for CssColor {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.space.hash(state);
+        self.missing.hash(state);
+        for c in self.components {
+            c.to_bits().hash(state);
+        }
+    }
+}
+
+/// Non-legacy or missing-component resolved color with cached clipped sRGB
+/// for O(1) reads during painting and layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtendedCssColor {
+    pub color: CssColor,
+    pub srgb: Color,
+}
+
+impl ExtendedCssColor {
+    pub fn new(color: CssColor) -> Self {
+        let srgb = color.to_srgb_u8();
+        Self { color, srgb }
+    }
+}
+
+/// The resolved computed value of the `color` property (`blink::Color`).
+///
+/// Legacy sRGB colors stay inline (zero allocation); non-legacy color spaces
+/// and colors containing `none` live behind an `Arc<ExtendedCssColor>` so
+/// `ComputedColor` is always 16 bytes.
+#[derive(Debug, Clone)]
+pub enum ComputedColor {
+    Rgba(Color),
+    Extended(Arc<ExtendedCssColor>),
+}
+
+const _: () = assert!(std::mem::size_of::<ComputedColor>() == 16);
+
+impl ComputedColor {
+    pub const BLACK: Self = Self::Rgba(Color::BLACK);
+    pub const WHITE: Self = Self::Rgba(Color::WHITE);
+    pub const TRANSPARENT: Self = Self::Rgba(Color::TRANSPARENT);
+
+    /// Wraps `color`, collapsing `SrgbLegacy` with no missing components into
+    /// the zero-allocation inline variant.
+    pub fn from_css(color: CssColor) -> Self {
+        if color.is_legacy() {
+            Self::Rgba(color.to_srgb_u8())
+        } else {
+            Self::Extended(Arc::new(ExtendedCssColor::new(color)))
+        }
+    }
+
+    /// Clipped 8-bit sRGB value for painting (O(1), never reconverts).
+    pub fn to_srgb(&self) -> Color {
+        match self {
+            Self::Rgba(c) => *c,
+            Self::Extended(ext) => ext.srgb,
+        }
+    }
+
+    pub fn to_css_color(&self) -> CssColor {
+        match self {
+            Self::Rgba(c) => CssColor::from_legacy_srgb(*c),
+            Self::Extended(ext) => ext.color,
+        }
+    }
+
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Rgba(_))
+    }
+}
+
+impl From<Color> for ComputedColor {
+    fn from(color: Color) -> Self {
+        Self::Rgba(color)
+    }
+}
+
+impl PartialEq for ComputedColor {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rgba(a), Self::Rgba(b)) => a == b,
+            (Self::Extended(a), Self::Extended(b)) => Arc::ptr_eq(a, b) || a.color == b.color,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ComputedColor {}
+
+/// Exact legacy sRGB equality: an `Extended` color never equals a legacy
+/// `gfx::Color` even if clipping maps it to the same 8-bit triple.
+impl PartialEq<Color> for ComputedColor {
+    fn eq(&self, other: &Color) -> bool {
+        matches!(self, Self::Rgba(c) if c == other)
+    }
+}
+
+impl PartialEq<ComputedColor> for Color {
+    fn eq(&self, other: &ComputedColor) -> bool {
+        other == self
+    }
+}
+
+impl Hash for ComputedColor {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Rgba(c) => [c.r, c.g, c.b, c.a].hash(state),
+            Self::Extended(ext) => ext.color.hash(state),
+        }
+    }
+}
+
+/// Heap-allocated payload for [`StyleColor::Extended`].
+/// Later stages extend this enum with unresolved `color-mix()` and relative
+/// colors that depend on `currentcolor`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ExtendedColor {
+    Css(ExtendedCssColor),
+}
+
+impl ExtendedColor {
+    pub fn resolve_srgb(&self, _current: &ComputedColor) -> Color {
+        match self {
+            Self::Css(ext) => ext.srgb,
+        }
+    }
+
+    pub fn resolve_css(&self, _current: &ComputedColor) -> CssColor {
+        match self {
+            Self::Css(ext) => ext.color,
+        }
+    }
+}
+
+/// A `<color>` property's computed value (`blink::StyleColor`), 16 bytes.
+///
+/// Legacy sRGB and `currentcolor` are inline with zero allocation.
+#[derive(Debug, Clone)]
+pub enum StyleColor {
+    CurrentColor,
+    Rgba(Color),
+    Extended(Arc<ExtendedColor>),
+}
+
+const _: () = assert!(std::mem::size_of::<StyleColor>() == 16);
+
+impl StyleColor {
+    /// Wraps `color`, collapsing `SrgbLegacy` with no missing components into
+    /// the zero-allocation inline variant.
+    pub fn from_css(color: CssColor) -> Self {
+        if color.is_legacy() {
+            Self::Rgba(color.to_srgb_u8())
+        } else {
+            Self::Extended(Arc::new(ExtendedColor::Css(ExtendedCssColor::new(color))))
+        }
+    }
+
+    pub fn from_computed(color: &ComputedColor) -> Self {
+        match color {
+            ComputedColor::Rgba(c) => Self::Rgba(*c),
+            ComputedColor::Extended(ext) => Self::Extended(Arc::new(ExtendedColor::Css(**ext))),
+        }
+    }
+
+    /// Resolves `currentcolor` against `current` and returns clipped 8-bit sRGB.
+    pub fn resolve_srgb(&self, current: &ComputedColor) -> Color {
+        match self {
+            Self::CurrentColor => current.to_srgb(),
+            Self::Rgba(c) => *c,
+            Self::Extended(ext) => ext.resolve_srgb(current),
+        }
+    }
+
+    /// Resolves `currentcolor` against `current` and returns the full
+    /// high-precision [`CssColor`].
+    pub fn resolve_css(&self, current: &ComputedColor) -> CssColor {
+        match self {
+            Self::CurrentColor => current.to_css_color(),
+            Self::Rgba(c) => CssColor::from_legacy_srgb(*c),
+            Self::Extended(ext) => ext.resolve_css(current),
+        }
+    }
+
+    /// Whether this color resolves to an opaque or transparent legacy sRGB
+    /// value without using an extended color space.
+    pub fn as_legacy_rgba(&self) -> Option<Color> {
+        match self {
+            Self::Rgba(c) => Some(*c),
+            _ => None,
+        }
+    }
+}
+
+impl PartialEq for StyleColor {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::CurrentColor, Self::CurrentColor) => true,
+            (Self::Rgba(a), Self::Rgba(b)) => a == b,
+            (Self::Extended(a), Self::Extended(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StyleColor {}
+
+impl Hash for StyleColor {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::CurrentColor => {}
+            Self::Rgba(c) => [c.r, c.g, c.b, c.a].hash(state),
+            Self::Extended(ext) => ext.hash(state),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSS Color 4 § 17 conversion matrices and math (`f64` precision)
+// ---------------------------------------------------------------------------
+
+const D50: [f64; 3] = [0.9642956764295676, 1.0, 0.8251046025104602];
+const LAB_KAPPA: f64 = 24389.0 / 27.0;
+const LAB_EPSILON: f64 = 216.0 / 24389.0;
+
+// Achromatic thresholds for marking hue powerless when converting from a
+// rectangular space to a polar space (CSS Color 4 § 4.4 / Blink `color.cc`).
+const LAB_ACHROMATIC_EPS: f64 = 1e-4;
+const OKLAB_ACHROMATIC_EPS: f64 = 1e-6;
+const HSL_ACHROMATIC_EPS: f64 = 1e-3;
+const HWB_ACHROMATIC_EPS: f64 = 1e-3;
+
+const LIN_SRGB_TO_XYZ: [[f64; 3]; 3] = [
+    [0.4123907992659595, 0.35758433938387796, 0.1804807884018343],
+    [0.21263900587151036, 0.7151686787677559, 0.07219231536073371],
+    [0.01933081871559185, 0.11919477979462599, 0.9505321522496606],
+];
+const XYZ_TO_LIN_SRGB: [[f64; 3]; 3] = [
+    [3.2409699419045213, -1.5373831775700935, -0.4986107602930033],
+    [-0.9692436362808798, 1.8759675015077206, 0.04155505740717561],
+    [
+        0.05563007969699361,
+        -0.20397695888897657,
+        1.0569715142428786,
+    ],
+];
+const LIN_P3_TO_XYZ: [[f64; 3]; 3] = [
+    [0.48657094864821626, 0.26566769316909294, 0.1982172852343625],
+    [0.22897456406974884, 0.6917385218365062, 0.079286914093745],
+    [0.0, 0.045113381858902575, 1.0439443689009757],
+];
+const XYZ_TO_LIN_P3: [[f64; 3]; 3] = [
+    [
+        2.4934969119414245,
+        -0.9313836179191236,
+        -0.40271078445071684,
+    ],
+    [-0.829488969561575, 1.7626640603183468, 0.02362468584194359],
+    [
+        0.035845830243784335,
+        -0.07617238926804171,
+        0.9568845240076873,
+    ],
+];
+const LIN_A98_TO_XYZ: [[f64; 3]; 3] = [
+    [0.5766690429101308, 0.18555823790654627, 0.18822864623499472],
+    [0.29734497525053616, 0.627363566255466, 0.07529145849399789],
+    [
+        0.027031361386412378,
+        0.07068885253582714,
+        0.9913375368376389,
+    ],
+];
+const XYZ_TO_LIN_A98: [[f64; 3]; 3] = [
+    [2.041587903810746, -0.5650069742788596, -0.3447313507783295],
+    [-0.9692436362808798, 1.8759675015077206, 0.04155505740717561],
+    [
+        0.013444280632031024,
+        -0.11836239223101824,
+        1.0151749943912054,
+    ],
+];
+const LIN_PROPHOTO_TO_XYZ: [[f64; 3]; 3] = [
+    [
+        0.7977604896723025,
+        0.13518583717574034,
+        0.031349349581524806,
+    ],
+    [
+        0.28807112822929337,
+        0.7118432178101014,
+        8.565396060525903e-5,
+    ],
+    [0.0, 0.0, 0.8251046025104602],
+];
+const XYZ_TO_LIN_PROPHOTO: [[f64; 3]; 3] = [
+    [
+        1.3457989731028284,
+        -0.2555801000799755,
+        -0.05110628506753402,
+    ],
+    [
+        -0.5446224939028348,
+        1.5082327413132783,
+        0.020536032391479733,
+    ],
+    [0.0, 0.0, 1.2119675456389452],
+];
+const LIN_REC2020_TO_XYZ: [[f64; 3]; 3] = [
+    [0.6369580483012913, 0.14461690358620838, 0.16888097516417205],
+    [0.26270021201126703, 0.677998071518871, 0.059301716469861945],
+    [0.0, 0.028072693049087508, 1.0609850577107909],
+];
+const XYZ_TO_LIN_REC2020: [[f64; 3]; 3] = [
+    [1.7166511879712676, -0.3556707837763924, -0.2533662813736598],
+    [-0.666684351832489, 1.616481236634939, 0.01576854581391113],
+    [
+        0.017639857445310915,
+        -0.042770613257808655,
+        0.942103121235474,
+    ],
+];
+const D50_TO_D65: [[f64; 3]; 3] = [
+    [
+        0.9554734214880752,
+        -0.023098454948764523,
+        0.06325924320057066,
+    ],
+    [
+        -0.028369709333863583,
+        1.0099953980813041,
+        0.021041441191917306,
+    ],
+    [
+        0.012314014864481996,
+        -0.02050764929889898,
+        1.330365926242124,
+    ],
+];
+const D65_TO_D50: [[f64; 3]; 3] = [
+    [
+        1.0479297925449966,
+        0.022946870601609527,
+        -0.050192266289205194,
+    ],
+    [0.029627808770055674, 0.99043442675388, -0.01707379906341879],
+    [
+        -0.009243040646204521,
+        0.015055191490298164,
+        0.751874281428137,
+    ],
+];
+
+// CSS Color 4 § 9.2 / § 17 updated exact D65 <-> Oklab matrices.
+const XYZ_D65_TO_LMS: [[f64; 3]; 3] = [
+    [0.819022437996703, 0.3619062600528904, -0.1288737815209879],
+    [0.0329836539323885, 0.9292868615863434, 0.0361446663506424],
+    [0.0481771893596242, 0.2642395317527308, 0.6335478284694309],
+];
+const LMS_TO_XYZ_D65: [[f64; 3]; 3] = [
+    [1.2268798758459243, -0.5578149944602172, 0.2813910456659647],
+    [
+        -0.04057574521480089,
+        1.1122868032803173,
+        -0.07171105806551643,
+    ],
+    [
+        -0.07637293667466004,
+        -0.42149333240224324,
+        1.5869240198367818,
+    ],
+];
+// Exact f64 row sums (`1.0`, `0.0`, `0.0`) keep D65 white (`lms = [1, 1, 1]`)
+// at exact `oklab(1 0 0)` without `1e-16` rounding dust on achromatic axes.
+const LMS_TO_OKLAB: [[f64; 3]; 3] = [
+    [0.210454268309314, 0.7936177747023054, -0.0040720430116194],
+    [1.9779985324311684, -2.42859224204858, 0.4505937096174115],
+    [0.0259040424655478, 0.7827717124575296, -0.8086757549230774],
+];
+const OKLAB_TO_LMS: [[f64; 3]; 3] = [
+    [1.0, 0.396337777376175, 0.2158037573099136],
+    [1.0, -0.10556134581565856, -0.06385417282581334],
+    [1.0, -0.08948417752981182, -1.2914855480194094],
+];
+
+const REC2020_ALPHA: f64 = 1.09929682680944;
+const REC2020_BETA: f64 = 0.018053968510807;
+
+#[inline]
+fn mul_mat(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+const fn is_d50_space(space: ColorSpace) -> bool {
+    matches!(
+        space,
+        ColorSpace::XyzD50 | ColorSpace::Lab | ColorSpace::Lch | ColorSpace::ProphotoRgb
+    )
+}
+
+fn srgb_to_lin(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs <= 0.04045 {
+        v / 12.92
+    } else {
+        v.signum() * ((abs + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn lin_to_srgb(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs > 0.0031308 {
+        v.signum() * (1.055 * abs.powf(1.0 / 2.4) - 0.055)
+    } else {
+        12.92 * v
+    }
+}
+
+fn a98_to_lin(v: f64) -> f64 {
+    v.signum() * v.abs().powf(563.0 / 256.0)
+}
+
+fn lin_to_a98(v: f64) -> f64 {
+    v.signum() * v.abs().powf(256.0 / 563.0)
+}
+
+fn prophoto_to_lin(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs <= 16.0 / 512.0 {
+        v / 16.0
+    } else {
+        v.signum() * abs.powf(1.8)
+    }
+}
+
+fn lin_to_prophoto(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs >= 1.0 / 512.0 {
+        v.signum() * abs.powf(1.0 / 1.8)
+    } else {
+        16.0 * v
+    }
+}
+
+fn rec2020_to_lin(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs < REC2020_BETA * 4.5 {
+        v / 4.5
+    } else {
+        v.signum() * ((abs + REC2020_ALPHA - 1.0) / REC2020_ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+fn lin_to_rec2020(v: f64) -> f64 {
+    let abs = v.abs();
+    if abs > REC2020_BETA {
+        v.signum() * (REC2020_ALPHA * abs.powf(0.45) - (REC2020_ALPHA - 1.0))
+    } else {
+        4.5 * v
+    }
+}
+
+/// Normalizes a hue angle in degrees to `[0.0, 360.0)`, mapping non-finite
+/// values (`NaN`, `±inf`) to `0.0`.
+pub fn normalize_hue(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let r = deg.rem_euclid(360.0);
+    if r == 360.0 || r == 0.0 { 0.0 } else { r }
+}
+
+/// Converts HSL (`h` in degrees, `s` and `l` in `0..=100` nominal) to sRGB
+/// (`0..=1` nominal). Handles out-of-gamut `s` and `l` without clamping.
+pub fn hsl_to_srgb(c: [f64; 3]) -> [f64; 3] {
+    let h = normalize_hue(c[0]);
+    let s = c[1] / 100.0;
+    let l = c[2] / 100.0;
+    let f = |n: f64| {
+        let k = (n + h / 30.0) % 12.0;
+        let a = s * l.min(1.0 - l);
+        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    };
+    [f(0.0), f(8.0), f(4.0)]
+}
+
+fn srgb_hue(r: f64, g: f64, b: f64, max: f64, d: f64) -> f64 {
+    if d == 0.0 {
+        return 0.0;
+    }
+    let raw = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    normalize_hue(raw * 60.0)
+}
+
+fn srgb_to_hsl(c: [f64; 3]) -> ([f64; 3], u8) {
+    let [r, g, b] = c;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (min + max) * 0.5;
+    let mut h = srgb_hue(r, g, b, max, d);
+    let mut s = if d == 0.0 || l == 0.0 || l == 1.0 {
+        0.0
+    } else {
+        (max - l) / l.min(1.0 - l)
+    };
+    if s < 0.0 {
+        h = normalize_hue(h + 180.0);
+        s = -s;
+    }
+    let s_pct = s * 100.0;
+    let l_pct = l * 100.0;
+    let missing = if d == 0.0 || s_pct <= HSL_ACHROMATIC_EPS {
+        h = 0.0;
+        MISSING_C0
+    } else {
+        0
+    };
+    ([h, s_pct, l_pct], missing)
+}
+
+/// Converts HWB (`h` in degrees, `w` and `b` in `0..=100` nominal) to sRGB
+/// (`0..=1` nominal).
+pub fn hwb_to_srgb(c: [f64; 3]) -> [f64; 3] {
+    let w = c[1];
+    let b = c[2];
+    let sum = w + b;
+    if sum >= 100.0 {
+        let gray = w / sum;
+        return [gray, gray, gray];
+    }
+    let rgb = hsl_to_srgb([c[0], 100.0, 50.0]);
+    if w == 0.0 && b == 0.0 {
+        return rgb;
+    }
+    // Keep arithmetic on the 0..100 scale before dividing by 100 once so
+    // exact integer percentages (e.g. `hwb(120 30% 50%)`) avoid `1 - 0.3 - 0.5`
+    // rounding one ULP below `0.5` (which would turn 127.5 into 127).
+    let scale = 100.0 - sum;
+    [
+        (rgb[0] * scale + w) / 100.0,
+        (rgb[1] * scale + w) / 100.0,
+        (rgb[2] * scale + w) / 100.0,
+    ]
+}
+
+fn srgb_to_hwb(c: [f64; 3]) -> ([f64; 3], u8) {
+    let [r, g, b] = c;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let w = min * 100.0;
+    let bl = (1.0 - max) * 100.0;
+    let (h, missing) = if d == 0.0 || w + bl >= 100.0 - HWB_ACHROMATIC_EPS {
+        (0.0, MISSING_C0)
+    } else {
+        (srgb_hue(r, g, b, max, d), 0)
+    };
+    ([h, w, bl], missing)
+}
+
+fn rect_to_polar(c: [f64; 3], eps: f64) -> ([f64; 3], u8) {
+    let chroma = c[1].hypot(c[2]);
+    if chroma <= eps {
+        ([c[0], chroma, 0.0], MISSING_C2)
+    } else {
+        let hue = normalize_hue(c[2].atan2(c[1]).to_degrees());
+        ([c[0], chroma, hue], 0)
+    }
+}
+
+fn polar_to_rect(c: [f64; 3]) -> [f64; 3] {
+    let rad = c[2].to_radians();
+    [c[0], c[1] * rad.cos(), c[1] * rad.sin()]
+}
+
+fn to_xyz_d50(space: ColorSpace, c: [f64; 3]) -> [f64; 3] {
+    match space {
+        ColorSpace::XyzD50 => c,
+        ColorSpace::ProphotoRgb => mul_mat(
+            &LIN_PROPHOTO_TO_XYZ,
+            [
+                prophoto_to_lin(c[0]),
+                prophoto_to_lin(c[1]),
+                prophoto_to_lin(c[2]),
+            ],
+        ),
+        ColorSpace::Lab | ColorSpace::Lch => {
+            let [l, a, b] = if space == ColorSpace::Lch {
+                polar_to_rect(c)
+            } else {
+                c
+            };
+            let f1 = (l + 16.0) / 116.0;
+            let f0 = a / 500.0 + f1;
+            let f2 = f1 - b / 200.0;
+            let x = if f0.powi(3) > LAB_EPSILON {
+                f0.powi(3)
+            } else {
+                (116.0 * f0 - 16.0) / LAB_KAPPA
+            };
+            let y = if l > LAB_KAPPA * LAB_EPSILON {
+                ((l + 16.0) / 116.0).powi(3)
+            } else {
+                l / LAB_KAPPA
+            };
+            let z = if f2.powi(3) > LAB_EPSILON {
+                f2.powi(3)
+            } else {
+                (116.0 * f2 - 16.0) / LAB_KAPPA
+            };
+            [x * D50[0], y * D50[1], z * D50[2]]
+        }
+        _ => mul_mat(&D65_TO_D50, to_xyz_d65(space, c)),
+    }
+}
+
+fn from_xyz_d50(xyz: [f64; 3], space: ColorSpace) -> ([f64; 3], u8) {
+    match space {
+        ColorSpace::XyzD50 => (xyz, 0),
+        ColorSpace::ProphotoRgb => {
+            let lin = mul_mat(&XYZ_TO_LIN_PROPHOTO, xyz);
+            (
+                [
+                    lin_to_prophoto(lin[0]),
+                    lin_to_prophoto(lin[1]),
+                    lin_to_prophoto(lin[2]),
+                ],
+                0,
+            )
+        }
+        ColorSpace::Lab | ColorSpace::Lch => {
+            let f = |t: f64| {
+                if t > LAB_EPSILON {
+                    t.cbrt()
+                } else {
+                    (LAB_KAPPA * t + 16.0) / 116.0
+                }
+            };
+            let fx = f(xyz[0] / D50[0]);
+            let fy = f(xyz[1] / D50[1]);
+            let fz = f(xyz[2] / D50[2]);
+            let lab = [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)];
+            if space == ColorSpace::Lch {
+                rect_to_polar(lab, LAB_ACHROMATIC_EPS)
+            } else {
+                (lab, 0)
+            }
+        }
+        _ => from_xyz_d65(mul_mat(&D50_TO_D65, xyz), space),
+    }
+}
+
+fn to_xyz_d65(space: ColorSpace, c: [f64; 3]) -> [f64; 3] {
+    match space {
+        ColorSpace::XyzD65 => c,
+        ColorSpace::SrgbLegacy | ColorSpace::Srgb => mul_mat(
+            &LIN_SRGB_TO_XYZ,
+            [srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2])],
+        ),
+        ColorSpace::Hsl => {
+            let srgb = hsl_to_srgb(c);
+            mul_mat(
+                &LIN_SRGB_TO_XYZ,
+                [
+                    srgb_to_lin(srgb[0]),
+                    srgb_to_lin(srgb[1]),
+                    srgb_to_lin(srgb[2]),
+                ],
+            )
+        }
+        ColorSpace::Hwb => {
+            let srgb = hwb_to_srgb(c);
+            mul_mat(
+                &LIN_SRGB_TO_XYZ,
+                [
+                    srgb_to_lin(srgb[0]),
+                    srgb_to_lin(srgb[1]),
+                    srgb_to_lin(srgb[2]),
+                ],
+            )
+        }
+        ColorSpace::SrgbLinear => mul_mat(&LIN_SRGB_TO_XYZ, c),
+        ColorSpace::DisplayP3 => mul_mat(
+            &LIN_P3_TO_XYZ,
+            [srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2])],
+        ),
+        ColorSpace::DisplayP3Linear => mul_mat(&LIN_P3_TO_XYZ, c),
+        ColorSpace::A98Rgb => mul_mat(
+            &LIN_A98_TO_XYZ,
+            [a98_to_lin(c[0]), a98_to_lin(c[1]), a98_to_lin(c[2])],
+        ),
+        ColorSpace::Rec2020 => mul_mat(
+            &LIN_REC2020_TO_XYZ,
+            [
+                rec2020_to_lin(c[0]),
+                rec2020_to_lin(c[1]),
+                rec2020_to_lin(c[2]),
+            ],
+        ),
+        ColorSpace::Oklab | ColorSpace::Oklch => {
+            let oklab = if space == ColorSpace::Oklch {
+                polar_to_rect(c)
+            } else {
+                c
+            };
+            let lms_cbrt = mul_mat(&OKLAB_TO_LMS, oklab);
+            let lms = [
+                lms_cbrt[0].powi(3),
+                lms_cbrt[1].powi(3),
+                lms_cbrt[2].powi(3),
+            ];
+            mul_mat(&LMS_TO_XYZ_D65, lms)
+        }
+        _ => mul_mat(&D50_TO_D65, to_xyz_d50(space, c)),
+    }
+}
+
+fn from_xyz_d65(xyz: [f64; 3], space: ColorSpace) -> ([f64; 3], u8) {
+    match space {
+        ColorSpace::XyzD65 => (xyz, 0),
+        ColorSpace::SrgbLinear => (mul_mat(&XYZ_TO_LIN_SRGB, xyz), 0),
+        ColorSpace::SrgbLegacy | ColorSpace::Srgb => {
+            let lin = mul_mat(&XYZ_TO_LIN_SRGB, xyz);
+            (
+                [
+                    lin_to_srgb(lin[0]),
+                    lin_to_srgb(lin[1]),
+                    lin_to_srgb(lin[2]),
+                ],
+                0,
+            )
+        }
+        ColorSpace::Hsl => {
+            let lin = mul_mat(&XYZ_TO_LIN_SRGB, xyz);
+            srgb_to_hsl([
+                lin_to_srgb(lin[0]),
+                lin_to_srgb(lin[1]),
+                lin_to_srgb(lin[2]),
+            ])
+        }
+        ColorSpace::Hwb => {
+            let lin = mul_mat(&XYZ_TO_LIN_SRGB, xyz);
+            srgb_to_hwb([
+                lin_to_srgb(lin[0]),
+                lin_to_srgb(lin[1]),
+                lin_to_srgb(lin[2]),
+            ])
+        }
+        ColorSpace::DisplayP3 => {
+            let lin = mul_mat(&XYZ_TO_LIN_P3, xyz);
+            (
+                [
+                    lin_to_srgb(lin[0]),
+                    lin_to_srgb(lin[1]),
+                    lin_to_srgb(lin[2]),
+                ],
+                0,
+            )
+        }
+        ColorSpace::DisplayP3Linear => (mul_mat(&XYZ_TO_LIN_P3, xyz), 0),
+        ColorSpace::A98Rgb => {
+            let lin = mul_mat(&XYZ_TO_LIN_A98, xyz);
+            (
+                [lin_to_a98(lin[0]), lin_to_a98(lin[1]), lin_to_a98(lin[2])],
+                0,
+            )
+        }
+        ColorSpace::Rec2020 => {
+            let lin = mul_mat(&XYZ_TO_LIN_REC2020, xyz);
+            (
+                [
+                    lin_to_rec2020(lin[0]),
+                    lin_to_rec2020(lin[1]),
+                    lin_to_rec2020(lin[2]),
+                ],
+                0,
+            )
+        }
+        ColorSpace::Oklab | ColorSpace::Oklch => {
+            let lms = mul_mat(&XYZ_D65_TO_LMS, xyz);
+            let oklab = mul_mat(&LMS_TO_OKLAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()]);
+            if space == ColorSpace::Oklch {
+                rect_to_polar(oklab, OKLAB_ACHROMATIC_EPS)
+            } else {
+                (oklab, 0)
+            }
+        }
+        _ => from_xyz_d50(mul_mat(&D65_TO_D50, xyz), space),
+    }
+}
+
+/// Interpolates two hue angles in degrees according to CSS Color 4 § 12.4.
+pub fn interpolate_hue(h1: f64, h2: f64, progress: f64, method: HueInterpolationMethod) -> f64 {
+    let mut a = normalize_hue(h1);
+    let mut b = normalize_hue(h2);
+    let diff = b - a;
+    match method {
+        HueInterpolationMethod::Shorter => {
+            if diff > 180.0 {
+                a += 360.0;
+            } else if diff < -180.0 {
+                b += 360.0;
+            }
+        }
+        HueInterpolationMethod::Longer => {
+            if diff > 0.0 && diff < 180.0 {
+                a += 360.0;
+            } else if diff > -180.0 && diff <= 0.0 {
+                b += 360.0;
+            }
+        }
+        HueInterpolationMethod::Increasing => {
+            if b < a {
+                b += 360.0;
+            }
+        }
+        HueInterpolationMethod::Decreasing => {
+            if a < b {
+                a += 360.0;
+            }
+        }
+    }
+    normalize_hue(a + (b - a) * progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::hash_map::DefaultHasher;
+
+    use super::*;
+
+    fn approx(a: f32, b: f32, eps: f32) {
+        assert!(
+            (a - b).abs() <= eps,
+            "expected {a} ≈ {b} (diff {}, eps {eps})",
+            (a - b).abs()
+        );
+    }
+
+    #[test]
+    fn all_color_spaces_round_trip_and_preserve_white() {
+        let spaces = [
+            ColorSpace::Srgb,
+            ColorSpace::SrgbLinear,
+            ColorSpace::Hsl,
+            ColorSpace::Hwb,
+            ColorSpace::Lab,
+            ColorSpace::Lch,
+            ColorSpace::Oklab,
+            ColorSpace::Oklch,
+            ColorSpace::DisplayP3,
+            ColorSpace::DisplayP3Linear,
+            ColorSpace::A98Rgb,
+            ColorSpace::ProphotoRgb,
+            ColorSpace::Rec2020,
+            ColorSpace::XyzD50,
+            ColorSpace::XyzD65,
+        ];
+        // Chromatic test color so polar hue is well-defined across spaces.
+        let sample = CssColor::new(ColorSpace::Srgb, [0.75, 0.35, 0.2, 0.8], 0);
+        for space in spaces {
+            let converted = sample.convert(space);
+            let back = converted.convert(ColorSpace::Srgb);
+            approx(back.components[0], sample.components[0], 1e-5);
+            approx(back.components[1], sample.components[1], 1e-5);
+            approx(back.components[2], sample.components[2], 1e-5);
+            approx(back.components[3], 0.8, 1e-6);
+        }
+
+        // Exact D65 white maps to oklab(1 0 0) and lab(100 0 0) (Bradford D65->D50).
+        let white = CssColor::new(ColorSpace::Srgb, [1.0, 1.0, 1.0, 1.0], 0);
+        let ok = white.convert(ColorSpace::Oklab);
+        approx(ok.components[0], 1.0, 1e-6);
+        approx(ok.components[1], 0.0, 1e-6);
+        approx(ok.components[2], 0.0, 1e-6);
+
+        let lab = white.convert(ColorSpace::Lab);
+        approx(lab.components[0], 100.0, 1e-4);
+        approx(lab.components[1], 0.0, 1e-4);
+        approx(lab.components[2], 0.0, 1e-4);
+
+        // display-p3-linear shares P3 primaries without the transfer curve.
+        let p3_lin = CssColor::new(ColorSpace::DisplayP3Linear, [0.5, 0.25, 0.125, 1.0], 0);
+        let p3 = p3_lin.convert(ColorSpace::DisplayP3);
+        let p3_back = p3.convert(ColorSpace::DisplayP3Linear);
+        approx(p3_back.components[0], 0.5, 1e-6);
+        approx(p3_back.components[1], 0.25, 1e-6);
+        approx(p3_back.components[2], 0.125, 1e-6);
+        assert!(p3.components[0] > 0.7);
+        assert_eq!(
+            ColorSpace::from_color_function_name("xyz"),
+            Some(ColorSpace::XyzD65)
+        );
+        assert_eq!(
+            ColorSpace::from_color_function_name("display-p3-linear"),
+            Some(ColorSpace::DisplayP3Linear)
+        );
+        assert_eq!(
+            ColorSpace::DisplayP3Linear.color_function_name(),
+            Some("display-p3-linear")
+        );
+    }
+
+    #[test]
+    fn powerless_missing_analogous_and_clipping() {
+        // Gray converts to powerless (missing) hue in polar spaces.
+        let gray = CssColor::new(ColorSpace::Srgb, [0.5, 0.5, 0.5, 1.0], 0);
+        assert!(gray.convert(ColorSpace::Hsl).is_missing(0));
+        assert!(gray.convert(ColorSpace::Hwb).is_missing(0));
+        assert!(gray.convert(ColorSpace::Lch).is_missing(2));
+        assert!(gray.convert(ColorSpace::Oklch).is_missing(2));
+
+        // Analogous missing carry-forward: lightness lch(none ...) -> oklab(none ...),
+        // hue hsl(none ...) -> oklch(... none), RGB r -> display-p3 r, alpha preserved.
+        let lch_miss = CssColor::new(
+            ColorSpace::Lch,
+            [0.0, 30.0, 120.0, 0.0],
+            MISSING_C0 | MISSING_ALPHA,
+        );
+        let ok = lch_miss.convert(ColorSpace::Oklab);
+        assert!(ok.is_missing(0));
+        assert!(ok.is_missing(3));
+        assert!(!ok.is_missing(1));
+
+        let hsl_miss = CssColor::new(ColorSpace::Hsl, [0.0, 50.0, 50.0, 1.0], MISSING_C0);
+        assert!(hsl_miss.convert(ColorSpace::Oklch).is_missing(2));
+
+        let rgb_miss = CssColor::new(ColorSpace::Srgb, [0.0, 0.5, 0.2, 1.0], MISSING_C0);
+        assert!(rgb_miss.convert(ColorSpace::DisplayP3).is_missing(0));
+
+        // Out-of-gamut P3 red preserves unclamped channels in CssColor and clips to
+        // sRGB [0, 255] only on to_srgb_u8().
+        let p3_red = CssColor::new(ColorSpace::DisplayP3, [1.0, 0.0, 0.0, 1.0], 0);
+        let srgb = p3_red.convert(ColorSpace::Srgb);
+        assert!(srgb.components[0] > 1.0);
+        assert!(srgb.components[1] < 0.0);
+        assert_eq!(p3_red.to_srgb_u8(), Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn interpolation_hue_methods_and_canonical_eq_hash() {
+        let black = CssColor::from_legacy_srgb(Color::BLACK);
+        let white = CssColor::new(ColorSpace::Srgb, [1.0, 1.0, 1.0, 1.0], 0);
+        let mid = black.interpolate(
+            &white,
+            0.3,
+            ColorSpace::Oklab,
+            HueInterpolationMethod::Shorter,
+        );
+        approx(mid.components[0], 0.3, 1e-5);
+        approx(mid.components[1], 0.0, 1e-5);
+        approx(mid.components[2], 0.0, 1e-5);
+
+        // Overshoot clamps oklab L to [0, 1].
+        let under = black.interpolate(
+            &white,
+            -0.3,
+            ColorSpace::Oklab,
+            HueInterpolationMethod::Shorter,
+        );
+        assert_eq!(under.components[0], 0.0);
+        let over = black.interpolate(
+            &white,
+            1.5,
+            ColorSpace::Oklab,
+            HueInterpolationMethod::Shorter,
+        );
+        assert_eq!(over.components[0], 1.0);
+
+        // Missing hue taken from the other endpoint during interpolation.
+        let a = CssColor::new(ColorSpace::Oklch, [0.5, 0.0, 0.0, 1.0], MISSING_C2);
+        let b = CssColor::new(ColorSpace::Oklch, [0.7, 0.2, 140.0, 1.0], 0);
+        let m = a.interpolate(&b, 0.5, ColorSpace::Oklch, HueInterpolationMethod::Shorter);
+        approx(m.components[2], 140.0, 1e-5);
+        assert!(!m.is_missing(2));
+
+        // All four polar hue directions between 30deg and 330deg at t = 0.5.
+        assert!(
+            (interpolate_hue(30.0, 330.0, 0.5, HueInterpolationMethod::Shorter) - 0.0).abs() < 1e-9
+        );
+        assert!(
+            (interpolate_hue(30.0, 330.0, 0.5, HueInterpolationMethod::Longer) - 180.0).abs()
+                < 1e-9
+        );
+        assert!(
+            (interpolate_hue(30.0, 330.0, 0.5, HueInterpolationMethod::Increasing) - 180.0).abs()
+                < 1e-9
+        );
+        assert!(
+            (interpolate_hue(30.0, 330.0, 0.5, HueInterpolationMethod::Decreasing) - 0.0).abs()
+                < 1e-9
+        );
+
+        // Negative zero and NaN canonicalize to +0.0 with identical Eq & Hash.
+        let c1 = CssColor::new(ColorSpace::Lab, [50.0, -0.0, f32::NAN, 1.0], 0);
+        let c2 = CssColor::new(ColorSpace::Lab, [50.0, 0.0, 0.0, 1.0], 0);
+        assert_eq!(c1, c2);
+        let hash_of = |c: &ComputedColor| {
+            let mut h = DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(
+            hash_of(&ComputedColor::from_css(c1)),
+            hash_of(&ComputedColor::from_css(c2))
+        );
+    }
+
+    #[test]
+    fn hwb_exact_percentages_transfer_ramps_and_reference_values() {
+        // Exact integer percentage avoids 1-ULP `1.0 - 0.3 - 0.5 < 0.2` drift.
+        assert_eq!(hwb_to_srgb([120.0, 30.0, 50.0]), [0.3, 0.5, 0.3]);
+        assert_eq!(hwb_to_srgb([120.0, 60.0, 60.0]), [0.5, 0.5, 0.5]);
+        assert_eq!(hwb_to_srgb([0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(
+            CssColor::new(ColorSpace::Hwb, [120.0, 30.0, 50.0, 1.0], 0).to_srgb_u8(),
+            Color::rgb(77, 128, 77)
+        );
+
+        // Extended `color(srgb 1 0 0)` is distinct from legacy `Color::rgb(255, 0, 0)`.
+        let legacy_red = ComputedColor::Rgba(Color::rgb(255, 0, 0));
+        let ext_red =
+            ComputedColor::from_css(CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 1.0], 0));
+        assert_eq!(legacy_red, Color::rgb(255, 0, 0));
+        assert_eq!(Color::rgb(255, 0, 0), legacy_red);
+        assert_ne!(ext_red, Color::rgb(255, 0, 0));
+        assert_ne!(legacy_red, ext_red);
+
+        // Known CSS Color 4 sRGB red reference points in Lab (Bradford D65->D50),
+        // Oklab (exact D65->LMS), and Display P3.
+        let srgb_red = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 1.0], 0);
+        let lab = srgb_red.convert(ColorSpace::Lab);
+        approx(lab.components[0], 54.290541, 1e-4);
+        approx(lab.components[1], 80.80493, 1e-4);
+        approx(lab.components[2], 69.89097, 1e-4);
+        let oklab = srgb_red.convert(ColorSpace::Oklab);
+        approx(oklab.components[0], 0.627955, 1e-4);
+        approx(oklab.components[1], 0.224863, 1e-4);
+        approx(oklab.components[2], 0.125846, 1e-4);
+        let p3 = srgb_red.convert(ColorSpace::DisplayP3);
+        approx(p3.components[0], 0.917487, 1e-4);
+        approx(p3.components[1], 0.200287, 1e-4);
+        approx(p3.components[2], 0.138561, 1e-4);
+
+        // Low-intensity linear ramp segments & negative values round-trip cleanly
+        // across sRGB, Display P3, ProPhoto RGB, Rec.2020, and A98 RGB.
+        for space in [
+            ColorSpace::Srgb,
+            ColorSpace::DisplayP3,
+            ColorSpace::A98Rgb,
+            ColorSpace::ProphotoRgb,
+            ColorSpace::Rec2020,
+        ] {
+            let dim = CssColor::new(space, [0.01, -0.02, 0.8, 0.75], 0);
+            let round = dim.convert(ColorSpace::XyzD65).convert(space);
+            approx(round.components[0], 0.01, 1e-4);
+            approx(round.components[1], -0.02, 1e-4);
+            approx(round.components[2], 0.8, 1e-4);
+            approx(round.components[3], 0.75, 1e-6);
+        }
+
+        // Premultiplied interpolation, zero-alpha unpremultiplied fallback, and
+        // Lab/Lch range clamping on overshoot.
+        let semi_a = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 0.2], 0);
+        let semi_b = CssColor::new(ColorSpace::Srgb, [0.0, 0.0, 1.0, 0.6], 0);
+        let semi_mid = semi_a.interpolate(
+            &semi_b,
+            0.5,
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+        );
+        approx(semi_mid.components[0], 0.25, 1e-5);
+        approx(semi_mid.components[2], 0.75, 1e-5);
+        approx(semi_mid.components[3], 0.4, 1e-5);
+
+        let clear_a = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 0.0], 0);
+        let clear_b = CssColor::new(ColorSpace::Srgb, [0.0, 1.0, 0.0, 0.0], 0);
+        let clear_mid = clear_a.interpolate(
+            &clear_b,
+            0.5,
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+        );
+        approx(clear_mid.components[0], 0.5, 1e-5);
+        approx(clear_mid.components[1], 0.5, 1e-5);
+        assert_eq!(clear_mid.components[3], 0.0);
+
+        let lch_lo = CssColor::new(ColorSpace::Lch, [10.0, 5.0, 40.0, 1.0], 0);
+        let lch_hi = CssColor::new(ColorSpace::Lch, [90.0, 50.0, 80.0, 1.0], 0);
+        let lch_under = lch_lo.interpolate(
+            &lch_hi,
+            -0.5,
+            ColorSpace::Lch,
+            HueInterpolationMethod::Shorter,
+        );
+        assert_eq!(lch_under.components[0], 0.0);
+        assert_eq!(lch_under.components[1], 0.0);
+        let lch_over = lch_lo.interpolate(
+            &lch_hi,
+            1.5,
+            ColorSpace::Lch,
+            HueInterpolationMethod::Shorter,
+        );
+        assert_eq!(lch_over.components[0], 100.0);
+    }
+}

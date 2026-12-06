@@ -285,9 +285,12 @@ pub(crate) fn shadow_of(
 ) -> (PaintOp, RectF) {
     let (dx, dy) = (shadow.x, shadow.y);
     let sigma = shadow.blur / 2.0;
-    let color = match shadow.color {
+    let color = match &shadow.color {
         StyleColor::CurrentColor => current_color,
-        StyleColor::Rgba(color) => color,
+        StyleColor::Rgba(color) => *color,
+        StyleColor::Extended(ext) => {
+            ext.resolve_srgb(&computed_style::ComputedColor::Rgba(current_color))
+        }
     };
     let flags = |flags: &PaintFlags| PaintFlags {
         color,

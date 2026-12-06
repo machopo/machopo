@@ -26,8 +26,10 @@ pub mod text;
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, FilterQuality, LineCap, LineJoin, PaintOp};
-use computed_style::{CanvasFont, Direction, FontKerning, TextAlign, TextBaseline, TextRendering};
-use gfx::{Color, Path, Size, Transform};
+use computed_style::{
+    CanvasFont, ComputedColor, Direction, FontKerning, TextAlign, TextBaseline, TextRendering,
+};
+use gfx::{Path, Size, Transform};
 
 /// HTML's `PredefinedColorSpace`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,9 +101,9 @@ pub enum CanvasFlush {
 /// A fill or stroke style as a state level keeps it (Blink's
 /// `CanvasStyle`): a color, or a gradient or pattern, which the context
 /// holds in the level's slot for it (`DomReadScope::canvas_style`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CanvasStyle {
-    Color(Color),
+    Color(ComputedColor),
     Gradient,
     Pattern,
 }
@@ -128,7 +130,7 @@ pub struct CanvasDrawingState {
     /// doesn't change, and its color.
     pub shadow_offset: (f64, f64),
     pub shadow_blur: f64,
-    pub shadow_color: Color,
+    pub shadow_color: ComputedColor,
     pub fill_style: CanvasStyle,
     pub stroke_style: CanvasStyle,
     pub line_width: f64,
@@ -172,7 +174,8 @@ impl CanvasDrawingState {
     /// Whether draws cast a shadow: one that shows, a color not wholly
     /// transparent, blurred or moved (Blink's `ShouldDrawShadows`).
     pub fn draws_shadows(&self) -> bool {
-        self.shadow_color.a != 0 && (self.shadow_blur != 0.0 || self.shadow_offset != (0.0, 0.0))
+        self.shadow_color.to_srgb().a != 0
+            && (self.shadow_blur != 0.0 || self.shadow_offset != (0.0, 0.0))
     }
 
     /// What images are sampled with now (Blink's `UpdateFilterQuality`).
@@ -193,9 +196,9 @@ impl Default for CanvasDrawingState {
             global_composite: BlendMode::SrcOver,
             shadow_offset: (0.0, 0.0),
             shadow_blur: 0.0,
-            shadow_color: Color::TRANSPARENT,
-            fill_style: CanvasStyle::Color(Color::BLACK),
-            stroke_style: CanvasStyle::Color(Color::BLACK),
+            shadow_color: ComputedColor::TRANSPARENT,
+            fill_style: CanvasStyle::Color(ComputedColor::BLACK),
+            stroke_style: CanvasStyle::Color(ComputedColor::BLACK),
             line_width: 1.0,
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
@@ -489,10 +492,10 @@ pub enum CanvasGradientKind {
 }
 
 /// One of a gradient's stops, in the order added.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CanvasColorStop {
     pub offset: f64,
-    pub color: Color,
+    pub color: ComputedColor,
 }
 
 /// A `TextMetrics`'s numbers, in CSS px: across from the alignment point

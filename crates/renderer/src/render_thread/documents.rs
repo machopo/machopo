@@ -2787,7 +2787,7 @@ impl ActiveRoot<'_> {
                 Some(PopupMenu {
                     bounds,
                     font_size: style.font.size,
-                    color: style.color,
+                    color: style.color.to_srgb(),
                     items: items
                         .into_iter()
                         .map(|item| MenuItem {

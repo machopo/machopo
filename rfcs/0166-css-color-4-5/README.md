@@ -1,8 +1,9 @@
 # RFC 0166：CSS Color 4/5（色空間、`color-mix()`、相對顏色、`light-dark()` 與 `color-scheme`）
 
 - 開始日期：2026-12-06
-- 狀態：👍 已接受：2026-12-06
+- 狀態：🚧 已排程：2026-12-06
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 

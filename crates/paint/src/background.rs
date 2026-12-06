@@ -659,7 +659,7 @@ fn place_stops(
     let mut stops: Vec<(Color, Option<f32>)> = Vec::new();
     let mut hints: Vec<(usize, f32)> = Vec::new();
     for item in gradient.items.iter() {
-        match *item {
+        match item {
             GradientItem::Stop(color, position) => {
                 stops.push((style.resolve(color), position.map(|p| resolve(p, length))));
             }
@@ -669,7 +669,7 @@ fn place_stops(
                     reason = "a hint comes after a stop (the gradient's grammar)"
                 )]
                 let after = stops.len() - 1;
-                hints.push((after, resolve(position, length)))
+                hints.push((after, resolve(*position, length)))
             }
         }
     }

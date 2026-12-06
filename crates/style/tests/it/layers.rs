@@ -366,7 +366,7 @@ fn cascade_layers_shadow_dom_isolation_host_slotted_and_keyframes() {
             let doc = page.document.get(cx.gc);
             let root = cx.shadow_root(find(cx, doc, host_id).unwrap()).unwrap();
             let el = find(cx, root, "inner").unwrap();
-            cx.computed_style(el, &page.token).unwrap().color
+            cx.computed_style(el, &page.token).unwrap().color.clone()
         })
     };
     assert_eq!(read_inner(&mut page, "host1"), GREEN);

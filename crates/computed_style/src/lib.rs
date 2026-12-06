@@ -35,6 +35,7 @@
 )]
 
 mod animation;
+mod color_space;
 mod path_data;
 mod variables;
 
@@ -44,6 +45,11 @@ pub use crate::animation::{
     AnimationName, AnimationPlayState, AnimationRangeBoundary, AnimationTimeline, AnimationTiming,
     Animations, EasingFunction, FillMode, LinearStop, PlaybackDirection, StepPosition,
     TransitionBehavior, TransitionProperty, Transitions,
+};
+pub use crate::color_space::{
+    ColorSpace, ComputedColor, CssColor, ExtendedColor, ExtendedCssColor, HueInterpolationMethod,
+    MISSING_ALPHA, MISSING_C0, MISSING_C1, MISSING_C2, StyleColor, hsl_to_srgb, hwb_to_srgb,
+    interpolate_hue, missing_bit, normalize_hue,
 };
 pub use crate::variables::StyleVariables;
 
@@ -713,13 +719,6 @@ pub enum BoxSizing {
     BorderBox,
 }
 
-/// A color property's computed value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StyleColor {
-    CurrentColor,
-    Rgba(Color),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorderStyle {
     None,
@@ -775,7 +774,7 @@ impl OutlineStyle {
 
 /// One `box-shadow` (Blink's `ShadowData`): its offsets, blur radius and
 /// spread distance in px, its color, and whether it is `inset`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoxShadow {
     pub x: f32,
     pub y: f32,
@@ -788,7 +787,7 @@ pub struct BoxShadow {
 /// One `filter` function, computed (Blink's `FilterOperation`): amounts
 /// as numbers (1 for 100%), at least 0, at most 1 for `grayscale()`,
 /// `invert()`, `opacity()` and `sepia()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FilterFunction {
     /// The standard deviation, in px.
     Blur(f32),
@@ -1900,7 +1899,7 @@ pub enum RadialSize {
 /// One color stop (its position `None` where it is to be spread out
 /// between its neighbours), or a color hint: where between two stops the
 /// color is halfway.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GradientItem {
     Stop(StyleColor, Option<LengthPercentage>),
     Hint(LengthPercentage),
@@ -2136,6 +2135,17 @@ impl<T: Copy> Sides<T> {
             top: value,
             right: value,
             bottom: value,
+            left: value,
+        }
+    }
+}
+
+impl<T: Clone> Sides<T> {
+    pub fn all_cloned(value: T) -> Self {
+        Self {
+            top: value.clone(),
+            right: value.clone(),
+            bottom: value.clone(),
             left: value,
         }
     }
@@ -2415,7 +2425,7 @@ pub enum SvgPaint {
 /// What a `url()` paint falls back to: written as `none` or a color, or
 /// nothing, which is `none` for a URL that isn't to a paint server
 /// (SVG 2, "Specifying paint").
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SvgPaintFallback {
     Absent,
     None,
@@ -2700,7 +2710,7 @@ impl BorderData {
             // `medium`, computed to 0 because the style is `none`.
             width: Sides::all(0.0),
             style: Sides::all(BorderStyle::None),
-            color: Sides::all(StyleColor::CurrentColor),
+            color: Sides::all_cloned(StyleColor::CurrentColor),
         }
     }
 
@@ -2711,7 +2721,7 @@ impl BorderData {
             // border property was written).
             width: Sides::all(3.0),
             style: Sides::all(BorderStyle::None),
-            color: Sides::all(StyleColor::CurrentColor),
+            color: Sides::all_cloned(StyleColor::CurrentColor),
         }
     }
 
@@ -2984,19 +2994,21 @@ pub struct RareInherited {
 /// `caret-color`'s computed value: `auto` is `currentcolor` (Chrome's; the
 /// spec lets the UA pick one that contrasts), which `getComputedStyle`
 /// reads back as the color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaretColor {
     Auto,
     Color(StyleColor),
 }
 
+const _: () = assert!(std::mem::size_of::<CaretColor>() == 16);
+
 impl CaretColor {
     /// The color the caret is drawn in, for an element whose `color` is
     /// `color`.
-    pub fn resolve(self, color: Color) -> Color {
+    pub fn resolve(&self, color: &ComputedColor) -> Color {
         match self {
-            Self::Auto | Self::Color(StyleColor::CurrentColor) => color,
-            Self::Color(StyleColor::Rgba(rgba)) => rgba,
+            Self::Auto => color.to_srgb(),
+            Self::Color(style_color) => style_color.resolve_srgb(color),
         }
     }
 }
@@ -3045,11 +3057,11 @@ impl HighlightStyle {
     /// computed.
     pub fn of(style: &ComputedStyle) -> Self {
         Self {
-            color: StyleColor::Rgba(style.color),
-            background_color: style.background_color,
+            color: StyleColor::from_computed(&style.color),
+            background_color: style.background_color.clone(),
             text_decoration_line: style.text_decoration_line,
             text_decoration_style: style.rare.text_decoration_style,
-            text_decoration_color: style.rare.text_decoration_color,
+            text_decoration_color: style.rare.text_decoration_color.clone(),
             text_decoration_thickness: style.rare.text_decoration_thickness,
             text_underline_offset: style.rare_inherited.text_underline_offset,
             text_shadow: style.rare_inherited.text_shadow.clone(),
@@ -3064,14 +3076,18 @@ impl HighlightStyle {
     /// what `getComputedStyle(element, '::selection')` reads (Chrome's other
     /// `currentcolor`s are this `color`, as they are here).
     pub fn apply_to(&self, style: &mut ComputedStyle) {
-        if let StyleColor::Rgba(color) = self.color {
-            style.color = color;
+        match &self.color {
+            StyleColor::CurrentColor => {}
+            StyleColor::Rgba(color) => style.color = ComputedColor::Rgba(*color),
+            StyleColor::Extended(ext) => {
+                style.color = ComputedColor::from_css(ext.resolve_css(&style.color));
+            }
         }
-        style.background_color = self.background_color;
+        style.background_color = self.background_color.clone();
         style.text_decoration_line = self.text_decoration_line;
         let rare = style.rare_mut();
         rare.text_decoration_style = self.text_decoration_style;
-        rare.text_decoration_color = self.text_decoration_color;
+        rare.text_decoration_color = self.text_decoration_color.clone();
         rare.text_decoration_thickness = self.text_decoration_thickness;
         let rare_inherited = style.rare_inherited_mut();
         rare_inherited.text_underline_offset = self.text_underline_offset;
@@ -3145,7 +3161,7 @@ pub struct ComputedStyle {
     pub explicit_inheritance: bool,
 
     // Inline inherited core.
-    pub color: Color,
+    pub color: ComputedColor,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub white_space_collapse: WhiteSpaceCollapse,
@@ -3325,7 +3341,7 @@ impl ComputedStyle {
             explicit_inheritance: false,
 
             // `CanvasText`.
-            color: Color::BLACK,
+            color: ComputedColor::BLACK,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             white_space_collapse: WhiteSpaceCollapse::Collapse,
@@ -3544,7 +3560,7 @@ impl ComputedStyle {
                     position: *position,
                     float: *float,
                     clear: *clear,
-                    background_color: *background_color,
+                    background_color: background_color.clone(),
                     text_decoration_line: *text_decoration_line,
                     opacity: *opacity,
                     overflow_x: *overflow_x,
@@ -3591,7 +3607,7 @@ impl ComputedStyle {
                     position: initial.position,
                     float: initial.float,
                     clear: initial.clear,
-                    background_color: initial.background_color,
+                    background_color: initial.background_color.clone(),
                     text_decoration_line: initial.text_decoration_line,
                     opacity: initial.opacity,
                     overflow_x: initial.overflow_x,
@@ -3714,7 +3730,11 @@ impl ComputedStyle {
             // Normalize `-0.0` to `+0.0` so `==` implies identical bits.
             if value == 0.0 { 0 } else { value.to_bits() }
         }
-        let color = u32::from_ne_bytes([self.color.r, self.color.g, self.color.b, self.color.a]);
+        let srgb = self.color.to_srgb();
+        let color = u32::from_ne_bytes([srgb.r, srgb.g, srgb.b, srgb.a]);
+        if let ComputedColor::Extended(ext) = &self.color {
+            std::hash::Hash::hash(&ext.color, hasher);
+        }
         let font_size = f32_bits(self.font.size);
         let font_weight = f32_bits(self.font.weight);
         let (lh_tag, lh_val) = match self.line_height {
@@ -3938,11 +3958,13 @@ impl ComputedStyle {
         self.visibility == Visibility::Visible
     }
 
-    pub fn resolve(&self, color: StyleColor) -> Color {
-        match color {
-            StyleColor::CurrentColor => self.color,
-            StyleColor::Rgba(color) => color,
-        }
+    pub fn resolve(&self, color: &StyleColor) -> Color {
+        color.resolve_srgb(&self.color)
+    }
+
+    /// Resolves `color` against this style's full-precision `color`.
+    pub fn resolve_css(&self, color: &StyleColor) -> CssColor {
+        color.resolve_css(&self.color)
     }
 
     /// The decorations drawn on its text with `parent`'s drawn on the
@@ -3959,7 +3981,7 @@ impl ComputedStyle {
         let own = AppliedTextDecoration {
             lines: self.text_decoration_line,
             style: self.rare.text_decoration_style,
-            color: self.resolve(self.rare.text_decoration_color),
+            color: self.resolve(&self.rare.text_decoration_color),
             thickness: self.rare.text_decoration_thickness,
             underline_offset: self.rare_inherited.text_underline_offset,
         };
@@ -4124,7 +4146,7 @@ mod tests {
 
         // Changing any core scalar inherited property changes the summary hash.
         let mut diff_color = ComputedStyle::initial();
-        diff_color.color = Color::rgb(1, 2, 3);
+        diff_color.color = ComputedColor::Rgba(Color::rgb(1, 2, 3));
         assert_ne!(hash_of(&base), hash_of(&diff_color));
 
         let mut diff_size = ComputedStyle::initial();
@@ -4291,7 +4313,7 @@ mod tests {
     #[test]
     fn computed_style_is_compact_and_shares_border_singletons() {
         assert!(
-            std::mem::size_of::<ComputedStyle>() <= 152,
+            std::mem::size_of::<ComputedStyle>() <= 176,
             "ComputedStyle grew to {} bytes",
             std::mem::size_of::<ComputedStyle>()
         );
@@ -4377,7 +4399,7 @@ mod tests {
     #[test]
     fn from_inherited_and_non_inherited_combines_fields_and_shares_arcs() {
         let mut parent = ComputedStyle::initial();
-        parent.color = Color::rgb(1, 2, 3);
+        parent.color = ComputedColor::Rgba(Color::rgb(1, 2, 3));
         parent.line_height = LineHeight::Px(22.0);
         parent.inside_blocking_wheel_event_handler = true;
         parent.variables.set("--p".into(), Some("1".into()));

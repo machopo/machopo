@@ -159,7 +159,7 @@ fn selectors_match_by_their_kinds() {
          <span id=t title=t>t</span><s id=s1>s</s><s id=s2 class=n>s</s><q id=q class=m>q</q>\
          <p id=big class=big>p</p><span id=f class=foo>f</span><span id=g class=Bar>g</span><a id=a href=x>a</a>",
     );
-    let default = page.style("p2").color;
+    let default = page.style("p2").color.clone();
     assert_eq!(page.style("p").color, RED, "a descendant");
     assert_eq!(page.style("b").color, GREEN, "a child");
     assert_eq!(page.style("b2").color, default, "not a child of a div");
@@ -925,7 +925,7 @@ fn color_inherits_and_currentcolor_resolves_late() {
     let style = |id| style_of(&s, id);
     assert_eq!(style("parent").color, green);
     assert_eq!(
-        style("parent").resolve(style("parent").background_color),
+        style("parent").resolve(&style("parent").background_color),
         green
     );
     // Inherited, and only `color` is.
@@ -942,13 +942,16 @@ fn color_inherits_and_currentcolor_resolves_late() {
     // element's own color...
     assert_eq!(
         style("child").border.color,
-        Sides::all(StyleColor::CurrentColor)
+        Sides::all_cloned(StyleColor::CurrentColor)
     );
     // ...and `inherit` copies the keyword, not the parent's green.
     let inherit = style("inherit-border");
-    assert_eq!(inherit.border.color, Sides::all(StyleColor::CurrentColor));
     assert_eq!(
-        inherit.resolve(inherit.border.color.top),
+        inherit.border.color,
+        Sides::all_cloned(StyleColor::CurrentColor)
+    );
+    assert_eq!(
+        inherit.resolve(&inherit.border.color.top),
         Color::rgb(0, 0, 255)
     );
 }
@@ -970,7 +973,7 @@ fn borders() {
     let shorthand = style_of(&s, "shorthand");
     assert_eq!(shorthand.border.width, Sides::all(2.0));
     assert_eq!(shorthand.border.style, Sides::all(solid));
-    assert_eq!(shorthand.border.color, Sides::all(red));
+    assert_eq!(shorthand.border.color, Sides::all_cloned(red.clone()));
     // A width without a style computes to 0.
     assert_eq!(style_of(&s, "no-style").border.width, Sides::all(0.0));
     assert_eq!(
@@ -1017,8 +1020,8 @@ fn borders() {
     assert_eq!(
         mixed.border.color,
         Sides {
-            top: red,
-            right: blue,
+            top: red.clone(),
+            right: blue.clone(),
             bottom: red,
             left: blue
         }
@@ -1424,7 +1427,7 @@ fn user_agent_box_rules() {
     assert_eq!(style_of(&s, "a").color, Color::from_hex(0x0000ee));
     let hr = style_of(&s, "hr");
     assert_eq!(hr.border.width, Sides::all(1.0));
-    assert_eq!(hr.resolve(hr.border.color.top), Color::rgb(128, 128, 128));
+    assert_eq!(hr.resolve(&hr.border.color.top), Color::rgb(128, 128, 128));
     assert_eq!(hr.surround.margin.left, LengthPercentageOrAuto::Auto);
 }
 
@@ -1637,8 +1640,11 @@ fn user_agent_text_rules() {
     // `Mark` and `MarkText`.
     let mark = style_of(&s, "mark");
     assert_eq!(
-        (mark.background_color, mark.color),
-        (StyleColor::Rgba(Color::rgb(255, 255, 0)), Color::BLACK)
+        (&mark.background_color, &mark.color),
+        (
+            &StyleColor::Rgba(Color::rgb(255, 255, 0)),
+            &computed_style::ComputedColor::BLACK
+        )
     );
 }
 
@@ -1825,7 +1831,10 @@ fn iframe_border_and_presentational_hints() {
     let plain = style_of(&s, "plain");
     assert_eq!(plain.border.style, Sides::all(BorderStyle::Inset));
     assert_eq!(plain.border.width, Sides::all(2.0));
-    assert_eq!(plain.border.color, Sides::all(StyleColor::CurrentColor));
+    assert_eq!(
+        plain.border.color,
+        Sides::all_cloned(StyleColor::CurrentColor)
+    );
     assert_eq!(
         width(&s, "plain"),
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(40.0))
@@ -2554,4 +2563,111 @@ fn an_image_sets_urls_resolve_against_the_base_url() {
         urls(&b.rare_inherited.cursor.images[0].image),
         ["http://example.test/dir/d.cur"]
     );
+}
+
+#[test]
+fn color4_mpc_selection_caret_and_parallel_parity() {
+    use std::sync::Arc;
+    use style::StylePool;
+
+    // 1. MPC must not serve stale cached colors when deferred `em` or `vw`
+    //    `calc()` changes between matched elements or viewport resizes.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           .c { background-color: oklch(calc(0.5 + (0.2 * sign(1em - 15px))) 0.1 120); \
+                color: rgb(calc(50% + (20% * sign(1vw - 8px))) 0 0); }\
+           .small { font-size: 10px; }\
+           .large { font-size: 20px; }\
+           #hi { color: oklch(0.6 0.2 150); caret-color: auto; }\
+           #hi::selection { color: color(display-p3 1 0 0); background-color: oklch(0.8 0.1 90); }\
+         </style>\
+         <div class=small><span id=s1 class=c></span><span id=s2 class=c></span></div>\
+         <div class=large><span id=l1 class=c></span></div>\
+         <div id=hi><span id=hi_child></span></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("s1"), "background-color").as_deref(),
+        Some("oklch(0.3 0.1 120)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("s2"), "background-color").as_deref(),
+        Some("oklch(0.3 0.1 120)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("l1"), "background-color").as_deref(),
+        Some("oklch(0.7 0.1 120)")
+    );
+    // `caret-color: auto` resolves to the extended `color` without clipping.
+    assert_eq!(
+        css::computed_value(&page.style("hi"), "caret-color").as_deref(),
+        Some("oklch(0.6 0.2 150)")
+    );
+    // `::selection` preserves extended colors and inherits them to children.
+    let hi_sel = page.style("hi").rare_inherited.highlight.clone().unwrap();
+    let child_sel = page
+        .style("hi_child")
+        .rare_inherited
+        .highlight
+        .clone()
+        .unwrap();
+    assert_eq!(hi_sel, child_sel);
+    assert_eq!(
+        hi_sel.color.resolve_css(&page.style("hi").color).space,
+        computed_style::ColorSpace::DisplayP3
+    );
+
+    // Viewport change must invalidate viewport-dependent color `calc()`.
+    assert!(page.set_viewport(gfx::SizeF::new(1000.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("s1"), "color").as_deref(),
+        Some("rgb(179, 0, 0)")
+    );
+    assert!(page.set_viewport(gfx::SizeF::new(400.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("s1"), "color").as_deref(),
+        Some("rgb(77, 0, 0)")
+    );
+    drop(page);
+
+    // 2. 4-thread parallel style calculation matches serial output above the
+    //    384-element parallel threshold for extended color spaces.
+    let mut html = String::from(
+        "<!DOCTYPE html><style>\
+           .p0 { color: oklch(0.65 0.2 140); background-color: lab(55 30 -20); }\
+           .p1 { color: color(display-p3 0.9 0.2 0.1 / 0.75); background-color: hwb(120 30% 50%); }\
+           .p2 { color: hsl(210 none 50%); background-color: oklch(calc(0.4 + (0.1 * sign(1em - 12px))) 0.15 260); }\
+         </style><div>",
+    );
+    for i in 0..420 {
+        html.push_str(&format!("<span id=n{i} class=p{}></span>", i % 3));
+    }
+    html.push_str("</div>");
+    let mut serial = Page::new(&html);
+    let expected: Vec<(String, String)> = (0..420)
+        .map(|i| {
+            let st = serial.style(&format!("n{i}"));
+            (
+                css::computed_value(&st, "color").unwrap(),
+                css::computed_value(&st, "background-color").unwrap(),
+            )
+        })
+        .collect();
+    drop(serial);
+
+    let mut parallel = Page::parsed(&html);
+    parallel.engine.set_pool(Some(Arc::new(StylePool::new(4))));
+    parallel.restyle();
+    for (i, (exp_c, exp_bg)) in expected.iter().enumerate() {
+        let st = parallel.style(&format!("n{i}"));
+        assert_eq!(
+            css::computed_value(&st, "color").as_deref(),
+            Some(exp_c.as_str())
+        );
+        assert_eq!(
+            css::computed_value(&st, "background-color").as_deref(),
+            Some(exp_bg.as_str())
+        );
+    }
 }

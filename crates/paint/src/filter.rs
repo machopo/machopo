@@ -22,23 +22,24 @@ pub(crate) fn image_filter(style: &ComputedStyle) -> Option<ImageFilter> {
 }
 
 fn one(function: &FilterFunction, style: &ComputedStyle) -> ImageFilter {
-    match *function {
-        FilterFunction::Blur(sigma) => ImageFilter::Blur { sigma },
+    match function {
+        FilterFunction::Blur(sigma) => ImageFilter::Blur { sigma: *sigma },
         // Its blur a radius, as a box shadow's: half of it is the sigma.
         FilterFunction::DropShadow(shadow) => ImageFilter::DropShadow {
             offset: (shadow.x, shadow.y),
             sigma: shadow.blur / 2.0,
-            color: style.resolve(shadow.color),
+            color: style.resolve(&shadow.color),
             shadow_only: false,
         },
-        FilterFunction::Brightness(a) => ImageFilter::ColorMatrix(scale_rgb(a, 0.0)),
-        FilterFunction::Contrast(a) => ImageFilter::ColorMatrix(scale_rgb(a, 0.5 - 0.5 * a)),
-        FilterFunction::Grayscale(a) => ImageFilter::ColorMatrix(grayscale(1.0 - a)),
-        FilterFunction::Sepia(a) => ImageFilter::ColorMatrix(sepia(1.0 - a)),
-        FilterFunction::Saturate(a) => ImageFilter::ColorMatrix(saturate(a)),
-        FilterFunction::HueRotate(degrees) => ImageFilter::ColorMatrix(hue_rotate(degrees)),
-        FilterFunction::Invert(a) => ImageFilter::ColorMatrix(invert(a)),
+        FilterFunction::Brightness(a) => ImageFilter::ColorMatrix(scale_rgb(*a, 0.0)),
+        FilterFunction::Contrast(a) => ImageFilter::ColorMatrix(scale_rgb(*a, 0.5 - 0.5 * *a)),
+        FilterFunction::Grayscale(a) => ImageFilter::ColorMatrix(grayscale(1.0 - *a)),
+        FilterFunction::Sepia(a) => ImageFilter::ColorMatrix(sepia(1.0 - *a)),
+        FilterFunction::Saturate(a) => ImageFilter::ColorMatrix(saturate(*a)),
+        FilterFunction::HueRotate(degrees) => ImageFilter::ColorMatrix(hue_rotate(*degrees)),
+        FilterFunction::Invert(a) => ImageFilter::ColorMatrix(invert(*a)),
         FilterFunction::Opacity(a) => {
+            let a = *a;
             let mut m = IDENTITY;
             m[18] = a;
             ImageFilter::ColorMatrix(m)

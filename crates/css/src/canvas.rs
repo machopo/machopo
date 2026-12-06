@@ -4,7 +4,9 @@
 //! and `wordSpacing`.
 
 use base::numerics::saturated_cast;
-use computed_style::{CanvasFont, ComputedStyle, FontStyle, FontVariantCaps};
+use computed_style::{
+    CanvasFont, ComputedColor, ComputedStyle, FontStyle, FontVariantCaps, StyleColor,
+};
 use cssparser::{Parser, ParserInput, Token};
 use gfx::Color;
 
@@ -16,10 +18,42 @@ use crate::values::{
 
 /// A canvas color as it is set: a color, or `currentcolor`, which the
 /// context resolves against its canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasColor {
-    Color(Color),
+    Color(ComputedColor),
     CurrentColor,
+}
+
+fn specified_to_canvas_color(
+    color: SpecifiedColor,
+    system_colors: &gfx::SystemColors,
+) -> CanvasColor {
+    match color {
+        SpecifiedColor::CurrentColor => CanvasColor::CurrentColor,
+        SpecifiedColor::Named(named) => CanvasColor::Color(ComputedColor::Rgba(named.color())),
+        SpecifiedColor::Rgba(color) => CanvasColor::Color(ComputedColor::Rgba(color)),
+        SpecifiedColor::System(system) => {
+            CanvasColor::Color(ComputedColor::Rgba(system.color(system_colors)))
+        }
+        SpecifiedColor::Extended(ext) => {
+            let cx = ComputeContext {
+                font_size: CanvasFont::default().size,
+                parent_font_size: CanvasFont::default().size,
+                root_font_size: 16.0,
+                em_used: None,
+                viewport: None,
+                system_colors,
+                link_colors: crate::values::TextLinkColors::DEFAULT,
+            };
+            match ext.compute(&cx) {
+                StyleColor::CurrentColor => CanvasColor::CurrentColor,
+                StyleColor::Rgba(rgba) => CanvasColor::Color(ComputedColor::Rgba(rgba)),
+                StyleColor::Extended(resolved) => CanvasColor::Color(ComputedColor::from_css(
+                    resolved.resolve_css(&ComputedColor::BLACK),
+                )),
+            }
+        }
+    }
 }
 
 /// `text` as a CSS `<color>` or `currentcolor`, white space around it
@@ -27,16 +61,11 @@ pub enum CanvasColor {
 /// is anything else (the context keeps the color it has).
 pub fn parse_canvas_color(text: &str, system_colors: &gfx::SystemColors) -> Option<CanvasColor> {
     if let Some(color) = parse_simple_color(text) {
-        let fast = match color {
-            SpecifiedColor::CurrentColor => CanvasColor::CurrentColor,
-            SpecifiedColor::Named(named) => CanvasColor::Color(named.color()),
-            SpecifiedColor::Rgba(color) => CanvasColor::Color(color),
-            SpecifiedColor::System(system) => CanvasColor::Color(system.color(system_colors)),
-        };
+        let fast = specified_to_canvas_color(color, system_colors);
         #[cfg(debug_assertions)]
         assert_eq!(
-            Some(fast),
-            parse_canvas_color_slow(text, system_colors),
+            Some(&fast),
+            parse_canvas_color_slow(text, system_colors).as_ref(),
             "parse_simple_color diverged from cssparser for canvas color {text:?}"
         );
         return Some(fast);
@@ -49,12 +78,7 @@ fn parse_canvas_color_slow(text: &str, system_colors: &gfx::SystemColors) -> Opt
     let mut parser = Parser::new(&mut input);
     let color = parse_style_color(&mut parser).ok()?;
     parser.expect_exhausted().ok()?;
-    Some(match color {
-        SpecifiedColor::CurrentColor => CanvasColor::CurrentColor,
-        SpecifiedColor::Named(named) => CanvasColor::Color(named.color()),
-        SpecifiedColor::Rgba(color) => CanvasColor::Color(color),
-        SpecifiedColor::System(system) => CanvasColor::Color(system.color(system_colors)),
-    })
+    Some(specified_to_canvas_color(color, system_colors))
 }
 
 /// What `currentcolor` is for a canvas whose `style` attribute is
@@ -65,25 +89,33 @@ fn parse_canvas_color_slow(text: &str, system_colors: &gfx::SystemColors) -> Opt
 pub fn canvas_current_color(
     style_attribute: Option<&str>,
     system_colors: &gfx::SystemColors,
-) -> Color {
+) -> ComputedColor {
     let declared = style_attribute
         .map(|css| crate::CssPropertyValueSet::parse(css).property_value("color"))
         .unwrap_or_default();
     match parse_canvas_color(&declared, system_colors) {
         Some(CanvasColor::Color(color)) => color,
-        _ => Color::BLACK,
+        _ => ComputedColor::BLACK,
     }
 }
 
-/// HTML's "serialization of a color" for the 2D context: `#rrggbb` in
-/// lowercase when opaque, otherwise `rgba(r, g, b, a)`, the alpha the
-/// shortest number that comes back to the same byte.
-pub fn serialize_canvas_color(color: Color) -> String {
-    let Color { r, g, b, a } = color;
-    if a == u8::MAX {
-        return format!("#{r:02x}{g:02x}{b:02x}");
+/// HTML's "serialization of a color" for the 2D context: legacy sRGB uses
+/// `#rrggbb` in lowercase when opaque or `rgba(r, g, b, a)` otherwise;
+/// non-legacy colors and colors containing `none` serialize per CSS Color 4.
+pub fn serialize_canvas_color(color: &ComputedColor) -> String {
+    match color {
+        ComputedColor::Rgba(Color { r, g, b, a }) => {
+            if *a == u8::MAX {
+                return format!("#{r:02x}{g:02x}{b:02x}");
+            }
+            format!("rgba({r}, {g}, {b}, {})", crate::computed::alpha_to_css(*a))
+        }
+        ComputedColor::Extended(ext) => {
+            let mut out = String::new();
+            crate::color::write_css_color(&mut out, &ext.color);
+            out
+        }
     }
-    format!("rgba({r}, {g}, {b}, {})", crate::computed::alpha_to_css(a))
 }
 
 /// A canvas's `font` as it is set (`CSSParser::ParseFont`): the `font`
@@ -232,11 +264,15 @@ mod tests {
     fn a_canvas_color_is_a_whole_css_color() {
         assert_eq!(
             parse_canvas_color(" #0F0 ", &gfx::SystemColors::DEFAULT),
-            Some(CanvasColor::Color(Color::rgb(0, 255, 0)))
+            Some(CanvasColor::Color(ComputedColor::Rgba(Color::rgb(
+                0, 255, 0
+            ))))
         );
         assert_eq!(
             parse_canvas_color("rgba(1, 2, 3, 0.5)", &gfx::SystemColors::DEFAULT),
-            Some(CanvasColor::Color(Color::rgba(1, 2, 3, 128)))
+            Some(CanvasColor::Color(ComputedColor::Rgba(Color::rgba(
+                1, 2, 3, 128
+            ))))
         );
         assert_eq!(
             parse_canvas_color("CurrentColor", &gfx::SystemColors::DEFAULT),
@@ -244,11 +280,13 @@ mod tests {
         );
         assert_eq!(
             parse_canvas_color("transparent", &gfx::SystemColors::DEFAULT),
-            Some(CanvasColor::Color(Color::TRANSPARENT))
+            Some(CanvasColor::Color(ComputedColor::TRANSPARENT))
         );
         assert_eq!(
             parse_canvas_color("ReBeCcApUrPlE", &gfx::SystemColors::DEFAULT),
-            Some(CanvasColor::Color(Color::rgb(102, 51, 153)))
+            Some(CanvasColor::Color(ComputedColor::Rgba(Color::rgb(
+                102, 51, 153
+            ))))
         );
         let custom_system = gfx::SystemColors {
             canvas_text: Color::rgb(12, 34, 56),
@@ -256,11 +294,15 @@ mod tests {
         };
         assert_eq!(
             parse_canvas_color("CanvasText", &custom_system),
-            Some(CanvasColor::Color(Color::rgb(12, 34, 56)))
+            Some(CanvasColor::Color(ComputedColor::Rgba(Color::rgb(
+                12, 34, 56
+            ))))
         );
         assert_eq!(
             parse_canvas_color("rgb(10 20 30 / 50%)", &gfx::SystemColors::DEFAULT),
-            Some(CanvasColor::Color(Color::rgba(10, 20, 30, 128)))
+            Some(CanvasColor::Color(ComputedColor::Rgba(Color::rgba(
+                10, 20, 30, 128
+            ))))
         );
         assert_eq!(
             parse_canvas_color("red blue", &gfx::SystemColors::DEFAULT),
@@ -277,31 +319,34 @@ mod tests {
     fn current_color_is_the_inline_styles_color_or_black() {
         assert_eq!(
             canvas_current_color(Some("color: #0f0; width: 1px"), &gfx::SystemColors::DEFAULT),
-            Color::rgb(0, 255, 0)
+            ComputedColor::Rgba(Color::rgb(0, 255, 0))
         );
         assert_eq!(
             canvas_current_color(Some("width: 1px"), &gfx::SystemColors::DEFAULT),
-            Color::BLACK
+            ComputedColor::BLACK
         );
         assert_eq!(
             canvas_current_color(Some("color: currentcolor"), &gfx::SystemColors::DEFAULT),
-            Color::BLACK
+            ComputedColor::BLACK
         );
         assert_eq!(
             canvas_current_color(None, &gfx::SystemColors::DEFAULT),
-            Color::BLACK
+            ComputedColor::BLACK
         );
     }
 
     #[test]
     fn opaque_colors_serialize_as_hex() {
-        assert_eq!(serialize_canvas_color(Color::rgb(255, 0, 170)), "#ff00aa");
         assert_eq!(
-            serialize_canvas_color(Color::rgba(1, 2, 3, 128)),
+            serialize_canvas_color(&ComputedColor::Rgba(Color::rgb(255, 0, 170))),
+            "#ff00aa"
+        );
+        assert_eq!(
+            serialize_canvas_color(&ComputedColor::Rgba(Color::rgba(1, 2, 3, 128))),
             "rgba(1, 2, 3, 0.5)"
         );
         assert_eq!(
-            serialize_canvas_color(Color::TRANSPARENT),
+            serialize_canvas_color(&ComputedColor::TRANSPARENT),
             "rgba(0, 0, 0, 0)"
         );
     }

@@ -1202,7 +1202,8 @@ fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
         .highlight
         .as_ref()
         .unwrap()
-        .color;
+        .color
+        .clone();
     assert_eq!(
         sel_active,
         computed_style::StyleColor::Rgba(gfx::Color::rgba(0, 0, 255, 255))
@@ -1219,7 +1220,8 @@ fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
         .highlight
         .as_ref()
         .unwrap()
-        .background_color;
+        .background_color
+        .clone();
     assert_eq!(
         sel_inactive,
         computed_style::StyleColor::Rgba(gfx::Color::rgba(1, 2, 3, 255))

@@ -406,7 +406,7 @@ fn paint_flags(
 ) -> Option<PaintFlags> {
     let color = match (paint, server) {
         (SvgPaint::None, _) => return None,
-        (SvgPaint::Color(color), _) => style.resolve(*color),
+        (SvgPaint::Color(color), _) => style.resolve(color),
         (SvgPaint::Url(..), Some(SvgPaintServer::None)) => return None,
         (SvgPaint::Url(..), Some(SvgPaintServer::Color(color))) => *color,
         (SvgPaint::Url(..), Some(SvgPaintServer::Gradient(gradient))) => {
@@ -423,7 +423,7 @@ fn paint_flags(
             });
         }
         (SvgPaint::Url(_, fallback), None) => match fallback {
-            SvgPaintFallback::Color(color) => style.resolve(*color),
+            SvgPaintFallback::Color(color) => style.resolve(color),
             SvgPaintFallback::None | SvgPaintFallback::Absent => return None,
         },
     };

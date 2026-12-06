@@ -4696,7 +4696,7 @@ mod style_difference_tests {
             StyleDifference::Paint
         );
         assert_eq!(
-            diff_after(|s| s.color = gfx::Color::rgb(9, 8, 7)),
+            diff_after(|s| s.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(9, 8, 7))),
             StyleDifference::Paint
         );
         assert_eq!(diff_after(|s| s.opacity = 0.5), StyleDifference::Paint);

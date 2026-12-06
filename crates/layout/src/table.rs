@@ -3149,10 +3149,10 @@ impl BoxTree {
                 let color = edge.style.as_deref().map_or(gfx::Color::TRANSPARENT, |s| {
                     let c = &s.border.color;
                     s.resolve(match edge.side {
-                        EdgeSide::Top => c.top,
-                        EdgeSide::Right => c.right,
-                        EdgeSide::Bottom => c.bottom,
-                        EdgeSide::Left | EdgeSide::DoNotFill => c.left,
+                        EdgeSide::Top => &c.top,
+                        EdgeSide::Right => &c.right,
+                        EdgeSide::Bottom => &c.bottom,
+                        EdgeSide::Left | EdgeSide::DoNotFill => &c.left,
                     })
                 });
                 CollapsedBorder {

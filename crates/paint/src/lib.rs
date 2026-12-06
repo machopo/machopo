@@ -1867,13 +1867,13 @@ impl Painter<'_> {
             || body.is_some_and(|body| layout::applies_any_containment(&body.style));
         let canvas_source = root
             .filter(|root| {
-                root.style.resolve(root.style.background_color).a != 0
+                root.style.resolve(&root.style.background_color).a != 0
                     || root.style.has_background_image()
             })
             .or(body.filter(|_| !contained));
         if is_root {
             self.artifact.canvas_background = canvas_source
-                .map(|source| source.style.resolve(source.style.background_color))
+                .map(|source| source.style.resolve(&source.style.background_color))
                 .filter(|color| color.a != 0);
         }
         // A child frame's document has its own canvas, inside a document
@@ -2876,7 +2876,7 @@ impl Painter<'_> {
         let (left, top) = (snap_to(origin.x + x, dsf), snap_to(origin.y + top, dsf));
         let bottom = snap_to(origin.y + bottom, dsf);
         let rect = RectF::new(left, top, 1.0, bottom - top);
-        let color = style.rare_inherited.caret_color.resolve(style.color);
+        let color = style.rare_inherited.caret_color.resolve(&style.color);
         let op = PaintOp::DrawRect {
             rect,
             flags: PaintFlags::fill(color),
@@ -3030,7 +3030,7 @@ impl Painter<'_> {
             return;
         }
         let dsf = self.pre.device_scale_factor;
-        let color = style.resolve(style.rare.outline_color);
+        let color = style.resolve(&style.rare.outline_color);
         let offset = snap_to(style.rare.outline_offset, dsf);
         let edge = RRectF::new(snap(rect, dsf), radii).spread(offset);
         let mut ring = |inner: RRectF, outer: RRectF, color: Color| {
@@ -3128,7 +3128,7 @@ impl Painter<'_> {
             .rev()
             .filter(|s| s.inset == inset)
         {
-            let color = style.resolve(shadow.color);
+            let color = style.resolve(&shadow.color);
             if color.a == 0 {
                 continue;
             }
@@ -3283,7 +3283,7 @@ impl Painter<'_> {
                 glyphs: ids,
                 positions,
                 rotations: Arc::default(),
-                flags: PaintFlags::fill(style.resolve(style.rare_inherited.text_fill_color)),
+                flags: PaintFlags::fill(style.resolve(&style.rare_inherited.text_fill_color)),
                 embolden: run.embolden(),
                 skew: run.skew(),
                 variations: run.variations().clone(),
@@ -3300,14 +3300,14 @@ impl Painter<'_> {
             DisplayItemKind::Text,
             std::slice::from_ref(&glyphs),
             shadows,
-            style.color,
+            style.color.to_srgb(),
         );
         self.text_shadows(
             item,
             DisplayItemKind::TextDecoration,
             &under_over,
             shadows,
-            style.color,
+            style.color.to_srgb(),
         );
         // The text and its decorations as they are outside the selection
         // only (its shadows aren't cut: Chrome 152 shows them under a
@@ -3333,7 +3333,7 @@ impl Painter<'_> {
             DisplayItemKind::TextDecoration,
             &through,
             shadows,
-            style.color,
+            style.color.to_srgb(),
         );
         for (op, visual_rect) in through {
             let kind = DisplayItemKind::TextDecoration;
@@ -3355,10 +3355,9 @@ impl Painter<'_> {
             let own = highlight.map(|highlight| AppliedTextDecoration {
                 lines: highlight.text_decoration_line,
                 style: highlight.text_decoration_style,
-                color: match highlight.text_decoration_color {
-                    computed_style::StyleColor::CurrentColor => selected.text,
-                    computed_style::StyleColor::Rgba(color) => color,
-                },
+                color: highlight
+                    .text_decoration_color
+                    .resolve_srgb(&computed_style::ComputedColor::Rgba(selected.text)),
                 thickness: highlight.text_decoration_thickness,
                 underline_offset: highlight.text_underline_offset,
             });
@@ -3530,14 +3529,10 @@ impl Painter<'_> {
         );
         let (background, text) = match &style.rare_inherited.highlight {
             Some(highlight) if highlight.author_colors => {
-                let color = match highlight.color {
-                    computed_style::StyleColor::CurrentColor => style.color,
-                    computed_style::StyleColor::Rgba(color) => color,
-                };
-                let background = match highlight.background_color {
-                    computed_style::StyleColor::CurrentColor => color,
-                    computed_style::StyleColor::Rgba(background) => background,
-                };
+                let color = highlight.color.resolve_srgb(&style.color);
+                let background = highlight
+                    .background_color
+                    .resolve_srgb(&computed_style::ComputedColor::Rgba(color));
                 (background, color)
             }
             _ => {
@@ -3644,17 +3639,17 @@ impl Painter<'_> {
         state: PropertyTreeState,
     ) {
         let dsf = self.pre.device_scale_factor;
-        let side = |width: f32, border_style, color| BorderSide {
+        let side = |width: f32, border_style, color: &computed_style::StyleColor| BorderSide {
             width: snap_border_width(width, dsf),
             style: border_style,
             color: style.resolve(color),
         };
         let (s, c) = (&style.border.style, &style.border.color);
         let sides = [
-            side(width.top, s.top, c.top),
-            side(width.right, s.right, c.right),
-            side(width.bottom, s.bottom, c.bottom),
-            side(width.left, s.left, c.left),
+            side(width.top, s.top, &c.top),
+            side(width.right, s.right, &c.right),
+            side(width.bottom, s.bottom, &c.bottom),
+            side(width.left, s.left, &c.left),
         ];
         let outer = RRectF::new(snap(rect, dsf), radii);
         self.border_ring(
@@ -3871,7 +3866,7 @@ impl Painter<'_> {
             None => geometry.rrect(clip, dsf),
         };
         let color_area = area(bottom.clip);
-        let color = style.resolve(style.background_color);
+        let color = style.resolve(&style.background_color);
         if color_area.is_rect() {
             self.fill(client, kind, color_area.rect, color, state);
         } else {
@@ -4230,14 +4225,14 @@ impl BoxGeometry {
         let w = |width: f32| snap_border_width(width, dsf);
         let b = &self.border;
         let sides = [
-            (b.top, style.border.style.top, style.border.color.top),
-            (b.right, style.border.style.right, style.border.color.right),
+            (b.top, style.border.style.top, &style.border.color.top),
+            (b.right, style.border.style.right, &style.border.color.right),
             (
                 b.bottom,
                 style.border.style.bottom,
-                style.border.color.bottom,
+                &style.border.color.bottom,
             ),
-            (b.left, style.border.style.left, style.border.color.left),
+            (b.left, style.border.style.left, &style.border.color.left),
         ];
         !RRectF::new(snap(self.border_box, dsf), self.radii).is_rect()
             && sides.iter().all(|&(width, border_style, color)| {

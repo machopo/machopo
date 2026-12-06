@@ -250,7 +250,7 @@ pub fn composite(data: &mut CanvasData, matrix: [f64; 6], ops: Vec<PaintOp>, opa
                 clamp_f32(state.shadow_offset.1),
             ),
             clamp_f32(state.shadow_blur / 2.0),
-            state.shadow_color,
+            state.shadow_color.to_srgb(),
         )
     });
     let drop_shadow = |shadow_only| {
@@ -782,10 +782,10 @@ pub fn gradient_shader(kind: CanvasGradientKind, stops: &[CanvasColorStop]) -> P
     let mut shader_stops = Vec::with_capacity(stops.len().saturating_add(2));
     match stops.first() {
         None => shader_stops.push(stop(0.0, Color::TRANSPARENT)),
-        Some(first) if first.offset > 0.0 => shader_stops.push(stop(0.0, first.color)),
+        Some(first) if first.offset > 0.0 => shader_stops.push(stop(0.0, first.color.to_srgb())),
         Some(_) => {}
     }
-    shader_stops.extend(stops.iter().map(|s| stop(s.offset, s.color)));
+    shader_stops.extend(stops.iter().map(|s| stop(s.offset, s.color.to_srgb())));
     let last = *shader_stops.last().expect("a stop at least");
     if last.offset < 1.0 {
         shader_stops.push(GradientStop {
