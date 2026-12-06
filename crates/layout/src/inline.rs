@@ -106,10 +106,14 @@ struct StretchStart {
     /// end.
     unspaced: bool,
     /// Its style wraps: a stretch takes each of the text's line break
-    /// opportunities for a place the line may end.
+    /// opportunities for a place the line may end. One that doesn't takes
+    /// none of them (Blink's `LineBreaker::HandleText` takes all of an
+    /// item that isn't `auto_wrap_`).
     wraps: bool,
-    /// The cluster before it wrapped too: a line doesn't end between one
-    /// that doesn't and the next.
+    /// The cluster before it wrapped. A stretch is of clusters that wrap
+    /// after one that does, or of ones that don't after one that doesn't:
+    /// where the two meet a line may end before a cluster that doesn't
+    /// wrap, and not before one that does.
     after_wrap: bool,
     /// It follows an open tag that took the opportunity before it, to stay
     /// with it.
@@ -124,8 +128,7 @@ impl StretchStart {
     fn takes_stretch(self) -> bool {
         !self.stopped_the_last
             && self.unspaced
-            && self.wraps
-            && self.after_wrap
+            && self.wraps == self.after_wrap
             && !self.glued
             && self.after_soft_hyphen == SoftHyphens::Break
     }
@@ -1232,6 +1235,7 @@ impl InlineLayout {
                             })
                             .takes_stretch()
                         {
+                            let wraps = style.wrap;
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
                             if at.byte() >= measured_until {
@@ -1259,7 +1263,7 @@ impl InlineLayout {
                                     .before_cluster(
                                         cluster.is_grapheme_start,
                                         cluster.breaks_before,
-                                        true,
+                                        wraps,
                                     )
                                     .at_the_narrowest(anywhere)
                                     .is_some()
@@ -1281,7 +1285,7 @@ impl InlineLayout {
                                 if cluster.byte() >= measured_until {
                                     running_max += cluster.advance;
                                 }
-                                if can_hang && cluster.is_space && !break_spaces {
+                                if can_hang && cluster.is_space && wraps && !break_spaces {
                                     running_hanging += cluster.advance;
                                     hangs_conditionally = true;
                                 } else {
@@ -1801,12 +1805,20 @@ impl InlineLayout {
             self.shaped
                 .clusters(at..self.shaped.runs[last_run].clusters().end)
         };
+        // A style that doesn't wrap has nowhere in it a line ends, and no
+        // space of it hangs: all of the stretch is taken, as if it fitted,
+        // and looked at after.
+        let wraps = style.wrap;
         let found = after.plain_stretch(
             &self.text,
             trial.styles.end(),
             LineRoom {
                 advance: trial.state.advance,
-                max_advance: trial.max_advance,
+                max_advance: if wraps {
+                    trial.max_advance
+                } else {
+                    f32::INFINITY
+                },
                 after_space: trial.state.wrap.prev_was_break_space,
                 break_spaces: style.break_spaces,
                 breaks_words: style.overflow_wrap != OverflowWrap::Normal,
@@ -1815,6 +1827,15 @@ impl InlineLayout {
         #[cfg(debug_assertions)]
         {
             *trial.near_room |= found.near_room;
+            if !wraps {
+                // No fewer bytes than clusters.
+                let count = found
+                    .stop
+                    .map_or(self.text.len(), |(stop, _)| stop.byte())
+                    .saturating_sub(at.byte());
+                *trial.near_room |= (found.advance - trial.max_advance).abs()
+                    <= text::sums_apart(found.advance, count);
+            }
         }
         // The clusters up to `to` not taken yet, each run's as its own
         // slice, leaving the line at `advance`.
@@ -1848,7 +1869,7 @@ impl InlineLayout {
         // ones before it are: the line's state takes the stretch up to
         // each, and is kept as it is there.
         for (mark, is_opportunity) in [(found.last_break, true), (found.last_in_word, false)] {
-            let Some(before) = mark else {
+            let Some(before) = mark.filter(|_| wraps) else {
                 continue;
             };
             take(&mut trial.state, before.at, before.advance);
@@ -1883,6 +1904,11 @@ impl InlineLayout {
         ));
         take(&mut trial.state, stop, found.advance);
         trial.state.wrap.prev_was_break_space = found.after_space;
+        if !wraps && found.advance > trial.max_advance {
+            // Past the room: the line ends where it could before the
+            // stretch, or goes on past it.
+            trial.end_before_overflow()?;
+        }
         // The cluster the stretch started with is in this style, so it only
         // stops there for what that cluster is.
         trial.on_its_own = found.end == PlainEnd::NotPlain || stop == at;
@@ -3382,12 +3408,15 @@ mod tests {
         let after = ahem("a aaaaaaaaaa bb", test_span(10.0));
         assert_eq!(end(&after, Some(35.0)), (0, 4, Some(2)));
 
-        // Text that doesn't wrap goes a cluster at a time.
+        // Text that doesn't wrap is taken at once too, after its first
+        // cluster (a line may end before that one, after text that wraps):
+        // nowhere in it a line ends, in whatever room.
         let nowrap = SpanStyle {
             wrap: false,
             ..test_span(10.0)
         };
-        assert_eq!(end(&ahem("aaa bbb", nowrap), None), (7, 7, None));
+        assert_eq!(end(&ahem("aaa bbb", nowrap.clone()), None), (1, 7, None));
+        assert_eq!(end(&ahem("aaa bbb", nowrap), Some(35.0)), (1, 7, None));
 
         // A space that `break-spaces` keeps takes room: it fits in 45px and
         // the line ends after it; in 35px it doesn't, and with nowhere to
@@ -3490,6 +3519,62 @@ mod tests {
             .map(|at| layout.shaped.index_for_testing(at))
     }
 
+    /// Text that doesn't wrap is taken a stretch at a time too: none of the
+    /// text's opportunities in it ends a line, no space of it hangs, and a
+    /// line it doesn't fit ends where it could before it. Where it meets
+    /// text that wraps, a cluster is taken on its own: a line may end
+    /// before the first that doesn't wrap, and not before the first that
+    /// does.
+    #[test]
+    fn text_that_does_not_wrap_is_taken_at_once() {
+        let nowrap = SpanStyle {
+            wrap: false,
+            ..test_span(10.0)
+        };
+        let end = |text: &str, first: &SpanStyle, second: &SpanStyle, at: usize, room: f32| {
+            let layout = two_styles(text, first.clone(), second.clone(), at);
+            (singly(&layout, Some(room)).0, end_of(&layout, room))
+        };
+        let wraps = test_span(10.0);
+        // "aa bb cc" fits after "a ", in just the room for it too: the
+        // line ends with the text.
+        assert_eq!(end("a aa bb cc", &wraps, &nowrap, 2, 105.0), (1, None));
+        assert_eq!(
+            end("a aa bb cc", &wraps, &nowrap, 2, 100.0 - BREAK_TOLERANCE),
+            (1, None)
+        );
+        // It doesn't in 95px, nor "aa bb" in 65px: the line ends before
+        // all of it, at none of its spaces.
+        assert_eq!(end("a aa bb cc", &wraps, &nowrap, 2, 95.0), (1, Some(2)));
+        assert_eq!(end("a aa bb cc", &wraps, &nowrap, 2, 65.0), (1, Some(2)));
+        // With nowhere to end before it, the line goes on past its room.
+        assert_eq!(end("aaa bb cc", &nowrap, &nowrap, 2, 35.0), (1, None));
+        // Its space takes room at the end of a line as its letters do:
+        // "a bb" fits in 45px, the space after doesn't.
+        assert_eq!(end("a bb ", &wraps, &nowrap, 2, 45.0), (1, Some(2)));
+        assert_eq!(end("a bb ", &wraps, &wraps, 2, 45.0), (0, None));
+        // No line ends before the first cluster that wraps after one that
+        // doesn't, whatever the text has there: "bbbb" overflows.
+        // (With nowhere to end, the rest of it goes a cluster at a time.)
+        assert_eq!(end("aa bbbb", &nowrap, &wraps, 3, 45.0), (5, None));
+        // Nor inside a word of it, where `overflow-wrap` would have one.
+        let breaks_words = SpanStyle {
+            overflow_wrap: OverflowWrap::BreakWord,
+            ..nowrap.clone()
+        };
+        assert_eq!(
+            end("aaaaaa", &breaks_words, &breaks_words, 3, 35.0),
+            (1, None)
+        );
+
+        // Measured, it is all one piece, its spaces too.
+        let layout = two_styles("a aa bb ", wraps.clone(), nowrap.clone(), 2);
+        let (mut at_once, mut each) = (0, 0);
+        let widths = layout.content_widths_by(0.0, true, &mut at_once);
+        assert_eq!(widths, layout.content_widths_by(0.0, false, &mut each));
+        assert_eq!((widths, at_once, each), ((60.0, 80.0), 1, 8));
+    }
+
     /// A stretch that fits leaves the line the places it could end at: the
     /// last opportunity, and the last place inside a word after it. What
     /// follows, in a style that doesn't wrap, ends the line there when it
@@ -3512,19 +3597,19 @@ mod tests {
                 .map(|at| layout.shaped.index_for_testing(at));
             (at_once, cluster)
         };
-        // "aaaa" fits, "bb" after it doesn't: the line ends inside "aaaa",
-        // before its last letter. The two `b`s are taken on their own.
-        assert_eq!(end("aaaabbbb", breaks_words.clone(), 4, 55.0), (2, Some(3)));
+        // "aaaa" fits, "bbbb" after it doesn't: the line ends inside "aaaa",
+        // before its last letter. The first `b` is taken on its own.
+        assert_eq!(end("aaaabbbb", breaks_words.clone(), 4, 55.0), (1, Some(3)));
         // With an opportunity before, there: after "a ".
-        assert_eq!(end("a aabbbb", breaks_words.clone(), 4, 55.0), (2, Some(2)));
-        assert_eq!(end("a aabbbb", test_span(10.0), 4, 55.0), (2, Some(2)));
+        assert_eq!(end("a aabbbb", breaks_words.clone(), 4, 55.0), (1, Some(2)));
+        assert_eq!(end("a aabbbb", test_span(10.0), 4, 55.0), (1, Some(2)));
         // An opportunity after a place inside a word: at the opportunity.
         assert_eq!(
             end("aaa abbbb", breaks_words.clone(), 5, 65.0),
-            (2, Some(4))
+            (1, Some(4))
         );
         // Without `overflow-wrap`, and no opportunity, nowhere.
-        assert_eq!(end("aaaabbbb", test_span(10.0), 4, 55.0), (4, None));
+        assert_eq!(end("aaaabbbb", test_span(10.0), 4, 55.0), (1, None));
         // A word that goes on in a style with `overflow-wrap` and doesn't
         // fit: the line ends at the opportunity before the word, not
         // inside it.
@@ -3551,8 +3636,8 @@ mod tests {
             break_spaces: true,
             ..test_span(10.0)
         };
-        assert_eq!(end("aa )bbb", break_spaces.clone(), 3, 45.0), (2, Some(3)));
-        assert_eq!(end("aa )bbb", test_span(10.0), 3, 45.0), (4, None));
+        assert_eq!(end("aa )bbb", break_spaces.clone(), 3, 45.0), (1, Some(3)));
+        assert_eq!(end("aa )bbb", test_span(10.0), 3, 45.0), (1, None));
     }
 
     /// A stretch ends where its style does, in the middle of a run too:
@@ -3565,10 +3650,11 @@ mod tests {
         };
         let layout = two_styles("aaa bbb ccc", test_span(10.0), nowrap, 4);
         // "aaa bbb " fits in 80px and "c" doesn't: the line ends before
-        // "bbb", the only opportunity. The four clusters in the wrapping
-        // style are taken at once.
+        // "bbb", the only opportunity. Each style's clusters are taken at
+        // once, but for the first that doesn't wrap, which the line may
+        // end before.
         let (at_once, each, token) = singly(&layout, Some(80.0));
-        assert_eq!((at_once, each), (5, 9));
+        assert_eq!((at_once, each), (1, 9));
         assert_eq!(
             token
                 .cluster_index
@@ -3578,7 +3664,7 @@ mod tests {
         let (mut at_once, mut each) = (0, 0);
         let widths = layout.content_widths_by(0.0, true, &mut at_once);
         assert_eq!(widths, layout.content_widths_by(0.0, false, &mut each));
-        assert_eq!((widths, at_once, each), ((70.0, 110.0), 7, 11));
+        assert_eq!((widths, at_once, each), ((70.0, 110.0), 1, 11));
     }
 
     /// Before a cluster a line may end at an opportunity of the text or
@@ -3795,7 +3881,7 @@ mod tests {
             wrap: false,
             ..test_span(10.0)
         };
-        assert_eq!(widths("aaa bbbbb", nowrap), ((90.0, 90.0), 9, 9));
+        assert_eq!(widths("aaa bbbbb", nowrap), ((90.0, 90.0), 1, 9));
         // Every letter is a place to break with `overflow-wrap: anywhere`,
         // none more with `break-word`.
         let anywhere = SpanStyle {

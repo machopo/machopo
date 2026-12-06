@@ -124,7 +124,7 @@
 
 | 條件 | 現在為什麼逐個走 | Blink | 什麼時候處理 |
 | --- | --- | --- | --- |
-| 樣式不換行（斷行時 3% 的 cluster，剩下最多的） | 一段一段拿的那條寫成「找放不下的地方和最後能斷的地方」，沒有納入不必斷的文字 | 同一個斷行程式，不換行只是找不到斷行機會 | 第 4 段 |
+| 樣式不換行（斷行時 3% 的 cluster，剩下最多的） | 一段一段拿的那條寫成「找放不下的地方和最後能斷的地方」，沒有納入不必斷的文字 | 同一個斷行程式，不換行只是找不到斷行機會 | 第 4 段（4b 做了：整段當成放得下收進去，收完才看有沒有超出） |
 | tab、強制換行 | 是文字 run 裡的 cluster，含有它們的 run 不簡單 | 各自的 `kControl` item，文字的 item 裡沒有 | 第 5 段（重切 item 時） |
 | letter／word spacing | 讀的時候才加（`Cluster::spacing_delta`），位置表裡是沒加的寬度 | shaping 完加進 `ShapeResult`（`ApplySpacing`） | 第 5 段做完時看逐個走的還剩多少再決定 |
 | 有「沒有 glyph」的 cluster 的 run（shaper 拿掉 glyph 的可忽略字元：ZWJ、ZWNJ、U+200B、variation selector） | 建表時保守排除；表存得下（寬度 0） | 位置表每個字元一筆，都在 | 同上 |
@@ -163,7 +163,7 @@
   - **A**：一個斷行的程式加一個 mode（Blink 的做法；max-content 在 min-content 那一趟順便得到，我們現在沒有 atomic inline 的內容也已經是一趟）。少一份狀態機；風險是 min-content 的速度（Blink 為它另外有一個快的函式和「一開始就當成溢出」）。
   - **B**（選了，「已決定的事項」第 12 條）：留兩個函式，「一行能不能結束在這個東西前面」只寫一份（`WrapState`：兩邊原本各自維護的四個狀態，和 cluster、atomic inline、open tag 前面的三個問法），拿到答案之後做什麼各自寫。改動小；兩個迴圈還在。
 - min-content 改成在斷行機會之間讀位置表：試過，比逐個 cluster 走慢，撤掉（「已決定的事項」第 12 條）。
-- 不換行的樣式納入一段一段拿的那條（第 2 段留下來的）。
+- 不換行的樣式納入一段一段拿的那條（第 2 段留下來的）：做了，`StretchStart::takes_stretch` 的條件從「兩個都會換行」改成「兩個相同」，`text` 不用多一個模式。
 - 階段之間交接的型別（`PreparedItem`、`TrialLine`、`CommittedSlice`、`LaidOutLine`、`TextFragment`）各自寫明誰產生、誰讀，對上 Blink 的 `InlineItem`、`InlineItemResult`／`LineInfo`、`LogicalLineItem`、`FragmentItem`。
 
 ### 第 5 段：文字的 item 是一段樣式

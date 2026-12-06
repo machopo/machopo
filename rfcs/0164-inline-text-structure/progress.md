@@ -23,7 +23,7 @@
 | 4b. 階段之間交接的型別寫明誰產生、誰讀 | ✅ | 2026-12-07 |
 | 4b. min-content 的文字一個字一個字讀位置表 | 試過，比較慢，撤掉（「已決定的事項」第 12 條） | 2026-12-07 |
 | 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | ✅ | 2026-12-07 |
-| 4b. 不換行的樣式也一段一段拿 | | |
+| 4b. 不換行的樣式也一段一段拿 | ✅ | 2026-12-07 |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 長文走字詞快取 | | |
@@ -684,3 +684,18 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 | `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.3、52.9 | 23.3、52.7 | 0.0%、−0.3% |
 | `character_fallback` | 4.8（4.3–5.2） | 4.5（4.2–5.1） | −6.2%（這頁每次差很多） |
 
+## 4b：不換行的樣式也一段一段拿（2026-12-07）
+
+動手前：`StretchStart::takes_stretch` 要求樣式會換行、前一個 cluster 的也會，`white-space: nowrap`／`pre` 的文字逐個 cluster 走（第 2 段量到斷行 3.1%、量內容寬度 3.4% 的 cluster，逐個走的裡面最多的）。
+
+- 條件改成「這個 cluster 和前一個的樣式換不換行相同」。兩種交界的那一個 cluster 照舊逐個處理：會換行的後面第一個不換行的 cluster 前面可以結束一行，不換行的後面第一個會換行的不行，這兩條在 `WrapState::before_cluster`。
+- 斷行（`take_stretch`）：不換行的一段問 `Clusters::plain_stretch` 時房間給無限大，所以整段收進去；它找到的斷行機會不記；收完比一次行寬，超出就 `end_before_overflow`（退到這一段之前最後一個可以結束的地方，沒有就繼續溢出）。空白在無限大的房間裡不會掛出去，和逐個走時不換行的空白不掛一樣。`text` 沒有改。
+- 量內容寬度：一段普通的 cluster 的 closure 把樣式換不換行傳給 `before_cluster`，空白只在會換行時掛。
+- debug build 兩條路比對時，不換行的一段收完的行寬離房間在加法順序的範圍內就不比（和會換行的一段的 `near_room` 同一個理由）。
+
+做過的檢查：
+
+- `cargo test -p layout`（66 + 509）通過；clippy、`cargo fmt --check`、`sanity.py` 乾淨。
+- 新的測試：`text_that_does_not_wrap_is_taken_at_once`（放得下、剛好放得下、放不下退到前面、沒地方退就溢出、空白佔位置、不換行之後第一個會換行的 cluster 前不斷、`overflow-wrap` 不在裡面斷、量出來是一整塊）；四個既有測試裡「不換行的逐個走」的次數跟著改。
+- mutation test（`mutants-nowrap.toml`）：9 條全部抓到。第一次漏 1 條（剛好放得下時 `>` 改成 `>=`），測試的房間要扣掉斷行的容許值才會剛好等於上限，改了之後抓到。
+- `test.py reftest text inline floats` 通過；`test.py wpt` 同樣八個目錄：14978 個檢查，0 個非預期。
