@@ -134,3 +134,18 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 - 1 條是跑不完（600 秒逾時）：讓上一段停下來的 cluster 又開始一段。那個 cluster 不普通，一段拿不走它，迴圈不前進；算抓到，但是靠逾時。
 
 **跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項；`test.py reftest text inline`（27 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline`（7445 個檢查，都照預期）。第 1 段沒跑的 reftest 和 WPT 也算在這一次。
+
+**量測**（對第 1 段的 `0a40fa2b`；指令同第 1 段）：
+
+| | `0a40fa2b` | 第 2 段 | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap（ms） | 51.2（50.7–51.7） | 50.0（49.7–50.4） | −2.2% |
+| TodoMVC-Preact-Complex-DOM（ms） | 15.1（14.8–15.4） | 14.8（14.5–15.1） | −2.0% |
+| `ArabicLineLayout`（runs/s） | 828.1（826.9–829.3） | 823.3（822.2–824.4） | 慢 0.6% |
+| `hindi-line-layout`（runs/s） | 1406.3（1403.5–1409.3） | 1392.8（1388.4–1396.0） | 慢 1.0% |
+| `japanese-kokoro-insert`（ms） | 26.0（25.9–26.1） | 26.0（25.9–26.1） | +0.0% |
+| `character_fallback`（ms） | 4.7（4.1–5.2） | 4.4（4.1–5.1） | −6.4%（區間很寬，不算） |
+| `latin-ebook`（ms） | 83.1（82.9–83.4） | 85.5（85.3–85.8） | +2.9% |
+| `line-layout`（runs/s） | 1625.0（1622.5–1626.4） | 1612.7（1609.5–1616.4） | 慢 0.8% |
+
+沒有改算法，各頁在 ±3% 以內、方向不一（Editor-TipTap 回到第 1 段之前的 50.0，`latin-ebook` 回到 85.5）：照「已決定的事項」第 4 條不追。
