@@ -22,7 +22,7 @@
 | P5. 第一次 shaping：整個字問一次字型、找字尾跳過一般的 byte、一段裡上一個字型沿用 | ✅（「已決定的事項」第 11 條） | 2026-12-07 |
 | 4b. 階段之間交接的型別寫明誰產生、誰讀 | ✅ | 2026-12-07 |
 | 4b. min-content 的文字一個字一個字讀位置表 | 試過，比較慢，撤掉（「已決定的事項」第 12 條） | 2026-12-07 |
-| 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | | |
+| 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | ✅ | 2026-12-07 |
 | 4b. 不換行的樣式也一段一段拿 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
@@ -40,6 +40,7 @@
 | 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline.rs` 沒有第三種用法 |
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
+| 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
 
 ## 做過的檢查
 
@@ -649,3 +650,21 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 
 為什麼沒有變快：動手前把 `content_widths_by` 自己的 10.6 個樣本都當成「逐個 cluster 走」的成本，以為一個字只讀兩個位置會少很多。實際上那個迴圈很緊（一個 cluster 一筆紀錄、一個旗標 byte），而一個字一個字讀時每個字要找它開頭那筆紀錄、往回找結尾的空白、掃一次它的 byte 有沒有內容；Latin 的文字一個 cluster 一個 byte，掃旗標 byte 找斷行機會的步數和逐個 cluster 走一樣多，CJK 的一個 cluster 三個 byte，掃的更多。所以撤掉，`layout` 照舊用 `Clusters::plain` 逐個加。留下來的只有兩個測試（`plain_clusters_are_measured_at_once` 裡：空白只在 block 的方向掛出去；跨樣式的連續空白一起掛），它們測的是原本就有的規則，是那次 mutation test 發現沒有測試守著的。
 
+## 4b：「哪裡可以斷」只寫一份（2026-12-07）
+
+動手前：`try_line_by` 的 handlers 和 `content_widths_by` 各自維護同樣的四個狀態（`prev_wrap`、`prev_was_break_space`、`glue_next`、`soft_hyphen`），各自寫 cluster 前、atomic inline 前、open tag 前能不能結束一行，共七處。
+
+- `layout` 的 `WrapState`（`inline.rs`）放這四個狀態和三個問法：`before_cluster`（回 `EndBefore`：斷行機會和前面的 soft hyphen 怎麼處理、只有字中間能斷、不能）配 `after_cluster`（這個 cluster 留給下一個的：是不是 `break-spaces` 留著的空白、是不是 soft hyphen）；`before_atomic`（能不能）；`before_open_tag`（把後面內容前的斷行機會拿到自己前面）。`LineBuildState` 裡有一個，`content_widths_by` 有一個。
+- 拿到答案之後做什麼沒有動：斷行記 `prev_boundary`／`emergency_boundary`，量寬度結束一行（字中間只在 `overflow-wrap: anywhere` 算，`EndBefore::at_the_narrowest`）。量寬度一段普通的 cluster 的 closure 原本自己寫一條簡化的規則，也改成問 `WrapState`。
+
+行為有兩處變了，都是兩邊原本就不一致或走到沒有意義的結果的邊角：
+
+1. `hyphens: none` 的 soft hyphen 後面緊接 open tag、內容的 `overflow-wrap` 不是 `normal`：斷行原本會記一個「字中間能斷」的地方在 tag 和它黏著的第一個 cluster 之間，量寬度不會。現在都不會（黏著的就不分開）。
+2. atomic inline 前面沒有斷行機會（只有它是整段文字的第一個東西時；其他時候 `text` 的分析在它前後都標了斷行機會）、`overflow-wrap` 不是 `normal`：原本斷行和量寬度都把它當成字中間，前面有帶 padding 的開頭邊緣時邊緣自己留在一行。Blink 的 `LineBreaker` 只在前一個 item 後面可以斷時才在 atomic inline 前結束一行，open tag 後面永遠不行。現在 `before_atomic` 只回能不能，那裡不斷。第一次 mutation test 漏掉的 2 條就是這條規則，沒有測試走得到它。
+
+做過的檢查：
+
+- `cargo test -p layout`（65 + 509）通過；clippy、`cargo fmt --check`、`sanity.py` 乾淨。
+- 新的測試：`inline.rs` 的 `a_line_may_end_before_a_cluster_by_one_set_of_rules`、`a_line_may_end_before_an_atomic_inline_by_the_same_rules`、`an_open_tag_takes_the_opportunity_before_what_follows_it`、`the_narrowest_lines_end_inside_a_word_only_where_anywhere`（直接問 `WrapState`），`tests/it/inline.rs` 的 `no_line_ends_between_a_start_edge_and_the_atomic_inline_a_text_starts_with`（上面第 2 處）。
+- mutation test（`mutants-wrap.toml`）：39 條全部抓到（規則本身 26 條，兩邊怎麼用答案 13 條）。第一次 38 條漏 2 條（atomic inline 前字中間能斷，兩邊各一條），查出上面第 2 處、改了規則和測試之後重跑。
+- `test.py reftest text inline floats` 通過；`test.py wpt` 同樣八個目錄：14978 個檢查，0 個非預期。

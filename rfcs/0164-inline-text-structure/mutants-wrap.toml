@@ -1,0 +1,278 @@
+# Mutation test of where a line may end before a cluster, an atomic inline
+# and an open tag, and of what breaking a line and measuring content widths
+# do with the answer:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-wrap.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "cluster: a line ends inside a grapheme cluster"
+file = "crates/layout/src/inline.rs"
+from = """        if !prev_wrap || !grapheme_start || glued {"""
+to = """        if !prev_wrap || glued {"""
+
+[[mutant]]
+name = "cluster: a line ends after a cluster that doesn't wrap"
+file = "crates/layout/src/inline.rs"
+from = """        if !prev_wrap || !grapheme_start || glued {"""
+to = """        if !grapheme_start || glued {"""
+
+[[mutant]]
+name = "cluster: a line ends between an open tag and what it is glued to"
+file = "crates/layout/src/inline.rs"
+from = """        if !prev_wrap || !grapheme_start || glued {"""
+to = """        if !prev_wrap || !grapheme_start {"""
+
+[[mutant]]
+name = "cluster: the glue stays past the cluster it holds"
+file = "crates/layout/src/inline.rs"
+from = """        let glued = std::mem::take(&mut self.glue_next);
+        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        // Nothing"""
+to = """        let glued = self.glue_next;
+        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        // Nothing"""
+
+[[mutant]]
+name = "cluster: whether it wraps isn't kept for the next"
+file = "crates/layout/src/inline.rs"
+from = """        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        // Nothing"""
+to = """        let prev_wrap = self.prev_wrap;
+        // Nothing"""
+
+[[mutant]]
+name = "cluster: a space break-spaces keeps is no place to end after"
+file = "crates/layout/src/inline.rs"
+from = """        if (breaks_before || self.prev_was_break_space) && self.soft_hyphen != SoftHyphens::NoBreak"""
+to = """        if breaks_before && self.soft_hyphen != SoftHyphens::NoBreak"""
+
+[[mutant]]
+name = "cluster: a soft hyphen that doesn't break does"
+file = "crates/layout/src/inline.rs"
+from = """        if (breaks_before || self.prev_was_break_space) && self.soft_hyphen != SoftHyphens::NoBreak"""
+to = """        if breaks_before || self.prev_was_break_space"""
+
+[[mutant]]
+name = "cluster: the soft hyphen before has no say"
+file = "crates/layout/src/inline.rs"
+from = """            EndBefore::Opportunity(self.soft_hyphen)
+        } else {"""
+to = """            EndBefore::Opportunity(SoftHyphens::Break)
+        } else {"""
+
+[[mutant]]
+name = "after: a space break-spaces keeps isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """        self.prev_was_break_space = break_space;"""
+to = """        self.prev_was_break_space = false;"""
+
+[[mutant]]
+name = "after: a soft hyphen isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """        self.soft_hyphen = soft_hyphen;
+    }"""
+to = """        self.soft_hyphen = SoftHyphens::Break;
+    }"""
+
+[[mutant]]
+name = "atomic: the soft hyphen before stays"
+file = "crates/layout/src/inline.rs"
+from = """        let glued = std::mem::take(&mut self.glue_next);
+        self.soft_hyphen = SoftHyphens::Break;
+"""
+to = """        let glued = std::mem::take(&mut self.glue_next);
+"""
+
+[[mutant]]
+name = "atomic: the glue stays past it"
+file = "crates/layout/src/inline.rs"
+from = """        let glued = std::mem::take(&mut self.glue_next);
+        self.soft_hyphen = SoftHyphens::Break;
+"""
+to = """        let glued = self.glue_next;
+        self.soft_hyphen = SoftHyphens::Break;
+"""
+
+[[mutant]]
+name = "atomic: whether its parent wraps isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        let after_space"""
+to = """        let prev_wrap = self.prev_wrap;
+        let after_space"""
+
+[[mutant]]
+name = "atomic: the space before stays"
+file = "crates/layout/src/inline.rs"
+from = """        let after_space = std::mem::take(&mut self.prev_was_break_space);"""
+to = """        let after_space = self.prev_was_break_space;"""
+
+[[mutant]]
+name = "open tag: one after another takes the opportunity again"
+file = "crates/layout/src/inline.rs"
+from = """        if self.glue_next || !opportunity_after(self.prev_was_break_space) {"""
+to = """        if !opportunity_after(self.prev_was_break_space) {"""
+
+[[mutant]]
+name = "open tag: what follows is asked about without the space before"
+file = "crates/layout/src/inline.rs"
+from = """        if self.glue_next || !opportunity_after(self.prev_was_break_space) {"""
+to = """        if self.glue_next || !opportunity_after(false) {"""
+
+[[mutant]]
+name = "open tag: one with no opportunity after takes one"
+file = "crates/layout/src/inline.rs"
+from = """        if self.glue_next || !opportunity_after(self.prev_was_break_space) {"""
+to = """        if self.glue_next || opportunity_after(self.prev_was_break_space) && false {"""
+
+[[mutant]]
+name = "open tag: nothing is glued to it"
+file = "crates/layout/src/inline.rs"
+from = """        self.glue_next = true;
+        self.prev_wrap.then_some(self.soft_hyphen)"""
+to = """        self.prev_wrap.then_some(self.soft_hyphen)"""
+
+[[mutant]]
+name = "open tag: a line ends before one after a cluster that doesn't wrap"
+file = "crates/layout/src/inline.rs"
+from = """        self.prev_wrap.then_some(self.soft_hyphen)"""
+to = """        Some(self.soft_hyphen)"""
+
+[[mutant]]
+name = "open tag: the soft hyphen before has no say"
+file = "crates/layout/src/inline.rs"
+from = """        self.prev_wrap.then_some(self.soft_hyphen)"""
+to = """        self.prev_wrap.then_some(SoftHyphens::Break)"""
+
+[[mutant]]
+name = "narrowest: a line ends inside any word"
+file = "crates/layout/src/inline.rs"
+from = """            EndBefore::InWord if anywhere => Some(SoftHyphens::Break),"""
+to = """            EndBefore::InWord => Some(SoftHyphens::Break),"""
+
+[[mutant]]
+name = "narrowest: a line ends inside no word"
+file = "crates/layout/src/inline.rs"
+from = """            EndBefore::InWord if anywhere => Some(SoftHyphens::Break),"""
+to = """            EndBefore::InWord if false => Some(SoftHyphens::Break),"""
+
+[[mutant]]
+name = "narrowest: the soft hyphen before has no say"
+file = "crates/layout/src/inline.rs"
+from = """            EndBefore::Opportunity(after) => Some(after),"""
+to = """            EndBefore::Opportunity(_) => Some(SoftHyphens::Break),"""
+
+[[mutant]]
+name = "atomic: a line ends between an open tag and it"
+file = "crates/layout/src/inline.rs"
+from = """        prev_wrap && !glued && (breaks_before || after_space)"""
+to = """        prev_wrap && (breaks_before || after_space)"""
+
+[[mutant]]
+name = "atomic: a line ends after a cluster that doesn't wrap"
+file = "crates/layout/src/inline.rs"
+from = """        prev_wrap && !glued && (breaks_before || after_space)"""
+to = """        !glued && (breaks_before || after_space)"""
+
+[[mutant]]
+name = "atomic: a space break-spaces keeps is no place to end after"
+file = "crates/layout/src/inline.rs"
+from = """        prev_wrap && !glued && (breaks_before || after_space)"""
+to = """        prev_wrap && !glued && breaks_before"""
+
+[[mutant]]
+name = "atomic: a line ends before one the text starts with"
+file = "crates/layout/src/inline.rs"
+from = """        prev_wrap && !glued && (breaks_before || after_space)"""
+to = """        prev_wrap && !glued"""
+
+[[mutant]]
+name = "widths: a line ends before an atomic inline with nowhere to"
+file = "crates/layout/src/inline.rs"
+from = """                    if wrap.before_atomic(first_char.breaks_before, style.wrap) {"""
+to = """                    if wrap.before_atomic(first_char.breaks_before, style.wrap) || true {"""
+
+[[mutant]]
+name = "breaking: a line ends before an atomic inline with nowhere to"
+file = "crates/layout/src/inline.rs"
+from = """        if ends_before && state.advance != 0.0 {"""
+to = """        if state.advance != 0.0 {"""
+
+[[mutant]]
+name = "widths: a close tag takes the opportunity after it"
+file = "crates/layout/src/inline.rs"
+from = """                    if matches!(item, PreparedItem::OpenTag { .. })
+                        && let Some(after) = wrap.before_open_tag(|after_space| {"""
+to = """                    if let Some(after) = wrap.before_open_tag(|after_space| {"""
+
+[[mutant]]
+name = "widths: no line ends inside a word of a stretch"
+file = "crates/layout/src/inline.rs"
+from = """                                    .at_the_narrowest(anywhere)"""
+to = """                                    .at_the_narrowest(false)"""
+
+[[mutant]]
+name = "widths: a stretch's space break-spaces keeps isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """                                wrap.after_cluster(
+                                    cluster.is_space && break_spaces,"""
+to = """                                wrap.after_cluster(
+                                    false,"""
+
+[[mutant]]
+name = "widths: no line ends inside a word before a cluster"
+file = "crates/layout/src/inline.rs"
+from = """                            .at_the_narrowest(style.overflow_wrap == OverflowWrap::Anywhere)
+                        {"""
+to = """                            .at_the_narrowest(false)
+                        {"""
+
+[[mutant]]
+name = "widths: a cluster's space break-spaces keeps isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """                        wrap.after_cluster(
+                            is_ws_space && style.break_spaces,"""
+to = """                        wrap.after_cluster(
+                            false,"""
+
+[[mutant]]
+name = "widths: a cluster's soft hyphen isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """                            if cluster.is_soft_hyphen() {
+                                style.soft_hyphens
+                            } else {
+                                SoftHyphens::Break
+                            },
+                        );"""
+to = """                            SoftHyphens::Break,
+                        );"""
+
+[[mutant]]
+name = "breaking: an open tag with no opportunity after is one to end before"
+file = "crates/layout/src/inline.rs"
+from = """        if before.is_some() && state.advance != 0.0 {"""
+to = """        if state.advance != 0.0 {"""
+
+[[mutant]]
+name = "breaking: a line ends inside a word of any style"
+file = "crates/layout/src/inline.rs"
+from = """            EndBefore::InWord
+                if style.overflow_wrap != OverflowWrap::Normal && state.advance != 0.0 =>
+            {
+                trial.emergency_boundary = Some(state.save(resume_token, 0.0, None));"""
+to = """            EndBefore::InWord if state.advance != 0.0 => {
+                trial.emergency_boundary = Some(state.save(resume_token, 0.0, None));"""
+
+[[mutant]]
+name = "breaking: a cluster's space break-spaces keeps isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """            .after_cluster(is_ws_space && style.break_spaces, next_soft_hyphen);"""
+to = """            .after_cluster(false, next_soft_hyphen);"""
+
+[[mutant]]
+name = "breaking: a cluster's soft hyphen isn't kept"
+file = "crates/layout/src/inline.rs"
+from = """            .after_cluster(is_ws_space && style.break_spaces, next_soft_hyphen);"""
+to = """            .after_cluster(is_ws_space && style.break_spaces, SoftHyphens::Break);"""

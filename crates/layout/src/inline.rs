@@ -131,6 +131,135 @@ impl StretchStart {
     }
 }
 
+/// What decides whether a line may end before the next thing on it, kept
+/// from one cluster or item to the next.
+///
+/// Breaking a line and measuring content widths each keep one and ask it
+/// the same questions, so where a line may end is written once (Blink's
+/// `LineBreaker` is one for both, with its `auto_wrap_` and what its break
+/// iterator is at). What each does with a place a line may end is its own:
+/// one keeps it to end the line at, the other ends a line there at once.
+#[derive(Debug, Clone, Copy)]
+struct WrapState {
+    /// Whether the cluster before wraps: a line doesn't end between one
+    /// that doesn't and the next.
+    prev_wrap: bool,
+    /// Whether the cluster before is a space `break-spaces` keeps, which a
+    /// line may end after.
+    prev_was_break_space: bool,
+    /// Whether an open tag took the opportunity before what comes next, to
+    /// stay with it.
+    glue_next: bool,
+    /// What the soft hyphen before does to a line that ends here, if what
+    /// is before is one.
+    soft_hyphen: SoftHyphens,
+}
+
+/// Whether a line may end before a cluster.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EndBefore {
+    No,
+    /// At a soft wrap opportunity, after what the soft hyphen before it
+    /// does there.
+    Opportunity(SoftHyphens),
+    /// Only where `overflow-wrap` lets a line end inside a word.
+    InWord,
+}
+
+impl EndBefore {
+    /// What ends a line here when lines are as short as they can be, and
+    /// what the soft hyphen before does there: a line ends inside a word
+    /// only where `overflow-wrap: anywhere` (`anywhere`) has it count.
+    #[inline(always)]
+    fn at_the_narrowest(self, anywhere: bool) -> Option<SoftHyphens> {
+        match self {
+            EndBefore::Opportunity(after) => Some(after),
+            EndBefore::InWord if anywhere => Some(SoftHyphens::Break),
+            EndBefore::InWord | EndBefore::No => None,
+        }
+    }
+}
+
+impl WrapState {
+    fn new() -> Self {
+        Self {
+            prev_wrap: true,
+            prev_was_break_space: false,
+            glue_next: false,
+            soft_hyphen: SoftHyphens::Break,
+        }
+    }
+
+    /// Takes in a text cluster that starts a grapheme cluster or not
+    /// (`grapheme_start`), at a line break opportunity of the text or not
+    /// (`breaks_before`), in a style that wraps or not (`wraps`), and says
+    /// whether a line may end before it. [`Self::after_cluster`] follows
+    /// unless the line ends with this cluster: what is before stays until
+    /// then, as a line that ends here is ended by the soft hyphen before.
+    #[inline(always)]
+    fn before_cluster(
+        &mut self,
+        grapheme_start: bool,
+        breaks_before: bool,
+        wraps: bool,
+    ) -> EndBefore {
+        let glued = std::mem::take(&mut self.glue_next);
+        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        // Nothing ends a line between an open tag and what it is glued to.
+        if !prev_wrap || !grapheme_start || glued {
+            return EndBefore::No;
+        }
+        if (breaks_before || self.prev_was_break_space) && self.soft_hyphen != SoftHyphens::NoBreak
+        {
+            EndBefore::Opportunity(self.soft_hyphen)
+        } else {
+            EndBefore::InWord
+        }
+    }
+
+    /// Takes in what the cluster [`Self::before_cluster`] took in leaves
+    /// for the next: whether it is a space `break-spaces` keeps, and what a
+    /// soft hyphen does if it is one.
+    #[inline(always)]
+    fn after_cluster(&mut self, break_space: bool, soft_hyphen: SoftHyphens) {
+        self.prev_was_break_space = break_space;
+        self.soft_hyphen = soft_hyphen;
+    }
+
+    /// Takes in an atomic inline, at a line break opportunity of the text
+    /// or not, in a parent style that wraps or not, and says whether a line
+    /// may end before it. Opportunities beside an atomic inline are its
+    /// own: no soft hyphen before it has a say, and where it has none (the
+    /// text starts with it) it is inside no word a line could end in
+    /// (Blink's `LineBreaker` ends a line before an atomic inline only
+    /// after an item it may end after, which a start edge never is).
+    #[inline(always)]
+    fn before_atomic(&mut self, breaks_before: bool, wraps: bool) -> bool {
+        let glued = std::mem::take(&mut self.glue_next);
+        self.soft_hyphen = SoftHyphens::Break;
+        let prev_wrap = std::mem::replace(&mut self.prev_wrap, wraps);
+        let after_space = std::mem::take(&mut self.prev_was_break_space);
+        prev_wrap && !glued && (breaks_before || after_space)
+    }
+
+    /// Takes in an inline element's start edge: a line may end before it
+    /// where it may before the content that follows (`opportunity_after`,
+    /// asked with whether a space `break-spaces` keeps is before), and that
+    /// content is glued to the edge then. `Some` when a line may end before
+    /// the edge, with what the soft hyphen before it does there.
+    #[inline(always)]
+    fn before_open_tag(
+        &mut self,
+        opportunity_after: impl FnOnce(bool) -> bool,
+    ) -> Option<SoftHyphens> {
+        if self.glue_next || !opportunity_after(self.prev_was_break_space) {
+            return None;
+        }
+        self.glue_next = true;
+        self.prev_wrap.then_some(self.soft_hyphen)
+    }
+}
+
 /// How a line may break after a soft hyphen (`U+00AD`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) enum SoftHyphens {
@@ -962,11 +1091,9 @@ impl InlineLayout {
         let mut running_max = indent;
         let mut running_hanging = 0.0_f32;
         let mut hangs_conditionally = false;
-        let mut prev_wrap = true;
-        let mut prev_was_break_space = false;
-        let mut glue_next = false;
         let mut line_has_content = false;
-        let mut soft_hyphen = SoftHyphens::Break;
+        // Where a line may end: asked as breaking a line asks.
+        let mut wrap = WrapState::new();
 
         let soft_break = |min_width: &mut f32,
                           running_min: &mut f32,
@@ -1028,20 +1155,18 @@ impl InlineLayout {
             match *item {
                 PreparedItem::OutOfFlow { .. } | PreparedItem::Float { .. } => {}
                 PreparedItem::OpenTag { width, .. } | PreparedItem::CloseTag { width, .. } => {
-                    let is_start = matches!(item, PreparedItem::OpenTag { .. });
-                    let opp_after = is_start
-                        && self.soft_wrap_opportunity_after(item_idx, prev_was_break_space);
-                    if opp_after && !glue_next {
-                        if prev_wrap {
-                            soft_break_after(
-                                soft_hyphen,
-                                &mut min_width,
-                                &mut running_min,
-                                running_hanging,
-                                line_has_content,
-                            );
-                        }
-                        glue_next = true;
+                    if matches!(item, PreparedItem::OpenTag { .. })
+                        && let Some(after) = wrap.before_open_tag(|after_space| {
+                            self.soft_wrap_opportunity_after(item_idx, after_space)
+                        })
+                    {
+                        soft_break_after(
+                            after,
+                            &mut min_width,
+                            &mut running_min,
+                            running_hanging,
+                            line_has_content,
+                        );
                     }
                     running_hanging = 0.0;
                     running_min += width;
@@ -1054,21 +1179,10 @@ impl InlineLayout {
                     width,
                     ..
                 } => {
-                    let glued = std::mem::take(&mut glue_next);
                     let style = &self.span_styles[parent_style as usize];
                     let run = &self.shaped.runs[run_index];
                     let first_char = self.shaped.run_start(run).unwrap_or_default();
-                    let prev_w = prev_wrap;
-                    prev_wrap = style.wrap;
-                    let prev_bs = std::mem::take(&mut prev_was_break_space);
-                    // Opportunities beside an atomic inline are its own.
-                    soft_hyphen = SoftHyphens::Break;
-                    if prev_w
-                        && !glued
-                        && (first_char.breaks_before
-                            || prev_bs
-                            || style.overflow_wrap == OverflowWrap::Anywhere)
-                    {
+                    if wrap.before_atomic(first_char.breaks_before, style.wrap) {
                         soft_break(
                             &mut min_width,
                             &mut running_min,
@@ -1092,7 +1206,6 @@ impl InlineLayout {
                         extra_word_spacing: 0.0,
                     };
                     let can_hang = bidi_level == self.base_level;
-                    let glued = std::mem::take(&mut glue_next);
                     let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
 
                     let clusters = run.clusters();
@@ -1103,7 +1216,6 @@ impl InlineLayout {
                     // taken on its own.
                     let mut on_its_own = false;
                     while let Some(at) = rest.position() {
-                        let first = at == clusters.start;
                         let style_idx = styles.at(at.byte()) as usize;
                         let style = &self.span_styles[style_idx];
 
@@ -1114,15 +1226,14 @@ impl InlineLayout {
                                 stopped_the_last: std::mem::take(&mut on_its_own),
                                 unspaced,
                                 wraps: style.wrap,
-                                after_wrap: prev_wrap,
-                                glued: first && glued,
-                                after_soft_hyphen: soft_hyphen,
+                                after_wrap: wrap.prev_wrap,
+                                glued: wrap.glue_next,
+                                after_soft_hyphen: wrap.soft_hyphen,
                             })
                             .takes_stretch()
                         {
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
-                            let mut after_space = prev_was_break_space;
                             if at.byte() >= measured_until {
                                 // The stretch a line takes from here.
                                 let last_item = self
@@ -1144,8 +1255,14 @@ impl InlineLayout {
                                 }
                             }
                             let end = rest.plain(&self.text, styles.end(), |cluster| {
-                                if cluster.breaks_before
-                                    || (cluster.is_grapheme_start && (after_space || anywhere))
+                                if wrap
+                                    .before_cluster(
+                                        cluster.is_grapheme_start,
+                                        cluster.breaks_before,
+                                        true,
+                                    )
+                                    .at_the_narrowest(anywhere)
+                                    .is_some()
                                 {
                                     soft_break(
                                         &mut min_width,
@@ -1156,7 +1273,10 @@ impl InlineLayout {
                                 }
                                 // A space `break-spaces` keeps takes
                                 // room, and a line may start after it.
-                                after_space = cluster.is_space && break_spaces;
+                                wrap.after_cluster(
+                                    cluster.is_space && break_spaces,
+                                    SoftHyphens::Break,
+                                );
                                 running_min += cluster.advance;
                                 if cluster.byte() >= measured_until {
                                     running_max += cluster.advance;
@@ -1171,7 +1291,6 @@ impl InlineLayout {
                                 line_has_content |= !cluster.is_default_ignorable;
                                 true
                             });
-                            prev_was_break_space = after_space;
                             // The cluster the stretch started with is in
                             // this style, so it only stops there for what
                             // that cluster is.
@@ -1185,37 +1304,21 @@ impl InlineLayout {
                         rest.pass(&cluster);
                         *singly = singly.wrapping_add(1);
 
-                        let prev_w = prev_wrap;
-                        prev_wrap = style.wrap;
-                        let prev_bs = std::mem::take(&mut prev_was_break_space);
-
-                        let prev_sh = std::mem::replace(
-                            &mut soft_hyphen,
-                            if cluster.is_soft_hyphen() {
-                                style.soft_hyphens
-                            } else {
-                                SoftHyphens::Break
-                            },
-                        );
-
-                        if prev_w && !(first && glued) && cluster.is_grapheme_start() {
-                            let is_opp = cluster.breaks_before() || prev_bs;
-                            if is_opp && prev_sh != SoftHyphens::NoBreak {
-                                soft_break_after(
-                                    prev_sh,
-                                    &mut min_width,
-                                    &mut running_min,
-                                    running_hanging,
-                                    line_has_content,
-                                );
-                            } else if style.overflow_wrap == OverflowWrap::Anywhere {
-                                soft_break(
-                                    &mut min_width,
-                                    &mut running_min,
-                                    running_hanging,
-                                    line_has_content,
-                                );
-                            }
+                        if let Some(after) = wrap
+                            .before_cluster(
+                                cluster.is_grapheme_start(),
+                                cluster.breaks_before(),
+                                style.wrap,
+                            )
+                            .at_the_narrowest(style.overflow_wrap == OverflowWrap::Anywhere)
+                        {
+                            soft_break_after(
+                                after,
+                                &mut min_width,
+                                &mut running_min,
+                                running_hanging,
+                                line_has_content,
+                            );
                         }
 
                         if cluster.is_mandatory_break() {
@@ -1228,15 +1331,20 @@ impl InlineLayout {
                                 hangs_conditionally,
                                 &mut line_has_content,
                             );
-                            soft_hyphen = SoftHyphens::Break;
+                            wrap.after_cluster(false, SoftHyphens::Break);
                             continue;
                         }
 
                         let slice = &self.text[cluster.byte_range()];
                         let is_ws_space = is_hangable_space(slice, cluster);
-                        if is_ws_space && style.break_spaces {
-                            prev_was_break_space = true;
-                        }
+                        wrap.after_cluster(
+                            is_ws_space && style.break_spaces,
+                            if cluster.is_soft_hyphen() {
+                                style.soft_hyphens
+                            } else {
+                                SoftHyphens::Break
+                            },
+                        );
 
                         let adv = if cluster.is_tab()
                             && let Some(stops) = style.tab_stops
@@ -1508,12 +1616,11 @@ impl InlineLayout {
     #[inline]
     fn handle_open_tag(&self, trial: &mut LineTrial<'_>) {
         let state = &mut trial.state;
-        if state.glue_next
-            || !self.soft_wrap_opportunity_after(trial.item_idx, state.prev_was_break_space)
-        {
-            return;
-        }
-        if state.prev_wrap && state.advance != 0.0 {
+        let item_idx = trial.item_idx;
+        let before = state
+            .wrap
+            .before_open_tag(|after_space| self.soft_wrap_opportunity_after(item_idx, after_space));
+        if before.is_some() && state.advance != 0.0 {
             mark_opportunity_after_soft_hyphen(
                 &mut trial.prev_boundary,
                 state,
@@ -1527,7 +1634,6 @@ impl InlineLayout {
                 },
             );
         }
-        state.glue_next = true;
     }
 
     /// An atomic inline, of run `run_index`, taken as `slice` (Blink's
@@ -1551,18 +1657,14 @@ impl InlineLayout {
             return ControlFlow::Continue(());
         };
         let state = &mut trial.state;
-        let glued = std::mem::take(&mut state.glue_next);
         let run = &self.shaped.runs[run_index];
         let first_char = self.shaped.run_start(run).unwrap_or_default();
         let style = &self.span_styles[parent_style as usize];
 
-        // Opportunities beside an atomic inline are its own.
-        state.soft_hyphen = SoftHyphens::Break;
+        let ends_before = state
+            .wrap
+            .before_atomic(first_char.breaks_before, style.wrap);
         state.soft_hyphen_style = None;
-
-        let prev_w = state.prev_wrap;
-        state.prev_wrap = style.wrap;
-        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
 
         let next_token = InlineBreakToken {
             item_index: trial.item_idx,
@@ -1571,12 +1673,8 @@ impl InlineLayout {
             is_first_line: false,
             last_newline_style: None,
         };
-        if (first_char.breaks_before || prev_bs) && prev_w {
-            if state.advance != 0.0 && !glued {
-                trial.prev_boundary = Some(state.save(next_token, 0.0, None));
-            }
-        } else if style.overflow_wrap != OverflowWrap::Normal && prev_w && state.advance != 0.0 {
-            trial.emergency_boundary = Some(state.save(next_token, 0.0, None));
+        if ends_before && state.advance != 0.0 {
+            trial.prev_boundary = Some(state.save(next_token, 0.0, None));
         }
 
         let next_x = trial.state.advance + width;
@@ -1644,9 +1742,9 @@ impl InlineLayout {
                     stopped_the_last: std::mem::take(&mut trial.on_its_own),
                     unspaced,
                     wraps: style.wrap,
-                    after_wrap: trial.state.prev_wrap,
-                    glued: trial.state.glue_next,
-                    after_soft_hyphen: trial.state.soft_hyphen,
+                    after_wrap: trial.state.wrap.prev_wrap,
+                    glued: trial.state.wrap.glue_next,
+                    after_soft_hyphen: trial.state.wrap.soft_hyphen,
                 })
                 .takes_stretch()
             {
@@ -1709,7 +1807,7 @@ impl InlineLayout {
             LineRoom {
                 advance: trial.state.advance,
                 max_advance: trial.max_advance,
-                after_space: trial.state.prev_was_break_space,
+                after_space: trial.state.wrap.prev_was_break_space,
                 break_spaces: style.break_spaces,
                 breaks_words: style.overflow_wrap != OverflowWrap::Normal,
             },
@@ -1784,7 +1882,7 @@ impl InlineLayout {
             last_run.saturating_add(1),
         ));
         take(&mut trial.state, stop, found.advance);
-        trial.state.prev_was_break_space = found.after_space;
+        trial.state.wrap.prev_was_break_space = found.after_space;
         // The cluster the stretch started with is in this style, so it only
         // stops there for what that cluster is.
         trial.on_its_own = found.end == PlainEnd::NotPlain || stop == at;
@@ -1816,7 +1914,6 @@ impl InlineLayout {
         let (run_index, bidi_level) = (of.run_index, of.bidi_level);
         *trial.singly = trial.singly.wrapping_add(1);
         let state = &mut trial.state;
-        let glued = std::mem::take(&mut state.glue_next);
 
         let next_soft_hyphen = if cluster.is_soft_hyphen() {
             style.soft_hyphens
@@ -1825,9 +1922,11 @@ impl InlineLayout {
         };
         let next_sh_style = cluster.is_soft_hyphen().then_some(style_idx);
 
-        let prev_w = state.prev_wrap;
-        state.prev_wrap = style.wrap;
-        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
+        let before = state.wrap.before_cluster(
+            cluster.is_grapheme_start(),
+            cluster.breaks_before(),
+            style.wrap,
+        );
 
         if cluster.is_mandatory_break() {
             state.append_text_cluster(
@@ -1864,9 +1963,8 @@ impl InlineLayout {
             is_first_line: false,
             last_newline_style: None,
         };
-        let is_opp = cluster.is_grapheme_start() && (cluster.breaks_before() || prev_bs);
-        if is_opp && prev_w && state.soft_hyphen != SoftHyphens::NoBreak {
-            if state.advance != 0.0 && !glued {
+        match before {
+            EndBefore::Opportunity(_) if state.advance != 0.0 => {
                 mark_opportunity_after_soft_hyphen(
                     &mut trial.prev_boundary,
                     state,
@@ -1874,19 +1972,16 @@ impl InlineLayout {
                     resume_token,
                 );
             }
-        } else if style.overflow_wrap != OverflowWrap::Normal
-            && prev_w
-            && state.advance != 0.0
-            && cluster.is_grapheme_start()
-        {
-            trial.emergency_boundary = Some(state.save(resume_token, 0.0, None));
+            EndBefore::InWord
+                if style.overflow_wrap != OverflowWrap::Normal && state.advance != 0.0 =>
+            {
+                trial.emergency_boundary = Some(state.save(resume_token, 0.0, None));
+            }
+            _ => {}
         }
 
         let slice_str = &self.text[cluster.byte_range()];
         let is_ws_space = is_hangable_space(slice_str, cluster);
-        if is_ws_space && style.break_spaces {
-            state.prev_was_break_space = true;
-        }
 
         let (advance, tab_unspaced) = if cluster.is_tab()
             && let Some(stops) = style.tab_stops
@@ -1920,7 +2015,9 @@ impl InlineLayout {
             &self.style_metrics,
             &self.run_metrics,
         );
-        state.soft_hyphen = next_soft_hyphen;
+        state
+            .wrap
+            .after_cluster(is_ws_space && style.break_spaces, next_soft_hyphen);
         state.soft_hyphen_style = next_sh_style;
         ControlFlow::Continue(())
     }
@@ -2503,7 +2600,7 @@ fn mark_opportunity_after_soft_hyphen(
     max_advance: f32,
     next_token: InlineBreakToken,
 ) {
-    match state.soft_hyphen {
+    match state.wrap.soft_hyphen {
         SoftHyphens::Break => {
             *prev_boundary = Some(state.save(next_token, 0.0, None));
         }
@@ -2987,10 +3084,7 @@ impl LineTrial<'_> {
 /// Running state of the line currently being broken by [`InlineLayout::try_line`].
 struct LineBuildState {
     advance: f32,
-    prev_wrap: bool,
-    prev_was_break_space: bool,
-    glue_next: bool,
-    soft_hyphen: SoftHyphens,
+    wrap: WrapState,
     soft_hyphen_style: Option<u32>,
     slices: Vec<CommittedSlice>,
     tab_advances: Vec<(ClusterPosition, f32)>,
@@ -3013,10 +3107,7 @@ impl LineBuildState {
     fn new(style_metrics: &[StyleMetrics]) -> Self {
         Self {
             advance: 0.0,
-            prev_wrap: true,
-            prev_was_break_space: false,
-            glue_next: false,
-            soft_hyphen: SoftHyphens::Break,
+            wrap: WrapState::new(),
             soft_hyphen_style: None,
             slices: Vec::new(),
             tab_advances: Vec::new(),
@@ -3488,6 +3579,189 @@ mod tests {
         let widths = layout.content_widths_by(0.0, true, &mut at_once);
         assert_eq!(widths, layout.content_widths_by(0.0, false, &mut each));
         assert_eq!((widths, at_once, each), ((70.0, 110.0), 7, 11));
+    }
+
+    /// Before a cluster a line may end at an opportunity of the text or
+    /// after a space `break-spaces` keeps, and inside a word where the
+    /// style has it; not inside a grapheme cluster, nor after a cluster
+    /// that doesn't wrap.
+    #[test]
+    fn a_line_may_end_before_a_cluster_by_one_set_of_rules() {
+        let mut wrap = WrapState::new();
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_cluster(true, false, true), EndBefore::InWord);
+        wrap.after_cluster(false, SoftHyphens::Break);
+        // Inside a grapheme cluster, whatever the text says.
+        assert_eq!(wrap.before_cluster(false, true, true), EndBefore::No);
+        wrap.after_cluster(false, SoftHyphens::Break);
+
+        // After a cluster that doesn't wrap, and no further.
+        assert_eq!(
+            wrap.before_cluster(true, true, false),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_cluster(true, true, true), EndBefore::No);
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+
+        // After a space `break-spaces` keeps, once, and not inside a
+        // grapheme cluster.
+        wrap.after_cluster(true, SoftHyphens::Break);
+        assert_eq!(
+            wrap.before_cluster(true, false, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_cluster(true, false, true), EndBefore::InWord);
+        wrap.after_cluster(true, SoftHyphens::Break);
+        assert_eq!(wrap.before_cluster(false, false, true), EndBefore::No);
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_cluster(true, false, true), EndBefore::InWord);
+
+        // A soft hyphen has its say over the opportunity after it, and
+        // over that one only.
+        wrap.after_cluster(false, SoftHyphens::Hyphen(5.0));
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Hyphen(5.0))
+        );
+        wrap.after_cluster(false, SoftHyphens::NoBreak);
+        assert_eq!(wrap.before_cluster(true, true, true), EndBefore::InWord);
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+    }
+
+    /// An atomic inline's opportunities are its own: no soft hyphen before
+    /// it has a say, there or after.
+    #[test]
+    fn a_line_may_end_before_an_atomic_inline_by_the_same_rules() {
+        let mut wrap = WrapState::new();
+        assert!(wrap.before_atomic(true, true));
+        // The text starts with it: nowhere a line ends.
+        assert!(!wrap.before_atomic(false, true));
+        // After one that doesn't wrap, and no further.
+        assert!(wrap.before_atomic(true, false));
+        assert!(!wrap.before_atomic(true, true));
+        assert!(wrap.before_atomic(true, true));
+
+        // After a space `break-spaces` keeps, once.
+        wrap.after_cluster(true, SoftHyphens::Break);
+        assert!(wrap.before_atomic(false, true));
+        assert!(!wrap.before_atomic(false, true));
+
+        // A soft hyphen has no say, before it or after.
+        wrap.after_cluster(false, SoftHyphens::NoBreak);
+        assert!(wrap.before_atomic(true, true));
+        wrap.after_cluster(false, SoftHyphens::Hyphen(5.0));
+        assert!(wrap.before_atomic(true, true));
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+    }
+
+    /// An open tag takes the opportunity before what follows it: a line
+    /// ends before the tag, and not between it and that content.
+    #[test]
+    fn an_open_tag_takes_the_opportunity_before_what_follows_it() {
+        // No opportunity after it: nothing is taken.
+        let mut wrap = WrapState::new();
+        assert_eq!(wrap.before_open_tag(|_| false), None);
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+
+        // One after it: a line may end before the tag, with what the soft
+        // hyphen before it does there, and not before what follows.
+        wrap.after_cluster(false, SoftHyphens::Hyphen(5.0));
+        assert_eq!(
+            wrap.before_open_tag(|_| true),
+            Some(SoftHyphens::Hyphen(5.0))
+        );
+        // A tag right after it finds the opportunity taken, and doesn't ask.
+        assert_eq!(wrap.before_open_tag(|_| panic!("asked again")), None);
+        assert_eq!(wrap.before_cluster(true, true, true), EndBefore::No);
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(
+            wrap.before_cluster(true, true, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        // An atomic inline is held as a cluster is.
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_open_tag(|_| true), Some(SoftHyphens::Break));
+        assert!(!wrap.before_atomic(true, true));
+        assert!(wrap.before_atomic(true, true));
+
+        // What follows is asked about with the space before the tag, which
+        // is still the space before that content.
+        wrap.after_cluster(true, SoftHyphens::Break);
+        let mut asked = None;
+        assert_eq!(
+            wrap.before_open_tag(|after_space| {
+                asked = Some(after_space);
+                false
+            }),
+            None
+        );
+        assert_eq!(asked, Some(true));
+        assert_eq!(
+            wrap.before_cluster(true, false, true),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(
+            wrap.before_open_tag(|after_space| {
+                asked = Some(after_space);
+                false
+            }),
+            None
+        );
+        assert_eq!(asked, Some(false));
+
+        // After a cluster that doesn't wrap no line ends before the tag,
+        // and none between it and what follows.
+        let mut wrap = WrapState::new();
+        assert_eq!(
+            wrap.before_cluster(true, true, false),
+            EndBefore::Opportunity(SoftHyphens::Break)
+        );
+        wrap.after_cluster(false, SoftHyphens::Break);
+        assert_eq!(wrap.before_open_tag(|_| true), None);
+        assert_eq!(wrap.before_open_tag(|_| panic!("asked again")), None);
+    }
+
+    /// Lines as short as they can be end inside a word only under
+    /// `overflow-wrap: anywhere`.
+    #[test]
+    fn the_narrowest_lines_end_inside_a_word_only_where_anywhere() {
+        let hyphen = SoftHyphens::Hyphen(5.0);
+        assert_eq!(
+            EndBefore::Opportunity(hyphen).at_the_narrowest(false),
+            Some(hyphen)
+        );
+        assert_eq!(
+            EndBefore::Opportunity(hyphen).at_the_narrowest(true),
+            Some(hyphen)
+        );
+        assert_eq!(EndBefore::InWord.at_the_narrowest(false), None);
+        assert_eq!(
+            EndBefore::InWord.at_the_narrowest(true),
+            Some(SoftHyphens::Break)
+        );
+        assert_eq!(EndBefore::No.at_the_narrowest(false), None);
+        assert_eq!(EndBefore::No.at_the_narrowest(true), None);
     }
 
     /// And measured a stretch at a time, to the same widths.

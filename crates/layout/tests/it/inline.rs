@@ -322,6 +322,26 @@ fn a_soft_hyphen_before_an_inline_element() {
     assert_eq!(widths[widths.len() - 2..], [60.0, 100.0]);
 }
 
+/// An atomic inline the text starts with has no opportunity before it, and
+/// is inside no word either: a line doesn't end between an inline element's
+/// start edge and it, whatever `overflow-wrap` lets lines do inside words,
+/// and the min-content width has them together.
+#[test]
+fn no_line_ends_between_a_start_edge_and_the_atomic_inline_a_text_starts_with() {
+    const BOX: &str = "<span style='display: inline-block; width: 30px; height: 20px'></span>";
+    const EDGE: &str = "<span style='padding-left: 30px'>";
+    let laid = lay_out(&format!(
+        "{AHEM}<div style='width: 40px; overflow-wrap: anywhere'>{EDGE}{BOX}</span></div>
+         <div style='width: 0'><div style='float: left; overflow-wrap: anywhere'>{EDGE}{BOX}</span></div></div>"
+    ));
+    let l = lines(&laid);
+    // One line each, of the edge and the box, past the room.
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].rect.width, 60.0);
+    assert_eq!(l[1].rect.width, 60.0);
+    assert_eq!(line_box_widths(&laid), [40.0, 60.0]);
+}
+
 /// The min-content width shrink-to-fit takes (measured, not a line broken)
 /// counts the hyphen at the end of each piece a soft hyphen ends, after an
 /// inline element's edge too; with `hyphens: none` the soft hyphen ends
