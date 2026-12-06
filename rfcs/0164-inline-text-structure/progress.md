@@ -239,3 +239,43 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 | `line-layout`（runs/s） | 1615.8（1613.5–1618.0） | 1614.0（1611.3–1617.6） | 慢 0.1% |
 
 都在 ±3% 以內。
+
+### 第 4 段開始前：行內排版的時間在哪（2026-12-06）
+
+臨時的計時（`Instant`，沒有 commit，量完還原）。`perf` profile、`--single-process`、`bench.py speedometer --browser machopo --single-process --iterations 4`：20 個 suite 各一個 process，時間包括載入頁面和四個 iteration，所以是各階段之間的比例，不能和每個 iteration 的毫秒數直接比。數字是每個 process 最後一次印出來的累計（每 500 次印一次），三輪各量不同的切法。
+
+第一輪，行內排版的四個階段（17 個 process 有印）：
+
+| 階段 | 整套 | 次數 | 只跑 Editor-TipTap | 次數 |
+| --- | ---: | ---: | ---: | ---: |
+| 準備內容（`InlineContent::new`：收集、找字型、shaping、切 item） | 890.7 ms | 56000 | 144.1 ms | 2000 |
+| 斷行（`try_line`） | 32.4 ms | 142405 | 5.1 ms | 15544 |
+| 量內容寬度（`compute_content_widths`） | 20.0 ms | 28086 | 11.4 ms | 1877 |
+| 建行（`finish_breaking`） | 8.9 ms | 46161 | 1.1 ms | 1885 |
+
+第二輪，`InlineContent::new` 裡的六步：
+
+| 步驟 | 整套 | 只跑 Editor-TipTap |
+| --- | ---: | ---: |
+| 收集（`collapse_white_space`、bidi 控制字元、tag、soft hyphen） | 44.6 ms | 14.4 ms |
+| 找字型（`resolve_text`、`resolve_css_families`） | 712.6 ms | 60.8 ms |
+| span 和每個字元的樣式 | 23.5 ms | 4.2 ms |
+| shaping（`shape_with_line_breaks`） | 134.8 ms | 72.8 ms |
+| 切 item | 3.8 ms | 0.2 ms |
+| `InlineLayout::new` | 15.1 ms | 0.7 ms |
+
+第三輪，找字型和 shaping 分成每個 process 的前 20 次和之後（20 個 process）：
+
+| | 前 20 次 | 之後 |
+| --- | ---: | ---: |
+| `resolve_text` | 39.3 ms | 5.3 ms |
+| `resolve_css_families` | 776.7 ms | 55.8 ms |
+| shaping | 14.6 ms | 122.4 ms |
+
+看得出來的：
+
+- 找字型的 712 ms 幾乎都是每個 process 第一次用字型的成本：20 個 process 合計 777 ms，一個 process 約 39 ms。它落在第一個 iteration 或載入時，Speedometer 取中位數看不到，但每個 renderer process 的第一個有文字的頁面都付一次。不在這份 RFC 的範圍，記下來。
+- 扣掉那一次性的，穩定狀態合計約 330 ms：shaping 122（37%）、找字型 61（18%）、收集 45（13%）、斷行 32（10%）、每個字元的樣式 24（7%）、量內容寬度 20（6%）、`InlineLayout::new` 15（5%）、建行 9（3%）、切 item 4（1%）。
+- 斷行、量內容寬度、建行、切 item 合計約 20%：第 4、5 段整理的是這一塊。準備內容佔 80%。
+- 量內容寬度一次的時間是斷行一行的幾倍（Editor-TipTap：6.1 對 0.3 µs），整個 suite 是斷行的兩倍：min-content 逐個 cluster 走。
+- 穩定狀態的 `resolve_css_families` 有兩個 process 特別多（各 20 和 24 ms，其餘接近 0）。
