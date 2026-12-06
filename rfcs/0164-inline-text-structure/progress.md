@@ -362,3 +362,20 @@ TipTap 少 13.1 ms，是先前量到我們和 Chrome 在文字上差的 18 ms（
 
 **跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text --all-targets -- -D warnings`、`sanity.py` 的七項。
 
+**量測**（對前一步 `ad53065e`；Speedometer 9 輪、blink-perf 5 輪）：
+
+| Suite／頁面 | 前一步 | 兩代 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 50.5 | 37.7 | -25.3% |
+| Editor-CodeMirror（ms） | 19.7 | 20.1 | +1.8% |
+| NewsSite-Next（ms） | 67.2 | 67.4 | +0.3% |
+| TodoMVC-Preact-Complex-DOM（ms） | 15.0 | 14.9 | -1.0% |
+| `layout/ArabicLineLayout.html`（runs/s） | 824.3 | 829.9 | 快 0.7% |
+| `layout/hindi-line-layout.html`（runs/s） | 1398.6 | 1407.2 | 快 0.6% |
+| `layout/japanese-kokoro-insert.html`（ms） | 26.3 | 25.9 | -1.5% |
+| `layout/character_fallback.html`（ms） | 4.5 | 4.7 | +3.3%（各輪 4.1–5.0，在範圍內） |
+| `layout/latin-ebook.html`（ms） | 83.6 | 84.9 | +1.4% |
+| `layout/line-layout.html`（runs/s） | 1592.5 | 1567.9 | 慢 1.5% |
+
+TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以外的差都在雜訊裡：那些頁面的文字沒有碰到過上限，走的路只多了命中時複製一次 `Arc`（原本呼叫的地方就會複製）。TipTap 的好處大半來自一輪和下一輪的文字一樣（「已決定的事項」第 8 條）。
+
