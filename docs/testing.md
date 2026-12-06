@@ -93,6 +93,8 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 行內內容裡一段普通的 cluster 一次處理（`layout` 的 `InlineLayout::try_line`、`compute_content_widths`） | 每一行、每次量內容寬度也逐個 cluster 走一遍，比對排出來的行（斷在哪、行高、每一段完全相同）和兩個寬度（min-content 完全相同）；行寬和 max-content 是從位置表讀的，和逐個相加差在加法的順序，容許到那麼多次 `f32` 加法能差的上限（`text::sums_apart`：加法次數乘上最後一個 bit）；有 cluster 的結尾落在行寬的這個範圍裡時那一行不比（兩種加法可能落在行寬的兩邊）。沒有 atomic inline 的內容只走一遍就得到兩個寬度時，也照 max-content 再走一遍比對 |
 | 斷行時一段普通的 cluster 讀位置表（`text` 的 `Clusters::plain_stretch`） | 每次也逐個 cluster 走同一段，比對停在哪一筆紀錄、為什麼停、最後是不是 `break-spaces` 的空白、兩個可以斷的地方（位置完全相同）和行寬（加法順序的範圍內）；有 cluster 的結尾落在行寬附近時不比 |
 | 一行的一片文字的寬度（`text` 的 `ShapedText::stretch`） | 從位置表讀的和逐個 cluster 加的比（加法順序的範圍內）；沒有表時照紀錄分組加的，和逐個 cluster 加的逐位元相同 |
+| 收集行內內容的文字時，兩個 white space 之間的 ASCII 字元一次附加（`layout` 的 `collapse_white_space`） | 每份內容也逐個字元收一次，比對文字、每個 run 的範圍和樣式、tag 的位置、文字節點的對應表完全相同 |
+| 每個字元的 shaping 樣式和斷行規則整段相同時只記一個值（`layout` 的 `PerCharacter`） | 也照每個字元一格寫一份，每次加完比對長度，整段相同時比對每一格都是那個值、不同時比對兩份相同 |
 | 一段 cluster 的頭尾直接在它的 run 裡找（`text` 的 `ShapedText::places`） | 每次都和不假設 run 的搜尋比對 |
 | 斷行機會的快速表（`text` 的 `analysis::line_table`） | 預設斷行規則下每段也跑一次完整的 ICU4X `LineSegmenter` 比對斷行點 |
 | 清單的編號和 CSS counters（`layout`） | 每次建完、更新完也跑一次整份文件的 pass，比對每個 marker 和 `counter()` 的文字 |
