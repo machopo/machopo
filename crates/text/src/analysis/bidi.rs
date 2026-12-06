@@ -66,7 +66,7 @@ impl BidiDataSource for IcuBidiData {
 /// Fast check: whether `text` under `base` is guaranteed to resolve every
 /// character to level 0 without invoking `unicode-bidi` (Blink's pure-LTR
 /// fast path).
-fn is_simple_ltr(text: &str, base: BaseDirection) -> bool {
+fn is_only_ltr(text: &str, base: BaseDirection) -> bool {
     if base == BaseDirection::Rtl {
         return false;
     }
@@ -109,7 +109,7 @@ pub fn analyze_bidi(text: &str, base: BaseDirection) -> BidiAnalysis {
         };
     }
 
-    if is_simple_ltr(text, base) {
+    if is_only_ltr(text, base) {
         let result = BidiAnalysis {
             paragraph_level: 0,
             char_levels: vec![0; char_count],

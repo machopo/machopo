@@ -38,7 +38,7 @@ impl Positions {
             // character a line takes on its own, and comes right after the
             // run before it, so that a stretch can go on into it: only
             // where the glyphs of such runs end is ever read.
-            let mut plain = !run.is_inline_object
+            let mut is_simple = !run.is_inline_object
                 && !run.glyph_range.is_empty()
                 && run.glyph_range.start == glyph
                 && byte.is_none_or(|byte| byte == run.text_range.start);
@@ -55,16 +55,16 @@ impl Positions {
                         // runs after it end.
                         let advance = record.advance();
                         let counts = advance.is_finite();
-                        plain &= record.is_glyph() & (advance >= 0.0) & counts;
+                        is_simple &= record.is_glyph() & (advance >= 0.0) & counts;
                         if counts {
                             sum += f64::from(advance);
                         }
                         *end = sum;
                     }
                 }
-                _ => plain = false,
+                _ => is_simple = false,
             }
-            simple.push(plain && shaped.analysis.none_on_its_own(run.text_range.clone()));
+            simple.push(is_simple && shaped.analysis.none_on_its_own(run.text_range.clone()));
         }
 
         let count = u32::try_from(simple.len()).unwrap_or(u32::MAX);

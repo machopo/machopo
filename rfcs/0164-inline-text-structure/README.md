@@ -112,16 +112,25 @@
 
 ### 第 2 段：走哪條路在一個地方決定
 
-目標：一段文字能不能從位置表讀，`text` 裡一個地方決定；`layout` 只看樣式的條件。名字只留兩個，各有一句定義，寫在 `crates/text/README.md`。
+目標：一段文字要不要一段一段拿，每一層各一個地方決定；名字只留兩個，各有一句定義，寫在 `crates/text/README.md`。這一段不改任何算出來的數字，也不擴大位置表（「已決定的事項」第 5 條）。
 
-要回答的問題，照可以拿掉多少條件排：
+做三件事：
 
-1. **有「沒有 glyph」的 cluster 的 run**現在不算簡單：shaper 把一個字元的 glyph 拿掉時（zero width joiner 和 non-joiner、U+200B、variation selector 這類可忽略的字元），它的 cluster 是一筆沒有 glyph 的紀錄，整個 run 就逐個走。位置表本來就是每筆紀錄一個累計位置，這種紀錄的寬度是 0，表上讀得出來；要確認的是讀的地方哪裡假設每個 cluster 都有 glyph（`plain` 給的「可不可忽略」、一行有沒有內容），以及這種 run 有多常見（印地文、波斯文的 joiner，中日文網頁的 U+200B）。一個 cluster 幾個 glyph（ligature、組合字元、印地文的音節）現在就讀位置表（`Span` 的 `cluster_start`、`cluster_end`、`record_at`）；草稿原本寫成它們不算簡單，是讀錯了條件。
-2. **letter／word spacing**。我們在讀的時候才加（`Cluster::spacing_delta`），所以有 spacing 的文字整個不走位置表；Blink 在 shaping 完把 spacing 加進 `ShapeResult`（`ApplySpacing`）。位置表建的時候把 spacing 算進去的話，這個條件可以拿掉；shaped run 已經記著它的 spacing，表是跟著 `ShapedText` 的。
-3. **tab 和強制換行**。Blink 是各自的 `kControl` item，文字的 item 裡沒有；tab 的寬度在斷行時照當時的位置算，再走回同一個處理文字的函式。我們是文字 run 裡的 cluster。改成各自的 item 的話，`none_on_its_own` 剩下 soft hyphen 一種（Blink 的 soft hyphen 也留在文字裡）。
-4. **負的寬度、不是數字的寬度**：位置表要單調才能二分。留著當唯一「不能從表讀」的情況。
+1. **`layout` 的條件收成一個**（`StretchStart::takes_stretch`）：斷行和量內容寬度原本各寫一份六個條件（沒有 spacing、樣式會換行、前一個 cluster 的樣式會換行、沒有黏著前面的 tag、前面沒有留著 soft hyphen、不是剛讓上一段停下來的那個 cluster），改成兩邊填同一個有欄位名字的值、問同一個函式。兩邊對「黏著」的寫法不同（斷行讀 `state.glue_next`，量寬度讀「run 的第一個而且黏著」）是同一件事：斷行的旗標在讀完下一個 cluster 時才清掉，量寬度在 run 開頭就取出來。照原樣各自傳進去。
+2. **名字**：「plain」（普通的）只指 cluster：一行不必另外處理的，也就是不是 tab、強制換行、soft hyphen、inline object。「simple」（簡單的）只指 run：能讀位置表的。分析那一趟快路原本也叫 plain text，改叫 Latin text（`latin_flags_of`；它的範圍是 Latin 到 Extended-B 和一般標點）；bidi 的 `is_simple_ltr` 改叫 `is_only_ltr`；`try_line_by`、`content_widths_by` 的參數 `plain`（這次要不要一段一段拿）改叫 `stretches`；`Positions::of` 裡的區域變數 `plain` 改叫 `is_simple`。
+3. **`text` 裡的兩個定義已經各只有一處**，寫明就好：普通的 cluster 是 `Clusters::plain` 停下來的條件，簡單的 run 是 `Positions::of`。
 
-每一項拿掉一個條件，也多一點要顧的事；這一段開始時列各項的成本，一項一項決定，不要求全做。做完之後 `layout` 裡逐個 cluster 的那條路還在（soft hyphen、不換行的樣式之間的交界、放不下又沒有地方斷的行），但走到它的條件寫在一個地方。
+**原本的草稿列了四項「可以從位置表拿掉的條件」，量過之後這一段都不做**（數字在 `progress.md` 的「第 2 段開始前：cluster 是怎麼被讀的（2026-12-06）」）：斷行已經有 96% 到 100% 的 cluster 從位置表讀，四項裡有 spacing 的、有「沒有 glyph」的 cluster 的、有 tab 的在量測的頁面上是 0 到幾百個，有強制換行的 run 佔 0.9%；擴表換不到時間。它們還值得做的理由是少一條路，放到本來就要改寫那塊程式的階段：
+
+| 條件 | 現在為什麼逐個走 | Blink | 什麼時候處理 |
+| --- | --- | --- | --- |
+| 樣式不換行（斷行時 3% 的 cluster，剩下最多的） | 一段一段拿的那條寫成「找放不下的地方和最後能斷的地方」，沒有納入不必斷的文字 | 同一個斷行程式，不換行只是找不到斷行機會 | 第 4 段 |
+| tab、強制換行 | 是文字 run 裡的 cluster，含有它們的 run 不簡單 | 各自的 `kControl` item，文字的 item 裡沒有 | 第 5 段（重切 item 時） |
+| letter／word spacing | 讀的時候才加（`Cluster::spacing_delta`），位置表裡是沒加的寬度 | shaping 完加進 `ShapeResult`（`ApplySpacing`） | 第 5 段做完時看逐個走的還剩多少再決定 |
+| 有「沒有 glyph」的 cluster 的 run（shaper 拿掉 glyph 的可忽略字元：ZWJ、ZWNJ、U+200B、variation selector） | 建表時保守排除；表存得下（寬度 0） | 位置表每個字元一筆，都在 | 同上 |
+| 負的、不是數字的寬度 | 位置表要單調才能二分 | — | 留著，唯一「不能讀表」的情況 |
+
+一個 cluster 幾個 glyph（ligature、組合字元、印地文的音節）現在就讀位置表（`Span` 的 `cluster_start`、`cluster_end`、`record_at`）；草稿原本寫成它們不算簡單，是讀錯了條件。
 
 ### 第 3 段：位置的提示和留下來的快路
 
@@ -166,7 +175,7 @@
 | --- | --- |
 | 讀一段文字的入口 | `text` 對外的清單就是第 1 段的表（各對應一個階段）；`plain_clusters` 不存在；`plain`、`plain_advance` 在第 4 段之後只剩內容寬度需要的 |
 | 一段多寬只在一個地方算 | `text` 裡選「讀位置表還是加起來」的地方一個 |
-| 走哪條路在一個地方決定 | `layout` 裡沒有判斷文字性質的條件（只有樣式的）；`text` 裡判斷的地方一個 |
+| 走哪條路在一個地方決定 | `layout` 裡樣式和行的條件只寫在 `StretchStart::takes_stretch`，斷行和量內容寬度都問它；`text` 裡普通的 cluster 和簡單的 run 各一個定義 |
 | 名字 | 「plain」「simple」各一個定義，寫在 `crates/text/README.md`；程式裡沒有第三種用法 |
 | 位置 | `ClusterPosition` 不帶提示，或留著的理由有量測的數字 |
 | 「放不下時退到哪」 | 寫一次 |
@@ -229,16 +238,17 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 2. （2026-12-06）量測：每一步量 Editor-TipTap、TodoMVC-Preact-Complex-DOM（`bench.py speedometer --suites … --against 前一步`）和 blink-perf `layout/` 的六頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`，`--against 前一步`）；開始前和整份做完各量一次整套 Speedometer。開始前那一次是新的基準（`main` 在 RFC 0161 量完之後多了 style 的改動）。數字記在 `progress.md`。
 3. （2026-12-06）第 1 段做兩件：拿掉 `plain_clusters`；「一段多寬」收成 `text` 裡一個內部函式。`stretch` 留著（它是建行的問法），`plain` 和 `plain_advance` 留到第 4 段決定。不選「現在就把 min-content 改成在斷行機會之間問位置表、拿掉 `plain`」：入口數一樣，改動較大，而且第 4 段若用同一個斷行的程式算內容寬度，新的問法又要拿掉。同一天先定的「max-content 用 `f64` 累計、拿掉 `plain_advance`」動手前撤回：它和斷行捨入的地方不一樣，很長的行上差得到 `BREAK_TOLERANCE` 的量級（第 1 段的段落）。
 4. （2026-12-06）每一步照樣量、照樣記，但整理的各段（第 1 到 4 段）裡約 3% 以內、看不出是算法造成的差不當場追：這幾段不改算法，量到的是程式碼排列的影響（第 1 段只搬了一個函式，各頁就在 −3.3% 到 +1.3% 之間、方向不一），後面的段落會再改寫同一段程式。超過約 3%、或看得出是多做了事的才當場處理；其餘在第 4 段做完時對 `main` 量一次、一起看。「驗收」的「不變慢」照這個讀。
+5. （2026-12-06）第 2 段只整理、不擴大位置表（選項 A）。量過：斷行 96% 到 100% 的 cluster 已經從位置表讀，草稿列的四項條件在量測的頁面上合計不到 1%。不選「順便把不換行的樣式收進位置表」（B）：要在一段一段拿的那條多一個模式，第 4 段會重寫同一段，效益量不出來。不選「現在就照 Blink 把 tab、強制換行拆成 item、spacing 算進表」（C）：第 5 段本來就要重切 item，現在做是做兩次。各項改在哪一段處理，寫在第 2 段的表。
 
 ## 待決定
 
 1. **第 5 段做不做、做到哪**：第 4 段做完時列它的範圍（`paint`、hit test、游標、選取各要動什麼）再決定。
-2. 第 2 段的四項各做不做：那一段開始時列成本。
+2. spacing 和「沒有 glyph」的 cluster 要不要收進位置表：第 5 段做完時看逐個走的那條路還剩多少（tab、強制換行那時已經是自己的 item）。
 3. 第 4 段 `content_widths_by` 的 A 或 B：那一段開始時量。
 
 ## 之後的可能
 
-- 寬度改成定點數：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。
+- 寬度改成定點數（Blink 的 `LayoutUnit`、`TextRunLayoutUnit`）：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。這份不做：整個 layout（包括 taffy）都是 `f32`，只改文字內部會讓算出來的數字差在次像素、reftest 和 WPT 要整批重新確認；而它要解決的最麻煩的一件（斷行和 max-content 要在同樣的地方捨入）在第 4 段兩邊走同一段程式之後就不存在。
 - taffy 的 flex 重複排 item 的原因。
 - canvas 的 `measureText` 算墨水範圍的成本。
 - relayout 時沿用沒變的 item 的 shaping 結果（Blink 的 `ReusingTextShaper`）：RFC 0161 用計數量過，Speedometer 上同一個 block 只改一部分文字的不到 1%，現在沒有理由做；文字的 item 改成一段樣式之後，要做的話有地方放。

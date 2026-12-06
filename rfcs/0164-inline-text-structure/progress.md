@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 讀的問法收成一套 | ✅ | 2026-12-06 |
-| 2. 走哪條路在一個地方決定 | | |
+| 2. 走哪條路在一個地方決定 | ✅ | 2026-12-06 |
 | 3. 位置的提示和留下來的快路 | | |
 | 4. 斷行的程式 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
@@ -19,6 +19,8 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| 一段文字要不要一段一段拿，樣式和行的條件只在 `StretchStart::takes_stretch` | `rg 'unspaced' crates/layout/src/inline.rs`：條件只在那個函式裡；`mutants-2.toml` 的 11 條 |
+| 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline.rs` 沒有第三種用法 |
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
 
@@ -90,3 +92,45 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 | `line-layout`（runs/s） | 1609.3（1607.4–1612.3） | 1612.0（1610.3–1614.3） | 快 0.2% | 1613.4（1610.7–1616.4） | 1633.8（1631.2–1636.8） | 快 1.3% |
 
 這一段沒有改任何算法，兩次的差都在 ±3.3% 以內、方向不一（`character_fallback` 的區間很寬，不算）：是程式碼排列的影響。`stretch` 原本把三條路直接寫在自己（`#[inline]`）裡，搬成一般的函式後每片文字多一次呼叫，一個字一個 run 的兩頁慢約 1%；標成 inline 後 `hindi-line-layout` 回來，`ArabicLineLayout` 還差 0.7%，Editor-TipTap 反而 +1.3%（區間只重疊一點）。留著 inline 的版本，不再追（「已決定的事項」第 4 條）。
+
+### 第 2 段開始前：cluster 是怎麼被讀的（2026-12-06）
+
+臨時的計數器（沒有 commit，量完還原）：斷行（`try_line_by` 和 `plain_stretch`）和量內容寬度（`content_widths_by`）裡，每個 cluster 是從位置表讀的、`plain` 走過的，還是讀成完整的 `Cluster`，後者各是哪個條件擋下來的。`perf` profile、`--single-process`；Speedometer 是 `bench.py speedometer --browser machopo --single-process --iterations 2`（20 個 suite 合計），blink-perf 是各頁單獨跑一次。「位置表」那一列數的是紀錄（一個 cluster 幾個 glyph 時多算），其他列是 cluster。
+
+斷行：
+
+| | Speedometer | `ArabicLineLayout` | `hindi-line-layout` | `japanese-kokoro-insert` | `latin-ebook` | `line-layout` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 從位置表讀 | 1406595（96.0%） | 100.0% | 97.2% | 99.1% | 97.1% | 100.0% |
+| 逐個：樣式不換行 | 44951（3.1%） | 0.0% | 0.0% | — | 2.8% | 0.0% |
+| 逐個：run 裡有強制換行（不簡單的 run，`plain` 走） | 12939（0.9%） | — | — | — | — | — |
+| 逐個：黏著前面的 tag | 86 | — | 2.8% | 0.0% | 0.1% | — |
+| 逐個：讓上一段停下來的那個 cluster | 111 | — | — | 0.9% | 0.0% | — |
+| 逐個：有 spacing | 198 | — | — | — | — | — |
+| 逐個：沒有 glyph 的 cluster、tab、soft hyphen、inline object 的 run、不連續的 run、負的寬度 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+量內容寬度（只有 Speedometer 有；六頁的版面不問內容寬度）：`plain` 走過 1180590（96.6%），逐個讀成 `Cluster` 的 41622（3.4%，其中樣式不換行 41282）。
+
+看得出來的：
+
+- 斷行已經有 96% 到 100% 從位置表讀。草稿第 2 段列的四個「可以拿掉的條件」裡，沒有 glyph 的 cluster、spacing、tab 在這些頁面上是 0 或幾百個；只有強制換行有 0.9%。把位置表擴到它們身上換不到東西。
+- 剩下逐個走的，最多的是不換行的樣式（3%）。
+- 量內容寬度時每個 cluster 都走一次（`plain`）：118 萬個，和斷行從位置表讀的 141 萬筆是同一個量級，而斷行讀一段只做幾次比較。還在逐個 cluster 做事的，主要是 min-content，不是斷行。
+
+### 第 2 段（2026-12-06）
+
+照「已決定的事項」第 5 條只整理：
+
+- `layout` 的 `inline.rs`：`try_line_by` 和 `content_widths_by` 各自的六個條件改成填一個 `StretchStart`、問 `takes_stretch`。兩邊傳進去的值照原樣（斷行的「黏著」是 `state.glue_next`，量寬度的是「run 的第一個而且黏著」）。參數 `plain` 改叫 `stretches`。
+- `text`：分析的快路 plain text 改叫 Latin text（`latin_flags_of`、`latin_flags`、`LATIN_ASCII`、`Analyzer::latin_texts`）；`is_simple_ltr` 改叫 `is_only_ltr`；`Positions::of` 的區域變數 `plain` 改叫 `is_simple`。
+- 文件：`crates/text/README.md` 多「兩個名字」一條；`docs/architecture.md` 的「斷行或內容寬度的新規則」指到 `StretchStart`；`docs/testing.md`、`docs/test-gaps.md` 跟著改名。
+
+**測試**：`cargo test -p text` 45 + 109 個、`cargo test -p layout` 58 + 505 個通過。多一個測試（`the_measured_min_content_width_keeps_a_start_edge_with_its_word`），是 mutation test 找到的缺口：量 min-content 時「黏著 tag 的那個 cluster 不開始一段」原本沒有測試走到（既有的單元測試那個 run 有 letter-spacing，本來就逐個走）。
+
+**mutation test**（`mutants-2.toml`，11 條，`cargo test -p layout`，記憶體限制同第 1 段）：
+
+- 9 條抓到：`takes_stretch` 少掉 spacing、樣式換行、前一個換行、黏著、soft hyphen 各一個條件；永遠不拿一段；量寬度時把前一個的換行當成樣式的；斷行時把樣式的換行當成前一個的；斷行時黏著的不算黏著。
+- 1 條原本沒抓到，補了測試後抓到：量寬度時「黏著」改成「不是 run 的第一個才算」。
+- 1 條是跑不完（600 秒逾時）：讓上一段停下來的 cluster 又開始一段。那個 cluster 不普通，一段拿不走它，迴圈不前進；算抓到，但是靠逾時。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項；`test.py reftest text inline`（27 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline`（7445 個檢查，都照預期）。第 1 段沒跑的 reftest 和 WPT 也算在這一次。

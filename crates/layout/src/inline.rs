@@ -86,6 +86,51 @@ pub(crate) fn tab_advance(stops: TabStops, letter_spacing: f32, position: f32) -
     distance
 }
 
+/// What says whether the text from a cluster on is taken a stretch of plain
+/// clusters at a time, or that cluster on its own: the part of it that is
+/// the styles' and the line's, for breaking a line and for measuring content
+/// alike. Which clusters are plain, and which runs are read off where their
+/// glyphs end, the shaped text says.
+///
+/// A stretch is taken where all a cluster has to do with what is before it
+/// is that a line may end between them or may not, as the text has it
+/// (Blink's `LineBreaker` has the rest in its state and its items, and
+/// gives every text to `ShapingLineBreaker`).
+#[derive(Debug, Clone, Copy)]
+struct StretchStart {
+    /// The cluster stopped the stretch before it, which was taken from
+    /// here: it is one that stretch wasn't to take.
+    stopped_the_last: bool,
+    /// Its run has no `letter-spacing` and no `word-spacing`: those are
+    /// added to each cluster as it is read, and aren't in where the glyphs
+    /// end.
+    unspaced: bool,
+    /// Its style wraps: a stretch takes each of the text's line break
+    /// opportunities for a place the line may end.
+    wraps: bool,
+    /// The cluster before it wrapped too: a line doesn't end between one
+    /// that doesn't and the next.
+    after_wrap: bool,
+    /// It follows an open tag that took the opportunity before it, to stay
+    /// with it.
+    glued: bool,
+    /// What the soft hyphen before it, if it follows one, does to a line
+    /// that ends there.
+    after_soft_hyphen: SoftHyphens,
+}
+
+impl StretchStart {
+    #[inline]
+    fn takes_stretch(self) -> bool {
+        !self.stopped_the_last
+            && self.unspaced
+            && self.wraps
+            && self.after_wrap
+            && !self.glued
+            && self.after_soft_hyphen == SoftHyphens::Break
+    }
+}
+
 /// How a line may break after a soft hyphen (`U+00AD`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) enum SoftHyphens {
@@ -927,10 +972,10 @@ impl InlineLayout {
     }
 
     /// [`Self::compute_content_widths`], taking the plain clusters of a
-    /// style a stretch at a time (`plain`) or every cluster on its own: the
-    /// same widths, but for what the widest line's advances come to in the
-    /// last bits. `singly` counts the clusters taken on their own.
-    fn content_widths_by(&self, indent: f32, plain: bool, singly: &mut usize) -> (f32, f32) {
+    /// style a stretch at a time (`stretches`) or every cluster on its own:
+    /// the same widths, but for what the widest line's advances come to in
+    /// the last bits. `singly` counts the clusters taken on their own.
+    fn content_widths_by(&self, indent: f32, stretches: bool, singly: &mut usize) -> (f32, f32) {
         let mut min_width = 0.0_f32;
         let mut max_width = 0.0_f32;
         let mut running_min = indent;
@@ -1082,17 +1127,18 @@ impl InlineLayout {
                         let style_idx = styles.at(at.byte()) as usize;
                         let style = &self.span_styles[style_idx];
 
-                        // A stretch of plain clusters in a style that wraps,
-                        // after a cluster that wraps and left no soft
-                        // hyphen: each is a break before it or not, and its
-                        // advance.
-                        if plain
-                            && !std::mem::take(&mut on_its_own)
-                            && unspaced
-                            && style.wrap
-                            && prev_wrap
-                            && soft_hyphen == SoftHyphens::Break
-                            && !(first && glued)
+                        // A stretch of plain clusters: each is a break
+                        // before it or not, and its advance.
+                        if stretches
+                            && (StretchStart {
+                                stopped_the_last: std::mem::take(&mut on_its_own),
+                                unspaced,
+                                wraps: style.wrap,
+                                after_wrap: prev_wrap,
+                                glued: first && glued,
+                                after_soft_hyphen: soft_hyphen,
+                            })
+                            .takes_stretch()
                         {
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
@@ -1289,7 +1335,7 @@ impl InlineLayout {
     }
 
     /// [`Self::try_line`], taking the plain clusters of a style a stretch at
-    /// a time (`plain`) or every cluster on its own: the same line either
+    /// a time (`stretches`) or every cluster on its own: the same line either
     /// way, but for what its advances come to in the last bits. `singly`
     /// counts the clusters taken on their own; `near_room` is set when a
     /// cluster of a stretch ends about where the line's room does (only
@@ -1298,7 +1344,7 @@ impl InlineLayout {
         &self,
         start: InlineBreakToken,
         args: &LineArgs<'_>,
-        mut plain: bool,
+        mut stretches: bool,
         singly: &mut usize,
         #[cfg_attr(
             not(debug_assertions),
@@ -1632,23 +1678,25 @@ impl InlineLayout {
                         let style_idx = styles.at(at.byte());
                         let style = &self.span_styles[style_idx as usize];
 
-                        // A stretch of plain clusters in a style that wraps,
-                        // after a cluster that wraps and left no soft
-                        // hyphen (Blink's `LineBreaker::HandleText` gives
-                        // such a text to `ShapingLineBreaker`): only where
-                        // it stops fitting and the last place before that
-                        // to end the line are looked for, and the line's
-                        // state takes the stretch at once, not a cluster at
-                        // a time. It goes on through the text items that
-                        // follow in the style, as an inline item of Blink's
-                        // is of every font its text has.
-                        if plain
-                            && !std::mem::take(&mut on_its_own)
-                            && unspaced
-                            && style.wrap
-                            && state.prev_wrap
-                            && !state.glue_next
-                            && state.soft_hyphen == SoftHyphens::Break
+                        // A stretch of plain clusters (Blink's
+                        // `LineBreaker::HandleText` gives a text to
+                        // `ShapingLineBreaker`): only where it stops
+                        // fitting and the last place before that to end the
+                        // line are looked for, and the line's state takes
+                        // the stretch at once, not a cluster at a time. It
+                        // goes on through the text items that follow in the
+                        // style, as an inline item of Blink's is of every
+                        // font its text has.
+                        if stretches
+                            && (StretchStart {
+                                stopped_the_last: std::mem::take(&mut on_its_own),
+                                unspaced,
+                                wraps: style.wrap,
+                                after_wrap: state.prev_wrap,
+                                glued: state.glue_next,
+                                after_soft_hyphen: state.soft_hyphen,
+                            })
+                            .takes_stretch()
                         {
                             let last_item = self
                                 .text_items_end
@@ -1754,7 +1802,7 @@ impl InlineLayout {
                                 // With nowhere to end, the line overflows
                                 // to the next opportunity: what is left of
                                 // it is rare, and goes a cluster at a time.
-                                plain = false;
+                                stretches = false;
                             } else {
                                 // It fits: the line's state takes it, and
                                 // is kept as it is at the two places.

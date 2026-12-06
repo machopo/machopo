@@ -392,7 +392,7 @@ pub struct Analyzer {
     segmenters: [Option<LineSegmenterBorrowed<'static>>; 3],
     texts_looked_up: usize,
     words_given: usize,
-    plain_texts: usize,
+    latin_texts: usize,
 }
 
 impl Analyzer {
@@ -405,10 +405,10 @@ impl Analyzer {
         (self.texts_looked_up, self.words_given)
     }
 
-    /// How many texts were analyzed as plain ones, in one pass over their
+    /// How many texts were analyzed as Latin ones, in one pass over their
     /// characters, for tests.
-    pub fn plain_texts(&self) -> usize {
-        self.plain_texts
+    pub fn latin_texts(&self) -> usize {
+        self.latin_texts
     }
 
     fn line_segmenter(&mut self, rule: LineBreakRule) -> LineSegmenterBorrowed<'static> {
@@ -447,7 +447,7 @@ impl Analyzer {
         }
         self.find_line_breaks(text, options, char_line_breaks);
 
-        // Most texts are plain ones, and say so by their characters alone:
+        // Most texts are Latin ones, and say so by their characters alone:
         // one pass tells and fills them in, where the passes below each go
         // over the text to find the same of it. Blink knows as much of a
         // text when it collects it (an 8-bit string, or one of Latin and
@@ -455,9 +455,9 @@ impl Analyzer {
         // segments its scripts.
         if options.base_direction != BaseDirection::Rtl
             && !options.word_boundaries
-            && let Some(flags) = plain_flags_of(text, &self.line_positions)
+            && let Some(flags) = latin_flags_of(text, &self.line_positions)
         {
-            self.plain_texts = self.plain_texts.wrapping_add(1);
+            self.latin_texts = self.latin_texts.wrapping_add(1);
             let analysis = TextAnalysis {
                 paragraph_level: 0,
                 is_pure_ltr: true,
@@ -474,7 +474,7 @@ impl Analyzer {
                 let each = self.analyze_each(text, options);
                 assert_eq!(
                     analysis, each,
-                    "a plain text isn't as its characters say: {text:?}"
+                    "a Latin text isn't as its characters say: {text:?}"
                 );
             }
             return analysis;
@@ -712,9 +712,9 @@ impl Analyzer {
     }
 }
 
-/// The flags of each ASCII character in a plain text, but for the line break
+/// The flags of each ASCII character in a Latin text, but for the line break
 /// opportunity before it and a line feed's after a carriage return.
-const PLAIN_ASCII: [u8; 0x80] = {
+const LATIN_ASCII: [u8; 0x80] = {
     let mut flags = [FLAG_GRAPHEME_START; 0x80];
     flags[0x09] |= FLAG_WHITESPACE | KIND_TAB;
     flags[0x0A] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
@@ -725,17 +725,17 @@ const PLAIN_ASCII: [u8; 0x80] = {
     flags
 };
 
-/// The flags of `ch`, not ASCII, in a plain text, but for the line break
-/// opportunity before it; `None` of a character a plain text has none of.
+/// The flags of `ch`, not ASCII, in a Latin text, but for the line break
+/// opportunity before it; `None` of a character a Latin text has none of.
 ///
-/// A plain text's characters are those that are all of: Latin or of the
+/// A Latin text's characters are those that are all of: Latin or of the
 /// script around them ([`script::resolve_scripts`]'s own such set has them),
 /// a grapheme cluster each ([`alone_in_grapheme`]), in no emoji-presentation
 /// sequence (before the first character that makes one), and of no bidi class
 /// that makes a text other than left to right throughout (which leaves out
 /// the embeddings and overrides, U+202A to U+202E). Whole blocks: up to Latin
 /// Extended-B, and General Punctuation from the dashes to U+204E.
-fn plain_flags(ch: char) -> Option<u8> {
+fn latin_flags(ch: char) -> Option<u8> {
     Some(match ch {
         '\u{85}' | '\u{2028}' | '\u{2029}' => {
             FLAG_GRAPHEME_START | FLAG_WHITESPACE | KIND_MANDATORY_BREAK
@@ -751,9 +751,9 @@ fn plain_flags(ch: char) -> Option<u8> {
 }
 
 /// The flags of `text`'s characters, a byte for each of its bytes, if it is
-/// a plain one (see [`plain_flags`]), with its line break opportunities at
+/// a Latin one (see [`latin_flags`]), with its line break opportunities at
 /// `line_breaks`: what the passes over a text find of such a one, in one.
-fn plain_flags_of(text: &str, line_breaks: &[usize]) -> Option<Vec<CharFlags>> {
+fn latin_flags_of(text: &str, line_breaks: &[usize]) -> Option<Vec<CharFlags>> {
     let bytes = text.as_bytes();
     let mut flags_of = Vec::with_capacity(bytes.len());
     let mut line_breaks = line_breaks.iter().copied();
@@ -762,10 +762,10 @@ fn plain_flags_of(text: &str, line_breaks: &[usize]) -> Option<Vec<CharFlags>> {
     let mut at: usize = 0;
     while let Some(&byte) = bytes.get(at) {
         let (mut flags, length) = if byte.is_ascii() {
-            (PLAIN_ASCII[usize::from(byte)], 1)
+            (LATIN_ASCII[usize::from(byte)], 1)
         } else {
             let ch = text.get(at..)?.chars().next()?;
-            (plain_flags(ch)?, ch.len_utf8())
+            (latin_flags(ch)?, ch.len_utf8())
         };
         // Only a line feed stays with the carriage return before it.
         if byte == b'\n' && after_carriage_return {
@@ -950,45 +950,45 @@ mod tests {
         assert_eq!(starts("\u{201C}e\u{2014}"), [true, true, true]);
     }
 
-    fn plain(ch: char) -> bool {
-        ch.is_ascii() || plain_flags(ch).is_some()
+    fn latin(ch: char) -> bool {
+        ch.is_ascii() || latin_flags(ch).is_some()
     }
 
     /// What `analyzer` gives of `text`, checked against the passes that each
-    /// go over it, and whether it took the text for a plain one.
+    /// go over it, and whether it took the text for a Latin one.
     fn analyzed(analyzer: &mut Analyzer, text: &str, base: BaseDirection) -> (TextAnalysis, bool) {
         let options = AnalysisOptions {
             base_direction: base,
             ..AnalysisOptions::default()
         };
-        let before = analyzer.plain_texts();
+        let before = analyzer.latin_texts();
         let analysis = analyzer.analyze(text, options);
         assert_eq!(analysis, analyzer.analyze_each(text, options), "{text:?}");
-        (analysis, analyzer.plain_texts() != before)
+        (analysis, analyzer.latin_texts() != before)
     }
 
     #[test]
-    fn a_plain_text_s_characters_are_what_each_pass_finds_of_them() {
+    fn a_latin_text_s_characters_are_what_each_pass_finds_of_them() {
         let mut analyzer = Analyzer::new();
         let mut all = String::new();
         let mut count: usize = 0;
-        for ch in ('\0'..='\u{2100}').filter(|&ch| plain(ch)) {
+        for ch in ('\0'..='\u{2100}').filter(|&ch| latin(ch)) {
             count += 1;
             all.push(ch);
             // Alone, where a character of the script around it has none to
             // take, and among letters.
             for text in [String::from(ch), format!("a{ch}a")] {
                 for base in [BaseDirection::Ltr, BaseDirection::Auto] {
-                    let (analysis, was_plain) = analyzed(&mut analyzer, &text, base);
-                    assert!(was_plain, "{text:?}");
+                    let (analysis, was_latin) = analyzed(&mut analyzer, &text, base);
+                    assert!(was_latin, "{text:?}");
                     assert!(analysis.is_pure_ltr && analysis.paragraph_level == 0);
                 }
             }
         }
         // The blocks: U+0000 to U+024F, U+2010 to U+2029, U+202F to U+204E.
         assert_eq!(count, 0x250 + 0x1A + 0x20);
-        let (analysis, was_plain) = analyzed(&mut analyzer, &all, BaseDirection::Ltr);
-        assert!(was_plain);
+        let (analysis, was_latin) = analyzed(&mut analyzer, &all, BaseDirection::Ltr);
+        assert!(was_latin);
         assert_eq!(analysis.len(), all.len());
         // And in the other order, for what a character is after another.
         let reversed: String = all.chars().rev().collect();
@@ -996,9 +996,9 @@ mod tests {
     }
 
     #[test]
-    fn a_text_with_another_character_is_not_a_plain_one() {
+    fn a_text_with_another_character_is_not_a_latin_one() {
         let mut analyzer = Analyzer::new();
-        // Those just outside the blocks, and one of each thing a plain text
+        // Those just outside the blocks, and one of each thing a Latin text
         // has none of: a letter of another script, a combining mark, a bidi
         // control, an emoji, an inline object.
         for ch in [
@@ -1022,20 +1022,20 @@ mod tests {
             '\u{FFFC}',
             '\u{1F600}',
         ] {
-            assert!(!plain(ch), "U+{:04X}", u32::from(ch));
+            assert!(!latin(ch), "U+{:04X}", u32::from(ch));
             for text in [String::from(ch), format!("ab {ch}"), format!("{ch} ab")] {
-                let (_, was_plain) = analyzed(&mut analyzer, &text, BaseDirection::Ltr);
-                assert!(!was_plain, "{text:?}");
+                let (_, was_latin) = analyzed(&mut analyzer, &text, BaseDirection::Ltr);
+                assert!(!was_latin, "{text:?}");
             }
         }
-        assert_eq!(analyzer.plain_texts(), 0);
+        assert_eq!(analyzer.latin_texts(), 0);
     }
 
     #[test]
-    fn a_plain_text_is_one_under_a_direction_from_left_and_no_word_boundaries() {
+    fn a_latin_text_is_one_under_a_direction_from_left_and_no_word_boundaries() {
         let mut analyzer = Analyzer::new();
-        let (rtl, was_plain) = analyzed(&mut analyzer, "ab cd", BaseDirection::Rtl);
-        assert!(!was_plain);
+        let (rtl, was_latin) = analyzed(&mut analyzer, "ab cd", BaseDirection::Rtl);
+        assert!(!was_latin);
         assert_eq!((rtl.paragraph_level, rtl.is_pure_ltr), (1, false));
 
         let words = analyzer.analyze(
@@ -1045,23 +1045,23 @@ mod tests {
                 ..AnalysisOptions::default()
             },
         );
-        assert_eq!(analyzer.plain_texts(), 0);
+        assert_eq!(analyzer.latin_texts(), 0);
         let boundaries: Vec<bool> = (0..5).map(|at| words.is_word_boundary(at)).collect();
         assert_eq!(boundaries, [true, false, true, true, false]);
         assert!(!words.is_word_boundary(5));
 
         assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Auto).1);
         assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Ltr).1);
-        assert_eq!(analyzer.plain_texts(), 2);
+        assert_eq!(analyzer.latin_texts(), 2);
     }
 
     #[test]
-    fn a_plain_text_s_characters_have_their_bytes_breaks_and_flags() {
+    fn a_latin_text_s_characters_have_their_bytes_breaks_and_flags() {
         let mut analyzer = Analyzer::new();
         // Two and three bytes a character before the ones looked at.
         let text = "\u{E9}\u{2014} b\u{AD}c\u{A0}d\r\ne\n\rf\u{2028}g\u{85}h\u{202F}\ti";
-        let (analysis, was_plain) = analyzed(&mut analyzer, text, BaseDirection::Ltr);
-        assert!(was_plain);
+        let (analysis, was_latin) = analyzed(&mut analyzer, text, BaseDirection::Ltr);
+        assert!(was_latin);
         // A byte of flags for each byte of the text, a character's at its
         // first; its other bytes say what it is too, and nothing of the
         // place before it.
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_text_takes_its_breaks_under_each_rule() {
+    fn a_latin_text_takes_its_breaks_under_each_rule() {
         let mut analyzer = Analyzer::new();
         let break_all = AnalysisOptions {
             line_break: LineBreakRule::BreakAll,
@@ -1175,7 +1175,7 @@ mod tests {
         let analysis = analyzer.analyze_with_char_rules("\u{E9}bc de", options, &rules);
         assert_eq!(breaks(&analysis), [2, 3, 5]);
         assert_eq!(analysis, analyzer.analyze_each("\u{E9}bc de", options));
-        assert_eq!(analyzer.plain_texts(), 2);
+        assert_eq!(analyzer.latin_texts(), 2);
     }
 
     #[test]
@@ -1199,7 +1199,7 @@ mod tests {
             assert_eq!(analysis.run_at(0), None);
         }
         assert_eq!(analyzer.line_breaks_looked_up(), (0, 0));
-        assert_eq!(analyzer.plain_texts(), 0);
+        assert_eq!(analyzer.latin_texts(), 0);
     }
 
     #[test]
@@ -1215,7 +1215,7 @@ mod tests {
 
     #[test]
     fn what_every_character_of_a_stretch_is_is_read_off_its_bytes() {
-        // Not a plain text: a character of three bytes that is whitespace
+        // Not a Latin text: a character of three bytes that is whitespace
         // (U+3000), one that is ignorable (U+200D), an inline object.
         let text = "a \u{3000}\u{A0}b\u{AD}\u{200D}c\u{FFFC}";
         let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());

@@ -1,0 +1,83 @@
+# Mutation test of the one place it is said whether a stretch is taken:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-2.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "start: the cluster that stopped a stretch starts another"
+file = "crates/layout/src/inline.rs"
+from = """        !self.stopped_the_last
+            && self.unspaced"""
+to = """        self.unspaced"""
+
+[[mutant]]
+name = "start: a run with a spacing is taken a stretch at a time"
+file = "crates/layout/src/inline.rs"
+from = """            && self.unspaced
+            && self.wraps"""
+to = """            && self.wraps"""
+
+[[mutant]]
+name = "start: a style that doesn't wrap is taken a stretch at a time"
+file = "crates/layout/src/inline.rs"
+from = """            && self.wraps
+            && self.after_wrap"""
+to = """            && self.after_wrap"""
+
+[[mutant]]
+name = "start: a stretch starts after a cluster that doesn't wrap"
+file = "crates/layout/src/inline.rs"
+from = """            && self.after_wrap
+            && !self.glued"""
+to = """            && !self.glued"""
+
+[[mutant]]
+name = "start: a stretch starts at a cluster glued to its tag"
+file = "crates/layout/src/inline.rs"
+from = """            && !self.glued
+            && self.after_soft_hyphen == SoftHyphens::Break"""
+to = """            && self.after_soft_hyphen == SoftHyphens::Break"""
+
+[[mutant]]
+name = "start: a stretch starts after a soft hyphen that draws or doesn't break"
+file = "crates/layout/src/inline.rs"
+from = """            && !self.glued
+            && self.after_soft_hyphen == SoftHyphens::Break"""
+to = """            && !self.glued"""
+
+[[mutant]]
+name = "start: no stretch is taken"
+file = "crates/layout/src/inline.rs"
+from = """        !self.stopped_the_last
+            && self.unspaced"""
+to = """        false && !self.stopped_the_last
+            && self.unspaced"""
+
+[[mutant]]
+name = "widths: a cluster glued to its tag is glued only when not the run's first"
+file = "crates/layout/src/inline.rs"
+from = """                                glued: first && glued,"""
+to = """                                glued: !first && glued,"""
+
+[[mutant]]
+name = "widths: the style's wrap is the cluster before's"
+file = "crates/layout/src/inline.rs"
+from = """                                wraps: style.wrap,
+                                after_wrap: prev_wrap,"""
+to = """                                wraps: prev_wrap,
+                                after_wrap: prev_wrap,"""
+
+[[mutant]]
+name = "line: the cluster before's wrap is the style's"
+file = "crates/layout/src/inline.rs"
+from = """                                wraps: style.wrap,
+                                after_wrap: state.prev_wrap,"""
+to = """                                wraps: style.wrap,
+                                after_wrap: style.wrap,"""
+
+[[mutant]]
+name = "line: a glued cluster isn't"
+file = "crates/layout/src/inline.rs"
+from = """                                glued: state.glue_next,"""
+to = """                                glued: false,"""

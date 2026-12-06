@@ -341,6 +341,20 @@ fn the_measured_min_content_width_counts_the_hyphen() {
     assert_eq!(widths, [80.0, 100.0, 80.0, 100.0, 20.0]);
 }
 
+/// The measured min-content width keeps an inline element's start edge with
+/// the word after it: the opportunity before the word is taken before the
+/// edge, and the word doesn't start a piece of its own.
+#[test]
+fn the_measured_min_content_width_keeps_a_start_edge_with_its_word() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div style='width: 0'><div style='float: left'>XX <span style='padding-left: 30px'>XXX</span></div></div>
+         <div style='width: 0'><div style='float: left'>XX <span style='padding-left: 30px'>X XXX</span></div></div>"
+    ));
+    // `XX`, then the edge and `XXX`; the edge and `X`, with `XXX` a piece
+    // of its own, narrower than `XX`.
+    assert_eq!(line_box_widths(&laid), [90.0, 60.0]);
+}
+
 /// Tab stops are counted in the block container's space, Chrome's: its
 /// font's and its spacing, whatever the tab's own; the tab's own
 /// `tab-size` says how many, a `display: contents` element's too. They are
