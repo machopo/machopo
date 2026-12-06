@@ -100,6 +100,13 @@ const STYLE_SHIFT: u32 = 12;
 const LAYOUT_SHIFT: u32 = 20;
 /// A new node's: it was never styled.
 pub(crate) const NEW: u32 = StyleFlags::NEEDS_STYLE_RECALC.0 << STYLE_SHIFT;
+/// Own style dirty bits (everything in `StyleFlags` except
+/// `CHILD_NEEDS_STYLE_RECALC`). A connected node that already carries one of
+/// these and whose immediate `style_parent` already carries
+/// `CHILD_NEEDS_STYLE_RECALC` is already covered by its document's
+/// `style_recalc_root`.
+const OWN_DIRTY_STYLE_MASK: u32 =
+    (StyleFlags::ALL & !StyleFlags::CHILD_NEEDS_STYLE_RECALC.0) << STYLE_SHIFT;
 
 /// The `class` attribute (no namespace, no prefix).
 const CLASS_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::CLASS);
@@ -921,13 +928,19 @@ impl<'gc> Cx<'_, 'gc> {
         let data = self.ensure_document_data(document);
         let current = data.style_recalc_root.get(self.gc);
         if let Some(current) = current
-            && Gc::ptr_eq(current, document)
+            && (Gc::ptr_eq(current, document)
+                || Gc::ptr_eq(current, node)
+                || stop.is_some_and(|stop_node| Gc::ptr_eq(stop_node, current)))
         {
+            return;
+        }
+        if Gc::ptr_eq(node, document) {
+            data.style_recalc_root.set(self.gc, Some(document));
             return;
         }
         // Promote an unassigned light-DOM child of a shadow host to its host
         // so the recalc root always lies in the flat tree.
-        let target = if !Gc::ptr_eq(node, document) && self.flat_tree_parent(node).is_none() {
+        let target = if self.flat_tree_parent(node).is_none() {
             self.style_parent(node).unwrap_or(document)
         } else {
             node
@@ -947,9 +960,6 @@ impl<'gc> Cx<'_, 'gc> {
             data.style_recalc_root.set(self.gc, Some(document));
             return;
         };
-        if Gc::ptr_eq(stop_node, current) {
-            return;
-        }
         // Walk strict `style_parent` ancestors of `current`:
         // - hitting `target` means `target` is a strict ancestor of `current`
         //   (so `target` is the new LCA);
@@ -1027,12 +1037,23 @@ impl<'gc> Cx<'_, 'gc> {
 
     fn mark_style(&self, node: NodeRef<'gc>, flags: StyleFlags) {
         let node = self.flagged_for(node);
+        let had_own_dirty = node.flags.get() & OWN_DIRTY_STYLE_MASK != 0;
         self.set_flags(node, flags.0 << STYLE_SHIFT);
         let child_needs = StyleFlags::CHILD_NEEDS_STYLE_RECALC.0 << STYLE_SHIFT;
-        let mut at = self.style_parent(node);
+        let first = self.style_parent(node);
+        let mut at = first;
         while let Some(ancestor) = at.filter(|ancestor| ancestor.flags.get() & child_needs == 0) {
             self.set_flags(ancestor, child_needs);
             at = self.style_parent(ancestor);
+        }
+        // If `node` already had an own dirty style bit and its immediate
+        // `style_parent` already had `CHILD_NEEDS_STYLE_RECALC`, `node` is
+        // already covered by `document`'s `style_recalc_root`.
+        if had_own_dirty
+            && let (Some(first), Some(stop)) = (first, at)
+            && Gc::ptr_eq(first, stop)
+        {
+            return;
         }
         if self.is_connected(node) {
             self.update_style_recalc_root(self.document_of(node), node, at);
@@ -1113,6 +1134,40 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(next) = self.element_sibling(next, true) {
             self.mark_style(next, StyleFlags::FOLLOWS_CHANGE);
         }
+    }
+
+    /// Marks the element siblings around a child insertion or removal under
+    /// `parent` (`flagged == flagged_for(parent)`). For a plain light-DOM
+    /// parent (neither a shadow root nor a shadow host), `flagged` is already
+    /// their `style_parent` and already merged into `style_recalc_root`, so
+    /// setting the sibling flags directly skips redundant ancestor walks and
+    /// recalc-root updates.
+    fn siblings_changed_under(
+        &self,
+        parent: NodeRef<'gc>,
+        flagged: NodeRef<'gc>,
+        previous: Option<NodeRef<'gc>>,
+        next: Option<NodeRef<'gc>>,
+    ) {
+        if Gc::ptr_eq(flagged, parent) && parent.scope.get() & crate::shadow::SHADOW_HOST == 0 {
+            let mut marked = false;
+            if let Some(previous) = self.element_sibling(previous, false) {
+                self.set_flags(previous, StyleFlags::PRECEDES_CHANGE.0 << STYLE_SHIFT);
+                marked = true;
+            }
+            if let Some(next) = self.element_sibling(next, true) {
+                self.set_flags(next, StyleFlags::FOLLOWS_CHANGE.0 << STYLE_SHIFT);
+                marked = true;
+            }
+            if marked {
+                self.set_flags(
+                    flagged,
+                    StyleFlags::CHILD_NEEDS_STYLE_RECALC.0 << STYLE_SHIFT,
+                );
+            }
+            return;
+        }
+        self.siblings_changed(previous, next);
     }
 
     /// Whether `node` is an HTML or SVG `<style>` or an HTML `<link>`: its
@@ -1241,13 +1296,22 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `node`'s ancestors marked for both style and layout (something below
     /// needs each), to the first marked for both already. Updates the
-    /// document's style recalc root with `node`.
-    fn mark_ancestors(&self, node: NodeRef<'gc>) {
+    /// document's style recalc root with `node` unless `already_own_dirty`
+    /// shows `node` was already covered via an existing own dirty bit and an
+    /// already-marked `flat_tree_parent`.
+    fn mark_ancestors(&self, node: NodeRef<'gc>, already_own_dirty: bool) {
         let style_bit = StyleFlags::CHILD_NEEDS_STYLE_RECALC.0 << STYLE_SHIFT;
         let both = style_bit | (LayoutTreeFlags::CHILD_NEEDS_UPDATE.0 << LAYOUT_SHIFT);
+        let first = self.flat_tree_parent(node);
+        if already_own_dirty
+            && let Some(parent) = first
+            && parent.flags.get() & both == both
+        {
+            return;
+        }
         let mut stop = None;
         let mut cur = node;
-        let mut at = self.flat_tree_parent(cur);
+        let mut at = first;
         while let Some(ancestor) = at {
             let flags = ancestor.flags.get();
             if stop.is_none() && flags & style_bit != 0 {
@@ -1277,6 +1341,12 @@ impl<'gc> Cx<'_, 'gc> {
             if self.is_connected(cur) {
                 self.update_style_recalc_root(self.document_of(cur), cur, stop);
             }
+            return;
+        }
+        if already_own_dirty
+            && let (Some(parent), Some(stop_node)) = (first, stop)
+            && Gc::ptr_eq(parent, stop_node)
+        {
             return;
         }
         if self.is_connected(node) {
@@ -1375,6 +1445,8 @@ impl<'gc> Cx<'_, 'gc> {
         );
         let flagged = self.flagged_for(parent);
         let layout = LayoutTreeFlags::CHILD_NEEDS_UPDATE.0 << LAYOUT_SHIFT;
+        let had_own_dirty =
+            Gc::ptr_eq(flagged, parent) && flagged.flags.get() & OWN_DIRTY_STYLE_MASK != 0;
         if Gc::ptr_eq(flagged, parent) {
             self.set_flags(
                 flagged,
@@ -1385,8 +1457,8 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             self.shadow_root_children_changed(parent, flagged, layout);
         }
-        self.mark_ancestors(flagged);
-        self.siblings_changed(previous, next);
+        self.mark_ancestors(flagged, had_own_dirty);
+        self.siblings_changed_under(parent, flagged, previous, next);
         if sheets {
             self.style_sheets_changed(parent);
         }
@@ -1433,7 +1505,10 @@ impl<'gc> Cx<'_, 'gc> {
         }
         // The `:hover` or `:active` chain goes through it: the states move
         // to `parent` (below).
-        let states = node.flags.get() & (HOVERED | ACTIVE | FOCUS_CHAIN);
+        let node_flags = node.flags.get();
+        let states = node_flags & (HOVERED | ACTIVE | FOCUS_CHAIN);
+        let maybe_recalc_root = (node_flags & (StyleFlags::ALL << STYLE_SHIFT)) != 0
+            || self.element_has_animations(node);
         let uses = self.has_seen_uses();
         let iframes = self.has_seen_removal_steps();
         let names = self.has_seen(crate::form::NAMES_SEEN);
@@ -1468,18 +1543,22 @@ impl<'gc> Cx<'_, 'gc> {
                 self.name_removed(self.document_of(parent), at);
             }
         });
-        let document = self.document_of(parent);
-        if self
-            .style_recalc_root(document)
-            .is_some_and(|root| !self.is_connected(root))
-        {
-            // The previous recalc root was inside the removed subtree; its
-            // remaining connected ancestors may still hold
-            // `CHILD_NEEDS_STYLE_RECALC`, so fall back to `document`.
-            self.fallback_style_recalc_root(document);
+        if maybe_recalc_root {
+            let document = self.document_of(parent);
+            if self
+                .style_recalc_root(document)
+                .is_some_and(|root| !self.is_connected(root))
+            {
+                // The previous recalc root was inside the removed subtree; its
+                // remaining connected ancestors may still hold
+                // `CHILD_NEEDS_STYLE_RECALC`, so fall back to `document`.
+                self.fallback_style_recalc_root(document);
+            }
         }
         let flagged = self.flagged_for(parent);
         let layout = LayoutTreeFlags::CHILDREN_CHANGED.0 << LAYOUT_SHIFT;
+        let had_own_dirty =
+            Gc::ptr_eq(flagged, parent) && flagged.flags.get() & OWN_DIRTY_STYLE_MASK != 0;
         if Gc::ptr_eq(flagged, parent) {
             self.set_flags(
                 flagged,
@@ -1488,8 +1567,8 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             self.shadow_root_children_changed(parent, flagged, layout);
         }
-        self.mark_ancestors(flagged);
-        self.siblings_changed(previous, next);
+        self.mark_ancestors(flagged, had_own_dirty);
+        self.siblings_changed_under(parent, flagged, previous, next);
         if sheets {
             // The document `node` was in, `parent`'s.
             self.style_sheets_changed(parent);

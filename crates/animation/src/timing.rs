@@ -9,6 +9,21 @@ use computed_style::{EasingFunction, FillMode, PlaybackDirection};
 /// it was written as: `0.1s` is 100 ms, not 100.0000015, as in Chrome,
 /// which keeps times as doubles.
 pub(crate) fn milliseconds(seconds: f32) -> f64 {
+    if seconds == 0.0 {
+        return f64::from(seconds);
+    }
+    // Format into a stack buffer instead of allocating a `String`: every
+    // finite `f32` decimal representation fits in 64 bytes.
+    let mut buf = [0u8; 64];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    if std::io::Write::write_fmt(&mut cursor, format_args!("{seconds}")).is_ok() {
+        let len = usize::try_from(cursor.position()).unwrap_or(0);
+        if let Ok(text) = std::str::from_utf8(&buf[..len])
+            && let Ok(parsed) = text.parse::<f64>()
+        {
+            return parsed * 1000.0;
+        }
+    }
     seconds
         .to_string()
         .parse::<f64>()
@@ -259,5 +274,20 @@ impl Timing {
             current_iteration: Some(current_iteration),
             before_flag,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::milliseconds;
+
+    #[test]
+    fn milliseconds_preserves_decimal_f32_values() {
+        assert_eq!(milliseconds(0.0), 0.0);
+        assert!(milliseconds(-0.0).is_sign_negative());
+        assert_eq!(milliseconds(0.1), 100.0);
+        assert_eq!(milliseconds(0.15), 150.0);
+        assert_eq!(milliseconds(-0.25), -250.0);
+        assert_eq!(milliseconds(1.0), 1000.0);
     }
 }

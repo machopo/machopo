@@ -526,9 +526,13 @@ fn transition_all_fast_path_respects_groups_timing_and_discrete() {
     e.change(Arc::new((*base).clone()), 0.0);
     assert!(e.animations.is_empty());
 
-    // Zero duration + negative delay -> combined <= 0 -> no transition started.
+    // Zero duration + negative delay, and positive duration canceled by equal
+    // negative delay -> combined <= 0 -> no transition started.
     let mut e = Element::new(styled(0.0, "all", 0.0, -0.5));
     e.change(styled(100.0, "all", 0.0, -0.5), 0.0);
+    assert!(e.animations.is_empty());
+    let mut e = Element::new(styled(0.0, "all", 1.0, -1.0));
+    e.change(styled(100.0, "all", 1.0, -1.0), 0.0);
     assert!(e.animations.is_empty());
 
     // Inline property (`opacity`) changes while all Arc groups stay pointer-shared.
@@ -627,4 +631,118 @@ fn others_apply_in_global_order_across_zero_one_and_many() {
         width(&e.animations.apply_css_animations(2000.0, &base)),
         100.0
     );
+}
+
+/// Zero-allocation fast paths for single and multi-entry named
+/// `transition-property` lists, duplicate last-entry-wins overrides,
+/// stack overflow (> 16 properties), and `matching_transitions` table switch.
+#[test]
+fn named_transition_fast_paths_and_large_lists() {
+    // 1. Multi-entry named list (Tailwind-style): skips unchanged groups,
+    //    applies last-entry-wins timing (including overriding to 0s), and
+    //    respects `allow-discrete`.
+    let make = |opacity: f32, position: Position, props: &[&str], durations: &[f32]| {
+        let mut style = ComputedStyle::initial();
+        style.opacity = opacity;
+        style.position = position;
+        style.transitions = transitions(props, 1.0, 0.0);
+        style.transitions_mut().duration = durations.into();
+        Arc::new(style)
+    };
+    let mut e = Element::new(make(
+        1.0,
+        Position::Static,
+        &["color", "opacity", "opacity"],
+        &[1.0, 1.0, 0.0],
+    ));
+    e.change(
+        make(
+            0.0,
+            Position::Static,
+            &["color", "opacity", "opacity"],
+            &[1.0, 1.0, 0.0],
+        ),
+        0.0,
+    );
+    assert!(
+        e.animations.is_empty(),
+        "later 0s entry for opacity must override earlier 1s entry"
+    );
+
+    // Multi-entry `allow-discrete` with second property changed and unrelated first property.
+    let before = make(1.0, Position::Static, &["color", "position"], &[0.15, 0.25]);
+    let mut after = (*make(
+        1.0,
+        Position::Absolute,
+        &["color", "position"],
+        &[0.15, 0.25],
+    ))
+    .clone();
+    after.transitions_mut().behavior = Arc::new([
+        TransitionBehavior::Normal,
+        TransitionBehavior::AllowDiscrete,
+    ]);
+    let mut e = Element::new(before.clone());
+    e.change(Arc::new(after.clone()), 0.0);
+    assert_eq!(e.animations.transitions.len(), 1);
+    assert!(e.animations.animates(LonghandId::Position));
+    assert_eq!(e.animations.transitions[0].timing.duration, 250.0);
+
+    // Without `allow-discrete`, discrete property in multi-entry list does not start.
+    after.transitions_mut().behavior = Arc::new([TransitionBehavior::Normal]);
+    let mut e = Element::new(before);
+    e.change(Arc::new(after), 0.0);
+    assert!(e.animations.is_empty());
+
+    // Negative combined duration on multi-entry list (`duration: 0.1s, delay: -0.1s`).
+    let mut neg_before = (*make(1.0, Position::Static, &["color", "opacity"], &[0.1, 0.1])).clone();
+    neg_before.transitions_mut().delay = Arc::new([0.0, -0.1]);
+    let mut neg_after = neg_before.clone();
+    neg_after.opacity = 0.0;
+    let mut e = Element::new(Arc::new(neg_before));
+    e.change(Arc::new(neg_after), 0.0);
+    assert!(e.animations.is_empty());
+
+    // 2. More than 16 distinct physical longhands (`border` expands to 17
+    //    longhands + `opacity` + duplicate `border-top-width`) overflows the
+    //    16-entry stack buffer and exercises `matching_transitions`'s
+    //    linear-to-indexed table transition (including overriding an entry
+    //    already added during the linear phase).
+    let make_border = |border_w: f32, opacity: f32, props: &[&str], durations: &[f32]| {
+        let mut style = ComputedStyle::initial();
+        style.border_mut().width.top = border_w;
+        style.opacity = opacity;
+        style.transitions = transitions(props, 1.0, 0.0);
+        style.transitions_mut().duration = durations.into();
+        Arc::new(style)
+    };
+    let props = &["border", "opacity", "border-top-width"];
+    let durs = &[0.5, 0.2, 0.75];
+    let mut e = Element::new(make_border(1.0, 1.0, props, durs));
+    e.change(make_border(4.0, 0.5, props, durs), 0.0);
+    assert_eq!(e.animations.transitions.len(), 2);
+    let top_dur = e
+        .animations
+        .transitions
+        .iter()
+        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::BorderTopWidth))
+        .expect("border-top-width transition")
+        .timing
+        .duration;
+    let opacity_dur = e
+        .animations
+        .transitions
+        .iter()
+        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::Opacity))
+        .expect("opacity transition")
+        .timing
+        .duration;
+    assert_eq!(top_dur, 750.0, "border-top-width must use overridden 0.75s");
+    assert_eq!(opacity_dur, 200.0, "opacity must use 0.2s");
+
+    // 3. Re-entering general path while transitions are running with `> 16`
+    //    properties updates target and replaces cleanly.
+    e.tick(100.0);
+    e.change(make_border(8.0, 0.5, props, durs), 100.0);
+    assert_eq!(e.animations.transitions.len(), 2);
 }

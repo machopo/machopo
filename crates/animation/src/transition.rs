@@ -14,7 +14,7 @@ use computed_style::{
 use css::interpolate::{
     AnimationType, diff_groups, interpolable, physical_animatable_all, same_value, style_group,
 };
-use css::properties::{LonghandId, longhands_of};
+use css::properties::{LonghandId, for_each_longhand_of};
 
 use crate::animation::{Animation, Owner, ReplaceState, TransitionOwner};
 use crate::css_animation::{CssAnimations, KeyframeEffect};
@@ -78,15 +78,29 @@ pub struct ElementAnimations {
 /// The transition-property entry that matches each longhand, the last
 /// one that names it (css-transitions 1): its index in the lists.
 fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
+    const LINEAR_LIMIT: usize = 16;
     let mut matched: Vec<(LonghandId, usize)> = Vec::new();
-    // Where each property is in `matched`: `all` lists every one.
+    // Direct-index table lazily allocated only when `matched` exceeds
+    // `LINEAR_LIMIT` (e.g. `transition-property: all`), avoiding a 4 KiB
+    // allocation for small named property lists.
     let mut at: Vec<Option<usize>> = Vec::new();
     // A flow-relative one names the physical one of the element's writing
     // direction.
     let writing_direction = style.writing_direction();
     let mut add_physical = |id: LonghandId, i: usize| {
         if at.is_empty() {
+            if let Some(entry) = matched.iter_mut().find(|(existing, _)| *existing == id) {
+                entry.1 = i;
+                return;
+            }
+            if matched.len() < LINEAR_LIMIT {
+                matched.push((id, i));
+                return;
+            }
             at.resize(LonghandId::COUNT, None);
+            for (idx, &(existing, _)) in matched.iter().enumerate() {
+                at[existing.index()] = Some(idx);
+            }
         }
         match at[id.index()] {
             Some(entry) => matched[entry].1 = i,
@@ -108,12 +122,12 @@ fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
                 }
             }
             TransitionProperty::Name(name) => {
-                for id in longhands_of(name).unwrap_or_default() {
+                for_each_longhand_of(name, |id| {
                     let id = id.physical_for(writing_direction);
                     if id.animation_type() != AnimationType::NotAnimatable {
                         add_physical(id, i);
                     }
-                }
+                });
             }
         }
     }
@@ -244,49 +258,173 @@ impl ElementAnimations {
         events: &mut Vec<AnimationEvent>,
     ) {
         let diff = diff_groups(before, after);
-        // Fast path for the common `transition: <duration>` (`transition-property: all`)
-        // case with no running or completed transitions: skip allocating
-        // `matching_transitions` and only inspect physical properties whose
-        // `ComputedStyle` group actually differs between `before` and `after`.
-        if self.transitions.is_empty()
-            && self.completed.is_empty()
-            && matches!(&*after.transitions.property, [TransitionProperty::All])
-        {
-            let (duration, easing, delay, behavior) = after.transitions.timing(0);
-            let (duration, delay) = (milliseconds(duration), milliseconds(delay));
-            let combined = duration.max(0.0) + delay;
-            if combined <= 0.0 || diff.is_empty() {
+        // Zero-allocation fast paths when no running or completed transitions
+        // exist yet: no cancellation or completion retention can happen, so
+        // only properties whose `ComputedStyle` group actually differs between
+        // `before` and `after` need inspection.
+        if self.transitions.is_empty() && self.completed.is_empty() {
+            if diff.is_empty() {
                 #[cfg(debug_assertions)]
-                if combined > 0.0 {
-                    for &(property, _) in physical_animatable_all() {
-                        debug_assert!(
-                            same_value(property, before, after),
-                            "diff_groups missed changed property {property:?}"
-                        );
-                    }
-                }
-                return;
-            }
-            let generation = *order;
-            for &(property, group) in physical_animatable_all() {
-                if !diff.intersects(group) {
+                for &(property, _) in physical_animatable_all() {
                     debug_assert!(
                         same_value(property, before, after),
                         "diff_groups missed changed property {property:?}"
                     );
-                    continue;
                 }
-                if !same_value(property, before, after)
-                    && (interpolable(property, before, after)
-                        || behavior == TransitionBehavior::AllowDiscrete)
-                {
-                    self.start(
-                        property, before, after, before, 1.0, delay, duration, easing, now, order,
-                        generation, events,
-                    );
+                return;
+            }
+            match &*after.transitions.property {
+                [TransitionProperty::None] => return,
+                [TransitionProperty::All] => {
+                    let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(0);
+                    if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                        return;
+                    }
+                    let generation = *order;
+                    let mut timing_ms: Option<(f64, f64)> = None;
+                    for &(property, group) in physical_animatable_all() {
+                        if !diff.intersects(group) {
+                            debug_assert!(
+                                same_value(property, before, after),
+                                "diff_groups missed changed property {property:?}"
+                            );
+                            continue;
+                        }
+                        if !same_value(property, before, after)
+                            && (interpolable(property, before, after)
+                                || behavior == TransitionBehavior::AllowDiscrete)
+                        {
+                            let (duration, delay) = *timing_ms.get_or_insert_with(|| {
+                                (milliseconds(raw_duration), milliseconds(raw_delay))
+                            });
+                            if duration.max(0.0) + delay <= 0.0 {
+                                return;
+                            }
+                            self.start(
+                                property, before, after, before, 1.0, delay, duration, easing, now,
+                                order, generation, events,
+                            );
+                        }
+                    }
+                    return;
+                }
+                [TransitionProperty::Name(name)] => {
+                    let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(0);
+                    if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                        return;
+                    }
+                    let writing_direction = after.writing_direction();
+                    let generation = *order;
+                    let mut timing_ms: Option<(f64, f64)> = None;
+                    for_each_longhand_of(name, |id| {
+                        let property = id.physical_for(writing_direction);
+                        if property.animation_type() == AnimationType::NotAnimatable {
+                            return;
+                        }
+                        if !diff.intersects(style_group(property)) {
+                            debug_assert!(
+                                same_value(property, before, after),
+                                "diff_groups missed changed property {property:?}"
+                            );
+                            return;
+                        }
+                        if !same_value(property, before, after)
+                            && (interpolable(property, before, after)
+                                || behavior == TransitionBehavior::AllowDiscrete)
+                        {
+                            let (duration, delay) = *timing_ms.get_or_insert_with(|| {
+                                (milliseconds(raw_duration), milliseconds(raw_delay))
+                            });
+                            if duration.max(0.0) + delay <= 0.0 {
+                                return;
+                            }
+                            self.start(
+                                property, before, after, before, 1.0, delay, duration, easing, now,
+                                order, generation, events,
+                            );
+                        }
+                    });
+                    return;
+                }
+                properties => {
+                    // Multi-entry named `transition-property` lists (e.g.
+                    // `color, background-color, border-color`) deduplicated on
+                    // the stack with zero heap allocations up to 16 distinct
+                    // physical properties.
+                    let mut stack = [(LonghandId::Display, 0usize); 16];
+                    let mut len = 0usize;
+                    let mut fits_stack = true;
+                    let writing_direction = after.writing_direction();
+                    'collect: for (i, property) in properties.iter().enumerate() {
+                        match property {
+                            TransitionProperty::None => {}
+                            TransitionProperty::All => {
+                                fits_stack = false;
+                                break;
+                            }
+                            TransitionProperty::Name(name) => {
+                                for_each_longhand_of(name, |id| {
+                                    if !fits_stack {
+                                        return;
+                                    }
+                                    let id = id.physical_for(writing_direction);
+                                    if id.animation_type() == AnimationType::NotAnimatable {
+                                        return;
+                                    }
+                                    if let Some(entry) = stack[..len]
+                                        .iter_mut()
+                                        .find(|(existing, _)| *existing == id)
+                                    {
+                                        entry.1 = i;
+                                    } else if len < stack.len() {
+                                        stack[len] = (id, i);
+                                        len = len.saturating_add(1);
+                                    } else {
+                                        fits_stack = false;
+                                    }
+                                });
+                                if !fits_stack {
+                                    break 'collect;
+                                }
+                            }
+                        }
+                    }
+                    if fits_stack {
+                        let generation = *order;
+                        for &(property, i) in &stack[..len] {
+                            if !diff.intersects(style_group(property)) {
+                                debug_assert!(
+                                    same_value(property, before, after),
+                                    "diff_groups missed changed property {property:?}"
+                                );
+                                continue;
+                            }
+                            if same_value(property, before, after) {
+                                continue;
+                            }
+                            let (raw_duration, easing, raw_delay, behavior) =
+                                after.transitions.timing(i);
+                            if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                                continue;
+                            }
+                            if !(interpolable(property, before, after)
+                                || behavior == TransitionBehavior::AllowDiscrete)
+                            {
+                                continue;
+                            }
+                            let (duration, delay) =
+                                (milliseconds(raw_duration), milliseconds(raw_delay));
+                            if duration.max(0.0) + delay > 0.0 {
+                                self.start(
+                                    property, before, after, before, 1.0, delay, duration, easing,
+                                    now, order, generation, events,
+                                );
+                            }
+                        }
+                        return;
+                    }
                 }
             }
-            return;
         }
         let matched = matching_transitions(after);
         let generation = *order;
@@ -308,11 +446,10 @@ impl ElementAnimations {
             self.completed
                 .retain(|(id, _)| matched.iter().any(|(other, _)| other == id));
         }
-        // Each listed transition's times, worked out once for all the
-        // properties it has.
+        // Each listed transition's times, worked out lazily on demand so
+        // unchanged properties avoid formatting/allocating `times`.
         let mut times: Vec<Option<(f64, f64)>> = Vec::new();
-        for (property, i) in matched {
-            let (duration, easing, delay, behavior) = after.transitions.timing(i);
+        let mut timing_for = |i: usize, raw_duration: f32, raw_delay: f32| -> (f64, f64) {
             if times.len() <= i {
                 #[expect(
                     clippy::arithmetic_side_effects,
@@ -321,15 +458,9 @@ impl ElementAnimations {
                 let len = i + 1;
                 times.resize(len, None);
             }
-            let (duration, delay) =
-                *times[i].get_or_insert_with(|| (milliseconds(duration), milliseconds(delay)));
-            let combined = duration.max(0.0) + delay;
-            // css-transitions 2: a pair that doesn't interpolate (a
-            // discrete property's, or `auto` and a length) transitions as
-            // a step with `allow-discrete`.
-            let transitionable = |from: &ComputedStyle, to: &ComputedStyle| {
-                interpolable(property, from, to) || behavior == TransitionBehavior::AllowDiscrete
-            };
+            *times[i].get_or_insert_with(|| (milliseconds(raw_duration), milliseconds(raw_delay)))
+        };
+        for (property, i) in matched {
             // A completed transition to another value is forgotten.
             if !self.completed.is_empty() {
                 self.completed
@@ -348,11 +479,20 @@ impl ElementAnimations {
                     continue;
                 }
                 let completed_here = self.completed.iter().any(|(id, _)| *id == property);
-                if !same_value(property, before, after)
-                    && !completed_here
-                    && combined > 0.0
-                    && transitionable(before, after)
+                if completed_here || same_value(property, before, after) {
+                    continue;
+                }
+                let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
+                if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                    continue;
+                }
+                if !(interpolable(property, before, after)
+                    || behavior == TransitionBehavior::AllowDiscrete)
                 {
+                    continue;
+                }
+                let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+                if duration.max(0.0) + delay > 0.0 {
                     self.start(
                         property, before, after, before, 1.0, delay, duration, easing, now, order,
                         generation, events,
@@ -368,11 +508,17 @@ impl ElementAnimations {
             let old_owner = owner(&old).clone();
             let progress = old.computed(now).progress.unwrap_or(0.0);
             canceled.push(old);
-            if !diff.intersects(style_group(property))
-                || same_value(property, before, after)
-                || !transitionable(before, after)
-                || combined <= 0.0
+            if !diff.intersects(style_group(property)) || same_value(property, before, after) {
+                continue;
+            }
+            let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
+            if !(interpolable(property, before, after)
+                || behavior == TransitionBehavior::AllowDiscrete)
             {
+                continue;
+            }
+            let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+            if duration.max(0.0) + delay <= 0.0 {
                 continue;
             }
             if same_value(property, &old_owner.reversing_adjusted_start, after) {

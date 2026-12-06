@@ -806,6 +806,171 @@ fn style_recalc_root_tracks_lca_and_conservative_fallbacks() {
     });
 }
 
+/// Bulk mutations, `mark_ancestors` layout propagation when style is already
+/// dirty, `siblings_changed_under` for plain vs shadow-host parents, and
+/// removing a root whose only state is `HAS_ANIMATIONS` (`moved_on`).
+#[test]
+fn style_recalc_root_bulk_mutations_siblings_and_animation_only_removal() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (document, html, body) = page(cx);
+        let list = cx.create_element(document, QualName::html("ul"));
+        let a = cx.create_element(document, QualName::html("li"));
+        let b = cx.create_element(document, QualName::html("li"));
+        let c = cx.create_element(document, QualName::html("li"));
+        cx.append_child(body, list).unwrap();
+        cx.append_child(list, a).unwrap();
+        cx.append_child(list, b).unwrap();
+        cx.append_child(list, c).unwrap();
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+
+        // 1. `list` only has `CHILD_NEEDS_STYLE_RECALC` (not own dirty) from
+        //    `a`; inserting a new child into `list` must promote root from `a`
+        //    to `list` (never mistaken for `already_own_dirty`).
+        cx.set_needs_style_recalc(a);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            a
+        ));
+        let d = cx.create_element(document, QualName::html("li"));
+        cx.append_child(list, d).unwrap();
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            list
+        ));
+        // Repeated sibling removals and insertions under already-dirty `list`
+        // preserve `list` as root and mark adjacent siblings + `CHILD_NEEDS_STYLE_RECALC`.
+        cx.remove(b);
+        assert!(cx.style_flags(a).contains(S::PRECEDES_CHANGE));
+        assert!(cx.style_flags(c).contains(S::FOLLOWS_CHANGE));
+        assert!(cx.style_flags(list).contains(S::CHILD_NEEDS_STYLE_RECALC));
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            list
+        ));
+        // Removing a child from a CLEAN plain parent must still set
+        // `CHILD_NEEDS_STYLE_RECALC` on `list` when an element sibling was marked.
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        cx.remove(c);
+        assert!(cx.style_flags(a).contains(S::PRECEDES_CHANGE));
+        assert!(cx.style_flags(d).contains(S::FOLLOWS_CHANGE));
+        assert!(cx.style_flags(list).contains(S::CHILD_NEEDS_STYLE_RECALC));
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            list
+        ));
+
+        // 2. When `list` is already own-dirty for style (`ATTRIBUTES_CHANGED`)
+        //    and its parent already has `CHILD_NEEDS_STYLE_RECALC` but layout
+        //    is CLEAN, inserting a child must still propagate
+        //    `LayoutTreeFlags::CHILD_NEEDS_UPDATE` all the way to `document`.
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        cx.set_attribute(list, "class", "hot");
+        assert!(cx.style_flags(list).contains(S::ATTRIBUTES_CHANGED));
+        assert!(cx.style_flags(body).contains(S::CHILD_NEEDS_STYLE_RECALC));
+        assert_eq!(cx.layout_tree_flags(body), L::CLEAN);
+        assert_eq!(cx.layout_tree_flags(document), L::CLEAN);
+        let e = cx.create_element(document, QualName::html("li"));
+        cx.append_child(list, e).unwrap();
+        assert!(cx.layout_tree_flags(body).contains(L::CHILD_NEEDS_UPDATE));
+        assert!(cx.layout_tree_flags(html).contains(L::CHILD_NEEDS_UPDATE));
+        assert!(
+            cx.layout_tree_flags(document)
+                .contains(L::CHILD_NEEDS_UPDATE)
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            list
+        ));
+
+        // 3. Removing a node whose only dirty state is `HAS_ANIMATIONS`
+        //    (`moved_on` set via `mark_style_path`, clean `StyleFlags`) when
+        //    it is `style_recalc_root` must still fall back to `document`.
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        let anim = animation::Animation::idle(
+            1,
+            None,
+            Arc::new(animation::KeyframeEffect::transition(
+                css::properties::LonghandId::Opacity,
+                Arc::new(ComputedStyle::initial()),
+                Arc::new(ComputedStyle::initial()),
+            )),
+            animation::Timing {
+                delay: 0.0,
+                end_delay: 0.0,
+                fill: computed_style::FillMode::None,
+                iteration_start: 0.0,
+                iterations: 1.0,
+                duration: 1000.0,
+                direction: computed_style::PlaybackDirection::Normal,
+                easing: computed_style::EasingFunction::Linear,
+            },
+            animation::Owner::Script,
+        );
+        cx.put_animation(document, Some((a, None)), anim, || {
+            Arc::new(ComputedStyle::initial())
+        });
+        assert_eq!(cx.style_flags(a), S::CLEAN);
+        assert!(cx.element_has_animations(a));
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            a
+        ));
+        cx.remove(a);
+        assert!(elise::Gc::ptr_eq(
+            cx.style_recalc_root(document).unwrap(),
+            document
+        ));
+
+        // 4. Shadow host light-DOM sibling removal must route through
+        //    `mark_style` so each remaining sibling's assigned `<slot>` gets
+        //    `CHILD_NEEDS_STYLE_RECALC` even when the removed sibling was in a
+        //    different slot (so slot reassignment did not touch `slot_a`).
+        clear(cx, document);
+        let _ = cx.take_style_recalc_root(document);
+        let host = cx.create_element(document, QualName::html("div"));
+        cx.append_child(body, host).unwrap();
+        let shadow = cx.attach_shadow(
+            host,
+            dom::ShadowRootInit {
+                mode: dom::ShadowRootMode::Open,
+                delegates_focus: false,
+                slot_assignment: dom::SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        );
+        let slot_a = cx.create_element(document, QualName::html("slot"));
+        cx.set_attribute(slot_a, "name", "a");
+        let slot_b = cx.create_element(document, QualName::html("slot"));
+        cx.set_attribute(slot_b, "name", "b");
+        cx.append_child(shadow, slot_a).unwrap();
+        cx.append_child(shadow, slot_b).unwrap();
+        let s1 = cx.create_element(document, QualName::html("span"));
+        cx.set_attribute(s1, "slot", "a");
+        let s2 = cx.create_element(document, QualName::html("span"));
+        cx.set_attribute(s2, "slot", "b");
+        cx.append_child(host, s1).unwrap();
+        cx.append_child(host, s2).unwrap();
+        cx.recalc_slot_assignments();
+        clear(cx, document);
+        cx.clear_style_flags(shadow);
+        cx.clear_style_flags(slot_a);
+        cx.clear_style_flags(slot_b);
+        let _ = cx.take_style_recalc_root(document);
+        cx.remove(s2);
+        assert!(cx.style_flags(s1).contains(S::PRECEDES_CHANGE));
+        assert!(
+            cx.style_flags(slot_a).contains(S::CHILD_NEEDS_STYLE_RECALC),
+            "slotted sibling's `<slot>` must be marked when a light-DOM sibling in another slot is removed"
+        );
+    });
+}
+
 /// Per-node animation bits (`HAS_ANIMATIONS`, `HAS_PSEUDO_ANIMATIONS`),
 /// `CHILD_HAS_EXPLICIT_INHERITANCE`, `removed_since_styled` (without
 /// allocating a heap id on fresh nodes), and `clear_style_flags` fast paths.

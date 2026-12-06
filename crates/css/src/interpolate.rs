@@ -210,6 +210,7 @@ impl StyleGroupMask {
 /// different animatable property value between `a` and `b`. Groups whose
 /// `Arc` pointers match are guaranteed identical for every property in that
 /// group.
+#[inline]
 pub fn diff_groups(a: &ComputedStyle, b: &ComputedStyle) -> StyleGroupMask {
     if std::ptr::eq(a, b) {
         return StyleGroupMask::NONE;
@@ -276,6 +277,7 @@ pub fn diff_groups(a: &ComputedStyle, b: &ComputedStyle) -> StyleGroupMask {
 /// Which `ComputedStyle` storage group holds the computed value of `id`.
 /// Exhaustive over all physical `LonghandId`s so newly added properties must
 /// be classified alongside [`visit`].
+#[inline]
 pub const fn style_group(id: LonghandId) -> StyleGroupMask {
     use LonghandId::*;
     match id.physical() {

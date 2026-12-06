@@ -3599,60 +3599,129 @@ impl Shorthand {
         matches!(self, Self::TextWrap)
     }
 
-    pub(crate) fn longhands(self) -> Vec<LonghandId> {
+    pub(crate) fn for_each_longhand(self, mut f: impl FnMut(LonghandId)) {
         match self {
-            Self::Sides(i) => SIDES_SHORTHANDS[usize::from(i)].1.to_vec(),
+            Self::Sides(i) => {
+                for &id in &SIDES_SHORTHANDS[usize::from(i)].1 {
+                    f(id);
+                }
+            }
             Self::BorderSide(i) => {
                 let i = usize::from(i);
-                vec![BORDER_WIDTH[i], BORDER_STYLE[i], BORDER_COLOR[i]]
+                f(BORDER_WIDTH[i]);
+                f(BORDER_STYLE[i]);
+                f(BORDER_COLOR[i]);
             }
             // It resets `border-image` too (css-backgrounds 3).
-            Self::Border => [
-                &BORDER_WIDTH[..],
-                &BORDER_STYLE,
-                &BORDER_COLOR,
-                &BORDER_IMAGE,
-            ]
-            .concat(),
-            Self::BorderRadius => BORDER_RADIUS.to_vec(),
-            Self::BorderImage => BORDER_IMAGE.to_vec(),
-            Self::BorderSpacing => vec![WebkitBorderHorizontalSpacing, WebkitBorderVerticalSpacing],
+            Self::Border => {
+                for &id in BORDER_WIDTH
+                    .iter()
+                    .chain(&BORDER_STYLE)
+                    .chain(&BORDER_COLOR)
+                    .chain(&BORDER_IMAGE)
+                {
+                    f(id);
+                }
+            }
+            Self::BorderRadius => {
+                for &id in &BORDER_RADIUS {
+                    f(id);
+                }
+            }
+            Self::BorderImage => {
+                for &id in &BORDER_IMAGE {
+                    f(id);
+                }
+            }
+            Self::BorderSpacing => {
+                f(WebkitBorderHorizontalSpacing);
+                f(WebkitBorderVerticalSpacing);
+            }
             // Blink's order, which its serialization goes by.
-            Self::Outline => vec![OutlineColor, OutlineStyle, OutlineWidth],
+            Self::Outline => {
+                f(OutlineColor);
+                f(OutlineStyle);
+                f(OutlineWidth);
+            }
             // Blink's order, which its serialization goes by.
-            Self::Background => BACKGROUND.to_vec(),
-            Self::BackgroundPosition => vec![BackgroundPositionX, BackgroundPositionY],
-            Self::Font => FONT.to_vec(),
-            Self::FontVariant => FONT_VARIANT.to_vec(),
-            Self::FontSynthesis => vec![
-                FontSynthesisWeight,
-                FontSynthesisStyle,
-                FontSynthesisSmallCaps,
-            ],
+            Self::Background => {
+                for &id in &BACKGROUND {
+                    f(id);
+                }
+            }
+            Self::BackgroundPosition => {
+                f(BackgroundPositionX);
+                f(BackgroundPositionY);
+            }
+            Self::Font => {
+                for &id in &FONT {
+                    f(id);
+                }
+            }
+            Self::FontVariant => {
+                for &id in &FONT_VARIANT {
+                    f(id);
+                }
+            }
+            Self::FontSynthesis => {
+                f(FontSynthesisWeight);
+                f(FontSynthesisStyle);
+                f(FontSynthesisSmallCaps);
+            }
             // Blink's order, which its serialization goes by.
-            Self::TextDecoration => vec![
-                TextDecorationLine,
-                TextDecorationThickness,
-                TextDecorationStyle,
-                TextDecorationColor,
-            ],
-            Self::Overflow => vec![OverflowX, OverflowY],
-            Self::WhiteSpace => vec![WhiteSpaceCollapse, TextWrapMode],
-            Self::TextWrap => vec![TextWrapMode],
-            Self::Flex => vec![FlexGrow, FlexShrink, FlexBasis],
-            Self::FlexFlow => vec![FlexDirection, FlexWrap],
-            Self::ListStyle => vec![ListStylePosition, ListStyleImage, ListStyleType],
-            Self::Gap => vec![RowGap, ColumnGap],
-            Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].1.to_vec(),
-            Self::Place(i) => PLACE_SHORTHANDS[usize::from(i)].1.to_vec(),
-            Self::Pair(i) => PAIRS[usize::from(i)].1.to_vec(),
+            Self::TextDecoration => {
+                f(TextDecorationLine);
+                f(TextDecorationThickness);
+                f(TextDecorationStyle);
+                f(TextDecorationColor);
+            }
+            Self::Overflow => {
+                f(OverflowX);
+                f(OverflowY);
+            }
+            Self::WhiteSpace => {
+                f(WhiteSpaceCollapse);
+                f(TextWrapMode);
+            }
+            Self::TextWrap => f(TextWrapMode),
+            Self::Flex => {
+                f(FlexGrow);
+                f(FlexShrink);
+                f(FlexBasis);
+            }
+            Self::FlexFlow => {
+                f(FlexDirection);
+                f(FlexWrap);
+            }
+            Self::ListStyle => {
+                f(ListStylePosition);
+                f(ListStyleImage);
+                f(ListStyleType);
+            }
+            Self::Gap => {
+                f(RowGap);
+                f(ColumnGap);
+            }
+            Self::GridLines(i) => {
+                for &id in &GRID_LINES_SHORTHANDS[usize::from(i)].1 {
+                    f(id);
+                }
+            }
+            Self::Place(i) => {
+                for &id in &PLACE_SHORTHANDS[usize::from(i)].1 {
+                    f(id);
+                }
+            }
+            Self::Pair(i) => {
+                for &id in &PAIRS[usize::from(i)].1 {
+                    f(id);
+                }
+            }
             Self::FlowBorderSide(i) => {
                 let i = usize::from(i);
-                vec![
-                    FLOW_BORDER_WIDTH[i],
-                    FLOW_BORDER_STYLE[i],
-                    FLOW_BORDER_COLOR[i],
-                ]
+                f(FLOW_BORDER_WIDTH[i]);
+                f(FLOW_BORDER_STYLE[i]);
+                f(FLOW_BORDER_COLOR[i]);
             }
             // As `border`'s: the widths, then the styles, then the colors.
             Self::BorderAxis(axis) => {
@@ -3662,17 +3731,43 @@ impl Shorthand {
                     reason = "an axis is 0 or 1: its sides are 0 and 1, or 2 and 3"
                 )]
                 let (first, second) = (2 * axis, 2 * axis + 1);
-                [FLOW_BORDER_WIDTH, FLOW_BORDER_STYLE, FLOW_BORDER_COLOR]
-                    .iter()
-                    .flat_map(|sides| [sides[first], sides[second]])
-                    .collect()
+                for sides in [FLOW_BORDER_WIDTH, FLOW_BORDER_STYLE, FLOW_BORDER_COLOR] {
+                    f(sides[first]);
+                    f(sides[second]);
+                }
             }
-            Self::GridArea => vec![GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd],
-            Self::GridTemplate => vec![GridTemplateRows, GridTemplateColumns, GridTemplateAreas],
-            Self::Transition => TRANSITION.to_vec(),
-            Self::Animation => [&ANIMATION[..], &ANIMATION_RESET].concat(),
-            Self::AnimationRange => vec![AnimationRangeStart, AnimationRangeEnd],
+            Self::GridArea => {
+                f(GridRowStart);
+                f(GridColumnStart);
+                f(GridRowEnd);
+                f(GridColumnEnd);
+            }
+            Self::GridTemplate => {
+                f(GridTemplateRows);
+                f(GridTemplateColumns);
+                f(GridTemplateAreas);
+            }
+            Self::Transition => {
+                for &id in &TRANSITION {
+                    f(id);
+                }
+            }
+            Self::Animation => {
+                for &id in ANIMATION.iter().chain(&ANIMATION_RESET) {
+                    f(id);
+                }
+            }
+            Self::AnimationRange => {
+                f(AnimationRangeStart);
+                f(AnimationRangeEnd);
+            }
         }
+    }
+
+    pub(crate) fn longhands(self) -> Vec<LonghandId> {
+        let mut out = Vec::new();
+        self.for_each_longhand(|id| out.push(id));
+        out
     }
 
     /// Its longhands in the order one value for them all sets them in: a
@@ -3988,13 +4083,28 @@ impl Shorthand {
     }
 }
 
+/// Invokes `f` for each longhand property `name` sets (the longhand itself, or
+/// a shorthand's longhands) without heap allocation. Returns `true` if `name`
+/// is a known property.
+pub fn for_each_longhand_of(name: &str, mut f: impl FnMut(LonghandId)) -> bool {
+    // Check longhands first: transition-property lists mostly name longhands,
+    // and longhands never share a name with a shorthand.
+    if let Some(id) = LonghandId::from_name(name) {
+        f(id);
+        return true;
+    }
+    if let Some(shorthand) = Shorthand::from_name(name) {
+        shorthand.for_each_longhand(f);
+        return true;
+    }
+    false
+}
+
 /// The longhands property `name` sets: a shorthand's, or the longhand
 /// itself; `None` for a name machopo has no property of.
 pub fn longhands_of(name: &str) -> Option<Vec<LonghandId>> {
-    match Shorthand::from_name(name) {
-        Some(shorthand) => Some(shorthand.longhands()),
-        None => LonghandId::from_name(name).map(|id| vec![id]),
-    }
+    let mut out = Vec::new();
+    for_each_longhand_of(name, |id| out.push(id)).then_some(out)
 }
 
 /// Parses the value of property `name` (up to `!important`, which the
@@ -5660,5 +5770,64 @@ mod tests {
             assert_eq!(id.physical_for(rtl), id.physical_for_logical(rtl));
             assert_eq!(id.physical_for(vertical), id.physical_for_logical(vertical));
         }
+    }
+
+    #[test]
+    fn for_each_longhand_of_matches_longhands_of_and_never_collides() {
+        // Every longhand name is disjoint from every shorthand name so
+        // `for_each_longhand_of` can safely check `LonghandId::from_name` first.
+        for id in LonghandId::ALL {
+            assert!(
+                Shorthand::from_name(id.name()).is_none(),
+                "longhand {:?} ({}) collides with a shorthand",
+                id,
+                id.name()
+            );
+            let mut visited = Vec::new();
+            assert!(for_each_longhand_of(id.name(), |found| visited.push(found)));
+            assert_eq!(visited, vec![id]);
+        }
+        for name in [
+            "margin",
+            "PADDING",
+            "border",
+            "border-color",
+            "border-top",
+            "border-block",
+            "border-inline-start",
+            "border-radius",
+            "border-image",
+            "border-spacing",
+            "outline",
+            "background",
+            "background-position",
+            "font",
+            "font-variant",
+            "font-synthesis",
+            "text-decoration",
+            "overflow",
+            "white-space",
+            "text-wrap",
+            "flex",
+            "flex-flow",
+            "list-style",
+            "gap",
+            "grid-row",
+            "grid-area",
+            "grid-template",
+            "place-items",
+            "margin-inline",
+            "transition",
+            "animation",
+            "animation-range",
+        ] {
+            let mut visited = Vec::new();
+            assert!(for_each_longhand_of(name, |id| visited.push(id)), "{name}");
+            assert_eq!(Some(visited), longhands_of(name), "{name}");
+        }
+        let mut called = false;
+        assert!(!for_each_longhand_of("not-a-property", |_| called = true));
+        assert!(!called);
+        assert_eq!(longhands_of("not-a-property"), None);
     }
 }

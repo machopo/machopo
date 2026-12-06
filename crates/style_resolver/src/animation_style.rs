@@ -210,7 +210,7 @@ pub fn may_start_change(
     if old.display == Display::None || Arc::ptr_eq(old, base) {
         return false;
     }
-    may_transition(base) && **old != **base
+    may_transition(base) && !css::interpolate::diff_groups(old, base).is_empty()
 }
 
 /// `change`'s target's style change event, its animations in `slot` (none
@@ -268,13 +268,33 @@ pub fn style_change(
         resampled.as_ref().or(old)
     };
     let was_rendered = old.is_some_and(|old| old.display != Display::None);
-    if slot.is_none()
-        && !may_animate(&base)
-        && !(was_rendered
-            && may_transition(&base)
-            && old.is_some_and(|old| !Arc::ptr_eq(old, &base) && **old != *base))
-    {
-        return base;
+    // Transition-only fast path when no animations exist yet: evaluate
+    // transitions directly on a stack `ElementAnimations` so elements whose
+    // changed properties don't start any transition avoid constructing
+    // `AnimatedStyle`, cloning `base`, or touching `CssAnimations`.
+    if slot.is_none() && !may_animate(&base) {
+        let Some(old) = old.filter(|_| was_rendered) else {
+            return base;
+        };
+        if Arc::ptr_eq(old, &base) || !may_transition(&base) {
+            return base;
+        }
+        let mut animations = ElementAnimations::default();
+        animations.style_change(old, &base, now, timeline.order, timeline.sent);
+        if animations.is_empty() {
+            return base;
+        }
+        let style = if animations.is_running() {
+            let mut style = animations.apply(now, &base);
+            if animations.animates(LonghandId::FontSize) && style.font.size != base.font.size {
+                style = animations.apply(now, &restyle.with_font_size(style.font.size));
+            }
+            Arc::new(style)
+        } else {
+            base.clone()
+        };
+        *slot = Some(AnimatedStyle { animations, base });
+        return style;
     }
     let entry = slot.get_or_insert_with(|| AnimatedStyle {
         animations: Default::default(),
@@ -609,5 +629,113 @@ mod tests {
         assert!(slot.is_none());
         assert_eq!(order, 0);
         assert!(sent.is_empty() && removed.is_empty());
+    }
+
+    #[test]
+    fn may_start_change_ignores_transition_property_only_diff() {
+        let mut old = ComputedStyle::initial();
+        old.transitions_mut().duration = Arc::new([0.0]);
+        let old = Arc::new(old);
+        let changed_timing = with_transition_all(1.0, 0.5, 0.0);
+        assert!(!may_start_change(Some(&old), &changed_timing, true, false));
+    }
+
+    #[test]
+    fn style_change_transition_only_fast_path_skips_slot_when_unmatched_and_handles_font_size() {
+        use std::cell::Cell;
+
+        struct CountingRestyle {
+            base: ComputedStyle,
+            font_size_calls: Cell<usize>,
+        }
+        impl Restyle for CountingRestyle {
+            fn with_font_size(&self, font_size: f32) -> ComputedStyle {
+                self.font_size_calls
+                    .set(self.font_size_calls.get().saturating_add(1));
+                let mut s = self.base.clone();
+                s.font_mut().size = font_size;
+                s
+            }
+            fn with_keyframe(&self, _: &CssPropertyValueSet) -> ComputedStyle {
+                self.base.clone()
+            }
+            fn parent(&self) -> &ComputedStyle {
+                &self.base
+            }
+            fn root_font_size(&self) -> f32 {
+                16.0
+            }
+            fn viewport(&self) -> (f32, f32) {
+                (800.0, 600.0)
+            }
+        }
+
+        // Unmatched property change (`opacity` changed while transition watches `color`):
+        // fast path starts nothing, leaves `slot == None`, and returns `base` unchanged.
+        let mut old = ComputedStyle::initial();
+        old.transitions_mut().property = Arc::new([TransitionProperty::Name("color".into())]);
+        old.transitions_mut().duration = Arc::new([0.2]);
+        let mut base = old.clone();
+        base.opacity = 0.5;
+        let (old, base) = (Arc::new(old), Arc::new(base));
+        let restyle = CountingRestyle {
+            base: ComputedStyle::initial(),
+            font_size_calls: Cell::new(0),
+        };
+        let find = |_: &str| None;
+        let mut slot = None;
+        let mut order = 0;
+        let mut sent = Vec::new();
+        let mut removed = Vec::new();
+        let out = style_change(
+            &mut slot,
+            StyleChange {
+                old: Some(&old),
+                base: base.clone(),
+                rendered: true,
+                moved: false,
+                restyle: &restyle,
+                find: &find,
+            },
+            &mut Timeline {
+                now: 0.0,
+                order: &mut order,
+                sent: &mut sent,
+                removed: &mut removed,
+            },
+        );
+        assert!(Arc::ptr_eq(&out, &base));
+        assert!(slot.is_none());
+        assert_eq!(order, 0);
+
+        // Matched `font-size` transition populates `slot` and re-cascades via `with_font_size`.
+        let mut fs_old = ComputedStyle::initial();
+        fs_old.font_mut().size = 16.0;
+        fs_old.transitions_mut().property =
+            Arc::new([TransitionProperty::Name("font-size".into())]);
+        fs_old.transitions_mut().duration = Arc::new([1.0]);
+        let mut fs_base = fs_old.clone();
+        fs_base.font_mut().size = 32.0;
+        let (fs_old, fs_base) = (Arc::new(fs_old), Arc::new(fs_base));
+        let out = style_change(
+            &mut slot,
+            StyleChange {
+                old: Some(&fs_old),
+                base: fs_base,
+                rendered: true,
+                moved: false,
+                restyle: &restyle,
+                find: &find,
+            },
+            &mut Timeline {
+                now: 0.0,
+                order: &mut order,
+                sent: &mut sent,
+                removed: &mut removed,
+            },
+        );
+        assert!(slot.is_some());
+        assert_eq!(out.font.size, 16.0);
+        assert_eq!(restyle.font_size_calls.get(), 1);
     }
 }
