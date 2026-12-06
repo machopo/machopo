@@ -699,6 +699,7 @@ impl ShapedText {
     /// last bits; else off the glyphs, with nothing made of each cluster;
     /// and a cluster at a time only for a spacing, which depends on what
     /// each cluster is.
+    #[inline]
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "numbers of records, the second after the first"

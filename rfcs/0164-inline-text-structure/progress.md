@@ -74,4 +74,19 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 
 **mutation test**（`mutants-1.toml`，8 條，`cargo test -p text` 和 `-p layout`，在 `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` 底下）：8 條都抓到。`advance_of` 的 6 條：有 spacing 也讀位置表；沒有 spacing 卻逐個 cluster（多個 glyph 的 cluster 那條 debug 比對抓到）；讀位置表的說成沒有 glyph；從不讀位置表；把 glyph 加起來時方向反了；少加第一筆。`stretch` 的 2 條：多算一筆；從右到左時不從最後加回來。
 
-**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。reftest、WPT 和量測沒有跑：這一段沒有改任何算出來的數字，留到第 2 段一起。
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。reftest 和 WPT 沒有跑：這一段沒有改任何算出來的數字，留到第 2 段一起。
+
+**量測**（對 `main` 的 `11cde9f4`；`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against main --runs 9`、`bench.py blink-perf --pages …六頁 --against main --runs 5`；中位數和區間）。量了兩次：`advance_of` 是一般的函式時（`4aaeea48`），和標成 `#[inline]` 之後。
+
+| | `main` | `4aaeea48` | | `main`（第二次） | 標成 inline | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Editor-TipTap（ms） | 50.5（50.1–50.8） | 50.7（50.4–51.0） | +0.4% | 50.5（50.2–50.9） | 51.2（50.7–51.5） | +1.3% |
+| TodoMVC-Preact-Complex-DOM（ms） | 15.0（14.6–15.2） | 15.0（14.8–15.3） | +0.0% | 14.9（14.6–15.2） | 15.1（14.7–15.2） | +1.3% |
+| `ArabicLineLayout`（runs/s） | 827.7（825.9–829.3） | 820.6（818.0–822.8） | 慢 0.9% | 830.4（827.3–832.8） | 824.3（823.4–825.3） | 慢 0.7% |
+| `hindi-line-layout`（runs/s） | 1407.7（1405.8–1408.8） | 1391.7（1387.5–1394.2） | 慢 1.1% | 1401.8（1397.9–1405.6） | 1405.2（1401.9–1408.6） | 快 0.2% |
+| `japanese-kokoro-insert`（ms） | 26.0（25.8–26.1） | 26.1（25.9–26.2） | +0.6% | 25.8（25.8–26.0） | 25.9（25.8–26.0） | +0.4% |
+| `character_fallback`（ms） | 4.5（4.0–5.1） | 4.6（4.0–5.1） | +3.3% | 4.5（4.0–5.1） | 4.7（4.0–5.1） | +5.6% |
+| `latin-ebook`（ms） | 85.7（85.4–85.8） | 82.9（82.6–83.4） | −3.3% | 85.3（85.2–85.6） | 83.9（83.8–84.2） | −1.7% |
+| `line-layout`（runs/s） | 1609.3（1607.4–1612.3） | 1612.0（1610.3–1614.3） | 快 0.2% | 1613.4（1610.7–1616.4） | 1633.8（1631.2–1636.8） | 快 1.3% |
+
+這一段沒有改任何算法，兩次的差都在 ±3.3% 以內、方向不一（`character_fallback` 的區間很寬，不算）：是程式碼排列的影響。`stretch` 原本把三條路直接寫在自己（`#[inline]`）裡，搬成一般的函式後每片文字多一次呼叫，一個字一個 run 的兩頁慢約 1%；標成 inline 後 `hindi-line-layout` 回來，`ArabicLineLayout` 還差 0.7%，Editor-TipTap 反而 +1.3%（區間只重疊一點）。留著 inline 的版本，不再追（「已決定的事項」第 4 條）。
