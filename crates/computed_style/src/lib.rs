@@ -1104,22 +1104,9 @@ pub enum TransformBox {
     ViewBox,
 }
 
-/// One entry of `font-family`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FontFamily {
-    Generic(GenericFamily),
-    Named(Box<str>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GenericFamily {
-    Serif,
-    SansSerif,
-    Monospace,
-    Cursive,
-    Fantasy,
-    SystemUi,
-}
+/// One entry of `font-family`, and the generic families: the fonts' own
+/// types, so that what a style asks for is looked up as it is.
+pub use gfx::{FontFamily, GenericFamily};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontStyle {

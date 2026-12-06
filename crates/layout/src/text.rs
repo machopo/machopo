@@ -33,7 +33,7 @@ use text::{
     ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts,
 };
 
-use crate::font_features::{to_text_families, to_text_style};
+use crate::font_features::to_text_style;
 use crate::fragment::{
     AtomicInline, InlineBoxFragment, LineEnd, LineEndAt, LineFragment, SharedTextRun, TextCluster,
     TextEnd, TextFragment, TextGlyphs,
@@ -93,12 +93,6 @@ impl TextContext {
     /// about to be built with it.
     pub(crate) fn resolve_families(&mut self, families: &[text::FontFamily]) {
         self.fonts.resolve_families(families);
-    }
-
-    /// Resolves CSS font families through Chrome's alias stack.
-    pub(crate) fn resolve_css_families(&mut self, families: &[computed_style::FontFamily]) {
-        let converted = to_text_families(families);
-        self.fonts.resolve_families(&converted);
     }
 
     /// `text` is about to be shaped: the fonts have what it falls back to.
@@ -186,8 +180,7 @@ struct OwnedFont {
 
 impl OwnedFont {
     fn from_css(fonts: &FontContext, font: &FontDescription) -> Self {
-        let converted = to_text_families(&font.family);
-        let families = fonts.resolved_families(&converted).to_vec();
+        let families = fonts.resolved_families(&font.family).to_vec();
         Self {
             families,
             font_size: font.size,
@@ -496,7 +489,7 @@ pub(crate) fn shape_svg_runs(
 ) -> Arc<ShapedText> {
     cx.resolve_text(text);
     for (_, style) in spans {
-        cx.resolve_css_families(&style.font.family);
+        cx.resolve_families(&style.font.family);
     }
     let owned: Vec<OwnedShapeStyle> = spans
         .iter()
@@ -538,7 +531,7 @@ pub(crate) fn shape_svg_runs(
 /// font probe).
 fn shape_single(cx: &mut TextContext, text: &str, style: &ComputedStyle) -> Arc<ShapedText> {
     cx.resolve_text(text);
-    cx.resolve_css_families(&style.font.family);
+    cx.resolve_families(&style.font.family);
     let owned = OwnedShapeStyle::from_css(&cx.fonts, style);
     let shape_style = owned.as_shape_style();
     cx.shaper.shape(
@@ -1344,12 +1337,12 @@ impl InlineContent {
 
         // Resolve font families and script fallback before borrowing fonts.
         cx.resolve_text(&text);
-        cx.resolve_css_families(&container.font.family);
+        cx.resolve_families(&container.font.family);
         for element in &elements {
-            cx.resolve_css_families(&element.style.font.family);
+            cx.resolve_families(&element.style.font.family);
         }
         for (_, style, ..) in &runs {
-            cx.resolve_css_families(&style.font.family);
+            cx.resolve_families(&style.font.family);
         }
 
         // Build parent-first span tree (index 0 = container root strut),

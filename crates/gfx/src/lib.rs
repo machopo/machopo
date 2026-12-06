@@ -1210,6 +1210,32 @@ impl Path {
 /// index within them, and an id that is the same for the same bytes, so
 /// raster can cache what it builds from them.
 ///
+/// One entry of a `font-family` list: what a style's font description
+/// asks for and what the fonts look up, the same value in both (Blink's
+/// `FontFamily`, of the platform's fonts and used by the style as it is).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    Generic(GenericFamily),
+    Named(Box<str>),
+}
+
+impl FontFamily {
+    pub fn named(name: impl Into<Box<str>>) -> Self {
+        Self::Named(name.into())
+    }
+}
+
+/// The CSS generic font families there are fonts for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenericFamily {
+    Serif,
+    SansSerif,
+    Monospace,
+    Cursive,
+    Fantasy,
+    SystemUi,
+}
+
 /// One axis of a variable font and its value, in the axis's units (a
 /// design coordinate: `wght` 700).
 #[derive(Debug, Clone, Copy, PartialEq)]

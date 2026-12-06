@@ -502,3 +502,11 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 
 好處在 ASCII 的長文字（TipTap、`latin-ebook`）；日文、印地文、阿拉伯文的頁面走的還是逐個字元的路，差在雜訊內。兩個 TodoMVC 的 +1% 兩步都有（前一步 +1.0%、-0.5%），範圍互相重疊，照「已決定的事項」第 4 條整份做完對 `main` 一起看。
 
+### 字型家族的型別只留一份（2026-12-07）
+
+「已決定的事項」第 10 條的第一步。`FontFamily` 和 `GenericFamily` 原本在 `computed_style` 和 `text` 各有一份、內容一樣（一邊的名字是 `Box<str>`、一邊是 `String`），`layout` 的 `to_text_families` 每次把樣式的清單逐項轉成 `text` 的（配置一個 `Vec` 和每個名字一個 `String`）：每份行內內容的容器、每個行內元素、每段文字各一次，建字型時再一次，canvas 的文字每次量、每次畫各一次。現在定義在 `gfx`，兩邊 `pub use`，樣式的清單直接交給 `FontContext::resolve_families`、`resolved_families`；`to_text_families` 和 `TextContext::resolve_css_families` 拿掉。`GenericFamily::to_fontique` 是 `text` 自己的事，改成它裡面的函式。
+
+**測試**：沒有新的行為；`gfx` 30、`computed_style` 12、`text` 49 + 110、`css` 35、`style` 16 + 609、`layout` 60 + 505 個通過，`cargo check --workspace --all-targets` 通過。沒有 mutation test：這一步只有型別搬家和拿掉轉換，沒有能弄壞的判斷。
+
+**跑過的檢查**：`cargo fmt --check`、這六個 crate 的 clippy（`--all-targets -- -D warnings`）、`sanity.py` 的七項。
+

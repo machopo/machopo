@@ -2,42 +2,21 @@
 //! `font-variant-*`, `font-kerning`, `text-rendering` and
 //! `font-feature-settings`, variations from `font-variation-settings`
 //! (Blink's `FontFeatures::Initialize` and
-//! `FontDescription::UpdateTypesettingFeatures`), font family conversions to
-//! [`text::FontFamily`], and whether a bold or an italic may be synthesized
-//! (`font-synthesis-*`).
+//! `FontDescription::UpdateTypesettingFeatures`), and whether a bold or an
+//! italic may be synthesized (`font-synthesis-*`).
 
 use std::sync::Arc;
 
 use computed_style::{
-    EastAsianVariant, EastAsianWidth, FontDescription, FontFamily as CssFontFamily, FontKerning,
-    FontStyle as CssFontStyle, FontVariantCaps, FontVariantPosition,
-    GenericFamily as CssGenericFamily, NumericFigure, NumericFraction, NumericSpacing,
+    EastAsianVariant, EastAsianWidth, FontDescription, FontKerning, FontStyle as CssFontStyle,
+    FontVariantCaps, FontVariantPosition, NumericFigure, NumericFraction, NumericSpacing,
     TextRendering,
 };
 use gfx::FontVariation;
-use text::{FontFeature, FontStyle, GenericFamily};
+use text::{FontFeature, FontStyle};
 
 fn feature(tag: &[u8; 4], value: u16) -> FontFeature {
     FontFeature::new(*tag, value)
-}
-
-/// Converts CSS `font-family` entries into [`text::FontFamily`] values for
-/// [`text::FontContext`].
-pub(crate) fn to_text_families(families: &[CssFontFamily]) -> Vec<text::FontFamily> {
-    families
-        .iter()
-        .map(|family| match family {
-            CssFontFamily::Named(name) => text::FontFamily::Named((**name).to_owned()),
-            CssFontFamily::Generic(generic) => text::FontFamily::Generic(match generic {
-                CssGenericFamily::Serif => GenericFamily::Serif,
-                CssGenericFamily::SansSerif => GenericFamily::SansSerif,
-                CssGenericFamily::Monospace => GenericFamily::Monospace,
-                CssGenericFamily::Cursive => GenericFamily::Cursive,
-                CssGenericFamily::Fantasy => GenericFamily::Fantasy,
-                CssGenericFamily::SystemUi => GenericFamily::SystemUi,
-            }),
-        })
-        .collect()
 }
 
 /// Converts a CSS `font-style` into [`text::FontStyle`].

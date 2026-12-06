@@ -5,40 +5,18 @@
 use fontique::{Collection, FamilyId};
 use rustc_hash::FxHashMap;
 
-/// CSS generic font families supported by machopo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GenericFamily {
-    Serif,
-    SansSerif,
-    Monospace,
-    Cursive,
-    Fantasy,
-    SystemUi,
-}
+/// One entry of a `font-family` list, and the CSS generic font families:
+/// the values a style holds, looked up as they are.
+pub use gfx::{FontFamily, GenericFamily};
 
-impl GenericFamily {
-    pub fn to_fontique(self) -> fontique::GenericFamily {
-        match self {
-            Self::Serif => fontique::GenericFamily::Serif,
-            Self::SansSerif => fontique::GenericFamily::SansSerif,
-            Self::Monospace => fontique::GenericFamily::Monospace,
-            Self::Cursive => fontique::GenericFamily::Cursive,
-            Self::Fantasy => fontique::GenericFamily::Fantasy,
-            Self::SystemUi => fontique::GenericFamily::SystemUi,
-        }
-    }
-}
-
-/// One entry of a `font-family` list.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FontFamily {
-    Named(String),
-    Generic(GenericFamily),
-}
-
-impl FontFamily {
-    pub fn named(name: impl Into<String>) -> Self {
-        Self::Named(name.into())
+fn generic_to_fontique(generic: GenericFamily) -> fontique::GenericFamily {
+    match generic {
+        GenericFamily::Serif => fontique::GenericFamily::Serif,
+        GenericFamily::SansSerif => fontique::GenericFamily::SansSerif,
+        GenericFamily::Monospace => fontique::GenericFamily::Monospace,
+        GenericFamily::Cursive => fontique::GenericFamily::Cursive,
+        GenericFamily::Fantasy => fontique::GenericFamily::Fantasy,
+        GenericFamily::SystemUi => fontique::GenericFamily::SystemUi,
     }
 }
 
@@ -206,7 +184,9 @@ impl FontFallbackMap {
         for family in families {
             match family {
                 FontFamily::Named(name) => ids.extend(fonts.named(name)),
-                FontFamily::Generic(generic) => ids.extend(fonts.generic(generic.to_fontique())),
+                FontFamily::Generic(generic) => {
+                    ids.extend(fonts.generic(generic_to_fontique(*generic)))
+                }
             }
         }
         ids
@@ -277,7 +257,7 @@ impl Stack {
             self.named(named, platform);
             return;
         }
-        self.push_generic(generic.to_fontique());
+        self.push_generic(generic_to_fontique(generic));
     }
 
     fn push_generic(&mut self, generic: fontique::GenericFamily) {

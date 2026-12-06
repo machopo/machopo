@@ -8,7 +8,7 @@ use computed_style::{CanvasTextStyle, Direction};
 use gfx::{GlyphRun, RectF, ShapedText};
 use text::{BaseDirection, FontWeight, FontWidth, ShapeStyle, shape_line};
 
-use crate::font_features::{caps_features, kerning_feature, to_text_families, to_text_style};
+use crate::font_features::{caps_features, kerning_feature, to_text_style};
 use crate::text::TextContext;
 
 /// `text` (already made one line: the context's text preparation) laid
@@ -27,11 +27,11 @@ pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextSty
 }
 
 fn shape_space_metrics(cx: &mut TextContext, style: &CanvasTextStyle) -> gfx::FontMetrics {
-    let fams = to_text_families(&style.font.family);
+    let fams = &style.font.family;
     cx.resolve_text(" ");
-    cx.resolve_families(&fams);
+    cx.resolve_families(fams);
     let (fonts, shaper) = cx.contexts();
-    let family_ids = fonts.resolved_families(&fams).to_vec();
+    let family_ids = fonts.resolved_families(fams).to_vec();
     let mut features = Vec::new();
     caps_features(style.font.variant_caps, &mut features);
     kerning_feature(style.kerning, &mut features);
@@ -48,11 +48,11 @@ fn shape(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> (Vec<Glyp
     if text.is_empty() {
         return (Vec::new(), 0.0);
     }
-    let fams = to_text_families(&style.font.family);
+    let fams = &style.font.family;
     cx.resolve_text(text);
-    cx.resolve_families(&fams);
+    cx.resolve_families(fams);
     let (fonts, shaper) = cx.contexts();
-    let family_ids = fonts.resolved_families(&fams).to_vec();
+    let family_ids = fonts.resolved_families(fams).to_vec();
     let mut features = Vec::new();
     caps_features(style.font.variant_caps, &mut features);
     kerning_feature(style.kerning, &mut features);
