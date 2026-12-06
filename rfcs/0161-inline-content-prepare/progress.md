@@ -15,7 +15,7 @@
 | 4d. 真的排版時不必要的內容寬度 | ✅ | 2026-12-06 |
 | 5a. 位置換成文字位移 | ✅ | 2026-12-06 |
 | 5b. 分析的結果不建每個字元一筆 | ✅ | 2026-12-06 |
-| 5c. glyph 一筆 8 byte、cluster 不另外存 | 🚧 | |
+| 5c. glyph 一筆 8 byte、cluster 不另外存 | 🚧 未完成（留不留等斷行讀法的實驗，「已決定的事項」第 23 條） | |
 | 5d. text node 的字元表照範圍存 | | |
 | 5e. 收尾：拿掉舊的表；整套量測 | | |
 
@@ -466,3 +466,83 @@ TipTap 的計時前一次量（同樣的程式，只差 `grapheme_end` 的寫法
 **mutation test**（`mutants-5b.toml`，40 條）：全部抓到（一部分是 debug build 的比對抓的）。第一次跑 34 條漏 9 條，都補了測試：inline object 自己是一個 grapheme（要 prepend 字元才分得出來）；樣式照 byte 或照 grapheme 查（兩條）；有 emoji 的 segment 也切成字、emoji 不問 emoji 字型（兩條，原本就沒有 shaping 這一層的測試，測試字型沒有 emoji）；空白前一個字元往回一個 byte 找；cluster 的空白／可忽略／soft hyphen 只看第一個字元（三條，要多個字元的 cluster）。改寫 `itemize` 之後又漏 1 條（文字開頭不是 grapheme 的開頭），是上面那個多餘的條件。沒放進清單的等價變異：「單一 segment 的捷徑永遠不走」（結果相同、只是慢，debug build 有比對）；`WordRanges` 對字元中間的 byte 也問一次（沒有旗標、也不是空白，什麼都不改，所以迴圈不檢查字元的邊界）。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer -p ui -p dom_api`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-pseudo css/selectors editing selection svg/text html/canvas`（52249 個檢查），都沒有非預期的。
+
+### 第 5 段 5c：glyph 一筆 8 byte、cluster 不另外存（2026-12-06，Linux x86_64）
+
+**這一步還沒做完，先 commit 起來**（「已決定的事項」第 23 條）：存法做完了，讀法只改了一半，複雜文字的兩頁比 5b 慢；留不留要等「斷行不逐個 cluster 走」的實驗。還沒做的：
+
+- 後面幾輪加的讀法沒有專門的測試，也沒有 mutant：`ShapedText::stretch`、`byte_range`、`advance_kept`（正反向、三筆以上的 cluster、沒有 glyph 的 cluster）、`places` 在一個 run 裡的快路和 `glyph_in`、`Clusters::first`／`pass`／`position`／`plain`、`PlainCluster::position`、`ClusterPosition` 包成一個 word。這些現在只有既有的測試和 debug build 的比對走到。
+- `mutants-5c.toml` 是第二版的：下面寫的 116 條是那一版跑的，之後 `shape/read.rs` 改了很多，多條的 `from` 已經對不上，要整份重對、重跑。
+- 最後一版沒有正式量（下面的 TipTap、Preact 和記憶體是第二版的；blink-perf 是單次）。
+- reftest 和相關的 WPT 目錄在最後一版上還沒跑；`crates/text/README.md`、`docs/architecture.md`、`docs/testing.md` 寫的是第二版（位置是一個 word、run 裡的快路、`stretch` 還沒寫進去）。
+
+`ShapedText` 不再有每個 cluster 一筆 24 byte 的 `ShapedCluster` 和每個 glyph 一筆 16 byte 的 `ShapedGlyph`：
+
+- **每個 glyph 一筆 8 byte**（`shape/record.rs` 的 `GlyphRecord`：寬度 `f32`、glyph id 16 bit、它的 cluster 從 run 的第幾個 byte 開始 14 bit、「前面可以安全斷開」「前面可以安全接起來」各 1 bit），照邏輯順序放成一個陣列，每個 run 是其中一段。一個字元一個 glyph 的文字，每個字元從 40 byte 變成 8 byte。
+- **cluster 讀的時候推**：run 裡相鄰、開頭相同的紀錄是一個 cluster；byte 範圍到下一個 cluster 的開頭或 run 的結尾；寬度是這幾筆相加（從 `0.0` 加起，和原本逐位元相同）；旗標從分析的旗標 byte 讀（「已決定的事項」第 22 條）。`ShapedCluster` 留著當「讀出來的值」（`Cluster::record`），只給測試和比較用。
+- **不畫 glyph 的 cluster**（inline object、強制換行、shaper 沒給 glyph 的字元）是一筆「沒有 glyph」的紀錄（id `0xFFFF`）；shaper 給的 glyph id 是 `0xFFFF` 以上的當成 0（`.notdef`）。
+- **tab 保留它的空白 glyph**：tab 一直是 shaping 成一個空白，排成行時把 tab stop 的寬度寫回去（`set_cluster_advance`）。原本的設計寫「tab 是沒有 glyph 的紀錄」，那會改掉畫出來的 glyph（少一個空白的 glyph，畫面上沒有差別，但 paint 的結果和既有的測試都要跟著變），所以沒有照做；寫回的寬度在那個 cluster 的第一筆上。
+- **x/y 位移是整段文字一個稀疏的表**（`GlyphOffset`：第幾個 glyph、x、y，照 glyph 的順序，只有非零的）。原本的設計寫「只在有非零的 run 另外存」；每個 run 一份的話，同一段文字整段 shaping 和一個字一個字拼會切成不一樣的份數，一張表就沒有這個問題，Latin 文字也不必為每個 run 多留一個欄位。span 沒有 spacing 時畫 glyph 是兩個陣列一起走，不對每個 glyph 搜尋。
+- **run 太長就切**（`OpenRun`）：cluster 的開頭離這一段的開頭超過 16383 byte，或這一段前面已經有 65535 筆紀錄，就從這個 cluster 開始新的 run。規則只看前面的 cluster，所以整段 shaping、字詞快取複製進來、併起來重新 shaping 都切在同一處。`ShapedRun` 多一個 `number`（它是第幾個 run）和 `glyph_range`。
+- **位置的提示**從「第幾個 cluster」（32 bit）換成「第幾個 run、run 裡第幾筆」（各 16 bit），`ClusterPosition` 還是 8 byte。提示不對時先二分找 run、再在 run 的紀錄裡二分（5a 的按比例估拿掉了）。
+- **旗標 byte 重新編碼**（第 22 條）：5 個旗標加 3 bit 的種類；字元的其他 byte 重複「是什麼」的部分，所以「這一段每個字元都是空白／可忽略」「最後一個字元是 soft hyphen」「grapheme 在這裡結束（不算後面可忽略的）」都直接讀 byte，不必找字元的邊界。
+- **字詞快取**存的是同樣的紀錄（位置從字自己的開頭算），複製進段落時整個字還在同一段 run 裡就只是每筆加一個位移；另外帶著 shaper 給的第一個和最後一個 glyph 的 id（`GlyphEnds`），因為「字型的規則會不會跨過空白」要問原本的 id，而強制換行的紀錄沒有 id。
+- **debug build 的比對**：整段 shaping 的那條路照原本的方式建舊的兩張表（`shape/before.rs`），建好時把讀出來的每個 cluster 和 glyph 逐一比（「已決定的事項」第 19 條補了為什麼字詞的那條路不建）。另外檢查紀錄依賴的前提，以及「沒有 spacing 的 span 直接走紀錄」和「一個 cluster 一個 cluster 讀」給的 glyph 相同。
+
+**對外的 API 變了的地方**（第二版時 `layout` 只改一行；後面幾輪 `layout` 的三個迴圈都改了，見下面）：`Clusters` 不再知道確切的個數（不是 `ExactSizeIterator`；`cluster_count` 要走一遍，另有不必走的上限 `cluster_count_at_most`，`layout` 預留 `Vec` 時用它）；`ShapedRun::cluster_range` 換成 `glyph_range`；同一個字型的一段文字不保證是一個 run。
+
+**量測**（都對 5b 的 `ef4f3615`）：
+
+| | 5b | 5c | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against ef4f3615 --runs 9`，ms，中位數和四分位） | 57.0（56.3–57.8） | 55.4（55.0–56.1） | −2.8% |
+| TodoMVC-Preact-Complex-DOM | 14.8（14.7–15.0） | 14.6（14.4–14.9） | −1.7% |
+| Editor-TipTap 的 renderer 記憶體尖峰 | 297 MB | 277 MB | −20 MB |
+
+blink-perf 的 `layout/` 六頁（單次，`one_page.py`；runs/s 越大越快、ms 越小越快）：
+
+| | 5b | 5c 第二版 | 5c 現在 | 現在對 5b | Chrome 152（同一次 `bench.py blink-perf`） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ArabicLineLayout`（runs/s） | 866 | 584 | 736–752 | 慢 13–15% | 599 |
+| `hindi-line-layout`（runs/s） | 1476 | 1061 | 1325–1347 | 慢 9–10% | 2422 |
+| `line-layout`（runs/s） | 1362 | 954 | 1405 | 快 3% | 914 |
+| `japanese-kokoro-insert`（ms） | 27.4 | 29.8 | 27.6 | 持平 | 45.2 |
+| `latin-ebook`（ms） | | | 87.1 | | 43 |
+| `character_fallback`（ms） | | | 4.75 | | 25.8 |
+
+所以第二版的 TipTap 快了、blink-perf 卻慢了三成：Speedometer 上文字只排一次，blink-perf 是同一段文字用兩個寬度反覆排，量的幾乎全是「讀」。
+
+**做了兩版才到這些數字**：第一版 TipTap 慢 2.8%（56.8（56.2–57.1）→ 58.4（58.1–58.8）ms），雖然記憶體少了 32 MB（renderer 298 → 266 MB）。取樣上指令數 +23.5%（7138.5 → 8816），多的都在「讀」：畫 glyph 的 `GlyphSpan::for_each_glyph`（自身 676，原本併在呼叫者裡）、`materialize_line` 逐個 cluster 的那一段（601.5）、`try_line`（313.5 → 551）、`compute_content_widths`（339 → 525.5）。原因是每讀一個 cluster 都重新查它的 run（拿 run 的 byte 和紀錄的範圍）、每次問寬度都重新加一遍、每個 glyph 都經過它的 cluster。第二版：
+
+1. 走 cluster 的 iterator 自己帶著所在 run 的範圍，只在走到 run 的結尾時換；`Cluster` 建的時候就把寬度、第一筆紀錄、它在 run 裡第幾筆算好帶著（位置和下一個位置不必再查 run）。
+2. 沒有 spacing 的 span 畫 glyph 時直接走紀錄的陣列，不經過 cluster（debug build 和逐 cluster 讀的結果比對）。
+3. 簡單的 cluster 的迴圈（`plain_clusters`）一個 run 一個 run 走，「是不是要另外處理的字元」用第一個和最後一個 byte 的旗標 OR 起來比一次大小（種類的編碼刻意排成：tab、強制換行、soft hyphen、inline object 的值都不小於 tab 的）。
+4. `layout` 預留一行的 cluster 的 `Vec` 時不再為了個數把 cluster 走一遍。
+
+**發現**：
+
+- 測試字型裡 `T` 和後面的空白 kern −300 時，位移是兩邊各一半（`T` 的寬度 20 → 17），而且空白也帶 x 位移：有 kerning 的文字，位移的表不只有 mark。
+- tab 加上後面的 mark 被字型併成一個 glyph 時，那個 cluster 不是 tab（原本就是這樣，現在有測試）。
+- 一個 run 一定至少有一筆紀錄（沒有 glyph 的 cluster 也有一筆），除非它的 byte 範圍是空的；debug build 檢查這一點。讀的程式仍然容許空的 run（跳過去），沒有測試走得到。
+
+**新的測試**（`text`）：
+
+- `shape/record.rs` 的單元測試 10 個：一筆 8 byte；cluster 照開頭分組；旗標照第一個 glyph；沒有 glyph 的 cluster、強制換行各是一筆「沒有 glyph」；位移只留非零的、y 反向；glyph id `0xFFFF` 以上是 0；byte 和 glyph 數各自的切點（前一個不切、到了才切）；複製進來時整個放得下、跨過切點、自己就比 run 長三種；inline object。
+- `analysis` 的單元測試：字元的其他 byte 重複「是什麼」、不帶前面那兩個旗標；一段 byte 的「都是空白／都可忽略」；grapheme 的結尾跳過後面可忽略的字元（joiner），但不跳過自己是 grapheme 開頭的可忽略字元（Hangul filler 加母音）。
+- `shape_records.rs`（新，13 個）：太長的一段切成兩個 run（一個字元 1、2、3 個 byte 各一種；切點落在快取裡的字中間；併起來重新 shaping 的字跨過切點；glyph 數先到上限）；兩個 run 之間的位置、從後面走、從兩頭走、落在 run 最後一個 cluster 中間的 byte；沒有字型時沒有 run；x/y 位移（整段和逐字拼的一樣多、重新 shaping 之後不留舊的、span 的任何一段從左從右給的 glyph）；別的 shaping 給的位置（指著 cluster 的第二筆、指著前一個 cluster 的 glyph、run 的開頭落在別人的 run 裡、結尾落在別人的 cluster 中間）要搜尋；簡單的 cluster 的迴圈給的位置不必搜尋；tab 的寬度寫回第一筆；兩個字型的字各自的位移和切點；逐字 shaping 放棄、改整段時不留下位移；重新 shaping 之後 run 的最後一個 glyph。
+- `shape_read.rs`、`shape_words.rs` 照新的讀法改寫（搜尋的次數、容量、`cluster_range_for_testing`）。
+
+**mutation test**（`mutants-5c.toml`，116 條）：全部抓到（一部分是 debug build 的比對抓的）。第一次跑 117 條漏 16 條、1 條規格寫錯編不過；都補了測試之後重跑那 17 條全抓到：重新 shaping 之後 run 的最後一個 glyph；一個字第二個字型那一段的位移編號；太長的字的切點（從文字開頭算、從 scratch 的第一個 glyph 算，兩條）；放棄逐字 shaping 時留下的位移；位置的提示指著 cluster 的第二筆、指著 run 的第一筆但前一個 run 還沒結束（兩條）、落在 run 最後一個 cluster 中間時要換到下一個 run；tab 加別的字元不是 tab；沒有位移時從右邊給 glyph（原本的測試文字剛好是迴文）；從右邊給時位移從哪裡開始；從左邊給時第二個以後的位移；`plain_clusters` 給的提示；grapheme 的結尾遇到「自己是開頭的可忽略字元」。拿掉 1 條等價的（「下一個 run 就是後面那個，不管它有沒有紀錄」：run 都有紀錄）。沒放進清單的等價變異：複製字的紀錄時「字自己沒有切點」這個條件（放得下就一定沒有，拿掉了、改成 debug 的檢查）；`plain_clusters` 先用一次比較濾掉大部分 cluster 的那個條件（拿掉結果相同、只是慢）；從後面走時記住的 run（只是少找幾步）。
+
+**第二版之後的幾輪**（為了 blink-perf；都還沒有專門的測試）：
+
+- `ClusterPosition` 包成一個 `u64`（byte 低 32 bit、第幾個 run 16 bit、run 裡第幾筆 16 bit），傳遞和比較是一個暫存器。
+- 一段 cluster 的頭尾在同一個 run 裡時（`places`），兩端直接在那個 run 裡用提示找（`glyph_in`），不先找 run；其餘走原本的路。
+- 一行的一片文字（`materialize_line`）不再逐個 cluster 讀：`ShapedText::stretch` 一次給「到樣式換的地方為止」的紀錄、寬度和 byte 範圍；沒有 spacing 時寬度照 cluster 分組加（`advance_kept`，和逐個 cluster 加的逐位元相同，debug build 比對）。
+- `try_line` 和 `compute_content_widths` 直接拿著 `Clusters` 走，簡單的 cluster 的迴圈是它的 `plain`；位置只在要的時候才組（`PlainCluster::position`）。
+
+**剩下的差距和原因**：阿拉伯文、印地文的頁面每個字、每個空白各是一個 run（字型 fallback），每 run 約 7600 個 text item；兩版每個 item 做的事次數相同（暫時加計數器對過），差在每個 run 的固定成本和分支預測失誤，不是 cache miss。cluster 不存之後，「下一筆紀錄是不是同一個 cluster」是每筆紀錄一個看資料的分支：`Clusters::plain` 的內層迴圈和 `advance_kept` 兩處合計佔全部預測失誤的四成多（5b 每個 cluster 的寬度是存好的，沒有這個迴圈）。改成不分支的寫法四頁都更慢，撤回了。對照 Blink（`ShapeResultRun`、`ShapeResultView`、`ShapingLineBreaker`）：存法幾乎一樣（glyph 一筆 8 byte、位移和 grapheme 另外放），但它不逐個 cluster 走——整個 item 放得下就比一次存好的寬度；放不下才建每個字元的位置表、二分找寬度用完的地方；一行裡整個 run 都在時用 run 存好的寬度，被切開的才把 glyph 的寬度直接加（定點數，不分 cluster）。也就是退步來自「存法換了、讀法還是 5b 的」。
+
+**量法的發現**：這台機器（AMD Ryzen AI 9 HX 370，`perf_event_paranoid=2`）上 `cycles:u`／`instructions:u` 的取樣有 skid，停頓會記到不相干的函式（同樣的程式、同樣的呼叫次數，兩版看起來差幾倍），IBS 開不了；照它追了幾個錯的假設（NaN／denormal、cache miss、store forwarding）。準的是 branch record（`perf record -j any,u -e branches:u`）：從紀錄算每個函式實際跑的程式碼量和每個分支的預測失誤，兩版之間用一組沒變的函式正規化。
+
+**做過的檢查**（最後一版）：`cargo test -p text -p layout`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`cargo fmt`、`sanity.py` 的七項通過。reftest、WPT、mutation test 還沒在這一版上跑。

@@ -302,6 +302,17 @@ pub(crate) fn ligature(
     ))
 }
 
+/// One glyph made into several.
+pub(crate) fn multiple(from: GlyphId16, to: &[GlyphId16]) -> SubstitutionLookup {
+    SubstitutionLookup::Multiple(Lookup::new(
+        LookupFlag::empty(),
+        vec![MultipleSubst::format_1(
+            coverage(&[from]),
+            vec![Sequence::new(to.to_vec())],
+        )],
+    ))
+}
+
 fn second_at(index: u16) -> Vec<SequenceLookupRecord> {
     vec![SequenceLookupRecord::new(index, 1)]
 }

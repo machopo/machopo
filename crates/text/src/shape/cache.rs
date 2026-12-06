@@ -333,8 +333,8 @@ impl ShapeCache {
 #[cfg(debug_assertions)]
 pub(crate) fn same_shaping(a: &ShapedText, b: &ShapedText) -> bool {
     a.runs == b.runs
-        && a.clusters == b.clusters
         && a.glyphs == b.glyphs
+        && a.offsets == b.offsets
         && a.normalized_coords == b.normalized_coords
         && a.analysis == b.analysis
         && a.has_safe_to_concat_flags == b.has_safe_to_concat_flags

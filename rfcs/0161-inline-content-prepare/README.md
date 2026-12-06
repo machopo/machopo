@@ -187,11 +187,12 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 | | 現在（每個字元） | 之後（所有文字） |
 | --- | --- | --- |
 | 位置 | cluster 的編號 | cluster 開頭在這段文字裡的 byte 位移 |
-| glyph | `ShapedGlyph` 16 byte（id 32 bit、x/y 位移、寬度） | 每個 glyph 一筆 8 byte：id 16 bit、寬度 32 bit、它的 cluster 相對 run 開頭的 byte 位移 14 bit、兩個旗標（可以安全斷開、可以安全接起來）；x/y 位移只在有非零的 run 另外存 |
+| glyph | `ShapedGlyph` 16 byte（id 32 bit、x/y 位移、寬度） | 每個 glyph 一筆 8 byte：id 16 bit、寬度 32 bit、它的 cluster 相對 run 開頭的 byte 位移 14 bit、兩個旗標（可以安全斷開、可以安全接起來）；x/y 位移另外存成整段文字一個稀疏的表，只有非零的 glyph 有一筆（照 glyph 的順序） |
 | cluster | `ShapedCluster` 32 byte | 不存：位移相同的相鄰 glyph 是一個 cluster，它的 byte 範圍到下一個位移為止，寬度是這幾個 glyph 的寬度相加 |
-| 不畫 glyph 的字元（tab、換行、inline object、被 shaper 拿掉的） | 沒有 glyph 的 cluster，寬度在 cluster 上 | 一筆「沒有 glyph」的紀錄（id 用 OpenType 用不到的 0xFFFF），寬度在這一筆上；tab 排成行時的寬度照舊寫回這一筆 |
+| 不畫 glyph 的字元（換行、inline object、被 shaper 拿掉的） | 沒有 glyph 的 cluster，寬度在 cluster 上 | 一筆「沒有 glyph」的紀錄（id 用 OpenType 用不到的 0xFFFF），寬度在這一筆上 |
+| tab | shaping 成一個空白的 glyph，排成行時把寬度寫回 cluster 和它的第一個 glyph | 一樣是一個空白的 glyph 的紀錄，排成行時的寬度寫回這一筆 |
 | 字元的 script、bidi level | `CharInfo` 12 byte 裡 | run 的（一個 run 本來就是一個 script、一個 level） |
-| 字元的旗標（斷行機會、grapheme 的開頭、空白、強制換行、tab、soft hyphen、inline object、可忽略的、emoji） | `CharInfo` 的旗標 12 byte 裡，cluster 上再抄一份 | 文字的每個 byte 對一個旗標 byte，只有字元開頭的那一格有意義（「已決定的事項」第 21 條；原本寫的是三份每個 byte 一個 bit 加一份排好序的清單） |
+| 字元的旗標（斷行機會、grapheme 的開頭、空白、強制換行、tab、soft hyphen、inline object、可忽略的、emoji） | `CharInfo` 的旗標 12 byte 裡，cluster 上再抄一份 | 文字的每個 byte 對一個旗標 byte（「已決定的事項」第 21 條；原本寫的是三份每個 byte 一個 bit 加一份排好序的清單）：五個旗標加 3 bit 的種類，字元開頭的那一格是全部，其他 byte 重複「是什麼」的部分；cluster 的旗標讀的時候從這裡推（第 22 條） |
 | 樣式 | 照 byte 位置的範圍（第 4 段做了） | 不變 |
 | 對回文字節點的位置（`layout` 的 `TextSource::chars`） | 12 byte | 照範圍：一段連續、沒有被收合、每個字元 UTF-8 和 UTF-16 長度都一樣的文字一筆 |
 | 合計（普通的 Latin） | 約 89 byte | 約 9 byte |
@@ -207,13 +208,15 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 - **tab、換行、inline object 留在 shaped text 裡**（Blink 把它們切成各自的 inline item，不進 `ShapeResult`）：`layout` 的 item 和 fragment 的切法不變。
 - **glyph id 超過 16 bit 的**（OpenType 現在的表放不下，只有 HarfBuzz 實驗性的延伸有）當成沒有這個 glyph，和 Blink 一樣。
 
-查的成本：`layout` 幾乎都是從一個位置往後逐個走（iterator），和現在一樣是走一個陣列，只是一筆 8 byte 而不是三張表。從位置找到那一筆（一段的開頭）：位置除了 byte 位移，還帶著給出它的那份文字把那個 cluster 放在第幾筆的提示，交回去時先驗證提示（讀一筆，位移對就是它；不對時再看前一筆，確認它是「從那裡或之後開始的第一個」），不對才搜尋。位置的相等、大小和 hash 只看 byte。Blink 的 `ShapeResultView` 是同一個想法：建的時候把文字位移解成 glyph 的範圍存著。cluster 中間的 grapheme 邊界（ligature 裡的游標）從那個 bit 讀。
+查的成本：`layout` 幾乎都是從一個位置往後逐個走（iterator），和現在一樣是走一個陣列，只是一筆 8 byte 而不是三張表。從位置找到那一筆（一段的開頭）：位置除了 byte 位移，還帶著給出它的那份文字把那個 cluster 放在哪的提示（第幾個 run、run 裡第幾筆，各 16 bit），交回去時先驗證提示（讀一筆，位移對就是它；不對時再看前一筆，確認它是「從那裡或之後開始的第一個」），不對才搜尋（先二分找 run，再在那個 run 的紀錄裡二分；一個 run 最多 16384 byte，所以 5a 的「按比例估」不需要了）。位置的相等、大小和 hash 只看 byte。Blink 的 `ShapeResultView` 是同一個想法：建的時候把文字位移解成 glyph 的範圍存著。cluster 中間的 grapheme 邊界（ligature 裡的游標）從那個 bit 讀。
 
 提示是 5a 量出來才加的（`progress.md`）：第一版只猜「第幾個 byte 就是第幾筆」，前面有一個 ligature 或非 ASCII 的字元就全部落空，Editor-TipTap 慢 3.6%；搜尋的那條路改成按比例估（byte 位置佔全文多少就估在第幾筆，在估計和實際差的 byte 數裡找）之後剩 0.7%，取樣上查找還佔 1.4%；加了提示才從取樣上消失。搜尋的那條路留給提示不對的時候（另一次 shaping 的結果、測試裡沒有提示的位置）。
 
+run 切在哪裡（5c）：一個 cluster 的開頭離它那一段的開頭超過 16383 byte、或那一段已經有 65535 筆紀錄時，從這個 cluster 開始新的一段，每一段是一個 run（同一個字型、同一份 variation 座標）。規則只看前面的 cluster，不看 glyph 是怎麼來的：整段 shaping 的、字詞快取複製進來的、和前後的字併起來重新 shaping 的，切在同一個地方（debug build 的「整段再 shaping 一次」比對 run 也相同）。比 run 還長、不存進字詞快取的字，shaping 時自己先切成幾段，放進段落時照段落裡的位置重新切。
+
 位置不要求 cluster 把文字切滿：找不到任何字型的字元（字型還在下載）沒有 cluster，也不在任何 run 裡。位置可以落在這種洞裡，指的是洞後面的第一個 cluster；run 的結尾是它的 byte 範圍的結尾，不一定等於下一個 run 的開頭。依賴的前提只有：cluster 照 byte 的順序、互不重疊，每個 run 的 cluster 在 run 自己的 byte 範圍裡，run 也照順序；debug build 每段文字 shaping 完檢查。5c 的 cluster 範圍「到下一個位移為止」因此要以 run 的結尾為界。
 
-換的過程：每一步把一張表對所有文字換掉，debug build 同時建舊的表、每次讀都比對；整段換完、檢查都過了才把舊的表和建它的程式拿掉。既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著，比的是新的形狀。
+換的過程：每一步把一張表對所有文字換掉，debug build 同時建舊的表、建好時整份比對（「已決定的事項」第 19 條）；整段換完、檢查都過了才把舊的表和建它的程式拿掉。既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著，比的是新的形狀。
 
 **三、簡單的行怎麼找行尾**（第 4 段第二步）
 
@@ -330,14 +333,15 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 17. （2026-12-06）第 5 段改成一種存法，用在所有文字：Blink 的形狀（每個 glyph 一筆 8 byte、cluster 不另外存、位置是文字位移），擴充這份 RFC 來做（「目標的形狀」第二節）。改掉第 6 條的「兩種並存」、第 9 條的「簡單的文字才用」，第 8 條留到收尾才評估的「位置換成文字位移」變成第一步。理由：兩種存法只有 Latin 受惠，其他文字（中日韓、西里爾、阿拉伯、emoji）維持每個字元約 89 byte，Speedometer 量不到但下限沒有動；「每個 cluster 一個 glyph」「有 tab 不算」這些條件都是位置用 cluster 編號造成的。不選「第 5 段照原計畫、單一存法另開 RFC」：兩種存法和 debug 的比對要先建起來、之後再拆。代價：第 5 段從「簡單文字多一種存法」變成換掉整個文字引擎存結果的方式，是這份 RFC 最大的一段；非 Latin 的收益要另外量（Speedometer 沒有）。
 
 18. （2026-12-06）第 5 段分五步，各自有測試、mutation test 和量測，各自 commit：5a 位置換成文字位移（`ClusterPosition` 裡面從 cluster 的編號換成它開頭的 byte 位移，表不動，`layout` 不改；先確認 cluster 的開頭嚴格遞增、沒有長度是 0 的 cluster）→ 5b 分析的結果（`CharInfo` 的表換成每個 byte 一個 bit 的三份和排好序的特別字元，script 和 level 從 run 讀）→ 5c glyph 一筆 8 byte、cluster 不另外存，字詞快取裡存的也是，太長的 run 切開 → 5d `layout` 的 text node 字元表照範圍存 → 5e 收尾。不選先做 5c（最大的一步）：它要位置先換好，否則 cluster 的編號要另外建索引；5b 和 5c 互不依賴，5b 小、先做，把「debug build 新舊兩份逐次比對」的做法先在小的一步上走通。
-19. （2026-12-06）舊的表和建它的程式在 5e 拿掉，不留在 debug build 當比對。留著的話每次讀都有比對，但 `text` 的 shaping 大半要永遠維護兩份，正是一種存法要省掉的。換的過程中（5b、5c）debug build 兩份都建；既有的兩個交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著。比對的方式在 5b 改了（2026-12-06）：原本寫「每次讀都比對」，做的是**建好時整份比對**（每個字元的旗標、script、level、word 的開頭都和舊的那一筆相同，字元中間的 byte 沒有旗標，run 照順序、到文字結尾、相鄰的不相同）。原因：讀的地方換成 byte 位移之後不再知道「第幾個字元」，要每次讀都對就得讓 cluster、segment、字詞快取在 debug build 繼續帶字元的範圍，等於 shaping 維護兩份；而新的表整份對過之後，讀只是取一個 byte，讀錯位置由測試和既有的兩個交叉檢查抓。
+19. （2026-12-06）舊的表和建它的程式在 5e 拿掉，不留在 debug build 當比對。留著的話每次讀都有比對，但 `text` 的 shaping 大半要永遠維護兩份，正是一種存法要省掉的。換的過程中（5b、5c）debug build 兩份都建；既有的兩個交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著。比對的方式在 5b 改了（2026-12-06）：原本寫「每次讀都比對」，做的是**建好時整份比對**（每個字元的旗標、script、level、word 的開頭都和舊的那一筆相同，字元中間的 byte 沒有旗標，run 照順序、到文字結尾、相鄰的不相同）。原因：讀的地方換成 byte 位移之後不再知道「第幾個字元」，要每次讀都對就得讓 cluster、segment、字詞快取在 debug build 繼續帶字元的範圍，等於 shaping 維護兩份；而新的表整份對過之後，讀只是取一個 byte，讀錯位置由測試和既有的兩個交叉檢查抓。5c 的舊表（每個 cluster 一筆、每個 glyph 一筆）只在整段 shaping 的那條路建（`shape/before.rs`），不經過字詞快取：用到字詞快取的文字在 debug build 本來就整段再 shaping 一次、和它比對（比的是新的紀錄），整段的那一次建舊表、整份比對，兩個比對接起來就涵蓋字詞的那條路；這樣字詞快取、拼接和重新 shaping 不必各維護兩份。舊表比對完就丟，不跟著 shaped text 留著（tab 的寬度之後會改）。
 20. （2026-12-06）第 5 段的量測：每一步量 Editor-TipTap 和 TodoMVC-Preact-Complex-DOM、TipTap 取樣；整套 Speedometer 在 5e 量一次。非 Latin 的用 `blink-perf` 的 `layout/` 裡現成的頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`）：開始前量一次當基準，5b、5c、5e 各量一次。
 21. （2026-12-06）每個字元的旗標（grapheme 的開頭、斷行機會、空白、強制換行、tab、soft hyphen、inline object、可忽略、emoji）存成一個陣列，文字的每個 byte 對一個旗標 byte（只有字元開頭的那一格有意義）。不選第 17、18 條原本寫的「每個 byte 一個 bit 的三份加排好序的特別字元」：每個文字 byte 約 0.4 而不是 1 byte（合計 Latin 8.5 對 9、中文 9 對 11 byte／字元），但排成行最熱的迴圈每個 cluster 要讀四五個旗標，那樣是三四次讀取加一個清單的游標，建的時候每個字元要對三個陣列各設 bit；一個 byte 是一次讀、一次寫，程式也簡單。兩者都比現在的 12 byte 小一個量級。存法包在一個型別後面，之後要換只動它。script 和 level 照舊改成跟著 run。UAX #29 的 word 開頭（第 9 個旗標）放不進那個 byte，另外存成排好序的位移：只有要求時才算，排版不要求。
 22. （2026-12-06）5c 拿掉 cluster 的紀錄之後，cluster 的旗標（空白、word separator、tab、強制換行、soft hyphen、inline object、可忽略、是不是 grapheme 的結尾）讀的時候從文字的旗標 byte 推，不另外存。旗標 byte 重新編碼：5 個 bit（grapheme 的開頭、斷行機會、空白、可忽略、emoji）加 3 bit 的種類（空白、NBSP、tab、強制換行、soft hyphen、inline object，一個字元只會是其中一種）；「空白」和「可忽略」兩個 bit 在字元的每個 byte 都有，cluster 的「全部字元都是」就是它的 byte 全部都有，不必知道字元的邊界。不選每個 glyph 旁邊多存一個旗標 byte（glyph 一筆變 9 byte、字詞快取多複製一個陣列，讀一律一格）：單一 byte 的 cluster 兩者一樣是讀一格，多個 byte 的多半第一格就決定；這也是「cluster 不另外存」的本意，Blink 是讀文字判斷。代價是中文和印地文每個 cluster 可能多讀一兩格，5c 做完用 blink-perf 的六頁量，不划算再退到另外存，改動只在讀的那一層。同時定的兩件：位置的提示改成「第幾個 run、run 裡第幾個 glyph」各 16 bit（位置維持 8 byte，驗證提示不必找 run）；run 超過 16383 byte 或 65535 個 glyph 就切開，在 shaping 完、收成 run 時切（Blink 的 `ShapeResult` 也是 commit glyph 時切）。
+23. （2026-12-06）5c 先以未完成的狀態 commit，留不留等一個實驗。5c 的存法和 Blink 的幾乎一樣，但讀法還是「每個 cluster 走一遍、每次重新加總」，cluster 不存之後這樣讀比 5b 貴：`ArabicLineLayout` 慢 13–15%、`hindi-line-layout` 慢 9–10%（TipTap 快 2.8%、renderer 少 20 MB、`line-layout` 快 3%）。Blink 不這樣讀：整個 item 放得下就比一次存好的寬度，放不下才用每個字元的位置表二分。實驗只做沒有 spacing 的一般文字的這兩件事（原型，夠量就好），量 blink-perf 的六頁、Editor-TipTap、TodoMVC-Preact-Complex-DOM 和記憶體，特別看只排一次的文字有沒有賺；賺得到就把 5c 收尾、把新的讀法排成一步，賺不到就退回 5b 的存法。不選的：先加「run 存總寬、寬度逐 glyph 加」再把 5c 收尾（預估只收回一半的退步，float 的結果會和 5b 差到最後一個 bit，而且新的讀法不成的話收尾的工夫白做）；照現在這版收尾（帶著退步落地）；直接丟掉 5c（走不到 Blink 的讀法，多 20 MB）。
 
 ## 待決定
 
-（目前沒有。）
+- 5c 留不留、斷行的新讀法做不做：等「已決定的事項」第 23 條的實驗。
 
 ## 之後的可能
 

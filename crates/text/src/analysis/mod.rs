@@ -47,17 +47,45 @@ pub struct AnalysisOptions {
 /// level: a byte, kept for each byte of the text (see [`TextAnalysis`]).
 /// Blink keeps none of these: it asks ICU for a break opportunity when a
 /// line gets there, and reads the rest off the text.
+///
+/// Five flags, and in the top three bits which of the characters a line
+/// treats on their own it is, if any: a character is at most one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CharFlags(u8);
 
 const FLAG_GRAPHEME_START: u8 = 1 << 0;
 const FLAG_LINE_BREAK: u8 = 1 << 1;
-const FLAG_MANDATORY_BREAK: u8 = 1 << 2;
-const FLAG_WHITESPACE: u8 = 1 << 3;
-const FLAG_DEFAULT_IGNORABLE: u8 = 1 << 4;
-const FLAG_INLINE_OBJECT: u8 = 1 << 5;
-const FLAG_EMOJI: u8 = 1 << 6;
-const FLAG_SOFT_HYPHEN: u8 = 1 << 7;
+const FLAG_WHITESPACE: u8 = 1 << 2;
+const FLAG_DEFAULT_IGNORABLE: u8 = 1 << 3;
+const FLAG_EMOJI: u8 = 1 << 4;
+const KIND: u8 = 0b111 << 5;
+/// U+0020.
+const KIND_SPACE: u8 = 1 << 5;
+/// U+00A0.
+const KIND_NO_BREAK_SPACE: u8 = 2 << 5;
+const KIND_TAB: u8 = 3 << 5;
+const KIND_MANDATORY_BREAK: u8 = 4 << 5;
+const KIND_SOFT_HYPHEN: u8 = 5 << 5;
+const KIND_INLINE_OBJECT: u8 = 6 << 5;
+/// What is of the place before a character, not of the character: only its
+/// first byte has these, the others repeat the rest.
+const FLAGS_OF_PLACE: u8 = FLAG_GRAPHEME_START | FLAG_LINE_BREAK;
+
+/// What `ch` is of the characters a line treats on their own.
+#[inline]
+fn kind_of(ch: char) -> u8 {
+    match ch {
+        ' ' => KIND_SPACE,
+        '\u{A0}' => KIND_NO_BREAK_SPACE,
+        '\t' => KIND_TAB,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+            KIND_MANDATORY_BREAK
+        }
+        '\u{AD}' => KIND_SOFT_HYPHEN,
+        '\u{FFFC}' => KIND_INLINE_OBJECT,
+        _ => 0,
+    }
+}
 
 impl CharFlags {
     #[inline]
@@ -72,7 +100,7 @@ impl CharFlags {
 
     #[inline]
     pub fn is_mandatory_break(self) -> bool {
-        self.0 & FLAG_MANDATORY_BREAK != 0
+        self.0 & KIND == KIND_MANDATORY_BREAK
     }
 
     #[inline]
@@ -87,7 +115,7 @@ impl CharFlags {
 
     #[inline]
     pub fn is_inline_object(self) -> bool {
-        self.0 & FLAG_INLINE_OBJECT != 0
+        self.0 & KIND == KIND_INLINE_OBJECT
     }
 
     #[inline]
@@ -97,7 +125,56 @@ impl CharFlags {
 
     #[inline]
     pub fn is_soft_hyphen(self) -> bool {
-        self.0 & FLAG_SOFT_HYPHEN != 0
+        self.0 & KIND == KIND_SOFT_HYPHEN
+    }
+
+    #[inline]
+    pub fn is_tab(self) -> bool {
+        self.0 & KIND == KIND_TAB
+    }
+
+    /// U+0020.
+    #[inline]
+    pub fn is_space(self) -> bool {
+        self.0 & KIND == KIND_SPACE
+    }
+
+    /// U+00A0.
+    #[inline]
+    pub fn is_no_break_space(self) -> bool {
+        self.0 & KIND == KIND_NO_BREAK_SPACE
+    }
+
+    /// Whether it is one of the characters a line treats on their own
+    /// wherever they are: a forced break or an inline object.
+    #[inline]
+    pub(crate) fn is_break_or_object(self) -> bool {
+        matches!(self.0 & KIND, KIND_MANDATORY_BREAK | KIND_INLINE_OBJECT)
+    }
+
+    /// What either has: of a stretch's first and last characters, to ask
+    /// [`Self::may_be_on_its_own`] of both at once.
+    #[inline]
+    #[must_use]
+    pub(crate) fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether it may be a tab, a forced break, a soft hyphen or an inline
+    /// object: no other character is, and of two put together by
+    /// [`Self::or`], neither is when this isn't.
+    #[inline]
+    pub(crate) fn may_be_on_its_own(self) -> bool {
+        // The kinds of those are the ones from the tab's up, and a space
+        // with a no-break space comes to the tab's.
+        self.0 >= KIND_TAB
+    }
+
+    /// What a character's bytes after the first have of these.
+    #[inline]
+    #[must_use]
+    pub(crate) fn of_other_bytes(self) -> Self {
+        Self(self.0 & !FLAGS_OF_PLACE)
     }
 
     /// What both have: of every character of a stretch, when folded over
@@ -145,11 +222,17 @@ struct CharInfo {
 /// reads a place in the text (a byte) reads its flags there, with no table
 /// from bytes to characters; scripts and levels change seldom, and are kept
 /// as the stretches they hold over.
+///
+/// A character's other bytes repeat its flags but the two of the place
+/// before it (a grapheme cluster starting, a line break opportunity): what
+/// every character of a stretch is, and what its last one is, are then read
+/// off the stretch's bytes without knowing where its characters start.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextAnalysis {
     pub paragraph_level: u8,
     pub is_pure_ltr: bool,
-    /// A character's flags at its first byte, and none at its other bytes.
+    /// A character's flags at its first byte, and at its other bytes all
+    /// of them but the two of the place before it.
     flags: Vec<CharFlags>,
     /// In order, to the text's end; none of an empty text.
     runs: SmallVec<[AnalysisRun; 1]>,
@@ -173,17 +256,56 @@ impl TextAnalysis {
     }
 
     /// The flags of the character that starts at `byte` of the text; none
-    /// inside a character or past the text.
+    /// past the text. Inside a character, what the character is, with
+    /// nothing of the place before it.
     #[inline]
     pub fn flags(&self, byte: usize) -> CharFlags {
         self.flags.get(byte).copied().unwrap_or_default()
     }
 
     /// The flags of every byte of the text: a character's at its first
-    /// byte, none at its others.
+    /// byte, what its others repeat of them at those.
     #[inline]
     pub(crate) fn flags_of_bytes(&self) -> &[CharFlags] {
         &self.flags
+    }
+
+    /// Whether every character in `bytes` of the text is whitespace.
+    #[inline]
+    pub(crate) fn all_whitespace(&self, bytes: Range<usize>) -> bool {
+        self.every(bytes, FLAG_WHITESPACE)
+    }
+
+    /// Whether every character in `bytes` of the text is default ignorable.
+    #[inline]
+    pub(crate) fn all_default_ignorable(&self, bytes: Range<usize>) -> bool {
+        self.every(bytes, FLAG_DEFAULT_IGNORABLE)
+    }
+
+    /// Whether every byte of `bytes` has `flag`, which a character's bytes
+    /// all have or all lack.
+    #[inline]
+    fn every(&self, bytes: Range<usize>, flag: u8) -> bool {
+        self.flags
+            .get(bytes)
+            .is_some_and(|flags| flags.iter().all(|of| of.0 & flag != 0))
+    }
+
+    /// Whether a grapheme cluster ends at `byte`, with the default
+    /// ignorable characters after it left out: a format control that
+    /// extends one (a joiner) isn't what it ends with.
+    #[inline]
+    pub(crate) fn ends_grapheme(&self, byte: usize) -> bool {
+        let mut next = byte;
+        // An ignorable character's other bytes are flagged as it is, with
+        // no grapheme cluster starting at them: gone over as it is.
+        while let Some(flags) = self.flags.get(next)
+            && !flags.is_grapheme_start()
+            && flags.is_default_ignorable()
+        {
+            next = next.saturating_add(1);
+        }
+        self.starts_grapheme(next)
     }
 
     /// Whether a grapheme cluster starts at `byte`: one does at the text's
@@ -246,10 +368,17 @@ impl TextAnalysis {
     fn debug_check(&self, text: &str) {
         assert_eq!(self.flags.len(), text.len());
         assert_eq!(self.chars.len(), text.chars().count());
-        let mut flagged = 0_usize;
-        for (info, (byte, _)) in self.chars.iter().zip(text.char_indices()) {
+        for (info, (byte, ch)) in self.chars.iter().zip(text.char_indices()) {
             assert_eq!(info.byte_offset as usize, byte);
             assert_eq!(self.flags(byte), info.flags, "at {byte} of {text:?}");
+            // Its other bytes repeat what it is.
+            for other in byte.saturating_add(1)..byte.saturating_add(ch.len_utf8()) {
+                assert_eq!(
+                    self.flags(other),
+                    info.flags.of_other_bytes(),
+                    "at {other} of {text:?}"
+                );
+            }
             assert_eq!(self.is_word_boundary(byte), info.is_word_boundary);
             let run = self.run_at(byte);
             assert_eq!(
@@ -257,18 +386,9 @@ impl TextAnalysis {
                 Some((info.script, info.bidi_level)),
                 "at {byte} of {text:?}"
             );
-            flagged = flagged.saturating_add(usize::from(info.flags != CharFlags::default()));
         }
         // A grapheme cluster starts with the text.
         assert!(text.is_empty() || self.flags(0).is_grapheme_start());
-        // Nothing is flagged inside a character.
-        assert_eq!(
-            self.flags
-                .iter()
-                .filter(|&&flags| flags != CharFlags::default())
-                .count(),
-            flagged
-        );
         // The stretches are in order, to the text's end, and each as long
         // as it can be.
         assert!(self.runs.windows(2).all(|pair| pair[0].end < pair[1].end
@@ -533,18 +653,12 @@ impl Analyzer {
                 lb_idx = lb_idx.wrapping_add(1);
             }
 
-            let mut flags: u8 = 0;
+            let mut flags: u8 = kind_of(ch);
             if is_grapheme {
                 flags |= FLAG_GRAPHEME_START;
             }
             if is_line_break {
                 flags |= FLAG_LINE_BREAK;
-            }
-            if matches!(
-                ch,
-                '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-            ) {
-                flags |= FLAG_MANDATORY_BREAK;
             }
             if ch.is_whitespace() {
                 flags |= FLAG_WHITESPACE;
@@ -553,20 +667,22 @@ impl Analyzer {
             if !ch.is_ascii() && ignorables.contains(ch) {
                 flags |= FLAG_DEFAULT_IGNORABLE;
             }
-            if ch == '\u{FFFC}' {
-                flags |= FLAG_INLINE_OBJECT;
-                has_inline_object = true;
-            }
+            has_inline_object |= ch == '\u{FFFC}';
             if emoji[char_idx] {
                 flags |= FLAG_EMOJI;
-            }
-            if ch == '\u{00AD}' {
-                flags |= FLAG_SOFT_HYPHEN;
             }
 
             let byte_offset = u32::try_from(byte_pos).unwrap_or(u32::MAX);
             let (script, bidi_level) = (scripts[char_idx], bidi.char_levels[char_idx]);
             flags_of[byte_pos] = CharFlags(flags);
+            // What its other bytes repeat: nothing, of most characters.
+            let others = CharFlags(flags).of_other_bytes();
+            if others != CharFlags::default()
+                && let Some(rest) = flags_of
+                    .get_mut(byte_pos.saturating_add(1)..byte_pos.saturating_add(ch.len_utf8()))
+            {
+                rest.fill(others);
+            }
             if is_word {
                 word_starts.push(byte_offset);
             }
@@ -651,12 +767,12 @@ impl Analyzer {
 /// opportunity before it and a line feed's after a carriage return.
 const PLAIN_ASCII: [u8; 0x80] = {
     let mut flags = [FLAG_GRAPHEME_START; 0x80];
-    flags[0x09] |= FLAG_WHITESPACE;
-    flags[0x0A] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
-    flags[0x0B] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
-    flags[0x0C] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
-    flags[0x0D] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
-    flags[0x20] |= FLAG_WHITESPACE;
+    flags[0x09] |= FLAG_WHITESPACE | KIND_TAB;
+    flags[0x0A] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
+    flags[0x0B] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
+    flags[0x0C] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
+    flags[0x0D] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
+    flags[0x20] |= FLAG_WHITESPACE | KIND_SPACE;
     flags
 };
 
@@ -673,10 +789,11 @@ const PLAIN_ASCII: [u8; 0x80] = {
 fn plain_flags(ch: char) -> Option<u8> {
     Some(match ch {
         '\u{85}' | '\u{2028}' | '\u{2029}' => {
-            FLAG_GRAPHEME_START | FLAG_WHITESPACE | FLAG_MANDATORY_BREAK
+            FLAG_GRAPHEME_START | FLAG_WHITESPACE | KIND_MANDATORY_BREAK
         }
-        '\u{A0}' | '\u{202F}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE,
-        '\u{AD}' => FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | FLAG_SOFT_HYPHEN,
+        '\u{A0}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE | KIND_NO_BREAK_SPACE,
+        '\u{202F}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE,
+        '\u{AD}' => FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | KIND_SOFT_HYPHEN,
         '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {
             FLAG_GRAPHEME_START
         }
@@ -713,9 +830,9 @@ fn plain_flags_of(text: &str, line_breaks: &[usize]) -> Option<Vec<CharFlags>> {
         }
         flags_of.push(CharFlags(flags));
         at = at.saturating_add(length);
-        // A character's other bytes have none.
+        // A character's other bytes repeat what it is.
         if length > 1 {
-            flags_of.resize(at, CharFlags::default());
+            flags_of.resize(at, CharFlags(flags).of_other_bytes());
         }
     }
     debug_assert!(next_break.is_none(), "an opportunity inside a character");
@@ -997,13 +1114,34 @@ mod tests {
         let (analysis, was_plain) = analyzed(&mut analyzer, text, BaseDirection::Ltr);
         assert!(was_plain);
         // A byte of flags for each byte of the text, a character's at its
-        // first: none inside one.
+        // first; its other bytes say what it is too, and nothing of the
+        // place before it.
         assert_eq!(analysis.len(), text.len());
-        assert!(
-            (0..text.len())
-                .filter(|&at| !text.is_char_boundary(at))
-                .all(|at| analysis.flags(at) == CharFlags::default())
-        );
+        let is = |flags: CharFlags| {
+            [
+                flags.is_whitespace(),
+                flags.is_default_ignorable(),
+                flags.is_emoji(),
+                flags.is_space(),
+                flags.is_no_break_space(),
+                flags.is_tab(),
+                flags.is_mandatory_break(),
+                flags.is_soft_hyphen(),
+                flags.is_inline_object(),
+            ]
+        };
+        let mut repeated = String::new();
+        for (at, ch) in text.char_indices() {
+            for other in at + 1..at + ch.len_utf8() {
+                let flags = analysis.flags(other);
+                assert!(!flags.is_grapheme_start() && !flags.is_line_break_opportunity());
+                assert_eq!(is(flags), is(analysis.flags(at)), "at {other}");
+                if flags != CharFlags::default() && !repeated.ends_with(ch) {
+                    repeated.push(ch);
+                }
+            }
+        }
+        assert_eq!(repeated, "\u{AD}\u{A0}\u{2028}\u{85}\u{202F}");
         assert_eq!(analysis.flags(text.len()), CharFlags::default());
         // One stretch of one script and level, to the text's end.
         assert_eq!(
@@ -1034,6 +1172,10 @@ mod tests {
         assert_eq!(of(CharFlags::is_mandatory_break), "\r\n\n\r\u{2028}\u{85}");
         assert_eq!(of(CharFlags::is_soft_hyphen), "\u{AD}");
         assert_eq!(of(CharFlags::is_default_ignorable), "\u{AD}");
+        assert_eq!(of(CharFlags::is_space), " ");
+        assert_eq!(of(CharFlags::is_no_break_space), "\u{A0}");
+        assert_eq!(of(CharFlags::is_tab), "\t");
+        assert_eq!(of(CharFlags::is_break_or_object), "\r\n\n\r\u{2028}\u{85}");
         // Every character starts a cluster but the line feed after the
         // first carriage return: the one after the second is before it.
         let starts: Vec<usize> = text
@@ -1120,5 +1262,64 @@ mod tests {
             .map(|(at, _)| analysis.flags(at).is_default_ignorable())
             .collect();
         assert_eq!(flagged, [false, true, true, false]);
+    }
+
+    #[test]
+    fn what_every_character_of_a_stretch_is_is_read_off_its_bytes() {
+        // Not a plain text: a character of three bytes that is whitespace
+        // (U+3000), one that is ignorable (U+200D), an inline object.
+        let text = "a \u{3000}\u{A0}b\u{AD}\u{200D}c\u{FFFC}";
+        let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());
+        let at = |ch: char| text.find(ch).unwrap();
+        // The two spaces and the no-break space, and no further.
+        let spaces = at(' ')..at('b');
+        assert!(analysis.all_whitespace(spaces.clone()));
+        assert!(analysis.all_whitespace(spaces.start + 1..spaces.end - 2));
+        assert!(!analysis.all_whitespace(spaces.start - 1..spaces.end));
+        assert!(!analysis.all_whitespace(spaces.start..spaces.end + 1));
+        assert!(!analysis.all_default_ignorable(spaces));
+        // The soft hyphen and the joiner.
+        let ignorables = at('\u{AD}')..at('c');
+        assert!(analysis.all_default_ignorable(ignorables.clone()));
+        assert!(!analysis.all_default_ignorable(ignorables.start - 1..ignorables.end));
+        assert!(!analysis.all_default_ignorable(ignorables.start..ignorables.end + 1));
+        assert!(!analysis.all_whitespace(ignorables.clone()));
+        // Past the text, nothing is.
+        assert!(!analysis.all_whitespace(text.len()..text.len() + 1));
+        // A character's last byte says what it is.
+        assert!(analysis.flags(ignorables.start + 1).is_soft_hyphen());
+        assert!(analysis.flags(text.len() - 1).is_inline_object());
+        assert!(analysis.flags(at('\u{A0}') + 1).is_no_break_space());
+        assert!(!analysis.flags(at('\u{3000}') + 2).is_space());
+    }
+
+    #[test]
+    fn a_grapheme_cluster_ends_before_one_starts_past_what_is_ignorable() {
+        // `e` and its accent are one; the joiner after `b` extends it, and
+        // the letter after the joiner starts another.
+        let text = "e\u{301}ab\u{200D}c";
+        let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());
+        let ends: Vec<usize> = (0..=text.len())
+            .filter(|&byte| text.is_char_boundary(byte) && analysis.ends_grapheme(byte))
+            .collect();
+        // Not between `e` and its accent; before the joiner as after it.
+        assert_eq!(ends, [0, 3, 4, 5, 8, 9]);
+        assert!(!analysis.starts_grapheme(5));
+        // Not ignorable, and no cluster starts with it.
+        assert!(!analysis.ends_grapheme(1));
+        // The text's end is one, and what is past it.
+        assert!(analysis.ends_grapheme(text.len() + 1));
+
+        // An ignorable character that starts a cluster is what one ends
+        // before, whatever extends it: a Hangul filler and the vowel
+        // after it are one.
+        let text = "a\u{115F}\u{1161}";
+        let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());
+        assert!(analysis.starts_grapheme(1) && !analysis.starts_grapheme(4));
+        assert!(
+            analysis.flags(1).is_default_ignorable() && !analysis.flags(4).is_default_ignorable()
+        );
+        assert!(analysis.ends_grapheme(1));
+        assert!(!analysis.ends_grapheme(4));
     }
 }

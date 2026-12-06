@@ -16,8 +16,8 @@ fn shape(family: &str, text: &str, options: AnalysisOptions) -> Arc<ShapedText> 
 }
 
 /// The number of the cluster at `byte` of `shaped`'s text, asked by a
-/// position that doesn't say where it is kept, and how many clusters were
-/// searched for it.
+/// position that doesn't say where it is kept, and how many glyphs it was
+/// searched for among.
 fn searched(shaped: &ShapedText, byte: usize) -> (usize, usize) {
     let (index, searched) =
         shaped.index_and_searched_for_testing(shaped.unhinted_position_for_testing(byte));
@@ -37,7 +37,7 @@ fn clusters_are_read_in_order_one_or_a_range_at_a_time() {
     let clusters = all(&shaped);
     assert_eq!(clusters.len(), 8);
     assert_eq!(shaped.cluster_count(&shaped.all_clusters()), 8);
-    assert_eq!(shaped.clusters(shaped.all_clusters()).len(), 8);
+    assert_eq!(shaped.clusters(shaped.all_clusters()).count(), 8);
     assert_eq!(shaped.all_clusters(), at(0)..at(8));
     for (index, cluster) in clusters.iter().enumerate() {
         assert_eq!(cluster.byte_range(), index..index + 1);
@@ -76,10 +76,10 @@ fn clusters_are_read_in_order_one_or_a_range_at_a_time() {
         .collect();
     assert_eq!(places, [4, 3, 2]);
     let mut both = shaped.clusters(at(1)..at(5));
-    assert_eq!(both.len(), 4);
+    assert_eq!(both.clone().count(), 4);
     assert_eq!(both.next().unwrap().byte_range().start, 1);
     assert_eq!(both.next_back().unwrap().byte_range().start, 4);
-    assert_eq!(both.len(), 2);
+    assert_eq!(both.clone().count(), 2);
     assert_eq!(both.next_back().unwrap().position(), at(3));
     assert_eq!(both.next().unwrap().position(), at(2));
     assert!(both.next().is_none() && both.next_back().is_none());
@@ -131,9 +131,8 @@ fn clusters_are_read_in_order_one_or_a_range_at_a_time() {
 /// A position is a byte of the text: a cluster's is where its bytes start,
 /// the one after it where they end, and a run's are its bytes. The cluster
 /// at a byte is the one that starts there, or the next one for a byte
-/// inside a cluster; it is found without searching where each character
-/// before it is a byte, and past the last cluster, and by searching no more
-/// clusters than there are bytes before it.
+/// inside a cluster; a position the text gave is found without searching,
+/// and one it didn't by searching the glyphs of one run.
 #[test]
 fn a_position_is_a_byte_of_the_text() {
     // U+00E9 is two bytes, and a cluster of Ahem's as any other.
@@ -168,40 +167,23 @@ fn a_position_is_a_byte_of_the_text() {
     assert_eq!(run.text_range, 0..7);
 
     // Clusters of two bytes and then of one: the cluster at a byte is
-    // guessed as far into the clusters as the byte is into the text, and
-    // searched for among as many clusters as the guess is bytes off.
+    // searched for among its run's glyphs, but where the run starts and
+    // past where it ends.
     let mixed = shape(
         "Ahem",
         "\u{e9}\u{e9}\u{e9}\u{e9}abcdef",
         AnalysisOptions::default(),
     );
     let found: Vec<(usize, usize)> = (0..16).map(|byte| searched(&mixed, byte)).collect();
-    assert_eq!(
-        found,
-        [
-            (0, 0),
-            (1, 0),
-            (1, 0),
-            (2, 1),
-            (2, 0),
-            (3, 1),
-            (3, 2),
-            (4, 2),
-            (4, 1),
-            (5, 1),
-            (6, 1),
-            (7, 0),
-            (8, 0),
-            (9, 0),
-            (10, 0),
-            (10, 0),
-        ]
-    );
+    let numbers = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10, 10];
+    for (byte, (&found, number)) in found.iter().zip(numbers).enumerate() {
+        let among = if (1..14).contains(&byte) { 10 } else { 0 };
+        assert_eq!(found, (number, among), "byte {byte}");
+    }
 
-    // In text of a byte a character, no cluster is searched for.
     let ascii = shape("Ahem", "ab c d", AnalysisOptions::default());
     for byte in 0..8 {
-        assert_eq!(searched(&ascii, byte), (byte.min(6), 0));
+        assert_eq!(searched(&ascii, byte).0, byte.min(6));
     }
 
     // A position says where its text kept the cluster, which is checked:
@@ -434,7 +416,7 @@ fn plain_clusters_are_walked_until_one_is_not() {
     assert_eq!((stop, end), (tab_at, PlainEnd::NotPlain));
     assert_eq!(seen.len(), tab_at);
     for (index, (cluster, whole)) in seen.iter().zip(all(&shaped)).enumerate() {
-        assert_eq!(cluster.position, shaped.position_for_testing(index));
+        assert_eq!(cluster.position(), shaped.position_for_testing(index));
         assert_eq!(cluster.advance, whole.advance(), "cluster {index}");
         assert_eq!(cluster.is_grapheme_start, whole.is_grapheme_start());
         assert_eq!(
@@ -510,7 +492,7 @@ fn plain_clusters_are_walked_until_one_is_not() {
     // The visitor's: the cluster it refuses is where the walk stopped.
     let (seen, stop, end) = plain(&shaped, text, 1..count, usize::MAX, 2);
     assert_eq!((seen.len(), stop, end), (2, 3, PlainEnd::Stopped));
-    assert_eq!(seen[0].position, shaped.position_for_testing(1));
+    assert_eq!(seen[0].position(), shaped.position_for_testing(1));
     let (seen, stop, end) = plain(&shaped, text, 1..count, usize::MAX, 0);
     assert_eq!((seen.len(), stop, end), (0, 1, PlainEnd::Stopped));
 }

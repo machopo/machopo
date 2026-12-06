@@ -961,14 +961,15 @@ impl InlineLayout {
                     let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
 
                     let clusters = run.clusters();
-                    let mut at = clusters.start;
-                    // The cluster at `at` stopped a stretch: it is taken on
-                    // its own.
+                    // The clusters left of the run: gone through in order,
+                    // with none looked up by where it is.
+                    let mut rest = self.shaped.clusters(clusters.clone());
+                    // The first cluster left stopped a stretch: it is
+                    // taken on its own.
                     let mut on_its_own = false;
-                    while at < clusters.end {
-                        let cluster = self.shaped.cluster(at);
+                    while let Some(at) = rest.position() {
                         let first = at == clusters.start;
-                        let style_idx = styles.at(cluster.byte_range().start) as usize;
+                        let style_idx = styles.at(at.byte()) as usize;
                         let style = &self.span_styles[style_idx];
 
                         // A stretch of plain clusters in a style that wraps,
@@ -986,46 +987,44 @@ impl InlineLayout {
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
                             let mut after_space = prev_was_break_space;
-                            let (stop, end) = self.shaped.plain_clusters(
-                                &self.text,
-                                at..clusters.end,
-                                styles.end(),
-                                |cluster| {
-                                    if cluster.breaks_before
-                                        || (cluster.is_grapheme_start && (after_space || anywhere))
-                                    {
-                                        soft_break(
-                                            &mut min_width,
-                                            &mut running_min,
-                                            running_hanging,
-                                            line_has_content,
-                                        );
-                                    }
-                                    // A space `break-spaces` keeps takes
-                                    // room, and a line may start after it.
-                                    after_space = cluster.is_space && break_spaces;
-                                    running_min += cluster.advance;
-                                    running_max += cluster.advance;
-                                    if can_hang && cluster.is_space && !break_spaces {
-                                        running_hanging += cluster.advance;
-                                        hangs_conditionally = true;
-                                    } else {
-                                        running_hanging = 0.0;
-                                        hangs_conditionally = false;
-                                    }
-                                    line_has_content |= !cluster.is_default_ignorable;
-                                    true
-                                },
-                            );
+                            let end = rest.plain(&self.text, styles.end(), |cluster| {
+                                if cluster.breaks_before
+                                    || (cluster.is_grapheme_start && (after_space || anywhere))
+                                {
+                                    soft_break(
+                                        &mut min_width,
+                                        &mut running_min,
+                                        running_hanging,
+                                        line_has_content,
+                                    );
+                                }
+                                // A space `break-spaces` keeps takes
+                                // room, and a line may start after it.
+                                after_space = cluster.is_space && break_spaces;
+                                running_min += cluster.advance;
+                                running_max += cluster.advance;
+                                if can_hang && cluster.is_space && !break_spaces {
+                                    running_hanging += cluster.advance;
+                                    hangs_conditionally = true;
+                                } else {
+                                    running_hanging = 0.0;
+                                    hangs_conditionally = false;
+                                }
+                                line_has_content |= !cluster.is_default_ignorable;
+                                true
+                            });
                             prev_was_break_space = after_space;
                             // The cluster the stretch started with is in
                             // this style, so it only stops there for what
                             // that cluster is.
-                            on_its_own = end == PlainEnd::NotPlain || stop == at;
-                            at = stop;
+                            on_its_own = end == PlainEnd::NotPlain || rest.position() == Some(at);
                             continue;
                         }
-                        at = cluster.next_position();
+                        // What a cluster is read whole for.
+                        let Some(cluster) = rest.first() else {
+                            break;
+                        };
+                        rest.pass(&cluster);
                         *singly = singly.wrapping_add(1);
 
                         let prev_w = prev_wrap;
@@ -1470,15 +1469,17 @@ impl InlineLayout {
                     };
                     let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
                     let clusters = run.clusters();
-                    let mut at = cluster_start.map_or(clusters.start, |at| at.max(clusters.start));
-                    // The cluster at `at` stopped a stretch: it is taken on
-                    // its own.
+                    let start = cluster_start.map_or(clusters.start, |at| at.max(clusters.start));
+                    // The clusters left of the run: gone through in order,
+                    // with none looked up by where it is.
+                    let mut rest = self.shaped.clusters(start..clusters.end);
+                    // The first cluster left stopped a stretch: it is
+                    // taken on its own.
                     let mut on_its_own = false;
 
-                    while at < clusters.end {
-                        let cluster = self.shaped.cluster(at);
+                    while let Some(at) = rest.position() {
                         let ci = at;
-                        let style_idx = styles.at(cluster.byte_range().start);
+                        let style_idx = styles.at(at.byte());
                         let style = &self.span_styles[style_idx as usize];
 
                         // A stretch of plain clusters in a style that wraps,
@@ -1506,37 +1507,36 @@ impl InlineLayout {
                             // line's advance there.
                             let mut last_break: Option<(ClusterPosition, f32)> = None;
                             let mut last_in_word: Option<(ClusterPosition, f32)> = None;
-                            let (stop, end) = self.shaped.plain_clusters(
-                                &self.text,
-                                at..clusters.end,
-                                styles.end(),
-                                |cluster| {
-                                    if cluster.breaks_before
-                                        || (cluster.is_grapheme_start && after_space)
-                                    {
-                                        if advance != 0.0 {
-                                            last_break = Some((cluster.position, advance));
-                                        }
-                                    } else if breaks_words
-                                        && advance != 0.0
-                                        && cluster.is_grapheme_start
-                                    {
-                                        last_in_word = Some((cluster.position, advance));
+                            // What is left after the stretch, if the line
+                            // takes it.
+                            let mut after = rest.clone();
+                            let end = after.plain(&self.text, styles.end(), |cluster| {
+                                if cluster.breaks_before
+                                    || (cluster.is_grapheme_start && after_space)
+                                {
+                                    if advance != 0.0 {
+                                        last_break = Some((cluster.position(), advance));
                                     }
-                                    let next = advance + cluster.advance;
-                                    // A space past the end hangs, unless
-                                    // `break-spaces` keeps it: then it
-                                    // takes room, and a line may start
-                                    // after it.
-                                    let space = cluster.is_space;
-                                    if next > max_advance && (!space || break_spaces) {
-                                        return false;
-                                    }
-                                    after_space = space && break_spaces;
-                                    advance = next;
-                                    true
-                                },
-                            );
+                                } else if breaks_words
+                                    && advance != 0.0
+                                    && cluster.is_grapheme_start
+                                {
+                                    last_in_word = Some((cluster.position(), advance));
+                                }
+                                let next = advance + cluster.advance;
+                                // A space past the end hangs, unless
+                                // `break-spaces` keeps it: then it
+                                // takes room, and a line may start
+                                // after it.
+                                let space = cluster.is_space;
+                                if next > max_advance && (!space || break_spaces) {
+                                    return false;
+                                }
+                                after_space = space && break_spaces;
+                                advance = next;
+                                true
+                            });
+                            let stop = after.position().unwrap_or(clusters.end);
                             let token = |before: ClusterPosition| InlineBreakToken {
                                 item_index: item_idx,
                                 cluster_index: Some(before),
@@ -1637,11 +1637,15 @@ impl InlineLayout {
                                 // in this style, so it only stops there
                                 // for what that cluster is.
                                 on_its_own = end == PlainEnd::NotPlain || stop == at;
-                                at = stop;
+                                rest = after;
                                 continue;
                             }
                         }
-                        at = cluster.next_position();
+                        // What a cluster is read whole for.
+                        let Some(cluster) = rest.first() else {
+                            break;
+                        };
+                        rest.pass(&cluster);
                         *singly = singly.wrapping_add(1);
                         let glued = std::mem::take(&mut state.glue_next);
 
@@ -2079,12 +2083,10 @@ impl InlineLayout {
         let mut end = 0;
         for slice in slices {
             if let CommittedSlice::Text { cluster_range, .. } = slice
-                && let mut clusters = self.shaped.clusters(cluster_range.clone())
-                && let Some(first) = clusters.next()
+                && let Some(bytes) = self.shaped.byte_range(cluster_range)
             {
-                let last = clusters.next_back().unwrap_or(first);
-                start = start.min(first.byte_range().start);
-                end = end.max(last.byte_range().end);
+                start = start.min(bytes.start);
+                end = end.max(bytes.end);
             }
         }
         if start == usize::MAX {
@@ -2215,72 +2217,96 @@ impl InlineLayout {
                     // run's cluster range for DOM offset mapping, while runs
                     // with no glyphs at all (e.g. `<br>`) are not emitted.
                     type Piece = (u32, ClusterPosition, ClusterPosition, f32, bool);
-                    let mut cur: Option<Piece> = None;
-                    let flush =
-                        |cur: Option<Piece>, cursor_x: &mut f32, items: &mut Vec<LaidOutItem>| {
-                            let Some((style_idx, c_start, c_end, adv, has_glyphs)) = cur else {
-                                return;
-                            };
-                            if !has_glyphs {
-                                return;
-                            }
-                            let offset = line_origin_x + *cursor_x;
-                            *cursor_x += adv;
-                            items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
-                                span: GlyphSpan {
-                                    run_index,
-                                    cluster_range: c_start..c_end,
-                                    is_rtl,
-                                    spacing,
-                                },
-                                brush: self.span_styles[style_idx as usize].brush,
-                                offset,
-                                advance: adv,
-                                baseline: style_baseline(style_idx),
-                            }));
-                        };
-
-                    let mut visit = |cluster: Cluster<'_>| {
-                        let ci = cluster.position();
-                        let glyph_nonempty = cluster.glyph_count() != 0;
-                        let style_idx = styles.at(cluster.byte_range().start);
-                        let adv = if glyph_nonempty {
-                            cluster.spaced_advance(spacing)
-                        } else {
-                            0.0
-                        };
-                        match &mut cur {
-                            Some((cur_style, c_start, c_end, cur_adv, has_glyphs))
-                                if *cur_style == style_idx =>
-                            {
-                                *c_start = (*c_start).min(ci);
-                                *c_end = (*c_end).max(cluster.next_position());
-                                *cur_adv += adv;
-                                *has_glyphs |= glyph_nonempty;
-                            }
-                            _ => {
-                                let prev = cur.replace((
-                                    style_idx,
-                                    ci,
-                                    cluster.next_position(),
-                                    adv,
-                                    glyph_nonempty,
-                                ));
-                                flush(prev, &mut cursor_x, &mut items);
-                            }
+                    let flush = |cur: Piece, cursor_x: &mut f32, items: &mut Vec<LaidOutItem>| {
+                        let (style_idx, c_start, c_end, adv, has_glyphs) = cur;
+                        if !has_glyphs {
+                            return;
                         }
+                        let offset = line_origin_x + *cursor_x;
+                        *cursor_x += adv;
+                        items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
+                            span: GlyphSpan {
+                                run_index,
+                                cluster_range: c_start..c_end,
+                                is_rtl,
+                                spacing,
+                            },
+                            brush: self.span_styles[style_idx as usize].brush,
+                            offset,
+                            advance: adv,
+                            baseline: style_baseline(style_idx),
+                        }));
                     };
 
+                    // The clusters in one style are asked about as one:
+                    // where they end and what they come to, added up in the
+                    // order they are laid out in. Right to left, the pieces
+                    // are laid out from the last.
+                    let mut first_style = 0;
+                    let Some(stretch) = self.shaped.stretch(
+                        cluster_range.clone(),
+                        |byte| {
+                            first_style = styles.at(byte);
+                            styles.end()
+                        },
+                        spacing,
+                        is_rtl,
+                    ) else {
+                        continue;
+                    };
+                    let first: Piece = (
+                        first_style,
+                        stretch.start,
+                        stretch.end,
+                        stretch.advance,
+                        stretch.has_glyphs,
+                    );
+                    let mut at = first.2;
+                    if at >= cluster_range.end {
+                        // All in one style, as most are.
+                        flush(first, &mut cursor_x, &mut items);
+                        continue;
+                    }
+                    // The pieces after the first: few runs have any.
+                    let mut piece = |at: ClusterPosition| -> Option<Piece> {
+                        let mut style_idx = 0;
+                        let stretch = self.shaped.stretch(
+                            at..cluster_range.end,
+                            |byte| {
+                                style_idx = styles.at(byte);
+                                styles.end()
+                            },
+                            spacing,
+                            is_rtl,
+                        )?;
+                        Some((
+                            style_idx,
+                            stretch.start,
+                            stretch.end,
+                            stretch.advance,
+                            stretch.has_glyphs,
+                        ))
+                    };
                     if is_rtl {
-                        for cluster in self.shaped.clusters(cluster_range).rev() {
-                            visit(cluster);
+                        let mut pieces = vec![first];
+                        while at < cluster_range.end
+                            && let Some(next) = piece(at)
+                        {
+                            at = next.2;
+                            pieces.push(next);
+                        }
+                        for piece in pieces.into_iter().rev() {
+                            flush(piece, &mut cursor_x, &mut items);
                         }
                     } else {
-                        for cluster in self.shaped.clusters(cluster_range) {
-                            visit(cluster);
+                        flush(first, &mut cursor_x, &mut items);
+                        while at < cluster_range.end
+                            && let Some(next) = piece(at)
+                        {
+                            at = next.2;
+                            flush(next, &mut cursor_x, &mut items);
                         }
                     }
-                    flush(cur, &mut cursor_x, &mut items);
                 }
             }
         }

@@ -3259,7 +3259,7 @@ impl TextSource {
         // Where the last lookup ended: the clusters come in visual order, so
         // in left-to-right text each one starts where the one before ended.
         let mut hint = 0;
-        let mut out = Vec::with_capacity(shaped.cluster_count(&span.cluster_range));
+        let mut out = Vec::with_capacity(shaped.cluster_count_at_most(&span.cluster_range));
         span.for_each_cluster(shaped, |cluster| {
             #[expect(
                 clippy::cast_possible_truncation,

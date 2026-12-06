@@ -16,8 +16,9 @@ use smallvec::SmallVec;
 
 use crate::fonts::SelectedFont;
 
+use super::record::{GlyphEnds, GlyphOffset, GlyphRecord};
 use super::space::{SpaceReach, asks_for_rare_features, space_reach};
-use super::{FontFeature, ShapeStyle, ShapedCluster, ShapedGlyph};
+use super::{FontFeature, ShapeStyle};
 
 /// Longest word cached (in Unicode scalar values); longer words rarely repeat.
 pub(crate) const MAX_WORD_CHARS: usize = 32;
@@ -52,26 +53,28 @@ struct Word {
     text: Box<str>,
     style: u32,
     runs: Box<[WordRun]>,
-    glyphs: Box<[ShapedGlyph]>,
-    clusters: Box<[ShapedCluster]>,
+    glyphs: Box<[GlyphRecord]>,
+    offsets: Box<[GlyphOffset]>,
 }
 
-/// A cached word: its runs, and the glyphs and clusters they are ranges of.
+/// A cached word: its runs, and the glyphs and offsets they are ranges of.
 pub(crate) struct ShapedWord<'a> {
     pub(crate) runs: &'a [WordRun],
-    pub(crate) glyphs: &'a [ShapedGlyph],
-    pub(crate) clusters: &'a [ShapedCluster],
+    pub(crate) glyphs: &'a [GlyphRecord],
+    pub(crate) offsets: &'a [GlyphOffset],
 }
 
-/// One single-font run within a cached shaped word. Its glyphs and clusters
-/// are as a shaped text holds them, scaled and flagged, with the clusters'
-/// ranges from the run's own first byte and glyph: a word met again is
-/// copied into the text it is in.
+/// One single-font run within a cached shaped word. Its glyphs are as a
+/// shaped text holds them, scaled and flagged, placed from the run's own
+/// first byte (and the offsets numbered from its first glyph): a word met
+/// again is copied into the text it is in.
 pub(crate) struct WordRun {
     pub(crate) font: SelectedFont,
     pub(crate) bytes: usize,
     pub(crate) glyphs: Range<usize>,
-    pub(crate) clusters: Range<usize>,
+    pub(crate) offsets: Range<usize>,
+    /// The first and last glyphs the shaper gave for it.
+    pub(crate) ends: Option<GlyphEnds>,
     pub(crate) coords: Box<[i16]>,
     /// Its font's [`Words::reach`].
     pub(crate) reach: u32,
@@ -199,7 +202,7 @@ impl Words {
             .map(|w| ShapedWord {
                 runs: &w.runs,
                 glyphs: &w.glyphs,
-                clusters: &w.clusters,
+                offsets: &w.offsets,
             })
     }
 
@@ -209,8 +212,8 @@ impl Words {
         text: &str,
         style: u32,
         runs: Vec<WordRun>,
-        glyphs: &[ShapedGlyph],
-        clusters: &[ShapedCluster],
+        glyphs: &[GlyphRecord],
+        offsets: &[GlyphOffset],
     ) {
         if self.word_count >= MAX_WORDS {
             self.buckets.clear();
@@ -223,7 +226,7 @@ impl Words {
             style,
             runs: runs.into(),
             glyphs: glyphs.into(),
-            clusters: clusters.into(),
+            offsets: offsets.into(),
         });
         self.word_count = self.word_count.saturating_add(1);
     }

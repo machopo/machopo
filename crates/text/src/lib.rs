@@ -40,5 +40,5 @@ pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
 pub use shape::{
     Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, PlainCluster, PlainEnd, RunSpacing,
     RunStart, ShapeContext, ShapeInput, ShapeStats, ShapeStyle, ShapedGlyph, ShapedRun, ShapedText,
-    SpanCluster,
+    SpanCluster, Stretch,
 };
