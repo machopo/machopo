@@ -535,3 +535,21 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 
 **跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout -p ui --all-targets -- -D warnings`、`cargo check --workspace --all-targets`、`sanity.py` 的七項；`test.py reftest text inline floats`（29 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts`（11995 個檢查，都照預期）。
 
+**量測**（對前一步 `6adc36d0`；Speedometer 9 輪、blink-perf 5 輪）：
+
+| Suite／頁面 | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 35.1 | 35.1 | 一樣 |
+| NewsSite-Next（ms） | 67.6 | 67.2 | -0.6% |
+| Perf-Dashboard（ms） | 47.9 | 47.5 | -0.8% |
+| TodoMVC-WebComponents（ms） | 21.3 | 21.2 | -0.2% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.7 | 14.8 | +0.3% |
+| `layout/japanese-kokoro-insert.html`（ms） | 24.0 | 23.3 | -2.9% |
+| `layout/latin-ebook.html`（ms） | 80.8 | 79.9 | -1.1% |
+| `layout/character_fallback.html`（ms） | 4.4 | 4.5 | +3.4%（範圍 4.1–5.1，和前一步的 3.9–5.0 重疊） |
+| `layout/line-layout.html`（runs/s） | 1564.6 | 1593.4 | 快 1.8% |
+| `layout/hindi-line-layout.html`（runs/s） | 1411.2 | 1423.0 | 快 0.8% |
+| `layout/ArabicLineLayout.html`（runs/s） | 827.6 | 827.1 | 一樣 |
+
+Speedometer 的幾何平均 −0.3%，每個 suite 都在自己的範圍內：動手前從取樣估的是 20 個 suite 合計 2.5 到 3 ms（約 0.35%），一個 suite 分到 0.1 到 0.2 ms，量不出來是預期的。blink-perf 上行內內容多、每份都短的頁面看得到（`line-layout` 快 1.8%、`japanese-kokoro-insert` 快 2.9%）。記憶體沒有變。
+
