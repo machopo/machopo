@@ -224,3 +224,18 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
   - 「一段的頭尾在 run 中間時一律搜尋」：結果一樣，只是慢（上面量到 `line-layout` 慢 20%）。`docs/test-gaps.md` 的「從位置表讀一段 cluster 時的幾條捷徑」本來就記著這一條。
 
 **跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。
+
+**量測**（整段對第 2 段的 `249974e1`；指令同第 1 段）：
+
+| | `249974e1` | 第 3 段 | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap（ms） | 50.2（49.9–50.7） | 50.5（50.3–50.8） | +0.6% |
+| TodoMVC-Preact-Complex-DOM（ms） | 15.0（14.8–15.2） | 15.2（15.1–15.4） | +1.7% |
+| `ArabicLineLayout`（runs/s） | 823.8（821.4–824.6） | 825.9（823.3–827.3） | 快 0.3% |
+| `hindi-line-layout`（runs/s） | 1398.3（1393.6–1402.8） | 1401.1（1397.2–1405.3） | 快 0.2% |
+| `japanese-kokoro-insert`（ms） | 25.9（25.8–25.9） | 26.1（26.0–26.3） | +0.8% |
+| `character_fallback`（ms） | 4.7（4.1–5.2） | 4.6（4.1–5.1） | −1.1% |
+| `latin-ebook`（ms） | 85.3（85.1–85.5） | 83.3（83.1–83.6） | −2.3% |
+| `line-layout`（runs/s） | 1615.8（1613.5–1618.0） | 1614.0（1611.3–1617.6） | 慢 0.1% |
+
+都在 ±3% 以內。
