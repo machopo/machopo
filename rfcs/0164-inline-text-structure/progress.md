@@ -597,3 +597,16 @@ debug 的比對：整個字或整段拿到字型時逐個 grapheme 確認 `first
 
 第一次量（只做了以字為單位的那條路，`0ff3c300` 對 `2821372a`）發現 `latin-ebook` 慢了 3.6%（79.6 → 82.5 ms，範圍不重疊）：這一頁開了 `hlig`、`dlig`，不能以字為單位，走整段 shaping 的那條路，每次 layout 逐個 grapheme 問約 90 萬次字型，而整理 `FontSelector::select` 時把找第一個字型的那段抽成函式，每次多了一點成本。所以把「整段先問一次」也用到整段 shaping 的那條路上，並把抽出來的函式標成 `#[inline]`。那一次其他的數字：Speedometer 五個 suite −1.5% 到 +0.5%（幾何平均 −0.4%，都在雜訊內：第一次 shaping 只在每個 suite 十輪裡的第一輪），blink-perf 其餘五頁 ±1.1%。
 
+兩件都做完的量測（`8090a3f3` 對 `2821372a`，2026-12-07）。blink-perf 的 `layout/` 六頁，各 5 次：
+
+| 頁 | 單位 | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- | --- |
+| `ArabicLineLayout` | runs/s | 827.1 | 828.6 | 快 0.2% |
+| `hindi-line-layout` | runs/s | 1413.4 | 1415.8 | 快 0.2% |
+| `japanese-kokoro-insert` | ms | 23.5 | 23.2 | −1.5% |
+| `character_fallback` | ms | 4.5 | 4.5 | −1.1%（範圍重疊） |
+| `latin-ebook` | ms | 80.3（80.0–80.8） | 52.9（52.6–53.1） | −34.1% |
+| `line-layout` | runs/s | 1588.5 | 1605.7 | 快 1.1% |
+
+`latin-ebook` 每次 layout 換一個字型大小、整份重新 shaping，約 90 萬個 grapheme 原本各問一次字型，現在每段問一次。Speedometer 五個 suite 各 9 次：Editor-TipTap 35.2 → 35.2、NewsSite-Next 66.9 → 67.2（+0.5%）、Perf-Dashboard 47.8 → 47.8、TodoMVC-Preact-Complex-DOM 15.0 → 14.8（−1.3%）、TodoMVC-WebComponents 21.1 → 21.3（+0.9%），範圍都重疊，幾何平均 1.000。Speedometer 上看不出來是因為第一次 shaping 只在每個 suite 十輪裡的第一輪；取樣（只跑第一輪）裡這一塊是整輪的 7.7%。
+
