@@ -54,13 +54,13 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 
 const USAGE: &str = "\
 usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts]
-           [--num-raster-threads N] [--user-data-dir DIR]
+           [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
            [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
-           [--num-raster-threads N] [--user-data-dir DIR]
+           [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
            [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
@@ -1246,6 +1246,7 @@ mod tests {
             "--host-resolver-rules",
             "--additional-trust-anchors",
             "--num-raster-threads",
+            "--num-style-threads",
             "--user-data-dir",
             "--no-sandbox",
             "--allow-third-party-modules",

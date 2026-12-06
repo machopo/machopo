@@ -758,14 +758,8 @@ impl PinnedRuleIndex {
         }
     }
 
-    /// Shared `Send + Sync` handle for read-only parallel matching.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to parallel FlatTree workers in the next stage"
-        )
-    )]
+    /// Shared `Send + Sync` handle for read-only cross-thread testing.
+    #[cfg(test)]
     pub(crate) fn arc(&self) -> &Arc<RuleIndex> {
         &self.index
     }
