@@ -30,7 +30,8 @@ pub use font_service::{
     FontNames, ServedFonts, SystemFontManager,
 };
 pub use fontique::{
-    Attributes, Blob, FamilyId, FontStyle, FontWeight, FontWidth, Script, Synthesis,
+    Attributes, Blob, FamilyId, FontInfoOverride, FontStyle, FontWeight, FontWidth, Script,
+    Synthesis,
 };
 pub use fonts::{
     AHEM, FontContext, LATO, ScaledMetrics, SelectedFont, SystemFonts, font_has_usable_em,

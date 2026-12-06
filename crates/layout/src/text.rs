@@ -14,9 +14,10 @@
 //! baseline.
 
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use computed_style::{
     ComputedStyle, Display, FontDescription, Hyphens, LengthPercentage, LengthPercentageOrAuto,
@@ -30,7 +31,7 @@ use taffy::AvailableSpace;
 use text::{
     AnalysisOptions, Attributes, BaseDirection, FamilyId, FontContext, FontDataService,
     FontFeature, FontNames, FontWeight, FontWidth, LineBreakRule, RunSpacing, ScaledMetrics,
-    ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts,
+    ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts, selected_font_metrics,
 };
 
 use crate::font_features::to_text_style;
@@ -41,15 +42,15 @@ use crate::fragment::{
 use crate::inline::{
     BREAK_TOLERANCE, BreakReason, FloatTrial, InlineBreakToken, InlineLayout, LaidOutGlyphRun,
     LaidOutItem, LaidOutLine, LineArgs, LineHeightSpec, LineMetrics, PreparedItem, SoftHyphens,
-    SpanFontSpec, SpanStyle, TabStops, TextStyles, VerticalAlign,
+    SpanStyle, TabStops, TextStyles, VerticalAlign,
 };
 
 /// Fonts and shaping caches, one per renderer main thread.
 pub struct TextContext {
     fonts: FontContext,
     shaper: ShapeContext,
-    /// How many font descriptions were converted for the shaper, for tests.
-    fonts_converted: usize,
+    /// What the font descriptions in use resolve to among `fonts`.
+    resolved: ResolvedFonts,
 }
 
 impl TextContext {
@@ -79,7 +80,7 @@ impl TextContext {
         Self {
             fonts,
             shaper: ShapeContext::new(),
-            fonts_converted: 0,
+            resolved: ResolvedFonts::default(),
         }
     }
 
@@ -102,10 +103,16 @@ impl TextContext {
         self.fonts.resolve_text(text);
     }
 
-    /// How many font descriptions inline contents converted for the shaper:
-    /// one for the spans of a content that share theirs, for tests.
-    pub fn fonts_converted_for_testing(&self) -> usize {
-        self.fonts_converted
+    /// The number of `description`'s font among the resolved ones.
+    fn font(&mut self, description: &Arc<FontDescription>) -> u32 {
+        self.resolved.font(&mut self.fonts, description)
+    }
+
+    /// How many font descriptions were looked up among the fonts: one for
+    /// all the spans, of whatever content, whose descriptions say the same,
+    /// for tests.
+    pub fn fonts_resolved_for_testing(&self) -> usize {
+        self.resolved.resolved
     }
 
     /// How many font metrics were read from a font's tables (not answered
@@ -166,8 +173,9 @@ impl TextContext {
 /// U+FFFC OBJECT REPLACEMENT CHARACTER: an atomic inline in the text.
 const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
-/// Owned storage backing the [`ShapeStyle`]s and [`SpanFontSpec`]s of a font
-/// description: what the shaper takes of it.
+/// What a font description resolves to among the fonts: what the shaper
+/// takes of it, and what a line measures its spans with.
+#[derive(Debug, PartialEq)]
 struct OwnedFont {
     families: Vec<FamilyId>,
     font_size: f32,
@@ -176,19 +184,38 @@ struct OwnedFont {
     font_style: text::FontStyle,
     features: Vec<FontFeature>,
     variations: Vec<gfx::FontVariation>,
+    /// The metrics of its first available font (CSS Fonts 4), which a
+    /// line's strut and an inline box are measured with: `None` when none
+    /// of its families has a font.
+    metrics: Option<ScaledMetrics>,
 }
 
 impl OwnedFont {
-    fn from_css(fonts: &FontContext, font: &FontDescription) -> Self {
+    /// Looks `font` up among `fonts`.
+    fn resolve(fonts: &mut FontContext, font: &FontDescription) -> Self {
+        fonts.resolve_families(&font.family);
         let families = fonts.resolved_families(&font.family).to_vec();
+        let font_weight = FontWeight::new(font.weight);
+        let font_width = FontWidth::from_ratio(font.stretch / 100.0);
+        let font_style = to_text_style(font.style);
+        let variations = crate::font_features::variations(font);
+        let attrs = Attributes {
+            width: font_width,
+            style: font_style,
+            weight: font_weight,
+        };
+        let metrics = fonts
+            .first_available_font(&families, attrs)
+            .map(|first| selected_font_metrics(&first, font.size, &variations));
         Self {
             families,
             font_size: font.size,
-            font_weight: FontWeight::new(font.weight),
-            font_width: FontWidth::from_ratio(font.stretch / 100.0),
-            font_style: to_text_style(font.style),
+            font_weight,
+            font_width,
+            font_style,
             features: crate::font_features::features(font),
-            variations: crate::font_features::variations(font),
+            variations,
+            metrics,
         }
     }
 
@@ -206,18 +233,6 @@ impl OwnedFont {
             word_spacing,
         }
     }
-
-    fn as_font_spec(&self) -> SpanFontSpec<'_> {
-        SpanFontSpec {
-            families: &self.families,
-            attrs: Attributes {
-                width: self.font_width,
-                style: self.font_style,
-                weight: self.font_weight,
-            },
-            variations: &self.variations,
-        }
-    }
 }
 
 /// The letter and word spacing `style` asks the shaper for.
@@ -228,26 +243,127 @@ fn spacing_of(style: &ComputedStyle) -> (f32, f32) {
     )
 }
 
-/// Owned storage backing a [`ShapeStyle`] before calling the shaper.
-struct OwnedShapeStyle {
+/// How many font descriptions' fonts are kept: more than a page has in use
+/// at a time. Past it they are all dropped, where none is being read.
+const RESOLVED_FONTS: usize = 1024;
+
+/// A font description and what it resolved to (Blink's `Font`: a
+/// `FontDescription` with the `FontFallbackList` found for it).
+struct ResolvedFont {
+    description: Arc<FontDescription>,
+    /// The [`FontContext::generation`] it was resolved in: the fonts have
+    /// changed since in any other, and it is resolved again.
+    generation: u64,
+    /// The next one whose description has the same hash.
+    next: Option<u32>,
     font: OwnedFont,
-    letter_spacing: f32,
-    word_spacing: f32,
 }
 
-impl OwnedShapeStyle {
-    fn from_css(fonts: &FontContext, style: &ComputedStyle) -> Self {
-        let (letter_spacing, word_spacing) = spacing_of(style);
-        Self {
-            font: OwnedFont::from_css(fonts, &style.font),
-            letter_spacing,
-            word_spacing,
-        }
+/// What the font descriptions in use resolve to, each found by what its
+/// description says (Blink's `FontFallbackMap`, by `FontDescription`), so
+/// that a span's font is looked up among the fonts once for every span of
+/// every content that asks for the same. By what it says, not by which it
+/// is: elements that set their fonts alike have a description each.
+#[derive(Default)]
+struct ResolvedFonts {
+    fonts: Vec<ResolvedFont>,
+    /// The first of `fonts` under each hash of a description.
+    by_hash: FxHashMap<u64, u32>,
+    /// The one asked for last. Spans that follow one another mostly share
+    /// their description, and are told by where it is alone.
+    last: u32,
+    /// How many were looked up among the fonts, for tests.
+    resolved: usize,
+}
+
+/// A hash of what mostly tells font descriptions apart; all of them is
+/// compared.
+fn hash_of(description: &FontDescription) -> u64 {
+    let mut hasher = FxHasher::default();
+    description.family.hash(&mut hasher);
+    description.size.to_bits().hash(&mut hasher);
+    description.weight.to_bits().hash(&mut hasher);
+    description.stretch.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+impl ResolvedFonts {
+    /// The number of `description`'s font: good until [`Self::trim`].
+    fn font(&mut self, fonts: &mut FontContext, description: &Arc<FontDescription>) -> u32 {
+        let found = match self.fonts.get(self.last as usize) {
+            Some(last) if Arc::ptr_eq(&last.description, description) => Some(self.last),
+            _ => self.find(description),
+        };
+        let index = match found {
+            Some(index) => {
+                self.refresh(fonts, index, description);
+                index
+            }
+            None => self.insert(fonts, description),
+        };
+        self.last = index;
+        index
     }
 
-    fn as_shape_style(&self) -> ShapeStyle<'_> {
-        self.font
-            .as_shape_style(self.letter_spacing, self.word_spacing)
+    fn find(&self, description: &Arc<FontDescription>) -> Option<u32> {
+        let mut at = self.by_hash.get(&hash_of(description)).copied();
+        while let Some(index) = at {
+            let kept = self.fonts.get(index as usize)?;
+            if Arc::ptr_eq(&kept.description, description) || *kept.description == **description {
+                return Some(index);
+            }
+            at = kept.next;
+        }
+        None
+    }
+
+    /// The one at `index` is asked for, as `description`'s: it is resolved
+    /// again if the fonts have changed since it was.
+    fn refresh(&mut self, fonts: &mut FontContext, index: u32, description: &FontDescription) {
+        let Some(kept) = self.fonts.get_mut(index as usize) else {
+            return;
+        };
+        if kept.generation == fonts.generation() {
+            debug_assert_eq!(
+                kept.font,
+                OwnedFont::resolve(fonts, description),
+                "the font kept for a description isn't what it resolves to"
+            );
+            return;
+        }
+        kept.font = OwnedFont::resolve(fonts, description);
+        // Resolving may have loaded a family, which is a change of its own.
+        kept.generation = fonts.generation();
+        self.resolved = self.resolved.saturating_add(1);
+    }
+
+    fn insert(&mut self, fonts: &mut FontContext, description: &Arc<FontDescription>) -> u32 {
+        let font = OwnedFont::resolve(fonts, description);
+        self.resolved = self.resolved.saturating_add(1);
+        // Dropped past `RESOLVED_FONTS` and those one content adds.
+        let index = u32::try_from(self.fonts.len()).unwrap_or(u32::MAX);
+        let next = self.by_hash.insert(hash_of(description), index);
+        self.fonts.push(ResolvedFont {
+            description: Arc::clone(description),
+            generation: fonts.generation(),
+            next,
+            font,
+        });
+        index
+    }
+
+    fn get(&self, index: u32) -> &OwnedFont {
+        &self.fonts[index as usize].font
+    }
+
+    /// Drops them all once there are too many. Called only where no number
+    /// of one is held: before an inline content takes its spans'.
+    fn trim(&mut self) {
+        if self.fonts.len() > RESOLVED_FONTS {
+            self.fonts.clear();
+            self.by_hash.clear();
+            self.last = 0;
+        }
     }
 }
 
@@ -316,59 +432,34 @@ impl<T: Copy + PartialEq + std::fmt::Debug> PerCharacter<T> {
     }
 }
 
-/// How many of the fonts made last a span's font description is looked for
-/// among: a few are in use at a time, and one made twice is only made twice.
-const FONTS_LOOKED_AT: usize = 8;
+/// How many of the shaping styles made last a run's is looked for among: a
+/// few are in use at a time, and one made twice only makes the text one of
+/// two styles.
+const STYLES_LOOKED_AT: usize = 8;
 
 /// The fonts of an inline content's spans and of the styles its text is
-/// shaped in. A font description is converted once for the spans that share
-/// it (an element's and its text's, and those of the elements that inherit
-/// it), where each span's and each run's had its own made.
+/// shaped in: each a number among the resolved fonts.
 #[derive(Default)]
 struct SpanFonts {
-    fonts: Vec<OwnedFont>,
-    /// The description each of `fonts` is of. Compared, never read: the
-    /// styles are all borrowed for as long as the content is being made, so
-    /// no two of them are at one address.
-    descriptions: Vec<*const FontDescription>,
-    /// Each span's font, a number in `fonts`.
+    /// Each span's font.
     spans: Vec<u32>,
     /// Each shaping style's font, letter spacing and word spacing.
     shape_styles: Vec<(u32, f32, f32)>,
 }
 
 impl SpanFonts {
-    fn font(&mut self, fonts: &FontContext, style: &ComputedStyle) -> u32 {
-        let description = Arc::as_ptr(&style.font);
-        let from = self.descriptions.len().saturating_sub(FONTS_LOOKED_AT);
-        let made = self
-            .descriptions
-            .iter()
-            .skip(from)
-            .position(|&made| std::ptr::eq(made, description))
-            .map(|at| from.saturating_add(at));
-        let index = made.unwrap_or_else(|| {
-            self.descriptions.push(description);
-            self.fonts.push(OwnedFont::from_css(fonts, &style.font));
-            self.fonts.len().saturating_sub(1)
-        });
-        // A font per span at most: fewer than 2^32.
-        u32::try_from(index).unwrap_or(u32::MAX)
-    }
-
     /// The next span is in `style`.
-    fn push_span(&mut self, fonts: &FontContext, style: &ComputedStyle) {
-        let font = self.font(fonts, style);
-        self.spans.push(font);
+    fn push_span(&mut self, cx: &mut TextContext, style: &ComputedStyle) {
+        self.spans.push(cx.font(&style.font));
     }
 
     /// The number of the shaping style of `style`: one made before when it
     /// is the same font with the same spacing (among the last few), so that
     /// a text whose runs are shaped alike has one style.
-    fn push_shape_style(&mut self, fonts: &FontContext, style: &ComputedStyle) -> u32 {
-        let font = self.font(fonts, style);
+    fn push_shape_style(&mut self, cx: &mut TextContext, style: &ComputedStyle) -> u32 {
+        let font = cx.font(&style.font);
         let (letter_spacing, word_spacing) = spacing_of(style);
-        let from = self.shape_styles.len().saturating_sub(FONTS_LOOKED_AT);
+        let from = self.shape_styles.len().saturating_sub(STYLES_LOOKED_AT);
         let made = self
             .shape_styles
             .iter()
@@ -387,19 +478,20 @@ impl SpanFonts {
         u32::try_from(index).unwrap_or(u32::MAX)
     }
 
-    fn shape_styles(&self) -> Vec<ShapeStyle<'_>> {
+    fn shape_styles<'a>(&self, fonts: &'a ResolvedFonts) -> Vec<ShapeStyle<'a>> {
         self.shape_styles
             .iter()
             .map(|&(font, letter_spacing, word_spacing)| {
-                self.fonts[font as usize].as_shape_style(letter_spacing, word_spacing)
+                fonts.get(font).as_shape_style(letter_spacing, word_spacing)
             })
             .collect()
     }
 
-    fn font_specs(&self) -> Vec<SpanFontSpec<'_>> {
+    /// Each span's font's metrics.
+    fn metrics(&self, fonts: &ResolvedFonts) -> Vec<Option<ScaledMetrics>> {
         self.spans
             .iter()
-            .map(|&font| self.fonts[font as usize].as_font_spec())
+            .map(|&font| fonts.get(font).metrics)
             .collect()
     }
 }
@@ -488,15 +580,20 @@ pub(crate) fn shape_svg_runs(
     spans: &[(std::ops::Range<usize>, &ComputedStyle)],
 ) -> Arc<ShapedText> {
     cx.resolve_text(text);
-    for (_, style) in spans {
-        cx.resolve_families(&style.font.family);
-    }
-    let owned: Vec<OwnedShapeStyle> = spans
+    let fonts: Vec<u32> = spans
         .iter()
-        .map(|(_, style)| OwnedShapeStyle::from_css(&cx.fonts, style))
+        .map(|(_, style)| cx.font(&style.font))
         .collect();
-    let shape_styles: Vec<ShapeStyle<'_>> =
-        owned.iter().map(OwnedShapeStyle::as_shape_style).collect();
+    let shape_styles: Vec<ShapeStyle<'_>> = spans
+        .iter()
+        .zip(&fonts)
+        .map(|((_, style), &font)| {
+            let (letter_spacing, word_spacing) = spacing_of(style);
+            cx.resolved
+                .get(font)
+                .as_shape_style(letter_spacing, word_spacing)
+        })
+        .collect();
     let mut char_style_indices = Vec::with_capacity(text.len());
     for (byte, _) in text.char_indices() {
         let idx = spans
@@ -531,9 +628,12 @@ pub(crate) fn shape_svg_runs(
 /// font probe).
 fn shape_single(cx: &mut TextContext, text: &str, style: &ComputedStyle) -> Arc<ShapedText> {
     cx.resolve_text(text);
-    cx.resolve_families(&style.font.family);
-    let owned = OwnedShapeStyle::from_css(&cx.fonts, style);
-    let shape_style = owned.as_shape_style();
+    let font = cx.font(&style.font);
+    let (letter_spacing, word_spacing) = spacing_of(style);
+    let shape_style = cx
+        .resolved
+        .get(font)
+        .as_shape_style(letter_spacing, word_spacing);
     cx.shaper.shape(
         &mut cx.fonts,
         &ShapeInput::single(
@@ -1335,15 +1435,10 @@ impl InlineContent {
             hyphens: &hyphen_advances,
         };
 
-        // Resolve font families and script fallback before borrowing fonts.
+        // The fonts the text falls back to, before it is shaped.
         cx.resolve_text(&text);
-        cx.resolve_families(&container.font.family);
-        for element in &elements {
-            cx.resolve_families(&element.style.font.family);
-        }
-        for (_, style, ..) in &runs {
-            cx.resolve_families(&style.font.family);
-        }
+        // No number of a resolved font is held here yet.
+        cx.resolved.trim();
 
         // Build parent-first span tree (index 0 = container root strut),
         // shaping style table, per-char style & line-break indices, and
@@ -1355,11 +1450,11 @@ impl InlineContent {
                              parent: u32,
                              valign: VerticalAlign,
                              brush: u32,
-                             fonts: &FontContext|
+                             cx: &mut TextContext|
          -> u32 {
             let id = u32::try_from(span_styles.len()).unwrap_or(u32::MAX);
             span_styles.push(make_span_style(style, parent, valign, brush, block));
-            span_fonts.push_span(fonts, style);
+            span_fonts.push_span(cx, style);
             id
         };
 
@@ -1369,9 +1464,9 @@ impl InlineContent {
             0,
             VerticalAlign::Baseline,
             0,
-            &cx.fonts,
+            cx,
         );
-        span_fonts.push_shape_style(&cx.fonts, container);
+        span_fonts.push_shape_style(cx, container);
         let mut open_spans: Vec<u32> = vec![root_span];
         for &element in &open_at_start {
             let parent = *open_spans.last().expect("root span stays open");
@@ -1381,7 +1476,7 @@ impl InlineContent {
                 parent,
                 element_aligns[element],
                 0,
-                &cx.fonts,
+                cx,
             );
             open_spans.push(id);
         }
@@ -1410,7 +1505,7 @@ impl InlineContent {
                             char_line_breaks: &mut PerCharacter<LineBreakRule>,
                             styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
                             sources: &mut Vec<Option<Arc<TextSource>>>,
-                            fonts: &FontContext| {
+                            cx: &mut TextContext| {
             while runs
                 .front()
                 .is_some_and(|(_, (range, ..))| range.start < end_byte)
@@ -1430,8 +1525,8 @@ impl InlineContent {
                     brush,
                     block,
                 ));
-                span_fonts.push_span(fonts, style);
-                let shape_id = span_fonts.push_shape_style(fonts, style);
+                span_fonts.push_span(cx, style);
+                let shape_id = span_fonts.push_shape_style(cx, style);
 
                 let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
                 char_styles.push(range.start, span_id);
@@ -1455,7 +1550,7 @@ impl InlineContent {
                 &mut char_line_breaks,
                 &mut styles,
                 &mut sources,
-                &cx.fonts,
+                cx,
             );
             match &items[item] {
                 InlineItem::Open(node, _) => {
@@ -1472,7 +1567,7 @@ impl InlineContent {
                         0,
                         block,
                     ));
-                    span_fonts.push_span(&cx.fonts, &elements[element].style);
+                    span_fonts.push_span(cx, &elements[element].style);
                     open_spans.push(id);
                     out_of_flow_boxes.push(byte_index);
                     tag_metas.push((
@@ -1558,7 +1653,7 @@ impl InlineContent {
             &mut char_line_breaks,
             &mut styles,
             &mut sources,
-            &cx.fonts,
+            cx,
         );
         debug_assert_eq!(
             char_shape_styles.len,
@@ -1581,7 +1676,7 @@ impl InlineContent {
             computed_style::Direction::Ltr => BaseDirection::Ltr,
             computed_style::Direction::Rtl => BaseDirection::Rtl,
         };
-        let shape_styles = span_fonts.shape_styles();
+        let shape_styles = span_fonts.shape_styles(&cx.resolved);
         // A text all in one style is given to the shaper as that: with the
         // one style, and no number for each character.
         let (shaped_in, char_style_indices): (&[ShapeStyle<'_>], &[u32]) = match char_shape_styles
@@ -1663,14 +1758,13 @@ impl InlineContent {
             tag_i = tag_i.saturating_add(1);
         }
 
-        cx.fonts_converted = cx.fonts_converted.wrapping_add(span_fonts.fonts.len());
-        let font_specs = span_fonts.font_specs();
+        let font_metrics = span_fonts.metrics(&cx.resolved);
         let layout = InlineLayout::new(
             &mut cx.fonts,
             text,
             shaped,
             span_styles,
-            &font_specs,
+            &font_metrics,
             char_styles,
             prepared,
             editor,
@@ -4484,9 +4578,41 @@ mod tests {
     use computed_style::WhiteSpace::{self, *};
     use read_fonts::FontRef;
     use read_fonts::types::Tag;
-    use text::{LATO, needs_synthetic_bold};
+    use text::{AHEM, Blob, FontInfoOverride, LATO, needs_synthetic_bold, scaled_metrics};
 
     use super::*;
+
+    #[test]
+    fn a_font_description_s_metrics_are_those_of_its_first_available_font() {
+        // One family with a regular face and a bold one of other metrics.
+        let mut fonts = FontContext::new_empty();
+        let made = |weight| FontInfoOverride {
+            family_name: Some("Made"),
+            weight: Some(weight),
+            ..FontInfoOverride::default()
+        };
+        fonts.register_fonts(Blob::new(Arc::new(LATO)), Some(made(FontWeight::NORMAL)));
+        fonts.register_fonts(Blob::new(Arc::new(AHEM)), Some(made(FontWeight::BOLD)));
+        let description = |family: &str, weight: f32| FontDescription {
+            family: Arc::new([gfx::FontFamily::named(family)]),
+            size: 20.0,
+            weight,
+            ..(*ComputedStyle::initial().font).clone()
+        };
+
+        let regular = OwnedFont::resolve(&mut fonts, &description("Made", 400.0));
+        let bold = OwnedFont::resolve(&mut fonts, &description("Made", 700.0));
+        // The face its weight picks, at its size: what a run shaped in that
+        // face has.
+        assert_eq!(regular.metrics, Some(scaled_metrics(LATO, 0, 20.0, &[])));
+        assert_eq!(bold.metrics, Some(scaled_metrics(AHEM, 0, 20.0, &[])));
+        assert_ne!(regular.metrics, bold.metrics);
+        assert_eq!(regular.families, bold.families);
+        assert_eq!(regular.families.len(), 1);
+        // None of its families has a font.
+        let none = OwnedFont::resolve(&mut fonts, &description("No such", 400.0));
+        assert_eq!((none.families.len(), none.metrics), (0, None));
+    }
 
     #[test]
     fn characters_all_alike_are_kept_as_one_value() {

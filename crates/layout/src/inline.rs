@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
-    Attributes, Cluster, ClusterPosition, Clusters, FamilyId, FontContext, GlyphSpan, LineRoom,
-    PlainEnd, RunSpacing, ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
+    Cluster, ClusterPosition, Clusters, FontContext, GlyphSpan, LineRoom, PlainEnd, RunSpacing,
+    ScaledMetrics, ShapedText, reorder_visual,
 };
 
 /// For each of `items`, the last of the text items from it on whose runs
@@ -217,14 +217,6 @@ pub(crate) struct SpanStyle {
     pub(crate) brush: u32,
 }
 
-/// Font lookup parameters used once to resolve [`StyleMetrics`] for each
-/// [`SpanStyle`].
-pub(crate) struct SpanFontSpec<'a> {
-    pub(crate) families: &'a [FamilyId],
-    pub(crate) attrs: Attributes,
-    pub(crate) variations: &'a [gfx::FontVariation],
-}
-
 /// Line-height-expanded vertical box of a font or inline box, measured from
 /// its own baseline (`over`/`ascent` upwards, `under`/`descent` downwards).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -303,25 +295,16 @@ fn shift_from_parent(align: VerticalAlign, over: f32, under: f32, parent: &Style
     }
 }
 
-/// Resolves [`StyleMetrics`] for every span in `spans` (ordered parent-first).
+/// Resolves [`StyleMetrics`] for every span in `spans` (ordered parent-first),
+/// each with its font's metrics: those of its first available font, `None`
+/// where its families have none.
 fn resolve_style_metrics(
-    fonts: &mut FontContext,
     spans: &[SpanStyle],
-    font_specs: &[SpanFontSpec<'_>],
-    shaped: &ShapedText,
-    run_metrics: &[ScaledMetrics],
+    font_metrics: &[Option<ScaledMetrics>],
 ) -> Vec<StyleMetrics> {
     let mut out = Vec::with_capacity(spans.len());
-    for (index, (span, spec)) in spans.iter().zip(font_specs).enumerate() {
-        let font_metrics = fonts
-            .first_available_font(spec.families, spec.attrs)
-            .map(|font| {
-                shaped_run_metrics(shaped, run_metrics, &font, span.font_size, spec.variations)
-                    .unwrap_or_else(|| {
-                        fonts.selected_font_metrics(&font, span.font_size, spec.variations)
-                    })
-            })
-            .unwrap_or_else(|| fallback_font_metrics(span.font_size));
+    for (index, (span, metrics)) in spans.iter().zip(font_metrics).enumerate() {
+        let font_metrics = metrics.unwrap_or_else(|| fallback_font_metrics(span.font_size));
 
         let line_height = span.line_height.resolve(&font_metrics);
         let bm = BoxMetrics::from_font(&font_metrics, line_height);
@@ -360,34 +343,6 @@ fn resolve_style_metrics(
         out.push(metrics);
     }
     out
-}
-
-/// Reuses precomputed shaped run metrics when `font` at `font_size` (with no
-/// user or synthesized variations) was already used to shape a run.
-fn shaped_run_metrics(
-    shaped: &ShapedText,
-    run_metrics: &[ScaledMetrics],
-    font: &SelectedFont,
-    font_size: f32,
-    variations: &[gfx::FontVariation],
-) -> Option<ScaledMetrics> {
-    if !variations.is_empty() || !font.synthesis.variation_settings().is_empty() {
-        return None;
-    }
-    let font_index = shaped.fonts.iter().position(|f| f.same_face(font))?;
-    let coords = &shaped.normalized_coords;
-    shaped
-        .runs
-        .iter()
-        .enumerate()
-        .find(|(_, run)| {
-            run.font_index == font_index
-                && run.font_size.to_bits() == font_size.to_bits()
-                && coords[run.normalized_coords_range.clone()]
-                    .iter()
-                    .all(|&c| c == 0)
-        })
-        .map(|(i, _)| run_metrics[i])
 }
 
 /// One item in the flat logical inline item stream (Blink's `InlineItem`).
@@ -820,7 +775,7 @@ impl InlineLayout {
         text: String,
         shaped: Arc<ShapedText>,
         span_styles: Vec<SpanStyle>,
-        font_specs: &[SpanFontSpec<'_>],
+        font_metrics: &[Option<ScaledMetrics>],
         char_styles: TextStyles,
         items: Vec<PreparedItem>,
         line_after_final_break: bool,
@@ -828,8 +783,7 @@ impl InlineLayout {
         let run_metrics: Vec<ScaledMetrics> = (0..shaped.runs.len())
             .map(|i| shaped.run_metrics_kept(fonts, i))
             .collect();
-        let style_metrics =
-            resolve_style_metrics(fonts, &span_styles, font_specs, &shaped, &run_metrics);
+        let style_metrics = resolve_style_metrics(&span_styles, font_metrics);
         let base_level = shaped.paragraph_level();
         let text_items_end = text_items_end(&items, &shaped);
         Self {
@@ -3149,11 +3103,23 @@ impl LineBuildState {
 #[cfg(test)]
 mod tests {
     use text::{
-        AnalysisOptions, BaseDirection, FontFamily, LineBreakRule, ShapeContext, ShapeInput,
-        ShapeStyle,
+        AnalysisOptions, Attributes, BaseDirection, FamilyId, FontFamily, LineBreakRule,
+        ShapeContext, ShapeInput, ShapeStyle,
     };
 
     use super::*;
+
+    /// What a span of Ahem at `size` is measured with: its first available
+    /// font's metrics.
+    fn ahem_metrics(
+        fonts: &mut FontContext,
+        ahem: &[FamilyId],
+        size: f32,
+    ) -> Option<ScaledMetrics> {
+        fonts
+            .first_available_font(ahem, Attributes::default())
+            .map(|font| text::selected_font_metrics(&font, size, &[]))
+    }
 
     /// Each `(first byte, style)`, in order.
     fn styles_of(ranges: &[(usize, u32)]) -> TextStyles {
@@ -3383,17 +3349,16 @@ mod tests {
             run_index: 0,
             bidi_level: 0,
         }];
-        let spec = || SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = [
+            ahem_metrics(&mut fonts, &ahem, first.font_size),
+            ahem_metrics(&mut fonts, &ahem, second.font_size),
+        ];
         InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![first, second],
-            &[spec(), spec()],
+            &metrics,
             styles_of(&[(0, 0), (at, 1)]),
             items,
             false,
@@ -3607,17 +3572,13 @@ mod tests {
                 bidi_level: run.bidi_level,
             })
             .collect();
-        let spec = SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = ahem_metrics(&mut fonts, &ahem, span.font_size);
         InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![span],
-            &[spec],
+            &[metrics],
             TextStyles::default(),
             items,
             false,
@@ -3914,17 +3875,13 @@ mod tests {
             })
             .collect();
         let char_styles = TextStyles::default();
-        let spec = SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = ahem_metrics(&mut fonts, &ahem, span_style.font_size);
         InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![span_style],
-            &[spec],
+            &[metrics],
             char_styles,
             items,
             line_after_final_break,
@@ -4164,17 +4121,13 @@ mod tests {
                 width: 15.0,
             },
         ];
-        let spec = SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = ahem_metrics(&mut fonts, &ahem, 10.0);
         let mut layout = InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![test_span(10.0)],
-            &[spec],
+            &[metrics],
             TextStyles::default(),
             items,
             false,
@@ -4283,24 +4236,16 @@ mod tests {
         s0.soft_hyphens = SoftHyphens::NoBreak;
         let mut s1 = test_span(10.0);
         s1.overflow_wrap = OverflowWrap::Anywhere;
-        let spec = SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = [
+            ahem_metrics(&mut fonts, &ahem, s0.font_size),
+            ahem_metrics(&mut fonts, &ahem, s1.font_size),
+        ];
         let nb_any = InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![s0, s1],
-            &[
-                spec,
-                SpanFontSpec {
-                    families: &ahem,
-                    attrs: Attributes::default(),
-                    variations: &[],
-                },
-            ],
+            &metrics,
             styles_of(&[(0, 0), (2, 1)]),
             items,
             false,
@@ -4489,17 +4434,13 @@ mod tests {
                 bidi_level: 0,
             },
         ];
-        let spec = SpanFontSpec {
-            families: &ahem,
-            attrs: Attributes::default(),
-            variations: &[],
-        };
+        let metrics = ahem_metrics(&mut fonts, &ahem, 10.0);
         let layout = InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
             vec![test_span(10.0)],
-            &[spec],
+            &[metrics],
             TextStyles::default(),
             items,
             false,

@@ -81,8 +81,8 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | `FrameView` 跳過乾淨文件的 `BoxTree::update`（`renderer` 的 `update_style_and_layout_only`） | 文件為 `LayoutTreeFlags::CLEAN` 時仍執行 `BoxTree::update` 並斷言回傳空更新（`!full` 且 `built`/`shaped`/`restyled` 皆為 0） |
 | shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對；命中時連文字的分析也重做一次比對（命中不分析，沿用存下的） |
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |
-| 記住的第一個可用字型（`text` 的 `FontContext::first_available_font`） | 用了記住的答案時，也跑一次 query，比對 family、字型、index 和 synthesis |
-| 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`、`selected_font_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
+| 一份字型描述解析一次（`layout` 的 `ResolvedFonts`） | 用了留著的那一份時，也照問的那份描述在字型集合裡重新解析，比對 family、大小、粗細、寬度、斜體、feature、variation 和第一個可用字型的 metrics 完全相同 |
+| 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | Latin 和一般標點的文字一趟分析完（`text` 的 `analysis` 的 `latin_flags_of`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
 | 文字分析的結果怎麼存（`text` 的 `TextAnalysis`：每個 byte 一個旗標 byte、script 和 level 的範圍） | 一趟一趟分析完時檢查照 byte 讀依賴的前提：旗標和文字一樣長，字元的其他 byte 重複它「是什麼」的部分，文字從一個 grapheme 的開頭開始，範圍照順序、到文字結尾、相鄰的不相同。旗標的內容由測試和上一列的比對（Latin 的文字兩條路的結果相同）守 |

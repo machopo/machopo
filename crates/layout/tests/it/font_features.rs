@@ -31,6 +31,11 @@ fn runs_with(html: &str, fonts: &[&str]) -> (Vec<TextFragment>, Vec<String>) {
         .collect();
     let html = format!("<style>html, body {{ margin: 0 }}</style>{html}");
     let view = Page::build_with_text(&html, cx).lay_out().view;
+    (runs_of(&view), families)
+}
+
+/// The text runs of the lines under `view`, in order.
+fn runs_of(view: &BoxFragment) -> Vec<TextFragment> {
     fn collect(fragment: &BoxFragment, out: &mut Vec<TextFragment>) {
         for line in &fragment.lines {
             out.extend(line.runs.iter().cloned());
@@ -40,8 +45,45 @@ fn runs_with(html: &str, fonts: &[&str]) -> (Vec<TextFragment>, Vec<String>) {
         }
     }
     let mut out = Vec::new();
-    collect(&view, &mut out);
-    (out, families)
+    collect(view, &mut out);
+    out
+}
+
+/// A font description's font is kept for as long as the fonts are the ones
+/// it was found among.
+#[test]
+fn a_font_description_is_resolved_again_once_the_fonts_change() {
+    let (_, families) = runs_with("", &["FontWithFeatures2.otf"]);
+    let html = format!(
+        "<style>html, body {{ margin: 0 }}</style>\
+         <div style='font: 20px \"{}\", Ahem'>A</div>",
+        families[0]
+    );
+    // The first run's glyphs and advance, and the fonts given back.
+    let laid_out = |text: TextContext| {
+        let mut page = Page::build_with_text(&html, text);
+        let run = runs_of(&page.lay_out().view).swap_remove(0);
+        let glyphs: Vec<u32> = run.glyphs().map(|(id, _)| id).collect();
+        (glyphs, run.advance, page.text)
+    };
+    // The family isn't there: Ahem's `A`, an em wide.
+    let (ahem, advance, text) = laid_out(TextContext::new(true));
+    assert_eq!(advance, 20.0);
+    let resolved = text.fonts_resolved_for_testing();
+    let (again, _, mut text) = laid_out(text);
+    assert_eq!(again, ahem);
+    assert_eq!(text.fonts_resolved_for_testing(), resolved);
+
+    // It comes: the description names it first.
+    text.register_fonts_for_testing(wpt_font("FontWithFeatures2.otf"));
+    let (now, _, text) = laid_out(text);
+    assert_ne!(now, ahem);
+    let resolved_again = text.fonts_resolved_for_testing();
+    assert!(resolved_again > resolved);
+    // And is kept as it is now.
+    let (again, _, text) = laid_out(text);
+    assert_eq!(again, now);
+    assert_eq!(text.fonts_resolved_for_testing(), resolved_again);
 }
 
 fn runs(html: &str) -> Vec<TextFragment> {

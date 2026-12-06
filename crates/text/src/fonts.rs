@@ -231,81 +231,27 @@ pub struct FontContext {
     /// Incremented whenever fonts or generic mappings change so shaping caches
     /// invalidate automatically.
     generation: u64,
-    first_available: FirstAvailable,
     metrics: KeptMetrics,
 }
 
-/// How many metrics are kept of each kind before all are dropped: a page has
-/// a few fonts at a few sizes.
+/// How many metrics are kept before all are dropped: a page has a few fonts
+/// at a few sizes.
 const MAX_METRICS: usize = 1 << 10;
 
-/// The metrics read of a face at a size, under its variation coordinates or
-/// its variation settings: a function of those alone (a blob's id is of its
-/// bytes), so one kept is never out of date. Every inline layout asks for
-/// those of its spans and runs, and reading them goes through several of the
-/// font's tables (Blink's `SimpleFontData` reads its `FontMetrics` when it is
-/// made).
+/// The metrics read of a face at a size under its variation coordinates: a
+/// function of those alone (a blob's id is of its bytes), so one kept is
+/// never out of date. Every inline layout asks for those of its runs, and
+/// reading them goes through several of the font's tables (Blink's
+/// `SimpleFontData` reads its `FontMetrics` when it is made).
 #[derive(Default)]
 struct KeptMetrics {
     by_coords: FxHashMap<CoordsKey, ScaledMetrics>,
-    by_settings: FxHashMap<SettingsKey, ScaledMetrics>,
     read: usize,
 }
 
 /// A blob's id, the face's index in it, the size's bits and the normalized
 /// variation coordinates.
 type CoordsKey = (u64, u32, u32, SmallVec<[i16; 4]>);
-
-/// A blob's id, the face's index in it, the size's bits and the variation
-/// settings: each an axis tag and its value's bits.
-type SettingsKey = (u64, u32, u32, SmallVec<[(u32, u32); 2]>);
-
-/// The most first available fonts kept before starting over: more styles
-/// than a page has.
-const MAX_FIRST_AVAILABLE: usize = 1 << 10;
-
-/// The first available fonts found before, for as long as the fonts are the
-/// ones they were found among (Blink's `FontFallbackList` keeps its primary
-/// font so, until the font selector's version moves on). Every inline span
-/// asks for its style's each time its block is laid out, and a query copies
-/// every face of the families it goes through to answer.
-#[derive(Default)]
-struct FirstAvailable {
-    /// The [`FontContext::generation`] these were found in.
-    generation: u64,
-    /// By the families asked for.
-    fonts: FxHashMap<Box<[FamilyId]>, Vec<FoundWith>>,
-    count: usize,
-    /// How many were looked for among the fonts, for tests.
-    queries: usize,
-}
-
-/// What a list of families has for the attributes it was asked with: a few
-/// to a list.
-type FoundWith = (Attributes, Option<SelectedFont>);
-
-impl FirstAvailable {
-    fn get(&self, families: &[FamilyId], attrs: Attributes) -> Option<&Option<SelectedFont>> {
-        let (_, found) = self
-            .fonts
-            .get(families)?
-            .iter()
-            .find(|(a, _)| *a == attrs)?;
-        Some(found)
-    }
-
-    fn insert(&mut self, families: &[FamilyId], attrs: Attributes, found: Option<SelectedFont>) {
-        if self.count >= MAX_FIRST_AVAILABLE {
-            self.fonts.clear();
-            self.count = 0;
-        }
-        self.fonts
-            .entry(families.into())
-            .or_default()
-            .push((attrs, found));
-        self.count = self.count.saturating_add(1);
-    }
-}
 
 impl FontContext {
     /// An empty collection with no system fonts (for tests or manually
@@ -320,7 +266,6 @@ impl FontContext {
             families: FontFallbackMap::default(),
             served: None,
             generation: 0,
-            first_available: FirstAvailable::default(),
             metrics: KeptMetrics::default(),
         }
     }
@@ -352,7 +297,6 @@ impl FontContext {
             families: FontFallbackMap::default(),
             served: None,
             generation: 0,
-            first_available: FirstAvailable::default(),
             metrics: KeptMetrics::default(),
         }
     }
@@ -471,32 +415,26 @@ impl FontContext {
 
     /// Selects the first available usable font face matching `families` and
     /// `attrs` (CSS Fonts 4 "first available font", used for line-box strut
-    /// and inline span metrics).
+    /// and inline span metrics). Looked for among the fonts each time, and
+    /// a query copies every face of the families it goes through: what asks
+    /// for the same again and again keeps the answer.
     pub fn first_available_font(
         &mut self,
         families: &[FamilyId],
         attrs: Attributes,
     ) -> Option<SelectedFont> {
-        if self.first_available.generation != self.generation {
-            self.first_available.fonts.clear();
-            self.first_available.count = 0;
-            self.first_available.generation = self.generation;
-        }
-        if let Some(found) = self.first_available.get(families, attrs) {
-            let found = found.clone();
-            debug_assert!(
-                match (&found, &self.query_first_available(families, attrs)) {
-                    (Some(kept), Some(now)) => kept.family == now.family && kept.same_face(now),
-                    (None, None) => true,
-                    _ => false,
-                },
-                "the first available font kept isn't the one found now"
-            );
-            return found;
-        }
-        let found = self.query_first_available(families, attrs);
-        self.first_available.queries = self.first_available.queries.saturating_add(1);
-        self.first_available.insert(families, attrs, found.clone());
+        let mut query = self.collection.query(&mut self.source_cache);
+        query.set_families(families.iter().copied().map(QueryFamily::Id));
+        query.set_attributes(attrs);
+        let mut found = None;
+        query.matches_with(|font| {
+            if font.charmap().is_some() && font_has_usable_em(font.blob.as_ref(), font.index) {
+                found = Some(SelectedFont::from_query(font));
+                QueryStatus::Stop
+            } else {
+                QueryStatus::Continue
+            }
+        });
         found
     }
 
@@ -536,75 +474,10 @@ impl FontContext {
         metrics
     }
 
-    /// [`selected_font_metrics`] of `font` at `size` px with `variations`,
-    /// read from the font the first time it is asked for.
-    pub fn selected_font_metrics(
-        &mut self,
-        font: &SelectedFont,
-        size: f32,
-        variations: &[gfx::FontVariation],
-    ) -> ScaledMetrics {
-        // In the order they apply: the synthesized settings, then the
-        // style's.
-        let settings = font
-            .synthesis
-            .variation_settings()
-            .iter()
-            .map(|&(tag, value)| (u32::from_be_bytes(tag.to_be_bytes()), value.to_bits()))
-            .chain(
-                variations
-                    .iter()
-                    .map(|v| (u32::from_be_bytes(v.tag), v.value.to_bits())),
-            )
-            .collect();
-        let key = (font.blob.id(), font.index, size.to_bits(), settings);
-        if let Some(&kept) = self.metrics.by_settings.get(&key) {
-            debug_assert_eq!(
-                kept,
-                selected_font_metrics(font, size, variations),
-                "the metrics kept aren't the font's"
-            );
-            return kept;
-        }
-        let metrics = selected_font_metrics(font, size, variations);
-        self.metrics.read = self.metrics.read.saturating_add(1);
-        if self.metrics.by_settings.len() >= MAX_METRICS {
-            self.metrics.by_settings.clear();
-        }
-        self.metrics.by_settings.insert(key, metrics);
-        metrics
-    }
-
     /// How many metrics were read from a font (not answered from the ones
     /// kept) since the last call.
     pub fn take_metrics_read(&mut self) -> usize {
         std::mem::take(&mut self.metrics.read)
-    }
-
-    /// How many first available fonts were looked for among the fonts (not
-    /// answered from the ones kept) since the last call.
-    pub fn take_first_available_queries(&mut self) -> usize {
-        std::mem::take(&mut self.first_available.queries)
-    }
-
-    fn query_first_available(
-        &mut self,
-        families: &[FamilyId],
-        attrs: Attributes,
-    ) -> Option<SelectedFont> {
-        let mut query = self.collection.query(&mut self.source_cache);
-        query.set_families(families.iter().copied().map(QueryFamily::Id));
-        query.set_attributes(attrs);
-        let mut found = None;
-        query.matches_with(|font| {
-            if font.charmap().is_some() && font_has_usable_em(font.blob.as_ref(), font.index) {
-                found = Some(SelectedFont::from_query(font));
-                QueryStatus::Stop
-            } else {
-                QueryStatus::Continue
-            }
-        });
-        found
     }
 
     /// Starts a font selector query over this context's collection.

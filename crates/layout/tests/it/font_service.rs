@@ -542,6 +542,9 @@ fn names_are_the_browsers_then_the_collections_own() {
     );
     assert_eq!(*log.borrow(), [Asked::Family(0), Asked::Files(vec![0])]);
     assert_eq!(runs[0].font, runs[1].font);
+    // Each block's font description is resolved once: the family loaded as
+    // the first one was is no change to it.
+    assert_eq!(cx.fonts_resolved_for_testing(), 2);
     let lato = std::fs::read(test_fonts().join("Lato-Medium.ttf")).unwrap();
     assert_eq!(cx.register_fonts_for_testing(lato), ["Lato"]);
     log.borrow_mut().clear();

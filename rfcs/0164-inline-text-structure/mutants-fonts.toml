@@ -1,0 +1,136 @@
+# Mutation test of a font description resolving to one font:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-fonts.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "found: the one asked for last, whichever is asked for"
+file = "crates/layout/src/text.rs"
+from = """            Some(last) if Arc::ptr_eq(&last.description, description) => Some(self.last),"""
+to = """            Some(_) => Some(self.last),"""
+
+[[mutant]]
+name = "found: only the description itself, not one that says the same"
+file = "crates/layout/src/text.rs"
+from = """            if Arc::ptr_eq(&kept.description, description) || *kept.description == **description {"""
+to = """            if Arc::ptr_eq(&kept.description, description) {"""
+
+[[mutant]]
+name = "found: the first under the hash, whatever it says"
+file = "crates/layout/src/text.rs"
+from = """            if Arc::ptr_eq(&kept.description, description) || *kept.description == **description {"""
+to = """            if true {"""
+
+[[mutant]]
+name = "found: the ones under a hash before the last aren't looked at"
+file = "crates/layout/src/text.rs"
+from = """            at = kept.next;
+        }
+        None"""
+to = """            at = None;
+        }
+        None"""
+
+[[mutant]]
+name = "kept: the one before under the hash is forgotten"
+file = "crates/layout/src/text.rs"
+from = """            generation: fonts.generation(),
+            next,
+            font,"""
+to = """            generation: fonts.generation(),
+            next: None,
+            font,"""
+
+[[mutant]]
+name = "changed fonts: the font kept is still used"
+file = "crates/layout/src/text.rs"
+from = """        if kept.generation == fonts.generation() {
+            debug_assert_eq!("""
+to = """        if true {
+            debug_assert_eq!("""
+
+[[mutant]]
+name = "changed fonts: resolved again every time after"
+file = "crates/layout/src/text.rs"
+from = """        // Resolving may have loaded a family, which is a change of its own.
+        kept.generation = fonts.generation();
+"""
+to = ""
+
+[[mutant]]
+name = "loading: a family loaded as a font is resolved makes it resolved twice"
+file = "crates/layout/src/text.rs"
+from = """        let font = OwnedFont::resolve(fonts, description);
+        self.resolved = self.resolved.saturating_add(1);
+        // Dropped past `RESOLVED_FONTS` and those one content adds.
+        let index = u32::try_from(self.fonts.len()).unwrap_or(u32::MAX);
+        let next = self.by_hash.insert(hash_of(description), index);
+        self.fonts.push(ResolvedFont {
+            description: Arc::clone(description),
+            generation: fonts.generation(),"""
+to = """        let before = fonts.generation();
+        let font = OwnedFont::resolve(fonts, description);
+        self.resolved = self.resolved.saturating_add(1);
+        // Dropped past `RESOLVED_FONTS` and those one content adds.
+        let index = u32::try_from(self.fonts.len()).unwrap_or(u32::MAX);
+        let next = self.by_hash.insert(hash_of(description), index);
+        self.fonts.push(ResolvedFont {
+            description: Arc::clone(description),
+            generation: before,"""
+
+[[mutant]]
+name = "many: never dropped"
+file = "crates/layout/src/text.rs"
+from = """        if self.fonts.len() > RESOLVED_FONTS {
+            self.fonts.clear();"""
+to = """        if false {
+            self.fonts.clear();"""
+
+[[mutant]]
+name = "many: dropped before every content"
+file = "crates/layout/src/text.rs"
+from = """        if self.fonts.len() > RESOLVED_FONTS {
+            self.fonts.clear();"""
+to = """        if !self.fonts.is_empty() {
+            self.fonts.clear();"""
+
+[[mutant]]
+name = "many: dropped one sooner"
+file = "crates/layout/src/text.rs"
+from = """        if self.fonts.len() > RESOLVED_FONTS {
+            self.fonts.clear();"""
+to = """        if self.fonts.len() >= RESOLVED_FONTS {
+            self.fonts.clear();"""
+
+[[mutant]]
+name = "metrics: a span has no font's"
+file = "crates/layout/src/text.rs"
+from = """            .map(|&font| fonts.get(font).metrics)"""
+to = """            .map(|_| None)"""
+
+[[mutant]]
+name = "metrics: every span has the first span's font's"
+file = "crates/layout/src/text.rs"
+from = """            .map(|&font| fonts.get(font).metrics)"""
+to = """            .map(|_| fonts.get(self.spans[0]).metrics)"""
+
+[[mutant]]
+name = "metrics: read at another size"
+file = "crates/layout/src/text.rs"
+from = """            .map(|first| selected_font_metrics(&first, font.size, &variations));"""
+to = """            .map(|first| selected_font_metrics(&first, 16.0, &variations));"""
+
+[[mutant]]
+name = "metrics: read without the style's variations"
+file = "crates/layout/src/text.rs"
+from = """            .map(|first| selected_font_metrics(&first, font.size, &variations));"""
+to = """            .map(|first| selected_font_metrics(&first, font.size, &[]));"""
+
+[[mutant]]
+name = "metrics: of the regular face whatever the weight"
+file = "crates/layout/src/text.rs"
+from = """            .first_available_font(&families, attrs)
+            .map(|first| selected_font_metrics("""
+to = """            .first_available_font(&families, Attributes::default())
+            .map(|first| selected_font_metrics("""

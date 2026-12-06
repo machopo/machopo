@@ -16,8 +16,8 @@
 | P3. 兩邊的文字照同樣的細項取樣 | ✅ | 2026-12-06 |
 | P4. 每份行內內容的固定成本：整段同一個樣式時不替每個字元寫 | ✅ | 2026-12-06 |
 | P4. 同上：收集時連續的 ASCII 整段附加 | ✅ | 2026-12-06 |
-| P4. 同上：字型家族的型別只留一份 | 🚧 | |
-| P4. 同上：一份字型描述一個解析好的字型，一張表 | | |
+| P4. 同上：字型家族的型別只留一份 | ✅ | 2026-12-07 |
+| P4. 同上：一份字型描述一個解析好的字型，一張表 | ✅ | 2026-12-07 |
 | P4. 同上：shaping 的快取用解析好的字型的號碼 | | |
 | P5. 第一次 shaping（逐個 grapheme 選字型、以字為單位的那套） | | |
 | 4b. 斷行和量內容寬度的關係 | | |
@@ -509,4 +509,29 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 **測試**：沒有新的行為；`gfx` 30、`computed_style` 12、`text` 49 + 110、`css` 35、`style` 16 + 609、`layout` 60 + 505 個通過，`cargo check --workspace --all-targets` 通過。沒有 mutation test：這一步只有型別搬家和拿掉轉換，沒有能弄壞的判斷。
 
 **跑過的檢查**：`cargo fmt --check`、這六個 crate 的 clippy（`--all-targets -- -D warnings`）、`sanity.py` 的七項。
+
+**量測**（對前一步 `e6a42600`；Speedometer 9 輪、blink-perf 5 輪）：都在雜訊內。Speedometer 五個 suite 在 −1.2%（Perf-Dashboard）到 +1.0%（TodoMVC-Preact-Complex-DOM）之間，幾何平均 −0.3%；blink-perf 六頁在 ±1.1% 以內，幾何平均 +0.4%。這一步自己省的是每份內容三四次小配置；它的用處是下一步的表可以直接拿樣式的清單比對。
+
+### 一份字型描述一個解析好的字型（2026-12-07）
+
+「已決定的事項」第 10 條的第二步。
+
+**原本**：每份行內內容，容器、每個行內元素、每段文字各查一次「字型清單 → family」；每份不同的字型描述（以位址比、只往回看 8 個）重建一份給 shaper 的設定（三個 `Vec`）；每個 span 查一次「family → 第一個可用的字型」、複製那個字型，再到 shaping 的結果裡找同一個字型的 metrics、找不到才查「照設定的 metrics」。
+
+**現在**：`layout` 的 `ResolvedFonts`（`text.rs`，在 `TextContext` 裡）以字型描述的內容找到一筆 `ResolvedFont`：family、給 shaper 的設定、第一個可用字型的 metrics（`OwnedFont`），第一次問的時候在字型集合裡解析。每個 span 問一次（`TextContext::font`），拿到一個號碼；和上一次問的是同一份描述時只比位址，否則算雜湊（family、大小、粗細、寬度）、在同一個雜湊的幾筆裡比整份描述。省略號、連字號、SVG 的文字等單行的也從這裡拿。建行的 `InlineLayout::new` 直接收每個 span 的 metrics，不再自己找字型。
+
+- **字型集合變了**：每一筆記著解析時的 `generation`，不同了就在下次用到時原地重新解析，號碼不變。解析自己載入了 family（Browser 給的字型）也會推進 `generation`，所以記的是解析之後的值。
+- **上限**：超過 1024 筆時整個清掉，只在一份行內內容開始拿它的 span 的字型之前（`ResolvedFonts::trim`）：號碼只在一份內容準備的期間拿在手上，那時沒有人拿著。
+- **拿掉的**：`text` 的 `FontContext` 裡「family 和屬性 → 第一個可用字型」的快取（`first_available_font` 現在每次都查；剩下的呼叫者是這張表沒命中時、和 `ui` 的空行）、「照 variation 設定的 metrics」那張表和 `FontContext::selected_font_metrics`（只剩這條路在用，改成沒命中時直接讀）；`layout` 的 `SpanFontSpec`、`shaped_run_metrics`、`OwnedShapeStyle`、每份內容自己的字型清單和往回比位址的那段、開頭那三個 `resolve_families` 的迴圈。
+- **metrics 的值沒有變**：原本先從 shaping 的結果拿同一個字型、同樣大小、座標都是 0 的 run 的 metrics，拿不到才照設定讀；兩個讀的是同一張表的同一個位置（單元測試比了 `scaled_metrics` 和解析出來的相同）。
+
+找字型的表從五張變四張：新的這一張、「字型清單 → family」（canvas 的文字沒有 CSS 的字型描述、直接用它，這張表沒命中時也用）、「樣式 → shaping 快取用的號碼」（下一步）、「照 shaping 的結果查 metrics」。動手前說的「前四張併成一張」少算了 canvas：Blink 也是兩層，`FontFallbackMap`（以 `FontDescription`）底下是以名字查的 `FontCache`。
+
+**debug 的比對**：命中時照問的那份描述重新解析一次，比對整份 `OwnedFont`。
+
+**測試**：`layout` 的 `shaping::spans_that_ask_for_the_same_font_have_it_resolved_once`（原本的「每份內容各轉一次」改寫：另一個 block 的內容不再解析）、`shaping::font_descriptions_that_say_the_same_resolve_to_one_font`（各由一條規則設成一樣的兩個元素是一筆；只差在沒進雜湊的 `font-kerning` 的是另一筆，而且前一筆之後還找得到）、`shaping::the_fonts_resolved_are_dropped_when_there_are_many`、`shaping::a_shaping_style_looked_for_among_the_last_few_is_the_one_found`（原本測往回看 8 個字型的，現在字型不管隔多遠都只解析一次，留下 shaping 樣式的那一半）、`shaping::a_font_s_metrics_are_read_once_for_the_layouts_that_have_it`（span 的 metrics 不再算在讀的次數裡）、`font_features::a_font_description_is_resolved_again_once_the_fonts_change`（指名的 family 後來才註冊：之前是 Ahem，之後換成它，再排一次不再解析）、`font_service` 的一個測試多檢查兩個 block 各解析一次（解析時載入 family 不讓它解析兩次）、`text.rs` 的單元測試 `a_font_description_s_metrics_are_those_of_its_first_available_font`（同一個 family 兩個粗細、metrics 不同的 face）。`text` 的 `fonts.rs` 裡測那兩個快取的測試改成只測行為（第一個可用字型照 family 的順序和屬性、照現在的字型集合；metrics 的只留照座標的那一半）。`layout` 61 + 508、`text` 49 + 110 個通過。
+
+**mutation test**（`mutants-fonts.toml`，16 條，`cargo test -p layout`）：15 條抓到（其中「不管粗細都拿 regular 的 face 的 metrics」第一次沒抓到，補了上面那個單元測試）。找的：不管問哪一份都回上一次的；只認同一個位址、內容相同的不算；同一個雜湊的第一筆不比就回；同一個雜湊的只看最後一筆；新的一筆不接前一筆。字型變了：照用舊的；之後每次都重新解析；解析時載入 family 讓它解析兩次。上限：永不清；每份內容都清；早一筆清。metrics：都沒有；都拿第一個 span 的；照別的大小讀；照 regular 的 face 讀。沒抓到的 1 條是「讀 metrics 時不帶樣式的 variation 設定」：測試拿得到的字型 metrics 都不隨軸改變，改動之前也一樣沒有測試，記進 `docs/test-gaps.md`。另外重跑了 `mutants-prepare.toml`（shaping 樣式共用號碼的測試改寫過）：9 條都抓到。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout -p ui --all-targets -- -D warnings`、`cargo check --workspace --all-targets`、`sanity.py` 的七項；`test.py reftest text inline floats`（29 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts`（11995 個檢查，都照預期）。
 
