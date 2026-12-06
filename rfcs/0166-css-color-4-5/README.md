@@ -1,15 +1,16 @@
 # RFC 0166：CSS Color 4/5（色空間、`color-mix()`、相對顏色、`light-dark()` 與 `color-scheme`）
 
 - 開始日期：2026-12-06
-- 狀態：🚧 已排程：2026-12-06
+- 完成日期：2026-12-07（平台：macOS Apple Silicon）
+- 狀態：✅ 已完成：2026-12-07
 - 細節：`details.md`
 - 進度：`progress.md`
 
 ## 摘要
 
-補齊 CSS Color Level 4 與 Level 5 核心顏色能力——**全部 CSS Color 4 函式與預定義色空間**（`hsl()`/`hsla()`、`hwb()`、`lab()`、`lch()`、`oklab()`、`oklch()`、`color(srgb | srgb-linear | display-p3 | display-p3-linear | a98-rgb | prophoto-rgb | rec2020 | xyz | xyz-d50 | xyz-d65)`、`none` 缺失分量與 `calc()` 數學函式）、**預設 `oklab` 顏色插值與漸層 `in <color space>`（含單一色停點）**、**`color-mix()`（含未解析 `currentcolor` 混合）**、**相對顏色語法（`from <color>`）**，以及 **`light-dark(<color>, <color>)` 搭配 `color-scheme` 繼承屬性與深色 `SystemColors` 預設表**，並同步接軌 Canvas 2D、SVG 與 `<input type=color>`。
+補齊 CSS Color Level 4 與 Level 5 核心顏色能力——**全部 CSS Color 4 函式與預定義色空間**（`hsl()`/`hsla()`、`hwb()`、`lab()`、`lch()`、`oklab()`、`oklch()`、`color(srgb | srgb-linear | display-p3 | display-p3-linear | a98-rgb | prophoto-rgb | rec2020 | xyz | xyz-d50 | xyz-d65)`、`none` 缺失分量與 `calc()` 數學函式）、**預設 `oklab` 顏色插值與漸層 `in <color space>`（含單一色停點）**、**`color-mix()`（含未解析 `currentcolor` 混合）**、**相對顏色語法（`from <color>`）**，以及 **`light-dark(<color>, <color>)` 搭配 `color-scheme` 繼承屬性與深色 `SystemColors` 預設表**，並同步接軌 Canvas 2D 與 SVG（HTML `<input type=color>` 的 `alpha`/`colorspace` 與 `#rrggbb` 以外正規化因 `dom` 不依賴 `css` 留於 `docs/limitations.md`）。
 
-採 **100% 純 safe Rust** 設計：自寫 `f64` CSS Color 4 色空間轉換與插值核心（含 `display-p3-linear`）；統一以 16 B `ComputedColor`／`StyleColor`（inline 4 B legacy sRGB ＋ 罕見色走 `Arc<Extended*>`）避免跨 struct 拆分與 Tailwind v4 `oklch()` 觸發群組複製，維持 `gfx::Color == 4 B`、`ComputedStyle <= 176 B`（`ArcInner == 192 B`，不增 cache line）、`Value <= 24 B`、`Declaration <= 32 B`、`PropertyValue <= 40 B`、`SpecifiedPaint <= 16 B`，並保留 `parse_simple_color` 快路徑零退化；計算值完整保留未裁切 `f32` 與原始色空間，僅於最終光柵化輸出至 8-bit sRGB 時直接裁切。分三段落地，每段開始前確認該段選項。
+採 **100% 純 safe Rust** 設計：自寫 `f64` CSS Color 4 色空間轉換與插值核心（含 `display-p3-linear` 與依 CSSWG #12574 之 `rec2020` display-referred BT.1886 gamma `2.4`）；統一以 16 B `ComputedColor`／`StyleColor`（inline 4 B legacy sRGB ＋ 罕見色走 `Arc<Extended*>`）避免跨 struct 拆分與 Tailwind v4 `oklch()` 觸發群組複製，維持 `gfx::Color == 4 B`、`ComputedStyle <= 176 B`（`ArcInner == 192 B`，不增 cache line）、`Value <= 24 B`、`Declaration <= 32 B`、`PropertyValue <= 40 B`、`SpecifiedPaint <= 16 B`，並保留 `parse_simple_color` 快路徑零退化；計算值完整保留未裁切 `f32` 與原始色空間，僅於最終光柵化輸出至 8-bit sRGB 時直接裁切。三段實作（`1A-a`、`1B-b1`、`1C-a`、`2A-a`、`2B-a`、`3A-a`）皆已完成，驗收與突變測試結果見 `progress.md`，剩餘限制見 `docs/limitations.md`。
 
 ## 動機
 
@@ -24,7 +25,7 @@
 - 完整實作 CSS Color 4 全部色空間解析、轉換、missing（`none`）／powerless 規則、`calc()`（含依賴元素字級／viewport 的延遲求值，如 `sign(1em - 10px)`）、指定值／計算值序列化與預設 `oklab` 動畫插值。
 - 實作 CSS Images 4 漸層 `in <color space> [<hue-interpolation-method>]`、目標色空間 color hint 內插與單一色停點（`linear-gradient(red)`）。
 - 實作 CSS Color 5 `color-mix()`（含未解析 `currentcolor` 延遲求值與繼承）、相對顏色語法（`from <color>`，含 `calc()` 通道關鍵字）與 `light-dark(<color>, <color>)`（搭配 `color-scheme` 繼承屬性與深色 `SystemColors` 預設表）。
-- 同步支援 Canvas 2D（`fillStyle`/`strokeStyle`/`shadowColor`/`addColorStop`）、SVG `fill`/`stroke`/`stop-color` 與 `<input type=color>`。
+- 同步支援 Canvas 2D（`fillStyle`/`strokeStyle`/`shadowColor`/`addColorStop`，含 `CanvasColor::Dynamic` 延遲解析）與 SVG `fill`/`stroke`/`stop-color`。
 - 維持 `ComputedStyle <= 176 B`（`ArcInner<ComputedStyle> == 192 B`）、`Value <= 24 B`、`Declaration <= 32 B`、`PropertyValue <= 40 B`、`SpecifiedPaint <= 16 B`、`gfx::Color == 4 B` 與 `parse_simple_color` 快路徑零退化，不更動 `vello` fork，100% 純 safe Rust。
 
 **不在範圍內**：
@@ -32,6 +33,8 @@
 - **Wide-gamut／HDR GPU frame buffer 與 `vello_cpu` `f32_pipeline`**：光柵化輸出維持 8-bit premultiplied sRGB `PixmapMut` 與 4 B `gfx::Color`；計算值與所有中間運算（`color-mix()`、相對顏色、動畫／漸層插值）皆保留未裁切高精度 `f32`/`f64`。
 - **OS／視窗深淺色主題動態連動 `prefers-color-scheme` 與深色表單控制項 native theme**：`prefers-color-scheme` 仍維持 `light`，本 RFC 僅透過 `color-scheme` property 決定元素的 used color scheme（供 `light-dark()` 與 `SystemColor` 切換）。
 - **`light-dark(<image>, <image>)`**（`background-image`／`cursor` 中的圖片函式，屬 CSS Images 5）。
+- **HTML `<input type=color>` 的 `alpha`／`colorspace` 與 `#rrggbb` 以外正規化**（`dom` crate 不依賴 `css`）與 **`alpha(from ...)`**（CSS Color 5 相對 alpha 函式）。
+- **`CanvasGradient` 的 `colorInterpolationMethod` / `hueInterpolationMethod` 與非 legacy 色停點預設 `oklab` 插值**（目前一律以 sRGB 插值）。
 - **`contrast-color()`、`color-layers()`、`@color-profile`（ICC）、`device-cmyk()` 與 CSS Color HDR（`dynamic-range-limit`）**。
 - **CSS Typed OM 顏色物件**（`CSSRGB`、`CSSHSL` 等）與 **`conic-gradient()`**。
 - **Additive color animation composition**（`color-composition.html`）與 **container query 單位（`cqw`/`cqh`）於顏色 `calc()` 內求值**（machopo 尚無 `@container`）。
@@ -88,7 +91,7 @@
 
 ---
 
-### 第 2 段已確認選項與第 3 段預留選項
+### 第 2、3 段設計選項（已確認）
 
 - **選項 2A（漸層非 sRGB `in <color space>` 細分位置）**：
   - **2A-a（採用）**：在 `crates/paint/src/background.rs` 以我方 `f64` 色空間核心統一對非 sRGB（或含 color hint／out-of-gamut／`none`）漸層做自適應分段（誤差門檻對應 sRGB `u8` 精度，並設每段上限防爆量），直接輸出 sRGB stops 給 `GradientShader`；完全涵蓋 `display-p3-linear` 與目標色空間 color hint，不改 `compositor_paint`／`raster`／`vello` fork。
@@ -112,8 +115,9 @@
    - 若顏色通道內的 `calc()` 含 `em`/`rem` 或 viewport 單位（如 `sign(1em - 10px)`），`ExtendedSpecifiedColor` 保存原始 `Calc` 節點並在 `SpecifiedColor::compute(&ComputeContext)` 求值，同步正確置位 `cx.em_used` 與 `cx.viewport_used`（`style_resolver` 的雙表 MPC partial hit 依此守住正確性，debug build 每次命中皆全量重算比對）。
    - 顏色通道中的 `calc(infinity)`、`calc(-infinity)`、`calc(NaN)` 依 CSS Values 4 規則處理（有界分量夾至上下界、無界分量保留 `infinity`/`-infinity` 或 `NaN` → 0，於第 1 段逐條對照 `color-valid-rgb.html` 與 `color-computed-*.html`）。
 3. **兩套 alpha 序列化收斂**：統一檢查 `values::write_rgba` 與 `computed::alpha_to_css`（及 `background.rs::gradient_to_css`），避免 specified／computed／gradient／canvas 各自 drift。
-4. **`MatchedPropertiesCache` 與 `color-scheme`（第 3 段）**：`color-scheme` 為繼承屬性且可能影響非繼承屬性上的 `light-dark()` 與 `SystemColor` 解析；第 3 段須在 `cascade_as` 追蹤非繼承屬性是否讀取了 `used_color_scheme`（或將 `color_scheme` 納入 partial-hit 排除條件），並同步更新 `ComputedStyle::PartialEq`、`hash_inherited_summary` 與 `layout::StyleDifference::between`（paint-only）。
-5. **Canvas 2D**：`parse_canvas_color` 複用完整 `<color>` parser（`currentcolor` 照舊讀 canvas 行內 `style` 的 `color`，`light-dark()` 依 canvas 元素 `used_color_scheme`），`serialize_canvas_color` 對 legacy sRGB 維持 `#rrggbb` / `rgba(r, g, b, a)`，對非 legacy 色依 HTML Canvas 規格輸出 CSS Color 4 字串（`color(srgb ...)` / `oklch(...)` 等）。
+4. **`MatchedPropertiesCache` 與 `color-scheme`**：`color-scheme` 為繼承屬性（`LonghandId::ColorScheme`，`CssPropertyValueSet` 佔 2 個預計算旗標位元），於 `cascade_as` 與 `cascade_inherited_only` Pass 1 先行套用；非繼承屬性讀取 `ComputeContext::used_color_scheme()` 時置位 `color_scheme_used` → `ENTRY_HAS_NON_INHERITED_COLOR_SCHEME`，於 MPC 兩條 partial-hit 路徑與 `same_partial_slot` 守衛，並同步納入 `ComputedStyle::PartialEq`、`hash_inherited_summary`（bit 37）與 `layout::StyleDifference::between`（paint-only）。UA `html.css` 設 `html { color: CanvasText; }`，`-webkit-link`／`-webkit-activelink` 於深色且未經 `<body link>`／`alink` 覆寫時切換至 `SystemColors::DARK`。
+5. **Canvas 2D**：`parse_canvas_color` 複用完整 `<color>` parser（`currentcolor` 照舊讀 canvas 行內 `style` 的 `color`，含 `currentcolor` 的 `color-mix()` 與相對顏色保留為 `CanvasColor::Dynamic(StyleColor)`），`serialize_canvas_color` 對 legacy sRGB 維持 `#rrggbb` / `rgba(r, g, b, a)`，對非 legacy 色依 HTML Canvas 規格輸出 CSS Color 4 字串（`color(srgb ...)` / `oklch(...)` 等）。
+6. **實作中踩過的規範細節**：完整清單與驗證數據見 `progress.md`，包含 `rec2020` 依 CSSWG #12574 採 display-referred BT.1886 gamma `2.4`、`hwb_to_srgb` `0..100` 比例避免 1-ULP 捨入誤差、`LMS_TO_OKLAB` 精確列和與 `Oklab` 灰階 `1e-12` 清零、`CssColor::interpolate` 零 alpha 保留 premultiplied `0`、作者 `hsl()`/`hwb()` 座標於 `color-mix()`／`from` 保留不提前量化、完整 `xyz`↔`rgb` 與聯合缺失傳遞、CSS Color 4 §4.4 powerless 門檻（含負 `hsl` 飽和度不視為無彩色）與 `rect_to_polar`/`srgb_to_hsl` 歸零、單引數 `color-mix()` bounded `L` clamp、非相對 `hsl(... none ...)` round-trip 不裁切 `s`/`l`、`write_color_number` 避免 `e-` 科學記號、以及 `calc()` 非有限乘數不展開進 `Node::Sum`／同單位除法／`<hue>` 拒絕缺上下文百分比。
 
 ### 測試
 
