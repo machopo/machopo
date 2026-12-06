@@ -1801,3 +1801,42 @@ fn forced_pseudo_classes_restyle_what_they_change() {
     assert_eq!(read_styles(&mut page, "#l", &["padding-left"]), ["1px"]);
     assert_eq!(read_styles(&mut page, "#l", &["color"]), link);
 }
+
+#[test]
+fn matched_rules_and_keyframes_inside_layers_keep_source_ranges() {
+    let (_machopo, mut page, document, _server) = css_page(
+        "<!DOCTYPE html><style>\n\
+         @layer low, high;\n\
+         @layer high {\n  .a { color: green; }\n  @keyframes fade { from { opacity: 1 } }\n}\n\
+         @layer low {\n  #x { color: red; animation: fade 1s paused; }\n  @keyframes fade { from { opacity: 0 } }\n}\n\
+         </style><div id=x class=a>x</div>",
+    );
+    let x = node(&mut page, &document, "#x");
+    let matched = result(page.call(None, "CSS.getMatchedStylesForNode", json!({ "nodeId": x })));
+    let rules: Vec<&Value> = matched["matchedCSSRules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|rule| rule["rule"]["origin"] == "regular")
+        .map(|rule| &rule["rule"])
+        .collect();
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    // Layer order beats specificity: `#x` in `low` comes before `.a` in `high`.
+    assert_eq!(rules[0]["selectorList"]["text"], "#x");
+    assert_eq!(rules[1]["selectorList"]["text"], ".a");
+    // Source ranges survive the leading `@layer low, high;` statement and nested `@layer` block.
+    assert_eq!(range(&rules[1]["style"]["range"]), (3, 6, 3, 21));
+    assert_eq!(rules[1]["style"]["cssText"], " color: green; ");
+    // Winning `@keyframes fade` comes from layer `high` (line 4), not `low` (line 8).
+    let keyframes = matched["cssKeyframesRules"].as_array().unwrap();
+    assert_eq!(keyframes.len(), 1, "{keyframes:?}");
+    assert_eq!(keyframes[0]["animationName"]["text"], "fade");
+    assert_eq!(
+        range(&keyframes[0]["animationName"]["range"]),
+        (4, 13, 4, 17)
+    );
+    assert_eq!(
+        keyframes[0]["keyframes"][0]["style"]["cssText"],
+        " opacity: 1 "
+    );
+}

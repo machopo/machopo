@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
 use css::CssPropertyValueSet;
 use css::properties::LonghandId;
+use css::rule_set::CascadeLayerMap;
 use css::selector::{LangRange, PseudoClass, name_hash};
 use css::stylesheet::Origin;
 use dom::{Cx, LocalToken, NameId, NodeKind, NodeRef, QualifiedName, StyleFlags, names};
@@ -33,9 +34,9 @@ use crate::matcher::{
     MatchCaches, MatchContext, MatchElement, MatchMode, MatchSink, match_compiled,
 };
 use crate::rule_index::{
-    BucketProbe, ElementKeys, HotEntry, PinnedRuleIndex, RuleIndex, attr_bloom_bits, attr_key_bit,
+    BucketProbe, ElementKeys, HotEntry, RuleIndex, attr_bloom_bits, attr_key_bit,
 };
-use crate::{Mode, TARGETS, Target, form_control, target_index};
+use crate::{Mode, ScopedIndex, TARGETS, Target, form_control, target_index};
 
 /// Default minimum dirty-element count under a light-DOM container required to
 /// switch from single-threaded `Walk` to parallel `FlatTree` execution.
@@ -979,7 +980,7 @@ pub(crate) fn reaches_parallel_threshold<'gc>(
 /// Immutable main-thread configuration passed into flattening.
 pub(crate) struct FlattenConfig<'s> {
     pub(crate) ua: &'s RuleIndex,
-    pub(crate) author: &'s [(PinnedRuleIndex, usize)],
+    pub(crate) author: &'s [ScopedIndex],
     pub(crate) svg_table: Option<&'s SvgHintTable>,
     pub(crate) has_seen_animations: bool,
     pub(crate) moved: bool,
@@ -987,7 +988,7 @@ pub(crate) struct FlattenConfig<'s> {
 
 struct FlattenInfo<'s> {
     ua: &'s RuleIndex,
-    author: &'s [(PinnedRuleIndex, usize)],
+    author: &'s [ScopedIndex],
     svg_table: Option<&'s SvgHintTable>,
     any_author_attr: bool,
     uses_style_attr: bool,
@@ -1006,7 +1007,7 @@ impl FlattenInfo<'_> {
             || self
                 .author
                 .iter()
-                .any(|(index, _)| index.names.attributes.contains(&local))
+                .any(|entry| entry.index.names.attributes.contains(&local))
     }
 }
 
@@ -1023,24 +1024,27 @@ pub(crate) fn flatten_for_parallel<'gc>(
     cfg: FlattenConfig<'_>,
     arena: &mut FlatTreeArena,
 ) -> Option<Vec<NodeRef<'gc>>> {
-    let any_author_attr = cfg.author.iter().any(|(index, _)| index.has_attr_selectors);
+    let any_author_attr = cfg
+        .author
+        .iter()
+        .any(|entry| entry.index.has_attr_selectors);
     let uses_attr = |id: NameId| {
         cfg.ua.names.attributes.contains(&id)
             || cfg
                 .author
                 .iter()
-                .any(|(index, _)| index.names.attributes.contains(&id))
+                .any(|entry| entry.index.names.attributes.contains(&id))
     };
     let ancestor_positional = cfg.ua.features.ancestor_positional
         || cfg
             .author
             .iter()
-            .any(|(index, _)| index.features.ancestor_positional);
+            .any(|entry| entry.index.features.ancestor_positional);
     let ancestor_sibling_or_type = cfg.ua.features.ancestor_sibling_or_type
         || cfg
             .author
             .iter()
-            .any(|(index, _)| index.features.ancestor_sibling_or_type);
+            .any(|entry| entry.index.features.ancestor_sibling_or_type);
 
     let info = FlattenInfo {
         ua: cfg.ua,
@@ -1795,10 +1799,15 @@ fn push_node_record<'gc>(
     idx
 }
 
+/// One borrowed author rule index passed to rayon workers: its immutable
+/// `RuleIndex`, first rule cascade order offset, and optional TreeScope cascade
+/// layer map (`None` when the index declares no `@layer` rules).
+pub(crate) type ParallelAuthorIndex<'s> = (&'s RuleIndex, usize, Option<&'s [u16]>);
+
 /// Immutable shared inputs read concurrently by all rayon style workers.
 pub(crate) struct ParallelShared<'s> {
     pub(crate) ua: &'s RuleIndex,
-    pub(crate) author: &'s [(&'s RuleIndex, usize)],
+    pub(crate) author: &'s [ParallelAuthorIndex<'s>],
     pub(crate) env: Environment,
     pub(crate) root_font_size: f32,
     pub(crate) is_html_document: bool,
@@ -2947,11 +2956,12 @@ fn collect_flat_rule_blocks<'t, 's>(
         shared.ua,
         Origin::UserAgent,
         0,
+        None,
         false,
         &mut sink,
         matched_rules,
     );
-    for (index, first) in shared.author {
+    for (index, first, layer_map) in shared.author {
         match_flat_index(
             tree,
             shared,
@@ -2961,6 +2971,7 @@ fn collect_flat_rule_blocks<'t, 's>(
             index,
             Origin::Author,
             ua_rules.saturating_add(*first),
+            *layer_map,
             false,
             &mut sink,
             matched_rules,
@@ -2996,11 +3007,12 @@ fn collect_flat_marker_blocks<'t, 's>(
             shared.ua,
             Origin::UserAgent,
             0,
+            None,
             &mut sink,
             marker_blocks,
         );
     }
-    for (index, first) in shared.author {
+    for (index, first, layer_map) in shared.author {
         if !index.marker.is_empty() {
             match_flat_marker_index(
                 tree,
@@ -3011,6 +3023,7 @@ fn collect_flat_marker_blocks<'t, 's>(
                 index,
                 Origin::Author,
                 ua_rules.saturating_add(*first),
+                *layer_map,
                 &mut sink,
                 marker_blocks,
             );
@@ -3035,6 +3048,7 @@ fn match_flat_index<'t, 's>(
     index: &'s RuleIndex,
     origin: Origin,
     first: usize,
+    layer_map: Option<&'s [u16]>,
     include_marker: bool,
     sink: &mut FlatSink<'t>,
     matched_rules: &mut [Vec<Block<'s>>; 5],
@@ -3109,18 +3123,19 @@ fn match_flat_index<'t, 's>(
             };
             if did_match {
                 if !cold.is_multi_selector() {
-                    let rule = &rules[cold.rule as usize].rule;
+                    let active = &rules[cold.rule as usize];
+                    let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                     let target_blocks = &mut matched_rules[target_index(target)];
                     push_block(
                         |block| target_blocks.push(block),
                         origin,
                         0,
                         false,
-                        CascadePriority::UNLAYERED_LAYER,
+                        layer_order,
                         cold.specificity,
                         first.saturating_add(cold.rule as usize),
-                        &rule.block,
-                        BlockSource::Rule(rule),
+                        &active.rule.block,
+                        BlockSource::Rule(&active.rule),
                     );
                 } else if !needs_merge {
                     if let Some(existing) = matched_multi
@@ -3179,18 +3194,19 @@ fn match_flat_index<'t, 's>(
         }
         for &(target_idx, rule_idx, specificity) in matched_multi.iter() {
             let target = TARGETS[usize::from(target_idx)];
-            let rule = &rules[rule_idx as usize].rule;
+            let active = &rules[rule_idx as usize];
+            let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
             let target_blocks = &mut matched_rules[target_index(target)];
             push_block(
                 |block| target_blocks.push(block),
                 origin,
                 0,
                 false,
-                CascadePriority::UNLAYERED_LAYER,
+                layer_order,
                 specificity,
                 first.saturating_add(rule_idx as usize),
-                &rule.block,
-                BlockSource::Rule(rule),
+                &active.rule.block,
+                BlockSource::Rule(&active.rule),
             );
         }
     }
@@ -3210,6 +3226,7 @@ fn match_flat_marker_index<'t, 's>(
     index: &'s RuleIndex,
     origin: Origin,
     first: usize,
+    layer_map: Option<&'s [u16]>,
     sink: &mut FlatSink<'t>,
     marker_blocks: &mut Vec<Block<'s>>,
 ) {
@@ -3275,17 +3292,18 @@ fn match_flat_marker_index<'t, 's>(
         };
         if did_match {
             if !cold.is_multi_selector() {
-                let rule = &rules[cold.rule as usize].rule;
+                let active = &rules[cold.rule as usize];
+                let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                 push_block(
                     |block| marker_blocks.push(block),
                     origin,
                     0,
                     false,
-                    CascadePriority::UNLAYERED_LAYER,
+                    layer_order,
                     cold.specificity,
                     first.saturating_add(cold.rule as usize),
-                    &rule.block,
-                    BlockSource::Rule(rule),
+                    &active.rule.block,
+                    BlockSource::Rule(&active.rule),
                 );
             } else if !needs_merge {
                 if let Some(existing) = matched_multi
@@ -3324,17 +3342,18 @@ fn match_flat_marker_index<'t, 's>(
             matched_multi.truncate(write);
         }
         for &(_, rule_idx, specificity) in matched_multi.iter() {
-            let rule = &rules[rule_idx as usize].rule;
+            let active = &rules[rule_idx as usize];
+            let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
             push_block(
                 |block| marker_blocks.push(block),
                 origin,
                 0,
                 false,
-                CascadePriority::UNLAYERED_LAYER,
+                layer_order,
                 specificity,
                 first.saturating_add(rule_idx as usize),
-                &rule.block,
-                BlockSource::Rule(rule),
+                &active.rule.block,
+                BlockSource::Rule(&active.rule),
             );
         }
     }

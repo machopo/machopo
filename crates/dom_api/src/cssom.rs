@@ -82,8 +82,9 @@ pub(crate) fn parent_style_sheet<'gc>(
     Ok(cx.css_rule_sheet(this))
 }
 
-/// `type`: `STYLE_RULE`, `MEDIA_RULE`, `SUPPORTS_RULE`, `KEYFRAMES_RULE`
-/// or `KEYFRAME_RULE`.
+/// `type`: `STYLE_RULE`, `MEDIA_RULE`, `SUPPORTS_RULE`, `KEYFRAMES_RULE`,
+/// `KEYFRAME_RULE`, or `0` for rules with no legacy constant (`CSSLayerBlockRule`,
+/// `CSSLayerStatementRule`).
 pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Result<u32, ApiError> {
     Ok(match cx.css_rule_kind(this) {
         RuleKind::Style => 1,
@@ -91,7 +92,35 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
         RuleKind::Keyframes => 7,
         RuleKind::Keyframe => 8,
         RuleKind::Supports => 12,
+        RuleKind::LayerBlock | RuleKind::LayerStatement => 0,
     })
+}
+
+/// `CSSLayerBlockRule.name`: the serialized layer name, or `""` for an
+/// anonymous `@layer { ... }` block.
+pub(crate) fn layer_block_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let name = cx
+        .css_rule(this)
+        .as_layer_block()
+        .expect("a layer block rule's member on a layer block rule")
+        .name_text();
+    Ok(DomStr::fresh(name))
+}
+
+/// `CSSLayerStatementRule.nameList`: frozen array of serialized layer names.
+pub(crate) fn layer_statement_name_list<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Vec<DomString>, ApiError> {
+    let names = cx
+        .css_rule(this)
+        .as_layer_statement()
+        .expect("a layer statement rule's member on a layer statement rule")
+        .name_list();
+    Ok(names.iter().map(|name| DomString::new(name)).collect())
 }
 
 /// The style rule `this` is: the front end calls a style rule's members

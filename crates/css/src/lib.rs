@@ -83,7 +83,7 @@ pub use crate::property_set::{
     CssPropertyValueSet, InspectorDeclaration, css_property_attributes, css_property_for_attribute,
 };
 pub use crate::stylesheet::{
-    CssRule, InsertRuleError, KeyframeRule, KeyframesRule, MediaRule, StyleRule,
-    StyleSheetContents, SupportsRule, parse_key_text,
+    CssRule, InsertRuleError, KeyframeRule, KeyframesRule, LayerBlockRule, LayerName,
+    LayerStatementRule, MediaRule, StyleRule, StyleSheetContents, SupportsRule, parse_key_text,
 };
 pub use crate::svg::{parse_d_attribute, path_from_string};

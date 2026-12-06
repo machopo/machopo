@@ -484,6 +484,58 @@ fn keyframes_rules() {
     );
 }
 
+#[test]
+fn layer_rules() {
+    let mut env = page();
+    check(
+        &mut env,
+        &[
+            (
+                "var sheet = new CSSStyleSheet(); \
+                 sheet.replaceSync('@layer a, b.c; @layer a { .x { color: red } } @layer { .y {} }'); \
+                 var stmt = sheet.cssRules[0]; var named = sheet.cssRules[1]; var anon = sheet.cssRules[2]; \
+                 [String(stmt), String(named), String(anon), stmt.type, named.type, anon.type, \
+                  named.name, anon.name, stmt.nameList.join('|'), \
+                  Object.isFrozen(stmt.nameList), stmt.nameList === stmt.nameList].join()",
+                "[object CSSLayerStatementRule],[object CSSLayerBlockRule],[object CSSLayerBlockRule],\
+                 0,0,0,a,,a|b.c,true,true",
+            ),
+            (
+                "[Object.getPrototypeOf(CSSLayerBlockRule.prototype) === CSSGroupingRule.prototype, \
+                  Object.getPrototypeOf(CSSLayerStatementRule.prototype) === CSSRule.prototype, \
+                  named instanceof CSSGroupingRule, stmt instanceof CSSGroupingRule, \
+                  stmt.cssText, JSON.stringify(named.cssText), JSON.stringify(anon.cssText)].join('|')",
+                "true|true|true|false|@layer a, b.c;|\"@layer a {\\n  .x { color: red; }\\n}\"|\"@layer {\\n  .y { }\\n}\"",
+            ),
+            (
+                "var child = named.cssRules[0]; \
+                 named.insertRule('@layer sub { .z { color: green } }', 1); \
+                 var sub = named.cssRules[1]; \
+                 [child.parentRule === named, child.parentStyleSheet === sheet, \
+                  sub instanceof CSSLayerBlockRule, sub.name, sub.parentRule === named, \
+                  named.cssRules.length].join()",
+                "true,true,true,sub,true,2",
+            ),
+            (
+                "sheet.insertRule('@layer first, second', 0); \
+                 named.deleteRule(0); \
+                 [sheet.cssRules[0] instanceof CSSLayerStatementRule, \
+                  sheet.cssRules[0].cssText, child.parentRule, child.parentStyleSheet, \
+                  named.cssRules.length].join('|')",
+                "true|@layer first, second;|||1",
+            ),
+            (
+                "try { sheet.insertRule('@layer;', 0); 'no' } catch (e) { e.name }",
+                "SyntaxError",
+            ),
+            (
+                "try { sheet.insertRule('@layer a, b {}', 0); 'no' } catch (e) { e.name }",
+                "SyntaxError",
+            ),
+        ],
+    );
+}
+
 /// `replace` resolves with the sheet; the rules it took out keep theirs,
 /// with no sheet; an element's sheet can't be replaced, nor adopted.
 #[test]

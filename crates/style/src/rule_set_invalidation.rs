@@ -190,6 +190,19 @@ impl RuleSetInvalidation {
                         .iter()
                         .all(|rule| self.add_rule(rule, environment))
             }
+            // Anonymous `@layer { ... }` blocks and `@layer a, b;` statements
+            // may shift the cascade order of unchanged rules in other sheets:
+            // conservatively style everything again. Named `@layer foo { ... }`
+            // blocks recurse into their child rules (tree-scope layer order
+            // changes are caught separately by `CascadeLayerMap` comparison).
+            CssRule::LayerBlock(rule) => {
+                rule.name.is_some()
+                    && rule
+                        .rules
+                        .iter()
+                        .all(|rule| self.add_rule(rule, environment))
+            }
+            CssRule::LayerStatement(_) => false,
             // What an animation-name finds, which any element may have
             // (Blink styles again those with animations).
             CssRule::Keyframes(_) | CssRule::Keyframe(_) => false,
@@ -407,6 +420,8 @@ fn address(rule: &CssRule) -> *const () {
         CssRule::Style(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Media(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Supports(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::LayerBlock(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::LayerStatement(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframes(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframe(rule) => Arc::as_ptr(rule).cast(),
     }
@@ -553,5 +568,20 @@ mod tests {
             )),
             Some(vec!["a".to_owned()])
         );
+    }
+
+    #[test]
+    fn layer_invalidation_distinguishes_statement_anonymous_and_named() {
+        let env = MediaEnvironment {
+            width: 800.0,
+            height: 600.0,
+            device_pixel_ratio: 1.0,
+        };
+        let stmt = rules("@layer a, b;");
+        assert!(RuleSetInvalidation::of(&stmt, &env).is_none());
+        let anon = rules("@layer { .x { color: red; } }");
+        assert!(RuleSetInvalidation::of(&anon, &env).is_none());
+        let named = rules("@layer a { .x { color: red; } }");
+        assert!(RuleSetInvalidation::of(&named, &env).is_some());
     }
 }

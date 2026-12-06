@@ -107,6 +107,8 @@ pub enum RuleKind {
     Style,
     Media,
     Supports,
+    LayerBlock,
+    LayerStatement,
     Keyframes,
     Keyframe,
 }
@@ -678,6 +680,8 @@ impl<'gc> Cx<'_, 'gc> {
             Rule::Style(_) => RuleKind::Style,
             Rule::Media(_) => RuleKind::Media,
             Rule::Supports(_) => RuleKind::Supports,
+            Rule::LayerBlock(_) => RuleKind::LayerBlock,
+            Rule::LayerStatement(_) => RuleKind::LayerStatement,
             Rule::Keyframes(_) => RuleKind::Keyframes,
             Rule::Keyframe(_) => RuleKind::Keyframe,
         }

@@ -167,6 +167,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSConditionRule",
             "CSSMediaRule",
             "CSSSupportsRule",
+            "CSSLayerBlockRule",
+            "CSSLayerStatementRule",
             "CSSKeyframesRule",
             "CSSKeyframeRule",
             "DOMImplementation",
@@ -422,6 +424,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSConditionRule"
                 | "CSSMediaRule"
                 | "CSSSupportsRule"
+                | "CSSLayerBlockRule"
+                | "CSSLayerStatementRule"
                 | "CSSKeyframesRule"
                 | "CSSKeyframeRule"
                 | "NamedNodeMap"

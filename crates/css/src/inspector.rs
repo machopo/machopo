@@ -33,6 +33,8 @@ pub enum SourceRuleKind {
     Style,
     Media,
     Supports,
+    LayerBlock,
+    LayerStatement,
     Keyframes,
     /// One of a `@keyframes`' keyframes: its prelude its selectors.
     Keyframe,
@@ -44,6 +46,8 @@ pub enum SourceRuleKind {
 pub(crate) struct Recorder {
     /// Where the prelude of the rule being parsed starts.
     pub(crate) prelude_start: usize,
+    /// Where the prelude of a statement at-rule (`@layer a, b;`) ends.
+    pub(crate) prelude_end: usize,
     /// The rules kept of the list being parsed.
     pub(crate) rules: Vec<SourceRule>,
     /// The rule whose block was just parsed, for its list to keep if the
@@ -396,5 +400,27 @@ mod tests {
         assert_eq!(at(text, &rules[0].prelude), ".é");
         let found = declarations_for_inspector(text, rules[0].block.clone());
         assert_eq!(at(text, &found[0].range), "content: 'ü' ");
+    }
+
+    #[test]
+    fn layer_rules_are_found_where_they_are() {
+        let text = "@layer a, b.c;\n@layer a { .x { color: red; } @keyframes k { from { opacity: 0 } } }\n@layer { .y {} }";
+        let rules = rules_for_inspector(text);
+        let kinds: Vec<SourceRuleKind> = rules.iter().map(|rule| rule.kind).collect();
+        use SourceRuleKind::*;
+        assert_eq!(kinds, [LayerStatement, LayerBlock, LayerBlock]);
+        assert_eq!(at(text, &rules[0].prelude), "a, b.c");
+        assert_eq!(at(text, &rules[1].prelude), "a");
+        assert_eq!(rules[1].rules.len(), 2);
+        assert_eq!(rules[1].rules[0].kind, Style);
+        assert_eq!(at(text, &rules[1].rules[0].prelude), ".x");
+        assert_eq!(at(text, &rules[1].rules[0].block), " color: red; ");
+        assert_eq!(rules[1].rules[1].kind, Keyframes);
+        assert_eq!(at(text, &rules[1].rules[1].prelude), "k");
+        assert_eq!(at(text, &rules[2].prelude), "");
+        assert_eq!(rules[2].rules.len(), 1);
+        assert_eq!(at(text, &rules[2].rules[0].prelude), ".y");
+        let contents = crate::StyleSheetContents::parse(text, None);
+        assert_eq!(contents.rules().len(), rules.len());
     }
 }

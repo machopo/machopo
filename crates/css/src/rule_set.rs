@@ -56,11 +56,234 @@ pub struct RuleData {
     pub ancestor_hashes: [u32; 3],
 }
 
+/// Unlayered rules sit above every explicit `@layer` in normal cascade order
+/// (and below every explicit `@layer` in `!important` cascade order via
+/// bitwise inversion). Matches `CascadePriority::UNLAYERED_LAYER`.
+pub const UNLAYERED_LAYER: u16 = u16::MAX;
+
+/// Highest explicit cascade layer order (`1..=65534`), leaving `u16::MAX` for
+/// [`UNLAYERED_LAYER`].
+pub const MAX_EXPLICIT_LAYER: u16 = u16::MAX - 1;
+
+/// One node in a local or TreeScope-merged cascade layer tree (Blink's
+/// `RuleSet::CascadeLayer`). Node `0` is always the implicit root representing
+/// unlayered rules; explicit layers occupy `1..=MAX_EXPLICIT_LAYER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CascadeLayerNode {
+    /// `None` for the implicit root (node `0`) and for anonymous
+    /// `@layer { ... }` blocks; `Some(segment)` for a named segment.
+    pub name: Option<Arc<str>>,
+    /// Direct child layer node indices in first-declaration order.
+    pub children: Vec<u16>,
+}
+
+/// Tree of cascade layers declared in a single [`RuleSet`] (local) or merged
+/// across a TreeScope's active rule sets (Blink's `CascadeLayer` tree).
+///
+/// Allocates nothing (`nodes.is_empty()`) when no `@layer` rule is present.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CascadeLayerTree {
+    nodes: Vec<CascadeLayerNode>,
+}
+
+impl CascadeLayerTree {
+    /// Whether any explicit `@layer` block or statement was registered.
+    pub fn has_layers(&self) -> bool {
+        self.nodes.len() > 1
+    }
+
+    /// Number of nodes (0 when empty, otherwise implicit root plus explicit
+    /// layers).
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    fn ensure_root(&mut self) {
+        if self.nodes.is_empty() {
+            self.nodes.push(CascadeLayerNode {
+                name: None,
+                children: Vec::new(),
+            });
+        }
+    }
+
+    fn push_child(&mut self, parent: u16, name: Option<Arc<str>>) -> u16 {
+        let Ok(id) = u16::try_from(self.nodes.len()) else {
+            return parent;
+        };
+        if id > MAX_EXPLICIT_LAYER {
+            return parent;
+        }
+        self.nodes.push(CascadeLayerNode {
+            name,
+            children: Vec::new(),
+        });
+        self.nodes[usize::from(parent)].children.push(id);
+        id
+    }
+
+    fn get_or_add_child(&mut self, parent: u16, segment: &Arc<str>) -> u16 {
+        self.ensure_root();
+        if let Some(&existing) = self.nodes[usize::from(parent)]
+            .children
+            .iter()
+            .find(|&&child| self.nodes[usize::from(child)].name.as_deref() == Some(&**segment))
+        {
+            return existing;
+        }
+        self.push_child(parent, Some(Arc::clone(segment)))
+    }
+
+    /// Finds or registers the dot-separated layer path `segments` under
+    /// `parent` in declaration order.
+    pub fn get_or_add_named(&mut self, parent: u16, segments: &[Arc<str>]) -> u16 {
+        let mut current = parent;
+        for segment in segments {
+            current = self.get_or_add_child(current, segment);
+        }
+        current
+    }
+
+    /// Registers a fresh anonymous child layer under `parent` (anonymous layers
+    /// never merge with any other layer).
+    pub fn add_anonymous(&mut self, parent: u16) -> u16 {
+        self.ensure_root();
+        self.push_child(parent, None)
+    }
+}
+
+/// TreeScope-wide cascade layer ordering built by merging the local
+/// [`CascadeLayerTree`]s of each active rule index in cascade order (Blink's
+/// `CascadeLayerMap`).
+///
+/// Produces one optional `Arc<[u16]>` per active rule index mapping
+/// `local_layer -> scope_layer_order` (with `[0] == UNLAYERED_LAYER`, and
+/// `None` for indexes with no `@layer` rules). Structural equality detects any
+/// layer order change across sheets for conservative invalidation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CascadeLayerMap {
+    merged: CascadeLayerTree,
+    maps: Vec<Option<Arc<[u16]>>>,
+}
+
+impl CascadeLayerMap {
+    /// Merges `trees` (one per active rule index in a TreeScope, in cascade
+    /// order) and computes post-order layer priorities (`1..=MAX_EXPLICIT_LAYER`,
+    /// sublayers before their parent layer, implicit root = `UNLAYERED_LAYER`).
+    pub fn build<'a>(trees: impl IntoIterator<Item = &'a CascadeLayerTree>) -> Self {
+        let trees: Vec<&CascadeLayerTree> = trees.into_iter().collect();
+        if trees.iter().all(|tree| !tree.has_layers()) {
+            return Self::default();
+        }
+        let mut merged = CascadeLayerTree::default();
+        merged.ensure_root();
+        let mut per_index: Vec<Option<Vec<u16>>> = Vec::with_capacity(trees.len());
+        for local in trees {
+            if !local.has_layers() {
+                per_index.push(None);
+                continue;
+            }
+            let mut local_to_merged = vec![0u16; local.nodes.len()];
+            merge_subtree(local, 0, &mut merged, 0, &mut local_to_merged);
+            per_index.push(Some(local_to_merged));
+        }
+        // CSS Cascade 5 § 6.4.2: a parent layer's direct rules have higher
+        // priority than its sublayers' rules, which is post-order DFS over the
+        // merged tree.
+        let mut merged_order = vec![0u16; merged.nodes.len()];
+        let mut next_order: u16 = 1;
+        assign_post_order(&merged, 0, &mut merged_order, &mut next_order);
+        let maps = per_index
+            .into_iter()
+            .map(|local_to_merged| {
+                local_to_merged.map(|ids| {
+                    ids.into_iter()
+                        .map(|merged_id| merged_order[usize::from(merged_id)])
+                        .collect::<Arc<[u16]>>()
+                })
+            })
+            .collect();
+        Self { merged, maps }
+    }
+
+    /// Whether any active index in the TreeScope declared an `@layer`.
+    pub fn has_layers(&self) -> bool {
+        self.merged.has_layers()
+    }
+
+    /// The `local_layer -> scope_layer_order` table for the `index`-th active
+    /// rule index, or `None` if that index has no `@layer` rules.
+    pub fn map_for(&self, index: usize) -> Option<Arc<[u16]>> {
+        self.maps.get(index).and_then(Clone::clone)
+    }
+
+    /// Translates `local_layer` through an optional index map, defaulting to
+    /// [`UNLAYERED_LAYER`] when unlayered or no map is present.
+    #[inline]
+    pub fn map_layer(map: Option<&[u16]>, local_layer: u16) -> u16 {
+        match map {
+            Some(map) => map
+                .get(usize::from(local_layer))
+                .copied()
+                .unwrap_or(UNLAYERED_LAYER),
+            None => UNLAYERED_LAYER,
+        }
+    }
+}
+
+fn merge_subtree(
+    local: &CascadeLayerTree,
+    local_id: u16,
+    merged: &mut CascadeLayerTree,
+    merged_id: u16,
+    local_to_merged: &mut [u16],
+) {
+    local_to_merged[usize::from(local_id)] = merged_id;
+    for &child_local in &local.nodes[usize::from(local_id)].children {
+        let child_merged = match &local.nodes[usize::from(child_local)].name {
+            Some(name) => merged.get_or_add_child(merged_id, name),
+            None => merged.add_anonymous(merged_id),
+        };
+        merge_subtree(local, child_local, merged, child_merged, local_to_merged);
+    }
+}
+
+fn assign_post_order(tree: &CascadeLayerTree, id: u16, out: &mut [u16], next: &mut u16) {
+    for &child in &tree.nodes[usize::from(id)].children {
+        assign_post_order(tree, child, out, next);
+    }
+    if id == 0 {
+        out[0] = UNLAYERED_LAYER;
+    } else {
+        out[usize::from(id)] = *next;
+        if *next < MAX_EXPLICIT_LAYER {
+            *next = next.saturating_add(1);
+        }
+    }
+}
+
 /// A style rule in a set, with the index of the sheet it came from (of
-/// those the set was made of), for what its `url()`s resolve against.
+/// those the set was made of), for what its `url()`s resolve against, and its
+/// local cascade layer index (`0` = unlayered implicit root).
 pub struct ActiveRule {
     pub rule: Arc<StyleRule>,
     pub sheet: u32,
+    pub local_layer: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<ActiveRule>() == 16);
+
+/// A `@keyframes` rule active in a set, tagged with its sheet index and local
+/// cascade layer (`0` = unlayered implicit root) so the TreeScope can resolve
+/// conflicts by cascade layer order (CSS Cascade 5 § 6.4.4).
+pub struct ActiveKeyframes {
+    pub rule: Arc<KeyframesRule>,
+    pub sheet: u32,
+    pub local_layer: u16,
 }
 
 /// The selectors of one or more sheets by bucket. Ids and classes are
@@ -91,11 +314,13 @@ pub struct RuleSet {
     /// The selectors whose pseudo-element is an element of a UA shadow
     /// tree.
     shadow_pseudo: Vec<RuleData>,
-    /// The `@keyframes` whose conditions held, by name, each with its
-    /// sheet: of two with one name, the later (Blink's
-    /// `RuleSet::keyframes_rules_`, which `ScopedStyleResolver` keeps by
-    /// name).
-    keyframes: FxHashMap<Arc<str>, (Arc<KeyframesRule>, u32)>,
+    /// The `@keyframes` whose conditions held, by name, keeping the last
+    /// declaration per `local_layer` so the TreeScope resolves cross-layer
+    /// priority after merging its [`CascadeLayerMap`] (Blink's
+    /// `RuleSet::keyframes_rules_`).
+    keyframes: FxHashMap<Arc<str>, Vec<ActiveKeyframes>>,
+    /// Local cascade layer tree for `@layer` rules active in this set.
+    layers: CascadeLayerTree,
 }
 
 impl RuleSet {
@@ -103,7 +328,7 @@ impl RuleSet {
     pub fn new<'a>(rules: impl IntoIterator<Item = &'a Arc<StyleRule>>) -> Self {
         let mut set = Self::default();
         for rule in rules {
-            set.add_style_rule(rule, 0);
+            set.add_style_rule(rule, 0, 0);
         }
         set
     }
@@ -112,26 +337,65 @@ impl RuleSet {
     /// group rules whose conditions hold in `environment` (Blink's
     /// `RuleSet::AddChildRules`).
     pub fn add_rules(&mut self, rules: &[CssRule], environment: &MediaEnvironment, sheet: u32) {
+        self.add_rules_in_layer(rules, environment, sheet, 0);
+    }
+
+    fn add_rules_in_layer(
+        &mut self,
+        rules: &[CssRule],
+        environment: &MediaEnvironment,
+        sheet: u32,
+        current_layer: u16,
+    ) {
         for rule in rules {
             match rule {
-                CssRule::Style(rule) => self.add_style_rule(rule, sheet),
+                CssRule::Style(rule) => self.add_style_rule(rule, sheet, current_layer),
                 CssRule::Media(media) => {
                     if self.match_media(&media.media, environment) {
-                        self.add_rules(&media.rules, environment, sheet);
+                        self.add_rules_in_layer(&media.rules, environment, sheet, current_layer);
                     }
                 }
                 CssRule::Supports(supports) => {
                     if supports.supported {
-                        self.add_rules(&supports.rules, environment, sheet);
+                        self.add_rules_in_layer(&supports.rules, environment, sheet, current_layer);
                     }
                 }
+                CssRule::LayerStatement(statement) => {
+                    for name in statement.names.iter() {
+                        let _ = self.layers.get_or_add_named(current_layer, name.segments());
+                    }
+                }
+                CssRule::LayerBlock(layer) => {
+                    let sub_layer = match &layer.name {
+                        Some(name) => self.layers.get_or_add_named(current_layer, name.segments()),
+                        None => self.layers.add_anonymous(current_layer),
+                    };
+                    self.add_rules_in_layer(&layer.rules, environment, sheet, sub_layer);
+                }
                 CssRule::Keyframes(keyframes) => {
-                    self.keyframes
-                        .insert(keyframes.name.clone(), (keyframes.clone(), sheet));
+                    let entries = self.keyframes.entry(keyframes.name.clone()).or_default();
+                    let active = ActiveKeyframes {
+                        rule: keyframes.clone(),
+                        sheet,
+                        local_layer: current_layer,
+                    };
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|entry| entry.local_layer == current_layer)
+                    {
+                        *existing = active;
+                    } else {
+                        entries.push(active);
+                    }
                 }
                 CssRule::Keyframe(_) => {}
             }
         }
+    }
+
+    /// Local cascade layer tree built from active `@layer` rules in this set.
+    pub fn layers(&self) -> &CascadeLayerTree {
+        &self.layers
     }
 
     /// Whether `media` matches in `environment`, remembered with the result
@@ -165,10 +429,10 @@ impl RuleSet {
         &self.rules
     }
 
-    /// The `@keyframes` named `name` (case-sensitively), with the index of
-    /// its sheet.
-    pub fn keyframes(&self, name: &str) -> Option<(&Arc<KeyframesRule>, u32)> {
-        self.keyframes.get(name).map(|(rule, sheet)| (rule, *sheet))
+    /// The active `@keyframes` rules named `name` (case-sensitively), one per
+    /// distinct local cascade layer.
+    pub fn keyframes_for(&self, name: &str) -> &[ActiveKeyframes] {
+        self.keyframes.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// Whether it has a `@keyframes`.
@@ -181,7 +445,7 @@ impl RuleSet {
         reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
                   2^32 of either"
     )]
-    fn add_style_rule(&mut self, rule: &Arc<StyleRule>, sheet: u32) {
+    fn add_style_rule(&mut self, rule: &Arc<StyleRule>, sheet: u32, local_layer: u16) {
         if cfg!(debug_assertions) {
             RULES_ADDED.set(RULES_ADDED.get().wrapping_add(1));
         }
@@ -200,6 +464,7 @@ impl RuleSet {
         self.rules.push(ActiveRule {
             rule: rule.clone(),
             sheet,
+            local_layer,
         });
     }
 
@@ -338,5 +603,105 @@ impl NameBuckets {
                     .find(|(other, _)| other.eq_ignore_ascii_case(name))
             })
             .map_or(&[], |(_, rules)| rules.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::StyleSheetContents;
+
+    fn set_of(css: &str, width: f32) -> RuleSet {
+        let contents = StyleSheetContents::parse(css, None);
+        let env = MediaEnvironment {
+            width,
+            height: 600.0,
+            device_pixel_ratio: 1.0,
+        };
+        let mut set = RuleSet::default();
+        set.add_rules(contents.rules(), &env, 0);
+        set
+    }
+
+    #[test]
+    fn empty_when_no_layers_and_post_order_across_sheets() {
+        let plain = set_of(".a { color: red; }", 800.0);
+        assert!(!plain.layers().has_layers());
+        assert!(plain.layers().is_empty());
+        let empty_map = CascadeLayerMap::build([plain.layers()]);
+        assert!(!empty_map.has_layers());
+        assert!(empty_map.map_for(0).is_none());
+        assert_eq!(CascadeLayerMap::map_layer(None, 0), UNLAYERED_LAYER);
+
+        // Split nested named + anonymous layers across two sheets.
+        let s1 = set_of(
+            "@layer a { @layer b { .ab {} } .a {} }\n\
+             @layer { .anon1 {} }",
+            800.0,
+        );
+        let s2 = set_of(
+            "@layer a.c { .ac {} }\n\
+             @layer a.b { .ab2 {} }\n\
+             @layer { .anon2 {} }\n\
+             .unlayered {}",
+            800.0,
+        );
+        let map = CascadeLayerMap::build([s1.layers(), s2.layers()]);
+        assert!(map.has_layers());
+        let m1 = map.map_for(0).unwrap();
+        let m2 = map.map_for(1).unwrap();
+        let order = |m: &[u16], set: &RuleSet, idx: usize| {
+            CascadeLayerMap::map_layer(Some(m), set.rules()[idx].local_layer)
+        };
+        let ab = order(&m1, &s1, 0);
+        let a = order(&m1, &s1, 1);
+        let anon1 = order(&m1, &s1, 2);
+        let ac = order(&m2, &s2, 0);
+        let ab2 = order(&m2, &s2, 1);
+        let anon2 = order(&m2, &s2, 2);
+        let unlayered = order(&m2, &s2, 3);
+
+        // Post-order: a.b (1) < a.c (2) < a (3) < anon1 (4) < anon2 (5) < unlayered (u16::MAX).
+        assert_eq!(ab, ab2);
+        assert!(ab < ac);
+        assert!(ac < a);
+        assert!(a < anon1);
+        assert!(anon1 < anon2);
+        assert_eq!(unlayered, UNLAYERED_LAYER);
+        assert!(anon2 < unlayered);
+
+        // Duplicate adoption `[s_anon, s_mid, s_anon]` yields distinct orders for first vs second.
+        let s_anon = set_of("@layer { .x {} }", 800.0);
+        let s_mid = set_of("@layer { .y {} }", 800.0);
+        let dup = CascadeLayerMap::build([s_anon.layers(), s_mid.layers(), s_anon.layers()]);
+        let first =
+            CascadeLayerMap::map_layer(dup.map_for(0).as_deref(), s_anon.rules()[0].local_layer);
+        let mid =
+            CascadeLayerMap::map_layer(dup.map_for(1).as_deref(), s_mid.rules()[0].local_layer);
+        let second =
+            CascadeLayerMap::map_layer(dup.map_for(2).as_deref(), s_anon.rules()[0].local_layer);
+        assert!(first < mid && mid < second);
+    }
+
+    #[test]
+    fn conditional_layers_and_keyframes_per_local_layer() {
+        let css = "@media (min-width: 500px) { @layer second, first; }\n\
+                   @supports (not-a-prop: 1) { @layer ghost; }\n\
+                   @layer first { @keyframes k { from { opacity: 0; } } @keyframes k { from { opacity: 0.5; } } }\n\
+                   @layer second { @keyframes k { from { opacity: 1; } } }";
+        let narrow = set_of(css, 300.0);
+        let wide = set_of(css, 600.0);
+        let map_narrow = CascadeLayerMap::build([narrow.layers()]);
+        let map_wide = CascadeLayerMap::build([wide.layers()]);
+        assert_ne!(map_narrow, map_wide);
+        // Same-layer `@keyframes k` overwrites in place, while distinct layers both remain.
+        let kfs = wide.keyframes_for("k");
+        assert_eq!(kfs.len(), 2);
+        assert_ne!(kfs[0].local_layer, kfs[1].local_layer);
+        // In wide viewport, `second` precedes `first`, so `first` has higher order.
+        let mw = map_wide.map_for(0).unwrap();
+        let o0 = CascadeLayerMap::map_layer(Some(&mw), kfs[0].local_layer);
+        let o1 = CascadeLayerMap::map_layer(Some(&mw), kfs[1].local_layer);
+        assert!(o0 > o1);
     }
 }

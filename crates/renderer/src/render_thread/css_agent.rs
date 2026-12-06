@@ -485,6 +485,9 @@ impl CssAgent {
                     types.push("SupportsRule");
                     rules = &group.rules;
                 }
+                CssRule::LayerBlock(group) => {
+                    rules = &group.rules;
+                }
                 _ => found = here,
             }
             sources = here.map(|here| &here.rules[..]);
@@ -1440,6 +1443,7 @@ fn rule_path(rules: &[CssRule], target: &Arc<css::StyleRule>) -> Option<Vec<usiz
             CssRule::Style(style) if Arc::ptr_eq(style, target) => return Some(vec![at]),
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
+            CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };
         if let Some(mut path) = rule_path(inner, target) {
@@ -1459,6 +1463,7 @@ fn keyframes_path(rules: &[CssRule], target: &Arc<css::KeyframesRule>) -> Option
             }
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
+            CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };
         if let Some(mut path) = keyframes_path(inner, target) {

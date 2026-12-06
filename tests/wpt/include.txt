@@ -5955,22 +5955,54 @@ html/webappapis/atob/
 # the request's `Cache-Control` and `fetch()`'s `cache`.
 fetch/http-cache/
 
-# CSS Cascade (`revert`, `revert-layer` outside `@layer`, and the `all`
-# shorthand).
+# CSS Cascade (`@layer`, `revert`, `revert-layer`, presentational hints, and
+# the `all` shorthand). Tests depending on `@import`, `@property`,
+# `@counter-style`, `@font-face`, `@scope`, or `revert-rule` are omitted until
+# those features exist.
 css/css-cascade/all-prop-001.html
 css/css-cascade/all-prop-002.html
 css/css-cascade/all-prop-inherit-color.html
 css/css-cascade/all-prop-initial-color.html
 css/css-cascade/all-prop-revert-color.html
+css/css-cascade/all-prop-revert-layer-noop.html
+css/css-cascade/all-prop-revert-layer.html
 css/css-cascade/all-prop-revert-noop.html
 css/css-cascade/all-prop-unset-color.html
+css/css-cascade/idlharness.html
+css/css-cascade/layer-basic.html
+css/css-cascade/layer-cssom-order-reverse.html
+css/css-cascade/layer-important.html
+css/css-cascade/layer-keyframes-override.html
+css/css-cascade/layer-media-toggle.html
+css/css-cascade/layer-namespace-sandwich-crash.html
+css/css-cascade/layer-replaceSync-clears-stale.html
+css/css-cascade/layer-rule-invalid-name.html
+css/css-cascade/layer-slotted-rule.html
+css/css-cascade/layer-statement-copy-crash.html
+css/css-cascade/layer-stylesheet-multi-adoption.html
+css/css-cascade/layer-stylesheet-sharing-important.html
+css/css-cascade/layer-stylesheet-sharing.html
+css/css-cascade/layer-vs-inline-style.html
+css/css-cascade/layers-basic.html
 css/css-cascade/parsing/all-invalid.html
 css/css-cascade/parsing/all-valid.html
+css/css-cascade/parsing/layer.html
+css/css-cascade/presentational-hints-cascade.html
+css/css-cascade/presentational-hints-rollback.html
+css/css-cascade/revert-layer-001.html
+css/css-cascade/revert-layer-002.html
+css/css-cascade/revert-layer-003.html
 css/css-cascade/revert-layer-004.html
+css/css-cascade/revert-layer-005.html
 css/css-cascade/revert-layer-006.html
+css/css-cascade/revert-layer-007.html
+css/css-cascade/revert-layer-008.html
 css/css-cascade/revert-layer-009.html
 css/css-cascade/revert-layer-010.html
 css/css-cascade/revert-layer-012.html
+css/css-cascade/revert-layer-013.html
+css/css-cascade/revert-layer-014.html
+css/css-cascade/revert-layer-015.html
 css/css-cascade/revert-val-001.html
 css/css-cascade/revert-val-002.html
 css/css-cascade/revert-val-003.html

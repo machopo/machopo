@@ -3801,6 +3801,14 @@ crate::declare! {
 
     interface CSSSupportsRule : CSSConditionRule [type = dom::CssRule] {}
 
+    interface CSSLayerBlockRule : CSSGroupingRule [type = dom::CssRule] {
+        attribute name: DomString, get = cssom::layer_block_name;
+    }
+
+    interface CSSLayerStatementRule : CSSRule [type = dom::CssRule] {
+        attribute nameList: FrozenStrings, get = cssom::layer_statement_name_list;
+    }
+
     interface CSSKeyframesRule : CSSRule [type = dom::CssRule] {
         attribute name: DomString, get = cssom::keyframes_name, set = cssom::set_keyframes_name;
         attribute cssRules: CSSRuleList, get = cssom::css_rules;

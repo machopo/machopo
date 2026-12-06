@@ -7620,6 +7620,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::RuleKind::Style => const { crate::declare::interface_index("CSSStyleRule") },
             dom::RuleKind::Media => const { crate::declare::interface_index("CSSMediaRule") },
             dom::RuleKind::Supports => const { crate::declare::interface_index("CSSSupportsRule") },
+            dom::RuleKind::LayerBlock => {
+                const { crate::declare::interface_index("CSSLayerBlockRule") }
+            }
+            dom::RuleKind::LayerStatement => {
+                const { crate::declare::interface_index("CSSLayerStatementRule") }
+            }
             dom::RuleKind::Keyframes => {
                 const { crate::declare::interface_index("CSSKeyframesRule") }
             }

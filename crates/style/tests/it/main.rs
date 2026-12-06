@@ -25,6 +25,7 @@ mod hints;
 mod interpolation;
 mod invalidation;
 mod keyframes;
+mod layers;
 mod legacy_hints;
 mod logical;
 mod matched_properties;

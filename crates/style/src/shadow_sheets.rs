@@ -15,22 +15,24 @@ use std::sync::Arc;
 
 use css::StyleSheetContents;
 use css::media::MediaEnvironment;
-use css::rule_set::RuleSet;
+use css::rule_set::{CascadeLayerMap, RuleSet};
 use dom::{Cx, NodeId, NodeRef};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::rule_index::{Features, PinnedRuleIndex, RuleIndex};
 use crate::rule_set_invalidation::{RuleSetInvalidation, SheetsChange};
-use crate::{Sheet, next_in_tree_order, sheets_change};
+use crate::{ScopedIndex, Sheet, next_in_tree_order, sheets_change};
 
 /// A shadow root's sheets as last collected, and the indexes of those
 /// whose media match, in cascade order, each with its first rule's order
-/// among the root's rules (after the UA sheet's).
+/// among the root's rules (after the UA sheet's) and its TreeScope cascade
+/// layer mapping.
 pub(crate) struct ShadowScope {
     sheets: Vec<Sheet>,
     /// Whether each of `sheets` applied when they were collected.
     applied: Vec<bool>,
-    pub(crate) indexes: Vec<(PinnedRuleIndex, usize)>,
+    pub(crate) indexes: Vec<ScopedIndex>,
+    layers: CascadeLayerMap,
 }
 
 /// Every shadow root's sheets the engine knows, by root, and what they
@@ -56,7 +58,7 @@ impl ShadowScope {
         let at = self
             .indexes
             .iter()
-            .position(|(known, _)| std::ptr::eq(&**known, index))?;
+            .position(|entry| std::ptr::eq(&*entry.index, index))?;
         self.sheets
             .iter()
             .zip(&self.applied)
@@ -84,7 +86,7 @@ impl ShadowScopes {
                 || scope
                     .indexes
                     .iter()
-                    .any(|(index, _)| index.set.did_media_query_results_change(environment))
+                    .any(|entry| entry.index.set.did_media_query_results_change(environment))
         })
     }
 
@@ -149,21 +151,35 @@ impl ShadowScopes {
         sheets.extend(Sheet::adopted(cx, root));
         // The UA sheet's rules come first.
         let mut first = 0usize;
-        let mut indexes = Vec::new();
+        let mut raw_indexes = Vec::new();
         for sheet in sheets.iter().filter(|sheet| sheet.applies(environment)) {
             let index = self.index(&sheet.contents, environment, serial);
             let rules = index.set.rules().len();
-            indexes.push((index, first));
+            raw_indexes.push((index, first));
             first = first.saturating_add(rules);
         }
+        let layers =
+            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _)| index.set.layers()));
+        let indexes: Vec<ScopedIndex> = raw_indexes
+            .into_iter()
+            .enumerate()
+            .map(|(pos, (index, first))| ScopedIndex {
+                index,
+                first,
+                layer_map: layers.map_for(pos),
+            })
+            .collect();
         // Other sheets, or other indexes (a sheet's media coming to match or
-        // not, an index made again for its media queries): other rules,
-        // other names for the DOM to note.
+        // not, an index made again for its media queries), or a changed
+        // TreeScope cascade layer order: other rules, other names for the DOM
+        // to note.
         // A root not collected before had none: any sheet coming lists it
         // (one gone with the root out of the document comes back with it,
         // its tree styled whole).
         let old_sheets = old.as_ref().map_or(&[][..], |old| &old.sheets[..]);
+        let layers_changed = old.as_ref().is_some_and(|old| old.layers != layers);
         let change = match &old {
+            _ if layers_changed => Some(RuleSetInvalidation::every_element()),
             _ if old_sheets.len() != sheets.len()
                 || old_sheets.iter().zip(&sheets).any(|(a, b)| {
                     !Arc::ptr_eq(&a.contents, &b.contents)
@@ -183,7 +199,7 @@ impl ShadowScopes {
                         .indexes
                         .iter()
                         .zip(&indexes)
-                        .any(|((a, _), (b, _))| !a.ptr_eq(b)) =>
+                        .any(|(a, b)| !a.index.ptr_eq(&b.index)) =>
             {
                 Some(RuleSetInvalidation::every_element())
             }
@@ -211,6 +227,7 @@ impl ShadowScopes {
                 sheets,
                 applied,
                 indexes,
+                layers,
             },
         );
         for key in gone {

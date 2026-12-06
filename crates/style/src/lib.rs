@@ -83,7 +83,7 @@ use std::sync::Arc;
 use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
 use css::media::{MediaEnvironment, MediaQueryList};
 use css::properties::LonghandId;
-use css::rule_set::RuleSet;
+use css::rule_set::{ActiveRule, CascadeLayerMap, RuleSet};
 use css::selector::{PseudoElement, name_hash};
 use css::stylesheet::{Origin, ParseLog, Stylesheet};
 use css::{CssPropertyValueSet, StyleSheetContents};
@@ -291,14 +291,26 @@ impl Default for Testing {
     }
 }
 
+/// One active rule index in a TreeScope (document or shadow root), paired with
+/// its first rule's cascade order offset and its optional
+/// `local_layer -> scope_layer_order` table (`None` when the index declares no
+/// `@layer` rules).
+pub(crate) struct ScopedIndex {
+    pub(crate) index: PinnedRuleIndex,
+    pub(crate) first: usize,
+    pub(crate) layer_map: Option<Arc<[u16]>>,
+}
+
 /// The document's `<style>` sheets as last collected, in runs (`SheetGroup`)
 /// each with its rule index; the indexes in order with how many rules come
-/// before each (as a shadow scope's), and what their selectors ask of
-/// siblings and of what is below an element, all of them together.
+/// before each (as a shadow scope's) and their merged cascade layer map, and
+/// what their selectors ask of siblings and of what is below an element, all of
+/// them together.
 struct AuthorSheets {
     sheets: Vec<Sheet>,
     groups: Vec<SheetGroup>,
-    indexes: Vec<(PinnedRuleIndex, usize)>,
+    indexes: Vec<ScopedIndex>,
+    layers: CascadeLayerMap,
     features: rule_index::Features,
 }
 
@@ -309,6 +321,33 @@ struct AuthorSheets {
 /// (the engine before measured an index at about 30 ns an element for a
 /// full recalc, against 0.15 to 0.2 µs a rule to make one again).
 const LARGE_SHEET_RULES: usize = 512;
+
+/// Whether `rules` (including rules nested inside grouping rules such as
+/// `@layer`, `@media`, and `@supports`) reaches `limit` rules. Short-circuits
+/// whenever a single slice already satisfies the remaining budget so large
+/// `@layer` stylesheets qualify for `large_indexes` caching.
+fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
+    fn count(rules: &[css::CssRule], remaining: &mut usize) -> bool {
+        if rules.len() >= *remaining {
+            return true;
+        }
+        *remaining = remaining.saturating_sub(rules.len());
+        for rule in rules {
+            let children = match rule {
+                css::CssRule::Media(r) => &r.rules[..],
+                css::CssRule::Supports(r) => &r.rules[..],
+                css::CssRule::LayerBlock(r) => &r.rules[..],
+                _ => continue,
+            };
+            if count(children, remaining) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut remaining = limit;
+    count(rules, &mut remaining)
+}
 
 /// A run of `AuthorSheets::sheets` with one rule index: a large sheet
 /// (whose index a change of another sheet leaves alone), or the small ones
@@ -609,7 +648,9 @@ impl StyleEngine {
             author
                 .indexes
                 .iter()
-                .filter(|(index, _)| !index.set.rules().is_empty() || index.set.has_keyframes())
+                .filter(|entry| {
+                    !entry.index.set.rules().is_empty() || entry.index.set.has_keyframes()
+                })
                 .count()
         })
     }
@@ -845,7 +886,7 @@ impl StyleEngine {
                 author
                     .indexes
                     .iter()
-                    .any(|(index, _)| index.has_fallback_selectors)
+                    .any(|entry| entry.index.has_fallback_selectors)
             });
         // The document's rules changed: what each element of its tree has
         // of their features styles it again, or its subtree.
@@ -1374,7 +1415,7 @@ impl StyleEngine {
         let author = self
             .author
             .iter()
-            .flat_map(|author| author.indexes.iter().map(|(index, _)| &**index));
+            .flat_map(|author| author.indexes.iter().map(|entry| &*entry.index));
         for index in author.chain(self.shadow.all_indexes()) {
             let names = &index.names;
             given.attributes.extend(names.attributes.iter().copied());
@@ -1451,25 +1492,42 @@ impl StyleEngine {
         // What the old sheets' rules gave isn't asked for again: let go of
         // them.
         self.matched_properties.clear();
-        let change = match &old {
-            Some(old) if !old.media_changed(&environment) => {
-                sheets_change(&old.sheets, &sheets, &environment)
-            }
-            _ => SheetsChange::Everything,
-        };
         let groups = self.group_sheets(&sheets, old.as_ref(), &environment);
-        let mut indexes = Vec::new();
+        let mut raw_indexes = Vec::new();
         let mut features = rule_index::Features::default();
         let mut first = 0usize;
         for index in groups.iter().filter_map(|group| group.index.as_ref()) {
             features.add_flags(&index.features);
-            indexes.push((index.clone(), first));
+            raw_indexes.push((index.clone(), first));
             first = first.saturating_add(index.set.rules().len());
         }
+        let layers =
+            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _)| index.set.layers()));
+        let indexes: Vec<ScopedIndex> = raw_indexes
+            .into_iter()
+            .enumerate()
+            .map(|(pos, (index, first))| ScopedIndex {
+                index,
+                first,
+                layer_map: layers.map_for(pos),
+            })
+            .collect();
+        let layers_changed = old.as_ref().is_some_and(|old| old.layers != layers);
+        let change = if layers_changed {
+            SheetsChange::Everything
+        } else {
+            match &old {
+                Some(old) if !old.media_changed(&environment) => {
+                    sheets_change(&old.sheets, &sheets, &environment)
+                }
+                _ => SheetsChange::Everything,
+            }
+        };
         self.author = Some(AuthorSheets {
             sheets,
             groups,
             indexes,
+            layers,
             features,
         });
         change
@@ -1485,7 +1543,7 @@ impl StyleEngine {
         old: Option<&AuthorSheets>,
         environment: &MediaEnvironment,
     ) -> Vec<SheetGroup> {
-        let large = |sheet: &Sheet| sheet.contents.rules().len() >= LARGE_SHEET_RULES;
+        let large = |sheet: &Sheet| is_large_rule_list(sheet.contents.rules(), LARGE_SHEET_RULES);
         let old_groups = old.map_or(&[][..], |old| &old.groups[..]);
         let old_sheets = old.map_or(&[][..], |old| &old.sheets[..]);
         let same = |a: &Sheet, b: &Sheet| {
@@ -1968,6 +2026,7 @@ struct Source<'s, 'gc> {
     host: Option<NodeRef<'gc>>,
     tree_order: u32,
     first: usize,
+    layer_map: Option<&'s [u16]>,
     /// The shadow root whose sheets the index is of (none: the document's,
     /// or the UA's), which `StyleEngine::explain` finds a rule's sheet in.
     scope: Option<gfx::NodeId>,
@@ -2048,8 +2107,9 @@ struct Walk<'s, 'a, 'gc> {
     document: NodeRef<'gc>,
     serial: u32,
     ua: &'s RuleIndex,
-    /// The document's indexes, with how many rules come before each.
-    author: &'s [(PinnedRuleIndex, usize)],
+    /// The document's indexes, with how many rules come before each and their
+    /// cascade layer maps.
+    author: &'s [ScopedIndex],
     author_features: Option<&'s rule_index::Features>,
     shadow: &'s ShadowScopes,
     /// What the change of a shadow tree's sheets styles again, by root.
@@ -2878,10 +2938,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
         arena.prepare_scratches(num_threads, self.env);
         let name_snapshot = names::snapshot();
-        let author_refs: smallvec::SmallVec<[(&RuleIndex, usize); 8]> = self
+        let author_refs: smallvec::SmallVec<[parallel::ParallelAuthorIndex<'_>; 8]> = self
             .author
             .iter()
-            .map(|(pinned, first)| (&**pinned, *first))
+            .map(|entry| (&*entry.index, entry.first, entry.layer_map.as_deref()))
             .collect();
         let shared = parallel::ParallelShared {
             ua: self.ua,
@@ -3395,14 +3455,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             Some(root) => scope(root),
         };
         let hosted = cx.shadow_root(element).map_or(&[][..], scope);
-        std::iter::once(self.ua).chain(own.iter().chain(hosted).map(|(index, _)| &**index))
+        std::iter::once(self.ua).chain(own.iter().chain(hosted).map(|entry| &*entry.index))
     }
 
     /// Every index the walk's rules are in (the debug build's checks).
     #[cfg(debug_assertions)]
     fn all_indexes(&self) -> impl Iterator<Item = &'s RuleIndex> + use<'s, 'a, 'gc> {
         std::iter::once(self.ua)
-            .chain(self.author.iter().map(|(index, _)| &**index))
+            .chain(self.author.iter().map(|entry| &*entry.index))
             .chain(self.shadow.all_indexes())
     }
 
@@ -4376,6 +4436,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     tree_order,
                     first,
+                    layer_map,
                     scope,
                 } = source;
                 let origin = if std::ptr::eq(index, self.ua) {
@@ -4396,18 +4457,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     include_marker,
                     &mut sink,
-                    |target, order, specificity, rule| {
+                    |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
+                        let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                         push_block(
                             |block| target_blocks.push(block),
                             origin,
                             tree_order,
                             false,
-                            CascadePriority::UNLAYERED_LAYER,
+                            layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &rule.block,
-                            BlockSource::Rule(rule),
+                            &active.rule.block,
+                            BlockSource::Rule(&active.rule),
                         );
                         if let Some(provenance) = provenance.as_deref_mut() {
                             provenance.push(Provenance {
@@ -4431,6 +4493,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     tree_order,
                     first,
+                    layer_map,
                     scope,
                 } = source;
                 let origin = if std::ptr::eq(index, self.ua) {
@@ -4451,18 +4514,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     include_marker,
                     &mut sink,
-                    |target, order, specificity, rule| {
+                    |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
+                        let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                         push_block(
                             |block| target_blocks.push(block),
                             origin,
                             tree_order,
                             false,
-                            CascadePriority::UNLAYERED_LAYER,
+                            layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &rule.block,
-                            BlockSource::Rule(rule),
+                            &active.rule.block,
+                            BlockSource::Rule(&active.rule),
                         );
                         if let Some(provenance) = provenance.as_deref_mut() {
                             provenance.push(Provenance {
@@ -4521,17 +4585,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.host,
                     true,
                     &mut sink,
-                    |_target, order, specificity, rule| {
+                    |_target, order, specificity, active| {
+                        let layer_order =
+                            CascadeLayerMap::map_layer(source.layer_map, active.local_layer);
                         push_block(
                             |block| marker_blocks.push(block),
                             origin,
                             source.tree_order,
                             false,
-                            CascadePriority::UNLAYERED_LAYER,
+                            layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &rule.block,
-                            BlockSource::Rule(rule),
+                            &active.rule.block,
+                            BlockSource::Rule(&active.rule),
                         );
                     },
                 );
@@ -4561,17 +4627,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.host,
                     true,
                     &mut sink,
-                    |_target, order, specificity, rule| {
+                    |_target, order, specificity, active| {
+                        let layer_order =
+                            CascadeLayerMap::map_layer(source.layer_map, active.local_layer);
                         push_block(
                             |block| marker_blocks.push(block),
                             origin,
                             source.tree_order,
                             false,
-                            CascadePriority::UNLAYERED_LAYER,
+                            layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &rule.block,
-                            BlockSource::Rule(rule),
+                            &active.rule.block,
+                            BlockSource::Rule(&active.rule),
                         );
                     },
                 );
@@ -4841,51 +4909,84 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             host: None,
             tree_order: 0,
             first: 0,
+            layer_map: None,
             scope: None,
         }];
-        let tree =
-            |index: &'s RuleIndex, first, which, host, tree_order, root: Option<NodeRef<'gc>>| {
-                Source {
-                    index,
+        let tree = |index: &'s RuleIndex,
+                    first,
+                    layer_map: Option<&'s [u16]>,
                     which,
                     host,
                     tree_order,
-                    first,
-                    scope: root.map(|root| cx.node_id(root)),
-                }
-            };
+                    root: Option<NodeRef<'gc>>| {
+            Source {
+                index,
+                which,
+                host,
+                tree_order,
+                first,
+                layer_map,
+                scope: root.map(|root| cx.node_id(root)),
+            }
+        };
         // An element of a `<use>`'s copy matches the rules of the tree of
         // the `<use>` outside any copy, as itself (Blink's
         // `ScopedStyleResolverFor`, its corresponding element's tree).
         let scoped = cx.outermost_use(element).unwrap_or(element);
         match cx.containing_shadow_root(scoped) {
-            None => sources.extend(
-                self.author
-                    .iter()
-                    .map(|(index, first)| tree(index, *first, Which::Tree, None, 0, None)),
-            ),
+            None => sources.extend(self.author.iter().map(|entry| {
+                tree(
+                    &entry.index,
+                    entry.first,
+                    entry.layer_map.as_deref(),
+                    Which::Tree,
+                    None,
+                    0,
+                    None,
+                )
+            })),
             Some(root) => {
                 let host = cx.shadow_host(root);
-                sources.extend(
-                    scope(root).iter().map(|(index, first)| {
-                        tree(index, *first, Which::Tree, host, 0, Some(root))
-                    }),
-                );
+                sources.extend(scope(root).iter().map(|entry| {
+                    tree(
+                        &entry.index,
+                        entry.first,
+                        entry.layer_map.as_deref(),
+                        Which::Tree,
+                        host,
+                        0,
+                        Some(root),
+                    )
+                }));
                 // A part of a UA shadow tree: its host's tree's rules for
                 // it, the UA's and the author's (css-scoping: the host's
                 // tree's context, before its own).
                 if let Some(control) = host.filter(|_| cx.shadow_pseudo_id(element).is_some()) {
-                    sources.push(tree(self.ua, 0, Which::Part, None, 0, None));
+                    sources.push(tree(self.ua, 0, None, Which::Part, None, 0, None));
                     match cx.containing_shadow_root(control) {
-                        None => {
-                            sources.extend(self.author.iter().map(|(index, first)| {
-                                tree(index, *first, Which::Part, None, 0, None)
-                            }))
-                        }
+                        None => sources.extend(self.author.iter().map(|entry| {
+                            tree(
+                                &entry.index,
+                                entry.first,
+                                entry.layer_map.as_deref(),
+                                Which::Part,
+                                None,
+                                0,
+                                None,
+                            )
+                        })),
                         Some(outer) => {
                             let outer_host = cx.shadow_host(outer);
-                            sources.extend(scope(outer).iter().map(|(index, first)| {
-                                tree(index, *first, Which::Part, outer_host, 0, Some(outer))
+                            sources.extend(scope(outer).iter().map(|entry| {
+                                tree(
+                                    &entry.index,
+                                    entry.first,
+                                    entry.layer_map.as_deref(),
+                                    Which::Part,
+                                    outer_host,
+                                    0,
+                                    Some(outer),
+                                )
                             }));
                         }
                     }
@@ -4897,18 +4998,27 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         while let Some(slot) = cx.assigned_slot(at) {
             if let Some(root) = cx.containing_shadow_root(slot) {
                 let host = cx.shadow_host(root);
-                sources.extend(scope(root).iter().map(|(index, first)| {
-                    tree(index, *first, Which::Slotted, host, tree_order, Some(root))
+                sources.extend(scope(root).iter().map(|entry| {
+                    tree(
+                        &entry.index,
+                        entry.first,
+                        entry.layer_map.as_deref(),
+                        Which::Slotted,
+                        host,
+                        tree_order,
+                        Some(root),
+                    )
                 }));
             }
             tree_order = tree_order.saturating_add(1);
             at = slot;
         }
         if let Some(root) = cx.shadow_root(element) {
-            sources.extend(scope(root).iter().map(|(index, first)| {
+            sources.extend(scope(root).iter().map(|entry| {
                 tree(
-                    index,
-                    *first,
+                    &entry.index,
+                    entry.first,
+                    entry.layer_map.as_deref(),
                     Which::Host,
                     Some(element),
                     tree_order,
@@ -4968,7 +5078,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         host: Option<NodeRef<'gc>>,
         include_marker: bool,
         sink: &mut S,
-        mut found: impl FnMut(Target, usize, u32, &'s Arc<css::StyleRule>),
+        mut found: impl FnMut(Target, usize, u32, &'s ActiveRule),
     ) {
         let is_quirks = self.quirks;
         let quirks = if is_quirks {
@@ -5048,7 +5158,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
                 for (target, specificity) in TARGETS.into_iter().zip(specificity) {
                     if let Some(specificity) = specificity {
-                        found(target, rule_index, specificity, rule);
+                        found(target, rule_index, specificity, active);
                     }
                 }
             }
@@ -5257,7 +5367,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         found_sels.push((rule, cold.selector as usize, usize::from(cold.target)));
                     }
                     if !cold.is_multi_selector() {
-                        found(target, cold.rule as usize, cold.specificity, rule);
+                        found(
+                            target,
+                            cold.rule as usize,
+                            cold.specificity,
+                            &rules[cold.rule as usize],
+                        );
                     } else if !needs_merge {
                         if let Some(existing) = matched_multi
                             .iter_mut()
@@ -5325,7 +5440,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     TARGETS[usize::from(target_idx)],
                     rule_idx as usize,
                     specificity,
-                    &rules[rule_idx as usize].rule,
+                    &rules[rule_idx as usize],
                 );
             }
         }
@@ -5370,26 +5485,40 @@ fn debug_matches_selector<'gc>(
     matches_selector(selector, 0, None, &check_elem, &mut check_ctx)
 }
 
+/// The winning `@keyframes` named `name` within one TreeScope: higher cascade
+/// layer order beats lower (unlayered beats all explicit layers), and within
+/// the same layer the later rule wins (CSS Cascade 5 § 6.4.4; Blink's
+/// `ScopedStyleResolver::AddKeyframeRules`).
+fn find_keyframes_in_scope(indexes: &[ScopedIndex], name: &str) -> Option<Arc<css::KeyframesRule>> {
+    let mut best: Option<(u16, usize, &Arc<css::KeyframesRule>)> = None;
+    for (index_pos, entry) in indexes.iter().enumerate() {
+        let map = entry.layer_map.as_deref();
+        for active in entry.index.set.keyframes_for(name) {
+            let layer = CascadeLayerMap::map_layer(map, active.local_layer);
+            if best.is_none_or(|(best_layer, best_pos, _)| {
+                (layer, index_pos) >= (best_layer, best_pos)
+            }) {
+                best = Some((layer, index_pos, &active.rule));
+            }
+        }
+    }
+    best.map(|(_, _, rule)| Arc::clone(rule))
+}
+
 /// The `@keyframes` named `name` that `element`'s `animation-name` finds,
 /// of `shadow`'s scopes and the document's indexes (`author`): its own
 /// shadow tree's (for its `:host` rules), then its tree scope's and those
-/// around it, out to the document's; the last sheet's first (css-scoping's
-/// tree-scoped names).
+/// around it, out to the document's; within each scope, by cascade layer order
+/// then declaration order (css-scoping's tree-scoped names + css-cascade 5).
 fn find_keyframes<'gc>(
     cx: &Cx<'_, 'gc>,
     shadow: &ShadowScopes,
-    author: &[(PinnedRuleIndex, usize)],
+    author: &[ScopedIndex],
     element: NodeRef<'gc>,
     name: &str,
 ) -> Option<Arc<css::KeyframesRule>> {
-    let in_scope = |root: NodeRef<'gc>| {
-        shadow
-            .get(cx.node_id(root))?
-            .indexes
-            .iter()
-            .rev()
-            .find_map(|(index, _)| Some(index.set.keyframes(name)?.0.clone()))
-    };
+    let in_scope =
+        |root: NodeRef<'gc>| find_keyframes_in_scope(&shadow.get(cx.node_id(root))?.indexes, name);
     if let Some(found) = cx.shadow_root(element).and_then(in_scope) {
         return Some(found);
     }
@@ -5402,11 +5531,7 @@ fn find_keyframes<'gc>(
             .shadow_host(root)
             .and_then(|host| cx.containing_shadow_root(host));
     }
-    // The later index's, of two with one name (as in one index).
-    author
-        .iter()
-        .rev()
-        .find_map(|(index, _)| Some(index.set.keyframes(name)?.0.clone()))
+    find_keyframes_in_scope(author, name)
 }
 
 /// Whether `element` is its document's root element.

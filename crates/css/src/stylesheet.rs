@@ -1,9 +1,9 @@
 //! Parsing stylesheets and declaration blocks with `cssparser`.
 //!
 //! Style rules, the conditional group rules `@media` and `@supports` with
-//! the rules in them, and `@keyframes` with its keyframes are kept; every
-//! other at-rule (`@font-face`, `@import`, ...) is dropped, as is a rule
-//! whose selector we can't parse.
+//! the rules in them, `@layer` block and statement rules, and `@keyframes`
+//! with its keyframes are kept; every other at-rule (`@font-face`,
+//! `@import`, ...) is dropped, as is a rule whose selector we can't parse.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use computed_style::AnimationName;
 
 use crate::animation::{animation_name_to_css, is_reserved};
 use crate::css_url_data::UrlContext;
-use crate::inspector::{Recorder, SourceRuleKind};
+use crate::inspector::{Recorder, SourceRule, SourceRuleKind};
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::properties::{DeclarationError, LonghandId, Shorthand};
 use crate::property_set::{CssPropertyValueSet, PropertyValue, parse_property};
@@ -54,9 +54,67 @@ pub enum CssRule {
     Style(Arc<StyleRule>),
     Media(Arc<MediaRule>),
     Supports(Arc<SupportsRule>),
+    LayerBlock(Arc<LayerBlockRule>),
+    LayerStatement(Arc<LayerStatementRule>),
     Keyframes(Arc<KeyframesRule>),
     /// Only ever one of a `@keyframes`' rules.
     Keyframe(Arc<KeyframeRule>),
+}
+
+/// A dot-separated `<layer-name>`: `<ident> [ '.' <ident> ]*` (CSS Cascade 5
+/// § 6.4.1). Each segment is stored unescaped as parsed; serialization escapes
+/// each segment as a CSS identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LayerName(Box<[Arc<str>]>);
+
+impl LayerName {
+    pub fn segments(&self) -> &[Arc<str>] {
+        &self.0
+    }
+
+    pub fn write_css(&self, out: &mut String) {
+        for (i, segment) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push('.');
+            }
+            let _ = cssparser::serialize_identifier(segment, out);
+        }
+    }
+
+    pub fn to_css_string(&self) -> String {
+        let mut out = String::new();
+        self.write_css(&mut out);
+        out
+    }
+}
+
+/// `@layer <name>? { ... }` (Blink's `StyleRuleLayerBlock`).
+pub struct LayerBlockRule {
+    /// `None` for an anonymous `@layer { ... }` block.
+    pub name: Option<LayerName>,
+    pub rules: Vec<CssRule>,
+}
+
+impl LayerBlockRule {
+    /// `CSSLayerBlockRule.name`: serialized layer name, or `""` for an
+    /// anonymous layer.
+    pub fn name_text(&self) -> String {
+        self.name
+            .as_ref()
+            .map_or_else(String::new, LayerName::to_css_string)
+    }
+}
+
+/// `@layer <name>, ...;` (Blink's `StyleRuleLayerStatement`).
+pub struct LayerStatementRule {
+    pub names: Box<[LayerName]>,
+}
+
+impl LayerStatementRule {
+    /// `CSSLayerStatementRule.nameList`: each layer name serialized in order.
+    pub fn name_list(&self) -> Vec<String> {
+        self.names.iter().map(LayerName::to_css_string).collect()
+    }
 }
 
 /// `@media` (Blink's `StyleRuleMedia`): its rules apply while its queries
@@ -137,16 +195,34 @@ impl CssRule {
             (Self::Style(a), Self::Style(b)) => Arc::ptr_eq(a, b),
             (Self::Media(a), Self::Media(b)) => Arc::ptr_eq(a, b),
             (Self::Supports(a), Self::Supports(b)) => Arc::ptr_eq(a, b),
+            (Self::LayerBlock(a), Self::LayerBlock(b)) => Arc::ptr_eq(a, b),
+            (Self::LayerStatement(a), Self::LayerStatement(b)) => Arc::ptr_eq(a, b),
             (Self::Keyframes(a), Self::Keyframes(b)) => Arc::ptr_eq(a, b),
             (Self::Keyframe(a), Self::Keyframe(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 
-    /// The style rule it is; `None` for a group rule.
+    /// The style rule it is; `None` for any other rule.
     pub fn as_style(&self) -> Option<&Arc<StyleRule>> {
         match self {
             Self::Style(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The layer block rule it is; `None` for any other rule.
+    pub fn as_layer_block(&self) -> Option<&Arc<LayerBlockRule>> {
+        match self {
+            Self::LayerBlock(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The layer statement rule it is; `None` for any other rule.
+    pub fn as_layer_statement(&self) -> Option<&Arc<LayerStatementRule>> {
+        match self {
+            Self::LayerStatement(rule) => Some(rule),
             _ => None,
         }
     }
@@ -163,6 +239,26 @@ impl CssRule {
             Self::Supports(rule) => {
                 let mut out = format!("@supports {}", rule.condition);
                 write_child_rules(&rule.rules, &mut out);
+                out
+            }
+            Self::LayerBlock(rule) => {
+                let mut out = String::from("@layer");
+                if let Some(name) = &rule.name {
+                    out.push(' ');
+                    name.write_css(&mut out);
+                }
+                write_child_rules(&rule.rules, &mut out);
+                out
+            }
+            Self::LayerStatement(rule) => {
+                let mut out = String::from("@layer ");
+                for (i, name) in rule.names.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    name.write_css(&mut out);
+                }
+                out.push(';');
                 out
             }
             // Blink's `CSSKeyframesRule::cssText`: ` { ` and a line break,
@@ -186,19 +282,24 @@ impl CssRule {
     /// A conditional group rule's `conditionText`; `None` for any other.
     pub fn condition_text(&self) -> Option<String> {
         match self {
-            Self::Style(_) | Self::Keyframes(_) | Self::Keyframe(_) => None,
+            Self::Style(_)
+            | Self::LayerBlock(_)
+            | Self::LayerStatement(_)
+            | Self::Keyframes(_)
+            | Self::Keyframe(_) => None,
             Self::Media(rule) => Some(rule.media.to_css()),
             Self::Supports(rule) => Some(rule.condition.clone()),
         }
     }
 
     /// A grouping rule's rules, or a `@keyframes`' keyframes; `None` for a
-    /// style rule or a keyframe.
+    /// style rule, a layer statement rule, or a keyframe.
     pub fn child_rules(&self) -> Option<&[CssRule]> {
         match self {
-            Self::Style(_) | Self::Keyframe(_) => None,
+            Self::Style(_) | Self::LayerStatement(_) | Self::Keyframe(_) => None,
             Self::Media(rule) => Some(&rule.rules),
             Self::Supports(rule) => Some(&rule.rules),
+            Self::LayerBlock(rule) => Some(&rule.rules),
             Self::Keyframes(rule) => Some(&rule.rules),
         }
     }
@@ -207,10 +308,12 @@ impl CssRule {
     ///
     /// # Panics
     ///
-    /// If it is a style rule or a keyframe.
+    /// If it is not a grouping rule or `@keyframes`.
     pub fn with_child_rules(&self, rules: Vec<CssRule>) -> CssRule {
         match self {
-            Self::Style(_) | Self::Keyframe(_) => panic!("a style rule or keyframe has no rules"),
+            Self::Style(_) | Self::LayerStatement(_) | Self::Keyframe(_) => {
+                panic!("rule has no child rules")
+            }
             Self::Keyframes(rule) => Self::Keyframes(Arc::new(KeyframesRule {
                 name: rule.name.clone(),
                 rules,
@@ -222,6 +325,10 @@ impl CssRule {
             Self::Supports(rule) => Self::Supports(Arc::new(SupportsRule {
                 condition: rule.condition.clone(),
                 supported: rule.supported,
+                rules,
+            })),
+            Self::LayerBlock(rule) => Self::LayerBlock(Arc::new(LayerBlockRule {
+                name: rule.name.clone(),
                 rules,
             })),
         }
@@ -633,6 +740,11 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
                 resolve_rule_urls(&mut rules, base);
                 *rule = rule.with_child_rules(rules);
             }
+            CssRule::LayerBlock(layer) if has_unresolved_urls(&layer.rules) => {
+                let mut rules = layer.rules.clone();
+                resolve_rule_urls(&mut rules, base);
+                *rule = rule.with_child_rules(rules);
+            }
             CssRule::Keyframes(keyframes) if has_unresolved_urls(&keyframes.rules) => {
                 let mut rules = keyframes.rules.clone();
                 resolve_rule_urls(&mut rules, base);
@@ -650,6 +762,8 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
         CssRule::Keyframe(keyframe) => keyframe.block.has_unresolved_urls(),
         CssRule::Media(media) => has_unresolved_urls(&media.rules),
         CssRule::Supports(supports) => has_unresolved_urls(&supports.rules),
+        CssRule::LayerBlock(layer) => has_unresolved_urls(&layer.rules),
+        CssRule::LayerStatement(_) => false,
         CssRule::Keyframes(keyframes) => has_unresolved_urls(&keyframes.rules),
     })
 }
@@ -716,7 +830,8 @@ impl Stylesheet {
                     CssRule::Style(rule) => return Some(rule),
                     CssRule::Media(media) => stack.push(media.rules.iter()),
                     CssRule::Supports(supports) => stack.push(supports.rules.iter()),
-                    CssRule::Keyframes(_) | CssRule::Keyframe(_) => {}
+                    CssRule::LayerBlock(layer) => stack.push(layer.rules.iter()),
+                    CssRule::LayerStatement(_) | CssRule::Keyframes(_) | CssRule::Keyframe(_) => {}
                 }
             }
         })
@@ -842,11 +957,14 @@ enum AtRulePrelude {
     Media(MediaQueryList),
     /// The condition as written, and whether it holds.
     Supports(String, bool),
+    /// Zero names (`@layer { ... }`), one name (block or statement), or
+    /// multiple names (statement only; rejected in `parse_block`).
+    Layer(Vec<LayerName>),
     /// The name.
     Keyframes(Arc<str>),
 }
 
-/// `@media`, `@supports` and `@keyframes`; every other at-rule is
+/// `@media`, `@supports`, `@layer` and `@keyframes`; every other at-rule is
 /// rejected.
 impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
     type Prelude = AtRulePrelude;
@@ -873,6 +991,19 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 )),
                 Err(_) => Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
             },
+            "layer" => {
+                let names = if input.is_exhausted() {
+                    Vec::new()
+                } else {
+                    input
+                        .parse_comma_separated(parse_layer_name)
+                        .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?
+                };
+                if let Some(recorder) = self.recorder.as_deref_mut() {
+                    recorder.prelude_end = input.position().byte_index();
+                }
+                Ok(AtRulePrelude::Layer(names))
+            },
             "keyframes" => {
                 let name = parse_keyframes_name(input)
                     .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?;
@@ -882,12 +1013,42 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
         }
     }
 
+    fn rule_without_block(
+        &mut self,
+        prelude: Self::Prelude,
+        _: &ParserState,
+    ) -> Result<Self::AtRule, ()> {
+        let AtRulePrelude::Layer(names) = prelude else {
+            return Err(());
+        };
+        if names.is_empty() {
+            return Err(());
+        }
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.done = Some(SourceRule {
+                kind: SourceRuleKind::LayerStatement,
+                prelude: recorder.prelude_start..recorder.prelude_end,
+                selectors: Vec::new(),
+                block: recorder.prelude_end..recorder.prelude_end,
+                rules: Vec::new(),
+            });
+        }
+        Ok(CssRule::LayerStatement(Arc::new(LayerStatementRule {
+            names: names.into_boxed_slice(),
+        })))
+    }
+
     fn parse_block<'t>(
         &mut self,
         prelude: Self::Prelude,
         _: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+        if let AtRulePrelude::Layer(names) = &prelude
+            && names.len() > 1
+        {
+            return Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid));
+        }
         let start = input.position().byte_index();
         if let AtRulePrelude::Keyframes(name) = prelude {
             let (rules, source) = match self.recorder.as_deref_mut() {
@@ -914,7 +1075,9 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 let mut source = recorder.rule(
                     match prelude {
                         AtRulePrelude::Media(_) => SourceRuleKind::Media,
-                        _ => SourceRuleKind::Supports,
+                        AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
+                        AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
+                        AtRulePrelude::Keyframes(_) => unreachable!("parsed above"),
                     },
                     start,
                     start,
@@ -945,9 +1108,42 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                     rules,
                 }))
             }
+            AtRulePrelude::Layer(mut names) => CssRule::LayerBlock(Arc::new(LayerBlockRule {
+                name: names.pop(),
+                rules,
+            })),
             AtRulePrelude::Keyframes(_) => unreachable!("parsed above"),
         })
     }
+}
+
+/// `<layer-name>`: `<ident> [ '.' <ident> ]*` with no whitespace or comments
+/// around `.` (CSS Cascade 5 § 6.4.1; Blink's `ConsumeLayerName`).
+fn parse_layer_name<'i>(input: &mut Parser<'i, '_>) -> Result<LayerName, ParseError<'i, ()>> {
+    let location = input.current_source_location();
+    let first = input
+        .expect_ident()
+        .map_err(|_| location.new_custom_error(()))?;
+    let mut segments: Vec<Arc<str>> = vec![Arc::from(&**first)];
+    loop {
+        let state = input.state();
+        match input.next_including_whitespace_and_comments() {
+            Ok(cssparser::Token::Delim('.')) => {
+                let seg_loc = input.current_source_location();
+                match input.next_including_whitespace_and_comments() {
+                    Ok(cssparser::Token::Ident(ident)) => {
+                        segments.push(Arc::from(&**ident));
+                    }
+                    _ => return Err(seg_loc.new_custom_error(())),
+                }
+            }
+            _ => {
+                input.reset(&state);
+                break;
+            }
+        }
+    }
+    Ok(LayerName(segments.into_boxed_slice()))
 }
 
 /// `<keyframes-name>`: a `<custom-ident>` (not `none`) or a string, not
@@ -1200,5 +1396,100 @@ impl<'i> RuleBodyItemParser<'i, (), DeclarationError> for DeclarationListParser<
 
     fn parse_qualified(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    #[test]
+    fn layer_parsing_serialization_validation_and_urls() {
+        let base = url::Url::parse("https://example.com/dir/page.html").unwrap();
+        let contents = StyleSheetContents::parse(
+            "@layer a, b.c;\n\
+             @layer a { .x { background-image: url(bg.png); } }\n\
+             @layer { .y { color: green; } }\n\
+             @layer \\66 oo.bar\\ baz {}\n\
+             @layer;\n\
+             @layer a, b {}\n\
+             @layer 123 {}\n\
+             @layer foo.123 {}\n\
+             @layer - {}\n\
+             @layer a . b;\n\
+             @layer a. b;\n\
+             @layer a/*c*/.b;\n\
+             @layer a./*c*/b;\n\
+             @layer .a;\n\
+             @layer a.;\n\
+             @layer a..b;\n\
+             @layer a,;\n\
+             @media all;",
+            Some(UrlContext::new(base, "https://example.com/dir/page.html")),
+        );
+        assert_eq!(contents.rules().len(), 4);
+        assert_eq!(contents.rules()[0].css_text(), "@layer a, b.c;");
+        assert_eq!(
+            contents.rules()[0]
+                .as_layer_statement()
+                .unwrap()
+                .name_list(),
+            ["a", "b.c"]
+        );
+        assert!(contents.rules()[0].child_rules().is_none());
+        assert!(contents.rules()[0].condition_text().is_none());
+
+        assert_eq!(
+            contents.rules()[1].as_layer_block().unwrap().name_text(),
+            "a"
+        );
+        assert!(
+            !contents.rules()[1].as_layer_block().unwrap().rules[0]
+                .as_style()
+                .unwrap()
+                .block
+                .has_unresolved_urls()
+        );
+        assert_eq!(
+            contents.rules()[1].css_text(),
+            "@layer a {\n  .x { background-image: url(\"bg.png\"); }\n}"
+        );
+        assert_eq!(
+            contents.rules()[2].as_layer_block().unwrap().name_text(),
+            ""
+        );
+        assert_eq!(
+            contents.rules()[2].css_text(),
+            "@layer {\n  .y { color: green; }\n}"
+        );
+        assert_eq!(
+            contents.rules()[3].as_layer_block().unwrap().name_text(),
+            "foo.bar\\ baz"
+        );
+        assert_eq!(contents.rules()[3].css_text(), "@layer foo.bar\\ baz {\n}");
+
+        // `insert_rule` accepts statement without trailing semicolon and rejects invalid forms.
+        let inserted = contents.insert_rule("@layer first, second", 0).unwrap();
+        assert_eq!(inserted.rules()[0].css_text(), "@layer first, second;");
+        assert!(contents.insert_rule("@layer;", 0).is_err());
+        assert!(contents.insert_rule("@layer a, b {}", 0).is_err());
+
+        // Grouping operations on `LayerBlock` work and preserve `same()`.
+        let block = &contents.rules()[2];
+        assert!(block.same(block));
+        let edited = block.insert_rule(".z { color: red; }", 1).unwrap();
+        assert_eq!(edited.child_rules().unwrap().len(), 2);
+        let deleted = edited.delete_rule(0).unwrap();
+        assert_eq!(deleted.child_rules().unwrap().len(), 1);
+
+        // `Stylesheet::style_rules` descends into `LayerBlock` and skips `LayerStatement`.
+        let mut log = ParseLog::default();
+        let sheet = Stylesheet::parse(
+            "@layer a, b; @layer a { .one {} @layer b { .two {} } }",
+            Origin::Author,
+            &mut log,
+        );
+        let sels: Vec<String> = sheet.style_rules().map(|r| r.selector_text()).collect();
+        assert_eq!(sels, [".one", ".two"]);
     }
 }
