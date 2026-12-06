@@ -38,6 +38,9 @@ fn run(html: &str, adopted: &[&str], linear: bool) -> (Vec<Styled>, usize) {
         });
         out
     });
+    if !linear {
+        assert_eq!(engine.fallback_selectors_for_testing(), 0);
+    }
     (styles, engine.matched_selectors_for_testing())
 }
 
@@ -259,9 +262,9 @@ fn few_selectors_are_matched() {
         ),
         0
     );
-    // The rightmost compound's: `.x .cN` is handled by `EasySelector` (0 full
-    // matches); with `:not(.z)`, `StyleBloom` still passes over it when no
-    // ancestor has class `x` and narrows to 1 when one does.
+    // `StyleBloom` passes over `.x .cN` when no ancestor has class `x` (0
+    // matched) and narrows to 1 bytecode evaluation when `<section class=x>` is
+    // present (with 0 `selectors::matching` fallbacks).
     assert_eq!(
         extra_matched(&thousand(&|n| format!(".x .c{n} {{ width: 1px }}")), body),
         0
@@ -271,7 +274,7 @@ fn few_selectors_are_matched() {
             &thousand(&|n| format!(".x .c{n} {{ width: 1px }}")),
             "<section class=x><div class=c7></div></section>"
         ),
-        0
+        1
     );
     assert_eq!(
         extra_matched(
@@ -296,15 +299,15 @@ fn few_selectors_are_matched() {
         0
     );
     // A class's case doesn't matter to the buckets; classes that differ
-    // only in case look in the bucket once. When `c7` precedes `C7`, `.C7`
-    // cannot short-circuit on `c7` and runs one full match; when `C7` comes
-    // first, it is covered directly.
+    // only in case look in the bucket once, and `eval_covered` resolves
+    // single-class `.C7` directly from `keys.classes` in either order (0 full
+    // selector evaluations).
     assert_eq!(
         extra_matched(
             &thousand(&|n| format!(".C{n} {{ width: 1px }}")),
             "<div class='c7 C7'></div>"
         ),
-        1
+        0
     );
     assert_eq!(
         extra_matched(
@@ -743,10 +746,8 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
         <svg><clipPath><rect id=bar class=bar></rect></clipPath></svg>
         <div class=box><span id=item class=item></span></div>
     ";
-    // Zero full `matches_selector` calls for all of these easy rules!
-    assert_eq!(extra_matched(css, body), 0);
-
-    // Standards mode parity with linear matching.
+    // Standards mode parity with linear matching (and zero `selectors::matching`
+    // fallbacks, asserted inside `run`).
     let std_styles = same_as_linear(&format!("<!DOCTYPE html><style>{css}</style>{body}"), &[]);
     assert_eq!(style(&std_styles, "c").box_data.width, px(10.0));
     assert_eq!(style(&std_styles, "c").box_data.height, px(11.0));
@@ -768,7 +769,7 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
 
     // Shadow tree boundary: light-DOM `.outer` above the host must NOT match
     // `.outer .inner` inside the shadow tree, while `.in-shadow > .inner` inside
-    // the shadow tree DOES match. Also verify UA `hgroup > p` (`EasyOp::HtmlNamespace`)
+    // the shadow tree DOES match. Also verify UA `hgroup > p` (`Op::HtmlNamespace`)
     // matches HTML `<hgroup><p>` (zeroing margin) but NOT SVG `<hgroup><p>`.
     let mut page = Page::new(
         "<!DOCTYPE html><div class=outer><div id=host></div></div>\
@@ -816,4 +817,499 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
         page.style("svg-hg-p").display,
         computed_style::Display::Inline
     );
+}
+
+#[test]
+fn bytecode_attributes_operators_namespaces_and_attr_bucket() {
+    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let css = "
+        [data-flag] { width: 10px }
+        [data-eq='Foo'] { height: 11px }
+        [data-ci='Foo' i] { width: 12px }
+        [data-cs='Foo' s] { height: 13px }
+        [data-word~='mid'] { width: 14px }
+        [data-dash|='en'] { height: 15px }
+        [data-pre^='ab'] { width: 16px }
+        [data-suf$='yz'] { height: 17px }
+        [data-sub*='klm'] { width: 18px }
+        [viewBox] { width: 19px }
+        [viewBox='0 0 10 10'] { height: 20px }
+        [*|viewBox='0 0 20 20'] { height: 21px }
+    ";
+    let body = "
+        <div id=a1 data-flag></div>
+        <div id=a2 data-eq='Foo' data-cs='Foo'></div>
+        <div id=a3 data-eq='foo' data-cs='foo' data-ci='fOO'></div>
+        <div id=a4 data-word='pre mid post' data-dash='en-US'></div>
+        <div id=a5 data-word='prefix' data-dash='english'></div>
+        <div id=a6 data-pre='abcd' data-suf='wxyz'></div>
+        <div id=a7 data-sub='jklmn'></div>
+        <svg><rect id=s1 viewBox='0 0 10 10'></rect><rect id=s2 viewBox='0 0 20 20'></rect></svg>
+    ";
+    let std_styles = same_as_linear(&format!("<!DOCTYPE html><style>{css}</style>{body}"), &[]);
+    assert_eq!(style(&std_styles, "a1").box_data.width, px(10.0));
+    assert_eq!(style(&std_styles, "a2").box_data.height, px(13.0));
+    assert_eq!(style(&std_styles, "a3").box_data.width, px(12.0));
+    assert_eq!(style(&std_styles, "a3").box_data.height, Size::Auto);
+    assert_eq!(style(&std_styles, "a4").box_data.width, px(14.0));
+    assert_eq!(style(&std_styles, "a4").box_data.height, px(15.0));
+    assert_eq!(style(&std_styles, "a5").box_data.width, Size::Auto);
+    assert_eq!(style(&std_styles, "a5").box_data.height, Size::Auto);
+    assert_eq!(style(&std_styles, "a6").box_data.width, px(16.0));
+    assert_eq!(style(&std_styles, "a6").box_data.height, px(17.0));
+    assert_eq!(style(&std_styles, "a7").box_data.width, px(18.0));
+    assert_eq!(style(&std_styles, "s1").box_data.width, px(19.0));
+    assert_eq!(style(&std_styles, "s1").box_data.height, px(20.0));
+    assert_eq!(style(&std_styles, "s2").box_data.height, px(21.0));
+
+    // Bare attribute bucket narrows 1000 `[data-kN]` rules to 0 when absent and
+    // 1 when present.
+    let attr_rules: String = (0..1000)
+        .map(|n| format!("[data-k{n}] {{ width: 1px }}\n"))
+        .collect();
+    assert_eq!(extra_matched(&attr_rules, "<div data-other=1></div>"), 0);
+    assert_eq!(extra_matched(&attr_rules, "<div data-k7=1></div>"), 1);
+
+    // Author stylesheet without attribute selectors still matches UA `[hidden]`
+    // and `[dir=rtl i]` even when unrelated `data-*` attributes are present.
+    let ua_styles = same_as_linear(
+        "<!DOCTYPE html><style>.plain { width: 5px }</style>\
+         <div id=h class=plain data-x=1 hidden></div>\
+         <div id=r class=plain data-y=2 dir=RTL></div>",
+        &[],
+    );
+    assert_eq!(
+        style(&ua_styles, "h").display,
+        computed_style::Display::None
+    );
+    assert_eq!(
+        style(&ua_styles, "r").rare_inherited.direction,
+        computed_style::Direction::Rtl
+    );
+}
+
+#[test]
+fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
+    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let lp_auto =
+        |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
+    let lp_none =
+        |v| computed_style::LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(v));
+
+    // Quirks mode `:hover` / `:active` quirk: bare `:hover` and `:hover:active`
+    // only match links (`<a href>`/`<area href>`), whereas compound `div:hover`,
+    // `:is(:hover)`, and `:hover::before` match non-links too.
+    let quirks_css = "
+        :hover { width: 10px }
+        :active { height: 11px }
+        div:hover { min-width: 12px }
+        :is(:hover) { max-width: 13px }
+        :hover::before { content: 'h' }
+        :link { min-height: 14px }
+        :any-link { max-height: 15px }
+        :visited { width: 99px }
+        :not(:visited) { margin-top: 2px }
+        :lang(en) { margin-left: 3px }
+        :dir(rtl) { margin-right: 4px }
+        :dir(bogus) { margin-bottom: 99px }
+    ";
+    let html_body = "
+        <div id=d lang=en-US dir=rtl></div>
+        <a id=lnk href='https://example.com'>link</a>
+        <a id=nolnk>plain</a>
+        <area id=ar href='https://example.com'>
+    ";
+
+    // Test both quirks mode (no doctype) and standards mode (`<!DOCTYPE html>`).
+    for (quirks, prefix) in [(true, ""), (false, "<!DOCTYPE html>")] {
+        let mut page = Page::parsed(&format!("{prefix}<style>{quirks_css}</style>{html_body}"));
+        page.with("d", |cx, d| {
+            let doc = cx.document_of(d);
+            cx.set_hover_element(doc, Some(d));
+            cx.set_active_element(doc, Some(d));
+        });
+        page.recalc();
+        assert_eq!(page.engine.fallback_selectors_for_testing(), 0);
+        let d_style = page.style("d");
+        if quirks {
+            assert_eq!(d_style.box_data.width, Size::Auto);
+            assert_eq!(d_style.box_data.height, Size::Auto);
+        } else {
+            assert_eq!(d_style.box_data.width, px(10.0));
+            assert_eq!(d_style.box_data.height, px(11.0));
+        }
+        assert_eq!(d_style.box_data.min_width, lp_auto(12.0));
+        assert_eq!(d_style.box_data.max_width, lp_none(13.0));
+        assert!(page.pseudo("d").and_then(|p| p.before).is_some());
+        assert_eq!(d_style.surround.margin.left, lp_auto(3.0));
+        assert_eq!(d_style.surround.margin.right, lp_auto(4.0));
+        assert_eq!(d_style.surround.margin.bottom, lp_auto(0.0));
+        assert_eq!(d_style.surround.margin.top, lp_auto(2.0));
+
+        // Hover/active on `<a href>` matches even bare `:hover`/`:active` in quirks mode.
+        page.with("lnk", |cx, lnk| {
+            let doc = cx.document_of(lnk);
+            cx.set_hover_element(doc, Some(lnk));
+            cx.set_active_element(doc, Some(lnk));
+        });
+        page.recalc();
+        assert_eq!(page.style("lnk").box_data.width, px(10.0));
+        assert_eq!(page.style("lnk").box_data.height, px(11.0));
+        assert_eq!(page.style("lnk").box_data.min_height, lp_auto(14.0));
+        assert_eq!(page.style("lnk").box_data.max_height, lp_none(15.0));
+        assert_eq!(
+            page.style("nolnk").box_data.min_height,
+            computed_style::LengthPercentageOrAuto::Auto
+        );
+        assert_eq!(page.style("ar").box_data.min_height, lp_auto(14.0));
+
+        // DevTools forced pseudo-classes override real DOM state via cold path.
+        page.with("nolnk", |cx, nolnk| {
+            cx.set_forced_pseudo_classes(
+                nolnk,
+                dom::ForcedPseudoClasses::from_names(["hover", "focus"]),
+            );
+        });
+        page.recalc();
+        if quirks {
+            // Forced `:hover` on non-link `<a>` without `href` still obeys quirks quirk!
+            assert_eq!(page.style("nolnk").box_data.width, Size::Auto);
+        } else {
+            assert_eq!(page.style("nolnk").box_data.width, px(10.0));
+        }
+        assert_eq!(page.style("nolnk").box_data.max_width, lp_none(13.0));
+        assert_eq!(page.engine.fallback_selectors_for_testing(), 0);
+    }
+}
+
+#[test]
+fn bytecode_structural_nth_sibling_backtracking_and_invalidation() {
+    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let lp_auto =
+        |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
+    let lp_none =
+        |v| computed_style::LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(v));
+    let css = "
+        :root { width: 100px }
+        .box:empty { height: 10px }
+        .item:first-child { width: 11px }
+        .item:last-child { height: 12px }
+        .solo:only-child { width: 13px }
+        .item:nth-child(2n) { min-width: 14px }
+        .item:nth-last-child(2) { min-height: 15px }
+        span:nth-of-type(2) { width: 16px }
+        span:nth-last-of-type(1) { height: 17px }
+        em:only-of-type { width: 18px }
+        .item:nth-child(2 of .hit) { max-width: 19px }
+        .item:nth-last-child(1 of .hit) { max-height: 20px }
+        .a > .b ~ .c { width: 21px }
+        .a1 > .b1 > .c1 .d1 { width: 24px }
+        .p + .q .leaf { height: 22px }
+        .hover-parent:hover .hover-child { width: 23px }
+    ";
+    let body = "
+        <div id=empty class=box><!-- comment only --></div>
+        <div id=nonempty class=box>text</div>
+        <div id=list>
+            <p id=i1 class='item hit'></p>
+            <span id=i2 class=item></span>
+            <span id=i3 class='item hit'></span>
+            <em id=i4 class=item></em>
+        </div>
+        <div><b id=solo class=solo></b></div>
+        <div class=a><i class=b></i><b></b><u id=sib class=c></u></div>
+        <div class=a1><div class=b1><div class=c1><div class=nope><div class=b1><div class=c1><span id=deep-bt class=d1></span></div></div></div></div></div></div>
+        <div class=p></div><div class=q><span id=leaf class=leaf></span></div>
+        <div id=hp class=hover-parent><span id=hc class=hover-child></span></div>
+    ";
+    let std_styles = same_as_linear(&format!("<!DOCTYPE html><style>{css}</style>{body}"), &[]);
+    assert_eq!(style(&std_styles, "empty").box_data.height, px(10.0));
+    assert_eq!(style(&std_styles, "nonempty").box_data.height, Size::Auto);
+    assert_eq!(style(&std_styles, "i1").box_data.width, px(11.0));
+    assert_eq!(style(&std_styles, "i2").box_data.min_width, lp_auto(14.0));
+    assert_eq!(style(&std_styles, "i3").box_data.min_height, lp_auto(15.0));
+    assert_eq!(style(&std_styles, "i3").box_data.width, px(16.0));
+    assert_eq!(style(&std_styles, "i3").box_data.height, px(17.0));
+    assert_eq!(style(&std_styles, "i3").box_data.max_width, lp_none(19.0));
+    assert_eq!(style(&std_styles, "i3").box_data.max_height, lp_none(20.0));
+    assert_eq!(style(&std_styles, "i4").box_data.width, px(18.0));
+    assert_eq!(style(&std_styles, "i4").box_data.height, px(12.0));
+    assert_eq!(style(&std_styles, "solo").box_data.width, px(13.0));
+    assert_eq!(style(&std_styles, "sib").box_data.width, px(21.0));
+    assert_eq!(style(&std_styles, "deep-bt").box_data.width, px(24.0));
+    assert_eq!(style(&std_styles, "leaf").box_data.height, px(22.0));
+
+    // Verify `DomSink` recorded selector flags and state dependencies so dynamic
+    // mutations invalidate `:empty`, `:nth-child(of S)`, and `:hover`.
+    let mut page = Page::new(&format!("<!DOCTYPE html><style>{css}</style>{body}"));
+    assert_eq!(page.style("empty").box_data.height, px(10.0));
+    page.with("empty", |cx, empty| {
+        let doc = cx.owner_document(empty).unwrap();
+        let text = cx.create_text(doc, "now non-empty");
+        cx.append_child(empty, text).unwrap();
+    });
+    page.recalc();
+    assert_eq!(page.style("empty").box_data.height, Size::Auto);
+
+    // Prepending a `.hit` item shifts `#i1` to `2 of .hit` and clears `:first-child`.
+    page.with("list", |cx, list| {
+        let doc = cx.owner_document(list).unwrap();
+        let inserted = cx.create_element(doc, dom::QualName::html("p"));
+        cx.set_attribute(inserted, "class", "item hit");
+        let first = cx.first_child(list);
+        cx.insert(list, inserted, first);
+    });
+    page.recalc();
+    assert_eq!(page.style("i1").box_data.width, Size::Auto);
+    assert_eq!(page.style("i1").box_data.max_width, lp_none(19.0));
+
+    // Hovering `#hp` invalidates `.hover-child` via `DomSink`'s state dependency.
+    assert_eq!(page.style("hc").box_data.width, Size::Auto);
+    page.with("hp", |cx, hp| {
+        cx.set_hover_element(cx.document_of(hp), Some(hp));
+    });
+    page.recalc();
+    assert_eq!(page.style("hc").box_data.width, px(23.0));
+    assert_eq!(page.engine.fallback_selectors_for_testing(), 0);
+}
+
+#[test]
+fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
+    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let lp_auto =
+        |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
+
+    // Two separate `RuleIndex`es (sheet 1 exceeds `LARGE_SHEET_RULES = 512` so
+    // it forms its own index) both use `:has(...)` (rel_idx = 0) and
+    // `:nth-child(of S)` (selectors_list = 0), so `MatchCaches` must isolate
+    // entries by `store_addr`.
+    let padding: String = (0..520)
+        .map(|n| format!(".pad-{n} {{ width: 1px }}\n"))
+        .collect();
+    let html = format!(
+        "<!DOCTYPE html>
+        <style>
+            {padding}
+            .card:has(> .badge) {{ width: 30px }}
+            .card:has(.deep) {{ height: 31px }}
+            .card:has(+ .next) {{ min-width: 32px }}
+            .card:has(~ .later) {{ min-height: 33px }}
+            .card:has(+ .next .nested) {{ margin-top: 5px }}
+            .item:nth-child(1 of .k1) {{ width: 41px }}
+            .btn.active {{ height: 42px }}
+            #MyId {{ width: 43px }}
+            #MyId.on {{ height: 44px }}
+            :is(ul, ol) {{ margin-left: 6px }}
+            div, .dup {{ width: 45px }}
+            li::marker {{ color: rgb(255, 0, 0) }}
+            div::marker {{ color: rgb(0, 255, 0) }}
+            ::selection {{ color: rgb(0, 0, 255) }}
+            ::selection:window-inactive {{ background-color: rgb(1, 2, 3) }}
+        </style>
+        <style>
+            .card:has(> .other-badge) {{ width: 99px }}
+            .item:nth-child(2 of .k2) {{ height: 46px }}
+        </style>
+        <div id=c1 class=card><span class=badge><i class=deep></i></span></div>
+        <div class=next><b class=nested></b></div>
+        <div class=later></div>
+        <div>
+            <span class='item k2'></span>
+            <span id=k12 class='item k1 k2'></span>
+        </div>
+        <div id=mixed1 class='BTN btn active'></div>
+        <div id=mixed2 class='BTN active'></div>
+        <div id=MyId class=on></div>
+        <ul id=ul><li id=li>item</li></ul>
+        <div id=not-li>plain</div>
+        <div id=as-li style='display: list-item'>item</div>
+        <div id=dup class=dup></div>
+    "
+    );
+    let std_styles = same_as_linear(&html, &[]);
+    assert_eq!(style(&std_styles, "c1").box_data.width, px(30.0));
+    assert_eq!(style(&std_styles, "c1").box_data.height, px(31.0));
+    assert_eq!(style(&std_styles, "c1").box_data.min_width, lp_auto(32.0));
+    assert_eq!(style(&std_styles, "c1").box_data.min_height, lp_auto(33.0));
+    assert_eq!(style(&std_styles, "c1").surround.margin.top, lp_auto(5.0));
+    assert_eq!(style(&std_styles, "k12").box_data.width, px(41.0));
+    assert_eq!(style(&std_styles, "k12").box_data.height, px(46.0));
+    assert_eq!(style(&std_styles, "mixed1").box_data.height, px(42.0));
+    assert_eq!(style(&std_styles, "mixed2").box_data.height, Size::Auto);
+    assert_eq!(style(&std_styles, "MyId").box_data.width, px(43.0));
+    assert_eq!(style(&std_styles, "MyId").box_data.height, px(44.0));
+    assert_eq!(style(&std_styles, "ul").surround.margin.left, lp_auto(6.0));
+    assert_eq!(style(&std_styles, "dup").box_data.width, px(45.0));
+
+    // Quirks mode parity for `Covered::Id`, `SkipKey::Id`, and `SkipKey::LowerClass`:
+    // `#other.on` must NOT falsely match `#MyId.on` even when its `element_bloom`
+    // is saturated so `subject_bloom` passes and reaches `can_skip_first_op`.
+    let bloom_fill: String = (0..120).map(|n| format!(" bf{n}")).collect();
+    let quirks_html = format!(
+        "
+        <style>
+            #MyId {{ width: 43px }}
+            #MyId.on {{ height: 44px }}
+            .btn.active {{ min-width: 50px }}
+        </style>
+        <div id=myid class='on BTN active'></div>
+        <div id=other class='on{bloom_fill}'></div>
+    "
+    );
+    let quirks_styles = same_as_linear(&quirks_html, &[]);
+    assert_eq!(style(&quirks_styles, "myid").box_data.width, px(43.0));
+    assert_eq!(style(&quirks_styles, "myid").box_data.height, px(44.0));
+    assert_eq!(
+        style(&quirks_styles, "myid").box_data.min_width,
+        lp_auto(50.0)
+    );
+    assert_eq!(style(&quirks_styles, "other").box_data.height, Size::Auto);
+
+    // Deferred `::marker`, `::selection` + `:window-inactive`, and `explain()` parity.
+    let mut page = Page::new(&html);
+    assert!(page.pseudo("not-li").and_then(|p| p.marker).is_none());
+    assert!(page.pseudo("not-li").and_then(|p| p.before).is_none());
+    assert_eq!(
+        page.pseudo("li").and_then(|p| p.marker).unwrap().color,
+        gfx::Color::rgba(255, 0, 0, 255)
+    );
+    assert_eq!(
+        page.pseudo("as-li").and_then(|p| p.marker).unwrap().color,
+        gfx::Color::rgba(0, 255, 0, 255)
+    );
+    // `explain()` still reports `li::marker` even though normal cascade defers it.
+    let explained = {
+        let Page {
+            dom,
+            document,
+            engine,
+            ..
+        } = &mut page;
+        dom.read(|cx| {
+            let li = crate::find(cx, document.get(cx.gc), "li").expect("no #li");
+            engine.explain(cx, li).unwrap()
+        })
+    };
+    assert!(
+        explained.pseudo[2]
+            .iter()
+            .any(|r| r.origin == css::stylesheet::Origin::Author)
+    );
+    // `::selection` applies and responds to `:window-inactive`.
+    let sel_active = page
+        .style("not-li")
+        .rare_inherited
+        .highlight
+        .as_ref()
+        .unwrap()
+        .color;
+    assert_eq!(
+        sel_active,
+        computed_style::StyleColor::Rgba(gfx::Color::rgba(0, 0, 255, 255))
+    );
+    page.with_document(|cx, doc| {
+        if let Some(win) = cx.window_of(doc) {
+            cx.set_page_focused(win, false);
+        }
+    });
+    page.recalc();
+    let sel_inactive = page
+        .style("not-li")
+        .rare_inherited
+        .highlight
+        .as_ref()
+        .unwrap()
+        .background_color;
+    assert_eq!(
+        sel_inactive,
+        computed_style::StyleColor::Rgba(gfx::Color::rgba(1, 2, 3, 255))
+    );
+    assert_eq!(page.engine.fallback_selectors_for_testing(), 0);
+}
+
+#[test]
+fn bytecode_shadow_host_slotted_parts_and_namespaced_attrs_zero_fallback() {
+    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let mut page = Page::new(
+        "<!DOCTYPE html>
+        <style>
+            [*|flag] { width: 11px }
+            [|flag] { min-width: 99px }
+            [*|k='val'] { height: 12px }
+            input::placeholder { color: rgb(10, 20, 30) }
+        </style>
+        <div id=ns></div>
+        <div id=nons flag=1></div>
+        <input id=inp placeholder='hi'>
+        <div id=host class=active><span id=slotted class=item></span></div>",
+    );
+    page.with("ns", |cx, ns| {
+        cx.set_attribute_ns(
+            ns,
+            dom::QualName {
+                namespace: Some("urn:test"),
+                prefix: None,
+                local: "flag",
+            },
+            "1",
+        );
+        cx.set_attribute_ns(
+            ns,
+            dom::QualName {
+                namespace: Some("urn:test"),
+                prefix: None,
+                local: "k",
+            },
+            "val",
+        );
+    });
+    page.with("host", |cx, host| {
+        crate::attach_shadow(
+            cx,
+            host,
+            "<style>
+                :host { width: 20px }
+                :host(.active) { height: 21px }
+                :host::before { content: 'h' }
+                :host::selection { color: rgb(40, 50, 60) }
+                :host > .child { width: 22px }
+                slot.s::slotted(.item) { width: 23px }
+                ::slotted(.item)::before { content: 's' }
+                div:host(.active) { min-width: 99px }
+            </style>
+            <div id=child class=child></div>
+            <slot class=s></slot>",
+        );
+    });
+    page.recalc();
+    assert_eq!(page.style("ns").box_data.width, px(11.0));
+    assert_eq!(
+        page.style("ns").box_data.min_width,
+        computed_style::LengthPercentageOrAuto::Auto
+    );
+    assert_eq!(page.style("ns").box_data.height, px(12.0));
+    assert_eq!(
+        page.style("nons").box_data.min_width,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(99.0))
+    );
+    assert_eq!(page.style("host").box_data.width, px(20.0));
+    assert_eq!(page.style("host").box_data.height, px(21.0));
+    assert_eq!(
+        page.style("host").box_data.min_width,
+        computed_style::LengthPercentageOrAuto::Auto
+    );
+    assert!(page.pseudo("host").and_then(|p| p.before).is_some());
+    assert_eq!(
+        page.style("host")
+            .rare_inherited
+            .highlight
+            .as_ref()
+            .unwrap()
+            .color,
+        computed_style::StyleColor::Rgba(gfx::Color::rgba(40, 50, 60, 255))
+    );
+    assert_eq!(page.style("child").box_data.width, px(22.0));
+    assert_eq!(page.style("slotted").box_data.width, px(23.0));
+    assert!(page.pseudo("slotted").and_then(|p| p.before).is_some());
+    assert_eq!(page.engine.fallback_selectors_for_testing(), 0);
 }

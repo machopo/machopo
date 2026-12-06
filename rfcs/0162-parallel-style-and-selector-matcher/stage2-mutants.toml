@@ -1,0 +1,565 @@
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "matching::"]
+timeout = 180
+
+# --- crates/style/src/matcher.rs ---
+
+[[mutant]]
+name = "matcher: skip_first off-by-one disables skipping"
+file = "crates/style/src/matcher.rs"
+from = '''    let pos = if skip_first {
+        start.saturating_add(1)
+    } else {
+        start
+    };'''
+to = '''    let pos = if skip_first {
+        start.saturating_add(2)
+    } else {
+        start
+    };'''
+
+[[mutant]]
+name = "matcher: Op::Not inverts negation result"
+file = "crates/style/src/matcher.rs"
+from = '''            Op::Not(list_idx) => {
+                ctx.nesting_level = ctx.nesting_level.saturating_add(1);
+                let matched = match_selector_list(store, list_idx, element, ctx, sink, rightmost);
+                ctx.nesting_level = ctx.nesting_level.saturating_sub(1);
+                if matched {
+                    return None;
+                }
+            }'''
+to = '''            Op::Not(list_idx) => {
+                ctx.nesting_level = ctx.nesting_level.saturating_add(1);
+                let matched = match_selector_list(store, list_idx, element, ctx, sink, rightmost);
+                ctx.nesting_level = ctx.nesting_level.saturating_sub(1);
+                if !matched {
+                    return None;
+                }
+            }'''
+
+[[mutant]]
+name = "matcher: Op::SlotAssignment skips crossing to assigned slot"
+file = "crates/style/src/matcher.rs"
+from = '''            Op::SlotAssignment => {
+                let Some(slot) = assigned_slot_in_scope(element, ctx.current_host) else {
+                    return ComplexResult::NotMatchedGlobally;
+                };
+                element = slot;
+                pos = next_pos;
+                continue 'outer;
+            }'''
+to = '''            Op::SlotAssignment => {
+                let _ = assigned_slot_in_scope(element, ctx.current_host);
+                return ComplexResult::NotMatchedGlobally;
+            }'''
+
+[[mutant]]
+name = "matcher: Op::Child drops RestartFromDescendant upgrade"
+file = "crates/style/src/matcher.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+from = '''                let res = match_complex(store, next_pos, end, parent, ctx, sink, rightmost);
+                return match res {
+                    ComplexResult::Matched => ComplexResult::Matched,
+                    ComplexResult::NotMatchedGlobally => ComplexResult::NotMatchedGlobally,
+                    _ => ComplexResult::RestartFromDescendant,
+                };'''
+to = '''                let res = match_complex(store, next_pos, end, parent, ctx, sink, rightmost);
+                return match res {
+                    ComplexResult::Matched => ComplexResult::Matched,
+                    _ => ComplexResult::NotMatchedGlobally,
+                };'''
+
+[[mutant]]
+name = "matcher: Op::Descendant drops backtracking on non-descendant left combinator"
+file = "crates/style/src/matcher.rs"
+from = '''                        let res = match_after_combinator(
+                            store, after_comb, end, ancestor, ctx, sink, rightmost,
+                        );
+                        match res {
+                            ComplexResult::Matched | ComplexResult::NotMatchedGlobally => {
+                                return res;
+                            }
+                            ComplexResult::RestartFromLaterSibling
+                            | ComplexResult::RestartFromDescendant => {}
+                        }'''
+to = '''                        let res = match_after_combinator(
+                            store, after_comb, end, ancestor, ctx, sink, rightmost,
+                        );
+                        return res;'''
+
+[[mutant]]
+name = "matcher: Op::LaterSibling breaks after first sibling instead of scanning all"
+file = "crates/style/src/matcher.rs"
+from = '''                while let Some(prev) = cur.prev_sibling_element() {
+                    let res = match_complex(store, next_pos, end, prev, ctx, sink, rightmost);
+                    match res {
+                        ComplexResult::Matched
+                        | ComplexResult::RestartFromDescendant
+                        | ComplexResult::NotMatchedGlobally => return res,
+                        ComplexResult::RestartFromLaterSibling => {}
+                    }
+                    cur = prev;
+                }'''
+to = '''                if let Some(prev) = cur.prev_sibling_element() {
+                    return match_complex(store, next_pos, end, prev, ctx, sink, rightmost);
+                }'''
+
+[[mutant]]
+name = "matcher: Op::PseudoElement Selection mode fails to switch to Normal"
+file = "crates/style/src/matcher.rs"
+from = '''            Op::PseudoElement => {
+                let (originating, next_mode) = match ctx.mode {
+                    MatchMode::Selection => (Some(element), MatchMode::Normal),
+                    MatchMode::ShadowPart => (element.containing_shadow_host(), MatchMode::Normal),'''
+to = '''            Op::PseudoElement => {
+                let (originating, next_mode) = match ctx.mode {
+                    MatchMode::Selection => (None, MatchMode::Normal),
+                    MatchMode::ShadowPart => (element.containing_shadow_host(), MatchMode::Normal),'''
+
+[[mutant]]
+name = "matcher: Op::PseudoElement ShadowPart fails to move to containing_shadow_host"
+file = "crates/style/src/matcher.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+from = '''            Op::PseudoElement => {
+                let (originating, next_mode) = match ctx.mode {
+                    MatchMode::Selection => (Some(element), MatchMode::Normal),
+                    MatchMode::ShadowPart => (element.containing_shadow_host(), MatchMode::Normal),'''
+to = '''            Op::PseudoElement => {
+                let (originating, next_mode) = match ctx.mode {
+                    MatchMode::Selection => (Some(element), MatchMode::Normal),
+                    MatchMode::ShadowPart => (Some(element), MatchMode::Normal),'''
+
+[[mutant]]
+name = "matcher: parent_or_shadow_host drops shadow root crossing"
+file = "crates/style/src/matcher.rs"
+from = '''    if element.parent_node_is_shadow_root() {
+        (element.containing_shadow_host(), true)
+    } else {
+        (None, false)
+    }'''
+to = '''    let _ = element;
+    (None, false)'''
+
+[[mutant]]
+name = "matcher: featureless check skips rejecting non-host selectors on shadow host"
+file = "crates/style/src/matcher.rs"
+from = '''    if ctx.featureless && compound_matches_featureless(store, pos, end) == FeaturelessMatch::Never {
+        return None;
+    }'''
+to = '''    if false && ctx.featureless && compound_matches_featureless(store, pos, end) == FeaturelessMatch::Never {
+        return None;
+    }'''
+
+[[mutant]]
+name = "matcher: quirks hover/active quirk disabled"
+file = "crates/style/src/matcher.rs"
+from = '''                if ctx.is_quirks
+                    && (flags & PSEUDO_FLAG_QUIRKS_HOVER_ACTIVE_ONLY != 0)
+                    && !ctx.is_nested()
+                    && !(rightmost && ctx.mode == MatchMode::ForStatelessPseudoElement)
+                    && !element.is_link()
+                {
+                    return None;
+                }'''
+to = '''                if false && ctx.is_quirks {
+                    let _ = (flags, rightmost);
+                    return None;
+                }'''
+
+[[mutant]]
+name = "matcher: quirks hover/active quirk forgets !ctx.is_nested()"
+file = "crates/style/src/matcher.rs"
+from = '''                if ctx.is_quirks
+                    && (flags & PSEUDO_FLAG_QUIRKS_HOVER_ACTIVE_ONLY != 0)
+                    && !ctx.is_nested()
+                    && !(rightmost && ctx.mode == MatchMode::ForStatelessPseudoElement)
+                    && !element.is_link()
+                {'''
+to = '''                if ctx.is_quirks
+                    && (flags & PSEUDO_FLAG_QUIRKS_HOVER_ACTIVE_ONLY != 0)
+                    && !(rightmost && ctx.mode == MatchMode::ForStatelessPseudoElement)
+                    && !element.is_link()
+                {'''
+
+[[mutant]]
+name = "matcher: quirks hover/active quirk forgets ForStatelessPseudoElement exemption"
+file = "crates/style/src/matcher.rs"
+from = '''                if ctx.is_quirks
+                    && (flags & PSEUDO_FLAG_QUIRKS_HOVER_ACTIVE_ONLY != 0)
+                    && !ctx.is_nested()
+                    && !(rightmost && ctx.mode == MatchMode::ForStatelessPseudoElement)
+                    && !element.is_link()
+                {'''
+to = '''                if ctx.is_quirks
+                    && (flags & PSEUDO_FLAG_QUIRKS_HOVER_ACTIVE_ONLY != 0)
+                    && !ctx.is_nested()
+                    && !element.is_link()
+                {'''
+
+[[mutant]]
+name = "matcher: SimplePseudo skips forced_pseudo_class check"
+file = "crates/style/src/matcher.rs"
+from = '''                let matched = if ctx.has_forced_pseudo_classes
+                    && let Some(forced) = element.forced_pseudo_class(&pc.to_pseudo_class())
+                {
+                    forced
+                } else {
+                    element.matches_simple_pseudo_class(pc)
+                };'''
+to = '''                let matched = element.matches_simple_pseudo_class(pc);'''
+
+[[mutant]]
+name = "matcher: SimplePseudo skips recording state_dependencies"
+file = "crates/style/src/matcher.rs"
+from = '''                if S::NEEDS_STATE_DEPS && state_bits != 0 {
+                    sink.record_state_dep(element, state_bits);
+                }'''
+to = '''                if false && S::NEEDS_STATE_DEPS && state_bits != 0 {
+                    sink.record_state_dep(element, state_bits);
+                }'''
+
+[[mutant]]
+name = "matcher: Op::Dir ignores invalid dir argument"
+file = "crates/style/src/matcher.rs"
+from = '''                if !valid || !element.matches_dir(rtl) {
+                    return None;
+                }'''
+to = '''                let _ = valid;
+                if !element.matches_dir(rtl) {
+                    return None;
+                }'''
+
+[[mutant]]
+name = "matcher: Op::Empty skips applying HAS_EMPTY_SELECTOR flag"
+file = "crates/style/src/matcher.rs"
+from = '''                if S::NEEDS_FLAGS {
+                    sink.apply_selector_flags(element, ElementSelectorFlags::HAS_EMPTY_SELECTOR);
+                }'''
+to = '''                if false && S::NEEDS_FLAGS {
+                    sink.apply_selector_flags(element, ElementSelectorFlags::HAS_EMPTY_SELECTOR);
+                }'''
+
+[[mutant]]
+name = "matcher: Op::MarkLaterSiblings skips applying HAS_SLOW_SELECTOR_LATER_SIBLINGS"
+file = "crates/style/src/matcher.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "invalidation::"]
+from = '''            Op::MarkLaterSiblings => {
+                if S::NEEDS_FLAGS && !ctx.featureless {
+                    sink.apply_selector_flags(
+                        element,
+                        ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS,
+                    );
+                }
+            }'''
+to = '''            Op::MarkLaterSiblings => {}'''
+
+[[mutant]]
+name = "matcher: Op::Host forgets to clear featureless for inner selector"
+file = "crates/style/src/matcher.rs"
+from = '''                    let prev_f = ctx.featureless;
+                    ctx.featureless = false;
+                    ctx.nesting_level = ctx.nesting_level.saturating_add(1);'''
+to = '''                    let prev_f = ctx.featureless;
+                    ctx.nesting_level = ctx.nesting_level.saturating_add(1);'''
+
+[[mutant]]
+name = "matcher: nth_of_index cache omits store_addr isolation"
+file = "crates/style/src/matcher.rs"
+from = '''        let key = (element.id(), store_addr, selectors_list, is_from_end);'''
+to = '''        let key = (element.id(), 0usize, selectors_list, is_from_end);'''
+
+[[mutant]]
+name = "matcher: has_results cache omits store_addr isolation"
+file = "crates/style/src/matcher.rs"
+from = '''        let cache_key = (element.id(), store_addr, rel_idx);'''
+to = '''        let cache_key = (element.id(), 0usize, rel_idx);'''
+
+[[mutant]]
+name = "matcher: match_relative_selector skips subtree descent for sibling+descendant"
+file = "crates/style/src/matcher.rs"
+from = '''            let matched = if rel.hint.is_subtree() {
+                match_relative_subtree(store, s_start, s_end, el, ctx, sink, rightmost)
+            } else {
+                match_complex(store, s_start, s_end, el, ctx, sink, rightmost)
+                    == ComplexResult::Matched
+            };'''
+to = '''            let matched = match_complex(store, s_start, s_end, el, ctx, sink, rightmost)
+                == ComplexResult::Matched;'''
+
+[[mutant]]
+name = "matcher: match_nth_inner skips applying nth selector flags"
+file = "crates/style/src/matcher.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "invalidation::"]
+from = '''    if S::NEEDS_FLAGS {
+        let mut flags = if is_edge {
+            ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR
+        } else if is_from_end {
+            ElementSelectorFlags::HAS_SLOW_SELECTOR
+        } else {
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
+        };
+        flags |= if has_selectors {
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
+        } else {
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+        };
+        sink.apply_selector_flags(element, flags);
+    }'''
+to = '''    if false && S::NEEDS_FLAGS {
+        let _ = (is_edge, is_from_end, has_selectors);
+    }'''
+
+# --- crates/style/src/rule_index.rs ---
+
+[[mutant]]
+name = "rule_index: HotEntry::matches_namespace drops HTML check"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''        if self.meta & HOT_REQUIRES_HTML_NS != 0 && !keys.is_html_ns {
+            return false;
+        }'''
+to = '''        if false && self.meta & HOT_REQUIRES_HTML_NS != 0 && !keys.is_html_ns {
+            return false;
+        }'''
+
+[[mutant]]
+name = "rule_index: HotEntry::matches_namespace drops SVG check"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''        if self.meta & HOT_REQUIRES_SVG_NS != 0 && !keys.is_svg_ns {
+            return false;
+        }'''
+to = '''        if false && self.meta & HOT_REQUIRES_SVG_NS != 0 && !keys.is_svg_ns {
+            return false;
+        }'''
+
+[[mutant]]
+name = "rule_index: can_skip_first_op skips LowerClass even when !quirks && !is_lower"
+file = "crates/style/src/rule_index.rs"
+from = '''            (SkipKey::LowerClass, BucketProbe::Class { is_lower, .. }) => quirks || is_lower,'''
+to = '''            (SkipKey::LowerClass, BucketProbe::Class { .. }) => true,'''
+
+[[mutant]]
+name = "rule_index: can_skip_first_op skips Id in quirks mode"
+file = "crates/style/src/rule_index.rs"
+from = '''            (SkipKey::Id, BucketProbe::Id) => !quirks,'''
+to = '''            (SkipKey::Id, BucketProbe::Id) => true,'''
+
+[[mutant]]
+name = "rule_index: eval_covered Id ignores quirks callback"
+file = "crates/style/src/rule_index.rs"
+from = '''            Covered::Id => !quirks || quirks_id_matches(self.code_or_name),'''
+to = '''            Covered::Id => {
+                let _ = quirks_id_matches;
+                true
+            }'''
+
+[[mutant]]
+name = "rule_index: eval_covered Class drops fallback scan for mixed-case duplicate class"
+file = "crates/style/src/rule_index.rs"
+from = '''            Covered::Class => match probe {
+                BucketProbe::Class { exact, .. } => {
+                    quirks
+                        || exact == self.code_or_name
+                        || keys.classes.iter().any(|c| c.name == self.code_or_name)
+                }
+                _ => false,
+            },'''
+to = '''            Covered::Class => match probe {
+                BucketProbe::Class { exact, .. } => quirks || exact == self.code_or_name,
+                _ => false,
+            },'''
+
+[[mutant]]
+name = "rule_index: for_each_tree_bucket skips attrs bucket lookup"
+file = "crates/style/src/rule_index.rs"
+from = '''        if (self.attr_bits & keys.attr_bits) != 0 {
+            let mut seen = smallvec::SmallVec::<[NameId; 8]>::new();
+            for_each_attr(&mut |local| {
+                if seen.contains(&local) {
+                    return;
+                }
+                seen.push(local);
+                if let Some(rules) = self.attrs.get(&local) {
+                    visit(rules, BucketProbe::Other);
+                }
+            });
+        }'''
+to = '''        if false && (self.attr_bits & keys.attr_bits) != 0 {
+            let _ = for_each_attr;
+        }'''
+
+[[mutant]]
+name = "rule_index: mutually_exclusive marks non-exclusive selectors as exclusive"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''fn mutually_exclusive(a: &Analyzed, b: &Analyzed) -> bool {
+    if let (Some(ta), Some(tb)) = (a.subject_tag_lower, b.subject_tag_lower)
+        && ta != tb
+    {
+        return true;
+    }
+    if let (Some(na), Some(nb)) = (a.subject_ns, b.subject_ns)
+        && na != nb
+    {
+        return true;
+    }
+    if let (Some(ia), Some(ib)) = (&a.subject_id_lower, &b.subject_id_lower)
+        && ia != ib
+    {
+        return true;
+    }
+    false
+}'''
+to = '''fn mutually_exclusive(_a: &Analyzed, _b: &Analyzed) -> bool {
+    true
+}'''
+
+[[mutant]]
+name = "rule_index: mutually_exclusive never deduplicates tags (all multi)"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''fn mutually_exclusive(a: &Analyzed, b: &Analyzed) -> bool {
+    if let (Some(ta), Some(tb)) = (a.subject_tag_lower, b.subject_tag_lower)
+        && ta != tb
+    {
+        return true;
+    }
+    if let (Some(na), Some(nb)) = (a.subject_ns, b.subject_ns)
+        && na != nb
+    {
+        return true;
+    }
+    if let (Some(ia), Some(ib)) = (&a.subject_id_lower, &b.subject_id_lower)
+        && ia != ib
+    {
+        return true;
+    }
+    false
+}'''
+to = '''fn mutually_exclusive(_a: &Analyzed, _b: &Analyzed) -> bool {
+    false
+}'''
+
+[[mutant]]
+name = "rule_index: analyze skips :is() tag union fan-out"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''            Component::Is(list) | Component::Where(list) => {
+                if is_tag_union.is_none() {
+                    is_tag_union = extract_is_tag_union(list.slice(), serial);
+                }'''
+to = '''            Component::Is(_list) | Component::Where(_list) => {'''
+
+[[mutant]]
+name = "rule_index: analyze skips unreachable :visited pruning"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''    if unreachable_visited && !has_left_combinator && !pseudo_has_extra {
+        target = TARGET_SKIP;
+    }'''
+to = '''    if false && unreachable_visited && !has_left_combinator && !pseudo_has_extra {
+        target = TARGET_SKIP;
+    }'''
+
+[[mutant]]
+name = "rule_index: analyze drops :link tag bucket fan-out"
+file = "crates/style/src/rule_index.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::tests::"]
+from = '''    } else if has_link_pseudo && !has_pseudo {
+        // `:link` / `:any-link` can only ever match HTML `<a>` or `<area>`.'''
+to = '''    } else if false && has_link_pseudo && !has_pseudo {
+        // `:link` / `:any-link` can only ever match HTML `<a>` or `<area>`.'''
+
+# --- crates/style/src/selector.rs ---
+
+[[mutant]]
+name = "selector: DomMatchElement::attr_matches fast_eq returns wrong polarity"
+file = "crates/style/src/selector.rs"
+from = '''            if fast_eq {
+                return borrowed.addr() == val_addr;
+            }'''
+to = '''            if fast_eq {
+                return borrowed.addr() != val_addr;
+            }'''
+
+[[mutant]]
+name = "selector: DomMatchElement::is_link drops href attribute check"
+file = "crates/style/src/selector.rs"
+from = '''        (self.is_html(names::local::A) || self.is_html(names::local::AREA))
+            && self
+                .cx
+                .attribute_value_by_id(self.node, names::local::HREF)
+                .is_some()'''
+to = '''        self.is_html(names::local::A) || self.is_html(names::local::AREA)'''
+
+[[mutant]]
+name = "selector: DomSink::flush drops writing subject state_dependencies"
+file = "crates/style/src/selector.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "invalidation::"]
+from = '''    pub(crate) fn flush(self) {
+        if self.subject_states != 0 {
+            self.cx
+                .add_state_dependencies(self.subject, self.subject_states);
+        }
+    }'''
+to = '''    pub(crate) fn flush(self) {
+        let _ = self.subject_states;
+    }'''
+
+# --- crates/style/src/lib.rs ---
+
+[[mutant]]
+name = "style: collect_rule_blocks skips UA attr hashing when !any_author_attr"
+file = "crates/style/src/lib.rs"
+from = '''            if any_author_attr
+                || matches!(
+                    local,
+                    names::local::HIDDEN | names::local::DIR | names::local::TYPE
+                )
+            {'''
+to = '''            if any_author_attr {'''
+
+[[mutant]]
+name = "style: collect_rule_blocks ignores has_attr_selectors for author attrs"
+file = "crates/style/src/lib.rs"
+from = '''        let any_author_attr = sources
+            .iter()
+            .any(|s| !std::ptr::eq(s.index, self.ua) && s.index.has_attr_selectors);'''
+to = '''        let any_author_attr = false;'''
+
+[[mutant]]
+name = "style: cascade skips deferred collect_marker_blocks"
+file = "crates/style/src/lib.rs"
+from = '''        if list_item && !self.linear {
+            self.collect_marker_blocks(element, &keys, &sources, &mut matched[3]);
+        }'''
+to = '''        if false && list_item && !self.linear {
+            self.collect_marker_blocks(element, &keys, &sources, &mut matched[3]);
+        }'''
+
+[[mutant]]
+name = "style: matching_with_sink skips index.selection bucket"
+file = "crates/style/src/lib.rs"
+from = '''                if !index.selection.is_empty() {
+                    offer_bucket(&index.selection, BucketProbe::Other);
+                }'''
+to = '''                if false && !index.selection.is_empty() {
+                    offer_bucket(&index.selection, BucketProbe::Other);
+                }'''
+
+[[mutant]]
+name = "style: matching_with_sink skips index.marker when include_marker is true (explain)"
+file = "crates/style/src/lib.rs"
+from = '''                if include_marker && !index.marker.is_empty() {
+                    offer_bucket(&index.marker, BucketProbe::Other);
+                }'''
+to = '''                if false && include_marker && !index.marker.is_empty() {
+                    offer_bucket(&index.marker, BucketProbe::Other);
+                }'''
+
+[[mutant]]
+name = "style: matching_with_sink skips non-covered bytecode execution (falls back)"
+file = "crates/style/src/lib.rs"
+from = '''                } else if cold.has_bytecode() {'''
+to = '''                } else if false && cold.has_bytecode() {'''

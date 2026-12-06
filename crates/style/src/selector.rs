@@ -8,12 +8,16 @@
 //! DOM has no shadow trees, forms, focus or hover yet: the pseudo-classes
 //! of those match nothing.
 
-use css::selector::{CssIdent, CssString, Impl, PseudoClass, PseudoElement};
+use css::selector::{CssIdent, CssString, Impl, LangRange, PseudoClass, PseudoElement};
 use dom::{Cx, NameId, NodeKind, NodeRef, QualifiedName, names};
-use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
+use selectors::attr::{
+    AttrSelectorOperation, AttrSelectorOperator, CaseSensitivity, NamespaceConstraint,
+};
 use selectors::bloom::BloomFilter;
 use selectors::matching::{ElementSelectorFlags, MatchingContext};
 use selectors::{Element, OpaqueElement};
+
+use crate::matcher::{MatchElement, MatchSink, SimplePseudoClass};
 
 /// `selectors::Element` for an element of the DOM, in an operation,
 /// with the thread's serial (what its selectors' numbers are of).
@@ -418,5 +422,404 @@ impl Element for StyleElement<'_, '_> {
     fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool {
         crate::bloom::each_hash(self.cx, self.node, |hash| filter.insert_hash(hash));
         true
+    }
+}
+
+/// Compact 16-byte DOM handle implementing [`MatchElement`] for the unified
+/// bytecode selector matcher (zero `serial` lookup, zero `document_of` calls
+/// for `is_html_document`).
+#[derive(Clone, Copy)]
+pub(crate) struct DomMatchElement<'a, 'gc> {
+    pub(crate) cx: &'a Cx<'a, 'gc>,
+    pub(crate) node: NodeRef<'gc>,
+}
+
+impl PartialEq for DomMatchElement<'_, '_> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        elise::Gc::ptr_eq(self.node, other.node)
+    }
+}
+
+impl Eq for DomMatchElement<'_, '_> {}
+
+impl<'a, 'gc> DomMatchElement<'a, 'gc> {
+    #[inline(always)]
+    pub(crate) fn new(cx: &'a Cx<'a, 'gc>, node: NodeRef<'gc>) -> Self {
+        Self { cx, node }
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_id_addr(node: NodeRef<'gc>) -> usize {
+        std::ptr::from_ref(node.into_ref()).addr()
+    }
+
+    #[inline(always)]
+    fn with(self, node: NodeRef<'gc>) -> Self {
+        Self { cx: self.cx, node }
+    }
+
+    #[inline(always)]
+    fn name(self) -> QualifiedName {
+        self.cx.qualified_name(self.node).expect("an element")
+    }
+
+    #[inline(always)]
+    fn is_html(self, local: NameId) -> bool {
+        self.name() == QualifiedName::html(local)
+    }
+
+    #[inline]
+    fn first_element(
+        self,
+        mut node: Option<NodeRef<'gc>>,
+        next: impl Fn(NodeRef<'gc>) -> Option<NodeRef<'gc>>,
+    ) -> Option<Self> {
+        while let Some(at) = node {
+            if self.cx.kind(at) == NodeKind::Element {
+                return Some(self.with(at));
+            }
+            node = next(at);
+        }
+        None
+    }
+
+    fn language(self) -> String {
+        let lang = names::local::LANG;
+        let mut at = Some(self.node);
+        while let Some(node) = at {
+            if self.cx.kind(node) == NodeKind::Element
+                && let Some(value) = self.cx.attribute_value_by_id(node, lang)
+            {
+                return value.borrow().to_str().into_owned();
+            }
+            at = self.cx.parent(node).or_else(|| self.cx.shadow_host(node));
+        }
+        self.cx
+            .content_language(self.cx.document_of(self.node))
+            .unwrap_or_default()
+    }
+}
+
+impl MatchElement for DomMatchElement<'_, '_> {
+    type Id = usize;
+
+    #[inline(always)]
+    fn id(self) -> usize {
+        Self::node_id_addr(self.node)
+    }
+
+    #[inline(always)]
+    fn local_name(self) -> NameId {
+        self.name().local()
+    }
+
+    #[inline(always)]
+    fn namespace(self) -> NameId {
+        self.name().namespace()
+    }
+
+    #[inline]
+    fn matches_id(self, addr: usize, text: &str, ascii_ci: bool) -> bool {
+        let Some(value) = self.cx.attribute_value_by_id(self.node, names::ID) else {
+            return false;
+        };
+        let borrowed = value.borrow();
+        if !ascii_ci && addr != 0 {
+            return borrowed.addr() == addr;
+        }
+        if ascii_ci {
+            borrowed.to_str().eq_ignore_ascii_case(text)
+        } else {
+            &*borrowed.to_str() == text
+        }
+    }
+
+    #[inline]
+    fn has_class(self, exact: NameId, lower: NameId, ascii_ci: bool) -> bool {
+        let classes = self.cx.class_names(self.node);
+        if ascii_ci {
+            classes.iter().any(|c| c.lower == lower)
+        } else {
+            classes.iter().any(|c| c.name == exact)
+        }
+    }
+
+    #[inline]
+    fn has_attr(self, ns: Option<NameId>, local: NameId) -> bool {
+        if ns == Some(names::NONE) {
+            return self.cx.attribute_value_by_id(self.node, local).is_some();
+        }
+        (0..self.cx.attribute_count(self.node)).any(|at| {
+            self.cx
+                .attribute_name_at(self.node, at)
+                .is_some_and(|name| {
+                    let ids = name.ids();
+                    ids.local == local && ns.is_none_or(|want| ids.namespace == want)
+                })
+        })
+    }
+
+    #[inline]
+    fn attr_matches(
+        self,
+        ns: Option<NameId>,
+        local: NameId,
+        op: AttrSelectorOperator,
+        val: &str,
+        val_addr: usize,
+        case: CaseSensitivity,
+    ) -> bool {
+        let fast_eq = op == AttrSelectorOperator::Equal
+            && case == CaseSensitivity::CaseSensitive
+            && val_addr != 0;
+        if ns == Some(names::NONE) {
+            let Some(value) = self.cx.attribute_value_by_id(self.node, local) else {
+                return false;
+            };
+            let borrowed = value.borrow();
+            if fast_eq {
+                return borrowed.addr() == val_addr;
+            }
+            return op.eval_str(&borrowed.to_str(), val, case);
+        }
+        (0..self.cx.attribute_count(self.node)).any(|at| {
+            let Some(name) = self.cx.attribute_name_at(self.node, at) else {
+                return false;
+            };
+            let ids = name.ids();
+            if ids.local != local || ns.is_some_and(|want| ids.namespace != want) {
+                return false;
+            }
+            self.cx
+                .attribute_value_at(self.node, at)
+                .is_some_and(|value| {
+                    let borrowed = value.borrow();
+                    if fast_eq {
+                        borrowed.addr() == val_addr
+                    } else {
+                        op.eval_str(&borrowed.to_str(), val, case)
+                    }
+                })
+        })
+    }
+
+    #[inline(always)]
+    fn parent_element(self) -> Option<Self> {
+        self.cx
+            .parent(self.node)
+            .filter(|&node| self.cx.kind(node) == NodeKind::Element)
+            .map(|node| self.with(node))
+    }
+
+    #[inline]
+    fn prev_sibling_element(self) -> Option<Self> {
+        self.first_element(self.cx.previous_sibling(self.node), |n| {
+            self.cx.previous_sibling(n)
+        })
+    }
+
+    #[inline]
+    fn next_sibling_element(self) -> Option<Self> {
+        self.first_element(self.cx.next_sibling(self.node), |n| self.cx.next_sibling(n))
+    }
+
+    #[inline]
+    fn first_element_child(self) -> Option<Self> {
+        self.first_element(self.cx.first_child(self.node), |n| self.cx.next_sibling(n))
+    }
+
+    #[inline(always)]
+    fn is_root(self) -> bool {
+        self.cx
+            .parent(self.node)
+            .is_some_and(|parent| self.cx.kind(parent) == NodeKind::Document)
+    }
+
+    fn is_empty(self) -> bool {
+        let mut child = self.cx.first_child(self.node);
+        while let Some(node) = child {
+            match self.cx.kind(node) {
+                NodeKind::Element => return false,
+                NodeKind::Text
+                    if self
+                        .cx
+                        .text_data(node)
+                        .is_some_and(|data| !data.borrow().to_str().is_empty()) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            child = self.cx.next_sibling(node);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn parent_node_is_shadow_root(self) -> bool {
+        self.cx
+            .parent(self.node)
+            .is_some_and(|parent| self.cx.is_shadow_root(parent))
+    }
+
+    #[inline]
+    fn containing_shadow_host(self) -> Option<Self> {
+        let root = self.cx.containing_shadow_root(self.node)?;
+        self.cx
+            .shadow_host(root)
+            .filter(|&node| self.cx.kind(node) == NodeKind::Element)
+            .map(|node| self.with(node))
+    }
+
+    #[inline(always)]
+    fn is_html_slot_element(self) -> bool {
+        self.cx.is_slot(self.node)
+    }
+
+    #[inline]
+    fn assigned_slot(self) -> Option<Self> {
+        self.cx
+            .assigned_slot(self.node)
+            .filter(|&node| self.cx.kind(node) == NodeKind::Element)
+            .map(|node| self.with(node))
+    }
+
+    #[inline(always)]
+    fn matches_shadow_pseudo_id(self, id: &str) -> bool {
+        self.cx.is_part(self.node, id)
+    }
+
+    #[inline]
+    fn is_link(self) -> bool {
+        (self.is_html(names::local::A) || self.is_html(names::local::AREA))
+            && self
+                .cx
+                .attribute_value_by_id(self.node, names::local::HREF)
+                .is_some()
+    }
+
+    #[inline]
+    fn matches_simple_pseudo_class(self, pc: SimplePseudoClass) -> bool {
+        match pc {
+            SimplePseudoClass::Link | SimplePseudoClass::AnyLink => self.is_link(),
+            SimplePseudoClass::Visited => false,
+            SimplePseudoClass::Hover => self.cx.is_hovered(self.node),
+            SimplePseudoClass::Active => self.cx.is_active(self.node),
+            SimplePseudoClass::Focus => self.cx.is_focused(self.node),
+            SimplePseudoClass::FocusVisible => self.cx.is_focus_visible(self.node),
+            SimplePseudoClass::FocusWithin => self.cx.has_focus_within(self.node),
+            SimplePseudoClass::Checked => self.cx.matches_checked(self.node),
+            SimplePseudoClass::Indeterminate => self.cx.matches_indeterminate(self.node),
+            SimplePseudoClass::Disabled => self.cx.matches_disabled(self.node),
+            SimplePseudoClass::Enabled => self.cx.matches_enabled(self.node),
+            SimplePseudoClass::Default => self.cx.matches_default(self.node),
+            SimplePseudoClass::PlaceholderShown => self.cx.matches_placeholder_shown(self.node),
+            SimplePseudoClass::ReadOnly => !self.cx.matches_read_write(self.node),
+            SimplePseudoClass::ReadWrite => self.cx.matches_read_write(self.node),
+            SimplePseudoClass::Required => self.cx.matches_required(self.node) == Some(true),
+            SimplePseudoClass::Optional => self.cx.matches_required(self.node) == Some(false),
+            SimplePseudoClass::Defined => self.cx.is_defined_element(self.node),
+            SimplePseudoClass::Target => self.cx.is_target(self.node),
+            SimplePseudoClass::Open
+                if self.is_html(names::local::DETAILS) || self.is_html(names::local::DIALOG) =>
+            {
+                self.cx
+                    .attribute_value_by_id(self.node, names::local::OPEN)
+                    .is_some()
+            }
+            SimplePseudoClass::Open => self.cx.select_popup_open(self.node),
+            SimplePseudoClass::WindowInactive => !self
+                .cx
+                .window_of(self.cx.document_of(self.node))
+                .is_some_and(|window| self.cx.page_focused(window)),
+            SimplePseudoClass::InternalListBox => {
+                self.is_html(names::local::SELECT) && !self.cx.select_uses_menu_list(self.node)
+            }
+            SimplePseudoClass::InternalMultiSelectFocus => {
+                self.cx.matches_multi_select_focus(self.node)
+            }
+        }
+    }
+
+    #[cold]
+    fn forced_pseudo_class(self, pc: &PseudoClass) -> Option<bool> {
+        self.cx.forced_pseudo_class(self.node, pc)
+    }
+
+    fn matches_lang(self, ranges: &[LangRange]) -> bool {
+        let language = self.language();
+        ranges.iter().any(|range| range.matches(&language))
+    }
+
+    #[inline]
+    fn matches_dir(self, rtl: bool) -> bool {
+        matches!(
+            self.cx.directionality(self.node),
+            computed_style::Direction::Rtl
+        ) == rtl
+    }
+}
+
+/// Side-effect sink for single-threaded style recalc: accumulates the subject
+/// element's `state_dependencies` in a local `u16` and writes them once after
+/// all sources finish matching, avoiding per-rule `ElementData` lookups.
+pub(crate) struct DomSink<'a, 'gc> {
+    pub(crate) cx: &'a Cx<'a, 'gc>,
+    pub(crate) subject: NodeRef<'gc>,
+    pub(crate) subject_states: u16,
+}
+
+impl<'a, 'gc> DomSink<'a, 'gc> {
+    #[inline(always)]
+    pub(crate) fn new(cx: &'a Cx<'a, 'gc>, subject: NodeRef<'gc>) -> Self {
+        Self {
+            cx,
+            subject,
+            subject_states: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush(self) {
+        if self.subject_states != 0 {
+            self.cx
+                .add_state_dependencies(self.subject, self.subject_states);
+        }
+    }
+}
+
+impl<'a, 'gc> MatchSink<DomMatchElement<'a, 'gc>> for DomSink<'a, 'gc> {
+    const NEEDS_FLAGS: bool = true;
+    const NEEDS_STATE_DEPS: bool = true;
+
+    #[inline]
+    fn apply_selector_flags(
+        &mut self,
+        element: DomMatchElement<'a, 'gc>,
+        flags: ElementSelectorFlags,
+    ) {
+        let bits = |flags: ElementSelectorFlags| {
+            u16::try_from(flags.bits()).expect("the flags kept fit in 16 bits")
+        };
+        let own = flags.for_self();
+        if !own.is_empty() {
+            self.cx.add_selector_flags(element.node, bits(own));
+        }
+        let parent = flags.for_parent();
+        if !parent.is_empty()
+            && let Some(node) = self.cx.parent(element.node)
+        {
+            self.cx.add_selector_flags(node, bits(parent));
+        }
+    }
+
+    #[inline(always)]
+    fn record_state_dep(&mut self, element: DomMatchElement<'a, 'gc>, state_bits: u16) {
+        if elise::Gc::ptr_eq(element.node, self.subject) {
+            self.subject_states |= state_bits;
+        } else {
+            self.cx.add_state_dependencies(element.node, state_bits);
+        }
     }
 }

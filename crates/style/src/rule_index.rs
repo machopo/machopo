@@ -1,33 +1,47 @@
 //! A rule set's selectors by bucket, keyed by numbers (Blink's `RuleSet`,
-//! whose buckets are by `AtomicString`): a tag's and a class's name's
-//! number in the thread's names, an id's string in the thread's values
+//! whose buckets are by `AtomicString`): a tag's, a class's and an attribute's
+//! name's number in the thread's names, an id's string in the thread's values
 //! table by its address (ids aren't names: the names table keeps every
 //! name it has until the thread ends, and a list whose items each have an
 //! id would grow it for good). Made on the thread that matches with it,
 //! which numbers each selector's names as it is made (`css::IdentAtom`),
 //! so that matching compares numbers.
 //!
-//! Each bucket stores pre-analyzed [`BucketEntry`] records carrying a 64-bit
-//! `subject_bloom`, static `covered` proof, precomputed `target`, and
-//! `multi_selector` flag, while the index tracks 64-bit `id_bits`,
-//! `class_bits`, and `tag_bits` summaries so `Walk::matching` scans hit
-//! buckets directly without copying or sorting candidate lists.
+//! Each bucket stores compact 24-byte [`HotEntry`] records carrying a 64-bit
+//! `subject_bloom`, packed `ancestor_hashes`, namespace filter bits, and a
+//! cold table index; 20-byte [`ColdEntry`] metadata and compiled selector
+//! bytecode live out-of-line so rejected candidates never load cold fields.
+//! Tree buckets are guarded by 64-bit `id_bits`, `class_bits`, `tag_bits`,
+//! and `attr_bits` summaries, while `::marker` and `::selection` live in
+//! dedicated pseudo-element buckets.
 
 use css::rule_set::RuleSet;
-use css::selector::{CssIdent, Impl, PseudoElement, name_hash};
+use css::selector::{CssIdent, Impl, PseudoClass, PseudoElement, name_hash};
 use dom::{DomString, NameId, names};
 use rustc_hash::FxHashMap;
 use selectors::attr::NamespaceConstraint;
 use selectors::matching::QuirksMode as SelectorsQuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
-/// Sentinel `BucketEntry::target` for a selector that cannot match in its
-/// bucket (e.g. a shadow part pseudo-element placed on `:host` or `::slotted`).
+use crate::matcher::{BucketKeyHint, BytecodeStore, SkipKey};
+
+/// Sentinel `ColdEntry::target` for a selector that cannot match in its
+/// bucket (e.g. a shadow part pseudo-element placed on `:host` or `::slotted`,
+/// or an unreachable top-level `:visited` selector).
 const TARGET_SKIP: u8 = u8::MAX;
 
-/// Bit flags on [`BucketEntry::flags`].
-const FLAG_MULTI_SELECTOR: u8 = 1 << 0;
-const FLAG_REQUIRES_HTML_NS: u8 = 1 << 1;
+/// Hot flag bits packed into the top 8 bits of [`HotEntry::meta`].
+const HOT_COLD_IDX_MASK: u32 = (1 << 24) - 1;
+const HOT_REQUIRES_HTML_NS: u32 = 1 << 24;
+const HOT_REQUIRES_SVG_NS: u32 = 1 << 25;
+
+/// Packed bit layout of [`ColdEntry::flags`].
+const COLD_COVERED_MASK: u8 = 0b0000_0111;
+const COLD_MULTI_SELECTOR: u8 = 1 << 3;
+const COLD_SKIP_KEY_SHIFT: u8 = 4;
+const COLD_SKIP_KEY_MASK: u8 = 0b0011_0000;
+const COLD_REQUIRES_HTML_NS: u8 = 1 << 6;
+const COLD_REQUIRES_SVG_NS: u8 = 1 << 7;
 
 /// Domain-separation salts for 64-bit subject bloom bits so tag, class, id,
 /// and attribute names with identical spelling (`div`, `.div`, `#div`, `[div]`)
@@ -37,34 +51,8 @@ const CLASS_BLOOM_SALT: u32 = 0x2468_ACE1;
 const ID_BLOOM_SALT: u32 = 0x55AA_33CC;
 const ATTR_BLOOM_SALT: u32 = 0x9E37_5A5A;
 
-/// One flat matching instruction for simple non-`covered` selectors (Blink's
-/// `EasySelectorChecker`), stored in right-to-left match order inside
-/// [`RuleIndex::easy_ops`].
-///
-/// Only side-effect-free components (`LocalName`, `Class`, `ID`, HTML default
-/// namespace, `*`, plain `::before`/`::after`/`::marker`) and `Child`/
-/// `Descendant` combinators are compiled here, so matching needs neither
-/// `state_dependencies` nor `ElementSelectorFlags`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EasyOp {
-    /// Match the element's local name: `lower` if HTML element in an HTML
-    /// document, else `name`.
-    LocalName { name: NameId, lower: NameId },
-    /// Match one of the element's classes: `lower` in quirks mode, `exact` in
-    /// standards mode.
-    Class { exact: NameId, lower: NameId },
-    /// Match the element's `id` against `RuleIndex::id_strings[index]`.
-    Id(u32),
-    /// Require `namespace == names::HTML_NAMESPACE` (`DefaultNamespace(HTML)`).
-    HtmlNamespace,
-    /// Move to parent element (`>`).
-    Child,
-    /// Move to any ancestor element (` `).
-    Descendant,
-}
-
-/// Whether hitting a [`BucketEntry`]'s bucket (plus cheap tag/class/namespace
-/// checks) proves the entire selector matches without invoking
+/// Whether hitting a tree bucket (plus cheap tag/class/namespace checks)
+/// proves the entire selector matches without running bytecode or
 /// `selectors::matching`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -72,92 +60,212 @@ pub(crate) enum Covered {
     None = 0,
     /// Single `#id` in standards mode (exact `DomString::addr()` bucket hit).
     Id = 1,
-    /// Single `.class` (`covered_or_easy` is the selector's exact `NameId`).
+    /// Single `.class` (`code_or_name` is the selector's exact `NameId`).
     Class = 2,
     /// Single ASCII-lowercase `tag` (`name == lower_name`, bucket hit proves tag).
     TagLower = 3,
-    /// Single mixed-case `tag` (`name != lower_name`, `covered_or_easy` is `name`).
+    /// Single mixed-case `tag` (`name != lower_name`, `code_or_name` is `name`).
     TagMixed = 4,
     /// Universal `*` (or bare `::before` / `::after` / `::marker`).
     Universal = 5,
 }
 
-/// One indexed selector inside a [`RuleIndex`] bucket (40 bytes).
+impl Covered {
+    #[inline(always)]
+    fn from_bits(bits: u8) -> Self {
+        match bits & COLD_COVERED_MASK {
+            1 => Self::Id,
+            2 => Self::Class,
+            3 => Self::TagLower,
+            4 => Self::TagMixed,
+            5 => Self::Universal,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Which bucket is currently being probed during [`RuleIndex::for_each_tree_bucket`],
+/// used for [`Covered`] checks and O(1) bucket-key bytecode op skipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketProbe {
+    Id,
+    Class { exact: NameId, is_lower: bool },
+    Tag,
+    Other,
+}
+
+/// Hot portion of an indexed selector stored inline in bucket `Vec`s (24 bytes).
+/// Rejected candidates (subject bloom, namespace, or ancestor bloom miss)
+/// touch only `HotEntry` and never load [`ColdEntry`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BucketEntry {
+pub(crate) struct HotEntry {
+    /// 64-bit bloom mask of top-level tag, classes, id, and attributes in the
+    /// subject compound (`0` for non-tree buckets such as `:host`, `::slotted`,
+    /// and UA shadow parts).
+    pub(crate) subject_bloom: u64,
+    pub(crate) ancestor_hashes: [u32; 3],
+    /// Low 24 bits: index into [`RuleIndex::cold`]; high bits: namespace filter.
+    meta: u32,
+}
+
+impl HotEntry {
+    #[inline(always)]
+    fn new(
+        cold_idx: u32,
+        subject_bloom: u64,
+        ancestor_hashes: [u32; 3],
+        requires_html_ns: bool,
+        requires_svg_ns: bool,
+    ) -> Self {
+        debug_assert!(
+            cold_idx <= HOT_COLD_IDX_MASK,
+            "RuleIndex exceeds 2^24 indexed selectors"
+        );
+        let mut meta = cold_idx & HOT_COLD_IDX_MASK;
+        if requires_html_ns {
+            meta |= HOT_REQUIRES_HTML_NS;
+        }
+        if requires_svg_ns {
+            meta |= HOT_REQUIRES_SVG_NS;
+        }
+        Self {
+            subject_bloom,
+            ancestor_hashes,
+            meta,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cold_idx(self) -> usize {
+        (self.meta & HOT_COLD_IDX_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches_namespace(self, keys: &ElementKeys<'_>) -> bool {
+        if self.meta & HOT_REQUIRES_HTML_NS != 0 && !keys.is_html_ns {
+            return false;
+        }
+        if self.meta & HOT_REQUIRES_SVG_NS != 0 && !keys.is_svg_ns {
+            return false;
+        }
+        true
+    }
+}
+
+/// Cold metadata for an indexed selector (20 bytes), loaded only after
+/// [`HotEntry`]'s subject bloom, namespace, and ancestor bloom filters pass.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColdEntry {
     pub(crate) rule: u32,
     pub(crate) selector: u32,
     pub(crate) specificity: u32,
-    pub(crate) ancestor_hashes: [u32; 3],
-    /// 64-bit bloom mask of top-level tag, classes, id, and attributes in the
-    /// subject compound (0 for non-tree buckets such as `:host`, `::slotted`,
-    /// and UA shadow parts).
-    pub(crate) subject_bloom: u64,
     /// Exact `NameId` for [`Covered::Class`] / [`Covered::TagMixed`], or start
-    /// offset into [`RuleIndex::easy_ops`] when `covered == Covered::None` and
-    /// `easy_len > 0` (`0` otherwise).
-    covered_or_easy: u32,
-    /// Precomputed `target_index` (`0` = Element, `1` = Before, `2` = After,
+    /// offset into [`RuleIndex::bytecode`]'s `ops` when `code_len > 0`.
+    pub(crate) code_or_name: u32,
+    /// Length of the compiled bytecode slice (`0` when `covered != None` or
+    /// on overflow fallback to `selectors::matching`).
+    pub(crate) code_len: u16,
+    /// Precomputed `TARGETS` index (`0` = Element, `1` = Before, `2` = After,
     /// `3` = Marker, `4` = Selection).
     pub(crate) target: u8,
-    pub(crate) covered: Covered,
     flags: u8,
-    /// Length of the compiled [`EasyOp`] slice (`0` when `covered != None` or
-    /// the selector requires full `selectors::matching`).
-    easy_len: u8,
 }
 
-impl BucketEntry {
+impl ColdEntry {
+    #[inline(always)]
+    pub(crate) fn covered(self) -> Covered {
+        Covered::from_bits(self.flags)
+    }
+
     #[inline(always)]
     pub(crate) fn is_multi_selector(self) -> bool {
-        self.flags & FLAG_MULTI_SELECTOR != 0
+        self.flags & COLD_MULTI_SELECTOR != 0
     }
 
     #[inline(always)]
     pub(crate) fn requires_html_ns(self) -> bool {
-        self.flags & FLAG_REQUIRES_HTML_NS != 0
+        self.flags & COLD_REQUIRES_HTML_NS != 0
     }
 
     #[inline(always)]
-    pub(crate) fn has_easy(self) -> bool {
-        self.easy_len != 0
+    pub(crate) fn requires_svg_ns(self) -> bool {
+        self.flags & COLD_REQUIRES_SVG_NS != 0
     }
 
     #[inline(always)]
-    pub(crate) fn easy_range(self) -> std::ops::Range<usize> {
-        let start = self.covered_or_easy as usize;
-        let end = start.saturating_add(usize::from(self.easy_len));
-        start..end
+    pub(crate) fn skip_key(self) -> SkipKey {
+        match (self.flags & COLD_SKIP_KEY_MASK) >> COLD_SKIP_KEY_SHIFT {
+            1 => SkipKey::LowerClass,
+            2 => SkipKey::Id,
+            3 => SkipKey::LowerTag,
+            _ => SkipKey::None,
+        }
     }
 
-    /// Whether hitting this entry's bucket proves the entire selector matches
-    /// an element with `keys` in `quirks` mode (`class_name` is the exact
-    /// `NameId` of the class being probed when scanning a class bucket).
     #[inline(always)]
-    pub(crate) fn is_covered(
+    pub(crate) fn has_bytecode(self) -> bool {
+        self.code_len != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn bytecode_range(self) -> (usize, usize) {
+        let start = self.code_or_name as usize;
+        let end = start.saturating_add(usize::from(self.code_len));
+        (start, end)
+    }
+
+    /// Whether a keyed bucket lookup already verified `ops[start]` so bytecode
+    /// execution can start at `start + 1`.
+    #[inline(always)]
+    pub(crate) fn can_skip_first_op(self, probe: BucketProbe, quirks: bool) -> bool {
+        match (self.skip_key(), probe) {
+            (SkipKey::LowerTag, BucketProbe::Tag) => true,
+            (SkipKey::LowerClass, BucketProbe::Class { is_lower, .. }) => quirks || is_lower,
+            (SkipKey::Id, BucketProbe::Id) => !quirks,
+            _ => false,
+        }
+    }
+
+    /// Whether hitting this entry's bucket determines whether the entire
+    /// selector matches an element with `keys` in `quirks` mode without running
+    /// bytecode or `selectors::matching`. Returns `None` when `covered == None`.
+    #[inline(always)]
+    pub(crate) fn eval_covered(
         self,
         keys: &ElementKeys<'_>,
         quirks: bool,
-        class_name: Option<NameId>,
-    ) -> bool {
-        if self.covered == Covered::None {
-            return false;
+        probe: BucketProbe,
+        quirks_id_matches: impl FnOnce(u32) -> bool,
+    ) -> Option<bool> {
+        let covered = self.covered();
+        if covered == Covered::None {
+            return None;
         }
         if self.requires_html_ns() && !keys.is_html_ns {
-            return false;
+            return Some(false);
         }
-        match self.covered {
-            Covered::None => false,
-            Covered::Id => !quirks,
-            Covered::Class => quirks || class_name.is_some_and(|name| name == self.covered_or_easy),
+        if self.requires_svg_ns() && !keys.is_svg_ns {
+            return Some(false);
+        }
+        Some(match covered {
+            Covered::None => unreachable!(),
+            Covered::Id => !quirks || quirks_id_matches(self.code_or_name),
+            Covered::Class => match probe {
+                BucketProbe::Class { exact, .. } => {
+                    quirks
+                        || exact == self.code_or_name
+                        || keys.classes.iter().any(|c| c.name == self.code_or_name)
+                }
+                _ => false,
+            },
             Covered::TagLower => true,
             // Mixed-case `LocalName` (`name != lower_name`) lives in both
             // `tags[name]` and `tags[lower]`. An HTML element in an HTML
             // document matches `lower_name` (`local != name`), whereas any
             // other element matches `name` (`local == name`).
-            Covered::TagMixed => (keys.local == self.covered_or_easy) != keys.is_html_in_html_doc,
+            Covered::TagMixed => (keys.local == self.code_or_name) != keys.is_html_in_html_doc,
             Covered::Universal => true,
-        }
+        })
     }
 }
 
@@ -167,11 +275,13 @@ pub(crate) struct ElementKeys<'gc> {
     pub(crate) local: NameId,
     pub(crate) local_hash: u32,
     pub(crate) is_html_ns: bool,
+    pub(crate) is_svg_ns: bool,
     pub(crate) is_html_in_html_doc: bool,
     pub(crate) id_addr: Option<usize>,
     pub(crate) id_bit: u64,
     pub(crate) classes: &'gc [dom::ClassName],
     pub(crate) classes_bits: u64,
+    pub(crate) attr_bits: u64,
     pub(crate) element_bloom: u64,
 }
 
@@ -183,9 +293,11 @@ impl<'gc> ElementKeys<'gc> {
         id: Option<(usize, u32)>,
         classes: &'gc [dom::ClassName],
         attr_bloom: u64,
+        attr_bits: u64,
     ) -> Self {
         let local_hash = names::lower_hash(local);
         let is_html_ns = namespace == names::HTML_NAMESPACE;
+        let is_svg_ns = namespace == names::SVG_NAMESPACE;
         let is_html_in_html_doc = is_html_ns && is_html_document;
         let mut element_bloom = tag_bloom_bits(local_hash) | attr_bloom;
         let (id_addr, id_bit) = match id {
@@ -204,11 +316,13 @@ impl<'gc> ElementKeys<'gc> {
             local,
             local_hash,
             is_html_ns,
+            is_svg_ns,
             is_html_in_html_doc,
             id_addr,
             id_bit,
             classes,
             classes_bits,
+            attr_bits,
             element_bloom,
         }
     }
@@ -256,43 +370,63 @@ pub(crate) fn tag_key_bit(lower_hash: u32) -> u64 {
     1u64 << (lower_hash & 63)
 }
 
+#[inline(always)]
+pub(crate) fn attr_key_bit(lower_hash: u32) -> u64 {
+    1u64 << (lower_hash & 63)
+}
+
 /// A rule set (`css::RuleSet`: its rules and the media queries it was
-/// made with), and its selectors by bucket.
+/// made with), its selectors by bucket, and compiled bytecode.
 pub(crate) struct RuleIndex {
     pub(crate) set: RuleSet,
-    /// By the address of the id's string in the values table, which
-    /// `id_strings` holds (no other string has the address while it
-    /// lives).
-    ids: FxHashMap<usize, Vec<BucketEntry>>,
-    id_strings: Vec<DomString>,
+    /// Cold metadata table indexed by [`HotEntry::cold_idx`].
+    cold: Vec<ColdEntry>,
+    /// Unified compiled selector bytecode for this index (`Send + Sync`).
+    pub(crate) bytecode: BytecodeStore,
+    /// Keeps interned `DomString` values alive while this index holds their
+    /// addresses in `ids` and `bytecode.strings`.
+    pinned_values: Vec<DomString>,
+    /// By the address of the id's string in the values table.
+    ids: FxHashMap<usize, Vec<HotEntry>>,
     /// By the class's name ASCII lowercase (a quirks mode document matches
     /// classes ASCII case-insensitively; matching then checks the case).
-    classes: FxHashMap<NameId, Vec<BucketEntry>>,
+    classes: FxHashMap<NameId, Vec<HotEntry>>,
     /// By the tag's name as written and ASCII lowercase: an HTML element
     /// in an HTML document matches the lowercase one, any other the name
     /// as written (`clipPath`), as `selectors` does.
-    tags: FxHashMap<NameId, Vec<BucketEntry>>,
+    tags: FxHashMap<NameId, Vec<HotEntry>>,
+    /// Bare attribute selectors (`[hidden]`, `[dir=ltr i]`, `[data-id="99"]`),
+    /// keyed by attribute local name as written and ASCII lowercase.
+    attrs: FxHashMap<NameId, Vec<HotEntry>>,
     /// Whatever has none of those in its rightmost compound.
-    other: Vec<BucketEntry>,
-    /// 64-bit union of all non-empty keys in `ids`, `classes`, and `tags`
-    /// (Ladybird's `Buckets::key_bits`).
+    other: Vec<HotEntry>,
+    /// 64-bit union of all non-empty keys in `ids`, `classes`, `tags`, and
+    /// `attrs` (Ladybird's `Buckets::key_bits`).
     id_bits: u64,
     class_bits: u64,
     tag_bits: u64,
+    attr_bits: u64,
+    /// Dedicated `::marker` bucket (from tree buckets): only scanned when an
+    /// element has `display: list-item` (or during `StyleEngine::explain`).
+    pub(crate) marker: Vec<HotEntry>,
+    /// Dedicated `::selection` bucket (from tree buckets): skipped in O(1)
+    /// when empty.
+    pub(crate) selection: Vec<HotEntry>,
     /// The `:host` selectors, which only the host of the shadow tree whose
     /// sheets these are matches (Blink's `RuleSet::shadow_host_rules_`),
     /// and the `::slotted()` ones, which only what is assigned to its
     /// slots does (`slotted_pseudo_element_rules_`).
-    pub(crate) host: Vec<BucketEntry>,
-    pub(crate) slotted: Vec<BucketEntry>,
+    pub(crate) host: Vec<HotEntry>,
+    pub(crate) slotted: Vec<HotEntry>,
     /// The rules of a UA shadow tree's parts (`::placeholder`,
     /// `::-internal-inner-editor`: a shadow pseudo id's pseudo-element),
     /// matched against an element of a UA shadow tree as its host's
     /// pseudo-element.
-    pub(crate) parts: Vec<BucketEntry>,
-    /// Flat instruction stream for non-`covered` simple selectors matched
-    /// without `selectors::matching`.
-    easy_ops: Vec<EasyOp>,
+    pub(crate) parts: Vec<HotEntry>,
+    /// Whether ANY selector in this index has a subject-level attribute test
+    /// (allowing `collect_rule_blocks` to skip hashing non-UA attributes when
+    /// author stylesheets contain no attribute selectors).
+    pub(crate) has_attr_selectors: bool,
     pub(crate) features: Features,
     /// Its invalidation sets.
     pub(crate) sets: crate::invalidation::FeatureSets,
@@ -396,12 +530,11 @@ impl Features {
                 Component::AttributeOther(attribute) if left => {
                     Self::add_name(&mut self.attributes, &attribute.local_name.0);
                 }
-                Component::NonTSPseudoClass(css::selector::PseudoClass::WindowInactive) => {
+                Component::NonTSPseudoClass(PseudoClass::WindowInactive) => {
                     self.window_inactive = true;
                 }
                 Component::NonTSPseudoClass(
-                    class @ (css::selector::PseudoClass::Lang(_)
-                    | css::selector::PseudoClass::Dir(_)),
+                    class @ (PseudoClass::Lang(_) | PseudoClass::Dir(_)),
                 ) => {
                     // An ancestor's `lang` or `dir` decides it.
                     self.attributes
@@ -522,31 +655,44 @@ fn selector_target(selector: &Selector<Impl>, is_part_bucket: bool) -> u8 {
     }
 }
 
+fn pin_value(pinned: &mut Vec<DomString>, text: &str) -> usize {
+    let string = dom::intern_value(text);
+    let addr = string.addr();
+    if !pinned.iter().any(|s| DomString::ptr_eq(s, &string)) {
+        pinned.push(string);
+    }
+    addr
+}
+
 impl RuleIndex {
     /// `set`'s selectors by bucket, their names numbered on this thread
-    /// (`serial`'s). A `:host` selector and a `::slotted()` one are in
-    /// lists of their own, a UA shadow tree's pseudo-element's in none
-    /// (the DOM has no UA shadow trees).
+    /// (`serial`'s), and compiled into flat selector bytecode.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a set's rules and a rule's selectors are parsed from text in memory: fewer \
-                  than 2^32 of either, as `BucketEntry` numbers them"
+                  than 2^32 of either, as `ColdEntry` numbers them"
     )]
     pub(crate) fn new(set: RuleSet, serial: u32) -> Self {
         let mut index = Self {
             set,
+            cold: Vec::new(),
+            bytecode: BytecodeStore::default(),
+            pinned_values: Vec::new(),
             ids: FxHashMap::default(),
-            id_strings: Vec::new(),
             classes: FxHashMap::default(),
             tags: FxHashMap::default(),
+            attrs: FxHashMap::default(),
             other: Vec::new(),
             id_bits: 0,
             class_bits: 0,
             tag_bits: 0,
+            attr_bits: 0,
+            marker: Vec::new(),
+            selection: Vec::new(),
             host: Vec::new(),
             slotted: Vec::new(),
             parts: Vec::new(),
-            easy_ops: Vec::new(),
+            has_attr_selectors: false,
             features: Features::default(),
             sets: crate::invalidation::FeatureSets::default(),
             names: dom::StyleNames::default(),
@@ -554,7 +700,6 @@ impl RuleIndex {
         let mut found = Vec::new();
         for (rule, active) in index.set.rules().iter().enumerate() {
             let selectors = active.rule.selectors.slice();
-            let mut target_counts = [0u16; 5];
             let mut analyzed = smallvec::SmallVec::<[Analyzed; 4]>::with_capacity(selectors.len());
             for selector in selectors {
                 number_names(selector, serial);
@@ -565,64 +710,105 @@ impl RuleIndex {
                 }
                 index.sets.add_selector(selector);
                 add_names(&mut index.names, selector);
-                let info = analyze(selector, serial, &mut index.id_strings, &mut index.easy_ops);
-                if (info.target as usize) < target_counts.len() {
-                    let count = &mut target_counts[info.target as usize];
-                    *count = count.saturating_add(1);
-                }
+                let info = analyze(
+                    selector,
+                    serial,
+                    &mut index.pinned_values,
+                    &mut index.bytecode,
+                );
+                index.has_attr_selectors |= info.has_subject_attr;
                 analyzed.push(info);
             }
-            for ((at, selector), info) in selectors.iter().enumerate().zip(analyzed) {
+            for (at, selector) in selectors.iter().enumerate() {
+                let info = &analyzed[at];
                 if info.target == TARGET_SKIP {
                     continue;
                 }
-                let mut flags = 0u8;
-                if target_counts[info.target as usize] > 1 {
-                    flags |= FLAG_MULTI_SELECTOR;
+                // Only set `COLD_MULTI_SELECTOR` if another active selector in
+                // the same rule for the same target is not mutually exclusive
+                // with this selector (or if this selector lives in mixed-case
+                // attribute buckets where one element could hold both spellings).
+                let multi = info.force_multi
+                    || analyzed.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != at
+                            && other.target == info.target
+                            && !mutually_exclusive(info, other)
+                    });
+                let mut flags = (info.covered as u8) & COLD_COVERED_MASK;
+                if multi {
+                    flags |= COLD_MULTI_SELECTOR;
                 }
+                flags |= ((info.skip_key as u8) << COLD_SKIP_KEY_SHIFT) & COLD_SKIP_KEY_MASK;
                 if info.requires_html_ns {
-                    flags |= FLAG_REQUIRES_HTML_NS;
+                    flags |= COLD_REQUIRES_HTML_NS;
                 }
-                let entry = BucketEntry {
+                if info.requires_svg_ns {
+                    flags |= COLD_REQUIRES_SVG_NS;
+                }
+                let cold_idx =
+                    u32::try_from(index.cold.len()).expect("fewer than 2^32 indexed selectors");
+                index.cold.push(ColdEntry {
                     rule: rule as u32,
                     selector: at as u32,
                     specificity: selector.specificity(),
-                    // `name_hash` is ASCII case-insensitive: they hold in
-                    // a quirks mode document too.
-                    ancestor_hashes: AncestorHashes::new(selector, SelectorsQuirksMode::NoQuirks)
-                        .packed_hashes,
-                    subject_bloom: info.subject_bloom,
-                    covered_or_easy: info.covered_or_easy,
+                    code_or_name: info.code_or_name,
+                    code_len: info.code_len,
                     target: info.target,
-                    covered: info.covered,
                     flags,
-                    easy_len: info.easy_len,
-                };
-                found.push((info.bucket, entry));
+                });
+                let hot = HotEntry::new(
+                    cold_idx,
+                    info.subject_bloom,
+                    // `name_hash` is ASCII case-insensitive: they hold in a
+                    // quirks mode document too.
+                    AncestorHashes::new(selector, SelectorsQuirksMode::NoQuirks).packed_hashes,
+                    info.requires_html_ns,
+                    info.requires_svg_ns,
+                );
+                found.push((info.bucket.clone(), info.target, hot));
             }
         }
-        for (bucket, entry) in found {
+        for (bucket, target, entry) in found {
             match bucket {
                 Bucket::Host => index.host.push(entry),
                 Bucket::Slotted => index.slotted.push(entry),
                 Bucket::ShadowPart => index.parts.push(entry),
-                Bucket::Id(id) => {
-                    let pos = intern_id_string(&mut index.id_strings, &id);
-                    let addr = index.id_strings[pos as usize].addr();
+                _ if target == 3 => index.marker.push(entry),
+                _ if target == 4 => index.selection.push(entry),
+                Bucket::Id(addr) => {
                     index.id_bits |= id_key_bit(addr);
                     index.ids.entry(addr).or_default().push(entry);
                 }
-                Bucket::Class(class) => {
-                    let lower = names::intern(&class.to_ascii_lowercase());
+                Bucket::Class(lower) => {
                     index.class_bits |= class_key_bit(names::lower_hash(lower));
                     index.classes.entry(lower).or_default().push(entry);
                 }
                 Bucket::Tag(name, lower) => {
-                    let (name, lower) = (names::intern(&name), names::intern(&lower));
                     index.tag_bits |= tag_key_bit(names::lower_hash(lower));
                     index.tags.entry(name).or_default().push(entry);
                     if lower != name {
                         index.tags.entry(lower).or_default().push(entry);
+                    }
+                }
+                Bucket::Tags(pairs) => {
+                    let mut inserted = smallvec::SmallVec::<[NameId; 8]>::new();
+                    for (name, lower) in pairs {
+                        index.tag_bits |= tag_key_bit(names::lower_hash(lower));
+                        if !inserted.contains(&name) {
+                            inserted.push(name);
+                            index.tags.entry(name).or_default().push(entry);
+                        }
+                        if lower != name && !inserted.contains(&lower) {
+                            inserted.push(lower);
+                            index.tags.entry(lower).or_default().push(entry);
+                        }
+                    }
+                }
+                Bucket::Attr(name, lower) => {
+                    index.attr_bits |= attr_key_bit(names::lower_hash(lower));
+                    index.attrs.entry(name).or_default().push(entry);
+                    if lower != name {
+                        index.attrs.entry(lower).or_default().push(entry);
                     }
                 }
                 Bucket::Other => index.other.push(entry),
@@ -632,35 +818,31 @@ impl RuleIndex {
     }
 
     #[inline(always)]
-    pub(crate) fn easy_ops(&self, entry: BucketEntry) -> &[EasyOp] {
-        &self.easy_ops[entry.easy_range()]
+    pub(crate) fn cold(&self, entry: HotEntry) -> ColdEntry {
+        self.cold[entry.cold_idx()]
     }
 
-    #[inline(always)]
-    pub(crate) fn id_strings(&self) -> &[DomString] {
-        &self.id_strings
-    }
-
-    /// Visits every tree-bucket slice that an element with `keys` may match,
-    /// invoking `visit(entries, class_name)` directly without copying or
-    /// sorting candidates (`class_name` is `Some(exact_name)` when scanning a
-    /// class bucket, `None` for id, tag, and other buckets).
+    /// Visits every tree-bucket slice that an element with `keys` may match
+    /// (excluding `::marker` and `::selection`, which live in their own
+    /// dedicated buckets). `for_each_attr` is only called when `self.attr_bits`
+    /// intersects `keys.attr_bits`.
     pub(crate) fn for_each_tree_bucket(
         &self,
         keys: &ElementKeys<'_>,
         quirks: bool,
-        mut visit: impl FnMut(&[BucketEntry], Option<NameId>),
+        for_each_attr: impl FnOnce(&mut dyn FnMut(NameId)),
+        mut visit: impl FnMut(&[HotEntry], BucketProbe),
     ) {
         if self.id_bits != 0 {
             if quirks {
                 for rules in self.ids.values() {
-                    visit(rules, None);
+                    visit(rules, BucketProbe::Id);
                 }
             } else if (self.id_bits & keys.id_bit) != 0
                 && let Some(id) = keys.id_addr
                 && let Some(rules) = self.ids.get(&id)
             {
-                visit(rules, None);
+                visit(rules, BucketProbe::Id);
             } else {
                 #[cfg(debug_assertions)]
                 if let Some(id) = keys.id_addr {
@@ -691,7 +873,13 @@ impl RuleIndex {
                     continue;
                 }
                 if let Some(rules) = self.classes.get(&class.lower) {
-                    visit(rules, Some(class.name));
+                    visit(
+                        rules,
+                        BucketProbe::Class {
+                            exact: class.name,
+                            is_lower: class.name == class.lower,
+                        },
+                    );
                 }
             }
         } else {
@@ -705,7 +893,7 @@ impl RuleIndex {
         }
         if (self.tag_bits & tag_key_bit(keys.local_hash)) != 0 {
             if let Some(rules) = self.tags.get(&keys.local) {
-                visit(rules, None);
+                visit(rules, BucketProbe::Tag);
             }
         } else {
             #[cfg(debug_assertions)]
@@ -714,23 +902,38 @@ impl RuleIndex {
                 "tag_bits missed an existing tag bucket"
             );
         }
+        if (self.attr_bits & keys.attr_bits) != 0 {
+            let mut seen = smallvec::SmallVec::<[NameId; 8]>::new();
+            for_each_attr(&mut |local| {
+                if seen.contains(&local) {
+                    return;
+                }
+                seen.push(local);
+                if let Some(rules) = self.attrs.get(&local) {
+                    visit(rules, BucketProbe::Other);
+                }
+            });
+        }
         if !self.other.is_empty() {
-            visit(&self.other, None);
+            visit(&self.other, BucketProbe::Other);
         }
     }
 }
 
 /// The bucket fewest elements look in: the rightmost compound's id, else
-/// its class, else its name (Blink's `RuleSet::FindBestRuleSetAndAdd`).
+/// its class, else its tag (or finite tag union from `:is()`/`:link`), else
+/// its attribute, else `Other` (Blink's `RuleSet::FindBestRuleSetAndAdd`).
+#[derive(Clone)]
 enum Bucket {
     Host,
     Slotted,
-    /// A UA shadow tree's element's (`::placeholder`): the DOM has
-    /// none.
+    /// A UA shadow tree's element's (`::placeholder`): the DOM has none.
     ShadowPart,
-    Id(String),
-    Class(String),
-    Tag(String, String),
+    Id(usize),
+    Class(NameId),
+    Tag(NameId, NameId),
+    Tags(smallvec::SmallVec<[(NameId, NameId); 6]>),
+    Attr(NameId, NameId),
     Other,
 }
 
@@ -738,96 +941,111 @@ struct Analyzed {
     bucket: Bucket,
     subject_bloom: u64,
     covered: Covered,
-    covered_or_easy: u32,
-    easy_len: u8,
+    code_or_name: u32,
+    code_len: u16,
+    skip_key: SkipKey,
     target: u8,
     requires_html_ns: bool,
+    requires_svg_ns: bool,
+    has_subject_attr: bool,
+    force_multi: bool,
+    /// Proven subject-level invariants for mutual-exclusivity dedup across
+    /// selectors of the same rule.
+    subject_tag_lower: Option<NameId>,
+    subject_ns: Option<NameId>,
+    subject_id_lower: Option<String>,
 }
 
-fn intern_id_string(id_strings: &mut Vec<DomString>, id: &str) -> u32 {
-    let string = dom::intern_value(id);
-    if let Some(pos) = id_strings
-        .iter()
-        .position(|s| DomString::ptr_eq(s, &string))
+fn mutually_exclusive(a: &Analyzed, b: &Analyzed) -> bool {
+    if let (Some(ta), Some(tb)) = (a.subject_tag_lower, b.subject_tag_lower)
+        && ta != tb
     {
-        return u32::try_from(pos).expect("fewer than 2^32 distinct selector ids");
+        return true;
     }
-    let pos = u32::try_from(id_strings.len()).expect("fewer than 2^32 distinct selector ids");
-    id_strings.push(string);
-    pos
+    if let (Some(na), Some(nb)) = (a.subject_ns, b.subject_ns)
+        && na != nb
+    {
+        return true;
+    }
+    if let (Some(ia), Some(ib)) = (&a.subject_id_lower, &b.subject_id_lower)
+        && ia != ib
+    {
+        return true;
+    }
+    false
 }
 
-/// Compiles one selector component into an [`EasyOp`] if it is side-effect-free
-/// and handled by the flat matcher; returns `Ok(None)` for `*` (no-op) and
-/// `Err(())` for anything requiring full `selectors::matching`.
-fn compile_easy_component(
-    component: &Component<Impl>,
+/// Extracts a finite tag union from `:is(t1, t2, ...)` / `:where(t1, t2, ...)`
+/// when every branch is a single compound with a `LocalName` (e.g. UA
+/// `:is(dir, menu, ul)`). Returns `None` if any branch lacks a tag or is empty.
+fn extract_is_tag_union(
+    list: &[Selector<Impl>],
     serial: u32,
-    id_strings: &mut Vec<DomString>,
-) -> Result<Option<EasyOp>, ()> {
-    match component {
-        Component::LocalName(local) => {
-            let name = local
-                .name
-                .1
-                .get(serial)
-                .unwrap_or_else(|| names::intern(&local.name.0));
-            let lower = local
-                .lower_name
-                .1
-                .get(serial)
-                .unwrap_or_else(|| names::intern(&local.lower_name.0));
-            Ok(Some(EasyOp::LocalName { name, lower }))
-        }
-        Component::Class(class) => {
-            let exact = class
-                .1
-                .get(serial)
-                .unwrap_or_else(|| names::intern(&class.0));
-            let lower = names::intern(&class.0.to_ascii_lowercase());
-            Ok(Some(EasyOp::Class { exact, lower }))
-        }
-        Component::ID(id) => {
-            let idx = intern_id_string(id_strings, &id.0);
-            Ok(Some(EasyOp::Id(idx)))
-        }
-        Component::DefaultNamespace(url) => {
-            if url.1.get(serial) == Some(names::HTML_NAMESPACE) {
-                Ok(Some(EasyOp::HtmlNamespace))
-            } else {
-                Err(())
+) -> Option<smallvec::SmallVec<[(NameId, NameId); 6]>> {
+    if list.is_empty() || list.len() > 8 {
+        return None;
+    }
+    let mut tags = smallvec::SmallVec::<[(NameId, NameId); 6]>::with_capacity(list.len());
+    for sel in list {
+        let mut iter = sel.iter();
+        let mut found_tag = None;
+        for component in &mut iter {
+            if let Component::LocalName(local) = component {
+                let name = local
+                    .name
+                    .1
+                    .get(serial)
+                    .unwrap_or_else(|| names::intern(&local.name.0));
+                let lower = local
+                    .lower_name
+                    .1
+                    .get(serial)
+                    .unwrap_or_else(|| names::intern(&local.lower_name.0));
+                found_tag = Some((name, lower));
             }
         }
-        Component::ExplicitUniversalType => Ok(None),
-        _ => Err(()),
+        // Only hoist tag unions from single-compound branches (no combinators
+        // that could apply the tag to a different element, wait: `iter` yields
+        // the subject compound first, so even a complex branch like `div > p`
+        // requires the subject to be `p`! Still keep it simple and require no
+        // pseudo-element on the inner selector).
+        if sel.pseudo_element().is_some() {
+            return None;
+        }
+        tags.push(found_tag?);
     }
+    Some(tags)
 }
 
 /// Static analysis of one selector at index-build time: chooses its narrowest
-/// bucket, computes its 64-bit `subject_bloom`, determines whether hitting
-/// that bucket proves the entire selector matches (`covered`), and otherwise
-/// compiles flat [`EasyOp`] instructions when the selector is simple and
-/// side-effect-free.
+/// bucket, computes its 64-bit `subject_bloom`, detects unreachable top-level
+/// `:visited`, determines whether hitting its bucket proves the entire
+/// selector matches (`covered`), and compiles flat bytecode for everything else.
 fn analyze(
     selector: &Selector<Impl>,
     serial: u32,
-    id_strings: &mut Vec<DomString>,
-    easy_ops: &mut Vec<EasyOp>,
+    pinned_values: &mut Vec<DomString>,
+    bytecode: &mut BytecodeStore,
 ) -> Analyzed {
     let mut id: Option<&CssIdent> = None;
     let mut class: Option<&CssIdent> = None;
     let mut tag: Option<(&CssIdent, &CssIdent)> = None;
+    let mut attr_key: Option<(NameId, NameId)> = None;
+    let mut is_tag_union: Option<smallvec::SmallVec<[(NameId, NameId); 6]>> = None;
+    let mut has_link_pseudo = false;
     let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
     let (mut host, mut slotted, mut part) = (false, false, false);
     let mut pseudo_has_extra = false;
     let mut subject_has_extra = false;
     let mut requires_html_ns = false;
+    let mut requires_svg_ns = false;
+    let mut subject_ns: Option<NameId> = None;
+    let mut has_subject_attr = false;
     let mut subject_bloom = 0u64;
+    let mut seen_side_effect = false;
+    let mut unreachable_visited = false;
 
     let mut iter = selector.iter();
-    // A pseudo-element is its own compound right of `Combinator::PseudoElement`;
-    // inspect it separately before inspecting the originating element's subject
-    // compound.
     let mut has_pseudo = false;
     if selector.pseudo_element().is_some() {
         has_pseudo = true;
@@ -845,13 +1063,9 @@ fn analyze(
             pseudo_has_extra = true;
         }
         if iter.next_sequence() != Some(Combinator::PseudoElement) {
-            // Malformed/unexpected sequence after pseudo-element; stay conservative.
             subject_has_extra = true;
         }
     }
-
-    let mut easy_possible = !pseudo_has_extra && !subject_has_extra;
-    let mut draft_ops = smallvec::SmallVec::<[EasyOp; 8]>::new();
 
     for component in &mut iter {
         match component {
@@ -871,23 +1085,66 @@ fn analyze(
                 subject_bloom |= tag_bloom_bits(name_hash(&name.lower_name.0));
             }
             Component::AttributeInNoNamespaceExists {
-                local_name_lower, ..
+                local_name,
+                local_name_lower,
             } => {
+                has_subject_attr = true;
                 subject_bloom |= attr_bloom_bits(name_hash(&local_name_lower.0));
+                if attr_key.is_none() {
+                    let n = local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name.0));
+                    let l = local_name_lower
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name_lower.0));
+                    attr_key = Some((n, l));
+                }
                 subject_has_extra = true;
             }
             Component::AttributeInNoNamespace { local_name, .. } => {
+                has_subject_attr = true;
                 subject_bloom |= attr_bloom_bits(name_hash(&local_name.0));
+                if attr_key.is_none() {
+                    let n = local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name.0));
+                    attr_key = Some((n, n));
+                }
                 subject_has_extra = true;
             }
             Component::AttributeOther(attribute) => {
+                has_subject_attr = true;
                 subject_bloom |= attr_bloom_bits(name_hash(&attribute.local_name_lower.0));
+                if attr_key.is_none() {
+                    let n = attribute
+                        .local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&attribute.local_name.0));
+                    let l = attribute
+                        .local_name_lower
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&attribute.local_name_lower.0));
+                    attr_key = Some((n, l));
+                }
                 subject_has_extra = true;
             }
-            Component::ExplicitUniversalType => {}
-            Component::DefaultNamespace(url) => {
-                if url.1.get(serial) == Some(names::HTML_NAMESPACE) {
+            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => {}
+            Component::ExplicitNoNamespace => {
+                subject_ns = Some(names::NONE);
+                subject_has_extra = true;
+            }
+            Component::DefaultNamespace(url) | Component::Namespace(_, url) => {
+                let ns = url.1.get(serial).unwrap_or_else(|| names::intern(&url.0));
+                subject_ns = Some(ns);
+                if ns == names::HTML_NAMESPACE {
                     requires_html_ns = true;
+                } else if ns == names::SVG_NAMESPACE {
+                    requires_svg_ns = true;
                 } else {
                     subject_has_extra = true;
                 }
@@ -904,82 +1161,179 @@ fn analyze(
                 part |= pseudo.shadow_pseudo_id().is_some();
                 subject_has_extra = true;
             }
-            _ => {
+            Component::NonTSPseudoClass(pc) => {
+                match pc {
+                    PseudoClass::Visited if !seen_side_effect => {
+                        unreachable_visited = true;
+                    }
+                    PseudoClass::Link | PseudoClass::AnyLink => {
+                        has_link_pseudo = true;
+                    }
+                    _ => {}
+                }
+                if crate::invalidation::pseudo_class_state(pc) != 0 {
+                    seen_side_effect = true;
+                }
                 subject_has_extra = true;
             }
-        }
-        if easy_possible {
-            match compile_easy_component(component, serial, id_strings) {
-                Ok(Some(op)) => draft_ops.push(op),
-                Ok(None) => {}
-                Err(()) => easy_possible = false,
+            Component::Is(list) | Component::Where(list) => {
+                if is_tag_union.is_none() {
+                    is_tag_union = extract_is_tag_union(list.slice(), serial);
+                }
+                seen_side_effect = true;
+                subject_has_extra = true;
+            }
+            Component::Empty | Component::Nth(_) | Component::NthOf(_) | Component::Has(_) => {
+                seen_side_effect = true;
+                subject_has_extra = true;
+            }
+            _ => {
+                subject_has_extra = true;
             }
         }
     }
     let first_combinator = iter.next_sequence();
     let has_left_combinator = first_combinator.is_some();
 
+    let mut intern = |text: &str| pin_value(pinned_values, text);
+
+    let mut force_multi = false;
     let bucket = if slotted {
         Bucket::Slotted
     } else if host {
         Bucket::Host
     } else if part {
         Bucket::ShadowPart
-    } else if let Some(id) = id {
-        Bucket::Id(id.0.clone())
-    } else if let Some(class) = class {
-        Bucket::Class(class.0.clone())
+    } else if let Some(id_ident) = id {
+        Bucket::Id(intern(&id_ident.0))
+    } else if let Some(class_ident) = class {
+        Bucket::Class(names::intern(&class_ident.0.to_ascii_lowercase()))
     } else if let Some((name, lower)) = tag {
-        Bucket::Tag(name.0.clone(), lower.0.clone())
+        let name_id = name.1.get(serial).unwrap_or_else(|| names::intern(&name.0));
+        let lower_id = lower
+            .1
+            .get(serial)
+            .unwrap_or_else(|| names::intern(&lower.0));
+        Bucket::Tag(name_id, lower_id)
+    } else if let Some(tags) = is_tag_union {
+        Bucket::Tags(tags)
+    } else if has_link_pseudo && !has_pseudo {
+        // `:link` / `:any-link` can only ever match HTML `<a>` or `<area>`.
+        requires_html_ns = true;
+        subject_ns = Some(names::HTML_NAMESPACE);
+        Bucket::Tags(smallvec::smallvec![
+            (names::local::A, names::local::A),
+            (names::local::AREA, names::local::AREA),
+        ])
+    } else if let Some((name, lower)) = attr_key {
+        if name != lower {
+            force_multi = true;
+        }
+        Bucket::Attr(name, lower)
     } else {
         Bucket::Other
     };
 
     let is_part_bucket = matches!(bucket, Bucket::ShadowPart);
-    let target = selector_target(selector, is_part_bucket);
-    let is_tree_bucket = !matches!(bucket, Bucket::Host | Bucket::Slotted | Bucket::ShadowPart);
-    if !is_tree_bucket {
-        // Non-tree buckets match against a shadow host, slotted light-DOM node,
-        // or originating host rather than `element`'s own tree keys.
+    let mut target = selector_target(selector, is_part_bucket);
+    // An unreachable top-level `:visited` selector with no combinators to its
+    // left and no preceding side-effecting component can never match or record
+    // any flags/dependencies.
+    if unreachable_visited && !has_left_combinator && !pseudo_has_extra {
+        target = TARGET_SKIP;
+    }
+
+    let subject_tag_lower = tag.map(|(_, lower)| {
+        lower
+            .1
+            .get(serial)
+            .unwrap_or_else(|| names::intern(&lower.0))
+    });
+    let subject_id_lower = id.map(|ident| ident.0.to_ascii_lowercase());
+
+    if target == TARGET_SKIP {
         return Analyzed {
             bucket,
             subject_bloom: 0,
             covered: Covered::None,
-            covered_or_easy: 0,
-            easy_len: 0,
-            target,
+            code_or_name: 0,
+            code_len: 0,
+            skip_key: SkipKey::None,
+            target: TARGET_SKIP,
             requires_html_ns: false,
+            requires_svg_ns: false,
+            has_subject_attr,
+            force_multi: false,
+            subject_tag_lower,
+            subject_ns,
+            subject_id_lower,
         };
     }
 
-    // `::selection` is matched with `selection: true`; keep `covered` and
-    // `EasySelector` to the element itself and tree-abiding pseudo-elements
-    // (`::before`/`::after`/`::marker`).
+    let is_tree_bucket = !matches!(bucket, Bucket::Host | Bucket::Slotted | Bucket::ShadowPart);
+    let strip_stateless_pseudo = has_pseudo && matches!(target, 1..=3);
+    if !is_tree_bucket {
+        // Compile bytecode for `:host`, `::slotted()`, and UA shadow parts too.
+        let compiled = bytecode.compile_selector(
+            selector,
+            serial,
+            strip_stateless_pseudo,
+            BucketKeyHint::None,
+            &mut intern,
+        );
+        let (code_or_name, code_len, skip_key) = match compiled {
+            Some(range) => (range.start, range.len, range.skip_key),
+            None => (0, 0, SkipKey::None),
+        };
+        return Analyzed {
+            bucket,
+            subject_bloom: 0,
+            covered: Covered::None,
+            code_or_name,
+            code_len,
+            skip_key,
+            target,
+            requires_html_ns: false,
+            requires_svg_ns: false,
+            has_subject_attr: false,
+            force_multi: false,
+            subject_tag_lower,
+            subject_ns,
+            subject_id_lower,
+        };
+    }
+
+    // `::marker` (target 3) and `::selection` (target 4) live in flat pseudo
+    // buckets rather than keyed id/class/tag buckets, so only bare `::marker`
+    // (`Bucket::Other`) can be `Covered::Universal` and none can skip a bucket key.
+    let in_keyed_bucket = !matches!(target, 3 | 4);
     let plain_target = !has_pseudo || matches!(target, 1..=3);
     let can_cover = !has_left_combinator && !subject_has_extra && !pseudo_has_extra && plain_target;
 
     let (covered, covered_name) = if !can_cover {
         (Covered::None, 0)
+    } else if !in_keyed_bucket {
+        match (&bucket, id_count, class_count, tag_count) {
+            (Bucket::Other, 0, 0, 0) => (Covered::Universal, 0),
+            _ => (Covered::None, 0),
+        }
     } else {
         match (&bucket, id_count, class_count, tag_count) {
-            (Bucket::Id(_), 1, 0, 0) => (Covered::Id, 0),
+            (Bucket::Id(_), 1, 0, 0) => {
+                let str_idx = bytecode.intern_str(&id.expect("id bucket").0, &mut intern);
+                (Covered::Id, str_idx)
+            }
             (Bucket::Class(_), 0, 1, 0) => {
                 let exact = class
                     .and_then(|ident| ident.1.get(serial))
                     .unwrap_or_else(|| names::intern(&class.expect("class bucket").0));
                 (Covered::Class, exact)
             }
-            (Bucket::Tag(..), 0, 0, 1) => {
-                let (name, lower) = tag.expect("tag bucket");
-                let name_id = name.1.get(serial).unwrap_or_else(|| names::intern(&name.0));
-                let lower_id = lower
-                    .1
-                    .get(serial)
-                    .unwrap_or_else(|| names::intern(&lower.0));
+            (Bucket::Tag(name_id, lower_id), 0, 0, 1) => {
                 if name_id == lower_id {
                     (Covered::TagLower, 0)
                 } else {
-                    (Covered::TagMixed, name_id)
+                    (Covered::TagMixed, *name_id)
                 }
             }
             (Bucket::Other, 0, 0, 0) => (Covered::Universal, 0),
@@ -992,62 +1346,70 @@ fn analyze(
             bucket,
             subject_bloom,
             covered,
-            covered_or_easy: covered_name,
-            easy_len: 0,
+            code_or_name: covered_name,
+            code_len: 0,
+            skip_key: SkipKey::None,
             target,
             requires_html_ns,
+            requires_svg_ns,
+            has_subject_attr,
+            force_multi,
+            subject_tag_lower,
+            subject_ns,
+            subject_id_lower,
         };
     }
 
-    // Compile remaining ancestor compounds into flat `EasyOp`s when possible.
-    let (covered_or_easy, easy_len) = if easy_possible && plain_target {
-        let mut combinator = first_combinator;
-        while let Some(comb) = combinator {
-            match comb {
-                Combinator::Child => draft_ops.push(EasyOp::Child),
-                Combinator::Descendant => draft_ops.push(EasyOp::Descendant),
-                _ => {
-                    easy_possible = false;
-                    break;
-                }
-            }
-            for component in &mut iter {
-                match compile_easy_component(component, serial, id_strings) {
-                    Ok(Some(op)) => draft_ops.push(op),
-                    Ok(None) => {}
-                    Err(()) => {
-                        easy_possible = false;
-                        break;
-                    }
-                }
-            }
-            if !easy_possible {
-                break;
-            }
-            combinator = iter.next_sequence();
-        }
-        if easy_possible
-            && !draft_ops.is_empty()
-            && let Ok(len) = u8::try_from(draft_ops.len())
-            && let Ok(start) = u32::try_from(easy_ops.len())
-        {
-            easy_ops.extend_from_slice(&draft_ops);
-            (start, len)
-        } else {
-            (0, 0)
-        }
+    // Choose bucket-key op hoist hint when the selector lives in a keyed bucket.
+    let key_hint = if !in_keyed_bucket {
+        BucketKeyHint::None
     } else {
-        (0, 0)
+        match &bucket {
+            Bucket::Tag(name_id, lower_id) if name_id == lower_id => {
+                BucketKeyHint::LowerTag(*lower_id)
+            }
+            Bucket::Class(lower_id) => {
+                let exact = class
+                    .and_then(|ident| ident.1.get(serial))
+                    .unwrap_or_else(|| names::intern(&class.expect("class bucket").0));
+                if exact == *lower_id {
+                    BucketKeyHint::LowerClass(*lower_id)
+                } else {
+                    BucketKeyHint::None
+                }
+            }
+            Bucket::Id(addr) => BucketKeyHint::Id(*addr),
+            _ => BucketKeyHint::None,
+        }
+    };
+
+    let compiled = bytecode.compile_selector(
+        selector,
+        serial,
+        strip_stateless_pseudo,
+        key_hint,
+        &mut intern,
+    );
+    let (code_or_name, code_len, skip_key) = match compiled {
+        Some(range) => (range.start, range.len, range.skip_key),
+        None => (0, 0, SkipKey::None),
     };
 
     Analyzed {
         bucket,
         subject_bloom,
         covered: Covered::None,
-        covered_or_easy,
-        easy_len,
+        code_or_name,
+        code_len,
+        skip_key,
         target,
         requires_html_ns,
+        requires_svg_ns,
+        has_subject_attr,
+        force_multi,
+        subject_tag_lower,
+        subject_ns,
+        subject_id_lower,
     }
 }
 
@@ -1109,6 +1471,7 @@ pub(crate) fn number_names(selector: &Selector<Impl>, serial: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matcher::Op;
 
     fn index_of(css_text: &str, user_agent: bool) -> RuleIndex {
         let mut log = css::stylesheet::ParseLog::default();
@@ -1132,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn covered_and_subject_bloom_classification() {
+    fn hot_and_cold_entry_sizes_and_classification() {
         let idx = index_of(
             "
             #hero { color: red }
@@ -1150,18 +1513,24 @@ mod tests {
             .card::selection { color: red }
             .m1, .m2 { color: red }
             .t1, .t1::before { color: red }
+            h1, h2, h3 { font-weight: bold }
+            #id1, #id2 { color: green }
             ",
             false,
         );
 
-        assert_eq!(std::mem::size_of::<BucketEntry>(), 40);
+        assert_eq!(std::mem::size_of::<HotEntry>(), 24);
+        assert_eq!(std::mem::size_of::<ColdEntry>(), 20);
+        assert!(idx.has_attr_selectors);
+
         let hero_str = dom::intern_value("hero");
-        let hero_entry = idx.ids[&hero_str.addr()][0];
-        assert_eq!(hero_entry.covered, Covered::Id);
-        assert!(!hero_entry.has_easy());
-        assert!(!hero_entry.requires_html_ns());
-        assert!(!hero_entry.is_multi_selector());
-        assert_eq!(hero_entry.subject_bloom, id_bloom_bits(name_hash("hero")));
+        let hero_hot = idx.ids[&hero_str.addr()][0];
+        let hero = idx.cold(hero_hot);
+        assert_eq!(hero.covered(), Covered::Id);
+        assert!(!hero.has_bytecode());
+        assert!(!hero.requires_html_ns());
+        assert!(!hero.is_multi_selector());
+        assert_eq!(hero_hot.subject_bloom, id_bloom_bits(name_hash("hero")));
         let hero_keys = ElementKeys::new(
             names::local::DIV,
             names::HTML_NAMESPACE,
@@ -1169,106 +1538,156 @@ mod tests {
             Some((hero_str.addr(), name_hash("hero"))),
             &[],
             0,
+            0,
         );
-        assert!(hero_entry.is_covered(&hero_keys, false, None));
-        assert!(!hero_entry.is_covered(&hero_keys, true, None));
+        assert_eq!(
+            hero.eval_covered(&hero_keys, false, BucketProbe::Id, |_| false),
+            Some(true)
+        );
+        assert_eq!(
+            hero.eval_covered(&hero_keys, true, BucketProbe::Id, |str_idx| {
+                idx.bytecode.strings[str_idx as usize]
+                    .text
+                    .eq_ignore_ascii_case("HERO")
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            hero.eval_covered(&hero_keys, true, BucketProbe::Id, |_| false),
+            Some(false)
+        );
 
         let card_bucket = &idx.classes[&names::intern("card")];
-        // .card, .card::before, div.card, .parent .card, .card:hover, .card[data-x], .card::selection
-        assert_eq!(card_bucket.len(), 7);
-        assert_eq!(card_bucket[0].covered, Covered::Class);
-        assert_eq!(card_bucket[0].covered_or_easy, names::intern("card"));
-        assert!(!card_bucket[0].has_easy());
-        assert_eq!(card_bucket[0].target, 0);
-        assert_eq!(card_bucket[1].covered, Covered::Class);
-        assert_eq!(card_bucket[1].target, 1); // ::before
-        assert_eq!(card_bucket[2].covered, Covered::None); // div.card -> easy!
-        assert!(card_bucket[2].has_easy());
+        // .card, .card::before, div.card, .parent .card, .card:hover, .card[data-x]
+        // (`.card::selection` is routed to `idx.selection`).
+        assert_eq!(card_bucket.len(), 6);
+        assert_eq!(idx.cold(card_bucket[0]).covered(), Covered::Class);
+        assert_eq!(idx.cold(card_bucket[0]).code_or_name, names::intern("card"));
+        assert!(!idx.cold(card_bucket[0]).has_bytecode());
+        assert_eq!(idx.cold(card_bucket[0]).target, 0);
+        assert_eq!(idx.cold(card_bucket[1]).covered(), Covered::Class);
+        assert_eq!(idx.cold(card_bucket[1]).target, 1); // ::before
+        assert_eq!(idx.cold(card_bucket[2]).covered(), Covered::None); // div.card -> bytecode
+        assert!(idx.cold(card_bucket[2]).has_bytecode());
+        assert_eq!(idx.cold(card_bucket[2]).skip_key(), SkipKey::LowerClass);
         assert_eq!(
             card_bucket[2].subject_bloom,
             tag_bloom_bits(name_hash("div")) | class_bloom_bits(name_hash("card"))
         );
-        assert_eq!(card_bucket[3].covered, Covered::None); // .parent .card -> easy!
-        assert!(card_bucket[3].has_easy());
-        assert_eq!(card_bucket[4].covered, Covered::None); // .card:hover -> NOT easy
-        assert!(!card_bucket[4].has_easy());
-        assert_eq!(card_bucket[5].covered, Covered::None); // .card[data-x] -> NOT easy, attr bloom set
-        assert!(!card_bucket[5].has_easy());
+        assert!(idx.cold(card_bucket[3]).has_bytecode()); // .parent .card
+        assert!(idx.cold(card_bucket[4]).has_bytecode()); // .card:hover -> bytecode!
+        assert!(idx.cold(card_bucket[5]).has_bytecode()); // .card[data-x] -> bytecode!
         assert_eq!(
             card_bucket[5].subject_bloom,
             class_bloom_bits(name_hash("card")) | attr_bloom_bits(name_hash("data-x"))
         );
-        assert_eq!(card_bucket[6].covered, Covered::None); // .card::selection -> NOT easy
-        assert!(!card_bucket[6].has_easy());
-        assert_eq!(card_bucket[6].target, 4);
 
-        let mixed = idx.classes[&names::intern("mixed")][0];
-        assert_eq!(mixed.covered, Covered::Class);
-        assert_eq!(mixed.covered_or_easy, names::intern("Mixed"));
+        // `.card::selection` lives in dedicated `selection` bucket with bytecode.
+        assert_eq!(idx.selection.len(), 1);
+        let sel_cold = idx.cold(idx.selection[0]);
+        assert_eq!(sel_cold.target, 4);
+        assert!(sel_cold.has_bytecode());
+        assert_eq!(sel_cold.skip_key(), SkipKey::None);
 
-        let ab = idx.classes[&names::intern("a")][0];
-        assert_eq!(ab.covered, Covered::None);
-        assert!(ab.has_easy());
-        assert_eq!(
-            ab.subject_bloom,
-            class_bloom_bits(name_hash("a")) | class_bloom_bits(name_hash("b"))
-        );
+        let mixed = idx.cold(idx.classes[&names::intern("mixed")][0]);
+        assert_eq!(mixed.covered(), Covered::Class);
+        assert_eq!(mixed.code_or_name, names::intern("Mixed"));
 
         let div_bucket = &idx.tags[&names::intern("div")];
         assert_eq!(div_bucket.len(), 2);
-        assert_eq!(div_bucket[0].covered, Covered::TagLower);
-        assert_eq!(div_bucket[1].covered, Covered::TagMixed);
-        assert_eq!(div_bucket[1].covered_or_easy, names::intern("DIV"));
+        assert_eq!(idx.cold(div_bucket[0]).covered(), Covered::TagLower);
+        assert_eq!(idx.cold(div_bucket[1]).covered(), Covered::TagMixed);
+        assert_eq!(idx.cold(div_bucket[1]).code_or_name, names::intern("DIV"));
 
         assert_eq!(idx.other.len(), 1);
-        assert_eq!(idx.other[0].covered, Covered::Universal);
+        assert_eq!(idx.cold(idx.other[0]).covered(), Covered::Universal);
 
-        // `.m1, .m2` shares target 0 -> multi_selector = true
-        assert!(idx.classes[&names::intern("m1")][0].is_multi_selector());
-        assert!(idx.classes[&names::intern("m2")][0].is_multi_selector());
-        // `.t1, .t1::before` targets 0 and 1 -> each target has count 1 -> multi_selector = false
+        // `.m1, .m2` shares target 0 and classes aren't mutually exclusive -> multi = true.
+        assert!(
+            idx.cold(idx.classes[&names::intern("m1")][0])
+                .is_multi_selector()
+        );
+        assert!(
+            idx.cold(idx.classes[&names::intern("m2")][0])
+                .is_multi_selector()
+        );
+        // `.t1, .t1::before` targets 0 and 1 -> multi = false.
         let t1_bucket = &idx.classes[&names::intern("t1")];
         assert_eq!(t1_bucket.len(), 2);
-        assert!(!t1_bucket[0].is_multi_selector());
-        assert!(!t1_bucket[1].is_multi_selector());
+        assert!(!idx.cold(t1_bucket[0]).is_multi_selector());
+        assert!(!idx.cold(t1_bucket[1]).is_multi_selector());
+        // `h1, h2, h3` and `#id1, #id2` are mutually exclusive -> multi = false!
+        assert!(!idx.cold(idx.tags[&names::local::H1][0]).is_multi_selector());
+        assert!(!idx.cold(idx.tags[&names::local::H2][0]).is_multi_selector());
+        assert!(
+            !idx.cold(idx.ids[&dom::intern_value("id1").addr()][0])
+                .is_multi_selector()
+        );
     }
 
     #[test]
-    fn user_agent_default_namespace_sets_requires_html_ns() {
+    fn user_agent_default_namespace_and_svg_namespace_bits() {
         let ua = index_of("div { display: block } svg|rect { display: inline }", true);
-        let div = ua.tags[&names::intern("div")][0];
-        assert_eq!(div.covered, Covered::TagLower);
+        let div_hot = ua.tags[&names::intern("div")][0];
+        let div = ua.cold(div_hot);
+        assert_eq!(div.covered(), Covered::TagLower);
         assert!(div.requires_html_ns());
-        let rect = ua.tags[&names::intern("rect")][0];
-        // Explicit `svg|` namespace is NOT DefaultNamespace(HTML) -> conservative Covered::None
-        assert_eq!(rect.covered, Covered::None);
+        let rect_hot = ua.tags[&names::intern("rect")][0];
+        let rect = ua.cold(rect_hot);
+        assert_eq!(rect.covered(), Covered::TagLower);
+        assert!(rect.requires_svg_ns());
         assert!(!rect.requires_html_ns());
 
-        // HTML element satisfies requires_html_ns; SVG element does not.
-        let html_div =
-            ElementKeys::new(names::local::DIV, names::HTML_NAMESPACE, true, None, &[], 0);
-        let svg_div = ElementKeys::new(names::local::DIV, names::SVG_NAMESPACE, true, None, &[], 0);
-        assert!(div.is_covered(&html_div, false, None));
-        assert!(!div.is_covered(&svg_div, false, None));
-        assert!(!rect.has_easy());
+        let html_div = ElementKeys::new(
+            names::local::DIV,
+            names::HTML_NAMESPACE,
+            true,
+            None,
+            &[],
+            0,
+            0,
+        );
+        let svg_div = ElementKeys::new(
+            names::local::DIV,
+            names::SVG_NAMESPACE,
+            true,
+            None,
+            &[],
+            0,
+            0,
+        );
+        assert!(div_hot.matches_namespace(&html_div));
+        assert!(!div_hot.matches_namespace(&svg_div));
+        assert_eq!(
+            div.eval_covered(&html_div, false, BucketProbe::Tag, |_| false),
+            Some(true)
+        );
+        assert_eq!(
+            div.eval_covered(&svg_div, false, BucketProbe::Tag, |_| false),
+            Some(false)
+        );
+        assert!(rect_hot.matches_namespace(&svg_div));
+        assert!(!rect_hot.matches_namespace(&html_div));
     }
 
     #[test]
-    fn non_tree_buckets_clear_subject_bloom_and_covered() {
+    fn non_tree_buckets_compile_bytecode_with_zero_subject_bloom() {
         let idx = index_of(
             "input::placeholder { color: red } :host(.a) { color: red } ::slotted(.b) { color: red }",
             false,
         );
-        for entry in [idx.parts[0], idx.host[0], idx.slotted[0]] {
-            assert_eq!(entry.subject_bloom, 0);
-            assert_eq!(entry.covered, Covered::None);
-            assert!(!entry.has_easy());
-            assert!(!entry.requires_html_ns());
+        for hot in [idx.parts[0], idx.host[0], idx.slotted[0]] {
+            let cold = idx.cold(hot);
+            assert_eq!(hot.subject_bloom, 0);
+            assert_eq!(cold.covered(), Covered::None);
+            assert!(cold.has_bytecode());
+            assert!(!cold.requires_html_ns());
+            assert!(!cold.requires_svg_ns());
         }
     }
 
     #[test]
-    fn attribute_subject_bloom_and_easy_selector_compilation() {
+    fn attribute_buckets_and_bytecode_compilation() {
         let idx = index_of(
             "
             [hidden] { display: none }
@@ -1280,58 +1699,162 @@ mod tests {
             ",
             false,
         );
-        assert_eq!(idx.other.len(), 3);
+        assert!(idx.other.is_empty());
         assert_eq!(
-            idx.other[0].subject_bloom,
+            idx.attrs[&names::local::HIDDEN][0].subject_bloom,
             attr_bloom_bits(name_hash("hidden"))
         );
         assert_eq!(
-            idx.other[1].subject_bloom,
+            idx.attrs[&names::local::DIR][0].subject_bloom,
             attr_bloom_bits(name_hash("dir"))
         );
         assert_eq!(
-            idx.other[2].subject_bloom,
+            idx.attrs[&names::intern("viewBox")][0].subject_bloom,
             attr_bloom_bits(name_hash("viewbox"))
         );
-
-        // Non-HTML `DefaultNamespace` must be rejected by `compile_easy_component`.
-        let svg_url = CssIdent::from("http://www.w3.org/2000/svg");
-        svg_url.1.set(1, names::SVG_NAMESPACE);
-        let mut ids = Vec::new();
         assert!(
-            compile_easy_component(&Component::DefaultNamespace(svg_url), 1, &mut ids).is_err()
+            idx.cold(idx.attrs[&names::intern("viewBox")][0])
+                .is_multi_selector()
         );
 
-        let c_entry = idx.classes[&names::intern("c")][0];
-        assert!(c_entry.has_easy());
+        let c_cold = idx.cold(idx.classes[&names::intern("c")][0]);
+        assert!(c_cold.has_bytecode());
+        assert_eq!(c_cold.skip_key(), SkipKey::LowerClass);
+        assert!(c_cold.can_skip_first_op(
+            BucketProbe::Class {
+                exact: names::intern("c"),
+                is_lower: true,
+            },
+            false
+        ));
+        assert!(!c_cold.can_skip_first_op(
+            BucketProbe::Class {
+                exact: names::intern("C"),
+                is_lower: false,
+            },
+            false
+        ));
+        assert!(c_cold.can_skip_first_op(
+            BucketProbe::Class {
+                exact: names::intern("C"),
+                is_lower: false,
+            },
+            true
+        ));
+        let (s, e) = c_cold.bytecode_range();
         assert_eq!(
-            idx.easy_ops(c_entry),
+            &idx.bytecode.ops[s..e],
             &[
-                EasyOp::Class {
+                Op::Class {
                     exact: names::intern("c"),
                     lower: names::intern("c"),
                 },
-                EasyOp::Descendant,
-                EasyOp::Class {
+                Op::Descendant,
+                Op::Class {
                     exact: names::intern("b"),
                     lower: names::intern("b"),
                 },
-                EasyOp::Child,
-                EasyOp::Class {
+                Op::Child,
+                Op::Class {
                     exact: names::intern("a"),
                     lower: names::intern("a"),
                 },
             ]
         );
-        // Sibling combinator and state pseudo-class on ancestor must NOT compile to easy ops.
-        assert!(!idx.classes[&names::intern("y")][0].has_easy());
-        assert!(!idx.classes[&names::intern("q")][0].has_easy());
+        // Sibling combinators and ancestor pseudo-classes compile to bytecode too!
+        let y_cold = idx.cold(idx.classes[&names::intern("y")][0]);
+        assert!(y_cold.has_bytecode());
+        let (ys, _ye) = y_cold.bytecode_range();
+        assert_eq!(idx.bytecode.ops[ys + 1], Op::MarkLaterSiblings);
+        assert!(idx.cold(idx.classes[&names::intern("q")][0]).has_bytecode());
+    }
+
+    #[test]
+    fn ua_stylesheet_empties_other_and_uses_only_known_subject_attrs() {
+        let mut log = css::stylesheet::ParseLog::default();
+        let sheet = css::stylesheet::Stylesheet::parse(
+            style_resolver::UA_CSS,
+            css::stylesheet::Origin::UserAgent,
+            &mut log,
+        );
+        let mut set = RuleSet::default();
+        set.add_rules(
+            &sheet.rules,
+            &css::media::MediaEnvironment {
+                width: 800.0,
+                height: 600.0,
+                device_pixel_ratio: 1.0,
+            },
+            0,
+        );
+        let ua = RuleIndex::new(set, 1);
+
+        // `::marker` lives in its own bucket, not `other`.
+        assert_eq!(ua.marker.len(), 1);
+        assert_eq!(ua.cold(ua.marker[0]).covered(), Covered::Universal);
+
+        // `:visited` skipped, `:link` in `a`/`area`, `[hidden]`/`[dir]` in `attrs`,
+        // `:is(dir, menu, ...)` in tag buckets: only `:focus-visible` (HTML),
+        // `svg|*:focus-visible` (SVG), and `svg|*:not(svg|svg)` (SVG) remain in `other`!
+        assert_eq!(ua.other.len(), 3);
+        let html_other = ua
+            .other
+            .iter()
+            .filter(|h| !ua.cold(**h).requires_svg_ns())
+            .count();
+        assert_eq!(
+            html_other, 1,
+            "only `:focus-visible` remains in ua.other for HTML elements"
+        );
+        // `:focus-visible` has no type/universal selector so default `@namespace`
+        // does not apply to it; on an SVG element both `:focus-visible` and
+        // `svg|*:focus-visible` can match, so `is_multi_selector()` must stay true!
+        assert!(ua.cold(ua.other[0]).is_multi_selector());
+        // `svg|*:not(svg|svg)` is a single-selector rule (`multi == false`).
+        assert!(ua.other.iter().any(|h| !ua.cold(*h).is_multi_selector()));
+
+        // Verify `collect_rule_blocks`'s UA-only attribute fast filter: every
+        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE}.
+        let allowed = [names::local::HIDDEN, names::local::DIR, names::local::TYPE];
+        for &attr_key in ua.attrs.keys() {
+            assert!(
+                allowed.contains(&attr_key),
+                "unexpected UA subject attr bucket {attr_key:?}"
+            );
+        }
+        for active in ua.set.rules() {
+            for sel in active.rule.selectors.slice() {
+                let mut iter = sel.iter();
+                if sel.pseudo_element().is_some() {
+                    for _ in &mut iter {}
+                    let _ = iter.next_sequence();
+                }
+                for comp in &mut iter {
+                    let local = match comp {
+                        Component::AttributeInNoNamespaceExists {
+                            local_name_lower, ..
+                        } => Some(names::intern(&local_name_lower.0)),
+                        Component::AttributeInNoNamespace { local_name, .. } => {
+                            Some(names::intern(&local_name.0))
+                        }
+                        Component::AttributeOther(a) => Some(names::intern(&a.local_name_lower.0)),
+                        _ => None,
+                    };
+                    if let Some(local) = local {
+                        assert!(
+                            allowed.contains(&local),
+                            "unexpected UA subject attr {local:?} in selector {sel:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn key_bits_cover_every_inserted_bucket() {
         let idx = index_of(
-            "#one { color: red } .cls { color: red } span { color: red }",
+            "#one { color: red } .cls { color: red } span { color: red } [data-k] { color: red }",
             false,
         );
         let one = dom::intern_value("one");
@@ -1344,5 +1867,10 @@ mod tests {
             idx.tag_bits & tag_key_bit(names::lower_hash(names::local::SPAN)),
             0
         );
+        assert_ne!(
+            idx.attr_bits & attr_key_bit(names::lower_hash(names::intern("data-k"))),
+            0
+        );
+        assert!(!index_of("div { color: red }", false).has_attr_selectors);
     }
 }

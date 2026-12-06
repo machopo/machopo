@@ -335,7 +335,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether DevTools forces pseudo-classes on an element: the one read
     /// matching and a removal have while it doesn't.
     #[inline]
-    pub(crate) fn has_forced_pseudo_classes(&self) -> bool {
+    pub fn has_forced_pseudo_classes(&self) -> bool {
         self.changes.forced.any.get()
     }
 

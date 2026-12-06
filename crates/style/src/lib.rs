@@ -66,6 +66,7 @@
 mod bloom;
 mod hints;
 mod invalidation;
+mod matcher;
 mod query;
 mod rule_index;
 mod rule_set_invalidation;
@@ -102,11 +103,14 @@ use style_resolver::cascade::{
 
 use crate::bloom::StyleBloom;
 use crate::invalidation::{Invalidated, InvalidationFeatures, SiblingInvalidation};
-use crate::rule_index::{BucketEntry, EasyOp, ElementKeys, Features, RuleIndex, attr_bloom_bits};
+use crate::matcher::{MatchCaches, MatchContext, MatchMode, MatchSink, NoopSink, match_compiled};
+use crate::rule_index::{
+    BucketProbe, ElementKeys, Features, HotEntry, RuleIndex, attr_bloom_bits, attr_key_bit,
+};
 use crate::rule_set_invalidation::{
     Found, RuleSetInvalidation, ScopeSheetRules, SheetsChange, changed_rules,
 };
-use crate::selector::StyleElement;
+use crate::selector::{DomMatchElement, DomSink, StyleElement};
 use crate::shadow_sheets::ShadowScopes;
 
 pub use crate::query::{SelectorQuery, compound_elements_for_testing, full_matches_for_testing};
@@ -170,6 +174,9 @@ pub struct StyleEngine {
     /// Reusable scratch buffer for merging multi-selector rules that match the
     /// same element within one `RuleIndex` (`(target_index, rule, specificity)`).
     matched_multi: Vec<(u8, u32, u32)>,
+    /// Reusable per-recalc `:nth-*` and `:has()` caches for the bytecode matcher
+    /// (cleared at the end of each recalc; allocates nothing when unused).
+    match_caches: MatchCaches<usize>,
     /// SVG presentation attributes' declarations by attribute and value
     /// (`hints`): moved into each recalc's walk and back.
     presentation_attributes: style_resolver::PresentationAttributeCache<dom::NameId>,
@@ -233,6 +240,9 @@ struct Testing {
     /// Selectors matched in full against an element (past the buckets
     /// and the bloom filter).
     matched_selectors: usize,
+    /// Selectors that fell back to `selectors::matching::matches_selector` in
+    /// non-linear mode (expected 0 when bytecode compiles everything).
+    fallback_selectors: usize,
     /// Tree scopes whose sheets were collected (their tree walked for
     /// them): the document's and shadow roots'.
     collected_tree_scopes: usize,
@@ -408,6 +418,7 @@ impl StyleEngine {
             initial: Arc::new(ComputedStyle::initial()),
             bloom: None,
             matched_multi: Vec::new(),
+            match_caches: MatchCaches::default(),
             presentation_attributes: style_resolver::PresentationAttributeCache::default(),
             whole_presentation: hints::WholeElementPresentationCache::default(),
             background_image_urls: Vec::new(),
@@ -497,6 +508,12 @@ impl StyleEngine {
     /// the debug build's checks').
     pub fn matched_selectors_for_testing(&self) -> usize {
         self.testing.matched_selectors
+    }
+
+    /// How many selectors fell back to `selectors::matching::matches_selector`
+    /// outside linear testing mode, so far.
+    pub fn fallback_selectors_for_testing(&self) -> usize {
+        self.testing.fallback_selectors
     }
 
     /// Matches every selector of every sheet against each element, as if
@@ -787,6 +804,8 @@ impl StyleEngine {
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
         let matched_multi = std::mem::take(&mut self.matched_multi);
+        let mut match_caches = std::mem::take(&mut self.match_caches);
+        match_caches.clear();
         let mut walk = Walk {
             cx,
             serial: self.serial,
@@ -802,12 +821,13 @@ impl StyleEngine {
             env,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
+            has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
             cache: &cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bloom,
-            caches: SelectorCaches::default(),
-            pseudo_caches: SelectorCaches::default(),
+            match_caches,
+            fallback_caches: None,
             root_font_size,
             initial_font_size: initial.font.size,
             attr_names: Vec::new(),
@@ -821,6 +841,7 @@ impl StyleEngine {
             met: Vec::new(),
             linear: self.testing.linear_matching,
             matched: 0,
+            fallback_matched: 0,
             selector_flags: NeedsSelectorFlags::Yes,
             matched_selectors: None,
             #[cfg(debug_assertions)]
@@ -894,6 +915,10 @@ impl StyleEngine {
         cx.forget_removed(&walk.met);
         // Before the debug build's checks below, which match again.
         self.testing.matched_selectors = self.testing.matched_selectors.wrapping_add(walk.matched);
+        self.testing.fallback_selectors = self
+            .testing
+            .fallback_selectors
+            .wrapping_add(walk.fallback_matched);
         #[cfg(debug_assertions)]
         check_passed_over(
             &mut walk,
@@ -949,6 +974,8 @@ impl StyleEngine {
         walk.bloom.shrink_if_large();
         self.bloom = Some(walk.bloom);
         self.matched_multi = return_matched_multi(walk.matched_multi);
+        walk.match_caches.clear();
+        self.match_caches = walk.match_caches;
         self.matched_properties = cache.into_inner();
         if self.names_stale {
             self.give_names(cx, document);
@@ -1002,12 +1029,13 @@ impl StyleEngine {
             env,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
+            has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
             cache: &cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bloom,
-            caches: SelectorCaches::default(),
-            pseudo_caches: SelectorCaches::default(),
+            match_caches: MatchCaches::default(),
+            fallback_caches: None,
             root_font_size: initial.font.size,
             initial_font_size: initial.font.size,
             attr_names: Vec::new(),
@@ -1021,6 +1049,7 @@ impl StyleEngine {
             met: Vec::new(),
             linear: self.testing.linear_matching,
             matched: 0,
+            fallback_matched: 0,
             selector_flags: NeedsSelectorFlags::No,
             matched_selectors: Some(Vec::new()),
             #[cfg(debug_assertions)]
@@ -1051,7 +1080,7 @@ impl StyleEngine {
             &mut walk.whole_presentation,
         );
         let mut provenance = Vec::new();
-        walk.collect_rule_blocks(element, Some(&mut provenance));
+        walk.collect_rule_blocks(element, Some(&mut provenance), true);
         let matched = walk.matched_selectors.take().unwrap_or_default();
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
@@ -1765,6 +1794,9 @@ enum Target {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Tree,
+    /// Deferred `::marker` pass for elements whose own cascade yielded
+    /// `display: list-item`.
+    MarkerOnly,
     Host,
     Slotted,
     Part,
@@ -1777,6 +1809,7 @@ enum Which {
 /// (css-scoping's "Shadow Trees and the Cascade": its own first, 0, then
 /// the trees of the slots it is assigned through, then its own shadow
 /// tree), and its first rule's order after the UA's.
+#[derive(Clone, Copy)]
 struct Source<'s, 'gc> {
     index: &'s RuleIndex,
     which: Which,
@@ -1873,6 +1906,7 @@ struct Walk<'s, 'a, 'gc> {
     env: Environment,
     quirks: bool,
     is_html_document: bool,
+    has_forced_pseudo_classes: bool,
     cache: &'s RefCell<MatchedPropertiesCache>,
     /// Reusable buffer for merging matched multi-selector rules within one
     /// `RuleIndex` (`(target_index, rule, specificity)`).
@@ -1882,8 +1916,10 @@ struct Walk<'s, 'a, 'gc> {
     /// by value on the stack.
     matched_rules: [Vec<Block<'s>>; 5],
     bloom: StyleBloom,
-    caches: SelectorCaches,
-    pseudo_caches: SelectorCaches,
+    match_caches: MatchCaches<usize>,
+    /// Lazily allocated `selectors` caches used only in linear testing mode or
+    /// if a selector overflows bytecode compilation.
+    fallback_caches: Option<(SelectorCaches, SelectorCaches)>,
     /// What `rem` is: the root's font size, once styled (this walk's or
     /// the last one's).
     root_font_size: f32,
@@ -1916,6 +1952,7 @@ struct Walk<'s, 'a, 'gc> {
     /// selectors matched in full (`matched_selectors_for_testing`).
     linear: bool,
     matched: usize,
+    fallback_matched: usize,
     /// Whether matching sets the elements' selector flags (what a change of
     /// them restyles): not for `StyleEngine::explain`, which changes
     /// nothing.
@@ -3296,13 +3333,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// Collects the rule declaration blocks `element` matches (Blink's
     /// `ElementRuleCollector`'s matched rules) into `self.matched_rules` in
     /// `TARGETS`' order, each non-empty target sorted by `CascadePriority`.
-    /// What `cascade` cascades and `StyleEngine::explain` tells DevTools: the
-    /// two can't differ.
+    /// When `include_marker` is `false` (normal cascade), tree `::marker`
+    /// buckets are deferred until `display == Display::ListItem` is known;
+    /// `StyleEngine::explain` passes `include_marker = true`.
     fn collect_rule_blocks(
         &mut self,
         element: NodeRef<'gc>,
         mut provenance: Option<&mut Vec<Provenance<'s>>>,
-    ) {
+        include_marker: bool,
+    ) -> (ElementKeys<'gc>, smallvec::SmallVec<[Source<'s, 'gc>; 4]>) {
         let mut matched_rules = std::mem::take(&mut self.matched_rules);
         for target in &mut matched_rules {
             target.clear();
@@ -3321,9 +3360,26 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 (borrowed.addr(), name_hash(&borrowed.to_str()))
             });
         let classes = self.cx.class_names(element);
+        let sources = self.sources(element);
+        let any_author_attr = sources
+            .iter()
+            .any(|s| !std::ptr::eq(s.index, self.ua) && s.index.has_attr_selectors);
         let mut attr_bloom = 0u64;
+        let mut attr_bits = 0u64;
         self.cx.for_each_attribute_local(element, |local| {
-            attr_bloom |= attr_bloom_bits(names::lower_hash(local));
+            // UA `html.css` only has subject attribute selectors on `hidden`,
+            // `dir`, and `type`; skip hashing dynamic `data-*`/`aria-*`/etc.
+            // attributes when no author/shadow index has subject attribute rules.
+            if any_author_attr
+                || matches!(
+                    local,
+                    names::local::HIDDEN | names::local::DIR | names::local::TYPE
+                )
+            {
+                let hash = names::lower_hash(local);
+                attr_bloom |= attr_bloom_bits(hash);
+                attr_bits |= attr_key_bit(hash);
+            }
         });
         let keys = ElementKeys::new(
             qids.local,
@@ -3332,56 +3388,117 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             id,
             classes,
             attr_bloom,
+            attr_bits,
         );
         let ua_rules = self.ua.set.rules().len();
-        for source in self.sources(element) {
-            let Source {
-                index,
-                which,
-                host,
-                tree_order,
-                first,
-                scope,
-            } = source;
-            let origin = if std::ptr::eq(index, self.ua) {
-                Origin::UserAgent
-            } else {
-                Origin::Author
-            };
-            let first = if origin == Origin::UserAgent {
-                0
-            } else {
-                ua_rules.saturating_add(first)
-            };
-            self.matching(
-                element,
-                &keys,
-                index,
-                which,
-                host,
-                |target, order, specificity, rule| {
-                    let target_blocks = &mut matched_rules[target_index(target)];
-                    push_block(
-                        |block| target_blocks.push(block),
-                        origin,
-                        tree_order,
-                        false,
-                        specificity,
-                        first.saturating_add(order),
-                        &rule.block,
-                        BlockSource::Rule(rule),
-                    );
-                    if let Some(provenance) = provenance.as_deref_mut() {
-                        provenance.push(Provenance {
-                            tree: CascadePriority::tree(tree_order, false),
-                            order: first.saturating_add(order),
-                            index,
-                            rule: order,
-                            scope,
-                        });
-                    }
-                },
-            );
+        let needs_flags = self.selector_flags == NeedsSelectorFlags::Yes;
+        if needs_flags {
+            let mut sink = DomSink::new(self.cx, element);
+            for &source in &sources {
+                let Source {
+                    index,
+                    which,
+                    host,
+                    tree_order,
+                    first,
+                    scope,
+                } = source;
+                let origin = if std::ptr::eq(index, self.ua) {
+                    Origin::UserAgent
+                } else {
+                    Origin::Author
+                };
+                let first = if origin == Origin::UserAgent {
+                    0
+                } else {
+                    ua_rules.saturating_add(first)
+                };
+                self.matching_with_sink(
+                    element,
+                    &keys,
+                    index,
+                    which,
+                    host,
+                    include_marker,
+                    &mut sink,
+                    |target, order, specificity, rule| {
+                        let target_blocks = &mut matched_rules[target_index(target)];
+                        push_block(
+                            |block| target_blocks.push(block),
+                            origin,
+                            tree_order,
+                            false,
+                            specificity,
+                            first.saturating_add(order),
+                            &rule.block,
+                            BlockSource::Rule(rule),
+                        );
+                        if let Some(provenance) = provenance.as_deref_mut() {
+                            provenance.push(Provenance {
+                                tree: CascadePriority::tree(tree_order, false),
+                                order: first.saturating_add(order),
+                                index,
+                                rule: order,
+                                scope,
+                            });
+                        }
+                    },
+                );
+            }
+            sink.flush();
+        } else {
+            let mut sink = NoopSink;
+            for &source in &sources {
+                let Source {
+                    index,
+                    which,
+                    host,
+                    tree_order,
+                    first,
+                    scope,
+                } = source;
+                let origin = if std::ptr::eq(index, self.ua) {
+                    Origin::UserAgent
+                } else {
+                    Origin::Author
+                };
+                let first = if origin == Origin::UserAgent {
+                    0
+                } else {
+                    ua_rules.saturating_add(first)
+                };
+                self.matching_with_sink(
+                    element,
+                    &keys,
+                    index,
+                    which,
+                    host,
+                    include_marker,
+                    &mut sink,
+                    |target, order, specificity, rule| {
+                        let target_blocks = &mut matched_rules[target_index(target)];
+                        push_block(
+                            |block| target_blocks.push(block),
+                            origin,
+                            tree_order,
+                            false,
+                            specificity,
+                            first.saturating_add(order),
+                            &rule.block,
+                            BlockSource::Rule(rule),
+                        );
+                        if let Some(provenance) = provenance.as_deref_mut() {
+                            provenance.push(Provenance {
+                                tree: CascadePriority::tree(tree_order, false),
+                                order: first.saturating_add(order),
+                                index,
+                                rule: order,
+                                scope,
+                            });
+                        }
+                    },
+                );
+            }
         }
         for target in &mut matched_rules {
             if target.len() > 1 {
@@ -3389,6 +3506,101 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
         }
         self.matched_rules = matched_rules;
+        (keys, sources)
+    }
+
+    /// Deferred `::marker` matching for elements whose own cascade produced
+    /// `display: list-item`.
+    fn collect_marker_blocks(
+        &mut self,
+        element: NodeRef<'gc>,
+        keys: &ElementKeys<'gc>,
+        sources: &[Source<'s, 'gc>],
+        marker_blocks: &mut Vec<Block<'s>>,
+    ) {
+        let ua_rules = self.ua.set.rules().len();
+        let needs_flags = self.selector_flags == NeedsSelectorFlags::Yes;
+        if needs_flags {
+            let mut sink = DomSink::new(self.cx, element);
+            for &source in sources {
+                if source.which != Which::Tree || source.index.marker.is_empty() {
+                    continue;
+                }
+                let origin = if std::ptr::eq(source.index, self.ua) {
+                    Origin::UserAgent
+                } else {
+                    Origin::Author
+                };
+                let first = if origin == Origin::UserAgent {
+                    0
+                } else {
+                    ua_rules.saturating_add(source.first)
+                };
+                self.matching_with_sink(
+                    element,
+                    keys,
+                    source.index,
+                    Which::MarkerOnly,
+                    source.host,
+                    true,
+                    &mut sink,
+                    |_target, order, specificity, rule| {
+                        push_block(
+                            |block| marker_blocks.push(block),
+                            origin,
+                            source.tree_order,
+                            false,
+                            specificity,
+                            first.saturating_add(order),
+                            &rule.block,
+                            BlockSource::Rule(rule),
+                        );
+                    },
+                );
+            }
+            sink.flush();
+        } else {
+            let mut sink = NoopSink;
+            for &source in sources {
+                if source.which != Which::Tree || source.index.marker.is_empty() {
+                    continue;
+                }
+                let origin = if std::ptr::eq(source.index, self.ua) {
+                    Origin::UserAgent
+                } else {
+                    Origin::Author
+                };
+                let first = if origin == Origin::UserAgent {
+                    0
+                } else {
+                    ua_rules.saturating_add(source.first)
+                };
+                self.matching_with_sink(
+                    element,
+                    keys,
+                    source.index,
+                    Which::MarkerOnly,
+                    source.host,
+                    true,
+                    &mut sink,
+                    |_target, order, specificity, rule| {
+                        push_block(
+                            |block| marker_blocks.push(block),
+                            origin,
+                            source.tree_order,
+                            false,
+                            specificity,
+                            first.saturating_add(order),
+                            &rule.block,
+                            BlockSource::Rule(rule),
+                        );
+                    },
+                );
+            }
+        }
+        if marker_blocks.len() > 1 {
+            marker_blocks.sort_by_key(|(priority, ..)| *priority);
+        }
     }
 
     /// `element`'s computed style and its pseudo-elements' (Blink's
@@ -3404,8 +3616,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         change: Option<StyleChangeOf<'_>>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
         let (parent, layout_parent) = (parents.style, &**parents.layout);
-        self.collect_rule_blocks(element, None);
-        let matched = std::mem::take(&mut self.matched_rules);
+        let (keys, sources) = self.collect_rule_blocks(element, None, false);
+        let mut matched = std::mem::take(&mut self.matched_rules);
         let mut merged_own: Blocks<'_>;
         let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
             // `matched[0]` is already sorted by `CascadePriority`
@@ -3534,6 +3746,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         let mut pseudo_styles = PseudoStyles::default();
         let list_item = style.display == Display::ListItem;
+        if list_item && !self.linear {
+            self.collect_marker_blocks(element, &keys, &sources, &mut matched[3]);
+        }
         for (pseudo, blocks) in [
             (PseudoId::Before, matched[1].as_slice()),
             (PseudoId::After, matched[2].as_slice()),
@@ -3772,28 +3987,25 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// or one of its pseudo-elements: what it is for, its order in the
     /// index, its most specific matching selector's specificity and the
     /// rule (Blink's `ElementRuleCollector`). `which` of its rules: those
-    /// of the element's own tree, the `:host` ones (`element` is `host`,
-    /// featureless to them: no ancestors or siblings there) or the
-    /// `::slotted()` ones; `host`, that of the shadow tree whose rules
-    /// they are.
-    fn matching(
+    /// of the element's own tree (`Tree` / deferred `MarkerOnly`), the `:host`
+    /// ones (`element` is `host`, featureless to them: no ancestors or siblings
+    /// there), the `::slotted()` ones, or UA shadow parts (`Part`); `host` is
+    /// that of the shadow tree whose rules they are.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal collector threads element keys, source metadata, and generic MatchSink"
+    )]
+    fn matching_with_sink<S: MatchSink<DomMatchElement<'a, 'gc>>>(
         &mut self,
         element: NodeRef<'gc>,
         keys: &ElementKeys<'gc>,
         index: &'s RuleIndex,
         which: Which,
         host: Option<NodeRef<'gc>>,
+        include_marker: bool,
+        sink: &mut S,
         mut found: impl FnMut(Target, usize, u32, &'s Arc<css::StyleRule>),
     ) {
-        let matched = StyleElement {
-            cx: self.cx,
-            node: element,
-            serial: self.serial,
-            shadow_pseudo: which == Which::Part,
-            selection: false,
-            #[cfg(debug_assertions)]
-            verify_only: false,
-        };
         let is_quirks = self.quirks;
         let quirks = if is_quirks {
             SelectorsQuirksMode::Quirks
@@ -3805,10 +4017,22 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
         // Linear testing mode: evaluate every selector of every rule in full.
         if which == Which::Tree && self.linear {
+            let matched = StyleElement {
+                cx: self.cx,
+                node: element,
+                serial: self.serial,
+                shadow_pseudo: false,
+                selection: false,
+                #[cfg(debug_assertions)]
+                verify_only: false,
+            };
+            let (caches, pseudo_caches) = self
+                .fallback_caches
+                .get_or_insert_with(|| (SelectorCaches::default(), SelectorCaches::default()));
             let mut context = MatchingContext::new(
                 MatchingMode::Normal,
                 None,
-                &mut self.caches,
+                caches,
                 quirks,
                 self.selector_flags,
                 MatchingForInvalidation::No,
@@ -3816,7 +4040,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             let mut pseudo_context = MatchingContext::new(
                 MatchingMode::ForStatelessPseudoElement,
                 None,
-                &mut self.pseudo_caches,
+                pseudo_caches,
                 quirks,
                 self.selector_flags,
                 MatchingForInvalidation::No,
@@ -3868,70 +4092,88 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
 
         // Split borrows so the bucket visitor can read `bloom` and update
-        // `matched_count`, `matched_selectors`, `matched_multi`, and matching
-        // contexts without copying candidates.
+        // `matched_count`, `fallback_count`, `matched_selectors`,
+        // `matched_multi`, and `match_ctx` without copying candidates.
         let cx = self.cx;
-        let is_html_document = self.is_html_document;
+        let serial = self.serial;
         let bloom = &self.bloom;
         let selector_flags = self.selector_flags;
         let mut matched_count = self.matched;
+        let mut fallback_count = self.fallback_matched;
         let mut matched_selectors = self.matched_selectors.take();
         let mut matched_multi = std::mem::take(&mut self.matched_multi);
         matched_multi.clear();
         let mut needs_merge = false;
 
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut self.caches,
-            quirks,
-            selector_flags,
-            MatchingForInvalidation::No,
-        );
-        let mut pseudo_context = MatchingContext::new(
-            MatchingMode::ForStatelessPseudoElement,
-            None,
-            &mut self.pseudo_caches,
-            quirks,
-            selector_flags,
-            MatchingForInvalidation::No,
-        );
-        for context in [&mut context, &mut pseudo_context] {
-            context.current_host = current_host;
-            context.featureless = which == Which::Host;
-        }
+        let dom_elem = DomMatchElement::new(cx, element);
+        let host_id = host.map(DomMatchElement::node_id_addr);
+        let mut match_ctx = MatchContext {
+            is_html_document: self.is_html_document,
+            is_quirks,
+            has_forced_pseudo_classes: self.has_forced_pseudo_classes,
+            mode: MatchMode::Normal,
+            current_host: host_id,
+            featureless: which == Which::Host,
+            scope_element: None,
+            relative_anchor: None,
+            nesting_level: 0,
+            subject_id: Some(DomMatchElement::node_id_addr(element)),
+            subject_keys: Some(keys),
+            caches: &mut self.match_caches,
+        };
+        let fallback_caches = &mut self.fallback_caches;
+        let is_tree_or_marker = matches!(which, Which::Tree | Which::MarkerOnly);
+        let style_elem = StyleElement {
+            cx,
+            node: element,
+            serial,
+            shadow_pseudo: which == Which::Part,
+            selection: false,
+            #[cfg(debug_assertions)]
+            verify_only: false,
+        };
 
         let missing_bloom = !keys.element_bloom;
-        let mut offer_bucket = |entries: &[BucketEntry], class_name: Option<dom::NameId>| {
-            for &entry in entries {
-                if entry.subject_bloom & missing_bloom != 0 {
+        let mut offer_bucket = |entries: &[HotEntry], probe: BucketProbe| {
+            for &hot in entries {
+                if hot.subject_bloom & missing_bloom != 0 {
                     #[cfg(debug_assertions)]
                     {
-                        let rule = &rules[entry.rule as usize].rule;
-                        let selector = &rule.selectors.slice()[entry.selector as usize];
-                        let target = TARGETS[usize::from(entry.target)];
-                        let mut check_caches = SelectorCaches::default();
-                        let mut check_ctx = MatchingContext::new(
-                            match target {
-                                Target::Pseudo(_) => MatchingMode::ForStatelessPseudoElement,
-                                Target::Element | Target::Selection => MatchingMode::Normal,
-                            },
-                            None,
-                            &mut check_caches,
-                            quirks,
-                            NeedsSelectorFlags::No,
-                            MatchingForInvalidation::No,
-                        );
-                        check_ctx.current_host = current_host;
-                        check_ctx.featureless = which == Which::Host;
-                        let check_elem = StyleElement {
-                            selection: target == Target::Selection,
-                            verify_only: true,
-                            ..matched
-                        };
+                        let cold = index.cold(hot);
+                        let rule = &rules[cold.rule as usize].rule;
+                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let target = TARGETS[usize::from(cold.target)];
                         debug_assert!(
-                            !matches_selector(selector, 0, None, &check_elem, &mut check_ctx),
+                            !debug_matches_selector(
+                                style_elem,
+                                selector,
+                                target,
+                                quirks,
+                                current_host,
+                                which == Which::Host,
+                            ),
                             "subject_bloom falsely rejected a matching selector"
+                        );
+                    }
+                    continue;
+                }
+                if is_tree_or_marker && !hot.matches_namespace(keys) {
+                    #[cfg(debug_assertions)]
+                    {
+                        let cold = index.cold(hot);
+                        let rule = &rules[cold.rule as usize].rule;
+                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let target = TARGETS[usize::from(cold.target)];
+                        debug_assert!(
+                            !debug_matches_selector(
+                                style_elem,
+                                selector,
+                                target,
+                                quirks,
+                                current_host,
+                                false,
+                            ),
+                            "HotEntry namespace check falsely rejected a matching selector"
                         );
                     }
                     continue;
@@ -3939,127 +4181,161 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 // The filter has the element's ancestors in the flat tree:
                 // more than its tree's, never fewer, and those a slot's tree
                 // (`::slotted()`) or a host's (`:host`) asks of too.
-                if !bloom.might_contain_all(entry.ancestor_hashes) {
+                if !bloom.might_contain_all(hot.ancestor_hashes) {
                     continue;
                 }
-                let rule = &rules[entry.rule as usize].rule;
-                let target = TARGETS[usize::from(entry.target)];
-                let did_match =
-                    if which == Which::Tree && entry.is_covered(keys, is_quirks, class_name) {
-                        #[cfg(debug_assertions)]
-                        {
-                            let selector = &rule.selectors.slice()[entry.selector as usize];
-                            let mut check_caches = SelectorCaches::default();
-                            let mut check_ctx = MatchingContext::new(
-                                match target {
-                                    Target::Pseudo(_) => MatchingMode::ForStatelessPseudoElement,
-                                    Target::Element | Target::Selection => MatchingMode::Normal,
-                                },
-                                None,
-                                &mut check_caches,
+                let cold = index.cold(hot);
+                let rule = &rules[cold.rule as usize].rule;
+                let target = TARGETS[usize::from(cold.target)];
+                let did_match = if is_tree_or_marker
+                    && let Some(covered_match) =
+                        cold.eval_covered(keys, is_quirks, probe, |str_idx| {
+                            let expected = &index.bytecode.strings[str_idx as usize].text;
+                            cx.attribute_value_by_id(element, names::ID)
+                                .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(expected))
+                        }) {
+                    #[cfg(debug_assertions)]
+                    {
+                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        debug_assert_eq!(
+                            covered_match,
+                            debug_matches_selector(
+                                style_elem,
+                                selector,
+                                target,
                                 quirks,
-                                NeedsSelectorFlags::No,
-                                MatchingForInvalidation::No,
-                            );
-                            check_ctx.current_host = current_host;
-                            check_ctx.featureless = false;
-                            let check_elem = StyleElement {
-                                verify_only: true,
-                                ..matched
-                            };
-                            debug_assert!(
-                                matches_selector(selector, 0, None, &check_elem, &mut check_ctx),
-                                "covered shortcut falsely matched a selector"
-                            );
-                        }
-                        true
-                    } else if which == Which::Tree && entry.has_easy() {
-                        let easy_matched = match_easy_selector(
-                            cx,
-                            element,
-                            keys,
-                            is_html_document,
-                            is_quirks,
-                            index.id_strings(),
-                            index.easy_ops(entry),
-                        );
-                        #[cfg(debug_assertions)]
-                        {
-                            let selector = &rule.selectors.slice()[entry.selector as usize];
-                            let mut check_caches = SelectorCaches::default();
-                            let mut check_ctx = MatchingContext::new(
-                                match target {
-                                    Target::Pseudo(_) => MatchingMode::ForStatelessPseudoElement,
-                                    Target::Element | Target::Selection => MatchingMode::Normal,
-                                },
-                                None,
-                                &mut check_caches,
-                                quirks,
-                                NeedsSelectorFlags::No,
-                                MatchingForInvalidation::No,
-                            );
-                            check_ctx.current_host = current_host;
-                            check_ctx.featureless = false;
-                            let check_elem = StyleElement {
-                                verify_only: true,
-                                ..matched
-                            };
-                            debug_assert_eq!(
-                                easy_matched,
-                                matches_selector(selector, 0, None, &check_elem, &mut check_ctx),
-                                "EasySelector diverged from matches_selector"
-                            );
-                        }
-                        easy_matched
-                    } else {
-                        let selector = &rule.selectors.slice()[entry.selector as usize];
-                        // A `::selection` rule is matched as the element's own
-                        // `::selection`, so that `:window-inactive` after it
-                        // matches too.
-                        let (ctx, matched_as) = match target {
-                            Target::Element => (&mut context, matched),
-                            Target::Selection => (
-                                &mut context,
-                                StyleElement {
-                                    selection: true,
-                                    ..matched
-                                },
+                                current_host,
+                                false,
                             ),
-                            Target::Pseudo(_) => (&mut pseudo_context, matched),
-                        };
-                        matched_count = matched_count.wrapping_add(1);
-                        matches_selector(selector, 0, None, &matched_as, ctx)
+                            "covered shortcut diverged from matches_selector"
+                        );
+                    }
+                    covered_match
+                } else if cold.has_bytecode() {
+                    let (start, end) = cold.bytecode_range();
+                    let skip_first =
+                        which == Which::Tree && cold.can_skip_first_op(probe, is_quirks);
+                    match_ctx.mode = if which == Which::Part {
+                        MatchMode::ShadowPart
+                    } else {
+                        match target {
+                            Target::Element => MatchMode::Normal,
+                            Target::Selection => MatchMode::Selection,
+                            Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
+                        }
                     };
+                    match_ctx.featureless = which == Which::Host;
+                    matched_count = matched_count.wrapping_add(1);
+                    let bytecode_matched = match_compiled(
+                        &index.bytecode,
+                        start,
+                        end,
+                        skip_first,
+                        dom_elem,
+                        &mut match_ctx,
+                        sink,
+                    );
+                    #[cfg(debug_assertions)]
+                    {
+                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        debug_assert_eq!(
+                            bytecode_matched,
+                            debug_matches_selector(
+                                style_elem,
+                                selector,
+                                target,
+                                quirks,
+                                current_host,
+                                which == Which::Host,
+                            ),
+                            "bytecode matcher diverged from matches_selector"
+                        );
+                    }
+                    bytecode_matched
+                } else {
+                    // Cold fallback (e.g. a selector exceeding u16 bytecode length).
+                    fallback_count = fallback_count.wrapping_add(1);
+                    matched_count = matched_count.wrapping_add(1);
+                    let (caches, pseudo_caches) = fallback_caches.get_or_insert_with(|| {
+                        (SelectorCaches::default(), SelectorCaches::default())
+                    });
+                    let selector = &rule.selectors.slice()[cold.selector as usize];
+                    let (mode, sel_caches, matched_as) = match target {
+                        Target::Element => (MatchingMode::Normal, caches, style_elem),
+                        Target::Selection => (
+                            MatchingMode::Normal,
+                            caches,
+                            StyleElement {
+                                selection: true,
+                                ..style_elem
+                            },
+                        ),
+                        Target::Pseudo(_) => (
+                            MatchingMode::ForStatelessPseudoElement,
+                            pseudo_caches,
+                            style_elem,
+                        ),
+                    };
+                    let mut ctx = MatchingContext::new(
+                        mode,
+                        None,
+                        sel_caches,
+                        quirks,
+                        selector_flags,
+                        MatchingForInvalidation::No,
+                    );
+                    ctx.current_host = current_host;
+                    ctx.featureless = which == Which::Host;
+                    matches_selector(selector, 0, None, &matched_as, &mut ctx)
+                };
                 if did_match {
                     if let Some(found_sels) = &mut matched_selectors {
-                        found_sels.push((rule, entry.selector as usize, usize::from(entry.target)));
+                        found_sels.push((rule, cold.selector as usize, usize::from(cold.target)));
                     }
-                    if !entry.is_multi_selector() {
-                        found(target, entry.rule as usize, entry.specificity, rule);
+                    if !cold.is_multi_selector() {
+                        found(target, cold.rule as usize, cold.specificity, rule);
                     } else if !needs_merge {
                         if let Some(existing) = matched_multi
                             .iter_mut()
-                            .find(|(t, r, _)| *t == entry.target && *r == entry.rule)
+                            .find(|(t, r, _)| *t == cold.target && *r == cold.rule)
                         {
-                            existing.2 = existing.2.max(entry.specificity);
+                            existing.2 = existing.2.max(cold.specificity);
                         } else {
-                            matched_multi.push((entry.target, entry.rule, entry.specificity));
+                            matched_multi.push((cold.target, cold.rule, cold.specificity));
                             if matched_multi.len() > 16 {
                                 needs_merge = true;
                             }
                         }
                     } else {
-                        matched_multi.push((entry.target, entry.rule, entry.specificity));
+                        matched_multi.push((cold.target, cold.rule, cold.specificity));
                     }
                 }
             }
         };
 
         match which {
-            Which::Tree => index.for_each_tree_bucket(keys, is_quirks, &mut offer_bucket),
-            Which::Host => offer_bucket(&index.host, None),
-            Which::Slotted => offer_bucket(&index.slotted, None),
-            Which::Part => offer_bucket(&index.parts, None),
+            Which::Tree => {
+                index.for_each_tree_bucket(
+                    keys,
+                    is_quirks,
+                    |visit_attr| cx.for_each_attribute_local(element, visit_attr),
+                    &mut offer_bucket,
+                );
+                if !index.selection.is_empty() {
+                    offer_bucket(&index.selection, BucketProbe::Other);
+                }
+                if include_marker && !index.marker.is_empty() {
+                    offer_bucket(&index.marker, BucketProbe::Other);
+                }
+            }
+            Which::MarkerOnly => {
+                if !index.marker.is_empty() {
+                    offer_bucket(&index.marker, BucketProbe::Other);
+                }
+            }
+            Which::Host => offer_bucket(&index.host, BucketProbe::Other),
+            Which::Slotted => offer_bucket(&index.slotted, BucketProbe::Other),
+            Which::Part => offer_bucket(&index.parts, BucketProbe::Other),
         }
 
         if !matched_multi.is_empty() {
@@ -4091,9 +4367,43 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
 
         self.matched = matched_count;
+        self.fallback_matched = fallback_count;
         self.matched_selectors = matched_selectors;
         self.matched_multi = matched_multi;
     }
+}
+
+/// Pure debug-only cross-check against `selectors::matching::matches_selector`
+/// (records no selector flags or state dependencies).
+#[cfg(debug_assertions)]
+fn debug_matches_selector<'gc>(
+    matched: StyleElement<'_, 'gc>,
+    selector: &selectors::parser::Selector<css::selector::Impl>,
+    target: Target,
+    quirks: SelectorsQuirksMode,
+    current_host: Option<selectors::OpaqueElement>,
+    featureless: bool,
+) -> bool {
+    let mut check_caches = SelectorCaches::default();
+    let mut check_ctx = MatchingContext::new(
+        match target {
+            Target::Pseudo(_) => MatchingMode::ForStatelessPseudoElement,
+            Target::Element | Target::Selection => MatchingMode::Normal,
+        },
+        None,
+        &mut check_caches,
+        quirks,
+        NeedsSelectorFlags::No,
+        MatchingForInvalidation::No,
+    );
+    check_ctx.current_host = current_host;
+    check_ctx.featureless = featureless;
+    let check_elem = StyleElement {
+        selection: target == Target::Selection,
+        verify_only: true,
+        ..matched
+    };
+    matches_selector(selector, 0, None, &check_elem, &mut check_ctx)
 }
 
 /// The `@keyframes` named `name` that `element`'s `animation-name` finds,
@@ -4179,212 +4489,4 @@ fn assert_tree_style_clean<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) {
 fn element_is_root<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.parent(element)
         .is_some_and(|parent| cx.kind(parent) == NodeKind::Document)
-}
-
-/// Matches a flat compiled [`EasyOp`] sequence (right-to-left) starting at
-/// `element` with its precomputed `keys` (Blink's `EasySelectorChecker`).
-#[inline]
-fn match_easy_selector<'gc>(
-    cx: &Cx<'_, 'gc>,
-    element: NodeRef<'gc>,
-    keys: &ElementKeys<'gc>,
-    is_html_document: bool,
-    is_quirks: bool,
-    id_strings: &[dom::DomString],
-    ops: &[EasyOp],
-) -> bool {
-    let Some(next_pos) = match_easy_compound(
-        cx,
-        element,
-        Some(keys),
-        is_html_document,
-        is_quirks,
-        id_strings,
-        ops,
-        0,
-    ) else {
-        return false;
-    };
-    if next_pos >= ops.len() {
-        return true;
-    }
-    match_easy_rest(
-        cx,
-        element,
-        is_html_document,
-        is_quirks,
-        id_strings,
-        ops,
-        next_pos,
-    )
-}
-
-/// Matches one compound starting at `ops[pos]` against `node`, returning the
-/// index of the next combinator (or `ops.len()`) on match.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn match_easy_compound<'gc>(
-    cx: &Cx<'_, 'gc>,
-    node: NodeRef<'gc>,
-    keys: Option<&ElementKeys<'gc>>,
-    is_html_document: bool,
-    is_quirks: bool,
-    id_strings: &[dom::DomString],
-    ops: &[EasyOp],
-    mut pos: usize,
-) -> Option<usize> {
-    let mut qname: Option<dom::QualifiedName> = None;
-    let mut classes: Option<&'gc [dom::ClassName]> = None;
-    while pos < ops.len() {
-        match ops[pos] {
-            EasyOp::Child | EasyOp::Descendant => break,
-            EasyOp::LocalName { name, lower } => {
-                let matched = match keys {
-                    Some(k) => k.local == if k.is_html_in_html_doc { lower } else { name },
-                    None => {
-                        let q =
-                            *qname.get_or_insert_with(|| cx.qualified_name(node).expect("element"));
-                        let expected = if q.namespace() == names::HTML_NAMESPACE && is_html_document
-                        {
-                            lower
-                        } else {
-                            name
-                        };
-                        q.local() == expected
-                    }
-                };
-                if !matched {
-                    return None;
-                }
-            }
-            EasyOp::HtmlNamespace => {
-                let matched = match keys {
-                    Some(k) => k.is_html_ns,
-                    None => {
-                        let q =
-                            *qname.get_or_insert_with(|| cx.qualified_name(node).expect("element"));
-                        q.namespace() == names::HTML_NAMESPACE
-                    }
-                };
-                if !matched {
-                    return None;
-                }
-            }
-            EasyOp::Class { exact, lower } => {
-                let list = match keys {
-                    Some(k) => k.classes,
-                    None => *classes.get_or_insert_with(|| cx.class_names(node)),
-                };
-                let matched = if is_quirks {
-                    list.iter().any(|c| c.lower == lower)
-                } else {
-                    list.iter().any(|c| c.name == exact)
-                };
-                if !matched {
-                    return None;
-                }
-            }
-            EasyOp::Id(id_idx) => {
-                let target = &id_strings[id_idx as usize];
-                let matched = if is_quirks {
-                    cx.attribute_value_by_id(node, names::ID)
-                        .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(&target.to_str()))
-                } else {
-                    match keys {
-                        Some(k) => k.id_addr == Some(target.addr()),
-                        None => cx
-                            .attribute_value_by_id(node, names::ID)
-                            .is_some_and(|v| v.borrow().addr() == target.addr()),
-                    }
-                };
-                if !matched {
-                    return None;
-                }
-            }
-        }
-        pos = pos.wrapping_add(1);
-    }
-    Some(pos)
-}
-
-/// Evaluates `Child` / `Descendant` combinators starting at `ops[pos]` above
-/// `node`. Pure `Descendant` chains advance greedily without backtracking
-/// because the nearest matching ancestor's ancestors are a superset of any
-/// higher match; only a `Child` combinator to the left of a `Descendant`
-/// recurses to try higher candidates.
-fn match_easy_rest<'gc>(
-    cx: &Cx<'_, 'gc>,
-    mut node: NodeRef<'gc>,
-    is_html_document: bool,
-    is_quirks: bool,
-    id_strings: &[dom::DomString],
-    ops: &[EasyOp],
-    mut pos: usize,
-) -> bool {
-    'outer: loop {
-        if pos >= ops.len() {
-            return true;
-        }
-        match ops[pos] {
-            EasyOp::Child => {
-                let Some(parent) = cx.parent(node).filter(|&p| cx.kind(p) == NodeKind::Element)
-                else {
-                    return false;
-                };
-                let Some(next_pos) = match_easy_compound(
-                    cx,
-                    parent,
-                    None,
-                    is_html_document,
-                    is_quirks,
-                    id_strings,
-                    ops,
-                    pos.wrapping_add(1),
-                ) else {
-                    return false;
-                };
-                node = parent;
-                pos = next_pos;
-            }
-            EasyOp::Descendant => {
-                let compound_start = pos.wrapping_add(1);
-                let mut at = cx.parent(node);
-                while let Some(ancestor) = at.filter(|&p| cx.kind(p) == NodeKind::Element) {
-                    if let Some(next_pos) = match_easy_compound(
-                        cx,
-                        ancestor,
-                        None,
-                        is_html_document,
-                        is_quirks,
-                        id_strings,
-                        ops,
-                        compound_start,
-                    ) {
-                        if next_pos >= ops.len() {
-                            return true;
-                        }
-                        if matches!(ops[next_pos], EasyOp::Descendant) {
-                            node = ancestor;
-                            pos = next_pos;
-                            continue 'outer;
-                        }
-                        if match_easy_rest(
-                            cx,
-                            ancestor,
-                            is_html_document,
-                            is_quirks,
-                            id_strings,
-                            ops,
-                            next_pos,
-                        ) {
-                            return true;
-                        }
-                    }
-                    at = cx.parent(ancestor);
-                }
-                return false;
-            }
-            _ => unreachable!("combinator expected in EasySelector"),
-        }
-    }
 }

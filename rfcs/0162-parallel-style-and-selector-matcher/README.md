@@ -87,12 +87,12 @@
 
 改動模組：`crates/style/src/rule_index.rs`、`crates/style/src/selector.rs`、`crates/style/src/lib.rs`、`crates/style_resolver/resources/html.css`、`crates/css/src/selector.rs`。
 
-#### 選項 2A：Bytecode Selector Matcher 涵蓋範圍與架構（待第 2 段開始前確認；2026-12-06 的看法：**2A-a**）
+#### 選項 2A：Bytecode Selector Matcher 涵蓋範圍與架構（已確認採 **2A-a**）
 
 - **2A-a（完整純 Safe Rust Bytecode + `MatchElement`/`MatchSink` 泛型 trait）**：編譯全 `selectors::parser::Component` 為緊湊平面 bytecode（含 `LocalName`/`Class`/`ID` 雙 `NameId` 免 `_platform_memcmp`、`AttrExists`/`AttrOp` 附 interned `value_addr`、全部 26 種非結構偽類、`:not`/`:is`/`:where`、`:nth-*`/`of S`、`:empty`/`:root`、`+`/`~`/`>`/` `、`:host`/`::slotted`/`::part`/`::selection` 與 `:has`），編譯時直接省略已被 bucket key 擔保的 subject 指令；debug build 保留與 `selectors::matches_selector` 的交叉斷言。
 - **2A-b（漸進擴充 `EasySelector`）**：只把屬性、常見偽類與 `+`/`~` 加進 `EasyOp`，`:is`/`:not`/`:nth-*`/`:host`/`::slotted` 仍退回 `selectors` crate；改動較小但無法消滅 UA `:is(dir, menu, ol, ul)`、頁面 `:not`/`:is` 與 `selectors` crate 的 `_platform_memcmp` 與 `is_link` 開銷（且多核 `FlatNode` 仍須另實作 `selectors::Element`）。
 
-#### 選項 2B：`Walk::matching`／`RuleIndex` 桶結構與 UA 規則瘦身（待第 2 段開始前確認；2026-12-06 的看法：**2B-a**）
+#### 選項 2B：`Walk::matching`／`RuleIndex` 桶結構與 UA 規則瘦身（已確認採 **2B-a**）
 
 - **2B-a（全套桶瘦身）**：(1) 每個 `RuleIndex` 記錄 `has_attr_selectors`，無屬性選擇器時 `ElementKeys` 跳過 `for_each_attribute_local`；(2) `BucketEntry` 熱／冷拆分（或壓縮至 16–24 B 提升 L1 密度）；(3) 僅在規則跨非互斥桶時才設 `FLAG_MULTI_SELECTOR`（免 UA 50 條多 tag 規則走 `matched_multi`）；(4) 分離 `::before`/`::after`/`::marker`/`::selection` 桶（或為 `::marker` 限定 `ListItem`、`ua.other` 跳過恆假 `:visited`、延遲記錄 `:focus-visible` 避免為新元素強配 `ElementData`）；(5) 僅在 fallback 時才惰性建構 `MatchingContext`。
 - **2B-b（保守瘦身）**：只做 (1)(3)(4)(5)，維持現有 40-byte `BucketEntry`。
@@ -191,11 +191,12 @@
 1. **2026-12-06（整體方向接受）**：採單一 RFC 分五段同時收割單核與多核（薄泛型 trait 共用 Bytecode Matcher ＋ Walk／動畫／`SelectorQuery` 單核瘦身 ＋ 按需 `FlatTree`／`rayon` 多核平行 Style 與 L1/L2 並發 MPC），不選放棄小批次與 `SelectorQuery` 的純 `FlatTree` 綁定方案，也不選放棄大批次多核上限的純單核方案。
 2. **2026-12-06（第 1 段 決定 1A 選 1A-a）**：全套落地 Walk／Cascade／動畫膠合層止血——導入節點級動畫與顯式繼承快篩位元、跳過無動畫元素的 `Walk::animate` 與 3 次 `Walk::forget_pseudo_animations`、`keep_detached_animations` 空清單早退、`animation_style::style_change` 相同 `Arc`/值早退與 `transition: all` 靜態物理表＋群組 `Arc::ptr_eq` 跳過、葉節點跳過 `StyleBloom::push`/`pop`、`form_control`/`wheel` 快篩，以及 `StyleEngine` 重用 `matched_rules`/`SelectorCaches` 與借用 `&UrlContext`；不選保留過半固定開銷的極簡版 1A-b。
 3. **2026-12-06（第 1 段 決定 1B 選 1B-a）**：於第 1 段同步導入對標 Blink `StyleRecalcRoot` 之髒節點 LCA（複雜異動保守退回 `document`、debug build 全樹驗證無遺漏），精準消滅 354 次/iter `20–50 µs` 高頻小呼叫掃描頂層寬兄弟清單，並替第 4 段 Pass 1 Invalidation 打底；不選延後處理的 1B-b。
+4. **2026-12-06（第 2 段 決定 2A 選 2A-a）**：建立純 Safe Rust 泛型 `MatchElement`/`MatchSink` trait 與完整平面 Bytecode Selector Matcher（覆蓋雙 `NameId` 整數比對、屬性 interned `value_addr`、全部 26 種非結構偽類、`:not`/`:is`/`:where`、`:nth-*`/`of S`、`:empty`/`:root`、全 4 種 combinator、`:host`/`::slotted`/`::part`/`::selection`、`:has` 與 subject 去重，debug build 保留與 `selectors::matches_selector` 交叉斷言），同時服務單核 `Walk::matching`、第 3 段 `SelectorQuery` 與第 5 段多核 `FlatNode`；不選僅漸進擴充 `EasySelector`、仍殘留 `selectors` crate 開銷與重複 trait 實作的 2A-b。
+5. **2026-12-06（第 2 段 決定 2B 選 2B-a）**：全套落地 `RuleIndex`／`Walk::matching` 桶結構與 UA 規則瘦身——含 `has_attr_selectors` 跳過屬性掃描、`BucketEntry` 熱／冷拆分壓縮（16–24 B 提升 L1 密度）、僅跨非互斥桶規則設 `FLAG_MULTI_SELECTOR`、獨立 pseudo-element 桶與 `::marker` 限定 `ListItem`、`ua.other` 跳過恆假 `:visited` 與延遲 `:focus-visible` 依賴記錄、僅 fallback 才建構 `MatchingContext`；不選保留 40-byte `BucketEntry` 的 2B-b。
 
 ## 待決定
 
-1. **第 2 段（第 2 段前確認）**：**2A**（完整 Bytecode Matcher vs 擴充 `EasySelector`）與 **2B**（`BucketEntry` 瘦身與 pseudo-element 分桶範圍）。
-2. **第 3 段（第 3 段前確認）**：**3A**（`SelectorQuery` 接入 Bytecode＋零配置 DOM 查詢＋是否擴充 `subtree_bloom`）。
+1. **第 3 段（第 3 段前確認）**：**3A**（`SelectorQuery` 接入 Bytecode＋零配置 DOM 查詢＋是否擴充 `subtree_bloom`）。
 3. **第 4 段（第 4 段前確認）**：**4A**（`PinnedRuleIndex`、`NameSnapshot`、`StylePool` 預設執行緒數與 Pass 1／Pass 2 解耦邊界）。
 4. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
 
