@@ -715,3 +715,26 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 | `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.5、52.8 | 23.2、52.9 | −1.3%、+0.2% |
 | `character_fallback` | 4.4（4.0–5.0） | 4.7（4.2–5.1） | +6.8%（這頁每次差很多） |
 
+## 第 4 段做完時的檢查（2026-12-07）
+
+4a、P1–P5、4b 都做完之後跑一次（`be49f7b7`）：`cargo fmt --check` 乾淨；`cargo clippy --workspace --all-targets -- -D warnings` 乾淨；`cargo test --workspace` 63 個 binary、6342 個測試通過，0 個失敗；`sanity.py` 的七項都過。
+
+對 `main`（`11cde9f4`）量同樣的五個 suite（9 次）和六頁（5 次），驗收的「第 4 段做完時對 `main` 合計在雜訊內或更快」：
+
+| | `main` | 這個 branch | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 50.4（50.0–50.7） | 35.1（34.8–35.5） | −30.3% |
+| Perf-Dashboard | 48.3（47.7–48.7） | 47.7（47.4–48.0） | −1.3% |
+| NewsSite-Next | 67.4 | 67.3 | −0.1% |
+| TodoMVC-Preact-Complex-DOM | 14.8 | 14.8 | +0.3% |
+| TodoMVC-WebComponents | 21.3 | 21.2 | −0.5% |
+| 五個 suite 的幾何平均 | | | 0.927 |
+| `latin-ebook`（ms） | 85.6（85.4–85.9） | 53.0（52.8–53.4） | −38.1% |
+| `japanese-kokoro-insert` | 26.0（25.9–26.1） | 23.2（23.1–23.3） | −10.8% |
+| `character_fallback` | 4.6 | 4.5 | −2.2%（範圍重疊） |
+| `ArabicLineLayout`、`hindi-line-layout`（runs/s） | 825.2、1410.2 | 825.9、1411.2 | 各快 0.1% |
+| `line-layout` | 1615.9（1612.7–1618.4） | 1588.6（1586.5–1592.2） | **慢 1.7%**（範圍不重疊） |
+| 六頁時間的幾何平均 | | | 0.905 |
+
+合計快；只有 `line-layout` 慢 1.7%，沒有達到「每一頁都在雜訊內或更快」。它是各步累積的：4a 把斷行拆成函式時慢 2.5%、標 `#[inline(always)]` 拿回一部分，之後各步在 ±1% 之間（上面各段的表）。算法沒有變慢的地方，是斷行最熱的迴圈的程式碼排列；這頁一行幾千個 cluster 都在同一個 run 裡，對它最敏感。之後動到 `handle_text`／`take_stretch` 的步驟（文字的 item 改成一段樣式）做完時再對 `main` 量這一頁。
+
