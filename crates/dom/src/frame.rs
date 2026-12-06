@@ -80,8 +80,12 @@ pub enum BlobUrlRequest {
         url: String,
         data: crate::BlobData,
     },
-    /// `url` stands for nothing now.
-    Revoke { url: String },
+    /// `url` stands for nothing now, requested from `document`'s realm (or a
+    /// worker's global when `None`).
+    Revoke {
+        document: Option<NodeId>,
+        url: String,
+    },
 }
 
 /// A navigation script asked for (`location`, `history`): of the frame

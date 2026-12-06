@@ -1388,6 +1388,7 @@ impl FrameTree {
         } else {
             CrossOriginOpenerPolicy::UnsafeNone
         };
+        let storage_key = StorageKey::of_frame(origin, ancestors.iter().copied());
         LoaderParams {
             isolation: self.isolation(),
             // Its embedder policy, the frame's document's as it is now: a
@@ -1397,6 +1398,7 @@ impl FrameTree {
                 ..self.policy_container(frame)
             },
             origin: origin.clone(),
+            storage_key,
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: site_for_cookies.site().map(Site::serialize),
                 top_frame_site: (!top_frame_site.is_opaque()).then(|| top_frame_site.serialize()),

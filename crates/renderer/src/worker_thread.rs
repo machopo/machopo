@@ -52,6 +52,7 @@ use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, ResponseTainting,
 };
 use protocol::renderer::{RendererHostMsg, RendererMsg};
+use protocol::{DedicatedWorkerToken, WorkerToken};
 
 use crate::task_queue::MainThreadScheduler;
 
@@ -209,9 +210,9 @@ fn platform_task_waker(
 pub(crate) enum Owner {
     /// The main thread: a task of its scheduler's.
     Main,
-    /// The worker numbered so: a task in its channel (through the
-    /// scheduler's routes: none once it is no more).
-    Worker(u64),
+    /// The worker identified by `WorkerToken`: a task in its channel (through
+    /// the scheduler's routes: none once it is no more).
+    Worker(WorkerToken),
 }
 
 impl Owner {
@@ -259,6 +260,7 @@ impl Shared {
 
 /// A worker's, on the main thread: what goes to it, and what it shares.
 struct Running {
+    token: DedicatedWorkerToken,
     tasks: Arc<WorkerScheduler>,
     shared: Arc<Shared>,
 }
@@ -322,8 +324,8 @@ impl Workers {
     /// what goes to it is dropped.
     pub(crate) fn forget(&self, id: u64) {
         let gone = self.running.borrow_mut().remove(&id);
-        if gone.is_some() {
-            self.gone(id);
+        if let Some(worker) = gone {
+            self.gone(worker.token);
         }
     }
 
@@ -333,17 +335,18 @@ impl Workers {
         if let Some(worker) = gone {
             worker.shared.stop();
             post_task(&worker.tasks, WorkerTask::Stop);
-            self.gone(id);
+            self.gone(worker.token);
         }
     }
 
-    /// What the browser sends worker `id` is dropped from now on, and the
+    /// What the browser sends worker `token` is dropped from now on, and the
     /// browser closes its loads and lets none more through.
-    fn gone(&self, id: u64) {
-        self.scheduler.remove_worker_route(id);
+    fn gone(&self, token: DedicatedWorkerToken) {
+        self.scheduler
+            .remove_worker_route(WorkerToken::Dedicated(token));
         let _ = self
             .to_browser
-            .send(RendererHostMsg::DedicatedWorkerGone { worker: id });
+            .send(RendererHostMsg::DedicatedWorkerGone { worker: token });
     }
 
     /// Stops every worker (their engine goes with its documents).
@@ -364,13 +367,19 @@ impl Workers {
     }
 
     fn start(&self, start: WorkerStart) -> u64 {
-        // The renderer's: the browser and the routes know it by it.
+        // Local ID for the JS `Worker` object; the browser and thread routes
+        // identify the worker by its unguessable 128-bit `DedicatedWorkerToken`.
         let id = self.scheduler.next_worker_id();
         let Some(engine) = self.engine else {
             // No engine for workers: as a script that couldn't be had.
             self.home
                 .post(&self.scheduler, id, WorkerEvent::ScriptFailed);
             return id;
+        };
+        let token = MainThreadScheduler::new_dedicated_worker_token();
+        let parent_worker = match self.home {
+            Owner::Main => None,
+            Owner::Worker(parent) => Some(parent),
         };
         let tasks = Arc::new(WorkerScheduler::default());
         let shared = Arc::new(Shared::default());
@@ -391,6 +400,7 @@ impl Workers {
                 move || {
                     run(WorkerThread {
                         id,
+                        token,
                         start,
                         time_origin,
                         agent,
@@ -409,14 +419,21 @@ impl Workers {
             Ok(thread) => {
                 self.threads.borrow_mut().push(thread);
                 // Its route there before the browser can answer.
-                self.scheduler.add_worker_route(id, tasks.clone());
-                self.running
-                    .borrow_mut()
-                    .insert(id, Running { tasks, shared });
+                self.scheduler
+                    .add_worker_route(WorkerToken::Dedicated(token), tasks.clone());
+                self.running.borrow_mut().insert(
+                    id,
+                    Running {
+                        token,
+                        tasks,
+                        shared,
+                    },
+                );
                 let _ = self
                     .to_browser
                     .send(RendererHostMsg::DedicatedWorkerCreated {
-                        worker: id,
+                        worker: token,
+                        parent_worker,
                         loader,
                         request,
                     });
@@ -485,6 +502,7 @@ impl dom_api::WorkerHost for WorkersHost {
 /// thread that made it for its `Worker`, what it loads to the browser.
 struct GlobalHost {
     id: u64,
+    token: WorkerToken,
     owner: Owner,
     scheduler: Arc<MainThreadScheduler>,
     to_browser: BrowserSender,
@@ -519,7 +537,7 @@ impl GlobalHost {
     /// (its load closed).
     fn load(&self, request: ResourceRequest) -> Option<LoadResult> {
         let request_id = self.next_request_id();
-        let worker = Some(self.id);
+        let worker = Some(self.token);
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker,
@@ -623,7 +641,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         self.fetches.borrow_mut().insert(request_id, request.id);
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
-            worker: Some(self.id),
+            worker: Some(self.token),
             loader: self.loader,
             request: crate::loader::fetch_resource_request(request),
         });
@@ -654,7 +672,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         self.module_fetches.borrow_mut().insert(request_id);
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
-            worker: Some(self.id),
+            worker: Some(self.token),
             loader: self.loader,
             request,
         });
@@ -676,7 +694,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         let _ = self.to_browser.send(RendererHostMsg::CancelResource {
             request_id,
-            worker: Some(self.id),
+            worker: Some(self.token),
             client_gone: false,
         });
     }
@@ -685,7 +703,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     fn register_blob_url(&self, url: &str, data: &dom::BlobData) {
         self.blob_urls.borrow_mut().insert(url.to_owned());
         let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
-            worker: Some(self.id),
+            worker: Some(self.token),
             loader: self.loader,
             url: url.to_owned(),
             mime_type: data.type_().to_owned(),
@@ -694,17 +712,25 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     }
 
     /// At once: its loads asked for before it went already (a `fetch()` is
-    /// sent as it is called, `importScripts()` waits for its script).
+    /// sent as it is called, `importScripts()` waits for its script). Always
+    /// forwarded to the browser even when another context in the same
+    /// partition created `url`, so a worker can revoke a page's or sibling
+    /// worker's blob URL. URLs with a `#fragment` are ignored (W3C File API
+    /// revokes exact matches only).
     fn revoke_blob_url(&self, url: &str) {
-        if self.blob_urls.borrow_mut().remove(url) {
-            let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
-                url: url.to_owned(),
-            });
+        if self.loader == 0 || crate::loader::has_url_fragment(url) {
+            return;
         }
+        self.blob_urls.borrow_mut().remove(url);
+        let _ = self.to_browser.send(RendererHostMsg::RevokeBlobUrl {
+            worker: Some(self.token),
+            loader: self.loader,
+            url: url.to_owned(),
+        });
     }
 
     fn port_waker(&self) -> Option<dom::PortWaker> {
-        Some(self.scheduler.worker_port_waker(self.id))
+        Some(self.scheduler.worker_port_waker(self.token))
     }
 }
 
@@ -720,6 +746,7 @@ pub(crate) struct Agent {
 /// startup data).
 struct WorkerThread {
     id: u64,
+    token: DedicatedWorkerToken,
     start: WorkerStart,
     time_origin: std::time::Instant,
     agent: Agent,
@@ -744,6 +771,7 @@ struct WorkerThread {
 fn run(thread: WorkerThread) {
     let WorkerThread {
         id,
+        token,
         start,
         time_origin,
         agent,
@@ -756,6 +784,7 @@ fn run(thread: WorkerThread) {
         owner,
         loader,
     } = thread;
+    let worker_token = WorkerToken::Dedicated(token);
     let mut engine = make(settings);
     // Its engine's platform tasks wake it as V8 posts them, from any
     // thread.
@@ -840,6 +869,7 @@ fn run(thread: WorkerThread) {
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
     let host = GlobalHost {
         id,
+        token: worker_token,
         owner,
         scheduler: scheduler.clone(),
         to_browser: to_browser.clone(),
@@ -878,7 +908,7 @@ fn run(thread: WorkerThread) {
         agent,
         scheduler.clone(),
         to_browser.clone(),
-        Owner::Worker(id),
+        Owner::Worker(worker_token),
         WorkerLoaders::Worker(loader),
     ));
     engine.set_worker_host(workers.host());
@@ -984,7 +1014,7 @@ fn run(thread: WorkerThread) {
                 {
                     let _ = to_browser.send(RendererHostMsg::FollowRedirect {
                         request_id,
-                        worker: Some(id),
+                        worker: Some(worker_token),
                     });
                 }
                 // An answer to a load it no longer waits for.

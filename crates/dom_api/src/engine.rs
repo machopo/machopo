@@ -164,8 +164,9 @@ pub trait LoadSink {
         data: &dom::BlobData,
     );
 
-    /// `url` revoked (`URL.revokeObjectURL`): no load after it gets it.
-    fn revoke_blob_url(&self, url: &str);
+    /// `url` revoked (`URL.revokeObjectURL`) through the calling document's
+    /// `loader`: no load after it gets it.
+    fn revoke_blob_url(&self, loader: u64, url: &str);
 
     /// `frame` went (its iframe removed): the blob URLs its realm made are
     /// revoked now, for the loads script asks for after.

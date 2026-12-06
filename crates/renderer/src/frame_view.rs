@@ -2712,16 +2712,35 @@ fn focused_caret<'gc>(
 /// operation moves the value out for one non-reentrant call and puts it back on
 /// drop (including on unwind), without runtime borrow counters or moving the
 /// `TextContext` between widgets.
+/// Initial state of [`ThreadShared::text`]: either not yet constructed (so a
+/// worker-only renderer never builds a font/shaping cache), ready, or
+/// currently borrowed on the stack (`None` in the `Cell`).
+enum LazyText {
+    Uninit(Box<dyn FnOnce() -> TextContext>),
+    Ready(Box<TextContext>),
+}
+
 pub(crate) struct ThreadShared {
     token: Cell<Option<LocalToken>>,
-    text: Cell<Option<TextContext>>,
+    text: Cell<Option<LazyText>>,
 }
 
 impl ThreadShared {
+    #[cfg(test)]
     pub(crate) fn new(token: LocalToken, text: TextContext) -> Self {
         Self {
             token: Cell::new(Some(token)),
-            text: Cell::new(Some(text)),
+            text: Cell::new(Some(LazyText::Ready(Box::new(text)))),
+        }
+    }
+
+    /// Defers building `TextContext` until the first [`Self::with_text`] or
+    /// [`Self::with_both`] call, so a renderer process with no `LocalRoot`
+    /// never allocates font caches or touches system fonts.
+    pub(crate) fn lazy(token: LocalToken, init: impl FnOnce() -> TextContext + 'static) -> Self {
+        Self {
+            token: Cell::new(Some(token)),
+            text: Cell::new(Some(LazyText::Uninit(Box::new(init)))),
         }
     }
 
@@ -2740,17 +2759,20 @@ impl ThreadShared {
     }
 
     pub(crate) fn with_text<R>(&self, f: impl FnOnce(&mut TextContext) -> R) -> R {
-        struct PutBack<'a>(&'a Cell<Option<TextContext>>, Option<TextContext>);
+        struct PutBack<'a>(&'a Cell<Option<LazyText>>, Option<Box<TextContext>>);
         impl Drop for PutBack<'_> {
             fn drop(&mut self) {
-                self.0.set(self.1.take());
+                if let Some(text) = self.1.take() {
+                    self.0.set(Some(LazyText::Ready(text)));
+                }
             }
         }
-        let mut guard = PutBack(
-            &self.text,
-            Some(self.text.take().expect("TextContext already borrowed")),
-        );
-        f(guard.1.as_mut().expect("just set"))
+        let text = match self.text.take().expect("TextContext already borrowed") {
+            LazyText::Uninit(init) => Box::new(init()),
+            LazyText::Ready(text) => text,
+        };
+        let mut guard = PutBack(&self.text, Some(text));
+        f(guard.1.as_deref_mut().expect("just set"))
     }
 
     pub(crate) fn with_both<R>(&self, f: impl FnOnce(&mut LocalToken, &mut TextContext) -> R) -> R {
@@ -5899,6 +5921,23 @@ mod tests {
         assert!(panicked.is_err());
         let ok = shared_b.with_both(|_token, _text| true);
         assert!(ok);
+    }
+
+    /// `ThreadShared::lazy` skips running its initializer until text is first
+    /// accessed, and runs it at most once across subsequent calls.
+    #[test]
+    fn thread_shared_lazy_defers_text_context_init() {
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_init = Rc::clone(&calls);
+        let shared = ThreadShared::lazy(LocalToken::new(), move || {
+            calls_init.set(calls_init.get().saturating_add(1));
+            TextContext::new(true)
+        });
+        shared.with_token(|_| {});
+        assert_eq!(calls.get(), 0, "token-only access must not initialize text");
+        shared.with_text(|_| {});
+        shared.with_both(|_, _| {});
+        assert_eq!(calls.get(), 1, "initializer runs once");
     }
 
     /// Active selection colors and caret rendering require both `page_focused`

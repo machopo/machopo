@@ -19,9 +19,9 @@ use base::AtomicSequenceNumber;
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
-use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, send_over, to_renderer};
 use protocol::renderer::{RendererMsg, Routed};
+use protocol::{DedicatedWorkerToken, LocalFrameToken, WorkerToken};
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -291,12 +291,12 @@ pub struct MainThreadScheduler {
     /// the renderer starts. The router's messages go to it as they arrive,
     /// on whichever thread that is, not through the main thread.
     ports: OnceLock<Arc<crate::port_bridge::PortBridge>>,
-    /// The dedicated workers' threads, by number, while they run: what the
-    /// browser answers one (its script, its loads) goes there, not through
-    /// the main thread (Chromium gives each worker its own pipes to the
-    /// browser, bound on its thread). A lock of its own: a worker's thread
-    /// is told while the main thread waits on `state`.
-    worker_routes: Mutex<HashMap<u64, Arc<crate::worker_thread::WorkerScheduler>>>,
+    /// The workers' threads, by token, while they run: what the browser
+    /// answers one (its script, its loads) goes there, not through the main
+    /// thread (Chromium gives each worker its own pipes to the browser, bound
+    /// on its thread). A lock of its own: a worker's thread is told while the
+    /// main thread waits on `state`.
+    worker_routes: Mutex<HashMap<WorkerToken, Arc<crate::worker_thread::WorkerScheduler>>>,
     /// The dedicated workers' numbers, from 1: the renderer's, as any
     /// thread may make one (a worker makes its own).
     worker_ids: WorkerIds,
@@ -533,13 +533,13 @@ impl MainThreadScheduler {
         });
     }
 
-    /// What wakes worker `id`'s thread for its ports' messages from other
+    /// What wakes worker `token`'s thread for its ports' messages from other
     /// threads; nothing once it is no more.
-    pub(crate) fn worker_port_waker(self: &Arc<Self>, id: u64) -> dom::PortWaker {
+    pub(crate) fn worker_port_waker(self: &Arc<Self>, token: WorkerToken) -> dom::PortWaker {
         let scheduler = Arc::downgrade(self);
         Arc::new(move || {
             if let Some(scheduler) = scheduler.upgrade()
-                && let Some(tasks) = scheduler.lock_routes().get(&id)
+                && let Some(tasks) = scheduler.lock_routes().get(&token)
             {
                 crate::worker_thread::post_task(
                     tasks,
@@ -549,44 +549,60 @@ impl MainThreadScheduler {
         })
     }
 
-    /// What the browser sends worker `id` goes to `tasks`, its thread's
+    /// What the browser sends worker `token` goes to `tasks`, its thread's
     /// scheduler, from now on.
     pub(crate) fn add_worker_route(
         &self,
-        id: u64,
+        token: WorkerToken,
         tasks: Arc<crate::worker_thread::WorkerScheduler>,
     ) {
-        self.lock_routes().insert(id, tasks);
+        self.lock_routes().insert(token, tasks);
     }
 
-    /// Worker `id` is no more: what the browser still sends it is dropped.
-    pub(crate) fn remove_worker_route(&self, id: u64) {
-        self.lock_routes().remove(&id);
+    /// Worker `token` is no more: what the browser still sends it is dropped.
+    pub(crate) fn remove_worker_route(&self, token: WorkerToken) {
+        self.lock_routes().remove(&token);
     }
 
     fn lock_routes(
         &self,
-    ) -> MutexGuard<'_, HashMap<u64, Arc<crate::worker_thread::WorkerScheduler>>> {
+    ) -> MutexGuard<'_, HashMap<WorkerToken, Arc<crate::worker_thread::WorkerScheduler>>> {
         self.worker_routes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `msg` to worker `id`'s thread; dropped if it is no more.
-    fn post_to_worker(&self, id: u64, msg: RendererMsg) {
-        self.send_worker_task(id, crate::worker_thread::WorkerTask::Browser(Box::new(msg)));
+    /// `msg` to worker `token`'s thread; dropped if it is no more.
+    fn post_to_worker(&self, token: WorkerToken, msg: RendererMsg) {
+        self.send_worker_task(
+            token,
+            crate::worker_thread::WorkerTask::Browser(Box::new(msg)),
+        );
     }
 
-    /// `task` to worker `id`'s thread; dropped if it is no more.
-    pub(crate) fn send_worker_task(&self, id: u64, task: crate::worker_thread::WorkerTask) {
-        if let Some(tasks) = self.lock_routes().get(&id) {
+    /// `task` to worker `token`'s thread; dropped if it is no more.
+    pub(crate) fn send_worker_task(
+        &self,
+        token: WorkerToken,
+        task: crate::worker_thread::WorkerTask,
+    ) {
+        if let Some(tasks) = self.lock_routes().get(&token) {
             crate::worker_thread::post_task(tasks, task);
         }
     }
 
-    /// A new dedicated worker's number, from 1, of whichever thread makes it.
+    /// A new dedicated worker's local number, from 1, for the JS `Worker`
+    /// object in whichever thread made it.
     pub(crate) fn next_worker_id(&self) -> u64 {
         self.worker_ids.0.get_next()
+    }
+
+    /// Draws a fresh 128-bit random token identifying a dedicated worker
+    /// across the renderer-browser boundary (`blink::DedicatedWorkerToken`).
+    pub(crate) fn new_dedicated_worker_token() -> DedicatedWorkerToken {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
+        DedicatedWorkerToken(bytes)
     }
 
     /// The canvas encoder's file of the `toBlob` call `id`.
@@ -918,17 +934,22 @@ impl RendererSender {
                 bridge.expect(&message.ports);
             }
         }
-        // A dedicated worker's: to its thread.
-        if let RendererMsg::ReceivedRedirect {
-            worker: Some(worker),
-            ..
-        }
-        | RendererMsg::ResourceResponse {
-            worker: Some(worker),
-            ..
-        }
-        | RendererMsg::DedicatedWorkerScript { worker, .. } = msg
-        {
+        // A worker's: to its thread.
+        let worker_target = match &msg {
+            RendererMsg::ReceivedRedirect {
+                worker: Some(worker),
+                ..
+            }
+            | RendererMsg::ResourceResponse {
+                worker: Some(worker),
+                ..
+            } => Some(*worker),
+            RendererMsg::DedicatedWorkerScript { worker, .. } => {
+                Some(WorkerToken::Dedicated(*worker))
+            }
+            _ => None,
+        };
+        if let Some(worker) = worker_target {
             scheduler.post_to_worker(worker, msg);
             return Ok(());
         }

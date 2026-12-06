@@ -437,8 +437,8 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::register_blob_url(self.scope, document, url, data);
     }
 
-    fn revoke_blob_url(&mut self, url: &str) {
-        crate::frames::revoke_blob_url(self.scope, url);
+    fn revoke_blob_url(&mut self, document: Option<&dom::NodeRoot>, url: &str) {
+        crate::frames::revoke_blob_url(self.scope, document, url);
     }
 
     fn report_to_worker_owner(&mut self, info: &dom::ErrorInfo) {

@@ -7,7 +7,7 @@
 //! change (URL Standard's "update steps"). And `createObjectURL`,
 //! `revokeObjectURL` (File API's): the host keeps the blob URLs.
 
-use dom::{Blob, BlobUrlRequest, DomString, Url as UrlObject, UrlSearchParams};
+use dom::{Blob, DomString, Url as UrlObject, UrlSearchParams};
 use elise::Gc;
 use url::{Url, form_urlencoded, quirks};
 
@@ -114,9 +114,7 @@ pub(crate) fn revoke_object_url<'gc, O: OpFront>(
     {
         return Ok(());
     }
-    cx.request_blob_url(BlobUrlRequest::Revoke {
-        url: parsed.as_str().to_owned(),
-    });
+    cx.revoke_context_blob_url(context, parsed.into());
     Ok(())
 }
 

@@ -873,3 +873,92 @@ fn a_worker_s_closed_worker_s_messages_come() {
         );
     }
 }
+
+/// A page and its same-origin dedicated worker share a partitioned blob URL
+/// store: each can revoke the other's exact blob URL, while a `#fragment` does
+/// not revoke the base URL (W3C File API exact match).
+#[test]
+fn page_and_worker_can_revoke_each_others_blob_urls() {
+    assert_eq!(
+        report_served(
+            "const pageUrl = URL.createObjectURL(new Blob(['from-page'])); \
+             const w = new Worker('/w.js'); \
+             w.onmessage = async e => { \
+               const { step, workerUrl, pageFragOk, workerFragOk, ok } = e.data; \
+               if (step === 'page-frag') { \
+                 const fragOk = await fetch(pageUrl).then(() => true, () => false); \
+                 w.postMessage({ step: 'revoke-page', pageUrl, pageFragOk: fragOk }); \
+               } else if (step === 'page-revoked') { \
+                 const pageOk = await fetch(pageUrl).then(() => true, () => false); \
+                 URL.revokeObjectURL(workerUrl + '#hash'); \
+                 setTimeout(() => w.postMessage({ step: 'check-worker-frag', workerUrl, pageFragOk, pageOk }), 0); \
+               } else if (step === 'revoke-worker-exact') { \
+                 URL.revokeObjectURL(workerUrl); \
+                 setTimeout(() => w.postMessage({ step: 'check-worker', workerUrl, pageFragOk, pageOk: e.data.pageOk, workerFragOk }), 0); \
+               } else if (step === 'done') { \
+                 report([pageFragOk, e.data.pageOk, workerFragOk, ok].join(',')); \
+               } \
+             }; \
+             w.postMessage({ step: 'revoke-page-frag', pageUrl });",
+            |_| {
+                vec![(
+                    "/w.js",
+                    js("onmessage = async e => { \
+                           if (e.data.step === 'revoke-page-frag') { \
+                             URL.revokeObjectURL(e.data.pageUrl + '#frag'); \
+                             postMessage({ step: 'page-frag' }); \
+                           } else if (e.data.step === 'revoke-page') { \
+                             URL.revokeObjectURL(e.data.pageUrl); \
+                             const workerUrl = URL.createObjectURL(new Blob(['from-worker'])); \
+                             postMessage({ step: 'page-revoked', workerUrl, pageFragOk: e.data.pageFragOk }); \
+                           } else if (e.data.step === 'check-worker-frag') { \
+                             const workerFragOk = await fetch(e.data.workerUrl).then(() => true, () => false); \
+                             postMessage({ step: 'revoke-worker-exact', workerUrl: e.data.workerUrl, pageFragOk: e.data.pageFragOk, pageOk: e.data.pageOk, workerFragOk }); \
+                           } else if (e.data.step === 'check-worker') { \
+                             const ok = await fetch(e.data.workerUrl).then(() => true, () => false); \
+                             postMessage({ step: 'done', pageFragOk: e.data.pageFragOk, pageOk: e.data.pageOk, workerFragOk: e.data.workerFragOk, ok }); \
+                           } \
+                         };"),
+                )]
+            },
+            &[],
+        ),
+        "true,false,true,false"
+    );
+}
+
+/// A nested dedicated worker is checked against its parent worker's COEP
+/// rather than the outermost document's: when a `unsafe-none` page spawns a
+/// `require-corp` worker, a nested worker without COEP is blocked while one
+/// carrying `require-corp` runs.
+#[test]
+fn nested_worker_inherits_parent_worker_coep() {
+    assert_eq!(
+        report_served(
+            "const w = new Worker('/outer.js'); w.onmessage = e => report(e.data);",
+            |_| {
+                vec![
+                    (
+                        "/outer.js",
+                        js("const bad = new Worker('/inner-no-coep.js'); \
+                             bad.onerror = () => { \
+                               const good = new Worker('/inner-coep.js'); \
+                               good.onmessage = e => postMessage('blocked,' + e.data); \
+                               good.onerror = () => postMessage('blocked,good-failed'); \
+                             }; \
+                             bad.onmessage = () => postMessage('allowed');")
+                        .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+                    ),
+                    ("/inner-no-coep.js", js("postMessage('ran');")),
+                    (
+                        "/inner-coep.js",
+                        js("postMessage('ok');")
+                            .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+                    ),
+                ]
+            },
+            &[],
+        ),
+        "blocked,ok"
+    );
+}

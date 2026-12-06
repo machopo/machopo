@@ -95,6 +95,7 @@ fn dest_value(destination: RequestDestination) -> &'static str {
         RequestDestination::Image => "image",
         RequestDestination::Script => "script",
         RequestDestination::Worker => "worker",
+        RequestDestination::SharedWorker => "sharedworker",
         RequestDestination::Empty => "empty",
     }
 }
@@ -189,6 +190,7 @@ mod tests {
             (RequestDestination::Image, "image"),
             (RequestDestination::Script, "script"),
             (RequestDestination::Worker, "worker"),
+            (RequestDestination::SharedWorker, "sharedworker"),
             (RequestDestination::Empty, "empty"),
         ];
         for (destination, expected) in destinations {

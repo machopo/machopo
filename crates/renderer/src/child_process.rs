@@ -36,6 +36,10 @@ pub struct ChildInit {
     /// What the browser says of the system's fonts, if the renderer's text
     /// is to ask it for them ([`SystemFontSource::Browser`]).
     pub fonts: Option<protocol::font::FontNames>,
+    /// True for a worker-only renderer process that hosts no `LocalRoot` and
+    /// therefore receives no system fonts (`SystemFontSource::None`, never
+    /// falling back to local font discovery inside the sandbox).
+    pub worker_only: bool,
 }
 
 /// How a renderer process ended.
@@ -132,6 +136,15 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         return ChildExit::NotStarted;
     };
     let (to_main, to_compositor, from_browser) = crate::channel();
+    let scheduler = from_browser.scheduler.clone();
+    // Install the port bridge (and its isolate-free codec) before the IO
+    // thread starts serving so early port messages arriving right after
+    // `ChildInit` are never routed as unhandled main-thread tasks.
+    crate::render_thread::install_port_bridge(
+        &scheduler,
+        BrowserSender::over(link.clone()),
+        script_engine,
+    );
     let (init, first) = mpsc::channel();
     io_handle.serve(
         endpoint,
@@ -147,13 +160,21 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         .name("Chrome_ChildIOThread".into())
         .spawn(move || io.run())
     else {
+        if let Some(bridge) = scheduler.port_bridge() {
+            bridge.close();
+        }
         return ChildExit::NotStarted;
     };
     // Said once the process reads its channel: whoever watches a renderer
     // start (a test) knows from here that it hears its browser go.
     tracing::info!("the renderer process has its channel");
     let exit = match first.recv() {
-        Ok(ChildInit { flags, gpu, fonts }) => {
+        Ok(ChildInit {
+            flags,
+            gpu,
+            fonts,
+            worker_only,
+        }) => {
             let endpoints = RendererEndpoints {
                 from_browser,
                 to_browser: BrowserSender::over(link.clone()),
@@ -162,9 +183,13 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             };
             // A process of its own is killed if it doesn't end: nothing
             // stops its script from another thread.
-            let system_fonts = match fonts {
-                Some(names) => SystemFontSource::Browser(names),
-                None => SystemFontSource::FindHere,
+            let system_fonts = if worker_only {
+                SystemFontSource::None
+            } else {
+                match fonts {
+                    Some(names) => SystemFontSource::Browser(names),
+                    None => SystemFontSource::FindHere,
+                }
             };
             match spawn_renderer_main_thread(endpoints, flags, script_engine, None, system_fonts) {
                 Ok(main) => {
@@ -180,6 +205,11 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         // The browser went before it said what to start with.
         Err(mpsc::RecvError) => ChildExit::Ended,
     };
+    // Ensure the bridge drops its `BrowserSender` even if `ChildInit` never
+    // arrived or the main thread failed to spawn.
+    if let Some(bridge) = scheduler.port_bridge() {
+        bridge.close();
+    }
     // The renderer is over: the browser hears it by the channel.
     link.close();
     io_handle.stop();

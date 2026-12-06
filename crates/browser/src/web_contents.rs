@@ -1311,6 +1311,7 @@ impl WebContents {
         let initial_site_str = (!initial_site.is_opaque()).then(|| initial_site.serialize());
         let loader_params = crate::render_process_host::LoaderParams {
             origin: initial_committed.origin.clone(),
+            storage_key: site::StorageKey::of_frame(&initial_committed.origin, std::iter::empty()),
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: initial_site_str.clone(),
                 top_frame_site: initial_site_str.clone(),
@@ -8002,8 +8003,14 @@ impl WebContents {
             | RendererHostMsg::GetFontFiles { .. } => {}
             // Revoked for its loads already; the navigations asked for
             // before it, which came before it, have their blob.
-            RendererHostMsg::RevokeBlobUrl { url } => {
-                self.partition.network().forget_blob_url(renderer.0, url);
+            RendererHostMsg::RevokeBlobUrl {
+                worker,
+                loader,
+                url,
+            } => {
+                if let Some(partition) = hosts.blob_partition(renderer, *worker, *loader, url) {
+                    self.partition.network().forget_blob_url(&partition, url);
+                }
             }
             RendererHostMsg::OpenStorageArea {
                 frame,

@@ -1101,7 +1101,7 @@ impl dom_api::LoadSink for Gone {
     }
     fn cancel_fetch(&mut self, _: u64) {}
     fn register_blob_url(&self, _: dom_api::FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, frame: dom_api::FrameId) {
         self.0.borrow_mut().push(frame);
     }
@@ -1405,7 +1405,7 @@ impl dom_api::LoadSink for AskedSink {
         Some(2)
     }
     fn register_blob_url(&self, _: dom_api::FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: dom_api::FrameId) {}
 }
 

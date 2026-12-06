@@ -19,6 +19,8 @@ pub enum RequestDestination {
     Script,
     /// A dedicated worker's script (Fetch's `worker`).
     Worker,
+    /// A shared worker's script (Fetch's `sharedworker`).
+    SharedWorker,
     /// `fetch()`'s (Fetch's empty destination).
     Empty,
 }

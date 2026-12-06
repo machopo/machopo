@@ -212,7 +212,7 @@ impl dom_api::LoadSink for NullLoadSink {
         None
     }
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: FrameId) {}
 }
 

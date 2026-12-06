@@ -218,8 +218,9 @@ pub enum FrameRequest {
         url: String,
         data: dom::BlobData,
     },
-    /// `url` stands for nothing now (`URL.revokeObjectURL`).
-    RevokeBlobUrl { url: String },
+    /// `url` stands for nothing now (`URL.revokeObjectURL`), requested through
+    /// the calling document's `loader`.
+    RevokeBlobUrl { loader: u64, url: String },
 }
 
 /// The steps for what happened to the iframes, and the script elements
@@ -246,7 +247,17 @@ pub fn update_elements<H: FrameHost>(host: &mut H) {
                 // A worker's global's.
                 None => host.register_blob_url(None, &url, &data),
             },
-            dom::BlobUrlRequest::Revoke { url } => host.revoke_blob_url(&url),
+            dom::BlobUrlRequest::Revoke { document, url } => match document {
+                Some(document) => {
+                    let document =
+                        host.read(|cx| cx.node_by_id(document).map(|document| cx.root(document)));
+                    if let Some(document) = document {
+                        host.revoke_blob_url(Some(&document), &url);
+                    }
+                }
+                // A worker's global's.
+                None => host.revoke_blob_url(None, &url),
+            },
         }
     }
     update_element_changes(host);

@@ -438,23 +438,42 @@ pub(crate) fn send_storage_changes(scope: &mut Scope<'_, '_, '_>) {
     dom_api::open_for_listeners(&mut crate::listeners::Host { scope });
 }
 
-/// A blob URL revoked: the host told through the calling local root's sink
-/// (or first available local root).
-pub(crate) fn revoke_blob_url(scope: &mut Scope<'_, '_, '_>, url: &str) {
-    let calling_root = current_local_root(scope);
+/// A blob URL revoked from `document`'s realm (or a worker's global when
+/// `None`): the host is told with the calling document's loader.
+pub(crate) fn revoke_blob_url(
+    scope: &mut Scope<'_, '_, '_>,
+    document: Option<&NodeRoot>,
+    url: &str,
+) {
     let (state, _) = scope.state_mut();
     // A worker's: its host's.
-    if let Some(host) = state.caches.worker_global_host.as_deref() {
-        host.revoke_blob_url(url);
+    let Some(document) = document else {
+        if let Some(host) = state.caches.worker_global_host.as_deref() {
+            host.revoke_blob_url(url);
+        }
         return;
-    }
-    let target = calling_root.or_else(|| state.frames.first_local_root());
-    let Some(root_data) = target.and_then(|root| state.frames.local_root_data_mut(root)) else {
+    };
+    let (id, loader) = state.dom.read(|cx| {
+        let document = document.get(cx.gc);
+        (cx.node_id(document), cx.document_loader(document))
+    });
+    let Some(local_root) = state
+        .frames
+        .of_document(&state.dom, id)
+        .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id))
+    else {
+        return;
+    };
+    let Some(loader) = loader.map(|loader| loader.loader) else {
+        return;
+    };
+    let Some(root_data) = state.frames.local_root_data_mut(local_root) else {
         return;
     };
     match &root_data.load_sink {
-        Some(sink) => sink.revoke_blob_url(url),
+        Some(sink) => sink.revoke_blob_url(loader, url),
         None => root_data.requests.push(FrameRequest::RevokeBlobUrl {
+            loader,
             url: url.to_owned(),
         }),
     }

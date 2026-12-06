@@ -4,38 +4,69 @@
 //! URL). Chromium serves them in the browser process, not the network
 //! service; machopo's network runs in the browser process, so here.
 //!
-//! A load from a renderer gets only the URLs that renderer registered
-//! (Chromium partitions them too); a navigation, any. A load is answered at
-//! once, as it is asked for: a URL revoked after a load was asked for still
-//! gave it the blob. Revoking takes two steps, as the renderer's loads and
-//! its navigations reach the browser on different threads: the IO thread
-//! marks the URL revoked for loads in order with them, and the UI thread
-//! forgets it in order with the navigations asked for before.
+//! A subresource load or revoke is authorised by [`BlobPartition`] (W3C File
+//! API's partitioned blob URL store, Chromium's `BlobUrlRegistry` storage key):
+//! tuple origins share by `site::StorageKey` across contexts and renderer
+//! processes, while opaque origins are confined to their creating context.
+//! Lifetime cleanup tracks the creating renderer and optional worker token. A
+//! navigation may load any registered URL that has not yet been forgotten. A
+//! load is answered at once, as it is asked for: a URL revoked after a load
+//! was asked for still gave it the blob. Revoking takes two steps, as the
+//! renderer's loads and its navigations reach the browser on different
+//! threads: the IO thread marks the URL revoked for loads in order with them,
+//! and the UI thread forgets it in order with the navigations asked for
+//! before.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use protocol::WorkerToken;
 use protocol::network::{
     LoadResult, NetError, NetErrorCode, ResourceRequest, ResourceResponse, ResponseHead,
     ResponseTainting, parse_single_range,
 };
+use site::StorageKey;
 use url::Url;
 
 use crate::mime;
 use crate::policy_container::PolicyContainer;
 
-/// A registered URL's blob, and the renderer that registered it.
+/// Who may resolve (`load`) or revoke a `blob:` URL (Chromium's storage-key
+/// partitioning in `BlobUrlRegistry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobPartition {
+    /// A tuple origin's partitioned store: any document or worker sharing the
+    /// same `StorageKey` (within or across renderer processes) may load and
+    /// revoke URLs registered here.
+    StorageKey(StorageKey),
+    /// An opaque origin's store (sandboxed frame without `allow-same-origin`,
+    /// or `data:` worker): scoped to its creating environment and never shared
+    /// across unrelated contexts or processes. `worker` identifies the root
+    /// `data:` worker for a `data:` worker and its nested non-`data:` workers,
+    /// or `None` for a document and its inherited-origin workers.
+    Opaque {
+        renderer: u64,
+        loader: u64,
+        worker: Option<WorkerToken>,
+    },
+}
+
+/// A registered URL's blob, its creating owner (for lifetime cleanup), and
+/// its authorisation partition.
 struct Entry {
-    owner: u64,
+    owner_renderer: u64,
+    owner_worker: Option<WorkerToken>,
+    partition: BlobPartition,
     mime_type: String,
     bytes: Bytes,
-    /// The policy container of the document that made it, which a
-    /// document of it inherits (a top-level one its opener policy too).
+    /// The policy container of the document or worker that made it, which a
+    /// document or worker of it inherits (a top-level document its opener
+    /// policy too).
     policy_container: PolicyContainer,
-    /// Revoked for its renderer's loads; still there for a navigation it
-    /// asked for before.
+    /// Revoked for subresource loads; still there for a navigation asked for
+    /// before the revoke reached the UI thread.
     revoked: bool,
 }
 
@@ -46,11 +77,22 @@ pub(crate) struct BlobUrlRegistry {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
 }
 
-/// `url` without its fragment, as the registry keys it; `None` if it
-/// doesn't parse.
+/// `url` without its fragment, as the registry keys it for registration and
+/// fetch resolution; `None` if it doesn't parse.
 fn key(url: &str) -> Option<String> {
     let mut url = Url::parse(url).ok()?;
     url.set_fragment(None);
+    Some(url.into())
+}
+
+/// Exact serialization of `url` for revocation (`URL.revokeObjectURL`): per
+/// W3C File API ("remove an entry from the Blob URL Store"), a URL carrying a
+/// `#fragment` does not match any stored entry and revokes nothing.
+fn exact_key(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    if url.fragment().is_some() {
+        return None;
+    }
     Some(url.into())
 }
 
@@ -59,12 +101,19 @@ fn key(url: &str) -> Option<String> {
 pub struct BlobUrlTaken;
 
 impl BlobUrlRegistry {
-    /// `url` for renderer `owner`'s blob: in place of its own one before,
-    /// but not of another's (revoked or not, a navigation may still take
-    /// that one's).
+    /// `url` for `owner_renderer` (and `owner_worker`, if a worker made it) in
+    /// `partition`: replaces a previous entry from the same renderer and
+    /// partition, but never one belonging to another renderer or partition
+    /// (revoked or not, a navigation may still take that one's).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
     pub(crate) fn register(
         &self,
-        owner: u64,
+        owner_renderer: u64,
+        owner_worker: Option<WorkerToken>,
+        partition: BlobPartition,
         url: &str,
         mime_type: String,
         bytes: Bytes,
@@ -74,11 +123,15 @@ impl BlobUrlRegistry {
             return Ok(());
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.get(&key).is_some_and(|entry| entry.owner != owner) {
+        if entries.get(&key).is_some_and(|entry| {
+            entry.owner_renderer != owner_renderer || entry.partition != partition
+        }) {
             return Err(BlobUrlTaken);
         }
         let entry = Entry {
-            owner,
+            owner_renderer,
+            owner_worker,
+            partition,
             mime_type,
             bytes,
             policy_container,
@@ -88,9 +141,9 @@ impl BlobUrlRegistry {
         Ok(())
     }
 
-    /// The policy container of the document that made `url`, for a
-    /// navigation to it (revoked or not, as `load` has it for one): an
-    /// empty one for a URL no renderer registered.
+    /// The policy container of the document or worker that made `url`, for a
+    /// navigation or worker script load (revoked or not, as `load` has it for
+    /// a navigation): an empty one for a URL no renderer registered.
     pub(crate) fn policy_container(&self, url: &str) -> PolicyContainer {
         let Some(key) = key(url) else {
             return PolicyContainer::default();
@@ -101,43 +154,69 @@ impl BlobUrlRegistry {
             .map_or_else(PolicyContainer::default, |entry| entry.policy_container)
     }
 
-    /// Revokes `url` for loads, if renderer `owner` registered it.
-    pub(crate) fn revoke(&self, owner: u64, url: &str) {
-        let Some(key) = key(url) else {
+    /// Revokes `url` for subresource loads if `requester` matches its
+    /// partition and `url` matches an entry exactly (no `#fragment`).
+    pub(crate) fn revoke(&self, requester: &BlobPartition, url: &str) {
+        let Some(key) = exact_key(url) else {
             return;
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = entries.get_mut(&key).filter(|entry| entry.owner == owner) {
+        if let Some(entry) = entries
+            .get_mut(&key)
+            .filter(|entry| entry.partition == *requester)
+        {
             entry.revoked = true;
         }
     }
 
-    /// Takes out `url`, if renderer `owner` registered it: for navigations
-    /// too.
-    pub(crate) fn forget(&self, owner: u64, url: &str) {
-        let Some(key) = key(url) else {
+    /// Removes `url` for navigations too if `requester` matches its partition
+    /// and `url` matches an entry exactly (no `#fragment`).
+    pub(crate) fn forget(&self, requester: &BlobPartition, url: &str) {
+        let Some(key) = exact_key(url) else {
             return;
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.get(&key).is_some_and(|entry| entry.owner == owner) {
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.partition == *requester)
+        {
             entries.remove(&key);
         }
     }
 
-    /// Takes out every URL renderer `owner` registered: it has gone.
-    pub(crate) fn revoke_all_of(&self, owner: u64) {
+    /// Marks every blob URL registered by `worker` in `owner_renderer` as
+    /// revoked for subresource loads, returning the revoked keys so the UI
+    /// thread can forget them in navigation order.
+    pub(crate) fn revoke_of_worker(&self, owner_renderer: u64, worker: WorkerToken) -> Vec<String> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut revoked = Vec::new();
+        for (url, entry) in entries.iter_mut() {
+            if entry.owner_renderer == owner_renderer && entry.owner_worker == Some(worker) {
+                entry.revoked = true;
+                revoked.push(url.clone());
+            }
+        }
+        revoked
+    }
+
+    /// Takes out every URL `owner_renderer` registered: it has gone.
+    pub(crate) fn revoke_all_of(&self, owner_renderer: u64) {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, entry| entry.owner != owner);
+            .retain(|_, entry| entry.owner_renderer != owner_renderer);
     }
 
     /// Fetch's "scheme fetch" of the `blob:` URL `request` is for, from
-    /// renderer `requester` (a subresource), or for a navigation (`None`):
-    /// a network error unless it is a `GET` of a URL registered (by the
-    /// requester, and not revoked); the blob, or the range of it a `Range`
-    /// header asks for.
-    pub(crate) fn load(&self, request: &ResourceRequest, requester: Option<u64>) -> LoadResult {
+    /// `requester` (a subresource: only a URL in the same partition and not
+    /// revoked), or for a navigation (`None`): a network error unless it is a
+    /// `GET` of a matching URL; the blob, or the range of it a `Range` header
+    /// asks for.
+    pub(crate) fn load(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+    ) -> LoadResult {
         let not_found = || NetError::new(NetErrorCode::FileNotFound, request.url.clone());
         let key = key(&request.url).ok_or_else(not_found)?;
         let (mime_type, bytes) = {
@@ -145,7 +224,8 @@ impl BlobUrlRegistry {
             let entry = entries
                 .get(&key)
                 .filter(|entry| {
-                    requester.is_none_or(|requester| entry.owner == requester && !entry.revoked)
+                    requester
+                        .is_none_or(|requester| entry.partition == *requester && !entry.revoked)
                 })
                 .ok_or_else(not_found)?;
             (entry.mime_type.clone(), entry.bytes.clone())
@@ -255,11 +335,31 @@ mod tests {
 
     const URL: &str = "blob:https://a.test/0f5c7f0e-5a1e-4c4b-9f6b-3b8a3b9c0d1e";
 
+    fn partition_a() -> BlobPartition {
+        BlobPartition::StorageKey(StorageKey::first_party(
+            &Url::parse("https://a.test/").unwrap().origin(),
+        ))
+    }
+
+    fn partition_b() -> BlobPartition {
+        BlobPartition::StorageKey(StorageKey::first_party(
+            &Url::parse("https://b.test/").unwrap().origin(),
+        ))
+    }
+
+    fn partition_a_embedded_in_b() -> BlobPartition {
+        let a = Url::parse("https://a.test/").unwrap().origin();
+        let b = Url::parse("https://b.test/").unwrap().origin();
+        BlobPartition::StorageKey(StorageKey::of_frame(&a, [&b]))
+    }
+
     fn registry() -> BlobUrlRegistry {
         let registry = BlobUrlRegistry::default();
         registry
             .register(
                 1,
+                None,
+                partition_a(),
                 URL,
                 "text/plain;charset=utf-8".into(),
                 Bytes::from_static(b"hello"),
@@ -279,7 +379,7 @@ mod tests {
             registry.policy_container(&format!("{URL}#fragment")),
             MAKERS
         );
-        registry.revoke(1, URL);
+        registry.revoke(&partition_a(), URL);
         assert_eq!(registry.policy_container(URL), MAKERS);
         assert_eq!(
             registry.policy_container("blob:https://a.test/another"),
@@ -300,7 +400,7 @@ mod tests {
     #[test]
     fn a_blob_url_gives_its_blob() {
         let registry = registry();
-        let response = registry.load(&get(URL), Some(1)).unwrap();
+        let response = registry.load(&get(URL), Some(&partition_a())).unwrap();
         assert_eq!(response.head.status, 200);
         assert_eq!(response.head.status_text, "OK");
         assert_eq!(response.body, &b"hello"[..]);
@@ -325,82 +425,165 @@ mod tests {
     }
 
     #[test]
-    fn only_its_renderer_and_get() {
+    fn partitioned_by_storage_key_and_opaque_context() {
         let registry = registry();
+        // Different origin and different top-level site are both denied.
+        assert!(registry.load(&get(URL), Some(&partition_b())).is_err());
         assert!(
-            registry.load(&get(URL), Some(2)).is_err(),
-            "another renderer's"
+            registry
+                .load(&get(URL), Some(&partition_a_embedded_in_b()))
+                .is_err(),
+            "third-party embedded storage key must not read first-party blob"
         );
         let mut post = get(URL);
         post.method = "POST".into();
-        assert!(registry.load(&post, Some(1)).is_err());
+        assert!(registry.load(&post, Some(&partition_a())).is_err());
         assert!(
             registry
-                .load(&get("blob:https://a.test/other"), Some(1))
+                .load(&get("blob:https://a.test/other"), Some(&partition_a()))
                 .is_err()
         );
+        // Opaque partitions are confined to their creating environment.
+        let w1 = WorkerToken::Dedicated(protocol::DedicatedWorkerToken([1; 16]));
+        let w2 = WorkerToken::Dedicated(protocol::DedicatedWorkerToken([2; 16]));
+        let op1 = BlobPartition::Opaque {
+            renderer: 1,
+            loader: 1,
+            worker: Some(w1),
+        };
+        let op2 = BlobPartition::Opaque {
+            renderer: 1,
+            loader: 1,
+            worker: Some(w2),
+        };
+        let doc_op = BlobPartition::Opaque {
+            renderer: 1,
+            loader: 1,
+            worker: None,
+        };
+        let opaque_url = "blob:null/11111111-1111-4111-8111-111111111111";
+        registry
+            .register(
+                1,
+                Some(w1),
+                op1.clone(),
+                opaque_url,
+                "text/plain".into(),
+                Bytes::from_static(b"secret"),
+                PolicyContainer::default(),
+            )
+            .unwrap();
+        assert!(registry.load(&get(opaque_url), Some(&op1)).is_ok());
+        assert!(registry.load(&get(opaque_url), Some(&op2)).is_err());
+        assert!(registry.load(&get(opaque_url), Some(&doc_op)).is_err());
+        registry.revoke(&op2, opaque_url);
+        assert!(registry.load(&get(opaque_url), Some(&op1)).is_ok());
     }
 
-    /// A URL another renderer registered stays its, revoked or not, until
-    /// it goes; its own a renderer registers again.
+    /// A URL another renderer or partition registered stays its, revoked or
+    /// not, until it goes; its own a renderer registers again in the same
+    /// partition.
     #[test]
     fn another_renderers_url_is_kept() {
         let registry = registry();
-        let again = |owner| {
+        let again = |owner, partition| {
             registry.register(
                 owner,
+                None,
+                partition,
                 &format!("{URL}#f"),
                 String::new(),
                 Bytes::new(),
                 PolicyContainer::default(),
             )
         };
-        assert_eq!(again(2), Err(BlobUrlTaken));
-        registry.revoke(1, URL);
+        assert_eq!(again(2, partition_a()), Err(BlobUrlTaken));
+        assert_eq!(again(1, partition_b()), Err(BlobUrlTaken));
+        registry.revoke(&partition_a(), URL);
         assert_eq!(
-            again(2),
+            again(2, partition_a()),
             Err(BlobUrlTaken),
             "revoked, for a navigation still"
         );
         assert_eq!(registry.load(&get(URL), None).unwrap().body, &b"hello"[..]);
-        assert_eq!(again(1), Ok(()));
-        assert!(registry.load(&get(URL), Some(1)).is_ok(), "its own again");
-        registry.forget(1, URL);
-        assert_eq!(again(2), Ok(()));
+        assert_eq!(again(1, partition_a()), Ok(()));
+        assert!(
+            registry.load(&get(URL), Some(&partition_a())).is_ok(),
+            "its own again"
+        );
+        registry.forget(&partition_a(), URL);
+        assert_eq!(again(2, partition_a()), Ok(()));
     }
 
     #[test]
-    fn revoked_by_its_renderer() {
+    fn revoked_by_same_partition_and_cleaned_up_by_owner() {
         let registry = registry();
-        registry.revoke(2, URL);
-        registry.forget(2, URL);
+        registry.revoke(&partition_b(), URL);
+        registry.forget(&partition_b(), URL);
+        registry.revoke(&partition_a_embedded_in_b(), URL);
         assert!(
-            registry.load(&get(URL), Some(1)).is_ok(),
-            "not another's to revoke"
+            registry.load(&get(URL), Some(&partition_a())).is_ok(),
+            "not another partition's to revoke"
         );
-        registry.revoke(1, &format!("{URL}#fragment"));
-        assert!(registry.load(&get(URL), Some(1)).is_err());
+        // Only exact matches revoke: a `#fragment` leaves the entry intact.
+        registry.revoke(&partition_a(), &format!("{URL}#fragment"));
+        assert!(
+            registry.load(&get(URL), Some(&partition_a())).is_ok(),
+            "revoking with a #fragment must not revoke the base blob URL"
+        );
+        // Any context sharing the same StorageKey (including another renderer
+        // or a worker) may revoke and forget the exact URL.
+        registry.revoke(&partition_a(), URL);
+        assert!(registry.load(&get(URL), Some(&partition_a())).is_err());
         // A navigation asked for before gets it, until it is forgotten.
         assert!(registry.load(&get(URL), None).is_ok());
-        registry.forget(1, URL);
+        registry.forget(&partition_a(), &format!("{URL}#fragment"));
+        assert!(registry.load(&get(URL), None).is_ok());
+        registry.forget(&partition_a(), URL);
         assert!(registry.load(&get(URL), None).is_err());
+        // Renderer lifetime cleanup only removes URLs owned by that renderer.
         let registry = self::registry();
         registry.revoke_all_of(2);
-        assert!(registry.load(&get(URL), Some(1)).is_ok());
+        assert!(registry.load(&get(URL), Some(&partition_a())).is_ok());
         registry.revoke_all_of(1);
         assert!(registry.load(&get(URL), None).is_err());
+        // Worker lifetime cleanup only revokes URLs created by that worker.
+        let w = WorkerToken::Dedicated(protocol::DedicatedWorkerToken([9; 16]));
+        let worker_url = "blob:https://a.test/worker-blob";
+        let registry = self::registry();
+        registry
+            .register(
+                1,
+                Some(w),
+                partition_a(),
+                worker_url,
+                "text/plain".into(),
+                Bytes::from_static(b"w"),
+                PolicyContainer::default(),
+            )
+            .unwrap();
+        let revoked = registry.revoke_of_worker(1, w);
+        assert_eq!(revoked, [worker_url]);
+        assert!(
+            registry
+                .load(&get(worker_url), Some(&partition_a()))
+                .is_err()
+        );
+        assert!(registry.load(&get(URL), Some(&partition_a())).is_ok());
     }
 
     #[test]
     fn ranges() {
         let registry = registry();
         let body = |range: &str| {
-            registry.load(&ranged(range), Some(1)).map(|response| {
-                (
-                    response.head.status,
-                    String::from_utf8(response.body.to_vec()).unwrap(),
-                )
-            })
+            registry
+                .load(&ranged(range), Some(&partition_a()))
+                .map(|response| {
+                    (
+                        response.head.status,
+                        String::from_utf8(response.body.to_vec()).unwrap(),
+                    )
+                })
         };
         assert_eq!(body("bytes=1-3").unwrap(), (206, "ell".into()));
         assert_eq!(body("bytes=2-").unwrap(), (206, "llo".into()));
@@ -411,7 +594,9 @@ mod tests {
         assert!(body("bytes=5-").is_err());
         assert!(body("bytes=3-1").is_err());
         assert!(body("lines=1-2").is_err());
-        let response = registry.load(&ranged("bytes=1-3"), Some(1)).unwrap();
+        let response = registry
+            .load(&ranged("bytes=1-3"), Some(&partition_a()))
+            .unwrap();
         assert_eq!(response.head.status_text, "Partial Content");
         assert!(
             response

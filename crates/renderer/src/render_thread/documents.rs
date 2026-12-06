@@ -1324,7 +1324,9 @@ impl ActiveRoot<'_> {
                             data.shared_bytes(),
                         );
                     }
-                    FrameRequest::RevokeBlobUrl { url } => self.thread.blob_urls.revoke(&url),
+                    FrameRequest::RevokeBlobUrl { loader, url } => {
+                        self.thread.blob_urls.revoke(loader, &url);
+                    }
                 }
             }
         }
@@ -5182,7 +5184,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         let document = request.document?;
-        if fetch_of_revoked_blob(&self.blob_urls, request) {
+        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
             self.scheduler
                 .post_fetch_failed(self.local_root, request.id);
             return None;
@@ -5245,9 +5248,10 @@ impl dom_api::LoadSink for RendererLoadSink {
     ) -> Option<u64> {
         // A blob URL revoked before the element resolved it: a network
         // error, without asking.
+        let loader = origin.loader.map_or(0, |loader| loader.loader);
         if let Ok(parsed) = Url::parse(url)
             && parsed.scheme() == "blob"
-            && self.blob_urls.is_revoked(&parsed)
+            && self.blob_urls.is_revoked(loader, &parsed)
         {
             return None;
         }
@@ -5273,9 +5277,10 @@ impl dom_api::LoadSink for RendererLoadSink {
         // A blob URL revoked before (the browser hears of it only as the
         // loop turns): its network error, as the browser's would have
         // been, in a task of its own.
+        let loader = origin.loader.map_or(0, |loader| loader.loader);
         if let Ok(parsed) = Url::parse(&script.url)
             && parsed.scheme() == "blob"
-            && self.blob_urls.is_revoked(&parsed)
+            && self.blob_urls.is_revoked(loader, &parsed)
         {
             self.request_urls.sent_by_sink(request_id, self.local_root);
             self.scheduler.post_request_failed(request_id, &script.url);
@@ -5322,8 +5327,8 @@ impl dom_api::LoadSink for RendererLoadSink {
             .register(url, frame, loader, data.type_(), data.shared_bytes());
     }
 
-    fn revoke_blob_url(&self, url: &str) {
-        self.blob_urls.revoke(url);
+    fn revoke_blob_url(&self, loader: u64, url: &str) {
+        self.blob_urls.revoke(loader, url);
     }
 
     fn frame_gone(&self, frame: FrameId) {
@@ -5456,8 +5461,13 @@ impl dom_api::CookieHost for RendererCookieHost {
 /// Whether `request` is of a blob URL revoked before the element or the
 /// call resolved it (in its task, before the browser heard): a network
 /// error, without asking.
-fn fetch_of_revoked_blob(blob_urls: &crate::loader::BlobUrls, request: &dom::FetchRequest) -> bool {
-    Url::parse(&request.url).is_ok_and(|url| url.scheme() == "blob" && blob_urls.is_revoked(&url))
+fn fetch_of_revoked_blob(
+    blob_urls: &crate::loader::BlobUrls,
+    loader: u64,
+    request: &dom::FetchRequest,
+) -> bool {
+    Url::parse(&request.url)
+        .is_ok_and(|url| url.scheme() == "blob" && blob_urls.is_revoked(loader, &url))
 }
 
 /// What a subresource that failed is named by, in `DidFinishLoad`: where

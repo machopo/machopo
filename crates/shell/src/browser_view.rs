@@ -2123,6 +2123,7 @@ impl BrowserView {
                     }
                 }
                 Route::Renderer(tabs) => {
+                    self.hosts.handle_process_message(renderer, &msg);
                     let mut delivered = Vec::new();
                     for tab in tabs {
                         if self
@@ -2246,6 +2247,7 @@ impl BrowserView {
     /// Ends `renderer` for every tab in `tabs` that still uses it after a bad
     /// message, clearing UI state owned by that renderer.
     fn bad_message_on(&mut self, tabs: Vec<TabId>, renderer: RendererId, reason: BadMessageReason) {
+        self.hosts.kill_renderer(renderer, reason);
         let mut any = false;
         for tab in tabs {
             if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab)
@@ -2903,6 +2905,7 @@ impl BrowserView {
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
             contents.ask_to_shut_down();
         }
+        self.hosts.ask_all_to_shut_down();
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "seconds from now: within any clock's range"
@@ -2911,6 +2914,7 @@ impl BrowserView {
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
             let _ = contents.wait_for_shutdown(&mut self.hosts, asked, deadline);
         }
+        let _ = self.hosts.wait_for_remaining_shutdown(asked, deadline);
     }
 }
 

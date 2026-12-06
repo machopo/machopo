@@ -80,7 +80,7 @@ impl LoadSink for NullLoadSink {
         None
     }
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: FrameId) {}
 }
 
@@ -1627,7 +1627,7 @@ impl LoadSink for GoneSink {
     }
     fn cancel_fetch(&mut self, _: u64) {}
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, frame: FrameId) {
         self.0.borrow_mut().push(frame);
     }
@@ -1733,7 +1733,7 @@ impl LoadSink for ImageSink {
         Some(1)
     }
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
-    fn revoke_blob_url(&self, _: &str) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: FrameId) {}
 }
 

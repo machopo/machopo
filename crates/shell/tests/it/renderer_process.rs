@@ -170,6 +170,7 @@ impl RunningRenderer {
             },
             gpu: false,
             fonts: None,
+            worker_only: false,
         };
         send_over(&link, to_renderer::MAIN, &init).expect("the channel is there");
         until_it_says(&mut said, "the renderer's threads are started");

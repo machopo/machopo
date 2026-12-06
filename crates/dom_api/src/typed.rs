@@ -2182,9 +2182,10 @@ pub trait ScriptHost {
         let _ = (document, url, data);
     }
 
-    /// `url` stands for nothing now. Nothing by default.
-    fn revoke_blob_url(&mut self, url: &str) {
-        let _ = url;
+    /// `url` stands for nothing now, requested from `document`'s realm (or a
+    /// worker's global when `None`). Nothing by default.
+    fn revoke_blob_url(&mut self, document: Option<&dom::NodeRoot>, url: &str) {
+        let _ = (document, url);
     }
 
     /// What a worker's global reported and didn't cancel, not thrown by

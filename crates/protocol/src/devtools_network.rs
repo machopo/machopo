@@ -14,7 +14,9 @@ pub fn resource_type(destination: RequestDestination) -> &'static str {
         RequestDestination::Document | RequestDestination::Iframe => "Document",
         RequestDestination::Style => "Stylesheet",
         RequestDestination::Image => "Image",
-        RequestDestination::Script | RequestDestination::Worker => "Script",
+        RequestDestination::Script
+        | RequestDestination::Worker
+        | RequestDestination::SharedWorker => "Script",
         RequestDestination::Empty => "Fetch",
     }
 }

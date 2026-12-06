@@ -1,7 +1,8 @@
 # RFC 0165：通用 worker 底座與 SharedWorker
 
 - 開始日期：2026-12-06
-- 狀態：👍 已接受：2026-12-06（整體架構決定 1A-1、2B、3A／3.2-a、4A 與第 1 段 1-a-1、1-b-1、1-c-1 已確認；第 2、3 段於開工前再確認）
+- 狀態：🚧 實作中：2026-12-06（第 1 段完成；整體架構決定 1A-1、2B、3A／3.2-a、4A 與第 1 段 1-a-1、1-b-1、1-c-1 已確認）
+- 進度：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
@@ -104,7 +105,7 @@ self.onconnect = (e) => {
    - `RequestDestination` 補上 `SharedWorker`（`Sec-Fetch-Dest: sharedworker`）。
 
 3. **`BlobUrlRegistry` 按 `StorageKey`/origin 分區與跨 context `revokeObjectURL`**（`crates/net/src/blob.rs`、`crates/net/src/lib.rs`、`crates/protocol/src/renderer.rs`、`crates/browser/src/render_process_host.rs`、`crates/renderer/src/loader.rs`、`worker_thread.rs`）：
-   - 將 `BlobUrlRegistry` 的授權隔離與生命週期回收解耦：自動回收記 `(owner_renderer, Option<WorkerToken>)`；授權對 tuple origin 使用 `StorageKey`（同 `StorageKey` 的頁面與 worker 跨行程皆可 `load` 與 `revoke`/`forget`），對 opaque origin 限同建立者環境（`(owner_renderer, owner_loader)`）；renderer 端本地快取與 `crates/dom_api/src/url.rs` 的比對同步去除 URL fragment（對齊 `BlobUrlRegistry::key`）。
+   - 將 `BlobUrlRegistry` 的授權隔離與生命週期回收解耦：自動回收記 `(owner_renderer, Option<WorkerToken>)`；授權對 tuple origin 使用 `StorageKey`（同 `StorageKey` 的頁面與 worker 跨行程皆可 `load` 與 `revoke`/`forget`），對 opaque origin 限同建立者環境（`(owner_renderer, owner_loader, Option<WorkerToken>)`，其中 `worker` 為根 `data:` worker token）；`load`／`is_revoked` 忽略 URL fragment，而 `revoke`/`forget` 依 W3C File API（`url-with-fetch` WPT）要求不含 `#fragment` 的完全比對。
    - `RendererHostMsg::RevokeBlobUrl` 帶上發起者的 `loader`／`worker` 供 Browser 驗證 `StorageKey`/origin 與 `ProcessLock`；移除 renderer 兩端 `BlobUrls` 與 `GlobalHost::blob_urls`「只撤銷自己所建 URL」的本地吞噬邏輯，使同 origin／`StorageKey` 的頁面與 worker（無論同行程或跨行程）皆可互相解析與撤銷 `blob:` URL。
 
 4. **`PortBridge` 立即注入 `MessageCodec` 與 `PortClosed` 修正**（`crates/renderer/src/port_bridge.rs`、`child_process.rs`、`render_thread.rs`、`crates/renderer/src/render_thread/devtools.rs`）：
@@ -200,7 +201,7 @@ self.onconnect = (e) => {
 3. **DOM 層採 3A（共用 `dom::WorkerGlobalScope`＋`WorkerKind` enum），且採 3.2-a（本次 `Exposed`／`GlobalKind`／`WorkerKind` 只新增 `SharedWorker`，暫不預放無消費者的 `ServiceWorker` variant）**。不選 3B（拆獨立 GC struct）：兩者欄位 100% 重合，拆型別造成大面積無收益重寫；不選 3.2-b：避免在 `main` 留下未經 `service-workers/` WPT 驗證的半套暴露標記。頁面端 `SharedWorker` 照 `Worker` 作為 `EventTargetImpl` 的一種（`[Exposed=Window]`）。
 4. **範圍與分階段採 4A：單一 RFC 分三段落地「通用 Worker 底座 ＋ `SharedWorker`」（含 `BlobUrlRegistry` 改為 `StorageKey`/origin 分區與修跨 context `revokeObjectURL`），`BroadcastChannel` 另開獨立小 RFC**。不選 4B（併入 `BroadcastChannel`）：避免單一 RFC 軸線過寬；不選 4C（拆兩份 RFC）：第一份底座完成時缺乏端對端消費者驗收。實驗性 `extendedLifetime`／`sameSiteCookies`、`ServiceWorker`、`Worklet`、`OffscreenCanvas` 與 Worker DevTools 均不在本 RFC 範圍內。
 5. **第 1 段 1-a 採 1-a-1：純 worker 行程 `ChildInit.fonts` 傳 `None`，`RenderThread` 的 `TextContext` 延後至首次 `CreateLocalRoot` 才建立**。不選 1-a-2（沿用 `FontNames` 傳遞）：省去複製系統字型清單與建立 `TextContext` 的開銷，且避免在 sandbox 內誤觸 `FindHere` 掃描。
-6. **第 1 段 1-b 採 1-b-1：`BlobUrlRegistry` 授權與回收解耦，回收記 `(owner_renderer, Option<WorkerToken>)`；授權對 tuple origin 用 `StorageKey`，對 opaque origin 限同建立者環境 `(owner_renderer, owner_loader)`，並於 `dom_api`／renderer 端比對去除 URL fragment**。不選 1-b-2（只按 `url::Origin` 分區）：對齊 Chromium Storage Partitioning（opaque 帶獨立 nonce），避免破壞第三方儲存分區隔離。
+6. **第 1 段 1-b 採 1-b-1：`BlobUrlRegistry` 授權與回收解耦，回收記 `(owner_renderer, Option<WorkerToken>)`；授權對 tuple origin 用 `StorageKey`，對 opaque origin 限同建立者環境 `(owner_renderer, owner_loader, Option<WorkerToken>)`（`data:` worker 及其非 `data:` 子 worker 共享根 `data:` worker token）；`revoke`/`forget` 依 W3C File API 採完全比對（帶 `#fragment` 不撤銷，`load`/`is_revoked` 仍忽略 fragment）**。不選 1-b-2（只按 `url::Origin` 分區）：對齊 Chromium Storage Partitioning（opaque 帶獨立 nonce），避免破壞第三方儲存分區隔離。（2026-12-06 依 WPT `FileAPI/url/url-with-fetch.any.js` 修正初版草稿對 `revokeObjectURL` 去除 fragment 的誤記。）
 7. **第 1 段 1-c 採 1-c-1：保留現有 `Route::Renderer(Vec<TabId>)`／`Route::Bad(Vec<TabId>, _)` 變體，在 `BrowserView` 與 `headless.rs` 一律先執行行程級動作（`kill`、`ended`、`forget_blob_url`），再對 `tabs`（若有）與 worker 服務通知**。不選 1-c-2（新增 `Route::WorkerOnly`）：避免 0 tab 與多 tab 形成兩條平行分支而日後漂移。
 
 ## 待決定

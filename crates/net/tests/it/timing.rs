@@ -189,9 +189,14 @@ fn a_local_scheme_is_timed_as_a_whole_and_named() {
     assert_in_order(&timing_of(&response), before, TimeTicks::now());
 
     let url = "blob:http://timing.test/1";
+    let partition = net::BlobPartition::StorageKey(site::StorageKey::first_party(
+        &url::Url::parse("http://timing.test/").unwrap().origin(),
+    ));
     network
         .register_blob_url(
             1,
+            None,
+            partition.clone(),
             url,
             "text/plain".into(),
             b"blob"[..].into(),
@@ -202,7 +207,7 @@ fn a_local_scheme_is_timed_as_a_whole_and_named() {
     let response = network
         .load_blob_url(
             &ResourceRequest::new(url, RequestDestination::Empty),
-            Some(1),
+            Some(&partition),
         )
         .unwrap();
     assert_eq!(response.head.protocol, "blob");

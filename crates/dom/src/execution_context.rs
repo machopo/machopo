@@ -261,6 +261,20 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// `url` stands for nothing now, requested from `context`'s realm
+    /// (`BlobUrlRequest::Revoke`, for its global's document, or for a
+    /// worker's global).
+    pub fn revoke_context_blob_url(&self, context: Gc<'gc, ExecutionContext>, url: String) {
+        let document = match context.worker.get(self.gc) {
+            Some(_) => None,
+            None => match self.context_document(context) {
+                Some(document) => Some(self.node_id(document)),
+                None => return,
+            },
+        };
+        self.request_blob_url(crate::BlobUrlRequest::Revoke { document, url });
+    }
+
     /// `window`'s execution context.
     pub fn window_context(&self, window: Gc<'gc, Window>) -> Gc<'gc, ExecutionContext> {
         window

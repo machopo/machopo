@@ -102,12 +102,16 @@ struct HostedLocalRoot {
 }
 
 /// A host, the `SiteInstance`s pointing at it, the active local roots it
-/// hosts, and the local-root tokens retired while the host stayed alive for
-/// other local roots.
+/// hosts, the worker reference count keeping it alive without frames, and the
+/// local-root tokens retired while the host stayed alive for other local roots
+/// or workers.
 struct Hosted {
     host: RenderProcessHost,
     site_instances: Vec<Weak<SiteInstance>>,
     local_roots: Vec<HostedLocalRoot>,
+    /// Live worker hosts (such as shared workers) pinned to this renderer
+    /// process (`RenderProcessHost::IncrementWorkerRefCount`).
+    worker_ref_count: usize,
     /// Tokens of local roots released via `release_local_root` while this host
     /// remained alive. Because every `CreateLocalRoot` allocates a fresh
     /// 128-bit `LocalFrameToken`, retired tokens never collide with future
@@ -117,7 +121,7 @@ struct Hosted {
 
 impl Hosted {
     fn in_use(&self) -> bool {
-        self.site_instances.iter().any(|w| w.strong_count() > 0)
+        self.site_instances.iter().any(|w| w.strong_count() > 0) || self.worker_ref_count > 0
     }
 
     /// Distinct tabs currently hosting at least one local root on this
@@ -245,11 +249,182 @@ impl RenderProcessHosts {
                     tab,
                     node,
                 }],
+                worker_ref_count: 0,
                 retired_roots: HashSet::new(),
             },
         );
         self.prune_origin_agent_clusters();
         instance
+    }
+
+    /// Registers a worker-only `host` (no `SiteInstance`, no `LocalRoot`) with
+    /// an initial `worker_ref_count` of `1` so subsequent `add` calls never
+    /// collect it while workers live on it.
+    pub fn add_worker_host(&mut self, host: RenderProcessHost) -> RendererId {
+        self.hosts.retain(|_, hosted| hosted.in_use());
+        let renderer = host.id();
+        self.hosts.insert(
+            renderer,
+            Hosted {
+                host,
+                site_instances: Vec::new(),
+                local_roots: Vec::new(),
+                worker_ref_count: 1,
+                retired_roots: HashSet::new(),
+            },
+        );
+        self.prune_origin_agent_clusters();
+        renderer
+    }
+
+    /// Increments the worker reference count keeping `renderer` alive
+    /// (`RenderProcessHost::IncrementWorkerRefCount`). Returns `false` if
+    /// `renderer` is absent, ending, or the count would overflow.
+    pub fn increment_worker_ref(&mut self, renderer: RendererId) -> bool {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return false;
+        };
+        if hosted.host.is_ending() {
+            return false;
+        }
+        let Some(next) = hosted.worker_ref_count.checked_add(1) else {
+            return false;
+        };
+        hosted.worker_ref_count = next;
+        true
+    }
+
+    /// Decrements the worker reference count on `renderer`
+    /// (`RenderProcessHost::DecrementWorkerRefCount`). Removes and returns the
+    /// [`RenderProcessHost`] once both `worker_ref_count == 0` and no active
+    /// `local_roots` remain.
+    pub fn decrement_worker_ref(&mut self, renderer: RendererId) -> Option<RenderProcessHost> {
+        let hosted = self.hosts.get_mut(&renderer)?;
+        hosted.worker_ref_count = hosted.worker_ref_count.checked_sub(1)?;
+        if hosted.worker_ref_count > 0 || !hosted.local_roots.is_empty() {
+            return None;
+        }
+        let removed = self.hosts.remove(&renderer).map(|hosted| hosted.host);
+        self.prune_origin_agent_clusters();
+        removed
+    }
+
+    /// Resolves the [`net::BlobPartition`] of `(worker, loader, url)` for
+    /// `renderer` so the UI thread can forget a revoked blob URL.
+    pub(crate) fn blob_partition(
+        &self,
+        renderer: RendererId,
+        worker: Option<protocol::WorkerToken>,
+        loader: u64,
+        url: &str,
+    ) -> Option<net::BlobPartition> {
+        self.hosts
+            .get(&renderer)
+            .and_then(|hosted| hosted.host.blob_partition(worker, loader, url))
+    }
+
+    /// Applies process-level UI-thread bookkeeping for `msg` from `renderer`
+    /// regardless of whether any tab hosts a local root on `renderer`.
+    ///
+    /// Embedders call this before iterating the `tabs` of [`Route::Renderer`]
+    /// so tabless worker-only renderers still forget revoked blob URLs, reap
+    /// exited processes on `RendererGone`, and drop their table entry.
+    pub fn handle_process_message(&mut self, renderer: RendererId, msg: &RendererHostMsg) {
+        match msg {
+            RendererHostMsg::RevokeBlobUrl {
+                worker,
+                loader,
+                url,
+            } => {
+                if let Some(hosted) = self.hosts.get(&renderer) {
+                    hosted.host.forget_blob_url(*worker, *loader, url);
+                }
+            }
+            RendererHostMsg::RendererGone => {
+                let remove = if let Some(hosted) = self.hosts.get_mut(&renderer) {
+                    hosted.host.ended();
+                    hosted.worker_ref_count = 0;
+                    hosted.local_roots.is_empty()
+                } else {
+                    false
+                };
+                if remove {
+                    self.hosts.remove(&renderer);
+                    self.prune_origin_agent_clusters();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Kills `renderer` after a bad message regardless of whether any tab
+    /// hosts a local root on it. When no local roots remain, removes the dead
+    /// host from the table immediately; otherwise leaves it in place so tabs
+    /// can observe its termination info while tearing down their frames.
+    pub fn kill_renderer(&mut self, renderer: RendererId, reason: BadMessageReason) -> bool {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return false;
+        };
+        if !hosted.host.is_ending() {
+            tracing::error!(
+                ?reason,
+                ?renderer,
+                "a renderer sent a bad message; ending it"
+            );
+            hosted.host.kill();
+        }
+        hosted.worker_ref_count = 0;
+        if hosted.local_roots.is_empty() {
+            self.hosts.remove(&renderer);
+            self.prune_origin_agent_clusters();
+        }
+        true
+    }
+
+    /// Phase 1 of browser shutdown: asks every live host in the table (including
+    /// tabless worker-only hosts) to shut down without waiting.
+    pub fn ask_all_to_shut_down(&self) {
+        for hosted in self.hosts.values() {
+            hosted.host.ask_to_shut_down();
+        }
+    }
+
+    /// Phase 2 of browser shutdown: drains and waits for every host still in
+    /// the table after tabs have released their local roots (worker-only hosts
+    /// and shared hosts still holding worker references) using the shared
+    /// `deadline`.
+    pub fn wait_for_remaining_shutdown(
+        &mut self,
+        asked: std::time::Instant,
+        deadline: std::time::Instant,
+    ) -> Option<crate::GaveUp> {
+        let mut ids: Vec<RendererId> = self.hosts.keys().copied().collect();
+        ids.sort_unstable();
+        let mut first_gave_up = None;
+        for id in ids {
+            let Some(mut hosted) = self.hosts.remove(&id) else {
+                continue;
+            };
+            let gave_up = hosted.host.wait_for_shutdown(deadline);
+            match gave_up {
+                Some(crate::GaveUp::Killed { pid }) => crate::shutdown::gave_up(
+                    &format!("worker renderer process {pid}"),
+                    "killed, not having exited",
+                    asked.elapsed(),
+                ),
+                Some(crate::GaveUp::LeftRunning) => crate::shutdown::gave_up(
+                    "worker renderer thread",
+                    "left running, its script stopped but not ending",
+                    asked.elapsed(),
+                ),
+                None => {}
+            }
+            if first_gave_up.is_none() {
+                first_gave_up = gave_up;
+            }
+        }
+        self.prune_origin_agent_clusters();
+        first_gave_up
     }
 
     /// Resolves and records the [`OriginAgentClusterState`] for `origin` in
@@ -530,7 +705,9 @@ impl RenderProcessHosts {
             .local_roots
             .retain(|entry| entry.local_root != local_root);
         let removed = hosted.local_roots.len() < before;
-        if !hosted.local_roots.is_empty() {
+        if !hosted.local_roots.is_empty()
+            || (hosted.worker_ref_count > 0 && !hosted.host.is_ending())
+        {
             if removed {
                 hosted.retired_roots.insert(local_root);
                 hosted.host.destroy_local_root(local_root, swap);
@@ -644,6 +821,8 @@ mod tests {
             RendererHostMsg::RendererReady,
             RendererHostMsg::RendererGone,
             RendererHostMsg::RevokeBlobUrl {
+                worker: None,
+                loader: 1,
                 url: "blob:x".into(),
             },
         ] {
@@ -724,6 +903,8 @@ mod tests {
                 renderer,
                 Some(ROOT_A),
                 &RendererHostMsg::RevokeBlobUrl {
+                    worker: None,
+                    loader: 1,
                     url: "blob:y".into(),
                 }
             ),
@@ -1066,5 +1247,81 @@ mod tests {
             hosts.resolve_origin_agent_cluster(bi3, &a, false, False),
             OriginAgentClusterState::OriginKeyedProcess
         );
+    }
+
+    #[test]
+    fn worker_only_host_survives_add_and_releases_on_zero_refs() {
+        let mut hosts = RenderProcessHosts::new();
+        let worker_host = detached();
+        let worker_id = hosts.add_worker_host(worker_host);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts.tabs_of(worker_id), []);
+
+        // Adding a tab host triggers `retain(in_use)`: worker-only host stays.
+        let tab_instance = hosts.add(
+            BrowsingInstanceId::new(),
+            detached(),
+            ROOT_A,
+            TabId(1),
+            FrameTreeNodeId::new(),
+        );
+        assert_eq!(hosts.len(), 2);
+        assert!(hosts.host_by_id(worker_id).is_some());
+
+        // Ref count tracks multiple workers and releases when hitting 0.
+        assert!(hosts.increment_worker_ref(worker_id));
+        assert!(hosts.decrement_worker_ref(worker_id).is_none());
+        assert!(hosts.host_by_id(worker_id).is_some());
+        assert!(hosts.decrement_worker_ref(worker_id).is_some());
+        assert!(hosts.host_by_id(worker_id).is_none());
+
+        // Shared host with both a local root and a worker ref survives
+        // releasing the last local root, then releases when the worker drops.
+        let shared_id = hosts.host(&tab_instance).unwrap().id();
+        assert!(hosts.increment_worker_ref(shared_id));
+        assert!(
+            hosts.release_local_root(&tab_instance, ROOT_A).is_none(),
+            "worker ref keeps shared host alive after last local root goes"
+        );
+        assert!(hosts.host_by_id(shared_id).is_some());
+        assert!(hosts.decrement_worker_ref(shared_id).is_some());
+        assert!(hosts.is_empty());
+    }
+
+    #[test]
+    fn tabless_worker_host_bad_message_and_renderer_gone_clean_up() {
+        let mut hosts = RenderProcessHosts::new();
+        let bad_id = hosts.add_worker_host(detached());
+        assert_eq!(
+            hosts.route(bad_id, None, &RendererHostMsg::UpdateTitle("bad".into())),
+            Route::Bad(Vec::new(), BadMessageReason::UnknownLocalRoot)
+        );
+        assert!(hosts.kill_renderer(bad_id, BadMessageReason::UnknownLocalRoot));
+        assert!(hosts.host_by_id(bad_id).is_none());
+        assert!(!hosts.kill_renderer(bad_id, BadMessageReason::UnknownLocalRoot));
+
+        let gone_id = hosts.add_worker_host(detached());
+        assert_eq!(
+            hosts.route(gone_id, None, &RendererHostMsg::RendererGone),
+            Route::Renderer(Vec::new())
+        );
+        hosts.handle_process_message(gone_id, &RendererHostMsg::RendererGone);
+        assert!(hosts.is_empty());
+
+        // Two-phase shutdown drains worker-only hosts and asks them to exit.
+        let shutdown_id = hosts.add_worker_host(detached());
+        hosts.ask_all_to_shut_down();
+        let sent = hosts
+            .host_by_id(shutdown_id)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(
+            sent.iter()
+                .any(|(root, msg)| root.is_none() && matches!(msg, RendererMsg::Shutdown))
+        );
+        let asked = std::time::Instant::now();
+        let deadline = asked + std::time::Duration::from_secs(1);
+        assert_eq!(hosts.wait_for_remaining_shutdown(asked, deadline), None);
+        assert!(hosts.is_empty());
     }
 }

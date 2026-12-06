@@ -64,6 +64,8 @@ pub enum BadMessageReason {
     UnknownLoader,
     /// A worker's request through another loader than the worker's.
     WorkerLoaderMismatch,
+    /// A dedicated worker created with a token already live in the renderer.
+    WorkerTokenInUse,
     /// A request with no initiator (Chromium's `kNoInitiator`, which its
     /// network service takes for none of a renderer's factories'): only
     /// the browser's own have none, and go by no CORS and no opaque

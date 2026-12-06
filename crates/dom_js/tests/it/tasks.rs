@@ -76,7 +76,7 @@ impl LoadSink for Sink {
         self.calls.borrow_mut().push("register".to_owned());
     }
 
-    fn revoke_blob_url(&self, _: &str) {
+    fn revoke_blob_url(&self, _: u64, _: &str) {
         self.calls.borrow_mut().push("revoke".to_owned());
     }
 

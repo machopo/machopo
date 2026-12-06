@@ -94,7 +94,7 @@ use protocol::network::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-pub use blob::BlobUrlTaken;
+pub use blob::{BlobPartition, BlobUrlTaken};
 pub use cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
     CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
@@ -636,39 +636,64 @@ impl NetworkContext {
     }
 
     /// `URL.createObjectURL`'s `url` stands for a blob of `bytes` and
-    /// `mime_type`, registered by renderer `owner` (a number unique among
-    /// the renderers this context serves): unless another renderer
-    /// registered it, which keeps it.
+    /// `mime_type`, owned by `owner_renderer` (and `owner_worker` when a
+    /// worker created it) and authorised by `partition`: unless another
+    /// renderer or partition already registered it, which keeps it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
     pub fn register_blob_url(
         &self,
-        owner: u64,
+        owner_renderer: u64,
+        owner_worker: Option<protocol::WorkerToken>,
+        partition: BlobPartition,
         url: &str,
         mime_type: String,
         bytes: bytes::Bytes,
         policy_container: policy_container::PolicyContainer,
     ) -> Result<(), BlobUrlTaken> {
-        self.blob_urls
-            .register(owner, url, mime_type, bytes, policy_container)
+        self.blob_urls.register(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            bytes,
+            policy_container,
+        )
     }
 
-    /// The policy container of the document that made the `blob:` URL
-    /// `url` (`register_blob_url`'s), which a document of it inherits: an
-    /// empty one for one no renderer registered.
+    /// The policy container of the document or worker that made the `blob:`
+    /// URL `url` (`register_blob_url`'s), which a document or worker of it
+    /// inherits: an empty one for one no renderer registered.
     pub fn blob_url_policy_container(&self, url: &str) -> policy_container::PolicyContainer {
         self.blob_urls.policy_container(url)
     }
 
-    /// `url` no longer stands for its blob for loads, if renderer `owner`
-    /// registered it: on the thread its loads come through, in order with
-    /// them.
-    pub fn revoke_blob_url(&self, owner: u64, url: &str) {
-        self.blob_urls.revoke(owner, url);
+    /// `url` no longer stands for its blob for subresource loads if
+    /// `requester` matches its partition: on the thread its loads come
+    /// through, in order with them.
+    pub fn revoke_blob_url(&self, requester: &BlobPartition, url: &str) {
+        self.blob_urls.revoke(requester, url);
     }
 
-    /// `url` no longer stands for its blob for navigations either: on the
-    /// thread its navigations are handled on, in order with them.
-    pub fn forget_blob_url(&self, owner: u64, url: &str) {
-        self.blob_urls.forget(owner, url);
+    /// `url` no longer stands for its blob for navigations either if
+    /// `requester` matches its partition: on the thread its navigations are
+    /// handled on, in order with them.
+    pub fn forget_blob_url(&self, requester: &BlobPartition, url: &str) {
+        self.blob_urls.forget(requester, url);
+    }
+
+    /// Marks every blob URL registered by `worker` in `owner_renderer` as
+    /// revoked for subresource loads, returning their normalized URLs for the
+    /// UI thread to forget in navigation order.
+    pub fn revoke_blob_urls_of_worker(
+        &self,
+        owner_renderer: u64,
+        worker: protocol::WorkerToken,
+    ) -> Vec<String> {
+        self.blob_urls.revoke_of_worker(owner_renderer, worker)
     }
 
     /// Every blob URL renderer `owner` registered goes: it has gone.
@@ -677,9 +702,13 @@ impl NetworkContext {
     }
 
     /// Loads the `blob:` URL `request` is for, now, on the calling thread:
-    /// for renderer `requester` (a subresource: only a URL it registered),
-    /// or for a navigation (`None`).
-    pub fn load_blob_url(&self, request: &ResourceRequest, requester: Option<u64>) -> LoadResult {
+    /// for `requester` (a subresource: only a URL in the same partition and
+    /// not revoked), or for a navigation (`None`).
+    pub fn load_blob_url(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+    ) -> LoadResult {
         let start = ipc::TimeTicks::now();
         self.blob_urls.load(request, requester).map(|mut response| {
             response.head.timing = Some(url_loader::local_timing(start));

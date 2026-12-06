@@ -49,6 +49,7 @@ pub const SCRIPT_ENGINES: browser::ScriptEngineFactory = browser::ScriptEngineFa
     engine: dom_js::V8Engine::boxed,
     wasm_engine: Some(dom_wasm::WasmEngine::boxed),
     worker_engine: Some(dom_js::V8WorkerEngine::boxed),
+    message_codec: Some(dom_js::message_codec),
 };
 
 /// What tells the executable it is to be a renderer process (Chromium's

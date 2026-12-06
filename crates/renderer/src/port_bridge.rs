@@ -247,14 +247,11 @@ impl PortBridge {
                 self.on_port_message(*to, message.clone());
             }
             RendererMsg::PortClosed { port } => {
-                let (bridged, arriving) = {
-                    let mut ports = self.lock();
-                    (ports.bridged.remove(port), ports.arriving.remove(port))
-                };
-                // The page's end sees the other closed as the bridge's is
-                // dropped; one no message brought yet goes with it.
+                let bridged = self.lock().bridged.remove(port);
+                // Dropping the bridge's end marks the peer closed while
+                // keeping any messages already queued on an `arriving` page
+                // end until `import()` takes it.
                 drop(bridged);
-                drop(arriving);
             }
             RendererMsg::PortLane { port, lane, serial } => {
                 let bridged = self.lock().bridged.get(port).cloned();
@@ -769,5 +766,56 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(lanes(&bridge), [Some(4)]);
+    }
+
+    #[test]
+    fn port_closed_before_import_keeps_queued_messages() {
+        let (bridge, _to_browser) = bridge();
+        let id = PortId([6; 16]);
+        bridge.expect(&[id]);
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("before-close", &[]),
+        }));
+        assert!(bridge.on_message(&RendererMsg::PortClosed { port: id }));
+        let page = bridge.import(id);
+        assert!(page.is_peer_closed());
+        assert_eq!(got(&page), ["before-close"]);
+        // A second import finds nothing left.
+        assert!(got(&bridge.import(id)).is_empty());
+    }
+
+    #[test]
+    fn install_port_bridge_sets_codec_before_any_engine_starts() {
+        let (to_browser_tx, to_browser_rx) = crossbeam_channel::unbounded();
+        let to_browser: BrowserSender = to_browser_tx.into();
+        let (_to_main, _to_compositor, from_browser) = crate::channel();
+        let factory = crate::ScriptEngineFactory {
+            engine: |_| panic!("no page engine should be created"),
+            wasm_engine: None,
+            worker_engine: None,
+            message_codec: Some(|| Arc::new(Bytes)),
+        };
+        crate::render_thread::install_port_bridge(&from_browser.scheduler, to_browser, factory);
+        let bridge = from_browser
+            .scheduler
+            .port_bridge()
+            .expect("bridge installed");
+        let id = PortId([7; 16]);
+        bridge.expect(&[id]);
+        assert!(bridge.on_message(&RendererMsg::PortMessage {
+            to: id,
+            message: wire("early", &[]),
+        }));
+        let page = bridge.import(id);
+        assert_eq!(got(&page), ["early"]);
+        page.post_from_bridge(posted("reply", Vec::new()))
+            .ok()
+            .unwrap();
+        let outgoing = sent(&to_browser_rx);
+        assert!(matches!(
+            outgoing.as_slice(),
+            [RendererHostMsg::PostPortMessage { from, .. }] if *from == id
+        ));
     }
 }

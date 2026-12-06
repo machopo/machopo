@@ -51,6 +51,13 @@ pub use front::names_by_identity_for_testing;
 pub use info_front::size_report_scopes_for_testing;
 pub use worker::V8WorkerEngine;
 
+/// The engine's cross-process message codec (`dom_api::MessageCodec`): needs
+/// no V8 isolate, so a renderer's port bridge can install it before any
+/// page engine exists (for example, in a worker-only process).
+pub fn message_codec() -> std::sync::Arc<dyn dom_api::MessageCodec> {
+    std::sync::Arc::new(serialize::Codec)
+}
+
 /// A Perfetto trace of the process: V8's events (GC, compiling, parsing)
 /// and the embedder's spans together, as Chrome's trace has them. Started
 /// before V8 is.

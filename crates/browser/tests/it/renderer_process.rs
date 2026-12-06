@@ -1029,10 +1029,13 @@ fn a_renderer_registers_no_blob_url_but_its_documents_own() {
         ),
     ] {
         let partition = in_memory();
+        let server_origin = url::Url::parse(&server.url("/")).unwrap().origin();
         partition
             .network()
             .register_blob_url(
                 u64::MAX,
+                None,
+                net::BlobPartition::StorageKey(site::StorageKey::first_party(&server_origin)),
                 &taken,
                 "text/plain".into(),
                 b"theirs"[..].into(),
@@ -1188,4 +1191,95 @@ fn a_renderer_process_sending_to_an_unknown_frame_sink_is_killed() {
         .collect();
     assert!(forwarded_to_viz.is_empty(), "{forwarded_to_viz:?}");
     web_contents.shutdown();
+}
+
+/// A worker-only renderer process (`RenderProcessHost::launch_worker_only`, no
+/// `LocalRoot`, no GPU, no system fonts) starts cleanly (`RendererReady`), does
+/// not touch Viz or fonts, shuts down cleanly via two-phase
+/// `RenderProcessHosts` shutdown before `StoragePartition::close()`, and when
+/// a tabless worker-only process sends a bad message, `kill_renderer` kills
+/// its OS process and removes it from the table.
+#[test]
+fn a_worker_only_renderer_process_starts_handles_bad_message_and_shuts_down() {
+    let flags = || browser::RendererFlags {
+        test_fonts: false,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: false,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
+    };
+
+    // 1. Clean startup & two-phase shutdown without any tab / LocalRoot.
+    let partition = in_memory();
+    let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+    let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
+    let host = browser::RenderProcessHost::launch_worker_only(
+        flags(),
+        &as_a_process(),
+        viz_tx,
+        partition.clone(),
+        Box::new(move |id, msg| {
+            let _ = msg_tx.send((id, msg));
+        }),
+    )
+    .expect("worker-only renderer starts");
+    let _pid = host.pid().expect("a process of its own");
+    let mut hosts = browser::RenderProcessHosts::new();
+    let renderer = hosts.add_worker_host(host);
+    let (from, ready) = msg_rx.recv_timeout(TIMEOUT).expect("RendererReady arrives");
+    assert_eq!(from, renderer);
+    let ready = ready.expect("not a bad message");
+    assert!(matches!(ready.msg, RendererHostMsg::RendererReady));
+    assert_eq!(
+        hosts.route(renderer, ready.local_root, &ready.msg),
+        browser::Route::Renderer(Vec::new())
+    );
+    assert!(viz_rx.try_iter().next().is_none(), "no Viz traffic");
+
+    let asked = std::time::Instant::now();
+    hosts.ask_all_to_shut_down();
+    let deadline = asked + browser::shutdown::LIMIT;
+    assert_eq!(hosts.wait_for_remaining_shutdown(asked, deadline), None);
+    assert!(hosts.is_empty());
+    #[cfg(unix)]
+    assert_eq!(state_of(_pid), None, "worker-only process exited cleanly");
+    partition.close();
+
+    // 2. Rogue tabless worker-only process sending a bad message is killed.
+    let partition = in_memory();
+    let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+    let (bad_tx, bad_rx) = crossbeam_channel::unbounded();
+    let rogue_host = browser::RenderProcessHost::launch_worker_only(
+        flags(),
+        &launching("another's cookies"),
+        viz_tx,
+        partition.clone(),
+        Box::new(move |id, msg| {
+            let _ = bad_tx.send((id, msg));
+        }),
+    )
+    .expect("rogue worker-only process starts");
+    let _rogue_pid = rogue_host.pid().expect("a process of its own");
+    let rogue_id = hosts.add_worker_host(rogue_host);
+    let (from, bad) = bad_rx.recv_timeout(TIMEOUT).expect("bad message arrives");
+    assert_eq!(from, rogue_id);
+    let reason = bad.expect_err("expected UnknownLoader bad message");
+    assert_eq!(reason, browser::BadMessageReason::UnknownLoader);
+    assert!(hosts.tabs_of(rogue_id).is_empty());
+    assert!(hosts.kill_renderer(rogue_id, reason));
+    assert!(hosts.is_empty());
+    #[cfg(unix)]
+    assert_eq!(
+        state_of(_rogue_pid),
+        None,
+        "rogue worker-only process killed"
+    );
+    partition.close();
 }

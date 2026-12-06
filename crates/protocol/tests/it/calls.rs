@@ -11,7 +11,9 @@ fn process_level_and_refusal_messages() {
     assert!(RendererHostMsg::RendererGone.is_process_level());
     assert!(
         RendererHostMsg::RevokeBlobUrl {
-            url: "blob:https://a.example/1".into()
+            worker: None,
+            loader: 1,
+            url: "blob:https://a.example/1".into(),
         }
         .is_process_level()
     );

@@ -473,6 +473,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
             engine: |_| panic!("the engine of a test whose renderer ends on its own"),
             wasm_engine: None,
             worker_engine: None,
+            message_codec: None,
         }),
         viz_tx,
         None,
@@ -535,6 +536,7 @@ pub(crate) const SCRIPT_ENGINES: browser::ScriptEngineFactory = browser::ScriptE
     engine: dom_js::V8Engine::boxed,
     wasm_engine: None,
     worker_engine: Some(dom_js::V8WorkerEngine::boxed),
+    message_codec: Some(dom_js::message_codec),
 };
 
 /// A renderer as threads of the test's process.

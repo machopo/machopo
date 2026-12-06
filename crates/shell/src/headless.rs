@@ -745,6 +745,7 @@ fn drive(
                 idle_frame = Some(frame_token);
             }
             Ok(Event::Bad(renderer, reason)) => {
+                hosts.kill_renderer(renderer, reason);
                 if web_contents.has_renderer(renderer) {
                     web_contents.received_bad_message_from(&mut hosts, renderer, reason);
                 }
@@ -752,10 +753,18 @@ fn drive(
             Ok(Event::Other) => {}
             Ok(Event::Host(renderer, local_root, msg)) => {
                 match hosts.route(renderer, local_root, &msg) {
-                    Route::LocalRoot { .. } | Route::Renderer(_)
-                        if web_contents.has_renderer(renderer) => {}
-                    Route::Bad(_, reason) if web_contents.has_renderer(renderer) => {
-                        web_contents.received_bad_message_from(&mut hosts, renderer, reason);
+                    Route::LocalRoot { .. } if web_contents.has_renderer(renderer) => {}
+                    Route::Renderer(_) => {
+                        hosts.handle_process_message(renderer, &msg);
+                        if !web_contents.has_renderer(renderer) {
+                            continue;
+                        }
+                    }
+                    Route::Bad(_, reason) => {
+                        hosts.kill_renderer(renderer, reason);
+                        if web_contents.has_renderer(renderer) {
+                            web_contents.received_bad_message_from(&mut hosts, renderer, reason);
+                        }
                         continue;
                     }
                     _ => continue,
@@ -840,12 +849,15 @@ fn drive(
     // limit: a test of a page that never returns ends all the same.
     let asked = std::time::Instant::now();
     web_contents.ask_to_shut_down();
+    hosts.ask_all_to_shut_down();
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "seconds from now: within any clock's range"
     )]
     let deadline = asked + browser::shutdown::LIMIT;
-    let left = web_contents.wait_for_shutdown(&mut hosts, asked, deadline);
+    let tab_left = web_contents.wait_for_shutdown(&mut hosts, asked, deadline);
+    let worker_left = hosts.wait_for_remaining_shutdown(asked, deadline);
+    let left = tab_left.or(worker_left);
     // The renderer has gone, so the frame forwarder's channel closes; one
     // left running keeps it open, and the forwarder with it.
     drop(web_contents);

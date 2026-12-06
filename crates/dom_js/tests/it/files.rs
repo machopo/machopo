@@ -129,7 +129,10 @@ fn blob_urls_go_to_the_host() {
                 assert_eq!(loader, 7, "its document's");
                 format!("register {url} {} {:?}", data.type_(), data.bytes())
             }
-            FrameRequest::RevokeBlobUrl { url } => format!("revoke {url}"),
+            FrameRequest::RevokeBlobUrl { loader, url } => {
+                assert_eq!(loader, 7, "its document's");
+                format!("revoke {url}")
+            }
         })
         .collect();
     assert_eq!(

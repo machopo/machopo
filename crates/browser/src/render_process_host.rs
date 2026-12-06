@@ -11,7 +11,7 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
-use net::{LoadHandle, NetworkContext};
+use net::{BlobPartition, LoadHandle, NetworkContext};
 use protocol::control_channel::{self, ChannelLink, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::network::{
@@ -26,7 +26,10 @@ use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
     ContextProvider, EmbedToken, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
 };
-use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken};
+use protocol::{
+    DedicatedWorkerToken, DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken,
+    WorkerToken,
+};
 use renderer::{
     ChildInit, CompositorSender, RendererEndpoints, RendererFlags, RendererSender,
     ScriptEngineFactory,
@@ -585,6 +588,10 @@ pub struct RenderProcessHost {
     detached: Option<(IoThreadHost, renderer::RendererReceiver)>,
     /// Its number, which its blob URLs are registered under.
     renderer_id: u64,
+    /// Network context of the `StoragePartition` that launched this host, used
+    /// on the UI thread to forget revoked blob URLs even when no tab hosts a
+    /// local root on it.
+    network: NetworkContext,
     /// What the IO thread forwards (`Forwarding` as `u8`).
     forwarding: Arc<AtomicU8>,
     /// Handle to clear the IO thread's forward callback when this host itself
@@ -616,6 +623,10 @@ pub(crate) struct ProcessLockMismatch;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoaderParams {
     pub(crate) origin: url::Origin,
+    /// Partitioning key of the environment (Chromium's `blink::StorageKey`),
+    /// authorising cross-context and cross-process tuple-origin blob URL
+    /// access and revocation.
+    pub(crate) storage_key: site::StorageKey,
     /// Its requests' trusted params, but for their embedder policy, which
     /// `policy_container`'s is (`check_request`).
     pub(crate) trusted: TrustedParams,
@@ -634,24 +645,72 @@ pub(crate) struct LoaderParams {
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
 /// a document gone may have requests on their way still (Chromium's
-/// factory lives until the renderer lets its pipe go).
+/// factory lives until the renderer lets its pipe go). Also keeps each
+/// worker's resolved [`BlobPartition`] (and opaque root owner, if any) so the
+/// UI thread can forget its blob URLs even after `DedicatedWorkerGone` removes
+/// the worker from `IoThreadHost::workers`.
 #[derive(Default)]
 pub(crate) struct Loaders {
     params: HashMap<u64, LoaderParams>,
+    worker_partitions: HashMap<WorkerToken, (BlobPartition, Option<WorkerToken>)>,
     last: u64,
 }
 
-/// What the IO thread knows of a dedicated worker of the renderer's: the
-/// loader it was made with, its creator's; whether it is of an opaque
-/// origin (a `data:` URL's, or one an opaque one made), whose requests
-/// go as an opaque context's (`opaque_context`), not its creator's
-/// (Chromium gives each dedicated worker a factory of its own, of no site
-/// for cookies when its origin is opaque); and its embedder policy, once
-/// its main script's response has come (`WorkerScriptCheck`).
+impl Loaders {
+    /// Computes the [`BlobPartition`] for `(worker, loader, url)` in renderer
+    /// `renderer_id`, matching the IO thread's `check_blob_url` and
+    /// `check_blob_revoke`.
+    fn blob_partition(
+        &self,
+        renderer_id: u64,
+        worker: Option<WorkerToken>,
+        loader: u64,
+        url: &str,
+    ) -> Option<BlobPartition> {
+        let url_is_opaque = url::Url::parse(url).is_ok_and(|parsed| !parsed.origin().is_tuple());
+        if let Some(worker) = worker {
+            let (partition, opaque_owner) = self.worker_partitions.get(&worker)?;
+            return Some(if url_is_opaque {
+                BlobPartition::Opaque {
+                    renderer: renderer_id,
+                    loader,
+                    worker: *opaque_owner,
+                }
+            } else {
+                partition.clone()
+            });
+        }
+        let params = self.params.get(&loader)?;
+        Some(if !params.origin.is_tuple() || url_is_opaque {
+            BlobPartition::Opaque {
+                renderer: renderer_id,
+                loader,
+                worker: None,
+            }
+        } else {
+            BlobPartition::StorageKey(params.storage_key.clone())
+        })
+    }
+}
+
+/// What the IO thread knows of a worker of the renderer's (Chromium's
+/// `DedicatedWorkerHost` / `SharedWorkerHost` factory state): its creator's
+/// loader number (`0` when standalone), its own [`LoaderParams`] snapshot so
+/// nested workers inherit its effective policy container rather than the
+/// outermost document's, whether it is of an opaque origin (a `data:` URL's,
+/// or one an opaque context made), its root `data:` worker token for opaque
+/// blob URL partitioning, and its embedder policy once its main script's
+/// response has come (`WorkerScriptCheck`).
 #[derive(Debug, Clone)]
 struct Worker {
-    loader: u64,
+    creator_loader: u64,
+    params: LoaderParams,
+    /// Creator's origin, kept for opaque (`data:`) module workers whose static
+    /// graph imports use HTML's outside settings object origin as initiator
+    /// while still executing with `opaque_context` trusted params.
+    outside_origin: url::Origin,
     opaque: bool,
+    blob_opaque_owner: Option<WorkerToken>,
     /// Set on the network service thread as the main script's response
     /// comes, read here for each of the worker's requests after (it runs
     /// no script before): set once, so read without a lock. Chromium's
@@ -660,11 +719,70 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(loader: u64, opaque: bool) -> Self {
+    fn for_child(
+        creator_loader: u64,
+        owner: &LoaderParams,
+        opaque: bool,
+        blob_opaque_owner: Option<WorkerToken>,
+    ) -> Self {
+        let params = if opaque {
+            let origin = url::Origin::new_opaque();
+            let trusted = if owner.origin.is_tuple() {
+                opaque_context(&owner.trusted)
+            } else {
+                owner.trusted.clone()
+            };
+            LoaderParams {
+                storage_key: site::StorageKey::first_party(&origin),
+                origin,
+                trusted,
+                policy_container: owner.policy_container,
+                isolation: owner.isolation.clone(),
+            }
+        } else {
+            owner.clone()
+        };
         Self {
-            loader,
+            creator_loader,
+            params,
+            outside_origin: owner.origin.clone(),
             opaque,
+            blob_opaque_owner,
             embedder_policy: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn effective_policy_container(&self) -> net::policy_container::PolicyContainer {
+        net::policy_container::PolicyContainer {
+            embedder_policy: self
+                .embedder_policy
+                .get()
+                .copied()
+                .unwrap_or(self.params.policy_container.embedder_policy),
+            ..self.params.policy_container
+        }
+    }
+
+    fn effective_params(&self) -> LoaderParams {
+        LoaderParams {
+            policy_container: self.effective_policy_container(),
+            ..self.params.clone()
+        }
+    }
+
+    fn opaque_blob_partition(&self, renderer_id: u64) -> BlobPartition {
+        BlobPartition::Opaque {
+            renderer: renderer_id,
+            loader: self.creator_loader,
+            worker: self.blob_opaque_owner,
+        }
+    }
+
+    fn blob_partition(&self, renderer_id: u64) -> BlobPartition {
+        if self.opaque || !self.params.origin.is_tuple() {
+            self.opaque_blob_partition(renderer_id)
+        } else {
+            BlobPartition::StorageKey(self.params.storage_key.clone())
         }
     }
 }
@@ -737,29 +855,52 @@ fn opaque_context(trusted: &TrustedParams) -> TrustedParams {
     }
 }
 
-/// A request's trusted params, its loader's, if the renderer may send it
-/// through `loader` (worker `worker`'s, if a worker's): of a loader it
-/// was given, the worker's for a worker's, its initiator the loader's
-/// origin or opaque, with no trusted params of its own. An opaque one
-/// through a loader of a tuple origin (Chromium's `VerifyRequestInitiatorLock`:
-/// "Opaque |initiator| is always allowed"), and an opaque worker's, go as
-/// an opaque context's (`opaque_context`): a page's loader can't lend an
-/// opaque initiator its cookies. `Ok(None)`: a worker the renderer has no
-/// more (gone as the request came), refused without blame.
+fn origin_lock(origin: &url::Origin) -> String {
+    match origin {
+        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+        url::Origin::Opaque(_) => "null".to_owned(),
+    }
+}
+
+/// Validated request metadata: trusted network parameters and the requester's
+/// blob URL authorisation partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckedRequest {
+    trusted: TrustedParams,
+    blob_partition: BlobPartition,
+}
+
+/// Validated metadata for creating a dedicated worker from either a document
+/// (`parent_worker == None`) or an existing worker (`parent_worker == Some`).
+struct CheckedWorkerCreate {
+    trusted: TrustedParams,
+    owner_params: LoaderParams,
+    owner_opaque: bool,
+    parent_blob_opaque_owner: Option<WorkerToken>,
+    creator_blob_partition: BlobPartition,
+}
+
+/// A request's trusted params and [`BlobPartition`], its loader's or worker's,
+/// if the renderer may send it through `loader` (worker `worker`'s, if a
+/// worker's): of a loader it was given, the worker's own `LoaderParams` for a
+/// worker's, its initiator the lock origin (or outside creator origin for an
+/// opaque module worker's static imports) or `"null"`, with no trusted params
+/// of its own. An opaque one through a loader of a tuple origin (Chromium's
+/// `VerifyRequestInitiatorLock`: "Opaque |initiator| is always allowed"), and
+/// an opaque worker's, go as an opaque context's (`opaque_context`): a page's
+/// loader can't lend an opaque initiator its cookies. `Ok(None)`: a worker the
+/// renderer has no more (gone as the request came), refused without blame.
 fn check_request(
+    renderer_id: u64,
     loaders: &Loaders,
-    workers: &HashMap<u64, Worker>,
-    worker: Option<u64>,
+    workers: &HashMap<WorkerToken, Worker>,
+    worker: Option<WorkerToken>,
     loader: u64,
     request: &ResourceRequest,
-) -> Result<Option<TrustedParams>, BadMessageReason> {
+) -> Result<Option<CheckedRequest>, BadMessageReason> {
     if request.trusted.is_some() {
         return Err(BadMessageReason::TrustedParamsFromRenderer);
     }
-    let params = loaders
-        .params
-        .get(&loader)
-        .ok_or(BadMessageReason::UnknownLoader)?;
     // The browser loads every frame's document, as a navigation: a renderer
     // asking for a document destination or `RequestMode::Navigate` is bad
     // (the network service's "frame destination requires kNavigate mode" and
@@ -771,25 +912,49 @@ fn check_request(
     {
         return Err(BadMessageReason::DocumentRequest);
     }
-    let mut opaque = false;
-    // A worker's requests go by its own embedder policy.
-    let mut embedder_policy = params.policy_container.embedder_policy;
     if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
-            return Ok(None);
+            return if loader != 0 && !loaders.params.contains_key(&loader) {
+                Err(BadMessageReason::UnknownLoader)
+            } else {
+                Ok(None)
+            };
         };
-        if known.loader != loader {
+        if known.creator_loader != loader {
             return Err(BadMessageReason::WorkerLoaderMismatch);
         }
-        opaque = known.opaque;
-        if let Some(policy) = known.embedder_policy.get() {
-            embedder_policy = *policy;
+        let params = known.effective_params();
+        let lock = origin_lock(&params.origin);
+        let outside_lock = known.opaque.then(|| origin_lock(&known.outside_origin));
+        let mut opaque = known.opaque;
+        match request.initiator.as_deref() {
+            None => return Err(BadMessageReason::NoInitiator),
+            Some("null") => opaque = true,
+            Some(initiator) if initiator == lock || outside_lock.as_deref() == Some(initiator) => {}
+            Some(_) => return Err(BadMessageReason::InitiatorMismatch),
         }
+        let mut trusted = if opaque && params.origin.is_tuple() {
+            opaque_context(&params.trusted)
+        } else {
+            params.trusted
+        };
+        trusted.embedder_policy = params.policy_container.embedder_policy;
+        let blob_partition = if opaque || !params.origin.is_tuple() {
+            known.opaque_blob_partition(renderer_id)
+        } else {
+            BlobPartition::StorageKey(params.storage_key)
+        };
+        return Ok(Some(CheckedRequest {
+            trusted,
+            blob_partition,
+        }));
     }
-    let lock = match &params.origin {
-        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
-        url::Origin::Opaque(_) => "null".to_owned(),
-    };
+    let params = loaders
+        .params
+        .get(&loader)
+        .ok_or(BadMessageReason::UnknownLoader)?;
+    let mut opaque = !params.origin.is_tuple();
+    let lock = origin_lock(&params.origin);
     match request.initiator.as_deref() {
         None => return Err(BadMessageReason::NoInitiator),
         Some("null") => opaque = true,
@@ -801,8 +966,67 @@ fn check_request(
     } else {
         params.trusted.clone()
     };
-    trusted.embedder_policy = embedder_policy;
-    Ok(Some(trusted))
+    trusted.embedder_policy = params.policy_container.embedder_policy;
+    let blob_partition = if opaque {
+        BlobPartition::Opaque {
+            renderer: renderer_id,
+            loader,
+            worker: None,
+        }
+    } else {
+        BlobPartition::StorageKey(params.storage_key.clone())
+    };
+    Ok(Some(CheckedRequest {
+        trusted,
+        blob_partition,
+    }))
+}
+
+/// Validates `DedicatedWorkerCreated` against either its `parent_worker`'s
+/// effective `LoaderParams` (for nested workers, inheriting the parent
+/// worker's COEP, opacity, and opaque blob owner) or its document `loader`.
+fn check_worker_create(
+    renderer_id: u64,
+    loaders: &Loaders,
+    workers: &HashMap<WorkerToken, Worker>,
+    parent_worker: Option<WorkerToken>,
+    loader: u64,
+    request: &ResourceRequest,
+) -> Result<Option<CheckedWorkerCreate>, BadMessageReason> {
+    let Some(checked) = check_request(
+        renderer_id,
+        loaders,
+        workers,
+        parent_worker,
+        loader,
+        request,
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(parent) = parent_worker {
+        let Some(known) = workers.get(&parent) else {
+            return Ok(None);
+        };
+        return Ok(Some(CheckedWorkerCreate {
+            trusted: checked.trusted,
+            owner_params: known.effective_params(),
+            owner_opaque: known.opaque,
+            parent_blob_opaque_owner: known.blob_opaque_owner,
+            creator_blob_partition: checked.blob_partition,
+        }));
+    }
+    let params = loaders
+        .params
+        .get(&loader)
+        .ok_or(BadMessageReason::UnknownLoader)?;
+    Ok(Some(CheckedWorkerCreate {
+        trusted: checked.trusted,
+        owner_params: params.clone(),
+        owner_opaque: !params.origin.is_tuple(),
+        parent_blob_opaque_owner: None,
+        creator_blob_partition: checked.blob_partition,
+    }))
 }
 
 /// Where script's cookies of `url` (a document's cookie URL) are, through
@@ -831,47 +1055,101 @@ fn check_cookie_access(
 
 /// Whether the renderer may register blob URL `url` through `loader`
 /// (worker `worker`'s, if a worker's): of a loader it was given, the
-/// worker's for a worker's, a `blob:` URL of the loader's origin or of an
-/// opaque one (`BlobURLStoreImpl::BlobUrlIsValid`, the store bound to its
-/// frame's origin). An opaque one is any loader's: a `javascript:` URL's
-/// document, a worker of a `data:` URL, have their creator's loader, and a
-/// document of an opaque origin gets no one's data. `Ok(false)`: a worker
-/// the renderer has no more, which registers nothing, without blame.
+/// worker's own `LoaderParams` for a worker's, a `blob:` URL of the context's
+/// origin or of an opaque one (`BlobURLStoreImpl::BlobUrlIsValid`, the store
+/// bound to its frame's or worker's origin). An opaque worker (`data:`) may
+/// register only opaque `blob:null/...` URLs. `Ok(None)`: a worker the
+/// renderer has no more, which registers nothing, without blame.
 fn check_blob_url(
+    renderer_id: u64,
     loaders: &Loaders,
-    workers: &HashMap<u64, Worker>,
-    worker: Option<u64>,
+    workers: &HashMap<WorkerToken, Worker>,
+    worker: Option<WorkerToken>,
     loader: u64,
     url: &str,
-) -> Result<Option<net::policy_container::PolicyContainer>, BadMessageReason> {
-    let mut worker_policy = None;
-    if let Some(worker) = worker {
+) -> Result<Option<(net::policy_container::PolicyContainer, BlobPartition)>, BadMessageReason> {
+    let (params, opaque_owner) = if let Some(worker) = worker {
         let Some(known) = workers.get(&worker) else {
-            return Ok(None);
+            return if loader != 0 && !loaders.params.contains_key(&loader) {
+                Err(BadMessageReason::UnknownLoader)
+            } else {
+                Ok(None)
+            };
         };
-        if known.loader != loader {
+        if known.creator_loader != loader {
             return Err(BadMessageReason::WorkerLoaderMismatch);
         }
-        worker_policy = known.embedder_policy.get().copied();
-    }
-    let params = loaders
-        .params
-        .get(&loader)
-        .ok_or(BadMessageReason::UnknownLoader)?;
-    // A worker's blobs' documents have its embedder policy.
-    let policy_container = net::policy_container::PolicyContainer {
-        embedder_policy: worker_policy.unwrap_or(params.policy_container.embedder_policy),
-        ..params.policy_container
+        (known.effective_params(), known.blob_opaque_owner)
+    } else {
+        let params = loaders
+            .params
+            .get(&loader)
+            .ok_or(BadMessageReason::UnknownLoader)?;
+        (params.clone(), None)
     };
-    let url = url::Url::parse(url).map_err(|_| BadMessageReason::BlobUrlOriginMismatch)?;
-    if url.scheme() != "blob" {
+    let parsed = url::Url::parse(url).map_err(|_| BadMessageReason::BlobUrlOriginMismatch)?;
+    if parsed.scheme() != "blob" {
         return Err(BadMessageReason::BlobUrlOriginMismatch);
     }
-    match url.origin() {
-        url::Origin::Opaque(_) => Ok(Some(policy_container)),
-        origin if origin == params.origin => Ok(Some(policy_container)),
-        url::Origin::Tuple(..) => Err(BadMessageReason::BlobUrlOriginMismatch),
+    let partition = match parsed.origin() {
+        url::Origin::Opaque(_) => BlobPartition::Opaque {
+            renderer: renderer_id,
+            loader,
+            worker: opaque_owner,
+        },
+        origin if origin == params.origin => BlobPartition::StorageKey(params.storage_key),
+        url::Origin::Tuple(..) => return Err(BadMessageReason::BlobUrlOriginMismatch),
+    };
+    Ok(Some((params.policy_container, partition)))
+}
+
+/// Validates a `RevokeBlobUrl` message and returns the caller's
+/// [`BlobPartition`]. Unknown workers are ignored without blame (`Ok(None)`),
+/// loader mismatches and unknown document loaders are bad messages, and
+/// non-`blob:` or unparseable URLs are no-ops (`Ok(None)`).
+fn check_blob_revoke(
+    renderer_id: u64,
+    loaders: &Loaders,
+    workers: &HashMap<WorkerToken, Worker>,
+    worker: Option<WorkerToken>,
+    loader: u64,
+    url: &str,
+) -> Result<Option<BlobPartition>, BadMessageReason> {
+    let (params, opaque_owner) = if let Some(worker) = worker {
+        let Some(known) = workers.get(&worker) else {
+            return if loader != 0 && !loaders.params.contains_key(&loader) {
+                Err(BadMessageReason::UnknownLoader)
+            } else {
+                Ok(None)
+            };
+        };
+        if known.creator_loader != loader {
+            return Err(BadMessageReason::WorkerLoaderMismatch);
+        }
+        (known.effective_params(), known.blob_opaque_owner)
+    } else {
+        let params = loaders
+            .params
+            .get(&loader)
+            .ok_or(BadMessageReason::UnknownLoader)?;
+        (params.clone(), None)
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(None);
+    };
+    if parsed.scheme() != "blob" {
+        return Ok(None);
     }
+    let partition = if !params.origin.is_tuple() || !parsed.origin().is_tuple() {
+        BlobPartition::Opaque {
+            renderer: renderer_id,
+            loader,
+            worker: opaque_owner,
+        }
+    } else {
+        BlobPartition::StorageKey(params.storage_key)
+    };
+    Ok(Some(partition))
 }
 
 /// Called on a renderer's IO thread with each message it sends the UI
@@ -916,7 +1194,33 @@ impl RenderProcessHost {
         partition: StoragePartition,
         on_message: RendererMessageCallback,
     ) -> std::io::Result<Self> {
+        Self::launch_inner(flags, launcher, viz, gpu, partition, on_message, false)
+    }
+
+    /// Launches a worker-only renderer (no `LocalRoot`, no GPU shared memory,
+    /// no system fonts — `SystemFontSource::None`, never falling back to local
+    /// font scanning inside the sandbox).
+    pub fn launch_worker_only(
+        flags: RendererFlags,
+        launcher: &RendererLauncher,
+        viz: Sender<VizMsg>,
+        partition: StoragePartition,
+        on_message: RendererMessageCallback,
+    ) -> std::io::Result<Self> {
+        Self::launch_inner(flags, launcher, viz, None, partition, on_message, true)
+    }
+
+    fn launch_inner(
+        flags: RendererFlags,
+        launcher: &RendererLauncher,
+        viz: Sender<VizMsg>,
+        gpu: Option<Arc<dyn ContextProvider>>,
+        partition: StoragePartition,
+        on_message: RendererMessageCallback,
+        worker_only: bool,
+    ) -> std::io::Result<Self> {
         let network = partition.network().clone();
+        let host_network = network.clone();
         let dom_storage = partition.dom_storage().clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
@@ -927,8 +1231,9 @@ impl RenderProcessHost {
         let renderer_id = RENDERER_IDS.get_next();
         let loaders = Arc::new(Mutex::new(Loaders::default()));
         // The system's fonts, which the renderer's text asks the browser
-        // for, where it does: none of it finds them itself.
-        let fonts = (SERVES_SYSTEM_FONTS && !flags.test_fonts)
+        // for, where it does: skipped for worker-only renderers, which host no
+        // local roots and never initialize a `TextContext`.
+        let fonts = (!worker_only && SERVES_SYSTEM_FONTS && !flags.test_fonts)
             .then(FontDataService::get)
             .flatten();
         // `BrowserThread::IO`: where a renderer's messages land before
@@ -961,7 +1266,6 @@ impl RenderProcessHost {
                 }),
                 loads: Loads::default(),
                 workers: HashMap::new(),
-                worker_blob_urls: HashMap::new(),
             }
         };
         let mut detached = None;
@@ -972,6 +1276,18 @@ impl RenderProcessHost {
                     let (to_renderer, to_compositor, from_browser) = renderer::channel();
                     let (to_browser, from_renderer) = crossbeam_channel::unbounded();
                     let terminator = renderer::MainThreadTerminator::default();
+                    let system_fonts = if worker_only {
+                        renderer::SystemFontSource::None
+                    } else {
+                        match fonts {
+                            Some(fonts) => {
+                                renderer::SystemFontSource::Browser(fonts.names().clone())
+                            }
+                            // Found by the renderer's main thread: a thread
+                            // of this process has the file system.
+                            None => renderer::SystemFontSource::FindHere,
+                        }
+                    };
                     let renderer_thread = renderer::spawn_renderer_main_thread(
                         RendererEndpoints {
                             from_browser,
@@ -983,14 +1299,7 @@ impl RenderProcessHost {
                         flags,
                         *script_engine,
                         Some(terminator.clone()),
-                        match fonts {
-                            Some(fonts) => {
-                                renderer::SystemFontSource::Browser(fonts.names().clone())
-                            }
-                            // Found by the renderer's main thread: a thread
-                            // of this process has the file system.
-                            None => renderer::SystemFontSource::FindHere,
-                        },
+                        system_fonts,
                     )?;
                     // The channel closes once every sender is dropped.
                     let mut host = host(to_renderer.clone());
@@ -1038,6 +1347,7 @@ impl RenderProcessHost {
                         flags,
                         gpu: gpu.is_some(),
                         fonts: fonts.map(|fonts| fonts.names().clone()),
+                        worker_only,
                     };
                     let _ = send_over(&link, to_renderer::MAIN, &init);
                     // Shared memory for the tiles it draws, so their pixels
@@ -1096,6 +1406,7 @@ impl RenderProcessHost {
             gone: false,
             detached,
             renderer_id,
+            network: host_network,
             forwarding,
             clear_forward,
             loaders,
@@ -1310,6 +1621,30 @@ impl RenderProcessHost {
         Ok(id)
     }
 
+    /// Resolves the [`BlobPartition`] of `(worker, loader, url)` for this
+    /// renderer on the UI thread (including workers already removed by
+    /// `DedicatedWorkerGone`).
+    pub(crate) fn blob_partition(
+        &self,
+        worker: Option<WorkerToken>,
+        loader: u64,
+        url: &str,
+    ) -> Option<BlobPartition> {
+        self.loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .blob_partition(self.renderer_id, worker, loader, url)
+    }
+
+    /// Forgets a revoked `blob:` URL on the UI thread once prior navigations
+    /// have been dispatched, using this host's own `StoragePartition` network
+    /// context.
+    pub(crate) fn forget_blob_url(&self, worker: Option<WorkerToken>, loader: u64, url: &str) {
+        if let Some(partition) = self.blob_partition(worker, loader, url) {
+            self.network.forget_blob_url(&partition, url);
+        }
+    }
+
     /// A message from a renderer with nothing at the other end
     /// ([`RendererLauncher::Detached`]), handled as one off a channel is,
     /// before this returns. Nothing, for any other renderer.
@@ -1348,7 +1683,7 @@ impl RenderProcessHost {
     }
 
     /// The renderer's process, if it has one of its own.
-    pub(crate) fn pid(&self) -> Option<u32> {
+    pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(|(child, _)| child.id())
     }
 
@@ -1921,23 +2256,23 @@ impl LoadCompleter {
 /// A load of a renderer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LoadKey {
-    /// A `FetchResource` of its main thread's or of its dedicated worker
-    /// `worker`'s, by its request id (unique to whichever asked).
+    /// A `FetchResource` of its main thread's or of its worker `worker`'s, by
+    /// its request id (unique to whichever asked).
     Resource {
-        worker: Option<u64>,
+        worker: Option<WorkerToken>,
         request_id: u64,
     },
     /// The main script of its dedicated worker (`DedicatedWorkerCreated`),
     /// its redirects followed here (Chromium's `WorkerScriptFetcher`).
-    WorkerScript(u64),
+    WorkerScript(DedicatedWorkerToken),
 }
 
 impl LoadKey {
-    /// The dedicated worker whose it is.
-    fn worker(self) -> Option<u64> {
+    /// The worker whose it is.
+    fn worker(self) -> Option<WorkerToken> {
         match self {
             Self::Resource { worker, .. } => worker,
-            Self::WorkerScript(worker) => Some(worker),
+            Self::WorkerScript(worker) => Some(WorkerToken::Dedicated(worker)),
         }
     }
 
@@ -2006,11 +2341,10 @@ struct IoThreadHost {
     forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
     /// The renderer's loads still loading.
     loads: Loads,
-    /// Its dedicated workers, which may load (Chromium's
-    /// `DedicatedWorkerHost`s, each a `URLLoaderFactory`), and the blob
-    /// URLs each registered (its `BlobURLStore`'s), which go with it.
-    workers: HashMap<u64, Worker>,
-    worker_blob_urls: HashMap<u64, Vec<String>>,
+    /// Its workers, which may load (Chromium's `DedicatedWorkerHost`s, each
+    /// with its own `LoaderParams`). Each worker's blob URLs are tracked by
+    /// `(renderer_id, worker_token)` inside `BlobUrlRegistry`.
+    workers: HashMap<WorkerToken, Worker>,
 }
 
 impl IoThreadHost {
@@ -2034,10 +2368,10 @@ impl IoThreadHost {
         }
     }
 
-    fn fetch(&self, load: LoadKey, request: ResourceRequest) {
+    fn fetch(&self, load: LoadKey, blob_partition: &BlobPartition, request: ResourceRequest) {
         fetch_for_renderer(
             &self.network,
-            self.renderer_id,
+            blob_partition,
             &self.file_access,
             &self.to_renderer,
             &self.loads,
@@ -2082,14 +2416,15 @@ impl IoThreadHost {
             } => {
                 let load = LoadKey::Resource { worker, request_id };
                 let checked = check_request(
+                    self.renderer_id,
                     &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
                     &self.workers,
                     worker,
                     loader,
                     &request,
                 );
-                let trusted = match checked {
-                    Ok(trusted) => trusted,
+                let checked = match checked {
+                    Ok(checked) => checked,
                     Err(reason) => {
                         let _ = self.to_renderer.send(
                             None,
@@ -2102,62 +2437,91 @@ impl IoThreadHost {
                         return;
                     }
                 };
-                request.trusted = trusted;
-                if request.trusted.is_none() {
+                if let Some(checked) = checked {
+                    request.trusted = Some(checked.trusted);
+                    self.fetch(load, &checked.blob_partition, request);
+                } else {
                     // One it didn't make, or gone.
                     let _ = self.to_renderer.send(
                         None,
                         load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
                     );
-                } else {
-                    self.fetch(load, request);
                 }
             }
             RendererHostMsg::DedicatedWorkerCreated {
                 worker,
+                parent_worker,
                 loader,
                 mut request,
             } => {
-                if self.workers.contains_key(&worker) {
+                let token = WorkerToken::Dedicated(worker);
+                if self.workers.contains_key(&token) {
+                    (self.forward)(Err(BadMessageReason::WorkerTokenInUse));
                     return;
                 }
-                let checked = check_request(
-                    &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
-                    &self.workers,
-                    None,
-                    loader,
-                    &request,
-                );
+                let checked = {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    check_worker_create(
+                        self.renderer_id,
+                        &loaders,
+                        &self.workers,
+                        parent_worker,
+                        loader,
+                        &request,
+                    )
+                };
                 match checked {
-                    Ok(trusted) => {
-                        // A `data:` URL's worker is of an opaque origin
-                        // (HTML's "set up a worker environment settings
-                        // object"), and so is one an opaque one made.
-                        let opaque = request
+                    Ok(None) => {
+                        let _ = self.to_renderer.send(
+                            None,
+                            LoadKey::WorkerScript(worker).answer(Err(NetError::new(
+                                NetErrorCode::AccessDenied,
+                                request.url,
+                            ))),
+                        );
+                    }
+                    Ok(Some(created)) => {
+                        let is_data_url = request
                             .url
                             .get(..5)
-                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
+                        // A `data:` URL's worker is of an opaque origin
+                        // (HTML's "set up a worker environment settings
+                        // object"), and so is one created by an opaque context
+                        // or with an opaque initiator.
+                        let opaque = is_data_url
+                            || created.owner_opaque
+                            || !created.owner_params.origin.is_tuple()
                             || request.initiator.as_deref() == Some("null");
-                        request.trusted = trusted;
-                        let known = Worker::new(loader, opaque);
+                        let blob_opaque_owner = if is_data_url {
+                            Some(token)
+                        } else {
+                            created.parent_blob_opaque_owner
+                        };
+                        request.trusted = Some(created.trusted);
+                        let known = Worker::for_child(
+                            loader,
+                            &created.owner_params,
+                            opaque,
+                            blob_opaque_owner,
+                        );
+                        let child_partition = known.blob_partition(self.renderer_id);
+                        self.loaders
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .worker_partitions
+                            .insert(token, (child_partition, blob_opaque_owner));
                         let blob_maker = is_blob_url(&request.url)
                             .then(|| self.network.blob_url_policy_container(&request.url));
                         let check = WorkerScriptCheck {
                             blob_maker,
-                            owner: self
-                                .loaders
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .params
-                                .get(&loader)
-                                .map(|params| params.policy_container)
-                                .unwrap_or_default(),
+                            owner: created.owner_params.policy_container,
                             embedder_policy: known.embedder_policy.clone(),
                         };
-                        self.workers.insert(worker, known);
+                        self.workers.insert(token, known);
                         fetch_for_renderer(
                             &self.network,
-                            self.renderer_id,
+                            &created.creator_blob_partition,
                             &self.file_access,
                             &self.to_renderer,
                             &self.loads,
@@ -2171,21 +2535,32 @@ impl IoThreadHost {
             }
             // Its loads close with it.
             RendererHostMsg::DedicatedWorkerGone { worker } => {
-                self.workers.remove(&worker);
-                // Revoked, as a revoke of each: for loads
-                // here, for navigations on the UI thread.
-                for url in self.worker_blob_urls.remove(&worker).unwrap_or_default() {
-                    self.network.revoke_blob_url(self.renderer_id, &url);
+                let token = WorkerToken::Dedicated(worker);
+                let removed_loader = self
+                    .workers
+                    .remove(&token)
+                    .map_or(0, |known| known.creator_loader);
+                // Revoked, as a revoke of each: for loads here, for
+                // navigations on the UI thread (which looks up `token` in
+                // `Loaders::worker_partitions`).
+                for url in self
+                    .network
+                    .revoke_blob_urls_of_worker(self.renderer_id, token)
+                {
                     self.forward_on(Routed {
                         local_root: None,
-                        msg: RendererHostMsg::RevokeBlobUrl { url },
+                        msg: RendererHostMsg::RevokeBlobUrl {
+                            worker: Some(token),
+                            loader: removed_loader,
+                            url,
+                        },
                     });
                 }
                 let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
                 let ended: Vec<LoadKey> = loads
                     .keys()
                     .copied()
-                    .filter(|load| load.worker() == Some(worker))
+                    .filter(|load| load.worker() == Some(token))
                     .collect();
                 for load in ended {
                     if let Some(load) = loads.remove(&load) {
@@ -2205,6 +2580,7 @@ impl IoThreadHost {
                 bytes,
             } => {
                 let checked = check_blob_url(
+                    self.renderer_id,
                     &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
                     &self.workers,
                     worker,
@@ -2214,9 +2590,11 @@ impl IoThreadHost {
                 match checked {
                     // A worker gone: nothing.
                     Ok(None) => {}
-                    Ok(Some(policy_container)) => {
+                    Ok(Some((policy_container, partition))) => {
                         let registered = self.network.register_blob_url(
                             self.renderer_id,
+                            worker,
+                            partition,
                             &url,
                             mime_type,
                             bytes.into_bytes(),
@@ -2224,8 +2602,6 @@ impl IoThreadHost {
                         );
                         if registered.is_err() {
                             (self.forward)(Err(BadMessageReason::BlobUrlTaken));
-                        } else if let Some(worker) = worker {
-                            self.worker_blob_urls.entry(worker).or_default().push(url);
                         }
                     }
                     Err(reason) => (self.forward)(Err(reason)),
@@ -2233,15 +2609,34 @@ impl IoThreadHost {
             }
             // For loads here; the UI thread forgets it after
             // the navigations asked for before.
-            RendererHostMsg::RevokeBlobUrl { url } => {
-                for urls in self.worker_blob_urls.values_mut() {
-                    urls.retain(|registered| *registered != url);
+            RendererHostMsg::RevokeBlobUrl {
+                worker,
+                loader,
+                url,
+            } => {
+                let checked = check_blob_revoke(
+                    self.renderer_id,
+                    &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
+                    &self.workers,
+                    worker,
+                    loader,
+                    &url,
+                );
+                match checked {
+                    Ok(None) => {}
+                    Ok(Some(partition)) => {
+                        self.network.revoke_blob_url(&partition, &url);
+                        self.forward_on(Routed {
+                            local_root: None,
+                            msg: RendererHostMsg::RevokeBlobUrl {
+                                worker,
+                                loader,
+                                url,
+                            },
+                        });
+                    }
+                    Err(reason) => (self.forward)(Err(reason)),
                 }
-                self.network.revoke_blob_url(self.renderer_id, &url);
-                self.forward_on(Routed {
-                    local_root: None,
-                    msg: RendererHostMsg::RevokeBlobUrl { url },
-                });
             }
             // To the storage thread at once: after the
             // answer that gave the renderer the area (the
@@ -2402,7 +2797,7 @@ impl IoThreadHost {
 #[allow(clippy::too_many_arguments)]
 fn fetch_for_renderer(
     network: &NetworkContext,
-    renderer_id: u64,
+    blob_partition: &BlobPartition,
     file_access: &AtomicBool,
     to_renderer: &RendererSender,
     loads: &Loads,
@@ -2425,7 +2820,7 @@ fn fetch_for_renderer(
     // A blob URL's blob, as it is now: answered at once, so a revoke after
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
-        let result = network.load_blob_url(&request, Some(renderer_id));
+        let result = network.load_blob_url(&request, Some(blob_partition));
         let _ = to_renderer.send(None, load.answer(checked(result)));
         return;
     }
@@ -2490,13 +2885,29 @@ pub(crate) mod tests {
         }
     }
 
+    fn dedicated(byte: u8) -> DedicatedWorkerToken {
+        DedicatedWorkerToken([byte; 16])
+    }
+
+    fn worker_token(byte: u8) -> WorkerToken {
+        WorkerToken::Dedicated(dedicated(byte))
+    }
+
+    fn a_example_partition() -> BlobPartition {
+        let origin = url::Url::parse("https://a.example/").unwrap().origin();
+        BlobPartition::StorageKey(site::StorageKey::first_party(&origin))
+    }
+
     fn loaders() -> Loaders {
         let mut loaders = Loaders::default();
+        let a_origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let opaque_origin = url::Url::parse("data:,").unwrap().origin();
         loaders.params.insert(
             1,
             LoaderParams {
                 isolation: None,
-                origin: url::Url::parse("https://a.example/").unwrap().origin(),
+                storage_key: site::StorageKey::first_party(&a_origin),
+                origin: a_origin,
                 trusted: TrustedParams {
                     site_for_cookies: Some("https://a.example".to_owned()),
                     top_frame_site: Some("https://a.example".to_owned()),
@@ -2514,7 +2925,8 @@ pub(crate) mod tests {
             2,
             LoaderParams {
                 isolation: None,
-                origin: url::Url::parse("data:,").unwrap().origin(),
+                storage_key: site::StorageKey::first_party(&opaque_origin),
+                origin: opaque_origin,
                 trusted: TrustedParams::default(),
                 policy_container: net::policy_container::PolicyContainer::default(),
             },
@@ -2538,7 +2950,8 @@ pub(crate) mod tests {
     fn a_request_takes_its_loaders_params() {
         let (loaders, workers) = (loaders(), HashMap::new());
         let check = |loader, request: &ResourceRequest| {
-            check_request(&loaders, &workers, None, loader, request)
+            check_request(7, &loaders, &workers, None, loader, request)
+                .map(|checked| checked.map(|checked| checked.trusted))
         };
         let trusted = TrustedParams {
             embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
@@ -2596,30 +3009,48 @@ pub(crate) mod tests {
     #[test]
     fn a_workers_request_goes_through_its_loader() {
         let loaders = loaders();
-        let workers = HashMap::from([(7, Worker::new(1, false)), (9, Worker::new(1, true))]);
+        let owner = &loaders.params[&1];
+        let w7 = worker_token(7);
+        let w8 = worker_token(8);
+        let w9 = worker_token(9);
+        let workers = HashMap::from([
+            (w7, Worker::for_child(1, owner, false, None)),
+            (w9, Worker::for_child(1, owner, true, Some(w9))),
+        ]);
         let ok = request(Some("https://a.example"));
         let embedding = |trusted: TrustedParams| TrustedParams {
             embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
             ..trusted
         };
         assert_eq!(
-            check_request(&loaders, &workers, Some(7), 1, &ok),
+            check_request(7, &loaders, &workers, Some(w7), 1, &ok).map(|c| c.map(|c| c.trusted)),
             Ok(Some(embedding(loaders.params[&1].trusted.clone())))
         );
         assert_eq!(
-            check_request(&loaders, &workers, Some(9), 1, &ok),
-            Ok(Some(embedding(opaque_context(&loaders.params[&1].trusted))))
+            check_request(7, &loaders, &workers, Some(w9), 1, &ok)
+                .map(|c| c.map(|c| (c.trusted, c.blob_partition))),
+            Ok(Some((
+                embedding(opaque_context(&loaders.params[&1].trusted)),
+                BlobPartition::Opaque {
+                    renderer: 7,
+                    loader: 1,
+                    worker: Some(w9),
+                },
+            )))
         );
         assert_eq!(
-            check_request(&loaders, &workers, Some(7), 2, &ok),
+            check_request(7, &loaders, &workers, Some(w7), 2, &ok),
             Err(BadMessageReason::WorkerLoaderMismatch)
         );
-        assert_eq!(check_request(&loaders, &workers, Some(8), 1, &ok), Ok(None));
-        let own = protocol::network::CrossOriginEmbedderPolicy::Credentialless;
-        let _ = workers[&7].embedder_policy.set(own);
         assert_eq!(
-            check_request(&loaders, &workers, Some(7), 1, &ok)
-                .map(|trusted| trusted.map(|trusted| trusted.embedder_policy)),
+            check_request(7, &loaders, &workers, Some(w8), 1, &ok),
+            Ok(None)
+        );
+        let own = protocol::network::CrossOriginEmbedderPolicy::Credentialless;
+        let _ = workers[&w7].embedder_policy.set(own);
+        assert_eq!(
+            check_request(7, &loaders, &workers, Some(w7), 1, &ok)
+                .map(|checked| checked.map(|checked| checked.trusted.embedder_policy)),
             Ok(Some(own))
         );
     }
@@ -2627,33 +3058,58 @@ pub(crate) mod tests {
     /// A blob URL a document registers is of its loader's origin, its
     /// documents to have the loader's policy container; a worker's, its
     /// own embedder policy once its script has it. Of another origin, bad.
+    /// An opaque (`data:`) worker cannot register a tuple-origin blob URL.
     #[test]
     fn a_blob_urls_policy_container_is_its_makers() {
         use protocol::network::CrossOriginEmbedderPolicy as Coep;
         let loaders = loaders();
-        let workers = HashMap::from([(7, Worker::new(1, false))]);
+        let w7 = worker_token(7);
+        let w_data = worker_token(10);
+        let workers = HashMap::from([
+            (w7, Worker::for_child(1, &loaders.params[&1], false, None)),
+            (
+                w_data,
+                Worker::for_child(1, &loaders.params[&1], true, Some(w_data)),
+            ),
+        ]);
         let url = "blob:https://a.example/0f5c";
         let made = loaders.params[&1].policy_container;
+        let expected_part = a_example_partition();
         assert_eq!(
-            check_blob_url(&loaders, &workers, None, 1, url),
-            Ok(Some(made))
+            check_blob_url(7, &loaders, &workers, None, 1, url),
+            Ok(Some((made, expected_part.clone())))
         );
         assert_eq!(
-            check_blob_url(&loaders, &workers, Some(7), 1, url),
-            Ok(Some(made)),
+            check_blob_url(7, &loaders, &workers, Some(w7), 1, url),
+            Ok(Some((made, expected_part.clone()))),
             "a worker's, before its script has its own"
         );
-        let _ = workers[&7].embedder_policy.set(Coep::Credentialless);
+        let _ = workers[&w7].embedder_policy.set(Coep::Credentialless);
         assert_eq!(
-            check_blob_url(&loaders, &workers, Some(7), 1, url),
-            Ok(Some(net::policy_container::PolicyContainer {
-                embedder_policy: Coep::Credentialless,
-                ..made
-            }))
+            check_blob_url(7, &loaders, &workers, Some(w7), 1, url),
+            Ok(Some((
+                net::policy_container::PolicyContainer {
+                    embedder_policy: Coep::Credentialless,
+                    ..made
+                },
+                expected_part,
+            )))
         );
         assert_eq!(
-            check_blob_url(&loaders, &workers, None, 1, "blob:https://b.example/0f5c"),
+            check_blob_url(
+                7,
+                &loaders,
+                &workers,
+                None,
+                1,
+                "blob:https://b.example/0f5c"
+            ),
             Err(BadMessageReason::BlobUrlOriginMismatch)
+        );
+        assert_eq!(
+            check_blob_url(7, &loaders, &workers, Some(w_data), 1, url),
+            Err(BadMessageReason::BlobUrlOriginMismatch),
+            "opaque data: worker may not mint tuple-origin blob URLs"
         );
     }
 
@@ -2843,23 +3299,30 @@ pub(crate) mod tests {
             }),
             loads: Loads::default(),
             workers: HashMap::new(),
-            worker_blob_urls: HashMap::new(),
         };
         (host, forwarded, from_browser)
     }
 
     fn blob_loads(host: &IoThreadHost, url: &str) -> bool {
+        blob_loads_in(host, &a_example_partition(), url)
+    }
+
+    fn blob_loads_in(host: &IoThreadHost, partition: &BlobPartition, url: &str) -> bool {
         let request = ResourceRequest::new(url, RequestDestination::Empty);
         host.network
-            .load_blob_url(&request, Some(host.renderer_id))
+            .load_blob_url(&request, Some(partition))
             .is_ok()
     }
 
-    fn register_blob(worker: Option<u64>, url: &str) -> RendererHostMsg {
+    fn register_blob(worker: Option<WorkerToken>, url: &str) -> RendererHostMsg {
         register_blob_through(worker, 1, url)
     }
 
-    fn register_blob_through(worker: Option<u64>, loader: u64, url: &str) -> RendererHostMsg {
+    fn register_blob_through(
+        worker: Option<WorkerToken>,
+        loader: u64,
+        url: &str,
+    ) -> RendererHostMsg {
         RendererHostMsg::RegisterBlobUrl {
             worker,
             loader,
@@ -2900,9 +3363,10 @@ pub(crate) mod tests {
             let mut request =
                 ResourceRequest::new(server.url(&format!("/a{n}")), RequestDestination::Empty);
             request.keepalive = keepalive;
+            let partition = a_example_partition();
             fetch_for_renderer(
                 &host.network,
-                host.renderer_id,
+                &partition,
                 &host.file_access,
                 &host.to_renderer,
                 &host.loads,
@@ -3087,7 +3551,8 @@ pub(crate) mod tests {
         navigate_worker.mode = protocol::network::RequestMode::Navigate;
         navigate_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
-            worker: 99,
+            worker: dedicated(99),
+            parent_worker: None,
             loader: 1,
             request: navigate_worker,
         }));
@@ -3100,7 +3565,8 @@ pub(crate) mod tests {
             ResourceRequest::new("https://a.example/f.html", RequestDestination::Iframe);
         iframe_worker.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
-            worker: 100,
+            worker: dedicated(100),
+            parent_worker: None,
             loader: 1,
             request: iframe_worker,
         }));
@@ -3130,19 +3596,25 @@ pub(crate) mod tests {
     #[test]
     fn the_io_thread_hosts_blob_urls() {
         let (mut host, forwarded, _renderer) = io_thread_host();
-        let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
+        let w1 = dedicated(1);
+        let w1_token = WorkerToken::Dedicated(w1);
+        let w5_token = worker_token(5);
+        let mut script =
+            ResourceRequest::new("blob:https://a.example/script", RequestDestination::Worker);
         script.initiator = Some("https://a.example".to_owned());
+        host.on_message(routed(register_blob(None, "blob:https://a.example/script")));
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
-            worker: 1,
+            worker: w1,
+            parent_worker: None,
             loader: 1,
             request: script,
         }));
         host.on_message(routed(register_blob(
-            Some(1),
+            Some(w1_token),
             "blob:https://a.example/workers",
         )));
         host.on_message(routed(register_blob(
-            Some(5),
+            Some(w5_token),
             "blob:https://a.example/no-ones",
         )));
         host.on_message(routed(register_blob(
@@ -3153,16 +3625,81 @@ pub(crate) mod tests {
         assert!(!blob_loads(&host, "blob:https://a.example/no-ones"));
         assert!(blob_loads(&host, "blob:https://a.example/documents"));
 
-        host.on_message(routed(RendererHostMsg::DedicatedWorkerGone { worker: 1 }));
+        // Duplicate dedicated worker token is rejected as a bad message.
+        let mut dup = ResourceRequest::new("data:text/javascript,2", RequestDestination::Worker);
+        dup.initiator = Some("https://a.example".to_owned());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: w1,
+            parent_worker: None,
+            loader: 1,
+            request: dup,
+        }));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::WorkerTokenInUse)
+        );
+
+        // Cross-context revoke: worker revoking with `#frag` is a no-op (exact
+        // match per W3C File API); revoking the exact URL revokes document's blob.
+        host.on_message(routed(register_blob(
+            None,
+            "blob:https://a.example/doc-revoked-by-worker",
+        )));
+        host.on_message(routed(RendererHostMsg::RevokeBlobUrl {
+            worker: Some(w1_token),
+            loader: 1,
+            url: "blob:https://a.example/doc-revoked-by-worker#frag".to_owned(),
+        }));
+        assert!(blob_loads(
+            &host,
+            "blob:https://a.example/doc-revoked-by-worker"
+        ));
+        let _ = forwarded.try_recv();
+        host.on_message(routed(RendererHostMsg::RevokeBlobUrl {
+            worker: Some(w1_token),
+            loader: 1,
+            url: "blob:https://a.example/doc-revoked-by-worker".to_owned(),
+        }));
+        assert!(!blob_loads(
+            &host,
+            "blob:https://a.example/doc-revoked-by-worker"
+        ));
+        assert!(matches!(
+            forwarded.try_recv(),
+            Ok(Ok(Routed {
+                local_root: None,
+                msg: RendererHostMsg::RevokeBlobUrl {
+                    worker: Some(w),
+                    loader: 1,
+                    url,
+                },
+            })) if w == w1_token && url == "blob:https://a.example/doc-revoked-by-worker"
+        ));
+
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerGone { worker: w1 }));
         assert!(!blob_loads(&host, "blob:https://a.example/workers"));
         assert!(blob_loads(&host, "blob:https://a.example/documents"));
         assert!(matches!(
             forwarded.try_recv(),
             Ok(Ok(Routed {
                 local_root: None,
-                msg: RendererHostMsg::RevokeBlobUrl { url },
-            })) if url == "blob:https://a.example/workers"
+                msg: RendererHostMsg::RevokeBlobUrl {
+                    worker: Some(w),
+                    loader: 1,
+                    url,
+                },
+            })) if w == w1_token && url == "blob:https://a.example/workers"
         ));
+        // UI thread can still resolve the gone worker's partition to forget.
+        assert_eq!(
+            host.loaders.lock().unwrap().blob_partition(
+                host.renderer_id,
+                Some(w1_token),
+                1,
+                "blob:https://a.example/workers",
+            ),
+            Some(a_example_partition())
+        );
         assert!(forwarded.try_recv().is_err());
 
         let network = host.network.clone();
@@ -3171,7 +3708,11 @@ pub(crate) mod tests {
             "blob:https://a.example/documents",
             RequestDestination::Empty,
         );
-        assert!(network.load_blob_url(&request, Some(7)).is_err());
+        assert!(
+            network
+                .load_blob_url(&request, Some(&a_example_partition()))
+                .is_err()
+        );
         assert!(matches!(
             forwarded.try_recv(),
             Ok(Ok(Routed {
@@ -3179,6 +3720,194 @@ pub(crate) mod tests {
                 msg: RendererHostMsg::RendererGone,
             }))
         ));
+        assert!(forwarded.try_recv().is_err());
+    }
+
+    /// A nested dedicated worker inherits its parent worker's effective COEP
+    /// (not the outermost document's), and a `data:` worker's opaque blob URL
+    /// store is shared with its nested non-`data:` worker while remaining
+    /// isolated from the parent document and sibling `data:` workers.
+    #[test]
+    fn nested_worker_inherits_parent_worker_coep_and_opaque_blob_partition() {
+        use net::test_server::{Route, TestServer};
+        use protocol::network::CrossOriginEmbedderPolicy as Coep;
+
+        let server = TestServer::start(HashMap::from([
+            (
+                "/parent.js".into(),
+                Route::ok("text/javascript", "/* parent */")
+                    .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+            ),
+            (
+                "/child-no-coep.js".into(),
+                Route::ok("text/javascript", "/* child */"),
+            ),
+        ]))
+        .expect("test server starts");
+        let origin = url::Url::parse(&server.url("/")).unwrap().origin();
+        let origin_str = origin.ascii_serialization();
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        // Loader 10: document with `unsafe-none` in a secure context.
+        host.loaders.lock().unwrap().params.insert(
+            10,
+            LoaderParams {
+                isolation: None,
+                storage_key: site::StorageKey::first_party(&origin),
+                origin: origin.clone(),
+                trusted: TrustedParams {
+                    site_for_cookies: Some(origin_str.clone()),
+                    top_frame_site: Some(origin_str.clone()),
+                    frame_site: Some(origin_str.clone()),
+                    initiator: Some(origin_str.clone()),
+                    ..TrustedParams::default()
+                },
+                policy_container: net::policy_container::PolicyContainer {
+                    embedder_policy: Coep::UnsafeNone,
+                    is_web_secure_context: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let parent = dedicated(11);
+        let parent_token = WorkerToken::Dedicated(parent);
+        let mut parent_req =
+            ResourceRequest::new(server.url("/parent.js"), RequestDestination::Worker);
+        parent_req.initiator = Some(origin_str.clone());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: parent,
+            parent_worker: None,
+            loader: 10,
+            request: parent_req,
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.workers[&parent_token].embedder_policy.get().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent worker script did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            host.workers[&parent_token].embedder_policy.get(),
+            Some(&Coep::RequireCorp)
+        );
+
+        // Nested child without COEP must be blocked by parent's RequireCorp
+        // even though document loader 10 has UnsafeNone.
+        let child = dedicated(12);
+        let child_token = WorkerToken::Dedicated(child);
+        let mut child_req =
+            ResourceRequest::new(server.url("/child-no-coep.js"), RequestDestination::Worker);
+        child_req.initiator = Some(origin_str.clone());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: child,
+            parent_worker: Some(parent_token),
+            loader: 10,
+            request: child_req,
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host
+            .loads
+            .lock()
+            .unwrap()
+            .contains_key(&LoadKey::WorkerScript(child))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child worker script did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            host.workers[&child_token].embedder_policy.get(),
+            None,
+            "blocked nested worker must not record an accepted COEP"
+        );
+
+        // Nested `data:` worker inherits parent worker's RequireCorp COEP and
+        // gets its own opaque blob partition shared only with its descendants.
+        let data_w = dedicated(13);
+        let data_token = WorkerToken::Dedicated(data_w);
+        let mut data_req =
+            ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
+        data_req.initiator = Some(origin_str.clone());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: data_w,
+            parent_worker: Some(parent_token),
+            loader: 10,
+            request: data_req,
+        }));
+        assert_eq!(
+            host.workers[&data_token]
+                .params
+                .policy_container
+                .embedder_policy,
+            Coep::RequireCorp
+        );
+        let data_part = BlobPartition::Opaque {
+            renderer: host.renderer_id,
+            loader: 10,
+            worker: Some(data_token),
+        };
+        host.on_message(routed(register_blob_through(
+            Some(data_token),
+            10,
+            "blob:null/from-data",
+        )));
+        assert!(blob_loads_in(&host, &data_part, "blob:null/from-data"));
+        assert!(!blob_loads_in(
+            &host,
+            &BlobPartition::Opaque {
+                renderer: host.renderer_id,
+                loader: 10,
+                worker: None,
+            },
+            "blob:null/from-data"
+        ));
+        // Nested blob worker created by `data_w` shares `data_w`'s opaque partition.
+        let nested_blob = dedicated(14);
+        let nested_blob_token = WorkerToken::Dedicated(nested_blob);
+        let mut nested_req =
+            ResourceRequest::new("blob:null/from-data", RequestDestination::Worker);
+        nested_req.initiator = Some("null".to_owned());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: nested_blob,
+            parent_worker: Some(data_token),
+            loader: 10,
+            request: nested_req,
+        }));
+        assert_eq!(
+            host.workers[&nested_blob_token].blob_partition(host.renderer_id),
+            data_part
+        );
+        assert!(host.workers[&nested_blob_token].opaque);
+        assert!(
+            host.workers[&nested_blob_token]
+                .embedder_policy
+                .get()
+                .is_some(),
+            "nested blob worker loaded from parent data: worker's opaque store"
+        );
+        // Sibling `data:` worker cannot read `data_w`'s blob URL.
+        let sibling_data = dedicated(15);
+        let sibling_part = BlobPartition::Opaque {
+            renderer: host.renderer_id,
+            loader: 10,
+            worker: Some(WorkerToken::Dedicated(sibling_data)),
+        };
+        assert!(!blob_loads_in(&host, &sibling_part, "blob:null/from-data"));
+        // Missing parent worker fails without blaming the renderer.
+        let orphan = dedicated(16);
+        let mut orphan_req =
+            ResourceRequest::new("data:text/javascript,3", RequestDestination::Worker);
+        orphan_req.initiator = Some("null".to_owned());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            worker: orphan,
+            parent_worker: Some(worker_token(99)),
+            loader: 10,
+            request: orphan_req,
+        }));
+        assert!(!host.workers.contains_key(&WorkerToken::Dedicated(orphan)));
         assert!(forwarded.try_recv().is_err());
     }
 
@@ -3217,9 +3946,11 @@ pub(crate) mod tests {
     }
 
     fn loader_of(top: Option<&str>) -> LoaderParams {
+        let origin = url::Origin::new_opaque();
         LoaderParams {
             isolation: None,
-            origin: url::Origin::new_opaque(),
+            storage_key: site::StorageKey::first_party(&origin),
+            origin,
             trusted: TrustedParams {
                 top_frame_site: top.map(str::to_owned),
                 ..TrustedParams::default()
@@ -3324,19 +4055,24 @@ pub(crate) mod tests {
     /// `a.example`'s.
     #[test]
     fn the_loader_lock_checks_the_frames_origin_not_the_top_frame() {
-        let loader_for = |frame_url: Option<&str>, top: Option<&str>| LoaderParams {
-            isolation: None,
-            origin: frame_url.map_or_else(url::Origin::new_opaque, |u| {
+        let loader_for = |frame_url: Option<&str>, top: Option<&str>| {
+            let origin = frame_url.map_or_else(url::Origin::new_opaque, |u| {
                 url::Url::parse(u).unwrap().origin()
-            }),
-            trusted: TrustedParams {
-                top_frame_site: top.map(str::to_owned),
-                ..TrustedParams::default()
-            },
-            policy_container: net::policy_container::PolicyContainer {
-                opener_policy: net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
-                ..Default::default()
-            },
+            });
+            LoaderParams {
+                isolation: None,
+                storage_key: site::StorageKey::first_party(&origin),
+                origin,
+                trusted: TrustedParams {
+                    top_frame_site: top.map(str::to_owned),
+                    ..TrustedParams::default()
+                },
+                policy_container: net::policy_container::PolicyContainer {
+                    opener_policy:
+                        net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
+                    ..Default::default()
+                },
+            }
         };
         let b_site = crate::site_info::SiteInfo::of_document(
             "https://b.example/",
@@ -3420,7 +4156,16 @@ pub(crate) mod tests {
         );
         assert!(blob_loads(&host, "blob:https://a.example/a"));
         assert_eq!(refused(&mut host, register_blob(None, "blob:null/a")), None);
-        assert!(blob_loads(&host, "blob:null/a"));
+        assert!(blob_loads_in(
+            &host,
+            &BlobPartition::Opaque {
+                renderer: host.renderer_id,
+                loader: 1,
+                worker: None,
+            },
+            "blob:null/a"
+        ));
+        assert!(!blob_loads(&host, "blob:null/a"));
         assert_eq!(
             refused(&mut host, register_blob_through(None, 2, "blob:null/b")),
             None,
@@ -3447,26 +4192,39 @@ pub(crate) mod tests {
             ),
             Some(BadMessageReason::UnknownLoader)
         );
+        let w1 = dedicated(1);
         let mut script = ResourceRequest::new("data:text/javascript,1", RequestDestination::Worker);
         script.initiator = Some("https://a.example".to_owned());
         host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
-            worker: 1,
+            worker: w1,
+            parent_worker: None,
             loader: 1,
             request: script,
         }));
         assert_eq!(
-            refused(&mut host, register_blob_through(Some(1), 2, "blob:null/w")),
+            refused(
+                &mut host,
+                register_blob_through(Some(WorkerToken::Dedicated(w1)), 2, "blob:null/w")
+            ),
             Some(BadMessageReason::WorkerLoaderMismatch)
         );
 
         let theirs = host.renderer_id.saturating_add(1);
-        for url in [
-            "blob:https://a.example/theirs",
-            "blob:https://a.example/revoked",
+        let a_origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let other_top = url::Url::parse("https://other.example/").unwrap().origin();
+        let same_key = a_example_partition();
+        let third_party_key =
+            BlobPartition::StorageKey(site::StorageKey::of_frame(&a_origin, [&other_top]));
+        for (url, part) in [
+            ("blob:https://a.example/theirs", &same_key),
+            ("blob:https://a.example/revoked", &same_key),
+            ("blob:https://a.example/other-top", &third_party_key),
         ] {
             host.network
                 .register_blob_url(
                     theirs,
+                    None,
+                    part.clone(),
                     url,
                     "text/plain".to_owned(),
                     b"theirs"[..].into(),
@@ -3475,18 +4233,27 @@ pub(crate) mod tests {
                 .unwrap();
         }
         host.network
-            .revoke_blob_url(theirs, "blob:https://a.example/revoked");
+            .revoke_blob_url(&same_key, "blob:https://a.example/revoked");
         for url in [
             "blob:https://a.example/theirs",
             "blob:https://a.example/revoked#f",
+            "blob:https://a.example/other-top",
         ] {
             assert_eq!(
                 refused(&mut host, register_blob(None, url)),
                 Some(BadMessageReason::BlobUrlTaken),
                 "{url}"
             );
-            assert!(!blob_loads(&host, url), "{url}");
         }
+        // Same-StorageKey cross-renderer blob is readable (and kept intact).
+        let read_theirs = host.network.load_blob_url(
+            &ResourceRequest::new("blob:https://a.example/theirs", RequestDestination::Empty),
+            Some(&same_key),
+        );
+        assert_eq!(read_theirs.unwrap().body.as_ref(), b"theirs");
+        // Revoked and third-party-partitioned blobs are not readable here.
+        assert!(!blob_loads(&host, "blob:https://a.example/revoked#f"));
+        assert!(!blob_loads(&host, "blob:https://a.example/other-top"));
         assert_eq!(
             refused(&mut host, register_blob(None, "blob:https://a.example/a")),
             None

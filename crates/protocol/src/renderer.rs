@@ -689,9 +689,9 @@ pub enum RendererMsg {
     /// `FollowRedirect`.
     ReceivedRedirect {
         request_id: u64,
-        /// The dedicated worker whose request it is (`FetchResource`'s);
+        /// The worker whose request it is (`FetchResource`'s);
         /// none: the main thread's.
-        worker: Option<u64>,
+        worker: Option<crate::WorkerToken>,
         /// Boxed: a response's head, much bigger than the other messages.
         redirect: Box<RedirectInfo>,
     },
@@ -699,13 +699,16 @@ pub enum RendererMsg {
     ResourceResponse {
         request_id: u64,
         /// As `ReceivedRedirect`'s.
-        worker: Option<u64>,
+        worker: Option<crate::WorkerToken>,
         result: LoadResult,
     },
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's
     /// `DedicatedWorkerHost`'s `WorkerScriptFetcher`).
-    DedicatedWorkerScript { worker: u64, result: LoadResult },
+    DedicatedWorkerScript {
+        worker: crate::DedicatedWorkerToken,
+        result: LoadResult,
+    },
     /// The answer to `RendererHostMsg::OpenStorageArea` (`StorageArea`'s
     /// binding and its `GetAll`): the frame's area, or none if its
     /// document may have none (an opaque origin's) or the frame has gone.
@@ -1540,16 +1543,16 @@ pub enum RendererHostMsg {
     /// Handled on the IO thread; it never reaches the UI thread.
     FetchResource {
         request_id: u64,
-        /// The dedicated worker that asks (its thread sends it, its answer
-        /// goes to it: Chromium gives each worker a `URLLoaderFactory` of
-        /// its own); none: the main thread. One the browser doesn't know as
-        /// the renderer's (`DedicatedWorkerCreated`) is refused.
-        worker: Option<u64>,
+        /// The worker that asks (its thread sends it, its answer goes to it:
+        /// Chromium gives each worker a `URLLoaderFactory` of its own); none:
+        /// the main thread. One the browser doesn't know as the renderer's is
+        /// refused.
+        worker: Option<crate::WorkerToken>,
         /// The loader it goes through: its document's (`CommitNavigation`'s
-        /// `loader`), or the worker's (`DedicatedWorkerCreated`'s). Its
-        /// request's `initiator` is to be the loader's origin, and its
-        /// cookies are the loader's site's: one the browser doesn't know as
-        /// the renderer's, or that isn't the worker's, is a bad message.
+        /// `loader`), or the worker's. Its request's `initiator` is to be the
+        /// loader's origin, and its cookies are the loader's site's: one the
+        /// browser doesn't know as the renderer's, or that isn't the worker's,
+        /// is a bad message.
         loader: u64,
         request: ResourceRequest,
     },
@@ -1561,7 +1564,7 @@ pub enum RendererHostMsg {
     /// outlives the disconnect, not an abort).
     CancelResource {
         request_id: u64,
-        worker: Option<u64>,
+        worker: Option<crate::WorkerToken>,
         client_gone: bool,
     },
     /// `URLLoader::FollowRedirect`: the load of a `FetchResource` waiting
@@ -1570,7 +1573,7 @@ pub enum RendererHostMsg {
     /// Handled on the IO thread too.
     FollowRedirect {
         request_id: u64,
-        worker: Option<u64>,
+        worker: Option<crate::WorkerToken>,
     },
     /// A dedicated worker the renderer made (`new Worker()`, Chromium's
     /// `DedicatedWorkerHostFactory::CreateWorkerHost`): the browser knows it
@@ -1578,10 +1581,13 @@ pub enum RendererHostMsg {
     /// loads its main script, `request`, answering
     /// `RendererMsg::DedicatedWorkerScript`. Handled on the IO thread.
     DedicatedWorkerCreated {
-        worker: u64,
-        /// The loader of the document (or worker) that made it, which its
-        /// loads go through (Chromium's `DedicatedWorkerHost` takes its
-        /// creator's).
+        worker: crate::DedicatedWorkerToken,
+        /// If a worker created this nested dedicated worker, that parent
+        /// worker's token so the browser derives its policy container and
+        /// opaque origin status from the parent worker rather than the
+        /// outermost document (Chromium's `DedicatedWorkerHost::creator_`).
+        parent_worker: Option<crate::WorkerToken>,
+        /// The loader of the document (or parent worker) that made it.
         loader: u64,
         request: ResourceRequest,
     },
@@ -1589,22 +1595,20 @@ pub enum RendererHostMsg {
     /// document gone): its loads closed, its requests refused. Handled on
     /// the IO thread.
     DedicatedWorkerGone {
-        worker: u64,
+        worker: crate::DedicatedWorkerToken,
     },
     /// `BlobURLStore::Register` (`URL.createObjectURL`): `url` stands for
-    /// a blob of `bytes` and `mime_type` (its type, maybe empty), for this
-    /// renderer's subresources and for any navigation, until revoked or
-    /// the renderer goes, or the dedicated worker that registered it
-    /// (`worker`, its thread sending it; none: the main thread's) does
-    /// (`DedicatedWorkerGone`; one the browser doesn't know as the
-    /// renderer's registers nothing). Sent before any load of it, on the
-    /// same channel. Handled on the IO thread. Through `loader`, the
-    /// loader of the document whose realm made it (a worker's, the
-    /// worker's): `url`'s origin is to be the loader's, or opaque
-    /// (`BlobURLStoreImpl`'s store is bound to its frame's origin), and no
-    /// other renderer's URL.
+    /// a blob of `bytes` and `mime_type` (its type, maybe empty), scoped to
+    /// the creator's `StorageKey` (or opaque creator context) for subresources
+    /// and available for navigations, until revoked or the renderer goes, or
+    /// the worker that registered it (`worker`, its thread sending it; none:
+    /// the main thread's) ends. Sent before any load of it, on the same
+    /// channel. Handled on the IO thread. Through `loader`, the loader of the
+    /// document or worker whose realm made it: `url`'s origin is to be the
+    /// loader's, or opaque (`BlobURLStoreImpl`'s store is bound to its
+    /// frame's origin), and no other renderer's URL.
     RegisterBlobUrl {
-        worker: Option<u64>,
+        worker: Option<crate::WorkerToken>,
         loader: u64,
         url: String,
         mime_type: String,
@@ -1694,10 +1698,13 @@ pub enum RendererHostMsg {
     /// items again. Handled on the IO thread, before any `OpenLocalStorage`
     /// after it.
     ForgetStorageAreas,
-    /// `BlobURLStore::Revoke`: `url`, which this renderer registered, no
-    /// longer stands for its blob. Sent after the loads asked for before
-    /// it. Handled on the IO thread.
+    /// `BlobURLStore::Revoke`: `url`, within the partition of `loader` (and
+    /// `worker`, if a worker asked), no longer stands for its blob. Sent
+    /// after the loads asked for before it. Handled on the IO thread and
+    /// forwarded to the UI thread to forget the URL for future navigations.
     RevokeBlobUrl {
+        worker: Option<crate::WorkerToken>,
+        loader: u64,
         url: String,
     },
     /// `DidFinishLoad`: the document and every subresource it asked for

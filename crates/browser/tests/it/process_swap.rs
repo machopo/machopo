@@ -351,6 +351,7 @@ fn script_engine_mismatch_and_pre_commit_devtools_command_swap_renderers() {
         engine: dom_js::V8Engine::boxed,
         wasm_engine: Some(dom_js::V8Engine::boxed),
         worker_engine: None,
+        message_codec: Some(dom_js::message_codec),
     });
 
     // Same-site JS -> Wasm -> Wasm -> JS swaps on engine change and stays on match.

@@ -87,6 +87,58 @@ impl std::fmt::Debug for PortId {
     }
 }
 
+/// Identifies a dedicated worker instance across IPC (Chromium's
+/// `blink::DedicatedWorkerToken`, a `base::UnguessableToken`): 128 random
+/// bits drawn by the renderer that creates it and never reused.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DedicatedWorkerToken(pub [u8; 16]);
+
+/// Identifies a shared worker instance across IPC (Chromium's
+/// `blink::SharedWorkerToken`, a `base::UnguessableToken`): 128 random bits
+/// drawn by the browser that creates it and never reused.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SharedWorkerToken(pub [u8; 16]);
+
+/// Identifies any worker instance across the browser and its renderers
+/// (Chromium's `blink::WorkerToken`, a tagged multi-token). Keeping dedicated
+/// and shared tokens in separate variants isolates renderer-allocated tokens
+/// from browser-allocated ones at the type level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkerToken {
+    Dedicated(DedicatedWorkerToken),
+    Shared(SharedWorkerToken),
+}
+
+impl WorkerToken {
+    /// Returns the inner dedicated worker token if this is a dedicated worker.
+    pub fn as_dedicated(self) -> Option<DedicatedWorkerToken> {
+        match self {
+            Self::Dedicated(token) => Some(token),
+            Self::Shared(_) => None,
+        }
+    }
+
+    /// Returns the inner shared worker token if this is a shared worker.
+    pub fn as_shared(self) -> Option<SharedWorkerToken> {
+        match self {
+            Self::Shared(token) => Some(token),
+            Self::Dedicated(_) => None,
+        }
+    }
+}
+
+impl From<DedicatedWorkerToken> for WorkerToken {
+    fn from(token: DedicatedWorkerToken) -> Self {
+        Self::Dedicated(token)
+    }
+}
+
+impl From<SharedWorkerToken> for WorkerToken {
+    fn from(token: SharedWorkerToken) -> Self {
+        Self::Shared(token)
+    }
+}
+
 /// Identifies either a local frame or a remote frame proxy within a renderer
 /// process (Chromium's `blink::FrameToken`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,5 +262,54 @@ impl std::fmt::Display for DevToolsFrameToken {
 impl std::fmt::Debug for DevToolsFrameToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "DevToolsFrameToken({self})")
+    }
+}
+
+impl DedicatedWorkerToken {
+    /// The token `text` writes (`Display`'s 32 hex digits, of either
+    /// case), if it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_hex_token(text).map(Self)
+    }
+}
+
+impl std::fmt::Display for DedicatedWorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_hex_token(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for DedicatedWorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DedicatedWorkerToken({self})")
+    }
+}
+
+impl SharedWorkerToken {
+    /// The token `text` writes (`Display`'s 32 hex digits, of either
+    /// case), if it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_hex_token(text).map(Self)
+    }
+}
+
+impl std::fmt::Display for SharedWorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_hex_token(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for SharedWorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedWorkerToken({self})")
+    }
+}
+
+impl std::fmt::Display for WorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dedicated(token) => write!(f, "{token}"),
+            Self::Shared(token) => write!(f, "{token}"),
+        }
     }
 }

@@ -77,6 +77,9 @@ pub enum SystemFontSource {
     /// As the main thread finds them: where the browser doesn't serve them
     /// (a platform with no sandbox), or couldn't (no font thread).
     FindHere,
+    /// Worker-only renderer process: hosts no `LocalRoot` and has no access to
+    /// system fonts; attempting text layout is a bug.
+    None,
 }
 
 /// Switches the browser passes down when it launches a renderer
@@ -209,6 +212,28 @@ pub struct ScriptEngineFactory {
     /// worker's thread, such as `dom_js::V8WorkerEngine`; with none,
     /// `new Worker()` makes one that never runs (an `error` at it).
     pub worker_engine: Option<fn(dom_api::EngineSettings) -> Box<dyn dom_api::WorkerEngine>>,
+    /// The cross-process `MessagePort` codec, needing no isolate: installed
+    /// on the renderer's `PortBridge` before any page engine is created so a
+    /// worker-only process can exchange port messages immediately.
+    pub message_codec: Option<fn() -> Arc<dyn dom_api::MessageCodec>>,
+}
+
+/// Installs the renderer's `PortBridge` on `scheduler` if it does not already
+/// have one, eagerly configuring its `MessageCodec` when `script_engine`
+/// provides one.
+pub(crate) fn install_port_bridge(
+    scheduler: &MainThreadScheduler,
+    to_browser: BrowserSender,
+    script_engine: ScriptEngineFactory,
+) {
+    if scheduler.port_bridge().is_some() {
+        return;
+    }
+    let bridge = crate::port_bridge::PortBridge::new(to_browser);
+    if let Some(make_codec) = script_engine.message_codec {
+        bridge.set_codec(make_codec());
+    }
+    scheduler.set_port_bridge(bridge);
 }
 
 /// What stops the script a renderer's main thread runs, from another
@@ -268,7 +293,7 @@ pub fn spawn_renderer_main_thread(
         scheduler,
         compositor,
     } = from_browser;
-    scheduler.set_port_bridge(crate::port_bridge::PortBridge::new(to_browser.clone()));
+    install_port_bridge(&scheduler, to_browser.clone(), script_engine);
     std::thread::Builder::new()
         .name("CrRendererMain".into())
         // As a renderer's main thread has on Linux (8 MiB, Chrome's): style,
@@ -748,20 +773,25 @@ impl RenderThread {
         let _span = trace_event::info_event!("RenderThread::new");
         let id_prefix = webdriver::new_id_prefix();
         let blob_urls = BlobUrls::new(to_browser.clone());
-        let text = match system_fonts {
-            _ if flags.test_fonts => TextContext::new(true),
-            SystemFontSource::Browser(names) => TextContext::with_font_service(
-                crate::font_data::font_names(names),
-                Box::new(crate::font_data::BrowserFontDataService {
-                    to_browser: to_browser.clone(),
-                    scheduler: scheduler.clone(),
-                }),
-            ),
-            SystemFontSource::FindHere => TextContext::new(false),
-        };
-        let shared = Rc::new(crate::frame_view::ThreadShared::new(
+        let test_fonts = flags.test_fonts;
+        let text_to_browser = to_browser.clone();
+        let text_scheduler = scheduler.clone();
+        let shared = Rc::new(crate::frame_view::ThreadShared::lazy(
             dom::LocalToken::new(),
-            text,
+            move || match system_fonts {
+                SystemFontSource::None => {
+                    panic!("worker-only renderer attempted to initialize TextContext")
+                }
+                _ if test_fonts => TextContext::new(true),
+                SystemFontSource::Browser(names) => TextContext::with_font_service(
+                    crate::font_data::font_names(names),
+                    Box::new(crate::font_data::BrowserFontDataService {
+                        to_browser: text_to_browser,
+                        scheduler: text_scheduler,
+                    }),
+                ),
+                SystemFontSource::FindHere => TextContext::new(false),
+            },
         ));
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
         let _ = to_browser.send(RendererHostMsg::RendererReady);
@@ -3376,6 +3406,7 @@ mod tests {
                 },
                 wasm_engine: None,
                 worker_engine: None,
+                message_codec: None,
             }
         }
 
