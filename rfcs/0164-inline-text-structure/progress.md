@@ -379,3 +379,49 @@ TipTap 少 13.1 ms，是先前量到我們和 Chrome 在文字上差的 18 ms（
 
 TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以外的差都在雜訊裡：那些頁面的文字沒有碰到過上限，走的路只多了命中時複製一次 `Arc`（原本呼叫的地方就會複製）。TipTap 的好處大半來自一輪和下一輪的文字一樣（「已決定的事項」第 8 條）。
 
+## 兩邊的文字照同樣的細項取樣（2026-12-06）
+
+兩代的快取之後（`78f12e24`），人同意才量的：`bench.py speedometer --sample` 和 `--sample --browser chrome`（20 個 suite），machopo 另外不取樣跑一次整套給樣本換算成時間用（先前留著的是帶計時、單一 process 的那次，不能用）。
+
+**類別**（`categories.md` 的算法，照樣本最裡面說得出是什麼的那一格）：文字 50.8 對 42.1 ms（+8.7；第 4 段開始前是 62.8 對 44.8，+18）；全部 794.1 對 671.9 ms，幾何平均 1.18（之前 1.225）。Editor-TipTap 37.6 對 44.5 ms。
+
+**行內排版照階段分**（20 個 suite 合計，一輪的 ms）。算法和類別不同：樣本的堆疊在哪個階段裡就算那個階段的，連它呼叫的配置、查樣式都算；兩邊用同一套規則（machopo 照 `InlineContent::new`、`shape_with_line_breaks`、`content_widths`、`try_line`、`break_lines`；Blink 照 `InlineNode::PrepareLayout`／`ShapeText`、`ComputeMinMaxSizes`、`LineBreaker`、`InlineLayoutAlgorithm`）：
+
+| 階段 | machopo | Chrome | 差 |
+| --- | --- | --- | --- |
+| 收集 | 3.2 | 0.8 | +2.5 |
+| 準備裡其他的（span、每個字元的樣式、item） | 6.5 | 0.3 | +6.2 |
+| 字型和 metrics | 5.4 | 1.0 | +4.4 |
+| 建行 | 9.5 | 6.4 | +3.1 |
+| shaping 周邊（快取的 key、把字接回段落） | 6.4 | 3.6 | +2.8 |
+| 分析 | 0.5 | 3.2 | -2.7 |
+| 量內容寬度 | 3.2 | 6.9 | -3.7 |
+| 斷行 | 6.6 | 12.5 | -5.9 |
+| shaping 的函式庫（harfrust／HarfBuzz） | 1.4 | 13.2 | -11.8 |
+| 合計 | 42.7 | 47.9 | -5.2 |
+
+另外 machopo 有 2.1 ms 的單行文字（canvas、UI；Chrome 的歸在 canvas），Blink 有 16.5 ms 堆疊裡有文字的類別但不在這幾個階段裡的（SVG 的文字、`LayoutText` 的 DOM 操作、算樣式時的字型），兩邊不可比，沒有放進表裡。「字型和 metrics」也不完全可比：Blink 的字型有一部分在算樣式時做。
+
+- 慢的集中在每份行內內容的固定成本：收集、準備裡其他的、字型和 metrics 合計 15.1 對 2.1 ms。裡面最大的幾格：`InlineContent::new` 自己 3.1 ms（加上它的 closure 1.1、配置 0.7）、`Collapsed::push` 2.9、`first_available_font` 0.8、`prepare_text` 0.7、`resolve_families` 的雜湊和查表 0.5。
+- 建行：`fragments_sharing` 1.8（加上它讀字型表的 0.5、配置 0.3）、`break_lines` 自己 1.6 加搬記憶體 0.4、`shared_run` 1.0、`SharedTextRun::new` 0.5。
+- shaping 周邊：`shape_with_line_breaks` 自己 2.1 加比對文字的 `memcmp` 1.2（查段落快取）、`RunStyle::is` 0.5。
+- 斷行和量內容寬度比 Blink 快（合計 -9.6 ms）。shaping 的函式庫少 11.8 ms 是段落快取和字詞快取省掉的，不是 shaping 本身比較快。
+
+**第一次 shaping**（Editor-TipTap 只跑第一輪：`--sample --suites Editor-TipTap --iterations 1`，兩邊各 5 次的平均；單位是樣本數，一個樣本一百萬個 cycle）：
+
+| 階段 | machopo | Chrome | 差 |
+| --- | --- | --- | --- |
+| shaping 周邊 | 82.0 | 10.8 | +71.2 |
+| 字型和 metrics | 33.4 | 0.2 | +33.2 |
+| shaping 的函式庫 | 30.2 | 58.6 | -28.4 |
+| 收集 | 12.4 | 0.0 | +12.4 |
+| 準備裡其他的 | 10.8 | 0.0 | +10.8 |
+| 分析 | 15.0 | 14.2 | +0.8 |
+| 量內容寬度 | 15.8 | 22.8 | -7.0 |
+| 斷行 | 7.0 | 21.8 | -14.8 |
+| 建行 | 8.0 | 7.0 | +1.0 |
+| 文字的類別 | 214.2 | 131.0 | +83.2 |
+| 整輪 | 383.0 | 340.8 | +42.2 |
+
+第一次時 shaping 整個（周邊、函式庫、裡面的選字型）是 141 對 Chrome 的 69：harfrust 只花 HarfBuzz 的一半（同一輪裡重複的字只 shaping 一次），但以字為單位的那套比它省下的還貴。`shape_words` 自己 27.6、它的 closure 9.0、`records_of` 6.0、`WordRuns::push` 5.6；選字型在 `shape_words` 裡 28.4，其中 `FontSelector::select` 每個 grapheme 一次（23.4），裡面 `cluster_coverage` 16.2（`Charmap::map` 6.8、每次重新取 charmap 3.0）。Blink 整個 run 先用第一個字型 shaping，再找沒有 glyph 的範圍換字型，不逐字查涵蓋。
+
