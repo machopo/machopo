@@ -1380,6 +1380,46 @@ fn shape_segment_whole(
     selector: &mut FontSelector<'_>,
     shaped: &mut ShapedText,
 ) {
+    // A segment wholly in the first font is one run of it: asked about once,
+    // in place of once for each grapheme cluster. Not one with an inline
+    // object, which is a run of its own, or with an emoji, which is looked
+    // for with the emoji family after the style's. The selector comes set
+    // for the segment's style, and for no emoji.
+    let seg_text = &text[seg.byte_range.clone()];
+    if !shaped.analysis.has_emoji(seg.byte_range.clone())
+        && !seg_text.contains('\u{FFFC}')
+        && let Some(font) = selector.select_whole(seg_text)
+    {
+        #[cfg(debug_assertions)]
+        {
+            let mut at = seg.byte_range.start;
+            while at < seg.byte_range.end {
+                let end = shaped.analysis.grapheme_end(at, seg.byte_range.end);
+                debug_assert!(
+                    selector.first_covers(&text[at..end]),
+                    "a segment's font is not that of its cluster {:?}",
+                    &text[at..end]
+                );
+                at = end;
+            }
+        }
+        let bytes = seg.byte_range.clone();
+        harf.shape(&font, text, bytes.clone(), true, |buf, coords| {
+            shaped.push_run(
+                bytes,
+                seg.bidi_level,
+                seg.script,
+                style,
+                scale,
+                false,
+                &font,
+                HarfGlyph::of_buffer(buf),
+                coords,
+            );
+        });
+        return;
+    }
+
     let mut run: Option<(SelectedFont, Range<usize>, bool)> = None;
     let mut at = seg.byte_range.start;
 

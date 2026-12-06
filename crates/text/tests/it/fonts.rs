@@ -60,7 +60,8 @@ fn primary_font_fast_path_serves_covered_clusters_without_fallback_query() {
     assert_eq!(lato.len(), 1);
 
     let mut shaper = ShapeContext::new();
-    // Disable word cache so every cluster visits FontSelector.
+    // No word is shaped on its own: the segment is, and is asked about
+    // once, being wholly in the first font.
     shaper.set_shape_words(false);
     let style = ShapeStyle::new(&lato, 16.0);
     let _ = shape_line(
@@ -72,7 +73,7 @@ fn primary_font_fast_path_serves_covered_clusters_without_fallback_query() {
         1.0,
     );
     let stats = shaper.stats();
-    assert_eq!(stats.primary_font_hits, 11);
+    assert_eq!(stats.primary_font_hits, 1);
     assert_eq!(stats.fallback_font_queries, 0);
 
     // Characters missing from Ahem trigger fallback queries to Lato.

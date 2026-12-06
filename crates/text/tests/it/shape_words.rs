@@ -712,6 +712,38 @@ fn a_segment_with_an_emoji_is_not_split_into_words() {
 }
 
 #[test]
+fn an_inline_object_the_font_has_a_glyph_for_is_still_a_run_of_its_own() {
+    let object = Rules {
+        also: Some('\u{FFFC}'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[font(object)]);
+    let made = cx.family("Made");
+    let style = ShapeStyle::new(&made, 20.0);
+    // Shaped whole, and wholly in the first font: not for that one run.
+    cx.shaper.set_shape_words(false);
+    let shaped = cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput::single("aa\u{FFFC}aa", &style, AnalysisOptions::default()),
+    );
+    let runs: Vec<_> = shaped
+        .runs
+        .iter()
+        .map(|run| run.text_range.clone())
+        .collect();
+    assert_eq!(runs, [0..2, 2..5, 5..7]);
+
+    // Without one it is a single run, asked about once.
+    cx.shaper.reset_stats();
+    let shaped = cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput::single("aa aa", &style, AnalysisOptions::default()),
+    );
+    assert_eq!(shaped.runs.len(), 1);
+    assert_eq!(cx.shaper.stats().primary_font_hits, 1);
+}
+
+#[test]
 fn an_emoji_takes_the_emoji_family_s_font() {
     let watch = Rules {
         also: Some('\u{231A}'),

@@ -89,3 +89,27 @@ name = "last font: another font is taken for the last"
 file = "crates/text/src/shape/mod.rs"
 from = """                Some(last) if last.face == face => last,"""
 to = """                Some(last) => last,"""
+
+[[mutant]]
+name = "segment: one shaped whole is never asked about whole"
+file = "crates/text/src/shape/mod.rs"
+from = """        && let Some(font) = selector.select_whole(seg_text)"""
+to = """        && let Some(font) = None::<SelectedFont>"""
+
+[[mutant]]
+name = "segment: one with an inline object is one run"
+file = "crates/text/src/shape/mod.rs"
+from = """        && !seg_text.contains('\\u{FFFC}')
+        && let Some(font)"""
+to = """        && let Some(font)"""
+
+# Missed: an emoji the first font has is given that font either way, the
+# emoji family coming after the style's. The two differ only when no family
+# of the style has a usable font and the first is a script's fallback, which
+# no test can set.
+[[mutant]]
+name = "segment: one with an emoji is asked about whole"
+file = "crates/text/src/shape/mod.rs"
+from = """    if !shaped.analysis.has_emoji(seg.byte_range.clone())
+        && !seg_text"""
+to = """    if !seg_text"""

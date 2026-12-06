@@ -582,16 +582,18 @@ Editor-TipTap 只跑第一輪（`bench.py speedometer --sample --suites Editor-T
 
 三件事，都在 `text`，選到的字型和 shaping 的結果不變：
 
-- `FontSelector::select_whole`：以字為單位 shaping 時，一個沒在字詞快取裡的字先整個問一次，每個字元第一個字型都有就整個字用它（取一次字元表、交出一份字型）；有缺的字元、有變體選擇符（它要和前一個字元一起判斷）或沒有第一個字型時回 `None`，照舊逐個 grapheme 問。default-ignorable 的字元不算缺，和逐個 grapheme 的規則一樣。整段 shaping 的那條路（RTL、Arabic、有 emoji 的段）不動，仍逐個 grapheme 問，debug 的「一個字一個字拼的和整段 shaping 的比對」因此是兩種問法互相比。
+- `FontSelector::select_whole`：以字為單位 shaping 時，一個沒在字詞快取裡的字先整個問一次，每個字元第一個字型都有就整個字用它（取一次字元表、交出一份字型）；有缺的字元、有變體選擇符（它要和前一個字元一起判斷）或沒有第一個字型時回 `None`，照舊逐個 grapheme 問。default-ignorable 的字元不算缺，和逐個 grapheme 的規則一樣。整段 shaping 的那條路（`shape_segment_whole`：RTL、Arabic、開了少見 feature 的段）也一樣，整段先問一次，拿到就是一個 run；有行內物件（它自己一個 run）或 emoji（要連 emoji 的 family 一起找）的段照舊逐個 grapheme 問。
 - `WordRanges::next`：前面沒有空白也沒有行內物件時，到下一個空白或 U+FFFC 的第一個 byte（`0xEF`）之前不會有字的分界，直接跳過去，不逐個 byte 看旗標。
 - `shape_words` 的 `LastFont`：一段裡上一個用來 shaping 的字型的 `reach_id` 和縮放留著，下一個字是同一個字型就沿用（原本每個字各查一次雜湊表、各建一次 `FontRef` 讀 `head`）。
 
-debug 的比對：整個字拿到字型時逐個 grapheme 確認 `first_covers`；`WordRanges::next` 每次和逐個 byte 的結果（字的範圍和之後的狀態）比；`LastFont` 每次沿用都重查。
+debug 的比對：整個字或整段拿到字型時逐個 grapheme 確認 `first_covers`；`WordRanges::next` 每次和逐個 byte 的結果（字的範圍和之後的狀態）比；`LastFont` 每次沿用都重查。
 
 做過的檢查：
 
-- `cargo test -p text`（53 + 111）、`cargo test -p layout`（61 + 508）通過；`cargo clippy -p text --all-targets -- -D warnings` 乾淨。
-- `test.py reftest text inline floats` 通過；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts`：11995 個檢查，0 個非預期。
-- mutation test（`mutants-shape.toml`）：13 條全部抓到（`select_whole` 6 條、`shape_words` 用它的地方 2 條、`WordRanges` 4 條、`LastFont` 1 條；後兩組靠 debug 的比對抓到）。
-- 新的測試：`fonts.rs` 的單元測試 4 個（整段在第一個字型、缺字、變體選擇符、沒有任何字型有的 ignorable 和 tab），`tests/it/fonts.rs` 的 `a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it`。
+- `cargo test -p text`（53 + 112）、`cargo test -p layout`（61 + 508）通過；`cargo clippy -p text --all-targets -- -D warnings` 乾淨。
+- `test.py reftest text inline floats` 通過；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts css/css-writing-modes`：12125 個檢查，0 個非預期（整段 shaping 的那條路也管 RTL，所以多帶 `css-writing-modes`）。
+- mutation test（`mutants-shape.toml`）：16 條，15 條抓到（`select_whole` 6 條、`shape_words` 用它的地方 2 條、`WordRanges` 4 條、`LastFont` 1 條、整段 shaping 用它的地方 2 條；`WordRanges` 和 `LastFont` 靠 debug 的比對抓到）。沒抓到的一條是「有 emoji 的段也整段問」：第一個字型有那個 emoji 時兩種問法結果相同，只有樣式的 family 都沒有可用字型時才不同，測試設不了 script 的 fallback，記在 `docs/test-gaps.md`。
+- 新的測試：`fonts.rs` 的單元測試 4 個（整段在第一個字型、缺字、變體選擇符、沒有任何字型有的 ignorable 和 tab），`tests/it/fonts.rs` 的 `a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it`，`tests/it/shape_words.rs` 的 `an_inline_object_the_font_has_a_glyph_for_is_still_a_run_of_its_own`。
+
+第一次量（只做了以字為單位的那條路，`0ff3c300` 對 `2821372a`）發現 `latin-ebook` 慢了 3.6%（79.6 → 82.5 ms，範圍不重疊）：這一頁開了 `hlig`、`dlig`，不能以字為單位，走整段 shaping 的那條路，每次 layout 逐個 grapheme 問約 90 萬次字型，而整理 `FontSelector::select` 時把找第一個字型的那段抽成函式，每次多了一點成本。所以把「整段先問一次」也用到整段 shaping 的那條路上，並把抽出來的函式標成 `#[inline]`。那一次其他的數字：Speedometer 五個 suite −1.5% 到 +0.5%（幾何平均 −0.4%，都在雜訊內：第一次 shaping 只在每個 suite 十輪裡的第一輪），blink-perf 其餘五頁 ±1.1%。
 

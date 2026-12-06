@@ -751,6 +751,7 @@ impl<'a> FontSelector<'a> {
     }
 
     /// The first usable font of the configured query, found once for it.
+    #[inline]
     fn first_usable(&mut self) -> Option<&QueryFont> {
         let query = &mut self.query;
         self.first_font
