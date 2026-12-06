@@ -15,7 +15,7 @@
 | P2. shaping 的段落快取分兩代 | ✅ | 2026-12-06 |
 | P3. 兩邊的文字照同樣的細項取樣 | ✅ | 2026-12-06 |
 | P4. 每份行內內容的固定成本：整段同一個樣式時不替每個字元寫 | ✅ | 2026-12-06 |
-| P4. 同上：收集時連續的 ASCII 整段附加 | 🚧 | |
+| P4. 同上：收集時連續的 ASCII 整段附加 | ✅ | 2026-12-06 |
 | P4. 同上：字型和 metrics | | |
 | P5. 第一次 shaping（逐個 grapheme 選字型、以字為單位的那套） | | |
 | 4b. 斷行和量內容寬度的關係 | | |
@@ -481,4 +481,22 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 **mutation test**（`mutants-collect.toml`，10 條，`cargo test -p layout`）：10 條都抓到。一段裡收進了 white space；收進了多 byte 字元的一個 byte；`text-transform` 的文字也整段收；遮罩的文字也整段收；沒有往前算資料的 unit；一段之後的空白被當成接在空白後面／在行的開頭（各 1 條）；對應表沒有記其餘的；只有第一個照原本的方式放；一段算到前一個 item 的 run。
 
 **跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。
+
+**量測**（對前一步 `f87e52fa`；Speedometer 9 輪、blink-perf 5 輪）：
+
+| Suite／頁面 | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 36.3 | 35.4 | -2.5% |
+| NewsSite-Next（ms） | 68.0 | 67.4 | -0.8% |
+| Perf-Dashboard（ms） | 48.2 | 48.3 | +0.3% |
+| TodoMVC-WebComponents（ms） | 21.2 | 21.4 | +0.9% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.9 | 15.1 | +1.0% |
+| `layout/latin-ebook.html`（ms） | 83.7 | 81.5 | -2.7% |
+| `layout/character_fallback.html`（ms） | 4.5 | 4.5 | -1.1% |
+| `layout/japanese-kokoro-insert.html`（ms） | 23.9 | 24.1 | +0.8% |
+| `layout/hindi-line-layout.html`（runs/s） | 1402.1 | 1413.9 | 快 0.8% |
+| `layout/ArabicLineLayout.html`（runs/s） | 829.7 | 826.2 | 慢 0.4% |
+| `layout/line-layout.html`（runs/s） | 1567.3 | 1557.9 | 慢 0.6% |
+
+好處在 ASCII 的長文字（TipTap、`latin-ebook`）；日文、印地文、阿拉伯文的頁面走的還是逐個字元的路，差在雜訊內。兩個 TodoMVC 的 +1% 兩步都有（前一步 +1.0%、-0.5%），範圍互相重疊，照「已決定的事項」第 4 條整份做完對 `main` 一起看。
 
