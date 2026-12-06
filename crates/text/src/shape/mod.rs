@@ -17,7 +17,7 @@ use read_fonts::{FontRef, TableProvider};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::analysis::{AnalysisOptions, Analyzer, CharInfo, TextAnalysis};
+use crate::analysis::{AnalysisOptions, Analyzer, TextAnalysis};
 use crate::fonts::{FontContext, FontSelector, ScaledMetrics, SelectedFont, scaled_metrics};
 
 use self::cache::{CacheKey, RunStyle, ShapeCache};
@@ -184,8 +184,6 @@ const CLUSTER_SAFE_TO_BREAK: u8 = 1 << 7;
 pub struct ShapedCluster {
     /// Byte range in the source text.
     pub text_range: Range<u32>,
-    /// Character range in [`ShapedText::analysis`].
-    pub char_range: Range<u32>,
     /// Glyph range in [`ShapedText::glyphs`].
     pub glyph_range: Range<u32>,
     /// Unspaced advance in px (sum of glyph advances, or overridden tab /
@@ -266,8 +264,6 @@ impl ShapedCluster {
 pub struct ShapedRun {
     /// Byte range in the source text.
     pub text_range: Range<usize>,
-    /// Character range in [`ShapedText::analysis`].
-    pub(crate) char_range: Range<usize>,
     /// Cluster range in [`ShapedText::clusters`]; [`ShapedRun::clusters`]
     /// outside shaping.
     pub(crate) cluster_range: Range<usize>,
@@ -458,7 +454,6 @@ impl ShapedText {
         &mut self,
         text: &str,
         byte_range: Range<usize>,
-        char_range: Range<usize>,
         bidi_level: u8,
         script: Script,
         style: &ShapeStyle<'_>,
@@ -473,12 +468,9 @@ impl ShapedText {
         if is_inline_object {
             let text_start = u32::try_from(byte_range.start).unwrap_or(u32::MAX);
             let text_end = u32::try_from(byte_range.end).unwrap_or(u32::MAX);
-            let c_start = u32::try_from(char_range.start).unwrap_or(u32::MAX);
-            let c_end = u32::try_from(char_range.end).unwrap_or(u32::MAX);
             let g_pos = u32::try_from(self.glyphs.len()).unwrap_or(u32::MAX);
             self.clusters.push(ShapedCluster {
                 text_range: text_start..text_end,
-                char_range: c_start..c_end,
                 glyph_range: g_pos..g_pos,
                 advance: 0.0,
                 flags: CLUSTER_INLINE_OBJECT | CLUSTER_SAFE_TO_BREAK,
@@ -490,9 +482,8 @@ impl ShapedText {
             // order so cluster IDs are monotonically non-decreasing.
             process_shaped_clusters(
                 text,
-                &self.analysis.chars,
+                &self.analysis,
                 &byte_range,
-                &char_range,
                 scale_factor,
                 glyphs.rev(),
                 self.has_safe_to_concat_flags,
@@ -502,9 +493,8 @@ impl ShapedText {
         } else {
             process_shaped_clusters(
                 text,
-                &self.analysis.chars,
+                &self.analysis,
                 &byte_range,
-                &char_range,
                 scale_factor,
                 glyphs,
                 self.has_safe_to_concat_flags,
@@ -515,7 +505,6 @@ impl ShapedText {
 
         self.close_run(
             byte_range,
-            char_range,
             bidi_level,
             script,
             style,
@@ -532,7 +521,6 @@ impl ShapedText {
     fn close_run(
         &mut self,
         byte_range: Range<usize>,
-        char_range: Range<usize>,
         bidi_level: u8,
         script: Script,
         style: &ShapeStyle<'_>,
@@ -551,7 +539,6 @@ impl ShapedText {
         let cluster_range = cluster_start..self.clusters.len();
         self.runs.push(ShapedRun {
             text_range: byte_range,
-            char_range,
             cluster_range,
             font_index,
             font_size,
@@ -989,7 +976,7 @@ impl ShapeContext {
     ) -> ShapedText {
         let segments = itemize(
             input.text,
-            &analysis.chars,
+            &analysis,
             input.styles,
             input.char_style_indices,
             input.out_of_flow_boxes,
@@ -997,7 +984,7 @@ impl ShapeContext {
 
         // Most characters are a cluster of one glyph: room for that many up
         // front, in place of growing to it a doubling at a time.
-        let chars = analysis.chars.len();
+        let chars = input.text.chars().count();
         let mut shaped = ShapedText {
             clusters: Vec::with_capacity(chars),
             glyphs: Vec::with_capacity(chars),
@@ -1046,7 +1033,7 @@ impl ShapeContext {
         selector: &mut FontSelector<'_>,
         shaped: &mut ShapedText,
     ) {
-        if seg.char_range.is_empty() {
+        if seg.byte_range.is_empty() {
             return;
         }
 
@@ -1112,9 +1099,7 @@ impl ShapeContext {
         };
 
         let seg_text = &text[seg.byte_range.clone()];
-        let has_emoji = shaped.analysis.chars[seg.char_range.clone()]
-            .iter()
-            .any(|c| c.is_emoji());
+        let has_emoji = shaped.analysis.has_emoji(seg.byte_range.clone());
         let can_split = !shaped.has_safe_to_concat_flags
             && !has_emoji
             && !seg_text.contains('\t')
@@ -1146,9 +1131,9 @@ impl ShapeContext {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Segment {
     byte_range: Range<usize>,
-    char_range: Range<usize>,
     style_index: usize,
     bidi_level: u8,
     script: Script,
@@ -1156,43 +1141,85 @@ struct Segment {
 
 /// Splits `text` at grapheme boundaries whenever `(RunStyle, bidi_level,
 /// script)` changes or an `out_of_flow_boxes` byte offset falls before a
-/// grapheme.
+/// grapheme. A grapheme cluster is under what its first character is.
 fn itemize(
     text: &str,
-    chars: &[CharInfo],
+    analysis: &TextAnalysis,
     styles: &[ShapeStyle<'_>],
     char_style_indices: &[u32],
     out_of_flow_boxes: &[usize],
 ) -> Vec<Segment> {
-    if chars.is_empty() {
-        return Vec::new();
+    // Most texts are of one script, level and style, with no box in them:
+    // nothing to split them at.
+    if let [run] = analysis.runs()
+        && char_style_indices.is_empty()
+        && out_of_flow_boxes.is_empty()
+    {
+        let whole = vec![Segment {
+            byte_range: 0..text.len(),
+            style_index: 0,
+            bidi_level: run.bidi_level,
+            script: run.script,
+        }];
+        debug_assert_eq!(
+            whole,
+            itemize_each(
+                text,
+                analysis,
+                styles,
+                char_style_indices,
+                out_of_flow_boxes
+            )
+        );
+        return whole;
     }
+    itemize_each(
+        text,
+        analysis,
+        styles,
+        char_style_indices,
+        out_of_flow_boxes,
+    )
+}
+
+/// [`itemize`], going over the text: one pass over its bytes, with nothing
+/// looked up but at where a grapheme cluster starts.
+fn itemize_each(
+    text: &str,
+    analysis: &TextAnalysis,
+    styles: &[ShapeStyle<'_>],
+    char_style_indices: &[u32],
+    out_of_flow_boxes: &[usize],
+) -> Vec<Segment> {
     let run_styles: Vec<RunStyle> = styles.iter().map(RunStyle::of).collect();
     let style_for = |char_idx: usize| -> usize {
-        if char_style_indices.is_empty() {
-            0
-        } else {
-            char_style_indices
-                .get(char_idx)
-                .and_then(|&s| usize::try_from(s).ok())
-                .filter(|&s| s < styles.len())
-                .unwrap_or(0)
-        }
+        char_style_indices
+            .get(char_idx)
+            .and_then(|&s| usize::try_from(s).ok())
+            .filter(|&s| s < styles.len())
+            .unwrap_or(0)
     };
 
     let mut box_iter = out_of_flow_boxes.iter().copied().peekable();
+    let mut runs = analysis.runs().iter();
+    let Some(mut run) = runs.next() else {
+        return Vec::new();
+    };
     let mut segments: Vec<Segment> = Vec::new();
     let mut char_pos: usize = 0;
 
-    for grapheme in chars.chunk_by(|_, info| !info.is_grapheme_start()) {
-        let g_start = char_pos;
-        let g_end = char_pos.saturating_add(grapheme.len());
-        char_pos = g_end;
-
-        let byte_start = chars[g_start].byte_offset as usize;
-        let byte_end = chars
-            .get(g_end)
-            .map_or(text.len(), |c| c.byte_offset as usize);
+    let bytes = text.as_bytes().iter().zip(analysis.flags_of_bytes());
+    for (byte_start, (&byte, flags)) in bytes.enumerate() {
+        // A byte inside a character: `0b10xx_xxxx`.
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let char_idx = char_pos;
+        char_pos = char_pos.wrapping_add(1);
+        // The text's first character starts one.
+        if !flags.is_grapheme_start() {
+            continue;
+        }
 
         let mut split_by_box = false;
         while let Some(&b) = box_iter.peek()
@@ -1204,27 +1231,31 @@ fn itemize(
             }
         }
 
-        let first = chars[g_start];
-        let style_idx = style_for(g_start);
+        while run.end as usize <= byte_start
+            && let Some(next) = runs.next()
+        {
+            run = next;
+        }
+        let style_idx = style_for(char_idx);
 
         let can_extend = !split_by_box
             && segments.last().is_some_and(|last| {
-                last.bidi_level == first.bidi_level
-                    && last.script == first.script
+                last.bidi_level == run.bidi_level
+                    && last.script == run.script
                     && (last.style_index == style_idx
                         || run_styles[last.style_index] == run_styles[style_idx])
             });
-
-        if can_extend && let Some(last) = segments.last_mut() {
-            last.byte_range.end = byte_end;
-            last.char_range.end = g_end;
-        } else {
+        if !can_extend {
+            // The one before ends here; this one at the text's end, until
+            // another starts.
+            if let Some(last) = segments.last_mut() {
+                last.byte_range.end = byte_start;
+            }
             segments.push(Segment {
-                byte_range: byte_start..byte_end,
-                char_range: g_start..g_end,
+                byte_range: byte_start..text.len(),
                 style_index: style_idx,
-                bidi_level: first.bidi_level,
-                script: first.script,
+                bidi_level: run.bidi_level,
+                script: run.script,
             });
         }
     }
@@ -1354,7 +1385,9 @@ impl Harf<'_> {
 
         let run_text = &text[byte_range.clone()];
         buffer.reserve(run_text.len());
-        for (i, ch) in run_text.chars().enumerate() {
+        // A glyph's cluster is the byte of the run its first character
+        // starts at: what a cluster of the shaped text is placed by.
+        for (i, ch) in run_text.char_indices() {
             // Shape tabs as spaces so they never draw .notdef tofu; line
             // breaking later expands tab advances to the next tab stop.
             let shaped_ch = if ch == '\t' { ' ' } else { ch };
@@ -1395,36 +1428,25 @@ fn shape_segment_whole(
     selector: &mut FontSelector<'_>,
     shaped: &mut ShapedText,
 ) {
-    let mut run: Option<(SelectedFont, Range<usize>, Range<usize>, bool)> = None;
-    let mut char_pos = seg.char_range.start;
+    let mut run: Option<(SelectedFont, Range<usize>, bool)> = None;
+    let mut at = seg.byte_range.start;
 
-    while char_pos < seg.char_range.end {
-        let g_char_start = char_pos;
-        let mut g_char_end = char_pos.saturating_add(1);
-        while g_char_end < seg.char_range.end
-            && !shaped.analysis.chars[g_char_end].is_grapheme_start()
-        {
-            g_char_end = g_char_end.saturating_add(1);
-        }
-        char_pos = g_char_end;
+    while at < seg.byte_range.end {
+        let g_byte_start = at;
+        let g_byte_end = shaped.analysis.grapheme_end(at, seg.byte_range.end);
+        at = g_byte_end;
 
-        let g_byte_start = shaped.analysis.chars[g_char_start].byte_offset as usize;
-        let g_byte_end = shaped
-            .analysis
-            .chars
-            .get(g_char_end)
-            .map_or(text.len(), |c| c.byte_offset as usize);
         let g_text = &text[g_byte_start..g_byte_end];
-        let is_inline_object = shaped.analysis.chars[g_char_start].is_inline_object();
+        let first = shaped.analysis.flags(g_byte_start);
+        let is_inline_object = first.is_inline_object();
 
         // An inline object is shaped as its own run taking the preceding run's
         // font when available.
-        if is_inline_object && let Some((run_font, byte_r, char_r, was_obj)) = run.take() {
+        if is_inline_object && let Some((run_font, byte_r, was_obj)) = run.take() {
             harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
                 shaped.push_run(
                     text,
                     byte_r,
-                    char_r,
                     seg.bidi_level,
                     seg.script,
                     style,
@@ -1435,38 +1457,27 @@ fn shape_segment_whole(
                     coords,
                 );
             });
-            run = Some((
-                run_font,
-                g_byte_start..g_byte_end,
-                g_char_start..g_char_end,
-                true,
-            ));
+            run = Some((run_font, g_byte_start..g_byte_end, true));
             continue;
         }
 
-        selector.configure(
-            style.families,
-            style.attributes(),
-            shaped.analysis.chars[g_char_start].is_emoji(),
-        );
+        selector.configure(style.families, style.attributes(), first.is_emoji());
         let Some(font) = selector.select(g_text) else {
             continue;
         };
 
-        if let Some((run_font, byte_r, char_r, was_obj)) = &mut run
+        if let Some((run_font, byte_r, was_obj)) = &mut run
             && run_font.same_face(&font)
             && !*was_obj
             && !is_inline_object
         {
             byte_r.end = g_byte_end;
-            char_r.end = g_char_end;
         } else {
-            if let Some((run_font, byte_r, char_r, was_obj)) = run.take() {
+            if let Some((run_font, byte_r, was_obj)) = run.take() {
                 harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
                     shaped.push_run(
                         text,
                         byte_r,
-                        char_r,
                         seg.bidi_level,
                         seg.script,
                         style,
@@ -1478,21 +1489,15 @@ fn shape_segment_whole(
                     );
                 });
             }
-            run = Some((
-                font,
-                g_byte_start..g_byte_end,
-                g_char_start..g_char_end,
-                is_inline_object,
-            ));
+            run = Some((font, g_byte_start..g_byte_end, is_inline_object));
         }
     }
 
-    if let Some((run_font, byte_r, char_r, was_obj)) = run {
+    if let Some((run_font, byte_r, was_obj)) = run {
         harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
             shaped.push_run(
                 text,
                 byte_r,
-                char_r,
                 seg.bidi_level,
                 seg.script,
                 style,
@@ -1514,7 +1519,6 @@ struct RunWord {
     glyph: usize,
     cluster: usize,
     byte: usize,
-    char_idx: usize,
     space: bool,
     joins_next: bool,
 }
@@ -1529,15 +1533,14 @@ enum Join {
 struct PendingWordRun {
     font: SelectedFont,
     byte_range: Range<usize>,
-    char_range: Range<usize>,
     coords: Vec<i16>,
     glyph_start: usize,
     cluster_start: usize,
 }
 
 /// A word's shaping in one font, as it goes into a [`ShapedText`] but for
-/// where it is: its clusters' ranges are from its own first byte, character
-/// and glyph. Nothing in it is by what is around the word: a word, and each
+/// where it is: its clusters' ranges are from its own first byte and
+/// glyph. Nothing in it is by what is around the word: a word, and each
 /// font's part of one, starts and ends at a grapheme cluster boundary, so
 /// what its clusters are flagged with is by its own characters alone.
 #[derive(Clone, Copy)]
@@ -1568,7 +1571,6 @@ impl WordRuns<'_, '_> {
         harf: &mut Harf<'_>,
         font: &SelectedFont,
         byte_range: Range<usize>,
-        char_range: Range<usize>,
         word: WordShape<'_>,
         coords: &[i16],
         reach: &SpaceReach,
@@ -1581,7 +1583,7 @@ impl WordRuns<'_, '_> {
                 self.joins(
                     reach,
                     word.glyphs.first(),
-                    char_range.start,
+                    byte_range.start,
                     space,
                     space_marks,
                 )
@@ -1599,19 +1601,17 @@ impl WordRuns<'_, '_> {
                         glyph: self.shaped.glyphs.len(),
                         cluster: self.shaped.clusters.len(),
                         byte: byte_range.start,
-                        char_idx: char_range.start,
                         space,
                         joins_next,
                     };
                 }
-                append_word(self.shaped, word, byte_range.start, char_range.clone());
+                append_word(self.shaped, word, byte_range.clone());
             } else {
                 let start = if join == Join::LastTwo {
                     let start = self.previous.take().unwrap_or(RunWord {
                         glyph: pending.glyph_start,
                         cluster: pending.cluster_start,
                         byte: pending.byte_range.start,
-                        char_idx: pending.char_range.start,
                         ..RunWord::default()
                     });
                     self.word = start;
@@ -1631,13 +1631,11 @@ impl WordRuns<'_, '_> {
                 clusters.truncate(start.cluster);
                 let scale_factor = units_scale(font, self.style.font_size * self.scale);
                 let bytes = start.byte..byte_range.end;
-                let chars = start.char_idx..char_range.end;
                 harf.shape(font, self.text, bytes.clone(), false, |buf, _| {
                     process_shaped_clusters(
                         self.text,
-                        &analysis.chars,
+                        analysis,
                         &bytes,
-                        &chars,
                         scale_factor,
                         HarfGlyph::of_buffer(buf),
                         false,
@@ -1650,18 +1648,16 @@ impl WordRuns<'_, '_> {
                 self.joined = self.joined.saturating_add(1);
             }
             pending.byte_range.end = byte_range.end;
-            pending.char_range.end = char_range.end;
         } else {
             self.flush();
             let (glyph_start, cluster_start) =
                 (self.shaped.glyphs.len(), self.shaped.clusters.len());
-            append_word(self.shaped, word, byte_range.start, char_range.clone());
+            append_word(self.shaped, word, byte_range.clone());
             self.previous = None;
             self.word = RunWord {
                 glyph: glyph_start,
                 cluster: cluster_start,
                 byte: byte_range.start,
-                char_idx: char_range.start,
                 space,
                 joins_next: space_marks
                     && matches!(reach, SpaceReach::Beside(beside) if beside.space_ligatures),
@@ -1669,7 +1665,6 @@ impl WordRuns<'_, '_> {
             self.run = Some(PendingWordRun {
                 font: font.clone(),
                 byte_range,
-                char_range,
                 coords: coords.to_vec(),
                 glyph_start,
                 cluster_start,
@@ -1681,16 +1676,16 @@ impl WordRuns<'_, '_> {
         &self,
         reach: &SpaceReach,
         next: Option<&ShapedGlyph>,
-        char_idx: usize,
+        byte: usize,
         space: bool,
         space_marks: bool,
     ) -> (Join, bool) {
-        let ignorable =
-            if self.word.space && self.shaped.analysis.chars[char_idx].is_default_ignorable() {
-                Join::Last
-            } else {
-                Join::Nothing
-            };
+        let analysis = &self.shaped.analysis;
+        let ignorable = if self.word.space && analysis.flags(byte).is_default_ignorable() {
+            Join::Last
+        } else {
+            Join::Nothing
+        };
         let beside = match reach {
             SpaceReach::Apart => return (ignorable, false),
             SpaceReach::Beside(beside) => beside,
@@ -1707,9 +1702,12 @@ impl WordRuns<'_, '_> {
         };
         let mut joins_next = false;
         if space {
-            let marks = char_idx
-                .checked_sub(1)
-                .is_none_or(|end| !self.shaped.analysis.chars[end].is_grapheme_start());
+            // Whether the character before the space is a mark on another.
+            let marks = self.text[..byte].chars().next_back().is_none_or(|before| {
+                !analysis
+                    .flags(byte.saturating_sub(before.len_utf8()))
+                    .is_grapheme_start()
+            });
             if beside.moved.before(last.id) {
                 join = join.max(Join::Last);
             }
@@ -1736,7 +1734,6 @@ impl WordRuns<'_, '_> {
         if let Some(pending) = self.run.take() {
             self.shaped.close_run(
                 pending.byte_range,
-                pending.char_range,
                 self.seg.bidi_level,
                 self.seg.script,
                 self.style,
@@ -1750,24 +1747,14 @@ impl WordRuns<'_, '_> {
     }
 }
 
-/// Copies a word's shaping in at `byte_start` and `chars` of the text.
-fn append_word(
-    shaped: &mut ShapedText,
-    word: WordShape<'_>,
-    byte_start: usize,
-    chars: Range<usize>,
-) {
+/// Copies a word's shaping in at `bytes` of the text.
+fn append_word(shaped: &mut ShapedText, word: WordShape<'_>, bytes: Range<usize>) {
     // What makes a kept word's clusters the same wherever it is met.
     debug_assert!(
-        [chars.start, chars.end].iter().all(|&at| shaped
-            .analysis
-            .chars
-            .get(at)
-            .is_none_or(|c| c.is_grapheme_start())),
+        shaped.analysis.starts_grapheme(bytes.start) && shaped.analysis.starts_grapheme(bytes.end),
         "a word that starts or ends inside a grapheme cluster"
     );
-    let byte = u32::try_from(byte_start).unwrap_or(u32::MAX);
-    let ch = u32::try_from(chars.start).unwrap_or(u32::MAX);
+    let byte = u32::try_from(bytes.start).unwrap_or(u32::MAX);
     let glyph = u32::try_from(shaped.glyphs.len()).unwrap_or(u32::MAX);
     let at =
         |range: &Range<u32>, by: u32| range.start.saturating_add(by)..range.end.saturating_add(by);
@@ -1776,7 +1763,6 @@ fn append_word(
         .clusters
         .extend(word.clusters.iter().map(|c| ShapedCluster {
             text_range: at(&c.text_range, byte),
-            char_range: at(&c.char_range, ch),
             glyph_range: at(&c.glyph_range, glyph),
             advance: c.advance,
             flags: c.flags,
@@ -1804,12 +1790,7 @@ fn shape_words(
 ) -> bool {
     let options_id = words.options_id(seg.script, false, style, scale, effective_features);
 
-    let mut word_ranges = WordRanges::new(
-        text,
-        &shaped.analysis.chars,
-        &seg.byte_range,
-        &seg.char_range,
-    );
+    let mut word_ranges = WordRanges::new(text, &shaped.analysis, &seg.byte_range);
     // The space between words is one word met over and over: looked up once
     // for the segment, whose words are all under one style and options.
     let mut space_word: Option<SpaceWord> = None;
@@ -1828,9 +1809,14 @@ fn shape_words(
     let (mut reused, mut shaped_count): (usize, usize) = (0, 0);
     let mut object_font: Option<SelectedFont> = None;
 
-    while let Some((word_bytes, word_chars)) = word_ranges.next(text, &runs.shaped.analysis.chars) {
+    while let Some(word_bytes) = word_ranges.next(text, &runs.shaped.analysis) {
         let word_text = &text[word_bytes.clone()];
-        if runs.shaped.analysis.chars[word_chars.start].is_inline_object() {
+        if runs
+            .shaped
+            .analysis
+            .flags(word_bytes.start)
+            .is_inline_object()
+        {
             let font = match (runs.run.as_ref(), object_font.take()) {
                 (Some(pending), _) => pending.font.clone(),
                 (None, Some(f)) => f,
@@ -1846,7 +1832,6 @@ fn shape_words(
                 runs.shaped.push_run(
                     text,
                     word_bytes,
-                    word_chars,
                     seg.bidi_level,
                     seg.script,
                     style,
@@ -1863,8 +1848,10 @@ fn shape_words(
         object_font = None;
 
         let space = word_text.starts_with(' ');
-        let space_marks = space && word_chars.len() > 1;
-        let keep = word_chars.len() <= MAX_WORD_CHARS;
+        // A space is one byte: more of them is more characters.
+        let space_marks = space && word_text.len() > 1;
+        // No more characters than bytes: most words are told by their bytes.
+        let keep = word_text.len() <= MAX_WORD_CHARS || word_text.chars().count() <= MAX_WORD_CHARS;
 
         if word_text == " "
             && let Some(word) = &space_word
@@ -1873,7 +1860,6 @@ fn shape_words(
                 harf,
                 &word.font,
                 word_bytes,
-                word_chars,
                 WordShape {
                     glyphs: &word.glyphs,
                     clusters: &word.clusters,
@@ -1901,15 +1887,12 @@ fn shape_words(
                 });
             }
             let mut byte = word_bytes.start;
-            let mut ch = word_chars.start;
             for (index, wr) in word.runs.iter().enumerate() {
                 let b_end = byte.saturating_add(wr.bytes);
-                let c_end = ch.saturating_add(wr.chars);
                 runs.push(
                     harf,
                     &wr.font,
                     byte..b_end,
-                    ch..c_end,
                     WordShape {
                         glyphs: &word.glyphs[wr.glyphs.clone()],
                         clusters: &word.clusters[wr.clusters.clone()],
@@ -1921,7 +1904,6 @@ fn shape_words(
                     space_marks,
                 );
                 byte = b_end;
-                ch = c_end;
             }
             reused = reused.saturating_add(1);
             continue;
@@ -1929,117 +1911,100 @@ fn shape_words(
 
         // Collect grapheme boundaries inside this word before mutably borrowing
         // `runs` in `shape_font_run`.
-        let mut graphemes: SmallVec<[(Range<usize>, Range<usize>); 8]> = SmallVec::new();
-        let mut g_char_pos = word_chars.start;
-        for g in runs.shaped.analysis.chars[word_chars.clone()]
-            .chunk_by(|_, info| !info.is_grapheme_start())
-        {
-            let cs = g_char_pos;
-            let ce = g_char_pos.saturating_add(g.len());
-            g_char_pos = ce;
-            let bs = runs.shaped.analysis.chars[cs].byte_offset as usize;
-            let be = runs
-                .shaped
-                .analysis
-                .chars
-                .get(ce)
-                .map_or(text.len(), |c| c.byte_offset as usize);
-            graphemes.push((bs..be, cs..ce));
+        let mut graphemes: SmallVec<[Range<usize>; 8]> = SmallVec::new();
+        let mut g_start = word_bytes.start;
+        while g_start < word_bytes.end {
+            let g_end = runs.shaped.analysis.grapheme_end(g_start, word_bytes.end);
+            graphemes.push(g_start..g_end);
+            g_start = g_end;
         }
 
         scratch.word_glyphs.clear();
         scratch.word_clusters.clear();
         let mut word_runs = Vec::new();
         let mut starts_word = true;
-        let mut shape_font_run =
-            |font: SelectedFont, b_range: Range<usize>, c_range: Range<usize>| -> bool {
-                let reach_id = words.reach_id(&font);
-                let reach = words.reach(reach_id);
-                if *reach == SpaceReach::Across {
-                    return false;
-                }
-                // Shaped into what a shaped text holds, with ranges from the
-                // word's own start: what the word is kept as, and what goes
-                // into this text.
-                let g_start = scratch.word_glyphs.len();
-                let c_start = scratch.word_clusters.len();
-                let scale_factor = units_scale(&font, style.font_size * scale);
-                let chars = &runs.shaped.analysis.chars;
-                let coords = harf.shape(&font, text, b_range.clone(), false, |buf, coords| {
-                    process_shaped_clusters(
-                        text,
-                        chars,
-                        &b_range,
-                        &c_range,
-                        scale_factor,
-                        HarfGlyph::of_buffer(buf),
-                        false,
-                        &mut scratch.word_clusters,
-                        &mut scratch.word_glyphs,
-                    );
-                    Box::<[i16]>::from(coords)
-                });
-                let byte = u32::try_from(b_range.start).unwrap_or(u32::MAX);
-                let ch = u32::try_from(c_range.start).unwrap_or(u32::MAX);
-                let glyph = u32::try_from(g_start).unwrap_or(u32::MAX);
-                let from = |range: &Range<u32>, by: u32| {
-                    range.start.saturating_sub(by)..range.end.saturating_sub(by)
-                };
-                for cluster in &mut scratch.word_clusters[c_start..] {
-                    cluster.text_range = from(&cluster.text_range, byte);
-                    cluster.char_range = from(&cluster.char_range, ch);
-                    cluster.glyph_range = from(&cluster.glyph_range, glyph);
-                }
-                runs.push(
-                    harf,
-                    &font,
-                    b_range.clone(),
-                    c_range.clone(),
-                    WordShape {
-                        glyphs: &scratch.word_glyphs[g_start..],
-                        clusters: &scratch.word_clusters[c_start..],
-                    },
-                    &coords,
-                    reach,
-                    starts_word,
-                    space,
-                    space_marks,
+        let mut shape_font_run = |font: SelectedFont, b_range: Range<usize>| -> bool {
+            let reach_id = words.reach_id(&font);
+            let reach = words.reach(reach_id);
+            if *reach == SpaceReach::Across {
+                return false;
+            }
+            // Shaped into what a shaped text holds, with ranges from the
+            // word's own start: what the word is kept as, and what goes
+            // into this text.
+            let g_start = scratch.word_glyphs.len();
+            let c_start = scratch.word_clusters.len();
+            let scale_factor = units_scale(&font, style.font_size * scale);
+            let analysis = &runs.shaped.analysis;
+            let coords = harf.shape(&font, text, b_range.clone(), false, |buf, coords| {
+                process_shaped_clusters(
+                    text,
+                    analysis,
+                    &b_range,
+                    scale_factor,
+                    HarfGlyph::of_buffer(buf),
+                    false,
+                    &mut scratch.word_clusters,
+                    &mut scratch.word_glyphs,
                 );
-                starts_word = false;
-                word_runs.push(WordRun {
-                    font,
-                    bytes: b_range.len(),
-                    chars: c_range.len(),
-                    glyphs: g_start..scratch.word_glyphs.len(),
-                    clusters: c_start..scratch.word_clusters.len(),
-                    coords,
-                    reach: reach_id,
-                });
-                true
+                Box::<[i16]>::from(coords)
+            });
+            let byte = u32::try_from(b_range.start).unwrap_or(u32::MAX);
+            let glyph = u32::try_from(g_start).unwrap_or(u32::MAX);
+            let from = |range: &Range<u32>, by: u32| {
+                range.start.saturating_sub(by)..range.end.saturating_sub(by)
             };
+            for cluster in &mut scratch.word_clusters[c_start..] {
+                cluster.text_range = from(&cluster.text_range, byte);
+                cluster.glyph_range = from(&cluster.glyph_range, glyph);
+            }
+            runs.push(
+                harf,
+                &font,
+                b_range.clone(),
+                WordShape {
+                    glyphs: &scratch.word_glyphs[g_start..],
+                    clusters: &scratch.word_clusters[c_start..],
+                },
+                &coords,
+                reach,
+                starts_word,
+                space,
+                space_marks,
+            );
+            starts_word = false;
+            word_runs.push(WordRun {
+                font,
+                bytes: b_range.len(),
+                glyphs: g_start..scratch.word_glyphs.len(),
+                clusters: c_start..scratch.word_clusters.len(),
+                coords,
+                reach: reach_id,
+            });
+            true
+        };
 
-        let mut current: Option<(SelectedFont, Range<usize>, Range<usize>)> = None;
+        let mut current: Option<(SelectedFont, Range<usize>)> = None;
 
-        for (gb, gc) in graphemes {
+        for gb in graphemes {
             let Some(font) = selector.select(&text[gb.clone()]) else {
                 return false;
             };
-            if let Some((cur_font, cur_b, cur_c)) = &mut current
+            if let Some((cur_font, cur_b)) = &mut current
                 && cur_font.same_face(&font)
             {
                 cur_b.end = gb.end;
-                cur_c.end = gc.end;
             } else {
-                if let Some((cur_font, cur_b, cur_c)) = current.take()
-                    && !shape_font_run(cur_font, cur_b, cur_c)
+                if let Some((cur_font, cur_b)) = current.take()
+                    && !shape_font_run(cur_font, cur_b)
                 {
                     return false;
                 }
-                current = Some((font, gb, gc));
+                current = Some((font, gb));
             }
         }
-        if let Some((cur_font, cur_b, cur_c)) = current
-            && !shape_font_run(cur_font, cur_b, cur_c)
+        if let Some((cur_font, cur_b)) = current
+            && !shape_font_run(cur_font, cur_b)
         {
             return false;
         }
@@ -2074,16 +2039,14 @@ struct SpaceWord {
     reach: u32,
 }
 
-/// Splits a segment into `(byte_range, char_range)` words before and after
-/// every `' '` and inline object (`'\u{FFFC}'`) at grapheme boundaries, one
-/// word at a time: the analysis is given at each step, since the words go
+/// Splits a segment into words, each a range of the text's bytes, before and
+/// after every `' '` and inline object (`'\u{FFFC}'`) at grapheme boundaries,
+/// one word at a time: the analysis is given at each step, since the words go
 /// into the shaped text that holds it.
 struct WordRanges {
-    byte_end: usize,
-    char_end: usize,
+    end: usize,
     /// Where the next word starts.
     byte: usize,
-    ch: usize,
     /// As of the next word's first character, which no word is split before.
     prev_space: bool,
     is_obj: bool,
@@ -2091,103 +2054,101 @@ struct WordRanges {
 }
 
 impl WordRanges {
-    fn new(
-        text: &str,
-        chars: &[CharInfo],
-        byte_range: &Range<usize>,
-        char_range: &Range<usize>,
-    ) -> Self {
+    fn new(text: &str, analysis: &TextAnalysis, bytes: &Range<usize>) -> Self {
         let mut ranges = Self {
-            byte_end: byte_range.end,
-            char_end: char_range.end,
-            byte: byte_range.start,
-            ch: char_range.start,
+            end: bytes.end,
+            byte: bytes.start,
             prev_space: false,
             is_obj: false,
             prev_obj: false,
         };
-        if ranges.ch < ranges.char_end {
-            let _ = ranges.splits_before(text, chars, ranges.ch);
+        if ranges.byte < ranges.end {
+            let _ = ranges.splits_before(text, analysis, ranges.byte);
         }
         ranges
     }
 
-    /// Takes character `idx` in, and says whether a word may start at it.
-    fn splits_before(&mut self, text: &str, chars: &[CharInfo], idx: usize) -> bool {
-        let info = chars[idx];
+    /// Takes the character at byte `at` in, and says whether a word may
+    /// start at it.
+    fn splits_before(&mut self, text: &str, analysis: &TextAnalysis, at: usize) -> bool {
+        let flags = analysis.flags(at);
         // A space is one byte, and no other character has that byte.
-        let space = text.as_bytes().get(info.byte_offset as usize) == Some(&b' ');
-        let grapheme_start = info.is_grapheme_start();
+        let space = text.as_bytes().get(at) == Some(&b' ');
+        let grapheme_start = flags.is_grapheme_start();
         if grapheme_start {
             self.prev_obj = self.is_obj;
-            self.is_obj = info.is_inline_object();
+            self.is_obj = flags.is_inline_object();
         }
         let split = grapheme_start && (space || self.prev_space || self.is_obj || self.prev_obj);
         self.prev_space = space;
         split
     }
 
-    fn next(&mut self, text: &str, chars: &[CharInfo]) -> Option<(Range<usize>, Range<usize>)> {
-        if self.ch >= self.char_end {
+    fn next(&mut self, text: &str, analysis: &TextAnalysis) -> Option<Range<usize>> {
+        if self.byte >= self.end {
             return None;
         }
-        let (start_byte, start_char) = (self.byte, self.ch);
-        for idx in start_char.saturating_add(1)..self.char_end {
-            if self.splits_before(text, chars, idx) {
-                self.byte = chars[idx].byte_offset as usize;
-                self.ch = idx;
-                return Some((start_byte..self.byte, start_char..idx));
+        let start = self.byte;
+        // A byte inside a character is taken in as one that changes nothing:
+        // it has no flags, and isn't a space after a character that isn't.
+        for at in start.saturating_add(1)..self.end {
+            if self.splits_before(text, analysis, at) {
+                self.byte = at;
+                return Some(start..at);
             }
         }
-        self.byte = self.byte_end;
-        self.ch = self.char_end;
-        Some((start_byte..self.byte_end, start_char..self.char_end))
+        self.byte = self.end;
+        Some(start..self.end)
     }
 }
 
+/// Makes the shaper's glyphs of the run at `run_bytes` of `text` into
+/// clusters and glyphs. A glyph's cluster is a byte of the run (see
+/// [`Harf::shape`]).
 #[expect(clippy::too_many_arguments, reason = "cluster conversion inputs")]
 fn process_shaped_clusters(
     text: &str,
-    chars: &[CharInfo],
+    analysis: &TextAnalysis,
     run_bytes: &Range<usize>,
-    run_chars: &Range<usize>,
     scale_factor: f32,
     shaped_glyphs: impl Iterator<Item = HarfGlyph>,
     produce_safe_to_concat: bool,
     clusters_out: &mut Vec<ShapedCluster>,
     glyphs_out: &mut Vec<ShapedGlyph>,
 ) {
-    let run_char_len = run_chars.len();
+    let run_len = run_bytes.len();
     let mut cur_cluster_id: u32 = 0;
-    let mut cur_char_start = run_chars.start;
+    let mut cur_byte_start = run_bytes.start;
     let mut cur_glyph_start = glyphs_out.len();
     let mut cur_glyph_count: usize = 0;
     let mut cur_advance: f32 = 0.0;
     let mut cur_safe_to_break = true;
     let mut cur_safe_to_concat = produce_safe_to_concat;
 
-    let push_cluster = |char_start: usize,
-                        char_end: usize,
+    let push_cluster = |b_start: usize,
+                        b_end: usize,
                         glyph_start: usize,
                         glyph_end: usize,
                         advance: f32,
                         safe_to_break: bool,
                         safe_to_concat: bool,
                         clusters_out: &mut Vec<ShapedCluster>| {
-        if char_start >= char_end {
+        if b_start >= b_end {
             return;
         }
-        let b_start = chars[char_start].byte_offset as usize;
-        let b_end = if char_end >= run_chars.end {
-            run_bytes.end
-        } else {
-            chars[char_end].byte_offset as usize
-        };
         let slice = &text[b_start..b_end];
-        let info_slice = &chars[char_start..char_end];
+        // What its first character, its last, and all of them are.
+        let first = analysis.flags(b_start);
+        let (mut last, mut every) = (first, first);
+        for at in b_start.saturating_add(1)..b_end {
+            if text.is_char_boundary(at) {
+                last = analysis.flags(at);
+                every = every.and(last);
+            }
+        }
 
         let mut flags: u8 = 0;
-        if info_slice.iter().all(|c| c.is_whitespace()) {
+        if every.is_whitespace() {
             flags |= CLUSTER_WHITESPACE;
         }
         if slice == " " || slice == "\u{00A0}" {
@@ -2196,18 +2157,17 @@ fn process_shaped_clusters(
         if slice == "\t" {
             flags |= CLUSTER_TAB;
         }
-        let is_mandatory = info_slice[0].is_mandatory_break();
+        let is_mandatory = first.is_mandatory_break();
         if is_mandatory {
             flags |= CLUSTER_MANDATORY_BREAK;
         }
-        let is_soft_hyphen = info_slice.last().is_some_and(|c| c.is_soft_hyphen());
-        if is_soft_hyphen {
+        if last.is_soft_hyphen() {
             flags |= CLUSTER_SOFT_HYPHEN;
         }
-        if info_slice[0].is_inline_object() {
+        if first.is_inline_object() {
             flags |= CLUSTER_INLINE_OBJECT;
         }
-        if info_slice.iter().all(|c| c.is_default_ignorable()) {
+        if every.is_default_ignorable() {
             flags |= CLUSTER_DEFAULT_IGNORABLE;
         }
         if safe_to_break {
@@ -2221,22 +2181,22 @@ fn process_shaped_clusters(
         // (never inside a multi-cluster grapheme like Khmer consonant + vowel),
         // ignoring trailing default-ignorable format controls (ZWJ/ZWNJ) that
         // extend the grapheme without taking letter spacing themselves.
-        let mut next_idx = char_end;
-        while let Some(next) = chars.get(next_idx) {
-            if next.is_grapheme_start() || !next.is_default_ignorable() {
+        let mut next = b_end;
+        loop {
+            // Past the text's end there is nothing ignorable.
+            let flags = analysis.flags(next);
+            if flags.is_grapheme_start() || !flags.is_default_ignorable() {
                 break;
             }
-            next_idx = next_idx.saturating_add(1);
+            // On to the character after the ignorable one.
+            let ignorable = text.get(next..).and_then(|rest| rest.chars().next());
+            next = next.saturating_add(ignorable.map_or(1, char::len_utf8));
         }
-        let ends_grapheme = chars
-            .get(next_idx)
-            .is_none_or(|next| next.is_grapheme_start());
+        let ends_grapheme = analysis.starts_grapheme(next);
 
         clusters_out.push(ShapedCluster {
             text_range: u32::try_from(b_start).unwrap_or(u32::MAX)
                 ..u32::try_from(b_end).unwrap_or(u32::MAX),
-            char_range: u32::try_from(char_start).unwrap_or(u32::MAX)
-                ..u32::try_from(char_end).unwrap_or(u32::MAX),
             glyph_range: u32::try_from(glyph_start).unwrap_or(u32::MAX)
                 ..u32::try_from(final_glyph_end).unwrap_or(u32::MAX),
             advance: final_advance,
@@ -2248,13 +2208,13 @@ fn process_shaped_clusters(
 
     for g in shaped_glyphs {
         if g.cluster != cur_cluster_id {
-            let clamped = (g.cluster as usize).min(run_char_len);
-            let char_end = run_chars.start.saturating_add(clamped);
+            let clamped = (g.cluster as usize).min(run_len);
+            let byte_end = run_bytes.start.saturating_add(clamped);
             let glyph_end = glyphs_out.len();
-            if char_end > cur_char_start {
+            if byte_end > cur_byte_start {
                 push_cluster(
-                    cur_char_start,
-                    char_end,
+                    cur_byte_start,
+                    byte_end,
                     cur_glyph_start,
                     glyph_end,
                     cur_advance,
@@ -2263,7 +2223,7 @@ fn process_shaped_clusters(
                     clusters_out,
                 );
                 cur_cluster_id = g.cluster;
-                cur_char_start = char_end;
+                cur_byte_start = byte_end;
                 cur_glyph_start = glyph_end;
                 cur_glyph_count = 0;
                 cur_advance = 0.0;
@@ -2290,8 +2250,8 @@ fn process_shaped_clusters(
     }
 
     push_cluster(
-        cur_char_start,
-        run_chars.end,
+        cur_byte_start,
+        run_bytes.end,
         cur_glyph_start,
         glyphs_out.len(),
         cur_advance,

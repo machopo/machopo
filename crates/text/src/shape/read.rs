@@ -227,7 +227,10 @@ impl ShapedText {
     /// What `run`'s first character is, or `None` for a run of none.
     #[inline]
     pub fn run_start(&self, run: &ShapedRun) -> Option<RunStart> {
-        let first = self.analysis.chars.get(run.char_range.start)?;
+        if run.text_range.start >= self.analysis.len() {
+            return None;
+        }
+        let first = self.analysis.flags(run.text_range.start);
         Some(RunStart {
             is_grapheme_start: first.is_grapheme_start(),
             breaks_before: first.is_line_break_opportunity(),
@@ -240,15 +243,12 @@ impl ShapedText {
         self.analysis.paragraph_level
     }
 
-    /// The embedding level of the character at byte `offset` of the text, or
-    /// of the one after it; the paragraph's at the text's end.
+    /// The embedding level of the character at byte `offset` of the text;
+    /// the paragraph's at the text's end.
     pub fn bidi_level_at(&self, offset: usize) -> u8 {
-        let chars = &self.analysis.chars;
-        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-        let index = chars.partition_point(|c| c.byte_offset < offset);
-        chars
-            .get(index)
-            .map_or(self.analysis.paragraph_level, |c| c.bidi_level)
+        self.analysis
+            .run_at(offset)
+            .map_or(self.analysis.paragraph_level, |run| run.bidi_level)
     }
 }
 
@@ -305,7 +305,6 @@ impl ShapedText {
         let end = range.end;
         let range = self.indices(&range);
         let bytes = text.as_bytes();
-        let chars = self.analysis.chars.as_slice();
         let byte_end = u32::try_from(byte_end).unwrap_or(u32::MAX);
         for (index, record) in (range.start..).zip(&self.clusters[range.clone()]) {
             let at = ClusterPosition::new(record.byte_range().start, index);
@@ -315,7 +314,7 @@ impl ShapedText {
             if record.flags & CLUSTER_NOT_PLAIN != 0 {
                 return (at, PlainEnd::NotPlain);
             }
-            let first = chars[record.char_range.start as usize];
+            let first = self.analysis.flags(record.byte_range().start);
             let plain = PlainCluster {
                 position: at,
                 advance: record.advance,
@@ -389,11 +388,6 @@ impl ShapedRun {
     #[doc(hidden)]
     pub fn cluster_range_for_testing(&self) -> Range<usize> {
         self.cluster_range.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn char_range_for_testing(&self) -> Range<usize> {
-        self.char_range.clone()
     }
 }
 
@@ -499,14 +493,19 @@ impl<'a> Cluster<'a> {
     /// Whether a grapheme cluster starts with it.
     #[inline]
     pub fn is_grapheme_start(&self) -> bool {
-        self.shaped.analysis.chars[self.record.char_range.start as usize].is_grapheme_start()
+        self.shaped
+            .analysis
+            .flags(self.record.byte_range().start)
+            .is_grapheme_start()
     }
 
     /// Whether a line may break before it (UAX #14, under the rule the text
     /// was analyzed with).
     #[inline]
     pub fn breaks_before(&self) -> bool {
-        self.shaped.analysis.chars[self.record.char_range.start as usize]
+        self.shaped
+            .analysis
+            .flags(self.record.byte_range().start)
             .is_line_break_opportunity()
     }
 

@@ -20,9 +20,9 @@ pub mod line;
 pub mod shape;
 
 pub use analysis::{
-    AnalysisOptions, Analyzer, BaseDirection, BidiAnalysis, CharInfo, LineBreakRule, TextAnalysis,
-    next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
-    reorder_visual,
+    AnalysisOptions, AnalysisRun, Analyzer, BaseDirection, BidiAnalysis, CharFlags, LineBreakRule,
+    TextAnalysis, next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary,
+    prev_word_boundary, reorder_visual,
 };
 pub use font_families::{FamilyLookup, FamilyName, FontFallbackMap, FontFamily, GenericFamily};
 pub use font_service::{

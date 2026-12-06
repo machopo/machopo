@@ -57,6 +57,13 @@ pub(crate) struct Rules {
     pub(crate) kern_classes: bool,
     pub(crate) marks: bool,
     pub(crate) aat: bool,
+    /// One more character the font has, as its last extra glyph.
+    pub(crate) also: Option<char>,
+}
+
+/// The glyph of a font's [`Rules::also`].
+pub(crate) fn also() -> GlyphId16 {
+    extra(EXTRAS - 1)
 }
 
 pub(crate) fn font(rules: Rules) -> Vec<u8> {
@@ -98,7 +105,13 @@ pub(crate) fn font_named(name: &str, rules: Rules) -> Vec<u8> {
         ))
         .unwrap()
         .add_table(
-            &Cmap::from_mappings(CHARS.iter().map(|&ch| (ch, GlyphId::from(g(ch))))).unwrap(),
+            &Cmap::from_mappings(
+                CHARS
+                    .iter()
+                    .map(|&ch| (ch, GlyphId::from(g(ch))))
+                    .chain(rules.also.map(|ch| (ch, GlyphId::from(also())))),
+            )
+            .unwrap(),
         )
         .unwrap()
         .add_table(&Name::new(
@@ -495,6 +508,14 @@ fn a_space_and_marks_take_their_neighbours_where_marks_are_skipped() {
         joined(rules, &["aT\u{301} bb", "aa\u{301} bb"]),
         [Some(2), Some(2)]
     );
+    // A character of two bytes before the space is no mark for that.
+    let rules = Rules {
+        gpos: vec![pair(g('T'), g(' '), skip)],
+        marks: true,
+        also: Some('\u{E9}'),
+        ..Default::default()
+    };
+    assert_eq!(joined(rules, &["a\u{E9} bb"]), [Some(0)]);
 
     let rules = Rules {
         kern: vec![(g('T'), g(' '), -300)],
@@ -1045,4 +1066,35 @@ fn a_font_with_many_glyphs_beside_a_space_shapes_text_whole() {
     };
     assert_eq!(joined(kerned(256), &["aa bb"]), [Some(0)]);
     assert_eq!(joined(kerned(257), &["aa bb"]), [None]);
+}
+
+#[test]
+fn a_cluster_of_more_characters_is_what_all_of_them_are() {
+    // A space and its mark as one glyph, and a soft hyphen and the letter
+    // after it as another: a cluster each.
+    let rules = Rules {
+        gsub: vec![
+            ligature(&[g(' '), g('\u{301}')], extra(0), LookupFlag::empty()),
+            ligature(&[also(), g('a')], extra(1), LookupFlag::empty()),
+        ],
+        also: Some('\u{AD}'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[font(rules)]);
+    let made = cx.family("Made");
+    let style = ShapeStyle::new(&made, 20.0);
+    let shaped = cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput::single("b \u{301}\u{AD}ab ", &style, AnalysisOptions::default()),
+    );
+    let clusters = shaped.clusters_for_testing();
+    let ranges: Vec<_> = clusters.iter().map(|c| c.text_range.clone()).collect();
+    assert_eq!(ranges, [0..1, 1..4, 4..7, 7..8, 8..9]);
+    // Whitespace and ignorable when every character is; a soft hyphen when
+    // the last is.
+    let space_and_mark = &clusters[1];
+    assert!(!space_and_mark.is_whitespace());
+    let hyphen_and_letter = &clusters[2];
+    assert!(!hyphen_and_letter.is_default_ignorable() && !hyphen_and_letter.is_soft_hyphen());
+    assert!(clusters[4].is_whitespace() && !clusters[3].is_whitespace());
 }

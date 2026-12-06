@@ -131,6 +131,22 @@ fn a_long_word_is_not_kept() {
         cx.words_delta(&format!("{a33} {a33}"), &[style], &[], 1.0, false),
         (0, 1)
     );
+
+    // The limit is of characters, not bytes: 32 of them in 48 bytes are
+    // kept, 34 in 51 aren't.
+    let marked32 = "a\u{301}".repeat(16);
+    let marked34 = "a\u{301}".repeat(17);
+    let mut cx = default_contexts();
+    let made = cx.family("Made");
+    let style = ShapeStyle::new(&made, 20.0);
+    assert_eq!(
+        cx.words_delta(&format!("{marked32} {marked32}"), &[style], &[], 1.0, false),
+        (1, 2)
+    );
+    assert_eq!(
+        cx.words_delta(&format!("{marked34} {marked34}"), &[style], &[], 1.0, false),
+        (1, 0)
+    );
 }
 
 #[test]
@@ -454,7 +470,6 @@ fn a_word_met_again_goes_in_where_it_is_in_the_text() {
     assert_eq!(counts, (7, 0));
     let last = shaped.clusters_for_testing().last().unwrap();
     assert_eq!(last.text_range, 14..15);
-    assert_eq!(last.char_range, 12..13);
     assert_eq!(
         last.glyph_range.end as usize,
         shaped.glyphs_for_testing().len()
@@ -465,7 +480,6 @@ fn a_word_met_again_goes_in_where_it_is_in_the_text() {
         0..shaped.clusters_for_testing().len()
     );
     assert_eq!(shaped.runs[0].text_range, 0..15);
-    assert_eq!(shaped.runs[0].char_range_for_testing(), 0..13);
     // What a kept word holds is scaled as the text shaped whole is: the
     // glyphs are 1000 units of 1000 wide, at 20px.
     assert_eq!(shaped.glyphs_for_testing()[0].advance, 20.0);
@@ -647,4 +661,76 @@ fn a_segment_s_first_character_counts_for_where_its_words_start() {
     // A space with a mark is not the space alone, however often it is met.
     let (_, counts) = shaped_as_whole(&mut cx, "aa \u{301}b aa \u{301}b aa", &[style], &[]);
     assert_eq!(counts, (6, 1));
+}
+
+#[test]
+fn a_style_for_each_character_is_looked_up_by_the_character() {
+    let mut cx = default_contexts();
+    let made = cx.family("Made");
+    let small = ShapeStyle::new(&made, 20.0);
+    let large = ShapeStyle::new(&made, 30.0);
+
+    // Two letters with a mark each (three bytes, two characters, one
+    // grapheme cluster), then two under the other style: the sixth
+    // character, at byte 6.
+    let (shaped, _) = shaped_as_whole(
+        &mut cx,
+        "a\u{301}a\u{301}bb",
+        &[small, large],
+        &[0, 0, 0, 0, 1, 1],
+    );
+    let runs: Vec<_> = shaped
+        .runs
+        .iter()
+        .map(|run| (run.text_range.clone(), run.point_size))
+        .collect();
+    assert_eq!(runs, [(0..6, 20.0), (6..8, 30.0)]);
+}
+
+#[test]
+fn a_segment_with_an_emoji_is_not_split_into_words() {
+    let watch = Rules {
+        also: Some('\u{231A}'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[font(watch)]);
+    let made = cx.family("Made");
+    let style = ShapeStyle::new(&made, 20.0);
+    // The emoji is of the script around it: one segment, shaped whole.
+    assert_eq!(
+        cx.words_delta("aa \u{231A} aa", &[style], &[], 1.0, false),
+        (0, 0)
+    );
+    assert_eq!(
+        cx.words_delta("aa bb aa", &[style], &[], 1.0, false),
+        (2, 3)
+    );
+}
+
+#[test]
+fn an_emoji_takes_the_emoji_family_s_font() {
+    let watch = Rules {
+        also: Some('\u{231A}'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[font(Rules::default()), font_named("Watches", watch)]);
+    let made = cx.family("Made");
+    let watches = cx.family("Watches");
+    cx.fonts
+        .set_generic_families(fontique::GenericFamily::Emoji, watches.into_iter());
+    let style = ShapeStyle::new(&made, 20.0);
+    let shaped = cx.shaper.shape(
+        &mut cx.fonts,
+        &ShapeInput::single("a\u{231A}a", &style, AnalysisOptions::default()),
+    );
+    // The family asked for has no such character: the emoji is a run of
+    // its own, in the other font.
+    let runs: Vec<_> = shaped
+        .runs
+        .iter()
+        .map(|run| run.text_range.clone())
+        .collect();
+    assert_eq!(runs, [0..1, 1..4, 4..5]);
+    assert_ne!(shaped.runs[0].font_index, shaped.runs[1].font_index);
+    assert_eq!(shaped.runs[0].font_index, shaped.runs[2].font_index);
 }

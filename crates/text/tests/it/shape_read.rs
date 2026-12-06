@@ -339,9 +339,8 @@ fn a_byte_s_direction_and_a_run_s_start_are_the_text_s_to_say() {
     let shaped = shape("Lato", text, AnalysisOptions::default());
     assert_eq!(shaped.paragraph_level(), 0);
     let levels: Vec<u8> = (0..text.len()).map(|b| shaped.bidi_level_at(b)).collect();
-    // A byte inside a character is the next character's: the second
-    // letter's inside the first, the space's inside the second.
-    assert_eq!(levels, [0, 0, 0, 1, 1, 1, 0, 0, 0, 0]);
+    // A byte inside a character is that character's.
+    assert_eq!(levels, [0, 0, 0, 1, 1, 1, 1, 0, 0, 0]);
     // Past the text: the paragraph's.
     assert_eq!(shaped.bidi_level_at(text.len()), 0);
     assert_eq!(shaped.bidi_level_at(usize::MAX), 0);

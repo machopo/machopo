@@ -7,6 +7,8 @@ pub mod emoji;
 pub mod line_table;
 pub mod script;
 
+use std::ops::Range;
+
 use fontique::Script;
 use icu_properties::CodePointSetData;
 use icu_properties::props::DefaultIgnorableCodePoint;
@@ -16,6 +18,7 @@ use icu_segmenter::options::{
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineSegmenter, LineSegmenterBorrowed, WordSegmenter,
 };
+use smallvec::SmallVec;
 
 pub use bidi::{BaseDirection, BidiAnalysis, reorder_visual};
 pub use emoji::scan_emoji_presentation;
@@ -40,87 +43,241 @@ pub struct AnalysisOptions {
     pub word_boundaries: bool,
 }
 
-/// Per-character analysis flags and resolved properties.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CharInfo {
-    /// Byte offset of this character in the analyzed source `&str`.
-    pub byte_offset: u32,
-    /// Resolved ISO 15924 script (UAX #24).
-    pub script: Script,
-    /// Resolved bidi embedding level (even = LTR, odd = RTL).
-    pub bidi_level: u8,
-    /// Bitflags (see `FLAG_*` constants).
-    flags: u16,
-}
+/// What the analysis found of one character but its script and embedding
+/// level: a byte, kept for each byte of the text (see [`TextAnalysis`]).
+/// Blink keeps none of these: it asks ICU for a break opportunity when a
+/// line gets there, and reads the rest off the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CharFlags(u8);
 
-const FLAG_GRAPHEME_START: u16 = 1 << 0;
-const FLAG_WORD_BOUNDARY: u16 = 1 << 1;
-const FLAG_LINE_BREAK: u16 = 1 << 2;
-const FLAG_MANDATORY_BREAK: u16 = 1 << 3;
-const FLAG_WHITESPACE: u16 = 1 << 4;
-const FLAG_DEFAULT_IGNORABLE: u16 = 1 << 5;
-const FLAG_INLINE_OBJECT: u16 = 1 << 6;
-const FLAG_EMOJI: u16 = 1 << 7;
-const FLAG_SOFT_HYPHEN: u16 = 1 << 8;
+const FLAG_GRAPHEME_START: u8 = 1 << 0;
+const FLAG_LINE_BREAK: u8 = 1 << 1;
+const FLAG_MANDATORY_BREAK: u8 = 1 << 2;
+const FLAG_WHITESPACE: u8 = 1 << 3;
+const FLAG_DEFAULT_IGNORABLE: u8 = 1 << 4;
+const FLAG_INLINE_OBJECT: u8 = 1 << 5;
+const FLAG_EMOJI: u8 = 1 << 6;
+const FLAG_SOFT_HYPHEN: u8 = 1 << 7;
 
-impl CharInfo {
+impl CharFlags {
     #[inline]
     pub fn is_grapheme_start(self) -> bool {
-        self.flags & FLAG_GRAPHEME_START != 0
-    }
-
-    #[inline]
-    pub fn is_word_boundary(self) -> bool {
-        self.flags & FLAG_WORD_BOUNDARY != 0
+        self.0 & FLAG_GRAPHEME_START != 0
     }
 
     #[inline]
     pub fn is_line_break_opportunity(self) -> bool {
-        self.flags & FLAG_LINE_BREAK != 0
+        self.0 & FLAG_LINE_BREAK != 0
     }
 
     #[inline]
     pub fn is_mandatory_break(self) -> bool {
-        self.flags & FLAG_MANDATORY_BREAK != 0
+        self.0 & FLAG_MANDATORY_BREAK != 0
     }
 
     #[inline]
     pub fn is_whitespace(self) -> bool {
-        self.flags & FLAG_WHITESPACE != 0
+        self.0 & FLAG_WHITESPACE != 0
     }
 
     #[inline]
     pub fn is_default_ignorable(self) -> bool {
-        self.flags & FLAG_DEFAULT_IGNORABLE != 0
+        self.0 & FLAG_DEFAULT_IGNORABLE != 0
     }
 
     #[inline]
     pub fn is_inline_object(self) -> bool {
-        self.flags & FLAG_INLINE_OBJECT != 0
+        self.0 & FLAG_INLINE_OBJECT != 0
     }
 
     #[inline]
     pub fn is_emoji(self) -> bool {
-        self.flags & FLAG_EMOJI != 0
+        self.0 & FLAG_EMOJI != 0
     }
 
     #[inline]
     pub fn is_soft_hyphen(self) -> bool {
-        self.flags & FLAG_SOFT_HYPHEN != 0
+        self.0 & FLAG_SOFT_HYPHEN != 0
     }
 
+    /// What both have: of every character of a stretch, when folded over
+    /// them from [`CharFlags::EVERY`].
     #[inline]
-    pub fn is_rtl(self) -> bool {
-        self.bidi_level & 1 != 0
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
+
+    /// Every flag, to fold [`CharFlags::and`] from.
+    pub const EVERY: Self = Self(u8::MAX);
+}
+
+/// A stretch of the text under one script and one embedding level: what
+/// Blink's `InlineItemSegment` (script) and an `InlineItem`'s bidi level are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisRun {
+    /// The byte of the text it ends before; it starts where the one before
+    /// it ends.
+    pub end: u32,
+    /// Resolved ISO 15924 script (UAX #24).
+    pub script: Script,
+    /// Resolved bidi embedding level (even = LTR, odd = RTL).
+    pub bidi_level: u8,
+}
+
+/// One character's record, as the analysis kept one for every character:
+/// the debug build still makes them, and checks what is kept in their place
+/// against them.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CharInfo {
+    byte_offset: u32,
+    script: Script,
+    bidi_level: u8,
+    flags: CharFlags,
+    is_word_boundary: bool,
 }
 
 /// Complete analysis of one paragraph of text.
+///
+/// Nothing in it is a record for each character: the flags are a byte for
+/// each byte of the text, a character's at its first byte, so that what
+/// reads a place in the text (a byte) reads its flags there, with no table
+/// from bytes to characters; scripts and levels change seldom, and are kept
+/// as the stretches they hold over.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextAnalysis {
     pub paragraph_level: u8,
     pub is_pure_ltr: bool,
-    pub chars: Vec<CharInfo>,
+    /// A character's flags at its first byte, and none at its other bytes.
+    flags: Vec<CharFlags>,
+    /// In order, to the text's end; none of an empty text.
+    runs: SmallVec<[AnalysisRun; 1]>,
+    /// The bytes UAX #29 words start at, in order: only when asked for
+    /// ([`AnalysisOptions::word_boundaries`]), which laying text out doesn't.
+    word_starts: Vec<u32>,
+    #[cfg(debug_assertions)]
+    chars: Vec<CharInfo>,
+}
+
+impl TextAnalysis {
+    /// The analyzed text's length in bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.flags.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.flags.is_empty()
+    }
+
+    /// The flags of the character that starts at `byte` of the text; none
+    /// inside a character or past the text.
+    #[inline]
+    pub fn flags(&self, byte: usize) -> CharFlags {
+        self.flags.get(byte).copied().unwrap_or_default()
+    }
+
+    /// The flags of every byte of the text: a character's at its first
+    /// byte, none at its others.
+    #[inline]
+    pub(crate) fn flags_of_bytes(&self) -> &[CharFlags] {
+        &self.flags
+    }
+
+    /// Whether a grapheme cluster starts at `byte`: one does at the text's
+    /// end.
+    #[inline]
+    pub fn starts_grapheme(&self, byte: usize) -> bool {
+        self.flags
+            .get(byte)
+            .is_none_or(|flags| flags.is_grapheme_start())
+    }
+
+    /// Where the grapheme cluster that has the character at `byte` ends: the
+    /// first start of one after `byte`, or `end`, which is after `byte` and
+    /// within the text.
+    #[inline]
+    pub fn grapheme_end(&self, byte: usize, end: usize) -> usize {
+        debug_assert!(byte < end && end <= self.flags.len());
+        // Most are a character of one byte: the next byte starts another.
+        let mut at = byte.saturating_add(1);
+        while at < end
+            && self
+                .flags
+                .get(at)
+                .is_some_and(|flags| !flags.is_grapheme_start())
+        {
+            at = at.saturating_add(1);
+        }
+        at
+    }
+
+    /// Whether a character in `bytes` is in an emoji presentation sequence.
+    #[inline]
+    pub fn has_emoji(&self, bytes: Range<usize>) -> bool {
+        self.flags
+            .get(bytes)
+            .is_some_and(|flags| flags.iter().any(|flags| flags.is_emoji()))
+    }
+
+    /// The stretches of one script and one embedding level, in order.
+    #[inline]
+    pub fn runs(&self) -> &[AnalysisRun] {
+        &self.runs
+    }
+
+    /// The stretch the character at `byte` is in; `None` past the text.
+    pub fn run_at(&self, byte: usize) -> Option<&AnalysisRun> {
+        let index = self.runs.partition_point(|run| run.end as usize <= byte);
+        self.runs.get(index)
+    }
+
+    /// Whether a UAX #29 word starts at `byte`: of no byte unless the text
+    /// was analyzed with [`AnalysisOptions::word_boundaries`].
+    pub fn is_word_boundary(&self, byte: usize) -> bool {
+        u32::try_from(byte).is_ok_and(|byte| self.word_starts.binary_search(&byte).is_ok())
+    }
+
+    /// Checks what is kept against a record for each character, the way the
+    /// analysis was kept before.
+    #[cfg(debug_assertions)]
+    fn debug_check(&self, text: &str) {
+        assert_eq!(self.flags.len(), text.len());
+        assert_eq!(self.chars.len(), text.chars().count());
+        let mut flagged = 0_usize;
+        for (info, (byte, _)) in self.chars.iter().zip(text.char_indices()) {
+            assert_eq!(info.byte_offset as usize, byte);
+            assert_eq!(self.flags(byte), info.flags, "at {byte} of {text:?}");
+            assert_eq!(self.is_word_boundary(byte), info.is_word_boundary);
+            let run = self.run_at(byte);
+            assert_eq!(
+                run.map(|run| (run.script, run.bidi_level)),
+                Some((info.script, info.bidi_level)),
+                "at {byte} of {text:?}"
+            );
+            flagged = flagged.saturating_add(usize::from(info.flags != CharFlags::default()));
+        }
+        // A grapheme cluster starts with the text.
+        assert!(text.is_empty() || self.flags(0).is_grapheme_start());
+        // Nothing is flagged inside a character.
+        assert_eq!(
+            self.flags
+                .iter()
+                .filter(|&&flags| flags != CharFlags::default())
+                .count(),
+            flagged
+        );
+        // The stretches are in order, to the text's end, and each as long
+        // as it can be.
+        assert!(self.runs.windows(2).all(|pair| pair[0].end < pair[1].end
+            && (pair[0].script, pair[0].bidi_level) != (pair[1].script, pair[1].bidi_level)));
+        assert_eq!(
+            self.runs.last().map(|run| run.end as usize),
+            (!text.is_empty()).then_some(text.len())
+        );
+    }
 }
 
 /// Reusable text analyzer carrying lookup counters for tests.
@@ -182,7 +339,7 @@ impl Analyzer {
             return TextAnalysis {
                 paragraph_level: u8::from(rtl),
                 is_pure_ltr: !rtl,
-                chars: Vec::new(),
+                ..TextAnalysis::default()
             };
         }
         self.find_line_breaks(text, options, char_line_breaks);
@@ -195,19 +352,33 @@ impl Analyzer {
         // segments its scripts.
         if options.base_direction != BaseDirection::Rtl
             && !options.word_boundaries
-            && let Some(chars) = plain_chars(text, &self.line_positions)
+            && let Some(flags) = plain_flags_of(text, &self.line_positions)
         {
             self.plain_texts = self.plain_texts.wrapping_add(1);
-            let analysis = TextAnalysis {
+            #[cfg_attr(
+                not(debug_assertions),
+                expect(unused_mut, reason = "the debug build's check fills it in")
+            )]
+            let mut analysis = TextAnalysis {
                 paragraph_level: 0,
                 is_pure_ltr: true,
-                chars,
+                flags,
+                runs: SmallVec::from_buf([AnalysisRun {
+                    end: u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    script: script::LATIN,
+                    bidi_level: 0,
+                }]),
+                ..TextAnalysis::default()
             };
-            debug_assert_eq!(
-                analysis,
-                self.analyze_each(text, options),
-                "a plain text isn't as its characters say: {text:?}"
-            );
+            #[cfg(debug_assertions)]
+            {
+                let each = self.analyze_each(text, options);
+                analysis.chars.clone_from(&each.chars);
+                assert_eq!(
+                    analysis, each,
+                    "a plain text isn't as its characters say: {text:?}"
+                );
+            }
             return analysis;
         }
         self.analyze_each(text, options)
@@ -289,7 +460,6 @@ impl Analyzer {
         let bidi = bidi::analyze_bidi(text, options.base_direction);
         let scripts = script::resolve_scripts(text);
         let emoji = emoji::scan_emoji_presentation(text);
-        let char_count = scripts.len();
 
         // A text of characters that are each a grapheme cluster of their own
         // (most are: Latin and its punctuation) isn't given to the segmenter,
@@ -308,7 +478,12 @@ impl Analyzer {
         let mut lb_idx: usize = 0;
 
         let ignorables = CodePointSetData::new::<DefaultIgnorableCodePoint>();
-        let mut chars = Vec::with_capacity(char_count);
+        let mut flags_of = vec![CharFlags::default(); text.len()];
+        let mut runs: SmallVec<[AnalysisRun; 1]> = SmallVec::new();
+        let mut word_starts = Vec::new();
+        let mut has_inline_object = false;
+        #[cfg(debug_assertions)]
+        let mut chars = Vec::with_capacity(scripts.len());
 
         for (char_idx, (byte_pos, ch)) in text.char_indices().enumerate() {
             let segmented = gb_iter.as_mut().map(|gb_iter| {
@@ -358,12 +533,9 @@ impl Analyzer {
                 lb_idx = lb_idx.wrapping_add(1);
             }
 
-            let mut flags: u16 = 0;
+            let mut flags: u8 = 0;
             if is_grapheme {
                 flags |= FLAG_GRAPHEME_START;
-            }
-            if is_word {
-                flags |= FLAG_WORD_BOUNDARY;
             }
             if is_line_break {
                 flags |= FLAG_LINE_BREAK;
@@ -383,6 +555,7 @@ impl Analyzer {
             }
             if ch == '\u{FFFC}' {
                 flags |= FLAG_INLINE_OBJECT;
+                has_inline_object = true;
             }
             if emoji[char_idx] {
                 flags |= FLAG_EMOJI;
@@ -392,11 +565,31 @@ impl Analyzer {
             }
 
             let byte_offset = u32::try_from(byte_pos).unwrap_or(u32::MAX);
+            let (script, bidi_level) = (scripts[char_idx], bidi.char_levels[char_idx]);
+            flags_of[byte_pos] = CharFlags(flags);
+            if is_word {
+                word_starts.push(byte_offset);
+            }
+            let continues = runs
+                .last()
+                .is_some_and(|run| run.script == script && run.bidi_level == bidi_level);
+            if !continues {
+                if let Some(last) = runs.last_mut() {
+                    last.end = byte_offset;
+                }
+                runs.push(AnalysisRun {
+                    end: u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    script,
+                    bidi_level,
+                });
+            }
+            #[cfg(debug_assertions)]
             chars.push(CharInfo {
                 byte_offset,
-                script: scripts[char_idx],
-                bidi_level: bidi.char_levels[char_idx],
-                flags,
+                script,
+                bidi_level,
+                flags: CharFlags(flags),
+                is_word_boundary: is_word,
             });
         }
 
@@ -404,33 +597,59 @@ impl Analyzer {
         // object (`U+FFFC`) is its own grapheme cluster and carries soft wrap
         // opportunities both before and after it, except adjacent to a
         // mandatory break.
+        if has_inline_object {
+            for (at, object) in text.match_indices('\u{FFFC}') {
+                flags_of[at].0 |= FLAG_GRAPHEME_START;
+                let before = text[..at].chars().next_back();
+                if before.is_some_and(|ch| {
+                    !flags_of[at.saturating_sub(ch.len_utf8())].is_mandatory_break()
+                }) {
+                    flags_of[at].0 |= FLAG_LINE_BREAK;
+                }
+                if let Some(next) = flags_of.get_mut(at.saturating_add(object.len())) {
+                    next.0 |= FLAG_GRAPHEME_START;
+                    if !next.is_mandatory_break() {
+                        next.0 |= FLAG_LINE_BREAK;
+                    }
+                }
+            }
+        }
+        // The same of the records, by where each is among them.
+        #[cfg(debug_assertions)]
         for i in 0..chars.len() {
-            if !chars[i].is_inline_object() {
+            if !chars[i].flags.is_inline_object() {
                 continue;
             }
-            chars[i].flags |= FLAG_GRAPHEME_START;
-            if i > 0 && !chars[i.saturating_sub(1)].is_mandatory_break() {
-                chars[i].flags |= FLAG_LINE_BREAK;
+            chars[i].flags.0 |= FLAG_GRAPHEME_START;
+            if i > 0 && !chars[i.saturating_sub(1)].flags.is_mandatory_break() {
+                chars[i].flags.0 |= FLAG_LINE_BREAK;
             }
             if let Some(next) = chars.get_mut(i.saturating_add(1)) {
-                next.flags |= FLAG_GRAPHEME_START;
-                if !next.is_mandatory_break() {
-                    next.flags |= FLAG_LINE_BREAK;
+                next.flags.0 |= FLAG_GRAPHEME_START;
+                if !next.flags.is_mandatory_break() {
+                    next.flags.0 |= FLAG_LINE_BREAK;
                 }
             }
         }
 
-        TextAnalysis {
+        let analysis = TextAnalysis {
             paragraph_level: bidi.paragraph_level,
             is_pure_ltr: bidi.is_pure_ltr,
+            flags: flags_of,
+            runs,
+            word_starts,
+            #[cfg(debug_assertions)]
             chars,
-        }
+        };
+        #[cfg(debug_assertions)]
+        analysis.debug_check(text);
+        analysis
     }
 }
 
 /// The flags of each ASCII character in a plain text, but for the line break
 /// opportunity before it and a line feed's after a carriage return.
-const PLAIN_ASCII: [u16; 0x80] = {
+const PLAIN_ASCII: [u8; 0x80] = {
     let mut flags = [FLAG_GRAPHEME_START; 0x80];
     flags[0x09] |= FLAG_WHITESPACE;
     flags[0x0A] |= FLAG_WHITESPACE | FLAG_MANDATORY_BREAK;
@@ -451,7 +670,7 @@ const PLAIN_ASCII: [u16; 0x80] = {
 /// that makes a text other than left to right throughout (which leaves out
 /// the embeddings and overrides, U+202A to U+202E). Whole blocks: up to Latin
 /// Extended-B, and General Punctuation from the dashes to U+204E.
-fn plain_flags(ch: char) -> Option<u16> {
+fn plain_flags(ch: char) -> Option<u8> {
     Some(match ch {
         '\u{85}' | '\u{2028}' | '\u{2029}' => {
             FLAG_GRAPHEME_START | FLAG_WHITESPACE | FLAG_MANDATORY_BREAK
@@ -465,12 +684,12 @@ fn plain_flags(ch: char) -> Option<u16> {
     })
 }
 
-/// The characters of `text` if it is a plain one (see [`plain_flags`]), with
-/// its line break opportunities at `line_breaks`: what the passes over a text
-/// find of such a one, in one.
-fn plain_chars(text: &str, line_breaks: &[usize]) -> Option<Vec<CharInfo>> {
+/// The flags of `text`'s characters, a byte for each of its bytes, if it is
+/// a plain one (see [`plain_flags`]), with its line break opportunities at
+/// `line_breaks`: what the passes over a text find of such a one, in one.
+fn plain_flags_of(text: &str, line_breaks: &[usize]) -> Option<Vec<CharFlags>> {
     let bytes = text.as_bytes();
-    let mut chars = Vec::with_capacity(text.chars().count());
+    let mut flags_of = Vec::with_capacity(bytes.len());
     let mut line_breaks = line_breaks.iter().copied();
     let mut next_break = line_breaks.next();
     let mut after_carriage_return = false;
@@ -492,16 +711,15 @@ fn plain_chars(text: &str, line_breaks: &[usize]) -> Option<Vec<CharInfo>> {
             flags |= FLAG_LINE_BREAK;
             next_break = line_breaks.next();
         }
-        chars.push(CharInfo {
-            byte_offset: u32::try_from(at).unwrap_or(u32::MAX),
-            script: script::LATIN,
-            bidi_level: 0,
-            flags,
-        });
+        flags_of.push(CharFlags(flags));
         at = at.saturating_add(length);
+        // A character's other bytes have none.
+        if length > 1 {
+            flags_of.resize(at, CharFlags::default());
+        }
     }
     debug_assert!(next_break.is_none(), "an opportunity inside a character");
-    Some(chars)
+    Some(flags_of)
 }
 
 /// Whether `ch` is a grapheme cluster of its own wherever it is among such
@@ -609,6 +827,13 @@ mod tests {
 
     use super::*;
 
+    /// The bytes of the text a line may break before.
+    fn breaks(analysis: &TextAnalysis) -> Vec<usize> {
+        (0..analysis.len())
+            .filter(|&at| analysis.flags(at).is_line_break_opportunity())
+            .collect()
+    }
+
     #[test]
     fn the_characters_alone_in_their_grapheme_are_by_the_data() {
         let breaks = CodePointMapData::<GraphemeClusterBreak>::new();
@@ -635,17 +860,18 @@ mod tests {
         // And the segmenter says so, of all of them in one text: every
         // character starts a cluster.
         let analysis = Analyzer::new().analyze(&all, AnalysisOptions::default());
-        assert!(analysis.chars.iter().all(|info| info.is_grapheme_start()));
+        assert!(
+            all.char_indices()
+                .all(|(at, _)| analysis.flags(at).is_grapheme_start())
+        );
     }
 
     #[test]
     fn a_line_feed_stays_with_its_carriage_return() {
         let starts = |text: &str| -> Vec<bool> {
-            Analyzer::new()
-                .analyze(text, AnalysisOptions::default())
-                .chars
-                .iter()
-                .map(|info| info.is_grapheme_start())
+            let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());
+            text.char_indices()
+                .map(|(at, _)| analysis.flags(at).is_grapheme_start())
                 .collect()
         };
         assert_eq!(
@@ -697,7 +923,7 @@ mod tests {
         assert_eq!(count, 0x250 + 0x1A + 0x20);
         let (analysis, was_plain) = analyzed(&mut analyzer, &all, BaseDirection::Ltr);
         assert!(was_plain);
-        assert_eq!(analysis.chars.len(), count);
+        assert_eq!(analysis.len(), all.len());
         // And in the other order, for what a character is after another.
         let reversed: String = all.chars().rev().collect();
         assert!(analyzed(&mut analyzer, &reversed, BaseDirection::Ltr).1);
@@ -754,8 +980,9 @@ mod tests {
             },
         );
         assert_eq!(analyzer.plain_texts(), 0);
-        let boundaries: Vec<bool> = words.chars.iter().map(|c| c.is_word_boundary()).collect();
+        let boundaries: Vec<bool> = (0..5).map(|at| words.is_word_boundary(at)).collect();
         assert_eq!(boundaries, [true, false, true, true, false]);
+        assert!(!words.is_word_boundary(5));
 
         assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Auto).1);
         assert!(analyzed(&mut analyzer, "ab cd", BaseDirection::Ltr).1);
@@ -769,58 +996,73 @@ mod tests {
         let text = "\u{E9}\u{2014} b\u{AD}c\u{A0}d\r\ne\n\rf\u{2028}g\u{85}h\u{202F}\ti";
         let (analysis, was_plain) = analyzed(&mut analyzer, text, BaseDirection::Ltr);
         assert!(was_plain);
-        let chars = &analysis.chars;
-        let offsets: Vec<u32> = chars.iter().map(|c| c.byte_offset).collect();
-        let expected: Vec<u32> = text
-            .char_indices()
-            .map(|(at, _)| u32::try_from(at).unwrap())
-            .collect();
-        assert_eq!(offsets, expected);
-        assert!(chars.iter().all(|c| c.bidi_level == 0));
-        assert!(chars.iter().all(|c| c.script == script::LATIN));
-        assert!(chars.iter().all(|c| !c.is_emoji() && !c.is_inline_object()));
-        assert!(chars.iter().all(|c| !c.is_word_boundary()));
-        let of = |flag: fn(CharInfo) -> bool| -> String {
+        // A byte of flags for each byte of the text, a character's at its
+        // first: none inside one.
+        assert_eq!(analysis.len(), text.len());
+        assert!(
+            (0..text.len())
+                .filter(|&at| !text.is_char_boundary(at))
+                .all(|at| analysis.flags(at) == CharFlags::default())
+        );
+        assert_eq!(analysis.flags(text.len()), CharFlags::default());
+        // One stretch of one script and level, to the text's end.
+        assert_eq!(
+            analysis.runs(),
+            [AnalysisRun {
+                end: u32::try_from(text.len()).unwrap(),
+                script: script::LATIN,
+                bidi_level: 0,
+            }]
+        );
+        assert_eq!(analysis.run_at(text.len() - 1), analysis.runs().first());
+        assert_eq!(analysis.run_at(text.len()), None);
+        let flags = || text.char_indices().map(|(at, _)| analysis.flags(at));
+        assert!(flags().all(|c| !c.is_emoji() && !c.is_inline_object()));
+        assert!(!analysis.has_emoji(0..text.len()));
+        assert!((0..text.len()).all(|at| !analysis.is_word_boundary(at)));
+        let of = |flag: fn(CharFlags) -> bool| -> String {
             text.chars()
-                .zip(chars)
-                .filter(|&(_, &info)| flag(info))
+                .zip(flags())
+                .filter(|&(_, flags)| flag(flags))
                 .map(|(ch, _)| ch)
                 .collect()
         };
         assert_eq!(
-            of(CharInfo::is_whitespace),
+            of(CharFlags::is_whitespace),
             " \u{A0}\r\n\n\r\u{2028}\u{85}\u{202F}\t"
         );
-        assert_eq!(of(CharInfo::is_mandatory_break), "\r\n\n\r\u{2028}\u{85}");
-        assert_eq!(of(CharInfo::is_soft_hyphen), "\u{AD}");
-        assert_eq!(of(CharInfo::is_default_ignorable), "\u{AD}");
+        assert_eq!(of(CharFlags::is_mandatory_break), "\r\n\n\r\u{2028}\u{85}");
+        assert_eq!(of(CharFlags::is_soft_hyphen), "\u{AD}");
+        assert_eq!(of(CharFlags::is_default_ignorable), "\u{AD}");
         // Every character starts a cluster but the line feed after the
         // first carriage return: the one after the second is before it.
-        let starts: Vec<usize> = (0..chars.len())
-            .filter(|&i| !chars[i].is_grapheme_start())
+        let starts: Vec<usize> = text
+            .char_indices()
+            .enumerate()
+            .filter(|&(_, (at, _))| !analysis.flags(at).is_grapheme_start())
+            .map(|(index, _)| index)
             .collect();
         assert_eq!(starts, [9]);
         // Before the dash, after the space, the soft hyphen, each mandatory
         // break and the tab.
-        let breaks: Vec<u32> = chars
-            .iter()
-            .filter(|c| c.is_line_break_opportunity())
-            .map(|c| c.byte_offset)
-            .collect();
-        assert_eq!(breaks, [2, 6, 9, 15, 17, 18, 22, 25, 30]);
+        assert_eq!(breaks(&analysis), [2, 6, 9, 15, 17, 18, 22, 25, 30]);
+        // A grapheme cluster ends where the next starts: the line feed's
+        // carriage return (byte 13) has it; and no further than asked.
+        assert_eq!(analysis.grapheme_end(0, text.len()), 2);
+        assert_eq!(analysis.grapheme_end(2, text.len()), 5);
+        assert_eq!(analysis.grapheme_end(13, text.len()), 15);
+        assert_eq!(analysis.grapheme_end(13, 14), 14);
+        assert_eq!(
+            analysis.grapheme_end(text.len() - 1, text.len()),
+            text.len()
+        );
+        assert!(analysis.starts_grapheme(13) && !analysis.starts_grapheme(14));
+        assert!(!analysis.starts_grapheme(1) && analysis.starts_grapheme(text.len()));
     }
 
     #[test]
     fn a_plain_text_takes_its_breaks_under_each_rule() {
         let mut analyzer = Analyzer::new();
-        let breaks = |analysis: &TextAnalysis| -> Vec<u32> {
-            analysis
-                .chars
-                .iter()
-                .filter(|c| c.is_line_break_opportunity())
-                .map(|c| c.byte_offset)
-                .collect()
-        };
         let break_all = AnalysisOptions {
             line_break: LineBreakRule::BreakAll,
             ..AnalysisOptions::default()
@@ -862,7 +1104,8 @@ mod tests {
             );
             assert_eq!(analysis.paragraph_level, level);
             assert_eq!(analysis.is_pure_ltr, level == 0);
-            assert!(analysis.chars.is_empty());
+            assert!(analysis.is_empty() && analysis.runs().is_empty());
+            assert_eq!(analysis.run_at(0), None);
         }
         assert_eq!(analyzer.line_breaks_looked_up(), (0, 0));
         assert_eq!(analyzer.plain_texts(), 0);
@@ -870,11 +1113,11 @@ mod tests {
 
     #[test]
     fn characters_ignored_by_default_are_flagged_outside_ascii_alone() {
-        let analysis = Analyzer::new().analyze("a\u{AD}\u{200B}b", AnalysisOptions::default());
-        let flagged: Vec<bool> = analysis
-            .chars
-            .iter()
-            .map(|info| info.is_default_ignorable())
+        let text = "a\u{AD}\u{200B}b";
+        let analysis = Analyzer::new().analyze(text, AnalysisOptions::default());
+        let flagged: Vec<bool> = text
+            .char_indices()
+            .map(|(at, _)| analysis.flags(at).is_default_ignorable())
             .collect();
         assert_eq!(flagged, [false, true, true, false]);
     }

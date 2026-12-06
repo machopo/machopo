@@ -14,8 +14,8 @@
 | 4c. 一行的 run 和 fragment | ✅ | 2026-12-06 |
 | 4d. 真的排版時不必要的內容寬度 | ✅ | 2026-12-06 |
 | 5a. 位置換成文字位移 | ✅ | 2026-12-06 |
-| 5b. 分析的結果不建每個字元一筆 | 🚧 | |
-| 5c. glyph 一筆 8 byte、cluster 不另外存 | | |
+| 5b. 分析的結果不建每個字元一筆 | ✅ | 2026-12-06 |
+| 5c. glyph 一筆 8 byte、cluster 不另外存 | 🚧 | |
 | 5d. text node 的字元表照範圍存 | | |
 | 5e. 收尾：拿掉舊的表；整套量測 | | |
 
@@ -404,3 +404,65 @@ TipTap 對 Chrome（46.1 ms）是 1.23 倍（4a 做完時 1.41 倍）。
 
 **跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer -p ui -p dom_api`（1469 個通過）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-pseudo css/selectors editing selection svg/text html/canvas`（52249 個檢查），都沒有非預期的。
 
+### 第 5 段 5b：分析的結果不建每個字元一筆（2026-12-06，Linux x86_64）
+
+`TextAnalysis` 不再有每個字元一筆 12 byte 的 `CharInfo`：
+
+- **旗標**是文字的每個 byte 對一個 byte（`CharFlags`：grapheme 的開頭、斷行機會、強制換行、空白、可忽略、inline object、emoji、soft hyphen，剛好 8 個 bit），字元的在它第一個 byte，其餘的是 0。讀某個 byte 位移的旗標就是取那一格。
+- **script 和 bidi level** 是它們延續的範圍（`AnalysisRun`：結束的 byte、script、level；簡單的文字只有一個，放在 `SmallVec` 裡不另外配置）。
+- **UAX #29 的 word 開頭**放不進那個 byte，另外存成排好序的 byte 位移：只有 `word_boundaries` 要求時才算，排版從來不要求（只有測試用）。
+- shaping 裡原本用「第幾個字元」定址的地方都換成 byte 位移：`itemize`、整段 shaping 的 grapheme 迴圈、字詞的切法（`WordRanges`）、把 shaper 的 glyph 做成 cluster（給 shaper 的 cluster 值從 run 裡第幾個字元換成 run 裡的 byte 位移）、字詞快取（`WordRun` 不存字元數）。`ShapedCluster` 和 `ShapedRun` 的 `char_range` 拿掉（`ShapedCluster` 32 → 24 byte）。
+- debug build 另外建每個字元一筆的紀錄，建好時整份比對（「已決定的事項」第 19 條改了比對的方式和原因）。
+
+**和原本不同的行為**（一處）：`ShapedText::bidi_level_at` 給字元中間的 byte 時，原本回答「下一個字元」的 level，現在是「這個字元」的。唯一的呼叫者（`layout` 準備行內內容時問 tag 所在的位置）給的都是字元的邊界，結果不變。
+
+**量測**（都對 5a 的 `a1fd153e`）：
+
+| | 5a | 5b | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against a1fd153e --runs 9`，ms，中位數和四分位） | 56.6（56.3–57.0） | 55.9（55.6–56.4） | −1.1% |
+| TodoMVC-Preact-Complex-DOM | 14.7（14.5–14.8） | 14.8（14.5–15.0） | +0.3% |
+| Editor-TipTap 的 renderer 記憶體尖峰 | 324 MB | 294 MB | −30 MB |
+| Editor-TipTap，取樣各 2 次：cycles 的樣本 | 2904.5 | 2877 | −0.9% |
+| 同上，指令數的樣本 | 7324 | 7157.5 | −2.3% |
+
+TipTap 的計時前一次量（同樣的程式，只差 `grapheme_end` 的寫法）是 56.8（56.6–57.3）→ 55.9（55.4–56.3），−1.7%。取樣上 `shape_words` 自身的指令 601 → 458。
+
+非 Latin 的六頁（`bench.py blink-perf --pages … --against a1fd153e --runs 5`，中位數和範圍）：
+
+| 頁 | 單位 | 5a | 5b | |
+| --- | --- | ---: | ---: | ---: |
+| `layout/ArabicLineLayout.html` | runs/s | 874.5（872.8–876.4） | 874.8（873.0–876.6） | 0.0% |
+| `layout/hindi-line-layout.html` | runs/s | 1494.9（1492.1–1497.0） | 1493.9（1489.8–1497.0） | −0.1% |
+| `layout/japanese-kokoro-insert.html` | ms | 26.2（26.1–26.4） | 26.7（26.5–26.8） | +1.9% |
+| `layout/character_fallback.html` | ms | 4.5（4.1–5.2） | 4.5（4.0–5.2） | −2.2% |
+| `layout/latin-ebook.html` | ms | 91.2（90.9–91.4） | 91.1（90.7–91.5） | −0.1% |
+| `layout/line-layout.html` | runs/s | 1365.7（1362.0–1368.6） | 1372.3（1370.8–1375.5） | +0.5% |
+
+- **日文那一頁**三次比較（程式略有不同）是 −0.2%、+0.8%、+1.9%。最後一版用 `perf record` 逐函式比：指令數的樣本 29747 對 29778（相同），cycles 10115 對 10301（+1.8%），多的散在和這一步無關的函式（`FontRef::table_data`、釋放 `SharedTextRun`、`TextSource::index_from`、`try_line`），這一步改的函式不在裡面。當成 build 之間的差別記著，5c 換 glyph 的存法時再量。旗標照 byte 存的代價在這裡看得到：三個 byte 的字元，找下一個 grapheme 的開頭要多看兩格。
+- **和早上量的基準不能直接比**：同一份 5a，早上對 Chrome 量是 928／1579／1420 runs/s（Arabic／Hindi／line-layout），現在是 874／1495／1366。之後一律用 `--against` 兩版輪流量。
+
+**做了三版才到這些數字**（量測找到的，測試和 mutation test 都看不出來）：
+
+1. 第一版的 `itemize` 每個 grapheme 切一段字串數字元（為了查每個字元的樣式索引）。TipTap 的文字都帶逐字元的樣式，取樣上 `shape_with_line_breaks` 自身的指令 559.5 → 785.5，整體指令數 +0.5%。改成一趟走過 byte（不切字串、不數），單一 run、沒有逐字元樣式、沒有 box 的文字直接是一個 segment（debug build 和走一趟的結果比對）：指令數 −2.3%。
+2. 第二版 latin-ebook 慢 0.9%（91.1 → 91.9 ms，範圍不重疊），但指令數少 2%。cycles 的差在 `shape_segment_whole`（+10%）：每個 grapheme 問一次 `grapheme_end`，原本的寫法每次建一個 slice 的 iterator。改成直接往後看的迴圈：−0.1%。
+3. 同時把「cluster 後面是不是 grapheme 的結尾」改成先看旗標、遇到可忽略的字元才解碼。
+
+**發現**：
+
+- **latin-ebook 沒有走字詞快取**：這頁（每次改字型大小、重排整本書）的指令約三成在 `cluster_coverage`、`FontSelector::select` 和 charmap，是 `shape_segment_whole` 逐個 grapheme 選字型，不是一個字一個字 shaping。為什麼它的 segment 不能切成字（字型有跨空白的規則、文字裡有 tab，或別的）還沒查。它比 Chrome 慢 2.13 倍，這是最可能的原因；和這一步無關，另外處理。
+- 準備段落快取的 key 時逐個字元掃樣式索引（`CacheKey::new`）在 TipTap 的取樣上約佔 `shape_with_line_breaks` 自身的兩成：`ShapeInput::char_style_indices` 是每個字元一格。5d 把 `layout` 的表改成照範圍存時，這個輸入一起改成範圍。
+- 文字的第一個字元一定是 grapheme 的開頭（UAX #29 的 GB1）：`itemize` 原本為它寫的條件是多餘的，拿掉、改成 debug build 的檢查。
+- inline object 前一個字元是強制換行時「不加斷行機會」的那個條件，實際上沒有作用：強制換行之後 UAX #14 本來就給一個斷行機會。沒有動它。
+
+**新的測試**（`text`）：
+
+- `analysis.rs`：`scripts_and_levels_are_the_stretches_they_hold_over`（Latin、Hebrew、Han 混著時 run 的結尾、script 和 level，包括只有 level 變、只有 script 變；每個 byte 在哪個 run、文字結尾沒有；emoji 在哪些 byte 的範圍裡）；`analyzer_flags_special_characters` 補上兩個 byte 的字元之後的 inline object、object 後面的 mark、prepend 之後的 object、文字開頭的 object。
+- `analysis` 的單元測試：簡單的文字每個 byte 一格、字元中間和文字之外沒有旗標、只有一個 run、`grapheme_end` 和 `starts_grapheme` 在 CR LF 和文字結尾的答案。
+- `shape_words.rs`：字詞快取的上限照字元不照 byte（32 個字元 48 byte 的留著、34 個的不留）；逐字元的樣式照字元查（前面有兩個「字母加 mark」的 grapheme）；有 emoji 的 segment 不切成字；emoji 用 emoji family 的字型、自己一個 run。
+- `shape_words_space.rs`：空白前面是兩個 byte 的字元時不算 mark；多個字元的 cluster（空白加 mark 的 ligature、soft hyphen 加字母的 ligature）的旗標照全部字元和最後一個字元。測試用的字型多一個可以指定的字元（`Rules::also`）。
+- `shape_read.rs`：字元中間的 byte 的 level 是那個字元的。
+
+**mutation test**（`mutants-5b.toml`，40 條）：全部抓到（一部分是 debug build 的比對抓的）。第一次跑 34 條漏 9 條，都補了測試：inline object 自己是一個 grapheme（要 prepend 字元才分得出來）；樣式照 byte 或照 grapheme 查（兩條）；有 emoji 的 segment 也切成字、emoji 不問 emoji 字型（兩條，原本就沒有 shaping 這一層的測試，測試字型沒有 emoji）；空白前一個字元往回一個 byte 找；cluster 的空白／可忽略／soft hyphen 只看第一個字元（三條，要多個字元的 cluster）。改寫 `itemize` 之後又漏 1 條（文字開頭不是 grapheme 的開頭），是上面那個多餘的條件。沒放進清單的等價變異：「單一 segment 的捷徑永遠不走」（結果相同、只是慢，debug build 有比對）；`WordRanges` 對字元中間的 byte 也問一次（沒有旗標、也不是空白，什麼都不改，所以迴圈不檢查字元的邊界）。
+
+**跑過的檢查**：`cargo test -p text -p layout -p paint -p renderer -p ui -p dom_api`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項、`test.py reftest`（168 個）、`test.py wpt css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-pseudo css/selectors editing selection svg/text html/canvas`（52249 個檢查），都沒有非預期的。

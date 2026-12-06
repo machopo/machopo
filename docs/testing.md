@@ -84,7 +84,8 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 記住的第一個可用字型（`text` 的 `FontContext::first_available_font`） | 用了記住的答案時，也跑一次 query，比對 family、字型、index 和 synthesis |
 | 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`、`selected_font_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
-| 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_chars`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
+| 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_flags_of`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
+| 文字分析的結果怎麼存（`text` 的 `TextAnalysis`：每個 byte 一個旗標 byte、script 和 level 的範圍） | 一趟一趟分析時，也建每個字元一筆的紀錄，建好時整份比對：每個字元的旗標、script、level、word 的開頭相同，字元中間的 byte 沒有旗標，範圍照順序、到文字結尾、相鄰的不相同 |
 | 文字 fragment 共用的紀錄留給之後的 layout（`layout` 的 `InlineContent::shared_run`） | 用了留著的那一份時，也照現在的 shaped text、字型和樣式重做一份，比對內容相同 |
 | 從文字裡的位置找到 cluster（`text` 的 `ShapedText::index_of`：先驗證位置帶的提示，不對才按比例估、在誤差裡找） | 每次查都和整張表的二分搜尋比對；每段文字 shaping 完檢查位置依賴的前提（cluster 照 byte 的順序、互不重疊，每個 run 的 cluster 在它自己的 byte 範圍裡，run 也照順序） |
 | 行內內容裡一段普通的 cluster 一次處理（`layout` 的 `InlineLayout::try_line`、`compute_content_widths`） | 每一行、每次量內容寬度也逐個 cluster 走一遍，比對排出來的行（斷在哪、寬度、行高、每一段）和兩個寬度完全相同；沒有 atomic inline 的內容只走一遍就得到兩個寬度時，也照 max-content 再走一遍比對 |

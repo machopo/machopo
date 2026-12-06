@@ -65,12 +65,11 @@ pub(crate) struct ShapedWord<'a> {
 
 /// One single-font run within a cached shaped word. Its glyphs and clusters
 /// are as a shaped text holds them, scaled and flagged, with the clusters'
-/// ranges from the run's own first byte, character and glyph: a word met
-/// again is copied into the text it is in.
+/// ranges from the run's own first byte and glyph: a word met again is
+/// copied into the text it is in.
 pub(crate) struct WordRun {
     pub(crate) font: SelectedFont,
     pub(crate) bytes: usize,
-    pub(crate) chars: usize,
     pub(crate) glyphs: Range<usize>,
     pub(crate) clusters: Range<usize>,
     pub(crate) coords: Box<[i16]>,

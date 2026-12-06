@@ -1,0 +1,269 @@
+# Mutation test of the analysis kept as a byte of flags for each byte of the
+# text and the stretches of one script and level, and of shaping reading it
+# by the byte:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-5b.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "text", "-p", "layout"]
+timeout = 900
+
+[[mutant]]
+name = "analysis: no grapheme cluster starts at the text's end"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            .is_none_or(|flags| flags.is_grapheme_start())'''
+to = '''            .is_some_and(|flags| flags.is_grapheme_start())'''
+
+[[mutant]]
+name = "analysis: a grapheme cluster ends a byte late"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        let mut at = byte.saturating_add(1);
+        while at < end'''
+to = '''        let mut at = byte.saturating_add(2);
+        while at < end'''
+
+[[mutant]]
+name = "analysis: a grapheme cluster goes on to the end asked"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                .is_some_and(|flags| !flags.is_grapheme_start())
+        {'''
+to = '''                .is_some_and(|_| true)
+        {'''
+
+[[mutant]]
+name = "analysis: a grapheme cluster goes on past the end asked"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        while at < end
+            && self'''
+to = '''        while self'''
+
+[[mutant]]
+name = "analysis: no bytes have an emoji"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            .is_some_and(|flags| flags.iter().any(|flags| flags.is_emoji()))'''
+to = '''            .is_some_and(|_| false)'''
+
+[[mutant]]
+name = "analysis: a byte at a stretch's end is in it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        let index = self.runs.partition_point(|run| run.end as usize <= byte);'''
+to = '''        let index = self.runs.partition_point(|run| (run.end as usize) < byte);'''
+
+[[mutant]]
+name = "analysis: a word starts where none was found"
+file = "crates/text/src/analysis/mod.rs"
+from = '''self.word_starts.binary_search(&byte).is_ok())'''
+to = '''self.word_starts.binary_search(&byte).is_err())'''
+
+[[mutant]]
+name = "analysis: every character is a stretch of its own"
+file = "crates/text/src/analysis/mod.rs"
+from = '''            if !continues {'''
+to = '''            if true {'''
+
+[[mutant]]
+name = "analysis: a stretch isn't ended where the next starts"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                    last.end = byte_offset;'''
+to = '''                    let _ = &last;'''
+
+[[mutant]]
+name = "analysis: a word's start isn't kept"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                word_starts.push(byte_offset);'''
+to = '''                let _ = &word_starts;'''
+
+[[mutant]]
+name = "analysis: what follows an inline object is a byte after it"
+file = "crates/text/src/analysis/mod.rs"
+from = '''flags_of.get_mut(at.saturating_add(object.len()))'''
+to = '''flags_of.get_mut(at.saturating_add(1))'''
+
+[[mutant]]
+name = "analysis: an inline object starts no grapheme cluster of its own"
+file = "crates/text/src/analysis/mod.rs"
+from = '''                flags_of[at].0 |= FLAG_GRAPHEME_START;'''
+to = '''                let _ = at;'''
+
+[[mutant]]
+name = "analysis: a plain text's longer character has no bytes of its own"
+file = "crates/text/src/analysis/mod.rs"
+from = '''        if length > 1 {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "itemize: a segment's script and level are the stretch before's"
+file = "crates/text/src/shape/mod.rs"
+from = '''        while run.end as usize <= byte_start'''
+to = '''        while (run.end as usize) < byte_start'''
+
+[[mutant]]
+name = "itemize: the stretches aren't gone along"
+file = "crates/text/src/shape/mod.rs"
+from = '''            run = next;'''
+to = '''            let _ = next;'''
+
+[[mutant]]
+name = "itemize: a style is looked up by the byte"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let char_idx = char_pos;'''
+to = '''        let char_idx = byte_start;'''
+
+[[mutant]]
+name = "itemize: a byte inside a character counts as a character"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if byte & 0xC0 == 0x80 {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "itemize: a style is looked up by the grapheme cluster"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let char_idx = char_pos;
+        char_pos = char_pos.wrapping_add(1);
+        // The text's first character starts one.
+        if !flags.is_grapheme_start() {
+            continue;
+        }'''
+to = '''        let char_idx = char_pos;
+        if !flags.is_grapheme_start() {
+            continue;
+        }
+        char_pos = char_pos.wrapping_add(1);'''
+
+[[mutant]]
+name = "itemize: a segment goes on over the ones after it"
+file = "crates/text/src/shape/mod.rs"
+from = '''                last.byte_range.end = byte_start;'''
+to = '''                let _ = &last;'''
+
+[[mutant]]
+name = "itemize: a text with a style for each character is one segment"
+file = "crates/text/src/shape/mod.rs"
+from = '''    if let [run] = analysis.runs()
+        && char_style_indices.is_empty()'''
+to = '''    if let [run] = analysis.runs()'''
+
+[[mutant]]
+name = "itemize: a text with a box in it is one segment"
+file = "crates/text/src/shape/mod.rs"
+from = '''        && char_style_indices.is_empty()
+        && out_of_flow_boxes.is_empty()'''
+to = '''        && char_style_indices.is_empty()'''
+
+[[mutant]]
+name = "shape: a glyph's cluster is which character it is"
+file = "crates/text/src/shape/mod.rs"
+from = '''        for (i, ch) in run_text.char_indices() {'''
+to = '''        for (i, ch) in run_text.chars().enumerate() {'''
+
+[[mutant]]
+name = "shape: a segment with an emoji is split into words"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let has_emoji = shaped.analysis.has_emoji(seg.byte_range.clone());'''
+to = '''        let has_emoji = false;'''
+
+[[mutant]]
+name = "shape: no grapheme cluster asks for an emoji font"
+file = "crates/text/src/shape/mod.rs"
+from = '''        selector.configure(style.families, style.attributes(), first.is_emoji());'''
+to = '''        selector.configure(style.families, style.attributes(), false);'''
+
+[[mutant]]
+name = "words: an ignorable is looked for a byte on"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let ignorable = if self.word.space && analysis.flags(byte).is_default_ignorable() {'''
+to = '''        let ignorable = if self.word.space && analysis.flags(byte.saturating_add(1)).is_default_ignorable() {'''
+
+[[mutant]]
+name = "words: the character before a space is a byte before it"
+file = "crates/text/src/shape/mod.rs"
+from = '''                    .flags(byte.saturating_sub(before.len_utf8()))'''
+to = '''                    .flags(byte.saturating_sub(1))'''
+
+[[mutant]]
+name = "words: a word is kept by its bytes alone"
+file = "crates/text/src/shape/mod.rs"
+from = '''word_text.len() <= MAX_WORD_CHARS || word_text.chars().count() <= MAX_WORD_CHARS;'''
+to = '''word_text.len() <= MAX_WORD_CHARS;'''
+
+[[mutant]]
+name = "words: a word of many bytes is kept whatever its characters"
+file = "crates/text/src/shape/mod.rs"
+from = '''word_text.len() <= MAX_WORD_CHARS || word_text.chars().count() <= MAX_WORD_CHARS;'''
+to = '''word_text.len() <= MAX_WORD_CHARS || word_text.chars().count() <= MAX_WORD_CHARS.saturating_add(2);'''
+
+[[mutant]]
+name = "words: a space with a mark after it is a space alone"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let space_marks = space && word_text.len() > 1;'''
+to = '''        let space_marks = false;'''
+
+[[mutant]]
+name = "words: a word's graphemes are looked for past the word"
+file = "crates/text/src/shape/mod.rs"
+from = '''            let g_end = runs.shaped.analysis.grapheme_end(g_start, word_bytes.end);'''
+to = '''            let g_end = word_bytes.end;'''
+
+[[mutant]]
+name = "clusters: a byte inside a character counts for what all of a cluster's are"
+file = "crates/text/src/shape/mod.rs"
+from = '''            if text.is_char_boundary(at) {
+                last = analysis.flags(at);'''
+to = '''            if true {
+                last = analysis.flags(at);'''
+
+[[mutant]]
+name = "clusters: a cluster is whitespace by its first character"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if every.is_whitespace() {'''
+to = '''        if first.is_whitespace() {'''
+
+[[mutant]]
+name = "clusters: a cluster is ignorable by its first character"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if every.is_default_ignorable() {'''
+to = '''        if first.is_default_ignorable() {'''
+
+[[mutant]]
+name = "clusters: a soft hyphen is a cluster's first character"
+file = "crates/text/src/shape/mod.rs"
+from = '''        if last.is_soft_hyphen() {'''
+to = '''        if first.is_soft_hyphen() {'''
+
+[[mutant]]
+name = "clusters: the text's last cluster ends no grapheme cluster"
+file = "crates/text/src/shape/mod.rs"
+from = '''        let ends_grapheme = analysis.starts_grapheme(next);'''
+to = '''        let ends_grapheme = analysis.flags(next).is_grapheme_start();'''
+
+[[mutant]]
+name = "clusters: an ignorable after a cluster isn't looked past"
+file = "crates/text/src/shape/mod.rs"
+from = '''            if flags.is_grapheme_start() || !flags.is_default_ignorable() {
+                break;
+            }'''
+to = '''            if true {
+                break;
+            }'''
+
+[[mutant]]
+name = "read: a run's first character is the byte after its start"
+file = "crates/text/src/shape/read.rs"
+from = '''        let first = self.analysis.flags(run.text_range.start);'''
+to = '''        let first = self.analysis.flags(run.text_range.start.saturating_add(1));'''
+
+[[mutant]]
+name = "read: a byte's level is the paragraph's"
+file = "crates/text/src/shape/read.rs"
+from = '''            .map_or(self.analysis.paragraph_level, |run| run.bidi_level)'''
+to = '''            .map_or(self.analysis.paragraph_level, |_| self.analysis.paragraph_level)'''
+
+[[mutant]]
+name = "read: a plain cluster's first character is at its end"
+file = "crates/text/src/shape/read.rs"
+from = '''            let first = self.analysis.flags(record.byte_range().start);'''
+to = '''            let first = self.analysis.flags(record.byte_range().end);'''
+
+[[mutant]]
+name = "clusters: an ignorable character is a byte long"
+file = "crates/text/src/shape/mod.rs"
+from = '''            next = next.saturating_add(ignorable.map_or(1, char::len_utf8));'''
+to = '''            next = next.saturating_add(1);'''
