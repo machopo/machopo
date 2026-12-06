@@ -1778,6 +1778,9 @@ fn shape_words(
     };
     let (mut reused, mut shaped_count): (usize, usize) = (0, 0);
     let mut object_font: Option<SelectedFont> = None;
+    // What the last font shaped with is to a word, which most of a segment's
+    // words are in: read from the font and looked up once for them all.
+    let mut last_font: Option<LastFont> = None;
 
     while let Some(word_bytes) = word_ranges.next(text, &runs.shaped.analysis) {
         let word_text = &text[word_bytes.clone()];
@@ -1888,14 +1891,31 @@ fn shape_words(
             continue;
         }
 
+        // Most words are wholly in the first font: asked once for the word,
+        // in place of once for each grapheme cluster of it.
+        let whole = selector.select_whole(word_text);
+
         // Collect grapheme boundaries inside this word before mutably borrowing
-        // `runs` in `shape_font_run`.
+        // `runs` in `shape_font_run`: of a word that is asked about a cluster
+        // at a time, and of every word where the two are checked to agree.
         let mut graphemes: SmallVec<[Range<usize>; 8]> = SmallVec::new();
-        let mut g_start = word_bytes.start;
-        while g_start < word_bytes.end {
-            let g_end = runs.shaped.analysis.grapheme_end(g_start, word_bytes.end);
-            graphemes.push(g_start..g_end);
-            g_start = g_end;
+        if whole.is_none() || cfg!(debug_assertions) {
+            let mut g_start = word_bytes.start;
+            while g_start < word_bytes.end {
+                let g_end = runs.shaped.analysis.grapheme_end(g_start, word_bytes.end);
+                graphemes.push(g_start..g_end);
+                g_start = g_end;
+            }
+        }
+        #[cfg(debug_assertions)]
+        if whole.is_some() {
+            for cluster in &graphemes {
+                debug_assert!(
+                    selector.first_covers(&text[cluster.clone()]),
+                    "a word's font is not that of its cluster {:?}",
+                    &text[cluster.clone()]
+                );
+            }
         }
 
         scratch.glyphs.clear();
@@ -1903,7 +1923,24 @@ fn shape_words(
         let mut word_runs = Vec::new();
         let mut starts_word = true;
         let mut shape_font_run = |font: SelectedFont, b_range: Range<usize>| -> bool {
-            let reach_id = words.reach_id(&font);
+            let face = (font.blob.id(), font.index);
+            let LastFont {
+                reach_id,
+                scale_factor,
+                ..
+            } = match last_font {
+                Some(last) if last.face == face => last,
+                _ => *last_font.insert(LastFont {
+                    face,
+                    reach_id: words.reach_id(&font),
+                    scale_factor: units_scale(&font, style.font_size * scale),
+                }),
+            };
+            debug_assert_eq!(reach_id, words.reach_id(&font));
+            debug_assert_eq!(
+                scale_factor.to_bits(),
+                units_scale(&font, style.font_size * scale).to_bits()
+            );
             let reach = words.reach(reach_id);
             if *reach == SpaceReach::Across {
                 return false;
@@ -1913,7 +1950,6 @@ fn shape_words(
             // into this text.
             let g_start = scratch.glyphs.len();
             let o_start = scratch.offsets.len();
-            let scale_factor = units_scale(&font, style.font_size * scale);
             let analysis = &runs.shaped.analysis;
             let mut open = OpenRun::new(b_range.start, g_start);
             let (coords, ends) = harf.shape(&font, text, b_range.clone(), false, |buf, coords| {
@@ -1978,6 +2014,10 @@ fn shape_words(
         };
 
         let mut current: Option<(SelectedFont, Range<usize>)> = None;
+        if let Some(font) = whole {
+            current = Some((font, word_bytes.clone()));
+            graphemes.clear();
+        }
 
         for gb in graphemes {
             let Some(font) = selector.select(&text[gb.clone()]) else {
@@ -2022,6 +2062,17 @@ fn shape_words(
     true
 }
 
+/// A font face's part in shaping a segment's words: where its space reaches,
+/// as [`Words::reach_id`] numbers it, and what its units are scaled by at
+/// the segment's size.
+#[derive(Clone, Copy)]
+struct LastFont {
+    /// The font's data and its index in it.
+    face: (u64, u32),
+    reach_id: u32,
+    scale_factor: f32,
+}
+
 /// The single space between words, as the word cache has it: a copy, so the
 /// cache can take new words while it is held.
 struct SpaceWord {
@@ -2037,6 +2088,7 @@ struct SpaceWord {
 /// after every `' '` and inline object (`'\u{FFFC}'`) at grapheme boundaries,
 /// one word at a time: the analysis is given at each step, since the words go
 /// into the shaped text that holds it.
+#[cfg_attr(debug_assertions, derive(Clone, PartialEq))]
 struct WordRanges {
     end: usize,
     /// Where the next word starts.
@@ -2082,19 +2134,55 @@ impl WordRanges {
         if self.byte >= self.end {
             return None;
         }
+        #[cfg(debug_assertions)]
+        let a_byte_at_a_time = {
+            let mut ranges = self.clone();
+            let word = ranges.next_from(text, analysis, self.byte.saturating_add(1));
+            (word, ranges)
+        };
+
+        // With no space and no inline object behind, nothing splits a word
+        // before the next of either: the bytes up to it, most of a word,
+        // are stepped over without a look at their flags. Other characters
+        // start with an inline object's first byte, and are looked at.
+        let mut from = self.byte.saturating_add(1);
+        if !(self.prev_space || self.is_obj || self.prev_obj) {
+            let rest = text.as_bytes().get(from..self.end).unwrap_or_default();
+            let plain = rest
+                .iter()
+                .position(|&byte| byte == b' ' || byte == OBJECT_FIRST_BYTE)
+                .unwrap_or(rest.len());
+            from = from.saturating_add(plain);
+        }
+        let word = self.next_from(text, analysis, from);
+
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            a_byte_at_a_time == (word.clone(), self.clone()),
+            "a word's end differs when its bytes are stepped over"
+        );
+        Some(word)
+    }
+
+    /// The word from where the last one ended, with the bytes before `from`
+    /// taken to split nothing and leave no space or inline object behind.
+    fn next_from(&mut self, text: &str, analysis: &TextAnalysis, from: usize) -> Range<usize> {
         let start = self.byte;
         // A byte inside a character is taken in as one that changes nothing:
         // it has no flags, and isn't a space after a character that isn't.
-        for at in start.saturating_add(1)..self.end {
+        for at in from..self.end {
             if self.splits_before(text, analysis, at) {
                 self.byte = at;
-                return Some(start..at);
+                return start..at;
             }
         }
         self.byte = self.end;
-        Some(start..self.end)
+        start..self.end
     }
 }
+
+/// The first byte of U+FFFC OBJECT REPLACEMENT CHARACTER in UTF-8.
+const OBJECT_FIRST_BYTE: u8 = 0xEF;
 
 fn merge_variations(
     synthesis: &Synthesis,

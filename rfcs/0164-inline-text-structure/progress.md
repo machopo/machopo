@@ -19,7 +19,7 @@
 | P4. 同上：字型家族的型別只留一份 | ✅ | 2026-12-07 |
 | P4. 同上：一份字型描述一個解析好的字型，一張表 | ✅ | 2026-12-07 |
 | P4. 同上：shaping 的快取用解析好的字型的號碼 | 不做（「已決定的事項」第 10 條） | 2026-12-07 |
-| P5. 第一次 shaping（逐個 grapheme 選字型、以字為單位的那套） | 🚧 查時間落在哪幾行 | |
+| P5. 第一次 shaping：整個字問一次字型、找字尾跳過一般的 byte、一段裡上一個字型沿用 | ✅（「已決定的事項」第 11 條） | 2026-12-07 |
 | 4b. 斷行和量內容寬度的關係 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
@@ -577,4 +577,21 @@ Editor-TipTap 只跑第一輪（`bench.py speedometer --sample --suites Editor-T
 - 其餘散在把 grapheme 的範圍收進 `SmallVec`、查字詞快取、呼叫 `runs.push` 前的準備。
 
 所以逐個 grapheme 選字型一共約 29 個樣本（`select` 20.8 加上丟掉回傳值的 8），是整輪的 7.7%，是這裡最大的一塊。
+
+## P5：第一次 shaping（2026-12-07）
+
+三件事，都在 `text`，選到的字型和 shaping 的結果不變：
+
+- `FontSelector::select_whole`：以字為單位 shaping 時，一個沒在字詞快取裡的字先整個問一次，每個字元第一個字型都有就整個字用它（取一次字元表、交出一份字型）；有缺的字元、有變體選擇符（它要和前一個字元一起判斷）或沒有第一個字型時回 `None`，照舊逐個 grapheme 問。default-ignorable 的字元不算缺，和逐個 grapheme 的規則一樣。整段 shaping 的那條路（RTL、Arabic、有 emoji 的段）不動，仍逐個 grapheme 問，debug 的「一個字一個字拼的和整段 shaping 的比對」因此是兩種問法互相比。
+- `WordRanges::next`：前面沒有空白也沒有行內物件時，到下一個空白或 U+FFFC 的第一個 byte（`0xEF`）之前不會有字的分界，直接跳過去，不逐個 byte 看旗標。
+- `shape_words` 的 `LastFont`：一段裡上一個用來 shaping 的字型的 `reach_id` 和縮放留著，下一個字是同一個字型就沿用（原本每個字各查一次雜湊表、各建一次 `FontRef` 讀 `head`）。
+
+debug 的比對：整個字拿到字型時逐個 grapheme 確認 `first_covers`；`WordRanges::next` 每次和逐個 byte 的結果（字的範圍和之後的狀態）比；`LastFont` 每次沿用都重查。
+
+做過的檢查：
+
+- `cargo test -p text`（53 + 111）、`cargo test -p layout`（61 + 508）通過；`cargo clippy -p text --all-targets -- -D warnings` 乾淨。
+- `test.py reftest text inline floats` 通過；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts`：11995 個檢查，0 個非預期。
+- mutation test（`mutants-shape.toml`）：13 條全部抓到（`select_whole` 6 條、`shape_words` 用它的地方 2 條、`WordRanges` 4 條、`LastFont` 1 條；後兩組靠 debug 的比對抓到）。
+- 新的測試：`fonts.rs` 的單元測試 4 個（整段在第一個字型、缺字、變體選擇符、沒有任何字型有的 ignorable 和 tab），`tests/it/fonts.rs` 的 `a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it`。
 

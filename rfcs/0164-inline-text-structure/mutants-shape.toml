@@ -1,0 +1,91 @@
+# Mutation test of a word's font asked for once, a word's end found over its
+# plain bytes, and a segment's last font kept for its words:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-shape.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p text"]
+timeout = 600
+
+[[mutant]]
+name = "whole: the first font is given whatever it has"
+file = "crates/text/src/fonts.rs"
+from = """        if !covers_whole(first, text) {
+            return None;
+        }
+"""
+to = ""
+
+[[mutant]]
+name = "whole: one character the font has is enough"
+file = "crates/text/src/fonts.rs"
+from = """    text.chars().all(|ch| {"""
+to = """    text.chars().any(|ch| {"""
+
+[[mutant]]
+name = "whole: a variation selector is taken as any ignorable"
+file = "crates/text/src/fonts.rs"
+from = """        !matches!(ch, '\\u{FE0E}' | '\\u{FE0F}') && (ignorables.contains(ch) || has(ch))"""
+to = """        ignorables.contains(ch) || has(ch)"""
+
+[[mutant]]
+name = "whole: an ignorable the font lacks leaves the text to its clusters"
+file = "crates/text/src/fonts.rs"
+from = """        !matches!(ch, '\\u{FE0E}' | '\\u{FE0F}') && (ignorables.contains(ch) || has(ch))"""
+to = """        !matches!(ch, '\\u{FE0E}' | '\\u{FE0F}') && has(ch)"""
+
+[[mutant]]
+name = "whole: a tab is looked for as itself"
+file = "crates/text/src/fonts.rs"
+from = """            return has(if ch == '\\t' { ' ' } else { ch });"""
+to = """            return has(ch);"""
+
+[[mutant]]
+name = "whole: the asking isn't counted"
+file = "crates/text/src/fonts.rs"
+from = """        let font = SelectedFont::from_query(first);
+        self.fast_path_hits = self.fast_path_hits.wrapping_add(1);"""
+to = """        let font = SelectedFont::from_query(first);"""
+
+[[mutant]]
+name = "words: a word is never asked about whole"
+file = "crates/text/src/shape/mod.rs"
+from = """        let whole = selector.select_whole(word_text);"""
+to = """        let whole: Option<SelectedFont> = None;"""
+
+[[mutant]]
+name = "words: a word asked about whole is asked about by cluster too"
+file = "crates/text/src/shape/mod.rs"
+from = """            current = Some((font, word_bytes.clone()));
+            graphemes.clear();"""
+to = """            current = Some((font, word_bytes.clone()));"""
+
+[[mutant]]
+name = "ranges: an inline object is stepped over"
+file = "crates/text/src/shape/mod.rs"
+from = """                .position(|&byte| byte == b' ' || byte == OBJECT_FIRST_BYTE)"""
+to = """                .position(|&byte| byte == b' ')"""
+
+[[mutant]]
+name = "ranges: a space is stepped over"
+file = "crates/text/src/shape/mod.rs"
+from = """                .position(|&byte| byte == b' ' || byte == OBJECT_FIRST_BYTE)"""
+to = """                .position(|&byte| byte == OBJECT_FIRST_BYTE)"""
+
+[[mutant]]
+name = "ranges: bytes are stepped over after a space or an object"
+file = "crates/text/src/shape/mod.rs"
+from = """        if !(self.prev_space || self.is_obj || self.prev_obj) {
+            let rest"""
+to = """        if true {
+            let rest"""
+
+[[mutant]]
+name = "ranges: an object's first byte is another"
+file = "crates/text/src/shape/mod.rs"
+from = """const OBJECT_FIRST_BYTE: u8 = 0xEF;"""
+to = """const OBJECT_FIRST_BYTE: u8 = 0xEE;"""
+
+[[mutant]]
+name = "last font: another font is taken for the last"
+file = "crates/text/src/shape/mod.rs"
+from = """                Some(last) if last.face == face => last,"""
+to = """                Some(last) => last,"""

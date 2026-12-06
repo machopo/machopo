@@ -646,6 +646,28 @@ fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
     }
 }
 
+/// Whether `font` has every character of `text`, so that
+/// [`cluster_coverage`] is complete for each of its grapheme clusters, told
+/// in one pass with one look at the font's character map. `false` of a text
+/// with a variation selector: one is judged with the character before it,
+/// which is for its cluster to say.
+fn covers_whole(font: &QueryFont, text: &str) -> bool {
+    let Some(charmap) = font.charmap() else {
+        return false;
+    };
+    let has = |ch: char| charmap.map(ch).is_some_and(|g| g != 0);
+    let ignorables = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    text.chars().all(|ch| {
+        if ch.is_ascii() {
+            // No ASCII character is default-ignorable, and a tab is shaped
+            // as a space.
+            return has(if ch == '\t' { ' ' } else { ch });
+        }
+        // A default-ignorable character never leaves a cluster uncovered.
+        !matches!(ch, '\u{FE0E}' | '\u{FE0F}') && (ignorables.contains(ch) || has(ch))
+    })
+}
+
 enum LastResort {
     Unresolved,
     Resolved(Option<SelectedFont>),
@@ -668,7 +690,8 @@ pub(crate) struct FontSelector<'a> {
     /// the query yields no usable font.
     first_font: Option<Option<QueryFont>>,
     last_resort: LastResort,
-    /// Number of clusters served via the `first_font` fast path (for tests).
+    /// Number of selections served via the `first_font` fast path, each a
+    /// cluster or a whole text (for tests).
     fast_path_hits: usize,
     /// Number of full queries executed (for tests).
     full_queries: usize,
@@ -727,23 +750,58 @@ impl<'a> FontSelector<'a> {
         }
     }
 
+    /// The first usable font of the configured query, found once for it.
+    fn first_usable(&mut self) -> Option<&QueryFont> {
+        let query = &mut self.query;
+        self.first_font
+            .get_or_insert_with(|| {
+                let mut found = None;
+                query.matches_with(|font| {
+                    if font.charmap().is_some()
+                        && font_has_usable_em(font.blob.as_ref(), font.index)
+                    {
+                        found = Some(font.clone());
+                        QueryStatus::Stop
+                    } else {
+                        QueryStatus::Continue
+                    }
+                });
+                found
+            })
+            .as_ref()
+    }
+
+    /// The font of every grapheme cluster of `text` when that is the first
+    /// usable font for all of them: what [`FontSelector::select`] gives for
+    /// each, asked once and with one font handed out. `None` when some
+    /// cluster is to be asked about on its own: a character the first font
+    /// lacks, a variation selector, or no first font.
+    ///
+    /// Blink's `HarfBuzzShaper` goes further and shapes with the primary font
+    /// before knowing what it lacks; here the character map is asked first,
+    /// so what is picked stays what a cluster at a time picks.
+    pub(crate) fn select_whole(&mut self, text: &str) -> Option<SelectedFont> {
+        let first = self.first_usable()?;
+        if !covers_whole(first, text) {
+            return None;
+        }
+        let font = SelectedFont::from_query(first);
+        self.fast_path_hits = self.fast_path_hits.wrapping_add(1);
+        Some(font)
+    }
+
+    /// Whether [`FontSelector::select`] gives the first usable font for
+    /// `cluster_text`: what [`FontSelector::select_whole`] said of a text
+    /// this is a cluster of.
+    #[cfg(debug_assertions)]
+    pub(crate) fn first_covers(&mut self, cluster_text: &str) -> bool {
+        self.first_usable()
+            .is_some_and(|first| cluster_coverage(first, cluster_text).is_complete())
+    }
+
     /// Picks the best font for `cluster_text` under the configured query.
     pub(crate) fn select(&mut self, cluster_text: &str) -> Option<SelectedFont> {
-        let query = &mut self.query;
-        let first_font = self.first_font.get_or_insert_with(|| {
-            let mut found = None;
-            query.matches_with(|font| {
-                if font.charmap().is_some() && font_has_usable_em(font.blob.as_ref(), font.index) {
-                    found = Some(font.clone());
-                    QueryStatus::Stop
-                } else {
-                    QueryStatus::Continue
-                }
-            });
-            found
-        });
-
-        if first_font.is_none() {
+        if self.first_usable().is_none() {
             if matches!(self.last_resort, LastResort::Unresolved) {
                 let fallback = find_any_usable_font(&mut self.query);
                 // Restore current family list because `find_any_usable_font`
@@ -851,4 +909,93 @@ fn find_any_usable_font(query: &mut Query<'_>) -> Option<SelectedFont> {
         }
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attributes, FontContext, FontSelector, SelectedFont};
+
+    /// A selector over the test fonts named, in that order.
+    fn selector<'a>(fonts: &'a mut FontContext, names: &[&str]) -> FontSelector<'a> {
+        let families: Vec<gfx::FontFamily> = names
+            .iter()
+            .map(|name| gfx::FontFamily::named(*name))
+            .collect();
+        let families = fonts.resolve_families_direct(&families);
+        assert_eq!(families.len(), names.len());
+        let mut selector = fonts.selector();
+        selector.configure(&families, Attributes::default(), false);
+        selector
+    }
+
+    /// The font each of `clusters` is given, asked about one at a time.
+    fn each(selector: &mut FontSelector<'_>, clusters: &[&str]) -> Vec<SelectedFont> {
+        clusters
+            .iter()
+            .map(|cluster| selector.select(cluster).expect("a font"))
+            .collect()
+    }
+
+    #[test]
+    fn a_text_wholly_in_the_first_font_is_given_it_in_one_asking() {
+        let mut fonts = FontContext::new_test_fonts();
+        let mut selector = selector(&mut fonts, &["Ahem", "Lato"]);
+
+        let whole = selector.select_whole("Hello").expect("Ahem has all of it");
+        assert_eq!(selector.stats(), (1, 0), "one asking, and no query");
+        for font in each(&mut selector, &["H", "e", "l", "l", "o"]) {
+            assert!(whole.same_face(&font));
+        }
+        assert_eq!(selector.stats(), (6, 0));
+    }
+
+    #[test]
+    fn a_text_the_first_font_lacks_a_character_of_is_left_to_its_clusters() {
+        let mut fonts = FontContext::new_test_fonts();
+        let mut selector = selector(&mut fonts, &["Ahem", "Lato"]);
+
+        // U+20AC is in Lato and not in Ahem, at the end, in the middle and
+        // at the start; so is U+0301, which is no cluster of its own.
+        for text in ["A\u{20AC}", "A\u{20AC}B", "\u{20AC}B", "a\u{301}"] {
+            assert!(selector.select_whole(text).is_none(), "{text:?}");
+        }
+        assert_eq!(selector.stats(), (0, 0), "nothing was given");
+
+        let fonts = each(&mut selector, &["A", "\u{20AC}", "B"]);
+        assert!(fonts[0].same_face(&fonts[2]));
+        assert!(!fonts[0].same_face(&fonts[1]));
+    }
+
+    #[test]
+    fn a_text_with_a_variation_selector_is_left_to_its_clusters() {
+        let mut fonts = FontContext::new_test_fonts();
+        let mut selector = selector(&mut fonts, &["Lato"]);
+
+        // Lato has neither selector, and has what comes before each: the
+        // cluster is covered, which is for the cluster to say.
+        for text in ["a\u{FE0F}", "a\u{FE0E}b", "\u{FE0F}"] {
+            assert!(selector.select_whole(text).is_none(), "{text:?}");
+        }
+        assert_eq!(selector.stats(), (0, 0));
+        let _ = each(&mut selector, &["a\u{FE0F}", "a\u{FE0E}", "\u{FE0F}"]);
+        assert_eq!(selector.stats(), (3, 0), "each is in the first font");
+    }
+
+    #[test]
+    fn a_character_no_font_has_a_glyph_for_leaves_a_text_whole() {
+        let mut fonts = FontContext::new_test_fonts();
+        let mut selector = selector(&mut fonts, &["Ahem", "Lato"]);
+
+        // Neither font has U+2060 WORD JOINER, which is default-ignorable,
+        // nor a tab, which is shaped as the space both have.
+        for text in ["a\u{2060}b", "\u{2060}", "a\tb"] {
+            let whole = selector.select_whole(text).expect("the first font");
+            let clusters: Vec<String> = text.chars().map(String::from).collect();
+            let clusters: Vec<&str> = clusters.iter().map(String::as_str).collect();
+            for font in each(&mut selector, &clusters) {
+                assert!(whole.same_face(&font), "{text:?}");
+            }
+        }
+        assert_eq!(selector.stats().1, 0, "no query for any of them");
+    }
 }
