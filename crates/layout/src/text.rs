@@ -3376,6 +3376,27 @@ impl TextSource {
         });
     }
 
+    /// Keeps `count` ASCII characters, the first at `byte` of the processed
+    /// text for unit `from` of the data: what [`Self::push`] does given
+    /// each in turn.
+    fn push_ascii(&mut self, byte: u32, from: u32, count: u32) {
+        // The first two as any character is. After them the last stretch
+        // is of characters a byte and a unit apart, or is the second alone:
+        // either way the rest go on with it.
+        let singly = count.min(2);
+        for nth in 0..singly {
+            let unit = from.saturating_add(nth);
+            self.push(byte.saturating_add(nth), unit, unit.saturating_add(1));
+        }
+        let rest = count.saturating_sub(singly);
+        if rest != 0
+            && let Some(last) = self.kept.last_mut()
+        {
+            last.stride = 1;
+            last.count = last.count.saturating_add(rest);
+        }
+    }
+
     /// Takes the last kept character away.
     fn pop(&mut self) {
         if let Some(last) = self.kept.last_mut() {
@@ -3845,6 +3866,48 @@ fn insert_bidi_controls<'a>(
 /// [`inline`] handles. Tags are transparent to all of this: `a <b> b` keeps the
 /// first space, before the tag, and a removed space takes no tag with it.
 fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)> {
+    let collapsed = collapse_white_space_by(items, true);
+    #[cfg(debug_assertions)]
+    {
+        let each = collapse_white_space_by(items, false);
+        let same = match (&collapsed, &each) {
+            (None, None) => true,
+            (Some((text, runs, tags)), Some((each_text, each_runs, each_tags))) => {
+                text == each_text
+                    && tags == each_tags
+                    && runs.len() == each_runs.len()
+                    && runs.iter().zip(each_runs).all(|(run, each)| {
+                        run.0 == each.0
+                            && Arc::ptr_eq(run.1, each.1)
+                            && run.2 == each.2
+                            && run.3 == each.3
+                    })
+            }
+            _ => false,
+        };
+        debug_assert!(
+            same,
+            "text taken a stretch at a time isn't the text taken a character at a time"
+        );
+    }
+    collapsed
+}
+
+/// How many bytes `text` starts with that are ASCII characters and no white
+/// space: characters that collapsing keeps as they are, each one byte of
+/// the processed text for one UTF-16 unit of the data.
+fn kept_ascii(text: &[u8]) -> usize {
+    text.iter()
+        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))
+        .unwrap_or(text.len())
+}
+
+/// [`collapse_white_space`], with the characters nothing is done to taken a
+/// stretch at a time (`stretches`), or each character on its own.
+fn collapse_white_space_by(
+    items: &[InlineItem],
+    stretches: bool,
+) -> Option<(String, Runs<'_>, Tags)> {
     // As much room as the items' text: most of it is kept, and each
     // character as it is. Only room asked for: saturating changes nothing.
     let room = items.iter().fold(0_usize, |room, item| match item {
@@ -3877,7 +3940,33 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
                 // mask, spaces too (Blink's `LayoutText::SecureText`).
                 let mask = style.rare_inherited.text_security.mask();
                 let mut utf16 = 0;
-                for (byte, c) in data.char_indices() {
+                // Text that is neither masked nor transformed has most of
+                // its characters kept as they are: those between two white
+                // spaces are taken at once (Blink's `InlineItemsBuilder`
+                // appends the text between collapsible spaces whole).
+                let plain = stretches && mask.is_none() && transform == TextTransform::None;
+                let mut rest: &str = &data[..];
+                let mut next_byte = 0_usize;
+                loop {
+                    if plain {
+                        let kept = kept_ascii(rest.as_bytes());
+                        if kept != 0 {
+                            let (stretch, after) = rest.split_at(kept);
+                            out.push_kept_ascii(stretch, index, utf16);
+                            utf16 = utf16.saturating_add(base::numerics::saturated_cast(kept));
+                            next_byte = next_byte.saturating_add(kept);
+                            rest = after;
+                            last_collapsible = false;
+                            line_start = false;
+                        }
+                    }
+                    let mut chars = rest.chars();
+                    let Some(c) = chars.next() else {
+                        break;
+                    };
+                    rest = chars.as_str();
+                    let byte = next_byte;
+                    next_byte = next_byte.saturating_add(c.len_utf8());
                     let at = utf16;
                     #[expect(
                         clippy::arithmetic_side_effects,
@@ -3999,6 +4088,38 @@ impl Collapsed<'_> {
             self.last_item = item;
             return;
         }
+        self.extend_run(item, start);
+        if let Some((.., Some(source))) = self.runs.last_mut() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a byte offset into the text: past u32 only past 4 GB of it"
+            )]
+            let start = start as u32;
+            source.push(start, from, to);
+        }
+        self.last_item = item;
+    }
+
+    /// Adds `kept`, ASCII characters of the text `item` from `from` of its
+    /// data (UTF-16) on, each kept as it is: what [`Self::push`] does given
+    /// each in turn.
+    fn push_kept_ascii(&mut self, kept: &str, item: usize, from: u32) {
+        let start = self.text.len();
+        self.text.push_str(kept);
+        self.extend_run(item, start);
+        if let Some((.., Some(source))) = self.runs.last_mut() {
+            source.push_ascii(
+                base::numerics::saturated_cast(start),
+                from,
+                base::numerics::saturated_cast(kept.len()),
+            );
+        }
+        self.last_item = item;
+    }
+
+    /// The text from `start` on, just added, is `item`'s: its run goes on,
+    /// or starts.
+    fn extend_run(&mut self, item: usize, start: usize) {
         match self.runs.last_mut() {
             Some((range, ..)) if item == self.last_item => range.end = self.text.len(),
             // A new run: its item's text node, and the length of its data
@@ -4027,15 +4148,6 @@ impl Collapsed<'_> {
                     .push((start..self.text.len(), style, node, source));
             }
         }
-        if let Some((.., Some(source))) = self.runs.last_mut() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a byte offset into the text: past u32 only past 4 GB of it"
-            )]
-            let start = start as u32;
-            source.push(start, from, to);
-        }
-        self.last_item = item;
     }
 
     /// Removes the last character, a space that collapsing produced: tags

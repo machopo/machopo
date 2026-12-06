@@ -1,0 +1,77 @@
+# Mutation test of collecting a text a stretch at a time:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-collect.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "stretch: white space is kept as it is"
+file = "crates/layout/src/text.rs"
+from = """        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))"""
+to = """        .position(|&byte| !byte.is_ascii())"""
+
+[[mutant]]
+name = "stretch: a byte of a longer character is taken"
+file = "crates/layout/src/text.rs"
+from = """        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))"""
+to = """        .position(|&byte| byte.is_ascii() && is_space(char::from(byte)))"""
+
+[[mutant]]
+name = "stretch: transformed text is taken as it is"
+file = "crates/layout/src/text.rs"
+from = """                let plain = stretches && mask.is_none() && transform == TextTransform::None;"""
+to = """                let plain = stretches && mask.is_none();"""
+
+[[mutant]]
+name = "stretch: masked text is taken as it is"
+file = "crates/layout/src/text.rs"
+from = """                let plain = stretches && mask.is_none() && transform == TextTransform::None;"""
+to = """                let plain = stretches && transform == TextTransform::None;"""
+
+[[mutant]]
+name = "stretch: the data's units aren't counted"
+file = "crates/layout/src/text.rs"
+from = """                            utf16 = utf16.saturating_add(base::numerics::saturated_cast(kept));
+"""
+to = ""
+
+[[mutant]]
+name = "stretch: a space after it is taken for one after a space"
+file = "crates/layout/src/text.rs"
+from = """                            rest = after;
+                            last_collapsible = false;
+                            line_start = false;"""
+to = """                            rest = after;
+                            line_start = false;"""
+
+[[mutant]]
+name = "stretch: a space after it is taken for one at a line's start"
+file = "crates/layout/src/text.rs"
+from = """                            rest = after;
+                            last_collapsible = false;
+                            line_start = false;"""
+to = """                            rest = after;
+                            last_collapsible = false;"""
+
+[[mutant]]
+name = "source: the rest of a stretch isn't kept"
+file = "crates/layout/src/text.rs"
+from = """            last.stride = 1;
+            last.count = last.count.saturating_add(rest);"""
+to = """            last.stride = 1;"""
+
+[[mutant]]
+name = "source: only the first is kept as any character is"
+file = "crates/layout/src/text.rs"
+from = """        let singly = count.min(2);"""
+to = """        let singly = count.min(1);"""
+
+[[mutant]]
+name = "source: a stretch is of the item before"
+file = "crates/layout/src/text.rs"
+from = """        self.extend_run(item, start);
+        if let Some((.., Some(source))) = self.runs.last_mut() {
+            source.push_ascii("""
+to = """        self.extend_run(self.last_item.min(item), start);
+        if let Some((.., Some(source))) = self.runs.last_mut() {
+            source.push_ascii("""

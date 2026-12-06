@@ -470,3 +470,15 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 
 好處在文字長的頁面（TipTap、`japanese-kokoro-insert`、`latin-ebook`）；TodoMVC 的文字短，每份內容幾十個字元，逐個字元的那幾趟本來就不多。記憶體沒有變。
 
+### 收集時連續的 ASCII 整段附加（2026-12-06）
+
+`layout` 的 `text.rs` 的 `collapse_white_space`。原本每個字元各走一次 `Collapsed::push`（附加一個字元、看是不是同一個 run、在文字節點的對應表記一筆）。沒有 `text-transform`、沒有遮罩的文字，兩個 white space 之間的 ASCII 字元現在一次附加（`kept_ascii` 找到哪裡為止，`Collapsed::push_kept_ascii`、`TextSource::push_ascii`）；white space、非 ASCII 的字元照舊一個一個來。Blink 的 `InlineItemsBuilder` 也是把兩個可收合的空白之間整段附加。
+
+對應表整段記和逐個記是同一個結果：前兩個字元照原本的 `push` 放，之後最後一筆不是「相鄰一個 byte、一個 unit 的一串」就是「第二個字元自己一筆」，其餘的都接在它上面。debug build 兩種方式都做、每次比對（文字、run、tag、對應表），所以 `layout` 的每個測試都驗到。
+
+**測試**：沒有新的行為，沒有新的測試；`cargo test -p layout` 60 + 505 個通過（每一份行內內容都比對）。
+
+**mutation test**（`mutants-collect.toml`，10 條，`cargo test -p layout`）：10 條都抓到。一段裡收進了 white space；收進了多 byte 字元的一個 byte；`text-transform` 的文字也整段收；遮罩的文字也整段收；沒有往前算資料的 unit；一段之後的空白被當成接在空白後面／在行的開頭（各 1 條）；對應表沒有記其餘的；只有第一個照原本的方式放；一段算到前一個 item 的 run。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。
+
