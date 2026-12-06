@@ -21,8 +21,8 @@ use selectors::matching::ElementSelectorFlags;
 use smallvec::SmallVec;
 use style_resolver::animation_style;
 use style_resolver::cascade::{
-    Block, BlockSource, Blocks, Environment, MatchedPropertiesCache, Position,
-    cascade_blocks_l1_l2, cascade_highlight, push_block,
+    Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache, Position,
+    cascade_blocks_l1_l2, cascade_highlight, push_block, push_presentational_hints,
 };
 
 use crate::bloom::StyleBloom;
@@ -2551,16 +2551,7 @@ fn style_single_node<'s>(
                     Some(digest) => BlockSource::Hints(hints_set, digest.get()),
                     None => BlockSource::Own,
                 };
-                push_block(
-                    |block| extra.push(block),
-                    Origin::Author,
-                    0,
-                    false,
-                    0,
-                    0,
-                    hints_set,
-                    source,
-                );
+                push_presentational_hints(|block| extra.push(block), hints_set, source);
             }
             if let Some(inline_set) = inline {
                 push_block(
@@ -2568,6 +2559,7 @@ fn style_single_node<'s>(
                     Origin::Author,
                     0,
                     true,
+                    CascadePriority::UNLAYERED_LAYER,
                     0,
                     0,
                     inline_set,
@@ -3124,6 +3116,7 @@ fn match_flat_index<'t, 's>(
                         origin,
                         0,
                         false,
+                        CascadePriority::UNLAYERED_LAYER,
                         cold.specificity,
                         first.saturating_add(cold.rule as usize),
                         &rule.block,
@@ -3193,6 +3186,7 @@ fn match_flat_index<'t, 's>(
                 origin,
                 0,
                 false,
+                CascadePriority::UNLAYERED_LAYER,
                 specificity,
                 first.saturating_add(rule_idx as usize),
                 &rule.block,
@@ -3287,6 +3281,7 @@ fn match_flat_marker_index<'t, 's>(
                     origin,
                     0,
                     false,
+                    CascadePriority::UNLAYERED_LAYER,
                     cold.specificity,
                     first.saturating_add(cold.rule as usize),
                     &rule.block,
@@ -3335,6 +3330,7 @@ fn match_flat_marker_index<'t, 's>(
                 origin,
                 0,
                 false,
+                CascadePriority::UNLAYERED_LAYER,
                 specificity,
                 first.saturating_add(rule_idx as usize),
                 &rule.block,

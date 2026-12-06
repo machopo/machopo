@@ -1,0 +1,412 @@
+timeout = 120
+
+# --- crates/css/src/properties.rs ---
+
+[[mutant]]
+name = "all-keeps-direction"
+file = "crates/css/src/properties.rs"
+from = "!matches!(self, Self::Direction | Self::UnicodeBidi)"
+to = "!matches!(self, Self::UnicodeBidi)"
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-keeps-unicode-bidi"
+file = "crates/css/src/properties.rs"
+from = "!matches!(self, Self::Direction | Self::UnicodeBidi)"
+to = "!matches!(self, Self::Direction)"
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-physical-last-order"
+file = "crates/css/src/properties.rs"
+from = """                for &id in &LonghandId::ALL[logical_start..] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }
+                for &id in &LonghandId::ALL[..logical_start] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }"""
+to = """                for &id in &LonghandId::ALL[..logical_start] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }
+                for &id in &LonghandId::ALL[logical_start..] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "parse-revert-keyword"
+file = "crates/css/src/properties.rs"
+from = "\"revert\" => CssWideKeyword::Revert,"
+to = "\"revert\" => CssWideKeyword::Unset,"
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "parse-revert-layer-keyword"
+file = "crates/css/src/properties.rs"
+from = "\"revert-layer\" => CssWideKeyword::RevertLayer,"
+to = "\"revert-layer\" => CssWideKeyword::Revert,"
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-rejects-non-wide-values"
+file = "crates/css/src/properties.rs"
+from = "Self::All => Err(input.new_custom_error(())),"
+to = "Self::All => Ok(vec![(Value::Number(0.0), false); ALL_SHORTHAND_LONGHAND_COUNT]),"
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+# --- crates/css/src/computed.rs ---
+
+[[mutant]]
+name = "computed-shorthand-all-empty"
+file = "crates/css/src/computed.rs"
+from = """    if shorthand == Shorthand::All {
+        return None;
+    }"""
+to = """    if false && shorthand == Shorthand::All {
+        return None;
+    }"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+# --- crates/css/src/property_set.rs ---
+
+[[mutant]]
+name = "flag-normal-revert-longhand"
+file = "crates/css/src/property_set.rs"
+from = """                    if matches!(
+                        declaration.value,
+                        Value::CssWide(CssWideKeyword::Revert | CssWideKeyword::RevertLayer)
+                    ) {"""
+to = """                    if false && matches!(
+                        declaration.value,
+                        Value::CssWide(CssWideKeyword::Revert | CssWideKeyword::RevertLayer)
+                    ) {"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "flag-important-revert-custom"
+file = "crates/css/src/property_set.rs"
+from = """                    if matches!(
+                        CustomDeclared::new(&custom.1),
+                        CustomDeclared::Revert | CustomDeclared::RevertLayer
+                    ) {"""
+to = """                    if false && matches!(
+                        CustomDeclared::new(&custom.1),
+                        CustomDeclared::Revert | CustomDeclared::RevertLayer
+                    ) {"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-shorthand-value-mixed-importance"
+file = "crates/css/src/property_set.rs"
+from = """            if let Some(first_important) = important {
+                if value.important != first_important {
+                    return None;
+                }
+            } else {"""
+to = """            if let Some(_first_important) = important {
+                if false {
+                    return None;
+                }
+            } else {"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-shorthand-value-count-check"
+file = "crates/css/src/property_set.rs"
+from = """        if count != ALL_SHORTHAND_LONGHAND_COUNT {
+            return None;
+        }"""
+to = """        if count == 0 {
+            return None;
+        }"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "all-priority-checks-important"
+file = "crates/css/src/property_set.rs"
+from = """                            if !value.important {
+                                count = 0;
+                                break;
+                            }"""
+to = """                            if false && !value.important {
+                                count = 0;
+                                break;
+                            }"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+[[mutant]]
+name = "remove-all-preserves-direction-and-bidi"
+file = "crates/css/src/property_set.rs"
+from = """                    !matches!(
+                        value.declaration.key(),
+                        PropertyKey::Longhand(id) if id.is_affected_by_all()
+                    )"""
+to = """                    !matches!(
+                        value.declaration.key(),
+                        PropertyKey::Longhand(_)
+                    )"""
+test = ["cargo", "test", "-p", "css", "--lib", "revert_flags_and_all_shorthand_cssom"]
+
+# --- crates/css/src/variables.rs ---
+
+[[mutant]]
+name = "custom-declared-revert"
+file = "crates/css/src/variables.rs"
+from = """        } else if value.eq_ignore_ascii_case("revert") {
+            Self::Revert"""
+to = """        } else if value.eq_ignore_ascii_case("revert") {
+            Self::Initial"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "custom-declared-revert-layer"
+file = "crates/css/src/variables.rs"
+from = """        } else if value.eq_ignore_ascii_case("revert-layer") {
+            Self::RevertLayer"""
+to = """        } else if value.eq_ignore_ascii_case("revert-layer") {
+            Self::Revert"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "custom-may-revert-tracks-var"
+file = "crates/css/src/variables.rs"
+from = "Self::Value(value) => has_var(value),"
+to = "Self::Value(_) => false,"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "custom-rollback-in-cycle-guard"
+file = "crates/css/src/variables.rs"
+from = """                    if in_cycle {
+                        break ResolvedCustom::Invalid;
+                    }"""
+to = """                    if false && in_cycle {
+                        break ResolvedCustom::Invalid;
+                    }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "custom-rollback-allows-check"
+file = "crates/css/src/variables.rs"
+from = """            if let Some(active) = cutoff
+                && !(self.allows)(active, priority)
+            {
+                continue;
+            }"""
+to = """            if let Some(_active) = cutoff
+                && false
+            {
+                continue;
+            }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "custom-rollback-inherit-preserves-absence"
+file = "crates/css/src/variables.rs"
+from = """            ResolvedCustom::Inherit => {
+                // `variables` already starts as `parent.clone()`, so inheriting
+                // preserves `parent`'s presence/value without inserting a new
+                // guaranteed-invalid entry.
+            }"""
+to = "            ResolvedCustom::Inherit => variables.set(name.clone(), None),"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+# --- crates/style_resolver/src/cascade.rs ---
+
+[[mutant]]
+name = "priority-layer-important-inversion"
+file = "crates/style_resolver/src/cascade.rs"
+from = "if important { !layer_order } else { layer_order }"
+to = "if important { layer_order } else { layer_order }"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "presentational-hint-own-level"
+file = "crates/style_resolver/src/cascade.rs"
+from = """    pub const PRESENTATIONAL_HINT: Self = Self {
+        level: Self::LEVEL_PRESENTATIONAL_HINTS,"""
+to = """    pub const PRESENTATIONAL_HINT: Self = Self {
+        level: Self::LEVEL_AUTHOR_NORMAL,"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-skips-presentational-hints"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                    // Roll back past all author rules, animations, and
+                    // presentational hints to UA normal (`level == 0`).
+                    upper_bound: (CascadePriority::LEVEL_PRESENTATIONAL_HINTS, 0, false, 0),"""
+to = """                    // Roll back past all author rules, animations, and
+                    // presentational hints to UA normal (`level == 0`).
+                    upper_bound: (CascadePriority::LEVEL_AUTHOR_NORMAL, 0, false, 0),"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-layer-animation-lands-on-author"
+file = "crates/style_resolver/src/cascade.rs"
+from = "upper_bound: (CascadePriority::LEVEL_ANIMATION, 0, false, 0),"
+to = "upper_bound: (CascadePriority::LEVEL_PRESENTATIONAL_HINTS, 0, false, 0),"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-layer-important-drops-between-levels"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                        Self {
+                            upper_bound: (
+                                CascadePriority::LEVEL_AUTHOR_NORMAL,
+                                !priority.tree,
+                                false,
+                                !priority.layer,
+                            ),
+                            skip_inline_style: false,
+                        }"""
+to = """                        Self {
+                            upper_bound: (
+                                CascadePriority::LEVEL_AUTHOR_IMPORTANT,
+                                priority.tree,
+                                false,
+                                priority.layer,
+                            ),
+                            skip_inline_style: false,
+                        }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-layer-important-inline-skips-inline"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                        Self {
+                            upper_bound: (u8::MAX, u32::MAX, true, u16::MAX),
+                            skip_inline_style: true,
+                        }"""
+to = """                        Self {
+                            upper_bound: (u8::MAX, u32::MAX, true, u16::MAX),
+                            skip_inline_style: false,
+                        }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-cutoff-combine-monotonic-inline"
+file = "crates/style_resolver/src/cascade.rs"
+from = "skip_inline_style: prev.skip_inline_style || next.skip_inline_style,"
+to = "skip_inline_style: next.skip_inline_style,"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "revert-cutoff-strict-less-than"
+file = "crates/style_resolver/src/cascade.rs"
+from = ") < self.upper_bound"
+to = ") <= self.upper_bound"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "apply-declaration-revert-after-var"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                if let Value::CssWide(
+                    kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer),
+                ) = resolved.value
+                {
+                    return ApplyOutcome::Revert(kw);
+                }"""
+to = """                if let Value::CssWide(
+                    CssWideKeyword::Revert | CssWideKeyword::RevertLayer,
+                ) = resolved.value
+                {
+                    return ApplyOutcome::Applied;
+                }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "apply-font-size-checks-cutoff"
+file = "crates/style_resolver/src/cascade.rs"
+from = """        if let Some(active) = cutoff
+            && !active.allows(*priority)
+        {
+            continue;
+        }
+        let Some(declaration) = block"""
+to = """        if let Some(_active) = cutoff
+            && false
+        {
+            continue;
+        }
+        let Some(declaration) = block"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "cascade-as-no-author-styled-on-revert"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                    if is_author {
+                        author.background |= id.is_background();
+                        author.border |= id.is_border();
+                        author.border_radius |= id.is_border_radius();
+                    }
+                }
+                ApplyOutcome::Revert(keyword) => {
+                    cutoffs.record(id, *priority, keyword);
+                }"""
+to = """                    if is_author {
+                        author.background |= id.is_background();
+                        author.border |= id.is_border();
+                        author.border_radius |= id.is_border_radius();
+                    }
+                }
+                ApplyOutcome::Revert(keyword) => {
+                    if is_author { author.background |= id.is_background(); }
+                    cutoffs.record(id, *priority, keyword);
+                }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_and_revert_layer"]
+
+[[mutant]]
+name = "cascade-inherited-only-checks-cutoffs"
+file = "crates/style_resolver/src/cascade.rs"
+from = """            if !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
+                continue;
+            }
+            match apply_declaration(
+                style,"""
+to = """            if false && !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
+                continue;
+            }
+            match apply_declaration(
+                style,"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "highlight_revert_and_mpc"]
+
+[[mutant]]
+name = "highlight-winner-handles-revert"
+file = "crates/style_resolver/src/cascade.rs"
+from = """                    Value::CssWide(kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer)) => {
+                        cutoff = Some(RevertCutoff::combine(cutoff, *priority, *kw));
+                        break;
+                    }"""
+to = """                    Value::CssWide(CssWideKeyword::Revert | CssWideKeyword::RevertLayer) => {
+                        return Some(HighlightWinner::Declared);
+                    }"""
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "highlight_revert_and_mpc"]
+
+[[mutant]]
+name = "mpc-cached-block-checks-layer"
+file = "crates/style_resolver/src/cascade.rs"
+from = "*cached_layer == layer && *cached_tree == tree && Arc::ptr_eq(cached, rule)"
+to = "*cached_tree == tree && Arc::ptr_eq(cached, rule)"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "highlight_revert_and_mpc"]
+
+[[mutant]]
+name = "compute-element-variables-rollback-guard"
+file = "crates/style_resolver/src/cascade.rs"
+from = "            if !is_rollback {"
+to = "            if true || !is_rollback {"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "revert_custom_properties"]
+
+[[mutant]]
+name = "mpc-cached-block-checks-tree"
+file = "crates/style_resolver/src/cascade.rs"
+from = "*cached_layer == layer && *cached_tree == tree && Arc::ptr_eq(cached, rule)"
+to = "*cached_layer == layer && Arc::ptr_eq(cached, rule)"
+test = ["cargo", "test", "-p", "style_resolver", "--lib", "highlight_revert_and_mpc"]

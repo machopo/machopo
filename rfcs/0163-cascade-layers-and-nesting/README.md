@@ -1,8 +1,9 @@
 # RFC 0163：CSS `@layer`、`revert`／`revert-layer` 與 CSS Nesting
 
 - 開始日期：2026-12-06
-- 狀態：👍 已接受：2026-12-06（整體方向與第 1 段 1A-a、1B-a 已確認；第 2、3 段於開工前再確認）
+- 狀態：🚧 已排程：2026-12-06
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -76,7 +77,7 @@
 
 | 選項 | 做法 | 優缺點與成本 | 與 Chromium 等瀏覽器對照 |
 | --- | --- | --- | --- |
-| **1B-a（採用）** | 在 `crates/css/src/properties.rs` 新增 `Shorthand::All`（僅接受 CSS-wide keyword 與 `var()`），展開至除 `Direction` 與 `UnicodeBidi` 外全部**物理** `LonghandId`（不重複展開邏輯屬性；`removeProperty("all")` 則依 `IsAffectedByAll` 清除物理與邏輯屬性並保留 `direction`/`unicode-bidi`/`--*`）；`CssPropertyValueSet::css_text` 先以 O(1) 長度閘門跳過未滿目標數之宣告列，全數吻合時合併序列化為 `all: <keyword>;` 並支援 `getPropertyValue("all")` 與 `CSS.supports("all: revert")` | 改動集中在 `properties.rs`／`property_set.rs`／`serialize.rs`；立刻打通真實網頁最常見的 `all: revert`／`all: revert-layer`／`all: unset` reset 用法，並轉綠既有的 `css/cssom/*all*.html`、`css/css-ui/appearance-revert-001.tentative.html` 與 `css/css-cascade/all-prop-revert*.html` | 與 **Blink** `IsAffectedByAll()`、`CSSPropertyParser` 物理展開與 `StylePropertySerializer` 及 CSS Cascade 4/5 規範完全一致 |
+| **1B-a（採用）** | 在 `crates/css/src/properties.rs` 新增 `Shorthand::All`（僅接受 CSS-wide keyword 與 `var()`），依 CSS Logical Properties 1 § 1 展開至除 `Direction` 與 `UnicodeBidi` 外全部 `LonghandId`（邏輯屬性在前、物理屬性在後，使 `all: inherit;`＋全部 longhands 寫入時於 `css_text` 正確合併且覆寫既有邏輯宣告；`removeProperty("all")` 同樣依 `is_affected_by_all()` 清除並保留 `direction`/`unicode-bidi`/`--*`）；`CssPropertyValueSet::css_text` 與 `all_shorthand_value` 先以 O(1) 長度閘門跳過未滿目標數之宣告列並以單趟 O(N) 檢查，全數吻合時合併序列化為 `all: <keyword>;` 並支援 `getPropertyValue("all")` 與 `CSS.supports("all: revert")` | 改動集中在 `properties.rs`／`property_set.rs`／`serialize.rs`／`computed.rs`；立刻打通真實網頁最常見的 `all: revert`／`all: revert-layer`／`all: unset` reset 用法，並轉綠既有的 `css/cssom/*all*.html`（含 subtest #5 `all` with all longhands）、`css/css-ui/appearance-revert-001.tentative.html` 與 `css/css-cascade/all-prop-revert*.html` | 與 CSS Cascade 4/5、CSS Logical Properties 1 § 1 及 **Blink** `IsAffectedByAll()`／`StylePropertySerializer` 語意一致 |
 | **1B-b** | 本 RFC 不做 `all` shorthand | 略少幾十行程式，但大量 `css-cascade` revert WPT 與實戰 reset 寫法無法運作 | 缺少 CSS Cascade 4 基本 shorthand |
 
 ---
@@ -156,7 +157,7 @@
 
 1. **2026-12-06（整體方向接受）**：以單一 RFC 分三段落地 `revert`/`revert-layer`（含 `all`）→ `@layer` → CSS Nesting／`CSSNestedDeclarations`／`CSSStyleRule : CSSGroupingRule`，維持 100% 純 safe Rust、熱路徑零結構膨脹並相容既有雙表 MPC 與多核 `FlatTree`；`@import`、`@property`、`@scope`、`@starting-style` 與 `revert-rule` 不在本 RFC 範圍內。
 2. **2026-12-06（第 1 段 決定 1A 選 1A-a）**：維持高到低單趟 `blocks.iter().rev()` 掃描＋`Declared` 位元圖，透過 `CssPropertyValueSet` 擴為 `u16` 的 `FLAG_HAS_REVERT` 與惰性稀疏 `RevertCutoff` 表處理一般 longhand、`font-size`、`cascade_inherited_only` 與 `cascade_highlight` 回退（僅在自訂屬性含 `var()` 或 `revert*` 時借鏡 Blink `CascadeMap::CustomMap` 保留每變數分層候選鏈）；不選恢復 4 KiB 勝出表或雙趟掃描的 1A-b，以避免倒退無 `revert` 路徑效能。
-3. **2026-12-06（第 1 段 決定 1B 選 1B-a）**：於第 1 段一併補上 `Shorthand::All`（僅收 CSS-wide keyword 與 `var()`，展開除 `Direction`/`UnicodeBidi` 外的全部物理 `LonghandId`，`removeProperty("all")` 連同邏輯屬性一併移除，並於 `css_text` 加 O(1) 長度閘門支援合併序列化為 `all: <keyword>;`）；不選延後實作 `all` 的 1B-b，以直接涵蓋實戰 reset 用法與既有／新增 `all` WPT。
+3. **2026-12-06（第 1 段 決定 1B 選 1B-a）**：於第 1 段一併補上 `Shorthand::All`（僅收 CSS-wide keyword 與 `var()`，依 CSS Logical Properties 1 § 1 展開除 `Direction`/`UnicodeBidi` 外的全部 `LonghandId` 且邏輯在前、物理在後，`removeProperty("all")` 依 `is_affected_by_all()` 一併移除，並於 `css_text`／`all_shorthand_value` 加 O(1) 長度閘門支援單趟 O(N) 合併序列化為 `all: <keyword>;`）；不選延後實作 `all` 的 1B-b，以直接涵蓋實戰 reset 用法與既有／新增 `all` WPT。實作中同步將 presentational hints 設為獨立 `CascadePriority::LEVEL_PRESENTATIONAL_HINTS` 層級（位於 UA normal 與所有 Author 規則之間），確保 shadow `:host` 勝過 hints 且 `revert`／`revert-layer` 行為精準符合規範。
 
 ## 待決定
 

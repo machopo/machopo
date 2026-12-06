@@ -99,7 +99,7 @@ use selectors::matching::{
 use style_resolver::animation_style::{self, Recascade, Restyle, StyleChange, Timeline};
 use style_resolver::cascade::{
     Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache,
-    cascade_highlight, push_block,
+    cascade_highlight, push_block, push_presentational_hints,
 };
 
 use crate::bloom::StyleBloom;
@@ -4403,6 +4403,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             origin,
                             tree_order,
                             false,
+                            CascadePriority::UNLAYERED_LAYER,
                             specificity,
                             first.saturating_add(order),
                             &rule.block,
@@ -4457,6 +4458,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             origin,
                             tree_order,
                             false,
+                            CascadePriority::UNLAYERED_LAYER,
                             specificity,
                             first.saturating_add(order),
                             &rule.block,
@@ -4525,6 +4527,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             origin,
                             source.tree_order,
                             false,
+                            CascadePriority::UNLAYERED_LAYER,
                             specificity,
                             first.saturating_add(order),
                             &rule.block,
@@ -4564,6 +4567,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             origin,
                             source.tree_order,
                             false,
+                            CascadePriority::UNLAYERED_LAYER,
                             specificity,
                             first.saturating_add(order),
                             &rule.block,
@@ -4602,24 +4606,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             // Author level, specificity 0, and before every rule: order 0 is a
             // UA rule's at most, and those are a level below.
             if let Some((hints, digest)) = presentation {
-                debug_assert!(
-                    !hints.has_important(),
-                    "presentation hints must not contain !important declarations"
-                );
                 let source = match digest {
                     Some(digest) => BlockSource::Hints(hints, digest.get()),
                     None => BlockSource::Own,
                 };
-                push_block(
-                    |block| extra.push(block),
-                    Origin::Author,
-                    0,
-                    false,
-                    0,
-                    0,
-                    hints,
-                    source,
-                );
+                push_presentational_hints(|block| extra.push(block), hints, source);
             }
             if let Some(inline) = inline {
                 push_block(
@@ -4627,6 +4618,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     Origin::Author,
                     0,
                     true,
+                    CascadePriority::UNLAYERED_LAYER,
                     0,
                     0,
                     inline,

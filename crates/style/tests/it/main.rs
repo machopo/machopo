@@ -35,6 +35,7 @@ mod parallel;
 mod parts;
 mod query;
 mod recalc;
+mod revert;
 mod shadow;
 mod sheets;
 mod style_groups;

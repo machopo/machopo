@@ -18,7 +18,7 @@ use computed_style::StyleVariables;
 use cssparser::{ParseError, Parser, ParserInput, Token};
 
 use crate::css_url_data::UrlContext;
-use crate::properties::{Declaration, LonghandId, Shorthand, parse_longhands};
+use crate::properties::{CssWideKeyword, Declaration, LonghandId, Shorthand, parse_longhands};
 use crate::property_set::is_css_white_space;
 
 /// The most a substitution may produce (Blink's `kMaxVariableBytes`):
@@ -46,19 +46,22 @@ impl UnparsedValue {
         })
     }
 
+    /// Whether this `var()` declaration originated from the `all` shorthand.
+    #[inline]
+    pub fn is_all_shorthand(&self) -> bool {
+        self.shorthand == Some(Shorthand::All)
+    }
+
     /// The longhands it stands for (`id` alone, if it isn't a
     /// shorthand's), with `var()` substituted from `variables` and the
     /// result parsed; `None` if that fails (invalid at computed-value
     /// time).
     pub fn resolve(&self, id: LonghandId, variables: &StyleVariables) -> Option<Vec<Declaration>> {
         let css = substitute(&self.css, &mut |name| variables.get(name).cloned())?;
-        let longhands = match self.shorthand {
-            Some(shorthand) => shorthand.longhands(),
-            None => vec![id],
-        };
         let mut input = ParserInput::new(&css);
         let mut parser = Parser::new(&mut input);
-        let declarations = parse_longhands(self.shorthand, longhands, &mut parser).ok()?;
+        let longhand = self.shorthand.is_none().then_some(id);
+        let declarations = parse_longhands(self.shorthand, longhand, &mut parser).ok()?;
         let mut declarations: Vec<Declaration> = declarations.into_iter().map(|(d, _)| d).collect();
         if let Some(base) = &self.url_context {
             for declaration in &mut declarations {
@@ -305,13 +308,17 @@ fn substitute_var<'i>(
 }
 
 /// One custom property's declared value, for [`compute_custom_properties`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomDeclared<'a> {
     Value(&'a Arc<str>),
     /// `initial`: the guaranteed-invalid value.
     Initial,
     /// `inherit` or `unset` (custom properties inherit).
     Inherit,
+    /// `revert`: rolls back to the previous cascade origin.
+    Revert,
+    /// `revert-layer`: rolls back to the previous cascade layer.
+    RevertLayer,
 }
 
 impl<'a> CustomDeclared<'a> {
@@ -321,8 +328,23 @@ impl<'a> CustomDeclared<'a> {
             Self::Initial
         } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
             Self::Inherit
+        } else if value.eq_ignore_ascii_case("revert") {
+            Self::Revert
+        } else if value.eq_ignore_ascii_case("revert-layer") {
+            Self::RevertLayer
         } else {
             Self::Value(value)
+        }
+    }
+
+    /// Whether evaluating this declaration might roll back to a lower-priority
+    /// candidate (`revert`, `revert-layer`, or a value containing `var()`).
+    #[inline]
+    pub fn may_revert(self) -> bool {
+        match self {
+            Self::Revert | Self::RevertLayer => true,
+            Self::Value(value) => has_var(value),
+            Self::Initial | Self::Inherit => false,
         }
     }
 }
@@ -356,23 +378,102 @@ pub fn compute_custom_properties(
     for (name, value) in declared {
         let computed = match value {
             CustomDeclared::Initial => None,
-            CustomDeclared::Inherit => {
+            CustomDeclared::Inherit | CustomDeclared::Revert | CustomDeclared::RevertLayer => {
                 if !parent.contains(name) {
                     continue;
                 }
                 parent.get(name).cloned()
             }
-            CustomDeclared::Value(_) => resolver.resolve(name),
+            CustomDeclared::Value(_) => match resolver.resolve(name) {
+                ResolvedCustom::Inherit => {
+                    if !parent.contains(name) {
+                        continue;
+                    }
+                    parent.get(name).cloned()
+                }
+                ResolvedCustom::Invalid => None,
+                ResolvedCustom::Value(v) => Some(v),
+            },
         };
         variables.set((*name).clone(), computed);
     }
     variables
 }
 
+/// Computes an element's custom properties from priority-ordered candidates
+/// (highest priority first per property name), supporting `revert` and
+/// `revert-layer` both directly and after `var()` substitution (Blink's
+/// `StyleCascade` custom-property rollback with `CascadePriorityList`).
+///
+/// `cutoff_for(previous, priority, keyword)` tightens the rollback cutoff when
+/// a declaration at `priority` evaluates to `Revert` or `RevertLayer`, and
+/// `allows(cutoff, candidate_priority)` reports whether a lower-priority
+/// candidate survives that cutoff.
+pub fn compute_custom_properties_with_rollback<P: Copy, C: Copy>(
+    parent: &StyleVariables,
+    candidates: &[(&Arc<str>, P, CustomDeclared<'_>)],
+    cutoff_for: impl Fn(Option<C>, P, CssWideKeyword) -> C,
+    allows: impl Fn(C, P) -> bool,
+) -> StyleVariables {
+    let mut variables = parent.clone();
+    if candidates.is_empty() {
+        return variables;
+    }
+    let mut spans: rustc_hash::FxHashMap<&str, (usize, usize)> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
+    let mut next = vec![usize::MAX; candidates.len()];
+    let mut names: Vec<&Arc<str>> = Vec::with_capacity(candidates.len());
+    for (i, (name, ..)) in candidates.iter().enumerate() {
+        match spans.entry(&***name) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((i, i));
+                names.push(*name);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (_, last) = e.get_mut();
+                next[*last] = i;
+                *last = i;
+            }
+        }
+    }
+    let mut resolver = RollbackResolver {
+        parent,
+        candidates,
+        spans: &spans,
+        next: &next,
+        cutoff_for: &cutoff_for,
+        allows: &allows,
+        done: rustc_hash::FxHashMap::default(),
+        stack: Vec::new(),
+        cycle_start: usize::MAX,
+        cycle_end: 0,
+        _cutoff: std::marker::PhantomData,
+    };
+    for name in names {
+        match resolver.resolve(name) {
+            ResolvedCustom::Inherit => {
+                // `variables` already starts as `parent.clone()`, so inheriting
+                // preserves `parent`'s presence/value without inserting a new
+                // guaranteed-invalid entry.
+            }
+            ResolvedCustom::Invalid => variables.set(name.clone(), None),
+            ResolvedCustom::Value(value) => variables.set(name.clone(), Some(value)),
+        }
+    }
+    variables
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedCustom {
+    Inherit,
+    Invalid,
+    Value(Arc<str>),
+}
+
 struct Resolver<'a, 'd> {
     parent: &'a StyleVariables,
     declared: &'a HashMap<&'d str, CustomDeclared<'d>>,
-    done: HashMap<&'d str, Option<Arc<str>>>,
+    done: HashMap<&'d str, ResolvedCustom>,
     /// The properties being resolved, outermost first.
     stack: Vec<&'d str>,
     /// The places in `stack` of the cycle found (Blink's
@@ -385,13 +486,15 @@ struct Resolver<'a, 'd> {
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
-    fn resolve(&mut self, name: &str) -> Option<Arc<str>> {
+    fn resolve(&mut self, name: &str) -> ResolvedCustom {
         let Some((&name, &declared)) = self.declared.get_key_value(name) else {
-            return self.parent.get(name).cloned();
+            return ResolvedCustom::Inherit;
         };
         let value = match declared {
-            CustomDeclared::Initial => return None,
-            CustomDeclared::Inherit => return self.parent.get(name).cloned(),
+            CustomDeclared::Initial => return ResolvedCustom::Invalid,
+            CustomDeclared::Inherit | CustomDeclared::Revert | CustomDeclared::RevertLayer => {
+                return ResolvedCustom::Inherit;
+            }
             CustomDeclared::Value(value) => value,
         };
         if let Some(done) = self.done.get(name) {
@@ -400,13 +503,17 @@ impl<'a, 'd> Resolver<'a, 'd> {
         if let Some(i) = self.stack.iter().position(|&n| n == name) {
             self.cycle_start = self.cycle_start.min(i);
             self.cycle_end = self.stack.len();
-            return None;
+            return ResolvedCustom::Invalid;
         }
         let computed = if has_var(value) {
             // Where it goes on the stack.
             let depth = self.stack.len();
             self.stack.push(name);
-            let substituted = substitute(value, &mut |n| self.resolve(n));
+            let substituted = substitute(value, &mut |n| match self.resolve(n) {
+                ResolvedCustom::Inherit => self.parent.get(n).cloned(),
+                ResolvedCustom::Invalid => None,
+                ResolvedCustom::Value(v) => Some(v),
+            });
             self.stack.pop();
             let in_cycle = (self.cycle_start..self.cycle_end).contains(&depth);
             if self.cycle_start >= self.stack.len() {
@@ -414,18 +521,128 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.cycle_end = 0;
             }
             match substituted {
-                _ if in_cycle => None,
+                _ if in_cycle => ResolvedCustom::Invalid,
                 // A CSS-wide keyword alone, once substituted, is that
                 // keyword (css-variables-2).
-                Some(text) => match CustomDeclared::new(&Arc::from(text)) {
-                    CustomDeclared::Initial => None,
-                    CustomDeclared::Inherit => self.parent.get(name).cloned(),
-                    CustomDeclared::Value(text) => Some(text.clone()),
-                },
-                None => None,
+                Some(text) => {
+                    let text = Arc::from(text);
+                    match CustomDeclared::new(&text) {
+                        CustomDeclared::Initial => ResolvedCustom::Invalid,
+                        CustomDeclared::Inherit
+                        | CustomDeclared::Revert
+                        | CustomDeclared::RevertLayer => ResolvedCustom::Inherit,
+                        CustomDeclared::Value(_) => ResolvedCustom::Value(text),
+                    }
+                }
+                None => ResolvedCustom::Invalid,
             }
         } else {
-            Some(value.clone())
+            ResolvedCustom::Value(value.clone())
+        };
+        self.done.insert(name, computed.clone());
+        computed
+    }
+}
+
+struct RollbackResolver<'a, 'd, P, C, F, G> {
+    parent: &'a StyleVariables,
+    candidates: &'a [(&'d Arc<str>, P, CustomDeclared<'d>)],
+    spans: &'a rustc_hash::FxHashMap<&'d str, (usize, usize)>,
+    next: &'a [usize],
+    cutoff_for: &'a F,
+    allows: &'a G,
+    done: rustc_hash::FxHashMap<&'d str, ResolvedCustom>,
+    stack: Vec<&'d str>,
+    cycle_start: usize,
+    cycle_end: usize,
+    _cutoff: std::marker::PhantomData<C>,
+}
+
+impl<'a, 'd, P: Copy, C: Copy, F, G> RollbackResolver<'a, 'd, P, C, F, G>
+where
+    F: Fn(Option<C>, P, CssWideKeyword) -> C,
+    G: Fn(C, P) -> bool,
+{
+    fn resolve(&mut self, name: &str) -> ResolvedCustom {
+        let Some((&name, &(first, _))) = self.spans.get_key_value(name) else {
+            return ResolvedCustom::Inherit;
+        };
+        if let Some(done) = self.done.get(name) {
+            return done.clone();
+        }
+        if let Some(i) = self.stack.iter().position(|&n| n == name) {
+            self.cycle_start = self.cycle_start.min(i);
+            self.cycle_end = self.stack.len();
+            return ResolvedCustom::Invalid;
+        }
+        let mut idx = first;
+        let mut cutoff: Option<C> = None;
+        let computed = loop {
+            if idx == usize::MAX {
+                break ResolvedCustom::Inherit;
+            }
+            let (_, priority, declared) = self.candidates[idx];
+            idx = self.next[idx];
+            if let Some(active) = cutoff
+                && !(self.allows)(active, priority)
+            {
+                continue;
+            }
+            match declared {
+                CustomDeclared::Initial => break ResolvedCustom::Invalid,
+                CustomDeclared::Inherit => break ResolvedCustom::Inherit,
+                CustomDeclared::Revert => {
+                    cutoff = Some((self.cutoff_for)(cutoff, priority, CssWideKeyword::Revert));
+                }
+                CustomDeclared::RevertLayer => {
+                    cutoff = Some((self.cutoff_for)(
+                        cutoff,
+                        priority,
+                        CssWideKeyword::RevertLayer,
+                    ));
+                }
+                CustomDeclared::Value(value) if !has_var(value) => {
+                    break ResolvedCustom::Value(value.clone());
+                }
+                CustomDeclared::Value(value) => {
+                    let depth = self.stack.len();
+                    self.stack.push(name);
+                    let substituted = substitute(value, &mut |n| match self.resolve(n) {
+                        ResolvedCustom::Inherit => self.parent.get(n).cloned(),
+                        ResolvedCustom::Invalid => None,
+                        ResolvedCustom::Value(v) => Some(v),
+                    });
+                    self.stack.pop();
+                    let in_cycle = (self.cycle_start..self.cycle_end).contains(&depth);
+                    if self.cycle_start >= self.stack.len() {
+                        self.cycle_start = usize::MAX;
+                        self.cycle_end = 0;
+                    }
+                    if in_cycle {
+                        break ResolvedCustom::Invalid;
+                    }
+                    let Some(text) = substituted else {
+                        break ResolvedCustom::Invalid;
+                    };
+                    let text = Arc::from(text);
+                    match CustomDeclared::new(&text) {
+                        CustomDeclared::Initial => break ResolvedCustom::Invalid,
+                        CustomDeclared::Inherit => break ResolvedCustom::Inherit,
+                        CustomDeclared::Revert => {
+                            cutoff =
+                                Some((self.cutoff_for)(cutoff, priority, CssWideKeyword::Revert));
+                        }
+                        CustomDeclared::RevertLayer => {
+                            cutoff = Some((self.cutoff_for)(
+                                cutoff,
+                                priority,
+                                CssWideKeyword::RevertLayer,
+                            ));
+                        }
+                        CustomDeclared::Value(_) => break ResolvedCustom::Value(text),
+                    }
+                }
+            }
         };
         self.done.insert(name, computed.clone());
         computed

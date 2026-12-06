@@ -1500,6 +1500,13 @@ impl LonghandId {
         (self as usize) >= (Self::MarginBlockStart as usize)
     }
 
+    /// Whether the `all` shorthand affects this longhand (CSS Cascade 4 § 3.1:
+    /// every standard property except `direction` and `unicode-bidi`).
+    #[inline]
+    pub const fn is_affected_by_all(self) -> bool {
+        !matches!(self, Self::Direction | Self::UnicodeBidi)
+    }
+
     /// The logical property group this longhand is in (css-logical), as
     /// the physical longhands of the group: a flow-relative longhand and
     /// its physical ones, which the cascade weighs against each other in
@@ -3008,6 +3015,8 @@ pub enum CssWideKeyword {
     Initial,
     Inherit,
     Unset,
+    Revert,
+    RevertLayer,
 }
 
 /// A declared value. Which variant goes with which property is decided by
@@ -3404,7 +3413,14 @@ pub enum Shorthand {
     Animation,
     /// `animation-range`: each animation's start and end.
     AnimationRange,
+    /// `all`: resets every standard property except `direction` and
+    /// `unicode-bidi` (accepts only CSS-wide keywords or `var()`).
+    All,
 }
+
+/// Number of longhands encompassed by [`Shorthand::All`]: all longhands except
+/// `direction` and `unicode-bidi`.
+pub(crate) const ALL_SHORTHAND_LONGHAND_COUNT: usize = LonghandId::COUNT - 2;
 
 const SIDES_SHORTHANDS: [(&str, [LonghandId; 4]); 6] = [
     ("margin", MARGIN),
@@ -3484,6 +3500,7 @@ impl Shorthand {
             "transition" => Self::Transition,
             "animation" => Self::Animation,
             "animation-range" => Self::AnimationRange,
+            "all" => Self::All,
             _ => return None,
         })
     }
@@ -3528,11 +3545,13 @@ impl Shorthand {
             Self::Transition => "transition",
             Self::Animation => "animation",
             Self::AnimationRange => "animation-range",
+            Self::All => "all",
         }
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 56] = [
+    pub(crate) const ALL: [Self; 57] = [
+        Self::All,
         Self::Sides(0),
         Self::Sides(1),
         Self::Sides(2),
@@ -3761,7 +3780,42 @@ impl Shorthand {
                 f(AnimationRangeStart);
                 f(AnimationRangeEnd);
             }
+            // CSS Logical Properties 1 § 1: shorthands encompassing both
+            // logical and physical longhands set physical longhands last.
+            Self::All => {
+                let logical_start = MarginBlockStart as usize;
+                for &id in &LonghandId::ALL[logical_start..] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }
+                for &id in &LonghandId::ALL[..logical_start] {
+                    if id.is_affected_by_all() {
+                        f(id);
+                    }
+                }
+            }
         }
+    }
+
+    /// Number of longhands this shorthand sets, without allocating.
+    pub(crate) fn longhand_count(self) -> usize {
+        let mut count = 0usize;
+        if self == Self::All {
+            return ALL_SHORTHAND_LONGHAND_COUNT;
+        }
+        self.for_each_longhand(|_| count = count.saturating_add(1));
+        count
+    }
+
+    /// Whether this shorthand sets `id`, without allocating.
+    pub(crate) fn contains(self, target: LonghandId) -> bool {
+        if self == Self::All {
+            return target.is_affected_by_all();
+        }
+        let mut found = false;
+        self.for_each_longhand(|id| found |= id == target);
+        found
     }
 
     pub(crate) fn longhands(self) -> Vec<LonghandId> {
@@ -3849,6 +3903,7 @@ impl Shorthand {
                     ),
                 ])
             }
+            Self::All => Err(input.new_custom_error(())),
             _ => Ok(self
                 .parse_values(input)?
                 .into_iter()
@@ -3870,7 +3925,8 @@ impl Shorthand {
             | Self::TextDecoration
             | Self::Background
             | Self::Animation
-            | Self::BackgroundPosition => {
+            | Self::BackgroundPosition
+            | Self::All => {
                 unreachable!("parsed by Shorthand::parse")
             }
             Self::Sides(i) => parse_sides(input, SIDES_SHORTHANDS[usize::from(i)].1[0]),
@@ -4115,18 +4171,19 @@ pub fn parse_declaration(
     name: &str,
     input: &mut Parser<'_, '_>,
 ) -> Result<(Option<Shorthand>, Vec<(Declaration, bool)>), DeclarationError> {
-    let shorthand = Shorthand::from_name(name);
-    let longhands = match (shorthand, LonghandId::from_name(name)) {
-        (Some(shorthand), _) => shorthand.longhands(),
-        (None, Some(id)) => vec![id],
-        (None, None) => return Err(DeclarationError::UnsupportedProperty),
+    if let Some(shorthand) = Shorthand::from_name(name) {
+        return parse_longhands(Some(shorthand), None, input)
+            .map(|declarations| (Some(shorthand), declarations));
+    }
+    let Some(id) = LonghandId::from_name(name) else {
+        return Err(DeclarationError::UnsupportedProperty);
     };
-    parse_longhands(shorthand, longhands, input).map(|declarations| (shorthand, declarations))
+    parse_longhands(None, Some(id), input).map(|declarations| (None, declarations))
 }
 
 pub(crate) fn parse_longhands(
     shorthand: Option<Shorthand>,
-    longhands: Vec<LonghandId>,
+    longhand: Option<LonghandId>,
     input: &mut Parser<'_, '_>,
 ) -> Result<Vec<(Declaration, bool)>, DeclarationError> {
     let wide = input.try_parse(|i| {
@@ -4136,6 +4193,8 @@ pub(crate) fn parse_longhands(
             "initial" => CssWideKeyword::Initial,
             "inherit" => CssWideKeyword::Inherit,
             "unset" => CssWideKeyword::Unset,
+            "revert" => CssWideKeyword::Revert,
+            "revert-layer" => CssWideKeyword::RevertLayer,
             _ => return Err(location.new_custom_error(())),
         };
         i.expect_exhausted()?;
@@ -4146,7 +4205,7 @@ pub(crate) fn parse_longhands(
     let expand = |value: Value| {
         let longhands = match shorthand {
             Some(shorthand) => shorthand.expanded_longhands(),
-            None => longhands.clone(),
+            None => vec![longhand.expect("either shorthand or longhand is set")],
         };
         longhands
             .into_iter()
@@ -4181,7 +4240,10 @@ pub(crate) fn parse_longhands(
 
     let values = match shorthand {
         Some(shorthand) => shorthand.parse(input),
-        None => longhands[0].parse_value(input).map(|v| vec![(v, false)]),
+        None => longhand
+            .expect("either shorthand or longhand is set")
+            .parse_value(input)
+            .map(|v| vec![(v, false)]),
     };
     let values = values
         .and_then(|values| {
@@ -4191,6 +4253,10 @@ pub(crate) fn parse_longhands(
                 .map_err(Into::into)
         })
         .map_err(|_| DeclarationError::InvalidValue)?;
+    let longhands = match shorthand {
+        Some(shorthand) => shorthand.longhands(),
+        None => vec![longhand.expect("either shorthand or longhand is set")],
+    };
     debug_assert_eq!(values.len(), longhands.len());
     Ok(longhands
         .into_iter()
@@ -4732,6 +4798,9 @@ pub fn apply(
             CssWideKeyword::Inherit => true,
             CssWideKeyword::Initial => false,
             CssWideKeyword::Unset => id.is_inherited(),
+            CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+                unreachable!("revert keywords are resolved by the cascade")
+            }
         };
         // A child of it takes what it has of its parent's non-inherited
         // values again when they change.

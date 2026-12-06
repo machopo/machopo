@@ -417,6 +417,9 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
         Shorthand::Transition => transition_to_css(values)?,
         Shorthand::Animation => animation_to_css(values)?,
         Shorthand::AnimationRange => crate::animation::animation_range_to_css(values)?,
+        // `all` only accepts CSS-wide keywords or `var()`, both handled before
+        // `shorthand_to_css`.
+        Shorthand::All => return None,
     })
 }
 
@@ -854,6 +857,8 @@ pub(crate) fn css_wide_name(keyword: CssWideKeyword) -> &'static str {
         CssWideKeyword::Initial => "initial",
         CssWideKeyword::Inherit => "inherit",
         CssWideKeyword::Unset => "unset",
+        CssWideKeyword::Revert => "revert",
+        CssWideKeyword::RevertLayer => "revert-layer",
     }
 }
 

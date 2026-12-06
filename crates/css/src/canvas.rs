@@ -354,6 +354,9 @@ mod tests {
         for text in [
             "inherit",
             "initial",
+            "unset",
+            "revert",
+            "revert-layer",
             "12px",
             "serif",
             "var(--f)",
@@ -362,6 +365,13 @@ mod tests {
             "bold bold 12px a",
         ] {
             assert_eq!(font(text), None, "{text}");
+        }
+        for color in ["inherit", "initial", "unset", "revert", "revert-layer"] {
+            assert_eq!(
+                parse_canvas_color(color, &gfx::SystemColors::DEFAULT),
+                None,
+                "{color}"
+            );
         }
     }
 

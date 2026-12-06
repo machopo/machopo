@@ -13,11 +13,13 @@ use cssparser::{
 };
 
 use crate::properties::{
-    Declaration, DeclarationError, LonghandId, Shorthand, Value, parse_declaration,
+    ALL_SHORTHAND_LONGHAND_COUNT, CssWideKeyword, Declaration, DeclarationError, LonghandId,
+    Shorthand, Value, parse_declaration,
 };
 use crate::serialize::{background_computed_to_css, css_wide_name, shorthand_to_css, value_text};
 use crate::stylesheet::{ParseLog, parse_declaration_list};
 use crate::values::parse_simple_color;
+use crate::variables::CustomDeclared;
 
 /// One declaration of a block (Blink's `CSSPropertyValue`).
 #[derive(Debug, Clone, PartialEq)]
@@ -167,14 +169,16 @@ pub(crate) fn is_custom_property_name(name: &str) -> bool {
     name.len() > 2 && name.starts_with("--")
 }
 
-const FLAG_IMPORTANT: u8 = 1 << 0;
-const FLAG_NORMAL_CUSTOM: u8 = 1 << 1;
-const FLAG_IMPORTANT_CUSTOM: u8 = 1 << 2;
-const FLAG_NORMAL_FONT_SIZE: u8 = 1 << 3;
-const FLAG_IMPORTANT_FONT_SIZE: u8 = 1 << 4;
-const FLAG_NORMAL_INHERITED: u8 = 1 << 5;
-const FLAG_IMPORTANT_INHERITED: u8 = 1 << 6;
-const FLAG_NON_INHERITED_VAR: u8 = 1 << 7;
+const FLAG_IMPORTANT: u16 = 1 << 0;
+const FLAG_NORMAL_CUSTOM: u16 = 1 << 1;
+const FLAG_IMPORTANT_CUSTOM: u16 = 1 << 2;
+const FLAG_NORMAL_FONT_SIZE: u16 = 1 << 3;
+const FLAG_IMPORTANT_FONT_SIZE: u16 = 1 << 4;
+const FLAG_NORMAL_INHERITED: u16 = 1 << 5;
+const FLAG_IMPORTANT_INHERITED: u16 = 1 << 6;
+const FLAG_NON_INHERITED_VAR: u16 = 1 << 7;
+const FLAG_NORMAL_REVERT: u16 = 1 << 8;
+const FLAG_IMPORTANT_REVERT: u16 = 1 << 9;
 
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
@@ -183,9 +187,12 @@ const FLAG_NON_INHERITED_VAR: u8 = 1 << 7;
 pub struct CssPropertyValueSet {
     values: Vec<PropertyValue>,
     /// Precomputed summary of `values` so the cascade can skip blocks with no
-    /// custom properties, `font-size`, or `!important` declarations in O(1).
-    flags: u8,
+    /// custom properties, `font-size`, `!important`, or `revert*` declarations
+    /// in O(1).
+    flags: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<CssPropertyValueSet>() == 32);
 
 impl CssPropertyValueSet {
     fn from_values(values: Vec<PropertyValue>) -> Self {
@@ -193,19 +200,29 @@ impl CssPropertyValueSet {
         Self { values, flags }
     }
 
-    fn compute_flags(values: &[PropertyValue]) -> u8 {
+    fn compute_flags(values: &[PropertyValue]) -> u16 {
         let mut flags = 0;
         for value in values {
             if value.important {
                 flags |= FLAG_IMPORTANT;
             }
             match &value.declaration {
-                PropertyDeclaration::Custom(_) => {
+                PropertyDeclaration::Custom(custom) => {
                     flags |= if value.important {
                         FLAG_IMPORTANT_CUSTOM
                     } else {
                         FLAG_NORMAL_CUSTOM
                     };
+                    if matches!(
+                        CustomDeclared::new(&custom.1),
+                        CustomDeclared::Revert | CustomDeclared::RevertLayer
+                    ) {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_REVERT
+                        } else {
+                            FLAG_NORMAL_REVERT
+                        };
+                    }
                 }
                 PropertyDeclaration::Longhand(declaration) => {
                     if declaration.id == LonghandId::FontSize {
@@ -223,6 +240,16 @@ impl CssPropertyValueSet {
                         };
                     } else if matches!(declaration.value, Value::Unparsed(_)) {
                         flags |= FLAG_NON_INHERITED_VAR;
+                    }
+                    if matches!(
+                        declaration.value,
+                        Value::CssWide(CssWideKeyword::Revert | CssWideKeyword::RevertLayer)
+                    ) {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_REVERT
+                        } else {
+                            FLAG_NORMAL_REVERT
+                        };
                     }
                 }
             }
@@ -416,6 +443,19 @@ impl CssPropertyValueSet {
         self.flags & FLAG_NON_INHERITED_VAR != 0
     }
 
+    /// Whether the block has any explicit `revert` or `revert-layer`
+    /// declaration of `important` (longhand or custom property).
+    #[inline]
+    pub fn has_revert(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_REVERT
+        } else {
+            FLAG_NORMAL_REVERT
+        };
+        self.flags & bit != 0
+    }
+
     /// The number of declarations (`CSSStyleDeclaration.length`):
     /// longhands, not shorthands.
     pub fn len(&self) -> usize {
@@ -508,6 +548,25 @@ impl CssPropertyValueSet {
                 .is_some_and(|value| value.important),
             Some(PropertyName::Longhand(id)) => {
                 self.find_longhand(id).is_some_and(|value| value.important)
+            }
+            Some(PropertyName::Shorthand(Shorthand::All)) => {
+                if self.values.len() < ALL_SHORTHAND_LONGHAND_COUNT {
+                    false
+                } else {
+                    let mut count = 0usize;
+                    for value in &self.values {
+                        if let PropertyDeclaration::Longhand(declaration) = &value.declaration
+                            && declaration.id.is_affected_by_all()
+                        {
+                            if !value.important {
+                                count = 0;
+                                break;
+                            }
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    count == ALL_SHORTHAND_LONGHAND_COUNT
+                }
             }
             Some(PropertyName::Shorthand(shorthand)) => shorthand
                 .longhands()
@@ -613,12 +672,15 @@ impl CssPropertyValueSet {
                     declaration.resolve_urls(base, &mut unparsed);
                 }
             }
-            changed |= self.set(PropertyValue {
+            changed |= self.set_without_flags(PropertyValue {
                 declaration: PropertyDeclaration::Longhand(declaration),
                 important,
                 implicit,
                 shorthand,
             });
+        }
+        if changed {
+            self.flags = Self::compute_flags(&self.values);
         }
         changed
     }
@@ -631,6 +693,14 @@ impl CssPropertyValueSet {
     /// that it wins as the last set (CSSOM's "set a CSS declaration";
     /// Blink's `FindInsertionPointForID`).
     fn set(&mut self, value: PropertyValue) -> bool {
+        let changed = self.set_without_flags(value);
+        if changed {
+            self.flags = Self::compute_flags(&self.values);
+        }
+        changed
+    }
+
+    fn set_without_flags(&mut self, value: PropertyValue) -> bool {
         let key = value.declaration.key();
         let Some(i) = self
             .values
@@ -638,7 +708,6 @@ impl CssPropertyValueSet {
             .position(|old| old.declaration.key() == key)
         else {
             self.values.push(value);
-            self.flags = Self::compute_flags(&self.values);
             return true;
         };
         let old = &self.values[i];
@@ -659,7 +728,6 @@ impl CssPropertyValueSet {
         } else {
             self.values[i] = value;
         }
-        self.flags = Self::compute_flags(&self.values);
         true
     }
 
@@ -679,6 +747,14 @@ impl CssPropertyValueSet {
             PropertyName::Longhand(id) => self
                 .values
                 .retain(|value| value.declaration.key() != PropertyKey::Longhand(id)),
+            PropertyName::Shorthand(Shorthand::All) => {
+                self.values.retain(|value| {
+                    !matches!(
+                        value.declaration.key(),
+                        PropertyKey::Longhand(id) if id.is_affected_by_all()
+                    )
+                });
+            }
             PropertyName::Shorthand(shorthand) => {
                 let longhands = shorthand.longhands();
                 self.values.retain(|value| {
@@ -707,10 +783,62 @@ impl CssPropertyValueSet {
         background_computed_to_css(&values)
     }
 
+    /// Single-pass serialization for `Shorthand::All`: requires every longhand
+    /// affected by `all` to share the same importance and either the same
+    /// CSS-wide keyword or the same `all` `UnparsedValue`.
+    fn all_shorthand_value(&self) -> Option<String> {
+        if self.values.len() < ALL_SHORTHAND_LONGHAND_COUNT {
+            return None;
+        }
+        enum Common<'a> {
+            Wide(CssWideKeyword),
+            Unparsed(&'a Arc<crate::variables::UnparsedValue>),
+        }
+        let mut count = 0usize;
+        let mut important = None;
+        let mut common: Option<Common<'_>> = None;
+        for value in &self.values {
+            let PropertyDeclaration::Longhand(declaration) = &value.declaration else {
+                continue;
+            };
+            if !declaration.id.is_affected_by_all() {
+                continue;
+            }
+            if let Some(first_important) = important {
+                if value.important != first_important {
+                    return None;
+                }
+            } else {
+                important = Some(value.important);
+            }
+            match (&common, &declaration.value) {
+                (None, Value::CssWide(keyword)) => common = Some(Common::Wide(*keyword)),
+                (Some(Common::Wide(expected)), Value::CssWide(keyword)) if keyword == expected => {}
+                (None, Value::Unparsed(unparsed)) if unparsed.shorthand == Some(Shorthand::All) => {
+                    common = Some(Common::Unparsed(unparsed));
+                }
+                (Some(Common::Unparsed(expected)), Value::Unparsed(unparsed))
+                    if Arc::ptr_eq(unparsed, expected) => {}
+                _ => return None,
+            }
+            count = count.saturating_add(1);
+        }
+        if count != ALL_SHORTHAND_LONGHAND_COUNT {
+            return None;
+        }
+        match common? {
+            Common::Wide(keyword) => Some(css_wide_name(keyword).to_owned()),
+            Common::Unparsed(unparsed) => Some(unparsed.css.to_string()),
+        }
+    }
+
     /// The shorthand's value made from its longhands (Blink's
     /// `SerializeShorthand`): `None` unless they are all set with the same
     /// importance, and either all the same CSS-wide keyword or none.
     fn shorthand_value(&self, shorthand: Shorthand) -> Option<String> {
+        if shorthand == Shorthand::All {
+            return self.all_shorthand_value();
+        }
         let values: Vec<&PropertyValue> = shorthand
             .longhands()
             .into_iter()
@@ -780,7 +908,29 @@ impl CssPropertyValueSet {
                     if serialized.contains(&declaration.id) {
                         continue;
                     }
-                    let as_shorthand =
+                    let as_all = if self.values.len() >= ALL_SHORTHAND_LONGHAND_COUNT
+                        && declaration.id.is_affected_by_all()
+                        && shorthands_tried.insert(Shorthand::All)
+                    {
+                        self.all_shorthand_value()
+                            .filter(|_| {
+                                !LonghandId::ALL
+                                    .iter()
+                                    .any(|id| id.is_affected_by_all() && serialized.contains(id))
+                            })
+                            .map(|text| {
+                                serialized.extend(
+                                    LonghandId::ALL
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| id.is_affected_by_all()),
+                                );
+                                ("all".to_owned(), text)
+                            })
+                    } else {
+                        None
+                    };
+                    let as_shorthand = as_all.or_else(|| {
                         shorthands_for(declaration.id)
                             .into_iter()
                             .find_map(|shorthand| {
@@ -794,7 +944,8 @@ impl CssPropertyValueSet {
                                 let text = self.shorthand_value(shorthand)?;
                                 serialized.extend(longhands);
                                 Some((shorthand.name().to_owned(), text))
-                            });
+                            })
+                    });
                     as_shorthand.unwrap_or_else(|| {
                         serialized.insert(declaration.id);
                         (
@@ -811,16 +962,13 @@ impl CssPropertyValueSet {
     }
 }
 
-/// The shorthands that set `id`, the one with the most longhands first.
+/// The shorthands (other than `all`, tried first with an O(1) length guard in
+/// `css_text`) that set `id`, the one with the most longhands first.
 fn shorthands_for(id: LonghandId) -> Vec<Shorthand> {
     let mut shorthands: Vec<(Shorthand, usize)> = Shorthand::ALL
         .into_iter()
-        .filter_map(|shorthand| {
-            let longhands = shorthand.longhands();
-            longhands
-                .contains(&id)
-                .then_some((shorthand, longhands.len()))
-        })
+        .filter(|&shorthand| shorthand != Shorthand::All && shorthand.contains(id))
+        .map(|shorthand| (shorthand, shorthand.longhand_count()))
         .collect();
     shorthands.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     shorthands
@@ -979,5 +1127,145 @@ mod tests {
             "PropertyValue={}",
             size_of::<PropertyValue>()
         );
+    }
+
+    #[test]
+    fn revert_flags_and_all_shorthand_cssom() {
+        // Explicit `revert` and `revert-layer` (longhand & custom) set the revert flags.
+        let mut set = CssPropertyValueSet::parse("color: ReVeRt; width: 10px;");
+        assert!(set.has_revert(false));
+        assert!(!set.has_revert(true));
+        assert_eq!(set.property_value("color"), "revert");
+        assert!(set.set_property("color", "red", ""));
+        assert!(!set.has_revert(false));
+        assert!(set.set_property("--x", "REVERT-LAYER", "important"));
+        assert!(!set.has_revert(false));
+        assert!(set.has_revert(true));
+        assert!(set.remove_property("--x").1);
+        assert!(!set.has_revert(true));
+
+        // `CSS.supports` accepts CSS-wide keywords and `var()` for `all`, rejects others.
+        for valid in [
+            "initial",
+            "inherit",
+            "unset",
+            "revert",
+            "revert-layer",
+            "var(--a)",
+        ] {
+            assert!(
+                crate::css_namespace::supports_declaration("all", valid),
+                "all: {valid}"
+            );
+        }
+        for invalid in ["10px", "none", "red", "revert inherit", ""] {
+            assert!(
+                !crate::css_namespace::supports_declaration("all", invalid),
+                "all: {invalid}"
+            );
+        }
+        assert!(crate::css_namespace::supports_declaration(
+            "color", "revert"
+        ));
+        assert!(crate::css_namespace::supports_declaration(
+            "color",
+            "revert-layer"
+        ));
+
+        // `all` shorthand serialization, exclusions (`direction`, `unicode-bidi`, custom),
+        // logical property ordering (physical last), and `remove_property("all")`.
+        let block = CssPropertyValueSet::parse("all: inherit;");
+        assert_eq!(block.css_text(), "all: inherit;");
+        assert_eq!(block.property_value("all"), "inherit");
+        assert_eq!(block.property_value("width"), "inherit");
+        assert_eq!(block.property_value("margin-inline-start"), "inherit");
+        assert_eq!(block.property_value("direction"), "");
+        assert_eq!(block.property_value("unicode-bidi"), "");
+        assert_eq!(block.property_priority("all"), "");
+
+        // Physical longhands must follow logical longhands in `all` expansion.
+        let logical_pos = block
+            .values
+            .iter()
+            .position(|v| {
+                v.declaration.key() == PropertyKey::Longhand(LonghandId::MarginInlineStart)
+            })
+            .expect("margin-inline-start in `all`");
+        let physical_pos = block
+            .values
+            .iter()
+            .position(|v| v.declaration.key() == PropertyKey::Longhand(LonghandId::MarginLeft))
+            .expect("margin-left in `all`");
+        assert!(logical_pos < physical_pos);
+
+        let mixed = CssPropertyValueSet::parse(
+            "width: 100px; --a: a; direction: ltr; all: revert; unicode-bidi: plaintext; --b: b; height: revert;",
+        );
+        assert_eq!(
+            mixed.css_text(),
+            "--a: a; direction: ltr; all: revert; unicode-bidi: plaintext; --b: b;"
+        );
+        assert_eq!(mixed.property_value("all"), "revert");
+
+        // All computable longhands set to `inherit` collapses to `all` + exclusions.
+        let mut all_text = String::from("all: inherit; ");
+        for name in crate::computed::computable_properties() {
+            all_text.push_str(name);
+            all_text.push_str(": inherit; ");
+        }
+        let all_longhands = CssPropertyValueSet::parse(&all_text);
+        assert_eq!(
+            all_longhands.css_text(),
+            "all: inherit; direction: inherit; unicode-bidi: inherit;"
+        );
+
+        // Overriding a single longhand (or mixing importance) clears `getPropertyValue("all")`.
+        let mut overridden = CssPropertyValueSet::parse("all: revert !important;");
+        assert_eq!(overridden.property_value("all"), "revert");
+        assert_eq!(overridden.property_priority("all"), "important");
+        assert_eq!(overridden.css_text(), "all: revert !important;");
+        assert!(overridden.set_property("width", "revert", ""));
+        assert_eq!(overridden.property_value("all"), "");
+        assert_eq!(overridden.property_priority("all"), "");
+
+        // Removing one affected longhand while custom properties keep `values.len() >= ALL_SHORTHAND_LONGHAND_COUNT`
+        // must NOT serialize back as `all`.
+        let mut missing_one =
+            CssPropertyValueSet::parse("all: revert !important; --extra1: 1; --extra2: 2;");
+        assert!(missing_one.remove_property("width").1);
+        assert!(missing_one.len() >= ALL_SHORTHAND_LONGHAND_COUNT);
+        assert_eq!(missing_one.property_value("all"), "");
+        assert_eq!(missing_one.property_priority("all"), "");
+
+        // `all: var(--x)` serializes back until any longhand is overridden.
+        let mut all_var = CssPropertyValueSet::parse("all: var(--x);");
+        assert_eq!(all_var.property_value("all"), "var(--x)");
+        assert_eq!(all_var.css_text(), "all: var(--x);");
+        assert!(all_var.set_property("color", "red", ""));
+        assert_eq!(all_var.property_value("all"), "");
+
+        // `remove_property("all")` removes physical + logical longhands, keeping
+        // `direction`, `unicode-bidi`, and custom properties.
+        let mut rem = CssPropertyValueSet::parse(
+            "width: 50px; margin-inline-start: 10px; direction: rtl; unicode-bidi: embed; --k: 1;",
+        );
+        let (old, changed) = rem.remove_property("all");
+        assert_eq!(old, "");
+        assert!(changed);
+        assert_eq!(
+            rem.css_text(),
+            "direction: rtl; unicode-bidi: embed; --k: 1;"
+        );
+        let mut rem_all = CssPropertyValueSet::parse("all: revert-layer;");
+        let (old, changed) = rem_all.remove_property("all");
+        assert_eq!(old, "revert-layer");
+        assert!(changed);
+        assert!(rem_all.is_empty());
+
+        // `getComputedStyle().getPropertyValue("all")` stays empty; `style.all` exists.
+        assert!(crate::computed::shorthand_longhands("all").is_none());
+        assert!(crate::computed::shorthand_value("all", &[]).is_none());
+        assert_eq!(css_property_for_attribute("all"), Some("all"));
+        assert!(css_property_attributes().iter().any(|n| n == "all"));
     }
 }

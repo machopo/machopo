@@ -220,6 +220,10 @@ pub fn shorthand_from_style(style: &ComputedStyle, property: &str) -> Option<Str
 /// does (`StylePropertySerializer` over the computed style).
 pub fn shorthand_longhands(property: &str) -> Option<Vec<&'static str>> {
     let shorthand = Shorthand::from_name(property)?;
+    // `getComputedStyle(el).getPropertyValue("all")` is always the empty string.
+    if shorthand == Shorthand::All {
+        return None;
+    }
     Some(
         shorthand
             .longhands()
@@ -237,6 +241,9 @@ pub fn shorthand_longhands(property: &str) -> Option<Vec<&'static str>> {
 /// resolved value is, every value of every layer; `border` from its
 /// sides, `border-image` as Chrome writes it.
 pub fn shorthand_value(property: &str, values: &[(&str, String)]) -> Option<String> {
+    if Shorthand::from_name(property) == Some(Shorthand::All) {
+        return None;
+    }
     let mut block = CssPropertyValueSet::default();
     for (name, value) in values {
         // Chrome's `font` leaves out the weight while it is 400, as it

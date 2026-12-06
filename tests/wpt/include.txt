@@ -173,7 +173,7 @@ dom/ranges/
 # `highlight-styling-*`, `selection-*` and `highlight-cascade/`). What fails
 # needs what machopo doesn't have: the Custom Highlight API, `::first-line`,
 # `::first-letter`, `::target-text`, vertical writing modes, `:visited`,
-# `revert`, `light-dark()`, `@property`, window's named properties, a tint
+# `light-dark()`, `@property`, window's named properties, a tint
 # over selected images. Left out: seven reftests of `highlight-cascade/`
 # that load `support/selections.js` from beside them, which isn't there,
 # so neither they nor their references select anything.
@@ -5954,3 +5954,31 @@ html/webappapis/atob/
 # The HTTP cache: freshness, validation and `304`, `Vary`, invalidation,
 # the request's `Cache-Control` and `fetch()`'s `cache`.
 fetch/http-cache/
+
+# CSS Cascade (`revert`, `revert-layer` outside `@layer`, and the `all`
+# shorthand).
+css/css-cascade/all-prop-001.html
+css/css-cascade/all-prop-002.html
+css/css-cascade/all-prop-inherit-color.html
+css/css-cascade/all-prop-initial-color.html
+css/css-cascade/all-prop-revert-color.html
+css/css-cascade/all-prop-revert-noop.html
+css/css-cascade/all-prop-unset-color.html
+css/css-cascade/parsing/all-invalid.html
+css/css-cascade/parsing/all-valid.html
+css/css-cascade/revert-layer-004.html
+css/css-cascade/revert-layer-006.html
+css/css-cascade/revert-layer-009.html
+css/css-cascade/revert-layer-010.html
+css/css-cascade/revert-layer-012.html
+css/css-cascade/revert-val-001.html
+css/css-cascade/revert-val-002.html
+css/css-cascade/revert-val-003.html
+css/css-cascade/revert-val-004.html
+css/css-cascade/revert-val-005.html
+css/css-cascade/revert-val-006.html
+css/css-cascade/revert-val-007.html
+css/css-cascade/revert-val-008.html
+css/css-cascade/revert-val-009.html
+css/css-cascade/revert-val-010.html
+css/css-cascade/revert-val-011.html

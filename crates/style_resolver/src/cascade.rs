@@ -13,7 +13,7 @@ use computed_style::{
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::stylesheet::Origin;
 use css::values::{ComputeContext, SpecifiedColor};
-use css::variables::{CustomDeclared, UnparsedValue, compute_custom_properties};
+use css::variables::{CustomDeclared, UnparsedValue, compute_custom_properties_with_rollback};
 use css::{CssPropertyValueSet, StyleRule};
 use gfx::SizeF;
 
@@ -30,26 +30,45 @@ pub struct Environment {
 }
 
 /// Where a block of declarations sits in the cascade: sorted by these
-/// fields in order, later wins (css-cascade's cascade sorting order, without
-/// layers).
+/// fields in order, later wins (CSS Cascade 5 § 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CascadePriority {
-    /// UA normal < author normal < animations < author `!important` < UA
-    /// `!important` (css-cascade 4's origins; transitions, the highest,
-    /// are applied after the cascade).
+    /// UA normal (0) < presentational hints (1) < author normal (2)
+    /// < animations (3) < author `!important` (4) < UA `!important` (5).
+    /// Transitions, the highest, are applied after the cascade.
     pub level: u8,
     /// Which tree's: for normal declarations the outer tree's win, for
     /// `!important` ones the inner tree's (css-scoping 3; Blink's
     /// `EncodeTreeOrder`). See [`CascadePriority::tree`].
     pub tree: u32,
-    /// A `style` attribute beats any rule of the same level.
+    /// A `style` attribute beats any rule of the same `(level, tree)` (for
+    /// both normal and `!important` declarations).
     pub style_attribute: bool,
+    /// Cascade layer order within `(level, tree, style_attribute)`:
+    /// for normal declarations, explicit layers `1..` come before unlayered
+    /// (`u16::MAX`); for `!important` declarations, the order is inverted via
+    /// `!order` so earlier layers beat later layers and unlayered (`0`).
+    pub layer: u16,
     pub specificity: u32,
     /// Index of the rule in cascade order.
     pub order: usize,
 }
 
+const _: () = assert!(std::mem::size_of::<CascadePriority>() == 24);
+
 impl CascadePriority {
+    pub const LEVEL_UA_NORMAL: u8 = 0;
+    pub const LEVEL_PRESENTATIONAL_HINTS: u8 = 1;
+    pub const LEVEL_AUTHOR_NORMAL: u8 = 2;
+    pub const LEVEL_ANIMATION: u8 = 3;
+    pub const LEVEL_AUTHOR_IMPORTANT: u8 = 4;
+    pub const LEVEL_UA_IMPORTANT: u8 = 5;
+
+    /// Unlayered author/UA rules sit above every explicit `@layer` for normal
+    /// declarations (and below every explicit `@layer` for `!important` via
+    /// bitwise inversion).
+    pub const UNLAYERED_LAYER: u16 = u16::MAX;
+
     /// The `tree` of a declaration of the element's `tree_order`th tree
     /// (see `RuleSource`).
     pub fn tree(tree_order: u32, important: bool) -> u32 {
@@ -57,29 +76,233 @@ impl CascadePriority {
         if important { tree_order } else { !tree_order }
     }
 
+    /// Encoded `layer` priority for a declaration at `layer_order` (`1..` for
+    /// explicit layers, [`Self::UNLAYERED_LAYER`] for unlayered rules).
+    #[inline]
+    pub const fn layer(layer_order: u16, important: bool) -> u16 {
+        if important { !layer_order } else { layer_order }
+    }
+
     pub fn level(origin: Origin, important: bool) -> u8 {
         match (origin, important) {
-            (Origin::UserAgent, false) => 0,
-            (Origin::Author, false) => 1,
-            (Origin::Author, true) => 3,
-            (Origin::UserAgent, true) => 4,
+            (Origin::UserAgent, false) => Self::LEVEL_UA_NORMAL,
+            (Origin::Author, false) => Self::LEVEL_AUTHOR_NORMAL,
+            (Origin::Author, true) => Self::LEVEL_AUTHOR_IMPORTANT,
+            (Origin::UserAgent, true) => Self::LEVEL_UA_IMPORTANT,
         }
     }
 
     #[inline]
     pub fn is_author(self) -> bool {
-        self.level == Self::level(Origin::Author, false)
-            || self.level == Self::level(Origin::Author, true)
+        matches!(
+            self.level,
+            Self::LEVEL_PRESENTATIONAL_HINTS
+                | Self::LEVEL_AUTHOR_NORMAL
+                | Self::LEVEL_AUTHOR_IMPORTANT
+        )
     }
 
-    /// The animation origin's: a CSS animation's keyframe's declarations.
-    pub const ANIMATION: Self = Self {
-        level: 2,
-        tree: 0,
+    /// Priority of HTML/SVG presentational hints: sits between UA normal and
+    /// all author rules (rolled back by `revert`, preserved as rollback target
+    /// by `revert-layer`).
+    pub const PRESENTATIONAL_HINT: Self = Self {
+        level: Self::LEVEL_PRESENTATIONAL_HINTS,
+        tree: !0,
         style_attribute: false,
+        layer: 0,
         specificity: 0,
         order: 0,
     };
+
+    /// The animation origin's: a CSS animation's keyframe's declarations.
+    pub const ANIMATION: Self = Self {
+        level: Self::LEVEL_ANIMATION,
+        tree: 0,
+        style_attribute: false,
+        layer: 0,
+        specificity: 0,
+        order: 0,
+    };
+}
+
+/// Cascade rollback boundary established by `revert` or `revert-layer`
+/// (CSS Cascade 5 § 7.3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RevertCutoff {
+    /// Strict upper bound on `(level, tree, style_attribute, layer)` for
+    /// surviving candidate blocks.
+    upper_bound: (u8, u32, bool, u16),
+    /// Set by `revert-layer !important` in an inline `style` attribute so a
+    /// subsequent `revert-layer` in an animation cannot unmask the element's
+    /// own normal inline `style` declarations.
+    skip_inline_style: bool,
+}
+
+impl RevertCutoff {
+    fn from_priority(priority: CascadePriority, keyword: CssWideKeyword) -> Self {
+        match keyword {
+            CssWideKeyword::Revert => match priority.level {
+                CascadePriority::LEVEL_UA_NORMAL | CascadePriority::LEVEL_UA_IMPORTANT => Self {
+                    upper_bound: (0, 0, false, 0),
+                    skip_inline_style: false,
+                },
+                CascadePriority::LEVEL_PRESENTATIONAL_HINTS
+                | CascadePriority::LEVEL_AUTHOR_NORMAL
+                | CascadePriority::LEVEL_ANIMATION
+                | CascadePriority::LEVEL_AUTHOR_IMPORTANT => Self {
+                    // Roll back past all author rules, animations, and
+                    // presentational hints to UA normal (`level == 0`).
+                    upper_bound: (CascadePriority::LEVEL_PRESENTATIONAL_HINTS, 0, false, 0),
+                    skip_inline_style: false,
+                },
+                _ => Self {
+                    upper_bound: (0, 0, false, 0),
+                    skip_inline_style: false,
+                },
+            },
+            CssWideKeyword::RevertLayer => match priority.level {
+                CascadePriority::LEVEL_UA_NORMAL => Self {
+                    upper_bound: (
+                        CascadePriority::LEVEL_UA_NORMAL,
+                        priority.tree,
+                        priority.style_attribute,
+                        priority.layer,
+                    ),
+                    skip_inline_style: false,
+                },
+                CascadePriority::LEVEL_PRESENTATIONAL_HINTS => Self {
+                    upper_bound: (CascadePriority::LEVEL_PRESENTATIONAL_HINTS, 0, false, 0),
+                    skip_inline_style: false,
+                },
+                CascadePriority::LEVEL_AUTHOR_NORMAL => Self {
+                    upper_bound: (
+                        CascadePriority::LEVEL_AUTHOR_NORMAL,
+                        priority.tree,
+                        priority.style_attribute,
+                        priority.layer,
+                    ),
+                    skip_inline_style: false,
+                },
+                CascadePriority::LEVEL_ANIMATION => Self {
+                    // Animation origin has no layers; roll back to author
+                    // normal (and below).
+                    upper_bound: (CascadePriority::LEVEL_ANIMATION, 0, false, 0),
+                    skip_inline_style: false,
+                },
+                CascadePriority::LEVEL_AUTHOR_IMPORTANT => {
+                    if priority.style_attribute {
+                        // Important inline `style` reverts out of the style
+                        // attribute to stylesheet `!important` (and below),
+                        // without letting normal inline `style` win later.
+                        Self {
+                            upper_bound: (u8::MAX, u32::MAX, true, u16::MAX),
+                            skip_inline_style: true,
+                        }
+                    } else {
+                        // CSS Cascade 5 § 7.3.5: roll back the current layer
+                        // and everything between its `!important` and normal
+                        // levels, landing strictly below its normal level.
+                        Self {
+                            upper_bound: (
+                                CascadePriority::LEVEL_AUTHOR_NORMAL,
+                                !priority.tree,
+                                false,
+                                !priority.layer,
+                            ),
+                            skip_inline_style: false,
+                        }
+                    }
+                }
+                CascadePriority::LEVEL_UA_IMPORTANT => Self {
+                    upper_bound: (
+                        CascadePriority::LEVEL_UA_NORMAL,
+                        !priority.tree,
+                        false,
+                        !priority.layer,
+                    ),
+                    skip_inline_style: false,
+                },
+                _ => Self {
+                    upper_bound: (0, 0, false, 0),
+                    skip_inline_style: false,
+                },
+            },
+            _ => unreachable!("only Revert and RevertLayer create a RevertCutoff"),
+        }
+    }
+
+    #[inline]
+    fn combine(previous: Option<Self>, priority: CascadePriority, keyword: CssWideKeyword) -> Self {
+        let next = Self::from_priority(priority, keyword);
+        match previous {
+            Some(prev) => Self {
+                upper_bound: prev.upper_bound.min(next.upper_bound),
+                skip_inline_style: prev.skip_inline_style || next.skip_inline_style,
+            },
+            None => next,
+        }
+    }
+
+    #[inline]
+    fn allows(self, candidate: CascadePriority) -> bool {
+        !(self.skip_inline_style && candidate.style_attribute)
+            && (
+                candidate.level,
+                candidate.tree,
+                candidate.style_attribute,
+                candidate.layer,
+            ) < self.upper_bound
+    }
+}
+
+/// Per-longhand rollback cutoffs: stays completely empty on cascades without
+/// `revert`/`revert-layer`, stores up to 8 entries inline without heap
+/// allocation, and promotes to a direct-indexed table for `all: revert*`.
+#[derive(Default)]
+struct RevertCutoffs {
+    inline: smallvec::SmallVec<[(LonghandId, RevertCutoff); 8]>,
+    table: Option<Box<[Option<RevertCutoff>; LonghandId::COUNT]>>,
+}
+
+impl RevertCutoffs {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline.is_empty() && self.table.is_none()
+    }
+
+    #[inline]
+    fn allows(&self, id: LonghandId, priority: CascadePriority) -> bool {
+        if let Some(table) = &self.table {
+            return table[id.index()].is_none_or(|cutoff| cutoff.allows(priority));
+        }
+        self.inline
+            .iter()
+            .find(|(c_id, _)| *c_id == id)
+            .is_none_or(|(_, cutoff)| cutoff.allows(priority))
+    }
+
+    fn record(&mut self, id: LonghandId, priority: CascadePriority, keyword: CssWideKeyword) {
+        if let Some(table) = &mut self.table {
+            let slot = &mut table[id.index()];
+            *slot = Some(RevertCutoff::combine(*slot, priority, keyword));
+            return;
+        }
+        if let Some((_, existing)) = self.inline.iter_mut().find(|(c_id, _)| *c_id == id) {
+            *existing = RevertCutoff::combine(Some(*existing), priority, keyword);
+            return;
+        }
+        if self.inline.len() < 8 {
+            self.inline
+                .push((id, RevertCutoff::combine(None, priority, keyword)));
+            return;
+        }
+        let mut table = Box::new([None; LonghandId::COUNT]);
+        for (existing_id, existing_cutoff) in self.inline.drain(..) {
+            table[existing_id.index()] = Some(existing_cutoff);
+        }
+        table[id.index()] = Some(RevertCutoff::combine(None, priority, keyword));
+        self.table = Some(table);
+    }
 }
 
 /// The `::selection` style of an element whose style is `element`, from
@@ -118,28 +341,80 @@ pub fn cascade_highlight(
         None,
     )
     .style;
-    // Each property's winning declaration, as `cascade_declarations`
-    // finds it: from the highest priority down, each block from its end.
-    let winner = |id: LonghandId| {
-        blocks.iter().rev().find_map(|(_, block, important, _)| {
-            block
-                .declarations(*important)
-                .rev()
-                .find(|declaration| declaration.id.physical() == id)
-        })
+    // Each property's winning declaration after `revert` / `revert-layer` and
+    // `var()` resolution, matching `cascade_declarations`: if a highlight
+    // property reverts past every matching block, it is not author-declared.
+    enum HighlightWinner {
+        InheritOrUnset,
+        CurrentColor,
+        Declared,
+    }
+    let winner = |id: LonghandId| -> Option<HighlightWinner> {
+        let mut cutoff: Option<RevertCutoff> = None;
+        for (priority, block, important, _) in blocks.iter().rev() {
+            if let Some(active) = cutoff
+                && !active.allows(*priority)
+            {
+                continue;
+            }
+            for declaration in block.declarations(*important).rev() {
+                if declaration.id.physical() != id {
+                    continue;
+                }
+                match &declaration.value {
+                    Value::CssWide(kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer)) => {
+                        cutoff = Some(RevertCutoff::combine(cutoff, *priority, *kw));
+                        break;
+                    }
+                    Value::CssWide(CssWideKeyword::Inherit | CssWideKeyword::Unset) => {
+                        return Some(HighlightWinner::InheritOrUnset);
+                    }
+                    Value::Color(SpecifiedColor::CurrentColor) => {
+                        return Some(HighlightWinner::CurrentColor);
+                    }
+                    Value::Unparsed(unparsed) => {
+                        let resolved = unparsed.resolve(declaration.id, &cascaded.variables);
+                        let resolved = resolved.as_ref().and_then(|decls| {
+                            if unparsed.is_all_shorthand() {
+                                decls.first()
+                            } else {
+                                decls.iter().find(|d| d.id == declaration.id)
+                            }
+                        });
+                        match resolved.map(|d| &d.value) {
+                            Some(Value::CssWide(
+                                kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer),
+                            )) => {
+                                cutoff = Some(RevertCutoff::combine(cutoff, *priority, *kw));
+                                break;
+                            }
+                            None
+                            | Some(Value::CssWide(
+                                CssWideKeyword::Inherit | CssWideKeyword::Unset,
+                            )) => return Some(HighlightWinner::InheritOrUnset),
+                            Some(Value::Color(SpecifiedColor::CurrentColor)) => {
+                                return Some(HighlightWinner::CurrentColor);
+                            }
+                            Some(_) => return Some(HighlightWinner::Declared),
+                        }
+                    }
+                    _ => return Some(HighlightWinner::Declared),
+                }
+            }
+        }
+        None
     };
     let own = HighlightStyle::of(&cascaded);
     let declared = |id: LonghandId| winner(id).is_some();
-    let color = match winner(LonghandId::Color).map(|declaration| &declaration.value) {
-        None | Some(Value::CssWide(CssWideKeyword::Inherit | CssWideKeyword::Unset)) => {
-            inherited.color
-        }
-        Some(Value::Color(SpecifiedColor::CurrentColor)) => StyleColor::CurrentColor,
-        Some(_) => own.color,
+    let color_winner = winner(LonghandId::Color);
+    let color = match color_winner {
+        None | Some(HighlightWinner::InheritOrUnset) => inherited.color,
+        Some(HighlightWinner::CurrentColor) => StyleColor::CurrentColor,
+        Some(HighlightWinner::Declared) => own.color,
     };
     let mut highlight = inherited;
     highlight.color = color;
-    highlight.author_colors |= declared(LonghandId::Color) || declared(LonghandId::BackgroundColor);
+    highlight.author_colors |= color_winner.is_some() || declared(LonghandId::BackgroundColor);
     if declared(LonghandId::BackgroundColor) {
         highlight.background_color = own.background_color;
     }
@@ -483,8 +758,19 @@ fn cascade_declarations_with_deps(
     )
 }
 
-/// Applies one winning declaration to `style`, substituting `var()` against
-/// `variables` and memoizing shared shorthand `UnparsedValue`s in `substituted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyOutcome {
+    /// Applied a concrete value, `initial`/`inherit`/`unset`, or IACVT (`unset`).
+    Applied,
+    /// Declaration evaluated to `revert` or `revert-layer` (directly or via
+    /// `var()` substitution); caller rolls back the cascade for this property.
+    Revert(CssWideKeyword),
+}
+
+/// Applies one declaration to `style`, substituting `var()` against `variables`
+/// and memoizing shared shorthand `UnparsedValue`s in `substituted`. Returns
+/// [`ApplyOutcome::Revert`] without mutating `style` when the declaration
+/// resolves to `revert` or `revert-layer`.
 fn apply_declaration(
     style: &mut ComputedStyle,
     id: LonghandId,
@@ -493,34 +779,175 @@ fn apply_declaration(
     variables: &computed_style::StyleVariables,
     cx: &ComputeContext,
     substituted: &mut Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)>,
-) {
-    let Value::Unparsed(unparsed) = &declaration.value else {
-        properties::apply(style, id, declaration, parent, cx);
-        return;
-    };
-    // A shorthand's longhands share one value: substitute and parse it once
-    // for them all.
-    let i = match substituted
-        .iter()
-        .position(|(u, _)| Arc::ptr_eq(u, unparsed))
-    {
-        Some(i) => i,
-        None => {
-            let resolved = unparsed.resolve(declaration.id, variables);
-            let index = substituted.len();
-            substituted.push((unparsed.clone(), resolved));
-            index
+) -> ApplyOutcome {
+    match &declaration.value {
+        Value::CssWide(kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer)) => {
+            return ApplyOutcome::Revert(*kw);
         }
-    };
-    let resolved = substituted[i]
-        .1
-        .as_ref()
-        .and_then(|declarations| declarations.iter().find(|d| d.id == declaration.id));
-    // Invalid at computed-value time: `unset`, which is where the cascade
-    // started (inherited, or initial), as only the winning declaration of
-    // each property is applied.
-    if let Some(resolved) = resolved {
-        properties::apply(style, id, resolved, parent, cx);
+        Value::Unparsed(unparsed) => {
+            // A shorthand's longhands share one value: substitute and parse it
+            // once for them all.
+            let i = match substituted
+                .iter()
+                .position(|(u, _)| Arc::ptr_eq(u, unparsed))
+            {
+                Some(i) => i,
+                None => {
+                    let resolved = unparsed.resolve(declaration.id, variables);
+                    let index = substituted.len();
+                    substituted.push((unparsed.clone(), resolved));
+                    index
+                }
+            };
+            let resolved = substituted[i].1.as_ref().and_then(|declarations| {
+                if unparsed.is_all_shorthand() {
+                    declarations.first()
+                } else {
+                    declarations.iter().find(|d| d.id == declaration.id)
+                }
+            });
+            // Invalid at computed-value time: `unset`, which is where the
+            // cascade started (inherited, or initial), as only the winning
+            // declaration of each property is applied.
+            if let Some(resolved) = resolved {
+                if let Value::CssWide(kw @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer)) =
+                    resolved.value
+                {
+                    return ApplyOutcome::Revert(kw);
+                }
+                properties::apply(style, id, resolved, parent, cx);
+            }
+            return ApplyOutcome::Applied;
+        }
+        _ => {}
+    }
+    properties::apply(style, id, declaration, parent, cx);
+    ApplyOutcome::Applied
+}
+
+/// Collects custom property candidates across `blocks` in descending priority
+/// order and computes the element's `StyleVariables` (supporting `revert` /
+/// `revert-layer` directly and after `var()` substitution). Returns `None`
+/// when no block declares any custom property.
+fn compute_element_variables(
+    blocks: &[Block<'_>],
+    parent: &computed_style::StyleVariables,
+) -> Option<computed_style::StyleVariables> {
+    let mut candidates: Vec<(&Arc<str>, CascadePriority, CustomDeclared<'_>)> = Vec::new();
+    // Names whose highest-priority declaration cannot roll back (neither
+    // `revert*` nor `var()`): lower-priority blocks can skip them immediately.
+    let mut finalized_small: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
+    let mut finalized_set: Option<rustc_hash::FxHashSet<&str>> = None;
+    // Names whose highest-priority declaration might roll back: retain every
+    // lower-priority candidate so a same-layer declaration cannot hide a
+    // surviving declaration in an earlier layer.
+    let mut rollback_small: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
+    let mut rollback_set: Option<rustc_hash::FxHashSet<&str>> = None;
+    for (priority, block, important, _) in blocks.iter().rev() {
+        if !block.has_custom(*important) {
+            continue;
+        }
+        for (name, value) in block.custom_declarations(*important) {
+            let is_finalized = match &finalized_set {
+                Some(set) => set.contains(&**name),
+                None => finalized_small.iter().any(|&existing| existing == &**name),
+            };
+            if is_finalized {
+                continue;
+            }
+            let declared = CustomDeclared::new(value);
+            let is_rollback = match &rollback_set {
+                Some(set) => set.contains(&**name),
+                None => rollback_small.iter().any(|&existing| existing == &**name),
+            };
+            if !is_rollback {
+                if declared.may_revert() {
+                    match &mut rollback_set {
+                        Some(set) => {
+                            set.insert(name);
+                        }
+                        None if rollback_small.len() < 4 => {
+                            rollback_small.push(name);
+                        }
+                        None => {
+                            let mut set: rustc_hash::FxHashSet<&str> =
+                                rollback_small.iter().copied().collect();
+                            set.insert(name);
+                            rollback_set = Some(set);
+                        }
+                    }
+                } else {
+                    match &mut finalized_set {
+                        Some(set) => {
+                            set.insert(name);
+                        }
+                        None if finalized_small.len() < 8 => {
+                            finalized_small.push(name);
+                        }
+                        None => {
+                            let mut set: rustc_hash::FxHashSet<&str> =
+                                finalized_small.iter().copied().collect();
+                            set.insert(name);
+                            finalized_set = Some(set);
+                        }
+                    }
+                }
+            }
+            candidates.push((name, *priority, declared));
+        }
+    }
+    (!candidates.is_empty()).then(|| {
+        compute_custom_properties_with_rollback(
+            parent,
+            &candidates,
+            RevertCutoff::combine,
+            RevertCutoff::allows,
+        )
+    })
+}
+
+/// Resolves `font-size` across `blocks` in descending priority order (scanning
+/// only blocks with `has_font_size`), honoring `revert` / `revert-layer` both
+/// directly and after `var()` substitution.
+fn apply_font_size(
+    blocks: &[Block<'_>],
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    variables: &computed_style::StyleVariables,
+    font_cx: &ComputeContext,
+    substituted: &mut Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)>,
+) {
+    let mut cutoff: Option<RevertCutoff> = None;
+    for (priority, block, important, _) in blocks.iter().rev() {
+        if !block.has_font_size(*important) {
+            continue;
+        }
+        if let Some(active) = cutoff
+            && !active.allows(*priority)
+        {
+            continue;
+        }
+        let Some(declaration) = block
+            .declarations(*important)
+            .rev()
+            .find(|declaration| declaration.id == LonghandId::FontSize)
+        else {
+            continue;
+        };
+        match apply_declaration(
+            style,
+            LonghandId::FontSize,
+            declaration,
+            parent,
+            variables,
+            font_cx,
+            substituted,
+        ) {
+            ApplyOutcome::Applied => return,
+            ApplyOutcome::Revert(keyword) => {
+                cutoff = Some(RevertCutoff::combine(cutoff, *priority, keyword));
+            }
+        }
     }
 }
 
@@ -543,50 +970,12 @@ fn cascade_as(
     animated_font_size: Option<f32>,
     writing_direction: computed_style::WritingDirectionMode,
 ) -> (Cascaded, u8) {
-    // Pass 1: collect winning custom properties (for `var()`) and the highest-
-    // priority `font-size` declaration (every other `em` is relative to it;
-    // Blink's high-priority properties). Most blocks carry neither and skip in
-    // O(1) via precomputed flags.
-    let mut custom: Vec<(&Arc<str>, CustomDeclared<'_>)> = Vec::new();
-    let mut custom_seen: Option<rustc_hash::FxHashSet<&str>> = None;
-    let mut font_size_decl: Option<&Declaration> = None;
-    let want_font_size = animated_font_size.is_none() && applies(LonghandId::FontSize);
-    for (_, block, important, _) in blocks.iter().rev() {
-        if block.has_custom(*important) {
-            for (name, value) in block.custom_declarations(*important) {
-                let is_new = match &mut custom_seen {
-                    Some(set) => set.insert(name),
-                    None if custom.len() < 8 => {
-                        !custom.iter().any(|(existing, _)| ***existing == **name)
-                    }
-                    None => {
-                        let mut set: rustc_hash::FxHashSet<&str> =
-                            custom.iter().map(|(existing, _)| &***existing).collect();
-                        let inserted = set.insert(name);
-                        custom_seen = Some(set);
-                        inserted
-                    }
-                };
-                if is_new {
-                    custom.push((name, CustomDeclared::new(value)));
-                }
-            }
-        }
-        if want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {
-            font_size_decl = block
-                .declarations(*important)
-                .rev()
-                .find(|declaration| declaration.id == LonghandId::FontSize);
-        }
-    }
-
     let mut style = properties::cascade_start(parent);
     // Keep newly computed custom properties in a local until after `apply` so
     // `apply_declaration` can borrow `&variables` without cloning `StyleVariables`
     // (when no custom properties are declared, `style.variables` already holds
     // `parent.variables` from `cascade_start`).
-    let own_variables =
-        (!custom.is_empty()).then(|| compute_custom_properties(&parent.variables, &custom));
+    let own_variables = compute_element_variables(blocks, &parent.variables);
     let variables = own_variables.as_ref().unwrap_or(&parent.variables);
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
@@ -612,18 +1001,18 @@ fn cascade_as(
             style.font_mut().size = font_size;
         }
         seen.insert(LonghandId::FontSize.index());
-    } else if let Some(declaration) = font_size_decl {
-        apply_declaration(
+    } else if applies(LonghandId::FontSize) {
+        apply_font_size(
+            blocks,
             &mut style,
-            LonghandId::FontSize,
-            declaration,
             parent,
             variables,
             &font_cx,
             &mut substituted,
         );
         // Mark `FontSize` seen even if `var()` failed at computed-value time
-        // so lower-priority `font-size` rules do not fall through (`unset`).
+        // or all declarations reverted, since `apply_font_size` already
+        // scanned every `has_font_size` block.
         seen.insert(LonghandId::FontSize.index());
     }
 
@@ -647,32 +1036,43 @@ fn cascade_as(
     // `HasAuthorBackground`, `HasAuthorBorder`, `HasAuthorBorderRadius`): with
     // them it is drawn as CSS does.
     let mut author = theme::AuthorStyled::default();
+    let mut cutoffs = RevertCutoffs::default();
     for (priority, block, important, _) in blocks.iter().rev() {
         let is_author = priority.is_author();
         for declaration in block.declarations(*important).rev() {
             let id = declaration.id.physical_for(writing_direction);
             flow_relative |= id != declaration.id;
             let index = id.index();
-            if !seen.contains(index) && applies(id) {
-                seen.insert(index);
-                let cx = if id.is_inherited() {
-                    &cx_inherited
-                } else {
-                    &cx_non_inherited
-                };
-                apply_declaration(
-                    &mut style,
-                    id,
-                    declaration,
-                    parent,
-                    variables,
-                    cx,
-                    &mut substituted,
-                );
-                if is_author {
-                    author.background |= id.is_background();
-                    author.border |= id.is_border();
-                    author.border_radius |= id.is_border_radius();
+            if seen.contains(index) || !applies(id) {
+                continue;
+            }
+            if !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
+                continue;
+            }
+            let cx = if id.is_inherited() {
+                &cx_inherited
+            } else {
+                &cx_non_inherited
+            };
+            match apply_declaration(
+                &mut style,
+                id,
+                declaration,
+                parent,
+                variables,
+                cx,
+                &mut substituted,
+            ) {
+                ApplyOutcome::Applied => {
+                    seen.insert(index);
+                    if is_author {
+                        author.background |= id.is_background();
+                        author.border |= id.is_border();
+                        author.border_radius |= id.is_border_radius();
+                    }
+                }
+                ApplyOutcome::Revert(keyword) => {
+                    cutoffs.record(id, *priority, keyword);
                 }
             }
         }
@@ -708,41 +1108,7 @@ fn cascade_inherited_only(
     env: Environment,
     applies: fn(LonghandId) -> bool,
 ) {
-    let mut custom: Vec<(&Arc<str>, CustomDeclared<'_>)> = Vec::new();
-    let mut custom_seen: Option<rustc_hash::FxHashSet<&str>> = None;
-    let mut font_size_decl: Option<&Declaration> = None;
-    let want_font_size = applies(LonghandId::FontSize);
-    for (_, block, important, _) in blocks.iter().rev() {
-        if block.has_custom(*important) {
-            for (name, value) in block.custom_declarations(*important) {
-                let is_new = match &mut custom_seen {
-                    Some(set) => set.insert(name),
-                    None if custom.len() < 8 => {
-                        !custom.iter().any(|(existing, _)| ***existing == **name)
-                    }
-                    None => {
-                        let mut set: rustc_hash::FxHashSet<&str> =
-                            custom.iter().map(|(existing, _)| &***existing).collect();
-                        let inserted = set.insert(name);
-                        custom_seen = Some(set);
-                        inserted
-                    }
-                };
-                if is_new {
-                    custom.push((name, CustomDeclared::new(value)));
-                }
-            }
-        }
-        if want_font_size && font_size_decl.is_none() && block.has_font_size(*important) {
-            font_size_decl = block
-                .declarations(*important)
-                .rev()
-                .find(|declaration| declaration.id == LonghandId::FontSize);
-        }
-    }
-
-    let own_variables =
-        (!custom.is_empty()).then(|| compute_custom_properties(&parent.variables, &custom));
+    let own_variables = compute_element_variables(blocks, &parent.variables);
     let variables = own_variables.as_ref().unwrap_or(&parent.variables);
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
@@ -758,16 +1124,8 @@ fn cascade_inherited_only(
     };
 
     let mut seen = Declared::default();
-    if let Some(declaration) = font_size_decl {
-        apply_declaration(
-            style,
-            LonghandId::FontSize,
-            declaration,
-            parent,
-            variables,
-            &font_cx,
-            &mut substituted,
-        );
+    if applies(LonghandId::FontSize) {
+        apply_font_size(blocks, style, parent, variables, &font_cx, &mut substituted);
         seen.insert(LonghandId::FontSize.index());
     }
 
@@ -775,7 +1133,8 @@ fn cascade_inherited_only(
         font_size: style.font.size,
         ..font_cx
     };
-    for (_, block, important, _) in blocks.iter().rev() {
+    let mut cutoffs = RevertCutoffs::default();
+    for (priority, block, important, _) in blocks.iter().rev() {
         if !block.has_inherited(*important) {
             continue;
         }
@@ -785,17 +1144,27 @@ fn cascade_inherited_only(
                 continue;
             }
             let index = id.index();
-            if !seen.contains(index) && applies(id) {
-                seen.insert(index);
-                apply_declaration(
-                    style,
-                    id,
-                    declaration,
-                    parent,
-                    variables,
-                    &cx,
-                    &mut substituted,
-                );
+            if seen.contains(index) || !applies(id) {
+                continue;
+            }
+            if !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
+                continue;
+            }
+            match apply_declaration(
+                style,
+                id,
+                declaration,
+                parent,
+                variables,
+                &cx,
+                &mut substituted,
+            ) {
+                ApplyOutcome::Applied => {
+                    seen.insert(index);
+                }
+                ApplyOutcome::Revert(keyword) => {
+                    cutoffs.record(id, *priority, keyword);
+                }
             }
         }
     }
@@ -1005,12 +1374,16 @@ pub enum BlockSource<'a> {
     Own,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cascade priority fields are passed directly without an intermediate builder struct"
+)]
 pub fn push_block<'a>(
     mut push: impl FnMut(Block<'a>),
     origin: Origin,
     tree_order: u32,
     style_attribute: bool,
+    layer_order: u16,
     specificity: u32,
     order: usize,
     block: &'a CssPropertyValueSet,
@@ -1024,11 +1397,26 @@ pub fn push_block<'a>(
             level: CascadePriority::level(origin, important),
             tree: CascadePriority::tree(tree_order, important),
             style_attribute,
+            layer: CascadePriority::layer(layer_order, important),
             specificity,
             order,
         };
         push((priority, block, important, source));
     }
+}
+
+/// Pushes an element's HTML/SVG presentational hints block at
+/// [`CascadePriority::PRESENTATIONAL_HINT`].
+pub fn push_presentational_hints<'a>(
+    mut push: impl FnMut(Block<'a>),
+    block: &'a CssPropertyValueSet,
+    source: BlockSource<'a>,
+) {
+    debug_assert!(
+        !block.has_important(),
+        "presentation hints must not contain !important declarations"
+    );
+    push((CascadePriority::PRESENTATIONAL_HINT, block, false, source));
 }
 
 /// Ways per set and number of sets in [`MatchedPropertiesCache`] (4,096 main
@@ -1144,21 +1532,32 @@ pub struct CacheEntry {
     flags: u8,
 }
 
-/// A block of a cached cascade: only the `(is_author, important, source)`
-/// fields that `cascade_declarations` actually reads (16 bytes total). Slice
-/// order already fixes cascade order, so `CascadePriority`'s `tree`,
-/// `specificity`, `order`, and `style_attribute` need not be stored.
+/// A block of a cached cascade: stores `(origin, important, layer, tree_low16,
+/// source)` — everything `cascade_declarations` and `revert-layer` read (16
+/// bytes total). Slice order fixes rule order, so `specificity` and `order`
+/// need not be stored.
 #[derive(Clone)]
 pub enum CachedBlock {
-    RuleUaNormal(Arc<StyleRule>),
-    RuleUaImportant(Arc<StyleRule>),
-    RuleAuthorNormal(Arc<StyleRule>),
-    RuleAuthorImportant(Arc<StyleRule>),
+    RuleUaNormal(Arc<StyleRule>, u16, u16),
+    RuleUaImportant(Arc<StyleRule>, u16, u16),
+    RuleAuthorNormal(Arc<StyleRule>, u16, u16),
+    RuleAuthorImportant(Arc<StyleRule>, u16, u16),
     HintsNormal(Arc<CssPropertyValueSet>),
     HintsImportant(Arc<CssPropertyValueSet>),
 }
 
+const _: () = assert!(std::mem::size_of::<CachedBlock>() == 16);
+
 impl CachedBlock {
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "tree_order is bounded by DOM shadow nesting depth (< 65,535), so low 16 bits preserve distinct tree scopes"
+    )]
+    fn tree_key(tree: u32) -> u16 {
+        tree as u16
+    }
+
     #[inline]
     fn tag(priority: CascadePriority, important: bool, source: &BlockSource<'_>) -> u8 {
         match (source, priority.is_author(), important) {
@@ -1178,11 +1577,21 @@ impl CachedBlock {
         important: bool,
         source: &BlockSource<'_>,
     ) -> Self {
+        let layer = priority.layer;
+        let tree = Self::tree_key(priority.tree);
         match (source, priority.is_author(), important) {
-            (BlockSource::Rule(rule), false, false) => Self::RuleUaNormal((*rule).clone()),
-            (BlockSource::Rule(rule), false, true) => Self::RuleUaImportant((*rule).clone()),
-            (BlockSource::Rule(rule), true, false) => Self::RuleAuthorNormal((*rule).clone()),
-            (BlockSource::Rule(rule), true, true) => Self::RuleAuthorImportant((*rule).clone()),
+            (BlockSource::Rule(rule), false, false) => {
+                Self::RuleUaNormal((*rule).clone(), layer, tree)
+            }
+            (BlockSource::Rule(rule), false, true) => {
+                Self::RuleUaImportant((*rule).clone(), layer, tree)
+            }
+            (BlockSource::Rule(rule), true, false) => {
+                Self::RuleAuthorNormal((*rule).clone(), layer, tree)
+            }
+            (BlockSource::Rule(rule), true, true) => {
+                Self::RuleAuthorImportant((*rule).clone(), layer, tree)
+            }
             (BlockSource::Hints(hints, _), _, false) => {
                 debug_assert!(priority.is_author(), "hints are author-level");
                 Self::HintsNormal((*hints).clone())
@@ -1204,13 +1613,33 @@ impl CachedBlock {
         important: bool,
         source: &BlockSource<'_>,
     ) -> bool {
+        let layer = priority.layer;
+        let tree = Self::tree_key(priority.tree);
         match (self, source, priority.is_author(), important) {
-            (Self::RuleUaNormal(cached), BlockSource::Rule(rule), false, false)
-            | (Self::RuleUaImportant(cached), BlockSource::Rule(rule), false, true)
-            | (Self::RuleAuthorNormal(cached), BlockSource::Rule(rule), true, false)
-            | (Self::RuleAuthorImportant(cached), BlockSource::Rule(rule), true, true) => {
-                Arc::ptr_eq(cached, rule)
-            }
+            (
+                Self::RuleUaNormal(cached, cached_layer, cached_tree),
+                BlockSource::Rule(rule),
+                false,
+                false,
+            )
+            | (
+                Self::RuleUaImportant(cached, cached_layer, cached_tree),
+                BlockSource::Rule(rule),
+                false,
+                true,
+            )
+            | (
+                Self::RuleAuthorNormal(cached, cached_layer, cached_tree),
+                BlockSource::Rule(rule),
+                true,
+                false,
+            )
+            | (
+                Self::RuleAuthorImportant(cached, cached_layer, cached_tree),
+                BlockSource::Rule(rule),
+                true,
+                true,
+            ) => *cached_layer == layer && *cached_tree == tree && Arc::ptr_eq(cached, rule),
             (Self::HintsNormal(cached), BlockSource::Hints(hints, _), true, false)
             | (Self::HintsImportant(cached), BlockSource::Hints(hints, _), true, true) => {
                 Arc::ptr_eq(cached, hints) || **cached == *block
@@ -1222,10 +1651,12 @@ impl CachedBlock {
     #[inline]
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::RuleUaNormal(a), Self::RuleUaNormal(b))
-            | (Self::RuleUaImportant(a), Self::RuleUaImportant(b))
-            | (Self::RuleAuthorNormal(a), Self::RuleAuthorNormal(b))
-            | (Self::RuleAuthorImportant(a), Self::RuleAuthorImportant(b)) => Arc::ptr_eq(a, b),
+            (Self::RuleUaNormal(a, la, ta), Self::RuleUaNormal(b, lb, tb))
+            | (Self::RuleUaImportant(a, la, ta), Self::RuleUaImportant(b, lb, tb))
+            | (Self::RuleAuthorNormal(a, la, ta), Self::RuleAuthorNormal(b, lb, tb))
+            | (Self::RuleAuthorImportant(a, la, ta), Self::RuleAuthorImportant(b, lb, tb)) => {
+                la == lb && ta == tb && Arc::ptr_eq(a, b)
+            }
             (Self::HintsNormal(a), Self::HintsNormal(b))
             | (Self::HintsImportant(a), Self::HintsImportant(b)) => Arc::ptr_eq(a, b) || **a == **b,
             _ => false,
@@ -1342,7 +1773,11 @@ impl MatchedPropertiesCache {
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         for (priority, _, important, source) in key.blocks {
-            hasher.write_u8(CachedBlock::tag(*priority, *important, source));
+            let tag = u64::from(CachedBlock::tag(*priority, *important, source));
+            let packed = (tag << 32)
+                | (u64::from(priority.layer) << 16)
+                | u64::from(CachedBlock::tree_key(priority.tree));
+            hasher.write_u64(packed);
             match source {
                 BlockSource::Rule(rule) => hasher.write_usize(Arc::as_ptr(rule) as usize),
                 BlockSource::Hints(_, digest) => hasher.write_u64(*digest),
@@ -2104,6 +2539,7 @@ mod tests {
                 level: CascadePriority::level(origin, important),
                 tree: CascadePriority::tree(0, important),
                 style_attribute: false,
+                layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                 specificity: 0,
                 order,
             },
@@ -2241,6 +2677,7 @@ mod tests {
                     level: CascadePriority::level(origin, important),
                     tree: CascadePriority::tree(0, important),
                     style_attribute: false,
+                    layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                     specificity,
                     order,
                 },
@@ -2341,6 +2778,7 @@ mod tests {
                     level: CascadePriority::level(Origin::Author, important),
                     tree: CascadePriority::tree(0, important),
                     style_attribute: false,
+                    layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                     specificity: 10,
                     order,
                 },
@@ -2697,6 +3135,7 @@ mod tests {
                     level: CascadePriority::level(Origin::Author, false),
                     tree: CascadePriority::tree(0, false),
                     style_attribute: false,
+                    layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
                     order: 1,
                 },
@@ -2886,6 +3325,7 @@ mod tests {
                     level: CascadePriority::level(Origin::Author, false),
                     tree: CascadePriority::tree(0, false),
                     style_attribute: false,
+                    layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
                     order: 1,
                 },
@@ -3055,6 +3495,7 @@ mod tests {
                     level: CascadePriority::level(Origin::Author, false),
                     tree: CascadePriority::tree(0, false),
                     style_attribute: false,
+                    layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
                     order: 1,
                 },
@@ -3182,5 +3623,706 @@ mod tests {
         assert!(l1.len() <= MERGE_ALL_MAX_LEN);
         l2.merge_hot_from(&l1);
         assert!(l2.find_readonly(&k15).is_some());
+    }
+
+    #[test]
+    fn revert_and_revert_layer_across_origins_layers_inline_animation_and_hints() {
+        fn make(
+            origin: Origin,
+            tree_order: u32,
+            style_attribute: bool,
+            layer_order: u16,
+            order: usize,
+            set: &CssPropertyValueSet,
+            important: bool,
+        ) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(origin, important),
+                    tree: CascadePriority::tree(tree_order, important),
+                    style_attribute,
+                    layer: CascadePriority::layer(layer_order, important),
+                    specificity: 0,
+                    order,
+                },
+                set,
+                important,
+                BlockSource::Own,
+            )
+        }
+        fn hint(set: &CssPropertyValueSet) -> Block<'_> {
+            (
+                CascadePriority::PRESENTATIONAL_HINT,
+                set,
+                false,
+                BlockSource::Own,
+            )
+        }
+        fn anim(set: &CssPropertyValueSet) -> Block<'_> {
+            (CascadePriority::ANIMATION, set, false, BlockSource::Own)
+        }
+        let cascade_sorted = |mut blocks: Vec<Block<'_>>, parent: &ComputedStyle| {
+            blocks.sort_by_key(|(p, ..)| *p);
+            cascade_declarations(&blocks, parent, 16.0, test_env(), |_| true, None)
+        };
+
+        let mut parent = ComputedStyle::initial();
+        parent.color = gfx::Color::rgb(1, 2, 3);
+        parent.font_mut().size = 16.0;
+
+        // 1. `revert` in Author (normal, !important) and Animation skips presentational hints
+        //    and rolls back to UA normal; does NOT mark `AuthorStyled`.
+        let ua = CssPropertyValueSet::parse("display: block; background-color: rgb(10, 20, 30);");
+        let hints = CssPropertyValueSet::parse("width: 44px; background-color: rgb(40, 50, 60);");
+        let author_revert = CssPropertyValueSet::parse(
+            "display: inline; display: revert; width: revert; background-color: red; background-color: revert;",
+        );
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::UserAgent,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &ua,
+                    false,
+                ),
+                hint(&hints),
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &author_revert,
+                    false,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.display, Display::Block);
+        assert_eq!(res.style.box_data.width, computed_style::Size::Auto);
+        assert_eq!(
+            res.style.background_color,
+            StyleColor::Rgba(gfx::Color::rgb(10, 20, 30))
+        );
+        assert!(!res.author.background);
+
+        // `revert` in Animation skips Author normal & hints, landing on UA normal.
+        let author_normal = CssPropertyValueSet::parse("display: flex; width: 99px;");
+        let anim_revert = CssPropertyValueSet::parse("display: revert; width: revert;");
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::UserAgent,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &ua,
+                    false,
+                ),
+                hint(&hints),
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &author_normal,
+                    false,
+                ),
+                anim(&anim_revert),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.display, Display::Block);
+        assert_eq!(res.style.box_data.width, computed_style::Size::Auto);
+
+        // `revert` in UA normal & UA !important has no lower origin -> `unset` (inherit for `color`, initial for `display`).
+        let ua_revert = CssPropertyValueSet::parse("display: revert; color: revert !important;");
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::UserAgent,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &ua_revert,
+                    false,
+                ),
+                make(
+                    Origin::UserAgent,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &ua_revert,
+                    true,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.display, Display::Inline);
+        assert_eq!(res.style.color, gfx::Color::rgb(1, 2, 3));
+
+        // 2. `revert-layer` chain across explicit layers L3 -> L2 -> L1 -> hints -> UA,
+        //    including TWO blocks in the same layer (must skip the earlier same-layer block)
+        //    and shadow `:host` beating `PRESENTATIONAL_HINT`.
+        let l1 = CssPropertyValueSet::parse("color: rgb(0, 128, 0);");
+        let l2_earlier = CssPropertyValueSet::parse("color: rgb(255, 0, 0);");
+        let l2 = CssPropertyValueSet::parse("color: revert-layer; width: revert-layer;");
+        let l3 =
+            CssPropertyValueSet::parse("color: blue; color: revert-layer; display: revert-layer;");
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::UserAgent,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &ua,
+                    false,
+                ),
+                hint(&hints),
+                make(Origin::Author, 0, false, 1, 1, &l1, false),
+                make(Origin::Author, 0, false, 2, 2, &l2_earlier, false),
+                make(Origin::Author, 0, false, 2, 3, &l2, false),
+                make(Origin::Author, 0, false, 3, 4, &l3, false),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.color, gfx::Color::rgb(0, 128, 0));
+        assert_eq!(
+            res.style.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(44.0))
+        );
+        assert_eq!(res.style.display, Display::Block);
+
+        // Shadow `:host` (`tree_order = 1`, `tree = !1`) must still outrank `PRESENTATIONAL_HINT`.
+        let host_width = CssPropertyValueSet::parse("width: 100px;");
+        let res_host_hint = cascade_sorted(
+            vec![
+                hint(&hints),
+                make(
+                    Origin::Author,
+                    1,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &host_width,
+                    false,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(
+            res_host_hint.style.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(100.0))
+        );
+
+        // 3. CSS Cascade 5 § 7.3.5 (`revert-layer-005`): `!important` `revert-layer` in L2 skips
+        //    L2 `!important`, L3 `!important`, L3 normal, and L2 normal, landing on L1 normal!
+        let l1_n = CssPropertyValueSet::parse("background-color: rgb(0, 128, 0);");
+        let l2_imp = CssPropertyValueSet::parse(
+            "background-color: red; background-color: red !important; background-color: revert-layer !important;",
+        );
+        let l3_imp =
+            CssPropertyValueSet::parse("background-color: red; background-color: red !important;");
+        let res = cascade_sorted(
+            vec![
+                make(Origin::Author, 0, false, 1, 1, &l1_n, false),
+                make(Origin::Author, 0, false, 2, 2, &l2_imp, false),
+                make(Origin::Author, 0, false, 2, 2, &l2_imp, true),
+                make(Origin::Author, 0, false, 3, 3, &l3_imp, false),
+                make(Origin::Author, 0, false, 3, 3, &l3_imp, true),
+            ],
+            &parent,
+        );
+        assert_eq!(
+            res.style.background_color,
+            StyleColor::Rgba(gfx::Color::rgb(0, 128, 0))
+        );
+
+        // 4. Inline `style` `revert-layer` (normal & !important) + monotonic combination with animation!
+        let sheet_imp = CssPropertyValueSet::parse("color: rgb(0, 128, 0) !important;");
+        let inline_imp =
+            CssPropertyValueSet::parse("color: red !important; color: revert-layer !important;");
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &sheet_imp,
+                    true,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    true,
+                    CascadePriority::UNLAYERED_LAYER,
+                    2,
+                    &inline_imp,
+                    true,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.color, gfx::Color::rgb(0, 128, 0));
+
+        // Inline `!important` `revert-layer` on a physical property must skip a normal
+        // flow-relative counterpart in the same `style` attribute, BOTH directly and when
+        // combined with a subsequent animation `revert-layer` (`skip_inline_style` monotonic!).
+        let sheet_margin = CssPropertyValueSet::parse("margin-left: 10px;");
+        let inline_logical_physical = CssPropertyValueSet::parse(
+            "margin-inline-start: 99px; margin-left: revert-layer !important;",
+        );
+        let res_direct = cascade_sorted(
+            vec![
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &sheet_margin,
+                    false,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    true,
+                    CascadePriority::UNLAYERED_LAYER,
+                    2,
+                    &inline_logical_physical,
+                    false,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    true,
+                    CascadePriority::UNLAYERED_LAYER,
+                    2,
+                    &inline_logical_physical,
+                    true,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(
+            res_direct.style.surround.margin.left,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(10.0))
+        );
+        let anim_rl = CssPropertyValueSet::parse("margin-left: revert-layer;");
+        let res_anim = cascade_sorted(
+            vec![
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &sheet_margin,
+                    false,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    true,
+                    CascadePriority::UNLAYERED_LAYER,
+                    2,
+                    &inline_logical_physical,
+                    false,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    true,
+                    CascadePriority::UNLAYERED_LAYER,
+                    2,
+                    &inline_logical_physical,
+                    true,
+                ),
+                anim(&anim_rl),
+            ],
+            &parent,
+        );
+        assert_eq!(
+            res_anim.style.surround.margin.left,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(10.0))
+        );
+
+        // 5. Shadow DOM tree scope rollback (`tree_order = 0` outer -> `tree_order = 1` inner `:host`).
+        let shadow_host = CssPropertyValueSet::parse("color: rgb(0, 128, 0);");
+        let outer_rl = CssPropertyValueSet::parse("color: red; color: revert-layer;");
+        let res = cascade_sorted(
+            vec![
+                make(
+                    Origin::Author,
+                    1,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                    &shadow_host,
+                    false,
+                ),
+                make(
+                    Origin::Author,
+                    0,
+                    false,
+                    CascadePriority::UNLAYERED_LAYER,
+                    1,
+                    &outer_rl,
+                    false,
+                ),
+            ],
+            &parent,
+        );
+        assert_eq!(res.style.color, gfx::Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn revert_custom_properties_font_size_var_cycles_and_all_shorthand() {
+        fn make(
+            origin: Origin,
+            layer_order: u16,
+            order: usize,
+            set: &CssPropertyValueSet,
+        ) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(origin, false),
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    layer: CascadePriority::layer(layer_order, false),
+                    specificity: 0,
+                    order,
+                },
+                set,
+                false,
+                BlockSource::Own,
+            )
+        }
+        let mut parent = ComputedStyle::initial();
+        parent.font_mut().size = 16.0;
+        parent.color = gfx::Color::rgb(7, 8, 9);
+        parent
+            .variables
+            .set(Arc::from("--inherited"), Some(Arc::from("from-parent")));
+
+        // 1. Custom property rollback via `var(--unknown, revert-layer)` + `font-size: var(--fs)` rollback
+        //    feeding `width: 2em`, plus > 8 finalized custom properties.
+        let ua = CssPropertyValueSet::parse("font-size: 12px;");
+        let l1 = CssPropertyValueSet::parse(
+            "--x: PASS; --fs: 20px; font-size: 25px; --cycle-b: PASS; --cycle-self: PASS; --indep: PASS;",
+        );
+        let l2 = CssPropertyValueSet::parse(concat!(
+            "--x: var(--unknown, revert-layer); ",
+            "--only-revert: revert; ",
+            "--inherited: revert; ",
+            "--fs: var(--unknown, revert-layer); ",
+            "font-size: var(--unknown, revert-layer); ",
+            "width: 2em; ",
+            // Cross-property cycle after rollback: --cy1 -> revert-layer -> var(--cy2) -> var(--cy1)
+            "--cy1: var(--unknown, revert-layer); --cy2: var(--cy1); ",
+            // Self-cycle with revert-layer fallback must stay invalid (NOT roll back to L1)
+            "--cycle-self: var(--cycle-self, revert-layer); ",
+            // Independent cycle in fallback DOES allow `--indep` to fall back to `revert-layer` -> L1!
+            "--indep: var(--dead-a, revert-layer); --dead-a: var(--dead-b); --dead-b: var(--dead-a); ",
+            // > 8 finalized custom properties to exercise FxHashSet promotion
+            "--p1: 1; --p2: 2; --p3: 3; --p4: 4; --p5: 5; --p6: 6; --p7: 7; --p8: 8; --p9: 9;",
+        ));
+        let l1_cy = CssPropertyValueSet::parse("--cy1: var(--cy2);");
+        // Earlier block in Layer 2 must be skipped by Layer 2's `revert-layer` for both
+        // custom properties (`--x`) and `font-size`.
+        let l2_earlier = CssPropertyValueSet::parse("--x: FAIL; font-size: 99px;");
+        let blocks = [
+            make(Origin::UserAgent, CascadePriority::UNLAYERED_LAYER, 0, &ua),
+            make(Origin::Author, 1, 1, &l1),
+            make(Origin::Author, 1, 2, &l1_cy),
+            make(Origin::Author, 2, 3, &l2_earlier),
+            make(Origin::Author, 2, 4, &l2),
+        ];
+        let res = cascade_declarations(&blocks, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(res.style.variables.get("--x").map(|s| &**s), Some("PASS"));
+        assert!(!res.style.variables.contains("--only-revert"));
+        assert_eq!(
+            res.style.variables.get("--inherited").map(|s| &**s),
+            Some("from-parent")
+        );
+        assert_eq!(res.style.variables.get("--fs").map(|s| &**s), Some("20px"));
+        assert_eq!(res.style.font.size, 25.0);
+        assert_eq!(
+            res.style.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(50.0))
+        );
+        assert_eq!(res.style.variables.get("--cy1"), None);
+        assert_eq!(res.style.variables.get("--cy2"), None);
+        assert_eq!(res.style.variables.get("--cycle-self"), None);
+        assert_eq!(
+            res.style.variables.get("--indep").map(|s| &**s),
+            Some("PASS")
+        );
+        assert_eq!(res.style.variables.get("--p9").map(|s| &**s), Some("9"));
+
+        // 2. `all: revert-layer` + `all: var(--k)` (exercises RevertCutoffs table promotion > 8 entries).
+        let l1_all = CssPropertyValueSet::parse(
+            "display: block; width: 100px; height: 50px; padding-top: 4px; direction: rtl; unicode-bidi: embed; --keep: yes;",
+        );
+        let l2_all = CssPropertyValueSet::parse(
+            "display: flex; width: 200px; all: var(--unknown, revert-layer);",
+        );
+        let blocks_all = [
+            make(Origin::Author, 1, 0, &l1_all),
+            make(Origin::Author, 2, 1, &l2_all),
+        ];
+        let res_all = cascade_declarations(&blocks_all, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(res_all.style.display, Display::Block);
+        assert_eq!(
+            res_all.style.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(100.0))
+        );
+        assert_eq!(
+            res_all.style.rare_inherited.direction,
+            computed_style::Direction::Rtl
+        );
+        assert_eq!(
+            res_all.style.unicode_bidi,
+            computed_style::UnicodeBidi::Embed
+        );
+        assert_eq!(
+            res_all.style.variables.get("--keep").map(|s| &**s),
+            Some("yes")
+        );
+
+        // 3. `all: var(--bad)` where `--bad: 10px` is IACVT -> `unset` (NOT rolling back to L1!).
+        let l2_iacvt = CssPropertyValueSet::parse("--bad: 10px; all: var(--bad);");
+        let blocks_iacvt = [
+            make(Origin::Author, 1, 0, &l1_all),
+            make(Origin::Author, 2, 1, &l2_iacvt),
+        ];
+        let res_iacvt =
+            cascade_declarations(&blocks_iacvt, &parent, 16.0, test_env(), |_| true, None);
+        assert_eq!(res_iacvt.style.display, Display::Inline);
+        assert_eq!(res_iacvt.style.box_data.width, computed_style::Size::Auto);
+        assert_eq!(res_iacvt.style.color, gfx::Color::rgb(7, 8, 9));
+        // `direction` is untouched by `all: var(--bad)`.
+        assert_eq!(
+            res_iacvt.style.rare_inherited.direction,
+            computed_style::Direction::Rtl
+        );
+    }
+
+    #[test]
+    fn highlight_revert_and_mpc_layer_tree_and_partial_hit_rollback() {
+        let parse_rule = |css: &str| {
+            let mut log = css::stylesheet::ParseLog::default();
+            let sheet = css::stylesheet::Stylesheet::parse(css, Origin::Author, &mut log);
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn rule_block(
+            rule: &Arc<StyleRule>,
+            tree_order: u32,
+            layer_order: u16,
+            order: usize,
+        ) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(Origin::Author, false),
+                    tree: CascadePriority::tree(tree_order, false),
+                    style_attribute: false,
+                    layer: CascadePriority::layer(layer_order, false),
+                    specificity: 10,
+                    order,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(rule),
+            )
+        }
+
+        // 1. `cascade_highlight`: `::selection { background-color: red; background-color: revert; }`
+        //    must keep `author_colors == false`; `revert-layer` rolls back to L1; `var(--c)` -> `currentcolor`.
+        let elem = ComputedStyle::initial();
+        let hl_revert =
+            parse_rule("::selection { background-color: red; background-color: revert; }");
+        let (hl, _) = cascade_highlight(
+            &[rule_block(
+                &hl_revert,
+                0,
+                CascadePriority::UNLAYERED_LAYER,
+                0,
+            )],
+            &elem,
+            None,
+            16.0,
+            test_env(),
+        );
+        assert!(!hl.author_colors);
+
+        let hl_var_revert = parse_rule(
+            "::selection { background-color: var(--unknown, revert); color: var(--c); --c: currentcolor; }",
+        );
+        let (hl2, _) = cascade_highlight(
+            &[rule_block(
+                &hl_var_revert,
+                0,
+                CascadePriority::UNLAYERED_LAYER,
+                0,
+            )],
+            &elem,
+            None,
+            16.0,
+            test_env(),
+        );
+        assert_eq!(hl2.color, StyleColor::CurrentColor);
+        assert!(hl2.author_colors);
+
+        let hl_l1 = parse_rule("::selection { background-color: rgb(0, 128, 0); }");
+        let hl_l2 = parse_rule("::selection { background-color: revert-layer; }");
+        let (hl3, _) = cascade_highlight(
+            &[rule_block(&hl_l1, 0, 1, 0), rule_block(&hl_l2, 0, 2, 1)],
+            &elem,
+            None,
+            16.0,
+            test_env(),
+        );
+        assert!(hl3.author_colors);
+        assert_eq!(
+            hl3.background_color,
+            StyleColor::Rgba(gfx::Color::rgb(0, 128, 0))
+        );
+
+        // 2. MPC must distinguish identical `Arc<StyleRule>` slices whose `(layer, tree)` differs!
+        let r1 = parse_rule("div { color: rgb(0, 128, 0); width: 20px; }");
+        let r2 = parse_rule("div { color: revert-layer; }");
+        let same_layer = [rule_block(&r1, 0, 1, 0), rule_block(&r2, 0, 1, 1)];
+        let diff_layer = [rule_block(&r1, 0, 1, 0), rule_block(&r2, 0, 2, 1)];
+        let diff_tree = [rule_block(&r1, 1, 1, 0), rule_block(&r2, 0, 1, 1)];
+
+        let mut p_a = ComputedStyle::initial();
+        p_a.color = gfx::Color::rgb(11, 22, 33);
+        let p_a = Arc::new(p_a);
+        let mut p_b = ComputedStyle::initial();
+        p_b.color = gfx::Color::rgb(44, 55, 66);
+        let p_b = Arc::new(p_b);
+
+        let env = test_env();
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
+
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+
+        let s_same = cascade_blocks(
+            &same_layer,
+            &p_a,
+            &p_a,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_a),
+            Some(&mut cache),
+        );
+        // Same layer: `r2`'s `revert-layer` skips `r1`, inherits `p_a.color`.
+        assert_eq!(s_same.color, gfx::Color::rgb(11, 22, 33));
+
+        // Different layer: `r2`'s `revert-layer` rolls back to `r1` (`green`) — MUST NOT hit `s_same`!
+        let s_diff_layer = cascade_blocks(
+            &diff_layer,
+            &p_a,
+            &p_a,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_a),
+            Some(&mut cache),
+        );
+        assert_eq!(s_diff_layer.color, gfx::Color::rgb(0, 128, 0));
+
+        // Different tree scope: `r2` (outer tree 0) rolls back to `r1` (inner tree 1) -> `green`!
+        let s_diff_tree = cascade_blocks(
+            &diff_tree,
+            &p_a,
+            &p_a,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_a),
+            Some(&mut cache),
+        );
+        assert_eq!(s_diff_tree.color, gfx::Color::rgb(0, 128, 0));
+
+        // Partial hit (`cascade_inherited_only`) under a different parent `p_b` MUST still
+        // execute `revert-layer` identically to full cascade!
+        let partial_before = cache.partial_hits;
+        let s_same_pb = cascade_blocks(
+            &same_layer,
+            &p_b,
+            &p_b,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_b),
+            Some(&mut cache),
+        );
+        assert_eq!(cache.partial_hits, partial_before + 1);
+        assert_eq!(s_same_pb.color, gfx::Color::rgb(44, 55, 66));
+
+        let s_diff_pb = cascade_blocks(
+            &diff_layer,
+            &p_b,
+            &p_b,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_b),
+            Some(&mut cache),
+        );
+        assert_eq!(cache.partial_hits, partial_before + 2);
+        assert_eq!(s_diff_pb.color, gfx::Color::rgb(0, 128, 0));
+
+        // Direct collision check on `CachedBlock::matches` (same hash, different layer/tree).
+        let k_same = CacheKey {
+            blocks: &same_layer,
+            parent: &p_a,
+            shared_parent: Some(&p_a),
+            position: test_position(),
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        let k_diff_layer = CacheKey {
+            blocks: &diff_layer,
+            ..k_same
+        };
+        let k_diff_tree = CacheKey {
+            blocks: &diff_tree,
+            ..k_same
+        };
+        let h_same = MatchedPropertiesCache::hash(&k_same);
+        assert_ne!(h_same, MatchedPropertiesCache::hash(&k_diff_layer));
+        assert_ne!(h_same, MatchedPropertiesCache::hash(&k_diff_tree));
+        assert!(cache.find_hashed(&k_diff_layer, h_same).is_none());
+        assert!(cache.find_hashed(&k_diff_tree, h_same).is_none());
     }
 }
