@@ -237,24 +237,10 @@ impl ShapedText {
                         glyph: of.glyph_range.start,
                     })
             }
-            Some(of) => {
-                let index = of.glyph_range.start + glyph;
-                let start_of = |index: usize| {
-                    self.glyphs
-                        .get(index)
-                        .filter(|_| index < of.glyph_range.end)
-                        .map(|record| of.text_range.start + record.at())
-                };
-                // The record before it, of the cluster before: its own
-                // cluster's other records start where it does.
-                let before = start_of(index - 1);
-                match start_of(index) {
-                    Some(start) if start == byte => before != Some(start),
-                    Some(start) if start > byte => before.is_some_and(|before| before < byte),
-                    _ => false,
-                }
-                .then_some(Place { run, glyph: index })
-            }
+            Some(of) => byte
+                .checked_sub(of.text_range.start)
+                .and_then(|start| self.hinted_in(of, at, start))
+                .map(|glyph| Place { run, glyph }),
             None => (run == self.runs.len() && glyph == 0 && none_before()).then_some(Place {
                 run,
                 glyph: self.glyphs.len(),
@@ -355,25 +341,35 @@ impl ShapedText {
         else {
             return first;
         };
-        // Where the position says, when the record before it is of a
-        // cluster before and the one there isn't: whatever gave the
-        // position, that is the place.
+        match self.hinted_in(of, at, start) {
+            Some(hinted) => hinted,
+            None => self.glyph_searched_in(of, start),
+        }
+    }
+
+    /// The record of run `of` that `at` says its cluster starts with, when
+    /// the first cluster to start at byte `start` of the run or after does
+    /// start with it: one after the run's first, with the record before it
+    /// of a cluster that starts before the byte. Whatever gave the
+    /// position, that is the place then.
+    ///
+    /// This is the one place a position's record is taken for where its
+    /// cluster is.
+    #[inline(always)]
+    fn hinted_in(&self, of: &ShapedRun, at: ClusterPosition, start: usize) -> Option<usize> {
+        let (first, end) = (of.glyph_range.start, of.glyph_range.end);
         let hinted = first + at.glyph();
-        if hinted > first
-            && hinted <= end
+        (hinted > first
+            && hinted < end
             && self
                 .glyphs
                 .get(hinted - 1)
                 .is_some_and(|before| before.at() < start)
-            && (hinted == end
-                || self
-                    .glyphs
-                    .get(hinted)
-                    .is_none_or(|here| here.at() >= start))
-        {
-            return hinted;
-        }
-        self.glyph_searched_in(of, start)
+            && self
+                .glyphs
+                .get(hinted)
+                .is_some_and(|here| here.at() >= start))
+        .then_some(hinted)
     }
 
     /// [`Self::glyph_in`] for a position another shaping gave: the first
@@ -696,9 +692,9 @@ impl ShapedText {
     /// This is where it is said how a range's advance is read: off where
     /// the glyphs end when that is kept for the run, as a line of them was
     /// broken, and which order they are added in then shows only in the
-    /// last bits; else off the glyphs, with nothing made of each cluster;
-    /// and a cluster at a time only for a spacing, which depends on what
-    /// each cluster is.
+    /// last bits; else a cluster at a time, as it is for a spacing, which
+    /// depends on what each cluster is. Few ranges are read so: a line is
+    /// broken before it is built, and where its glyphs end is kept then.
     #[inline]
     #[expect(
         clippy::arithmetic_side_effects,
@@ -712,10 +708,9 @@ impl ShapedText {
         spacing: RunSpacing,
         backwards: bool,
     ) -> (f32, bool) {
-        if !spacing.is_none() {
-            return self.advance_by_cluster(run, front, back, spacing, backwards);
-        }
-        if let Some(advance) = self.advance_between(run.number, front, back) {
+        if spacing.is_none()
+            && let Some(advance) = self.advance_between(run.number, front, back)
+        {
             #[cfg(debug_assertions)]
             {
                 let read = self.advance_by_cluster(run, front, back, spacing, backwards);
@@ -729,17 +724,7 @@ impl ShapedText {
             }
             return (advance, true);
         }
-        let kept = advance_kept(self.glyphs.get(front..back).unwrap_or_default(), backwards);
-        #[cfg(debug_assertions)]
-        {
-            let read = self.advance_by_cluster(run, front, back, spacing, backwards);
-            assert_eq!(
-                (kept.0.to_bits(), kept.1),
-                (read.0.to_bits(), read.1),
-                "a range's advance off its glyphs, and a cluster at a time"
-            );
-        }
-        kept
+        self.advance_by_cluster(run, front, back, spacing, backwards)
     }
 
     /// What the clusters of `run` in records `front..back` come to with
@@ -826,70 +811,6 @@ impl ShapedText {
             .run_at(offset)
             .map_or(self.analysis.paragraph_level, |run| run.bidi_level)
     }
-}
-
-/// What whole clusters kept as `records` come to without spacing, in
-/// logical order or from the last, and whether any has a glyph: each
-/// cluster's glyphs added up, and the clusters' sums added to nothing.
-#[inline]
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "numbers of records, below a slice's length"
-)]
-fn advance_kept(records: &[GlyphRecord], backwards: bool) -> (f32, bool) {
-    let (mut sum, mut has_glyphs) = (0.0_f32, false);
-    // A cluster of more glyphs than one: they are added up in order, and
-    // their sum to the line's.
-    let of = |cluster: &[GlyphRecord]| {
-        let mut advance = 0.0;
-        for record in cluster {
-            advance += record.advance();
-        }
-        advance
-    };
-    // Most clusters are one record: a glyph's advance, which is what it
-    // added to nothing comes to but for a zero's sign, and the line's sum
-    // is never a negative zero for that to show in. A cluster of no glyph
-    // is one record too, and adds nothing.
-    if backwards {
-        let mut rest = records;
-        while let [before @ .., last] = rest {
-            rest = before;
-            if before.last().is_some_and(|more| more.at() == last.at()) {
-                let more = before
-                    .iter()
-                    .rev()
-                    .take_while(|record| record.at() == last.at())
-                    .count();
-                let first = before.len() - more;
-                sum += of(&records[first..=before.len()]);
-                has_glyphs = true;
-                rest = &before[..first];
-            } else if last.is_glyph() {
-                sum += last.advance();
-                has_glyphs = true;
-            }
-        }
-    } else {
-        let mut rest = records;
-        while let [first, after @ ..] = rest {
-            rest = after;
-            if after.first().is_some_and(|more| more.at() == first.at()) {
-                let more = after
-                    .iter()
-                    .take_while(|record| record.at() == first.at())
-                    .count();
-                let start = records.len() - after.len() - 1;
-                sum += of(&records[start..=start + more]);
-                has_glyphs = true;
-                rest = &after[more..];
-            } else if first.is_glyph() {
-                sum += first.advance();
-                has_glyphs = true;
-            }
-        }
-    }
-    (sum, has_glyphs)
 }
 
 /// What a run of clusters comes to as one: [`ShapedText::stretch`].

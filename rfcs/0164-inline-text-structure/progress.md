@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. 讀的問法收成一套 | ✅ | 2026-12-06 |
 | 2. 走哪條路在一個地方決定 | ✅ | 2026-12-06 |
-| 3. 位置的提示和留下來的快路 | | |
+| 3. 位置的提示和留下來的快路 | ✅ | 2026-12-06 |
 | 4. 斷行的程式 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍 | | |
@@ -19,6 +19,8 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| 位置的提示留著有量測的理由；驗證提示的地方一個（`ShapedText::hinted_in`） | 「第 3 段：位置的提示用了多少」的兩張表；`mutants-3.toml` |
+| 一段多寬只有讀位置表和逐個 cluster 兩種 | `ShapedText::advance_of`；`mutants-1.toml` 的 5 條 |
 | 一段文字要不要一段一段拿，樣式和行的條件只在 `StretchStart::takes_stretch` | `rg 'unspaced' crates/layout/src/inline.rs`：條件只在那個函式裡；`mutants-2.toml` 的 11 條 |
 | 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline.rs` 沒有第三種用法 |
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
@@ -149,3 +151,76 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 | `line-layout`（runs/s） | 1625.0（1622.5–1626.4） | 1612.7（1609.5–1616.4） | 慢 0.8% |
 
 沒有改算法，各頁在 ±3% 以內、方向不一（Editor-TipTap 回到第 1 段之前的 50.0，`latin-ebook` 回到 85.5）：照「已決定的事項」第 4 條不追。
+
+### 第 3 段：位置的提示用了多少（2026-12-06）
+
+臨時的計數器（沒有 commit，量完還原）數「從位置找回紀錄」的每一次是怎麼找到的。位置（`ClusterPosition`）除了 byte 還帶兩個提示：第幾個 run、run 裡第幾筆紀錄。`perf` profile、`--single-process`；Speedometer 是 `bench.py speedometer --browser machopo --single-process --iterations 2`（20 個 suite 合計），blink-perf 各頁單獨跑一次。數字是程式最後一次印出來的累計（每兩萬次印一次），是量級。
+
+| | Speedometer | `ArabicLineLayout` | `hindi-line-layout` | `japanese-kokoro-insert` | `latin-ebook` | `line-layout` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 問一個範圍的頭尾（`places`）：範圍在提示說的那個 run 裡 | 179990 | 2.54 億 | 2.65 億 | 519 萬 | 52 萬 | 1.59 億 |
+| 同上：不在一個 run 裡，兩端各自找 | 10 | 477 萬 | 720 萬 | 8.9 萬 | 0 | 0 |
+| 一端是 run 的結尾或開頭（不用紀錄的提示） | 120885 | 5.07 億 | 5.30 億 | 1020 萬 | 65 萬 | 4413 萬 |
+| 一端在 run 中間，紀錄的提示命中 | 239087 | 2294 | 2294 | 17.6 萬 | 38.8 萬 | 2.73 億 |
+| 一端在 run 中間，提示沒中、二分找 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 各自找的（`place_of`）：提示命中 | 20 | 954 萬 | 1441 萬 | 17.9 萬 | 0 | 0 |
+| 各自找的：提示沒中、二分找 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+- 提示從來沒有不中：量測的頁面上沒有把一份 shaping 的位置交給另一份的情況。
+- Speedometer 上問得很少（兩個 iteration、20 個 suite 合計 18 萬次）：提示在那裡沒有量得出來的作用。
+- 「第幾個 run」的提示在一個字一個 run 的兩頁每頁用 2.5 億次；那兩頁一段文字約 1000 個 run，沒有提示就是每次在 1000 個 run 裡二分。但問的人（`layout` 的文字 item）本來就知道是第幾個 run。
+- 「第幾筆紀錄」的提示只在 `line-layout`（一個 run 很長、一行從 run 中間開始）用得多：2.73 億次。
+
+**關掉來量**（臨時改 `shape/read.rs`，沒有 commit；對 `249974e1`，`--against HEAD`，blink-perf `--runs 5`、Speedometer `--runs 9`）。版本 1 只關掉「第幾筆紀錄」（run 中間的位置一律在 run 裡二分）；版本 2 兩個都關（每個位置先二分找 run、再在 run 裡二分）。
+
+| | 現在 | 版本 1 | | 現在 | 版本 2 | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ArabicLineLayout`（runs/s） | 824.4（823.3–826.0） | 821.9（820.4–824.2） | 慢 0.3% | 822.9（821.4–824.2） | 501.1（500.4–501.6） | 慢 39.1% |
+| `hindi-line-layout`（runs/s） | 1400.9（1398.1–1402.5） | 1402.6（1399.0–1406.3） | 快 0.1% | 1403.3（1399.7–1407.0） | 904.0（901.9–905.7） | 慢 35.6% |
+| `japanese-kokoro-insert`（ms） | 26.0（25.9–26.0） | 26.4（26.3–26.5） | +1.5% | 26.0（26.0–26.1） | 33.6（33.5–33.8） | +29.2% |
+| `character_fallback`（ms） | 4.6（4.1–5.2） | 4.6（4.2–5.2） | −1.1% | 4.6（4.1–5.1） | 4.6（4.1–5.1） | +0.0% |
+| `latin-ebook`（ms） | 85.3（85.1–85.6） | 84.9（84.4–85.3） | −0.5% | 85.4（85.2–85.6） | 84.1（84.0–84.5） | −1.5% |
+| `line-layout`（runs/s） | 1612.5（1611.1–1615.3） | 1285.9（1284.0–1287.9） | 慢 20.3% | 1614.1（1611.3–1618.0） | 1196.3（1195.4–1198.7） | 慢 25.9% |
+| Editor-TipTap（ms） | 50.0（49.7–50.3） | 51.2（50.9–51.6） | +2.4% | 49.8（49.4–50.2） | 51.3（51.0–51.6） | +3.0% |
+| TodoMVC-Preact-Complex-DOM（ms） | 15.0（14.6–15.2） | 15.0（14.8–15.3） | +0.0% | 15.0（14.7–15.2） | 14.9（14.6–15.0） | −0.7% |
+
+兩個提示都不能直接拿掉：「第幾筆紀錄」在 `line-layout` 值 20%，「第幾個 run」在一個字一個 run 的兩頁值 35% 到 39%、日文那頁 29%。Speedometer 上兩個版本的 Editor-TipTap 都慢 2% 到 3%（在第 1、2 段看到的程式碼排列的範圍裡，計數顯示它一輪只問幾千次）。
+
+**照 cluster 分組加寬度用了多少**（同樣的臨時計數；建行時 `advance_of` 走哪一條，數的是紀錄）：
+
+| | Speedometer | `ArabicLineLayout` | `hindi-line-layout` | `japanese-kokoro-insert` | `latin-ebook` | `line-layout` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 讀位置表 | 307140 | 3.30 億 | 2.17 億 | 353 萬 | 1473 萬 | 15.4 億 |
+| 沒有表或 run 不簡單：把 glyph 分組加起來（`advance_kept`） | 17800（5.5%） | 5997 | 6243 | 31896（0.9%） | 422905（2.8%） | 6190 |
+| 有 spacing：逐個 cluster | 12 | 0 | 0 | 0 | 0 | 0 |
+
+### 第 3 段（2026-12-06）
+
+照「已決定的事項」第 6 條：提示留在位置裡，只做內部整理。
+
+- 拿掉 `advance_kept`（約 45 行和一組 debug 比對）：`advance_of` 沒有 spacing、讀得到位置表時讀表，否則逐個 cluster（`advance_by_cluster`）。原本的 debug 比對要求兩者逐位元相同，所以算出來的數字不變。
+- 「位置說的那筆紀錄對不對」原本在 `hinted`（`place_of` 用）和 `glyph_in`（`places` 用）各寫一份、寫法不同，收成 `hinted_in`，兩邊都問它。差一個邊界：位置落在 run 最後一個 cluster 中間、提示指到 run 的結尾時，`glyph_in` 原本接受提示，現在走二分，結果相同（都是 run 的結尾）。
+
+**拿掉 `advance_kept` 的量測**（對 `249974e1`，`--against HEAD`）：
+
+| | 之前 | 拿掉後 | |
+| --- | ---: | ---: | ---: |
+| `ArabicLineLayout`（runs/s） | 825.3（822.9–827.4） | 825.5（824.2–827.2） | +0.0% |
+| `hindi-line-layout`（runs/s） | 1398.4（1396.0–1402.1） | 1402.9（1401.1–1406.3） | 快 0.3% |
+| `japanese-kokoro-insert`（ms） | 25.8（25.7–25.9） | 26.2（26.1–26.3） | +1.6% |
+| `character_fallback`（ms） | 4.5（4.1–5.2） | 4.5（4.1–5.2） | +0.0% |
+| `latin-ebook`（ms） | 85.6（85.4–85.9） | 83.5（83.3–83.8） | −2.5% |
+| `line-layout`（runs/s） | 1616.3（1613.9–1619.8） | 1604.9（1600.8–1608.0） | 慢 0.7% |
+| Editor-TipTap（ms） | 50.0（49.7–50.2） | 50.7（50.2–51.0） | +1.4% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.8（14.5–15.1） | 14.9（14.6–15.3） | +0.7% |
+
+**測試**：沒有新的行為，沒有新的測試。`cargo test -p text` 45 + 109 個、`cargo test -p layout` 58 + 505 個通過。
+
+**mutation test**（記憶體限制同前；`cargo test -p text` 和 `-p layout`）：
+
+- `mutants-1.toml` 照現在的 `advance_of` 改寫（原本 8 條裡針對 `advance_kept` 的 3 條沒有了）：5 條都抓到（有 spacing 也讀表；從不讀表；讀表的說成沒有 glyph；`stretch` 多算一筆；從右到左時不從最後加回來）。
+- `mutants-3.toml`（`hinted_in`，6 條）：4 條抓到（接受 cluster 在 byte 之前的紀錄；接受 byte 的 cluster 中間或之後的紀錄；從不接受提示；交回來的位置在 run 裡一律搜尋）。2 條沒抓到：
+  - 「接受 run 最後一筆之後的那一筆」（`hinted < end` 改成 `<=`）：等價。那一筆是下一個 run 的第一筆，它的 cluster 從它那個 run 的第 0 個 byte 開始，不會「在這個 run 裡大於 0 的 byte 或之後」，所以還是不接受；文字結尾則沒有那一筆。
+  - 「一段的頭尾在 run 中間時一律搜尋」：結果一樣，只是慢（上面量到 `line-layout` 慢 20%）。`docs/test-gaps.md` 的「從位置表讀一段 cluster 時的幾條捷徑」本來就記著這一條。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項。
