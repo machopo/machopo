@@ -352,3 +352,13 @@ TipTap 少 13.1 ms，是先前量到我們和 Chrome 在文字上差的 18 ms（
 
 **對照 Blink**：`NGShapeCache` 每個字型一個，只放 30 個字元以內的文字，最多 2048 筆，滿了就不再放新的（不清空，放進去的繼續用），記憶體吃緊時才整個丟掉；長的文字不進全域的快取，靠 block 上一次的 `InlineNodeData` 重用（`ReusingTextShaper`）。也就是它沒有「滿了就把還在用的全丟掉」這件事。
 
+### shaping 的段落快取分兩代（2026-12-06）
+
+「已決定的事項」第 8 條。`text` 的 `shape/cache.rs`：`ShapeCache` 多一個 `older`；`keep` 是唯一放進新的一代的地方，放不下時新的一代整個變成舊的、原本舊的丟掉；`get` 在舊的一代找到時搬回新的一代（所以改成 `&mut self`、回 `Arc`）；`CHARACTERS` 從 2^18 變成 2^19。
+
+**測試**：`cache.rs` 的單元測試 `a_text_used_since_the_cache_was_full_is_kept_when_it_fills_again`、`texts_of_just_what_fills_the_cache_don_t_fill_it`、`a_text_used_again_counts_toward_filling_the_cache`、`clearing_drops_both_generations`，`texts_under_one_hash_are_told_apart` 多檢查舊的一代；整合測試 `the_cache_starts_over_past_so_many_characters` 是照「滿了全丟」寫的，改寫成 `a_text_is_dropped_when_the_cache_fills_twice_without_it`（經過 shaper，文字是兩個 byte 的字元）。`cargo test -p text` 49 + 109 個、`-p layout` 58 + 505 個通過。
+
+**mutation test**（`mutants-cache.toml`，10 條，`cargo test -p text`）：9 條抓到；「同一個雜湊下拿到別的文字」沒抓到（原本只在新的一代測過雜湊相撞），在 `texts_under_one_hash_are_told_apart` 補了舊的一代、倒著查之後抓到。抓到的：滿了全丟；滿了連更早的也留著；滿了之後計數沒歸零；剛好裝滿就算滿；放進去不計字元數；計的是 byte；舊的一代找到的不搬；舊的一代不找；`clear` 沒清舊的一代。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p text --all-targets -- -D warnings`、`sanity.py` 的七項。
+

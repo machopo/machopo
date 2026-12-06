@@ -566,31 +566,40 @@ fn styles_for_fewer_characters_than_the_text_has_are_another_text() {
 }
 
 #[test]
-fn the_cache_starts_over_past_so_many_characters() {
+fn a_text_is_dropped_when_the_cache_fills_twice_without_it() {
     let (mut fonts, mut shaper, lato) = make_contexts();
     let style = ShapeStyle::new(&lato, 20.0);
     // Characters, not bytes: each of these is two bytes.
-    let most: String = "\u{e9}\u{e9}\u{e9} ".repeat(1 << 16);
+    let most: String = "\u{e9}\u{e9}\u{e9} ".repeat(1 << 17);
     let all_but_one = &most[..most.len() - 1];
-    assert_eq!(all_but_one.chars().count(), (1 << 18) - 1);
+    assert_eq!(all_but_one.chars().count(), (1 << 19) - 1);
+    let single = |text| ShapeInput::single(text, &style, AnalysisOptions::default());
 
-    // One character short of all it holds, and one more: both stay.
-    let long = ShapeInput::single(all_but_one, &style, AnalysisOptions::default());
-    let one = ShapeInput::single("a", &style, AnalysisOptions::default());
-    let first = shaper.shape(&mut fonts, &long);
-    let _ = shaper.shape(&mut fonts, &one);
-    let again = shaper.shape(&mut fonts, &long);
+    // One character short of what fills it, and one more: both stay.
+    let first = shaper.shape(&mut fonts, &single(all_but_one));
+    let _ = shaper.shape(&mut fonts, &single("a"));
+    let again = shaper.shape(&mut fonts, &single(all_but_one));
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(shaper.stats().layouts_reused, 1);
 
-    // One more than it holds: everything goes, this one stays.
-    let another = ShapeInput::single("b", &style, AnalysisOptions::default());
-    let _ = shaper.shape(&mut fonts, &another);
-    let _ = shaper.shape(&mut fonts, &another);
+    // One more fills it: the two are from before that now, and still there.
+    let _ = shaper.shape(&mut fonts, &single("b"));
+    let _ = shaper.shape(&mut fonts, &single("b"));
     assert_eq!(shaper.stats().layouts_reused, 2);
-    let anew = shaper.shape(&mut fonts, &long);
-    assert_eq!(shaper.stats().layouts_reused, 2);
-    assert!(!Arc::ptr_eq(&first, &anew));
+    let kept = shaper.shape(&mut fonts, &single(all_but_one));
+    assert_eq!(shaper.stats().layouts_reused, 3);
+    assert!(Arc::ptr_eq(&first, &kept));
+
+    // It fills again: the two shaped or used since it last did stay; the
+    // one that wasn't goes.
+    let _ = shaper.shape(&mut fonts, &single("c"));
+    let _ = shaper.shape(&mut fonts, &single("b"));
+    assert_eq!(shaper.stats().layouts_reused, 4);
+    let kept = shaper.shape(&mut fonts, &single(all_but_one));
+    assert_eq!(shaper.stats().layouts_reused, 5);
+    assert!(Arc::ptr_eq(&first, &kept));
+    let _ = shaper.shape(&mut fonts, &single("a"));
+    assert_eq!(shaper.stats().layouts_reused, 5);
 }
 
 #[test]

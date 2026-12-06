@@ -21,16 +21,33 @@ use crate::analysis::{AnalysisOptions, LineBreakRule};
 use super::words::Words;
 use super::{FontFeature, ShapeInput, ShapeStyle, ShapedText};
 
-/// Maximum cumulative characters kept before clearing the layout shaping cache.
-const CHARACTERS: usize = 1 << 18;
+/// How many characters of text are shaped or used again before the cache is
+/// full: the texts neither shaped nor used since it was last full are dropped
+/// then. Up to as many again are kept from before it was last full, so a page
+/// of this much text has none of its shaping dropped while it is laid out
+/// again.
+const CHARACTERS: usize = 1 << 19;
 
 /// Maximum distinct font-selection style keys before clearing IDs and words.
 const FONT_STYLES: usize = 1 << 12;
 
 /// Cached shaped paragraphs and stable font-style IDs for the word cache.
+///
+/// The paragraphs are in two generations: a text is dropped only when the
+/// cache has filled twice with it not asked for. Dropping every text when
+/// the cache fills would drop the ones a page still lays out, and a page
+/// with more text than the cache holds would shape all of it each time.
+/// (Blink's `NGShapeCache` stops taking texts when full, and never drops
+/// those it has; a long text's shaping stays with its block's
+/// `InlineNodeData`.)
 #[derive(Default)]
 pub(crate) struct ShapeCache {
+    /// The texts shaped or used since the cache was last full, of
+    /// `characters` characters.
     entries: FxHashMap<u64, Vec<Entry>>,
+    /// The texts that were in it when it was last full, less those used
+    /// since.
+    older: FxHashMap<u64, Vec<Entry>>,
     characters: usize,
     pub(crate) reused: usize,
     font_styles: FxHashMap<FontStyleKey, u32>,
@@ -125,6 +142,8 @@ impl RunStyle {
 
 struct Entry {
     text: Box<str>,
+    /// How many characters `text` has.
+    chars: usize,
     scale: u32,
     runs: Vec<(usize, RunStyle)>,
     out_of_flow_boxes: Vec<usize>,
@@ -287,6 +306,7 @@ impl ShapeCache {
 
     pub(crate) fn clear(&mut self, words: &mut Words) {
         self.entries.clear();
+        self.older.clear();
         self.characters = 0;
         self.font_styles.clear();
         words.clear();
@@ -296,23 +316,39 @@ impl ShapeCache {
         self.entries.hasher()
     }
 
-    pub(crate) fn get(&self, key: &CacheKey<'_>) -> Option<&Arc<ShapedText>> {
-        self.entries
-            .get(&key.hash)?
-            .iter()
-            .find(|entry| entry.matches(key))
-            .map(|entry| &entry.shaped)
+    /// The shaping kept for `key`. One kept from before the cache was last
+    /// full is used since, and kept as one shaped now is.
+    pub(crate) fn get(&mut self, key: &CacheKey<'_>) -> Option<Arc<ShapedText>> {
+        if let Some(entry) = self
+            .entries
+            .get(&key.hash)
+            .and_then(|entries| entries.iter().find(|entry| entry.matches(key)))
+        {
+            return Some(Arc::clone(&entry.shaped));
+        }
+        let entries = self.older.get_mut(&key.hash)?;
+        let entry = entries.swap_remove(entries.iter().position(|entry| entry.matches(key))?);
+        let shaped = Arc::clone(&entry.shaped);
+        self.keep(key.hash, entry);
+        Some(shaped)
+    }
+
+    /// Keeps `entry` among the texts shaped or used since the cache was last
+    /// full. When it fills the cache, those are all it keeps: the ones from
+    /// before that are dropped.
+    fn keep(&mut self, hash: u64, entry: Entry) {
+        if self.characters.saturating_add(entry.chars) > CHARACTERS {
+            self.older = std::mem::take(&mut self.entries);
+            self.characters = 0;
+        }
+        self.characters = self.characters.saturating_add(entry.chars);
+        self.entries.entry(hash).or_default().push(entry);
     }
 
     pub(crate) fn insert(&mut self, key: CacheKey<'_>, shaped: Arc<ShapedText>) {
-        let char_count = key.chars;
-        if self.characters.saturating_add(char_count) > CHARACTERS {
-            self.entries.clear();
-            self.characters = 0;
-        }
-        self.characters = self.characters.saturating_add(char_count);
-        self.entries.entry(key.hash).or_default().push(Entry {
+        let entry = Entry {
             text: key.text.into(),
+            chars: key.chars,
             scale: key.scale,
             runs: key
                 .runs
@@ -324,7 +360,8 @@ impl ShapeCache {
             char_line_breaks: key.char_line_breaks.into(),
             produce_unsafe_to_concat: key.produce_unsafe_to_concat,
             shaped,
-        });
+        };
+        self.keep(key.hash, entry);
     }
 }
 
@@ -354,7 +391,7 @@ mod tests {
 
     use fontique::FontWeight;
 
-    use super::{CacheKey, ShapeCache};
+    use super::{CHARACTERS, CacheKey, ShapeCache};
     use crate::analysis::{AnalysisOptions, BaseDirection, LineBreakRule};
     use crate::shape::{ShapeInput, ShapeStyle, ShapedText};
 
@@ -473,7 +510,123 @@ mod tests {
         for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate() {
             let key = CacheKey::new(input, rules, &OneHash);
             let found = cache.get(&key).expect("it was put in");
-            assert!(Arc::ptr_eq(found, shaped), "input {index}");
+            assert!(Arc::ptr_eq(&found, shaped), "input {index}");
         }
+
+        // And as well once the cache has filled, and they are from before
+        // that: the last first, which isn't the first under the hash.
+        for letter in ['x', 'y'] {
+            let text = half(letter);
+            let input = ShapeInput::single(&text, &style, AnalysisOptions::default());
+            let key = CacheKey::new(&input, &[], &OneHash);
+            cache.insert(key, Arc::new(ShapedText::default()));
+        }
+        for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate().rev() {
+            let key = CacheKey::new(input, rules, &OneHash);
+            let found = cache.get(&key).expect("it was put in");
+            assert!(Arc::ptr_eq(&found, shaped), "input {index}, from before");
+        }
+    }
+
+    /// A cache and whether it has `text`'s shaping, which asking uses.
+    fn has(cache: &mut ShapeCache, text: &str) -> bool {
+        let style = ShapeStyle::new(&[], 20.0);
+        let input = ShapeInput::single(text, &style, AnalysisOptions::default());
+        let hasher = cache.hasher();
+        let key = CacheKey::new(&input, &[], hasher);
+        cache.get(&key).is_some()
+    }
+
+    fn put(cache: &mut ShapeCache, text: &str) {
+        let style = ShapeStyle::new(&[], 20.0);
+        let input = ShapeInput::single(text, &style, AnalysisOptions::default());
+        let hasher = cache.hasher();
+        let key = CacheKey::new(&input, &[], hasher);
+        cache.insert(key, Arc::new(ShapedText::default()));
+    }
+
+    /// A text of more than half of what fills the cache: two of them fill
+    /// it.
+    fn half(letter: char) -> String {
+        std::iter::repeat_n(letter, CHARACTERS / 2 + 1).collect()
+    }
+
+    #[test]
+    fn a_text_used_since_the_cache_was_full_is_kept_when_it_fills_again() {
+        let mut cache = ShapeCache::default();
+        put(&mut cache, "used");
+        put(&mut cache, "unused");
+        put(&mut cache, &half('a'));
+        // Full: the three are from before it now.
+        put(&mut cache, &half('b'));
+        assert!(
+            has(&mut cache, "used"),
+            "dropped when the cache first filled"
+        );
+        // Not full again for texts this short.
+        for text in ["one", "two", "three"] {
+            put(&mut cache, text);
+        }
+        // Full again: what wasn't asked for since the first time goes.
+        put(&mut cache, &half('c'));
+        assert!(has(&mut cache, "used"), "used, and dropped");
+        assert!(
+            has(&mut cache, "one"),
+            "shaped since it was full, and dropped"
+        );
+        assert!(
+            has(&mut cache, &half('b')),
+            "shaped since it was full, and dropped"
+        );
+        assert!(!has(&mut cache, "unused"), "kept through two fills, unused");
+        assert!(
+            !has(&mut cache, &half('a')),
+            "kept through two fills, unused"
+        );
+    }
+
+    #[test]
+    fn texts_of_just_what_fills_the_cache_don_t_fill_it() {
+        let exactly_half =
+            |letter| -> String { std::iter::repeat_n(letter, CHARACTERS / 2).collect() };
+        let mut cache = ShapeCache::default();
+        put(&mut cache, &exactly_half('a'));
+        put(&mut cache, &exactly_half('b'));
+        // Full with this one: had the two filled it, the first would go now.
+        put(&mut cache, &exactly_half('c'));
+        assert!(has(&mut cache, &exactly_half('a')));
+    }
+
+    #[test]
+    fn a_text_used_again_counts_toward_filling_the_cache() {
+        let mut cache = ShapeCache::default();
+        put(&mut cache, "small");
+        put(&mut cache, &half('a'));
+        // Full: both are from before it now.
+        put(&mut cache, &half('b'));
+        // Used again, it fills the cache with the one in it: the cache
+        // never holds more than twice what fills it.
+        assert!(has(&mut cache, &half('a')));
+        assert!(
+            has(&mut cache, &half('b')),
+            "the one it filled the cache with"
+        );
+        assert!(
+            !has(&mut cache, "small"),
+            "kept past a fill by a text used again"
+        );
+    }
+
+    #[test]
+    fn clearing_drops_both_generations() {
+        let mut cache = ShapeCache::default();
+        let mut words = crate::shape::words::Words::default();
+        put(&mut cache, "before");
+        put(&mut cache, &half('a'));
+        put(&mut cache, &half('b'));
+        put(&mut cache, "after");
+        cache.clear(&mut words);
+        assert!(!has(&mut cache, "before"));
+        assert!(!has(&mut cache, "after"));
     }
 }

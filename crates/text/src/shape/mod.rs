@@ -865,8 +865,7 @@ impl ShapeContext {
         // analysis with it, and most texts were shaped before.
         let key = CacheKey::new(input, char_line_breaks, self.cache.hasher());
 
-        if let Some(cached) = self.cache.get(&key) {
-            let result = Arc::clone(cached);
+        if let Some(result) = self.cache.get(&key) {
             self.cache.reused = self.cache.reused.saturating_add(1);
             #[cfg(debug_assertions)]
             {
