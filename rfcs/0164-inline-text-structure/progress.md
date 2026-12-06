@@ -668,3 +668,19 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 - 新的測試：`inline.rs` 的 `a_line_may_end_before_a_cluster_by_one_set_of_rules`、`a_line_may_end_before_an_atomic_inline_by_the_same_rules`、`an_open_tag_takes_the_opportunity_before_what_follows_it`、`the_narrowest_lines_end_inside_a_word_only_where_anywhere`（直接問 `WrapState`），`tests/it/inline.rs` 的 `no_line_ends_between_a_start_edge_and_the_atomic_inline_a_text_starts_with`（上面第 2 處）。
 - mutation test（`mutants-wrap.toml`）：39 條全部抓到（規則本身 26 條，兩邊怎麼用答案 13 條）。第一次 38 條漏 2 條（atomic inline 前字中間能斷，兩邊各一條），查出上面第 2 處、改了規則和測試之後重跑。
 - `test.py reftest text inline floats` 通過；`test.py wpt` 同樣八個目錄：14978 個檢查，0 個非預期。
+
+量測（`f5e273b8` 對 `303488ee`；Speedometer 9 次、blink-perf 5 次）：都在雜訊內。
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 34.8（34.6–35.3） | 35.2（34.9–35.5） | +1.0%（範圍重疊） |
+| NewsSite-Next | 67.0 | 67.1 | +0.1% |
+| Perf-Dashboard | 47.4 | 47.4 | 0.0% |
+| TodoMVC-Preact-Complex-DOM | 14.8 | 14.9 | +0.7% |
+| TodoMVC-WebComponents | 21.3 | 21.0 | −1.4% |
+| 五個 suite 的幾何平均 | | | 1.001 |
+| `line-layout`（runs/s） | 1610.5（1607.4–1613.3） | 1603.3（1598.4–1611.3） | 慢 0.4%（範圍重疊） |
+| `ArabicLineLayout`、`hindi-line-layout` | 830.3、1420.3 | 829.4、1419.5 | 各慢 0.1% |
+| `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.3、52.9 | 23.3、52.7 | 0.0%、−0.3% |
+| `character_fallback` | 4.8（4.3–5.2） | 4.5（4.2–5.1） | −6.2%（這頁每次差很多） |
+
