@@ -555,3 +555,26 @@ Speedometer 的幾何平均 −0.3%，每個 suite 都在自己的範圍內：�
 
 **第三步不做**（2026-12-07 確認）：讀了程式之後，`ShapeCache::font_styles`（樣式 → 字詞快取用的號碼）只在段落快取沒命中、真的要 shaping 時才查，命中時不碰；動手前把它算成每份內容查一次是錯的。段落快取比對樣式的 `RunStyle::is` 取樣時 20 個 suite 合計約 0.5 ms，改成比號碼要讓 `text` 信任 `layout` 給的號碼，而號碼在表清空後重新分配，得另外保證不會比到別的字型。
 
+## 第一次 shaping 的時間在哪（2026-12-07）
+
+Editor-TipTap 只跑第一輪（`bench.py speedometer --sample --suites Editor-TipTap --iterations 1`），在 `421fde46` 取樣 8 次，每 1,000,000 個 cycle 一個樣本，下面是每次的平均。整輪 376.8 個樣本，準備行內內容（`InlineContent::new`）194.8，其中 `shape_with_line_breaks` 145.0，裡面以字為單位 shaping 的 `shape_words` 120.8：
+
+| `shape_words` 的部分 | 樣本 |
+| --- | --- |
+| 函式自己（連同 inline 進來的） | 36.6 |
+| harfrust（`Harf::shape`） | 28.4 |
+| `FontSelector::select`，每個 grapheme 一次 | 20.8（`cluster_coverage` 14.6） |
+| `WordRuns::push`（把字接回 run） | 11.8 |
+| 字詞快取放進一個字（雜湊表的 entry、長大） | 約 7 |
+| `records_of`（轉成紀錄） | 4.0 |
+| 每個字建一次 `FontRef`（`units_scale`） | 約 4 |
+| `space_reach`（每個字型第一次用到時算一次） | 2.1 |
+
+「函式自己」照原始碼的行分（`perf script -S text::shape::shape_words -F srcline`，8 次共 227 個樣本）：
+
+- 28%（每次約 8 個樣本）在 `Arc` 的 `drop`：`FontSelector::select` 每個 grapheme 回傳一份 `SelectedFont`（複製字型資料的 `Arc`，原子的加一），和目前的字型比完是同一個就丟掉（原子的減一）。
+- 約 25% 在 `WordRanges::next`：找下一個字的結尾時逐個 byte 看分析的旗標。
+- 其餘散在把 grapheme 的範圍收進 `SmallVec`、查字詞快取、呼叫 `runs.push` 前的準備。
+
+所以逐個 grapheme 選字型一共約 29 個樣本（`select` 20.8 加上丟掉回傳值的 8），是整輪的 7.7%，是這裡最大的一塊。
+
