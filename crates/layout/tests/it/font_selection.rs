@@ -235,3 +235,85 @@ fn a_canvass_text_is_in_its_families() {
     assert_eq!(width("Ahem"), 40.0);
     assert_eq!(width("Lato"), lato);
 }
+
+/// The text runs of `html`'s lines, in order: each one's font (its data's
+/// id), then its ascent, descent, and its underline's and line-through's
+/// offset and thickness.
+fn metrics(html: &str) -> Vec<(u64, [f32; 6])> {
+    let html = format!("<style>html, body {{ margin: 0 }}</style>{html}");
+    let view = crate::page::lay_out(&html).view;
+    fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, [f32; 6])>) {
+        for line in &fragment.lines {
+            for run in &line.runs {
+                out.push((
+                    run.font().id,
+                    [
+                        run.ascent(),
+                        run.descent(),
+                        run.underline_offset(),
+                        run.underline_size(),
+                        run.strikethrough_offset(),
+                        run.strikethrough_size(),
+                    ],
+                ));
+            }
+        }
+        for child in &fragment.children {
+            collect(&child.fragment, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(&view, &mut out);
+    out
+}
+
+/// A text is measured with its style's first font, whatever font draws
+/// it: where a fallback font draws some of it, that part is as tall as the
+/// rest and its decorations are where the rest's are (Blink's text items
+/// take their style's primary font's metrics).
+#[test]
+fn a_text_is_measured_with_its_style_s_first_font_whatever_draws_it() {
+    let ahem = metrics("<div style='font: 20px/1 Ahem'>XX</div>");
+    let lato = metrics("<div style='font: 20px/1 Lato'>\u{20AC}</div>");
+    // Ahem's ascent and descent fill the em box; Lato's are others, as
+    // are its decorations'.
+    assert_eq!(ahem[0].1[..2], [16.0, 4.0]);
+    for (of_ahem, of_lato) in ahem[0].1.iter().zip(&lato[0].1) {
+        assert_ne!(of_ahem, of_lato);
+    }
+
+    let mixed = metrics("<div style='font: 20px/1 Ahem, Lato'>XX\u{20AC}X</div>");
+    assert_ne!(mixed[0].0, mixed[1].0);
+    assert_eq!(mixed[0].0, mixed[2].0);
+    for (_, of_run) in &mixed {
+        assert_eq!(*of_run, ahem[0].1);
+    }
+    // Each style its own first font: an element's text is measured with
+    // the element's.
+    let mixed = metrics(
+        "<div style='font: 20px/1 Ahem'>X<span style='font-family: Lato, Ahem'>e</span></div>",
+    );
+    assert_eq!(mixed[0].1, ahem[0].1);
+    assert_eq!(mixed[1].1, lato[0].1);
+}
+
+/// An inline box is as tall as its style's first font says, where its text
+/// is in a fallback font: its text is.
+#[test]
+fn an_inline_box_of_fallback_text_is_as_tall_as_its_first_font() {
+    let html = "<style>html, body { margin: 0 }</style>\
+                <div style='font: 20px/2 Ahem, Lato'><span id=a>X</span><span id=b>\u{20AC}</span></div>";
+    let view = crate::page::lay_out(html).view;
+    fn collect(fragment: &BoxFragment, out: &mut Vec<(f32, f32)>) {
+        for line in &fragment.lines {
+            out.extend(line.boxes.iter().map(|b| (b.rect.y, b.rect.height)));
+        }
+        for child in &fragment.children {
+            collect(&child.fragment, out);
+        }
+    }
+    let mut boxes = Vec::new();
+    collect(&view, &mut boxes);
+    // 20px of half-leading above Ahem's em box.
+    assert_eq!(boxes, [(10.0, 20.0), (10.0, 20.0)]);
+}

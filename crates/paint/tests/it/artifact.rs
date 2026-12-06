@@ -451,6 +451,36 @@ fn rect_op(op: &PaintOp) -> (RectF, Color) {
     }
 }
 
+/// A text some of which a fallback font draws is decorated as one: each
+/// part's lines are where its style's first font puts them and as thick,
+/// whatever font the part is in (Blink's take the primary font's metrics).
+#[test]
+fn a_fallback_font_s_text_is_decorated_as_its_style_s_first_font_s() {
+    // Ahem has no euro sign: Lato draws it, with other metrics.
+    let decorations = "text-decoration: underline line-through; \
+                       text-decoration-thickness: from-font; text-underline-position: from-font";
+    let lines = |html: &str| -> Vec<(f32, f32)> {
+        decoration_ops(html)
+            .iter()
+            .map(|op| {
+                let rect = rect_op(op).0;
+                (rect.y, rect.height)
+            })
+            .collect()
+    };
+    let ahem = lines(&format!("<div style='{decorations}'>X</div>"));
+    let lato = lines(&format!(
+        "<div style='font-family: Lato; {decorations}'>\u{20AC}</div>"
+    ));
+    assert_eq!(ahem.len(), 2);
+    assert_ne!(ahem, lato);
+    let mixed = lines(&format!(
+        "<div style='font-family: Ahem, Lato; {decorations}'>X\u{20AC}X</div>"
+    ));
+    // Three runs, each underlined and then struck through.
+    assert_eq!(mixed, [ahem.clone(), ahem.clone(), ahem].concat());
+}
+
 /// Where Blink puts each line (`TextDecorationOffset`, in Ahem's 16px of
 /// ascent from the text's top): an `auto` underline a tenth of the font
 /// size thick, below the baseline by half that (at least 1px); one moved

@@ -180,7 +180,7 @@
 
 - 一行裡一個 item 的文字是一片 fragment，裡面可以有幾個字型的 run（Blink 的 `ShapeResultView` 有幾個 `RunInfoPart`）。`paint` 畫一片 fragment 時照字型分幾次畫。
 - 盤點過的範圍（2026-12-07）：一片一個字型的假設在 `SharedTextRun`（字型、合成粗體和斜體、variations、ascent、descent、底線和刪除線的位置和粗細、空白的寬度）、`GlyphSpan`、`LaidOutGlyphRun`、`CommittedSlice::Text`、建行時照樣式切 fragment 的那段、`paint` 畫一片 fragment 出一個 `DrawGlyphs`、裝飾線讀 fragment 的字型 metrics、省略號記的「從第幾個 glyph 起不畫」、DevTools 照 fragment 數字型。hit test、游標、選取、`text_rects`、scroll anchoring 只用 x、cluster 和一組 ascent／descent，結構上不依賴字型。
-- 5b 開始前要決定的：裝飾線和一片 fragment 的 ascent／descent 用哪個字型的 metrics（Blink 用樣式的主要字型；行高另外把用到的 fallback 字型算進去，`InlineBoxState::AccumulateUsedFonts`，我們現在也是）；省略號和選取疊圖怎麼對到幾個字型的 glyph。
+- 一片的 ascent、descent 和裝飾線的 metrics 用樣式的主要字型（「已決定的事項」第 14 條）。分兩步：5b-1 只換 metrics 的來源，fragment 照舊一個字型一片；5b-2 把一個 item 的文字併成一片。
 
 ### 第 6 段：交給 shaping 的樣式是範圍
 
@@ -225,7 +225,7 @@
    - 4b：和量內容寬度的關係。
 5. 文字的 item 是一段樣式；一個 item 一片 fragment，分兩半：
    - 5a：item 是一段樣式（只動 `layout`）。
-   - 5b：一個 item 一片 fragment，裡面可以有幾種字型（`layout` 的 fragment、`paint`、DevTools）。
+   - 5b：一個 item 一片 fragment，裡面可以有幾種字型（`layout` 的 fragment、`paint`、DevTools）。先換 metrics 的來源（5b-1），再併（5b-2）。
 6. 交給 shaping 的樣式是範圍。
 7. 長文走字詞快取。
 8. 檔案照階段分。
@@ -277,12 +277,12 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 11. （2026-12-07）第一次 shaping 的選字型：以字為單位問一次（選項 A）。量過 Editor-TipTap 的第一輪（`progress.md` 的「第一次 shaping 的時間在哪（2026-12-07）」）：逐個 grapheme 選字型佔整輪 7.7%，每個 grapheme 重新取一次字型的字元表、回傳一份字型（原子的加一）、和目前的字型比完是同一個就丟掉（原子的減一）。改成整個字的字元第一個字型都有就整個字用它；有缺的字、有變體選擇符的字照舊逐個 grapheme 問，選出來的字型和現在一樣，debug build 每個字都確認逐個 grapheme 問也會落在第一個字型上。不選「照 Blink 的 `HarfBuzzShaper`：不先查，直接用第一個字型 shaping，再找出缺 glyph 的範圍換字型重做」（B）：換字型的依據從「字元表有沒有」變成「shaping 出來有沒有 glyph」，組合字、變體選擇符這些邊界的結果可能和現在不同，要整批重新對 WPT，字詞快取裡一個字存多段的地方也要跟著改，比 A 多省的只有查字元表的那一趟；有缺字的文字成為瓶頸時再看（「之後的可能」）。不選「選字型不動」（C）：最大的一塊留著。同一步裡不用決定的兩件一起做：找下一個字的結尾、每個字重建一次字型物件來算縮放。
 12. （2026-12-07）4b 量內容寬度和斷行的關係：留兩個函式，「哪裡可以斷」的規則只寫一份、兩邊共用（選項 B）。Editor-TipTap 第一輪量內容寬度是斷行的兩倍（16.8 對 8.5 個樣本）。B 原本還包括「min-content 的文字在斷行機會之間讀位置表」，做了、量了、撤掉（同一天）：Editor-TipTap 慢 2.6%（35.1 → 36.0 ms，範圍不重疊），第一輪取樣量內容寬度從 16.8 變成 25.8 個樣本。逐個 cluster 走的迴圈本來就很緊，一個字一個字讀時每個字要找紀錄的位置、找結尾的空白、掃一次有沒有內容，固定成本比走幾個 cluster 多；Latin 的文字一個 cluster 一個 byte，掃旗標 byte 找斷行機會和逐個 cluster 走是一樣多的步數。Blink 的 `HandleTextForFastMinContent` 有用是因為它的另一條路是把每個字當一行排。數字在 `progress.md` 的「4b：min-content 讀位置表試過（2026-12-07）」。不選「只留斷行那一套加一個只量寬度的 mode」（A，Blink 名義上的做法）：斷行的每個函式都要多「現在是不是只量」的分支，熱路變複雜，每個字當一行排也很可能比現在慢；而 Blink 自己為 min-content 的文字另外寫了 `HandleTextForFastMinContent`（在斷行機會之間量每個字，處理不了的退回一般的路），max-content 另有 `MaxSizeCache`，實際的結構更接近 B。第 5 段把 item 改成一段樣式之後兩個迴圈會更像，那時再看要不要併（「之後的可能」）。不選「不動」（C）：規則仍是兩份。
 13. （2026-12-07）第 5 段整段都做：item 改成一段樣式，而且一行裡一個 item 的文字是一片 fragment、裡面可以有幾種字型（選項 A，Blink 的做法）。分兩半，5a 只動 `layout`（item 是一段樣式，行裡照舊一個 run 一片），5b 才動 fragment 和 `paint`；5a 剛好是選項 B 的全部，所以沒有做兩次的部分，5a 做完也是可以停的狀態。不選「只做 5a」（B，動手前的建議）：建議它是因為 5b 的效益在量測的頁面上看不出來、又要跨到 `paint`；但這份的目標是結構清楚，只做 5a 會留下兩種單位（斷行之前是一段樣式，行裡的片段、fragment 和 `paint` 仍是一個字型的 run），兩者的換算只是從斷行搬到建行。整段做完，fragment 就是「一個 item 落在這一行的部分」，剛好一個樣式，建行時另外照樣式再切一次的那段可以拿掉。不選「不做、直接到第 7 段」（C）：結構上最不清楚的一處（文字的 item 是字型的 run、樣式另外一張表）留著。代價是量得到差距的第 7 段晚一點做。5a 裡另外兩件照原樣：位置裡「第幾個 run」的提示留著（item 記它涵蓋哪幾個 run，讀的時候照舊帶提示；換成 item 的欄位要改 `text` 對外的問法，效益沒有量到）；tab 和強制換行不拆成自己的 item（它們已經是 `Clusters::plain` 停下來的地方，拆開只是換一個地方分支，5b 做完再看）。
+14. （2026-12-07）5b 裡一片文字的 ascent、descent、底線和刪除線的位置和粗細，用它的樣式的主要字型（第一個可用的字型）的 metrics（選項 A，Blink 的做法：`InlineBoxState::ComputeTextMetrics` 用 `PrimaryFont()` 的 metrics 當文字 item 的高度，fallback 字型只在 `line-height: normal` 時由 `AccumulateUsedFonts` 算進行高，我們的行高已經是這樣）。樣式的每個 family 都沒有字型時（Blink 會有 last resort 的字型當主要字型，我們沒有這個概念），用畫這段字的字型的。不選「每種字型留自己的量」（B）：畫面和原本一樣，但 hit test、選取、幾何、scroll anchoring 都要改成一片裡逐個字型讀，是把原本的複雜度搬進 fragment，也和 Blink 不同。不選「高度取用到的字型裡最大的」（C）：既不是原本的行為也不是 Blink 的。看得到的改變只在混了 fallback 字型的文字：選取的反白、`getClientRects()`、inline box 的高度在同一個樣式裡一致，底線和刪除線整段同一個高度和粗細；行高不變。分兩步，讓行為的改變和結構的改變分開看：5b-1 只換 metrics 從哪個字型來（fragment 照舊一個字型一片），5b-2 才把一個 item 的文字併成一片（畫面不應該再變）。省略號和選取疊圖怎麼對到幾個字型的 glyph 是內部的做法，照 Blink 的結構，5b-2 做的時候寫在這一段的說明裡。
 
 ## 待決定
 
-1. **5b 的 metrics 和 glyph 的對應**：裝飾線、一片 fragment 的 ascent／descent 用哪個字型；省略號和選取疊圖怎麼對到幾個字型的 glyph。5b 開始前列選項。
-2. spacing 和「沒有 glyph」的 cluster 要不要收進位置表：第 5 段做完時看逐個走的那條路還剩多少。
-3. tab 和強制換行要不要拆成自己的 item（Blink 的強制換行是 `kControl` 的 item）：5b 做完時看。
+1. spacing 和「沒有 glyph」的 cluster 要不要收進位置表：第 5 段做完時看逐個走的那條路還剩多少。
+2. tab 和強制換行要不要拆成自己的 item（Blink 的強制換行是 `kControl` 的 item）：5b 做完時看。
 
 ## 之後的可能
 

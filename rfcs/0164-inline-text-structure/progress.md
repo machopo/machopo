@@ -25,7 +25,8 @@
 | 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | ✅ | 2026-12-07 |
 | 4b. 不換行的樣式也一段一段拿 | ✅ | 2026-12-07 |
 | 5a. 文字的 item 是一段樣式（只動 `layout`） | ✅ | 2026-12-07 |
-| 5b. 一個 item 一片 fragment，裡面可以有幾種字型 | | |
+| 5b-1. 一片文字的 metrics 是樣式的第一個可用字型的（fragment 照舊一個字型一片） | ✅ | 2026-12-07 |
+| 5b-2. 一個 item 一片 fragment，裡面可以有幾種字型 | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 長文走字詞快取 | | |
 | 8. 檔案照階段分 | | |
@@ -42,6 +43,7 @@
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
 | 文字的 item 是一段樣式；斷行和量內容寬度不照 byte 查每個 cluster 的樣式，也不換算 item 和 run 的編號 | `rg 'text_items_end|StyleCursor|char_styles' crates/layout/src/inline.rs` 沒有結果；`TextStyles` 只有 `push` 和 `push_run`；`mutants-items.toml` 的 25 條 |
+| 一片文字的 ascent、descent 和裝飾線的 metrics 是樣式的第一個可用字型的，不看畫它的字型 | `InlineLayout::text_metrics` 是 `layout` 裡唯一替文字 fragment 選 metrics 的地方（省略號和軟連字號的 hyphen 不經過 `InlineLayout`，在 `substitute_fragment` 照同樣的規則）；`mutants-metrics.toml` 的 5 條 |
 | 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
 
 ## 做過的檢查
@@ -782,3 +784,25 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範圍都重疊（Perf-Dashboard 只重疊在 47.6–47.8），照「已決定的事項」第 4 條不當場追；Perf-Dashboard 的文字很少，前幾步它也在 ±1% 之間來回。peak memory −3.0% 到 +0.8%。
 
 `line-layout` 對 `main`：第 4 段做完時比 `main` 慢 1.7%（「第 4 段做完時的檢查」），那時記了動到 `handle_text`／`take_stretch` 的步驟做完再量。這一步之後（`0b19adc5` 對 `11cde9f4`，5 次）是 1604.8（1601.8–1609.9）→ 1668.2（1664.3–1669.9）runs/s，比 `main` 快 3.9%，範圍不重疊。驗收的「每一頁在雜訊內或更快」現在六頁都成立。
+
+## 5b-1：一片文字的 metrics 是樣式的第一個可用字型的（2026-12-07）
+
+對 `34ef16e3`。「已決定的事項」第 14 條的第一步：只換 metrics 從哪個字型來，fragment 照舊一個字型一片，讓看得到的改變和 5b-2 的結構改變分開。
+
+做了什麼：
+
+- `SharedTextRun` 的 ascent、descent、底線和刪除線的位置和粗細，從「這個 shaped run 的字型的」改成「這段文字的樣式的第一個可用字型的」（`InlineLayout::text_metrics`；`InlineLayout` 留著每個 span 的第一個可用字型的 metrics，原本只拿來算 `StyleMetrics`）。字型、合成粗體和斜體、variations 照舊是 run 的：那是畫 glyph 用的。
+- `InlineContent` 多一張「每段文字（brush）是哪個 span」的表（`spans`）：fragment 是照 brush 做的，metrics 是照 span 留的。5b-2 把 fragment 改成照 item（帶著樣式）做時再看它還要不要。
+- 省略號和軟連字號的 hyphen（`substitute_fragment`）照同樣的規則：用它的樣式的第一個可用字型的 metrics，不是畫它的那個字型的。
+- 樣式的每個 family 都沒有字型時退回 run 的字型的 metrics。這條路在測試裡走不到：指名的 family 不存在時，解析出來的 family 清單裡還有預設的字型，第一個可用字型就是它（把這個退路拿掉，`layout` 的測試沒有一個失敗）。留著是因為 `OwnedFont::metrics` 的型別允許沒有，沒有時 0 高的文字比用畫它的字型的差。
+- 跟著變的（都讀 fragment 的 ascent／descent，程式沒改）：inline box 的高度（元素的第一段文字的 metrics）、`<br>` 和行尾的選取框、`getClientRects()` 和 `Range` 的盒子、hit test 的範圍、選取的反白、scroll anchoring、裝飾線。行高不變（`LineBoxMetrics::add_text_style` 照舊在 `line-height: normal` 時把 run 的字型算進去）。
+
+測試：
+
+- `layout` 的整合測試：`a_text_is_measured_with_its_style_s_first_font_whatever_draws_it`（Ahem 沒有 `€`，Lato 畫的那一片和前後的 Ahem 的 ascent、descent、底線和刪除線的四個量都相同；每個樣式用自己的第一個字型）、`an_inline_box_of_fallback_text_is_as_tall_as_its_first_font`、`an_ellipsis_and_a_hyphen_are_measured_with_their_style_s_first_font`（第一個字型是只有幾個 glyph 的 Roboto 子集，文字、省略號和 hyphen 都由 Ahem 畫，高度都是 Roboto 的）。`text_fragments_share_what_their_run_and_style_give` 最後一段的前提改了：兩個字型的兩片，字型不同、ascent 相同（原本斷言不同）。
+- `paint` 的整合測試：`a_fallback_font_s_text_is_decorated_as_its_style_s_first_font_s`（`from-font` 的底線和刪除線，Lato 畫的那一片和 Ahem 的在同一個 y、同樣粗；單獨的 Lato 文字的不同）。
+- `cargo test -p layout -p paint`：`layout` 67 + 512、`paint` 9 + 313，全過。
+- `mutants-metrics.toml`：5 條，5 條抓到。主要的那條（metrics 用 run 的字型的）另外手動套用確認：`layout` 4 個測試、`paint` 1 個測試失敗。沒有寫成 mutant 的一處是上面說的走不到的退路。
+- `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt css/css-text css/css-text-decor css/css-pseudo css/css-overflow css/css-ui css/css-sizing css/CSS2 css/css-inline css/css-fonts css/css-writing-modes css/css-display css/css-flexbox css/css-tables css/css-size-adjust`：22099 個檢查，0 個非預期。沒有任何預期結果要改：清單裡的測試沒有一個依賴 fallback 字型畫的文字的高度或裝飾線的位置。
+- `sanity.py` 七項、`cargo fmt --check`、`cargo clippy -p layout -p paint --all-targets -- -D warnings`：乾淨。
+

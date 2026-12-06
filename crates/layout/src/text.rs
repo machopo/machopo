@@ -498,7 +498,8 @@ impl SpanFonts {
 
 impl SharedTextRun {
     /// What the fragments of run `run_index` of `shaped` in `style` share:
-    /// the run's font as it is drawn in that style, and its metrics.
+    /// the run's font as it is drawn in that style, and `metrics`, the
+    /// style's (`InlineLayout::text_metrics`).
     pub(crate) fn new(
         shaped: &Arc<ShapedText>,
         run_index: usize,
@@ -734,9 +735,15 @@ fn substitute_fragment(
     };
     let mut cursor_x = 0.0_f32;
     for (run_index, run) in shaped.runs.iter().enumerate() {
-        let run_metrics = shaped.run_metrics_kept(&mut cx.fonts, run_index);
         if glyphs.is_empty() {
-            shared = SharedTextRun::new(&shaped, run_index, run_metrics, None, style);
+            // As tall as the style's text is, in whatever font it is.
+            let font = cx.font(&style.font);
+            let metrics = cx
+                .resolved
+                .get(font)
+                .metrics
+                .unwrap_or_else(|| shaped.run_metrics_kept(&mut cx.fonts, run_index));
+            shared = SharedTextRun::new(&shaped, run_index, metrics, None, style);
         }
         let span = ::text::GlyphSpan {
             run_index,
@@ -1137,6 +1144,9 @@ pub(crate) struct InlineContent {
     /// Where each run's text is in its text node, by its brush
     /// (Blink's `OffsetMapping`): for the boxes of a part of a text node.
     sources: Vec<Option<Arc<TextSource>>>,
+    /// Each run's span among the layout's, by its brush: whose font its
+    /// text is measured with.
+    spans: Vec<u32>,
     /// Where each `<br>`'s newline is in the processed text (bytes), the
     /// brush of its run, and the `<br>`: a line ending in one ends
     /// in a `<br>`, not in a newline of its text.
@@ -1488,6 +1498,7 @@ impl InlineContent {
 
         let mut styles = Vec::with_capacity(runs.len());
         let mut sources = Vec::with_capacity(runs.len());
+        let mut spans = Vec::with_capacity(runs.len());
         let mut runs: VecDeque<(usize, RunItem<'_>)> = runs.into_iter().enumerate().collect();
 
         let mut tag_metas: Vec<(usize, TagMeta)> = Vec::with_capacity(tags.len());
@@ -1505,6 +1516,7 @@ impl InlineContent {
                             char_line_breaks: &mut PerCharacter<LineBreakRule>,
                             styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
                             sources: &mut Vec<Option<Arc<TextSource>>>,
+                            spans: &mut Vec<u32>,
                             cx: &mut TextContext| {
             while runs
                 .front()
@@ -1535,6 +1547,7 @@ impl InlineContent {
                 char_line_breaks.push(lb_rule, chars);
                 styles.push((style.clone(), node));
                 sources.push(source.map(Arc::new));
+                spans.push(span_id);
             }
         };
 
@@ -1550,6 +1563,7 @@ impl InlineContent {
                 &mut char_line_breaks,
                 &mut styles,
                 &mut sources,
+                &mut spans,
                 cx,
             );
             match &items[item] {
@@ -1653,6 +1667,7 @@ impl InlineContent {
             &mut char_line_breaks,
             &mut styles,
             &mut sources,
+            &mut spans,
             cx,
         );
         debug_assert_eq!(
@@ -1761,7 +1776,7 @@ impl InlineContent {
             text,
             shaped,
             span_styles,
-            &font_metrics,
+            font_metrics,
             prepared,
             editor,
         );
@@ -1769,6 +1784,7 @@ impl InlineContent {
         Some(Self {
             styles,
             sources,
+            spans,
             breaks,
             layout,
             text_align: container.text_align,
@@ -3058,7 +3074,8 @@ impl InlineContent {
             SharedTextRun::new(
                 shaped,
                 run_index,
-                self.layout.run_metrics(run_index),
+                self.layout
+                    .text_metrics(run_index, self.spans[brush as usize]),
                 self.sources[brush as usize].clone(),
                 style,
             )

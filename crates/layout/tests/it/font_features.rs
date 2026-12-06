@@ -323,3 +323,38 @@ fn a_variable_fonts_axes() {
     assert_eq!(axis(&spans[2], b"wght"), Some(900.0));
     assert_ne!(spans[2].advance, spans[0].advance, "shaped at it");
 }
+
+/// An ellipsis and a soft hyphen's hyphen are measured as the text of
+/// their style is: with its first font, where another draws them.
+#[test]
+fn an_ellipsis_and_a_hyphen_are_measured_with_their_style_s_first_font() {
+    let (_, families) = runs_with("", &["RobotoExtremo-VF.subset.ttf"]);
+    let family = &families[0];
+    let (own, _) = runs_with(
+        &format!(
+            "<div style='font: 20px/1 \"{family}\"'>text</div><div style='font: 20px/1 Ahem'>X</div>"
+        ),
+        &["RobotoExtremo-VF.subset.ttf"],
+    );
+    let (runs, _) = runs_with(
+        &format!(
+            "<div style='font: 20px/1 \"{family}\", Ahem; width: 80px; white-space: nowrap; \
+                         overflow: hidden; text-overflow: ellipsis'>XXXXXXXX</div>\
+             <div style='font: 20px/1 \"{family}\", Ahem; width: 80px'>XX&shy;XXXX</div>"
+        ),
+        &["RobotoExtremo-VF.subset.ttf"],
+    );
+    // The font has no `X`, ellipsis or hyphen: Ahem draws them all, and
+    // each is as tall as the style's first font says.
+    let first = (own[0].ascent(), own[0].descent());
+    let ahem = (own[1].ascent(), own[1].descent());
+    assert_ne!(first, ahem);
+    let x = own[1].glyphs().next().map(|(id, _)| id);
+    let glyphs: Vec<usize> = runs.iter().map(|run| run.glyphs().count()).collect();
+    assert_eq!(glyphs, [8, 1, 2, 1, 4], "the text, an ellipsis; a hyphen");
+    for run in &runs {
+        assert_eq!(run.font().id, runs[0].font().id);
+        assert_eq!((run.ascent(), run.descent()), first);
+    }
+    assert_eq!(runs[0].glyphs().next().map(|(id, _)| id), x);
+}

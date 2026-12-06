@@ -3465,7 +3465,8 @@ fn text_fragments_share_what_their_run_and_style_give() {
     drop(page);
 
     // One text node in two fonts, the second for what the first has no
-    // glyph for: two shaped runs in one style, each with its font's.
+    // glyph for: two shaped runs in one style, each with its font, and
+    // both with the metrics of the style's first.
     let page = Page::new(
         "<style>body { margin: 0; font: 20px/1 Ahem, Lato }</style><p>XX\u{142}\u{142}</p>",
     );
@@ -3473,7 +3474,7 @@ fn text_fragments_share_what_their_run_and_style_give() {
     let runs = text_runs(&view);
     assert_eq!(runs.len(), 2);
     assert_ne!(runs[0].font().id, runs[1].font().id);
-    assert_ne!(runs[0].ascent(), runs[1].ascent());
+    assert_eq!(runs[0].ascent(), runs[1].ascent());
     assert_eq!(made(&page), (2, 1));
 }
 

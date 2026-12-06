@@ -1,0 +1,54 @@
+# Mutation test of a text's metrics being its style's first font's:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-metrics.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p layout -p paint"]
+timeout = 900
+
+[[mutant]]
+name = "metrics: a text's are its run's font's"
+file = "crates/layout/src/inline.rs"
+from = """        self.font_metrics
+            .get(style as usize)
+            .copied()
+            .flatten()
+            .or_else(|| self.run_metrics.get(run_index).copied())
+"""
+to = """        self.run_metrics
+            .get(run_index)
+            .copied()
+"""
+
+[[mutant]]
+name = "metrics: a text's are the block's first font's"
+file = "crates/layout/src/inline.rs"
+from = """        self.font_metrics
+            .get(style as usize)
+"""
+to = """        self.font_metrics
+            .first()
+"""
+
+[[mutant]]
+name = "metrics: every run's span is the first run's"
+file = "crates/layout/src/text.rs"
+from = """                    .text_metrics(run_index, self.spans[brush as usize]),"""
+to = """                    .text_metrics(run_index, self.spans[0]),"""
+
+[[mutant]]
+name = "metrics: a run's span is the block's"
+file = "crates/layout/src/text.rs"
+from = """                spans.push(span_id);"""
+to = """                spans.push(0);"""
+
+[[mutant]]
+name = "metrics: an ellipsis's and a hyphen's are their font's"
+file = "crates/layout/src/text.rs"
+from = """            let metrics = cx
+                .resolved
+                .get(font)
+                .metrics
+                .unwrap_or_else(|| shaped.run_metrics_kept(&mut cx.fonts, run_index));
+"""
+to = """            let _ = font;
+            let metrics = shaped.run_metrics_kept(&mut cx.fonts, run_index);
+"""

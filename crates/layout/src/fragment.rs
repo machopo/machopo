@@ -502,9 +502,12 @@ impl TextFragment {
         &self.run.variations
     }
 
-    /// Font metrics for decorations, in px: ascent and descent from the
-    /// baseline, and each decoration's offset (upwards from the baseline to
-    /// its top edge) and thickness.
+    /// Its metrics, in px: ascent and descent from the baseline, and each
+    /// decoration's offset (upwards from the baseline to its top edge) and
+    /// thickness. Those of its style's first available font, not of the
+    /// font its glyphs are of where that is a fallback: the text of one
+    /// style is as tall and is decorated alike (Blink's text items take the
+    /// primary font's).
     pub fn ascent(&self) -> f32 {
         self.run.ascent
     }

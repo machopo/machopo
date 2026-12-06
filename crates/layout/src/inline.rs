@@ -882,6 +882,9 @@ pub(crate) struct InlineLayout {
     run_metrics: Vec<ScaledMetrics>,
     span_styles: Vec<SpanStyle>,
     style_metrics: Vec<StyleMetrics>,
+    /// The metrics of each span's first available font: `None` where its
+    /// families have no font.
+    font_metrics: Vec<Option<ScaledMetrics>>,
     items: Vec<PreparedItem>,
     base_level: u8,
     line_after_final_break: bool,
@@ -899,14 +902,14 @@ impl InlineLayout {
         text: String,
         shaped: Arc<ShapedText>,
         span_styles: Vec<SpanStyle>,
-        font_metrics: &[Option<ScaledMetrics>],
+        font_metrics: Vec<Option<ScaledMetrics>>,
         items: Vec<PreparedItem>,
         line_after_final_break: bool,
     ) -> Self {
         let run_metrics: Vec<ScaledMetrics> = (0..shaped.runs.len())
             .map(|i| shaped.run_metrics_kept(fonts, i))
             .collect();
-        let style_metrics = resolve_style_metrics(&span_styles, font_metrics);
+        let style_metrics = resolve_style_metrics(&span_styles, &font_metrics);
         let base_level = shaped.paragraph_level();
         Self {
             text,
@@ -914,6 +917,7 @@ impl InlineLayout {
             run_metrics,
             span_styles,
             style_metrics,
+            font_metrics,
             items,
             base_level,
             line_after_final_break,
@@ -928,8 +932,20 @@ impl InlineLayout {
         &self.shaped
     }
 
-    pub(crate) fn run_metrics(&self, run_index: usize) -> ScaledMetrics {
-        self.run_metrics.get(run_index).copied().unwrap_or_default()
+    /// The metrics the text of span `style` in shaped run `run_index` has:
+    /// its style's first available font's, whatever font draws it, so that
+    /// the text of one style is as tall and is decorated alike where a
+    /// fallback font draws some of it (Blink's
+    /// `InlineBoxState::ComputeTextMetrics`, of the style's primary font).
+    /// The font of the run only where the style's families have no font:
+    /// there is no last resort font to be the first one.
+    pub(crate) fn text_metrics(&self, run_index: usize, style: u32) -> ScaledMetrics {
+        self.font_metrics
+            .get(style as usize)
+            .copied()
+            .flatten()
+            .or_else(|| self.run_metrics.get(run_index).copied())
+            .unwrap_or_default()
     }
 
     pub(crate) fn is_rtl(&self) -> bool {
@@ -3445,7 +3461,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![first, second],
-            &metrics,
+            metrics.to_vec(),
             items,
             false,
         )
@@ -3927,7 +3943,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![span.clone(), span],
-            &[metrics, metrics],
+            vec![metrics, metrics],
             items,
             false,
         )
@@ -4255,7 +4271,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![span_style],
-            &[metrics],
+            vec![metrics],
             items,
             line_after_final_break,
         )
@@ -4494,7 +4510,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![test_span(10.0)],
-            &[metrics],
+            vec![metrics],
             items,
             false,
         );
@@ -4603,7 +4619,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![s0, s1],
-            &metrics,
+            metrics.to_vec(),
             items,
             false,
         );
@@ -4794,7 +4810,7 @@ mod tests {
             text.to_owned(),
             shaped,
             vec![test_span(10.0)],
-            &[metrics],
+            vec![metrics],
             items,
             false,
         );
