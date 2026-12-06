@@ -1,15 +1,17 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 5 段的 5e）
+- 狀態：✅ 已完成：2026-12-06（五段；驗收結果見 `progress.md`）
 - 細節：`details.md`
-- 進度：`progress.md`
+- 進度和驗收：`progress.md`
 
 ## 摘要
 
 [RFC 0160](../0160-text-shaping-reuse/README.md) 做完之後，Speedometer 上文字還比 Chrome 多約 42 ms（每個 iteration 88 對 45 ms，不含 canvas 的文字）。照階段分，多的 32 ms 在「準備」：`InlineContent::new` 收集文字、分析、shaping，54 對 22 ms；排成行（斷行、建行、fragment）只在 Editor-TipTap 上多 5.5 ms，其他 19 個 suite 合計不比 Chrome 多；算內容寬度多 3 ms。
 
-準備裡最大的一項是把字詞快取裡的字拼回一段：TipTap 上 18 ms，其中真的在 shaping 的（harfrust）只有 0.5 ms，而 Chrome 把同樣的文字整段交給 HarfBuzz 只要 8.4 ms。這份 RFC 分段處理準備裡的三件事：字詞拼回一段的成本、沒命中段落快取時的分析、每次重建行內內容時重讀的字型 metrics 和重建的樣式；排成行和內容寬度量過，放在最後、量了再決定做不做。
+準備裡最大的一項是把字詞快取裡的字拼回一段：TipTap 上 18 ms，其中真的在 shaping 的（harfrust）只有 0.5 ms，而 Chrome 把同樣的文字整段交給 HarfBuzz 只要 8.4 ms。這份 RFC 分段處理準備裡的三件事：字詞拼回一段的成本、沒命中段落快取時的分析、每次重建行內內容時重讀的字型 metrics 和重建的樣式；排成行和內容寬度量過，放在最後（第 4 段做了）；第 5 段把每個字元、每個 cluster 一筆的表換成 Blink 的形狀，斷行跟著改成 Blink 的讀法。
+
+結果（`progress.md` 的「量測」）：Speedometer 20 個 suite 合計 −4.1%（幾何平均 −2.9%），Editor-TipTap 77.3 → 51.0 ms（對 Chrome 從 1.67 倍到 1.12 倍），它的尖峰記憶體 501 → 405 MB；兩邊取樣照類別分，文字從 88 對 45 ms 變成 63 對 45 ms。還比 Chrome 慢的記在「之後的可能」。
 
 ## 動機
 
@@ -54,7 +56,7 @@ TipTap 的兩步（換新的 DOM、全選改粗體）都把整份文件重新 sh
 
 ## 設計概要
 
-網頁看不到差別：同樣的文字、字型和樣式，shaping 和排版的結果和現在完全一樣，只是比較快。
+網頁看不到差別：同樣的文字、字型和樣式，shaping 的結果和原本完全一樣，只是比較快；排成行的寬度在第 5 段改成從位置表讀之後，和逐個相加的差在 `f32` 的最後幾個 bit（「已決定的事項」第 24、25 條）。
 
 對之後改這部分程式的人：
 
@@ -133,7 +135,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 
 1. **metrics**：`text` 的 `FontContext` 留著讀過的（`KeptMetrics`），兩張表：照 blob、index、大小和 variation 的座標（shaped run 的，`FontContext::scaled_metrics`、`ShapedText::run_metrics_kept`），照 blob、index、大小、synthesis 和樣式的 variation 設定（span 的，`FontContext::selected_font_metrics`）。metrics 只由 key 決定，不隨字型集合失效；各 1024 筆，滿了全部丟掉。對到行時發現的：每個 span 的樣式都帶 `opsz`（optical size）的設定，所以「span 沿用 run 的 metrics」那條捷徑對一般的文字從來沒走到，每個 span 每次排版都重算 variation 的位置、重讀 metrics。
 2. **`OwnedShapeStyle`**：拆成字型的部分（`OwnedFont`：families、大小、weight、width、style、features、variations）和 letter-spacing、word-spacing。一份行內內容裡（`SpanFonts`）字型的部分照 computed style 的 `font`（`Arc<FontDescription>`）的位址共用：元素和它的文字、繼承它的子元素都是同一個 `Arc`，原本每個 span 一份、每個 run 再一份。只在最近做的 8 份裡找（一段裡同時在用的字型不多；找不到就再做一份，結果一樣）。不跨行內內容留著：位址在樣式重算之後會換人，要留就得連同 `Arc` 一起留、字型集合變了還要清，這一項的成本主要是同一份裡的重複，先不做。
-3. **收集文字**（`collapse_white_space`）：直接寫進字串、run 和 tag 的位置（`Collapsed`），不經過每個字元一筆的 `Vec` 和 byte 位移表。拿掉一個收合出來的空白（在強制換行前、內容的結尾）時：字串去掉最後一個 byte，最後一個 run 跟著縮短、它在文字節點裡的位置去掉一筆，縮到空的 run 拿掉，後面的 tag 往回移。每個文字節點每個字元的來源位置（`TextSource::chars`，12 byte）還在，屬於第 5 段。
+3. **收集文字**（`collapse_white_space`）：直接寫進字串、run 和 tag 的位置（`Collapsed`），不經過每個字元一筆的 `Vec` 和 byte 位移表。拿掉一個收合出來的空白（在強制換行前、內容的結尾）時：字串去掉最後一個 byte，最後一個 run 跟著縮短、它在文字節點裡的位置去掉一筆，縮到空的 run 拿掉，後面的 tag 往回移。每個文字節點每個字元的來源位置（`TextSource`，每個字元 12 byte）在第 5 段改成照範圍存（「目標的形狀」）。
 4. **fallback 字型**（`ServedFonts::prepare_text`）：每個字元都在分析用的「留在 Latin」的範圍裡的文字要的就是 Latin（有 Latin 的字母，或都沒有 script 而預設 Latin），不逐字元查 script。
 
 ### 第 4、5 段：資料的形狀
@@ -206,7 +208,7 @@ Chrome 在這一步幾乎不花時間（`details.md` 的「和 Chrome 的對照�
 - **多一個旗標**（可以安全接起來，字詞快取接字詞時要），所以位移是 14 bit、一個 run 最多 16383 byte；超過的 run 在 cluster 的邊界切成兩個（Blink 在 32768 切）。
 - **斷行機會和其他旗標算好存著**（Blink 排到才問 ICU，空白直接看文字）：分析時本來就算了；重新斷行不必再問。
 - **tab、換行、inline object 留在 shaped text 裡**（Blink 把它們切成各自的 inline item，不進 `ShapeResult`）：`layout` 的 item 和 fragment 的切法不變。
-- **glyph id 超過 16 bit 的**（OpenType 現在的表放不下，只有 HarfBuzz 實驗性的延伸有）當成沒有這個 glyph，和 Blink 一樣。
+- **glyph id 超過 16 bit 的**（OpenType 現在的表放不下，只有 HarfBuzz 實驗性的延伸有）當成字型沒有這個 glyph（id 0，`.notdef`；不是「沒有 glyph」的那種紀錄），和 Blink 一樣。
 
 查的成本：`layout` 幾乎都是從一個位置往後逐個走（iterator），和現在一樣是走一個陣列，只是一筆 8 byte 而不是三張表。從位置找到那一筆（一段的開頭）：位置除了 byte 位移，還帶著給出它的那份文字把那個 cluster 放在哪的提示（第幾個 run、run 裡第幾筆，各 16 bit），交回去時先驗證提示（讀一筆，位移對就是它；不對時再看前一筆，確認它是「從那裡或之後開始的第一個」），不對才搜尋（先二分找 run，再在那個 run 的紀錄裡二分；一個 run 最多 16384 byte，所以 5a 的「按比例估」不需要了）。位置的相等、大小和 hash 只看 byte。Blink 的 `ShapeResultView` 是同一個想法：建的時候把文字位移解成 glyph 的範圍存著。cluster 中間的 grapheme 邊界（ligature 裡的游標）從那個 bit 讀。
 
@@ -218,7 +220,7 @@ run 切在哪裡（5c）：一個 cluster 的開頭離它那一段的開頭超�
 
 怎麼讀（5c）：cluster 不存之後，逐個 cluster 讀要每次從紀錄推它的範圍、把它的幾筆寬度相加，比有 cluster 的表時貴；Blink 的存法是配著它的讀法的，所以讀法也照它（「已決定的事項」第 23–25 條）。每筆紀錄一個「整段文字到它為止的寬度」的位置表（`f64`），第一次斷行或量寬度時建、留在 shaped text 上。沒有 `letter-spacing`、`word-spacing` 的一般文字，連續的「簡單的 run」（每筆都有 glyph、寬度不是負的也不是非有限的、沒有 tab、強制換行、soft hyphen、inline object）當成一段：整段放得下就比一次，放不下在表上二分找寬度用完的地方，退到 cluster 的開頭、跳過行尾掛出去的空白，再從那裡往回掃文字的旗標 byte 找最後一個斷行機會和它之後最後一個字中間可以斷的地方。量 max-content 寬度讀同一張表、用同一個算式；一行的一片文字的寬度也是表上兩個位置相減。其他的 run（和有 spacing 的）照舊逐個 cluster 走，走到下一個簡單 run 的開頭為止。min-content 寬度還是逐個 cluster（每個斷行機會都要停）。
 
-換的過程：每一步把一張表對所有文字換掉，debug build 同時建舊的表、建好時整份比對（「已決定的事項」第 19 條）；整段換完、檢查都過了才把舊的表和建它的程式拿掉。既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著，比的是新的形狀。
+換的過程：每一步把一張表對所有文字換掉，換的時候 debug build 同時建舊的表、建好時整份比對（「已決定的事項」第 19 條）；整段換完、檢查都過了，舊的表和建它的程式在最後一步拿掉。拿掉之前把靠這個比對抓到的 mutant 重跑一次，漏的補成測試（`progress.md`）。留下來的：每段文字分析、shaping 完檢查照 byte 讀依賴的前提（旗標和文字一樣長、字元的其他 byte 重複它是什麼、run 把紀錄切滿、cluster 照順序……），和既有的兩個交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping），比的是新的形狀。
 
 **三、簡單的行怎麼找行尾**（第 4 段第二步）
 
@@ -243,7 +245,7 @@ run 切在哪裡（5c）：一個 cluster 的開頭離它那一段的開頭超�
 | 結果 | 加的順序和現在一樣，寬度逐位元相同，debug 的比對可以要求完全相等 | 寬度是兩個前綴和相減，和逐個加的結果差在最後一位：要嘛容許誤差（debug 的比對變弱、reftest 可能有次像素的差），要嘛找到候選之後再逐個加一次確認 |
 | Chromium | — | 這樣做（它的 run 以 item 為單位、一個 item 可能很長） |
 
-選 **A**（「已決定的事項」第 10 條）：成本的大頭是每個 cluster 做的那些事，不是加法本身；A 拿掉那些事而結果逐位元不變，debug 的比對最強。Blink 的位置是定點數，前綴和相減沒有誤差；我們是浮點數，B 要結果一致就得在找到候選之後再逐個加一次，那一次就是 A 的成本。做完取樣，如果「一路加」本身還看得到，再加位置表（那時是邊界後面的事，不動 `layout`）。
+第 4 段選 **A**（「已決定的事項」第 10 條；第 5 段的 5c 換了存法之後改成位置表，用 `f64` 存、接受寬度差在最後幾個 bit，見上面的「怎麼讀」和第 24、25 條）：成本的大頭是每個 cluster 做的那些事，不是加法本身；A 拿掉那些事而結果逐位元不變，debug 的比對最強。Blink 的位置是定點數，前綴和相減沒有誤差；我們是浮點數，B 要結果一致就得在找到候選之後再逐個加一次，那一次就是 A 的成本。做完取樣，如果「一路加」本身還看得到，再加位置表（那時是邊界後面的事，不動 `layout`）。
 
 內容寬度（`compute_content_widths`）同樣改：簡單的那一段用同一個問法，每個 cluster 只剩「前面能不能斷」和兩次加法（加的順序不變，寬度逐位元相同），不逐個判斷樣式、soft hyphen 和 tab。另外，兩個寬度原本各把整段走一遍（先把 atomic inline 量成 min-content 走一遍取 min，再量成 max-content 走一遍取 max）；沒有 atomic inline 時兩遍的輸入相同，走一遍就得到兩個（debug build 還是走第二遍比對）。
 
@@ -350,6 +352,8 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 
 ## 之後的可能
 
+- **簡化**（不追效能，每項量過不退步才做）：5c 中間幾輪為了逐個 cluster 的讀法加的快路（位置帶的提示的包法、一段的頭尾直接在同一個 run 裡找、照 cluster 分組加寬度），斷行改讀位置表之後哪些還有用沒有重新評估；tab、強制換行、soft hyphen 各自成 run（Blink 是各自的 inline item）的話，文字的 run 都是簡單的，`plain_stretch` 逐個走的那條路和「簡單的 run」的條件可以拿掉。
+- `ShapeInput::char_style_indices` 是每個字元一格，準備段落快取的 key 時逐個掃（`CacheKey::new`，TipTap 的取樣上約佔 `shape_with_line_breaks` 自身的兩成）：改成範圍。
 - 量 max-content 寬度不問位置表，改成在一段裡用 `f64` 累計、一段結束時捨入一次：和表上相減的差不到 `f32` 的一個 bit，不必每段找一次 run 和紀錄的範圍（Editor-TipTap 約 0.9 ms）。`plain_advance` 可以拿掉。
 - 寬度改成定點數（Blink 的 `TextRunLayoutUnit`）：加法和順序無關，累計寬度相減就和逐個相加完全相等；每筆 glyph 紀錄可以改存它在 run 裡的累計位置，位置表不必另外一張。`text`、`layout`、`paint` 的寬度型別都要動。
 - 一行裡同一個 item 的文字一個 fragment（Blink 的 `ShapeResultView` 有幾個字型的 run 都是一個）：現在每個字型的 run 一片，一個字一個 run 的文字（字型 fallback 的阿拉伯文、印地文）建行的成本照 run 的個數算；`hindi-line-layout` 比 Chrome 慢約 1.7 倍。

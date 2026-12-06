@@ -134,6 +134,28 @@ fn clusters_are_read_in_order_one_or_a_range_at_a_time() {
 /// inside a cluster; a position the text gave is found without searching,
 /// and one it didn't by searching the glyphs of one run.
 #[test]
+fn a_space_and_a_no_break_space_separate_words() {
+    // Word spacing goes after either (CSS Text's word separators), and
+    // after no other space: an ideographic one isn't one.
+    let shaped = shape("Ahem", "a b\u{A0}c\u{3000}d", AnalysisOptions::default());
+    let separators: Vec<bool> = all(&shaped)
+        .iter()
+        .map(Cluster::is_word_separator)
+        .collect();
+    assert_eq!(separators, [false, true, false, true, false, false, false]);
+    let spacing = RunSpacing {
+        letter_spacing: 0.0,
+        word_spacing: 3.0,
+        extra_word_spacing: 0.0,
+    };
+    let advances: Vec<f32> = all(&shaped)
+        .iter()
+        .map(|cluster| cluster.spaced_advance(spacing) - cluster.advance())
+        .collect();
+    assert_eq!(advances, [0.0, 3.0, 0.0, 3.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
 fn a_position_is_a_byte_of_the_text() {
     // U+00E9 is two bytes, and a cluster of Ahem's as any other.
     let mut shaped = shape("Ahem", "a\u{e9} b\u{e9}", AnalysisOptions::default());

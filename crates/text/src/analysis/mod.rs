@@ -202,19 +202,6 @@ pub struct AnalysisRun {
     pub bidi_level: u8,
 }
 
-/// One character's record, as the analysis kept one for every character:
-/// the debug build still makes them, and checks what is kept in their place
-/// against them.
-#[cfg(debug_assertions)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CharInfo {
-    byte_offset: u32,
-    script: Script,
-    bidi_level: u8,
-    flags: CharFlags,
-    is_word_boundary: bool,
-}
-
 /// Complete analysis of one paragraph of text.
 ///
 /// Nothing in it is a record for each character: the flags are a byte for
@@ -239,8 +226,6 @@ pub struct TextAnalysis {
     /// The bytes UAX #29 words start at, in order: only when asked for
     /// ([`AnalysisOptions::word_boundaries`]), which laying text out doesn't.
     word_starts: Vec<u32>,
-    #[cfg(debug_assertions)]
-    chars: Vec<CharInfo>,
 }
 
 impl TextAnalysis {
@@ -371,30 +356,19 @@ impl TextAnalysis {
         u32::try_from(byte).is_ok_and(|byte| self.word_starts.binary_search(&byte).is_ok())
     }
 
-    /// Checks what is kept against a record for each character, the way the
-    /// analysis was kept before.
+    /// Checks what reading the flags by the byte stands on.
     #[cfg(debug_assertions)]
     fn debug_check(&self, text: &str) {
         assert_eq!(self.flags.len(), text.len());
-        assert_eq!(self.chars.len(), text.chars().count());
-        for (info, (byte, ch)) in self.chars.iter().zip(text.char_indices()) {
-            assert_eq!(info.byte_offset as usize, byte);
-            assert_eq!(self.flags(byte), info.flags, "at {byte} of {text:?}");
-            // Its other bytes repeat what it is.
+        for (byte, ch) in text.char_indices() {
+            // A character's other bytes repeat what it is.
             for other in byte.saturating_add(1)..byte.saturating_add(ch.len_utf8()) {
                 assert_eq!(
                     self.flags(other),
-                    info.flags.of_other_bytes(),
+                    self.flags(byte).of_other_bytes(),
                     "at {other} of {text:?}"
                 );
             }
-            assert_eq!(self.is_word_boundary(byte), info.is_word_boundary);
-            let run = self.run_at(byte);
-            assert_eq!(
-                run.map(|run| (run.script, run.bidi_level)),
-                Some((info.script, info.bidi_level)),
-                "at {byte} of {text:?}"
-            );
         }
         // A grapheme cluster starts with the text.
         assert!(text.is_empty() || self.flags(0).is_grapheme_start());
@@ -484,11 +458,7 @@ impl Analyzer {
             && let Some(flags) = plain_flags_of(text, &self.line_positions)
         {
             self.plain_texts = self.plain_texts.wrapping_add(1);
-            #[cfg_attr(
-                not(debug_assertions),
-                expect(unused_mut, reason = "the debug build's check fills it in")
-            )]
-            let mut analysis = TextAnalysis {
+            let analysis = TextAnalysis {
                 paragraph_level: 0,
                 is_pure_ltr: true,
                 flags,
@@ -502,7 +472,6 @@ impl Analyzer {
             #[cfg(debug_assertions)]
             {
                 let each = self.analyze_each(text, options);
-                analysis.chars.clone_from(&each.chars);
                 assert_eq!(
                     analysis, each,
                     "a plain text isn't as its characters say: {text:?}"
@@ -611,8 +580,6 @@ impl Analyzer {
         let mut runs: SmallVec<[AnalysisRun; 1]> = SmallVec::new();
         let mut word_starts = Vec::new();
         let mut has_inline_object = false;
-        #[cfg(debug_assertions)]
-        let mut chars = Vec::with_capacity(scripts.len());
 
         for (char_idx, (byte_pos, ch)) in text.char_indices().enumerate() {
             let segmented = gb_iter.as_mut().map(|gb_iter| {
@@ -708,14 +675,6 @@ impl Analyzer {
                     bidi_level,
                 });
             }
-            #[cfg(debug_assertions)]
-            chars.push(CharInfo {
-                byte_offset,
-                script,
-                bidi_level,
-                flags: CharFlags(flags),
-                is_word_boundary: is_word,
-            });
         }
 
         // CSS Text 3 §5.1 / CSS Text 4 atomic inline wrapping: each inline
@@ -739,23 +698,6 @@ impl Analyzer {
                 }
             }
         }
-        // The same of the records, by where each is among them.
-        #[cfg(debug_assertions)]
-        for i in 0..chars.len() {
-            if !chars[i].flags.is_inline_object() {
-                continue;
-            }
-            chars[i].flags.0 |= FLAG_GRAPHEME_START;
-            if i > 0 && !chars[i.saturating_sub(1)].flags.is_mandatory_break() {
-                chars[i].flags.0 |= FLAG_LINE_BREAK;
-            }
-            if let Some(next) = chars.get_mut(i.saturating_add(1)) {
-                next.flags.0 |= FLAG_GRAPHEME_START;
-                if !next.flags.is_mandatory_break() {
-                    next.flags.0 |= FLAG_LINE_BREAK;
-                }
-            }
-        }
 
         let analysis = TextAnalysis {
             paragraph_level: bidi.paragraph_level,
@@ -763,8 +705,6 @@ impl Analyzer {
             flags: flags_of,
             runs,
             word_starts,
-            #[cfg(debug_assertions)]
-            chars,
         };
         #[cfg(debug_assertions)]
         analysis.debug_check(text);

@@ -1,8 +1,6 @@
 //! OpenType text shaping (`harfrust`), word-level shaping cache, and
 //! layout-level shaping cache (`//third_party/blink/renderer/platform/fonts/shaping/`).
 
-#[cfg(debug_assertions)]
-mod before;
 pub mod cache;
 mod positions;
 mod read;
@@ -334,9 +332,6 @@ pub struct ShapedText {
     /// only a cell that is set once allows; it is read once for a stretch
     /// of a line, not for each cluster.
     pub(crate) positions: std::sync::OnceLock<positions::Positions>,
-    /// The tables kept before the records, until they are checked.
-    #[cfg(debug_assertions)]
-    before: before::Before,
 }
 
 /// Font units to px at `font_size`.
@@ -358,8 +353,6 @@ struct ShapedTextMark {
     glyphs: usize,
     fonts: usize,
     normalized_coords: usize,
-    #[cfg(debug_assertions)]
-    before: (usize, usize),
 }
 
 impl ShapedText {
@@ -369,8 +362,6 @@ impl ShapedText {
             glyphs: self.glyphs.len(),
             fonts: self.fonts.len(),
             normalized_coords: self.normalized_coords.len(),
-            #[cfg(debug_assertions)]
-            before: self.before.mark(),
         }
     }
 
@@ -379,8 +370,6 @@ impl ShapedText {
         record::cut_back(&mut self.glyphs, &mut self.offsets, mark.glyphs);
         self.fonts.truncate(mark.fonts);
         self.normalized_coords.truncate(mark.normalized_coords);
-        #[cfg(debug_assertions)]
-        self.before.truncate(mark.before);
     }
 
     /// Returns scaled font metrics for the run at `run_index`.
@@ -423,7 +412,6 @@ impl ShapedText {
     #[expect(clippy::too_many_arguments, reason = "all run metadata from shaper")]
     fn push_run(
         &mut self,
-        text: &str,
         byte_range: Range<usize>,
         bidi_level: u8,
         script: Script,
@@ -435,32 +423,6 @@ impl ShapedText {
         coords: &[i16],
     ) {
         let scale_factor = units_scale(font, style.font_size * scale);
-        #[cfg(debug_assertions)]
-        if is_inline_object {
-            self.before
-                .push_inline_object(&byte_range, self.has_safe_to_concat_flags);
-        } else if bidi_level & 1 == 1 {
-            self.before.push_glyphs(
-                text,
-                &self.analysis,
-                &byte_range,
-                scale_factor,
-                glyphs.clone().rev(),
-                self.has_safe_to_concat_flags,
-            );
-        } else {
-            self.before.push_glyphs(
-                text,
-                &self.analysis,
-                &byte_range,
-                scale_factor,
-                glyphs.clone(),
-                self.has_safe_to_concat_flags,
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = text;
-
         let mut open = OpenRun::new(byte_range.start, self.glyphs.len());
         if is_inline_object {
             object_record(
@@ -1111,10 +1073,6 @@ impl ShapeContext {
                 selector,
                 shaped,
             ) {
-                #[cfg(debug_assertions)]
-                {
-                    shaped.before.partial = true;
-                }
                 return;
             }
             shaped.truncate(mark);
@@ -1440,7 +1398,6 @@ fn shape_segment_whole(
         if is_inline_object && let Some((run_font, byte_r, was_obj)) = run.take() {
             harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
                 shaped.push_run(
-                    text,
                     byte_r,
                     seg.bidi_level,
                     seg.script,
@@ -1471,7 +1428,6 @@ fn shape_segment_whole(
             if let Some((run_font, byte_r, was_obj)) = run.take() {
                 harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
                     shaped.push_run(
-                        text,
                         byte_r,
                         seg.bidi_level,
                         seg.script,
@@ -1491,7 +1447,6 @@ fn shape_segment_whole(
     if let Some((run_font, byte_r, was_obj)) = run {
         harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
             shaped.push_run(
-                text,
                 byte_r,
                 seg.bidi_level,
                 seg.script,
@@ -1846,7 +1801,6 @@ fn shape_words(
             runs.flush();
             harf.shape(&font, text, word_bytes.clone(), false, |buf, coords| {
                 runs.shaped.push_run(
-                    text,
                     word_bytes,
                     seg.bidi_level,
                     seg.script,

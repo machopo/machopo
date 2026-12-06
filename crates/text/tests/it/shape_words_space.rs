@@ -1105,6 +1105,8 @@ fn a_cluster_of_more_characters_is_what_all_of_them_are() {
     // the last is.
     let space_and_mark = &clusters[1];
     assert!(!space_and_mark.is_whitespace());
+    // Nor does a space with more in its cluster separate words.
+    assert!(!space_and_mark.is_word_separator() && clusters[4].is_word_separator());
     let hyphen_and_letter = &clusters[2];
     assert!(!hyphen_and_letter.is_default_ignorable() && !hyphen_and_letter.is_soft_hyphen());
     assert!(clusters[4].is_whitespace() && !clusters[3].is_whitespace());

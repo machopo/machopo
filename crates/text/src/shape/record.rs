@@ -10,6 +10,8 @@ use smallvec::SmallVec;
 use crate::analysis::TextAnalysis;
 
 use super::HarfGlyph;
+#[cfg(debug_assertions)]
+use super::ShapedText;
 
 /// The glyph ID of a record that stands for no glyph: the cluster of an
 /// inline object, of a forced break, or of characters the shaper gave no
@@ -454,6 +456,72 @@ pub(crate) fn append_records(
     }));
 }
 
+#[cfg(debug_assertions)]
+impl ShapedText {
+    /// Checks what reading the records stands on.
+    pub(super) fn debug_check(&self, text_len: usize) {
+        // The runs are pieces of the text's bytes in order, none over
+        // another, and of the records in order, with none left out. A
+        // run's clusters are from its first byte to its last (bytes no
+        // font was found for are in no run), in order, each starting no
+        // further in than a record has room for.
+        let (mut byte, mut glyph) = (0, 0);
+        for (index, run) in self.runs.iter().enumerate() {
+            assert_eq!(run.number as usize, index);
+            assert!(
+                run.text_range.start >= byte
+                    && run.text_range.end >= run.text_range.start
+                    && run.glyph_range.start == glyph
+                    && run.glyph_range.end >= glyph,
+                "run {index} is bytes {:?} and glyphs {:?}, after one ending at {byte} and {glyph}",
+                run.text_range,
+                run.glyph_range
+            );
+            let records = &self.glyphs[run.glyph_range.clone()];
+            assert_eq!(records.is_empty(), run.text_range.is_empty(), "run {index}");
+            assert!(records.first().is_none_or(|first| first.at() == 0));
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.at() < run.text_range.len()),
+                "run {index} of bytes {:?} has a cluster past them",
+                run.text_range
+            );
+            for pair in records.windows(2) {
+                assert!(pair[0].at() <= pair[1].at(), "run {index}'s clusters");
+                // A cluster's records are flagged alike; one of no glyph
+                // is alone.
+                if pair[0].at() == pair[1].at() {
+                    assert!(pair[0].is_glyph() && pair[1].is_glyph());
+                    assert_eq!(
+                        (
+                            pair[0].safe_to_break_before(),
+                            pair[0].safe_to_concat_before()
+                        ),
+                        (
+                            pair[1].safe_to_break_before(),
+                            pair[1].safe_to_concat_before()
+                        )
+                    );
+                }
+            }
+            byte = run.text_range.end;
+            glyph = run.glyph_range.end;
+        }
+        assert!(byte <= text_len, "the runs end in the text");
+        assert_eq!(glyph, self.glyphs.len(), "every glyph is in a run");
+        // The offsets are of glyphs in order, each not at the pen.
+        assert!(
+            self.offsets
+                .windows(2)
+                .all(|pair| pair[0].glyph < pair[1].glyph)
+        );
+        assert!(self.offsets.iter().all(|offset| {
+            (offset.x != 0.0 || offset.y != 0.0) && (offset.glyph as usize) < self.glyphs.len()
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +684,8 @@ mod tests {
         let (out, offsets, _, ends) = records("a\n", &glyphs, false);
         assert_eq!(out.len(), 2);
         assert!(!out[1].is_glyph() && out[1].advance() == 0.0);
+        // Safe to break before, as its glyph was.
+        assert!(out[1].safe_to_break_before());
         assert!(offsets.is_empty());
         assert_eq!(ends, Some(GlyphEnds { first: 1, last: 2 }));
     }

@@ -247,6 +247,10 @@ fn default_ignorable_after_space_joins_with_space() {
     // A default ignorable at the end of a word does not trigger a join.
     let _ = cx.words_delta("aa bb\u{00AD} aa", &[style], &[], 1.0, false);
     assert_eq!(cx.shaper.stats().words_joined, 1);
+    // Nor one right after the word's first character: it is that
+    // character a join is asked of.
+    let _ = cx.words_delta("aa b\u{00AD} aa", &[style], &[], 1.0, false);
+    assert_eq!(cx.shaper.stats().words_joined, 1);
 }
 
 #[test]

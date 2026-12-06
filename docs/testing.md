@@ -85,8 +85,8 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`、`selected_font_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | 簡單的文字一趟分析完（`text` 的 `analysis` 的 `plain_flags_of`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
-| 文字分析的結果怎麼存（`text` 的 `TextAnalysis`：每個 byte 一個旗標 byte、script 和 level 的範圍） | 一趟一趟分析時，也建每個字元一筆的紀錄，建好時整份比對：每個字元的旗標、script、level、word 的開頭相同，字元的其他 byte 重複它「是什麼」的部分，範圍照順序、到文字結尾、相鄰的不相同 |
-| shaping 的結果怎麼存（`text` 的 `ShapedText`：每個 glyph 一筆紀錄，cluster 讀的時候推） | 整段 shaping 的那條路也照原本的方式建每個 cluster 一筆、每個 glyph 一筆的表，建好時整份比對：讀出來的每個 cluster 的 byte 範圍、寬度（逐位元）、旗標、glyph 都相同；一個字一個字拼的文字不建，它本來就整段再 shaping 一次來比（上面的「shaping 的快取」）。另外檢查紀錄依賴的前提：run 照順序把紀錄切滿，每個 run 的 cluster 從它第一個 byte 開始、照順序、開頭都在 run 裡，一個 cluster 的幾筆旗標相同，位移的表照 glyph 的順序、沒有零；byte 範圍不是空的 run 一定有紀錄 |
+| 文字分析的結果怎麼存（`text` 的 `TextAnalysis`：每個 byte 一個旗標 byte、script 和 level 的範圍） | 一趟一趟分析完時檢查照 byte 讀依賴的前提：旗標和文字一樣長，字元的其他 byte 重複它「是什麼」的部分，文字從一個 grapheme 的開頭開始，範圍照順序、到文字結尾、相鄰的不相同。旗標的內容由測試和上一列的比對（簡單的文字兩條路的結果相同）守 |
+| shaping 的結果怎麼存（`text` 的 `ShapedText`：每個 glyph 一筆紀錄，cluster 讀的時候推） | 每段文字 shaping 完檢查紀錄依賴的前提：run 照順序把紀錄切滿，每個 run 的 cluster 從它第一個 byte 開始、照順序、開頭都在 run 裡，一個 cluster 的幾筆旗標相同，位移的表照 glyph 的順序、沒有零；byte 範圍不是空的 run 一定有紀錄。紀錄的內容由測試和上面的「shaping 的快取」守（一個字一個字拼的文字整段再 shaping 一次，比的是紀錄） |
 | 沒有 spacing 的 span 的 glyph（`text` 的 `GlyphSpan::for_each_glyph`：直接走紀錄和位移兩個陣列，不經過 cluster） | 每次都和一個 cluster 一個 cluster 讀出來的 glyph 比對 |
 | 文字 fragment 共用的紀錄留給之後的 layout（`layout` 的 `InlineContent::shared_run`） | 用了留著的那一份時，也照現在的 shaped text、字型和樣式重做一份，比對內容相同 |
 | 從文字裡的位置找到 cluster（`text` 的 `ShapedText::place_of`：先驗證位置帶的提示，不對才找 run、在它的紀錄裡二分） | 每次查都和不看提示的搜尋比對 |

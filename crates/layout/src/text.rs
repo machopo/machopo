@@ -3205,11 +3205,6 @@ pub(crate) struct TextSource {
     node: NodeId,
     kept: Vec<Kept>,
     length: u32,
-    /// Each kept character on its own, as they were kept before: its byte
-    /// offset, and where it starts and ends in the data. What the
-    /// stretches are checked against.
-    #[cfg(debug_assertions)]
-    chars: Vec<(u32, u32, u32)>,
 }
 
 /// Kept characters that follow one another alike: each starts `stride`
@@ -3263,8 +3258,6 @@ impl TextSource {
             node,
             kept: Vec::new(),
             length,
-            #[cfg(debug_assertions)]
-            chars: Vec::new(),
         }
     }
 
@@ -3272,8 +3265,6 @@ impl TextSource {
     /// `from..to` of the data: one more of the last stretch when it follows
     /// that one's last as they follow one another.
     fn push(&mut self, byte: u32, from: u32, to: u32) {
-        #[cfg(debug_assertions)]
-        self.chars.push((byte, from, to));
         // A character is one or two units of the data.
         let units: u16 = base::numerics::saturated_cast(to.saturating_sub(from));
         if let Some(last) = self.kept.last_mut()
@@ -3300,8 +3291,6 @@ impl TextSource {
 
     /// Takes the last kept character away.
     fn pop(&mut self) {
-        #[cfg(debug_assertions)]
-        self.chars.pop();
         if let Some(last) = self.kept.last_mut() {
             last.count = last.count.saturating_sub(1);
             match last.count {
@@ -3412,22 +3401,9 @@ impl TextSource {
     /// ([`Self::place_from`]).
     fn start_at(&self, byte: u32, hint: &mut usize) -> u32 {
         let (stretch, index) = self.place_from(byte, hint);
-        let start = self
-            .kept
+        self.kept
             .get(stretch)
-            .map_or(self.length, |of| of.start_of(index));
-        #[cfg(debug_assertions)]
-        {
-            let before = self.chars.partition_point(|&(b, ..)| b < byte);
-            assert_eq!(
-                start,
-                self.chars
-                    .get(before)
-                    .map_or(self.length, |&(_, start, _)| start),
-                "where the character at byte {byte} starts, of its stretch and of them all"
-            );
-        }
-        start
+            .map_or(self.length, |of| of.start_of(index))
     }
 
     /// Where the last character kept before `byte` ends in the data: the
@@ -3435,26 +3411,13 @@ impl TextSource {
     /// ([`Self::place_from`]).
     fn end_before(&self, byte: u32, hint: &mut usize) -> u32 {
         let (stretch, index) = self.place_from(byte, hint);
-        let end = match self.kept.get(stretch) {
+        match self.kept.get(stretch) {
             Some(of) if index > 0 => of.start_of(index),
             _ => stretch
                 .checked_sub(1)
                 .and_then(|before| self.kept.get(before))
                 .map_or(self.length, Kept::end),
-        };
-        #[cfg(debug_assertions)]
-        {
-            let before = self.chars.partition_point(|&(b, ..)| b < byte);
-            assert_eq!(
-                end,
-                before
-                    .checked_sub(1)
-                    .and_then(|last| self.chars.get(last))
-                    .map_or(self.length, |&(_, _, end)| end),
-                "where the character before byte {byte} ends, of its stretch and of them all"
-            );
         }
-        end
     }
 
     /// The first character kept at or after `byte`: the stretch it is in
