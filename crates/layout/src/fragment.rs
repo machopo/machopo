@@ -683,8 +683,12 @@ impl std::fmt::Debug for SharedTextRun {
     }
 }
 
-/// One glyph run: text of one font and style on one line
-/// (`blink::PhysicalTextFragment`).
+/// One glyph run: text of one font and style on one line (a text
+/// `blink::FragmentItem`).
+///
+/// The last of what inline layout hands on: made of a laid-out line's glyph
+/// runs when the content's fragments are, and what paint, hit testing and
+/// the caret read.
 #[derive(Debug, Clone)]
 pub struct TextFragment {
     /// The element the text is in (hit testing finds links through it).

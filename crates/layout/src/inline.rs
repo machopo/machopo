@@ -346,6 +346,12 @@ fn resolve_style_metrics(
 }
 
 /// One item in the flat logical inline item stream (Blink's `InlineItem`).
+///
+/// The first of what inline layout hands from one stage to the next: made
+/// once, with the content's text and its shaping, by `InlineContent::new`,
+/// and only read after that, by breaking lines ([`InlineLayout::try_line`])
+/// and by measuring content widths
+/// ([`InlineLayout::compute_content_widths`]).
 #[derive(Debug, Clone)]
 pub(crate) enum PreparedItem {
     /// A shaped run of text (excluding inline objects).
@@ -454,7 +460,9 @@ pub(crate) struct LaidOutGlyphRun {
     pub(crate) baseline: f32,
 }
 
-/// One positioned item on a laid-out line in visual left-to-right order.
+/// One positioned item on a laid-out line in visual left-to-right order
+/// (Blink's `LogicalLineItem`, once `InlineLayoutAlgorithm` has reordered
+/// and placed them).
 #[derive(Debug, Clone)]
 pub(crate) enum LaidOutItem {
     GlyphRun(LaidOutGlyphRun),
@@ -480,7 +488,13 @@ pub(crate) enum LaidOutItem {
     Float,
 }
 
-/// One laid-out line of an [`InlineLayout`].
+/// One laid-out line of an [`InlineLayout`]: a line taken, with its items
+/// in visual order and placed along it (Blink's `LogicalLineItems` of a
+/// line box).
+///
+/// Made from a [`CommittedLine`] by [`InlineLayout::finish_breaking`], once
+/// every line of the content is taken; read by the content's fragments
+/// being made of it, and by what asks where a line or its baseline is.
 #[derive(Debug, Clone)]
 pub(crate) struct LaidOutLine {
     pub(crate) metrics: LineMetrics,
@@ -512,7 +526,12 @@ pub(crate) struct LineArgs<'a> {
 }
 
 /// Result of one [`InlineLayout::try_line`] call, before committing to the
-/// layout.
+/// layout (Blink's `LineInfo`).
+///
+/// Read by the content's layout, which places the floats it met and tries
+/// the line again in other room where they leave it less, and handed to
+/// [`InlineLayout::commit_line`] when the line is taken: nothing of the
+/// layout changes before that.
 #[derive(Debug, PartialEq)]
 pub(crate) struct TrialLine {
     /// Cursor where the next line will start if this trial is committed.
@@ -583,7 +602,11 @@ impl TrialLine {
 }
 
 /// Intermediate logical line representation produced by `try_line` and turned
-/// into a [`LaidOutLine`] with visual coordinates in [`InlineLayout::finish_lines`].
+/// into a [`LaidOutLine`] with visual coordinates in [`InlineLayout::finish_breaking`].
+///
+/// What a [`TrialLine`] holds for the layout, kept from
+/// [`InlineLayout::commit_line`] until the lines are finished: the line's
+/// metrics and its items in logical order.
 #[derive(Debug, PartialEq)]
 struct CommittedLine {
     metrics: LineMetrics,
@@ -595,6 +618,9 @@ struct CommittedLine {
     soft_hyphen_style: Option<u32>,
 }
 
+/// The part of a [`PreparedItem`] a line takes, in logical order (Blink's
+/// `InlineItemResult`): a text item's clusters on this line, or the whole
+/// of any other item.
 #[derive(Debug, Clone, PartialEq)]
 enum CommittedSlice {
     Text {
