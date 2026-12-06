@@ -20,7 +20,10 @@
 | P4. 同上：一份字型描述一個解析好的字型，一張表 | ✅ | 2026-12-07 |
 | P4. 同上：shaping 的快取用解析好的字型的號碼 | 不做（「已決定的事項」第 10 條） | 2026-12-07 |
 | P5. 第一次 shaping：整個字問一次字型、找字尾跳過一般的 byte、一段裡上一個字型沿用 | ✅（「已決定的事項」第 11 條） | 2026-12-07 |
-| 4b. 斷行和量內容寬度的關係 | | |
+| 4b. 階段之間交接的型別寫明誰產生、誰讀 | ✅ | 2026-12-07 |
+| 4b. min-content 的文字一個字一個字讀位置表 | ✅（「已決定的事項」第 12 條） | 2026-12-07 |
+| 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | | |
+| 4b. 不換行的樣式也一段一段拿 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 長文走字詞快取 | | |
@@ -623,4 +626,19 @@ Editor-TipTap 第一輪再取樣 8 次（`8090a3f3`，和「第一次 shaping �
 | 　`WordRuns::push` | 11.8 | 10.9 |
 
 `shape_words` 剩下的 96 裡，harfrust 27、函式自己 25、`WordRuns::push` 11、`select_whole` 9（每個字查每個字元的字元表）、字詞快取放進一個字約 9（雜湊表的 entry 和雜湊）、`records_of` 約 6。
+
+## 4b：min-content 的文字一個字一個字讀（2026-12-07）
+
+動手前 Editor-TipTap 第一輪取樣（上面那一次）：量內容寬度 16.8 個樣本，其中 10.6 是 `content_widths_by` 自己（逐個 cluster 走普通的文字、累計 min-content），6.1 是 `plain_advance`（第一次問時建位置表）；斷行 8.5。
+
+- `text` 的 `Clusters::plain_words`（`shape/positions.rs`）：把一段普通的 cluster 一個字一個字交出來，一個字（`PlainWord`）是兩個行可以結束的地方之間的 cluster。簡單的 run 上往前掃文字的旗標 byte 找這些地方，字的寬度和結尾空白的寬度是位置表上兩個位置相減（Blink 的 `LineBreaker::HandleTextForFastMinContent`）；其他的 run 逐個 cluster 走、把字拼起來（`plain_words_walked`）。哪裡可以結束是 `WordRules`，和 `plain_stretch` 的 `LineRoom` 同一套（前面是不是 `break-spaces` 留著的空白、空白後面能不能斷、每個 grapheme 前面能不能斷）。
+- `layout` 的 `content_widths_by` 一段普通的 cluster 改問它：每個字前面能斷就結束一行，加上字的寬度，結尾的空白掛出去（整個字都是空白時接著前面掛著的）。逐個 cluster 加的那個 closure 拿掉。max-content 照舊問 `plain_advance`；逐個走的 run 的 max-content 用 `plain_words` 回傳的「不斷行的寬度」，和斷行逐個走時是同一個加法。
+- min-content 現在也是位置相減，和逐個相加差在最後幾個 bit：`compute_content_widths` 的 debug 比對對 min-content 也改成容許加法順序的範圍（原本要求完全相同）。它和斷行算一個字的寬度是同一個算式（行從那個字開始時）。
+
+做過的檢查：
+
+- `cargo test -p text`（53 + 117）、`cargo test -p layout`（61 + 508）通過；兩個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 乾淨。
+- `test.py reftest text inline floats` 通過；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts css/css-writing-modes css/css-flexbox css/css-tables`：14978 個檢查，0 個非預期（flexbox 和 table 用到 min／max-content 寬度，所以多帶）。
+- mutation test（`mutants-words.toml`）：24 條全部抓到（`text` 的字怎麼切、怎麼量 17 條，`layout` 怎麼累計 7 條）。第一次跑漏了 2 條（空白只在 block 的方向掛、跨樣式的連續空白一起掛），補了 `plain_clusters_are_measured_at_once` 裡的兩個情況之後抓到。
+- 新的測試：`tests/it/shape_stretch.rs` 的 `a_stretch_is_read_a_word_at_a_time`、`a_word_of_nothing_that_shows_has_no_content`、`words_go_on_through_simple_runs_and_are_gone_over_in_others`、`a_space_inside_a_cluster_is_no_space_a_line_ends_after`、`words_are_the_same_read_or_gone_over`。
 

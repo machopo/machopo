@@ -92,7 +92,8 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 沒有 spacing 的 span 的 glyph（`text` 的 `GlyphSpan::for_each_glyph`：直接走紀錄和位移兩個陣列，不經過 cluster） | 每次都和一個 cluster 一個 cluster 讀出來的 glyph 比對 |
 | 文字 fragment 共用的紀錄留給之後的 layout（`layout` 的 `InlineContent::shared_run`） | 用了留著的那一份時，也照現在的 shaped text、字型和樣式重做一份，比對內容相同 |
 | 從文字裡的位置找到 cluster（`text` 的 `ShapedText::place_of`：先驗證位置帶的提示，不對才找 run、在它的紀錄裡二分） | 每次查都和不看提示的搜尋比對 |
-| 行內內容裡一段普通的 cluster 一次處理（`layout` 的 `InlineLayout::try_line`、`compute_content_widths`） | 每一行、每次量內容寬度也逐個 cluster 走一遍，比對排出來的行（斷在哪、行高、每一段完全相同）和兩個寬度（min-content 完全相同）；行寬和 max-content 是從位置表讀的，和逐個相加差在加法的順序，容許到那麼多次 `f32` 加法能差的上限（`text::sums_apart`：加法次數乘上最後一個 bit）；有 cluster 的結尾落在行寬的這個範圍裡時那一行不比（兩種加法可能落在行寬的兩邊）。沒有 atomic inline 的內容只走一遍就得到兩個寬度時，也照 max-content 再走一遍比對 |
+| 行內內容裡一段普通的 cluster 一次處理（`layout` 的 `InlineLayout::try_line`、`compute_content_widths`） | 每一行、每次量內容寬度也逐個 cluster 走一遍，比對排出來的行（斷在哪、行高、每一段完全相同）和兩個寬度；行寬和兩個寬度是從位置表讀的，和逐個相加差在加法的順序，容許到那麼多次 `f32` 加法能差的上限（`text::sums_apart`：加法次數乘上最後一個 bit）；有 cluster 的結尾落在行寬的這個範圍裡時那一行不比（兩種加法可能落在行寬的兩邊）。沒有 atomic inline 的內容只走一遍就得到兩個寬度時，也照 max-content 再走一遍比對 |
+| 量 min-content 時一段普通的 cluster 一個字一個字讀位置表（`text` 的 `Clusters::plain_words`） | 每次也逐個 cluster 走同一段、把字拼起來，比對字數、每個字前面能不能斷、結尾是不是空白、是不是整個都是空白、有沒有內容（完全相同），和每個字的寬度、結尾空白的寬度（加法順序的範圍內） |
 | 斷行時一段普通的 cluster 讀位置表（`text` 的 `Clusters::plain_stretch`） | 每次也逐個 cluster 走同一段，比對停在哪一筆紀錄、為什麼停、最後是不是 `break-spaces` 的空白、兩個可以斷的地方（位置完全相同）和行寬（加法順序的範圍內）；有 cluster 的結尾落在行寬附近時不比 |
 | 一行的一片文字的寬度（`text` 的 `ShapedText::stretch`） | 從位置表讀的和逐個 cluster 加的比（加法順序的範圍內）；沒有表時照紀錄分組加的，和逐個 cluster 加的逐位元相同 |
 | 收集行內內容的文字時，兩個 white space 之間的 ASCII 字元一次附加（`layout` 的 `collapse_white_space`） | 每份內容也逐個字元收一次，比對文字、每個 run 的範圍和樣式、tag 的位置、文字節點的對應表完全相同 |

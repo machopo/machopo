@@ -1,0 +1,184 @@
+# Mutation test of a stretch read a word at a time, and the narrowest width
+# measured with it:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-words.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p text && cargo test -q -p layout"]
+timeout = 900
+
+[[mutant]]
+name = "word: the spaces it ends with aren't looked for"
+file = "crates/text/src/shape/positions.rs"
+from = """            .is_some_and(|&last| last == b' ' || last == 0x80);"""
+to = """            .is_some_and(|_| false);"""
+
+[[mutant]]
+name = "word: an ideographic space isn't looked for"
+file = "crates/text/src/shape/positions.rs"
+from = """            .is_some_and(|&last| last == b' ' || last == 0x80);"""
+to = """            .is_some_and(|&last| last == b' ');"""
+
+[[mutant]]
+name = "word: only the last space is one it ends with"
+file = "crates/text/src/shape/positions.rs"
+from = """                break;
+            }
+            from = first;
+        }
+        from"""
+to = """                break;
+            }
+            from = first;
+            break;
+        }
+        from"""
+
+[[mutant]]
+name = "word: its advance is up to the spaces"
+file = "crates/text/src/shape/positions.rs"
+from = """            advance: f32_from_f64(self.before(end) - self.before(start)),"""
+to = """            advance: f32_from_f64(self.before(spaces) - self.before(start)),"""
+
+[[mutant]]
+name = "word: one of spaces is taken for any other"
+file = "crates/text/src/shape/positions.rs"
+from = """            all_spaces: spaces == start,"""
+to = """            all_spaces: false,"""
+
+[[mutant]]
+name = "word: it has content whatever it is of"
+file = "crates/text/src/shape/positions.rs"
+from = """            has_content: !self.shaped.analysis.all_default_ignorable(bytes),"""
+to = """            has_content: true,"""
+
+[[mutant]]
+name = "words: the space before the stretch isn't one a line ends after"
+file = "crates/text/src/shape/positions.rs"
+from = """            && (first.is_line_break_opportunity() || rules.after_space || rules.anywhere);"""
+to = """            && (first.is_line_break_opportunity() || rules.anywhere);"""
+
+[[mutant]]
+name = "words: the first isn't one a line ends before anywhere"
+file = "crates/text/src/shape/positions.rs"
+from = """            && (first.is_line_break_opportunity() || rules.after_space || rules.anywhere);"""
+to = """            && (first.is_line_break_opportunity() || rules.after_space);"""
+
+[[mutant]]
+name = "words: a line ends only at the text's opportunities"
+file = "crates/text/src/shape/positions.rs"
+from = """            let breaks = of.is_line_break_opportunity() || rules.anywhere;"""
+to = """            let breaks = of.is_line_break_opportunity();"""
+
+[[mutant]]
+name = "words: a space break-spaces keeps isn't one a line ends after"
+file = "crates/text/src/shape/positions.rs"
+from = """            let may_follow_space = rules.break_spaces
+                && (self.text.get(byte - 1) == Some(&b' ')"""
+to = """            let may_follow_space = false
+                && (self.text.get(byte - 1) == Some(&b' ')"""
+
+[[mutant]]
+name = "words: a space in a longer cluster is one a line ends after"
+file = "crates/text/src/shape/positions.rs"
+from = """            if !(breaks || self.space_before(k, index)) {
+                continue;
+            }
+"""
+to = ""
+
+[[mutant]]
+name = "words: the run a byte is in isn't moved on to"
+file = "crates/text/src/shape/positions.rs"
+from = """            while k < self.k1 && byte >= runs[k].text_range.end {
+                k += 1;
+            }
+            // A line ends before a cluster"""
+to = """            // A line ends before a cluster"""
+
+[[mutant]]
+name = "words: the unbroken line is what it was"
+file = "crates/text/src/shape/positions.rs"
+from = """        let unbroken = span.line_at(stop);
+        self.front = stop;"""
+to = """        let unbroken = advance;
+        self.front = stop;"""
+
+[[mutant]]
+name = "words: the clusters read aren't taken"
+file = "crates/text/src/shape/positions.rs"
+from = """        let unbroken = span.line_at(stop);
+        self.front = stop;"""
+to = """        let unbroken = span.line_at(stop);"""
+
+[[mutant]]
+name = "walked: a word goes on past a place a line may end"
+file = "crates/text/src/shape/positions.rs"
+from = """            if breaks_before && let Some(before) = word.take() {
+                visit(before);
+            }"""
+to = ""
+
+[[mutant]]
+name = "walked: the unbroken line isn't added to"
+file = "crates/text/src/shape/positions.rs"
+from = """            unbroken += cluster.advance;
+            true"""
+to = """            true"""
+
+[[mutant]]
+name = "walked: the last word isn't given"
+file = "crates/text/src/shape/positions.rs"
+from = """        if let Some(last) = word {
+            visit(last);
+        }"""
+to = ""
+
+[[mutant]]
+name = "min: a line doesn't end before a word"
+file = "crates/layout/src/inline.rs"
+from = """                                    if word.breaks_before {
+                                        soft_break("""
+to = """                                    if false {
+                                        soft_break("""
+
+[[mutant]]
+name = "min: spaces hang where break-spaces keeps them"
+file = "crates/layout/src/inline.rs"
+from = """                            let hangs = can_hang && !break_spaces;"""
+to = """                            let hangs = can_hang;"""
+
+[[mutant]]
+name = "min: spaces hang against the line's direction"
+file = "crates/layout/src/inline.rs"
+from = """                            let hangs = can_hang && !break_spaces;"""
+to = """                            let hangs = !break_spaces;"""
+
+[[mutant]]
+name = "min: spaces before a word of spaces don't hang"
+file = "crates/layout/src/inline.rs"
+from = """                                        running_hanging = if word.all_spaces {
+                                            running_hanging + word.advance
+                                        } else {
+                                            word.trailing_spaces
+                                        };"""
+to = """                                        running_hanging = word.trailing_spaces;"""
+
+[[mutant]]
+name = "min: a word's content isn't the line's"
+file = "crates/layout/src/inline.rs"
+from = """                                    line_has_content |= word.has_content;
+"""
+to = ""
+
+[[mutant]]
+name = "min: a line doesn't start after a space break-spaces keeps"
+file = "crates/layout/src/inline.rs"
+from = """                                    after_space = word.ends_with_space && break_spaces;"""
+to = """                                    after_space = false;"""
+
+[[mutant]]
+name = "max: clusters gone over aren't in the widest line"
+file = "crates/layout/src/inline.rs"
+from = """                            if at.byte() >= measured_until {
+                                running_max = taken.unbroken;
+                            }"""
+to = ""

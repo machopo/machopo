@@ -22,7 +22,7 @@ use std::sync::Arc;
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
     Cluster, ClusterPosition, Clusters, FontContext, GlyphSpan, LineRoom, PlainEnd, RunSpacing,
-    ScaledMetrics, ShapedText, reorder_visual,
+    ScaledMetrics, ShapedText, WordRules, reorder_visual,
 };
 
 /// For each of `items`, the last of the text items from it on whose runs
@@ -931,18 +931,17 @@ impl InlineLayout {
         #[cfg(debug_assertions)]
         {
             let each = self.content_widths_by(indent, false, &mut 0);
-            // The widest line is read off where the glyphs of its
-            // stretches end, as breaking it reads them: its advances added
-            // up in another order, as far apart as the additions for a
-            // cluster of each byte of the text may be. The narrowest is
-            // added up a cluster at a time either way.
+            // Both are read off where the glyphs of their stretches end,
+            // as breaking a line reads them: advances added up in another
+            // order, as far apart as the additions for a cluster of each
+            // byte of the text may be.
             let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
             let about = |a: f32, b: f32| {
                 same(a, b)
                     || (a - b).abs() <= text::sums_apart(a.abs().max(b.abs()), self.text.len())
             };
             debug_assert!(
-                same(widths.0, each.0) && about(widths.1, each.1),
+                about(widths.0, each.0) && about(widths.1, each.1),
                 "content widths of {:?}: {widths:?} with stretches of plain clusters taken at \
                  once, {each:?} a cluster at a time",
                 self.text
@@ -1143,34 +1142,52 @@ impl InlineLayout {
                                     measured_until = until;
                                 }
                             }
-                            let end = rest.plain(&self.text, styles.end(), |cluster| {
-                                if cluster.breaks_before
-                                    || (cluster.is_grapheme_start && (after_space || anywhere))
-                                {
-                                    soft_break(
-                                        &mut min_width,
-                                        &mut running_min,
-                                        running_hanging,
-                                        line_has_content,
-                                    );
-                                }
-                                // A space `break-spaces` keeps takes
-                                // room, and a line may start after it.
-                                after_space = cluster.is_space && break_spaces;
-                                running_min += cluster.advance;
-                                if cluster.byte() >= measured_until {
-                                    running_max += cluster.advance;
-                                }
-                                if can_hang && cluster.is_space && !break_spaces {
-                                    running_hanging += cluster.advance;
-                                    hangs_conditionally = true;
-                                } else {
-                                    running_hanging = 0.0;
-                                    hangs_conditionally = false;
-                                }
-                                line_has_content |= !cluster.is_default_ignorable;
-                                true
-                            });
+                            // A word at a time: the line may end before
+                            // each, and is what its clusters come to, of
+                            // which the spaces it ends with hang.
+                            let hangs = can_hang && !break_spaces;
+                            let taken = rest.plain_words(
+                                &self.text,
+                                styles.end(),
+                                WordRules {
+                                    after_space,
+                                    break_spaces,
+                                    anywhere,
+                                },
+                                running_max,
+                                |word| {
+                                    if word.breaks_before {
+                                        soft_break(
+                                            &mut min_width,
+                                            &mut running_min,
+                                            running_hanging,
+                                            line_has_content,
+                                        );
+                                    }
+                                    running_min += word.advance;
+                                    if hangs && word.ends_with_space {
+                                        running_hanging = if word.all_spaces {
+                                            running_hanging + word.advance
+                                        } else {
+                                            word.trailing_spaces
+                                        };
+                                        hangs_conditionally = true;
+                                    } else {
+                                        running_hanging = 0.0;
+                                        hangs_conditionally = false;
+                                    }
+                                    line_has_content |= word.has_content;
+                                    // A space `break-spaces` keeps takes
+                                    // room, and a line may start after it.
+                                    after_space = word.ends_with_space && break_spaces;
+                                },
+                            );
+                            // What the widest line wasn't measured up to
+                            // is of clusters gone over one at a time.
+                            if at.byte() >= measured_until {
+                                running_max = taken.unbroken;
+                            }
+                            let end = taken.end;
                             prev_was_break_space = after_space;
                             // The cluster the stretch started with is in
                             // this style, so it only stops there for what
@@ -3555,6 +3572,28 @@ mod tests {
             ((50.0, 80.0), 0, 8)
         );
         assert_eq!(widths("aa )bbbb", test_span(10.0)), ((80.0, 80.0), 0, 8));
+
+        // Spaces hang at the end of a line in the block's direction only:
+        // Latin words in a block from the right keep theirs.
+        let from_right = build_ahem_layout(
+            "aaa bbbbb cc",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Rtl,
+            false,
+        );
+        assert!(from_right.shaped.runs.iter().all(|run| run.bidi_level == 2));
+        let widths = from_right.content_widths_by(0.0, true, &mut 0);
+        assert_eq!(widths, from_right.content_widths_by(0.0, false, &mut 0));
+        assert_eq!(widths, (60.0, 120.0));
+
+        // Spaces that hang are the ones a line ends with, whichever
+        // stretch each is of: here a style ends between two.
+        let between = two_styles("a  b", test_span(10.0), test_span(10.0), 2);
+        let widths = between.content_widths_by(0.0, true, &mut 0);
+        assert_eq!(widths, between.content_widths_by(0.0, false, &mut 0));
+        assert_eq!(widths, (10.0, 40.0));
     }
 
     /// Ahem in one style, shaped at 20px where `big` says, with the letter

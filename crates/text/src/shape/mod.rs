@@ -8,7 +8,9 @@ mod record;
 pub mod space;
 pub mod words;
 
-pub use self::positions::{LineRoom, PlainStretch, StretchPlace, sums_apart};
+pub use self::positions::{
+    LineRoom, PlainStretch, PlainWord, PlainWords, StretchPlace, WordRules, sums_apart,
+};
 pub use self::read::{
     Cluster, ClusterPosition, Clusters, PlainCluster, PlainEnd, RunStart, Stretch,
 };

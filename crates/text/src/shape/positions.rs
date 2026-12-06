@@ -3,6 +3,8 @@
 //! position for each character once a line is broken in it, and
 //! `ShapingLineBreaker` searches those for where a line's room ends).
 
+use std::ops::Range;
+
 use base::numerics::f32_from_f64;
 
 use super::ShapedText;
@@ -185,6 +187,50 @@ pub struct PlainStretch {
 pub fn sums_apart(advance: f32, count: usize) -> f32 {
     let count = f64::from(u32::try_from(count).unwrap_or(u32::MAX));
     f32_from_f64(f64::from(advance.abs().max(1.0)) * (count + 8.0) * f64::from(f32::EPSILON))
+}
+
+/// Where a line may end in a stretch of plain clusters read a word at a
+/// time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WordRules {
+    /// Whether a space `break-spaces` keeps is before the stretch.
+    pub after_space: bool,
+    /// Whether a line may end after each space (`break-spaces`).
+    pub break_spaces: bool,
+    /// Whether a line may end before each grapheme cluster
+    /// (`overflow-wrap: anywhere`).
+    pub anywhere: bool,
+}
+
+/// The clusters of a stretch between two places a line may end: a word and
+/// the spaces after it, mostly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlainWord {
+    /// Whether a line may end before it. Every word after a stretch's first
+    /// is one a line may.
+    pub breaks_before: bool,
+    /// What its clusters come to, without spacing.
+    pub advance: f32,
+    /// How much of that is the spaces it ends with (U+0020 or U+3000),
+    /// which hang at a line's end.
+    pub trailing_spaces: f32,
+    /// Whether it ends with such a space.
+    pub ends_with_space: bool,
+    /// Whether it is nothing but such spaces.
+    pub all_spaces: bool,
+    /// Whether any of its clusters isn't default-ignorable.
+    pub has_content: bool,
+}
+
+/// What [`Clusters::plain_words`] took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlainWords {
+    /// Why it went no further.
+    pub end: PlainEnd,
+    /// What a line that doesn't end comes to with the clusters taken: read
+    /// off where the glyphs end, or each cluster's advance added to it in
+    /// turn, as [`Clusters::plain_stretch`] comes to it either way.
+    pub unbroken: f32,
 }
 
 const IDEOGRAPHIC_SPACE: &[u8] = b"\xE3\x80\x80";
@@ -425,6 +471,101 @@ impl<'a> Span<'a> {
             }
         };
         (index < hi && glyphs[index].at() == place).then_some(index)
+    }
+
+    /// The record the spaces a stretch's records `start..end` end with start
+    /// at: `end` when it ends with none.
+    #[inline]
+    fn trailing_spaces(&self, start: usize, end: usize) -> usize {
+        let mut from = end;
+        while from > start {
+            let k = self.run_of(from - 1);
+            let first = self.cluster_start(k, from - 1);
+            if !self.is_space(self.byte_of(k, first), self.byte_of(k, from)) {
+                break;
+            }
+            from = first;
+        }
+        from
+    }
+
+    /// The stretch's records `start..end`, of bytes `bytes` of the text, as
+    /// a word.
+    #[inline]
+    fn word(
+        &self,
+        start: usize,
+        end: usize,
+        bytes: Range<usize>,
+        breaks_before: bool,
+    ) -> PlainWord {
+        // Most words end with one space or none: told by the byte before
+        // the word's end, without a look at the records.
+        let may_end_with_space = bytes
+            .end
+            .checked_sub(1)
+            .and_then(|last| self.text.get(last))
+            .is_some_and(|&last| last == b' ' || last == 0x80);
+        let spaces = if may_end_with_space {
+            self.trailing_spaces(start, end)
+        } else {
+            end
+        };
+        PlainWord {
+            breaks_before,
+            advance: f32_from_f64(self.before(end) - self.before(start)),
+            trailing_spaces: f32_from_f64(self.before(end) - self.before(spaces)),
+            ends_with_space: spaces < end,
+            all_spaces: spaces == start,
+            has_content: !self.shaped.analysis.all_default_ignorable(bytes),
+        }
+    }
+
+    /// Gives `visit` the stretch a word at a time: the clusters between two
+    /// places `rules` lets a line end, found among the flags of the text's
+    /// bytes, each word what its glyphs end at less where they start
+    /// (Blink's `LineBreaker::HandleTextForFastMinContent`).
+    fn words(&self, rules: &WordRules, mut visit: impl FnMut(PlainWord)) {
+        let flags = self.shaped.analysis.flags_of_bytes();
+        let runs = &self.shaped.runs;
+        let end_byte = self.byte_of(self.k1, self.g1).min(flags.len());
+        let first = flags.get(self.byte0).copied().unwrap_or_default();
+        // The word being gone over: its first record and byte, and whether
+        // a line may end before it.
+        let (mut start, mut start_byte) = (self.g0, self.byte0);
+        let mut breaks_before = first.is_grapheme_start()
+            && (first.is_line_break_opportunity() || rules.after_space || rules.anywhere);
+        let mut k = self.k0;
+        let after_first = flags.iter().enumerate().take(end_byte).skip(self.byte0 + 1);
+        for (byte, &of) in after_first {
+            if !of.is_grapheme_start() {
+                continue;
+            }
+            let breaks = of.is_line_break_opportunity() || rules.anywhere;
+            // After a space `break-spaces` keeps is one too.
+            let may_follow_space = rules.break_spaces
+                && (self.text.get(byte - 1) == Some(&b' ')
+                    || byte.checked_sub(3).is_some_and(|start| {
+                        self.text.get(start..byte) == Some(IDEOGRAPHIC_SPACE)
+                    }));
+            if !(breaks || may_follow_space) {
+                continue;
+            }
+            while k < self.k1 && byte >= runs[k].text_range.end {
+                k += 1;
+            }
+            // A line ends before a cluster: a grapheme cluster inside one
+            // is no place for it.
+            let Some(index) = self.record_at(k, byte, self.g1) else {
+                continue;
+            };
+            if !(breaks || self.space_before(k, index)) {
+                continue;
+            }
+            visit(self.word(start, index, start_byte..byte, breaks_before));
+            (start, start_byte, breaks_before) = (index, byte, true);
+        }
+        visit(self.word(start, self.g1, start_byte..end_byte, breaks_before));
     }
 
     /// The last cluster a line may break before among those gone over when
@@ -669,5 +810,131 @@ impl<'a> Clusters<'a> {
     ) -> Option<(usize, f32)> {
         let span = Span::of(self, text, byte_end, advance)?;
         Some((span.byte_of(span.k1, span.g1), span.line_at(span.g1)))
+    }
+
+    /// Takes the plain clusters left that start before `byte_end` of
+    /// `text` (the text these were shaped from), giving `visit` each
+    /// stretch of them between two places `rules` lets a line end, as a
+    /// word: what measures how narrow a text can be reads, the line ending
+    /// wherever it may. `advance` is what a line that doesn't end comes to
+    /// before them.
+    ///
+    /// Through simple runs no cluster is gone over (Blink's
+    /// `LineBreaker::HandleTextForFastMinContent`): where a line may end
+    /// is found among the flags of the text's bytes, and a word is where
+    /// its glyphs end less where they start. It goes no further than those
+    /// runs then. The clusters of other runs are gone over one at a time,
+    /// up to one that isn't plain.
+    pub fn plain_words(
+        &mut self,
+        text: &'a str,
+        byte_end: usize,
+        rules: WordRules,
+        advance: f32,
+        mut visit: impl FnMut(PlainWord),
+    ) -> PlainWords {
+        let Some(span) = Span::of(self, text, byte_end, advance) else {
+            return self.plain_words_walked(text, byte_end, rules, advance, self.back, visit);
+        };
+        #[cfg(debug_assertions)]
+        {
+            let (mut read, mut walked) = (Vec::new(), Vec::new());
+            span.words(&rules, |word| read.push(word));
+            let mut clusters = self.clone();
+            let _ = clusters.plain_words_walked(text, byte_end, rules, advance, span.g1, |word| {
+                walked.push(word);
+            });
+            let count = span.g1 - span.g0;
+            let about = |a: f32, b: f32| (a - b).abs() <= sums_apart(a.abs().max(b.abs()), count);
+            assert!(
+                clusters.front == span.g1
+                    && read.len() == walked.len()
+                    && std::iter::zip(&read, &walked).all(|(a, b)| {
+                        (
+                            a.breaks_before,
+                            a.ends_with_space,
+                            a.all_spaces,
+                            a.has_content,
+                        ) == (
+                            b.breaks_before,
+                            b.ends_with_space,
+                            b.all_spaces,
+                            b.has_content,
+                        ) && about(a.advance, b.advance)
+                            && about(a.trailing_spaces, b.trailing_spaces)
+                    }),
+                "the words of {text:?} before byte {byte_end} under {rules:?}: {read:?} off \
+                 where its glyphs end, and {walked:?} a cluster at a time"
+            );
+        }
+        span.words(&rules, &mut visit);
+        let (stop, k_stop) = (span.g1, span.k1);
+        let unbroken = span.line_at(stop);
+        self.front = stop;
+        if stop < self.back {
+            self.run = self.shaped.run_records_from(k_stop, stop);
+        }
+        PlainWords {
+            end: PlainEnd::End,
+            unbroken,
+        }
+    }
+
+    /// [`Self::plain_words`] of the clusters before record `limit`, each
+    /// gone over.
+    fn plain_words_walked(
+        &mut self,
+        text: &str,
+        byte_end: usize,
+        rules: WordRules,
+        advance: f32,
+        limit: usize,
+        mut visit: impl FnMut(PlainWord),
+    ) -> PlainWords {
+        let back = self.back;
+        self.back = back.min(limit);
+        let mut unbroken = advance;
+        let mut after_space = rules.after_space;
+        // The word being put together, once it has a cluster.
+        let mut word: Option<PlainWord> = None;
+        let end = self.plain(text, byte_end, |cluster| {
+            let breaks_before = cluster.breaks_before
+                || (cluster.is_grapheme_start && (after_space || rules.anywhere));
+            if breaks_before && let Some(before) = word.take() {
+                visit(before);
+            }
+            let word = word.get_or_insert(PlainWord {
+                breaks_before,
+                advance: 0.0,
+                trailing_spaces: 0.0,
+                ends_with_space: false,
+                all_spaces: true,
+                has_content: false,
+            });
+            word.advance += cluster.advance;
+            if cluster.is_space {
+                word.trailing_spaces += cluster.advance;
+            } else {
+                word.trailing_spaces = 0.0;
+                word.all_spaces = false;
+            }
+            word.ends_with_space = cluster.is_space;
+            word.has_content |= !cluster.is_default_ignorable;
+            after_space = cluster.is_space && rules.break_spaces;
+            unbroken += cluster.advance;
+            true
+        });
+        if let Some(last) = word {
+            visit(last);
+        }
+        // The clusters past the limit are left, in the run they are in.
+        self.back = back;
+        if self.front < self.back
+            && let Some(run) = self.run
+            && self.front >= run.end
+        {
+            self.run = self.shaped.run_records_from(run.number + 1, self.front);
+        }
+        PlainWords { end, unbroken }
     }
 }
