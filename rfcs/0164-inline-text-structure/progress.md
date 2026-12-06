@@ -310,3 +310,45 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 
 六頁時間的幾何平均 +0.5%，兩個 suite +1.0%，記憶體沒變。`line-layout` 的 2.5% 每一輪都有：算法沒變，是拆開的函式沒有被編回同一個。把文字的三個函式（`handle_text`、`take_stretch`、`take_cluster`，各只有一個呼叫的地方）標成 `#[inline(always)]` 之後，對標之前（`6755b517`，三頁、5 輪）：`line-layout` 1586.7 → 1604.3 runs/s（快 1.1%）、`japanese-kokoro-insert` 26.3 → 26.0 ms（-1.1%）、`ArabicLineLayout` 831.7 → 832.5（+0.1%）。`line-layout` 還差前一步約 1.2%，照「已決定的事項」第 4 條不當場追，整份做完對 `main` 一起看。
 
+## 準備內容的時間在哪（2026-12-06）
+
+4a 之後、4b 之前查的（「已決定的事項」第 7 條）。在 `InlineContent::new` 的每一步和 shaper 裡加暫時的計時（量完還原，沒有 commit），`bench.py speedometer --browser machopo --single-process --iterations 4` 跑一次；每個 process 的前 20 次和之後分開算。數字含計時本身的成本（每個計時點約 40 ns），是比例。
+
+**前 20 次之後，合計 341 ms（44624 份行內內容，平均每份 59 bytes 的文字）**：
+
+| 步驟 | 時間 | 佔比 |
+| --- | --- | --- |
+| shaping（`shape_with_line_breaks`） | 130.9 ms | 38.3% |
+| 找字型（`resolve_css_families`） | 99.2 ms | 29.1% |
+| 收集的前半（元素、對齊、hyphen） | 27.7 ms | 8.1% |
+| span 和每個字元的樣式 | 27.5 ms | 8.1% |
+| 收合空白 | 25.9 ms | 7.6% |
+| `InlineLayout::new` | 16.2 ms | 4.8% |
+| 找文字要的 fallback 字型 | 6.2 ms | 1.8% |
+| 併成 `PreparedItem` | 4.2 ms | 1.2% |
+| 插入 bidi 控制字元 | 2.1 ms | 0.6% |
+
+**找字型是一次性的成本，不是每次都付的。** 一份查過的字型清單每次約 50 ns（128482 次合計不到 7 ms）；把 CSS 的清單轉成 `text` 的型別另外 7.9 ms，建 span 時再轉一次 8.7 ms。沒查過的清單 37 次、237 ms，平均一次 6.4 ms（從 Browser 載入字型），每個 process 30–60 ms，有些落在前 20 次之後（頁面後來才用到的字型），所以先前算成「穩定狀態的 18%」的找字型大部分其實是它。真正每次都付的約 4%（兩次轉換加查表）。它只落在每個 suite 的第一輪，不影響 Speedometer 的中位數；影響的是頁面第一次顯示文字的時間，不在這份 RFC 的範圍。
+
+**shaping 的時間集中在 Editor-TipTap，而且大部分是重做。** 各 process 的 shaping：TodoMVC 的各 1–5 ms、兩個 NewsSite 各約 9 ms、Editor-CodeMirror 2.8 ms、Editor-TipTap 72.5 ms。shaping 的快取（`text` 的 `shape/cache.rs`）的上限是累計 2^18 個字元，超過就整個清空；TipTap 一輪 shaping 約 46 萬個字元，四輪清空了 6 次：
+
+| Editor-TipTap（4 輪） | 次數 | 文字 |
+| --- | --- | --- |
+| 快取沒中 | 1949 | 1.85 MB |
+| 其中先前 shaping 過、被清空丟掉的 | 1419 | 1.36 MB |
+
+其他 suite 都沒有清空過（重做的不到幾 KB，是字型載入時整個清掉的）。沒中的時候，時間在把字一個個從字的快取拿回來（61 萬個字合計約 68 ms，一個字約 105 ns）和 harfrust（2.7 萬個字，18.7 ms），分析 14.4 ms、切段 6.6 ms。
+
+**實驗：上限調到碰不到（2^21），對 `8cdc87c5`，9 輪**（只為了知道有多少，沒有 commit）：
+
+| Suite | 之前 | 上限調大 | 差 | 記憶體 |
+| --- | --- | --- | --- | --- |
+| Editor-TipTap | 50.6 ms | 37.5 ms | -25.9% | 405 → 398 MB |
+| Editor-CodeMirror | 19.9 ms | 19.6 ms | -1.5% | 384 → 384 MB |
+| NewsSite-Next | 67.6 ms | 66.9 ms | -1.0% | 463 → 452 MB |
+| TodoMVC-Preact-Complex-DOM | 15.1 ms | 15.2 ms | +0.7% | 496 → 484 MB |
+
+TipTap 少 13.1 ms，是先前量到我們和 Chrome 在文字上差的 18 ms（62.8 對 44.8）的大半。
+
+**對照 Blink**：`NGShapeCache` 每個字型一個，只放 30 個字元以內的文字，最多 2048 筆，滿了就不再放新的（不清空，放進去的繼續用），記憶體吃緊時才整個丟掉；長的文字不進全域的快取，靠 block 上一次的 `InlineNodeData` 重用（`ReusingTextShaper`）。也就是它沒有「滿了就把還在用的全丟掉」這件事。
+
