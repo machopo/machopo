@@ -26,7 +26,7 @@
 | 4b. 不換行的樣式也一段一段拿 | ✅ | 2026-12-07 |
 | 5a. 文字的 item 是一段樣式（只動 `layout`） | ✅ | 2026-12-07 |
 | 5b-1. 一片文字的 metrics 是樣式的第一個可用字型的（fragment 照舊一個字型一片） | ✅ | 2026-12-07 |
-| 5b-2. 一個 item 一片 fragment，裡面可以有幾種字型 | | |
+| 5b-2. 一個 item 一片 fragment，裡面可以有幾種字型 | ✅ | 2026-12-07 |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 長文走字詞快取 | | |
 | 8. 檔案照階段分 | | |
@@ -44,6 +44,7 @@
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
 | 文字的 item 是一段樣式；斷行和量內容寬度不照 byte 查每個 cluster 的樣式，也不換算 item 和 run 的編號 | `rg 'text_items_end|StyleCursor|char_styles' crates/layout/src/inline.rs` 沒有結果；`TextStyles` 只有 `push` 和 `push_run`；`mutants-items.toml` 的 25 條 |
 | 一片文字的 ascent、descent 和裝飾線的 metrics 是樣式的第一個可用字型的，不看畫它的字型 | `InlineLayout::text_metrics` 是 `layout` 裡唯一替文字 fragment 選 metrics 的地方（省略號和軟連字號的 hyphen 不經過 `InlineLayout`，在 `substitute_fragment` 照同樣的規則）；`mutants-metrics.toml` 的 5 條 |
+| 一行裡一個 item 的文字是一片 fragment，裡面可以有幾種字型；讀 fragment 的地方不假設一片一個字型 | `rg '\.font\(\)|\.embolden\(\)|\.skew\(\)|\.variations\(\)' crates/layout/src crates/paint/src` 沒有對 `TextFragment` 的呼叫（它沒有這些方法了；字型經 `font_runs` 和 `for_each_visible_glyph_in_its_font` 讀）；`mutants-fragments.toml` 的 36 條 |
 | 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
 
 ## 做過的檢查
@@ -825,4 +826,33 @@ Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範
 | 六頁的幾何平均 | | | 0.996 |
 
 peak memory −1.9% 到 +2.3%。
+
+## 5b-2：一個 item 一片 fragment（2026-12-07）
+
+對 `d2018e35`。「已決定的事項」第 14 條的第二步。
+
+做了什麼：
+
+- 行裡的片段（`CommittedSlice::Text`）不在 shaped run 的交界切：同樣式、同 bidi level、接得上的 cluster 都在同一片。建行時一片的寬度是它每個 run 的那一段加起來（一個 run 問一次 `stretch`），`LaidOutGlyphRun` 和 `TextFragment` 的 `GlyphSpan` 跨它的幾個 run。
+- `text` 加 `ShapedText::run_parts`（一段 cluster 一個 run 一個 run 給，可以從兩頭走）和 `GlyphSpan::for_each_part`（照畫的順序，從右到左時最後一個 run 先）。既有的 `for_each_glyph`、`clusters`、`byte_range` 本來就讀得了跨 run 的範圍（glyph 紀錄是一個平的陣列），沒有改。
+- `SharedTextRun` 從「一個 shaped run、一個樣式一份」改成「一段文字（一個 brush）一份」：樣式、文字來源、主要字型的 metrics 一份；字型、合成的粗體和斜體、variations、空白的寬度是 `RunFont`，這段文字落在的每個 shaped run 一個（`font_of`）。`InlineContent` 留著的表從以 (run, brush) 為鍵的 hash map 變成照 brush 排的陣列。
+- `TextFragment` 拿掉 `font()`、`embolden()`、`skew()`、`variations()`；字型經 `for_each_visible_glyph_in_its_font`（每個看得到的 glyph 帶它的字型）和 `font_runs()`（每種字型一段：幾個 glyph、多寬；相鄰、畫法相同的 run 併成一段，沒有 glyph 的 run 不算）讀。
+- `paint` 的 `text_run`：一片的 glyph 照字型分成幾個 `DrawGlyphs`（相鄰、畫法相同的併成一個），陰影、選取外的裁切、選取的疊圖各自對每個 op 做；裝飾線照舊一片一組。DevTools 的 `platform_fonts` 照 `font_runs` 數。`paint` 多依賴 `smallvec`（一片幾乎都只有一種字型，不為它配置）。
+- 沒有改的：`text-overflow` 的省略（藏的是整片裡第幾個 glyph 起、第幾個之前，和字型無關）、hit test、游標、選取的矩形、`text_rects`、scroll anchoring、裝飾線的位置。行尾選取框的寬度照舊是行尾那段文字的字型的空白寬（片裡邏輯順序最後一個 run 的）。
+
+看得到的改變（原本說這一步畫面不應該再變，有兩處變了）：
+
+- 同一個樣式、同一個方向、混了 fallback 字型的文字，現在是一片：`getClientRects()` 一行一個矩形（原本每換一次字型一個），底線和刪除線一條（原本每片一條，接在一起）。點線和虛線因此不同：間隔照一條線的長度調整（Blink 的 `DashEffectFromStrokeStyle`），原本每個字型的片各自從頭排，現在整段連續。
+- WPT 的 `css/css-text-decor/text-decoration-dotted-001.html` 從通過變成失敗，標成預期失敗（`.ini` 寫了原因）。它的測試頁是「foo + 希伯來文 + baz」（方向換兩次，三片），參考頁用 `bidi-override` 把同樣的字排成一個方向（現在是一片）；要通過得把一個 decorating box 的點線當成一條畫。原本通過是碰巧：參考頁的三種字型剛好也切成三片，切在同樣的地方。wpt.fyi 上 Chrome 158 和 Safari 27.2 也失敗，Firefox 161 通過（2026-12-07 查，revision `7901dcf618`）。記進 `docs/limitations.md`。
+
+測試：
+
+- `text`：`a_range_is_read_a_run_at_a_time`（四個 run 的文字，各種頭尾落點的範圍從兩頭讀；兩個 run 的 span 從左、從右的 part 順序，各 part 的 glyph 接起來等於整段的）。
+- `layout` 單元測試：`a_stretch_goes_on_through_the_runs_of_its_item` 最後一段改成「一個 item 在一行是一片，跨四個 run，寬度是它們加起來」；`text_fragments_are_compared_by_value` 加 `first_run`、`fonts` 和 `RunFont` 的每個欄位。
+- `layout` 整合測試：`a_run_of_text_has_the_fonts_that_draw_it_in_the_order_they_are_drawn`（Ahem + Lato 一片三段字型，glyph 和 cluster 的 x；`bidi-override` 從右到左時字型和 glyph 的順序反過來；同一個字型的兩個 script 是一段）、`a_run_of_text_ends_where_its_direction_does`、`a_run_s_glyphs_are_counted_in_the_font_that_drew_them`（DevTools）；`text_fragments_share_what_their_run_and_style_give` 的最後一段改成一片、兩種字型、共用的紀錄做一份，行尾的空白是第二種字型的；`a_text_is_measured_with_its_style_s_first_font_whatever_draws_it` 改成一片。讀單一字型的測試改用測試的 `font_of`（斷言只有一種字型）。
+- `paint` 整合測試：`a_run_of_text_is_drawn_a_font_at_a_time`（三個 op、各自的 glyph、位置接續；同一個字型的兩個 run 一個 op；`text-overflow` 切在第二種字型裡）；`a_fallback_font_s_text_is_decorated_as_its_style_s_first_font_s` 改成一條底線、一條刪除線，和整段一樣長。
+- `cargo test -p text -p layout -p paint`：`text` 53 + 114、`layout` 67 + 515、`paint` 9 + 314，全過。
+- `mutants-fragments.toml`：36 條，36 條抓到。第一次跑漏了 2 條，各補一個測試：「片段跨到另一個 bidi level」（原本靠「同一個 run」的條件擋住，測試字型的 glyph 都是方塊，順序反了看不出來；補 `a_run_of_text_ends_where_its_direction_does`，看 cluster 的順序）和「DevTools 把一片的 glyph 都算在第一個字型」（補 `a_run_s_glyphs_are_counted_in_the_font_that_drew_them`）。沒有寫成 mutant 的：共用紀錄涵蓋的 run 範圍取大了（從第 0 個 run 起、或到文字結尾）結果一樣，只是多做幾個 `RunFont`；`for_each_visible_glyph_in_its_font` 裡「這個 part 之前已經超過要藏的地方就不讀」是省事的提早結束；建行的迴圈不前進會跑到逾時。
+- `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt`（和 5b-1 同樣的 14 個目錄）：22099 個檢查，1 個非預期（上面那個），標成預期失敗後 `css/css-text-decor` 1355 個檢查 0 個非預期。
+- 第 5 段做完：`cargo test --workspace`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 七項。
 

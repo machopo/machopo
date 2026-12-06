@@ -474,11 +474,96 @@ fn a_fallback_font_s_text_is_decorated_as_its_style_s_first_font_s() {
     ));
     assert_eq!(ahem.len(), 2);
     assert_ne!(ahem, lato);
-    let mixed = lines(&format!(
-        "<div style='font-family: Ahem, Lato; {decorations}'>X\u{20AC}X</div>"
-    ));
-    // Three runs, each underlined and then struck through.
-    assert_eq!(mixed, [ahem.clone(), ahem.clone(), ahem].concat());
+    let html = format!("<div style='font-family: Ahem, Lato; {decorations}'>X\u{20AC}X</div>");
+    // One run of the text: one line under it and one through it, as long
+    // as all of it.
+    assert_eq!(lines(&html), ahem);
+    let widths: Vec<f32> = decoration_ops(&html)
+        .iter()
+        .map(|op| rect_op(op).0.width)
+        .collect();
+    // To where the last `X`, after the euro sign, ends.
+    let end = text_ops(&html)[2].2[0] + 20.0;
+    assert!(end > 40.0);
+    // A line's ends are at whole pixels.
+    assert_eq!(widths, [end.round(), end.round()]);
+}
+
+/// The glyphs `html`'s text draws, in paint order: each op's font (its
+/// data's id), its glyphs and where each is drawn from across.
+fn text_ops(html: &str) -> Vec<(u64, Vec<u16>, Vec<f32>)> {
+    paint_html(&format!(
+        "<style>html, body {{ margin: 0 }} div {{ font: 20px/1 Ahem }}</style>{html}"
+    ))
+    .items
+    .iter()
+    .filter(|item| item.kind == DisplayItemKind::Text)
+    .map(|item| match &item.op {
+        PaintOp::DrawGlyphs {
+            font,
+            glyphs,
+            positions,
+            ..
+        } => (
+            font.id,
+            glyphs.to_vec(),
+            positions.iter().map(|at| at.x).collect(),
+        ),
+        op => panic!("{op:?}"),
+    })
+    .collect()
+}
+
+/// A run of text is drawn a font at a time: the glyphs of each stretch of
+/// it in one font are one op, in the order they are drawn, each from where
+/// the one before it ended (Blink's `ShapeResultBloberizer` makes a blob
+/// run for each font).
+#[test]
+fn a_run_of_text_is_drawn_a_font_at_a_time() {
+    // Ahem has no euro sign: Lato draws it.
+    let x = text_ops("<div>X</div>");
+    let euro = text_ops("<div style='font-family: Lato'>\u{20AC}</div>");
+    let mixed = text_ops("<div style='font-family: Ahem, Lato'>XX\u{20AC}\u{20AC}X</div>");
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[0].0, mixed[2].0);
+    assert_ne!(mixed[0].0, mixed[1].0);
+    let glyphs: Vec<&[u16]> = mixed.iter().map(|op| &op.1[..]).collect();
+    let (x_glyph, euro_glyph) = (x[0].1[0], euro[0].1[0]);
+    assert_eq!(
+        glyphs,
+        [
+            &[x_glyph, x_glyph][..],
+            &[euro_glyph, euro_glyph],
+            &[x_glyph]
+        ]
+    );
+    // A euro sign is as wide in the run as on its own.
+    let wide = text_ops("<div style='font-family: Lato'>\u{20AC}\u{20AC}</div>")[0].2[1];
+    assert!(wide > 0.0 && wide != 20.0);
+    assert_eq!(mixed[0].2, [0.0, 20.0]);
+    assert_eq!(mixed[1].2, [40.0, 40.0 + wide]);
+    assert_eq!(mixed[2].2, [40.0 + 2.0 * wide]);
+
+    // Two scripts in one font are two shaped runs, drawn as one.
+    let scripts = text_ops("<div style='font-family: Lato'>ab\u{0436}\u{0437}</div>");
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0].1.len(), 4);
+
+    // What `text-overflow` hides is hidden whatever font it is in: the
+    // line is cut in the second font's glyphs, and the ellipsis follows.
+    let cut = text_ops(
+        "<div style='font-family: Ahem, Lato; width: 80px; white-space: nowrap; \
+                     overflow: hidden; text-overflow: ellipsis'>XX\u{20AC}\u{20AC}XXXX</div>",
+    );
+    let glyphs: Vec<usize> = cut.iter().map(|op| op.1.len()).collect();
+    assert_eq!(
+        glyphs,
+        [2, 1, 1],
+        "two of Ahem's, a euro sign, the ellipsis"
+    );
+    assert_eq!(cut[1].1, [euro_glyph]);
+    assert_ne!(cut[1].0, cut[0].0);
+    assert_eq!(cut[2].2, [40.0 + wide]);
 }
 
 /// Where Blink puts each line (`TextDecorationOffset`, in Ahem's 16px of

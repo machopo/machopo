@@ -22,6 +22,7 @@ compositor_paint.workspace = true
 gfx.workspace = true
 kurbo.workspace = true
 layout.workspace = true
+smallvec.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
 

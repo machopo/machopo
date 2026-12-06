@@ -1,10 +1,11 @@
 //! How a shaped text is read: a cluster at a position, the clusters of a
 //! range, and what the text says of a run's start and a byte's direction.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use text::{
-    AnalysisOptions, BaseDirection, Cluster, ClusterPosition, FontContext, FontFamily,
+    AnalysisOptions, BaseDirection, Cluster, ClusterPosition, FontContext, FontFamily, GlyphSpan,
     PlainCluster, PlainEnd, RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStyle, ShapedText,
 };
 
@@ -628,5 +629,76 @@ fn a_plain_cluster_inside_a_grapheme_cluster_starts_none() {
         let starts: Vec<bool> = seen.iter().map(|c| c.is_grapheme_start).collect();
         assert_eq!(starts, [true, false, false]);
         assert!(seen.iter().all(|c| !c.breaks_before));
+    }
+}
+
+/// A range of clusters is read a run at a time: each run that has some of
+/// them with those, from either end; and a span's parts, in the order they
+/// are drawn, have the span's glyphs between them.
+#[test]
+fn a_range_is_read_a_run_at_a_time() {
+    // Latin, Hebrew, a space and Latin: four runs.
+    let shaped = shape("Ahem", "ab \u{05D0}\u{05D1} cd", AnalysisOptions::default());
+    let parts = |range: Range<usize>| -> Vec<(usize, Range<usize>)> {
+        let range = shaped.position_at(range.start)..shaped.position_at(range.end);
+        let parts: Vec<_> = shaped.run_parts(&range).collect();
+        // The same from the end.
+        let mut back: Vec<_> = shaped.run_parts(&range).rev().collect();
+        back.reverse();
+        assert_eq!(parts, back);
+        // Each is of its run's clusters alone, and they are the range's.
+        let mut clusters = Vec::new();
+        for (run, part) in &parts {
+            for cluster in shaped.clusters(part.clone()) {
+                assert_eq!(cluster.run(), *run);
+                clusters.push(cluster.byte_range());
+            }
+        }
+        let whole: Vec<_> = shaped
+            .clusters(range)
+            .map(|cluster| cluster.byte_range())
+            .collect();
+        assert_eq!(clusters, whole);
+        parts
+            .into_iter()
+            .map(|(run, part)| (run, part.start.byte()..part.end.byte()))
+            .collect()
+    };
+    assert_eq!(parts(0..10), [(0, 0..3), (1, 3..7), (2, 7..8), (3, 8..10)]);
+    // From inside a run to inside another; to a run's end, and from one's
+    // start; of one run, and of none.
+    assert_eq!(parts(1..9), [(0, 1..3), (1, 3..7), (2, 7..8), (3, 8..9)]);
+    assert_eq!(parts(2..7), [(0, 2..3), (1, 3..7)]);
+    assert_eq!(parts(3..8), [(1, 3..7), (2, 7..8)]);
+    assert_eq!(parts(5..7), [(1, 5..7)]);
+    assert_eq!(parts(8..9), [(3, 8..9)]);
+    assert_eq!(parts(3..3), []);
+    assert_eq!(parts(10..10), []);
+
+    // A span of runs in one direction: its parts in the order they are
+    // drawn, the last run's first from right to left.
+    for (text, rtl) in [
+        ("ab\u{05D0}\u{05D1}", false),
+        ("\u{05D0}\u{05D1}\u{0627}\u{0628}", true),
+    ] {
+        let shaped = shape("Ahem", text, AnalysisOptions::default());
+        assert_eq!(shaped.runs.len(), 2, "{text}");
+        let span = GlyphSpan {
+            run_index: 0,
+            // Not the first cluster, nor the last.
+            cluster_range: shaped.position_at(1)..shaped.position_at(text.len() - 1),
+            is_rtl: rtl,
+            spacing: RunSpacing::default(),
+        };
+        let mut runs = Vec::new();
+        let mut glyphs = Vec::new();
+        span.for_each_part(&shaped, |part| {
+            assert_eq!(part.is_rtl, rtl);
+            runs.push(part.run_index);
+            glyphs.extend(part.glyphs(&shaped));
+        });
+        assert_eq!(runs, if rtl { [1, 0] } else { [0, 1] }, "{text}");
+        assert!(glyphs.len() >= 2, "{text}");
+        assert_eq!(glyphs, span.glyphs(&shaped), "{text}");
     }
 }

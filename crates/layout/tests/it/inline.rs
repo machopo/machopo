@@ -8,7 +8,7 @@ use dom::{QualifiedName, names};
 use gfx::{NodeId, PointF, RectF, SizeF};
 use layout::{BoxFragment, BoxRole, LineEndKind};
 
-use crate::page::{Page, VIEWPORT};
+use crate::page::{Page, VIEWPORT, font_of};
 
 fn lay_out(html: &str) -> Arc<BoxFragment> {
     lay_out_counting(html).0
@@ -664,7 +664,7 @@ fn bold_is_synthesized_on_a_lighter_face() {
         fragment
             .lines
             .iter()
-            .flat_map(|l| l.runs.iter().map(|r| r.embolden()))
+            .flat_map(|l| l.runs.iter().map(|r| font_of(r).embolden))
             .chain(fragment.children.iter().flat_map(|c| embolden(&c.fragment)))
             .collect()
     }

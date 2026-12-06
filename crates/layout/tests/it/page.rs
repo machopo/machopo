@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use dom::{Cx, Dom, LayoutTreeFlags, LocalToken, NodeKind, NodeRef, NodeRoot, QualName};
 use gfx::{NodeId, PointF, RectF, SizeF};
-use layout::{BoxFragment, BoxTree, BoxTreeUpdate, LayoutUpdate, TextContext};
+use layout::{
+    BoxFragment, BoxTree, BoxTreeUpdate, LayoutUpdate, RunFont, TextContext, TextFragment,
+};
 use style::StyleEngine;
 
 pub const VIEWPORT: SizeF = SizeF::new(800.0, 600.0);
@@ -16,6 +18,14 @@ pub const VIEWPORT: SizeF = SizeF::new(800.0, 600.0);
 /// The URL a page's images resolve against, once [`Page::request_images`]
 /// gave it a window.
 pub const BASE_URL: &str = "https://example.test/";
+
+/// The font `run` is drawn in, which is one: what a test of a text in one
+/// font asks.
+pub fn font_of(run: &TextFragment) -> &RunFont {
+    let fonts = run.font_runs();
+    assert_eq!(fonts.len(), 1, "{fonts:?}");
+    fonts[0].font
+}
 
 pub fn r(x: f32, y: f32, w: f32, h: f32) -> RectF {
     RectF::new(x, y, w, h)

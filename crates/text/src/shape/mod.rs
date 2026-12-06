@@ -10,7 +10,7 @@ pub mod words;
 
 pub use self::positions::{LineRoom, PlainStretch, StretchPlace, sums_apart};
 pub use self::read::{
-    Cluster, ClusterPosition, Clusters, PlainCluster, PlainEnd, RunStart, Stretch,
+    Cluster, ClusterPosition, Clusters, PlainCluster, PlainEnd, RunParts, RunStart, Stretch,
 };
 
 use std::ops::Range;
@@ -543,10 +543,12 @@ pub struct SpanCluster {
     pub is_rtl: bool,
 }
 
-/// A zero-copy slice of a [`ShapedRun`] within an [`Arc<ShapedText>`] (Blink's
-/// `ShapeResultView`).
+/// A zero-copy slice of an [`Arc<ShapedText>`] (Blink's `ShapeResultView`):
+/// clusters of one run, or of runs one after another in one direction, each
+/// in its own font ([`Self::for_each_part`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlyphSpan {
+    /// The run its first cluster is in.
     pub run_index: usize,
     pub cluster_range: Range<ClusterPosition>,
     pub is_rtl: bool,
@@ -554,13 +556,34 @@ pub struct GlyphSpan {
 }
 
 impl GlyphSpan {
-    /// The underlying [`ShapedRun`].
+    /// The [`ShapedRun`] its first cluster is in: its run, when it is of
+    /// one.
     #[inline]
     pub fn run<'a>(&self, shaped: &'a ShapedText) -> &'a ShapedRun {
         &shaped.runs[self.run_index]
     }
 
-    /// The font selected for this span's run.
+    /// Gives `f` the span a run at a time, in visual left-to-right order:
+    /// each part is of one run, so in one font, and the parts' glyphs one
+    /// after another are the span's. A span of one run is its own part.
+    pub fn for_each_part(&self, shaped: &ShapedText, mut f: impl FnMut(GlyphSpan)) {
+        let parts = shaped.run_parts(&self.cluster_range);
+        let mut each = |(run_index, cluster_range): (usize, Range<ClusterPosition>)| {
+            f(GlyphSpan {
+                run_index,
+                cluster_range,
+                is_rtl: self.is_rtl,
+                spacing: self.spacing,
+            });
+        };
+        if self.is_rtl {
+            parts.rev().for_each(&mut each);
+        } else {
+            parts.for_each(&mut each);
+        }
+    }
+
+    /// The font selected for the run its first cluster is in.
     #[inline]
     pub fn font<'a>(&self, shaped: &'a ShapedText) -> &'a SelectedFont {
         &shaped.fonts[self.run(shaped).font_index]

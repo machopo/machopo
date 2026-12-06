@@ -179,8 +179,14 @@
 5b：一個 item 一片 fragment。
 
 - 一行裡一個 item 的文字是一片 fragment，裡面可以有幾個字型的 run（Blink 的 `ShapeResultView` 有幾個 `RunInfoPart`）。`paint` 畫一片 fragment 時照字型分幾次畫。
-- 盤點過的範圍（2026-12-07）：一片一個字型的假設在 `SharedTextRun`（字型、合成粗體和斜體、variations、ascent、descent、底線和刪除線的位置和粗細、空白的寬度）、`GlyphSpan`、`LaidOutGlyphRun`、`CommittedSlice::Text`、建行時照樣式切 fragment 的那段、`paint` 畫一片 fragment 出一個 `DrawGlyphs`、裝飾線讀 fragment 的字型 metrics、省略號記的「從第幾個 glyph 起不畫」、DevTools 照 fragment 數字型。hit test、游標、選取、`text_rects`、scroll anchoring 只用 x、cluster 和一組 ascent／descent，結構上不依賴字型。
 - 一片的 ascent、descent 和裝飾線的 metrics 用樣式的主要字型（「已決定的事項」第 14 條）。分兩步：5b-1 只換 metrics 的來源，fragment 照舊一個字型一片；5b-2 把一個 item 的文字併成一片。
+- 做出來的結構（5b-2）：
+  - 行裡的片段（`CommittedSlice::Text`）和 `LaidOutGlyphRun` 是「一個 item 在這一行的 cluster」，同樣式、同 bidi level、接得上的就併，不在 run 的交界切。`GlyphSpan` 的範圍可以跨同一個方向的幾個 run。
+  - `text` 加「一段 cluster 一個 run 一個 run 讀」（`ShapedText::run_parts`、`GlyphSpan::for_each_part`）：要照字型分開的地方問它。既有的讀法（glyph、cluster、byte 範圍）本來就能讀跨 run 的範圍。
+  - fragment 共用的資料（`SharedTextRun`）從「一個 shaped run、一個樣式一份」改成「一段文字（一個樣式）一份」：樣式層的（樣式、文字來源、主要字型的 metrics）一份，字型層的（字型、合成的粗體和斜體、variations、空白的寬度）是 `RunFont`，這段文字落在的每個 shaped run 一個。fragment 照舊拿一個計數的指標。
+  - 讀 fragment 的地方：`paint` 照字型把 glyph 分成幾個 `DrawGlyphs`（相鄰、畫法相同的字型併成一個，所以同一個字型、不同 script 的兩個 run 現在是一個 op）；DevTools 數字型照 `font_runs`。裝飾線、選取、hit test、游標、`text_rects`、scroll anchoring 只用 x、cluster 和一組 ascent／descent，程式沒改。
+  - 省略號和選取怎麼對到幾個字型的 glyph：`text-overflow` 藏的是「第幾個 glyph 起、第幾個之前」，照整片畫的順序數，和字型無關，所以沒有改；選取的疊圖是把每個字型的 op 各自裁到選取的矩形、換顏色再畫一次。
+  - 行尾選取框的寬度（一個空白）照舊用行尾那段文字的字型：片裡邏輯順序最後一個 run 的。Blink 用樣式的主要字型的空白寬；這裡不改，不在這一段決定的範圍內。
 
 ### 第 6 段：交給 shaping 的樣式是範圍
 

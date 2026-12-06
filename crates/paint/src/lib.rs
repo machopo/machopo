@@ -61,9 +61,10 @@ use gfx::{
     Transform,
 };
 use layout::{
-    BoxFragment, BoxRole, CollapsedBorders, InlineBoxFragment, LineEndKind, LineFragment,
+    BoxFragment, BoxRole, CollapsedBorders, InlineBoxFragment, LineEndKind, LineFragment, RunFont,
     TextFragment,
 };
+use smallvec::SmallVec;
 
 pub use background::{
     BackgroundImages, Caret, CaretPosition, RemoteFramePaint, SelectionColors, TextSelection,
@@ -3235,19 +3236,29 @@ impl Painter<'_> {
         let exact = origin.y + run.baseline;
         let baseline = snap_to(exact, dsf);
         let shift = baseline - exact;
-        // Placed from the shaped text the run is a span of.
+        // Placed from the shaped text the run is a span of, with where
+        // each stretch of them in one font ends: a run is of one style, in
+        // the fonts that have its characters.
         let (ids, positions) = (&mut self.glyph_ids, &mut self.glyph_positions);
         ids.clear();
         positions.clear();
-        run.for_each_visible_glyph(|id, at| {
+        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
+        run.for_each_visible_glyph_in_its_font(|font, id, at| {
             ids.push(glyph_id(id));
             positions.push(PointF::new(origin.x + at.x, origin.y + at.y + shift));
+            match fonts.last_mut() {
+                // The same font drawn the same: one shaped run's, or the
+                // next's (a run ends where the script changes too).
+                Some((last, end)) if std::ptr::eq(*last, font) || **last == *font => {
+                    *last = font;
+                    *end = ids.len();
+                }
+                _ => fonts.push((font, ids.len())),
+            }
         });
         if ids.is_empty() {
             return;
         }
-        let (ids, positions): (Arc<[u16]>, Arc<[PointF]>) =
-            (Arc::from(&ids[..]), Arc::from(&positions[..]));
         let x = origin.x + run.x + run.visible_start;
         let place = (x, baseline - run.ascent(), run.visible_advance);
         let decorations = style.rare_inherited.applied_text_decorations.clone();
@@ -3276,32 +3287,35 @@ impl Painter<'_> {
             run.visible_advance + 2.0 * across,
             run.ascent() + run.descent() + 2.0 * up,
         );
-        let glyphs = (
-            PaintOp::DrawGlyphs {
-                font: run.font().clone(),
-                size,
-                glyphs: ids,
-                positions,
-                rotations: Arc::default(),
-                flags: PaintFlags::fill(style.resolve(&style.rare_inherited.text_fill_color)),
-                embolden: run.embolden(),
-                skew: run.skew(),
-                variations: run.variations().clone(),
-                bounds,
-            },
-            bounds,
-        );
+        // Each font's glyphs, in the order they are drawn (Blink's
+        // `ShapeResultBloberizer` makes a blob run for each font).
+        let fill = style.resolve(&style.rare_inherited.text_fill_color);
+        let mut start = 0;
+        let glyphs: SmallVec<[(PaintOp, RectF); 1]> = fonts
+            .iter()
+            .map(|&(font, end)| {
+                let of = start..end;
+                start = end;
+                let op = PaintOp::DrawGlyphs {
+                    font: font.font.clone(),
+                    size,
+                    glyphs: Arc::from(&ids[of.clone()]),
+                    positions: Arc::from(&positions[of]),
+                    rotations: Arc::default(),
+                    flags: PaintFlags::fill(fill),
+                    embolden: font.embolden,
+                    skew: font.skew,
+                    variations: font.variations.clone(),
+                    bounds,
+                };
+                (op, bounds)
+            })
+            .collect();
 
         let item = (client, state);
         let selected = self.selected(run, line, origin);
         let shadows = &style.rare_inherited.text_shadow;
-        self.text_shadows(
-            item,
-            DisplayItemKind::Text,
-            std::slice::from_ref(&glyphs),
-            shadows,
-            &style.color,
-        );
+        self.text_shadows(item, DisplayItemKind::Text, &glyphs, shadows, &style.color);
         self.text_shadows(
             item,
             DisplayItemKind::TextDecoration,
@@ -3318,16 +3332,17 @@ impl Painter<'_> {
             self.text_item_outside(item, kind, op, visual_rect, visual_rect, outside);
         }
         // Drawn again over the selection, in its color.
-        let (glyphs, visual_rect) = glyphs;
         let selected_glyphs = outside.is_some().then(|| glyphs.clone());
-        self.text_item_outside(
-            item,
-            DisplayItemKind::Text,
-            glyphs,
-            visual_rect,
-            bounds,
-            outside,
-        );
+        for (op, visual_rect) in glyphs {
+            self.text_item_outside(
+                item,
+                DisplayItemKind::Text,
+                op,
+                visual_rect,
+                bounds,
+                outside,
+            );
+        }
         self.text_shadows(
             item,
             DisplayItemKind::TextDecoration,
@@ -3395,22 +3410,21 @@ impl Painter<'_> {
                 .chain(lines(text_decoration::Line::Over))
                 .collect();
             let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
-            let mut text = selected_glyphs.expect("kept for the selection");
-            if let PaintOp::DrawGlyphs { flags, .. } = &mut text {
-                *flags = PaintFlags::fill(selected_text_srgb);
-            }
-            let text = (clipped(&text, rect.x, rect.right(), bounds), visual_rect);
+            let text: Vec<(PaintOp, RectF)> = selected_glyphs
+                .expect("kept for the selection")
+                .into_iter()
+                .map(|(mut text, visual_rect)| {
+                    if let PaintOp::DrawGlyphs { flags, .. } = &mut text {
+                        *flags = PaintFlags::fill(selected_text_srgb);
+                    }
+                    (clipped(&text, rect.x, rect.right(), bounds), visual_rect)
+                })
+                .collect();
             let shadows = highlight.map_or(&[][..], |highlight| &highlight.text_shadow[..]);
-            self.text_shadows(
-                item,
-                DisplayItemKind::Text,
-                std::slice::from_ref(&text),
-                shadows,
-                &selected.text,
-            );
+            self.text_shadows(item, DisplayItemKind::Text, &text, shadows, &selected.text);
             for (kind, ops) in [
                 (DisplayItemKind::TextDecoration, under_over),
-                (DisplayItemKind::Text, vec![text]),
+                (DisplayItemKind::Text, text),
                 (DisplayItemKind::TextDecoration, through),
             ] {
                 if kind == DisplayItemKind::TextDecoration {

@@ -9,7 +9,7 @@
 
 use layout::{BoxFragment, TextContext, TextFragment};
 
-use crate::page::Page;
+use crate::page::{Page, font_of};
 
 /// A font of WPT's `css/css-fonts/support/fonts/`.
 fn wpt_font(name: &str) -> Vec<u8> {
@@ -197,7 +197,7 @@ fn synthesis() {
     );
     let synthesized: Vec<(bool, bool)> = runs
         .iter()
-        .map(|run| (run.embolden(), run.skew() != 0.0))
+        .map(|run| (font_of(run).embolden, font_of(run).skew != 0.0))
         .collect();
     assert_eq!(synthesized, [(true, true), (false, false), (false, true)]);
 }
@@ -249,7 +249,7 @@ fn stretch_picks_the_width() {
         ),
         &fonts,
     );
-    let ids: Vec<u64> = runs.iter().map(|run| run.font().id).collect();
+    let ids: Vec<u64> = runs.iter().map(|run| font_of(run).font.id).collect();
     assert_ne!(ids[0], ids[1]);
     assert_ne!(ids[0], ids[2]);
     assert_ne!(ids[1], ids[2]);
@@ -260,7 +260,7 @@ fn stretch_picks_the_width() {
         ),
         &fonts,
     );
-    assert_ne!(spans[1].font().id, spans[0].font().id);
+    assert_ne!(font_of(&spans[1]).font.id, font_of(&spans[0]).font.id);
 }
 
 /// A variable font's axes, as the glyphs are drawn at: `wght` for the
@@ -284,7 +284,8 @@ fn a_variable_fonts_axes() {
         &["RobotoExtremo-VF.subset.ttf"],
     );
     let axis = |run: &TextFragment, tag: &[u8; 4]| {
-        run.variations()
+        font_of(run)
+            .variations
             .iter()
             .find(|v| &v.tag == tag)
             .map(|v| v.value)
@@ -294,7 +295,7 @@ fn a_variable_fonts_axes() {
     assert_eq!(axis(&runs[2], b"wght"), Some(300.0), "the settings win");
     assert_eq!(axis(&runs[3], b"opsz"), None);
     assert_eq!(axis(&runs[4], b"opsz"), Some(40.0));
-    assert!(runs[5].variations().is_empty(), "no axes");
+    assert!(font_of(&runs[5]).variations.is_empty(), "no axes");
     // Off: no `opsz`, where the weight gives the run axes.
     assert_eq!(axis(&runs[6], b"wght"), Some(700.0));
     assert_eq!(axis(&runs[6], b"opsz"), None);
@@ -353,7 +354,7 @@ fn an_ellipsis_and_a_hyphen_are_measured_with_their_style_s_first_font() {
     let glyphs: Vec<usize> = runs.iter().map(|run| run.glyphs().count()).collect();
     assert_eq!(glyphs, [8, 1, 2, 1, 4], "the text, an ellipsis; a hyphen");
     for run in &runs {
-        assert_eq!(run.font().id, runs[0].font().id);
+        assert_eq!(font_of(run).font.id, font_of(&runs[0]).font.id);
         assert_eq!((run.ascent(), run.descent()), first);
     }
     assert_eq!(runs[0].glyphs().next().map(|(id, _)| id), x);

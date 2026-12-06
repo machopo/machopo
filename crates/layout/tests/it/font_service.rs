@@ -166,14 +166,18 @@ fn runs(view: &BoxFragment) -> Vec<Run> {
     }
     fn walk(fragment: &BoxFragment, out: &mut Vec<Run>) {
         for run in fragment.lines.iter().flat_map(|line| &line.runs) {
-            let glyphs: Vec<_> = run.glyphs().collect();
-            out.push(Run {
-                font: Font::of(run.font()),
-                glyphs: glyphs.iter().map(|&(glyph, _)| glyph).collect(),
-                xs: glyphs.iter().map(|(_, at)| at.x).collect(),
-                embolden: run.embolden(),
-                skew: run.skew(),
-            });
+            // A run's glyphs a font at a time.
+            let mut glyphs = run.glyphs();
+            for part in run.font_runs() {
+                let glyphs: Vec<_> = glyphs.by_ref().take(part.glyphs).collect();
+                out.push(Run {
+                    font: Font::of(&part.font.font),
+                    glyphs: glyphs.iter().map(|&(glyph, _)| glyph).collect(),
+                    xs: glyphs.iter().map(|(_, at)| at.x).collect(),
+                    embolden: part.font.embolden,
+                    skew: part.font.skew,
+                });
+            }
         }
         if let Some(content) = &fragment.svg {
             svg(&content.children, out);

@@ -114,6 +114,68 @@ impl std::hash::Hash for ClusterPosition {
     }
 }
 
+/// A range of a text's clusters a run at a time ([`ShapedText::run_parts`]):
+/// each run's number and its clusters in the range, from either end.
+#[derive(Debug, Clone)]
+pub struct RunParts<'a> {
+    shaped: &'a ShapedText,
+    range: Range<ClusterPosition>,
+    /// The range's records, and the runs not given yet.
+    glyphs: Range<usize>,
+    runs: Range<usize>,
+}
+
+impl RunParts<'_> {
+    /// Run `number`'s clusters in the range, when it has any: from the
+    /// range's start or the run's, to the range's end or the run's.
+    #[inline]
+    fn part(&self, number: usize) -> Option<(usize, Range<ClusterPosition>)> {
+        let run = self.shaped.run_records(number)?;
+        let first = self.glyphs.start.max(run.first);
+        let end = self.glyphs.end.min(run.end);
+        if first >= end {
+            return None;
+        }
+        let start = if first == self.glyphs.start {
+            self.range.start
+        } else {
+            ClusterPosition::new(run.byte_start, number, 0)
+        };
+        let end = if end == self.glyphs.end {
+            self.range.end
+        } else {
+            ClusterPosition::new(run.byte_end, number.saturating_add(1), 0)
+        };
+        Some((number, start..end))
+    }
+}
+
+impl Iterator for RunParts<'_> {
+    type Item = (usize, Range<ClusterPosition>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(number) = self.runs.next() {
+            if let Some(part) = self.part(number) {
+                return Some(part);
+            }
+        }
+        None
+    }
+}
+
+impl DoubleEndedIterator for RunParts<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while let Some(number) = self.runs.next_back() {
+            if let Some(part) = self.part(number) {
+                return Some(part);
+            }
+        }
+        None
+    }
+}
+
 /// Where a cluster is kept: the first of its records, among all the
 /// text's, and the run that record is in. Past the last cluster, the count
 /// of the records and of the runs.
@@ -499,6 +561,28 @@ impl ShapedText {
             back: range.end.glyph,
             run: self.run_records(range.start.run),
             back_run: range.end.run,
+        }
+    }
+
+    /// `range` a run at a time, in logical order: each run that has some
+    /// of its clusters, with those. A range's glyphs are drawn a font at a
+    /// time, and a run is in one (Blink's `ShapeResultView` keeps a part
+    /// for each run it is of).
+    #[inline]
+    pub fn run_parts(&self, range: &Range<ClusterPosition>) -> RunParts<'_> {
+        let places = self.places(range);
+        let glyphs = places.start.glyph..places.end.glyph;
+        RunParts {
+            shaped: self,
+            range: range.clone(),
+            // None of a range with no cluster. The end's run is the last
+            // that may have a record of it.
+            runs: if glyphs.is_empty() {
+                0..0
+            } else {
+                places.start.run..places.end.run.saturating_add(1)
+            },
+            glyphs,
         }
     }
 

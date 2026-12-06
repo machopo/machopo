@@ -3352,6 +3352,7 @@ dependencies = [
  "kurbo",
  "layout",
  "rustc-hash 2.1.3",
+ "smallvec",
  "style",
  "trace_event",
  "tracing",

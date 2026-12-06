@@ -12,7 +12,9 @@ use dom::{Cx, NodeRef};
 use gfx::SizeF;
 use layout::{BoxFragment, BoxTreeUpdate};
 
-use crate::page::{BASE_URL, Page, VIEWPORT, ensure_shadow_trees, find, html, open, raster, svg};
+use crate::page::{
+    BASE_URL, Page, VIEWPORT, ensure_shadow_trees, find, font_of, html, open, raster, svg,
+};
 
 /// The fragments of the elements with an id, by id.
 fn fragments(view: &BoxFragment, page: &Page) -> HashMap<String, Arc<BoxFragment>> {
@@ -3465,17 +3467,38 @@ fn text_fragments_share_what_their_run_and_style_give() {
     drop(page);
 
     // One text node in two fonts, the second for what the first has no
-    // glyph for: two shaped runs in one style, each with its font, and
-    // both with the metrics of the style's first.
+    // glyph for: two shaped runs in one style are one run of the text,
+    // which shares one thing with both fonts in it. The line ends in the
+    // second's.
     let page = Page::new(
         "<style>body { margin: 0; font: 20px/1 Ahem, Lato }</style><p>XX\u{142}\u{142}</p>",
     );
     let view = page.view();
     let runs = text_runs(&view);
-    assert_eq!(runs.len(), 2);
-    assert_ne!(runs[0].font().id, runs[1].font().id);
-    assert_eq!(runs[0].ascent(), runs[1].ascent());
-    assert_eq!(made(&page), (2, 1));
+    assert_eq!(runs.len(), 1);
+    let fonts = runs[0].font_runs();
+    assert_eq!(fonts.len(), 2);
+    assert_ne!(fonts[0].font.font.id, fonts[1].font.font.id);
+    assert_eq!((fonts[0].glyphs, fonts[1].glyphs), (2, 2));
+    assert_eq!(fonts[0].advance, 40.0);
+    assert_eq!(runs[0].advance, fonts[0].advance + fonts[1].advance);
+    assert_eq!(made(&page), (1, 1));
+    // A space as wide as the font the line ends in has it, not Ahem's.
+    let end = view_line_end(&view);
+    assert!(end > 0.0 && end != 20.0, "{end}");
+}
+
+/// The width of the box a selection over the end of `view`'s first line
+/// with text draws.
+fn view_line_end(view: &BoxFragment) -> f32 {
+    fn walk(fragment: &BoxFragment) -> Option<f32> {
+        fragment
+            .lines
+            .iter()
+            .find_map(|line| line.end.as_ref().map(|end| end.width))
+            .or_else(|| fragment.children.iter().find_map(|c| walk(&c.fragment)))
+    }
+    walk(view).expect("a line with text")
 }
 
 /// A tab's advance is to its tab stop, which is where its line puts it:
@@ -3526,7 +3549,7 @@ fn substitutes_and_line_ends_have_their_fonts_metrics() {
     for (substitute, text, color) in [(1, 0, gfx::Color::rgb(0, 0, 0)), (3, 2, blue)] {
         let (substitute, text) = (runs[substitute], runs[text]);
         assert!(substitute.source.is_none() && text.source.is_some());
-        assert_eq!(substitute.font().id, text.font().id);
+        assert_eq!(font_of(substitute).font.id, font_of(text).font.id);
         assert_eq!(
             (
                 substitute.font_size(),

@@ -557,8 +557,10 @@ pub(crate) struct LineMetrics {
     pub(crate) block_max_coord: f32,
 }
 
-/// One visual glyph run on a laid-out line, uniform in font, size, variations,
-/// and DOM style (`brush`).
+/// One visual text run on a laid-out line: the text of one item that is on
+/// it, in one DOM style (`brush`) and direction, of one shaped run after
+/// another, each in its font (Blink's text `InlineItemResult`, whose
+/// `ShapeResultView` has a part for each run).
 #[derive(Debug, Clone)]
 pub(crate) struct LaidOutGlyphRun {
     pub(crate) span: GlyphSpan,
@@ -727,11 +729,13 @@ struct CommittedLine {
 }
 
 /// The part of a [`PreparedItem`] a line takes, in logical order (Blink's
-/// `InlineItemResult`): a text item's clusters on this line that are of one
-/// shaped run, or the whole of any other item.
+/// `InlineItemResult`): a text item's clusters on this line, or the whole
+/// of any other item.
 #[derive(Debug, Clone, PartialEq)]
 enum CommittedSlice {
     Text {
+        /// The shaped run its first cluster is in: the item may go on
+        /// through others.
         run_index: usize,
         /// The item's style.
         style: u32,
@@ -2373,34 +2377,41 @@ impl InlineLayout {
                         word_spacing: run.word_spacing,
                         extra_word_spacing: 0.0,
                     };
-                    // A slice is of one run and in one style: its clusters
-                    // are asked about as one, where they end and what they
-                    // come to, added up in the order they are laid out in.
-                    let Some(stretch) =
+                    // A slice is in one style, of one run after another:
+                    // each run's clusters are asked about as one, where
+                    // they end and what they come to, added up in the
+                    // order they are laid out in.
+                    let mut rest = cluster_range;
+                    let mut span: Option<Range<ClusterPosition>> = None;
+                    let (mut advance, mut has_glyphs) = (0.0_f32, false);
+                    while let Some(stretch) =
                         self.shaped
-                            .stretch(cluster_range, |_| usize::MAX, spacing, is_rtl)
-                    else {
-                        continue;
-                    };
+                            .stretch(rest.clone(), |_| usize::MAX, spacing, is_rtl)
+                    {
+                        advance += stretch.advance;
+                        has_glyphs |= stretch.has_glyphs;
+                        span = Some(span.map_or(stretch.start, |span| span.start)..stretch.end);
+                        rest.start = stretch.end;
+                    }
                     // A cluster of no glyph (a preserved `\n` at a line's
                     // end, a soft hyphen the line doesn't end at) stays in
                     // its slice's range for DOM offset mapping; a slice
                     // with no glyph at all (a `<br>`'s) isn't emitted.
-                    if !stretch.has_glyphs {
+                    let Some(span) = span.filter(|_| has_glyphs) else {
                         continue;
-                    }
+                    };
                     let offset = line_origin_x + cursor_x;
-                    cursor_x += stretch.advance;
+                    cursor_x += advance;
                     items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
                         span: GlyphSpan {
                             run_index,
-                            cluster_range: stretch.start..stretch.end,
+                            cluster_range: span,
                             is_rtl,
                             spacing,
                         },
                         brush: self.span_styles[style as usize].brush,
                         offset,
-                        advance: stretch.advance,
+                        advance,
                         baseline: style_baseline(style),
                     }));
                 }
@@ -3080,14 +3091,17 @@ impl LineBuildState {
             style_metrics,
             run_metrics,
         );
+        // The text of one item goes on in its slice, through whatever runs
+        // it is in: a slice is cut where the style or the level changes,
+        // or something else comes between.
         if let Some(CommittedSlice::Text {
-            run_index: last_run,
             style: last_style,
             cluster_range,
+            bidi_level: last_level,
             ..
         }) = self.slices.last_mut()
-            && *last_run == run_index
             && *last_style == style_index
+            && *last_level == bidi_level
             && cluster_range.end == at
         {
             cluster_range.end = next;
@@ -3983,7 +3997,7 @@ mod tests {
         assert_eq!(end(&words, Some(95.0)), (0, 7, 0, Some(6)));
         assert_eq!(end(&words, Some(139.0)), (0, 8, 0, Some(6)));
         // The lines after the first start inside the item, at a run's
-        // first cluster; each run's clusters on a line are their own slice.
+        // first cluster.
         assert_eq!(lines_of(&mut words, 75.0), [0..3, 3..6, 6..8]);
         assert_eq!(lines_of(&mut words, 95.0), [0..6, 6..8]);
         assert_eq!(lines_of(&mut words, 45.0), [0..3, 3..6, 6..8]);
@@ -4013,18 +4027,26 @@ mod tests {
         assert_eq!(end(&tabbed, Some(125.0)), (1, 10, 0, Some(9)));
         assert_eq!(lines_of(&mut tabbed, 125.0), [0..9, 9..11]);
 
-        // A line's slices are each of one run: the first line of the
-        // words, of three.
+        // The item's text on a line is one run of it, through the shaped
+        // runs it is in: the first line of the words is of four, and as
+        // wide as they come to.
         break_all(&mut words, Some(95.0), 0.0, TextAlign::Start);
-        let runs: Vec<usize> = words.lines()[0]
+        let runs: Vec<Vec<usize>> = words.lines()[0]
             .items
             .iter()
             .filter_map(|item| match item {
-                LaidOutItem::GlyphRun(run) => Some(run.span.run_index),
+                LaidOutItem::GlyphRun(run) => Some(
+                    words
+                        .shaped
+                        .run_parts(&run.span.cluster_range)
+                        .map(|(run, _)| run)
+                        .collect(),
+                ),
                 _ => None,
             })
             .collect();
-        assert_eq!(runs, [0, 1, 2, 3]);
+        assert_eq!(runs, [[0, 1, 2, 3]]);
+        assert_eq!(glyph_runs(&words), [(0, 0..6, 0.0, 100.0)]);
 
         // Items with spacing go a cluster at a time, and no stretch goes
         // on into one or out of one.

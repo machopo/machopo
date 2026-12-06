@@ -401,18 +401,6 @@ impl TextFragment {
     /// first `count` glyphs, placed as asked: paint places every glyph of
     /// every run in each paint, so this is a plain loop (Blink's
     /// `ShapeResult::ForEachGlyph`).
-    /// Each glyph `text-overflow` doesn't hide (`hidden_before`,
-    /// `hidden_from`), as [`Self::for_each_glyph`].
-    pub fn for_each_visible_glyph(&self, mut f: impl FnMut(u32, PointF)) {
-        let mut index = 0_usize;
-        self.for_each_glyph(self.hidden_from.unwrap_or(usize::MAX), |id, at| {
-            if index >= self.hidden_before {
-                f(id, at);
-            }
-            index = index.saturating_add(1);
-        });
-    }
-
     pub fn for_each_glyph(&self, count: usize, mut f: impl FnMut(u32, PointF)) {
         let (x, baseline) = (self.x, self.baseline);
         match &self.glyphs {
@@ -436,6 +424,109 @@ impl TextFragment {
                 }
             }
         }
+    }
+
+    /// Calls `f` with each glyph `text-overflow` doesn't hide
+    /// (`hidden_before`, `hidden_from`), placed as
+    /// [`Self::for_each_glyph`] places it, and the font it is drawn in:
+    /// the glyphs of one shaped run after another, in the order they are
+    /// drawn, each run's in its font (Blink's
+    /// `ShapeResultView::ForEachGlyph` gives each glyph's
+    /// `SimpleFontData`). What paints draws a stretch in one font at a
+    /// time.
+    pub fn for_each_visible_glyph_in_its_font<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a RunFont, u32, PointF),
+    ) {
+        let (x, baseline) = (self.x, self.baseline);
+        let count = self.hidden_from.unwrap_or(usize::MAX);
+        match &self.glyphs {
+            TextGlyphs::Shaped(span) => {
+                let shaped = &self.run.shaped;
+                let mut offset = 0.0;
+                let mut index: usize = 0;
+                span.for_each_part(shaped, |part| {
+                    // The fonts are of every run the text is in.
+                    let Some(font) = self.run.font_of(part.run_index) else {
+                        debug_assert!(false, "a run of no font: {}", part.run_index);
+                        return;
+                    };
+                    if index >= count {
+                        return;
+                    }
+                    part.for_each_glyph(shaped, |g| {
+                        if index >= self.hidden_before && index < count {
+                            f(
+                                font,
+                                g.id,
+                                PointF::new(x + (g.x_offset + offset), baseline + g.y_offset),
+                            );
+                        }
+                        offset += g.advance;
+                        index = index.saturating_add(1);
+                    });
+                });
+            }
+            TextGlyphs::Owned(glyphs) => {
+                let Some(font) = self.run.fonts.first() else {
+                    return;
+                };
+                for &(id, at) in glyphs.iter().take(count).skip(self.hidden_before) {
+                    f(font, id, PointF::new(x + at.x, baseline + at.y));
+                }
+            }
+        }
+    }
+
+    /// Its glyphs a font at a time, in the order they are drawn: each
+    /// stretch of them in one font as it is drawn, with how many they are
+    /// and what they advance by (Blink's `ShapeResultView` has a part for
+    /// each run it is of). Runs next to each other in one font are one
+    /// stretch, and a run of no glyph is none.
+    pub fn font_runs(&self) -> Vec<FontRun<'_>> {
+        let mut runs: Vec<FontRun<'_>> = Vec::new();
+        match &self.glyphs {
+            TextGlyphs::Shaped(span) => {
+                let shaped = &self.run.shaped;
+                span.for_each_part(shaped, |part| {
+                    let Some(font) = self.run.font_of(part.run_index) else {
+                        debug_assert!(false, "a run of no font: {}", part.run_index);
+                        return;
+                    };
+                    let (mut glyphs, mut advance) = (0_usize, 0.0_f32);
+                    part.for_each_glyph(shaped, |g| {
+                        glyphs = glyphs.saturating_add(1);
+                        advance += g.advance;
+                    });
+                    // A run of no glyph here (a soft hyphen's, a newline's)
+                    // draws nothing in its font.
+                    if glyphs == 0 {
+                        return;
+                    }
+                    match runs.last_mut() {
+                        Some(last) if last.font == font => {
+                            last.glyphs = last.glyphs.saturating_add(glyphs);
+                            last.advance += advance;
+                        }
+                        _ => runs.push(FontRun {
+                            font,
+                            glyphs,
+                            advance,
+                        }),
+                    }
+                });
+            }
+            TextGlyphs::Owned(glyphs) => {
+                if let Some(font) = self.run.fonts.first() {
+                    runs.push(FontRun {
+                        font,
+                        glyphs: glyphs.len(),
+                        advance: self.advance,
+                    });
+                }
+            }
+        }
+        runs
     }
 
     /// Its glyph ids and origins (on the baseline), placed when asked.
@@ -478,28 +569,8 @@ impl TextFragment {
         matches!(self.glyphs, TextGlyphs::Shaped(_)) && self.clusters.get().is_some()
     }
 
-    /// The font its glyphs are of.
-    pub fn font(&self) -> &FontData {
-        &self.run.font
-    }
-
     pub fn font_size(&self) -> f32 {
         self.run.font_size
-    }
-
-    /// Synthesized bold, and oblique angle in degrees (0 for none).
-    pub fn embolden(&self) -> bool {
-        self.run.embolden
-    }
-
-    pub fn skew(&self) -> f32 {
-        self.run.skew
-    }
-
-    /// A variable font's axes as the run was shaped with them; empty for
-    /// another font.
-    pub fn variations(&self) -> &Arc<[gfx::FontVariation]> {
-        &self.run.variations
     }
 
     /// Its metrics, in px: ascent and descent from the baseline, and each
@@ -594,11 +665,56 @@ pub(crate) enum TextGlyphs {
     Owned(Arc<[(u32, PointF)]>),
 }
 
-/// What the text fragments of one shaped run in one style have the same,
-/// on every line: one of it is made and they share it, so that a fragment
-/// takes one counted pointer and allocates nothing. Blink's `FragmentItem`
-/// reads these through its `LayoutObject` (the style and its font) and its
-/// `ShapeResultView`'s `ShapeResult`.
+/// A stretch of a text fragment's glyphs in one font
+/// ([`TextFragment::font_runs`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontRun<'a> {
+    pub font: &'a RunFont,
+    /// How many glyphs, and what they advance by.
+    pub glyphs: usize,
+    pub advance: f32,
+}
+
+/// The font a shaped run's glyphs are drawn in, as its style draws it
+/// (Blink's `ShapeResult::RunInfo` has its `SimpleFontData`, whose
+/// `FontPlatformData` says what is synthesized).
+#[derive(Debug, Clone)]
+pub struct RunFont {
+    pub font: FontData,
+    /// Synthesized bold, and oblique angle in degrees (0 for none).
+    pub embolden: bool,
+    pub skew: f32,
+    /// A variable font's axes as the run was shaped with them; empty for
+    /// another font.
+    pub variations: Arc<[gfx::FontVariation]>,
+    /// A space's advance in it at the text's size, once a line that ends
+    /// in the run asked (`crate::text`'s `space_advance`).
+    pub(crate) space_advance: std::sync::OnceLock<f32>,
+}
+
+/// What it draws with: not what was read of it since.
+impl PartialEq for RunFont {
+    fn eq(&self, other: &Self) -> bool {
+        // Every field, so that a new one is compared or left out here.
+        let Self {
+            font,
+            embolden,
+            skew,
+            variations,
+            space_advance: _,
+        } = self;
+        *font == other.font
+            && *embolden == other.embolden
+            && *skew == other.skew
+            && *variations == other.variations
+    }
+}
+
+/// What the fragments of one text in one style have the same, on every
+/// line: one of it is made and they share it, so that a fragment takes one
+/// counted pointer and allocates nothing. Blink's `FragmentItem` reads
+/// these through its `LayoutObject` (the style and its font) and its
+/// `ShapeResultView`'s runs (each one's font).
 #[derive(Clone)]
 pub(crate) struct SharedTextRun {
     /// The paragraph's shaped text, which a fragment's span is of.
@@ -606,11 +722,12 @@ pub(crate) struct SharedTextRun {
     /// The text node the run is of (its data's UTF-16 offsets), for a
     /// fragment's clusters; `None` for a run of no text node.
     pub(crate) text: Option<Arc<crate::text::TextSource>>,
-    pub(crate) font: FontData,
+    /// The font each shaped run the text is in is drawn in, from the
+    /// shaped text's run `first_run` on: a fragment's glyphs are of some
+    /// of those runs, one after another.
+    pub(crate) first_run: usize,
+    pub(crate) fonts: Box<[RunFont]>,
     pub(crate) font_size: f32,
-    pub(crate) embolden: bool,
-    pub(crate) skew: f32,
-    pub(crate) variations: Arc<[gfx::FontVariation]>,
     pub(crate) ascent: f32,
     pub(crate) descent: f32,
     pub(crate) underline_offset: f32,
@@ -618,12 +735,15 @@ pub(crate) struct SharedTextRun {
     pub(crate) strikethrough_offset: f32,
     pub(crate) strikethrough_size: f32,
     pub(crate) style: Arc<ComputedStyle>,
-    /// A space's advance in the font, once a line that ends in the run
-    /// asked (`crate::text`'s `space_advance`).
-    pub(crate) space_advance: std::sync::OnceLock<f32>,
 }
 
 impl SharedTextRun {
+    /// The font shaped run `run_index` is drawn in: one of the runs its
+    /// text is in.
+    pub(crate) fn font_of(&self, run_index: usize) -> Option<&RunFont> {
+        self.fonts.get(run_index.checked_sub(self.first_run)?)
+    }
+
     /// The same by value, but for the shaped text: fragments compare the
     /// glyphs of their own spans of it.
     pub(crate) fn same_but_shaped(&self, other: &Self) -> bool {
@@ -631,11 +751,9 @@ impl SharedTextRun {
         let Self {
             shaped: _,
             text,
-            font,
+            first_run,
+            fonts,
             font_size,
-            embolden,
-            skew,
-            variations,
             ascent,
             descent,
             underline_offset,
@@ -643,19 +761,15 @@ impl SharedTextRun {
             strikethrough_offset,
             strikethrough_size,
             style,
-            // The font's and the size's.
-            space_advance: _,
         } = self;
         let same_text = match (text, &other.text) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (a, b) => a.is_none() && b.is_none(),
         };
         same_text
-            && *font == other.font
+            && *first_run == other.first_run
+            && *fonts == other.fonts
             && *font_size == other.font_size
-            && *embolden == other.embolden
-            && *skew == other.skew
-            && *variations == other.variations
             && *ascent == other.ascent
             && *descent == other.descent
             && *underline_offset == other.underline_offset
@@ -670,11 +784,9 @@ impl SharedTextRun {
 impl std::fmt::Debug for SharedTextRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedTextRun")
-            .field("font", &self.font)
+            .field("first_run", &self.first_run)
+            .field("fonts", &self.fonts)
             .field("font_size", &self.font_size)
-            .field("embolden", &self.embolden)
-            .field("skew", &self.skew)
-            .field("variations", &self.variations)
             .field("ascent", &self.ascent)
             .field("descent", &self.descent)
             .field("underline_offset", &self.underline_offset)
@@ -686,8 +798,8 @@ impl std::fmt::Debug for SharedTextRun {
     }
 }
 
-/// One glyph run: text of one font and style on one line (a text
-/// `blink::FragmentItem`).
+/// One text run: text of one style on one line, in the fonts that draw it
+/// (a text `blink::FragmentItem`).
 ///
 /// The last of what inline layout hands on: made of a laid-out line's glyph
 /// runs when the content's fragments are, and what paint, hit testing and
@@ -704,9 +816,8 @@ pub struct TextFragment {
     /// of it (white space that collapsed away goes with the run before
     /// it). `None` for a `<br>`'s.
     pub source: Option<(NodeId, std::ops::Range<u32>)>,
-    /// Its font, metrics and style (`Self::font`, `Self::style`, ...):
-    /// what it has the same as the other fragments of its shaped run and
-    /// style.
+    /// Its fonts, metrics and style (`Self::font_runs`, `Self::style`,
+    /// ...): what it has the same as the other fragments of its text.
     pub(crate) run: Arc<SharedTextRun>,
     /// Its glyphs (`Self::glyphs`), and its clusters once worked out
     /// (`Self::clusters`).

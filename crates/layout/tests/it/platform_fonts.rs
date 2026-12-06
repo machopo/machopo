@@ -54,3 +54,17 @@ fn fonts_come_in_tree_order() {
         .collect();
     assert_eq!(names, ["Lato", "Ahem"]);
 }
+
+/// A run of text in two fonts: each font is counted by the glyphs it drew
+/// of the run, the fallback font by those the first has none for.
+#[test]
+fn a_run_s_glyphs_are_counted_in_the_font_that_drew_them() {
+    let mut page =
+        Page::build("<div style='font: 20px Ahem, Lato'>XX\u{20AC}\u{20AC}\u{20AC}X</div>");
+    let view = page.tree.layout(VIEWPORT);
+    let counts: Vec<(String, usize)> = platform_fonts(&view, &|_| true)
+        .into_iter()
+        .map(|font| (font.family_name, font.glyph_count))
+        .collect();
+    assert_eq!(counts, [("Ahem".to_owned(), 3), ("Lato".to_owned(), 3)]);
+}

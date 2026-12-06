@@ -7,17 +7,19 @@
 
 use layout::{BoxFragment, TextContext};
 
-use crate::page::{Page, find};
+use crate::page::{Page, find, font_of};
 
-/// The text runs of `html`'s lines, in order: each one's font (its data's
-/// id), skew and advance.
+/// The text of `html`'s lines a font at a time, in the order it is drawn:
+/// each stretch's font (its data's id), skew and advance.
 fn runs(html: &str) -> Vec<(u64, f32, f32)> {
     let html = format!("<style>html, body {{ margin: 0 }}</style>{html}");
     let view = crate::page::lay_out(&html).view;
     fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, f32, f32)>) {
         for line in &fragment.lines {
             for run in &line.runs {
-                out.push((run.font().id, run.skew(), run.advance));
+                for part in run.font_runs() {
+                    out.push((part.font.font.id, part.font.skew, part.advance));
+                }
             }
         }
         for child in &fragment.children {
@@ -161,7 +163,11 @@ fn adding_fonts_looks_the_family_names_up_again() {
         let mut out = Vec::new();
         fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, f32)>) {
             for line in &fragment.lines {
-                out.extend(line.runs.iter().map(|run| (run.font().id, run.advance)));
+                out.extend(
+                    line.runs
+                        .iter()
+                        .map(|run| (font_of(run).font.id, run.advance)),
+                );
             }
             for child in &fragment.children {
                 collect(&child.fragment, out);
@@ -236,17 +242,20 @@ fn a_canvass_text_is_in_its_families() {
     assert_eq!(width("Lato"), lato);
 }
 
-/// The text runs of `html`'s lines, in order: each one's font (its data's
-/// id), then its ascent, descent, and its underline's and line-through's
-/// offset and thickness.
-fn metrics(html: &str) -> Vec<(u64, [f32; 6])> {
+/// The text runs of `html`'s lines, in order: the fonts each is drawn in
+/// (their data's ids), then its ascent, descent, and its underline's and
+/// line-through's offset and thickness.
+fn metrics(html: &str) -> Vec<(Vec<u64>, [f32; 6])> {
     let html = format!("<style>html, body {{ margin: 0 }}</style>{html}");
     let view = crate::page::lay_out(&html).view;
-    fn collect(fragment: &BoxFragment, out: &mut Vec<(u64, [f32; 6])>) {
+    fn collect(fragment: &BoxFragment, out: &mut Vec<(Vec<u64>, [f32; 6])>) {
         for line in &fragment.lines {
             for run in &line.runs {
                 out.push((
-                    run.font().id,
+                    run.font_runs()
+                        .iter()
+                        .map(|part| part.font.font.id)
+                        .collect(),
                     [
                         run.ascent(),
                         run.descent(),
@@ -268,9 +277,9 @@ fn metrics(html: &str) -> Vec<(u64, [f32; 6])> {
 }
 
 /// A text is measured with its style's first font, whatever font draws
-/// it: where a fallback font draws some of it, that part is as tall as the
-/// rest and its decorations are where the rest's are (Blink's text items
-/// take their style's primary font's metrics).
+/// it: where a fallback font draws some of it, it is as tall as it is
+/// without and its decorations are where they are (Blink's text items take
+/// their style's primary font's metrics).
 #[test]
 fn a_text_is_measured_with_its_style_s_first_font_whatever_draws_it() {
     let ahem = metrics("<div style='font: 20px/1 Ahem'>XX</div>");
@@ -282,12 +291,17 @@ fn a_text_is_measured_with_its_style_s_first_font_whatever_draws_it() {
         assert_ne!(of_ahem, of_lato);
     }
 
+    // One run of the text, in Ahem, Lato and Ahem again.
     let mixed = metrics("<div style='font: 20px/1 Ahem, Lato'>XX\u{20AC}X</div>");
-    assert_ne!(mixed[0].0, mixed[1].0);
-    assert_eq!(mixed[0].0, mixed[2].0);
-    for (_, of_run) in &mixed {
-        assert_eq!(*of_run, ahem[0].1);
-    }
+    assert_eq!(mixed.len(), 1);
+    let (fonts, of_run) = &mixed[0];
+    assert_eq!(fonts.len(), 3);
+    assert_ne!(fonts[0], fonts[1]);
+    assert_eq!(fonts[0], fonts[2]);
+    assert_eq!(*of_run, ahem[0].1);
+    // Where Lato draws all of it too.
+    let fallen = metrics("<div style='font: 20px/1 Ahem, Lato'>\u{20AC}</div>");
+    assert_eq!(fallen[0].1, ahem[0].1);
     // Each style its own first font: an element's text is measured with
     // the element's.
     let mixed = metrics(
@@ -316,4 +330,126 @@ fn an_inline_box_of_fallback_text_is_as_tall_as_its_first_font() {
     collect(&view, &mut boxes);
     // 20px of half-leading above Ahem's em box.
     assert_eq!(boxes, [(10.0, 20.0), (10.0, 20.0)]);
+}
+
+/// The text runs of `html`'s lines, in order.
+fn text_runs(view: &BoxFragment) -> Vec<&layout::TextFragment> {
+    fn collect<'a>(fragment: &'a BoxFragment, out: &mut Vec<&'a layout::TextFragment>) {
+        out.extend(fragment.lines.iter().flat_map(|line| &line.runs));
+        for child in &fragment.children {
+            collect(&child.fragment, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(view, &mut out);
+    out
+}
+
+/// The text of one style on a line is one run, in whatever fonts draw it:
+/// its glyphs are in the order they are drawn, each font's stretch after
+/// the one before it, from the right where the text is.
+#[test]
+fn a_run_of_text_has_the_fonts_that_draw_it_in_the_order_they_are_drawn() {
+    let html = |style: &str, text: &str| {
+        format!(
+            "<style>html, body {{ margin: 0 }}</style>\
+             <div style='font: 20px/1 Ahem, Lato; width: 200px; {style}'>{text}</div>"
+        )
+    };
+    let laid = crate::page::lay_out(&html("", "XX\u{20AC}\u{20AC}X"));
+    let runs = text_runs(&laid.view);
+    assert_eq!(runs.len(), 1);
+    let fonts = runs[0].font_runs();
+    let glyphs: Vec<usize> = fonts.iter().map(|part| part.glyphs).collect();
+    assert_eq!(glyphs, [2, 2, 1]);
+    assert_eq!(fonts[0].font, fonts[2].font);
+    assert_ne!(fonts[0].font, fonts[1].font);
+    let euro = fonts[1].advance / 2.0;
+    assert_eq!(fonts[0].advance, 40.0);
+    assert_eq!(fonts[2].advance, 20.0);
+    assert_eq!(runs[0].advance, 60.0 + 2.0 * euro);
+    let xs: Vec<f32> = runs[0].glyphs().map(|(_, at)| at.x).collect();
+    assert_eq!(xs, [0.0, 20.0, 40.0, 40.0 + euro, 40.0 + 2.0 * euro]);
+    // Each character where its glyph is.
+    let clusters: Vec<(u32, f32)> = runs[0].clusters().iter().map(|c| (c.start, c.x)).collect();
+    assert_eq!(
+        clusters,
+        [
+            (0, 0.0),
+            (1, 20.0),
+            (2, 40.0),
+            (3, 40.0 + euro),
+            (4, 40.0 + 2.0 * euro)
+        ]
+    );
+
+    // From right to left: the last characters' font first, and its glyphs
+    // the last first.
+    let laid = crate::page::lay_out(&html(
+        "direction: rtl; unicode-bidi: bidi-override",
+        "XX\u{20AC}\u{20AC}X",
+    ));
+    let runs: Vec<_> = text_runs(&laid.view)
+        .into_iter()
+        .filter(|run| run.glyphs().len() > 0)
+        .collect();
+    assert_eq!(runs.len(), 1);
+    let fonts = runs[0].font_runs();
+    let glyphs: Vec<usize> = fonts.iter().map(|part| part.glyphs).collect();
+    assert_eq!(glyphs, [1, 2, 2]);
+    assert_ne!(fonts[0].font, fonts[1].font);
+    // To a hundredth of a pixel: the run starts where the line's width
+    // less its advance is.
+    let hundredths = |x: f32| (x * 100.0).round();
+    let from_left = [0.0, 20.0, 20.0 + euro, 20.0 + 2.0 * euro, 40.0 + 2.0 * euro];
+    let left = 200.0 - (60.0 + 2.0 * euro);
+    let xs: Vec<f32> = runs[0]
+        .glyphs()
+        .map(|(_, at)| hundredths(at.x - left))
+        .collect();
+    assert_eq!(xs, from_left.map(hundredths));
+    let mut clusters: Vec<(u32, f32)> = runs[0]
+        .clusters()
+        .iter()
+        .map(|c| (c.start, hundredths(c.x)))
+        .collect();
+    clusters.sort_by_key(|&(start, _)| start);
+    let starts: Vec<(u32, f32)> = (0..5)
+        .zip(from_left.map(hundredths).into_iter().rev())
+        .collect();
+    assert_eq!(clusters, starts);
+
+    // Two scripts in one font are two shaped runs, and one stretch.
+    let laid = crate::page::lay_out(
+        "<style>html, body { margin: 0 }</style>\
+         <div style='font: 20px/1 Lato'>ab\u{0436}\u{0437}</div>",
+    );
+    let runs = text_runs(&laid.view);
+    assert_eq!(runs.len(), 1);
+    let fonts = runs[0].font_runs();
+    assert_eq!(fonts.len(), 1);
+    assert_eq!(fonts[0].glyphs, 4);
+    assert_eq!(fonts[0].advance, runs[0].advance);
+}
+
+/// A run of text ends where the direction changes, in one style as it is:
+/// the text from the right is a run of its own, its characters from the
+/// right.
+#[test]
+fn a_run_of_text_ends_where_its_direction_does() {
+    let laid = crate::page::lay_out(
+        "<style>html, body { margin: 0 }</style>\
+         <div style='font: 20px/1 Ahem'>ab\u{05D0}\u{05D1}\u{05D2}</div>",
+    );
+    let runs = text_runs(&laid.view);
+    assert_eq!(runs.len(), 2);
+    let starts = |run: &layout::TextFragment| -> Vec<u32> {
+        let mut clusters: Vec<_> = run.clusters().to_vec();
+        clusters.sort_by(|a, b| a.x.total_cmp(&b.x));
+        clusters.iter().map(|cluster| cluster.start).collect()
+    };
+    // Each run's characters from the left.
+    assert_eq!(starts(runs[0]), [0, 1]);
+    assert_eq!(starts(runs[1]), [4, 3, 2]);
+    assert_eq!(runs[1].x, runs[0].x + runs[0].advance);
 }

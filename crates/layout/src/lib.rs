@@ -113,9 +113,9 @@ pub use caret::first_caret_position;
 pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
 pub use fragment::{
-    AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState,
+    AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState, FontRun,
     FragmentLink, InlineBoxFragment, InlineLines, LineEnd, LineEndKind, LineFragment,
-    OutOfFlowPlace, TableColumn, TextCluster, TextFragment,
+    OutOfFlowPlace, RunFont, TableColumn, TextCluster, TextFragment,
 };
 pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_quads, box_transform,
