@@ -2625,6 +2625,41 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Iterates `element`'s attributes in a single pass yielding `(QualifiedName, StrRef)`
+    /// without synchronizing a dirty `style` attribute unless `sync_style` is `true`
+    /// (for style flattening when no stylesheet matches `[style]`).
+    pub fn for_each_attribute_raw(
+        &self,
+        element: NodeRef<'gc>,
+        sync_style: bool,
+        mut f: impl FnMut(QualifiedName, StrRef<'gc>),
+    ) {
+        if sync_style {
+            self.synchronize_attributes(element);
+        }
+        if let Some(attributes) = element.attributes.get(self.gc) {
+            for index in 0..attributes.len() {
+                if let Some(attribute) = attributes.get(self.gc, index) {
+                    f(
+                        attribute.qualified_name(),
+                        StrRef(attribute.into_ref().value.get()),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether `element` currently has any stored attributes or a dirty deferred
+    /// `style` attribute, without serializing a dirty `style` attribute.
+    #[inline]
+    pub fn has_any_attribute_fast(&self, element: NodeRef<'gc>) -> bool {
+        element.flags.get() & style::STYLE_ATTRIBUTE_DIRTY != 0
+            || element
+                .attributes
+                .get(self.gc)
+                .is_some_and(|attributes| !attributes.is_empty())
+    }
+
     /// `element`'s attributes as they are: its `style` attribute written
     /// from its declarations if CSSOM changed them (one bit looked at).
     #[inline]

@@ -120,7 +120,7 @@
   1. `RuleIndex` 拆出 `PinnedRuleIndex { index: Arc<RuleIndex>, _pins: Rc<[DomString]> }`（`RuleIndex` 本體不含 `DomString`、`Send + Sync`），`StyleEngine`/`ShadowScopes` 改持 `PinnedRuleIndex`／`Arc<RuleIndex>`；`WholeElementPresentationCache` 改存 `Box<str>`、主執行緒可透過 `ensure_svg_table` 預建 `SvgHintTable` 並新增唯讀 `get_readonly(&self)`；
   2. `dom::names` 提供隨動態名稱成長才重建的 `Arc<NameSnapshot>`，確保 worker 100% 不碰 `dom::names::TABLE` TLS（同時根除 `--single-process` 下 `IdentAtom` 覆寫風險）；
   3. 移除 `RefCell<MatchedPropertiesCache>`，為 MPC、`PresentationAttributeCache` 加上無鎖唯讀 `find_readonly(&self)`；
-  4. 仿 `compositor::RasterPool` 建立實例擁有、惰性啟動的 `StylePool { num_threads, pool: OnceLock<Option<rayon::ThreadPool>> }`（8 MiB stack、`StyleWorker1..N`，零全域 pool、零 `sanity.py boundary` 例外；`StyleEngine::new()` 預設 `None` 不開執行緒，renderer 預設核數採 Stylo 式 `(cores * 3 / 4).clamp(1, 8)` 並比照 `num_raster_threads` 加上 `RendererFlags::num_style_threads` 與 `--num-style-threads`）。
+  4. 仿 `compositor::RasterPool` 建立實例擁有、惰性啟動的 `StylePool { num_threads, pool: OnceLock<Option<rayon::ThreadPool>> }`（8 MiB stack、背景建立 `num_threads - 1` 條 `StyleWorker` 與主執行緒合計 `num_threads` 條，零全域 pool、零 `sanity.py boundary` 例外；`StyleEngine::new()` 預設 `None` 不開執行緒，renderer 預設總執行緒數採 `(cores / 2).clamp(1, 4)` 並比照 `num_raster_threads` 加上 `RendererFlags::num_style_threads` 與 `--num-style-threads`；原於第 4 段初設 `(cores * 3 / 4).clamp(1, 8)` 與 `pool.install`，經第 5 段 Apple M4 實測發現 7 條 worker 落入慢速 E-core 拖尾且每條執行緒新增 ~4 MiB mimalloc arena，故改為 4 執行緒上限＋主執行緒以 `in_place_scope` 直接參與）。
 - **4A-b（保守固定）**：同上底座，但 `StylePool` 預設寫死 `1` 且不接 `RendererFlags`／CLI 旗標。
 
 #### 選項 4B：Pass 1（Invalidation）與 Pass 2（Restyle）解耦程度（已確認採 **4B-a**）
@@ -134,9 +134,9 @@
 
 改動模組：`crates/style/src/lib.rs`、`crates/style/src/hints.rs`、新增 `FlatTree` 與平行排程模組（`crates/style/src/`）、`crates/style_resolver/src/cascade.rs`、`scripts/bench/`（視需要補 StyleBench 或大樹基準）。
 
-#### 選項 5A：平行遍歷模型與跨執行緒快取策略（待第 5 段開始前確認；2026-12-06 的看法：**5A-a**）
+#### 選項 5A：平行遍歷模型與跨執行緒快取策略（已確認採 **5A-a**）
 
-- **5A-a（DFS 前序 `FlatTreeArena` + `split_at_mut` 兄弟批次 + 唯讀 L2／每 worker 私有 L1 快取）**：
+- **5A-a（採用：DFS 前序 `FlatTreeArena` + `split_at_mut` 兄弟批次 + 唯讀 L2／每 worker 私有 L1 快取）**：
   - `StyleEngine::flat_arena` 跨次重用所有 SoA `Vec`（核心 ~116 B/元素，穩態 0 次重配置，`shrink_to` 設上限）；達門檻（如 `>= 128–256` 髒元素，待實測調校）之 `Mode::Subtree` 根節點在主執行緒預先處理 `<html>` 定案 `root_font_size` 後一次前序攤平。
   - 平行期以 100% 純 safe Rust `split_at_mut` 將子樹切片與 `WORK_UNIT ≈ 32–64` 兄弟批次派給 `StylePool`（無逐層 barrier、支援寬扁 SVG 與深層樹、維持確定 DFS 前序輸出）；工作單元內沿 `StyleBloom` O(1) push/pop、跨偷取時做一次 LCA 同步；`selector_flags`/`state_deps` 寫入 `FlatTree` 的 `AtomicU16`（先 `load(Relaxed)` 檢查未設位元再 `fetch_or`，穩態零爭用）。
   - 快取走「L1 worker 私有 → L2 主執行緒唯讀共享快照」，零鎖爭用且單核零開銷；Phase 3 回主執行緒寫回 `Arc<ComputedStyle>`、合併 L1 回 L2、補完 `content: attr()` 與動畫／layout 髒標記。
@@ -201,10 +201,12 @@
 6. **2026-12-06（第 3 段 決定 3A 選 3A-a）**：`SelectorQuery` 全面切入統一 Bytecode Matcher＋`NoopSink`（預編譯 `SelectorList` 進 `BytecodeStore`＋pinned `DomString` 位址、`matches`/`closest` 與一般查詢免建 `SelectorCaches`/`MatchingContext` 與 `&mut dyn FnMut`），補上單 compound 零配置走樹（免 `levels`/`chain` `Vec` 與 `matched_above`）＋ `SmallVec` 堆疊緩衝＋非元素節點跳過 `first_child`、`Compound` interned 位址比對與 `dom::Cx::has_class_without_alloc`（`CLASSES_STALE` 時直接掃描 `class` 屬性免觸發 `make_class_list` 堆配置）；維持 `Node::bloom` 為 32-bit（屬性＋class，守住 `Node` 56 B 與建樹零額外開銷），並在 `SelectorQuery` 側將 bloom 剪枝依 subject 需求位元交集推廣至含 `+`/`~`/偽類與多選擇器清單；不選撐大或加速飽和 `Node::bloom` 的 3A-b，也不選放掉單 compound 與 `make_class_list` 熱點的 3A-c。
 7. **2026-12-06（第 4 段 決定 4A 選 4A-a）**：全套落地純 Safe Rust `Sync` 底座（`PinnedRuleIndex`／`Arc<RuleIndex>`、`WholeElementPresentationCache` 改 `Box<str>`＋預建 `SvgHintTable`＋`get_readonly`、`dom::names::Arc<NameSnapshot>`、移除 `RefCell<MatchedPropertiesCache>`＋MPC／`PresentationAttributeCache` 無鎖 `find_readonly`）與仿 `compositor::RasterPool` 之實例擁有惰性 `StylePool`（8 MiB stack、`StyleWorker1..N`、`StyleEngine::new()` 預設 `None`、renderer 預設採 Stylo 式 `(cores * 3 / 4).clamp(1, 8)` 並補 `RendererFlags::num_style_threads` 與 `--num-style-threads`）；不選寫死 1 核且缺執行期旗標的 4A-b。
 8. **2026-12-06（第 4 段 決定 4B 選 4B-a）**：於 `Node` 原有 2-byte padding 增設 `recalc: Cell<u8>`（原本打算用 `Node::flags` 空餘位元，但實查 bit 29 已為 `mutation::HAS_OBSERVERS`，改用 padding 仍嚴格維持 `size_of::<Node>() == 56`）區分 `LOCAL_STYLE_RECALC` 與 `NEEDS_STYLE_RECALC`，將 `Walk::invalidate` 抽為獨立 Pass 1（無屬性／子節點／規則異動或 `force` 時 O(1) 跳過，有變更時沿 `StyleRecalcRoot`／髒路徑一次展開全部 `InvalidationSet`、`structural`、`mark_earlier_siblings` 與 slotted 兄弟傳播），Pass 2 成為純 Restyle 並徹底消滅尾端二次 `walk.children`，讓第 5 段 `FlatTree` 直接涵蓋 class／attribute 切換觸發的大面積子樹失效；不選僅預掃兄弟的 4B-b。
+9. **2026-12-06（第 5 段 決定 5A 選 5A-a）**：採用按需可重用 DFS 前序 `FlatTreeArena`（SoA）＋純 safe Rust `split_at_mut` 兄弟分批工作單元（`WORK_UNIT` 兼顧寬扁大樹與深層樹、無逐層 barrier）＋每 worker 重用 `WorkerScratch`（含 `StyleBloom` LCA 同步與緊湊 L1 `MatchedPropertiesCache`／`PresentationAttributeCache`／`WholeElementPresentationCache`，查詢順序 `私有 L1 → 唯讀 L2`，Phase 3 依序回併 L2 並寫回 DOM、`AtomicU16` 依賴旗標、`content: attr()`、局部委派 Shadow host／動畫子樹），debug build 逐元素交叉核對單執行緒結果；不選具逐層 barrier 與鎖競爭的 BFS＋分片鎖（5A-b）。
+10. **2026-12-06（第 5 段 實測微調選 選項 A）**：依 Speedometer 3.1 與 `samply` 剖面結果收斂四處瓶頸——改用 `ThreadPool::in_place_scope`＋共享 `Mutex<Vec<SiblingChunk>>` 讓主執行緒直接參與 chunk 0 免 `__psynch_cvwait` 空等、將自動總執行緒數調整為 `(cores / 2).clamp(1, 4)`（建立 `N - 1` 條 `StyleWorker`，貼合 Apple M4 4 顆 P-core 並將 worker mimalloc 記憶體減半）、`can_parallelize_under` 排除 `parents.moved` 且 `reaches_parallel_threshold` 跳過動畫／移除委派容器並保留其子樹平行機會（消除 `NewsSite-Nuxt` 1.21 ms/iter 無效雙重計算）、`push_node_record` 僅於有 `class` 屬性時呼叫 `cx.class_names`、L1 MPC 改為 64 sets 搭配 `hit_ways` 與 `merge_hot_from`（> 16 筆時僅回併曾重用項目，消除 `React-Stockcharts-SVG` 0.49 ms/iter 合併與 L2 驅逐），並將 `DEFAULT_PARALLEL_THRESHOLD` 調升至 `384`；不選僅調門檻的選項 B 或維持初版退步的選項 C。
 
 ## 待決定
 
-1. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
+無（全五段設計決定均已確認；第 5 段完成後依實測校準派工門檻、`WORK_UNIT` 與量測結果）。
 
 ## 之後的可能
 

@@ -27,7 +27,6 @@ use css::values::{Length, LengthPercentage, LengthUnit, LineWidth, parse_simple_
 
 /// Number of sets in the 2-way LRU per-attribute cache (512 × 2 = 1,024 entries).
 const ATTR_CACHE_SETS: usize = 512;
-const ATTR_CACHE_SET_MASK: usize = ATTR_CACHE_SETS - 1;
 
 struct AttrCacheEntry<K> {
     hash: u64,
@@ -37,36 +36,66 @@ struct AttrCacheEntry<K> {
 }
 
 /// Slow-parsed SVG presentation attributes' declarations by attribute name and
-/// value: fixed 2-way LRU set-associative cache (`512 × 2`, lazily allocated
-/// so HTML-only documents allocate nothing) with zero whole-table clears so
-/// unique values can never evict hot shared attributes.
+/// value: fixed 2-way LRU set-associative cache (`512 × 2` by default, lazily
+/// allocated so HTML-only documents allocate nothing) with zero whole-table
+/// clears so unique values can never evict hot shared attributes.
 pub struct PresentationAttributeCache<K> {
     buckets: Vec<[Option<AttrCacheEntry<K>>; 2]>,
+    set_mask: usize,
     len: usize,
 }
 
 impl<K> Default for PresentationAttributeCache<K> {
     fn default() -> Self {
-        Self {
-            buckets: Vec::new(),
-            len: 0,
-        }
+        Self::with_sets(ATTR_CACHE_SETS)
     }
 }
 
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "masked with ATTR_CACHE_SET_MASK (9 bits), always < ATTR_CACHE_SETS"
+    reason = "masked with `set_mask` (`sets - 1`), always < `sets`"
 )]
-fn attr_set_index(hash: u64) -> usize {
-    ((hash ^ hash.wrapping_shr(32)) as usize) & ATTR_CACHE_SET_MASK
+fn attr_set_index(hash: u64, set_mask: usize) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & set_mask
 }
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PresentationAttributeCache<u32>>();
 };
+
+impl<K> PresentationAttributeCache<K> {
+    /// Creates an empty cache with `sets` 2-way sets (`sets` must be a non-zero
+    /// power of two; smaller values such as `64` fit parallel worker L1 caches).
+    pub fn with_sets(sets: usize) -> Self {
+        assert!(
+            sets.is_power_of_two(),
+            "PresentationAttributeCache set count must be a non-zero power of two"
+        );
+        Self {
+            buckets: Vec::new(),
+            set_mask: sets.saturating_sub(1),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn set_count(&self) -> usize {
+        self.set_mask.saturating_add(1)
+    }
+
+    /// Clears stored entries while keeping bucket capacity for reuse.
+    pub fn reset_entries(&mut self) {
+        if self.len > 0 {
+            for bucket in &mut self.buckets {
+                bucket[0] = None;
+                bucket[1] = None;
+            }
+            self.len = 0;
+        }
+    }
+}
 
 impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
     #[inline]
@@ -81,7 +110,7 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
     /// style workers querying a shared main-thread cache snapshot.
     pub fn get_readonly(&self, name: &K, value: &str) -> Option<&[Declaration]> {
         let hash = Self::hash_entry(name, value);
-        let bucket = self.buckets.get(attr_set_index(hash))?;
+        let bucket = self.buckets.get(attr_set_index(hash, self.set_mask))?;
         for entry in bucket.iter().flatten() {
             if entry.hash == hash && entry.name == *name && &*entry.value == value {
                 return Some(&entry.declarations);
@@ -96,13 +125,34 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
         self.insert_hashed(hash, name, value, declarations);
     }
 
+    /// Merges entries from a worker-private L1 cache into `self`, preserving
+    /// MRU priority within each set.
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.len == 0 {
+            return;
+        }
+        for bucket in &other.buckets {
+            for way in [1, 0] {
+                if let Some(entry) = &bucket[way] {
+                    self.insert_hashed(
+                        entry.hash,
+                        entry.name.clone(),
+                        &entry.value,
+                        entry.declarations.clone(),
+                    );
+                }
+            }
+        }
+    }
+
     fn insert_hashed(&mut self, hash: u64, name: K, value: &str, declarations: Box<[Declaration]>) {
         if self.buckets.is_empty() {
+            let count = self.set_count();
             self.buckets = std::iter::repeat_with(|| [None, None])
-                .take(ATTR_CACHE_SETS)
+                .take(count)
                 .collect();
         }
-        let bucket = &mut self.buckets[attr_set_index(hash)];
+        let bucket = &mut self.buckets[attr_set_index(hash, self.set_mask)];
         let evicted = bucket[1].take();
         bucket[1] = bucket[0].take();
         bucket[0] = Some(AttrCacheEntry {
@@ -127,7 +177,7 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
         out: &mut Vec<Declaration>,
     ) {
         let hash = Self::hash_entry(name, value);
-        let set = attr_set_index(hash);
+        let set = attr_set_index(hash, self.set_mask);
 
         if let Some(bucket) = self.buckets.get_mut(set) {
             if let Some(entry) = &bucket[0]
@@ -146,6 +196,54 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
                 out.extend_from_slice(&entry.declarations);
                 bucket.swap(0, 1);
                 return;
+            }
+        }
+
+        let declarations: Box<[Declaration]> = parse().into_boxed_slice();
+        out.extend_from_slice(&declarations);
+        self.insert_hashed(hash, name.clone(), value, declarations);
+    }
+
+    /// L1/L2 variant of [`extend_declarations`](Self::extend_declarations) for
+    /// parallel workers: probes thread-private `self` then lock-free read-only
+    /// `l2`, inserting misses only into `self`.
+    pub fn extend_declarations_l1_l2(
+        &mut self,
+        l2: &Self,
+        name: &K,
+        value: &str,
+        parse: impl FnOnce() -> Vec<Declaration>,
+        out: &mut Vec<Declaration>,
+    ) {
+        let hash = Self::hash_entry(name, value);
+        let set = attr_set_index(hash, self.set_mask);
+
+        if let Some(bucket) = self.buckets.get_mut(set) {
+            if let Some(entry) = &bucket[0]
+                && entry.hash == hash
+                && entry.name == *name
+                && &*entry.value == value
+            {
+                out.extend_from_slice(&entry.declarations);
+                return;
+            }
+            if let Some(entry) = &bucket[1]
+                && entry.hash == hash
+                && entry.name == *name
+                && &*entry.value == value
+            {
+                out.extend_from_slice(&entry.declarations);
+                bucket.swap(0, 1);
+                return;
+            }
+        }
+
+        if let Some(bucket) = l2.buckets.get(attr_set_index(hash, l2.set_mask)) {
+            for entry in bucket.iter().flatten() {
+                if entry.hash == hash && entry.name == *name && &*entry.value == value {
+                    out.extend_from_slice(&entry.declarations);
+                    return;
+                }
             }
         }
 
@@ -1793,7 +1891,7 @@ mod tests {
             let mut h = rustc_hash::FxHasher::default();
             "stroke-dasharray".hash(&mut h);
             val.hash(&mut h);
-            attr_set_index(h.finish())
+            attr_set_index(h.finish(), ATTR_CACHE_SETS - 1)
         };
         // Find 3 distinct dasharray strings that map to the same 2-way set.
         let target_set = key_set("1 1");
@@ -1853,12 +1951,12 @@ mod tests {
     fn presentation_attribute_cache_readonly_preserves_lru_and_shares_across_threads() {
         use std::hash::{Hash, Hasher};
 
-        use super::attr_set_index;
+        use super::{ATTR_CACHE_SETS, attr_set_index};
         let key_set = |val: &str| {
             let mut h = rustc_hash::FxHasher::default();
             1u32.hash(&mut h);
             val.hash(&mut h);
-            attr_set_index(h.finish())
+            attr_set_index(h.finish(), ATTR_CACHE_SETS - 1)
         };
         let target_set = key_set("1 1");
         let mut colliding = vec!["1 1".to_owned()];
@@ -1892,7 +1990,7 @@ mod tests {
                 let mut h = rustc_hash::FxHasher::default();
                 n.hash(&mut h);
                 a.hash(&mut h);
-                attr_set_index(h.finish()) == target_set
+                attr_set_index(h.finish(), ATTR_CACHE_SETS - 1) == target_set
             })
             .expect("colliding attribute name in same set");
 
@@ -1915,5 +2013,63 @@ mod tests {
         assert!(cache.get_readonly(&1, a).is_none());
         assert_eq!(cache.get_readonly(&1, b), Some(decl_b.as_slice()));
         assert_eq!(cache.get_readonly(&1, c), Some(decl_c.as_slice()));
+    }
+
+    #[test]
+    fn presentation_attribute_cache_l1_l2_and_merge_across_set_counts() {
+        let mut l2: PresentationAttributeCache<u32> = PresentationAttributeCache::default();
+        let decl_a = svg_hint_declarations(SvgHint::Property, "stroke-dasharray", "3 2");
+        l2.insert(1, "3 2", decl_a.clone().into_boxed_slice());
+
+        let mut l1: PresentationAttributeCache<u32> = PresentationAttributeCache::with_sets(16);
+        let mut parses = 0usize;
+        let mut out = Vec::new();
+        l1.extend_declarations_l1_l2(
+            &l2,
+            &1,
+            "3 2",
+            || {
+                parses += 1;
+                svg_hint_declarations(SvgHint::Property, "stroke-dasharray", "3 2")
+            },
+            &mut out,
+        );
+        assert_eq!(parses, 0);
+        assert_eq!(out, decl_a);
+        assert_eq!(l1.len_for_testing(), 0);
+
+        out.clear();
+        l1.extend_declarations_l1_l2(
+            &l2,
+            &1,
+            "7 4",
+            || {
+                parses += 1;
+                svg_hint_declarations(SvgHint::Property, "stroke-dasharray", "7 4")
+            },
+            &mut out,
+        );
+        assert_eq!(parses, 1);
+        assert_eq!(l1.len_for_testing(), 1);
+        assert!(l2.get_readonly(&1, "7 4").is_none());
+
+        out.clear();
+        l1.extend_declarations_l1_l2(
+            &l2,
+            &1,
+            "7 4",
+            || {
+                parses += 1;
+                Vec::new()
+            },
+            &mut out,
+        );
+        assert_eq!(parses, 1);
+
+        l2.merge_from(&l1);
+        assert_eq!(l2.get_readonly(&1, "7 4"), Some(out.as_slice()));
+        l1.reset_entries();
+        assert_eq!(l1.len_for_testing(), 0);
+        assert!(l1.get_readonly(&1, "7 4").is_none());
     }
 }

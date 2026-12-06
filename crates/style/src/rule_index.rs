@@ -299,7 +299,34 @@ impl<'gc> ElementKeys<'gc> {
         attr_bloom: u64,
         attr_bits: u64,
     ) -> Self {
-        let local_hash = names::lower_hash(local);
+        Self::new_with_hash(
+            local,
+            names::lower_hash(local),
+            namespace,
+            is_html_document,
+            id,
+            classes,
+            attr_bloom,
+            attr_bits,
+        )
+    }
+
+    /// Variant taking a precomputed `local_hash` (for parallel style workers
+    /// that must not touch the thread-local `dom::names` table).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed element-key fields constructed once per element"
+    )]
+    pub(crate) fn new_with_hash(
+        local: NameId,
+        local_hash: u32,
+        namespace: NameId,
+        is_html_document: bool,
+        id: Option<(usize, u32)>,
+        classes: &'gc [dom::ClassName],
+        attr_bloom: u64,
+        attr_bits: u64,
+    ) -> Self {
         let is_html_ns = namespace == names::HTML_NAMESPACE;
         let is_svg_ns = namespace == names::SVG_NAMESPACE;
         let is_html_in_html_doc = is_html_ns && is_html_document;
@@ -432,6 +459,10 @@ pub(crate) struct RuleIndex {
     /// (allowing `collect_rule_blocks` to skip hashing non-UA attributes when
     /// author stylesheets contain no attribute selectors).
     pub(crate) has_attr_selectors: bool,
+    /// Whether ANY selector in this index fell back out of bytecode
+    /// compilation (e.g. exceeded `u16` op length), requiring single-threaded
+    /// `selectors::matching` evaluation.
+    pub(crate) has_fallback_selectors: bool,
     pub(crate) features: Features,
     /// Its invalidation sets.
     pub(crate) sets: crate::invalidation::FeatureSets,
@@ -468,6 +499,16 @@ pub(crate) struct Features {
     /// A sibling combinator left of a descendant or child one (`.a + .b
     /// .c`): what matches below the later siblings too.
     pub(crate) sibling_then_descendant: bool,
+    /// Any positional pseudo-class (`:first-child`, `:last-child`, `:only-child`,
+    /// `:nth-child`, `:nth-last-child`, `:*-of-type`, `of S`) or sibling
+    /// combinator left of a descendant or child combinator (so parallel
+    /// `FlatTree` computes sibling indices for context ancestors above the
+    /// parallel root).
+    pub(crate) ancestor_positional: bool,
+    /// Any sibling combinator (`+`, `~`), `:*-of-type`, or `:nth-*(of S)` left
+    /// of a descendant or child combinator (so parallel `FlatTree` materializes
+    /// shallow sibling context nodes for ancestors above the parallel root).
+    pub(crate) ancestor_sibling_or_type: bool,
     /// `:window-inactive`: the page taking or losing the focus styles the
     /// document again.
     pub(crate) window_inactive: bool,
@@ -486,6 +527,8 @@ impl Features {
         self.sibling |= other.sibling;
         self.later_siblings |= other.later_siblings;
         self.sibling_then_descendant |= other.sibling_then_descendant;
+        self.ancestor_positional |= other.ancestor_positional;
+        self.ancestor_sibling_or_type |= other.ancestor_sibling_or_type;
         self.window_inactive |= other.window_inactive;
         self.reach = self.reach.max(other.reach);
         self.reach_any |= other.reach_any;
@@ -506,8 +549,12 @@ impl Features {
     /// of them, a selector inside another's pseudo-class), and its
     /// combinators.
     fn add(&mut self, selector: &Selector<Impl>, outer: bool) {
+        self.add_with_depth(selector, outer, false);
+    }
+
+    fn add_with_depth(&mut self, selector: &Selector<Impl>, outer: bool, outer_descended: bool) {
         let mut left = outer;
-        let mut descended = false;
+        let mut descended = outer_descended;
         for component in selector.iter_raw_match_order() {
             match component {
                 Component::Combinator(combinator) => {
@@ -516,6 +563,10 @@ impl Features {
                             self.sibling = true;
                             self.later_siblings |= *combinator == Combinator::LaterSibling;
                             self.sibling_then_descendant |= descended;
+                            if descended {
+                                self.ancestor_positional = true;
+                                self.ancestor_sibling_or_type = true;
+                            }
                         }
                         Combinator::Descendant | Combinator::Child => descended = true,
                         _ => {}
@@ -550,14 +601,24 @@ impl Features {
                     self.attributes
                         .extend(crate::invalidation::pseudo_class_attributes(class));
                 }
+                Component::Nth(data) if descended => {
+                    self.ancestor_positional = true;
+                    if data.ty.is_of_type() {
+                        self.ancestor_sibling_or_type = true;
+                    }
+                }
                 Component::Negation(list) | Component::Is(list) | Component::Where(list) => {
                     for selector in list.slice() {
-                        self.add(selector, true);
+                        self.add_with_depth(selector, true, descended);
                     }
                 }
                 Component::NthOf(data) => {
+                    if descended {
+                        self.ancestor_positional = true;
+                        self.ancestor_sibling_or_type = true;
+                    }
                     for selector in data.selectors() {
-                        self.add(selector, true);
+                        self.add_with_depth(selector, true, descended);
                     }
                 }
                 Component::Has(_) => self.has = true,
@@ -754,6 +815,7 @@ impl RuleIndex {
             slotted: Vec::new(),
             parts: Vec::new(),
             has_attr_selectors: false,
+            has_fallback_selectors: false,
             features: Features::default(),
             sets: crate::invalidation::FeatureSets::default(),
             names: dom::StyleNames::default(),
@@ -803,6 +865,9 @@ impl RuleIndex {
                 }
                 let cold_idx =
                     u32::try_from(index.cold.len()).expect("fewer than 2^32 indexed selectors");
+                if info.code_len == 0 && info.covered == Covered::None {
+                    index.has_fallback_selectors = true;
+                }
                 index.cold.push(ColdEntry {
                     rule: rule as u32,
                     selector: at as u32,

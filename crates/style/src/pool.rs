@@ -10,10 +10,10 @@ use std::sync::OnceLock;
 /// overflows a worker's stack).
 const STYLE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum automatic worker count (Stylo's desktop cap of 8 workers: beyond 8,
-/// synchronization and work-stealing overhead outweigh parallel gains on
-/// typical DOM batches).
-const MAX_AUTO_STYLE_THREADS: usize = 8;
+/// Maximum automatic total style threads (1 main thread + 3 `StyleWorker`
+/// threads): fits within typical desktop/Apple Silicon performance cores
+/// without E-core stragglers or excess per-thread allocator arenas.
+const MAX_AUTO_STYLE_THREADS: usize = 4;
 
 /// Instance-owned lazy rayon worker pool for parallel style recalc.
 ///
@@ -30,11 +30,11 @@ const _: () = {
 };
 
 impl StylePool {
-    /// Default worker count for a machine with `available_cores` logical cores:
-    /// `(cores * 3 / 4).clamp(1, 8)` (Stylo's desktop heuristic).
+    /// Default total style thread count (main thread + background workers) for
+    /// a machine with `available_cores` logical cores: `(cores / 2).clamp(1, 4)`.
     #[inline]
     pub const fn default_num_threads_for(available_cores: usize) -> usize {
-        let scaled = available_cores.saturating_mul(3) / 4;
+        let scaled = available_cores / 2;
         if scaled < 1 {
             1
         } else if scaled > MAX_AUTO_STYLE_THREADS {
@@ -71,28 +71,24 @@ impl StylePool {
         self.pool.get().is_some()
     }
 
-    /// Returns the rayon pool, building it lazily on first call when
-    /// `num_threads > 1`. Returns `None` when `num_threads <= 1` or if OS
-    /// thread creation fails.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to parallel FlatTree workers in the next stage"
-        )
-    )]
+    /// Returns the rayon background worker pool, building it lazily on first
+    /// call when `num_threads > 1`. Spawns `num_threads - 1` background
+    /// `StyleWorker` threads because the renderer main thread participates
+    /// directly via `ThreadPool::in_place_scope`. Returns `None` when
+    /// `num_threads <= 1` or if OS thread creation fails.
     pub(crate) fn get_or_init(&self) -> Option<&rayon::ThreadPool> {
         if self.num_threads <= 1 {
             return None;
         }
+        let workers = self.num_threads.saturating_sub(1);
         self.pool
             .get_or_init(|| {
                 #[expect(
                     clippy::arithmetic_side_effects,
-                    reason = "worker index is below self.num_threads"
+                    reason = "worker index is below workers"
                 )]
                 let built = rayon::ThreadPoolBuilder::new()
-                    .num_threads(self.num_threads)
+                    .num_threads(workers)
                     .stack_size(STYLE_WORKER_STACK_BYTES)
                     .thread_name(|i| format!("StyleWorker{}", i + 1))
                     .build();
@@ -122,12 +118,12 @@ mod tests {
         assert_eq!(StylePool::default_num_threads_for(0), 1);
         assert_eq!(StylePool::default_num_threads_for(1), 1);
         assert_eq!(StylePool::default_num_threads_for(2), 1);
-        assert_eq!(StylePool::default_num_threads_for(3), 2);
-        assert_eq!(StylePool::default_num_threads_for(4), 3);
-        assert_eq!(StylePool::default_num_threads_for(8), 6);
-        assert_eq!(StylePool::default_num_threads_for(10), 7);
-        assert_eq!(StylePool::default_num_threads_for(12), 8);
-        assert_eq!(StylePool::default_num_threads_for(64), 8);
+        assert_eq!(StylePool::default_num_threads_for(3), 1);
+        assert_eq!(StylePool::default_num_threads_for(4), 2);
+        assert_eq!(StylePool::default_num_threads_for(6), 3);
+        assert_eq!(StylePool::default_num_threads_for(8), 4);
+        assert_eq!(StylePool::default_num_threads_for(10), 4);
+        assert_eq!(StylePool::default_num_threads_for(64), 4);
         assert!(StylePool::default_num_threads() >= 1);
         assert!(StylePool::default_num_threads() <= MAX_AUTO_STYLE_THREADS);
     }

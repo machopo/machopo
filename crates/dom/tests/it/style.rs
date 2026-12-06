@@ -1206,3 +1206,37 @@ fn local_recalc_and_clear_invalidation_flags_keep_restyle_marks_without_touching
         assert!(cx.style_flags(b).contains(StyleFlags::LOCAL_STYLE_RECALC));
     });
 }
+
+#[test]
+fn for_each_attribute_raw_skips_dirty_style_unless_requested() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let bare = cx.create_element(doc, QualName::html("span"));
+        assert!(!cx.has_any_attribute_fast(bare));
+        let decl = css::CssPropertyValueSet::parse("color: red");
+        cx.set_inline_style(bare, std::sync::Arc::new(decl.clone()));
+        assert!(cx.has_any_attribute_fast(bare));
+
+        let el = cx.create_element(doc, QualName::html("div"));
+        cx.set_attribute(el, "data-k", "v");
+        cx.set_inline_style(el, std::sync::Arc::new(decl));
+
+        let mut seen_nosync = Vec::new();
+        cx.for_each_attribute_raw(el, false, |qname, value| {
+            seen_nosync.push((qname.local(), value.borrow().to_string()));
+        });
+        assert_eq!(seen_nosync, vec![(names::intern("data-k"), "v".to_owned())]);
+
+        let mut seen_sync = Vec::new();
+        cx.for_each_attribute_raw(el, true, |qname, value| {
+            seen_sync.push((qname.local(), value.borrow().to_string()));
+        });
+        assert!(
+            seen_sync
+                .iter()
+                .any(|(local, val)| *local == names::local::STYLE && val.contains("red")),
+            "sync_style=true must serialize and yield dirty style attribute: {seen_sync:?}"
+        );
+    });
+}

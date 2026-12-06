@@ -23,6 +23,58 @@ struct Source<'c, 'a, 'gc> {
     element: NodeRef<'gc>,
 }
 
+/// Pre-resolved non-fixed HTML presentational hint attribute names captured
+/// once on the main thread so parallel workers evaluate HTML hints without
+/// touching the thread-local `dom::names` table.
+#[derive(Clone, Copy)]
+pub(crate) struct HtmlHintNames {
+    bordercolor: Option<NameId>,
+    leftmargin: Option<NameId>,
+    topmargin: Option<NameId>,
+}
+
+impl HtmlHintNames {
+    pub(crate) fn capture() -> Self {
+        Self {
+            bordercolor: names::find("bordercolor"),
+            leftmargin: names::find("leftmargin"),
+            topmargin: names::find("topmargin"),
+        }
+    }
+
+    #[inline]
+    fn resolve(self, attribute: HintAttribute) -> Option<NameId> {
+        use names::local;
+        Some(match attribute {
+            HintAttribute::Align => local::ALIGN,
+            HintAttribute::Background => local::BACKGROUND,
+            HintAttribute::Bgcolor => local::BGCOLOR,
+            HintAttribute::Border => local::BORDER,
+            HintAttribute::Bordercolor => return self.bordercolor,
+            HintAttribute::Cellpadding => local::CELLPADDING,
+            HintAttribute::Cellspacing => local::CELLSPACING,
+            HintAttribute::Color => local::COLOR,
+            HintAttribute::Face => local::FACE,
+            HintAttribute::Frameborder => local::FRAMEBORDER,
+            HintAttribute::Height => local::HEIGHT,
+            HintAttribute::Leftmargin => return self.leftmargin,
+            HintAttribute::Marginheight => local::MARGINHEIGHT,
+            HintAttribute::Marginwidth => local::MARGINWIDTH,
+            HintAttribute::Noshade => local::NOSHADE,
+            HintAttribute::Nowrap => local::NOWRAP,
+            HintAttribute::Reversed => local::REVERSED,
+            HintAttribute::Size => local::SIZE,
+            HintAttribute::Start => local::START,
+            HintAttribute::Text => local::TEXT,
+            HintAttribute::Topmargin => return self.topmargin,
+            HintAttribute::Type => local::TYPE,
+            HintAttribute::Valign => local::VALIGN,
+            HintAttribute::Value => local::VALUE,
+            HintAttribute::Width => local::WIDTH,
+        })
+    }
+}
+
 /// An attribute's local name: those not among the fixed names are found
 /// in the thread's names, none if no element has had one.
 fn name(attribute: HintAttribute) -> Option<NameId> {
@@ -143,7 +195,7 @@ impl HintSource for Source<'_, '_, '_> {
 }
 
 /// What of an HTML element its hints are of, by its local name.
-fn hint_element_local(local: NameId) -> Option<HintElement> {
+pub(crate) fn hint_element_local(local: NameId) -> Option<HintElement> {
     use names::local;
     Some(match local {
         local::OL => HintElement::Ol,
@@ -178,9 +230,8 @@ fn hint_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<HintElem
 }
 
 /// Number of sets in the 2-way LRU whole-element presentation cache
-/// (`512 × 2 = 1,024` entries).
+/// (`512 × 2 = 1,024` entries by default).
 const WHOLE_CACHE_SETS: usize = 512;
-const WHOLE_CACHE_SET_MASK: usize = WHOLE_CACHE_SETS - 1;
 /// Size of the 2-sighting admission filter (8 KiB, lazily allocated): unique
 /// per-bar SVG elements (`<rect x="12.5" y="40.2" ...>`) never allocate cache
 /// keys or evict hot shared elements (`<line stroke="currentColor">`).
@@ -200,10 +251,10 @@ fn nonzero_hash(hash: u64) -> NonZeroU64 {
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "masked with WHOLE_CACHE_SET_MASK (9 bits), always < WHOLE_CACHE_SETS"
+    reason = "masked with `set_mask` (`sets - 1`), always < `sets`"
 )]
-fn whole_set_index(hash: u64) -> usize {
-    ((hash ^ hash.wrapping_shr(32)) as usize) & WHOLE_CACHE_SET_MASK
+fn whole_set_index(hash: u64, set_mask: usize) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & set_mask
 }
 
 #[inline]
@@ -225,13 +276,19 @@ struct WholeEntry {
 /// elements whose presentation attributes match share one `Arc<CssPropertyValueSet>`
 /// so new elements allocate nothing and hit `MatchedPropertiesCache` via `Arc::ptr_eq`.
 /// Guarded by a 2-sighting filter so unique geometry elements never thrash it.
-#[derive(Default)]
 pub(crate) struct WholeElementPresentationCache {
     buckets: Vec<[Option<WholeEntry>; 2]>,
+    set_mask: usize,
     recent_hashes: Vec<u64>,
     svg_table: Option<SvgHintTable>,
     len: usize,
     pub(crate) hits: usize,
+}
+
+impl Default for WholeElementPresentationCache {
+    fn default() -> Self {
+        Self::with_sets(WHOLE_CACHE_SETS)
+    }
 }
 
 const _: () = {
@@ -241,12 +298,34 @@ const _: () = {
 };
 
 impl WholeElementPresentationCache {
+    pub(crate) fn with_sets(sets: usize) -> Self {
+        assert!(
+            sets.is_power_of_two(),
+            "WholeElementPresentationCache set count must be a non-zero power of two"
+        );
+        Self {
+            buckets: Vec::new(),
+            set_mask: sets.saturating_sub(1),
+            recent_hashes: Vec::new(),
+            svg_table: None,
+            len: 0,
+            hits: 0,
+        }
+    }
+
+    #[inline]
+    fn set_count(&self) -> usize {
+        self.set_mask.saturating_add(1)
+    }
+
     fn get(
         &mut self,
         digest: NonZeroU64,
         attrs: &[(NameId, SvgAttrSpec, StrRef<'_>)],
     ) -> Option<Arc<CssPropertyValueSet>> {
-        let bucket = self.buckets.get_mut(whole_set_index(digest.get()))?;
+        let bucket = self
+            .buckets
+            .get_mut(whole_set_index(digest.get(), self.set_mask))?;
         let matches = |entry: &WholeEntry| {
             entry.digest == digest
                 && entry.attrs.len() == attrs.len()
@@ -273,21 +352,50 @@ impl WholeElementPresentationCache {
         None
     }
 
+    fn get_strs(
+        &mut self,
+        digest: NonZeroU64,
+        attrs: &[(NameId, &str)],
+    ) -> Option<Arc<CssPropertyValueSet>> {
+        let bucket = self
+            .buckets
+            .get_mut(whole_set_index(digest.get(), self.set_mask))?;
+        let matches = |entry: &WholeEntry| {
+            entry.digest == digest
+                && entry.attrs.len() == attrs.len()
+                && entry
+                    .attrs
+                    .iter()
+                    .zip(attrs)
+                    .all(|((k1, v1), (k2, v2))| k1 == k2 && &**v1 == *v2)
+        };
+        if let Some(entry) = &bucket[0]
+            && matches(entry)
+        {
+            self.hits = self.hits.wrapping_add(1);
+            return Some(entry.declarations.clone());
+        }
+        if let Some(entry) = &bucket[1]
+            && matches(entry)
+        {
+            self.hits = self.hits.wrapping_add(1);
+            let declarations = entry.declarations.clone();
+            bucket.swap(0, 1);
+            return Some(declarations);
+        }
+        None
+    }
+
     /// Lock-free read-only lookup without mutating LRU order or hit counts:
     /// for parallel style workers querying a shared cache snapshot.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to parallel FlatTree workers in the next stage"
-        )
-    )]
     pub(crate) fn get_readonly(
         &self,
         digest: NonZeroU64,
         attrs: &[(NameId, &str)],
     ) -> Option<Arc<CssPropertyValueSet>> {
-        let bucket = self.buckets.get(whole_set_index(digest.get()))?;
+        let bucket = self
+            .buckets
+            .get(whole_set_index(digest.get(), self.set_mask))?;
         for entry in bucket.iter().flatten() {
             if entry.digest == digest
                 && entry.attrs.len() == attrs.len()
@@ -331,13 +439,6 @@ impl WholeElementPresentationCache {
 
     /// Inserts an entry keyed by `(NameId, &str)` pairs (for merging parallel
     /// worker entries back into the main-thread cache).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to parallel FlatTree workers in the next stage"
-        )
-    )]
     pub(crate) fn insert_strs(
         &mut self,
         digest: NonZeroU64,
@@ -351,6 +452,41 @@ impl WholeElementPresentationCache {
         self.insert_key(digest, key, declarations);
     }
 
+    /// Merges entries and hit counts from a parallel worker's L1 cache into
+    /// `self`, preserving MRU order within each set.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.len > 0 {
+            for bucket in &other.buckets {
+                for way in [1, 0] {
+                    if let Some(entry) = &bucket[way] {
+                        self.insert_key(
+                            entry.digest,
+                            entry.attrs.clone(),
+                            entry.declarations.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        self.hits = self.hits.wrapping_add(other.hits);
+    }
+
+    /// Clears stored entries and hit counters while retaining bucket storage
+    /// for worker reuse across parallel recalcs.
+    pub(crate) fn reset_entries(&mut self) {
+        if self.len > 0 {
+            for bucket in &mut self.buckets {
+                bucket[0] = None;
+                bucket[1] = None;
+            }
+            self.len = 0;
+        }
+        if !self.recent_hashes.is_empty() {
+            self.recent_hashes.fill(0);
+        }
+        self.hits = 0;
+    }
+
     fn insert_key(
         &mut self,
         digest: NonZeroU64,
@@ -358,11 +494,12 @@ impl WholeElementPresentationCache {
         declarations: Arc<CssPropertyValueSet>,
     ) {
         if self.buckets.is_empty() {
+            let count = self.set_count();
             self.buckets = std::iter::repeat_with(|| [None, None])
-                .take(WHOLE_CACHE_SETS)
+                .take(count)
                 .collect();
         }
-        let bucket = &mut self.buckets[whole_set_index(digest.get())];
+        let bucket = &mut self.buckets[whole_set_index(digest.get(), self.set_mask)];
         let evicted = bucket[1].take();
         bucket[1] = bucket[0].take();
         bucket[0] = Some(WholeEntry {
@@ -384,13 +521,6 @@ impl WholeElementPresentationCache {
 
     /// Read-only access to the pre-built `SvgHintTable` (returns `None` until
     /// [`ensure_svg_table`](Self::ensure_svg_table) has been called).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to parallel FlatTree workers in the next stage"
-        )
-    )]
     pub(crate) fn svg_table_ref(&self) -> Option<&SvgHintTable> {
         self.svg_table.as_ref()
     }
@@ -519,8 +649,13 @@ impl SvgHintTable {
     }
 
     #[inline]
-    fn tag_mask(&self, local: NameId) -> u16 {
+    pub(crate) fn tag_mask(&self, local: NameId) -> u16 {
         self.tag_masks.get(&local).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn is_presentation_attr(&self, tag_mask: u16, attr_local: NameId) -> bool {
+        self.lookup(tag_mask, attr_local).is_some()
     }
 
     #[inline]
@@ -544,8 +679,323 @@ pub(crate) fn can_cache_on_element<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>)
     let Some(name) = cx.qualified_name(element) else {
         return false;
     };
-    !(name.namespace() == names::HTML_NAMESPACE
-        && matches!(name.local(), names::local::TD | names::local::TH))
+    can_cache_on_element_parts(name.namespace(), name.local())
+}
+
+#[inline]
+pub(crate) fn can_cache_on_element_parts(namespace: NameId, local: NameId) -> bool {
+    !(namespace == names::HTML_NAMESPACE && matches!(local, names::local::TD | names::local::TH))
+}
+
+/// Attribute slice view passed from `FlatTree` into thread-safe HTML/SVG hint
+/// computation without touching DOM GC or thread-local tables.
+#[derive(Clone, Copy)]
+pub(crate) struct FlatHintAttr<'a> {
+    pub(crate) qname: QualifiedName,
+    pub(crate) ns: NameId,
+    pub(crate) local: NameId,
+    pub(crate) value: &'a str,
+}
+
+struct FlatHintSource<'a> {
+    names: HtmlHintNames,
+    attrs: &'a [FlatHintAttr<'a>],
+    table_attrs: Option<&'a [FlatHintAttr<'a>]>,
+}
+
+impl HintSource for FlatHintSource<'_> {
+    fn attribute(&self, attribute: HintAttribute) -> Option<String> {
+        let local = self.names.resolve(attribute)?;
+        self.attrs
+            .iter()
+            .find(|attr| attr.ns == names::NONE && attr.local == local)
+            .map(|attr| attr.value.to_owned())
+    }
+
+    fn in_order(&self, attributes: &[HintAttribute]) -> Vec<(HintAttribute, String)> {
+        let wanted: SmallVec<[(NameId, HintAttribute); 8]> = attributes
+            .iter()
+            .filter_map(|&attribute| Some((self.names.resolve(attribute)?, attribute)))
+            .collect();
+        self.attrs
+            .iter()
+            .filter_map(|attr| {
+                if attr.ns != names::NONE {
+                    return None;
+                }
+                let &(_, attribute) = wanted.iter().find(|&&(local, _)| local == attr.local)?;
+                Some((attribute, attr.value.to_owned()))
+            })
+            .collect()
+    }
+
+    fn cell_table(&self) -> Option<Self> {
+        self.table_attrs.map(|table_attrs| Self {
+            names: self.names,
+            attrs: table_attrs,
+            table_attrs: None,
+        })
+    }
+}
+
+/// Thread-safe HTML presentational hint computation over `FlatTree` snapshots
+/// (zero DOM / TLS access; produces bit-for-bit identical declarations and
+/// MPC digest as [`declarations`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat-tree HTML hints pass pre-snapshotted flags and attribute slices"
+)]
+pub(crate) fn flat_html_declarations(
+    qname: QualifiedName,
+    local: NameId,
+    attrs: &[FlatHintAttr<'_>],
+    table_attrs: Option<&[FlatHintAttr<'_>]>,
+    hint_names: HtmlHintNames,
+    editable_wrap: bool,
+    seen_dir: bool,
+    is_dir_auto: bool,
+    directionality: computed_style::Direction,
+    base: Option<&css::UrlContext>,
+) -> Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)> {
+    let kind = hint_element_local(local);
+    let attr_count = attrs.len();
+    let run_html =
+        kind.is_some_and(|k| attr_count > 0 || matches!(k, HintElement::Td | HintElement::Th));
+    let has_dir = seen_dir && (attr_count > 0 || local == names::local::BDI);
+    if !run_html && !editable_wrap && !has_dir {
+        return None;
+    }
+    let mut hints = match kind {
+        Some(kind) if run_html => style_resolver::html_hints(
+            kind,
+            &FlatHintSource {
+                names: hint_names,
+                attrs,
+                table_attrs,
+            },
+        ),
+        _ => Vec::new(),
+    };
+    if editable_wrap {
+        hints.push(css::properties::Declaration {
+            id: css::properties::LonghandId::OverflowWrap,
+            value: css::properties::Value::OverflowWrap(computed_style::OverflowWrap::BreakWord),
+        });
+    }
+    if has_dir {
+        flat_dir_declarations(attrs, local, is_dir_auto, directionality, &mut hints);
+    }
+    if hints.is_empty() {
+        return None;
+    }
+    let mut set = CssPropertyValueSet::from_declarations(hints);
+    if set.has_unresolved_urls()
+        && let Some(base) = base
+    {
+        set.resolve_urls(base);
+    }
+    let mut hasher = rustc_hash::FxHasher::default();
+    Some(qname).hash(&mut hasher);
+    for attr in attrs {
+        if is_non_hint_plain_attribute(attr.qname) {
+            continue;
+        }
+        attr.qname.hash(&mut hasher);
+        attr.value.hash(&mut hasher);
+    }
+    Some((Arc::new(set), Some(nonzero_hash(hasher.finish()))))
+}
+
+fn flat_dir_declarations(
+    attrs: &[FlatHintAttr<'_>],
+    local: NameId,
+    is_dir_auto: bool,
+    directionality: computed_style::Direction,
+    out: &mut Vec<css::properties::Declaration>,
+) {
+    use computed_style::{Direction, UnicodeBidi};
+    use css::properties::{Declaration, LonghandId, Value};
+    use names::local as l;
+    let direction = |direction| Declaration {
+        id: LonghandId::Direction,
+        value: Value::Direction(direction),
+    };
+    if is_dir_auto {
+        out.push(direction(directionality));
+    }
+    let Some(dir) = attrs
+        .iter()
+        .find(|attr| attr.ns == names::NONE && attr.local == l::DIR)
+        .map(|attr| attr.value)
+    else {
+        return;
+    };
+    if dir.eq_ignore_ascii_case("auto") {
+        if [l::BDO, l::TEXTAREA, l::PRE].contains(&local) {
+            return;
+        }
+        let plaintext = local == l::INPUT
+            && attrs
+                .iter()
+                .find(|attr| attr.ns == names::NONE && attr.local == l::TYPE)
+                .is_some_and(|attr| {
+                    ["search", "tel", "url", "email"]
+                        .iter()
+                        .any(|text| attr.value.eq_ignore_ascii_case(text))
+                });
+        out.push(Declaration {
+            id: LonghandId::UnicodeBidi,
+            value: Value::UnicodeBidi(if plaintext {
+                UnicodeBidi::Plaintext
+            } else {
+                UnicodeBidi::Isolate
+            }),
+        });
+    } else if dir.eq_ignore_ascii_case("ltr") {
+        out.push(direction(Direction::Ltr));
+    } else if dir.eq_ignore_ascii_case("rtl") {
+        out.push(direction(Direction::Rtl));
+    } else if local == l::BODY {
+        out.push(direction(Direction::Ltr));
+    }
+}
+
+/// Thread-safe SVG presentation attribute computation over `FlatTree` snapshots
+/// using L1 worker-private + L2 read-only shared caches (zero DOM / TLS access).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat-tree SVG hints thread prebuilt SvgHintTable, NameSnapshot, and L1/L2 caches"
+)]
+pub(crate) fn flat_svg_declarations(
+    local: NameId,
+    attrs_in: &[FlatHintAttr<'_>],
+    svg_table: &SvgHintTable,
+    name_snapshot: &names::NameSnapshot,
+    base: Option<&css::UrlContext>,
+    l1_pres: &mut style_resolver::PresentationAttributeCache<NameId>,
+    l2_pres: &style_resolver::PresentationAttributeCache<NameId>,
+    l1_whole: &mut WholeElementPresentationCache,
+    l2_whole: &WholeElementPresentationCache,
+) -> Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)> {
+    if attrs_in.is_empty() {
+        return None;
+    }
+    let tag_mask = svg_table.tag_mask(local);
+    let mut specs: SmallVec<[(NameId, SvgAttrSpec, &str); 8]> = SmallVec::new();
+    let mut key_pairs: SmallVec<[(NameId, &str); 8]> = SmallVec::new();
+    let mut has_long_d = false;
+    for attr in attrs_in {
+        if attr.ns != names::NONE {
+            continue;
+        }
+        let spec = svg_table.lookup(tag_mask, attr.local);
+        #[cfg(debug_assertions)]
+        {
+            let local_str = name_snapshot
+                .get(local)
+                .expect("SVG local name present in snapshot");
+            let attr_str = name_snapshot
+                .get(attr.local)
+                .expect("SVG attribute name present in snapshot");
+            debug_assert_eq!(
+                spec.map(|s| s.hint),
+                style_resolver::svg_hint(local_str, attr_str),
+                "SvgHintTable diverged for <{local_str} {attr_str}>"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = name_snapshot;
+        let Some(spec) = spec else {
+            continue;
+        };
+        if spec.hint == SvgHint::D && attr.value.len() > LONG_D_THRESHOLD {
+            has_long_d = true;
+        }
+        specs.push((attr.local, spec, attr.value));
+        key_pairs.push((attr.local, attr.value));
+    }
+    if specs.is_empty() {
+        return None;
+    }
+
+    let hints_digest = if has_long_d {
+        None
+    } else {
+        let mut hasher = rustc_hash::FxHasher::default();
+        for &(attr_local, text) in &key_pairs {
+            attr_local.hash(&mut hasher);
+            text.hash(&mut hasher);
+        }
+        Some(nonzero_hash(hasher.finish()))
+    };
+
+    if let Some(digest) = hints_digest {
+        if let Some(cached) = l1_whole.get_strs(digest, &key_pairs) {
+            return Some((cached, Some(digest)));
+        }
+        if let Some(cached) = l2_whole.get_readonly(digest, &key_pairs) {
+            l1_whole.hits = l1_whole.hits.wrapping_add(1);
+            return Some((cached, Some(digest)));
+        }
+    }
+
+    let mut out = Vec::with_capacity(specs.len());
+    for &(attr_local, spec, text) in &specs {
+        match spec.hint {
+            SvgHint::D => {
+                if let Some(segments) = css::parse_d_attribute(text) {
+                    out.push(css::properties::Declaration {
+                        id: css::properties::LonghandId::D,
+                        value: css::properties::Value::AbsolutePath(segments),
+                    });
+                }
+            }
+            SvgHint::Transform => {
+                if let Some(functions) = css::svg::parse_transform_attribute(text) {
+                    out.push(css::properties::Declaration {
+                        id: css::properties::LonghandId::Transform,
+                        value: css::properties::Value::Transform(functions),
+                    });
+                }
+            }
+            SvgHint::Property => {
+                if let Some(declaration) = style_resolver::try_fast_svg_property(spec.name, text) {
+                    out.push(declaration);
+                } else {
+                    l1_pres.extend_declarations_l1_l2(
+                        l2_pres,
+                        &attr_local,
+                        text,
+                        || {
+                            style_resolver::svg_hint_declarations(
+                                SvgHint::Property,
+                                spec.name,
+                                text,
+                            )
+                        },
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let mut set = CssPropertyValueSet::from_declarations(out);
+    let had_unresolved_urls = set.has_unresolved_urls();
+    if had_unresolved_urls && let Some(base) = base {
+        set.resolve_urls(base);
+    }
+    let declarations = Arc::new(set);
+    if let Some(digest) = hints_digest
+        && !had_unresolved_urls
+        && key_pairs.len() <= WHOLE_MAX_ATTRS
+        && l1_whole.record_and_should_admit(digest)
+    {
+        l1_whole.insert_strs(digest, &key_pairs, declarations.clone());
+    }
+    Some((declarations, hints_digest))
 }
 
 /// `element`'s presentational hints, as declarations, and a digest of the
@@ -961,8 +1411,14 @@ mod tests {
             // which must evict LRU `blue` while preserving promoted `red`.
             let d2 = NonZeroU64::new(1 + WHOLE_CACHE_SETS as u64).unwrap();
             let d3 = NonZeroU64::new(1 + 2 * WHOLE_CACHE_SETS as u64).unwrap();
-            assert_eq!(whole_set_index(d1.get()), whole_set_index(d2.get()));
-            assert_eq!(whole_set_index(d1.get()), whole_set_index(d3.get()));
+            assert_eq!(
+                whole_set_index(d1.get(), WHOLE_CACHE_SETS - 1),
+                whole_set_index(d2.get(), WHOLE_CACHE_SETS - 1)
+            );
+            assert_eq!(
+                whole_set_index(d1.get(), WHOLE_CACHE_SETS - 1),
+                whole_set_index(d3.get(), WHOLE_CACHE_SETS - 1)
+            );
             cache.insert(d2, &a_blue, set_blue.clone());
             assert!(Arc::ptr_eq(&cache.get(d1, &a_red).unwrap(), &set_red));
             cache.insert(d3, &a_green, set_green.clone());

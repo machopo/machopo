@@ -304,6 +304,91 @@ pub fn cascade_blocks(
     }
 }
 
+/// Parallel worker variant of [`cascade_blocks`]: queries a thread-private `l1`
+/// cache first, then lock-free read-only `l2` (full and partial hits), writing
+/// misses and partial-hit backfills only into `l1` so parallel workers suffer
+/// zero lock contention.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "style cascade entry point takes the distinct cascade inputs plus L1/L2 caches"
+)]
+pub fn cascade_blocks_l1_l2(
+    blocks: &[Block<'_>],
+    parent: &ComputedStyle,
+    layout_parent: &ComputedStyle,
+    position: Position,
+    root_font_size: f32,
+    env: Environment,
+    applies: fn(LonghandId) -> bool,
+    shared_parent: Option<&Arc<ComputedStyle>>,
+    l1: &mut MatchedPropertiesCache,
+    l2: &MatchedPropertiesCache,
+) -> Arc<ComputedStyle> {
+    debug_assert!(
+        blocks.is_sorted_by_key(|(priority, ..)| *priority),
+        "cascade_blocks_l1_l2 expects blocks sorted by CascadePriority"
+    );
+    let styled = || {
+        Arc::new(adjust(
+            cascade_declarations(blocks, parent, root_font_size, env, applies, None),
+            parent,
+            layout_parent,
+            position,
+        ))
+    };
+    if !MatchedPropertiesCache::takes(blocks, position) {
+        return styled();
+    }
+    debug_assert!(
+        l1.has_environment(&env) && l2.has_environment(&env),
+        "MatchedPropertiesCache::sync_environment must be called before cascade_blocks_l1_l2"
+    );
+    let key = CacheKey {
+        blocks,
+        parent,
+        shared_parent,
+        position,
+        root_font_size,
+        applies,
+    };
+    let (base_hash, full_hash) = MatchedPropertiesCache::hashes(&key);
+    let found = l1
+        .find_hashed(&key, full_hash)
+        .or_else(|| {
+            let hit = l2.find_hashed_readonly(&key, full_hash)?;
+            l1.hits = l1.hits.wrapping_add(1);
+            Some(hit)
+        })
+        .or_else(|| l1.find_partial_hashed(&key, base_hash, full_hash, env))
+        .or_else(|| {
+            let hit = l2.find_partial_hashed_readonly(&key, base_hash, env)?;
+            l1.backfill_partial(&key, full_hash, &hit);
+            l1.partial_hits = l1.partial_hits.wrapping_add(1);
+            Some(hit.into_style())
+        });
+    match found {
+        Some(style) => {
+            debug_assert_eq!(*style, *styled());
+            style
+        }
+        None => {
+            let (cascaded, deps_flags) =
+                cascade_declarations_with_deps(blocks, parent, root_font_size, env, applies, None);
+            let (style, adjust_flags) =
+                adjust_with_flags(cascaded, parent, layout_parent, position);
+            let style = Arc::new(style);
+            l1.add_with_hashes(
+                &key,
+                base_hash,
+                full_hash,
+                &style,
+                deps_flags | adjust_flags,
+            );
+            style
+        }
+    }
+}
+
 /// What the adjustments of a cascade (`adjust`) take of where its element
 /// is and what it is: part of a matched properties cache key, so that its
 /// entries are adjusted and shared as they are.
@@ -952,7 +1037,6 @@ pub fn push_block<'a>(
 const CACHE_WAYS: usize = 4;
 const PARTIAL_WAYS: usize = 2;
 const CACHE_SETS: usize = 1024;
-const CACHE_SET_MASK: usize = CACHE_SETS - 1;
 
 /// Dependency and adjustment flags stored on each [`CacheEntry`] for partial
 /// hit validation (all 6 bits pack into one `u8`).
@@ -985,23 +1069,39 @@ struct PartialBucket {
     entries: [Option<Arc<CacheEntry>>; PARTIAL_WAYS],
 }
 
+/// Maximum set count for which [`MatchedPropertiesCache`] maintains per-way
+/// reuse tracking (`hit_ways`) so [`MatchedPropertiesCache::merge_hot_from`]
+/// can skip one-shot entries when merging a worker L1 cache into L2.
+const HIT_TRACK_MAX_SETS: usize = 128;
+
+/// Small-L1 threshold below which [`MatchedPropertiesCache::merge_hot_from`]
+/// merges every stored entry to warm L2 across low-cardinality HTML passes.
+const MERGE_ALL_MAX_LEN: usize = 16;
+
 /// What cascading sets of declaration blocks gave (Blink's
 /// `MatchedPropertiesCache`), supporting both full hits (same rules, position,
 /// root font size, and parent inherited values) and non-inherited partial hits
 /// (same rules, position, and root font size under a different parent).
 ///
 /// Uses a dual set-associative layout with prefix-reused hashing:
-/// - Main table (`1024 × 4` = 64 KB): keyed on the full hash including
-///   `parent.hash_inherited_summary()`, preserving multi-parent full hits with
-///   zero thrashing and zero partial-table touches on full hit.
-/// - Partial table (`1024 × 2` = 32 KB): keyed on the non-inherited base hash
+/// - Main table (`1024 × 4` = 64 KB by default, or smaller power-of-two sets
+///   for worker-private L1 caches via [`MatchedPropertiesCache::with_sets`]):
+///   keyed on the full hash including `parent.hash_inherited_summary()`,
+///   preserving multi-parent full hits with zero thrashing and zero
+///   partial-table touches on full hit.
+/// - Partial table (`sets × 2`): keyed on the non-inherited base hash
 ///   (reusing the same `FxHasher` prefix) and sharing `Arc<CacheEntry>` with
 ///   the main table; consulted only on full miss, with partial-hit results
 ///   backfilled into the main table so subsequent siblings full-hit.
-#[derive(Default)]
 pub struct MatchedPropertiesCache {
     buckets: Vec<CacheBucket>,
     partial_buckets: Vec<PartialBucket>,
+    /// Per-set reuse bits for compact worker L1 caches (`set_count <= 128`,
+    /// empty on the 1,024-set L2 cache): bits `0..4` mark reused main ways and
+    /// bits `4..6` mark reused partial ways.
+    hit_ways: Vec<u8>,
+    /// Bitmask (`sets - 1`, always `power_of_two - 1`) selecting set indices.
+    set_mask: usize,
     len: usize,
     /// Environment all currently stored entries were cascaded under; when
     /// viewport, system colors, or link colors change, the cache clears.
@@ -1010,6 +1110,12 @@ pub struct MatchedPropertiesCache {
     pub hits: usize,
     /// How many partial-hit cascades it has given so far (for tests).
     pub partial_hits: usize,
+}
+
+impl Default for MatchedPropertiesCache {
+    fn default() -> Self {
+        Self::with_sets(CACHE_SETS)
+    }
 }
 
 /// What a cascade is looked for in the matched properties cache with.
@@ -1130,10 +1236,10 @@ impl CachedBlock {
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "masked with CACHE_SET_MASK (10 bits), always < CACHE_SETS"
+    reason = "masked with `set_mask` (`sets - 1`), always < `sets`"
 )]
-fn set_index(hash: u64) -> usize {
-    ((hash ^ hash.wrapping_shr(32)) as usize) & CACHE_SET_MASK
+fn set_index(hash: u64, set_mask: usize) -> usize {
+    ((hash ^ hash.wrapping_shr(32)) as usize) & set_mask
 }
 
 /// Result of a read-only partial hit against a shared [`MatchedPropertiesCache`]:
@@ -1164,6 +1270,31 @@ const _: () = {
 };
 
 impl MatchedPropertiesCache {
+    /// Creates an empty cache with `sets` sets (`sets` must be a non-zero power
+    /// of two; `CACHE_SETS = 1024` for the main L2 cache, smaller values such
+    /// as `128` for compact L1d-resident parallel worker caches).
+    pub fn with_sets(sets: usize) -> Self {
+        assert!(
+            sets.is_power_of_two(),
+            "MatchedPropertiesCache set count must be a non-zero power of two"
+        );
+        Self {
+            buckets: Vec::new(),
+            partial_buckets: Vec::new(),
+            hit_ways: Vec::new(),
+            set_mask: sets.saturating_sub(1),
+            len: 0,
+            env: None,
+            hits: 0,
+            partial_hits: 0,
+        }
+    }
+
+    #[inline]
+    fn set_count(&self) -> usize {
+        self.set_mask.saturating_add(1)
+    }
+
     /// How many cached cascades are currently stored across all sets.
     pub fn len(&self) -> usize {
         self.len
@@ -1277,7 +1408,7 @@ impl MatchedPropertiesCache {
         if self.buckets.is_empty() {
             return None;
         }
-        let bucket = &self.buckets[set_index(hash)];
+        let bucket = &self.buckets[set_index(hash, self.set_mask)];
         for way in 0..CACHE_WAYS {
             if bucket.hashes[way] == hash
                 && let Some(entry) = bucket.entries[way].as_deref()
@@ -1300,7 +1431,7 @@ impl MatchedPropertiesCache {
         if self.partial_buckets.is_empty() {
             return None;
         }
-        let bucket = &self.partial_buckets[set_index(base_hash)];
+        let bucket = &self.partial_buckets[set_index(base_hash, self.set_mask)];
         for way in 0..PARTIAL_WAYS {
             if bucket.hashes[way] == base_hash
                 && let Some(entry) = bucket.entries[way].as_ref()
@@ -1334,7 +1465,7 @@ impl MatchedPropertiesCache {
             style: Arc::clone(&hit.style),
             flags: hit.template.flags,
         });
-        self.insert_main_entry(full_hash, main_entry);
+        self.insert_main_entry_with_hot(full_hash, main_entry, true);
     }
 
     /// Deterministically merges cached entries from `other` (e.g. a parallel
@@ -1344,17 +1475,19 @@ impl MatchedPropertiesCache {
         if self.env != other.env {
             return;
         }
-        for bucket in &other.partial_buckets {
-            for way in (0..PARTIAL_WAYS).rev() {
-                if let Some(entry) = &bucket.entries[way] {
-                    self.insert_partial_entry(bucket.hashes[way], Arc::clone(entry));
+        if other.len > 0 {
+            for bucket in &other.partial_buckets {
+                for way in (0..PARTIAL_WAYS).rev() {
+                    if let Some(entry) = &bucket.entries[way] {
+                        self.insert_partial_entry(bucket.hashes[way], Arc::clone(entry));
+                    }
                 }
             }
-        }
-        for bucket in &other.buckets {
-            for way in (0..CACHE_WAYS).rev() {
-                if let Some(entry) = &bucket.entries[way] {
-                    self.insert_main_entry(bucket.hashes[way], Arc::clone(entry));
+            for bucket in &other.buckets {
+                for way in (0..CACHE_WAYS).rev() {
+                    if let Some(entry) = &bucket.entries[way] {
+                        self.insert_main_entry(bucket.hashes[way], Arc::clone(entry));
+                    }
                 }
             }
         }
@@ -1362,11 +1495,85 @@ impl MatchedPropertiesCache {
         self.partial_hits = self.partial_hits.wrapping_add(other.partial_hits);
     }
 
+    /// Reuse-filtered variant of [`merge_from`](Self::merge_from) for parallel
+    /// worker L1 caches: merges all entries when `other.len <= 16` (warming L2
+    /// on low-cardinality pages), and otherwise promotes only entries that
+    /// proved reuse inside `other` (`hit_ways != 0`) so one-shot unique
+    /// geometries (such as per-bar SVG elements) neither waste merge time nor
+    /// evict hot entries from L2.
+    pub fn merge_hot_from(&mut self, other: &Self) {
+        if self.env != other.env {
+            return;
+        }
+        if other.len > 0 {
+            if other.len <= MERGE_ALL_MAX_LEN || other.hit_ways.is_empty() {
+                self.merge_from(other);
+                return;
+            }
+            const PARTIAL_BIT: [u8; PARTIAL_WAYS] = [1 << 4, 1 << 5];
+            const MAIN_BIT: [u8; CACHE_WAYS] = [1 << 0, 1 << 1, 1 << 2, 1 << 3];
+            for (set_idx, &bits) in other.hit_ways.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                if bits & 0x30 != 0
+                    && let Some(bucket) = other.partial_buckets.get(set_idx)
+                {
+                    for way in (0..PARTIAL_WAYS).rev() {
+                        if bits & PARTIAL_BIT[way] != 0
+                            && let Some(entry) = &bucket.entries[way]
+                        {
+                            self.insert_partial_entry(bucket.hashes[way], Arc::clone(entry));
+                        }
+                    }
+                }
+                if bits & 0x0F != 0
+                    && let Some(bucket) = other.buckets.get(set_idx)
+                {
+                    for way in (0..CACHE_WAYS).rev() {
+                        if bits & MAIN_BIT[way] != 0
+                            && let Some(entry) = &bucket.entries[way]
+                        {
+                            self.insert_main_entry(bucket.hashes[way], Arc::clone(entry));
+                        }
+                    }
+                }
+            }
+        }
+        self.hits = self.hits.wrapping_add(other.hits);
+        self.partial_hits = self.partial_hits.wrapping_add(other.partial_hits);
+    }
+
+    /// Clears stored entries and resets hit counters while retaining bucket
+    /// storage and keeping `env` unchanged (for reusing a worker L1 cache
+    /// across parallel recalcs).
+    pub fn reset_entries(&mut self) {
+        if self.len > 0 {
+            for bucket in &mut self.buckets {
+                if bucket.hashes[0] != 0 {
+                    *bucket = CacheBucket::default();
+                }
+            }
+            for bucket in &mut self.partial_buckets {
+                if bucket.hashes[0] != 0 {
+                    *bucket = PartialBucket::default();
+                }
+            }
+            if !self.hit_ways.is_empty() {
+                self.hit_ways.fill(0);
+            }
+            self.len = 0;
+        }
+        self.hits = 0;
+        self.partial_hits = 0;
+    }
+
     pub fn find_hashed(&mut self, key: &CacheKey<'_, '_>, hash: u64) -> Option<Arc<ComputedStyle>> {
         if self.buckets.is_empty() {
             return None;
         }
-        let bucket = &mut self.buckets[set_index(hash)];
+        let set = set_index(hash, self.set_mask);
+        let bucket = &mut self.buckets[set];
         for way in 0..CACHE_WAYS {
             if bucket.hashes[way] == hash
                 && let Some(entry) = bucket.entries[way].as_deref()
@@ -1376,6 +1583,9 @@ impl MatchedPropertiesCache {
                 if way != 0 {
                     bucket.hashes[..=way].rotate_right(1);
                     bucket.entries[..=way].rotate_right(1);
+                }
+                if let Some(bits) = self.hit_ways.get_mut(set) {
+                    promote_main_hit_bits(bits, way);
                 }
                 // A statistic: wrapping only miscounts.
                 self.hits = self.hits.wrapping_add(1);
@@ -1399,7 +1609,7 @@ impl MatchedPropertiesCache {
         if self.partial_buckets.is_empty() {
             return None;
         }
-        let partial_idx = set_index(base_hash);
+        let partial_idx = set_index(base_hash, self.set_mask);
         let mut matched: Option<(usize, Arc<ComputedStyle>, Arc<CacheEntry>)> = None;
         {
             let bucket = &self.partial_buckets[partial_idx];
@@ -1420,6 +1630,9 @@ impl MatchedPropertiesCache {
             bucket.hashes.swap(0, way);
             bucket.entries.swap(0, way);
         }
+        if let Some(bits) = self.hit_ways.get_mut(partial_idx) {
+            promote_partial_hit_bits(bits, way);
+        }
         self.partial_hits = self.partial_hits.wrapping_add(1);
         // Backfill the main full-hit table so subsequent elements under the
         // same parent hit the main table in O(1) without touching the partial
@@ -1438,16 +1651,30 @@ impl MatchedPropertiesCache {
                 style: style.clone(),
                 flags: template.flags,
             });
-            self.insert_main_entry(full_hash, main_entry);
+            self.insert_main_entry_with_hot(full_hash, main_entry, true);
         }
         Some(style)
     }
 
     fn insert_main_entry(&mut self, full_hash: u64, entry: Arc<CacheEntry>) {
+        self.insert_main_entry_with_hot(full_hash, entry, false);
+    }
+
+    fn insert_main_entry_with_hot(
+        &mut self,
+        full_hash: u64,
+        entry: Arc<CacheEntry>,
+        initial_hot: bool,
+    ) {
         if self.buckets.is_empty() {
-            self.buckets = (0..CACHE_SETS).map(|_| CacheBucket::default()).collect();
+            let count = self.set_count();
+            self.buckets = (0..count).map(|_| CacheBucket::default()).collect();
+            if count <= HIT_TRACK_MAX_SETS && self.hit_ways.is_empty() {
+                self.hit_ways = vec![0; count];
+            }
         }
-        let bucket = &mut self.buckets[set_index(full_hash)];
+        let set = set_index(full_hash, self.set_mask);
+        let bucket = &mut self.buckets[set];
         if bucket.entries[CACHE_WAYS - 1].is_none() {
             self.len = self.len.saturating_add(1);
         }
@@ -1455,13 +1682,22 @@ impl MatchedPropertiesCache {
         bucket.entries.rotate_right(1);
         bucket.hashes[0] = full_hash;
         bucket.entries[0] = Some(entry);
+        if let Some(bits) = self.hit_ways.get_mut(set) {
+            let main = ((*bits & 0x0F) << 1) & 0x0F | u8::from(initial_hot);
+            *bits = (*bits & 0xF0) | main;
+        }
     }
 
     fn insert_partial_entry(&mut self, base_hash: u64, entry: Arc<CacheEntry>) {
         if self.partial_buckets.is_empty() {
-            self.partial_buckets = (0..CACHE_SETS).map(|_| PartialBucket::default()).collect();
+            let count = self.set_count();
+            self.partial_buckets = (0..count).map(|_| PartialBucket::default()).collect();
+            if count <= HIT_TRACK_MAX_SETS && self.hit_ways.is_empty() {
+                self.hit_ways = vec![0; count];
+            }
         }
-        let bucket = &mut self.partial_buckets[set_index(base_hash)];
+        let set = set_index(base_hash, self.set_mask);
+        let bucket = &mut self.partial_buckets[set];
         // If way 0 already holds an entry with the exact same base key and
         // dependency signature, replace it in place rather than evicting way 1.
         if bucket.hashes[0] == base_hash
@@ -1475,6 +1711,10 @@ impl MatchedPropertiesCache {
         bucket.entries.rotate_right(1);
         bucket.hashes[0] = base_hash;
         bucket.entries[0] = Some(entry);
+        if let Some(bits) = self.hit_ways.get_mut(set) {
+            let p0 = (*bits >> 4) & 1;
+            *bits = (*bits & 0x0F) | (p0 << 5);
+        }
     }
 
     /// Keeps what `key`'s blocks gave at the MRU slot of its set (evicting
@@ -1552,8 +1792,33 @@ impl MatchedPropertiesCache {
         for bucket in &mut self.partial_buckets {
             *bucket = PartialBucket::default();
         }
+        if !self.hit_ways.is_empty() {
+            self.hit_ways.fill(0);
+        }
         self.len = 0;
         self.env = None;
+    }
+}
+
+#[inline]
+fn promote_main_hit_bits(bits: &mut u8, way: usize) {
+    let main = *bits & 0x0F;
+    let next = match way {
+        0 => main | 1,
+        1 => (main & 0b1100) | ((main & 0b0001) << 1) | 1,
+        2 => (main & 0b1000) | ((main & 0b0011) << 1) | 1,
+        _ => ((main & 0b0111) << 1) | 1,
+    };
+    *bits = (*bits & 0xF0) | next;
+}
+
+#[inline]
+fn promote_partial_hit_bits(bits: &mut u8, way: usize) {
+    if way == 0 {
+        *bits |= 1 << 4;
+    } else {
+        let p0 = (*bits >> 4) & 1;
+        *bits = (*bits & 0x0F) | (p0 << 5) | (1 << 4);
     }
 }
 
@@ -2603,5 +2868,319 @@ mod tests {
         // Original `p_red` remains intact in the 4-way set.
         let still_red = l2.find_readonly(&k_red).expect("red preserved in L2");
         assert!(Arc::ptr_eq(&still_red, &s_red));
+    }
+
+    #[test]
+    fn cascade_blocks_l1_l2_probes_full_partial_and_merges_across_set_counts() {
+        let parse_rule = |css: &str| {
+            let mut log = css::stylesheet::ParseLog::default();
+            let sheet = css::stylesheet::Stylesheet::parse(css, Origin::Author, &mut log);
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn rule_block(rule: &Arc<StyleRule>) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(Origin::Author, false),
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    specificity: 10,
+                    order: 1,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(rule),
+            )
+        }
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+
+        let env = test_env();
+        let pos = test_position();
+        let mut p_red = ComputedStyle::initial();
+        p_red.color = gfx::Color::rgb(200, 0, 0);
+        let p_red = Arc::new(p_red);
+
+        let mut p_blue = ComputedStyle::initial();
+        p_blue.color = gfx::Color::rgb(0, 0, 200);
+        let p_blue = Arc::new(p_blue);
+
+        let r_margin = parse_rule("div { width: 40px; margin-top: 12px }");
+        let r_pad = parse_rule("div { height: 24px; padding-left: 8px }");
+        let b_margin = [rule_block(&r_margin)];
+        let b_pad = [rule_block(&r_pad)];
+
+        let mut l2 = MatchedPropertiesCache::default();
+        l2.sync_environment(env);
+        let s_l2 = cascade_blocks(
+            &b_margin,
+            &p_red,
+            &p_red,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_red),
+            Some(&mut l2),
+        );
+        assert_eq!(l2.len(), 1);
+
+        let mut l1 = MatchedPropertiesCache::with_sets(16);
+        l1.sync_environment(env);
+
+        // 1. L2 full hit: returns same Arc, increments L1 hits without mutating L1 len.
+        let hit_l2 = cascade_blocks_l1_l2(
+            &b_margin,
+            &p_red,
+            &p_red,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_red),
+            &mut l1,
+            &l2,
+        );
+        assert!(Arc::ptr_eq(&hit_l2, &s_l2));
+        assert_eq!(l1.hits, 1);
+        assert_eq!(l1.len(), 0);
+
+        // 2. L2 partial hit under `p_blue`: backfills L1 main table and shares non-inherited group.
+        let partial_l2 = cascade_blocks_l1_l2(
+            &b_margin,
+            &p_blue,
+            &p_blue,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_blue),
+            &mut l1,
+            &l2,
+        );
+        assert_eq!(partial_l2.color, p_blue.color);
+        assert!(Arc::ptr_eq(&partial_l2.box_data, &s_l2.box_data));
+        assert_eq!(l1.partial_hits, 1);
+        assert_eq!(l1.len(), 1);
+
+        // 3. Subsequent identical call full-hits L1 directly.
+        let hit_l1 = cascade_blocks_l1_l2(
+            &b_margin,
+            &p_blue,
+            &p_blue,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_blue),
+            &mut l1,
+            &l2,
+        );
+        assert!(Arc::ptr_eq(&hit_l1, &partial_l2));
+        assert_eq!(l1.hits, 2);
+
+        // 4. Full miss cascades and populates L1 (L2 remains read-only).
+        let miss_l1 = cascade_blocks_l1_l2(
+            &b_pad,
+            &p_red,
+            &p_red,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_red),
+            &mut l1,
+            &l2,
+        );
+        assert_eq!(l1.len(), 2);
+        assert_eq!(l2.len(), 1);
+
+        // 5. L1 partial hit under `p_blue` (not present in L2): hits L1 partial table.
+        let partial_l1 = cascade_blocks_l1_l2(
+            &b_pad,
+            &p_blue,
+            &p_blue,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_blue),
+            &mut l1,
+            &l2,
+        );
+        assert_eq!(partial_l1.color, p_blue.color);
+        assert!(Arc::ptr_eq(&partial_l1.box_data, &miss_l1.box_data));
+        assert_eq!(l1.partial_hits, 2);
+        assert_eq!(l1.len(), 3);
+
+        // 6. Merge 16-set L1 into 1,024-set L2 and reset L1 while preserving env.
+        l2.merge_from(&l1);
+        assert!(l2.len() >= 4);
+        assert_eq!(l2.hits, 2);
+        assert_eq!(l2.partial_hits, 2);
+        let k_pad = CacheKey {
+            blocks: &b_pad,
+            parent: &p_red,
+            shared_parent: Some(&p_red),
+            position: pos,
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert_eq!(l2.find(&k_pad).as_deref(), Some(&*miss_l1));
+
+        l1.reset_entries();
+        assert_eq!(l1.len(), 0);
+        assert_eq!(l1.hits, 0);
+        assert_eq!(l1.partial_hits, 0);
+        assert!(l1.has_environment(&env));
+    }
+
+    #[test]
+    fn merge_hot_from_promotes_reused_entries_and_skips_one_shots() {
+        let parse_rule = |css: &str| {
+            let mut log = css::stylesheet::ParseLog::default();
+            let sheet = css::stylesheet::Stylesheet::parse(css, Origin::Author, &mut log);
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn rule_block(rule: &Arc<StyleRule>) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(Origin::Author, false),
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    specificity: 10,
+                    order: 1,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(rule),
+            )
+        }
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+
+        let env = test_env();
+        let pos = test_position();
+        let p_a = Arc::new(ComputedStyle::initial());
+        let mut p_b = ComputedStyle::initial();
+        p_b.color = gfx::Color::rgb(10, 20, 30);
+        let p_b = Arc::new(p_b);
+
+        let rules: Vec<Arc<StyleRule>> = (0..20)
+            .map(|i| parse_rule(&format!("div {{ margin-top: {i}px; }}")))
+            .collect();
+
+        let mut l2 = MatchedPropertiesCache::default();
+        l2.sync_environment(env);
+        let mut l1 = MatchedPropertiesCache::with_sets(64);
+        l1.sync_environment(env);
+
+        // Insert 20 unique entries (> MERGE_ALL_MAX_LEN = 16).
+        for rule in &rules {
+            let b = [rule_block(rule)];
+            let _ = cascade_blocks_l1_l2(
+                &b,
+                &p_a,
+                &p_a,
+                pos,
+                16.0,
+                env,
+                all_apply,
+                Some(&p_a),
+                &mut l1,
+                &l2,
+            );
+        }
+        // Reuse rule 0 via full hit, and rule 1 via partial hit under `p_b`.
+        let b0 = [rule_block(&rules[0])];
+        let s0 = cascade_blocks_l1_l2(
+            &b0,
+            &p_a,
+            &p_a,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_a),
+            &mut l1,
+            &l2,
+        );
+        let b1 = [rule_block(&rules[1])];
+        let s1_b = cascade_blocks_l1_l2(
+            &b1,
+            &p_b,
+            &p_b,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_b),
+            &mut l1,
+            &l2,
+        );
+        assert!(l1.len() > MERGE_ALL_MAX_LEN);
+
+        l2.merge_hot_from(&l1);
+        assert_eq!(l2.hits, 1);
+        assert_eq!(l2.partial_hits, 1);
+        // Reused rule 0 (full hit) and rule 1 (partial-hit backfill) are in L2.
+        let k0 = CacheKey {
+            blocks: &b0,
+            parent: &p_a,
+            shared_parent: Some(&p_a),
+            position: pos,
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert_eq!(l2.find_readonly(&k0).as_deref(), Some(&*s0));
+        let k1_b = CacheKey {
+            blocks: &b1,
+            parent: &p_b,
+            shared_parent: Some(&p_b),
+            position: pos,
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert_eq!(l2.find_readonly(&k1_b).as_deref(), Some(&*s1_b));
+        // One-shot rules (e.g. rule 15) were NOT promoted into L2.
+        let b15 = [rule_block(&rules[15])];
+        let k15 = CacheKey {
+            blocks: &b15,
+            parent: &p_a,
+            shared_parent: Some(&p_a),
+            position: pos,
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert!(l2.find_readonly(&k15).is_none());
+
+        // After `reset_entries()`, reuse bits are cleared too.
+        l1.reset_entries();
+        assert!(l1.hit_ways.iter().all(|&b| b == 0));
+
+        // Low-cardinality L1 (`<= MERGE_ALL_MAX_LEN`) merges all entries even on 1st sight.
+        let _ = cascade_blocks_l1_l2(
+            &b15,
+            &p_a,
+            &p_a,
+            pos,
+            16.0,
+            env,
+            all_apply,
+            Some(&p_a),
+            &mut l1,
+            &l2,
+        );
+        assert!(l1.len() <= MERGE_ALL_MAX_LEN);
+        l2.merge_hot_from(&l1);
+        assert!(l2.find_readonly(&k15).is_some());
     }
 }

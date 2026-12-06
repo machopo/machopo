@@ -1789,6 +1789,24 @@ fn match_nth_inner<E: MatchElement, S: MatchSink<E>>(
         return false;
     }
 
+    // O(1) precomputed sibling index fast path (for flat-tree elements),
+    // covering both `:first-child`/`:last-child`/`:only-child` edge checks and
+    // `:nth-child`/`:nth-last-child` without touching sibling links or caches.
+    if !is_of_type
+        && !has_selectors
+        && let Some((from_start, from_end)) = element.sibling_element_index()
+    {
+        return if is_edge {
+            if is_from_end {
+                from_end == 1
+            } else {
+                from_start == 1
+            }
+        } else {
+            an_plus_b.matches_index(if is_from_end { from_end } else { from_start })
+        };
+    }
+
     if is_edge {
         return if is_from_end {
             element.next_sibling_element()
@@ -1796,14 +1814,6 @@ fn match_nth_inner<E: MatchElement, S: MatchSink<E>>(
             element.prev_sibling_element()
         }
         .is_none();
-    }
-
-    // O(1) precomputed sibling index fast path (for flat-tree elements).
-    if !is_of_type
-        && !has_selectors
-        && let Some((from_start, from_end)) = element.sibling_element_index()
-    {
-        return an_plus_b.matches_index(if is_from_end { from_end } else { from_start });
     }
 
     let store_addr = std::ptr::from_ref(store).addr();

@@ -31,6 +31,7 @@ mod matched_properties;
 mod matching;
 mod media;
 mod page;
+mod parallel;
 mod parts;
 mod query;
 mod recalc;

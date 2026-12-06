@@ -10,7 +10,7 @@
 | 第 2 段：統一純 Safe Rust Bytecode Selector Matcher 與 `Walk::matching`／桶收集瘦身（2A-a、2B-a） | 完成 | 2026-12-06 |
 | 第 3 段：`SelectorQuery` 全面加速（3A-a） | 完成 | 2026-12-06 |
 | 第 4 段：`Sync` 底座、實例擁有 `StylePool` 與 Pass 1／Pass 2 解耦（4A-a、4B-a） | 完成 | 2026-12-06 |
-| 第 5 段：按需輕量 `FlatTree`（SoA）＋ `rayon` 多核平行 Style ＋ 並發 L1/L2 雙表 MPC | 待開始 | |
+| 第 5 段：按需輕量 `FlatTree`（SoA）＋ `rayon` 多核平行 Style ＋ 並發 L1/L2 雙表 MPC（5A-a） | 完成 | 2026-12-06 |
 
 ## 驗收
 
@@ -25,6 +25,7 @@
 | 第 3 段：`dom::Cx::has_class_without_alloc`（`CLASSES_STALE` 時只讀掃描 `class` 屬性與單 token interned 位址快路徑，免物化 `ClassList`）與 `SelectorQuery` 統一 Bytecode＋`NoopSink` 整合（單 compound 零配置走樹、`SmallVec` 多 compound 走樹、非元素跳過 `first_child`、`Compound` interned 位址比對、subject `list_bloom` 交集剪枝、`never_matches` O(1) 短路、quirks `#id` 修正與 `matches`/`closest` 快路徑） | `dom::it::style::has_class_without_alloc_avoids_materializing_stale_class_list`、`style::it::query::*`（`fallback_matches_for_testing() == 0`）與 `stage3-mutants.toml` |
 | 第 4 段：純 Safe Rust `Sync` 底座（`dom::names::Arc<NameSnapshot>`、`PinnedRuleIndex { Arc<RuleIndex>, Rc<[DomString]> }`、`WholeElementPresentationCache` 改 `Box<str>`＋`SvgHintTable` 預建＋`get_readonly`、移除 `RefCell<MatchedPropertiesCache>` 與 MPC／`PresentationAttributeCache` 無鎖唯讀查詢＋L1/L2 `merge_from`）與實例擁有惰性 `StylePool`（8 MiB stack、`StyleWorker1..N`、`(cores * 3 / 4).clamp(1, 8)` 預設、`RendererFlags::num_style_threads` 與 `--num-style-threads`） | `dom::names::tests::name_snapshot_*`、`style_resolver::hints::tests::presentation_attribute_cache_readonly_*`、`style_resolver::cascade::tests::readonly_lookup_*`、`style::hints::tests::whole_element_cache_readonly_*`、`style::rule_index::tests::pinned_rule_index_*`、`style::pool::tests::*`、`shell` CLI 單元測試與 `stage4-mutants.toml` |
 | 第 4 段：Pass 1（Invalidation）／Pass 2（Restyle）解耦（`Node::recalc: Cell<u8>` 維持 `size_of::<Node>() == 56`、`StyleFlags::LOCAL_STYLE_RECALC`、`clear_invalidation_flags`／`mark_style_recalc_local`／`mark_style_recalc_subtree`、`Walk::invalidate_*` 與 `Walk::restyle_*` 徹底移除尾端二次走樹、`<slot>` 含 `::slotted()` 規則時傳播分配元素、debug 唯讀 `verify` 與 `assert_tree_style_clean`） | `dom::it::style::local_recalc_*`、`style::it::recalc::pass1_pass2_decoupling_*`、`style::it::invalidation::*`、`style::it::shadow::*`、reftest（`cascade`/`invalidation`/`shadow`/`generated`）、WPT（`css/selectors/invalidation`、`css/css-shadow`）與 `stage4-mutants.toml` |
+| 第 5 段：按需輕量 SoA `FlatTree`／`FlatTreeArena`（`dom::Cx::for_each_attribute_raw`/`has_any_attribute_fast` 避開非 `[style]` 序列化、ancestor context 前綴含 `Features::ancestor_positional`/`ancestor_sibling_or_type` 與 `<table>` 屬性、100% 純 safe Rust 零 TLS）＋ `rayon` DFS-preorder `split_at_mut`／`WORK_UNIT = 32` 兄弟批次與大子樹脊柱降層 ＋ 並發 L1/L2 快取（`cascade_blocks_l1_l2`、`extend_declarations_l1_l2`、`WholeElementPresentationCache::merge_from`）＋ Phase 3 確定性寫回、inline 委派與 debug `verify_parallel_styled` 逐元素交叉核對 | `dom::it::style::for_each_attribute_raw_skips_dirty_style_unless_requested`、`style_resolver::cascade::tests::cascade_blocks_l1_l2_*`、`style_resolver::hints::tests::presentation_attribute_cache_l1_l2_*`、`style::it::parallel::*`（8 組 4-thread vs single-thread 逐位元等價測試）、reftest（`cascade`/`invalidation`/`shadow`/`generated`）、WPT（`css/selectors`、`css/css-shadow`、`css/css-pseudo`、`css/css-transitions`、`svg`）與 `stage5-mutants.toml` |
 
 ## 做過的檢查
 
@@ -129,3 +130,43 @@
   - `cargo test --workspace`：63 個 suite、6,200 passed、0 failed、1 ignored（既有）。
   - `python3 scripts/test.py reftest --processes 6 cascade invalidation shadow generated`：33/33 通過、0 非預期。
   - `python3 scripts/test.py wpt --no-build --processes 6 css/selectors/invalidation css/css-shadow`：474 checks（216 tests / 258 subtests；expected 426、skipped 48）、0 非預期。
+
+### 2026-12-06（第 5 段：按需輕量 `FlatTree`（SoA）＋ `rayon` 多核平行 Style ＋ 並發 L1/L2 雙表 MPC）
+
+- **實作摘要**：
+  - **DOM 單趟原始屬性走訪與 L1/L2 快取底座**：
+    - `crates/dom/src/lib.rs` 新增 `Cx::for_each_attribute_raw(element, sync_style, f)` 與 `Cx::has_any_attribute_fast`，無 `[style]` 規則時單趟拍平不觸發延後 `style` 屬性序列化。
+    - `crates/style_resolver/src/{cascade,hints}.rs` 與 `crates/style/src/hints.rs` 為 `MatchedPropertiesCache`、`PresentationAttributeCache`、`WholeElementPresentationCache` 補上可設定組數 `with_sets`、`reset_entries`、`merge_from` 及零鎖爭用 L1/L2 入口（`cascade_blocks_l1_l2`、`extend_declarations_l1_l2`、`flat_html_declarations`、`flat_svg_declarations`、`HtmlHintNames::capture`）。
+    - `crates/style/src/{bloom,matcher,rule_index}.rs` 補上零 TLS `StyleBloom::push_precomputed`、`ElementKeys::new_with_hash`、`Features::{ancestor_positional, ancestor_sibling_or_type}`、`RuleIndex::has_fallback_selectors`，並將 `match_nth_inner` 的 `sibling_element_index` O(1) 快路徑提前覆蓋 `:first-child`/`:last-child`/`:only-child`。
+  - **純 Safe Rust SoA `FlatTree` 與 `rayon` 平行引擎（`crates/style/src/parallel.rs`）**：
+    - `FlatTree`／`FlatTreeArena`（編譯期斷言 `Send + Sync`，帶上限 `shrink_if_large` 跨次重用）＋有界 `reaches_parallel_threshold`（預設 `128` 髒元素，未達門檻關閉子樹重複探測）；`flatten_for_parallel` 產出只讀祖先 context 前綴（`ancestor_sibling_or_type` 時淺層物化至多 512 祖先兄弟、任意 HTML `<table>` 皆快照屬性供 `<td>`/`<th>` hints）與 DFS-preorder 工作切片。
+    - `run_parallel_style` 以 `split_at_mut` 切分互斥輸出切片、`WORK_UNIT = 32` 打包小兄弟批次、`PARALLEL_SPLIT_MIN = 48` 脊柱原地降層並以 `par_iter_mut` 派發至 `StylePool`；每條 worker 透過 `rayon::current_thread_index()` 索引獨立 `Mutex<WorkerScratch>`（僅在葉順序工作單元持鎖、絕不跨 `rayon` 派發，零爭用零死鎖），持有 LCA 差量同步 `StyleBloom` 與 `128`-set L1 MPC／惰性 `64`-set SVG L1；`FlatMatchElement`（16 bytes `Copy`、零 TLS）與 `FlatSink`（先讀後 `fetch_or` 原子 `selector_flags`/`state_deps`）共用統一 bytecode matcher；`Skip`/`CleanContainer` 遇祖先變更、動畫 `may_start_change`、shadow host、`<slot>`、UA shadow 控制項與 `LocalOnly` 變動子樹皆標記為 Phase 3 inline 委派。
+  - **Pass 2 串接與確定性寫回（`crates/style/src/lib.rs`）**：
+    - `Walk::restyle_children_direct` 於滿足條件且達門檻時切入 `restyle_children_parallel`：預建 `SvgHintTable`、拍平、平行執行、Phase 3a 原子 `selector_flags`/`state_deps` 寫回、Phase 3b 確定性 worker 編號順序 L1→L2 合併重設、Phase 3c DFS-preorder 寫回（含 `content: attr()`、`background_image_urls`、`viewport_used`、`CHILD_HAS_EXPLICIT_INHERITANCE` 與 inline `Delegate`），並於 debug build 對每筆平行元素以獨立 `verify_cache` 執行 `verify_parallel_styled` 與單執行緒 `Walk::cascade` 逐筆交叉斷言。
+- **Mutation test**（`python3 scripts/test.py mutate --keep-going rfcs/0162-parallel-style-and-selector-matcher/stage5-mutants.toml`）：
+  - 首輪 33 條（涵蓋 `dom::for_each_attribute_raw`/`has_any_attribute_fast`、`cascade_blocks_l1_l2`、`PresentationAttributeCache` L1/L2、`match_nth_inner` `is_edge`、`Features::ancestor_*`、`StyleBloom::push_precomputed`、`HtmlHintNames`/`WholeElementPresentationCache`、`reaches_parallel_threshold`、`sync_bloom_to`、quirks `#id`/`.class`、`:lang`、`FlatSink`、`<table>` hints、`Delegate`／`Skip`／`CleanContainer`／`may_start_change`／`LocalOnly`／`explicit_inheritance`、`:has()` 閘門、`content: attr()`、`background_image_urls`、`viewport_used`）抓到 29 條；4 條未抓到原因皆明確（`header + main .item` 被同測項 `:nth-of-type(2)` 遮蔽、quirks `#MyId`/`.MyClass` 單 compound 走了 `eval_covered` 而未經 `FlatMatchElement`、以及 `set_viewport` 放在單執行緒 `c1` 變更之後）。補齊 3 處測試（獨立 `header + main .item` 增量、quirks `#MyMain .item`/`.MyWrap .item` 祖先匹配、平行 pass 後立刻 `set_viewport`）後重跑達成 **33/33（100%）抓到，0 漏、0 等價**。
+- **靜態檢查與格式**：
+  - `python3 scripts/sanity.py deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 全部通過。
+  - `cargo fmt --check` 通過。
+  - `cargo clippy --workspace --all-targets -- -D warnings` 通過（0 警告）。
+- **測試**：
+  - 單元與整合測試：`dom`（`style::for_each_attribute_raw_skips_dirty_style_unless_requested`）、`style_resolver`（20/20）、`style`（16 unit + 609 integration，含 `parallel::*` 8 組 4-thread vs single-thread 逐位元等價驗證與零 fallback）、`text`、`ui`、`viz`、`viz_platform` 與 workspace 全部 63 個 suite 全數驗證通過；其中 `cargo test --workspace` 全體並發期間曾出現 2 筆與 style 無關之既有高負載時序 flake（首輪 `ipc` `inherited_pipe::children_started_at_once_each_have_their_own_ends_alone` 8 子行程併發逾時 `BrokenPipe`，重跑整包 `ipc` 135/135 全過；次輪 `shell` 既有跨站 iframe 測項 `webdriver::frames_of_another_site_are_worked_in` 於併發負載下失敗，於無背景編譯負載下單獨連跑 3/3 皆通過）。
+  - `python3 scripts/test.py reftest --processes 6 cascade invalidation shadow generated`：33/33 通過、0 非預期（於預設多執行緒 `StylePool` ＋ debug `verify_parallel_styled` 開啟下執行）。
+  - `python3 scripts/test.py wpt --no-build --processes 6 css/selectors css/css-shadow css/css-pseudo css/css-transitions svg`：7,731 checks（755 tests / 6,976 subtests；expected 7,683、skipped 48）、0 非預期。
+
+### 2026-12-06（第 5 段效能實測與選項 A 微調驗收）
+
+- **初版第 5 段實測與 `samply` 診斷（`69c3f53f`）**：
+  - `speedometer --against main`：20 suite geomean `0.974`（−2.6%）；`speedometer --against e60690f1`（隔離第 5 段 vs 第 4 段）：`1.004`（+0.4%，`Charts-observable-plot` −3.1% 但 `NewsSite-Nuxt` +2.3%、`React-Stockcharts-SVG` +2.3%、小型 `TodoMVC-*` +0.4%～+1.9%，且 Complex-DOM renderer 峰值記憶體 +15～29 MB）。
+  - `speedometer --against main --sample`（全 20 套件 `recalc_style`：`45.10 → 33.68 ms/iter` −25.3%，`Charts-observable-plot` `3.68 → 1.69 ms/iter` −54.0%）定位四項根因：(1) `NewsSite-Nuxt` 有 `1.21 ms/iter` 經 `restyle_children_parallel` 退回 `Walk::restyle_element`（`reaches_parallel_threshold` 未跳過動畫包裝與 `parents.moved`）；(2) `pool.install` 讓主執行緒空等 `__psynch_cvwait`（`React-Stockcharts-SVG` `2.41 ms/iter`）且 Apple M4 7 條 worker 落到 3 顆 E-core 拖尾並增加 ~28 MB mimalloc per-thread segment；(3) `MatchedPropertiesCache::merge_from`＋`reset_entries` 在 `React-Stockcharts-SVG` 拷貝數百筆一次性 SVG 幾何項目花 `0.49 ms/iter` 並驅逐 L2；(4) `DEFAULT_PARALLEL_THRESHOLD = 128` 讓小型 `TodoMVC` 批次承擔喚醒與拍平負成本。
+  - `blink-perf css/ --against e60690f1`（`css/PseudoClassSelectors.html`）：`15,096 → 15,110 runs/s`（小樹未達門檻，單核路徑零退步）。
+- **選項 A 四項針對性微調**：
+  1. `StylePool`：`MAX_AUTO_STYLE_THREADS` 改為 `4`（`(cores / 2).clamp(1, 4)`），背景僅建立 `num_threads - 1` 條 `StyleWorker`，主執行緒透過 `rayon::ThreadPool::in_place_scope`＋共享 `Mutex<Vec<SiblingChunk>>` 動態工作竊取直接參與 chunk 0（零喚醒延遲、全落 P-core、worker mimalloc 記憶體砍半）。
+  2. 無效委派與門檻：`DEFAULT_PARALLEL_THRESHOLD = 384`、`PARALLEL_SPLIT_MIN = 64`；`can_parallelize_under` 排除 `parents.moved`；`reaches_parallel_threshold` 回傳 `ThresholdProbe { reached, skipped_light_delegate }` 跳過動畫／移除委派節點且保留其非動畫子樹平行機會；`push_node_record` 僅在偵測到 `class` 屬性時呼叫 `cx.class_names`。
+  3. 熱項目回併：`MatchedPropertiesCache` 新增 L1 專用 `hit_ways`（`sets <= 128`，64 bytes，L2 零配置）與 `merge_hot_from`（`other.len > 16` 時僅將曾二次命中或 partial backfill 之項目併入 L2）；worker `L1_MPC_SETS` 縮為 `64`。
+- **微調後驗證**：
+  - **Mutation test**（`rfcs/0162-parallel-style-and-selector-matcher/stage5-mutants.toml`）：擴充至 **38/38（100%）全部抓到**（涵蓋 `merge_hot_from`、`hit_ways` 重設、`skipped_light_delegate` 與 `has_class_attr`）。
+  - **測試與靜態檢查**：`style_resolver`（21/21）、`style`（16 unit + 609 integration）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）與 `sanity.py` 全 7 項全過。
+- **微調後 Speedometer 3.1 A/B 實測**（3 runs 交錯、10 iters、Apple M4、AC 電源）：
+  - **對照第 4 段（`--against e60690f1`）**：**20 suite geomean `0.995`（−0.5%）**（由 `+0.4%` 翻正），峰值記憶體 −5.1% 至 +5.8%（Complex-DOM +20–29 MB 暴增完全消除）；`Charts-observable-plot` **−3.8%**（`23.9 → 23.0 ms`）、`TodoMVC-Angular-Complex-DOM` **−1.9%**、`TodoMVC-Svelte-Complex-DOM` **−1.4%**、`TodoMVC-React-Redux` **−1.3%**、`TodoMVC-Preact-Complex-DOM` **−1.3%**、`React-Stockcharts-SVG` **−0.5%**（由 +2.3% 翻正）、`NewsSite-Nuxt` +0.3%（由 +2.3% 歸零）；僅 `NewsSite-Next` 為 +2.3%。
+  - **整份 RFC 0162 累計對照 `main`（`--against main` `af82e6f4`）**：**20 suite geomean `0.964`（−3.6%）**；全 20 套件 18 項進步、2 項持平、0 實質退步，峰值記憶體 −6.6% 至 +7.6%。主要累計改善：`TodoMVC-Svelte-Complex-DOM` −9.2%（7.6 → 6.9 ms）、`TodoMVC-Preact-Complex-DOM` −7.3%（8.2 → 7.6 ms）、`Charts-observable-plot` −6.9%（24.7 → 23.0 ms）、`NewsSite-Nuxt` −6.2%（41.9 → 39.3 ms）、`TodoMVC-Lit-Complex-DOM` −5.6%（11.7 → 11.0 ms）、`NewsSite-Next` −5.2%（47.3 → 44.8 ms）、`TodoMVC-Vue` −5.2%（14.5 → 13.8 ms）、`TodoMVC-Backbone` −4.5%（14.3 → 13.7 ms）、`TodoMVC-Angular-Complex-DOM` −3.5%（記憶體 −5.9%）、`TodoMVC-React-Complex-DOM` −3.2%、`TodoMVC-WebComponents` −3.1%、`TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` −2.5%、`Perf-Dashboard` −2.5%、`React-Stockcharts-SVG` −2.0%、`Editor-TipTap` −1.6%（記憶體 −6.6%）、`TodoMVC-jQuery` −1.4%、`TodoMVC-React-Redux` −1.2%。

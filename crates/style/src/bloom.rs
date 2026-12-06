@@ -133,6 +133,30 @@ impl StyleBloom {
         });
     }
 
+    /// Pushes precomputed ancestor hashes from a `FlatTree` node without
+    /// touching DOM or thread-local name tables.
+    pub(crate) fn push_precomputed(
+        &mut self,
+        local_hash: u32,
+        namespace_hash: u32,
+        id_hash: Option<u32>,
+        classes: &[dom::ClassName],
+    ) {
+        self.pushed.push(self.hashes.len());
+        self.insert_hash(local_hash);
+        self.hashes.push(local_hash);
+        self.insert_hash(namespace_hash);
+        self.hashes.push(namespace_hash);
+        if let Some(id_hash) = id_hash {
+            self.insert_hash(id_hash);
+            self.hashes.push(id_hash);
+        }
+        for class in classes {
+            self.insert_hash(class.hash);
+            self.hashes.push(class.hash);
+        }
+    }
+
     /// The last pushed element's names out: the walk is back from its
     /// children.
     pub(crate) fn pop(&mut self) {

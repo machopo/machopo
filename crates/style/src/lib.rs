@@ -67,6 +67,7 @@ mod bloom;
 mod hints;
 mod invalidation;
 mod matcher;
+mod parallel;
 mod pool;
 mod query;
 mod rule_index;
@@ -231,6 +232,9 @@ pub struct StyleEngine {
     shadow_changes: rustc_hash::FxHashMap<dom::NodeId, RuleSetInvalidation>,
     /// Optional per-renderer style worker pool (`None` runs single-threaded).
     pool: Option<Arc<StylePool>>,
+    /// Reusable SoA arena and per-worker L1 caches for parallel `FlatTree`
+    /// style recalculation.
+    flat_arena: parallel::FlatTreeArena,
     /// What the tests read of the work done, and the modes they compare
     /// the optimizations with (`*_for_testing`).
     testing: Testing,
@@ -239,7 +243,6 @@ pub struct StyleEngine {
 /// The engine's counts of its work so far, and the modes that turn an
 /// optimization off for a test to compare the styles with: plain numbers
 /// and flags, each a statistic (wrapping only miscounts).
-#[derive(Default)]
 struct Testing {
     /// Selectors matched in full against an element (past the buckets
     /// and the bloom filter).
@@ -262,6 +265,30 @@ struct Testing {
     /// Recalc passes that started directly at `document`'s style recalc root
     /// rather than walking from `document`.
     recalc_root_walks: usize,
+    /// Recalc subtrees dispatched through parallel `FlatTree` workers.
+    parallel_walks: usize,
+    /// Elements styled by parallel `FlatTree` workers.
+    parallel_elements: usize,
+    /// Minimum dirty element count to trigger parallel `FlatTree` dispatch.
+    parallel_threshold: usize,
+}
+
+impl Default for Testing {
+    fn default() -> Self {
+        Self {
+            matched_selectors: 0,
+            fallback_selectors: 0,
+            collected_tree_scopes: 0,
+            document_rules_indexed: 0,
+            document_indexes_made: 0,
+            linear_matching: false,
+            collect_every_tree_scope: false,
+            recalc_root_walks: 0,
+            parallel_walks: 0,
+            parallel_elements: 0,
+            parallel_threshold: parallel::DEFAULT_PARALLEL_THRESHOLD,
+        }
+    }
 }
 
 /// The document's `<style>` sheets as last collected, in runs (`SheetGroup`)
@@ -442,6 +469,7 @@ impl StyleEngine {
             shadow: ShadowScopes::default(),
             shadow_changes: rustc_hash::FxHashMap::default(),
             pool: None,
+            flat_arena: parallel::FlatTreeArena::default(),
             testing: Testing::default(),
         }
     }
@@ -555,6 +583,22 @@ impl StyleEngine {
     /// recalc root rather than walking from `document`, so far.
     pub fn recalc_root_walks_for_testing(&self) -> usize {
         self.testing.recalc_root_walks
+    }
+
+    /// How many subtrees were dispatched to parallel `FlatTree` workers, so far.
+    pub fn parallel_walks_for_testing(&self) -> usize {
+        self.testing.parallel_walks
+    }
+
+    /// How many elements were styled by parallel `FlatTree` workers, so far.
+    pub fn parallel_elements_for_testing(&self) -> usize {
+        self.testing.parallel_elements
+    }
+
+    /// Overrides the dirty-element count threshold that triggers parallel
+    /// `FlatTree` dispatch (for testing edge cases on small DOM trees).
+    pub fn set_parallel_threshold_for_testing(&mut self, threshold: usize) {
+        self.testing.parallel_threshold = threshold;
     }
 
     /// How many rule indexes the document's own sheets and its adopted
@@ -787,7 +831,7 @@ impl StyleEngine {
         // What is below an element decides what `:has()` matches of it: a
         // change anywhere styles everything again (Blink's `:has()`
         // invalidation is finer).
-        force |= [
+        let has_has_selector = [
             Some(&self.ua.features),
             self.author.as_ref().map(|author| &author.features),
             Some(&self.shadow.features),
@@ -795,6 +839,14 @@ impl StyleEngine {
         .into_iter()
         .flatten()
         .any(|features| features.has);
+        force |= has_has_selector;
+        let has_fallback_selectors = self.ua.has_fallback_selectors
+            || self.author.as_ref().is_some_and(|author| {
+                author
+                    .indexes
+                    .iter()
+                    .any(|(index, _)| index.has_fallback_selectors)
+            });
         // The document's rules changed: what each element of its tree has
         // of their features styles it again, or its subtree.
         let rules = match &change {
@@ -820,8 +872,10 @@ impl StyleEngine {
         let matched_multi = std::mem::take(&mut self.matched_multi);
         let mut match_caches = std::mem::take(&mut self.match_caches);
         match_caches.clear();
+        let flat_arena = std::mem::take(&mut self.flat_arena);
         let mut walk = Walk {
             cx,
+            document,
             serial: self.serial,
             ua: &self.ua,
             author: self
@@ -836,6 +890,13 @@ impl StyleEngine {
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
+            has_has_selector,
+            has_fallback_selectors,
+            pool: self.pool.as_deref(),
+            flat_arena,
+            parallel_threshold: self.testing.parallel_threshold,
+            parallel_walks: 0,
+            parallel_elements: 0,
             cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -887,7 +948,7 @@ impl StyleEngine {
         // Pass 1 is skipped entirely.
         let mut used_recalc_root = false;
         if force {
-            walk.restyle_children(document, parents, Mode::Subtree, token);
+            walk.restyle_children(document, parents, Mode::Subtree, true, token);
         } else {
             let root_ancestors = if !viewport_changed
                 && rules.is_none()
@@ -934,17 +995,25 @@ impl StyleEngine {
                         used_recalc_root = true;
                     }
                     Pass1Scope::Document => {
-                        walk.restyle_children(document, parents, Mode::Clean, token);
+                        walk.restyle_children(document, parents, Mode::Clean, true, token);
                     }
                 }
             } else {
                 walk.invalidate_children(document, Down::CLEAN);
-                walk.restyle_children(document, parents, Mode::Clean, token);
+                walk.restyle_children(document, parents, Mode::Clean, true, token);
             }
         }
         if used_recalc_root {
             self.testing.recalc_root_walks = self.testing.recalc_root_walks.wrapping_add(1);
         }
+        self.testing.parallel_walks = self
+            .testing
+            .parallel_walks
+            .wrapping_add(walk.parallel_walks);
+        self.testing.parallel_elements = self
+            .testing
+            .parallel_elements
+            .wrapping_add(walk.parallel_elements);
         #[cfg(debug_assertions)]
         assert_tree_style_clean(cx, document);
         self.viewport_used |= walk.viewport_used;
@@ -1020,6 +1089,7 @@ impl StyleEngine {
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
         self.matched_properties = walk.cache;
+        self.flat_arena = walk.flat_arena;
         if self.names_stale {
             self.give_names(cx, document);
         }
@@ -1058,6 +1128,7 @@ impl StyleEngine {
         // is left as it comes: the blocks are all it asks for.
         let mut walk = Walk {
             cx,
+            document,
             serial: self.serial,
             ua: &self.ua,
             author: self
@@ -1072,6 +1143,13 @@ impl StyleEngine {
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
+            has_has_selector: false,
+            has_fallback_selectors: false,
+            pool: None,
+            flat_arena: parallel::FlatTreeArena::default(),
+            parallel_threshold: usize::MAX,
+            parallel_walks: 0,
+            parallel_elements: 0,
             cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -1967,6 +2045,7 @@ const TARGETS: [Target; 5] = [
 /// One recalc's walk down the tree: what every element's cascade shares.
 struct Walk<'s, 'a, 'gc> {
     cx: &'a Cx<'a, 'gc>,
+    document: NodeRef<'gc>,
     serial: u32,
     ua: &'s RuleIndex,
     /// The document's indexes, with how many rules come before each.
@@ -1981,6 +2060,13 @@ struct Walk<'s, 'a, 'gc> {
     quirks: bool,
     is_html_document: bool,
     has_forced_pseudo_classes: bool,
+    has_has_selector: bool,
+    has_fallback_selectors: bool,
+    pool: Option<&'s StylePool>,
+    flat_arena: parallel::FlatTreeArena,
+    parallel_threshold: usize,
+    parallel_walks: usize,
+    parallel_elements: usize,
     cache: MatchedPropertiesCache,
     /// Reusable buffer for merging matched multi-selector rules within one
     /// `RuleIndex` (`(target_index, rule, specificity)`).
@@ -2592,7 +2678,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             moved: false,
             changed: false,
         };
-        self.restyle_element(root, parents, Mode::Clean, token);
+        self.restyle_element(root, parents, Mode::Clean, true, token);
         if let Some(last) = last_sibling {
             let flat_parent = ancestors.first().copied().unwrap_or(document);
             self.restyle_siblings_through(flat_parent, root, last, parents, token);
@@ -2620,7 +2706,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 if cx.kind(node) != NodeKind::Element {
                     continue;
                 }
-                self.restyle_element(node, parents, Mode::Clean, token);
+                self.restyle_element(node, parents, Mode::Clean, false, token);
                 if ::elise::Gc::ptr_eq(node, last) {
                     break;
                 }
@@ -2636,7 +2722,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             if cx.kind(node) != NodeKind::Element {
                 continue;
             }
-            self.restyle_element(node, parents, Mode::Clean, token);
+            self.restyle_element(node, parents, Mode::Clean, false, token);
             if ::elise::Gc::ptr_eq(node, last) {
                 break;
             }
@@ -2664,24 +2750,63 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
         mode: Mode,
+        may_parallelize: bool,
         token: &mut LocalToken,
     ) {
         if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
-            self.restyle_children_direct(parent, parents, mode, token);
+            self.restyle_children_direct(parent, parents, mode, may_parallelize, token);
         } else {
             self.restyle_children_flat(parent, parents, mode, token);
         }
     }
 
+    #[inline]
+    fn can_parallelize_under(&self, parent: NodeRef<'gc>, moved: bool) -> bool {
+        self.pool.is_some_and(|p| p.num_threads() > 1)
+            && !moved
+            && !self.linear
+            && !self.has_has_selector
+            && !self.has_fallback_selectors
+            && !self.viewport_changed
+            && !self.has_forced_pseudo_classes
+            && !self.has_debug_verify_ancestor(parent)
+            && self.cx.kind(parent) == NodeKind::Element
+            && self.cx.containing_shadow_root(parent).is_none()
+            && self.cx.outermost_use(parent).is_none()
+    }
+
     /// Pass 2 fast child loop for ordinary parents (not a shadow host or
-    /// `<slot>`).
+    /// `<slot>`), dispatching large light-DOM subtrees to `StylePool` via
+    /// on-demand `FlatTree` when enabled and above threshold.
     fn restyle_children_direct(
         &mut self,
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
         mode: Mode,
+        may_parallelize: bool,
         token: &mut LocalToken,
     ) {
+        let mut child_may_parallelize = may_parallelize;
+        if may_parallelize && self.can_parallelize_under(parent, parents.moved) {
+            let probe = parallel::reaches_parallel_threshold(
+                self.cx,
+                parent,
+                mode,
+                self.parallel_threshold,
+            );
+            if probe.reached {
+                if self.restyle_children_parallel(parent, parents, mode, token) {
+                    return;
+                }
+                child_may_parallelize = false;
+            } else {
+                // Ordinary subtrees below threshold cannot reach it deeper down;
+                // if an animated/removed light-DOM wrapper with children was
+                // skipped, keep probing along the dirty path so its
+                // non-animated subtree can still parallelize.
+                child_may_parallelize = probe.skipped_light_delegate;
+            }
+        }
         let cx = self.cx;
         let mut next = cx.first_child(parent);
         while let Some(node) = next {
@@ -2690,8 +2815,485 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(node);
                 continue;
             }
-            self.restyle_element(node, parents, mode, token);
+            self.restyle_element(node, parents, mode, child_may_parallelize, token);
         }
+    }
+
+    /// On-demand parallel `FlatTree` Pass 2 for `parent`'s light-DOM children:
+    /// Phase 1 flattens into the reusable `FlatTreeArena`, Phase 2 runs
+    /// DFS-preorder `split_at_mut` matching/hints/cascade on `StylePool` with
+    /// lock-free L2 + private L1 caches, and Phase 3 writes styles, atomic
+    /// dependency flags, L1->L2 merges, `content: attr()`, and inline delegates
+    /// back in deterministic DFS preorder.
+    #[cold]
+    fn restyle_children_parallel(
+        &mut self,
+        parent: NodeRef<'gc>,
+        parents: Parents<'_>,
+        mode: Mode,
+        token: &mut LocalToken,
+    ) -> bool {
+        let Some(pool) = self.pool else {
+            return false;
+        };
+        let Some(rayon_pool) = pool.get_or_init() else {
+            return false;
+        };
+        let num_threads = pool.num_threads();
+
+        // Pre-build `SvgHintTable` once on the main thread so flattening and
+        // workers read it lock-free without touching `names::intern`.
+        self.whole_presentation.ensure_svg_table();
+        let svg_table = self.whole_presentation.svg_table_ref();
+
+        let mut arena = std::mem::take(&mut self.flat_arena);
+        let has_seen_animations = self.cx.has_seen_animations();
+        let nodes = parallel::flatten_for_parallel(
+            self.cx,
+            token,
+            self.document,
+            parent,
+            mode,
+            parallel::FlattenConfig {
+                ua: self.ua,
+                author: self.author,
+                svg_table,
+                has_seen_animations,
+                moved: parents.moved,
+            },
+            &mut arena,
+        );
+        let Some(nodes) = nodes else {
+            self.flat_arena = arena;
+            return false;
+        };
+
+        let work_start = arena.tree.work_start as usize;
+        let work_len = arena.tree.work_len();
+        if work_len == 0 {
+            arena.clear_and_shrink();
+            self.flat_arena = arena;
+            return true;
+        }
+
+        arena.prepare_scratches(num_threads, self.env);
+        let name_snapshot = names::snapshot();
+        let author_refs: smallvec::SmallVec<[(&RuleIndex, usize); 8]> = self
+            .author
+            .iter()
+            .map(|(pinned, first)| (&**pinned, *first))
+            .collect();
+        let shared = parallel::ParallelShared {
+            ua: self.ua,
+            author: &author_refs,
+            env: self.env,
+            root_font_size: self.root_font_size,
+            is_html_document: self.is_html_document,
+            quirks: self.quirks,
+            has_seen_animations,
+            has_animated_elements: self.has_animated_elements,
+            url_context: self.url_context,
+            name_snapshot: &name_snapshot,
+            svg_table,
+            l2_mpc: &self.cache,
+            l2_pres: &self.presentation,
+            l2_whole: &self.whole_presentation,
+        };
+
+        parallel::run_parallel_style(
+            rayon_pool,
+            num_threads,
+            &shared,
+            &mut arena,
+            parents.style.clone(),
+            parents.layout.clone(),
+            parents.rendered,
+            parents.changed,
+            mode,
+        );
+
+        // Phase 3a: write back non-zero atomic selector flags & state deps.
+        let cx = self.cx;
+        for (i, &node) in nodes.iter().enumerate() {
+            let sf = *arena.tree.selector_flags[i].get_mut();
+            if sf != 0 {
+                cx.add_selector_flags(node, sf);
+            }
+            let sd = *arena.tree.state_deps[i].get_mut();
+            if sd != 0 {
+                cx.add_state_dependencies(node, sd);
+            }
+        }
+        let doc_sf = *arena.tree.doc_selector_flags.get_mut();
+        if doc_sf != 0 {
+            cx.add_selector_flags(self.document, doc_sf);
+        }
+
+        // Phase 3b: deterministically merge worker L1 caches back into L2.
+        arena.merge_and_reset_scratches(
+            num_threads,
+            &mut self.cache,
+            &mut self.presentation,
+            &mut self.whole_presentation,
+            &mut self.matched,
+        );
+
+        self.parallel_walks = self.parallel_walks.wrapping_add(1);
+
+        // Phase 3c: deterministic DFS-preorder writeback + inline delegates.
+        let mut outputs = std::mem::take(&mut arena.outputs);
+        let scope_parent_idx = arena.tree.scope_parent_idx;
+        #[cfg(debug_assertions)]
+        let mut verify_cache = {
+            let mut c = MatchedPropertiesCache::default();
+            c.sync_environment(self.env);
+            c
+        };
+        let mut w = 0usize;
+        let mut styled_count = 0usize;
+        while w < work_len {
+            let output = std::mem::replace(&mut outputs[w], parallel::StyleOutput::Skipped);
+            let idx_usize = work_start.saturating_add(w);
+            let idx = u32::try_from(idx_usize).expect("FlatTree under 2^32");
+            let node = nodes[idx_usize];
+            match output {
+                parallel::StyleOutput::Skipped => {
+                    w = w.saturating_add(1);
+                }
+                parallel::StyleOutput::CleanContainer => {
+                    cx.clear_style_flags(node);
+                    w = w.saturating_add(1);
+                }
+                parallel::StyleOutput::Delegate {
+                    parent_style,
+                    layout_parent,
+                    rendered,
+                    parent_changed,
+                    mode: del_mode,
+                } => {
+                    let pushed =
+                        self.push_flat_ancestors(&arena.tree, &nodes, scope_parent_idx, idx);
+                    self.restyle_element(
+                        node,
+                        Parents {
+                            style: &parent_style,
+                            layout: &layout_parent,
+                            rendered,
+                            moved: parents.moved,
+                            changed: parent_changed,
+                        },
+                        del_mode,
+                        false,
+                        token,
+                    );
+                    for _ in 0..pushed {
+                        self.bloom.pop();
+                    }
+                    let size = arena.tree.subtree_size[idx_usize] as usize;
+                    w = w.saturating_add(size.max(1));
+                }
+                parallel::StyleOutput::Styled {
+                    style,
+                    mut pseudo,
+                    presentation,
+                    out_flags,
+                } => {
+                    styled_count = styled_count.saturating_add(1);
+                    #[cfg(debug_assertions)]
+                    self.restyled.push(cx.node_id(node));
+
+                    if out_flags & parallel::OUT_NEEDS_CONTENT_ATTR != 0
+                        && let Some(ps) = pseudo.as_deref_mut()
+                    {
+                        for slot in [&mut ps.before, &mut ps.after, &mut ps.marker] {
+                            if let Some(p_style) = slot.as_mut() {
+                                self.resolve_pseudo_content_attr(node, p_style);
+                            }
+                        }
+                    }
+
+                    #[cfg(debug_assertions)]
+                    if self.verify {
+                        self.verify_parallel_styled(
+                            &arena.tree,
+                            &nodes,
+                            scope_parent_idx,
+                            idx,
+                            parents,
+                            &style,
+                            pseudo.as_deref(),
+                            &mut verify_cache,
+                            token,
+                        );
+                    }
+
+                    if out_flags & parallel::OUT_STYLE_CHANGED != 0 {
+                        cx.set_style_changed(node);
+                    }
+                    if out_flags & parallel::OUT_RENDERED != 0 && style.display != Display::None {
+                        let mut urls = style
+                            .background_image_urls(self.device_pixel_ratio)
+                            .peekable();
+                        if urls.peek().is_some() {
+                            let id = cx.node_id(node);
+                            self.background_image_urls
+                                .extend(urls.map(|url| (id, url.clone())));
+                        }
+                    }
+                    if out_flags & parallel::OUT_VIEWPORT_USED != 0 {
+                        self.viewport_used = true;
+                    }
+                    if out_flags & parallel::OUT_CLEAR_EXPLICIT_INHERITANCE != 0 {
+                        cx.clear_child_has_explicit_inheritance(node);
+                    }
+                    let inline = arena.tree.inline_style[idx_usize].take();
+                    let written = cx.element_style_mut(node, token);
+                    if written.pseudo != pseudo {
+                        written.pseudo = pseudo;
+                        cx.set_pseudo_styles_changed(node);
+                    }
+                    written.inline = inline;
+                    written.presentation = presentation;
+                    if arena.tree.node_flags[idx_usize] & parallel::NODE_CAN_CACHE_PRESENTATION != 0
+                    {
+                        cx.set_presentation_valid(node);
+                    }
+                    if style.explicit_inheritance
+                        && let Some(p) = cx.style_parent(node)
+                    {
+                        cx.set_child_has_explicit_inheritance(p);
+                    }
+                    written.computed = Some(style.clone());
+                    cx.clear_style_flags(node);
+
+                    let delegate_child_mode =
+                        if out_flags & parallel::OUT_DELEGATE_CHILDREN_SUBTREE != 0 {
+                            Some((Mode::Subtree, out_flags & parallel::OUT_STYLE_CHANGED != 0))
+                        } else if out_flags & parallel::OUT_DELEGATE_CHILDREN_ELEMENT != 0 {
+                            Some((Mode::Element, out_flags & parallel::OUT_STYLE_CHANGED != 0))
+                        } else if out_flags & parallel::OUT_DELEGATE_CHILDREN_ANIMATED != 0 {
+                            Some((Mode::Clean, true))
+                        } else {
+                            None
+                        };
+                    if let Some((child_mode, style_changed)) = delegate_child_mode {
+                        let child_layout = if style.display == Display::Contents {
+                            self.flat_layout_parent(
+                                &arena.tree,
+                                &nodes,
+                                scope_parent_idx,
+                                idx,
+                                parents.layout,
+                                token,
+                            )
+                        } else {
+                            style.clone()
+                        };
+                        let pushed =
+                            self.push_flat_ancestors(&arena.tree, &nodes, scope_parent_idx, idx);
+                        self.bloom.push(cx, node);
+                        self.restyle_children(
+                            node,
+                            Parents {
+                                style: &style,
+                                layout: &child_layout,
+                                rendered: out_flags & parallel::OUT_RENDERED != 0,
+                                moved: parents.moved,
+                                changed: style_changed,
+                            },
+                            child_mode,
+                            false,
+                            token,
+                        );
+                        self.bloom.pop();
+                        for _ in 0..pushed {
+                            self.bloom.pop();
+                        }
+                    }
+                    w = w.saturating_add(1);
+                }
+            }
+        }
+
+        self.parallel_elements = self.parallel_elements.wrapping_add(styled_count);
+        arena.outputs = outputs;
+        arena.clear_and_shrink();
+        self.flat_arena = arena;
+        true
+    }
+
+    /// Pushes `FlatTree` ancestors strictly between `scope_parent_idx` and
+    /// `idx` onto `self.bloom` in outer-to-inner order, returning how many were
+    /// pushed.
+    fn push_flat_ancestors(
+        &mut self,
+        tree: &parallel::FlatTree,
+        nodes: &[NodeRef<'gc>],
+        scope_parent_idx: u32,
+        idx: u32,
+    ) -> usize {
+        let mut chain: smallvec::SmallVec<[u32; 16]> = smallvec::SmallVec::new();
+        let mut at = tree.parent_of(idx);
+        while let Some(p) = at {
+            if p == scope_parent_idx {
+                break;
+            }
+            chain.push(p);
+            at = tree.parent_of(p);
+        }
+        let count = chain.len();
+        for &anc_idx in chain.iter().rev() {
+            self.bloom.push(self.cx, nodes[anc_idx as usize]);
+        }
+        count
+    }
+
+    /// Finds the nearest non-`display: contents` ancestor style above `idx`
+    /// (falling back to `scope_layout_parent` at `scope_parent_idx`).
+    fn flat_layout_parent(
+        &self,
+        tree: &parallel::FlatTree,
+        nodes: &[NodeRef<'gc>],
+        scope_parent_idx: u32,
+        idx: u32,
+        scope_layout_parent: &Arc<ComputedStyle>,
+        token: &LocalToken,
+    ) -> Arc<ComputedStyle> {
+        let mut at = tree.parent_of(idx);
+        while let Some(p) = at {
+            if p == scope_parent_idx {
+                break;
+            }
+            if let Some(style) = self.cx.computed_style(nodes[p as usize], token)
+                && style.display != Display::Contents
+            {
+                return style.clone();
+            }
+            at = tree.parent_of(p);
+        }
+        scope_layout_parent.clone()
+    }
+
+    fn resolve_pseudo_content_attr(
+        &mut self,
+        element: NodeRef<'gc>,
+        pseudo_style: &mut Arc<ComputedStyle>,
+    ) {
+        if let Content::Items(items) = &pseudo_style.rare.content
+            && items
+                .iter()
+                .any(|item| matches!(item, ContentItem::Attr { .. }))
+        {
+            let items = items
+                .iter()
+                .map(|item| match item {
+                    ContentItem::Attr { name, .. } => {
+                        let local = self.attribute_name(element, name);
+                        self.attr_names.push(names::intern(&local));
+                        ContentItem::Attr {
+                            name: name.clone(),
+                            value: self.attribute_text(element, &local).into(),
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            Arc::make_mut(pseudo_style).rare_mut().content = Content::Items(items);
+        }
+    }
+
+    /// Debug-build cross-check verifying that a parallel-styled element's
+    /// computed style and pseudo-element styles match single-threaded
+    /// `Walk::cascade` bit-for-bit without mutating engine counters, caches,
+    /// `attr_names`, or DOM selector/state dependency flags.
+    #[cfg(debug_assertions)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "debug cross-check compares parallel output against single-threaded cascade"
+    )]
+    fn verify_parallel_styled(
+        &mut self,
+        tree: &parallel::FlatTree,
+        nodes: &[NodeRef<'gc>],
+        scope_parent_idx: u32,
+        idx: u32,
+        scope_parents: Parents<'_>,
+        parallel_style: &Arc<ComputedStyle>,
+        parallel_pseudo: Option<&PseudoStyles>,
+        verify_cache: &mut MatchedPropertiesCache,
+        token: &LocalToken,
+    ) {
+        let node = nodes[idx as usize];
+        let parent_style = match tree.parent_of(idx) {
+            Some(p) if p != scope_parent_idx => self
+                .cx
+                .computed_style(nodes[p as usize], token)
+                .expect("parent already written in DFS preorder")
+                .clone(),
+            _ => scope_parents.style.clone(),
+        };
+        let layout_parent = self.flat_layout_parent(
+            tree,
+            nodes,
+            scope_parent_idx,
+            idx,
+            scope_parents.layout,
+            token,
+        );
+        let pushed = self.push_flat_ancestors(tree, nodes, scope_parent_idx, idx);
+        let saved_matched = self.matched;
+        let saved_fallback = self.fallback_matched;
+        let saved_whole_hits = self.whole_presentation.hits;
+        let saved_attr_names_len = self.attr_names.len();
+        let saved_flags = self.selector_flags;
+        self.selector_flags = NeedsSelectorFlags::No;
+        std::mem::swap(&mut self.cache, verify_cache);
+
+        let inline = self.cx.inline_style(node);
+        let presentation = hints::declarations(
+            self.cx,
+            node,
+            self.url_context,
+            &mut self.presentation,
+            &mut self.whole_presentation,
+        );
+        let (expected_style, expected_pseudo) = self.cascade(
+            node,
+            Parents {
+                style: &parent_style,
+                layout: &layout_parent,
+                rendered: scope_parents.rendered,
+                moved: false,
+                changed: false,
+            },
+            false,
+            inline.as_ref(),
+            presentation.as_ref(),
+            None,
+        );
+
+        std::mem::swap(&mut self.cache, verify_cache);
+        self.selector_flags = saved_flags;
+        self.matched = saved_matched;
+        self.fallback_matched = saved_fallback;
+        self.whole_presentation.hits = saved_whole_hits;
+        self.attr_names.truncate(saved_attr_names_len);
+        for _ in 0..pushed {
+            self.bloom.pop();
+        }
+
+        assert!(
+            **parallel_style == *expected_style,
+            "parallel FlatTree computed style diverged from single-threaded Walk on node #{}",
+            self.cx.node_id(node).get()
+        );
+        let expected_pseudo_opt =
+            (expected_pseudo != PseudoStyles::default()).then_some(expected_pseudo);
+        assert!(
+            parallel_pseudo == expected_pseudo_opt.as_ref(),
+            "parallel FlatTree pseudo styles diverged from single-threaded Walk on node #{}",
+            self.cx.node_id(node).get()
+        );
     }
 
     /// Pass 2 flat-tree child loop for shadow hosts (shadow tree children plus
@@ -2730,7 +3332,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(node);
                 continue;
             }
-            self.restyle_element(node, parents, mode, token);
+            self.restyle_element(node, parents, mode, false, token);
         }
     }
 
@@ -2839,6 +3441,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         element: NodeRef<'gc>,
         parents: Parents<'_>,
         mode: Mode,
+        may_parallelize: bool,
         token: &mut LocalToken,
     ) {
         let flags = self.cx.style_flags(element);
@@ -3016,6 +3619,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 changed,
                             },
                             below_mode,
+                            may_parallelize,
                             token,
                         );
                         self.bloom.pop();

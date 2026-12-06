@@ -129,9 +129,10 @@ Options:
                       CPU and memory from the page while it runs; here,
                       {threads} would leave a processor to its main thread.
   --num-style-threads N
-                      Worker threads each renderer's style recalc pool uses
-                      (1 stays on the renderer main thread; default:
-                      automatic based on logical CPU count, capped at 8).
+                      Total threads each renderer's style recalc uses (1
+                      stays on the renderer main thread; N > 1 spawns N - 1
+                      background workers plus the main thread; default:
+                      automatic based on logical CPU count, capped at 4).
   --remote-debugging-pipe
                       Be driven through a pipe, as Chrome's switch, by
                       machopo's WebDriver driver (machopodriver), the
