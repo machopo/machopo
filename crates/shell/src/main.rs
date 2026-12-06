@@ -128,6 +128,10 @@ Options:
                       (resizing it: about 4 times on 9 threads), but take
                       CPU and memory from the page while it runs; here,
                       {threads} would leave a processor to its main thread.
+  --num-style-threads N
+                      Worker threads each renderer's style recalc pool uses
+                      (1 stays on the renderer main thread; default:
+                      automatic based on logical CPU count, capped at 8).
   --remote-debugging-pipe
                       Be driven through a pipe, as Chrome's switch, by
                       machopo's WebDriver driver (machopodriver), the
@@ -255,6 +259,8 @@ struct Args {
     window_scale: Option<f32>,
     /// `--num-raster-threads`; `None`: the default.
     num_raster_threads: Option<usize>,
+    /// `--num-style-threads`; `None`: automatic default.
+    num_style_threads: Option<usize>,
     /// Not `--single-process`: each tab's renderer is a process of its
     /// own.
     process_per_tab: bool,
@@ -310,6 +316,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut host_resolver_rules = None;
     let mut additional_trust_anchors = None;
     let mut num_raster_threads = None;
+    let mut num_style_threads = None;
     let mut single_process = false;
     let mut process_per_tab = false;
     let mut no_sandbox = false;
@@ -365,6 +372,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 let parsed = v.parse::<usize>().ok().filter(|n| *n > 0);
                 num_raster_threads = Some(parsed.ok_or_else(|| {
                     format!("--num-raster-threads wants a whole number from 1, like 4, not {v:?}")
+                })?);
+            }
+            "--num-style-threads" => {
+                let v = value("--num-style-threads")?;
+                let parsed = v.parse::<usize>().ok().filter(|n| *n > 0);
+                num_style_threads = Some(parsed.ok_or_else(|| {
+                    format!("--num-style-threads wants a whole number from 1, like 4, not {v:?}")
                 })?);
             }
             "--single-process" => single_process = true,
@@ -479,6 +493,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         ui_theme,
         test_fonts,
         num_raster_threads,
+        num_style_threads,
         process_per_tab,
         no_sandbox,
         allow_third_party_modules,
@@ -770,6 +785,7 @@ fn main() -> ExitCode {
                 ui_theme: Some(ColorMode::Light),
                 test_fonts: args.test_fonts,
                 num_raster_threads: args.num_raster_threads,
+                num_style_threads: args.num_style_threads,
                 process_per_tab: args.process_per_tab,
                 pipe: Some((network, pipe)),
                 remote_debugging: args.remote_debugging,
@@ -783,6 +799,7 @@ fn main() -> ExitCode {
                     test_fonts: args.test_fonts,
                     network,
                     num_raster_threads: args.num_raster_threads,
+                    num_style_threads: args.num_style_threads,
                     process_per_tab: args.process_per_tab,
                     remote_debugging: args.remote_debugging,
                     profile,
@@ -800,6 +817,7 @@ fn main() -> ExitCode {
             ui_theme: args.ui_theme,
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
+            num_style_threads: args.num_style_threads,
             process_per_tab: args.process_per_tab,
             pipe: None,
             remote_debugging: args.remote_debugging,
@@ -955,6 +973,7 @@ mod tests {
         assert!(args.pipe.is_none());
         assert!(!args.test_fonts);
         assert_eq!(args.num_raster_threads, None);
+        assert_eq!(args.num_style_threads, None);
         assert!(args.process_per_tab);
         assert_eq!(parse(&["x", "--help"]), Ok(Command::Help));
         assert_eq!(parse(&["-h"]), Ok(Command::Help));
@@ -996,10 +1015,18 @@ mod tests {
 
     #[test]
     fn window_options() {
-        let args = run(&["--test-fonts", "--num-raster-threads", "3", "about:blank"]);
+        let args = run(&[
+            "--test-fonts",
+            "--num-raster-threads",
+            "3",
+            "--num-style-threads",
+            "4",
+            "about:blank",
+        ]);
         assert_eq!(args.url, "about:blank");
         assert!(args.test_fonts);
         assert_eq!(args.num_raster_threads, Some(3));
+        assert_eq!(args.num_style_threads, Some(4));
     }
 
     /// Chrome's `--name=value`, as well as `--name value`; a switch
@@ -1050,9 +1077,15 @@ mod tests {
 
     #[test]
     fn values_come_after_an_equals_sign_too() {
-        let args = run(&["--num-raster-threads=2", "about:blank?a=b"]);
+        let args = run(&[
+            "--num-raster-threads=2",
+            "--num-style-threads=6",
+            "about:blank?a=b",
+        ]);
         assert_eq!(args.url, "about:blank?a=b");
         assert_eq!(args.num_raster_threads, Some(2));
+        assert_eq!(args.num_style_threads, Some(6));
+        assert!(parse(&["--num-style-threads=0"]).is_err());
         let args = run(&["--remote-debugging-pipe", "--headless", "--scale=1.5"]);
         assert_eq!(args.pipe.map(|pipe| pipe.scale), Some(1.5));
         let err = |args: &[&str]| parse(args).unwrap_err();

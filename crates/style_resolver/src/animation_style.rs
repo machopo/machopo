@@ -12,7 +12,6 @@
 //! ([`needs_cascade`]): the element's descendants or its `em`s depend on
 //! those, and are styled again.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use animation::{
@@ -61,8 +60,6 @@ pub struct Recascade<'a, 'b> {
     /// `parent`, if shared (an element's: a pseudo-element's is being
     /// made).
     pub shared_parent: Option<&'b Arc<ComputedStyle>>,
-    /// The engine's matched properties cache.
-    pub cache: Option<&'b RefCell<MatchedPropertiesCache>>,
     /// The element has a blocking `wheel` listener of its own (a
     /// pseudo-element inherits its element's): what it adds to what it
     /// inherits of `inside_blocking_wheel_event_handler`.
@@ -78,6 +75,7 @@ impl Recascade<'_, '_> {
         &self,
         font_size: Option<f32>,
         keyframe: Option<&CssPropertyValueSet>,
+        cache: Option<&mut MatchedPropertiesCache>,
     ) -> Arc<ComputedStyle> {
         let position = Position {
             is_root: self.is_root,
@@ -98,7 +96,7 @@ impl Recascade<'_, '_> {
                 self.applies,
                 font_size,
                 self.shared_parent,
-                self.cache,
+                cache,
             );
         };
         let mut blocks: Blocks<'_> = Blocks::with_capacity(self.blocks.len().saturating_add(1));
@@ -118,7 +116,7 @@ impl Recascade<'_, '_> {
             self.applies,
             font_size,
             self.shared_parent,
-            self.cache,
+            cache,
         )
     }
 }
@@ -126,11 +124,11 @@ impl Recascade<'_, '_> {
 impl Restyle for Recascade<'_, '_> {
     // Neither is cached: their styles are their own.
     fn with_font_size(&self, font_size: f32) -> ComputedStyle {
-        Arc::unwrap_or_clone(self.cascade(Some(font_size), None))
+        Arc::unwrap_or_clone(self.cascade(Some(font_size), None, None))
     }
 
     fn with_keyframe(&self, block: &CssPropertyValueSet) -> ComputedStyle {
-        Arc::unwrap_or_clone(self.cascade(None, Some(block)))
+        Arc::unwrap_or_clone(self.cascade(None, Some(block), None))
     }
 
     fn parent(&self) -> &ComputedStyle {

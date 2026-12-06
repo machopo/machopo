@@ -495,6 +495,10 @@ impl FrameView {
         self.is_main_frame
     }
 
+    pub(crate) fn set_style_pool(&mut self, pool: Arc<style::StylePool>) {
+        self.style.set_pool(Some(pool));
+    }
+
     pub(crate) fn set_is_main_frame(&mut self, is_main_frame: bool) {
         if self.is_main_frame != is_main_frame {
             self.is_main_frame = is_main_frame;

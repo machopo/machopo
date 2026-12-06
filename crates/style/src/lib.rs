@@ -67,6 +67,7 @@ mod bloom;
 mod hints;
 mod invalidation;
 mod matcher;
+mod pool;
 mod query;
 mod rule_index;
 mod rule_set_invalidation;
@@ -75,8 +76,7 @@ mod shadow_sheets;
 mod sheets;
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
-use std::rc::Rc;
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
@@ -105,7 +105,8 @@ use crate::bloom::StyleBloom;
 use crate::invalidation::{Invalidated, InvalidationFeatures, SiblingInvalidation};
 use crate::matcher::{MatchCaches, MatchContext, MatchMode, MatchSink, NoopSink, match_compiled};
 use crate::rule_index::{
-    BucketProbe, ElementKeys, Features, HotEntry, RuleIndex, attr_bloom_bits, attr_key_bit,
+    BucketProbe, ElementKeys, Features, HotEntry, PinnedRuleIndex, RuleIndex, attr_bloom_bits,
+    attr_key_bit,
 };
 use crate::rule_set_invalidation::{
     Found, RuleSetInvalidation, ScopeSheetRules, SheetsChange, changed_rules,
@@ -113,6 +114,7 @@ use crate::rule_set_invalidation::{
 use crate::selector::{DomMatchElement, DomSink, StyleElement};
 use crate::shadow_sheets::ShadowScopes;
 
+pub use crate::pool::StylePool;
 pub use crate::query::{SelectorQuery, compound_elements_for_testing, full_matches_for_testing};
 
 /// What an element's own style is cascaded from (`StyleEngine::explain`).
@@ -147,13 +149,13 @@ pub struct ExplainedRule {
 pub struct StyleEngine {
     /// The thread's serial: what its selectors' numbers are of.
     serial: u32,
-    ua: Rc<RuleIndex>,
+    ua: PinnedRuleIndex,
     author: Option<AuthorSheets>,
     /// The document's large sheets' indexes by their contents' address
     /// (the `Arc`, held, keeps it), whether they apply now or not: a large
     /// sheet's media coming to match again takes its index again (the
     /// engine before cached it in the contents).
-    large_indexes: rustc_hash::FxHashMap<usize, (Arc<StyleSheetContents>, Rc<RuleIndex>)>,
+    large_indexes: rustc_hash::FxHashMap<usize, (Arc<StyleSheetContents>, PinnedRuleIndex)>,
     viewport: SizeF,
     device_pixel_ratio: f32,
     system_colors: gfx::SystemColors,
@@ -227,6 +229,8 @@ pub struct StyleEngine {
     /// root, for the next walk (one whose host the DOM marked: the walk
     /// goes there).
     shadow_changes: rustc_hash::FxHashMap<dom::NodeId, RuleSetInvalidation>,
+    /// Optional per-renderer style worker pool (`None` runs single-threaded).
+    pool: Option<Arc<StylePool>>,
     /// What the tests read of the work done, and the modes they compare
     /// the optimizations with (`*_for_testing`).
     testing: Testing,
@@ -267,7 +271,7 @@ struct Testing {
 struct AuthorSheets {
     sheets: Vec<Sheet>,
     groups: Vec<SheetGroup>,
-    indexes: Vec<(Rc<RuleIndex>, usize)>,
+    indexes: Vec<(PinnedRuleIndex, usize)>,
     features: rule_index::Features,
 }
 
@@ -288,7 +292,7 @@ struct SheetGroup {
     /// (`None` for a run of small ones, whose index evaluated theirs).
     matched: Option<bool>,
     /// Its index; `None` for a large sheet that doesn't apply.
-    index: Option<Rc<RuleIndex>>,
+    index: Option<PinnedRuleIndex>,
 }
 
 impl SheetGroup {
@@ -370,10 +374,10 @@ fn return_matched_multi(mut buf: Vec<(u8, u32, u32)>) -> Vec<(u8, u32, u32)> {
 thread_local! {
     /// The UA stylesheet's index, made once on a thread (its names are
     /// numbered on it) and shared by its engines.
-    static USER_AGENT: OnceCell<Rc<RuleIndex>> = const { OnceCell::new() };
+    static USER_AGENT: OnceCell<PinnedRuleIndex> = const { OnceCell::new() };
 }
 
-fn user_agent(serial: u32) -> Rc<RuleIndex> {
+fn user_agent(serial: u32) -> PinnedRuleIndex {
     USER_AGENT.with(|ua| {
         ua.get_or_init(|| {
             let mut log = ParseLog::default();
@@ -381,7 +385,7 @@ fn user_agent(serial: u32) -> Rc<RuleIndex> {
             let mut set = RuleSet::default();
             // It has no `@media`: one set for every environment.
             set.add_rules(&sheet.rules, &media_environment(SizeF::default(), 1.0), 0);
-            Rc::new(RuleIndex::new(set, serial))
+            PinnedRuleIndex::new(set, serial)
         })
         .clone()
     })
@@ -437,8 +441,20 @@ impl StyleEngine {
             sheets_version: 0,
             shadow: ShadowScopes::default(),
             shadow_changes: rustc_hash::FxHashMap::default(),
+            pool: None,
             testing: Testing::default(),
         }
+    }
+
+    /// Attaches a per-renderer [`StylePool`] (or `None` to stay strictly
+    /// single-threaded).
+    pub fn set_pool(&mut self, pool: Option<Arc<StylePool>>) {
+        self.pool = pool;
+    }
+
+    /// The attached [`StylePool`], if any.
+    pub fn pool(&self) -> Option<&Arc<StylePool>> {
+        self.pool.as_ref()
     }
 
     /// What the `url()`s of the document's `<style>` sheets resolve
@@ -730,8 +746,6 @@ impl StyleEngine {
             self.environment_changed || self.testing.collect_every_tree_scope,
         );
         let shadow_changes = std::mem::take(&mut self.shadow_changes);
-        // For the walk after the first: those it applied.
-        let no_shadow_changes = rustc_hash::FxHashMap::default();
         let flags = cx.style_flags(document);
         let mut force = std::mem::take(&mut self.environment_changed) || focus_affects_style;
         let viewport_changed =
@@ -800,7 +814,7 @@ impl StyleEngine {
             link_colors,
         };
         self.matched_properties.sync_environment(env);
-        let cache = RefCell::new(std::mem::take(&mut self.matched_properties));
+        let cache = std::mem::take(&mut self.matched_properties);
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
         let matched_multi = std::mem::take(&mut self.matched_multi);
@@ -822,7 +836,7 @@ impl StyleEngine {
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
-            cache: &cache,
+            cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bloom,
@@ -850,10 +864,16 @@ impl StyleEngine {
             verify: self.verify,
             #[cfg(debug_assertions)]
             passed_over: Vec::new(),
+            #[cfg(debug_assertions)]
+            verify_nodes: NodeIdHashSet::default(),
+            #[cfg(debug_assertions)]
+            verify_ancestors: NodeIdHashSet::default(),
+            pass1_root: None,
+            pass1_earlier_at_root: false,
+            pass1_marked_outside: false,
             viewport_changed,
             viewport_used: self.viewport_used,
         };
-        let mode = if force { Mode::Subtree } else { Mode::Clean };
         let parents = Parents {
             style: initial,
             layout: initial,
@@ -861,49 +881,72 @@ impl StyleEngine {
             moved: false,
             changed: false,
         };
-        let down = |mode| Down {
-            mode,
-            below: None,
-            verify: false,
-            look: false,
-            chosen: None,
-        };
-        let used_recalc_root = if !force
-            && !viewport_changed
-            && rules.is_none()
-            && shadow_changes.is_empty()
-            && passed_over.is_empty()
-            && flags == StyleFlags::CHILD_NEEDS_STYLE_RECALC
-            && let Some(root) = recalc_root
-            && cx.kind(root) == NodeKind::Element
-            && cx.is_connected(root)
-            && ::elise::Gc::ptr_eq(cx.document_of(root), document)
-        {
-            walk.try_recalc_from_root(document, root, initial, token)
+        // Pass 1 (invalidation) + Pass 2 (pure restyle): Blink's
+        // `StyleInvalidator` followed by `StyleEngine::RecalcStyle`.
+        // `force == true` restyles the whole document in `Mode::Subtree`, so
+        // Pass 1 is skipped entirely.
+        let mut used_recalc_root = false;
+        if force {
+            walk.restyle_children(document, parents, Mode::Subtree, token);
         } else {
-            false
-        };
+            let root_ancestors = if !viewport_changed
+                && rules.is_none()
+                && shadow_changes.is_empty()
+                && passed_over.is_empty()
+                && flags == StyleFlags::CHILD_NEEDS_STYLE_RECALC
+                && let Some(root) = recalc_root
+                && cx.kind(root) == NodeKind::Element
+                && cx.is_connected(root)
+                && ::elise::Gc::ptr_eq(cx.document_of(root), document)
+            {
+                walk.recalc_root_ancestors(document, root, token)
+            } else {
+                None
+            };
+            if let Some(ancestors) = root_ancestors {
+                let root = recalc_root.expect("verified above");
+                let scope = walk.invalidate_from_root(document, root, ancestors.first().copied());
+                match scope {
+                    Pass1Scope::RootOnly => {
+                        walk.restyle_from_root(document, root, &ancestors, None, initial, token);
+                        used_recalc_root = true;
+                    }
+                    Pass1Scope::FromSibling(last) => {
+                        walk.restyle_from_root(
+                            document,
+                            root,
+                            &ancestors,
+                            Some(last),
+                            initial,
+                            token,
+                        );
+                        used_recalc_root = true;
+                    }
+                    Pass1Scope::Parent(flat_parent) => {
+                        walk.restyle_from_root(
+                            document,
+                            flat_parent,
+                            &ancestors[1..],
+                            None,
+                            initial,
+                            token,
+                        );
+                        used_recalc_root = true;
+                    }
+                    Pass1Scope::Document => {
+                        walk.restyle_children(document, parents, Mode::Clean, token);
+                    }
+                }
+            } else {
+                walk.invalidate_children(document, Down::CLEAN);
+                walk.restyle_children(document, parents, Mode::Clean, token);
+            }
+        }
         if used_recalc_root {
             self.testing.recalc_root_walks = self.testing.recalc_root_walks.wrapping_add(1);
-        } else {
-            walk.children(document, parents, down(mode), token);
-        }
-        // What the walk marked behind itself (an assigned node's siblings
-        // that an earlier slot shows): a walk down the marked paths alone.
-        if cx
-            .style_flags(document)
-            .contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
-        {
-            let _ = cx.take_style_recalc_root(document);
-            cx.clear_style_flags(document);
-            walk.rules = None;
-            walk.shadow_changes = &no_shadow_changes;
-            walk.children(document, parents, down(Mode::Clean), token);
         }
         #[cfg(debug_assertions)]
-        if used_recalc_root {
-            assert_tree_style_clean(cx, document);
-        }
+        assert_tree_style_clean(cx, document);
         self.viewport_used |= walk.viewport_used;
         for name in std::mem::take(&mut walk.attr_names) {
             self.names_stale |= self.attr_names.insert(name);
@@ -976,7 +1019,7 @@ impl StyleEngine {
         self.matched_multi = return_matched_multi(walk.matched_multi);
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
-        self.matched_properties = cache.into_inner();
+        self.matched_properties = walk.cache;
         if self.names_stale {
             self.give_names(cx, document);
         }
@@ -1007,7 +1050,6 @@ impl StyleEngine {
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
-        let cache = RefCell::new(cache);
         let shadow_changes = rustc_hash::FxHashMap::default();
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -1030,7 +1072,7 @@ impl StyleEngine {
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
-            cache: &cache,
+            cache,
             matched_multi,
             matched_rules: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bloom,
@@ -1058,6 +1100,13 @@ impl StyleEngine {
             verify: false,
             #[cfg(debug_assertions)]
             passed_over: Vec::new(),
+            #[cfg(debug_assertions)]
+            verify_nodes: NodeIdHashSet::default(),
+            #[cfg(debug_assertions)]
+            verify_ancestors: NodeIdHashSet::default(),
+            pass1_root: None,
+            pass1_earlier_at_root: false,
+            pass1_marked_outside: false,
             viewport_changed: false,
             viewport_used: false,
         };
@@ -1422,7 +1471,7 @@ impl StyleEngine {
                         .wrapping_add(set.rules().len());
                     self.testing.document_indexes_made =
                         self.testing.document_indexes_made.wrapping_add(1);
-                    let index = Rc::new(RuleIndex::new(set, self.serial));
+                    let index = PinnedRuleIndex::new(set, self.serial);
                     if large(sheet) {
                         self.large_indexes.insert(
                             Arc::as_ptr(&sheet.contents).addr(),
@@ -1630,6 +1679,31 @@ struct Down<'p> {
     verify: bool,
     look: bool,
     chosen: Option<&'p NodeIdHashSet>,
+}
+
+impl Down<'_> {
+    const CLEAN: Self = Self {
+        mode: Mode::Clean,
+        below: None,
+        verify: false,
+        look: false,
+        chosen: None,
+    };
+}
+
+/// Where Pass 2 (restyle) should enter after a `StyleRecalcRoot`-rooted Pass 1.
+enum Pass1Scope<'gc> {
+    /// Only `root` (and/or its descendants) was invalidated.
+    RootOnly,
+    /// `root` and following flat-tree siblings up to and including the node
+    /// were invalidated (`+` / `~` / positional).
+    FromSibling(NodeRef<'gc>),
+    /// Earlier siblings under `root`'s element `flat_parent` were invalidated
+    /// (e.g. `:nth-last-child(... of S)`), so Pass 2 starts at `flat_parent`.
+    Parent(NodeRef<'gc>),
+    /// Nodes outside `root`'s `flat_parent` were invalidated (e.g. slotted
+    /// siblings across shadow slots, or root directly under `document`).
+    Document,
 }
 
 /// An element's parent's style, and that of what lays it out (its nearest
@@ -1896,7 +1970,7 @@ struct Walk<'s, 'a, 'gc> {
     serial: u32,
     ua: &'s RuleIndex,
     /// The document's indexes, with how many rules come before each.
-    author: &'s [(Rc<RuleIndex>, usize)],
+    author: &'s [(PinnedRuleIndex, usize)],
     author_features: Option<&'s rule_index::Features>,
     shadow: &'s ShadowScopes,
     /// What the change of a shadow tree's sheets styles again, by root.
@@ -1907,7 +1981,7 @@ struct Walk<'s, 'a, 'gc> {
     quirks: bool,
     is_html_document: bool,
     has_forced_pseudo_classes: bool,
-    cache: &'s RefCell<MatchedPropertiesCache>,
+    cache: MatchedPropertiesCache,
     /// Reusable buffer for merging matched multi-selector rules within one
     /// `RuleIndex` (`(target_index, rule, specificity)`).
     matched_multi: Vec<(u8, u32, u32)>,
@@ -1977,20 +2051,35 @@ struct Walk<'s, 'a, 'gc> {
     /// after it was passed).
     #[cfg(debug_assertions)]
     passed_over: Vec<(gfx::NodeId, Option<gfx::NodeId>)>,
+    /// Debug build: elements Pass 1 passed over under `verify == true` whose
+    /// computed styles Pass 2 cross-checks if they remain un-restyled.
+    #[cfg(debug_assertions)]
+    verify_nodes: NodeIdHashSet,
+    /// Debug build: flat-tree element ancestors leading down to `verify_nodes`
+    /// so Pass 2 reaches them without mutating DOM `StyleFlags`.
+    #[cfg(debug_assertions)]
+    verify_ancestors: NodeIdHashSet,
+    /// Active `StyleRecalcRoot` during Pass 1 (`None` during full-document
+    /// Pass 1 or Pass 2).
+    pass1_root: Option<NodeRef<'gc>>,
+    /// Pass 1 marked earlier non-slotted siblings of `pass1_root` (widen Pass 2
+    /// to `flat_parent`).
+    pass1_earlier_at_root: bool,
+    /// Pass 1 marked nodes outside `pass1_root`'s `flat_parent` (slotted
+    /// siblings across slots; widen Pass 2 to `document`).
+    pass1_marked_outside: bool,
 }
 
 impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
-    /// Attempts to run the walk rooted directly at `root` (`document`'s
-    /// style recalc root) after verifying all strict flat-tree ancestors are
-    /// styled and clean except `CHILD_NEEDS_STYLE_RECALC`. Returns `false` if
-    /// any precondition fails so the caller falls back to walking `document`.
-    fn try_recalc_from_root(
-        &mut self,
+    /// Verifies that all strict flat-tree ancestors of `root` up to `document`
+    /// are styled elements with `StyleFlags::CHILD_NEEDS_STYLE_RECALC` only,
+    /// returning them nearest-first (`ancestors[0]` is `root`'s `flat_parent`).
+    fn recalc_root_ancestors(
+        &self,
         document: NodeRef<'gc>,
         root: NodeRef<'gc>,
-        initial: &Arc<ComputedStyle>,
-        token: &mut LocalToken,
-    ) -> bool {
+        token: &LocalToken,
+    ) -> Option<smallvec::SmallVec<[NodeRef<'gc>; 16]>> {
         let cx = self.cx;
         let mut ancestors: smallvec::SmallVec<[NodeRef<'gc>; 16]> = smallvec::SmallVec::new();
         let mut at = cx.flat_tree_parent(root);
@@ -2001,28 +2090,470 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 break;
             }
             if cx.kind(ancestor) != NodeKind::Element {
-                return false;
+                return None;
             }
             if cx.style_flags(ancestor) != StyleFlags::CHILD_NEEDS_STYLE_RECALC {
-                return false;
+                return None;
             }
             if let Some(sr) = cx.shadow_root(ancestor)
                 && cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED)
             {
-                return false;
+                return None;
             }
             if cx.computed_style(ancestor, token).is_none()
                 || cx.animations_moved_on(ancestor)
                 || cx.removed_since_styled(ancestor)
             {
-                return false;
+                return None;
             }
             ancestors.push(ancestor);
             at = cx.flat_tree_parent(ancestor);
         }
-        if !reached_document {
-            return false;
+        reached_document.then_some(ancestors)
+    }
+
+    /// Pass 1 (invalidation) rooted at `root` (`document`'s `StyleRecalcRoot`):
+    /// expands invalidation sets, structural child marks, earlier/slotted
+    /// sibling marks, and following sibling propagations, returning the minimal
+    /// entry scope for Pass 2.
+    fn invalidate_from_root(
+        &mut self,
+        document: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        flat_parent: Option<NodeRef<'gc>>,
+    ) -> Pass1Scope<'gc> {
+        // Pure animation-tick fast path: `root` has no `StyleFlags` at all,
+        // only `animations_moved_on`, so Pass 1 has nothing to expand.
+        if self.cx.style_flags(root).is_clean() {
+            return Pass1Scope::RootOnly;
         }
+        self.pass1_root = Some(root);
+        self.pass1_earlier_at_root = false;
+        self.pass1_marked_outside = false;
+        let visited = self.invalidate_element(root, Down::CLEAN, None);
+        let mut siblings = Siblings::default();
+        self.record_visited_siblings(visited, &mut siblings);
+        let last_sibling = if !siblings.is_empty() {
+            let parent = flat_parent.unwrap_or(document);
+            self.invalidate_siblings_after(parent, root, &mut siblings)
+        } else {
+            None
+        };
+        let marked_outside = self.pass1_marked_outside;
+        let earlier_at_root = self.pass1_earlier_at_root;
+        self.pass1_root = None;
+        self.pass1_earlier_at_root = false;
+        self.pass1_marked_outside = false;
+        if marked_outside {
+            Pass1Scope::Document
+        } else if earlier_at_root {
+            match flat_parent {
+                Some(parent) => Pass1Scope::Parent(parent),
+                None => Pass1Scope::Document,
+            }
+        } else if let Some(last) = last_sibling {
+            Pass1Scope::FromSibling(last)
+        } else {
+            Pass1Scope::RootOnly
+        }
+    }
+
+    /// Pass 1 sibling propagation after `root` under `flat_parent`, returning
+    /// the furthest following element sibling marked for Pass 2 (or debug
+    /// verification).
+    #[cold]
+    #[inline(never)]
+    fn invalidate_siblings_after(
+        &mut self,
+        flat_parent: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        siblings: &mut Siblings<'s>,
+    ) -> Option<NodeRef<'gc>> {
+        let cx = self.cx;
+        let mut last_marked: Option<NodeRef<'gc>> = None;
+        let mut visit_one = |walk: &mut Self, node: NodeRef<'gc>, siblings: &mut Siblings<'s>| {
+            let (mode, siblings_below) = siblings.next(cx, node, Mode::Clean);
+            let visited = walk.invalidate_element(
+                node,
+                Down {
+                    mode,
+                    below: None,
+                    verify: siblings.verify_later,
+                    look: false,
+                    chosen: None,
+                },
+                siblings_below.as_ref(),
+            );
+            walk.record_visited_siblings(visited, siblings);
+            let node_flags = cx.style_flags(node);
+            if node_flags.intersects(
+                StyleFlags::LOCAL_STYLE_RECALC
+                    | StyleFlags::NEEDS_STYLE_RECALC
+                    | StyleFlags::CHILD_NEEDS_STYLE_RECALC,
+            ) || walk.has_debug_verify(node)
+                || walk.has_debug_verify_ancestor(node)
+            {
+                last_marked = Some(node);
+            }
+        };
+        if !cx.is_slot(flat_parent) {
+            let mut next = cx.next_sibling(root);
+            while let Some(node) = next {
+                next = cx.next_sibling(node);
+                if cx.kind(node) != NodeKind::Element {
+                    continue;
+                }
+                visit_one(self, node, siblings);
+                if siblings.is_empty() {
+                    break;
+                }
+            }
+            return last_marked;
+        }
+        let mut past_root = false;
+        for node in cx.flat_tree_children(flat_parent) {
+            if !past_root {
+                past_root = ::elise::Gc::ptr_eq(node, root);
+                continue;
+            }
+            if cx.kind(node) != NodeKind::Element {
+                continue;
+            }
+            visit_one(self, node, siblings);
+            if siblings.is_empty() {
+                break;
+            }
+        }
+        last_marked
+    }
+
+    /// Pass 1 (invalidation) over `parent`'s children.
+    fn invalidate_children(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
+        if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
+            self.invalidate_children_direct(parent, down);
+        } else {
+            self.invalidate_children_flat(parent, down);
+        }
+    }
+
+    fn invalidate_children_direct(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
+        let cx = self.cx;
+        let mut siblings = Siblings::default();
+        let mut next = cx.first_child(parent);
+        while let Some(node) = next {
+            next = cx.next_sibling(node);
+            if cx.kind(node) != NodeKind::Element {
+                cx.clear_style_flags(node);
+                continue;
+            }
+            let mode = if down
+                .chosen
+                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
+            {
+                down.mode.max(Mode::Element)
+            } else {
+                down.mode
+            };
+            let (mode, siblings_below) = siblings.next(cx, node, mode);
+            let visited = self.invalidate_element(
+                node,
+                Down {
+                    mode,
+                    below: down.below,
+                    verify: down.verify || siblings.verify_later,
+                    look: down.look,
+                    chosen: None,
+                },
+                siblings_below.as_ref(),
+            );
+            self.record_visited_siblings(visited, &mut siblings);
+        }
+    }
+
+    #[cold]
+    fn invalidate_children_flat(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
+        let cx = self.cx;
+        let is_host = cx.is_shadow_host(parent);
+        let unassigned = is_host
+            .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))
+            .into_iter()
+            .flatten()
+            .filter(|&node| cx.assigned_slot(node).is_none())
+            .map(|node| (node, true));
+        let root_chosen = is_host
+            .then(|| cx.shadow_root(parent))
+            .flatten()
+            .filter(|&root| cx.style_flags(root).contains(StyleFlags::CHILDREN_CHANGED))
+            .map(|root| {
+                let chosen = self.children_to_restyle(root);
+                cx.clear_style_flags(root);
+                chosen
+            });
+        let mut siblings = Siblings::default();
+        let mut in_flat_tree = true;
+        for (node, assigned_to_none) in cx
+            .flat_tree_children(parent)
+            .map(|node| (node, false))
+            .chain(unassigned)
+        {
+            if assigned_to_none && in_flat_tree {
+                in_flat_tree = false;
+                siblings = Siblings::default();
+            }
+            if cx.kind(node) != NodeKind::Element {
+                cx.clear_style_flags(node);
+                continue;
+            }
+            let chosen = down
+                .chosen
+                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)));
+            let by_root = !assigned_to_none
+                && root_chosen.as_ref().is_some_and(|chosen| {
+                    chosen
+                        .as_ref()
+                        .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
+                });
+            let mode = if chosen || by_root {
+                down.mode.max(Mode::Element)
+            } else {
+                down.mode
+            };
+            let (mode, siblings_below) = siblings.next(cx, node, mode);
+            let visited = self.invalidate_element(
+                node,
+                Down {
+                    mode,
+                    below: down.below,
+                    verify: down.verify || siblings.verify_later,
+                    look: down.look,
+                    chosen: None,
+                },
+                siblings_below.as_ref(),
+            );
+            self.record_visited_siblings(visited, &mut siblings);
+        }
+    }
+
+    /// Pass 1 (invalidation) visit of `element`: expands attribute/child/rule
+    /// changes into `LOCAL_STYLE_RECALC` or `NEEDS_STYLE_RECALC` marks on the
+    /// DOM, clears invalidation-input flags, and descends only where
+    /// invalidation sets, structural marks, rules, or dirty paths require it.
+    fn invalidate_element(
+        &mut self,
+        element: NodeRef<'gc>,
+        down: Down<'_>,
+        siblings_below: Option<&InvalidationFeatures>,
+    ) -> Visited<'s> {
+        let flags = self.cx.style_flags(element);
+        if flags.is_clean()
+            && down.mode == Mode::Clean
+            && down.below.is_none()
+            && siblings_below.is_none()
+            && !down.verify
+            && !down.look
+            && self.rules.is_none()
+            && self.shadow_changes.is_empty()
+        {
+            return Visited::default();
+        }
+        let invalidation = self.invalidate(element, flags, down);
+        let own = invalidation.own;
+        let subtree = invalidation.subtree;
+        if subtree {
+            if !flags.contains(StyleFlags::NEEDS_STYLE_RECALC) {
+                self.cx.mark_style_recalc_subtree(element);
+            }
+        } else if own
+            && !flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
+            && !flags.contains(StyleFlags::NEEDS_STYLE_RECALC)
+        {
+            self.cx.mark_style_recalc_local(element);
+        }
+        #[cfg(debug_assertions)]
+        if down.verify && !own {
+            self.record_debug_verify(element);
+        }
+        // Compute `children_to_restyle` while children still hold their
+        // `FOLLOWS_CHANGE` / `PRECEDES_CHANGE` / `NEEDS_STYLE_RECALC` flags.
+        let mut chosen = if invalidation.structural && !subtree {
+            self.children_to_restyle(element)
+        } else {
+            None
+        };
+        if invalidation.structural && !subtree && self.cx.shadow_root(element).is_some() {
+            let cx = self.cx;
+            let mut at = cx.first_child(element);
+            while let Some(child) = at {
+                if cx.kind(child) == NodeKind::Element
+                    && chosen
+                        .as_ref()
+                        .is_none_or(|chosen| chosen.contains(&cx.node_id(child)))
+                {
+                    cx.mark_style_recalc_subtree(child);
+                }
+                at = cx.next_sibling(child);
+            }
+            chosen = Some(NodeIdHashSet::default());
+        }
+        self.cx.clear_invalidation_flags(element);
+
+        let below_mode = if subtree {
+            Mode::Subtree
+        } else if (invalidation.structural && chosen.is_none())
+            || (own
+                && self.cx.is_slot(element)
+                && self
+                    .element_indexes(element)
+                    .any(|index| !index.slotted.is_empty()))
+        {
+            // A `<slot>` invalidated in a shadow tree that has `::slotted()`
+            // rules (e.g. `.x ~ slot::slotted(span)`) can change what
+            // `::slotted()` matches on its directly assigned elements even if
+            // `<slot>`'s own computed style is unchanged.
+            Mode::Element
+        } else {
+            Mode::Clean
+        };
+        let own_below = (!invalidation.below.is_empty()).then_some(&invalidation.below);
+        let merged;
+        let children_below = match [down.below, siblings_below, own_below] {
+            [None, None, None] => None,
+            [Some(one), None, None] | [None, Some(one), None] | [None, None, Some(one)] => {
+                Some(one)
+            }
+            sets => {
+                let mut all = InvalidationFeatures::default();
+                for set in sets.into_iter().flatten() {
+                    all.add(set);
+                }
+                merged = all;
+                Some(&merged)
+            }
+        };
+        let verify_children = down.verify || invalidation.verify_below;
+        let look = down.look || invalidation.hosts_change;
+        let descend = if subtree {
+            // Every descendant will already be restyled in Pass 2 (`Mode::Subtree`),
+            // so Pass 1 only descends when a descendant carries its own dirty
+            // flags (which could emit cross-slot sibling marks) or a shadow root
+            // has pending `CHILDREN_CHANGED`.
+            flags.contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
+                || (self.cx.is_shadow_host(element)
+                    && self.cx.shadow_root(element).is_some_and(|sr| {
+                        self.cx
+                            .style_flags(sr)
+                            .contains(StyleFlags::CHILDREN_CHANGED)
+                    }))
+        } else {
+            below_mode != Mode::Clean
+                || chosen.as_ref().is_some_and(|c| !c.is_empty())
+                || flags.contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
+                || children_below.is_some()
+                || verify_children
+                || self.rules.is_some()
+                || look
+        };
+        if descend {
+            if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
+                match self.cx.first_child(element) {
+                    None => {}
+                    Some(first)
+                        if self.cx.kind(first) != NodeKind::Element
+                            && self.cx.next_sibling(first).is_none() =>
+                    {
+                        self.cx.clear_style_flags(first);
+                    }
+                    Some(_) => {
+                        self.invalidate_children_direct(
+                            element,
+                            Down {
+                                mode: below_mode,
+                                below: children_below,
+                                verify: verify_children,
+                                look,
+                                chosen: chosen.as_ref(),
+                            },
+                        );
+                    }
+                }
+            } else {
+                self.invalidate_children_flat(
+                    element,
+                    Down {
+                        mode: below_mode,
+                        below: children_below,
+                        verify: verify_children,
+                        look,
+                        chosen: chosen.as_ref(),
+                    },
+                );
+            }
+        }
+        Visited {
+            positional: own && invalidation.moved,
+            siblings: invalidation.siblings,
+            later: invalidation.later,
+            verify_later: invalidation.verify_later,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn record_debug_verify(&mut self, element: NodeRef<'gc>) {
+        let cx = self.cx;
+        self.verify_nodes.insert(cx.node_id(element));
+        let mut at = cx.style_parent(element);
+        while let Some(ancestor) = at {
+            if cx.kind(ancestor) == NodeKind::Document {
+                break;
+            }
+            if !self.verify_ancestors.insert(cx.node_id(ancestor)) {
+                break;
+            }
+            at = cx.style_parent(ancestor);
+        }
+    }
+
+    #[inline]
+    fn has_debug_verify(&self, element: NodeRef<'gc>) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            !self.verify_nodes.is_empty() && self.verify_nodes.contains(&self.cx.node_id(element))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = element;
+            false
+        }
+    }
+
+    #[inline]
+    fn has_debug_verify_ancestor(&self, element: NodeRef<'gc>) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            !self.verify_ancestors.is_empty()
+                && self.verify_ancestors.contains(&self.cx.node_id(element))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = element;
+            false
+        }
+    }
+
+    /// Pass 2 (pure restyle) rooted directly at `root` using its pre-verified
+    /// `ancestors` (nearest-first). When `last_sibling` is `Some`, also visits
+    /// following flat-tree element siblings of `root` up to and including
+    /// `last_sibling`.
+    fn restyle_from_root(
+        &mut self,
+        document: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        ancestors: &[NodeRef<'gc>],
+        last_sibling: Option<NodeRef<'gc>>,
+        initial: &Arc<ComputedStyle>,
+        token: &mut LocalToken,
+    ) {
+        let cx = self.cx;
         let mut rendered = true;
         let mut layout_node: Option<NodeRef<'gc>> = None;
         for &ancestor in ancestors.iter().rev() {
@@ -2061,29 +2592,55 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             moved: false,
             changed: false,
         };
-        let visited = self.element(
-            root,
-            parents,
-            Down {
-                mode: Mode::Clean,
-                below: None,
-                verify: false,
-                look: false,
-                chosen: None,
-            },
-            None,
-            token,
-        );
-        let mut siblings = Siblings::default();
-        self.record_visited_siblings(visited, &mut siblings);
-        if !siblings.is_empty() {
+        self.restyle_element(root, parents, Mode::Clean, token);
+        if let Some(last) = last_sibling {
             let flat_parent = ancestors.first().copied().unwrap_or(document);
-            self.propagate_siblings_after(flat_parent, root, parents, &mut siblings, token);
+            self.restyle_siblings_through(flat_parent, root, last, parents, token);
         }
         for _ in 0..ancestors.len() {
             self.bloom.pop();
         }
-        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restyle_siblings_through(
+        &mut self,
+        flat_parent: NodeRef<'gc>,
+        root: NodeRef<'gc>,
+        last: NodeRef<'gc>,
+        parents: Parents<'_>,
+        token: &mut LocalToken,
+    ) {
+        let cx = self.cx;
+        if !cx.is_slot(flat_parent) {
+            let mut next = cx.next_sibling(root);
+            while let Some(node) = next {
+                next = cx.next_sibling(node);
+                if cx.kind(node) != NodeKind::Element {
+                    continue;
+                }
+                self.restyle_element(node, parents, Mode::Clean, token);
+                if ::elise::Gc::ptr_eq(node, last) {
+                    break;
+                }
+            }
+            return;
+        }
+        let mut past_root = false;
+        for node in cx.flat_tree_children(flat_parent) {
+            if !past_root {
+                past_root = ::elise::Gc::ptr_eq(node, root);
+                continue;
+            }
+            if cx.kind(node) != NodeKind::Element {
+                continue;
+            }
+            self.restyle_element(node, parents, Mode::Clean, token);
+            if ::elise::Gc::ptr_eq(node, last) {
+                break;
+            }
+        }
     }
 
     #[inline]
@@ -2101,101 +2658,31 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         siblings.verify_later |= visited.verify_later;
     }
 
-    /// Propagates sibling invalidations emitted by `root` to its following
-    /// flat-tree siblings, stopping early as soon as `siblings` empties (all
-    /// remaining siblings are clean because `root` was the recalc LCA).
-    #[cold]
-    #[inline(never)]
-    fn propagate_siblings_after(
-        &mut self,
-        flat_parent: NodeRef<'gc>,
-        root: NodeRef<'gc>,
-        parents: Parents<'_>,
-        siblings: &mut Siblings<'s>,
-        token: &mut LocalToken,
-    ) {
-        let cx = self.cx;
-        let visit_one = |walk: &mut Self,
-                         node: NodeRef<'gc>,
-                         siblings: &mut Siblings<'s>,
-                         token: &mut LocalToken| {
-            let (mode, siblings_below) = siblings.next(cx, node, Mode::Clean);
-            let visited = walk.element(
-                node,
-                parents,
-                Down {
-                    mode,
-                    below: None,
-                    verify: siblings.verify_later,
-                    look: false,
-                    chosen: None,
-                },
-                siblings_below.as_ref(),
-                token,
-            );
-            walk.record_visited_siblings(visited, siblings);
-        };
-        if !cx.is_slot(flat_parent) {
-            let mut next = cx.next_sibling(root);
-            while let Some(node) = next {
-                next = cx.next_sibling(node);
-                if cx.kind(node) != NodeKind::Element {
-                    continue;
-                }
-                visit_one(self, node, siblings, token);
-                if siblings.is_empty() {
-                    break;
-                }
-            }
-            return;
-        }
-        let mut past_root = false;
-        for node in cx.flat_tree_children(flat_parent) {
-            if !past_root {
-                past_root = ::elise::Gc::ptr_eq(node, root);
-                continue;
-            }
-            if cx.kind(node) != NodeKind::Element {
-                continue;
-            }
-            visit_one(self, node, siblings, token);
-            if siblings.is_empty() {
-                break;
-            }
-        }
-    }
-
-    /// `parent`'s children: each element visited with what `down` hands
-    /// it and what the earlier children's changes do to it (`Siblings`);
-    /// every other node's flags cleared. A child that came or moved styles
-    /// again every later sibling with `~` among the rules (a run of `+` is
-    /// the parent's selector flags': its children changed, all of them).
-    fn children(
+    /// Pass 2 (pure restyle) over `parent`'s children.
+    fn restyle_children(
         &mut self,
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
-        down: Down<'_>,
+        mode: Mode,
         token: &mut LocalToken,
     ) {
         if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
-            self.children_direct(parent, parents, down, token);
+            self.restyle_children_direct(parent, parents, mode, token);
         } else {
-            self.children_flat(parent, parents, down, token);
+            self.restyle_children_flat(parent, parents, mode, token);
         }
     }
 
-    /// Fast child loop for ordinary parents (not a shadow host or `<slot>`):
-    /// walks `first_child`/`next_sibling` directly without `FlatChildren` or
-    /// `Chain`/`Filter`/`Map` iterator adapters.
-    fn children_direct(
+    /// Pass 2 fast child loop for ordinary parents (not a shadow host or
+    /// `<slot>`).
+    fn restyle_children_direct(
         &mut self,
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
-        down: Down<'_>,
+        mode: Mode,
         token: &mut LocalToken,
     ) {
         let cx = self.cx;
-        let mut siblings = Siblings::default();
         let mut next = cx.first_child(parent);
         while let Some(node) = next {
             next = cx.next_sibling(node);
@@ -2203,78 +2690,38 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(node);
                 continue;
             }
-            let mode = if down
-                .chosen
-                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
-            {
-                down.mode.max(Mode::Element)
-            } else {
-                down.mode
-            };
-            let (mode, siblings_below) = siblings.next(cx, node, mode);
-            let visited = self.element(
-                node,
-                parents,
-                Down {
-                    mode,
-                    below: down.below,
-                    verify: down.verify || siblings.verify_later,
-                    look: down.look,
-                    chosen: None,
-                },
-                siblings_below.as_ref(),
-                token,
-            );
-            self.record_visited_siblings(visited, &mut siblings);
+            self.restyle_element(node, parents, mode, token);
         }
     }
 
-    /// Flat-tree child loop for shadow hosts (shadow tree children plus
+    /// Pass 2 flat-tree child loop for shadow hosts (shadow tree children plus
     /// unassigned light-DOM children) and `<slot>` elements.
     #[cold]
-    fn children_flat(
+    fn restyle_children_flat(
         &mut self,
         parent: NodeRef<'gc>,
         parents: Parents<'_>,
-        down: Down<'_>,
+        mode: Mode,
         token: &mut LocalToken,
     ) {
         let cx = self.cx;
-        // A host's children assigned to no slot have no flat-tree parent:
-        // styled as its children all the same, after the flat-tree ones,
-        // inheriting from it, with no box (the engine before did; Blink
-        // styles one as `getComputedStyle` asks, `EnsureComputedStyle`,
-        // alike). One loop: the walk is as deep as the tree, a frame a
-        // level.
         let is_host = cx.is_shadow_host(parent);
+        if is_host && let Some(root) = cx.shadow_root(parent) {
+            // Also clears `CHILDREN_CHANGED` when Pass 1 was skipped (`force`
+            // or newly inserted subtree).
+            cx.clear_style_flags(root);
+        }
         let unassigned = is_host
             .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))
             .into_iter()
             .flatten()
             .filter(|&node| cx.assigned_slot(node).is_none())
             .map(|node| (node, true));
-        // A host's shadow root's children changed: those the change chose by
-        // the root's selector flags (none: all of them).
-        let root_chosen = is_host
-            .then(|| cx.shadow_root(parent))
-            .flatten()
-            .filter(|&root| cx.style_flags(root).contains(StyleFlags::CHILDREN_CHANGED))
-            .map(|root| {
-                let chosen = self.children_to_restyle(root);
-                cx.clear_style_flags(root);
-                chosen
-            });
-        let mut siblings = Siblings::default();
-        let mut in_flat_tree = true;
         for (node, assigned_to_none) in cx
             .flat_tree_children(parent)
             .map(|node| (node, false))
             .chain(unassigned)
         {
-            if assigned_to_none && in_flat_tree {
-                in_flat_tree = false;
-                siblings = Siblings::default();
-            }
             let parents = Parents {
                 rendered: parents.rendered && !assigned_to_none,
                 ..parents
@@ -2283,35 +2730,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(node);
                 continue;
             }
-            let chosen = down
-                .chosen
-                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)));
-            let by_root = !assigned_to_none
-                && root_chosen.as_ref().is_some_and(|chosen| {
-                    chosen
-                        .as_ref()
-                        .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
-                });
-            let mode = if chosen || by_root {
-                down.mode.max(Mode::Element)
-            } else {
-                down.mode
-            };
-            let (mode, siblings_below) = siblings.next(cx, node, mode);
-            let visited = self.element(
-                node,
-                parents,
-                Down {
-                    mode,
-                    below: down.below,
-                    verify: down.verify || siblings.verify_later,
-                    look: down.look,
-                    chosen: None,
-                },
-                siblings_below.as_ref(),
-                token,
-            );
-            self.record_visited_siblings(visited, &mut siblings);
+            self.restyle_element(node, parents, mode, token);
         }
     }
 
@@ -2411,37 +2830,27 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         .flatten()
     }
 
-    /// `element` styled again if what it was handed (`down`) or its own
-    /// changes say so (`invalidate`), with its subtree if a change of it
-    /// may change what matches below; its children gone down into if
-    /// something below it changed, its style changes what they inherit, or
-    /// a descendant set looks there (its ancestors', `siblings_below` from
-    /// an earlier sibling's change, its own). What it hands its later
-    /// siblings.
-    fn element(
+    /// Pass 2 (pure restyle) visit of `element`: consumes `LOCAL_STYLE_RECALC`
+    /// and `NEEDS_STYLE_RECALC` marks left by Pass 1 (or `Mode::Subtree` on
+    /// `force`), restyles or samples animations, propagates inherited/layout
+    /// style changes to children, and clears `element`'s style flags.
+    fn restyle_element(
         &mut self,
         element: NodeRef<'gc>,
         parents: Parents<'_>,
-        down: Down<'_>,
-        siblings_below: Option<&InvalidationFeatures>,
+        mode: Mode,
         token: &mut LocalToken,
-    ) -> Visited<'s> {
+    ) {
         let flags = self.cx.style_flags(element);
-        // O(1) clean-sibling fast path: while walking down a
-        // `CHILD_NEEDS_STYLE_RECALC` path toward a single dirty descendant,
-        // skip untouched siblings without running `invalidate`, cloning
-        // `Arc<ComputedStyle>`, or touching `clear_style_flags`.
+        // O(1) clean-sibling fast path: skip untouched siblings without
+        // cloning `Arc<ComputedStyle>` or touching `clear_style_flags`.
         if flags.is_clean()
-            && down.mode == Mode::Clean
-            && down.below.is_none()
-            && siblings_below.is_none()
-            && !down.verify
-            && !down.look
+            && mode == Mode::Clean
             && !self.viewport_changed
-            && self.rules.is_none()
-            && self.shadow_changes.is_empty()
             && !parents.moved
             && (!parents.changed || !self.cx.element_has_animations(element))
+            && !self.has_debug_verify(element)
+            && !self.has_debug_verify_ancestor(element)
             && let Some(_existing) = self.cx.computed_style(element, token)
             && !self.cx.animations_moved_on(element)
         {
@@ -2457,9 +2866,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 self.cx.take_attribute_changes(element).is_none(),
                 "clean element must not have pending attribute changes"
             );
-            return Visited::default();
+            return;
         }
-        let invalidation = self.invalidate(element, flags, down);
         let existing = self.cx.computed_style(element, token).cloned();
         // Its animations: moved on since (a frame's time), which their
         // values are sampled for, or, when they need the cascade, styled
@@ -2489,20 +2897,30 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             root
         };
-        let own = invalidation.own
+        let mut subtree = mode == Mode::Subtree || flags.contains(StyleFlags::NEEDS_STYLE_RECALC);
+        let own = subtree
+            || mode == Mode::Element
+            || flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
             || existing.is_none()
             || animations_restyle
             || (self.viewport_changed && self.uses_viewport(element, existing.as_ref(), token));
+        // A control styled again: its UA shadow tree's parts too, whose
+        // rules match it as their originating element.
+        if own && self.cx.user_agent_shadow_root(element).is_some() {
+            subtree = true;
+        }
         // What it had: whether its style changes (the same `Arc` if not).
         let before = existing.as_ref().map(Arc::as_ptr);
-        let mut subtree = invalidation.subtree;
         let (style, inherited) = match existing {
             Some(style) if !own && moved_on => {
                 let sampled = self.sample_animations(element, style, token);
                 (sampled, false)
             }
             Some(style) if !own => {
-                if down.verify && !moved_on && !self.cx.element_has_animations(element) {
+                if self.has_debug_verify(element)
+                    && !moved_on
+                    && !self.cx.element_has_animations(element)
+                {
                     self.verify(element, parents, &style);
                 }
                 (style, false)
@@ -2524,8 +2942,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             // `HasExplicitInheritance`).
                             || (**old != *style
                                 && self.a_child_inherits_explicitly(element, token)))
-                }) || (style.display == Display::Contents
-                    && down.mode != Mode::Clean);
+                }) || (style.display == Display::Contents && mode != Mode::Clean);
                 // `rem` changed: everything below.
                 if is_root
                     && old
@@ -2551,68 +2968,22 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         if !self.viewport_used && self.uses_viewport(element, Some(&style), token) {
             self.viewport_used = true;
         }
-        // Its children changed and match by position: those the change
-        // among them may move (all of them, or `chosen`).
-        let mut chosen = if invalidation.structural && !subtree && !inherited {
-            self.children_to_restyle(element)
-        } else {
-            None
-        };
-        // A host's children are walked under the slots that show them, past
-        // its shadow tree's: those the change chose are marked for it.
-        if invalidation.structural && self.cx.shadow_root(element).is_some() {
-            let cx = self.cx;
-            let mut at = cx.first_child(element);
-            while let Some(child) = at {
-                if cx.kind(child) == NodeKind::Element
-                    && chosen
-                        .as_ref()
-                        .is_none_or(|chosen| chosen.contains(&cx.node_id(child)))
-                {
-                    cx.set_needs_style_recalc(child);
-                }
-                at = cx.next_sibling(child);
-            }
-            chosen = Some(NodeIdHashSet::default());
-        }
         let below_mode = if subtree {
             Mode::Subtree
-        } else if inherited || (invalidation.structural && chosen.is_none()) {
+        } else if inherited {
             Mode::Element
         } else {
             Mode::Clean
         };
-        let own_below = (!invalidation.below.is_empty()).then_some(&invalidation.below);
-        let merged;
-        let children_below = match [down.below, siblings_below, own_below] {
-            [None, None, None] => None,
-            [Some(one), None, None] | [None, Some(one), None] | [None, None, Some(one)] => {
-                Some(one)
-            }
-            sets => {
-                let mut all = InvalidationFeatures::default();
-                for set in sets.into_iter().flatten() {
-                    all.add(set);
-                }
-                merged = all;
-                Some(&merged)
-            }
-        };
-        let verify_children = down.verify || invalidation.verify_below;
-        let look = down.look || invalidation.hosts_change;
         // Its style changed, while the document has active animations: its
         // children with animations look (their keyframes may take its values).
         let changed = before != Some(Arc::as_ptr(&style));
         let animated_children = changed && self.has_animated_elements;
-        // A change of rules: each element looks its features up.
         if below_mode != Mode::Clean
             || animated_children
             || flags.contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
-            || children_below.is_some()
-            || verify_children
-            || self.rules.is_some()
-            || look
             || self.viewport_changed
+            || self.has_debug_verify_ancestor(element)
         {
             if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
                 match self.cx.first_child(element) {
@@ -2635,7 +3006,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             style.clone()
                         };
                         self.bloom.push(self.cx, element);
-                        self.children_direct(
+                        self.restyle_children_direct(
                             element,
                             Parents {
                                 style: &style,
@@ -2644,13 +3015,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 moved,
                                 changed,
                             },
-                            Down {
-                                mode: below_mode,
-                                below: children_below,
-                                verify: verify_children,
-                                look,
-                                chosen: chosen.as_ref(),
-                            },
+                            below_mode,
                             token,
                         );
                         self.bloom.pop();
@@ -2663,7 +3028,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     style.clone()
                 };
                 self.bloom.push(self.cx, element);
-                self.children_flat(
+                self.restyle_children_flat(
                     element,
                     Parents {
                         style: &style,
@@ -2672,23 +3037,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         moved,
                         changed,
                     },
-                    Down {
-                        mode: below_mode,
-                        below: children_below,
-                        verify: verify_children,
-                        look,
-                        chosen: chosen.as_ref(),
-                    },
+                    below_mode,
                     token,
                 );
                 self.bloom.pop();
             }
-        }
-        Visited {
-            positional: own && invalidation.moved,
-            siblings: invalidation.siblings,
-            later: invalidation.later,
-            verify_later: invalidation.verify_later,
         }
     }
 
@@ -2907,12 +3260,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// Marks to be styled again the later siblings of `element` (one
     /// assigned to a slot) that `invalidated`'s sibling sets reach and find
     /// (every one, for `later`), those a slot shows.
-    fn mark_siblings(&self, element: NodeRef<'gc>, invalidated: &Invalidated<'s>) {
+    fn mark_siblings(&mut self, element: NodeRef<'gc>, invalidated: &Invalidated<'s>) {
         let cx = self.cx;
         let mut after = 0usize;
         let siblings =
             std::iter::successors(cx.next_sibling(element), |node| cx.next_sibling(*node))
                 .filter(|node| cx.kind(*node) == NodeKind::Element);
+        let mut marked_any = false;
         for sibling in siblings {
             after = after.saturating_add(1);
             let reached = invalidated.later
@@ -2921,8 +3275,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         && set.siblings.matches(cx, sibling)
                 });
             if reached && cx.flat_tree_parent(sibling).is_some() {
-                cx.set_needs_style_recalc(sibling);
+                cx.mark_style_recalc_subtree(sibling);
+                marked_any = true;
             }
+        }
+        if marked_any && self.pass1_root.is_some() {
+            self.pass1_marked_outside = true;
         }
     }
 
@@ -3026,14 +3384,25 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
     /// Marks to be styled again every earlier element sibling of
     /// `element`.
-    fn mark_earlier_siblings(&self, element: NodeRef<'gc>) {
+    fn mark_earlier_siblings(&mut self, element: NodeRef<'gc>) {
         let cx = self.cx;
         let mut at = cx.previous_sibling(element);
+        let mut marked_any = false;
         while let Some(sibling) = at {
             if cx.kind(sibling) == NodeKind::Element {
-                cx.set_needs_style_recalc(sibling);
+                cx.mark_style_recalc_subtree(sibling);
+                marked_any = true;
             }
             at = cx.previous_sibling(sibling);
+        }
+        if marked_any && let Some(root) = self.pass1_root {
+            if cx.parent(element).is_some_and(|p| cx.is_shadow_host(p)) {
+                // Slotted light-DOM element: earlier light siblings may live
+                // under a different slot outside `root`'s flat parent.
+                self.pass1_marked_outside = true;
+            } else if ::elise::Gc::ptr_eq(element, root) {
+                self.pass1_earlier_at_root = true;
+            }
         }
     }
 
@@ -3041,9 +3410,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// cascades as its style is.
     fn verify(&mut self, element: NodeRef<'gc>, parents: Parents<'_>, style: &Arc<ComputedStyle>) {
         // The check's work isn't the walk's: the counts as they were.
-        let (matched, hits, whole_hits) = (
+        let (matched, hits, partial_hits, whole_hits) = (
             self.matched,
-            self.cache.borrow().hits,
+            self.cache.hits,
+            self.cache.partial_hits,
             self.whole_presentation.hits,
         );
         let inline = self.cx.inline_style(element);
@@ -3073,7 +3443,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             self.cx.node_id(element).get()
         );
         self.matched = matched;
-        self.cache.borrow_mut().hits = hits;
+        self.cache.hits = hits;
+        self.cache.partial_hits = partial_hits;
         self.whole_presentation.hits = whole_hits;
     }
 
@@ -3677,7 +4048,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         // Its pseudo-elements inherit its own.
         let blocking_wheel = self.cx.has_own_blocking_wheel_listener(element);
-        let cache = self.cache;
         // The root's own `rem` can't be its last font size: a root of
         // `2rem` would double each time it is styled again.
         let rem = if is_root {
@@ -3695,12 +4065,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             control: form_control(self.cx, element),
             applies: |_| true,
             shared_parent: Some(parent),
-            cache: Some(cache),
             blocking_wheel,
             pseudo: None,
         };
         // With its animations' values, which its pseudo-elements inherit.
-        let style = own_cascade.cascade(None, None);
+        let style = own_cascade.cascade(None, None, Some(&mut self.cache));
         // Neither it nor an ancestor is `display: none`.
         let element_rendered = change
             .as_ref()
@@ -3789,11 +4158,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 control: None,
                 applies,
                 shared_parent: None,
-                cache: Some(cache),
                 blocking_wheel,
                 pseudo: Some(pseudo),
             };
-            let mut pseudo_style = pseudo_cascade.cascade(None, None);
+            let mut pseudo_style = pseudo_cascade.cascade(None, None, Some(&mut self.cache));
             // `attr()`'s values are the element's: after the matched
             // properties cache, which shares the rest.
             if let Content::Items(items) = &pseudo_style.rare.content
@@ -4414,7 +4782,7 @@ fn debug_matches_selector<'gc>(
 fn find_keyframes<'gc>(
     cx: &Cx<'_, 'gc>,
     shadow: &ShadowScopes,
-    author: &[(Rc<RuleIndex>, usize)],
+    author: &[(PinnedRuleIndex, usize)],
     element: NodeRef<'gc>,
     name: &str,
 ) -> Option<Arc<css::KeyframesRule>> {

@@ -20,6 +20,8 @@ css.workspace = true
 dom.workspace = true
 elise.workspace = true
 gfx.workspace = true
+# Per-renderer lazy worker pool (`StylePool`) for parallel style recalc.
+rayon.workspace = true
 rustc-hash.workspace = true
 selectors.workspace = true
 # An element's rule sources, on the stack (`Walk::sources`).
@@ -28,6 +30,7 @@ smallvec.workspace = true
 # properties cache and the UA stylesheet's text: what doesn't read the DOM
 # (`style_resolver::cascade`).
 style_resolver.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # Animations' keyframe effects, read back.

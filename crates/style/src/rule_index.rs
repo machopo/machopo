@@ -15,6 +15,10 @@
 //! and `attr_bits` summaries, while `::marker` and `::selection` live in
 //! dedicated pseudo-element buckets.
 
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use css::rule_set::RuleSet;
 use css::selector::{CssIdent, Impl, PseudoClass, PseudoElement, name_hash};
 use dom::{DomString, NameId, names};
@@ -377,15 +381,16 @@ pub(crate) fn attr_key_bit(lower_hash: u32) -> u64 {
 
 /// A rule set (`css::RuleSet`: its rules and the media queries it was
 /// made with), its selectors by bucket, and compiled bytecode.
+///
+/// `Send + Sync`: all interned `DomString` values whose addresses live in
+/// `ids` and `bytecode.strings` are pinned on the main thread by the owning
+/// [`PinnedRuleIndex`].
 pub(crate) struct RuleIndex {
     pub(crate) set: RuleSet,
     /// Cold metadata table indexed by [`HotEntry::cold_idx`].
     cold: Vec<ColdEntry>,
     /// Unified compiled selector bytecode for this index (`Send + Sync`).
     pub(crate) bytecode: BytecodeStore,
-    /// Keeps interned `DomString` values alive while this index holds their
-    /// addresses in `ids` and `bytecode.strings`.
-    pinned_values: Vec<DomString>,
     /// By the address of the id's string in the values table.
     ids: FxHashMap<usize, Vec<HotEntry>>,
     /// By the class's name ASCII lowercase (a quirks mode document matches
@@ -664,20 +669,76 @@ fn pin_value(pinned: &mut Vec<DomString>, text: &str) -> usize {
     addr
 }
 
+/// Main-thread owner of a `Send + Sync` [`RuleIndex`] paired with the
+/// `DomString` pins that keep its interned `usize` addresses alive.
+///
+/// Workers receive `&RuleIndex` or `Arc<RuleIndex>` strictly while the owning
+/// `StyleEngine` / `ShadowScopes` keeps the `PinnedRuleIndex` alive on the
+/// main thread.
+#[derive(Clone)]
+pub(crate) struct PinnedRuleIndex {
+    index: Arc<RuleIndex>,
+    _pins: Rc<[DomString]>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RuleIndex>();
+};
+
+impl PinnedRuleIndex {
+    /// Builds `set`'s [`RuleIndex`] on the current thread (`serial`) and pins
+    /// every interned `DomString` whose address is referenced by the index.
+    pub(crate) fn new(set: RuleSet, serial: u32) -> Self {
+        let (index, pins) = RuleIndex::build(set, serial);
+        Self {
+            index: Arc::new(index),
+            _pins: Rc::from(pins),
+        }
+    }
+
+    /// Shared `Send + Sync` handle for read-only parallel matching.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to parallel FlatTree workers in the next stage"
+        )
+    )]
+    pub(crate) fn arc(&self) -> &Arc<RuleIndex> {
+        &self.index
+    }
+
+    /// Whether two handles point to the exact same [`RuleIndex`].
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+    }
+}
+
+impl Deref for PinnedRuleIndex {
+    type Target = RuleIndex;
+
+    #[inline]
+    fn deref(&self) -> &RuleIndex {
+        &self.index
+    }
+}
+
 impl RuleIndex {
     /// `set`'s selectors by bucket, their names numbered on this thread
-    /// (`serial`'s), and compiled into flat selector bytecode.
+    /// (`serial`'s), and compiled into flat selector bytecode, returning the
+    /// `Send + Sync` index together with the main-thread `DomString` pins.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a set's rules and a rule's selectors are parsed from text in memory: fewer \
                   than 2^32 of either, as `ColdEntry` numbers them"
     )]
-    pub(crate) fn new(set: RuleSet, serial: u32) -> Self {
+    fn build(set: RuleSet, serial: u32) -> (Self, Vec<DomString>) {
+        let mut pinned_values = Vec::new();
         let mut index = Self {
             set,
             cold: Vec::new(),
             bytecode: BytecodeStore::default(),
-            pinned_values: Vec::new(),
             ids: FxHashMap::default(),
             classes: FxHashMap::default(),
             tags: FxHashMap::default(),
@@ -710,12 +771,7 @@ impl RuleIndex {
                 }
                 index.sets.add_selector(selector);
                 add_names(&mut index.names, selector);
-                let info = analyze(
-                    selector,
-                    serial,
-                    &mut index.pinned_values,
-                    &mut index.bytecode,
-                );
+                let info = analyze(selector, serial, &mut pinned_values, &mut index.bytecode);
                 index.has_attr_selectors |= info.has_subject_attr;
                 analyzed.push(info);
             }
@@ -814,7 +870,7 @@ impl RuleIndex {
                 Bucket::Other => index.other.push(entry),
             }
         }
-        index
+        (index, pinned_values)
     }
 
     #[inline(always)]
@@ -1473,7 +1529,7 @@ mod tests {
     use super::*;
     use crate::matcher::Op;
 
-    fn index_of(css_text: &str, user_agent: bool) -> RuleIndex {
+    fn index_of(css_text: &str, user_agent: bool) -> PinnedRuleIndex {
         let mut log = css::stylesheet::ParseLog::default();
         let origin = if user_agent {
             css::stylesheet::Origin::UserAgent
@@ -1491,7 +1547,7 @@ mod tests {
             },
             0,
         );
-        RuleIndex::new(set, 1)
+        PinnedRuleIndex::new(set, 1)
     }
 
     #[test]
@@ -1787,7 +1843,7 @@ mod tests {
             },
             0,
         );
-        let ua = RuleIndex::new(set, 1);
+        let ua = PinnedRuleIndex::new(set, 1);
 
         // `::marker` lives in its own bucket, not `other`.
         assert_eq!(ua.marker.len(), 1);
@@ -1872,5 +1928,28 @@ mod tests {
             0
         );
         assert!(!index_of("div { color: red }", false).has_attr_selectors);
+    }
+
+    #[test]
+    fn pinned_rule_index_shares_sync_arc_across_threads() {
+        let pinned = index_of(
+            "#hero[data-k=\"val\"] { color: red } .card { width: 10px }",
+            false,
+        );
+        let cloned = pinned.clone();
+        assert!(pinned.ptr_eq(&cloned));
+        let other = index_of(".card { width: 10px }", false);
+        assert!(!pinned.ptr_eq(&other));
+
+        let hero_addr = dom::intern_value("hero").addr();
+        let shared = Arc::clone(pinned.arc());
+        std::thread::spawn(move || {
+            assert_ne!(shared.id_bits & id_key_bit(hero_addr), 0);
+            assert!(shared.ids.contains_key(&hero_addr));
+            assert!(shared.has_attr_selectors);
+            assert!(!shared.bytecode.ops.is_empty());
+        })
+        .join()
+        .expect("worker thread read RuleIndex cleanly");
     }
 }

@@ -1,0 +1,354 @@
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "recalc::"]
+timeout = 180
+
+# --- crates/dom/src/names.rs ---
+
+[[mutant]]
+name = "dom/names: Table::add does not invalidate cached NameSnapshot"
+file = "crates/dom/src/names.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::tests::"]
+from = '''        self.lower_hashes.push(css::selector::name_hash(name));
+        self.snapshot = None;
+        number'''
+to = '''        self.lower_hashes.push(css::selector::name_hash(name));
+        number'''
+
+[[mutant]]
+name = "dom/names: QualifiedName::new_tabled does not invalidate cached NameSnapshot"
+file = "crates/dom/src/names.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::tests::"]
+from = '''            table.qualified_numbers.insert(name, number);
+            table.snapshot = None;
+            Self(number)'''
+to = '''            table.qualified_numbers.insert(name, number);
+            Self(number)'''
+
+[[mutant]]
+name = "dom/names: NameSnapshot::get returns None for dynamic names"
+file = "crates/dom/src/names.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::tests::"]
+from = '''        match dynamic_index(number) {
+            None => FIXED.get(usize::try_from(number).ok()?).copied(),
+            Some(index) => self.strings.get(index).map(Deref::deref),
+        }'''
+to = '''        match dynamic_index(number) {
+            None => FIXED.get(usize::try_from(number).ok()?).copied(),
+            Some(_) => None,
+        }'''
+
+[[mutant]]
+name = "dom/names: NameSnapshot::find skips dynamic map"
+file = "crates/dom/src/names.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::tests::"]
+from = '''    pub fn find(&self, name: &str) -> Option<NameId> {
+        find_fixed(name).or_else(|| self.numbers.get(name).copied())
+    }'''
+to = '''    pub fn find(&self, name: &str) -> Option<NameId> {
+        find_fixed(name)
+    }'''
+
+[[mutant]]
+name = "dom/names: NameSnapshot::qualified_ids returns None for tabled names"
+file = "crates/dom/src/names.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--lib", "names::tests::"]
+from = '''        let index = usize::try_from(name.0 & !TABLED).ok()?;
+        self.qualified.get(index).copied()'''
+to = '''        let _ = name;
+        None'''
+
+# --- crates/dom/src/style.rs ---
+
+[[mutant]]
+name = "dom/style: style_flags omits LOCAL_RECALC bit"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::local_recalc"]
+from = '''        StyleFlags(
+            ((node.flags.get() >> STYLE_SHIFT) & StyleFlags::ALL)
+                | (u32::from(node.recalc.get() & LOCAL_RECALC) << 8),
+        )'''
+to = '''        StyleFlags((node.flags.get() >> STYLE_SHIFT) & StyleFlags::ALL)'''
+
+[[mutant]]
+name = "dom/style: clear_style_flags leaves LOCAL_RECALC set"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::local_recalc"]
+from = '''        if recalc & LOCAL_RECALC != 0 {
+            node.recalc.set(recalc & !LOCAL_RECALC);
+        }'''
+to = '''        if false && recalc & LOCAL_RECALC != 0 {
+            node.recalc.set(recalc & !LOCAL_RECALC);
+        }'''
+
+[[mutant]]
+name = "dom/style: clear_invalidation_flags also clears LOCAL_RECALC"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::local_recalc"]
+from = '''        node.flags.set(flags & !mask);
+        if inv & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0'''
+to = '''        node.flags.set(flags & !mask);
+        node.recalc.set(node.recalc.get() & !LOCAL_RECALC);
+        if inv & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0'''
+
+[[mutant]]
+name = "dom/style: mark_element_style_ancestors pollutes Document flags"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::local_recalc"]
+from = '''            if self.kind(ancestor) == NodeKind::Document || ancestor.flags.get() & child_needs != 0
+            {
+                break;
+            }'''
+to = '''            if ancestor.flags.get() & child_needs != 0 {
+                break;
+            }'''
+
+[[mutant]]
+name = "dom/style: mark_style_recalc_local skips marking ancestors"
+file = "crates/dom/src/style.rs"
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "style::local_recalc"]
+from = '''    pub fn mark_style_recalc_local(&self, node: NodeRef<'gc>) {
+        let node = self.flagged_for(node);
+        node.recalc.set(node.recalc.get() | LOCAL_RECALC);
+        self.mark_element_style_ancestors(node);
+    }'''
+to = '''    pub fn mark_style_recalc_local(&self, node: NodeRef<'gc>) {
+        let node = self.flagged_for(node);
+        node.recalc.set(node.recalc.get() | LOCAL_RECALC);
+    }'''
+
+# --- crates/style_resolver/src/hints.rs ---
+
+[[mutant]]
+name = "style_resolver/hints: PresentationAttributeCache::get_readonly omits name equality"
+file = "crates/style_resolver/src/hints.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "hints::tests::presentation_attribute_cache_readonly"]
+from = '''        for entry in bucket.iter().flatten() {
+            if entry.hash == hash && entry.name == *name && &*entry.value == value {
+                return Some(&entry.declarations);
+            }
+        }'''
+to = '''        for entry in bucket.iter().flatten() {
+            if &*entry.value == value {
+                return Some(&entry.declarations);
+            }
+        }'''
+
+[[mutant]]
+name = "style_resolver/hints: PresentationAttributeCache::get_readonly omits value equality"
+file = "crates/style_resolver/src/hints.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "hints::tests::presentation_attribute_cache_readonly"]
+from = '''        for entry in bucket.iter().flatten() {
+            if entry.hash == hash && entry.name == *name && &*entry.value == value {
+                return Some(&entry.declarations);
+            }
+        }'''
+to = '''        for entry in bucket.iter().flatten() {
+            if entry.name == *name {
+                return Some(&entry.declarations);
+            }
+        }'''
+
+# --- crates/style_resolver/src/cascade.rs ---
+
+[[mutant]]
+name = "style_resolver/cascade: find_hashed_readonly omits entry.matches(key)"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::readonly_lookup"]
+from = '''        for way in 0..CACHE_WAYS {
+            if bucket.hashes[way] == hash
+                && let Some(entry) = bucket.entries[way].as_deref()
+                && entry.matches(key)
+            {
+                return Some(entry.style.clone());
+            }
+        }'''
+to = '''        for way in 0..CACHE_WAYS {
+            if let Some(entry) = bucket.entries[way].as_deref() {
+                return Some(entry.style.clone());
+            }
+        }'''
+
+[[mutant]]
+name = "style_resolver/cascade: backfill_partial skips explicit_inheritance guard"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::readonly_lookup"]
+from = '''        if hit.style.explicit_inheritance {
+            return;
+        }'''
+to = '''        if false && hit.style.explicit_inheritance {
+            return;
+        }'''
+
+[[mutant]]
+name = "style_resolver/cascade: merge_from ignores mismatched environment"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::readonly_lookup"]
+from = '''        if self.env != other.env {
+            return;
+        }'''
+to = '''        if false && self.env != other.env {
+            return;
+        }'''
+
+[[mutant]]
+name = "style_resolver/cascade: merge_from skips merging main buckets"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--lib", "cascade::tests::readonly_lookup"]
+from = '''        for bucket in &other.buckets {
+            for way in (0..CACHE_WAYS).rev() {
+                if let Some(entry) = &bucket.entries[way] {
+                    self.insert_main_entry(bucket.hashes[way], Arc::clone(entry));
+                }
+            }
+        }'''
+to = '''        let _ = &other.buckets;'''
+
+# --- crates/style/src/hints.rs ---
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache::get_readonly omits value equality"
+file = "crates/style/src/hints.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "hints::tests::whole_element_cache_readonly"]
+from = '''                    .all(|((k1, v1), (k2, v2))| k1 == k2 && &**v1 == *v2)'''
+to = '''                    .all(|((k1, _), (k2, _))| k1 == k2)'''
+
+[[mutant]]
+name = "style/hints: WholeElementPresentationCache::get_readonly omits length check"
+file = "crates/style/src/hints.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "hints::tests::whole_element_cache_readonly"]
+from = '''            if entry.digest == digest
+                && entry.attrs.len() == attrs.len()
+                && entry'''
+to = '''            if entry.digest == digest
+                && entry'''
+
+# --- crates/style/src/pool.rs ---
+
+[[mutant]]
+name = "style/pool: default_num_threads_for drops MAX_AUTO_STYLE_THREADS cap"
+file = "crates/style/src/pool.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "pool::tests::"]
+from = '''        } else if scaled > MAX_AUTO_STYLE_THREADS {
+            MAX_AUTO_STYLE_THREADS
+        } else {'''
+to = '''        } else if false && scaled > MAX_AUTO_STYLE_THREADS {
+            MAX_AUTO_STYLE_THREADS
+        } else {'''
+
+[[mutant]]
+name = "style/pool: default_num_threads_for allows zero threads"
+file = "crates/style/src/pool.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "pool::tests::"]
+from = '''        if scaled < 1 {
+            1
+        } else if scaled > MAX_AUTO_STYLE_THREADS {'''
+to = '''        if false && scaled < 1 {
+            1
+        } else if scaled > MAX_AUTO_STYLE_THREADS {'''
+
+[[mutant]]
+name = "style/pool: get_or_init spawns pool even when num_threads <= 1"
+file = "crates/style/src/pool.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "pool::tests::"]
+from = '''        if self.num_threads <= 1 {
+            return None;
+        }'''
+to = '''        if self.num_threads == 0 {
+            return None;
+        }'''
+
+# --- crates/style/src/lib.rs (Pass 1 / Pass 2 decoupling) ---
+
+[[mutant]]
+name = "style/lib: Pass 1 skips mark_style_recalc_subtree when down.mode == Subtree"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "matching::bytecode_structural_nth"]
+from = '''        if subtree {
+            if !flags.contains(StyleFlags::NEEDS_STYLE_RECALC) {
+                self.cx.mark_style_recalc_subtree(element);
+            }'''
+to = '''        if subtree {
+            if down.mode != Mode::Subtree && !flags.contains(StyleFlags::NEEDS_STYLE_RECALC) {
+                self.cx.mark_style_recalc_subtree(element);
+            }'''
+
+[[mutant]]
+name = "style/lib: Pass 1 skips mark_style_recalc_local for own-only invalidation"
+file = "crates/style/src/lib.rs"
+from = '''        } else if own
+            && !flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
+            && !flags.contains(StyleFlags::NEEDS_STYLE_RECALC)
+        {
+            self.cx.mark_style_recalc_local(element);
+        }'''
+to = '''        } else if false && own
+            && !flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
+            && !flags.contains(StyleFlags::NEEDS_STYLE_RECALC)
+        {
+            self.cx.mark_style_recalc_local(element);
+        }'''
+
+[[mutant]]
+name = "style/lib: Pass 1 omits slot ::slotted below_mode propagation"
+file = "crates/style/src/lib.rs"
+from = '''        } else if (invalidation.structural && chosen.is_none())
+            || (own
+                && self.cx.is_slot(element)
+                && self
+                    .element_indexes(element)
+                    .any(|index| !index.slotted.is_empty()))
+        {'''
+to = '''        } else if invalidation.structural && chosen.is_none() {'''
+
+[[mutant]]
+name = "style/lib: Pass 1 omits !index.slotted.is_empty() guard on slot propagation"
+file = "crates/style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "invalidation::a_shadow_trees_style_changed"]
+from = '''            || (own
+                && self.cx.is_slot(element)
+                && self
+                    .element_indexes(element)
+                    .any(|index| !index.slotted.is_empty()))'''
+to = '''            || (own && self.cx.is_slot(element))'''
+
+[[mutant]]
+name = "style/lib: Pass 1 mark_earlier_siblings omits pass1_earlier_at_root widening"
+file = "crates/style/src/lib.rs"
+from = '''            } else if ::elise::Gc::ptr_eq(element, root) {
+                self.pass1_earlier_at_root = true;
+            }'''
+to = '''            } else if ::elise::Gc::ptr_eq(element, root) {
+                self.pass1_earlier_at_root = false;
+            }'''
+
+[[mutant]]
+name = "style/lib: Pass 1 mark_earlier_siblings treats slotted host child as local flat_parent"
+file = "crates/style/src/lib.rs"
+from = '''            if cx.parent(element).is_some_and(|p| cx.is_shadow_host(p)) {
+                // Slotted light-DOM element: earlier light siblings may live
+                // under a different slot outside `root`'s flat parent.
+                self.pass1_marked_outside = true;
+            } else if ::elise::Gc::ptr_eq(element, root) {'''
+to = '''            if false && cx.parent(element).is_some_and(|p| cx.is_shadow_host(p)) {
+                self.pass1_marked_outside = true;
+            } else if ::elise::Gc::ptr_eq(element, root) {'''
+
+[[mutant]]
+name = "style/lib: Pass 1 mark_siblings omits pass1_marked_outside widening"
+file = "crates/style/src/lib.rs"
+from = '''        if marked_any && self.pass1_root.is_some() {
+            self.pass1_marked_outside = true;
+        }'''
+to = '''        if marked_any && self.pass1_root.is_some() {
+            self.pass1_marked_outside = false;
+        }'''
+
+[[mutant]]
+name = "style/lib: Pass 2 restyle_element ignores LOCAL_STYLE_RECALC flag"
+file = "crates/style/src/lib.rs"
+from = '''        let own = subtree
+            || mode == Mode::Element
+            || flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
+            || existing.is_none()'''
+to = '''        let own = subtree
+            || mode == Mode::Element
+            || existing.is_none()'''

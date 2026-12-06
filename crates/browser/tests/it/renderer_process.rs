@@ -511,6 +511,7 @@ fn a_renderer_process_keeps_the_tile_memory_it_is_given() {
                 user_agent: browser::user_agent(),
                 system_colors: gfx::SystemColors::DEFAULT,
                 num_raster_threads: None,
+                num_style_threads: None,
                 tile_memory_limit: Some(1),
                 caret_blink_interval: None,
                 parser_budget: Default::default(),

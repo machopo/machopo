@@ -590,6 +590,7 @@ impl ActiveRoot<'_> {
             document_id,
             self.thread.system_colors,
         );
+        view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_is_main_frame(self.root.is_main_frame);
         let mut lr = engine.local_root(top).expect("local root");
         match lr
@@ -667,6 +668,7 @@ impl ActiveRoot<'_> {
             document_id,
             self.thread.system_colors,
         );
+        view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_is_main_frame(self.root.is_main_frame);
         let Some(mut lr) = engine.local_root(top) else {
             return;
@@ -1735,13 +1737,14 @@ impl ActiveRoot<'_> {
                 },
             );
         });
-        let view = FrameView::new(
+        let mut view = FrameView::new(
             document.clone(),
             node,
             document_id,
             self.thread.system_colors,
-        )
-        .into_child(frame, owner_id);
+        );
+        view.set_style_pool(Arc::clone(&self.thread.style_pool));
+        let view = view.into_child(frame, owner_id);
         let top = self.root.render_frames.top();
         next.view
             .show_child((Some(parent) != top).then_some(parent), view);

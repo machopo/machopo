@@ -96,6 +96,11 @@ pub(crate) const HAS_PSEUDO_ANIMATIONS: u8 = 1 << 6;
 /// `ChildHasExplicitInheritance`). Cleared lazily if a scan finds none.
 const CHILD_HAS_EXPLICIT_INHERITANCE: u8 = 1 << 7;
 
+/// An element's (in `Node::recalc`): Pass 1 invalidation marked this node
+/// alone for restyle (`StyleFlags::LOCAL_STYLE_RECALC`, Blink's
+/// `StyleChangeType::kLocalStyleChange`).
+const LOCAL_RECALC: u8 = 1 << 0;
+
 const STYLE_SHIFT: u32 = 12;
 const LAYOUT_SHIFT: u32 = 20;
 /// A new node's: it was never styled.
@@ -166,10 +171,27 @@ impl StyleFlags {
     /// A sibling after it came or went: `:last-child` and the like may
     /// match it otherwise.
     pub const PRECEDES_CHANGE: Self = Self(1 << 7);
+    /// This node alone needs its style computed again (`kLocalStyleChange`),
+    /// written by Pass 1 invalidation and consumed by Pass 2 restyle: stored
+    /// in `Node::recalc` (`LOCAL_RECALC`), not the flag word.
+    pub const LOCAL_STYLE_RECALC: Self = Self(1 << 8);
+    /// Input flags that require Pass 1 invalidation expansion before Pass 2.
+    pub const INVALIDATION_MASK: Self = Self(
+        Self::CHILDREN_CHANGED.0
+            | Self::EMPTY_CHANGED.0
+            | Self::ATTRIBUTES_CHANGED.0
+            | Self::FOLLOWS_CHANGE.0
+            | Self::PRECEDES_CHANGE.0,
+    );
+    /// The 8 bits packed into `Node::flags` at `STYLE_SHIFT`.
     const ALL: u32 = (1 << 8) - 1;
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 
     pub fn is_clean(self) -> bool {
@@ -765,7 +787,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     pub fn style_flags(&self, node: NodeRef<'gc>) -> StyleFlags {
-        StyleFlags((node.flags.get() >> STYLE_SHIFT) & StyleFlags::ALL)
+        StyleFlags(
+            ((node.flags.get() >> STYLE_SHIFT) & StyleFlags::ALL)
+                | (u32::from(node.recalc.get() & LOCAL_RECALC) << 8),
+        )
     }
 
     /// `node`'s style flags cleared, and what changed of its attributes
@@ -774,7 +799,8 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn clear_style_flags(&self, node: NodeRef<'gc>) {
         let flags = node.flags.get();
         let style = flags & (StyleFlags::ALL << STYLE_SHIFT);
-        if style == 0 {
+        let recalc = node.recalc.get();
+        if style == 0 && (recalc & LOCAL_RECALC) == 0 {
             debug_assert!(
                 self.existing_element_data(node).is_none_or(|data| {
                     let changes = data.changes.get().take();
@@ -786,11 +812,73 @@ impl<'gc> Cx<'_, 'gc> {
             );
             return;
         }
-        node.flags.set(flags & !(StyleFlags::ALL << STYLE_SHIFT));
-        if style & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0
+        if style != 0 {
+            node.flags.set(flags & !(StyleFlags::ALL << STYLE_SHIFT));
+            if style & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0
+                && let Some(data) = self.existing_element_data(node)
+            {
+                data.changes.get().set(None);
+            }
+        }
+        if recalc & LOCAL_RECALC != 0 {
+            node.recalc.set(recalc & !LOCAL_RECALC);
+        }
+    }
+
+    /// Clears Pass 1 invalidation-input flags (`StyleFlags::INVALIDATION_MASK`)
+    /// and any pending `AttributeChanges` on `node`, leaving restyle marks
+    /// (`NEEDS_STYLE_RECALC`, `LOCAL_STYLE_RECALC`, `CHILD_NEEDS_STYLE_RECALC`)
+    /// intact for Pass 2.
+    #[inline]
+    pub fn clear_invalidation_flags(&self, node: NodeRef<'gc>) {
+        let flags = node.flags.get();
+        let mask = StyleFlags::INVALIDATION_MASK.0 << STYLE_SHIFT;
+        let inv = flags & mask;
+        if inv == 0 {
+            return;
+        }
+        node.flags.set(flags & !mask);
+        if inv & (StyleFlags::ATTRIBUTES_CHANGED.0 << STYLE_SHIFT) != 0
             && let Some(data) = self.existing_element_data(node)
         {
             data.changes.get().set(None);
+        }
+    }
+
+    /// Pass 1 helper: marks `node` itself for local restyle (`LOCAL_STYLE_RECALC`,
+    /// Blink's `kLocalStyleChange`) and ensures its element `style_parent`
+    /// chain carries `CHILD_NEEDS_STYLE_RECALC` (stopping before `Document`,
+    /// without mutating `Document`'s `style_recalc_root` or flags).
+    #[inline]
+    pub fn mark_style_recalc_local(&self, node: NodeRef<'gc>) {
+        let node = self.flagged_for(node);
+        node.recalc.set(node.recalc.get() | LOCAL_RECALC);
+        self.mark_element_style_ancestors(node);
+    }
+
+    /// Pass 1 helper: marks `node` and its subtree for restyle
+    /// (`NEEDS_STYLE_RECALC`, Blink's `kSubtreeStyleChange`) and ensures its
+    /// element `style_parent` chain carries `CHILD_NEEDS_STYLE_RECALC`
+    /// (stopping before `Document`, without mutating `Document`'s
+    /// `style_recalc_root` or flags).
+    #[inline]
+    pub fn mark_style_recalc_subtree(&self, node: NodeRef<'gc>) {
+        let node = self.flagged_for(node);
+        self.set_flags(node, StyleFlags::NEEDS_STYLE_RECALC.0 << STYLE_SHIFT);
+        self.mark_element_style_ancestors(node);
+    }
+
+    #[inline]
+    fn mark_element_style_ancestors(&self, node: NodeRef<'gc>) {
+        let child_needs = StyleFlags::CHILD_NEEDS_STYLE_RECALC.0 << STYLE_SHIFT;
+        let mut at = self.style_parent(node);
+        while let Some(ancestor) = at {
+            if self.kind(ancestor) == NodeKind::Document || ancestor.flags.get() & child_needs != 0
+            {
+                break;
+            }
+            self.set_flags(ancestor, child_needs);
+            at = self.style_parent(ancestor);
         }
     }
 
@@ -1580,6 +1668,7 @@ impl<'gc> Cx<'_, 'gc> {
         let node_flags = node.flags.get();
         let states = node_flags & (HOVERED | ACTIVE | FOCUS_CHAIN);
         let maybe_recalc_root = (node_flags & (StyleFlags::ALL << STYLE_SHIFT)) != 0
+            || (node.recalc.get() & LOCAL_RECALC) != 0
             || self.element_has_animations(node);
         let uses = self.has_seen_uses();
         let iframes = self.has_seen_removal_steps();

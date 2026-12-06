@@ -11,7 +11,6 @@
 //! `RuleSet` is its `StyleSheetContents`'), which a shadow root's elements
 //! match in its sheets' order.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use css::StyleSheetContents;
@@ -20,7 +19,7 @@ use css::rule_set::RuleSet;
 use dom::{Cx, NodeId, NodeRef};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::rule_index::{Features, RuleIndex};
+use crate::rule_index::{Features, PinnedRuleIndex, RuleIndex};
 use crate::rule_set_invalidation::{RuleSetInvalidation, SheetsChange};
 use crate::{Sheet, next_in_tree_order, sheets_change};
 
@@ -31,7 +30,7 @@ pub(crate) struct ShadowScope {
     sheets: Vec<Sheet>,
     /// Whether each of `sheets` applied when they were collected.
     applied: Vec<bool>,
-    pub(crate) indexes: Vec<(Rc<RuleIndex>, usize)>,
+    pub(crate) indexes: Vec<(PinnedRuleIndex, usize)>,
 }
 
 /// Every shadow root's sheets the engine knows, by root, and what they
@@ -40,9 +39,9 @@ pub(crate) struct ShadowScope {
 pub(crate) struct ShadowScopes {
     scopes: FxHashMap<NodeId, ShadowScope>,
     /// Each contents' rule index, by the contents' address (the `Arc`,
-    /// held, keeps it). `Rc`: the shadow roots with a sheet of these
-    /// contents share it, and only collecting clones it.
-    indexes: FxHashMap<usize, (Arc<StyleSheetContents>, Rc<RuleIndex>)>,
+    /// held, keeps it). `PinnedRuleIndex` shares the `Arc<RuleIndex>` and its
+    /// main-thread string pins across shadow roots in O(1).
+    indexes: FxHashMap<usize, (Arc<StyleSheetContents>, PinnedRuleIndex)>,
     /// What the indexes' selectors ask of siblings and of what is below
     /// an element, any of them (`rule_index::Features`' flags).
     pub(crate) features: Features,
@@ -184,7 +183,7 @@ impl ShadowScopes {
                         .indexes
                         .iter()
                         .zip(&indexes)
-                        .any(|((a, _), (b, _))| !Rc::ptr_eq(a, b)) =>
+                        .any(|((a, _), (b, _))| !a.ptr_eq(b)) =>
             {
                 Some(RuleSetInvalidation::every_element())
             }
@@ -238,7 +237,7 @@ impl ShadowScopes {
         contents: &Arc<StyleSheetContents>,
         environment: &MediaEnvironment,
         serial: u32,
-    ) -> Rc<RuleIndex> {
+    ) -> PinnedRuleIndex {
         let key = Arc::as_ptr(contents).addr();
         if let Some((_, index)) = self.indexes.get(&key)
             && !index.set.did_media_query_results_change(environment)
@@ -247,7 +246,7 @@ impl ShadowScopes {
         }
         let mut set = RuleSet::default();
         set.add_rules(contents.rules(), environment, 0);
-        let index = Rc::new(RuleIndex::new(set, serial));
+        let index = PinnedRuleIndex::new(set, serial);
         self.features.add_flags(&index.features);
         self.indexes.insert(key, (contents.clone(), index.clone()));
         index

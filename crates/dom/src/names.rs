@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -218,6 +219,10 @@ struct Table {
     /// numbers.
     qualified: Vec<NameIds>,
     qualified_numbers: FxHashMap<NameIds, u32>,
+    /// Cached immutable snapshot of dynamic names and tabled qualified names
+    /// for parallel style workers; invalidated whenever a dynamic name or
+    /// tabled qualified name is added.
+    snapshot: Option<Arc<NameSnapshot>>,
 }
 
 thread_local! {
@@ -231,6 +236,7 @@ thread_local! {
             node_names: FxHashMap::with_hasher(FxBuildHasher),
             qualified: Vec::new(),
             qualified_numbers: FxHashMap::with_hasher(FxBuildHasher),
+            snapshot: None,
         })
     };
 }
@@ -262,6 +268,7 @@ impl Table {
         self.numbers.insert(string.clone(), number);
         self.strings.push(string);
         self.lower_hashes.push(css::selector::name_hash(name));
+        self.snapshot = None;
         number
     }
 
@@ -521,6 +528,7 @@ impl QualifiedName {
                 | TABLED;
             table.qualified.push(name);
             table.qualified_numbers.insert(name, number);
+            table.snapshot = None;
             Self(number)
         })
     }
@@ -580,6 +588,111 @@ impl QualifiedName {
 #[doc(hidden)]
 pub fn tabled_qualified_names() -> usize {
     TABLE.with_borrow(|table| table.qualified.len())
+}
+
+/// Immutable `Send + Sync` snapshot of the owning thread's dynamic name table
+/// and tabled `QualifiedName`s: allows worker threads (parallel style) to
+/// resolve `NameId` text, bloom hashes, reverse lookups, and tabled
+/// `QualifiedName`s without touching thread-local `TABLE`.
+pub struct NameSnapshot {
+    strings: Box<[Arc<str>]>,
+    lower_hashes: Box<[u32]>,
+    numbers: FxHashMap<Arc<str>, NameId>,
+    qualified: Box<[NameIds]>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NameSnapshot>();
+};
+
+impl NameSnapshot {
+    /// Text of `number` (compile-time fixed name or dynamic name captured in
+    /// this snapshot), or `None` if `number` is outside the snapshot.
+    #[inline]
+    pub fn get(&self, number: NameId) -> Option<&str> {
+        match dynamic_index(number) {
+            None => FIXED.get(usize::try_from(number).ok()?).copied(),
+            Some(index) => self.strings.get(index).map(Deref::deref),
+        }
+    }
+
+    /// ASCII-lowercased bloom hash (`css::selector::name_hash`) of `number`,
+    /// or `None` if `number` is outside the snapshot.
+    #[inline]
+    pub fn lower_hash(&self, number: NameId) -> Option<u32> {
+        match dynamic_index(number) {
+            None => LOWER_HASHES.get(usize::try_from(number).ok()?).copied(),
+            Some(index) => self.lower_hashes.get(index).copied(),
+        }
+    }
+
+    /// `name`'s `NameId` if it is a fixed name or was interned before this
+    /// snapshot was taken.
+    #[inline]
+    pub fn find(&self, name: &str) -> Option<NameId> {
+        find_fixed(name).or_else(|| self.numbers.get(name).copied())
+    }
+
+    /// Unpacks `name` without touching thread-local `TABLE` (handles both
+    /// bit-packed and tabled qualified names).
+    #[inline]
+    pub fn qualified_ids(&self, name: QualifiedName) -> Option<NameIds> {
+        if name.0 & TABLED == 0 {
+            return Some(NameIds {
+                namespace: name.0 >> NAMESPACE_SHIFT,
+                prefix: NONE,
+                local: name.0 & LOCAL_MASK,
+            });
+        }
+        let index = usize::try_from(name.0 & !TABLED).ok()?;
+        self.qualified.get(index).copied()
+    }
+
+    /// Number of dynamic names captured in this snapshot.
+    pub fn dynamic_len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// Number of tabled `QualifiedName` entries captured in this snapshot.
+    pub fn tabled_qualified_len(&self) -> usize {
+        self.qualified.len()
+    }
+}
+
+/// Returns an `Arc<NameSnapshot>` of the current thread's dynamic name table
+/// and tabled qualified names, reusing the cached snapshot when no dynamic
+/// name or tabled qualified name has been added since the last call.
+pub fn snapshot() -> Arc<NameSnapshot> {
+    TABLE.with_borrow_mut(|table| {
+        if let Some(existing) = &table.snapshot {
+            return Arc::clone(existing);
+        }
+        let strings: Box<[Arc<str>]> = table
+            .strings
+            .iter()
+            .map(|s| {
+                let text: &str = std::borrow::Borrow::borrow(s);
+                Arc::<str>::from(text)
+            })
+            .collect();
+        let mut numbers = FxHashMap::with_capacity_and_hasher(strings.len(), FxBuildHasher);
+        for (offset, text) in strings.iter().enumerate() {
+            let number = offset
+                .checked_add(FIXED_COUNT)
+                .and_then(|n| NameId::try_from(n).ok())
+                .expect("dynamic name count fits NameId");
+            numbers.insert(Arc::clone(text), number);
+        }
+        let built = Arc::new(NameSnapshot {
+            strings,
+            lower_hashes: table.lower_hashes.as_slice().into(),
+            numbers,
+            qualified: table.qualified.as_slice().into(),
+        });
+        table.snapshot = Some(Arc::clone(&built));
+        built
+    })
 }
 
 impl fmt::Debug for QualifiedName {
@@ -672,5 +785,70 @@ mod tests {
             lower_hash(intern("x-custom-element-test-hash")),
             lower_hash(intern("X-Custom-Element-Test-Hash"))
         );
+    }
+
+    #[test]
+    fn name_snapshot_reuses_arc_until_growth_and_reads_on_worker_thread() {
+        let initial = snapshot();
+        let reused = snapshot();
+        assert!(Arc::ptr_eq(&initial, &reused));
+
+        // Intern a fresh dynamic name and verify snapshot invalidates and rebuilds.
+        let dyn_text = "x-stage4-snapshot-probe-Mixed";
+        let dyn_id = intern(dyn_text);
+        let after_dyn = snapshot();
+        assert!(!Arc::ptr_eq(&initial, &after_dyn));
+        assert!(after_dyn.dynamic_len() >= 1);
+        assert!(Arc::ptr_eq(&after_dyn, &snapshot()));
+
+        // Create a tabled QualifiedName (prefixed / non-inline namespace) using
+        // already-interned names, and verify `QualifiedName::new_tabled` itself
+        // invalidates the cached snapshot.
+        let prefix = intern("xstage4");
+        let custom_ns = intern("urn:stage4:snapshot:test");
+        let before_tabled = snapshot();
+        let tabled_ids = NameIds {
+            namespace: custom_ns,
+            prefix,
+            local: dyn_id,
+        };
+        let tabled_qn = QualifiedName::new(tabled_ids);
+        let in_bits_qn = QualifiedName::html(local::DIV);
+        let after_tabled = snapshot();
+        assert!(!Arc::ptr_eq(&before_tabled, &after_tabled));
+        assert!(after_tabled.tabled_qualified_len() >= 1);
+        assert!(Arc::ptr_eq(&after_tabled, &snapshot()));
+
+        let expected_hash = css::selector::name_hash(dyn_text);
+        let expected_div_hash = css::selector::name_hash("div");
+        let worker_snap = Arc::clone(&after_tabled);
+        std::thread::spawn(move || {
+            // Worker thread has an empty TLS `TABLE`, so every lookup below
+            // must resolve purely from `NameSnapshot`.
+            assert_eq!(worker_snap.get(local::DIV), Some("div"));
+            assert_eq!(worker_snap.get(dyn_id), Some(dyn_text));
+            assert_eq!(worker_snap.get(u32::MAX), None);
+
+            assert_eq!(worker_snap.lower_hash(local::DIV), Some(expected_div_hash));
+            assert_eq!(worker_snap.lower_hash(dyn_id), Some(expected_hash));
+            assert_eq!(worker_snap.lower_hash(u32::MAX), None);
+
+            assert_eq!(worker_snap.find(""), Some(NONE));
+            assert_eq!(worker_snap.find("div"), Some(local::DIV));
+            assert_eq!(worker_snap.find(dyn_text), Some(dyn_id));
+            assert_eq!(worker_snap.find("x-stage4-never-interned-999"), None);
+
+            assert_eq!(
+                worker_snap.qualified_ids(in_bits_qn),
+                Some(NameIds {
+                    namespace: HTML_NAMESPACE,
+                    prefix: NONE,
+                    local: local::DIV,
+                })
+            );
+            assert_eq!(worker_snap.qualified_ids(tabled_qn), Some(tabled_ids));
+        })
+        .join()
+        .expect("worker thread joined cleanly");
     }
 }

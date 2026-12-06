@@ -563,3 +563,98 @@ fn leaf_and_single_text_child_elements_clear_text_flags_and_skip_bloom() {
         assert_eq!(cx.style_flags(text), dom::StyleFlags::CLEAN);
     });
 }
+
+#[test]
+fn pass1_pass2_decoupling_handles_subtree_earlier_slotted_and_block_slot_in_one_restyle() {
+    // 1. Subtree invalidation + `:nth-last-child(2 of .hit)` widening to `flat_parent`
+    //    without touching `#untouched` outside `flat_parent`.
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .dark * { color: rgb(10, 20, 30) }\
+         .nth:nth-last-child(2 of .hit) { background-color: rgb(90, 0, 90) }\
+         </style>\
+         <div id=untouched>keep</div>\
+         <div id=theme><span id=t1>1</span><span id=t2>2</span></div>\
+         <div id=wrap>\
+           <span id=a class='nth hit'>a</span>\
+           <span id=b class=nth>b</span>\
+           <span id=c class=nth>c</span>\
+         </div>",
+    );
+    let pool = Arc::new(style::StylePool::new(2));
+    page.engine.set_pool(Some(Arc::clone(&pool)));
+    let untouched = page.style("untouched");
+    let walks = page.engine.recalc_root_walks_for_testing();
+
+    // Toggling `.dark` on `#theme` uses `StyleRecalcRoot` and restyles subtree.
+    page.with("theme", |cx, el| cx.set_attribute(el, "class", "dark"));
+    page.recalc();
+    assert_eq!(page.engine.recalc_root_walks_for_testing(), walks + 1);
+    assert!(Arc::ptr_eq(&untouched, &page.style("untouched")));
+    assert_eq!(page.style("t1").color, Color::rgb(10, 20, 30));
+    assert_eq!(page.style("t2").color, Color::rgb(10, 20, 30));
+
+    // `:nth-last-child(2 of .hit)` at `#c` widens Pass 2 to `#wrap` in one pass
+    // without touching `#untouched`.
+    page.with("c", |cx, el| cx.set_attribute(el, "class", "nth hit"));
+    page.recalc();
+    assert_eq!(page.engine.recalc_root_walks_for_testing(), walks + 2);
+    assert!(Arc::ptr_eq(&untouched, &page.style("untouched")));
+    assert_eq!(
+        page.style("a").background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(90, 0, 90))
+    );
+    // Pool stays lazily uninitialized on the single-threaded path.
+    assert!(!pool.is_initialized());
+    drop(page);
+
+    // 2. Slotted siblings where an earlier slot shows a later light-DOM sibling
+    //    AND `:nth-last-child` across slots: Pass 1 marks across slots before
+    //    Pass 2 so a single restyle pass converges.
+    let mut shadow_page = Page::with_shadows(
+        "<!doctype html><style>\
+         .x ~ .y { color: rgb(1, 2, 3) }\
+         .m:nth-last-child(2 of .hit) { color: rgb(4, 5, 6) }\
+         </style>\
+         <div id=host>\
+           <span id=first class='m hit' slot=later>1</span>\
+           <span id=second class='m y' slot=earlier>2</span>\
+         </div>",
+        &[(
+            "host",
+            "<style>\
+             slot { display: block }\
+             .flip ~ slot::slotted(span) { background-color: rgb(7, 8, 9) }\
+             </style>\
+             <p id=trigger></p>\
+             <slot name=earlier></slot>\
+             <slot name=later></slot>",
+        )],
+    );
+    // Light sibling `#first` (in later slot) adds `.x` -> `#second` (in earlier slot) updates.
+    shadow_page.with("first", |cx, el| {
+        cx.set_attribute(el, "class", "m hit x");
+    });
+    shadow_page.recalc();
+    assert_eq!(shadow_page.style("second").color, Color::rgb(1, 2, 3));
+
+    // Light sibling `#second` (in earlier slot) adds `.hit` -> `#first` (in later slot) updates.
+    shadow_page.with("second", |cx, el| {
+        cx.set_attribute(el, "class", "m y hit");
+    });
+    shadow_page.recalc();
+    assert_eq!(shadow_page.style("first").color, Color::rgb(4, 5, 6));
+
+    // Even when `slot { display: block }` (not `display: contents`), `.flip ~ slot::slotted(span)`
+    // still updates assigned `<span>` elements via Pass 1's `::slotted` propagation.
+    shadow_page.with("trigger", |cx, el| cx.set_attribute(el, "class", "flip"));
+    shadow_page.recalc();
+    assert_eq!(
+        shadow_page.style("first").background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(7, 8, 9))
+    );
+    assert_eq!(
+        shadow_page.style("second").background_color,
+        computed_style::StyleColor::Rgba(Color::rgb(7, 8, 9))
+    );
+}

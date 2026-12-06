@@ -284,7 +284,7 @@ pub struct Node {
     /// (`text_control::TEXTAREA_CHILDREN`): the byte is full. In the
     /// padding after `name`: the flag word is full.
     scope: Cell<u8>,
-    /// The bits past the flag word, in the padding too (a node is 54 bytes
+    /// The bits past the flag word, in the padding too (a node is 55 bytes
     /// of fields in its 56): the layout tree's flag
     /// `LayoutTreeFlags::CONTROL_STATE_CHANGED` (`style::CONTROL_STATE`),
     /// an element's directionality (`directionality`'s two), whether it has
@@ -296,6 +296,10 @@ pub struct Node {
     /// direct child used explicit `inherit`
     /// (`style::CHILD_HAS_EXPLICIT_INHERITANCE`): the byte is full.
     more: Cell<u8>,
+    /// Per-node style recalc scratch bits in the remaining 2-byte padding
+    /// (keeps `size_of::<Node>() == 56`): currently `style::LOCAL_RECALC`
+    /// (`StyleFlags::LOCAL_STYLE_RECALC`, Blink's `kLocalStyleChange`).
+    recalc: Cell<u8>,
     /// The bits of its subtree's attribute names and classes (`bloom`,
     /// Blink's `attribute_or_class_bloom_`): room the ring of previous
     /// siblings left.
@@ -329,6 +333,8 @@ pub struct Node {
     /// old (`elise::JsEdge`).
     wrapper: JsEdge,
 }
+
+const _: () = assert!(std::mem::size_of::<Node>() == 56);
 
 impl Node {
     #[inline]
@@ -1354,6 +1360,7 @@ impl<'gc> Cx<'_, 'gc> {
                 scope: Cell::new(0),
                 bloom: Cell::new(0),
                 more: Cell::new(0),
+                recalc: Cell::new(0),
                 name: Cell::new(QualifiedName::NONE.raw()),
                 attributes: None,
                 data: None,

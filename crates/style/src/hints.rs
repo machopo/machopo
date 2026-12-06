@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use css::CssPropertyValueSet;
-use dom::{ContentEditable, Cx, DomString, NameId, NodeRef, QualifiedName, StrRef, names};
+use dom::{ContentEditable, Cx, NameId, NodeRef, QualifiedName, StrRef, names};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use style_resolver::{HintAttribute, HintElement, HintSource, SvgHint};
@@ -217,7 +217,7 @@ fn recent_hash_index(hash: u64) -> usize {
 
 struct WholeEntry {
     digest: NonZeroU64,
-    attrs: SmallVec<[(NameId, DomString); 4]>,
+    attrs: SmallVec<[(NameId, Box<str>); 4]>,
     declarations: Arc<CssPropertyValueSet>,
 }
 
@@ -234,6 +234,12 @@ pub(crate) struct WholeElementPresentationCache {
     pub(crate) hits: usize,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WholeElementPresentationCache>();
+    assert_send_sync::<SvgHintTable>();
+};
+
 impl WholeElementPresentationCache {
     fn get(
         &mut self,
@@ -248,7 +254,7 @@ impl WholeElementPresentationCache {
                     .attrs
                     .iter()
                     .zip(attrs)
-                    .all(|((k1, v1), (k2, _, v2))| k1 == k2 && *v1 == *v2.borrow())
+                    .all(|((k1, v1), (k2, _, v2))| k1 == k2 && *v2.borrow() == **v1)
         };
         if let Some(entry) = &bucket[0]
             && matches(entry)
@@ -263,6 +269,36 @@ impl WholeElementPresentationCache {
             let declarations = entry.declarations.clone();
             bucket.swap(0, 1);
             return Some(declarations);
+        }
+        None
+    }
+
+    /// Lock-free read-only lookup without mutating LRU order or hit counts:
+    /// for parallel style workers querying a shared cache snapshot.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to parallel FlatTree workers in the next stage"
+        )
+    )]
+    pub(crate) fn get_readonly(
+        &self,
+        digest: NonZeroU64,
+        attrs: &[(NameId, &str)],
+    ) -> Option<Arc<CssPropertyValueSet>> {
+        let bucket = self.buckets.get(whole_set_index(digest.get()))?;
+        for entry in bucket.iter().flatten() {
+            if entry.digest == digest
+                && entry.attrs.len() == attrs.len()
+                && entry
+                    .attrs
+                    .iter()
+                    .zip(attrs)
+                    .all(|((k1, v1), (k2, v2))| k1 == k2 && &**v1 == *v2)
+            {
+                return Some(entry.declarations.clone());
+            }
         }
         None
     }
@@ -286,15 +322,46 @@ impl WholeElementPresentationCache {
         attrs: &[(NameId, SvgAttrSpec, StrRef<'_>)],
         declarations: Arc<CssPropertyValueSet>,
     ) {
+        let key: SmallVec<[(NameId, Box<str>); 4]> = attrs
+            .iter()
+            .map(|(local, _, value)| (*local, Box::<str>::from(&*value.borrow().to_str())))
+            .collect();
+        self.insert_key(digest, key, declarations);
+    }
+
+    /// Inserts an entry keyed by `(NameId, &str)` pairs (for merging parallel
+    /// worker entries back into the main-thread cache).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to parallel FlatTree workers in the next stage"
+        )
+    )]
+    pub(crate) fn insert_strs(
+        &mut self,
+        digest: NonZeroU64,
+        attrs: &[(NameId, &str)],
+        declarations: Arc<CssPropertyValueSet>,
+    ) {
+        let key: SmallVec<[(NameId, Box<str>); 4]> = attrs
+            .iter()
+            .map(|(local, value)| (*local, Box::<str>::from(*value)))
+            .collect();
+        self.insert_key(digest, key, declarations);
+    }
+
+    fn insert_key(
+        &mut self,
+        digest: NonZeroU64,
+        key: SmallVec<[(NameId, Box<str>); 4]>,
+        declarations: Arc<CssPropertyValueSet>,
+    ) {
         if self.buckets.is_empty() {
             self.buckets = std::iter::repeat_with(|| [None, None])
                 .take(WHOLE_CACHE_SETS)
                 .collect();
         }
-        let key: SmallVec<[(NameId, DomString); 4]> = attrs
-            .iter()
-            .map(|(local, _, value)| (*local, value.to_owned()))
-            .collect();
         let bucket = &mut self.buckets[whole_set_index(digest.get())];
         let evicted = bucket[1].take();
         bucket[1] = bucket[0].take();
@@ -308,8 +375,28 @@ impl WholeElementPresentationCache {
         }
     }
 
-    fn svg_table(&mut self) -> &SvgHintTable {
+    /// Pre-builds the `SvgHintTable` on the main thread (so worker threads can
+    /// read it lock-free via [`svg_table_ref`](Self::svg_table_ref) without
+    /// calling `names::intern`).
+    pub(crate) fn ensure_svg_table(&mut self) -> &SvgHintTable {
         self.svg_table.get_or_insert_with(SvgHintTable::new)
+    }
+
+    /// Read-only access to the pre-built `SvgHintTable` (returns `None` until
+    /// [`ensure_svg_table`](Self::ensure_svg_table) has been called).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to parallel FlatTree workers in the next stage"
+        )
+    )]
+    pub(crate) fn svg_table_ref(&self) -> Option<&SvgHintTable> {
+        self.svg_table.as_ref()
+    }
+
+    fn svg_table(&mut self) -> &SvgHintTable {
+        self.ensure_svg_table()
     }
 
     pub(crate) fn len_for_testing(&self) -> usize {
@@ -340,7 +427,7 @@ struct SvgAttrSpec {
 /// from `style_resolver::svg_hint_attribute_names()` so non-presentation SVG
 /// attributes (`x1`, `y1`, `dx`, `dy`, `points`, `id`, `class`, `style`) are
 /// skipped by integer comparison without touching strings or reading values.
-struct SvgHintTable {
+pub(crate) struct SvgHintTable {
     tag_masks: FxHashMap<NameId, u16>,
     attrs: FxHashMap<NameId, SvgAttrSpec>,
 }
@@ -883,5 +970,53 @@ mod tests {
             assert!(cache.get(d2, &a_blue).is_none());
             assert!(Arc::ptr_eq(&cache.get(d3, &a_green).unwrap(), &set_green));
         });
+    }
+
+    #[test]
+    fn whole_element_cache_readonly_and_svg_table_work_across_threads() {
+        let mut cache = WholeElementPresentationCache::default();
+        assert!(cache.svg_table_ref().is_none());
+        let d1 = NonZeroU64::new(7).unwrap();
+        let d2 = NonZeroU64::new(7 + WHOLE_CACHE_SETS as u64).unwrap();
+        let fill_id = names::intern("fill");
+        let rect_id = names::intern("rect");
+        let x_id = names::intern("x");
+        assert!(cache.get_readonly(d1, &[(fill_id, "red")]).is_none());
+
+        cache.ensure_svg_table();
+        assert!(cache.svg_table_ref().is_some());
+
+        let set_red = Arc::new(CssPropertyValueSet::parse("fill: red;"));
+        let set_blue = Arc::new(CssPropertyValueSet::parse("fill: blue;"));
+        cache.insert_strs(d1, &[(fill_id, "red")], set_red.clone());
+        cache.insert_strs(d2, &[(fill_id, "blue")], set_blue.clone());
+        // way 0 = blue, way 1 = red.
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let table = cache.svg_table_ref().expect("pre-built SvgHintTable");
+                let rect_mask = table.tag_mask(rect_id);
+                assert!(table.lookup(rect_mask, fill_id).is_some());
+                assert!(table.lookup(rect_mask, x_id).is_some());
+
+                assert!(Arc::ptr_eq(
+                    &cache.get_readonly(d2, &[(fill_id, "blue")]).unwrap(),
+                    &set_blue
+                ));
+                assert!(Arc::ptr_eq(
+                    &cache.get_readonly(d1, &[(fill_id, "red")]).unwrap(),
+                    &set_red
+                ));
+                // Same digest but wrong value or wrong length must miss.
+                assert!(cache.get_readonly(d1, &[(fill_id, "green")]).is_none());
+                assert!(
+                    cache
+                        .get_readonly(d1, &[(fill_id, "red"), (x_id, "1")])
+                        .is_none()
+                );
+            });
+        });
+        // Read-only lookups must not have incremented `hits`.
+        assert_eq!(cache.hits, 0);
     }
 }

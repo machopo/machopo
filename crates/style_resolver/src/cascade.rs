@@ -4,7 +4,6 @@
 //! rules matched, the presentation attributes and the `style` attribute,
 //! which the style engine (`style`) collects from the DOM.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use computed_style::{
@@ -222,7 +221,10 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
 /// is an animation's `font-size`, which wins over the declarations. With
 /// `cache`, what the declarations give is looked for there first, and kept
 /// there (with `shared_parent`, `parent` as it is shared, if it is).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "style cascade entry point takes the distinct cascade inputs without bundling temporary state"
+)]
 pub fn cascade_blocks(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
@@ -233,7 +235,7 @@ pub fn cascade_blocks(
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     shared_parent: Option<&Arc<ComputedStyle>>,
-    cache: Option<&RefCell<MatchedPropertiesCache>>,
+    cache: Option<&mut MatchedPropertiesCache>,
 ) -> Arc<ComputedStyle> {
     debug_assert!(
         blocks.is_sorted_by_key(|(priority, ..)| *priority),
@@ -257,7 +259,7 @@ pub fn cascade_blocks(
         return styled();
     };
     debug_assert!(
-        cache.borrow().has_environment(&env),
+        cache.has_environment(&env),
         "MatchedPropertiesCache::sync_environment must be called before cascade_blocks"
     );
     let key = CacheKey {
@@ -269,12 +271,9 @@ pub fn cascade_blocks(
         applies,
     };
     let (base_hash, full_hash) = MatchedPropertiesCache::hashes(&key);
-    let found = {
-        let mut cache = cache.borrow_mut();
-        cache
-            .find_hashed(&key, full_hash)
-            .or_else(|| cache.find_partial_hashed(&key, base_hash, full_hash, env))
-    };
+    let found = cache
+        .find_hashed(&key, full_hash)
+        .or_else(|| cache.find_partial_hashed(&key, base_hash, full_hash, env));
     match found {
         Some(style) => {
             // What the cache gives (full or partial hit) is what cascading gives, adjusted.
@@ -293,7 +292,7 @@ pub fn cascade_blocks(
             let (style, adjust_flags) =
                 adjust_with_flags(cascaded, parent, layout_parent, position);
             let style = Arc::new(style);
-            cache.borrow_mut().add_with_hashes(
+            cache.add_with_hashes(
                 &key,
                 base_hash,
                 full_hash,
@@ -1137,6 +1136,33 @@ fn set_index(hash: u64) -> usize {
     ((hash ^ hash.wrapping_shr(32)) as usize) & CACHE_SET_MASK
 }
 
+/// Result of a read-only partial hit against a shared [`MatchedPropertiesCache`]:
+/// carries the resulting style together with the matched template so a worker's
+/// private L1 cache can backfill the full-hit entry via
+/// [`MatchedPropertiesCache::backfill_partial`].
+pub struct PartialHit {
+    style: Arc<ComputedStyle>,
+    template: Arc<CacheEntry>,
+}
+
+impl PartialHit {
+    #[inline]
+    pub fn style(&self) -> &Arc<ComputedStyle> {
+        &self.style
+    }
+
+    #[inline]
+    pub fn into_style(self) -> Arc<ComputedStyle> {
+        self.style
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MatchedPropertiesCache>();
+    assert_send_sync::<PartialHit>();
+};
+
 impl MatchedPropertiesCache {
     /// How many cached cascades are currently stored across all sets.
     pub fn len(&self) -> usize {
@@ -1233,6 +1259,107 @@ impl MatchedPropertiesCache {
     pub fn find(&mut self, key: &CacheKey<'_, '_>) -> Option<Arc<ComputedStyle>> {
         let hash = Self::hash(key);
         self.find_hashed(key, hash)
+    }
+
+    /// Lock-free read-only full-hit lookup without mutating LRU order or hit
+    /// counters: for parallel style workers reading a shared L2 cache.
+    pub fn find_readonly(&self, key: &CacheKey<'_, '_>) -> Option<Arc<ComputedStyle>> {
+        let hash = Self::hash(key);
+        self.find_hashed_readonly(key, hash)
+    }
+
+    /// Lock-free read-only full-hit lookup using a precomputed `full_hash`.
+    pub fn find_hashed_readonly(
+        &self,
+        key: &CacheKey<'_, '_>,
+        hash: u64,
+    ) -> Option<Arc<ComputedStyle>> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let bucket = &self.buckets[set_index(hash)];
+        for way in 0..CACHE_WAYS {
+            if bucket.hashes[way] == hash
+                && let Some(entry) = bucket.entries[way].as_deref()
+                && entry.matches(key)
+            {
+                return Some(entry.style.clone());
+            }
+        }
+        None
+    }
+
+    /// Lock-free read-only partial-hit lookup against the partial table without
+    /// mutating LRU order or backfilling `self`.
+    pub fn find_partial_hashed_readonly(
+        &self,
+        key: &CacheKey<'_, '_>,
+        base_hash: u64,
+        env: Environment,
+    ) -> Option<PartialHit> {
+        if self.partial_buckets.is_empty() {
+            return None;
+        }
+        let bucket = &self.partial_buckets[set_index(base_hash)];
+        for way in 0..PARTIAL_WAYS {
+            if bucket.hashes[way] == base_hash
+                && let Some(entry) = bucket.entries[way].as_ref()
+                && entry.matches_base(key)
+                && let Some(style) = try_partial_hit(entry, key, env)
+            {
+                return Some(PartialHit {
+                    style,
+                    template: Arc::clone(entry),
+                });
+            }
+        }
+        None
+    }
+
+    /// Backfills a [`PartialHit`] (for example from a shared L2 read-only
+    /// lookup) into `self`'s main full-hit table.
+    pub fn backfill_partial(&mut self, key: &CacheKey<'_, '_>, full_hash: u64, hit: &PartialHit) {
+        if hit.style.explicit_inheritance {
+            return;
+        }
+        let main_entry = Arc::new(CacheEntry {
+            blocks: hit.template.blocks.clone(),
+            parent: key
+                .shared_parent
+                .cloned()
+                .unwrap_or_else(|| Arc::new(key.parent.clone())),
+            position: key.position,
+            root_font_size: key.root_font_size,
+            applies: key.applies,
+            style: Arc::clone(&hit.style),
+            flags: hit.template.flags,
+        });
+        self.insert_main_entry(full_hash, main_entry);
+    }
+
+    /// Deterministically merges cached entries from `other` (e.g. a parallel
+    /// worker's thread-private L1 cache) into `self`, preserving MRU priority
+    /// within each set when `self` and `other` share the same environment.
+    pub fn merge_from(&mut self, other: &Self) {
+        if self.env != other.env {
+            return;
+        }
+        for bucket in &other.partial_buckets {
+            for way in (0..PARTIAL_WAYS).rev() {
+                if let Some(entry) = &bucket.entries[way] {
+                    self.insert_partial_entry(bucket.hashes[way], Arc::clone(entry));
+                }
+            }
+        }
+        for bucket in &other.buckets {
+            for way in (0..CACHE_WAYS).rev() {
+                if let Some(entry) = &bucket.entries[way] {
+                    self.insert_main_entry(bucket.hashes[way], Arc::clone(entry));
+                }
+            }
+        }
+        self.hits = self.hits.wrapping_add(other.hits);
+        self.partial_hits = self.partial_hits.wrapping_add(other.partial_hits);
     }
 
     pub fn find_hashed(&mut self, key: &CacheKey<'_, '_>, hash: u64) -> Option<Arc<ComputedStyle>> {
@@ -1963,10 +2090,13 @@ mod tests {
             Arc::new(s)
         };
         let env = test_env();
-        let cache = RefCell::new(MatchedPropertiesCache::default());
-        cache.borrow_mut().sync_environment(env);
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
 
-        let run = |blocks: &[Block<'_>], parent: &Arc<ComputedStyle>, position: Position| {
+        let run = |cache: &mut MatchedPropertiesCache,
+                   blocks: &[Block<'_>],
+                   parent: &Arc<ComputedStyle>,
+                   position: Position| {
             cascade_blocks(
                 blocks,
                 parent,
@@ -1977,7 +2107,7 @@ mod tests {
                 |_| true,
                 None,
                 Some(parent),
-                Some(&cache),
+                Some(cache),
             )
         };
 
@@ -1990,10 +2120,10 @@ mod tests {
         let p_red = parent_with(|s| s.color = gfx::Color::rgb(255, 0, 0));
         let p_blue = parent_with(|s| s.color = gfx::Color::rgb(0, 0, 255));
 
-        let s1 = run(&b_box, &p_red, test_position());
-        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (0, 0));
-        let s2 = run(&b_box, &p_blue, test_position());
-        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (0, 1));
+        let s1 = run(&mut cache, &b_box, &p_red, test_position());
+        assert_eq!((cache.hits, cache.partial_hits), (0, 0));
+        let s2 = run(&mut cache, &b_box, &p_blue, test_position());
+        assert_eq!((cache.hits, cache.partial_hits), (0, 1));
         assert_eq!(s2.color, p_blue.color);
         assert!(Arc::ptr_eq(&s1.box_data, &s2.box_data));
         assert!(Arc::ptr_eq(&s1.surround, &s2.surround));
@@ -2001,11 +2131,11 @@ mod tests {
         assert!(Arc::ptr_eq(&s1.flex, &s2.flex));
         assert!(Arc::ptr_eq(&s1.effects, &s2.effects));
         // Backfilled into main table: second blue sibling full-hits; red parent still full-hits.
-        let s3 = run(&b_box, &p_blue, test_position());
-        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (1, 1));
+        let s3 = run(&mut cache, &b_box, &p_blue, test_position());
+        assert_eq!((cache.hits, cache.partial_hits), (1, 1));
         assert!(Arc::ptr_eq(&s2, &s3));
-        let s4 = run(&b_box, &p_red, test_position());
-        assert_eq!((cache.borrow().hits, cache.borrow().partial_hits), (2, 1));
+        let s4 = run(&mut cache, &b_box, &p_red, test_position());
+        assert_eq!((cache.hits, cache.partial_hits), (2, 1));
         assert!(Arc::ptr_eq(&s1, &s4));
 
         // 2. Inherited + custom + inherited `var()` rule: still partial-hits even
@@ -2016,10 +2146,10 @@ mod tests {
         let b_inh = [block_of(&r_low, 1, false), block_of(&r_high, 2, false)];
         let p_var1 = parent_with(|s| s.variables.set("--fg".into(), Some("red".into())));
         let p_var2 = parent_with(|s| s.variables.set("--fg".into(), Some("lime".into())));
-        let si1 = run(&b_inh, &p_var1, test_position());
-        let before = cache.borrow().partial_hits;
-        let si2 = run(&b_inh, &p_var2, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let si1 = run(&mut cache, &b_inh, &p_var1, test_position());
+        let before = cache.partial_hits;
+        let si2 = run(&mut cache, &b_inh, &p_var2, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&si1.surround, &si2.surround));
         assert_eq!(si2.color, gfx::Color::rgb(0, 255, 0));
         assert_eq!(si2.font.size, 16.0);
@@ -2029,10 +2159,10 @@ mod tests {
         // Pass 1 must mark `FontSize` seen so Pass 2 does not double it.
         let r_calc_fs = parse_rule(".cfs { font-size: calc(2em + 0px); padding: 4px; }");
         let b_calc_fs = [block_of(&r_calc_fs, 1, false)];
-        let _scfs1 = run(&b_calc_fs, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let scfs2 = run(&b_calc_fs, &p_blue, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let _scfs1 = run(&mut cache, &b_calc_fs, &p_red, test_position());
+        let before = cache.partial_hits;
+        let scfs2 = run(&mut cache, &b_calc_fs, &p_blue, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert_eq!(scfs2.font.size, 32.0);
 
         // 3. `em` dependency guard + 2-way partial bucket keeping two font sizes alive.
@@ -2054,41 +2184,41 @@ mod tests {
             s.font_mut().size = 16.0;
             s.color = gfx::Color::rgb(4, 0, 0);
         });
-        let se1 = run(&b_em, &p16_a, test_position());
-        let before = cache.borrow().partial_hits;
-        let se2 = run(&b_em, &p16_b, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let se1 = run(&mut cache, &b_em, &p16_a, test_position());
+        let before = cache.partial_hits;
+        let se2 = run(&mut cache, &b_em, &p16_b, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&se1.box_data, &se2.box_data));
         // Different font size declines partial hit and stores 20px in way 0 (16px moves to way 1).
-        let before = cache.borrow().partial_hits;
-        let se3 = run(&b_em, &p20_a, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        let before = cache.partial_hits;
+        let se3 = run(&mut cache, &b_em, &p20_a, test_position());
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(
             se3.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
         );
         // 16px still hits way 1 in the 2-way partial bucket!
-        let se4 = run(&b_em, &p16_c, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let se4 = run(&mut cache, &b_em, &p16_c, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&se1.box_data, &se4.box_data));
 
         // Rule overriding `font-size` to fixed 20px with `width: 2em`: partial-hits
         // across parents with different font sizes because own `font.size` matches.
         let r_fixed_em = parse_rule(".fe { font-size: 20px; width: 2em; }");
         let b_fixed_em = [block_of(&r_fixed_em, 1, false)];
-        let sf1 = run(&b_fixed_em, &p16_a, test_position());
-        let before = cache.borrow().partial_hits;
-        let sf2 = run(&b_fixed_em, &p20_a, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let sf1 = run(&mut cache, &b_fixed_em, &p16_a, test_position());
+        let before = cache.partial_hits;
+        let sf2 = run(&mut cache, &b_fixed_em, &p20_a, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&sf1.box_data, &sf2.box_data));
 
         // Rule with `font-size: 2em; width: 2em;`: declines partial hit when own `font.size` differs.
         let r_rel_em = parse_rule(".re { font-size: 2em; width: 2em; }");
         let b_rel_em = [block_of(&r_rel_em, 1, false)];
-        let _sr1 = run(&b_rel_em, &p16_a, test_position());
-        let before = cache.borrow().partial_hits;
-        let sr2 = run(&b_rel_em, &p20_a, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        let _sr1 = run(&mut cache, &b_rel_em, &p16_a, test_position());
+        let before = cache.partial_hits;
+        let sr2 = run(&mut cache, &b_rel_em, &p20_a, test_position());
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(
             sr2.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(80.0))
@@ -2101,10 +2231,10 @@ mod tests {
             control: theme::Control::for_part("-webkit-search-cancel-button"),
             ..test_position()
         };
-        let sc1 = run(&b_auto, &p16_a, cancel_pos);
-        let before = cache.borrow().partial_hits;
-        let sc2 = run(&b_auto, &p20_a, cancel_pos);
-        assert_eq!(cache.borrow().partial_hits, before);
+        let sc1 = run(&mut cache, &b_auto, &p16_a, cancel_pos);
+        let before = cache.partial_hits;
+        let sc2 = run(&mut cache, &b_auto, &p20_a, cancel_pos);
+        assert_eq!(cache.partial_hits, before);
         assert_ne!(sc1.box_data.width, sc2.box_data.width);
 
         // 4. Flow-relative guard: declines when writing direction differs, succeeds when same.
@@ -2113,14 +2243,14 @@ mod tests {
         let p_rtl = parent_with(|s| {
             s.rare_inherited_mut().direction = computed_style::Direction::Rtl;
         });
-        let sfl1 = run(&b_flow, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let sfl2 = run(&b_flow, &p_blue, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let sfl1 = run(&mut cache, &b_flow, &p_red, test_position());
+        let before = cache.partial_hits;
+        let sfl2 = run(&mut cache, &b_flow, &p_blue, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&sfl1.surround, &sfl2.surround));
-        let before = cache.borrow().partial_hits;
-        let sfl3 = run(&b_flow, &p_rtl, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        let before = cache.partial_hits;
+        let sfl3 = run(&mut cache, &b_flow, &p_rtl, test_position());
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(
             sfl3.surround.margin.right,
             computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(10.0))
@@ -2130,10 +2260,10 @@ mod tests {
         // declines partial hit when parent's direction differs (tests post-inherited check).
         let r_flow_inh = parse_rule(".fli { color: red; margin-inline-start: 14px; }");
         let b_flow_inh = [block_of(&r_flow_inh, 1, false)];
-        let _sfli1 = run(&b_flow_inh, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let sfli2 = run(&b_flow_inh, &p_rtl, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        let _sfli1 = run(&mut cache, &b_flow_inh, &p_red, test_position());
+        let before = cache.partial_hits;
+        let sfli2 = run(&mut cache, &b_flow_inh, &p_rtl, test_position());
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(
             sfli2.surround.margin.right,
             computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(14.0))
@@ -2142,10 +2272,10 @@ mod tests {
         // Flow-relative + `direction: rtl` in rule: partial-hits across LTR/RTL parents.
         let r_flow_rtl = parse_rule(".flr { direction: rtl; margin-inline-start: 12px; }");
         let b_flow_rtl = [block_of(&r_flow_rtl, 1, false)];
-        let sflr1 = run(&b_flow_rtl, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let sflr2 = run(&b_flow_rtl, &p_rtl, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let sflr1 = run(&mut cache, &b_flow_rtl, &p_red, test_position());
+        let before = cache.partial_hits;
+        let sflr2 = run(&mut cache, &b_flow_rtl, &p_rtl, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&sflr1.surround, &sflr2.surround));
 
         // 5. Non-inherited `var()` guard: partial-hits when variables match, declines when they differ.
@@ -2163,14 +2293,14 @@ mod tests {
             s.variables.set("--w".into(), Some("20px".into()));
             s.color = gfx::Color::rgb(30, 0, 0);
         });
-        let snv1 = run(&b_nvar, &p_w10_a, test_position());
-        let before = cache.borrow().partial_hits;
-        let snv2 = run(&b_nvar, &p_w10_b, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let snv1 = run(&mut cache, &b_nvar, &p_w10_a, test_position());
+        let before = cache.partial_hits;
+        let snv2 = run(&mut cache, &b_nvar, &p_w10_b, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(Arc::ptr_eq(&snv1.box_data, &snv2.box_data));
-        let before = cache.borrow().partial_hits;
-        let snv3 = run(&b_nvar, &p_w20, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        let before = cache.partial_hits;
+        let snv3 = run(&mut cache, &b_nvar, &p_w20, test_position());
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(
             snv3.box_data.width,
             computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
@@ -2190,16 +2320,16 @@ mod tests {
         let p_inside = parent_with(|s| {
             s.rare_inherited_mut().list_style_position = ListStylePosition::Inside;
         });
-        let sm1 = run(&b_marker, &p_red, marker_pos);
+        let sm1 = run(&mut cache, &b_marker, &p_red, marker_pos);
         assert_eq!(sm1.display, Display::InlineBlock);
-        let before = cache.borrow().partial_hits;
-        let sm2 = run(&b_marker, &p_out_indent, marker_pos);
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let before = cache.partial_hits;
+        let sm2 = run(&mut cache, &b_marker, &p_out_indent, marker_pos);
+        assert_eq!(cache.partial_hits, before + 1);
         assert_eq!(sm2.display, Display::InlineBlock);
         assert_eq!(sm2.rare_inherited.text_indent, LengthPercentage::Px(0.0));
-        let before = cache.borrow().partial_hits;
-        let sm3 = run(&b_marker, &p_inside, marker_pos);
-        assert_eq!(cache.borrow().partial_hits, before);
+        let before = cache.partial_hits;
+        let sm3 = run(&mut cache, &b_marker, &p_inside, marker_pos);
+        assert_eq!(cache.partial_hits, before);
         assert_eq!(sm3.display, Display::Inline);
 
         // 7. Inherited post-cascade adjustments on partial hit:
@@ -2209,10 +2339,10 @@ mod tests {
             blocking_wheel: true,
             ..test_position()
         };
-        let _sw1 = run(&b_box, &p_red, wheel_pos);
-        let before = cache.borrow().partial_hits;
-        let sw2 = run(&b_box, &p_blue, wheel_pos);
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let _sw1 = run(&mut cache, &b_box, &p_red, wheel_pos);
+        let before = cache.partial_hits;
+        let sw2 = run(&mut cache, &b_box, &p_blue, wheel_pos);
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(sw2.inside_blocking_wheel_event_handler);
 
         let menu_pos = Position {
@@ -2223,10 +2353,10 @@ mod tests {
             s.color = gfx::Color::rgb(5, 5, 5);
             s.line_height = computed_style::LineHeight::Px(30.0);
         });
-        let _sml1 = run(&b_auto, &p_red, menu_pos);
-        let before = cache.borrow().partial_hits;
-        let sml2 = run(&b_auto, &p_lh, menu_pos);
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let _sml1 = run(&mut cache, &b_auto, &p_red, menu_pos);
+        let before = cache.partial_hits;
+        let sml2 = run(&mut cache, &b_auto, &p_lh, menu_pos);
+        assert_eq!(cache.partial_hits, before + 1);
         assert_eq!(sml2.line_height, computed_style::LineHeight::Normal);
 
         // Text-decoration propagation (`stop_propagate = false`) and stopping (`inline-block`).
@@ -2234,19 +2364,19 @@ mod tests {
         let b_under = [block_of(&r_under, 1, false)];
         let r_ib = parse_rule(".ib { display: inline-block; }");
         let b_ib = [block_of(&r_ib, 1, false)];
-        let p_under = run(&b_under, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let su2 = run(&b_under, &p_blue, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let p_under = run(&mut cache, &b_under, &p_red, test_position());
+        let before = cache.partial_hits;
+        let su2 = run(&mut cache, &b_under, &p_blue, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert_eq!(su2.rare_inherited.applied_text_decorations.len(), 1);
         assert_eq!(
             su2.rare_inherited.applied_text_decorations[0].color,
             p_blue.color
         );
-        let _sib1 = run(&b_ib, &p_red, test_position());
-        let before = cache.borrow().partial_hits;
-        let sib2 = run(&b_ib, &p_under, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let _sib1 = run(&mut cache, &b_ib, &p_red, test_position());
+        let before = cache.partial_hits;
+        let sib2 = run(&mut cache, &b_ib, &p_under, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(sib2.rare_inherited.applied_text_decorations.is_empty());
 
         // Viewport-unit separation: inherited `font-size: var(--s)` with `5vw` vs `10px`,
@@ -2259,30 +2389,219 @@ mod tests {
             s.variables.set("--s".into(), Some("6vw".into()));
             s.color = gfx::Color::rgb(7, 7, 7);
         });
-        let siv1 = run(&b_ivw, &p_vw, test_position());
+        let siv1 = run(&mut cache, &b_ivw, &p_vw, test_position());
         assert!(siv1.has_viewport_units);
-        let before = cache.borrow().partial_hits;
-        let siv2 = run(&b_ivw, &p_px, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let before = cache.partial_hits;
+        let siv2 = run(&mut cache, &b_ivw, &p_px, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(!siv2.has_viewport_units);
-        let siv3 = run(&b_ivw, &p_vw2, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 2);
+        let siv3 = run(&mut cache, &b_ivw, &p_vw2, test_position());
+        assert_eq!(cache.partial_hits, before + 2);
         assert!(siv3.has_viewport_units);
         let r_nvw = parse_rule(".nvw { width: 10vw; }");
         let b_nvw = [block_of(&r_nvw, 1, false)];
-        let snvw1 = run(&b_nvw, &p_red, test_position());
+        let snvw1 = run(&mut cache, &b_nvw, &p_red, test_position());
         assert!(snvw1.has_viewport_units);
-        let before = cache.borrow().partial_hits;
-        let snvw2 = run(&b_nvw, &p_blue, test_position());
-        assert_eq!(cache.borrow().partial_hits, before + 1);
+        let before = cache.partial_hits;
+        let snvw2 = run(&mut cache, &b_nvw, &p_blue, test_position());
+        assert_eq!(cache.partial_hits, before + 1);
         assert!(snvw2.has_viewport_units);
 
         // `clear()` clears `partial_buckets` too (verify against `b_nvw`,
         // which just partial-hit above so it is guaranteed present before `clear()`).
-        cache.borrow_mut().clear();
-        cache.borrow_mut().sync_environment(env);
-        let before = cache.borrow().partial_hits;
-        let _after_clear = run(&b_nvw, &p_blue, test_position());
-        assert_eq!(cache.borrow().partial_hits, before);
+        cache.clear();
+        cache.sync_environment(env);
+        let before = cache.partial_hits;
+        let _after_clear = run(&mut cache, &b_nvw, &p_blue, test_position());
+        assert_eq!(cache.partial_hits, before);
+    }
+
+    #[test]
+    fn readonly_lookup_partial_backfill_and_deterministic_l1_l2_merge() {
+        let parse_rule = |css: &str| {
+            let mut log = css::stylesheet::ParseLog::default();
+            let sheet = css::stylesheet::Stylesheet::parse(css, Origin::Author, &mut log);
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn block_of(rule: &Arc<StyleRule>) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::level(Origin::Author, false),
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    specificity: 10,
+                    order: 1,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(rule),
+            )
+        }
+        let parent_with_color = |r, g, b| {
+            let mut s = ComputedStyle::initial();
+            s.color = gfx::Color::rgb(r, g, b);
+            Arc::new(s)
+        };
+
+        let env = test_env();
+        let mut l2 = MatchedPropertiesCache::default();
+        l2.sync_environment(env);
+
+        let r_box = parse_rule(".card { width: 42px; padding: 6px; }");
+        let b_box = [block_of(&r_box)];
+        let p_red = parent_with_color(255, 0, 0);
+        let p_blue = parent_with_color(0, 0, 255);
+        let p_green = parent_with_color(0, 255, 0);
+
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+        let k_red = CacheKey {
+            blocks: &b_box,
+            parent: &p_red,
+            shared_parent: Some(&p_red),
+            position: test_position(),
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        let k_blue = CacheKey {
+            blocks: &b_box,
+            parent: &p_blue,
+            shared_parent: Some(&p_blue),
+            position: test_position(),
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        let (base_blue, full_blue) = MatchedPropertiesCache::hashes(&k_blue);
+
+        // Empty L2 returns None for both full and partial read-only lookups.
+        assert!(l2.find_readonly(&k_red).is_none());
+        assert!(
+            l2.find_partial_hashed_readonly(&k_blue, base_blue, env)
+                .is_none()
+        );
+
+        // Populate L2 with `p_red`.
+        let s_red = cascade_blocks(
+            &b_box,
+            &p_red,
+            &p_red,
+            test_position(),
+            16.0,
+            env,
+            all_apply,
+            None,
+            Some(&p_red),
+            Some(&mut l2),
+        );
+        assert_eq!((l2.hits, l2.partial_hits), (0, 0));
+
+        // Construct a parent differing only in `rare_inherited.letter_spacing`
+        // so it hashes to the exact same `full_hash` and bucket as `k_red`.
+        let mut p_red_ls = (*p_red).clone();
+        p_red_ls.rare_inherited_mut().letter_spacing = Some(3.0);
+        let p_red_ls = Arc::new(p_red_ls);
+        let k_red_ls = CacheKey {
+            blocks: &b_box,
+            parent: &p_red_ls,
+            shared_parent: Some(&p_red_ls),
+            position: test_position(),
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert_eq!(
+            MatchedPropertiesCache::hash(&k_red),
+            MatchedPropertiesCache::hash(&k_red_ls)
+        );
+
+        // Concurrent workers read L2 lock-free (full hit on `p_red`, miss on
+        // same-hash different-parent `p_red_ls`, partial hit on `p_blue`) and
+        // backfill into L1.
+        let l1 = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                let hit = l2.find_readonly(&k_red).expect("full readonly hit");
+                assert!(Arc::ptr_eq(&hit, &s_red));
+                assert!(l2.find_readonly(&k_red_ls).is_none());
+                assert!(l2.find_readonly(&k_blue).is_none());
+
+                let partial = l2
+                    .find_partial_hashed_readonly(&k_blue, base_blue, env)
+                    .expect("partial readonly hit");
+                assert_eq!(partial.style().color, p_blue.color);
+                assert!(Arc::ptr_eq(&partial.style().box_data, &s_red.box_data));
+
+                let mut worker_l1 = MatchedPropertiesCache::default();
+                worker_l1.sync_environment(env);
+                worker_l1.backfill_partial(&k_blue, full_blue, &partial);
+                let style = partial.into_style();
+                let backfilled = worker_l1
+                    .find_hashed_readonly(&k_blue, full_blue)
+                    .expect("backfilled in L1");
+                assert!(Arc::ptr_eq(&backfilled, &style));
+                worker_l1.hits = 1;
+                worker_l1.partial_hits = 1;
+                (worker_l1, style)
+            });
+            h1.join().expect("worker joined")
+        });
+        let (worker_l1, s_blue) = l1;
+        // Read-only queries did not mutate L2 counters or insert `p_blue`.
+        assert_eq!((l2.hits, l2.partial_hits), (0, 0));
+        assert!(l2.find_readonly(&k_blue).is_none());
+
+        // `backfill_partial` skips `explicit_inheritance` styles.
+        let mut exp_l1 = MatchedPropertiesCache::default();
+        exp_l1.sync_environment(env);
+        let mut exp_style = (*s_blue).clone();
+        exp_style.explicit_inheritance = true;
+        let fake_partial = PartialHit {
+            style: Arc::new(exp_style),
+            template: l2
+                .find_partial_hashed_readonly(&k_blue, base_blue, env)
+                .unwrap()
+                .template,
+        };
+        exp_l1.backfill_partial(&k_blue, full_blue, &fake_partial);
+        assert!(exp_l1.is_empty());
+
+        // `merge_from` ignores mismatched environment.
+        let mut other_env_l1 = MatchedPropertiesCache::default();
+        let mut env2 = env;
+        env2.viewport = SizeF::new(1024.0, 768.0);
+        other_env_l1.sync_environment(env2);
+        let _ = cascade_blocks(
+            &b_box,
+            &p_green,
+            &p_green,
+            test_position(),
+            16.0,
+            env2,
+            all_apply,
+            None,
+            Some(&p_green),
+            Some(&mut other_env_l1),
+        );
+        l2.merge_from(&other_env_l1);
+        let k_green = CacheKey {
+            blocks: &b_box,
+            parent: &p_green,
+            shared_parent: Some(&p_green),
+            position: test_position(),
+            root_font_size: 16.0,
+            applies: all_apply,
+        };
+        assert!(l2.find_readonly(&k_green).is_none());
+
+        // `merge_from` with matching environment transfers `p_blue` and hit counts.
+        l2.merge_from(&worker_l1);
+        assert_eq!((l2.hits, l2.partial_hits), (1, 1));
+        let merged_blue = l2.find_readonly(&k_blue).expect("merged into L2");
+        assert!(Arc::ptr_eq(&merged_blue, &s_blue));
+        // Original `p_red` remains intact in the 4-way set.
+        let still_red = l2.find_readonly(&k_red).expect("red preserved in L2");
+        assert!(Arc::ptr_eq(&still_red, &s_red));
     }
 }

@@ -1132,3 +1132,77 @@ fn has_class_without_alloc_avoids_materializing_stale_class_list() {
         assert!(cx.has_class_without_alloc(el, item, item, None, 0, false));
     });
 }
+
+#[test]
+fn local_recalc_and_clear_invalidation_flags_keep_restyle_marks_without_touching_document() {
+    use dom::StyleFlags;
+
+    let mut dom = dom::Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let html = cx.create_element(doc, QualName::html("html"));
+        let body = cx.create_element(doc, QualName::html("body"));
+        let a = cx.create_element(doc, QualName::html("div"));
+        let b = cx.create_element(doc, QualName::html("span"));
+        cx.append_child(doc, html).unwrap();
+        cx.append_child(html, body).unwrap();
+        cx.append_child(body, a).unwrap();
+        cx.append_child(a, b).unwrap();
+
+        let mut names = dom::StyleNames::default();
+        names.classes.insert(dom::names::intern("on"));
+        cx.set_style_names(doc, names);
+
+        // Clear all initial dirty flags and recalc root.
+        for node in [doc, html, body, a, b] {
+            cx.clear_style_flags(node);
+        }
+        let _ = cx.take_style_recalc_root(doc);
+        assert!(cx.style_recalc_root(doc).is_none());
+
+        // `mark_style_recalc_local` sets `LOCAL_STYLE_RECALC` on `b` and
+        // `CHILD_NEEDS_STYLE_RECALC` on element ancestors (`a`, `body`, `html`),
+        // without touching `doc`'s flags or `style_recalc_root`.
+        cx.mark_style_recalc_local(b);
+        assert_eq!(cx.style_flags(b), StyleFlags::LOCAL_STYLE_RECALC);
+        assert_eq!(cx.style_flags(a), StyleFlags::CHILD_NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(body), StyleFlags::CHILD_NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(html), StyleFlags::CHILD_NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(doc), StyleFlags::CLEAN);
+        assert!(cx.style_recalc_root(doc).is_none());
+
+        // `clear_style_flags` clears `LOCAL_STYLE_RECALC`.
+        cx.clear_style_flags(b);
+        assert_eq!(cx.style_flags(b), StyleFlags::CLEAN);
+        for node in [a, body, html] {
+            cx.clear_style_flags(node);
+        }
+
+        // `mark_style_recalc_subtree` sets `NEEDS_STYLE_RECALC` and element
+        // ancestors without touching `doc`.
+        cx.mark_style_recalc_subtree(a);
+        assert_eq!(cx.style_flags(a), StyleFlags::NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(body), StyleFlags::CHILD_NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(html), StyleFlags::CHILD_NEEDS_STYLE_RECALC);
+        assert_eq!(cx.style_flags(doc), StyleFlags::CLEAN);
+        assert!(cx.style_recalc_root(doc).is_none());
+
+        // `clear_invalidation_flags` clears `ATTRIBUTES_CHANGED` + pending
+        // `AttributeChanges` while preserving `LOCAL_STYLE_RECALC`,
+        // `NEEDS_STYLE_RECALC`, and `CHILD_NEEDS_STYLE_RECALC`.
+        cx.set_attribute(b, "class", "on");
+        let _ = cx.take_style_recalc_root(doc);
+        cx.clear_style_flags(doc);
+        cx.mark_style_recalc_local(b);
+        assert!(cx.style_flags(b).contains(StyleFlags::ATTRIBUTES_CHANGED));
+        assert!(cx.style_flags(b).contains(StyleFlags::LOCAL_STYLE_RECALC));
+        cx.clear_invalidation_flags(b);
+        assert!(!cx.style_flags(b).intersects(StyleFlags::INVALIDATION_MASK));
+        assert!(cx.style_flags(b).contains(StyleFlags::LOCAL_STYLE_RECALC));
+        assert!(cx.take_attribute_changes(b).is_none());
+        // Calling `clear_invalidation_flags` again is a no-op and keeps
+        // `LOCAL_STYLE_RECALC` intact.
+        cx.clear_invalidation_flags(b);
+        assert!(cx.style_flags(b).contains(StyleFlags::LOCAL_STYLE_RECALC));
+    });
+}

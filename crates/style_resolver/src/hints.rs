@@ -63,7 +63,59 @@ fn attr_set_index(hash: u64) -> usize {
     ((hash ^ hash.wrapping_shr(32)) as usize) & ATTR_CACHE_SET_MASK
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PresentationAttributeCache<u32>>();
+};
+
 impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
+    #[inline]
+    fn hash_entry(name: &K, value: &str) -> u64 {
+        let mut hasher = FxHasher::default();
+        name.hash(&mut hasher);
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Lock-free read-only lookup without updating LRU order: for parallel
+    /// style workers querying a shared main-thread cache snapshot.
+    pub fn get_readonly(&self, name: &K, value: &str) -> Option<&[Declaration]> {
+        let hash = Self::hash_entry(name, value);
+        let bucket = self.buckets.get(attr_set_index(hash))?;
+        for entry in bucket.iter().flatten() {
+            if entry.hash == hash && entry.name == *name && &*entry.value == value {
+                return Some(&entry.declarations);
+            }
+        }
+        None
+    }
+
+    /// Inserts parsed declarations for `(name, value)` at the MRU slot.
+    pub fn insert(&mut self, name: K, value: &str, declarations: Box<[Declaration]>) {
+        let hash = Self::hash_entry(&name, value);
+        self.insert_hashed(hash, name, value, declarations);
+    }
+
+    fn insert_hashed(&mut self, hash: u64, name: K, value: &str, declarations: Box<[Declaration]>) {
+        if self.buckets.is_empty() {
+            self.buckets = std::iter::repeat_with(|| [None, None])
+                .take(ATTR_CACHE_SETS)
+                .collect();
+        }
+        let bucket = &mut self.buckets[attr_set_index(hash)];
+        let evicted = bucket[1].take();
+        bucket[1] = bucket[0].take();
+        bucket[0] = Some(AttrCacheEntry {
+            hash,
+            name,
+            value: value.into(),
+            declarations,
+        });
+        if evicted.is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
     /// Appends attribute `name`'s declarations with `value` to `out`, parsing
     /// via `parse` on a cache miss. Single flat bucket lookup on hit with LRU
     /// promotion and no whole-table clears.
@@ -74,10 +126,7 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
         parse: impl FnOnce() -> Vec<Declaration>,
         out: &mut Vec<Declaration>,
     ) {
-        let mut hasher = FxHasher::default();
-        name.hash(&mut hasher);
-        value.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = Self::hash_entry(name, value);
         let set = attr_set_index(hash);
 
         if let Some(bucket) = self.buckets.get_mut(set) {
@@ -102,24 +151,7 @@ impl<K: Clone + Eq + Hash> PresentationAttributeCache<K> {
 
         let declarations: Box<[Declaration]> = parse().into_boxed_slice();
         out.extend_from_slice(&declarations);
-
-        if self.buckets.is_empty() {
-            self.buckets = std::iter::repeat_with(|| [None, None])
-                .take(ATTR_CACHE_SETS)
-                .collect();
-        }
-        let bucket = &mut self.buckets[set];
-        let evicted = bucket[1].take();
-        bucket[1] = bucket[0].take();
-        bucket[0] = Some(AttrCacheEntry {
-            hash,
-            name: name.clone(),
-            value: value.into(),
-            declarations,
-        });
-        if evicted.is_none() {
-            self.len = self.len.saturating_add(1);
-        }
+        self.insert_hashed(hash, name.clone(), value, declarations);
     }
 
     /// For tests: how many values it keeps.
@@ -1815,5 +1847,73 @@ mod tests {
         assert_eq!(parses, 3);
         lookup(&mut cache, &mut parses, b);
         assert_eq!(parses, 4);
+    }
+
+    #[test]
+    fn presentation_attribute_cache_readonly_preserves_lru_and_shares_across_threads() {
+        use std::hash::{Hash, Hasher};
+
+        use super::attr_set_index;
+        let key_set = |val: &str| {
+            let mut h = rustc_hash::FxHasher::default();
+            1u32.hash(&mut h);
+            val.hash(&mut h);
+            attr_set_index(h.finish())
+        };
+        let target_set = key_set("1 1");
+        let mut colliding = vec!["1 1".to_owned()];
+        for i in 2..10_000 {
+            let candidate = format!("{i} 1");
+            if key_set(&candidate) == target_set {
+                colliding.push(candidate);
+                if colliding.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 3);
+        let [a, b, c] = [&colliding[0], &colliding[1], &colliding[2]];
+
+        let mut cache: PresentationAttributeCache<u32> = PresentationAttributeCache::default();
+        // Empty cache returns `None`.
+        assert!(cache.get_readonly(&1, a).is_none());
+
+        let decl_a = svg_hint_declarations(SvgHint::Property, "stroke-dasharray", a);
+        let decl_b = svg_hint_declarations(SvgHint::Property, "stroke-dasharray", b);
+        let decl_c = svg_hint_declarations(SvgHint::Property, "stroke-dasharray", c);
+        cache.insert(1, a, decl_a.clone().into_boxed_slice());
+        cache.insert(1, b, decl_b.clone().into_boxed_slice());
+        // way 0 = b, way 1 = a.
+
+        // Find a distinct attribute key whose `(other_name, a)` lands in the
+        // exact same 2-way set as `(1, a)` to verify `get_readonly` checks `name`.
+        let other_name = (2u32..10_000)
+            .find(|&n| {
+                let mut h = rustc_hash::FxHasher::default();
+                n.hash(&mut h);
+                a.hash(&mut h);
+                attr_set_index(h.finish()) == target_set
+            })
+            .expect("colliding attribute name in same set");
+
+        // Concurrent read-only queries from worker threads hit way 0 & way 1
+        // and reject wrong name (same set) / wrong value without mutating LRU order.
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    assert_eq!(cache.get_readonly(&1, b), Some(decl_b.as_slice()));
+                    assert_eq!(cache.get_readonly(&1, a), Some(decl_a.as_slice()));
+                    assert!(cache.get_readonly(&other_name, a).is_none());
+                    assert!(cache.get_readonly(&1, c).is_none());
+                });
+            }
+        });
+
+        // Inserting `c` must still evict `a` (way 1), proving `get_readonly(&1, a)`
+        // did not mutate LRU order.
+        cache.insert(1, c, decl_c.clone().into_boxed_slice());
+        assert!(cache.get_readonly(&1, a).is_none());
+        assert_eq!(cache.get_readonly(&1, b), Some(decl_b.as_slice()));
+        assert_eq!(cache.get_readonly(&1, c), Some(decl_c.as_slice()));
     }
 }

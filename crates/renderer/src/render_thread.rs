@@ -114,6 +114,9 @@ pub struct RendererFlags {
     /// which the browser passes its renderers); `None`: the compositor's
     /// default, its own thread.
     pub num_raster_threads: Option<usize>,
+    /// Style worker threads (`--num-style-threads`, passed by the browser to
+    /// its renderers); `None`: [`style::StylePool::default_num_threads`].
+    pub num_style_threads: Option<usize>,
     /// The bytes of tiles the compositor keeps (cc's
     /// `ManagedMemoryPolicy`, which the browser works out for the screen
     /// and the machine: a renderer in its sandbox knows neither); `None`:
@@ -543,6 +546,8 @@ struct ThreadState {
     canvas_encoder: CanvasEncoder,
     /// The dedicated workers its documents made (`worker_thread`).
     workers: Rc<crate::worker_thread::Workers>,
+    /// Per-renderer lazy style worker pool shared across this renderer's frames.
+    style_pool: Arc<style::StylePool>,
     /// Unbound browser sender for process-level messages and binding per local
     /// root when `CreateLocalRoot` arrives.
     process_to_browser: BrowserSender,
@@ -766,6 +771,11 @@ impl RenderThread {
             num_raster_threads: flags.num_raster_threads,
             tile_memory_limit: flags.tile_memory_limit,
         };
+        let style_pool = Arc::new(style::StylePool::new(
+            flags
+                .num_style_threads
+                .unwrap_or_else(style::StylePool::default_num_threads),
+        ));
         let request_urls = crate::loader::RequestUrls::default();
         let opened_roots = Rc::new(OpenedRootFactory {
             process_to_browser: to_browser.clone(),
@@ -797,6 +807,7 @@ impl RenderThread {
                     crate::worker_thread::Owner::Main,
                     crate::worker_thread::WorkerLoaders::Documents,
                 )),
+                style_pool,
                 process_to_browser: to_browser,
                 viz,
                 gpu,
@@ -4014,6 +4025,7 @@ mod tests {
             user_agent: String::new(),
             system_colors: gfx::SystemColors::default(),
             num_raster_threads: Some(1),
+            num_style_threads: Some(1),
             tile_memory_limit: None,
             caret_blink_interval: None,
             parser_budget: ParserBudget::default(),

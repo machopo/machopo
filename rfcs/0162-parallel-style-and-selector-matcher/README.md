@@ -103,7 +103,7 @@
 
 改動模組：`crates/style/src/query.rs`、`crates/dom/src/lib.rs`、`crates/dom/src/style.rs`、`crates/dom/src/bloom.rs`。
 
-#### 選項 3A：`SelectorQuery` 接入 Bytecode Matcher 與走樹／屬性快路徑（待第 3 段開始前確認；2026-12-06 的看法：**3A-a**）
+#### 選項 3A：`SelectorQuery` 接入 Bytecode Matcher 與走樹／屬性快路徑（已確認採 **3A-a**）
 
 - **3A-a（統一接入＋DOM 零配置查詢）**：(1) `SelectorQuery` 共用第 2 段 Bytecode Matcher＋`NoopSink`（徹底移除 `with_full_match` 無條件配置 6 張 `FxHashMap` 的 `SelectorCaches`，僅 `NEEDS_CACHES` 時延遲建構，連 `matches`/`closest` 一起受益）；(2) 單 compound 查詢走零配置專門迴圈（無 `levels: Vec`、無 `matched_above` 祖先爬樹）；(3) 遍歷時直接跳過文字／註解節點（加元素直連或快速位元判斷）；(4) 屬性精確比對在 `SelectorQuery::parse` 時以 `dom::string::find_value` 取得 interned `DomString::addr()` 做指標比對（免 `_platform_memcmp`），且僅在 `local == STYLE` 時呼叫 `synchronize_attributes`；(5) `QueryElement::has_class` 遇 `CLASSES_STALE` 直接掃原始 `class` 字串免觸發 `make_class_list` 堆配置（直擊 `TodoMVC-jQuery` `0.76 ms`）；(6) 視實測評估 `subtree_bloom` 補 tag bits／擴 64-bit 與 `#id .child`／`div#id` ID 索引快路徑。
 - **3A-b（僅接入 Bytecode＋移除 `with_full_match`／單 compound 配置）**：不動 `dom::bloom` 位寬與 `CLASSES_STALE` 直掃。
@@ -114,14 +114,19 @@
 
 改動模組：`crates/style/src/rule_index.rs`、`crates/style/src/shadow_sheets.rs`、`crates/style/src/hints.rs`、`crates/style/src/lib.rs`、`crates/style/Cargo.toml`、`crates/style_resolver/src/cascade.rs`、`crates/style_resolver/src/hints.rs`、`crates/dom/src/names.rs`、`crates/renderer/src/render_thread.rs`、`crates/renderer/src/frame_view.rs`。
 
-#### 選項 4A：`Sync` 快照、`StylePool` 與兩階段解耦設計（待第 4 段開始前確認；2026-12-06 的看法：**4A-a**）
+#### 選項 4A：`Sync` 底座與實例擁有 `StylePool`（已確認採 **4A-a**）
 
-- **4A-a（純 Safe Rust 完整底座）**：
-  1. `RuleIndex` 拆出 `PinnedRuleIndex { index: Arc<RuleIndex>, _id_pins: Vec<DomString> }`（內部存 `Vec<(usize, Box<str>)>`），`StyleEngine`/`ShadowScopes` 改持 `Arc<RuleIndex>`；`WholeElementPresentationCache` 改存 `Box<str>`、主執行緒預建 `SvgHintTable`；
+- **4A-a（採用）**：
+  1. `RuleIndex` 拆出 `PinnedRuleIndex { index: Arc<RuleIndex>, _pins: Rc<[DomString]> }`（`RuleIndex` 本體不含 `DomString`、`Send + Sync`），`StyleEngine`/`ShadowScopes` 改持 `PinnedRuleIndex`／`Arc<RuleIndex>`；`WholeElementPresentationCache` 改存 `Box<str>`、主執行緒可透過 `ensure_svg_table` 預建 `SvgHintTable` 並新增唯讀 `get_readonly(&self)`；
   2. `dom::names` 提供隨動態名稱成長才重建的 `Arc<NameSnapshot>`，確保 worker 100% 不碰 `dom::names::TABLE` TLS（同時根除 `--single-process` 下 `IdentAtom` 覆寫風險）；
-  3. 移除 `RefCell<MatchedPropertiesCache>`，為 MPC、`WholeElementPresentationCache`、`PresentationAttributeCache` 加上無鎖唯讀 `find_readonly(&self)`；
-  4. 仿 `compositor::RasterPool` 建立實例擁有、惰性啟動的 `StylePool { num_threads, pool: OnceLock<Option<rayon::ThreadPool>> }`（8 MiB stack、`StyleWorker1..N`，零全域 pool、零 `sanity.py boundary` 例外）；
-  5. 將 `Walk::invalidate`（Pass 1）與 `Walk::restyle`（Pass 2）解耦，使所有 `mark_earlier_siblings`／slotted `mark_siblings`／host structural 標記在 Pass 1 一次收斂，消滅二次 walk 並為第 5 段提供乾淨的 `Mode::Subtree` 批次邊界。
+  3. 移除 `RefCell<MatchedPropertiesCache>`，為 MPC、`PresentationAttributeCache` 加上無鎖唯讀 `find_readonly(&self)`；
+  4. 仿 `compositor::RasterPool` 建立實例擁有、惰性啟動的 `StylePool { num_threads, pool: OnceLock<Option<rayon::ThreadPool>> }`（8 MiB stack、`StyleWorker1..N`，零全域 pool、零 `sanity.py boundary` 例外；`StyleEngine::new()` 預設 `None` 不開執行緒，renderer 預設核數採 Stylo 式 `(cores * 3 / 4).clamp(1, 8)` 並比照 `num_raster_threads` 加上 `RendererFlags::num_style_threads` 與 `--num-style-threads`）。
+- **4A-b（保守固定）**：同上底座，但 `StylePool` 預設寫死 `1` 且不接 `RendererFlags`／CLI 旗標。
+
+#### 選項 4B：Pass 1（Invalidation）與 Pass 2（Restyle）解耦程度（已確認採 **4B-a**）
+
+- **4B-a（採用）**：實作時確認 `Node::flags` 的 32 個 bit 均已佔用（bit 29 為 `mutation::HAS_OBSERVERS`），改於 `Node` 原有 2-byte struct padding 中新增 `recalc: Cell<u8>` 存放 `LOCAL_STYLE_RECALC`（維持 `size_of::<Node>() == 56` 編譯期斷言、零記憶體增加）以區分僅重算自身與既有 `NEEDS_STYLE_RECALC`（整棵子樹），將 `Walk::invalidate` 抽為獨立 Pass 1（`force == true` 或乾淨 `StyleRecalcRoot` 時 O(1) 跳過；有變更時沿 `StyleRecalcRoot`／髒路徑一次展開全部 `InvalidationSet`、`structural`、`mark_earlier_siblings` 與 slotted 兄弟傳播並寫入 `LOCAL_STYLE_RECALC`/`NEEDS_STYLE_RECALC`）；Pass 2 成為純計算階段，徹底消滅尾端二次 `walk.children`，並讓第 5 段 `FlatTree` 直接吃到 class／attribute 切換觸發的大面積子樹失效（對標 Blink `StyleInvalidator`＋`StyleChangeType::kLocalStyleChange`/`kSubtreeStyleChange`）。
+- **4B-b（最小解耦）**：僅拆出 `mark_earlier_siblings`／slotted `mark_siblings` 預掃，其餘 `Walk::invalidate` 維持內聯於 Pass 2；改動較小但第 5 段無法平行化 class／attr 觸發的大面積子樹失效。
 
 ---
 
@@ -194,11 +199,12 @@
 4. **2026-12-06（第 2 段 決定 2A 選 2A-a）**：建立純 Safe Rust 泛型 `MatchElement`/`MatchSink` trait 與完整平面 Bytecode Selector Matcher（覆蓋雙 `NameId` 整數比對、屬性 interned `value_addr`、全部 26 種非結構偽類、`:not`/`:is`/`:where`、`:nth-*`/`of S`、`:empty`/`:root`、全 4 種 combinator、`:host`/`::slotted`/`::part`/`::selection`、`:has` 與 subject 去重，debug build 保留與 `selectors::matches_selector` 交叉斷言），同時服務單核 `Walk::matching`、第 3 段 `SelectorQuery` 與第 5 段多核 `FlatNode`；不選僅漸進擴充 `EasySelector`、仍殘留 `selectors` crate 開銷與重複 trait 實作的 2A-b。
 5. **2026-12-06（第 2 段 決定 2B 選 2B-a）**：全套落地 `RuleIndex`／`Walk::matching` 桶結構與 UA 規則瘦身——含 `has_attr_selectors` 跳過屬性掃描、`BucketEntry` 熱／冷拆分壓縮（16–24 B 提升 L1 密度）、僅跨非互斥桶規則設 `FLAG_MULTI_SELECTOR`、獨立 pseudo-element 桶與 `::marker` 限定 `ListItem`、`ua.other` 跳過恆假 `:visited` 與延遲 `:focus-visible` 依賴記錄、僅 fallback 才建構 `MatchingContext`；不選保留 40-byte `BucketEntry` 的 2B-b。
 6. **2026-12-06（第 3 段 決定 3A 選 3A-a）**：`SelectorQuery` 全面切入統一 Bytecode Matcher＋`NoopSink`（預編譯 `SelectorList` 進 `BytecodeStore`＋pinned `DomString` 位址、`matches`/`closest` 與一般查詢免建 `SelectorCaches`/`MatchingContext` 與 `&mut dyn FnMut`），補上單 compound 零配置走樹（免 `levels`/`chain` `Vec` 與 `matched_above`）＋ `SmallVec` 堆疊緩衝＋非元素節點跳過 `first_child`、`Compound` interned 位址比對與 `dom::Cx::has_class_without_alloc`（`CLASSES_STALE` 時直接掃描 `class` 屬性免觸發 `make_class_list` 堆配置）；維持 `Node::bloom` 為 32-bit（屬性＋class，守住 `Node` 56 B 與建樹零額外開銷），並在 `SelectorQuery` 側將 bloom 剪枝依 subject 需求位元交集推廣至含 `+`/`~`/偽類與多選擇器清單；不選撐大或加速飽和 `Node::bloom` 的 3A-b，也不選放掉單 compound 與 `make_class_list` 熱點的 3A-c。
+7. **2026-12-06（第 4 段 決定 4A 選 4A-a）**：全套落地純 Safe Rust `Sync` 底座（`PinnedRuleIndex`／`Arc<RuleIndex>`、`WholeElementPresentationCache` 改 `Box<str>`＋預建 `SvgHintTable`＋`get_readonly`、`dom::names::Arc<NameSnapshot>`、移除 `RefCell<MatchedPropertiesCache>`＋MPC／`PresentationAttributeCache` 無鎖 `find_readonly`）與仿 `compositor::RasterPool` 之實例擁有惰性 `StylePool`（8 MiB stack、`StyleWorker1..N`、`StyleEngine::new()` 預設 `None`、renderer 預設採 Stylo 式 `(cores * 3 / 4).clamp(1, 8)` 並補 `RendererFlags::num_style_threads` 與 `--num-style-threads`）；不選寫死 1 核且缺執行期旗標的 4A-b。
+8. **2026-12-06（第 4 段 決定 4B 選 4B-a）**：於 `Node` 原有 2-byte padding 增設 `recalc: Cell<u8>`（原本打算用 `Node::flags` 空餘位元，但實查 bit 29 已為 `mutation::HAS_OBSERVERS`，改用 padding 仍嚴格維持 `size_of::<Node>() == 56`）區分 `LOCAL_STYLE_RECALC` 與 `NEEDS_STYLE_RECALC`，將 `Walk::invalidate` 抽為獨立 Pass 1（無屬性／子節點／規則異動或 `force` 時 O(1) 跳過，有變更時沿 `StyleRecalcRoot`／髒路徑一次展開全部 `InvalidationSet`、`structural`、`mark_earlier_siblings` 與 slotted 兄弟傳播），Pass 2 成為純 Restyle 並徹底消滅尾端二次 `walk.children`，讓第 5 段 `FlatTree` 直接涵蓋 class／attribute 切換觸發的大面積子樹失效；不選僅預掃兄弟的 4B-b。
 
 ## 待決定
 
-1. **第 4 段（第 4 段前確認）**：**4A**（`PinnedRuleIndex`、`NameSnapshot`、`StylePool` 預設執行緒數與 Pass 1／Pass 2 解耦邊界）。
-2. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
+1. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
 
 ## 之後的可能
 

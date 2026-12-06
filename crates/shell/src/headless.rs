@@ -363,6 +363,7 @@ fn drive(
             // A web test's (content_shell's): the same on every platform.
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads,
+            num_style_threads: None,
             // The compositor's default: a web test's viewport (800x600) is
             // given the least anyway.
             tile_memory_limit: None,

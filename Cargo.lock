@@ -4900,10 +4900,12 @@ dependencies = [
  "elise",
  "gfx",
  "html",
+ "rayon",
  "rustc-hash 2.1.3",
  "selectors",
  "smallvec",
  "style_resolver",
+ "tracing",
  "url",
 ]
 
