@@ -1077,3 +1077,58 @@ fn node_more_animation_and_explicit_inheritance_flags() {
         cx.clear_style_flags(other);
     });
 }
+
+#[test]
+fn has_class_without_alloc_avoids_materializing_stale_class_list() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let (document, _, body) = page(cx);
+        let el = cx.create_element(document, QualName::html("div"));
+        cx.append_child(body, el).unwrap();
+
+        let item = dom::names::intern("item");
+        let item_addr = dom::intern_value("item").addr();
+        let big = dom::names::intern("Big");
+        let big_lower = dom::names::intern("big");
+        let big_addr = dom::intern_value("Big").addr();
+        let spaced = dom::names::intern("a b");
+        let spaced_addr = 0usize; // whitespace-containing class never uses addr fast path
+
+        // Without any `class` attribute.
+        assert!(!cx.has_class_without_alloc(el, item, item, Some("item"), item_addr, false));
+
+        // Single-token class: hits the interned `exact_addr` fast path while keeping
+        // `CLASSES_STALE` set (no `ClassList` allocated).
+        cx.set_attribute(el, "class", "item");
+        assert!(cx.classes_are_stale_for_testing(el));
+        assert!(cx.has_class_without_alloc(el, item, item, Some("item"), item_addr, false));
+        assert!(cx.has_class_without_alloc(el, item, item, None, 0, false));
+        assert!(!cx.has_class_without_alloc(el, big, big_lower, Some("Big"), big_addr, false));
+        assert!(cx.classes_are_stale_for_testing(el));
+
+        // Multi-token + mixed-case class (standards vs quirks ASCII CI), still stale.
+        cx.set_attribute(el, "class", "  a\tb Big  item ");
+        assert!(cx.classes_are_stale_for_testing(el));
+        assert!(cx.has_class_without_alloc(el, big, big_lower, Some("Big"), big_addr, false));
+        assert!(!cx.has_class_without_alloc(el, big_lower, big_lower, Some("big"), 0, false));
+        assert!(cx.has_class_without_alloc(el, big_lower, big_lower, Some("big"), 0, true));
+        assert!(cx.has_class_without_alloc(el, big_lower, big_lower, None, 0, true));
+        assert!(!cx.has_class_without_alloc(el, spaced, spaced, Some("a b"), spaced_addr, false));
+        assert!(cx.classes_are_stale_for_testing(el));
+
+        // Empty `class=""` returns false while remaining stale.
+        cx.set_attribute(el, "class", "");
+        assert!(!cx.has_class_without_alloc(el, item, item, Some("item"), item_addr, false));
+        assert!(cx.classes_are_stale_for_testing(el));
+
+        // Once `class_names` materializes `ClassList`, `has_class_without_alloc` uses
+        // the cached `NameId` slice in both standards and quirks modes.
+        cx.set_attribute(el, "class", "Big item");
+        assert_eq!(cx.class_names(el).len(), 2);
+        assert!(!cx.classes_are_stale_for_testing(el));
+        assert!(cx.has_class_without_alloc(el, big, big_lower, None, 0, false));
+        assert!(!cx.has_class_without_alloc(el, big_lower, big_lower, None, 0, false));
+        assert!(cx.has_class_without_alloc(el, big_lower, big_lower, None, 0, true));
+        assert!(cx.has_class_without_alloc(el, item, item, None, 0, false));
+    });
+}

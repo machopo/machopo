@@ -368,15 +368,27 @@ impl Element for StyleElement<'_, '_> {
     }
 
     fn has_class(&self, name: &CssIdent, case_sensitivity: CaseSensitivity) -> bool {
-        let classes = self.cx.class_names(self.node);
-        match case_sensitivity {
-            CaseSensitivity::CaseSensitive => self
-                .number(name)
-                .is_some_and(|number| classes.iter().any(|class| class.name == number)),
-            CaseSensitivity::AsciiCaseInsensitive => classes
-                .iter()
-                .any(|class| names::get(class.name).eq_ignore_ascii_case(&name.0)),
+        let ascii_ci = case_sensitivity == CaseSensitivity::AsciiCaseInsensitive;
+        if self.cx.classes_are_stale_for_testing(self.node) {
+            return self
+                .cx
+                .has_class_without_alloc(self.node, 0, 0, Some(&name.0), 0, ascii_ci);
         }
+        let exact = match self.number(name) {
+            Some(n) => n,
+            None if !ascii_ci => return false,
+            None => 0,
+        };
+        let lower = if ascii_ci {
+            match names::find(&name.0.to_ascii_lowercase()) {
+                Some(l) => l,
+                None => return false,
+            }
+        } else {
+            exact
+        };
+        self.cx
+            .has_class_without_alloc(self.node, exact, lower, Some(&name.0), 0, ascii_ci)
     }
 
     fn has_custom_state(&self, _: &CssIdent) -> bool {
@@ -537,12 +549,8 @@ impl MatchElement for DomMatchElement<'_, '_> {
 
     #[inline]
     fn has_class(self, exact: NameId, lower: NameId, ascii_ci: bool) -> bool {
-        let classes = self.cx.class_names(self.node);
-        if ascii_ci {
-            classes.iter().any(|c| c.lower == lower)
-        } else {
-            classes.iter().any(|c| c.name == exact)
-        }
+        self.cx
+            .has_class_without_alloc(self.node, exact, lower, None, 0, ascii_ci)
     }
 
     #[inline]

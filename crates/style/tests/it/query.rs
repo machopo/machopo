@@ -329,3 +329,269 @@ fn a_lazily_written_style_attribute_is_found() {
         assert_eq!(ids(cx, &found), ["p"]);
     });
 }
+
+#[test]
+fn quirks_lone_id_query_first_and_escaped_whitespace_class() {
+    // Quirks mode `querySelector("#q")` must match `<div id=Q>` instead of
+    // short-circuiting to case-sensitive `Cx::element_by_id`.
+    let quirks = Page::parsed("<div id=Q class='a b'></div>");
+    quirks.dom.read(|cx| {
+        let document = quirks.document.get(cx.gc);
+        let first = SelectorQuery::parse("#q")
+            .unwrap()
+            .query_first(cx, document);
+        assert_eq!(ids(cx, &first.into_iter().collect::<Vec<_>>()), ["Q"]);
+        // Escaped whitespace class `.a\ b` must NOT match `class="a b"` via
+        // the single-token interned address fast path (including `matches()`,
+        // which bypasses `subtree_bloom` and tests `Compound::matches` directly).
+        let q = by_id(cx, document, "Q").unwrap();
+        assert!(cx.classes_are_stale_for_testing(q));
+        assert!(
+            SelectorQuery::parse(r".a\ b")
+                .unwrap()
+                .query_all(cx, document)
+                .is_empty()
+        );
+        assert!(!SelectorQuery::parse(r".a\ b").unwrap().matches(cx, q));
+    });
+    drop(quirks);
+    // Standards mode `#q` still rejects `<div id=Q>`.
+    let standards = Page::parsed("<!doctype html><div id=Q class='a b'></div>");
+    standards.dom.read(|cx| {
+        let document = standards.document.get(cx.gc);
+        let q = by_id(cx, document, "Q").unwrap();
+        assert!(
+            SelectorQuery::parse("#q")
+                .unwrap()
+                .query_first(cx, document)
+                .is_none()
+        );
+        assert!(
+            SelectorQuery::parse(r".a\ b")
+                .unwrap()
+                .query_all(cx, document)
+                .is_empty()
+        );
+        assert!(!SelectorQuery::parse(r".a\ b").unwrap().matches(cx, q));
+    });
+}
+
+#[test]
+fn queries_do_not_materialize_stale_class_lists() {
+    // Parsed without running `recalc`, so every element's `ClassList` is stale.
+    let page = Page::parsed(
+        "<!doctype html><div id=root class=wrap><!-- comment -->text\
+         <span id=s1 class=toggle></span>\
+         <span id=s2 class='other toggle'></span>\
+         <span id=s3 class=plain></span></div>",
+    );
+    page.dom.read(|cx| {
+        let document = page.document.get(cx.gc);
+        let s1 = by_id(cx, document, "s1").unwrap();
+        let s2 = by_id(cx, document, "s2").unwrap();
+        let s3 = by_id(cx, document, "s3").unwrap();
+        let root = by_id(cx, document, "root").unwrap();
+        assert!(cx.classes_are_stale_for_testing(s1));
+        assert!(cx.classes_are_stale_for_testing(s2));
+        assert!(cx.classes_are_stale_for_testing(s3));
+        assert!(cx.classes_are_stale_for_testing(root));
+
+        // Single-compound, multi-compound, sibling bytecode, `matches`, and
+        // `closest` must all work without materializing any `ClassList`.
+        let q_single = SelectorQuery::parse(".toggle").unwrap();
+        assert_eq!(ids(cx, &q_single.query_all(cx, document)), ["s1", "s2"]);
+        let q_multi = SelectorQuery::parse(".wrap .toggle").unwrap();
+        assert_eq!(ids(cx, &q_multi.query_all(cx, document)), ["s1", "s2"]);
+        let q_sib = SelectorQuery::parse(".toggle + .toggle").unwrap();
+        assert_eq!(ids(cx, &q_sib.query_all(cx, document)), ["s2"]);
+        assert!(q_single.matches(cx, s1));
+        assert!(!q_single.matches(cx, s3));
+        let q_child = SelectorQuery::parse(".wrap > .toggle").unwrap();
+        assert!(q_child.matches(cx, s2));
+        let q_wrap = SelectorQuery::parse(".wrap").unwrap();
+        assert_eq!(
+            q_wrap.closest(cx, s2).map(|n| ids(cx, &[n])),
+            Some(vec!["root".to_owned()])
+        );
+
+        assert!(cx.classes_are_stale_for_testing(s1));
+        assert!(cx.classes_are_stale_for_testing(s2));
+        assert!(cx.classes_are_stale_for_testing(s3));
+        assert!(cx.classes_are_stale_for_testing(root));
+        assert_eq!(q_sib.fallback_matches_for_testing(), 0);
+        assert_eq!(q_child.fallback_matches_for_testing(), 0);
+    });
+}
+
+#[test]
+fn general_walk_uses_subject_list_bloom_and_pseudo_only_short_circuits() {
+    let Some(_) = style::full_matches_for_testing() else {
+        return;
+    };
+    let mut markup = String::from("<!doctype html><body><div id=big>");
+    for _ in 0..200 {
+        markup.push_str("<!-- c -->text<p><b></b></p>");
+    }
+    markup.push_str("</div><ul id=list><li id=l0 class=a></li>");
+    for index in 1..=5 {
+        markup.push_str(&format!(
+            "<li id=l{index} data-k={index} class='item'></li>"
+        ));
+    }
+    markup.push_str("</ul></body>");
+    let page = Page::new(&markup);
+    page.dom.read(|cx| {
+        let document = page.document.get(cx.gc);
+        let big = by_id(cx, document, "big").unwrap();
+        let run = |root, text: &str| {
+            let before = style::full_matches_for_testing().unwrap();
+            let query = SelectorQuery::parse(text).unwrap();
+            let found = query.query_all(cx, root);
+            assert_eq!(query.fallback_matches_for_testing(), 0);
+            (
+                ids(cx, &found),
+                style::full_matches_for_testing().unwrap() - before,
+            )
+        };
+
+        // Sibling combinator prunes `<div id=big>` using subject `.item` bloom.
+        let (found, fulls) = run(document, "li.item + li.item");
+        assert_eq!(found, ["l2", "l3", "l4", "l5"]);
+        assert!(fulls < 20, "expected bloom pruning, got {fulls}");
+
+        // Sibling combinator where left compound (`.a`) is NOT in subject's subtree.
+        let (found, fulls) = run(document, ".a + .item");
+        assert_eq!(found, ["l1"]);
+        assert!(fulls < 20, "expected bloom pruning, got {fulls}");
+
+        // Multi-selector list sharing `.item` subject bloom prunes `<div id=big>`.
+        let (found, fulls) = run(document, "ul > .item, ol > .item");
+        assert_eq!(found, ["l1", "l2", "l3", "l4", "l5"]);
+        assert!(fulls < 20, "expected bloom pruning, got {fulls}");
+
+        // Disjoint subject classes/attributes must intersect (not union) so
+        // absent branches never cause `<ul id=list>` to be pruned when `.item` matches.
+        let (found, _) = run(
+            document,
+            ".item, .missing1, .missing2, [data-absent-a], [data-absent-b]",
+        );
+        assert_eq!(found, ["l1", "l2", "l3", "l4", "l5"]);
+
+        // Pseudo-element branch is ignored in `list_bloom` intersection.
+        let (found, fulls) = run(document, "p::before, .item");
+        assert_eq!(found, ["l1", "l2", "l3", "l4", "l5"]);
+        assert!(fulls < 20, "expected bloom pruning, got {fulls}");
+
+        // Root bloom early-exit on general walk (`#big` has no `.item`).
+        let (found, fulls) = run(big, "li.item + li.item");
+        assert!(found.is_empty());
+        assert_eq!(fulls, 0);
+
+        // Pseudo-element-only query short-circuits without walking anything.
+        let (found, fulls) = run(document, "p::before, span::selection");
+        assert!(found.is_empty());
+        assert_eq!(fulls, 0);
+        assert!(
+            SelectorQuery::parse("p::before")
+                .unwrap()
+                .query_first(cx, document)
+                .is_none()
+        );
+        assert!(!SelectorQuery::parse("p::before").unwrap().matches(cx, big));
+        assert!(
+            SelectorQuery::parse("p::before")
+                .unwrap()
+                .closest(cx, big)
+                .is_none()
+        );
+    });
+    drop(page);
+
+    // Quirks mode general walk still prunes by attribute bits (`list_bloom.1`)
+    // without falsely pruning mixed-case classes.
+    let mut quirks_markup = String::from("<body><div id=big>");
+    for _ in 0..200 {
+        quirks_markup.push_str("<p><b></b></p>");
+    }
+    quirks_markup
+        .push_str("</div><ul><li class=A></li><li id=hit class=Item data-k=1></li></ul></body>");
+    let quirks = Page::new(&quirks_markup);
+    quirks.dom.read(|cx| {
+        let document = quirks.document.get(cx.gc);
+        let before = style::full_matches_for_testing().unwrap();
+        let found = SelectorQuery::parse(".a + .item[data-k='1']")
+            .unwrap()
+            .query_all(cx, document);
+        let fulls = style::full_matches_for_testing().unwrap() - before;
+        assert_eq!(ids(cx, &found), ["hit"]);
+        assert!(
+            fulls < 20,
+            "expected quirks attr bloom pruning, got {fulls}"
+        );
+    });
+}
+
+#[test]
+fn bytecode_matches_closest_and_complex_queries_zero_fallback() {
+    let mut page = Page::new(
+        "<!doctype html><div id=outer class=card data-role='Main' lang=en-US dir=rtl>\
+         <section id=mid><p id=p1 class='row hit'><span id=s1></span></p>\
+         <p id=p2 class='row hit'><b id=b1></b></p></section></div>",
+    );
+    page.with("p2", |cx, p2| {
+        cx.set_forced_pseudo_classes(p2, dom::ForcedPseudoClasses::from_names(["hover"]));
+    });
+    page.dom.read(|cx| {
+        let document = page.document.get(cx.gc);
+        let outer = by_id(cx, document, "outer").unwrap();
+        let p2 = by_id(cx, document, "p2").unwrap();
+        let b1 = by_id(cx, document, "b1").unwrap();
+
+        // Single-compound `matches` and `closest` fast paths (id, tag, attr, CI attr).
+        assert!(SelectorQuery::parse("#outer").unwrap().matches(cx, outer));
+        assert!(!SelectorQuery::parse("#other").unwrap().matches(cx, outer));
+        assert!(
+            SelectorQuery::parse("[data-role='Main']")
+                .unwrap()
+                .matches(cx, outer)
+        );
+        assert!(
+            SelectorQuery::parse("[data-role='main' i]")
+                .unwrap()
+                .matches(cx, outer)
+        );
+        assert_eq!(
+            SelectorQuery::parse("[data-role='Main']")
+                .unwrap()
+                .closest(cx, b1)
+                .map(|n| ids(cx, &[n])),
+            Some(vec!["outer".to_owned()])
+        );
+
+        // Complex bytecode `matches`, `closest`, `:has()`, `:nth-child(of S)`,
+        // `:lang()`, `:dir()`, and DevTools forced `:hover` — including negative
+        // single-compound `full == true` selectors where `Compound::matches`
+        // alone would pass.
+        let q_neg = SelectorQuery::parse("p.row:not(.hit)").unwrap();
+        assert!(!q_neg.matches(cx, p2));
+        assert_eq!(q_neg.fallback_matches_for_testing(), 0);
+        let q_closest_neg = SelectorQuery::parse("div:not(.card)").unwrap();
+        assert!(q_closest_neg.closest(cx, b1).is_none());
+        assert_eq!(q_closest_neg.fallback_matches_for_testing(), 0);
+        let q_complex = SelectorQuery::parse("p:has(> b):nth-child(2 of .hit):hover").unwrap();
+        assert!(q_complex.matches(cx, p2));
+        assert_eq!(q_complex.fallback_matches_for_testing(), 0);
+        let q_lang = SelectorQuery::parse(":lang(en):dir(rtl)").unwrap();
+        assert!(q_lang.matches(cx, b1));
+        assert_eq!(q_lang.fallback_matches_for_testing(), 0);
+        let q_closest = SelectorQuery::parse("section > p:has(> b)").unwrap();
+        assert_eq!(
+            q_closest.closest(cx, b1).map(|n| ids(cx, &[n])),
+            Some(vec!["p2".to_owned()])
+        );
+        assert_eq!(q_closest.fallback_matches_for_testing(), 0);
+        let q_all = SelectorQuery::parse("div:has(b) p:nth-child(2 of .hit)").unwrap();
+        assert_eq!(ids(cx, &q_all.query_all(cx, document)), ["p2"]);
+        assert_eq!(q_all.fallback_matches_for_testing(), 0);
+    });
+}

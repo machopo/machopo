@@ -193,12 +193,12 @@
 3. **2026-12-06（第 1 段 決定 1B 選 1B-a）**：於第 1 段同步導入對標 Blink `StyleRecalcRoot` 之髒節點 LCA（複雜異動保守退回 `document`、debug build 全樹驗證無遺漏），精準消滅 354 次/iter `20–50 µs` 高頻小呼叫掃描頂層寬兄弟清單，並替第 4 段 Pass 1 Invalidation 打底；不選延後處理的 1B-b。
 4. **2026-12-06（第 2 段 決定 2A 選 2A-a）**：建立純 Safe Rust 泛型 `MatchElement`/`MatchSink` trait 與完整平面 Bytecode Selector Matcher（覆蓋雙 `NameId` 整數比對、屬性 interned `value_addr`、全部 26 種非結構偽類、`:not`/`:is`/`:where`、`:nth-*`/`of S`、`:empty`/`:root`、全 4 種 combinator、`:host`/`::slotted`/`::part`/`::selection`、`:has` 與 subject 去重，debug build 保留與 `selectors::matches_selector` 交叉斷言），同時服務單核 `Walk::matching`、第 3 段 `SelectorQuery` 與第 5 段多核 `FlatNode`；不選僅漸進擴充 `EasySelector`、仍殘留 `selectors` crate 開銷與重複 trait 實作的 2A-b。
 5. **2026-12-06（第 2 段 決定 2B 選 2B-a）**：全套落地 `RuleIndex`／`Walk::matching` 桶結構與 UA 規則瘦身——含 `has_attr_selectors` 跳過屬性掃描、`BucketEntry` 熱／冷拆分壓縮（16–24 B 提升 L1 密度）、僅跨非互斥桶規則設 `FLAG_MULTI_SELECTOR`、獨立 pseudo-element 桶與 `::marker` 限定 `ListItem`、`ua.other` 跳過恆假 `:visited` 與延遲 `:focus-visible` 依賴記錄、僅 fallback 才建構 `MatchingContext`；不選保留 40-byte `BucketEntry` 的 2B-b。
+6. **2026-12-06（第 3 段 決定 3A 選 3A-a）**：`SelectorQuery` 全面切入統一 Bytecode Matcher＋`NoopSink`（預編譯 `SelectorList` 進 `BytecodeStore`＋pinned `DomString` 位址、`matches`/`closest` 與一般查詢免建 `SelectorCaches`/`MatchingContext` 與 `&mut dyn FnMut`），補上單 compound 零配置走樹（免 `levels`/`chain` `Vec` 與 `matched_above`）＋ `SmallVec` 堆疊緩衝＋非元素節點跳過 `first_child`、`Compound` interned 位址比對與 `dom::Cx::has_class_without_alloc`（`CLASSES_STALE` 時直接掃描 `class` 屬性免觸發 `make_class_list` 堆配置）；維持 `Node::bloom` 為 32-bit（屬性＋class，守住 `Node` 56 B 與建樹零額外開銷），並在 `SelectorQuery` 側將 bloom 剪枝依 subject 需求位元交集推廣至含 `+`/`~`/偽類與多選擇器清單；不選撐大或加速飽和 `Node::bloom` 的 3A-b，也不選放掉單 compound 與 `make_class_list` 熱點的 3A-c。
 
 ## 待決定
 
-1. **第 3 段（第 3 段前確認）**：**3A**（`SelectorQuery` 接入 Bytecode＋零配置 DOM 查詢＋是否擴充 `subtree_bloom`）。
-3. **第 4 段（第 4 段前確認）**：**4A**（`PinnedRuleIndex`、`NameSnapshot`、`StylePool` 預設執行緒數與 Pass 1／Pass 2 解耦邊界）。
-4. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
+1. **第 4 段（第 4 段前確認）**：**4A**（`PinnedRuleIndex`、`NameSnapshot`、`StylePool` 預設執行緒數與 Pass 1／Pass 2 解耦邊界）。
+2. **第 5 段（第 5 段前確認）**：**5A**（`FlatTree` 平行化門檻、`WORK_UNIT` 大小、大樹基準選用與 L1/L2 合併上限，將於實測時調校）。
 
 ## 之後的可能
 

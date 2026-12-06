@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：Walk／Cascade／動畫膠合層止血與低開銷 `recalc_style`（1A-a、1B-a） | 完成 | 2026-12-06 |
 | 第 2 段：統一純 Safe Rust Bytecode Selector Matcher 與 `Walk::matching`／桶收集瘦身（2A-a、2B-a） | 完成 | 2026-12-06 |
-| 第 3 段：`SelectorQuery` 全面加速 | 待開始 | |
+| 第 3 段：`SelectorQuery` 全面加速（3A-a） | 完成 | 2026-12-06 |
 | 第 4 段：`Sync` 底座、實例擁有 `StylePool` 與 Pass 1／Pass 2 解耦 | 待開始 | |
 | 第 5 段：按需輕量 `FlatTree`（SoA）＋ `rayon` 多核平行 Style ＋ 並發 L1/L2 雙表 MPC | 待開始 | |
 
@@ -22,6 +22,7 @@
 | 第 1 段：`Walk::children_direct`、葉／單一非元素子節點跳過 `StyleBloom::push`/`pop`、`CHILD_HAS_EXPLICIT_INHERITANCE` 懶清除、文件層級活躍動畫旗標與 `Walk::url_context` 借用 | `style::it::recalc::explicit_inheritance_bit_propagates_and_clears_lazily`、`style::it::recalc::leaf_and_single_text_child_elements_clear_text_flags_and_skip_bloom`、`style::it::animations::animated_child_updates_while_non_animated_sibling_stays_fast` 與 `stage1-mutants.toml` |
 | 第 2 段：統一純 Safe Rust Bytecode Selector Matcher（`style::matcher`：`MatchElement`/`MatchSink` trait、12-byte `Op`、`Send + Sync` `BytecodeStore`、全部 27 種 `Component` 與 24 種 `SimplePseudoClass`、interned 位址比對、quirks `:hover`/`:active`、DevTools 強制狀態、`:nth-*`/`of S` 與 `:has()` 跨 `RuleIndex` `store_addr` 隔離快取、無遞迴貪婪 `Descendant` 與深層回溯、`DomMatchElement`/`DomSink` 批次 subject `state_dependencies` 寫回）與 debug 逐筆交叉斷言 | `style::matcher::tests::*`、`style::it::matching::bytecode_*`、`fallback_selectors_for_testing() == 0` 與 `stage2-mutants.toml` |
 | 第 2 段：`RuleIndex` 24-byte `HotEntry`／20-byte `ColdEntry` 冷熱分離、`attrs` 桶（`attr_bits`＋`has_attr_selectors` UA 三屬性快濾）、`marker`（延後至 `display: list-item`）與 `selection` 專桶、`:is()` 標籤聯集與 `:link`/`:any-link` 展開、頂層不可達 `:visited` 剪枝、`eval_covered` 全分支無 fallback、`SkipKey` 跳首指令與精確互斥 `COLD_MULTI_SELECTOR` | `style::rule_index::tests::*`（含 `ua_stylesheet_empties_other_and_uses_only_known_subject_attrs`）、`style::it::matching::*`、`style::it::explain::*` 與 `stage2-mutants.toml` |
+| 第 3 段：`dom::Cx::has_class_without_alloc`（`CLASSES_STALE` 時只讀掃描 `class` 屬性與單 token interned 位址快路徑，免物化 `ClassList`）與 `SelectorQuery` 統一 Bytecode＋`NoopSink` 整合（單 compound 零配置走樹、`SmallVec` 多 compound 走樹、非元素跳過 `first_child`、`Compound` interned 位址比對、subject `list_bloom` 交集剪枝、`never_matches` O(1) 短路、quirks `#id` 修正與 `matches`/`closest` 快路徑） | `dom::it::style::has_class_without_alloc_avoids_materializing_stale_class_list`、`style::it::query::*`（`fallback_matches_for_testing() == 0`）與 `stage3-mutants.toml` |
 
 ## 做過的檢查
 
@@ -76,3 +77,22 @@
   - **20 suite geomean：`0.982`（−1.8%）**（疊加第 1 段對 `main` 之 `0.985`，兩段累計約 **`0.967`（−3.3%）**）；18 項進步、2 項持平於雜訊範圍（`Editor-TipTap` +0.1%、`Editor-CodeMirror` +0.8% 且 95% CI 重疊），0 實質退步。
   - 主要改善：`TodoMVC-Svelte-Complex-DOM` −5.3%（7.5 → 7.1 ms）、`TodoMVC-Lit-Complex-DOM` −3.9%（11.5 → 11.0 ms）、`TodoMVC-Preact-Complex-DOM` −3.7%（8.0 → 7.7 ms）、`TodoMVC-Vue` −2.8%（14.0 → 13.7 ms）、`TodoMVC-WebComponents` −2.4%（12.7 → 12.4 ms）、`NewsSite-Nuxt` −2.2%（40.3 → 39.4 ms）、`TodoMVC-JavaScript-ES5` −2.1%（23.4 → 23.0 ms）、`NewsSite-Next` −2.0%（45.8 → 44.9 ms）、`TodoMVC-React-Redux` −2.0%（19.8 → 19.4 ms）、`TodoMVC-Backbone` −1.8%（14.0 → 13.8 ms）、`TodoMVC-React-Complex-DOM` −1.5%（20.2 → 19.9 ms）、`TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` −1.3%（31.6 → 31.2 ms）、`Charts-observable-plot` −1.2%、`TodoMVC-Angular-Complex-DOM` −1.1%、`React-Stockcharts-SVG` −1.1%、`TodoMVC-jQuery` −0.8%（81.6 → 80.9 ms）、`Charts-chartjs` −0.7%、`Perf-Dashboard` −0.5%。
   - 峰值記憶體：多數持平或微降（−2.4% 至 +1.5%）；`TodoMVC-Angular-Complex-DOM`（+9.8%）與 `Editor-TipTap`（+7.1%）為 V8 GC 觸發時序波動（`RuleIndex` 索引本身僅數十 KB）。
+
+### 2026-12-06（第 3 段：`SelectorQuery` 全面加速）
+
+- **實作摘要**：
+  - `crates/dom/src/style.rs` 新增只讀零配置 `Cx::has_class_without_alloc`：`!CLASSES_STALE` 時直接掃描已快取 `ClassName` 的 `NameId`；`CLASSES_STALE` 時直接借閱 `class` 屬性（非空白單 token 標準模式以 interned `DomString::addr()` O(1) 比對，其餘走 `split_ascii_whitespace()`），不配置 `ClassList` 亦不清除 `CLASSES_STALE`。`crates/style/src/selector.rs` 的 `DomMatchElement::has_class` 與 `StyleElement::has_class` 同步切入，使查詢與 debug 交叉斷言皆不觸發 `make_class_list`。
+  - `crates/style/src/query.rs` 全面切入統一 `BytecodeStore`＋`NoopSink`（預編譯全部非 pseudo-element 選擇器並 pin 字串位址，per-instance `fallback_matches` 驗證零 fallback 且無新增 `thread_local!`）：
+    - 全為 pseudo-element 的查詢清單 O(1) 早退；修正 quirks mode 下 `query_first("#id")` 誤走區分大小寫 `element_by_id` 的既有 bug。
+    - 單 compound 查詢走零配置 `walk_single_compound`（免 `levels`/`chain` `Vec` 與 `matched_above`），多 compound 走 `SmallVec` 堆疊緩衝，全部走樹遇到非元素節點直接跳過不呼 `first_child`；`Compound::matches` 採 `tag → #id (interned addr) → .class (has_class_without_alloc) → [attr=val] (interned addr)` 順序。
+    - 含 `+`/`~`/多選擇器清單的一般走樹以各非 pseudo-element 分支 subject bloom 的交集（`list_bloom`）透過 32-bit `Node::bloom` 剪枝；`matches`/`closest` 單純單 compound 直走 `Compound::matches`，其餘走統一 bytecode＋`NoopSink`（無 `SelectorCaches`／`MatchingContext`／`&mut dyn FnMut`）。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0162-parallel-style-and-selector-matcher/stage3-mutants.toml`）：
+  - 首輪 21 條抓到 15 條，補齊 4 項測試缺口（`matches`/`closest` 單 compound `full == true` 負例、`matches` 逃逸空白 class、`list_bloom` 多分支不交集測試防 6% 32-bit bloom 偶發碰撞），並將 2 條因迴圈內同條件子節點檢查而完全等價的 root-only 早退 mutant 替換為子節點 bloom 剪枝與 `matched_above` mutant 後達成 **21/21（100%）抓到，0 漏**。
+- **靜態檢查與格式**：
+  - `python3 scripts/sanity.py deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`（540 docs）全部通過。
+  - `cargo fmt --check` 通過。
+  - `cargo clippy --workspace --all-targets -- -D warnings` 通過（0 警告）。
+- **測試**：
+  - `cargo test -p dom --test it style::has_class_without_alloc` 與 `cargo test -p style --test it query::`（13/13，零 fallback、零 `ClassList` 物化）全過。
+  - `cargo test --workspace`：前 49 個 suite（5,163 passed）僅在 `shell` 出現與第 1 段相同之既有跨站 iframe 併發時序 flake（`webdriver::frames_of_another_site_are_worked_in`），單獨連跑 3/3 通過；另完整驗證剩餘全部受影響與下游 crate（`style`、`dom`、`dom_api`、`dom_js`、`renderer`、`layout`、`paint`、`browser`、`text`、`ui`、`viz`、`viz_platform`）全數通過、0 失敗。
+  - `python3 scripts/test.py wpt --processes 6 dom/nodes css/selectors`：**15,910 checks**（531 tests / 15,379 subtests；expected 15,882、skipped 28）、**0 非預期**。

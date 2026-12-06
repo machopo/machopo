@@ -592,6 +592,78 @@ impl<'gc> Cx<'_, 'gc> {
             .map_or(&[], |list| list.into_ref().names.get())
     }
 
+    /// Whether `element` has the class `(exact, lower)` without materializing a
+    /// `ClassList` when `CLASSES_STALE` is set (for `SelectorQuery` over freshly
+    /// created or mutated DOM elements that haven't been styled yet).
+    ///
+    /// When `exact_addr != 0` and `!ascii_ci`, the caller guarantees the class
+    /// name contains no ASCII whitespace so a lone-token interned `class`
+    /// attribute matches in O(1) by pointer address.
+    #[inline]
+    pub fn has_class_without_alloc(
+        &self,
+        element: NodeRef<'gc>,
+        exact: NameId,
+        lower: NameId,
+        text: Option<&str>,
+        exact_addr: usize,
+        ascii_ci: bool,
+    ) -> bool {
+        if !self.flag(element, CLASSES_STALE) {
+            let classes = self
+                .existing_element_data(element)
+                .and_then(|data| data.into_ref().classes.get(self.gc))
+                .map_or(&[][..], |list| list.into_ref().names.get());
+            return if ascii_ci {
+                classes.iter().any(|c| c.lower == lower)
+            } else {
+                classes.iter().any(|c| c.name == exact)
+            };
+        }
+        self.has_class_from_attr(element, exact, text, exact_addr, ascii_ci)
+    }
+
+    fn has_class_from_attr(
+        &self,
+        element: NodeRef<'gc>,
+        exact: NameId,
+        text: Option<&str>,
+        exact_addr: usize,
+        ascii_ci: bool,
+    ) -> bool {
+        let Some(value) = self.attribute_value_by_id(element, names::CLASS) else {
+            return false;
+        };
+        let borrowed = value.borrow();
+        if !ascii_ci && exact_addr != 0 && borrowed.addr() == exact_addr {
+            return true;
+        }
+        let raw = borrowed.to_str();
+        if raw.is_empty() {
+            return false;
+        }
+        let looked_up;
+        let wanted = match text {
+            Some(t) => t,
+            None => {
+                looked_up = names::get(exact);
+                &looked_up
+            }
+        };
+        if ascii_ci {
+            raw.split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case(wanted))
+        } else {
+            raw.split_ascii_whitespace().any(|tok| tok == wanted)
+        }
+    }
+
+    /// Whether `element`'s cached `ClassList` is currently stale (for tests).
+    #[doc(hidden)]
+    pub fn classes_are_stale_for_testing(&self, element: NodeRef<'gc>) -> bool {
+        self.flag(element, CLASSES_STALE)
+    }
+
     /// `element`'s `class` attribute changed: its classes are made again
     /// the next time they are asked for (style's), not now, so that a page
     /// that sets `className` and never styles makes none (Blink shares a
