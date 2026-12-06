@@ -428,6 +428,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | WebkitUserModify
         | Hyphens
         | ForcedColorAdjust
+        | ColorScheme
         | WebkitTapHighlightColor
         | CaretColor
         | TextSizeAdjust
@@ -597,6 +598,7 @@ discrete!(
     computed_style::UserModify,
     computed_style::Hyphens,
     computed_style::ForcedColorAdjust,
+    computed_style::ColorScheme,
     computed_style::TextRendering,
     computed_style::FontSmoothing,
     computed_style::Resize,
@@ -2153,6 +2155,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         WebkitUserModify => field!(rare_inherited.user_modify),
         Hyphens => field!(rare_inherited.hyphens),
         ForcedColorAdjust => field!(rare_inherited.forced_color_adjust),
+        ColorScheme => field!(rare_inherited.color_scheme),
         WebkitTapHighlightColor => field!(rare_inherited.tap_highlight_color),
         CaretColor => field!(rare_inherited.caret_color),
         TextSizeAdjust => field!(rare_inherited.text_size_adjust),

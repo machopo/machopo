@@ -49,7 +49,8 @@ pub use crate::animation::{
 pub use crate::color_space::{
     ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, ComputedColor, CssColor,
     ExtendedColor, ExtendedCssColor, HueInterpolationMethod, MISSING_ALPHA, MISSING_C0, MISSING_C1,
-    MISSING_C2, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
+    MISSING_C2, RelativeChannel, RelativeChannelExpr, RelativeColor, RelativeMathFn,
+    RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
     missing_bit, normalize_hue,
 };
 pub use crate::variables::StyleVariables;
@@ -2296,6 +2297,102 @@ pub enum ForcedColorAdjust {
     PreserveParentColor,
 }
 
+/// Resolved color scheme for evaluating `light-dark()` and system colors
+/// (Blink's `mojom::ColorScheme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum UsedColorScheme {
+    #[default]
+    Light = 0,
+    Dark = 1,
+}
+
+/// One token in a non-trivial `color-scheme` list (CSS Color Adjust 1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ColorSchemeToken {
+    Light,
+    Dark,
+    Custom(Box<str>),
+}
+
+/// Heap-allocated token list for `color-scheme` values that contain custom
+/// identifiers, duplicates, or three or more tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColorSchemeList {
+    pub tokens: Box<[ColorSchemeToken]>,
+    pub only: bool,
+}
+
+/// `color-scheme` (inherited, CSS Color Adjust 1; Blink's `ColorScheme`).
+///
+/// Common keyword combinations stay inline with zero heap allocation; custom
+/// identifiers and duplicate/3+ lists share an `Arc<ColorSchemeList>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum ColorScheme {
+    #[default]
+    Normal,
+    Light {
+        only: bool,
+    },
+    Dark {
+        only: bool,
+    },
+    LightDark {
+        only: bool,
+    },
+    DarkLight {
+        only: bool,
+    },
+    Custom(Arc<ColorSchemeList>),
+}
+
+const _: () = assert!(std::mem::size_of::<ColorScheme>() <= 16);
+
+impl ColorScheme {
+    /// Builds the compact representation for a parsed non-`normal` token list.
+    pub fn from_tokens(tokens: Vec<ColorSchemeToken>, only: bool) -> Self {
+        use ColorSchemeToken::*;
+        match tokens.as_slice() {
+            [Light] => Self::Light { only },
+            [Dark] => Self::Dark { only },
+            [Light, Dark] => Self::LightDark { only },
+            [Dark, Light] => Self::DarkLight { only },
+            _ => Self::Custom(Arc::new(ColorSchemeList {
+                tokens: tokens.into_boxed_slice(),
+                only,
+            })),
+        }
+    }
+
+    /// Resolves the element's used color scheme assuming preferred OS scheme is
+    /// `Light`: `Dark` only when the list includes `dark` and excludes `light`.
+    #[inline]
+    pub fn used(&self) -> UsedColorScheme {
+        match self {
+            Self::Dark { .. } => UsedColorScheme::Dark,
+            Self::Normal | Self::Light { .. } | Self::LightDark { .. } | Self::DarkLight { .. } => {
+                UsedColorScheme::Light
+            }
+            Self::Custom(list) => {
+                let mut has_light = false;
+                let mut has_dark = false;
+                for token in &list.tokens {
+                    match token {
+                        ColorSchemeToken::Light => has_light = true,
+                        ColorSchemeToken::Dark => has_dark = true,
+                        ColorSchemeToken::Custom(_) => {}
+                    }
+                }
+                if has_dark && !has_light {
+                    UsedColorScheme::Dark
+                } else {
+                    UsedColorScheme::Light
+                }
+            }
+        }
+    }
+}
+
 /// `text-size-adjust` (inherited): how a mobile browser may enlarge the
 /// text. machopo doesn't: parsed only.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2986,6 +3083,7 @@ pub struct RareInherited {
     pub user_modify: UserModify,
     pub hyphens: Hyphens,
     pub forced_color_adjust: ForcedColorAdjust,
+    pub color_scheme: ColorScheme,
     pub tap_highlight_color: StyleColor,
     pub text_size_adjust: TextSizeAdjust,
     pub cursor: Cursor,
@@ -3411,6 +3509,7 @@ impl ComputedStyle {
                 user_modify: UserModify::ReadOnly,
                 hyphens: Hyphens::Manual,
                 forced_color_adjust: ForcedColorAdjust::Auto,
+                color_scheme: ColorScheme::Normal,
                 // Chrome's `LayoutTheme::TapHighlightColor`.
                 tap_highlight_color: StyleColor::Rgba(Color::rgba(0, 0, 0, 46)),
                 text_size_adjust: TextSizeAdjust::Auto,
@@ -3757,7 +3856,8 @@ impl ComputedStyle {
             | u64::from(self.visibility as u8).wrapping_shl(24)
             | u64::from(self.pointer_events as u8).wrapping_shl(28)
             | u64::from(self.rare_inherited.direction as u8).wrapping_shl(32)
-            | u64::from(self.inside_blocking_wheel_event_handler).wrapping_shl(36);
+            | u64::from(self.inside_blocking_wheel_event_handler).wrapping_shl(36)
+            | u64::from(self.used_color_scheme() as u8).wrapping_shl(37);
         hasher.write_u64(word1);
         hasher.write_u64(word2);
         hasher.write_u64(word3);
@@ -3780,6 +3880,13 @@ impl ComputedStyle {
     /// like) map by; the one place either asks.
     pub fn writing_direction(&self) -> WritingDirectionMode {
         WritingDirectionMode::new(WritingMode::HorizontalTb, self.rare_inherited.direction)
+    }
+
+    /// Resolved color scheme (`Light` or `Dark`) from the inherited
+    /// `color-scheme` property, with preferred color scheme fixed to `Light`.
+    #[inline]
+    pub fn used_color_scheme(&self) -> UsedColorScheme {
+        self.rare_inherited.color_scheme.used()
     }
 
     /// Whether this element's box is a stacking context (no positioning

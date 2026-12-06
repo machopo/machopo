@@ -2801,3 +2801,251 @@ fn color_mix_inheritance_selection_gradient_mpc_and_parallel_parity() {
         );
     }
 }
+
+#[test]
+fn color_scheme_light_dark_and_relative_colors_cascade() {
+    use style::StylePool;
+
+    // 1. `color-scheme` parsing/serialization (`only` serialized last, `none`
+    //    allowed as custom ident, invalid keywords rejected, case preserved).
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           #cs0 { color-scheme: normal; }\
+           #cs1 { color-scheme: only dark; }\
+           #cs2 { color-scheme: dark only; }\
+           #cs3 { color-scheme: light dark only; }\
+           #cs4 { color-scheme: MyScheme dark; }\
+           #cs5 { color-scheme: none; }\
+           #bad1 { color-scheme: dark; color-scheme: light only dark; }\
+           #bad2 { color-scheme: dark; color-scheme: only dark only; }\
+           #bad3 { color-scheme: dark; color-scheme: normal dark; }\
+           #bad4 { color-scheme: dark; color-scheme: default; }\
+         </style>\
+         <div id=cs0></div><div id=cs1></div><div id=cs2></div><div id=cs3></div>\
+         <div id=cs4></div><div id=cs5></div>\
+         <div id=bad1></div><div id=bad2></div><div id=bad3></div><div id=bad4></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs0"), "color-scheme").as_deref(),
+        Some("normal")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs1"), "color-scheme").as_deref(),
+        Some("dark only")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs2"), "color-scheme").as_deref(),
+        Some("dark only")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs3"), "color-scheme").as_deref(),
+        Some("light dark only")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs4"), "color-scheme").as_deref(),
+        Some("MyScheme dark")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cs5"), "color-scheme").as_deref(),
+        Some("none")
+    );
+    for bad in ["bad1", "bad2", "bad3", "bad4"] {
+        assert_eq!(
+            css::computed_value(&page.style(bad), "color-scheme").as_deref(),
+            Some("dark"),
+            "{bad}"
+        );
+    }
+    drop(page);
+
+    // 2. Pass 1 `color-scheme` declaration-order independence, `light-dark()`
+    //    `currentcolor` on `color`, and inheritance of resolved absolute color.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           #order { background-color: light-dark(rgb(10, 20, 30), rgb(40, 50, 60)); color-scheme: dark; }\
+           #imp { background-color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)); color-scheme: light; color-scheme: dark !important; }\
+           #p { color: rgb(7, 8, 9); color-scheme: dark; }\
+           #cc { color: light-dark(rgb(255, 0, 0), currentcolor); }\
+           #parent_ld { color-scheme: dark; color: light-dark(rgb(11, 22, 33), rgb(44, 55, 66)); }\
+           #child_light { color-scheme: light; }\
+         </style>\
+         <div id=order></div>\
+         <div id=imp></div>\
+         <div id=p><span id=cc></span></div>\
+         <div id=parent_ld><span id=child_light></span></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("order"), "background-color").as_deref(),
+        Some("rgb(40, 50, 60)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("imp"), "background-color").as_deref(),
+        Some("rgb(4, 5, 6)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cc"), "color").as_deref(),
+        Some("rgb(7, 8, 9)")
+    );
+    // `light-dark()` computes to an absolute color before inheritance.
+    assert_eq!(
+        css::computed_value(&page.style("child_light"), "color").as_deref(),
+        Some("rgb(44, 55, 66)")
+    );
+    drop(page);
+
+    // 3. Root `html` `CanvasText` and dark-mode `<a href>` `LinkText` consistency.
+    let mut dark_page = Page::new(
+        "<!DOCTYPE html><html id=root style='color-scheme: dark'><body>\
+         <a id=lnk href='#'>x</a>\
+         <span id=ct style='color: CanvasText'></span>\
+         <span id=lt style='color: LinkText'></span>\
+         </body></html>",
+    );
+    assert_eq!(
+        css::computed_value(&dark_page.style("root"), "color"),
+        css::computed_value(&dark_page.style("ct"), "color")
+    );
+    assert_eq!(
+        css::computed_value(&dark_page.style("root"), "color").as_deref(),
+        Some("rgb(255, 255, 255)")
+    );
+    assert_eq!(
+        css::computed_value(&dark_page.style("lnk"), "color"),
+        css::computed_value(&dark_page.style("lt"), "color")
+    );
+    assert_eq!(
+        css::computed_value(&dark_page.style("lnk"), "color").as_deref(),
+        Some("rgb(158, 158, 255)")
+    );
+    drop(dark_page);
+
+    // 4. Deferred relative `currentcolor` inheritance tracks child's own `color`.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           #outer { color: rgb(255, 0, 0); background-color: rgb(from currentcolor g r b); }\
+           #inner { color: rgb(0, 0, 255); background-color: inherit; }\
+         </style>\
+         <div id=outer><div id=inner></div></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("outer"), "background-color").as_deref(),
+        Some("color(srgb 0 1 0)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("inner"), "background-color").as_deref(),
+        Some("color(srgb 0 0 1)")
+    );
+    drop(page);
+
+    // 5. MPC partial-hit guard: identical non-inherited rules under light vs
+    //    dark parents (both with and without an inherited declaration) must not
+    //    reuse each other's cached `light-dark()` / system-color result.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           .light { color-scheme: light; }\
+           .dark { color-scheme: dark; }\
+           .chip { background-color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)); }\
+           .chip-inh { letter-spacing: 1px; background-color: light-dark(rgb(10, 20, 30), rgb(40, 50, 60)); }\
+           .sys { background-color: Canvas; }\
+           .sys-inh { letter-spacing: 2px; background-color: Canvas; }\
+         </style>\
+         <div class=light><span id=cl class=chip></span><span id=cil class=chip-inh></span><span id=sl class=sys></span><span id=sil class=sys-inh></span></div>\
+         <div class=dark><span id=cd class=chip></span><span id=cid class=chip-inh></span><span id=sd class=sys></span><span id=sid class=sys-inh></span></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cl"), "background-color").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cd"), "background-color").as_deref(),
+        Some("rgb(4, 5, 6)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cil"), "background-color").as_deref(),
+        Some("rgb(10, 20, 30)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("cid"), "background-color").as_deref(),
+        Some("rgb(40, 50, 60)")
+    );
+    assert_ne!(
+        css::computed_value(&page.style("sl"), "background-color"),
+        css::computed_value(&page.style("sd"), "background-color")
+    );
+    assert_ne!(
+        css::computed_value(&page.style("sil"), "background-color"),
+        css::computed_value(&page.style("sid"), "background-color")
+    );
+    drop(page);
+
+    // 6. `em` and `vw` inside relative `currentcolor` `calc()` track dependencies.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           #rel_em { font-size: 20px; color: rgb(0, 0, 0); background-color: color(from currentcolor srgb calc(r + 0.5 + 0.25 * sign(1em - 15px)) 0 0); }\
+           #rel_vw { color: rgb(0, 0, 0); background-color: color(from currentcolor srgb calc(r + 0.5 + 0.25 * sign(1vw - 8px)) 0 0); }\
+         </style>\
+         <div id=rel_em></div><div id=rel_vw></div>",
+    );
+    assert_eq!(
+        css::computed_value(&page.style("rel_em"), "background-color").as_deref(),
+        Some("color(srgb 0.75 0 0)")
+    );
+    assert!(page.set_viewport(gfx::SizeF::new(1000.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("rel_vw"), "background-color").as_deref(),
+        Some("color(srgb 0.75 0 0)")
+    );
+    assert!(page.set_viewport(gfx::SizeF::new(400.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("rel_vw"), "background-color").as_deref(),
+        Some("color(srgb 0.25 0 0)")
+    );
+    drop(page);
+
+    // 7. 4-thread parallel parity across 420 elements with `color-scheme`,
+    //    `light-dark()`, system colors, and relative `currentcolor`.
+    let mut html = String::from(
+        "<!DOCTYPE html><style>\
+           .s0 { color-scheme: light; color: CanvasText; background-color: light-dark(rgb(12, 34, 56), rgb(65, 43, 21)); }\
+           .s1 { color-scheme: dark; color: LinkText; background-color: light-dark(rgb(12, 34, 56), rgb(65, 43, 21)); }\
+           .s2 { color-scheme: dark; color: rgb(255, 128, 0); background-color: oklch(from currentcolor calc(l * 0.5) c h); }\
+         </style><div>",
+    );
+    for i in 0..420 {
+        html.push_str(&format!("<span id=r{i} class=s{}></span>", i % 3));
+    }
+    html.push_str("</div>");
+    let mut serial = Page::new(&html);
+    let expected: Vec<(String, String, String)> = (0..420)
+        .map(|i| {
+            let st = serial.style(&format!("r{i}"));
+            (
+                css::computed_value(&st, "color-scheme").unwrap(),
+                css::computed_value(&st, "color").unwrap(),
+                css::computed_value(&st, "background-color").unwrap(),
+            )
+        })
+        .collect();
+    drop(serial);
+
+    let mut parallel = Page::parsed(&html);
+    parallel.engine.set_pool(Some(Arc::new(StylePool::new(4))));
+    parallel.restyle();
+    for (i, (exp_cs, exp_c, exp_bg)) in expected.iter().enumerate() {
+        let st = parallel.style(&format!("r{i}"));
+        assert_eq!(
+            css::computed_value(&st, "color-scheme").as_deref(),
+            Some(exp_cs.as_str())
+        );
+        assert_eq!(
+            css::computed_value(&st, "color").as_deref(),
+            Some(exp_c.as_str())
+        );
+        assert_eq!(
+            css::computed_value(&st, "background-color").as_deref(),
+            Some(exp_bg.as_str())
+        );
+    }
+}

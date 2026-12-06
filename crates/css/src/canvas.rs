@@ -46,6 +46,8 @@ fn specified_to_canvas_color(
                 viewport: None,
                 system_colors,
                 link_colors: crate::values::TextLinkColors::DEFAULT,
+                color_scheme: computed_style::UsedColorScheme::Light,
+                color_scheme_used: None,
             };
             match ext.compute(&cx) {
                 StyleColor::CurrentColor => CanvasColor::CurrentColor,
@@ -157,6 +159,8 @@ impl SpecifiedCanvasFont {
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: crate::values::TextLinkColors::DEFAULT,
+            color_scheme: computed_style::UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         CanvasFont {
             family: font.family.clone(),
@@ -260,6 +264,8 @@ impl CanvasSpacing {
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: crate::values::TextLinkColors::DEFAULT,
+            color_scheme: computed_style::UsedColorScheme::Light,
+            color_scheme_used: None,
         })
     }
 }

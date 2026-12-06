@@ -239,6 +239,7 @@ pub enum LonghandId {
     WebkitUserModify,
     Hyphens,
     ForcedColorAdjust,
+    ColorScheme,
     WebkitTapHighlightColor,
     CaretColor,
     TextSizeAdjust,
@@ -532,7 +533,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 251] = [
+    pub const ALL: [Self; 252] = [
         Display,
         BoxSizing,
         Position,
@@ -720,6 +721,7 @@ impl LonghandId {
         WebkitUserModify,
         Hyphens,
         ForcedColorAdjust,
+        ColorScheme,
         WebkitTapHighlightColor,
         CaretColor,
         TextSizeAdjust,
@@ -998,6 +1000,7 @@ impl LonghandId {
             "-webkit-user-modify" => WebkitUserModify,
             "hyphens" => Hyphens,
             "forced-color-adjust" => ForcedColorAdjust,
+            "color-scheme" => ColorScheme,
             "-webkit-tap-highlight-color" => WebkitTapHighlightColor,
             "caret-color" => CaretColor,
             "text-size-adjust" | "-webkit-text-size-adjust" => TextSizeAdjust,
@@ -1256,6 +1259,7 @@ impl LonghandId {
             WebkitUserModify => "-webkit-user-modify",
             Hyphens => "hyphens",
             ForcedColorAdjust => "forced-color-adjust",
+            ColorScheme => "color-scheme",
             WebkitTapHighlightColor => "-webkit-tap-highlight-color",
             CaretColor => "caret-color",
             TextSizeAdjust => "text-size-adjust",
@@ -1717,6 +1721,7 @@ impl LonghandId {
                 | WebkitUserModify
                 | Hyphens
                 | ForcedColorAdjust
+                | ColorScheme
                 | WebkitTapHighlightColor
                 | CaretColor
                 | TextSizeAdjust
@@ -2374,6 +2379,7 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
+            ColorScheme => Value::ColorScheme(parse_color_scheme(input)?),
             TextSizeAdjust => Value::TextSizeAdjust(parse_text_size_adjust(input)?),
             TextRendering => Value::TextRendering(parse_keyword(input, |k| {
                 use computed_style::TextRendering::*;
@@ -2533,6 +2539,62 @@ pub enum SpecifiedTextSizeAdjust {
     None,
     /// Non-negative; a math function's, as computed.
     Percent(f32),
+}
+
+/// Parses `color-scheme`: `normal | [ light | dark | <custom-ident> ]+ && only?`
+/// (CSS Color Adjust 1). `only` may appear at most once, either before or after
+/// the entire token sequence; reserved and CSS-wide keywords are excluded from
+/// `<custom-ident>` (`none` is permitted).
+fn parse_color_scheme<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, computed_style::ColorScheme> {
+    use computed_style::{ColorScheme, ColorSchemeToken};
+
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        input.expect_exhausted()?;
+        return Ok(ColorScheme::Normal);
+    }
+    let leading_only = input.try_parse(|i| i.expect_ident_matching("only")).is_ok();
+    let mut tokens = Vec::new();
+    let mut trailing_only = false;
+    while let Ok(ident) = input.try_parse(|i| i.expect_ident().cloned()) {
+        if ident.eq_ignore_ascii_case("only") {
+            if leading_only || tokens.is_empty() {
+                return Err(input.new_custom_error(()));
+            }
+            trailing_only = true;
+            break;
+        }
+        if ident.eq_ignore_ascii_case("normal")
+            || ident.eq_ignore_ascii_case("default")
+            || ident.eq_ignore_ascii_case("initial")
+            || ident.eq_ignore_ascii_case("inherit")
+            || ident.eq_ignore_ascii_case("unset")
+            || ident.eq_ignore_ascii_case("revert")
+            || ident.eq_ignore_ascii_case("revert-layer")
+        {
+            return Err(input.new_custom_error(()));
+        }
+        let token = if ident.eq_ignore_ascii_case("light") {
+            ColorSchemeToken::Light
+        } else if ident.eq_ignore_ascii_case("dark") {
+            ColorSchemeToken::Dark
+        } else {
+            ColorSchemeToken::Custom(ident.as_ref().into())
+        };
+        tokens.push(token);
+    }
+    if tokens.is_empty() {
+        return Err(input.new_custom_error(()));
+    }
+    input.expect_exhausted()?;
+    Ok(ColorScheme::from_tokens(
+        tokens,
+        leading_only || trailing_only,
+    ))
 }
 
 fn parse_text_size_adjust<'i>(
@@ -3179,6 +3241,7 @@ pub enum Value {
     UserModify(computed_style::UserModify),
     Hyphens(computed_style::Hyphens),
     ForcedColorAdjust(computed_style::ForcedColorAdjust),
+    ColorScheme(computed_style::ColorScheme),
     TextSizeAdjust(SpecifiedTextSizeAdjust),
     TextRendering(computed_style::TextRendering),
     FontSmoothing(computed_style::FontSmoothing),
@@ -5241,6 +5304,11 @@ pub fn apply(
         (ForcedColorAdjust, Value::ForcedColorAdjust(v)) => {
             style.rare_inherited_mut().forced_color_adjust = v
         }
+        (ColorScheme, Value::ColorScheme(v)) => {
+            if style.rare_inherited.color_scheme != v {
+                style.rare_inherited_mut().color_scheme = v;
+            }
+        }
         (WebkitTapHighlightColor, Value::Color(v)) => {
             style.rare_inherited_mut().tap_highlight_color = v.compute(cx)
         }
@@ -5703,6 +5771,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Hyphens => to.rare_inherited_mut().hyphens = from.rare_inherited.hyphens,
         ForcedColorAdjust => {
             to.rare_inherited_mut().forced_color_adjust = from.rare_inherited.forced_color_adjust
+        }
+        ColorScheme => {
+            if to.rare_inherited.color_scheme != from.rare_inherited.color_scheme {
+                to.rare_inherited_mut().color_scheme = from.rare_inherited.color_scheme.clone();
+            }
         }
         WebkitTapHighlightColor => {
             to.rare_inherited_mut().tap_highlight_color =

@@ -36,6 +36,8 @@ pub fn parse_length_px<'i>(
         viewport: Some((viewport, &used)),
         system_colors: &gfx::SystemColors::DEFAULT,
         link_colors: TextLinkColors::DEFAULT,
+        color_scheme: computed_style::UsedColorScheme::Light,
+        color_scheme_used: None,
     };
     // A math function that works out to NaN or an infinity is no size
     // (`calc(0px / 0)`): a source size of it is skipped, as WPT's
@@ -105,6 +107,34 @@ pub struct ComputeContext<'a> {
     pub system_colors: &'a gfx::SystemColors,
     /// What `-webkit-link` and `-webkit-activelink` are: the document's.
     pub link_colors: TextLinkColors,
+    /// The element's resolved `color-scheme` (Blink's `mojom::ColorScheme`),
+    /// selecting light vs dark branches of `light-dark()` and system colors.
+    pub color_scheme: computed_style::UsedColorScheme,
+    /// Set when a non-inherited property reads `color_scheme` (`light-dark()`
+    /// or a scheme-sensitive system color), guarding `MatchedPropertiesCache`
+    /// partial hits.
+    pub color_scheme_used: Option<&'a Cell<bool>>,
+}
+
+impl ComputeContext<'_> {
+    /// Reads the element's used color scheme and records the dependency.
+    #[inline]
+    pub(crate) fn used_color_scheme(&self) -> computed_style::UsedColorScheme {
+        if let Some(used) = self.color_scheme_used {
+            used.set(true);
+        }
+        self.color_scheme
+    }
+
+    /// Returns the active [`gfx::SystemColors`] table for `self.color_scheme`
+    /// and records the color-scheme dependency.
+    #[inline]
+    pub(crate) fn active_system_colors(&self) -> &gfx::SystemColors {
+        match self.used_color_scheme() {
+            computed_style::UsedColorScheme::Light => self.system_colors,
+            computed_style::UsedColorScheme::Dark => &gfx::SystemColors::DARK,
+        }
+    }
 }
 
 /// A document's link colors, which `-webkit-link` and `-webkit-activelink`
@@ -547,11 +577,27 @@ impl SpecifiedColor {
             Self::CurrentColor => StyleColor::CurrentColor,
             Self::Named(named) => StyleColor::Rgba(named.color()),
             Self::Rgba(color) => StyleColor::Rgba(*color),
-            Self::System(SystemColor::WebkitLink) => StyleColor::Rgba(cx.link_colors.link),
-            Self::System(SystemColor::WebkitActiveLink) => {
-                StyleColor::Rgba(cx.link_colors.active_link)
+            Self::System(SystemColor::WebkitLink) => {
+                let color = if cx.used_color_scheme() == computed_style::UsedColorScheme::Dark
+                    && cx.link_colors.link == TextLinkColors::DEFAULT.link
+                {
+                    gfx::SystemColors::DARK.link_text
+                } else {
+                    cx.link_colors.link
+                };
+                StyleColor::Rgba(color)
             }
-            Self::System(system) => StyleColor::Rgba(system.color(cx.system_colors)),
+            Self::System(SystemColor::WebkitActiveLink) => {
+                let color = if cx.used_color_scheme() == computed_style::UsedColorScheme::Dark
+                    && cx.link_colors.active_link == TextLinkColors::DEFAULT.active_link
+                {
+                    gfx::SystemColors::DARK.active_text
+                } else {
+                    cx.link_colors.active_link
+                };
+                StyleColor::Rgba(color)
+            }
+            Self::System(system) => StyleColor::Rgba(system.color(cx.active_system_colors())),
             Self::Extended(color) => color.compute(cx),
         }
     }
@@ -1281,6 +1327,8 @@ mod tests {
             viewport: None,
             system_colors,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: computed_style::UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         match parse(css, parse_color)?.compute(&cx) {
             StyleColor::Rgba(color) => Some(color),
@@ -1439,6 +1487,8 @@ mod tests {
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: computed_style::UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         let px = |css| lp(css, true).map(|v| v.compute(&cx));
         assert_eq!(px("10px"), Some(ComputedLengthPercentage::Px(10.0)));

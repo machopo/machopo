@@ -158,14 +158,40 @@ impl ColorSpace {
         }
     }
 
+    /// The four channel keywords (`[c0, c1, c2, "alpha"]`) exposed inside CSS
+    /// Color 5 relative color syntax (`from <color>`) for this target space.
+    pub const fn relative_channel_names(self) -> [&'static str; 4] {
+        match self {
+            Self::SrgbLegacy
+            | Self::Srgb
+            | Self::SrgbLinear
+            | Self::DisplayP3
+            | Self::DisplayP3Linear
+            | Self::A98Rgb
+            | Self::ProphotoRgb
+            | Self::Rec2020 => ["r", "g", "b", "alpha"],
+            Self::XyzD50 | Self::XyzD65 => ["x", "y", "z", "alpha"],
+            Self::Hsl => ["h", "s", "l", "alpha"],
+            Self::Hwb => ["h", "w", "b", "alpha"],
+            Self::Lab | Self::Oklab => ["l", "a", "b", "alpha"],
+            Self::Lch | Self::Oklch => ["l", "c", "h", "alpha"],
+        }
+    }
+
     /// Analogous component category (CSS Color 4 § 12.2) for missing-component
     /// carry-forward across conversions.
     const fn analogous(self, index: usize) -> Option<Analogous> {
         match (self, index) {
             (_, 3) => Some(Analogous::Alpha),
-            (s, 0) if s.is_rgb() => Some(Analogous::Red),
-            (s, 1) if s.is_rgb() => Some(Analogous::Green),
-            (s, 2) if s.is_rgb() => Some(Analogous::Blue),
+            (s, 0) if s.is_rgb() || matches!(s, Self::XyzD50 | Self::XyzD65) => {
+                Some(Analogous::Red)
+            }
+            (s, 1) if s.is_rgb() || matches!(s, Self::XyzD50 | Self::XyzD65) => {
+                Some(Analogous::Green)
+            }
+            (s, 2) if s.is_rgb() || matches!(s, Self::XyzD50 | Self::XyzD65) => {
+                Some(Analogous::Blue)
+            }
             (Self::Lab | Self::Lch | Self::Oklab | Self::Oklch, 0) | (Self::Hsl, 2) => {
                 Some(Analogous::Lightness)
             }
@@ -299,7 +325,7 @@ impl CssColor {
         if self.space == target {
             return *self;
         }
-        let c = [
+        let mut c = [
             if self.is_missing(0) {
                 0.0
             } else {
@@ -316,6 +342,33 @@ impl CssColor {
                 f64::from(self.components[2])
             },
         ];
+        // Normalize achromatic polar source colors before cross-space
+        // conversion (CSS Color 4 § 4.4 / § 12.1) so near-zero saturation or
+        // chroma snaps cleanly to gray instead of leaking spurious hue/tint.
+        match self.space {
+            ColorSpace::Hsl if c[1].abs() <= HSL_ACHROMATIC_EPS => {
+                c[0] = 0.0;
+                c[1] = 0.0;
+            }
+            ColorSpace::Hwb if c[1] + c[2] >= 100.0 - HWB_ACHROMATIC_EPS => {
+                let sum = c[1] + c[2];
+                let gray = if sum == 0.0 {
+                    0.0
+                } else {
+                    (c[1] / sum) * 100.0
+                };
+                c = [0.0, gray, 100.0 - gray];
+            }
+            ColorSpace::Lch if c[1].abs() <= LAB_ACHROMATIC_EPS => {
+                c[1] = 0.0;
+                c[2] = 0.0;
+            }
+            ColorSpace::Oklch if c[1].abs() <= OKLAB_ACHROMATIC_EPS => {
+                c[1] = 0.0;
+                c[2] = 0.0;
+            }
+            _ => {}
+        }
         let alpha = self.components[3];
 
         let (mut out, mut out_missing) = match (self.space, target) {
@@ -370,23 +423,36 @@ impl CssColor {
         }
         // Carry forward joint analogous sets only when every component in the
         // source set is missing (CSS Color 4 § 12.2):
-        //   - (a, b) in lab/oklab <-> (C, H) in lch/oklch
-        //   - (S, L) in hsl <-> (W, B) in hwb
-        let joint_pair = matches!(
-            (self.space, target),
-            (
-                ColorSpace::Lab | ColorSpace::Oklab,
-                ColorSpace::Lch | ColorSpace::Oklch
-            ) | (
-                ColorSpace::Lch | ColorSpace::Oklch,
-                ColorSpace::Lab | ColorSpace::Oklab
-            ) | (ColorSpace::Hsl, ColorSpace::Hwb)
-                | (ColorSpace::Hwb, ColorSpace::Hsl)
-        );
-        if joint_pair && self.is_missing(1) && self.is_missing(2) {
-            out_missing |= MISSING_C1 | MISSING_C2;
-            out[1] = 0.0;
-            out[2] = 0.0;
+        //   - all 3 color components -> all 3 color components
+        //   - chromaticity: (a, b) in lab/oklab <-> (C, H) in lch/oklch <-> (H, S) in hsl
+        //   - lightness + colorfulness: (L, C) in lch/oklch <-> (S, L) in hsl <-> (W, B) in hwb
+        const MISSING_COLOR: u8 = MISSING_C0 | MISSING_C1 | MISSING_C2;
+        if (self.missing & MISSING_COLOR) == MISSING_COLOR {
+            out_missing |= MISSING_COLOR;
+            out = [0.0; 3];
+        } else {
+            let apply_joint = |src_mask: u8, dst_mask: u8, out: &mut [f64; 3], miss: &mut u8| {
+                if src_mask != 0 && dst_mask != 0 && (self.missing & src_mask) == src_mask {
+                    *miss |= dst_mask;
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        if (dst_mask & missing_bit(i)) != 0 {
+                            *slot = 0.0;
+                        }
+                    }
+                }
+            };
+            apply_joint(
+                chromaticity_mask(self.space),
+                chromaticity_mask(target),
+                &mut out,
+                &mut out_missing,
+            );
+            apply_joint(
+                lightness_chroma_mask(self.space),
+                lightness_chroma_mask(target),
+                &mut out,
+                &mut out_missing,
+            );
         }
         if self.is_missing(3) {
             out_missing |= MISSING_ALPHA;
@@ -494,27 +560,7 @@ impl CssColor {
             }
         }
 
-        // Clamp bounded channels after interpolation (e.g. overshoot easing in
-        // `oklab` clamps L to `[0, 1]` and `lab` clamps L to `[0, 100]`).
-        match space {
-            ColorSpace::Lab | ColorSpace::Lch => {
-                if out_missing & MISSING_C0 == 0 {
-                    out[0] = out[0].clamp(0.0, 100.0);
-                }
-                if space == ColorSpace::Lch && out_missing & MISSING_C1 == 0 {
-                    out[1] = out[1].max(0.0);
-                }
-            }
-            ColorSpace::Oklab | ColorSpace::Oklch => {
-                if out_missing & MISSING_C0 == 0 {
-                    out[0] = out[0].clamp(0.0, 1.0);
-                }
-                if space == ColorSpace::Oklch && out_missing & MISSING_C1 == 0 {
-                    out[1] = out[1].max(0.0);
-                }
-            }
-            _ => {}
-        }
+        clamp_bounded_channels(space, &mut out, out_missing);
 
         out[3] = if out_missing & MISSING_ALPHA != 0 {
             0.0
@@ -551,6 +597,25 @@ impl CssColor {
             return Self::new(space, [0.0; 4], 0);
         };
         let mut acc = first_color.convert(space);
+        if items.len() == 1 {
+            let mut vals = [
+                f64::from(acc.components[0]),
+                f64::from(acc.components[1]),
+                f64::from(acc.components[2]),
+                f64::from(acc.components[3]),
+            ];
+            clamp_bounded_channels(space, &mut vals, acc.missing);
+            acc = Self::new(
+                acc.space,
+                [
+                    f32_from_f64(vals[0]),
+                    f32_from_f64(vals[1]),
+                    f32_from_f64(vals[2]),
+                    acc.components[3],
+                ],
+                acc.missing,
+            );
+        }
         let mut acc_weight = first_weight.clamp(0.0, 100.0);
         for &(color, raw_weight) in &items[1..] {
             let weight = raw_weight.clamp(0.0, 100.0);
@@ -816,11 +881,518 @@ pub fn fill_mix_weights(raw: &[Option<f64>]) -> Vec<f64> {
         .collect()
 }
 
+/// Rounding mode for [`RelativeMathFn::Round`] (CSS Values 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelativeRounding {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
+}
+
+/// Scalar CSS Values 4 math function retained inside an unresolved
+/// [`RelativeColor`] when `origin` references `currentcolor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelativeMathFn {
+    Round(RelativeRounding),
+    Mod,
+    Rem,
+    Abs,
+    Sign,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Pow,
+    Sqrt,
+    Hypot,
+    Log,
+    Exp,
+}
+
+impl RelativeMathFn {
+    /// Applies this math function to evaluated `f64` operands (`angle_arg` is
+    /// `true` when trig inputs are degrees rather than dimensionless radians).
+    pub fn apply(self, angle_arg: bool, values: &[f64]) -> f64 {
+        let a = values[0];
+        let b = values.get(1).copied();
+        let radians = |v: f64| if angle_arg { v.to_radians() } else { v };
+        match self {
+            Self::Round(rounding) => css_round(rounding, a, b.unwrap_or(1.0)),
+            Self::Mod => css_modulus(a, b.unwrap_or(f64::NAN), true),
+            Self::Rem => css_modulus(a, b.unwrap_or(f64::NAN), false),
+            Self::Abs => a.abs(),
+            Self::Sign => {
+                if a == 0.0 || a.is_nan() {
+                    a
+                } else {
+                    a.signum()
+                }
+            }
+            Self::Sin => radians(a).sin(),
+            Self::Cos => radians(a).cos(),
+            Self::Tan => {
+                let degrees = angle_arg.then(|| a.rem_euclid(360.0));
+                if degrees == Some(90.0) {
+                    f64::INFINITY
+                } else if degrees == Some(270.0) {
+                    f64::NEG_INFINITY
+                } else {
+                    radians(a).tan()
+                }
+            }
+            Self::Asin => a.asin().to_degrees(),
+            Self::Acos => a.acos().to_degrees(),
+            Self::Atan => a.atan().to_degrees(),
+            Self::Atan2 => a.atan2(b.unwrap_or(f64::NAN)).to_degrees(),
+            Self::Pow => a.powf(b.unwrap_or(f64::NAN)),
+            Self::Sqrt => a.sqrt(),
+            Self::Hypot => values.iter().fold(0.0, |sum: f64, v| sum.hypot(*v)),
+            Self::Log => match b {
+                Some(base) => a.ln() / base.ln(),
+                None => a.ln(),
+            },
+            Self::Exp => a.exp(),
+        }
+    }
+}
+
+fn css_round(rounding: RelativeRounding, a: f64, b: f64) -> f64 {
+    if a.is_infinite() && b.is_infinite() {
+        return f64::NAN;
+    }
+    if a.is_infinite() {
+        return a;
+    }
+    if b.is_infinite() {
+        let zero = if a.is_sign_negative() { -0.0 } else { 0.0 };
+        return match rounding {
+            RelativeRounding::Up if a > 0.0 => f64::INFINITY,
+            RelativeRounding::Down if a < 0.0 => f64::NEG_INFINITY,
+            _ => zero,
+        };
+    }
+    let b = b.abs();
+    let lower = (a / b).floor() * b;
+    if lower == a {
+        return a;
+    }
+    let upper = lower + b;
+    let rounded = match rounding {
+        RelativeRounding::Up => upper,
+        RelativeRounding::Down => lower,
+        RelativeRounding::ToZero if a < 0.0 => upper,
+        RelativeRounding::ToZero => lower,
+        RelativeRounding::Nearest if a - lower < upper - a => lower,
+        RelativeRounding::Nearest => upper,
+    };
+    if rounded != 0.0 {
+        rounded
+    } else if rounded == upper {
+        -0.0
+    } else {
+        0.0
+    }
+}
+
+fn css_modulus(a: f64, b: f64, floored: bool) -> f64 {
+    if b == 0.0 || a.is_infinite() {
+        return f64::NAN;
+    }
+    if b.is_infinite() {
+        return if floored && a.is_sign_negative() != b.is_sign_negative() {
+            f64::NAN
+        } else {
+            a
+        };
+    }
+    let r = a % b;
+    if !floored {
+        r
+    } else if r == 0.0 {
+        0.0_f64.copysign(b)
+    } else if (r < 0.0) != (b < 0.0) {
+        r + b
+    } else {
+        r
+    }
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Element-independent scalar math tree for a CSS Color 5 relative color
+/// channel (`em`/`vw` units are already folded to `Const` during cascade).
+#[derive(Debug, Clone)]
+pub enum RelativeChannelExpr {
+    Const(f64),
+    /// Origin channel value (`0..=2` target channels, `3` alpha); missing
+    /// components evaluate to `0.0` inside math expressions.
+    Channel(u8),
+    Sum(Box<[Self]>),
+    Product(f64, Box<Self>),
+    Multiply(Box<[Self]>),
+    Divide(Box<[Self; 2]>),
+    Negate(Box<Self>),
+    Min(Box<[Self]>),
+    Max(Box<[Self]>),
+    Clamp(Box<[Self; 3]>),
+    Call {
+        func: RelativeMathFn,
+        angle_arg: bool,
+        args: Box<[Self]>,
+    },
+}
+
+impl RelativeChannelExpr {
+    pub fn eval(&self, channels: [f64; 4]) -> f64 {
+        let nan_min = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 {
+                if a.is_sign_negative() { a } else { b }
+            } else {
+                a.min(b)
+            }
+        };
+        let nan_max = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 {
+                if a.is_sign_positive() { a } else { b }
+            } else {
+                a.max(b)
+            }
+        };
+        match self {
+            Self::Const(v) => *v,
+            Self::Channel(idx) => channels.get(usize::from(*idx)).copied().unwrap_or(0.0),
+            Self::Sum(terms) => terms.iter().map(|t| t.eval(channels)).sum(),
+            Self::Product(k, inner) => k * inner.eval(channels),
+            Self::Multiply(factors) => factors.iter().map(|f| f.eval(channels)).product(),
+            Self::Divide(pair) => pair[0].eval(channels) / pair[1].eval(channels),
+            Self::Negate(inner) => -inner.eval(channels),
+            Self::Min(items) => items
+                .iter()
+                .map(|i| i.eval(channels))
+                .reduce(nan_min)
+                .unwrap_or(f64::NAN),
+            Self::Max(items) => items
+                .iter()
+                .map(|i| i.eval(channels))
+                .reduce(nan_max)
+                .unwrap_or(f64::NAN),
+            Self::Clamp(triple) => {
+                let lo = triple[0].eval(channels);
+                let val = triple[1].eval(channels);
+                let hi = triple[2].eval(channels);
+                nan_max(lo, nan_min(val, hi))
+            }
+            Self::Call {
+                func,
+                angle_arg,
+                args,
+            } => {
+                let vals: Vec<f64> = args.iter().map(|a| a.eval(channels)).collect();
+                func.apply(*angle_arg, &vals)
+            }
+        }
+    }
+}
+
+impl PartialEq for RelativeChannelExpr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => canonical_f64_bits(*a) == canonical_f64_bits(*b),
+            (Self::Channel(a), Self::Channel(b)) => a == b,
+            (Self::Sum(a), Self::Sum(b))
+            | (Self::Multiply(a), Self::Multiply(b))
+            | (Self::Min(a), Self::Min(b))
+            | (Self::Max(a), Self::Max(b)) => a == b,
+            (Self::Product(ka, a), Self::Product(kb, b)) => {
+                canonical_f64_bits(*ka) == canonical_f64_bits(*kb) && a == b
+            }
+            (Self::Divide(a), Self::Divide(b)) => a == b,
+            (Self::Negate(a), Self::Negate(b)) => a == b,
+            (Self::Clamp(a), Self::Clamp(b)) => a == b,
+            (
+                Self::Call {
+                    func: fa,
+                    angle_arg: aa,
+                    args: xa,
+                },
+                Self::Call {
+                    func: fb,
+                    angle_arg: ab,
+                    args: xb,
+                },
+            ) => fa == fb && aa == ab && xa == xb,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RelativeChannelExpr {}
+
+impl Hash for RelativeChannelExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Const(v) => canonical_f64_bits(*v).hash(state),
+            Self::Channel(idx) => idx.hash(state),
+            Self::Sum(items) | Self::Multiply(items) | Self::Min(items) | Self::Max(items) => {
+                items.hash(state);
+            }
+            Self::Product(k, inner) => {
+                canonical_f64_bits(*k).hash(state);
+                inner.hash(state);
+            }
+            Self::Divide(pair) => pair.hash(state),
+            Self::Negate(inner) => inner.hash(state),
+            Self::Clamp(triple) => triple.hash(state),
+            Self::Call {
+                func,
+                angle_arg,
+                args,
+            } => {
+                func.hash(state);
+                angle_arg.hash(state);
+                args.hash(state);
+            }
+        }
+    }
+}
+
+/// One resolved channel slot of a CSS Color 5 relative color.
+#[derive(Debug, Clone)]
+pub enum RelativeChannel {
+    /// Explicit `none` keyword.
+    None,
+    /// Bare origin channel keyword (`0..=2` or `3` for `alpha`): forwards
+    /// `none` missingness when the referenced origin component is missing.
+    Origin(u8),
+    /// Constant numeric value in the target channel's native scale.
+    Const(f64),
+    /// Math expression involving at least one origin channel keyword (missing
+    /// components read as `0.0` and the result is never missing).
+    Expr(RelativeChannelExpr),
+}
+
+impl PartialEq for RelativeChannel {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Origin(a), Self::Origin(b)) => a == b,
+            (Self::Const(a), Self::Const(b)) => canonical_f64_bits(*a) == canonical_f64_bits(*b),
+            (Self::Expr(a), Self::Expr(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RelativeChannel {}
+
+impl Hash for RelativeChannel {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::None => {}
+            Self::Origin(idx) => idx.hash(state),
+            Self::Const(v) => canonical_f64_bits(*v).hash(state),
+            Self::Expr(expr) => expr.hash(state),
+        }
+    }
+}
+
+/// Unresolved computed CSS Color 5 relative color retained when `origin`
+/// references `currentcolor`, so `inherit` tracks the child's own `color`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RelativeColor {
+    /// Target color function space (`ColorSpace::SrgbLegacy` marks `rgb()`/`rgba()`).
+    pub space: ColorSpace,
+    pub origin: StyleColor,
+    /// `[c0, c1, c2, alpha]` (omitted `/ <alpha>` lowers to `Origin(3)`).
+    pub channels: [RelativeChannel; 4],
+}
+
+impl RelativeColor {
+    /// Evaluates a relative color expression against a resolved `origin` color
+    /// per CSS Color 5 § 3 (always returning a modern, unclamped [`CssColor`]).
+    pub fn resolve_from_origin(
+        space: ColorSpace,
+        origin: &CssColor,
+        channels: &[RelativeChannel; 4],
+    ) -> CssColor {
+        let convert_target = if space == ColorSpace::SrgbLegacy {
+            ColorSpace::Srgb
+        } else {
+            space
+        };
+        let converted = origin.convert(convert_target);
+        let scale = if space == ColorSpace::SrgbLegacy {
+            255.0
+        } else {
+            1.0
+        };
+        let mut origin_vals = [0.0f64; 4];
+        for (i, slot) in origin_vals.iter_mut().enumerate() {
+            if !converted.is_missing(i) {
+                let v = f64::from(converted.components[i]);
+                *slot = if i < 3 { v * scale } else { v };
+            }
+        }
+
+        let mut out_missing = 0u8;
+        let mut out = [0.0f64; 4];
+        for i in 0..4 {
+            match &channels[i] {
+                RelativeChannel::None => out_missing |= missing_bit(i),
+                RelativeChannel::Origin(src) => {
+                    let s = usize::from(*src);
+                    if converted.is_missing(s) {
+                        out_missing |= missing_bit(i);
+                    } else {
+                        out[i] = origin_vals[s];
+                    }
+                }
+                RelativeChannel::Const(v) => out[i] = *v,
+                RelativeChannel::Expr(expr) => out[i] = expr.eval(origin_vals),
+            }
+        }
+
+        let alpha = if out_missing & MISSING_ALPHA != 0 || out[3].is_nan() {
+            0.0
+        } else {
+            out[3].clamp(0.0, 1.0)
+        };
+
+        match space {
+            ColorSpace::SrgbLegacy => CssColor::new(
+                ColorSpace::Srgb,
+                [
+                    f32_from_f64(out[0] / 255.0),
+                    f32_from_f64(out[1] / 255.0),
+                    f32_from_f64(out[2] / 255.0),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+            ColorSpace::Hsl => {
+                // Relative `hsl()` leaves `s` and `l` unclamped (CSS Color 5).
+                let c = CssColor::new(
+                    ColorSpace::Hsl,
+                    [
+                        f32_from_f64(normalize_hue(out[0])),
+                        f32_from_f64(out[1]),
+                        f32_from_f64(out[2]),
+                        f32_from_f64(alpha),
+                    ],
+                    out_missing,
+                );
+                if c.missing == 0 {
+                    c.convert(ColorSpace::Srgb)
+                } else {
+                    c
+                }
+            }
+            ColorSpace::Hwb => {
+                // Relative `hwb()` leaves `w` and `b` unclamped (CSS Color 5).
+                let c = CssColor::new(
+                    ColorSpace::Hwb,
+                    [
+                        f32_from_f64(normalize_hue(out[0])),
+                        f32_from_f64(out[1]),
+                        f32_from_f64(out[2]),
+                        f32_from_f64(alpha),
+                    ],
+                    out_missing,
+                );
+                if c.missing == 0 {
+                    c.convert(ColorSpace::Srgb)
+                } else {
+                    c
+                }
+            }
+            ColorSpace::Lab => CssColor::new(
+                ColorSpace::Lab,
+                [
+                    f32_from_f64(out[0].clamp(0.0, 100.0)),
+                    f32_from_f64(out[1]),
+                    f32_from_f64(out[2]),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+            ColorSpace::Lch => CssColor::new(
+                ColorSpace::Lch,
+                [
+                    f32_from_f64(out[0].clamp(0.0, 100.0)),
+                    f32_from_f64(out[1].max(0.0)),
+                    f32_from_f64(normalize_hue(out[2])),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+            ColorSpace::Oklab => CssColor::new(
+                ColorSpace::Oklab,
+                [
+                    f32_from_f64(out[0].clamp(0.0, 1.0)),
+                    f32_from_f64(out[1]),
+                    f32_from_f64(out[2]),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+            ColorSpace::Oklch => CssColor::new(
+                ColorSpace::Oklch,
+                [
+                    f32_from_f64(out[0].clamp(0.0, 1.0)),
+                    f32_from_f64(out[1].max(0.0)),
+                    f32_from_f64(normalize_hue(out[2])),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+            other => CssColor::new(
+                other,
+                [
+                    f32_from_f64(out[0]),
+                    f32_from_f64(out[1]),
+                    f32_from_f64(out[2]),
+                    f32_from_f64(alpha),
+                ],
+                out_missing,
+            ),
+        }
+    }
+
+    pub fn resolve_css(&self, current: &ComputedColor) -> CssColor {
+        let origin = self.origin.resolve_css(current);
+        Self::resolve_from_origin(self.space, &origin, &self.channels)
+    }
+
+    pub fn uses_current_color(&self) -> bool {
+        self.origin.uses_current_color()
+    }
+}
+
 /// Heap-allocated payload for [`StyleColor::Extended`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExtendedColor {
     Css(ExtendedCssColor),
     ColorMix(ColorMix),
+    RelativeColor(Box<RelativeColor>),
 }
 
 impl ExtendedColor {
@@ -828,6 +1400,7 @@ impl ExtendedColor {
         match self {
             Self::Css(ext) => ext.srgb,
             Self::ColorMix(mix) => mix.resolve_css(current).to_srgb_u8(),
+            Self::RelativeColor(rel) => rel.resolve_css(current).to_srgb_u8(),
         }
     }
 
@@ -835,6 +1408,7 @@ impl ExtendedColor {
         match self {
             Self::Css(ext) => ext.color,
             Self::ColorMix(mix) => mix.resolve_css(current),
+            Self::RelativeColor(rel) => rel.resolve_css(current),
         }
     }
 
@@ -842,6 +1416,7 @@ impl ExtendedColor {
         match self {
             Self::Css(_) => false,
             Self::ColorMix(mix) => mix.uses_current_color(),
+            Self::RelativeColor(rel) => rel.uses_current_color(),
         }
     }
 }
@@ -956,13 +1531,56 @@ const D50: [f64; 3] = [0.9642956764295676, 1.0, 0.8251046025104602];
 const LAB_KAPPA: f64 = 24389.0 / 27.0;
 const LAB_EPSILON: f64 = 216.0 / 24389.0;
 
-// Achromatic thresholds for marking hue powerless when converting from a
-// rectangular space to a polar space (CSS Color 4 § 4.4 / Blink `color.cc`).
-const LAB_ACHROMATIC_EPS: f64 = 1e-4;
-const OKLAB_ACHROMATIC_EPS: f64 = 1e-6;
-const HSL_ACHROMATIC_EPS: f64 = 1e-3;
-const HWB_ACHROMATIC_EPS: f64 = 1e-3;
+// Achromatic thresholds for marking hue powerless across color-space
+// conversions (CSS Color 4 § 4.4 reference epsilons with tiny slack so exact
+// threshold literals stored as `f32` in `CssColor` still satisfy `<= eps`).
+const LAB_ACHROMATIC_EPS: f64 = 0.0015 + 1e-9;
+const OKLAB_ACHROMATIC_EPS: f64 = 0.000004;
+const HSL_ACHROMATIC_EPS: f64 = 0.001 + 1e-9;
+const HWB_ACHROMATIC_EPS: f64 = 0.001 + 1e-9;
 const SRGB_ACHROMATIC_EPS: f64 = 1e-6;
+
+const fn chromaticity_mask(space: ColorSpace) -> u8 {
+    match space {
+        ColorSpace::Lab | ColorSpace::Oklab | ColorSpace::Lch | ColorSpace::Oklch => {
+            MISSING_C1 | MISSING_C2
+        }
+        ColorSpace::Hsl => MISSING_C0 | MISSING_C1,
+        _ => 0,
+    }
+}
+
+const fn lightness_chroma_mask(space: ColorSpace) -> u8 {
+    match space {
+        ColorSpace::Lch | ColorSpace::Oklch => MISSING_C0 | MISSING_C1,
+        ColorSpace::Hsl | ColorSpace::Hwb => MISSING_C1 | MISSING_C2,
+        _ => 0,
+    }
+}
+
+/// Clamps bounded channels after interpolation or single-argument `color-mix()`
+/// (e.g. `lab`/`lch` `L` in `[0, 100]`, `oklab`/`oklch` `L` in `[0, 1]`, chroma `>= 0`).
+fn clamp_bounded_channels(space: ColorSpace, out: &mut [f64; 4], missing: u8) {
+    match space {
+        ColorSpace::Lab | ColorSpace::Lch => {
+            if missing & MISSING_C0 == 0 {
+                out[0] = out[0].clamp(0.0, 100.0);
+            }
+            if space == ColorSpace::Lch && missing & MISSING_C1 == 0 {
+                out[1] = out[1].max(0.0);
+            }
+        }
+        ColorSpace::Oklab | ColorSpace::Oklch => {
+            if missing & MISSING_C0 == 0 {
+                out[0] = out[0].clamp(0.0, 1.0);
+            }
+            if space == ColorSpace::Oklch && missing & MISSING_C1 == 0 {
+                out[1] = out[1].max(0.0);
+            }
+        }
+        _ => {}
+    }
+}
 
 const LIN_SRGB_TO_XYZ: [[f64; 3]; 3] = [
     [0.4123907992659595, 0.35758433938387796, 0.1804807884018343],
@@ -1117,9 +1735,6 @@ const OKLAB_TO_LMS: [[f64; 3]; 3] = [
     [1.0, -0.08948417752981182, -1.2914855480194094],
 ];
 
-const REC2020_ALPHA: f64 = 1.09929682680944;
-const REC2020_BETA: f64 = 0.018053968510807;
-
 #[inline]
 fn mul_mat(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
@@ -1180,22 +1795,13 @@ fn lin_to_prophoto(v: f64) -> f64 {
     }
 }
 
+// Display-referred BT.1886 gamma 2.4 transfer curve for `rec2020` (CSS Color 4).
 fn rec2020_to_lin(v: f64) -> f64 {
-    let abs = v.abs();
-    if abs < REC2020_BETA * 4.5 {
-        v / 4.5
-    } else {
-        v.signum() * ((abs + REC2020_ALPHA - 1.0) / REC2020_ALPHA).powf(1.0 / 0.45)
-    }
+    v.signum() * v.abs().powf(2.4)
 }
 
 fn lin_to_rec2020(v: f64) -> f64 {
-    let abs = v.abs();
-    if abs > REC2020_BETA {
-        v.signum() * (REC2020_ALPHA * abs.powf(0.45) - (REC2020_ALPHA - 1.0))
-    } else {
-        4.5 * v
-    }
+    v.signum() * v.abs().powf(1.0 / 2.4)
 }
 
 /// Normalizes a hue angle in degrees to `[0.0, 360.0)`, mapping non-finite
@@ -1257,11 +1863,11 @@ fn srgb_to_hsl(c: [f64; 3]) -> ([f64; 3], u8) {
     }
     let s_pct = s * 100.0;
     let l_pct = l * 100.0;
-    let missing = if s_pct <= HSL_ACHROMATIC_EPS {
+    let (s_pct, missing) = if s_pct <= HSL_ACHROMATIC_EPS {
         h = 0.0;
-        MISSING_C0
+        (0.0, MISSING_C0)
     } else {
-        0
+        (s_pct, 0)
     };
     ([h, s_pct, l_pct], missing)
 }
@@ -1309,7 +1915,7 @@ fn srgb_to_hwb(c: [f64; 3]) -> ([f64; 3], u8) {
 fn rect_to_polar(c: [f64; 3], eps: f64) -> ([f64; 3], u8) {
     let chroma = c[1].hypot(c[2]);
     if chroma <= eps {
-        ([c[0], chroma, 0.0], MISSING_C2)
+        ([c[0], 0.0, 0.0], MISSING_C2)
     } else {
         let hue = normalize_hue(c[2].atan2(c[1]).to_degrees());
         ([c[0], chroma, hue], 0)
@@ -2059,5 +2665,259 @@ mod tests {
         let resolved = m_pos.resolve_computed(&ComputedColor::BLACK).to_css_color();
         approx(resolved.components[0], 1.0, 1e-6);
         approx(resolved.components[3], 0.5, 1e-6);
+    }
+
+    #[test]
+    fn relative_color_resolution_and_missing_components() {
+        // Unclamped relative `rgb()` keeps out-of-gamut channels in `color(srgb ...)`.
+        let red = CssColor::from_legacy_srgb(Color::rgb(255, 0, 0));
+        let rel_rgb = RelativeColor::resolve_from_origin(
+            ColorSpace::SrgbLegacy,
+            &red,
+            &[
+                RelativeChannel::Const(300.0),
+                RelativeChannel::Const(-50.0),
+                RelativeChannel::Origin(0),
+                RelativeChannel::Origin(3),
+            ],
+        );
+        assert_eq!(rel_rgb.space, ColorSpace::Srgb);
+        approx(rel_rgb.components[0], 300.0 / 255.0, 1e-5);
+        approx(rel_rgb.components[1], -50.0 / 255.0, 1e-5);
+        approx(rel_rgb.components[2], 1.0, 1e-6);
+        approx(rel_rgb.components[3], 1.0, 1e-6);
+
+        // Bare `Origin` forwards `none`; `Expr(Channel)` evaluates `none` to `0.0`.
+        let missing_origin = CssColor::new(
+            ColorSpace::Srgb,
+            [0.0, 0.5, 0.25, 0.0],
+            MISSING_C0 | MISSING_ALPHA,
+        );
+        let forwarded = RelativeColor::resolve_from_origin(
+            ColorSpace::Srgb,
+            &missing_origin,
+            &[
+                RelativeChannel::Origin(0),
+                RelativeChannel::Expr(RelativeChannelExpr::Channel(0)),
+                RelativeChannel::Origin(2),
+                RelativeChannel::Origin(3),
+            ],
+        );
+        assert!(forwarded.is_missing(0));
+        assert!(!forwarded.is_missing(1));
+        assert_eq!(forwarded.components[1], 0.0);
+        approx(forwarded.components[2], 0.25, 1e-6);
+        assert!(forwarded.is_missing(3));
+
+        // Relative `hsl()` / `hwb()` convert to `color(srgb ...)` when `missing == 0`,
+        // stay in space with unclamped channels when `missing != 0`.
+        let hsl_full = RelativeColor::resolve_from_origin(
+            ColorSpace::Hsl,
+            &red,
+            &[
+                RelativeChannel::Const(120.0),
+                RelativeChannel::Const(100.0),
+                RelativeChannel::Const(50.0),
+                RelativeChannel::Const(0.5),
+            ],
+        );
+        assert_eq!(hsl_full.space, ColorSpace::Srgb);
+        approx(hsl_full.components[1], 1.0, 1e-6);
+        approx(hsl_full.components[3], 0.5, 1e-6);
+
+        let hsl_miss = RelativeColor::resolve_from_origin(
+            ColorSpace::Hsl,
+            &red,
+            &[
+                RelativeChannel::Origin(0),
+                RelativeChannel::Const(250.0),
+                RelativeChannel::None,
+                RelativeChannel::Const(1.0),
+            ],
+        );
+        assert_eq!(hsl_miss.space, ColorSpace::Hsl);
+        assert!(hsl_miss.is_missing(2));
+        approx(hsl_miss.components[1], 250.0, 1e-5);
+
+        let hwb_miss = RelativeColor::resolve_from_origin(
+            ColorSpace::Hwb,
+            &red,
+            &[
+                RelativeChannel::None,
+                RelativeChannel::Const(10.0),
+                RelativeChannel::Const(20.0),
+                RelativeChannel::Const(1.0),
+            ],
+        );
+        assert_eq!(hwb_miss.space, ColorSpace::Hwb);
+        assert!(hwb_miss.is_missing(0));
+
+        // Canonical `Eq` / `Hash` (`-0.0 == +0.0`, `NaN == NaN`) and `RelativeChannelExpr::eval`.
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let ch_neg = RelativeChannel::Const(-0.0);
+        let ch_pos = RelativeChannel::Const(0.0);
+        assert_eq!(ch_neg, ch_pos);
+        assert_eq!(hash_of(&ch_neg), hash_of(&ch_pos));
+        let e_nan_a = RelativeChannelExpr::Const(f64::NAN);
+        let e_nan_b = RelativeChannelExpr::Const(f64::NAN);
+        assert_eq!(e_nan_a, e_nan_b);
+        assert_eq!(hash_of(&e_nan_a), hash_of(&e_nan_b));
+
+        let expr = RelativeChannelExpr::Sum(
+            vec![
+                RelativeChannelExpr::Product(2.0, Box::new(RelativeChannelExpr::Channel(0))),
+                RelativeChannelExpr::Call {
+                    func: RelativeMathFn::Round(RelativeRounding::Up),
+                    angle_arg: false,
+                    args: vec![
+                        RelativeChannelExpr::Const(1.2),
+                        RelativeChannelExpr::Const(0.5),
+                    ]
+                    .into_boxed_slice(),
+                },
+            ]
+            .into_boxed_slice(),
+        );
+        assert!((expr.eval([10.0, 0.0, 0.0, 1.0]) - 21.5).abs() < 1e-12);
+
+        // Deferred `ExtendedColor::RelativeColor` reports `uses_current_color` and resolves.
+        let deferred = StyleColor::Extended(Arc::new(ExtendedColor::RelativeColor(Box::new(
+            RelativeColor {
+                space: ColorSpace::SrgbLegacy,
+                origin: StyleColor::CurrentColor,
+                channels: [
+                    RelativeChannel::Origin(1),
+                    RelativeChannel::Origin(0),
+                    RelativeChannel::Origin(2),
+                    RelativeChannel::Origin(3),
+                ],
+            },
+        ))));
+        assert!(deferred.uses_current_color());
+        let swapped = deferred
+            .resolve_computed(&ComputedColor::Rgba(Color::rgb(255, 0, 128)))
+            .to_css_color();
+        assert_eq!(swapped.space, ColorSpace::Srgb);
+        approx(swapped.components[0], 0.0, 1e-6);
+        approx(swapped.components[1], 1.0, 1e-6);
+        approx(swapped.components[2], 128.0 / 255.0, 1e-5);
+
+        // `rec2020` display-referred gamma 2.4 reference conversions (CSS Color 4).
+        let rec_to_srgb =
+            CssColor::new(ColorSpace::Rec2020, [0.25, 0.5, 0.75, 1.0], 0).convert(ColorSpace::Srgb);
+        approx(rec_to_srgb.components[0], -0.328686, 1e-4);
+        approx(rec_to_srgb.components[1], 0.491201, 1e-4);
+        approx(rec_to_srgb.components[2], 0.761852, 1e-4);
+        let srgb_to_rec =
+            CssColor::new(ColorSpace::Srgb, [0.25, 0.5, 0.75, 1.0], 0).convert(ColorSpace::Rec2020);
+        approx(srgb_to_rec.components[0], 0.420493, 1e-4);
+        approx(srgb_to_rec.components[1], 0.518024, 1e-4);
+        approx(srgb_to_rec.components[2], 0.741381, 1e-4);
+
+        // `xyz` <-> `srgb` analogous missing carry-forward and joint missing sets.
+        let xyz_miss = CssColor::new(
+            ColorSpace::XyzD65,
+            [0.0, 0.5, 0.0, 1.0],
+            MISSING_C0 | MISSING_C2,
+        )
+        .convert(ColorSpace::Srgb);
+        assert!(xyz_miss.is_missing(0) && !xyz_miss.is_missing(1) && xyz_miss.is_missing(2));
+        let lab_chrom = CssColor::new(
+            ColorSpace::Lab,
+            [50.0, 0.0, 0.0, 1.0],
+            MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Hsl);
+        assert!(lab_chrom.is_missing(0) && lab_chrom.is_missing(1) && !lab_chrom.is_missing(2));
+        let hwb_lc = CssColor::new(
+            ColorSpace::Hwb,
+            [180.0, 0.0, 0.0, 1.0],
+            MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Lch);
+        assert!(hwb_lc.is_missing(0) && hwb_lc.is_missing(1) && !hwb_lc.is_missing(2));
+        let rgb_all = CssColor::new(
+            ColorSpace::Srgb,
+            [0.0, 0.0, 0.0, 1.0],
+            MISSING_C0 | MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Lab);
+        assert!(rgb_all.is_missing(0) && rgb_all.is_missing(1) && rgb_all.is_missing(2));
+
+        // Powerless boundary pre-normalization and exact zeroing in `rect_to_polar` / `srgb_to_hsl`.
+        let lch_gray =
+            CssColor::new(ColorSpace::Lch, [20.0, 0.0015, 180.0, 1.0], 0).convert(ColorSpace::Hsl);
+        assert!(lch_gray.is_missing(0));
+        assert_eq!(lch_gray.components[1], 0.0);
+        let lch_color =
+            CssColor::new(ColorSpace::Lch, [20.0, 0.00151, 180.0, 1.0], 0).convert(ColorSpace::Hsl);
+        assert!(!lch_color.is_missing(0));
+
+        let ok_gray = CssColor::new(ColorSpace::Oklch, [0.2, 0.000004, 180.0, 1.0], 0)
+            .convert(ColorSpace::Hsl);
+        assert!(ok_gray.is_missing(0));
+        let ok_color = CssColor::new(ColorSpace::Oklch, [0.2, 0.0000041, 180.0, 1.0], 0)
+            .convert(ColorSpace::Hsl);
+        assert!(!ok_color.is_missing(0));
+
+        // Negative saturation in `hsl` is out-of-gamut, NOT powerless.
+        let neg_sat =
+            CssColor::new(ColorSpace::Hsl, [0.0, -50.0, 50.0, 1.0], 0).convert(ColorSpace::Srgb);
+        approx(neg_sat.components[0], 0.25, 1e-5);
+        approx(neg_sat.components[1], 0.75, 1e-5);
+
+        // `rect_to_polar` zeros tiny chroma dust instead of emitting `5.55e-14`.
+        let lch_from_gray =
+            CssColor::new(ColorSpace::Hsl, [180.0, 0.0, 50.0, 1.0], 0).convert(ColorSpace::Lch);
+        assert!(lch_from_gray.is_missing(2));
+        assert_eq!(lch_from_gray.components[1], 0.0);
+
+        // Single-argument `color-mix()` clamps negative converted `L` to `0.0`.
+        let single_lch = CssColor::mix(
+            ColorSpace::Lch,
+            HueInterpolationMethod::Shorter,
+            &[(
+                CssColor::new(ColorSpace::Oklch, [0.0, 0.2, 0.0, 1.0], 0),
+                100.0,
+            )],
+        );
+        assert_eq!(single_lch.components[0], 0.0);
+
+        // `ColorScheme::from_tokens` compact variants and `used()` selection.
+        use crate::{ColorScheme, ColorSchemeToken as T, UsedColorScheme};
+        assert_eq!(ColorScheme::Normal.used(), UsedColorScheme::Light);
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Light], false).used(),
+            UsedColorScheme::Light
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Dark], true).used(),
+            UsedColorScheme::Dark
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Light, T::Dark], false).used(),
+            UsedColorScheme::Light
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Dark, T::Light], false).used(),
+            UsedColorScheme::Light
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Custom("brand".into()), T::Dark], false).used(),
+            UsedColorScheme::Dark
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Custom("brand".into()), T::Dark, T::Light], false)
+                .used(),
+            UsedColorScheme::Light
+        );
+        assert_eq!(
+            ColorScheme::from_tokens(vec![T::Custom("brand".into())], false).used(),
+            UsedColorScheme::Light
+        );
     }
 }

@@ -71,6 +71,9 @@ pub(crate) enum Node {
     Time(f32),
     /// In dppx.
     Resolution(f32),
+    /// Relative color origin channel keyword (`0..=2` target channels, `3`
+    /// `alpha`), always `Kind::Number` (CSS Color 5 § 3).
+    Channel(u8, &'static str),
     /// Terms, none of them a sum, at most one of each leaf unit.
     Sum(Vec<Node>),
     /// A node that can't take the number in (a math function), times it.
@@ -348,8 +351,19 @@ impl Calc {
         allowed: &[Kind],
         non_negative: bool,
     ) -> ParseResult<'i, Self> {
+        Self::parse_function_with_channels(name, input, allowed, non_negative, None)
+    }
+
+    pub(crate) fn parse_function_with_channels<'i>(
+        name: &str,
+        input: &mut Parser<'i, '_>,
+        allowed: &[Kind],
+        non_negative: bool,
+        channels: Option<&[&'static str; 4]>,
+    ) -> ParseResult<'i, Self> {
         let name = name.to_ascii_lowercase();
-        let (node, kind) = input.parse_nested_block(|input| parse_function_args(&name, input))?;
+        let (node, kind) =
+            input.parse_nested_block(|input| parse_function_args(&name, input, channels))?;
         if !allowed.contains(&kind) {
             return Err(input.new_custom_error(()));
         }
@@ -384,6 +398,31 @@ impl Calc {
         needs_element(&self.node, false)
     }
 
+    /// Lowers this math function into a [`computed_style::RelativeChannel`] by
+    /// resolving any element-dependent units against `cx` (setting `em_used` /
+    /// `viewport`) and converting `Kind::Percent` against `percent_scale`.
+    pub(crate) fn lower_relative(
+        &self,
+        cx: &ComputeContext,
+        percent_scale: f64,
+    ) -> computed_style::RelativeChannel {
+        if !contains_channel(&self.node) {
+            let lin = self.evaluate(cx);
+            let raw = match self.kind {
+                Kind::Percent => f64::from(lin.percent) / 100.0 * percent_scale,
+                _ => f64::from(lin.number),
+            };
+            return computed_style::RelativeChannel::Const(if raw.is_nan() { 0.0 } else { raw });
+        }
+        let expr = lower_node_relative(&self.node, cx);
+        let scaled = if self.kind == Kind::Percent {
+            computed_style::RelativeChannelExpr::Product(percent_scale / 100.0, Box::new(expr))
+        } else {
+            expr
+        };
+        computed_style::RelativeChannel::Expr(scaled)
+    }
+
     /// As CSSOM writes it (css-values-4, "serialize a math function"): a
     /// function at the top as itself. (Chrome 152 writes an `atan2()` there
     /// in a `calc()`; machopo keeps none: an angle is worked out as parsed.)
@@ -416,11 +455,12 @@ fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
 fn parse_function_args<'i>(
     name: &str,
     input: &mut Parser<'i, '_>,
+    channels: Option<&[&'static str; 4]>,
 ) -> ParseResult<'i, (Node, Kind)> {
     match name {
-        "calc" => parse_sum(input),
+        "calc" => parse_sum(input, channels),
         "min" | "max" => {
-            let args = input.parse_comma_separated(parse_sum)?;
+            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
             let kind = same_kind(input, &args)?;
             let nodes = args.into_iter().map(|(node, _)| node).collect();
             let node = if name == "min" {
@@ -431,7 +471,7 @@ fn parse_function_args<'i>(
             Ok((node, kind))
         }
         "clamp" => {
-            let args = input.parse_comma_separated(parse_sum)?;
+            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
             if args.len() != 3 {
                 return invalid(input);
             }
@@ -455,7 +495,7 @@ fn parse_function_args<'i>(
                     Ok(rounding)
                 })
                 .unwrap_or(Rounding::Nearest);
-            let mut args = input.parse_comma_separated(parse_sum)?;
+            let mut args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
             // A number's step is 1 if it isn't given.
             if args.len() == 1 && args[0].1 == Kind::Number {
                 args.push((Node::Number(1.0), Kind::Number));
@@ -482,7 +522,7 @@ fn parse_function_args<'i>(
                 "exp" => (Function::Exp, 1..=1),
                 _ => return invalid(input),
             };
-            let args = input.parse_comma_separated(parse_sum)?;
+            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
             math_function(input, function, args, arity)
         }
     }
@@ -550,8 +590,11 @@ fn same_kind<'i>(input: &Parser<'i, '_>, args: &[(Node, Kind)]) -> ParseResult<'
 
 /// `<calc-sum> = <calc-product> [ [ '+' | '-' ] <calc-product> ]*`, the
 /// operators with white space on both sides.
-fn parse_sum<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)> {
-    let (first, mut kind) = parse_product(input)?;
+fn parse_sum<'i>(
+    input: &mut Parser<'i, '_>,
+    channels: Option<&[&'static str; 4]>,
+) -> ParseResult<'i, (Node, Kind)> {
+    let (first, mut kind) = parse_product(input, channels)?;
     let mut terms = vec![first];
     loop {
         let operator = input.try_parse(|input| {
@@ -567,7 +610,7 @@ fn parse_sum<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)> {
         let Ok(subtract) = operator else {
             break;
         };
-        let (term, term_kind) = parse_product(input)?;
+        let (term, term_kind) = parse_product(input, channels)?;
         kind = match kind.add(term_kind) {
             Some(kind) => kind,
             None => return invalid(input),
@@ -590,8 +633,11 @@ fn negate(node: Node) -> Node {
 
 /// `<calc-product> = <calc-value> [ [ '*' | '/' ] <calc-value> ]*`: one
 /// side of each a number.
-fn parse_product<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)> {
-    let (mut node, mut kind) = parse_value(input)?;
+fn parse_product<'i>(
+    input: &mut Parser<'i, '_>,
+    channels: Option<&[&'static str; 4]>,
+) -> ParseResult<'i, (Node, Kind)> {
+    let (mut node, mut kind) = parse_value(input, channels)?;
     loop {
         let operator = input.try_parse(|input| match input.next()? {
             Token::Delim('*') => Ok(false),
@@ -601,14 +647,21 @@ fn parse_product<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)
         let Ok(divide) = operator else {
             break;
         };
-        let (other, other_kind) = parse_value(input)?;
+        let (other, other_kind) = parse_value(input, channels)?;
         (node, kind) = if divide {
-            // Only by a number: by 0 is ±infinity (or NaN, of 0), as
-            // css-values-4 has it.
-            match other {
-                Node::Number(n) => (scale(node, 1.0 / n), kind),
-                other if other_kind == Kind::Number => {
+            // Division by a number (by 0 is ±infinity or NaN per css-values-4),
+            // or CSS Values 4 typed division of two canonical same-dimension
+            // leaves yielding a dimensionless `<number>` (e.g. `50rad / 50deg`).
+            match (node, other) {
+                (node, Node::Number(n)) => (scale(node, 1.0 / n), kind),
+                (node, other) if other_kind == Kind::Number => {
                     (Node::Divide(Box::new([node, other])), kind)
+                }
+                (Node::Angle(a), Node::Angle(b)) => (Node::Number(a / b), Kind::Number),
+                (Node::Time(a), Node::Time(b)) => (Node::Number(a / b), Kind::Number),
+                (Node::Resolution(a), Node::Resolution(b)) => (Node::Number(a / b), Kind::Number),
+                (Node::Length(a, ua), Node::Length(b, ub)) if ua == ub => {
+                    (Node::Number(a / b), Kind::Number)
                 }
                 _ => return invalid(input),
             }
@@ -636,7 +689,10 @@ fn parse_product<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)
 
 /// A number, a dimension, a percentage, a sum in parentheses, or a math
 /// function.
-fn parse_value<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)> {
+fn parse_value<'i>(
+    input: &mut Parser<'i, '_>,
+    channels: Option<&[&'static str; 4]>,
+) -> ParseResult<'i, (Node, Kind)> {
     let location = input.current_source_location();
     let token = input.next()?.clone();
     Ok(match token {
@@ -660,14 +716,26 @@ fn parse_value<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (Node, Kind)> 
                 return Err(location.new_custom_error(()));
             }
         }
-        Token::ParenthesisBlock => input.parse_nested_block(parse_sum)?,
+        Token::ParenthesisBlock => input.parse_nested_block(|i| parse_sum(i, channels))?,
         Token::Function(ref name) if is_math_function(name) => {
             let name = name.to_ascii_lowercase();
-            input.parse_nested_block(|input| parse_function_args(&name, input))?
+            input.parse_nested_block(|input| parse_function_args(&name, input, channels))?
         }
-        // css-values-4's constants: an infinite or NaN value goes on
-        // through the math, and is clamped once computed.
+        // css-values-4's constants and (inside relative color syntax) origin
+        // channel keywords: all evaluate as dimensionless `<number>`.
         Token::Ident(ref ident) => {
+            if let Some(names) = channels
+                && let Some((idx, &canonical)) = names
+                    .iter()
+                    .enumerate()
+                    .find(|(_, name)| ident.eq_ignore_ascii_case(name))
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "channel index into a 4-element array is always 0..=3"
+                )]
+                return Ok((Node::Channel(idx as u8, canonical), Kind::Number));
+            }
             let value = match_ignore_ascii_case! { ident,
                 "pi" => std::f32::consts::PI,
                 "e" => std::f32::consts::E,
@@ -699,7 +767,12 @@ fn scale(node: Node, k: f32) -> Node {
         Node::Angle(v) => Node::Angle(v * k),
         Node::Time(v) => Node::Time(v * k),
         Node::Resolution(v) => Node::Resolution(v * k),
-        Node::Sum(terms) => Node::Sum(terms.into_iter().map(|t| scale(t, k)).collect()),
+        // Do not distribute non-finite factors (`±infinity`, `NaN`) over a sum:
+        // `(49.44 - l) * infinity` must evaluate the difference first instead
+        // of turning into `infinity - infinity = NaN`.
+        Node::Sum(terms) if k.is_finite() => {
+            Node::Sum(terms.into_iter().map(|t| scale(t, k)).collect())
+        }
         Node::Product(j, node) => product(j * k, *node),
         Node::Multiply(factors) => multiply_all(std::iter::once(Node::Number(k)).chain(factors)),
         Node::Negate(node) => Node::Negate(Box::new(scale(*node, k))),
@@ -892,6 +965,7 @@ fn evaluate(node: &Node, cx: &ComputeContext) -> Linear {
             percent: *v,
             ..Linear::default()
         },
+        Node::Channel(..) => Linear::default(),
         // Clamped once the whole function is worked out, not here.
         Node::Length(v, unit) => Linear {
             px: crate::values::Length::Dimension {
@@ -1128,6 +1202,7 @@ fn write_node(node: &Node, dest: &mut String) {
         | Node::Angle(_)
         | Node::Time(_)
         | Node::Resolution(_) => write_leaf(node, dest),
+        Node::Channel(_, name) => dest.push_str(name),
         Node::Sum(terms) => {
             // A product in a sum in parentheses, as Chrome 152 writes it:
             // `calc(1px + (2 * min(1em, 2px)))`.
@@ -1163,7 +1238,7 @@ fn write_node(node: &Node, dest: &mut String) {
         Node::Product(k, node) => {
             write_calc_number(dest, *k);
             dest.push_str(" * ");
-            write_node(node, dest);
+            write_factor(node, dest);
         }
         Node::Min(nodes) | Node::Max(nodes) => {
             dest.push_str(if matches!(node, Node::Min(_)) {
@@ -1307,14 +1382,121 @@ const NO_ELEMENT: ComputeContext<'static> = ComputeContext {
     viewport: None,
     system_colors: &gfx::SystemColors::DEFAULT,
     link_colors: crate::values::TextLinkColors::DEFAULT,
+    color_scheme: computed_style::UsedColorScheme::Light,
+    color_scheme_used: None,
 };
+
+fn contains_percent(node: &Node) -> bool {
+    match node {
+        Node::Percent(_) => true,
+        Node::Number(_)
+        | Node::Length(..)
+        | Node::Angle(_)
+        | Node::Time(_)
+        | Node::Resolution(_)
+        | Node::Channel(..) => false,
+        Node::Product(_, inner) | Node::Negate(inner) => contains_percent(inner),
+        Node::Sum(nodes)
+        | Node::Min(nodes)
+        | Node::Max(nodes)
+        | Node::Multiply(nodes)
+        | Node::Function(_, _, nodes) => nodes.iter().any(contains_percent),
+        Node::Clamp(nodes) => nodes.iter().any(contains_percent),
+        Node::Divide(parts) => parts.iter().any(contains_percent),
+    }
+}
+
+fn contains_channel(node: &Node) -> bool {
+    match node {
+        Node::Channel(..) => true,
+        Node::Number(_)
+        | Node::Percent(_)
+        | Node::Length(..)
+        | Node::Angle(_)
+        | Node::Time(_)
+        | Node::Resolution(_) => false,
+        Node::Product(_, inner) | Node::Negate(inner) => contains_channel(inner),
+        Node::Sum(nodes)
+        | Node::Min(nodes)
+        | Node::Max(nodes)
+        | Node::Multiply(nodes)
+        | Node::Function(_, _, nodes) => nodes.iter().any(contains_channel),
+        Node::Clamp(nodes) => nodes.iter().any(contains_channel),
+        Node::Divide(parts) => parts.iter().any(contains_channel),
+    }
+}
+
+fn to_relative_math_fn(func: Function) -> computed_style::RelativeMathFn {
+    use computed_style::{RelativeMathFn, RelativeRounding};
+    match func {
+        Function::Round(Rounding::Nearest) => RelativeMathFn::Round(RelativeRounding::Nearest),
+        Function::Round(Rounding::Up) => RelativeMathFn::Round(RelativeRounding::Up),
+        Function::Round(Rounding::Down) => RelativeMathFn::Round(RelativeRounding::Down),
+        Function::Round(Rounding::ToZero) => RelativeMathFn::Round(RelativeRounding::ToZero),
+        Function::Mod => RelativeMathFn::Mod,
+        Function::Rem => RelativeMathFn::Rem,
+        Function::Abs => RelativeMathFn::Abs,
+        Function::Sign => RelativeMathFn::Sign,
+        Function::Sin => RelativeMathFn::Sin,
+        Function::Cos => RelativeMathFn::Cos,
+        Function::Tan => RelativeMathFn::Tan,
+        Function::Asin => RelativeMathFn::Asin,
+        Function::Acos => RelativeMathFn::Acos,
+        Function::Atan => RelativeMathFn::Atan,
+        Function::Atan2 => RelativeMathFn::Atan2,
+        Function::Pow => RelativeMathFn::Pow,
+        Function::Sqrt => RelativeMathFn::Sqrt,
+        Function::Hypot => RelativeMathFn::Hypot,
+        Function::Log => RelativeMathFn::Log,
+        Function::Exp => RelativeMathFn::Exp,
+    }
+}
+
+fn lower_node_relative(node: &Node, cx: &ComputeContext) -> computed_style::RelativeChannelExpr {
+    use computed_style::RelativeChannelExpr as E;
+    if !contains_channel(node) {
+        return E::Const(f64::from(key(evaluate(node, cx))));
+    }
+    match node {
+        Node::Channel(idx, _) => E::Channel(*idx),
+        Node::Sum(terms) => E::Sum(terms.iter().map(|t| lower_node_relative(t, cx)).collect()),
+        Node::Product(k, inner) => {
+            E::Product(f64::from(*k), Box::new(lower_node_relative(inner, cx)))
+        }
+        Node::Multiply(factors) => {
+            E::Multiply(factors.iter().map(|f| lower_node_relative(f, cx)).collect())
+        }
+        Node::Divide(parts) => E::Divide(Box::new([
+            lower_node_relative(&parts[0], cx),
+            lower_node_relative(&parts[1], cx),
+        ])),
+        Node::Negate(inner) => E::Negate(Box::new(lower_node_relative(inner, cx))),
+        Node::Min(items) => E::Min(items.iter().map(|i| lower_node_relative(i, cx)).collect()),
+        Node::Max(items) => E::Max(items.iter().map(|i| lower_node_relative(i, cx)).collect()),
+        Node::Clamp(triple) => E::Clamp(Box::new([
+            lower_node_relative(&triple[0], cx),
+            lower_node_relative(&triple[1], cx),
+            lower_node_relative(&triple[2], cx),
+        ])),
+        Node::Function(func, kind, args) => E::Call {
+            func: to_relative_math_fn(*func),
+            angle_arg: *kind == Kind::Angle,
+            args: args.iter().map(|a| lower_node_relative(a, cx)).collect(),
+        },
+        _ => unreachable!("channel-free nodes returned above"),
+    }
+}
 
 /// Whether working `node` out takes an element: a relative length is in
 /// it, or (if `percentages`) a percentage.
 fn needs_element(node: &Node, percentages: bool) -> bool {
     let any = |nodes: &[Node]| nodes.iter().any(|node| needs_element(node, percentages));
     match node {
-        Node::Number(_) | Node::Angle(_) | Node::Time(_) | Node::Resolution(_) => false,
+        Node::Number(_)
+        | Node::Angle(_)
+        | Node::Time(_)
+        | Node::Resolution(_)
+        | Node::Channel(..) => false,
         Node::Length(_, unit) => *unit != LengthUnit::Px,
         Node::Percent(_) => percentages,
         Node::Product(_, node) | Node::Negate(node) => needs_element(node, percentages),
@@ -1402,7 +1584,31 @@ pub(crate) fn parse_color_calc<'i>(
     if !is_math_function(&name) {
         return Err(input.new_custom_error(()));
     }
-    Calc::parse_function(&name, input, allowed, false)
+    let calc = Calc::parse_function(&name, input, allowed, false)?;
+    // Reject percentages when the target channel has no percentage basis
+    // (e.g. `hsl(calc(sign(50%) * 1deg) 82% 43%)`, CSS Values 4 § 10.6).
+    if !allowed.contains(&Kind::Percent) && contains_percent(&calc.node) {
+        return Err(input.new_custom_error(()));
+    }
+    Ok(calc)
+}
+
+/// A math function inside a CSS Color 5 relative color channel, additionally
+/// accepting the origin color's four dimensionless channel keywords (`channels`).
+pub(crate) fn parse_relative_color_calc<'i>(
+    input: &mut Parser<'i, '_>,
+    allowed: &[Kind],
+    channels: &[&'static str; 4],
+) -> ParseResult<'i, Calc> {
+    let name = input.expect_function()?.clone();
+    if !is_math_function(&name) {
+        return Err(input.new_custom_error(()));
+    }
+    let calc = Calc::parse_function_with_channels(&name, input, allowed, false, Some(channels))?;
+    if !allowed.contains(&Kind::Percent) && contains_percent(&calc.node) {
+        return Err(input.new_custom_error(()));
+    }
+    Ok(calc)
 }
 
 #[cfg(test)]

@@ -558,6 +558,9 @@ css/css-color/parsing/color-computed-hsl.html
 css/css-color/parsing/color-computed-hwb.html
 css/css-color/parsing/color-computed-lab.html
 css/css-color/parsing/color-computed-named-color.html
+css/css-color/parsing/color-computed-none.html
+css/css-color/parsing/color-computed-powerless.html
+css/css-color/parsing/color-computed-relative-color.html
 css/css-color/parsing/color-computed-rgb.html
 css/css-color/parsing/color-computed.html
 css/css-color/parsing/color-invalid-color-function.html
@@ -567,6 +570,7 @@ css/css-color/parsing/color-invalid-hsl.html
 css/css-color/parsing/color-invalid-hwb.html
 css/css-color/parsing/color-invalid-lab.html
 css/css-color/parsing/color-invalid-named-color.html
+css/css-color/parsing/color-invalid-relative-color.html
 css/css-color/parsing/color-invalid-rgb.html
 css/css-color/parsing/color-invalid.html
 css/css-color/parsing/color-mix-out-of-gamut.html
@@ -575,10 +579,16 @@ css/css-color/parsing/color-valid-color-mix-function.html
 css/css-color/parsing/color-valid-hsl.html
 css/css-color/parsing/color-valid-hwb.html
 css/css-color/parsing/color-valid-lab.html
+css/css-color/parsing/color-valid-relative-color-opaque-alpha.html
+css/css-color/parsing/color-valid-relative-color.html
 css/css-color/parsing/color-valid-rgb.html
 css/css-color/parsing/color-valid.html
 css/css-color/parsing/opacity-invalid.html
 css/css-color/parsing/opacity-valid.html
+css/css-color/parsing/relative-color-out-of-gamut.html
+css/css-color-adjust/parsing/color-scheme-computed.html
+css/css-color-adjust/parsing/color-scheme-invalid.html
+css/css-color-adjust/parsing/color-scheme-valid.html
 css/css-display/parsing/display-invalid.html
 css/css-display/parsing/display-valid.html
 css/css-flexbox/parsing/flex-basis-invalid.html
@@ -5347,6 +5357,7 @@ css/css-backgrounds/css3-background-size.html
 css/css-backgrounds/inline-background-rtl-001.html
 css/css-backgrounds/order-of-images.htm
 css/css-backgrounds/subpixel-repeat-no-repeat-mix.html
+css/css-images/gradient/color-scheme-dependent-color-stops.html
 css/css-images/gradient/css-color-4-colors-default-to-oklab-gradient.html
 css/css-images/gradient/gradient-analogous-missing-components-001.html
 css/css-images/gradient/gradient-decreasing-hue-hsl.html
@@ -5365,6 +5376,7 @@ css/css-images/gradient/gradient-single-stop-longer-hue-hsl.html
 css/css-images/gradient/gradient-single-stop-longer-hue-oklch.html
 css/css-images/gradient/gradient-single-stop-none-interpolation.html
 css/css-images/gradient/legacy-color-gradient.html
+css/css-images/gradient/linear-gradient-relative-currentcolor-stop.html
 css/css-images/gradient/oklab-gradient.html
 css/css-images/gradient/repeating-gradient-hsl-and-oklch.html
 css/css-images/gradient/srgb-gradient.html
@@ -5743,6 +5755,10 @@ css/css-ui/appearance-serialization.html
 css/css-ui/appearance-textarea-001.html
 css/css-ui/appearance-textfield-001.html
 css/css-ui/parsing/webkit-appearance-alias.html
+css/css-color/light-dark-basic.html
+css/css-color/light-dark-currentcolor-in-color.html
+css/css-color/light-dark-currentcolor.html
+css/css-color/light-dark-inheritance.html
 css/css-color/parsing/color-valid-system-color.html
 css/css-color/system-color-compute.html
 css/css-color/system-color-consistency.html

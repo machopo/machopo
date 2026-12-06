@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：CSS Color 4 色空間核心、`none`／`calc()`、統一 16 B 顏色結構、動畫插值與 Canvas 接軌（1A-a、1B-b1、1C-a） | 完成 | 2026-12-06 |
 | 第 2 段：漸層 `in <color space>`／單色停點、`color-mix()` 與未解析 `currentcolor` 混合（2A-a、2B-a） | 完成 | 2026-12-07 |
-| 第 3 段：相對顏色 `from <color>`、`color-scheme` 與 `light-dark()` | 待確認選項 | — |
+| 第 3 段：相對顏色 `from <color>`、`color-scheme` 與 `light-dark()`（3A-a） | 完成 | 2026-12-07 |
 
 ## 驗收
 
@@ -21,6 +21,9 @@
 | `color-mix()`（1/2/N 引數、可省略 `in <space>` 預設 `in oklab`、權重補齊／省略與 `calc()` 保留、作者 `hsl()`/`hwb()` 座標保留、joint analogous 缺值 pair 傳遞、zero-alpha premultiplied `0`、未解析 `currentcolor` `ColorMix` 繼承與 Canvas `CanvasColor::Dynamic`）與 `::selection`／`text-shadow` 未裁切 `ComputedColor` 傳遞 | `cargo test -p computed_style -p css -p style -- --quiet`（`computed_style` 17、`css` 49、`style` 18 + 626 passed） |
 | CSS Images 4 漸層 `in <color space> [<hue-method> hue]`（前後置解析、末位序列化、預設 `in srgb`/`in oklab`/`shorter hue` 與雙尺寸 `ellipse` 省略、`xyz`→`xyz-d65`）、單色停點純色繪製（含 `longer hue` 與 `repeating-*`）、目標色空間 color hint、`paint` 端 `f64` 自適應遞迴細分（`SUBDIV_TOL = 0.4/255`、`MAX_SUBDIV_DEPTH = 8`、由下而上共線剪枝、legacy sRGB 0 細分快路徑） | `cargo test -p css --lib background::tests -- --quiet` 與 `cargo test -p paint -- --quiet`（10 + 312 passed） |
 | WPT `color-mix()` 與漸層色彩空間／單色停點（納管 30 支新測試：4 支 `css/css-color/parsing/`、3 支 `css/css-images/parsing/`、23 支 `css/css-images/gradient/` reftest） | `python3 scripts/test.py wpt --processes 8 css/css-color/ css/css-images/ html/canvas/element/fill-and-stroke-styles/ css/css-animations/animate-with-color-mix.html css/css-animations/animate-with-color-mix-2.html css/css-animations/animate-with-background-color-oklch-002.html css/css-transitions/animations/animate-with-color-mix.html css/css-transitions/properties-value-003.html css/css-backgrounds/parsing/background-image-valid.html css/css-backgrounds/parsing/background-image-invalid.html css/css-backgrounds/parsing/background-valid.html css/css-backgrounds/animations/background-image-interpolation.html css/css-lists/parsing/ css/css-masking/animations/ css/css-content/parsing/content-computed.html css/css-ui/parsing/cursor-computed.html` |
+| `color-scheme`（`RareInherited` 內 `<= 16 B` 緊湊列舉、`only` 末位序列化、離散動畫、Pass 1 `apply_color_scheme`、MPC `ENTRY_HAS_NON_INHERITED_COLOR_SCHEME` 守衛、paint-only `StyleDifference`）、`SystemColors::DARK`（含 `html { color: CanvasText }` 與未覆寫 `<body link>`/`alink` 時之深色 `-webkit-link`／`-webkit-activelink`）、`light-dark(<color>, <color>)`（specified 保留雙分支、computed 依 `used_color_scheme` 切換並繼承絕對色） | `cargo test -p computed_style -p css -p style -- --quiet`（`computed_style` 18、`css` 50、`style` 18 + 627 passed） |
+| CSS Color 5 相對顏色語法 `from <color>`（全色空間函式、無因次通道關鍵字於 `calc::Node`、非有限乘數不展開進 `Node::Sum`、同單位除法、`em`/`vw` 依賴追蹤、`<hue>` 缺上下文百分比拒絕、未裁切 `rgb`/`hsl`/`hwb`、`hsl`/`hwb` 含 `none` 保留原空間與 round-trip、bare keyword 傳遞 `none` vs `calc()` 轉 `0`、省略 alpha 繼承來源 alpha 與缺值、顯式 `/ 1` specified 保留、延遲 `ExtendedColor::RelativeColor` 繼承與 Canvas `CanvasColor::Dynamic`、`xyz`↔`rgb` 與完整聯合缺失傳遞、powerless 門檻與歸零、`rec2020` display-referred gamma `2.4`） | `cargo test -p computed_style -p css -p style -- --quiet` 與 4-thread 平行 style 等價（420 元素） |
+| WPT 相對顏色、`color-scheme`、`light-dark()`、`none`／powerless 與 `css-values` 回歸驗證（納管 16 支新測試） | `python3 scripts/test.py wpt --processes 8 css/css-color css/css-color-adjust css/css-images/gradient css/css-animations css/css-pseudo css/css-variables css/css-values html/canvas/element/fill-and-stroke-styles` |
 
 ## 做過的檢查
 
@@ -64,3 +67,25 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`：0 警告通過。
   - `python3 scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
   - `cargo test --workspace --no-fail-fast -- --quiet`：**63 suites：6,362 passed, 0 failed, 1 ignored**。
+
+### 第 3 段（2026-12-07，macOS Apple Silicon）
+
+- **Mutation test**（`python3 scripts/test.py mutate --keep-going rfcs/0166-css-color-4-5/stage3-mutants.toml`，34 個 mutant 覆蓋 `color_space.rs`、`computed_style/src/lib.rs`、`color.rs`、`calc.rs`、`values.rs`、`properties.rs`、`cascade.rs`）：
+  - 首輪 **33 / 34 caught**（74 s），唯一漏掉 `drop parentheses around Sum inside Node::Product serialization`（原測試用 `inf_spec.contains('(')` 被 `lch(`／`calc(` 誤滿足）。
+  - 改為精確比對 `lch(from blue calc(infinity * (49.44 - l)) 0 0)` 後重跑達成 **34 / 34 caught**（68 s）。
+- **實作期間抓到的 bug 與修正**：
+  - `rec2020` transfer curve：WPT `color-computed-relative-color.html` 抓到 2 筆 `rec2020` ↔ `srgb` 差異；依 CSSWG #12574 決議更新為 display-referred BT.1886 gamma `2.4`（`powf(2.4)` / `powf(1.0 / 2.4)`），兩筆誤差分別降至 `0.000002` 與 `0.000000`。
+  - `calc()` 非有限乘數展開與序列化：`scale(Node::Sum, k)` 將 `infinity` 分配進 `(49.44 - l)` 造成 `inf - inf = NaN -> 0`；改為僅在 `k.is_finite()` 時分配，並於 `Node::Product` 序列化改呼叫 `write_factor` 保留括號。
+  - `calc()` 同單位除法：補齊 CSS Values 4 標準同單位葉節點相除（`Angle`/`Time`/`Resolution`/同單位 `Length`）產出無因次 `Kind::Number`，修過 `50rad / (50deg * (180 / pi))`。
+  - `<hue>` 缺上下文百分比：擴大掃描 `css/css-values/percentage-without-context.html` 抓到 `hsl(calc(sign(50%) * 1deg) 82% 43%)` 誤被接受；於 `parse_color_calc` 與 `parse_relative_color_calc` 在 `!allowed.contains(&Kind::Percent)` 時以 `contains_percent` 拒絕。
+  - 深色 `html` 與連結系統色一致性：WPT `system-color-consistency.html` 抓到暗色 `html` 維持 `rgb(0, 0, 0)` 與 `<a href>` 維持 `rgb(0, 0, 238)`；於 `crates/style_resolver/resources/html.css` 新增 `html { color: CanvasText; }`，並讓 `SystemColor::WebkitLink`／`WebkitActiveLink` 在深色且 `link_colors` 等於 `TextLinkColors::DEFAULT` 時回傳 `SystemColors::DARK` 對應色（同時呼叫 `used_color_scheme()` 登記 MPC 依賴）。
+  - CSS Color 4 `none` 類比／聯合缺失傳遞、powerless 門檻與序列化：補齊 `xyz`↔`rgb` 類比對應、全 3 通道缺失傳遞、chromaticity 與 lightness-chroma 聯合缺失傳遞、跨空間轉換前極座標無彩色正規化（`abs()` 保留負飽和度 `hsl` 非無彩色）、`LAB_ACHROMATIC_EPS = 0.0015`／`OKLAB_ACHROMATIC_EPS = 0.000004`、`rect_to_polar` 與 `srgb_to_hsl` 歸零雜訊、單引數 `color-mix()` bounded `L` clamp、非相對 `hsl(... none ...)` 保留未裁切 `s`/`l` 以 round-trip、以及 `write_color_number` 對 `1e-12..1e-4` 改輸出一般小數避免 `e-` 科學記號；一次修完 `color-computed-none.html` 全部 158 筆失敗（678 / 678 全過）與 `color-computed-powerless.html` 112 筆失敗（563 / 570 通過）。
+- **WPT 結果**：
+  - 8 個目錄共 **1,099** 支測試、**21,179** 項檢查（20,080 subtests，涵蓋 `css/css-color`、`css/css-color-adjust`、`css/css-images/gradient`、`css/css-animations`、`css/css-pseudo`、`css/css-variables`、`css/css-values`、`html/canvas/element/fill-and-stroke-styles`）：**Expected 21,168 / Skipped 11 / Unexpected 0**（另首輪亦確認 `css/cssom/`、`css/css-cascade/`、`web-animations/animation-model/animation-types/` 0 回歸）。
+  - 累計轉綠 **75** 項既有失敗檢查（2 test + 73 subtest，橫跨 10 支檔案）：刪除 **9** 份已全數通過的 `.ini`（`color-scheme-no-interpolation.html.ini`、`system-color-support.html.ini`、`animate-with-relative-color.html.ini`、`color-valid.html.ini`、`highlight-styling-004.html.ini`、`registered-property-light-dark.html.ini`、`2d.fillStyle.relativecolor.html.ini`、`2d.fillStyle.relativecolor.currentcolor.html.ini`、`2d.strokeStyle.relativecolor.html.ini`）；精簡 **1** 份 `.ini`（`system-color-compute.html.ini` 移除 13 項，僅留 `computedStyleMap()` 與 `column-rule-color`）；更新 **1** 份註解（`2d.gradient.relativecolor.html.ini`，對齊 CanvasGradient sRGB 插值說明）。
+  - 新納管 **16** 支測試進 `tests/wpt/include.txt`（其中 14 支含 `color-computed-none.html` 678/678 與 `system-color-consistency.html` 零 `.ini` 全過），僅新增 **2** 份最小 `.ini`：`color-computed-relative-color.html.ini`（僅 1 / 1,169：`sibling-index()`）與 `color-computed-powerless.html.ini`（僅 7 / 570：5 筆 17 位數 `display-p3` 邊界值受 `CssColor` `f32` 分量精度影響 + 2 筆單引數 `color-mix()` 上游期待負 `L` 與 round-trip clamp 矛盾）。
+- **格式、Lint、Sanity 與 Workspace 測試**：
+  - `cargo fmt --check`、`git diff --check`：通過。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：0 警告通過。
+  - `python3 scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+  - `cargo test --workspace --no-fail-fast -- --quiet`：**63 suites：6,364 passed, 1 failed, 1 ignored**（唯一失敗為既有不相關的 `shell` `webdriver::frames_of_another_site_are_worked_in` 時序 flake，單獨重跑 `cargo test -p shell --test it webdriver::frames_of_another_site_are_worked_in` 通過，2.39 s）。

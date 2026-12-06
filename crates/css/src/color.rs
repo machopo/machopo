@@ -7,13 +7,13 @@ use std::sync::Arc;
 use base::numerics::{clamp_round, f32_from_f64};
 use computed_style::{
     ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, CssColor, ExtendedColor,
-    HueInterpolationMethod, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, missing_bit,
-    normalize_hue,
+    HueInterpolationMethod, RelativeChannel, RelativeColor, StyleColor, UsedColorScheme,
+    fill_mix_weights, hsl_to_srgb, hwb_to_srgb, missing_bit, normalize_hue,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 use gfx::Color;
 
-use crate::calc::{Calc, Kind, parse_color_calc};
+use crate::calc::{Calc, Kind, parse_color_calc, parse_relative_color_calc};
 use crate::values::{
     ComputeContext, ParseResult, SpecifiedColor, parse_style_color, write_number, write_rgba,
 };
@@ -33,6 +33,158 @@ pub enum ExtendedSpecifiedColor {
     /// CSS Color 5 `color-mix()` (1, 2, or N arguments; optional `in <space>`
     /// defaulting to `in oklab`).
     ColorMix(SpecifiedColorMix),
+    /// CSS Color 5 relative color syntax (`<fn>(from <color> c0 c1 c2 [ / alpha ])`).
+    RelativeColor(Box<SpecifiedRelativeColor>),
+    /// CSS Color 5 `light-dark(<color>, <color>)`.
+    LightDark(Box<SpecifiedLightDark>),
+}
+
+/// CSS Color 5 `light-dark(<color>, <color>)` preserving both branches for
+/// specified-value serialization and element-time selection by `color-scheme`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedLightDark {
+    pub light: SpecifiedColor,
+    pub dark: SpecifiedColor,
+}
+
+/// CSS Color 5 relative color expression preserved for specified-value
+/// serialization (`blink::CSSRelativeColorValue`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedRelativeColor {
+    /// Target color function space (`ColorSpace::SrgbLegacy` marks `rgb()`/`rgba()`).
+    pub space: ColorSpace,
+    pub origin: SpecifiedColor,
+    pub(crate) channels: [RelativeChannelValue; 3],
+    /// `None` when `/ <alpha>` was omitted (inherits origin alpha); `Some` when
+    /// explicitly written (always serialized, even `/ 1`).
+    pub(crate) alpha: Option<RelativeChannelValue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RelativeChannelValue {
+    None,
+    Channel(u8),
+    Number(f32),
+    /// Literal percentage in `0..100` (preserves `%` in specified serialization).
+    Percent(f32),
+    /// Literal angle in canonical degrees (preserves `deg` in specified serialization).
+    Angle(f32),
+    Calc(Calc),
+}
+
+impl RelativeChannelValue {
+    fn lower(&self, cx: &ComputeContext<'_>, percent_scale: f64) -> RelativeChannel {
+        match self {
+            Self::None => RelativeChannel::None,
+            Self::Channel(idx) => RelativeChannel::Origin(*idx),
+            Self::Number(v) | Self::Angle(v) => {
+                let n = f64::from(*v);
+                RelativeChannel::Const(if n.is_nan() { 0.0 } else { n })
+            }
+            Self::Percent(p) => {
+                let n = f64::from(*p) / 100.0 * percent_scale;
+                RelativeChannel::Const(if n.is_nan() { 0.0 } else { n })
+            }
+            Self::Calc(calc) => calc.lower_relative(cx, percent_scale),
+        }
+    }
+
+    fn to_css(&self, names: &[&'static str; 4], dest: &mut String) {
+        match self {
+            Self::None => dest.push_str("none"),
+            Self::Channel(idx) => dest.push_str(names[usize::from(*idx)]),
+            Self::Number(v) => write_color_number(dest, *v),
+            Self::Percent(p) => {
+                write_color_number(dest, *p);
+                dest.push('%');
+            }
+            Self::Angle(deg) => {
+                write_color_number(dest, *deg);
+                dest.push_str("deg");
+            }
+            Self::Calc(calc) => calc.to_css(dest),
+        }
+    }
+}
+
+impl SpecifiedRelativeColor {
+    fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
+        let origin = match &self.origin {
+            SpecifiedColor::Extended(ext) => ext.compute_for_mix(cx),
+            other => other.compute(cx),
+        };
+        let [s0, s1, s2] = percent_scales(self.space);
+        let channels = [
+            self.channels[0].lower(cx, s0),
+            self.channels[1].lower(cx, s1),
+            self.channels[2].lower(cx, s2),
+            match &self.alpha {
+                Some(a) => a.lower(cx, 1.0),
+                None => RelativeChannel::Origin(3),
+            },
+        ];
+        if origin.uses_current_color() {
+            StyleColor::Extended(Arc::new(ExtendedColor::RelativeColor(Box::new(
+                RelativeColor {
+                    space: self.space,
+                    origin,
+                    channels,
+                },
+            ))))
+        } else {
+            let origin_css = origin.resolve_css(&computed_style::ComputedColor::BLACK);
+            StyleColor::from_css(RelativeColor::resolve_from_origin(
+                self.space,
+                &origin_css,
+                &channels,
+            ))
+        }
+    }
+
+    fn to_css(&self, dest: &mut String) {
+        match self.space {
+            ColorSpace::SrgbLegacy => dest.push_str("rgb(from "),
+            ColorSpace::Hsl => dest.push_str("hsl(from "),
+            ColorSpace::Hwb => dest.push_str("hwb(from "),
+            ColorSpace::Lab => dest.push_str("lab(from "),
+            ColorSpace::Lch => dest.push_str("lch(from "),
+            ColorSpace::Oklab => dest.push_str("oklab(from "),
+            ColorSpace::Oklch => dest.push_str("oklch(from "),
+            _ => dest.push_str("color(from "),
+        }
+        self.origin.to_css(dest);
+        if let Some(space_name) = self.space.color_function_name() {
+            dest.push(' ');
+            dest.push_str(space_name);
+        }
+        let names = self.space.relative_channel_names();
+        for ch in &self.channels {
+            dest.push(' ');
+            ch.to_css(&names, dest);
+        }
+        if let Some(alpha) = &self.alpha {
+            dest.push_str(" / ");
+            alpha.to_css(&names, dest);
+        }
+        dest.push(')');
+    }
+}
+
+impl SpecifiedLightDark {
+    fn pick(&self, cx: &ComputeContext<'_>) -> &SpecifiedColor {
+        match cx.used_color_scheme() {
+            UsedColorScheme::Light => &self.light,
+            UsedColorScheme::Dark => &self.dark,
+        }
+    }
+
+    fn to_css(&self, dest: &mut String) {
+        dest.push_str("light-dark(");
+        self.light.to_css(dest);
+        dest.push_str(", ");
+        self.dark.to_css(dest);
+        dest.push(')');
+    }
 }
 
 /// One CSS Color 5 `color-mix()` expression as written (Blink's `CSSColorMixValue`).
@@ -113,6 +265,8 @@ impl ExtendedSpecifiedColor {
             Self::Resolved(color) => StyleColor::from_css(*color),
             Self::Function(func) => func.compute(cx),
             Self::ColorMix(mix) => mix.compute(cx),
+            Self::RelativeColor(rel) => rel.compute(cx),
+            Self::LightDark(ld) => ld.pick(cx).compute(cx),
         }
     }
 
@@ -124,6 +278,11 @@ impl ExtendedSpecifiedColor {
             Self::Resolved(color) => StyleColor::from_css(*color),
             Self::Function(func) => func.compute_inner(cx, true),
             Self::ColorMix(mix) => mix.compute(cx),
+            Self::RelativeColor(rel) => rel.compute(cx),
+            Self::LightDark(ld) => match ld.pick(cx) {
+                SpecifiedColor::Extended(ext) => ext.compute_for_mix(cx),
+                other => other.compute(cx),
+            },
         }
     }
 
@@ -140,6 +299,8 @@ impl ExtendedSpecifiedColor {
             Self::Resolved(color) => write_css_color(dest, color),
             Self::Function(func) => func.to_css(dest),
             Self::ColorMix(mix) => mix.to_css(dest),
+            Self::RelativeColor(rel) => rel.to_css(dest),
+            Self::LightDark(ld) => ld.to_css(dest),
         }
     }
 
@@ -156,7 +317,7 @@ impl ExtendedSpecifiedColor {
                     ColorSpace::SrgbLegacy | ColorSpace::Hsl | ColorSpace::Hwb
                 ) && !func.channels.iter().any(ChannelValue::is_none)
             }
-            Self::ColorMix(_) => false,
+            Self::ColorMix(_) | Self::RelativeColor(_) | Self::LightDark(_) => false,
         }
     }
 }
@@ -368,8 +529,17 @@ impl SpecifiedColorFunction {
             }
             ColorSpace::Hsl => {
                 let h = normalize_hue(c0.unwrap_or(0.0));
-                let s = c1.unwrap_or(0.0).clamp(0.0, 100.0);
-                let l = c2.unwrap_or(0.0).clamp(0.0, 100.0);
+                // Keep out-of-gamut `s` and `l` unclamped when any component is
+                // `none` so computed `hsl(H S% none)` values from cross-space
+                // conversions round-trip without losing saturation/lightness.
+                let (s, l) = if missing == 0 {
+                    (
+                        c1.unwrap_or(0.0).clamp(0.0, 100.0),
+                        c2.unwrap_or(0.0).clamp(0.0, 100.0),
+                    )
+                } else {
+                    (c1.unwrap_or(0.0), c2.unwrap_or(0.0))
+                };
                 if missing == 0 && !preserve_polar_legacy {
                     StyleColor::Rgba(srgb_f64_to_u8(hsl_to_srgb([h, s, l]), alpha))
                 } else {
@@ -511,7 +681,30 @@ pub(crate) fn write_color_number(dest: &mut String, value: f32) {
     } else if value.is_nan() || value == 0.0 {
         dest.push('0');
     } else {
-        write_number(dest, f64::from(value));
+        let v = f64::from(value);
+        let abs = v.abs();
+        // Format small non-zero color components in plain decimal rather than
+        // `e-05` scientific notation, matching CSS Color serialization and
+        // avoiding scientific exponents on tiny out-of-gamut channels.
+        if (1e-12..1e-4).contains(&abs) {
+            let rounded = format!("{v:.5e}");
+            if let Some((_, exp_str)) = rounded.split_once('e')
+                && let Ok(exponent) = exp_str.parse::<i32>()
+                && (-12..-4).contains(&exponent)
+            {
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    clippy::cast_sign_loss,
+                    reason = "-12 <= exponent < -4: 5 - exponent is in 10..=17"
+                )]
+                let decimals = (5 - exponent) as usize;
+                let formatted = format!("{v:.decimals$}");
+                let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+                dest.push_str(if trimmed == "-0" { "0" } else { trimmed });
+                return;
+            }
+        }
+        write_number(dest, v);
     }
 }
 
@@ -582,6 +775,8 @@ const NO_ELEMENT: ComputeContext<'static> = ComputeContext {
     viewport: None,
     system_colors: &gfx::SystemColors::DEFAULT,
     link_colors: crate::values::TextLinkColors::DEFAULT,
+    color_scheme: UsedColorScheme::Light,
+    color_scheme_used: None,
 };
 
 fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
@@ -713,6 +908,8 @@ pub(crate) fn parse_color_function<'i>(
         input.parse_nested_block(parse_predefined_color)
     } else if name.eq_ignore_ascii_case("color-mix") {
         input.parse_nested_block(parse_color_mix)
+    } else if name.eq_ignore_ascii_case("light-dark") {
+        input.parse_nested_block(parse_light_dark)
     } else {
         invalid(input)
     }
@@ -756,6 +953,9 @@ fn finish_modern(space: ColorSpace, channels: [ChannelValue; 4]) -> SpecifiedCol
 }
 
 fn parse_rgb<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        return parse_relative_color(input, ColorSpace::SrgbLegacy);
+    }
     let (mut r, r_pct) = parse_num_or_pct(input, 255.0, true)?;
     let legacy = input.try_parse(|i| i.expect_comma()).is_ok();
     if legacy && r.is_none() {
@@ -782,6 +982,9 @@ fn parse_hsl<'i>(
     input: &mut Parser<'i, '_>,
     preserve_polar_legacy: bool,
 ) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        return parse_relative_color(input, ColorSpace::Hsl);
+    }
     let h = parse_hue(input, true)?;
     let legacy = input.try_parse(|i| i.expect_comma()).is_ok();
     if legacy && h.is_none() {
@@ -819,6 +1022,9 @@ fn parse_hwb<'i>(
     input: &mut Parser<'i, '_>,
     preserve_polar_legacy: bool,
 ) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        return parse_relative_color(input, ColorSpace::Hwb);
+    }
     let h = parse_hue(input, true)?;
     let (w, _) = parse_num_or_pct(input, 100.0, true)?;
     let (b, _) = parse_num_or_pct(input, 100.0, true)?;
@@ -832,6 +1038,9 @@ fn parse_hwb<'i>(
 }
 
 fn parse_lab<'i>(input: &mut Parser<'i, '_>, space: ColorSpace) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        return parse_relative_color(input, space);
+    }
     let [l_scale, ab_scale, _] = percent_scales(space);
     let (mut l, _) = parse_num_or_pct(input, l_scale, true)?;
     let (a, _) = parse_num_or_pct(input, ab_scale, true)?;
@@ -844,6 +1053,9 @@ fn parse_lab<'i>(input: &mut Parser<'i, '_>, space: ColorSpace) -> ParseResult<'
 }
 
 fn parse_lch<'i>(input: &mut Parser<'i, '_>, space: ColorSpace) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        return parse_relative_color(input, space);
+    }
     let [l_scale, c_scale, _] = percent_scales(space);
     let (mut l, _) = parse_num_or_pct(input, l_scale, true)?;
     let (mut c, _) = parse_num_or_pct(input, c_scale, true)?;
@@ -859,6 +1071,14 @@ fn parse_lch<'i>(input: &mut Parser<'i, '_>, space: ColorSpace) -> ParseResult<'
 }
 
 fn parse_predefined_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+    if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+        let origin = parse_mix_color(input)?;
+        let ident = input.expect_ident()?.clone();
+        let Some(space) = ColorSpace::from_color_function_name(&ident) else {
+            return invalid(input);
+        };
+        return parse_relative_channels(input, space, origin);
+    }
     let ident = input.expect_ident()?.clone();
     let Some(space) = ColorSpace::from_color_function_name(&ident) else {
         return invalid(input);
@@ -944,6 +1164,129 @@ fn parse_color_mix<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedC
             items: items.into_boxed_slice(),
         },
     )))
+}
+
+fn parse_light_dark<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+    let light = parse_mix_color(input)?;
+    input.expect_comma()?;
+    let dark = parse_mix_color(input)?;
+    input.expect_exhausted()?;
+    Ok(SpecifiedColor::extended(ExtendedSpecifiedColor::LightDark(
+        Box::new(SpecifiedLightDark { light, dark }),
+    )))
+}
+
+fn parse_relative_channel_keyword<'i>(
+    input: &mut Parser<'i, '_>,
+    names: &[&'static str; 4],
+) -> ParseResult<'i, u8> {
+    let ident = input.expect_ident()?.clone();
+    let Some(idx) = names
+        .iter()
+        .position(|name| ident.eq_ignore_ascii_case(name))
+    else {
+        return invalid(input);
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "channel index into a 4-element array is always 0..=3"
+    )]
+    Ok(idx as u8)
+}
+
+fn parse_relative_num_or_pct<'i>(
+    input: &mut Parser<'i, '_>,
+    names: &[&'static str; 4],
+) -> ParseResult<'i, RelativeChannelValue> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(RelativeChannelValue::None);
+    }
+    if let Ok(idx) = input.try_parse(|i| parse_relative_channel_keyword(i, names)) {
+        return Ok(RelativeChannelValue::Channel(idx));
+    }
+    if let Ok(calc) =
+        input.try_parse(|i| parse_relative_color_calc(i, &[Kind::Number, Kind::Percent], names))
+    {
+        return Ok(RelativeChannelValue::Calc(calc));
+    }
+    match *input.next()? {
+        Token::Number { value, .. } => Ok(RelativeChannelValue::Number(value)),
+        Token::Percentage { unit_value, .. } => Ok(RelativeChannelValue::Percent(f32_from_f64(
+            f64::from(unit_value) * 100.0,
+        ))),
+        _ => invalid(input),
+    }
+}
+
+fn parse_relative_hue<'i>(
+    input: &mut Parser<'i, '_>,
+    names: &[&'static str; 4],
+) -> ParseResult<'i, RelativeChannelValue> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(RelativeChannelValue::None);
+    }
+    if let Ok(idx) = input.try_parse(|i| parse_relative_channel_keyword(i, names)) {
+        return Ok(RelativeChannelValue::Channel(idx));
+    }
+    if let Ok(calc) =
+        input.try_parse(|i| parse_relative_color_calc(i, &[Kind::Angle, Kind::Number], names))
+    {
+        return Ok(RelativeChannelValue::Calc(calc));
+    }
+    let token = input.next()?.clone();
+    match token {
+        Token::Number { value, .. } => Ok(RelativeChannelValue::Number(value)),
+        Token::Dimension {
+            value, ref unit, ..
+        } => {
+            let Some(deg) = angle_degrees(value, unit) else {
+                return invalid(input);
+            };
+            Ok(RelativeChannelValue::Angle(f32_from_f64(deg)))
+        }
+        _ => invalid(input),
+    }
+}
+
+fn parse_relative_color<'i>(
+    input: &mut Parser<'i, '_>,
+    space: ColorSpace,
+) -> ParseResult<'i, SpecifiedColor> {
+    let origin = parse_mix_color(input)?;
+    parse_relative_channels(input, space, origin)
+}
+
+fn parse_relative_channels<'i>(
+    input: &mut Parser<'i, '_>,
+    space: ColorSpace,
+    origin: SpecifiedColor,
+) -> ParseResult<'i, SpecifiedColor> {
+    let names = space.relative_channel_names();
+    let hue_idx = space.hue_index();
+    let parse_slot = |i: usize, input: &mut Parser<'i, '_>| {
+        if hue_idx == Some(i) {
+            parse_relative_hue(input, &names)
+        } else {
+            parse_relative_num_or_pct(input, &names)
+        }
+    };
+    let c0 = parse_slot(0, input)?;
+    let c1 = parse_slot(1, input)?;
+    let c2 = parse_slot(2, input)?;
+    let alpha = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+        Some(parse_relative_num_or_pct(input, &names)?)
+    } else {
+        None
+    };
+    input.expect_exhausted()?;
+    Ok(SpecifiedColor::extended(
+        ExtendedSpecifiedColor::RelativeColor(Box::new(SpecifiedRelativeColor {
+            space,
+            origin,
+            channels: [c0, c1, c2],
+            alpha,
+        })),
+    ))
 }
 
 #[cfg(test)]
@@ -1123,6 +1466,8 @@ mod tests {
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         assert_eq!(
             computed_css(expr_em, &cx_big).as_deref(),
@@ -1140,6 +1485,8 @@ mod tests {
             viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_used)),
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         assert_eq!(
             computed_css(expr_vw, &cx_vw).as_deref(),
@@ -1266,6 +1613,8 @@ mod tests {
             viewport: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         assert_eq!(
             computed_css(
@@ -1286,6 +1635,8 @@ mod tests {
             viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_used)),
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
+            color_scheme: UsedColorScheme::Light,
+            color_scheme_used: None,
         };
         assert_eq!(
             computed_css(
@@ -1296,5 +1647,212 @@ mod tests {
             Some("color(srgb 0.4 0 0.6)")
         );
         assert!(vw_used.get());
+    }
+
+    #[test]
+    fn light_dark_and_relative_color_parsing_and_computation() {
+        // `light-dark()` specified serialization keeps both branches.
+        assert_eq!(
+            specified_css("light-dark(red, blue)").as_deref(),
+            Some("light-dark(red, blue)")
+        );
+        assert_eq!(
+            specified_css("light-dark(light-dark(white, gray), black)").as_deref(),
+            Some("light-dark(light-dark(white, gray), black)")
+        );
+        for bad in [
+            "light-dark()",
+            "light-dark(red)",
+            "light-dark(red blue)",
+            "light-dark(red, blue, green)",
+            "light-dark(notacolor, blue)",
+        ] {
+            assert_eq!(specified_css(bad), None, "{bad}");
+        }
+
+        // Branch selection & `color_scheme_used` dependency tracking.
+        let light_flag = Cell::new(false);
+        let cx_light = ComputeContext {
+            color_scheme: UsedColorScheme::Light,
+            color_scheme_used: Some(&light_flag),
+            ..NO_ELEMENT
+        };
+        assert_eq!(
+            computed_css("light-dark(rgb(1, 2, 3), rgb(4, 5, 6))", &cx_light).as_deref(),
+            Some("rgb(1, 2, 3)")
+        );
+        assert!(light_flag.get());
+
+        let dark_flag = Cell::new(false);
+        let cx_dark = ComputeContext {
+            color_scheme: UsedColorScheme::Dark,
+            color_scheme_used: Some(&dark_flag),
+            ..NO_ELEMENT
+        };
+        assert_eq!(
+            computed_css("light-dark(rgb(1, 2, 3), rgb(4, 5, 6))", &cx_dark).as_deref(),
+            Some("rgb(4, 5, 6)")
+        );
+        assert!(dark_flag.get());
+
+        // Dark-mode `-webkit-link` & `-webkit-activelink` use `SystemColors::DARK`
+        // unless overridden by `<body link>` / `<body alink>`, and flag `color_scheme_used`.
+        let link_flag = Cell::new(false);
+        let cx_dark_link = ComputeContext {
+            color_scheme: UsedColorScheme::Dark,
+            color_scheme_used: Some(&link_flag),
+            ..NO_ELEMENT
+        };
+        assert_eq!(
+            computed_css("-webkit-link", &cx_dark_link).as_deref(),
+            Some("rgb(158, 158, 255)")
+        );
+        assert!(link_flag.get());
+        assert_eq!(
+            computed_css("-webkit-activelink", &cx_dark_link).as_deref(),
+            Some("rgb(255, 158, 158)")
+        );
+        let custom_link = TextLinkColors {
+            link: Color::rgb(12, 34, 56),
+            active_link: Color::rgb(78, 90, 12),
+        };
+        let cx_custom_link = ComputeContext {
+            color_scheme: UsedColorScheme::Dark,
+            link_colors: custom_link,
+            ..NO_ELEMENT
+        };
+        assert_eq!(
+            computed_css("-webkit-link", &cx_custom_link).as_deref(),
+            Some("rgb(12, 34, 56)")
+        );
+        assert_eq!(
+            computed_css("-webkit-activelink", &cx_custom_link).as_deref(),
+            Some("rgb(78, 90, 12)")
+        );
+
+        // Relative color specified serialization (`rgba`/`hsla` normalize, `xyz` -> `xyz-d65`,
+        // explicit `/ 1` opaque alpha preserved, non-finite product keeps parens).
+        assert_eq!(
+            specified_css("rgba(from red r g b / 1)").as_deref(),
+            Some("rgb(from red r g b / 1)")
+        );
+        assert_eq!(
+            specified_css("hsla(from red h 50% 25%)").as_deref(),
+            Some("hsl(from red h 50% 25%)")
+        );
+        assert_eq!(
+            specified_css("color(from red xyz x y z)").as_deref(),
+            Some("color(from red xyz-d65 x y z)")
+        );
+        assert_eq!(
+            specified_css("rgb(from red 300 -10 50%)").as_deref(),
+            Some("rgb(from red 300 -10 50%)")
+        );
+        assert_eq!(
+            specified_css("lch(from blue calc((49.44 - l) * infinity) 0 0)").as_deref(),
+            Some("lch(from blue calc(infinity * (49.44 - l)) 0 0)")
+        );
+
+        // Relative color computation edge cases (`infinity`, angle/angle division,
+        // `none` forwarding vs `calc()`, omitted alpha, `hsl` unclamped round-trip,
+        // plain decimal `write_color_number` without `e-05`).
+        assert_eq!(
+            computed_css(
+                "lch(from blue calc((49.44 - l) * infinity) 0 0)",
+                &NO_ELEMENT
+            )
+            .as_deref(),
+            Some("lch(100 0 0)")
+        );
+        assert!(
+            computed_css(
+                "hsl(from hsl(50 50 50) h s calc((sin(l * (50rad / (50deg * (180 / pi)))) + 1) * 50))",
+                &NO_ELEMENT
+            )
+            .is_some()
+        );
+        assert_eq!(
+            computed_css(
+                "rgb(from color(srgb none 0.5 0.25 / none) r calc(r + 0) b)",
+                &NO_ELEMENT
+            )
+            .as_deref(),
+            Some("color(srgb none 0 0.25 / none)")
+        );
+        assert_eq!(
+            computed_css("rgb(from rgb(255 0 0 / 0.5) b g r)", &NO_ELEMENT).as_deref(),
+            Some("color(srgb 0 0 1 / 0.501961)")
+        );
+        assert_eq!(
+            computed_css("rgb(from color(srgb 1 0 0 / 0.5) b g r)", &NO_ELEMENT).as_deref(),
+            Some("color(srgb 0 0 1 / 0.5)")
+        );
+        assert_eq!(
+            computed_css("hsl(339.803 266.585% none)", &NO_ELEMENT).as_deref(),
+            Some("hsl(339.803 266.585% none)")
+        );
+        let mut small = String::new();
+        write_color_number(&mut small, 6.79592e-5);
+        assert!(!small.contains('e'), "{small}");
+        assert_eq!(small, "0.0000679592");
+
+        // Invalid relative colors and percentages without context in `<hue>`.
+        for bad in [
+            "rgb(from red, r, g, b)",
+            "rgb(from red l g b)",
+            "rgb(0 0 0 / alpha)",
+            "rgb(from red calc(r + 1%) g b)",
+            "hsl(from red calc(h + 1deg) s l)",
+            "hsl(calc(sign(50%) * 1deg) 82% 43%)",
+            "hsl(from red calc(sign(50%) * 1deg) s l)",
+        ] {
+            assert_eq!(specified_css(bad), None, "{bad}");
+        }
+
+        // `em` / `vw` dependency tracking inside relative color `calc()` with `currentcolor`.
+        let em_flag = Cell::new(false);
+        let cx_em = ComputeContext {
+            font_size: 20.0,
+            em_used: Some(&em_flag),
+            ..NO_ELEMENT
+        };
+        assert!(
+            computed_css(
+                "color(from currentcolor srgb calc(r + sign(1em - 15px)) g b)",
+                &cx_em
+            )
+            .is_some()
+        );
+        assert!(em_flag.get());
+
+        let vw_flag = Cell::new(false);
+        let cx_vw = ComputeContext {
+            viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_flag)),
+            ..NO_ELEMENT
+        };
+        assert!(
+            computed_css(
+                "color(from currentcolor srgb calc(r + sign(1vw - 10px)) g b)",
+                &cx_vw
+            )
+            .is_some()
+        );
+        assert!(vw_flag.get());
+
+        // Canvas 2D relative `currentcolor` parses to `CanvasColor::Dynamic`.
+        let canvas = crate::canvas::parse_canvas_color(
+            "rgb(from currentcolor g r b)",
+            &gfx::SystemColors::DEFAULT,
+        );
+        match canvas {
+            Some(crate::canvas::CanvasColor::Dynamic(sc)) => {
+                let c = sc
+                    .resolve_computed(&computed_style::ComputedColor::Rgba(Color::rgb(255, 0, 0)))
+                    .to_css_color();
+                assert_eq!(c.space, ColorSpace::Srgb);
+                assert!((c.components[1] - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected CanvasColor::Dynamic, got {other:?}"),
+        }
     }
 }

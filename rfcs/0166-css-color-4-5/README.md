@@ -97,7 +97,7 @@
   - **2B-a（採用）**：直接支援 CSS Color 5 現行語法（2-arg、1-arg／N-arg 與可省略 `<color-interpolation-method>` 預設 `in oklab`），因釘住之 WPT `0f195499` `color-{valid,computed}-color-mix-function.html` 已納入測試。
   - **2B-b**：僅支援舊版 2-arg 必填 `in <space>`（會有數十筆 `.ini` 預期失敗）。
 - **選項 3A（`light-dark()` 與 `color-scheme`）**：
-  - **3A-a（傾向）**：同步新增 `color-scheme` 繼承屬性（置於 `RareInherited`，納入 `MatchedPropertiesCache` 與 `ComputedStyle::hash_inherited_summary`）與內建 Blink `SystemColors::DARK` 預設表，讓 `light-dark()` 與 `SystemColor` 依元素 `used_color_scheme` 切換（`prefers-color-scheme` 仍維持 `light`）。
+  - **3A-a（採用）**：同步新增 `color-scheme` 繼承屬性（置於 `RareInherited`，納入 `MatchedPropertiesCache` 與 `ComputedStyle::hash_inherited_summary`）與內建 Blink `SystemColors::DARK` 預設表，讓 `light-dark()` 與 `SystemColor` 依元素 `used_color_scheme` 切換（`prefers-color-scheme` 仍維持 `light`）。
   - **3A-b**：只解析 `light-dark()` 並永遠取第一個淺色引數（`light-dark-basic.html` 全數失敗，實用性低）。
 
 ---
@@ -131,7 +131,7 @@
 
 1. **第 1 段（CSS Color 4 色空間核心、`none`／`calc()`、統一 16 B 顏色結構、動畫插值與 Canvas 接軌）**：已確認 **1A-a**、**1B-b1**、**1C-a**；落地自寫 `f64` 色空間核心、統一 16 B `ComputedColor`／`StyleColor`／`SpecifiedColor`（`gfx::Color == 4 B`、`ComputedStyle <= 176 B`）、全部 Color 4 函式（`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()` 含 `display-p3-linear`）、`none` 與 `calc()`（含 `em`/`vw` 延遲求值）、specified／computed 序列化、預設 `oklab` 顏色動畫插值、Canvas 2D 與 `<input type=color>`；匯入對應 `css/css-color/parsing/` WPT。
 2. **第 2 段（漸層 `in <color space>`、`color-mix()` 與未解析 `currentcolor` 混合）**：已確認 **2A-a**、**2B-a**；落地漸層 `in <space> [<hue-method>]`、目標色空間 color hint 內插與單一色停點；落地 `color-mix()`（含 1/2/N-arg、可省略色空間與巢狀）及 `StyleColor` 未解析 `currentcolor` 運算樹（含繼承、used value 解析、`StyleColor::animate` 與 Canvas 2D）；匯入 `color-mix` 與漸層插值 WPT。
-3. **第 3 段（相對顏色 `from <color>`、`color-scheme` 與 `light-dark()`）**：擴充 `calc::Node` 支援 channel keyword 並落地全部 Color 4 函式的相對顏色語法（含未解析 `currentcolor` 與 Canvas 2D）；新增 `color-scheme` 繼承屬性、內建 `SystemColors::DARK` 預設表與 `light-dark(<color>, <color>)`（含 MPC 相依守衛）；匯入 `relative-color`、`light-dark` 與 `color-scheme` WPT。
+3. **第 3 段（相對顏色 `from <color>`、`color-scheme` 與 `light-dark()`）**：已確認 **3A-a**；擴充 `calc::Node` 支援 channel keyword 並落地全部 Color 4 函式的相對顏色語法（含未解析 `currentcolor` 與 Canvas 2D）；新增 `color-scheme` 繼承屬性、內建 `SystemColors::DARK` 預設表與 `light-dark(<color>, <color>)`（含 MPC 相依守衛）；匯入 `relative-color`、`light-dark` 與 `color-scheme` WPT。
 
 ## 缺點
 
@@ -161,12 +161,11 @@
 4. **2026-12-06（第 1 段 決定 1C 選 1C-a）**：parsing、計算值、`color-mix()`、相對顏色、動畫與漸層插值全程保留未裁切 `f32`/`f64`，僅最終 `CssColor::to_srgb_u8()` 輸出至 8-bit sRGB 時直接將通道裁切至 `[0.0, 1.0]`，對齊 Chrome（Blink／Skia）與 Firefox（Gecko）且零迭代開銷（未來隨時可於單一函式調整）；不選 Oklch 二分搜尋 gamut mapping 的 `1C-b`。
 5. **2026-12-07（第 2 段 決定 2A 選 2A-a）**：在 `crates/paint/src/background.rs` 直接以自寫 `f64` `color_space` 核心對非 sRGB（或含 color hint／out-of-gamut／`none`）漸層做自適應遞迴分段（誤差門檻對應 sRGB `u8` 精度並設每段上限；純 legacy sRGB 且無 hint 維持 0 分段直通），輸出 8-bit sRGB stops 給 `GradientShader`。不選擴充 `compositor_paint`／`protocol` 複用 `vello_common::encode_stops` 的 `2A-b`，因底層 `color 0.3.3` 缺 `display-p3-linear` 且使用舊版 `f32` Oklab 矩陣，仍須在 `paint` 另寫退路形成雙套邏輯。
 6. **2026-12-07（第 2 段 決定 2B 選 2B-a）**：`color-mix()` 直接支援 CSS Color 5 現行語法（1／2／N 個引數與可省略 `in <color-interpolation-method>` 預設 `in oklab`），以 `Box<[ColorMixItem]>` 置於既有的 `Arc<ExtendedColor>`／`Arc<ExtendedSpecifiedColor>` 內，維持 `StyleColor`/`SpecifiedColor == 16 B`，可靜態解析時直接攤平為 `CssColor`。不選僅支援固定 2-arg 且必填 `in <space>` 的 `2B-b`，避免對釘住的 WPT `0f195499` 留下數十筆預期失敗並於日後重改 AST。
+7. **2026-12-07（第 3 段 決定 3A 選 3A-a）**：同步新增 `color-scheme` 繼承屬性（置於 `RareInherited` 維持 `ComputedStyle <= 176 B`，於 cascade Pass 1 先行套用，並納入 `MatchedPropertiesCache` 非繼承相依旗標、`hash_inherited_summary` 與 paint-only `StyleDifference`）與內建 Blink `SystemColors::DARK` 預設表，使 `light-dark(<color>, <color>)` 與 `SystemColor` 依元素 `used_color_scheme` 切換（`prefers-color-scheme` 維持 `light`）。不選永遠取淺色分支的 `3A-b`，因所有 `color-scheme: dark` 頁面與相關 WPT（`light-dark-basic.html`、`color-scheme-no-interpolation.html`、`system-color-*.html`）皆會失敗。
 
 ## 待決定
 
-整體方向、第 1 段（`1A-a`、`1B-b1`、`1C-a`）與第 2 段（`2A-a`、`2B-a`）均已確認。後續階段選項於開始前確認：
-
-- **第 3 段開始前**：選項 **3A**（`light-dark()` 與 `color-scheme`／`SystemColors::DARK`）。
+無（整體方向與第 1–3 段所有選項 `1A-a`、`1B-b1`、`1C-a`、`2A-a`、`2B-a`、`3A-a` 均已確認）。
 
 ## 之後的可能
 

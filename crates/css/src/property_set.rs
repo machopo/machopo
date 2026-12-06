@@ -179,6 +179,8 @@ const FLAG_IMPORTANT_INHERITED: u16 = 1 << 6;
 const FLAG_NON_INHERITED_VAR: u16 = 1 << 7;
 const FLAG_NORMAL_REVERT: u16 = 1 << 8;
 const FLAG_IMPORTANT_REVERT: u16 = 1 << 9;
+const FLAG_NORMAL_COLOR_SCHEME: u16 = 1 << 10;
+const FLAG_IMPORTANT_COLOR_SCHEME: u16 = 1 << 11;
 
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
@@ -230,6 +232,13 @@ impl CssPropertyValueSet {
                             FLAG_IMPORTANT_FONT_SIZE
                         } else {
                             FLAG_NORMAL_FONT_SIZE
+                        };
+                    }
+                    if declaration.id == LonghandId::ColorScheme {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_COLOR_SCHEME
+                        } else {
+                            FLAG_NORMAL_COLOR_SCHEME
                         };
                     }
                     if declaration.id.is_inherited() {
@@ -419,6 +428,18 @@ impl CssPropertyValueSet {
             FLAG_IMPORTANT_FONT_SIZE
         } else {
             FLAG_NORMAL_FONT_SIZE
+        };
+        self.flags & bit != 0
+    }
+
+    /// Whether the block has a `color-scheme` declaration of `important`.
+    #[inline]
+    pub fn has_color_scheme(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_COLOR_SCHEME
+        } else {
+            FLAG_NORMAL_COLOR_SCHEME
         };
         self.flags & bit != 0
     }

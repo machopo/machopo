@@ -634,6 +634,28 @@ impl SystemColors {
         selected_item: Color::from_hex(0x1967d2),
         selected_item_text: Color::WHITE,
     };
+
+    /// Blink's `DefaultSystemColor(mojom::ColorScheme::kDark)` table, selected
+    /// when an element's used `color-scheme` is dark.
+    pub const DARK: Self = Self {
+        button_face: Color::from_hex(0x6b6b6b),
+        button_text: Color::WHITE,
+        button_border: Color::from_hex(0x6b6b6b),
+        canvas: Color::from_hex(0x121212),
+        canvas_text: Color::WHITE,
+        field: Color::from_hex(0x3b3b3b),
+        field_text: Color::WHITE,
+        gray_text: Color::from_hex(0x808080),
+        highlight: Color::from_hex(0x99c8ff),
+        highlight_text: Color::from_hex(0x3b3b3b),
+        inactive_highlight: Color::rgb(102, 102, 102),
+        inactive_highlight_text: Color::WHITE,
+        link_text: Color::from_hex(0x9e9eff),
+        visited_text: Color::from_hex(0xd0adf0),
+        active_text: Color::from_hex(0xff9e9e),
+        selected_item: Color::from_hex(0x99c8ff),
+        selected_item_text: Color::from_hex(0x3b3b3b),
+    };
 }
 
 impl Default for SystemColors {

@@ -952,6 +952,52 @@ fn apply_font_size(
     }
 }
 
+/// Resolves `color-scheme` across `blocks` in descending priority order
+/// (scanning only blocks with `has_color_scheme`), honoring `revert` /
+/// `revert-layer`, so `light-dark()` and system colors read the element's own
+/// used color scheme regardless of declaration order.
+fn apply_color_scheme(
+    blocks: &[Block<'_>],
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    variables: &computed_style::StyleVariables,
+    cx: &ComputeContext,
+    substituted: &mut Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)>,
+) {
+    let mut cutoff: Option<RevertCutoff> = None;
+    for (priority, block, important, _) in blocks.iter().rev() {
+        if !block.has_color_scheme(*important) {
+            continue;
+        }
+        if let Some(active) = cutoff
+            && !active.allows(*priority)
+        {
+            continue;
+        }
+        let Some(declaration) = block
+            .declarations(*important)
+            .rev()
+            .find(|declaration| declaration.id == LonghandId::ColorScheme)
+        else {
+            continue;
+        };
+        match apply_declaration(
+            style,
+            LonghandId::ColorScheme,
+            declaration,
+            parent,
+            variables,
+            cx,
+            substituted,
+        ) {
+            ApplyOutcome::Applied => return,
+            ApplyOutcome::Revert(keyword) => {
+                cutoff = Some(RevertCutoff::combine(cutoff, *priority, keyword));
+            }
+        }
+    }
+}
+
 /// [`cascade_declarations`] with the flow-relative longhands mapped by
 /// `writing_direction`; whether one was declared.
 ///
@@ -983,6 +1029,7 @@ fn cascade_as(
     let inherited_viewport_used = std::cell::Cell::new(false);
     let non_inherited_viewport_used = std::cell::Cell::new(false);
     let non_inherited_em_used = std::cell::Cell::new(false);
+    let non_inherited_color_scheme_used = std::cell::Cell::new(false);
     let font_cx = ComputeContext {
         font_size: parent.font.size,
         parent_font_size: parent.font.size,
@@ -991,6 +1038,8 @@ fn cascade_as(
         viewport: Some((env.viewport, &inherited_viewport_used)),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
+        color_scheme: parent.used_color_scheme(),
+        color_scheme_used: None,
     };
 
     let mut seen = Declared::default();
@@ -1016,20 +1065,36 @@ fn cascade_as(
         // scanned every `has_font_size` block.
         seen.insert(LonghandId::FontSize.index());
     }
+    if applies(LonghandId::ColorScheme) {
+        apply_color_scheme(
+            blocks,
+            &mut style,
+            parent,
+            variables,
+            &font_cx,
+            &mut substituted,
+        );
+        seen.insert(LonghandId::ColorScheme.index());
+    }
 
     // Pass 2: apply all remaining winning longhands directly from highest
     // priority down, each block from its end so the later of a flow-relative
-    // property and its physical counterpart wins. `style.font.size` is final
-    // now, so separate inherited / non-inherited `ComputeContext`s track
-    // non-inherited `em` and viewport-unit usage independently for partial hits.
+    // property and its physical counterpart wins. `style.font.size` and
+    // `style.used_color_scheme()` are final now, so separate inherited /
+    // non-inherited `ComputeContext`s track non-inherited `em`, viewport-unit,
+    // and color-scheme usage independently for partial hits.
+    let used_color_scheme = style.used_color_scheme();
     let cx_inherited = ComputeContext {
         font_size: style.font.size,
+        color_scheme: used_color_scheme,
         ..font_cx
     };
     let cx_non_inherited = ComputeContext {
         font_size: style.font.size,
         em_used: Some(&non_inherited_em_used),
         viewport: Some((env.viewport, &non_inherited_viewport_used)),
+        color_scheme: used_color_scheme,
+        color_scheme_used: Some(&non_inherited_color_scheme_used),
         ..font_cx
     };
     let mut flow_relative = false;
@@ -1095,6 +1160,9 @@ fn cascade_as(
     if non_inherited_viewport {
         deps |= ENTRY_HAS_NON_INHERITED_VIEWPORT;
     }
+    if non_inherited_color_scheme_used.get() {
+        deps |= ENTRY_HAS_NON_INHERITED_COLOR_SCHEME;
+    }
     (Cascaded { style, author }, deps)
 }
 
@@ -1122,6 +1190,8 @@ fn cascade_inherited_only(
         viewport: Some((env.viewport, &inherited_viewport_used)),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
+        color_scheme: parent.used_color_scheme(),
+        color_scheme_used: None,
     };
 
     let mut seen = Declared::default();
@@ -1129,9 +1199,14 @@ fn cascade_inherited_only(
         apply_font_size(blocks, style, parent, variables, &font_cx, &mut substituted);
         seen.insert(LonghandId::FontSize.index());
     }
+    if applies(LonghandId::ColorScheme) {
+        apply_color_scheme(blocks, style, parent, variables, &font_cx, &mut substituted);
+        seen.insert(LonghandId::ColorScheme.index());
+    }
 
     let cx = ComputeContext {
         font_size: style.font.size,
+        color_scheme: style.used_color_scheme(),
         ..font_cx
     };
     let mut cutoffs = RevertCutoffs::default();
@@ -1429,13 +1504,14 @@ const PARTIAL_WAYS: usize = 2;
 const CACHE_SETS: usize = 1024;
 
 /// Dependency and adjustment flags stored on each [`CacheEntry`] for partial
-/// hit validation (all 6 bits pack into one `u8`).
+/// hit validation (all 7 bits pack into one `u8`).
 const ENTRY_HAS_NON_INHERITED_EM: u8 = 1 << 0;
 const ENTRY_HAS_FLOW_RELATIVE: u8 = 1 << 1;
 const ENTRY_HAS_NON_INHERITED_VAR: u8 = 1 << 2;
 const ENTRY_HAS_NON_INHERITED_VIEWPORT: u8 = 1 << 3;
 const ENTRY_STOP_PROPAGATE_DECORATIONS: u8 = 1 << 4;
 const ENTRY_HAS_INHERITED_OR_CUSTOM: u8 = 1 << 5;
+const ENTRY_HAS_NON_INHERITED_COLOR_SCHEME: u8 = 1 << 6;
 
 /// Maximum number of cascades [`MatchedPropertiesCache`] retains at once in
 /// its main full-hit table.
@@ -2289,6 +2365,11 @@ fn try_partial_hit(
         {
             return None;
         }
+        if entry.has_non_inherited_color_scheme()
+            && key.parent.used_color_scheme() != entry.style.used_color_scheme()
+        {
+            return None;
+        }
     }
 
     let mut style = ComputedStyle::from_inherited_and_non_inherited(
@@ -2309,6 +2390,11 @@ fn try_partial_hit(
             return None;
         }
         if entry.has_flow_relative() && style.writing_direction() != entry.style.writing_direction()
+        {
+            return None;
+        }
+        if entry.has_non_inherited_color_scheme()
+            && style.used_color_scheme() != entry.style.used_color_scheme()
         {
             return None;
         }
@@ -2378,6 +2464,11 @@ impl CacheEntry {
         self.flags & ENTRY_HAS_INHERITED_OR_CUSTOM != 0
     }
 
+    #[inline]
+    fn has_non_inherited_color_scheme(&self) -> bool {
+        self.flags & ENTRY_HAS_NON_INHERITED_COLOR_SCHEME != 0
+    }
+
     /// Whether `self` and `other` represent the same partial-hit template
     /// (same base key and same dependency values), so inserting `other` can
     /// overwrite `self` in place without evicting the other way.
@@ -2395,6 +2486,8 @@ impl CacheEntry {
             && (!self.has_non_inherited_em() || self.style.font.size == other.style.font.size)
             && (!self.has_flow_relative()
                 || self.style.writing_direction() == other.style.writing_direction())
+            && (!self.has_non_inherited_color_scheme()
+                || self.style.used_color_scheme() == other.style.used_color_scheme())
             && (!self.has_non_inherited_var() || self.parent.variables == other.parent.variables)
             && (self.position.pseudo != Some(PseudoId::Marker)
                 || self.parent.rare_inherited.list_style_position

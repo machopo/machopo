@@ -183,6 +183,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::UserModify(v) => keyword(dest, user_modify_name(*v)),
         Value::Hyphens(v) => keyword(dest, hyphens_name(*v)),
         Value::ForcedColorAdjust(v) => keyword(dest, forced_color_adjust_name(*v)),
+        Value::ColorScheme(v) => color_scheme_to_css(v, dest),
         Value::TextSizeAdjust(v) => match v {
             crate::properties::SpecifiedTextSizeAdjust::Auto => keyword(dest, "auto"),
             crate::properties::SpecifiedTextSizeAdjust::None => keyword(dest, "none"),
@@ -1445,6 +1446,55 @@ pub(crate) fn forced_color_adjust_name(value: computed_style::ForcedColorAdjust)
         Auto => "auto",
         None => "none",
         PreserveParentColor => "preserve-parent-color",
+    }
+}
+
+/// Serializes `color-scheme` per CSS Color Adjust 1 (`only` always last).
+pub(crate) fn color_scheme_to_css(value: &computed_style::ColorScheme, dest: &mut String) {
+    use computed_style::{ColorScheme::*, ColorSchemeToken};
+    match value {
+        Normal => dest.push_str("normal"),
+        Light { only } => {
+            dest.push_str("light");
+            if *only {
+                dest.push_str(" only");
+            }
+        }
+        Dark { only } => {
+            dest.push_str("dark");
+            if *only {
+                dest.push_str(" only");
+            }
+        }
+        LightDark { only } => {
+            dest.push_str("light dark");
+            if *only {
+                dest.push_str(" only");
+            }
+        }
+        DarkLight { only } => {
+            dest.push_str("dark light");
+            if *only {
+                dest.push_str(" only");
+            }
+        }
+        Custom(list) => {
+            for (i, token) in list.tokens.iter().enumerate() {
+                if i > 0 {
+                    dest.push(' ');
+                }
+                match token {
+                    ColorSchemeToken::Light => dest.push_str("light"),
+                    ColorSchemeToken::Dark => dest.push_str("dark"),
+                    ColorSchemeToken::Custom(name) => {
+                        let _ = cssparser::serialize_identifier(name, dest);
+                    }
+                }
+            }
+            if list.only {
+                dest.push_str(" only");
+            }
+        }
     }
 }
 

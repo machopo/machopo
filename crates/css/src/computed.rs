@@ -30,15 +30,15 @@ use crate::properties::{LonghandId, Shorthand};
 use crate::property_set::{CssPropertyValueSet, is_custom_property_name};
 use crate::serialize::{
     border_collapse_name, border_style_name, box_sizing_name, caption_side_name, clear_name,
-    content, content_alignment_name, counter_changes, counter_reset, direction_name, display_name,
-    empty_cells_name, fill_rule_name, flex_direction_name, flex_wrap_name, float_name,
-    font_smoothing_name, font_style_name, forced_color_adjust_name, hyphens_name,
-    item_alignment_name, list_style_position_name, list_style_type, outline_style_name,
-    overflow_anchor_name, overflow_wrap_name, percent_to_css, pointer_events_name, position_name,
-    resize_name, scroll_behavior_name, stroke_linecap_name, stroke_linejoin_name,
-    table_layout_name, text_align_name, text_decoration_line_to_css, text_overflow_name,
-    text_rendering_name, text_transform_name, text_wrap_mode_name, unicode_bidi_name,
-    user_modify_name, user_select_name, vertical_align_name, visibility_name,
+    color_scheme_to_css, content, content_alignment_name, counter_changes, counter_reset,
+    direction_name, display_name, empty_cells_name, fill_rule_name, flex_direction_name,
+    flex_wrap_name, float_name, font_smoothing_name, font_style_name, forced_color_adjust_name,
+    hyphens_name, item_alignment_name, list_style_position_name, list_style_type,
+    outline_style_name, overflow_anchor_name, overflow_wrap_name, percent_to_css,
+    pointer_events_name, position_name, resize_name, scroll_behavior_name, stroke_linecap_name,
+    stroke_linejoin_name, table_layout_name, text_align_name, text_decoration_line_to_css,
+    text_overflow_name, text_rendering_name, text_transform_name, text_wrap_mode_name,
+    unicode_bidi_name, user_modify_name, user_select_name, vertical_align_name, visibility_name,
     white_space_collapse_name, word_break_name,
 };
 use crate::svg::{d_to_css, url_to_css};
@@ -768,6 +768,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         ForcedColorAdjust => dest.push_str(forced_color_adjust_name(
             style.rare_inherited.forced_color_adjust,
         )),
+        ColorScheme => color_scheme_to_css(&style.rare_inherited.color_scheme, dest),
         WebkitTapHighlightColor => {
             style_color_to_css(style, &style.rare_inherited.tap_highlight_color, dest)
         }

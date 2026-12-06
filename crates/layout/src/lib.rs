@@ -652,6 +652,7 @@ fn rare_inherited_layout_equal(
         user_modify: _,
         cursor: _,
         forced_color_adjust: _,
+        color_scheme: _,
         tap_highlight_color: _,
         text_size_adjust: _,
         caret_color: _,
