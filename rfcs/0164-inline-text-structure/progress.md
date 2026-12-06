@@ -699,3 +699,19 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 - 新的測試：`text_that_does_not_wrap_is_taken_at_once`（放得下、剛好放得下、放不下退到前面、沒地方退就溢出、空白佔位置、不換行之後第一個會換行的 cluster 前不斷、`overflow-wrap` 不在裡面斷、量出來是一整塊）；四個既有測試裡「不換行的逐個走」的次數跟著改。
 - mutation test（`mutants-nowrap.toml`）：9 條全部抓到。第一次漏 1 條（剛好放得下時 `>` 改成 `>=`），測試的房間要扣掉斷行的容許值才會剛好等於上限，改了之後抓到。
 - `test.py reftest text inline floats` 通過；`test.py wpt` 同樣八個目錄：14978 個檢查，0 個非預期。
+
+量測（`cddb471b` 對 `5efc0405`；Speedometer 9 次、blink-perf 5 次）：都在雜訊內，範圍都重疊（除了 `japanese-kokoro-insert` 快 1.3%）。不換行的文字在這些頁面上佔 cluster 的 3%，量不出差別是預期的；這一步是讓不換行不再是逐個走的理由。
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 35.1（34.8–35.3） | 35.2（34.8–35.4） | +0.3% |
+| NewsSite-Next | 67.5 | 67.4 | −0.1% |
+| Perf-Dashboard | 47.2（47.0–48.1） | 47.6（47.2–48.0） | +0.7% |
+| TodoMVC-Preact-Complex-DOM | 14.8 | 14.9 | +0.7% |
+| TodoMVC-WebComponents | 21.0（20.7–21.3） | 21.3（21.1–21.5） | +1.4% |
+| 五個 suite 的幾何平均 | | | 1.006 |
+| `line-layout`（runs/s） | 1598.8（1597.2–1602.2） | 1595.1（1592.2–1599.6） | 慢 0.2% |
+| `ArabicLineLayout`、`hindi-line-layout` | 829.6、1416.6 | 830.6、1416.8 | 快 0.1%、0.0% |
+| `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.5、52.8 | 23.2、52.9 | −1.3%、+0.2% |
+| `character_fallback` | 4.4（4.0–5.0） | 4.7（4.2–5.1） | +6.8%（這頁每次差很多） |
+
