@@ -806,3 +806,23 @@ Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範
 - `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt css/css-text css/css-text-decor css/css-pseudo css/css-overflow css/css-ui css/css-sizing css/CSS2 css/css-inline css/css-fonts css/css-writing-modes css/css-display css/css-flexbox css/css-tables css/css-size-adjust`：22099 個檢查，0 個非預期。沒有任何預期結果要改：清單裡的測試沒有一個依賴 fallback 字型畫的文字的高度或裝飾線的位置。
 - `sanity.py` 七項、`cargo fmt --check`、`cargo clippy -p layout -p paint --all-targets -- -D warnings`：乾淨。
 
+量測（`6387f75d` 對 `34ef16e3`；Speedometer 9 次、blink-perf 5 次）：兩邊都在雜訊內，這一步只換了 fragment 的 metrics 從哪裡讀，沒有改排版的路徑。Speedometer 五個 suite 的幾何平均 1.004，每個 suite 的範圍都重疊；blink-perf 六頁的幾何平均 0.996。
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 35.1（34.8–35.4） | 35.3（35.1–36.0） | +0.6% |
+| NewsSite-Next | 67.0（66.3–67.7） | 67.1（66.5–67.9） | +0.2% |
+| Perf-Dashboard | 47.9（47.4–48.2） | 47.7（47.2–48.1） | −0.4% |
+| TodoMVC-Preact-Complex-DOM | 14.8（14.4–15.0） | 15.0（14.8–15.2） | +1.4% |
+| TodoMVC-WebComponents | 21.1（20.9–21.2） | 21.2（21.0–21.3） | +0.5% |
+| 五個 suite 的幾何平均 | | | 1.004 |
+| `ArabicLineLayout`（runs/s） | 888.1（887.1–890.1） | 888.9（886.6–891.8） | 快 0.1% |
+| `hindi-line-layout`（runs/s） | 1513.6（1505.6–1517.5） | 1521.4（1517.6–1525.9） | 快 0.5% |
+| `line-layout`（runs/s） | 1680.5（1676.9–1685.3） | 1695.5（1691.6–1698.3） | 快 0.9% |
+| `japanese-kokoro-insert`（ms） | 22.7（22.6–22.8） | 22.4（22.4–22.5） | −1.3% |
+| `latin-ebook`（ms） | 52.4（52.1–52.7） | 52.6（52.3–52.9） | +0.4% |
+| `character_fallback`（ms） | 4.6（4.2–5.2） | 4.6（4.1–5.1） | 0.0% |
+| 六頁的幾何平均 | | | 0.996 |
+
+peak memory −1.9% 到 +2.3%。
+
