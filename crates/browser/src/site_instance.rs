@@ -274,10 +274,13 @@ impl WorkerHostPool<'_> {
         renderer: RendererId,
         token: SharedWorkerToken,
         params: LoaderParams,
+        outside_origin: url::Origin,
         opaque: bool,
     ) {
         if let Some(hosted) = self.hosts.get(&renderer) {
-            hosted.host.register_shared_worker(token, params, opaque);
+            hosted
+                .host
+                .register_shared_worker(token, params, outside_origin, opaque);
         }
     }
 

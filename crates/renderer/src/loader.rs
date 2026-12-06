@@ -499,6 +499,15 @@ pub(crate) fn script_credentials(cors: dom::ScriptCors) -> CredentialsMode {
     }
 }
 
+/// Inverse of [`script_credentials`] for browser-delivered module worker options.
+pub(crate) fn script_cors(mode: CredentialsMode) -> dom::ScriptCors {
+    match mode {
+        CredentialsMode::SameOrigin => dom::ScriptCors::Anonymous,
+        CredentialsMode::Include => dom::ScriptCors::UseCredentials,
+        CredentialsMode::Omit => dom::ScriptCors::Omit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

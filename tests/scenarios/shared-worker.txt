@@ -1,0 +1,23 @@
+# A module SharedWorker holds shared state across two same-origin tabs,
+# broadcasts updates over MessagePort, and keeps running after one tab closes.
+# Also exercises the lazy SharedWorker demo button on about:demo.
+navigate-site a.test pages/shared-worker.html
+wait-loaded
+wait-text #state "count=0, clients=1"
+click #inc
+wait-text #state "count=1, clients=1"
+click #open
+wait-text #state "count=1, clients=2"
+wait-loaded
+click #inc
+wait-text #state "count=2, clients=2"
+key primary+w
+wait-text #state "count=2, clients=2"
+click #inc
+wait-text #state "count=3, clients=2"
+navigate about:demo
+wait-loaded
+click #sw-ping
+wait-text #sw-note "SharedWorker replied: ping #1."
+click #sw-ping
+wait-text #sw-note "SharedWorker replied: ping #2."

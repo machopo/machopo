@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>SharedWorker Demo</title>
+<p id="state">connecting...</p>
+<p>
+  <button id="inc" type="button">Increment</button>
+  <a id="open" href="shared-worker.html" target="_blank">Open second tab</a>
+</p>
+<script>
+  const state = document.getElementById("state");
+  const worker = new SharedWorker("shared-worker-hub.js", {
+    type: "module",
+    name: "scenario-hub",
+  });
+  worker.onerror = () => {
+    state.textContent = "worker-error";
+  };
+  worker.port.onmessage = (event) => {
+    state.textContent = event.data;
+  };
+  document.getElementById("inc").addEventListener("click", () => {
+    worker.port.postMessage("inc");
+  });
+</script>

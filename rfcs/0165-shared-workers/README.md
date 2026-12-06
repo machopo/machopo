@@ -1,7 +1,7 @@
 # RFC 0165：通用 worker 底座與 SharedWorker
 
 - 開始日期：2026-12-06
-- 狀態：🚧 實作中：2026-12-06（第 1、2 段完成，第 3 段待開始；整體架構與第 1、2 段細部決定皆已確認）
+- 狀態：✅ 已完成：2026-12-07（第 1–3 段全數完成；Windows 11 x86_64 驗證結果見 `progress.md`）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -131,7 +131,7 @@ self.onconnect = (e) => {
    - 目標 renderer 在 `RendererSender::send`（IO 側）攔截 `SharedWorkerConnect` 並呼叫新增的 `PortBridge::accept(port_id) -> PortEnd`（不經 `arriving` 直接接管 pipe），若 `worker_routes` 尚未註冊目標 token（與 `CreateSharedWorker` 的啟動窗口），改經 `TaskQueue::Browser` 保序轉交，其後全部 `PortMessage` 100% 繞過 `CrRendererMain`；並一併防護同行程或快速轉送 port 時的 `held` 競態。
 
 3. **Browser 端 `SharedWorkerService`／`SharedWorkerHost` 與共用 `worker_thread.rs` 迴圈**：
-   - 在 Browser UI 執行緒維護 `SharedWorkerService`（依 `StoragePartition` 隔離），以 `(StorageKey, url, name)` 去重（`data:` URL 依規範具 opaque origin，不與其他實例共享）；若命中既有實例但 `type` 或 `credentials` 不符，不拋同步例外，釋放 port 並通知 client 派發 `error` 事件。
+   - 在 Browser UI 執行緒維護 `SharedWorkerService`（依 `StoragePartition` 隔離），依 HTML `#dom-sharedworker` 以 constructor `(StorageKey, url, name)` 去重（`data:` URL 亦比對建立者 `StorageKey`，使同 `StorageKey` 文件共用同一實例、跨源與 opaque 建立者不共用，同時 worker 自身 global origin 維持 opaque `"null"`；2026-12-07 依 WPT `workers/SharedWorker_dataUrl.html` 修正初版誤將 `data:` 全面排除去重的敘述）；若命中既有實例但 `type` 或 `credentials` 不符，不拋同步例外，釋放 port 並通知 client 派發 `error` 事件。
    - 新建實例時，**Browser 先透過 `NetworkService` 抓取主腳本**（帶 `RequestDestination::SharedWorker`、驗證 MIME 與 `PolicyContainer`），取得腳本回應與隔離狀態後，再依 `(StorageKey, isolation)` 查找或啟動 1A-1 獨立 worker `RenderProcessHost`（先 `set_site_info()` 再 `register_loader()`，傳 `gpu: None`、`worker_ref_count += 1`），送 `CreateSharedWorker` 啟動 worker 執行緒。
    - `crates/renderer/src/worker_thread.rs` 抽出共用執行緒迴圈（`WorkerScheduler`、`GlobalHost`、`Workers` 巢狀子 worker 管理），將 Dedicated 的 `Owner` 回報與 Shared 的 `WorkerTask::Connect(PortEnd)`／直接向 Browser 回報 `WorkerGone` 分離；主執行緒另持獨立於文件的 process-level `SharedWorkers` 表。
    - 生命週期收尾：`self.close()`、最後一個連入 client 斷線（或所有 `MessagePort` 關閉／所屬文件卸載）、worker 行程崩潰、或 Browser 關閉時，拆除 `SharedWorkerHost`、`worker_ref_count -= 1`（歸零且無 `LocalRoot` 時關閉該行程），並透過既有 `HeldLoad::client_gone()` 支援 `keepalive`。
@@ -140,9 +140,11 @@ self.onconnect = (e) => {
 
 1. **Module `SharedWorker`**：
    - `new SharedWorker(url, { type: "module", credentials })` 重用已解耦的 `crates/dom_js/src/modules.rs` 與 `crates/dom_api/src/module.rs`（`GraphFor::Worker`）；主腳本由 Browser 以 `RequestDestination::SharedWorker` 抓取，靜態 import 亦帶 `RequestDestination::SharedWorker`（outside settings），動態 `import()` 帶 `RequestDestination::Script`（inside settings）。
-   - 區分網路／MIME 失敗（對所有等待連線的 client `SharedWorker` 派發 `error`）與語法／執行期錯誤（在 `SharedWorkerGlobalScope` 觸發 `onerror` 與 console，不誤發 `ScriptFailed`）。
+   - 依 HTML §10.2.5 "run a worker" 與 WPT `workers/modules/shared-worker-parse-error-failure.html`，主腳本或任一靜態 `import` 的網路／非 2xx／MIME／CORS／語法／specifier 解析失敗（`done.root.is_none() || done.parse_error.is_some()`）皆回報 `SharedWorkerScriptFailed`，對所有等待連線的 client `SharedWorker` 派發 plain trusted `Event("error")` 並釋放 port（修正初版草案誤將靜態 parse error 歸為僅觸發 global `onerror` 的敘述）；僅在整張靜態模組圖成功解析並開始求值後的執行期錯誤（top-level `throw`、rejected promise、動態 `import()` 失敗、`importScripts()` 丟 `TypeError`）留在 `SharedWorkerGlobalScope` 處理、不發 `SharedWorkerScriptFailed`。
+   - `data:` module `SharedWorker` 的靜態 `import` 保留建立者的 `outside_origin` 作為 initiator（對齊 dedicated module worker）；靜態 `import` 帶 `RequestDestination::SharedWorker`（dedicated 帶 `RequestDestination::Worker`），動態 `import()` 帶 `RequestDestination::Script`。
 2. **自身 COEP 與 `crossOriginIsolated`**：
-   - Browser 依 SharedWorker 主腳本回應的 `PolicyContainer`（`blob:` 取建立者環境之 `PolicyContainer`、`data:` 恆非 isolated）與 secure context 計算其 `cross_origin_isolated`（不繼承 client 文件），連同該隔離維度決定 1A-1 行程的 `isolation` 鎖並傳入 `WorkerGlobalParams.cross_origin_isolated`。
+   - 依 HTML `#check-a-global-object's-embedder-policy` 第 1 步（只檢查 `DedicatedWorkerGlobalScope`）與 WPT `credentialless/shared-worker.https.window.js`，client 與 `SharedWorker` 的 COEP 不互擋（`unsafe-none`、`require-corp`、`credentialless` 頁面與 `SharedWorker` 皆可互通，去重 key 維持 `(StoragePartitionId, StorageKey, url, name)`）。
+   - Browser 依 SharedWorker 主腳本回應的 `PolicyContainer`（`blob:` 取 `createObjectURL()` 建立者快照，不隨 `owner set` 事後動態升級；`data:` 取連線文件之 COEP 且因 opaque 恆非 isolated）與 secure context 計算其 `cross_origin_isolated`（`!opaque && is_web_secure_context && embedder_policy.compatible_with_cross_origin_isolation()`，不繼承 client 文件的 COOP），連同該隔離維度決定 1A-1 行程的 `isolation` 鎖並傳入 `WorkerGlobalParams.cross_origin_isolated`。
    - SharedWorker 自身若為 `crossOriginIsolated == true`，其 realm 自動安裝 `SharedArrayBuffer` 並走 5 µs `TimeClamper`，可與自身建立的 nested dedicated worker 共用 `SharedArrayBuffer`，而與任何 Window 之間因獨立 `AgentCluster::unique()` 必觸發 `messageerror`。
 3. **WPT、情境與文件收尾**：
    - 全面檢視並更新現有 213 份卡在缺 `SharedWorker` 的 WPT metadata（`workers/`、`fetch/`、`html/cross-origin-embedder-policy/`、`html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/` 等），轉綠通過項目並為超出範圍者（如 `extendedLifetime`、XHR、Reporting）保留精確預期原因。
@@ -208,11 +210,15 @@ self.onconnect = (e) => {
 10. **第 2 段 2-b-2 採 2-b-2-a：`PortRouter` 以 `pending_releases: VecDeque<RendererId>`（附上限）排隊重疊的 `ReleasePort` 交棒**。`release()` 僅驗 `found.home == Some(renderer)`，前一手 `PortReleaseDone` 補回前段訊息後再依序推進下一手的 `Action::Released`，全部排空後才 `flush` 與建 lane；同時支援 `A → B → C` 與 `A → B → A` 迴力鏢連轉不誤殺。不選 2-b-2-b（拒絕迴力鏢）與 2-b-2-c（暫緩）。
 11. **第 2 段 2-c 採 2-c-1：`WorkerEngine::run_classic_script` 改回傳具名 `ScriptRunOutcome::{Ran, ParseError}`，Browser 將 `pending_ports` 留於 `PortRouter::claim` 暫管，待 worker 回報 `SharedWorkerStarted` 再 `deliver_and_arrive` 送出 `SharedWorkerConnect`**。網路／非 2xx／MIME／COEP 錯誤於 Browser 攔下、頂層語法錯誤（含 classic 內靜態 `import`）回報 `SharedWorkerScriptFailed`，兩者皆對所有等待 client 派發 plain `Event("error")`（非 `ErrorEvent`）並 `ports.dropped()`；執行期例外（含 `eval()`／`JSON.parse()` 的 `SyntaxError`）僅於 `SharedWorkerGlobalScope` 觸發 `onerror` 與 console、不冒泡且 worker 繼續服務。不選 2-c-1b（不等 `Started` 先送 port）與 2-c-2（語法錯誤吞在 global）。
 
+2026-12-07：
+
+12. **第 3 段 3-a 採 3-a-1：Browser 抓 module `SharedWorker` 主腳本（依 `options.credentials`、嚴格 JS MIME、`RequestDestination::SharedWorker`），worker 執行緒沿用 `run_module_graph`／`module_fetched` 抓靜態子模組；`module_graph_done()` 回 `Some(false)`（`root.is_none() || parse_error.is_some()`）回報 `SharedWorkerScriptFailed`（所有 pending client 收 plain `Event("error")` 並 `ports.dropped()`），回 `Some(true)` 時若同步 `self.close()` 回報 `SharedWorkerGone`、否則回報 `SharedWorkerStarted` 放行 `connect`**。同步更正 RFC 第 143 行原將靜態 parse error 誤歸為 global `onerror` 的敘述（依 HTML §10.2.5 與 WPT `workers/modules/shared-worker-parse-error-failure.html`），並補齊 `start_module_fetch` 依 `outside` 與 `WorkerKind` 設定 `RequestDestination::{SharedWorker, Worker, Script}` 及 `data:` module `SharedWorker` 的 `outside_origin`。不選 3-a-2（`parse_error` 吞在 global：違反規範與 WPT）與 3-a-3（Browser 解析整張模組圖：違反 `browser` 不連 V8 邊界，Chromium 亦只在 Browser 抓 root）。
+13. **第 3 段 3-b 採 3-b-1：移除第 2 段暫行的 client COEP 阻擋（對齊 HTML `#check-a-global-object's-embedder-policy` 第 1 步與 Chromium `SharedWorkerHost`），`SharedWorker` 的 `crossOriginIsolated` 改為 `!opaque && is_web_secure_context && embedder_policy.compatible_with_cross_origin_isolation()`（不繼承 client Window 的 COOP）並據此鎖定 1A-1 行程 `isolation`；`blob:`／`data:` COEP 維持建立時靜態拍板，不做 `owner set` 事後動態升級**。去重 key 維持 `(StoragePartitionId, StorageKey, url, name)`（且依 HTML `#dom-sharedworker` 與 WPT `workers/SharedWorker_dataUrl.html` 連同 `data:` URL 亦按建立者 `StorageKey` 去重，同時 worker 自身 global origin 維持 opaque `"null"`）；`blob:` 同時繼承 `blob_maker` 的 `PolicyContainer`（`embedder_policy` 與 `is_web_secure_context`）。不選 3-b-2（保留 client COEP 阻擋：違反 HTML 與 WPT `credentialless/shared-worker.https.window.js`）與 3-b-3（`owner set` 動態升級 `blob:` COEP：違背現行快照模型且與既有 1A-1 `ProcessLock` 衝突，Chrome 亦不實作）。
+14. **第 3 段 3-c 採 3-c-1：全數收斂 8 個目錄的 216 份 `SharedWorker` 相關 WPT metadata（`fetch/` 111、`workers/` 67、`html/` 32、`FileAPI/` 2、`WebCryptoAPI/` 1、`hr-time/` 1、`performance-timeline/` 1、`user-timing/` 1），補上 `resources/demo.html` 示範與 `tests/scenarios/` 跨分頁情境及文件收尾；既有的跨行程 `TransferableMessage` resizable `ArrayBuffer`（遺失 `maxByteLength`）不綁入本 RFC，另案處理**。不選 3-c-2（順手改 `TransferableMessage`／可能牽動 `rusty_v8` fork，軸線外溢）與 3-c-3（延後 `fetch/` 111 份，留下過時停用標記）。
+
 ## 待決定
 
-1. **第 3 段開工前**：
-   - Module `SharedWorker` 的 `parse_error` 與 fetch 失敗在 `module_graph_done()` 的區分細節。
-   - COEP `credentialless` 頁面連線至 `SharedWorker` 時的詳細相容矩陣（逐條核對 WPT `html/cross-origin-embedder-policy/credentialless/shared-worker.https.window.js`）。
+目前無待決定項目（第 1–3 段細部決定皆已確認）。
 
 ## 之後的可能
 

@@ -845,6 +845,29 @@
         });
       }
     </script>
+    <p class="layer-note">SharedWorker: clicking "Ping shared worker" starts a worker in an
+       independent worker-only renderer process (same-origin pages over HTTP share one
+       <code>SharedWorker</code> instance across tabs via <code>MessagePort</code>;
+       <code>about:demo</code> has an opaque origin, so it runs a <code>data:</code> module
+       worker of its own).</p>
+    <p><span id="sw-ping" class="button" onclick="pingSharedWorker()">Ping shared worker</span>
+       <span id="sw-note">Not connected yet.</span></p>
+    <script>
+      let demoSharedWorker = null;
+      function pingSharedWorker() {
+        if (!demoSharedWorker) {
+          const src = "let n = 0; self.onconnect = (e) => { const p = e.ports[0]; p.onmessage = () => { n++; p.postMessage(n); }; };";
+          demoSharedWorker = new SharedWorker("data:text/javascript," + encodeURIComponent(src), { type: "module", name: "demo" });
+          demoSharedWorker.port.onmessage = (e) => {
+            document.getElementById("sw-note").textContent = `SharedWorker replied: ping #${e.data}.`;
+          };
+          demoSharedWorker.onerror = () => {
+            document.getElementById("sw-note").textContent = "SharedWorker failed to start.";
+          };
+        }
+        demoSharedWorker.port.postMessage("ping");
+      }
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

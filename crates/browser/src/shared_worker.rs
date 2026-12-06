@@ -1,5 +1,5 @@
 //! Browser-side `SharedWorker` coordination (Chromium's `SharedWorkerServiceImpl`
-//! and `SharedWorkerHost`): deduplicates classic shared workers by
+//! and `SharedWorkerHost`): deduplicates classic and module shared workers by
 //! `(StoragePartitionId, StorageKey, constructor_url, name)`, validates client
 //! options mismatches (`(module, credentials)`), fetches the main script before
 //! choosing or launching a worker-only [`RenderProcessHost`], claims client
@@ -17,8 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crossbeam_channel::Sender;
 use net::{BlobPartition, LoadHandle};
 use protocol::network::{
-    CredentialsMode, CrossOriginEmbedderPolicy, LoadResult, RequestDestination, RequestMode,
-    ResourceRequest,
+    CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest,
 };
 use protocol::renderer::{RendererMsg, Routed, SharedWorkerInit};
 use protocol::viz::VizMsg;
@@ -79,9 +78,6 @@ pub(crate) struct ClientEntry {
 struct PendingClient {
     client: ClientEntry,
     port: PortId,
-    /// Whether this client's own embedder policy requires a cross-origin
-    /// isolation compatible worker COEP.
-    requires_coep: bool,
 }
 
 /// Inputs captured from the connecting `WebContents` to launch a worker-only
@@ -137,6 +133,7 @@ enum HostState {
     /// fetch if all waiting clients leave.
     FetchingScript {
         _load: Option<LoadHandle>,
+        request_url: String,
         pending: Vec<PendingClient>,
         owner_params: Box<LoaderParams>,
         blob_maker: Option<net::policy_container::PolicyContainer>,
@@ -149,8 +146,8 @@ enum HostState {
         renderer: RendererId,
         pending: Vec<PendingClient>,
     },
-    /// The worker compiled and evaluated its classic script and accepts
-    /// `connect` events immediately.
+    /// The worker compiled and evaluated its classic or module script and
+    /// accepts `connect` events immediately.
     Running {
         renderer: RendererId,
         clients: Vec<ClientEntry>,
@@ -161,7 +158,6 @@ struct SharedWorkerHost {
     key: Option<SharedWorkerKey>,
     name: String,
     options: WorkerOptionsKey,
-    embedder_policy: CrossOriginEmbedderPolicy,
     ports: PortRouting,
     state: HostState,
 }
@@ -242,21 +238,23 @@ impl SharedWorkerService {
             module,
             credentials,
         };
-        let requires_coep = owner_params
-            .policy_container
-            .embedder_policy
-            .compatible_with_cross_origin_isolation();
 
-        // Tuple-origin non-`data:` workers deduplicate within their
-        // `(StoragePartitionId, StorageKey, url, name)`. `data:` URLs have a
-        // fresh opaque origin per HTML and are never shared across instances.
-        let share_key = (!is_data_url && owner_params.origin.is_tuple()).then(|| SharedWorkerKey {
+        // Per HTML `#dom-sharedworker`, tuple-origin documents deduplicate by
+        // constructor `(StoragePartitionId, StorageKey, url, name)` — including
+        // `data:` URLs (whose *worker* global scope still gets a fresh opaque
+        // origin, while same-StorageKey documents share the instance and
+        // cross-origin or opaque creators never do).
+        let share_key = owner_params.origin.is_tuple().then(|| SharedWorkerKey {
             partition: launch.partition.id(),
             storage_key: owner_params.storage_key.clone(),
             url: parsed_url.as_str().to_owned(),
             name: name.clone(),
         });
 
+        // Per HTML's "check a global object's embedder policy" step 1, client
+        // COEP does not block connecting to a `SharedWorker` (it lives in its
+        // own unique agent cluster and isolated process when cross-origin
+        // isolated).
         if let Some(key) = &share_key
             && let Some(&token) = self.by_key.get(key)
             && let Some(existing) = self.workers.get_mut(&token)
@@ -266,39 +264,11 @@ impl SharedWorkerService {
                 return Ok(());
             }
             match &mut existing.state {
-                HostState::FetchingScript { pending, .. } => {
-                    pending.push(PendingClient {
-                        client,
-                        port,
-                        requires_coep,
-                    });
-                    return Ok(());
-                }
-                HostState::Starting { pending, .. } => {
-                    if requires_coep
-                        && !existing
-                            .embedder_policy
-                            .compatible_with_cross_origin_isolation()
-                    {
-                        reject_client(pool, &ports, client, port);
-                        return Ok(());
-                    }
-                    pending.push(PendingClient {
-                        client,
-                        port,
-                        requires_coep,
-                    });
+                HostState::FetchingScript { pending, .. } | HostState::Starting { pending, .. } => {
+                    pending.push(PendingClient { client, port });
                     return Ok(());
                 }
                 HostState::Running { renderer, clients } => {
-                    if requires_coep
-                        && !existing
-                            .embedder_policy
-                            .compatible_with_cross_origin_isolation()
-                    {
-                        reject_client(pool, &ports, client, port);
-                        return Ok(());
-                    }
                     let worker_renderer = *renderer;
                     clients.push(client);
                     let to_renderer = pool.sender(worker_renderer);
@@ -308,20 +278,19 @@ impl SharedWorkerService {
             }
         }
 
-        // Module shared workers are rejected cleanly until supported.
-        if options.module {
-            reject_client(pool, &ports, client, port);
-            return Ok(());
-        }
-
         let token = SharedWorkerToken(random_token());
         let mut resource_request =
             ResourceRequest::new(parsed_url.as_str(), RequestDestination::SharedWorker);
         resource_request.mode = RequestMode::SameOrigin;
-        // Classic shared worker main script always fetches with `same-origin`
+        // Classic shared worker main scripts always fetch with `same-origin`
         // credentials regardless of `options.credentials` (which is still kept
-        // in `options` for mismatch comparison).
-        resource_request.credentials = CredentialsMode::SameOrigin;
+        // in `options` for mismatch checks); module root scripts use
+        // `options.credentials` per HTML's "fetch a module worker script graph".
+        resource_request.credentials = if options.module {
+            options.credentials
+        } else {
+            CredentialsMode::SameOrigin
+        };
         resource_request.initiator = Some(origin_lock(&owner_params.origin));
         let mut trusted = if owner_params.origin.is_tuple() {
             owner_params.trusted.clone()
@@ -374,15 +343,11 @@ impl SharedWorkerService {
                 key: share_key,
                 name,
                 options,
-                embedder_policy: owner_params.policy_container.embedder_policy,
                 ports,
                 state: HostState::FetchingScript {
                     _load: load_handle,
-                    pending: vec![PendingClient {
-                        client,
-                        port,
-                        requires_coep,
-                    }],
+                    request_url: parsed_url.into(),
+                    pending: vec![PendingClient { client, port }],
                     owner_params: Box::new(owner_params),
                     blob_maker,
                     launch: Box::new(launch),
@@ -407,6 +372,7 @@ impl SharedWorkerService {
         };
         let HostState::FetchingScript {
             _load,
+            request_url,
             pending,
             owner_params,
             blob_maker,
@@ -442,37 +408,22 @@ impl SharedWorkerService {
             owner_params.policy_container,
             blob_maker,
         );
-        // Creator's COEP check (HTML's "check a global object's embedder policy").
-        if owner_params
-            .policy_container
-            .embedder_policy
-            .compatible_with_cross_origin_isolation()
-            && !embedder_policy.compatible_with_cross_origin_isolation()
-        {
-            fail_all(self, pool, pending);
-            return;
-        }
-        let Some((source, final_url)) = renderer::decode_classic_worker_script(&result) else {
+        let decoded = if host.options.module {
+            renderer::decode_module_worker_script(&result)
+        } else {
+            renderer::decode_classic_worker_script(&result)
+        };
+        let Some((source, final_url)) = decoded else {
             fail_all(self, pool, pending);
             return;
         };
-
-        // Any later client that joined mid-fetch with a stricter COEP requirement
-        // is rejected individually without breaking compatible clients.
-        let mut compatible = Vec::with_capacity(pending.len());
-        for waiting in pending {
-            if waiting.requires_coep && !embedder_policy.compatible_with_cross_origin_isolation() {
-                reject_client(pool, &host.ports, waiting.client, waiting.port);
-            } else {
-                compatible.push(waiting);
-            }
-        }
-        if compatible.is_empty() {
-            if let Some(key) = &host.key {
-                self.by_key.remove(key);
-            }
-            return;
-        }
+        let worker_is_secure_context = if is_blob_url(&response.head.url) {
+            blob_maker
+                .unwrap_or(owner_params.policy_container)
+                .is_web_secure_context
+        } else {
+            owner_params.policy_container.is_web_secure_context
+        };
 
         let opaque = is_data_url || !owner_params.origin.is_tuple();
         let (worker_origin, worker_storage_key, worker_isolation, cross_origin_isolated) = if opaque
@@ -481,7 +432,9 @@ impl SharedWorkerService {
             let storage_key = site::StorageKey::first_party(&origin);
             (origin, storage_key, None, false)
         } else {
-            let coi = owner_params.isolation.is_some()
+            // A SharedWorker's cross-origin isolation depends solely on its own
+            // embedder policy in a secure context (not its creator's COOP).
+            let coi = worker_is_secure_context
                 && embedder_policy.compatible_with_cross_origin_isolation();
             let isolation = coi.then(|| owner_params.origin.clone());
             (
@@ -508,7 +461,7 @@ impl SharedWorkerService {
         ) {
             Some(renderer) => renderer,
             None => {
-                fail_all(self, pool, compatible);
+                fail_all(self, pool, pending);
                 return;
             }
         };
@@ -527,21 +480,33 @@ impl SharedWorkerService {
             trusted: worker_trusted,
             policy_container: net::policy_container::PolicyContainer {
                 embedder_policy,
+                is_web_secure_context: worker_is_secure_context,
                 ..owner_params.policy_container
             },
             isolation: worker_isolation,
         };
+        let outside_origin = owner_params.origin;
         // Register standalone loader before `CreateSharedWorker` so early
         // subresource fetches or nested workers on the IO thread never race.
-        pool.register_shared_worker(renderer, token, worker_params, opaque);
+        pool.register_shared_worker(
+            renderer,
+            token,
+            worker_params,
+            outside_origin.clone(),
+            opaque,
+        );
         pool.send_process(
             renderer,
             RendererMsg::CreateSharedWorker(Box::new(SharedWorkerInit {
                 worker: token,
+                request_url,
                 url: final_url.into(),
                 name: host.name.clone(),
                 origin: origin_lock(&worker_origin),
+                owner_origin: origin_lock(&outside_origin),
                 opaque,
+                module: host.options.module,
+                credentials: host.options.credentials,
                 source,
                 cross_origin_isolated,
             })),
@@ -552,12 +517,8 @@ impl SharedWorkerService {
                 key: host.key,
                 name: host.name,
                 options: host.options,
-                embedder_policy,
                 ports: host.ports,
-                state: HostState::Starting {
-                    renderer,
-                    pending: compatible,
-                },
+                state: HostState::Starting { renderer, pending },
             },
         );
     }
@@ -1113,6 +1074,10 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        fn worker_tokens(&self) -> Vec<SharedWorkerToken> {
+            self.hosts.shared_worker_tokens_for_testing()
+        }
+
         fn only_worker_token(&self) -> SharedWorkerToken {
             let tokens: Vec<_> = self.hosts.shared_worker_tokens_for_testing();
             assert_eq!(tokens.len(), 1, "expected 1 worker token, got {tokens:?}");
@@ -1146,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_by_partition_storage_key_url_name_and_never_shares_data_urls() {
+    fn deduplicates_by_partition_storage_key_url_name_including_data_urls() {
         let mut f = Fixture::new();
         let p1 = f.partition.clone();
         let p2 =
@@ -1243,7 +1208,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.hosts.shared_worker_count(), 4);
-        // `data:` URLs are never deduplicated even from the exact same document.
+        // `data:` URLs deduplicate by constructor `(partition, StorageKey, url, name)`
+        // per HTML `#dom-sharedworker`: same-StorageKey documents share one instance
+        // (while its internal global origin stays opaque), and cross-StorageKey
+        // documents get separate instances.
         f.connect(
             &p1,
             r1,
@@ -1268,6 +1236,21 @@ mod tests {
             false,
             CredentialsMode::SameOrigin,
             port7,
+        )
+        .unwrap();
+        assert_eq!(f.hosts.shared_worker_count(), 5);
+        let (port8, _) = f.export_port(&p1, r_third, 8);
+        f.connect(
+            &p1,
+            r_third,
+            root_third,
+            l_third,
+            8,
+            "data:text/javascript,1",
+            "d",
+            false,
+            CredentialsMode::SameOrigin,
+            port8,
         )
         .unwrap();
         assert_eq!(f.hosts.shared_worker_count(), 6);
@@ -1332,13 +1315,13 @@ mod tests {
         }
         assert_eq!(f.hosts.shared_worker_count(), 1);
 
-        // Cross-origin, unsupported schemes, and fresh module workers fail asynchronously without bad message.
+        // Cross-origin and unsupported schemes fail asynchronously without bad message.
         for (idx, (url, module)) in [
             ("https://b.test/sw.js", false),
             ("about:blank", false),
             ("javascript:1", false),
             ("ftp://a.test/sw.js", false),
-            ("https://a.test/fresh-mod.js", true),
+            ("https://b.test/mod.js", true),
         ]
         .into_iter()
         .enumerate()
@@ -1699,9 +1682,10 @@ mod tests {
     }
 
     #[test]
-    fn coep_mismatch_rejects_incompatible_worker_and_stricter_client() {
+    fn coep_allows_cross_policy_clients_and_isolates_by_own_coep() {
         let mut f = Fixture::new();
         let p = f.partition.clone();
+        // Plain non-COOP/non-COEP secure client vs COEP require-corp isolated client.
         let (r_lax, root_lax, l_lax) = f.add_client(&p, "https://a.test/");
         let (r_coep, root_coep, l_coep) = f.add_client_with(
             &p,
@@ -1710,10 +1694,12 @@ mod tests {
             Coep::RequireCorp,
             Some("https://a.test/"),
         );
-        // Creator requires COEP, response lacks COEP -> fails the entire worker
-        // (including a lax client that joined mid-fetch).
-        let (p1, s1) = f.export_port(&p, r_coep, 1);
-        let (p1_lax, s1_lax) = f.export_port(&p, r_lax, 11);
+
+        // COEP client connecting to an `unsafe-none` SharedWorker MUST succeed
+        // (HTML "check a global object's embedder policy" only applies to
+        // DedicatedWorkerGlobalScope) and deduplicate with a lax client.
+        let (p1, _) = f.export_port(&p, r_coep, 1);
+        let (p1_lax, _) = f.export_port(&p, r_lax, 11);
         f.connect(
             &p,
             r_coep,
@@ -1743,73 +1729,212 @@ mod tests {
         let t1 = f.only_worker_token();
         f.hosts
             .on_shared_worker_script_fetched(t1, js_response("https://a.test/nocoep.js", "", None));
-        assert_eq!(f.hosts.shared_worker_count(), 0);
-        let msgs = f.drain_messages(r_coep);
-        assert!(
-            msgs.iter()
-                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 1 }))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s1))
-        );
-        let lax_msgs = f.drain_messages(r_lax);
-        assert!(
-            lax_msgs
-                .iter()
-                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 11 }))
-        );
-        assert!(
-            lax_msgs
-                .iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s1_lax))
-        );
+        assert_eq!(f.hosts.shared_worker_count(), 1);
+        assert!(f.drain_messages(r_coep).is_empty());
+        assert!(f.drain_messages(r_lax).is_empty());
+        let w_nocoep = f.hosts.shared_worker_renderer_for_testing(t1).unwrap();
+        let init1 = f
+            .drain_messages(w_nocoep)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for nocoep.js");
+        assert!(!init1.cross_origin_isolated);
 
-        // Lax creator succeeds, stricter client joining mid-fetch is rejected alone.
+        // A late COEP client joining a Starting or Running `unsafe-none` worker also succeeds.
+        let (p_late_start, _) = f.export_port(&p, r_coep, 12);
+        f.connect(
+            &p,
+            r_coep,
+            root_coep,
+            l_coep,
+            12,
+            "https://a.test/nocoep.js",
+            "",
+            false,
+            CredentialsMode::SameOrigin,
+            p_late_start,
+        )
+        .unwrap();
+        assert!(f.drain_messages(r_coep).is_empty());
+        f.hosts.handle_process_message(
+            w_nocoep,
+            &protocol::renderer::RendererHostMsg::SharedWorkerStarted { worker: t1 },
+        );
+        let (p_late_run, _) = f.export_port(&p, r_coep, 13);
+        f.connect(
+            &p,
+            r_coep,
+            root_coep,
+            l_coep,
+            13,
+            "https://a.test/nocoep.js",
+            "",
+            false,
+            CredentialsMode::SameOrigin,
+            p_late_run,
+        )
+        .unwrap();
+        assert!(!f.drain_messages(r_coep).iter().any(|m| matches!(
+            m,
+            RendererMsg::SharedWorkerError { .. } | RendererMsg::PortClosed { .. }
+        )));
+        assert!(f.drain_messages(w_nocoep).iter().any(|m| matches!(
+            m,
+            RendererMsg::SharedWorkerConnect { worker, port } if *worker == t1 && *port == p_late_run
+        )));
+
+        // Plain non-COOP client opening a `COEP: require-corp` SharedWorker in a
+        // secure context gets `cross_origin_isolated == true` and a SEPARATE
+        // worker-only process from `w_nocoep`!
         let (p2, _) = f.export_port(&p, r_lax, 2);
-        let (p3, s3) = f.export_port(&p, r_coep, 3);
         f.connect(
             &p,
             r_lax,
             root_lax,
             l_lax,
             2,
-            "https://a.test/lax.js",
+            "https://a.test/coep.js",
             "",
             false,
             CredentialsMode::SameOrigin,
             p2,
         )
         .unwrap();
+        let t2 = f.worker_tokens().into_iter().find(|t| *t != t1).unwrap();
+        f.hosts.on_shared_worker_script_fetched(
+            t2,
+            js_response("https://a.test/coep.js", "", Some("require-corp")),
+        );
+        let w_coep = f.hosts.shared_worker_renderer_for_testing(t2).unwrap();
+        assert_ne!(
+            w_coep, w_nocoep,
+            "cross-origin isolated SharedWorker must not share a process with unsafe-none worker"
+        );
+        let init2 = f
+            .drain_messages(w_coep)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for coep.js");
+        assert!(init2.cross_origin_isolated);
+
+        // `data:` SharedWorker from a COEP creator remains opaque and NOT cross-origin isolated.
+        let (p3, _) = f.export_port(&p, r_coep, 3);
+        let data_url = "data:text/javascript,export default 1;";
         f.connect(
             &p,
             r_coep,
             root_coep,
             l_coep,
             3,
-            "https://a.test/lax.js",
+            data_url,
             "",
-            false,
-            CredentialsMode::SameOrigin,
+            true,
+            CredentialsMode::Include,
             p3,
         )
         .unwrap();
-        let t2 = f.only_worker_token();
+        let t3 = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t1 && *t != t2)
+            .unwrap();
         f.hosts
-            .on_shared_worker_script_fetched(t2, js_response("https://a.test/lax.js", "", None));
-        assert_eq!(f.hosts.shared_worker_count(), 1);
-        let coep_msgs = f.drain_messages(r_coep);
+            .on_shared_worker_script_fetched(t3, js_response(data_url, "export default 1;", None));
+        let w_data = f.hosts.shared_worker_renderer_for_testing(t3).unwrap();
+        let init3 = f
+            .drain_messages(w_data)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for data: module");
+        assert!(init3.opaque);
+        assert!(!init3.cross_origin_isolated);
+        assert!(init3.module);
+        assert_eq!(init3.credentials, CredentialsMode::Include);
+        assert_eq!(init3.origin, "null");
+        assert_eq!(init3.owner_origin, "https://a.test");
+        assert_eq!(init3.request_url, data_url);
+
+        p.close();
+    }
+
+    #[test]
+    fn module_worker_preserves_request_url_and_rejects_non_js_mime_on_data() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, "https://a.test/");
+
+        // Redirected module root retains request_url != final url.
+        let (p1, _) = f.export_port(&p, r1, 1);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            1,
+            "https://a.test/entry.mjs",
+            "m",
+            true,
+            CredentialsMode::Omit,
+            p1,
+        )
+        .unwrap();
+        let t1 = f.only_worker_token();
+        f.hosts.on_shared_worker_script_fetched(
+            t1,
+            js_response("https://a.test/final.mjs", "export const x = 1;", None),
+        );
+        let w1 = f.hosts.shared_worker_renderer_for_testing(t1).unwrap();
+        let init = f
+            .drain_messages(w1)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for module");
+        assert!(init.module);
+        assert_eq!(init.credentials, CredentialsMode::Omit);
+        assert_eq!(init.request_url, "https://a.test/entry.mjs");
+        assert_eq!(init.url, "https://a.test/final.mjs");
+
+        // Module data: URL with non-JS MIME type is rejected (unlike classic data:).
+        let (p2, s2) = f.export_port(&p, r1, 2);
+        let bad_data = "data:text/plain,export const y = 2;";
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            2,
+            bad_data,
+            "",
+            true,
+            CredentialsMode::SameOrigin,
+            p2,
+        )
+        .unwrap();
+        let t2 = f.worker_tokens().into_iter().find(|t| *t != t1).unwrap();
+        let mut bad_resp = js_response(bad_data, "export const y = 2;", None).unwrap();
+        bad_resp.head.mime_type = "text/plain".to_owned();
+        f.hosts.on_shared_worker_script_fetched(t2, Ok(bad_resp));
+        let msgs = f.drain_messages(r1);
         assert!(
-            coep_msgs
-                .iter()
-                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 3 }))
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 2 }))
         );
         assert!(
-            coep_msgs
-                .iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s3))
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
         );
-        assert!(f.drain_messages(r_lax).is_empty());
 
         p.close();
     }

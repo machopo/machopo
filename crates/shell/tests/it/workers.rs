@@ -1069,7 +1069,7 @@ fn shared_worker_connect_options_data_blob_and_errors() {
          error:true:true:false|error:true:true:false|error:true:true:false|\
          error:true:true:false|error:true:true:false|error:true:true:false|\
          error:true:true:false|error:true:true:false|error:true:true:false|\
-         rt=3:false|1:null|1:null|blob-ok|error:true:true:false|/sub/final.js:loaded|win=0"
+         rt=3:false|1:null|2:null|blob-ok|error:true:true:false|/sub/final.js:loaded|win=0"
     );
 }
 
@@ -1237,6 +1237,33 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
         (
             "/sw2.js",
             js("onconnect = e => e.ports[0].postMessage('sw2-ok');"),
+        ),
+        (
+            "/sw-coi-1.js",
+            js("onconnect = e => e.ports[0].postMessage('coi1:' + self.crossOriginIsolated);")
+                .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        (
+            "/sw-coi-2.js",
+            js("onconnect = e => e.ports[0].postMessage('coi2:' + self.crossOriginIsolated);")
+                .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        (
+            "/tab-coi",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>
+                   (async () => {
+                     const ask = url => new Promise(r => {
+                       const w = new SharedWorker(url);
+                       w.port.onmessage = e => r(e.data);
+                     });
+                     const a = await ask('/sw-coi-1.js');
+                     const b = await ask('/sw-coi-2.js');
+                     document.title = a + ',' + b;
+                   })();
+                 </script>",
+            ),
         ),
         (
             "/tab1",
@@ -1508,8 +1535,293 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
         "WorkerA terminated immediately when last origin-A owner document navigated away"
     );
 
+    // Two `COEP: require-corp` SharedWorkers on origin A opened from a non-COOP
+    // tab report `crossOriginIsolated === true` and share ONE isolated
+    // worker-only host, separate from an `unsafe-none` SharedWorker.
+    view.navigate(&server_a.url("/tab-coi"));
+    pump_until(
+        &mut view,
+        &viz_rx,
+        &host_rx,
+        &mut begin_frames,
+        &mut clients,
+        &mut frame_time,
+        |v| v.contents(tab2).map(WebContents::title) == Some("coi1:true,coi2:true"),
+    );
+    assert_eq!(
+        view.hosts().host_count(),
+        4,
+        "Tab2 + TabB + WorkerB + 1 shared isolated WorkerA host for both COEP workers"
+    );
+
     view.shutdown();
     partition.close();
+}
+
+#[test]
+fn shared_worker_module_graph_destinations_credentials_data_and_errors() {
+    let page = "<!DOCTYPE html><script>
+      const report = text => testRunner.reportHarnessResults(String(text));
+      (async () => {
+        let winErrors = 0;
+        window.onerror = () => { winErrors++; };
+        const waitErr = (url, opts) => new Promise(resolve => {
+          const w = new SharedWorker(url, opts);
+          w.onerror = e => resolve((e instanceof Event) && !(e instanceof ErrorEvent) && e.isTrusted ? 'err' : 'bad-err');
+          w.port.onmessage = () => resolve('unexpected-msg');
+        });
+        const ask = (url, opts) => new Promise((resolve, reject) => {
+          const w = new SharedWorker(url, opts);
+          w.onerror = () => reject(new Error('unexpected error for ' + url));
+          w.port.onmessage = e => resolve(e.data);
+          w.port.postMessage('go');
+        });
+
+        // Launch async-import-then-close worker first so later same-host worker
+        // round-trips flush before checking that it closed cleanly without error.
+        let closeSawErr = false;
+        const closeWorker = new SharedWorker('/close-after-import.mjs', { type: 'module' });
+        closeWorker.onerror = () => { closeSawErr = true; };
+
+        const ok = await ask('/mod.mjs', { type: 'module' });
+        const omit = await ask('/mod-omit.mjs', { type: 'module', credentials: 'omit' });
+        const badRoot = await waitErr('/bad-root.mjs', { type: 'module' });
+        const badDep = await waitErr('/bad-dep-entry.mjs', { type: 'module' });
+        const missDep = await waitErr('/missing-dep-entry.mjs', { type: 'module' });
+        const runtime = await ask('/runtime-err.mjs', { type: 'module' });
+
+        // `data:` module SharedWorker uses creator origin for static import (succeeds without ACAO)
+        // and opaque origin for dynamic import (rejected without ACAO).
+        const dataSrc = `
+          import { v } from '${location.origin}/dep.mjs';
+          self.onconnect = async e => {
+            const dyn = await import('${location.origin}/dep.mjs?dyn').then(() => 'ok', () => 'refused');
+            e.ports[0].postMessage(v + ':' + dyn);
+          };
+        `;
+        const dataRes = await ask('data:text/javascript,' + encodeURIComponent(dataSrc), { type: 'module' });
+
+        // Non-JS MIME type on blob: module SharedWorker is rejected strictly.
+        const badBlob = URL.createObjectURL(new Blob(['export const z = 1;'], { type: 'text/plain' }));
+        const badBlobRes = await waitErr(badBlob, { type: 'module' });
+        URL.revokeObjectURL(badBlob);
+
+        const closeErr = closeSawErr ? 'saw-err' : 'clean';
+        report([ok, omit, badRoot, badDep, missDep, runtime, closeErr, dataRes, badBlobRes, 'w=' + winErrors].join('|'));
+      })();
+    </script>";
+
+    let server = serve(&[
+        (
+            "/",
+            Route::ok("text/html", page).with_header("Set-Cookie", "sid=1; Path=/"),
+        ),
+        (
+            "/mod.mjs",
+            js("import { v } from '/dep.mjs';
+                let impErr = 'none';
+                try { importScripts('/dep.mjs'); } catch (e) { impErr = e.name; }
+                self.onconnect = async e => {
+                  const d = await import('/dyn.mjs');
+                  e.ports[0].postMessage(v + '+' + d.w + ':' + impErr);
+                };"),
+        ),
+        ("/dep.mjs", js("export const v = 'static';")),
+        ("/dyn.mjs", js("export const w = 'dyn';")),
+        (
+            "/mod-omit.mjs",
+            js("import { o } from '/dep-omit.mjs';
+                self.onconnect = e => e.ports[0].postMessage(o);"),
+        ),
+        ("/dep-omit.mjs", js("export const o = 'omit-ok';")),
+        ("/bad-root.mjs", js("export const = ;")),
+        (
+            "/bad-dep-entry.mjs",
+            js("import '/bad-dep.mjs'; self.onconnect = e => e.ports[0].postMessage('nope');"),
+        ),
+        ("/bad-dep.mjs", js("function ( {}")),
+        (
+            "/missing-dep-entry.mjs",
+            js(
+                "import '/does-not-exist.mjs'; self.onconnect = e => e.ports[0].postMessage('nope');",
+            ),
+        ),
+        (
+            "/runtime-err.mjs",
+            js("self.onconnect = e => e.ports[0].postMessage('alive');
+                throw new Error('runtime boom');"),
+        ),
+        (
+            "/close-after-import.mjs",
+            js("import '/dep.mjs';
+                self.close();"),
+        ),
+    ]);
+    let report = headless::run_testharness(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("module shared worker report");
+    assert_eq!(
+        report,
+        "static+dyn:TypeError|omit-ok|err|err|err|alive|clean|static:refused|err|w=0"
+    );
+
+    let reqs = server.requests();
+    let header_of = |target: &str, name: &str| -> Option<String> {
+        reqs.iter()
+            .find(|r| r.target == target)
+            .and_then(|r| r.header(name))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        header_of("/mod.mjs", "sec-fetch-dest").as_deref(),
+        Some("sharedworker")
+    );
+    assert_eq!(
+        header_of("/dep.mjs", "sec-fetch-dest").as_deref(),
+        Some("sharedworker")
+    );
+    assert_eq!(
+        header_of("/dyn.mjs", "sec-fetch-dest").as_deref(),
+        Some("script")
+    );
+    assert_eq!(header_of("/mod.mjs", "cookie").as_deref(), Some("sid=1"));
+    assert_eq!(header_of("/dep.mjs", "cookie").as_deref(), Some("sid=1"));
+    assert_eq!(header_of("/mod-omit.mjs", "cookie"), None);
+    assert_eq!(header_of("/dep-omit.mjs", "cookie"), None);
+    assert!(reqs.iter().any(|r| r.target == "/close-after-import.mjs"));
+}
+
+#[test]
+fn shared_worker_coep_cross_origin_isolated_and_sab() {
+    let other = serve(&[("/cross.txt", Route::ok("text/plain", "ok"))]);
+    let other_url = other.url("/cross.txt");
+
+    // 1. Plain non-COOP/non-COEP secure page spawns a `COEP: require-corp` SharedWorker:
+    //    worker itself is `crossOriginIsolated === true`, shares SharedArrayBuffer with
+    //    its nested dedicated worker, and blocks cross-origin no-cors fetch without CORP.
+    let plain_page = format!(
+        "<!DOCTYPE html><script>
+          const report = text => testRunner.reportHarnessResults(String(text));
+          const w = new SharedWorker('/coi-sw.js');
+          w.onerror = () => report('unexpected-error');
+          w.port.onmessage = e => report(e.data);
+          w.port.postMessage('{other_url}');
+        </script>"
+    );
+    let coi_sw = "self.onconnect = async e => {
+      const port = e.ports[0];
+      port.onmessage = async msg => {
+        const crossBlocked = await fetch(msg.data, { mode: 'no-cors' }).then(() => 'allowed', () => 'blocked');
+        const sab = new SharedArrayBuffer(4);
+        const view = new Uint8Array(sab);
+        view[0] = 41;
+        const child = new Worker('/nested-sab.js');
+        const bumped = await new Promise(r => {
+          child.onmessage = () => r(view[0]);
+          child.onerror = () => r('child-err');
+          child.postMessage(sab);
+        });
+        port.postMessage([self.crossOriginIsolated, crossBlocked, bumped].join(','));
+      };
+    };";
+    let nested_sab = "self.onmessage = e => {
+      const v = new Uint8Array(e.data);
+      v[0] += 1;
+      self.postMessage('done');
+    };";
+
+    // 2. COOP+COEP isolated page connects to:
+    //    - an `unsafe-none` SharedWorker (MUST succeed per HTML spec, cross-origin fetch allowed)
+    //    - a `require-corp` SharedWorker (exchanging SharedArrayBuffer fails with `messageerror` both ways).
+    let isolated_page = format!(
+        "<!DOCTYPE html><script>
+          const report = text => testRunner.reportHarnessResults(String(text));
+          (async () => {{
+            const lax = new SharedWorker('/lax-sw.js');
+            const laxRes = await new Promise(r => {{
+              lax.onerror = () => r('lax-blocked');
+              lax.port.onmessage = e => r(e.data);
+              lax.port.postMessage('{other_url}');
+            }});
+
+            const coi = new SharedWorker('/sab-fail-sw.js');
+            const sabRes = await new Promise(r => {{
+              let gotWinErr = false;
+              let gotSwErr = false;
+              coi.onerror = () => r('coi-err');
+              coi.port.onmessage = e => {{
+                if (e.data === 'sw-got-messageerror') {{
+                  gotSwErr = true;
+                  coi.port.postMessage('send-back');
+                }}
+              }};
+              coi.port.onmessageerror = () => {{
+                gotWinErr = true;
+                r(gotSwErr && gotWinErr ? 'both-messageerror' : 'partial');
+              }};
+              coi.port.postMessage(new SharedArrayBuffer(4));
+            }});
+            report([self.crossOriginIsolated, laxRes, sabRes].join('|'));
+          }})();
+        </script>"
+    );
+    let server = serve(&[
+        ("/plain", Route::ok("text/html", plain_page)),
+        (
+            "/isolated",
+            Route::ok("text/html", isolated_page)
+                .with_header("Cross-Origin-Opener-Policy", "same-origin")
+                .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        (
+            "/coi-sw.js",
+            js(coi_sw).with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        (
+            "/nested-sab.js",
+            js(nested_sab).with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+        (
+            "/lax-sw.js",
+            js("self.onconnect = e => {
+                  const p = e.ports[0];
+                  p.onmessage = async msg => {
+                    const res = await fetch(msg.data, { mode: 'no-cors' }).then(() => 'allowed', () => 'blocked');
+                    p.postMessage(self.crossOriginIsolated + ',' + res);
+                  };
+                };"),
+        ),
+        (
+            "/sab-fail-sw.js",
+            js("self.onconnect = e => {
+                  const p = e.ports[0];
+                  p.onmessageerror = () => p.postMessage('sw-got-messageerror');
+                  p.onmessage = msg => {
+                    if (msg.data === 'send-back') p.postMessage(new SharedArrayBuffer(4));
+                  };
+                };")
+            .with_header("Cross-Origin-Embedder-Policy", "require-corp"),
+        ),
+    ]);
+
+    let r1 = headless::run_testharness(
+        &server.url("/plain"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("plain page report");
+    assert_eq!(r1, "true,blocked,42");
+
+    let r2 = headless::run_testharness(
+        &server.url("/isolated"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("isolated page report");
+    assert_eq!(r2, "true|false,allowed|both-messageerror");
 }
 
 #[test]

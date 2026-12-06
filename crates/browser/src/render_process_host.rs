@@ -760,10 +760,14 @@ impl Worker {
         }
     }
 
-    fn for_shared(token: SharedWorkerToken, params: LoaderParams, opaque: bool) -> Self {
+    fn for_shared(
+        token: SharedWorkerToken,
+        params: LoaderParams,
+        outside_origin: url::Origin,
+        opaque: bool,
+    ) -> Self {
         let embedder_policy = Arc::new(OnceLock::new());
         let _ = embedder_policy.set(params.policy_container.embedder_policy);
-        let outside_origin = params.origin.clone();
         Self {
             creator_loader: 0,
             params,
@@ -1693,15 +1697,18 @@ impl RenderProcessHost {
     }
 
     /// Registers a standalone loader for browser-owned `SharedWorker` `token`
-    /// before `RendererMsg::CreateSharedWorker` is sent.
+    /// before `RendererMsg::CreateSharedWorker` is sent. `outside_origin` is
+    /// the creator's origin so opaque `data:` module shared workers can issue
+    /// static imports using HTML's outside settings object initiator.
     pub(crate) fn register_shared_worker(
         &self,
         token: SharedWorkerToken,
         params: LoaderParams,
+        outside_origin: url::Origin,
         opaque: bool,
     ) {
         let worker_token = WorkerToken::Shared(token);
-        let worker = Worker::for_shared(token, params, opaque);
+        let worker = Worker::for_shared(token, params, outside_origin, opaque);
         let partition = worker.blob_partition(self.renderer_id);
         let opaque_owner = worker.blob_opaque_owner;
         let mut loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);

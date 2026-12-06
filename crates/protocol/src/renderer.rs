@@ -307,16 +307,26 @@ impl TransferableMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedWorkerInit {
     pub worker: crate::SharedWorkerToken,
+    /// Constructor request URL before redirects (used as the root key in the
+    /// worker's module map for `type: "module"`).
+    pub request_url: String,
     /// Final response URL after redirects (`self.location.href` and API base URL).
     pub url: String,
     /// Worker name (`self.name`).
     pub name: String,
     /// Serialized origin (`"null"` when `opaque` is `true`).
     pub origin: String,
+    /// Serialized creator ("outside settings object") origin, used as the
+    /// initiator for static module imports from opaque `data:` shared workers.
+    pub owner_origin: String,
     /// Whether the worker executes with a unique opaque origin (`data:` URL or
     /// opaque creator context).
     pub opaque: bool,
-    /// Decoded classic main script source.
+    /// Whether the worker was created with `type: "module"`.
+    pub module: bool,
+    /// `WorkerOptions.credentials` (used for descendant static module fetches).
+    pub credentials: crate::network::CredentialsMode,
+    /// Decoded main script source (classic or module root).
     pub source: String,
     /// Whether the worker global scope has `crossOriginIsolated == true`.
     pub cross_origin_isolated: bool,

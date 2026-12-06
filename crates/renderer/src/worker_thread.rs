@@ -870,10 +870,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         });
     }
 
-    /// By CORS, for a `script` (HTML's "fetch a single module script":
-    /// the destination of a module worker's descendants is `worker`, as
-    /// Fetch's script-like ones go alike here), its owner's origin or its
-    /// own the initiator.
+    /// By CORS, with the worker's own destination (`worker` / `sharedworker`)
+    /// for static module-graph descendants (`outside`) and `script` for dynamic
+    /// `import()` (HTML's "fetch a module worker script graph" and "fetch an
+    /// `import()` module script graph").
     fn start_module_fetch(
         &self,
         url: &url::Url,
@@ -884,7 +884,15 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if self.shared.stopping() {
             return request_id;
         }
-        let mut request = ResourceRequest::new(url.as_str(), RequestDestination::Script);
+        let destination = if outside {
+            match self.token {
+                WorkerToken::Dedicated(_) => RequestDestination::Worker,
+                WorkerToken::Shared(_) => RequestDestination::SharedWorker,
+            }
+        } else {
+            RequestDestination::Script
+        };
+        let mut request = ResourceRequest::new(url.as_str(), destination);
         request.mode = RequestMode::Cors;
         request.credentials = crate::loader::script_credentials(credentials);
         request.initiator = Some(if outside {
@@ -1209,9 +1217,9 @@ fn run_shared(thread: SharedWorkerThread) {
         scheduler: scheduler.clone(),
         to_browser: to_browser.clone(),
         tasks: tasks.clone(),
-        origin: origin_str.clone(),
+        origin: origin_str,
         loader: 0,
-        owner_origin: origin_str,
+        owner_origin: init.owner_origin,
         last_request: Cell::new(0),
         fetches: fetches.clone(),
         module_fetches: module_fetches.clone(),
@@ -1227,7 +1235,7 @@ fn run_shared(thread: SharedWorkerThread) {
             time_origin,
             user_agent: agent.user_agent.clone(),
             webdriver: agent.webdriver,
-            module: false,
+            module: init.module,
             cross_origin_isolated: init.cross_origin_isolated,
             // Each SharedWorker lives in its own unique agent cluster, shared
             // only with its own nested dedicated workers.
@@ -1245,33 +1253,50 @@ fn run_shared(thread: SharedWorkerThread) {
         WorkerLoaders::Worker(0),
     ));
     engine.set_worker_host(workers.host());
-    let outcome = engine.run_classic_script(&ClassicScript {
-        source: &init.source,
-        url: url.as_str(),
-        base_url: None,
-        line: 1,
-        muted: false,
-        use_credentials: false,
-    });
+    let ran = if init.module {
+        let request_url = url::Url::parse(&init.request_url).unwrap_or_else(|_| url.clone());
+        let root = dom_api::module::FetchedModule {
+            url: url.clone(),
+            source: init.source,
+        };
+        engine.run_module_graph(
+            &request_url,
+            root,
+            crate::loader::script_cors(init.credentials),
+        )
+    } else {
+        Some(
+            engine.run_classic_script(&ClassicScript {
+                source: &init.source,
+                url: url.as_str(),
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+            }) == ScriptRunOutcome::Ran,
+        )
+    };
     if shared.stopping() {
         workers.terminate_all();
         return;
     }
-    if outcome == ScriptRunOutcome::ParseError {
+    if ran == Some(false) {
         workers.terminate_all();
         scheduler.remove_worker_route(worker_token);
         let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
         return;
     }
-    if closing.get() {
-        tasks.close();
-        workers.terminate_all();
-        scheduler.remove_worker_route(worker_token);
-        let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
-        return;
+    if ran == Some(true) {
+        if closing.get() {
+            tasks.close();
+            workers.terminate_all();
+            scheduler.remove_worker_route(worker_token);
+            let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
+            return;
+        }
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
     }
-    let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
-    let _ = run_worker_loop(
+    let failed = run_worker_loop(
         &mut *engine,
         &tasks,
         &shared,
@@ -1282,10 +1307,13 @@ fn run_shared(thread: SharedWorkerThread) {
         &module_fetches,
         &to_browser,
         worker_token,
-        true,
+        ran == Some(true),
     );
     workers.terminate_all();
-    if closing.get() && !shared.stopping() {
+    if failed && !shared.stopping() {
+        scheduler.remove_worker_route(worker_token);
+        let _ = to_browser.send(RendererHostMsg::SharedWorkerScriptFailed { worker: token });
+    } else if closing.get() && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
         let _ = to_browser.send(RendererHostMsg::SharedWorkerGone { worker: token });
     }
@@ -1416,7 +1444,19 @@ fn run_worker_loop(
                         // Its graph, if it was the last of it: its
                         // `Worker`'s messages may come now.
                         match engine.module_fetched(request_id, module) {
-                            Some(true) => ran = true,
+                            Some(true) => {
+                                if !ran {
+                                    ran = true;
+                                    if !closing.get()
+                                        && let WorkerToken::Shared(token) = worker_token
+                                    {
+                                        let _ =
+                                            to_browser.send(RendererHostMsg::SharedWorkerStarted {
+                                                worker: token,
+                                            });
+                                    }
+                                }
+                            }
                             Some(false) => {
                                 failed = true;
                                 break;
@@ -1507,6 +1547,14 @@ pub fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url:
         return None;
     }
     Some((script.source, script.url))
+}
+
+/// Validates a browser-fetched module worker root script (2xx status and strict
+/// JavaScript MIME type per HTML's "fetch a single module script") and decodes
+/// it as UTF-8 with BOM removal. Returns `(source, final_url)`.
+pub fn decode_module_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
+    let fetched = crate::loader::module_loaded(result)?;
+    Some((fetched.source, fetched.url))
 }
 
 fn worker_script(result: &LoadResult) -> Option<WorkerScript> {
