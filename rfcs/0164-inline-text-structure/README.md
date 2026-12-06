@@ -1,0 +1,237 @@
+# RFC 0164：行內文字的結構
+
+- 開始日期：2026-12-06
+- 狀態：🚧 已排程：2026-12-06（第 1 段）
+- 細節：`details.md`
+- 進度：`progress.md`
+
+## 摘要
+
+[RFC 0161](../0161-inline-content-prepare/README.md) 把文字分析和 shaping 的結果換成 Blink 的形狀，Speedometer 上文字從 88 降到 63 ms（Chrome 45）。存法現在只有一種、對得上 Blink 的類別，但讀它的程式是幾輪疊出來的：同一個問題有幾套問法，斷行走哪條路由三個檔裡的條件一起決定，最大的幾個函式三百到七百行。
+
+這份 RFC 先整理結構、再做整理之後才做得動的優化。整理的目標是三件事，都寫成可以檢查的：
+
+1. **讀 shaping 的結果只有一套問法**：一段文字的寬度、行在哪裡放不下、可以斷在哪，都問同一張位置表；逐個 cluster 走只留給需要每個 cluster 的地方。
+2. **斷行走哪條路在一個地方決定**，「簡單」只有一個定義。
+3. **階段之間用具名的資料交接**（準備 → 斷行 → 建行 → fragment），每個階段的函式拆到讀得完的大小。
+
+整理完之後的優化：文字的 item 從「一個字型的 run」改成「一段樣式」（Blink 的 `InlineItem`），一行裡同一個 item 的文字是一片 fragment；交給 shaping 的樣式從每個字元一格改成範圍；長文走字詞快取。
+
+## 動機
+
+### 現在的結構哪裡不清楚
+
+數字和出處在 `details.md` 的「現在的結構」。
+
+1. **「一段的寬度」有三種算法**，「一段普通的 cluster 一次讀完」有四個入口：
+
+   | 問法 | 誰在用 | 怎麼算 |
+   | --- | --- | --- |
+   | `ShapedText::stretch` | 建行（`materialize_line`，2 處） | 把範圍裡每個 glyph 的寬度加起來 |
+   | `Clusters::plain` | min-content（`content_widths_by`，1 處） | 給每個 cluster 一個 callback |
+   | `Clusters::plain_advance` | max-content（2 處） | 位置表相減 |
+   | `Clusters::plain_stretch` | 斷行（1 處） | 位置表上找放不下的地方 |
+   | `ShapedText::plain_clusters` | 沒有，只有測試 | `plain` 的前身 |
+
+   每一輪加了新的，舊的沒有收掉。Blink 的斷行讀 `ShapeResult` 的位置只有一種：每個字元一筆的位置表（`character_position_`），問法是「位移 → 位置」「位置 → 位移」「前後一個可以安全斷開的地方」；沒有「一次讀出一段 cluster」的 API。
+
+2. **「plain／simple」有四個意思**，斷行走哪條路要讀三個檔才知道：
+
+   | 名字 | 在哪 | 意思 |
+   | --- | --- | --- |
+   | plain text | `text` 的 `analysis`（`plain_flags_of`） | 每個字元都在 Latin 到 Extended-B 和一般標點裡，一趟分析完 |
+   | `none_on_its_own` | `text` 的 `analysis` | 這段 byte 裡沒有 tab、強制換行、soft hyphen、inline object |
+   | simple run | `text` 的 `shape/positions.rs` | 每個 cluster 一個 glyph、寬度不是負的、不是 inline object、`none_on_its_own`、緊接在前一個 run 後面 |
+   | `layout` 的條件 | `layout` 的 `try_line_by` | 沒有 letter／word spacing、樣式會換行、前一個 cluster 的樣式會換行、沒有黏著下一個、前面沒有留著 soft hyphen、不是剛停下來的那個 cluster |
+
+   Blink 的 `LineBreaker` 和 `ShapingLineBreaker` 裡沒有「簡單的文字」這種切換：tab、強制換行、atomic inline 在建 item 時就是各自的 item，文字的 item 裡沒有它們；spacing 在 shaping 完就加進 `ShapeResult` 裡；等寬文字的壓縮藏在位置表的存取函式後面，呼叫的人不知道。
+
+3. **文字的 item 是「一個字型的 run」，樣式另外一張表**。`PreparedItem::Text { run_index, bidi_level }` 一個 shaped run 一個；樣式照 byte 存成範圍（`TextStyles`），斷行的迴圈裡每個 cluster 問一次（`StyleCursor`）。Blink 的 `InlineItem` 是一個 `LayoutText` 的一段，樣式剛好一個，字型 fallback 造成的幾個 run 都在它的 `ShapeResult` 裡面。我們這邊從這個差別長出來的：
+
+   - 斷行讀一段時要跨過後面同樣式的幾個 item（`text_items_end`、`plain_stretch` 跨 run 的那一半程式）；
+   - 一行裡每個字型的 run 各建一片 fragment（`hindi-line-layout` 比 Chrome 慢 1.75 倍的原因）；
+   - 交給 shaping 的樣式是每個字元一格的索引（`ShapeInput::char_style_indices`），準備段落快取的 key 時逐個掃（Editor-TipTap 上約佔 `shape_with_line_breaks` 自身的兩成）。
+
+4. **位置是包了提示的 `u64`**。`ClusterPosition` 是 byte 位移，上面 32 個 bit 塞著「第幾個 run、第幾筆紀錄」，比較和雜湊都特別寫成不看提示。Blink 的位置是單純的整數（要 item 時是兩個欄位的 `InlineItemTextIndex`），查找用的快取在 `ShapeResult` 那一側。提示是為「逐個 cluster 走、每次從位置找回紀錄」加的；斷行改讀位置表之後還需不需要，沒有重新量過。
+
+5. **幾個函式太長，同一段處理重複**。`try_line_by` 685 行、`InlineContent::new` 490 行、`content_widths_by` 330 行、`fragments_sharing` 308 行、`materialize_line` 226 行。`try_line_by` 裡「放不下 → 退回上一個斷行機會 → 沒有就退回字中間 → 再沒有就溢出」的處理寫了五次（open tag、close tag、atomic、文字的兩條路）。`content_widths_by` 是 `try_line_by` 的狀態機再寫一份（同樣的 `prev_wrap`、`glue_next`、`soft_hyphen`、`prev_was_break_space`）；Blink 是同一個 `LineBreaker` 加一個 mode（`kContent`／`kMinContent`／`kMaxContent`）。
+
+   檔案大本身不是問題：Blink 的 `line_breaker.cc` 也有 4980 行。差在它的每個 item 種類一個 `Handle…` 函式，階段之間交接的是具名的型別（`InlineItem` → `InlineItemResult`／`LineInfo` → `LogicalLineItem` → `FragmentItem`），每個型別的註解寫著誰產生、誰讀。
+
+### 目標
+
+- 上面的五項各自有一個檢查得出來的結果（「驗收」一節）。
+- 整理的每一步不改網頁看得到的行為；量得出來的不變慢。
+- 整理之後做三項優化（「分階段」的第 5 到 7 段），各自量。
+
+### 不在範圍內
+
+- **寬度改成定點數**（Blink 的 `TextRunLayoutUnit`）：`text`、`layout`、`paint` 的寬度型別都要動，範圍比這份其他部分加起來大；另一份 RFC。
+- **taffy 的 flex 在兩個寬度各排一次 item**：是第三方 fork 的行為，和文字的結構無關。
+- **shaping、字詞快取、段落快取的內部**（`shape/mod.rs` 的 `shape_words`、`WordRuns`）：RFC 0160、0161 剛整理過，這份只動它的輸入（樣式的範圍）。
+- **canvas、SVG、UI 的單行文字**（`text` 的 `line.rs`）：它們用 `GlyphSpan` 讀，不經過斷行；除非第 1 段的問法改名牽連到，不動。
+- 新的 CSS 功能。
+
+## 設計概要
+
+對之後改這部分程式的人，做完之後：
+
+- 要知道一段文字多寬、一行在哪裡放不下：問 `text` 的一個入口，不必知道這段文字是不是「簡單的」。
+- 要逐個 cluster 看：`Clusters` 的 iterator，一個入口。
+- 一段文字會不會被一次讀完：`text` 裡一個函式回答，`layout` 不自己判斷文字的性質，只判斷樣式（會不會換行、有沒有黏著）。
+- 斷行的程式讀起來是：每種 item 一個函式；「放不下時怎麼辦」寫在一個地方。
+- 文字的 item 就是一段樣式：斷行的迴圈不查樣式，一行裡一個 item 一片 fragment。
+
+網頁看不到差別；寬度在最後幾個 bit 上可能和現在不同（建行改問位置表的地方，和 RFC 0161 第 24、25 條接受的是同一種差）。
+
+## 詳細設計
+
+每一段開始前才決定那一段的事；這裡寫的是方向和每一段要回答的問題。
+
+### 第 1 段：讀的問法收成一套
+
+目標：`text` 對外讀一段文字的入口剩下這些，其他的拿掉。
+
+| 入口 | 回答什麼 | 取代 |
+| --- | --- | --- |
+| 一段的寬度（位置表相減） | `from..to` 的 cluster 合起來多寬 | `stretch` 的寬度、`plain_advance` |
+| 行的空間到哪裡用完、之前最後可以斷在哪（現在的 `plain_stretch`） | 斷行 | — |
+| `Clusters` 的 iterator | 需要每個 cluster 的地方 | `plain`、`plain_clusters` |
+
+- `plain_clusters` 沒有呼叫者，直接拿掉（連同只測它的測試）。
+- `stretch` 現在把 glyph 逐個加起來，建行時每片文字問一次。改問位置表之後，建行和斷行對同一段文字算出來的是同一個數。
+- max-content 的 `plain_advance` 每一段查一次 run 和紀錄的範圍。Blink 的 max-content 是每個 item 整個的寬度（`ShapeResult::SnappedWidth`，O(1)）相加，不另外走一趟。這一段要回答：我們的 run 存不存整個的寬度（位置表的頭尾相減就是），max-content 能不能只加整個 run。
+- min-content 現在用 `plain` 給每個 cluster 一個 callback。Blink 的 `HandleTextForFastMinContent` 是在每個斷行機會之間問一次位置表的寬度（`CachedWidth`）。改成同樣的問法之後 `plain` 可以拿掉。
+
+要回答的問題：`stretch` 另外做兩件事，位置表相減能不能取代：它照樣式切段（一個 run 裡樣式換了就停，callback 問樣式到哪個 byte），這在第 5 段之後不需要；它在從右到左的 run 裡從最後一個 cluster 加回來（`backwards`），讓加法的順序和排出來的順序一樣，位置表相減沒有順序。不能取代的話留著哪一個、為什麼，寫進「已決定的事項」。
+
+### 第 2 段：走哪條路在一個地方決定
+
+目標：一段文字能不能從位置表讀，`text` 裡一個地方決定；`layout` 只看樣式的條件。名字只留兩個，各有一句定義，寫在 `crates/text/README.md`。
+
+要回答的問題，照可以拿掉多少條件排：
+
+1. **一個 cluster 幾個 glyph 的 run**（ligature、組合字元、印地文）現在不算簡單。位置表是每筆 glyph 紀錄一個累計位置，cluster 的結尾就是它最後一筆的位置；Blink 的位置表是每個字元一筆、用 `is_cluster_base` 標 cluster 的開頭，任何文字都從那裡讀。要確認的是從 byte 找到紀錄（現在簡單的 run 是「第幾個 byte 就是第幾筆」）在這種 run 裡的成本。
+2. **letter／word spacing**。我們在讀的時候才加（`Cluster::spacing_delta`），所以有 spacing 的文字整個不走位置表；Blink 在 shaping 完把 spacing 加進 `ShapeResult`（`ApplySpacing`）。位置表建的時候把 spacing 算進去的話，這個條件可以拿掉；shaped run 已經記著它的 spacing，表是跟著 `ShapedText` 的。
+3. **tab 和強制換行**。Blink 是各自的 `kControl` item，文字的 item 裡沒有；tab 的寬度在斷行時照當時的位置算，再走回同一個處理文字的函式。我們是文字 run 裡的 cluster。改成各自的 item 的話，`none_on_its_own` 剩下 soft hyphen 一種（Blink 的 soft hyphen 也留在文字裡）。
+4. **負的寬度、不是數字的寬度**：位置表要單調才能二分。留著當唯一「不能從表讀」的情況。
+
+每一項拿掉一個條件，也多一點要顧的事；這一段開始時列各項的成本，一項一項決定，不要求全做。做完之後 `layout` 裡逐個 cluster 的那條路還在（soft hyphen、不換行的樣式之間的交界、放不下又沒有地方斷的行），但走到它的條件寫在一個地方。
+
+### 第 3 段：位置的提示和留下來的快路
+
+`ClusterPosition` 的提示、同一個 run 裡直接找頭尾、照 cluster 分組加寬度，是 RFC 0161 的 5a 到 5c 為「逐個 cluster 走」加的。第 1、2 段之後逐個走的地方少了，這一段逐一關掉、量 Editor-TipTap 和 blink-perf 的六頁：量不出差別的拿掉。
+
+提示如果還要留，照 Blink 放在 shaped text 那一側（上一次查到的地方），位置自己是單純的 byte 位移；要回答的是 shaped text 是 `Arc` 共用的，那一側的快取放哪裡（斷行的迴圈自己帶著，不放進共用的資料）。
+
+### 第 4 段：斷行的程式
+
+不改行為，只改寫法：
+
+- `try_line_by` 照 item 的種類拆成函式（Blink 的 `HandleText`、`HandleOpenTag`、`HandleCloseTag`、`HandleAtomicInline`、`HandleFloat`）；「放不下時退到哪」寫成一個函式，五處都呼叫它。
+- `content_widths_by` 和 `try_line_by` 的關係：兩個選項，這一段開始時量了再定。
+  - **A**：一個斷行的程式加一個 mode（Blink 的做法；max-content 在 min-content 那一趟順便得到，我們現在沒有 atomic inline 的內容也已經是一趟）。少一份狀態機；風險是 min-content 的速度（Blink 為它另外有一個快的函式和「一開始就當成溢出」）。
+  - **B**：留兩個函式，共用處理每種 item 的小函式和同一套讀的問法。改動小；兩份狀態機還在。
+- 階段之間交接的型別（`PreparedItem`、`TrialLine`、`CommittedSlice`、`LaidOutLine`、`TextFragment`）各自寫明誰產生、誰讀，對上 Blink 的 `InlineItem`、`InlineItemResult`／`LineInfo`、`LogicalLineItem`、`FragmentItem`。
+
+### 第 5 段：文字的 item 是一段樣式
+
+這是範圍最大的一段，開始前單獨確認。
+
+- `PreparedItem::Text` 從「一個 shaped run」改成「一段樣式的文字」：byte 的範圍、樣式、bidi level（Blink 的 item 也在 bidi level 的邊界切開）；裡面有哪幾個 shaped run 是查出來的。
+- 斷行的迴圈一個 item 一個樣式，不在每個 cluster 查 `StyleCursor`；一段不必跨 item（`text_items_end` 拿掉）。
+- 一行裡一個 item 的文字是一片 fragment，裡面可以有幾個字型的 run（Blink 的 `ShapeResultView` 有幾個 `RunInfoPart`）。`paint` 畫一片 fragment 時照字型分幾次畫。
+- 要回答的問題：`TextFragment`、`SharedTextRun` 和 `paint` 的 `DrawGlyphs` 現在假設一片一個字型，改動到哪裡；hit test、游標、選取照 fragment 找文字的地方；inline box 的 metrics 現在照 run 的字型算（`run_metrics`），一個 item 幾個字型時怎麼算（Blink 的 `InlineBoxState::AccumulateUsedFonts`）。
+
+### 第 6 段：交給 shaping 的樣式是範圍
+
+`ShapeInput::char_style_indices`（每個字元一格）改成 byte 的範圍。第 5 段之後 `layout` 手上本來就是範圍；段落快取的 key 比範圍，不逐個字元掃。
+
+### 第 7 段：長文走字詞快取
+
+`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取。這一段先查清楚為什麼沒走（哪一個條件），再決定怎麼做；查出來是別的原因就改寫這一段。
+
+### 第 8 段：檔案照階段分
+
+純搬動，不改內容：`layout` 的 `text.rs`（5120 行）和 `inline.rs`（4491 行）照「準備／斷行／建行／fragment／text node 的位置」分成模組。放最後是因為前面幾段會刪掉、改寫其中不少，先搬會讓每一步的 diff 難讀。
+
+### 驗收
+
+| 項目 | 怎麼檢查 |
+| --- | --- |
+| 讀一段文字的入口 | `text` 對外的清單就是第 1 段的表；`plain_clusters`、`plain`、`plain_advance` 不存在 |
+| 一段的寬度只有一種算法 | 建行、max-content、斷行問的是同一個函式 |
+| 走哪條路在一個地方決定 | `layout` 裡沒有判斷文字性質的條件（只有樣式的）；`text` 裡判斷的地方一個 |
+| 名字 | 「plain」「simple」各一個定義，寫在 `crates/text/README.md`；程式裡沒有第三種用法 |
+| 位置 | `ClusterPosition` 不帶提示，或留著的理由有量測的數字 |
+| 「放不下時退到哪」 | 寫一次 |
+| 文字的 item | 一段樣式一個；一行裡一個 item 一片 fragment |
+| 不變慢 | 每一步量 Editor-TipTap、TodoMVC-Preact-Complex-DOM 和 blink-perf 的六頁，對前一步在雜訊內或更快 |
+
+### 測試
+
+- **整理的各段不改行為**：既有的測試（`text`、`layout`、`paint`、reftest、相關的 WPT 目錄）和 debug build 的交叉檢查要一直通過。拿掉一個入口時，只測它的測試跟著拿掉或改成測留下來的那個，數量寫進 `progress.md`。
+- **改了算法的地方**（建行改問位置表、位置表收進 spacing 和多個 glyph 的 cluster、tab 成為自己的 item、文字的 item 改成樣式）是新的行為：各自的測試和 mutation test。
+- **debug build 的交叉檢查**：現在「位置表讀的」和「逐個走的」互相比對。逐個走的那條路變少之後，比對的另一邊還在不在、守得住什麼，每一段寫明；守不住的記進 `docs/test-gaps.md`。
+- 量測：「已決定的事項」第 2 條。
+
+### 分階段
+
+1. 讀的問法收成一套。
+2. 走哪條路在一個地方決定。
+3. 位置的提示和留下來的快路。
+4. 斷行的程式。
+5. 文字的 item 是一段樣式；一個 item 一片 fragment。
+6. 交給 shaping 的樣式是範圍。
+7. 長文走字詞快取。
+8. 檔案照階段分。
+
+第 1 到 4 段是整理，第 5 段是結構也是優化，第 6、7 段是優化，第 8 段是搬動。每一段做完可以單獨 merge 回 `main`。第 5 段之後的任何一段，前面做完覺得夠了都可以不做。
+
+## 缺點
+
+- 整理不產生新功能，卻會動到文字最核心的程式；錯了是斷行、游標或選取的位置不對，不會 crash。靠既有的測試、交叉檢查和每一步的 mutation test。
+- 建行改問位置表之後，一片文字的寬度和現在差在最後幾個 bit；比對確切數字的測試要改成容許這個差。
+- 位置表收進更多種文字（多個 glyph 的 cluster、spacing）之後，表自己變複雜：整理是把分散的條件收到一個地方，不是讓它們消失。
+- 第 5 段動到 fragment 的形狀，`paint`、hit test、游標、選取都要跟著改，是這份裡最可能出錯、也最可能做到一半發現範圍比預期大的一段。
+- 逐個走的那條路變少，debug build 的交叉檢查能比的東西也變少。
+
+## 理由和其他做法
+
+- **不整理、直接做優化**：一個 item 一片 fragment 要動的正是斷行和建行現在三條路交錯的那一段，在現在的結構上做，每一處都要同時顧三條路。
+- **整個照 Blink 重寫斷行**（一個 `LineBreaker`、`ShapingLineBreaker`、行首行尾重新 shaping）：Blink 靠 safe-to-break 在行的頭尾重新 shaping，我們是整段 shaping 一次、斷在哪都不重做（字和 segment 只在 grapheme 的邊界切開，字詞快取靠這個前提；`docs/architecture.md` 的對照表「文字的 shaping 快取」），不改。這份只照它分責任的方式，不照它的演算法。
+- **只收問法、不動 item**（只做第 1 到 4 段）：做得到，也是這份的前半；但第 3 項不清楚的地方（樣式另外一張表、一段跨 item）會留著，印地文那一類文字的成本也留著。所以第 5 段列在裡面，但開始前單獨確認。
+
+## 先例
+
+Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-04 的 `main`）。照做的：
+
+- 位置只有一種讀法，在 shaping 的結果那一側；等寬之類的最佳化藏在存取函式後面。
+- 要自己處理的字元在建 item 時就分開。
+- 樣式以 item 為單位。
+- 階段之間用具名的型別交接。
+- `layout` 看不到 glyph，只用 shaping 結果公開的問法（RFC 0161 的 4a 已經做了）。
+
+不照做的：
+
+- 行的頭尾重新 shaping（上面）。
+- 位置表每個字元一筆、用到才建：我們是每筆 glyph 紀錄一個、整段文字一張，也是用到才建（RFC 0161 第 25 條）。
+- Blink 自己沒解決的：`ShapeResult` 的位移有絕對和相對兩種慣例混用；layout 之後查位置每次要從 view 建一個 `ShapeResult`；`InlineItemResult` 和 `LogicalLineItem` 它的 README 寫著想併還沒併。
+
+## 已決定的事項
+
+1. （2026-12-06）方向和分段照這份：先整理（第 1 到 4 段）、再做整理之後才做得動的優化（第 5 到 7 段），最後搬檔案；每一段開始前只決定那一段的事。目標是結構變清楚，優化做可行的：第 5 段之後的任何一段，前面做完覺得夠了可以不做。不選「直接做優化」和「整個照 Blink 重寫斷行」（「理由和其他做法」）。
+2. （2026-12-06）量測：每一步量 Editor-TipTap、TodoMVC-Preact-Complex-DOM（`bench.py speedometer --suites … --against 前一步`）和 blink-perf `layout/` 的六頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`，`--against 前一步`）；開始前和整份做完各量一次整套 Speedometer。開始前那一次是新的基準（`main` 在 RFC 0161 量完之後多了 style 的改動）。數字記在 `progress.md`。
+
+## 待決定
+
+1. **第 5 段做不做、做到哪**：第 4 段做完時列它的範圍（`paint`、hit test、游標、選取各要動什麼）再決定。
+2. 第 2 段的四項各做不做：那一段開始時列成本。
+3. 第 4 段 `content_widths_by` 的 A 或 B：那一段開始時量。
+
+## 之後的可能
+
+- 寬度改成定點數：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。
+- taffy 的 flex 重複排 item 的原因。
+- canvas 的 `measureText` 算墨水範圍的成本。
+- relayout 時沿用沒變的 item 的 shaping 結果（Blink 的 `ReusingTextShaper`）：RFC 0161 用計數量過，Speedometer 上同一個 block 只改一部分文字的不到 1%，現在沒有理由做；文字的 item 改成一段樣式之後，要做的話有地方放。
