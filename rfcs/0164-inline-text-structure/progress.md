@@ -21,7 +21,7 @@
 | P4. 同上：shaping 的快取用解析好的字型的號碼 | 不做（「已決定的事項」第 10 條） | 2026-12-07 |
 | P5. 第一次 shaping：整個字問一次字型、找字尾跳過一般的 byte、一段裡上一個字型沿用 | ✅（「已決定的事項」第 11 條） | 2026-12-07 |
 | 4b. 階段之間交接的型別寫明誰產生、誰讀 | ✅ | 2026-12-07 |
-| 4b. min-content 的文字一個字一個字讀位置表 | ✅（「已決定的事項」第 12 條） | 2026-12-07 |
+| 4b. min-content 的文字一個字一個字讀位置表 | 試過，比較慢，撤掉（「已決定的事項」第 12 條） | 2026-12-07 |
 | 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | | |
 | 4b. 不換行的樣式也一段一段拿 | | |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
@@ -627,18 +627,25 @@ Editor-TipTap 第一輪再取樣 8 次（`8090a3f3`，和「第一次 shaping �
 
 `shape_words` 剩下的 96 裡，harfrust 27、函式自己 25、`WordRuns::push` 11、`select_whole` 9（每個字查每個字元的字元表）、字詞快取放進一個字約 9（雜湊表的 entry 和雜湊）、`records_of` 約 6。
 
-## 4b：min-content 的文字一個字一個字讀（2026-12-07）
+## 4b：min-content 讀位置表試過（2026-12-07）
 
-動手前 Editor-TipTap 第一輪取樣（上面那一次）：量內容寬度 16.8 個樣本，其中 10.6 是 `content_widths_by` 自己（逐個 cluster 走普通的文字、累計 min-content），6.1 是 `plain_advance`（第一次問時建位置表）；斷行 8.5。
+做法（`c568c64b`，之後撤掉）：`text` 多一個 `Clusters::plain_words`，把一段普通的 cluster 一個字一個字交出來（兩個行可以結束的地方之間的 cluster；簡單的 run 上往前掃文字的旗標 byte 找這些地方，字的寬度和結尾空白的寬度是位置表上兩個位置相減，Blink 的 `LineBreaker::HandleTextForFastMinContent`；其他的 run 逐個走、把字拼起來），`layout` 的 `content_widths_by` 量 min-content 改問它。測試、reftest、WPT（八個目錄 14978 個檢查）都過，mutation test 24 條全部抓到。
 
-- `text` 的 `Clusters::plain_words`（`shape/positions.rs`）：把一段普通的 cluster 一個字一個字交出來，一個字（`PlainWord`）是兩個行可以結束的地方之間的 cluster。簡單的 run 上往前掃文字的旗標 byte 找這些地方，字的寬度和結尾空白的寬度是位置表上兩個位置相減（Blink 的 `LineBreaker::HandleTextForFastMinContent`）；其他的 run 逐個 cluster 走、把字拼起來（`plain_words_walked`）。哪裡可以結束是 `WordRules`，和 `plain_stretch` 的 `LineRoom` 同一套（前面是不是 `break-spaces` 留著的空白、空白後面能不能斷、每個 grapheme 前面能不能斷）。
-- `layout` 的 `content_widths_by` 一段普通的 cluster 改問它：每個字前面能斷就結束一行，加上字的寬度，結尾的空白掛出去（整個字都是空白時接著前面掛著的）。逐個 cluster 加的那個 closure 拿掉。max-content 照舊問 `plain_advance`；逐個走的 run 的 max-content 用 `plain_words` 回傳的「不斷行的寬度」，和斷行逐個走時是同一個加法。
-- min-content 現在也是位置相減，和逐個相加差在最後幾個 bit：`compute_content_widths` 的 debug 比對對 min-content 也改成容許加法順序的範圍（原本要求完全相同）。它和斷行算一個字的寬度是同一個算式（行從那個字開始時）。
+量測（對 `94ddefed`）：
 
-做過的檢查：
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms，9 次） | 35.1（34.9–35.6） | 36.0（35.7–36.2） | +2.6% |
+| Perf-Dashboard | 47.4 | 48.1 | +1.5%（範圍重疊） |
+| NewsSite-Next | 67.2 | 66.6 | −0.8% |
+| TodoMVC-Preact-Complex-DOM | 15.0 | 14.8 | −1.7% |
+| TodoMVC-WebComponents | 21.4 | 21.1 | −1.4% |
+| `ArabicLineLayout`（runs/s，5 次） | 831.0 | 824.8 | 慢 0.7% |
+| `hindi-line-layout` | 1423.8 | 1414.2 | 慢 0.7% |
+| `line-layout` | 1593.2 | 1586.1 | 慢 0.4% |
+| `japanese-kokoro-insert`、`character_fallback`、`latin-ebook`（ms） | | | +0.3% 到 +1.1% |
 
-- `cargo test -p text`（53 + 117）、`cargo test -p layout`（61 + 508）通過；兩個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 乾淨。
-- `test.py reftest text inline floats` 通過；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts css/css-writing-modes css/css-flexbox css/css-tables`：14978 個檢查，0 個非預期（flexbox 和 table 用到 min／max-content 寬度，所以多帶）。
-- mutation test（`mutants-words.toml`）：24 條全部抓到（`text` 的字怎麼切、怎麼量 17 條，`layout` 怎麼累計 7 條）。第一次跑漏了 2 條（空白只在 block 的方向掛、跨樣式的連續空白一起掛），補了 `plain_clusters_are_measured_at_once` 裡的兩個情況之後抓到。
-- 新的測試：`tests/it/shape_stretch.rs` 的 `a_stretch_is_read_a_word_at_a_time`、`a_word_of_nothing_that_shows_has_no_content`、`words_go_on_through_simple_runs_and_are_gone_over_in_others`、`a_space_inside_a_cluster_is_no_space_a_line_ends_after`、`words_are_the_same_read_or_gone_over`。
+Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣本（`content_widths_by` 自己 10.6 → 14.2，另外 `Span::word` 3.2、`plain_advance` 6.1 → 7.9）。
+
+為什麼沒有變快：動手前把 `content_widths_by` 自己的 10.6 個樣本都當成「逐個 cluster 走」的成本，以為一個字只讀兩個位置會少很多。實際上那個迴圈很緊（一個 cluster 一筆紀錄、一個旗標 byte），而一個字一個字讀時每個字要找它開頭那筆紀錄、往回找結尾的空白、掃一次它的 byte 有沒有內容；Latin 的文字一個 cluster 一個 byte，掃旗標 byte 找斷行機會的步數和逐個 cluster 走一樣多，CJK 的一個 cluster 三個 byte，掃的更多。所以撤掉，`layout` 照舊用 `Clusters::plain` 逐個加。留下來的只有兩個測試（`plain_clusters_are_measured_at_once` 裡：空白只在 block 的方向掛出去；跨樣式的連續空白一起掛），它們測的是原本就有的規則，是那次 mutation test 發現沒有測試守著的。
 
