@@ -1319,8 +1319,9 @@ fn gradients_compute_their_lengths_and_defaults() {
          <div id=turn style='background-image: repeating-linear-gradient(0.5turn, red, blue)'></div>
          <div id=radial style='font-size: 10px;
            background-image: radial-gradient(2em at right 1em top, red, blue)'></div>
+         <div id=single style='background-image: linear-gradient(red)'></div>
          <div id=bad style='background-image: url(ok.png);
-           background-image: linear-gradient(red)'></div>",
+           background-image: linear-gradient()'></div>",
     );
     let gradient = |id: &str| match &style_of(&s, id).backgrounds.background_image[0] {
         BackgroundImage::Gradient(gradient) => (**gradient).clone(),
@@ -1361,6 +1362,13 @@ fn gradients_compute_their_lengths_and_defaults() {
                 y: PositionComponent::START,
             },
         }
+    );
+    assert_eq!(
+        *gradient("single").items,
+        [GradientItem::Stop(
+            StyleColor::Rgba(Color::rgb(255, 0, 0)),
+            None
+        )]
     );
     // An invalid gradient drops the declaration.
     assert_eq!(
@@ -2668,6 +2676,128 @@ fn color4_mpc_selection_caret_and_parallel_parity() {
         assert_eq!(
             css::computed_value(&st, "background-color").as_deref(),
             Some(exp_bg.as_str())
+        );
+    }
+}
+
+#[test]
+fn color_mix_inheritance_selection_gradient_mpc_and_parallel_parity() {
+    use style::StylePool;
+
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>\
+           #parent { color: red; background-color: color-mix(in srgb, currentcolor, white); }\
+           #child_color { color: color-mix(in srgb, currentcolor, white); }\
+           #child_inherit { color: blue; background-color: inherit; }\
+           #grad { color: oklch(0.7 0.2 140); background-image: linear-gradient(in srgb, currentcolor, blue); }\
+           #sel::selection { color: color(display-p3 1 0 0); background-color: color-mix(in oklch, currentcolor, white); }\
+           .mixw { background-color: color-mix(in srgb, red calc(50% + (10% * sign(1em - 15px))), blue); \
+                   color: color-mix(in srgb, red calc(50% + (10% * sign(1vw - 8px))), blue); }\
+           .sm { font-size: 10px; }\
+           .lg { font-size: 20px; }\
+         </style>\
+         <div id=parent>\
+           <span id=child_color></span>\
+           <span id=child_inherit></span>\
+         </div>\
+         <div id=grad></div>\
+         <div id=sel></div>\
+         <div class=sm><span id=m1 class=mixw></span></div>\
+         <div class=lg><span id=m2 class=mixw></span></div>",
+    );
+    // `color` resolves `currentcolor` against parent `color`.
+    assert_eq!(
+        css::computed_value(&page.style("child_color"), "color").as_deref(),
+        Some("color(srgb 1 0.5 0.5)")
+    );
+    // Non-`color` property retains `ColorMix` with `currentcolor` across `inherit`.
+    assert!(page.style("parent").background_color.uses_current_color());
+    assert_eq!(
+        css::computed_value(&page.style("parent"), "background-color").as_deref(),
+        Some("color(srgb 1 0.5 0.5)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("child_inherit"), "background-color").as_deref(),
+        Some("color(srgb 0.5 0.5 1)")
+    );
+    // Explicit `in srgb` stays serialized when `currentcolor` resolves non-legacy.
+    assert_eq!(
+        css::computed_value(&page.style("grad"), "background-image").as_deref(),
+        Some("linear-gradient(in srgb, oklch(0.7 0.2 140), rgb(0, 0, 255))")
+    );
+    // `::selection` background `color-mix()` resolves against unclipped display-p3 text color.
+    let sel = page.style("sel").rare_inherited.highlight.clone().unwrap();
+    let sel_text = sel.color.resolve_computed(&page.style("sel").color);
+    let unclipped_bg = sel.background_color.resolve_srgb(&sel_text);
+    let clipped_bg = sel
+        .background_color
+        .resolve_srgb(&computed_style::ComputedColor::Rgba(sel_text.to_srgb()));
+    assert_ne!(unclipped_bg, clipped_bg);
+
+    // MPC respects `em` and viewport invalidation updates `vw` in `color-mix()` weights.
+    assert_eq!(
+        css::computed_value(&page.style("m1"), "background-color").as_deref(),
+        Some("color(srgb 0.4 0 0.6)")
+    );
+    assert_eq!(
+        css::computed_value(&page.style("m2"), "background-color").as_deref(),
+        Some("color(srgb 0.6 0 0.4)")
+    );
+    assert!(page.set_viewport(gfx::SizeF::new(1000.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("m1"), "color").as_deref(),
+        Some("color(srgb 0.6 0 0.4)")
+    );
+    assert!(page.set_viewport(gfx::SizeF::new(400.0, 600.0), 1.0));
+    page.restyle();
+    assert_eq!(
+        css::computed_value(&page.style("m1"), "color").as_deref(),
+        Some("color(srgb 0.4 0 0.6)")
+    );
+    drop(page);
+
+    // 4-thread parallel parity over >384 elements with `color-mix()` and gradients.
+    let mut html = String::from(
+        "<!DOCTYPE html><style>\
+           .p0 { color: oklch(0.65 0.2 140); background-color: color-mix(in oklch, currentcolor 40%, white); }\
+           .p1 { color: color-mix(in srgb, red 30%, blue); background-image: linear-gradient(in hsl longer hue, red, blue); }\
+           .p2 { color: color-mix(red, green, blue); background-image: linear-gradient(in oklch, red); }\
+         </style><div>",
+    );
+    for i in 0..420 {
+        html.push_str(&format!("<span id=n{i} class=p{}></span>", i % 3));
+    }
+    html.push_str("</div>");
+    let mut serial = Page::new(&html);
+    let expected: Vec<(String, String, String)> = (0..420)
+        .map(|i| {
+            let st = serial.style(&format!("n{i}"));
+            (
+                css::computed_value(&st, "color").unwrap(),
+                css::computed_value(&st, "background-color").unwrap(),
+                css::computed_value(&st, "background-image").unwrap(),
+            )
+        })
+        .collect();
+    drop(serial);
+
+    let mut parallel = Page::parsed(&html);
+    parallel.engine.set_pool(Some(Arc::new(StylePool::new(4))));
+    parallel.restyle();
+    for (i, (exp_c, exp_bg, exp_img)) in expected.iter().enumerate() {
+        let st = parallel.style(&format!("n{i}"));
+        assert_eq!(
+            css::computed_value(&st, "color").as_deref(),
+            Some(exp_c.as_str())
+        );
+        assert_eq!(
+            css::computed_value(&st, "background-color").as_deref(),
+            Some(exp_bg.as_str())
+        );
+        assert_eq!(
+            css::computed_value(&st, "background-image").as_deref(),
+            Some(exp_img.as_str())
         );
     }
 }

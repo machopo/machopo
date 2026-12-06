@@ -47,9 +47,10 @@ pub use crate::animation::{
     TransitionBehavior, TransitionProperty, Transitions,
 };
 pub use crate::color_space::{
-    ColorSpace, ComputedColor, CssColor, ExtendedColor, ExtendedCssColor, HueInterpolationMethod,
-    MISSING_ALPHA, MISSING_C0, MISSING_C1, MISSING_C2, StyleColor, hsl_to_srgb, hwb_to_srgb,
-    interpolate_hue, missing_bit, normalize_hue,
+    ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, ComputedColor, CssColor,
+    ExtendedColor, ExtendedCssColor, HueInterpolationMethod, MISSING_ALPHA, MISSING_C0, MISSING_C1,
+    MISSING_C2, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
+    missing_bit, normalize_hue,
 };
 pub use crate::variables::StyleVariables;
 
@@ -1840,7 +1841,10 @@ impl BackgroundImage {
 pub struct Gradient {
     pub kind: GradientKind,
     pub repeating: bool,
-    /// The color stops and hints, in order; at least two stops, and a
+    /// Author-specified `in <color-space> [<hue-method> hue]`, or `None` when
+    /// omitted (defaults to `srgb` for all-legacy stops and `oklab` otherwise).
+    pub interpolation: Option<ColorInterpolationMethod>,
+    /// The color stops and hints, in order; at least one stop, and a
     /// hint only between two stops.
     pub items: Arc<[GradientItem]>,
 }

@@ -8,7 +8,7 @@
 
 use compositor_paint::{Dash, LineCap, PaintFlags, PaintOp};
 use computed_style::{
-    AppliedTextDecoration, BoxShadow, StyleColor, TextDecorationStyle, TextDecorationThickness,
+    AppliedTextDecoration, BoxShadow, TextDecorationStyle, TextDecorationThickness,
 };
 use gfx::{Color, Path, PointF, RectF};
 use layout::TextFragment;
@@ -281,17 +281,11 @@ pub(crate) fn shadow_of(
     op: &PaintOp,
     bounds: RectF,
     shadow: &BoxShadow,
-    current_color: Color,
+    current_color: &computed_style::ComputedColor,
 ) -> (PaintOp, RectF) {
     let (dx, dy) = (shadow.x, shadow.y);
     let sigma = shadow.blur / 2.0;
-    let color = match &shadow.color {
-        StyleColor::CurrentColor => current_color,
-        StyleColor::Rgba(color) => *color,
-        StyleColor::Extended(ext) => {
-            ext.resolve_srgb(&computed_style::ComputedColor::Rgba(current_color))
-        }
-    };
+    let color = shadow.color.resolve_srgb(current_color);
     let flags = |flags: &PaintFlags| PaintFlags {
         color,
         shader: None,

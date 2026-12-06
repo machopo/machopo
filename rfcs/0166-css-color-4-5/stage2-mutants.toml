@@ -1,0 +1,349 @@
+# Stage 2 mutation test for `color-mix()`, CSS Images 4 gradient interpolation
+# methods, single-stop gradients, adaptive subdivision, and unclipped paint colors:
+# python3 scripts/test.py mutate --keep-going rfcs/0166-css-color-4-5/stage2-mutants.toml
+test = ["cargo", "test", "-p", "computed_style", "--lib", "color_space", "--", "--quiet"]
+timeout = 180
+
+# --- computed_style::color_space ---
+
+[[mutant]]
+name = "skip joint analogous missing-component pair carry-forward"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if joint_pair && self.is_missing(1) && self.is_missing(2) {
+            out_missing |= MISSING_C1 | MISSING_C2;'''
+to = '''        if false && joint_pair && self.is_missing(1) && self.is_missing(2) {
+            out_missing |= MISSING_C1 | MISSING_C2;'''
+
+[[mutant]]
+name = "carry joint analogous missing pair on partial missing"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if joint_pair && self.is_missing(1) && self.is_missing(2) {
+            out_missing |= MISSING_C1 | MISSING_C2;'''
+to = '''        if joint_pair && (self.is_missing(1) || self.is_missing(2)) {
+            out_missing |= MISSING_C1 | MISSING_C2;'''
+
+[[mutant]]
+name = "unpremultiply zero-alpha interpolation instead of keeping premul"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                out[i] = if alpha_unclamped == 0.0 {
+                    premul
+                } else {
+                    premul / alpha_unclamped
+                };'''
+to = '''                out[i] = if alpha_unclamped == 0.0 {
+                    w1 * ca[i] + w2 * cb[i]
+                } else {
+                    premul / alpha_unclamped
+                };'''
+
+[[mutant]]
+name = "skip equal fold when cumulative mix weight is zero"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            let t = if next_sum == 0.0 {
+                0.5
+            } else {
+                weight / next_sum
+            };'''
+to = '''            let t = if next_sum == 0.0 {
+                0.0
+            } else {
+                weight / next_sum
+            };'''
+
+[[mutant]]
+name = "invert sequential mix interpolation fraction"
+file = "crates/computed_style/src/color_space.rs"
+from = '''            let t = if next_sum == 0.0 {
+                0.5
+            } else {
+                weight / next_sum
+            };'''
+to = '''            let t = if next_sum == 0.0 {
+                0.5
+            } else {
+                acc_weight / next_sum
+            };'''
+
+[[mutant]]
+name = "skip alpha multiplier when total mix weight < 100"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if acc_weight < 100.0 && !acc.is_missing(3) {'''
+to = '''        if false && acc_weight < 100.0 && !acc.is_missing(3) {'''
+
+[[mutant]]
+name = "scale missing alpha when total mix weight < 100"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if acc_weight < 100.0 && !acc.is_missing(3) {
+            let alpha = (f64::from(acc.components[3]) * (acc_weight / 100.0)).clamp(0.0, 1.0);
+            acc = Self::new(
+                acc.space,
+                [
+                    acc.components[0],
+                    acc.components[1],
+                    acc.components[2],
+                    f32_from_f64(alpha),
+                ],
+                acc.missing,
+            );'''
+to = '''        if acc_weight < 100.0 {
+            let alpha = (f64::from(acc.components[3]) * (acc_weight / 100.0)).clamp(0.0, 1.0);
+            acc = Self::new(
+                acc.space,
+                [
+                    acc.components[0],
+                    acc.components[1],
+                    acc.components[2],
+                    f32_from_f64(alpha),
+                ],
+                acc.missing & !MISSING_ALPHA,
+            );'''
+
+[[mutant]]
+name = "convert hsl/hwb mix to srgb even when components are missing"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if matches!(acc.space, ColorSpace::Hsl | ColorSpace::Hwb) && acc.missing == 0 {
+            acc.convert(ColorSpace::Srgb)'''
+to = '''        if matches!(acc.space, ColorSpace::Hsl | ColorSpace::Hwb) {
+            acc.convert(ColorSpace::Srgb)'''
+
+[[mutant]]
+name = "never convert complete hsl/hwb mix to srgb"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        if matches!(acc.space, ColorSpace::Hsl | ColorSpace::Hwb) && acc.missing == 0 {
+            acc.convert(ColorSpace::Srgb)'''
+to = '''        if false && matches!(acc.space, ColorSpace::Hsl | ColorSpace::Hwb) && acc.missing == 0 {
+            acc.convert(ColorSpace::Srgb)'''
+
+[[mutant]]
+name = "skip -0.0 canonicalization in ColorMixItem::new"
+file = "crates/computed_style/src/color_space.rs"
+from = '''        let weight = if clamped == 0.0 { 0.0 } else { clamped };'''
+to = '''        let weight = clamped;'''
+
+[[mutant]]
+name = "allow negative fill weight when explicit mix sum exceeds 100"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    } else if omitted > 0 {
+        (100.0 - sum).max(0.0) / omitted as f64'''
+to = '''    } else if omitted > 0 {
+        (100.0 - sum) / omitted as f64'''
+
+[[mutant]]
+name = "drop srgb_to_hsl achromatic delta guard"
+file = "crates/computed_style/src/color_space.rs"
+from = '''    if d <= SRGB_ACHROMATIC_EPS {
+        return ([0.0, 0.0, l * 100.0], MISSING_C0);
+    }'''
+to = '''    if d == 0.0 {
+        return ([0.0, 0.0, l * 100.0], MISSING_C0);
+    }'''
+
+[[mutant]]
+name = "drop oklab converted-gray rounding dust flush"
+file = "crates/computed_style/src/color_space.rs"
+from = '''                if oklab[2].abs() <= eps {
+                    oklab[2] = 0.0;
+                }'''
+to = '''                if false && oklab[2].abs() <= eps {
+                    oklab[2] = 0.0;
+                }'''
+
+# --- css::color & css::canvas ---
+
+[[mutant]]
+name = "drop compute_for_mix preservation of author hsl/hwb"
+file = "crates/css/src/color.rs"
+from = '''                SpecifiedColor::Extended(ext) => ext.compute_for_mix(cx),'''
+to = '''                SpecifiedColor::Extended(ext) => ext.compute(cx),'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "serialize default in oklab in specified color-mix()"
+file = "crates/css/src/color.rs"
+from = '''        if self.method != ColorInterpolationMethod::OKLAB {
+            write_color_interpolation_method(dest, self.method);
+            dest.push_str(", ");
+        }'''
+to = '''        {
+            write_color_interpolation_method(dest, self.method);
+            dest.push_str(", ");
+        }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "fill omitted weights when color-mix() contains calc()"
+file = "crates/css/src/color.rs"
+from = '''        if has_calc || all_omitted {'''
+to = '''        if all_omitted {'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "keep uniform 100/n weights when serializing color-mix()"
+file = "crates/css/src/color.rs"
+from = '''                if !is_uniform {
+                    dest.push(' ');
+                    write_color_number(dest, f32_from_f64(weight));
+                    dest.push('%');
+                }'''
+to = '''                {
+                    dest.push(' ');
+                    write_color_number(dest, f32_from_f64(weight));
+                    dest.push('%');
+                }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "allow hue modifier on rectangular interpolation space"
+file = "crates/css/src/color.rs"
+from = '''    let hue = if space.is_polar() {'''
+to = '''    let hue = if true || space.is_polar() {'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "skip required hue keyword after polar hue method"
+file = "crates/css/src/color.rs"
+from = '''            Ok(method) => {
+                input.expect_ident_matching("hue")?;
+                method
+            }'''
+to = '''            Ok(method) => {
+                let _ = input.try_parse(|i| i.expect_ident_matching("hue"));
+                method
+            }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "serialize default shorter hue modifier"
+file = "crates/css/src/color.rs"
+from = '''    if method.space.is_polar() && method.hue != HueInterpolationMethod::Shorter {'''
+to = '''    if method.space.is_polar() {'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "accept out-of-range literal percentage in color-mix()"
+file = "crates/css/src/color.rs"
+from = '''            if !(0.0..=100.0).contains(&pct) {
+                return invalid(input);
+            }'''
+to = '''            if !(0.0..=200.0).contains(&pct) {
+                return invalid(input);
+            }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "accept negative literal percentage in color-mix()"
+file = "crates/css/src/color.rs"
+from = '''            if !(0.0..=100.0).contains(&pct) {
+                return invalid(input);
+            }'''
+to = '''            if !(-10.0..=100.0).contains(&pct) {
+                return invalid(input);
+            }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "eagerly flatten color-mix() with currentcolor in canvas"
+file = "crates/css/src/canvas.rs"
+from = '''                StyleColor::Extended(resolved) if resolved.uses_current_color() => {
+                    CanvasColor::Dynamic(StyleColor::Extended(resolved))
+                }'''
+to = '''                StyleColor::Extended(resolved) if false && resolved.uses_current_color() => {
+                    CanvasColor::Dynamic(StyleColor::Extended(resolved))
+                }'''
+test = ["cargo", "test", "-p", "css", "--lib", "color::tests", "--", "--quiet"]
+
+# --- css::background & style ---
+
+[[mutant]]
+name = "always omit in srgb on non-legacy gradients"
+file = "crates/css/src/background.rs"
+from = '''    let default = if all_legacy {
+        computed_style::ColorInterpolationMethod::SRGB
+    } else {
+        computed_style::ColorInterpolationMethod::OKLAB
+    };'''
+to = '''    let default = computed_style::ColorInterpolationMethod::SRGB;'''
+test = ["cargo", "test", "-p", "css", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "keep explicit ellipse keyword with two radial lengths"
+file = "crates/css/src/background.rs"
+from = '''                if let Some(shape) = shape
+                    && !(*shape == RadialShape::Ellipse
+                        && matches!(size, Some(SpecifiedRadialSize::Ellipse(..))))
+                {'''
+to = '''                if let Some(shape) = shape {'''
+test = ["cargo", "test", "-p", "css", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "reject single-stop gradients again"
+file = "crates/css/src/background.rs"
+from = '''    if stops == 0 {
+        return invalid(input);
+    }'''
+to = '''    if stops < 2 {
+        return invalid(input);
+    }'''
+test = ["cargo", "test", "-p", "css", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "eagerly flatten color-mix() with currentcolor during cascade"
+file = "crates/css/src/color.rs"
+from = '''        if colors.iter().any(StyleColor::uses_current_color) {'''
+to = '''        if false && colors.iter().any(StyleColor::uses_current_color) {'''
+test = ["cargo", "test", "-p", "style", "--test", "it", "color_mix_inheritance", "--", "--quiet"]
+
+# --- paint::background ---
+
+[[mutant]]
+name = "drop single-stop solid fill early return"
+file = "crates/paint/src/background.rs"
+from = '''    if stops.len() == 1 {
+        let color = stops[0].0.to_srgb_u8();'''
+to = '''    if stops.len() == 1 && gradient.interpolation.is_none() {
+        let color = stops[0].0.to_srgb_u8();'''
+test = ["cargo", "test", "-p", "paint", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "force legacy srgb fast path for out-of-gamut srgb stops"
+file = "crates/paint/src/background.rs"
+from = '''    if method.space == ColorSpace::Srgb && all_legacy {'''
+to = '''    if method.space == ColorSpace::Srgb {'''
+test = ["cargo", "test", "-p", "paint", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "skip polar min_depth=2 probe in adaptive subdivision"
+file = "crates/paint/src/background.rs"
+from = '''    let min_depth = if method.space.is_polar() || hint_exponent.is_some() {
+        2
+    } else {
+        1
+    };'''
+to = '''    let min_depth = 0;'''
+test = ["cargo", "test", "-p", "paint", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "drop bottom-up collinear midpoint pruning in gradient subdivision"
+file = "crates/paint/src/background.rs"
+from = '''            if !mid_needed && !left_split && !right_split {
+                // Probing down to `min_depth` confirmed the whole span is
+                // linear within tolerance; drop the forced probe midpoint so
+                // straight segments (e.g. HSL edges) avoid 8-bit rounding drift.
+                interior.truncate(start_len);
+                return false;
+            }'''
+to = '''            if false && !mid_needed && !left_split && !right_split {
+                interior.truncate(start_len);
+                return false;
+            }'''
+test = ["cargo", "test", "-p", "paint", "--lib", "background::tests", "--", "--quiet"]
+
+[[mutant]]
+name = "ignore color hint exponent in non-srgb gradient segment"
+file = "crates/paint/src/background.rs"
+from = '''        let t = match hint_exponent {
+            Some(exp) => x.powf(exp),
+            None => x,
+        };'''
+to = '''        let t = x;'''
+test = ["cargo", "test", "-p", "paint", "--lib", "background::tests", "--", "--quiet"]

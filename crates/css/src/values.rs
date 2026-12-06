@@ -565,6 +565,15 @@ impl SpecifiedColor {
             Self::Extended(color) => color.to_css(dest),
         }
     }
+
+    /// Whether this specified color uses a legacy sRGB syntax (controls whether
+    /// gradient serialization omits `in srgb` vs `in oklab`).
+    pub(crate) fn is_legacy(&self) -> bool {
+        match self {
+            Self::CurrentColor | Self::Named(_) | Self::Rgba(_) | Self::System(_) => true,
+            Self::Extended(color) => color.is_legacy(),
+        }
+    }
 }
 
 macro_rules! named_colors {

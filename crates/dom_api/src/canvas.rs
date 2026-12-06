@@ -488,19 +488,20 @@ fn parse_color<'gc>(
     value: &str,
 ) -> Option<ComputedColor> {
     let system_colors = system_colors(cx);
+    let resolve_current = || {
+        let canvas = cx.canvas_context_canvas(this);
+        let inline = cx
+            .is_connected(canvas)
+            .then(|| cx.attribute_value_by_id(canvas, names::local::STYLE))
+            .flatten()
+            .map(|value| value.borrow().to_str().into_owned());
+        css::canvas::canvas_current_color(inline.as_deref(), &system_colors)
+    };
     match css::canvas::parse_canvas_color(value, &system_colors)? {
         css::canvas::CanvasColor::Color(color) => Some(color),
-        css::canvas::CanvasColor::CurrentColor => {
-            let canvas = cx.canvas_context_canvas(this);
-            let inline = cx
-                .is_connected(canvas)
-                .then(|| cx.attribute_value_by_id(canvas, names::local::STYLE))
-                .flatten()
-                .map(|value| value.borrow().to_str().into_owned());
-            Some(css::canvas::canvas_current_color(
-                inline.as_deref(),
-                &system_colors,
-            ))
+        css::canvas::CanvasColor::CurrentColor => Some(resolve_current()),
+        css::canvas::CanvasColor::Dynamic(style_color) => {
+            Some(style_color.resolve_computed(&resolve_current()))
         }
     }
 }
@@ -751,6 +752,9 @@ pub(crate) fn add_color_stop<'gc>(
     let color = match css::canvas::parse_canvas_color(color, &system_colors(cx)) {
         Some(css::canvas::CanvasColor::Color(color)) => color,
         Some(css::canvas::CanvasColor::CurrentColor) => ComputedColor::BLACK,
+        Some(css::canvas::CanvasColor::Dynamic(style_color)) => {
+            style_color.resolve_computed(&ComputedColor::BLACK)
+        }
         None => {
             return Err(ApiError::Dom(DomException {
                 name: ExceptionName::Syntax,

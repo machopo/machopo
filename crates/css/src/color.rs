@@ -2,16 +2,21 @@
 //! CSSOM serialization (`blink::CSSColor` / `css_parsing_utils::ConsumeColor`).
 
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use base::numerics::{clamp_round, f32_from_f64};
 use computed_style::{
-    ColorSpace, CssColor, StyleColor, hsl_to_srgb, hwb_to_srgb, missing_bit, normalize_hue,
+    ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, CssColor, ExtendedColor,
+    HueInterpolationMethod, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, missing_bit,
+    normalize_hue,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 use gfx::Color;
 
 use crate::calc::{Calc, Kind, parse_color_calc};
-use crate::values::{ComputeContext, ParseResult, SpecifiedColor, write_number, write_rgba};
+use crate::values::{
+    ComputeContext, ParseResult, SpecifiedColor, parse_style_color, write_number, write_rgba,
+};
 
 /// Heap-allocated payload for [`SpecifiedColor::Extended`].
 ///
@@ -25,6 +30,30 @@ pub enum ExtendedSpecifiedColor {
     /// A color function preserving one or more `calc()` expressions for
     /// specified-value serialization and element-time computation.
     Function(SpecifiedColorFunction),
+    /// CSS Color 5 `color-mix()` (1, 2, or N arguments; optional `in <space>`
+    /// defaulting to `in oklab`).
+    ColorMix(SpecifiedColorMix),
+}
+
+/// One CSS Color 5 `color-mix()` expression as written (Blink's `CSSColorMixValue`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedColorMix {
+    pub method: ColorInterpolationMethod,
+    pub items: Box<[SpecifiedColorMixItem]>,
+}
+
+/// One `<color> && <percentage [0,100]>?` argument inside `color-mix()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecifiedColorMixItem {
+    pub color: SpecifiedColor,
+    pub weight: Option<MixWeight>,
+}
+
+/// An explicit percentage weight inside `color-mix()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixWeight {
+    Percent(f32),
+    Calc(Calc),
 }
 
 /// One CSS Color 4 functional color whose channels may contain `calc()`.
@@ -73,21 +102,232 @@ impl ChannelValue {
 impl ExtendedSpecifiedColor {
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
         match self {
+            Self::Resolved(color)
+                if matches!(
+                    color.space,
+                    ColorSpace::SrgbLegacy | ColorSpace::Hsl | ColorSpace::Hwb
+                ) && color.missing == 0 =>
+            {
+                StyleColor::Rgba(color.to_srgb_u8())
+            }
             Self::Resolved(color) => StyleColor::from_css(*color),
             Self::Function(func) => func.compute(cx),
+            Self::ColorMix(mix) => mix.compute(cx),
+        }
+    }
+
+    /// Computes a color used as an argument to `color-mix()`, preserving
+    /// unquantized `hsl()` / `hwb()` coordinates and author-specified powerless
+    /// hues so mixing in the same space does not convert or mark hue missing.
+    fn compute_for_mix(&self, cx: &ComputeContext<'_>) -> StyleColor {
+        match self {
+            Self::Resolved(color) => StyleColor::from_css(*color),
+            Self::Function(func) => func.compute_inner(cx, true),
+            Self::ColorMix(mix) => mix.compute(cx),
         }
     }
 
     pub(crate) fn to_css(&self, dest: &mut String) {
         match self {
+            Self::Resolved(color)
+                if matches!(
+                    color.space,
+                    ColorSpace::SrgbLegacy | ColorSpace::Hsl | ColorSpace::Hwb
+                ) && color.missing == 0 =>
+            {
+                write_rgba(dest, color.to_srgb_u8());
+            }
             Self::Resolved(color) => write_css_color(dest, color),
             Self::Function(func) => func.to_css(dest),
+            Self::ColorMix(mix) => mix.to_css(dest),
         }
+    }
+
+    pub(crate) fn is_legacy(&self) -> bool {
+        match self {
+            Self::Resolved(color) => {
+                color.is_legacy()
+                    || (matches!(color.space, ColorSpace::Hsl | ColorSpace::Hwb)
+                        && color.missing == 0)
+            }
+            Self::Function(func) => {
+                matches!(
+                    func.space,
+                    ColorSpace::SrgbLegacy | ColorSpace::Hsl | ColorSpace::Hwb
+                ) && !func.channels.iter().any(ChannelValue::is_none)
+            }
+            Self::ColorMix(_) => false,
+        }
+    }
+}
+
+impl SpecifiedColorMix {
+    fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
+        let colors: Vec<StyleColor> = self
+            .items
+            .iter()
+            .map(|item| match &item.color {
+                SpecifiedColor::Extended(ext) => ext.compute_for_mix(cx),
+                other => other.compute(cx),
+            })
+            .collect();
+        let raw_weights: Vec<Option<f64>> = self
+            .items
+            .iter()
+            .map(|item| match &item.weight {
+                None => None,
+                Some(MixWeight::Percent(p)) => Some(f64::from(*p)),
+                Some(MixWeight::Calc(calc)) => {
+                    let v = f64::from(calc.evaluate(cx).percent);
+                    Some(if v.is_nan() { 0.0 } else { v.clamp(0.0, 100.0) })
+                }
+            })
+            .collect();
+        let weights = fill_mix_weights(&raw_weights);
+        if colors.iter().any(StyleColor::uses_current_color) {
+            let items: Box<[ColorMixItem]> = colors
+                .into_iter()
+                .zip(weights)
+                .map(|(color, weight)| ColorMixItem::new(color, f32_from_f64(weight)))
+                .collect();
+            StyleColor::Extended(Arc::new(ExtendedColor::ColorMix(ColorMix {
+                space: self.method.space,
+                hue: self.method.hue,
+                items,
+            })))
+        } else {
+            let resolved: Vec<(CssColor, f64)> = colors
+                .iter()
+                .zip(weights)
+                .map(|(color, weight)| {
+                    (
+                        color.resolve_css(&computed_style::ComputedColor::BLACK),
+                        weight,
+                    )
+                })
+                .collect();
+            StyleColor::from_css(CssColor::mix(self.method.space, self.method.hue, &resolved))
+        }
+    }
+
+    fn to_css(&self, dest: &mut String) {
+        dest.push_str("color-mix(");
+        // CSS Color 5 omits the default `in oklab` method during serialization.
+        if self.method != ColorInterpolationMethod::OKLAB {
+            write_color_interpolation_method(dest, self.method);
+            dest.push_str(", ");
+        }
+        let has_calc = self
+            .items
+            .iter()
+            .any(|item| matches!(item.weight, Some(MixWeight::Calc(_))));
+        let all_omitted = self.items.iter().all(|item| item.weight.is_none());
+        if has_calc || all_omitted {
+            for (i, item) in self.items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                item.color.to_css(dest);
+                match &item.weight {
+                    None => {}
+                    Some(MixWeight::Percent(p)) => {
+                        dest.push(' ');
+                        write_color_number(dest, *p);
+                        dest.push('%');
+                    }
+                    Some(MixWeight::Calc(calc)) => {
+                        dest.push(' ');
+                        calc.to_css(dest);
+                    }
+                }
+            }
+        } else {
+            let raw: Vec<Option<f64>> = self
+                .items
+                .iter()
+                .map(|item| match item.weight {
+                    Some(MixWeight::Percent(p)) => Some(f64::from(p)),
+                    _ => None,
+                })
+                .collect();
+            let filled = fill_mix_weights(&raw);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "color-mix argument counts are small and exact in f64"
+            )]
+            let uniform = 100.0 / self.items.len() as f64;
+            let is_uniform = filled.iter().all(|w| (*w - uniform).abs() <= 1e-6);
+            for (i, (item, weight)) in self.items.iter().zip(filled).enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                item.color.to_css(dest);
+                if !is_uniform {
+                    dest.push(' ');
+                    write_color_number(dest, f32_from_f64(weight));
+                    dest.push('%');
+                }
+            }
+        }
+        dest.push(')');
+    }
+}
+
+/// Parses CSS Color 4 `<color-interpolation-method>`:
+/// `in [ <rectangular-color-space> | <polar-color-space> <hue-interpolation-method>? ]`.
+pub(crate) fn parse_color_interpolation_method<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, ColorInterpolationMethod> {
+    input.expect_ident_matching("in")?;
+    let space_ident = input.expect_ident()?.clone();
+    let Some(space) = ColorSpace::from_interpolation_name(&space_ident) else {
+        return invalid(input);
+    };
+    let hue = if space.is_polar() {
+        let maybe_hue = input.try_parse(|i| {
+            let ident = i.expect_ident()?.clone();
+            Ok::<_, cssparser::ParseError<'i, ()>>(match_ignore_ascii_case! { &ident,
+                "shorter" => HueInterpolationMethod::Shorter,
+                "longer" => HueInterpolationMethod::Longer,
+                "increasing" => HueInterpolationMethod::Increasing,
+                "decreasing" => HueInterpolationMethod::Decreasing,
+                _ => return invalid(i),
+            })
+        });
+        match maybe_hue {
+            Ok(method) => {
+                input.expect_ident_matching("hue")?;
+                method
+            }
+            Err(_) => HueInterpolationMethod::Shorter,
+        }
+    } else {
+        HueInterpolationMethod::Shorter
+    };
+    Ok(ColorInterpolationMethod { space, hue })
+}
+
+/// Serializes `<color-interpolation-method>`, normalizing `xyz` to `xyz-d65`
+/// and omitting the default `shorter hue` modifier on polar spaces.
+pub(crate) fn write_color_interpolation_method(
+    dest: &mut String,
+    method: ColorInterpolationMethod,
+) {
+    dest.push_str("in ");
+    dest.push_str(method.space.interpolation_name().unwrap_or("srgb"));
+    if method.space.is_polar() && method.hue != HueInterpolationMethod::Shorter {
+        dest.push(' ');
+        dest.push_str(method.hue.name());
+        dest.push_str(" hue");
     }
 }
 
 impl SpecifiedColorFunction {
     fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
+        self.compute_inner(cx, false)
+    }
+
+    fn compute_inner(&self, cx: &ComputeContext<'_>, preserve_polar_legacy: bool) -> StyleColor {
         let [s0, s1, s2] = percent_scales(self.space);
         let c0 = self.channels[0].eval(cx, s0);
         let c1 = self.channels[1].eval(cx, s1);
@@ -130,7 +370,7 @@ impl SpecifiedColorFunction {
                 let h = normalize_hue(c0.unwrap_or(0.0));
                 let s = c1.unwrap_or(0.0).clamp(0.0, 100.0);
                 let l = c2.unwrap_or(0.0).clamp(0.0, 100.0);
-                if missing == 0 {
+                if missing == 0 && !preserve_polar_legacy {
                     StyleColor::Rgba(srgb_f64_to_u8(hsl_to_srgb([h, s, l]), alpha))
                 } else {
                     StyleColor::from_css(CssColor::new(
@@ -149,7 +389,7 @@ impl SpecifiedColorFunction {
                 let h = normalize_hue(c0.unwrap_or(0.0));
                 let w = c1.unwrap_or(0.0);
                 let b = c2.unwrap_or(0.0);
-                if missing == 0 {
+                if missing == 0 && !preserve_polar_legacy {
                     StyleColor::Rgba(srgb_f64_to_u8(hwb_to_srgb([h, w, b]), alpha))
                 } else {
                     StyleColor::from_css(CssColor::new(
@@ -458,9 +698,9 @@ pub(crate) fn parse_color_function<'i>(
     if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") {
         input.parse_nested_block(parse_rgb)
     } else if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
-        input.parse_nested_block(parse_hsl)
+        input.parse_nested_block(|i| parse_hsl(i, false))
     } else if name.eq_ignore_ascii_case("hwb") {
-        input.parse_nested_block(parse_hwb)
+        input.parse_nested_block(|i| parse_hwb(i, false))
     } else if name.eq_ignore_ascii_case("lab") {
         input.parse_nested_block(|i| parse_lab(i, ColorSpace::Lab))
     } else if name.eq_ignore_ascii_case("oklab") {
@@ -471,12 +711,18 @@ pub(crate) fn parse_color_function<'i>(
         input.parse_nested_block(|i| parse_lch(i, ColorSpace::Oklch))
     } else if name.eq_ignore_ascii_case("color") {
         input.parse_nested_block(parse_predefined_color)
+    } else if name.eq_ignore_ascii_case("color-mix") {
+        input.parse_nested_block(parse_color_mix)
     } else {
         invalid(input)
     }
 }
 
-fn finish_legacy(space: ColorSpace, channels: [ChannelValue; 4]) -> SpecifiedColor {
+fn finish_legacy(
+    space: ColorSpace,
+    channels: [ChannelValue; 4],
+    preserve_polar_legacy: bool,
+) -> SpecifiedColor {
     let has_elem_calc = channels.iter().any(ChannelValue::needs_element);
     let has_none = channels.iter().any(ChannelValue::is_none);
     if has_elem_calc {
@@ -485,7 +731,7 @@ fn finish_legacy(space: ColorSpace, channels: [ChannelValue; 4]) -> SpecifiedCol
         ));
     }
     let func = SpecifiedColorFunction { space, channels };
-    match func.compute(&NO_ELEMENT) {
+    match func.compute_inner(&NO_ELEMENT, preserve_polar_legacy) {
         StyleColor::Rgba(c) if !has_none => SpecifiedColor::Rgba(c),
         StyleColor::Extended(ext) => {
             let css = ext.resolve_css(&computed_style::ComputedColor::BLACK);
@@ -529,10 +775,13 @@ fn parse_rgb<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> 
     clamp_literal(&mut r, 0.0, 255.0);
     clamp_literal(&mut g, 0.0, 255.0);
     clamp_literal(&mut b, 0.0, 255.0);
-    Ok(finish_legacy(ColorSpace::SrgbLegacy, [r, g, b, a]))
+    Ok(finish_legacy(ColorSpace::SrgbLegacy, [r, g, b, a], false))
 }
 
-fn parse_hsl<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+fn parse_hsl<'i>(
+    input: &mut Parser<'i, '_>,
+    preserve_polar_legacy: bool,
+) -> ParseResult<'i, SpecifiedColor> {
     let h = parse_hue(input, true)?;
     let legacy = input.try_parse(|i| i.expect_comma()).is_ok();
     if legacy && h.is_none() {
@@ -559,16 +808,27 @@ fn parse_hsl<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> 
     if let ChannelValue::Number(ref mut v) = s {
         *v = if v.is_nan() { 0.0 } else { v.max(0.0) };
     }
-    Ok(finish_legacy(ColorSpace::Hsl, [h, s, l, a]))
+    Ok(finish_legacy(
+        ColorSpace::Hsl,
+        [h, s, l, a],
+        preserve_polar_legacy,
+    ))
 }
 
-fn parse_hwb<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+fn parse_hwb<'i>(
+    input: &mut Parser<'i, '_>,
+    preserve_polar_legacy: bool,
+) -> ParseResult<'i, SpecifiedColor> {
     let h = parse_hue(input, true)?;
     let (w, _) = parse_num_or_pct(input, 100.0, true)?;
     let (b, _) = parse_num_or_pct(input, 100.0, true)?;
     let a = parse_optional_alpha(input, false)?;
     input.expect_exhausted()?;
-    Ok(finish_legacy(ColorSpace::Hwb, [h, w, b, a]))
+    Ok(finish_legacy(
+        ColorSpace::Hwb,
+        [h, w, b, a],
+        preserve_polar_legacy,
+    ))
 }
 
 fn parse_lab<'i>(input: &mut Parser<'i, '_>, space: ColorSpace) -> ParseResult<'i, SpecifiedColor> {
@@ -609,6 +869,81 @@ fn parse_predefined_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Spe
     let alpha = parse_optional_alpha(input, false)?;
     input.expect_exhausted()?;
     Ok(finish_modern(space, [c0, c1, c2, alpha]))
+}
+
+fn parse_mix_weight<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, MixWeight> {
+    if let Ok(calc) = input.try_parse(|i| parse_color_calc(i, &[Kind::Percent])) {
+        return Ok(MixWeight::Calc(calc));
+    }
+    match *input.next()? {
+        Token::Percentage { unit_value, .. } => {
+            let pct = f64::from(unit_value) * 100.0;
+            if !(0.0..=100.0).contains(&pct) {
+                return invalid(input);
+            }
+            Ok(MixWeight::Percent(f32_from_f64(pct)))
+        }
+        _ => invalid(input),
+    }
+}
+
+/// Parses a `<color>` argument inside `color-mix()`, preserving unquantized
+/// `hsl()` / `hwb()` coordinates (and author-specified powerless hues) while
+/// keeping top-level `hsl()` / `hwb()` inline as `SpecifiedColor::Rgba`.
+fn parse_mix_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+    if let Ok(color) = input.try_parse(|i| {
+        let name = i.expect_function()?.clone();
+        if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
+            i.parse_nested_block(|nested| parse_hsl(nested, true))
+        } else if name.eq_ignore_ascii_case("hwb") {
+            i.parse_nested_block(|nested| parse_hwb(nested, true))
+        } else {
+            invalid(i)
+        }
+    }) {
+        return Ok(color);
+    }
+    parse_style_color(input)
+}
+
+fn parse_color_mix_item<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColorMixItem> {
+    if let Ok(weight) = input.try_parse(parse_mix_weight) {
+        let color = parse_mix_color(input)?;
+        return Ok(SpecifiedColorMixItem {
+            color,
+            weight: Some(weight),
+        });
+    }
+    let color = parse_mix_color(input)?;
+    let weight = input.try_parse(parse_mix_weight).ok();
+    Ok(SpecifiedColorMixItem { color, weight })
+}
+
+fn parse_color_mix<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedColor> {
+    let method = if let Ok(method) = input.try_parse(|i| {
+        let method = parse_color_interpolation_method(i)?;
+        i.expect_comma()?;
+        Ok::<_, cssparser::ParseError<'i, ()>>(method)
+    }) {
+        method
+    } else {
+        // Reject malformed `in <space> ...` or missing comma after `in <space>`.
+        if input.try_parse(|i| i.expect_ident_matching("in")).is_ok() {
+            return invalid(input);
+        }
+        ColorInterpolationMethod::OKLAB
+    };
+    let items = input.parse_comma_separated(parse_color_mix_item)?;
+    if items.is_empty() {
+        return invalid(input);
+    }
+    input.expect_exhausted()?;
+    Ok(SpecifiedColor::extended(ExtendedSpecifiedColor::ColorMix(
+        SpecifiedColorMix {
+            method,
+            items: items.into_boxed_slice(),
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -835,5 +1170,131 @@ mod tests {
         );
         let current = canvas_current_color(Some("color: oklch(0.6 0.2 150)"), sys);
         assert_eq!(serialize_canvas_color(&current), "oklch(0.6 0.2 150)");
+
+        assert_eq!(
+            round("color-mix(in srgb, red, blue)").as_deref(),
+            Some("color(srgb 0.5 0 0.5)")
+        );
+        match parse_canvas_color("color-mix(in srgb, black, currentcolor)", sys) {
+            Some(CanvasColor::Dynamic(sc)) => {
+                let c = sc.resolve_computed(&ComputedColor::Rgba(Color::rgb(255, 0, 0)));
+                assert_eq!(serialize_canvas_color(&c), "color(srgb 0.5 0 0)");
+            }
+            other => panic!("expected CanvasColor::Dynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn color_mix_parsing_serialization_and_computation() {
+        for (input, expected) in [
+            ("color-mix(red)", "color-mix(red)"),
+            ("color-mix(red 100%)", "color-mix(red)"),
+            ("color-mix(in oklab, red, blue)", "color-mix(red, blue)"),
+            ("color-mix(in oklab, red 50%, blue)", "color-mix(red, blue)"),
+            (
+                "color-mix(in srgb, red 25%, blue)",
+                "color-mix(in srgb, red 25%, blue 75%)",
+            ),
+            (
+                "color-mix(in srgb, 25% red, blue)",
+                "color-mix(in srgb, red 25%, blue 75%)",
+            ),
+            (
+                "color-mix(in xyz, red, green, blue)",
+                "color-mix(in xyz-d65, red, green, blue)",
+            ),
+            (
+                "color-mix(in oklch shorter hue, red, blue)",
+                "color-mix(in oklch, red, blue)",
+            ),
+            (
+                "color-mix(in oklch longer hue, red, blue)",
+                "color-mix(in oklch longer hue, red, blue)",
+            ),
+            (
+                "color-mix(in srgb, red calc(20%), blue)",
+                "color-mix(in srgb, red calc(20%), blue)",
+            ),
+            (
+                "color-mix(in hsl, hsl(0 100% 100%), blue)",
+                "color-mix(in hsl, rgb(255, 255, 255), blue)",
+            ),
+        ] {
+            assert_eq!(specified_css(input).as_deref(), Some(expected), "{input}");
+        }
+
+        for invalid_css in [
+            "color-mix()",
+            "color-mix(in srgb)",
+            "color-mix(in srgb red, blue)",
+            "color-mix(in bogus, red, blue)",
+            "color-mix(in srgb longer hue, red, blue)",
+            "color-mix(in oklch longer, red, blue)",
+            "color-mix(in srgb, red -1%, blue)",
+            "color-mix(in srgb, red 101%, blue)",
+            "color-mix(red, blue, in srgb)",
+            "color-mix(in srgb, red 20% 30%, blue)",
+        ] {
+            assert_eq!(specified_css(invalid_css), None, "{invalid_css}");
+        }
+
+        // Author `hsl()`/`hwb()` powerless hues are preserved inside `color-mix()`.
+        assert_eq!(
+            computed_css("color-mix(in hsl, hsl(0 100% 100%), blue)", &NO_ELEMENT).as_deref(),
+            Some("color(srgb 1 0.5 1)")
+        );
+        assert_eq!(
+            computed_css("color-mix(in hwb, hwb(0 50 50), blue)", &NO_ELEMENT).as_deref(),
+            Some("color(srgb 0.75 0.25 0.75)")
+        );
+        // Out-of-range `calc()` weights clamp to `[0%, 100%]` at compute time.
+        assert_eq!(
+            computed_css(
+                "color-mix(in srgb, red calc(150%), blue calc(-20%))",
+                &NO_ELEMENT
+            )
+            .as_deref(),
+            Some("color(srgb 1 0 0)")
+        );
+        // `em` / `vw` inside `color-mix()` percentage weights flag dependencies.
+        let em_used = Cell::new(false);
+        let cx_em = ComputeContext {
+            font_size: 20.0,
+            parent_font_size: 16.0,
+            root_font_size: 16.0,
+            em_used: Some(&em_used),
+            viewport: None,
+            system_colors: &gfx::SystemColors::DEFAULT,
+            link_colors: TextLinkColors::DEFAULT,
+        };
+        assert_eq!(
+            computed_css(
+                "color-mix(in srgb, red calc(50% + (10% * sign(1em - 15px))), blue)",
+                &cx_em
+            )
+            .as_deref(),
+            Some("color(srgb 0.6 0 0.4)")
+        );
+        assert!(em_used.get());
+
+        let vw_used = Cell::new(false);
+        let cx_vw = ComputeContext {
+            font_size: 16.0,
+            parent_font_size: 16.0,
+            root_font_size: 16.0,
+            em_used: None,
+            viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_used)),
+            system_colors: &gfx::SystemColors::DEFAULT,
+            link_colors: TextLinkColors::DEFAULT,
+        };
+        assert_eq!(
+            computed_css(
+                "color-mix(in srgb, red calc(50% + (10% * sign(1vw - 10px))), blue)",
+                &cx_vw
+            )
+            .as_deref(),
+            Some("color(srgb 0.4 0 0.6)")
+        );
+        assert!(vw_used.get());
     }
 }

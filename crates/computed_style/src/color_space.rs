@@ -74,6 +74,49 @@ impl ColorSpace {
         }
     }
 
+    /// Whether this space is polar and therefore accepts `<hue-interpolation-method> hue`.
+    pub const fn is_polar(self) -> bool {
+        self.hue_index().is_some()
+    }
+
+    /// Canonical CSS keyword for `<color-interpolation-method>` (`in <space>`),
+    /// covering all 15 distinct CSS Color 4 spaces (`xyz` maps to `xyz-d65`).
+    pub const fn interpolation_name(self) -> Option<&'static str> {
+        match self {
+            Self::SrgbLegacy => None,
+            Self::Hsl => Some("hsl"),
+            Self::Hwb => Some("hwb"),
+            Self::Lab => Some("lab"),
+            Self::Lch => Some("lch"),
+            Self::Oklab => Some("oklab"),
+            Self::Oklch => Some("oklch"),
+            other => other.color_function_name(),
+        }
+    }
+
+    /// Parses a CSS `<color-interpolation-method>` color-space keyword, mapping
+    /// `xyz` to `XyzD65`.
+    pub fn from_interpolation_name(name: &str) -> Option<Self> {
+        if let Some(space) = Self::from_color_function_name(name) {
+            return Some(space);
+        }
+        if name.eq_ignore_ascii_case("hsl") {
+            Some(Self::Hsl)
+        } else if name.eq_ignore_ascii_case("hwb") {
+            Some(Self::Hwb)
+        } else if name.eq_ignore_ascii_case("lab") {
+            Some(Self::Lab)
+        } else if name.eq_ignore_ascii_case("lch") {
+            Some(Self::Lch)
+        } else if name.eq_ignore_ascii_case("oklab") {
+            Some(Self::Oklab)
+        } else if name.eq_ignore_ascii_case("oklch") {
+            Some(Self::Oklch)
+        } else {
+            None
+        }
+    }
+
     /// The CSS keyword inside `color(<space> ...)` for predefined spaces.
     pub const fn color_function_name(self) -> Option<&'static str> {
         match self {
@@ -157,6 +200,37 @@ pub enum HueInterpolationMethod {
     Longer,
     Increasing,
     Decreasing,
+}
+
+impl HueInterpolationMethod {
+    /// Canonical lowercase keyword before `hue`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shorter => "shorter",
+            Self::Longer => "longer",
+            Self::Increasing => "increasing",
+            Self::Decreasing => "decreasing",
+        }
+    }
+}
+
+/// CSS Color 4 `<color-interpolation-method>`: `in <space> [<hue> hue]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColorInterpolationMethod {
+    pub space: ColorSpace,
+    pub hue: HueInterpolationMethod,
+}
+
+impl ColorInterpolationMethod {
+    pub const SRGB: Self = Self {
+        space: ColorSpace::Srgb,
+        hue: HueInterpolationMethod::Shorter,
+    };
+
+    pub const OKLAB: Self = Self {
+        space: ColorSpace::Oklab,
+        hue: HueInterpolationMethod::Shorter,
+    };
 }
 
 /// High-precision computed CSS Color 4 color (20 bytes, `Copy`, `Eq`, `Hash`).
@@ -294,6 +368,26 @@ impl CssColor {
                 }
             }
         }
+        // Carry forward joint analogous sets only when every component in the
+        // source set is missing (CSS Color 4 § 12.2):
+        //   - (a, b) in lab/oklab <-> (C, H) in lch/oklch
+        //   - (S, L) in hsl <-> (W, B) in hwb
+        let joint_pair = matches!(
+            (self.space, target),
+            (
+                ColorSpace::Lab | ColorSpace::Oklab,
+                ColorSpace::Lch | ColorSpace::Oklch
+            ) | (
+                ColorSpace::Lch | ColorSpace::Oklch,
+                ColorSpace::Lab | ColorSpace::Oklab
+            ) | (ColorSpace::Hsl, ColorSpace::Hwb)
+                | (ColorSpace::Hwb, ColorSpace::Hsl)
+        );
+        if joint_pair && self.is_missing(1) && self.is_missing(2) {
+            out_missing |= MISSING_C1 | MISSING_C2;
+            out[1] = 0.0;
+            out[2] = 0.0;
+        }
         if self.is_missing(3) {
             out_missing |= MISSING_ALPHA;
         }
@@ -385,11 +479,18 @@ impl CssColor {
             }
             if hue_idx == Some(i) {
                 out[i] = interpolate_hue(ca[i], cb[i], progress, hue_method);
-            } else if out_missing & MISSING_ALPHA != 0 || alpha_unclamped == 0.0 {
+            } else if out_missing & MISSING_ALPHA != 0 {
                 out[i] = w1 * ca[i] + w2 * cb[i];
             } else {
                 let premul = w1 * (ca[i] * ca[3]) + w2 * (cb[i] * cb[3]);
-                out[i] = premul / alpha_unclamped;
+                // CSS Color 4 § 12.3: if the interpolated alpha is 0, skip
+                // un-premultiplication and keep the premultiplied value (`0`
+                // whenever both inputs have alpha 0).
+                out[i] = if alpha_unclamped == 0.0 {
+                    premul
+                } else {
+                    premul / alpha_unclamped
+                };
             }
         }
 
@@ -431,6 +532,58 @@ impl CssColor {
             ],
             out_missing,
         )
+    }
+
+    /// Evaluates CSS Color 5 `color-mix()` for 1, 2, or N `(color, weight)` pairs
+    /// whose weights are already evaluated percentages in `0.0..=100.0` (with
+    /// omitted percentages already filled).
+    pub fn mix(
+        space: ColorSpace,
+        hue_method: HueInterpolationMethod,
+        items: &[(CssColor, f64)],
+    ) -> Self {
+        let space = if space == ColorSpace::SrgbLegacy {
+            ColorSpace::Srgb
+        } else {
+            space
+        };
+        let Some((first_color, first_weight)) = items.first() else {
+            return Self::new(space, [0.0; 4], 0);
+        };
+        let mut acc = first_color.convert(space);
+        let mut acc_weight = first_weight.clamp(0.0, 100.0);
+        for &(color, raw_weight) in &items[1..] {
+            let weight = raw_weight.clamp(0.0, 100.0);
+            let next_sum = acc_weight + weight;
+            // When cumulative weight is 0%, fold equally (CSS Color 5).
+            let t = if next_sum == 0.0 {
+                0.5
+            } else {
+                weight / next_sum
+            };
+            acc = acc.interpolate(&color, t, space, hue_method);
+            acc_weight = next_sum;
+        }
+        if acc_weight < 100.0 && !acc.is_missing(3) {
+            let alpha = (f64::from(acc.components[3]) * (acc_weight / 100.0)).clamp(0.0, 1.0);
+            acc = Self::new(
+                acc.space,
+                [
+                    acc.components[0],
+                    acc.components[1],
+                    acc.components[2],
+                    f32_from_f64(alpha),
+                ],
+                acc.missing,
+            );
+        }
+        // `hsl` and `hwb` mixes serialize as `color(srgb ...)` unless any
+        // component (including alpha) remains missing.
+        if matches!(acc.space, ColorSpace::Hsl | ColorSpace::Hwb) && acc.missing == 0 {
+            acc.convert(ColorSpace::Srgb)
+        } else {
+            acc
+        }
     }
 }
 
@@ -562,24 +715,133 @@ impl Hash for ComputedColor {
     }
 }
 
+/// One item inside an unresolved computed [`ColorMix`] (`currentcolor` inside).
+#[derive(Debug, Clone)]
+pub struct ColorMixItem {
+    pub color: StyleColor,
+    /// Evaluated percentage weight in `0.0..=100.0`, canonicalized (`NaN`/`-0.0` → `+0.0`).
+    pub weight: f32,
+}
+
+impl ColorMixItem {
+    pub fn new(color: StyleColor, weight: f32) -> Self {
+        let clamped = if weight.is_nan() {
+            0.0
+        } else {
+            weight.clamp(0.0, 100.0)
+        };
+        let weight = if clamped == 0.0 { 0.0 } else { clamped };
+        Self { color, weight }
+    }
+}
+
+impl PartialEq for ColorMixItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.weight.to_bits() == other.weight.to_bits() && self.color == other.color
+    }
+}
+
+impl Eq for ColorMixItem {}
+
+impl Hash for ColorMixItem {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.weight.to_bits().hash(state);
+        self.color.hash(state);
+    }
+}
+
+/// Unresolved computed `color-mix()` retained when any descendant references
+/// `currentcolor`, so `inherit` keeps the dependency on the child's own `color`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColorMix {
+    pub space: ColorSpace,
+    pub hue: HueInterpolationMethod,
+    pub items: Box<[ColorMixItem]>,
+}
+
+impl ColorMix {
+    /// Evaluates this mix recursively against `current`.
+    pub fn resolve_css(&self, current: &ComputedColor) -> CssColor {
+        let resolved: Vec<(CssColor, f64)> = self
+            .items
+            .iter()
+            .map(|item| (item.color.resolve_css(current), f64::from(item.weight)))
+            .collect();
+        CssColor::mix(self.space, self.hue, &resolved)
+    }
+
+    pub fn uses_current_color(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.color.uses_current_color())
+    }
+}
+
+/// Fills omitted `color-mix()` percentages according to CSS Color 5 § 3.2:
+/// - if all are omitted, distributes `100 / n` to each;
+/// - otherwise clamps specified percentages to `[0, 100]` and divides
+///   `(100 - sum).max(0)` evenly among the omitted entries.
+pub fn fill_mix_weights(raw: &[Option<f64>]) -> Vec<f64> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut sum = 0.0f64;
+    let mut omitted = 0usize;
+    for &entry in raw {
+        match entry {
+            Some(v) => {
+                let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 100.0) };
+                sum += c;
+            }
+            None => omitted = omitted.saturating_add(1),
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "color-mix argument counts are small and exact in f64"
+    )]
+    let fill = if omitted == raw.len() {
+        100.0 / raw.len() as f64
+    } else if omitted > 0 {
+        (100.0 - sum).max(0.0) / omitted as f64
+    } else {
+        0.0
+    };
+    raw.iter()
+        .map(|&entry| match entry {
+            Some(v) if v.is_nan() => 0.0,
+            Some(v) => v.clamp(0.0, 100.0),
+            None => fill,
+        })
+        .collect()
+}
+
 /// Heap-allocated payload for [`StyleColor::Extended`].
-/// Later stages extend this enum with unresolved `color-mix()` and relative
-/// colors that depend on `currentcolor`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExtendedColor {
     Css(ExtendedCssColor),
+    ColorMix(ColorMix),
 }
 
 impl ExtendedColor {
-    pub fn resolve_srgb(&self, _current: &ComputedColor) -> Color {
+    pub fn resolve_srgb(&self, current: &ComputedColor) -> Color {
         match self {
             Self::Css(ext) => ext.srgb,
+            Self::ColorMix(mix) => mix.resolve_css(current).to_srgb_u8(),
         }
     }
 
-    pub fn resolve_css(&self, _current: &ComputedColor) -> CssColor {
+    pub fn resolve_css(&self, current: &ComputedColor) -> CssColor {
         match self {
             Self::Css(ext) => ext.color,
+            Self::ColorMix(mix) => mix.resolve_css(current),
+        }
+    }
+
+    pub fn uses_current_color(&self) -> bool {
+        match self {
+            Self::Css(_) => false,
+            Self::ColorMix(mix) => mix.uses_current_color(),
         }
     }
 }
@@ -641,6 +903,25 @@ impl StyleColor {
             _ => None,
         }
     }
+
+    /// Whether resolving this color requires the element's `color` property.
+    pub fn uses_current_color(&self) -> bool {
+        match self {
+            Self::CurrentColor => true,
+            Self::Rgba(_) => false,
+            Self::Extended(ext) => ext.uses_current_color(),
+        }
+    }
+
+    /// Resolves `currentcolor` against `current`, preserving legacy inline
+    /// representation when applicable.
+    pub fn resolve_computed(&self, current: &ComputedColor) -> ComputedColor {
+        match self {
+            Self::CurrentColor => current.clone(),
+            Self::Rgba(c) => ComputedColor::Rgba(*c),
+            Self::Extended(ext) => ComputedColor::from_css(ext.resolve_css(current)),
+        }
+    }
 }
 
 impl PartialEq for StyleColor {
@@ -681,6 +962,7 @@ const LAB_ACHROMATIC_EPS: f64 = 1e-4;
 const OKLAB_ACHROMATIC_EPS: f64 = 1e-6;
 const HSL_ACHROMATIC_EPS: f64 = 1e-3;
 const HWB_ACHROMATIC_EPS: f64 = 1e-3;
+const SRGB_ACHROMATIC_EPS: f64 = 1e-6;
 
 const LIN_SRGB_TO_XYZ: [[f64; 3]; 3] = [
     [0.4123907992659595, 0.35758433938387796, 0.1804807884018343],
@@ -960,8 +1242,11 @@ fn srgb_to_hsl(c: [f64; 3]) -> ([f64; 3], u8) {
     let min = r.min(g).min(b);
     let d = max - min;
     let l = (min + max) * 0.5;
+    if d <= SRGB_ACHROMATIC_EPS {
+        return ([0.0, 0.0, l * 100.0], MISSING_C0);
+    }
     let mut h = srgb_hue(r, g, b, max, d);
-    let mut s = if d == 0.0 || l == 0.0 || l == 1.0 {
+    let mut s = if l == 0.0 || l == 1.0 {
         0.0
     } else {
         (max - l) / l.min(1.0 - l)
@@ -972,7 +1257,7 @@ fn srgb_to_hsl(c: [f64; 3]) -> ([f64; 3], u8) {
     }
     let s_pct = s * 100.0;
     let l_pct = l * 100.0;
-    let missing = if d == 0.0 || s_pct <= HSL_ACHROMATIC_EPS {
+    let missing = if s_pct <= HSL_ACHROMATIC_EPS {
         h = 0.0;
         MISSING_C0
     } else {
@@ -1241,10 +1526,20 @@ fn from_xyz_d65(xyz: [f64; 3], space: ColorSpace) -> ([f64; 3], u8) {
         }
         ColorSpace::Oklab | ColorSpace::Oklch => {
             let lms = mul_mat(&XYZ_D65_TO_LMS, xyz);
-            let oklab = mul_mat(&LMS_TO_OKLAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()]);
+            let mut oklab = mul_mat(&LMS_TO_OKLAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()]);
             if space == ColorSpace::Oklch {
                 rect_to_polar(oklab, OKLAB_ACHROMATIC_EPS)
             } else {
+                // Flush `1e-16` IEEE-754 matrix rounding dust on converted
+                // achromatic grays so interpolation and serialization yield
+                // exact `0` instead of scientific notation like `-5.55e-17`.
+                let eps = 1e-12 * oklab[0].abs().max(1.0);
+                if oklab[1].abs() <= eps {
+                    oklab[1] = 0.0;
+                }
+                if oklab[2].abs() <= eps {
+                    oklab[2] = 0.0;
+                }
                 (oklab, 0)
             }
         }
@@ -1342,7 +1637,7 @@ mod tests {
         approx(lab.components[1], 0.0, 1e-4);
         approx(lab.components[2], 0.0, 1e-4);
 
-        // display-p3-linear shares P3 primaries without the transfer curve.
+        // `display-p3-linear` shares `display-p3` primaries without the transfer curve.
         let p3_lin = CssColor::new(ColorSpace::DisplayP3Linear, [0.5, 0.25, 0.125, 1.0], 0);
         let p3 = p3_lin.convert(ColorSpace::DisplayP3);
         let p3_back = p3.convert(ColorSpace::DisplayP3Linear);
@@ -1391,7 +1686,7 @@ mod tests {
         let rgb_miss = CssColor::new(ColorSpace::Srgb, [0.0, 0.5, 0.2, 1.0], MISSING_C0);
         assert!(rgb_miss.convert(ColorSpace::DisplayP3).is_missing(0));
 
-        // Out-of-gamut P3 red preserves unclamped channels in CssColor and clips to
+        // Out-of-gamut `display-p3` red preserves unclamped channels in CssColor and clips to
         // sRGB [0, 255] only on to_srgb_u8().
         let p3_red = CssColor::new(ColorSpace::DisplayP3, [1.0, 0.0, 0.0, 1.0], 0);
         let srgb = p3_red.convert(ColorSpace::Srgb);
@@ -1490,7 +1785,7 @@ mod tests {
         assert_ne!(legacy_red, ext_red);
 
         // Known CSS Color 4 sRGB red reference points in Lab (Bradford D65->D50),
-        // Oklab (exact D65->LMS), and Display P3.
+        // Oklab (exact D65->LMS), and `display-p3`.
         let srgb_red = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 1.0], 0);
         let lab = srgb_red.convert(ColorSpace::Lab);
         approx(lab.components[0], 54.290541, 1e-4);
@@ -1506,7 +1801,7 @@ mod tests {
         approx(p3.components[2], 0.138561, 1e-4);
 
         // Low-intensity linear ramp segments & negative values round-trip cleanly
-        // across sRGB, Display P3, ProPhoto RGB, Rec.2020, and A98 RGB.
+        // across sRGB, `display-p3`, `prophoto-rgb`, `rec2020`, and `a98-rgb`.
         for space in [
             ColorSpace::Srgb,
             ColorSpace::DisplayP3,
@@ -1544,9 +1839,20 @@ mod tests {
             ColorSpace::Srgb,
             HueInterpolationMethod::Shorter,
         );
-        approx(clear_mid.components[0], 0.5, 1e-5);
-        approx(clear_mid.components[1], 0.5, 1e-5);
+        assert_eq!(clear_mid.components[0], 0.0);
+        assert_eq!(clear_mid.components[1], 0.0);
         assert_eq!(clear_mid.components[3], 0.0);
+        let missing_a = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 0.0], MISSING_ALPHA);
+        let missing_b = CssColor::new(ColorSpace::Srgb, [0.0, 1.0, 0.0, 0.0], MISSING_ALPHA);
+        let missing_mid = missing_a.interpolate(
+            &missing_b,
+            0.5,
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+        );
+        approx(missing_mid.components[0], 0.5, 1e-5);
+        approx(missing_mid.components[1], 0.5, 1e-5);
+        assert!(missing_mid.is_missing(3));
 
         let lch_lo = CssColor::new(ColorSpace::Lch, [10.0, 5.0, 40.0, 1.0], 0);
         let lch_hi = CssColor::new(ColorSpace::Lch, [90.0, 50.0, 80.0, 1.0], 0);
@@ -1565,5 +1871,193 @@ mod tests {
             HueInterpolationMethod::Shorter,
         );
         assert_eq!(lch_over.components[0], 100.0);
+    }
+
+    #[test]
+    fn color_mix_weights_joint_analogous_and_achromatic_rules() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let approx = |a: f32, b: f32, eps: f32| {
+            assert!((a - b).abs() <= eps, "expected {b} +/- {eps}, got {a}");
+        };
+        let hash_of = |v: &StyleColor| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+
+        // Interpolation space metadata & aliases.
+        assert_eq!(
+            ColorSpace::from_interpolation_name("xyz"),
+            Some(ColorSpace::XyzD65)
+        );
+        assert_eq!(ColorSpace::XyzD65.interpolation_name(), Some("xyz-d65"));
+        assert_eq!(ColorSpace::from_interpolation_name("unknown"), None);
+        assert!(ColorSpace::Oklch.is_polar());
+        assert!(!ColorSpace::Oklab.is_polar());
+
+        // `fill_mix_weights`: 1, 2, 3, and overflowing explicit sums.
+        assert_eq!(fill_mix_weights(&[None]), vec![100.0]);
+        assert_eq!(fill_mix_weights(&[Some(25.0)]), vec![25.0]);
+        assert_eq!(fill_mix_weights(&[None, None]), vec![50.0, 50.0]);
+        assert_eq!(fill_mix_weights(&[Some(25.0), None]), vec![25.0, 75.0]);
+        assert_eq!(
+            fill_mix_weights(&[Some(40.0), None, None]),
+            vec![40.0, 30.0, 30.0]
+        );
+        assert_eq!(
+            fill_mix_weights(&[Some(60.0), Some(60.0), None]),
+            vec![60.0, 60.0, 0.0]
+        );
+
+        let red = CssColor::from_legacy_srgb(Color::rgb(255, 0, 0));
+        let green = CssColor::from_legacy_srgb(Color::rgb(0, 128, 0));
+        let blue = CssColor::from_legacy_srgb(Color::rgb(0, 0, 255));
+
+        // 1-arg mix and alpha multiplier (< 100 scales alpha; missing alpha preserved).
+        let one = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(red, 40.0)],
+        );
+        assert_eq!(one.space, ColorSpace::Srgb);
+        approx(one.components[0], 1.0, 1e-6);
+        approx(one.components[3], 0.4, 1e-6);
+
+        let miss_a = CssColor::new(ColorSpace::Srgb, [1.0, 0.0, 0.0, 0.0], MISSING_ALPHA);
+        let one_miss = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(miss_a, 40.0)],
+        );
+        assert!(one_miss.is_missing(3));
+
+        // Sum < 100 scales alpha; sum > 100 keeps alpha at 1.0.
+        let sub = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(red, 20.0), (blue, 20.0)],
+        );
+        approx(sub.components[0], 0.5, 1e-6);
+        approx(sub.components[2], 0.5, 1e-6);
+        approx(sub.components[3], 0.4, 1e-6);
+
+        let over = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(red, 60.0), (blue, 60.0)],
+        );
+        approx(over.components[0], 0.5, 1e-6);
+        approx(over.components[3], 1.0, 1e-6);
+
+        // N-arg sequential pairwise mixing with all-zero and leading-zero weights.
+        let all_zero = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(red, 0.0), (green, 0.0), (blue, 0.0)],
+        );
+        approx(all_zero.components[0], 0.25, 1e-6);
+        approx(all_zero.components[2], 0.5, 1e-6);
+        approx(all_zero.components[3], 0.0, 1e-6);
+
+        let lead_zero = CssColor::mix(
+            ColorSpace::Srgb,
+            HueInterpolationMethod::Shorter,
+            &[(red, 0.0), (green, 0.0), (blue, 50.0)],
+        );
+        approx(lead_zero.components[0], 0.0, 1e-6);
+        approx(lead_zero.components[2], 1.0, 1e-6);
+        approx(lead_zero.components[3], 0.5, 1e-6);
+
+        // `in hsl` / `in hwb` convert to `srgb` iff `missing == 0`.
+        let hsl_full = CssColor::mix(
+            ColorSpace::Hsl,
+            HueInterpolationMethod::Shorter,
+            &[(red, 50.0), (blue, 50.0)],
+        );
+        assert_eq!(hsl_full.space, ColorSpace::Srgb);
+        let hsl_none = CssColor::new(ColorSpace::Hsl, [120.0, 40.0, 40.0, 0.0], MISSING_ALPHA);
+        let hsl_none_b = CssColor::new(ColorSpace::Hsl, [0.0, 40.0, 40.0, 0.0], MISSING_ALPHA);
+        let hsl_kept = CssColor::mix(
+            ColorSpace::Hsl,
+            HueInterpolationMethod::Shorter,
+            &[(hsl_none, 50.0), (hsl_none_b, 50.0)],
+        );
+        assert_eq!(hsl_kept.space, ColorSpace::Hsl);
+        assert!(hsl_kept.is_missing(3));
+        approx(hsl_kept.components[0], 60.0, 1e-5);
+
+        let hwb_none = CssColor::new(ColorSpace::Hwb, [0.0, 20.0, 20.0, 1.0], MISSING_C0);
+        let hwb_kept = CssColor::mix(
+            ColorSpace::Hwb,
+            HueInterpolationMethod::Shorter,
+            &[(hwb_none, 100.0)],
+        );
+        assert_eq!(hwb_kept.space, ColorSpace::Hwb);
+        assert!(hwb_kept.is_missing(0));
+
+        // Joint analogous missing-component carry-forward: both missing carries;
+        // partial missing does not.
+        let ok_both = CssColor::new(
+            ColorSpace::Oklab,
+            [0.1, 0.0, 0.0, 1.0],
+            MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Oklch);
+        assert!(ok_both.is_missing(1) && ok_both.is_missing(2));
+        let ok_part = CssColor::new(ColorSpace::Oklab, [0.1, 0.0, 0.3, 1.0], MISSING_C1)
+            .convert(ColorSpace::Oklch);
+        assert!(!ok_part.is_missing(1) && !ok_part.is_missing(2));
+        let lch_both = CssColor::new(
+            ColorSpace::Oklch,
+            [0.1, 0.0, 0.0, 1.0],
+            MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Oklab);
+        assert!(lch_both.is_missing(1) && lch_both.is_missing(2));
+        let hsl_all = CssColor::new(
+            ColorSpace::Hsl,
+            [0.0, 0.0, 0.0, 1.0],
+            MISSING_C0 | MISSING_C1 | MISSING_C2,
+        )
+        .convert(ColorSpace::Hwb);
+        assert!(hsl_all.is_missing(0) && hsl_all.is_missing(1) && hsl_all.is_missing(2));
+
+        // Achromatic white from Lch / Oklch -> Hsl marks hue missing and s == 0;
+        // gray srgb(0.5) -> Oklab has exact zero a/b (no `1e-17` dust).
+        for white in [
+            CssColor::new(ColorSpace::Lch, [100.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Oklch, [1.0, 0.0, 0.0, 1.0], 0),
+        ] {
+            let hsl = white.convert(ColorSpace::Hsl);
+            assert!(hsl.is_missing(0), "expected powerless hue for {white:?}");
+            assert_eq!(hsl.components[1], 0.0);
+        }
+        let gray_ok =
+            CssColor::new(ColorSpace::Srgb, [0.5, 0.5, 0.5, 1.0], 0).convert(ColorSpace::Oklab);
+        assert_eq!(gray_ok.components[1], 0.0);
+        assert_eq!(gray_ok.components[2], 0.0);
+
+        // `ColorMix` canonical Eq/Hash (`-0.0` == `+0.0`) & recursive `currentcolor`.
+        let mk_mix = |w: f32| {
+            StyleColor::Extended(Arc::new(ExtendedColor::ColorMix(ColorMix {
+                space: ColorSpace::Srgb,
+                hue: HueInterpolationMethod::Shorter,
+                items: vec![
+                    ColorMixItem::new(StyleColor::CurrentColor, w),
+                    ColorMixItem::new(StyleColor::Rgba(Color::rgb(255, 255, 255)), 50.0),
+                ]
+                .into_boxed_slice(),
+            })))
+        };
+        let m_neg = mk_mix(-0.0);
+        let m_pos = mk_mix(0.0);
+        assert_eq!(m_neg, m_pos);
+        assert_eq!(hash_of(&m_neg), hash_of(&m_pos));
+        assert!(m_pos.uses_current_color());
+        assert!(!StyleColor::Rgba(Color::rgb(0, 0, 0)).uses_current_color());
+        let resolved = m_pos.resolve_computed(&ComputedColor::BLACK).to_css_color();
+        approx(resolved.components[0], 1.0, 1e-6);
+        approx(resolved.components[3], 0.5, 1e-6);
     }
 }

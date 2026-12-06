@@ -3300,14 +3300,14 @@ impl Painter<'_> {
             DisplayItemKind::Text,
             std::slice::from_ref(&glyphs),
             shadows,
-            style.color.to_srgb(),
+            &style.color,
         );
         self.text_shadows(
             item,
             DisplayItemKind::TextDecoration,
             &under_over,
             shadows,
-            style.color.to_srgb(),
+            &style.color,
         );
         // The text and its decorations as they are outside the selection
         // only (its shadows aren't cut: Chrome 152 shows them under a
@@ -3333,7 +3333,7 @@ impl Painter<'_> {
             DisplayItemKind::TextDecoration,
             &through,
             shadows,
-            style.color.to_srgb(),
+            &style.color,
         );
         for (op, visual_rect) in through {
             let kind = DisplayItemKind::TextDecoration;
@@ -3352,19 +3352,18 @@ impl Painter<'_> {
             };
             self.text_item(item, DisplayItemKind::SelectionBackground, background, rect);
             let highlight = style.rare_inherited.highlight.as_deref();
+            let selected_text_srgb = selected.text.to_srgb();
             let own = highlight.map(|highlight| AppliedTextDecoration {
                 lines: highlight.text_decoration_line,
                 style: highlight.text_decoration_style,
-                color: highlight
-                    .text_decoration_color
-                    .resolve_srgb(&computed_style::ComputedColor::Rgba(selected.text)),
+                color: highlight.text_decoration_color.resolve_srgb(&selected.text),
                 thickness: highlight.text_decoration_thickness,
                 underline_offset: highlight.text_underline_offset,
             });
             let decorations: Vec<AppliedTextDecoration> = decorations
                 .iter()
                 .map(|decoration| AppliedTextDecoration {
-                    color: selected.text,
+                    color: selected_text_srgb,
                     ..*decoration
                 })
                 .chain(own)
@@ -3398,7 +3397,7 @@ impl Painter<'_> {
             let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
             let mut text = selected_glyphs.expect("kept for the selection");
             if let PaintOp::DrawGlyphs { flags, .. } = &mut text {
-                *flags = PaintFlags::fill(selected.text);
+                *flags = PaintFlags::fill(selected_text_srgb);
             }
             let text = (clipped(&text, rect.x, rect.right(), bounds), visual_rect);
             let shadows = highlight.map_or(&[][..], |highlight| &highlight.text_shadow[..]);
@@ -3407,7 +3406,7 @@ impl Painter<'_> {
                 DisplayItemKind::Text,
                 std::slice::from_ref(&text),
                 shadows,
-                selected.text,
+                &selected.text,
             );
             for (kind, ops) in [
                 (DisplayItemKind::TextDecoration, under_over),
@@ -3415,7 +3414,7 @@ impl Painter<'_> {
                 (DisplayItemKind::TextDecoration, through),
             ] {
                 if kind == DisplayItemKind::TextDecoration {
-                    self.text_shadows(item, kind, &ops, shadows, selected.text);
+                    self.text_shadows(item, kind, &ops, shadows, &selected.text);
                 }
                 for (op, visual_rect) in ops {
                     self.text_item(item, kind, op, visual_rect);
@@ -3529,15 +3528,16 @@ impl Painter<'_> {
         );
         let (background, text) = match &style.rare_inherited.highlight {
             Some(highlight) if highlight.author_colors => {
-                let color = highlight.color.resolve_srgb(&style.color);
-                let background = highlight
-                    .background_color
-                    .resolve_srgb(&computed_style::ComputedColor::Rgba(color));
+                let color = highlight.color.resolve_computed(&style.color);
+                let background = highlight.background_color.resolve_srgb(&color);
                 (background, color)
             }
             _ => {
                 let colors = self.images.selection_colors(active);
-                (colors.background, colors.text)
+                (
+                    colors.background,
+                    computed_style::ComputedColor::Rgba(colors.text),
+                )
             }
         };
         Some(Selected {
@@ -3556,7 +3556,7 @@ impl Painter<'_> {
         kind: DisplayItemKind,
         ops: &[(PaintOp, RectF)],
         shadows: &[BoxShadow],
-        current_color: Color,
+        current_color: &computed_style::ComputedColor,
     ) {
         for shadow in shadows.iter().rev() {
             for (op, visual_rect) in ops {
@@ -4864,7 +4864,7 @@ fn one_axis(clip: RectF, style: &ComputedStyle) -> RectF {
 struct Selected {
     rect: RectF,
     background: Color,
-    text: Color,
+    text: computed_style::ComputedColor,
 }
 
 /// `op` (a run's glyphs, within `bounds`) drawn only from `left` to

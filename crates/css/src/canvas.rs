@@ -16,12 +16,14 @@ use crate::values::{
     write_number,
 };
 
-/// A canvas color as it is set: a color, or `currentcolor`, which the
-/// context resolves against its canvas.
+/// A canvas color as it is set: a resolved color, `currentcolor`, or an
+/// expression such as `color-mix()` containing `currentcolor` that must be
+/// resolved against the canvas's inline `color`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasColor {
     Color(ComputedColor),
     CurrentColor,
+    Dynamic(StyleColor),
 }
 
 fn specified_to_canvas_color(
@@ -48,6 +50,9 @@ fn specified_to_canvas_color(
             match ext.compute(&cx) {
                 StyleColor::CurrentColor => CanvasColor::CurrentColor,
                 StyleColor::Rgba(rgba) => CanvasColor::Color(ComputedColor::Rgba(rgba)),
+                StyleColor::Extended(resolved) if resolved.uses_current_color() => {
+                    CanvasColor::Dynamic(StyleColor::Extended(resolved))
+                }
                 StyleColor::Extended(resolved) => CanvasColor::Color(ComputedColor::from_css(
                     resolved.resolve_css(&ComputedColor::BLACK),
                 )),
@@ -95,6 +100,9 @@ pub fn canvas_current_color(
         .unwrap_or_default();
     match parse_canvas_color(&declared, system_colors) {
         Some(CanvasColor::Color(color)) => color,
+        Some(CanvasColor::Dynamic(style_color)) => {
+            style_color.resolve_computed(&ComputedColor::BLACK)
+        }
         _ => ComputedColor::BLACK,
     }
 }

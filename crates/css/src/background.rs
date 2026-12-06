@@ -467,7 +467,20 @@ enum SpecifiedGradientItem {
 pub struct SpecifiedGradient {
     kind: SpecifiedGradientKind,
     repeating: bool,
+    interpolation: Option<computed_style::ColorInterpolationMethod>,
     items: Vec<SpecifiedGradientItem>,
+}
+
+fn should_write_gradient_interpolation(
+    method: computed_style::ColorInterpolationMethod,
+    all_legacy: bool,
+) -> bool {
+    let default = if all_legacy {
+        computed_style::ColorInterpolationMethod::SRGB
+    } else {
+        computed_style::ColorInterpolationMethod::OKLAB
+    };
+    method != default
 }
 
 impl SpecifiedGradient {
@@ -477,6 +490,9 @@ impl SpecifiedGradient {
         repeating: bool,
         radial: bool,
     ) -> ParseResult<'i, Self> {
+        let mut interpolation = input
+            .try_parse(crate::color::parse_color_interpolation_method)
+            .ok();
         let kind = if radial {
             let (mut shape, mut size) = (None, None);
             loop {
@@ -516,7 +532,12 @@ impl SpecifiedGradient {
             } else {
                 None
             };
-            if shape.is_some() || size.is_some() || position.is_some() {
+            if interpolation.is_none() {
+                interpolation = input
+                    .try_parse(crate::color::parse_color_interpolation_method)
+                    .ok();
+            }
+            if shape.is_some() || size.is_some() || position.is_some() || interpolation.is_some() {
                 input.expect_comma()?;
             }
             SpecifiedGradientKind::Radial {
@@ -532,7 +553,12 @@ impl SpecifiedGradient {
             } else {
                 None
             };
-            if direction.is_some() {
+            if interpolation.is_none() {
+                interpolation = input
+                    .try_parse(crate::color::parse_color_interpolation_method)
+                    .ok();
+            }
+            if direction.is_some() || interpolation.is_some() {
                 input.expect_comma()?;
             }
             SpecifiedGradientKind::Linear(direction)
@@ -541,6 +567,7 @@ impl SpecifiedGradient {
         Ok(Self {
             kind,
             repeating,
+            interpolation,
             items,
         })
     }
@@ -583,6 +610,7 @@ impl SpecifiedGradient {
         Gradient {
             kind,
             repeating: self.repeating,
+            interpolation: self.interpolation,
             items: self
                 .items
                 .iter()
@@ -619,7 +647,10 @@ impl SpecifiedGradient {
                 size,
                 position,
             } => {
-                if let Some(shape) = shape {
+                if let Some(shape) = shape
+                    && !(*shape == RadialShape::Ellipse
+                        && matches!(size, Some(SpecifiedRadialSize::Ellipse(..))))
+                {
                     prelude.push(shape_name(*shape).to_owned());
                 }
                 match size {
@@ -646,6 +677,17 @@ impl SpecifiedGradient {
                     prelude.push(text);
                 }
             }
+        }
+        let all_legacy = self.items.iter().all(|item| match item {
+            SpecifiedGradientItem::Stop(color, _) => color.is_legacy(),
+            SpecifiedGradientItem::Hint(_) => true,
+        });
+        if let Some(method) = self.interpolation
+            && should_write_gradient_interpolation(method, all_legacy)
+        {
+            let mut text = String::new();
+            crate::color::write_color_interpolation_method(&mut text, method);
+            prelude.push(text);
         }
         if !prelude.is_empty() {
             dest.push_str(&prelude.join(" "));
@@ -795,7 +837,7 @@ fn parse_color_stop_list<'i>(
         .iter()
         .filter(|item| matches!(item, SpecifiedGradientItem::Stop(..)))
         .count();
-    if stops < 2 {
+    if stops == 0 {
         return invalid(input);
     }
     Ok(items)
@@ -858,6 +900,17 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
                 prelude.push(text);
             }
         }
+    }
+    let all_legacy = gradient.items.iter().all(|item| match item {
+        GradientItem::Stop(color, _) => style.resolve_css(color).is_legacy(),
+        GradientItem::Hint(_) => true,
+    });
+    if let Some(method) = gradient.interpolation
+        && should_write_gradient_interpolation(method, all_legacy)
+    {
+        let mut text = String::new();
+        crate::color::write_color_interpolation_method(&mut text, method);
+        prelude.push(text);
     }
     if !prelude.is_empty() {
         dest.push_str(&prelude.join(" "));
@@ -1505,12 +1558,13 @@ mod tests {
                 "radial-gradient(farthest-side ellipse, red, blue)",
                 "radial-gradient(ellipse farthest-side, red, blue)",
             ),
+            ("linear-gradient(red)", "linear-gradient(red)"),
         ] {
             assert_eq!(image(css).as_deref(), Some(expected), "{css}");
         }
         for css in [
             "\"a.png\"",
-            "linear-gradient(red)",
+            "linear-gradient()",
             "linear-gradient(to left right, red, blue)",
             "linear-gradient(red, 10%)",
             "linear-gradient(10%, red, blue)",
@@ -1519,8 +1573,53 @@ mod tests {
             "radial-gradient(ellipse 10px, red, blue)",
             "radial-gradient(circle 10%, red, blue)",
             "conic-gradient(red, blue)",
+            "linear-gradient(in srgb longer hue, red, blue)",
+            "linear-gradient(in oklch longer, red, blue)",
+            "linear-gradient(in srgb in lab, red, blue)",
+            "radial-gradient(circle in oklch at top, red, blue)",
+            "linear-gradient(red, blue, in oklch)",
         ] {
             assert_eq!(image(css), None, "{css}");
+        }
+        for (css, expected) in [
+            (
+                "linear-gradient(in srgb, red, blue)",
+                "linear-gradient(red, blue)",
+            ),
+            (
+                "linear-gradient(in srgb, color(srgb 1 0 0), blue)",
+                "linear-gradient(in srgb, color(srgb 1 0 0), blue)",
+            ),
+            (
+                "linear-gradient(in oklab, color(srgb 1 0 0), blue)",
+                "linear-gradient(color(srgb 1 0 0), blue)",
+            ),
+            (
+                "linear-gradient(in oklab, red, blue)",
+                "linear-gradient(in oklab, red, blue)",
+            ),
+            (
+                "linear-gradient(in xyz to right, red, blue)",
+                "linear-gradient(to right in xyz-d65, red, blue)",
+            ),
+            (
+                "linear-gradient(to right in oklch shorter hue, red, blue)",
+                "linear-gradient(to right in oklch, red, blue)",
+            ),
+            (
+                "radial-gradient(in hsl longer hue circle 10px at left top, red, blue)",
+                "radial-gradient(circle 10px at left top in hsl longer hue, red, blue)",
+            ),
+            (
+                "radial-gradient(ellipse 50% 40em in lab, red, blue)",
+                "radial-gradient(50% 40em in lab, red, blue)",
+            ),
+            (
+                "repeating-linear-gradient(in hsl longer hue, red)",
+                "repeating-linear-gradient(in hsl longer hue, red)",
+            ),
+        ] {
+            assert_eq!(image(css).as_deref(), Some(expected), "{css}");
         }
     }
 }

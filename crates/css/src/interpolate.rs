@@ -1054,13 +1054,8 @@ impl Animate for StyleColor {
         if *self == Self::CurrentColor && *other == Self::CurrentColor {
             return Some(Self::CurrentColor);
         }
-        let resolve = |c: &Self, current: &ComputedColor| match c {
-            Self::CurrentColor => current.clone(),
-            Self::Rgba(color) => ComputedColor::Rgba(*color),
-            Self::Extended(ext) => ComputedColor::from_css(ext.resolve_css(current)),
-        };
-        let a = resolve(self, cx.from);
-        let b = resolve(other, cx.to);
+        let a = self.resolve_computed(cx.from);
+        let b = other.resolve_computed(cx.to);
         let mixed = a.animate(&b, progress, cx)?;
         Some(StyleColor::from_computed(&mixed))
     }

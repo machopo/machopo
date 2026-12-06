@@ -4955,16 +4955,9 @@ pub fn apply(
         (BackgroundOrigin, Value::BackgroundBoxes(v)) => {
             style.backgrounds_mut().background_origin = v
         }
-        // `color: currentcolor` means the inherited color.
-        (Color, Value::Color(v)) => {
-            style.color = match v.compute(cx) {
-                computed_style::StyleColor::CurrentColor => parent.color.clone(),
-                computed_style::StyleColor::Rgba(c) => computed_style::ComputedColor::Rgba(c),
-                computed_style::StyleColor::Extended(ext) => {
-                    computed_style::ComputedColor::from_css(ext.resolve_css(&parent.color))
-                }
-            };
-        }
+        // `color: currentcolor` (or `color-mix()` containing it) resolves
+        // against the inherited color.
+        (Color, Value::Color(v)) => style.color = v.compute(cx).resolve_computed(&parent.color),
         (TextDecorationLine, Value::TextDecorationLine(v)) => style.text_decoration_line = v,
         (TextDecorationStyle, Value::TextDecorationStyle(v)) => {
             style.rare_mut().text_decoration_style = v

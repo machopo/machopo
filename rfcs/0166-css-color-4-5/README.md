@@ -88,13 +88,13 @@
 
 ---
 
-### 第 2 段與第 3 段預留選項（待各段開始前再逐項確認）
+### 第 2 段已確認選項與第 3 段預留選項
 
 - **選項 2A（漸層非 sRGB `in <color space>` 細分位置）**：
-  - **2A-a（傾向）**：在 `crates/paint/src/background.rs` 以我方 `f64` 色空間核心統一對非 sRGB（或含 color hint／out-of-gamut／`none`）漸層做自適應分段（誤差門檻對應 sRGB `u8` 精度，並設每段上限防爆量），直接輸出 sRGB stops 給 `GradientShader`；完全涵蓋 `display-p3-linear` 與目標色空間 color hint，不改 `compositor_paint`／`raster`／`vello` fork。
+  - **2A-a（採用）**：在 `crates/paint/src/background.rs` 以我方 `f64` 色空間核心統一對非 sRGB（或含 color hint／out-of-gamut／`none`）漸層做自適應分段（誤差門檻對應 sRGB `u8` 精度，並設每段上限防爆量），直接輸出 sRGB stops 給 `GradientShader`；完全涵蓋 `display-p3-linear` 與目標色空間 color hint，不改 `compositor_paint`／`raster`／`vello` fork。
   - **2A-b**：擴充 `compositor_paint::GradientShader` 傳遞 `ColorSpaceTag`/`HueDirection` 給 `peniko::Gradient`（`vello_common::encode_stops` 已內建 `color::gradient(..., 0.01)` 細分），但 `display-p3-linear` 與 color hint 仍須在 `paint` 另寫退路。
 - **選項 2B（`color-mix()` 多參數與省略色空間）**：
-  - **2B-a（傾向）**：直接支援 CSS Color 5 現行語法（2-arg、1-arg／N-arg 與可省略 `<color-interpolation-method>` 預設 `in oklab`），因釘住之 WPT `0f195499` `color-{valid,computed}-color-mix-function.html` 已納入測試。
+  - **2B-a（採用）**：直接支援 CSS Color 5 現行語法（2-arg、1-arg／N-arg 與可省略 `<color-interpolation-method>` 預設 `in oklab`），因釘住之 WPT `0f195499` `color-{valid,computed}-color-mix-function.html` 已納入測試。
   - **2B-b**：僅支援舊版 2-arg 必填 `in <space>`（會有數十筆 `.ini` 預期失敗）。
 - **選項 3A（`light-dark()` 與 `color-scheme`）**：
   - **3A-a（傾向）**：同步新增 `color-scheme` 繼承屬性（置於 `RareInherited`，納入 `MatchedPropertiesCache` 與 `ComputedStyle::hash_inherited_summary`）與內建 Blink `SystemColors::DARK` 預設表，讓 `light-dark()` 與 `SystemColor` 依元素 `used_color_scheme` 切換（`prefers-color-scheme` 仍維持 `light`）。
@@ -130,7 +130,7 @@
 ### 分階段
 
 1. **第 1 段（CSS Color 4 色空間核心、`none`／`calc()`、統一 16 B 顏色結構、動畫插值與 Canvas 接軌）**：已確認 **1A-a**、**1B-b1**、**1C-a**；落地自寫 `f64` 色空間核心、統一 16 B `ComputedColor`／`StyleColor`／`SpecifiedColor`（`gfx::Color == 4 B`、`ComputedStyle <= 176 B`）、全部 Color 4 函式（`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()` 含 `display-p3-linear`）、`none` 與 `calc()`（含 `em`/`vw` 延遲求值）、specified／computed 序列化、預設 `oklab` 顏色動畫插值、Canvas 2D 與 `<input type=color>`；匯入對應 `css/css-color/parsing/` WPT。
-2. **第 2 段（漸層 `in <color space>`、`color-mix()` 與未解析 `currentcolor` 混合）**：落地漸層 `in <space> [<hue-method>]`、目標色空間 color hint 內插與單一色停點；落地 `color-mix()`（含 1/2/N-arg、可省略色空間與巢狀）及 `StyleColor` 未解析 `currentcolor` 運算樹（含繼承、used value 解析、`StyleColor::animate` 與 Canvas 2D）；匯入 `color-mix` 與漸層插值 WPT。
+2. **第 2 段（漸層 `in <color space>`、`color-mix()` 與未解析 `currentcolor` 混合）**：已確認 **2A-a**、**2B-a**；落地漸層 `in <space> [<hue-method>]`、目標色空間 color hint 內插與單一色停點；落地 `color-mix()`（含 1/2/N-arg、可省略色空間與巢狀）及 `StyleColor` 未解析 `currentcolor` 運算樹（含繼承、used value 解析、`StyleColor::animate` 與 Canvas 2D）；匯入 `color-mix` 與漸層插值 WPT。
 3. **第 3 段（相對顏色 `from <color>`、`color-scheme` 與 `light-dark()`）**：擴充 `calc::Node` 支援 channel keyword 並落地全部 Color 4 函式的相對顏色語法（含未解析 `currentcolor` 與 Canvas 2D）；新增 `color-scheme` 繼承屬性、內建 `SystemColors::DARK` 預設表與 `light-dark(<color>, <color>)`（含 MPC 相依守衛）；匯入 `relative-color`、`light-dark` 與 `color-scheme` WPT。
 
 ## 缺點
@@ -159,12 +159,13 @@
 2. **2026-12-06（第 1 段 決定 1A 選 1A-a）**：在 `computed_style` 自寫純 safe Rust `f64` 色空間轉換與插值模組（約 300 行，以 `xyz-d65`/`xyz-d50` Bradford 適應為樞紐、採 CSS Color 4 更新版 D65→Oklab 矩陣，原生涵蓋 `display-p3-linear` 與封閉窮舉 `ColorSpace`）。不選直接依賴 `color 0.3.3` 的 `1A-b`，因該 crate 缺 `display-p3-linear`、全程 `f32` 且以 `linear_srgb` 為樞紐並用舊版 Oklab 矩陣、`serialize.rs` 尚有 TODO、`parse.rs` 缺 CSS `calc()`/`from`/`light-dark()`，且會讓 `css`/`computed_style` 耦合 `vello` 的 `color` 版本。
 3. **2026-12-06（第 1 段 決定 1B 選 1B-b1）**：採統一 16 B `ComputedColor`／`StyleColor` inline（`Srgb(Color)` 零配置 ＋ `Extended(Arc<Extended*>)` 內建預裁切 `srgb: Color`），`gfx::Color` 維持 4 B，`ComputedStyle` 上限調為 `<= 176 B`（`ArcInner == 192 B`，不跨 3 條 64 B / 2 條 128 B cache line）；`css::SpecifiedColor` 擴為 16 B，`SpecifiedPaint` 拆 `UrlOnly`/`UrlWithFallback` 維持 `<= 16 B`，`Value <= 24 B`、`Declaration <= 32 B`、`PropertyValue <= 40 B` 全數不變。不選死守 152 B 跨 struct 拆分的 `1B-a`（避免雙型別同步債，且避免 Tailwind v4 `oklch()` 觸發複製 `Backgrounds` 8 個 `Arc`／`RareInherited`）、不選全 inline 24 B 讓 `ArcInner` 跨過 192 B 的 `1B-b2`，亦不選違反 CSS Color 4 計算值規範的 `1B-c`。
 4. **2026-12-06（第 1 段 決定 1C 選 1C-a）**：parsing、計算值、`color-mix()`、相對顏色、動畫與漸層插值全程保留未裁切 `f32`/`f64`，僅最終 `CssColor::to_srgb_u8()` 輸出至 8-bit sRGB 時直接將通道裁切至 `[0.0, 1.0]`，對齊 Chrome（Blink／Skia）與 Firefox（Gecko）且零迭代開銷（未來隨時可於單一函式調整）；不選 Oklch 二分搜尋 gamut mapping 的 `1C-b`。
+5. **2026-12-07（第 2 段 決定 2A 選 2A-a）**：在 `crates/paint/src/background.rs` 直接以自寫 `f64` `color_space` 核心對非 sRGB（或含 color hint／out-of-gamut／`none`）漸層做自適應遞迴分段（誤差門檻對應 sRGB `u8` 精度並設每段上限；純 legacy sRGB 且無 hint 維持 0 分段直通），輸出 8-bit sRGB stops 給 `GradientShader`。不選擴充 `compositor_paint`／`protocol` 複用 `vello_common::encode_stops` 的 `2A-b`，因底層 `color 0.3.3` 缺 `display-p3-linear` 且使用舊版 `f32` Oklab 矩陣，仍須在 `paint` 另寫退路形成雙套邏輯。
+6. **2026-12-07（第 2 段 決定 2B 選 2B-a）**：`color-mix()` 直接支援 CSS Color 5 現行語法（1／2／N 個引數與可省略 `in <color-interpolation-method>` 預設 `in oklab`），以 `Box<[ColorMixItem]>` 置於既有的 `Arc<ExtendedColor>`／`Arc<ExtendedSpecifiedColor>` 內，維持 `StyleColor`/`SpecifiedColor == 16 B`，可靜態解析時直接攤平為 `CssColor`。不選僅支援固定 2-arg 且必填 `in <space>` 的 `2B-b`，避免對釘住的 WPT `0f195499` 留下數十筆預期失敗並於日後重改 AST。
 
 ## 待決定
 
-整體方向與第 1 段（`1A-a`、`1B-b1`、`1C-a`）均已確認。後續階段選項於各段開始前再逐項確認：
+整體方向、第 1 段（`1A-a`、`1B-b1`、`1C-a`）與第 2 段（`2A-a`、`2B-a`）均已確認。後續階段選項於開始前確認：
 
-- **第 2 段開始前**：選項 **2A**（漸層非 sRGB 細分位置）、選項 **2B**（`color-mix()` 1/N-arg 與省略色空間）。
 - **第 3 段開始前**：選項 **3A**（`light-dark()` 與 `color-scheme`／`SystemColors::DARK`）。
 
 ## 之後的可能

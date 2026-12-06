@@ -11,9 +11,10 @@ use compositor_paint::{
     GradientStop, ShaderImage, TileMode, TiledShader,
 };
 use computed_style::{
-    BackgroundLayer, BackgroundRepeat, BackgroundSize, ComputedStyle, Gradient, GradientItem,
-    GradientKind, HorizontalSide, LengthPercentage, LengthPercentageOrAuto, LinearDirection,
-    RadialShape, RadialSize, VerticalSide,
+    BackgroundLayer, BackgroundRepeat, BackgroundSize, ColorInterpolationMethod, ColorSpace,
+    ComputedStyle, CssColor, Gradient, GradientItem, GradientKind, HorizontalSide,
+    LengthPercentage, LengthPercentageOrAuto, LinearDirection, RadialShape, RadialSize,
+    VerticalSide,
 };
 use gfx::{Color, ImageData, PointF, RectF, Size, SizeF, Transform};
 use layout::SvgNaturalSize;
@@ -643,11 +644,11 @@ fn radii(shape: RadialShape, size: RadialSize, center: PointF, area: SizeF) -> (
     }
 }
 
-/// The stops placed along a line of `length` px (css-images 3, "color
-/// stop fixup"), hints turned into stops, and offsets made 0 to 1 for
-/// Skia: returns them with where on the line offsets 0 and 1 are. A
-/// radial gradient (`radial`) can't start before its center: a
-/// non-repeating one starts at the color there.
+/// The stops placed along a line of `length` px (css-images 4, "color
+/// stop fixup"), hints and non-sRGB interpolation turned into stops, and
+/// offsets made 0 to 1 for the backend: returns them with where on the
+/// line offsets 0 and 1 are. A radial gradient (`radial`) can't start
+/// before its center: a non-repeating one starts at the color there.
 fn place_stops(
     style: &ComputedStyle,
     gradient: &Gradient,
@@ -656,12 +657,15 @@ fn place_stops(
 ) -> (Vec<GradientStop>, f32, f32) {
     // Each stop's color and position, `None` until fixed up; each hint
     // after the stop before it.
-    let mut stops: Vec<(Color, Option<f32>)> = Vec::new();
+    let mut stops: Vec<(CssColor, Option<f32>)> = Vec::new();
     let mut hints: Vec<(usize, f32)> = Vec::new();
     for item in gradient.items.iter() {
         match item {
             GradientItem::Stop(color, position) => {
-                stops.push((style.resolve(color), position.map(|p| resolve(p, length))));
+                stops.push((
+                    style.resolve_css(color),
+                    position.map(|p| resolve(p, length)),
+                ));
             }
             GradientItem::Hint(position) => {
                 #[expect(
@@ -673,9 +677,22 @@ fn place_stops(
             }
         }
     }
+    // CSS Images 4 allows a single color stop, which paints a solid color
+    // everywhere (even with `longer hue` or `repeating-*`).
+    if stops.len() == 1 {
+        let color = stops[0].0.to_srgb_u8();
+        return (
+            vec![
+                GradientStop { offset: 0.0, color },
+                GradientStop { offset: 1.0, color },
+            ],
+            0.0,
+            length.max(1e-3),
+        );
+    }
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "a gradient has two stops at least (its grammar)"
+        reason = "single-stop gradients returned above, and the grammar requires at least one stop"
     )]
     let last = stops.len() - 1;
     if stops[0].1.is_none() {
@@ -693,20 +710,229 @@ fn place_stops(
         }
     }
     spread_evenly(&mut stops);
+
+    let all_legacy = stops.iter().all(|(c, _)| c.is_legacy());
+    let method = gradient.interpolation.unwrap_or(if all_legacy {
+        ColorInterpolationMethod::SRGB
+    } else {
+        ColorInterpolationMethod::OKLAB
+    });
+
     let mut placed: Vec<(f32, Color)> = Vec::new();
-    for (i, &(color, position)) in stops.iter().enumerate() {
-        placed.push((position.unwrap(), color));
-        if let Some(&(_, hint)) = hints.iter().find(|(after, _)| *after == i) {
+    if method.space == ColorSpace::Srgb && all_legacy {
+        // Zero-subdivision fast path for legacy 8-bit sRGB gradients.
+        for (i, &(color, position)) in stops.iter().enumerate() {
+            let pos = position.unwrap();
+            let srgb = color.to_srgb_u8();
+            placed.push((pos, srgb));
+            if let Some(&(_, hint)) = hints.iter().find(|(after, _)| *after == i) {
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "a hint is between two stops (the gradient's grammar)"
+                )]
+                let next = i + 1;
+                let (next_color, next_pos) = (stops[next].0.to_srgb_u8(), stops[next].1.unwrap());
+                placed.extend(hint_stops(pos, srgb, next_pos, next_color, hint));
+            }
+        }
+    } else {
+        // Non-sRGB, out-of-gamut, or missing-component gradients: evaluate in
+        // `method` using adaptive recursive subdivision into premultiplied sRGB
+        // stops so `GradientShader` stays 8-bit sRGB across process boundaries.
+        for i in 0..last {
             #[expect(
                 clippy::arithmetic_side_effects,
-                reason = "a hint is between two stops (the gradient's grammar)"
+                reason = "i < last == stops.len() - 1"
             )]
             let next = i + 1;
-            let (next_color, next) = (stops[next].0, stops[next].1.unwrap());
-            placed.extend(hint_stops(position.unwrap(), color, next, next_color, hint));
+            let (c0, p0) = (stops[i].0, stops[i].1.unwrap());
+            let (c1, p1) = (stops[next].0, stops[next].1.unwrap());
+            let hint = hints.iter().find(|(after, _)| *after == i).map(|&(_, h)| h);
+            if i == 0 && !gradient.repeating && p0 > 0.0 && c0.missing != 0 {
+                push_stop_dedup(&mut placed, p0, c0.to_srgb_u8());
+            }
+            if p1 <= p0 {
+                if i == 0 {
+                    push_stop_dedup(&mut placed, p0, c0.to_srgb_u8());
+                }
+                push_stop_dedup(&mut placed, p1, c1.to_srgb_u8());
+                continue;
+            }
+            subdivide_gradient_segment(&mut placed, p0, c0, p1, c1, hint, method);
+        }
+        let (last_color, last_pos) = (stops[last].0, stops[last].1.unwrap());
+        if !gradient.repeating && last_pos < length && last_color.missing != 0 {
+            push_stop_dedup(&mut placed, last_pos, last_color.to_srgb_u8());
         }
     }
     normalize(placed, length, gradient.repeating, radial)
+}
+
+/// Premultiplied sRGB midpoint error tolerance for adaptive gradient
+/// subdivision (sub-half-LSB in 8-bit sRGB).
+const SUBDIV_TOL: f64 = 0.4 / 255.0;
+
+/// Caps adaptive subdivision at `2^8 = 256` intervals per adjacent stop pair
+/// (smooth segments stop much earlier; depth 8 only fires on steep sRGB gamma
+/// knees or gamut-clipping corners).
+const MAX_SUBDIV_DEPTH: u8 = 8;
+
+fn push_stop_dedup(placed: &mut Vec<(f32, Color)>, pos: f32, color: Color) {
+    if placed.last() != Some(&(pos, color)) {
+        placed.push((pos, color));
+    }
+}
+
+fn css_to_clipped_srgb_f64(c: &CssColor) -> [f64; 4] {
+    let srgb = match c.space {
+        ColorSpace::SrgbLegacy | ColorSpace::Srgb => *c,
+        _ => c.convert(ColorSpace::Srgb),
+    };
+    let mut out = [0.0f64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if !srgb.is_missing(i) {
+            let v = f64::from(srgb.components[i]);
+            if !v.is_nan() {
+                *slot = v.clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+fn srgb_f64_to_u8(c: [f64; 4]) -> Color {
+    Color::rgba(
+        clamp_round(c[0] * 255.0),
+        clamp_round(c[1] * 255.0),
+        clamp_round(c[2] * 255.0),
+        clamp_round(c[3] * 255.0),
+    )
+}
+
+/// True when the midpoint `cm` deviates from the premultiplied linear sRGB
+/// midpoint of `c0` and `c1` by more than [`SUBDIV_TOL`].
+fn premul_midpoint_exceeds_tol(c0: [f64; 4], cm: [f64; 4], c1: [f64; 4]) -> bool {
+    let a0 = c0[3];
+    let am = cm[3];
+    let a1 = c1[3];
+    if (am - 0.5 * (a0 + a1)).abs() > SUBDIV_TOL {
+        return true;
+    }
+    for i in 0..3 {
+        let lin = 0.5 * (c0[i] * a0 + c1[i] * a1);
+        if (cm[i] * am - lin).abs() > SUBDIV_TOL {
+            return true;
+        }
+    }
+    false
+}
+
+/// Samples a single segment `(p0, c0) -> (p1, c1)` (with `p1 > p0`) in
+/// `method`'s color space (applying any CSS Images 4 color hint in that space)
+/// via adaptive recursive subdivision into premultiplied 8-bit sRGB stops.
+fn subdivide_gradient_segment(
+    placed: &mut Vec<(f32, Color)>,
+    p0: f32,
+    c0: CssColor,
+    p1: f32,
+    c1: CssColor,
+    hint: Option<f32>,
+    method: ColorInterpolationMethod,
+) {
+    let span = p1 - p0;
+    let eval_t = |t: f64| -> [f64; 4] {
+        css_to_clipped_srgb_f64(&c0.interpolate(&c1, t, method.space, method.hue))
+    };
+    let s0 = eval_t(0.0);
+    let s1 = eval_t(1.0);
+    let hint_exponent = if let Some(hint) = hint {
+        let h = ((f64::from(hint) - f64::from(p0)) / f64::from(span)).clamp(0.0, 1.0);
+        if h <= 0.0 {
+            push_stop_dedup(placed, p0, srgb_f64_to_u8(s0));
+            push_stop_dedup(placed, p0, srgb_f64_to_u8(s1));
+            push_stop_dedup(placed, p1, srgb_f64_to_u8(s1));
+            return;
+        }
+        if h >= 1.0 {
+            push_stop_dedup(placed, p0, srgb_f64_to_u8(s0));
+            push_stop_dedup(placed, p1, srgb_f64_to_u8(s0));
+            push_stop_dedup(placed, p1, srgb_f64_to_u8(s1));
+            return;
+        }
+        if (h - 0.5).abs() >= 1e-6 {
+            Some(0.5_f64.ln() / h.ln())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Polar spaces (e.g. `longer hue` where endpoints match at 0° and 360°) and
+    // skewed color hints need at least 4 initial intervals so identical end or
+    // midpoint colors cannot short-circuit subdivision.
+    let min_depth = if method.space.is_polar() || hint_exponent.is_some() {
+        2
+    } else {
+        1
+    };
+
+    let eval_x = |x: f64| -> [f64; 4] {
+        let t = match hint_exponent {
+            Some(exp) => x.powf(exp),
+            None => x,
+        };
+        eval_t(t)
+    };
+
+    #[expect(clippy::too_many_arguments, reason = "internal recursive helper")]
+    fn recurse(
+        interior: &mut Vec<(f64, [f64; 4])>,
+        x0: f64,
+        c0: [f64; 4],
+        x1: f64,
+        c1: [f64; 4],
+        depth: u8,
+        min_depth: u8,
+        eval_x: &dyn Fn(f64) -> [f64; 4],
+    ) -> bool {
+        let xm = 0.5 * (x0 + x1);
+        let cm = eval_x(xm);
+        let mid_needed = premul_midpoint_exceeds_tol(c0, cm, c1);
+        if depth < MAX_SUBDIV_DEPTH && (depth < min_depth || mid_needed) {
+            let start_len = interior.len();
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "guarded by depth < MAX_SUBDIV_DEPTH (8)"
+            )]
+            let next_depth = depth + 1;
+            let left_split = recurse(interior, x0, c0, xm, cm, next_depth, min_depth, eval_x);
+            interior.push((xm, cm));
+            let right_split = recurse(interior, xm, cm, x1, c1, next_depth, min_depth, eval_x);
+            if !mid_needed && !left_split && !right_split {
+                // Probing down to `min_depth` confirmed the whole span is
+                // linear within tolerance; drop the forced probe midpoint so
+                // straight segments (e.g. HSL edges) avoid 8-bit rounding drift.
+                interior.truncate(start_len);
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    let mut interior = Vec::new();
+    recurse(&mut interior, 0.0, s0, 1.0, s1, 0, min_depth, &eval_x);
+    push_stop_dedup(placed, p0, srgb_f64_to_u8(s0));
+    for (x, color) in interior {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "normalized gradient segment offset in [0.0, 1.0]"
+        )]
+        let pos = p0 + (x as f32) * span;
+        push_stop_dedup(placed, pos, srgb_f64_to_u8(color));
+    }
+    push_stop_dedup(placed, p1, srgb_f64_to_u8(s1));
 }
 
 /// The stops a color hint between `(p0, c0)` and `(p1, c1)` at `hint`
@@ -774,7 +1000,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     reason = "indices into `stops`: the first and the last stops have positions, so a run \
               without one has a stop before it (start >= 0) and after it (end < len)"
 )]
-fn spread_evenly(stops: &mut [(Color, Option<f32>)]) {
+fn spread_evenly<T>(stops: &mut [(T, Option<f32>)]) {
     let mut i = 0;
     while i < stops.len() {
         if stops[i].1.is_some() {
@@ -1035,6 +1261,7 @@ mod tests {
     fn gradient(kind: GradientKind, items: Vec<GradientItem>, repeating: bool) -> Gradient {
         Gradient {
             kind,
+            interpolation: None,
             repeating,
             items: items.into(),
         }
@@ -1201,6 +1428,210 @@ mod tests {
         );
         let (stops, ..) = place_stops(&style(), &g, 100.0, false);
         assert!(stops.iter().all(|s| s.color == BLUE));
+    }
+
+    #[test]
+    fn adaptive_gradient_subdivision_and_single_stop() {
+        use computed_style::HueInterpolationMethod;
+
+        let to_bottom = GradientKind::Linear(LinearDirection::To(None, Some(VerticalSide::Bottom)));
+        let with_method = |items: Vec<GradientItem>,
+                           method: Option<ColorInterpolationMethod>,
+                           repeating: bool| Gradient {
+            kind: to_bottom,
+            interpolation: method,
+            repeating,
+            items: items.into(),
+        };
+        let hsl_longer = ColorInterpolationMethod {
+            space: ColorSpace::Hsl,
+            hue: HueInterpolationMethod::Longer,
+        };
+        let oklch = ColorInterpolationMethod {
+            space: ColorSpace::Oklch,
+            hue: HueInterpolationMethod::Shorter,
+        };
+
+        // Single stop paints a solid color even with `longer hue` or `repeating-*`.
+        for repeating in [false, true] {
+            let g = with_method(vec![stop(RED, None)], Some(hsl_longer), repeating);
+            let (stops, from, to) = place_stops(&style(), &g, 100.0, false);
+            assert_eq!((from, to), (0.0, 100.0));
+            assert_eq!(stops.len(), 2);
+            assert!(stops.iter().all(|s| s.color == RED));
+        }
+
+        // Legacy sRGB without hints stays on the zero-subdivision 2-stop fast path.
+        let legacy = with_method(vec![stop(RED, None), stop(BLUE, None)], None, false);
+        let (stops, ..) = place_stops(&style(), &legacy, 100.0, false);
+        assert_eq!(stops.len(), 2);
+
+        // Piecewise-linear HSL `red -> blue` (`longer hue`) prunes forced probe
+        // midpoints and emits the 5 exact corner stops.
+        let hsl_g = with_method(
+            vec![stop(RED, None), stop(BLUE, None)],
+            Some(hsl_longer),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &hsl_g, 100.0, false);
+        assert_eq!(stops.len(), 5);
+        assert_eq!(stops[1].color, Color::rgb(255, 255, 0));
+        assert_eq!(stops[2].color, Color::rgb(0, 255, 0));
+        assert_eq!(stops[3].color, Color::rgb(0, 255, 255));
+
+        // Identical endpoints (`red -> red`) with `longer hue` must sweep 360°
+        // through cyan at the midpoint instead of collapsing to solid red.
+        let rainbow = with_method(
+            vec![stop(RED, None), stop(RED, None)],
+            Some(hsl_longer),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &rainbow, 100.0, false);
+        let mid = stops
+            .iter()
+            .find(|s| (s.offset - 0.5).abs() < 1e-6)
+            .expect("midpoint stop");
+        assert_eq!(mid.color, Color::rgb(0, 255, 255));
+
+        // Non-sRGB (`oklch`) subdivides within the depth cap and matches exact
+        // `CssColor::interpolate` at offset 0.5 within 1 LSB.
+        let ok_g = with_method(vec![stop(RED, None), stop(BLUE, None)], Some(oklch), false);
+        let (stops, ..) = place_stops(&style(), &ok_g, 100.0, false);
+        assert!(stops.len() > 2 && stops.len() <= 257);
+        let expected_mid = CssColor::from_legacy_srgb(RED)
+            .interpolate(
+                &CssColor::from_legacy_srgb(BLUE),
+                0.5,
+                ColorSpace::Oklch,
+                HueInterpolationMethod::Shorter,
+            )
+            .to_srgb_u8();
+        let placed_pairs: Vec<(f32, Color)> = stops.iter().map(|s| (s.offset, s.color)).collect();
+        let sampled_mid = color_at(&placed_pairs, 0.5);
+        assert!(sampled_mid.r.abs_diff(expected_mid.r) <= 1);
+        assert!(sampled_mid.g.abs_diff(expected_mid.g) <= 1);
+        assert!(sampled_mid.b.abs_diff(expected_mid.b) <= 1);
+
+        // Color hint inside `in oklch` puts the Oklch 50/50 color at 25%.
+        let hinted = with_method(
+            vec![
+                stop(RED, None),
+                GradientItem::Hint(LengthPercentage::Percent(25.0)),
+                stop(BLUE, None),
+            ],
+            Some(oklch),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &hinted, 100.0, false);
+        let placed_pairs: Vec<(f32, Color)> = stops.iter().map(|s| (s.offset, s.color)).collect();
+        let sampled_q = color_at(&placed_pairs, 0.25);
+        assert!(sampled_q.r.abs_diff(expected_mid.r) <= 1);
+        assert!(sampled_q.g.abs_diff(expected_mid.g) <= 1);
+        assert!(sampled_q.b.abs_diff(expected_mid.b) <= 1);
+
+        // Edge hints (0% / 100%) in non-sRGB produce hard transitions.
+        let h0 = with_method(
+            vec![
+                stop(RED, None),
+                GradientItem::Hint(LengthPercentage::Percent(0.0)),
+                stop(BLUE, None),
+            ],
+            Some(oklch),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &h0, 100.0, false);
+        assert_eq!(stops[0].color, RED);
+        assert_eq!(stops[1].offset, 0.0);
+        assert_eq!(stops[1].color, BLUE);
+
+        let h1 = with_method(
+            vec![
+                stop(RED, None),
+                GradientItem::Hint(LengthPercentage::Percent(100.0)),
+                stop(BLUE, None),
+            ],
+            Some(oklch),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &h1, 100.0, false);
+        assert_eq!(stops[1].offset, 1.0);
+        assert_eq!(stops[1].color, RED);
+        assert_eq!(stops[2].color, BLUE);
+
+        // Missing hue on stop 0 carries forward from stop 1 at offset 0.
+        let miss_hue = CssColor::new(ColorSpace::Oklch, [0.7, 0.2, 0.0, 1.0], 1 << 2);
+        let green_hue = CssColor::new(ColorSpace::Oklch, [0.7, 0.2, 140.0, 1.0], 0);
+        let carry_g = with_method(
+            vec![
+                GradientItem::Stop(StyleColor::from_css(miss_hue), None),
+                GradientItem::Stop(StyleColor::from_css(green_hue), None),
+            ],
+            Some(oklch),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &carry_g, 100.0, false);
+        assert_eq!(stops[0].color, green_hue.to_srgb_u8());
+
+        // Piecewise-linear HSL `red -> lime` (`shorter hue`) probes 0.25/0.75
+        // below `min_depth = 2`, then prunes those collinear midpoints so exact
+        // straight edges emit only the 3 corner stops (`red`, `yellow`, `lime`).
+        let lime = Color::rgb(0, 255, 0);
+        let hsl_shorter = ColorInterpolationMethod {
+            space: ColorSpace::Hsl,
+            hue: HueInterpolationMethod::Shorter,
+        };
+        let hsl_half = with_method(
+            vec![stop(RED, None), stop(lime, None)],
+            Some(hsl_shorter),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &hsl_half, 100.0, false);
+        assert_eq!(stops.len(), 3);
+        assert_eq!(stops[1].color, Color::rgb(255, 255, 0));
+
+        // Symmetric out-of-gamut S-curve (`2 -> -1` in sRGB) hits the exact
+        // midpoint `0.5` at `x = 0.5`; `min_depth >= 1` is required so the
+        // clipping knees at `x = 1/3` and `x = 2/3` are still probed and kept.
+        let sym_oog = with_method(
+            vec![
+                GradientItem::Stop(
+                    StyleColor::from_css(CssColor::new(ColorSpace::Srgb, [2.0, 0.0, 0.0, 1.0], 0)),
+                    None,
+                ),
+                GradientItem::Stop(
+                    StyleColor::from_css(CssColor::new(ColorSpace::Srgb, [-1.0, 0.0, 0.0, 1.0], 0)),
+                    None,
+                ),
+            ],
+            Some(ColorInterpolationMethod::SRGB),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &sym_oog, 100.0, false);
+        let placed_pairs: Vec<(f32, Color)> = stops.iter().map(|s| (s.offset, s.color)).collect();
+        assert_eq!(color_at(&placed_pairs, 0.25).r, 255);
+        assert_eq!(color_at(&placed_pairs, 0.75).r, 0);
+
+        // Out-of-gamut sRGB (`color(srgb 2 0 0) -> color(srgb 0 0 1)`) stays
+        // clipped at r = 255 halfway across (t = 0.5 => r = 1.0, b = 0.5).
+        let oog = with_method(
+            vec![
+                GradientItem::Stop(
+                    StyleColor::from_css(CssColor::new(ColorSpace::Srgb, [2.0, 0.0, 0.0, 1.0], 0)),
+                    None,
+                ),
+                GradientItem::Stop(
+                    StyleColor::from_css(CssColor::new(ColorSpace::Srgb, [0.0, 0.0, 1.0, 1.0], 0)),
+                    None,
+                ),
+            ],
+            Some(ColorInterpolationMethod::SRGB),
+            false,
+        );
+        let (stops, ..) = place_stops(&style(), &oog, 100.0, false);
+        let placed_pairs: Vec<(f32, Color)> = stops.iter().map(|s| (s.offset, s.color)).collect();
+        let mid_oog = color_at(&placed_pairs, 0.5);
+        assert_eq!(mid_oog.r, 255);
+        assert!(mid_oog.b.abs_diff(128) <= 1);
     }
 
     #[test]
