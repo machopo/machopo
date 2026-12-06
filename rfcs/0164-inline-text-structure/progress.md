@@ -293,4 +293,20 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 
 **mutation test**（`mutants-4a.toml`，15 條，`cargo test -p layout`，記憶體限制同前）：15 條都抓到。退路 3 條（有地方卻不退；先退到字中間；只認斷行機會）；放不下卻照收 3 條（邊、atomic inline、單一 cluster）；會掛出去的空白讓行結束；一段文字 4 條（放不下不結束；兩個地方記反；只記斷行機會；跨到後面的 item 時行留在原本的 item）；行內元素的開頭 2 條（後面的內容不黏著；它前面不能斷）；放得下的 float 到下面；強制換行當成一般的斷行。
 
-**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`cargo check -p layout --release`（沒有警告）、`sanity.py` 的七項；`test.py reftest text inline floats`（29 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/CSS2/floats css/CSS2/floats-clear`（7948 個檢查，都照預期，其中 1 個是標成已知不穩定的）。
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`cargo check -p layout --release`（沒有警告）、`sanity.py` 的七項；`test.py reftest text inline floats`（29 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/CSS2/floats css/CSS2/floats-clear`（7948 個檢查，7947 個照預期，1 個測試是清單裡標成跳過的）。
+
+**量測**（對前一步 `df1dce5b`；blink-perf 5 輪、Speedometer 9 輪）：
+
+| 頁面／suite | 前一步 | 4a | 差 |
+| --- | --- | --- | --- |
+| `layout/ArabicLineLayout.html`（runs/s） | 835.1 | 824.8 | 慢 1.2% |
+| `layout/hindi-line-layout.html`（runs/s） | 1414.0 | 1411.7 | 慢 0.2% |
+| `layout/japanese-kokoro-insert.html`（ms） | 26.1 | 26.4 | +1.0% |
+| `layout/character_fallback.html`（ms） | 4.5 | 4.4 | -2.2% |
+| `layout/latin-ebook.html`（ms） | 83.2 | 83.5 | +0.4% |
+| `layout/line-layout.html`（runs/s） | 1623.4 | 1582.6 | 慢 2.5% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.9 | 15.1 | +1.3% |
+| Editor-TipTap（ms） | 50.4 | 50.7 | +0.7% |
+
+六頁時間的幾何平均 +0.5%，兩個 suite +1.0%，記憶體沒變。`line-layout` 的 2.5% 每一輪都有：算法沒變，是拆開的函式沒有被編回同一個。把文字的三個函式（`handle_text`、`take_stretch`、`take_cluster`，各只有一個呼叫的地方）標成 `#[inline(always)]` 之後，對標之前（`6755b517`，三頁、5 輪）：`line-layout` 1586.7 → 1604.3 runs/s（快 1.1%）、`japanese-kokoro-insert` 26.3 → 26.0 ms（-1.1%）、`ArabicLineLayout` 831.7 → 832.5（+0.1%）。`line-layout` 還差前一步約 1.2%，照「已決定的事項」第 4 條不當場追，整份做完對 `main` 一起看。
+

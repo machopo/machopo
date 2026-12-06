@@ -1624,7 +1624,10 @@ impl InlineLayout {
     /// The clusters left of a text item, of run `run_index` (Blink's
     /// `LineBreaker::HandleText`): a stretch of plain ones at a time where
     /// one may be taken, each of the others on its own.
-    #[inline]
+    // Text is most of what a line takes. This and the two it calls are
+    // called from one place each, and compiled into it: left to the
+    // compiler they stay apart, and a line of plain text takes 1% longer.
+    #[inline(always)]
     fn handle_text(
         &self,
         trial: &mut LineTrial<'_>,
@@ -1697,7 +1700,7 @@ impl InlineLayout {
     /// state takes the stretch at once, not a cluster at a time. It goes on
     /// through the text items that follow in the style, as an inline item
     /// of Blink's is of every font its text has.
-    #[inline]
+    #[inline(always)]
     fn take_stretch<'a>(
         &'a self,
         trial: &mut LineTrial<'_>,
@@ -1820,7 +1823,7 @@ impl InlineLayout {
 
     /// The cluster at `ci` of the text item `of`, in the style `style_idx`,
     /// read whole: what a stretch isn't taken for.
-    #[inline]
+    #[inline(always)]
     fn take_cluster(
         &self,
         trial: &mut LineTrial<'_>,
