@@ -3197,16 +3197,58 @@ fn push_non_atomic_tag(out: &mut Vec<PreparedItem>, meta: &TagMeta, bidi_level: 
 }
 
 /// Where a text node's run is in its data (Blink's `OffsetMapping`, for one
-/// node): each character the run kept, by its byte offset in the processed
-/// text, and its UTF-16 offset in the data, in order; white space that
-/// collapsed away has none. And the data's length in UTF-16.
+/// node): the characters the run kept, in order, as stretches of ones that
+/// follow one another alike (Blink's `OffsetMappingUnit`); white space that
+/// collapsed away is in none. And the data's length in UTF-16.
 #[derive(Clone, PartialEq)]
 pub(crate) struct TextSource {
     node: NodeId,
-    /// Each kept character's byte offset, and where it starts and ends in
-    /// the data (UTF-16).
-    chars: Vec<(u32, u32, u32)>,
+    kept: Vec<Kept>,
     length: u32,
+    /// Each kept character on its own, as they were kept before: its byte
+    /// offset, and where it starts and ends in the data. What the
+    /// stretches are checked against.
+    #[cfg(debug_assertions)]
+    chars: Vec<(u32, u32, u32)>,
+}
+
+/// Kept characters that follow one another alike: each starts `stride`
+/// bytes of the processed text after the one before, and stands for the
+/// `units` UTF-16 units of the data after the one before's. Text that was
+/// neither collapsed nor transformed is one of these for as long as its
+/// characters are as long as one another: all of an ASCII text node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kept {
+    /// Its first character's byte offset, and where that one starts in the
+    /// data.
+    byte: u32,
+    start: u32,
+    count: u32,
+    /// Zero while it is one character.
+    stride: u16,
+    units: u16,
+}
+
+impl Kept {
+    /// Its last character's byte offset.
+    fn last_byte(&self) -> u32 {
+        self.byte.saturating_add(
+            self.count
+                .saturating_sub(1)
+                .saturating_mul(u32::from(self.stride)),
+        )
+    }
+
+    /// Where its character `index` starts in the data: for its count,
+    /// where its last ends.
+    fn start_of(&self, index: u32) -> u32 {
+        self.start
+            .saturating_add(index.saturating_mul(u32::from(self.units)))
+    }
+
+    fn end(&self) -> u32 {
+        self.start_of(self.count)
+    }
 }
 
 /// A run's text node and the part of its data the run stands for
@@ -3214,6 +3256,87 @@ pub(crate) struct TextSource {
 type RunSource = Option<(NodeId, std::ops::Range<u32>)>;
 
 impl TextSource {
+    /// Of `node`, whose data is `length` UTF-16 units, with no character
+    /// kept yet.
+    fn new(node: NodeId, length: u32) -> Self {
+        Self {
+            node,
+            kept: Vec::new(),
+            length,
+            #[cfg(debug_assertions)]
+            chars: Vec::new(),
+        }
+    }
+
+    /// Keeps a character at `byte`, after those kept, which stands for
+    /// `from..to` of the data: one more of the last stretch when it follows
+    /// that one's last as they follow one another.
+    fn push(&mut self, byte: u32, from: u32, to: u32) {
+        #[cfg(debug_assertions)]
+        self.chars.push((byte, from, to));
+        // A character is one or two units of the data.
+        let units: u16 = base::numerics::saturated_cast(to.saturating_sub(from));
+        if let Some(last) = self.kept.last_mut()
+            && last.units == units
+            && last.end() == from
+            && let Some(stride) = byte
+                .checked_sub(last.last_byte())
+                .and_then(|stride| u16::try_from(stride).ok())
+            && stride != 0
+            && (last.count == 1 || last.stride == stride)
+        {
+            last.stride = stride;
+            last.count = last.count.saturating_add(1);
+            return;
+        }
+        self.kept.push(Kept {
+            byte,
+            start: from,
+            count: 1,
+            stride: 0,
+            units,
+        });
+    }
+
+    /// Takes the last kept character away.
+    fn pop(&mut self) {
+        #[cfg(debug_assertions)]
+        self.chars.pop();
+        if let Some(last) = self.kept.last_mut() {
+            last.count = last.count.saturating_sub(1);
+            match last.count {
+                0 => {
+                    self.kept.pop();
+                }
+                // As one kept alone is, so that the same characters are
+                // the same stretches however they came to be kept.
+                1 => last.stride = 0,
+                _ => {}
+            }
+        }
+    }
+
+    /// The same characters, each moved `by` of its byte further into the
+    /// text (bytes were inserted before them): kept again one at a time,
+    /// as those moved apart are stretches of their own.
+    fn moved(&self, mut by: impl FnMut(u32) -> u32) -> Self {
+        let mut moved = Self::new(self.node, self.length);
+        moved.kept.reserve(self.kept.len());
+        for of in &self.kept {
+            for index in 0..of.count {
+                let byte = of
+                    .byte
+                    .saturating_add(index.saturating_mul(u32::from(of.stride)));
+                moved.push(
+                    byte.saturating_add(by(byte)),
+                    of.start_of(index),
+                    of.start_of(index.saturating_add(1)),
+                );
+            }
+        }
+        moved
+    }
+
     /// A glyph run's part of the data, in UTF-16, from where its clusters'
     /// text is (`GlyphSpan::text_range`: logical byte range; `None` without
     /// clusters). A node's runs cover all of its data: what collapsed away
@@ -3227,24 +3350,14 @@ impl TextSource {
         let range = text?;
         // From where the node's run before this one was looked for
         // (`hint`): a line's run starts where the last line's ended.
-        let mut at = |byte: u32| {
-            let index = self.index_from(byte, hint);
-            self.chars
-                .get(index)
-                .map_or(self.length, |&(_, start, _)| start)
-        };
-        let first = at(range.start as u32);
-        let start = if self
-            .chars
-            .first()
-            .is_some_and(|&(_, start, _)| start == first)
-        {
+        let first = self.start_at(range.start as u32, hint);
+        let start = if self.kept.first().is_some_and(|of| of.start == first) {
             0
         } else {
             first
         };
         // The next character kept after the run, else the data's end.
-        let end = at(range.end as u32);
+        let end = self.start_at(range.end as u32, hint);
         Some((self.node, start..end))
     }
 
@@ -3269,17 +3382,9 @@ impl TextSource {
                 cluster.text_range.start as u32,
                 cluster.text_range.end as u32,
             );
-            let start = self.index_from(first, &mut hint);
-            let end = self.index_from(last, &mut hint);
             out.push(TextCluster {
-                start: self
-                    .chars
-                    .get(start)
-                    .map_or(self.length, |&(_, start, _)| start),
-                end: end
-                    .checked_sub(1)
-                    .and_then(|end| self.chars.get(end))
-                    .map_or(self.length, |&(_, _, end)| end),
+                start: self.start_at(first, &mut hint),
+                end: self.end_before(last, &mut hint),
                 x: at,
             });
             at += cluster.advance;
@@ -3299,66 +3404,135 @@ impl TextSource {
             reason = "byte offsets into the text: past u32 only past 4 GB of it"
         )]
         let first = cluster.text_range.start as u32;
-        let start = self.index_from(first, &mut 0);
-        Some(
-            self.chars
-                .get(start)
-                .map_or(self.length, |&(_, start, _)| start),
-        )
+        Some(self.start_at(first, &mut 0))
     }
 
-    /// How many kept characters are before `byte` (`partition_point`),
-    /// looked for from `hint`, the last lookup's, which it then becomes.
-    /// The characters are in the order of their bytes, each a byte or more
-    /// after the one before: `byte` is no more characters past the hint's
-    /// than it is bytes past it, and exactly as many where each character
-    /// between is a byte long (ASCII), which is looked at first. Else the
-    /// characters that near are searched, and those before the hint when
-    /// `byte` is before it (right-to-left text). A binary search of all of
-    /// a long text node's characters, twice a run and twice a cluster, was
-    /// most of the time its fragments and its clusters took.
-    fn index_from(&self, byte: u32, hint: &mut usize) -> usize {
-        let (index, _) = self.index_and_searched(byte, *hint);
-        debug_assert_eq!(
-            index,
-            self.chars.partition_point(|&(b, ..)| b < byte),
-            "the kept characters before a byte, looked for from the last"
-        );
-        *hint = index;
-        index
+    /// Where the first character kept at or after `byte` starts in the
+    /// data: the data's end past the last. Looked for from `hint`
+    /// ([`Self::place_from`]).
+    fn start_at(&self, byte: u32, hint: &mut usize) -> u32 {
+        let (stretch, index) = self.place_from(byte, hint);
+        let start = self
+            .kept
+            .get(stretch)
+            .map_or(self.length, |of| of.start_of(index));
+        #[cfg(debug_assertions)]
+        {
+            let before = self.chars.partition_point(|&(b, ..)| b < byte);
+            assert_eq!(
+                start,
+                self.chars
+                    .get(before)
+                    .map_or(self.length, |&(_, start, _)| start),
+                "where the character at byte {byte} starts, of its stretch and of them all"
+            );
+        }
+        start
     }
 
-    /// [`Self::index_from`] `from`, and how many characters were searched
-    /// for it: none when it is where it was looked at first.
+    /// Where the last character kept before `byte` ends in the data: the
+    /// data's end when none is. Looked for from `hint`
+    /// ([`Self::place_from`]).
+    fn end_before(&self, byte: u32, hint: &mut usize) -> u32 {
+        let (stretch, index) = self.place_from(byte, hint);
+        let end = match self.kept.get(stretch) {
+            Some(of) if index > 0 => of.start_of(index),
+            _ => stretch
+                .checked_sub(1)
+                .and_then(|before| self.kept.get(before))
+                .map_or(self.length, Kept::end),
+        };
+        #[cfg(debug_assertions)]
+        {
+            let before = self.chars.partition_point(|&(b, ..)| b < byte);
+            assert_eq!(
+                end,
+                before
+                    .checked_sub(1)
+                    .and_then(|last| self.chars.get(last))
+                    .map_or(self.length, |&(_, _, end)| end),
+                "where the character before byte {byte} ends, of its stretch and of them all"
+            );
+        }
+        end
+    }
+
+    /// The first character kept at or after `byte`: the stretch it is in
+    /// (their number, past the last) and which of the stretch's it is.
+    /// Looked for from `hint`, the stretch the last lookup found, which
+    /// this one's then becomes: a line's run starts where the last line's
+    /// ended, and a cluster where the one before did. A binary search of
+    /// all of a long text node's characters, twice a run and twice a
+    /// cluster, was most of the time its fragments and its clusters took.
+    fn place_from(&self, byte: u32, hint: &mut usize) -> (usize, u32) {
+        let (place, _) = self.place_and_searched(byte, *hint);
+        *hint = place.0;
+        place
+    }
+
+    /// [`Self::place_from`] `from`, and how many stretches were searched
+    /// for it: none when it is in the one looked at first or the next.
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "from - 1 only when from > 0, from + 1 only when from < chars.len(), \
-                  byte - at only when at < byte, and a range's start plus a point in it"
+        reason = "from - 1 only when from > 0, from + 1 and from + 2 at most a `Vec`'s length \
+                  and one more, and a range's start plus a point in it"
     )]
-    fn index_and_searched(&self, byte: u32, from: usize) -> (usize, usize) {
-        let chars = &self.chars;
+    fn place_and_searched(&self, byte: u32, from: usize) -> ((usize, u32), usize) {
+        let kept = &self.kept;
         let search = |range: std::ops::Range<usize>| {
             let searched = range.len();
-            let index = range.start + chars[range].partition_point(|&(b, ..)| b < byte);
-            (index, searched)
+            let stretch = range.start + kept[range].partition_point(|of| of.last_byte() < byte);
+            (stretch, searched)
         };
         // A hint from a longer text is its end.
-        let from = from.min(chars.len());
-        if from > 0 && chars[from - 1].0 >= byte {
-            return search(0..from);
-        }
-        match chars.get(from) {
-            Some(&(at, ..)) if at < byte => {
-                let guess = from.saturating_add((byte - at) as usize);
-                match chars.get(guess) {
-                    Some(&(b, ..)) if b == byte => (guess, 0),
-                    // Past the last character.
-                    None if chars.last().is_some_and(|&(b, ..)| b < byte) => (chars.len(), 0),
-                    _ => search(from + 1..guess.min(chars.len())),
-                }
-            }
+        let from = from.min(kept.len());
+        let (stretch, searched) = match kept.get(from) {
+            // Past this one: the next has it, where the lookups go on
+            // through the text, or one after is searched for.
+            Some(of) if of.last_byte() < byte => match kept.get(from + 1) {
+                Some(next) if next.last_byte() < byte => search(from + 2..kept.len()),
+                _ => (from + 1, 0),
+            },
+            // This one, or past the last, unless the one before has it
+            // (right-to-left text): those before are searched then.
+            _ if from > 0 && kept[from - 1].last_byte() >= byte => search(0..from),
             _ => (from, 0),
+        };
+        // A stretch's characters are its stride apart: one past its first
+        // is as many strides on as cover the bytes between, and a stretch
+        // of one has none past its first.
+        let index = kept
+            .get(stretch)
+            .and_then(|of| byte.checked_sub(of.byte).map(|past| (past, of.stride)))
+            .map_or(0, |(past, stride)| past.div_ceil(u32::from(stride.max(1))));
+        ((stretch, index), searched)
+    }
+
+    /// Each kept character: its byte offset, and where it starts and ends
+    /// in the data.
+    #[cfg(test)]
+    fn kept_chars(&self) -> Vec<(u32, u32, u32)> {
+        let mut chars = Vec::new();
+        for of in &self.kept {
+            for index in 0..of.count {
+                chars.push((
+                    of.byte + index * u32::from(of.stride),
+                    of.start_of(index),
+                    of.start_of(index + 1),
+                ));
+            }
         }
+        chars
+    }
+
+    /// Of `node`, with `chars` kept ([`Self::kept_chars`]).
+    #[cfg(test)]
+    fn of(node: NodeId, chars: &[(u32, u32, u32)], length: u32) -> Self {
+        let mut source = Self::new(node, length);
+        for &(byte, from, to) in chars {
+            source.push(byte, from, to);
+        }
+        source
     }
 }
 
@@ -3582,12 +3756,8 @@ fn insert_bidi_controls<'a>(
     }
     new_text.push_str(&text[copied..]);
     for (range, style, owner, source) in runs {
-        let source = source.map(|mut source| {
-            for (byte, ..) in &mut source.chars {
-                let by: u32 = base::numerics::saturated_cast(shift_at(*byte as usize, None));
-                *byte = byte.saturating_add(by);
-            }
-            source
+        let source = source.map(|source| {
+            source.moved(|byte| base::numerics::saturated_cast(shift_at(byte as usize, None)))
         });
         // Cut where controls go inside it, around a forced break (a
         // preserved newline); the pieces keep its source.
@@ -3786,10 +3956,11 @@ impl Collapsed<'_> {
             _ => {
                 let (style, node, source) = match &self.items[item] {
                     InlineItem::Text(data, style, node, text_node) => {
-                        let source = text_node.map(|node| TextSource {
-                            node,
-                            chars: Vec::new(),
-                            length: base::numerics::saturated_cast(data.encode_utf16().count()),
+                        let source = text_node.map(|node| {
+                            TextSource::new(
+                                node,
+                                base::numerics::saturated_cast(data.encode_utf16().count()),
+                            )
                         });
                         (style, *node, source)
                     }
@@ -3812,7 +3983,7 @@ impl Collapsed<'_> {
                 reason = "a byte offset into the text: past u32 only past 4 GB of it"
             )]
             let start = start as u32;
-            source.chars.push((start, from, to));
+            source.push(start, from, to);
         }
         self.last_item = item;
     }
@@ -3828,7 +3999,7 @@ impl Collapsed<'_> {
         if let Some((range, .., source)) = self.runs.last_mut() {
             range.end = self.text.len();
             if let Some(source) = source {
-                source.chars.pop();
+                source.pop();
             }
             if range.start == range.end {
                 self.runs.pop();
@@ -4273,7 +4444,7 @@ mod tests {
         let (text, runs, _) = collapse_white_space(&items).unwrap();
         assert_eq!(text, "ASS");
         let source = runs[0].3.as_ref().unwrap();
-        assert_eq!(source.chars, [(0, 0, 1), (1, 1, 2), (2, 1, 2)]);
+        assert_eq!(source.kept_chars(), [(0, 0, 1), (1, 1, 2), (2, 1, 2)]);
         assert_eq!(source.length, 2);
     }
 
@@ -4317,7 +4488,7 @@ mod tests {
             .into_iter()
             .map(|(range, _, _, source)| {
                 let (node, chars) =
-                    source.map_or((None, Vec::new()), |s| (Some(s.node), s.chars.clone()));
+                    source.map_or((None, Vec::new()), |s| (Some(s.node), s.kept_chars()));
                 (range, node, chars)
             })
             .collect();
@@ -4587,12 +4758,12 @@ mod tests {
         };
         // A text node's data, each character kept.
         let text_of = |data: &str| {
-            let chars = (0..data.len() as u32).map(|at| (at, at, at + 1)).collect();
-            Arc::new(TextSource {
-                node: NodeId::from_raw(7),
-                chars,
-                length: data.len() as u32,
-            })
+            let chars: Vec<_> = (0..data.len() as u32).map(|at| (at, at, at + 1)).collect();
+            Arc::new(TextSource::of(
+                NodeId::from_raw(7),
+                &chars,
+                data.len() as u32,
+            ))
         };
         let metrics = shaped.run_metrics_kept(&mut cx.fonts, 0);
         let source = text_of("ab");
@@ -4700,11 +4871,11 @@ mod tests {
         let run_changes: [(&str, RunChange); 14] = [
             ("text", |r| r.text = None),
             ("text of another", |r| {
-                r.text = Some(Arc::new(TextSource {
-                    node: NodeId::from_raw(7),
-                    chars: vec![(0, 0, 1), (1, 2, 3)],
-                    length: 3,
-                }));
+                r.text = Some(Arc::new(TextSource::of(
+                    NodeId::from_raw(7),
+                    &[(0, 0, 1), (1, 2, 3)],
+                    3,
+                )));
             }),
             ("font", |r| r.font.index += 1),
             ("font_size", |r| r.font_size += 1.0),
@@ -4743,81 +4914,244 @@ mod tests {
         assert_eq!(none, again);
     }
 
-    /// The kept characters before a byte are found from the last lookup:
-    /// the same as a search of them all finds, and without one where each
-    /// character on the way is a byte long.
+    /// Kept characters of several kinds, each by its byte offset and its
+    /// part of the data: a byte each from byte 5; ones of a byte, of three
+    /// and after a gap; none; one; ones white space collapsed away between;
+    /// one a case mapping made two of; and ones of two units of the data.
+    fn kept_of_several_kinds() -> Vec<Vec<(u32, u32, u32)>> {
+        let each_a_unit = |bytes: &[u32]| -> Vec<(u32, u32, u32)> {
+            (0..)
+                .zip(bytes)
+                .map(|(at, &byte)| (byte, at, at + 1))
+                .collect()
+        };
+        vec![
+            each_a_unit(&(5..25).collect::<Vec<_>>()),
+            each_a_unit(&[5, 6, 7, 10, 13, 16, 17, 30, 31]),
+            Vec::new(),
+            each_a_unit(&[9]),
+            vec![(0, 0, 1), (1, 1, 2), (2, 5, 6), (3, 6, 7), (4, 9, 10)],
+            vec![(0, 0, 1), (1, 1, 2), (2, 1, 2), (3, 2, 3)],
+            vec![(0, 0, 2), (4, 2, 4), (8, 4, 6), (12, 6, 7), (13, 7, 8)],
+        ]
+    }
+
+    fn source_of(chars: &[(u32, u32, u32)]) -> TextSource {
+        TextSource::of(NodeId::from_raw(1), chars, 99)
+    }
+
+    /// Each stretch's first byte, where it starts in the data, how many
+    /// characters it is, how far apart and of how many units each.
+    fn stretches(source: &TextSource) -> Vec<(u32, u32, u32, u16, u16)> {
+        source
+            .kept
+            .iter()
+            .map(|of| (of.byte, of.start, of.count, of.stride, of.units))
+            .collect()
+    }
+
+    #[test]
+    fn kept_characters_that_follow_one_another_alike_are_one_stretch() {
+        let kinds = kept_of_several_kinds();
+        let kept: Vec<_> = kinds
+            .iter()
+            .map(|chars| stretches(&source_of(chars)))
+            .collect();
+        // All of a text of a byte and a unit each.
+        assert_eq!(kept[0], [(5, 0, 20, 1, 1)]);
+        // Ones as far apart as one another, whatever is between them: the
+        // one after two is theirs when it is as far on.
+        assert_eq!(
+            kept[1],
+            [
+                (5, 0, 3, 1, 1),
+                (10, 3, 3, 3, 1),
+                (17, 6, 2, 13, 1),
+                (31, 8, 1, 0, 1)
+            ]
+        );
+        assert_eq!(kept[2], []);
+        assert_eq!(kept[3], [(9, 0, 1, 0, 1)]);
+        // What collapsed away is between two stretches.
+        assert_eq!(kept[4], [(0, 0, 2, 1, 1), (2, 5, 2, 1, 1), (4, 9, 1, 0, 1)]);
+        // The second of the two a character became starts where the first
+        // does in the data, not after it.
+        assert_eq!(kept[5], [(0, 0, 2, 1, 1), (2, 1, 2, 1, 1)]);
+        // Two units of the data each, then one each.
+        assert_eq!(kept[6], [(0, 0, 3, 4, 2), (12, 6, 2, 1, 1)]);
+        for chars in &kinds {
+            assert_eq!(source_of(chars).kept_chars(), *chars);
+        }
+        // Two at one byte, which no text has, aren't a stretch: its
+        // characters are told apart by their bytes.
+        assert_eq!(stretches(&source_of(&[(5, 0, 1), (5, 1, 2)])).len(), 2);
+        // Too far apart for a stretch to say: on its own.
+        let far = [(0, 0, 1), (70_000, 1, 2), (140_000, 2, 3)];
+        assert_eq!(stretches(&source_of(&far)).len(), 3);
+        assert_eq!(source_of(&far).kept_chars(), far);
+        // A text node's own, through collecting the text: its data kept as
+        // it is, with white space collapsed, and of three bytes each.
+        let kept_of = |ws, data: &str| {
+            let items = [node_text(ws, data, 1)];
+            let (_, runs, _) = collapse_white_space(&items).unwrap();
+            stretches(runs[0].3.as_ref().unwrap())
+        };
+        assert_eq!(kept_of(Normal, "hello world"), [(0, 0, 11, 1, 1)]);
+        assert_eq!(
+            kept_of(Normal, "  hello   world "),
+            [(0, 2, 6, 1, 1), (6, 10, 5, 1, 1)]
+        );
+        assert_eq!(kept_of(Normal, "日本語"), [(0, 0, 3, 3, 1)]);
+        assert_eq!(
+            kept_of(Normal, "a𝄞𝄞b"),
+            [(0, 0, 1, 0, 1), (1, 1, 2, 4, 2), (9, 5, 1, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn a_run_s_part_of_the_data_takes_in_what_collapsed_away_around_it() {
+        // "hello world", of data with spaces that collapse away before,
+        // between and after.
+        let items = [node_text(Normal, "  hello   world  ", 4)];
+        let (text, runs, _) = collapse_white_space(&items).unwrap();
+        assert_eq!(text, "hello world");
+        let source = runs[0].3.as_ref().unwrap();
+        let node = NodeId::from_raw(4);
+        let part = |bytes: std::ops::Range<usize>| source.run_source(Some(bytes), &mut 0);
+        // A run of all of it is all of the data.
+        assert_eq!(part(0..11), Some((node, 0..17)));
+        // Of two, the first goes up to the next character kept, past the
+        // spaces that collapsed away after its own, and the second from
+        // there to the data's end.
+        assert_eq!(part(0..6), Some((node, 0..10)));
+        assert_eq!(part(6..11), Some((node, 10..17)));
+        // Inside the text, from a character to the next kept after it.
+        assert_eq!(part(1..5), Some((node, 3..7)));
+        assert_eq!(part(1..6), Some((node, 3..10)));
+        // A run of no cluster has no part of it.
+        assert_eq!(source.run_source(None, &mut 0), None);
+        // Looked for from where the last run was: the hint is left at the
+        // stretch its end is in.
+        let mut hint = 0;
+        assert_eq!(
+            source.run_source(Some(0..6), &mut hint),
+            Some((node, 0..10))
+        );
+        assert_eq!(hint, 1);
+        assert_eq!(
+            source.run_source(Some(6..11), &mut hint),
+            Some((node, 10..17))
+        );
+        assert_eq!(hint, 2);
+    }
+
+    #[test]
+    fn a_character_taken_away_leaves_the_stretches_of_those_before() {
+        for chars in kept_of_several_kinds() {
+            for left in 0..=chars.len() {
+                let mut source = source_of(&chars);
+                for _ in left..chars.len() {
+                    source.pop();
+                }
+                // The same as those kept alone: equal, to compare two
+                // fragments' sources by.
+                assert!(source == source_of(&chars[..left]), "{chars:?} {left}");
+                assert_eq!(source.kept_chars(), chars[..left]);
+            }
+        }
+        // Nothing to take away.
+        let mut none = source_of(&[]);
+        none.pop();
+        assert!(none == source_of(&[]));
+    }
+
+    #[test]
+    fn characters_moved_apart_are_stretches_of_their_own() {
+        for chars in kept_of_several_kinds() {
+            // Three bytes inserted before byte 10, and two more before 16.
+            let by = |byte: u32| match byte {
+                0..10 => 0,
+                10..16 => 3,
+                _ => 5,
+            };
+            let moved: Vec<_> = chars
+                .iter()
+                .map(|&(byte, from, to)| (byte + by(byte), from, to))
+                .collect();
+            let source = source_of(&chars).moved(by);
+            assert!(source == source_of(&moved), "{chars:?}");
+            assert_eq!(source.kept_chars(), moved);
+            assert_eq!((source.node, source.length), (NodeId::from_raw(1), 99));
+        }
+        let ascii = &kept_of_several_kinds()[0];
+        let by = |byte: u32| if byte < 10 { 0 } else { 3 };
+        assert_eq!(
+            stretches(&source_of(ascii).moved(by)),
+            [(5, 0, 5, 1, 1), (13, 5, 15, 1, 1)]
+        );
+    }
+
+    /// A kept character is found from the last lookup's stretch: the same
+    /// one a search of every character finds, and with no search when it
+    /// is in that stretch or the next.
     #[test]
     fn a_text_sources_characters_are_looked_for_from_the_last() {
-        let source = |bytes: &[u32]| TextSource {
-            node: NodeId::from_raw(1),
-            chars: bytes.iter().map(|&byte| (byte, byte, byte + 1)).collect(),
-            length: 0,
-        };
-        // Characters a byte long from byte 5, three of three bytes, and
-        // two more of one after a gap (another node's text between).
-        let ascii: Vec<u32> = (5..25).collect();
-        let mixed: Vec<u32> = [5, 6, 7, 10, 13, 16, 17, 30, 31].to_vec();
-        for bytes in [&ascii[..], &mixed[..], &[][..], &[9][..]] {
-            let source = source(bytes);
-            for from in 0..=bytes.len() + 2 {
+        for chars in kept_of_several_kinds() {
+            let source = source_of(&chars);
+            let count = source.kept.len();
+            // The number of the stretch each character is in.
+            let stretch_of: Vec<usize> = source
+                .kept
+                .iter()
+                .enumerate()
+                .flat_map(|(number, of)| std::iter::repeat_n(number, of.count as usize))
+                .collect();
+            for from in 0..=count + 2 {
                 for byte in 0..40 {
-                    let want = bytes.partition_point(|&b| b < byte);
-                    let (index, searched) = source.index_and_searched(byte, from);
-                    assert_eq!(index, want, "{bytes:?} {byte} from {from}");
-                    // No more characters than it is bytes past the
-                    // hint's, or than are before the hint when it is.
-                    let near = from.min(bytes.len());
-                    let most = match bytes.get(near) {
-                        _ if want < near => near,
-                        Some(&at) => byte.saturating_sub(at) as usize,
-                        None => 0,
+                    let before = chars.partition_point(|&(b, ..)| b < byte);
+                    let want = stretch_of.get(before).copied().unwrap_or(count);
+                    let ((stretch, index), searched) = source.place_and_searched(byte, from);
+                    assert_eq!(stretch, want, "{chars:?} {byte} from {from}");
+                    // Which of the stretch's it is.
+                    let first = stretch_of.partition_point(|&number| number < stretch);
+                    assert_eq!(
+                        first + index as usize,
+                        before,
+                        "{chars:?} {byte} from {from}"
+                    );
+                    let near = from.min(count);
+                    let most = if want == near || want == near + 1 {
+                        0
+                    } else if want < near {
+                        near
+                    } else {
+                        count - near - 2
                     };
-                    assert!(searched <= most, "{bytes:?} {byte} from {from}: {searched}");
-                    let mut hint = from;
-                    assert_eq!(source.index_from(byte, &mut hint), want);
+                    assert_eq!(searched, most, "{chars:?} {byte} from {from}");
+                    let (mut hint, mut other) = (from, from);
+                    assert_eq!(
+                        source.start_at(byte, &mut hint),
+                        chars.get(before).map_or(99, |&(_, start, _)| start)
+                    );
                     assert_eq!(hint, want);
+                    assert_eq!(
+                        source.end_before(byte, &mut other),
+                        before.checked_sub(1).map_or(99, |last| chars[last].2)
+                    );
+                    assert_eq!(other, want);
                 }
             }
         }
-        // Each a byte long: found without a search from anywhere before
-        // it, past the last one too.
-        let source = source(&ascii);
-        for (from, &first) in ascii.iter().enumerate() {
-            for byte in first..40 {
-                assert_eq!(
-                    source.index_and_searched(byte, from).1,
-                    0,
-                    "{byte} from {from}"
-                );
-            }
-        }
-        // Before the hint: those before it are searched, all of them.
-        assert_eq!(source.index_and_searched(10, 12), (5, 12));
-        assert_eq!(source.index_and_searched(10, 99), (5, 20));
-        assert_eq!(source.index_and_searched(99, 99), (20, 0));
-        // Longer characters: only those as near as the byte is.
-        let source = mixed_source();
-        // From the first, byte 13 is at most 8 characters on: the seven
-        // between are searched.
-        assert_eq!(source.index_and_searched(13, 0), (4, 7));
-        // From the third (byte 7), byte 16 is at most 9 on, and 6 are left.
-        assert_eq!(source.index_and_searched(16, 2), (5, 6));
-        // From the fourth (byte 10), byte 13 is at most 3 on: the next two.
-        assert_eq!(source.index_and_searched(13, 3), (4, 2));
-        // Where the hint is, or the character there is past it.
-        assert_eq!(source.index_and_searched(10, 3), (3, 0));
-        assert_eq!(source.index_and_searched(8, 3), (3, 0));
-        assert_eq!(source.index_and_searched(99, 9), (9, 0));
-    }
-
-    fn mixed_source() -> TextSource {
-        TextSource {
-            node: NodeId::from_raw(1),
-            chars: [5, 6, 7, 10, 13, 16, 17, 30, 31]
-                .into_iter()
-                .map(|byte| (byte, byte, byte + 1))
-                .collect(),
-            length: 0,
-        }
+        // A byte inside a character is the next character's.
+        let source = source_of(&kept_of_several_kinds()[1]);
+        assert_eq!(source.place_and_searched(11, 0), ((1, 1), 0));
+        assert_eq!(source.place_and_searched(14, 1), ((1, 2), 0));
+        // Before the hint: the stretches before it are searched, all of
+        // them; and after the next, those after that.
+        assert_eq!(source.place_and_searched(6, 3), ((0, 1), 3));
+        assert_eq!(source.place_and_searched(6, 99), ((0, 1), 4));
+        assert_eq!(source.place_and_searched(31, 0), ((3, 0), 2));
+        assert_eq!(source.place_and_searched(99, 0), ((4, 0), 2));
+        assert_eq!(source.place_and_searched(99, 99), ((4, 0), 0));
     }
 }

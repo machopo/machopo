@@ -16,7 +16,7 @@
 | 5a. 位置換成文字位移 | ✅ | 2026-12-06 |
 | 5b. 分析的結果不建每個字元一筆 | ✅ | 2026-12-06 |
 | 5c. glyph 一筆 8 byte、cluster 不另外存；斷行讀位置表 | ✅ | 2026-12-06 |
-| 5d. text node 的字元表照範圍存 | | |
+| 5d. text node 的字元表照範圍存 | ✅ | 2026-12-06 |
 | 5e. 收尾：拿掉舊的表；整套量測 | | |
 
 ## 驗收
@@ -626,3 +626,25 @@ debug build 把新讀法和逐個 cluster 走的結果逐行比對；寬度的�
 六頁時間的幾何平均 −2.6%（原型 −3.6%）。
 
 **正式版比原型慢的部分**：TipTap 少賺 3 個百分點，日文那一頁由快 3% 變成慢 2.3%。查了一項：暫時關掉「max-content 讀位置表」（改回逐個 cluster 加）再量，TipTap 是 51.8（51.3–52.3，5 次；−7.3%），日文那一頁 26.8、印地文 1459（各 3 次，和沒關時在同一個範圍）。所以 TipTap 的差距約一半（0.9 ms）是 max-content 每一段多問一次位置表，日文和印地文的不是。為了長的行寬度一致留著（「已決定的事項」第 25 條），便宜的做法記在 RFC 的「之後的可能」。其餘的沒有再查：日文那一頁先前用 branch record 比過，正式版跑的程式碼比原型少，時間卻多，像是程式碼位置的影響（`bench.py` 的說明：同樣的程式兩次 build 在一頁上可以差到三分之一）。
+
+### 第 5 段 5d：text node 的字元表照範圍存（2026-12-06，Linux x86_64）
+
+`layout` 的 `TextSource`（一個 run 的文字在 text node 的 data 裡的位置，Blink 的 `OffsetMapping`）原本每個留下來的字元一筆 12 byte（byte 位移、它在 data 裡的 UTF-16 範圍），收集文字時每個字元 push 一筆。改成一段一筆 16 byte（`Kept`，Blink 的 `OffsetMappingUnit`；「已決定的事項」第 26 條）：連續留下來、間隔相同、各佔一樣多個 UTF-16 unit 的字元一段。沒有收合也沒有轉換的 ASCII text node 整個是一筆；收合掉的空白、`text-transform` 把一個字元變成兩個的地方、長度不同的字元交界各切一段。只動 `crates/layout/src/text.rs`：
+
+- 收集文字時加一個字元是看最後一段接不接得上（`TextSource::push`），拿掉收合出來的空白是最後一段少一個（`pop`）；bidi 控制字元插進文字之後位置往後移，改成一個一個重新加（`moved`）。
+- 讀的地方（一個 run 在 data 裡的範圍、每個 cluster 的範圍、第一個 cluster 的開頭）問「從這個 byte 起第一個留下來的字元從 data 的哪裡開始」（`start_at`）和「這個 byte 之前最後一個在哪裡結束」（`end_before`）；兩個都先找段（`place_and_searched`：上一次的那一段、下一段，不然在段之間二分），段裡第幾個是除法。
+- debug build 留著原本的表，`start_at`、`end_before` 每次都和它比對；5e 拿掉。
+
+**測試**（`text.rs` 的單元測試）：七種字元表（一個 byte 一個、長度交錯、空的、一個、中間有收合掉的、一個變兩個的、兩個 unit 的）各切成哪幾段、展開回去和原本的相同，同一個 byte 的兩個、間隔超過 16 bit 的各自一段，經過 `collapse_white_space` 的 ASCII、有收合的空白、三個 byte 一個字元、surrogate pair 的 text node 各切成哪幾段；拿掉最後幾個字元之後和只加前面幾個的相等（fragment 的來源照值比）；位置往後移之後和照移過的位置加的相等；從每個起點查每個 byte 都和整張表的二分相同、搜尋的段數是預期的（在那一段或下一段時是 0）、查完記著那一段；一個 run 的範圍把前後收合掉的空白算進去。既有的測試（`an_expanded_character_keeps_its_source`、`a_removed_space_leaves_the_runs_with_their_own_text`、fragment 的相等）改成經過展開的表比。
+
+**mutation test**（`mutants-5d.toml`，46 條）：全部抓到。第一次漏 2 條，都補了測試：同一個 byte 的字元併進同一段（實際的文字不會有，測試直接給）；一個 run 的結尾取「前一個字元的結尾」而不是「下一個留下來的字元的開頭」（run 後面有收合掉的空白時才不同，原本沒有這種測試）。
+
+**做過的檢查**：`cargo test -p layout -p paint -p renderer -p dom_api -p ui`、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 的七項通過；`test.py reftest` 168 項、`test.py wpt css/css-text css/css-inline css/CSS2 css/css-pseudo css/css-writing-modes selection dom/ranges html/canvas svg/text css/css-ui`（4241 個測試、90201 個檢查）沒有非預期的結果（debug build，每次查都和原本的表比對）。
+
+**量測**（對 5c 的 `3b25f13d`；`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against 3b25f13d --runs 9`）：
+
+| | 5c | 5d | |
+| --- | ---: | ---: | ---: |
+| Editor-TipTap（ms） | 52.9（52.6–53.3） | 50.9（50.6–51.3） | −3.8% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.6（14.4–14.9） | 14.5（14.3–14.7） | −0.7%（在雜訊裡） |
+| Editor-TipTap 的 renderer 記憶體尖峰 | 272 MB | 251 MB | −21 MB |

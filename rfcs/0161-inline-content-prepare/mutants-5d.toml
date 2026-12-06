@@ -1,0 +1,331 @@
+# Mutation test of a text node's kept characters as stretches of ones that
+# follow one another alike:
+# python3 scripts/test.py mutate rfcs/0161-inline-content-prepare/mutants-5d.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout"]
+timeout = 300
+
+# A stretch.
+
+[[mutant]]
+name = "stretch: its last character is one past it"
+file = "crates/layout/src/text.rs"
+from = '''            self.count
+                .saturating_sub(1)
+                .saturating_mul(u32::from(self.stride)),'''
+to = '''            self.count
+                .saturating_mul(u32::from(self.stride)),'''
+
+[[mutant]]
+name = "stretch: its last character is as many bytes on as it has characters"
+file = "crates/layout/src/text.rs"
+from = '''                .saturating_sub(1)
+                .saturating_mul(u32::from(self.stride)),'''
+to = '''                .saturating_sub(1),'''
+
+[[mutant]]
+name = "stretch: each character is a unit of the data"
+file = "crates/layout/src/text.rs"
+from = '''            .saturating_add(index.saturating_mul(u32::from(self.units)))'''
+to = '''            .saturating_add(index)'''
+
+[[mutant]]
+name = "stretch: it ends where its last character starts"
+file = "crates/layout/src/text.rs"
+from = '''        self.start_of(self.count)
+'''
+to = '''        self.start_of(self.count.saturating_sub(1))
+'''
+
+# Keeping a character, and taking one away.
+
+[[mutant]]
+name = "keep: a character of other units is one more of the stretch"
+file = "crates/layout/src/text.rs"
+from = '''            && last.units == units
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "keep: a character not right after in the data is one more of the stretch"
+file = "crates/layout/src/text.rs"
+from = '''            && last.end() == from
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "keep: a character at the same byte is one more of the stretch"
+file = "crates/layout/src/text.rs"
+from = '''            && stride != 0
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "keep: a character further on than the others is one more of the stretch"
+file = "crates/layout/src/text.rs"
+from = '''            && (last.count == 1 || last.stride == stride)'''
+to = '''            && true'''
+
+[[mutant]]
+name = "keep: a stretch is two characters at most"
+file = "crates/layout/src/text.rs"
+from = '''            && (last.count == 1 || last.stride == stride)'''
+to = '''            && last.count == 1'''
+
+[[mutant]]
+name = "keep: how far apart a stretch's characters are isn't kept"
+file = "crates/layout/src/text.rs"
+from = '''            last.stride = stride;
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "keep: how far apart wraps past what a stretch can say"
+file = "crates/layout/src/text.rs"
+from = '''                .and_then(|stride| u16::try_from(stride).ok())'''
+to = '''                .map(|stride| stride as u16)'''
+
+[[mutant]]
+name = "keep: one more isn't counted"
+file = "crates/layout/src/text.rs"
+from = '''            last.count = last.count.saturating_add(1);
+            return;'''
+to = '''            return;'''
+
+[[mutant]]
+name = "keep: a stretch starts at the data's start"
+file = "crates/layout/src/text.rs"
+from = '''            start: from,
+            count: 1,'''
+to = '''            start: 0,
+            count: 1,'''
+
+[[mutant]]
+name = "keep: a stretch starts at the text's start"
+file = "crates/layout/src/text.rs"
+from = '''        self.kept.push(Kept {
+            byte,'''
+to = '''        self.kept.push(Kept {
+            byte: 0,'''
+
+[[mutant]]
+name = "take away: the stretch keeps its count"
+file = "crates/layout/src/text.rs"
+from = '''            last.count = last.count.saturating_sub(1);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "take away: a stretch of none is left"
+file = "crates/layout/src/text.rs"
+from = '''                0 => {
+                    self.kept.pop();
+                }'''
+to = '''                0 => {}'''
+
+[[mutant]]
+name = "take away: a stretch left of one keeps how far apart its two were"
+file = "crates/layout/src/text.rs"
+from = '''                1 => last.stride = 0,'''
+to = '''                1 => {}'''
+
+[[mutant]]
+name = "collected: a character isn't kept"
+file = "crates/layout/src/text.rs"
+from = '''            source.push(start, from, to);'''
+to = ''''''
+
+[[mutant]]
+name = "collected: a space taken away stays kept"
+file = "crates/layout/src/text.rs"
+from = '''            if let Some(source) = source {
+                source.pop();
+            }'''
+to = ''''''
+
+# Moved by what was inserted.
+
+[[mutant]]
+name = "moved: the characters stay where they were"
+file = "crates/layout/src/text.rs"
+from = '''                    byte.saturating_add(by(byte)),'''
+to = '''                    byte,'''
+
+[[mutant]]
+name = "moved: each character is moved by what its stretch's first is"
+file = "crates/layout/src/text.rs"
+from = '''                    byte.saturating_add(by(byte)),'''
+to = '''                    byte.saturating_add(by(of.byte)),'''
+
+[[mutant]]
+name = "moved: a stretch's characters are a byte apart"
+file = "crates/layout/src/text.rs"
+from = '''                    .saturating_add(index.saturating_mul(u32::from(of.stride)));'''
+to = '''                    .saturating_add(index);'''
+
+[[mutant]]
+name = "moved: a character ends where it starts"
+file = "crates/layout/src/text.rs"
+from = '''                    of.start_of(index.saturating_add(1)),'''
+to = '''                    of.start_of(index),'''
+
+[[mutant]]
+name = "moved: a run's source isn't moved with its text"
+file = "crates/layout/src/text.rs"
+from = '''            source.moved(|byte| base::numerics::saturated_cast(shift_at(byte as usize, None)))'''
+to = '''            source'''
+
+# What is read of them.
+
+[[mutant]]
+name = "run: its first run doesn't start at the data's start"
+file = "crates/layout/src/text.rs"
+from = '''        let start = if self.kept.first().is_some_and(|of| of.start == first) {'''
+to = '''        let start = if false {'''
+
+[[mutant]]
+name = "run: every run starts at the data's start"
+file = "crates/layout/src/text.rs"
+from = '''        let start = if self.kept.first().is_some_and(|of| of.start == first) {'''
+to = '''        let start = if true {'''
+
+[[mutant]]
+name = "run: it ends where the last character before its end does"
+file = "crates/layout/src/text.rs"
+from = '''        let end = self.start_at(range.end as u32, hint);'''
+to = '''        let end = self.end_before(range.end as u32, hint);'''
+
+[[mutant]]
+name = "cluster: it starts where the character before it ends"
+file = "crates/layout/src/text.rs"
+from = '''                start: self.start_at(first, &mut hint),'''
+to = '''                start: self.end_before(first, &mut hint),'''
+
+[[mutant]]
+name = "cluster: it ends where the next character starts"
+file = "crates/layout/src/text.rs"
+from = '''                end: self.end_before(last, &mut hint),'''
+to = '''                end: self.start_at(last, &mut hint),'''
+
+[[mutant]]
+name = "start: a character starts where its stretch does"
+file = "crates/layout/src/text.rs"
+from = '''            .map_or(self.length, |of| of.start_of(index));'''
+to = '''            .map_or(self.length, |of| of.start);'''
+
+[[mutant]]
+name = "start: past the last character is the data's start"
+file = "crates/layout/src/text.rs"
+from = '''            .map_or(self.length, |of| of.start_of(index));'''
+to = '''            .map_or(0, |of| of.start_of(index));'''
+
+[[mutant]]
+name = "end: before a stretch's first character is where the stretch starts"
+file = "crates/layout/src/text.rs"
+from = '''            Some(of) if index > 0 => of.start_of(index),'''
+to = '''            Some(of) => of.start_of(index),'''
+
+[[mutant]]
+name = "end: before the first character is the data's start"
+file = "crates/layout/src/text.rs"
+from = '''                .map_or(self.length, Kept::end),'''
+to = '''                .map_or(0, Kept::end),'''
+
+[[mutant]]
+name = "end: before a stretch's first character, the stretch's own end"
+file = "crates/layout/src/text.rs"
+from = '''            _ => stretch
+                .checked_sub(1)
+                .and_then(|before| self.kept.get(before))'''
+to = '''            _ => Some(stretch)
+                .and_then(|before| self.kept.get(before))'''
+
+# Looked for from the last.
+
+[[mutant]]
+name = "place: the hint stays where it was"
+file = "crates/layout/src/text.rs"
+from = '''        *hint = place.0;
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "place: a stretch that ends at the byte doesn't have it"
+file = "crates/layout/src/text.rs"
+from = '''            Some(of) if of.last_byte() < byte => match kept.get(from + 1) {'''
+to = '''            Some(of) if of.last_byte() <= byte => match kept.get(from + 1) {'''
+
+[[mutant]]
+name = "place: the next stretch that ends at the byte doesn't have it"
+file = "crates/layout/src/text.rs"
+from = '''                Some(next) if next.last_byte() < byte => search(from + 2..kept.len()),'''
+to = '''                Some(next) if next.last_byte() <= byte => search(from + 2..kept.len()),'''
+
+[[mutant]]
+name = "place: the next stretch isn't looked at before a search"
+file = "crates/layout/src/text.rs"
+from = '''                _ => (from + 1, 0),
+            },'''
+to = '''                _ => search(from + 1..kept.len()),
+            },'''
+
+[[mutant]]
+name = "place: the next stretch has it whatever it is"
+file = "crates/layout/src/text.rs"
+from = '''                Some(next) if next.last_byte() < byte => search(from + 2..kept.len()),
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "place: a stretch before the hint that ends at the byte isn't searched for"
+file = "crates/layout/src/text.rs"
+from = '''            _ if from > 0 && kept[from - 1].last_byte() >= byte => search(0..from),'''
+to = '''            _ if from > 0 && kept[from - 1].last_byte() > byte => search(0..from),'''
+
+[[mutant]]
+name = "place: the stretches before the hint aren't searched"
+file = "crates/layout/src/text.rs"
+from = '''            _ if from > 0 && kept[from - 1].last_byte() >= byte => search(0..from),
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "place: a hint past the stretches isn't their end"
+file = "crates/layout/src/text.rs"
+from = '''        let from = from.min(kept.len());
+        let (stretch, searched)'''
+to = '''        let (stretch, searched)'''
+
+[[mutant]]
+name = "place: a search finds a stretch that ends at the byte past it"
+file = "crates/layout/src/text.rs"
+from = '''partition_point(|of| of.last_byte() < byte);
+            (stretch, searched)'''
+to = '''partition_point(|of| of.last_byte() <= byte);
+            (stretch, searched)'''
+
+[[mutant]]
+name = "place: a search's stretch is counted from the text's first"
+file = "crates/layout/src/text.rs"
+from = '''            let stretch = range.start + kept[range].partition_point('''
+to = '''            let stretch = kept[range].partition_point('''
+
+[[mutant]]
+name = "place: a byte inside a character is that character's"
+file = "crates/layout/src/text.rs"
+from = '''|(past, stride)| past.div_ceil(u32::from(stride.max(1))));'''
+to = '''|(past, stride)| past / u32::from(stride.max(1)));'''
+
+[[mutant]]
+name = "place: a character is as far into its stretch as its byte"
+file = "crates/layout/src/text.rs"
+from = '''|(past, stride)| past.div_ceil(u32::from(stride.max(1))));'''
+to = '''|(past, _)| past);'''
