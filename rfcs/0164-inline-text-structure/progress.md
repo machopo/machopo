@@ -610,3 +610,17 @@ debug 的比對：整個字或整段拿到字型時逐個 grapheme 確認 `first
 
 `latin-ebook` 每次 layout 換一個字型大小、整份重新 shaping，約 90 萬個 grapheme 原本各問一次字型，現在每段問一次。Speedometer 五個 suite 各 9 次：Editor-TipTap 35.2 → 35.2、NewsSite-Next 66.9 → 67.2（+0.5%）、Perf-Dashboard 47.8 → 47.8、TodoMVC-Preact-Complex-DOM 15.0 → 14.8（−1.3%）、TodoMVC-WebComponents 21.1 → 21.3（+0.9%），範圍都重疊，幾何平均 1.000。Speedometer 上看不出來是因為第一次 shaping 只在每個 suite 十輪裡的第一輪；取樣（只跑第一輪）裡這一塊是整輪的 7.7%。
 
+Editor-TipTap 第一輪再取樣 8 次（`8090a3f3`，和「第一次 shaping 的時間在哪」同樣的跑法），每次的平均：
+
+| | 之前（`421fde46`） | 之後 |
+| --- | --- | --- |
+| 整輪 | 376.8 | 346.1（−8.1%） |
+| 準備行內內容（`InlineContent::new`） | 194.8 | 168.9 |
+| `shape_words` | 120.8 | 96.2 |
+| 　選字型（`select` → `select_whole`） | 20.8 | 8.9 |
+| 　函式自己 | 36.6 | 25.1 |
+| 　harfrust | 28.4 | 27.0 |
+| 　`WordRuns::push` | 11.8 | 10.9 |
+
+`shape_words` 剩下的 96 裡，harfrust 27、函式自己 25、`WordRuns::push` 11、`select_whole` 9（每個字查每個字元的字元表）、字詞快取放進一個字約 9（雜湊表的 entry 和雜湊）、`records_of` 約 6。
+
