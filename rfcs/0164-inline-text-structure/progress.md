@@ -9,7 +9,7 @@
 | 1. 讀的問法收成一套 | ✅ | 2026-12-06 |
 | 2. 走哪條路在一個地方決定 | ✅ | 2026-12-06 |
 | 3. 位置的提示和留下來的快路 | ✅ | 2026-12-06 |
-| 4. 斷行的程式 | | |
+| 4. 斷行的程式 | 🚧 4a 做完；接著查準備內容，再 4b | 2026-12-06（4a） |
 | 5. 文字的 item 是一段樣式；一個 item 一片 fragment | | |
 | 6. 交給 shaping 的樣式是範圍 | | |
 | 7. 長文走字詞快取 | | |
@@ -19,6 +19,7 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| 「放不下時退到哪」寫一次（`LineTrial::end_before_overflow`）；斷行照 item 的種類分函式 | `rg 'emergency_boundary.take' crates/layout/src/inline.rs` 只有一處；`mutants-4a.toml` 的 15 條 |
 | 位置的提示留著有量測的理由；驗證提示的地方一個（`ShapedText::hinted_in`） | 「第 3 段：位置的提示用了多少」的兩張表；`mutants-3.toml` |
 | 一段多寬只有讀位置表和逐個 cluster 兩種 | `ShapedText::advance_of`；`mutants-1.toml` 的 5 條 |
 | 一段文字要不要一段一段拿，樣式和行的條件只在 `StretchStart::takes_stretch` | `rg 'unspaced' crates/layout/src/inline.rs`：條件只在那個函式裡；`mutants-2.toml` 的 11 條 |
@@ -279,3 +280,17 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 - 斷行、量內容寬度、建行、切 item 合計約 20%：第 4、5 段整理的是這一塊。準備內容佔 80%。
 - 量內容寬度一次的時間是斷行一行的幾倍（Editor-TipTap：6.1 對 0.3 µs），整個 suite 是斷行的兩倍：min-content 逐個 cluster 走。
 - 穩定狀態的 `resolve_css_families` 有兩個 process 特別多（各 20 和 24 ms，其餘接近 0）。
+
+### 第 4a 段（2026-12-06）
+
+`layout` 的 `inline.rs`，不改行為：
+
+- `try_line_by` 從 685 行變成 151 行，只照 item 的種類分派：`LineTrial::handle_float`（約 20 行）、`handle_open_tag`（23）、`LineTrial::handle_edge`（約 15，開頭和結尾的邊共用）、`handle_atomic`（67）、`handle_text`（63），文字再分成 `take_stretch`（119）和 `take_cluster`（120）。檔案裡最長的函式現在是 `InlineContent::new` 之外的 `content_widths_by`（約 330 行，4b 的事）。
+- 一行試排的狀態是 `LineTrial`（原本十幾個區域變數和兩個帶進來的計數），行在 item 用完之前怎麼結束是 `LineEnd`（在留下的地方、強制換行），處理的函式回 `ControlFlow<LineEnd>`，`end_line` 一個地方收尾。
+- 「放不下時退到哪」是 `LineTrial::end_before_overflow`，五處都呼叫它。四處原本就是同一段程式。第五處（一段文字放不下）原本自己在「這一段裡的斷行機會、之前的斷行機會、這一段裡字中間的地方、之前字中間的地方」裡選一個；改成先把這一段的兩個地方照放得下時的做法記成行的兩個 boundary，再問同一個函式。順序相同（這一段的在之前的後面，記了就蓋過）；差別只在「之前有斷行機會、這一段只有字中間的地方」時多記一個用不到的 boundary，行從之前的那個還原，結果相同。
+
+**測試**：沒有新的行為，沒有新的測試。`cargo test -p layout` 58 + 505 個通過（debug build 每一行都用一段一段拿和逐個拿各排一次、比對）。
+
+**mutation test**（`mutants-4a.toml`，15 條，`cargo test -p layout`，記憶體限制同前）：15 條都抓到。退路 3 條（有地方卻不退；先退到字中間；只認斷行機會）；放不下卻照收 3 條（邊、atomic inline、單一 cluster）；會掛出去的空白讓行結束；一段文字 4 條（放不下不結束；兩個地方記反；只記斷行機會；跨到後面的 item 時行留在原本的 item）；行內元素的開頭 2 條（後面的內容不黏著；它前面不能斷）；放得下的 float 到下面；強制換行當成一般的斷行。
+
+**跑過的檢查**：`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`cargo check -p layout --release`（沒有警告）、`sanity.py` 的七項；`test.py reftest text inline floats`（29 個，都照預期）；`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/CSS2/floats css/CSS2/floats-clear`（7948 個檢查，都照預期，其中 1 個是標成已知不穩定的）。

@@ -16,13 +16,13 @@
 //!   independent aligned subtrees (`top`/`bottom` vs parent-relative
 //!   `vertical-align`) and line-height distribution.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
-    Attributes, Cluster, ClusterPosition, FamilyId, FontContext, GlyphSpan, LineRoom, PlainEnd,
-    RunSpacing, ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
+    Attributes, Cluster, ClusterPosition, Clusters, FamilyId, FontContext, GlyphSpan, LineRoom,
+    PlainEnd, RunSpacing, ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
 };
 
 /// For each of `items`, the last of the text items from it on whose runs
@@ -1344,12 +1344,8 @@ impl InlineLayout {
         &self,
         start: InlineBreakToken,
         args: &LineArgs<'_>,
-        mut stretches: bool,
+        stretches: bool,
         singly: &mut usize,
-        #[cfg_attr(
-            not(debug_assertions),
-            expect(unused_variables, reason = "set when checked")
-        )]
         near_room: &mut bool,
     ) -> Option<TrialLine> {
         let indent = if start.is_first_line {
@@ -1367,69 +1363,47 @@ impl InlineLayout {
             return None;
         }
 
-        let initial_room = args.room.unwrap_or(f32::MAX);
-        let mut remaining_room = initial_room;
-        let max_advance_for = |room: f32| -> f32 {
-            if args.room.is_some() {
-                room + BREAK_TOLERANCE - indent
-            } else {
-                f32::MAX
-            }
+        let remaining_room = args.room.unwrap_or(f32::MAX);
+        let mut trial = LineTrial {
+            args,
+            indent,
+            remaining_room,
+            max_advance: 0.0,
+            state: LineBuildState::new(&self.style_metrics),
+            prev_boundary: None,
+            emergency_boundary: None,
+            beside_floats: Vec::new(),
+            below_floats: Vec::new(),
+            item_idx: start.item_index,
+            cluster_start: start.cluster_index,
+            on_its_own: false,
+            stretches,
+            styles: self.char_styles.cursor(),
+            singly,
+            near_room,
         };
-        let mut max_advance = max_advance_for(remaining_room);
+        trial.max_advance = trial.max_advance_for(remaining_room);
 
-        let mut state = LineBuildState::new(&self.style_metrics);
-        let mut prev_boundary: Option<SavedBoundary> = None;
-        let mut emergency_boundary: Option<SavedBoundary> = None;
-
-        // Floats encountered during this trial: `(float_index, item_index)`.
-        let mut beside_floats: Vec<(usize, usize)> = Vec::new();
-        let mut below_floats: Vec<(usize, usize)> = Vec::new();
-
-        let mut item_idx = start.item_index;
-        let mut cluster_start = start.cluster_index;
-
-        // The first cluster left stopped a stretch: it is taken on its own.
-        let mut on_its_own = false;
-
-        let mut styles = self.char_styles.cursor();
-        'items: while item_idx < self.items.len() {
-            match self.items[item_idx] {
+        while trial.item_idx < self.items.len() {
+            let step = match self.items[trial.item_idx] {
                 PreparedItem::Float {
                     index, bidi_level, ..
                 } => {
-                    if let Some(ft) = &args.floats
-                        && ft.places
-                        && !ft.placed[index]
-                    {
-                        let size = ft.widths[index].max(0.0);
-                        if below_floats.is_empty()
-                            && !ft.skipped.contains(&index)
-                            && state.advance + size <= remaining_room + BREAK_TOLERANCE
-                        {
-                            remaining_room -= size;
-                            max_advance = max_advance_for(remaining_room);
-                            beside_floats.push((index, item_idx));
-                        } else {
-                            below_floats.push((index, item_idx));
-                        }
-                    }
-                    state.slices.push(CommittedSlice::Float { bidi_level });
-                    item_idx = item_idx.saturating_add(1);
-                    cluster_start = None;
+                    trial.handle_float(index, bidi_level);
+                    ControlFlow::Continue(())
                 }
                 PreparedItem::OutOfFlow {
                     index,
                     tag_index,
                     bidi_level,
                 } => {
-                    state.slices.push(CommittedSlice::OutOfFlow {
+                    trial.state.slices.push(CommittedSlice::OutOfFlow {
                         index,
                         tag_index,
                         bidi_level,
                     });
-                    item_idx = item_idx.saturating_add(1);
-                    cluster_start = None;
+                    trial.next_item();
+                    ControlFlow::Continue(())
                 }
                 PreparedItem::OpenTag {
                     element,
@@ -1438,73 +1412,15 @@ impl InlineLayout {
                     bidi_level,
                     width,
                 } => {
-                    if !state.glue_next
-                        && self.soft_wrap_opportunity_after(item_idx, state.prev_was_break_space)
-                    {
-                        if state.prev_wrap && state.advance != 0.0 {
-                            mark_opportunity_after_soft_hyphen(
-                                &mut prev_boundary,
-                                &mut state,
-                                max_advance,
-                                InlineBreakToken {
-                                    item_index: item_idx,
-                                    cluster_index: None,
-                                    is_after_forced_break: false,
-                                    is_first_line: false,
-                                    last_newline_style: None,
-                                },
-                            );
-                        }
-                        state.glue_next = true;
-                    }
-                    let next_x = state.advance + width;
-                    if next_x <= max_advance {
-                        state.advance = next_x;
-                        state.slices.push(CommittedSlice::Edge {
-                            element,
-                            start: true,
-                            left,
-                            tag_index,
-                            bidi_level,
-                            width,
-                        });
-                        item_idx = item_idx.saturating_add(1);
-                        cluster_start = None;
-                    } else if let Some(saved) = prev_boundary.take() {
-                        return Some(self.finalize_from_boundary(
-                            saved,
-                            state,
-                            args,
-                            indent,
-                            remaining_room,
-                            BreakReason::Regular,
-                            &beside_floats,
-                            &below_floats,
-                        ));
-                    } else if let Some(saved) = emergency_boundary.take() {
-                        return Some(self.finalize_from_boundary(
-                            saved,
-                            state,
-                            args,
-                            indent,
-                            remaining_room,
-                            BreakReason::Regular,
-                            &beside_floats,
-                            &below_floats,
-                        ));
-                    } else {
-                        state.advance = next_x;
-                        state.slices.push(CommittedSlice::Edge {
-                            element,
-                            start: true,
-                            left,
-                            tag_index,
-                            bidi_level,
-                            width,
-                        });
-                        item_idx = item_idx.saturating_add(1);
-                        cluster_start = None;
-                    }
+                    self.handle_open_tag(&mut trial);
+                    trial.handle_edge(CommittedSlice::Edge {
+                        element,
+                        start: true,
+                        left,
+                        tag_index,
+                        bidi_level,
+                        width,
+                    })
                 }
                 PreparedItem::CloseTag {
                     element,
@@ -1512,56 +1428,14 @@ impl InlineLayout {
                     tag_index,
                     bidi_level,
                     width,
-                } => {
-                    let next_x = state.advance + width;
-                    if next_x <= max_advance {
-                        state.advance = next_x;
-                        state.slices.push(CommittedSlice::Edge {
-                            element,
-                            start: false,
-                            left,
-                            tag_index,
-                            bidi_level,
-                            width,
-                        });
-                        item_idx = item_idx.saturating_add(1);
-                        cluster_start = None;
-                    } else if let Some(saved) = prev_boundary.take() {
-                        return Some(self.finalize_from_boundary(
-                            saved,
-                            state,
-                            args,
-                            indent,
-                            remaining_room,
-                            BreakReason::Regular,
-                            &beside_floats,
-                            &below_floats,
-                        ));
-                    } else if let Some(saved) = emergency_boundary.take() {
-                        return Some(self.finalize_from_boundary(
-                            saved,
-                            state,
-                            args,
-                            indent,
-                            remaining_room,
-                            BreakReason::Regular,
-                            &beside_floats,
-                            &below_floats,
-                        ));
-                    } else {
-                        state.advance = next_x;
-                        state.slices.push(CommittedSlice::Edge {
-                            element,
-                            start: false,
-                            left,
-                            tag_index,
-                            bidi_level,
-                            width,
-                        });
-                        item_idx = item_idx.saturating_add(1);
-                        cluster_start = None;
-                    }
-                }
+                } => trial.handle_edge(CommittedSlice::Edge {
+                    element,
+                    start: false,
+                    left,
+                    tag_index,
+                    bidi_level,
+                    width,
+                }),
                 PreparedItem::Atomic {
                     atomic_index,
                     tag_index,
@@ -1572,78 +1446,10 @@ impl InlineLayout {
                     width,
                     height,
                     baseline,
-                } => {
-                    let glued = std::mem::take(&mut state.glue_next);
-                    let run = &self.shaped.runs[run_index];
-                    let first_char = self.shaped.run_start(run).unwrap_or_default();
-                    let style = &self.span_styles[parent_style as usize];
-
-                    // Opportunities beside an atomic inline are its own.
-                    state.soft_hyphen = SoftHyphens::Break;
-                    state.soft_hyphen_style = None;
-
-                    let prev_w = state.prev_wrap;
-                    state.prev_wrap = style.wrap;
-                    let prev_bs = std::mem::take(&mut state.prev_was_break_space);
-
-                    let next_token = InlineBreakToken {
-                        item_index: item_idx,
-                        cluster_index: None,
-                        is_after_forced_break: false,
-                        is_first_line: false,
-                        last_newline_style: None,
-                    };
-                    if (first_char.breaks_before || prev_bs) && prev_w {
-                        if state.advance != 0.0 && !glued {
-                            prev_boundary = Some(state.save(next_token, 0.0, None));
-                        }
-                    } else if style.overflow_wrap != OverflowWrap::Normal
-                        && prev_w
-                        && state.advance != 0.0
-                    {
-                        emergency_boundary = Some(state.save(next_token, 0.0, None));
-                    }
-
-                    let next_x = state.advance + width;
-                    if next_x > max_advance {
-                        if let Some(saved) = prev_boundary.take() {
-                            return Some(self.finalize_from_boundary(
-                                saved,
-                                state,
-                                args,
-                                indent,
-                                remaining_room,
-                                BreakReason::Regular,
-                                &beside_floats,
-                                &below_floats,
-                            ));
-                        }
-                        if let Some(saved) = emergency_boundary.take() {
-                            return Some(self.finalize_from_boundary(
-                                saved,
-                                state,
-                                args,
-                                indent,
-                                remaining_room,
-                                BreakReason::Regular,
-                                &beside_floats,
-                                &below_floats,
-                            ));
-                        }
-                    }
-
-                    state.advance = next_x;
-                    state
-                        .box_metrics
-                        .add_style(parent_style, &self.style_metrics);
-                    state.box_metrics.add_atomic(
-                        parent_style,
-                        vertical_align,
-                        height,
-                        baseline,
-                        &self.style_metrics,
-                    );
-                    state.slices.push(CommittedSlice::Atomic {
+                } => self.handle_atomic(
+                    &mut trial,
+                    run_index,
+                    CommittedSlice::Atomic {
                         atomic_index,
                         tag_index,
                         bidi_level,
@@ -1652,353 +1458,15 @@ impl InlineLayout {
                         width,
                         height,
                         baseline,
-                    });
-                    item_idx = item_idx.saturating_add(1);
-                    cluster_start = None;
-                }
+                    },
+                ),
                 PreparedItem::Text {
                     run_index,
                     bidi_level,
-                } => {
-                    let run = &self.shaped.runs[run_index];
-                    let spacing = RunSpacing {
-                        letter_spacing: run.letter_spacing,
-                        word_spacing: run.word_spacing,
-                        extra_word_spacing: 0.0,
-                    };
-                    let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
-                    let clusters = run.clusters();
-                    let start = cluster_start.map_or(clusters.start, |at| at.max(clusters.start));
-                    // The clusters left of the run: gone through in order,
-                    // with none looked up by where it is.
-                    let mut rest = self.shaped.clusters(start..clusters.end);
-
-                    while let Some(at) = rest.position() {
-                        let ci = at;
-                        let style_idx = styles.at(at.byte());
-                        let style = &self.span_styles[style_idx as usize];
-
-                        // A stretch of plain clusters (Blink's
-                        // `LineBreaker::HandleText` gives a text to
-                        // `ShapingLineBreaker`): only where it stops
-                        // fitting and the last place before that to end the
-                        // line are looked for, and the line's state takes
-                        // the stretch at once, not a cluster at a time. It
-                        // goes on through the text items that follow in the
-                        // style, as an inline item of Blink's is of every
-                        // font its text has.
-                        if stretches
-                            && (StretchStart {
-                                stopped_the_last: std::mem::take(&mut on_its_own),
-                                unspaced,
-                                wraps: style.wrap,
-                                after_wrap: state.prev_wrap,
-                                glued: state.glue_next,
-                                after_soft_hyphen: state.soft_hyphen,
-                            })
-                            .takes_stretch()
-                        {
-                            let last_item = self
-                                .text_items_end
-                                .get(item_idx)
-                                .map_or(item_idx, |&end| (end as usize).max(item_idx));
-                            let last_run =
-                                run_index.saturating_add(last_item.saturating_sub(item_idx));
-                            // What is left after the stretch, if the line
-                            // takes it.
-                            let mut after = if last_item == item_idx {
-                                rest.clone()
-                            } else {
-                                self.shaped
-                                    .clusters(at..self.shaped.runs[last_run].clusters().end)
-                            };
-                            let found = after.plain_stretch(
-                                &self.text,
-                                styles.end(),
-                                LineRoom {
-                                    advance: state.advance,
-                                    max_advance,
-                                    after_space: state.prev_was_break_space,
-                                    break_spaces: style.break_spaces,
-                                    breaks_words: style.overflow_wrap != OverflowWrap::Normal,
-                                },
-                            );
-                            #[cfg(debug_assertions)]
-                            {
-                                *near_room |= found.near_room;
-                            }
-                            // The clusters up to `to` not taken yet, each
-                            // run's as its own slice, leaving the line at
-                            // `advance`.
-                            let (mut from, mut of_run) = (at, run_index);
-                            let mut take =
-                                |state: &mut LineBuildState, to: ClusterPosition, advance: f32| {
-                                    while from < to && of_run <= last_run {
-                                        let run_end = self.shaped.runs[of_run].clusters().end;
-                                        let PreparedItem::Text { bidi_level, .. } = self.items
-                                            [item_idx
-                                                .saturating_add(of_run.saturating_sub(run_index))]
-                                        else {
-                                            break;
-                                        };
-                                        let upto = if to < run_end { to } else { run_end };
-                                        state.append_text_clusters(
-                                            of_run,
-                                            from..upto,
-                                            advance,
-                                            bidi_level,
-                                            style_idx,
-                                            &self.span_styles,
-                                            &self.style_metrics,
-                                            &self.run_metrics,
-                                        );
-                                        from = upto;
-                                        if to >= run_end {
-                                            of_run = of_run.saturating_add(1);
-                                        }
-                                    }
-                                };
-                            let token = |before: text::StretchPlace| InlineBreakToken {
-                                item_index: item_idx
-                                    .saturating_add(before.run.saturating_sub(run_index)),
-                                cluster_index: Some(before.at),
-                                is_after_forced_break: false,
-                                is_first_line: false,
-                                last_newline_style: None,
-                            };
-                            if found.end == PlainEnd::Stopped {
-                                // It stopped fitting. The line ends at the
-                                // last opportunity, in the stretch or
-                                // before it; with none, inside a word, in
-                                // the stretch or before it.
-                                let (in_stretch, before_it) = if found.last_break.is_some() {
-                                    (found.last_break, None)
-                                } else if prev_boundary.is_some() {
-                                    (None, prev_boundary.take())
-                                } else if found.last_in_word.is_some() {
-                                    (found.last_in_word, None)
-                                } else {
-                                    (None, emergency_boundary.take())
-                                };
-                                let saved = match in_stretch {
-                                    Some(before) => {
-                                        take(&mut state, before.at, before.advance);
-                                        Some(state.save(token(before), 0.0, None))
-                                    }
-                                    None => before_it,
-                                };
-                                if let Some(saved) = saved {
-                                    return Some(self.finalize_from_boundary(
-                                        saved,
-                                        state,
-                                        args,
-                                        indent,
-                                        remaining_room,
-                                        BreakReason::Regular,
-                                        &beside_floats,
-                                        &below_floats,
-                                    ));
-                                }
-                                // With nowhere to end, the line overflows
-                                // to the next opportunity: what is left of
-                                // it is rare, and goes a cluster at a time.
-                                stretches = false;
-                            } else {
-                                // It fits: the line's state takes it, and
-                                // is kept as it is at the two places.
-                                for (mark, is_opportunity) in
-                                    [(found.last_break, true), (found.last_in_word, false)]
-                                {
-                                    let Some(before) = mark else {
-                                        continue;
-                                    };
-                                    take(&mut state, before.at, before.advance);
-                                    let saved = Some(state.save(token(before), 0.0, None));
-                                    if is_opportunity {
-                                        prev_boundary = saved;
-                                    } else {
-                                        emergency_boundary = saved;
-                                    }
-                                }
-                                let (stop, stop_run) = found.stop.unwrap_or((
-                                    self.shaped.runs[last_run].clusters().end,
-                                    last_run.saturating_add(1),
-                                ));
-                                take(&mut state, stop, found.advance);
-                                state.prev_was_break_space = found.after_space;
-                                // The cluster the stretch started with is
-                                // in this style, so it only stops there
-                                // for what that cluster is.
-                                on_its_own = found.end == PlainEnd::NotPlain || stop == at;
-                                if last_item == item_idx {
-                                    rest = after;
-                                    continue;
-                                }
-                                // On from the item it stopped in.
-                                if stop_run > last_run {
-                                    item_idx = last_item.saturating_add(1);
-                                    cluster_start = None;
-                                } else {
-                                    item_idx =
-                                        item_idx.saturating_add(stop_run.saturating_sub(run_index));
-                                    cluster_start = Some(stop);
-                                }
-                                continue 'items;
-                            }
-                        }
-                        // What a cluster is read whole for.
-                        let Some(cluster) = rest.first() else {
-                            break;
-                        };
-                        rest.pass(&cluster);
-                        *singly = singly.wrapping_add(1);
-                        let glued = std::mem::take(&mut state.glue_next);
-
-                        let next_soft_hyphen = if cluster.is_soft_hyphen() {
-                            style.soft_hyphens
-                        } else {
-                            SoftHyphens::Break
-                        };
-                        let next_sh_style = cluster.is_soft_hyphen().then_some(style_idx);
-
-                        let prev_w = state.prev_wrap;
-                        state.prev_wrap = style.wrap;
-                        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
-
-                        if cluster.is_mandatory_break() {
-                            state.append_text_cluster(
-                                run_index,
-                                ci,
-                                cluster.next_position(),
-                                bidi_level,
-                                style_idx,
-                                &self.span_styles,
-                                &self.style_metrics,
-                                &self.run_metrics,
-                            );
-                            let (next_item, next_cluster) =
-                                if cluster.next_position() < clusters.end {
-                                    (item_idx, Some(cluster.next_position()))
-                                } else {
-                                    (item_idx.saturating_add(1), None)
-                                };
-                            let end_token = InlineBreakToken {
-                                item_index: next_item,
-                                cluster_index: next_cluster,
-                                is_after_forced_break: true,
-                                is_first_line: false,
-                                last_newline_style: Some((run_index, style_idx)),
-                            };
-                            return Some(self.finalize_line(
-                                state,
-                                end_token,
-                                args,
-                                indent,
-                                remaining_room,
-                                BreakReason::Explicit,
-                                0.0,
-                                None,
-                                Some((run_index, style.brush)),
-                                &beside_floats,
-                                &below_floats,
-                            ));
-                        }
-
-                        let resume_token = InlineBreakToken {
-                            item_index: item_idx,
-                            cluster_index: Some(ci),
-                            is_after_forced_break: false,
-                            is_first_line: false,
-                            last_newline_style: None,
-                        };
-                        let is_opp =
-                            cluster.is_grapheme_start() && (cluster.breaks_before() || prev_bs);
-                        if is_opp && prev_w && state.soft_hyphen != SoftHyphens::NoBreak {
-                            if state.advance != 0.0 && !glued {
-                                mark_opportunity_after_soft_hyphen(
-                                    &mut prev_boundary,
-                                    &mut state,
-                                    max_advance,
-                                    resume_token,
-                                );
-                            }
-                        } else if style.overflow_wrap != OverflowWrap::Normal
-                            && prev_w
-                            && state.advance != 0.0
-                            && cluster.is_grapheme_start()
-                        {
-                            emergency_boundary = Some(state.save(resume_token, 0.0, None));
-                        }
-
-                        let slice_str = &self.text[cluster.byte_range()];
-                        let is_ws_space = is_hangable_space(slice_str, cluster);
-                        if is_ws_space && style.break_spaces {
-                            state.prev_was_break_space = true;
-                        }
-
-                        let (advance, tab_unspaced) = if cluster.is_tab()
-                            && let Some(stops) = style.tab_stops
-                        {
-                            let position = args.line_x + indent + state.advance;
-                            let wanted = tab_advance(stops, spacing.letter_spacing, position);
-                            let delta = cluster.spacing_delta(spacing);
-                            (wanted, Some(wanted - delta))
-                        } else {
-                            (cluster.spaced_advance(spacing), None)
-                        };
-
-                        let next_x = state.advance + advance;
-                        let hangs = is_ws_space && style.wrap && !style.break_spaces;
-
-                        if next_x > max_advance && !hangs {
-                            if let Some(saved) = prev_boundary.take() {
-                                return Some(self.finalize_from_boundary(
-                                    saved,
-                                    state,
-                                    args,
-                                    indent,
-                                    remaining_room,
-                                    BreakReason::Regular,
-                                    &beside_floats,
-                                    &below_floats,
-                                ));
-                            }
-                            if let Some(saved) = emergency_boundary.take() {
-                                return Some(self.finalize_from_boundary(
-                                    saved,
-                                    state,
-                                    args,
-                                    indent,
-                                    remaining_room,
-                                    BreakReason::Regular,
-                                    &beside_floats,
-                                    &below_floats,
-                                ));
-                            }
-                        }
-
-                        state.advance = next_x;
-                        if let Some(unspaced) = tab_unspaced {
-                            state.tab_advances.push((ci, unspaced));
-                        }
-                        state.append_text_cluster(
-                            run_index,
-                            ci,
-                            cluster.next_position(),
-                            bidi_level,
-                            style_idx,
-                            &self.span_styles,
-                            &self.style_metrics,
-                            &self.run_metrics,
-                        );
-                        state.soft_hyphen = next_soft_hyphen;
-                        state.soft_hyphen_style = next_sh_style;
-                    }
-
-                    item_idx = item_idx.saturating_add(1);
-                    cluster_start = None;
-                    continue 'items;
-                }
+                } => self.handle_text(&mut trial, run_index, bidi_level),
+            };
+            if let ControlFlow::Break(end) = step {
+                return Some(self.end_line(trial, end));
             }
         }
 
@@ -2010,18 +1478,468 @@ impl InlineLayout {
             last_newline_style: None,
         };
         Some(self.finalize_line(
-            state,
+            trial.state,
             end_token,
             args,
             indent,
-            remaining_room,
+            trial.remaining_room,
             BreakReason::None,
             0.0,
             None,
             None,
-            &beside_floats,
-            &below_floats,
+            &trial.beside_floats,
+            &trial.below_floats,
         ))
+    }
+
+    /// The line `trial` came to, ended as `end` says.
+    fn end_line(&self, trial: LineTrial<'_>, end: LineEnd) -> TrialLine {
+        match end {
+            LineEnd::At(saved) => self.finalize_from_boundary(
+                saved,
+                trial.state,
+                trial.args,
+                trial.indent,
+                trial.remaining_room,
+                BreakReason::Regular,
+                &trial.beside_floats,
+                &trial.below_floats,
+            ),
+            LineEnd::Forced { token, newline } => self.finalize_line(
+                trial.state,
+                token,
+                trial.args,
+                trial.indent,
+                trial.remaining_room,
+                BreakReason::Explicit,
+                0.0,
+                None,
+                Some(newline),
+                &trial.beside_floats,
+                &trial.below_floats,
+            ),
+        }
+    }
+
+    /// An inline element's start edge, before it is taken: a line may end
+    /// before it where it may before the content that follows, and that
+    /// content is glued to the edge then (Blink's
+    /// `LineBreaker::HandleOpenTag`).
+    #[inline]
+    fn handle_open_tag(&self, trial: &mut LineTrial<'_>) {
+        let state = &mut trial.state;
+        if state.glue_next
+            || !self.soft_wrap_opportunity_after(trial.item_idx, state.prev_was_break_space)
+        {
+            return;
+        }
+        if state.prev_wrap && state.advance != 0.0 {
+            mark_opportunity_after_soft_hyphen(
+                &mut trial.prev_boundary,
+                state,
+                trial.max_advance,
+                InlineBreakToken {
+                    item_index: trial.item_idx,
+                    cluster_index: None,
+                    is_after_forced_break: false,
+                    is_first_line: false,
+                    last_newline_style: None,
+                },
+            );
+        }
+        state.glue_next = true;
+    }
+
+    /// An atomic inline, of run `run_index`, taken as `slice` (Blink's
+    /// `LineBreaker::HandleAtomicInline`).
+    #[inline]
+    fn handle_atomic(
+        &self,
+        trial: &mut LineTrial<'_>,
+        run_index: usize,
+        slice: CommittedSlice,
+    ) -> ControlFlow<LineEnd> {
+        let CommittedSlice::Atomic {
+            parent_style,
+            vertical_align,
+            width,
+            height,
+            baseline,
+            ..
+        } = slice
+        else {
+            return ControlFlow::Continue(());
+        };
+        let state = &mut trial.state;
+        let glued = std::mem::take(&mut state.glue_next);
+        let run = &self.shaped.runs[run_index];
+        let first_char = self.shaped.run_start(run).unwrap_or_default();
+        let style = &self.span_styles[parent_style as usize];
+
+        // Opportunities beside an atomic inline are its own.
+        state.soft_hyphen = SoftHyphens::Break;
+        state.soft_hyphen_style = None;
+
+        let prev_w = state.prev_wrap;
+        state.prev_wrap = style.wrap;
+        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
+
+        let next_token = InlineBreakToken {
+            item_index: trial.item_idx,
+            cluster_index: None,
+            is_after_forced_break: false,
+            is_first_line: false,
+            last_newline_style: None,
+        };
+        if (first_char.breaks_before || prev_bs) && prev_w {
+            if state.advance != 0.0 && !glued {
+                trial.prev_boundary = Some(state.save(next_token, 0.0, None));
+            }
+        } else if style.overflow_wrap != OverflowWrap::Normal && prev_w && state.advance != 0.0 {
+            trial.emergency_boundary = Some(state.save(next_token, 0.0, None));
+        }
+
+        let next_x = trial.state.advance + width;
+        if next_x > trial.max_advance {
+            trial.end_before_overflow()?;
+        }
+
+        let state = &mut trial.state;
+        state.advance = next_x;
+        state
+            .box_metrics
+            .add_style(parent_style, &self.style_metrics);
+        state.box_metrics.add_atomic(
+            parent_style,
+            vertical_align,
+            height,
+            baseline,
+            &self.style_metrics,
+        );
+        state.slices.push(slice);
+        trial.next_item();
+        ControlFlow::Continue(())
+    }
+
+    /// The clusters left of a text item, of run `run_index` (Blink's
+    /// `LineBreaker::HandleText`): a stretch of plain ones at a time where
+    /// one may be taken, each of the others on its own.
+    #[inline]
+    fn handle_text(
+        &self,
+        trial: &mut LineTrial<'_>,
+        run_index: usize,
+        bidi_level: u8,
+    ) -> ControlFlow<LineEnd> {
+        let run = &self.shaped.runs[run_index];
+        let spacing = RunSpacing {
+            letter_spacing: run.letter_spacing,
+            word_spacing: run.word_spacing,
+            extra_word_spacing: 0.0,
+        };
+        let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
+        let clusters = run.clusters();
+        let start = trial
+            .cluster_start
+            .map_or(clusters.start, |at| at.max(clusters.start));
+        // The clusters left of the run: gone through in order, with none
+        // looked up by where it is.
+        let mut rest = self.shaped.clusters(start..clusters.end);
+        let of = TextItem {
+            run_index,
+            bidi_level,
+            spacing,
+            end: clusters.end,
+        };
+
+        while let Some(at) = rest.position() {
+            let style_idx = trial.styles.at(at.byte());
+            let style = &self.span_styles[style_idx as usize];
+
+            if trial.stretches
+                && (StretchStart {
+                    stopped_the_last: std::mem::take(&mut trial.on_its_own),
+                    unspaced,
+                    wraps: style.wrap,
+                    after_wrap: trial.state.prev_wrap,
+                    glued: trial.state.glue_next,
+                    after_soft_hyphen: trial.state.soft_hyphen,
+                })
+                .takes_stretch()
+            {
+                match self.take_stretch(trial, &of, &rest, at, style_idx)? {
+                    StretchTaken::InItem(after) => {
+                        rest = after;
+                        continue;
+                    }
+                    // On from the item it stopped in.
+                    StretchTaken::PastItem => return ControlFlow::Continue(()),
+                    StretchTaken::Overflows => {}
+                }
+            }
+            // What a cluster is read whole for.
+            let Some(cluster) = rest.first() else {
+                break;
+            };
+            rest.pass(&cluster);
+            self.take_cluster(trial, &of, at, cluster, style_idx)?;
+        }
+
+        trial.next_item();
+        ControlFlow::Continue(())
+    }
+
+    /// A stretch of plain clusters from `at`, the first of `rest` (the
+    /// clusters left of the text item `of`), in the style `style_idx`
+    /// (Blink's `LineBreaker::HandleText` gives a text to
+    /// `ShapingLineBreaker`): only where it stops fitting and the last
+    /// place before that to end the line are looked for, and the line's
+    /// state takes the stretch at once, not a cluster at a time. It goes on
+    /// through the text items that follow in the style, as an inline item
+    /// of Blink's is of every font its text has.
+    #[inline]
+    fn take_stretch<'a>(
+        &'a self,
+        trial: &mut LineTrial<'_>,
+        of: &TextItem,
+        rest: &Clusters<'a>,
+        at: ClusterPosition,
+        style_idx: u32,
+    ) -> ControlFlow<LineEnd, StretchTaken<'a>> {
+        let style = &self.span_styles[style_idx as usize];
+        let (item_idx, run_index) = (trial.item_idx, of.run_index);
+        let last_item = self
+            .text_items_end
+            .get(item_idx)
+            .map_or(item_idx, |&end| (end as usize).max(item_idx));
+        let last_run = run_index.saturating_add(last_item.saturating_sub(item_idx));
+        // What is left after the stretch, if the line takes it.
+        let mut after = if last_item == item_idx {
+            rest.clone()
+        } else {
+            self.shaped
+                .clusters(at..self.shaped.runs[last_run].clusters().end)
+        };
+        let found = after.plain_stretch(
+            &self.text,
+            trial.styles.end(),
+            LineRoom {
+                advance: trial.state.advance,
+                max_advance: trial.max_advance,
+                after_space: trial.state.prev_was_break_space,
+                break_spaces: style.break_spaces,
+                breaks_words: style.overflow_wrap != OverflowWrap::Normal,
+            },
+        );
+        #[cfg(debug_assertions)]
+        {
+            *trial.near_room |= found.near_room;
+        }
+        // The clusters up to `to` not taken yet, each run's as its own
+        // slice, leaving the line at `advance`.
+        let (mut from, mut of_run) = (at, run_index);
+        let mut take = |state: &mut LineBuildState, to: ClusterPosition, advance: f32| {
+            while from < to && of_run <= last_run {
+                let run_end = self.shaped.runs[of_run].clusters().end;
+                let PreparedItem::Text { bidi_level, .. } =
+                    self.items[item_idx.saturating_add(of_run.saturating_sub(run_index))]
+                else {
+                    break;
+                };
+                let upto = if to < run_end { to } else { run_end };
+                state.append_text_clusters(
+                    of_run,
+                    from..upto,
+                    advance,
+                    bidi_level,
+                    style_idx,
+                    &self.span_styles,
+                    &self.style_metrics,
+                    &self.run_metrics,
+                );
+                from = upto;
+                if to >= run_end {
+                    of_run = of_run.saturating_add(1);
+                }
+            }
+        };
+        // The two places of the stretch a line may end at are kept as the
+        // ones before it are: the line's state takes the stretch up to
+        // each, and is kept as it is there.
+        for (mark, is_opportunity) in [(found.last_break, true), (found.last_in_word, false)] {
+            let Some(before) = mark else {
+                continue;
+            };
+            take(&mut trial.state, before.at, before.advance);
+            let token = InlineBreakToken {
+                item_index: item_idx.saturating_add(before.run.saturating_sub(run_index)),
+                cluster_index: Some(before.at),
+                is_after_forced_break: false,
+                is_first_line: false,
+                last_newline_style: None,
+            };
+            let saved = Some(trial.state.save(token, 0.0, None));
+            if is_opportunity {
+                trial.prev_boundary = saved;
+            } else {
+                trial.emergency_boundary = saved;
+            }
+        }
+        if found.end == PlainEnd::Stopped {
+            // It stopped fitting: the line ends at the last place kept, in
+            // the stretch or before it.
+            trial.end_before_overflow()?;
+            // With nowhere to end, the line overflows to the next
+            // opportunity: what is left of it is rare, and goes a cluster
+            // at a time.
+            trial.stretches = false;
+            return ControlFlow::Continue(StretchTaken::Overflows);
+        }
+        // It fits: the line's state takes the rest of it.
+        let (stop, stop_run) = found.stop.unwrap_or((
+            self.shaped.runs[last_run].clusters().end,
+            last_run.saturating_add(1),
+        ));
+        take(&mut trial.state, stop, found.advance);
+        trial.state.prev_was_break_space = found.after_space;
+        // The cluster the stretch started with is in this style, so it only
+        // stops there for what that cluster is.
+        trial.on_its_own = found.end == PlainEnd::NotPlain || stop == at;
+        if last_item == item_idx {
+            return ControlFlow::Continue(StretchTaken::InItem(after));
+        }
+        if stop_run > last_run {
+            trial.item_idx = last_item.saturating_add(1);
+            trial.cluster_start = None;
+        } else {
+            trial.item_idx = item_idx.saturating_add(stop_run.saturating_sub(run_index));
+            trial.cluster_start = Some(stop);
+        }
+        ControlFlow::Continue(StretchTaken::PastItem)
+    }
+
+    /// The cluster at `ci` of the text item `of`, in the style `style_idx`,
+    /// read whole: what a stretch isn't taken for.
+    #[inline]
+    fn take_cluster(
+        &self,
+        trial: &mut LineTrial<'_>,
+        of: &TextItem,
+        ci: ClusterPosition,
+        cluster: Cluster<'_>,
+        style_idx: u32,
+    ) -> ControlFlow<LineEnd> {
+        let style = &self.span_styles[style_idx as usize];
+        let (run_index, bidi_level) = (of.run_index, of.bidi_level);
+        *trial.singly = trial.singly.wrapping_add(1);
+        let state = &mut trial.state;
+        let glued = std::mem::take(&mut state.glue_next);
+
+        let next_soft_hyphen = if cluster.is_soft_hyphen() {
+            style.soft_hyphens
+        } else {
+            SoftHyphens::Break
+        };
+        let next_sh_style = cluster.is_soft_hyphen().then_some(style_idx);
+
+        let prev_w = state.prev_wrap;
+        state.prev_wrap = style.wrap;
+        let prev_bs = std::mem::take(&mut state.prev_was_break_space);
+
+        if cluster.is_mandatory_break() {
+            state.append_text_cluster(
+                run_index,
+                ci,
+                cluster.next_position(),
+                bidi_level,
+                style_idx,
+                &self.span_styles,
+                &self.style_metrics,
+                &self.run_metrics,
+            );
+            let (next_item, next_cluster) = if cluster.next_position() < of.end {
+                (trial.item_idx, Some(cluster.next_position()))
+            } else {
+                (trial.item_idx.saturating_add(1), None)
+            };
+            return ControlFlow::Break(LineEnd::Forced {
+                token: InlineBreakToken {
+                    item_index: next_item,
+                    cluster_index: next_cluster,
+                    is_after_forced_break: true,
+                    is_first_line: false,
+                    last_newline_style: Some((run_index, style_idx)),
+                },
+                newline: (run_index, style.brush),
+            });
+        }
+
+        let resume_token = InlineBreakToken {
+            item_index: trial.item_idx,
+            cluster_index: Some(ci),
+            is_after_forced_break: false,
+            is_first_line: false,
+            last_newline_style: None,
+        };
+        let is_opp = cluster.is_grapheme_start() && (cluster.breaks_before() || prev_bs);
+        if is_opp && prev_w && state.soft_hyphen != SoftHyphens::NoBreak {
+            if state.advance != 0.0 && !glued {
+                mark_opportunity_after_soft_hyphen(
+                    &mut trial.prev_boundary,
+                    state,
+                    trial.max_advance,
+                    resume_token,
+                );
+            }
+        } else if style.overflow_wrap != OverflowWrap::Normal
+            && prev_w
+            && state.advance != 0.0
+            && cluster.is_grapheme_start()
+        {
+            trial.emergency_boundary = Some(state.save(resume_token, 0.0, None));
+        }
+
+        let slice_str = &self.text[cluster.byte_range()];
+        let is_ws_space = is_hangable_space(slice_str, cluster);
+        if is_ws_space && style.break_spaces {
+            state.prev_was_break_space = true;
+        }
+
+        let (advance, tab_unspaced) = if cluster.is_tab()
+            && let Some(stops) = style.tab_stops
+        {
+            let position = trial.args.line_x + trial.indent + state.advance;
+            let wanted = tab_advance(stops, of.spacing.letter_spacing, position);
+            let delta = cluster.spacing_delta(of.spacing);
+            (wanted, Some(wanted - delta))
+        } else {
+            (cluster.spaced_advance(of.spacing), None)
+        };
+
+        let next_x = state.advance + advance;
+        let hangs = is_ws_space && style.wrap && !style.break_spaces;
+        if next_x > trial.max_advance && !hangs {
+            trial.end_before_overflow()?;
+        }
+
+        let state = &mut trial.state;
+        state.advance = next_x;
+        if let Some(unspaced) = tab_unspaced {
+            state.tab_advances.push((ci, unspaced));
+        }
+        state.append_text_cluster(
+            run_index,
+            ci,
+            cluster.next_position(),
+            bidi_level,
+            style_idx,
+            &self.span_styles,
+            &self.style_metrics,
+            &self.run_metrics,
+        );
+        state.soft_hyphen = next_soft_hyphen;
+        state.soft_hyphen_style = next_sh_style;
+        ControlFlow::Continue(())
     }
 
     /// Whether there is a soft wrap opportunity right before the content
@@ -2932,6 +2850,154 @@ impl LineBoxMetrics {
         let baseline = top + extents.over;
         let bottom = (baseline + extents.under).round();
         (line_height, baseline, top, bottom, offsets)
+    }
+}
+
+/// A line being tried (what Blink's `LineBreaker` keeps through one
+/// `NextLine`): where it is in the items, what it has taken, and where it
+/// may end.
+struct LineTrial<'a> {
+    args: &'a LineArgs<'a>,
+    /// The first line's indent; none on the others.
+    indent: f32,
+    /// The room left beside the floats placed on the line.
+    remaining_room: f32,
+    /// How far the line's advance may go in that room.
+    max_advance: f32,
+    state: LineBuildState,
+    /// The line as it was at the last line break opportunity it went past,
+    /// and at the last place inside a word a line may end at when it has
+    /// to: where it ends when what comes next doesn't fit.
+    prev_boundary: Option<SavedBoundary>,
+    emergency_boundary: Option<SavedBoundary>,
+    /// The floats met, `(float_index, item_index)`: those placed beside
+    /// the line, and those that go below it.
+    beside_floats: Vec<(usize, usize)>,
+    below_floats: Vec<(usize, usize)>,
+    /// The item it is at, and the cluster of that item when not its first.
+    item_idx: usize,
+    cluster_start: Option<ClusterPosition>,
+    /// The first cluster left stopped a stretch: it is taken on its own.
+    on_its_own: bool,
+    /// Whether plain clusters are taken a stretch at a time.
+    stretches: bool,
+    styles: StyleCursor<'a>,
+    /// How many clusters were taken on their own.
+    singly: &'a mut usize,
+    /// Set when a cluster of a stretch ends about where the room does.
+    #[cfg_attr(not(debug_assertions), expect(dead_code, reason = "set when checked"))]
+    near_room: &'a mut bool,
+}
+
+/// How a line being tried ends before its items do.
+enum LineEnd {
+    /// At a place kept as the line went past it.
+    At(SavedBoundary),
+    /// After a forced break: where the next line starts, and the run and
+    /// the brush of the break.
+    Forced {
+        token: InlineBreakToken,
+        newline: (usize, u32),
+    },
+}
+
+/// The text item a line is taking clusters of.
+struct TextItem {
+    run_index: usize,
+    bidi_level: u8,
+    spacing: RunSpacing,
+    /// Where its run's clusters end.
+    end: ClusterPosition,
+}
+
+/// What became of a stretch a line didn't end in.
+enum StretchTaken<'a> {
+    /// Taken, in the item it started in: the clusters left of that item.
+    InItem(Clusters<'a>),
+    /// Taken, on into the items after: the line is at another item.
+    PastItem,
+    /// It doesn't fit and the line has nowhere to end: nothing is taken,
+    /// and the cluster it started with is taken on its own.
+    Overflows,
+}
+
+impl LineTrial<'_> {
+    /// How far the line's advance may go in `room`.
+    #[inline]
+    fn max_advance_for(&self, room: f32) -> f32 {
+        if self.args.room.is_some() {
+            room + BREAK_TOLERANCE - self.indent
+        } else {
+            f32::MAX
+        }
+    }
+
+    /// On to the item after the one it is at.
+    #[inline]
+    fn next_item(&mut self) {
+        self.item_idx = self.item_idx.saturating_add(1);
+        self.cluster_start = None;
+    }
+
+    /// What comes next doesn't fit: the line ends at the last line break
+    /// opportunity it went past, or with none at the last place inside a
+    /// word; with neither it goes on, and overflows (Blink's
+    /// `LineBreaker::HandleOverflow` rewinds to such a place).
+    ///
+    /// This is the one place it is said where such a line ends.
+    #[inline]
+    fn end_before_overflow(&mut self) -> ControlFlow<LineEnd> {
+        match self
+            .prev_boundary
+            .take()
+            .or_else(|| self.emergency_boundary.take())
+        {
+            Some(saved) => ControlFlow::Break(LineEnd::At(saved)),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    /// A float (Blink's `LineBreaker::HandleFloat`): beside the line when
+    /// it is to be placed and fits there, with no float before it gone
+    /// below; below the line otherwise.
+    #[inline]
+    fn handle_float(&mut self, index: usize, bidi_level: u8) {
+        if let Some(ft) = &self.args.floats
+            && ft.places
+            && !ft.placed[index]
+        {
+            let size = ft.widths[index].max(0.0);
+            if self.below_floats.is_empty()
+                && !ft.skipped.contains(&index)
+                && self.state.advance + size <= self.remaining_room + BREAK_TOLERANCE
+            {
+                self.remaining_room -= size;
+                self.max_advance = self.max_advance_for(self.remaining_room);
+                self.beside_floats.push((index, self.item_idx));
+            } else {
+                self.below_floats.push((index, self.item_idx));
+            }
+        }
+        self.state.slices.push(CommittedSlice::Float { bidi_level });
+        self.next_item();
+    }
+
+    /// An inline element's edge, taken as `slice` (Blink's
+    /// `LineBreaker::HandleOpenTag` and `HandleCloseTag`): a line ends
+    /// before one that doesn't fit, if it has where to.
+    #[inline]
+    fn handle_edge(&mut self, slice: CommittedSlice) -> ControlFlow<LineEnd> {
+        let CommittedSlice::Edge { width, .. } = slice else {
+            return ControlFlow::Continue(());
+        };
+        let next_x = self.state.advance + width;
+        if next_x > self.max_advance {
+            self.end_before_overflow()?;
+        }
+        self.state.advance = next_x;
+        self.state.slices.push(slice);
+        self.next_item();
+        ControlFlow::Continue(())
     }
 }
 
