@@ -1,7 +1,7 @@
 # RFC 0161：行內內容的準備
 
 - 開始日期：2026-12-05
-- 狀態：🚧 已排程：2026-12-05（第 5 段的 5c）
+- 狀態：🚧 已排程：2026-12-05（第 5 段的 5d）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -216,6 +216,8 @@ run 切在哪裡（5c）：一個 cluster 的開頭離它那一段的開頭超�
 
 位置不要求 cluster 把文字切滿：找不到任何字型的字元（字型還在下載）沒有 cluster，也不在任何 run 裡。位置可以落在這種洞裡，指的是洞後面的第一個 cluster；run 的結尾是它的 byte 範圍的結尾，不一定等於下一個 run 的開頭。依賴的前提只有：cluster 照 byte 的順序、互不重疊，每個 run 的 cluster 在 run 自己的 byte 範圍裡，run 也照順序；debug build 每段文字 shaping 完檢查。5c 的 cluster 範圍「到下一個位移為止」因此要以 run 的結尾為界。
 
+怎麼讀（5c）：cluster 不存之後，逐個 cluster 讀要每次從紀錄推它的範圍、把它的幾筆寬度相加，比有 cluster 的表時貴；Blink 的存法是配著它的讀法的，所以讀法也照它（「已決定的事項」第 23–25 條）。每筆紀錄一個「整段文字到它為止的寬度」的位置表（`f64`），第一次斷行或量寬度時建、留在 shaped text 上。沒有 `letter-spacing`、`word-spacing` 的一般文字，連續的「簡單的 run」（每筆都有 glyph、寬度不是負的也不是非有限的、沒有 tab、強制換行、soft hyphen、inline object）當成一段：整段放得下就比一次，放不下在表上二分找寬度用完的地方，退到 cluster 的開頭、跳過行尾掛出去的空白，再從那裡往回掃文字的旗標 byte 找最後一個斷行機會和它之後最後一個字中間可以斷的地方。量 max-content 寬度讀同一張表、用同一個算式；一行的一片文字的寬度也是表上兩個位置相減。其他的 run（和有 spacing 的）照舊逐個 cluster 走，走到下一個簡單 run 的開頭為止。min-content 寬度還是逐個 cluster（每個斷行機會都要停）。
+
 換的過程：每一步把一張表對所有文字換掉，debug build 同時建舊的表、建好時整份比對（「已決定的事項」第 19 條）；整段換完、檢查都過了才把舊的表和建它的程式拿掉。既有的交叉檢查（用到字詞快取的段落整段再 shaping 一次、段落快取命中時重新 shaping）留著，比的是新的形狀。
 
 **三、簡單的行怎麼找行尾**（第 4 段第二步）
@@ -338,13 +340,19 @@ Blink（2026-12-06 核對 `fragment_item.h` 和 `shape_result_view.h`）：`Frag
 21. （2026-12-06）每個字元的旗標（grapheme 的開頭、斷行機會、空白、強制換行、tab、soft hyphen、inline object、可忽略、emoji）存成一個陣列，文字的每個 byte 對一個旗標 byte（只有字元開頭的那一格有意義）。不選第 17、18 條原本寫的「每個 byte 一個 bit 的三份加排好序的特別字元」：每個文字 byte 約 0.4 而不是 1 byte（合計 Latin 8.5 對 9、中文 9 對 11 byte／字元），但排成行最熱的迴圈每個 cluster 要讀四五個旗標，那樣是三四次讀取加一個清單的游標，建的時候每個字元要對三個陣列各設 bit；一個 byte 是一次讀、一次寫，程式也簡單。兩者都比現在的 12 byte 小一個量級。存法包在一個型別後面，之後要換只動它。script 和 level 照舊改成跟著 run。UAX #29 的 word 開頭（第 9 個旗標）放不進那個 byte，另外存成排好序的位移：只有要求時才算，排版不要求。
 22. （2026-12-06）5c 拿掉 cluster 的紀錄之後，cluster 的旗標（空白、word separator、tab、強制換行、soft hyphen、inline object、可忽略、是不是 grapheme 的結尾）讀的時候從文字的旗標 byte 推，不另外存。旗標 byte 重新編碼：5 個 bit（grapheme 的開頭、斷行機會、空白、可忽略、emoji）加 3 bit 的種類（空白、NBSP、tab、強制換行、soft hyphen、inline object，一個字元只會是其中一種）；「空白」和「可忽略」兩個 bit 在字元的每個 byte 都有，cluster 的「全部字元都是」就是它的 byte 全部都有，不必知道字元的邊界。不選每個 glyph 旁邊多存一個旗標 byte（glyph 一筆變 9 byte、字詞快取多複製一個陣列，讀一律一格）：單一 byte 的 cluster 兩者一樣是讀一格，多個 byte 的多半第一格就決定；這也是「cluster 不另外存」的本意，Blink 是讀文字判斷。代價是中文和印地文每個 cluster 可能多讀一兩格，5c 做完用 blink-perf 的六頁量，不划算再退到另外存，改動只在讀的那一層。同時定的兩件：位置的提示改成「第幾個 run、run 裡第幾個 glyph」各 16 bit（位置維持 8 byte，驗證提示不必找 run）；run 超過 16383 byte 或 65535 個 glyph 就切開，在 shaping 完、收成 run 時切（Blink 的 `ShapeResult` 也是 commit glyph 時切）。
 23. （2026-12-06）5c 先以未完成的狀態 commit，留不留等一個實驗。5c 的存法和 Blink 的幾乎一樣，但讀法還是「每個 cluster 走一遍、每次重新加總」，cluster 不存之後這樣讀比 5b 貴：`ArabicLineLayout` 慢 13–15%、`hindi-line-layout` 慢 9–10%（TipTap 快 2.8%、renderer 少 20 MB、`line-layout` 快 3%）。Blink 不這樣讀：整個 item 放得下就比一次存好的寬度，放不下才用每個字元的位置表二分。實驗只做沒有 spacing 的一般文字的這兩件事（原型，夠量就好），量 blink-perf 的六頁、Editor-TipTap、TodoMVC-Preact-Complex-DOM 和記憶體，特別看只排一次的文字有沒有賺；賺得到就把 5c 收尾、把新的讀法排成一步，賺不到就退回 5b 的存法。不選的：先加「run 存總寬、寬度逐 glyph 加」再把 5c 收尾（預估只收回一半的退步，float 的結果會和 5b 差到最後一個 bit，而且新的讀法不成的話收尾的工夫白做）；照現在這版收尾（帶著退步落地）；直接丟掉 5c（走不到 Blink 的讀法，多 20 MB）。
+24. （2026-12-06）第 23 條的實驗做完（數字在 `progress.md`）：照 Blink 的讀法，5c 的退步收得回來（blink-perf 六頁對 5b 幾何平均 −3.6%，`ArabicLineLayout` +2.1%、`hindi-line-layout` −2.3%、`line-layout` +22.3%），只排一次的文字也賺（Editor-TipTap −9.0%、renderer 少 27 MB）。所以 5c 留著，新的讀法併進 5c 正式做：沒有 spacing 的一般文字，整段放得下就比一次寬度，放不下在每筆紀錄的累計寬度上二分，再從那裡往回找最後一個斷行機會；連續的 run 當成一段。順序是先把新讀法正式做完，再一起補 5c 的測試和 mutation test（5c 後面幾輪加的讀法有一部分會被取代）。**接受寬度和 5b 差到最後幾個 bit**：累計寬度相減和逐個 cluster 相加的加法順序不同；斷行的判斷本來就有 1/64 px 的容許值，debug build 的比對改成用容許值。不選的：先改成定點數（沒有差異、累計位置還能併進 8 byte 的紀錄裡，但三個 crate 的寬度型別都要動；記在「之後的可能」）；位置表只用來決定斷在哪、行寬照舊的順序再加一次（bit 不變，但每行要把紀錄再加一遍，沒量）；丟掉原型照原樣收 5c，或停在 5b。這份 RFC 不再往下追新的優化：印地文和阿拉伯文建行的成本（每個字型的 run 一個 fragment，Blink 是一個 item 一個）、`latin-ebook` 沒走字詞快取，都記在「之後的可能」。
+25. （2026-12-06）新讀法正式做的時候定的三件事。**位置表用 `f64`、整段文字一張**：先做的是「run 裡用 `f32` 累計、每個 run 另記一個 `f64` 的起點」（表小一半），但長的 run 後面的行寬帶著前面每個 glyph 的捨入誤差：80 個等寬的字剛好塞滿的一行，在文字後面可能變成塞不下（新的測試抓到）。`f64` 的表上兩個位置相減是那一段寬度精確的和、只捨入一次，和它在文字的哪裡無關。成本是每筆紀錄 8 byte（紀錄本身也是 8 byte），只有斷過行或量過寬度的文字才有；定點數可以把它併進紀錄，記在「之後的可能」。**量 max-content 寬度讀同一張表**：它原本逐個 cluster 用 `f32` 加，誤差隨 cluster 的個數累積，和斷行從表上讀的行寬（精確的和）在很長的一行上會差超過斷行的容許值（1/64 px），由內容決定寬度的盒子就放不下自己那一行；改成問同一個算式（`plain_advance`）。正式量的時候看到這一項在 Editor-TipTap 上約 0.9 ms（`progress.md`），沒有再動，便宜的做法記在「之後的可能」。兩邊分段的條件不完全是同一段程式，分得不一樣時還是差幾個 bit，記在 `docs/test-gaps.md`。**debug build 比對的容許值照加法的次數算**（`sums_apart`：次數乘上最後一個 bit），不是固定的 1/64 px：固定的值在長的行上不夠、在短的行上太鬆；有 cluster 的結尾落在行寬的這個範圍裡時那一行不比。不選的：行寬照舊的順序再加一次（每行多走一遍紀錄）；max-content 照舊逐個加、斷行時多給容許值（斷行的容許值會跟著行的長度變）。
 
 ## 待決定
 
-- 5c 留不留、斷行的新讀法做不做：等「已決定的事項」第 23 條的實驗。
+（目前沒有。）
 
 ## 之後的可能
 
+- 量 max-content 寬度不問位置表，改成在一段裡用 `f64` 累計、一段結束時捨入一次：和表上相減的差不到 `f32` 的一個 bit，不必每段找一次 run 和紀錄的範圍（Editor-TipTap 約 0.9 ms）。`plain_advance` 可以拿掉。
+- 寬度改成定點數（Blink 的 `TextRunLayoutUnit`）：加法和順序無關，累計寬度相減就和逐個相加完全相等；每筆 glyph 紀錄可以改存它在 run 裡的累計位置，位置表不必另外一張。`text`、`layout`、`paint` 的寬度型別都要動。
+- 一行裡同一個 item 的文字一個 fragment（Blink 的 `ShapeResultView` 有幾個字型的 run 都是一個）：現在每個字型的 run 一片，一個字一個 run 的文字（字型 fallback 的阿拉伯文、印地文）建行的成本照 run 的個數算；`hindi-line-layout` 比 Chrome 慢約 1.7 倍。
+- `latin-ebook` 比 Chrome 慢約 2 倍：它的文字沒走字詞快取。
 - taffy 的 flex 在兩個寬度各排一次 item 的原因。
 - 文字 fragment 剩下的計數：paint 每個 fragment 把字型和 variations 各複製一次進 display list（`DrawGlyphs` 自己拿一份）；每一行的行尾拿一份樣式；fragment 自己的那一個（「已決定的事項」第 13 條）。
 - 只要 atomic inline 的位置時不建文字 fragment（`InlineContent::atomics_placed`，atomic inline 往上交 out-of-flow 的 box 時才走到）。

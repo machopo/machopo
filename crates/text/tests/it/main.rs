@@ -13,6 +13,7 @@ mod line;
 mod shape_cache;
 mod shape_read;
 mod shape_records;
+mod shape_stretch;
 mod shape_words;
 mod shape_words_space;
 mod shaping_golden;

@@ -282,6 +282,15 @@ impl TextAnalysis {
         self.every(bytes, FLAG_DEFAULT_IGNORABLE)
     }
 
+    /// Whether no character in `bytes` of the text may be a tab, a forced
+    /// break, a soft hyphen or an inline object.
+    #[inline]
+    pub(crate) fn none_on_its_own(&self, bytes: Range<usize>) -> bool {
+        self.flags
+            .get(bytes)
+            .is_some_and(|flags| flags.iter().all(|of| !of.may_be_on_its_own()))
+    }
+
     /// Whether every byte of `bytes` has `flag`, which a character's bytes
     /// all have or all lack.
     #[inline]

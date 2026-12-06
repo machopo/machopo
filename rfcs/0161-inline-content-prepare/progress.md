@@ -15,7 +15,7 @@
 | 4d. 真的排版時不必要的內容寬度 | ✅ | 2026-12-06 |
 | 5a. 位置換成文字位移 | ✅ | 2026-12-06 |
 | 5b. 分析的結果不建每個字元一筆 | ✅ | 2026-12-06 |
-| 5c. glyph 一筆 8 byte、cluster 不另外存 | 🚧 未完成（留不留等斷行讀法的實驗，「已決定的事項」第 23 條） | |
+| 5c. glyph 一筆 8 byte、cluster 不另外存；斷行讀位置表 | ✅ | 2026-12-06 |
 | 5d. text node 的字元表照範圍存 | | |
 | 5e. 收尾：拿掉舊的表；整套量測 | | |
 
@@ -469,12 +469,7 @@ TipTap 的計時前一次量（同樣的程式，只差 `grapheme_end` 的寫法
 
 ### 第 5 段 5c：glyph 一筆 8 byte、cluster 不另外存（2026-12-06，Linux x86_64）
 
-**這一步還沒做完，先 commit 起來**（「已決定的事項」第 23 條）：存法做完了，讀法只改了一半，複雜文字的兩頁比 5b 慢；留不留要等「斷行不逐個 cluster 走」的實驗。還沒做的：
-
-- 後面幾輪加的讀法沒有專門的測試，也沒有 mutant：`ShapedText::stretch`、`byte_range`、`advance_kept`（正反向、三筆以上的 cluster、沒有 glyph 的 cluster）、`places` 在一個 run 裡的快路和 `glyph_in`、`Clusters::first`／`pass`／`position`／`plain`、`PlainCluster::position`、`ClusterPosition` 包成一個 word。這些現在只有既有的測試和 debug build 的比對走到。
-- `mutants-5c.toml` 是第二版的：下面寫的 116 條是那一版跑的，之後 `shape/read.rs` 改了很多，多條的 `from` 已經對不上，要整份重對、重跑。
-- 最後一版沒有正式量（下面的 TipTap、Preact 和記憶體是第二版的；blink-perf 是單次）。
-- reftest 和相關的 WPT 目錄在最後一版上還沒跑；`crates/text/README.md`、`docs/architecture.md`、`docs/testing.md` 寫的是第二版（位置是一個 word、run 裡的快路、`stretch` 還沒寫進去）。
+這一步分兩次 commit：存法先以未完成的狀態 commit（`3c7cb5da`，「已決定的事項」第 23 條），讀法、後面幾輪的測試和整份 mutation test 在下面的「5c：斷行讀位置表」做完。這一節是存法那一次的紀錄。
 
 `ShapedText` 不再有每個 cluster 一筆 24 byte 的 `ShapedCluster` 和每個 glyph 一筆 16 byte 的 `ShapedGlyph`：
 
@@ -534,7 +529,7 @@ blink-perf 的 `layout/` 六頁（單次，`one_page.py`；runs/s 越大越快�
 
 **mutation test**（`mutants-5c.toml`，116 條）：全部抓到（一部分是 debug build 的比對抓的）。第一次跑 117 條漏 16 條、1 條規格寫錯編不過；都補了測試之後重跑那 17 條全抓到：重新 shaping 之後 run 的最後一個 glyph；一個字第二個字型那一段的位移編號；太長的字的切點（從文字開頭算、從 scratch 的第一個 glyph 算，兩條）；放棄逐字 shaping 時留下的位移；位置的提示指著 cluster 的第二筆、指著 run 的第一筆但前一個 run 還沒結束（兩條）、落在 run 最後一個 cluster 中間時要換到下一個 run；tab 加別的字元不是 tab；沒有位移時從右邊給 glyph（原本的測試文字剛好是迴文）；從右邊給時位移從哪裡開始；從左邊給時第二個以後的位移；`plain_clusters` 給的提示；grapheme 的結尾遇到「自己是開頭的可忽略字元」。拿掉 1 條等價的（「下一個 run 就是後面那個，不管它有沒有紀錄」：run 都有紀錄）。沒放進清單的等價變異：複製字的紀錄時「字自己沒有切點」這個條件（放得下就一定沒有，拿掉了、改成 debug 的檢查）；`plain_clusters` 先用一次比較濾掉大部分 cluster 的那個條件（拿掉結果相同、只是慢）；從後面走時記住的 run（只是少找幾步）。
 
-**第二版之後的幾輪**（為了 blink-perf；都還沒有專門的測試）：
+**第二版之後的幾輪**（為了 blink-perf；測試和 mutant 在「5c：斷行讀位置表」補的）：
 
 - `ClusterPosition` 包成一個 `u64`（byte 低 32 bit、第幾個 run 16 bit、run 裡第幾筆 16 bit），傳遞和比較是一個暫存器。
 - 一段 cluster 的頭尾在同一個 run 裡時（`places`），兩端直接在那個 run 裡用提示找（`glyph_in`），不先找 run；其餘走原本的路。
@@ -545,4 +540,89 @@ blink-perf 的 `layout/` 六頁（單次，`one_page.py`；runs/s 越大越快�
 
 **量法的發現**：這台機器（AMD Ryzen AI 9 HX 370，`perf_event_paranoid=2`）上 `cycles:u`／`instructions:u` 的取樣有 skid，停頓會記到不相干的函式（同樣的程式、同樣的呼叫次數，兩版看起來差幾倍），IBS 開不了；照它追了幾個錯的假設（NaN／denormal、cache miss、store forwarding）。準的是 branch record（`perf record -j any,u -e branches:u`）：從紀錄算每個函式實際跑的程式碼量和每個分支的預測失誤，兩版之間用一組沒變的函式正規化。
 
-**做過的檢查**（最後一版）：`cargo test -p text -p layout`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`cargo fmt`、`sanity.py` 的七項通過。reftest、WPT、mutation test 還沒在這一版上跑。
+**做過的檢查**（存法那一次）：`cargo test -p text -p layout`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`cargo fmt`、`sanity.py` 的七項通過。reftest、WPT 和最後的 mutation test 在「5c：斷行讀位置表」。
+
+### 第 5 段 5c 之後的實驗：斷行不逐個 cluster 走（2026-12-06，Linux x86_64）
+
+「已決定的事項」第 23 條的實驗。原型沒有 commit（正式版在下一節），疊在未完成的 5c（`3c7cb5da`）上：
+
+- **位置表**：每筆紀錄一個「整段文字到它為止的寬度」（`f64`），和每個 run「從它起第一個不簡單的 run」；一段文字第一次斷行時才建（`OnceLock`）。簡單的 run：沒有 tab、強制換行、soft hyphen、inline object，每筆都有 glyph，寬度不是負的，緊接在前一個 run 後面。
+- **`Clusters::plain_fit`**：沒有 spacing 的一般文字，整段放得下就比一次寬度；放不下就在位置表上二分找第一個放不下的 cluster（行尾會懸掛的空白跳過），再從那裡往回掃文字的旗標 byte 找最後一個斷行機會（`overflow-wrap` 時連同最後一個字中間的位置；`break-spaces` 時空白後面也是機會）。不是簡單的 run 照舊逐個 cluster 走。
+- **一段可以跨 run**：連續的文字 item（run 一個接一個、都沒有 spacing）在同一個樣式裡當成一段讀，行的狀態再一個 run 一個 run 收進去（Blink 斷行的單位是 inline item，一個 item 有幾個字型的 run 都一樣）。哪些 item 連在一起算一次、留著。
+- 建行時一片文字的寬度，位置表建好了就直接相減。
+
+debug build 把新讀法和逐個 cluster 走的結果逐行比對；寬度的加法順序不同，所以數字允許差千分之一。`cargo test -p text -p layout -p paint` 通過（沒有一個比對確切數字的既有測試因此失敗）。reftest、WPT 沒跑。
+
+**量測**（都對 5b 的 `ef4f3615`）：
+
+| | 5b | 5c 加原型 | |
+| --- | ---: | ---: | ---: |
+| `ArabicLineLayout`（`bench.py blink-perf --pages … --against ef4f3615 --runs 5`，runs/s，中位數和四分位） | 875.9（874.2–877.8） | 894.0（891.9–897.0） | 快 2.1% |
+| `hindi-line-layout`（runs/s） | 1492.7（1489.4–1496.8） | 1458.3（1453.8–1464.1） | 慢 2.3% |
+| `line-layout`（runs/s） | 1375.6（1372.6–1378.2） | 1681.9（1676.9–1688.9） | 快 22.3% |
+| `japanese-kokoro-insert`（ms） | 26.5（26.4–26.6） | 25.7（25.7–25.8） | −3.0% |
+| `latin-ebook`（ms） | 91.1（90.7–91.5） | 87.8（87.3–88.2） | −3.6% |
+| `character_fallback`（ms） | 4.5（4.0–5.2） | 4.7（4.2–5.1） | +4.4%（在雜訊裡） |
+| Editor-TipTap（`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against ef4f3615 --runs 9`，ms） | 56.0（55.6–56.3） | 51.0（50.8–51.4） | −9.0% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.7（14.4–15.0） | 14.8（14.6–15.2） | +0.7%（在雜訊裡） |
+| Editor-TipTap 的 renderer 記憶體尖峰 | 295 MB | 268 MB | −27 MB |
+
+六頁時間的幾何平均 −3.6%。TipTap 的 −9.0% 包含 5c 後面幾輪（第二版量到的是 −2.8%），不全是原型的。
+
+**中間的兩版**（單次，`one_page.py`）說明哪一部分管哪一種文字：
+
+| | 5c | 只在一個 run 裡讀 | 跨 run，每行把後面的 item 掃一遍 | 跨 run，連在一起的 item 算一次 |
+| --- | ---: | ---: | ---: | ---: |
+| `line-layout`（runs/s） | 1405 | 1718 | 1595 | 1656 |
+| `ArabicLineLayout`（runs/s） | 736–752 | 788 | 710 | 871 |
+| `hindi-line-layout`（runs/s） | 1347 | 1316 | 1416 | 1431 |
+
+拉丁文的長段落靠二分；一個字一個 run 的文字靠「一段跨 run」——只在一個 run 裡讀時，五六筆紀錄的 run 的固定成本比直接走還多。`ArabicLineLayout` 上 `try_line` 跑的程式碼量（branch record，正規化）從 5b 的 1252 降到約 330，全部 5146 → 4638；時間只打平，剩下的在建行：`materialize_line` 還是每個 run 一片（`break_lines` 931 → 1154）。
+
+**當時沒有回答的**（後來的答案在「已決定的事項」第 24、25 條）：寬度和 5b 差到最後幾個 bit 這件事要怎麼處理（接受）；位置表每筆 8 byte 在很長的文字上的成本（TipTap 看不出來，沒有另外量）；寬度是負的 glyph、有 spacing 的文字都還走舊路（照舊）。
+
+### 第 5 段 5c：斷行讀位置表（2026-12-06，Linux x86_64）
+
+上一節的原型重寫成正式的（「已決定的事項」第 24、25 條），連同 5c 後面幾輪讀法欠的測試和 mutant 一起收尾。只動 `text` 和 `layout`：
+
+- `text` 的 `shape/positions.rs`（新檔）：位置表 `Positions`（每筆紀錄一個到它為止的寬度，`f64`；每個 run 記「從它起第一個不簡單的 run」和反過來的「下一個簡單的 run」），`Clusters::plain_stretch`（讀表）、`plain_stretch_walked`（不簡單的 run 逐個走，到下一個簡單 run 為止）、`plain_advance`（量 max-content）、`ShapedText::advance_between`（一片文字的寬度）。
+- `layout` 的 `inline.rs`：`try_line_by` 的一段普通 cluster 問 `plain_stretch`，一段跨過連續的文字 item（`text_items_end`）；`content_widths_by` 的 max-content 問 `plain_advance`；debug 比對改成位置完全相同、寬度在加法順序的範圍內（`text::sums_apart`）。
+
+**和原型不同的地方**：
+
+- **位置表的精度**。正式版先把表改成「run 裡 `f32` 累計、每個 run 一個 `f64` 的起點」（小一半），多個 run 的長文字測試在 debug 的內容寬度比對失敗（136659.89 對 136675.83）：長的 run 後面的寬度帶著前面每個 glyph 的捨入誤差。改回整段文字一張 `f64` 的表、一趟建完；非有限的寬度不加進去，那個 run 不算簡單。
+- **max-content 讀同一張表**（原型只改了斷行）。
+- **debug 比對的容許值**從固定的千分之一改成照加法次數算；有 cluster 的結尾落在行寬的這個範圍裡時那一行不比。
+- 寬度是負的、不是有限的、有不畫 glyph 的紀錄的 run 都不算簡單，各有測試。
+
+**測試**：`text` 的 `shape_stretch.rs`（新檔，17 個）：一段走到行寬為止、空白掛出去或佔位置、`overflow-wrap` 斷在字中間、一段跨過後面的 run、一行要另外處理的字元逐個走、讀表和逐個走在 8 種 Ahem 文字和三種自製字型（兩個 glyph 的 cluster、ligature、蓋住斷行機會的 ligature）上每個起點、每個行寬都相同（二十萬次以上的比對）、寬度是負的 run、沒有 glyph 的 run、設了寬度（tab）之後表作廢、一片文字是它的 cluster 當成一個讀（每個範圍、每個截止的 byte、正反向、有沒有 spacing）、cluster 裡 glyph 相加的順序、斷過行之後一片文字從表上讀、長文字後面的一段和開頭的一樣精確、非有限的寬度不影響後面的 run、範圍的 byte、`first`／`pass`／`position`、`plain` 從上次停的地方接。`layout` 的 `inline.rs` 單元測試 4 個（一段跨過後面的文字 item、哪些 item 連在一起、幾個 run 的 cluster 一次量、debug 比對只容許寬度的差），整合測試 `a_line_far_into_a_long_text_fits_what_the_first_does`（80×150 個等寬字、三種不是整數的字級，每行都剛好 80 個）、`long_text_that_fits_exactly_stays_on_one_line` 多一個每段方向一個 run 的片語。
+
+**mutation test**（`mutants-5c.toml`，246 條：存法那一次的 116 條、後面幾輪讀法的 38 條、位置表和新讀法的 70 條、`layout` 的 22 條）：全部抓到。第一次跑 247 條漏 5 條：
+
+- cluster 裡的幾筆從最後一筆加起：原本的測試字級下三筆的和剛好和順序無關，加了一個有關的字級，並檢查它真的有關。
+- 有「沒有 glyph 的紀錄」的 run 算簡單的：加了字型把字元拿掉、那個字元自己一個 run 的測試（一片文字的 `has_glyphs` 要是 false）。
+- 沒有 cluster 從那裡開始的 byte 拿到下一個 cluster 的紀錄：加了 ligature 蓋住一個斷行機會的字型（空白和後面的字是一個 cluster，那個字前面可以斷行、但沒有 cluster 從那裡開始）。
+- 往回找時「只留最後一個字中間可以斷的地方」的條件寫了兩次，拿掉一處另一處擋著：改成只算一次。
+- 等價，從清單拿掉：位置的提示指著沒有紀錄的 run 時不採用（byte 範圍不是空的 run 一定有紀錄，debug build 每段檢查）。
+
+沒放進清單的等價變異記在 `docs/test-gaps.md`（`record_at` 的三個早退、找到字中間的位置之後不再查紀錄、`glyph_in` 先驗證提示）；「run 沒有緊接在前一個後面就不算簡單」沒有測試（做不出洞），記在同一份的「能補、還沒補」。
+
+**做過的檢查**：`cargo test -p text -p layout -p paint -p renderer -p ui -p dom_api`、`cargo fmt --check`、`cargo clippy -p text -p layout --all-targets -- -D warnings`、`sanity.py` 的七項通過；`test.py reftest` 168 項、`test.py wpt` 的 `css/css-text css/css-fonts css/css-inline css/CSS2 css/css-text-decor css/css-overflow css/css-ui css/css-writing-modes css/css-pseudo css/selectors selection svg/text html/canvas css/css-sizing css/css-flexbox css/css-grid css/css-tables`（5548 個測試、63717 個檢查）沒有非預期的結果（debug build，每一行都經過兩種讀法的比對）。
+
+**量測**（對 5b 的 `ef4f3615`；`bench.py blink-perf --pages … --against ef4f3615 --runs 5`、`bench.py speedometer --suites Editor-TipTap,TodoMVC-Preact-Complex-DOM --against ef4f3615 --runs 9`，中位數和 95% 區間）：
+
+| | 5b | 5c | | 原型當時 |
+| --- | ---: | ---: | ---: | ---: |
+| `ArabicLineLayout`（runs/s） | 876.6（874.3–877.3） | 880.5（879.7–882.2） | 快 0.5% | 快 2.1% |
+| `hindi-line-layout`（runs/s） | 1500.5（1495.0–1504.1） | 1450.4（1445.5–1453.8） | 慢 3.3% | 慢 2.3% |
+| `line-layout`（runs/s） | 1372.8（1370.2–1374.8） | 1624.2（1623.3–1626.6） | 快 18.3% | 快 22.3% |
+| `japanese-kokoro-insert`（ms） | 26.4（26.3–26.5） | 27.0（26.9–27.1） | +2.3% | −3.0% |
+| `latin-ebook`（ms） | 91.2（90.9–91.4） | 86.5（86.1–86.8） | −5.2% | −3.6% |
+| `character_fallback`（ms） | 4.5（4.1–5.3） | 4.6（4.1–5.2） | +1.1%（在雜訊裡） | +4.4% |
+| Editor-TipTap（ms） | 56.0（55.5–56.2） | 52.7（52.2–52.9） | −6.0% | −9.0% |
+| TodoMVC-Preact-Complex-DOM（ms） | 14.9（14.6–15.1） | 14.9（14.6–15.3） | +0.3%（在雜訊裡） | +0.7% |
+| Editor-TipTap 的 renderer 記憶體尖峰 | 298 MB | 265 MB | −33 MB | −27 MB |
+
+六頁時間的幾何平均 −2.6%（原型 −3.6%）。
+
+**正式版比原型慢的部分**：TipTap 少賺 3 個百分點，日文那一頁由快 3% 變成慢 2.3%。查了一項：暫時關掉「max-content 讀位置表」（改回逐個 cluster 加）再量，TipTap 是 51.8（51.3–52.3，5 次；−7.3%），日文那一頁 26.8、印地文 1459（各 3 次，和沒關時在同一個範圍）。所以 TipTap 的差距約一半（0.9 ms）是 max-content 每一段多問一次位置表，日文和印地文的不是。為了長的行寬度一致留著（「已決定的事項」第 25 條），便宜的做法記在 RFC 的「之後的可能」。其餘的沒有再查：日文那一頁先前用 branch record 比過，正式版跑的程式碼比原型少，時間卻多，像是程式碼位置的影響（`bench.py` 的說明：同樣的程式兩次 build 在一頁上可以差到三分之一）。

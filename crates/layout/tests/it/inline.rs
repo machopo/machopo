@@ -377,6 +377,21 @@ fn tab_stops_are_the_block_containers() {
     assert_eq!(l[7].glyph_x, [-30.0, -10.0, 0.0]);
 }
 
+/// A line far into a long text has room for what the first has: what its
+/// glyphs come to doesn't depend on how much text is before them.
+#[test]
+fn a_line_far_into_a_long_text_fits_what_the_first_does() {
+    // Eighty glyphs come to the box's width, but for the last bits.
+    for (size, width) in [("7.3px", 584.0), ("9.1px", 728.0), ("13.333px", 1066.64)] {
+        let text = "X".repeat(80 * 150);
+        let laid = lay_out(&format!(
+            "<div style='font: {size}/1 Ahem; width: {width}px; word-break: break-all'>{text}</div>"
+        ));
+        let glyphs: Vec<usize> = lines(&laid).iter().map(|l| l.glyph_x.len()).collect();
+        assert_eq!(glyphs, [80; 150], "at {size}");
+    }
+}
+
 /// `word-break: break-all` breaks between any two characters,
 /// `overflow-wrap: anywhere` (and Chrome's `word-break: break-word`)
 /// where a word would overflow; `break-spaces` wraps preserved spaces

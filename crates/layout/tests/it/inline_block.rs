@@ -188,6 +188,34 @@ fn text_that_fits_exactly_stays_on_one_line() {
 }
 
 #[test]
+fn long_text_that_fits_exactly_stays_on_one_line() {
+    // The width a long text fits in is what its advances come to, however
+    // they are added up when it is measured and when its line is broken:
+    // in one run, and in a run for each stretch of a direction (the Hebrew
+    // letters have no glyph here, and are runs of their own all the same).
+    let phrases = [
+        "lorem ipsum, dolor sit amet ",
+        "lorem \u{5D0}\u{5D1}\u{5D2} ipsum, \u{5D3}\u{5D4} sit amet ",
+    ];
+    for phrase in phrases {
+        for size in ["13.333px", "16px", "17.3px", "11pt"] {
+            for words in [50, 400, 1500, 4000] {
+                let text = phrase.repeat(words / 5);
+                let laid = lay_out(&format!(
+                    "<div style='width: 10000000px'><span id=fit style='display: inline-block;
+                       font: {size} sans-serif'>{text}</span></div>"
+                ));
+                assert_eq!(
+                    laid.fragments["fit"].lines.len(),
+                    1,
+                    "{words} words of {phrase:?} at {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_flex_and_grid_containers() {
     let laid = lay_out(&format!(
         "{AHEM}<div>A<b id=flex style='display: inline-flex; margin: 0 10px'><i>XX</i><i>Y</i></b>Z</div>

@@ -21,9 +21,44 @@ use std::sync::Arc;
 
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
-    Attributes, Cluster, ClusterPosition, FamilyId, FontContext, GlyphSpan, PlainEnd, RunSpacing,
-    ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
+    Attributes, Cluster, ClusterPosition, FamilyId, FontContext, GlyphSpan, LineRoom, PlainEnd,
+    RunSpacing, ScaledMetrics, SelectedFont, ShapedText, reorder_visual,
 };
+
+/// For each of `items`, the last of the text items from it on whose runs
+/// follow one another with no spacing; empty when every item is its own.
+fn text_items_end(items: &[PreparedItem], shaped: &ShapedText) -> Vec<u32> {
+    let unspaced = |run: usize| {
+        shaped
+            .runs
+            .get(run)
+            .is_some_and(|of| of.letter_spacing == 0.0 && of.word_spacing == 0.0)
+    };
+    let goes_on = |index: usize| match (items.get(index), items.get(index.saturating_add(1))) {
+        (
+            Some(&PreparedItem::Text { run_index, .. }),
+            Some(&PreparedItem::Text {
+                run_index: next, ..
+            }),
+        ) => run_index.checked_add(1) == Some(next) && unspaced(run_index) && unspaced(next),
+        _ => false,
+    };
+    // Most contents are of one run of text after another box: nothing kept.
+    if !(0..items.len()).any(goes_on) {
+        return Vec::new();
+    }
+    let mut ends = vec![0_u32; items.len()];
+    let mut end = 0;
+    for index in (0..items.len()).rev() {
+        if !goes_on(index) {
+            end = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+        if let Some(of) = ends.get_mut(index) {
+            *of = end;
+        }
+    }
+    ends
+}
 
 /// How far past the available width a line may run before breaking (one Blink
 /// fixed-point layout unit, 1/64 px).
@@ -500,6 +535,53 @@ pub(crate) struct TrialLine {
     committed: CommittedLine,
 }
 
+#[cfg(debug_assertions)]
+impl TrialLine {
+    /// Whether it is `other` but for what advances come to, which adding
+    /// them up in another order leaves about the same: as far apart as
+    /// the additions for a cluster of each byte of the line's text may be.
+    fn is_about(&self, other: &Self) -> bool {
+        let count = self.committed.text_range.len();
+        let about = |a: f32, b: f32| {
+            a == b || (a - b).abs() <= text::sums_apart(a.abs().max(b.abs()), count)
+        };
+        let metrics = |of: &LineMetrics| {
+            [
+                of.line_height,
+                of.baseline,
+                of.offset,
+                of.indent,
+                of.advance,
+                of.hanging_advance,
+                of.hyphen_advance,
+                of.inline_min_coord,
+                of.inline_max_coord,
+                of.block_min_coord,
+                of.block_max_coord,
+            ]
+        };
+        let (line, of_other) = (&self.committed, &other.committed);
+        self.end_token == other.end_token
+            && self.height == other.height
+            && self.line_y_end == other.line_y_end
+            && about(self.content_advance, other.content_advance)
+            && self.remaining_room == other.remaining_room
+            && self.beside_floats == other.beside_floats
+            && self.below_floats == other.below_floats
+            && self.tab_overrides.len() == other.tab_overrides.len()
+            && std::iter::zip(&self.tab_overrides, &other.tab_overrides)
+                .all(|(a, b)| a.0 == b.0 && about(a.1, b.1))
+            && std::iter::zip(metrics(&line.metrics), metrics(&of_other.metrics))
+                .all(|(a, b)| about(a, b))
+            && line.break_reason == of_other.break_reason
+            && line.text_range == of_other.text_range
+            && line.slices == of_other.slices
+            && line.subtree_offsets == of_other.subtree_offsets
+            && line.break_run == of_other.break_run
+            && line.soft_hyphen_style == of_other.soft_hyphen_style
+    }
+}
+
 /// Intermediate logical line representation produced by `try_line` and turned
 /// into a [`LaidOutLine`] with visual coordinates in [`InlineLayout::finish_lines`].
 #[derive(Debug, PartialEq)]
@@ -670,6 +752,12 @@ pub(crate) struct InlineLayout {
     /// Each character's index into `span_styles`.
     char_styles: TextStyles,
     items: Vec<PreparedItem>,
+    /// For each item, the last of the text items from it on whose runs
+    /// follow one another with no spacing: what a stretch of plain clusters
+    /// may go on through (Blink's `LineBreaker` breaks an inline item,
+    /// which is of as many runs as its text has fonts). Empty when no text
+    /// item is followed by one of the next run.
+    text_items_end: Vec<u32>,
     base_level: u8,
     line_after_final_break: bool,
     /// Laid-out lines from the most recent breaking pass.
@@ -698,6 +786,7 @@ impl InlineLayout {
         let style_metrics =
             resolve_style_metrics(fonts, &span_styles, font_specs, &shaped, &run_metrics);
         let base_level = shaped.paragraph_level();
+        let text_items_end = text_items_end(&items, &shaped);
         Self {
             text,
             shaped,
@@ -706,6 +795,7 @@ impl InlineLayout {
             style_metrics,
             char_styles,
             items,
+            text_items_end,
             base_level,
             line_after_final_break,
             lines: Vec::new(),
@@ -816,9 +906,18 @@ impl InlineLayout {
         #[cfg(debug_assertions)]
         {
             let each = self.content_widths_by(indent, false, &mut 0);
+            // The widest line is read off where the glyphs of its
+            // stretches end, as breaking it reads them: its advances added
+            // up in another order, as far apart as the additions for a
+            // cluster of each byte of the text may be. The narrowest is
+            // added up a cluster at a time either way.
             let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+            let about = |a: f32, b: f32| {
+                same(a, b)
+                    || (a - b).abs() <= text::sums_apart(a.abs().max(b.abs()), self.text.len())
+            };
             debug_assert!(
-                same(widths.0, each.0) && same(widths.1, each.1),
+                same(widths.0, each.0) && about(widths.1, each.1),
                 "content widths of {:?}: {widths:?} with stretches of plain clusters taken at \
                  once, {each:?} a cluster at a time",
                 self.text
@@ -829,8 +928,8 @@ impl InlineLayout {
 
     /// [`Self::compute_content_widths`], taking the plain clusters of a
     /// style a stretch at a time (`plain`) or every cluster on its own: the
-    /// same additions in the same order, so the same widths. `singly` counts
-    /// the clusters taken on their own.
+    /// same widths, but for what the widest line's advances come to in the
+    /// last bits. `singly` counts the clusters taken on their own.
     fn content_widths_by(&self, indent: f32, plain: bool, singly: &mut usize) -> (f32, f32) {
         let mut min_width = 0.0_f32;
         let mut max_width = 0.0_f32;
@@ -887,6 +986,17 @@ impl InlineLayout {
             *running_min = 0.0;
             *running_max = 0.0;
         };
+
+        // The byte of the text the widest line is measured up to: what
+        // the clusters before it come to is in `running_max` already.
+        //
+        // A line is broken by where the glyphs of a stretch end, and what
+        // that comes to is the advances added up in another order than one
+        // at a time: over a long line the two drift apart by more than a
+        // line is let run past its room. The width a text is given to fit
+        // in has to be the one its line is found to fit, so the widest
+        // line reads the same stretches the same way.
+        let mut measured_until = 0;
 
         let mut styles = self.char_styles.cursor();
         for (item_idx, item) in self.items.iter().enumerate() {
@@ -987,6 +1097,26 @@ impl InlineLayout {
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
                             let mut after_space = prev_was_break_space;
+                            if at.byte() >= measured_until {
+                                // The stretch a line takes from here.
+                                let last_item = self
+                                    .text_items_end
+                                    .get(item_idx)
+                                    .map_or(item_idx, |&end| (end as usize).max(item_idx));
+                                let measured = if last_item == item_idx {
+                                    rest.plain_advance(&self.text, styles.end(), running_max)
+                                } else {
+                                    let last_run = run_index
+                                        .saturating_add(last_item.saturating_sub(item_idx));
+                                    self.shaped
+                                        .clusters(at..self.shaped.runs[last_run].clusters().end)
+                                        .plain_advance(&self.text, styles.end(), running_max)
+                                };
+                                if let Some((until, advance)) = measured {
+                                    running_max = advance;
+                                    measured_until = until;
+                                }
+                            }
                             let end = rest.plain(&self.text, styles.end(), |cluster| {
                                 if cluster.breaks_before
                                     || (cluster.is_grapheme_start && (after_space || anywhere))
@@ -1002,7 +1132,9 @@ impl InlineLayout {
                                 // room, and a line may start after it.
                                 after_space = cluster.is_space && break_spaces;
                                 running_min += cluster.advance;
-                                running_max += cluster.advance;
+                                if cluster.byte() >= measured_until {
+                                    running_max += cluster.advance;
+                                }
                                 if can_hang && cluster.is_space && !break_spaces {
                                     running_hanging += cluster.advance;
                                     hangs_conditionally = true;
@@ -1091,7 +1223,9 @@ impl InlineLayout {
                         } else {
                             let a = cluster.spaced_advance(spacing);
                             running_min += a;
-                            running_max += a;
+                            if cluster.byte_range().start >= measured_until {
+                                running_max += a;
+                            }
                             a
                         };
 
@@ -1131,13 +1265,21 @@ impl InlineLayout {
         start: InlineBreakToken,
         args: LineArgs<'_>,
     ) -> Option<TrialLine> {
-        let line = self.try_line_by(start, &args, true, &mut 0);
+        let mut near_room = false;
+        let line = self.try_line_by(start, &args, true, &mut 0, &mut near_room);
         #[cfg(debug_assertions)]
         {
-            let each = self.try_line_by(start, &args, false, &mut 0);
-            // Unequal lines that print alike have a NaN in the same place.
+            let each = self.try_line_by(start, &args, false, &mut 0, &mut false);
+            // A stretch read off where its glyphs end comes to its
+            // advances added up in another order: about the same line,
+            // unless a cluster ends about where the room does, which then
+            // may be on either side of it. Unequal lines that print alike
+            // have a NaN in the same place.
             debug_assert!(
-                line == each || format!("{line:?}") == format!("{each:?}"),
+                near_room
+                    || line == each
+                    || matches!((&line, &each), (Some(line), Some(each)) if line.is_about(each))
+                    || format!("{line:?}") == format!("{each:?}"),
                 "a line of {:?} from {start:?}: {line:?} with stretches of plain clusters taken \
                  at once, {each:?} a cluster at a time",
                 self.text
@@ -1148,13 +1290,21 @@ impl InlineLayout {
 
     /// [`Self::try_line`], taking the plain clusters of a style a stretch at
     /// a time (`plain`) or every cluster on its own: the same line either
-    /// way. `singly` counts the clusters taken on their own.
+    /// way, but for what its advances come to in the last bits. `singly`
+    /// counts the clusters taken on their own; `near_room` is set when a
+    /// cluster of a stretch ends about where the line's room does (only
+    /// where that is checked).
     fn try_line_by(
         &self,
         start: InlineBreakToken,
         args: &LineArgs<'_>,
         mut plain: bool,
         singly: &mut usize,
+        #[cfg_attr(
+            not(debug_assertions),
+            expect(unused_variables, reason = "set when checked")
+        )]
+        near_room: &mut bool,
     ) -> Option<TrialLine> {
         let indent = if start.is_first_line {
             args.indent
@@ -1192,6 +1342,9 @@ impl InlineLayout {
 
         let mut item_idx = start.item_index;
         let mut cluster_start = start.cluster_index;
+
+        // The first cluster left stopped a stretch: it is taken on its own.
+        let mut on_its_own = false;
 
         let mut styles = self.char_styles.cursor();
         'items: while item_idx < self.items.len() {
@@ -1473,9 +1626,6 @@ impl InlineLayout {
                     // The clusters left of the run: gone through in order,
                     // with none looked up by where it is.
                     let mut rest = self.shaped.clusters(start..clusters.end);
-                    // The first cluster left stopped a stretch: it is
-                    // taken on its own.
-                    let mut on_its_own = false;
 
                     while let Some(at) = rest.position() {
                         let ci = at;
@@ -1489,7 +1639,9 @@ impl InlineLayout {
                         // it stops fitting and the last place before that
                         // to end the line are looked for, and the line's
                         // state takes the stretch at once, not a cluster at
-                        // a time.
+                        // a time. It goes on through the text items that
+                        // follow in the style, as an inline item of Blink's
+                        // is of every font its text has.
                         if plain
                             && !std::mem::take(&mut on_its_own)
                             && unspaced
@@ -1498,71 +1650,53 @@ impl InlineLayout {
                             && !state.glue_next
                             && state.soft_hyphen == SoftHyphens::Break
                         {
-                            let break_spaces = style.break_spaces;
-                            let breaks_words = style.overflow_wrap != OverflowWrap::Normal;
-                            let mut advance = state.advance;
-                            let mut after_space = state.prev_was_break_space;
-                            // The last opportunity, and the last place
-                            // inside a word (`overflow-wrap`), with the
-                            // line's advance there.
-                            let mut last_break: Option<(ClusterPosition, f32)> = None;
-                            let mut last_in_word: Option<(ClusterPosition, f32)> = None;
+                            let last_item = self
+                                .text_items_end
+                                .get(item_idx)
+                                .map_or(item_idx, |&end| (end as usize).max(item_idx));
+                            let last_run =
+                                run_index.saturating_add(last_item.saturating_sub(item_idx));
                             // What is left after the stretch, if the line
                             // takes it.
-                            let mut after = rest.clone();
-                            let end = after.plain(&self.text, styles.end(), |cluster| {
-                                if cluster.breaks_before
-                                    || (cluster.is_grapheme_start && after_space)
-                                {
-                                    if advance != 0.0 {
-                                        last_break = Some((cluster.position(), advance));
-                                    }
-                                } else if breaks_words
-                                    && advance != 0.0
-                                    && cluster.is_grapheme_start
-                                {
-                                    last_in_word = Some((cluster.position(), advance));
-                                }
-                                let next = advance + cluster.advance;
-                                // A space past the end hangs, unless
-                                // `break-spaces` keeps it: then it
-                                // takes room, and a line may start
-                                // after it.
-                                let space = cluster.is_space;
-                                if next > max_advance && (!space || break_spaces) {
-                                    return false;
-                                }
-                                after_space = space && break_spaces;
-                                advance = next;
-                                true
-                            });
-                            let stop = after.position().unwrap_or(clusters.end);
-                            let token = |before: ClusterPosition| InlineBreakToken {
-                                item_index: item_idx,
-                                cluster_index: Some(before),
-                                is_after_forced_break: false,
-                                is_first_line: false,
-                                last_newline_style: None,
+                            let mut after = if last_item == item_idx {
+                                rest.clone()
+                            } else {
+                                self.shaped
+                                    .clusters(at..self.shaped.runs[last_run].clusters().end)
                             };
-                            if end == PlainEnd::Stopped {
-                                // It stopped fitting. The line ends at the
-                                // last opportunity, in the stretch or
-                                // before it; with none, inside a word, in
-                                // the stretch or before it.
-                                let (in_stretch, before_it) = if last_break.is_some() {
-                                    (last_break, None)
-                                } else if prev_boundary.is_some() {
-                                    (None, prev_boundary.take())
-                                } else if last_in_word.is_some() {
-                                    (last_in_word, None)
-                                } else {
-                                    (None, emergency_boundary.take())
-                                };
-                                let saved = match in_stretch {
-                                    Some((before, advance)) => {
+                            let found = after.plain_stretch(
+                                &self.text,
+                                styles.end(),
+                                LineRoom {
+                                    advance: state.advance,
+                                    max_advance,
+                                    after_space: state.prev_was_break_space,
+                                    break_spaces: style.break_spaces,
+                                    breaks_words: style.overflow_wrap != OverflowWrap::Normal,
+                                },
+                            );
+                            #[cfg(debug_assertions)]
+                            {
+                                *near_room |= found.near_room;
+                            }
+                            // The clusters up to `to` not taken yet, each
+                            // run's as its own slice, leaving the line at
+                            // `advance`.
+                            let (mut from, mut of_run) = (at, run_index);
+                            let mut take =
+                                |state: &mut LineBuildState, to: ClusterPosition, advance: f32| {
+                                    while from < to && of_run <= last_run {
+                                        let run_end = self.shaped.runs[of_run].clusters().end;
+                                        let PreparedItem::Text { bidi_level, .. } = self.items
+                                            [item_idx
+                                                .saturating_add(of_run.saturating_sub(run_index))]
+                                        else {
+                                            break;
+                                        };
+                                        let upto = if to < run_end { to } else { run_end };
                                         state.append_text_clusters(
-                                            run_index,
-                                            at..before,
+                                            of_run,
+                                            from..upto,
                                             advance,
                                             bidi_level,
                                             style_idx,
@@ -1570,6 +1704,37 @@ impl InlineLayout {
                                             &self.style_metrics,
                                             &self.run_metrics,
                                         );
+                                        from = upto;
+                                        if to >= run_end {
+                                            of_run = of_run.saturating_add(1);
+                                        }
+                                    }
+                                };
+                            let token = |before: text::StretchPlace| InlineBreakToken {
+                                item_index: item_idx
+                                    .saturating_add(before.run.saturating_sub(run_index)),
+                                cluster_index: Some(before.at),
+                                is_after_forced_break: false,
+                                is_first_line: false,
+                                last_newline_style: None,
+                            };
+                            if found.end == PlainEnd::Stopped {
+                                // It stopped fitting. The line ends at the
+                                // last opportunity, in the stretch or
+                                // before it; with none, inside a word, in
+                                // the stretch or before it.
+                                let (in_stretch, before_it) = if found.last_break.is_some() {
+                                    (found.last_break, None)
+                                } else if prev_boundary.is_some() {
+                                    (None, prev_boundary.take())
+                                } else if found.last_in_word.is_some() {
+                                    (found.last_in_word, None)
+                                } else {
+                                    (None, emergency_boundary.take())
+                                };
+                                let saved = match in_stretch {
+                                    Some(before) => {
+                                        take(&mut state, before.at, before.advance);
                                         Some(state.save(token(before), 0.0, None))
                                     }
                                     None => before_it,
@@ -1592,53 +1757,45 @@ impl InlineLayout {
                                 plain = false;
                             } else {
                                 // It fits: the line's state takes it, and
-                                // is kept as it is at the two places. A
-                                // place inside a word before the last
-                                // opportunity is never where the line ends.
-                                let in_word = last_in_word.filter(|&(word, _)| {
-                                    last_break.is_none_or(|(opportunity, _)| opportunity < word)
-                                });
-                                let mut from = at;
-                                for (mark, is_opportunity) in [(last_break, true), (in_word, false)]
+                                // is kept as it is at the two places.
+                                for (mark, is_opportunity) in
+                                    [(found.last_break, true), (found.last_in_word, false)]
                                 {
-                                    let Some((before, advance)) = mark else {
+                                    let Some(before) = mark else {
                                         continue;
                                     };
-                                    state.append_text_clusters(
-                                        run_index,
-                                        from..before,
-                                        advance,
-                                        bidi_level,
-                                        style_idx,
-                                        &self.span_styles,
-                                        &self.style_metrics,
-                                        &self.run_metrics,
-                                    );
+                                    take(&mut state, before.at, before.advance);
                                     let saved = Some(state.save(token(before), 0.0, None));
                                     if is_opportunity {
                                         prev_boundary = saved;
                                     } else {
                                         emergency_boundary = saved;
                                     }
-                                    from = before;
                                 }
-                                state.append_text_clusters(
-                                    run_index,
-                                    from..stop,
-                                    advance,
-                                    bidi_level,
-                                    style_idx,
-                                    &self.span_styles,
-                                    &self.style_metrics,
-                                    &self.run_metrics,
-                                );
-                                state.prev_was_break_space = after_space;
+                                let (stop, stop_run) = found.stop.unwrap_or((
+                                    self.shaped.runs[last_run].clusters().end,
+                                    last_run.saturating_add(1),
+                                ));
+                                take(&mut state, stop, found.advance);
+                                state.prev_was_break_space = found.after_space;
                                 // The cluster the stretch started with is
                                 // in this style, so it only stops there
                                 // for what that cluster is.
-                                on_its_own = end == PlainEnd::NotPlain || stop == at;
-                                rest = after;
-                                continue;
+                                on_its_own = found.end == PlainEnd::NotPlain || stop == at;
+                                if last_item == item_idx {
+                                    rest = after;
+                                    continue;
+                                }
+                                // On from the item it stopped in.
+                                if stop_run > last_run {
+                                    item_idx = last_item.saturating_add(1);
+                                    cluster_start = None;
+                                } else {
+                                    item_idx =
+                                        item_idx.saturating_add(stop_run.saturating_sub(run_index));
+                                    cluster_start = Some(stop);
+                                }
+                                continue 'items;
                             }
                         }
                         // What a cluster is read whole for.
@@ -2944,10 +3101,22 @@ mod tests {
         };
         let (mut at_once, mut each) = (0, 0);
         let line = layout
-            .try_line_by(InlineBreakToken::start(), &args, true, &mut at_once)
+            .try_line_by(
+                InlineBreakToken::start(),
+                &args,
+                true,
+                &mut at_once,
+                &mut false,
+            )
             .unwrap();
         let other = layout
-            .try_line_by(InlineBreakToken::start(), &args, false, &mut each)
+            .try_line_by(
+                InlineBreakToken::start(),
+                &args,
+                false,
+                &mut each,
+                &mut false,
+            )
             .unwrap();
         assert_eq!(line, other);
         (at_once, each, line.end_token)
@@ -3278,6 +3447,305 @@ mod tests {
             ((50.0, 80.0), 0, 8)
         );
         assert_eq!(widths("aa )bbbb", test_span(10.0)), ((80.0, 80.0), 0, 8));
+    }
+
+    /// Ahem in one style, shaped at 20px where `big` says, with the letter
+    /// and word spacing of `spaced`, and at 10px elsewhere: a run and an
+    /// item of text for each stretch of a size.
+    fn sized(
+        text: &str,
+        big: impl Fn(char) -> bool,
+        spaced: (f32, f32),
+        span: SpanStyle,
+    ) -> InlineLayout {
+        let mut fonts = FontContext::new_test_fonts();
+        let ahem = fonts.resolve_families_direct(&[FontFamily::named("Ahem")]);
+        let shape_styles = [
+            ShapeStyle::new(&ahem, 10.0),
+            ShapeStyle {
+                letter_spacing: spaced.0,
+                word_spacing: spaced.1,
+                ..ShapeStyle::new(&ahem, 20.0)
+            },
+        ];
+        let sizes: Vec<u32> = text.chars().map(|ch| u32::from(big(ch))).collect();
+        let shaped = ShapeContext::new().shape(
+            &mut fonts,
+            &ShapeInput {
+                text,
+                styles: &shape_styles,
+                char_style_indices: &sizes,
+                out_of_flow_boxes: &[],
+                scale: 1.0,
+                analysis: AnalysisOptions::default(),
+                produce_unsafe_to_concat: false,
+            },
+        );
+        let items: Vec<PreparedItem> = shaped
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(run_index, run)| PreparedItem::Text {
+                run_index,
+                bidi_level: run.bidi_level,
+            })
+            .collect();
+        let spec = SpanFontSpec {
+            families: &ahem,
+            attrs: Attributes::default(),
+            variations: &[],
+        };
+        InlineLayout::new(
+            &mut fonts,
+            text.to_owned(),
+            shaped,
+            vec![span],
+            &[spec],
+            TextStyles::default(),
+            items,
+            false,
+        )
+    }
+
+    /// The text of each line of `layout` broken in `room`.
+    fn lines_of(layout: &mut InlineLayout, room: f32) -> Vec<Range<usize>> {
+        break_all(layout, Some(room), 0.0, TextAlign::Start);
+        layout
+            .lines()
+            .iter()
+            .map(|line| line.text_range.clone())
+            .collect()
+    }
+
+    /// A stretch is of every run of text that follows in its style: a line
+    /// of several is taken at once, and ends in whichever its room does.
+    #[test]
+    fn a_stretch_goes_on_through_the_text_items_that_follow() {
+        let end = |layout: &InlineLayout, room| {
+            let (at_once, each, token) = singly(layout, room);
+            let cluster = token
+                .cluster_index
+                .map(|at| layout.shaped.index_for_testing(at));
+            (at_once, each, token.item_index, cluster)
+        };
+        // The words at 20px and the spaces at 10px: five runs.
+        let mut words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
+        assert_eq!(words.items.len(), 5);
+        assert_eq!(words.text_items_end, [4, 4, 4, 4, 4]);
+        assert_eq!(end(&words, None), (0, 8, 5, None));
+        assert_eq!(end(&words, Some(140.0)), (0, 8, 5, None));
+        // "ab " comes to 50 and `c` to 70; `d` ends past 75. The line ends
+        // before "cd", the third item's first cluster.
+        assert_eq!(end(&words, Some(75.0)), (0, 5, 2, Some(3)));
+        // Before "ef", past a space that hangs and is a run of its own.
+        assert_eq!(end(&words, Some(95.0)), (0, 7, 4, Some(6)));
+        assert_eq!(end(&words, Some(139.0)), (0, 8, 4, Some(6)));
+        // The lines after the first start inside the stretch of items.
+        assert_eq!(lines_of(&mut words, 75.0), [0..3, 3..6, 6..8]);
+        assert_eq!(lines_of(&mut words, 95.0), [0..6, 6..8]);
+        assert_eq!(lines_of(&mut words, 45.0), [0..3, 3..6, 6..8]);
+        assert_eq!(lines_of(&mut words, 140.0), vec![0..8]);
+
+        // Inside a word of three runs, where `overflow-wrap` lets it: in
+        // the second run, and at the third's first cluster.
+        let breaks_words = SpanStyle {
+            overflow_wrap: OverflowWrap::Anywhere,
+            ..test_span(10.0)
+        };
+        let mut word = sized("abcdef", |ch| "cd".contains(ch), (0.0, 0.0), breaks_words);
+        assert_eq!(word.text_items_end, [2, 2, 2]);
+        assert_eq!(end(&word, Some(45.0)), (0, 4, 1, Some(3)));
+        assert_eq!(end(&word, Some(65.0)), (0, 5, 2, Some(4)));
+        assert_eq!(end(&word, Some(25.0)), (0, 3, 1, Some(2)));
+        assert_eq!(lines_of(&mut word, 45.0), [0..3, 3..6]);
+        assert_eq!(lines_of(&mut word, 25.0), [0..2, 2..3, 3..4, 4..6]);
+
+        // A tab in a later run: the stretch stops at it, in its item, and
+        // the one after it starts there.
+        let mut tabbed = sized("ab CD\tef GH", |ch| ch.is_ascii_uppercase(), (0.0, 0.0), {
+            test_span(10.0)
+        });
+        assert_eq!(tabbed.text_items_end, [3, 3, 3, 3]);
+        assert_eq!(end(&tabbed, None), (1, 11, 4, None));
+        assert_eq!(end(&tabbed, Some(125.0)), (1, 10, 3, Some(9)));
+        assert_eq!(lines_of(&mut tabbed, 125.0), [0..9, 9..11]);
+
+        // Runs with spacing go a cluster at a time, and no stretch goes on
+        // into one or out of one.
+        for spaced in [(2.0, 0.0), (0.0, 2.0)] {
+            let mut spaced = sized("ab cd ef", |ch| ch != ' ', spaced, test_span(10.0));
+            assert!(spaced.text_items_end.is_empty());
+            let (at_once, each, _) = singly(&spaced, None);
+            assert_eq!((at_once, each), (6, 8));
+            assert_eq!(lines_of(&mut spaced, 75.0).len(), 3);
+        }
+    }
+
+    /// The text items a stretch goes on through are those of runs one
+    /// after another, with no spacing.
+    #[test]
+    fn text_items_go_on_while_their_runs_follow_one_another() {
+        let words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
+        let shaped = &words.shaped;
+        let text = |run_index| PreparedItem::Text {
+            run_index,
+            bidi_level: 0,
+        };
+        let tag = || PreparedItem::OpenTag {
+            element: 0,
+            left: true,
+            tag_index: 0,
+            bidi_level: 0,
+            width: 0.0,
+        };
+        let none: [u32; 0] = [];
+        // No two that follow: nothing is kept.
+        assert_eq!(text_items_end(&[], shaped), none);
+        assert_eq!(text_items_end(&[text(0)], shaped), none);
+        assert_eq!(text_items_end(&[text(0), text(2), text(4)], shaped), none);
+        assert_eq!(text_items_end(&[text(1), text(0)], shaped), none);
+        assert_eq!(text_items_end(&[text(0), tag(), text(1)], shaped), none);
+        // A run the text doesn't have follows none.
+        assert_eq!(text_items_end(&[text(4), text(5)], shaped), none);
+        // Up to a box, and from after it; an item alone ends with itself.
+        assert_eq!(
+            text_items_end(
+                &[text(0), text(1), tag(), text(2), text(3), text(4), tag()],
+                shaped
+            ),
+            [1, 1, 2, 5, 5, 5, 6]
+        );
+        assert_eq!(
+            text_items_end(&[text(0), text(2), text(3), text(1)], shaped),
+            [0, 2, 2, 3]
+        );
+
+        // A run with letter or word spacing neither goes on nor is gone on
+        // into: the words here, and the space between them alone.
+        for spacing in [(2.0, 0.0), (0.0, 2.0)] {
+            let spaced = sized("ab cd", |ch| ch != ' ', spacing, test_span(10.0));
+            assert_eq!(spaced.shaped.runs.len(), 3);
+            let items = [text(0), text(1), text(2)];
+            assert_eq!(text_items_end(&items, &spaced.shaped), none);
+            // The spaces spaced, between words that aren't.
+            let spaced = sized("a  b c", |ch| ch == ' ', spacing, test_span(10.0));
+            assert_eq!(spaced.shaped.runs.len(), 5);
+            let items = [text(0), text(1), text(2), text(3), text(4)];
+            assert_eq!(text_items_end(&items, &spaced.shaped), none);
+        }
+    }
+
+    /// What measures a text reads the stretches breaking its lines does,
+    /// through the runs that follow too.
+    #[test]
+    fn plain_clusters_of_several_runs_are_measured_at_once() {
+        let widths = |layout: &InlineLayout| {
+            let (mut at_once, mut each) = (0, 0);
+            let widths = layout.content_widths_by(0.0, true, &mut at_once);
+            assert_eq!(widths, layout.content_widths_by(0.0, false, &mut each));
+            (widths, at_once, each)
+        };
+        let words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
+        assert_eq!(widths(&words), ((40.0, 140.0), 0, 8));
+        // The first line is the widest: 50, a tab of 10, 40 and 30. The
+        // tab and the forced break are taken on their own.
+        let lines = sized(
+            "ab cd\tEF gh\nij",
+            |ch| ch.is_ascii_uppercase(),
+            (0.0, 0.0),
+            test_span(10.0),
+        );
+        assert_eq!(lines.shaped.runs.len(), 3);
+        assert_eq!(widths(&lines), ((40.0, 130.0), 2, 14));
+        // And the second, which starts in the middle of a run.
+        let lines = sized(
+            "ab\ncd EF GH ij",
+            |ch| ch.is_ascii_uppercase(),
+            (0.0, 0.0),
+            test_span(10.0),
+        );
+        assert_eq!(widths(&lines), ((40.0, 150.0), 1, 14));
+        // With an indent, which the first line starts at.
+        let (mut at_once, mut each) = (0, 0);
+        let indented = words.content_widths_by(25.0, true, &mut at_once);
+        assert_eq!(indented, words.content_widths_by(25.0, false, &mut each));
+        assert_eq!(indented, (65.0, 165.0));
+    }
+
+    /// What two ways of adding up a line's advances may differ in, and
+    /// nothing else.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn lines_about_the_same_differ_only_in_what_advances_come_to() {
+        let tabbed = SpanStyle {
+            tab_stops: Some(TabStops {
+                interval: 40.0,
+                min_advance: 0.0,
+            }),
+            ..test_span(10.0)
+        };
+        let layout = build_ahem_layout(
+            "aaa bbb\tccc ddd",
+            10.0,
+            tabbed,
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        let line = |room: f32| {
+            let args = LineArgs {
+                line_x: 0.0,
+                line_y: 0.0,
+                room: Some(room),
+                indent: 0.0,
+                floats: None,
+            };
+            layout.try_line(InlineBreakToken::start(), args).unwrap()
+        };
+        let next = |value: f32| f32::from_bits(value.to_bits().wrapping_add(1));
+        let whole = line(125.0);
+        assert!(whole.is_about(&line(125.0)));
+        assert_eq!(whole.tab_overrides.len(), 1);
+        // The last bits of what its advances come to.
+        let mut other = line(125.0);
+        other.content_advance = next(other.content_advance);
+        other.committed.metrics.advance = next(other.committed.metrics.advance);
+        other.committed.metrics.inline_max_coord = next(other.committed.metrics.inline_max_coord);
+        other.tab_overrides[0].1 = next(other.tab_overrides[0].1);
+        assert!(whole != other);
+        assert!(whole.is_about(&other) && other.is_about(&whole));
+        // More than those isn't about the same.
+        let changed = |change: &dyn Fn(&mut TrialLine)| {
+            let mut other = line(125.0);
+            change(&mut other);
+            whole.is_about(&other) || other.is_about(&whole)
+        };
+        assert!(changed(&|_| {}));
+        assert!(!changed(&|line| line.content_advance += 0.02));
+        assert!(!changed(&|line| line.tab_overrides[0].1 += 0.02));
+        assert!(!changed(&|line| line.tab_overrides.clear()));
+        assert!(!changed(&|line| line.committed.metrics.advance += 0.02));
+        assert!(!changed(&|line| line.committed.metrics.baseline += 0.02));
+        assert!(!changed(&|line| line.committed.metrics.line_height += 0.02));
+        assert!(!changed(
+            &|line| line.committed.metrics.inline_max_coord += 0.02
+        ));
+        assert!(!changed(
+            &|line| line.committed.metrics.block_max_coord += 0.02
+        ));
+        assert!(!changed(&|line| line.height += 0.02));
+        assert!(!changed(&|line| line.line_y_end += 0.02));
+        assert!(!changed(&|line| line.remaining_room += 0.02));
+        assert!(!changed(&|line| line.end_token.item_index += 1));
+        assert!(!changed(&|line| line.committed.text_range.end += 1));
+        assert!(!changed(
+            &|line| line.committed.break_reason = BreakReason::Explicit
+        ));
+        assert!(!changed(&|line| {
+            line.committed.slices.pop();
+        }));
+        // Nor is a line that ends elsewhere.
+        assert!(!whole.is_about(&line(75.0)));
     }
 
     fn test_span(font_size: f32) -> SpanStyle {

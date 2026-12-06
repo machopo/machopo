@@ -4,11 +4,13 @@
 #[cfg(debug_assertions)]
 mod before;
 pub mod cache;
+mod positions;
 mod read;
 mod record;
 pub mod space;
 pub mod words;
 
+pub use self::positions::{LineRoom, PlainStretch, StretchPlace, sums_apart};
 pub use self::read::{
     Cluster, ClusterPosition, Clusters, PlainCluster, PlainEnd, RunStart, Stretch,
 };
@@ -324,6 +326,14 @@ pub struct ShapedText {
     pub normalized_coords: Vec<i16>,
     pub(crate) analysis: TextAnalysis,
     pub has_safe_to_concat_flags: bool,
+    /// Where its glyphs end along a line, made the first time a line is
+    /// broken in it (Blink's `ShapeResult::EnsurePositionData` fills a
+    /// mutable member of a result that is otherwise const). A shaped text is
+    /// shared and never changed, and most are never broken: what breaks a
+    /// line first makes this for every layout that shares the text, which
+    /// only a cell that is set once allows; it is read once for a stretch
+    /// of a line, not for each cluster.
+    pub(crate) positions: std::sync::OnceLock<positions::Positions>,
     /// The tables kept before the records, until they are checked.
     #[cfg(debug_assertions)]
     before: before::Before,

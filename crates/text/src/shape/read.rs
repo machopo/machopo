@@ -43,7 +43,7 @@ impl ClusterPosition {
     /// Byte `byte` of the text, where the cluster that starts with record
     /// `glyph` of run `run` is.
     #[inline]
-    fn new(byte: usize, run: usize, glyph: usize) -> Self {
+    pub(super) fn new(byte: usize, run: usize, glyph: usize) -> Self {
         // A text's bytes are counted in a u32; a position past them is the
         // text's end, and a hint that doesn't fit is checked as any.
         let byte = u64::from(u32::try_from(byte).unwrap_or(u32::MAX));
@@ -125,15 +125,15 @@ pub(super) struct Place {
 
 /// A run's records and bytes: what its clusters are read off.
 #[derive(Debug, Clone, Copy)]
-struct RunRecords {
+pub(super) struct RunRecords {
     /// Which of the text's runs it is.
-    number: usize,
+    pub(super) number: usize,
     /// Its records, among the text's.
-    first: usize,
-    end: usize,
+    pub(super) first: usize,
+    pub(super) end: usize,
     /// Its bytes in the text.
-    byte_start: usize,
-    byte_end: usize,
+    pub(super) byte_start: usize,
+    pub(super) byte_end: usize,
 }
 
 impl ShapedRun {
@@ -313,13 +313,17 @@ impl ShapedText {
                     run,
                     glyph: self.glyph_in(of, range.end),
                 };
-                debug_assert_eq!(
-                    (places.start.glyph, places.end.glyph),
-                    (
-                        self.place_of(range.start).glyph,
-                        self.place_of(range.end).glyph
-                    ),
-                    "the ends of {range:?}, found in run {run} and in the text"
+                // A range that ends before it starts has no cluster, found
+                // either way; where its end is said to be doesn't matter.
+                debug_assert!(
+                    range.end < range.start
+                        || (places.start.glyph, places.end.glyph)
+                            == (
+                                self.place_of(range.start).glyph,
+                                self.place_of(range.end).glyph
+                            ),
+                    "the ends of {range:?}, found in run {run} as {places:?} and elsewhere in \
+                     the text"
                 );
                 places
             }
@@ -398,7 +402,7 @@ impl ShapedText {
 
     /// The first run from `number` on that has records past record `glyph`.
     #[inline]
-    fn run_records_from(&self, mut number: usize, glyph: usize) -> Option<RunRecords> {
+    pub(super) fn run_records_from(&self, mut number: usize, glyph: usize) -> Option<RunRecords> {
         loop {
             let run = self.run_records(number)?;
             if glyph < run.end {
@@ -670,7 +674,23 @@ impl ShapedText {
             records.partition_point(|record| record.at() < limit)
         };
         let of = &records[..count];
-        let (advance, has_glyphs) = if spacing.is_none() {
+        let (advance, has_glyphs) = if spacing.is_none()
+            && let Some(advance) = self.advance_between(run.number, from, from + count)
+        {
+            // Read off where the glyphs end, as the line was broken, with
+            // nothing added up: in whichever order, to the last bits.
+            #[cfg(debug_assertions)]
+            {
+                let read = self.advance_by_cluster(run, from, from + count, spacing, backwards);
+                assert!(
+                    read.1
+                        && (advance - read.0).abs() <= super::positions::sums_apart(read.0, count),
+                    "a stretch's advance off where its glyphs end, {advance}, and a cluster at \
+                     a time, {read:?}"
+                );
+            }
+            (advance, true)
+        } else if spacing.is_none() {
             let kept = advance_kept(of, backwards);
             #[cfg(debug_assertions)]
             {
@@ -738,6 +758,8 @@ impl ShapedText {
     /// Overrides a cluster's advance (used for tab-stop expansion in CSS line
     /// breaking): its first record's is what makes up the difference.
     pub fn set_cluster_advance(&mut self, at: ClusterPosition, advance: f32) {
+        // Where the glyphs end is of the advances there were.
+        self.positions.take();
         let place = self.place_of(at);
         if place.run >= self.runs.len() {
             return;
@@ -886,6 +908,18 @@ impl PlainCluster {
     pub fn position(&self) -> ClusterPosition {
         let (byte, run, glyph) = self.place;
         ClusterPosition::new(byte, run, glyph)
+    }
+
+    /// The byte of the text it starts at.
+    #[inline]
+    pub fn byte(&self) -> usize {
+        self.place.0
+    }
+
+    /// Which of the text's runs it is in.
+    #[inline]
+    pub(super) fn run(&self) -> usize {
+        self.place.1
     }
 }
 
@@ -1254,13 +1288,13 @@ impl std::fmt::Debug for Cluster<'_> {
 /// The clusters of a range of a [`ShapedText`], in logical order.
 #[derive(Clone)]
 pub struct Clusters<'a> {
-    shaped: &'a ShapedText,
+    pub(super) shaped: &'a ShapedText,
     /// The first record of the first one left.
-    front: usize,
+    pub(super) front: usize,
     /// The record after the last of the last one left.
-    back: usize,
+    pub(super) back: usize,
     /// The run `front` is in, while there are clusters left.
-    run: Option<RunRecords>,
+    pub(super) run: Option<RunRecords>,
     /// The run `back` is in, or one after it.
     back_run: usize,
 }
