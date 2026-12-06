@@ -84,7 +84,7 @@ pub(crate) fn parent_style_sheet<'gc>(
 
 /// `type`: `STYLE_RULE`, `MEDIA_RULE`, `SUPPORTS_RULE`, `KEYFRAMES_RULE`,
 /// `KEYFRAME_RULE`, or `0` for rules with no legacy constant (`CSSLayerBlockRule`,
-/// `CSSLayerStatementRule`).
+/// `CSSLayerStatementRule`, `CSSNestedDeclarations`).
 pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Result<u32, ApiError> {
     Ok(match cx.css_rule_kind(this) {
         RuleKind::Style => 1,
@@ -92,8 +92,26 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
         RuleKind::Keyframes => 7,
         RuleKind::Keyframe => 8,
         RuleKind::Supports => 12,
-        RuleKind::LayerBlock | RuleKind::LayerStatement => 0,
+        RuleKind::LayerBlock | RuleKind::LayerStatement | RuleKind::NestedDeclarations => 0,
     })
+}
+
+/// Whether `rule` sits inside a CSS nesting context (an ancestor along its
+/// `parentRule` chain is a `CSSStyleRule`).
+fn has_style_ancestor<'gc>(cx: &ApiCx<'_, 'gc>, mut rule: Gc<'gc, CssRule>) -> bool {
+    while let Some(parent) = cx.css_rule_parent(rule) {
+        if cx.css_rule_kind(parent) == RuleKind::Style {
+            return true;
+        }
+        rule = parent;
+    }
+    false
+}
+
+/// Whether rules inserted into `group` are parsed in CSS nesting context
+/// (`group` itself is a `CSSStyleRule`, or has one as an ancestor).
+fn is_nesting_container<'gc>(cx: &ApiCx<'_, 'gc>, group: Gc<'gc, CssRule>) -> bool {
+    cx.css_rule_kind(group) == RuleKind::Style || has_style_ancestor(cx, group)
 }
 
 /// `CSSLayerBlockRule.name`: the serialized layer name, or `""` for an
@@ -140,13 +158,15 @@ pub(crate) fn selector_text<'gc>(
 }
 
 /// Setting `selectorText`: the rule takes the selectors if they parse,
-/// and nothing changes if they don't (CSSOM).
+/// and nothing changes if they don't (CSSOM). Nested style rules parse under
+/// `ParseRelative::ForNesting`.
 pub(crate) fn set_selector_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssRule>,
     value: &str,
 ) -> Result<(), ApiError> {
-    if let Some(changed) = style_rule(cx, this).with_selector_text(value) {
+    let nested = has_style_ancestor(cx, this);
+    if let Some(changed) = style_rule(cx, this).with_selector_text_in_context(value, nested) {
         cx.set_css_rule(this, Rule::Style(Arc::new(changed)));
     }
     Ok(())
@@ -178,7 +198,8 @@ pub(crate) fn css_rules<'gc>(
 }
 
 /// A group rule's `insertRule(rule, index)`: as the sheet's, in the group
-/// rule.
+/// rule, resolving any `url()`s against the owning sheet's `UrlContext` before
+/// replacing the rule chain so cached CSSOM `Arc`s stay in sync.
 pub(crate) fn insert_rule<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssRule>,
@@ -187,8 +208,12 @@ pub(crate) fn insert_rule<'gc>(
 ) -> Result<u32, ApiError> {
     let group = cx.css_rule(this);
     let len = group.child_rules().map_or(0, <[Rule]>::len);
+    let nested = is_nesting_container(cx, this);
+    let url_context = cx
+        .css_rule_sheet(this)
+        .and_then(|sheet| cx.style_sheet_contents(sheet).url_context().cloned());
     let inserted = group
-        .insert_rule(rule, index_of(index))
+        .insert_rule_in_context(rule, index_of(index), nested, url_context.as_ref())
         .map_err(|error| insert_rule_error(error, rule, index, len))?;
     cx.css_rule_inserted(
         RuleParent::Rule(this),

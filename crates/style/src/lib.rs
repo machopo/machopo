@@ -83,7 +83,7 @@ use std::sync::Arc;
 use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
 use css::media::{MediaEnvironment, MediaQueryList};
 use css::properties::LonghandId;
-use css::rule_set::{ActiveRule, CascadeLayerMap, RuleSet};
+use css::rule_set::{ActiveRule, ActiveRuleOrigin, CascadeLayerMap, RuleSet};
 use css::selector::{PseudoElement, name_hash};
 use css::stylesheet::{Origin, ParseLog, Stylesheet};
 use css::{CssPropertyValueSet, StyleSheetContents};
@@ -135,7 +135,12 @@ pub struct Explained {
 
 /// A rule an element matches, and how.
 pub struct ExplainedRule {
+    /// The style rule providing the selector list (itself, or the nearest
+    /// enclosing style rule when [`Self::nested_declarations`] is `Some`).
     pub rule: Arc<css::StyleRule>,
+    /// Set when the matched declaration block is a `CSSNestedDeclarations` rule
+    /// nested inside [`Self::rule`].
+    pub nested_declarations: Option<Arc<css::NestedDeclarationsRule>>,
     pub origin: Origin,
     /// The id of the sheet it is of (`dom::Cx::style_sheet_id`); none for
     /// the UA's.
@@ -334,6 +339,7 @@ fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
         *remaining = remaining.saturating_sub(rules.len());
         for rule in rules {
             let children = match rule {
+                css::CssRule::Style(r) => &r.rules[..],
                 css::CssRule::Media(r) => &r.rules[..],
                 css::CssRule::Supports(r) => &r.rules[..],
                 css::CssRule::LayerBlock(r) => &r.rules[..],
@@ -1260,43 +1266,55 @@ impl StyleEngine {
             .map(|(target, blocks)| {
                 // Each block once, at its normal declarations' place (its
                 // `!important` ones' is another); already sorted by priority.
-                let rules: Vec<(CascadePriority, Arc<css::StyleRule>)> = blocks
+                let rules: Vec<CascadePriority> = blocks
                     .iter()
                     .filter(|(_, _, important, _)| !important)
                     .filter_map(|(priority, _, _, source)| match source {
-                        BlockSource::Rule(rule) => Some((*priority, Arc::clone(rule))),
+                        BlockSource::Rule(_) => Some(*priority),
                         BlockSource::Hints(..) | BlockSource::Own => None,
                     })
                     .collect();
                 rules
                     .into_iter()
-                    .map(|(priority, rule)| {
+                    .filter_map(|priority| {
                         let origin =
                             if priority.level == CascadePriority::level(Origin::UserAgent, false) {
                                 Origin::UserAgent
                             } else {
                                 Origin::Author
                             };
-                        // The sheet it is of: where it was matched from, a
-                        // document's index's sheets or a shadow root's (its
-                        // place is the rule's, whatever it was matched for).
-                        let sheet = provenance
-                            .iter()
-                            .find(|from| from.tree == priority.tree && from.order == priority.order)
-                            .and_then(|from| self.sheet_of(from));
+                        // The sheet and original rule it came from: where it
+                        // was matched from, a document's index's sheets or a
+                        // shadow root's.
+                        let from = provenance.iter().find(|from| {
+                            from.tree == priority.tree && from.order == priority.order
+                        })?;
+                        let (rule, nested_declarations) =
+                            match from.index.set.rule_origin(from.rule) {
+                                ActiveRuleOrigin::Style(style) => (Arc::clone(style), None),
+                                ActiveRuleOrigin::NestedDeclarations { rule, owner } => {
+                                    (Arc::clone(owner), Some(Arc::clone(rule)))
+                                }
+                            };
+                        let sheet = self.sheet_of(from);
                         let mut matching_selectors: Vec<usize> = matched
                             .iter()
-                            .filter(|(matched, _, of)| *of == target && Arc::ptr_eq(matched, &rule))
-                            .map(|&(_, index, _)| index)
+                            .filter(|(matched_index, matched_rule, _, of)| {
+                                *of == target
+                                    && std::ptr::eq(*matched_index, from.index)
+                                    && *matched_rule == from.rule
+                            })
+                            .map(|&(_, _, index, _)| index)
                             .collect();
                         matching_selectors.sort_unstable();
                         matching_selectors.dedup();
-                        ExplainedRule {
+                        Some(ExplainedRule {
                             rule,
+                            nested_declarations,
                             origin,
                             sheet,
                             matching_selectors,
-                        }
+                        })
                     })
                     .collect::<Vec<_>>()
             });
@@ -2178,9 +2196,9 @@ struct Walk<'s, 'a, 'gc> {
     /// nothing.
     selector_flags: NeedsSelectorFlags,
     /// For `StyleEngine::explain`: each selector the element matched, by its
-    /// rule, its index in the rule's list and what it matched as (its
-    /// `target_index`).
-    matched_selectors: Option<Vec<(&'s Arc<css::StyleRule>, usize, usize)>>,
+    /// rule index (`(&RuleIndex, rule_idx)`), its index in the rule's list and
+    /// what it matched as (its `target_index`).
+    matched_selectors: Option<Vec<(&'s RuleIndex, usize, usize, usize)>>,
     #[cfg(debug_assertions)]
     restyled: Vec<gfx::NodeId>,
     #[cfg(debug_assertions)]
@@ -4468,8 +4486,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &active.rule.block,
-                            BlockSource::Rule(&active.rule),
+                            &active.block,
+                            BlockSource::Rule(&active.block),
                         );
                         if let Some(provenance) = provenance.as_deref_mut() {
                             provenance.push(Provenance {
@@ -4525,8 +4543,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &active.rule.block,
-                            BlockSource::Rule(&active.rule),
+                            &active.block,
+                            BlockSource::Rule(&active.block),
                         );
                         if let Some(provenance) = provenance.as_deref_mut() {
                             provenance.push(Provenance {
@@ -4596,8 +4614,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &active.rule.block,
-                            BlockSource::Rule(&active.rule),
+                            &active.block,
+                            BlockSource::Rule(&active.block),
                         );
                     },
                 );
@@ -4638,8 +4656,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             layer_order,
                             specificity,
                             first.saturating_add(order),
-                            &active.rule.block,
-                            BlockSource::Rule(&active.rule),
+                            &active.block,
+                            BlockSource::Rule(&active.block),
                         );
                     },
                 );
@@ -5124,9 +5142,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 context.featureless = false;
             }
             for (rule_index, active) in rules.iter().enumerate() {
-                let rule = &active.rule;
                 let mut specificity: [Option<u32>; 5] = [None; 5];
-                for (at, selector) in rule.selectors.slice().iter().enumerate() {
+                for (at, selector) in index
+                    .set
+                    .rule_selectors(rule_index)
+                    .slice()
+                    .iter()
+                    .enumerate()
+                {
                     let target = match selector.pseudo_element() {
                         None => Target::Element,
                         Some(pseudo) if pseudo.shadow_pseudo_id().is_some() => continue,
@@ -5152,7 +5175,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         let slot = &mut specificity[target_index(target)];
                         *slot = (*slot).max(Some(selector.specificity()));
                         if let Some(found_sels) = &mut self.matched_selectors {
-                            found_sels.push((rule, at, target_index(target)));
+                            found_sels.push((index, rule_index, at, target_index(target)));
                         }
                     }
                 }
@@ -5214,8 +5237,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     #[cfg(debug_assertions)]
                     {
                         let cold = index.cold(hot);
-                        let rule = &rules[cold.rule as usize].rule;
-                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                            [cold.selector as usize];
                         let target = TARGETS[usize::from(cold.target)];
                         debug_assert!(
                             !debug_matches_selector(
@@ -5235,8 +5258,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     #[cfg(debug_assertions)]
                     {
                         let cold = index.cold(hot);
-                        let rule = &rules[cold.rule as usize].rule;
-                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                            [cold.selector as usize];
                         let target = TARGETS[usize::from(cold.target)];
                         debug_assert!(
                             !debug_matches_selector(
@@ -5259,7 +5282,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     continue;
                 }
                 let cold = index.cold(hot);
-                let rule = &rules[cold.rule as usize].rule;
                 let target = TARGETS[usize::from(cold.target)];
                 let did_match = if is_tree_or_marker
                     && let Some(covered_match) =
@@ -5270,7 +5292,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         }) {
                     #[cfg(debug_assertions)]
                     {
-                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                            [cold.selector as usize];
                         debug_assert_eq!(
                             covered_match,
                             debug_matches_selector(
@@ -5311,7 +5334,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     );
                     #[cfg(debug_assertions)]
                     {
-                        let selector = &rule.selectors.slice()[cold.selector as usize];
+                        let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                            [cold.selector as usize];
                         debug_assert_eq!(
                             bytecode_matched,
                             debug_matches_selector(
@@ -5333,7 +5357,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     let (caches, pseudo_caches) = fallback_caches.get_or_insert_with(|| {
                         (SelectorCaches::default(), SelectorCaches::default())
                     });
-                    let selector = &rule.selectors.slice()[cold.selector as usize];
+                    let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                        [cold.selector as usize];
                     let (mode, sel_caches, matched_as) = match target {
                         Target::Element => (MatchingMode::Normal, caches, style_elem),
                         Target::Selection => (
@@ -5364,7 +5389,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 };
                 if did_match {
                     if let Some(found_sels) = &mut matched_selectors {
-                        found_sels.push((rule, cold.selector as usize, usize::from(cold.target)));
+                        found_sels.push((
+                            index,
+                            cold.rule as usize,
+                            cold.selector as usize,
+                            usize::from(cold.target),
+                        ));
                     }
                     if !cold.is_multi_selector() {
                         found(

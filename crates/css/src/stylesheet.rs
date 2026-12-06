@@ -14,7 +14,7 @@ use cssparser::{
     StyleSheetParser, ToCss, match_ignore_ascii_case,
 };
 use selectors::SelectorList;
-use selectors::parser::SelectorParseErrorKind;
+use selectors::parser::{ParseRelative, SelectorParseErrorKind};
 
 use computed_style::AnimationName;
 
@@ -52,6 +52,7 @@ pub(crate) fn parse_declaration_list(
 #[derive(Clone)]
 pub enum CssRule {
     Style(Arc<StyleRule>),
+    NestedDeclarations(Arc<NestedDeclarationsRule>),
     Media(Arc<MediaRule>),
     Supports(Arc<SupportsRule>),
     LayerBlock(Arc<LayerBlockRule>),
@@ -59,6 +60,33 @@ pub enum CssRule {
     Keyframes(Arc<KeyframesRule>),
     /// Only ever one of a `@keyframes`' rules.
     Keyframe(Arc<KeyframeRule>),
+}
+
+/// Bare declarations appearing after a child rule in a style rule, or inside a
+/// conditional / `@layer` rule nested within a style rule (CSS Nesting 1 § 4;
+/// Blink's `StyleRuleNestedDeclarations`).
+pub struct NestedDeclarationsRule {
+    pub block: Arc<CssPropertyValueSet>,
+}
+
+impl NestedDeclarationsRule {
+    /// `cssText`: its serialized declaration list (empty when cleared; parent
+    /// rules omit empty `CSSNestedDeclarations` items from their own `cssText`).
+    pub fn css_text(&self) -> String {
+        self.block.css_text()
+    }
+
+    /// Its declarations, for `CSSNestedDeclarations.style`.
+    pub fn style(&self) -> &CssPropertyValueSet {
+        &self.block
+    }
+
+    /// This rule with `block` as its declarations.
+    pub fn with_style(&self, block: CssPropertyValueSet) -> Self {
+        Self {
+            block: Arc::new(block),
+        }
+    }
 }
 
 /// A dot-separated `<layer-name>`: `<ident> [ '.' <ident> ]*` (CSS Cascade 5
@@ -193,6 +221,7 @@ impl CssRule {
     pub fn same(&self, other: &CssRule) -> bool {
         match (self, other) {
             (Self::Style(a), Self::Style(b)) => Arc::ptr_eq(a, b),
+            (Self::NestedDeclarations(a), Self::NestedDeclarations(b)) => Arc::ptr_eq(a, b),
             (Self::Media(a), Self::Media(b)) => Arc::ptr_eq(a, b),
             (Self::Supports(a), Self::Supports(b)) => Arc::ptr_eq(a, b),
             (Self::LayerBlock(a), Self::LayerBlock(b)) => Arc::ptr_eq(a, b),
@@ -207,6 +236,14 @@ impl CssRule {
     pub fn as_style(&self) -> Option<&Arc<StyleRule>> {
         match self {
             Self::Style(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The nested declarations rule it is; `None` for any other rule.
+    pub fn as_nested_declarations(&self) -> Option<&Arc<NestedDeclarationsRule>> {
+        match self {
+            Self::NestedDeclarations(rule) => Some(rule),
             _ => None,
         }
     }
@@ -231,6 +268,7 @@ impl CssRule {
     pub fn css_text(&self) -> String {
         match self {
             Self::Style(rule) => rule.css_text(),
+            Self::NestedDeclarations(rule) => rule.css_text(),
             Self::Media(rule) => {
                 let mut out = format!("@media {}", rule.media.to_css());
                 write_child_rules(&rule.rules, &mut out);
@@ -283,6 +321,7 @@ impl CssRule {
     pub fn condition_text(&self) -> Option<String> {
         match self {
             Self::Style(_)
+            | Self::NestedDeclarations(_)
             | Self::LayerBlock(_)
             | Self::LayerStatement(_)
             | Self::Keyframes(_)
@@ -292,11 +331,13 @@ impl CssRule {
         }
     }
 
-    /// A grouping rule's rules, or a `@keyframes`' keyframes; `None` for a
-    /// style rule, a layer statement rule, or a keyframe.
+    /// A grouping rule's rules (including a style rule's nested rules), or a
+    /// `@keyframes`' keyframes; `None` for nested declarations, a layer
+    /// statement rule, or a keyframe.
     pub fn child_rules(&self) -> Option<&[CssRule]> {
         match self {
-            Self::Style(_) | Self::LayerStatement(_) | Self::Keyframe(_) => None,
+            Self::NestedDeclarations(_) | Self::LayerStatement(_) | Self::Keyframe(_) => None,
+            Self::Style(rule) => Some(&rule.rules),
             Self::Media(rule) => Some(&rule.rules),
             Self::Supports(rule) => Some(&rule.rules),
             Self::LayerBlock(rule) => Some(&rule.rules),
@@ -311,9 +352,14 @@ impl CssRule {
     /// If it is not a grouping rule or `@keyframes`.
     pub fn with_child_rules(&self, rules: Vec<CssRule>) -> CssRule {
         match self {
-            Self::Style(_) | Self::LayerStatement(_) | Self::Keyframe(_) => {
+            Self::NestedDeclarations(_) | Self::LayerStatement(_) | Self::Keyframe(_) => {
                 panic!("rule has no child rules")
             }
+            Self::Style(rule) => Self::Style(Arc::new(StyleRule {
+                selectors: rule.selectors.clone(),
+                block: rule.block.clone(),
+                rules,
+            })),
             Self::Keyframes(rule) => Self::Keyframes(Arc::new(KeyframesRule {
                 name: rule.name.clone(),
                 rules,
@@ -431,7 +477,31 @@ impl CssRule {
     /// The grouping rule's `insertRule(rule, index)`: this rule with
     /// `rule` parsed and put at `index` (CSSOM's "insert a CSS rule").
     pub fn insert_rule(&self, rule: &str, index: usize) -> Result<CssRule, InsertRuleError> {
-        let rules = insert_rule(self.child_rules().unwrap_or_default(), rule, index)?;
+        self.insert_rule_in_context(rule, index, matches!(self, Self::Style(_)), None)
+    }
+
+    /// The grouping rule's `insertRule(rule, index)` with explicit nesting
+    /// context (`true` when `self` is a `Style` rule or has one as an ancestor)
+    /// and optional `url_context` so `url()`s on the inserted rule are resolved
+    /// before constructing the returned `Arc` chain (preserving `Arc::ptr_eq`
+    /// with cached CSSOM rule wrappers).
+    pub fn insert_rule_in_context(
+        &self,
+        rule: &str,
+        index: usize,
+        nested: bool,
+        url_context: Option<&UrlContext>,
+    ) -> Result<CssRule, InsertRuleError> {
+        let existing = self.child_rules().unwrap_or_default();
+        if index > existing.len() {
+            return Err(InsertRuleError::IndexSize);
+        }
+        let mut parsed = parse_rule_in_context(rule, true, nested)?;
+        if let Some(context) = url_context {
+            resolve_rule_urls(std::slice::from_mut(&mut parsed), context);
+        }
+        let mut rules = existing.to_vec();
+        rules.insert(index, parsed);
         Ok(self.with_child_rules(rules))
     }
 
@@ -497,13 +567,14 @@ fn replace_rule(rules: &[CssRule], old: &CssRule, new: CssRule) -> Option<Vec<Cs
     Some(rules)
 }
 
-/// A style rule: its selectors and its declarations (Blink's `StyleRule`).
-/// A `CSSStyleRule` holds one, and keeps it when it is taken out of its
-/// sheet; changing it makes another (rules are shared, never changed in
-/// place).
+/// A style rule: its selectors, its leading declarations, and its nested child
+/// rules (Blink's `StyleRule`). A `CSSStyleRule` holds one, and keeps it when
+/// it is taken out of its sheet; changing it makes another (rules are shared,
+/// never changed in place).
 pub struct StyleRule {
     pub selectors: SelectorList<Impl>,
-    pub block: CssPropertyValueSet,
+    pub block: Arc<CssPropertyValueSet>,
+    pub rules: Vec<CssRule>,
 }
 
 impl StyleRule {
@@ -536,15 +607,37 @@ impl StyleRule {
             .collect()
     }
 
-    /// `cssText` (Blink's `CSSStyleRule::cssText`): `.a { color: red; }`,
-    /// and `.a { }` with no declarations.
+    /// `cssText` (CSSOM "serialize a CSS rule", matching Blink's
+    /// `CSSStyleRule::cssText`): single-line `.a { color: red; }` / `.a { }`
+    /// when there are no non-empty child rules, and multi-line with two-space
+    /// indentation per item when nested child rules are present.
     pub fn css_text(&self) -> String {
         let declarations = self.block.css_text();
-        if declarations.is_empty() {
-            format!("{} {{ }}", self.selector_text())
-        } else {
-            format!("{} {{ {declarations} }}", self.selector_text())
+        let serialized_children: Vec<String> = self
+            .rules
+            .iter()
+            .map(CssRule::css_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if serialized_children.is_empty() {
+            if declarations.is_empty() {
+                return format!("{} {{ }}", self.selector_text());
+            }
+            return format!("{} {{ {declarations} }}", self.selector_text());
         }
+        let mut out = format!("{} {{\n", self.selector_text());
+        if !declarations.is_empty() {
+            out.push_str("  ");
+            out.push_str(&declarations);
+            out.push('\n');
+        }
+        for child in serialized_children {
+            out.push_str("  ");
+            out.push_str(&child);
+            out.push('\n');
+        }
+        out.push('}');
+        out
     }
 
     /// Its declarations, for `CSSStyleRule.style`.
@@ -552,21 +645,35 @@ impl StyleRule {
         &self.block
     }
 
-    /// The rule with `text` as its selectors; `None` if `text` isn't a
-    /// valid selector list (setting `selectorText` then does nothing).
+    /// The rule with `text` as its top-level selectors; `None` if `text` isn't
+    /// a valid selector list (setting `selectorText` then does nothing).
     pub fn with_selector_text(&self, text: &str) -> Option<Self> {
-        let selectors = crate::selector::parse_selector_list(text)?;
+        self.with_selector_text_in_context(text, false)
+    }
+
+    /// The rule with `text` as its selectors, parsed with
+    /// `ParseRelative::ForNesting` when `nested` is `true` so relative and
+    /// implicit nested selectors keep an explicit `&`.
+    pub fn with_selector_text_in_context(&self, text: &str, nested: bool) -> Option<Self> {
+        let selectors = if nested {
+            crate::selector::parse_nested_selector_list(text)?
+        } else {
+            crate::selector::parse_selector_list(text)?
+        };
         Some(Self {
             selectors,
             block: self.block.clone(),
+            rules: self.rules.clone(),
         })
     }
 
-    /// The rule with `block` as its declarations.
+    /// The rule with `block` as its leading declarations (preserving nested
+    /// child rules).
     pub fn with_style(&self, block: CssPropertyValueSet) -> Self {
         Self {
             selectors: self.selectors.clone(),
-            block,
+            block: Arc::new(block),
+            rules: self.rules.clone(),
         }
     }
 }
@@ -608,9 +715,13 @@ const _: () = {
 pub enum InsertRuleError {
     /// The index is past the end (`IndexSizeError`).
     IndexSize,
-    /// Not exactly one rule machopo parses (`SyntaxError`): every at-rule but
-    /// `@media`, `@supports` and `@keyframes`, `@import` included, is
-    /// one.
+    /// A valid rule cannot be placed inside this parent rule
+    /// (`HierarchyRequestError`), e.g. `@import`/`@namespace` inside a
+    /// grouping rule or `@font-face`/`@keyframes`/`@layer a, b;` inside a
+    /// nested style rule.
+    HierarchyRequest,
+    /// Not exactly one rule (or, in nesting context, one non-empty run of
+    /// declarations) machopo parses (`SyntaxError`).
     Syntax,
 }
 
@@ -720,10 +831,35 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
     }
     for rule in rules {
         match rule {
-            CssRule::Style(style) if style.block.has_unresolved_urls() => {
-                let mut block = style.block.clone();
+            CssRule::Style(style)
+                if style.block.has_unresolved_urls() || has_unresolved_urls(&style.rules) =>
+            {
+                let block = if style.block.has_unresolved_urls() {
+                    let mut block = (*style.block).clone();
+                    block.resolve_urls(base);
+                    Arc::new(block)
+                } else {
+                    style.block.clone()
+                };
+                let rules = if has_unresolved_urls(&style.rules) {
+                    let mut rules = style.rules.clone();
+                    resolve_rule_urls(&mut rules, base);
+                    rules
+                } else {
+                    style.rules.clone()
+                };
+                *style = Arc::new(StyleRule {
+                    selectors: style.selectors.clone(),
+                    block,
+                    rules,
+                });
+            }
+            CssRule::NestedDeclarations(decl) if decl.block.has_unresolved_urls() => {
+                let mut block = (*decl.block).clone();
                 block.resolve_urls(base);
-                *style = Arc::new(style.with_style(block));
+                *decl = Arc::new(NestedDeclarationsRule {
+                    block: Arc::new(block),
+                });
             }
             CssRule::Keyframe(keyframe) if keyframe.block.has_unresolved_urls() => {
                 let mut block = keyframe.block.clone();
@@ -758,7 +894,10 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
 /// Whether some rule of `rules` has a `url()` not resolved yet.
 fn has_unresolved_urls(rules: &[CssRule]) -> bool {
     rules.iter().any(|rule| match rule {
-        CssRule::Style(style) => style.block.has_unresolved_urls(),
+        CssRule::Style(style) => {
+            style.block.has_unresolved_urls() || has_unresolved_urls(&style.rules)
+        }
+        CssRule::NestedDeclarations(decl) => decl.block.has_unresolved_urls(),
         CssRule::Keyframe(keyframe) => keyframe.block.has_unresolved_urls(),
         CssRule::Media(media) => has_unresolved_urls(&media.rules),
         CssRule::Supports(supports) => has_unresolved_urls(&supports.rules),
@@ -771,20 +910,137 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
 /// CSS's "parse a rule": exactly one rule, white space around it allowed;
 /// `None` for anything else, at-rules machopo drops included.
 fn parse_rule(css: &str) -> Option<CssRule> {
+    parse_rule_in_context(css, false, false).ok()
+}
+
+/// Parses one rule for `insertRule`, enforcing grouping-rule and CSS Nesting
+/// constraints (CSSOM "insert a CSS rule" + CSS Nesting 1 § 4).
+fn parse_rule_in_context(
+    css: &str,
+    grouping: bool,
+    nested: bool,
+) -> Result<CssRule, InsertRuleError> {
+    if !nested {
+        let mut log = ParseLog::default();
+        let mut input = ParserInput::new(css);
+        let mut input = Parser::new(&mut input);
+        let rule = cssparser::parse_one_rule(
+            &mut input,
+            &mut TopLevelParser {
+                log: &mut log,
+                user_agent: false,
+                recorder: None,
+            },
+        )
+        .ok();
+        log.report();
+        if let Some(rule) = rule {
+            return Ok(rule);
+        }
+        if grouping && is_disallowed_at_rule(css, false) {
+            return Err(InsertRuleError::HierarchyRequest);
+        }
+        return Err(InsertRuleError::Syntax);
+    }
+
+    if is_disallowed_at_rule(css, true) {
+        return Err(InsertRuleError::HierarchyRequest);
+    }
+
     let mut log = ParseLog::default();
     let mut input = ParserInput::new(css);
     let mut input = Parser::new(&mut input);
-    let rule = cssparser::parse_one_rule(
-        &mut input,
-        &mut TopLevelParser {
-            log: &mut log,
-            user_agent: false,
-            recorder: None,
-        },
-    )
-    .ok();
+    let mut parser = NestedBodyParser {
+        log: &mut log,
+        user_agent: false,
+        recorder: None,
+    };
+    let mut decls = Vec::new();
+    let mut rules = Vec::new();
+    let mut had_error = false;
+    let mut had_rule_error = false;
+    for result in RuleBodyParser::new(&mut input, &mut parser) {
+        match result {
+            Ok(NestedItem::Declaration(values)) => decls.extend(values),
+            Ok(NestedItem::Rule(rule)) => rules.push(rule),
+            Err((_, source)) => {
+                had_error = true;
+                if source.contains('{') || source.starts_with('@') {
+                    had_rule_error = true;
+                }
+            }
+        }
+    }
     log.report();
-    rule
+
+    if rules.len() == 1 && decls.is_empty() && !had_error {
+        let trimmed = css.trim();
+        if trimmed.starts_with(';') || trimmed.ends_with(';') {
+            return Err(InsertRuleError::Syntax);
+        }
+        return Ok(rules.remove(0));
+    }
+    if rules.is_empty() && !decls.is_empty() && !had_rule_error {
+        return Ok(CssRule::NestedDeclarations(Arc::new(
+            NestedDeclarationsRule {
+                block: Arc::new(CssPropertyValueSet::from_parsed(decls)),
+            },
+        )));
+    }
+    Err(InsertRuleError::Syntax)
+}
+
+/// Whether `css` is a syntactically single at-rule whose kind is valid in CSS
+/// at top level but forbidden in a grouping rule (`@import`, `@namespace`) or
+/// inside a nested style rule (`@font-face`, `@keyframes`, `@page`,
+/// `@counter-style`, `@property`, `@charset`, and statement `@layer a, b;`).
+fn is_disallowed_at_rule(css: &str, nested: bool) -> bool {
+    let mut input = ParserInput::new(css);
+    let mut input = Parser::new(&mut input);
+    let Ok(cssparser::Token::AtKeyword(name)) = input.next() else {
+        return false;
+    };
+    let name = name.clone();
+    if nested && name.eq_ignore_ascii_case("layer") {
+        let ok = input
+            .parse_until_before(cssparser::Delimiter::Semicolon, |input| {
+                input.parse_comma_separated(parse_layer_name)
+            })
+            .is_ok_and(|names| !names.is_empty());
+        if !ok {
+            return false;
+        }
+        let _ = input.try_parse(Parser::expect_semicolon);
+        return input.expect_exhausted().is_ok();
+    }
+    let expect_block = match_ignore_ascii_case! { &name,
+        "import" | "namespace" => Some(false),
+        "charset" if nested => Some(false),
+        "font-face" | "keyframes" | "page" | "counter-style" | "property" if nested => Some(true),
+        _ => None,
+    };
+    let Some(expect_block) = expect_block else {
+        return false;
+    };
+    let mut has_prelude = false;
+    let mut saw_block = false;
+    loop {
+        match input.next() {
+            Ok(cssparser::Token::CurlyBracketBlock) => {
+                saw_block = true;
+                break;
+            }
+            Ok(cssparser::Token::Semicolon) | Err(_) => break,
+            Ok(_) => has_prelude = true,
+        }
+    }
+    if saw_block != expect_block {
+        return false;
+    }
+    if !expect_block && !has_prelude {
+        return false;
+    }
+    input.expect_exhausted().is_ok()
 }
 
 pub struct Stylesheet {
@@ -827,11 +1083,19 @@ impl Stylesheet {
                     }
                 };
                 match rule {
-                    CssRule::Style(rule) => return Some(rule),
+                    CssRule::Style(rule) => {
+                        if !rule.rules.is_empty() {
+                            stack.push(rule.rules.iter());
+                        }
+                        return Some(rule);
+                    }
                     CssRule::Media(media) => stack.push(media.rules.iter()),
                     CssRule::Supports(supports) => stack.push(supports.rules.iter()),
                     CssRule::LayerBlock(layer) => stack.push(layer.rules.iter()),
-                    CssRule::LayerStatement(_) | CssRule::Keyframes(_) | CssRule::Keyframe(_) => {}
+                    CssRule::NestedDeclarations(_)
+                    | CssRule::LayerStatement(_)
+                    | CssRule::Keyframes(_)
+                    | CssRule::Keyframe(_) => {}
                 }
             }
         })
@@ -942,13 +1206,381 @@ impl<'i> QualifiedRuleParser<'i> for TopLevelParser<'_> {
         _: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
-        let start = input.position().byte_index();
-        let block = parse_declaration_list(input, self.log);
-        if let Some(recorder) = self.recorder.as_deref_mut() {
+        Ok(parse_style_rule_block(
+            selectors,
+            input,
+            self.log,
+            self.user_agent,
+            self.recorder.as_deref_mut(),
+        ))
+    }
+}
+
+/// Parses a style rule's `{ ... }` body (both top-level and nested): leading
+/// declarations populate `StyleRule::block`, while child rules and any
+/// subsequent declaration runs populate `StyleRule::rules` (with trailing runs
+/// wrapped as [`CssRule::NestedDeclarations`]).
+fn parse_style_rule_block(
+    selectors: SelectorList<Impl>,
+    input: &mut Parser<'_, '_>,
+    log: &mut ParseLog,
+    user_agent: bool,
+    recorder: Option<&mut Recorder>,
+) -> CssRule {
+    let start = input.position().byte_index();
+    let (leading, rules, source) = match recorder {
+        Some(recorder) => {
+            let mut source = recorder.rule(SourceRuleKind::Style, start, start);
+            let outer = std::mem::take(&mut recorder.rules);
+            let (leading, rules, first_child_start) =
+                parse_nested_body(input, log, user_agent, true, Some(&mut *recorder));
+            source.rules = std::mem::replace(&mut recorder.rules, outer);
             let end = input.position().byte_index();
-            recorder.done = Some(recorder.rule(SourceRuleKind::Style, start, end));
+            source.block.end = first_child_start.unwrap_or(end);
+            (leading, rules, Some((recorder, source)))
         }
-        Ok(CssRule::Style(Arc::new(StyleRule { selectors, block })))
+        None => {
+            let (leading, rules, _) = parse_nested_body(input, log, user_agent, true, None);
+            (leading, rules, None)
+        }
+    };
+    if let Some((recorder, source)) = source {
+        recorder.done = Some(source);
+    }
+    CssRule::Style(Arc::new(StyleRule {
+        selectors,
+        block: Arc::new(CssPropertyValueSet::from_parsed(leading)),
+        rules,
+    }))
+}
+
+/// Parses the body of a style rule (`allow_leading_block = true`) or a
+/// conditional / `@layer` rule nested inside a style rule
+/// (`allow_leading_block = false`), returning `(leading_decls, child_rules,
+/// first_child_start)`.
+fn parse_nested_body(
+    input: &mut Parser<'_, '_>,
+    log: &mut ParseLog,
+    user_agent: bool,
+    allow_leading_block: bool,
+    recorder: Option<&mut Recorder>,
+) -> (Vec<PropertyValue>, Vec<CssRule>, Option<usize>) {
+    let mut parser = NestedBodyParser {
+        log,
+        user_agent,
+        recorder,
+    };
+    let mut leading = Vec::new();
+    let mut pending = Vec::new();
+    let mut pending_range: Option<std::ops::Range<usize>> = None;
+    let mut rules = Vec::new();
+    let mut first_child_start = None;
+    let mut dropped = 0u32;
+    let mut body = RuleBodyParser::new(input, &mut parser);
+    loop {
+        let before = body.input.position().byte_index();
+        let Some(result) = body.next() else {
+            break;
+        };
+        let after = body.input.position().byte_index();
+        match result {
+            Ok(NestedItem::Declaration(values)) => {
+                if allow_leading_block && rules.is_empty() {
+                    leading.extend(values);
+                } else {
+                    pending.extend(values);
+                    pending_range = Some(match pending_range {
+                        Some(range) => range.start..after,
+                        None => before..after,
+                    });
+                }
+            }
+            Ok(NestedItem::Rule(rule)) => {
+                flush_nested_declarations(
+                    &mut pending,
+                    &mut pending_range,
+                    &mut rules,
+                    body.parser.recorder.as_deref_mut(),
+                );
+                if first_child_start.is_none() {
+                    first_child_start = Some(before);
+                }
+                rules.push(rule);
+                if let Some(recorder) = body.parser.recorder.as_deref_mut()
+                    && let Some(source) = recorder.done.take()
+                {
+                    recorder.rules.push(source);
+                }
+            }
+            Err((err, source)) => match err.kind {
+                ParseErrorKind::Custom(NestedError::Declaration(kind, prop_name)) => {
+                    let map = match kind {
+                        DeclarationError::UnsupportedProperty => {
+                            &mut body.parser.log.unsupported_properties
+                        }
+                        _ => &mut body.parser.log.invalid_values,
+                    };
+                    let count = map.entry(prop_name).or_default();
+                    *count = count.saturating_add(1);
+                }
+                _ => {
+                    tracing::debug!(source, "dropped nested rule or invalid declaration");
+                    dropped = dropped.saturating_add(1);
+                }
+            },
+        }
+    }
+    flush_nested_declarations(
+        &mut pending,
+        &mut pending_range,
+        &mut rules,
+        body.parser.recorder.as_deref_mut(),
+    );
+    parser.log.dropped_rules = parser.log.dropped_rules.saturating_add(dropped);
+    (leading, rules, first_child_start)
+}
+
+fn flush_nested_declarations(
+    pending: &mut Vec<PropertyValue>,
+    pending_range: &mut Option<std::ops::Range<usize>>,
+    rules: &mut Vec<CssRule>,
+    recorder: Option<&mut Recorder>,
+) {
+    if pending.is_empty() {
+        *pending_range = None;
+        return;
+    }
+    let block = Arc::new(CssPropertyValueSet::from_parsed(std::mem::take(pending)));
+    rules.push(CssRule::NestedDeclarations(Arc::new(
+        NestedDeclarationsRule { block },
+    )));
+    if let (Some(recorder), Some(range)) = (recorder, pending_range.take()) {
+        recorder.rules.push(SourceRule {
+            kind: SourceRuleKind::NestedDeclarations,
+            prelude: range.start..range.start,
+            selectors: Vec::new(),
+            block: range,
+            rules: Vec::new(),
+        });
+    } else {
+        *pending_range = None;
+    }
+}
+
+enum NestedItem {
+    Declaration(Vec<PropertyValue>),
+    Rule(CssRule),
+}
+
+enum NestedError {
+    Selector,
+    Declaration(DeclarationError, String),
+}
+
+fn map_selector_error<'i>(
+    err: ParseError<'i, SelectorParseErrorKind<'i>>,
+) -> ParseError<'i, NestedError> {
+    ParseError {
+        kind: match err.kind {
+            ParseErrorKind::Basic(basic) => ParseErrorKind::Basic(basic),
+            ParseErrorKind::Custom(_) => ParseErrorKind::Custom(NestedError::Selector),
+        },
+        location: err.location,
+    }
+}
+
+struct NestedBodyParser<'a> {
+    log: &'a mut ParseLog,
+    user_agent: bool,
+    recorder: Option<&'a mut Recorder>,
+}
+
+impl<'i> DeclarationParser<'i> for NestedBodyParser<'_> {
+    type Declaration = NestedItem;
+    type Error = NestedError;
+
+    fn parse_value<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+        _: &ParserState,
+    ) -> Result<NestedItem, ParseError<'i, NestedError>> {
+        // Return parsed values instead of mutating state directly so that if
+        // `RuleBodyParser` backtracks (e.g. `color:hover {}`), nothing leaks.
+        match parse_property(&name, input) {
+            Ok(values) => Ok(NestedItem::Declaration(values)),
+            Err(err) => {
+                let kind = match err.kind {
+                    ParseErrorKind::Custom(decl_err) => ParseErrorKind::Custom(
+                        NestedError::Declaration(decl_err, name.to_ascii_lowercase()),
+                    ),
+                    ParseErrorKind::Basic(basic) => ParseErrorKind::Basic(basic),
+                };
+                Err(ParseError {
+                    kind,
+                    location: err.location,
+                })
+            }
+        }
+    }
+}
+
+impl<'i> QualifiedRuleParser<'i> for NestedBodyParser<'_> {
+    type Prelude = SelectorList<Impl>;
+    type QualifiedRule = NestedItem;
+    type Error = NestedError;
+
+    fn parse_prelude<'t>(
+        &mut self,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.prelude_start = input.position().byte_index();
+        }
+        let parser = if self.user_agent {
+            SelectorParser::USER_AGENT
+        } else {
+            SelectorParser::AUTHOR
+        };
+        crate::selector::parse_list_relative(&parser, input, ParseRelative::ForNesting)
+            .map_err(map_selector_error)
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        selectors: Self::Prelude,
+        _: &ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
+        Ok(NestedItem::Rule(parse_style_rule_block(
+            selectors,
+            input,
+            self.log,
+            self.user_agent,
+            self.recorder.as_deref_mut(),
+        )))
+    }
+}
+
+/// Only nested group block rules (`@media`, `@supports`, `@layer <name>? {}`)
+/// are valid inside a style rule (CSS Nesting 1 § 2.2); `@keyframes` and
+/// statement `@layer a, b;` are rejected.
+impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
+    type Prelude = AtRulePrelude;
+    type AtRule = NestedItem;
+    type Error = NestedError;
+
+    fn parse_prelude<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        let start = input.position();
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.prelude_start = start.byte_index();
+        }
+        match_ignore_ascii_case! { &name,
+            "media" => Ok(AtRulePrelude::Media(MediaQueryList::parse_from(input))),
+            "supports" => match crate::css_namespace::parse_supports_condition(input) {
+                Ok(supported) => Ok(AtRulePrelude::Supports(
+                    simplify_white_space(input.slice_from(start)),
+                    supported,
+                )),
+                Err(_) => Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
+            },
+            "layer" => {
+                let names = if input.is_exhausted() {
+                    Vec::new()
+                } else {
+                    input
+                        .parse_comma_separated(parse_layer_name)
+                        .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?
+                };
+                if names.len() > 1 {
+                    return Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid));
+                }
+                Ok(AtRulePrelude::Layer(names))
+            },
+            _ => Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name))),
+        }
+    }
+
+    fn rule_without_block(
+        &mut self,
+        _: Self::Prelude,
+        _: &ParserState,
+    ) -> Result<Self::AtRule, ()> {
+        Err(())
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        prelude: Self::Prelude,
+        _: &ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+        let start = input.position().byte_index();
+        let (rules, sources) = match self.recorder.as_deref_mut() {
+            Some(recorder) => {
+                let mut source = recorder.rule(
+                    match prelude {
+                        AtRulePrelude::Media(_) => SourceRuleKind::Media,
+                        AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
+                        AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
+                        AtRulePrelude::Keyframes(_) => unreachable!("rejected in parse_prelude"),
+                    },
+                    start,
+                    start,
+                );
+                let outer = std::mem::take(&mut recorder.rules);
+                let (_, rules, _) = parse_nested_body(
+                    input,
+                    self.log,
+                    self.user_agent,
+                    false,
+                    Some(&mut *recorder),
+                );
+                source.rules = std::mem::replace(&mut recorder.rules, outer);
+                source.block.end = input.position().byte_index();
+                (rules, Some(source))
+            }
+            None => {
+                let (_, rules, _) =
+                    parse_nested_body(input, self.log, self.user_agent, false, None);
+                (rules, None)
+            }
+        };
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.done = sources;
+        }
+        Ok(NestedItem::Rule(match prelude {
+            AtRulePrelude::Media(media) => CssRule::Media(Arc::new(MediaRule {
+                media: Arc::new(media),
+                rules,
+            })),
+            AtRulePrelude::Supports(condition, supported) => {
+                CssRule::Supports(Arc::new(SupportsRule {
+                    condition,
+                    supported,
+                    rules,
+                }))
+            }
+            AtRulePrelude::Layer(mut names) => CssRule::LayerBlock(Arc::new(LayerBlockRule {
+                name: names.pop(),
+                rules,
+            })),
+            AtRulePrelude::Keyframes(_) => unreachable!("rejected in parse_prelude"),
+        }))
+    }
+}
+
+impl<'i> RuleBodyItemParser<'i, NestedItem, NestedError> for NestedBodyParser<'_> {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+
+    fn parse_qualified(&self) -> bool {
+        true
     }
 }
 
@@ -1491,5 +2123,235 @@ mod layer_tests {
         );
         let sels: Vec<String> = sheet.style_rules().map(|r| r.selector_text()).collect();
         assert_eq!(sels, [".one", ".two"]);
+    }
+
+    #[test]
+    fn nesting_parsing_serialization_insert_rule_and_urls() {
+        let base = url::Url::parse("https://example.com/dir/page.html").unwrap();
+        let ctx = UrlContext::new(base, "https://example.com/dir/page.html");
+        let contents = StyleSheetContents::parse(
+            ".a {\n\
+               color: red;\n\
+               @unknown-at { foo: bar; }\n\
+               @layer s1, s2;\n\
+               @keyframes k { from { opacity: 0; } }\n\
+               background-image: url(lead.png);\n\
+               > .b { color: green; }\n\
+               xinvalid: 1;\n\
+               color:hover { opacity: 0.5; }\n\
+               border-top-width: 1px;\n\
+               background-image: url(trail.png);\n\
+               @media screen {\n\
+                 margin-top: 2px;\n\
+                 .c { background-image: url(deep.png); }\n\
+                 padding-top: 3px;\n\
+               }\n\
+               &.explicit-parent { color: black; }\n\
+               &div { color: blue; }\n\
+             }\n\
+             .no-lead-url {\n\
+               .nested-url { background-image: url(child.png); }\n\
+             }",
+            Some(ctx.clone()),
+        );
+        assert!(crate::selector::supports_selector("&"));
+        assert_eq!(contents.rules().len(), 2);
+        let outer = contents.rules()[0].as_style().unwrap();
+        // Dropped `@unknown-at`, statement `@layer`, and `@keyframes` did not split leading decls.
+        assert_eq!(
+            outer.block.css_text(),
+            "color: red; background-image: url(\"lead.png\");"
+        );
+        assert!(!has_unresolved_urls(contents.rules()));
+        // Kept children: `> .b`, `color:hover`, trailing `NestedDeclarations`, `@media screen`, `&.explicit-parent`.
+        assert_eq!(outer.rules.len(), 5);
+        assert_eq!(
+            outer.rules[4].as_style().unwrap().selector_text(),
+            "&.explicit-parent"
+        );
+        assert_eq!(outer.rules[0].as_style().unwrap().selector_text(), "& > .b");
+        assert_eq!(
+            outer.rules[1].as_style().unwrap().selector_text(),
+            "& color:hover"
+        );
+        let trailing = outer.rules[2].as_nested_declarations().unwrap();
+        assert_eq!(
+            trailing.css_text(),
+            "border-top-width: 1px; background-image: url(\"trail.png\");"
+        );
+        assert!(!trailing.block.has_unresolved_urls());
+        assert!(outer.rules[2].child_rules().is_none());
+        assert!(outer.rules[2].condition_text().is_none());
+        let media_children = outer.rules[3].child_rules().unwrap();
+        assert_eq!(media_children.len(), 3);
+        assert_eq!(
+            media_children[0]
+                .as_nested_declarations()
+                .unwrap()
+                .css_text(),
+            "margin-top: 2px;"
+        );
+        assert_eq!(
+            media_children[1].as_style().unwrap().selector_text(),
+            "& .c"
+        );
+        assert_eq!(
+            media_children[2]
+                .as_nested_declarations()
+                .unwrap()
+                .css_text(),
+            "padding-top: 3px;"
+        );
+
+        // `cssText` skips cleared `CSSNestedDeclarations` and flattens to single-line when none remain.
+        let cleared = outer.rules[2]
+            .as_nested_declarations()
+            .unwrap()
+            .with_style(CssPropertyValueSet::default());
+        assert_eq!(cleared.css_text(), "");
+        let only_empty_child = StyleRule {
+            selectors: outer.selectors.clone(),
+            block: outer.block.clone(),
+            rules: vec![CssRule::NestedDeclarations(Arc::new(cleared))],
+        };
+        assert_eq!(
+            only_empty_child.css_text(),
+            ".a { color: red; background-image: url(\"lead.png\"); }"
+        );
+
+        // `with_selector_text_in_context(nested = true)` prepends `&` and preserves block + rules.
+        let renamed = outer
+            .with_selector_text_in_context(".renamed", true)
+            .unwrap();
+        assert_eq!(renamed.selector_text(), "& .renamed");
+        assert_eq!(renamed.rules.len(), 5);
+        assert!(Arc::ptr_eq(&renamed.block, &outer.block));
+        let restyled = outer.with_style(CssPropertyValueSet::default());
+        assert_eq!(restyled.rules.len(), 5);
+
+        // `insert_rule_in_context` handles nested rules, declarations, errors, and eager URL resolution.
+        let outer_rule = &contents.rules()[0];
+        let with_url = outer_rule
+            .insert_rule_in_context(
+                "background-image: url(ins.png); bogus: 1;",
+                0,
+                true,
+                Some(&ctx),
+            )
+            .unwrap();
+        let inserted_decl = &with_url.child_rules().unwrap()[0];
+        assert!(inserted_decl.same(inserted_decl));
+        assert!(
+            !inserted_decl
+                .as_nested_declarations()
+                .unwrap()
+                .block
+                .has_unresolved_urls()
+        );
+        // Replacing inside `StyleSheetContents` keeps the exact same `Arc` because URLs are resolved.
+        let replaced = contents.replace_rule(outer_rule, with_url.clone()).unwrap();
+        assert!(replaced.rules()[0].same(&with_url));
+        assert!(replaced.rules()[0].child_rules().unwrap()[0].same(inserted_decl));
+
+        assert_eq!(
+            outer_rule.insert_rule_in_context("", 0, true, None).err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("bogus-prop: 1;", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context(".x {};", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("color: red; .x {}", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("color: red; % {}", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("@font-face {}", 0, true, None)
+                .err(),
+            Some(InsertRuleError::HierarchyRequest)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("@keyframes k {}", 0, true, None)
+                .err(),
+            Some(InsertRuleError::HierarchyRequest)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("@layer a, b;", 0, true, None)
+                .err(),
+            Some(InsertRuleError::HierarchyRequest)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("@font-face {} extra", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            outer_rule
+                .insert_rule_in_context("@font-face;", 0, true, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        // Top-level grouping rule rejects `@import` / `@namespace` with `HierarchyRequest`, bare decls with `Syntax`.
+        let top_media = StyleSheetContents::parse("@media all {}", None);
+        let media_rule = &top_media.rules()[0];
+        assert_eq!(
+            media_rule
+                .insert_rule_in_context("@import url('a.css');", 0, false, None)
+                .err(),
+            Some(InsertRuleError::HierarchyRequest)
+        );
+        assert_eq!(
+            media_rule
+                .insert_rule_in_context(
+                    "@namespace svg 'http://www.w3.org/2000/svg';",
+                    0,
+                    false,
+                    None
+                )
+                .err(),
+            Some(InsertRuleError::HierarchyRequest)
+        );
+        assert_eq!(
+            media_rule
+                .insert_rule_in_context("color: red;", 0, false, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+        assert_eq!(
+            media_rule
+                .insert_rule_in_context("@import;", 0, false, None)
+                .err(),
+            Some(InsertRuleError::Syntax)
+        );
+
+        // `Stylesheet::style_rules` visits nested style rules in pre-order.
+        let mut log = ParseLog::default();
+        let sheet = Stylesheet::parse(
+            ".a { .b {} @media all { .c {} } }",
+            Origin::Author,
+            &mut log,
+        );
+        let sels: Vec<String> = sheet.style_rules().map(|r| r.selector_text()).collect();
+        assert_eq!(sels, [".a", "& .b", "& .c"]);
     }
 }

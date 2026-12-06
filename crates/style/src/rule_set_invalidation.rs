@@ -29,6 +29,7 @@ use css::media::MediaEnvironment;
 use css::selector::{Impl, PseudoElement};
 use dom::{Cx, NameId, NodeRef, names};
 use rustc_hash::{FxHashMap, FxHashSet};
+use selectors::SelectorList;
 use selectors::parser::{Combinator, Component, Selector};
 
 use crate::invalidation::{InvalidationFeatures, SiblingInvalidation, nests};
@@ -170,25 +171,47 @@ impl RuleSetInvalidation {
     }
 
     fn add_rule(&mut self, rule: &CssRule, environment: &MediaEnvironment) -> bool {
+        self.add_rule_in_context(rule, environment, None)
+    }
+
+    fn add_rule_in_context(
+        &mut self,
+        rule: &CssRule,
+        environment: &MediaEnvironment,
+        parent: Option<&SelectorList<Impl>>,
+    ) -> bool {
         match rule {
-            CssRule::Style(rule) => rule
-                .selectors
-                .slice()
-                .iter()
-                .all(|selector| self.add_selector(selector)),
+            CssRule::Style(rule) => {
+                let expanded = parent.map(|parent| rule.selectors.replace_parent_selector(parent));
+                let selectors = expanded.as_ref().unwrap_or(&rule.selectors);
+                selectors
+                    .slice()
+                    .iter()
+                    .all(|selector| self.add_selector(selector))
+                    && rule
+                        .rules
+                        .iter()
+                        .all(|child| self.add_rule_in_context(child, environment, Some(selectors)))
+            }
+            CssRule::NestedDeclarations(_) => parent.is_none_or(|parent| {
+                parent
+                    .slice()
+                    .iter()
+                    .all(|selector| self.add_selector(selector))
+            }),
             CssRule::Media(rule) => {
                 !rule.media.matches(environment)
                     || rule
                         .rules
                         .iter()
-                        .all(|rule| self.add_rule(rule, environment))
+                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
             CssRule::Supports(rule) => {
                 !rule.supported
                     || rule
                         .rules
                         .iter()
-                        .all(|rule| self.add_rule(rule, environment))
+                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
             // Anonymous `@layer { ... }` blocks and `@layer a, b;` statements
             // may shift the cascade order of unchanged rules in other sheets:
@@ -200,7 +223,7 @@ impl RuleSetInvalidation {
                     && rule
                         .rules
                         .iter()
-                        .all(|rule| self.add_rule(rule, environment))
+                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
             CssRule::LayerStatement(_) => false,
             // What an animation-name finds, which any element may have
@@ -235,12 +258,12 @@ impl RuleSetInvalidation {
             self.slotted = true;
             return true;
         }
-        if subject
-            .iter()
-            .any(|component| matches!(component, Component::Host(_)))
-        {
+        if css::rule_set::subject_only_host(selector) {
             self.host = true;
             return true;
+        }
+        if css::rule_set::subject_has_host(selector) {
+            self.host = true;
         }
         #[cfg(debug_assertions)]
         self.selectors.push(selector.clone());
@@ -418,6 +441,7 @@ pub(crate) struct ScopeSheetRules<'a> {
 fn address(rule: &CssRule) -> *const () {
     match rule {
         CssRule::Style(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::NestedDeclarations(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Media(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Supports(rule) => Arc::as_ptr(rule).cast(),
         CssRule::LayerBlock(rule) => Arc::as_ptr(rule).cast(),

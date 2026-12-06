@@ -10,11 +10,13 @@ use computed_style::{
     BoxOrient, ComputedStyle, Content, Display, Float, HighlightStyle, LengthPercentage,
     ListStylePosition, PseudoId, StyleColor,
 };
+use css::CssPropertyValueSet;
+#[cfg(test)]
+use css::StyleRule;
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::stylesheet::Origin;
 use css::values::{ComputeContext, SpecifiedColor};
 use css::variables::{CustomDeclared, UnparsedValue, compute_custom_properties_with_rollback};
-use css::{CssPropertyValueSet, StyleRule};
 use gfx::SizeF;
 
 use crate::theme;
@@ -1363,8 +1365,9 @@ pub type Blocks<'a> = smallvec::SmallVec<[Block<'a>; 16]>;
 /// Whose a declaration block is, for the matched properties cache.
 #[derive(Clone, Copy)]
 pub enum BlockSource<'a> {
-    /// A rule's: one rule's block is always the same.
-    Rule(&'a Arc<StyleRule>),
+    /// A rule's (style rule or `CSSNestedDeclarations`): one rule's block is
+    /// shared as an immutable `Arc`.
+    Rule(&'a Arc<CssPropertyValueSet>),
     /// The presentational hints, shared as an `Arc` so caching clones only the
     /// handle, with a digest of the attributes they are of (`hints_digest`).
     Hints(&'a Arc<CssPropertyValueSet>, u64),
@@ -1538,10 +1541,10 @@ pub struct CacheEntry {
 /// need not be stored.
 #[derive(Clone)]
 pub enum CachedBlock {
-    RuleUaNormal(Arc<StyleRule>, u16, u16),
-    RuleUaImportant(Arc<StyleRule>, u16, u16),
-    RuleAuthorNormal(Arc<StyleRule>, u16, u16),
-    RuleAuthorImportant(Arc<StyleRule>, u16, u16),
+    RuleUaNormal(Arc<CssPropertyValueSet>, u16, u16),
+    RuleUaImportant(Arc<CssPropertyValueSet>, u16, u16),
+    RuleAuthorNormal(Arc<CssPropertyValueSet>, u16, u16),
+    RuleAuthorImportant(Arc<CssPropertyValueSet>, u16, u16),
     HintsNormal(Arc<CssPropertyValueSet>),
     HintsImportant(Arc<CssPropertyValueSet>),
 }
@@ -2681,9 +2684,9 @@ mod tests {
                     specificity,
                     order,
                 },
-                &rule.block,
+                rule.block.as_ref(),
                 important,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         };
 
@@ -2782,9 +2785,9 @@ mod tests {
                     specificity: 10,
                     order,
                 },
-                &rule.block,
+                rule.block.as_ref(),
                 important,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         }
         let parent_with = |mutate: fn(&mut ComputedStyle)| {
@@ -3141,7 +3144,7 @@ mod tests {
                 },
                 &rule.block,
                 false,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         }
         let parent_with_color = |r, g, b| {
@@ -3331,7 +3334,7 @@ mod tests {
                 },
                 &rule.block,
                 false,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         }
         fn all_apply(_: LonghandId) -> bool {
@@ -3501,7 +3504,7 @@ mod tests {
                 },
                 &rule.block,
                 false,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         }
         fn all_apply(_: LonghandId) -> bool {
@@ -4146,7 +4149,7 @@ mod tests {
                 },
                 &rule.block,
                 false,
-                BlockSource::Rule(rule),
+                BlockSource::Rule(&rule.block),
             )
         }
 

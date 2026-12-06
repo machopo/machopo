@@ -202,6 +202,10 @@ pub(crate) fn insert_rule_error(
             ExceptionName::IndexSize,
             format!("insertRule: index {index} is past the {len} rules"),
         ),
+        InsertRuleError::HierarchyRequest => dom_error(
+            ExceptionName::HierarchyRequest,
+            format!("insertRule: \"{rule}\" cannot be inserted into this rule"),
+        ),
         InsertRuleError::Syntax => dom_error(
             ExceptionName::Syntax,
             format!("insertRule: \"{rule}\" isn't a rule machopo parses"),

@@ -6014,3 +6014,8 @@ css/css-cascade/revert-val-008.html
 css/css-cascade/revert-val-009.html
 css/css-cascade/revert-val-010.html
 css/css-cascade/revert-val-011.html
+
+# CSS Nesting 1 (including `CSSNestedDeclarations` and
+# `CSSStyleRule : CSSGroupingRule`). Two metadata files cover subtests that
+# need `@container`, `@scope`, or `revert-rule`.
+css/css-nesting/

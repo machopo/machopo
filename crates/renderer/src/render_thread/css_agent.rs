@@ -428,10 +428,14 @@ impl CssAgent {
             css::stylesheet::Origin::UserAgent => "user-agent",
             css::stylesheet::Origin::Author => "regular",
         };
+        let style_block = matched
+            .nested_declarations
+            .as_deref()
+            .map_or_else(|| matched.rule.style(), css::NestedDeclarationsRule::style);
         let mut rule = json!({
             "selectorList": { "selectors": selectors, "text": matched.rule.selector_text() },
             "origin": origin,
-            "style": style_json(matched.rule.style()),
+            "style": style_json(style_block),
         });
         // The sheet it is of: none for the UA's.
         let Some(sheet) = matched.sheet else {
@@ -443,7 +447,7 @@ impl CssAgent {
         let Some(sheet) = sheets.iter().find(|info| info.id == sheet) else {
             return rule;
         };
-        let Some(path) = rule_path(sheet.contents.rules(), &matched.rule) else {
+        let Some(path) = rule_path(sheet.contents.rules(), matched) else {
             return rule;
         };
         let source = self.source(sheet);
@@ -453,7 +457,9 @@ impl CssAgent {
         let mut rules = sheet.contents.rules();
         let mut sources = Some(&source.rules[..]);
         let mut found = None;
-        for &at in &path {
+        let mut last_style_source = None;
+        let last_depth = path.len().saturating_sub(1);
+        for (depth, &at) in path.iter().enumerate() {
             let here = sources.and_then(|sources| sources.get(at));
             let prelude = here.map(|here| (&source.text[here.prelude.clone()], &here.prelude));
             match &rules[at] {
@@ -488,6 +494,14 @@ impl CssAgent {
                 CssRule::LayerBlock(group) => {
                     rules = &group.rules;
                 }
+                CssRule::Style(group) if depth < last_depth => {
+                    last_style_source = here;
+                    rules = &group.rules;
+                }
+                CssRule::Style(_) => {
+                    last_style_source = here;
+                    found = here;
+                }
                 _ => found = here,
             }
             sources = here.map(|here| &here.rules[..]);
@@ -511,19 +525,21 @@ impl CssAgent {
         let Some(found) = found else {
             return rule;
         };
-        // Its selectors as written, if the parser found as many.
+        // Its selectors as written (for `CSSNestedDeclarations`, its enclosing
+        // style rule's), if the parser found as many.
+        let selector_source = last_style_source.unwrap_or(found);
         let selectors = &mut rule["selectorList"]["selectors"];
-        if selectors.as_array().map(Vec::len) == Some(found.selectors.len()) {
+        if selectors.as_array().map(Vec::len) == Some(selector_source.selectors.len()) {
             for (selector, range) in selectors
                 .as_array_mut()
                 .into_iter()
                 .flatten()
-                .zip(&found.selectors)
+                .zip(&selector_source.selectors)
             {
                 selector["text"] = source.text[range.clone()].trim_end().into();
                 selector["range"] = source.lines.range(&source.text, range);
             }
-            let texts: Vec<&str> = found
+            let texts: Vec<&str> = selector_source
                 .selectors
                 .iter()
                 .map(|range| source.text[range.clone()].trim_end())
@@ -1435,12 +1451,26 @@ fn text_if_same(
         .then(|| Rc::from(text))
 }
 
-/// Where `target` is in `rules`: its index in each list down to it, through
-/// the group rules it is in. None if it isn't there.
-fn rule_path(rules: &[CssRule], target: &Arc<css::StyleRule>) -> Option<Vec<usize>> {
+/// Where `target` (a `StyleRule` or `CSSNestedDeclarations`) is in `rules`:
+/// its index in each list down to it, through the group rules and enclosing
+/// style rules it is in. None if it isn't there.
+fn rule_path(rules: &[CssRule], target: &style::ExplainedRule) -> Option<Vec<usize>> {
     for (at, rule) in rules.iter().enumerate() {
         let inner = match rule {
-            CssRule::Style(style) if Arc::ptr_eq(style, target) => return Some(vec![at]),
+            CssRule::NestedDeclarations(decl)
+                if target
+                    .nested_declarations
+                    .as_ref()
+                    .is_some_and(|want| Arc::ptr_eq(decl, want)) =>
+            {
+                return Some(vec![at]);
+            }
+            CssRule::Style(style)
+                if target.nested_declarations.is_none() && Arc::ptr_eq(style, &target.rule) =>
+            {
+                return Some(vec![at]);
+            }
+            CssRule::Style(group) => &group.rules,
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
             CssRule::LayerBlock(group) => &group.rules,

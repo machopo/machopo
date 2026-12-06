@@ -162,8 +162,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "MediaList",
             "CSSRuleList",
             "CSSRule",
-            "CSSStyleRule",
             "CSSGroupingRule",
+            "CSSStyleRule",
+            "CSSNestedDeclarations",
             "CSSConditionRule",
             "CSSMediaRule",
             "CSSSupportsRule",
@@ -419,8 +420,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "MediaList"
                 | "CSSRuleList"
                 | "CSSRule"
-                | "CSSStyleRule"
                 | "CSSGroupingRule"
+                | "CSSStyleRule"
+                | "CSSNestedDeclarations"
                 | "CSSConditionRule"
                 | "CSSMediaRule"
                 | "CSSSupportsRule"

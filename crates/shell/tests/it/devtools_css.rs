@@ -1840,3 +1840,64 @@ fn matched_rules_and_keyframes_inside_layers_keep_source_ranges() {
         " opacity: 1 "
     );
 }
+
+#[test]
+fn matched_nested_rules_and_declarations_keep_source_ranges() {
+    let (_machopo, mut page, document, _server) = css_page(
+        "<!DOCTYPE html><style>\n\
+         .card {\n\
+           color: red;\n\
+           &.active { opacity: 0.5; }\n\
+           @media all { z-index: 2; }\n\
+           padding-top: 4px;\n\
+         }\n\
+         </style><div id=x class='card active'>x</div>",
+    );
+    let x = node(&mut page, &document, "#x");
+    let matched = result(page.call(None, "CSS.getMatchedStylesForNode", json!({ "nodeId": x })));
+    let rules: Vec<&Value> = matched["matchedCSSRules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|rule| rule["rule"]["origin"] == "regular")
+        .map(|rule| &rule["rule"])
+        .collect();
+    assert_eq!(rules.len(), 4, "{rules:?}");
+    // 0: leading declarations of `.card` (must NOT swallow `&.active` as a bad declaration).
+    assert_eq!(rules[0]["selectorList"]["text"], ".card");
+    let lead_sourced: Vec<&Value> = rules[0]["style"]["cssProperties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|prop| prop.get("range").is_some())
+        .collect();
+    assert_eq!(lead_sourced.len(), 1, "{lead_sourced:?}");
+    assert_eq!(lead_sourced[0]["name"], "color");
+    assert_ne!(lead_sourced[0].get("parsedOk"), Some(&json!(false)));
+    assert_eq!(rules[0]["style"]["cssText"], "\ncolor: red;");
+    // 1: nested `@media all` `CSSNestedDeclarations` (inherits `.card` selectorList + media chain,
+    // and its parsed property list comes from the nested declarations block, not outer `.card`).
+    assert_eq!(rules[1]["selectorList"]["text"], ".card");
+    assert_eq!(rules[1]["style"]["cssProperties"][0]["name"], "z-index");
+    let media_parsed: Vec<&Value> = rules[1]["style"]["cssProperties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|prop| prop.get("range").is_none())
+        .collect();
+    assert_eq!(media_parsed.len(), 1, "{media_parsed:?}");
+    assert_eq!(media_parsed[0]["name"], "z-index");
+    assert_eq!(rules[1]["media"][0]["text"], "all");
+    assert_eq!(
+        range(&rules[1]["selectorList"]["selectors"][0]["range"]),
+        (1, 0, 1, 5)
+    );
+    // 2: trailing `CSSNestedDeclarations` (`padding-top: 4px;`).
+    assert_eq!(rules[2]["selectorList"]["text"], ".card");
+    assert_eq!(rules[2]["style"]["cssProperties"][0]["name"], "padding-top");
+    // 3: `&.active` (higher specificity (0,2,0), comes last).
+    assert_eq!(rules[3]["selectorList"]["text"], "&.active");
+    assert_eq!(rules[3]["style"]["cssProperties"][0]["name"], "opacity");
+    assert_eq!(rules[3]["style"]["cssText"], " opacity: 0.5; ");
+    assert_eq!(range(&rules[3]["style"]["range"]), (3, 10, 3, 25));
+}

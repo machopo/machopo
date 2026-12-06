@@ -3134,8 +3134,8 @@ fn match_flat_index<'t, 's>(
                         layer_order,
                         cold.specificity,
                         first.saturating_add(cold.rule as usize),
-                        &active.rule.block,
-                        BlockSource::Rule(&active.rule),
+                        &active.block,
+                        BlockSource::Rule(&active.block),
                     );
                 } else if !needs_merge {
                     if let Some(existing) = matched_multi
@@ -3205,8 +3205,8 @@ fn match_flat_index<'t, 's>(
                 layer_order,
                 specificity,
                 first.saturating_add(rule_idx as usize),
-                &active.rule.block,
-                BlockSource::Rule(&active.rule),
+                &active.block,
+                BlockSource::Rule(&active.block),
             );
         }
     }
@@ -3302,8 +3302,8 @@ fn match_flat_marker_index<'t, 's>(
                     layer_order,
                     cold.specificity,
                     first.saturating_add(cold.rule as usize),
-                    &active.rule.block,
-                    BlockSource::Rule(&active.rule),
+                    &active.block,
+                    BlockSource::Rule(&active.block),
                 );
             } else if !needs_merge {
                 if let Some(existing) = matched_multi
@@ -3352,8 +3352,8 @@ fn match_flat_marker_index<'t, 's>(
                 layer_order,
                 specificity,
                 first.saturating_add(rule_idx as usize),
-                &active.rule.block,
-                BlockSource::Rule(&active.rule),
+                &active.block,
+                BlockSource::Rule(&active.block),
             );
         }
     }

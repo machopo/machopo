@@ -36,26 +36,39 @@ pub(crate) fn set_style<'gc>(
     set_css_text(cx, cx.style_declaration(this), value)
 }
 
-/// The declarations of `rule` (a style rule's, a keyframe's) as they are.
+/// The declarations of `rule` (a style rule's, nested declarations', or a
+/// keyframe's) as they are.
 fn rule_block<'gc>(cx: &ApiCx<'_, 'gc>, rule: Gc<'gc, dom::CssRule>) -> CssPropertyValueSet {
     match cx.css_rule(rule) {
         css::CssRule::Keyframe(keyframe) => keyframe.block.clone(),
         css::CssRule::Style(style) => style.style().clone(),
-        _ => unreachable!("a style rule's or a keyframe's declarations"),
+        css::CssRule::NestedDeclarations(decl) => decl.style().clone(),
+        _ => unreachable!("a style rule's, nested declarations', or keyframe's declarations"),
     }
 }
 
-/// `rule` with `block` as its declarations, put in.
+/// `rule` with `block` as its declarations, put in, resolving `url()`s against
+/// the owning sheet's `UrlContext` before replacing the rule chain so cached
+/// CSSOM `Arc`s stay in sync.
 fn set_rule_block<'gc>(
     cx: &ApiCx<'_, 'gc>,
     rule: Gc<'gc, dom::CssRule>,
-    block: CssPropertyValueSet,
+    mut block: CssPropertyValueSet,
 ) {
+    if block.has_unresolved_urls()
+        && let Some(sheet) = cx.css_rule_sheet(rule)
+        && let Some(context) = cx.style_sheet_contents(sheet).url_context()
+    {
+        block.resolve_urls(context);
+    }
     let now = cx.css_rule(rule);
     let changed = match &now {
         css::CssRule::Keyframe(_) => now.with_keyframe_block(block),
         css::CssRule::Style(style) => css::CssRule::Style(Arc::new(style.with_style(block))),
-        _ => unreachable!("a style rule's or a keyframe's declarations"),
+        css::CssRule::NestedDeclarations(decl) => {
+            css::CssRule::NestedDeclarations(Arc::new(decl.with_style(block)))
+        }
+        _ => unreachable!("a style rule's, nested declarations', or keyframe's declarations"),
     };
     cx.set_css_rule(rule, changed);
 }

@@ -105,6 +105,7 @@ pub struct StyleSheetList {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleKind {
     Style,
+    NestedDeclarations,
     Media,
     Supports,
     LayerBlock,
@@ -678,6 +679,7 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn css_rule_kind(&self, rule: Gc<'gc, CssRule>) -> RuleKind {
         match self.css_rule(rule) {
             Rule::Style(_) => RuleKind::Style,
+            Rule::NestedDeclarations(_) => RuleKind::NestedDeclarations,
             Rule::Media(_) => RuleKind::Media,
             Rule::Supports(_) => RuleKind::Supports,
             Rule::LayerBlock(_) => RuleKind::LayerBlock,

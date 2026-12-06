@@ -7618,6 +7618,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::CssStyleSheet(_) => const { crate::declare::interface_index("CSSStyleSheet") },
         ObjectRef::CssRule(rule) => match cx.css_rule_kind(rule) {
             dom::RuleKind::Style => const { crate::declare::interface_index("CSSStyleRule") },
+            dom::RuleKind::NestedDeclarations => {
+                const { crate::declare::interface_index("CSSNestedDeclarations") }
+            }
             dom::RuleKind::Media => const { crate::declare::interface_index("CSSMediaRule") },
             dom::RuleKind::Supports => const { crate::declare::interface_index("CSSSupportsRule") },
             dom::RuleKind::LayerBlock => {

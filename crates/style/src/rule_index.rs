@@ -815,8 +815,8 @@ impl RuleIndex {
             names: dom::StyleNames::default(),
         };
         let mut found = Vec::new();
-        for (rule, active) in index.set.rules().iter().enumerate() {
-            let selectors = active.rule.selectors.slice();
+        for rule in 0..index.set.rules().len() {
+            let selectors = index.set.rule_selectors(rule).slice();
             let mut analyzed = smallvec::SmallVec::<[Analyzed; 4]>::with_capacity(selectors.len());
             for selector in selectors {
                 number_names(selector, serial);
@@ -880,10 +880,15 @@ impl RuleIndex {
                     info.requires_html_ns,
                     info.requires_svg_ns,
                 );
-                found.push((info.bucket.clone(), info.target, hot));
+                found.push((info.bucket.clone(), info.also_host, info.target, hot));
             }
         }
-        for (bucket, target, entry) in found {
+        for (bucket, also_host, target, entry) in found {
+            if also_host {
+                let mut host_entry = entry;
+                host_entry.subject_bloom = 0;
+                index.host.push(host_entry);
+            }
             match bucket {
                 Bucket::Host => index.host.push(entry),
                 Bucket::Slotted => index.slotted.push(entry),
@@ -1054,6 +1059,10 @@ enum Bucket {
 
 struct Analyzed {
     bucket: Bucket,
+    /// True when the selector also contains `:host` / `:host()` inside a
+    /// multi-branch subject `:is()` / `:where()` (e.g. `:is(:host, .a)`), so
+    /// it must be indexed in `index.host` in addition to its tree bucket.
+    also_host: bool,
     subject_bloom: u64,
     covered: Covered,
     code_or_name: u32,
@@ -1132,6 +1141,109 @@ fn extract_is_tag_union(
     Some(tags)
 }
 
+/// Extracts the best bucket key from the rightmost element compound of a
+/// single-branch `:is(...)` or `:where(...)` (e.g. `.card { &:hover {} }`
+/// expanded to `:is(.card):hover`), recursing through nested single-branch
+/// `:is()` / `:where()` (Blink's `RuleSet::FindBestRuleSetAndAdd`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "populates the caller's candidate bucket key slots directly without an intermediate struct"
+)]
+fn extract_single_is_keys<'a>(
+    list: &'a [Selector<Impl>],
+    serial: u32,
+    id: &mut Option<&'a CssIdent>,
+    class: &mut Option<&'a CssIdent>,
+    tag: &mut Option<(&'a CssIdent, &'a CssIdent)>,
+    attr_key: &mut Option<(NameId, NameId)>,
+    has_subject_attr: &mut bool,
+    subject_bloom: &mut u64,
+) {
+    let [inner] = list else {
+        return;
+    };
+    if inner.pseudo_element().is_some() {
+        return;
+    }
+    for component in inner.iter() {
+        match component {
+            Component::ID(name) => {
+                *id = Some(name);
+                *subject_bloom |= id_bloom_bits(name_hash(&name.0));
+            }
+            Component::Class(name) => {
+                if class.is_none() {
+                    *class = Some(name);
+                }
+                *subject_bloom |= class_bloom_bits(name_hash(&name.0));
+            }
+            Component::LocalName(name) => {
+                *tag = Some((&name.name, &name.lower_name));
+                *subject_bloom |= tag_bloom_bits(name_hash(&name.lower_name.0));
+            }
+            Component::AttributeInNoNamespaceExists {
+                local_name,
+                local_name_lower,
+            } => {
+                *has_subject_attr = true;
+                *subject_bloom |= attr_bloom_bits(name_hash(&local_name_lower.0));
+                if attr_key.is_none() {
+                    let n = local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name.0));
+                    let l = local_name_lower
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name_lower.0));
+                    *attr_key = Some((n, l));
+                }
+            }
+            Component::AttributeInNoNamespace { local_name, .. } => {
+                *has_subject_attr = true;
+                *subject_bloom |= attr_bloom_bits(name_hash(&local_name.0));
+                if attr_key.is_none() {
+                    let n = local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&local_name.0));
+                    *attr_key = Some((n, n));
+                }
+            }
+            Component::AttributeOther(attribute) => {
+                *has_subject_attr = true;
+                *subject_bloom |= attr_bloom_bits(name_hash(&attribute.local_name_lower.0));
+                if attr_key.is_none() {
+                    let n = attribute
+                        .local_name
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&attribute.local_name.0));
+                    let l = attribute
+                        .local_name_lower
+                        .1
+                        .get(serial)
+                        .unwrap_or_else(|| names::intern(&attribute.local_name_lower.0));
+                    *attr_key = Some((n, l));
+                }
+            }
+            Component::Is(nested) | Component::Where(nested) => {
+                extract_single_is_keys(
+                    nested.slice(),
+                    serial,
+                    id,
+                    class,
+                    tag,
+                    attr_key,
+                    has_subject_attr,
+                    subject_bloom,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Static analysis of one selector at index-build time: chooses its narrowest
 /// bucket, computes its 64-bit `subject_bloom`, detects unreachable top-level
 /// `:visited`, determines whether hitting its bucket proves the entire
@@ -1146,6 +1258,10 @@ fn analyze(
     let mut class: Option<&CssIdent> = None;
     let mut tag: Option<(&CssIdent, &CssIdent)> = None;
     let mut attr_key: Option<(NameId, NameId)> = None;
+    let mut is_id: Option<&CssIdent> = None;
+    let mut is_class: Option<&CssIdent> = None;
+    let mut is_tag: Option<(&CssIdent, &CssIdent)> = None;
+    let mut is_attr_key: Option<(NameId, NameId)> = None;
     let mut is_tag_union: Option<smallvec::SmallVec<[(NameId, NameId); 6]>> = None;
     let mut has_link_pseudo = false;
     let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
@@ -1292,8 +1408,20 @@ fn analyze(
                 subject_has_extra = true;
             }
             Component::Is(list) | Component::Where(list) => {
-                if is_tag_union.is_none() {
-                    is_tag_union = extract_is_tag_union(list.slice(), serial);
+                let slice = list.slice();
+                if slice.len() == 1 {
+                    extract_single_is_keys(
+                        slice,
+                        serial,
+                        &mut is_id,
+                        &mut is_class,
+                        &mut is_tag,
+                        &mut is_attr_key,
+                        &mut has_subject_attr,
+                        &mut subject_bloom,
+                    );
+                } else if is_tag_union.is_none() {
+                    is_tag_union = extract_is_tag_union(slice, serial);
                 }
                 seen_side_effect = true;
                 subject_has_extra = true;
@@ -1312,18 +1440,24 @@ fn analyze(
 
     let mut intern = |text: &str| pin_value(pinned_values, text);
 
+    let has_nested_host = !host && css::rule_set::subject_has_host(selector);
+    let only_host = host || css::rule_set::subject_only_host(selector);
     let mut force_multi = false;
+    let mut key_from_is = false;
     let bucket = if slotted {
         Bucket::Slotted
-    } else if host {
+    } else if only_host {
         Bucket::Host
     } else if part {
         Bucket::ShadowPart
-    } else if let Some(id_ident) = id {
+    } else if let Some(id_ident) = id.or(is_id) {
+        key_from_is = id.is_none();
         Bucket::Id(intern(&id_ident.0))
-    } else if let Some(class_ident) = class {
+    } else if let Some(class_ident) = class.or(is_class) {
+        key_from_is = class.is_none();
         Bucket::Class(names::intern(&class_ident.0.to_ascii_lowercase()))
-    } else if let Some((name, lower)) = tag {
+    } else if let Some((name, lower)) = tag.or(is_tag) {
+        key_from_is = tag.is_none();
         let name_id = name.1.get(serial).unwrap_or_else(|| names::intern(&name.0));
         let lower_id = lower
             .1
@@ -1331,6 +1465,7 @@ fn analyze(
             .unwrap_or_else(|| names::intern(&lower.0));
         Bucket::Tag(name_id, lower_id)
     } else if let Some(tags) = is_tag_union {
+        key_from_is = true;
         Bucket::Tags(tags)
     } else if has_link_pseudo && !has_pseudo {
         // `:link` / `:any-link` can only ever match HTML `<a>` or `<area>`.
@@ -1340,7 +1475,8 @@ fn analyze(
             (names::local::A, names::local::A),
             (names::local::AREA, names::local::AREA),
         ])
-    } else if let Some((name, lower)) = attr_key {
+    } else if let Some((name, lower)) = attr_key.or(is_attr_key) {
+        key_from_is = attr_key.is_none();
         if name != lower {
             force_multi = true;
         }
@@ -1348,6 +1484,7 @@ fn analyze(
     } else {
         Bucket::Other
     };
+    let also_host = has_nested_host && !only_host && !slotted && !part;
 
     let is_part_bucket = matches!(bucket, Bucket::ShadowPart);
     let mut target = selector_target(selector, is_part_bucket);
@@ -1369,6 +1506,7 @@ fn analyze(
     if target == TARGET_SKIP {
         return Analyzed {
             bucket,
+            also_host: false,
             subject_bloom: 0,
             covered: Covered::None,
             code_or_name: 0,
@@ -1402,6 +1540,7 @@ fn analyze(
         };
         return Analyzed {
             bucket,
+            also_host: false,
             subject_bloom: 0,
             covered: Covered::None,
             code_or_name,
@@ -1459,6 +1598,7 @@ fn analyze(
     if covered != Covered::None {
         return Analyzed {
             bucket,
+            also_host: false,
             subject_bloom,
             covered,
             code_or_name: covered_name,
@@ -1475,8 +1615,10 @@ fn analyze(
         };
     }
 
-    // Choose bucket-key op hoist hint when the selector lives in a keyed bucket.
-    let key_hint = if !in_keyed_bucket {
+    // Choose bucket-key op hoist hint when the selector lives in a keyed bucket
+    // derived from its direct subject compound (never skip across `:is()` /
+    // `:where()` boundaries).
+    let key_hint = if !in_keyed_bucket || key_from_is {
         BucketKeyHint::None
     } else {
         match &bucket {
@@ -1512,6 +1654,7 @@ fn analyze(
 
     Analyzed {
         bucket,
+        also_host,
         subject_bloom,
         covered: Covered::None,
         code_or_name,
@@ -1937,8 +2080,8 @@ mod tests {
                 "unexpected UA subject attr bucket {attr_key:?}"
             );
         }
-        for active in ua.set.rules() {
-            for sel in active.rule.selectors.slice() {
+        for rule in 0..ua.set.rules().len() {
+            for sel in ua.set.rule_selectors(rule).slice() {
                 let mut iter = sel.iter();
                 if sel.pseudo_element().is_some() {
                     for _ in &mut iter {}
@@ -2010,5 +2153,80 @@ mod tests {
         })
         .join()
         .expect("worker thread read RuleIndex cleanly");
+    }
+
+    #[test]
+    fn single_branch_is_buckets_nested_selectors() {
+        let idx = index_of(
+            ".card { &:hover { color: red } }\n\
+             #hero { &.active { color: red } }\n\
+             .a { .b { &:hover { color: red } } }\n\
+             section { &:focus { color: red } }\n\
+             [data-x] { &:hover { color: red } }\n\
+             :host { &::before { content: 'x' } }\n\
+             :host, .mixed { & { color: red } }",
+            false,
+        );
+        let card = names::intern("card");
+        let active = names::intern("active");
+        let b = names::intern("b");
+        let section = names::intern("section");
+        let data_x = names::intern("data-x");
+        let hero_addr = dom::intern_value("hero").addr();
+
+        // `.card { &:hover }` -> `:is(.card):hover` lands in `classes["card"]` with `SkipKey::None`.
+        let card_entries = idx.classes.get(&card).expect("card bucket");
+        assert!(
+            card_entries
+                .iter()
+                .any(|e| idx.cold(*e).rule == 1 && idx.cold(*e).skip_key() == SkipKey::None),
+            "nested `:is(.card):hover` should bucket under `.card` without skipping first op"
+        );
+        assert!(
+            idx.other.iter().all(|e| idx.cold(*e).rule != 1),
+            "nested `:is(.card):hover` must not fall back to `other`"
+        );
+
+        // `#hero { &.active }` -> `:is(#hero).active` prefers narrower `#hero` id bucket, no skip.
+        let hero_entries = idx.ids.get(&hero_addr).expect("hero bucket");
+        assert!(
+            hero_entries
+                .iter()
+                .any(|e| idx.cold(*e).rule == 3 && idx.cold(*e).skip_key() == SkipKey::None)
+        );
+        assert!(
+            idx.classes
+                .get(&active)
+                .is_none_or(|v| v.iter().all(|e| idx.cold(*e).rule != 3))
+        );
+
+        // `.a { .b { &:hover } }` -> `:is(:is(.a) .b):hover` buckets under subject `.b`.
+        let b_entries = idx.classes.get(&b).expect("b bucket");
+        assert!(b_entries.iter().any(|e| idx.cold(*e).rule == 6));
+        assert!(idx.other.iter().all(|e| idx.cold(*e).rule != 6));
+
+        // `section { &:focus }` -> tag bucket `section`.
+        let sec_entries = idx.tags.get(&section).expect("section bucket");
+        assert!(sec_entries.iter().any(|e| idx.cold(*e).rule == 8));
+        assert!(idx.other.iter().all(|e| idx.cold(*e).rule != 8));
+
+        // `[data-x] { &:hover }` -> attr bucket `data-x` with `has_attr_selectors`.
+        assert!(idx.has_attr_selectors);
+        let attr_entries = idx.attrs.get(&data_x).expect("data-x bucket");
+        assert!(attr_entries.iter().any(|e| idx.cold(*e).rule == 10));
+        assert!(idx.other.iter().all(|e| idx.cold(*e).rule != 10));
+
+        // `:host { &::before }` -> `host` bucket only.
+        assert!(idx.host.iter().any(|e| idx.cold(*e).rule == 12));
+        assert!(idx.other.iter().all(|e| idx.cold(*e).rule != 12));
+
+        // `:host, .mixed { & }` -> in BOTH `host` (with `subject_bloom == 0`) and `other`.
+        let mixed_host = idx
+            .host
+            .iter()
+            .find(|e| idx.cold(**e).rule == 14)
+            .expect("mixed host entry");
+        assert_eq!(mixed_host.subject_bloom, 0);
+        assert!(idx.other.iter().any(|e| idx.cold(*e).rule == 14));
     }
 }

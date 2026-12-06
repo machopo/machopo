@@ -3778,17 +3778,19 @@ crate::declare! {
         const SUPPORTS_RULE: u32 = 12;
     }
 
-    // Its parent is `CSSRule`, not CSS Nesting's `CSSGroupingRule`: machopo
-    // has no nesting, so a style rule has no rules of its own.
-    interface CSSStyleRule : CSSRule [type = dom::CssRule] {
-        attribute selectorText: DomString, get = cssom::selector_text, set = cssom::set_selector_text;
-        attribute style: CSSStyleProperties, get = cssom::style, set: DomString = cssom::set_style;
-    }
-
     interface CSSGroupingRule : CSSRule [type = dom::CssRule] {
         attribute cssRules: CSSRuleList, get = cssom::css_rules;
         method insertRule(rule: DomString, index?: u32) -> u32 = cssom::insert_rule;
         method deleteRule(index: u32) = cssom::delete_rule;
+    }
+
+    interface CSSStyleRule : CSSGroupingRule [type = dom::CssRule] {
+        attribute selectorText: DomString, get = cssom::selector_text, set = cssom::set_selector_text;
+        attribute style: CSSStyleProperties, get = cssom::style, set: DomString = cssom::set_style;
+    }
+
+    interface CSSNestedDeclarations : CSSRule [type = dom::CssRule] {
+        attribute style: CSSStyleProperties, get = cssom::style, set: DomString = cssom::set_style;
     }
 
     interface CSSConditionRule : CSSGroupingRule [type = dom::CssRule] {

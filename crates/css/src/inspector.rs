@@ -31,6 +31,7 @@ pub struct SourceRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRuleKind {
     Style,
+    NestedDeclarations,
     Media,
     Supports,
     LayerBlock,
@@ -190,6 +191,13 @@ pub fn declarations_for_inspector(text: &str, block: Range<usize>) -> Vec<Source
             break;
         };
         let range = start..after;
+        // Skip dropped nested rules / unsupported at-rules (e.g. `@scope {}`)
+        // that landed inside a style rule's leading declaration slice so they
+        // aren't misreported as malformed property declarations. Valid custom
+        // properties containing `{}` (e.g. `--x: { a };`) have `result.is_ok()`.
+        if result.is_err() && slice[range.clone()].contains('{') {
+            continue;
+        }
         let Some((name, value)) = slice[range.clone()].split_once(':') else {
             continue;
         };
@@ -422,5 +430,50 @@ mod tests {
         assert_eq!(at(text, &rules[2].rules[0].prelude), ".y");
         let contents = crate::StyleSheetContents::parse(text, None);
         assert_eq!(contents.rules().len(), rules.len());
+    }
+
+    #[test]
+    fn nested_rules_and_declarations_keep_index_parity_and_ranges() {
+        let text = ".a { color: red; @unknown { bad: 1; } :bad-sel { x: 1; } .b { color: blue; } opacity: 0.5; @media all { z-index: 2; } }";
+        let rules = rules_for_inspector(text);
+        let contents = crate::StyleSheetContents::parse(text, None);
+        assert_eq!(rules.len(), 1);
+        let outer = &rules[0];
+        let outer_ast = contents.rules()[0].as_style().unwrap();
+        assert_eq!(outer.rules.len(), outer_ast.rules.len());
+        assert_eq!(
+            outer.rules.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [
+                SourceRuleKind::Style,
+                SourceRuleKind::NestedDeclarations,
+                SourceRuleKind::Media
+            ]
+        );
+        // Leading declarations slice excludes `.b { ... }` and skips dropped nested rules.
+        assert!(
+            !at(text, &outer.block).contains(".b"),
+            "outer block must stop before first kept child rule: {:?}",
+            at(text, &outer.block)
+        );
+        let lead_decls = declarations_for_inspector(text, outer.block.clone());
+        assert_eq!(lead_decls.len(), 1, "{lead_decls:?}");
+        assert_eq!(lead_decls[0].name, "color");
+        assert_eq!(lead_decls[0].value, "red");
+        assert!(lead_decls[0].parsed_ok);
+
+        assert_eq!(at(text, &outer.rules[0].prelude), ".b");
+        assert_eq!(at(text, &outer.rules[0].block), " color: blue; ");
+        let trail_decls = declarations_for_inspector(text, outer.rules[1].block.clone());
+        assert_eq!(trail_decls.len(), 1, "{trail_decls:?}");
+        assert_eq!(trail_decls[0].name, "opacity");
+        assert_eq!(trail_decls[0].value, "0.5");
+
+        let media = &outer.rules[2];
+        assert_eq!(media.rules.len(), 1);
+        assert_eq!(media.rules[0].kind, SourceRuleKind::NestedDeclarations);
+        let media_decls = declarations_for_inspector(text, media.rules[0].block.clone());
+        assert_eq!(media_decls.len(), 1, "{media_decls:?}");
+        assert_eq!(media_decls[0].name, "z-index");
+        assert_eq!(media_decls[0].value, "2");
     }
 }

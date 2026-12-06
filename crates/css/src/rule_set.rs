@@ -24,12 +24,14 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use selectors::SelectorList;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
 use crate::media::{MediaEnvironment, MediaQueryList};
+use crate::property_set::CssPropertyValueSet;
 use crate::selector::{Impl, name_hash};
-use crate::stylesheet::{CssRule, KeyframesRule, StyleRule};
+use crate::stylesheet::{CssRule, KeyframesRule, NestedDeclarationsRule, StyleRule};
 
 thread_local! {
     /// How many style rules were put in sets. Counted in debug builds
@@ -266,16 +268,104 @@ fn assign_post_order(tree: &CascadeLayerTree, id: u16, out: &mut [u16], next: &m
     }
 }
 
-/// A style rule in a set, with the index of the sheet it came from (of
-/// those the set was made of), for what its `url()`s resolve against, and its
-/// local cascade layer index (`0` = unlayered implicit root).
+/// An active declaration block in a set, with the index of the sheet it came
+/// from (of those the set was made of), for what its `url()`s resolve against,
+/// and its local cascade layer index (`0` = unlayered implicit root).
+///
+/// Holds [`CssPropertyValueSet`] directly rather than [`StyleRule`] so both
+/// style rules and `CSSNestedDeclarations` share one 16-byte hot-path entry;
+/// rule provenance (`origins`) and nested expanded selectors live in cold side
+/// tables on [`RuleSet`].
 pub struct ActiveRule {
-    pub rule: Arc<StyleRule>,
+    pub block: Arc<CssPropertyValueSet>,
     pub sheet: u32,
     pub local_layer: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<ActiveRule>() == 16);
+
+/// Which stylesheet rule produced an [`ActiveRule`], for `explain()` and
+/// DevTools (`CSS.getMatchedStylesForNode`). Kept parallel to `RuleSet::rules`
+/// so [`ActiveRule`] stays 16 bytes on the matching hot path.
+#[derive(Clone)]
+pub enum ActiveRuleOrigin {
+    /// A style rule's own leading declaration block (top-level or nested).
+    Style(Arc<StyleRule>),
+    /// A `CSSNestedDeclarations` rule, paired with its nearest enclosing
+    /// [`StyleRule`] whose expanded selector list it inherits directly
+    /// (without wrapping in `:is()`).
+    NestedDeclarations {
+        rule: Arc<NestedDeclarationsRule>,
+        owner: Arc<StyleRule>,
+    },
+}
+
+impl ActiveRuleOrigin {
+    /// The style rule providing the selector list (itself for [`Self::Style`],
+    /// or its enclosing style rule for [`Self::NestedDeclarations`]).
+    pub fn style_rule(&self) -> &Arc<StyleRule> {
+        match self {
+            Self::Style(rule) => rule,
+            Self::NestedDeclarations { owner, .. } => owner,
+        }
+    }
+}
+
+/// Whether `selector`'s subject element compound contains `:host` / `:host()`,
+/// directly or inside any branch of a subject `:is()` / `:where()` (such as
+/// `:host { &::before {} }` expanded to `:is(:host)::before`).
+pub fn subject_has_host(selector: &Selector<Impl>) -> bool {
+    let mut iter = selector.iter();
+    loop {
+        for component in &mut iter {
+            match component {
+                Component::Host(_) => return true,
+                Component::Is(list) | Component::Where(list)
+                    if list.slice().iter().any(subject_has_host) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if iter.next_sequence() != Some(Combinator::PseudoElement) {
+            return false;
+        }
+    }
+}
+
+/// Whether `selector`'s subject element compound can *only* match a shadow host
+/// (either a direct `:host` / `:host()` or a subject `:is()` / `:where()` in
+/// which every branch requires `:host`).
+pub fn subject_only_host(selector: &Selector<Impl>) -> bool {
+    let mut iter = selector.iter();
+    loop {
+        for component in &mut iter {
+            match component {
+                Component::Host(_) => return true,
+                Component::Is(list) | Component::Where(list) => {
+                    let slice = list.slice();
+                    if !slice.is_empty() && slice.iter().all(subject_only_host) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if iter.next_sequence() != Some(Combinator::PseudoElement) {
+            return false;
+        }
+    }
+}
+
+/// Enclosing style rule context while flattening nested rules into a
+/// [`RuleSet`].
+struct NestingParent<'a> {
+    owner: &'a Arc<StyleRule>,
+    /// Expanded selector list of `owner`, or `None` when `owner` is top-level
+    /// (whose `owner.selectors` is already expanded).
+    expanded: Option<Arc<SelectorList<Impl>>>,
+}
 
 /// A `@keyframes` rule active in a set, tagged with its sheet index and local
 /// cascade layer (`0` = unlayered implicit root) so the TreeScope can resolve
@@ -293,8 +383,14 @@ pub struct ActiveKeyframes {
 /// where the extra selectors found don't match.
 #[derive(Default)]
 pub struct RuleSet {
-    /// The style rules whose conditions held, in order.
+    /// The active declaration blocks whose conditions held, in order.
     rules: Vec<ActiveRule>,
+    /// Cold parallel provenance for each entry in `rules`.
+    origins: Vec<ActiveRuleOrigin>,
+    /// Expanded selector lists for nested rules (and nested declarations under
+    /// a nested style rule), keyed by `rule_index`. Empty (zero heap
+    /// allocation) for stylesheets without CSS nesting.
+    expanded_selectors: FxHashMap<u32, Arc<SelectorList<Impl>>>,
     /// Each media query list evaluated in making it, with its result
     /// (Blink's `media_query_set_results_`).
     media_results: Vec<(Arc<MediaQueryList>, bool)>,
@@ -328,16 +424,16 @@ impl RuleSet {
     pub fn new<'a>(rules: impl IntoIterator<Item = &'a Arc<StyleRule>>) -> Self {
         let mut set = Self::default();
         for rule in rules {
-            set.add_style_rule(rule, 0, 0);
+            set.add_style_rule(rule, 0, 0, None);
         }
         set
     }
 
-    /// Adds `rules`, of sheet `sheet`: the style rules, and those of the
-    /// group rules whose conditions hold in `environment` (Blink's
-    /// `RuleSet::AddChildRules`).
+    /// Adds `rules`, of sheet `sheet`: the style rules, nested rules, nested
+    /// declaration runs, and those of the group rules whose conditions hold in
+    /// `environment` (Blink's `RuleSet::AddChildRules`).
     pub fn add_rules(&mut self, rules: &[CssRule], environment: &MediaEnvironment, sheet: u32) {
-        self.add_rules_in_layer(rules, environment, sheet, 0);
+        self.add_rules_in_layer(rules, environment, sheet, 0, None);
     }
 
     fn add_rules_in_layer(
@@ -346,18 +442,51 @@ impl RuleSet {
         environment: &MediaEnvironment,
         sheet: u32,
         current_layer: u16,
+        parent: Option<&NestingParent<'_>>,
     ) {
         for rule in rules {
             match rule {
-                CssRule::Style(rule) => self.add_style_rule(rule, sheet, current_layer),
+                CssRule::Style(rule) => {
+                    let expanded = self.add_style_rule(rule, sheet, current_layer, parent);
+                    if !rule.rules.is_empty() {
+                        let child_parent = NestingParent {
+                            owner: rule,
+                            expanded,
+                        };
+                        self.add_rules_in_layer(
+                            &rule.rules,
+                            environment,
+                            sheet,
+                            current_layer,
+                            Some(&child_parent),
+                        );
+                    }
+                }
+                CssRule::NestedDeclarations(decl) => {
+                    if let Some(parent) = parent {
+                        self.add_nested_declarations(decl, sheet, current_layer, parent);
+                    }
+                }
                 CssRule::Media(media) => {
                     if self.match_media(&media.media, environment) {
-                        self.add_rules_in_layer(&media.rules, environment, sheet, current_layer);
+                        self.add_rules_in_layer(
+                            &media.rules,
+                            environment,
+                            sheet,
+                            current_layer,
+                            parent,
+                        );
                     }
                 }
                 CssRule::Supports(supports) => {
                     if supports.supported {
-                        self.add_rules_in_layer(&supports.rules, environment, sheet, current_layer);
+                        self.add_rules_in_layer(
+                            &supports.rules,
+                            environment,
+                            sheet,
+                            current_layer,
+                            parent,
+                        );
                     }
                 }
                 CssRule::LayerStatement(statement) => {
@@ -370,7 +499,7 @@ impl RuleSet {
                         Some(name) => self.layers.get_or_add_named(current_layer, name.segments()),
                         None => self.layers.add_anonymous(current_layer),
                     };
-                    self.add_rules_in_layer(&layer.rules, environment, sheet, sub_layer);
+                    self.add_rules_in_layer(&layer.rules, environment, sheet, sub_layer, parent);
                 }
                 CssRule::Keyframes(keyframes) => {
                     let entries = self.keyframes.entry(keyframes.name.clone()).or_default();
@@ -424,9 +553,31 @@ impl RuleSet {
         !self.media_results.is_empty()
     }
 
-    /// Its style rules, in order: `RuleData::rule` indexes them.
+    /// Its active rules, in order: `RuleData::rule` indexes them.
     pub fn rules(&self) -> &[ActiveRule] {
         &self.rules
+    }
+
+    /// The provenance (original `StyleRule` or `NestedDeclarationsRule`) for
+    /// active rule `rule_index`.
+    #[inline]
+    pub fn rule_origin(&self, rule_index: usize) -> &ActiveRuleOrigin {
+        &self.origins[rule_index]
+    }
+
+    /// The effective selector list used to match active rule `rule_index`
+    /// (desugared via `replace_parent_selector` for nested style rules, or
+    /// inherited directly from the enclosing style rule for
+    /// `CSSNestedDeclarations`).
+    #[inline]
+    pub fn rule_selectors(&self, rule_index: usize) -> &SelectorList<Impl> {
+        if !self.expanded_selectors.is_empty()
+            && let Ok(key) = u32::try_from(rule_index)
+            && let Some(expanded) = self.expanded_selectors.get(&key)
+        {
+            return expanded;
+        }
+        &self.origins[rule_index].style_rule().selectors
     }
 
     /// The active `@keyframes` rules named `name` (case-sensitively), one per
@@ -445,12 +596,79 @@ impl RuleSet {
         reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
                   2^32 of either"
     )]
-    fn add_style_rule(&mut self, rule: &Arc<StyleRule>, sheet: u32, local_layer: u16) {
+    fn add_style_rule(
+        &mut self,
+        rule: &Arc<StyleRule>,
+        sheet: u32,
+        local_layer: u16,
+        parent: Option<&NestingParent<'_>>,
+    ) -> Option<Arc<SelectorList<Impl>>> {
         if cfg!(debug_assertions) {
             RULES_ADDED.set(RULES_ADDED.get().wrapping_add(1));
         }
         let rule_index = self.rules.len() as u32;
-        for (selector_index, selector) in rule.selectors.slice().iter().enumerate() {
+        let expanded = parent.map(|parent| {
+            let parent_list = parent
+                .expanded
+                .as_deref()
+                .unwrap_or(&parent.owner.selectors);
+            Arc::new(rule.selectors.replace_parent_selector(parent_list))
+        });
+        let selectors = expanded.as_deref().unwrap_or(&rule.selectors);
+        self.index_selectors(rule_index, selectors);
+        if let Some(expanded) = &expanded {
+            self.expanded_selectors.insert(rule_index, expanded.clone());
+        }
+        self.rules.push(ActiveRule {
+            block: rule.block.clone(),
+            sheet,
+            local_layer,
+        });
+        self.origins.push(ActiveRuleOrigin::Style(rule.clone()));
+        expanded
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
+                  2^32 of either"
+    )]
+    fn add_nested_declarations(
+        &mut self,
+        decl: &Arc<NestedDeclarationsRule>,
+        sheet: u32,
+        local_layer: u16,
+        parent: &NestingParent<'_>,
+    ) {
+        if cfg!(debug_assertions) {
+            RULES_ADDED.set(RULES_ADDED.get().wrapping_add(1));
+        }
+        let rule_index = self.rules.len() as u32;
+        let selectors = parent
+            .expanded
+            .as_deref()
+            .unwrap_or(&parent.owner.selectors);
+        self.index_selectors(rule_index, selectors);
+        if let Some(expanded) = &parent.expanded {
+            self.expanded_selectors.insert(rule_index, expanded.clone());
+        }
+        self.rules.push(ActiveRule {
+            block: decl.block.clone(),
+            sheet,
+            local_layer,
+        });
+        self.origins.push(ActiveRuleOrigin::NestedDeclarations {
+            rule: decl.clone(),
+            owner: parent.owner.clone(),
+        });
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a rule's selectors are parsed from text in memory: fewer than 2^32"
+    )]
+    fn index_selectors(&mut self, rule_index: u32, list: &SelectorList<Impl>) {
+        for (selector_index, selector) in list.slice().iter().enumerate() {
             let data = RuleData {
                 rule: rule_index,
                 selector: selector_index as u32,
@@ -461,11 +679,6 @@ impl RuleSet {
             };
             self.add(selector, data);
         }
-        self.rules.push(ActiveRule {
-            rule: rule.clone(),
-            sheet,
-            local_layer,
-        });
     }
 
     /// Puts `selector` in one bucket, the one fewest elements look in:
@@ -502,23 +715,30 @@ impl RuleSet {
                 break;
             }
         }
+        let has_host = host || subject_has_host(selector);
+        let only_host = host || subject_only_host(selector);
         if slotted {
             self.slotted.push(data);
         } else if shadow_pseudo {
             self.shadow_pseudo.push(data);
-        } else if host {
+        } else if only_host {
             self.host.push(data);
-        } else if let Some(id) = id {
-            self.ids.push(id, data);
-        } else if let Some(class) = class {
-            self.classes.push(class, data);
-        } else if let Some((name, lower)) = tag {
-            push(&mut self.tags, name.as_str().into(), data);
-            if lower != name {
-                push(&mut self.tags, lower.as_str().into(), data);
-            }
         } else {
-            self.other.push(data);
+            if has_host {
+                self.host.push(data);
+            }
+            if let Some(id) = id {
+                self.ids.push(id, data);
+            } else if let Some(class) = class {
+                self.classes.push(class, data);
+            } else if let Some((name, lower)) = tag {
+                push(&mut self.tags, name.as_str().into(), data);
+                if lower != name {
+                    push(&mut self.tags, lower.as_str().into(), data);
+                }
+            } else {
+                self.other.push(data);
+            }
         }
     }
 
@@ -703,5 +923,97 @@ mod layer_tests {
         let o0 = CascadeLayerMap::map_layer(Some(&mw), kfs[0].local_layer);
         let o1 = CascadeLayerMap::map_layer(Some(&mw), kfs[1].local_layer);
         assert!(o0 > o1);
+    }
+
+    #[test]
+    fn nested_rules_and_declarations_flattening_and_zero_overhead() {
+        // Non-nested sheet allocates no `expanded_selectors`.
+        let plain = set_of(
+            ".a { color: red; } @media all { .b { color: blue; } }",
+            800.0,
+        );
+        assert!(plain.expanded_selectors.is_empty());
+        assert_eq!(plain.rules().len(), 2);
+
+        // `#id, .cls` gives `CSSNestedDeclarations` raw per-branch specificity, whereas `&` wraps in `:is()`.
+        let nested = set_of(
+            "#id, .cls {\n\
+               color: red;\n\
+               & { color: blue; }\n\
+               color: green;\n\
+               @layer sub { opacity: 0.5; }\n\
+             }\n\
+             .p::before {\n\
+               content: 'a';\n\
+               & { content: 'b'; }\n\
+               @media all { content: 'c'; }\n\
+             }\n\
+             .outer { .inner { & {} z-index: 1; } }",
+            800.0,
+        );
+        // Rule 0: `#id, .cls` leading; Rule 1: `&`; Rule 2: trailing `NestedDeclarations`; Rule 3: `@layer sub` decl.
+        assert_eq!(nested.rule_selectors(0).slice().len(), 2);
+        assert_ne!(
+            nested.rule_selectors(0).slice()[0].specificity(),
+            nested.rule_selectors(0).slice()[1].specificity()
+        );
+        assert_eq!(nested.rule_selectors(1).slice().len(), 1);
+        assert_eq!(
+            nested.rule_selectors(1).slice()[0].specificity(),
+            nested.rule_selectors(0).slice()[0].specificity()
+        );
+        assert_eq!(nested.rule_selectors(2).slice().len(), 2);
+        assert_eq!(
+            nested.rule_selectors(2).slice()[1].specificity(),
+            nested.rule_selectors(0).slice()[1].specificity()
+        );
+        assert!(matches!(
+            nested.rule_origin(2),
+            ActiveRuleOrigin::NestedDeclarations { .. }
+        ));
+        // Rule 3 lives inside sub-layer `sub`, distinct from unlayered rule 2.
+        assert_ne!(nested.rules()[3].local_layer, 0);
+        assert_eq!(nested.rules()[2].local_layer, 0);
+
+        // `.p::before`: rule 4 leading, rule 5 `&` (forbidden pseudo stripped), rule 6 `@media` decl (keeps `::before`).
+        assert!(
+            nested.rule_selectors(4).slice()[0]
+                .pseudo_element()
+                .is_some()
+        );
+        assert!(
+            nested.rule_selectors(5).slice()[0]
+                .pseudo_element()
+                .is_none()
+        );
+        assert!(
+            nested.rule_selectors(6).slice()[0]
+                .pseudo_element()
+                .is_some()
+        );
+
+        // Doubly-nested `.outer { .inner { & {} z-index: 1; } }` shares the expanded `Arc<SelectorList>`.
+        let inner_arc = nested.expanded_selectors.get(&8).unwrap();
+        let inner_decl_arc = nested.expanded_selectors.get(&10).unwrap();
+        assert!(Arc::ptr_eq(inner_arc, inner_decl_arc));
+
+        // Shadow host helpers recognize `:is(:host)::before` (host-only) and `:is(:host, .a)` (mixed).
+        let host_set = set_of(
+            ":host { &::before { content: 'x'; } } :host, .a { & { color: red; } } :host { .child { color: blue; } }",
+            800.0,
+        );
+        let host_before = &host_set.rule_selectors(1).slice()[0];
+        assert!(subject_has_host(host_before));
+        assert!(subject_only_host(host_before));
+        let host_mixed = &host_set.rule_selectors(3).slice()[0];
+        assert!(subject_has_host(host_mixed));
+        assert!(!subject_only_host(host_mixed));
+        let host_desc = &host_set.rule_selectors(5).slice()[0];
+        assert!(!subject_has_host(host_desc));
+        assert!(!subject_only_host(host_desc));
+        // `RuleSet::host_rules` contains both `:is(:host)::before` and `:is(:host, .a)` (plus outer `:host` rules).
+        assert!(host_set.host_rules().iter().any(|d| d.rule == 1));
+        assert!(host_set.host_rules().iter().any(|d| d.rule == 3));
+        assert!(!host_set.host_rules().iter().any(|d| d.rule == 5));
     }
 }

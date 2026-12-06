@@ -1,8 +1,8 @@
 //! Style sheets from script: `new CSSStyleSheet(options)`, its members
 //! (the legacy ones too), `replaceSync`, `replace`'s promise, `disabled`;
 //! `cssRules` and its rules (the same objects, keeping their expandos
-//! through GC; `CSSStyleRule` straight under `CSSRule`: machopo has no
-//! nesting), the errors as `DOMException`s, a rule's `style` with
+//! through GC; `CSSStyleRule` under `CSSGroupingRule`, and
+//! `CSSNestedDeclarations` under `CSSRule`), the errors as `DOMException`s, a rule's `style` with
 //! `[PutForwards=cssText]`, group rules and `MediaList`s, `@keyframes`;
 //! `adoptedStyleSheets`, an observable array (an array, the same one each
 //! time, changed in place through `push`, an index, `length`, `splice`,
@@ -291,9 +291,9 @@ fn css_rules_and_their_rules() {
             ),
             (
                 "[a instanceof CSSStyleRule, a instanceof CSSRule, \
-                  Object.getPrototypeOf(CSSStyleRule.prototype) === CSSRule.prototype, \
+                  Object.getPrototypeOf(CSSStyleRule.prototype) === CSSGroupingRule.prototype, \
                   a instanceof CSSGroupingRule, 'insertRule' in a, 'cssRules' in a].join()",
-                "true,true,true,false,false,false",
+                "true,true,true,true,true,true",
             ),
             (
                 "[a.type, CSSRule.STYLE_RULE, a.STYLE_RULE, CSSRule.KEYFRAMES_RULE, \
@@ -702,4 +702,60 @@ fn link_sheets() {
             "true,true,false",
         ),
     ]);
+}
+
+#[test]
+fn nesting_cssom_and_url_arc_sync() {
+    let mut page = Page::new();
+    page.check(&[
+        (
+            "var s = new CSSStyleSheet({ baseURL: 'https://example.test/dir/app.css' }); \
+             s.replaceSync('.a { color: red; .b { color: blue; } opacity: 0.5; @media all { z-index: 2; } }'); \
+             var outer = s.cssRules[0]; \
+             var inner = outer.cssRules[0]; \
+             var trailing = outer.cssRules[1]; \
+             var media = outer.cssRules[2]; \
+             var mediaDecl = media.cssRules[0]; \
+             [outer instanceof CSSGroupingRule, Object.getPrototypeOf(CSSStyleRule) === CSSGroupingRule, \
+              trailing instanceof CSSNestedDeclarations, trailing instanceof CSSRule, \
+              trailing.type, trailing.style === trailing.style, \
+              inner.selectorText, trailing.cssText, mediaDecl instanceof CSSNestedDeclarations].join()",
+            "true,true,true,true,0,true,& .b,opacity: 0.5;,true",
+        ),
+        (
+            "trailing.style = 'opacity: 0.25;'; \
+             var afterSet = trailing.cssText; \
+             trailing.style = ''; \
+             [afterSet, outer.cssRules.length, trailing.cssText, outer.cssText.includes('opacity')].join()",
+            "opacity: 0.25;,3,,false",
+        ),
+        (
+            "inner.selectorText = '.renamed'; \
+             document.adoptedStyleSheets = [s]; \
+             var idx = outer.insertRule('background-image: url(bg.png);', 0); \
+             var inserted = outer.cssRules[0]; \
+             inserted.style.color = 'green'; \
+             [inner.selectorText, idx, inserted instanceof CSSNestedDeclarations, \
+              outer.cssRules[0].cssText].join('|')",
+            "& .renamed|0|true|background-image: url(\"bg.png\"); color: green;",
+        ),
+        ("outer.insertRule('@font-face {}')", "!HierarchyRequestError"),
+        ("media.insertRule('@font-face {}')", "!HierarchyRequestError"),
+        ("outer.insertRule('@layer a, b;')", "!HierarchyRequestError"),
+        ("outer.insertRule('bogus: 1;')", "!SyntaxError"),
+        ("outer.insertRule('')", "!SyntaxError"),
+        ("outer.insertRule('.x {}', 99)", "!IndexSizeError"),
+    ]);
+    // Verify the owning `StyleSheetContents` actually received `inserted.style.color = 'green'`
+    // (if `insertRule` deferred `url()` resolution to `with_rules`, `outer`'s cached `Arc` would go stale).
+    let document = &page.document;
+    let sheet_css = page.engine.dom_mut().read(|cx| {
+        let adopted = cx.adopted_style_sheets(document.get(cx.gc));
+        cx.style_sheet_contents(adopted[0]).rules()[0].css_text()
+    });
+    assert!(
+        sheet_css.contains("color: green;"),
+        "nested insertRule with url() broke Arc::ptr_eq sync: {sheet_css}"
+    );
+    page.check(&[("outer.deleteRule(0); outer.cssRules.length", "3")]);
 }

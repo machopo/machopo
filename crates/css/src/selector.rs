@@ -477,12 +477,13 @@ impl selectors::parser::PseudoElement for PseudoElement {
     }
 }
 
-/// Parses selectors, with `:is()` / `:where()` / `:has()` and `of S` in
-/// `:nth-child()`, and shadow DOM's `:host`, `:host()` and `::slotted()`;
-/// no nesting (`&`), `::part()` or `:host-context()`. The UA stylesheet's
-/// also takes the `:-internal-` pseudo-classes and the `svg|` namespace
-/// prefix, and HTML's namespace is its default, which a page's doesn't
-/// (Blink's `CSSParserMode` `kUASheetMode`; a page's has no `@namespace`).
+/// Parses selectors, with `:is()` / `:where()` / `:has()`, `&` (CSS Nesting
+/// parent selector), `of S` in `:nth-child()`, and shadow DOM's `:host`,
+/// `:host()` and `::slotted()`; no `::part()` or `:host-context()`. The UA
+/// stylesheet's also takes the `:-internal-` pseudo-classes and the `svg|`
+/// namespace prefix, and HTML's namespace is its default, which a page's
+/// doesn't (Blink's `CSSParserMode` `kUASheetMode`; a page's has no
+/// `@namespace`).
 pub struct SelectorParser {
     user_agent: bool,
 }
@@ -513,6 +514,10 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     }
 
     fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+
+    fn parse_parent_selector(&self) -> bool {
         true
     }
 
@@ -652,25 +657,46 @@ pub fn supports_selector(text: &str) -> bool {
         })
 }
 
-/// A selector list, as `querySelector` and `selectorText` take it: `None`
-/// unless all of `text` is a valid selector list (the DOM's
+/// A selector list, as `querySelector` and top-level `selectorText` take it:
+/// `None` unless all of `text` is a valid selector list (the DOM's
 /// `SyntaxError`).
 pub fn parse_selector_list(text: &str) -> Option<SelectorList<Impl>> {
+    parse_selector_list_relative(text, ParseRelative::No)
+}
+
+/// A selector list as a nested style rule's `selectorText` takes it: accepts
+/// relative selectors and prepends an implicit `&` where absent
+/// (`ParseRelative::ForNesting`).
+pub fn parse_nested_selector_list(text: &str) -> Option<SelectorList<Impl>> {
+    parse_selector_list_relative(text, ParseRelative::ForNesting)
+}
+
+fn parse_selector_list_relative(text: &str, relative: ParseRelative) -> Option<SelectorList<Impl>> {
     let mut input = ParserInput::new(text);
     let mut parser = Parser::new(&mut input);
-    let list = parse_list(&SelectorParser::AUTHOR, &mut parser).ok()?;
+    let list = parse_list_relative(&SelectorParser::AUTHOR, &mut parser, relative).ok()?;
     parser.expect_exhausted().ok()?;
     Some(list)
 }
 
-/// A selector list as `parser` takes it, [`check_list`]ed: what a style
-/// rule's prelude and [`parse_selector_list`] parse.
+/// A selector list as `parser` takes it, [`check_list`]ed: what a top-level
+/// style rule's prelude and [`parse_selector_list`] parse.
 pub fn parse_list<'i>(
     parser: &SelectorParser,
     input: &mut Parser<'i, '_>,
 ) -> Result<SelectorList<Impl>, cssparser::ParseError<'i, SelectorParseErrorKind<'i>>> {
+    parse_list_relative(parser, input, ParseRelative::No)
+}
+
+/// A selector list parsed under `relative` (`ParseRelative::No` at top level,
+/// `ParseRelative::ForNesting` inside a style rule) and [`check_list`]ed.
+pub fn parse_list_relative<'i>(
+    parser: &SelectorParser,
+    input: &mut Parser<'i, '_>,
+    relative: ParseRelative,
+) -> Result<SelectorList<Impl>, cssparser::ParseError<'i, SelectorParseErrorKind<'i>>> {
     let location = input.current_source_location();
-    let list = SelectorList::parse(parser, input, ParseRelative::No)?;
+    let list = SelectorList::parse(parser, input, relative)?;
     if !check_list(&list) {
         return Err(location.new_custom_error(SelectorParseErrorKind::InvalidState));
     }
