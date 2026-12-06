@@ -24,7 +24,7 @@
 | 4b. min-content 的文字一個字一個字讀位置表 | 試過，比較慢，撤掉（「已決定的事項」第 12 條） | 2026-12-07 |
 | 4b. 「哪裡可以斷」的規則只寫一份，斷行和量內容寬度共用 | ✅ | 2026-12-07 |
 | 4b. 不換行的樣式也一段一段拿 | ✅ | 2026-12-07 |
-| 5a. 文字的 item 是一段樣式（只動 `layout`） | | |
+| 5a. 文字的 item 是一段樣式（只動 `layout`） | ✅ | 2026-12-07 |
 | 5b. 一個 item 一片 fragment，裡面可以有幾種字型 | | |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 長文走字詞快取 | | |
@@ -41,6 +41,7 @@
 | 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline.rs` 沒有第三種用法 |
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
+| 文字的 item 是一段樣式；斷行和量內容寬度不照 byte 查每個 cluster 的樣式，也不換算 item 和 run 的編號 | `rg 'text_items_end|StyleCursor|char_styles' crates/layout/src/inline.rs` 沒有結果；`TextStyles` 只有 `push` 和 `push_run`；`mutants-items.toml` 的 25 條 |
 | 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
 
 ## 做過的檢查
@@ -739,3 +740,45 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 
 合計快；只有 `line-layout` 慢 1.7%，沒有達到「每一頁都在雜訊內或更快」。它是各步累積的：4a 把斷行拆成函式時慢 2.5%、標 `#[inline(always)]` 拿回一部分，之後各步在 ±1% 之間（上面各段的表）。算法沒有變慢的地方，是斷行最熱的迴圈的程式碼排列；這頁一行幾千個 cluster 都在同一個 run 裡，對它最敏感。之後動到 `handle_text`／`take_stretch` 的步驟（文字的 item 改成一段樣式）做完時再對 `main` 量這一頁。
 
+## 5a：文字的 item 是一段樣式（2026-12-07）
+
+`0b19adc5`，對 `0bf86f3e`（程式和第 4 段做完時相同）。
+
+做了什麼：
+
+- `PreparedItem::Text` 從「一個 shaped run」改成「一段同一個樣式、同一個 bidi level、中間沒有別的 item 的文字」：cluster 的頭尾、樣式、level、第一個 run。建 item 時 `TextStyles::push_run` 照樣式的範圍切每個 run，接得上前一個 item 的（同樣式、同 level、緊接著）併進去；樣式在 run 中間結束時問 `text` 一次那個 byte 的位置（帶提示），留在 item 上。
+- 拿掉：`text_items_end`（「一段可以跨到哪個 item」的表和算它的函式）、`StyleCursor`（照 byte 查每個 cluster 的樣式的游標）和 `InlineLayout` 留著的樣式範圍、斷行裡 7 處 item 編號和 run 編號的換算、`StretchTaken`（一段不會離開它的 item，剩下「拿了」和「放不下」）。`inline.rs` 測試以外的部分 3247 → 3090 行。
+- 行裡的片段（`CommittedSlice::Text`）帶著 item 的樣式：一個 item 在這一行、同一個 run 的 cluster 一片。建行不再照樣式切（一片問一次 `stretch`），行尾掛出去的空白讀片段的樣式。從右到左的 run 有兩個樣式時，以前是一片裡倒著排，現在是兩片由 bidi 的重排倒過來，位置相同。
+- `text` 加三個讀法，既有的不動：`ShapedText::position_at`（byte 換成帶提示的位置）、`Cluster::run`、`Clusters::run`（逐個走和一段開頭要知道 cluster 在哪個 run，因為行裡的片段照舊一個 run 一片）。
+- 一段普通的 cluster 的範圍變了一處：以前到「同一個樣式裡連續、沒有 spacing 的 run」為止，可以跨過 bidi level 的交界；現在到 item 結尾，而 item 在 level 換的地方切開（Blink 也是）。結果一樣，交界處多問一次。
+- `letter-spacing` 和 `word-spacing` 是樣式的，所以整個 item 一樣，從 item 的第一個 run 讀（`spacing_of`）。單元測試的 `sized` 原本用一個樣式配兩種 spacing 的 run，真實內容不會有，改成有 spacing 時每種大小一個樣式。
+
+測試：
+
+- `layout` 的單元測試：`a_text_s_items_are_its_stretches_in_one_style_at_one_level`（取代只測游標的那個：一個 run 幾個樣式、沒有範圍、第一個範圍晚開始、兩個範圍同一個 byte、五個 run 一個樣式、樣式在 run 中間和 run 結尾結束、中間有別的 item、不相鄰的 run、不同 level）、`a_line_s_text_is_laid_out_an_item_at_a_time`（每個樣式各自一片、各自的 brush，從右到左時後面的樣式先排）、`a_space_at_a_line_s_end_hangs_by_its_own_style`；`a_stretch_goes_on_through_the_runs_of_its_item` 由原本跨 item 的那個改寫（一個 item 幾個 run，行裡一個 run 一片）；只測 `text_items_end` 的那個拿掉。`text` 的整合測試：`a_byte_is_given_as_a_position_and_a_cluster_says_its_run`。
+- `cargo test -p text -p layout`：`text` 53 + 113、`layout` 67 + 509，全過。
+- `mutants-items.toml`：25 條，25 條抓到。沒有寫成 mutant 的三處是等價的：找 run 的第一個樣式用 `<=` 或 `<`（相等時多出來的那一段是空的，被跳過）；run 的頭尾用 run 自己的位置或問 `position_at`（同一個位置）；`cluster_start.max(item 的開頭)`（token 的位置一定在它的 item 裡）。會讓排版不前進而跑到逾時的（迴圈結束的條件、每個 run 收完換下一個）也沒有寫。
+- `test.py reftest text inline floats`：29 個檢查，0 個非預期。`test.py wpt css/css-text css/css-sizing css/CSS2/linebox css/css-inline css/css-fonts css/css-writing-modes css/css-flexbox css/css-tables`：14978 個檢查，0 個非預期。兩個都是 debug build，每一行、每次量內容寬度都和逐個 cluster 走的結果比對。
+- `sanity.py` 七項、`cargo fmt --check`、`cargo clippy -p layout -p text --all-targets -- -D warnings`：乾淨。
+
+量測（`0b19adc5` 對 `0bf86f3e`；Speedometer 9 次、blink-perf 5 次）：blink-perf 六頁都變快，幾何平均 0.955，四頁的範圍不重疊；Speedometer 五個 suite 合計不變（幾何平均 0.999）。斷行不再每個 cluster（或每一段）查一次樣式、不再每一段查「可以跨到哪個 item」，行裡每個 run 一片的文字建行時少問一次樣式；這些在一行很多 cluster 的頁面上看得到，在 Speedometer 上文字佔的時間太少。
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 34.8（34.6–35.2） | 35.1（34.8–35.3） | +0.9% |
+| NewsSite-Next | 66.7（65.8–67.1） | 67.1（66.3–67.5） | +0.8% |
+| Perf-Dashboard | 47.4（47.0–47.8） | 47.9（47.6–48.4） | +1.1% |
+| TodoMVC-Preact-Complex-DOM | 14.9（14.7–15.1） | 14.9（14.6–15.2） | −0.3% |
+| TodoMVC-WebComponents | 21.2（21.1–21.4） | 20.7（20.5–20.9） | −2.6% |
+| 五個 suite 的幾何平均 | | | 0.999 |
+| `ArabicLineLayout`（runs/s） | 830.6（829.3–833.2） | 891.6（890.6–893.3） | 快 7.4% |
+| `hindi-line-layout`（runs/s） | 1424.3（1421.5–1428.2） | 1529.2（1525.4–1533.9） | 快 7.4% |
+| `line-layout`（runs/s） | 1604.9（1598.4–1607.0） | 1681.0（1677.8–1686.2） | 快 4.7% |
+| `japanese-kokoro-insert`（ms） | 23.4（23.2–23.5） | 22.6（22.5–22.6） | −3.2% |
+| `latin-ebook`（ms） | 52.8（52.7–53.1） | 52.2（51.9–52.4） | −1.1% |
+| `character_fallback`（ms） | 4.6（4.2–5.0） | 4.5（4.1–5.1） | −4.3%（這頁每次差很多） |
+| 六頁的幾何平均 | | | 0.955 |
+
+Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範圍都重疊（Perf-Dashboard 只重疊在 47.6–47.8），照「已決定的事項」第 4 條不當場追；Perf-Dashboard 的文字很少，前幾步它也在 ±1% 之間來回。peak memory −3.0% 到 +0.8%。
+
+`line-layout` 對 `main`：第 4 段做完時比 `main` 慢 1.7%（「第 4 段做完時的檢查」），那時記了動到 `handle_text`／`take_stretch` 的步驟做完再量。這一步之後（`0b19adc5` 對 `11cde9f4`，5 次）是 1604.8（1601.8–1609.9）→ 1668.2（1664.3–1669.9）runs/s，比 `main` 快 3.9%，範圍不重疊。驗收的「每一頁在雜訊內或更快」現在六頁都成立。

@@ -172,9 +172,9 @@
 
 5a：item 是一段樣式。
 
-- `PreparedItem::Text` 從「一個 shaped run」改成「一段樣式的文字」：byte 的範圍、樣式、bidi level（Blink 的 item 也在 bidi level 的邊界切開）；裡面有哪幾個 shaped run 是查出來的。
+- `PreparedItem::Text` 從「一個 shaped run」改成「一段樣式的文字」：cluster 的頭尾（帶提示的位置）、樣式、bidi level（Blink 的 item 也在 bidi level 的邊界切開）和它的第一個 shaped run；其餘的 run 是接在後面的那幾個，逐個走時問 cluster 自己在哪個 run。
 - 斷行的迴圈一個 item 一個樣式，不在每個 cluster 查 `StyleCursor`；一段不必跨 item（`text_items_end` 拿掉）。
-- 5a 做完時，一行裡的文字照舊一個 run 一片（`CommittedSlice::Text` 一個 run 一個），fragment、`paint`、hit test 不動。tab 和強制換行照舊是文字 item 裡帶旗標的 cluster；位置裡「第幾個 run」的提示留著。
+- 5a 做完時，一行裡的文字照舊一個 run 一片（`CommittedSlice::Text` 是一個 item 在這一行、同一個 run 裡的 cluster，帶著 item 的樣式，所以建行不必再照樣式切），fragment、`paint`、hit test 不動。tab 和強制換行照舊是文字 item 裡帶旗標的 cluster；位置裡「第幾個 run」的提示留著。
 
 5b：一個 item 一片 fragment。
 
