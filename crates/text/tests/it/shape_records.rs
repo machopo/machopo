@@ -10,6 +10,7 @@ use text::{
 };
 use write_fonts::tables::layout::LookupFlag;
 
+use crate::shape_read::plain_from;
 use crate::shape_words::{WordContexts, shaped_as_whole};
 use crate::shape_words_space::{Rules, extra, font, font_named, g, ligature, multiple};
 
@@ -165,11 +166,17 @@ fn a_stretch_too_long_for_a_run_is_more_runs_than_one() {
 
     // The plain clusters of a line go on from one run into the next.
     let mut visited = 0;
-    let (stop, _) = shaped.plain_clusters(&text, shaped.all_clusters(), text.len(), |cluster| {
-        assert_eq!(cluster.position(), clusters[visited].position());
-        visited += 1;
-        true
-    });
+    let (stop, _) = plain_from(
+        &shaped,
+        &text,
+        shaped.all_clusters(),
+        text.len(),
+        |cluster| {
+            assert_eq!(cluster.position(), clusters[visited].position());
+            visited += 1;
+            true
+        },
+    );
     assert_eq!(visited, 20_000);
     assert_eq!(stop, shaped.all_clusters().end);
 }
@@ -584,7 +591,7 @@ fn plain_clusters_are_given_where_they_are_kept() {
     let every = shaped.all_clusters();
 
     let mut visited = Vec::new();
-    let (stop, why) = shaped.plain_clusters(text, every.clone(), text.len(), |cluster| {
+    let (stop, why) = plain_from(&shaped, text, every.clone(), text.len(), |cluster| {
         visited.push(cluster);
         true
     });
@@ -603,7 +610,7 @@ fn plain_clusters_are_given_where_they_are_kept() {
     // From after it, to the end.
     let after = shaped.cluster(stop).next_position();
     let mut visited = Vec::new();
-    let (stop, why) = shaped.plain_clusters(text, after..every.end, text.len(), |cluster| {
+    let (stop, why) = plain_from(&shaped, text, after..every.end, text.len(), |cluster| {
         visited.push(cluster);
         true
     });
@@ -618,12 +625,12 @@ fn plain_clusters_are_given_where_they_are_kept() {
     assert_eq!(visited.len(), 2);
 
     // Refused, and out of bytes: the cluster not gone past, where it is.
-    let (stop, why) = shaped.plain_clusters(text, every.clone(), text.len(), |cluster| {
+    let (stop, why) = plain_from(&shaped, text, every.clone(), text.len(), |cluster| {
         cluster.advance != 20.0
     });
     assert_eq!(why, PlainEnd::Stopped);
     assert_eq!(shaped.index_and_searched_for_testing(stop), (1, None));
-    let (stop, why) = shaped.plain_clusters(text, every, 2, |_| true);
+    let (stop, why) = plain_from(&shaped, text, every, 2, |_| true);
     assert_eq!(why, PlainEnd::End);
     assert_eq!(shaped.index_and_searched_for_testing(stop), (2, None));
 }

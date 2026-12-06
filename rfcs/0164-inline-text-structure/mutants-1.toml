@@ -1,0 +1,73 @@
+# Mutation test of the one place a range's advance is read:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-1.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p text && cargo test -q -p layout"]
+timeout = 600
+
+[[mutant]]
+name = "advance: a spacing is read off where the glyphs end"
+file = "crates/text/src/shape/read.rs"
+from = """        if !spacing.is_none() {
+            return self.advance_by_cluster(run, front, back, spacing, backwards);
+        }
+        if let Some(advance) = self.advance_between(run.number, front, back) {"""
+to = """        if false {
+            return self.advance_by_cluster(run, front, back, spacing, backwards);
+        }
+        if let Some(advance) = self.advance_between(run.number, front, back) {"""
+
+[[mutant]]
+name = "advance: with no spacing it is a cluster at a time, with one off the glyphs"
+file = "crates/text/src/shape/read.rs"
+from = """        if !spacing.is_none() {
+            return self.advance_by_cluster(run, front, back, spacing, backwards);"""
+to = """        if spacing.is_none() {
+            return self.advance_by_cluster(run, front, back, spacing, backwards);"""
+
+[[mutant]]
+name = "advance: what is read off where the glyphs end has no glyph"
+file = "crates/text/src/shape/read.rs"
+from = """            return (advance, true);
+        }
+        let kept = advance_kept("""
+to = """            return (advance, false);
+        }
+        let kept = advance_kept("""
+
+[[mutant]]
+name = "advance: it is never read off where the glyphs end"
+file = "crates/text/src/shape/read.rs"
+from = """        if let Some(advance) = self.advance_between(run.number, front, back) {
+            #[cfg(debug_assertions)]
+            {
+                let read = self.advance_by_cluster(run, front, back, spacing, backwards);
+                assert!("""
+to = """        if let Some(advance) = self.advance_between(run.number, front, back).filter(|_| false) {
+            #[cfg(debug_assertions)]
+            {
+                let read = self.advance_by_cluster(run, front, back, spacing, backwards);
+                assert!("""
+
+[[mutant]]
+name = "advance: off the glyphs it is added the other way round"
+file = "crates/text/src/shape/read.rs"
+from = """        let kept = advance_kept(self.glyphs.get(front..back).unwrap_or_default(), backwards);"""
+to = """        let kept = advance_kept(self.glyphs.get(front..back).unwrap_or_default(), !backwards);"""
+
+[[mutant]]
+name = "advance: off the glyphs it is of the records after the first"
+file = "crates/text/src/shape/read.rs"
+from = """        let kept = advance_kept(self.glyphs.get(front..back).unwrap_or_default(), backwards);"""
+to = """        let kept = advance_kept(self.glyphs.get(front + 1..back).unwrap_or_default(), backwards);"""
+
+[[mutant]]
+name = "stretch: its advance is of one record more"
+file = "crates/text/src/shape/read.rs"
+from = """        let (advance, has_glyphs) = self.advance_of(run, from, from + count, spacing, backwards);"""
+to = """        let (advance, has_glyphs) = self.advance_of(run, from, from + count + 1, spacing, backwards);"""
+
+[[mutant]]
+name = "stretch: its advance is added from the first whichever way"
+file = "crates/text/src/shape/read.rs"
+from = """        let (advance, has_glyphs) = self.advance_of(run, from, from + count, spacing, backwards);"""
+to = """        let (advance, has_glyphs) = self.advance_of(run, from, from + count, spacing, false);"""

@@ -673,38 +673,7 @@ impl ShapedText {
         } else {
             records.partition_point(|record| record.at() < limit)
         };
-        let of = &records[..count];
-        let (advance, has_glyphs) = if spacing.is_none()
-            && let Some(advance) = self.advance_between(run.number, from, from + count)
-        {
-            // Read off where the glyphs end, as the line was broken, with
-            // nothing added up: in whichever order, to the last bits.
-            #[cfg(debug_assertions)]
-            {
-                let read = self.advance_by_cluster(run, from, from + count, spacing, backwards);
-                assert!(
-                    read.1
-                        && (advance - read.0).abs() <= super::positions::sums_apart(read.0, count),
-                    "a stretch's advance off where its glyphs end, {advance}, and a cluster at \
-                     a time, {read:?}"
-                );
-            }
-            (advance, true)
-        } else if spacing.is_none() {
-            let kept = advance_kept(of, backwards);
-            #[cfg(debug_assertions)]
-            {
-                let read = self.advance_by_cluster(run, from, from + count, spacing, backwards);
-                assert_eq!(
-                    (kept.0.to_bits(), kept.1),
-                    (read.0.to_bits(), read.1),
-                    "a stretch's advance off its glyphs, and a cluster at a time"
-                );
-            }
-            kept
-        } else {
-            self.advance_by_cluster(run, from, from + count, spacing, backwards)
-        };
+        let (advance, has_glyphs) = self.advance_of(run, from, from + count, spacing, backwards);
         let end = from + count;
         Some(Stretch {
             start: ClusterPosition::new(byte_start, run.number, from - run.first),
@@ -717,6 +686,59 @@ impl ShapedText {
             advance,
             has_glyphs,
         })
+    }
+
+    /// What the clusters of `run` in its records `front..back` come to
+    /// with `spacing`, added to nothing in logical order or from the last
+    /// when `backwards`, and whether any has a glyph. A cluster of no glyph
+    /// adds nothing.
+    ///
+    /// This is where it is said how a range's advance is read: off where
+    /// the glyphs end when that is kept for the run, as a line of them was
+    /// broken, and which order they are added in then shows only in the
+    /// last bits; else off the glyphs, with nothing made of each cluster;
+    /// and a cluster at a time only for a spacing, which depends on what
+    /// each cluster is.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "numbers of records, the second after the first"
+    )]
+    fn advance_of(
+        &self,
+        run: RunRecords,
+        front: usize,
+        back: usize,
+        spacing: RunSpacing,
+        backwards: bool,
+    ) -> (f32, bool) {
+        if !spacing.is_none() {
+            return self.advance_by_cluster(run, front, back, spacing, backwards);
+        }
+        if let Some(advance) = self.advance_between(run.number, front, back) {
+            #[cfg(debug_assertions)]
+            {
+                let read = self.advance_by_cluster(run, front, back, spacing, backwards);
+                assert!(
+                    read.1
+                        && (advance - read.0).abs()
+                            <= super::positions::sums_apart(read.0, back - front),
+                    "a range's advance off where its glyphs end, {advance}, and a cluster at a \
+                     time, {read:?}"
+                );
+            }
+            return (advance, true);
+        }
+        let kept = advance_kept(self.glyphs.get(front..back).unwrap_or_default(), backwards);
+        #[cfg(debug_assertions)]
+        {
+            let read = self.advance_by_cluster(run, front, back, spacing, backwards);
+            assert_eq!(
+                (kept.0.to_bits(), kept.1),
+                (read.0.to_bits(), read.1),
+                "a range's advance off its glyphs, and a cluster at a time"
+            );
+        }
+        kept
     }
 
     /// What the clusters of `run` in records `front..back` come to with
@@ -923,7 +945,7 @@ impl PlainCluster {
     }
 }
 
-/// Why [`ShapedText::plain_clusters`] went no further.
+/// Why [`Clusters::plain`] went no further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlainEnd {
     /// The range, or the bytes asked for, ended.
@@ -932,24 +954,6 @@ pub enum PlainEnd {
     NotPlain,
     /// The visitor said to stop at the next cluster.
     Stopped,
-}
-
-impl ShapedText {
-    /// [`Clusters::plain`] of `range`: returns the position it went no
-    /// further than (the cluster not visited, or refused; the range's end
-    /// past its last), and why.
-    #[inline]
-    pub fn plain_clusters(
-        &self,
-        text: &str,
-        range: Range<ClusterPosition>,
-        byte_end: usize,
-        visit: impl FnMut(PlainCluster) -> bool,
-    ) -> (ClusterPosition, PlainEnd) {
-        let mut clusters = self.clusters(range.clone());
-        let end = clusters.plain(text, byte_end, visit);
-        (clusters.position().unwrap_or(range.end), end)
-    }
 }
 
 /// A run's first character.

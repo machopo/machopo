@@ -90,20 +90,25 @@
 
 ### 第 1 段：讀的問法收成一套
 
-目標：`text` 對外讀一段文字的入口剩下這些，其他的拿掉。
+做完之後 `text` 對外讀一段文字的入口，每個對應一個階段，寫進 `crates/text/README.md`：
 
-| 入口 | 回答什麼 | 取代 |
+| 入口 | 回答什麼 | 哪個階段用 |
 | --- | --- | --- |
-| 一段的寬度（位置表相減） | `from..to` 的 cluster 合起來多寬 | `stretch` 的寬度、`plain_advance` |
-| 行的空間到哪裡用完、之前最後可以斷在哪（現在的 `plain_stretch`） | 斷行 | — |
-| `Clusters` 的 iterator | 需要每個 cluster 的地方 | `plain`、`plain_clusters` |
+| `Clusters` 的 iterator | 一個一個完整的 cluster | 需要每個 cluster 的地方 |
+| `plain_stretch` | 行的空間到哪裡用完、之前最後可以斷在哪 | 斷行 |
+| `plain`、`plain_advance` | 一段普通的 cluster 各自的寬度和前面能不能斷；同一段照斷行的讀法合起來多寬 | 內容寬度（min-content、max-content） |
+| `stretch` | 一個 run 裡同一個樣式的一片到哪、多寬、有沒有 glyph | 建行 |
 
-- `plain_clusters` 沒有呼叫者，直接拿掉（連同只測它的測試）。
-- `stretch` 現在把 glyph 逐個加起來，建行時每片文字問一次。改問位置表之後，建行和斷行對同一段文字算出來的是同一個數。
-- max-content 的 `plain_advance` 每一段查一次 run 和紀錄的範圍。Blink 的 max-content 是每個 item 整個的寬度（`ShapeResult::SnappedWidth`，O(1)）相加，不另外走一趟。這一段要回答：我們的 run 存不存整個的寬度（位置表的頭尾相減就是），max-content 能不能只加整個 run。
-- min-content 現在用 `plain` 給每個 cluster 一個 callback。Blink 的 `HandleTextForFastMinContent` 是在每個斷行機會之間問一次位置表的寬度（`CachedWidth`）。改成同樣的問法之後 `plain` 可以拿掉。
+做兩件事（「已決定的事項」第 3 條）：
 
-要回答的問題：`stretch` 另外做兩件事，位置表相減能不能取代：它照樣式切段（一個 run 裡樣式換了就停，callback 問樣式到哪個 byte），這在第 5 段之後不需要；它在從右到左的 run 裡從最後一個 cluster 加回來（`backwards`），讓加法的順序和排出來的順序一樣，位置表相減沒有順序。不能取代的話留著哪一個、為什麼，寫進「已決定的事項」。
+1. **拿掉 `plain_clusters`** 和只測它的測試：沒有呼叫者。
+2. **「一段多寬」在 `text` 裡一個內部函式**：能讀位置表就讀，不能（有 spacing、不是簡單的 run）才把 glyph 或 cluster 加起來。`stretch` 現在自己寫著這三條路的選擇，改成呼叫它；之後第 2 段放寬「能讀位置表」的條件時只改這一處。
+
+原本的草稿寫得比這多，讀過程式之後改了：
+
+- **`stretch` 留著**：它回答的是建行的問題（一片到哪裡、有沒有 glyph），不只是寬度；寬度它已經在能讀位置表時讀位置表。它照樣式切段的那一半在第 5 段之後不需要，到時候再看。
+- **`plain` 留到第 4 段**：內容寬度如果改成同一個斷行的程式加 mode，`plain` 沒有人用；現在先把 min-content 換成另一個問法（Blink 的 `HandleTextForFastMinContent` 那樣在斷行機會之間問位置表），入口一樣多，第 4 段選了 A 又要拿掉。
+- **`plain_advance` 也留到第 4 段**（2026-12-06 先定了「max-content 在 `plain` 走過 cluster 時用 `f64` 累計、拿掉 `plain_advance`」，動手前核對時撤回）。斷行每讀完一段就把行寬捨入成 `f32` 一次（`Span::line_to`：行到這一段之前的 `f32` 加上位置表上的差），逐個走的 run 是每個 cluster 捨入一次。max-content 要和斷行算出同一個數，就要在同樣的地方捨入：一段到哪裡，由樣式的範圍、哪些 run 是簡單的、哪個 cluster 要自己處理一起決定，而 `plain` 是一個 run 一個 run 走的，不知道一段會跨到下一個字型的 run。照 `plain` 的邊界捨入的話，一個字一個 run 的文字（字型 fallback 的阿拉伯文、印地文）每個 run 的邊界多捨入一次；很長的一行（一萬 px、上千個 run）累積起來的差和 `BREAK_TOLERANCE`（1/64 px）同一個量級，shrink-to-fit 的 box 最後一個字會掉到下一行。`plain_advance` 經過和斷行同一個 `Span`，是靠寫法保證相同的；要拿掉它，內容寬度得讀斷行讀的那一段，那是第 4 段的事。寬度是定點數的話沒有這個問題（「之後的可能」）。
 
 ### 第 2 段：走哪條路在一個地方決定
 
@@ -159,8 +164,8 @@
 
 | 項目 | 怎麼檢查 |
 | --- | --- |
-| 讀一段文字的入口 | `text` 對外的清單就是第 1 段的表；`plain_clusters`、`plain`、`plain_advance` 不存在 |
-| 一段的寬度只有一種算法 | 建行、max-content、斷行問的是同一個函式 |
+| 讀一段文字的入口 | `text` 對外的清單就是第 1 段的表（各對應一個階段）；`plain_clusters` 不存在；`plain`、`plain_advance` 在第 4 段之後只剩內容寬度需要的 |
+| 一段多寬只在一個地方算 | `text` 裡選「讀位置表還是加起來」的地方一個 |
 | 走哪條路在一個地方決定 | `layout` 裡沒有判斷文字性質的條件（只有樣式的）；`text` 裡判斷的地方一個 |
 | 名字 | 「plain」「simple」各一個定義，寫在 `crates/text/README.md`；程式裡沒有第三種用法 |
 | 位置 | `ClusterPosition` 不帶提示，或留著的理由有量測的數字 |
@@ -222,6 +227,7 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 
 1. （2026-12-06）方向和分段照這份：先整理（第 1 到 4 段）、再做整理之後才做得動的優化（第 5 到 7 段），最後搬檔案；每一段開始前只決定那一段的事。目標是結構變清楚，優化做可行的：第 5 段之後的任何一段，前面做完覺得夠了可以不做。不選「直接做優化」和「整個照 Blink 重寫斷行」（「理由和其他做法」）。
 2. （2026-12-06）量測：每一步量 Editor-TipTap、TodoMVC-Preact-Complex-DOM（`bench.py speedometer --suites … --against 前一步`）和 blink-perf `layout/` 的六頁（`ArabicLineLayout`、`hindi-line-layout`、`japanese-kokoro-insert`、`character_fallback`、`latin-ebook`、`line-layout`，`--against 前一步`）；開始前和整份做完各量一次整套 Speedometer。開始前那一次是新的基準（`main` 在 RFC 0161 量完之後多了 style 的改動）。數字記在 `progress.md`。
+3. （2026-12-06）第 1 段做兩件：拿掉 `plain_clusters`；「一段多寬」收成 `text` 裡一個內部函式。`stretch` 留著（它是建行的問法），`plain` 和 `plain_advance` 留到第 4 段決定。不選「現在就把 min-content 改成在斷行機會之間問位置表、拿掉 `plain`」：入口數一樣，改動較大，而且第 4 段若用同一個斷行的程式算內容寬度，新的問法又要拿掉。同一天先定的「max-content 用 `f64` 累計、拿掉 `plain_advance`」動手前撤回：它和斷行捨入的地方不一樣，很長的行上差得到 `BREAK_TOLERANCE` 的量級（第 1 段的段落）。
 
 ## 待決定
 

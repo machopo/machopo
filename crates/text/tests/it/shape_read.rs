@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use text::{
-    AnalysisOptions, BaseDirection, Cluster, FontContext, FontFamily, PlainCluster, PlainEnd,
-    RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStyle, ShapedText,
+    AnalysisOptions, BaseDirection, Cluster, ClusterPosition, FontContext, FontFamily,
+    PlainCluster, PlainEnd, RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStyle, ShapedText,
 };
 
 fn shape(family: &str, text: &str, options: AnalysisOptions) -> Arc<ShapedText> {
@@ -399,6 +399,21 @@ fn a_byte_s_direction_and_a_run_s_start_are_the_text_s_to_say() {
     assert_eq!(empty.bidi_level_at(0), 0);
 }
 
+/// The plain clusters of `range` that start before `byte_end` of `text`,
+/// each given to `visit`: where the walk went no further (the cluster not
+/// visited, or refused; the range's end past its last), and why.
+pub(crate) fn plain_from(
+    shaped: &ShapedText,
+    text: &str,
+    range: std::ops::Range<ClusterPosition>,
+    byte_end: usize,
+    visit: impl FnMut(PlainCluster) -> bool,
+) -> (ClusterPosition, PlainEnd) {
+    let mut clusters = shaped.clusters(range.clone());
+    let end = clusters.plain(text, byte_end, visit);
+    (clusters.position().unwrap_or(range.end), end)
+}
+
 /// The plain clusters of `range` before `byte_end`, the first `limit` of
 /// them, and where and why the walk went no further.
 fn plain(
@@ -410,7 +425,7 @@ fn plain(
 ) -> (Vec<PlainCluster>, usize, PlainEnd) {
     let mut seen = Vec::new();
     let range = shaped.position_for_testing(range.start)..shaped.position_for_testing(range.end);
-    let (stop, end) = shaped.plain_clusters(text, range, byte_end, |cluster| {
+    let (stop, end) = plain_from(shaped, text, range, byte_end, |cluster| {
         if seen.len() == limit {
             return false;
         }

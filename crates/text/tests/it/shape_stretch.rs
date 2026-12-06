@@ -11,6 +11,7 @@ use text::{
     StretchPlace,
 };
 
+use crate::shape_read::plain_from;
 use crate::shape_words::{WordContexts, shaped_as_whole};
 use write_fonts::tables::layout::LookupFlag;
 
@@ -136,7 +137,7 @@ fn walked(shaped: &ShapedText, text: &str, from: usize, byte_end: usize, room: L
     let mut advance = room.advance;
     let mut after_space = room.after_space;
     let (mut last_break, mut last_in_word) = (None, None);
-    let (stop, end) = shaped.plain_clusters(text, range.clone(), byte_end, |cluster| {
+    let (stop, end) = plain_from(shaped, text, range.clone(), byte_end, |cluster| {
         let here = Some((cluster.byte(), run_of(cluster.byte()), advance));
         if cluster.breaks_before || (cluster.is_grapheme_start && after_space) {
             if advance != 0.0 {
