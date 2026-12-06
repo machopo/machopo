@@ -472,6 +472,17 @@ impl ShapedText {
         Some(self.cluster_in(of, first))
     }
 
+    /// Byte `byte` of the text as a position: where the first cluster that
+    /// starts there or after is, with where this text keeps it. What cuts
+    /// a text where no run ends (a style's end, inside a run of two styles
+    /// shaped alike) asks this once, and keeps the answer.
+    pub fn position_at(&self, byte: usize) -> ClusterPosition {
+        let end = self.all_clusters().end;
+        self.clusters(ClusterPosition::new(byte, usize::MAX, usize::MAX)..end)
+            .position()
+            .unwrap_or(end)
+    }
+
     /// The cluster at `at`, which is one of this text's.
     #[inline]
     pub fn cluster(&self, at: ClusterPosition) -> Cluster<'_> {
@@ -991,6 +1002,12 @@ impl<'a> Cluster<'a> {
         ClusterPosition::new(self.byte_start, self.run, self.in_run)
     }
 
+    /// Which of the text's runs it is in.
+    #[inline]
+    pub fn run(&self) -> usize {
+        self.run
+    }
+
     /// Where the cluster after this one is, or the end of the text's.
     #[inline]
     pub fn next_position(&self) -> ClusterPosition {
@@ -1248,6 +1265,16 @@ impl<'a> Clusters<'a> {
         if cluster.ends_run && self.front < self.back {
             self.run = self.shaped.run_records_from(cluster.run + 1, self.front);
         }
+    }
+
+    /// Which of the text's runs the first one left is in; `None` when none
+    /// is.
+    #[inline]
+    pub fn run(&self) -> Option<usize> {
+        if self.front >= self.back {
+            return None;
+        }
+        Some(self.run?.number)
     }
 
     /// Where the first one left is; `None` when none is.

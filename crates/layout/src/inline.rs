@@ -4,8 +4,8 @@
 //!
 //! Mirrors Blink's inline pipeline:
 //! - [`PreparedItem`]: flat logical item stream (`InlineItem`) with first-class
-//!   `OpenTag` / `CloseTag` edges, shaped text runs, atomic inlines,
-//!   out-of-flow static-position markers, and floats.
+//!   `OpenTag` / `CloseTag` edges, stretches of text in one style, atomic
+//!   inlines, out-of-flow static-position markers, and floats.
 //! - [`InlineBreakToken`]: lightweight `Copy` cursor across lines so
 //!   float-avoidance retries rewind to the start of a line with zero heap
 //!   cloning.
@@ -24,41 +24,6 @@ use text::{
     Cluster, ClusterPosition, Clusters, FontContext, GlyphSpan, LineRoom, PlainEnd, RunSpacing,
     ScaledMetrics, ShapedText, reorder_visual,
 };
-
-/// For each of `items`, the last of the text items from it on whose runs
-/// follow one another with no spacing; empty when every item is its own.
-fn text_items_end(items: &[PreparedItem], shaped: &ShapedText) -> Vec<u32> {
-    let unspaced = |run: usize| {
-        shaped
-            .runs
-            .get(run)
-            .is_some_and(|of| of.letter_spacing == 0.0 && of.word_spacing == 0.0)
-    };
-    let goes_on = |index: usize| match (items.get(index), items.get(index.saturating_add(1))) {
-        (
-            Some(&PreparedItem::Text { run_index, .. }),
-            Some(&PreparedItem::Text {
-                run_index: next, ..
-            }),
-        ) => run_index.checked_add(1) == Some(next) && unspaced(run_index) && unspaced(next),
-        _ => false,
-    };
-    // Most contents are of one run of text after another box: nothing kept.
-    if !(0..items.len()).any(goes_on) {
-        return Vec::new();
-    }
-    let mut ends = vec![0_u32; items.len()];
-    let mut end = 0;
-    for index in (0..items.len()).rev() {
-        if !goes_on(index) {
-            end = u32::try_from(index).unwrap_or(u32::MAX);
-        }
-        if let Some(of) = ends.get_mut(index) {
-            *of = end;
-        }
-    }
-    ends
-}
 
 /// How far past the available width a line may run before breaking (one Blink
 /// fixed-point layout unit, 1/64 px).
@@ -486,8 +451,19 @@ fn resolve_style_metrics(
 /// ([`InlineLayout::compute_content_widths`]).
 #[derive(Debug, Clone)]
 pub(crate) enum PreparedItem {
-    /// A shaped run of text (excluding inline objects).
-    Text { run_index: usize, bidi_level: u8 },
+    /// A stretch of text in one style and at one bidi level, with no other
+    /// item inside it (Blink's `InlineItem` of `kText`, which is a
+    /// `LayoutText`'s at one level): the clusters from `start` up to `end`,
+    /// of however many shaped runs the fonts and scripts of its characters
+    /// make, the first of them `first_run` and the rest those after it.
+    Text {
+        start: ClusterPosition,
+        end: ClusterPosition,
+        /// Its style, among the span styles.
+        style: u32,
+        bidi_level: u8,
+        first_run: usize,
+    },
     /// An atomic inline (`<img>`, `inline-block`), backed by a single `U+FFFC`
     /// shaped run.
     Atomic {
@@ -751,12 +727,14 @@ struct CommittedLine {
 }
 
 /// The part of a [`PreparedItem`] a line takes, in logical order (Blink's
-/// `InlineItemResult`): a text item's clusters on this line, or the whole
-/// of any other item.
+/// `InlineItemResult`): a text item's clusters on this line that are of one
+/// shaped run, or the whole of any other item.
 #[derive(Debug, Clone, PartialEq)]
 enum CommittedSlice {
     Text {
         run_index: usize,
+        /// The item's style.
+        style: u32,
         cluster_range: Range<ClusterPosition>,
         bidi_level: u8,
     },
@@ -801,8 +779,9 @@ impl CommittedSlice {
 }
 
 /// The span style of each character of a text, as ranges of its bytes: a
-/// style goes on for as long as its span's text does (Blink has a style per
-/// `InlineItem`, a range of the text).
+/// style goes on for as long as its span's text does. The text's items are
+/// cut where these end (Blink has a style per `InlineItem`, a range of the
+/// text), and nothing asks for a character's style after that.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct TextStyles {
     /// The byte each range starts at, ascending, and its style.
@@ -821,80 +800,76 @@ impl TextStyles {
             .push((u32::try_from(start).unwrap_or(u32::MAX), style));
     }
 
-    /// The styles, to ask a text's clusters' in turn.
-    #[inline]
-    fn cursor(&self) -> StyleCursor<'_> {
-        StyleCursor {
-            ranges: &self.ranges,
-            index: 0,
-            // No byte is in this: the first one asked about is looked for.
-            start: u32::MAX,
-            end: 0,
-            style: 0,
-        }
-    }
-}
-
-/// Where the cluster asked about last was among a [`TextStyles`]' ranges:
-/// the clusters of a line are asked about in order, forwards or backwards,
-/// and most are in the range the one before was in, so each costs a
-/// comparison with that range's ends, not a search.
-struct StyleCursor<'a> {
-    ranges: &'a [(u32, u32)],
-    /// The range the bytes `start..end` are in, and its style.
-    index: usize,
-    start: u32,
-    end: u32,
-    style: u32,
-}
-
-impl StyleCursor<'_> {
-    /// The style of the character at `byte`.
-    #[inline]
-    fn at(&mut self, byte: usize) -> u32 {
-        let byte = u32::try_from(byte).unwrap_or(u32::MAX);
-        if byte < self.start || byte >= self.end {
-            self.seek(byte);
-        }
-        self.style
-    }
-
-    /// Where the range of the character asked about last ends: the first
-    /// byte in another style.
-    #[inline]
-    fn end(&self) -> usize {
-        self.end as usize
-    }
-
-    /// Moves to the range `byte` is in: the one after or before this one,
-    /// or wherever it is.
-    #[inline(never)]
-    fn seek(&mut self, byte: u32) {
-        let covers = |index: usize| {
-            self.ranges.get(index).is_some_and(|range| range.0 <= byte)
-                && self
-                    .ranges
-                    .get(index.wrapping_add(1))
-                    .is_none_or(|next| byte < next.0)
+    /// Adds the text of run `run_index` of `shaped` to `items`, the runs
+    /// given in order: a text item for each style its characters are in,
+    /// or more of the item before where that one's style and level go on
+    /// with nothing between the two. So a text in one style is one item at
+    /// each level, whatever fonts and scripts its characters are of, and a
+    /// run of two styles shaped alike is cut where the first ends.
+    pub(crate) fn push_run(
+        &self,
+        items: &mut Vec<PreparedItem>,
+        shaped: &ShapedText,
+        run_index: usize,
+    ) {
+        let Some(run) = shaped.runs.get(run_index) else {
+            return;
         };
-        let (next, before) = (self.index.wrapping_add(1), self.index.wrapping_sub(1));
-        self.index = if self.start <= self.end && covers(next) {
-            next
-        } else if self.start <= self.end && covers(before) {
-            before
-        } else {
-            self.ranges
-                .partition_point(|range| range.0 <= byte)
-                .saturating_sub(1)
-        };
-        // No ranges is a text all in the first style.
-        let (start, style) = self.ranges.get(self.index).copied().unwrap_or((0, 0));
-        self.start = start;
-        self.style = style;
-        self.end = self
+        let (bytes, clusters) = (run.text_range.clone(), run.clusters());
+        // The range the run's first byte is in: the last that starts at or
+        // before it. No ranges is a text all in the first style, and bytes
+        // before the first range are in its style.
+        let mut index = self
             .ranges
-            .get(self.index.wrapping_add(1))
-            .map_or(u32::MAX, |next| next.0);
+            .partition_point(|range| range.0 as usize <= bytes.start)
+            .saturating_sub(1);
+        let mut from = bytes.start;
+        loop {
+            let style = self.ranges.get(index).map_or(0, |range| range.1);
+            index = index.saturating_add(1);
+            let until = self
+                .ranges
+                .get(index)
+                .map_or(bytes.end, |next| (next.0 as usize).min(bytes.end));
+            if from < until {
+                // A run's ends are told by the run; a style's end inside
+                // it is looked for, once.
+                let start = if from == bytes.start {
+                    clusters.start
+                } else {
+                    shaped.position_at(from)
+                };
+                let end = if until == bytes.end {
+                    clusters.end
+                } else {
+                    shaped.position_at(until)
+                };
+                match items.last_mut() {
+                    Some(PreparedItem::Text {
+                        end: last_end,
+                        style: last_style,
+                        bidi_level,
+                        ..
+                    }) if *last_style == style
+                        && *bidi_level == run.bidi_level
+                        && *last_end == start =>
+                    {
+                        *last_end = end;
+                    }
+                    _ => items.push(PreparedItem::Text {
+                        start,
+                        end,
+                        style,
+                        bidi_level: run.bidi_level,
+                        first_run: run_index,
+                    }),
+                }
+                from = until;
+            }
+            if until >= bytes.end {
+                break;
+            }
+        }
     }
 }
 
@@ -907,15 +882,7 @@ pub(crate) struct InlineLayout {
     run_metrics: Vec<ScaledMetrics>,
     span_styles: Vec<SpanStyle>,
     style_metrics: Vec<StyleMetrics>,
-    /// Each character's index into `span_styles`.
-    char_styles: TextStyles,
     items: Vec<PreparedItem>,
-    /// For each item, the last of the text items from it on whose runs
-    /// follow one another with no spacing: what a stretch of plain clusters
-    /// may go on through (Blink's `LineBreaker` breaks an inline item,
-    /// which is of as many runs as its text has fonts). Empty when no text
-    /// item is followed by one of the next run.
-    text_items_end: Vec<u32>,
     base_level: u8,
     line_after_final_break: bool,
     /// Laid-out lines from the most recent breaking pass.
@@ -927,14 +894,12 @@ pub(crate) struct InlineLayout {
 }
 
 impl InlineLayout {
-    #[expect(clippy::too_many_arguments, reason = "constructed once per IFC")]
     pub(crate) fn new(
         fonts: &mut FontContext,
         text: String,
         shaped: Arc<ShapedText>,
         span_styles: Vec<SpanStyle>,
         font_metrics: &[Option<ScaledMetrics>],
-        char_styles: TextStyles,
         items: Vec<PreparedItem>,
         line_after_final_break: bool,
     ) -> Self {
@@ -943,16 +908,13 @@ impl InlineLayout {
             .collect();
         let style_metrics = resolve_style_metrics(&span_styles, font_metrics);
         let base_level = shaped.paragraph_level();
-        let text_items_end = text_items_end(&items, &shaped);
         Self {
             text,
             shaped,
             run_metrics,
             span_styles,
             style_metrics,
-            char_styles,
             items,
-            text_items_end,
             base_level,
             line_after_final_break,
             lines: Vec::new(),
@@ -1153,7 +1115,6 @@ impl InlineLayout {
         // line reads the same stretches the same way.
         let mut measured_until = 0;
 
-        let mut styles = self.char_styles.cursor();
         for (item_idx, item) in self.items.iter().enumerate() {
             match *item {
                 PreparedItem::OutOfFlow { .. } | PreparedItem::Float { .. } => {}
@@ -1199,29 +1160,24 @@ impl InlineLayout {
                     line_has_content = true;
                 }
                 PreparedItem::Text {
-                    run_index,
+                    start,
+                    end,
+                    style,
                     bidi_level,
+                    first_run,
                 } => {
-                    let run = &self.shaped.runs[run_index];
-                    let spacing = RunSpacing {
-                        letter_spacing: run.letter_spacing,
-                        word_spacing: run.word_spacing,
-                        extra_word_spacing: 0.0,
-                    };
+                    let style = &self.span_styles[style as usize];
+                    let spacing = self.spacing_of(first_run);
                     let can_hang = bidi_level == self.base_level;
                     let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
 
-                    let clusters = run.clusters();
-                    // The clusters left of the run: gone through in order,
+                    // The item's clusters left: gone through in order,
                     // with none looked up by where it is.
-                    let mut rest = self.shaped.clusters(clusters.clone());
+                    let mut rest = self.shaped.clusters(start..end);
                     // The first cluster left stopped a stretch: it is
                     // taken on its own.
                     let mut on_its_own = false;
                     while let Some(at) = rest.position() {
-                        let style_idx = styles.at(at.byte()) as usize;
-                        let style = &self.span_styles[style_idx];
-
                         // A stretch of plain clusters: each is a break
                         // before it or not, and its advance.
                         if stretches
@@ -1238,27 +1194,15 @@ impl InlineLayout {
                             let wraps = style.wrap;
                             let break_spaces = style.break_spaces;
                             let anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
-                            if at.byte() >= measured_until {
+                            if at.byte() >= measured_until
                                 // The stretch a line takes from here.
-                                let last_item = self
-                                    .text_items_end
-                                    .get(item_idx)
-                                    .map_or(item_idx, |&end| (end as usize).max(item_idx));
-                                let measured = if last_item == item_idx {
-                                    rest.plain_advance(&self.text, styles.end(), running_max)
-                                } else {
-                                    let last_run = run_index
-                                        .saturating_add(last_item.saturating_sub(item_idx));
-                                    self.shaped
-                                        .clusters(at..self.shaped.runs[last_run].clusters().end)
-                                        .plain_advance(&self.text, styles.end(), running_max)
-                                };
-                                if let Some((until, advance)) = measured {
-                                    running_max = advance;
-                                    measured_until = until;
-                                }
+                                && let Some((until, advance)) =
+                                    rest.plain_advance(&self.text, end.byte(), running_max)
+                            {
+                                running_max = advance;
+                                measured_until = until;
                             }
-                            let end = rest.plain(&self.text, styles.end(), |cluster| {
+                            let stopped = rest.plain(&self.text, end.byte(), |cluster| {
                                 if wrap
                                     .before_cluster(
                                         cluster.is_grapheme_start,
@@ -1296,9 +1240,10 @@ impl InlineLayout {
                                 true
                             });
                             // The cluster the stretch started with is in
-                            // this style, so it only stops there for what
+                            // this item, so it only stops there for what
                             // that cluster is.
-                            on_its_own = end == PlainEnd::NotPlain || rest.position() == Some(at);
+                            on_its_own =
+                                stopped == PlainEnd::NotPlain || rest.position() == Some(at);
                             continue;
                         }
                         // What a cluster is read whole for.
@@ -1470,7 +1415,6 @@ impl InlineLayout {
             cluster_start: start.cluster_index,
             on_its_own: false,
             stretches,
-            styles: self.char_styles.cursor(),
             singly,
             near_room,
         };
@@ -1553,9 +1497,21 @@ impl InlineLayout {
                     },
                 ),
                 PreparedItem::Text {
-                    run_index,
+                    start,
+                    end,
+                    style,
                     bidi_level,
-                } => self.handle_text(&mut trial, run_index, bidi_level),
+                    first_run,
+                } => self.handle_text(
+                    &mut trial,
+                    &TextItem {
+                        start,
+                        end,
+                        style,
+                        bidi_level,
+                        spacing: self.spacing_of(first_run),
+                    },
+                ),
             };
             if let ControlFlow::Break(end) = step {
                 return Some(self.end_line(trial, end));
@@ -1703,44 +1659,35 @@ impl InlineLayout {
         ControlFlow::Continue(())
     }
 
-    /// The clusters left of a text item, of run `run_index` (Blink's
+    /// What `letter-spacing` and `word-spacing` add to the clusters of a
+    /// text item whose first run is `first_run`: a style's, so the same in
+    /// every run of the item.
+    #[inline]
+    fn spacing_of(&self, first_run: usize) -> RunSpacing {
+        let run = &self.shaped.runs[first_run];
+        RunSpacing {
+            letter_spacing: run.letter_spacing,
+            word_spacing: run.word_spacing,
+            extra_word_spacing: 0.0,
+        }
+    }
+
+    /// The clusters left of the text item `of` (Blink's
     /// `LineBreaker::HandleText`): a stretch of plain ones at a time where
     /// one may be taken, each of the others on its own.
     // Text is most of what a line takes. This and the two it calls are
     // called from one place each, and compiled into it: left to the
     // compiler they stay apart, and a line of plain text takes 1% longer.
     #[inline(always)]
-    fn handle_text(
-        &self,
-        trial: &mut LineTrial<'_>,
-        run_index: usize,
-        bidi_level: u8,
-    ) -> ControlFlow<LineEnd> {
-        let run = &self.shaped.runs[run_index];
-        let spacing = RunSpacing {
-            letter_spacing: run.letter_spacing,
-            word_spacing: run.word_spacing,
-            extra_word_spacing: 0.0,
-        };
-        let unspaced = spacing.letter_spacing == 0.0 && spacing.word_spacing == 0.0;
-        let clusters = run.clusters();
-        let start = trial
-            .cluster_start
-            .map_or(clusters.start, |at| at.max(clusters.start));
-        // The clusters left of the run: gone through in order, with none
+    fn handle_text(&self, trial: &mut LineTrial<'_>, of: &TextItem) -> ControlFlow<LineEnd> {
+        let style = &self.span_styles[of.style as usize];
+        let unspaced = of.spacing.letter_spacing == 0.0 && of.spacing.word_spacing == 0.0;
+        let start = trial.cluster_start.map_or(of.start, |at| at.max(of.start));
+        // The item's clusters left: gone through in order, with none
         // looked up by where it is.
-        let mut rest = self.shaped.clusters(start..clusters.end);
-        let of = TextItem {
-            run_index,
-            bidi_level,
-            spacing,
-            end: clusters.end,
-        };
+        let mut rest = self.shaped.clusters(start..of.end);
 
         while let Some(at) = rest.position() {
-            let style_idx = trial.styles.at(at.byte());
-            let style = &self.span_styles[style_idx as usize];
-
             if trial.stretches
                 && (StretchStart {
                     stopped_the_last: std::mem::take(&mut trial.on_its_own),
@@ -1751,23 +1698,17 @@ impl InlineLayout {
                     after_soft_hyphen: trial.state.wrap.soft_hyphen,
                 })
                 .takes_stretch()
+                && let Some(after) = self.take_stretch(trial, of, &rest, at)?
             {
-                match self.take_stretch(trial, &of, &rest, at, style_idx)? {
-                    StretchTaken::InItem(after) => {
-                        rest = after;
-                        continue;
-                    }
-                    // On from the item it stopped in.
-                    StretchTaken::PastItem => return ControlFlow::Continue(()),
-                    StretchTaken::Overflows => {}
-                }
+                rest = after;
+                continue;
             }
             // What a cluster is read whole for.
             let Some(cluster) = rest.first() else {
                 break;
             };
             rest.pass(&cluster);
-            self.take_cluster(trial, &of, at, cluster, style_idx)?;
+            self.take_cluster(trial, of, at, cluster)?;
         }
 
         trial.next_item();
@@ -1775,13 +1716,15 @@ impl InlineLayout {
     }
 
     /// A stretch of plain clusters from `at`, the first of `rest` (the
-    /// clusters left of the text item `of`), in the style `style_idx`
-    /// (Blink's `LineBreaker::HandleText` gives a text to
-    /// `ShapingLineBreaker`): only where it stops fitting and the last
-    /// place before that to end the line are looked for, and the line's
-    /// state takes the stretch at once, not a cluster at a time. It goes on
-    /// through the text items that follow in the style, as an inline item
-    /// of Blink's is of every font its text has.
+    /// clusters left of the text item `of`; Blink's
+    /// `LineBreaker::HandleText` gives a text to `ShapingLineBreaker`):
+    /// only where it stops fitting and the last place before that to end
+    /// the line are looked for, and the line's state takes the stretch at
+    /// once, not a cluster at a time. It goes on to the item's end through
+    /// however many runs, as an inline item of Blink's is of every font its
+    /// text has. Returns what is left of the item after it, or `None` when
+    /// it doesn't fit and the line has nowhere to end: nothing is taken
+    /// then, and the cluster it started with is taken on its own.
     #[inline(always)]
     fn take_stretch<'a>(
         &'a self,
@@ -1789,29 +1732,19 @@ impl InlineLayout {
         of: &TextItem,
         rest: &Clusters<'a>,
         at: ClusterPosition,
-        style_idx: u32,
-    ) -> ControlFlow<LineEnd, StretchTaken<'a>> {
-        let style = &self.span_styles[style_idx as usize];
-        let (item_idx, run_index) = (trial.item_idx, of.run_index);
-        let last_item = self
-            .text_items_end
-            .get(item_idx)
-            .map_or(item_idx, |&end| (end as usize).max(item_idx));
-        let last_run = run_index.saturating_add(last_item.saturating_sub(item_idx));
+    ) -> ControlFlow<LineEnd, Option<Clusters<'a>>> {
+        let style = &self.span_styles[of.style as usize];
+        let item_idx = trial.item_idx;
+        let first_run = rest.run().unwrap_or(usize::MAX);
         // What is left after the stretch, if the line takes it.
-        let mut after = if last_item == item_idx {
-            rest.clone()
-        } else {
-            self.shaped
-                .clusters(at..self.shaped.runs[last_run].clusters().end)
-        };
+        let mut after = rest.clone();
         // A style that doesn't wrap has nowhere in it a line ends, and no
         // space of it hangs: all of the stretch is taken, as if it fitted,
         // and looked at after.
         let wraps = style.wrap;
         let found = after.plain_stretch(
             &self.text,
-            trial.styles.end(),
+            of.end.byte(),
             LineRoom {
                 advance: trial.state.advance,
                 max_advance: if wraps {
@@ -1839,22 +1772,19 @@ impl InlineLayout {
         }
         // The clusters up to `to` not taken yet, each run's as its own
         // slice, leaving the line at `advance`.
-        let (mut from, mut of_run) = (at, run_index);
+        let (mut from, mut of_run) = (at, first_run);
         let mut take = |state: &mut LineBuildState, to: ClusterPosition, advance: f32| {
-            while from < to && of_run <= last_run {
-                let run_end = self.shaped.runs[of_run].clusters().end;
-                let PreparedItem::Text { bidi_level, .. } =
-                    self.items[item_idx.saturating_add(of_run.saturating_sub(run_index))]
-                else {
-                    break;
-                };
+            while from < to
+                && let Some(run) = self.shaped.runs.get(of_run)
+            {
+                let run_end = run.clusters().end;
                 let upto = if to < run_end { to } else { run_end };
                 state.append_text_clusters(
                     of_run,
                     from..upto,
                     advance,
-                    bidi_level,
-                    style_idx,
+                    of.bidi_level,
+                    of.style,
                     &self.span_styles,
                     &self.style_metrics,
                     &self.run_metrics,
@@ -1874,7 +1804,7 @@ impl InlineLayout {
             };
             take(&mut trial.state, before.at, before.advance);
             let token = InlineBreakToken {
-                item_index: item_idx.saturating_add(before.run.saturating_sub(run_index)),
+                item_index: item_idx,
                 cluster_index: Some(before.at),
                 is_after_forced_break: false,
                 is_first_line: false,
@@ -1895,13 +1825,10 @@ impl InlineLayout {
             // opportunity: what is left of it is rare, and goes a cluster
             // at a time.
             trial.stretches = false;
-            return ControlFlow::Continue(StretchTaken::Overflows);
+            return ControlFlow::Continue(None);
         }
         // It fits: the line's state takes the rest of it.
-        let (stop, stop_run) = found.stop.unwrap_or((
-            self.shaped.runs[last_run].clusters().end,
-            last_run.saturating_add(1),
-        ));
+        let stop = found.stop.map_or(of.end, |(stop, _)| stop);
         take(&mut trial.state, stop, found.advance);
         trial.state.wrap.prev_was_break_space = found.after_space;
         if !wraps && found.advance > trial.max_advance {
@@ -1909,24 +1836,14 @@ impl InlineLayout {
             // stretch, or goes on past it.
             trial.end_before_overflow()?;
         }
-        // The cluster the stretch started with is in this style, so it only
+        // The cluster the stretch started with is in this item, so it only
         // stops there for what that cluster is.
         trial.on_its_own = found.end == PlainEnd::NotPlain || stop == at;
-        if last_item == item_idx {
-            return ControlFlow::Continue(StretchTaken::InItem(after));
-        }
-        if stop_run > last_run {
-            trial.item_idx = last_item.saturating_add(1);
-            trial.cluster_start = None;
-        } else {
-            trial.item_idx = item_idx.saturating_add(stop_run.saturating_sub(run_index));
-            trial.cluster_start = Some(stop);
-        }
-        ControlFlow::Continue(StretchTaken::PastItem)
+        ControlFlow::Continue(Some(after))
     }
 
-    /// The cluster at `ci` of the text item `of`, in the style `style_idx`,
-    /// read whole: what a stretch isn't taken for.
+    /// The cluster at `ci` of the text item `of`, read whole: what a
+    /// stretch isn't taken for.
     #[inline(always)]
     fn take_cluster(
         &self,
@@ -1934,10 +1851,10 @@ impl InlineLayout {
         of: &TextItem,
         ci: ClusterPosition,
         cluster: Cluster<'_>,
-        style_idx: u32,
     ) -> ControlFlow<LineEnd> {
+        let style_idx = of.style;
         let style = &self.span_styles[style_idx as usize];
-        let (run_index, bidi_level) = (of.run_index, of.bidi_level);
+        let (run_index, bidi_level) = (cluster.run(), of.bidi_level);
         *trial.singly = trial.singly.wrapping_add(1);
         let state = &mut trial.state;
 
@@ -2054,8 +1971,10 @@ impl InlineLayout {
     fn soft_wrap_opportunity_after(&self, item_idx: usize, prev_was_break_space: bool) -> bool {
         for item in &self.items[item_idx.saturating_add(1)..] {
             match *item {
-                PreparedItem::Text { run_index, .. } => {
-                    let run = &self.shaped.runs[run_index];
+                // A text item after a tag starts its first run: runs end
+                // where tags are.
+                PreparedItem::Text { first_run, .. } => {
+                    let run = &self.shaped.runs[first_run];
                     return self.shaped.run_start(run).is_some_and(|first| {
                         first.is_grapheme_start && (first.breaks_before || prev_was_break_space)
                     });
@@ -2258,19 +2177,20 @@ impl InlineLayout {
     /// line (CSS Text 3/4 §4.3.2 & §9.2).
     fn compute_hanging_advance(&self, state: &LineBuildState, overflow: f32) -> f32 {
         let mut hanging = 0.0_f32;
-        let mut styles = self.char_styles.cursor();
         'slices: for slice in state.slices.iter().rev() {
             match slice {
                 CommittedSlice::OutOfFlow { .. } | CommittedSlice::Float { .. } => {}
                 CommittedSlice::Edge { .. } | CommittedSlice::Atomic { .. } => break,
                 CommittedSlice::Text {
                     run_index,
+                    style,
                     cluster_range,
                     bidi_level,
                 } => {
                     if *bidi_level != self.base_level {
                         break;
                     }
+                    let style = &self.span_styles[*style as usize];
                     let run = &self.shaped.runs[*run_index];
                     let spacing = RunSpacing {
                         letter_spacing: run.letter_spacing,
@@ -2283,8 +2203,6 @@ impl InlineLayout {
                             continue;
                         }
                         let text_slice = &self.text[cluster.byte_range()];
-                        let style =
-                            &self.span_styles[styles.at(cluster.byte_range().start) as usize];
                         if is_hangable_space(text_slice, cluster)
                             && style.wrap
                             && !style.break_spaces
@@ -2365,7 +2283,6 @@ impl InlineLayout {
         let mut cursor_x = 0.0_f32;
         let mut items = Vec::with_capacity(line.slices.len());
 
-        let mut styles = self.char_styles.cursor();
         for slice in line.slices {
             match slice {
                 CommittedSlice::Edge {
@@ -2429,6 +2346,7 @@ impl InlineLayout {
                 }
                 CommittedSlice::Text {
                     run_index,
+                    style,
                     cluster_range,
                     bidi_level,
                 } => {
@@ -2439,103 +2357,36 @@ impl InlineLayout {
                         word_spacing: run.word_spacing,
                         extra_word_spacing: 0.0,
                     };
-
-                    // Split clusters in visual order by `style_index`. Zero-glyph
-                    // clusters of the same style (e.g. a preserved `\n` at line
-                    // end or an unbroken soft hyphen) stay attached to their
-                    // run's cluster range for DOM offset mapping, while runs
-                    // with no glyphs at all (e.g. `<br>`) are not emitted.
-                    type Piece = (u32, ClusterPosition, ClusterPosition, f32, bool);
-                    let flush = |cur: Piece, cursor_x: &mut f32, items: &mut Vec<LaidOutItem>| {
-                        let (style_idx, c_start, c_end, adv, has_glyphs) = cur;
-                        if !has_glyphs {
-                            return;
-                        }
-                        let offset = line_origin_x + *cursor_x;
-                        *cursor_x += adv;
-                        items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
-                            span: GlyphSpan {
-                                run_index,
-                                cluster_range: c_start..c_end,
-                                is_rtl,
-                                spacing,
-                            },
-                            brush: self.span_styles[style_idx as usize].brush,
-                            offset,
-                            advance: adv,
-                            baseline: style_baseline(style_idx),
-                        }));
-                    };
-
-                    // The clusters in one style are asked about as one:
-                    // where they end and what they come to, added up in the
-                    // order they are laid out in. Right to left, the pieces
-                    // are laid out from the last.
-                    let mut first_style = 0;
-                    let Some(stretch) = self.shaped.stretch(
-                        cluster_range.clone(),
-                        |byte| {
-                            first_style = styles.at(byte);
-                            styles.end()
-                        },
-                        spacing,
-                        is_rtl,
-                    ) else {
+                    // A slice is of one run and in one style: its clusters
+                    // are asked about as one, where they end and what they
+                    // come to, added up in the order they are laid out in.
+                    let Some(stretch) =
+                        self.shaped
+                            .stretch(cluster_range, |_| usize::MAX, spacing, is_rtl)
+                    else {
                         continue;
                     };
-                    let first: Piece = (
-                        first_style,
-                        stretch.start,
-                        stretch.end,
-                        stretch.advance,
-                        stretch.has_glyphs,
-                    );
-                    let mut at = first.2;
-                    if at >= cluster_range.end {
-                        // All in one style, as most are.
-                        flush(first, &mut cursor_x, &mut items);
+                    // A cluster of no glyph (a preserved `\n` at a line's
+                    // end, a soft hyphen the line doesn't end at) stays in
+                    // its slice's range for DOM offset mapping; a slice
+                    // with no glyph at all (a `<br>`'s) isn't emitted.
+                    if !stretch.has_glyphs {
                         continue;
                     }
-                    // The pieces after the first: few runs have any.
-                    let mut piece = |at: ClusterPosition| -> Option<Piece> {
-                        let mut style_idx = 0;
-                        let stretch = self.shaped.stretch(
-                            at..cluster_range.end,
-                            |byte| {
-                                style_idx = styles.at(byte);
-                                styles.end()
-                            },
-                            spacing,
+                    let offset = line_origin_x + cursor_x;
+                    cursor_x += stretch.advance;
+                    items.push(LaidOutItem::GlyphRun(LaidOutGlyphRun {
+                        span: GlyphSpan {
+                            run_index,
+                            cluster_range: stretch.start..stretch.end,
                             is_rtl,
-                        )?;
-                        Some((
-                            style_idx,
-                            stretch.start,
-                            stretch.end,
-                            stretch.advance,
-                            stretch.has_glyphs,
-                        ))
-                    };
-                    if is_rtl {
-                        let mut pieces = vec![first];
-                        while at < cluster_range.end
-                            && let Some(next) = piece(at)
-                        {
-                            at = next.2;
-                            pieces.push(next);
-                        }
-                        for piece in pieces.into_iter().rev() {
-                            flush(piece, &mut cursor_x, &mut items);
-                        }
-                    } else {
-                        flush(first, &mut cursor_x, &mut items);
-                        while at < cluster_range.end
-                            && let Some(next) = piece(at)
-                        {
-                            at = next.2;
-                            flush(next, &mut cursor_x, &mut items);
-                        }
-                    }
+                            spacing,
+                        },
+                        brush: self.span_styles[style as usize].brush,
+                        offset,
+                        advance: stretch.advance,
+                        baseline: style_baseline(style),
+                    }));
                 }
             }
         }
@@ -2987,7 +2838,6 @@ struct LineTrial<'a> {
     on_its_own: bool,
     /// Whether plain clusters are taken a stretch at a time.
     stretches: bool,
-    styles: StyleCursor<'a>,
     /// How many clusters were taken on their own.
     singly: &'a mut usize,
     /// Set when a cluster of a stretch ends about where the room does.
@@ -3009,22 +2859,12 @@ enum LineEnd {
 
 /// The text item a line is taking clusters of.
 struct TextItem {
-    run_index: usize,
+    /// Its clusters.
+    start: ClusterPosition,
+    end: ClusterPosition,
+    style: u32,
     bidi_level: u8,
     spacing: RunSpacing,
-    /// Where its run's clusters end.
-    end: ClusterPosition,
-}
-
-/// What became of a stretch a line didn't end in.
-enum StretchTaken<'a> {
-    /// Taken, in the item it started in: the clusters left of that item.
-    InItem(Clusters<'a>),
-    /// Taken, on into the items after: the line is at another item.
-    PastItem,
-    /// It doesn't fit and the line has nowhere to end: nothing is taken,
-    /// and the cluster it started with is taken on its own.
-    Overflows,
 }
 
 impl LineTrial<'_> {
@@ -3226,16 +3066,19 @@ impl LineBuildState {
         );
         if let Some(CommittedSlice::Text {
             run_index: last_run,
+            style: last_style,
             cluster_range,
             ..
         }) = self.slices.last_mut()
             && *last_run == run_index
+            && *last_style == style_index
             && cluster_range.end == at
         {
             cluster_range.end = next;
         } else {
             self.slices.push(CommittedSlice::Text {
                 run_index,
+                style: style_index,
                 cluster_range: at..next,
                 bidi_level,
             });
@@ -3273,45 +3116,146 @@ mod tests {
         styles
     }
 
+    /// The text of `shaped`'s runs as items, cut where `styles` end.
+    fn text_items(shaped: &ShapedText, styles: &TextStyles) -> Vec<PreparedItem> {
+        let mut items = Vec::new();
+        for run in 0..shaped.runs.len() {
+            styles.push_run(&mut items, shaped, run);
+        }
+        items
+    }
+
+    /// Run `run` of `shaped` as a text item, all in the first style.
+    fn text_item(shaped: &ShapedText, run: usize) -> PreparedItem {
+        let mut items = Vec::new();
+        TextStyles::default().push_run(&mut items, shaped, run);
+        items.pop().unwrap()
+    }
+
+    /// Each text item's bytes, style, level and first run.
+    fn texts(items: &[PreparedItem]) -> Vec<(Range<usize>, u32, u8, usize)> {
+        items
+            .iter()
+            .filter_map(|item| match *item {
+                PreparedItem::Text {
+                    start,
+                    end,
+                    style,
+                    bidi_level,
+                    first_run,
+                } => Some((start.byte()..end.byte(), style, bidi_level, first_run)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A text is cut into items where its styles end, its levels change
+    /// and other items are, and nowhere else: not where its fonts change.
     #[test]
-    fn a_character_s_style_is_its_range_s_however_it_is_asked() {
+    fn a_text_s_items_are_its_stretches_in_one_style_at_one_level() {
         let styles = styles_of(&[(0, 4), (3, 5), (3, 5), (7, 4), (9, 6)]);
         // A style given again goes on: four ranges.
         assert_eq!(styles.ranges, [(0, 4), (3, 5), (7, 4), (9, 6)]);
-        let expected = [4, 4, 4, 5, 5, 5, 5, 4, 4, 6, 6, 6];
-        let ranges = [0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3];
-        // In order, as clusters are walked, and backwards, as a
-        // right-to-left run's and trailing spaces are: the cursor moves a
-        // range at a time.
-        let mut cursor = styles.cursor();
-        for (byte, &style) in expected.iter().enumerate() {
-            assert_eq!(cursor.at(byte), style, "byte {byte} in order");
-            assert_eq!(cursor.index, ranges[byte]);
+
+        // One run in four styles: an item for each, in order.
+        let one = build_ahem_layout(
+            "aaaaaaaaaaaa",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        let shaped = &one.shaped;
+        assert_eq!(shaped.runs.len(), 1);
+        let items = text_items(shaped, &styles);
+        assert_eq!(
+            texts(&items),
+            [
+                (0..3, 4, 0, 0),
+                (3..7, 5, 0, 0),
+                (7..9, 4, 0, 0),
+                (9..12, 6, 0, 0)
+            ]
+        );
+        // Where each is cut is kept as the text gives a cluster's place:
+        // giving it back is not a search.
+        for item in &items {
+            let PreparedItem::Text { start, end, .. } = *item else {
+                unreachable!("a text item");
+            };
+            assert_eq!(shaped.index_and_searched_for_testing(start).1, None);
+            assert_eq!(shaped.index_and_searched_for_testing(end).1, None);
         }
-        for (byte, &style) in expected.iter().enumerate().rev() {
-            assert_eq!(cursor.at(byte), style, "byte {byte} backwards");
-            assert_eq!(cursor.index, ranges[byte]);
-        }
-        // In any order, from anywhere.
-        for first in 0..expected.len() {
-            let mut cursor = styles.cursor();
-            assert_eq!(cursor.at(first), expected[first], "byte {first} first");
-            for byte in [11, 0, 8, 3, 2, 9, 6, 7, 0, 12, 500, usize::MAX, 4] {
-                let style = expected.get(byte).copied().unwrap_or(6);
-                assert_eq!(cursor.at(byte), style, "byte {byte} after {first}");
-            }
-        }
-        // A text with no ranges is all in the first style.
+        // A text with no ranges is all in the first style, and one whose
+        // first range starts late has that style before it.
+        assert_eq!(
+            texts(&text_items(shaped, &TextStyles::default())),
+            [(0..12, 0, 0, 0)]
+        );
+        assert_eq!(
+            texts(&text_items(shaped, &styles_of(&[(2, 7), (4, 8)]))),
+            [(0..4, 7, 0, 0), (4..12, 8, 0, 0)]
+        );
+        // Two ranges that start at one byte: the first has no character.
+        assert_eq!(
+            texts(&text_items(shaped, &styles_of(&[(0, 1), (5, 2), (5, 3)]))),
+            [(0..5, 1, 0, 0), (5..12, 3, 0, 0)]
+        );
+
+        // Five runs in one style are one item, from the first run on; cut
+        // by a style in the middle of the third, they are two.
+        let words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
+        let shaped = &words.shaped;
+        assert_eq!(shaped.runs.len(), 5);
+        assert_eq!(texts(&words.items), [(0..8, 0, 0, 0)]);
+        assert_eq!(
+            texts(&text_items(shaped, &styles_of(&[(0, 0), (4, 1)]))),
+            [(0..4, 0, 0, 0), (4..8, 1, 0, 2)]
+        );
+        // A style that ends where a run does: the next item starts with
+        // the next run.
+        assert_eq!(
+            texts(&text_items(shaped, &styles_of(&[(0, 0), (3, 1)]))),
+            [(0..3, 0, 0, 0), (3..8, 1, 0, 2)]
+        );
+        // Another item between two runs: the text after it is its own
+        // item, in the same style.
+        let mut items = Vec::new();
         let none = TextStyles::default();
-        let mut cursor = none.cursor();
-        assert_eq!(cursor.at(5), 0);
-        assert_eq!(cursor.at(0), 0);
-        assert_eq!(cursor.at(usize::MAX), 0);
-        // A text whose first range starts late has that style before it.
-        let late = styles_of(&[(2, 7), (4, 8)]);
-        let mut cursor = late.cursor();
-        assert_eq!([cursor.at(0), cursor.at(1), cursor.at(2)], [7, 7, 7]);
-        assert_eq!([cursor.at(4), cursor.at(3), cursor.at(0)], [8, 7, 7]);
+        none.push_run(&mut items, shaped, 0);
+        none.push_run(&mut items, shaped, 1);
+        items.push(PreparedItem::Float {
+            index: 0,
+            bidi_level: 0,
+        });
+        none.push_run(&mut items, shaped, 2);
+        none.push_run(&mut items, shaped, 3);
+        assert_eq!(texts(&items), [(0..3, 0, 0, 0), (3..6, 0, 0, 2)]);
+        assert_eq!(items.len(), 3);
+        // A run the text doesn't have adds nothing.
+        none.push_run(&mut items, shaped, 5);
+        assert_eq!(items.len(), 3);
+        // An item goes on only into the text right after it.
+        let mut items = Vec::new();
+        none.push_run(&mut items, shaped, 0);
+        none.push_run(&mut items, shaped, 2);
+        assert_eq!(texts(&items), [(0..2, 0, 0, 0), (3..5, 0, 0, 2)]);
+
+        // Runs at other levels are other items, in one style too: Latin,
+        // Hebrew and Latin from the left.
+        let mixed = build_ahem_layout(
+            "ab \u{05D0}\u{05D1} cd",
+            10.0,
+            test_span(10.0),
+            LineBreakRule::Normal,
+            BaseDirection::Ltr,
+            false,
+        );
+        let levels: Vec<u8> = texts(&mixed.items).iter().map(|item| item.2).collect();
+        assert_eq!(levels, [0, 1, 0]);
+        let bytes: Vec<Range<usize>> = texts(&mixed.items).into_iter().map(|item| item.0).collect();
+        assert_eq!(bytes, [0..3, 3..7, 7..10]);
     }
 
     /// How many clusters the first line of `layout` in `room` takes on
@@ -3491,10 +3435,7 @@ mod tests {
             &ShapeInput::single(text, &shape_style, AnalysisOptions::default()),
         );
         assert_eq!(shaped.runs.len(), 1);
-        let items = vec![PreparedItem::Text {
-            run_index: 0,
-            bidi_level: 0,
-        }];
+        let items = text_items(&shaped, &styles_of(&[(0, 0), (at, 1)]));
         let metrics = [
             ahem_metrics(&mut fonts, &ahem, first.font_size),
             ahem_metrics(&mut fonts, &ahem, second.font_size),
@@ -3505,7 +3446,6 @@ mod tests {
             shaped,
             vec![first, second],
             &metrics,
-            styles_of(&[(0, 0), (at, 1)]),
             items,
             false,
         )
@@ -3939,9 +3879,12 @@ mod tests {
         assert_eq!(widths, (10.0, 40.0));
     }
 
-    /// Ahem in one style, shaped at 20px where `big` says, with the letter
-    /// and word spacing of `spaced`, and at 10px elsewhere: a run and an
-    /// item of text for each stretch of a size.
+    /// Ahem shaped at 20px where `big` says, with the letter and word
+    /// spacing of `spaced`, and at 10px elsewhere: a run for each stretch
+    /// of a size. All one item in one style, `span`, when nothing is
+    /// spaced; a style's spacing is all its text's, so with one the
+    /// stretches of each size are in a style of their own, and each an
+    /// item.
     fn sized(
         text: &str,
         big: impl Fn(char) -> bool,
@@ -3971,23 +3914,20 @@ mod tests {
                 produce_unsafe_to_concat: false,
             },
         );
-        let items: Vec<PreparedItem> = shaped
-            .runs
-            .iter()
-            .enumerate()
-            .map(|(run_index, run)| PreparedItem::Text {
-                run_index,
-                bidi_level: run.bidi_level,
-            })
-            .collect();
+        let mut styles = TextStyles::default();
+        if spaced != (0.0, 0.0) {
+            for (byte, ch) in text.char_indices() {
+                styles.push(byte, u32::from(big(ch)));
+            }
+        }
+        let items = text_items(&shaped, &styles);
         let metrics = ahem_metrics(&mut fonts, &ahem, span.font_size);
         InlineLayout::new(
             &mut fonts,
             text.to_owned(),
             shaped,
-            vec![span],
-            &[metrics],
-            TextStyles::default(),
+            vec![span.clone(), span],
+            &[metrics, metrics],
             items,
             false,
         )
@@ -4003,10 +3943,10 @@ mod tests {
             .collect()
     }
 
-    /// A stretch is of every run of text that follows in its style: a line
-    /// of several is taken at once, and ends in whichever its room does.
+    /// A stretch is of every run of its item: a line of several is taken at
+    /// once, and ends in whichever its room does.
     #[test]
-    fn a_stretch_goes_on_through_the_text_items_that_follow() {
+    fn a_stretch_goes_on_through_the_runs_of_its_item() {
         let end = |layout: &InlineLayout, room| {
             let (at_once, each, token) = singly(layout, room);
             let cluster = token
@@ -4014,19 +3954,20 @@ mod tests {
                 .map(|at| layout.shaped.index_for_testing(at));
             (at_once, each, token.item_index, cluster)
         };
-        // The words at 20px and the spaces at 10px: five runs.
+        // The words at 20px and the spaces at 10px: five runs, one item.
         let mut words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
-        assert_eq!(words.items.len(), 5);
-        assert_eq!(words.text_items_end, [4, 4, 4, 4, 4]);
-        assert_eq!(end(&words, None), (0, 8, 5, None));
-        assert_eq!(end(&words, Some(140.0)), (0, 8, 5, None));
+        assert_eq!(words.shaped.runs.len(), 5);
+        assert_eq!(words.items.len(), 1);
+        assert_eq!(end(&words, None), (0, 8, 1, None));
+        assert_eq!(end(&words, Some(140.0)), (0, 8, 1, None));
         // "ab " comes to 50 and `c` to 70; `d` ends past 75. The line ends
-        // before "cd", the third item's first cluster.
-        assert_eq!(end(&words, Some(75.0)), (0, 5, 2, Some(3)));
+        // before "cd", the third run's first cluster.
+        assert_eq!(end(&words, Some(75.0)), (0, 5, 0, Some(3)));
         // Before "ef", past a space that hangs and is a run of its own.
-        assert_eq!(end(&words, Some(95.0)), (0, 7, 4, Some(6)));
-        assert_eq!(end(&words, Some(139.0)), (0, 8, 4, Some(6)));
-        // The lines after the first start inside the stretch of items.
+        assert_eq!(end(&words, Some(95.0)), (0, 7, 0, Some(6)));
+        assert_eq!(end(&words, Some(139.0)), (0, 8, 0, Some(6)));
+        // The lines after the first start inside the item, at a run's
+        // first cluster; each run's clusters on a line are their own slice.
         assert_eq!(lines_of(&mut words, 75.0), [0..3, 3..6, 6..8]);
         assert_eq!(lines_of(&mut words, 95.0), [0..6, 6..8]);
         assert_eq!(lines_of(&mut words, 45.0), [0..3, 3..6, 6..8]);
@@ -4039,86 +3980,120 @@ mod tests {
             ..test_span(10.0)
         };
         let mut word = sized("abcdef", |ch| "cd".contains(ch), (0.0, 0.0), breaks_words);
-        assert_eq!(word.text_items_end, [2, 2, 2]);
-        assert_eq!(end(&word, Some(45.0)), (0, 4, 1, Some(3)));
-        assert_eq!(end(&word, Some(65.0)), (0, 5, 2, Some(4)));
-        assert_eq!(end(&word, Some(25.0)), (0, 3, 1, Some(2)));
+        assert_eq!((word.shaped.runs.len(), word.items.len()), (3, 1));
+        assert_eq!(end(&word, Some(45.0)), (0, 4, 0, Some(3)));
+        assert_eq!(end(&word, Some(65.0)), (0, 5, 0, Some(4)));
+        assert_eq!(end(&word, Some(25.0)), (0, 3, 0, Some(2)));
         assert_eq!(lines_of(&mut word, 45.0), [0..3, 3..6]);
         assert_eq!(lines_of(&mut word, 25.0), [0..2, 2..3, 3..4, 4..6]);
 
-        // A tab in a later run: the stretch stops at it, in its item, and
-        // the one after it starts there.
+        // A tab in a later run: the stretch stops at it, and the one
+        // after it starts there.
         let mut tabbed = sized("ab CD\tef GH", |ch| ch.is_ascii_uppercase(), (0.0, 0.0), {
             test_span(10.0)
         });
-        assert_eq!(tabbed.text_items_end, [3, 3, 3, 3]);
-        assert_eq!(end(&tabbed, None), (1, 11, 4, None));
-        assert_eq!(end(&tabbed, Some(125.0)), (1, 10, 3, Some(9)));
+        assert_eq!((tabbed.shaped.runs.len(), tabbed.items.len()), (4, 1));
+        assert_eq!(end(&tabbed, None), (1, 11, 1, None));
+        assert_eq!(end(&tabbed, Some(125.0)), (1, 10, 0, Some(9)));
         assert_eq!(lines_of(&mut tabbed, 125.0), [0..9, 9..11]);
 
-        // Runs with spacing go a cluster at a time, and no stretch goes on
-        // into one or out of one.
+        // A line's slices are each of one run: the first line of the
+        // words, of three.
+        break_all(&mut words, Some(95.0), 0.0, TextAlign::Start);
+        let runs: Vec<usize> = words.lines()[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                LaidOutItem::GlyphRun(run) => Some(run.span.run_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs, [0, 1, 2, 3]);
+
+        // Items with spacing go a cluster at a time, and no stretch goes
+        // on into one or out of one.
         for spaced in [(2.0, 0.0), (0.0, 2.0)] {
             let mut spaced = sized("ab cd ef", |ch| ch != ' ', spaced, test_span(10.0));
-            assert!(spaced.text_items_end.is_empty());
+            assert_eq!(spaced.items.len(), 5);
             let (at_once, each, _) = singly(&spaced, None);
             assert_eq!((at_once, each), (6, 8));
             assert_eq!(lines_of(&mut spaced, 75.0).len(), 3);
         }
     }
 
-    /// The text items a stretch goes on through are those of runs one
-    /// after another, with no spacing.
-    #[test]
-    fn text_items_go_on_while_their_runs_follow_one_another() {
-        let words = sized("ab cd ef", |ch| ch != ' ', (0.0, 0.0), test_span(10.0));
-        let shaped = &words.shaped;
-        let text = |run_index| PreparedItem::Text {
-            run_index,
-            bidi_level: 0,
-        };
-        let tag = || PreparedItem::OpenTag {
-            element: 0,
-            left: true,
-            tag_index: 0,
-            bidi_level: 0,
-            width: 0.0,
-        };
-        let none: [u32; 0] = [];
-        // No two that follow: nothing is kept.
-        assert_eq!(text_items_end(&[], shaped), none);
-        assert_eq!(text_items_end(&[text(0)], shaped), none);
-        assert_eq!(text_items_end(&[text(0), text(2), text(4)], shaped), none);
-        assert_eq!(text_items_end(&[text(1), text(0)], shaped), none);
-        assert_eq!(text_items_end(&[text(0), tag(), text(1)], shaped), none);
-        // A run the text doesn't have follows none.
-        assert_eq!(text_items_end(&[text(4), text(5)], shaped), none);
-        // Up to a box, and from after it; an item alone ends with itself.
-        assert_eq!(
-            text_items_end(
-                &[text(0), text(1), tag(), text(2), text(3), text(4), tag()],
-                shaped
-            ),
-            [1, 1, 2, 5, 5, 5, 6]
-        );
-        assert_eq!(
-            text_items_end(&[text(0), text(2), text(3), text(1)], shaped),
-            [0, 2, 2, 3]
-        );
+    /// Each glyph run of the first line of `layout`: its brush, the bytes
+    /// of its clusters, where it starts and what it comes to.
+    fn glyph_runs(layout: &InlineLayout) -> Vec<(u32, Range<usize>, f32, f32)> {
+        layout.lines()[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                LaidOutItem::GlyphRun(run) => Some((
+                    run.brush,
+                    run.span.text_range(&layout.shaped).unwrap(),
+                    run.offset,
+                    run.advance,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
 
-        // A run with letter or word spacing neither goes on nor is gone on
-        // into: the words here, and the space between them alone.
-        for spacing in [(2.0, 0.0), (0.0, 2.0)] {
-            let spaced = sized("ab cd", |ch| ch != ' ', spacing, test_span(10.0));
-            assert_eq!(spaced.shaped.runs.len(), 3);
-            let items = [text(0), text(1), text(2)];
-            assert_eq!(text_items_end(&items, &spaced.shaped), none);
-            // The spaces spaced, between words that aren't.
-            let spaced = sized("a  b c", |ch| ch == ' ', spacing, test_span(10.0));
-            assert_eq!(spaced.shaped.runs.len(), 5);
-            let items = [text(0), text(1), text(2), text(3), text(4)];
-            assert_eq!(text_items_end(&items, &spaced.shaped), none);
-        }
+    /// The clusters of a run a line takes are a slice for each item they
+    /// are of, so each style's are laid out as its own, in its brush; from
+    /// the right, the later style's first.
+    #[test]
+    fn a_line_s_text_is_laid_out_an_item_at_a_time() {
+        let second = SpanStyle {
+            brush: 7,
+            ..test_span(10.0)
+        };
+        let mut layout = two_styles("aaa bbb", test_span(10.0), second.clone(), 4);
+        break_all(&mut layout, None, 0.0, TextAlign::Start);
+        assert_eq!(
+            glyph_runs(&layout),
+            [(0, 0..4, 0.0, 40.0), (7, 4..7, 40.0, 30.0)]
+        );
+        // On two lines, the second style's is the second line's.
+        break_all(&mut layout, Some(45.0), 0.0, TextAlign::Start);
+        assert_eq!(layout.line_count(), 2);
+        assert_eq!(glyph_runs(&layout), [(0, 0..4, 0.0, 40.0)]);
+
+        // Four Hebrew letters, a run from the right, the last two in the
+        // second style: those are laid out first.
+        let hebrew = "\u{05D0}\u{05D1}\u{05D2}\u{05D3}";
+        let mut layout = two_styles(hebrew, test_span(10.0), second, 4);
+        assert_eq!(layout.shaped.runs[0].bidi_level, 1);
+        break_all(&mut layout, None, 0.0, TextAlign::Start);
+        let runs = glyph_runs(&layout);
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].0, runs[0].1.clone()), (7, 4..8));
+        assert_eq!((runs[1].0, runs[1].1.clone()), (0, 0..4));
+        assert_eq!(runs[0].2, 0.0);
+        assert_eq!(runs[1].2, runs[0].3);
+        assert!(runs[0].3 > 0.0 && runs[1].3 > 0.0);
+    }
+
+    /// Whether a space at a line's end hangs is its own style's to say.
+    #[test]
+    fn a_space_at_a_line_s_end_hangs_by_its_own_style() {
+        let break_spaces = SpanStyle {
+            break_spaces: true,
+            ..test_span(10.0)
+        };
+        let hanging = |first: SpanStyle, second: SpanStyle| {
+            let mut layout = two_styles("aa ", first, second, 2);
+            break_all(&mut layout, Some(20.0), 0.0, TextAlign::Start);
+            assert_eq!(layout.line_count(), 1);
+            layout.lines()[0].metrics.hanging_advance
+        };
+        // The space is past the room, in a style that lets it hang, after
+        // text in one that doesn't; and the other way around it doesn't
+        // hang (it is past the room with nowhere to end the line before
+        // it).
+        let hangs = hanging(break_spaces.clone(), test_span(10.0));
+        assert!((hangs - 10.0).abs() <= 2.0 * BREAK_TOLERANCE, "{hangs}");
+        assert_eq!(hanging(test_span(10.0), break_spaces), 0.0);
     }
 
     /// What measures a text reads the stretches breaking its lines does,
@@ -4273,16 +4248,7 @@ mod tests {
                 },
             ),
         );
-        let items: Vec<PreparedItem> = shaped
-            .runs
-            .iter()
-            .enumerate()
-            .map(|(run_index, run)| PreparedItem::Text {
-                run_index,
-                bidi_level: run.bidi_level,
-            })
-            .collect();
-        let char_styles = TextStyles::default();
+        let items = text_items(&shaped, &TextStyles::default());
         let metrics = ahem_metrics(&mut fonts, &ahem, span_style.font_size);
         InlineLayout::new(
             &mut fonts,
@@ -4290,7 +4256,6 @@ mod tests {
             shaped,
             vec![span_style],
             &[metrics],
-            char_styles,
             items,
             line_after_final_break,
         )
@@ -4506,10 +4471,7 @@ mod tests {
         };
         assert_eq!(shaped.runs.len(), 2);
         let items = vec![
-            PreparedItem::Text {
-                run_index: 0,
-                bidi_level: 0,
-            },
+            text_item(&shaped, 0),
             PreparedItem::OpenTag {
                 element: 0,
                 left: true,
@@ -4517,10 +4479,7 @@ mod tests {
                 bidi_level: 0,
                 width: 15.0,
             },
-            PreparedItem::Text {
-                run_index: 1,
-                bidi_level: 0,
-            },
+            text_item(&shaped, 1),
             PreparedItem::CloseTag {
                 element: 0,
                 left: false,
@@ -4536,7 +4495,6 @@ mod tests {
             shaped,
             vec![test_span(10.0)],
             &[metrics],
-            TextStyles::default(),
             items,
             false,
         );
@@ -4631,15 +4589,7 @@ mod tests {
             &mut fonts,
             &ShapeInput::single(text, &shape_style, AnalysisOptions::default()),
         );
-        let items: Vec<PreparedItem> = shaped
-            .runs
-            .iter()
-            .enumerate()
-            .map(|(run_index, run)| PreparedItem::Text {
-                run_index,
-                bidi_level: run.bidi_level,
-            })
-            .collect();
+        let items = text_items(&shaped, &styles_of(&[(0, 0), (2, 1)]));
         let mut s0 = test_span(10.0);
         s0.soft_hyphens = SoftHyphens::NoBreak;
         let mut s1 = test_span(10.0);
@@ -4654,7 +4604,6 @@ mod tests {
             shaped,
             vec![s0, s1],
             &metrics,
-            styles_of(&[(0, 0), (2, 1)]),
             items,
             false,
         );
@@ -4833,10 +4782,7 @@ mod tests {
                 index: 0,
                 bidi_level: 0,
             },
-            PreparedItem::Text {
-                run_index: 0,
-                bidi_level: 0,
-            },
+            text_item(&shaped, 0),
             PreparedItem::Float {
                 index: 1,
                 bidi_level: 0,
@@ -4849,7 +4795,6 @@ mod tests {
             shaped,
             vec![test_span(10.0)],
             &[metrics],
-            TextStyles::default(),
             items,
             false,
         );

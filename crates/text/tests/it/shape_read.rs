@@ -286,6 +286,65 @@ fn a_position_is_a_byte_of_the_text() {
     assert_eq!(advances, [10.0, 10.0, 25.0, 10.0, 10.0]);
 }
 
+/// A byte of the text is given as a position that says where the text
+/// keeps its cluster, and a cluster and the clusters left say which run
+/// they are in: what cuts a text where no run ends, and reads the pieces a
+/// run at a time, asks these.
+#[test]
+fn a_byte_is_given_as_a_position_and_a_cluster_says_its_run() {
+    // Latin, Hebrew, a space and Latin: four runs, the second of two-byte
+    // clusters.
+    let shaped = shape("Ahem", "ab \u{05D0}\u{05D1} cd", AnalysisOptions::default());
+    let ranges: Vec<_> = shaped
+        .runs
+        .iter()
+        .map(|run| run.text_range.clone())
+        .collect();
+    assert_eq!(ranges, [0..3, 3..7, 7..8, 8..10]);
+    let clusters = all(&shaped);
+    let runs: Vec<usize> = clusters.iter().map(Cluster::run).collect();
+    assert_eq!(runs, [0, 0, 0, 1, 1, 2, 3, 3]);
+
+    // The first cluster that starts at the byte or after it, found where
+    // the position says: at a run's first, inside a run, inside a cluster
+    // and past the last.
+    let numbers = [0, 1, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8];
+    for (byte, number) in numbers.into_iter().enumerate() {
+        let at = shaped.position_at(byte);
+        assert_eq!(
+            shaped.index_and_searched_for_testing(at),
+            (number, None),
+            "byte {byte}"
+        );
+        // It is its cluster's own, wherever in it the byte is.
+        match clusters.get(number) {
+            Some(cluster) => {
+                assert_eq!(at.byte(), cluster.byte_range().start, "byte {byte}");
+                assert_eq!(shaped.cluster(at), *cluster, "byte {byte}");
+            }
+            None => assert_eq!(at, shaped.all_clusters().end, "byte {byte}"),
+        }
+    }
+
+    // The clusters left say the run of the first of them, as it is passed.
+    let mut rest = shaped.clusters(shaped.all_clusters());
+    let mut seen = Vec::new();
+    while let Some(cluster) = rest.first() {
+        assert_eq!(rest.run(), Some(cluster.run()));
+        seen.push(cluster.run());
+        rest.pass(&cluster);
+    }
+    assert_eq!(seen, runs);
+    assert_eq!(rest.run(), None);
+    // Of a range that starts in a later run, and of an empty one.
+    let from = shaped.position_at(5);
+    assert_eq!(
+        shaped.clusters(from..shaped.all_clusters().end).run(),
+        Some(1)
+    );
+    assert_eq!(shaped.clusters(from..from).run(), None);
+}
+
 #[test]
 fn a_cluster_s_advance_takes_the_spacing_it_is_asked_with() {
     let shaped = shape("Ahem", "a b\nc", AnalysisOptions::default());

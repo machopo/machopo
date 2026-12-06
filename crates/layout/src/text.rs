@@ -1745,10 +1745,7 @@ impl InlineContent {
                 tag_i = tag_i.saturating_add(1);
             }
             if !consumed_as_atomic {
-                prepared.push(PreparedItem::Text {
-                    run_index: run_i,
-                    bidi_level: run.bidi_level,
-                });
+                char_styles.push_run(&mut prepared, &shaped, run_i);
                 run_i = run_i.saturating_add(1);
             }
         }
@@ -1765,7 +1762,6 @@ impl InlineContent {
             shaped,
             span_styles,
             &font_metrics,
-            char_styles,
             prepared,
             editor,
         );
