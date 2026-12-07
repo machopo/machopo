@@ -30,6 +30,7 @@
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | ✅（「已決定的事項」第 21 條；`word-break` 的規則沒有動） | 2026-12-07 |
 | 7. 選字型：先用第一個字型 shaping，缺 glyph 的才問別的字型（原本的題目「長文走字詞快取」不成立） | ✅（「已決定的事項」第 17 條） | 2026-12-07 |
 | 7. 選字型：第一個字型缺的範圍交給別的字型 shaping | 試過兩種，都不留（「已決定的事項」第 18 條）；留下 Latin fallback 的修正 | 2026-12-07 |
+| 收合空白：原樣留下的文字一句拿一次、text node 的長度不另外數（「已決定的事項」第 22 條） | ✅ | 2026-12-07 |
 | 8. 檔案照階段分 | | |
 
 ## 驗收
@@ -1064,3 +1065,14 @@ peak memory −0.6% 到 +0.6%。
 | Perf-Dashboard | 47.1 | 47.5 | +1.0% | -0.7% |
 
 五個 suite 的幾何平均 0.995。和預期一樣在雜訊裡：這一段是結構，不是速度。
+
+## 收合空白：一句拿一次（2026-12-07）
+
+「已決定的事項」第 22 條。取樣裡收合空白佔 Editor-TipTap 的 5.1%，其中記 text node 位置的表約 45%：原樣留下的文字是一個字拿一次（`push_kept_ascii`），字之間的空白再各走一次一般的 `push`，兩個都要更新那張表。
+
+- `kept_ascii` 拿的範圍多了「兩個字之間的單一空白」：前面是留下來的非空白字元、後面也是，這個空白在收合的 `white-space` 下不和任何東西收在一起、也不在行首，在保留的 `white-space` 下本來就留著，所以每一種都是原樣一個 byte。一句（到下一個連續的空白、tab、換行、非 ASCII 字元或文字結尾為止）複製一次、表記一次。文字開頭和結尾的空白、連續的空白、其他 white space 照舊逐個字元處理。
+- text node 的資料有多長（UTF-16）：原本每個 text node 第一次留下字元時 `encode_utf16().count()` 掃一遍（取樣的 0.7%），改成讀完那個 text node 時用收合一路數到的 `utf16`（`Collapsed::end_text`）。一個 text node 最後最多一個 run（被拿掉空白而變空的 run 會刪掉，之後再留下字元時重建），長度記在那一個上。
+- 結果不變由既有的 debug 交叉檢查守著（每份內容也逐個字元收一次，比對文字、run、tag、位置表，長度也在位置表裡）。
+- 測試（`layout` 的 `text.rs` 單元測試，67 → 69）：`words_and_the_single_spaces_between_them_are_kept_at_once`、`a_run_s_source_has_the_length_of_its_text_node_s_data`（非 ASCII、收合掉的頭尾、run 被刪掉又重建、整個 text node 都沒留下時不動前一個 run 的長度）。
+- `cargo test -p text -p layout -p paint` 全過（`layout` 69 + 515）。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
+- Mutation（`mutants-collect.toml`，原本 10 條；`kept_ascii` 的 2 條跟著改寫、加 7 條）：17 條全部抓到。

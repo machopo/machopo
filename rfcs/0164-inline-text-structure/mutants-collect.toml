@@ -7,14 +7,61 @@ timeout = 600
 [[mutant]]
 name = "stretch: white space is kept as it is"
 file = "crates/layout/src/text.rs"
-from = """        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))"""
-to = """        .position(|&byte| !byte.is_ascii())"""
+from = """    let plain = |byte: u8| byte.is_ascii() && !is_space(char::from(byte));"""
+to = """    let plain = |byte: u8| byte.is_ascii();"""
 
 [[mutant]]
 name = "stretch: a byte of a longer character is taken"
 file = "crates/layout/src/text.rs"
-from = """        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))"""
-to = """        .position(|&byte| byte.is_ascii() && is_space(char::from(byte)))"""
+from = """    let plain = |byte: u8| byte.is_ascii() && !is_space(char::from(byte));"""
+to = """    let plain = |byte: u8| !is_space(char::from(byte));"""
+
+[[mutant]]
+name = "stretch: a space between two words ends it"
+file = "crates/layout/src/text.rs"
+from = """            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+to = """            Some([b' ', next, ..]) if false && plain(*next) => kept = kept.saturating_add(1),"""
+
+[[mutant]]
+name = "stretch: a space the text starts with is taken"
+file = "crates/layout/src/text.rs"
+from = """            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+to = """            Some([b' ', next, ..]) if plain(*next) => kept = kept.saturating_add(1),"""
+
+[[mutant]]
+name = "stretch: a space before another is taken"
+file = "crates/layout/src/text.rs"
+from = """            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+to = """            Some([b' ', next, ..]) if kept != 0 && next.is_ascii() => kept = kept.saturating_add(1),"""
+
+[[mutant]]
+name = "stretch: a space before a longer character is taken"
+file = "crates/layout/src/text.rs"
+from = """            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+to = """            Some([b' ', next, ..]) if kept != 0 && !is_space(char::from(*next)) => kept = kept.saturating_add(1),"""
+
+[[mutant]]
+name = "stretch: a tab between two words is taken"
+file = "crates/layout/src/text.rs"
+from = """            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+to = """            Some([b' ' | b'\\t', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),"""
+
+[[mutant]]
+name = "length: a text node's isn't told"
+file = "crates/layout/src/text.rs"
+from = """                out.end_text(index, utf16);
+"""
+to = ""
+
+[[mutant]]
+name = "length: a text node's is the run's before it"
+file = "crates/layout/src/text.rs"
+from = """        if self.last_item == item
+            && let Some((.., Some(source))) = self.runs.last_mut()
+        {
+            source.length = length;"""
+to = """        if let Some((.., Some(source))) = self.runs.last_mut() {
+            source.length = length;"""
 
 [[mutant]]
 name = "stretch: transformed text is taken as it is"

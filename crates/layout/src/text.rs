@@ -4028,13 +4028,27 @@ fn collapse_white_space(items: &[InlineItem]) -> Option<(String, Runs<'_>, Tags)
     collapsed
 }
 
-/// How many bytes `text` starts with that are ASCII characters and no white
-/// space: characters that collapsing keeps as they are, each one byte of
-/// the processed text for one UTF-16 unit of the data.
+/// How many bytes `text` starts with that collapsing keeps as they are,
+/// each one byte of the processed text for one UTF-16 unit of the data:
+/// ASCII characters that are no white space, and the single spaces between
+/// two of them. Such a space is kept under every `white-space`: collapsed
+/// with nothing, as it follows a character that is none and is at no
+/// line's start, or preserved. So words are taken a sentence at a time.
 fn kept_ascii(text: &[u8]) -> usize {
-    text.iter()
-        .position(|&byte| !byte.is_ascii() || is_space(char::from(byte)))
-        .unwrap_or(text.len())
+    let plain = |byte: u8| byte.is_ascii() && !is_space(char::from(byte));
+    let mut kept = 0_usize;
+    loop {
+        let rest = text.get(kept..).unwrap_or_default();
+        kept = kept.saturating_add(
+            rest.iter()
+                .position(|&byte| !plain(byte))
+                .unwrap_or(rest.len()),
+        );
+        match text.get(kept..) {
+            Some([b' ', next, ..]) if kept != 0 && plain(*next) => kept = kept.saturating_add(1),
+            _ => return kept,
+        }
+    }
 }
 
 /// [`collapse_white_space`], with the characters nothing is done to taken a
@@ -4148,6 +4162,7 @@ fn collapse_white_space_by(
                         line_start = false;
                     }
                 }
+                out.end_text(index, utf16);
                 if let Some(last) = data.chars().next_back() {
                     previous = Some(last);
                 }
@@ -4261,13 +4276,10 @@ impl Collapsed<'_> {
             // (counted once a run, not once a character).
             _ => {
                 let (style, node, source) = match &self.items[item] {
-                    InlineItem::Text(data, style, node, text_node) => {
-                        let source = text_node.map(|node| {
-                            TextSource::new(
-                                node,
-                                base::numerics::saturated_cast(data.encode_utf16().count()),
-                            )
-                        });
+                    InlineItem::Text(_, style, node, text_node) => {
+                        // The length of its data is known once all of it
+                        // is read (`end_text`).
+                        let source = text_node.map(|node| TextSource::new(node, 0));
                         (style, *node, source)
                     }
                     InlineItem::Break(style, _) => (style, None, None),
@@ -4282,6 +4294,18 @@ impl Collapsed<'_> {
                 self.runs
                     .push((start..self.text.len(), style, node, source));
             }
+        }
+    }
+
+    /// Text `item` is read to its end, `length` UTF-16 units of data: the
+    /// run it has now, the last, is of a text node that long. (A run of
+    /// its that a removed space left empty is gone, and one is made again
+    /// for what it keeps after: it has one at most.)
+    fn end_text(&mut self, item: usize, length: u32) {
+        if self.last_item == item
+            && let Some((.., Some(source))) = self.runs.last_mut()
+        {
+            source.length = length;
         }
     }
 
@@ -4802,6 +4826,61 @@ mod tests {
         let source = runs[0].3.as_ref().unwrap();
         assert_eq!(source.kept_chars(), [(0, 0, 1), (1, 1, 2), (2, 1, 2)]);
         assert_eq!(source.length, 2);
+    }
+
+    /// Text that collapsing keeps as it is is taken a sentence at a time:
+    /// words, and the single spaces between two of them.
+    #[test]
+    fn words_and_the_single_spaces_between_them_are_kept_at_once() {
+        let kept = |text: &str| kept_ascii(text.as_bytes());
+        assert_eq!(kept("ab cd e"), 7);
+        assert_eq!(kept(""), 0);
+        // Not a space before another, nor one the text ends or starts
+        // with: what becomes of those follows from what is around them.
+        assert_eq!(kept("ab  cd"), 2);
+        assert_eq!(kept("ab cd "), 5);
+        assert_eq!(kept(" ab"), 0);
+        // Nor other white space, nor a space before a longer character,
+        // which is no part of it.
+        assert_eq!(kept("ab\tcd"), 2);
+        assert_eq!(kept("a\nb"), 1);
+        assert_eq!(kept("ab \u{E9}"), 2);
+        assert_eq!(kept("ab c\u{E9}"), 4);
+    }
+
+    /// A run's source knows how long its text node's data is, in UTF-16:
+    /// all of it, what collapsed away and what is past the last kept too.
+    #[test]
+    fn a_run_s_source_has_the_length_of_its_text_node_s_data() {
+        let text = |data: &str, white_space, node| {
+            InlineItem::Text(
+                data.into(),
+                style(white_space),
+                None,
+                Some(NodeId::from_raw(node)),
+            )
+        };
+        let items = [
+            text("a", Normal, 1),
+            // Its space is removed before the break, and with it the run
+            // it had: the one made after is the one that has the length.
+            text(" \nb", PreLine, 2),
+            text(" \u{1F600} c  ", Normal, 3),
+        ];
+        let (collapsed, runs, _) = collapse_white_space(&items).unwrap();
+        assert_eq!(collapsed, "a\nb \u{1F600} c");
+        let lengths: Vec<u32> = runs
+            .iter()
+            .map(|run| run.3.as_ref().unwrap().length)
+            .collect();
+        assert_eq!(lengths, [1, 3, 7]);
+
+        // A text none of which is kept has no run: the run before it is
+        // another text node's, as long as that one's data still.
+        let items = [text("a ", Normal, 1), text("   ", Normal, 2)];
+        let (collapsed, runs, _) = collapse_white_space(&items).unwrap();
+        assert_eq!((collapsed.as_str(), runs.len()), ("a", 1));
+        assert_eq!(runs[0].3.as_ref().unwrap().length, 2);
     }
 
     #[test]
