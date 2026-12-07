@@ -856,3 +856,30 @@ peak memory −1.9% 到 +2.3%。
 - `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt`（和 5b-1 同樣的 14 個目錄）：22099 個檢查，1 個非預期（上面那個），標成預期失敗後 `css/css-text-decor` 1355 個檢查 0 個非預期。
 - 第 5 段做完：`cargo test --workspace`、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 七項。
 
+量測（`c47fac5f` 對 `d2018e35`；Speedometer 9 次、blink-perf 5 次）：一個字一個 run 的文字（阿拉伯文、印地文）和 script 交錯的文字（日文）原本一個 run 一片，現在一行一片，blink-perf 六頁的幾何平均 0.698。Speedometer 五個 suite 的幾何平均 1.004，每個 suite 的範圍都重疊：它們的文字幾乎都是一個 run，本來就是一行一片。
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 35.2（35.0–35.5） | 35.1（35.0–35.6） | −0.3% |
+| NewsSite-Next | 66.7（65.8–68.0） | 67.2（66.4–67.6） | +0.8% |
+| Perf-Dashboard | 47.5（47.2–47.9） | 47.5（47.0–47.9） | +0.1% |
+| TodoMVC-Preact-Complex-DOM | 14.7（14.4–15.0） | 14.9（14.4–15.2） | +1.4% |
+| TodoMVC-WebComponents | 21.3（21.0–21.5） | 21.3（21.1–21.5） | +0.2% |
+| 五個 suite 的幾何平均 | | | 1.004 |
+| `ArabicLineLayout`（runs/s） | 889.7（888.3–891.9） | 2413.6（2406.6–2419.4） | 快 171.3% |
+| `hindi-line-layout`（runs/s） | 1521.8（1518.0–1525.6） | 2976.2（2969.6–2985.9） | 快 95.6% |
+| `line-layout`（runs/s） | 1680.6（1674.7–1686.0） | 1674.0（1668.8–1678.9） | 慢 0.4% |
+| `japanese-kokoro-insert`（ms） | 22.6（22.5–22.7） | 15.1（15.1–15.3） | −33.0% |
+| `latin-ebook`（ms） | 52.5（52.3–52.8） | 52.8（52.6–53.0） | +0.6% |
+| `character_fallback`（ms） | 4.9（4.5–5.3） | 4.4（4.0–5.1） | −9.2%（區間很寬，不算） |
+| 六頁的幾何平均 | | | 0.698 |
+
+peak memory −0.6% 到 +0.6%。
+
+第一版（`b213ac7c`）量到 Editor-TipTap 慢 3.8%（35.3（35.1–35.5）→ 36.6（36.3–37.0），前幾步都在 35.1 上下）、`line-layout` 慢 2.9%，超過「已決定的事項」第 4 條的門檻，當場查：
+
+- `bench.py speedometer --sample --suites Editor-TipTap --against d2018e35 --runs 4`（約定的每步量測之外多做的，共三次）：cycles +4.1%、instructions +7.3%，多出來的全在 `paint` 的 `text_run`（instructions 的取樣 226 → 約 480）。排版那一側（`InlineContent::new`、`shared_run`、建行）沒有變。
+- 原因：第一版讓每個 glyph 帶著它的字型交給 `paint`（`for_each_visible_glyph_in_its_font`）。`for_each_part` 把同一個 closure 交給從左、從右兩個迴圈，編譯器沒有 inline，每個 glyph 多兩層呼叫；`paint` 每次 paint 把每一片的每個 glyph 都走一遍。
+- 第一次改（字型一個 run 講一次、`for_each_part` 只有一個呼叫的地方）：都 inline 了，`text_run` 還是多 40% 的指令（226 → 319）：glyph 的迴圈包在一個 run 一圈的迴圈裡，迴圈的狀態留在記憶體。
+- 定下來的寫法（`c47fac5f`）：glyph 照原本的 `for_each_visible_glyph` 讀（整片一個平的迴圈，跨 run 的片也是——glyph 紀錄是一個陣列），字型另外問 `for_each_font_of_visible_glyphs`，整段文字只有一個字型時不讀 glyph。取樣：cycles +0.3%、instructions +0.9%，`text_run` 不在差異裡。建行時每片多問的一次 `stretch`（剩下的是空的）也拿掉。
+
