@@ -1,7 +1,7 @@
 # RFC 0167：box layout 的效能
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07（第 1 到 3 段做完；第 4、5 段量好了，等確認做法）
+- 狀態：🚧 已排程：2026-12-07（第 1 到 3 段做完；接著第 5 段、第 4 段）
 - 細節：無（還沒有需要分出去的）
 - 進度：`progress.md`
 
@@ -142,8 +142,8 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 1. scrollable overflow 存在 fragment 上。
 2. 建 fragment 和釋放盒子。
 3. `lay_out_box` 的小事。
-4. SVG 的子樹（開始前單獨確認）。
-5. 巢狀的 flexbox：先量次數，再決定。
+4. SVG 的子樹（在第 5 段之後做：已決定的事項第 6 條）。
+5. 巢狀的 flexbox。
 
 每一段做完可以單獨 merge。順序照「原因清楚、範圍小」排，可能要動第三方 fork 的排在最後。
 
@@ -173,10 +173,12 @@ Chromium（2026-12-04 的 `main`）：
 3. （2026-12-07）量測：每一段做完量 Speedometer 的 NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG、TodoMVC-Svelte-Complex-DOM、Perf-Dashboard（`bench.py speedometer --suites … --against 前一步`）；開始前和整份做完各量一次整套。blink-perf `layout/` 的頁在第 1 段開始前挑，挑了哪幾頁記在 `progress.md`。數字記在 `progress.md`。
 4. （2026-12-07）巢狀的 flexbox 排到最後一段，到那時量了次數再決定怎麼做：它是五處裡唯一可能要改 taffy 的 fork 的，其餘四處都在 machopo 自己的程式裡，先做完。草稿原本把它排在第 2 段（照估計的效益）。
 
+5. （2026-12-07）巢狀的 flexbox 選 A：在 machopo 這一側，量大小時不看可用高度的盒子用同一個可用高度去查快取，不改 taffy 的 fork。不選「改 taffy，量 item 時不把可用高度傳下去」（B）：一樣要知道盒子看不看可用高度，而那只有 machopo 知道，fork 上多一個不好送上游的修改。不選「改 taffy，min-content 和 max-content 一趟算完」（C）：要動三個演算法的介面。先於 SVG 做：量到的上限比較大（NewsSite 兩個 suite 各約 −6% 到 −7%）。
+6. （2026-12-07）SVG 的子樹選 A：重抓照舊，重排時沿用和上一次相等的子樹，排在巢狀的 flexbox 之後做。不選「再加上只重抓變了的元素」（B）：要 DOM 那一側的 dirty 資訊，範圍大得多，多省的上限約 2 ms。把 SVG 元素做成各自的盒子留給另一份 RFC。排好的 SVG 節點改成共用（`Arc`）：沒變的子樹要被新舊兩棵結果共用，和 box fragment 沿用子節點是同一種情況。
+
 ## 待決定
 
-1. 第 5 段（巢狀的 flexbox）的做法：量好了（第 5 段），目前的看法是 A，等確認。
-2. 第 4 段（SVG 的子樹）做不做、怎麼做：量好了（第 4 段），目前的看法是 A、排在第 5 段之後，等確認。
+沒有。
 
 ## 之後的可能
 
