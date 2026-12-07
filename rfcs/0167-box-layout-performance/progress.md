@@ -205,3 +205,27 @@ Linux x86_64（Fedora 45）。做過的那一版（`f6af2a4f`）和不採用的�
 
 blink-perf 的十頁（各 3 輪）時間的幾何平均 +0.4%：十頁都沒有 SVG，八頁在 ±0.8% 以內，`nested-tables-with-overflow-auto` 和 `flexbox-deeply-nested-column-flow` 各 −2.0% runs/s（這一步沒有改到它們走的程式；同樣的程式編兩次，一頁可以差到這麼多）。
 
+### 三段都不採用之後：box layout 剩下的時間在哪（2026-12-07）
+
+`6f939034`（留下第 1、2 段）取樣五個 suite（`bench.py speedometer --sample --browser machopo`），box layout 的樣本照「這個工作是為了什麼」分（看整個 stack，不是看最裡面的函式），乘上沒取樣時的時間；ms，一個 iteration：
+
+| 工作 | NewsSite-Next | NewsSite-Nuxt | React-Stockcharts-SVG | TodoMVC-Svelte-Complex-DOM | Perf-Dashboard |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 排版（taffy 的演算法和它呼叫的） | 10.7 | 9.3 | 0.5 | 0.4 | 2.2 |
+| 建和更新 box tree | 2.6 | 2.4 | 0.3 | 0.5 | 1.6 |
+| SVG（抓來源、排版） | 0.0 | 0.0 | 6.8 | 0.0 | 0.0 |
+| 建 fragment | 1.1 | 0.8 | 0.3 | 0.3 | 0.4 |
+| 釋放盒子 | 1.0 | 0.7 | 0.0 | 0.2 | 0.1 |
+| 排版之後的走訪（overflow、scroller）和其他 | 0.6 | 0.3 | 0.0 | 0.2 | 0.6 |
+| machopo 合計 | 16.1 | 13.5 | 7.9 | 1.7 | 4.7 |
+| Chrome 合計（同一天稍早取樣的 Chromium） | 14.6 | 10.1 | 3.0 | 0.9 | 5.2 |
+
+Chrome 的照同樣的方式分：NewsSite-Next 是排版 11.7、建和拆 layout tree 2.1、min/max sizes 0.8；NewsSite-Nuxt 是 8.1、1.4、0.5；Stockcharts 的 3.0 裡 SVG 佔 2.1。
+
+讀到的：
+
+- 20 個 suite 合計 box layout 差 Chrome 11.7 ms（68.6 對 56.8），其中 10.9 ms 在這三個 suite：Stockcharts +4.9、NewsSite-Nuxt +4.0、NewsSite-Next +2.0。其他 suite 大致和 Chrome 一樣。
+- Stockcharts 差的就是 SVG（6.8 對 2.1）。
+- NewsSite 兩個 suite，Chrome 自己也花 10–15 ms 排版；machopo 多的 1.5 和 3.4 ms，比第 5 段量到的「巢狀 flexbox 重複量大小」的上限（4.7 和 3.2 ms）小或差不多。Chrome 的 min/max sizes 只有 0.8 和 0.5 ms。NewsSite 的排版樣本有六成在 6 到 8 層深的 flexbox 裡。
+- 建 box tree 兩個 NewsSite 合計 5.0 ms，Chrome 的建和拆 layout tree 是 3.5 ms（Chrome 的分法是照函式名猜的，只能當大概）：差距不在這裡。
+
