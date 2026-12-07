@@ -963,4 +963,4 @@ peak memory −0.6% 到 +0.6%。
 - `character_fallback` 變慢是預期的代價：它每次把各種 script 的字元各放一個進同一段文字，每個 segment 都是第一個字型沒有的，現在多一次全部缺 glyph 的 shaping（commit 前的版本量到 +7.7%，同一個方向）。`japanese-kokoro-insert` 同樣的原因，commit 前量到 +2.0%、這次 +0.7%。
 - peak memory：−0.8% 到 +1.6%。
 
-`japanese-kokoro-insert` 的取樣（這一步的 `perf` profile，一次，4608 個樣本；約定的每步量測之外多做的，為了看多 shaping 的那一次佔多少）：以字為單位的 shaping 佔 15.6%，其中 `font_runs` 裡的 `select` 20.9%（對全部樣本；它也被別處呼叫）——每個缺的 cluster 逐個字型看字元表（`cluster_coverage` 13.2%），真的在 shaping 的（含多出來的那一次）只有 3.2%，`lacking_units` 0.5%。所以這類頁面下一塊是「缺的部分怎麼找到字型」，不是多出來的那次 shaping（README 的「待決定」第 1 條）。
+`japanese-kokoro-insert` 的取樣（這一步的 `perf` profile，一次，4608 個樣本；約定的每步量測之外多做的，為了看多 shaping 的那一次佔多少）：`font_runs` 佔全部樣本的 22.0%，幾乎都是它問的 `select`（20.9%）：每個缺的 cluster 逐個字型看字元表（`cluster_coverage` 13.2%）。以字為單位那條路上真的在 shaping 的（含多出來的那一次）只有 3.2%，`lacking_units` 0.5%。所以這類頁面下一塊是「缺的部分怎麼找到字型」，不是多出來的那次 shaping（README 的「待決定」第 1 條）。
