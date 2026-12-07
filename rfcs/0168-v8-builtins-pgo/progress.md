@@ -44,4 +44,4 @@
 machopo、Fedora 的 Chromium 158 和 Chrome for Testing 152 各取樣一次（20 個 suite 各 5 個 iteration），結果和做法在 `docs/performance-gaps.md` 的「JS 拆開：和同一版 V8 的 Chrome 直接比」。和這份 RFC 有關的兩點：
 
 - 「待決定」原本的問題「JS 的時間有多少在 builtin 裡」：machopo 的 JS 一類約 305 ms 裡，builtin 約 134 ms、V8 的 C++ 約 104 ms、JIT 的程式約 68 ms（第 1 段量完時從舊樣本估的「builtin 至少 60 ms」是只看每個 suite 前幾十個函式的下限）。
-- JS 直接呼叫的 builtin，machopo 117.9 對 Chrome for Testing 108.7 ms（+9.2），再往下一兩層的 44.0 對 48.9（−4.9）：Chrome 的 builtin（有完整的 builtins PGO 和 sandbox）合起來只比 machopo 少約 4 ms。這和第 1 段量不出差別一致，自己訓練 profile（選項 C）的上限也就是這個量級。
+- JS 直接呼叫的 builtin 和它再往下一兩層的，直接比樣本數是 machopo 4063 對 Chrome for Testing 4006 個（多 1.4%；換成 ms 是 168.4 對 157.6，取樣讓兩邊變慢的幅度不同）：Chrome 的 builtin（有完整的 builtins PGO 和 sandbox）只比 machopo 少 2 到 11 ms。這和第 1 段量不出差別一致，自己訓練 profile（選項 C）的上限也就是這個量級。

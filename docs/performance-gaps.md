@@ -34,7 +34,7 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 763.8 ms、Chrome 672.4 ms；�
 | V8 API | 14 | 19 | −5 | 1.175 | −6 |
 | 合計 | 764 | 672 | +91 | | +269 |
 
-照這張表 JS 佔了差距的三分之二，但 JS 那一列是高估、DOM 和 bindings 是低估（「JS 拆開」：和同一版 V8 的 Chrome 直接比，JIT 的程式和 builtin 只差約 6 ms）。表上 DOM 和 bindings 合計近六成（比 Chrome 快的類別抵掉一部分，所以加起來超過十成）；文字和 style 和 Chrome 持平。文字照 suite 分（同一天稍早的那次取樣，那時是 45.4 對 45.2 ms）：Editor-TipTap 是 12.2 對 19.2 ms（−6.9），其他 19 個 suite 合計 33.2 對 26.0 ms（+6.7）：Perf-Dashboard +3.9、Charts-chartjs +2.3（canvas 的文字），其餘各在 ±1 ms 以內。canvas 不在表裡：Chrome headless 在 Linux 上的 canvas 2D 在 main thread 上 raster（35 ms），machopo 的在另一條 thread 上（2 ms），不是差距。以下是 2026-12-05 的取樣：分不到類的（「other」）machopo 37、Chrome 63 ms；machopo 的裡面有 `gfx` 的 11 ms（`Path::bounds`、`Transform::then`，paint 和 layout 都呼叫）、`renderer` 的 11 ms、`url` 的 6 ms。Blink 的 binding 和 DOM 編在同一個 binary 裡，兩類的界線和 machopo 不完全對得上：兩類合計 machopo 136、Chrome 80 ms。
+照這張表 JS 佔了差距的三分之二，但 JS 那一列是高估、DOM 和 bindings 是低估（「JS 拆開」：和同一版 V8 的 Chrome 直接比，JIT 的程式和 builtin 只差 3 到 15 ms）。表上 DOM 和 bindings 合計近六成（比 Chrome 快的類別抵掉一部分，所以加起來超過十成）；文字和 style 和 Chrome 持平。文字照 suite 分（同一天稍早的那次取樣，那時是 45.4 對 45.2 ms）：Editor-TipTap 是 12.2 對 19.2 ms（−6.9），其他 19 個 suite 合計 33.2 對 26.0 ms（+6.7）：Perf-Dashboard +3.9、Charts-chartjs +2.3（canvas 的文字），其餘各在 ±1 ms 以內。canvas 不在表裡：Chrome headless 在 Linux 上的 canvas 2D 在 main thread 上 raster（35 ms），machopo 的在另一條 thread 上（2 ms），不是差距。以下是 2026-12-05 的取樣：分不到類的（「other」）machopo 37、Chrome 63 ms；machopo 的裡面有 `gfx` 的 11 ms（`Path::bounds`、`Transform::then`，paint 和 layout 都呼叫）、`renderer` 的 11 ms、`url` 的 6 ms。Blink 的 binding 和 DOM 編在同一個 binary 裡，兩類的界線和 machopo 不完全對得上：兩類合計 machopo 136、Chrome 80 ms。
 
 ## 每個 suite
 
@@ -98,22 +98,21 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 763.8 ms、Chrome 672.4 ms；�
 
 ## JS 拆開：和同一版 V8 的 Chrome 直接比
 
-2026-12-07 的取樣，三個瀏覽器在同一台機器上各跑 20 個 suite、各 5 個 iteration：machopo（V8 15.2.124.1）、Chrome for Testing 152（V8 15.2.124.21，同一個分支）、Fedora 的 Chromium 158（V8 15.8）。這一節不用「各類」的換算：Chrome for Testing 沒有符號，但 V8 會自己報 JIT 程式的名字，所以只看樣本落在哪（leaf）和它離最近的 JS 函式幾層，直接比樣本數，再各自用自己的總時間換成每個 iteration 的 ms（兩邊都約 0.04 ms 一個樣本）。
+2026-12-07 的取樣，三個瀏覽器在同一台機器上各跑 20 個 suite、各 5 個 iteration：machopo（V8 15.2.124.1）、Chrome for Testing 152（V8 15.2.124.21，同一個分支）、Fedora 的 Chromium 158（V8 15.8）。這一節不用「各類」的換算：Chrome for Testing 沒有符號，但 V8 會自己報 JIT 程式的名字，所以只看樣本落在哪（leaf）和它離最近的 JS 函式幾層，直接比樣本數，再各自用自己的總時間換成每個 iteration 的 ms。machopo 這一側拿掉了取樣本身的樣本（734 個，V8 寫 perf map 和 trace）；Chrome for Testing 的分不出來（照 Fedora 那一份約 190 個，1%），留在裡面。
 
 | 樣本在哪 | machopo | Chrome for Testing 152 | 差 |
 | --- | ---: | ---: | ---: |
-| JIT 編出來的 JS 程式和 regexp | 61.7 | 60.0 | +1.7 |
-| JS 直接呼叫的 builtin（inline cache、`Call*`、字串…） | 117.9 | 108.7 | +9.2 |
-| builtin 再呼叫一兩層 | 44.0 | 48.9 | −4.9 |
-| 從 JS 呼叫下去更深的（V8 的 C++ runtime，和 JS 呼叫的 DOM、bindings、強制的 style 和 layout） | 395.9 | 304.3 | +91.6 |
-| 不在 JS 底下的（frame 裡的 style、layout、paint、parse…） | 140.8 | 150.5 | −9.7 |
+| JIT 編出來的 JS 程式和 regexp | 64.1 | 60.0 | +4.1 |
+| JS 直接呼叫的 builtin（inline cache、`Call*`、字串…） | 122.6 | 108.7 | +13.9 |
+| builtin 再呼叫一兩層 | 45.8 | 48.9 | −3.1 |
+| 從 JS 呼叫下去更深的 | 384.5 | 304.3 | +80.2 |
+| 不在 JS 底下的（frame 裡的 style、layout、paint、parse…） | 143.2 | 150.5 | −7.3 |
 | 合計 | 760.2 | 672.4 | +87.8 |
 
-- **JIT 的程式持平**。照 tier：解譯器 2.3 對 2.5、baseline 18.6 對 15.0、Maglev 26.7 對 29.7、TurboFan 6.8 對 7.8、regexp 5.4 對 3.9 ms。machopo 在 baseline 多一點、在 Maglev 和 TurboFan 少一點，合計一樣：沒有停在比較低的 tier。
-- **builtin 多約一成以內**（第二列在 machopo 這一側 98% 是 builtin，Chrome 那一側沒有名字，用同樣的定義數）。多的幾乎都在 baseline 的程式呼叫的那些。
-- **整個差距都在第四列**，那一列混著兩種東西，Chrome for Testing 沒有符號所以分不開：V8 自己的 C++ runtime（machopo 約 105 ms：編譯、IC miss、`JSON.parse`、字串的 intern…），和 JS 呼叫的 DOM 和 bindings（machopo 約 290 ms）。
-- **和沒有 Google 的 PGO 的 Chromium 比**（Fedora 的 158，有符號，照「各類」的規則分，直接比樣本數）：JS 一類 7446 對 7349 個樣本（1.01）：builtin 0.99、V8 的 C++ 1.04、Maglev 的程式 0.98、baseline 1.07。machopo 跑 JS 花的 CPU 和它一樣。
-- **所以「各類」的 JS +60 ms 是高估**。那張表的 Chrome 一側是 Fedora 的比例乘上 Chrome for Testing 的時間，等於假設 Google 的 build 讓每一類都快同樣的倍數；JIT 的程式和 builtin 其實沒有變快（上表前三列合計 223.6 對 217.6 ms，+6），變快的是 C++。JS 一類真正的差是這 6 ms 加上 V8 的 C++ runtime 那一部分（上限是 Google 的 build 在 105 ms 上能省的，沒有直接量到）；表上算給 JS 的其餘部分，實際在 Blink 的 C++ 那幾類（DOM、bindings、GC…），它們真正的差比表上大。合計的差是直接量的，不受影響。
+- **JIT 的程式和 builtin 幾乎持平**：前三列合計 232.5 對 217.6 ms（+15）；不換算、直接比樣本數是 5611 對 5532 個（多 1.4%，約 3 ms）。換成 ms 的差比較大，是因為取樣讓兩個瀏覽器各自變慢的幅度不同，真正的差在 3 到 15 ms 之間。照 tier（ms）：解譯器 2.4 對 2.5、baseline 19.4 對 15.0、Maglev 27.7 對 29.7、TurboFan 7.1 對 7.8、regexp 5.6 對 3.9。machopo 在 baseline 多一點、在 Maglev 和 TurboFan 少一點：沒有停在比較低的 tier。第二列在 machopo 這一側 98% 是 builtin，Chrome 那一側沒有名字，用同樣的定義數。
+- **差距幾乎都在第四列**。machopo 的 384.5 ms 照「各類」的規則分：V8 自己的 C++ runtime 92（編譯和 tier-up 28、物件和陣列和屬性的 runtime 22、IC miss 15、`JSON.parse` 和 `stringify` 13、字串 10）、DOM 89、box layout 39、style 34、文字 33（這三類是 JS 讀尺寸時強制做的，和 runner 在計時的區間裡強制的 layout）、GC 29、HTML parse 18（`innerHTML`）、bindings 12、V8 API 11、paint 6、其他 22。Chrome for Testing 那一側只有合計的 304.3，沒有符號分不開。
+- **和沒有 Google 的 PGO 的 Chromium 比**（Fedora 的 158，有符號，照「各類」的規則分，直接比樣本數）：JS 一類 7446 對 7349 個樣本（1.01）：builtin 0.99、V8 的 C++ 1.04、Maglev 的程式 0.98、baseline 1.07。machopo 跑 JS 花的 CPU 和它一樣。第四列裡同樣直接比：V8 的 C++ runtime 2221 對 2109、DOM 2156 對 1852、GC 700 對 401、bindings 289 對 78；box layout 936 對 1235、style 831 對 995、文字 797 對 976、paint 134 對 420。
+- **所以「各類」的 JS +60 ms 是高估**。那張表的 Chrome 一側是 Fedora 的比例乘上 Chrome for Testing 的時間，等於假設 Google 的 build 讓每一類都快同樣的倍數；JIT 的程式和 builtin 其實沒有變快，變快的是 C++。JS 一類真正的差是上面的 3 到 15 ms，加上 V8 的 C++ runtime 那一部分（上限是 Google 的 build 在約 92 ms 上能省的，沒有直接量到）；表上算給 JS 的其餘部分，實際在 C++ 那幾類（DOM、GC、bindings…），它們真正的差比表上大。合計的差是直接量的，不受影響。
 - 試過替 V8 的 builtin 加 profile（照 Chrome 的 builtins PGO：Google 照 V8 版本公開的 profile，在沒開 sandbox 的 build 上對得上 905 個 builtin 裡的 703 個，把對不上的濾掉之後交給 `mksnapshot`）：20 個 suite 合計 760.2 → 755.0 ms，幾何平均 −0.3%，沒有一個 suite 兩邊的範圍分得開，沒有採用。
 
 ## GC
@@ -168,7 +167,7 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 763.8 ms、Chrome 672.4 ms；�
    - canvas 的 `measureText`：每次把每個 glyph 的外框讀一遍算墨水的範圍（2026-12-05 的取樣 6 對 0.4 ms，沒有再動）。
    - 一次修改之後重新收集行內內容的 block，用計數量過：TipTap 以外的 19 個 suite 裡 55% 的文字是「新的 block、文字看過」（framework 重做 DOM），段落 cache 幾乎都命中；同一個 block 只改了一部分文字的不到 1%。TipTap 的兩步都把整份文件（244 KB）重新 shaping（一步換新的 DOM，一步全選改粗體），Chrome 也是。所以 Blink 在 block 上沿用沒變的 item 的 `ShapeResult` 那一套，在這裡幾乎用不到。
    - 斷行做的次數比收集的多：TipTap 的每一段都被問內容寬度是 `body`（flex）要 item 的 min-content 寬度，Chrome 也算；寬度不由內容決定的 box 真的排版時不再先算內容寬度；NewsSite 的重斷行是 flex 的 item 在兩個寬度各排一次，taffy 為什麼這樣還沒查。
-2. **JS**（2026-12-05 估 +65 ms，高估）：2026-12-07 和同一版 V8 的 Chrome 直接比，JIT 的程式持平、builtin 多不到一成（合計約 +6 ms），各 tier 的比例也一樣（「JS 拆開」）。剩下能差的只有 V8 自己的 C++ runtime（machopo 約 105 ms），那是 build 的差別（Chrome 的 C++ 有 PGO）。替 builtin 加 profile 試過，沒有效果。
+2. **JS**（2026-12-05 估 +65 ms，高估）：2026-12-07 和同一版 V8 的 Chrome 直接比，JIT 的程式和 builtin 合計只多 3 到 15 ms，各 tier 的比例也一樣（「JS 拆開」）。剩下能差的只有 V8 自己的 C++ runtime（machopo 約 100 ms），那是 build 的差別（Chrome 的 C++ 有 PGO）。替 builtin 加 profile 試過，沒有效果。
 3. **DOM 和 bindings**（合計 +57 ms）：binding 每次呼叫剩下的固定成本是進出 callback 存的暫存器、型別的 tag 不是編譯期的常數（這兩項寫法上還能拿掉）、unwrap 比 tag、cage 的檢查、`read_weak` 的 barrier（unwrap 照 Blink 的 `ToWrappableUnsafe` 不比要改 `bindings` 的 `unsafe` 論證）；V8 那一側還有兩個 front（會跑 script 的呼叫在另一個上面跑），可以併成一個。DOM 那一側：照 id 查屬性（`attribute_value_by_id`）、插入時的連結、名稱的查找（每次呼叫用名稱的文字查固定名稱表）、`cssText`、`innerHTML` 的序列化、`style` 的宣告的解析、`matches` 的 selector、`textContent`（blink_perf 上各是 Chrome 的 1.7 到 3.2 倍）。**DOM 的資料怎麼配置也在這裡**：取樣算在 GC 的約 10 ms 是配置，`HeapVector` 和它的 store 每次兩個物件（Blink 的屬性存在元素的陣列裡），屬性和文字節點各一次 `alloc_at`。
 4. **style**（2026-12-05 取樣 +31 ms，2026-11-10 是 +78；2026-12-06 接連完成資料模型／MPC partial hit／SVG hints 第一輪與統一 bytecode selector matcher／`StyleRecalcRoot`／`SelectorQuery`／Pass 1–2 解耦／按需 `FlatTree`＋`StylePool` 多核平行第二輪，macOS M4 Speedometer 兩輪合計幾何平均降約 5.5%，Linux 雙邊快照尚未重跑）：待重跑 Linux 雙邊快照確認殘餘差距；再下去的方向為 Lazy-Sync 持久 SoA＋規則級增量、Shadow DOM 內部平行化與 `:has()` 精細 invalidation。
 5. **GC**（取樣 +28 ms，2026-11-10 是 +12）：多出來的大半是 V8 預先做的 scavenge 落在計時的區間裡，scheduler 已經把它排到其他到期的 task 之後（「GC」那一節），重量之後取樣是 33 對 16 ms（+17）；scavenge 每一次比 Chrome 長（平行的那一段、重設 traced handle）還沒查。已知剩下的小項（合計約 2 到 3 ms，都要改 rusty_v8 的 fork 的 C++、重編 V8）：重設被丟掉的 wrapper 的 root 不經過 Rust（約 1.5 ms）；字串快取的 weak global（約 0.5 ms）；照 Blink 告訴 V8 頁面正在載入（最多約 1 ms，記憶體的高峰變高）；拿掉空的 `CppHeap` 的開銷。
