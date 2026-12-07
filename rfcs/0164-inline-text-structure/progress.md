@@ -1010,3 +1010,24 @@ peak memory −0.6% 到 +0.6%。
 | Perf-Dashboard | 47.4 | 47.3 | -0.2% | +0.7% |
 
 五個 suite 的幾何平均 1.000。
+
+## 每個字元一格的樣式號碼佔多少（2026-12-07）
+
+「已決定的事項」第 18 條同意的取樣：Editor-TipTap 一次（`bench.py speedometer --sample --suites Editor-TipTap`，10 輪、20 個計時的區間），在 `23124260`，每 1,000,000 個 cycle 一個樣本，共 1807 個。函式自己的樣本照 inline 進來的函式分（`perf script --inline`）。
+
+| 在哪 | 樣本 | 佔整個 suite |
+| --- | ---: | ---: |
+| 準備行內內容（`InlineContent::new`） | 306 | 16.9% |
+| 其中 shaping（`shape_with_line_breaks`） | 131 | 7.2% |
+| 　以字為單位（`shape_words`） | 90 | 5.0% |
+| 　分析（`analyze_with_char_rules`） | 24 | 1.3% |
+| 　比對段落快取的鍵（`memcmp`、`Entry::matches`） | 11 | 0.6% |
+| 　函式自己（做鍵的 `CacheKey::new`、`itemize` 都 inline 在這裡） | 5 | 0.3% |
+| 其中收合空白（`collapse_white_space`，inline 在 `InlineContent::new`） | 92 | 5.1% |
+| 其中找文字要的字型（`ServedFonts::prepare_text`） | 40 | 2.2% |
+| 其中 `Collapsed::extend_run` | 13 | 0.7% |
+| 其中 `InlineContent::new` 其餘自己的 | 8 | 0.4% |
+
+每個字元一格的樣式號碼會出現的地方：`layout` 寫號碼（`push_shape_style` 1 個樣本、`Vec<u32>` 長大 1 個）、`text` 把號碼讀回成一段一段（`CacheKey::new` 和 `itemize_each`，在 `shape_with_line_breaks` 自己的 5 個裡）。全部算給它也只有 7 個樣本，0.4%；第 6 段在這個 suite 上量不出來。
+
+同一次取樣看到的：收合空白（92）和以字為單位的 shaping（90）一樣多。92 個裡 `push_kept_ascii` 34、`Collapsed::push` 19、`kept_ascii` 13、迴圈自己 16；呼叫的來源是 `BoxTree::set_content`，49 個從 `collect_again`、42 個從 `build_block`。
