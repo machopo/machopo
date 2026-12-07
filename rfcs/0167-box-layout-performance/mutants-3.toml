@@ -1,0 +1,47 @@
+# Stage 3: a slider's thumbs placed only where a box holds one.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "layout", "-p", "paint"]
+timeout = 900
+
+[[mutant]]
+name = "the thumb at the track's end whatever its ratio"
+file = "crates/layout/src/lib.rs"
+from = '''LogicalOffset::new(ratio * (room - thumb).max(0.0), 0.0),'''
+to = '''LogicalOffset::new((room - thumb).max(0.0), 0.0),'''
+
+[[mutant]]
+name = "the track's room with its end inset"
+file = "crates/layout/src/lib.rs"
+from = '''let room = size.inline_size - inset.inline_start - inset.inline_end;
+                (writing_direction, room)'''
+to = '''let room = size.inline_size - inset.inline_start;
+                (writing_direction, room)'''
+
+[[mutant]]
+name = "the thumb without its end margin"
+file = "crates/layout/src/lib.rs"
+from = '''let thumb = size.inline_size + margin.inline_start + margin.inline_end;
+            let moved = to_physical_delta('''
+to = '''let thumb = size.inline_size + margin.inline_start;
+            let moved = to_physical_delta('''
+
+[[mutant]]
+name = "no thumb placed"
+file = "crates/layout/src/lib.rs"
+from = '''            let Some(ratio) = self.boxes[usize::from(child)].slider_ratio else {
+                continue;
+            };'''
+to = '''            let Some(ratio) = self.boxes[usize::from(child)].slider_ratio.filter(|_| false) else {
+                continue;
+            };'''
+
+[[mutant]]
+name = "the thumb not moved down the block axis's side"
+file = "crates/layout/src/lib.rs"
+from = '''            b.layout.location.x += moved.x;
+            b.layout.location.y += moved.y;
+        }
+    }'''
+to = '''            b.layout.location.x += moved.x;
+            b.layout.location.y += moved.x;
+        }
+    }'''

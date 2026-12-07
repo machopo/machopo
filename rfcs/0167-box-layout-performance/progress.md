@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
 | 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
-| 3. `lay_out_box` 的小事 | | |
+| 3. `lay_out_box` 的小事 | ✅ | 2026-12-07 |
 | 4. SVG 的子樹（開始前單獨確認） | | |
 | 5. 巢狀的 flexbox：先量次數，再決定 | | |
 
@@ -20,6 +20,7 @@
 | fragment 沿用時範圍跟著盒子移動，深處長大時一路往上反映 | `cargo test -p layout --test it update::a_kept_fragments_reach_moves_with_its_box` |
 | debug build 的交叉檢查：容許捨入、抓得到漏掉的盒子 | `cargo test -p layout --lib reach_tests` |
 | fragment 的子節點的順序和 out-of-flow 盒子的位置：float 在 in-flow 之後且不算進位置、直接在 table 裡的 column 沒有 fragment、每個 out-of-flow 盒子的 parent 都拿到它的新 fragment | `cargo test -p layout --test it update::each_out_of_flow_boxs_parent_has_its_new_fragment update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children tables::columns_give_widths` |
+| range 的 thumb 在它的值的位置上，只沿著 track 移動 | `cargo test -p layout --test it form_controls::a_ranges_thumb_is_at_its_value_along_the_track`；`cargo test -p paint --test it theme::` |
 
 ## 做過的檢查
 
@@ -128,3 +129,15 @@ blink-perf `layout/` 的十頁：
 | `subtree-detaching.html` | ms | 83.8 | 71.5 | −14.7% |
 
 十頁時間的幾何平均 −2.9%。釋放盒子的兩頁（`subtree-detaching`、`many-block-children-rebuild-box-tree`）快了 15% 和 5.6%。第 1 段慢了 3.7% 的那一頁（`flexbox-nested-rows-and-columns-auto-overflow`）回到 17208 runs/s，和第 1 段之前的 17186 一樣：這一步沒有改它走的路，所以那次是 build 的程式碼排列（工具的報告自己也寫：同樣的程式的兩個 build 在一頁上可以差到三分之一，看幾何平均）。`flexbox-lots-of-data` 的 −1.9% 照同樣的理由不當成變慢，下一段再看。
+
+### 第 3 段：`lay_out_box` 的小事（2026-12-07）
+
+Linux x86_64（Fedora 45）。做了 slider 的 thumb；照 `order` 排子節點不做（理由在 `README.md` 的第 3 段）。
+
+**新的測試**：`form_controls::a_ranges_thumb_is_at_its_value_along_the_track`（thumb 的位置直接從 fragment 讀：值 25 和 75 的在 track 的四分之一和四分之三、垂直方向不動；原本只有 `paint` 的測試從畫出來的那一段的寬度間接看水平位置）。
+
+**mutation test**（`mutants-3.toml`，5 條，`cargo test -p layout -p paint`）：4 條抓到（比例不乘、track 的空間不扣尾端的內距、thumb 不算尾端的 margin、不放 thumb）；「垂直方向也照水平的量移動」第一次沒抓到（原本就沒有測試看 thumb 的垂直位置），補了上面的測試後抓到。
+
+**找到的**：`writing-mode: vertical-lr` 的 range，thumb 還是沿水平方向移動（寫測試時看到：值 25 的 thumb 在 (28.25, 0)）。這一段沒有改到這個行為，改寫前後一樣；沒有再查是 control 的大小沒有跟著轉，還是 track 的書寫方向沒有傳下去。
+
+**跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 520；`paint` 10 和 314；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt html/rendering css/css-flexbox css/css-ui`（565 個測試，8725 個檢查）：2 個非預期，都是預期 FAIL 而 PASS 的 subtest，在 `html/rendering/widgets/shadow-dom.html`（`<select multiple>` 和 `<select size=4>` 有帶 slot 的 shadow tree）。是 DOM 的行為，這份 RFC 沒有改到 `dom`；沒有在純 `main` 上重跑確認，預期檔沒有動。

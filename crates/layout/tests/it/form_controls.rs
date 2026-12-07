@@ -158,6 +158,31 @@ fn sliders_check_boxes_and_radio_buttons_have_the_themes_size() {
     assert_size(&r, "range-50", 50.0, 16.0);
 }
 
+/// A range's thumb is at its value along its track, across the track's
+/// room less its own 16px, and where the track put it across.
+#[test]
+fn a_ranges_thumb_is_at_its_value_along_the_track() {
+    let r = crate::page::lay_out(
+        "<style>input { margin: 0 }</style>
+         <input type=range value=25 id=quarter><input type=range value=75 id=most>",
+    );
+    // The control's container, the track in it, the thumb in the track:
+    // each the only box in the one around it.
+    let thumb = |id: &str| {
+        let mut link = &r.fragment(id).children[0];
+        for _ in 0..2 {
+            assert_eq!(link.fragment.children.len(), 1, "{}", r.fragment(id).dump());
+            link = &link.fragment.children[0];
+        }
+        assert!(link.fragment.children.is_empty());
+        link.offset
+    };
+    let (quarter, most) = (thumb("quarter"), thumb("most"));
+    assert_eq!(quarter.x, 0.25 * (129.0 - 16.0));
+    assert_eq!(most.x, 0.75 * (129.0 - 16.0));
+    assert_eq!((quarter.y, most.y), (0.0, 0.0));
+}
+
 #[test]
 fn controls_are_sized_as_replaced_elements() {
     let r = lay_out(

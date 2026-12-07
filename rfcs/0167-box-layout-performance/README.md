@@ -99,7 +99,8 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 ### 第 3 段：`lay_out_box` 的小事
 
-`place_slider_thumbs` 和 `order_children` 改成只有需要的盒子才進去（在盒子上記一個旗標，或先看便宜的條件）。沒有要選的，量得到才留。
+- **slider 的 thumb**（`place_slider_thumbs`，做了）：每個排好的盒子都經過這裡，原本先算書寫方向和內距、複製一份子節點的清單，再看有沒有 thumb。改成照索引看子節點，碰到第一個 thumb 才算那些。沒有新的狀態。
+- **照 `order` 排子節點**（`order_children`，不做）：flex 和 grid 容器每被量一次就讀一次每個子節點的 `order`，一次排版裡同一個容器會被量好幾次。要省就要記「這一次排版排過了」（樹上一個序號、每個盒子一個欄位），或記「子節點和它們的 `order` 沒變」（每個改樣式、改子節點的地方都要跟著作廢）。取樣裡它約 0.6 ms（整個 Speedometer 的千分之一不到），不值得多一份要維護的狀態；Blink 的 `FlexChildIterator` 也是每次排版讀一次。
 
 ### 第 4 段：SVG 的子樹
 

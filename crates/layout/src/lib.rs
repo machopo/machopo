@@ -2741,30 +2741,40 @@ impl BoxTree {
     /// the track's start and its end less the thumb's size (Blink's
     /// `LayoutSliderTrack::UpdateLayout`), the track `output` as laid out.
     fn place_slider_thumbs(&mut self, index: usize, width: Option<f32>, output: &LayoutOutput) {
-        let writing_direction = self.boxes[index].style.writing_direction();
-        let inset = BoxStrut::from_physical(
-            physical_sides(content_box_inset(&self.boxes[index].taffy_style, width)),
-            writing_direction,
-        );
-        let size = LogicalSize::from_physical(physical_size(output.size), writing_direction);
-        // Along the inline direction: a range is as its text would run.
-        let room = size.inline_size - inset.inline_start - inset.inline_end;
-        let children = self.boxes[index].children.clone();
-        for child in children {
-            let b = &mut self.boxes[usize::from(child)];
-            if let Some(ratio) = b.slider_ratio {
-                let size =
-                    LogicalSize::from_physical(physical_size(b.layout.size), writing_direction);
-                let margin =
-                    BoxStrut::from_physical(physical_sides(b.layout.margin), writing_direction);
-                let thumb = size.inline_size + margin.inline_start + margin.inline_end;
-                let moved = to_physical_delta(
+        // Every box laid out comes through here and few hold a thumb: what
+        // placing one takes is worked out when the first is found.
+        let mut track = None;
+        for i in 0..self.boxes[index].children.len() {
+            let Some(&child) = self.boxes[index].children.get(i) else {
+                break;
+            };
+            let Some(ratio) = self.boxes[usize::from(child)].slider_ratio else {
+                continue;
+            };
+            let (writing_direction, room) = *track.get_or_insert_with(|| {
+                let b = &self.boxes[index];
+                let writing_direction = b.style.writing_direction();
+                let inset = BoxStrut::from_physical(
+                    physical_sides(content_box_inset(&b.taffy_style, width)),
                     writing_direction,
-                    LogicalOffset::new(ratio * (room - thumb).max(0.0), 0.0),
                 );
-                b.layout.location.x += moved.x;
-                b.layout.location.y += moved.y;
-            }
+                let size =
+                    LogicalSize::from_physical(physical_size(output.size), writing_direction);
+                // Along the inline direction: a range is as its text would run.
+                let room = size.inline_size - inset.inline_start - inset.inline_end;
+                (writing_direction, room)
+            });
+            let b = &mut self.boxes[usize::from(child)];
+            let size = LogicalSize::from_physical(physical_size(b.layout.size), writing_direction);
+            let margin =
+                BoxStrut::from_physical(physical_sides(b.layout.margin), writing_direction);
+            let thumb = size.inline_size + margin.inline_start + margin.inline_end;
+            let moved = to_physical_delta(
+                writing_direction,
+                LogicalOffset::new(ratio * (room - thumb).max(0.0), 0.0),
+            );
+            b.layout.location.x += moved.x;
+            b.layout.location.y += moved.y;
         }
     }
 
