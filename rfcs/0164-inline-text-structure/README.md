@@ -311,11 +311,17 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 
 18. （2026-12-07）第一個字型缺的部分照 Blink 交給別的字型 shaping：決定做（選項 A），做了兩種、量了，都不留，仍是一個單位問一次。數字在 `progress.md` 的「第 7 段：缺的範圍交給別的字型 shaping，試過（2026-12-07）」。第一種「照字型的順序一個一個試」（Blink 對 CSS 列出的 family 的做法）：這台機器上 `serif` 展開成 51 個 family，日文的排在第 9 個，每段缺的文字要先在前面每個字型各 shaping 一次，`character_fallback` 從 4.85 變成 13.1 ms，`japanese-kokoro-insert` 沒有變快。第二種「用缺的第一個 cluster 找字型、整段交給它」（Blink 對系統 fallback 的做法）：`japanese-kokoro-insert` 只快 4%（這一頁每兩三個字換一次 script，一段問一次仍然問得很頻繁），代價是 `font-family: A, B` 時跟在「只有 B 有的字」後面的字會用 B，而逐個問的做法和 Chrome 都用 A（日文字型和簡體字型並列時字形不同）——為了 4% 把原本正確的行為改錯，不值得。兩種合起來才是 Blink 完整的做法（作者列的 family 照順序試，其餘用字元找），但那要讓 family 清單帶著哪幾個是作者列的，從樣式一路傳到 `text` 和字詞快取的鍵，這一份不做（「之後的可能」）。留下來的只有試的時候發現的 Latin fallback 的修正。同一次也定了：接著對 Editor-TipTap 取樣一次，決定第 6 段做不做。
 
+19. （2026-12-07）第 8 段的模組：照 Chromium 的 `core/layout/inline/` 收成一個 `inline/` 目錄，一個階段一個檔案（收集和收合空白、行內內容、交接的型別、斷行、量內容寬度、建行、fragment、text node 的位置）；`text.rs` 只留找字型、metrics 和單行的 shaping。不選「`text/` 和 `inline/` 各一個目錄」：路徑改得少，但「`text` 放準備和 fragment、`inline` 放斷行和建行」是歷史留下的分法，和階段對不上。
+20. （2026-12-07）收合空白佔 Editor-TipTap 的 5.1%（`progress.md` 的「每個字元一格的樣式號碼佔多少（2026-12-07）」）：先查、列選項，不直接改。
+
 ## 待決定
 
-1. 第 6 段做不做：取樣了（`progress.md` 的「每個字元一格的樣式號碼佔多少（2026-12-07）」），每個字元一格的樣式號碼在 Editor-TipTap 上最多佔 0.4%，做了量不出變快；剩下的理由只有結構（`layout` 手上是範圍、寫成每個字元的號碼、`text` 再讀回範圍，來回一趟）。
-2. 第 8 段的模組怎麼分：`text.rs` 和 `inline.rs` 各自變成一個目錄，或是照 Chromium 的 `core/layout/inline/` 收成一個 `inline/` 目錄、一個階段一個檔案（`text.rs` 只留找字型和單行的 shaping）。
-3. 同一次取樣看到收合空白佔 Editor-TipTap 的 5.1%，和以字為單位的 shaping 一樣多：要不要查（沒改的 block 是不是也重新收集），是這一份的範圍還是另外一份。
+1. 第 6 段做不做、做到哪：每個字元一格的樣式號碼在 Editor-TipTap 上最多佔 0.4%，做了量不出變快，理由只有結構（`layout` 手上是範圍、寫成每個字元的號碼、`text` 再讀回範圍）。要做的話樣式改成「從哪個 byte 開始、哪個樣式」的清單（和 `layout` 的 `TextStyles` 同一個形狀）；`word-break` 的規則現在也是每個字元一格（`PerCharacter`），要不要一起改。
+2. 收合空白怎麼處理。取樣的 92 個樣本裡，記 text node 位置的表（`TextSource` 的 `push`、`push_ascii`）約 45%，迴圈自己 25%，找下一個空白（`kept_ascii`）14%，複製文字 7%。選項：
+   - 記帳變便宜：一個字接在上一段後面時直接把那一段加長，不走兩次一般的 `push`；找空白查表。結果不變，既有的「整段拿」對「逐個字元」的 debug 比對守得住。
+   - 位置表需要時才建（Blink 排版時不建 offset mapping，選取和編輯問到才建）：省最多，但每片 fragment 現在都帶著它在 text node 裡的範圍，要改成問到才查，動到 fragment、paint、caret、DevTools。
+   - 沒變的 text node 重用上次收合的結果（Blink 的 `InlineNode::SetTextWithOffset`）：只幫得到「一個 text node 變了」的編輯，整份內容換掉或全選改樣式時沒有用。
+   - 不做。
 
 ## 之後的可能
 
