@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
 | 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
-| 3. `lay_out_box` 的小事 | ✅ | 2026-12-07 |
-| 4. SVG 的子樹（開始前單獨確認） | | |
-| 5. 巢狀的 flexbox：先量次數，再決定 | | |
+| 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
+| 4. SVG 的子樹 | | |
+| 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
 
 ## 驗收
 
@@ -132,7 +132,7 @@ blink-perf `layout/` 的十頁：
 
 ### 第 3 段：`lay_out_box` 的小事（2026-12-07）
 
-Linux x86_64（Fedora 45）。做了 slider 的 thumb；照 `order` 排子節點不做（理由在 `README.md` 的第 3 段）。
+Linux x86_64（Fedora 45）。做了 slider 的 thumb；照 `order` 排子節點不做（理由在 `README.md` 的第 3 段）。這一版後來還原了（下面的「第 3 段還原」）。
 
 **新的測試**：`form_controls::a_ranges_thumb_is_at_its_value_along_the_track`（thumb 的位置直接從 fragment 讀：值 25 和 75 的在 track 的四分之一和四分之三、垂直方向不動；原本只有 `paint` 的測試從畫出來的那一段的寬度間接看水平位置）。
 
@@ -155,3 +155,23 @@ Linux x86_64（Fedora 45）。做了 slider 的 thumb；照 `order` 排子節點
 **上限**（`compute_box` 裡把這一類的可用高度一律換成 max-content，不是對的規則；對 `8513173b`，兩個版本輪流各 3 輪）：NewsSite-Next 65.0 (63.9–66.4) → 60.3 (59.8–62.8)，−7.2%；NewsSite-Nuxt 53.7 (53.0–54.7) → 50.5 (49.6–52.5)，−6.0%。
 
 **粗略的規則錯在哪**：同一個改動（不判斷盒子、一律換）跑 `cargo test -p layout`（520 個整合測試、71 個單元測試）和 `test.py wpt css/css-flexbox css/css-sizing css/css-align`（394 個測試、6534 個檢查）：全部和原本一樣，沒有一個失敗或非預期的結果。兩件事：正確的規則能做到的離上限不遠；現有的測試守不住「大小看可用高度」的情況（taffy 裡看得到的：row flexbox 把定值的可用高度當成 stretch 的 item 的高、item 的寬又跟著高變，例如有比例的圖；column 而且換行的 flexbox；grid 的 track），做這一段時要先補這些測試。
+
+### 第 5 段：巢狀的 flexbox（2026-12-07，不採用）
+
+Linux x86_64（Fedora 45）。做過的一版和不採用的理由在 `README.md` 的第 5 段；程式沒有 commit，下面是它留下的數字和找到的事。
+
+**規則放行多少**（暫時的計數，NewsSite-Next 和 NewsSite-Nuxt 各兩個 iteration 合計，量完還原）：flex 容器的呼叫是只量高度 28210 次、只量寬度 20650 次（另有 3434 次帶著已知的高度）、真的排版 14444 次：每次排版被量約 3.6 次，原本約 6.5 次。可以換（只量大小、高度未知、可用高度不是全部）而沒換、也沒中快取的約 2.1 萬次：column 的 flexbox 量高度約 6.9 千次、column 裡有 replaced 的 item 或 item 自己跟著的約 6.9 千次、row 的 item 的高度跟著的約 5.2 千次。
+
+**量到的**（都對 `8513173b`，兩個版本輪流各 3 輪；規則是實驗版，最後一版沒有再量）：只換量寬度的呼叫的上限（不判斷盒子）NewsSite-Next 65.9 → 62.9（−4.4%）、NewsSite-Nuxt 54.4 → 52.0（−4.2%）；實驗版的規則 64.5 → 63.0（−2.2%）和 53.9 → 51.7（−4.1%）。
+
+**找到的**：
+
+- taffy 的 flexbox 在定值的可用高度下量一個高度不定的 flex 容器，有三個尺寸和 Chrome 不同（Chrome 152 用同樣的頁面量過，`.o` 是 `display: flex; height: 100px; align-items: flex-start`，容器是它的 item）：row 的容器裡被 stretch 的 `<canvas>` 是 200×100（Chrome 300×150：item 用自己的大小）；column 的容器裡 `height: 100px; flex-basis: 0` 的 item 和一行字，容器高 20（Chrome 40：內容的高度），item 換成同樣樣式的 `<canvas>` 時容器是 200×20（Chrome 200×120）；`max-height: 50px` 而換行的 column 裝三行 20px 的字是 40×50（Chrome 兩欄、高 40）。都是這一段之前就有的行為，這一段沒有改：記在 `docs/limitations.md` 的 flex 那一條。
+- 行內內容的盒子只量寬度、高度未知的結果不進 taffy 的快取（量出來高度是 0，taffy 不快取 margin 會穿過去的盒子的量測）：兩個 suite 各兩個 iteration 有 3696 次這樣的重複（另有 1454 次是量高度的）。每次便宜（內容的寬度是留著的），記在 `README.md` 的「之後的可能」。
+- debug build 的交叉檢查第一版抓不到「透過子節點才跟著」的錯：檢查時底下的盒子也照樣換掉可用高度，而且從快取拿的不比。改成檢查時整棵子樹都不換之後，把規則整個關掉（一律換）會在三個測試的頁面上觸發。
+- **那一版的檢查**：`cargo test -p layout`（71 個單元測試、526 個整合測試）、clippy、`sanity.py numerics` 通過；規則的前一版跑過 `test.py wpt css/css-flexbox css/css-sizing css/css-align css/css-grid css/css-writing-modes css/css-tables css/css-position css/css-contain css/css-overflow css/CSS2 html/rendering`（3777 個測試、23473 個檢查），只有第 3 段記過的那 2 個非預期通過，交叉檢查沒有觸發。mutation test 31 條抓到 30 條；沒抓到的是「真的排版時也換掉可用高度」（測試裡有十幾次這樣的呼叫，結果都相同）。交叉檢查原本把動到的 taffy 快取放回去，mutation test 顯示拿掉也沒有測試看得出來，所以拿掉了。
+
+### 第 3 段還原（2026-12-07）
+
+`place_slider_thumbs` 還原成第 2 段的樣子（「已決定的事項」第 7 條），`form_controls::a_ranges_thumb_is_at_its_value_along_the_track` 留著。`mutants-3.toml` 改成對還原後的程式，5 條都抓到（比例不乘、track 的空間不扣尾端的內距、thumb 不算尾端的 margin、不放 thumb、垂直方向也照水平的量移動）。上面第 3 段記的量測是還原前那一版的。
+

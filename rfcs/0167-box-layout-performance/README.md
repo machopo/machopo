@@ -1,13 +1,13 @@
 # RFC 0167：box layout 的效能
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07（第 1 到 3 段做完；接著第 5 段、第 4 段）
+- 狀態：🚧 已排程：2026-12-07（第 1、2 段做完，第 3、5 段不採用；接著第 4 段，量了再決定留不留）
 - 細節：無（還沒有需要分出去的）
 - 進度：`progress.md`
 
 ## 摘要
 
-Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15）。差距不是平均分散的：三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段做：scrollable overflow 存在 fragment 上、不每次重走；建 fragment 和釋放盒子時少複製、少動計數；`lay_out_box` 裡每個盒子都付的幾件小事；SVG 的子樹不整個重抓；可能要改 taffy 的 fork 的那一處（巢狀的 flexbox 重複排了幾次）排在最後，量了再決定。每一段開始前只決定那一段的事。
+Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15）。差距不是平均分散的：三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段看：scrollable overflow 存在 fragment 上、不每次重走（做了）；建 fragment 和釋放盒子時少複製、少動計數（做了）；`lay_out_box` 裡每個盒子都付的幾件小事（量不到，不採用）；巢狀的 flexbox 重複量了幾次（做過一版，效益不夠換它帶來的維護負擔，不採用）；SVG 的子樹重排時沿用沒變的部分（做完量了再決定）。每一段開始前只決定那一段的事。
 
 ## 動機
 
@@ -59,7 +59,7 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 對之後改 layout 的人：
 
 - 要知道一個盒子的內容伸到哪裡，讀它的 fragment 上存的值；新增會讓內容伸出去的東西（新的 fragment 種類、新的裁切規則）時，改的是建 fragment 時算那個值的一個地方。
-- 其餘四處是內部的做法，介面不變。
+- 其餘是內部的做法，介面不變。
 
 網頁看不到差別。
 
@@ -81,14 +81,6 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 加法的順序：原本的算法從被問的那個 fragment 開始一路把位移加下去，現在是每一層先算相對自己的、再加上自己的位移，`f32` 加法的順序不同，結果可能差在最後幾個 bit。debug build 留著原本的走法當交叉檢查（`assert_reach_as_walked`），容許途中最大座標的萬分之一：比深的樹累積的捨入大得多，比任何漏掉的盒子或行小得多。`scrollWidth` 這類結果有沒有因此變，靠 WPT 的 `css/cssom-view`、`css/css-overflow` 確認（沒有變）。
 
-### 第 5 段：巢狀的 flexbox 排了幾次
-
-排在最後（「已決定的事項」第 4 條）。先量、再決定。加計數（只在 debug 或測試用的計數裡）：一次更新裡每個 flex container 的 `compute_flexbox_layout` 被呼叫幾次、各是什麼輸入（已知的寬高、可用空間、只量還是真的排）、taffy 的快取中了幾次；對 NewsSite 的頁面看分佈。可能的結果和對應的做法：
-
-- 同樣的輸入被算了不只一次：快取的鍵或容量的問題，修快取。
-- 輸入不同、但其中幾種的結果可以從另一種推出來（例如 max-content 的寬度剛好不超過可用寬度時，兩次排版一樣）：照 Blink 的 `LayoutResult` 快取命中的規則（`CalculateSizeBasedLayoutCacheStatus`）放寬。
-- 每一層真的要排兩種輸入：巢狀 n 層是 2 的 n 次方，要改成量寬度時不排版（taffy 的 fork 已經對不換行的 column flexbox 這樣做）。
-
 ### 第 2 段：建 fragment 和釋放盒子
 
 沒有要選的大做法（2026-12-07 開始前看過：改的都在兩個函式裡面，介面和資料結構不變），照最單純的做：
@@ -99,8 +91,10 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 ### 第 3 段：`lay_out_box` 的小事
 
-- **slider 的 thumb**（`place_slider_thumbs`，做了）：每個排好的盒子都經過這裡，原本先算書寫方向和內距、複製一份子節點的清單，再看有沒有 thumb。改成照索引看子節點，碰到第一個 thumb 才算那些。沒有新的狀態。
-- **照 `order` 排子節點**（`order_children`，不做）：flex 和 grid 容器每被量一次就讀一次每個子節點的 `order`，一次排版裡同一個容器會被量好幾次。要省就要記「這一次排版排過了」（樹上一個序號、每個盒子一個欄位），或記「子節點和它們的 `order` 沒變」（每個改樣式、改子節點的地方都要跟著作廢）。取樣裡它約 0.6 ms（整個 Speedometer 的千分之一不到），不值得多一份要維護的狀態；Blink 的 `FlexChildIterator` 也是每次排版讀一次。
+不採用（「已決定的事項」第 7 條）。
+
+- **slider 的 thumb**（`place_slider_thumbs`）：每個排好的盒子都經過這裡，先算書寫方向和內距、複製一份子節點的清單，再看有沒有 thumb。做過一版：照索引看子節點，碰到第一個 thumb 才算那些。量不到（Speedometer 五個 suite +0.1%、blink-perf 十頁 −0.4%，都在雜訊裡），函式也沒有比較好讀，所以還原。留下的是它帶來的測試（thumb 的位置直接從 fragment 讀，原本沒有測試看垂直方向）。
+- **照 `order` 排子節點**（`order_children`，沒做）：flex 和 grid 容器每被量一次就讀一次每個子節點的 `order`，一次排版裡同一個容器會被量好幾次。要省就要記「這一次排版排過了」（樹上一個序號、每個盒子一個欄位），或記「子節點和它們的 `order` 沒變」（每個改樣式、改子節點的地方都要跟著作廢）。取樣裡它約 0.6 ms（整個 Speedometer 的千分之一不到），不值得多一份要維護的狀態；Blink 的 `FlexChildIterator` 也是每次排版讀一次。
 
 ### 第 4 段：SVG 的子樹
 
@@ -114,43 +108,54 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 目前的看法：A，排在第 5 段之後（第 5 段量到的上限比較大）。
 
-### 第 5 段：巢狀的 flexbox 排了幾次
+### 第 5 段：巢狀的 flexbox
 
-2026-12-07 量的（NewsSite-Next 跑兩個 iteration，暫時的計數）：323 次排版裡 `lay_out_box` 被呼叫 76294 次、13841 個盒子次（一個盒子平均 5.5 次）；flex 容器 8410 個次、54121 次呼叫（平均 6.4 次），其中真的排版只有 7198 次，其餘都是量大小。**沒有任何一次是輸入完全相同的**：taffy 的快取對相同的輸入是有效的。照巢狀深度：第 0 層 1.0 次，第 3 到 6 層約 5 次，第 7、8 層約 9 次，最多 13 次。
+不採用（「已決定的事項」第 7 條）。量到的和做過的一版留在這裡，之後要再做時不用從頭查。
 
-13 次的那種容器，輸入是同樣的四種量法（max-content 的寬、min-content 的寬、給定可用寬度下的寬、給定寬度下的高）各用三種「可用高度」（max-content、min-content、一個定值）做一遍，再加最後的排版。可用高度不同是因為上層的 flex 容器量 item 的 flex base size 時把自己的可用高度當成 item 的可用 cross 空間傳下去（taffy 的 `determine_flex_base_size`）；而水平書寫的盒子多數寬度不看可用高度。把「只量大小、高度未知」的呼叫的可用高度當成一樣，76297 次呼叫剩 55339 次（−27%）。
+**量到的**（2026-12-07，NewsSite-Next 跑兩個 iteration，暫時的計數，數字在 `progress.md`）：323 次排版裡 `lay_out_box` 被呼叫 76294 次、13841 個盒子次（一個盒子平均 5.5 次）；flex 容器 8410 個次、54121 次呼叫（平均 6.4 次），其中真的排版只有 7198 次，其餘都是量大小。沒有任何一次是輸入完全相同的：taffy 的快取對相同的輸入是有效的。13 次的那種容器，輸入是同樣的四種量法（max-content 的寬、min-content 的寬、給定可用寬度下的寬、給定寬度下的高）各用三種「可用高度」（全部、沒有、一個定值）做一遍，再加最後的排版。可用高度不同是因為上層的 flex 容器量 item 時把自己的可用高度傳下去，taffy 的 block 量子節點的寬度時傳的是「沒有」、排版時傳的是「全部」；而多數盒子量出來的大小不看它。
 
-上限（把這一類的可用高度一律換成 max-content，不管對不對，只為了看最多省多少；`--against` 各 3 輪）：NewsSite-Next 65.0 → 60.3 ms（−7.2%）、NewsSite-Nuxt 53.7 → 50.5 ms（−6.0%）。Chrome 是 63.5 和 49.9。
+**做過的一版**（沒有 commit）：`BoxTree::compute_box` 進 taffy 的快取之前，只量大小（`ComputeSize`）、高度未知、不在共用的 block formatting context 裡的呼叫，盒子量出來的大小不跟著可用高度變時，把可用高度換成「全部」（`MaxContent`）：三種可用高度共用一個快取的 key，往下傳的也是同一個值。
 
-選項：
+盒子跟著什麼變是 `BlockDependence`（Blink 的 `MinMaxSizesResult::depends_on_block_constraints`；Blink 是各演算法算的時候自己設，taffy 不回報，所以從盒子和子節點判斷，不確定的都當成會）：
 
-- **A：machopo 這一側，量大小時不看可用高度的盒子用同一個可用高度**。在 `BoxTree::compute_box` 進 taffy 的快取之前，「只量大小、高度未知」而且盒子和它底下都沒有會讓大小跟著可用高度變的東西時，把可用高度換成固定的一個值：快取就中了，往下傳的也是同一個值。不改 taffy 的 fork。要有一個保守的判斷（哪些盒子的大小會看可用高度：會換行的 column flexbox、垂直書寫、grid、multicol、aspect-ratio…先全部當成會），和它在子樹上的彙總（盒子上一個旗標，子樹裡有就往上標；只會多標、不會少標）；debug build 在每次換掉時用原本的輸入再算一次比對，判斷漏了什麼，測試和 WPT 踩到就當場失敗。
-- **B：改 taffy，量 item 的 flex base size 時不把可用高度傳下去**。一樣需要知道 item 的大小看不看可用高度，而那是 machopo 這一側才知道的事；fork 上多一個不容易送上游的修改。
-- **C：改 taffy，min-content 和 max-content 一趟算出來**（Blink 的 `MinMaxSizes`）。能再少一批呼叫（剩下的平均 4.7 次裡的兩次），但是是 flexbox、block、grid 三個演算法的介面的改動。
-- **D：不做**。
+| | 寬度跟著給它的高度 | 寬度跟著可用高度 | 高度跟著可用高度 |
+| --- | --- | --- | --- |
+| grid、垂直的書寫方向（目前沒有） | 會 | 會 | 會 |
+| replaced、照 replaced 算大小的控制項、有 taffy 的比例的盒子、table | 會 | 不會 | 不會 |
+| 行內內容的盒子 | 它的 atomic inline 或 float 有百分比的 `height`、`min-height`、`max-height` 時會 | 不會 | 不會 |
+| 其他不是 flexbox 的盒子（block） | 不會 | 不會 | 不會 |
+| 會換行的 flexbox | 會 | 會 | 會 |
+| 不換行的 flexbox | 有 item「寬度跟著給它的高度」而且 flexbox 會給它高度時會 | 同左，或有 item 會 | column 會；有 item 會時會 |
 
-目前的看法：A。判斷哪些盒子會看可用高度、旗標放哪裡，在這一段開始時列出來。
+flexbox「會給 item 高度」：row 裡是自己的 `height` 不是長度的 item（會被 stretch）；column 裡是每個 item（照 main size 分配）。out-of-flow 的子節點不算。block 不往下看：taffy 的 block 量寬度時不把自己的高度和可用高度傳給子節點（量子節點時 parent size 是空的，可用高度是固定的值）。
+
+量寬度的呼叫看第二欄，量高度（或兩者）的看第二、三欄。判斷的結果留在盒子上（`LayoutBox::block_dependence`），和 taffy 的快取一起在 `mark_needs_layout` 清掉：它讀的東西（盒子和子節點的樣式、內容）改變時盒子本來就會被標成要 layout。
+
+它的交叉檢查（debug build）：每次換掉可用高度而結果不是從快取拿的，再用原本的可用高度量一次，這一次底下所有盒子也都照原本的量（不換），比對要的那一軸完全相同；這一次不算進計數。它在底下的盒子的 taffy 快取裡留下的結果是帶著原本的可用高度存的：不跟著可用高度的盒子不會再被這樣問到，跟著的盒子被這樣問到時拿到的也是對的結果。每次 layout 之後另外比對每個盒子留著的判斷和現在找到的相同。
+
+**放行多少**（NewsSite 兩個 suite 各兩個 iteration，數字在 `progress.md`）：可以換的呼叫（只量大小、高度未知、可用高度不是全部）約一半被換掉，flex 容器每次排版被量的次數從 6.5 次降到 3.6 次。沒放行的是 column 的高度和會換行的 flexbox、以及裝著它們的 flexbox。上限（不管對不對一律換）是 NewsSite-Next −7.2%、NewsSite-Nuxt −6.0%，只換量寬度的呼叫的上限是 −4.4% 和 −4.2%。
+
+**為什麼不採用**：實驗版量到的是 NewsSite-Next −2.2%、NewsSite-Nuxt −4.1%（各約 1.5 到 2 ms），其他 suite 沒有。換來的是一條照 taffy 內部現在的行為寫的規則（約 270 行，含兩個交叉檢查）：taffy 不回報盒子跟著什麼，所以每次加會讓大小跟著高度變的 layout 功能（`aspect-ratio`、垂直的書寫方向、grid 的改動）或更新 taffy 的 fork 時都要回來看；判斷漏了的後果是 release build 的尺寸錯，只有 debug build 的交叉檢查在測試踩到時抓得到。前兩段是「同樣的結果算得比較省」，這一段是多一份要一直跟著 taffy 維護的知識，效益不夠。
 
 ### 測試
 
 - 第 1 段是快取：debug build 的交叉檢查（存的值對現在的走法），加進 `docs/testing.md` 的清單；每種會讓內容伸出去或被裁掉的情況（裁切、layout containment、fixed、out-of-flow、行、空的盒子、`rtl`）要有走到的測試，跑 mutation test。
-- 其餘各段不改行為：既有的 `layout`、`paint`、`renderer` 測試、reftest、相關的 WPT 目錄（`css/css-overflow`、`css/cssom-view`、`css/css-flexbox`、`svg`）要一直通過；第 5 段的計數寫成測試守著次數。
+- 其餘各段不改行為：既有的 `layout`、`paint`、`renderer` 測試、reftest、相關的 WPT 目錄（`css/css-overflow`、`css/cssom-view`、`css/css-flexbox`、`svg`）要一直通過。
 - 量測：「已決定的事項」第 3 條。
 
 ### 分階段
 
 1. scrollable overflow 存在 fragment 上。
 2. 建 fragment 和釋放盒子。
-3. `lay_out_box` 的小事。
-4. SVG 的子樹（在第 5 段之後做：已決定的事項第 6 條）。
-5. 巢狀的 flexbox。
+3. `lay_out_box` 的小事：不採用。
+4. SVG 的子樹：做完量了再決定留不留（已決定的事項第 7 條）。
+5. 巢狀的 flexbox：不採用。
 
 每一段做完可以單獨 merge。順序照「原因清楚、範圍小」排，可能要動第三方 fork 的排在最後。
 
 ## 缺點
 
 - 每個 fragment 多一個欄位，建 fragment 時多算一次（原本沒有人問的 fragment 也算）。
-- 第 5 段可能要改 taffy 的 fork，fork 上多一個要維護的修改。
 - 五處加起來最多約 +15 ms 裡的十來 ms；JS（+63）和 DOM（+33）的差距更大，這份排在前面是因為原因集中、範圍清楚。
 
 ## 理由和其他做法
@@ -175,13 +180,15 @@ Chromium（2026-12-04 的 `main`）：
 
 5. （2026-12-07）巢狀的 flexbox 選 A：在 machopo 這一側，量大小時不看可用高度的盒子用同一個可用高度去查快取，不改 taffy 的 fork。不選「改 taffy，量 item 時不把可用高度傳下去」（B）：一樣要知道盒子看不看可用高度，而那只有 machopo 知道，fork 上多一個不好送上游的修改。不選「改 taffy，min-content 和 max-content 一趟算完」（C）：要動三個演算法的介面。先於 SVG 做：量到的上限比較大（NewsSite 兩個 suite 各約 −6% 到 −7%）。
 6. （2026-12-07）SVG 的子樹選 A：重抓照舊，重排時沿用和上一次相等的子樹，排在巢狀的 flexbox 之後做。不選「再加上只重抓變了的元素」（B）：要 DOM 那一側的 dirty 資訊，範圍大得多，多省的上限約 2 ms。把 SVG 元素做成各自的盒子留給另一份 RFC。排好的 SVG 節點改成共用（`Arc`）：沒變的子樹要被新舊兩棵結果共用，和 box fragment 沿用子節點是同一種情況。
+7. （2026-12-07）第 3 段和第 5 段不採用，直接做第 4 段，做完量了再決定第 4 段留不留。第 3 段（slider 的 thumb）量不到效益，程式還原、測試留著。第 5 段做過一版、沒有 commit：實驗版量到 NewsSite 兩個 suite −2.2% 和 −4.1%，但要多一條照 taffy 內部行為寫的規則，之後每次動 layout 或更新 taffy 都要跟著維護，漏了是 release build 的尺寸錯；效益不夠換這個負擔（第 5 段的「為什麼不採用」）。第 5、6 條裡「第 5 段先於第 4 段做」因此不再適用。
 
 ## 待決定
 
-沒有。
+第 4 段做完、量了之後：留不留。
 
 ## 之後的可能
 
+- **巢狀的 flexbox**（第 5 段沒有採用；要再做時）：(1) 做過的那一版沒放行 column 的高度：「全部」和「沒有」兩種可用高度在 taffy 的 flexbox 裡走同一條路，只有定值的不同，把「跟著可用高度」分成這兩層可以多放行 column（多兩個旗標；row 把「沒有」換成 item 的 `min-height`、「全部」換成 `max-height` 傳下去，所以要連 item 有沒有這兩個值一起看）。(2) taffy 的 block 量子節點寬度時傳的可用高度是「沒有」（`determine_content_based_container_width`），排版時是「全部」：改成一樣就少一種，是 fork 上一行的修改，不需要 machopo 這一側的規則，效益沒有量過。(3) 行內內容的盒子只量寬度、高度未知的結果不進 taffy 的快取（量出來高度是 0，被當成 margin 會穿過去的盒子，taffy 不快取這種結果）：每次重算，但內容的寬度是留著的，所以便宜；NewsSite 兩個 suite 各兩個 iteration 有 3696 次這樣的重複。
 - 每次 layout 之後找捲動容器（`renderer` 的 `scroll::container_nodes`）仍走過整棵 fragment tree，自己約 1.9 ms（取樣裡算在「其他」，不在 box layout）：fragment 上記「底下有沒有捲動容器」就能跳過沒有的子樹，和 `sticky_below` 同一種做法。
 - 建 box tree 的成本（`set_content`、`collect`、`walk_element`、`build_block`、`taffy_style`，合計約 9 ms）。
 - out-of-flow 的排版。
