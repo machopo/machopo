@@ -3240,6 +3240,50 @@ fn an_out_of_flow_box_is_where_its_parent_has_it() {
     set_style(&mut page, "after", "height: 100px");
 }
 
+/// Two out-of-flow boxes with parents of their own, laid out again by
+/// their containing block alone: each parent is made again with its box's
+/// new fragment (the harness checks the tree against one built from
+/// scratch).
+#[test]
+fn each_out_of_flow_boxs_parent_has_its_new_fragment() {
+    let mut page = Page::new(
+        "<style>.abs { position: absolute; width: 10px; height: 50% }
+           .parent { width: 10px; height: 10px }</style>
+         <div id=cb style='position: relative; width: 200px'>
+           <div id=p1 class=parent><div id=a1 class=abs></div></div>
+           <div id=p2 class=parent><div id=a2 class=abs></div></div>
+           <div id=after></div>
+         </div>",
+    );
+    // Taller for what comes after the parents, which aren't laid out again.
+    set_style(&mut page, "after", "height: 100px");
+    let view = page.view();
+    let fragments = fragments(&view, &page);
+    for (parent, abs) in [("p1", "a1"), ("p2", "a2")] {
+        assert_eq!(fragments[abs].size.height, 60.0);
+        let place = &fragments[parent].out_of_flow[0];
+        assert!(Arc::ptr_eq(&place.fragment, &fragments[abs]), "{abs}");
+    }
+}
+
+/// An out-of-flow box after a float in inline content is before the first
+/// in-flow child after it, and the float is none: with no in-flow child,
+/// before all the children.
+#[test]
+fn an_out_of_flow_box_after_a_float_is_before_the_in_flow_children() {
+    let page = Page::new(
+        "<div id=cb style='position: relative'><div id=parent>text
+           <span style='float: left'>F</span><span id=abs style='position: absolute'></span>
+         </div></div>",
+    );
+    let view = page.view();
+    let fragments = fragments(&view, &page);
+    let parent = &fragments["parent"];
+    assert_eq!(parent.children.len(), 1, "the float");
+    assert_eq!(parent.out_of_flow.len(), 1);
+    assert_eq!(parent.out_of_flow[0].before, 0);
+}
+
 /// A box that stops being the containing block of a fixed box in it (its
 /// `transform` gone), which another out-of-flow box beside it is then laid
 /// out with: each is where its parent has it with the fragment made last

@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
-| 2. 建 fragment 和釋放盒子 | | |
+| 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
 | 3. `lay_out_box` 的小事 | | |
 | 4. SVG 的子樹（開始前單獨確認） | | |
 | 5. 巢狀的 flexbox：先量次數，再決定 | | |
@@ -19,6 +19,7 @@
 | 文件的大小和 scrollable overflow 從 fragment 上存的範圍來：深層的盒子、行（在它的盒子裡的位置上）、沒有面積的盒子、裁切、layout containment、fixed、反向的軸 | `cargo test -p layout --test it block:: contain:: position::` |
 | fragment 沿用時範圍跟著盒子移動，深處長大時一路往上反映 | `cargo test -p layout --test it update::a_kept_fragments_reach_moves_with_its_box` |
 | debug build 的交叉檢查：容許捨入、抓得到漏掉的盒子 | `cargo test -p layout --lib reach_tests` |
+| fragment 的子節點的順序和 out-of-flow 盒子的位置：float 在 in-flow 之後且不算進位置、直接在 table 裡的 column 沒有 fragment、每個 out-of-flow 盒子的 parent 都拿到它的新 fragment | `cargo test -p layout --test it update::each_out_of_flow_boxs_parent_has_its_new_fragment update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children tables::columns_give_widths` |
 
 ## 做過的檢查
 
@@ -84,3 +85,15 @@ blink-perf `layout/` 挑的十頁（這份 RFC 每一段都量這十頁；`bench
 | `subtree-detaching.html` | ms | 83.6 | 83.6 | −0.1% |
 
 這些頁每次只改一小塊，原本的走法在裁切的盒子就停，所以沒有什麼可省；持平是預期的。**慢了的一頁**（`flexbox-nested-rows-and-columns-auto-overflow.html`，25 層每層都裁切的 flexbox，三輪都一致）：兩個版本各取樣一次（`perf record`，16141 對 15543 runs/s，重現）。照函式比每次 run 的時間：`scrollable_overflow` 加 `extend_overflow` 0.50 → 0.08 µs，`BoxTree::fragment` 3.53 → 3.41 µs；多出來的在這一步沒有改到的函式：taffy 的 `compute_flexbox_layout` 13.7 → 15.0 µs、`BoxTree::compute_box` 5.0 → 5.8 µs、`lay_out_box` 8.8 → 9.5 µs。這三個函式佔的指令數比例兩邊一樣（26.7% 對 26.8%、8.76% 對 8.80%、13.8% 對 14.3%），變的是每個指令花的 cycle。看起來是 build 的程式碼排列不同造成的，不是多做了事；沒有進一步證實（要換一種排列再編一次），之後各段量這一頁時看它會不會自己回來。
+
+### 第 2 段：建 fragment 和釋放盒子（2026-12-07）
+
+Linux x86_64（Fedora 45）。
+
+**開始前從取樣看到的**（開始前的那一次取樣，20 個 suite 合計）：`BoxTree::release` 連同它底下的是 5.1 ms：自己 1.9、搬 `LayoutBox`（memmove）0.9、解構舊的盒子 0.8、`forget_texts` 0.6、把 layout view 的樣式轉成 taffy 的 0.45、`mi_free` 0.4；全部來自 `update_document`。`BoxTree::fragment` 自己 5.2 ms，照 inline 進去的函式分：拿沿用的子 fragment 的計數 27%、樣式的計數 15%、三個暫時的陣列 22%、`out_of_flow_places` 6%、放掉舊的 fragment 8%。
+
+**新的測試**：`update::each_out_of_flow_boxs_parent_has_its_new_fragment`（兩個 out-of-flow 盒子各有自己的 parent，containing block 變高、parent 沒有重排：兩個 parent 都拿到新的 fragment）、`update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children`（inline 內容裡 float 之後的 out-of-flow 盒子，位置不把 float 算進去）、`tables::columns_give_widths` 加一例（`display: table-column` 直接放在 table 裡、沒有 column group：照樣給寬度、沒有 fragment；HTML 的 `<col>` parser 會包進 `<colgroup>`，原本的例子走不到這裡）。
+
+**mutation test**（`mutants-2.toml`，10 條，`cargo test -p layout -p paint`，同樣的記憶體限制）：第一次 7 條抓到、3 條沒抓到，都是改寫前就沒有測試守的行為，各補了上面的一個測試後重跑都抓到：out-of-flow 的位置對著整個陣列算（float 也算進去）、table 的 column 有 fragment（另外確認過整個條件拿掉會被抓到）、只先做第一個 out-of-flow 盒子的 fragment。抓到的 7 條：float 也排進 in-flow、沒有 float、out-of-flow 盒子不排進子節點、位置都算在最前面、out-of-flow 的子節點留在原地、out-of-flow 盒子的 fragment 不先做、釋放的盒子留在位子上。`LayoutBox::vacant` 的內容沒有弄壞：它和原本填的空盒子只差 taffy 的樣式和樣式指標，沒有人讀空位子的這兩樣。
+
+**跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 519；`paint` 10 和 314；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt css/css-position css/css-tables css/css-flexbox css/css-lists css/css-overflow`（1154 個測試，沒有非預期）。

@@ -32,7 +32,7 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 2. **巢狀的 flexbox**（NewsSite 兩個 suite，`compute_flexbox_layout` 連同它底下的合計 21.7 ms，自己 6.0 ms）。取樣的堆疊裡 flex container 巢狀到 11 層，最多的樣本在第 7、8 層。flexbox 的演算法要先量每個 item 的大小再排，巢狀時沒有快取就是每多一層多排一倍；taffy 有每個節點的快取，但實際每個 container 在一次更新裡被算了幾次、快取中了多少，沒有量過（之前只知道「NewsSite 的 flex item 在兩個寬度各排一次」）。自己的 6 ms 幾乎都在 `compute_preliminary` 裡零散的小函式（`is_row`、`is_out_of_flow`、`determine_flex_base_size`），沒有單一的熱點，所以看起來是次數的問題。Blink 的 `FlexLayoutAlgorithm` 靠每個盒子的 `LayoutResult` 快取和 min/max 寬度的快取避開重排。
 
-3. **建 fragment 和釋放盒子時的複製和計數**（`BoxTree::fragment` 5.2 ms、`BoxTree::release` 4.1 ms，每個 suite 都付）。`fragment` 自己的樣本裡 27% 在複製整個 `BoxFragment`、15% 在複製樣式的指標（原子的加一）；`release` 有一半是樣式指標的加一和減一。
+3. **建 fragment 和釋放盒子時的計數和配置**（`BoxTree::fragment` 5.2 ms、`BoxTree::release` 連同它底下的 5.1 ms，每個 suite 都付）。`fragment` 自己的樣本裡 27% 是拿沿用的子 fragment（`Arc<BoxFragment>` 的計數加一；草稿時誤讀成複製整個 `BoxFragment`，不是）、15% 是樣式指標的加一、22% 在建幾個暫時的陣列；`release` 每釋放一個盒子就用 layout view 的樣式建一個完整的 `LayoutBox` 填位子（樣式轉成 taffy 的、layout view 的樣式指標加一），自己的樣本有一半是樣式指標的加一和減一。
 
 4. **`lay_out_box` 裡每個盒子都付的小事**（3.8 ms）。自己的樣本裡 20% 是 `place_slider_thumbs`（只有 slider 需要）、15% 是 `order_children`（只有用了 `order` 的 flex 和 grid 需要）、14% 是 `compute_content`。
 
@@ -91,7 +91,11 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 ### 第 2 段：建 fragment 和釋放盒子
 
-查 `BoxTree::fragment` 為什麼複製整個 `BoxFragment`（看起來是從快取拿出來之後為了改位移而複製），以及樣式的指標在建和釋放時各被複製幾次。開始前列選項。
+沒有要選的大做法（2026-12-07 開始前看過：改的都在兩個函式裡面，介面和資料結構不變），照最單純的做：
+
+- **釋放盒子**（`BoxTree::release`）：空出來的位子填 `LayoutBox::vacant`，不是 `LayoutBox::new`：沒有人排它，所以樣式不轉成 taffy 的（`taffy::Style::DEFAULT`）；它的樣式是樹自己留的一份（`BoxTree::vacant_style`），不是 layout view 的。layout view 的樣式也是 fragment 的樣式，compositor 那一側拿著 fragment，計數是別的 thread 也會動的；樹自己的那一份只有 main thread 動。
+- **建 fragment**（`BoxTree::fragment`）：子節點的順序（in-flow、inline formatting context 的 float、它是 containing block 的 out-of-flow 盒子）排進一個陣列，不再經過 partition 的兩個、串起來的一個和複製的 `absolute`；`FragmentLink` 的陣列先留好大小。五次配置變兩次。
+- **不動的**：拿沿用的子 fragment 和樣式時的計數加一（合計約 2.2 ms）。fragment 是不可變、共用子節點的樹，parent 重建就要再拿一次每個子節點；要省得改 fragment 怎麼擁有它的子節點和樣式，不在這份的範圍。
 
 ### 第 3 段：`lay_out_box` 的小事
 

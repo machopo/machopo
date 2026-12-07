@@ -166,6 +166,11 @@ pub struct BoxTree {
     boxes: Vec<LayoutBox>,
     /// Indexes in `boxes` no longer in the tree, for the next new boxes.
     unused: Vec<usize>,
+    /// The style of the boxes at the `unused` indexes: one of the tree's
+    /// own, so that releasing a box counts a reference no other thread
+    /// counts on (the layout view's is the fragments' too, which the
+    /// compositor's side holds).
+    vacant_style: Arc<ComputedStyle>,
     /// Each element's box, block-level or an atomic inline (Blink's
     /// `Node::GetLayoutObject`): what an update keeps or changes in place.
     elements: NodeIdHashMap<usize>,
@@ -357,11 +362,30 @@ impl LayoutBox {
         calcs: &CalcValues,
     ) -> Self {
         let taffy_style = role_taffy_style(&style, role, calcs);
+        let block_item_style = block_item_style(&style, &taffy_style);
+        Self::with_taffy_style(node, role, style, taffy_style, block_item_style)
+    }
+
+    /// What an index no longer in the tree holds until a new box takes it:
+    /// nothing of the box that was there. Nothing lays it out, so its
+    /// style is not made taffy's; `style` is the tree's own for these
+    /// ([`BoxTree::vacant_style`]).
+    fn vacant(style: Arc<ComputedStyle>) -> Self {
+        Self::with_taffy_style(None, BoxRole::Other, style, taffy::Style::DEFAULT, None)
+    }
+
+    fn with_taffy_style(
+        node: Option<NodeId>,
+        role: BoxRole,
+        style: Arc<ComputedStyle>,
+        taffy_style: taffy::Style,
+        block_item_style: Option<Box<taffy::Style>>,
+    ) -> Self {
         Self {
             node,
             pseudo: None,
             role,
-            block_item_style: block_item_style(&style, &taffy_style),
+            block_item_style,
             taffy_style,
             style,
             children: Vec::new(),
@@ -1032,6 +1056,7 @@ impl BoxTree {
                 &calcs,
             )],
             unused: Vec::new(),
+            vacant_style: Arc::new(ComputedStyle::initial()),
             elements: NodeIdHashMap::default(),
             texts: NodeIdHashMap::default(),
             inlines: BTreeSet::new(),
@@ -1197,14 +1222,9 @@ impl BoxTree {
 
     /// Box `index` and its descendants are no longer in the tree.
     fn release(&mut self, index: usize) {
-        let empty = LayoutBox::new(
-            None,
-            BoxRole::Other,
-            self.boxes[LAYOUT_VIEW].style.clone(),
-            &self.calcs,
-        );
         self.forget_texts(index);
-        let b = std::mem::replace(&mut self.boxes[index], empty);
+        let vacant = LayoutBox::vacant(self.vacant_style.clone());
+        let b = std::mem::replace(&mut self.boxes[index], vacant);
         // Its element may have a new box already.
         if let Some(node) = b.node
             && self.elements.get(&node) == Some(&index)
@@ -1570,7 +1590,11 @@ impl BoxTree {
         // them where they are in tree order, so those are made again with
         // a new one.
         let index = usize::from(id);
-        for child in self.boxes[index].absolute.clone() {
+        // By index: making a fragment changes no box's list of these.
+        for i in 0..self.boxes[index].absolute.len() {
+            let Some(&child) = self.boxes[index].absolute.get(i) else {
+                break;
+            };
             let child = usize::from(child);
             let anew = self.boxes[child].needs_fragment || self.boxes[child].fragment.is_none();
             self.fragment(child.into());
@@ -1594,40 +1618,42 @@ impl BoxTree {
         // containing block's). An inline formatting context's floats come
         // after its atomic inlines, which its lines refer to by their index.
         // A table's columns have no fragments.
-        let inline = self.boxes[usize::from(id)].inline.is_some();
-        let (floats, in_flow): (Vec<taffy::NodeId>, Vec<taffy::NodeId>) = self
-            .layout_children(usize::from(id))
-            .iter()
-            .copied()
-            .filter(|&child| {
-                let style = &self.boxes[usize::from(child)].style;
-                !style.is_out_of_flow()
-                    && !matches!(
-                        table::TablePart::of(style.display),
-                        Some(table::TablePart::ColumnGroup | table::TablePart::Column)
-                    )
-            })
-            .partition(|&child| {
-                inline && self.boxes[usize::from(child)].style.float != Float::None
+        let inline = self.boxes[index].inline.is_some();
+        let listed = |b: &LayoutBox| {
+            !b.style.is_out_of_flow()
+                && !matches!(
+                    table::TablePart::of(b.style.display),
+                    Some(table::TablePart::ColumnGroup | table::TablePart::Column)
+                )
+        };
+        let floats = |b: &LayoutBox| inline && b.style.float != Float::None;
+        let layout_children = self.layout_children(index);
+        let absolute = &self.boxes[index].absolute;
+        let mut order: Vec<taffy::NodeId> =
+            Vec::with_capacity(layout_children.len().saturating_add(absolute.len()));
+        order.extend(layout_children.iter().copied().filter(|&child| {
+            let b = &self.boxes[usize::from(child)];
+            listed(b) && !floats(b)
+        }));
+        let in_flow = order.len();
+        if inline {
+            order.extend(layout_children.iter().copied().filter(|&child| {
+                let b = &self.boxes[usize::from(child)];
+                listed(b) && floats(b)
+            }));
+        }
+        order.extend(absolute.iter().copied());
+        let out_of_flow = self.out_of_flow_places(index, order.get(..in_flow).unwrap_or(&[]));
+        // And room for the marker.
+        let mut children: Vec<FragmentLink> = Vec::with_capacity(order.len().saturating_add(1));
+        for (at, child) in order.into_iter().enumerate() {
+            self.boxes[usize::from(child)].link = child_link(index, at);
+            let location = self.boxes[usize::from(child)].layout.location;
+            children.push(FragmentLink {
+                offset: PointF::new(location.x, location.y),
+                fragment: self.fragment(child),
             });
-        let out_of_flow = self.out_of_flow_places(index, &in_flow);
-        let children: Vec<taffy::NodeId> = in_flow
-            .into_iter()
-            .chain(floats)
-            .chain(self.boxes[usize::from(id)].absolute.iter().copied())
-            .collect();
-        let mut children: Vec<FragmentLink> = children
-            .into_iter()
-            .enumerate()
-            .map(|(at, child)| {
-                self.boxes[usize::from(child)].link = child_link(index, at);
-                let location = self.boxes[usize::from(child)].layout.location;
-                FragmentLink {
-                    offset: PointF::new(location.x, location.y),
-                    fragment: self.fragment(child),
-                }
-            })
-            .collect();
+        }
         // Last, so as not to move the atomic inlines' indexes the lines
         // refer to. With lines of its own, painted and hit with the first
         // as its first atomic inline (only the line places its children),

@@ -911,7 +911,10 @@ fn columns_give_widths() {
          <table id=t4><col span=3><col span=2 style='width: 0'><tr><td id=d1>X</td></tr></table>
          <table id=t5><col style='width: 50%'><tr><td>X</td><td>XXX</td></tr></table>
          <table><col style='min-width: 100px'><tr><td id=e1>X</td></tr></table>
-         <div id=out><col id=lone style='width: 100px'></div>"
+         <div id=out><col id=lone style='width: 100px'></div>
+         <div id=t6 style='display: table'><div id=bare style='display: table-column;
+           width: 70px'></div><div style='display: table-row'><div id=g1
+           style='display: table-cell'></div></div></div>"
     ));
     let widths = |ids: &[&str]| -> Vec<f32> { ids.iter().map(|id| laid.rect(id).width).collect() };
     assert_eq!(widths(&["a1", "a2", "a3", "t1"]), [50.0, 40.0, 30.0, 120.0]);
@@ -925,6 +928,10 @@ fn columns_give_widths() {
     assert_eq!(laid.rect("t5").width, 120.0);
     assert_eq!(laid.rect("e1").width, 100.0);
     assert!(!laid.rects.contains_key("c50") && !laid.rects.contains_key("lone"));
+    // A column with no column group around it (the parser puts a `<col>`
+    // in one): no fragment either.
+    assert_eq!(widths(&["g1", "t6"]), [70.0, 70.0]);
+    assert!(!laid.rects.contains_key("bare"));
     assert_eq!(laid.rect("out").height, 0.0);
 }
 

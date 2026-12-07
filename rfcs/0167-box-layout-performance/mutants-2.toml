@@ -1,0 +1,101 @@
+# Stage 2: a fragment's children from one list, and the vacant box.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "layout", "-p", "paint"]
+timeout = 900
+
+[[mutant]]
+name = "an inline formatting context's floats among the in-flow children"
+file = "crates/layout/src/lib.rs"
+from = '''            listed(b) && !floats(b)'''
+to = '''            listed(b)'''
+
+[[mutant]]
+name = "no floats"
+file = "crates/layout/src/lib.rs"
+from = '''        let in_flow = order.len();
+        if inline {'''
+to = '''        let in_flow = order.len();
+        if false {'''
+
+[[mutant]]
+name = "floats before the in-flow children are counted"
+file = "crates/layout/src/lib.rs"
+from = '''            listed(b) && floats(b)
+            }));
+        }
+        order.extend(absolute.iter().copied());
+        let out_of_flow = self.out_of_flow_places(index, order.get(..in_flow).unwrap_or(&[]));'''
+to = '''            listed(b) && floats(b)
+            }));
+        }
+        order.extend(absolute.iter().copied());
+        let out_of_flow = self.out_of_flow_places(index, &order);'''
+
+[[mutant]]
+name = "no out-of-flow boxes among the children"
+file = "crates/layout/src/lib.rs"
+from = '''        order.extend(absolute.iter().copied());'''
+to = '''        order.extend(absolute.iter().copied().take(0));'''
+
+[[mutant]]
+name = "out-of-flow places before no in-flow child"
+file = "crates/layout/src/lib.rs"
+from = '''order.get(..in_flow).unwrap_or(&[]));'''
+to = '''order.get(..0).unwrap_or(&[]));'''
+
+[[mutant]]
+name = "a table's columns have fragments"
+file = "crates/layout/src/lib.rs"
+from = '''            !b.style.is_out_of_flow()
+                && !matches!(
+                    table::TablePart::of(b.style.display),
+                    Some(table::TablePart::ColumnGroup | table::TablePart::Column)
+                )
+        };
+        let floats ='''
+to = '''            !b.style.is_out_of_flow()
+                && !matches!(
+                    table::TablePart::of(b.style.display),
+                    Some(table::TablePart::ColumnGroup)
+                )
+        };
+        let floats ='''
+
+[[mutant]]
+name = "out-of-flow children listed where they are"
+file = "crates/layout/src/lib.rs"
+from = '''            !b.style.is_out_of_flow()
+                && !matches!(
+                    table::TablePart::of(b.style.display),
+                    Some(table::TablePart::ColumnGroup | table::TablePart::Column)
+                )
+        };
+        let floats ='''
+to = '''            true
+                && !matches!(
+                    table::TablePart::of(b.style.display),
+                    Some(table::TablePart::ColumnGroup | table::TablePart::Column)
+                )
+        };
+        let floats ='''
+
+[[mutant]]
+name = "the out-of-flow boxes' fragments not made first"
+file = "crates/layout/src/lib.rs"
+from = '''        for i in 0..self.boxes[index].absolute.len() {'''
+to = '''        for i in 0..0 {'''
+
+[[mutant]]
+name = "only the first out-of-flow box's fragment made first"
+file = "crates/layout/src/lib.rs"
+from = '''            let Some(&child) = self.boxes[index].absolute.get(i) else {
+                break;
+            };'''
+to = '''            let Some(&child) = self.boxes[index].absolute.get(i.min(0)) else {
+                break;
+            };'''
+
+[[mutant]]
+name = "a released box keeps its place"
+file = "crates/layout/src/lib.rs"
+from = '''        let b = std::mem::replace(&mut self.boxes[index], vacant);'''
+to = '''        let b = std::mem::replace(&mut self.boxes[index], vacant); let _ = &b; let b = LayoutBox::vacant(self.vacant_style.clone());'''
