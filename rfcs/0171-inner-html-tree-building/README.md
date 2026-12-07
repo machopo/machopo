@@ -56,14 +56,15 @@ machopo 的「解析加建樹」拆開（`html::fast_path::scan` 316，`html::fa
 
 ### 第 1 段：fragment 裡只接指標，名稱用編號傳
 
-1. **只接指標的 append**（Blink 的 `ContainerNode::ParserAppendChildInDocumentFragment`）：`parent` 在 fast path 剛建、還沒有人看得到的樹裡，`child` 是剛建的節點（沒有 parent，同一份文件）。只寫 parent 和 sibling 的指標、把 `child` 的 bloom 加到 `parent`，不跑 `remove`、`adopt`、`inserted`。
+1. **只接指標的 append**（Blink 的 `ContainerNode::ParserAppendChildInDocumentFragment`）：`parent` 在 fast path 剛建、還沒有人看得到的樹裡，`child` 是剛建的節點（沒有 parent，同一份文件）。只寫 parent 和 sibling 的指標、把 `child` 的 bloom 加到 `parent`、算 `child` 這棵子樹的方向，不跑 `remove`、`adopt`、`inserted`。方向不能留到接上目標時才算（2026-12-07 實作時發現）：每個元素存著照父節點算出來的方向，之後往下更新時遇到自己沒變的元素就停，子樹接上目標時頂層的元素沒變，底下沒算過的就一直是錯的。沒有 `dir` 的頁面這一步只讀一個旗標。
 2. **由下往上接**（Blink 的 `ParseChildren`）：`build` 在 `Event::End`（void 元素和文字是當下）才把節點接到它的父節點，這時它的子樹已經完整，bloom 只要加到父節點一次，不用往祖先走。兄弟的順序不變。
 3. **子節點有步驟的父節點**：fast path 現在收的元素（`fast_path::is_known`）沒有「子節點變了自己要做事」的（`<select>`、`<textarea>`、`<picture>` 都不收），所以每個父節點都能只接指標。debug build 檢查建出來的父節點沒有 `CHILDREN_HOOKS`；之後 fast path 收進這種元素時，它的子節點要用一般的 `insert`。
-4. **誰來跑 `inserted`**：
-   - 馬上要搬走的（`innerHTML`、`outerHTML`、`insertAdjacentHTML`）：fragment 標成「子節點還沒登記」，`replace_all`、`insert`、`replace_with_new` 遇到這種 fragment，拿子節點時只拆指標（不跑 `removed`：沒有登記過的東西），接上目標照舊走 `link` 和 `inserted`，那裡本來就走整棵子樹（表單的 owner、connected 的步驟、方向）。
-   - 要留著的（`createContextualFragment`、template 的內容以外直接交給 script 的 fragment）：建完之後對每個頂層的子節點跑一次 `inserted`，旗標清掉（Blink 的 `ParserFinishedBuildingDocumentFragment` 的 `kNotify`）。
+4. **誰來跑 `inserted`**：parser 交出來的 fragment 是另一個型別（`dom::NewFragment`），記著它的子節點登記過沒有（fast path 建的沒有，完整的 parser 建的有）。它不是節點，交不到 script 手上；只有下面幾個函式收它：
+   - 馬上要搬走的（`innerHTML`、`outerHTML`、`insertAdjacentHTML`）：`replace_all_new`、`replace_with_new`、`pre_insert_new`。子節點沒登記過時，拿子節點只拆指標（不跑 `removed`：沒有登記過的東西），接上目標照舊走 `link` 和 `inserted`，那裡本來就走整棵子樹（表單的 owner、connected 的步驟）。
+   - 要留著的（`createContextualFragment`）：`finish_new_fragment` 對每個頂層的子節點跑一次 `inserted`，交回一般的 fragment（Blink 的 `ParserFinishedBuildingDocumentFragment` 的 `kNotify`）。`setHTMLUnsafe` 要認 declarative shadow root，不走 fast path，照舊拿一般的 fragment。
    - `DOMParser` 的整份文件：頂層的子節點用一般的 `insert` 接到 `<body>`。
-   旗標只活在一個 DOM operation 裡，operation 結束時沒有 fragment 帶著它（debug build 檢查）。
+
+   原本的設計是在 fragment 上放一個旗標、debug build 檢查 operation 結束時沒有 fragment 帶著它。改成型別（2026-12-07 實作時）：節點的旗標位元已經用滿，而且型別讓「沒登記的 fragment 不會被當成一般的 fragment」在編譯時就成立，一般的 `insert` 不用多一個判斷。
 5. **`scan` 傳名稱的編號**（Firefox 的 token 帶 tag 的索引和已知屬性名稱）：`scan` 本來就要判斷名稱認不認得，改成查一次 `names` 的固定表、用編號判斷（認得、void），`Event::Start` 和屬性帶編號，`build` 不再從字串查。
 
 預估：插入 fragment 226 → 約 50，從 fragment 拿出來 45 → 約 10，名稱 69 → 約 20，合計少約 250 個樣本（每個 iteration 約 10 ms，幾乎都在 TodoMVC-jQuery），到 1300 上下，也就是和沒有 PGO 的 Blink 持平。到 1000 要靠後面的段。
@@ -82,7 +83,7 @@ machopo 的「解析加建樹」拆開（`html::fast_path::scan` 316，`html::fa
 
 ### 測試
 
-- debug build 的交叉檢查：fast path 的樹已經和完整的 parser 的樹比對（`same_tree`）；加上比對插入之後看得到的狀態（表單的 owner、option 的 selectedness、textarea 的值、方向、connected）。
+- debug build 的交叉檢查：fast path 的樹已經和完整的 parser 的樹比對（`same_tree`）；加上比對每個元素的方向（只接指標時唯一要算的）。插入之後看得到的狀態（表單的 owner、radio group、disabled、connected、id）在 `dom` 的單元測試裡拿只接指標建的和一般插入建的比：交叉檢查那時 fragment 還沒接上目標，接上之後也沒有第二個目標可以比。
 - `html`、`dom`、`dom_api`、`dom_js` 的 `markup` 測試；WPT 的 `domparsing/`、`html/syntax/parsing/` 和表單相關目錄裡已經在清單上的。
 - 新的單元測試：只接指標的樹接上目標後，表單的 owner、radio group、select、`dir=auto`、id 表、MutationObserver 的紀錄和一般插入建的一樣；留著的 fragment 也一樣。
 - mutation test：漏接一個指標、拆指標沒拆乾淨、留著的 fragment 沒跑 `inserted`、有子節點步驟的父節點也只接指標，各要有測試失敗。

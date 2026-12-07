@@ -6,7 +6,7 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. fragment 裡只接指標、名稱用編號傳 | 還沒開始 | |
+| 1. fragment 裡只接指標、名稱用編號傳 | 進行中：只接指標做完，名稱的編號和量測還沒 | |
 | 2. 屬性的存法 | 還沒開始（選項在開始前列） | |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
@@ -17,8 +17,35 @@
 | --- | --- |
 | 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000 |
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
+| 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
 
 ## 做過的檢查
+
+### 第 1 段：只接指標（2026-12-07）
+
+做了什麼：`dom` 的 `append_new`（只寫指標、bloom、方向）和 `NewFragment`（`replace_all_new`、`replace_with_new`、`pre_insert_new`、`finish_new_fragment`）；`html` 的 `build` 由下往上接，fast path 交出 `NewFragment`；`dom_api` 的 `innerHTML`、`outerHTML`、`insertAdjacentHTML` 把它直接搬進目標，`createContextualFragment` 拿補跑過的。
+
+實作時和草稿不同的兩處（都改進「詳細設計」了）：fragment 上的旗標改成型別；方向在接指標時就算。
+
+測試抓到的一個錯：由下往上接之後，到輸入結尾還開著的元素（`<b>A<cite>B<div>C`，html5lib 的 `tests1.dat` 第 59 筆）沒有接上，`scan` 收這種輸入、沒有對應的 `End`。`build` 在事件走完之後把還開著的由內往外接上；補了 `fast_path::nodes_are_nested_in_the_inputs_order`。
+
+測試：`cargo test -p dom -p html -p dom_api -p dom_js -p style -p layout -p paint` 通過（`dom` 305 個、`html` 51 個、`dom_api` 238 個）；`sanity.py` 的七項通過；`cargo clippy -p dom -p html -p dom_api --all-targets -- -D warnings` 通過。
+
+WPT（`python3 scripts/test.py wpt domparsing/ html/syntax/parsing/ dom/nodes/ dom/ranges/ html/semantics/forms/`，清單上的 807 個測試）：1 個非預期，`domparsing/parsed-document-origin.window.html` 的「Document.parseHTMLUnsafe()」（`doc.domain` 是空的）。把這一段的改動 stash 起來再跑也一樣失敗，和這一段無關（`parseHTMLUnsafe` 的文件沒有 origin；它不走 fast path）；沒有在這份 RFC 裡修。
+
+mutation test（`mutants-1.toml`，18 條，測試指令 `cargo test -q -p dom -p html -p dom_api`，在 16 GB 的 cgroup 裡）：17 條抓到，1 條等價。
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| `append_new` 不寫 parent、不寫往後的連結、不寫往前的連結、不接環、不加 bloom、不算方向（6 條） | 抓到（`new_fragment::appended_nodes_are_linked_as_inserted_ones`、`replacing_all_with_appended_nodes_registers_them`，`fast_path::a_dir_reaches_the_elements_under_it`，debug 的交叉檢查） |
+| `finish_new_fragment` 不跑 `inserted` | 抓到（`new_fragment::finishing_runs_the_insertion_steps_of_appended_nodes`） |
+| 一般的 fragment 也當成沒登記的（只拆指標） | 第一輪沒抓到；補了 `new_fragment::an_ordinary_fragments_children_are_removed_from_it`（live range、`childNodes`），抓到 |
+| 拿出來的子節點留著 parent、留著往後的連結（2 條） | 第一輪沒抓到（`link` 三個指標都重寫）；在 `link` 加了 debug 的檢查（要接的節點不在任何樹裡），抓到 |
+| fragment 留著它的子節點 | 抓到 |
+| `pre_insert_new` 不檢查 | 第一輪沒抓到；補了 `new_fragment::a_new_fragments_insertion_is_checked`，抓到 |
+| `replace_with_new` 不插入 | 抓到 |
+| `build`：元素在 `End` 不接、到結尾還開著的丟掉、void 元素不接、整份文件的節點對連上文件的 `<body>` 只接指標（4 條） | 抓到（html5lib 的 tree construction、`fast_path` 的測試、`append_new` 的 debug 檢查） |
+| 交給 script 的 fragment 不補跑（`parse_fragment_in`） | 等價：fast path 認得的元素在沒連上文件的樹裡沒有插入的步驟要跑。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」，寫明收進 `<form>` 這類元素時要補測試 |
 
 ### 開始前的取樣（2026-12-07，Linux，machopo `ee4f24c0`）
 

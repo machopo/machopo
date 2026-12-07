@@ -367,6 +367,10 @@
 
 弄壞之後行為完全一樣，記在這裡免得重複追查。
 
+**parser 的 fast path 建的、交給 script 的 fragment 補跑插入的步驟（`html` 的 `parse_fragment_in` 呼叫 `dom` 的 `finish_new_fragment`）**
+
+- 不呼叫時看不出：fast path 認得的元素裡，沒有在沒連上文件的樹裡插入時有事要做的（沒有 `<form>`、`<fieldset>`、`<select>`、`<picture>`；radio group 連上文件才算），方向在接指標時已經算了。`finish_new_fragment` 自己有測試（`dom` 的 `new_fragment::finishing_runs_the_insertion_steps_of_appended_nodes`，手建的 form）；fast path 收進這類元素時不再等價，那時補 `html` 的測試。
+
 **Viz 把只平移到整數像素、和來源一樣大的 texture quad 從雙線性降成最近點（`viz` 的 `wgpu_renderer.rs` 的 `filter_has_no_effect`）**
 
 - 拿掉這個判斷、一律照 quad 要的雙線性取樣時畫出來的一樣：1:1 對齊時每個像素的中心正好在一個 texel 的中心，雙線性取到的就是那個 texel。留著是照 Skia 的 `FilterAndMipmapHaveNoEffect`，不讓浮點數的誤差混進鄰居的一點顏色；判斷本身有單元測試（`filtering_has_no_effect_only_one_to_one_on_whole_pixels`），反過來（一律最近點）有像素測試抓到。

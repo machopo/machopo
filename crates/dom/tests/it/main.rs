@@ -29,6 +29,7 @@ mod link_sheets;
 mod message_ports;
 mod mutation;
 mod names;
+mod new_fragment;
 mod page;
 mod probes;
 mod resize;

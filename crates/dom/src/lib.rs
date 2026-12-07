@@ -819,6 +819,46 @@ pub struct AttributeData {
     pub value: DomString,
 }
 
+/// A fragment a parser just made, which nothing else has seen: what its
+/// children's move into a tree takes (`Cx::replace_all_new`,
+/// `Cx::replace_with_new`, `Cx::pre_insert_new`), or what becomes an
+/// ordinary fragment (`Cx::finish_new_fragment`). One built with
+/// `Cx::append_new` has had none of an insertion's steps run for its nodes
+/// (Blink's `ParserAppendChildInDocumentFragment`): they run as its
+/// children reach their parent, whose insertion walks their subtrees
+/// anyway, or as it is finished. Only those take it, so no node of it is
+/// read before then.
+#[derive(Clone, Copy)]
+pub struct NewFragment<'gc> {
+    node: NodeRef<'gc>,
+    /// Built with `append_new`: no step of an insertion has run.
+    unregistered: bool,
+}
+
+impl<'gc> NewFragment<'gc> {
+    /// `fragment`, new, its nodes put in it with `Cx::insert`.
+    pub fn inserted(fragment: NodeRef<'gc>) -> Self {
+        Self {
+            node: fragment,
+            unregistered: false,
+        }
+    }
+
+    /// `fragment`, new, its nodes put in it with `Cx::append_new` only.
+    pub fn appended(fragment: NodeRef<'gc>) -> Self {
+        Self {
+            node: fragment,
+            unregistered: true,
+        }
+    }
+
+    /// The fragment, to look at its tree (not to insert: the `Cx` methods
+    /// that take `self` do).
+    pub fn node(self) -> NodeRef<'gc> {
+        self.node
+    }
+}
+
 /// `Node::scope`'s bits under which a change of the node's children has
 /// more to do (`Cx::children_changed`): one read on every insertion and
 /// removal.
@@ -2127,6 +2167,19 @@ impl<'gc> Cx<'_, 'gc> {
         Ok(node)
     }
 
+    /// `pre_insert` of a fragment a parser just made
+    /// (`insertAdjacentHTML`'s).
+    pub fn pre_insert_new(
+        &self,
+        parent: NodeRef<'gc>,
+        new: NewFragment<'gc>,
+        child: Option<NodeRef<'gc>>,
+    ) -> Result<(), DomError> {
+        self.ensure_pre_insertion_validity(parent, new.node, child)?;
+        self.insert_moving(parent, new.node, child, true, new.unregistered);
+        Ok(())
+    }
+
     /// `appendChild`: `pre_insert` last.
     pub fn append_child(
         &self,
@@ -2262,6 +2315,62 @@ impl<'gc> Cx<'_, 'gc> {
         self.insert_noting(parent, node, child, true);
     }
 
+    /// `node`, new (no parent, no shadow tree's, `parent`'s document's),
+    /// put last in the children of `parent`, which is in a tree a parser
+    /// is making and nothing else has seen: the pointers and the subtree
+    /// bloom only (Blink's `ContainerNode::
+    /// ParserAppendChildInDocumentFragment`). An insertion's steps wait
+    /// for the tree's root to be inserted (`insert`, a `NewFragment`'s
+    /// move), which walks the subtree; but what each element caches of
+    /// its parent's (its directionality) is worked out here, as later
+    /// changes above stop at an element whose own doesn't change.
+    pub fn append_new(&self, parent: NodeRef<'gc>, node: NodeRef<'gc>) {
+        debug_assert!(
+            node.parent.is_null()
+                && node.scope.get() & shadow::IN_SHADOW_TREE == 0
+                && Gc::ptr_eq(self.document_of(node), self.document_of(parent)),
+            "a new node of the parent's document"
+        );
+        debug_assert!(
+            !self.is_connected(parent) && parent.scope.get() & CHILDREN_HOOKS == 0,
+            "a parent in a tree being made, with no steps for its children"
+        );
+        let last = self.last_child(parent);
+        node.parent.set(self.gc, Some(parent));
+        match last {
+            Some(last) => {
+                node.previous_sibling.set(self.gc, Some(last));
+                last.next_sibling.set(self.gc, Some(node));
+            }
+            None => parent.first_child.set(self.gc, Some(node)),
+        }
+        // The ring: the first child's previous is the last, `node` now.
+        let first = parent.first_child.get(self.gc).expect("`node` at least");
+        first.previous_sibling.set(self.gc, Some(node));
+        let bloom = node.bloom.get();
+        if bloom != 0 {
+            self.add_to_bloom(parent, bloom);
+        }
+        self.directionality_inserted(parent, node);
+    }
+
+    /// `new` as an ordinary fragment (one handed to script:
+    /// `createContextualFragment`'s): the steps of the insertion of each
+    /// of its children run, if they haven't (Blink's `ContainerNode::
+    /// ParserFinishedBuildingDocumentFragment`).
+    pub fn finish_new_fragment(&self, new: NewFragment<'gc>) -> NodeRef<'gc> {
+        if new.unregistered {
+            let mut previous = None;
+            let mut at = self.first_child(new.node);
+            while let Some(child) = at {
+                at = self.next_sibling(child);
+                self.inserted(new.node, child, previous, at);
+                previous = Some(child);
+            }
+        }
+        new.node
+    }
+
     /// `insert`, its record at `parent` queued if `note` (else the
     /// caller's: DOM's "suppress observers flag").
     fn insert_noting(
@@ -2271,6 +2380,22 @@ impl<'gc> Cx<'_, 'gc> {
         child: Option<NodeRef<'gc>>,
         note: bool,
     ) {
+        self.insert_moving(parent, node, child, note, false);
+    }
+
+    /// `insert_noting`; `node` a fragment whose children have had none of
+    /// an insertion's steps run, if `unregistered` (a `NewFragment`'s):
+    /// they are taken out of it with no removal's steps (Blink's
+    /// `ContainerNode::ParserTakeAllChildrenFrom`'s part in
+    /// `ReplaceChildrenWithFragment`: nothing knows them to forget them).
+    fn insert_moving(
+        &self,
+        parent: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+        child: Option<NodeRef<'gc>>,
+        note: bool,
+        unregistered: bool,
+    ) {
         let observed = self.observed();
         if self.kind(node) == NodeKind::DocumentFragment {
             let (nodes, previous) = if observed {
@@ -2279,8 +2404,25 @@ impl<'gc> Cx<'_, 'gc> {
                 (Vec::new(), None)
             };
             let scope = self.shadow_scope(parent);
-            while let Some(first) = self.first_child(node) {
-                self.remove_noting(first, false);
+            // Unregistered children leave the fragment all at once: it is
+            // empty from here, and each is unlinked as its turn comes.
+            let mut taken = None;
+            if unregistered {
+                taken = node.first_child.get(self.gc);
+                node.first_child.set(self.gc, None);
+            }
+            loop {
+                let first = if unregistered {
+                    let Some(first) = taken else { break };
+                    taken = self.unlink_taken(first);
+                    first
+                } else {
+                    let Some(first) = self.first_child(node) else {
+                        break;
+                    };
+                    self.remove_noting(first, false);
+                    first
+                };
                 self.adopt(first, self.document_of(parent));
                 self.set_shadow_scope(first, scope);
                 if let Some(child) = child
@@ -2321,6 +2463,18 @@ impl<'gc> Cx<'_, 'gc> {
         if observed && note {
             self.queue_tree_record(parent, &[node], &[], previous, child);
         }
+    }
+
+    /// `node`, one of the children taken from a fragment whose children
+    /// had no step of an insertion run (`insert_moving`), with no parent
+    /// and no siblings now: the pointers only, as `append_new` wrote
+    /// them. The child that was after it.
+    fn unlink_taken(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let next = node.next_sibling.get(self.gc);
+        node.parent.set(self.gc, None);
+        node.previous_sibling.set(self.gc, None);
+        node.next_sibling.set(self.gc, None);
+        next
     }
 
     /// What will be before a node put in `parent`'s children before
@@ -2539,6 +2693,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// (one of them), or last. The caller runs `children_changed` (a
     /// clone's copies, new, have none of its bits).
     fn link(&self, parent: NodeRef<'gc>, node: NodeRef<'gc>, child: Option<NodeRef<'gc>>) {
+        debug_assert!(
+            node.parent.is_null() && node.previous_sibling.is_null() && node.next_sibling.is_null(),
+            "a node is out of its tree before it is put in another"
+        );
         // `child`'s link round the ring is the last child if it is the
         // first: no read of the first child for that.
         let (previous, last) = match child {
@@ -3146,6 +3304,20 @@ impl<'gc> Cx<'_, 'gc> {
     /// DOM's "replace all": `parent`'s children removed, then `node` (a
     /// fragment's children) inserted, if there is one.
     pub fn replace_all(&self, parent: NodeRef<'gc>, node: Option<NodeRef<'gc>>) {
+        self.replace_all_moving(parent, node, false);
+    }
+
+    /// `replace_all` with a fragment a parser just made (`innerHTML`'s).
+    pub fn replace_all_new(&self, parent: NodeRef<'gc>, new: NewFragment<'gc>) {
+        self.replace_all_moving(parent, Some(new.node), new.unregistered);
+    }
+
+    fn replace_all_moving(
+        &self,
+        parent: NodeRef<'gc>,
+        node: Option<NodeRef<'gc>>,
+        unregistered: bool,
+    ) {
         let observed = self.observed();
         let (removed, added) = if observed {
             (
@@ -3160,7 +3332,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.remove_noting(child, false);
         }
         if let Some(node) = node {
-            self.insert_noting(parent, node, None, false);
+            self.insert_moving(parent, node, None, false, unregistered);
         }
         if options {
             self.options_replaced(parent);
@@ -3179,11 +3351,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `child` (one of its parent's children) replaced by `node` (a
-    /// fragment's children) where it was, with no checks: DOM's "replace"
-    /// of a node the caller made (`outerHTML`'s fragment), which can be
-    /// any parent's child.
-    pub fn replace_with_new(&self, child: NodeRef<'gc>, node: NodeRef<'gc>) {
+    /// `child` (one of its parent's children) replaced by `new`'s
+    /// children where it was, with no checks: DOM's "replace" of a node
+    /// the caller made (`outerHTML`'s fragment), which can be any parent's
+    /// child.
+    pub fn replace_with_new(&self, child: NodeRef<'gc>, new: NewFragment<'gc>) {
+        let node = new.node;
         let parent = self.parent(child).expect("a child replaced has a parent");
         let next = self.next_sibling(child);
         let previous = self.previous_sibling(child);
@@ -3194,7 +3367,7 @@ impl<'gc> Cx<'_, 'gc> {
             Vec::new()
         };
         self.remove_noting(child, false);
-        self.insert_noting(parent, node, next, false);
+        self.insert_moving(parent, node, next, false, new.unregistered);
         if observed {
             self.queue_tree_record(parent, &added, &[child], previous, next);
         }

@@ -45,7 +45,9 @@ use std::cell::Cell;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use dom::{Cx, Dom, NodeKind, NodeRef, NodeRoot, QualName, QuirksMode, ScriptFlags, names};
+use dom::{
+    Cx, Dom, NewFragment, NodeKind, NodeRef, NodeRoot, QualName, QuirksMode, ScriptFlags, names,
+};
 use html5ever::driver::parse_fragment_for_element;
 use html5ever::interface::{
     ElemName, ElementFlags, NodeOrText, QuirksMode as ParserQuirksMode, TreeSink,
@@ -1076,6 +1078,26 @@ pub fn parse_fragment_in<'gc>(
     input: &str,
     scripting_enabled: bool,
 ) -> NodeRef<'gc> {
+    cx.finish_new_fragment(parse_fragment_with(
+        cx,
+        context,
+        input,
+        scripting_enabled,
+        false,
+    ))
+}
+
+/// `parse_fragment_in` for a caller that moves the fragment's children
+/// into a tree at once (`innerHTML`, `outerHTML`, `insertAdjacentHTML`):
+/// what the fast path made has had no step of an insertion run, which
+/// their insertion there runs once (Blink's `ContainerNode::
+/// ParserFinishedBuildingDocumentFragment` skips them for these too).
+pub fn parse_new_fragment_in<'gc>(
+    cx: &Cx<'_, 'gc>,
+    context: NodeRef<'gc>,
+    input: &str,
+    scripting_enabled: bool,
+) -> NewFragment<'gc> {
     parse_fragment_with(cx, context, input, scripting_enabled, false)
 }
 
@@ -1088,7 +1110,13 @@ pub fn parse_fragment_unsafe_in<'gc>(
     input: &str,
     scripting_enabled: bool,
 ) -> NodeRef<'gc> {
-    parse_fragment_with(cx, context, input, scripting_enabled, true)
+    cx.finish_new_fragment(parse_fragment_with(
+        cx,
+        context,
+        input,
+        scripting_enabled,
+        true,
+    ))
 }
 
 /// A new HTML document of `cx`'s DOM parsed from `input` in the operation,
@@ -1168,7 +1196,7 @@ fn parse_fragment_with<'gc>(
     input: &str,
     scripting_enabled: bool,
     declarative_shadows: bool,
-) -> NodeRef<'gc> {
+) -> NewFragment<'gc> {
     let _span = trace_event::trace_event!("ParseHTML");
     let name = cx
         .element_name(context)
@@ -1211,7 +1239,7 @@ fn parse_fragment_with<'gc>(
                 "the fast path parsed {input:?} otherwise"
             );
         }
-        return fragment;
+        return NewFragment::appended(fragment);
     }
     let options = FragmentOptions {
         scripting_enabled,
@@ -1226,7 +1254,7 @@ fn parse_fragment_with<'gc>(
         input,
         options,
     );
-    fragment
+    NewFragment::inserted(fragment)
 }
 
 /// How a fragment parses: whether scripting is enabled for its context,

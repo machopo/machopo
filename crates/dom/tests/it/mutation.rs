@@ -107,7 +107,7 @@ fn tree_changes_record_what_was_added_and_removed() {
         cx.take_records(observer);
         let fragment = cx.create_document_fragment(doc);
         cx.append_child(fragment, element(cx, doc, "q")).unwrap();
-        cx.replace_with_new(span, fragment);
+        cx.replace_with_new(span, dom::NewFragment::inserted(fragment));
         assert_eq!(
             records(cx, observer),
             ["childList SECTION +[Q] -[SPAN] - P - -"]

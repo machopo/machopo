@@ -7,7 +7,7 @@
 //! An XML document's markup would be XML's (its parser and serializer),
 //! which machopo doesn't have: the members there are a `NotSupportedError`.
 
-use dom::{NodeKind, NodeRef, QualName, names};
+use dom::{NewFragment, NodeKind, NodeRef, QualName, names};
 use elise::Gc;
 
 use crate::exception::{DomException, ExceptionName};
@@ -54,6 +54,16 @@ pub(crate) fn parse_fragment<'gc>(
     html::parser::parse_fragment_in(cx, context, markup, scripting_enabled(cx, context))
 }
 
+/// `parse_fragment` for a fragment whose children are moved into a tree at
+/// once, by the `Cx` methods that take it.
+fn parse_new_fragment<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: NodeRef<'gc>,
+    markup: &str,
+) -> NewFragment<'gc> {
+    html::parser::parse_new_fragment_in(cx, context, markup, scripting_enabled(cx, context))
+}
+
 /// A new `<body>` of `node`'s document: the context of markup inserted
 /// where there is no element to be its context.
 pub(crate) fn body_of<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> NodeRef<'gc> {
@@ -79,9 +89,9 @@ pub(crate) fn set_inner_html<'gc>(
     value: &str,
 ) -> Result<(), ApiError> {
     html_only(cx, this, "innerHTML")?;
-    let fragment = parse_fragment(cx, this, value);
+    let fragment = parse_new_fragment(cx, this, value);
     let parent = cx.template_content(this).unwrap_or(this);
-    cx.replace_all(parent, Some(fragment));
+    cx.replace_all_new(parent, fragment);
     Ok(())
 }
 
@@ -94,8 +104,8 @@ pub(crate) fn set_shadow_inner_html<'gc>(
 ) -> Result<(), ApiError> {
     let host = cx.shadow_host(root).expect("a shadow root has its host");
     html_only(cx, host, "innerHTML")?;
-    let fragment = parse_fragment(cx, host, value);
-    cx.replace_all(root, Some(fragment));
+    let fragment = parse_new_fragment(cx, host, value);
+    cx.replace_all_new(root, fragment);
     Ok(())
 }
 
@@ -131,7 +141,7 @@ pub(crate) fn set_outer_html<'gc>(
         NodeKind::DocumentFragment => body_of(cx, this),
         _ => parent,
     };
-    let fragment = parse_fragment(cx, context, value);
+    let fragment = parse_new_fragment(cx, context, value);
     cx.replace_with_new(this, fragment);
     Ok(())
 }
@@ -191,20 +201,20 @@ pub(crate) fn insert_adjacent_html<'gc>(
     } else {
         context
     };
-    let fragment = parse_fragment(cx, context, string);
+    let fragment = parse_new_fragment(cx, context, string);
     let parent = cx.parent(this);
     match position {
         Position::BeforeBegin => {
-            cx.pre_insert(parent.expect("checked"), fragment, Some(this))?;
+            cx.pre_insert_new(parent.expect("checked"), fragment, Some(this))?;
         }
         Position::AfterBegin => {
-            cx.pre_insert(this, fragment, cx.first_child(this))?;
+            cx.pre_insert_new(this, fragment, cx.first_child(this))?;
         }
         Position::BeforeEnd => {
-            cx.pre_insert(this, fragment, None)?;
+            cx.pre_insert_new(this, fragment, None)?;
         }
         Position::AfterEnd => {
-            cx.pre_insert(parent.expect("checked"), fragment, cx.next_sibling(this))?;
+            cx.pre_insert_new(parent.expect("checked"), fragment, cx.next_sibling(this))?;
         }
     }
     Ok(())

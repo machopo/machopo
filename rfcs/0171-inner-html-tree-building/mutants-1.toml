@@ -1,0 +1,141 @@
+# Stage 1: nodes appended with the pointers only, a new fragment's children
+# moved with no removal steps.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "-p", "html", "-p", "dom_api"]
+timeout = 900
+
+[[mutant]]
+name = "append: no parent"
+file = "crates/dom/src/lib.rs"
+from = '''        let last = self.last_child(parent);
+        node.parent.set(self.gc, Some(parent));
+        match last {'''
+to = '''        let last = self.last_child(parent);
+        match last {'''
+
+[[mutant]]
+name = "append: no next link"
+file = "crates/dom/src/lib.rs"
+from = '''                node.previous_sibling.set(self.gc, Some(last));
+                last.next_sibling.set(self.gc, Some(node));'''
+to = '''                node.previous_sibling.set(self.gc, Some(last));'''
+
+[[mutant]]
+name = "append: no previous link"
+file = "crates/dom/src/lib.rs"
+from = '''                node.previous_sibling.set(self.gc, Some(last));
+                last.next_sibling.set(self.gc, Some(node));'''
+to = '''                last.next_sibling.set(self.gc, Some(node));'''
+
+[[mutant]]
+name = "append: the ring not closed"
+file = "crates/dom/src/lib.rs"
+from = '''        first.previous_sibling.set(self.gc, Some(node));
+        let bloom = node.bloom.get();'''
+to = '''        let bloom = node.bloom.get();'''
+
+[[mutant]]
+name = "append: no bloom"
+file = "crates/dom/src/lib.rs"
+from = '''        if bloom != 0 {
+            self.add_to_bloom(parent, bloom);
+        }
+        self.directionality_inserted(parent, node);'''
+to = '''        self.directionality_inserted(parent, node);'''
+
+[[mutant]]
+name = "append: no directionality"
+file = "crates/dom/src/lib.rs"
+from = '''            self.add_to_bloom(parent, bloom);
+        }
+        self.directionality_inserted(parent, node);'''
+to = '''            self.add_to_bloom(parent, bloom);
+        }'''
+
+[[mutant]]
+name = "finish: nothing run"
+file = "crates/dom/src/lib.rs"
+from = '''                self.inserted(new.node, child, previous, at);'''
+to = ''''''
+
+[[mutant]]
+name = "move: every fragment's children taken as unregistered"
+file = "crates/dom/src/lib.rs"
+from = '''        self.insert_moving(parent, node, child, note, false);'''
+to = '''        self.insert_moving(parent, node, child, note, true);'''
+
+[[mutant]]
+name = "move: the taken child keeps its parent"
+file = "crates/dom/src/lib.rs"
+from = '''        let next = node.next_sibling.get(self.gc);
+        node.parent.set(self.gc, None);'''
+to = '''        let next = node.next_sibling.get(self.gc);'''
+
+[[mutant]]
+name = "move: the taken child keeps its next sibling"
+file = "crates/dom/src/lib.rs"
+from = '''        node.previous_sibling.set(self.gc, None);
+        node.next_sibling.set(self.gc, None);
+        next'''
+to = '''        node.previous_sibling.set(self.gc, None);
+        next'''
+
+[[mutant]]
+name = "move: the fragment keeps its children"
+file = "crates/dom/src/lib.rs"
+from = '''                taken = node.first_child.get(self.gc);
+                node.first_child.set(self.gc, None);'''
+to = '''                taken = node.first_child.get(self.gc);'''
+
+[[mutant]]
+name = "pre-insert of a new fragment: no validity check"
+file = "crates/dom/src/lib.rs"
+from = '''        self.ensure_pre_insertion_validity(parent, new.node, child)?;'''
+to = ''''''
+
+[[mutant]]
+name = "outerHTML: the new fragment's children not inserted"
+file = "crates/dom/src/lib.rs"
+from = '''        self.insert_moving(parent, node, next, false, new.unregistered);'''
+to = ''''''
+
+[[mutant]]
+name = "build: an element is not placed at its end"
+file = "crates/html/src/fast_path_build.rs"
+from = '''                let element = stack.pop().expect("the scan's ends match its starts");
+                place(&stack, element);'''
+to = '''                let element = stack.pop().expect("the scan's ends match its starts");
+                let _ = element;'''
+
+[[mutant]]
+name = "build: the elements open at the end are dropped"
+file = "crates/html/src/fast_path_build.rs"
+from = '''    while let Some(element) = stack.pop() {
+        place(&stack, element);
+    }'''
+to = '''    stack.clear();'''
+
+[[mutant]]
+name = "build: a void element is left open"
+file = "crates/html/src/fast_path_build.rs"
+from = '''                if is_void(name) {
+                    place(&stack, element);'''
+to = '''                if false {
+                    place(&stack, element);'''
+
+[[mutant]]
+name = "build: a document's nodes appended to its connected body"
+file = "crates/html/src/fast_path_build.rs"
+from = '''    build(cx, document, scanned, |node| cx.insert(body, node, None));'''
+to = '''    build(cx, document, scanned, |node| cx.append_new(body, node));'''
+
+[[mutant]]
+name = "a kept fragment is not finished"
+file = "crates/html/src/parser.rs"
+from = '''    cx.finish_new_fragment(parse_fragment_with(
+        cx,
+        context,
+        input,
+        scripting_enabled,
+        false,
+    ))'''
+to = '''    parse_fragment_with(cx, context, input, scripting_enabled, false).node()'''

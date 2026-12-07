@@ -87,6 +87,66 @@ fn other_markup_is_left_to_the_full_parser() {
     assert!(parse_in("ul", "<li>x</li>").0);
 }
 
+/// Each node is put in its parent once its own children are in it: the
+/// order of siblings is the input's at every depth, and the elements
+/// still open where the input ends are in the tree with what they hold.
+#[test]
+fn nodes_are_nested_in_the_inputs_order() {
+    let (fast, tree) = parse_in(
+        "div",
+        "a<ul><li>b<i>c</i>d</li><li><br>e</li></ul>f<p>g<b>h<span>i",
+    );
+    assert!(fast);
+    assert_eq!(
+        tree,
+        "| \"a\"\n\
+         | <ul>\n\
+         |   <li>\n\
+         |     \"b\"\n\
+         |     <i>\n\
+         |       \"c\"\n\
+         |     \"d\"\n\
+         |   <li>\n\
+         |     <br>\n\
+         |     \"e\"\n\
+         | \"f\"\n\
+         | <p>\n\
+         |   \"g\"\n\
+         |   <b>\n\
+         |     \"h\"\n\
+         |     <span>\n\
+         |       \"i\"\n"
+    );
+}
+
+/// What an element has of its parent's is worked out as it is put in it,
+/// though no other step of an insertion runs then: a `dir` reaches the
+/// elements under it (their parent's doesn't change when the tree is
+/// inserted, which is as far as that looks).
+#[test]
+fn a_dir_reaches_the_elements_under_it() {
+    let mut dom = Dom::new();
+    let (context, _) = context_named(&mut dom, QualName::html("div"), QuirksMode::NoQuirks);
+    let before = html::fast_parses_for_testing().expect("a debug build");
+    let fragment = html::parser::parse_fragment(
+        &mut dom,
+        &context,
+        "<p dir=\"rtl\"><span><b>x</b></span></p><i>y</i>",
+        true,
+    );
+    assert!(html::fast_parses_for_testing().unwrap() > before);
+    dom.read(|cx| {
+        let p = cx.first_child(fragment.root().get(cx.gc)).unwrap();
+        let span = cx.first_child(p).unwrap();
+        let b = cx.first_child(span).unwrap();
+        let i = cx.next_sibling(p).unwrap();
+        assert_eq!(
+            [p, span, b, i].map(|element| format!("{:?}", cx.directionality(element))),
+            ["Rtl", "Rtl", "Rtl", "Ltr"]
+        );
+    });
+}
+
 /// The inline event handlers under `node`, in tree order: each one's
 /// attribute and the line its source is on.
 fn handler_lines<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) -> Vec<(String, u32)> {

@@ -308,7 +308,7 @@ style、layout、paint 和 parse 有很多「沒變就沿用上一次的結果�
 - **pre-paint 的新輸入**：放進 `paint` 的 `WalkInputs`，否則整棵沿用的子樹不會重走。
 - **hit test 的走訪改了**（新的目標、順序、`pointer-events` 的規則）：paint 記錄目標的地方（`Painter::push_hit`）要跟著改，兩者必須一樣。
 - **新的 effect（blend、mask）或 effect node 的新理由**（`will-change`、合成）：`IntersectionObserver` 判斷扭曲的效果時（`paint` 的 `intersection::Mapper::distorted`）只認 opacity 和 filter，新的真效果要加進去；有了不是真效果的 effect node 之後，往祖先找的那一步才有作用。text 的 item 的 visual rect 留給 glyph 的空間只在 `glyph_reach`、`svg_glyph_reach` 改：可見的判斷照它們扣掉。
-- **parse 的 fast path 認得的元素**（`html` 的 `fast_path`、`fast_path_build`）：只能加 tree builder 在「in body」照巢狀建樹、parser 不必替它做別的事的元素；會關掉開著的元素的（像 `p`、`li`、標題），要在 `scan` 加對應的檢查（`closes_p`、`is_special` 這類）。debug build 每次也用 fragment parsing algorithm parse 一次，比對兩棵樹。
+- **parse 的 fast path 認得的元素**（`html` 的 `fast_path`、`fast_path_build`）：只能加 tree builder 在「in body」照巢狀建樹、parser 不必替它做別的事的元素；會關掉開著的元素的（像 `p`、`li`、標題），要在 `scan` 加對應的檢查（`closes_p`、`is_special` 這類）。debug build 每次也用 fragment parsing algorithm parse 一次，比對兩棵樹。fast path 建的節點只接指標（`dom` 的 `append_new`），插入的步驟等整棵接上目標時跑一次：子節點變了自己要做事的元素（`CHILDREN_HOOKS`：`<select>`、`<textarea>`、slot 的 host）加進來時，它的子節點要用一般的 `insert`（debug build 在 `append_new` 檢查）；在沒連上文件的樹裡也有登記的元素（`<form>`、`<fieldset>`、`<select>`、`<picture>`）加進來時，替交給 script 的 fragment（`createContextualFragment`）補一個測試，確認 `finish_new_fragment` 有補跑。
 
 ### Event loop：加新的工作時要跟著改的地方
 
