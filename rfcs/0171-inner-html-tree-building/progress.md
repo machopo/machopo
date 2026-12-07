@@ -189,3 +189,30 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 | `Heap::CollectGarbage`／`sweep_at_safepoint` 的 cycle 樣本 | 15／83 | 22／102 | GC 的次數回來了 |
 
 對已經 commit 的第 2 段，實驗版本是 jQuery −0.6%、Complex-DOM +1.6%（雜訊裡），Complex-DOM 的 renderer 339 → 322 MB。所以時間少的那 3–5% 不是少跑 GC 換來的；Complex-DOM 的 peak 記憶體比較高（這一段之前五次量到 316–329 MB，之後五次是 322、337、339、373、385 MB）也不是回報的大小造成的，原因還沒有查出來。
+
+### 第 2 段的實驗：slot 放在 GC 物件裡（2026-12-08，沒有 commit）
+
+推測是上面第 1 點的原因在「slot 那一塊在 GC heap 外面」。實驗：屬性在 8 個以內時 slot 直接放在物件裡（1 到 8 個 slot 各一種固定大小的物件，`LocalExternal<[OnceCell<Attribute>; N]>`，元素的邊改成 `Member<Erased>`、讀的時候照型別分），超過 8 個照舊用 heap 外的一塊。不用改 elise。`dom`、`html`、`dom_api`、`dom_js` 的測試通過。
+
+| | 這一段之前（`f3948239`） | 實驗 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms） | 101.6 | 95.1 | −6.4% |
+| Complex-DOM（ms） | 38.2 | 37.8 | −1.0% |
+| `parser/innerHTML-setter.html`（runs/s） | 13499 | 13391 | −0.8% |
+| `parser/innerHTML-setter-siblings.html`（runs/s） | 58656 | 59957 | +2.2% |
+| `parser/tiny-innerHTML.html`（runs/s） | 72.7 | 73.7 | +1.3% |
+| `innerHTML` 底下，cycle／指令的樣本 | 7839／35379 | 7445／34323 | −5.0%／−3.0% |
+| 　`create_html_element_with_attributes`，cycle／指令 | 2179／7968 | 1875／6843 | −14.0%／−14.1% |
+| 兩個 suite 全部的 cycle／指令樣本 | 19453／69178 | 19183／68197 | −1.4%／−1.4% |
+| Complex-DOM 的 renderer 的 peak 記憶體 | 333 MB | 321 MB | 沒有變高 |
+
+| | slot 在 heap 外（`0a705a1e`） | 實驗 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms） | 99.6 | 97.5 | −2.2% |
+| Complex-DOM（ms） | 37.9 | 37.5 | −0.9% |
+| `innerHTML` 底下，cycle／指令的樣本 | 7874／34122 | 7400／34320 | −6.0%／+0.6% |
+| 　`intern_value`，cycle／指令 | 513／1455 | 383／1316 | |
+| `sweep_at_safepoint` 的 cycle 樣本 | 4 | 59 | GC 的次數回來了 |
+| Complex-DOM 的 renderer 的 peak 記憶體 | 350 MB | 334 MB | |
+
+推測成立：對 slot 在 heap 外的版本，指令一樣多（多的 0.6% 是照型別分的那段），cycle 少 6%。換算成每 5 個 iteration 約 1299 → 1235。回報給 V8 的大小不用另外補，Complex-DOM 的 peak 記憶體沒有變高。各只取樣一輪（三次輪流）。
