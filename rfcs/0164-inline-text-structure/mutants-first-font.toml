@@ -188,3 +188,10 @@ name = "fonts: a tab is a control character no font is asked for"
 file = "crates/text/src/fonts.rs"
 from = """    ch.is_control() && ch != '\\t'"""
 to = """    ch.is_control()"""
+
+[[mutant]]
+name = "fonts: a selector starts with no script to fall back for"
+file = "crates/text/src/fonts.rs"
+from = """        query.set_fallbacks(FallbackKey::new(script, None));
+        Self {"""
+to = """        Self {"""

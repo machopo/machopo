@@ -212,8 +212,9 @@
 - 控制字元（換行、歸位、換頁；tab 除外，它當成空白 shaping）不算缺：沒有字型畫它們。原本每個換行都要問遍所有 fallback 字型、最後回到第一個字型，`latin-ebook` 的 15,599 個換行佔了取樣的 5%。
 - 有 emoji 的 segment 照舊逐個 grapheme 看字元表（emoji 要在樣式的 family 之後、fallback 之前找 emoji 的 family，第一個字型不是它的答案）；inline object 照舊自己一個 run、用前一個 run 的字型。
 - 看得到的改變：字元表沒有、但 shaping 得出來的字留在第一個字型（Chrome 也是）；沒有 glyph 的字元跟著前一個字換字型（多一個寬度是零的 glyph，畫面不變）。
+- 順帶修掉的：新的 `FontSelector` 一開始的 script 是 Latin，但沒有替它設 fallback（只有換到別的 script 時才設），所以以 Latin 開頭的文字沒有 Latin 的 fallback 字型，後面換過 script 再回來的才有。
 
-還沒做的是「缺的部分怎麼找到字型」：現在一個單位問一次、每次逐個字型看字元表；Blink 是把整個缺的範圍交給下一個字型 shaping、再看還缺什麼。這在第一個字型沒有的文字上是最大的一塊（`japanese-kokoro-insert` 取樣的 21%），在「待決定」。
+「缺的部分怎麼找到字型」留著一個單位問一次、每次逐個字型看字元表（`japanese-kokoro-insert` 取樣的 21%）。照 Blink 把整個缺的範圍交給別的字型 shaping 的兩種做法都試過、量過，沒有留（「已決定的事項」第 18 條）。
 
 ### 第 8 段：檔案照階段分
 
@@ -308,16 +309,19 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 16. （2026-12-07）第 5 段之後先做第 7 段（量得到和 Chrome 的差距的那一段），第 6 段等量得出它佔多少時間再決定做不做。為了查第 7 段，同意對 `latin-ebook` 取樣一次。5b-2 讓 `text-decoration-dotted-001.html` 變成預期失敗的事照樣留著，不為它把一個元素的裝飾線改成一條畫。
 17. （2026-12-07）第 7 段照 Blink 做：先用第一個字型 shaping，缺 glyph 的部分才問別的字型（選項 A，第 11 條當時沒選的 B）。「shaping 之前先問字元表」已經是第三次成為最花時間的一塊（逐個 grapheme 問、整個字問一次、這次的整段問一次加上有缺字時退回逐個問），再疊一層（每個字型記住有哪些字元，選項 B）是第四層；A 是拿掉一層，結構也和 Blink 對得上。第 11 條擔心的兩件做的時候確認了：換字型的依據改變只影響「字元表沒有、但 shaping 得出來」的字（往 Chrome 靠），reftest 和文字相關的 WPT 沒有一個結果改變；字詞快取裡一個字存幾段的地方不用改（一個字照舊是幾段各自 shaping 的 run）。原本打算分兩步（先只改整段的路），做的時候發現不能分：debug build 比對兩條路的結果，判斷必須是同一個。不做「看第一個 cluster 第一個字型有沒有、沒有就不試」的防護：它讓同一個字在整段的路和以字為單位的路走到不同的判斷，比對會對不上；代價是第一個字型完全沒有的文字多 shaping 一次（`japanese-kokoro-insert` 慢 2%、`character_fallback` 慢 8%），等「缺的範圍交給下一個字型」做了一起回來。缺 glyph 時第一趟 shaping 的結果整個不用、每段字型各自重新 shaping，不切出留下的 glyph（Blink 會切）：重新 shaping 的結果和原本逐位相同，切的話留下的 glyph 是在「旁邊是缺的 glyph」的情況下 shaping 的，Arabic 這類會看鄰居的 script 結果會變；混了缺字的 segment 多 shaping 一次，量到再看。不選「留著先問字元表、降低問的成本」（B）和「不做」（C）。
 
+18. （2026-12-07）第一個字型缺的部分照 Blink 交給別的字型 shaping：決定做（選項 A），做了兩種、量了，都不留，仍是一個單位問一次。數字在 `progress.md` 的「第 7 段：缺的範圍交給別的字型 shaping，試過（2026-12-07）」。第一種「照字型的順序一個一個試」（Blink 對 CSS 列出的 family 的做法）：這台機器上 `serif` 展開成 51 個 family，日文的排在第 9 個，每段缺的文字要先在前面每個字型各 shaping 一次，`character_fallback` 從 4.85 變成 13.1 ms，`japanese-kokoro-insert` 沒有變快。第二種「用缺的第一個 cluster 找字型、整段交給它」（Blink 對系統 fallback 的做法）：`japanese-kokoro-insert` 只快 4%（這一頁每兩三個字換一次 script，一段問一次仍然問得很頻繁），代價是 `font-family: A, B` 時跟在「只有 B 有的字」後面的字會用 B，而逐個問的做法和 Chrome 都用 A（日文字型和簡體字型並列時字形不同）——為了 4% 把原本正確的行為改錯，不值得。兩種合起來才是 Blink 完整的做法（作者列的 family 照順序試，其餘用字元找），但那要讓 family 清單帶著哪幾個是作者列的，從樣式一路傳到 `text` 和字詞快取的鍵，這一份不做（「之後的可能」）。留下來的只有試的時候發現的 Latin fallback 的修正。同一次也定了：接著對 Editor-TipTap 取樣一次，決定第 6 段做不做。
+
 ## 待決定
 
-1. 第一個字型缺的部分怎麼找到字型（第 7 段剩下的一半）：照 Blink 把整個缺的範圍交給下一個字型 shaping、還缺的再交給下一個；或是留著現在的一個單位問一次、把問的成本降下來；或是不做。`japanese-kokoro-insert` 上現在的問法佔取樣的 21%。
-2. 第 6 段做不做：等量得出每個字元一格的樣式號碼佔多少時間再決定（「已決定的事項」第 16 條）。
+1. 第 6 段做不做：對 Editor-TipTap 取樣一次（已同意，「已決定的事項」第 18 條），看每個字元一格的樣式號碼佔多少時間再決定。
 
 ## 之後的可能
 
 - spacing 和沒有 glyph 的 cluster 收進位置表、tab 和強制換行拆成自己的 item（Blink 的強制換行是 `kControl` 的 item）：量到逐個 cluster 走的那條路成為瓶頸時再看（「已決定的事項」第 15 條）。
 - 要求了預設關閉的 feature（`font-variant-ligatures: discretionary-ligatures`、`font-feature-settings`）的文字也以字為單位 shaping：`space_reach` 要把要求的 feature 的 lookup 算進去。`latin-ebook` 上量過沒有差（第 7 段）；同一個大小反覆排、又開了這類 feature 的頁面量得到時再看。
 
+- 第一個字型缺的範圍交給別的字型 shaping（Blink 的 `FontFallbackIterator`）：作者列的 family 照順序一個一個試，generic family 和 script 的 fallback 用缺的字元去找。要先讓 family 清單帶著「前幾個是作者列的」（`FontFallbackMap`、`ShapeStyle`、字詞快取的鍵）；少了這個，兩半各自都不能用（「已決定的事項」第 18 條）。
+- 「一個 cluster 用哪個字型」問得便宜一點：`cluster_coverage` 每次呼叫都重新取一次字型的字元表，選到的字型不用變。`japanese-kokoro-insert` 上它佔取樣的 21%，能省多少沒有量過。
 - 寬度改成定點數（Blink 的 `LayoutUnit`、`TextRunLayoutUnit`）：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。這份不做：整個 layout（包括 taffy）都是 `f32`，只改文字內部會讓算出來的數字差在次像素、reftest 和 WPT 要整批重新確認；而它要解決的最麻煩的一件（斷行和 max-content 要在同樣的地方捨入）在第 4 段兩邊走同一段程式之後就不存在。
 - 量內容寬度併進斷行，成為它的一個 mode（Blink 的 `LineBreakerMode::kMinContent`；「已決定的事項」第 12 條的 A）：第 5 段之後看。
 - taffy 的 flex 重複排 item 的原因。

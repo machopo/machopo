@@ -29,7 +29,7 @@
 | 5b-2. 一個 item 一片 fragment，裡面可以有幾種字型 | ✅ | 2026-12-07 |
 | 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
 | 7. 選字型：先用第一個字型 shaping，缺 glyph 的才問別的字型（原本的題目「長文走字詞快取」不成立） | ✅（「已決定的事項」第 17 條） | 2026-12-07 |
-| 7. 選字型：第一個字型缺的範圍怎麼找到字型 | 待決定 | |
+| 7. 選字型：第一個字型缺的範圍交給別的字型 shaping | 試過兩種，都不留（「已決定的事項」第 18 條）；留下 Latin fallback 的修正 | 2026-12-07 |
 | 8. 檔案照階段分 | | |
 
 ## 驗收
@@ -964,3 +964,26 @@ peak memory −0.6% 到 +0.6%。
 - peak memory：−0.8% 到 +1.6%。
 
 `japanese-kokoro-insert` 的取樣（這一步的 `perf` profile，一次，4608 個樣本；約定的每步量測之外多做的，為了看多 shaping 的那一次佔多少）：`font_runs` 佔全部樣本的 22.0%，幾乎都是它問的 `select`（20.9%）：每個缺的 cluster 逐個字型看字元表（`cluster_coverage` 13.2%）。以字為單位那條路上真的在 shaping 的（含多出來的那一次）只有 3.2%，`lacking_units` 0.5%。所以這類頁面下一塊是「缺的部分怎麼找到字型」，不是多出來的那次 shaping（README 的「待決定」第 1 條）。
+
+## 第 7 段：缺的範圍交給別的字型 shaping，試過（2026-12-07）
+
+「已決定的事項」第 18 條。兩種都寫完、測試都過，量了之後沒有留；下面的時間是 `perf` profile 的 build 只跑那一頁（`one_page.py`，約定的每步量測之外），「之前」是前一步（`3c561892`）。
+
+| | 之前 | 照字型的順序一個一個試 | 用缺的第一個 cluster 找字型 |
+| --- | --- | --- | --- |
+| `japanese-kokoro-insert`（ms） | 16.0–16.3 | 16.0–16.3 | 15.4 |
+| `character_fallback`（ms） | 4.75–5.0 | 13.1 | 4.6 |
+| `latin-ebook`（ms） | 45.3–45.7 | 45.9–46.0 | 45.5 |
+| `line-layout`（runs/s） | 1642–1650 | 1645 | 1653 |
+
+- 照順序試（`FontSelector` 多一個「第一個之後的第 N 個字型」，缺的範圍在每個字型裡 shaping 一次，直到不缺）：`japanese-kokoro-insert` 的取樣裡 `font_runs` 從 22% 變成 44%，其中 harfrust 18%。`fc-match -s serif` 列出 51 個 family，日文的（Noto Serif CJK）排第 9 個：樣式的 family 清單是 generic family 展開之後的，分不出哪些是作者列的。
+- 用缺的第一個 cluster 找字型（`select` 問一次，整段交給找到的字型 shaping，它排得出來的都算它的；shaper 留著上一次的 buffer，接著要同一段時不重做）：`font_runs` 17.9%，其中 `select` 10.3%、harfrust 4.1%。這一頁每兩三個字換一次 script（漢字、假名），segment 很短，一段問一次省不了多少。
+- 第二種的行為差異：三個字型 Made（`a`、`b`）、Second（多一個 `x`）、Ahem（`c`、`x` 都有），文字 `cxx`：逐個問是 `c` 在 Ahem、`xx` 在 Second；第二種是三個都在 Ahem（為 `c` 找到的字型也排得出 `x`）。
+- 第二種的 mutation（38 條）：33 條抓到。漏的 5 條裡 2 條是「找到的字型不跨過空白試」（要第一個字型沒有空白才測得到）、1 條是 shaper 不重用上一次的結果（只影響速度）。
+- 這個版本的 diff 沒有 commit。
+
+留下來的：`FontSelector::new` 替一開始的 script（Latin）設 fallback。試第二種時寫的測試（Latin 的 fallback 設成 Ahem、樣式的字型沒有 `c`，文字 `aca`）發現 `c` 沒有換到 Ahem：新的 query 沒有 fallback，`set_script` 只在 script 改變時設，而一開始就是 Latin。
+
+- 測試（`shape_fonts.rs`）：`what_the_first_font_lacks_is_in_the_first_of_the_fonts_that_has_it`（三個字型，每個 cluster 在第一個有它的字型，不管它前面是什麼）、`what_a_style_s_fonts_lack_is_in_a_font_its_script_falls_back_to`（Greek 的 fallback 兩個字型；Latin 開頭的文字拿得到 Latin 的 fallback）。script 的 fallback 測試設得了：`FontContext::collection` 是公開的，直接 `set_fallbacks`。
+- `cargo test -p text -p layout -p paint`：`text` 52 + 121、`layout` 67 + 515、`paint` 9 + 314，全過。`mutants-first-font.toml` 多一條（拿掉那一行），抓到。
+- `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt`（同樣的 14 個目錄）：22099 個檢查，0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。

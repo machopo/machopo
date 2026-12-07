@@ -683,13 +683,18 @@ pub(crate) struct FontSelector<'a> {
 }
 
 impl<'a> FontSelector<'a> {
-    pub(crate) fn new(query: Query<'a>) -> Self {
+    pub(crate) fn new(mut query: Query<'a>) -> Self {
+        // A new query has no script to fall back for: the one a selector
+        // starts with is set as any it is given later is, or a text that
+        // starts in it would have none of its fallback fonts.
+        let script = Script::from_bytes(*b"Latn");
+        query.set_fallbacks(FallbackKey::new(script, None));
         Self {
             query,
             families: Vec::new(),
             is_emoji: false,
             attrs: Attributes::default(),
-            script: Script::from_bytes(*b"Latn"),
+            script,
             first_font: None,
             last_resort: LastResort::Unresolved,
             fast_path_hits: 0,

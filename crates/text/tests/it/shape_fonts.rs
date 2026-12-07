@@ -1,10 +1,11 @@
 //! Which of a style's fonts a text is shaped in: the first, and another
 //! only for what the first shapes to no glyph.
 
+use fontique::{FallbackKey, Script};
 use text::{AnalysisOptions, FontFamily, ShapeInput, ShapeStyle};
 
 use crate::shape_words::{WordContexts, shaped_as_whole};
-use crate::shape_words_space::{Rules, font, g};
+use crate::shape_words_space::{Rules, font, font_named, g};
 
 /// The made font, which has ` `, `a`, `b`, `T` and U+0301, and Ahem, which
 /// has the letters and no U+0301.
@@ -50,6 +51,12 @@ fn a_character_the_first_font_shapes_from_its_parts_stays_in_it() {
     // has.
     let (shaped, _) = shaped_as_whole(&mut cx, "\u{E1}c", &[style], &[]);
     assert_eq!(ranges(&shaped), [0..2, 2..3]);
+
+    // No font has all of a `c` with a U+0302 on it: the cluster is in the
+    // one that has the most of it, Ahem, with its glyph for none.
+    let (shaped, _) = shaped_as_whole(&mut cx, "ac\u{302}a", &[style], &[]);
+    assert_eq!(ranges(&shaped), [0..1, 1..4, 4..5]);
+    assert_eq!(shaped.glyphs_for_testing()[2].id, 0);
 }
 
 #[test]
@@ -79,11 +86,106 @@ fn what_the_first_font_lacks_is_looked_for_a_grapheme_cluster_at_a_time() {
     assert_eq!(ranges(&shaped), [0..6, 6..9]);
 
     // No font has U+0180: the cluster is the first font's, with the glyph
-    // it has for none.
+    // it has for none, as it is when asked about on its own.
+    cx.shaper.reset_stats();
     let (shaped, _) = shaped_as_whole(&mut cx, "b\u{180}b", &[style], &[]);
+    assert_eq!(cx.shaper.stats().fallback_font_queries, 1);
     assert_eq!(shaped.runs.len(), 1);
     assert_eq!(shaped.runs[0].text_range, 0..4);
     assert_eq!(shaped.glyphs_for_testing()[1].id, 0);
+}
+
+#[test]
+fn what_the_first_font_lacks_is_in_the_first_of_the_fonts_that_has_it() {
+    // Each of the made fonts has `a`, `b` and a space; the second has an
+    // `x` too, as Ahem has, and only Ahem a `c`.
+    let second = Rules {
+        also: Some('x'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[
+        font(Rules::default()),
+        font_named("Second", second),
+        text::AHEM.to_vec(),
+    ]);
+    let families = cx.fonts.resolve_families_direct(&[
+        FontFamily::named("Made"),
+        FontFamily::named("Second"),
+        FontFamily::named("Ahem"),
+    ]);
+    let style = ShapeStyle::new(&families, 20.0);
+    let face = |shaped: &text::ShapedText, run: usize| {
+        let font = &shaped.fonts[shaped.runs[run].font_index];
+        (font.blob.id(), font.index)
+    };
+
+    cx.shaper.reset_stats();
+    let (shaped, _) = shaped_as_whole(&mut cx, "axcb", &[style], &[]);
+    assert_eq!(ranges(&shaped), [0..1, 1..2, 2..3, 3..4]);
+    let (made, second, ahem) = (face(&shaped, 0), face(&shaped, 1), face(&shaped, 2));
+    assert!(made != second && made != ahem && second != ahem);
+    assert_eq!(face(&shaped, 3), made);
+    assert_eq!(cx.shaper.stats().fallback_font_queries, 2);
+
+    // Whatever comes before it: an `x` after a `c` only the third font
+    // has is the second's still.
+    let (shaped, _) = shaped_as_whole(&mut cx, "cxxa cc bxb", &[style], &[]);
+    assert_eq!(
+        ranges(&shaped),
+        [0..1, 1..3, 3..5, 5..7, 7..9, 9..10, 10..11]
+    );
+    let of: Vec<_> = (0..shaped.runs.len())
+        .map(|run| face(&shaped, run))
+        .collect();
+    assert_eq!(of, [ahem, second, made, ahem, made, second, made]);
+}
+
+#[test]
+fn what_a_style_s_fonts_lack_is_in_a_font_its_script_falls_back_to() {
+    // The style's font has neither Greek letter nor a `c`; of the fonts
+    // Greek falls back to, the first has an alpha and Lato has both, and
+    // Latin falls back to Ahem.
+    let alpha = Rules {
+        also: Some('\u{3B1}'),
+        ..Default::default()
+    };
+    let mut cx = WordContexts::with_files(&[
+        font(Rules::default()),
+        font_named("Alpha", alpha),
+        text::LATO.to_vec(),
+        text::AHEM.to_vec(),
+    ]);
+    let families = cx.family("Made");
+    let latin = cx.family("Ahem");
+    cx.fonts.collection.set_fallbacks(
+        FallbackKey::new(Script::from_bytes(*b"Latn"), None),
+        latin.into_iter(),
+    );
+    let fallbacks = cx
+        .fonts
+        .resolve_families_direct(&[FontFamily::named("Alpha"), FontFamily::named("Lato")]);
+    assert_eq!(fallbacks.len(), 2);
+    cx.fonts.collection.set_fallbacks(
+        FallbackKey::new(Script::from_bytes(*b"Grek"), None),
+        fallbacks.into_iter(),
+    );
+    let style = ShapeStyle::new(&families, 20.0);
+    cx.shaper.set_shape_words(false);
+    let shape = |cx: &mut WordContexts, text: &str| {
+        let shaped = cx.shaper.shape(
+            &mut cx.fonts,
+            &ShapeInput::single(text, &style, AnalysisOptions::default()),
+        );
+        ranges(&shaped)
+    };
+
+    // Each letter is in the first of them that has it, whichever it
+    // follows.
+    assert_eq!(shape(&mut cx, "\u{3B1}\u{3B2}"), [0..2, 2..4]);
+    assert_eq!(shape(&mut cx, "\u{3B2}\u{3B1}\u{3B1}"), [0..2, 2..6]);
+    // A text's first script has the fonts it falls back to as the ones
+    // after it have: Ahem's `c`, between the letters the style's font has.
+    assert_eq!(shape(&mut cx, "aca"), [0..1, 1..2, 2..3]);
 }
 
 #[test]
