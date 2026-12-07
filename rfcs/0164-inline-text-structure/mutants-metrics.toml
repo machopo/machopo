@@ -6,7 +6,7 @@ timeout = 900
 
 [[mutant]]
 name = "metrics: a text's are its run's font's"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        self.font_metrics
             .get(style as usize)
             .copied()
@@ -20,7 +20,7 @@ to = """        self.run_metrics
 
 [[mutant]]
 name = "metrics: a text's are the block's first font's"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        self.font_metrics
             .get(style as usize)
 """
@@ -36,7 +36,7 @@ to = """                    .text_metrics(run_index, self.spans[0]),"""
 
 [[mutant]]
 name = "metrics: a run's span is the block's"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """                spans.push(span_id);"""
 to = """                spans.push(0);"""
 

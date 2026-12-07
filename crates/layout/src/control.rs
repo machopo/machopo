@@ -113,8 +113,9 @@ impl<'a, 'gc> ControlElement<'a, 'gc> {
     }
 }
 
+use crate::inline::Edge;
 use crate::replaced::Replaced;
-use crate::text::{self, Edge, TextContext};
+use crate::text::{self, TextContext};
 
 /// A slider's size, Chrome's: its track's default length and thickness.
 const SLIDER_SIZE: SizeF = SizeF::new(129.0, 16.0);

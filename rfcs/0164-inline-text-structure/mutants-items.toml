@@ -6,28 +6,28 @@ timeout = 600
 
 [[mutant]]
 name = "items: a run's first style is the one after it"
-file = "crates/layout/src/inline.rs"
-from = """            .partition_point(|range| range.0 as usize <= bytes.start)
+file = "crates/layout/src/inline/items.rs"
+from = """            .partition_point(|range| range.start as usize <= bytes.start)
             .saturating_sub(1);
 """
-to = """            .partition_point(|range| range.0 as usize <= bytes.start);
+to = """            .partition_point(|range| range.start as usize <= bytes.start);
 """
 
 [[mutant]]
 name = "items: a text with no ranges is in the second style"
-file = "crates/layout/src/inline.rs"
-from = """            let style = self.ranges.get(index).map_or(0, |range| range.1);"""
-to = """            let style = self.ranges.get(index).map_or(1, |range| range.1);"""
+file = "crates/layout/src/inline/items.rs"
+from = """            let style = self.ranges.get(index).map_or(0, |range| range.style);"""
+to = """            let style = self.ranges.get(index).map_or(1, |range| range.style);"""
 
 [[mutant]]
 name = "items: a style's text goes on past its run"
-file = "crates/layout/src/inline.rs"
-from = """                .map_or(bytes.end, |next| (next.0 as usize).min(bytes.end));"""
-to = """                .map_or(bytes.end, |next| next.0 as usize);"""
+file = "crates/layout/src/inline/items.rs"
+from = """                .map_or(bytes.end, |next| (next.start as usize).min(bytes.end));"""
+to = """                .map_or(bytes.end, |next| next.start as usize);"""
 
 [[mutant]]
 name = "items: a style with no character is an item"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """            if from < until {
                 // A run's ends"""
 to = """            if from <= until {
@@ -35,7 +35,7 @@ to = """            if from <= until {
 
 [[mutant]]
 name = "items: a style's text starts where its run does"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                let start = if from == bytes.start {
                     clusters.start
                 } else {
@@ -45,7 +45,7 @@ to = """                let start = clusters.start;"""
 
 [[mutant]]
 name = "items: a style's text ends where its run does"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                let end = if until == bytes.end {
                     clusters.end
                 } else {
@@ -55,41 +55,41 @@ to = """                let end = clusters.end;"""
 
 [[mutant]]
 name = "items: an item goes on into another style"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                    }) if *last_style == style
                         && *bidi_level == run.bidi_level"""
 to = """                    }) if *bidi_level == run.bidi_level"""
 
 [[mutant]]
 name = "items: an item goes on into another level"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                        && *bidi_level == run.bidi_level
                         && *last_end == start =>"""
 to = """                        && *last_end == start =>"""
 
 [[mutant]]
 name = "items: an item goes on into text that isn't next to it"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                        && *bidi_level == run.bidi_level
                         && *last_end == start =>"""
 to = """                        && *bidi_level == run.bidi_level =>"""
 
 [[mutant]]
 name = "items: an item that goes on ends where it did"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                        *last_end = end;
 """
 to = """"""
 
 [[mutant]]
 name = "items: an item's first run is the text's first"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                        first_run: run_index,"""
 to = """                        first_run: 0,"""
 
 [[mutant]]
 name = "items: every item is at the first level"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                        style,
                         bidi_level: run.bidi_level,
                         first_run: run_index,"""
@@ -99,7 +99,7 @@ to = """                        style,
 
 [[mutant]]
 name = "items: the next style's text starts where the run does"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """                from = until;
             }
             if until >= bytes.end {"""
@@ -108,52 +108,52 @@ to = """            }
 
 [[mutant]]
 name = "spacing: an item's is the text's first run's"
-file = "crates/layout/src/inline.rs"
-from = """    fn spacing_of(&self, first_run: usize) -> RunSpacing {
+file = "crates/layout/src/inline/break_lines.rs"
+from = """    pub(super) fn spacing_of(&self, first_run: usize) -> RunSpacing {
         let run = &self.shaped.runs[first_run];"""
-to = """    fn spacing_of(&self, first_run: usize) -> RunSpacing {
+to = """    pub(super) fn spacing_of(&self, first_run: usize) -> RunSpacing {
         let run = &self.shaped.runs[first_run.min(0)];"""
 
 [[mutant]]
 name = "breaking: a stretch's first slice is of the text's first run"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        let first_run = rest.run().unwrap_or(usize::MAX);"""
 to = """        let first_run = rest.run().map_or(usize::MAX, |_| 0);"""
 
 [[mutant]]
 name = "breaking: a stretch of several runs is one slice"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """                let upto = if to < run_end { to } else { run_end };"""
 to = """                let upto = to;"""
 
 [[mutant]]
 name = "breaking: a stretch that stops is taken to its item's end"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        let stop = found.stop.map_or(of.end, |(stop, _)| stop);"""
 to = """        let stop = of.end;"""
 
 [[mutant]]
 name = "breaking: a cluster on its own is of the text's first run"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        let (run_index, bidi_level) = (cluster.run(), of.bidi_level);"""
 to = """        let (run_index, bidi_level) = (0, of.bidi_level);"""
 
 [[mutant]]
 name = "slices: a run's clusters in two styles are one slice"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && *last_style == style_index
 """
 to = """"""
 
 [[mutant]]
 name = "hanging: a space hangs by the first style"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """                    let style = &self.span_styles[*style as usize];"""
 to = """                    let style = &self.span_styles[0];"""
 
 [[mutant]]
 name = "laying out: every glyph run is in the first style's brush"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/line_box.rs"
 from = """                        brush: self.span_styles[style as usize].brush,"""
 to = """                        brush: self.span_styles[0].brush,"""
 

@@ -31,23 +31,24 @@
 | 7. 選字型：先用第一個字型 shaping，缺 glyph 的才問別的字型（原本的題目「長文走字詞快取」不成立） | ✅（「已決定的事項」第 17 條） | 2026-12-07 |
 | 7. 選字型：第一個字型缺的範圍交給別的字型 shaping | 試過兩種，都不留（「已決定的事項」第 18 條）；留下 Latin fallback 的修正 | 2026-12-07 |
 | 收合空白：原樣留下的文字一句拿一次、text node 的長度不另外數（「已決定的事項」第 22 條） | ✅ | 2026-12-07 |
-| 8. 檔案照階段分 | | |
+| 8. 檔案照階段分：`layout` 的 `inline/` 目錄（「已決定的事項」第 19 條） | ✅ | 2026-12-07 |
 
 ## 驗收
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| 「放不下時退到哪」寫一次（`LineTrial::end_before_overflow`）；斷行照 item 的種類分函式 | `rg 'emergency_boundary.take' crates/layout/src/inline.rs` 只有一處；`mutants-4a.toml` 的 15 條 |
+| 「放不下時退到哪」寫一次（`LineTrial::end_before_overflow`）；斷行照 item 的種類分函式 | `rg 'emergency_boundary.take' crates/layout/src/inline/{items,break_lines,widths,line_box}.rs` 只有一處；`mutants-4a.toml` 的 15 條 |
 | 位置的提示留著有量測的理由；驗證提示的地方一個（`ShapedText::hinted_in`） | 「第 3 段：位置的提示用了多少」的兩張表；`mutants-3.toml` |
 | 一段多寬只有讀位置表和逐個 cluster 兩種 | `ShapedText::advance_of`；`mutants-1.toml` 的 5 條 |
-| 一段文字要不要一段一段拿，樣式和行的條件只在 `StretchStart::takes_stretch` | `rg 'unspaced' crates/layout/src/inline.rs`：條件只在那個函式裡；`mutants-2.toml` 的 11 條 |
-| 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline.rs` 沒有第三種用法 |
+| 一段文字要不要一段一段拿，樣式和行的條件只在 `StretchStart::takes_stretch` | `rg 'unspaced' crates/layout/src/inline/{items,break_lines,widths,line_box}.rs`：條件只在那個函式裡；`mutants-2.toml` 的 11 條 |
+| 「plain」只指 cluster、「simple」只指 run | `crates/text/README.md` 的「兩個名字」；`rg -i 'plain|simple' crates/text/src crates/layout/src/inline/{items,break_lines,widths,line_box}.rs` 沒有第三種用法 |
 | 讀一段文字的入口各對應一個階段；`plain_clusters` 不存在 | `crates/text/README.md` 的「一段 cluster 當成一個讀」；`rg plain_clusters crates` 只剩測試的名字 |
 | 一段多寬選哪條路只在一個地方（`ShapedText::advance_of`） | `cargo test -p text shape_stretch`、`shape_records`（建行的一片的寬度：簡單的 run、多個 glyph 的 cluster、有 spacing、從右到左）；debug build 每次讀位置表或 glyph 也逐個 cluster 加一次比對 |
-| 文字的 item 是一段樣式；斷行和量內容寬度不照 byte 查每個 cluster 的樣式，也不換算 item 和 run 的編號 | `rg 'text_items_end|StyleCursor|char_styles' crates/layout/src/inline.rs` 沒有結果；`TextStyles` 只有 `push` 和 `push_run`；`mutants-items.toml` 的 25 條 |
+| 文字的 item 是一段樣式；斷行和量內容寬度不照 byte 查每個 cluster 的樣式，也不換算 item 和 run 的編號 | `rg 'text_items_end|StyleCursor|char_styles' crates/layout/src/inline/{items,break_lines,widths,line_box}.rs` 沒有結果；`TextStyles` 只有 `push` 和 `push_run`；`mutants-items.toml` 的 25 條 |
 | 一片文字的 ascent、descent 和裝飾線的 metrics 是樣式的第一個可用字型的，不看畫它的字型 | `InlineLayout::text_metrics` 是 `layout` 裡唯一替文字 fragment 選 metrics 的地方（省略號和軟連字號的 hyphen 不經過 `InlineLayout`，在 `substitute_fragment` 照同樣的規則）；`mutants-metrics.toml` 的 5 條 |
 | 一行裡一個 item 的文字是一片 fragment，裡面可以有幾種字型；讀 fragment 的地方不假設一片一個字型 | `rg '\.font\(\)|\.embolden\(\)|\.skew\(\)|\.variations\(\)' crates/layout/src crates/paint/src` 沒有對 `TextFragment` 的呼叫（它沒有這些方法了；字型經 `font_runs` 和 `for_each_font_of_visible_glyphs` 讀）；`mutants-fragments.toml` 的 42 條 |
-| 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
+| 「一行能不能結束在這個東西前面」只寫一份，斷行和量內容寬度都問它 | `rg 'prev_wrap|glue_next|prev_was_break_space' crates/layout/src/inline/{items,break_lines,widths,line_box}.rs`：`WrapState` 以外只有讀（填 `StretchStart`、`LineRoom` 的欄位）、斷行一段普通的 cluster 結束時寫回一次，和 `soft_wrap_opportunity_after` 的參數；`mutants-wrap.toml` 的 39 條 |
+| 行內排版的程式一個階段一個檔案（`crates/layout/src/inline/`）；`text.rs` 只有找字型、metrics 和單行的 shaping | `crates/layout/src/inline/mod.rs` 開頭列出每個模組是哪個階段；搬動前後逐行比對（「第 8 段：檔案照階段分」） |
 
 ## 做過的檢查
 
@@ -1099,3 +1100,31 @@ peak memory −0.6% 到 +0.6%。
 | Perf-Dashboard | 47.8 | 47.8 | -0.1% | -0.1% |
 
 五個 suite 的幾何平均 0.995。Editor-TipTap 快 3.1%：取樣時收合空白佔 5.1%，省掉的是其中六成左右。
+
+## 第 8 段：檔案照階段分（2026-12-07）
+
+「已決定的事項」第 19 條。`layout` 的 `text.rs`（5594 行）和 `inline.rs`（4957 行）搬成 `inline/` 目錄，`text.rs` 留 826 行：
+
+| 檔案 | 放什麼 | 對應 Blink 的 | 行數 |
+| --- | --- | --- | --- |
+| `inline/collect.rs` | 行內的項目（`InlineItem`）、收合空白、`text-transform`、bidi 控制字元 | `InlineItemsBuilder` | 1113 |
+| `inline/source.rs` | 文字在 text node 的資料裡的位置（`TextSource`） | `OffsetMapping` | 591 |
+| `inline/content.rs` | 準備好的行內內容（`InlineContent`）：找字型、shaping、切成 item；在一個寬度下斷行、繞過 float | `InlineNode` | 1709 |
+| `inline/items.rs` | 各階段交接的型別（`PreparedItem`、`InlineBreakToken`、`TrialLine`、`LaidOutLine`、`TextStyles`） | `InlineItem`、`InlineBreakToken` | 495 |
+| `inline/break_lines.rs` | 斷行（`InlineLayout`、`LineTrial`、`WrapState`、`StretchStart`） | `LineBreaker` | 1647 |
+| `inline/widths.rs` | 量 min-content 和 max-content 寬度 | `InlineNode::ComputeMinMaxSizes` | 334 |
+| `inline/line_box.rs` | 行高、`vertical-align`、bidi 重排、對齊 | `InlineBoxState`、`LogicalLineBuilder` | 697 |
+| `inline/fragments.rs` | 文字和 inline box 的 fragment、省略號、截斷 | `FragmentItemsBuilder` | 1444 |
+| `inline/tests.rs` | 原本 `inline.rs` 的單元測試（共用同一組建 layout 的函式，整包放一起） | | 1829 |
+| `text.rs` | `TextContext`、一份字型描述解析出的字型和 metrics、`SpanFonts`、單行和 SVG 文字的 shaping | `Font`、`SimpleFontData` | 826 |
+
+- 用腳本照行範圍搬（頂層的項目，和 `impl InlineContent`、`impl InlineLayout` 的每個 method），沒有手動剪貼。`impl InlineContent` 分在 `content.rs`（準備、斷行）和 `fragments.rs`（產生 fragment）；`impl InlineLayout` 分在 `break_lines.rs`、`widths.rs`（`compute_content_widths`、`content_widths_by`）和 `line_box.rs`（`materialize_line`）。原本 `text.rs` 的單元測試跟著它測的東西到各檔案。
+- **搬動前後逐行比對**（去掉縮排和開頭的 `pub(super)`／`pub(crate)`，不算 `use` 和模組的說明）：舊的兩個檔案有、新的沒有的 20 行，新的有、舊的沒有的 47 行，全部屬於這幾種：
+  - `rustfmt` 因為多了可見度而把一行的簽名折成幾行（`shape_single`、`run_source`、`shift_from_parent`、`content_widths_by`、`soft_wrap_opportunity_after`）或把折開的併回一行（`ahem_metrics` 和一個 `assert!`）；
+  - 新的 `mod`、`impl InlineContent {`、`impl InlineLayout {`、`#[cfg(test)] mod tests {`；
+  - `source.rs` 的兩個測試原本借用收合空白的測試的 `node_text(white_space, data, node)`，兩處都傳 `Normal`：改成 `source.rs` 自己的 `node_text(data, node)`（初始的樣式），不必為了測試把另一個檔案的測試函式公開。
+- 可見度：142 行多了 `pub(super)`（118 行，`inline/` 裡的檔案之間，含 `tests.rs` 用到的）或 `pub(crate)`（24 行，`text.rs` 和 `inline/` 之間，含 `mod.rs` 的 5 行 re-export：`TextContext` 的欄位、`ResolvedFonts`、`OwnedFont`、`SpanFonts` 的 method）。照編譯器的錯誤一處一處開，沒有整個型別一起開的，只有 `StretchStart` 和 `StyleMetrics` 的欄位是整組（別的檔案用 struct 的寫法建它）。
+- 註解改了三處：`inline/mod.rs` 的模組說明（原本 `inline.rs` 和 `text.rs` 開頭的兩段併成一段，加上每個模組是哪個階段）、`text.rs` 的模組說明、`collapse_white_space` 的說明裡指向 `inline` 模組的連結（它現在就在裡面）。`items.rs` 和 `break_lines.rs` 各加一個只給文件連結用的 `#[cfg(doc)] use`。
+- crate 裡其他模組的路徑：`control.rs`、`table.rs`、`tree_builder.rs`、`fragment.rs`、`lib.rs` 從 `crate::text::` 改成 `crate::inline::`（`Edge`、`InlineItem`、`Owner`、`AtomicInlines`、`relative_offset`、`TextSource`、`TextPlaced`、`InlineContent`……）；`TextContext`、`control_font_metrics`、`measure_single_line_width`、`shape_svg_runs` 照舊在 `crate::text`。
+- `cargo test -p text -p layout -p paint` 全過，數量和搬動前相同（`layout` 69 + 515、`text` 52 + 121、`paint` 9 + 314）。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。`scripts/bench/speedometer/speedometer_test.py`（取樣分類的測試裡的符號名字跟著改；`layout::inline` 開頭的照舊算文字）通過。
+- Mutation：沒有新的行為。這一份的 spec 裡指向這兩個檔案的 mutant 改成指向新的檔案（每一條的原文在新的檔案裡剛好出現一次才改）：指向 `layout` 原始碼的 179 條裡 168 條對得上。`mutants-items.toml` 有 4 條的原文在第 6 段（`TextStyles` 改裝 `StyleRange`）和這一段（`spacing_of` 多了可見度）變了，改寫後重跑這 4 條，全部抓到。對不上的 11 條（`mutants-2.toml` 6 條、`mutants-4a.toml` 3 條、`mutants-metrics.toml` 2 條）在搬動之前就對不上：它們改的程式在之後的段落（4b、5b）重寫過，那些段落各有自己的 spec。

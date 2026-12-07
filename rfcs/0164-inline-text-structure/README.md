@@ -225,7 +225,22 @@
 
 ### 第 8 段：檔案照階段分
 
-純搬動，不改內容：`layout` 的 `text.rs`（5120 行）和 `inline.rs`（4491 行）照「準備／斷行／建行／fragment／text node 的位置」分成模組。放最後是因為前面幾段會刪掉、改寫其中不少，先搬會讓每一步的 diff 難讀。
+純搬動，不改內容：`layout` 的 `text.rs` 和 `inline.rs`（搬的時候 5594 和 4957 行）收成一個 `inline/` 目錄，照 Chromium 的 `core/layout/inline/` 一個階段一個檔案（「已決定的事項」第 19 條）。放最後是因為前面幾段會刪掉、改寫其中不少，先搬會讓每一步的 diff 難讀。
+
+| 檔案 | 階段 | Blink 的對應 |
+| --- | --- | --- |
+| `inline/collect.rs` | 收集行內的項目和文字：收合空白、`text-transform`、bidi 控制字元 | `InlineItemsBuilder` |
+| `inline/source.rs` | 文字在 text node 的資料裡的位置 | `OffsetMapping` |
+| `inline/content.rs` | 準備好的行內內容（`InlineContent`），和它在一個寬度下的斷行 | `InlineNode` |
+| `inline/items.rs` | 各階段交接的型別 | `InlineItem`、`InlineBreakToken` |
+| `inline/break_lines.rs` | 斷行（`InlineLayout`） | `LineBreaker` |
+| `inline/widths.rs` | 量內容寬度 | `InlineNode::ComputeMinMaxSizes` |
+| `inline/line_box.rs` | 行高、對齊、bidi 重排 | `InlineBoxState`、`LogicalLineBuilder` |
+| `inline/fragments.rs` | 產生 fragment、省略號、截斷 | `FragmentItemsBuilder` |
+
+`text.rs` 留下和行內排版無關、別的模組（控制項、SVG 文字、canvas）也用的部分：`TextContext`、一份字型描述解析出的字型和 metrics、單行的 shaping。原本兩個檔案的分法（`text.rs` 放準備和 fragment、`inline.rs` 放斷行和建行）是歷史留下的：`InlineContent` 的 method 和 `InlineLayout` 的 method 各自跨了兩三個階段，所以這兩個 `impl` 照 method 分到各階段的檔案，型別本身放在它主要的階段。
+
+跨檔案用到的私有項目開成 `pub(super)`（只在 `inline/` 裡看得到），和 `text.rs` 之間的開成 `pub(crate)`；除此之外只有 `use` 不同。怎麼確認是純搬動見 `progress.md` 的「第 8 段：檔案照階段分（2026-12-07）」。
 
 ### 驗收
 

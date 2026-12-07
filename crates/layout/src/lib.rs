@@ -121,6 +121,10 @@ pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_quads, box_transform,
     client_rects, element_box, pseudo_box_quads, scroll_size, text_rects,
 };
+use inline::{
+    AtomicInlines, AtomicLayout, Edge, FloatBand, FloatBands, InlineContent, InlineItem, PassedUp,
+    relative_offset,
+};
 pub use platform_fonts::{PlatformFont, platform_fonts};
 use replaced::Replaced;
 pub use replaced::{ImageState, Images};
@@ -138,10 +142,6 @@ pub use svg_geometry::{svg_geometry, svg_node, svg_shape_path, svg_text_chars};
 pub use svg_gradient::{Spread, SvgGradient, SvgGradientKind, SvgPaintServer};
 pub use svg_text::{SvgText, SvgTextCell, SvgTextRun};
 pub use text::TextContext;
-use text::{
-    AtomicInlines, AtomicLayout, Edge, FloatBand, FloatBands, InlineContent, InlineItem, PassedUp,
-    relative_offset,
-};
 pub use tree_builder::svg_element;
 
 /// How far a content box's width worked out from its border box may be
@@ -1410,7 +1410,7 @@ fn truncates(style: &ComputedStyle) -> bool {
 impl BoxTree {
     /// Counts the text clusters and glyphs that making an inline formatting
     /// context's fragments placed (`LayoutUpdate`).
-    fn count_text_placed(&mut self, text: text::TextPlaced) {
+    fn count_text_placed(&mut self, text: inline::TextPlaced) {
         let layout = &mut self.last_layout;
         layout.clusters_placed = layout.clusters_placed.saturating_add(text.clusters);
         layout.glyphs_placed = layout.glyphs_placed.saturating_add(text.glyphs);

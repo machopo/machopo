@@ -741,7 +741,7 @@ pub(crate) struct SharedTextRun {
     pub(crate) shaped: Arc<text::ShapedText>,
     /// The text node the run is of (its data's UTF-16 offsets), for a
     /// fragment's clusters; `None` for a run of no text node.
-    pub(crate) text: Option<Arc<crate::text::TextSource>>,
+    pub(crate) text: Option<Arc<crate::inline::TextSource>>,
     /// The font each shaped run the text is in is drawn in, from the
     /// shaped text's run `first_run` on: a fragment's glyphs are of some
     /// of those runs, one after another.

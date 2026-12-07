@@ -31,10 +31,10 @@ use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedN
 use crate::control::{self, ControlElement};
 use crate::fragment::ControlState;
 
+use crate::inline::{InlineItem, Owner};
 use crate::replaced::{ImageState, Replaced};
 use crate::svg_dom::SvgElement;
 use crate::svg_gradient::Lookups;
-use crate::text::{InlineItem, Owner};
 use crate::{
     BoxRole, BoxTree, BoxTreeUpdate, Child, ContentContext, DocumentBoxes, LAYOUT_VIEW, LayoutBox,
     NodeId, NodeIdHashSet, StyleDifference, TextContext, applies_any_containment, block_item_style,

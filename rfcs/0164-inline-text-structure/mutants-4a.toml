@@ -7,7 +7,7 @@ timeout = 600
 
 [[mutant]]
 name = "overflow: a line with somewhere to end never ends there"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            Some(saved) => ControlFlow::Break(LineEnd::At(saved)),
             None => ControlFlow::Continue(()),"""
 to = """            Some(_) => ControlFlow::Continue(()),
@@ -15,7 +15,7 @@ to = """            Some(_) => ControlFlow::Continue(()),
 
 [[mutant]]
 name = "overflow: the place inside a word is taken before the opportunity"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            .prev_boundary
             .take()
             .or_else(|| self.emergency_boundary.take())"""
@@ -25,7 +25,7 @@ to = """            .emergency_boundary
 
 [[mutant]]
 name = "overflow: only an opportunity ends the line"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            .prev_boundary
             .take()
             .or_else(|| self.emergency_boundary.take())"""
@@ -34,7 +34,7 @@ to = """            .prev_boundary
 
 [[mutant]]
 name = "edge: one that doesn't fit is taken"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        if next_x > self.max_advance {
             self.end_before_overflow()?;
         }
@@ -45,7 +45,7 @@ to = """        self.state.advance = next_x;
 
 [[mutant]]
 name = "atomic: one that doesn't fit is taken"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        let next_x = trial.state.advance + width;
         if next_x > trial.max_advance {
             trial.end_before_overflow()?;
@@ -54,7 +54,7 @@ to = """        let next_x = trial.state.advance + width;"""
 
 [[mutant]]
 name = "cluster: one that doesn't fit is taken"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        if next_x > trial.max_advance && !hangs {
             trial.end_before_overflow()?;
         }"""
@@ -64,20 +64,20 @@ to = """        if false && next_x > trial.max_advance && !hangs {
 
 [[mutant]]
 name = "cluster: a space that hangs ends the line"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        if next_x > trial.max_advance && !hangs {"""
 to = """        if next_x > trial.max_advance {"""
 
 [[mutant]]
 name = "stretch: one that stopped fitting doesn't end the line"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            trial.end_before_overflow()?;
             // With nowhere to end, the line overflows to the next"""
 to = """            // With nowhere to end, the line overflows to the next"""
 
 [[mutant]]
 name = "stretch: its place inside a word is kept as its opportunity"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            if is_opportunity {
                 trial.prev_boundary = saved;"""
 to = """            if !is_opportunity {
@@ -85,7 +85,7 @@ to = """            if !is_opportunity {
 
 [[mutant]]
 name = "stretch: only its opportunity is kept"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        for (mark, is_opportunity) in [(found.last_break, true), (found.last_in_word, false)] {"""
 to = """        for (mark, is_opportunity) in [(found.last_break, true)] {"""
 
@@ -124,7 +124,7 @@ to = """        if false && state.prev_wrap && state.advance != 0.0 {
 
 [[mutant]]
 name = "float: one that fits beside the line goes below"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            if self.below_floats.is_empty()
                 && !ft.skipped.contains(&index)"""
 to = """            if false
@@ -133,7 +133,7 @@ to = """            if false
 
 [[mutant]]
 name = "end: a forced break ends the line as an opportunity does"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """                BreakReason::Explicit,
                 0.0,
                 None,

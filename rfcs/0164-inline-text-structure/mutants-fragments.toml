@@ -74,7 +74,7 @@ to = """            f(GlyphSpan {
 
 [[mutant]]
 name = "slices: a slice goes on into another level"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && *last_style == style_index
             && *last_level == bidi_level
             && cluster_range.end == at"""
@@ -83,7 +83,7 @@ to = """            && *last_style == style_index
 
 [[mutant]]
 name = "slices: a slice goes on into another style"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && *last_style == style_index
             && *last_level == bidi_level
             && cluster_range.end == at"""
@@ -92,7 +92,7 @@ to = """            && *last_level == bidi_level
 
 [[mutant]]
 name = "slices: a slice is of two bytes at most"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && *last_style == style_index
             && *last_level == bidi_level
             && cluster_range.end == at"""
@@ -103,7 +103,7 @@ to = """            && *last_style == style_index
 
 [[mutant]]
 name = "runs: a run is as wide as its last shaped run"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/line_box.rs"
 from = """                        advance += stretch.advance;
                         has_glyphs |= stretch.has_glyphs;"""
 to = """                        advance = stretch.advance;
@@ -111,7 +111,7 @@ to = """                        advance = stretch.advance;
 
 [[mutant]]
 name = "runs: a run has glyphs when its last shaped run has"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/line_box.rs"
 from = """                        advance += stretch.advance;
                         has_glyphs |= stretch.has_glyphs;"""
 to = """                        advance += stretch.advance;
@@ -119,7 +119,7 @@ to = """                        advance += stretch.advance;
 
 [[mutant]]
 name = "runs: a run is of its last shaped run's clusters"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/line_box.rs"
 from = """                        span = Some(span.map_or(stretch.start, |span| span.start)..stretch.end);"""
 to = """                        span = Some(stretch.start..stretch.end);"""
 
@@ -210,7 +210,7 @@ to = """        *embolden == other.embolden
 
 [[mutant]]
 name = "shared: a text has its first shaped run's font alone"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/fragments.rs"
 from = """                .partition_point(|run| run.text_range.start < bytes.end)
                 .max(first);"""
 to = """                .partition_point(|run| run.text_range.start < bytes.end)
@@ -219,14 +219,14 @@ to = """                .partition_point(|run| run.text_range.start < bytes.end)
 
 [[mutant]]
 name = "shared: a text's shaped runs are counted from the one after its first"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/fragments.rs"
 from = """                .partition_point(|run| run.text_range.end <= bytes.start);"""
 to = """                .partition_point(|run| run.text_range.end <= bytes.start)
                 + 1;"""
 
 [[mutant]]
 name = "shared: a line's end is as wide as a space in its text's first font"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/fragments.rs"
 from = """                .next_back()
                 .map_or(span.run_index, |(run, _)| run),"""
 to = """                .next_back()
@@ -244,7 +244,7 @@ to = """        *read = read.saturating_add(1);
 
 [[mutant]]
 name = "shared: an ellipsis is drawn in no font"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/fragments.rs"
 from = """    let shared = SharedTextRun::new(&shaped, 0..1, metrics, None, style);"""
 to = """    let shared = SharedTextRun::new(&shaped, 0..0, metrics, None, style);"""
 

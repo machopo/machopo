@@ -123,19 +123,19 @@ to = """        }
 
 [[mutant]]
 name = "layout: the shaper is given no ranges"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """            None => (&shape_styles[..], shape_ranges.ranges()),"""
 to = """            None => (&shape_styles[..], &[][..]),"""
 
 [[mutant]]
 name = "layout: an atomic inline is in the style of the text before it"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """                    shape_ranges.push(byte_index, 0);"""
 to = """"""
 
 [[mutant]]
 name = "layout: a run is shaped in the style of the one before"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """                shape_ranges.push(range.start, shape_id);"""
 to = """                if shape_ranges.ranges().is_empty() {
                     shape_ranges.push(range.start, shape_id);
@@ -149,7 +149,7 @@ to = """        styles.push(byte, 0);"""
 
 [[mutant]]
 name = "styles: a range starts at the text's start"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/items.rs"
 from = """            start: u32::try_from(start).unwrap_or(u32::MAX),
             style,"""
 to = """            start: 0,

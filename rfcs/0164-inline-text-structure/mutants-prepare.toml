@@ -6,13 +6,13 @@ timeout = 600
 
 [[mutant]]
 name = "per character: the ones before the first that differs aren't written"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """                Some(all) => self.each.resize(self.len, all),"""
 to = """                Some(_) => {}"""
 
 [[mutant]]
 name = "per character: none of a value counts as one that differs"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """        if count == 0 {
             return;
         }
@@ -21,13 +21,13 @@ to = """        #[cfg(debug_assertions)]"""
 
 [[mutant]]
 name = "per character: all alike though two differ"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """        if self.each.is_empty() { self.all } else { None }"""
 to = """        self.all"""
 
 [[mutant]]
 name = "one style: the text is shaped in the block's"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """            [all] => shape_styles.get(all.style as usize..(all.style as usize).saturating_add(1)),"""
 to = """            [_] => shape_styles.get(0..1),"""
 
@@ -56,7 +56,7 @@ to = """                of == font && letter.to_bits() == letter_spacing.to_bits
 
 [[mutant]]
 name = "line breaks: a text all under one rule is under the normal one"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """        let first_lb = char_line_breaks
             .all()
             .or_else(|| per_char_lb.first().copied())"""
@@ -66,6 +66,6 @@ to = """        let first_lb = per_char_lb
 
 [[mutant]]
 name = "line breaks: a text under two rules is under its first"
-file = "crates/layout/src/text.rs"
+file = "crates/layout/src/inline/content.rs"
 from = """        let per_char_lb = char_line_breaks.each();"""
 to = """        let per_char_lb: &[LineBreakRule] = &[];"""

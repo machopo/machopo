@@ -2529,8 +2529,8 @@ class CategoryTests(unittest.TestCase):
     def test_machopos_frames_by_crate(self):
         self.assertEqual(self.kind("main", "<dom::Cx>::link"), "DOM")
         self.assertEqual(self.kind("main", "<style::Walk>::cascade"), "style")
-        self.assertEqual(self.kind("main", "<layout::text::InlineContent>::new"), "text")
-        self.assertEqual(self.kind("main", "<layout::inline::InlineLayout>::try_line"), "text")
+        self.assertEqual(self.kind("main", "<layout::inline::content::InlineContent>::new"), "text")
+        self.assertEqual(self.kind("main", "<layout::inline::break_lines::InlineLayout>::try_line"), "text")
         self.assertEqual(self.kind("main", "text::shape::ShapeContext::shape"), "text")
         self.assertEqual(self.kind("main", "<layout::BoxTree>::lay_out_box"), "box layout")
         self.assertEqual(self.kind("main", "html::fast_path::scan"), "HTML parse")

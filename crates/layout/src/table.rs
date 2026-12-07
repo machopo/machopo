@@ -39,11 +39,11 @@ use taffy::{
     compute_leaf_layout, compute_oof_layout,
 };
 
+use crate::inline::{AtomicInlines, Edge, InlineItem, relative_offset};
 use crate::logical::{
     BoxStrut, LogicalOffset, LogicalRect, LogicalSize, PhysicalSide, WritingModeConverter,
     start_sides, to_physical_delta,
 };
-use crate::text::{AtomicInlines, Edge, InlineItem, relative_offset};
 use crate::{
     BoxRole, BoxTree, Child, CollapsedBorder, CollapsedBorders, ContentContext, LayoutBox,
     TableColumn, border_rect, content_box_inset,

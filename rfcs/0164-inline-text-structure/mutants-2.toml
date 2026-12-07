@@ -6,14 +6,14 @@ timeout = 600
 
 [[mutant]]
 name = "start: the cluster that stopped a stretch starts another"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        !self.stopped_the_last
             && self.unspaced"""
 to = """        self.unspaced"""
 
 [[mutant]]
 name = "start: a run with a spacing is taken a stretch at a time"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && self.unspaced
             && self.wraps"""
 to = """            && self.wraps"""
@@ -34,21 +34,21 @@ to = """            && !self.glued"""
 
 [[mutant]]
 name = "start: a stretch starts at a cluster glued to its tag"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && !self.glued
             && self.after_soft_hyphen == SoftHyphens::Break"""
 to = """            && self.after_soft_hyphen == SoftHyphens::Break"""
 
 [[mutant]]
 name = "start: a stretch starts after a soft hyphen that draws or doesn't break"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """            && !self.glued
             && self.after_soft_hyphen == SoftHyphens::Break"""
 to = """            && !self.glued"""
 
 [[mutant]]
 name = "start: no stretch is taken"
-file = "crates/layout/src/inline.rs"
+file = "crates/layout/src/inline/break_lines.rs"
 from = """        !self.stopped_the_last
             && self.unspaced"""
 to = """        false && !self.stopped_the_last
