@@ -38,3 +38,10 @@
 ### 收尾（2026-12-07）
 
 使用者決定這份 RFC 到此為止。量測用的東西都還原了：V8 的 build 目錄重新照沒有 profile 的設定編過（`mksnapshot` 的指令裡沒有 `--turbo-profiling-input`），`../third_party/rusty_v8_artifacts` 的 archive 和量測前的 sha256 相同；兩份暫時的 artifact 和兩個 target 目錄刪掉了。rusty_v8 的 fork 沒有修改，machopo 只有這份 RFC 的文件。過濾 profile 的做法：拿 `mksnapshot` 帶 `--warn-about-builtin-profile-data` 跑一次列出的 builtin，把 profile 裡它們的 `builtin_hash`、`block_hint`、`block`、`block_count` 各行拿掉，`builtin_count` 留著。
+
+### 收尾之後：JS 照 tier 分（2026-12-07，使用者要求）
+
+machopo、Fedora 的 Chromium 158 和 Chrome for Testing 152 各取樣一次（20 個 suite 各 5 個 iteration），結果和做法在 `docs/performance-gaps.md` 的「JS 拆開：和同一版 V8 的 Chrome 直接比」。和這份 RFC 有關的兩點：
+
+- 「待決定」原本的問題「JS 的時間有多少在 builtin 裡」：machopo 的 JS 一類約 305 ms 裡，builtin 約 134 ms、V8 的 C++ 約 104 ms、JIT 的程式約 68 ms（第 1 段量完時從舊樣本估的「builtin 至少 60 ms」是只看每個 suite 前幾十個函式的下限）。
+- JS 直接呼叫的 builtin，machopo 117.9 對 Chrome for Testing 108.7 ms（+9.2），再往下一兩層的 44.0 對 48.9（−4.9）：Chrome 的 builtin（有完整的 builtins PGO 和 sandbox）合起來只比 machopo 少約 4 ms。這和第 1 段量不出差別一致，自己訓練 profile（選項 C）的上限也就是這個量級。

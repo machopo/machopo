@@ -34,7 +34,7 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 763.8 ms、Chrome 672.4 ms；�
 | V8 API | 14 | 19 | −5 | 1.175 | −6 |
 | 合計 | 764 | 672 | +91 | | +269 |
 
-JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome 快的類別抵掉一部分，所以加起來超過十成）；文字和 style 和 Chrome 持平。文字照 suite 分（同一天稍早的那次取樣，那時是 45.4 對 45.2 ms）：Editor-TipTap 是 12.2 對 19.2 ms（−6.9），其他 19 個 suite 合計 33.2 對 26.0 ms（+6.7）：Perf-Dashboard +3.9、Charts-chartjs +2.3（canvas 的文字），其餘各在 ±1 ms 以內。canvas 不在表裡：Chrome headless 在 Linux 上的 canvas 2D 在 main thread 上 raster（35 ms），machopo 的在另一條 thread 上（2 ms），不是差距。以下是 2026-12-05 的取樣：分不到類的（「other」）machopo 37、Chrome 63 ms；machopo 的裡面有 `gfx` 的 11 ms（`Path::bounds`、`Transform::then`，paint 和 layout 都呼叫）、`renderer` 的 11 ms、`url` 的 6 ms。Blink 的 binding 和 DOM 編在同一個 binary 裡，兩類的界線和 machopo 不完全對得上：兩類合計 machopo 136、Chrome 80 ms。
+照這張表 JS 佔了差距的三分之二，但 JS 那一列是高估、DOM 和 bindings 是低估（「JS 拆開」：和同一版 V8 的 Chrome 直接比，JIT 的程式和 builtin 只差約 6 ms）。表上 DOM 和 bindings 合計近六成（比 Chrome 快的類別抵掉一部分，所以加起來超過十成）；文字和 style 和 Chrome 持平。文字照 suite 分（同一天稍早的那次取樣，那時是 45.4 對 45.2 ms）：Editor-TipTap 是 12.2 對 19.2 ms（−6.9），其他 19 個 suite 合計 33.2 對 26.0 ms（+6.7）：Perf-Dashboard +3.9、Charts-chartjs +2.3（canvas 的文字），其餘各在 ±1 ms 以內。canvas 不在表裡：Chrome headless 在 Linux 上的 canvas 2D 在 main thread 上 raster（35 ms），machopo 的在另一條 thread 上（2 ms），不是差距。以下是 2026-12-05 的取樣：分不到類的（「other」）machopo 37、Chrome 63 ms；machopo 的裡面有 `gfx` 的 11 ms（`Path::bounds`、`Transform::then`，paint 和 layout 都呼叫）、`renderer` 的 11 ms、`url` 的 6 ms。Blink 的 binding 和 DOM 編在同一個 binary 裡，兩類的界線和 machopo 不完全對得上：兩類合計 machopo 136、Chrome 80 ms。
 
 ## 每個 suite
 
@@ -58,7 +58,7 @@ JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome �
 - **文字**（2026-12-07）：machopo 最多的是 `InlineContent::new`（自己 3.7 ms）、`shape_with_line_breaks`（3.4）、斷行讀位置表（`Clusters::plain_stretch`，3.1）、建 fragment（`fragments_sharing`，2.9）、算內容的寬度（`compute_content_widths`，2.5）、從字型的表讀資料（`FontRef::table_data`，2.5）、`InlineContent::break_lines`（2.0）、`try_line`（1.8）。Chrome 是 HarfBuzz 的 shaping（GPOS 的 `PairPosFormat1_3::apply` 2.2、`hb_ot_shape_internal` 1.8）、`ShapeResultView::ComputeInkBounds`（1.8）、`ShapeResult::InsertRun`（1.5）、ICU 的斷行（1.4）、`InlineLayoutAlgorithm::Layout`（1.4）。
   - **Editor-TipTap**（文字 12.2 對 19.2 ms）：比 Chrome 少的大半是 shaping 的段落快取：第二個 iteration 起文件的文字和上一輪一樣，machopo 不重新 shaping，Chrome 每一輪都重做。第一次 shaping 一段文字的成本沒有另外和 Chrome 比。
   - **其他 19 個 suite**（合計 33.2 對 26.0 ms）：多的在 Perf-Dashboard（+3.9）和 Charts-chartjs（+2.3，canvas 的文字）；其餘 17 個合計 +0.5。
-- **JS**：兩邊最多的是同一批 JS 函式和 regexp，machopo 各慢 1.2 到 1.5 倍，沒有單一的慢路徑：V8 的 build 設定（machopo 用的 V8 沒有 PGO）和給 V8 的設定。
+- **JS**：兩邊最多的是同一批 JS 函式和 regexp。照「各類」的換算 machopo 各慢 1.2 到 1.5 倍，但那是換算造成的：直接比樣本數，JIT 的程式和 Chrome 持平（「JS 拆開」）。
 - **style**（2026-12-05 的取樣；2026-12-06 接連落地兩輪大型優化：第一輪完成 `ComputedStyle` 分組瘦身（592 → 152 B）、雙表 `MatchedPropertiesCache` partial hit、CSS `Value`/`Declaration` 瘦身（136/144 → 24/32 B）、SVG presentation hints 快路徑／快取、`Walk::element` clean 早退與單鏈 layout flush，macOS M4 Speedometer 3.1 幾何平均降 2.0%；第二輪完成 Walk／動畫膠合層瘦身（`StyleRecalcRoot`、`transition: all` 群組 `Arc::ptr_eq` 與具名 transition 零配置堆疊快路徑）、純 safe Rust 統一 Bytecode Selector Matcher 與冷熱分離 `RuleIndex`、`SelectorQuery` 統一 bytecode＋`has_class_without_alloc` 加速、Pass 1／Pass 2 解耦，以及按需可重用 SoA `FlatTree`＋實例擁有惰性 `StylePool`（`in_place_scope` 動態工作竊取＋唯讀 L2／私有 64-set L1 熱回併快取）多核平行重算，macOS M4 Speedometer 3.1 幾何平均再降 3.6%（`0.964`，`samply` `recalc_style` 降逾 25%、`SelectorQuery` 降 13.3%），Linux 雙邊快照尚未重跑）：原取樣 machopo 是比對規則（`Walk::matching` 8 ms、`collect_rule_blocks` 4 ms）、走樹（`Walk::children` 7 ms）、selector 比對（`matches_complex_selector_internal` 6 ms）、`querySelector`（`SelectorQuery::query_first` 4 ms）、presentation hint（`hints::declarations` 3 ms）、cascade（2 ms）；Chrome 是收集規則（`ElementRuleCollector`）、`SelectorChecker`、`RecalcOwnStyle`，各 3 ms 以內。
 - **DOM**：machopo 是 `attribute_value_by_id`（7.5 ms）、插入時的 `link`（6.5 ms）、名稱的查找（`names::find_fixed`）、`intern_value`、`create_html_element_with_attributes`、`class_names`、`form_subtree_inserted`、建節點（`Cx::node`）；Chrome 是 `Element::RemovedFrom`、`InsertedInto`、`EventDispatcher::Dispatch`、`AttributeChanged`。
 - **bindings**：machopo 是 indexed getter 和 method 的 trampoline（各 1 到 2 ms）、`call_listener`、overload 的分派；Chrome 是 `V8DOMWrapper::CreateWrapper`（1 ms），其餘都在 0.5 ms 以內。
@@ -95,6 +95,26 @@ JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome �
   - **建行**（+3.0）：`break_lines` 自己 1.85 ms，四分之三在行結束時把斷好的行轉成排好的行，最大的一塊是搬動 `LaidOutLine`；`fragments_sharing` 1.44 ms（四成在收集 inline box 的 fragment）；建 fragment 時每次重新從字型檔讀表（`FontRef::table_data`、`FileRef::new` 等合計約 0.6 ms）；配置和 `memmove` 約 1.5 ms。
   - **字型和 metrics**（+1.3）：最大的是 `ServedFonts::prepare_text` 0.5 ms。
 - **照 suite**，比 Chrome 多最多的階段：Editor-TipTap 是準備內容 +1.5、shaping 周邊 +0.8、字型 +0.5；Perf-Dashboard 是單行文字 +1.2、準備內容 +0.9；NewsSite-Next 是準備內容 +0.7、shaping 周邊 +0.6；NewsSite-Nuxt 是建行 +0.6、shaping 周邊 +0.5。
+
+## JS 拆開：和同一版 V8 的 Chrome 直接比
+
+2026-12-07 的取樣，三個瀏覽器在同一台機器上各跑 20 個 suite、各 5 個 iteration：machopo（V8 15.2.124.1）、Chrome for Testing 152（V8 15.2.124.21，同一個分支）、Fedora 的 Chromium 158（V8 15.8）。這一節不用「各類」的換算：Chrome for Testing 沒有符號，但 V8 會自己報 JIT 程式的名字，所以只看樣本落在哪（leaf）和它離最近的 JS 函式幾層，直接比樣本數，再各自用自己的總時間換成每個 iteration 的 ms（兩邊都約 0.04 ms 一個樣本）。
+
+| 樣本在哪 | machopo | Chrome for Testing 152 | 差 |
+| --- | ---: | ---: | ---: |
+| JIT 編出來的 JS 程式和 regexp | 61.7 | 60.0 | +1.7 |
+| JS 直接呼叫的 builtin（inline cache、`Call*`、字串…） | 117.9 | 108.7 | +9.2 |
+| builtin 再呼叫一兩層 | 44.0 | 48.9 | −4.9 |
+| 從 JS 呼叫下去更深的（V8 的 C++ runtime，和 JS 呼叫的 DOM、bindings、強制的 style 和 layout） | 395.9 | 304.3 | +91.6 |
+| 不在 JS 底下的（frame 裡的 style、layout、paint、parse…） | 140.8 | 150.5 | −9.7 |
+| 合計 | 760.2 | 672.4 | +87.8 |
+
+- **JIT 的程式持平**。照 tier：解譯器 2.3 對 2.5、baseline 18.6 對 15.0、Maglev 26.7 對 29.7、TurboFan 6.8 對 7.8、regexp 5.4 對 3.9 ms。machopo 在 baseline 多一點、在 Maglev 和 TurboFan 少一點，合計一樣：沒有停在比較低的 tier。
+- **builtin 多約一成以內**（第二列在 machopo 這一側 98% 是 builtin，Chrome 那一側沒有名字，用同樣的定義數）。多的幾乎都在 baseline 的程式呼叫的那些。
+- **整個差距都在第四列**，那一列混著兩種東西，Chrome for Testing 沒有符號所以分不開：V8 自己的 C++ runtime（machopo 約 105 ms：編譯、IC miss、`JSON.parse`、字串的 intern…），和 JS 呼叫的 DOM 和 bindings（machopo 約 290 ms）。
+- **和沒有 Google 的 PGO 的 Chromium 比**（Fedora 的 158，有符號，照「各類」的規則分，直接比樣本數）：JS 一類 7446 對 7349 個樣本（1.01）：builtin 0.99、V8 的 C++ 1.04、Maglev 的程式 0.98、baseline 1.07。machopo 跑 JS 花的 CPU 和它一樣。
+- **所以「各類」的 JS +60 ms 是高估**。那張表的 Chrome 一側是 Fedora 的比例乘上 Chrome for Testing 的時間，等於假設 Google 的 build 讓每一類都快同樣的倍數；JIT 的程式和 builtin 其實沒有變快（上表前三列合計 223.6 對 217.6 ms，+6），變快的是 C++。JS 一類真正的差是這 6 ms 加上 V8 的 C++ runtime 那一部分（上限是 Google 的 build 在 105 ms 上能省的，沒有直接量到）；表上算給 JS 的其餘部分，實際在 Blink 的 C++ 那幾類（DOM、bindings、GC…），它們真正的差比表上大。合計的差是直接量的，不受影響。
+- 試過替 V8 的 builtin 加 profile（照 Chrome 的 builtins PGO：Google 照 V8 版本公開的 profile，在沒開 sandbox 的 build 上對得上 905 個 builtin 裡的 703 個，把對不上的濾掉之後交給 `mksnapshot`）：20 個 suite 合計 760.2 → 755.0 ms，幾何平均 −0.3%，沒有一個 suite 兩邊的範圍分得開，沒有採用。
 
 ## GC
 
@@ -148,7 +168,7 @@ JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome �
    - canvas 的 `measureText`：每次把每個 glyph 的外框讀一遍算墨水的範圍（2026-12-05 的取樣 6 對 0.4 ms，沒有再動）。
    - 一次修改之後重新收集行內內容的 block，用計數量過：TipTap 以外的 19 個 suite 裡 55% 的文字是「新的 block、文字看過」（framework 重做 DOM），段落 cache 幾乎都命中；同一個 block 只改了一部分文字的不到 1%。TipTap 的兩步都把整份文件（244 KB）重新 shaping（一步換新的 DOM，一步全選改粗體），Chrome 也是。所以 Blink 在 block 上沿用沒變的 item 的 `ShapeResult` 那一套，在這裡幾乎用不到。
    - 斷行做的次數比收集的多：TipTap 的每一段都被問內容寬度是 `body`（flex）要 item 的 min-content 寬度，Chrome 也算；寬度不由內容決定的 box 真的排版時不再先算內容寬度；NewsSite 的重斷行是 flex 的 item 在兩個寬度各排一次，taffy 為什麼這樣還沒查。
-2. **JS**（+65 ms）：每個函式各慢 1.2 到 1.5 倍，是 V8 的 build（沒有 PGO），不重編 V8 就沒有可以做的。
+2. **JS**（2026-12-05 估 +65 ms，高估）：2026-12-07 和同一版 V8 的 Chrome 直接比，JIT 的程式持平、builtin 多不到一成（合計約 +6 ms），各 tier 的比例也一樣（「JS 拆開」）。剩下能差的只有 V8 自己的 C++ runtime（machopo 約 105 ms），那是 build 的差別（Chrome 的 C++ 有 PGO）。替 builtin 加 profile 試過，沒有效果。
 3. **DOM 和 bindings**（合計 +57 ms）：binding 每次呼叫剩下的固定成本是進出 callback 存的暫存器、型別的 tag 不是編譯期的常數（這兩項寫法上還能拿掉）、unwrap 比 tag、cage 的檢查、`read_weak` 的 barrier（unwrap 照 Blink 的 `ToWrappableUnsafe` 不比要改 `bindings` 的 `unsafe` 論證）；V8 那一側還有兩個 front（會跑 script 的呼叫在另一個上面跑），可以併成一個。DOM 那一側：照 id 查屬性（`attribute_value_by_id`）、插入時的連結、名稱的查找（每次呼叫用名稱的文字查固定名稱表）、`cssText`、`innerHTML` 的序列化、`style` 的宣告的解析、`matches` 的 selector、`textContent`（blink_perf 上各是 Chrome 的 1.7 到 3.2 倍）。**DOM 的資料怎麼配置也在這裡**：取樣算在 GC 的約 10 ms 是配置，`HeapVector` 和它的 store 每次兩個物件（Blink 的屬性存在元素的陣列裡），屬性和文字節點各一次 `alloc_at`。
 4. **style**（2026-12-05 取樣 +31 ms，2026-11-10 是 +78；2026-12-06 接連完成資料模型／MPC partial hit／SVG hints 第一輪與統一 bytecode selector matcher／`StyleRecalcRoot`／`SelectorQuery`／Pass 1–2 解耦／按需 `FlatTree`＋`StylePool` 多核平行第二輪，macOS M4 Speedometer 兩輪合計幾何平均降約 5.5%，Linux 雙邊快照尚未重跑）：待重跑 Linux 雙邊快照確認殘餘差距；再下去的方向為 Lazy-Sync 持久 SoA＋規則級增量、Shadow DOM 內部平行化與 `:has()` 精細 invalidation。
 5. **GC**（取樣 +28 ms，2026-11-10 是 +12）：多出來的大半是 V8 預先做的 scavenge 落在計時的區間裡，scheduler 已經把它排到其他到期的 task 之後（「GC」那一節），重量之後取樣是 33 對 16 ms（+17）；scavenge 每一次比 Chrome 長（平行的那一段、重設 traced handle）還沒查。已知剩下的小項（合計約 2 到 3 ms，都要改 rusty_v8 的 fork 的 C++、重編 V8）：重設被丟掉的 wrapper 的 root 不經過 Rust（約 1.5 ms）；字串快取的 weak global（約 0.5 ms）；照 Blink 告訴 V8 頁面正在載入（最多約 1 ms，記憶體的高峰變高）；拿掉空的 `CppHeap` 的開銷。
@@ -164,4 +184,5 @@ JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome �
 2. `python3 scripts/bench.py speedometer --sample --iterations 5`（machopo 的樣本）和 `--sample --browser chrome --iterations 5`（Fedora 的 Chromium：`sudo dnf install chromium`、`sudo dnf debuginfo-install chromium`；debug repo 沒有裝著的那一版時，`debuginfod-find debuginfo <build id>` 從 Fedora 的 debuginfod 取，build id 用 `readelf -n` 讀，`perf` 會從它的 cache 找到），同一天跑：第二個跑完寫出 `target/bench/speedometer/categories.md`，「各類」「每個 suite」「每一類最多的函式」照它改寫（`benchmarks.md`）。crate 改名、加新的 crate 時先看 `scripts/bench/speedometer/categories.py` 的對照表認不認得：不認得的掉進「other」，那一類看起來就變少。
 3. `python3 scripts/bench.py blink-perf --pages …`（上面的頁）。
 4. `python3 scripts/bench.py blink-perf --gc --pages …`（「GC」那一節的五頁，加上 `bindings/insert-before.html`；`benchmarks.md`）。
-5. 「文字照階段分」沒有現成的工具：從第 2 步留下的 folded stack（`target/bench/speedometer/sample/` 的 `<suite>-machopo.folded` 和 `-chrome.folded`），把文字一類的樣本照那一節列的函式分（stack 上最外層碰到的那一個階段）。
+5. 「JS 拆開」沒有現成的工具：`--sample --browser chrome --chrome-binary <Chrome for Testing 的 chrome>` 再取樣一次（先把 Fedora 那次的 `-chrome.folded` 另外存起來，會被蓋掉），三份 folded stack 各自數 leaf 是 `JS:`（第四個字元是 tier：`~` 解譯器、`^` baseline、`+` Maglev、`*` TurboFan）或 `RegExp` 的樣本，其餘照 leaf 和最近的 JS frame 之間隔幾個 frame 分。
+6. 「文字照階段分」沒有現成的工具：從第 2 步留下的 folded stack（`target/bench/speedometer/sample/` 的 `<suite>-machopo.folded` 和 `-chrome.folded`），把文字一類的樣本照那一節列的函式分（stack 上最外層碰到的那一個階段）。
