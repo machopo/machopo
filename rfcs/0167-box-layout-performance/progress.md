@@ -195,3 +195,17 @@ Linux x86_64（Fedora 45）。做法在 `README.md` 的第 4 段。
 
 **跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 525；`paint` 10 和 315；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout -p paint -p renderer --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt svg css/css-masking html/rendering/replaced-elements`（345 個測試，9116 個檢查）：都沒有非預期的結果，交叉檢查沒有觸發。
 
+**量測**（這一步 `f6af2a4f` 對它之前的 `30fe9f6b`，兩個版本輪流）。Speedometer 的五個 suite（各 3 輪、每輪 10 個 iteration；中位數和 95% 區間，ms）：
+
+| Suite | 之前 | 之後 | 變化 |
+| --- | --- | --- | ---: |
+| React-Stockcharts-SVG | 74.7 (73.0–76.8) | 72.9 (70.7–75.3) | −2.3% |
+| NewsSite-Next | 65.0 (63.2–66.2) | 64.6 (64.0–67.0) | −0.5% |
+| NewsSite-Nuxt | 54.1 (52.9–54.8) | 54.7 (53.6–56.3) | +1.3% |
+| TodoMVC-Svelte-Complex-DOM | 14.1 (13.8–14.3) | 14.4 (14.0–14.5) | +1.8% |
+| Perf-Dashboard | 48.0 (46.9–48.8) | 47.6 (46.4–48.4) | −0.8% |
+
+五個的幾何平均 −0.1%。有 SVG 的只有 Stockcharts；其他四個的變化和前幾段同樣的程式互比時一樣大（雜訊）。Stockcharts 三輪的區間有重疊，所以單獨再量一次，各 6 輪：75.4 (74.2–76.5) → 72.8 (71.4–73.8)，−3.4%（約 −2.6 ms），區間不重疊；每輪的中位數是 76.0、74.9、75.5、73.4、75.6、75.1 對 73.9、71.1、73.1、73.3、73.3、70.8。記憶體的峰值 430 對 431 MB。開始前估的是約 4 ms（重排 5.9 ms 的三分之二）：量到的是它的一半多，差的是比對本身、每個節點各自配置，和縮放那幾步只有三到四成的節點相同。
+
+blink-perf 的十頁（各 3 輪）時間的幾何平均 +0.4%：十頁都沒有 SVG，八頁在 ±0.8% 以內，`nested-tables-with-overflow-auto` 和 `flexbox-deeply-nested-column-flow` 各 −2.0% runs/s（這一步沒有改到它們走的程式；同樣的程式編兩次，一頁可以差到這麼多）。
+
