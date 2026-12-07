@@ -909,3 +909,58 @@ peak memory −0.6% 到 +0.6%。
 
 結論：這一頁慢不是因為沒走字詞快取。和 Chrome 的差距現在是 52.8 對 42.5 ms（1.24 倍；42.5 是 RFC 開始前量的 Chrome），看得出多做的是選字型的 12.3%。
 
+
+## 第 7 段：先用第一個字型 shaping（2026-12-07）
+
+對 `c47fac5f`。「已決定的事項」第 17 條。
+
+做了什麼：
+
+- `text` 的 `shape_text`（整段 shaping 裡沒有 inline object 的一段文字）和 `shape_words`（一個字）先用樣式的第一個可用字型（`FontSelector::first_font`）shaping，再用 `lacking_units` 從結果讀缺什麼：沒有缺，這次 shaping 就是結果；有缺，`font_runs` 把範圍分成每段一個字型（缺的單位問 `select`，其餘是第一個字型，相鄰同字型的併起來），每段各自 shaping。
+- `lacking_units`：glyph 照文字的順序（從右到左的 buffer 反過來），在「同時是 shaping 的 cluster 開頭和 grapheme 開頭」的 glyph 切成單位，單位裡有 `.notdef`（控制字元的不算）就是缺的；單位的 byte 範圍到下一個單位的第一個 glyph 為止，所以沒有 glyph 的字元跟著前一個單位。
+- `shape_segment_whole`：有 emoji 的 segment 照舊走逐個 grapheme 的 `shape_clusters`；其餘在 inline object 的地方切開，object 自己一個 run、用前一個 run 的字型（沒有時問 `select`），中間的文字交給 `shape_text`。
+- 拿掉 `FontSelector::select_whole`、`covers_whole`、debug 的 `first_covers` 和它們的比對。
+- `cluster_coverage` 不要求字型有控制字元（tab 除外）：`is_undrawn_control`。
+
+量之前的兩個版本（都沒有 commit）：
+
+- 只改整段的路、留著「第一個 cluster 第一個字型有才試」的防護，缺 glyph 時切出留下的 glyph：`latin-ebook` 54.3 → 49.1 ms（`perf` profile 的 build）。取樣看到剩下的 `select` 5.0% 全是換行字元：每個 `"\n"` 都問遍 fallback 的字型、最後回到第一個。加了控制字元的規則之後 46.0 ms。
+- 把以字為單位的路也改掉之後，發現兩條路必須是同一個判斷（debug build 的比對），防護和切 glyph 都拿掉，成為現在的寫法：46.4 ms。
+
+看得到的改變：
+
+- 字元表沒有、但 shaping 得出來的字留在第一個字型（測試：造出來的字型沒有 U+00E1、有 `a` 和 U+0301，`á` 排成那兩個 glyph，不問別的字型）。
+- 沒有 glyph 的字元跟著前一個字換字型：`layout` 的 `an_ellipsis_and_a_hyphen_are_measured_with_their_style_s_first_font` 裡 `XX&shy;` 那一片從 2 個 glyph 變成 3 個，soft hyphen 原本算第一個字型的（那個字型沒有 glyph 可以代替它，所以沒有 glyph），現在和前面的 `X` 一起在 Ahem，是一個寬度為零的空白 glyph；寬度照舊 40px。
+
+測試：
+
+- `text` 單元測試（`fonts.rs`）：`the_first_font_is_the_one_a_cluster_it_has_is_given`、`a_cluster_with_a_variation_selector_is_in_the_font_of_what_it_follows`、`a_character_no_font_draws_is_in_the_first_font_with_none_looked_for`（取代 `select_whole` 的四個）。
+- `text` 整合測試，新的 `shape_fonts.rs`：`a_character_the_first_font_shapes_from_its_parts_stays_in_it`、`what_the_first_font_lacks_is_looked_for_a_grapheme_cluster_at_a_time`（重音跟著底字；不是第一個字的字；相鄰的併成一個 run；沒有字型有的字元留在第一個字型）、`text_from_the_right_is_looked_for_in_the_order_it_is_read`、`a_line_feed_is_no_lack_of_a_font`、`an_inline_object_is_in_the_font_of_the_run_before_it`；除了從右到左的那個，都是以字為單位和整段各 shaping 一次、比對相同。`fonts.rs` 兩個數「問了幾次」的測試改了數字（整段 1 次、不再每個 cluster 一次）。
+- `cargo test -p text -p layout -p paint`：`text` 52 + 119、`layout` 67 + 515、`paint` 9 + 314，全過。
+- `mutants-first-font.toml`：26 條，25 條抓到。漏的一條「tab 也算沒有字型畫的控制字元」：只有第一個字型沒有空白時才不同，測試字型都有空白，記進 `docs/test-gaps.md`。原本記在那裡的「有 emoji 的 segment 不整段問一次」現在抓得到（拿掉條件的話 emoji 會被第一個字型排成缺的 glyph、再用沒有 emoji family 的問法找），刪掉。`mutants-shape.toml` 裡 `select_whole`、`covers_whole` 的幾條對不上現在的程式了，檔案開頭註明。
+- `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt`（和 5b 同樣的 14 個目錄）：22099 個檢查，0 個非預期。
+- `sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
+
+量測（`3c561892` 對 `c47fac5f`；Speedometer 9 次、blink-perf 5 次）：
+
+| | 前一步 | 這一步 | 差 |
+| --- | --- | --- | --- |
+| Editor-TipTap（ms） | 35.6（35.3–35.9） | 35.1（34.8–35.3） | −1.5% |
+| NewsSite-Next | 67.0（66.0–67.5） | 66.8（66.3–68.0） | −0.3% |
+| Perf-Dashboard | 47.4（46.9–48.0） | 47.6（47.2–48.1） | +0.5% |
+| TodoMVC-Preact-Complex-DOM | 15.0（14.7–15.3） | 14.7（14.5–14.9） | −1.7% |
+| TodoMVC-WebComponents | 21.3（21.1–21.4） | 21.2（21.0–21.4） | −0.2% |
+| 五個 suite 的幾何平均 | | | 0.994 |
+| `ArabicLineLayout`（runs/s） | 2432.2（2422.1–2440.0） | 2418.7（2413.3–2425.8） | 慢 0.6% |
+| `hindi-line-layout`（runs/s） | 2966.1（2960.6–2972.8） | 2927.7（2921.6–2938.1） | 慢 1.3% |
+| `japanese-kokoro-insert`（ms） | 15.2（15.2–15.3） | 15.3（15.2–15.4） | +0.7% |
+| `character_fallback`（ms） | 4.3（4.1–5.0） | 4.8（4.3–5.3） | +11.5% |
+| `latin-ebook`（ms） | 52.6（52.4–52.8） | 44.4（44.2–44.6） | −15.6% |
+| `line-layout`（runs/s） | 1666.8（1664.7–1669.7） | 1667.6（1663.0–1673.9） | 快 0.1% |
+| 六頁的幾何平均 | | | 0.994 |
+
+- `latin-ebook` 和 Chrome 的差距從 1.24 倍變成 1.04 倍（44.4 對 42.5 ms；42.5 是 RFC 開始前量的 Chrome）。
+- `character_fallback` 變慢是預期的代價：它每次把各種 script 的字元各放一個進同一段文字，每個 segment 都是第一個字型沒有的，現在多一次全部缺 glyph 的 shaping（commit 前的版本量到 +7.7%，同一個方向）。`japanese-kokoro-insert` 同樣的原因，commit 前量到 +2.0%、這次 +0.7%。
+- peak memory：−0.8% 到 +1.6%。
+
+`japanese-kokoro-insert` 的取樣（這一步的 `perf` profile，一次，4608 個樣本；約定的每步量測之外多做的，為了看多 shaping 的那一次佔多少）：以字為單位的 shaping 佔 15.6%，其中 `font_runs` 裡的 `select` 20.9%（對全部樣本；它也被別處呼叫）——每個缺的 cluster 逐個字型看字元表（`cluster_coverage` 13.2%），真的在 shaping 的（含多出來的那一次）只有 3.2%，`lacking_units` 0.5%。所以這類頁面下一塊是「缺的部分怎麼找到字型」，不是多出來的那次 shaping（README 的「待決定」第 1 條）。
