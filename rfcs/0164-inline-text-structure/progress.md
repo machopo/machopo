@@ -987,3 +987,26 @@ peak memory −0.6% 到 +0.6%。
 - 測試（`shape_fonts.rs`）：`what_the_first_font_lacks_is_in_the_first_of_the_fonts_that_has_it`（三個字型，每個 cluster 在第一個有它的字型，不管它前面是什麼）、`what_a_style_s_fonts_lack_is_in_a_font_its_script_falls_back_to`（Greek 的 fallback 兩個字型；Latin 開頭的文字拿得到 Latin 的 fallback）。script 的 fallback 測試設得了：`FontContext::collection` 是公開的，直接 `set_fallbacks`。
 - `cargo test -p text -p layout -p paint`：`text` 52 + 121、`layout` 67 + 515、`paint` 9 + 314，全過。`mutants-first-font.toml` 多一條（拿掉那一行），抓到。
 - `test.py reftest`（整套）：168 個檢查，0 個非預期。`test.py wpt`（同樣的 14 個目錄）：22099 個檢查，0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
+
+量測（`cb943e6d` 對 `3c561892`；blink-perf `layout/` 六頁各 5 次、Speedometer 五個 suite 各 9 次），程式的差別只有 `FontSelector::new` 多設一次 fallback：
+
+| 頁面 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | --- |
+| `layout/ArabicLineLayout.html` | runs/s | 2428.1 | 2417.7 | -0.4% |
+| `layout/hindi-line-layout.html` | runs/s | 2949.7 | 2932.3 | -0.6% |
+| `layout/japanese-kokoro-insert.html` | ms | 15.5 | 15.5 | +0.0% |
+| `layout/character_fallback.html` | ms | 5.0 | 5.0 | +0.0% |
+| `layout/latin-ebook.html` | ms | 44.3 | 45.2 | +2.0% |
+| `layout/line-layout.html` | runs/s | 1676.4 | 1668.5 | -0.5% |
+
+六頁時間的幾何平均 1.006。`latin-ebook` 的 2% 多半不是這一行：取樣裡 `set_fallbacks` 佔那一頁的 0.24%（每次 shaping 建一個 selector、設一次），同一個 `perf` build 只跑那一頁三次是 45.0–45.8 對 45.6–46.0 ms（約 +0.7%，在兩次之間的差距裡）；其餘是兩個 build 之間程式位置的差別。
+
+| Suite | 之前（ms） | 之後（ms） | 變化 | 記憶體 |
+| --- | --- | --- | --- | --- |
+| TodoMVC-WebComponents | 21.3 | 21.1 | -1.2% | -0.2% |
+| TodoMVC-Preact-Complex-DOM | 14.7 | 14.8 | +0.7% | -1.0% |
+| NewsSite-Next | 66.2 | 66.9 | +1.1% | -0.2% |
+| Editor-TipTap | 35.4 | 35.2 | -0.4% | +0.1% |
+| Perf-Dashboard | 47.4 | 47.3 | -0.2% | +0.7% |
+
+五個 suite 的幾何平均 1.000。
