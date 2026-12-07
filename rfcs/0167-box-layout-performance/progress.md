@@ -97,3 +97,34 @@ Linux x86_64（Fedora 45）。
 **mutation test**（`mutants-2.toml`，10 條，`cargo test -p layout -p paint`，同樣的記憶體限制）：第一次 7 條抓到、3 條沒抓到，都是改寫前就沒有測試守的行為，各補了上面的一個測試後重跑都抓到：out-of-flow 的位置對著整個陣列算（float 也算進去）、table 的 column 有 fragment（另外確認過整個條件拿掉會被抓到）、只先做第一個 out-of-flow 盒子的 fragment。抓到的 7 條：float 也排進 in-flow、沒有 float、out-of-flow 盒子不排進子節點、位置都算在最前面、out-of-flow 的子節點留在原地、out-of-flow 盒子的 fragment 不先做、釋放的盒子留在位子上。`LayoutBox::vacant` 的內容沒有弄壞：它和原本填的空盒子只差 taffy 的樣式和樣式指標，沒有人讀空位子的這兩樣。
 
 **跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 519；`paint` 10 和 314；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt css/css-position css/css-tables css/css-flexbox css/css-lists css/css-overflow`（1154 個測試，沒有非預期）。
+
+**量測**（這一步 `f4c94f95` 對第 1 段 `26504860`，兩個版本輪流各 3 輪）。
+
+Speedometer 的五個 suite（中位數和區間，ms）：
+
+| Suite | 之前 | 之後 | 變化 |
+| --- | --- | --- | ---: |
+| NewsSite-Next | 64.4 (63.0–65.3) | 64.6 (63.0–66.4) | +0.3% |
+| NewsSite-Nuxt | 54.9 (53.4–57.7) | 53.3 (52.7–54.5) | −2.9% |
+| TodoMVC-Svelte-Complex-DOM | 14.1 (13.9–14.4) | 14.4 (14.0–14.6) | +1.8% |
+| React-Stockcharts-SVG | 74.2 (73.4–75.4) | 74.1 (73.1–76.0) | −0.1% |
+| Perf-Dashboard | 47.6 (46.6–48.1) | 47.5 (46.8–47.8) | −0.2% |
+
+五個的幾何平均 −0.2%：這一步在這幾個 suite 上的效益（取樣估約 0.3 到 0.6 ms 一個）比它們的雜訊小，分不出來。Perf-Dashboard 在第 1 段的 +1.9% 這次是 47.6 對 47.5，沒有再出現。
+
+blink-perf `layout/` 的十頁：
+
+| 頁 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | ---: |
+| `subtree-layout-scrollable-area.html` | ms | 27.5 | 27.8 | +1.1% |
+| `flexbox-nested-rows-and-columns-auto-overflow.html` | runs/s | 16540.7 | 17208.5 | +4.0% |
+| `nested-tables-with-overflow-auto.html` | runs/s | 10236.6 | 10725.8 | +4.8% |
+| `many-block-children-fixed-inline-size.html` | runs/s | 2231.5 | 2253.5 | +1.0% |
+| `chapter-reflow-once.html` | runs/s | 1079.0 | 1080.7 | +0.2% |
+| `flexbox-row-nowrap.html` | runs/s | 6853.9 | 6888.7 | +0.5% |
+| `flexbox-deeply-nested-column-flow.html` | runs/s | 98600.6 | 98924.5 | +0.3% |
+| `flexbox-lots-of-data.html` | runs/s | 735.3 | 721.3 | −1.9% |
+| `many-block-children-rebuild-box-tree.html` | runs/s | 1103.0 | 1165.3 | +5.6% |
+| `subtree-detaching.html` | ms | 83.8 | 71.5 | −14.7% |
+
+十頁時間的幾何平均 −2.9%。釋放盒子的兩頁（`subtree-detaching`、`many-block-children-rebuild-box-tree`）快了 15% 和 5.6%。第 1 段慢了 3.7% 的那一頁（`flexbox-nested-rows-and-columns-auto-overflow`）回到 17208 runs/s，和第 1 段之前的 17186 一樣：這一步沒有改它走的路，所以那次是 build 的程式碼排列（工具的報告自己也寫：同樣的程式的兩個 build 在一頁上可以差到三分之一，看幾何平均）。`flexbox-lots-of-data` 的 −1.9% 照同樣的理由不當成變慢，下一段再看。
