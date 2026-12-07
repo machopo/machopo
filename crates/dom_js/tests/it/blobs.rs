@@ -127,16 +127,35 @@ fn promise_members_reject_what_they_throw() {
         run(
             "var reasons = (...promises) => Promise.allSettled(promises).then(results =>
                  log.push(results.map(r => r.status + ':' + (r.reason && r.reason.name)).join()));
+             var sentinel = new RangeError('no');
              reasons(Blob.prototype.text.call({}), Blob.prototype.bytes.call(document),
                      Element.prototype.scrollTo.call(window, 0, 0),
                      Object.getOwnPropertyDescriptor(Animation.prototype, 'ready').get.call({}),
+                     Object.getOwnPropertyDescriptor(PromiseRejectionEvent.prototype, 'promise').get.call({}),
+                     customElements.whenDefined(),
+                     customElements.whenDefined('bad'),
+                     new CSSStyleSheet().replace(),
+                     window.scrollTo(1),
+                     window.scrollTo({ behavior: 'bogus' }),
                      new Blob(['a']).text());
              log.push(Blob.prototype.text.name, Blob.prototype.arrayBuffer.length, window.scrollBy.length,
-                      Object.getOwnPropertyDescriptor(Animation.prototype, 'finished').get.name);
-             reasons(document.createElement('div').scrollTo({ get left() { throw new RangeError('no'); } }));"
+                      Object.getOwnPropertyDescriptor(Animation.prototype, 'finished').get.name,
+                      Object.getOwnPropertyDescriptor(PromiseRejectionEvent.prototype, 'promise').get.name);
+             document.createElement('div')
+                 .scrollTo({ get left() { throw sentinel; } })
+                 .catch(reason => log.push('exact:' + (reason === sentinel)));
+             var seen = null;
+             var boom = Promise.reject('x');
+             window.addEventListener('unhandledrejection', e => {
+                 e.preventDefault();
+                 seen = e.promise === boom;
+                 log.push('event:' + seen);
+             });"
         ),
-        "text / 0 / 0 / get finished / rejected:RangeError / \
-         rejected:TypeError,rejected:TypeError,rejected:TypeError,rejected:TypeError,fulfilled:undefined"
+        "text / 0 / 0 / get finished / get promise / exact:true / event:true / \
+         rejected:TypeError,rejected:TypeError,rejected:TypeError,rejected:TypeError,\
+         rejected:TypeError,rejected:TypeError,rejected:SyntaxError,rejected:TypeError,\
+         rejected:TypeError,rejected:TypeError,fulfilled:undefined"
     );
 }
 

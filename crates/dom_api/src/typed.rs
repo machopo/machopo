@@ -1269,14 +1269,6 @@ pub trait Front: DictFront {
         unreachable!("a front end that leaves an object for after the operation finishes it")
     }
 
-    /// The error a call giving a promise gives it rejected with, after the
-    /// operation: a new promise.
-    fn reject(&mut self, error: ApiError) {
-        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = error;
-        unreachable!("a front end binding a member giving a promise rejects it")
-    }
-
     /// A `[CEReactions]` member's element queue, left as its operation
     /// ended (`Cx::leave_ce_reactions` gave true): its reactions invoked,
     /// on a front end that runs script (`ScriptFront::invoke_left_reactions`).
@@ -2998,11 +2990,6 @@ pub trait RetType {
 
     /// After the operation: what `give` left, finished.
     fn finish<F: Front>(front: &mut F, pending: Self::Pending<F>);
-
-    /// The member's function failed: thrown (a promise's, rejected).
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.throw(error);
-    }
 }
 
 /// WebIDL's `[NewObject]` of interface `I`: a node the member always makes,
@@ -4246,10 +4233,6 @@ pub struct PromiseOfJson;
 impl RetType for PromiseOfJson {
     const DESC: TypeDesc = TypeDesc::Promise("any");
     finished_after!(DomString, finish_resolved_json);
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
-    }
 }
 
 impl<F: DictFront> DictHandle<F> for Option<BodyMember<F::Node>> {
@@ -4686,6 +4669,21 @@ pub struct Any;
 
 impl RetType for Any {
     const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = &'gc JsEdge;
+    no_pending!();
+
+    fn give<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, edge: &'gc JsEdge) {
+        op.ret_any(cx, edge);
+    }
+}
+
+/// WebIDL's `Promise<any>` kept as a JS edge (`PromiseRejectionEvent.promise`):
+/// read back as-is, with `TypeDesc::Promise("any")` so the JS front end wraps
+/// its getter in promise-rejection conversion (WebIDL's promise-typed attribute).
+pub struct PromiseEdge;
+
+impl RetType for PromiseEdge {
+    const DESC: TypeDesc = TypeDesc::Promise("any");
     type Ret<'gc> = &'gc JsEdge;
     no_pending!();
 
@@ -7242,10 +7240,6 @@ impl RetType for PromiseOfAny {
             PromisePending::Pending(id, existing) => front.finish_pending_promise(id, existing),
         }
     }
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
-    }
 }
 
 /// WebIDL's `ObservableArray<I>`, an attribute's type: the getter gives the
@@ -7297,10 +7291,6 @@ impl<I: Interface> RetType for Promise<I> {
     fn finish<F: Front>(front: &mut F, (object, interface): (ObjectRoot, usize)) {
         front.finish_resolved(object, interface);
     }
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
-    }
 }
 
 /// WebIDL's `Promise<I>` settled later (`wakeLock.request()`'s): a new
@@ -7323,10 +7313,6 @@ impl<I: Interface> RetType for PendingPromise<I> {
     #[inline(always)]
     fn finish<F: Front>(front: &mut F, promise: u64) {
         front.finish_pending_promise(promise, false);
-    }
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
     }
 }
 
@@ -9349,28 +9335,20 @@ impl RetType for PromiseOfUndefined {
     fn finish<F: Front>(front: &mut F, (): ()) {
         front.finish_resolved_undefined();
     }
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
-    }
 }
 
 /// WebIDL's `Promise<USVString>` (`text()`): a new promise, resolved with
-/// the string; a failure rejects it.
+/// the string; the JS wrapper converts thrown errors into rejections.
 pub struct PromiseOfString;
 
 impl RetType for PromiseOfString {
     const DESC: TypeDesc = TypeDesc::Promise("USVString");
     finished_after!(DomString, finish_resolved_string);
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
-    }
 }
 
 /// WebIDL's `Promise<ArrayBuffer>` (`arrayBuffer()`), or with `VIEW`
 /// `Promise<Uint8Array>` (`bytes()`): a new promise, resolved with a new
-/// buffer of the bytes; a failure rejects it.
+/// buffer of the bytes; the JS wrapper converts thrown errors into rejections.
 pub struct PromiseOfBytes<const VIEW: bool>;
 
 impl<const VIEW: bool> RetType for PromiseOfBytes<VIEW> {
@@ -9387,10 +9365,6 @@ impl<const VIEW: bool> RetType for PromiseOfBytes<VIEW> {
     #[inline(always)]
     fn finish<F: Front>(front: &mut F, value: Vec<u8>) {
         front.finish_resolved_bytes(value, VIEW);
-    }
-
-    fn fail<F: Front>(front: &mut F, error: ApiError) {
-        front.reject(error);
     }
 }
 

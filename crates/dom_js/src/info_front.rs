@@ -1775,11 +1775,6 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_resolved_constructor(definition));
     }
 
-    /// A promise rejected with the error, by the whole front end.
-    fn reject(&mut self, error: ApiError) {
-        self.with_scoped(|scoped| scoped.reject_with(None, error));
-    }
-
     /// An event handler's source compiled, by the whole front end.
     fn compile_event_handler(&mut self, target: &dom::TargetRoot, event_type: dom::NameId) {
         self.with_scoped(|scoped| scoped.compile_event_handler(target, event_type));

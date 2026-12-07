@@ -1223,8 +1223,6 @@ fn not_plain(table: &Table) -> Vec<String> {
             [
                 "Sequence",
                 "ObservableArray",
-                "Promise",
-                "PromiseOfUndefined",
                 "DictOrBool",
                 "TimerHandler",
                 "EventHandler",
@@ -1236,10 +1234,37 @@ fn not_plain(table: &Table) -> Vec<String> {
                 "NodesOrStrings",
                 "GetHtmlOptionsArg",
             ]
+            .into_iter()
+            .chain(PROMISE_TYPES.iter().copied())
             .map(str::to_owned),
         )
         .chain(KIND_UNTOLD.map(str::to_owned))
         .collect()
+}
+
+/// Every `dom_api::typed` return type whose `TypeDesc` is `TypeDesc::Promise(_)`.
+const PROMISE_TYPES: &[&str] = &[
+    "PendingPromise",
+    "Promise",
+    "PromiseEdge",
+    "PromiseOfAnimation",
+    "PromiseOfAny",
+    "PromiseOfArrayBuffer",
+    "PromiseOfBytes",
+    "PromiseOfJson",
+    "PromiseOfString",
+    "PromiseOfUint8Array",
+    "PromiseOfUndefined",
+];
+
+fn is_promise_type(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|seg| PROMISE_TYPES.iter().any(|name| seg.ident == name))
 }
 
 /// Whether `ty` names one of `names`, as itself or a generic's argument
@@ -1291,8 +1316,13 @@ fn check(table: &Table) -> syn::Result<()> {
             ));
         }
         let mut seen: Vec<(String, u8)> = Vec::new();
-        // Each method's name and the globals of its first form.
-        let mut methods: Vec<(String, Option<Vec<String>>)> = Vec::new();
+        struct OverloadFirst {
+            name: String,
+            is_static: bool,
+            globals: Option<Vec<String>>,
+            returns_promise: bool,
+        }
+        let mut methods: Vec<OverloadFirst> = Vec::new();
         for (member, exposed) in interface.members.iter().zip(&interface.member_exposed) {
             // WebIDL: a member is exposed in no global its interface isn't
             // in (a dedicated or shared worker's global is a worker's).
@@ -1309,20 +1339,60 @@ fn check(table: &Table) -> syn::Result<()> {
                     format!("`{}` isn't exposed in `{global}`", interface.name),
                 ));
             }
-            // One function of the prototype's is all of an overload's forms.
-            if let MemberDef::Method { name, .. } = member {
+            // One function of the prototype's (or interface object's) is all of
+            // an overload's forms; WebIDL forbids mixing promise and non-promise
+            // return types within an overload set.
+            if let MemberDef::Method {
+                name,
+                is_static,
+                ret,
+                ..
+            } = member
+            {
                 let globals = exposed
                     .as_ref()
                     .map(|globals| globals.iter().map(Ident::to_string).collect());
-                let key = name.unraw().to_string();
-                match methods.iter().find(|(other, _)| *other == key) {
-                    Some((_, first)) if *first != globals => fail(syn::Error::new(
-                        name.span(),
-                        "an overload's forms are exposed in the same globals",
-                    )),
-                    Some(_) => {}
-                    None => methods.push((key, globals)),
+                let returns_promise = ret.as_ref().is_some_and(is_promise_type);
+                let method_name = name.unraw().to_string();
+                match methods
+                    .iter()
+                    .find(|first| first.name == method_name && first.is_static == *is_static)
+                {
+                    Some(first) => {
+                        if first.globals != globals {
+                            fail(syn::Error::new(
+                                name.span(),
+                                "an overload's forms are exposed in the same globals",
+                            ));
+                        }
+                        if first.returns_promise != returns_promise {
+                            fail(syn::Error::new(
+                                name.span(),
+                                "an overload's forms must either all return a promise or none",
+                            ));
+                        }
+                    }
+                    None => methods.push(OverloadFirst {
+                        name: method_name,
+                        is_static: *is_static,
+                        globals,
+                        returns_promise,
+                    }),
                 }
+            }
+            // WebIDL forbids writable attributes of a promise type.
+            if let MemberDef::Attribute {
+                name,
+                ty,
+                set: Some(_),
+                ..
+            } = member
+                && is_promise_type(ty)
+            {
+                fail(syn::Error::new(
+                    name.span(),
+                    "an attribute of a promise type must be read-only",
+                ));
             }
             let (name, kinds): (Ident, &[u8]) = match member {
                 MemberDef::Const { name, .. } => (name.clone(), &[0]),
@@ -2027,7 +2097,7 @@ fn method(
                     <#ret as #api::typed::RetType>::finish(#front, #value);
                     #front.finish();
                 }
-                ::std::result::Result::Err(#error) => <#ret as #api::typed::RetType>::fail(#front, #error),
+                ::std::result::Result::Err(#error) => #front.throw(#error),
             }
         }
     }
@@ -2102,7 +2172,7 @@ fn then_script_method(
                     #api::typed::ThenScript::run(#value, &mut #api::typed::FrontHost(&mut *#front));
                     #front.finish();
                 }
-                ::std::result::Result::Err(#error) => <() as #api::typed::RetType>::fail(#front, #error),
+                ::std::result::Result::Err(#error) => #front.throw(#error),
             }
             }
         }
@@ -3572,5 +3642,77 @@ mod tests {
         check(&table).unwrap();
         expand(&table).unwrap();
         assert_eq!(table.interfaces[0].members.len(), 4);
+    }
+
+    #[test]
+    fn promise_overloads_must_not_mix_return_types() {
+        assert_eq!(
+            error(
+                "interface E [type = E] {
+                    method m() -> PromiseOfUndefined = f;
+                    method m(a: D) -> u32 = g;
+                }"
+            ),
+            "an overload's forms must either all return a promise or none"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] {
+                    #[static_method] method m() -> PromiseOfString = f;
+                    #[static_method] method m(a: D) = g;
+                }"
+            ),
+            "an overload's forms must either all return a promise or none"
+        );
+        // Same name with different `is_static` forms two distinct overload sets.
+        let distinct: Table = syn::parse_str(
+            "interface E [type = E] {
+                #[static_method] method m() -> PromiseOfUndefined = f;
+                method m(a: D) -> u32 = g;
+            }",
+        )
+        .unwrap();
+        check(&distinct).unwrap();
+        // Matching promise return types in one overload set are allowed.
+        let both_promise: Table = syn::parse_str(
+            "interface E [type = E] {
+                method m() -> PromiseOfUndefined = f;
+                method m(a: D) -> Promise<E> = g;
+            }",
+        )
+        .unwrap();
+        check(&both_promise).unwrap();
+        let plain_excluded = super::not_plain(&both_promise);
+        for name in super::PROMISE_TYPES {
+            assert!(
+                plain_excluded.iter().any(|item| item == name),
+                "missing `{name}` in not_plain"
+            );
+            let qualified: syn::Type = syn::parse_str(&format!("typed::{name}")).unwrap();
+            assert!(super::is_promise_type(&qualified), "unrecognized `{name}`");
+        }
+    }
+
+    #[test]
+    fn promise_attribute_must_be_read_only() {
+        assert_eq!(
+            error("interface E [type = E] { attribute p: PromiseEdge, get = f, set = g; }"),
+            "an attribute of a promise type must be read-only"
+        );
+        let readonly: Table =
+            syn::parse_str("interface E [type = E] { attribute p: PromiseEdge, get = f; }")
+                .unwrap();
+        check(&readonly).unwrap();
+    }
+
+    #[test]
+    fn method_error_throws_directly_without_ret_type_fail() {
+        let table: Table =
+            syn::parse_str("interface E [type = E] { method m() -> PromiseOfUndefined = f; }")
+                .unwrap();
+        check(&table).unwrap();
+        let tokens = expand(&table).unwrap().to_string();
+        assert!(tokens.contains(". throw ("), "{tokens}");
+        assert!(!tokens.contains("RetType > :: fail"), "{tokens}");
     }
 }

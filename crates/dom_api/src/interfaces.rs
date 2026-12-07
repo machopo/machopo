@@ -33,8 +33,8 @@ use crate::typed::{
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PopStateEventObject, PositionCallback, PositionErrorCallback,
-    ProgressEventObject, Promise, PromiseOfAnimation, PromiseOfAny, PromiseOfArrayBuffer,
-    PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
+    PromiseOfArrayBuffer, PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
     PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderResult,
     Records, RelatedTarget, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
     Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
@@ -883,7 +883,7 @@ crate::declare! {
     // No constructor yet: its dictionary has `any` members.
     #[exposed(Window, Worker)]
     interface PromiseRejectionEvent : Event [type = PromiseRejectionEventObject] {
-        attribute promise: Any, get = event::promise;
+        attribute promise: PromiseEdge, get = event::promise;
         attribute reason: Any, get = event::reason;
     }
 

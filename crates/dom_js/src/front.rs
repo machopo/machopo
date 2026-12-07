@@ -1744,48 +1744,6 @@ impl<'s, A: CallArgs<'s>> Scoped<'_, 's, '_, '_, A> {
         }
     }
 
-    /// The result a new promise rejected with `thrown` (what script
-    /// threw in the call), or with what `error` throws.
-    pub(crate) fn reject_with(
-        &mut self,
-        thrown: Option<v8::Local<'s, v8::Value>>,
-        error: ApiError,
-    ) {
-        let reason = if let Some(thrown) = thrown {
-            Some(thrown)
-        } else {
-            v8::tc_scope!(let tc, self.scope.scope());
-            {
-                let Some(mut inner) = crate::state::scope(tc) else {
-                    return;
-                };
-                match error {
-                    ApiError::Type(message) => crate::throw_type_error(inner.scope(), &message),
-                    ApiError::Range(message) => {
-                        crate::strings::throw_range_error(inner.scope(), &message)
-                    }
-                    ApiError::Dom(exception) => {
-                        exception::throw_dom_exception(
-                            &mut inner,
-                            exception.name.name(),
-                            &exception.message,
-                        );
-                    }
-                    ApiError::Aborted(signal) => throw_abort_reason(&mut inner, &signal.0),
-                    ApiError::Thrown => throw_script_threw(inner.scope()),
-                }
-            }
-            tc.exception()
-        };
-        let scope = self.scope.scope();
-        let (Some(reason), Some(resolver)) = (reason, v8::PromiseResolver::new(scope)) else {
-            return;
-        };
-        resolver.reject(scope, reason);
-        let promise = resolver.get_promise(scope);
-        self.rv().set(promise.into());
-    }
-
     /// The result `object`'s wrapper, made now if it has none.
     pub(crate) fn finish_object_root(&mut self, object: &ObjectRoot, interface: usize) {
         let wrapper = wrapper_of(&mut self.scope, object, interface);

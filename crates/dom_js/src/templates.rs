@@ -291,7 +291,8 @@ impl<'s> TypedVisitor for Constructor<'_, 's, '_> {
         // Several: the one function that picks among them.
         if let Some(set) = overload_set(M::INTERFACE, M::MEMBER) {
             if self.template.is_none() {
-                self.template = Some(overloaded_template(self.scope, set, Overload::Constructors));
+                let (template, _) = overloaded_template(self.scope, set, Overload::Constructors);
+                self.template = Some(template);
             }
             return;
         }
@@ -605,19 +606,19 @@ impl Members<'_, '_, '_> {
         {
             if OVERLOADS.get().expect("made by `overload_set`")[set].members[0] == M::MEMBER {
                 let name = string(self.scope, M::NAME);
-                // A static operation's (a namespace's): on the interface
-                // object, its `this` anything.
+                // A static operation's (or a namespace's): on the interface
+                // object, its `this` anything. Static and instance overloads
+                // share promise-rejection wrapping and min-arity `length`.
+                let kind = if desc.is_static {
+                    Overload::Static
+                } else {
+                    Overload::Method(self.signature)
+                };
+                let (function, length) = overloaded_template(self.scope, set, kind);
+                let function = maybe_rejecting(self.scope, function, desc.returns, length);
                 if desc.is_static {
-                    let function = overloaded_template(self.scope, set, Overload::Static);
                     self.template.set(name.into(), function.into());
                 } else {
-                    let function =
-                        overloaded_template(self.scope, set, Overload::Method(self.signature));
-                    let function = if matches!(desc.returns, TypeDesc::Promise(_)) {
-                        rejecting(self.scope, function, desc.required())
-                    } else {
-                        function
-                    };
                     self.methods
                         .push((M::MEMBER, M::NAME, function, desc.unforgeable));
                 }
@@ -659,11 +660,7 @@ impl Members<'_, '_, '_> {
         if checked && !desc.is_static {
             checks_receiver(function);
         }
-        let function = if !desc.is_static && matches!(desc.returns, TypeDesc::Promise(_)) {
-            rejecting(self.scope, function, length)
-        } else {
-            function
-        };
+        let function = maybe_rejecting(self.scope, function, desc.returns, length);
         // An `[IsHTMLDDA]` interface's `item` is its `legacycaller`:
         // calling an object calls it, `this` the object. Its interface
         // known at compile time: the handler made for that member alone.
@@ -786,13 +783,28 @@ impl Members<'_, '_, '_> {
     }
 }
 
+/// Wraps `function` with [`rejecting`] whenever its WebIDL return type is a
+/// `Promise<T>` (instance or static, operation or getter, single or overloaded).
+fn maybe_rejecting<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: v8::Local<'s, v8::FunctionTemplate>,
+    returns: TypeDesc,
+    length: usize,
+) -> v8::Local<'s, v8::FunctionTemplate> {
+    if matches!(returns, TypeDesc::Promise(_)) {
+        rejecting(scope, function, length)
+    } else {
+        function
+    }
+}
+
 /// What a member returning a promise is installed as, in place of
-/// `inner`, its function (whose `Signature` checks `this`): a function of
-/// no `Signature` that calls it, what it throws (a wrong `this`, an
-/// argument that doesn't convert, the DOM's error) the promise it gives
-/// rejected with (WebIDL's operations and attributes of promise types;
-/// Blink's `ExceptionToRejectPromiseScope`). Only these members pay for
-/// the call.
+/// `inner`, its function (whose `Signature` checks `this`, if any): a
+/// function of no `Signature` that calls it, turning what it throws (a wrong
+/// `this`, an argument that doesn't convert, the DOM's error) into a promise
+/// rejected with that value (WebIDL's operations and attributes of promise
+/// types; Blink's `ExceptionToRejectPromiseScope`). Only these members pay
+/// for the call.
 fn rejecting<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     inner: v8::Local<'s, v8::FunctionTemplate>,
@@ -816,9 +828,13 @@ fn rejecting<'s>(
         .build(scope)
 }
 
+/// Number of arguments buffered on the stack inside [`call_rejecting`] before
+/// spilling to a heap `Vec`. Covers all common promise-returning WebIDL calls.
+const REJECTING_INLINE_ARGS: usize = 4;
+
 /// `rejecting`'s function: its member's called with `this` and the
 /// arguments in a `TryCatch`; its result, or a promise rejected with what
-/// it threw (script terminating: nothing).
+/// it threw (script terminating: nothing, re-requesting termination).
 fn call_rejecting(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
@@ -839,10 +855,31 @@ fn call_rejecting(
     let Some(function) = inner.get_function(scope) else {
         return;
     };
-    let values: Vec<v8::Local<'_, v8::Value>> = (0..args.length()).map(|at| args.get(at)).collect();
+    let argc = usize::try_from(args.length()).unwrap_or(0);
     v8::tc_scope!(let tc, scope);
-    if let Some(result) = function.call(tc, args.this().into(), &values) {
+    let called = if argc == 0 {
+        function.call(tc, args.this().into(), &[])
+    } else if argc <= REJECTING_INLINE_ARGS {
+        let first = args.get(0);
+        let inline: [v8::Local<'_, v8::Value>; REJECTING_INLINE_ARGS] = std::array::from_fn(|at| {
+            if at == 0 || at >= argc {
+                first
+            } else {
+                args.get(i32::try_from(at).expect("at < REJECTING_INLINE_ARGS"))
+            }
+        });
+        function.call(tc, args.this().into(), &inline[..argc])
+    } else {
+        let values: Vec<v8::Local<'_, v8::Value>> =
+            (0..args.length()).map(|at| args.get(at)).collect();
+        function.call(tc, args.this().into(), &values)
+    };
+    if let Some(result) = called {
         rv.set(result);
+        return;
+    }
+    if tc.has_terminated() {
+        bindings::stop_again(tc);
         return;
     }
     if !tc.can_continue() {
@@ -1075,22 +1112,34 @@ fn overload_set(interface: usize, member: usize) -> Option<usize> {
         .position(|set| set.interface == interface && set.members.contains(&member))
 }
 
-/// The function of the overload set `set` (WebIDL's: its `length` the
-/// fewest arguments a form needs), its receiver checked by `signature` (a
-/// method's; none for constructors).
+/// The WebIDL `length` of an overload set: the fewest required arguments among
+/// its forms.
+fn overload_length(members: &[dom_api::Member], indices: &[usize]) -> usize {
+    indices
+        .iter()
+        .map(|&member| members[member].required())
+        .min()
+        .unwrap_or(0)
+}
+
+/// The function of the overload set `set` and its WebIDL `length` (the fewest
+/// arguments a form needs), its receiver checked by `signature` (a method's;
+/// none for constructors and static operations).
 fn overloaded_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     set: usize,
     kind: Overload<'s>,
-) -> v8::Local<'s, v8::FunctionTemplate> {
+) -> (v8::Local<'s, v8::FunctionTemplate>, usize) {
     let overloads = OVERLOADS.get().expect("made by `overload_set`");
     let members = INTERFACES[overloads[set].interface].members;
-    let length = overloads[set]
-        .members
-        .iter()
-        .map(|&member| members[member].required())
-        .min()
-        .unwrap_or(0);
+    let length = overload_length(members, &overloads[set].members);
+    debug_assert!(
+        overloads[set].members.windows(2).all(|pair| {
+            matches!(members[pair[0]].returns, TypeDesc::Promise(_))
+                == matches!(members[pair[1]].returns, TypeDesc::Promise(_))
+        }),
+        "overload forms must not mix promise and non-promise return types"
+    );
     let data = v8::Integer::new_from_unsigned(scope, u32::try_from(set).expect("a few overloads"));
     let configure = |builder: v8::FunctionBuilder<'s, v8::FunctionTemplate>| {
         builder
@@ -1100,7 +1149,7 @@ fn overloaded_template<'s>(
     // Given V8's callback info alone, as a member's own function (the
     // form then called is too); with a signature, the form's info has the
     // receiver V8 checked against it.
-    match kind {
+    let template = match kind {
         Overload::Method(signature) => {
             let template = bindings::state_info_method_template::<State, Overloaded>(
                 scope,
@@ -1113,7 +1162,8 @@ fn overloaded_template<'s>(
         Overload::Static | Overload::Constructors => {
             bindings::state_info_function_template::<State, Overloaded>(scope, configure)
         }
-    }
+    };
+    (template, length)
 }
 
 /// `template`, a member's function, made to have V8 check that its `this`
@@ -1770,4 +1820,240 @@ pub(crate) fn string<'s>(
 ) -> v8::Local<'s, v8::String> {
     v8::String::new_from_utf8(scope, text.as_bytes(), v8::NewStringType::Internalized)
         .expect("a short name")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use dom_api::declare::{Exposed, Param};
+    use dom_api::{INTERFACES, Member, MemberKind, TypeDesc};
+
+    use super::{GlobalKind, maybe_rejecting, overload_length, rejecting, state, string};
+
+    const REQUIRED: Param = Param {
+        name: "x",
+        ty: TypeDesc::Undefined,
+        optional: false,
+    };
+    const OPTIONAL: Param = Param {
+        name: "y",
+        ty: TypeDesc::Undefined,
+        optional: true,
+    };
+
+    fn method_with(params: &'static [Param]) -> Member {
+        Member {
+            name: "m",
+            kind: MemberKind::Method,
+            params,
+            returns: TypeDesc::Promise("undefined"),
+            unforgeable: false,
+            replaceable: false,
+            indexed: false,
+            named: None,
+            observable: None,
+            is_static: false,
+            pairs: false,
+            exposed: Exposed {
+                window: true,
+                worker: false,
+                dedicated_worker: false,
+                shared_worker: false,
+            },
+        }
+    }
+
+    #[test]
+    fn overload_length_picks_minimum_across_forms() {
+        static THREE: [Param; 3] = [REQUIRED, REQUIRED, REQUIRED];
+        static ONE: [Param; 2] = [REQUIRED, OPTIONAL];
+        static TWO: [Param; 2] = [REQUIRED, REQUIRED];
+        let members = [method_with(&THREE), method_with(&ONE), method_with(&TWO)];
+        assert_eq!(overload_length(&members, &[0, 1, 2]), 1);
+        assert_eq!(overload_length(&members, &[0, 2]), 2);
+    }
+
+    #[test]
+    fn all_declared_promise_overloads_agree_and_rejection_event_is_promise() {
+        for interface in INTERFACES {
+            let mut groups: HashMap<(&str, bool), bool> = HashMap::new();
+            for member in interface.members {
+                if member.kind != MemberKind::Method {
+                    continue;
+                }
+                let is_promise = matches!(member.returns, TypeDesc::Promise(_));
+                if let Some(&first) = groups.get(&(member.name, member.is_static)) {
+                    assert_eq!(
+                        first, is_promise,
+                        "{}.{} mixes promise and non-promise overloads",
+                        interface.name, member.name
+                    );
+                } else {
+                    groups.insert((member.name, member.is_static), is_promise);
+                }
+            }
+        }
+        let event = INTERFACES
+            .iter()
+            .find(|interface| interface.name == "PromiseRejectionEvent")
+            .expect("PromiseRejectionEvent declared");
+        let promise = event
+            .members
+            .iter()
+            .find(|member| member.name == "promise" && member.kind == MemberKind::Getter)
+            .expect("PromiseRejectionEvent.promise getter");
+        assert!(matches!(promise.returns, TypeDesc::Promise("any")));
+    }
+
+    fn eval<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        source: &str,
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        let code = v8::String::new(scope, source)?;
+        let script = v8::Script::compile(scope, code, None)?;
+        script.run(scope)
+    }
+
+    fn throw_sentinel(
+        scope: &mut v8::PinScope<'_, '_>,
+        _: v8::FunctionCallbackArguments<'_>,
+        _: v8::ReturnValue<'_>,
+    ) {
+        let global = scope.get_current_context().global(scope);
+        let key = string(scope, "sentinel");
+        let sentinel = global.get(scope, key.into()).expect("sentinel installed");
+        scope.throw_exception(sentinel);
+    }
+
+    fn echo_args(
+        scope: &mut v8::PinScope<'_, '_>,
+        args: v8::FunctionCallbackArguments<'_>,
+        mut rv: v8::ReturnValue<'_>,
+    ) {
+        let parts: Vec<String> = (0..args.length())
+            .map(|at| args.get(at).to_rust_string_lossy(scope))
+            .collect();
+        let text = format!("{}:{}", args.length(), parts.join(","));
+        rv.set(v8::String::new(scope, &text).expect("string").into());
+    }
+
+    fn terminate_now(
+        scope: &mut v8::PinScope<'_, '_>,
+        _: v8::FunctionCallbackArguments<'_>,
+        _: v8::ReturnValue<'_>,
+    ) {
+        scope.terminate_execution();
+        // Enter JS so V8's stack guard turns the pending request into a
+        // termination exception before `function.call` returns to `call_rejecting`.
+        let _ = eval(scope, "for (;;) {}");
+    }
+
+    #[test]
+    fn maybe_rejecting_wraps_unsigned_promise_and_preserves_exact_exception() {
+        bindings::initialize();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        state::install(scope, GlobalKind::Window);
+        let global = context.global(scope);
+
+        let inner_promise = v8::FunctionTemplate::new(scope, throw_sentinel);
+        let wrapped = maybe_rejecting(scope, inner_promise, TypeDesc::Promise("any"), 2);
+        let wrapped_fn = wrapped.get_function(scope).expect("wrapped function");
+        let key = string(scope, "staticPromise");
+        global.set(scope, key.into(), wrapped_fn.into());
+
+        let inner_sync = v8::FunctionTemplate::new(scope, throw_sentinel);
+        let plain = maybe_rejecting(scope, inner_sync, TypeDesc::Undefined, 1);
+        let plain_fn = plain.get_function(scope).expect("plain function");
+        let key = string(scope, "staticSync");
+        global.set(scope, key.into(), plain_fn.into());
+
+        let out = eval(
+            scope,
+            "var sentinel = { tag: 'exact' };
+             var log = [];
+             log.push(staticPromise.length);
+             try { new staticPromise(); log.push('constructed'); } catch (e) { log.push(e.name); }
+             try { staticSync(); log.push('no-throw'); } catch (e) { log.push(e === sentinel); }
+             var p = staticPromise();
+             log.push(p instanceof Promise);
+             p.catch(e => log.push(e === sentinel));",
+        );
+        assert!(out.is_some());
+        scope.perform_microtask_checkpoint();
+        let result = eval(scope, "log.join('/')")
+            .expect("log")
+            .to_rust_string_lossy(scope);
+        assert_eq!(result, "2/TypeError/true/true/true");
+    }
+
+    #[test]
+    fn call_rejecting_forwards_zero_inline_and_spilled_arguments() {
+        bindings::initialize();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        state::install(scope, GlobalKind::Window);
+        let global = context.global(scope);
+
+        let inner = v8::FunctionTemplate::new(scope, echo_args);
+        let wrapped = rejecting(scope, inner, 0)
+            .get_function(scope)
+            .expect("wrapped");
+        let key = string(scope, "echo");
+        global.set(scope, key.into(), wrapped.into());
+
+        let result = eval(
+            scope,
+            "[echo(), echo('a'), echo('a','b'), echo('a','b','c','d'),
+              echo('a','b','c','d','e'), echo('a','b','c','d','e','f')].join(' | ')",
+        )
+        .expect("result")
+        .to_rust_string_lossy(scope);
+        assert_eq!(
+            result,
+            "0: | 1:a | 2:a,b | 4:a,b,c,d | 5:a,b,c,d,e | 6:a,b,c,d,e,f"
+        );
+    }
+
+    #[test]
+    fn call_rejecting_rearms_termination_without_rejecting() {
+        bindings::initialize();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        state::install(scope, GlobalKind::Window);
+        let global = context.global(scope);
+
+        let inner = v8::FunctionTemplate::new(scope, terminate_now);
+        let wrapped = rejecting(scope, inner, 0)
+            .get_function(scope)
+            .expect("wrapped");
+        let key = string(scope, "stop");
+        global.set(scope, key.into(), wrapped.into());
+
+        {
+            v8::tc_scope!(let first, scope);
+            let res = wrapped.call(first, global.into(), &[]);
+            assert!(res.is_none(), "terminated call must not return a promise");
+            assert!(first.has_terminated(), "first TryCatch sees termination");
+        }
+        // Without `bindings::stop_again`, dropping `first` clears the caught
+        // termination and a subsequent JS entry runs to completion.
+        {
+            v8::tc_scope!(let second, scope);
+            let res = eval(second, "(() => 'ran')()");
+            assert!(
+                res.is_none(),
+                "stop_again must keep termination armed across subsequent V8 calls"
+            );
+            assert!(second.has_terminated());
+            second.cancel_terminate_execution();
+        }
+    }
 }
