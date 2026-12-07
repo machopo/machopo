@@ -22,7 +22,7 @@ use std::sync::Arc;
 use computed_style::{OverflowWrap, TextAlign};
 use text::{
     Cluster, ClusterPosition, Clusters, FontContext, GlyphSpan, LineRoom, PlainEnd, RunSpacing,
-    ScaledMetrics, ShapedText, reorder_visual,
+    ScaledMetrics, ShapedText, StyleRange, reorder_visual,
 };
 
 /// How far past the available width a line may run before breaking (one Blink
@@ -789,19 +789,27 @@ impl CommittedSlice {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct TextStyles {
     /// The byte each range starts at, ascending, and its style.
-    ranges: Vec<(u32, u32)>,
+    ranges: Vec<StyleRange>,
 }
 
 impl TextStyles {
     /// The characters from byte `start` on are in `style`. Starts are given
     /// in order.
     pub(crate) fn push(&mut self, start: usize, style: u32) {
-        if self.ranges.last().is_some_and(|&(_, last)| last == style) {
+        if self.ranges.last().is_some_and(|last| last.style == style) {
             return;
         }
         // A text past 4 GB isn't built; its end would all be one style.
-        self.ranges
-            .push((u32::try_from(start).unwrap_or(u32::MAX), style));
+        self.ranges.push(StyleRange {
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            style,
+        });
+    }
+
+    /// The ranges, each from its first byte to the next one's: what the
+    /// shaper is given of the styles a text is shaped in.
+    pub(crate) fn ranges(&self) -> &[StyleRange] {
+        &self.ranges
     }
 
     /// Adds the text of run `run_index` of `shaped` to `items`, the runs
@@ -825,16 +833,16 @@ impl TextStyles {
         // before the first range are in its style.
         let mut index = self
             .ranges
-            .partition_point(|range| range.0 as usize <= bytes.start)
+            .partition_point(|range| range.start as usize <= bytes.start)
             .saturating_sub(1);
         let mut from = bytes.start;
         loop {
-            let style = self.ranges.get(index).map_or(0, |range| range.1);
+            let style = self.ranges.get(index).map_or(0, |range| range.style);
             index = index.saturating_add(1);
             let until = self
                 .ranges
                 .get(index)
-                .map_or(bytes.end, |next| (next.0 as usize).min(bytes.end));
+                .map_or(bytes.end, |next| (next.start as usize).min(bytes.end));
             if from < until {
                 // A run's ends are told by the run; a style's end inside
                 // it is looked for, once.
@@ -3190,7 +3198,8 @@ mod tests {
     fn a_text_s_items_are_its_stretches_in_one_style_at_one_level() {
         let styles = styles_of(&[(0, 4), (3, 5), (3, 5), (7, 4), (9, 6)]);
         // A style given again goes on: four ranges.
-        assert_eq!(styles.ranges, [(0, 4), (3, 5), (7, 4), (9, 6)]);
+        let ranges: Vec<_> = styles.ranges().iter().map(|r| (r.start, r.style)).collect();
+        assert_eq!(ranges, [(0, 4), (3, 5), (7, 4), (9, 6)]);
 
         // One run in four styles: an item for each, in order.
         let one = build_ahem_layout(
@@ -3936,13 +3945,16 @@ mod tests {
                 ..ShapeStyle::new(&ahem, 20.0)
             },
         ];
-        let sizes: Vec<u32> = text.chars().map(|ch| u32::from(big(ch))).collect();
+        let mut sizes = TextStyles::default();
+        for (byte, ch) in text.char_indices() {
+            sizes.push(byte, u32::from(big(ch)));
+        }
         let shaped = ShapeContext::new().shape(
             &mut fonts,
             &ShapeInput {
                 text,
                 styles: &shape_styles,
-                char_style_indices: &sizes,
+                style_ranges: sizes.ranges(),
                 out_of_flow_boxes: &[],
                 scale: 1.0,
                 analysis: AnalysisOptions::default(),
@@ -4504,7 +4516,7 @@ mod tests {
                 &ShapeInput {
                     text,
                     styles: &[s0, s1],
-                    char_style_indices: &[0, 0, 0, 1, 1],
+                    style_ranges: styles_of(&[(0, 0), (3, 1)]).ranges(),
                     out_of_flow_boxes: &[],
                     scale: 1.0,
                     analysis: AnalysisOptions::default(),

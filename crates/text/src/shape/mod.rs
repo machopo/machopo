@@ -100,16 +100,60 @@ impl<'a> ShapeStyle<'a> {
     }
 }
 
+/// The style of a text from one byte to where the next range starts, or
+/// the text's end. (Blink has a style per `InlineItem`, a range of the
+/// text.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StyleRange {
+    /// The byte it starts at.
+    pub start: u32,
+    /// Which of the styles it is in.
+    pub style: u32,
+}
+
+/// Where each range in one style ends, of a text `len` bytes long, in
+/// order, with the index of the style among `styles` of them. The first is
+/// from the text's start and the last to its end, whatever `ranges` says: a
+/// range with no character in the text is left out, one that names no style
+/// is in the first, and so is a text with no ranges.
+fn style_ends(
+    len: usize,
+    styles: usize,
+    ranges: &[StyleRange],
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    // No ranges is one, in the first style.
+    const WHOLE: &[StyleRange] = &[StyleRange { start: 0, style: 0 }];
+    let ranges = if ranges.is_empty() { WHOLE } else { ranges };
+    // Where the last range given ended.
+    let mut from = 0_usize;
+    ranges.iter().enumerate().filter_map(move |(index, range)| {
+        let end = ranges
+            .get(index.saturating_add(1))
+            .map_or(len, |next| (next.start as usize).min(len));
+        if end <= from {
+            return None;
+        }
+        from = end;
+        let style = usize::try_from(range.style)
+            .ok()
+            .filter(|&style| style < styles)
+            .unwrap_or(0);
+        Some((end, style))
+    })
+}
+
 /// Input to [`ShapeContext::shape`].
 #[derive(Debug, Clone, Copy)]
 pub struct ShapeInput<'a> {
     pub text: &'a str,
-    /// Style palette indexed by `char_style_indices`. Must be non-empty when
+    /// Style palette indexed by `style_ranges`. Must be non-empty when
     /// `text` is non-empty.
     pub styles: &'a [ShapeStyle<'a>],
-    /// Per-character style index (one per `char` in `text`), or empty if every
-    /// character uses `styles[0]`.
-    pub char_style_indices: &'a [u32],
+    /// The style of each range of the text, by where the range starts,
+    /// ascending; or empty if all of it is in `styles[0]`. The text before
+    /// the first range is in that one's style, and a grapheme cluster in
+    /// the style its first byte is in.
+    pub style_ranges: &'a [StyleRange],
     /// Sorted byte offsets where out-of-flow inline boxes split shaping runs.
     pub out_of_flow_boxes: &'a [usize],
     /// Device/layout scale factor applied to font size and spacing.
@@ -122,11 +166,18 @@ pub struct ShapeInput<'a> {
 
 impl<'a> ShapeInput<'a> {
     /// Convenience constructor for single-style text at scale `1.0`.
+    /// Where each range of the text in one style ends, in order, with the
+    /// index in `styles` of the style: the first from the text's start, the
+    /// last to its end, and none without a character.
+    pub(crate) fn style_ends(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        style_ends(self.text.len(), self.styles.len(), self.style_ranges)
+    }
+
     pub fn single(text: &'a str, style: &'a ShapeStyle<'a>, analysis: AnalysisOptions) -> Self {
         Self {
             text,
             styles: std::slice::from_ref(style),
-            char_style_indices: &[],
+            style_ranges: &[],
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis,
@@ -954,13 +1005,7 @@ impl ShapeContext {
         font_styles: &[u32],
         record_selector_stats: bool,
     ) -> ShapedText {
-        let segments = itemize(
-            input.text,
-            &analysis,
-            input.styles,
-            input.char_style_indices,
-            input.out_of_flow_boxes,
-        );
+        let segments = itemize(input, &analysis);
 
         // Most characters are a cluster of one glyph: room for that many up
         // front, in place of growing to it a doubling at a time.
@@ -1118,66 +1163,38 @@ struct Segment {
     script: Script,
 }
 
-/// Splits `text` at grapheme boundaries whenever `(RunStyle, bidi_level,
+/// Splits the text at grapheme boundaries whenever `(RunStyle, bidi_level,
 /// script)` changes or an `out_of_flow_boxes` byte offset falls before a
 /// grapheme. A grapheme cluster is under what its first character is.
-fn itemize(
-    text: &str,
-    analysis: &TextAnalysis,
-    styles: &[ShapeStyle<'_>],
-    char_style_indices: &[u32],
-    out_of_flow_boxes: &[usize],
-) -> Vec<Segment> {
+fn itemize(input: &ShapeInput<'_>, analysis: &TextAnalysis) -> Vec<Segment> {
     // Most texts are of one script, level and style, with no box in them:
     // nothing to split them at.
     if let [run] = analysis.runs()
-        && char_style_indices.is_empty()
-        && out_of_flow_boxes.is_empty()
+        && input.style_ranges.is_empty()
+        && input.out_of_flow_boxes.is_empty()
     {
         let whole = vec![Segment {
-            byte_range: 0..text.len(),
+            byte_range: 0..input.text.len(),
             style_index: 0,
             bidi_level: run.bidi_level,
             script: run.script,
         }];
-        debug_assert_eq!(
-            whole,
-            itemize_each(
-                text,
-                analysis,
-                styles,
-                char_style_indices,
-                out_of_flow_boxes
-            )
-        );
+        debug_assert_eq!(whole, itemize_each(input, analysis));
         return whole;
     }
-    itemize_each(
-        text,
-        analysis,
-        styles,
-        char_style_indices,
-        out_of_flow_boxes,
-    )
+    itemize_each(input, analysis)
 }
 
 /// [`itemize`], going over the text: one pass over its bytes, with nothing
 /// looked up but at where a grapheme cluster starts.
-fn itemize_each(
-    text: &str,
-    analysis: &TextAnalysis,
-    styles: &[ShapeStyle<'_>],
-    char_style_indices: &[u32],
-    out_of_flow_boxes: &[usize],
-) -> Vec<Segment> {
+fn itemize_each(input: &ShapeInput<'_>, analysis: &TextAnalysis) -> Vec<Segment> {
+    let (text, styles) = (input.text, input.styles);
+    let out_of_flow_boxes = input.out_of_flow_boxes;
     let run_styles: Vec<RunStyle> = styles.iter().map(RunStyle::of).collect();
-    let style_for = |char_idx: usize| -> usize {
-        char_style_indices
-            .get(char_idx)
-            .and_then(|&s| usize::try_from(s).ok())
-            .filter(|&s| s < styles.len())
-            .unwrap_or(0)
-    };
+    // The range in one style the byte being read is in (where it ends,
+    // and the style), and the ones after.
+    let mut styled = input.style_ends();
+    let mut style = styled.next();
 
     let mut box_iter = out_of_flow_boxes.iter().copied().peekable();
     let mut runs = analysis.runs().iter();
@@ -1185,18 +1202,12 @@ fn itemize_each(
         return Vec::new();
     };
     let mut segments: Vec<Segment> = Vec::new();
-    let mut char_pos: usize = 0;
 
     let bytes = text.as_bytes().iter().zip(analysis.flags_of_bytes());
     for (byte_start, (&byte, flags)) in bytes.enumerate() {
-        // A byte inside a character: `0b10xx_xxxx`.
-        if byte & 0xC0 == 0x80 {
-            continue;
-        }
-        let char_idx = char_pos;
-        char_pos = char_pos.wrapping_add(1);
-        // The text's first character starts one.
-        if !flags.is_grapheme_start() {
+        // A byte inside a character (`0b10xx_xxxx`) starts nothing, and
+        // the text's first character starts a grapheme cluster.
+        if byte & 0xC0 == 0x80 || !flags.is_grapheme_start() {
             continue;
         }
 
@@ -1215,7 +1226,10 @@ fn itemize_each(
         {
             run = next;
         }
-        let style_idx = style_for(char_idx);
+        while style.is_some_and(|(end, _)| end <= byte_start) {
+            style = styled.next();
+        }
+        let style_idx = style.map_or(0, |(_, index)| index);
 
         let can_extend = !split_by_box
             && segments.last().is_some_and(|last| {

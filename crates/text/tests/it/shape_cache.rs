@@ -4,8 +4,10 @@ use fontique::Blob;
 use text::{
     AHEM, AnalysisOptions, Analyzer, BaseDirection, FontContext, FontFamily, FontFeature,
     FontStyle, FontWeight, FontWidth, GlyphSpan, LineBreakRule, RunSpacing, ShapeContext,
-    ShapeInput, ShapeStyle, ShapedText,
+    ShapeInput, ShapeStyle, ShapedText, StyleRange,
 };
+
+use crate::shape_words::style_ranges;
 
 fn make_contexts() -> (FontContext, ShapeContext, Vec<text::FamilyId>) {
     let mut fonts = FontContext::new_test_fonts();
@@ -57,13 +59,13 @@ fn distinct_style_indices_with_identical_shaping_properties_share_without_copy()
     // Two style entries with identical shaping fields (e.g. only paint color
     // differs in the caller) coalesce in ShapeCache and return the same Arc.
     let styles = [style, style];
-    let indices = [0, 0, 0, 0, 1, 1, 1];
+    let ranges = style_ranges("aaa bbb", &[0, 0, 0, 0, 1, 1, 1]);
     let colored = shaper.shape(
         &mut fonts,
         &ShapeInput {
             text: "aaa bbb",
             styles: &styles,
-            char_style_indices: &indices,
+            style_ranges: &ranges,
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions::default(),
@@ -100,7 +102,7 @@ fn font_size_scale_and_weight_change_shaping_key() {
     let scaled_input = ShapeInput {
         text: "aaa bbb",
         styles: std::slice::from_ref(&s10),
-        char_style_indices: &[],
+        style_ranges: &[],
         out_of_flow_boxes: &[],
         scale: 2.0,
         analysis: AnalysisOptions::default(),
@@ -113,8 +115,8 @@ fn font_size_scale_and_weight_change_shaping_key() {
 
     // Bold span at different positions misses until repeated.
     let styles = [s20, bold];
-    let idx_a = [0, 0, 0, 0, 1, 1, 1];
-    let idx_b = [0, 0, 0, 1, 1, 1, 1];
+    let idx_a = style_ranges("aaa bbb", &[0, 0, 0, 0, 1, 1, 1]);
+    let idx_b = style_ranges("aaa bbb", &[0, 0, 0, 1, 1, 1, 1]);
     let reused_before_bold = shaper.stats().layouts_reused;
     for indices in [&idx_a[..], &idx_b[..]] {
         let _ = shaper.shape(
@@ -122,7 +124,7 @@ fn font_size_scale_and_weight_change_shaping_key() {
             &ShapeInput {
                 text: "aaa bbb",
                 styles: &styles,
-                char_style_indices: indices,
+                style_ranges: indices,
                 out_of_flow_boxes: &[],
                 scale: 1.0,
                 analysis: AnalysisOptions::default(),
@@ -136,7 +138,7 @@ fn font_size_scale_and_weight_change_shaping_key() {
         &ShapeInput {
             text: "aaa bbb",
             styles: &styles,
-            char_style_indices: &idx_a,
+            style_ranges: &idx_a,
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions::default(),
@@ -156,7 +158,7 @@ fn out_of_flow_box_splits_shaping_and_cache_key() {
             &ShapeInput {
                 text: "aaabbb",
                 styles: std::slice::from_ref(&style),
-                char_style_indices: &[],
+                style_ranges: &[],
                 out_of_flow_boxes: boxes,
                 scale: 1.0,
                 analysis: AnalysisOptions::default(),
@@ -284,12 +286,16 @@ fn registering_a_new_font_automatically_invalidates_shaping_caches() {
     assert!(Arc::ptr_eq(&after_reg, &after_reg_again));
 }
 
-/// `text` in `styles`, each character in the one `indices` says.
-fn styled<'a>(text: &'a str, styles: &'a [ShapeStyle<'a>], indices: &'a [u32]) -> ShapeInput<'a> {
+/// `text` in `styles`, each range of it in the one `ranges` says.
+fn styled<'a>(
+    text: &'a str,
+    styles: &'a [ShapeStyle<'a>],
+    ranges: &'a [StyleRange],
+) -> ShapeInput<'a> {
     ShapeInput {
         text,
         styles,
-        char_style_indices: indices,
+        style_ranges: ranges,
         out_of_flow_boxes: &[],
         scale: 1.0,
         analysis: AnalysisOptions::default(),
@@ -489,7 +495,8 @@ fn every_property_of_a_style_that_shaping_reads_is_in_the_key() {
     let reused = shaper.stats().layouts_reused;
     for other in &styles[1..] {
         let pair = [base, *other];
-        let input = styled("aaa bbb", &pair, &[0, 0, 0, 0, 1, 1, 1]);
+        let ranges = style_ranges("aaa bbb", &[0, 0, 0, 0, 1, 1, 1]);
+        let input = styled("aaa bbb", &pair, &ranges);
         let result = shaper.shape(&mut fonts, &input);
         assert_eq!(shaper.stats().layouts_reused, reused, "{other:?}");
         assert!(!Arc::ptr_eq(&result, &shaped[0]), "{other:?}");
@@ -506,7 +513,11 @@ fn runs_of_styles_alike_are_one_run_however_they_are_numbered() {
     };
     let text = "aaa bbb";
 
-    let first = shaper.shape(&mut fonts, &styled(text, &[a, b], &[0, 0, 0, 0, 1, 1, 1]));
+    let of = |each: &[u32]| style_ranges(text, each);
+    let first = shaper.shape(
+        &mut fonts,
+        &styled(text, &[a, b], &of(&[0, 0, 0, 0, 1, 1, 1])),
+    );
     assert_eq!(shaper.stats().layouts_reused, 0);
 
     // The same two runs, under other numbers: each run in several styles
@@ -519,7 +530,7 @@ fn runs_of_styles_alike_are_one_run_however_they_are_numbered() {
         (&[a, b, a, b], [0, 2, 0, 2, 1, 3, 3]),
     ];
     for (index, (styles, indices)) in alike.into_iter().enumerate() {
-        let again = shaper.shape(&mut fonts, &styled(text, styles, &indices));
+        let again = shaper.shape(&mut fonts, &styled(text, styles, &of(&indices)));
         assert_eq!(shaper.stats().layouts_reused, index + 1, "{indices:?}");
         assert!(Arc::ptr_eq(&again, &first), "{indices:?}");
     }
@@ -534,35 +545,65 @@ fn runs_of_styles_alike_are_one_run_however_they_are_numbered() {
         (&[a, b, b], [0, 0, 1, 1, 1, 2, 2]),
     ];
     for (styles, indices) in others {
-        let result = shaper.shape(&mut fonts, &styled(text, styles, &indices));
+        let result = shaper.shape(&mut fonts, &styled(text, styles, &of(&indices)));
         assert_eq!(shaper.stats().layouts_reused, reused, "{indices:?}");
         assert!(!Arc::ptr_eq(&result, &first), "{indices:?}");
     }
     // The last of them, with its second run numbered as one.
-    let _ = shaper.shape(&mut fonts, &styled(text, &[a, b], &[0, 0, 1, 1, 1, 1, 1]));
+    let _ = shaper.shape(
+        &mut fonts,
+        &styled(text, &[a, b], &of(&[0, 0, 1, 1, 1, 1, 1])),
+    );
     assert_eq!(shaper.stats().layouts_reused, reused + 1);
 }
 
 #[test]
-fn styles_for_fewer_characters_than_the_text_has_are_another_text() {
+fn a_text_s_ranges_are_all_of_it_whatever_they_say() {
     let (mut fonts, mut shaper, lato) = make_contexts();
     let style = ShapeStyle::new(&lato, 20.0);
+    let larger = ShapeStyle::new(&lato, 30.0);
+    let bold = ShapeStyle {
+        font_weight: FontWeight::BOLD,
+        ..style
+    };
+    let styles = [style, larger, bold];
     let text = "aaa bbb";
+    let range = |start, style| StyleRange { start, style };
 
-    let whole = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 7]));
-    // No numbers at all: every character in the first style, the same text.
-    let unnumbered = shaper.shape(&mut fonts, &styled(text, &[style], &[]));
-    assert!(Arc::ptr_eq(&whole, &unnumbered));
-    // More numbers than characters: the rest aren't read.
-    let longer = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 9]));
-    assert!(Arc::ptr_eq(&whole, &longer));
-    assert_eq!(shaper.stats().layouts_reused, 2);
+    let whole = shaper.shape(&mut fonts, &styled(text, &styles, &[]));
+    // One range is the text all in its style; it is from the text's start
+    // wherever it says it starts, and one past the text's end is none.
+    let alike = [
+        vec![range(0, 0)],
+        vec![range(3, 0)],
+        vec![range(0, 0), range(7, 1)],
+        vec![range(0, 0), range(90, 1)],
+    ];
+    for (index, ranges) in alike.iter().enumerate() {
+        let again = shaper.shape(&mut fonts, &styled(text, &styles, ranges));
+        assert!(Arc::ptr_eq(&whole, &again), "{ranges:?}");
+        assert_eq!(shaper.stats().layouts_reused, index + 1);
+    }
 
-    let short = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 3]));
-    assert_eq!(shaper.stats().layouts_reused, 2);
-    assert!(!Arc::ptr_eq(&whole, &short));
-    let short_again = shaper.shape(&mut fonts, &styled(text, &[style], &[0; 3]));
-    assert!(Arc::ptr_eq(&short, &short_again));
+    // Two ranges; the same two with one between them that has no
+    // character, and with the first not from the text's start.
+    let two = shaper.shape(
+        &mut fonts,
+        &styled(text, &styles, &[range(0, 0), range(4, 1)]),
+    );
+    assert!(!Arc::ptr_eq(&whole, &two));
+    let reused = shaper.stats().layouts_reused;
+    let alike = [
+        vec![range(0, 0), range(4, 2), range(4, 1)],
+        vec![range(2, 0), range(4, 1)],
+    ];
+    for (index, ranges) in alike.iter().enumerate() {
+        let again = shaper.shape(&mut fonts, &styled(text, &styles, ranges));
+        assert!(Arc::ptr_eq(&two, &again), "{ranges:?}");
+        assert_eq!(shaper.stats().layouts_reused, reused + index + 1);
+    }
+    assert_eq!(two.runs.len(), 2);
+    assert_eq!(two.runs[0].text_range, 0..4);
 }
 
 #[test]
@@ -574,7 +615,8 @@ fn a_text_all_under_one_number_is_the_text_in_that_style_alone() {
 
     // Every character in the second of two styles, and the text given with
     // that style and no numbers: one text.
-    let numbered = shaper.shape(&mut fonts, &styled(text, &[style, larger], &[1; 7]));
+    let all = [StyleRange { start: 0, style: 1 }];
+    let numbered = shaper.shape(&mut fonts, &styled(text, &[style, larger], &all));
     let alone = shaper.shape(&mut fonts, &styled(text, &[larger], &[]));
     assert!(Arc::ptr_eq(&numbered, &alone));
     assert_eq!(shaper.stats().layouts_reused, 1);
@@ -631,7 +673,7 @@ fn a_run_s_kept_metrics_are_by_its_own_font_size_and_coordinates() {
         &ShapeInput {
             text: "aa bb",
             styles: &styles,
-            char_style_indices: &[0, 0, 0, 1, 1],
+            style_ranges: &style_ranges("aa bb", &[0, 0, 0, 1, 1]),
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions::default(),

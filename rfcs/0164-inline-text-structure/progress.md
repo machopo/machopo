@@ -27,7 +27,7 @@
 | 5a. 文字的 item 是一段樣式（只動 `layout`） | ✅ | 2026-12-07 |
 | 5b-1. 一片文字的 metrics 是樣式的第一個可用字型的（fragment 照舊一個字型一片） | ✅ | 2026-12-07 |
 | 5b-2. 一個 item 一片 fragment，裡面可以有幾種字型 | ✅ | 2026-12-07 |
-| 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | | |
+| 6. 交給 shaping 的樣式是範圍（整段一種的已經在 P4 做了，剩下多種樣式的） | ✅（「已決定的事項」第 21 條；`word-break` 的規則沒有動） | 2026-12-07 |
 | 7. 選字型：先用第一個字型 shaping，缺 glyph 的才問別的字型（原本的題目「長文走字詞快取」不成立） | ✅（「已決定的事項」第 17 條） | 2026-12-07 |
 | 7. 選字型：第一個字型缺的範圍交給別的字型 shaping | 試過兩種，都不留（「已決定的事項」第 18 條）；留下 Latin fallback 的修正 | 2026-12-07 |
 | 8. 檔案照階段分 | | |
@@ -1031,3 +1031,13 @@ peak memory −0.6% 到 +0.6%。
 每個字元一格的樣式號碼會出現的地方：`layout` 寫號碼（`push_shape_style` 1 個樣本、`Vec<u32>` 長大 1 個）、`text` 把號碼讀回成一段一段（`CacheKey::new` 和 `itemize_each`，在 `shape_with_line_breaks` 自己的 5 個裡）。全部算給它也只有 7 個樣本，0.4%；第 6 段在這個 suite 上量不出來。
 
 同一次取樣看到的：收合空白（92）和以字為單位的 shaping（90）一樣多。92 個裡 `push_kept_ascii` 34、`Collapsed::push` 19、`kept_ascii` 13、迴圈自己 16；呼叫的來源是 `BoxTree::set_content`，49 個從 `collect_again`、42 個從 `build_block`。
+
+## 第 6 段：交給 shaping 的樣式是範圍（2026-12-07）
+
+「已決定的事項」第 21 條，做法在 README 的第 6 段。
+
+- 改到的：`text` 的 `shape/mod.rs`（`StyleRange`、`ShapeInput::style_ranges`、`style_ends`、`itemize`）、`shape/cache.rs`（`CacheKey::new`）、`line.rs`；`layout` 的 `inline.rs`（`TextStyles` 裝 `StyleRange`、多一個 `ranges()`）、`text.rs`（`InlineContent::new`、`shape_svg_runs`）。
+- 行為上唯一的不同：以前「樣式的號碼比文字的字元少」是另一段文字（鍵裡 run 的結尾停在號碼用完的地方），現在沒有這回事，最後一段範圍一定到文字結尾。`layout` 一直給滿，看不到差別；測試它的 `styles_for_fewer_characters_than_the_text_has_are_another_text` 換成 `a_text_s_ranges_are_all_of_it_whatever_they_say`（一段範圍等於沒有範圍、第一段從文字開頭算、開始在文字結尾之後的不算、沒有字元的範圍不算）。
+- 其他測試照舊寫「每個字元在哪個樣式」，經過測試裡的 `style_ranges(text, each)` 轉成範圍；`text` 的 `cache.rs` 的 `texts_under_one_hash_are_told_apart` 少一項（只給前四個字元號碼的那一個）。
+- `cargo test -p text -p layout -p paint`：`text` 52 + 121、`layout` 67 + 515、`paint` 9 + 314，全過。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
+- Mutation（`mutants-ranges.toml`）：第一輪 20 條抓到 17 條。漏的 3 條裡 2 條是多寫的程式，刪掉了：空的文字不算一段範圍的判斷（改成「沒有範圍就是一段從 0 開始、第一個樣式的範圍」，同一條路處理）、鍵裡「號碼相同就不比樣式」的捷徑（相鄰的範圍號碼相同只在中間夾了沒有字元的範圍時才有，比一次樣式結果相同）。第二輪 18 條抓到 17 條；漏的 1 條是 atomic inline 的佔位字元算在 block 的樣式（拿掉後跟著前面文字的樣式，沒有地方讀得到；記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」）。`mutants-prepare.toml` 的「one style: the text is shaped in the block's」跟著新的程式改寫，抓到。

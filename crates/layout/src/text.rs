@@ -614,7 +614,8 @@ pub(crate) fn shape_svg_runs(
                 .as_shape_style(letter_spacing, word_spacing)
         })
         .collect();
-    let mut char_style_indices = Vec::with_capacity(text.len());
+    // A character in no span is in the first's style.
+    let mut styles = TextStyles::default();
     for (byte, _) in text.char_indices() {
         let idx = spans
             .iter()
@@ -624,14 +625,14 @@ pub(crate) fn shape_svg_runs(
             clippy::cast_possible_truncation,
             reason = "a span per run of one element's text: fewer than 2^32"
         )]
-        char_style_indices.push(idx as u32);
+        styles.push(byte, idx as u32);
     }
     cx.shaper.shape(
         &mut cx.fonts,
         &ShapeInput {
             text,
             styles: &shape_styles,
-            char_style_indices: &char_style_indices,
+            style_ranges: styles.ranges(),
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions {
@@ -1487,7 +1488,10 @@ impl InlineContent {
         }
 
         let mut char_styles = TextStyles::default();
-        let mut char_shape_styles: PerCharacter<u32> = PerCharacter::new();
+        // The style each range of the text is shaped in, and the byte the
+        // ranges given so far end at.
+        let mut shape_ranges = TextStyles::default();
+        let mut shaped_to = 0_usize;
         let mut char_line_breaks: PerCharacter<LineBreakRule> = PerCharacter::new();
         let mut out_of_flow_boxes: Vec<usize> = Vec::new();
 
@@ -1507,7 +1511,8 @@ impl InlineContent {
                             span_styles: &mut Vec<SpanStyle>,
                             span_fonts: &mut SpanFonts,
                             char_styles: &mut TextStyles,
-                            char_shape_styles: &mut PerCharacter<u32>,
+                            shape_ranges: &mut TextStyles,
+                            shaped_to: &mut usize,
                             char_line_breaks: &mut PerCharacter<LineBreakRule>,
                             styles: &mut Vec<(Arc<ComputedStyle>, Option<Owner>)>,
                             sources: &mut Vec<Option<Arc<TextSource>>>,
@@ -1537,9 +1542,10 @@ impl InlineContent {
 
                 let lb_rule = css_line_break_rule(style.rare_inherited.word_break);
                 char_styles.push(range.start, span_id);
-                let chars = text[range].chars().count();
-                char_shape_styles.push(shape_id, chars);
-                char_line_breaks.push(lb_rule, chars);
+                debug_assert_eq!(range.start, *shaped_to, "the runs follow one another");
+                shape_ranges.push(range.start, shape_id);
+                *shaped_to = range.end;
+                char_line_breaks.push(lb_rule, text[range].chars().count());
                 styles.push((style.clone(), node));
                 sources.push(source.map(Arc::new));
                 spans.push(span_id);
@@ -1554,7 +1560,8 @@ impl InlineContent {
                 &mut span_styles,
                 &mut span_fonts,
                 &mut char_styles,
-                &mut char_shape_styles,
+                &mut shape_ranges,
+                &mut shaped_to,
                 &mut char_line_breaks,
                 &mut styles,
                 &mut sources,
@@ -1610,7 +1617,9 @@ impl InlineContent {
                     let parent_style = *open_spans.last().expect("root span stays open");
                     let atomic_index = atomics.len();
                     char_styles.push(byte_index, parent_style);
-                    char_shape_styles.push(0, 1);
+                    debug_assert_eq!(byte_index, shaped_to, "an atomic inline follows the runs");
+                    shape_ranges.push(byte_index, 0);
+                    shaped_to = byte_index.saturating_add(OBJECT_REPLACEMENT.len_utf8());
                     char_line_breaks.push(LineBreakRule::Normal, 1);
                     tag_metas.push((
                         byte_index,
@@ -1658,7 +1667,8 @@ impl InlineContent {
             &mut span_styles,
             &mut span_fonts,
             &mut char_styles,
-            &mut char_shape_styles,
+            &mut shape_ranges,
+            &mut shaped_to,
             &mut char_line_breaks,
             &mut styles,
             &mut sources,
@@ -1666,8 +1676,8 @@ impl InlineContent {
             cx,
         );
         debug_assert_eq!(
-            char_shape_styles.len,
-            text.chars().count(),
+            shaped_to,
+            text.len(),
             "every character in processed text has a span style"
         );
         out_of_flow_boxes.dedup();
@@ -1688,20 +1698,21 @@ impl InlineContent {
         };
         let shape_styles = span_fonts.shape_styles(&cx.resolved);
         // A text all in one style is given to the shaper as that: with the
-        // one style, and no number for each character.
-        let (shaped_in, char_style_indices): (&[ShapeStyle<'_>], &[u32]) = match char_shape_styles
-            .all()
-            .and_then(|all| shape_styles.get(all as usize..(all as usize).saturating_add(1)))
-        {
-            Some(one) => (one, &[]),
-            None => (&shape_styles, char_shape_styles.each()),
+        // one style, and no ranges.
+        let all = match shape_ranges.ranges() {
+            [all] => shape_styles.get(all.style as usize..(all.style as usize).saturating_add(1)),
+            _ => None,
+        };
+        let (shaped_in, style_ranges) = match all {
+            Some(one) => (one, &[][..]),
+            None => (&shape_styles[..], shape_ranges.ranges()),
         };
         let shaped = cx.shaper.shape_with_line_breaks(
             &mut cx.fonts,
             &ShapeInput {
                 text: &text,
                 styles: shaped_in,
-                char_style_indices,
+                style_ranges,
                 out_of_flow_boxes: &out_of_flow_boxes,
                 scale: 1.0,
                 analysis: AnalysisOptions {

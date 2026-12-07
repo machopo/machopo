@@ -161,7 +161,7 @@ pub(crate) struct CacheKey<'a> {
     text: &'a str,
     scale: u32,
     styles: &'a [ShapeStyle<'a>],
-    /// Where each run of one style ends, in characters, and the index in
+    /// Where each run of one style ends, in bytes, and the index in
     /// `styles` of a style it has. Neighbors never have styles alike.
     runs: SmallVec<[(usize, usize); 4]>,
     out_of_flow_boxes: &'a [usize],
@@ -181,48 +181,27 @@ impl<'a> CacheKey<'a> {
     ) -> Self {
         let chars = input.text.chars().count();
         let mut runs: SmallVec<[(usize, usize); 4]> = SmallVec::new();
-        if input.char_style_indices.is_empty() {
-            if chars > 0 {
-                runs.push((chars, 0));
-            }
-        } else {
-            // The style of the run being read, made once a character under
-            // another index has to be compared with it: characters under one
-            // index, nearly all of them, compare nothing.
-            let mut run_style: Option<RunStyle> = None;
-            let mut covered: usize = 0;
-            for (i, &style_index) in input.char_style_indices.iter().take(chars).enumerate() {
-                covered = i.saturating_add(1);
-                let index = usize::try_from(style_index)
-                    .ok()
-                    .filter(|&k| k < input.styles.len())
-                    .unwrap_or(0);
-                let Some(&(_, last)) = runs.last() else {
-                    runs.push((covered, index));
-                    continue;
-                };
-                if last == index {
-                    continue;
-                }
-                let (Some(last_style), Some(style)) =
-                    (input.styles.get(last), input.styles.get(index))
-                else {
-                    continue;
-                };
-                if run_style
-                    .get_or_insert_with(|| RunStyle::of(last_style))
-                    .is(style)
-                {
-                    continue;
-                }
-                if let Some(run) = runs.last_mut() {
-                    run.0 = i;
-                }
-                runs.push((covered, index));
+        // The style of the run being read, made once a range has to be
+        // compared with it: a text in one range compares nothing.
+        let mut run_style: Option<RunStyle> = None;
+        for (end, index) in input.style_ends() {
+            let goes_on = runs.last().is_some_and(|&(_, last)| {
+                input
+                    .styles
+                    .get(last)
+                    .zip(input.styles.get(index))
+                    .is_some_and(|(last, style)| {
+                        run_style
+                            .get_or_insert_with(|| RunStyle::of(last))
+                            .is(style)
+                    })
+            });
+            if !goes_on {
+                runs.push((end, index));
                 run_style = None;
             }
             if let Some(run) = runs.last_mut() {
-                run.0 = covered;
+                run.0 = end;
             }
         }
 
@@ -393,7 +372,7 @@ mod tests {
 
     use super::{CHARACTERS, CacheKey, ShapeCache};
     use crate::analysis::{AnalysisOptions, BaseDirection, LineBreakRule};
-    use crate::shape::{ShapeInput, ShapeStyle, ShapedText};
+    use crate::shape::{ShapeInput, ShapeStyle, ShapedText, StyleRange};
 
     /// Every key under one hash: only comparing tells two of them apart,
     /// as it has to when two hashes happen to be one.
@@ -417,6 +396,10 @@ mod tests {
         }
     }
 
+    fn range(start: u32, style: u32) -> StyleRange {
+        StyleRange { start, style }
+    }
+
     #[test]
     fn texts_under_one_hash_are_told_apart() {
         let style = ShapeStyle::new(&[], 20.0);
@@ -428,9 +411,8 @@ mod tests {
         let rules = [LineBreakRule::BreakAll; 7];
         let base = ShapeInput::single("aaa bbb", &style, AnalysisOptions::default());
         // The first, and others each differing from it in one part of the
-        // key. The one with styles for its first four characters only comes
-        // before the one whose first run is those four.
-        let inputs: [(ShapeInput<'_>, &[LineBreakRule]); 11] = [
+        // key.
+        let inputs: [(ShapeInput<'_>, &[LineBreakRule]); 10] = [
             (base, &[]),
             (
                 ShapeInput {
@@ -467,7 +449,8 @@ mod tests {
             ),
             (
                 ShapeInput {
-                    char_style_indices: &[0, 0, 0, 0],
+                    styles: &styles,
+                    style_ranges: &[range(0, 0), range(4, 1)],
                     ..base
                 },
                 &[],
@@ -475,15 +458,7 @@ mod tests {
             (
                 ShapeInput {
                     styles: &styles,
-                    char_style_indices: &[0, 0, 0, 0, 1, 1, 1],
-                    ..base
-                },
-                &[],
-            ),
-            (
-                ShapeInput {
-                    styles: &styles,
-                    char_style_indices: &[0, 0, 0, 1, 1, 1, 1],
+                    style_ranges: &[range(0, 0), range(3, 1)],
                     ..base
                 },
                 &[],

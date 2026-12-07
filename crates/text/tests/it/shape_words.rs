@@ -3,11 +3,30 @@ use std::sync::Arc;
 use fontique::Blob;
 use text::{
     AnalysisOptions, BaseDirection, FamilyId, FontContext, FontFamily, FontFeature, FontWeight,
-    ShapeContext, ShapeInput, ShapeStyle,
+    ShapeContext, ShapeInput, ShapeStyle, StyleRange,
 };
 use write_fonts::tables::layout::LookupFlag;
 
 use crate::shape_words_space::{Rules, extra, font, font_named, g, ligature, pair};
+
+/// The ranges of `text` in one style each, where `each` is the style of
+/// each of its characters (the first style, of those past its end).
+pub(crate) fn style_ranges(text: &str, each: &[u32]) -> Vec<StyleRange> {
+    let mut ranges: Vec<StyleRange> = Vec::new();
+    if each.is_empty() {
+        return ranges;
+    }
+    for (index, (byte, _)) in text.char_indices().enumerate() {
+        let style = each.get(index).copied().unwrap_or(0);
+        if ranges.last().is_none_or(|last| last.style != style) {
+            ranges.push(StyleRange {
+                start: byte as u32,
+                style,
+            });
+        }
+    }
+    ranges
+}
 
 pub(crate) struct WordContexts {
     pub(crate) fonts: FontContext,
@@ -47,7 +66,7 @@ impl WordContexts {
             &ShapeInput {
                 text,
                 styles,
-                char_style_indices: indices,
+                style_ranges: &style_ranges(text, indices),
                 out_of_flow_boxes: &[],
                 scale,
                 analysis: AnalysisOptions {
@@ -415,10 +434,11 @@ fn shaped_as_whole_at(
     indices: &[u32],
     scale: f32,
 ) -> (Arc<text::ShapedText>, (usize, usize)) {
+    let ranges = style_ranges(text, indices);
     let input = ShapeInput {
         text,
         styles,
-        char_style_indices: indices,
+        style_ranges: &ranges,
         out_of_flow_boxes: &[],
         scale,
         analysis: AnalysisOptions {

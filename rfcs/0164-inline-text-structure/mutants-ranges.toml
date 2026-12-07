@@ -1,0 +1,156 @@
+# Mutation test of the styles a text is shaped in, given as ranges:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-ranges.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p text -p layout"]
+timeout = 900
+
+[[mutant]]
+name = "ranges: a text with none is in no style"
+file = "crates/text/src/shape/mod.rs"
+from = """    let ranges = if ranges.is_empty() { WHOLE } else { ranges };"""
+to = """    let _ = WHOLE;"""
+
+[[mutant]]
+name = "ranges: one ends where the next says, past the text's end"
+file = "crates/text/src/shape/mod.rs"
+from = """            .map_or(len, |next| (next.start as usize).min(len));
+        if end <= from {"""
+to = """            .map_or(len, |next| next.start as usize);
+        if end <= from {"""
+
+[[mutant]]
+name = "ranges: one with no character is kept"
+file = "crates/text/src/shape/mod.rs"
+from = """        if end <= from {
+            return None;
+        }
+        from = end;"""
+to = """        from = end;"""
+
+[[mutant]]
+name = "ranges: where the last ended is forgotten"
+file = "crates/text/src/shape/mod.rs"
+from = """        if end <= from {
+            return None;
+        }
+        from = end;"""
+to = """        if end <= from {
+            return None;
+        }"""
+
+[[mutant]]
+name = "ranges: one that names no style is in none"
+file = "crates/text/src/shape/mod.rs"
+from = """            .filter(|&style| style < styles)
+            .unwrap_or(0);
+        Some((end, style))"""
+to = """            .unwrap_or(0);
+        Some((end, style))"""
+
+[[mutant]]
+name = "ranges: every one is in the first style"
+file = "crates/text/src/shape/mod.rs"
+from = """            .filter(|&style| style < styles)
+            .unwrap_or(0);
+        Some((end, style))"""
+to = """            .filter(|&style| style < styles)
+            .unwrap_or(0);
+        Some((end, style.min(0)))"""
+
+[[mutant]]
+name = "itemize: a text with ranges is taken for one in one style"
+file = "crates/text/src/shape/mod.rs"
+from = """        && input.style_ranges.is_empty()
+        && input.out_of_flow_boxes.is_empty()"""
+to = """        && input.out_of_flow_boxes.is_empty()"""
+
+[[mutant]]
+name = "itemize: a style goes on a cluster past its range"
+file = "crates/text/src/shape/mod.rs"
+from = """        while style.is_some_and(|(end, _)| end <= byte_start) {"""
+to = """        while style.is_some_and(|(end, _)| end < byte_start) {"""
+
+[[mutant]]
+name = "itemize: the first range's style is every cluster's"
+file = "crates/text/src/shape/mod.rs"
+from = """        while style.is_some_and(|(end, _)| end <= byte_start) {
+            style = styled.next();
+        }"""
+to = """"""
+
+[[mutant]]
+name = "key: ranges in styles alike are runs apart"
+file = "crates/text/src/shape/cache.rs"
+from = """                            .is(style)
+                    })
+            });"""
+to = """                            .is(style)
+                            && false
+                    })
+            });"""
+
+[[mutant]]
+name = "key: every range goes on with the run before"
+file = "crates/text/src/shape/cache.rs"
+from = """            if !goes_on {
+                runs.push((end, index));
+                run_style = None;
+            }"""
+to = """            if !goes_on && runs.is_empty() {
+                runs.push((end, index));
+                run_style = None;
+            }"""
+
+[[mutant]]
+name = "key: the style a run is compared by is the one before's"
+file = "crates/text/src/shape/cache.rs"
+from = """                runs.push((end, index));
+                run_style = None;"""
+to = """                runs.push((end, index));"""
+
+[[mutant]]
+name = "key: a run ends where its first range does"
+file = "crates/text/src/shape/cache.rs"
+from = """            if let Some(run) = runs.last_mut() {
+                run.0 = end;
+            }
+        }
+
+        let scale_bits"""
+to = """        }
+
+        let scale_bits"""
+
+[[mutant]]
+name = "layout: the shaper is given no ranges"
+file = "crates/layout/src/text.rs"
+from = """            None => (&shape_styles[..], shape_ranges.ranges()),"""
+to = """            None => (&shape_styles[..], &[][..]),"""
+
+[[mutant]]
+name = "layout: an atomic inline is in the style of the text before it"
+file = "crates/layout/src/text.rs"
+from = """                    shape_ranges.push(byte_index, 0);"""
+to = """"""
+
+[[mutant]]
+name = "layout: a run is shaped in the style of the one before"
+file = "crates/layout/src/text.rs"
+from = """                shape_ranges.push(range.start, shape_id);"""
+to = """                if shape_ranges.ranges().is_empty() {
+                    shape_ranges.push(range.start, shape_id);
+                }"""
+
+[[mutant]]
+name = "svg: every character is in the first span's style"
+file = "crates/layout/src/text.rs"
+from = """        styles.push(byte, idx as u32);"""
+to = """        styles.push(byte, 0);"""
+
+[[mutant]]
+name = "styles: a range starts at the text's start"
+file = "crates/layout/src/inline.rs"
+from = """            start: u32::try_from(start).unwrap_or(u32::MAX),
+            style,"""
+to = """            start: 0,
+            style,"""

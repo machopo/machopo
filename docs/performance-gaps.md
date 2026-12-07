@@ -112,7 +112,6 @@ Speedometer 3.1 的 20 個 suite，machopo 合計 946.7 ms、Chrome 677.9 ms；�
 
 1. **文字**（2026-12-05 取樣的時候 +114 ms，TipTap 一個 suite +72；之後做過兩輪，2026-12-06 兩邊重新取樣是 63 對 45 ms，+18，TipTap +7.6）：慢的不在 shaping 本身，在它外面的事。第一輪：段落 cache 命中時不分析；Linux 上 Liberation Sans（Arial、Helvetica 對到的）能以字為單位 shaping，字詞 cache 用得上；簡單的文字分析時不查 emoji、script、grapheme 的表；找第一個可用字型的結果留著。第二輪：字詞 cache 裡的字接回一段變便宜；簡單的文字一趟分析完；字型的 metrics 和 shaping 的樣式留著不重建；分析和 shaping 的結果不存每個字元、每個 cluster 一筆的紀錄，斷行讀累計位置的表（`architecture.md` 的對照表）。Editor-TipTap 118.5 → 51 ms（對 Chrome 1.12 倍），20 個 suite 的幾何平均 1.38 → 1.23。剩下的：
    - 2026-12-06 的取樣裡 +18 ms 分在：Editor-TipTap +7.6、Perf-Dashboard +4.0、TodoMVC-WebComponents +1.0、TodoMVC-Backbone +0.5，其他 16 個 suite 合計約 +5。machopo 最多的函式（自己的時間）是 `shape_with_line_breaks` 5.4、`InlineContent::new` 5.2、`shape_words` 4.4、收集文字（`Collapsed::push`）3.2、`analyze_with_char_rules` 2.9、`compute_content_widths` 2.8、從字型的表讀資料（`FontRef::table_data`）2.5、建 fragment（`fragments_sharing`）2.5；沒有再照階段分。
-   - 準備段落 cache 的 key 時逐個字元掃樣式索引（輸入是每個字元一格），在 TipTap 上約佔 `shape_with_line_breaks` 自身的兩成：改成範圍。
    - 量 max-content 寬度每一段查一次位置表（TipTap 約 0.9 ms）：在一段裡累計就不必查。
    - blink_perf 上還慢的兩種（2026-12-06，各一次）：Latin 的長文（`layout/latin-ebook`，2.0 倍）的文字沒走字詞 cache；一個字一個 run 的文字（`layout/hindi-line-layout`，1.75 倍）一行裡每個字型的 run 建一片 fragment，Blink 是一個 item 一片。同一次量 `layout/ArabicLineLayout`、`layout/japanese-kokoro-insert`、`layout/line-layout` 比 Chrome 快（0.72、0.60、0.58 倍）。
    - canvas 的 `measureText`：每次把每個 glyph 的外框讀一遍算墨水的範圍（2026-12-05 的取樣 6 對 0.4 ms，沒有再動）。

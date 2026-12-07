@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use text::{
     AHEM, AnalysisOptions, BaseDirection, Blob, FontContext, FontFamily, LATO, LineBreakRule,
-    ShapeContext, ShapeInput, ShapeStyle,
+    ShapeContext, ShapeInput, ShapeStyle, StyleRange,
 };
 
 type Contexts = (FontContext, ShapeContext);
@@ -42,14 +42,19 @@ fn shape(
         .iter()
         .map(|ids| ShapeStyle::new(ids, 20.0))
         .collect();
-    let mut char_style_indices = Vec::new();
+    let mut style_ranges: Vec<StyleRange> = Vec::new();
     if !overrides.is_empty() {
         for (byte, _) in text.char_indices() {
-            let idx = overrides
+            let style = overrides
                 .iter()
                 .position(|(range, _)| range.contains(&byte))
-                .map_or(0, |i| i + 1);
-            char_style_indices.push(idx as u32);
+                .map_or(0, |i| i + 1) as u32;
+            if style_ranges.last().is_none_or(|last| last.style != style) {
+                style_ranges.push(StyleRange {
+                    start: byte as u32,
+                    style,
+                });
+            }
         }
     }
     shaper.shape(
@@ -57,7 +62,7 @@ fn shape(
         &ShapeInput {
             text,
             styles: &styles,
-            char_style_indices: &char_style_indices,
+            style_ranges: &style_ranges,
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions {

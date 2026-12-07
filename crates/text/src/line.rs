@@ -335,7 +335,7 @@ pub fn shape_line(
     let input = ShapeInput {
         text,
         styles: std::slice::from_ref(style),
-        char_style_indices: &[],
+        style_ranges: &[],
         out_of_flow_boxes: &[],
         scale,
         analysis: AnalysisOptions {

@@ -192,6 +192,13 @@
 
 `ShapeInput::char_style_indices`（每個字元一格）改成 byte 的範圍。整段只有一種樣式的文字在 P4 已經不給每個字元的號碼（最常見的情況）；這一段剩下的是有幾種樣式的文字。第 5 段之後 `layout` 手上本來就是範圍；段落快取的 key 比範圍，不逐個字元掃。
 
+做成的樣子（「已決定的事項」第 21 條；不為了變快，為了少一趟來回）：
+
+- `ShapeInput::style_ranges` 是 `StyleRange { start, style }` 的清單：從哪個 byte 開始、`styles` 裡的哪一個，照開始的位置排；空的就是整段在第一個樣式。`layout` 記 span 樣式的 `TextStyles` 裝的就是這個型別，交給 shaping 的那一份是另一個 `TextStyles`（裡面是 shaping 樣式的號碼），直接把它的清單借出去。
+- `text` 裡讀這份清單的只有一個地方（`style_ends`：每段樣式到哪裡結束、是哪個樣式；第一段從文字開頭、最後一段到結尾，沒有字元的範圍不算，號碼超出 `styles` 的算第一個）。段落快取的鍵（`CacheKey::new`，樣式相同的相鄰範圍併成一個 run，run 的結尾改記 byte）和切 segment（`itemize_each`，照 byte 往前走，不再數字元）都讀它。
+- 拿掉的：`layout` 替 shaping 樣式寫的 `PerCharacter<u32>`、`CacheKey::new` 裡逐個字元讀回範圍的迴圈、`itemize_each` 的字元計數、SVG 文字替每個字元寫的號碼。
+- 沒有動的：`word-break` 的規則照舊每個字元一格（`PerCharacter<LineBreakRule>`），在「待決定」。
+
 ### 第 7 段：選字型
 
 原本的想法：`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取；先查清楚為什麼沒走，再決定怎麼做。
@@ -314,14 +321,12 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 19. （2026-12-07）第 8 段的模組：照 Chromium 的 `core/layout/inline/` 收成一個 `inline/` 目錄，一個階段一個檔案（收集和收合空白、行內內容、交接的型別、斷行、量內容寬度、建行、fragment、text node 的位置）；`text.rs` 只留找字型、metrics 和單行的 shaping。不選「`text/` 和 `inline/` 各一個目錄」：路徑改得少，但「`text` 放準備和 fragment、`inline` 放斷行和建行」是歷史留下的分法，和階段對不上。
 20. （2026-12-07）收合空白佔 Editor-TipTap 的 5.1%（`progress.md` 的「每個字元一格的樣式號碼佔多少（2026-12-07）」）：先查、列選項，不直接改。
 
+21. （2026-12-07）第 6 段做，當成結構整理（不期待變快：每個字元一格的樣式號碼在 Editor-TipTap 上最多佔 0.4%）：交給 shaping 的樣式是「從哪個 byte 開始、哪個樣式」的清單，和 `layout` 的 `TextStyles` 同一個形狀，少掉展開成每個字元的號碼再讀回來的一趟。這一段只改樣式；`word-break` 的規則照舊每個字元一格（`PerCharacter` 留著給它用），要不要跟著改另外決定。
+22. （2026-12-07）收合空白做「記帳變便宜」：一個字接在上一段後面時直接把那一段加長、找空白查表，結果不變。不選「位置表需要時才建」（Blink 的做法，省最多，但每片 fragment 都帶著它在 text node 裡的範圍，要動 fragment、paint、caret、DevTools；列在「之後的可能」）和「沒變的 text node 重用上次的結果」（只幫得到改一個 text node 的編輯）。
+
 ## 待決定
 
-1. 第 6 段做不做、做到哪：每個字元一格的樣式號碼在 Editor-TipTap 上最多佔 0.4%，做了量不出變快，理由只有結構（`layout` 手上是範圍、寫成每個字元的號碼、`text` 再讀回範圍）。要做的話樣式改成「從哪個 byte 開始、哪個樣式」的清單（和 `layout` 的 `TextStyles` 同一個形狀）；`word-break` 的規則現在也是每個字元一格（`PerCharacter`），要不要一起改。
-2. 收合空白怎麼處理。取樣的 92 個樣本裡，記 text node 位置的表（`TextSource` 的 `push`、`push_ascii`）約 45%，迴圈自己 25%，找下一個空白（`kept_ascii`）14%，複製文字 7%。選項：
-   - 記帳變便宜：一個字接在上一段後面時直接把那一段加長，不走兩次一般的 `push`；找空白查表。結果不變，既有的「整段拿」對「逐個字元」的 debug 比對守得住。
-   - 位置表需要時才建（Blink 排版時不建 offset mapping，選取和編輯問到才建）：省最多，但每片 fragment 現在都帶著它在 text node 裡的範圍，要改成問到才查，動到 fragment、paint、caret、DevTools。
-   - 沒變的 text node 重用上次收合的結果（Blink 的 `InlineNode::SetTextWithOffset`）：只幫得到「一個 text node 變了」的編輯，整份內容換掉或全選改樣式時沒有用。
-   - 不做。
+1. `word-break` 的規則要不要也從每個字元一格改成範圍（做了 `PerCharacter` 整個刪掉；多動到分析文字的介面和段落快取的鍵）。
 
 ## 之後的可能
 
@@ -330,6 +335,7 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 
 - 第一個字型缺的範圍交給別的字型 shaping（Blink 的 `FontFallbackIterator`）：作者列的 family 照順序一個一個試，generic family 和 script 的 fallback 用缺的字元去找。要先讓 family 清單帶著「前幾個是作者列的」（`FontFallbackMap`、`ShapeStyle`、字詞快取的鍵）；少了這個，兩半各自都不能用（「已決定的事項」第 18 條）。
 - 「一個 cluster 用哪個字型」問得便宜一點：`cluster_coverage` 每次呼叫都重新取一次字型的字元表，選到的字型不用變。`japanese-kokoro-insert` 上它佔取樣的 21%，能省多少沒有量過。
+- text node 的位置表需要時才建（Blink 排版時不建 offset mapping，選取和編輯問到才建）：收合空白時記這張表約佔收合的 45%。每片 fragment 現在都帶著它在 text node 裡的範圍，要改成問到才查。
 - 寬度改成定點數（Blink 的 `LayoutUnit`、`TextRunLayoutUnit`）：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。這份不做：整個 layout（包括 taffy）都是 `f32`，只改文字內部會讓算出來的數字差在次像素、reftest 和 WPT 要整批重新確認；而它要解決的最麻煩的一件（斷行和 max-content 要在同樣的地方捨入）在第 4 段兩邊走同一段程式之後就不存在。
 - 量內容寬度併進斷行，成為它的一個 mode（Blink 的 `LineBreakerMode::kMinContent`；「已決定的事項」第 12 條的 A）：第 5 段之後看。
 - taffy 的 flex 重複排 item 的原因。

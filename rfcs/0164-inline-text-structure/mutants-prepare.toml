@@ -28,8 +28,8 @@ to = """        self.all"""
 [[mutant]]
 name = "one style: the text is shaped in the block's"
 file = "crates/layout/src/text.rs"
-from = """            .and_then(|all| shape_styles.get(all as usize..(all as usize).saturating_add(1)))"""
-to = """            .and_then(|_| shape_styles.get(0..1))"""
+from = """            [all] => shape_styles.get(all.style as usize..(all.style as usize).saturating_add(1)),"""
+to = """            [_] => shape_styles.get(0..1),"""
 
 [[mutant]]
 name = "shaping style: one for fonts that differ"

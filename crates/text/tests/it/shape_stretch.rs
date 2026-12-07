@@ -12,7 +12,7 @@ use text::{
 };
 
 use crate::shape_read::plain_from;
-use crate::shape_words::{WordContexts, shaped_as_whole};
+use crate::shape_words::{WordContexts, shaped_as_whole, style_ranges};
 use write_fonts::tables::layout::LookupFlag;
 
 use crate::shape_words_space::{Rules, extra, font, g, ligature, multiple};
@@ -28,12 +28,13 @@ fn ahem(text: &str, big: impl Fn(char) -> bool) -> Arc<ShapedText> {
         ShapeStyle::new(&families, 20.0),
     ];
     let sizes: Vec<u32> = text.chars().map(|ch| u32::from(big(ch))).collect();
+    let sizes = style_ranges(text, &sizes);
     ShapeContext::new().shape(
         &mut fonts,
         &ShapeInput {
             text,
             styles: &styles,
-            char_style_indices: &sizes,
+            style_ranges: &sizes,
             out_of_flow_boxes: &[],
             scale: 1.0,
             analysis: AnalysisOptions::default(),

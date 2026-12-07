@@ -358,7 +358,7 @@ fn joined(rules: Rules, texts: &[&str]) -> Vec<Option<usize>> {
             let input = ShapeInput {
                 text,
                 styles: std::slice::from_ref(&style),
-                char_style_indices: &[],
+                style_ranges: &[],
                 out_of_flow_boxes: &[],
                 scale: 1.0,
                 analysis: AnalysisOptions {
