@@ -1076,3 +1076,26 @@ peak memory −0.6% 到 +0.6%。
 - 測試（`layout` 的 `text.rs` 單元測試，67 → 69）：`words_and_the_single_spaces_between_them_are_kept_at_once`、`a_run_s_source_has_the_length_of_its_text_node_s_data`（非 ASCII、收合掉的頭尾、run 被刪掉又重建、整個 text node 都沒留下時不動前一個 run 的長度）。
 - `cargo test -p text -p layout -p paint` 全過（`layout` 69 + 515）。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
 - Mutation（`mutants-collect.toml`，原本 10 條；`kept_ascii` 的 2 條跟著改寫、加 7 條）：17 條全部抓到。
+
+量測（`de95b54f` 對 `891dd86b`；blink-perf `layout/` 六頁各 5 次、Speedometer 五個 suite 各 9 次）：
+
+| 頁面 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | --- |
+| `layout/ArabicLineLayout.html` | runs/s | 2410.1 | 2421.6 | +0.5% |
+| `layout/hindi-line-layout.html` | runs/s | 2978.1 | 2998.7 | +0.7% |
+| `layout/japanese-kokoro-insert.html` | ms | 15.5 | 15.2 | -1.9% |
+| `layout/character_fallback.html` | ms | 4.8 | 5.0 | +4.2% |
+| `layout/latin-ebook.html` | ms | 44.7 | 42.2 | -5.6% |
+| `layout/line-layout.html` | runs/s | 1677.1 | 1672.4 | -0.3% |
+
+六頁時間的幾何平均 0.993；`character_fallback` 兩邊的區間（4.5–5.6 對 4.5–5.2）重疊。`latin-ebook` 42.2 ms，這一份開始時量到 Chrome 是 42.5。
+
+| Suite | 之前（ms） | 之後（ms） | 變化 | 記憶體 |
+| --- | --- | --- | --- | --- |
+| TodoMVC-WebComponents | 21.1 | 21.2 | +0.5% | +0.4% |
+| TodoMVC-Preact-Complex-DOM | 14.8 | 15.0 | +1.0% | -0.6% |
+| NewsSite-Next | 67.6 | 67.0 | -0.9% | -0.9% |
+| Editor-TipTap | 35.3 | 34.2 | -3.1% | -0.8% |
+| Perf-Dashboard | 47.8 | 47.8 | -0.1% | -0.1% |
+
+五個 suite 的幾何平均 0.995。Editor-TipTap 快 3.1%：取樣時收合空白佔 5.1%，省掉的是其中六成左右。
