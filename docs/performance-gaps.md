@@ -126,7 +126,7 @@ JS 佔了差距的三分之二，DOM 和 bindings 合計近六成（比 Chrome �
 6. **box layout**（2026-12-05 取樣的時候 +20 ms；做過一輪，2026-12-07 是 +7）：scrollable overflow 存在 fragment 上、不每次重走整棵子樹；建 fragment 和釋放盒子時少配置。剩下的在兩處，都要從底層改，不是再找熱點：
    - **內容的大小（min-content、max-content）每個盒子算一次、存起來**：taffy 把量大小當成帶著各種可用空間的一般排版呼叫，巢狀的 flexbox 裡同一個容器被問很多次；Blink 每個盒子算一次 `MinMaxSizes`。上限量過，NewsSite 兩個 suite 各 3 到 5 ms。要改 taffy 的 fork 裡 flexbox 問 item 大小的方式。試過在 machopo 這一側讓「量出來的大小不看可用高度」的盒子共用快取（NewsSite 快 2% 到 4%），沒有採用：那是一條照 taffy 內部現在的行為寫的規則，之後每次動 layout 或更新 taffy 都要跟著維護，漏了是尺寸錯。
    - **SVG 的元素變成持久的、各自標 dirty 的物件**（Blink 的 `LayoutSVG*`），取代有變動就整棵重抓：抓來源、排版、畫都只做變了的部分。試過只在重排時沿用和上一次相同的節點（Stockcharts 快 3.4%），沒有採用：多一層逐節點比對的機制，只處理了三步裡的一步。
-   - 另外，每次 layout 之後找捲動容器（`renderer` 的 `scroll::container_nodes`，取樣裡算在「other」）仍走過整棵 fragment tree：20 個 suite 合計自己 5.8 ms。
+   - 這次取樣之後另外做了一件：每次 layout 之後找捲動容器原本走過整棵 fragment tree（`renderer` 的 `scroll::container_nodes`，取樣裡算在「other」，20 個 suite 合計自己 5.8 ms），改成只查有捲動過的容器。machopo 前後互比，20 個 suite 合計 764.1 → 757.4 ms（幾何平均 −1.0%）；上面「整體」「各類」的數字是這之前的，沒有重新取樣。
 7. **paint**（+19 ms，每個 suite 各 2 到 4 ms）：`Painter`、pre-paint 的走樹和釋放、raster invalidation。還沒細看。
 
 ## 怎麼重做

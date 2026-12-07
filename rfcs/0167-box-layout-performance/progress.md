@@ -1,6 +1,7 @@
 # RFC 0167 的進度：box layout 的效能
 
 開始日期：2026-12-07。
+完成日期：2026-12-07（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
@@ -11,7 +12,7 @@
 | 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
 | 4. SVG 的子樹 | 不採用（做完量過，程式還原；做過的那一版是 `f6af2a4f`） | 2026-12-07 |
 | 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
-| 6. layout 之後只查捲動過的容器（收尾時加的） | 🚧 做完，量了再決定留不留 | |
+| 6. layout 之後只查捲動過的容器（收尾時加的） | ✅（留） | 2026-12-07 |
 
 ## 驗收
 
@@ -26,7 +27,7 @@
 
 ## 做過的檢查
 
-照做的順序，一段一節。mutation test 的 spec（`mutants-1.toml` 到 `mutants-4.toml`）在 git 的歷史裡，結果記在各節。
+照做的順序，一段一節。mutation test 的 spec（`mutants-1.toml` 到 `mutants-4.toml`、`mutants-6.toml`）在 git 的歷史裡，結果記在各節。
 
 ### 開始前的基準（2026-12-07）
 
@@ -235,6 +236,8 @@ Chrome 的照同樣的方式分：NewsSite-Next 是排版 11.7、建和拆 layou
 
 ### 整份做完時（2026-12-07）
 
+這一節是第 1、2 段留下、第 6 段還沒加時量的；第 6 段之後的在最後一節。
+
 `ee4f24c0`（留下第 1、2 段；第 3、4、5 段的程式都還原了）。Linux x86_64（Fedora 45），`rust-toolchain.toml` 釘的 toolchain：`cargo fmt --check` 乾淨；`cargo clippy --workspace --all-targets -- -D warnings` 乾淨；`cargo test --workspace` 63 個 binary、6446 個測試通過，0 個失敗；`sanity.py` 的七項都過。
 
 **整套 Speedometer**（`bench.py speedometer`，各 10 個 iteration，Chrome for Testing 152.0.7977.82）：20 個 suite 合計 machopo 763.8 ms、Chrome 672.4 ms，比值的幾何平均 1.163（開始前 767.9 對 665.9，1.171）。這份每一段量的五個 suite：
@@ -297,4 +300,10 @@ Linux x86_64（Fedora 45）。收尾之後加的；做法在 `README.md` 的第 
 其他 11 個在 ±0.8% 以內。20 個裡 15 個變快；區間不重疊的只有 Svelte（每輪 13.8、13.8、14.1 對 13.3、12.9、12.8），沒有哪個 suite 慢到區間分開（Backbone 每輪是 20.4、21.1、21.6 對 21.2、21.4、21.7）。合計少的 6.7 ms 和收尾時取樣看到的這趟走訪自己的 5.8 ms 差不多：讀記憶體的成本沒有再搬到別的走訪上。
 
 blink-perf 的十頁時間的幾何平均 −0.7%：巢狀的 flexbox 三頁快 2.5% 到 3.0% runs/s（`flexbox-nested-rows-and-columns-auto-overflow`、`flexbox-deeply-nested-column-flow`、`flexbox-lots-of-data`），其餘七頁在 ±0.9% 以內。
+
+### 第 6 段之後（2026-12-07）
+
+`969890ad`（第 1、2、6 段）。`cargo fmt --check` 乾淨；`cargo clippy --workspace --all-targets -- -D warnings` 乾淨；`cargo test --workspace` 63 個 binary、6447 個測試通過，0 個失敗；`sanity.py` 的七項都過。
+
+整套 Speedometer：開始前 767.9 ms，第 1、2 段之後 763.8 ms（對 Chrome 的 672.4，幾何平均 1.163），第 6 段對它前一步是 764.1 → 757.4 ms（−1.0%）。第 6 段之後沒有再和 Chrome 一起量、也沒有再照種類取樣（「已決定的事項」第 11 條）：上一節的各類數字是第 6 段之前的。
 

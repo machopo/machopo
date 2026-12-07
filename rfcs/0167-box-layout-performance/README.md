@@ -1,13 +1,13 @@
 # RFC 0167：box layout 的效能
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07（第 1、2 段留；加了第 6 段，做完量了再決定留不留）
+- 狀態：✅ 已完成：2026-12-07
 - 細節：無（還沒有需要分出去的）
 - 進度：`progress.md`
 
 ## 摘要
 
-開始時 Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15），三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段看，每一段做完量了再決定留不留。留下兩處：scrollable overflow 存在 fragment 上、不每次重走（NewsSite 兩個 suite 快 3% 到 4%）；建 fragment 和釋放盒子時少配置、少動別的 thread 也動的計數（Speedometer 上分不出來，blink-perf 釋放盒子的兩頁快 15% 和 6%）。另外三處量過之後沒有採用：`lay_out_box` 裡每個盒子都付的小事（量不到）；巢狀的 flexbox 重複量大小（做過一版，NewsSite 快 2% 到 4%，但要多一條跟著 taffy 內部行為維護的規則）；SVG 的子樹重排時沿用沒變的部分（做完量到一個 suite 的 3.4%，不夠換多出來的機制）。做完後 box layout 是 64.7 對 Chrome 的 57.5 ms（+7.2；開始時 +15.2；少的 7 ms 裡約一半搬到了 layout 之後找捲動容器的走訪上，整套 Speedometer 淨省約 4 ms），剩下的差距都在這兩處（巢狀的 flexbox 和 SVG），要從底層改才拿得到，留給之後（「之後的可能」）。收尾時的取樣看到第 1 段省下的有一半搬到 layout 之後找捲動容器的走訪上，所以加了第 6 段：layout 之後只查有捲動過的容器，不走整棵 fragment tree。
+開始時 Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15），三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段看，每一段做完量了再決定留不留。五處裡留下兩處，加上收尾時找到的一處（第 6 段）：scrollable overflow 存在 fragment 上、不每次重走（NewsSite 兩個 suite 快 3% 到 4%）；建 fragment 和釋放盒子時少配置、少動別的 thread 也動的計數（Speedometer 上分不出來，blink-perf 釋放盒子的兩頁快 15% 和 6%）。另外三處量過之後沒有採用：`lay_out_box` 裡每個盒子都付的小事（量不到）；巢狀的 flexbox 重複量大小（做過一版，NewsSite 快 2% 到 4%，但要多一條跟著 taffy 內部行為維護的規則）；SVG 的子樹重排時沿用沒變的部分（做完量到一個 suite 的 3.4%，不夠換多出來的機制）。做完後 box layout 是 64.7 對 Chrome 的 57.5 ms（+7.2；開始時 +15.2；少的 7 ms 裡約一半搬到了 layout 之後找捲動容器的走訪上，整套 Speedometer 淨省約 4 ms），剩下的差距都在這兩處（巢狀的 flexbox 和 SVG），要從底層改才拿得到，留給之後（「之後的可能」）。收尾時的取樣看到第 1 段省下的有一半搬到 layout 之後找捲動容器的走訪上，所以加了第 6 段：layout 之後只查有捲動過的容器，不走整棵 fragment tree（整套 Speedometer 合計再少 6.7 ms，幾何平均 −1.0%）。整份做完，整套 Speedometer 從 767.9 降到 757.4 ms。
 
 ## 動機
 
@@ -156,7 +156,7 @@ flexbox「會給 item 高度」：row 裡是自己的 `height` 不是長度的 i
 - **B：沒有容器有 offset 時不走**。三行，沒有新的狀態；但只要有一個容器捲過，每次 layout 之後還是走整棵。
 - **C：只查有 offset 的容器，每個從 box tree 的索引直接找到它的 fragment**（`BoxTree::fragment_of`，沿著盒子的連結往下，和 script 問幾何用的同一條路）。沒有新的狀態；成本是「捲過的容器數 × 樹的深度」，沒有容器捲過時什麼都不做。Blink 也不走樹：每個 `PaintLayerScrollableArea` 在自己的 `UpdateAfterLayout` 裡 clamp 自己。
 
-選了 C（「已決定的事項」第 10 條）。
+選了 C（「已決定的事項」第 10 條）；量了之後留（第 11 條）：整套 Speedometer 合計 764.1 → 757.4 ms，20 個 suite 裡 15 個變快。
 
 做成的樣子：`ScrollState::clamp` 多拿 box tree；對每個有 offset 的容器，用 `fragment_of` 找它自己的盒子的 fragment，是 scroll container 就 clamp，不是（或沒有盒子）就丟掉它的 offset。另外兩個呼叫的地方（script 捲動一個元素、compositor 交回位移）照舊走整棵：它們是每次捲動一次，不是每次 layout 一次，而且那時 box tree 可能在上一次 layout 之後改過，`fragment_of` 要求沒改過。
 
@@ -176,14 +176,14 @@ flexbox「會給 item 高度」：row 裡是自己的 `height` 不是長度的 i
 3. `lay_out_box` 的小事：不採用（已決定的事項第 7 條）。
 4. SVG 的子樹：做完量了，不採用（第 8 條）。
 5. 巢狀的 flexbox：做過一版，不採用（第 7 條）。
-6. layout 之後只查捲動過的容器：收尾時加的（第 10 條），做完量了再決定留不留。
+6. layout 之後只查捲動過的容器：收尾時加的（第 10 條），留（第 11 條）。
 
 順序照「原因清楚、範圍小」排，可能要動第三方 fork 的排在最後；第 5 段實際上先於第 4 段做。
 
 ## 缺點
 
 - 每個 fragment 多一個欄位，建 fragment 時多算一次（原本沒有人問的 fragment 也算）。
-- 留下的兩段在 Speedometer 上量得到的只有第 1 段；box layout 剩下的差距（巢狀的 flexbox 和 SVG）這份沒有解決。JS 和 DOM 的差距更大，這份排在前面是因為原因集中、範圍清楚。
+- 留下的三段在 Speedometer 上量得到的是第 1 段和第 6 段；box layout 剩下的差距（巢狀的 flexbox 和 SVG）這份沒有解決。JS 和 DOM 的差距更大，這份排在前面是因為原因集中、範圍清楚。
 
 ## 理由和其他做法
 
@@ -210,14 +210,15 @@ Chromium（2026-12-04 的 `main`）：
 8. （2026-12-07）第 4 段不採用。做完量到 React-Stockcharts-SVG −3.4%（75.4 → 72.8 ms），其他 suite 沒有變化；多出來的機制和 `paint` 連帶的修改換這 2.6 ms 不值得。程式還原（`f6af2a4f` 是做過的那一版）。這份 RFC 留下的是第 1、2 段。
 9. （2026-12-07）第 1、2 段都留，RFC 收在這裡。第 1 段是唯一在 Speedometer 上量得到的，省的是重複的走訪，做法和 Blink 相同。第 2 段在 Speedometer 上分不出來，但 blink-perf 釋放盒子的兩頁快 15% 和 6%，沒有加新的機制或要守的規則，所以也留。不選「整份放棄」：之後要從底層改的兩個方向（「之後的可能」的第二、三項）動的是 taffy 和 SVG，和這兩段不重疊。
 10. （2026-12-07）加第 6 段：layout 之後找捲動容器不走整棵（使用者要求加在這份裡）。做法選 C：只查有 offset 的容器，從 box tree 的索引找它的 fragment。不選「fragment 上加旗標」（A）：多一個要維護的狀態，而且 `overflow: hidden` 的盒子多的頁面還是要走到每一個。不選「沒有容器有 offset 時不走」（B）：有一個捲過的容器就回到走整棵。做法是實作時選的，沒有先列給使用者；做完量了由使用者決定留不留。
+11. （2026-12-07）第 6 段留：整套 Speedometer 合計快 6.7 ms（幾何平均 −1.0%），沒有新的狀態。做完後沒有再照種類取樣一次（使用者決定不用），所以 box layout 和「other」各類的數字是第 6 段之前的；整套的時間是第 6 段對前一步量的。
 
 ## 待決定
 
-第 6 段量了之後：留不留。
+沒有。
 
 ## 之後的可能
 
-做完後的取樣（數字在 `progress.md`）：20 個 suite 的 box layout 差 Chrome 7.2 ms，都在三個 suite（React-Stockcharts-SVG +5.2、NewsSite-Nuxt +2.3、NewsSite-Next +1.4；其他 suite 合計比 Chrome 少），原因是下面的第二、三項，都要從底層改，不是再找熱點。
+第 1、2 段做完後的取樣（第 6 段之前；數字在 `progress.md`）：20 個 suite 的 box layout 差 Chrome 7.2 ms，都在三個 suite（React-Stockcharts-SVG +5.2、NewsSite-Nuxt +2.3、NewsSite-Next +1.4；其他 suite 合計比 Chrome 少），原因是下面的第二、三項，都要從底層改，不是再找熱點。
 
 - script 捲動一個元素、compositor 交回容器的位移時仍走過整棵 fragment tree 找 scroll container（`renderer` 的 `scroll::container_nodes`；第 6 段只改了每次 layout 之後的那一次）。每次捲動一次，取樣裡看不到；要改的話先確定那時 box tree 和上一次 layout 一致。
 - **內容的大小（min-content、max-content）變成每個盒子算一次、存起來的結果**。taffy 把量大小當成帶著各種可用空間的一般呼叫，同一個 flex 容器一次排版被問 6 到 13 次；Blink 每個盒子算一次 `MinMaxSizes`（NewsSite 兩個 suite 上 Chrome 算它只花 0.8 和 0.5 ms）。NewsSite 兩個 suite 的 box layout 比 Chrome 多 1.5 和 3.4 ms，第 5 段量到的上限是 4.7 和 3.2 ms。要改 taffy 的 fork 裡 flexbox 演算法問 item 大小的方式，寫成能送上游的樣子；還沒有設計，先做的是讀 taffy 為什麼問這麼多次、Blink 怎麼只算一次。和第 5 段做過的那一版不同的是，這是拿掉重複的工作，不是在 machopo 這一側加一條跟著 taffy 走的規則。
