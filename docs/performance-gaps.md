@@ -8,6 +8,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 - **整體的比值**：`bench.py speedometer`，每個 suite 一個新的瀏覽器、10 個 iteration，每個 suite 總時間的中位數。
 - **時間花在哪**：兩邊都用 `perf record` 取樣（`cycles:u`，每 100 萬個 cycle 一個樣本，frame pointer），20 個 suite 各 5 個 iteration，只留 runner 計時的區間裡 renderer main thread 的樣本。每個樣本照 stack 上最內層說得出種類的 frame 分：JS（V8 的 JIT 程式和 builtin）、DOM、style、文字、box layout、paint、GC、bindings、V8 API（machopo 或 Blink 呼叫的 V8 的 C++）、HTML parse、canvas；`memcpy` 和標準函式庫的容器算給呼叫它的，取樣本身的成本（V8 的 perf map、GC 的紀錄、trace）不算。每個 suite 各類佔樣本的比例，乘上它沒有取樣時計時的中位數，換成 ms。
 - **Chrome 那一側是估計**：Chrome for Testing 的 Linux 版沒有符號，取樣的是 Fedora 的 Chromium 158（有 debuginfo）。它比 Chrome for Testing 152 慢（每個 suite 1.10 到 1.45 倍，幾何平均 1.21，應該是沒有 Google 的 PGO），所以用它各類的比例乘上 152 的時間（`bench.py speedometer --sample --browser chrome`，「怎麼重做」）；2026-10-24 在 Windows 上用 Chrome 正式版合計各類的比例核對過，兩種估法在大多數類別只差幾 ms。
+- **這個估計偏向哪一邊**（2026-12-07 查到的）：Google 的 build 讓 C++ 變快，JIT 的程式和 builtin 不變，所以照 Fedora 的比例分，Chrome 的 JS 被算得太少（machopo 的 JS 看起來差很多），Blink 的 C++ 那幾類（DOM、GC、bindings、paint，和表上持平的文字、style、box layout）被算得太多（machopo 看起來差得比實際少）。整體和每個 suite 的比值是兩邊直接計時的，不受影響；machopo 這一側各類的時間也是直接數的。要不經過換算地比各類，需要一個同時有 Google 的 PGO 和符號的 Chrome：Linux 和 macOS 上 Chrome for Testing 和正式版的 binary 都剝掉了符號、沒有另外發布（兩個平台各下載拆開看過），只有 Windows 的正式版在 Chromium 的 symbol server 上有 PDB。所以和 Chrome 比「差在哪一類」應該在 Windows 上取樣；在 Linux 上只能直接比不需要符號的部分（「JS 拆開」）。
 - **GC 另外從 trace 拆**：`bench.py blink-perf --gc`，runner 計時的區間裡 main thread 和其他 thread 上的 GC，分成 V8 的和 DOM heap 的（`benchmarks.md`）。取樣只看 main thread 的 CPU，而且兩邊的配置算在不同的類（見「GC」）。
 
 ## 整體
