@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
-| 2. 屬性的存法：每個元素一個屬性物件 | 實作、測試、量測做完，留不留等決定 | |
+| 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 實作和測試做完，等最後一次量測 | |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
 
@@ -18,7 +18,7 @@
 | 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471） |
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
 | 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
-| 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
+| 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件和各是哪一種大小、8 個 slot 以內的 bytes 算在 heap 裡、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
 
 ## 做過的檢查
 
@@ -216,3 +216,21 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 | Complex-DOM 的 renderer 的 peak 記憶體 | 350 MB | 334 MB | |
 
 推測成立：對 slot 在 heap 外的版本，指令一樣多（多的 0.6% 是照型別分的那段），cycle 少 6%。換算成每 5 個 iteration 約 1299 → 1235。回報給 V8 的大小不用另外補，Complex-DOM 的 peak 記憶體沒有變高。各只取樣一輪（三次輪流）。
+
+### 第 2 段：slot 放在屬性物件裡（2026-12-08）
+
+做了什麼（決定第 7 條）：上面的實驗整理成正式的實作，取代 slot 一律在 heap 外的做法。`dom` 的 `AttributeList1`、`2`、`4`、`8`（slot 在物件裡，`attribute_lists!` 產生）和 `LongAttributeList`（超過 8 個，slot 在 heap 外）；元素的邊是 `Member<Erased>`，`AttributeSlots::of` 照型別讀出長度和 slot。`new_attribute_list` 配放得下的最小的一種。其他（加、移除、`Attr` 節點）和前一個 commit 一樣。
+
+測試：`attribute_list` 多了每一種大小的檢查（parser 和 clone 建的是哪一種、填滿之前不用新的、長大一次是兩倍、跨到 heap 外的那一種）、移除之後大小不變（兩個 slot 的）、`a_short_lists_slots_are_the_heaps`（1、2、4、8 個 slot 的 bytes 算在 heap 裡、一種比一種多，3 個屬性和 4 個一樣、5 個和 8 個一樣，9 個的 slot 不在 heap 裡）。`cargo test -p dom -p html -p dom_api -p dom_js -p style -p layout -p paint` 通過（`dom` 314 個）；`sanity.py` 的七項、`cargo fmt --check`、`cargo clippy -p dom --all-targets -- -D warnings` 通過。
+
+WPT（同上面那六個目錄，1532 個測試）：同樣那 5 個和這一段無關的非預期。
+
+mutation test（`mutants-2.toml`，37 條：前面的 31 條照新的程式改寫，加 6 條）：36 條抓到，1 條第一輪沒抓到、補了測試之後抓到。
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 前面的 31 條（容量、加、移除、不通知的寫入、照 index 讀、`Attr`） | 30 條抓到 |
+| 移除之後的物件只有剛好的容量 | 第一輪沒抓到（測試裡是 8 個 slot 拿掉一個，7 個還是用 8 個 slot 的那種）；在 `few_lists_are_made` 補了兩個 slot 的，抓到 |
+| 沒有一種 slot 在物件裡（都在 heap 外）；3 個屬性的在 heap 外；5 到 7 個的在 heap 外；1 個屬性的用兩個 slot 的（4 條） | 抓到（`a_short_lists_slots_are_the_heaps`、`few_lists_are_made`） |
+| slot 在物件裡的不數它的屬性 | 抓到 |
+| heap 外的那一種配兩倍的 slot | 抓到 |

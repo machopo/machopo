@@ -319,7 +319,7 @@ pub struct Node {
     /// not three (Blink's `QualifiedName`): `QualifiedName::raw`.
     name: Cell<u32>,
     /// An element's attributes, made at the first.
-    attributes: Member<AttributeList>,
+    attributes: Member<Erased>,
     /// The kind's data, made when it has some (Blink's node subclasses'
     /// fields, and `NodeRareData`): a text's, a comment's or a processing
     /// instruction's `CharacterData`, a doctype's `DoctypeData`, an
@@ -388,20 +388,124 @@ pub struct Attribute {
     value: RefCell<DomString>,
 }
 
-/// An element's attributes (Gecko's `AttrArray`, the vector of Blink's
-/// `UniqueElementData`): one object, the attributes side by side in a
-/// buffer of slots, the first `len` filled, in the order they were added.
-/// A slot filled is never emptied nor filled again, and the buffer never
-/// moves: a value changes in its slot, an attribute more fills the next
-/// slot (or, with none left, the element gets a new list with more), and
-/// one fewer is a new list without it. So a value borrowed (`StrRef`) is
-/// where it was for the whole of an operation, whatever becomes of the
-/// element's attributes meanwhile: the list it is in lives that long.
+/// An element's attributes (Gecko's `AttrArray`, Blink's
+/// `UniqueElementData` with its vector's inline capacity): one object, the
+/// attributes side by side in its slots, the first `len` filled, in the
+/// order they were added. A slot filled is never emptied nor filled again,
+/// and the slots never move: a value changes in its slot, an attribute
+/// more fills the next slot (or, with none left, the element gets a new
+/// list with more), and one fewer is a new list without it. So a value
+/// borrowed (`StrRef`) is where it was for the whole of an operation,
+/// whatever becomes of the element's attributes meanwhile: the list it is
+/// in lives that long.
+///
+/// A list of up to eight slots has them in the object (`AttributeList1`,
+/// `2`, `4`, `8`: an object of the heap has one size, so one type for each
+/// number of slots): one allocation, beside the element's, its bytes the
+/// heap's, so that the JS engine is told of them. A longer one
+/// (`LongAttributeList`) has its slots outside the heap; an element reads
+/// which kind its list is by the list's type (`AttributeSlots::of`).
+#[derive(Clone, Copy)]
+struct AttributeSlots<'gc> {
+    len: &'gc Cell<usize>,
+    slots: &'gc [OnceCell<Attribute>],
+}
+
+/// A list of more slots than a list has in itself: the slots outside the
+/// heap (which counts none of their bytes).
 #[derive(GcObject)]
-pub struct AttributeList {
+pub struct LongAttributeList {
     len: Cell<usize>,
     slots: LocalExternal<Box<[OnceCell<Attribute>]>>,
 }
+
+/// The lists with their slots in the object: for each, its type, the
+/// capacities asked for that it serves, and how many slots it has.
+macro_rules! attribute_lists {
+    ($($name:ident $init:ident $from:literal..=$slots:literal),*) => {
+        $(
+            #[derive(GcObject)]
+            pub struct $name {
+                len: Cell<usize>,
+                slots: LocalExternal<[OnceCell<Attribute>; $slots]>,
+            }
+        )*
+
+        impl<'gc> AttributeSlots<'gc> {
+            /// `list`'s length and slots, whichever kind it is: the short
+            /// ones first, as most elements have an attribute or two.
+            #[inline]
+            fn of(list: Gc<'gc, Erased>) -> Self {
+                $(
+                    if let Some(list) = list.downcast::<$name>() {
+                        let list = list.into_ref();
+                        return Self {
+                            len: &list.len,
+                            slots: list.slots.get(),
+                        };
+                    }
+                )*
+                let list = list
+                    .downcast::<LongAttributeList>()
+                    .expect("an element's attributes are an attribute list")
+                    .into_ref();
+                Self {
+                    len: &list.len,
+                    slots: list.slots.get(),
+                }
+            }
+        }
+
+        /// A list beside `element` with its slots in itself, the least
+        /// that has `capacity` of them, the first filled with
+        /// `attributes` (no more than `capacity`): none for a capacity no
+        /// such list has.
+        fn short_attribute_list<'gc>(
+            gc: &Mutation<'gc>,
+            element: NodeRef<'gc>,
+            capacity: usize,
+            attributes: &mut dyn Iterator<Item = Attribute>,
+        ) -> Option<Gc<'gc, Erased>> {
+            match capacity {
+                $(
+                    $from..=$slots => {
+                        let mut len = 0usize;
+                        let slots: [OnceCell<Attribute>; $slots] =
+                            std::array::from_fn(|_| match attributes.next() {
+                                Some(attribute) => {
+                                    // No more than the slots.
+                                    len = len.saturating_add(1);
+                                    OnceCell::from(attribute)
+                                }
+                                None => OnceCell::new(),
+                            });
+                        debug_assert!(
+                            attributes.next().is_none(),
+                            "a list has room for its attributes"
+                        );
+                        let list = gc.alloc_beside(
+                            element,
+                            &sites::ATTRIBUTE,
+                            $init {
+                                len: Cell::new(len),
+                                slots: LocalExternal::new(slots),
+                            },
+                        );
+                        Some(list.erase())
+                    }
+                )*
+                _ => None,
+            }
+        }
+    };
+}
+
+attribute_lists!(
+    AttributeList1 AttributeList1Init 1..=1,
+    AttributeList2 AttributeList2Init 2..=2,
+    AttributeList4 AttributeList4Init 3..=4,
+    AttributeList8 AttributeList8Init 5..=8
+);
 
 /// A text's, a comment's or a processing instruction's data, and its
 /// listeners.
@@ -2779,7 +2883,7 @@ impl<'gc> Cx<'_, 'gc> {
         element: NodeRef<'gc>,
     ) -> impl Iterator<Item = &'gc Attribute> + use<'gc> {
         let slots: &'gc [OnceCell<Attribute>] = match element.attributes.get(self.gc) {
-            Some(list) => list.into_ref().slots.get(),
+            Some(list) => AttributeSlots::of(list).slots,
             None => &[],
         };
         // The filled slots are the first ones.
@@ -2789,35 +2893,42 @@ impl<'gc> Cx<'_, 'gc> {
     /// `element`'s attribute at `index` of `stored_attributes`, where it is.
     #[inline]
     fn stored_attribute(&self, element: NodeRef<'gc>, index: usize) -> Option<&'gc Attribute> {
-        let list = element.attributes.get(self.gc)?.into_ref();
+        let list = element.attributes.get(self.gc)?;
         // A slot past the last attribute is empty.
-        list.slots.get().get(index)?.get()
+        AttributeSlots::of(list).slots.get(index)?.get()
     }
 
-    /// A list of `attributes` for `element`, with `capacity` slots (or as
-    /// many as there are attributes, if more).
+    /// A list of `attributes` for `element`, with `capacity` slots at the
+    /// least (no fewer than there are attributes): in itself if a list has
+    /// that many, outside the heap if not.
     fn new_attribute_list(
         &self,
         element: NodeRef<'gc>,
         capacity: usize,
         attributes: impl Iterator<Item = Attribute>,
-    ) -> Gc<'gc, AttributeList> {
+    ) -> Gc<'gc, Erased> {
         if cfg!(debug_assertions) {
             // A count for tests: wrapping would only miscount.
             ATTRIBUTE_LISTS.set(ATTRIBUTE_LISTS.get().wrapping_add(1));
+        }
+        let mut attributes = attributes;
+        if let Some(list) = short_attribute_list(self.gc, element, capacity, &mut attributes) {
+            return list;
         }
         let mut slots: Vec<OnceCell<Attribute>> = Vec::with_capacity(capacity);
         slots.extend(attributes.map(OnceCell::from));
         let len = slots.len();
         slots.resize_with(capacity.max(len), OnceCell::new);
-        self.gc.alloc_beside(
-            element,
-            &sites::ATTRIBUTE,
-            AttributeListInit {
-                len: Cell::new(len),
-                slots: LocalExternal::new(slots.into_boxed_slice()),
-            },
-        )
+        self.gc
+            .alloc_beside(
+                element,
+                &sites::ATTRIBUTE,
+                LongAttributeListInit {
+                    len: Cell::new(len),
+                    slots: LocalExternal::new(slots.into_boxed_slice()),
+                },
+            )
+            .erase()
     }
 
     /// An attribute `name` of `value` last of `element`'s, with no notice:
@@ -2830,8 +2941,8 @@ impl<'gc> Cx<'_, 'gc> {
             element.attributes.set(self.gc, Some(list));
             return;
         };
-        let len = list.len.get();
-        let slots = list.slots.get();
+        let list = AttributeSlots::of(list);
+        let (len, slots) = (list.len.get(), list.slots);
         if let Some(slot) = slots.get(len) {
             let filled = slot.set(attribute);
             debug_assert!(filled.is_ok(), "a slot past the list's length is free");
@@ -2853,7 +2964,7 @@ impl<'gc> Cx<'_, 'gc> {
         element
             .attributes
             .get(self.gc)
-            .map_or(0, |attributes| attributes.len.get())
+            .map_or(0, |attributes| AttributeSlots::of(attributes).len.get())
     }
 
     /// The attribute at `index` in `element`'s list, in the order they were
@@ -2921,7 +3032,7 @@ impl<'gc> Cx<'_, 'gc> {
             || element
                 .attributes
                 .get(self.gc)
-                .is_some_and(|attributes| attributes.len.get() != 0)
+                .is_some_and(|attributes| AttributeSlots::of(attributes).len.get() != 0)
     }
 
     /// `element`'s attributes as they are: its `style` attribute written
@@ -3217,8 +3328,9 @@ impl<'gc> Cx<'_, 'gc> {
             .enumerate()
             .filter(|&(at, _)| at != index)
             .map(|(_, attribute)| attribute.copy());
-        let shorter = (list.len.get() > 1)
-            .then(|| self.new_attribute_list(element, list.slots.get().len(), rest));
+        let list = AttributeSlots::of(list);
+        let shorter =
+            (list.len.get() > 1).then(|| self.new_attribute_list(element, list.slots.len(), rest));
         element.attributes.set(self.gc, shorter);
         self.detach_attr_node(element, name, &value);
         self.attribute_changed(element, name, Some(&value.to_str()), None);

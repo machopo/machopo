@@ -1,5 +1,5 @@
-# Stage 2: an element's attributes in one list of slots; `Attr` nodes by
-# their element and name.
+# Stage 2: an element's attributes in one list of slots, in the list's
+# object up to eight; `Attr` nodes by their element and name.
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "-p", "html", "-p", "dom_api"]
 timeout = 900
 
@@ -42,14 +42,14 @@ to = '''            .filter(|&(at, _)| at == index)'''
 [[mutant]]
 name = "removing the last attribute leaves a list"
 file = "crates/dom/src/lib.rs"
-from = '''        let shorter = (list.len.get() > 1)'''
-to = '''        let shorter = (list.len.get() > 0)'''
+from = '''            (list.len.get() > 1).then(|| self.new_attribute_list('''
+to = '''            (list.len.get() > 0).then(|| self.new_attribute_list('''
 
 [[mutant]]
 name = "a list with one removed has no room"
 file = "crates/dom/src/lib.rs"
-from = '''.then(|| self.new_attribute_list(element, list.slots.get().len(), rest));'''
-to = '''.then(|| self.new_attribute_list(element, 0, rest));'''
+from = '''self.new_attribute_list(element, list.slots.len(), rest));'''
+to = '''self.new_attribute_list(element, list.len.get().saturating_sub(1), rest));'''
 
 [[mutant]]
 name = "a removed attribute's Attr stays the element's"
@@ -95,8 +95,8 @@ to = '''                if true {'''
 [[mutant]]
 name = "an attribute past the last is the first"
 file = "crates/dom/src/lib.rs"
-from = '''        list.slots.get().get(index)?.get()'''
-to = '''        list.slots.get().get(index).or(list.slots.get().first())?.get()'''
+from = '''        AttributeSlots::of(list).slots.get(index)?.get()'''
+to = '''        AttributeSlots::of(list).slots.get(index).or(AttributeSlots::of(list).slots.first())?.get()'''
 
 [[mutant]]
 name = "an Attr of an element has its own value"
@@ -205,3 +205,40 @@ from = '''            self.attr_qualified_name(attr),
             self.attr_value_string(attr),'''
 to = '''            self.attr_qualified_name(attr),
             string::intern_value(""),'''
+
+[[mutant]]
+name = "no list has its slots in itself"
+file = "crates/dom/src/lib.rs"
+from = '''        if let Some(list) = short_attribute_list(self.gc, element, capacity, &mut attributes) {'''
+to = '''        if let Some(list) = None::<Gc<'gc, Erased>> {'''
+
+[[mutant]]
+name = "three attributes' list is outside the heap"
+file = "crates/dom/src/lib.rs"
+from = '''    AttributeList4 AttributeList4Init 3..=4,'''
+to = '''    AttributeList4 AttributeList4Init 4..=4,'''
+
+[[mutant]]
+name = "five to seven attributes' list is outside the heap"
+file = "crates/dom/src/lib.rs"
+from = '''    AttributeList8 AttributeList8Init 5..=8'''
+to = '''    AttributeList8 AttributeList8Init 8..=8'''
+
+[[mutant]]
+name = "one attribute's list has two slots"
+file = "crates/dom/src/lib.rs"
+from = '''    AttributeList1 AttributeList1Init 1..=1,
+    AttributeList2 AttributeList2Init 2..=2,'''
+to = '''    AttributeList2 AttributeList2Init 1..=2,'''
+
+[[mutant]]
+name = "a list in itself counts none of its attributes"
+file = "crates/dom/src/lib.rs"
+from = '''                                    len = len.saturating_add(1);'''
+to = ''''''
+
+[[mutant]]
+name = "a long list is made with twice the slots asked for"
+file = "crates/dom/src/lib.rs"
+from = '''        slots.resize_with(capacity.max(len), OnceCell::new);'''
+to = '''        slots.resize_with(capacity.max(len).saturating_mul(2), OnceCell::new);'''

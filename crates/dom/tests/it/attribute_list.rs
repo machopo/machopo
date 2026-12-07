@@ -1,11 +1,12 @@
-//! An element's attributes as one list of slots (`AttributeList`): their
-//! order as the list is outgrown and as one is removed, a borrowed value
-//! staying where it was whatever becomes of the list, and `Attr` nodes,
-//! which read their element's attribute while they are one of its and
-//! keep the value it had once they aren't.
+//! An element's attributes as one list of slots: their order as the list
+//! is outgrown and as one is removed, a borrowed value staying where it
+//! was whatever becomes of the list, how many slots a list is made with
+//! and where they are (in the object up to eight), and `Attr` nodes, which
+//! read their element's attribute while they are one of its and keep the
+//! value it had once they aren't.
 
 use dom::{Cx, Dom, DomError, NodeRef, QualName};
-use elise::Gc;
+use elise::{Gc, HeapOptions};
 
 fn element<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
     let document = cx.create_document(true);
@@ -167,35 +168,76 @@ fn few_lists_are_made() {
             assert_eq!(lists_made(|| drop(cx.remove_attribute(element, "h"))), 1);
             assert_eq!(lists_made(|| set("h")), 0);
         }
+        // The same of a list with fewer slots (one fewer would be another
+        // kind of list).
+        let two = cx.create_element(document, QualName::html("p"));
+        cx.set_attribute(two, "a", "v");
+        cx.set_attribute(two, "b", "v");
+        for _ in 0..3 {
+            assert_eq!(lists_made(|| drop(cx.remove_attribute(two, "b"))), 1);
+            assert_eq!(lists_made(|| cx.set_attribute(two, "b", "v")), 0);
+        }
         // The last one removed leaves no list.
         let one = cx.create_element(document, QualName::html("p"));
         cx.set_attribute(one, "a", "v");
         assert_eq!(lists_made(|| drop(cx.remove_attribute(one, "a"))), 0);
         assert!(!cx.has_any_attribute_fast(one));
-        // The parser's element; a copy of an element.
-        let names = ["class", "title", "lang", "dir", "hidden"].map(dom::names::intern);
-        let given: Vec<_> = names.iter().map(|&name| (name, "v")).collect();
-        let mut made = None;
-        assert_eq!(
-            lists_made(|| {
-                made = Some(cx.create_html_element_with_attributes(
-                    document,
-                    dom::names::local::DIV,
-                    &given,
-                ));
-            }),
-            1
-        );
-        let made = made.unwrap();
-        assert_eq!(cx.attribute_count(made), 5);
-        let mut copy = None;
-        assert_eq!(
-            lists_made(|| copy = Some(cx.clone_node(made, None, false))),
-            1
-        );
-        assert_eq!(attributes(cx, copy.unwrap()), attributes(cx, made));
-        // Each had room for no more than its own.
-        assert_eq!(lists_made(|| cx.set_attribute(made, "id", "v")), 1);
+        // The parser's element and a copy of it: one list each, of the
+        // least slots a list has that hold their attributes (one, two,
+        // four or eight in the list; as many as the attributes past that).
+        let names: Vec<_> = (0..12)
+            .map(|index| dom::names::intern(&format!("data-{index}")))
+            .collect();
+        for (count, slots) in [
+            (1, 1),
+            (2, 2),
+            (3, 4),
+            (4, 4),
+            (5, 8),
+            (8, 8),
+            (9, 9),
+            (12, 12),
+        ] {
+            let given: Vec<_> = names[..count].iter().map(|&name| (name, "v")).collect();
+            let mut made = None;
+            assert_eq!(
+                lists_made(|| {
+                    made = Some(cx.create_html_element_with_attributes(
+                        document,
+                        dom::names::local::DIV,
+                        &given,
+                    ));
+                }),
+                1,
+                "{count} attributes"
+            );
+            let made = made.unwrap();
+            assert_eq!(cx.attribute_count(made), count);
+            let mut copy = None;
+            assert_eq!(
+                lists_made(|| copy = Some(cx.clone_node(made, None, false))),
+                1
+            );
+            let copy = copy.unwrap();
+            assert_eq!(attributes(cx, copy), attributes(cx, made));
+            // As many more as its slots hold go into them; one more makes a
+            // list of twice the slots.
+            for element in [made, copy] {
+                for more in count..slots {
+                    let add = || cx.set_attribute(element, &format!("more-{more}"), "v");
+                    assert_eq!(lists_made(add), 0, "{count} attributes, the {more}th");
+                }
+                let outgrow = || cx.set_attribute(element, "outgrown", "v");
+                assert_eq!(lists_made(outgrow), 1, "{count} attributes");
+                for more in slots.saturating_add(1)..slots.saturating_mul(2) {
+                    let add = || cx.set_attribute(element, &format!("more-{more}"), "v");
+                    assert_eq!(lists_made(add), 0, "{count} attributes, the {more}th");
+                }
+                assert_eq!(cx.attribute_count(element), slots.saturating_mul(2));
+                let outgrow = || cx.set_attribute(element, "outgrown-again", "v");
+                assert_eq!(lists_made(outgrow), 1, "{count} attributes");
+            }
+        }
         // An element with no attributes: no list for it, nor for its copy.
         let bare = cx.create_element(document, QualName::html("span"));
         assert_eq!(
@@ -205,6 +247,54 @@ fn few_lists_are_made() {
             0
         );
     });
+}
+
+/// The bytes the heap counts after `f`, less those before: what the JS
+/// engine is told the DOM grew by.
+fn heap_grew(dom: &mut Dom, f: impl FnOnce(&Cx<'_, '_>)) -> usize {
+    let before = dom.used_bytes();
+    dom.mutate(|cx| f(cx));
+    dom.used_bytes() - before
+}
+
+/// A list of up to eight slots has them in its object: the heap counts
+/// their bytes, a list's of each number of slots more than the one's
+/// before. A longer list's slots are outside the heap, which counts only
+/// the object.
+#[test]
+fn a_short_lists_slots_are_the_heaps() {
+    // Nothing is collected meanwhile: every byte allocated is counted.
+    let mut dom = Dom::with_options(HeapOptions {
+        nursery_bytes: 0,
+        ..HeapOptions::default()
+    });
+    let document = dom.mutate(|cx| cx.root(cx.create_document(true)));
+    let names: Vec<_> = (0..9)
+        .map(|index| dom::names::intern(&format!("data-{index}")))
+        .collect();
+    // An element with `count` attributes, by the parser's way (one list,
+    // made for them), less an element with none.
+    let mut list_bytes = |count: usize| {
+        let mut made = |count: usize| {
+            heap_grew(&mut dom, |cx| {
+                let document = document.get(cx.gc);
+                let given: Vec<_> = names[..count].iter().map(|&name| (name, "")).collect();
+                cx.create_html_element_with_attributes(document, dom::names::local::DIV, &given);
+            })
+        };
+        made(count) - made(0)
+    };
+    let slot = std::mem::size_of::<usize>() * 4;
+    let (one, two, four, eight) = (list_bytes(1), list_bytes(2), list_bytes(4), list_bytes(8));
+    assert!(one >= slot, "{one}");
+    assert!(two >= one + slot, "{two} after {one}");
+    assert!(four >= two + 2 * slot, "{four} after {two}");
+    assert!(eight >= four + 4 * slot, "{eight} after {four}");
+    // Three attributes are in a list of four slots, five in one of eight.
+    assert_eq!(list_bytes(3), four);
+    assert_eq!(list_bytes(5), eight);
+    // Nine are outside the heap: the object is a length and where they are.
+    assert!(list_bytes(9) < one, "{} against {one}", list_bytes(9));
 }
 
 /// An `Attr` of an element reads and writes its element's attribute, and
