@@ -6087,3 +6087,32 @@ css/css-cascade/revert-val-011.html
 # `CSSStyleRule : CSSGroupingRule`). Two metadata files cover subtests that
 # need `@container`, `@scope`, or `revert-rule`.
 css/css-nesting/
+
+# Encoding: HTML URL query encoding overrides and document decoding fixes
+# (single BOM stripping, XML UTF-8 default, same-origin iframe inheritance).
+encoding/big5-encoder.html
+encoding/iso-2022-jp-encoder.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-href-errors-han.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-href-errors-hangul.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-href-errors-misc.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-href.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-href-errors-han.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-href-errors-hangul.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-href-errors-misc.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-href.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-href-errors-han.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-href-errors-hangul.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-href-errors-misc.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-href.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-href-errors-han.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-href-errors-misc.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-href.html
+encoding/legacy-mb-schinese/gb18030/gb18030-encoder.html
+encoding/legacy-mb-schinese/gbk/gbk-encoder.html
+encoding/legacy-mb-tchinese/big5/big5-encode-href-errors-han.html
+encoding/legacy-mb-tchinese/big5/big5-encode-href-errors-hangul.html
+encoding/legacy-mb-tchinese/big5/big5-encode-href-errors-misc.html
+encoding/legacy-mb-tchinese/big5/big5-encode-href.html
+encoding/remove-only-one-bom.html
+encoding/utf-32.html
+encoding/utf-32-from-win1252.html

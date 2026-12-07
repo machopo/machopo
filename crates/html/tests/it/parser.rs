@@ -187,3 +187,14 @@ fn a_form_script_removed_owns_no_later_control() {
     });
     drop(form);
 }
+
+/// The streaming parser preserves a leading U+FEFF because `DocumentDecoder`
+/// already removed at most one BOM from the byte stream.
+#[test]
+fn streaming_parser_preserves_leading_bom() {
+    let mut parser = DocumentParser::new();
+    parser.push("\u{FEFF}");
+    assert!(matches!(parser.resume(), ParserState::NeedsInput));
+    parser.finish();
+    assert!(parser.dump().contains("\"\u{FEFF}\""), "{}", parser.dump());
+}

@@ -19,9 +19,16 @@ pub struct DocumentDecoder {
 impl DocumentDecoder {
     /// The decoder of a document of `mime_type` whose transport said
     /// `charset`, from `start`, its body's first `PRESCAN_BYTES` (or all of
-    /// a shorter one); `more`: more of it may come after.
-    pub fn new(mime_type: &str, charset: Option<&str>, start: &[u8], more: bool) -> Self {
-        let (encoding, bom) = document_encoding(mime_type, charset, start, more);
+    /// a shorter one); `more`: more of it may come after; `parent_encoding`:
+    /// a same-origin parent HTML document's encoding (HTML encoding sniffing).
+    pub fn new(
+        mime_type: &str,
+        charset: Option<&str>,
+        start: &[u8],
+        more: bool,
+        parent_encoding: Option<&'static Encoding>,
+    ) -> Self {
+        let (encoding, bom) = document_encoding(mime_type, charset, start, more, parent_encoding);
         Self {
             decoder: encoding.new_decoder_without_bom_handling(),
             bom,
@@ -57,8 +64,21 @@ impl DocumentDecoder {
     }
 }
 
+/// Whether `mime_type` (with optional parameters) is an XML MIME type per
+/// MIME Sniffing (`text/xml`, `application/xml`, or `*+xml`).
+fn is_xml_mime(mime_type: &str) -> bool {
+    let essence = mime_type.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("text/xml")
+        || essence.eq_ignore_ascii_case("application/xml")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+        || essence
+            .get(essence.len().saturating_sub(4)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("+xml"))
+}
+
 /// HTML's "encoding sniffing algorithm", in order: a BOM, the transport's
-/// `charset`, `<meta charset>` in the first 1024 bytes, then a default.
+/// `charset`, `<meta charset>` in the first 1024 bytes, a same-origin parent
+/// document's encoding (excluding UTF-16BE/LE), then a default.
 /// `start` is the body's start (`more`: more of it may come).
 ///
 /// The default: a start that is valid UTF-8 (all of it, but for a
@@ -67,13 +87,14 @@ impl DocumentDecoder {
 /// the result independent of the machine). Chrome runs an encoding
 /// detector on the start here, which says UTF-8 for such pages, and
 /// Firefox reads valid UTF-8 `file:`s as UTF-8; without this, an
-/// undeclared UTF-8 page would come out garbled. XHTML is XML, whose
-/// default is UTF-8.
+/// undeclared UTF-8 page would come out garbled. XML documents default to
+/// UTF-8 (honoring an ASCII XML declaration's `encoding` if recognized).
 fn document_encoding(
     mime_type: &str,
     charset: Option<&str>,
     start: &[u8],
     more: bool,
+    parent_encoding: Option<&'static Encoding>,
 ) -> (&'static Encoding, usize) {
     if let Some((encoding, len)) = Encoding::for_bom(start) {
         return (encoding, len);
@@ -81,17 +102,26 @@ fn document_encoding(
     if let Some(encoding) = charset.and_then(|label| Encoding::for_label(label.as_bytes())) {
         return (encoding, 0);
     }
-    if mime_type == "text/html"
-        && let Some(encoding) = prescan(&start[..start.len().min(PRESCAN_BYTES)])
-    {
-        return (encoding, 0);
+    if is_xml_mime(mime_type) {
+        if let Some(encoding) = xml_declaration_encoding(start) {
+            return (encoding, 0);
+        }
+        return (UTF_8, 0);
+    }
+    if mime_type == "text/html" {
+        if let Some(encoding) = prescan(&start[..start.len().min(PRESCAN_BYTES)]) {
+            return (encoding, 0);
+        }
+        if let Some(parent) = parent_encoding.filter(|&e| e != UTF_16BE && e != UTF_16LE) {
+            return (parent, 0);
+        }
     }
     let utf8 = match std::str::from_utf8(start) {
         Ok(_) => true,
         // Cut off at its end: the rest of the character may come.
         Err(error) => more && error.error_len().is_none(),
     };
-    if mime_type == "application/xhtml+xml" || utf8 {
+    if utf8 {
         return (UTF_8, 0);
     }
     (WINDOWS_1252, 0)
@@ -288,7 +318,7 @@ mod tests {
     use super::*;
 
     fn html(body: &[u8]) -> &'static Encoding {
-        document_encoding("text/html", None, body, false).0
+        document_encoding("text/html", None, body, false, None).0
     }
 
     /// The text of a body of `mime_type` that comes in `pieces`, and what
@@ -296,7 +326,7 @@ mod tests {
     fn decode_in_pieces(mime_type: &str, pieces: &[&[u8]]) -> (String, &'static Encoding) {
         let start: Vec<u8> = pieces.concat().into_iter().take(PRESCAN_BYTES).collect();
         let whole = pieces.concat().len() <= PRESCAN_BYTES;
-        let mut decoder = DocumentDecoder::new(mime_type, None, &start, !whole);
+        let mut decoder = DocumentDecoder::new(mime_type, None, &start, !whole, None);
         let mut text = String::new();
         for piece in pieces {
             text.push_str(&decoder.decode(piece, false));
@@ -309,18 +339,18 @@ mod tests {
     fn bom_beats_the_header_which_beats_meta() {
         let meta = b"<meta charset=big5>";
         assert_eq!(
-            document_encoding("text/html", Some("shift_jis"), meta, false).0,
+            document_encoding("text/html", Some("shift_jis"), meta, false, None).0,
             SHIFT_JIS
         );
         let with_bom = [&b"\xFF\xFE"[..], meta].concat();
         assert_eq!(
-            document_encoding("text/html", Some("shift_jis"), &with_bom, false),
+            document_encoding("text/html", Some("shift_jis"), &with_bom, false, None),
             (UTF_16LE, 2)
         );
         assert_eq!(html(meta), BIG5);
         // An unknown label in the header is skipped.
         assert_eq!(
-            document_encoding("text/html", Some("bogus"), meta, false).0,
+            document_encoding("text/html", Some("bogus"), meta, false, None).0,
             BIG5
         );
     }
@@ -413,7 +443,33 @@ mod tests {
         assert_eq!(html("<p>中文".as_bytes()), UTF_8);
         assert_eq!(html(b"<p>caf\xE9"), WINDOWS_1252);
         assert_eq!(
-            document_encoding("application/xhtml+xml", None, b"\xE9", false).0,
+            document_encoding("application/xhtml+xml", None, b"\xE9", false, None).0,
+            UTF_8
+        );
+        assert_eq!(
+            document_encoding(
+                "application/xml",
+                None,
+                b"\x00\x00\xFE\xFF",
+                false,
+                Some(WINDOWS_1252)
+            )
+            .0,
+            UTF_8
+        );
+        assert_eq!(
+            document_encoding(
+                "text/xml; charset=bogus",
+                None,
+                b"\xE9",
+                false,
+                Some(WINDOWS_1252)
+            )
+            .0,
+            UTF_8
+        );
+        assert_eq!(
+            document_encoding("image/svg+xml", None, b"\xE9", false, Some(WINDOWS_1252)).0,
             UTF_8
         );
         let (text, encoding) = decode_in_pieces("text/plain", &[b"caf\xE9"]);
@@ -438,9 +494,12 @@ mod tests {
         // A start cut in a character is UTF-8 if more may come, not if it
         // is all the body.
         let cut = &"中".as_bytes()[..2];
-        assert_eq!(document_encoding("text/html", None, cut, true).0, UTF_8);
         assert_eq!(
-            document_encoding("text/html", None, cut, false).0,
+            document_encoding("text/html", None, cut, true, None).0,
+            UTF_8
+        );
+        assert_eq!(
+            document_encoding("text/html", None, cut, false, None).0,
             WINDOWS_1252
         );
         // What comes after the start doesn't change the encoding: an
@@ -473,5 +532,67 @@ mod tests {
             decode_stylesheet(Some("big5"), b"\xEF\xBB\xBFp{}", BIG5),
             "p{}"
         );
+    }
+
+    #[test]
+    fn html_child_inherits_same_origin_parent_encoding_except_utf16() {
+        let utf32_be_bom = b"\x00\x00\xFE\xFF\x00\x00\x00a";
+        assert_eq!(
+            document_encoding("text/html", None, utf32_be_bom, false, Some(UTF_8)).0,
+            UTF_8
+        );
+        assert_eq!(
+            document_encoding("text/html", None, utf32_be_bom, false, Some(WINDOWS_1252)).0,
+            WINDOWS_1252
+        );
+        // Valid UTF-8 ASCII bytes still inherit parent windows-1252.
+        assert_eq!(
+            document_encoding("text/html", None, b"hello", false, Some(WINDOWS_1252)).0,
+            WINDOWS_1252
+        );
+        // UTF-16BE and UTF-16LE are not inherited without a BOM.
+        assert_eq!(
+            document_encoding("text/html", None, b"caf\xE9", false, Some(UTF_16LE)).0,
+            WINDOWS_1252
+        );
+        assert_eq!(
+            document_encoding("text/html", None, b"caf\xE9", false, Some(UTF_16BE)).0,
+            WINDOWS_1252
+        );
+        // BOM, transport charset, and meta beat parent encoding.
+        assert_eq!(
+            document_encoding("text/html", None, b"\xFF\xFE\x00\x00", false, Some(UTF_8)),
+            (UTF_16LE, 2)
+        );
+        assert_eq!(
+            document_encoding("text/html", Some("big5"), b"hi", false, Some(WINDOWS_1252)).0,
+            BIG5
+        );
+        assert_eq!(
+            document_encoding(
+                "text/html",
+                None,
+                b"<meta charset=shift_jis>",
+                false,
+                Some(WINDOWS_1252)
+            )
+            .0,
+            SHIFT_JIS
+        );
+        // Plain text and XML do not inherit parent HTML encoding.
+        assert_eq!(
+            document_encoding("text/plain", None, b"hello", false, Some(WINDOWS_1252)).0,
+            UTF_8
+        );
+    }
+
+    #[test]
+    fn document_decoder_strips_only_one_bom() {
+        let (utf8, enc) = decode_in_pieces("text/html", &[b"\xEF\xBB\xBF\xEF\xBB\xBF"]);
+        assert_eq!((utf8.as_str(), enc), ("\u{FEFF}", UTF_8));
+        let (le, enc) = decode_in_pieces("text/html", &[b"\xFF\xFE\xFF\xFE"]);
+        assert_eq!((le.as_str(), enc), ("\u{FEFF}", UTF_16LE));
+        let (be, enc) = decode_in_pieces("text/html", &[b"\xFE\xFF\xFE\xFF"]);
+        assert_eq!((be.as_str(), enc), ("\u{FEFF}", UTF_16BE));
     }
 }

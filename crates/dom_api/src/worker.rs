@@ -289,16 +289,12 @@ pub(crate) fn construct<'gc, O: OpFront>(
             )));
         }
     };
-    let base = cx.context_base_url(context);
-    let url = Url::options()
-        .base_url(base.as_ref())
-        .parse(script_url)
-        .map_err(|_| {
-            dom_error(
-                ExceptionName::Syntax,
-                format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
-            )
-        })?;
+    let url = cx.resolve_context_url(context, script_url).map_err(|_| {
+        dom_error(
+            ExceptionName::Syntax,
+            format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
+        )
+    })?;
     let start = WorkerStart {
         url,
         name: options.name.clone(),
@@ -365,16 +361,12 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
             (options.name.clone(), module, credentials)
         }
     };
-    let base = cx.context_base_url(context);
-    let url = Url::options()
-        .base_url(base.as_ref())
-        .parse(script_url)
-        .map_err(|_| {
-            dom_error(
-                ExceptionName::Syntax,
-                format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
-            )
-        })?;
+    let url = cx.resolve_context_url(context, script_url).map_err(|_| {
+        dom_error(
+            ExceptionName::Syntax,
+            format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
+        )
+    })?;
     let owner_document = cx.context_document_id(context);
     let owner_loader = owner_document
         .and_then(|document| cx.node_by_id(document))

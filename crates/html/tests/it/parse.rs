@@ -193,3 +193,22 @@ fn associates_controls_with_the_form_element_pointer() {
         assert!(!cx.script_flags(by_id("d")).parser_inserted);
     });
 }
+
+/// Only the byte-stream decoder removes one leading BOM; the HTML tokenizer
+/// preserves any leading U+FEFF left in the decoded input (for example the
+/// second BOM of a double-BOM document, or `DOMParser.parseFromString`).
+#[test]
+fn tokenizer_preserves_leading_bom() {
+    let mut dom = Dom::new();
+    let document = html::parser::parse_document(&mut dom, "\u{FEFF}", true);
+    dom.read(|cx| {
+        let doc = document.root().get(cx.gc);
+        let root = cx.first_child(doc).expect("html element");
+        let text = cx.text_content(root).expect("text content");
+        assert_eq!(text.to_str(), "\u{FEFF}");
+    });
+    assert_eq!(
+        dump_fragment("div", "\u{FEFF}hi", true),
+        "| \"\u{FEFF}hi\"\n"
+    );
+}

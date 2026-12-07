@@ -25,6 +25,7 @@ mod document_domain;
 mod documents;
 mod dom_core;
 mod editing;
+mod encoding;
 mod engine;
 mod env;
 mod event_interfaces;

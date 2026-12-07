@@ -1229,18 +1229,34 @@ impl<'gc> Cx<'_, 'gc> {
         *data.into_ref().content_type.get().borrow_mut() = DomString::new(content_type);
     }
 
+    /// `document`'s character encoding: what its host decoded it as, else
+    /// `UTF-8`.
+    pub fn document_encoding(&self, document: NodeRef<'gc>) -> &'static encoding_rs::Encoding {
+        self.document_data(document)
+            .map_or(encoding_rs::UTF_8, |data| {
+                data.into_ref().encoding.get().get()
+            })
+    }
+
+    /// Sets `document`'s character encoding (invalidating any cached base URL
+    /// because `<base href>` resolves using the document's encoding).
+    pub fn set_document_encoding(
+        &self,
+        document: NodeRef<'gc>,
+        encoding: &'static encoding_rs::Encoding,
+    ) {
+        let data = self.ensure_document_data(document);
+        let cell = data.into_ref().encoding.get();
+        if cell.get() != encoding {
+            cell.set(encoding);
+            self.base_url_stale(document);
+        }
+    }
+
     /// `document`'s character encoding's name (`characterSet`): what its
     /// host decoded it as, else `UTF-8`.
     pub fn document_character_set(&self, document: NodeRef<'gc>) -> DomString {
-        self.document_data(document)
-            .map(|data| data.into_ref().character_set.get().borrow().clone())
-            .filter(|given| !given.is_empty())
-            .unwrap_or_else(|| DomString::new("UTF-8"))
-    }
-
-    pub fn set_document_character_set(&self, document: NodeRef<'gc>, name: &str) {
-        let data = self.ensure_document_data(document);
-        *data.into_ref().character_set.get().borrow_mut() = DomString::new(name);
+        DomString::new(self.document_encoding(document).name())
     }
 
     /// `document.currentScript`.
@@ -1701,7 +1717,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         relevant_window: None,
         url: LocalExternal::new(RefCell::new(DomString::new(""))),
         content_type: LocalExternal::new(RefCell::new(DomString::new(""))),
-        character_set: LocalExternal::new(RefCell::new(DomString::new(""))),
+        encoding: LocalExternal::new(Cell::new(encoding_rs::UTF_8)),
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
         frame: None,

@@ -57,6 +57,7 @@ mod cssom;
 mod custom_element;
 mod directionality;
 mod editing;
+pub mod encoding;
 mod event;
 mod execution_context;
 mod fetch;
@@ -147,6 +148,7 @@ pub use custom_element::{
     is_valid_custom_element_name,
 };
 pub use editing::ContentEditable;
+pub use encoding::{Encoding, encode_html, output_encoding, parse_url_with_encoding};
 pub use event::{
     CustomEventData, ErrorEventData, ErrorInfo, Event, EventFlags, EventState, EventTargetImpl,
     Listener, ListenerFlags, ObjectRef, ObjectRoot, PromiseRejectionEventData, ShadowEntry,
@@ -427,10 +429,11 @@ pub struct DocumentData {
     relevant_window: Member<Window>,
     /// Empty for none.
     url: LocalExternal<RefCell<DomString>>,
-    /// Its content type and character encoding's name as its host gave
-    /// them; empty: the defaults (`document_content_type`).
+    /// Its content type as its host gave it; empty: the defaults
+    /// (`document_content_type`).
     content_type: LocalExternal<RefCell<DomString>>,
-    character_set: LocalExternal<RefCell<DomString>>,
+    /// Its character encoding as its host decoded it (defaults to UTF-8).
+    encoding: LocalExternal<Cell<&'static encoding_rs::Encoding>>,
     /// HTML's "currently executing script": the classic script element its
     /// host runs now (`set_current_script`).
     current_script: Member<Node>,
@@ -3219,7 +3222,7 @@ impl<'gc> Cx<'_, 'gc> {
                     self.set_xml_document_interface(copy);
                 }
                 self.set_document_content_type(copy, &self.document_content_type(node).to_str());
-                self.set_document_character_set(copy, &self.document_character_set(node).to_str());
+                self.set_document_encoding(copy, self.document_encoding(node));
                 copy
             }
             NodeKind::DocumentType => {

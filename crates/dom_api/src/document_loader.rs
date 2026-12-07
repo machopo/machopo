@@ -126,7 +126,12 @@ impl DocumentLoader {
     /// The loading of `document` (a new one, its frame's, `srcdoc`: an
     /// iframe's `srcdoc` document) of `mime_type`, whose transport said
     /// `charset`: decoded as its body's `start` says (`more`: more may come
-    /// after), none of it given yet.
+    /// after; `parent_encoding`: a same-origin parent HTML document's
+    /// encoding when not `srcdoc`), none of it given yet.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors DocumentDecoder inputs alongside the target document and srcdoc flag"
+    )]
     #[must_use]
     pub fn new(
         dom: &Dom,
@@ -136,14 +141,16 @@ impl DocumentLoader {
         charset: Option<&str>,
         start: &[u8],
         more: bool,
+        parent_encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Self {
         // Scripting as the document is sandboxed (its host sandboxes it
         // before it is loaded).
         let scripting = dom.read(|cx| !crate::frame::scripting_disabled(cx, document.get(cx.gc)));
         let parser = Parser::with_scripting(dom, document, srcdoc, scripting);
+        let parent_encoding = (!srcdoc).then_some(parent_encoding).flatten();
         Self {
             document: document.clone(),
-            decoder: DocumentDecoder::new(mime_type, charset, start, more),
+            decoder: DocumentDecoder::new(mime_type, charset, start, more, parent_encoding),
             markup: MarkupFilter::new(mime_type),
             input: ParserInput::default(),
             parser: Some(parser),
@@ -1186,5 +1193,34 @@ mod tests {
         input.push("中".to_owned());
         assert!(input.give(1, |slice| assert_eq!(slice, "中")));
         assert!(!input.give(1, |_| unreachable!()));
+    }
+
+    #[test]
+    fn srcdoc_ignores_parent_encoding_while_normal_child_inherits_it() {
+        let mut dom = dom::Dom::new();
+        let doc = dom.mutate(|cx| cx.root(cx.create_document(true)));
+        let srcdoc_loader = DocumentLoader::new(
+            &dom,
+            &doc,
+            true,
+            "text/html",
+            None,
+            "你好".as_bytes(),
+            false,
+            Some(encoding_rs::WINDOWS_1252),
+        );
+        assert_eq!(srcdoc_loader.encoding(), encoding_rs::UTF_8);
+
+        let child_loader = DocumentLoader::new(
+            &dom,
+            &doc,
+            false,
+            "text/html",
+            None,
+            b"hello",
+            false,
+            Some(encoding_rs::WINDOWS_1252),
+        );
+        assert_eq!(child_loader.encoding(), encoding_rs::WINDOWS_1252);
     }
 }

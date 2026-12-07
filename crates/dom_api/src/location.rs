@@ -118,12 +118,18 @@ fn parse_relative_to_entry<'gc, O: OpFront>(
     this: Gc<'gc, Location>,
     url: &str,
 ) -> Result<Url, ApiError> {
-    let base = match op.current_context(cx) {
-        Some(entry) => cx.context_base_url(entry),
-        None => relevant_document(cx, this).and_then(|document| cx.document_base_url(document)),
-    }
-    .unwrap_or_else(|| url_of(cx, this));
-    base.join(url).map_err(|_| {
+    let (base, encoding) = match op.current_context(cx) {
+        Some(entry) => (cx.context_base_url(entry), cx.context_encoding(entry)),
+        None => match relevant_document(cx, this) {
+            Some(document) => (
+                cx.document_base_url(document),
+                cx.document_encoding(document),
+            ),
+            None => (None, encoding_rs::UTF_8),
+        },
+    };
+    let base = base.unwrap_or_else(|| url_of(cx, this));
+    dom::parse_url_with_encoding(Some(&base), url, encoding).map_err(|_| {
         ApiError::Dom(DomException {
             name: ExceptionName::Syntax,
             message: format!("'{url}' is not a valid URL."),
@@ -200,15 +206,18 @@ pub(crate) fn remote_navigate<'gc, O: OpFront>(
     else {
         return Ok(());
     };
-    let base = op
-        .current_context(cx)
-        .and_then(|entry| cx.context_base_url(entry))
-        .or_else(|| cx.document_base_url(initiator));
-    let parsed = match &base {
-        Some(base) => base.join(url),
-        None => Url::parse(url),
-    }
-    .map_err(|_| {
+    let (base, encoding) = match op.current_context(cx) {
+        Some(entry) => (
+            cx.context_base_url(entry)
+                .or_else(|| cx.document_base_url(initiator)),
+            cx.context_encoding(entry),
+        ),
+        None => (
+            cx.document_base_url(initiator),
+            cx.document_encoding(initiator),
+        ),
+    };
+    let parsed = dom::parse_url_with_encoding(base.as_ref(), url, encoding).map_err(|_| {
         ApiError::Dom(DomException {
             name: ExceptionName::Syntax,
             message: format!("'{url}' is not a valid URL."),

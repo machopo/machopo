@@ -51,6 +51,7 @@ use html5ever::interface::{
     ElemName, ElementFlags, NodeOrText, QuirksMode as ParserQuirksMode, TreeSink,
 };
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{
     Attribute as ParserAttribute, LocalName, Namespace as ParserNamespace, ParseOpts,
@@ -1004,6 +1005,12 @@ fn clone_into_selectedcontent<'gc>(cx: &Cx<'_, 'gc>, option: NodeRef<'gc>) {
 
 fn opts(scripting_enabled: bool, quirks_mode: QuirksMode) -> ParseOpts {
     ParseOpts {
+        // HTML only strips one leading BOM during byte-stream decoding, never
+        // in the tokenizer (`discard_bom` defaults to `true` in html5ever).
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
         tree_builder: TreeBuilderOpts {
             scripting_enabled,
             quirks_mode: match quirks_mode {
@@ -1013,7 +1020,6 @@ fn opts(scripting_enabled: bool, quirks_mode: QuirksMode) -> ParseOpts {
             },
             ..Default::default()
         },
-        ..Default::default()
     }
 }
 
@@ -1453,15 +1459,16 @@ impl<H: ?Sized + ParserHost> Parser<H> {
     ) -> Self {
         let document = dom.read(|cx| SinkHandle::new(cx, document.get(cx.gc)));
         let sink = Sink::new(document);
+        let parse_opts = opts(scripting_enabled, QuirksMode::NoQuirks);
         let tree_builder = html5ever::tree_builder::TreeBuilder::new(
             sink,
             TreeBuilderOpts {
                 iframe_srcdoc,
-                ..opts(scripting_enabled, QuirksMode::NoQuirks).tree_builder
+                ..parse_opts.tree_builder
             },
         );
         Self {
-            tokenizer: html5ever::tokenizer::Tokenizer::new(tree_builder, Default::default()),
+            tokenizer: html5ever::tokenizer::Tokenizer::new(tree_builder, parse_opts.tokenizer),
             input: html5ever::tokenizer::BufferQueue::default(),
         }
     }

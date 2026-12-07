@@ -215,7 +215,7 @@ fn set_document_metadata(
         if !essence.is_empty() {
             cx.set_document_content_type(document, &essence);
         }
-        cx.set_document_character_set(document, encoding.name());
+        cx.set_document_encoding(document, encoding);
         cx.set_content_language(document, content_language);
     });
 }
@@ -538,6 +538,7 @@ impl ActiveRoot<'_> {
             charset,
             &start,
             more,
+            None,
         );
         let loading = if wasm {
             loading.with_wasm_scripts()
@@ -1692,15 +1693,30 @@ impl ActiveRoot<'_> {
             return;
         };
         // Its loading: its body decoded as its start says, and parsed (an
-        // iframe's `srcdoc` document never in quirks mode).
+        // iframe's `srcdoc` document never in quirks mode, and always arrives
+        // as UTF-8 markup serialized from its owner's attribute).
+        let srcdoc = url.as_str() == "about:srcdoc";
+        let parent_encoding = (!srcdoc)
+            .then(|| {
+                engine.dom_mut().read(|cx| {
+                    let doc = document.get(cx.gc);
+                    let owner = cx.frame_owner(doc)?;
+                    let parent = cx.document_of(owner);
+                    let doc_origin = cx.document_origin(doc)?;
+                    let parent_origin = cx.document_origin(parent)?;
+                    (doc_origin == parent_origin).then(|| cx.document_encoding(parent))
+                })
+            })
+            .flatten();
         let loading = dom_api::DocumentLoader::new(
             engine.dom_mut(),
             &document,
-            url.as_str() == "about:srcdoc",
+            srcdoc,
             mime_type,
             charset,
             &start,
             more,
+            parent_encoding,
         );
         // A wasm renderer's documents are all wasm documents: the browser
         // gives it no other, and one it commits itself is its parent's kind.

@@ -14,6 +14,7 @@ mod collection;
 mod custom_elements;
 mod directionality;
 mod editing;
+mod encoding;
 mod events;
 mod frame_tree;
 mod frames;

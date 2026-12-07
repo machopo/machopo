@@ -115,6 +115,53 @@ fn the_documents_encoding_and_content_type() {
     assert_eq!(run(&url), "windows-1252 text/html");
 }
 
+/// A same-origin HTML iframe with no BOM, header charset, or `<meta charset>`
+/// inherits its parent document's encoding; a sandboxed (opaque-origin) iframe
+/// and a `srcdoc` iframe do not.
+#[test]
+fn same_origin_html_iframe_inherits_parent_encoding() {
+    use std::collections::HashMap;
+
+    use net::test_server::{Route, TestServer};
+    let server = TestServer::start(HashMap::from([
+        (
+            "/index.html".to_owned(),
+            Route::ok(
+                "text/html",
+                "<meta charset=windows-1252>\
+                 <iframe id=same src=/plain.html></iframe>\
+                 <iframe id=box sandbox=allow-scripts src=/sandboxed.html></iframe>\
+                 <iframe id=doc srcdoc=\"<p>hello</p>\"></iframe>\
+                 <script>\
+                 var boxCs = '';\
+                 window.addEventListener('message', function(e) { boxCs = e.data; check(); });\
+                 var loaded = false;\
+                 window.onload = function() { loaded = true; check(); };\
+                 function check() {\
+                   if (!loaded || !boxCs) return;\
+                   var same = document.getElementById('same').contentDocument.characterSet;\
+                   var doc = document.getElementById('doc').contentDocument.characterSet;\
+                   testRunner.reportHarnessResults(same + '|' + boxCs + '|' + doc);\
+                 }\
+                 </script>",
+            ),
+        ),
+        (
+            "/plain.html".to_owned(),
+            Route::ok("text/html", "<p>hello</p>"),
+        ),
+        (
+            "/sandboxed.html".to_owned(),
+            Route::ok(
+                "text/html",
+                "<script>parent.postMessage(document.characterSet, '*');</script>",
+            ),
+        ),
+    ]))
+    .expect("the test server starts");
+    assert_eq!(run(&server.url("/index.html")), "windows-1252|UTF-8|UTF-8");
+}
+
 /// Premultiplied RGBA at `(x, y)`.
 fn pixel(frame: &headless::Frame, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * frame.size.width + x) * 4) as usize;

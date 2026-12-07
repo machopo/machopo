@@ -18,12 +18,11 @@ use crate::{Cx, NodeRef, QualifiedName, names};
 /// none until the first ask, or when it is out of date.
 pub(crate) type BaseUrlCell = RefCell<Option<Option<Url>>>;
 
-/// `fallback` with `href` resolved against it, unless that doesn't resolve
-/// or is a `data:` or `javascript:` URL (Blink's `ProcessBaseElement`
-/// drops those too).
-fn frozen_base_url(fallback: &Url, href: &str) -> Url {
-    fallback
-        .join(href)
+/// `fallback` with `href` encoding-parsed against it using `encoding` (HTML's
+/// "set the frozen base URL"), unless that doesn't resolve or is a `data:` or
+/// `javascript:` URL (Blink's `ProcessBaseElement` drops those too).
+fn frozen_base_url(fallback: &Url, href: &str, encoding: &'static encoding_rs::Encoding) -> Url {
+    crate::encoding::parse_url_with_encoding(Some(fallback), href, encoding)
         .ok()
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
         .unwrap_or_else(|| fallback.clone())
@@ -151,12 +150,13 @@ impl<'gc> Cx<'_, 'gc> {
         self.with_document_base_url(document, |base| base.cloned())
     }
 
-    /// `url` parsed against `document`'s base URL (HTML's "encoding-parsing
-    /// a URL" relative to it; UTF-8); as an absolute URL without one. None
-    /// if it doesn't parse.
+    /// `url` encoding-parsed against `document`'s base URL and character
+    /// encoding (HTML's "encoding-parsing a URL"); as an absolute URL without
+    /// a base URL. None if it doesn't parse.
     pub fn resolve_url(&self, document: NodeRef<'gc>, url: &str) -> Option<Url> {
+        let encoding = self.document_encoding(document);
         self.with_document_base_url(document, |base| {
-            Url::options().base_url(base).parse(url).ok()
+            crate::encoding::parse_url_with_encoding(base, url, encoding).ok()
         })
     }
 
@@ -191,8 +191,11 @@ impl<'gc> Cx<'_, 'gc> {
             .is_some_and(|path| matches!(path, "blank" | "srcdoc"))
         {
             let fallback = self.fallback_base_url(document);
+            let encoding = self.document_encoding(document);
             return match (self.first_base_href(document), fallback) {
-                (Some(href), Some(fallback)) => f(Some(&frozen_base_url(&fallback, &href))),
+                (Some(href), Some(fallback)) => {
+                    f(Some(&frozen_base_url(&fallback, &href, encoding)))
+                }
                 (_, fallback) => f(fallback.as_ref()),
             };
         }
@@ -203,8 +206,9 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(kept) = &*cell.borrow() {
             return f(kept.as_ref());
         }
+        let encoding = self.document_encoding(document);
         let base = own.map(|fallback| match self.first_base_href(document) {
-            Some(href) => frozen_base_url(&fallback, &href),
+            Some(href) => frozen_base_url(&fallback, &href, encoding),
             None => fallback,
         });
         // Borrowed only here, never across a call out.

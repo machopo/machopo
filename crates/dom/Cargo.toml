@@ -19,6 +19,9 @@ workspace = true
 canvas.workspace = true
 # A `srcset` density's natural size, rounded (`image`).
 base.workspace = true
+# Document character encoding, HTML error-mode output encoding, and URL
+# `encoding_override` (`encoding.rs`, `base.rs`).
+encoding_rs.workspace = true
 elise.workspace = true
 # Per-process jitter secret for `TimeClamper` (`time_clamper`).
 getrandom.workspace = true

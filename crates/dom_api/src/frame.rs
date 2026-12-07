@@ -628,10 +628,12 @@ pub(crate) fn frame_element<'gc>(
 pub struct WindowOpenUrl;
 
 /// `WindowOpenUrl` in the call: the URL as given, and the entry realm's
-/// base URL (none outside a window's realm, or of a document of no URL).
+/// base URL and URL character encoding (none outside a window's realm, or
+/// base URL none for a document of no URL).
 pub struct OpenUrl {
     pub(crate) url: String,
     pub(crate) entry_base_url: Option<url::Url>,
+    pub(crate) entry_encoding: Option<&'static dom::Encoding>,
 }
 
 impl crate::typed::ArgType for WindowOpenUrl {
@@ -655,13 +657,13 @@ impl crate::typed::ArgType for WindowOpenUrl {
         taken: &'a Option<O::Str>,
         _: usize,
     ) -> Result<OpenUrl, crate::ApiError> {
+        let entry = op.current_context(cx);
         Ok(OpenUrl {
             url: taken
                 .as_ref()
                 .map_or_else(String::new, |taken| op.str_param(taken).to_owned()),
-            entry_base_url: op
-                .current_context(cx)
-                .and_then(|entry| cx.context_base_url(entry)),
+            entry_base_url: entry.and_then(|entry| cx.context_base_url(entry)),
+            entry_encoding: entry.map(|entry| cx.context_encoding(entry)),
         })
     }
 }
@@ -721,6 +723,7 @@ pub(crate) fn open<H: ScriptHost>(
     let OpenUrl {
         url,
         entry_base_url,
+        entry_encoding,
     } = url;
     let features = tokenize_features(&features);
     let noreferrer = boolean_feature(&features, "noreferrer");
@@ -740,7 +743,16 @@ pub(crate) fn open<H: ScriptHost>(
         let url = if url.is_empty() {
             None
         } else {
-            Some(cx.resolve_url(document, &url).ok_or_else(|| {
+            let parsed = match (&entry_base_url, entry_encoding) {
+                (Some(base), Some(encoding)) => {
+                    dom::parse_url_with_encoding(Some(base), &url, encoding).ok()
+                }
+                (None, Some(encoding)) => cx.with_document_base_url(document, |base| {
+                    dom::parse_url_with_encoding(base, &url, encoding).ok()
+                }),
+                _ => cx.resolve_url(document, &url),
+            };
+            Some(parsed.ok_or_else(|| {
                 crate::ApiError::Dom(crate::DomException {
                     name: crate::ExceptionName::Syntax,
                     message: format!("Unable to open a window with invalid URL '{url}'."),

@@ -166,6 +166,32 @@ impl<'gc> Cx<'_, 'gc> {
         self.document_base_url(self.context_document(context)?)
     }
 
+    /// `context`'s API URL character encoding (HTML's): its global's
+    /// document's encoding for a window, and UTF-8 for a worker.
+    pub fn context_encoding(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> &'static encoding_rs::Encoding {
+        if context.worker.get(self.gc).is_some() {
+            return encoding_rs::UTF_8;
+        }
+        self.context_document(context)
+            .map_or(encoding_rs::UTF_8, |document| {
+                self.document_encoding(document)
+            })
+    }
+
+    /// HTML's "encoding-parse a URL" relative to `context`'s relevant settings
+    /// object (its API base URL and API URL character encoding).
+    pub fn resolve_context_url(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        url: &str,
+    ) -> Result<Url, url::ParseError> {
+        let base = self.context_base_url(context);
+        crate::encoding::parse_url_with_encoding(base.as_ref(), url, self.context_encoding(context))
+    }
+
     /// `context`'s creation URL (HTML's): its global's document's URL, a
     /// worker's global's; none without one.
     pub fn context_url(&self, context: Gc<'gc, ExecutionContext>) -> Option<crate::DomString> {

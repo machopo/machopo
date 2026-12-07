@@ -200,10 +200,11 @@ machopo 在 [crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.r
 3. **2026-12-07 — `3A`（`TextEncoder`／`TextDecoder` 的 `dom_wasm` 暴露與 `encodeInto` 寫入）**：以 `#[exposed(Window, Worker)]` 僅對 JS 暴露，不擴充 `dom_wasm` WIT；`decode()` 複用 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `AllowSharedBufferSource`（補 `Option<BufferSourceArg<...>>`），`encodeInto()` 複用 `BufferFlags::new(true, false)` 與 `bindings::write_backing_store_bytes`（SAB 原地 relaxed atomic 寫入，零新增 `unsafe`）。不選 `3B`（同步擴充 `dom_wasm` WIT），因 wasm guest 目前無需求且 Component Model 無法原地寫入。
 4. **2026-12-07 — `4A`（文件解碼順修與無宣告 HTML 預設編碼）**：順修 `html5ever` `discard_bom: false`（`remove-only-one-bom.html`）、XML MIME 預設 `UTF-8` 與同源子 iframe 繼承父文件編碼（`utf-32*.html`）；保留既有「無宣告合法 UTF-8 → UTF-8，否則 `windows-1252`」規則（`sniffing.html` 維持預期 FAIL）、classic worker script 照 Chrome 解碼，`<script charset>` 維持延後。不選 `4B`（嚴格回退 `windows-1252`，會讓未宣告編碼的真實 UTF-8 頁面亂碼）或 `4C`（完全不動文件解碼）。
 5. **2026-12-07 — `5B`（表單送出與 `FormData` 草稿處理）**：不先於 `rfcs/` 預佔編號，先移出工作樹保存，待本 RFC 完成並 merge 回 `main` 後再依最新編號建立。不選 `5A`（同步佔用 `0171` 進 `main`），保持 `main` 只含本次排程的 RFC。
+6. **2026-12-07 — `6A`（`legacy-mb-*` `encode-href` 每日 CI 納管粒度）**：第 1 段實測全數 `encode-href` 測項耗時極低且無需任何 `.ini`，故全數納入 `tests/wpt/include.txt`（不選只納代表檔或僅由全量 WPT 跑）。
 
 ## 待決定
 
-無（每日 CI `tests/wpt/include.txt` 對 `encoding/legacy-mb-*/` `encode-href` 的納管粒度待第 1 段實測耗時後定）。
+無。
 
 ## 之後的可能
 
