@@ -445,11 +445,13 @@ pub fn svg_image_fragment(
         left: 0.0,
     };
     let initial = Arc::new(ComputedStyle::initial());
+    let style = root.computed_style().unwrap_or_else(|| initial.clone());
     let svg = BoxFragment {
+        reach: crate::Reach::of_box(size, false, &style, &[], &[]),
         pseudo: None,
         node: Some(root.id()),
         role: BoxRole::RootElement,
-        style: root.computed_style().unwrap_or_else(|| initial.clone()),
+        style,
         floating: false,
         size,
         padding: none,
@@ -474,7 +476,12 @@ pub fn svg_image_fragment(
         collapsed_borders: None,
         control_state: None,
     };
+    let children = vec![FragmentLink {
+        offset: PointF::new(0.0, 0.0),
+        fragment: Arc::new(svg),
+    }];
     Arc::new(BoxFragment {
+        reach: crate::Reach::of_box(size, false, &initial, &[], &children),
         pseudo: None,
         node: None,
         role: BoxRole::LayoutView,
@@ -484,10 +491,7 @@ pub fn svg_image_fragment(
         padding: none,
         border: none,
         margin: none,
-        children: vec![FragmentLink {
-            offset: PointF::new(0.0, 0.0),
-            fragment: Arc::new(svg),
-        }],
+        children,
         out_of_flow: Vec::new(),
         lines: Vec::new(),
         inline_lines: Default::default(),

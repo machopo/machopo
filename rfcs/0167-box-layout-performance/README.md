@@ -52,7 +52,7 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 - 換掉 taffy，或重寫它的演算法；對它的 fork 的修改要盡量小。
 - 寬度改成定點數。
 
-要解決的 `docs/limitations.md` 裡的限制：無（這份是效能）。
+要解決的 `docs/limitations.md` 裡的限制：「CSS 和 layout」的「文件大小和捲動容器的 scrollable overflow 每次 layout 都走過整棵 fragment tree」（第 1 段；做完後那一條改寫成還留著的部分：找捲動容器的那一趟仍走整棵）。
 
 ## 設計概要
 
@@ -77,7 +77,9 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 選了 A（「已決定的事項」第 2 條）。
 
-要注意的一件：現在的算法從被問的那個 fragment 開始一路把位移加下去，A 是每一層先算相對自己的、再加上自己的位移，`f32` 加法的順序不同，結果可能差在最後幾個 bit。debug build 留著現在的走法當交叉檢查，比對時容許這個差；差會不會讓 `scrollWidth` 之類的整數結果跳一格，在這一段確認。
+做成的樣子：`BoxFragment::reach`（`layout` 裡才看得到的欄位，16 byte）是盒子從自己 border box 的原點伸到哪裡：自己的 border box（有面積時）、不裁切時加上它的行和每個子 fragment 的 `reach`（搬到子節點的位移上）；fixed 到 viewport 的是「哪裡都不到」，用一個加了不會變的值表示（左、上是正無限大，右、下是負無限大），不用 `Option`。建 fragment 的三個地方（`BoxTree::fragment` 和 SVG 圖片的兩個）都經過同一個函式 `Reach::of_box`。`extend_overflow` 變成讀這個值、搬到被問的原點，呼叫它的地方（scrollable overflow、文件的大小、scroll anchoring）都不用改。
+
+加法的順序：原本的算法從被問的那個 fragment 開始一路把位移加下去，現在是每一層先算相對自己的、再加上自己的位移，`f32` 加法的順序不同，結果可能差在最後幾個 bit。debug build 留著原本的走法當交叉檢查（`assert_reach_as_walked`），容許途中最大座標的萬分之一：比深的樹累積的捨入大得多，比任何漏掉的盒子或行小得多。`scrollWidth` 這類結果有沒有因此變，靠 WPT 的 `css/cssom-view`、`css/css-overflow` 確認（沒有變）。
 
 ### 第 5 段：巢狀的 flexbox 排了幾次
 
@@ -148,6 +150,7 @@ Chromium（2026-12-04 的 `main`）：
 
 ## 之後的可能
 
+- 每次 layout 之後找捲動容器（`renderer` 的 `scroll::container_nodes`）仍走過整棵 fragment tree，自己約 1.9 ms（取樣裡算在「其他」，不在 box layout）：fragment 上記「底下有沒有捲動容器」就能跳過沒有的子樹，和 `sticky_below` 同一種做法。
 - 建 box tree 的成本（`set_content`、`collect`、`walk_element`、`build_block`、`taffy_style`，合計約 9 ms）。
 - out-of-flow 的排版。
 - DOM 那一類（照 id 查屬性、插入時的連結、名稱的查找、form 的關聯）。

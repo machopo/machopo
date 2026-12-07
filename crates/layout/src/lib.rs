@@ -1678,7 +1678,9 @@ impl BoxTree {
             .iter()
             .any(|child| child.fragment.sticky_below || sticky::sticks(&child.fragment));
         let b = &mut self.boxes[usize::from(id)];
+        let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let fragment = Arc::new(BoxFragment {
+            reach: Reach::of_box(size, fixed_to_viewport, &b.style, &lines, &children),
             node: b.node,
             pseudo: b.pseudo,
             role: b.role,
@@ -1724,7 +1726,7 @@ impl BoxTree {
             collapsed_borders: b.collapsed_borders.clone(),
             control_state: b.control_state,
             style: b.style.clone(),
-            size: SizeF::new(b.layout.size.width, b.layout.size.height),
+            size,
             padding: sides(padding),
             border: sides(border),
             margin: sides(b.layout.margin),
@@ -3641,7 +3643,7 @@ fn document_rect(layout_view: &BoxFragment) -> gfx::RectF {
 }
 
 /// How far something reaches on each side, from some origin.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Reach {
     left: f32,
     top: f32,
@@ -3650,12 +3652,68 @@ pub(crate) struct Reach {
 }
 
 impl Reach {
+    /// Reaching nowhere: adding it grows nothing, wherever it is moved to.
+    pub(crate) const NOWHERE: Self = Self {
+        left: f32::INFINITY,
+        top: f32::INFINITY,
+        right: f32::NEG_INFINITY,
+        bottom: f32::NEG_INFINITY,
+    };
+
     pub(crate) fn of(at: PointF, size: SizeF) -> Self {
         Self {
             left: at.x,
             top: at.y,
             right: at.x + size.width,
             bottom: at.y + size.height,
+        }
+    }
+
+    /// How far a box fragment of these reaches for the boxes around it,
+    /// from its border box's origin (see [`BoxFragment::reach`]): its
+    /// border box, and its lines and what its children reach unless it
+    /// clips them. Each child has its own already, so this looks one level
+    /// down, not at the whole subtree.
+    pub(crate) fn of_box(
+        size: SizeF,
+        fixed_to_viewport: bool,
+        style: &ComputedStyle,
+        lines: &[LineFragment],
+        children: &[FragmentLink],
+    ) -> Self {
+        let mut reach = Self::NOWHERE;
+        if fixed_to_viewport {
+            return reach;
+        }
+        if size.width > 0.0 || size.height > 0.0 {
+            reach.add(Self::of(PointF::new(0.0, 0.0), size));
+        }
+        // What a box clips, or with layout containment holds as ink overflow
+        // (css-contain 2), reaches nowhere outside it.
+        if clips_content(style)
+            || applied_containment(style).contains(computed_style::Contain::LAYOUT)
+        {
+            return reach;
+        }
+        for line in lines {
+            reach.add(Self::of(
+                PointF::new(line.rect.x, line.rect.y),
+                line.rect.size(),
+            ));
+        }
+        for child in children {
+            reach.add(child.fragment.reach.moved(child.offset));
+        }
+        reach
+    }
+
+    /// The same from an origin `by` before this one's.
+    fn moved(self, by: PointF) -> Self {
+        Self {
+            left: by.x + self.left,
+            top: by.y + self.top,
+            right: by.x + self.right,
+            bottom: by.y + self.bottom,
         }
     }
 
@@ -3831,31 +3889,65 @@ pub fn scroll_origin(fragment: &BoxFragment) -> PointF {
 }
 
 /// Grows `reach` (from some origin) to include `fragment`'s border box at
-/// `origin`, and its lines and descendants unless it clips them.
+/// `origin`, and its lines and descendants unless it clips them: what the
+/// fragment was made with ([`BoxFragment::reach`]), so asking doesn't walk
+/// what is below it.
 fn extend_overflow(fragment: &BoxFragment, origin: PointF, reach: &mut Reach) {
-    if fragment.fixed_to_viewport {
-        return;
+    #[cfg(debug_assertions)]
+    assert_reach_as_walked(fragment);
+    reach.add(fragment.reach.moved(origin));
+}
+
+/// Checks `fragment`'s [`BoxFragment::reach`] against a walk of everything
+/// below it, each box and line from where the walk has come to. The two add
+/// the offsets up in a different order, so they may differ by the rounding
+/// of the largest coordinate on the way, and no more.
+#[cfg(debug_assertions)]
+fn assert_reach_as_walked(fragment: &BoxFragment) {
+    fn walk(fragment: &BoxFragment, origin: PointF, reach: &mut Reach, largest: &mut f32) {
+        if fragment.fixed_to_viewport {
+            return;
+        }
+        let mut add = |at: PointF, size: SizeF| {
+            let part = Reach::of(at, size);
+            for edge in [part.left, part.top, part.right, part.bottom] {
+                *largest = largest.max(edge.abs());
+            }
+            reach.add(part);
+        };
+        if fragment.size.width > 0.0 || fragment.size.height > 0.0 {
+            add(origin, fragment.size);
+        }
+        if clips_content(&fragment.style)
+            || applied_containment(&fragment.style).contains(computed_style::Contain::LAYOUT)
+        {
+            return;
+        }
+        for line in &fragment.lines {
+            add(
+                PointF::new(origin.x + line.rect.x, origin.y + line.rect.y),
+                line.rect.size(),
+            );
+        }
+        for child in &fragment.children {
+            let offset = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
+            walk(&child.fragment, offset, reach, largest);
+        }
     }
-    if fragment.size.width > 0.0 || fragment.size.height > 0.0 {
-        reach.add(Reach::of(origin, fragment.size));
-    }
-    // What a box clips, or with layout containment holds as ink overflow
-    // (css-contain 2), reaches nowhere outside it.
-    if clips_content(&fragment.style)
-        || applied_containment(&fragment.style).contains(computed_style::Contain::LAYOUT)
-    {
-        return;
-    }
-    for line in &fragment.lines {
-        reach.add(Reach::of(
-            PointF::new(origin.x + line.rect.x, origin.y + line.rect.y),
-            line.rect.size(),
-        ));
-    }
-    for child in &fragment.children {
-        let offset = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
-        extend_overflow(&child.fragment, offset, reach);
-    }
+    let (mut walked, mut largest) = (Reach::NOWHERE, 1.0f32);
+    walk(fragment, PointF::new(0.0, 0.0), &mut walked, &mut largest);
+    let kept = fragment.reach;
+    // Far more than the rounding of a deep tree's offsets, far less than
+    // any box or line left out.
+    let slack = largest * 1e-4;
+    let same = |a: f32, b: f32| a == b || (a - b).abs() <= slack;
+    assert!(
+        same(kept.left, walked.left)
+            && same(kept.top, walked.top)
+            && same(kept.right, walked.right)
+            && same(kept.bottom, walked.bottom),
+        "a fragment's reach is what a walk of it finds: {kept:?}, {walked:?}"
+    );
 }
 
 /// Border widths `widths` as taffy has them.
@@ -4940,5 +5032,115 @@ mod style_difference_tests {
         let mut s = base.clone();
         s.effects_mut().transform = Arc::new([computed_style::TransformOperation::Rotate(1.0)]);
         assert!(disables_scroll_anchoring(&base, &s));
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    /// A box of `size` holding `children`, reaching `reach`.
+    fn boxed(size: SizeF, children: Vec<FragmentLink>, reach: Reach) -> Arc<BoxFragment> {
+        let none = Sides {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        };
+        Arc::new(BoxFragment {
+            reach,
+            node: None,
+            pseudo: None,
+            role: BoxRole::Other,
+            style: Arc::new(ComputedStyle::initial()),
+            floating: false,
+            size,
+            padding: none,
+            border: none,
+            margin: none,
+            children,
+            out_of_flow: Vec::new(),
+            lines: Vec::new(),
+            inline_lines: Default::default(),
+            image: None,
+            canvas: false,
+            svg: None,
+            svg_image: None,
+            object_rect: None,
+            columns: Vec::new(),
+            hidden: false,
+            fixed_to_viewport: false,
+            sticky_below: false,
+            clip_path: None,
+            border_collapsed: false,
+            background_inside_border: false,
+            collapsed_borders: None,
+            control_state: None,
+        })
+    }
+
+    /// A 10×10 box holding `child` at `offset`, reaching what it does.
+    fn around(child: Arc<BoxFragment>, offset: PointF) -> Arc<BoxFragment> {
+        let size = SizeF::new(10.0, 10.0);
+        let children = vec![FragmentLink {
+            offset,
+            fragment: child,
+        }];
+        let reach = Reach::of_box(size, false, &ComputedStyle::initial(), &[], &children);
+        boxed(size, children, reach)
+    }
+
+    fn leaf() -> Arc<BoxFragment> {
+        let size = SizeF::new(10.0, 10.7);
+        boxed(size, Vec::new(), Reach::of(PointF::new(0.0, 0.0), size))
+    }
+
+    /// Offsets that don't add up exactly: the reach kept, added up from
+    /// the leaf, and the walk's, added up from the root, differ in their
+    /// last bits and are taken as the same.
+    #[test]
+    fn a_reach_differs_from_a_walk_by_rounding_only() {
+        let mut fragment = leaf();
+        let mut exact = true;
+        for level in 0..200u16 {
+            let offset = PointF::new(0.1, 1000.3 + f32::from(level) * 0.37);
+            fragment = around(fragment, offset);
+            let mut walked = Reach::NOWHERE;
+            extend_overflow(&fragment, PointF::new(7.7, 0.3), &mut walked);
+            let kept = fragment.reach.moved(PointF::new(7.7, 0.3));
+            assert_eq!(walked, kept);
+            // The walk from the root, as the check does it.
+            let mut from_root = 0.0f32;
+            let mut at = 0.0f32;
+            let mut f = &fragment;
+            while let Some(child) = f.children.first() {
+                at += child.offset.y;
+                from_root = from_root.max(at + child.fragment.size.height);
+                f = &child.fragment;
+            }
+            exact &= from_root == fragment.reach.bottom;
+        }
+        assert!(!exact, "the offsets were to round differently");
+        // 200 offsets of 1000.3px and 0.37px more each level, and the leaf.
+        assert!((fragment.reach.bottom - 207_433.7).abs() < 1.0);
+    }
+
+    /// A reach that leaves a box out is not a rounding of the walk's.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a fragment's reach is what a walk of it finds")]
+    fn a_reach_that_leaves_a_box_out_fails_the_check() {
+        let size = SizeF::new(100.0, 100.0);
+        let children = vec![FragmentLink {
+            offset: PointF::new(0.0, 95.0),
+            fragment: leaf(),
+        }];
+        // To 105.7px down with the child; the box's own 100px without.
+        let fragment = boxed(size, children, Reach::of(PointF::new(0.0, 0.0), size));
+        extend_overflow(
+            &fragment,
+            PointF::new(0.0, 0.0),
+            &mut Reach::NOWHERE.clone(),
+        );
     }
 }

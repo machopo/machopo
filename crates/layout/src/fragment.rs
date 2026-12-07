@@ -79,6 +79,16 @@ pub struct BoxFragment {
     /// `LayoutBox::IsFixedToView`). One a box around contains scrolls with
     /// it, under it in this tree.
     pub fixed_to_viewport: bool,
+    /// How far it reaches for the boxes around it, from its border box's
+    /// origin: its border box, with its lines and what the boxes in it
+    /// reach unless it clips them; nowhere if it is fixed to the viewport
+    /// (what Blink's `ScrollableOverflowCalculator` adds for a child,
+    /// `ScrollableOverflowForPropagation`, without the transforms). Kept
+    /// when the fragment is made, from its children's: a scroll container's
+    /// overflow and the document's size are asked for after every layout,
+    /// and walking the subtree each time costs more than the layout of a
+    /// small change.
+    pub(crate) reach: crate::Reach,
     /// A box below it is sticky with an inset (Blink's
     /// `PropagatedData::sticky_descendants`): what moves as a scrollport
     /// scrolls is found under the boxes that say so.

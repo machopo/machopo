@@ -592,6 +592,41 @@ fn nothing_changed_nothing_laid_out() {
     assert!(Arc::ptr_eq(&before, &page.view()));
 }
 
+/// How far a box reaches goes with its fragment: a box that moves with
+/// its fragment kept reaches from where it is now, and what grows deep in
+/// it reaches through the boxes on the way up.
+#[test]
+fn a_kept_fragments_reach_moves_with_its_box() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 }</style>
+         <div id=above style='height: 10px'></div>
+         <div id=kept style='height: 20px'>
+           <div id=mid style='height: 5px'><div id=deep style='width: 1000px; height: 900px'></div></div>
+         </div>",
+    );
+    assert_eq!(
+        layout::document_size(&page.view()),
+        SizeF::new(1000.0, 910.0)
+    );
+    let before = page.view();
+    set_style(&mut page, "above", "height: 110px");
+    assert_eq!(kept(&page, &before), ["deep", "kept", "mid"]);
+    assert_eq!(
+        layout::document_size(&page.view()),
+        SizeF::new(1000.0, 1010.0)
+    );
+    let before = page.view();
+    set_style(&mut page, "deep", "width: 1200px; height: 1900px");
+    assert_eq!(kept(&page, &before), ["above"]);
+    assert_eq!(
+        layout::document_size(&page.view()),
+        SizeF::new(1200.0, 2010.0)
+    );
+    // Clipped on the way up, it reaches nowhere past the box that clips.
+    set_style(&mut page, "mid", "height: 5px; overflow: hidden");
+    assert_eq!(layout::document_size(&page.view()), VIEWPORT);
+}
+
 #[test]
 fn a_color_makes_fragments_only_on_the_way_down() {
     let mut page = Page::new(THREE);

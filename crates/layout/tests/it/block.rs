@@ -119,6 +119,55 @@ fn document_size_covers_overflow() {
     assert_eq!(layout::document_size(&small.view), VIEWPORT);
 }
 
+/// What overflows reaches the document through every box on the way up
+/// that doesn't clip it, from where each of them is: a box, a line, and
+/// what is in a box with no area of its own. A box with no area reaches
+/// nowhere itself, wherever it is.
+#[test]
+fn document_size_covers_overflow_from_deep_boxes() {
+    let nested = |inner: &str| {
+        lay_out(&format!(
+            "{RESET}<div style='display: flow-root; margin: 100px 0 0 30px; width: 200px; height: 50px'>
+               <div style='display: flow-root; margin: 20px 0 0 10px; width: 100px; height: 10px'>{inner}</div>
+             </div>"
+        ))
+    };
+    // A box 40px from the left and 120px from the top, through two boxes
+    // (each a formatting context: the margins don't collapse through).
+    let l = nested("<div style='width: 900px; height: 700px'></div>");
+    assert_eq!(layout::document_size(&l.view), SizeF::new(940.0, 820.0));
+    // A line, where its box's padding puts it: 43 glyphs of 20px that
+    // don't wrap, 30px tall, in a box 5px tall under 40px of padding.
+    let l = nested(
+        "<div style='font: 20px/30px Ahem; white-space: nowrap; width: 5px; height: 5px;
+           padding: 40px 0 0 50px; margin-top: 600px'>
+           xxxxxxxxxx xxxxxxxxxx xxxxxxxxxx xxxxxxxxxx</div>",
+    );
+    assert_eq!(
+        layout::document_size(&l.view),
+        SizeF::new(40.0 + 50.0 + 860.0, 720.0 + 40.0 + 30.0)
+    );
+    // Layout containment keeps what overflows as ink overflow.
+    let l = nested(
+        "<div style='contain: layout; height: 5px'>
+           <div style='width: 900px; height: 700px'></div></div>",
+    );
+    assert_eq!(layout::document_size(&l.view), VIEWPORT);
+    // A box with no area holds one that has.
+    let l = nested(
+        "<div style='width: 0; height: 0; margin-left: 500px'>
+           <div style='width: 400px; height: 700px'></div>
+         </div>",
+    );
+    assert_eq!(layout::document_size(&l.view), SizeF::new(940.0, 820.0));
+    // One with no area and nothing in it, past the viewport's edges.
+    let l = nested("<div style='width: 0; height: 0; margin: 900px 0 0 900px'></div>");
+    assert_eq!(layout::document_size(&l.view), VIEWPORT);
+    // Flat on one axis, it still reaches along the other.
+    let l = nested("<div style='width: 900px; height: 0; margin-top: 700px'></div>");
+    assert_eq!(layout::document_size(&l.view), SizeF::new(940.0, 820.0));
+}
+
 #[test]
 fn borders_take_space() {
     let l = lay_out(&format!(
@@ -220,7 +269,9 @@ fn scrollable_overflow_toward_the_start() {
          <div id=row_wrap class=s style='display: flex; flex-wrap: wrap-reverse'><i></i></div>
          <div id=column_margin class=s style='display: flex; flex-direction: column-reverse'><i
            style='margin-top: 10px'></i></div>
-         <div id=above class=s><i style='position: relative; top: -60px'></i></div>",
+         <div id=above class=s><i style='position: relative; top: -60px'></i></div>
+         <div id=column_deep class=s style='display: flex; flex-direction: column-reverse'><i><i
+           style='position: relative; top: -100px; height: 10px'></i></i></div>",
     );
     let overflow = |id: &str| layout::scrollable_overflow(laid.fragment(id));
     let origin = |id: &str| layout::scroll_origin(laid.fragment(id));
@@ -250,6 +301,9 @@ fn scrollable_overflow_toward_the_start() {
     assert_eq!(overflow("column_margin"), r(0.0, -40.0, 300.0, 90.0));
     // Above the top of an axis from the top: not counted.
     assert_eq!(overflow("above"), r(0.0, 0.0, 300.0, 50.0));
+    // What is in the item reaches from where the item is: 100px above it,
+    // itself 30px above the padding box.
+    assert_eq!(overflow("column_deep"), r(0.0, -130.0, 300.0, 180.0));
 }
 
 /// An `rtl` document reaches left of the viewport's origin, its scroll
