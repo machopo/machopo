@@ -1,6 +1,7 @@
 # RFC 0164 的進度：行內文字的結構
 
-開始日期：2026-12-06
+開始日期：2026-12-06。
+完成日期：2026-12-07（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
@@ -10,7 +11,7 @@
 | 2. 走哪條路在一個地方決定 | ✅ | 2026-12-06 |
 | 3. 位置的提示和留下來的快路 | ✅ | 2026-12-06 |
 | 4a. 斷行照 item 的種類拆、退到哪寫一次 | ✅ | 2026-12-06 |
-| P. 準備內容（插在 4a 和 4b 之間；「已決定的事項」第 7、9 條） | 🚧 | |
+| P. 準備內容（插在 4a 和 4b 之間；「已決定的事項」第 7、9 條） | ✅ | 2026-12-07 |
 | P1. 查準備內容的時間在哪 | ✅ | 2026-12-06 |
 | P2. shaping 的段落快取分兩代 | ✅ | 2026-12-06 |
 | P3. 兩邊的文字照同樣的細項取樣 | ✅ | 2026-12-06 |
@@ -51,6 +52,8 @@
 | 行內排版的程式一個階段一個檔案（`crates/layout/src/inline/`）；`text.rs` 只有找字型、metrics 和單行的 shaping | `crates/layout/src/inline/mod.rs` 開頭列出每個模組是哪個階段；搬動前後逐行比對（「第 8 段：檔案照階段分」） |
 
 ## 做過的檢查
+
+每一段做的時候記的，照做的順序；mutation test 的 spec（每段一份 `mutants-*.toml`）在整份做完時刪掉了，它們綁著當時的原文，要看的話在 git 的歷史裡。整份做完時的數字在最後的「整份做完時（2026-12-07）」。
 
 平台：Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain。量測都是 AC 電源、`perf` profile、Chrome for Testing 152.0.7977.82。
 
@@ -333,7 +336,7 @@ blink-perf 的六頁（`bench.py blink-perf --pages layout/ArabicLineLayout.html
 
 六頁時間的幾何平均 +0.5%，兩個 suite +1.0%，記憶體沒變。`line-layout` 的 2.5% 每一輪都有：算法沒變，是拆開的函式沒有被編回同一個。把文字的三個函式（`handle_text`、`take_stretch`、`take_cluster`，各只有一個呼叫的地方）標成 `#[inline(always)]` 之後，對標之前（`6755b517`，三頁、5 輪）：`line-layout` 1586.7 → 1604.3 runs/s（快 1.1%）、`japanese-kokoro-insert` 26.3 → 26.0 ms（-1.1%）、`ArabicLineLayout` 831.7 → 832.5（+0.1%）。`line-layout` 還差前一步約 1.2%，照「已決定的事項」第 4 條不當場追，整份做完對 `main` 一起看。
 
-## 準備內容的時間在哪（2026-12-06）
+### 準備內容的時間在哪（2026-12-06）
 
 4a 之後、4b 之前查的（「已決定的事項」第 7 條）。在 `InlineContent::new` 的每一步和 shaper 裡加暫時的計時（量完還原，沒有 commit），`bench.py speedometer --browser machopo --single-process --iterations 4` 跑一次；每個 process 的前 20 次和之後分開算。數字含計時本身的成本（每個計時點約 40 ns），是比例。
 
@@ -402,7 +405,7 @@ TipTap 少 13.1 ms，是先前量到我們和 Chrome 在文字上差的 18 ms（
 
 TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以外的差都在雜訊裡：那些頁面的文字沒有碰到過上限，走的路只多了命中時複製一次 `Arc`（原本呼叫的地方就會複製）。TipTap 的好處大半來自一輪和下一輪的文字一樣（「已決定的事項」第 8 條）。
 
-## 兩邊的文字照同樣的細項取樣（2026-12-06）
+### 兩邊的文字照同樣的細項取樣（2026-12-06）
 
 兩代的快取之後（`78f12e24`），人同意才量的：`bench.py speedometer --sample` 和 `--sample --browser chrome`（20 個 suite），machopo 另外不取樣跑一次整套給樣本換算成時間用（先前留著的是帶計時、單一 process 的那次，不能用）。
 
@@ -448,7 +451,7 @@ TipTap 的記憶體 402 → 396 MB，其他 suite 在 ±2% 以內。TipTap 以�
 
 第一次時 shaping 整個（周邊、函式庫、裡面的選字型）是 141 對 Chrome 的 69：harfrust 只花 HarfBuzz 的一半（同一輪裡重複的字只 shaping 一次），但以字為單位的那套比它省下的還貴。`shape_words` 自己 27.6、它的 closure 9.0、`records_of` 6.0、`WordRuns::push` 5.6；選字型在 `shape_words` 裡 28.4，其中 `FontSelector::select` 每個 grapheme 一次（23.4），裡面 `cluster_coverage` 16.2（`Charmap::map` 6.8、每次重新取 charmap 3.0）。Blink 整個 run 先用第一個字型 shaping，再找沒有 glyph 的範圍換字型，不逐字查涵蓋。
 
-## 每份行內內容的固定成本（2026-12-06 起）
+### 每份行內內容的固定成本（2026-12-06 起）
 
 「已決定的事項」第 9 條。一項一個 commit，各自量。
 
@@ -567,7 +570,7 @@ Speedometer 的幾何平均 −0.3%，每個 suite 都在自己的範圍內：�
 
 **第三步不做**（2026-12-07 確認）：讀了程式之後，`ShapeCache::font_styles`（樣式 → 字詞快取用的號碼）只在段落快取沒命中、真的要 shaping 時才查，命中時不碰；動手前把它算成每份內容查一次是錯的。段落快取比對樣式的 `RunStyle::is` 取樣時 20 個 suite 合計約 0.5 ms，改成比號碼要讓 `text` 信任 `layout` 給的號碼，而號碼在表清空後重新分配，得另外保證不會比到別的字型。
 
-## 第一次 shaping 的時間在哪（2026-12-07）
+### 第一次 shaping 的時間在哪（2026-12-07）
 
 Editor-TipTap 只跑第一輪（`bench.py speedometer --sample --suites Editor-TipTap --iterations 1`），在 `421fde46` 取樣 8 次，每 1,000,000 個 cycle 一個樣本，下面是每次的平均。整輪 376.8 個樣本，準備行內內容（`InlineContent::new`）194.8，其中 `shape_with_line_breaks` 145.0，裡面以字為單位 shaping 的 `shape_words` 120.8：
 
@@ -590,7 +593,7 @@ Editor-TipTap 只跑第一輪（`bench.py speedometer --sample --suites Editor-T
 
 所以逐個 grapheme 選字型一共約 29 個樣本（`select` 20.8 加上丟掉回傳值的 8），是整輪的 7.7%，是這裡最大的一塊。
 
-## P5：第一次 shaping（2026-12-07）
+### P5：第一次 shaping（2026-12-07）
 
 三件事，都在 `text`，選到的字型和 shaping 的結果不變：
 
@@ -636,7 +639,7 @@ Editor-TipTap 第一輪再取樣 8 次（`8090a3f3`，和「第一次 shaping �
 
 `shape_words` 剩下的 96 裡，harfrust 27、函式自己 25、`WordRuns::push` 11、`select_whole` 9（每個字查每個字元的字元表）、字詞快取放進一個字約 9（雜湊表的 entry 和雜湊）、`records_of` 約 6。
 
-## 4b：min-content 讀位置表試過（2026-12-07）
+### 4b：min-content 讀位置表試過（2026-12-07）
 
 做法（`c568c64b`，之後撤掉）：`text` 多一個 `Clusters::plain_words`，把一段普通的 cluster 一個字一個字交出來（兩個行可以結束的地方之間的 cluster；簡單的 run 上往前掃文字的旗標 byte 找這些地方，字的寬度和結尾空白的寬度是位置表上兩個位置相減，Blink 的 `LineBreaker::HandleTextForFastMinContent`；其他的 run 逐個走、把字拼起來），`layout` 的 `content_widths_by` 量 min-content 改問它。測試、reftest、WPT（八個目錄 14978 個檢查）都過，mutation test 24 條全部抓到。
 
@@ -658,7 +661,7 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 
 為什麼沒有變快：動手前把 `content_widths_by` 自己的 10.6 個樣本都當成「逐個 cluster 走」的成本，以為一個字只讀兩個位置會少很多。實際上那個迴圈很緊（一個 cluster 一筆紀錄、一個旗標 byte），而一個字一個字讀時每個字要找它開頭那筆紀錄、往回找結尾的空白、掃一次它的 byte 有沒有內容；Latin 的文字一個 cluster 一個 byte，掃旗標 byte 找斷行機會的步數和逐個 cluster 走一樣多，CJK 的一個 cluster 三個 byte，掃的更多。所以撤掉，`layout` 照舊用 `Clusters::plain` 逐個加。留下來的只有兩個測試（`plain_clusters_are_measured_at_once` 裡：空白只在 block 的方向掛出去；跨樣式的連續空白一起掛），它們測的是原本就有的規則，是那次 mutation test 發現沒有測試守著的。
 
-## 4b：「哪裡可以斷」只寫一份（2026-12-07）
+### 4b：「哪裡可以斷」只寫一份（2026-12-07）
 
 動手前：`try_line_by` 的 handlers 和 `content_widths_by` 各自維護同樣的四個狀態（`prev_wrap`、`prev_was_break_space`、`glue_next`、`soft_hyphen`），各自寫 cluster 前、atomic inline 前、open tag 前能不能結束一行，共七處。
 
@@ -692,7 +695,7 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 | `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.3、52.9 | 23.3、52.7 | 0.0%、−0.3% |
 | `character_fallback` | 4.8（4.3–5.2） | 4.5（4.2–5.1） | −6.2%（這頁每次差很多） |
 
-## 4b：不換行的樣式也一段一段拿（2026-12-07）
+### 4b：不換行的樣式也一段一段拿（2026-12-07）
 
 動手前：`StretchStart::takes_stretch` 要求樣式會換行、前一個 cluster 的也會，`white-space: nowrap`／`pre` 的文字逐個 cluster 走（第 2 段量到斷行 3.1%、量內容寬度 3.4% 的 cluster，逐個走的裡面最多的）。
 
@@ -723,7 +726,7 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 | `japanese-kokoro-insert`、`latin-ebook`（ms） | 23.5、52.8 | 23.2、52.9 | −1.3%、+0.2% |
 | `character_fallback` | 4.4（4.0–5.0） | 4.7（4.2–5.1） | +6.8%（這頁每次差很多） |
 
-## 第 4 段做完時的檢查（2026-12-07）
+### 第 4 段做完時的檢查（2026-12-07）
 
 4a、P1–P5、4b 都做完之後跑一次（`be49f7b7`）：`cargo fmt --check` 乾淨；`cargo clippy --workspace --all-targets -- -D warnings` 乾淨；`cargo test --workspace` 63 個 binary、6342 個測試通過，0 個失敗；`sanity.py` 的七項都過。
 
@@ -746,7 +749,7 @@ Editor-TipTap 第一輪取樣 8 次：量內容寬度從 16.8 變成 25.8 個樣
 
 合計快；只有 `line-layout` 慢 1.7%，沒有達到「每一頁都在雜訊內或更快」。它是各步累積的：4a 把斷行拆成函式時慢 2.5%、標 `#[inline(always)]` 拿回一部分，之後各步在 ±1% 之間（上面各段的表）。算法沒有變慢的地方，是斷行最熱的迴圈的程式碼排列；這頁一行幾千個 cluster 都在同一個 run 裡，對它最敏感。之後動到 `handle_text`／`take_stretch` 的步驟（文字的 item 改成一段樣式）做完時再對 `main` 量這一頁。
 
-## 5a：文字的 item 是一段樣式（2026-12-07）
+### 5a：文字的 item 是一段樣式（2026-12-07）
 
 `0b19adc5`，對 `0bf86f3e`（程式和第 4 段做完時相同）。
 
@@ -789,7 +792,7 @@ Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範
 
 `line-layout` 對 `main`：第 4 段做完時比 `main` 慢 1.7%（「第 4 段做完時的檢查」），那時記了動到 `handle_text`／`take_stretch` 的步驟做完再量。這一步之後（`0b19adc5` 對 `11cde9f4`，5 次）是 1604.8（1601.8–1609.9）→ 1668.2（1664.3–1669.9）runs/s，比 `main` 快 3.9%，範圍不重疊。驗收的「每一頁在雜訊內或更快」現在六頁都成立。
 
-## 5b-1：一片文字的 metrics 是樣式的第一個可用字型的（2026-12-07）
+### 5b-1：一片文字的 metrics 是樣式的第一個可用字型的（2026-12-07）
 
 對 `34ef16e3`。「已決定的事項」第 14 條的第一步：只換 metrics 從哪個字型來，fragment 照舊一個字型一片，讓看得到的改變和 5b-2 的結構改變分開。
 
@@ -830,7 +833,7 @@ Speedometer 上 Editor-TipTap、NewsSite、Perf-Dashboard 各慢 1% 左右，範
 
 peak memory −1.9% 到 +2.3%。
 
-## 5b-2：一個 item 一片 fragment（2026-12-07）
+### 5b-2：一個 item 一片 fragment（2026-12-07）
 
 對 `d2018e35`。「已決定的事項」第 14 條的第二步。
 
@@ -886,7 +889,7 @@ peak memory −0.6% 到 +0.6%。
 - 第一次改（字型一個 run 講一次、`for_each_part` 只有一個呼叫的地方）：都 inline 了，`text_run` 還是多 40% 的指令（226 → 319）：glyph 的迴圈包在一個 run 一圈的迴圈裡，迴圈的狀態留在記憶體。
 - 定下來的寫法（`c47fac5f`）：glyph 照原本的 `for_each_visible_glyph` 讀（整片一個平的迴圈，跨 run 的片也是——glyph 紀錄是一個陣列），字型另外問 `for_each_font_of_visible_glyphs`，整段文字只有一個字型時不讀 glyph。取樣：cycles +0.3%、instructions +0.9%，`text_run` 不在差異裡。建行時每片多問的一次 `stretch`（剩下的是空的）也拿掉。
 
-## 第 7 段開始前：`latin-ebook` 的時間在哪（2026-12-07）
+### 第 7 段開始前：`latin-ebook` 的時間在哪（2026-12-07）
 
 `c47fac5f` 的 `perf` profile（frame pointers），`perf record -e cycles:u -c 1000003 --call-graph fp --user-callchains` 包住只跑這一頁的 blink-perf（多 process，整頁 20 次量測都在裡面），一次，7557 個樣本；renderer 的 main thread 佔 86%，其餘是量測的 Python 和其他 process。下面的百分比是對全部樣本。
 
@@ -912,7 +915,7 @@ peak memory −0.6% 到 +0.6%。
 結論：這一頁慢不是因為沒走字詞快取。和 Chrome 的差距現在是 52.8 對 42.5 ms（1.24 倍；42.5 是 RFC 開始前量的 Chrome），看得出多做的是選字型的 12.3%。
 
 
-## 第 7 段：先用第一個字型 shaping（2026-12-07）
+### 第 7 段：先用第一個字型 shaping（2026-12-07）
 
 對 `c47fac5f`。「已決定的事項」第 17 條。
 
@@ -967,7 +970,7 @@ peak memory −0.6% 到 +0.6%。
 
 `japanese-kokoro-insert` 的取樣（這一步的 `perf` profile，一次，4608 個樣本；約定的每步量測之外多做的，為了看多 shaping 的那一次佔多少）：`font_runs` 佔全部樣本的 22.0%，幾乎都是它問的 `select`（20.9%）：每個缺的 cluster 逐個字型看字元表（`cluster_coverage` 13.2%）。以字為單位那條路上真的在 shaping 的（含多出來的那一次）只有 3.2%，`lacking_units` 0.5%。所以這類頁面下一塊是「缺的部分怎麼找到字型」，不是多出來的那次 shaping（README 的「待決定」第 1 條）。
 
-## 第 7 段：缺的範圍交給別的字型 shaping，試過（2026-12-07）
+### 第 7 段：缺的範圍交給別的字型 shaping，試過（2026-12-07）
 
 「已決定的事項」第 18 條。兩種都寫完、測試都過，量了之後沒有留；下面的時間是 `perf` profile 的 build 只跑那一頁（`one_page.py`，約定的每步量測之外），「之前」是前一步（`3c561892`）。
 
@@ -1013,7 +1016,7 @@ peak memory −0.6% 到 +0.6%。
 
 五個 suite 的幾何平均 1.000。
 
-## 每個字元一格的樣式號碼佔多少（2026-12-07）
+### 每個字元一格的樣式號碼佔多少（2026-12-07）
 
 「已決定的事項」第 18 條同意的取樣：Editor-TipTap 一次（`bench.py speedometer --sample --suites Editor-TipTap`，10 輪、20 個計時的區間），在 `23124260`，每 1,000,000 個 cycle 一個樣本，共 1807 個。函式自己的樣本照 inline 進來的函式分（`perf script --inline`）。
 
@@ -1034,7 +1037,7 @@ peak memory −0.6% 到 +0.6%。
 
 同一次取樣看到的：收合空白（92）和以字為單位的 shaping（90）一樣多。92 個裡 `push_kept_ascii` 34、`Collapsed::push` 19、`kept_ascii` 13、迴圈自己 16；呼叫的來源是 `BoxTree::set_content`，49 個從 `collect_again`、42 個從 `build_block`。
 
-## 第 6 段：交給 shaping 的樣式是範圍（2026-12-07）
+### 第 6 段：交給 shaping 的樣式是範圍（2026-12-07）
 
 「已決定的事項」第 21 條，做法在 README 的第 6 段。
 
@@ -1067,7 +1070,7 @@ peak memory −0.6% 到 +0.6%。
 
 五個 suite 的幾何平均 0.995。和預期一樣在雜訊裡：這一段是結構，不是速度。
 
-## 收合空白：一句拿一次（2026-12-07）
+### 收合空白：一句拿一次（2026-12-07）
 
 「已決定的事項」第 22 條。取樣裡收合空白佔 Editor-TipTap 的 5.1%，其中記 text node 位置的表約 45%：原樣留下的文字是一個字拿一次（`push_kept_ascii`），字之間的空白再各走一次一般的 `push`，兩個都要更新那張表。
 
@@ -1101,7 +1104,7 @@ peak memory −0.6% 到 +0.6%。
 
 五個 suite 的幾何平均 0.995。Editor-TipTap 快 3.1%：取樣時收合空白佔 5.1%，省掉的是其中六成左右。
 
-## 第 8 段：檔案照階段分（2026-12-07）
+### 第 8 段：檔案照階段分（2026-12-07）
 
 「已決定的事項」第 19 條。`layout` 的 `text.rs`（5594 行）和 `inline.rs`（4957 行）搬成 `inline/` 目錄，`text.rs` 留 826 行：
 
@@ -1153,3 +1156,44 @@ peak memory −0.6% 到 +0.6%。
 五個 suite 的幾何平均 1.001。
 
 最後一段做完時（2026-12-07，Linux x86-64）：`cargo test --workspace` 全過，`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通過。
+
+### 整份做完時（2026-12-07）
+
+`word-break` 的規則不改成範圍（「已決定的事項」第 23 條），這份到這裡做完。branch rebase 到 `main`（多了 CSS 的 cascade layer 和 nesting、SharedWorker、CSS Color 4/5 三份的改動；衝突只有顏色的型別改了的三處——`paint` 畫 glyph 和選取的兩處、`layout` 一個測試——和 RFC 索引的這一列）之後：
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`ci.py third-party` 通過。
+- `cargo test --workspace`：和下面的 WPT、Speedometer 接連跑的那一次，`browser` 的 `window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap` 等事件逾時（那個 binary 跑了 32.7 秒，平常 11 秒）；單獨重跑 `cargo test -p browser --test it` 346 個全過。這個測試和文字無關，原因沒有查，其餘的 crate 全過。
+- `test.py reftest`（整套）168 個檢查、0 個非預期。`test.py wpt`（原本的 14 個目錄加 `css/css-color`）34306 個檢查、1 個非預期：`css/css-display/display-contents-button.html` 預期失敗、實際通過。它的預期寫的理由是「沒有 `all` shorthand」，`main` 上已經有了（cascade layer 那一份加的），不是這份造成的；預期的檔案沒有動。
+
+**整套 Speedometer**（`bench.py speedometer`，machopo `0e94d2e5`，Chrome for Testing 152.0.7977.82，各 10 個 iteration）：machopo 合計 774.8 ms、Chrome 670.8 ms，20 個 suite 的比值的幾何平均 1.176（開始前的基準在「開始前的基準（2026-12-06）」）。Editor-TipTap 34.2 對 44.7 ms（0.76 倍）、TodoMVC-Preact-Complex-DOM 14.5 對 11.7、NewsSite-Next 65.4 對 64.8、Perf-Dashboard 48.6 對 45.2。這個數字裡也有 rebase 進來的其他三份的改動。
+
+**兩邊照種類取樣**（`bench.py speedometer --sample --iterations 5` 和 `--sample --browser chrome --iterations 5`，同一天；Chrome 那一側是 Fedora 的 Chromium 的比例乘上 Chrome for Testing 的時間）：
+
+| 種類 | machopo | Chrome | 差 |
+| --- | ---: | ---: | ---: |
+| JS | 310.5 | 245.0 | +65.5 |
+| DOM | 105.8 | 72.4 | +33.4 |
+| bindings | 23.9 | 6.3 | +17.6 |
+| box layout | 74.7 | 58.1 | +16.6 |
+| paint | 55.3 | 39.3 | +16.0 |
+| GC | 29.9 | 15.4 | +14.5 |
+| HTML parse | 16.6 | 15.9 | +0.7 |
+| 文字 | 45.4 | 45.2 | +0.2 |
+| style | 56.4 | 56.8 | −0.4 |
+| V8 API | 15.4 | 18.6 | −3.2 |
+
+文字的 45.4 對 45.2 ms 照 suite 分：
+
+| Suite | machopo | Chrome | 差 |
+| --- | ---: | ---: | ---: |
+| Perf-Dashboard | 7.1 | 3.2 | +3.9 |
+| Charts-chartjs | 4.2 | 1.8 | +2.3 |
+| TodoMVC-Vue | 1.3 | 0.7 | +0.6 |
+| TodoMVC-WebComponents | 0.9 | 0.5 | +0.4 |
+| NewsSite-Next | 4.9 | 4.5 | +0.3 |
+| NewsSite-Nuxt | 3.9 | 3.6 | +0.2 |
+| TodoMVC-jQuery | 0.7 | 1.6 | −0.9 |
+| Editor-TipTap | 12.2 | 19.2 | −6.9 |
+| 其他 12 個 | 各 0.6 到 1.5 | 各 0.6 到 1.3 | 各 ±0.4 以內 |
+
+Editor-TipTap 以外的 19 個 suite 合計 33.2 對 26.0 ms（+6.7）。這份開始時文字是 63 對 45 ms（+18）。machopo 文字最多的函式（自己的時間）：`InlineContent::new` 3.7、`shape_with_line_breaks` 3.4、`Clusters::plain_stretch` 3.1、`fragments_sharing` 2.9、`compute_content_widths` 2.5、`FontRef::table_data` 2.5、`InlineContent::break_lines` 2.0、`try_line` 1.8。`docs/performance-gaps.md` 照這次的結果改寫了「整體」「各類」「每個 suite」和文字的部分。
