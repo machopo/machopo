@@ -147,7 +147,7 @@ struct Run {
 
 /// Every run of `view`'s lines and of its SVG text, in tree order.
 fn runs(view: &BoxFragment) -> Vec<Run> {
-    fn svg(nodes: &[Arc<SvgNode>], out: &mut Vec<Run>) {
+    fn svg(nodes: &[SvgNode], out: &mut Vec<Run>) {
         for node in nodes {
             match &node.kind {
                 SvgNodeKind::Container(children) | SvgNodeKind::Hidden(children) => {

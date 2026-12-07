@@ -7,9 +7,7 @@
 //! The box tree keeps what the descendants are as an [`SvgSource`],
 //! captured when the box is built, and builds it again whole when anything
 //! in it changes; layout makes the [`SvgFragment`] from it once the
-//! `<svg>`'s content box, its viewport, is known, keeping the nodes of the
-//! box's last one where what they were laid out from is the same (Blink's
-//! `LayoutSVG*` objects are each marked for layout). Pre-paint makes the
+//! `<svg>`'s content box, its viewport, is known. Pre-paint makes the
 //! transforms, clips and opacities property nodes, as Chrome does, and
 //! paint draws each shape on its own.
 //!
@@ -465,7 +463,7 @@ pub fn svg_image_fragment(
         inline_lines: Default::default(),
         image: None,
         canvas: false,
-        svg: Some(Arc::new(source).lay_out(size, None, &mut 0)),
+        svg: Some(Arc::new(source.lay_out(size))),
         svg_image: None,
         object_rect: None,
         columns: Vec::new(),
@@ -528,29 +526,13 @@ fn points_of(text: &str) -> Vec<PointF> {
 }
 
 /// An outermost `<svg>`'s content laid out in its content box.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SvgFragment {
     /// From the content's user space to the content box (its origin at
     /// the content box's): the `viewBox` (Blink's
     /// `LayoutSVGRoot::LocalToBorderBoxTransform`).
     pub content_transform: Transform,
-    /// Each its own allocation: the next layout keeps those of what is
-    /// the same in what it is laid out from.
-    pub children: Vec<Arc<SvgNode>>,
-    /// What it was laid out from, in a content box how big.
-    from: (Arc<SvgSource>, SizeF),
-}
-
-/// What was laid out, whatever from.
-impl PartialEq for SvgFragment {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            content_transform,
-            children,
-            from: _,
-        } = self;
-        *content_transform == other.content_transform && *children == other.children
-    }
+    pub children: Vec<SvgNode>,
 }
 
 /// One drawn SVG element (a `LayoutSVGModelObject`).
@@ -577,11 +559,11 @@ pub struct SvgNode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SvgNodeKind {
     /// `<g>`, `<a>`, a nested `<svg>`: its children, in paint order.
-    Container(Vec<Arc<SvgNode>>),
+    Container(Vec<SvgNode>),
     /// `<defs>`, a `<symbol>` in the document, a `<g>` with `display:
     /// none`: its children, laid out for their geometry (`getBBox()`,
     /// `getCTM()`), not drawn or hit.
-    Hidden(Vec<Arc<SvgNode>>),
+    Hidden(Vec<SvgNode>),
     Shape(SvgShape),
     Text(SvgText),
 }
@@ -613,253 +595,89 @@ pub struct SvgShape {
     pub stroke_server: Option<SvgPaintServer>,
 }
 
-impl SvgNode {
-    /// A container's children, drawn or not; none for the others.
-    fn children(&self) -> &[Arc<SvgNode>] {
-        match &self.kind {
-            SvgNodeKind::Container(children) | SvgNodeKind::Hidden(children) => children,
-            SvgNodeKind::Shape(_) | SvgNodeKind::Text(_) => &[],
-        }
-    }
-}
-
-/// The last layout's nodes of a list of children, each with what it was
-/// laid out from, all laid out in what the list is laid out in now.
-#[derive(Clone, Copy)]
-struct Last<'a> {
-    sources: &'a [SourceNode],
-    nodes: &'a [Arc<SvgNode>],
-}
-
-impl<'a> Last<'a> {
-    /// The node at place `i`, if there was one: what is the same there is
-    /// kept, so an element put in or taken out lays out those after it.
-    fn at(self, i: usize) -> Option<(&'a SourceNode, &'a Arc<SvgNode>)> {
-        Some((self.sources.get(i)?, self.nodes.get(i)?))
-    }
-}
-
-/// A `<use>`'s `width` and `height`, for the `<svg>` or `<symbol>` it
-/// draws.
-type SizedBy = Option<(Option<LengthPercentage>, Option<LengthPercentage>)>;
-
 impl SvgSource {
-    /// The content laid out in a content box `size` big. `last` is its
-    /// last layout: the nodes of what is the same in what both are laid
-    /// out from are kept (Blink lays out the `LayoutSVG*` objects marked
-    /// for it and leaves the rest); `laid_out` counts the others.
-    pub(crate) fn lay_out(
-        self: &Arc<Self>,
-        size: SizeF,
-        last: Option<&Arc<SvgFragment>>,
-        laid_out: &mut usize,
-    ) -> Arc<SvgFragment> {
-        if let Some(last) = last
-            && Arc::ptr_eq(&last.from.0, self)
-            && last.from.1 == size
-        {
-            return last.clone();
-        }
-        let fragment = self.lay_out_keeping(size, last.map(|last| &**last), laid_out);
-        #[cfg(debug_assertions)]
-        if last.is_some() {
-            assert!(
-                fragment == self.lay_out_keeping(size, None, &mut 0),
-                "an svg's content laid out keeping its last layout's nodes is as laid out whole"
-            );
-        }
-        Arc::new(fragment)
-    }
-
-    fn lay_out_keeping(
-        self: &Arc<Self>,
-        size: SizeF,
-        last: Option<&SvgFragment>,
-        laid_out: &mut usize,
-    ) -> SvgFragment {
-        let from = (self.clone(), size);
+    /// The content laid out in a content box `size` big.
+    pub(crate) fn lay_out(&self, size: SizeF) -> SvgFragment {
         if self.viewport.disabled {
             return SvgFragment {
                 content_transform: Transform::IDENTITY,
                 children: Vec::new(),
-                from,
             };
         }
         let reference = self.viewport.reference(size);
-        let last = last.and_then(|last| {
-            let (source, size) = &last.from;
-            // Laid out in the same viewport (one that drew nothing left
-            // no nodes).
-            (source.viewport.reference(*size) == reference).then_some(Last {
-                sources: &source.children,
-                nodes: &last.children,
-            })
-        });
         SvgFragment {
             content_transform: self.viewport.transform(size),
-            children: lay_out_each(&self.children, reference, None, last, laid_out),
-            from,
+            children: self
+                .children
+                .iter()
+                .map(|child| child.lay_out(reference, None))
+                .collect(),
         }
     }
-}
-
-/// Each of `sources` laid out in `viewport`, `sized_by` a `<use>`.
-fn lay_out_each(
-    sources: &[SourceNode],
-    viewport: SizeF,
-    sized_by: SizedBy,
-    last: Option<Last<'_>>,
-    laid_out: &mut usize,
-) -> Vec<Arc<SvgNode>> {
-    sources
-        .iter()
-        .enumerate()
-        .map(|(i, source)| {
-            let last = last.and_then(|last| last.at(i));
-            source.lay_out(viewport, sized_by, last, laid_out)
-        })
-        .collect()
 }
 
 impl SourceNode {
-    /// Whether it is as `other` but for what is in it.
-    fn same_but_children(&self, other: &Self) -> bool {
-        let Self {
-            node,
-            style,
-            kind,
-            children: _,
-            servers,
-            clip,
-        } = self;
-        // Its style by its address: an element styled again to what it
-        // had keeps the style it had.
-        *node == other.node
-            && Arc::ptr_eq(style, &other.style)
-            && *kind == other.kind
-            && *servers == other.servers
-            && *clip == other.clip
-    }
-
-    /// A nested `<svg>`'s or a drawn `<symbol>`'s viewport in the one it
-    /// is in: `width` and `height` are `auto` as 100%; a `<use>`'s win
-    /// where they aren't.
-    fn nested_rect(&self, viewport: SizeF, sized_by: SizedBy) -> RectF {
-        let style = &self.style;
-        let units = Units { viewport };
-        let size_of = |size: Size, used: Option<LengthPercentage>, base: f32| match used
-            .or(size.length_percentage())
-        {
-            Some(lp) => units.resolve(lp, base).max(0.0),
-            None => base,
-        };
-        RectF::new(
-            units.x(style.svg_non_inherited.x),
-            units.y(style.svg_non_inherited.y),
-            size_of(
-                style.box_data.width,
-                sized_by.and_then(|(w, _)| w),
-                viewport.width,
-            ),
-            size_of(
-                style.box_data.height,
-                sized_by.and_then(|(_, h)| h),
-                viewport.height,
-            ),
-        )
-    }
-
-    /// What its children are laid out in, itself laid out in `viewport`,
-    /// `sized_by` a `<use>`: `None` where none are (a shape, a text, a
-    /// viewport that draws nothing).
-    fn below(&self, viewport: SizeF, sized_by: SizedBy) -> Option<(SizeF, SizedBy)> {
-        match &self.kind {
-            SourceKind::Group | SourceKind::Hidden => Some((viewport, None)),
-            SourceKind::Use(width, height) => Some((viewport, Some((*width, *height)))),
-            SourceKind::Svg(nested) | SourceKind::Symbol(nested) => {
-                let rect = self.nested_rect(viewport, sized_by);
-                (!nested.disabled && rect.width > 0.0 && rect.height > 0.0)
-                    .then(|| (nested.reference(rect.size()), None))
-            }
-            SourceKind::Text(_)
-            | SourceKind::Rect
-            | SourceKind::Circle
-            | SourceKind::Ellipse
-            | SourceKind::Line(_)
-            | SourceKind::Poly { .. }
-            | SourceKind::Path => None,
-        }
-    }
-
     /// Laid out in a viewport whose lengths' percentages are of
     /// `viewport`; an `<svg>` or `<symbol>` a `<use>` draws takes its
     /// `width` and `height` where they aren't `auto` (`sized_by`).
-    /// `last` is what was at its place in the last layout, laid out in
-    /// the same: its node is this one's if they are laid out from the
-    /// same, and so are their children's.
     fn lay_out(
         &self,
         viewport: SizeF,
-        sized_by: SizedBy,
-        last: Option<(&SourceNode, &Arc<SvgNode>)>,
-        laid_out: &mut usize,
-    ) -> Arc<SvgNode> {
-        let below = self.below(viewport, sized_by);
-        let children = match below {
-            Some((below_viewport, below_sized_by)) => {
-                // Its children's last nodes, if they were laid out in
-                // what these are: found as these', the node at its place
-                // having been laid out in what this one is.
-                let last = last.and_then(|(source, node)| {
-                    (source.below(viewport, sized_by) == below).then_some(Last {
-                        sources: &source.children,
-                        nodes: node.children(),
-                    })
-                });
-                lay_out_each(
-                    &self.children,
-                    below_viewport,
-                    below_sized_by,
-                    last,
-                    laid_out,
-                )
-            }
-            None => Vec::new(),
-        };
-        if let Some((source, node)) = last
-            && self.same_but_children(source)
-            && node.children().len() == children.len()
-            && node
-                .children()
-                .iter()
-                .zip(&children)
-                .all(|(last, child)| Arc::ptr_eq(last, child))
-        {
-            return node.clone();
-        }
-        *laid_out = laid_out.wrapping_add(1);
+        sized_by: Option<(Option<LengthPercentage>, Option<LengthPercentage>)>,
+    ) -> SvgNode {
         let style = &self.style;
         let units = Units { viewport };
         let mut clip = None;
         let mut content_transform = Transform::IDENTITY;
         let kind = match &self.kind {
-            SourceKind::Group => SvgNodeKind::Container(children),
-            SourceKind::Hidden => SvgNodeKind::Hidden(children),
+            SourceKind::Group => SvgNodeKind::Container(self.lay_out_children(viewport)),
+            SourceKind::Hidden => SvgNodeKind::Hidden(self.lay_out_children(viewport)),
             // Placed at its `x` and `y`, after its own `transform`.
-            SourceKind::Use(..) => {
+            SourceKind::Use(width, height) => {
                 content_transform = Transform::translate(
                     units.x(style.svg_non_inherited.x),
                     units.y(style.svg_non_inherited.y),
                 );
-                SvgNodeKind::Container(children)
+                SvgNodeKind::Container(
+                    self.children
+                        .iter()
+                        .map(|child| child.lay_out(viewport, Some((*width, *height))))
+                        .collect(),
+                )
             }
             SourceKind::Svg(nested) | SourceKind::Symbol(nested) => {
-                let rect = self.nested_rect(viewport, sized_by);
+                // `width` and `height` are `auto` as 100%; a `<use>`'s
+                // win where they aren't.
+                let size_of = |size: Size, used: Option<LengthPercentage>, base: f32| match used
+                    .or(size.length_percentage())
+                {
+                    Some(lp) => units.resolve(lp, base).max(0.0),
+                    None => base,
+                };
+                let rect = RectF::new(
+                    units.x(style.svg_non_inherited.x),
+                    units.y(style.svg_non_inherited.y),
+                    size_of(
+                        style.box_data.width,
+                        sized_by.and_then(|(w, _)| w),
+                        viewport.width,
+                    ),
+                    size_of(
+                        style.box_data.height,
+                        sized_by.and_then(|(_, h)| h),
+                        viewport.height,
+                    ),
+                );
                 if style.overflow_x != Overflow::Visible {
                     clip = Some(rect);
                 }
                 content_transform =
                     Transform::translate(rect.x, rect.y).then(&nested.transform(rect.size()));
+                let children = if nested.disabled || rect.width <= 0.0 || rect.height <= 0.0 {
+                    Vec::new()
+                } else {
+                    self.lay_out_children(nested.reference(rect.size()))
+                };
                 SvgNodeKind::Container(children)
             }
             SourceKind::Text(text) => SvgNodeKind::Text(text.lay_out(viewport)),
@@ -922,7 +740,14 @@ impl SourceNode {
                 viewport,
             ),
         };
-        Arc::new(node)
+        node
+    }
+
+    fn lay_out_children(&self, viewport: SizeF) -> Vec<SvgNode> {
+        self.children
+            .iter()
+            .map(|child| child.lay_out(viewport, None))
+            .collect()
     }
 }
 
@@ -1054,7 +879,7 @@ impl ClipSource {
             .shapes
             .iter()
             .filter_map(|shape| {
-                let node = shape.lay_out(units, None, None, &mut 0);
+                let node = shape.lay_out(units, None);
                 let SvgNodeKind::Shape(laid) = &node.kind else {
                     return None;
                 };

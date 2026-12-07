@@ -122,9 +122,7 @@ impl PrePaint {
             state.effect =
                 self.effect_node(key(NodeRole::SvgEffect), state, node.style.opacity, filter);
         }
-        let epoch = self.epoch;
-        Arc::make_mut(&mut self.svg_states)
-            .insert(node as *const SvgNode, crate::SvgState { state, epoch });
+        Arc::make_mut(&mut self.svg_states).insert(node as *const SvgNode, state);
         let SvgNodeKind::Container(children) = &node.kind else {
             return;
         };
@@ -169,7 +167,7 @@ impl Painter<'_> {
     /// regions don't need: an empty rect), before its children.
     fn svg_node(&mut self, node: &SvgNode, scroll: Option<ScrollNodeId>) {
         let pre = self.pre;
-        let state = || pre.svg_state(node);
+        let state = || pre.svg_states[&(node as *const SvgNode)];
         // A character's too: the `<text>`'s.
         let wheel = node.style.inside_blocking_wheel_event_handler;
         match &node.kind {
@@ -199,7 +197,7 @@ impl Painter<'_> {
         if node.style.rare.outline_style.is_drawn()
             && let Some(rect) = outline_rect(node)
         {
-            let state = self.pre.svg_state(node);
+            let state = self.pre.svg_states[&(node as *const SvgNode)];
             self.outline(
                 Some(node.node),
                 &node.style,
@@ -213,7 +211,7 @@ impl Painter<'_> {
     /// Each run's glyphs filled, then stroked (`SVGInlineTextBoxPainter`),
     /// as a shape's are.
     fn svg_text(&mut self, node: &SvgNode, text: &SvgText) {
-        let state = self.pre.svg_state(node);
+        let state = self.pre.svg_states[&(node as *const SvgNode)];
         for run in &text.runs {
             let style = &run.style;
             if !style.is_visible() || run.glyphs.is_empty() {
@@ -284,7 +282,7 @@ impl Painter<'_> {
         if !style.is_visible() {
             return;
         }
-        let state = self.pre.svg_state(node);
+        let state = self.pre.svg_states[&(node as *const SvgNode)];
         let Some(bounds) = path.bounds() else {
             return;
         };

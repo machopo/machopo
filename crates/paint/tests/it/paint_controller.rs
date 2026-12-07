@@ -9,7 +9,6 @@ use std::sync::Arc;
 use dom::{Cx, NodeRef, TargetRef, names};
 use gfx::{ImageData, RectF, Size, SizeF};
 use gfx::{NodeId, svg::SvgNaturalSize};
-use layout::BoxFragment;
 use paint::{PaintArtifact, PaintController, PaintedLayer};
 
 use crate::page::{self, find};
@@ -734,71 +733,6 @@ fn a_gone_boxs_nodes_and_svg_states_are_let_go_of() {
     assert_eq!(full, 1);
     page.change(|cx, document| cx.remove(find(cx, document, "gone")));
     assert_eq!(page.pre.as_ref().unwrap().trees.scroll_nodes().count(), 0);
-}
-
-/// An `<svg>`'s content laid out again keeps the nodes of what is the same
-/// in it, so the box's last fragment and its new one hold some of the same
-/// nodes. The last one let go of after the new one was walked leaves the
-/// states the walk gave those: here the new one is moved, by hand, into a
-/// box walked before the one that held the last. (Debug builds check the
-/// states left are those of a pre-paint from scratch.)
-#[test]
-fn an_svgs_last_fragment_let_go_of_leaves_the_states_of_the_nodes_it_shares() {
-    fn svg_link(fragment: &BoxFragment) -> Option<layout::FragmentLink> {
-        fragment.children.iter().find_map(|child| {
-            if child.fragment.svg.is_some() {
-                return Some(child.clone());
-            }
-            svg_link(&child.fragment)
-        })
-    }
-    /// `fragment` and all in it made again, each as `change` leaves it.
-    fn made_again(
-        fragment: &Arc<BoxFragment>,
-        change: &impl Fn(&mut BoxFragment),
-    ) -> Arc<BoxFragment> {
-        let mut new = BoxFragment::clone(fragment);
-        for child in &mut new.children {
-            child.fragment = made_again(&child.fragment, change);
-        }
-        change(&mut new);
-        Arc::new(new)
-    }
-    let pre_paint = |view: &Arc<BoxFragment>, previous| {
-        paint::pre_paint_frame_tree(
-            view,
-            &Default::default(),
-            &Default::default(),
-            &Default::default(),
-            1.0,
-            gfx::PointF::new(0.0, 0.0),
-            previous,
-        )
-    };
-    let mut page = page::Page::new(
-        "<style>html, body { margin: 0 }</style>\
-         <div id=first style='width: 20px; height: 20px'></div>\
-         <div id=second><svg width=10 height=10 style='display: block'>\
-         <rect id=a width=5 height=5 /><rect id=b x=5 width=5 height=5 /></svg></div>",
-    );
-    page.update();
-    let before = page.lay_out(VIEWPORT);
-    let pre = pre_paint(&before, None);
-    page.change(|cx, document| cx.set_attribute(find(cx, document, "b"), "x", "6"));
-    let after = page.lay_out(VIEWPORT);
-    let (last, new) = (svg_link(&before).unwrap(), svg_link(&after).unwrap());
-    let nodes = |link: &layout::FragmentLink| link.fragment.svg.as_ref().unwrap().children.clone();
-    assert!(Arc::ptr_eq(&nodes(&last)[0], &nodes(&new)[0]));
-    assert!(!Arc::ptr_eq(&nodes(&last)[1], &nodes(&new)[1]));
-    let (first, second) = (page.id("first"), page.id("second"));
-    let moved = made_again(&after, &|fragment| {
-        if fragment.node == Some(second) {
-            fragment.children.clear();
-        } else if fragment.node == Some(first) {
-            fragment.children.push(new.clone());
-        }
-    });
-    pre_paint(&moved, Some(pre));
 }
 
 /// A stacking context nothing in which changed takes all its items from

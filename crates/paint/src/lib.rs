@@ -308,7 +308,7 @@ pub struct PrePaint {
     /// under (its own transform and opacity), by its node's address in
     /// the fragment tree (a `<use>`'s copies are each drawn as the `<use>`,
     /// so its element doesn't tell them apart).
-    pub(crate) svg_states: Arc<rustc_hash::FxHashMap<*const layout::SvgNode, SvgState>>,
+    pub(crate) svg_states: Arc<rustc_hash::FxHashMap<*const layout::SvgNode, PropertyTreeState>>,
     /// The effect each out-of-flow box is under, by its fragment's address:
     /// that of the box's parent's children, where its parent places it in
     /// tree order, set as the parent is walked (before the box, its
@@ -339,16 +339,6 @@ pub struct PrePaint {
     walking: Vec<NodePlace>,
     /// How many fragments the walk went to (for tests).
     walked: usize,
-}
-
-/// What an SVG node is painted under, and the pre-paint that walked it
-/// last: a node is in a content's next layout too where nothing it is
-/// laid out from changed, so letting go of the last fragment leaves what
-/// this pre-paint walked.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SvgState {
-    pub(crate) state: PropertyTreeState,
-    epoch: u64,
 }
 
 /// What pre-paint found of a fragment, and what it was found with: the same
@@ -409,11 +399,6 @@ impl EmbeddedFrame {
 }
 
 impl PrePaint {
-    /// What SVG node `node` is painted under: one of a content walked.
-    pub(crate) fn svg_state(&self, node: &layout::SvgNode) -> PropertyTreeState {
-        self.svg_states[&(node as *const layout::SvgNode)].state
-    }
-
     /// How many fragments this pre-paint walked: those of the last left as
     /// they were aren't. For tests.
     pub fn walked_for_testing(&self) -> usize {
@@ -827,25 +812,17 @@ impl PrePaint {
         }
         if let Some(svg) = record.fragment.as_ref().and_then(|f| f.svg.as_ref()) {
             fn forget(
-                states: &mut rustc_hash::FxHashMap<*const layout::SvgNode, SvgState>,
-                nodes: &[Arc<layout::SvgNode>],
-                epoch: u64,
+                states: &mut rustc_hash::FxHashMap<*const layout::SvgNode, PropertyTreeState>,
+                nodes: &[layout::SvgNode],
             ) {
                 for node in nodes {
-                    let address = Arc::as_ptr(node);
-                    if states.get(&address).is_some_and(|kept| kept.epoch != epoch) {
-                        states.remove(&address);
-                    }
+                    states.remove(&(node as *const layout::SvgNode));
                     if let layout::SvgNodeKind::Container(children) = &node.kind {
-                        forget(states, children, epoch);
+                        forget(states, children);
                     }
                 }
             }
-            forget(
-                Arc::make_mut(&mut self.svg_states),
-                &svg.children,
-                self.epoch,
-            );
+            forget(Arc::make_mut(&mut self.svg_states), &svg.children);
         }
         true
     }
@@ -1117,10 +1094,10 @@ impl PrePaint {
             other.svg_states.len(),
             "SVG elements"
         );
-        for (node, kept) in self.svg_states.iter() {
+        for (node, state) in self.svg_states.iter() {
             assert_eq!(
-                self.resolve(&to_root, kept.state),
-                other.resolve(&other_to_root, other.svg_states[node].state)
+                self.resolve(&to_root, *state),
+                other.resolve(&other_to_root, other.svg_states[node])
             );
         }
         assert_eq!(

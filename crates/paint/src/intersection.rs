@@ -263,12 +263,7 @@ impl Walk<'_> {
         node: &SvgNode,
         frame: Option<NodeId>,
     ) -> Vec<(RectF, PropertyTreeState)> {
-        let Some(state) = self
-            .pre
-            .svg_states
-            .get(&(node as *const SvgNode))
-            .map(|kept| kept.state)
-        else {
+        let Some(&state) = self.pre.svg_states.get(&(node as *const SvgNode)) else {
             return Vec::new();
         };
         let boxes = match &node.kind {

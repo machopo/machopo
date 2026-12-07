@@ -65,10 +65,10 @@ impl Laid {
 
     /// The node of the SVG element with `id` in the content of `svg`.
     fn svg_node(&self, svg: &str, id: &str) -> SvgNode {
-        fn find(nodes: &[Arc<SvgNode>], want: NodeId) -> Option<SvgNode> {
+        fn find(nodes: &[SvgNode], want: NodeId) -> Option<SvgNode> {
             nodes.iter().find_map(|n| {
                 if n.node == want {
-                    return Some(SvgNode::clone(n));
+                    return Some(n.clone());
                 }
                 match &n.kind {
                     SvgNodeKind::Container(children) | SvgNodeKind::Hidden(children) => {
@@ -559,7 +559,7 @@ fn drawn_by_use(use_node: &SvgNode) -> &SvgNode {
     &children[0]
 }
 
-fn children(node: &SvgNode) -> &[Arc<SvgNode>] {
+fn children(node: &SvgNode) -> &[SvgNode] {
     match &node.kind {
         SvgNodeKind::Container(children) | SvgNodeKind::Hidden(children) => children,
         SvgNodeKind::Shape(_) | SvgNodeKind::Text(_) => panic!("not a container"),
@@ -673,7 +673,7 @@ fn a_switch_draws_its_first_child_whose_conditions_hold() {
          <rect id=feature requiredFeatures='http://www.w3.org/TR/SVG11/feature#Shape' width=1 height=1 />\
          </svg>"
     ));
-    let ids = |nodes: &[Arc<SvgNode>]| -> Vec<String> {
+    let ids = |nodes: &[SvgNode]| -> Vec<String> {
         nodes.iter().map(|n| laid.ids[&n.node].clone()).collect()
     };
     assert_eq!(ids(children(&laid.svg_node("s", "sw"))), ["gb"]);

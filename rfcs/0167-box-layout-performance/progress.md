@@ -9,7 +9,7 @@
 | 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
 | 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
 | 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
-| 4. SVG 的子樹（量了再決定留不留） | ✅ | 2026-12-07 |
+| 4. SVG 的子樹 | 不採用（做完量過，程式還原；做過的那一版是 `f6af2a4f`） | 2026-12-07 |
 | 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
 
 ## 驗收
@@ -21,10 +21,6 @@
 | debug build 的交叉檢查：容許捨入、抓得到漏掉的盒子 | `cargo test -p layout --lib reach_tests` |
 | fragment 的子節點的順序和 out-of-flow 盒子的位置：float 在 in-flow 之後且不算進位置、直接在 table 裡的 column 沒有 fragment、每個 out-of-flow 盒子的 parent 都拿到它的新 fragment | `cargo test -p layout --test it update::each_out_of_flow_boxs_parent_has_its_new_fragment update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children tables::columns_give_widths` |
 | range 的 thumb 在它的值的位置上，只沿著 track 移動 | `cargo test -p layout --test it form_controls::a_ranges_thumb_is_at_its_value_along_the_track`；`cargo test -p paint --test it theme::` |
-| `<svg>` 的內容重排時沿用上一次的節點：只重排變了的節點和它的祖先；容器自己的屬性變了不動子節點；尾端加減不動前面的、前面插入重排後面的；換了元素不沿用；viewport 變了全部重排 | `cargo test -p layout --test it update::a_changed_svg_keeps_the_nodes_of_what_is_the_same` |
-| 節點的來源除了樣式以外的部分（不是 property 的屬性、漸層、`<clipPath>`）變了，只重排那個節點 | `cargo test -p layout --test it update::an_svg_node_is_laid_out_again_with_what_it_is_laid_out_from` |
-| 有 `viewBox` 的 `<svg>` 改變大小只換內容的變換；盒子重排成同樣大小時整個沿用；巢狀的 `<svg>` 和 `<use>` 畫的東西在 viewport 一樣大時沿用 | `cargo test -p layout --test it update::a_resized_svg update::an_svg_laid_out_again update::a_nested_viewports` |
-| pre-paint 放掉 `<svg>` 的上一個 fragment 時，留著和新的 fragment 共用的節點的狀態 | `cargo test -p paint --test it paint_controller::an_svgs_last_fragment_let_go_of_leaves_the_states_of_the_nodes_it_shares` |
 
 ## 做過的檢查
 
@@ -179,9 +175,9 @@ Linux x86_64（Fedora 45）。做過的一版和不採用的理由在 `README.md
 
 `place_slider_thumbs` 還原成第 2 段的樣子（「已決定的事項」第 7 條），`form_controls::a_ranges_thumb_is_at_its_value_along_the_track` 留著。`mutants-3.toml` 改成對還原後的程式，5 條都抓到（比例不乘、track 的空間不扣尾端的內距、thumb 不算尾端的 margin、不放 thumb、垂直方向也照水平的量移動）。上面第 3 段記的量測是還原前那一版的。
 
-### 第 4 段：SVG 的子樹（2026-12-07）
+### 第 4 段：SVG 的子樹（2026-12-07，不採用）
 
-Linux x86_64（Fedora 45）。做法在 `README.md` 的第 4 段。
+Linux x86_64（Fedora 45）。做過的那一版（`f6af2a4f`）和不採用的理由在 `README.md` 的第 4 段；量完之後程式還原，下面的測試和 `mutants-4.toml` 跟著拿掉，記錄留著。
 
 **新的測試**：`layout` 的 `update::a_changed_svg_keeps_the_nodes_of_what_is_the_same`、`an_svg_node_is_laid_out_again_with_what_it_is_laid_out_from`、`a_resized_svg_with_a_view_box_keeps_its_nodes`、`an_svg_laid_out_again_as_big_has_the_content_it_had`、`a_nested_viewports_content_is_kept_while_the_viewport_is_as_big`（看的是哪些節點是上一次的那一個，和排了幾個：`LayoutUpdate::svg_nodes_laid_out`；每一步照舊和從頭建的樹比對）；`paint` 的 `paint_controller::an_svgs_last_fragment_let_go_of_leaves_the_states_of_the_nodes_it_shares`。
 

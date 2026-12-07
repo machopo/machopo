@@ -10,8 +10,6 @@
 //! nothing, but its ancestors' do, as in Blink, which walks the elements
 //! and takes each one's transform from its layout object if it has one.
 
-use std::sync::Arc;
-
 use gfx::{NodeId, Path, PointF, RectF, SvgGeometry, SvgTextChar, Transform};
 
 use crate::geometry::{Mapping, ScrollOffsets, box_to_viewport};
@@ -206,7 +204,7 @@ fn geometry_of(found: Found<'_, '_, '_>, element: SvgElement<'_, '_>) -> SvgGeom
 #[derive(Clone, Copy)]
 enum Laid<'a> {
     /// The outermost `<svg>`, its content.
-    Root(&'a [Arc<SvgNode>]),
+    Root(&'a [SvgNode]),
     Node(&'a SvgNode),
     /// A `<tspan>` or an `<a>` in a `<text>`, which lays them out.
     InText(&'a SvgText),
@@ -252,7 +250,7 @@ pub(crate) fn own_bbox(node: &SvgNode, is_use: bool) -> Option<RectF> {
 /// a shape with no area, an empty container or text, and a hidden container
 /// don't count; one with no width or height does, and visibility doesn't
 /// matter.
-fn union_in(children: &[Arc<SvgNode>]) -> Option<RectF> {
+fn union_in(children: &[SvgNode]) -> Option<RectF> {
     children
         .iter()
         .filter_map(|child| {
