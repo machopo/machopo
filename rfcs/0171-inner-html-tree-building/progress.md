@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
-| 2. 屬性的存法：每個元素一個屬性物件 | 實作和測試做完，等量測 | |
+| 2. 屬性的存法：每個元素一個屬性物件 | 實作、測試、量測做完，留不留等決定 | |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
 
@@ -148,3 +148,44 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 | 元素留著的 `Attr`：任何一個都算這個屬性的（找的時候、拿下來的時候各 1 條） | 抓到 |
 | `setAttributeNode`：換掉時不改名稱、不改值、被換掉的沒有拿下來、換上的沒有記元素、沒有留著；加在最後時沒有記元素、沒有留著（7 條） | 抓到（`an_attr_put_on_an_element_is_its_attribute`、`an_attr_put_in_place_of_another_brings_its_prefix`） |
 | `removeAttributeNode` 移除第一個屬性；`Attr` 的 clone 沒有值（2 條） | 抓到 |
+
+### 第 2 段的量測（2026-12-08，Linux）
+
+量法和第 1 段一樣，對這一段之前的 `f3948239`（程式和 `4c2eafd9` 一樣）。計時量了三次（第三次是下面的實驗版本），取樣兩次。
+
+| | 之前 | 之後 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms），第一次 | 100.5 | 96.4 | −4.1% |
+| TodoMVC-jQuery（ms），第二次 | 107.5 | 101.8 | −5.3% |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（ms），第一次 | 37.8 | 37.9 | +0.3% |
+| Complex-DOM（ms），第二次 | 39.4 | 39.9 | +1.4% |
+| `parser/innerHTML-setter.html`（runs/s） | 13516 | 13454 | −0.5% |
+| `parser/innerHTML-setter-siblings.html`（runs/s） | 59693 | 59969 | +0.5% |
+| `parser/tiny-innerHTML.html`（runs/s） | 73.0 | 71.3 | −2.3% |
+| `innerHTML` 底下，cycle 的樣本 | 7904 | 7774 | −1.6% |
+| `innerHTML` 底下，指令的樣本 | 35433 | 34056 | −3.9% |
+| 　`create_html_element_with_attributes`，cycle | 2187 | 2012 | −8.0% |
+| 　`create_html_element_with_attributes`，指令 | 7951 | 6642 | −16.5% |
+| 兩個 suite 全部的 cycle 樣本 | 19575 | 19397 | −0.9% |
+| 兩個 suite 全部的指令樣本 | 69341 | 66936 | −3.5% |
+| Complex-DOM 的 renderer 的 peak 記憶體，第一次 | 319 MB | 385 MB | +21% |
+| Complex-DOM 的 renderer 的 peak 記憶體，第二次 | 324 MB | 337 MB | +4% |
+| jQuery 的 renderer 的 peak 記憶體，第一次／第二次 | 371／367 MB | 380／364 MB | 沒有差 |
+
+看到的三件事：
+
+1. **指令少了，cycle 沒有跟著少。** 指令兩次取樣都少 3.8–3.9%（`HeapVector::new_in` 的 1041 個樣本沒了，屬性的 `alloc_at` 534 → 362，`attribute_changed` 1985 → 1407），cycle 一次 −1.6%、一次 +2.9%（實驗版本的那次），在雜訊裡；IPC 從 3.67 掉到 3.58。`intern_value` 的指令沒變（1246 → 1448、1336 → 1339）但 cycle 多了（310 → 469、336 → 583），新的 `push_attribute` 192–275 個 cycle，allocator 的 `_mi_page_malloc_zero` 多 40–60 個。也就是省掉的配置，被寫進一般 allocator 給的那一塊（不是 GC heap 裡連續配出來的）時的等待吃掉大半。換算成每 5 個 iteration 的樣本數，1299 沒有可見的變化。
+2. **jQuery 的時間三次都少 3–5%**，每一輪都少；Complex-DOM 和 blink-perf 的三頁持平。時間少得比 cycle 的樣本多，原因沒有查出來。
+3. **回報給 V8 的 DOM 大小變小了。** slot 在 GC heap 外面，`Dom::used_bytes` 只算 heap 裡的物件，原本每個屬性一個物件有算、現在沒有。取樣裡不是配置失敗觸發的 `Heap::CollectGarbage` 從 37 個樣本變成 0，`sweep_at_safepoint` 從 75 變成 1。
+
+**實驗（沒有 commit，patch 留在本機）**：把活著的 slot 的 bytes 加回 `used_bytes` 和 `counted_bytes`（thread-local 的計數，建的時候加、finalizer 減）。
+
+| | 這一段之前 | 實驗版本 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms） | 99.3 | 96.2 | −3.2% |
+| Complex-DOM（ms） | 38.1 | 37.9 | −0.5% |
+| Complex-DOM 的 renderer 的 peak 記憶體 | 316 MB | 373 MB | +18% |
+| `innerHTML` 底下，cycle／指令的樣本 | 7681／35467 | 7902／34109 | +2.9%／−3.8% |
+| `Heap::CollectGarbage`／`sweep_at_safepoint` 的 cycle 樣本 | 15／83 | 22／102 | GC 的次數回來了 |
+
+對已經 commit 的第 2 段，實驗版本是 jQuery −0.6%、Complex-DOM +1.6%（雜訊裡），Complex-DOM 的 renderer 339 → 322 MB。所以時間少的那 3–5% 不是少跑 GC 換來的；Complex-DOM 的 peak 記憶體比較高（這一段之前五次量到 316–329 MB，之後五次是 322、337、339、373、385 MB）也不是回報的大小造成的，原因還沒有查出來。
