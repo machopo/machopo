@@ -1639,7 +1639,7 @@ impl FrameView {
             node: viewport_scroll,
             origin: layout::document_origin(&fragment),
         });
-        self.scroll.clamp(&fragment);
+        self.scroll.clamp(box_tree, &fragment);
         self.scroll
             .set_sticky(layout::StickyPositions::new(&fragment, viewport));
         // What the user was reading stays where it was: the compositor
@@ -1654,7 +1654,7 @@ impl FrameView {
                 device_scale_factor,
             )
         {
-            self.scroll.clamp(&fragment);
+            self.scroll.clamp(box_tree, &fragment);
             self.scrolled_by_script = true;
         }
         if self

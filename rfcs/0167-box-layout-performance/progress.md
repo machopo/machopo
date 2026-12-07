@@ -1,7 +1,6 @@
 # RFC 0167 的進度：box layout 的效能
 
 開始日期：2026-12-07。
-完成日期：2026-12-07（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
@@ -12,6 +11,7 @@
 | 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
 | 4. SVG 的子樹 | 不採用（做完量過，程式還原；做過的那一版是 `f6af2a4f`） | 2026-12-07 |
 | 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
+| 6. layout 之後只查捲動過的容器（收尾時加的） | 🚧 做完，量了再決定留不留 | |
 
 ## 驗收
 
@@ -22,6 +22,7 @@
 | debug build 的交叉檢查：容許捨入、抓得到漏掉的盒子 | `cargo test -p layout --lib reach_tests` |
 | fragment 的子節點的順序和 out-of-flow 盒子的位置：float 在 in-flow 之後且不算進位置、直接在 table 裡的 column 沒有 fragment、每個 out-of-flow 盒子的 parent 都拿到它的新 fragment | `cargo test -p layout --test it update::each_out_of_flow_boxs_parent_has_its_new_fragment update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children tables::columns_give_widths` |
 | range 的 thumb 在它的值的位置上，只沿著 track 移動 | `cargo test -p layout --test it form_controls::a_ranges_thumb_is_at_its_value_along_the_track`；`cargo test -p paint --test it theme::` |
+| layout 之後每個有 offset 的捲動容器 clamp 到它自己的盒子現在能捲的範圍（深處的、容器裡的容器、out-of-flow 的）；不再是捲動容器或沒有盒子的丟掉 offset、不發 `scroll` 事件 | `cargo test -p renderer scroll::` |
 
 ## 做過的檢查
 
@@ -268,4 +269,14 @@ box layout 是 72.0 → 64.7 ms（Chrome 56.8 和 57.5），差從 +15.2 降到 
 **box layout 少的 7.3 ms 有一半搬到別的類**：`renderer` 的 `scroll::container_nodes`（每次 layout 之後走整棵 fragment tree 找捲動容器，取樣算在「other」）自己的時間從約 1.9 變成 5.8 ms，「other」一類 37.2 → 40.8。原本 `extend_overflow` 先把每個捲動容器底下走過，`container_nodes` 走到時 fragment 已經在 cache 裡；現在它是第一個碰每個 fragment 的，讀記憶體的成本算到它頭上（從樣本搬動的樣子推測的，沒有另外證實）。照 suite 看：NewsSite 兩個 suite 這兩個函式的樣本合計從 263、253 降到 65、68（巢狀的捲動容器底下原本重複走）；Complex-DOM 的幾個 suite 合計前後差不多（例如 Svelte 21 → 19、Preact 23 → 16、Lit 13 → 10），只是從一個函式搬到另一個。所以第 1 段淨省的約 4 ms，和整套的合計（767.8 → 763.8）對得上，集中在 NewsSite。剩下的這 5.8 ms 是「找捲動容器仍走整棵」：`README.md` 的「之後的可能」。
 
 `docs/performance-gaps.md` 照這次的結果改寫了「整體」「各類」「每個 suite」和 box layout 的部分。
+
+### 第 6 段：layout 之後只查捲動過的容器（2026-12-07）
+
+Linux x86_64（Fedora 45）。收尾之後加的；做法在 `README.md` 的第 6 段。
+
+**新的測試**：`renderer` 的 `scroll::tests::each_scrolled_container_is_clamped_to_its_own_range_after_a_layout`（七個有 offset 的元素：三層盒子裡的容器、容器和它裡面的容器、out-of-flow 的容器各 clamp 到自己的範圍並記下 `scroll` 事件；`overflow: visible` 的盒子、`display: none` 的元素和 inline 的元素丟掉 offset、不記事件；在範圍裡的不動）。原本呼叫 `clamp` 的三個測試改成帶著 box tree。
+
+**mutation test**（`mutants-6.toml`，5 條，`cargo test --release -p renderer scroll::`：release build 沒有交叉檢查，抓到的都是測試自己抓的）：5 條都抓到（不見的容器留著 offset、不見的容器移到開頭而不是丟掉、不 clamp、一個都找不到、每個容器都用第一個的範圍）。交叉檢查（`assert_scrollers_as_walked`）自己沒有另外的測試：它比的是查到的和另外兩個呼叫的地方還在用的走訪。
+
+**跑過的檢查**：`cargo test -p renderer -p layout -p paint`（`renderer` 162；`layout` 71 和 520；`paint` 10 和 314）、`cargo fmt --check`、`cargo clippy -p renderer --all-targets -- -D warnings`、`sanity.py` 七項、`test.py wpt css/css-overflow css/cssom-view css/css-scroll-anchoring css/css-scroll-snap css/css-position/sticky`（609 個測試、3170 個檢查，沒有非預期）、`test.py scenarios rtl-scroll scroll-anchoring sidebar-scroll`（4 次都過）；交叉檢查沒有觸發。
 

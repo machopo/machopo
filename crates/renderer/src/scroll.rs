@@ -17,7 +17,7 @@
 use compositor::{ElementId, ScrollKey, ScrollNode, key_scroll_delta};
 use computed_style::Overflow;
 use gfx::{NodeId, NodeIdHashMap, PointF, RectF, ScrollAlignment, ScrollIntoViewParams, SizeF};
-use layout::{BoxFragment, StickyPositions, StickyState};
+use layout::{BoxFragment, BoxTree, StickyPositions, StickyState};
 use paint::{PrePaint, ScrollOffsets};
 
 use crate::compositing;
@@ -246,22 +246,50 @@ impl ScrollState {
         true
     }
 
-    /// Keeps every offset within its range, after a layout changed what
-    /// can be scrolled (`viewport_node` first): one clamped moved, and
-    /// gets its `scroll` event (Blink's `kClamping` scroll). A container
-    /// that is gone is dropped.
-    pub(crate) fn clamp(&mut self, view: &BoxFragment) {
+    /// Keeps every offset within its range, after a layout of `tree`
+    /// (`view`) changed what can be scrolled (`viewport_node` first): one
+    /// clamped moved, and gets its `scroll` event (Blink's `kClamping`
+    /// scroll). A container that is gone is dropped. Only the containers
+    /// with an offset are looked at, each found from the tree's indexes
+    /// (Blink's `PaintLayerScrollableArea::UpdateAfterLayout`, each area
+    /// its own): this is after every layout, and going over every fragment
+    /// for the scroll containers cost more than the layout of a small
+    /// change.
+    pub(crate) fn clamp(&mut self, tree: &BoxTree, view: &BoxFragment) {
         if let Some(node) = self.viewport_node {
             self.move_viewport(node.clamp(self.viewport));
         }
-        let mut containers = NodeIdHashMap::default();
-        container_nodes(view, &mut containers);
-        self.containers
-            .retain(|element, _| containers.contains_key(element));
+        #[cfg(debug_assertions)]
+        self.assert_scrollers_as_walked(tree, view);
         let offsets: Vec<(NodeId, PointF)> =
             self.containers.iter().map(|(e, o)| (*e, *o)).collect();
         for (element, offset) in offsets {
-            self.move_container(element, containers[&element].clamp(offset));
+            match scroller_of(tree, view, element) {
+                Some(scroller) => {
+                    self.move_container(element, scroller.clamp(offset));
+                }
+                None => {
+                    self.containers.remove(&element);
+                }
+            }
+        }
+    }
+
+    /// That each container with an offset has, found from the tree's
+    /// indexes, the scroller that going over every fragment finds for it.
+    #[cfg(debug_assertions)]
+    fn assert_scrollers_as_walked(&self, tree: &BoxTree, view: &BoxFragment) {
+        if self.containers.is_empty() {
+            return;
+        }
+        let mut walked = NodeIdHashMap::default();
+        container_nodes(view, &mut walked);
+        for &element in self.containers.keys() {
+            assert_eq!(
+                scroller_of(tree, view, element),
+                walked.get(&element).copied(),
+                "a scroll container found from the tree's indexes is as found over the fragments"
+            );
         }
     }
 
@@ -627,6 +655,13 @@ fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroller)> {
     Some((fragment.node?, Scroller { node, origin }))
 }
 
+/// `element`'s scroller, if its own box is a scroll container in `view`,
+/// `tree`'s last layout.
+fn scroller_of(tree: &BoxTree, view: &BoxFragment, element: NodeId) -> Option<Scroller> {
+    let (_, scroller) = scroll_container(tree.fragment_of(view, element)?)?;
+    Some(scroller)
+}
+
 /// Each scroll container's scroller.
 fn container_nodes(fragment: &BoxFragment, out: &mut NodeIdHashMap<Scroller>) {
     if let Some((element, node)) = scroll_container(fragment) {
@@ -656,10 +691,16 @@ mod tests {
         SizeF,
         (Overflow, Overflow),
     ) {
-        let (mut tree, ids) = crate::testing::box_tree(html);
-        let view = tree.layout(VIEWPORT);
+        let (tree, view, ids) = lay_out_tree(html);
         let size = layout::document_size(&view);
         (view, ids, size, tree.viewport_overflow())
+    }
+
+    /// As `lay_out`, with the tree the fragments are the last layout of.
+    fn lay_out_tree(html: &str) -> (BoxTree, Arc<BoxFragment>, HashMap<String, NodeId>) {
+        let (mut tree, ids) = crate::testing::box_tree(html);
+        let view = tree.layout(VIEWPORT);
+        (tree, view, ids)
     }
 
     /// A 1000px-high page with a 100x50 scroll container at the top whose
@@ -696,7 +737,8 @@ mod tests {
     /// the compositor, by layout's clamping; nothing that didn't move.
     #[test]
     fn what_moved_is_noted_for_its_scroll_event() {
-        let (view, ids, size, overflow) = lay_out(PAGE);
+        let (tree, view, ids) = lay_out_tree(PAGE);
+        let (size, overflow) = (layout::document_size(&view), tree.viewport_overflow());
         let element = ids["box"];
         let mut state = laid_out(size, overflow);
         assert!(!state.has_scrolled());
@@ -719,10 +761,10 @@ mod tests {
         // A layout where the container can scroll less: clamped, moved.
         state.set_container(element, PointF::new(0.0, 900.0));
         state.take_scrolled();
-        state.clamp(&view);
+        state.clamp(&tree, &view);
         assert_eq!(state.containers[&element], PointF::new(0.0, 200.0));
         assert_eq!(state.take_scrolled(), [Some(element)]);
-        state.clamp(&view);
+        state.clamp(&tree, &view);
         assert!(!state.has_scrolled(), "nothing to clamp");
     }
 
@@ -1204,19 +1246,20 @@ mod tests {
         // A 50px-high padding box inside 10px borders, over 250px of
         // content: 200 to scroll, both for the wheel (paint's scroll node)
         // and for clamping after layout (the fragment's).
-        let (view, ids, size, _) = lay_out(
+        let (tree, view, ids) = lay_out_tree(
             "<style>html, body { margin: 0 }</style>
              <div id=box style='width: 100px; height: 50px; border: 10px solid; overflow: auto'>
                <div style='height: 250px'></div>
              </div>
              <div style='height: 950px'></div>",
         );
+        let size = layout::document_size(&view);
         let box_ = ids["box"];
         let mut state = laid_out(size, Default::default());
         wheel(&mut state, &view, (20.0, 20.0), 5000.0);
         assert_eq!(state.containers[&box_].y, 200.0);
         state.containers.insert(box_, PointF::new(0.0, 5000.0));
-        state.clamp(&view);
+        state.clamp(&tree, &view);
         assert_eq!(state.containers[&box_].y, 200.0);
     }
 
@@ -1322,7 +1365,8 @@ mod tests {
 
     #[test]
     fn offsets_are_clamped_when_what_can_scroll_shrinks() {
-        let (view, ids, size, _) = lay_out(PAGE);
+        let (tree, view, ids) = lay_out_tree(PAGE);
+        let size = layout::document_size(&view);
         let mut state = ScrollState {
             viewport: PointF::new(0.0, 5000.0),
             containers: [(ids["box"], PointF::new(0.0, 5000.0))]
@@ -1330,10 +1374,69 @@ mod tests {
                 .collect(),
             ..laid_out(size, Default::default())
         };
-        state.clamp(&view);
+        state.clamp(&tree, &view);
         assert_eq!(
             (state.viewport.y, state.containers[&ids["box"]].y),
             (900.0, 200.0)
         );
+    }
+
+    /// After a layout each container with an offset is clamped to what its
+    /// own box can scroll now, wherever it is in the tree: deep in others,
+    /// one scroll container in another, out of flow. One no longer a
+    /// scroll container, or with no box, loses its offset without a
+    /// `scroll` event; one not scrolled isn't given an offset.
+    #[test]
+    fn each_scrolled_container_is_clamped_to_its_own_range_after_a_layout() {
+        let (tree, view, ids) = lay_out_tree(
+            "<style>html, body { margin: 0 } .s { width: 100px; height: 50px; overflow: auto }</style>
+             <div><div><div id=deep class=s><div style='height: 150px'></div></div></div></div>
+             <div id=outer class=s>
+               <div id=inner class=s><div style='height: 250px'></div></div>
+               <div style='height: 300px'></div>
+             </div>
+             <div style='position: relative'>
+               <div id=out class=s style='position: absolute'><div style='height: 90px'></div></div>
+             </div>
+             <div id=rest class=s><div style='height: 500px'></div></div>
+             <div id=visible style='width: 100px; height: 50px'><div style='height: 500px'></div></div>
+             <div id=none class=s style='display: none'></div>
+             <span id=inline>text</span>",
+        );
+        let far = PointF::new(0.0, 5000.0);
+        let scrolled = ["deep", "outer", "inner", "out", "visible", "none", "inline"];
+        let mut state = ScrollState {
+            containers: scrolled.iter().map(|id| (ids[*id], far)).collect(),
+            ..laid_out(layout::document_size(&view), Default::default())
+        };
+        state.clamp(&tree, &view);
+        let mut offsets: Vec<(&str, f32)> = ids
+            .iter()
+            .filter_map(|(id, node)| Some((id.as_str(), state.containers.get(node)?.y)))
+            .collect();
+        offsets.sort_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(
+            offsets,
+            [
+                ("deep", 100.0),
+                ("inner", 200.0),
+                ("out", 40.0),
+                ("outer", 300.0)
+            ]
+        );
+        let mut moved = state.take_scrolled();
+        moved.sort();
+        let mut clamped: Vec<Option<NodeId>> = ["deep", "outer", "inner", "out"]
+            .iter()
+            .map(|id| Some(ids[*id]))
+            .collect();
+        clamped.sort();
+        assert_eq!(moved, clamped, "only those still there moved");
+
+        // Within its range already: left where it is.
+        state.containers.insert(ids["rest"], PointF::new(0.0, 30.0));
+        state.clamp(&tree, &view);
+        assert_eq!(state.containers[&ids["rest"]], PointF::new(0.0, 30.0));
+        assert!(!state.has_scrolled());
     }
 }

@@ -1,0 +1,46 @@
+# Stage 6: after a layout only the scrolled containers are looked up. A
+# release build: a debug build's cross-check with the walk stops each of
+# these before a test's own assertion does.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "--release", "-q", "-p", "renderer", "scroll::"]
+timeout = 1800
+
+[[mutant]]
+name = "a container that is gone keeps its offset"
+file = "crates/renderer/src/scroll.rs"
+from = '''                None => {
+                    self.containers.remove(&element);
+                }'''
+to = '''                None => {}'''
+
+[[mutant]]
+name = "a container that is gone is moved to the start, not dropped"
+file = "crates/renderer/src/scroll.rs"
+from = '''                None => {
+                    self.containers.remove(&element);
+                }'''
+to = '''                None => {
+                    self.move_container(element, PointF::new(0.0, 0.0));
+                }'''
+
+[[mutant]]
+name = "a container is not clamped"
+file = "crates/renderer/src/scroll.rs"
+from = '''                    self.move_container(element, scroller.clamp(offset));'''
+to = '''                    self.move_container(element, offset);'''
+
+[[mutant]]
+name = "no container is found"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let (_, scroller) = scroll_container(tree.fragment_of(view, element)?)?;
+    Some(scroller)'''
+to = '''    let (_, _scroller) = scroll_container(tree.fragment_of(view, element)?)?;
+    None'''
+
+[[mutant]]
+name = "every container is clamped to the first one's range"
+file = "crates/renderer/src/scroll.rs"
+from = '''        for (element, offset) in offsets {
+            match scroller_of(tree, view, element) {'''
+to = '''        let first = offsets.first().map(|(first, _)| *first);
+        for (element, offset) in offsets {
+            match scroller_of(tree, view, element).and(first.and_then(|first| scroller_of(tree, view, first))) {'''
