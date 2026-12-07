@@ -1,0 +1,188 @@
+# RFC 0171：`innerHTML` 建樹的成本
+
+- 開始日期：2026-12-07
+- 狀態：🚧 已排程：2026-12-07
+- 細節：無（還沒有需要分出去的）
+- 進度：`progress.md`
+
+## 摘要
+
+設定 `innerHTML` 是 Speedometer 3.1 上 JS 呼叫的 DOM API 裡最花時間的一個，佔 machopo 全部時間的 8%，比沒有 PGO 的 Chromium 多用兩成的 CPU；多的全部在「解析加建樹」那一段。Chromium、WebKit、Firefox 建樹時都只接指標、不通知，machopo 的 fast path 每建一個節點就跑一次完整的插入。這份 RFC 把這條路上比三家多做的工一段一段拿掉：第一段照 Chromium，fragment 裡只接指標，登記在接上目標時一次做（舊的 DOM 上做過，換 DOM 時沒有帶過來）；之後的段是屬性的存法、input 和文字節點的配置、換掉舊子節點的那一段，每段量了再決定留不留。
+
+## 動機
+
+使用者的目標是不靠 PGO 追平有 PGO 的 Chrome。Google 的 build 讓 Chrome 的 C++ 快約 1.3 倍，所以每一類用的 CPU 要降到沒有 PGO 的 Blink 的 0.77 倍左右才抵得掉。2026-12-07 的取樣（machopo 和 Fedora 的 Chromium 158，各 20 個 suite × 5 個 iteration，一個樣本是 100 萬個 cycle，約等於每個 iteration 0.04 ms），照「JS 呼叫了哪個 DOM API」分，設定 `innerHTML` 底下：
+
+| | machopo | Blink（沒有 PGO） | 目標（Blink 的 0.77 倍） |
+| --- | ---: | ---: | ---: |
+| 解析加建樹 | 1197 | 825 | 635 |
+| 把舊的子節點換成新的 | 357 | 447 | 344 |
+| 合計 | 1554 | 1300 | 約 1000 |
+
+machopo 的 1554 個樣本裡 1246 個在 TodoMVC-jQuery、266 個在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM：這兩個 suite 每次改動都把整份清單重新用 `innerHTML` 設一次。jQuery 的樣板每個 `<li>` 建出 15 個節點：六個元素，其中三個是表單控制項（兩個 `<input>`、一個 `<button>`）；九個文字節點，其中八個是 tag 之間的換行加縮排，只有一個是標題。jQuery 載入時的功能偵測建過 `<form>`、`<fieldset>`、`<select>` 和 radio button，所以表單的每一種步驟在這一頁都打開了。
+
+machopo 的「解析加建樹」拆開（`html::fast_path::scan` 316，`html::fast_path_build::build` 839，其餘 42）：
+
+| `build` 裡 | 樣本 | 內容 |
+| --- | ---: | --- |
+| 建元素連同屬性 | 387 | `make_element` 106（其中每個 input 的表單關聯和型別 70）、`attribute_changed` 81、屬性的清單 58、每個屬性的 GC 物件 41、值的 intern 47 |
+| 插入 fragment | 226 | `link` 177，其中表單的步驟 77、方向 14 |
+| 文字節點 | 98 | 節點和它的資料是兩個物件 |
+| 名稱從字串查編號 | 69 | `names::intern`，`find_fixed` 54 |
+
+「把舊的子節點換成新的」的 357：fragment 的子節點接上目標 240（其中先把它從 fragment 移除 45，這裡面表單的移除步驟 32）、移除舊的子節點 113。
+
+目標：
+
+- 設定 `innerHTML` 用的 CPU 從 1554 個樣本往 1000 走，照段量、照量到的決定留不留。
+- 少做工，不加快取：每一段都要說得出拿掉的是哪一件三家都沒做的事。
+
+**不在範圍內**：
+
+- 邊掃邊建（一趟）。RFC 0062 的決定第 3 條否決過：掃到一半失敗時，已經建好的元素跑過屬性的 hook（`<img>` 照樣抓圖）；machopo 的 fast path 收 `<img>` 和 `on*`，Blink 為了一趟建不收。Firefox 也是先驗完再建。
+- tokenizer 和 tree builder（完整的 parser）；`scan` 掃文字的速度本身。
+- binding 每次呼叫的固定成本、GC 的回收那一側：另外的 RFC。
+- 照字串重用上次的結果（WebKit 的做法，見「先例」）。
+
+這份 RFC 不解決 `docs/limitations.md` 裡的限制。
+
+## 設計概要
+
+對寫網頁的人沒有看得到的差別：`innerHTML`、`outerHTML`、`insertAdjacentHTML`、`DOMParser`、`createContextualFragment` 的結果和現在一樣，只是快一點。
+
+對之後改 `dom` 的人：新增一種「節點插入時要做的事」時，照舊寫在一般的插入（`Cx::inserted`）裡。fast path 建樹時不跑它，但保證每個節點在 script 看得到之前都跑過一次（接上目標時，或 fragment 要留著時在建完之後），debug build 檢查。
+
+## 詳細設計
+
+### 第 1 段：fragment 裡只接指標，名稱用編號傳
+
+1. **只接指標的 append**（Blink 的 `ContainerNode::ParserAppendChildInDocumentFragment`）：`parent` 在 fast path 剛建、還沒有人看得到的樹裡，`child` 是剛建的節點（沒有 parent，同一份文件）。只寫 parent 和 sibling 的指標、把 `child` 的 bloom 加到 `parent`，不跑 `remove`、`adopt`、`inserted`。
+2. **由下往上接**（Blink 的 `ParseChildren`）：`build` 在 `Event::End`（void 元素和文字是當下）才把節點接到它的父節點，這時它的子樹已經完整，bloom 只要加到父節點一次，不用往祖先走。兄弟的順序不變。
+3. **子節點有步驟的父節點**：fast path 現在收的元素（`fast_path::is_known`）沒有「子節點變了自己要做事」的（`<select>`、`<textarea>`、`<picture>` 都不收），所以每個父節點都能只接指標。debug build 檢查建出來的父節點沒有 `CHILDREN_HOOKS`；之後 fast path 收進這種元素時，它的子節點要用一般的 `insert`。
+4. **誰來跑 `inserted`**：
+   - 馬上要搬走的（`innerHTML`、`outerHTML`、`insertAdjacentHTML`）：fragment 標成「子節點還沒登記」，`replace_all`、`insert`、`replace_with_new` 遇到這種 fragment，拿子節點時只拆指標（不跑 `removed`：沒有登記過的東西），接上目標照舊走 `link` 和 `inserted`，那裡本來就走整棵子樹（表單的 owner、connected 的步驟、方向）。
+   - 要留著的（`createContextualFragment`、template 的內容以外直接交給 script 的 fragment）：建完之後對每個頂層的子節點跑一次 `inserted`，旗標清掉（Blink 的 `ParserFinishedBuildingDocumentFragment` 的 `kNotify`）。
+   - `DOMParser` 的整份文件：頂層的子節點用一般的 `insert` 接到 `<body>`。
+   旗標只活在一個 DOM operation 裡，operation 結束時沒有 fragment 帶著它（debug build 檢查）。
+5. **`scan` 傳名稱的編號**（Firefox 的 token 帶 tag 的索引和已知屬性名稱）：`scan` 本來就要判斷名稱認不認得，改成查一次 `names` 的固定表、用編號判斷（認得、void），`Event::Start` 和屬性帶編號，`build` 不再從字串查。
+
+預估：插入 fragment 226 → 約 50，從 fragment 拿出來 45 → 約 10，名稱 69 → 約 20，合計少約 250 個樣本（每個 iteration 約 10 ms，幾乎都在 TodoMVC-jQuery），到 1300 上下，也就是和沒有 PGO 的 Blink 持平。到 1000 要靠後面的段。
+
+### 第 2 段：屬性的存法
+
+現在每個元素的屬性是一個 `HeapVector`（清單和它的 store）加上每個屬性一個 GC 物件，值另外 intern。Blink 和 WebKit 把屬性放在元素資料的陣列裡，parser 建的、tag 和屬性都一樣的元素共用一份（`ElementDataCache`、`DocumentSharedObjectPool`）；Firefox 每個元素一個陣列。這一段動到所有讀寫屬性的 API 和 `Attr` 節點，選項（陣列放在元素資料裡、`Attr` 要的時候才建；要不要共用）在這一段開始前列。
+
+### 第 3 段：input 和文字節點的配置
+
+一個 `<input>` 現在是四個物件（節點、element data、表單關聯、型別），文字節點是兩個 GC 物件（節點、資料）加一個字串。jQuery 的樣板建的節點過半是「換行加空白」的文字，每個各配一份一樣的字串；Chromium 和 WebKit 的 fast path 對這種文字共用字串（`NewlineThenWhitespaceStringsTable`、`tryUseWhitespaceCache`），是這一段的候選。選項在這一段開始前列。
+
+### 第 4 段：換掉舊的子節點
+
+現在已經比 Blink 省（357 對 447），離目標 344 很近。候選：舊的子節點整批移除（三家都是）、插入時表單和 connected 的幾趟走訪合成一趟、`connection_steps` 照名稱先擋。前三段做完再取樣一次，看剩多少再決定做不做。
+
+### 測試
+
+- debug build 的交叉檢查：fast path 的樹已經和完整的 parser 的樹比對（`same_tree`）；加上比對插入之後看得到的狀態（表單的 owner、option 的 selectedness、textarea 的值、方向、connected）。
+- `html`、`dom`、`dom_api`、`dom_js` 的 `markup` 測試；WPT 的 `domparsing/`、`html/syntax/parsing/` 和表單相關目錄裡已經在清單上的。
+- 新的單元測試：只接指標的樹接上目標後，表單的 owner、radio group、select、`dir=auto`、id 表、MutationObserver 的紀錄和一般插入建的一樣；留著的 fragment 也一樣。
+- mutation test：漏接一個指標、拆指標沒拆乾淨、留著的 fragment 沒跑 `inserted`、有子節點步驟的父節點也只接指標，各要有測試失敗。
+
+### 分階段
+
+1. fragment 裡只接指標、名稱用編號傳。
+2. 屬性的存法。
+3. input 和文字節點的配置。
+4. 換掉舊的子節點（看前三段之後的取樣決定做不做）。
+
+每段做完量一次（見「待決定」的量法），照量到的決定留不留。
+
+## 缺點
+
+- `dom` 多一條接節點的路和 fragment 上的一個旗標；新增「插入時要做的事」的人要知道 fast path 會晚一點才跑它（「設計概要」的保證和 debug build 的檢查是為了這個）。
+- 由下往上接之後，建樹途中節點看不到自己的祖先：屬性的 hook 如果要看祖先（現在的沒有，元素是先帶著屬性建好才插入的）就不能在 fast path 上用。
+- 第 2 段動到的地方多，是這份 RFC 風險最高的一段。
+
+## 理由和其他做法
+
+第 1 段考慮過的做法：
+
+| | 做法 | 好處 | 代價 |
+| --- | --- | --- | --- |
+| 甲（選了） | 照 Chromium：fragment 裡只接指標，接上目標時登記一次；留著的 fragment 建完跑一趟 | 拿掉的是整個白做的工（插入 fragment 時的登記在接上目標時會整個重做）；`html` 和 `dom_api` 之間的介面不變；舊的 DOM 上做過（RFC 0062 第 1 段，`innerHTML` −32%） | 多一條接節點的路和一個旗標 |
+| 乙 | 照 Firefox：不建 fragment，先清掉目標的子節點，直接建在目標底下，最後通知一次 | 再省掉 fragment 和搬移（估計比甲多省 10 到 30 個樣本） | `html` 要知道插在哪裡（`innerHTML`、`outerHTML`、`insertAdjacentHTML` 的四個位置、template、`DOMParser` 各一種），MutationObserver 的紀錄要由建樹的那一側組；介面變大 |
+| 丙 | 照 WebKit：新的字串以上一次設的字串開頭時，複製上次建的子樹，只解析多出來的部分 | TodoMVC 這種整份重畫的頁面省最多 | 外加的快取：要記上次的字串和子樹、判斷子樹有沒有被改過；只對這種寫法有用；不是少做工 |
+
+選甲（決定第 1 條）。乙多省的不多，卻把「插在哪裡」帶進 parser；丙和「不加快取」的目標相反。
+
+不做會怎樣：`innerHTML` 留在比沒有 PGO 的 Blink 多兩成的地方，TodoMVC-jQuery 是離 Chrome 最遠的 suite 之一。
+
+### 做完之後和三家比
+
+第 1 段照甲做完、第 2 到 4 段照各自的候選做完時（第 2、3 段的做法還沒決定，表裡寫的是候選）：
+
+| | machopo 做完之後 | Chromium | WebKit | Firefox |
+| --- | --- | --- | --- | --- |
+| 解析 | 兩趟，先驗完再建 | 一趟 | 一趟 | 兩趟 |
+| 失敗時 | 還沒建任何節點 | 丟掉建到一半的 fragment | 同 Chromium | 還沒建任何節點 |
+| fast path 收 `<img>`、`on*` | 收 | 不收 | 不收 | 收 |
+| 兩趟之間傳的 | 名稱的編號、輸入裡的位置 | 不適用 | 不適用 | tag 的索引、屬性名稱的指標、位置 |
+| 建在哪裡 | 沒接上的 fragment | 沒接上的 fragment | 沒接上的 fragment | 目標底下 |
+| 建的時候每個節點 | 只接指標，由下往上 | 只接指標，由下往上 | 接指標和 tree scope，由上往下 | 接上去、不通知，由上往下 |
+| 馬上搬走的 fragment 建完之後 | 不做事 | 可以跳過通知（`kSkip`） | 每個元素通知一次 | 不適用 |
+| 接上目標 | 每個頂層的子節點走一趟子樹 | 同 | 同 | 建的時候已經接上，最後通知一次 |
+| 清掉舊的子節點 | 整批（第 4 段的候選；現在一個一個） | 整批 | 整批 | 整批 |
+| 屬性的配置（每個元素） | 一個陣列，或同形的共用（第 2 段的候選；現在是清單兩個物件加每個屬性一個） | 同形的共用一份 | 同形的共用一份 | 一個陣列 |
+| 一個 `<input>` 的物件 | 2 到 3 個（第 3 段的候選；現在 4 個） | 3 個（元素、`InputType`、`InputTypeView`） | 2 個（元素、`InputType`） | 1 個（型別放在元素裡） |
+| 一個文字節點 | 節點加字串（第 3 段的候選；現在多一個 GC 物件） | 節點加字串 | 節點加字串 | 節點加緩衝區 |
+
+做完之後仍然和三家不同的：
+
+- 兩趟（和 Firefox 一樣）：多一份事件的清單，換來失敗時沒有副作用、可以收 `<img>` 和 `on*`。
+- 沒有照字串重用的快取（WebKit 的 `cachedSetInnerHTML`）：只有新的字串以上一次的開頭時才用得上（整份重畫的清單只有「加一項」那種改動符合，改中間一項或刪一項都不符合），省的只有解析、節點照樣要一個一個複製，還要留著上次的字串、判斷上次的子樹有沒有被改過。
+- 沒有用 SIMD 跳過長的屬性值（Firefox，值超過 16 個字元才用）：這條路上的值都短，量不到；有長的值（URL、SVG 的 path）的頁面顯示 `scan` 花時間時再看。
+- 沒有「只有文字就不經過 parser」（Firefox；列在「之後的可能」）。
+- 表單的步驟照文件「看過哪些元素」才打開：沒有 form、fieldset、radio button 的文件，插入時不看表單；Blink 每個節點都呼叫 `InsertedInto`。這是現在就有的，換掉舊子節點那一段比 Blink 省（357 對 447）的原因之一。
+
+速度上：第 1 段做完預估和沒有 PGO 的 Blink 持平（約 1300 個樣本）；全部做完的目標是 1000，也就是沒有 PGO 的 Blink 的 0.77 倍，約等於有 PGO 的 Chrome。WebKit 和 Firefox 沒有在這台機器上量過，只比了做法。
+
+## 先例
+
+2026-12-07 讀的三家 `main`：
+
+| | Chromium | WebKit | Firefox |
+| --- | --- | --- | --- |
+| 解析 | 一趟，邊解析邊建（`HTMLFastPathParser`）；失敗時丟掉 fragment，所以不收 `<img>`、`on*` | 一趟（從 Chromium 移植） | 兩趟：`Tokenize` 驗完整份輸入，再 `Build`（`nsHtml5FragmentFastPath`） |
+| 兩趟之間傳的 | 不適用 | 不適用 | tag 的索引、已知屬性名稱的指標、位移和長度 |
+| 建在哪裡 | 沒接上的 fragment | 沒接上的 fragment（"isolated tree"） | 目標元素底下，沒有 fragment |
+| 建的時候每個節點 | `ParserAppendChildInDocumentFragment`：只接指標；子樹建完才接到父節點 | `parserAppendChildIntoIsolatedTree`：接指標和 tree scope，`childrenChanged` 留到子節點解析完 | `AppendChildTo(aNotify = false)`，文件的通知先停住 |
+| 建完之後 | `ParserFinishedBuildingDocumentFragment` 走一趟；`kSkip` 跳過「搬到新的父節點時會重做的通知」 | 每個元素 `finishParsingChildren` 時通知一次 | `NotifyContentAppended` 一次 |
+| 清掉舊的子節點 | `RemoveChildren`：整批，結尾一次 `ChildrenChanged` | `removeChildren`：整批 | `RemoveAllChildren` |
+| 屬性 | `ParserSetAttributes`：tag 和屬性相同的元素共用 `ShareableElementData`（`ElementDataCache`） | 同（`DocumentSharedObjectPool`） | 每個元素一個 `AttrArray`，先 `ReserveAttributeCount` |
+| 其他 | `"\n"` 加空白的文字共用字串 | 同；另有 `cachedSetInnerHTML`（照字串前綴複製上次的子樹） | 100 個字元以內、沒有標記的字串直接當文字設 |
+
+照做：Chromium 的只接指標、由下往上接和 `kSkip`；Firefox 的先驗完再建（已經是）和傳編號。不照做：Chromium 的一趟（RFC 0062 的決定）、WebKit 的 `cachedSetInnerHTML`。
+
+machopo 自己的：
+
+- RFC 0062（2026-10-20，舊的 DOM）第 1 段就是「fragment 只接指標」，`innerHTML` −32%。RFC 0089 換 DOM 時搬了 fast path 的 `scan` 和 `build`，沒有搬這一條，也沒有決定不搬。和當時不同的一點：RFC 0062 的決定第 1 條讓交給 script 的 fragment（`createContextualFragment`）留著旗標、不補做，因為舊的 DOM 的表單 owner 是事後照紀錄算的；新的 DOM 在 operation 裡就定 owner（RFC 0089 的決定 95.3），留著的 fragment 裡 `input.form` 要馬上對，所以這裡建完補跑一趟。補跑之後它是一般的 fragment，之後接到別處走一般的移除，live range 照常跟著動。
+- RFC 0085 的決定第 9 條（2026-11-07，新的 DOM）：元素帶著屬性建（`create_html_element_with_attributes`）；當時看「插入新的 fragment 已經沒有可以省的檢查，`link` 的時間在 GC 的 write barrier」，沒有動插入。那一條看的是插入裡的檢查能不能再少；這份 RFC 拿掉的是插入 fragment 時的整個登記（今天的取樣裡 226 個樣本，其中表單的步驟 77），因為它在接上目標時會整個重做。同一條把「屬性不再一個一個配 GC 物件」和「文字節點和 input 的配置」留到之後，就是這裡的第 2、3 段。
+- RFC 0089 的決定 95.3、105.3 否決過「表單的 owner 和 option 留到呼叫結束時一批處理」，理由是中途看得到舊的狀態。這裡不同：只接指標的樹在登記之前沒有 script 看得到。
+
+## 已決定的事項
+
+2026-12-07（使用者：照建議）：
+
+1. **第 1 段照 Chromium（甲）**：fragment 裡只接指標、由下往上接，馬上搬走的 fragment 接上目標時登記一次，留著的 fragment 建完補跑一趟。不選乙（照 Firefox 直接建在目標底下：多省估計 10 到 30 個樣本，parser 要知道插在哪裡，介面變大）、丙（照 WebKit 的前綴快取：外加的快取，只有「加一項」的改動用得上，省的只有解析）。
+2. **`scan` 傳名稱的編號放在第 1 段**（Firefox 的 token 的做法）：`build` 不再從字串查名稱。
+3. **量法**：每段做完，TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 兩個 suite 計時和取樣，和那一段之前的 commit 比（`bench.py speedometer --suites … --against REV`、`--sample`）；blink-perf 的 `parser/innerHTML-setter.html`、`innerHTML-setter-siblings.html`、`tiny-innerHTML.html`，連同 `perf stat` 的指令數。這台機器上 blink-perf 的頁面會因為程式排列差 9% 到 10%，判斷以取樣的樣本數和指令數為準。整套 Speedometer 只在整份做完時量一次。每段照量到的決定留不留。
+
+## 待決定
+
+1. 第 2 段（屬性的存法）的選項：在那一段開始前列。
+2. 第 3 段（input 和文字節點的配置、空白文字共用字串）的選項：在那一段開始前列。
+3. 第 4 段做不做：前三段做完之後取樣再決定。
+
+## 之後的可能
+
+- 只有文字的 `innerHTML` 不經過 parser（Firefox 有；RFC 0089 留下、沒有做）。
+- binding 每次呼叫的固定成本、GC 的回收那一側，各自的 RFC。
