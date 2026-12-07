@@ -564,6 +564,17 @@ fn a_run_of_text_is_drawn_a_font_at_a_time() {
     assert_eq!(cut[1].1, [euro_glyph]);
     assert_ne!(cut[1].0, cut[0].0);
     assert_eq!(cut[2].2, [40.0 + wide]);
+
+    // And what is hidden at the line's start, where it overflows on its
+    // left: a font all of whose glyphs are hidden draws nothing, and the
+    // one after it its own glyphs.
+    let cut = text_ops(
+        "<div style='font-family: Ahem, Lato; width: 80px; white-space: nowrap; direction: rtl; \
+                     overflow: hidden; text-overflow: ellipsis'>XX\u{20AC}\u{20AC}XXXX</div>",
+    );
+    let glyphs: Vec<&[u16]> = cut.iter().map(|op| &op.1[..]).collect();
+    let ellipsis = text_ops("<div>\u{2026}</div>")[0].1[0];
+    assert_eq!(glyphs, [&[x_glyph, x_glyph, x_glyph][..], &[ellipsis]]);
 }
 
 /// Where Blink puts each line (`TextDecorationOffset`, in Ahem's 16px of

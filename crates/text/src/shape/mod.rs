@@ -566,20 +566,22 @@ impl GlyphSpan {
     /// Gives `f` the span a run at a time, in visual left-to-right order:
     /// each part is of one run, so in one font, and the parts' glyphs one
     /// after another are the span's. A span of one run is its own part.
+    #[inline]
     pub fn for_each_part(&self, shaped: &ShapedText, mut f: impl FnMut(GlyphSpan)) {
-        let parts = shaped.run_parts(&self.cluster_range);
-        let mut each = |(run_index, cluster_range): (usize, Range<ClusterPosition>)| {
+        let mut parts = shaped.run_parts(&self.cluster_range);
+        // `f` is called from one place: what draws the glyphs is given
+        // here, and is to be inlined.
+        while let Some((run_index, cluster_range)) = if self.is_rtl {
+            parts.next_back()
+        } else {
+            parts.next()
+        } {
             f(GlyphSpan {
                 run_index,
                 cluster_range,
                 is_rtl: self.is_rtl,
                 spacing: self.spacing,
             });
-        };
-        if self.is_rtl {
-            parts.rev().for_each(&mut each);
-        } else {
-            parts.for_each(&mut each);
         }
     }
 

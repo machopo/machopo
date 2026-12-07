@@ -3236,25 +3236,13 @@ impl Painter<'_> {
         let exact = origin.y + run.baseline;
         let baseline = snap_to(exact, dsf);
         let shift = baseline - exact;
-        // Placed from the shaped text the run is a span of, with where
-        // each stretch of them in one font ends: a run is of one style, in
-        // the fonts that have its characters.
+        // Placed from the shaped text the run is a span of.
         let (ids, positions) = (&mut self.glyph_ids, &mut self.glyph_positions);
         ids.clear();
         positions.clear();
-        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
-        run.for_each_visible_glyph_in_its_font(|font, id, at| {
+        run.for_each_visible_glyph(|id, at| {
             ids.push(glyph_id(id));
             positions.push(PointF::new(origin.x + at.x, origin.y + at.y + shift));
-            match fonts.last_mut() {
-                // The same font drawn the same: one shaped run's, or the
-                // next's (a run ends where the script changes too).
-                Some((last, end)) if std::ptr::eq(*last, font) || **last == *font => {
-                    *last = font;
-                    *end = ids.len();
-                }
-                _ => fonts.push((font, ids.len())),
-            }
         });
         if ids.is_empty() {
             return;
@@ -3290,27 +3278,32 @@ impl Painter<'_> {
         // Each font's glyphs, in the order they are drawn (Blink's
         // `ShapeResultBloberizer` makes a blob run for each font).
         let fill = style.resolve(&style.rare_inherited.text_fill_color);
-        let mut start = 0;
-        let glyphs: SmallVec<[(PaintOp, RectF); 1]> = fonts
+        // A run is of one style, in the fonts that have its characters:
+        // where each stretch of its glyphs in one font starts.
+        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
+        run.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
+        let ends = fonts
             .iter()
-            .map(|&(font, end)| {
-                let of = start..end;
-                start = end;
-                let op = PaintOp::DrawGlyphs {
-                    font: font.font.clone(),
-                    size,
-                    glyphs: Arc::from(&ids[of.clone()]),
-                    positions: Arc::from(&positions[of]),
-                    rotations: Arc::default(),
-                    flags: PaintFlags::fill(fill),
-                    embolden: font.embolden,
-                    skew: font.skew,
-                    variations: font.variations.clone(),
-                    bounds,
-                };
-                (op, bounds)
-            })
-            .collect();
+            .skip(1)
+            .map(|&(_, start)| start)
+            .chain([ids.len()]);
+        let mut glyphs: SmallVec<[(PaintOp, RectF); 1]> = SmallVec::new();
+        for (&(font, start), end) in fonts.iter().zip(ends) {
+            let of = start..end;
+            let op = PaintOp::DrawGlyphs {
+                font: font.font.clone(),
+                size,
+                glyphs: Arc::from(&ids[of.clone()]),
+                positions: Arc::from(&positions[of]),
+                rotations: Arc::default(),
+                flags: PaintFlags::fill(fill),
+                embolden: font.embolden,
+                skew: font.skew,
+                variations: font.variations.clone(),
+                bounds,
+            };
+            glyphs.push((op, bounds));
+        }
 
         let item = (client, state);
         let selected = self.selected(run, line, origin);

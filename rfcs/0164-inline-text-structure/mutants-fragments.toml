@@ -57,10 +57,8 @@ to = """        let end = self.range.end;"""
 [[mutant]]
 name = "parts: a span from the right has its first run's part first"
 file = "crates/text/src/shape/mod.rs"
-from = """        if self.is_rtl {
-            parts.rev().for_each(&mut each);"""
-to = """        if false {
-            parts.rev().for_each(&mut each);"""
+from = """        while let Some((run_index, cluster_range)) = if self.is_rtl {"""
+to = """        while let Some((run_index, cluster_range)) = if false {"""
 
 [[mutant]]
 name = "parts: every part says the span's first run"
@@ -124,31 +122,6 @@ name = "runs: a run is of its last shaped run's clusters"
 file = "crates/layout/src/inline.rs"
 from = """                        span = Some(span.map_or(stretch.start, |span| span.start)..stretch.end);"""
 to = """                        span = Some(stretch.start..stretch.end);"""
-
-[[mutant]]
-name = "fonts: every glyph is drawn in the text's first font"
-file = "crates/layout/src/fragment.rs"
-from = """                    // The fonts are of every run the text is in.
-                    let Some(font) = self.run.font_of(part.run_index) else {"""
-to = """                    // The fonts are of every run the text is in.
-                    let Some(font) = self.run.fonts.first() else {"""
-
-[[mutant]]
-name = "fonts: glyphs hidden at the start are drawn"
-file = "crates/layout/src/fragment.rs"
-from = """                        if index >= self.hidden_before && index < count {"""
-to = """                        if index < count {"""
-
-[[mutant]]
-name = "fonts: glyphs hidden at the end are drawn"
-file = "crates/layout/src/fragment.rs"
-from = """                    if index >= count {
-                        return;
-                    }
-                    part.for_each_glyph(shaped, |g| {
-                        if index >= self.hidden_before && index < count {"""
-to = """                    part.for_each_glyph(shaped, |g| {
-                        if index >= self.hidden_before {"""
 
 [[mutant]]
 name = "fonts: runs next to each other in one font are two stretches"
@@ -276,29 +249,100 @@ from = """    let shared = SharedTextRun::new(&shaped, 0..1, metrics, None, styl
 to = """    let shared = SharedTextRun::new(&shaped, 0..0, metrics, None, style);"""
 
 [[mutant]]
-name = "paint: stretches in one font drawn alike are two ops"
-file = "crates/paint/src/lib.rs"
-from = """                Some((last, end)) if std::ptr::eq(*last, font) || **last == *font => {"""
-to = """                Some((last, end)) if std::ptr::eq(*last, font) => {"""
-
-[[mutant]]
-name = "paint: a run is one op in its first font"
-file = "crates/paint/src/lib.rs"
-from = """                Some((last, end)) if std::ptr::eq(*last, font) || **last == *font => {"""
-to = """                Some((last, end)) if true || std::ptr::eq(*last, font) => {"""
-
-[[mutant]]
-name = "paint: each op has every glyph before its end"
-file = "crates/paint/src/lib.rs"
-from = """                let of = start..end;
-                start = end;"""
-to = """                let of = 0..end;
-                start = end;"""
-
-[[mutant]]
 name = "fonts: DevTools counts a run's glyphs in its first font"
 file = "crates/layout/src/platform_fonts.rs"
 from = """            for part in run.font_runs() {
                 let of = &part.font.font;"""
 to = """            for part in run.font_runs() {
                 let of = &run.font_runs()[0].font.font;"""
+
+[[mutant]]
+name = "fonts: every stretch is in the text's first font"
+file = "crates/layout/src/fragment.rs"
+from = """                    // The fonts are of every run the text is in.
+                    let Some(font) = self.run.font_of(part.run_index) else {
+                        debug_assert!(false, "a run of no font: {}", part.run_index);
+                        return;
+                    };
+                    let start = among(index);"""
+to = """                    // The fonts are of every run the text is in.
+                    let Some(font) = self.run.fonts.first() else {
+                        debug_assert!(false, "a run of no font: {}", part.run_index);
+                        return;
+                    };
+                    let start = among(index);"""
+
+[[mutant]]
+name = "fonts: a text of several fonts is said to be in its first"
+file = "crates/layout/src/fragment.rs"
+from = """        if let [only] = &self.run.fonts[..] {
+            #[cfg(debug_assertions)]"""
+to = """        if let [only, ..] = &self.run.fonts[..] {
+            #[cfg(not(debug_assertions))]"""
+
+[[mutant]]
+name = "fonts: a stretch starts at its glyph among all, hidden or not"
+file = "crates/layout/src/fragment.rs"
+from = """                        f(font, start.saturating_sub(visible.start));"""
+to = """                        f(font, start);"""
+
+[[mutant]]
+name = "fonts: glyphs hidden at the start count"
+file = "crates/layout/src/fragment.rs"
+from = """        let among = |index: usize| index.clamp(visible.start, visible.end.max(visible.start));"""
+to = """        let among = |index: usize| index.clamp(0, visible.end.max(visible.start));"""
+
+[[mutant]]
+name = "fonts: glyphs hidden at the end count"
+file = "crates/layout/src/fragment.rs"
+from = """        let among = |index: usize| index.clamp(visible.start, visible.end.max(visible.start));"""
+to = """        let among = |index: usize| index.max(visible.start);"""
+
+[[mutant]]
+name = "fonts: a font that draws no visible glyph is given"
+file = "crates/layout/src/fragment.rs"
+from = """                    if among(index) > start && last.is_none_or(|last| last != font) {"""
+to = """                    if last.is_none_or(|last| last != font) {"""
+
+[[mutant]]
+name = "fonts: shaped runs in one font are two stretches"
+file = "crates/layout/src/fragment.rs"
+from = """                    if among(index) > start && last.is_none_or(|last| last != font) {"""
+to = """                    if among(index) > start {"""
+
+[[mutant]]
+name = "fonts: only the first stretch is given"
+file = "crates/layout/src/fragment.rs"
+from = """                    if among(index) > start && last.is_none_or(|last| last != font) {"""
+to = """                    if among(index) > start && last.is_none() {"""
+
+[[mutant]]
+name = "fonts: visible glyphs are all drawn, hidden at the start or not"
+file = "crates/layout/src/fragment.rs"
+from = """            if index >= self.hidden_before {
+                f(id, at);"""
+to = """            if true {
+                f(id, at);"""
+
+[[mutant]]
+name = "paint: each op has every glyph before its end"
+file = "crates/paint/src/lib.rs"
+from = """            let of = start..end;
+            let op = PaintOp::DrawGlyphs {"""
+to = """            let of = 0..end;
+            let op = PaintOp::DrawGlyphs {"""
+
+[[mutant]]
+name = "paint: each op has every glyph from its start"
+file = "crates/paint/src/lib.rs"
+from = """            .chain([ids.len()]);
+        let mut glyphs: SmallVec<[(PaintOp, RectF); 1]> = SmallVec::new();"""
+to = """            .chain([ids.len()])
+            .map(|_| ids.len());
+        let mut glyphs: SmallVec<[(PaintOp, RectF); 1]> = SmallVec::new();"""
+
+[[mutant]]
+name = "fonts: glyphs hidden at the end are drawn"
+file = "crates/layout/src/fragment.rs"
+from = """        self.for_each_glyph(self.hidden_from.unwrap_or(usize::MAX), |id, at| {"""
+to = """        self.for_each_glyph(usize::MAX, |id, at| {"""

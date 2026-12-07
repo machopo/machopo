@@ -426,53 +426,73 @@ impl TextFragment {
         }
     }
 
-    /// Calls `f` with each glyph `text-overflow` doesn't hide
-    /// (`hidden_before`, `hidden_from`), placed as
-    /// [`Self::for_each_glyph`] places it, and the font it is drawn in:
-    /// the glyphs of one shaped run after another, in the order they are
-    /// drawn, each run's in its font (Blink's
-    /// `ShapeResultView::ForEachGlyph` gives each glyph's
-    /// `SimpleFontData`). What paints draws a stretch in one font at a
-    /// time.
-    pub fn for_each_visible_glyph_in_its_font<'a>(
-        &'a self,
-        mut f: impl FnMut(&'a RunFont, u32, PointF),
-    ) {
-        let (x, baseline) = (self.x, self.baseline);
-        let count = self.hidden_from.unwrap_or(usize::MAX);
+    /// Each glyph `text-overflow` doesn't hide (`hidden_before`,
+    /// `hidden_from`), as [`Self::for_each_glyph`]: in the order they are
+    /// drawn, whatever fonts they are in
+    /// ([`Self::for_each_font_of_visible_glyphs`]).
+    pub fn for_each_visible_glyph(&self, mut f: impl FnMut(u32, PointF)) {
+        let mut index = 0_usize;
+        self.for_each_glyph(self.hidden_from.unwrap_or(usize::MAX), |id, at| {
+            if index >= self.hidden_before {
+                f(id, at);
+            }
+            index = index.saturating_add(1);
+        });
+    }
+
+    /// The fonts the glyphs [`Self::for_each_visible_glyph`] gives are
+    /// drawn in: `f` is given the font of each stretch of them in one
+    /// font, in the order they are drawn, and which of them the stretch
+    /// starts with (Blink's `ShapeResultView::ForEachGlyph` gives each
+    /// glyph's `SimpleFontData`). Shaped runs next to each other in one
+    /// font are one stretch, and a font that draws none of them isn't
+    /// given.
+    ///
+    /// This is asked apart from the glyphs: paint places every glyph of
+    /// every run in each paint, and nearly every run is in one font, said
+    /// here with nothing read.
+    pub fn for_each_font_of_visible_glyphs<'a>(&'a self, mut f: impl FnMut(&'a RunFont, usize)) {
+        if let [only] = &self.run.fonts[..] {
+            #[cfg(debug_assertions)]
+            self.for_each_font_start(|font, start| {
+                assert_eq!((font, start), (only, 0), "the one font of a text");
+            });
+            f(only, 0);
+            return;
+        }
+        self.for_each_font_start(f);
+    }
+
+    /// [`Self::for_each_font_of_visible_glyphs`], from the shaped runs
+    /// the glyphs are of.
+    fn for_each_font_start<'a>(&'a self, mut f: impl FnMut(&'a RunFont, usize)) {
+        let visible = self.hidden_before..self.hidden_from.unwrap_or(usize::MAX);
+        // Which of the visible glyphs the glyph at `index` is, or would be.
+        let among = |index: usize| index.clamp(visible.start, visible.end.max(visible.start));
+        let mut last: Option<&RunFont> = None;
+        let mut index = 0_usize;
         match &self.glyphs {
             TextGlyphs::Shaped(span) => {
                 let shaped = &self.run.shaped;
-                let mut offset = 0.0;
-                let mut index: usize = 0;
                 span.for_each_part(shaped, |part| {
                     // The fonts are of every run the text is in.
                     let Some(font) = self.run.font_of(part.run_index) else {
                         debug_assert!(false, "a run of no font: {}", part.run_index);
                         return;
                     };
-                    if index >= count {
-                        return;
+                    let start = among(index);
+                    part.for_each_glyph(shaped, |_| index = index.saturating_add(1));
+                    if among(index) > start && last.is_none_or(|last| last != font) {
+                        f(font, start.saturating_sub(visible.start));
+                        last = Some(font);
                     }
-                    part.for_each_glyph(shaped, |g| {
-                        if index >= self.hidden_before && index < count {
-                            f(
-                                font,
-                                g.id,
-                                PointF::new(x + (g.x_offset + offset), baseline + g.y_offset),
-                            );
-                        }
-                        offset += g.advance;
-                        index = index.saturating_add(1);
-                    });
                 });
             }
             TextGlyphs::Owned(glyphs) => {
-                let Some(font) = self.run.fonts.first() else {
-                    return;
-                };
-                for &(id, at) in glyphs.iter().take(count).skip(self.hidden_before) {
-                    f(font, id, PointF::new(x + at.x, baseline + at.y));
+                if let Some(font) = self.run.fonts.first()
+                    && among(glyphs.len()) > among(0)
+                {
+                    f(font, 0);
                 }
             }
         }

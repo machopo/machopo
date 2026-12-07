@@ -2392,6 +2392,11 @@ impl InlineLayout {
                         has_glyphs |= stretch.has_glyphs;
                         span = Some(span.map_or(stretch.start, |span| span.start)..stretch.end);
                         rest.start = stretch.end;
+                        // Nearly every slice is of one run: nothing is
+                        // asked of what is left when it is nothing.
+                        if rest.start >= rest.end {
+                            break;
+                        }
                     }
                     // A cluster of no glyph (a preserved `\n` at a line's
                     // end, a soft hyphen the line doesn't end at) stays in
