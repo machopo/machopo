@@ -143,3 +143,13 @@ Linux x86_64（Fedora 45）。做了 slider 的 thumb；照 `order` 排子節點
 **跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 520；`paint` 10 和 314；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt html/rendering css/css-flexbox css/css-ui`（565 個測試，8725 個檢查）：2 個非預期，都是預期 FAIL 而 PASS 的 subtest，在 `html/rendering/widgets/shadow-dom.html`（`<select multiple>` 和 `<select size=4>` 有帶 slot 的 shadow tree）。是 DOM 的行為，這份 RFC 沒有改到 `dom`；沒有在純 `main` 上重跑確認，預期檔沒有動。
 
 **量測**（這一步 `f756735f`對第 2 段 `8a91c811`，兩個版本輪流各 3 輪）。Speedometer 的五個 suite（中位數，ms）：NewsSite-Next 65.1 → 65.5（+0.5%）、NewsSite-Nuxt 53.7 → 53.6（−0.2%）、TodoMVC-Svelte-Complex-DOM 14.2 → 14.0（−1.8%）、React-Stockcharts-SVG 74.2 → 75.8（+2.2%，區間 73.3–76.0 對 73.7–77.2）、Perf-Dashboard 47.3 → 47.1（−0.4%）；幾何平均 +0.1%。blink-perf 的十頁時間的幾何平均 −0.4%：`many-block-children-fixed-inline-size` +2.3% runs/s（子節點很多的盒子，不再複製子節點的清單），`flexbox-lots-of-data` +1.2%（第 2 段的 −1.9% 回來了），其餘在 ±0.7% 以內。這一步在取樣裡約 0.75 ms、分散在 20 個 suite，Speedometer 上分不出來是預期的；Stockcharts 的 +2.2% 沒有另外查（這一步只動到有 slider 的盒子走的路，區間重疊）。
+
+### 第 4、5 段開始前的量測（2026-12-07）
+
+都是暫時加在程式裡的計數（`eprintln!`），用 `bench.py speedometer --suites … --browser machopo --iterations 2` 跑、從 `machopo.log` 讀，量完還原，沒有 commit。
+
+**SVG（React-Stockcharts-SVG）**：`collect_again` 重抓 `<svg>` 時把新舊兩棵 `SvgSource` 照位置比對。兩個 iteration 共 52 次重抓、30852 個節點次；整棵子樹和上一次相等的節點 20546 個（67%）；不相等但同一個 DOM 節點的 9650 個，其中種類和樣式也相同的 1486 個。照步驟：平移的 20 次每次是 723 個節點、721 個相同；縮放的 32 次是 450 到 720 個節點、170 到 210 個相同。
+
+**巢狀的 flexbox（NewsSite-Next）**：`lay_out_box` 進來時照盒子記下輸入，`layout()` 結束時彙總。兩個 iteration 共 323 次排版：76294 次呼叫、13841 個盒子次；flex 容器 8410 個次、54121 次呼叫，其中 `PerformLayout` 7198 次；輸入完全相同的重複 0 次。一個 flex 容器在一次排版裡被呼叫的次數（次數：容器數）：1：349、2：740、3：571、4：1770、5：1156、6：300、7：890、8：180、9：174、10：511、12：1424、13：345。照外面有幾層 flex 容器（層數：容器數、呼叫數、平均）：0：314、317、1.0；1：352、720、2.1；2：478、1158、2.4；3：665、3305、5.0；4：685、3382、4.9；5：831、4601、5.5；6：1058、5284、5.0；7：2642、24683、9.3；8：617、5226、8.5；9：168、645、3.8；10：300、1800、6.0；11：300、3000、10.0。把「只量大小、高度未知」的呼叫的可用高度當成一樣之後，不同的輸入是 55339 個（全部的盒子），flex 容器少 14867 次。
+
+**上限**（`compute_box` 裡把這一類的可用高度一律換成 max-content，不是對的規則；對 `8513173b`，兩個版本輪流各 3 輪）：NewsSite-Next 65.0 (63.9–66.4) → 60.3 (59.8–62.8)，−7.2%；NewsSite-Nuxt 53.7 (53.0–54.7) → 50.5 (49.6–52.5)，−6.0%。
