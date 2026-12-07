@@ -9,7 +9,7 @@
 | 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
 | 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
 | 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
-| 4. SVG 的子樹 | | |
+| 4. SVG 的子樹（量了再決定留不留） | ✅ | 2026-12-07 |
 | 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
 
 ## 驗收
@@ -21,6 +21,10 @@
 | debug build 的交叉檢查：容許捨入、抓得到漏掉的盒子 | `cargo test -p layout --lib reach_tests` |
 | fragment 的子節點的順序和 out-of-flow 盒子的位置：float 在 in-flow 之後且不算進位置、直接在 table 裡的 column 沒有 fragment、每個 out-of-flow 盒子的 parent 都拿到它的新 fragment | `cargo test -p layout --test it update::each_out_of_flow_boxs_parent_has_its_new_fragment update::an_out_of_flow_box_after_a_float_is_before_the_in_flow_children tables::columns_give_widths` |
 | range 的 thumb 在它的值的位置上，只沿著 track 移動 | `cargo test -p layout --test it form_controls::a_ranges_thumb_is_at_its_value_along_the_track`；`cargo test -p paint --test it theme::` |
+| `<svg>` 的內容重排時沿用上一次的節點：只重排變了的節點和它的祖先；容器自己的屬性變了不動子節點；尾端加減不動前面的、前面插入重排後面的；換了元素不沿用；viewport 變了全部重排 | `cargo test -p layout --test it update::a_changed_svg_keeps_the_nodes_of_what_is_the_same` |
+| 節點的來源除了樣式以外的部分（不是 property 的屬性、漸層、`<clipPath>`）變了，只重排那個節點 | `cargo test -p layout --test it update::an_svg_node_is_laid_out_again_with_what_it_is_laid_out_from` |
+| 有 `viewBox` 的 `<svg>` 改變大小只換內容的變換；盒子重排成同樣大小時整個沿用；巢狀的 `<svg>` 和 `<use>` 畫的東西在 viewport 一樣大時沿用 | `cargo test -p layout --test it update::a_resized_svg update::an_svg_laid_out_again update::a_nested_viewports` |
+| pre-paint 放掉 `<svg>` 的上一個 fragment 時，留著和新的 fragment 共用的節點的狀態 | `cargo test -p paint --test it paint_controller::an_svgs_last_fragment_let_go_of_leaves_the_states_of_the_nodes_it_shares` |
 
 ## 做過的檢查
 
@@ -174,4 +178,20 @@ Linux x86_64（Fedora 45）。做過的一版和不採用的理由在 `README.md
 ### 第 3 段還原（2026-12-07）
 
 `place_slider_thumbs` 還原成第 2 段的樣子（「已決定的事項」第 7 條），`form_controls::a_ranges_thumb_is_at_its_value_along_the_track` 留著。`mutants-3.toml` 改成對還原後的程式，5 條都抓到（比例不乘、track 的空間不扣尾端的內距、thumb 不算尾端的 margin、不放 thumb、垂直方向也照水平的量移動）。上面第 3 段記的量測是還原前那一版的。
+
+### 第 4 段：SVG 的子樹（2026-12-07）
+
+Linux x86_64（Fedora 45）。做法在 `README.md` 的第 4 段。
+
+**新的測試**：`layout` 的 `update::a_changed_svg_keeps_the_nodes_of_what_is_the_same`、`an_svg_node_is_laid_out_again_with_what_it_is_laid_out_from`、`a_resized_svg_with_a_view_box_keeps_its_nodes`、`an_svg_laid_out_again_as_big_has_the_content_it_had`、`a_nested_viewports_content_is_kept_while_the_viewport_is_as_big`（看的是哪些節點是上一次的那一個，和排了幾個：`LayoutUpdate::svg_nodes_laid_out`；每一步照舊和從頭建的樹比對）；`paint` 的 `paint_controller::an_svgs_last_fragment_let_go_of_leaves_the_states_of_the_nodes_it_shares`。
+
+**mutation test**（`mutants-4.toml`，`cargo test -p layout -p paint`）：第一次 22 條抓到 21 條。沒抓到的是「樣式只比是不是同一份、不做深比對」：試了六種會重算樣式而結果相同的改法（沒有規則的 class、設成同一個值的屬性、`style` 屬性、祖先的規則、無關的屬性），樣式引擎都留著原本那一份，深比對沒有走到的情況，所以拿掉（clip 的比對也簡化成一個 `==`）。改完 20 條都抓到：整個沿用的三個條件、最外層和每一層的 viewport 比對（各自的「一律當成相同」和「一律不同」）、`same_but_children` 的五個欄位、子節點是不是上一次的那一個、子節點的數目、照位置、計數、盒子不把上一次的結果交下去、pre-paint 清狀態的兩個方向和狀態上記的那一次 pre-paint。
+
+**找到的**：
+
+- `paint` 的 pre-paint 用 SVG 節點的位址當 key 記狀態，放掉一個 fragment 時把它的節點的狀態都清掉。節點共用之後這不再成立，做法見 `README.md` 的第 4 段。現在的走訪都是先放掉舊的 fragment 再走新的，測試是手動把新的 fragment 搬到比較早走到的盒子底下做出來的。
+- `<svg>` 自己的樣式或屬性改變時，它的盒子是重建的（測試裡看到：盒子沒有上一個 fragment），所以那時沒有沿用；容器改變大小、內容改變時才有。
+- 樣式引擎重算出相同的樣式時留著原本那一份（上面的六種改法）。
+
+**跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 和 525；`paint` 10 和 315；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout -p paint -p renderer --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個）、`test.py wpt svg css/css-masking html/rendering/replaced-elements`（345 個測試，9116 個檢查）：都沒有非預期的結果，交叉檢查沒有觸發。
 

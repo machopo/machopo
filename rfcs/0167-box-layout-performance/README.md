@@ -106,7 +106,18 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 - **B：A 加上只重抓變了的元素**。要知道 `<svg>` 底下哪些元素變了（DOM 那一側的 dirty 資訊），範圍大得多；多省的上限是平移那 10 次的重抓，約 2 ms。
 - **C：不做**，留給把 SVG 元素做成 box tree 裡各自的盒子（Blink 的 `LayoutSVG*`）的另一份 RFC，重抓、重排和 paint 的重畫一起解決。
 
-目前的看法：A，排在第 5 段之後（第 5 段量到的上限比較大）。
+選了 A（「已決定的事項」第 6 條），做完量了再決定留不留（第 7 條）。
+
+做成的樣子：
+
+- **上一次的結果在哪**：`SvgFragment` 記著它是從哪一份 `SvgSource`、在多大的 content box 裡排的（`from`，不算在它的相等比較裡）。建 `<svg>` 盒子的 fragment 時，盒子留著的上一個 fragment 的 `SvgFragment` 就是上一次的結果，不另外存狀態。來源是同一份、大小也相同時整個沿用。
+- **比對**：一趟由下往上。每個節點先排子節點（子節點各自決定沿用或重排），自己在「除了子節點以外和上一次同位置的來源相同」（`SourceNode::same_but_children`：元素、樣式、種類和屬性、paint server、clip）而且每個子節點都是上一次的那一個時沿用，否則重排。樣式只比是不是同一份：樣式引擎重算出相同的樣式時留著原本那一份（試過 class、屬性、`style` 屬性和祖先的規則，重算後相同的都是同一份），所以不做深比對；哪天不是同一份了，只是少沿用，結果不會錯。
+- **所在的 viewport**：子節點是在 parent 給的 viewport 和 `<use>` 給的大小裡排的（`SourceNode::below`：`<g>` 原樣傳下去，`<use>` 加上它的 `width` 和 `height`，巢狀的 `<svg>` 和 `<symbol>` 換成自己的 viewport）。新舊算出來的不同時，底下的節點都沒有可沿用的；所以 `<g>` 換了 `transform` 只重排它自己，巢狀的 `<svg>` 換了 `x` 只重排它自己、換了 `width` 連同底下的。最外層有 `viewBox` 時，盒子改變大小只換 `content_transform`。
+- **照位置**：第 i 個子節點只和上一次的第 i 個比。中間插入或移除一個元素，它後面的兄弟都重排（Stockcharts 的平移和縮放沒有這種情況；照元素比對要多一張表）。
+- **沒有沿用的情況**：`<svg>` 自己的樣式或屬性改變時盒子是重建的，沒有上一個 fragment。
+- **型別**：`SvgFragment::children` 和 `SvgNodeKind::Container`、`Hidden` 的子節點是 `Vec<Arc<SvgNode>>`。`paint`、hit test、intersection 和 `svg_geometry` 讀它們的地方只改了型別。
+- **pre-paint**（`paint`）：它用節點的位址記每個 SVG 節點的狀態。節點共用之後，盒子的上一個 fragment 和新的 fragment 有同一個位址的節點：放掉上一個時不能把這一次 pre-paint 剛走到的清掉，所以每筆狀態多記是哪一次 pre-paint 走到的（`SvgState::epoch`），只清不是這一次的。現在的走訪都是先放掉舊的再走新的，這個情況只有測試裡手動搬 fragment 才做得出來；留著是因為漏了的後果是 hit test 找不到狀態而 panic。
+- **交叉檢查**（debug build）：帶著上一次的結果排完，再不帶地從頭排一次，比對整個結果相同。
 
 ### 第 5 段：巢狀的 flexbox
 
@@ -156,6 +167,7 @@ flexbox「會給 item 高度」：row 裡是自己的 `height` 不是長度的 i
 ## 缺點
 
 - 每個 fragment 多一個欄位，建 fragment 時多算一次（原本沒有人問的 fragment 也算）。
+- 第 4 段：每個 SVG 節點各自配置（原本和兄弟在同一個陣列裡），第一次排比原本多一次配置；排好的結果留著它的來源，直到下一次排完才放掉；`paint` 的每筆 SVG 狀態多 8 byte。排版讀的東西要守著「只來自來源、viewport 和 `<use>` 的大小」這條規則（`docs/architecture.md` 的「快取和增量：加新東西時要跟著改的地方」）。
 - 五處加起來最多約 +15 ms 裡的十來 ms；JS（+63）和 DOM（+33）的差距更大，這份排在前面是因為原因集中、範圍清楚。
 
 ## 理由和其他做法

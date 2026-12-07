@@ -489,6 +489,9 @@ pub struct LayoutUpdate {
     /// over a line's end draws: once for the lines ending in the same run
     /// and style.
     pub space_advances_read: usize,
+    /// The nodes of `<svg>`s' content laid out, not kept from the last
+    /// layout of what is the same in it.
+    pub svg_nodes_laid_out: usize,
 }
 
 /// How a new style differs from the one a box has (Blink's
@@ -1705,6 +1708,16 @@ impl BoxTree {
             .any(|child| child.fragment.sticky_below || sticky::sticks(&child.fragment));
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
+        // An `<svg>`'s content, with the nodes of its last layout where
+        // what is in it is the same.
+        let svg = b
+            .replaced
+            .as_ref()
+            .and_then(|r| r.svg.as_ref())
+            .map(|source| {
+                let last = b.fragment.as_ref().and_then(|last| last.svg.as_ref());
+                source.lay_out(content_size, last, &mut self.last_layout.svg_nodes_laid_out)
+            });
         let fragment = Arc::new(BoxFragment {
             reach: Reach::of_box(size, fixed_to_viewport, &b.style, &lines, &children),
             node: b.node,
@@ -1719,11 +1732,7 @@ impl BoxTree {
                 .replaced
                 .as_ref()
                 .is_some_and(replaced::Replaced::is_canvas),
-            svg: b
-                .replaced
-                .as_ref()
-                .and_then(|r| r.svg.as_ref())
-                .map(|source| Arc::new(source.lay_out(content_size))),
+            svg,
             svg_image: b
                 .replaced
                 .as_ref()

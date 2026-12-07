@@ -1450,8 +1450,9 @@ fn hits_at(pre: &PrePaint, point: PointF) -> impl Fn(&Target<'_>) -> bool + '_ {
     move |target: &Target<'_>| {
         let in_state = |state: PropertyTreeState| point_in_state(pre, &from_root, point, state);
         match (target.svg, target.cell) {
-            (Some(node), Some(cell)) => in_state(pre.svg_states[&(node as *const SvgNode)])
-                .is_some_and(|p| text_cell_hit(cell, p)),
+            (Some(node), Some(cell)) => {
+                in_state(pre.svg_state(node)).is_some_and(|p| text_cell_hit(cell, p))
+            }
             (Some(node), None) => svg_hit(pre, &in_state, node),
             (None, _) => in_state(target.state).is_some_and(|p| target.rect.contains(p)),
         }
@@ -1482,13 +1483,14 @@ fn svg_hit(
     node: &SvgNode,
 ) -> bool {
     match &node.kind {
-        SvgNodeKind::Shape(shape) => in_state(pre.svg_states[&(node as *const SvgNode)])
-            .is_some_and(|p| shape_hit(node, shape, p)),
+        SvgNodeKind::Shape(shape) => {
+            in_state(pre.svg_state(node)).is_some_and(|p| shape_hit(node, shape, p))
+        }
         SvgNodeKind::Container(children) => {
             children.iter().any(|child| svg_hit(pre, in_state, child))
         }
         SvgNodeKind::Hidden(_) => false,
-        SvgNodeKind::Text(text) => in_state(pre.svg_states[&(node as *const SvgNode)])
+        SvgNodeKind::Text(text) => in_state(pre.svg_state(node))
             .is_some_and(|p| text.cells.iter().any(|cell| text_cell_hit(cell, p))),
     }
 }
@@ -1825,7 +1827,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
             // Each character, from the last, as the element it is in; the
             // `<text>` is found by its own characters only.
             SvgNodeKind::Text(text) => {
-                let state = self.pre.svg_states[&(node as *const SvgNode)];
+                let state = self.pre.svg_state(node);
                 for cell in text.cells.iter().rev() {
                     let hit = self.found(Target {
                         text: None,
@@ -1849,7 +1851,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         self.found(Target {
             text: None,
             rect: RRectF::from_rect(rect),
-            state: self.pre.svg_states[&(node as *const SvgNode)],
+            state: self.pre.svg_state(node),
             node: Some(node.node),
             scroll,
             container: None,
