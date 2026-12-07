@@ -341,6 +341,8 @@ pub enum ObjectRef<'gc> {
     DomStringMap(Gc<'gc, DomStringMap>),
     NamedNodeMap(Gc<'gc, crate::NamedNodeMap>),
     DomParser(Gc<'gc, crate::DomParser>),
+    TextDecoder(Gc<'gc, crate::TextDecoder>),
+    TextEncoder(Gc<'gc, crate::TextEncoder>),
     Range(Gc<'gc, crate::Range>),
     NodeIterator(Gc<'gc, crate::NodeIterator>),
     TreeWalker(Gc<'gc, crate::TreeWalker>),
@@ -415,6 +417,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomStringMap(object) => object.erase(),
             Self::NamedNodeMap(object) => object.erase(),
             Self::DomParser(object) => object.erase(),
+            Self::TextDecoder(object) => object.erase(),
+            Self::TextEncoder(object) => object.erase(),
             Self::Range(object) => object.erase(),
             Self::NodeIterator(object) => object.erase(),
             Self::TreeWalker(object) => object.erase(),
@@ -834,6 +838,18 @@ impl<'gc> From<Gc<'gc, crate::DomParser>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::TextDecoder>> for ObjectRef<'gc> {
+    fn from(decoder: Gc<'gc, crate::TextDecoder>) -> Self {
+        Self::TextDecoder(decoder)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::TextEncoder>> for ObjectRef<'gc> {
+    fn from(encoder: Gc<'gc, crate::TextEncoder>) -> Self {
+        Self::TextEncoder(encoder)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::Range>> for ObjectRef<'gc> {
     fn from(range: Gc<'gc, crate::Range>) -> Self {
         Self::Range(range)
@@ -900,6 +916,8 @@ pub enum ObjectRoot {
     DomStringMap(Persistent<DomStringMap>),
     NamedNodeMap(Persistent<crate::NamedNodeMap>),
     DomParser(Persistent<crate::DomParser>),
+    TextDecoder(Persistent<crate::TextDecoder>),
+    TextEncoder(Persistent<crate::TextEncoder>),
     Range(Persistent<crate::Range>),
     NodeIterator(Persistent<crate::NodeIterator>),
     TreeWalker(Persistent<crate::TreeWalker>),
@@ -977,6 +995,8 @@ impl ObjectRoot {
             Self::DomStringMap(root) => ObjectRef::DomStringMap(root.get(cx)),
             Self::NamedNodeMap(root) => ObjectRef::NamedNodeMap(root.get(cx)),
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
+            Self::TextDecoder(root) => ObjectRef::TextDecoder(root.get(cx)),
+            Self::TextEncoder(root) => ObjectRef::TextEncoder(root.get(cx)),
             Self::Range(root) => ObjectRef::Range(root.get(cx)),
             Self::NodeIterator(root) => ObjectRef::NodeIterator(root.get(cx)),
             Self::TreeWalker(root) => ObjectRef::TreeWalker(root.get(cx)),
@@ -2194,6 +2214,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomStringMap(map) => self.string_map_wrapper_edge(map),
             ObjectRef::NamedNodeMap(map) => self.attribute_map_wrapper_edge(map),
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
+            ObjectRef::TextDecoder(decoder) => self.text_decoder_wrapper_edge(decoder),
+            ObjectRef::TextEncoder(encoder) => self.text_encoder_wrapper_edge(encoder),
             ObjectRef::Range(range) => self.range_wrapper_edge(range),
             ObjectRef::NodeIterator(iterator) => self.node_iterator_wrapper_edge(iterator),
             ObjectRef::TreeWalker(walker) => self.tree_walker_wrapper_edge(walker),
@@ -2322,6 +2344,12 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomStringMap(map) => ObjectRoot::DomStringMap(Persistent::new(self.gc, map)),
             ObjectRef::NamedNodeMap(map) => ObjectRoot::NamedNodeMap(Persistent::new(self.gc, map)),
             ObjectRef::DomParser(parser) => ObjectRoot::DomParser(Persistent::new(self.gc, parser)),
+            ObjectRef::TextDecoder(decoder) => {
+                ObjectRoot::TextDecoder(Persistent::new(self.gc, decoder))
+            }
+            ObjectRef::TextEncoder(encoder) => {
+                ObjectRoot::TextEncoder(Persistent::new(self.gc, encoder))
+            }
             ObjectRef::Range(range) => ObjectRoot::Range(Persistent::new(self.gc, range)),
             ObjectRef::NodeIterator(iterator) => {
                 ObjectRoot::NodeIterator(Persistent::new(self.gc, iterator))

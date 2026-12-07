@@ -2001,8 +2001,16 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         &mut self,
         index: usize,
         flags: dom_api::typed::BufferFlags,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<v8::Local<'s, v8::Value>> {
         self.with_scoped(|scoped| scoped.buffer_source_arg(index, flags))
+    }
+
+    fn uint8_array_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<usize> {
+        self.with_scoped(|scoped| scoped.uint8_array_arg(index, flags))
     }
 
     fn objects_arg<T: elise::HeapType>(
@@ -2047,6 +2055,14 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
     /// The view is the first argument, as `array_view_arg` took it.
     fn finish_filled_view(&mut self, bytes: Vec<u8>) {
         self.with_scoped(|scoped| scoped.finish_filled_view(bytes));
+    }
+
+    fn finish_new_uint8_array(&mut self, bytes: Vec<u8>) {
+        self.with_scoped(|scoped| scoped.finish_new_uint8_array(bytes));
+    }
+
+    fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {
+        self.with_scoped(|scoped| scoped.finish_encode_into(result));
     }
 
     fn body_arg(
@@ -2546,6 +2562,10 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
             Some(array) => bindings::with_view_bytes(&array, |bytes| f(Some(bytes))),
             None => f(None),
         }
+    }
+
+    fn copy_buffer_source(&mut self, value: v8::Local<'s, v8::Value>) -> Vec<u8> {
+        front::copy_validated_buffer_source(value)
     }
 
     fn incumbent_context<'gc>(

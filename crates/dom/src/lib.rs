@@ -148,7 +148,10 @@ pub use custom_element::{
     is_valid_custom_element_name,
 };
 pub use editing::ContentEditable;
-pub use encoding::{Encoding, encode_html, output_encoding, parse_url_with_encoding};
+pub use encoding::{
+    Encoding, TextDecoder, TextDecoderState, TextEncoder, encode_html, new_text_decoder,
+    output_encoding, parse_url_with_encoding,
+};
 pub use event::{
     CustomEventData, ErrorEventData, ErrorInfo, Event, EventFlags, EventState, EventTargetImpl,
     Listener, ListenerFlags, ObjectRef, ObjectRoot, PromiseRejectionEventData, ShadowEntry,

@@ -92,3 +92,26 @@ fn context_encoding_tracks_window_and_fixes_worker_to_utf8() {
         );
     });
 }
+
+#[test]
+fn text_decoder_and_encoder_survive_gc_and_keep_state() {
+    let mut dom = Dom::new();
+    let (decoder, encoder) = dom.mutate(|cx| {
+        let dec = cx.create_text_decoder(encoding_rs::SHIFT_JIS, true, true);
+        let enc = cx.create_text_encoder();
+        cx.with_text_decoder_state(dec, |s| s.do_not_flush = true);
+        (
+            elise::Persistent::new(cx.gc, dec),
+            elise::Persistent::new(cx.gc, enc),
+        )
+    });
+    dom.collect();
+    dom.read(|cx| {
+        let dec = decoder.get(cx.gc);
+        assert_eq!(cx.text_decoder_encoding(dec), encoding_rs::SHIFT_JIS);
+        assert!(cx.text_decoder_fatal(dec));
+        assert!(cx.text_decoder_ignore_bom(dec));
+        cx.with_text_decoder_state(dec, |s| assert!(s.do_not_flush));
+        let _ = encoder.get(cx.gc);
+    });
+}

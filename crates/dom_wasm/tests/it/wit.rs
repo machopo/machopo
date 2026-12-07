@@ -274,7 +274,9 @@ fn a_guest_gets_the_plain_members() {
             "Selection",
             "NodeIterator",
             "TreeWalker",
-            "Comment"
+            "Comment",
+            "TextDecoder",
+            "TextEncoder"
         ]
     );
     for interface in interfaces {

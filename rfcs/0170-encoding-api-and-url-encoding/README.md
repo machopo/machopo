@@ -1,7 +1,7 @@
 # RFC 0170：Encoding 補完（`TextEncoder`／`TextDecoder`、HTML URL 編碼與文件解碼修正）
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07
+- 狀態：✅ 已完成：2026-12-07（驗收與測試結果見 `progress.md`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -88,7 +88,8 @@ machopo 在 [crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.r
   - `pub fn parse_url_with_encoding(base: Option<&Url>, input: &str, encoding: &'static Encoding) -> Result<Url, url::ParseError>`：
     - 先取 `let out = output_encoding(encoding);`。
     - 若 `out == encoding_rs::UTF_8`，直接走 `Url::options().base_url(base).parse(input)` 零開銷快路徑。
-    - 否則掛上 `.encoding_override(Some(&|s| encode_html(out, s)))`（`url` crate 依 WHATWG URL 僅對 `http:`、`https:`、`ftp:`、`file:` 等非 `ws:`/`wss:` 的 special scheme 的 query 套用 `encoding_override`，fragment 維持 UTF-8）。
+    - 否則掛上 `.encoding_override(Some(&|s| encode_url_query(out, s)))`（`url` crate 依 WHATWG URL 僅對 `http:`、`https:`、`ftp:`、`file:` 等非 `ws:`/`wss:` 的 special scheme 的 query 套用 `encoding_override`，fragment 維持 UTF-8）。
+    - **為何區分 `encode_html` 與 `encode_url_query`**：原規劃直接把 `encode_html` 傳給 `encoding_override`，但 `url 2.5.8` 會把回傳 bytes 送進 query percent-encode set（不跳脫 `&`、`;`、`%`），直接回傳 literal `&#NNNN;` 會變成 `&%23NNNN;` 而非 WHATWG URL 規定的 `%26%23NNNN%3B`。因此保留 `encode_html`（literal `&#NNNN;`）供表單序列化複用，URL query 專用 `encode_url_query` 在 `had_errors` 時以 `encode_from_utf8_without_replacement` 將 `%26%23NNNN%3B` 餵回 `encoder`（`last = false`），讓 `ISO-2022-JP` 在 Roman 狀態維持不切回 ASCII、在 jis0208／katakana 狀態切回 ASCII（由 `encoding/iso-2022-jp-encoder.html` 與 `dom` 單元測試驗證）。
 
 ### 2. HTML `encoding-parse a URL` 接線
 
@@ -106,7 +107,7 @@ machopo 在 [crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.r
 
 ### 3. 文件解碼順修
 
-- **避免雙重剝除 BOM**：[crates/html/src/parser.rs](../../crates/html/src/parser.rs) 的 `opts()` 設定 `tokenizer: TokenizerOpts { discard_bom: false, ..Default::default() }`。依 HTML 規範，BOM 僅在位元組解碼層（`DocumentDecoder`）剝除一次，tokenizer 不應再移除 `U+FEFF`（亦讓 `DOMParser`／`innerHTML` 保留前導 `U+FEFF`）。實作時會核對 `crates/html` 既有測試與 `fast_path` 是否受影響。
+- **避免雙重剝除 BOM**：[crates/html/src/parser.rs](../../crates/html/src/parser.rs) 的 `opts()` 設定 `tokenizer: TokenizerOpts { discard_bom: false, ..Default::default() }`，且串流 parser `Parser::with_scripting()` 一併沿用 `opts().tokenizer`（原本傳 `TokenizerOpts::default()` 導致 `encoding/remove-only-one-bom.html` 首次執行全敗）。依 HTML 規範，BOM 僅在位元組解碼層（`DocumentDecoder`）剝除一次，tokenizer 不再移除 `U+FEFF`（亦讓 `DOMParser`／`innerHTML` 保留前導 `U+FEFF`）。
 - **XML MIME 預設 UTF-8**：[crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.rs) 的 `document_encoding()` 將 XML 判斷由 `mime_type == "application/xhtml+xml"` 擴充為 `matches!(mime_type, "text/xml" | "application/xml" | "application/xhtml+xml") || mime_type.ends_with("+xml")`。
 - **同源子 iframe 繼承父文件編碼**：`DocumentDecoder::new`（及 `DocumentLoader::new`）新增 `parent_encoding: Option<&'static Encoding>` 參數；於 [crates/renderer/src/render_thread/documents.rs](../../crates/renderer/src/render_thread/documents.rs) 在子 frame 與父 frame 為同源且父文件存在於同行程時傳入父文件編碼（跨站 OOPIF 必為跨源，依 HTML 不繼承）。當 `mime_type == "text/html"` 且無 BOM、無 transport `charset`、無 `<meta charset>` 時，優先回傳 `parent_encoding`（排除 `UTF_16BE`/`UTF_16LE` 仍依 HTML 規範核對 `encoding/utf-32*.html`）。
 
@@ -126,7 +127,8 @@ machopo 在 [crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.r
     - `encoding`：`encoding.name().to_ascii_lowercase()`（如 `"utf-8"`、`"shift_jis"`、`"windows-1252"`）。
     - `fatal`、`ignoreBOM`：回傳建構時選項。
   - `decode(input?: AllowSharedBufferSource, options?: TextDecodeOptions) -> USVString`：
-    - `input` 複用 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `AllowSharedBufferSource`（在 `typed.rs` 補上 `impl ArgType for Option<BufferSourceArg<SHARED, RESIZABLE>>`，`UNDEFINED_IS_DEFAULT = true`：省略或 `undefined` 視為 `None` → `&[]`；`null` 照走 `buffer_source_arg` 丟 `TypeError`；接受定長 `ArrayBuffer`、`SharedArrayBuffer` 及兩者上的 `ArrayBufferView`，透過 `bindings::copy_backing_store_bytes` 立即複製，拒絕 resizable `ArrayBuffer` 與 growable `SharedArrayBuffer`）。
+    - `input` 複用 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `AllowSharedBufferSource`（在 `typed.rs` 補上 `impl ArgType for Option<BufferSourceArg<SHARED, RESIZABLE>>`，`UNDEFINED_IS_DEFAULT = true`：省略或 `undefined` 視為 `None` → `&[]`；`null` 照走 `buffer_source_arg` 丟 `TypeError`；接受定長 `ArrayBuffer`、`SharedArrayBuffer` 及兩者上的 `ArrayBufferView`，拒絕 resizable `ArrayBuffer` 與 growable `SharedArrayBuffer`）。
+    - **延後複製順序修正**：原規劃在 `Front::buffer_source_arg`（`take` 階段）立即複製 bytes，但實測 `encoding/textdecoder-arguments.any.js` 抓到 `options.stream` getter 在參數轉換期間 detach `input` 的 `ArrayBuffer` 時，規範要求進入 method body 才取得副本（應解出空字串 `""`）。最終設計改為 `Front::buffer_source_arg` 僅透過 `validate_buffer_source_arg` 驗證型別與 `BufferFlags` 並保留 `Self::Any` handle，待全部參數轉換結束後才在 `OpFront::copy_buffer_source` 呼叫免 `PinScope` 的 `copy_validated_buffer_source`（透過 `bindings::copy_backing_store_bytes` 與 `bindings::with_view_bytes` 讀取現有 bytes，共享 buffer 走 relaxed `AtomicU8`）。
     - 依 WHATWG Encoding 步驟：若 `!do_not_flush`，先重置 `decoder` 為新實例；更新 `do_not_flush = options.stream`；`let last = !options.stream;`。
     - 若 `!fatal`，迴圈呼叫 `decoder.decode_to_string(rest, &mut out, last)` 直到 `InputEmpty`（使用 `max_utf8_buffer_length` 搭配 `unwrap_or`／checked 預留，避免溢位）。
     - 若 `fatal`，迴圈呼叫 `decoder.decode_to_string_without_replacement(rest, &mut out, last)`；遇 `DecoderResult::Malformed(_, _)` 丟 **`TypeError`**（`stream: false` 時因 `do_not_flush` 已設為 `false`，下次 `decode()` 會自動重置；`stream: true` 遇錯時依規範／WPT 核對狀態）。
@@ -139,8 +141,8 @@ machopo 在 [crates/dom_api/src/encoding.rs](../../crates/dom_api/src/encoding.r
   - `encodeInto(source: UsvString, destination: AllowSharedUint8Array) -> TextEncoderEncodeIntoResult`：
     - 依 WebIDL 參數順序先轉 `source`（`USVString`），再檢查 `destination`（登錄 `AllowSharedUint8Array` 至 `dom_api_macros` 的 `BUFFER_TYPES`）：先驗 `value.is_uint8_array()`（拒絕其他 `TypedArray`、`DataView`、裸 `ArrayBuffer`／`SharedArrayBuffer`），再呼叫 `dom_js` 既有的 `check_view(..., BufferFlags::new(true, false), "Uint8Array")`（接受定長 `ArrayBuffer` 與定長 `SharedArrayBuffer`，拒絕 resizable `ArrayBuffer` 與 growable `SharedArrayBuffer`；detached 定長 `Uint8Array` 視為長度 0）。
     - 逐 `char` 累加 `read`（`ch.len_utf16()`：BMP 與由 lone surrogate 轉來的 `U+FFFD` 為 1，增補平面字元為 2）與 `written`（`ch.len_utf8()`），直到下一個字元會超過 `destination.byte_length` 為止（整數運算使用 checked／saturated 並證明不溢位）。
-    - 透過 `Front` 結果回寫（比照 `finish_filled_view` 取 `arg(self.args, 1)`，透過 `backing_store_of_view_buffer` 呼叫 [bindings::write_backing_store_bytes](../../crates/bindings/src/buffer.rs) 從 `view.byte_offset()` 寫入；共享 buffer 走 `AtomicU8` `Ordering::Relaxed`、非共享走 `Cell::set`，`written == 0` 時略過 `view.buffer(scope)` 不 materialize，`dom_js` 維持零 `unsafe`），並回傳 `{ read, written }`（plain object，屬性以 `dictionary_members.txt` 登錄的 `read`／`written` 寫入）。
-- **字典成員登錄**：在 [crates/dom/dictionary_members.txt](../../crates/dom/dictionary_members.txt) 按字典序補入 `fatal`、`ignoreBOM`、`read`、`stream`、`written`。
+    - 透過 `Front` 結果回寫（比照 `finish_filled_view` 取 `arg(self.args, 1)`，透過 `backing_store_of_view_buffer` 呼叫 [bindings::write_backing_store_bytes](../../crates/bindings/src/buffer.rs) 從 `view.byte_offset()` 寫入；共享 buffer 走 `AtomicU8` `Ordering::Relaxed`、非共享走 `Cell::set`，`written == 0` 時略過 `view.buffer(scope)` 不 materialize，`dom_js` 維持零 `unsafe`），並以 `create_data_property` 回傳 `{ read, written }`（繞過 `Object.prototype` setter）。
+- **字典成員登錄**：在 [crates/dom/dictionary_members.txt](../../crates/dom/dictionary_members.txt) 按字典序補入輸入字典成員 `fatal`、`ignoreBOM`、`stream`（`TextEncoderEncodeIntoResult` 的 `read`／`written` 為純輸出物件屬性，依 `members::the_listed_member_names_are_the_dictionaries` 規則不列入）。
 
 ### 測試
 

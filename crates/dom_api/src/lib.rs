@@ -131,6 +131,7 @@ mod svg;
 mod svg_geometry;
 mod table;
 mod text_control;
+mod text_encoding;
 pub(crate) use dom::time_clamper;
 mod timer;
 mod token_list;

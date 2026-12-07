@@ -547,6 +547,30 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         })
     }
 
+    pub(crate) fn uint8_array_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<usize> {
+        let value = arg(self.args, index);
+        if !value.is_uint8_array() {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Uint8Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        }
+        let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Uint8Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        };
+        check_view(self.scope.scope(), &view, flags, "Uint8Array")?;
+        Some(view.byte_length())
+    }
+
     pub(crate) fn array_view_arg(&mut self, index: usize) -> Option<dom_api::typed::ArrayViewArg> {
         let value = arg(self.args, index);
         let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
@@ -619,9 +643,9 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         &mut self,
         index: usize,
         flags: dom_api::typed::BufferFlags,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<v8::Local<'s, v8::Value>> {
         let value = arg(self.args, index);
-        copy_buffer_source_arg(self.scope.scope(), value, flags, index)
+        validate_buffer_source_arg(self.scope.scope(), value, flags, index)
     }
 
     pub(crate) fn clone_arg(
@@ -1602,6 +1626,45 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             }
         }
         self.rv().set(view.into());
+    }
+
+    pub(crate) fn finish_new_uint8_array(&mut self, bytes: Vec<u8>) {
+        let len = bytes.len();
+        let scope = self.scope.scope();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let array = v8::Uint8Array::new(scope, buffer, 0, len)
+            .expect("a Uint8Array of its backing buffer's length");
+        self.rv().set(array.into());
+    }
+
+    pub(crate) fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {
+        let scope = self.scope.scope();
+        if !result.bytes.is_empty() {
+            let view = v8::Local::<v8::ArrayBufferView>::try_from(arg(self.args, 1))
+                .expect("a Uint8Array view, checked as it was taken");
+            let offset = view.byte_offset();
+            if let Some(buffer) = view.buffer(scope) {
+                let store = backing_store_of_view_buffer(buffer);
+                let _ = bindings::write_backing_store_bytes(&store, offset, &result.bytes);
+            }
+        }
+        let object = v8::Object::new(scope);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "V8 string and TypedArray lengths are strictly below 2^53"
+        )]
+        let read = v8::Number::new(scope, result.read as f64);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "V8 string and TypedArray lengths are strictly below 2^53"
+        )]
+        let written = v8::Number::new(scope, result.written as f64);
+        let read_key = templates::string(scope, "read");
+        let written_key = templates::string(scope, "written");
+        object.create_data_property(scope, read_key.into(), read.into());
+        object.create_data_property(scope, written_key.into(), written.into());
+        self.rv().set(object.into());
     }
 
     pub(crate) fn finish_cloned(
@@ -2839,6 +2902,8 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::DomStringMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::NamedNodeMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::DomParser(parser) => no_gc.wrap(cx.gc, wrapper, parser),
+        ObjectRef::TextDecoder(decoder) => no_gc.wrap(cx.gc, wrapper, decoder),
+        ObjectRef::TextEncoder(encoder) => no_gc.wrap(cx.gc, wrapper, encoder),
         ObjectRef::Range(range) => no_gc.wrap(cx.gc, wrapper, range),
         ObjectRef::NodeIterator(iterator) => no_gc.wrap(cx.gc, wrapper, iterator),
         ObjectRef::TreeWalker(walker) => no_gc.wrap(cx.gc, wrapper, walker),
@@ -3431,31 +3496,80 @@ pub(crate) fn copy_array_buffer_view_arg(
 }
 
 /// Standalone WebIDL `BufferSource` (`AllowSharedBufferSource` when
-/// `flags.allow_shared`) argument conversion.
+/// `flags.allow_shared`) validation without copying bytes yet.
+pub(crate) fn validate_buffer_source_arg<'s>(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'s, v8::Value>,
+    flags: dom_api::typed::BufferFlags,
+    index: usize,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        let kind = bindings::classify_array_buffer(buffer);
+        check_buffer_kind(scope, kind, flags, "ArrayBuffer")?;
+        return Some(value);
+    }
+    if flags.allow_shared
+        && let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value)
+    {
+        let kind = bindings::classify_shared_array_buffer(&shared);
+        check_buffer_kind(scope, kind, flags, "SharedArrayBuffer")?;
+        return Some(value);
+    }
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        check_view(scope, &view, flags, "ArrayBufferView")?;
+        return Some(value);
+    }
+    let expected = if flags.allow_shared {
+        "AllowSharedBufferSource"
+    } else {
+        "BufferSource"
+    };
+    crate::throw_type_error(
+        scope,
+        &format!(
+            "parameter {} is not of type '{expected}'.",
+            index.saturating_add(1)
+        ),
+    );
+    None
+}
+
+/// Copies the current bytes of a value already validated by
+/// [`validate_buffer_source_arg`]. Needs no `PinScope`, so it can run inside
+/// `OpFront` after later WebIDL argument conversions finish.
+pub(crate) fn copy_validated_buffer_source(value: v8::Local<'_, v8::Value>) -> Vec<u8> {
+    if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        if buffer.was_detached() {
+            return Vec::new();
+        }
+        let store = buffer.get_backing_store();
+        return bindings::copy_backing_store_bytes(&store, 0, buffer.byte_length())
+            .unwrap_or_default();
+    }
+    if let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value) {
+        let store = shared.get_backing_store();
+        return bindings::copy_backing_store_bytes(&store, 0, shared.byte_length())
+            .unwrap_or_default();
+    }
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        if view.byte_length() == 0 {
+            return Vec::new();
+        }
+        return bindings::with_view_bytes(&view, <[u8]>::to_vec);
+    }
+    Vec::new()
+}
+
+/// Standalone WebIDL `BufferSource` (`AllowSharedBufferSource` when
+/// `flags.allow_shared`) validation and immediate copy (used by unit tests).
+#[cfg(test)]
 pub(crate) fn copy_buffer_source_arg(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     flags: dom_api::typed::BufferFlags,
     index: usize,
 ) -> Option<Vec<u8>> {
-    match try_copy_buffer_source(scope, value, flags)? {
-        Some(bytes) => Some(bytes),
-        None => {
-            let expected = if flags.allow_shared {
-                "AllowSharedBufferSource"
-            } else {
-                "BufferSource"
-            };
-            crate::throw_type_error(
-                scope,
-                &format!(
-                    "parameter {} is not of type '{expected}'.",
-                    index.saturating_add(1)
-                ),
-            );
-            None
-        }
-    }
+    validate_buffer_source_arg(scope, value, flags, index).map(copy_validated_buffer_source)
 }
 
 #[cfg(test)]

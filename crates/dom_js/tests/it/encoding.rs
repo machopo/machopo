@@ -319,3 +319,199 @@ fn window_open_and_workers_use_document_encoding() {
         &["https://example.test/dir/sw.js?q=%86#%E2%80%A0"]
     );
 }
+
+#[test]
+fn text_decoder_labels_bom_streaming_fatal_and_allow_shared() {
+    let mut page = Page::new("https://example.test/");
+    // Constructor defaults, ASCII whitespace trimming, lowercase name, and option flags.
+    assert_eq!(
+        page.eval(
+            "const d0 = new TextDecoder(); \
+             const d1 = new TextDecoder(undefined, null); \
+             const d2 = new TextDecoder('  Shift_JIS\\t\\n\\f\\r ', { fatal: true, ignoreBOM: true }); \
+             [TextDecoder.length, d0.decode.length, d0.encoding, d0.fatal, d0.ignoreBOM, \
+              d1.encoding, d2.encoding, d2.fatal, d2.ignoreBOM].join('|')"
+        ),
+        "0|0|utf-8|false|false|utf-8|shift_jis|true|true"
+    );
+
+    // Invalid labels, non-WHATWG whitespace (VT / NBSP), `null`, and replacement encodings throw RangeError.
+    assert_eq!(
+        page.eval(
+            "const bad = ['bogus', null, '\\x0Butf-8', '\\u00A0utf-8', 'replacement', \
+              'csiso2022kr', 'hz-gb-2312', 'iso-2022-cn', 'iso-2022-cn-ext', 'iso-2022-kr']; \
+             bad.map(l => { try { new TextDecoder(l); return 'ok'; } catch (e) { return e.name; } }).every(n => n === 'RangeError')"
+        ),
+        "true"
+    );
+
+    // Optional input (`undefined` vs `null`), BOM stripping, split BOM, `ignoreBOM`, streaming flush.
+    assert_eq!(
+        page.eval(
+            "const d = new TextDecoder(); \
+             const rNull = (() => { try { d.decode(null); return 'ok'; } catch (e) { return e.name; } })(); \
+             const doubleBom = d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF])); \
+             const s1 = d.decode(new Uint8Array([0xEF, 0xBB]), { stream: true }); \
+             const s2 = d.decode(new Uint8Array([0xBF, 0x61]), { stream: true }); \
+             const s3 = d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x62])); \
+             const afterFlush = d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x63])); \
+             const keep = new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x7A])); \
+             const cut1 = d.decode(new Uint8Array([0xE4, 0xB8]), { stream: true }); \
+             const cut2 = d.decode(new Uint8Array([0xAD])); \
+             const trunc1 = d.decode(new Uint8Array([0xC2]), { stream: true }); \
+             const trunc2 = d.decode(undefined); \
+             [d.decode(), d.decode(undefined, null), rNull, doubleBom === '\\uFEFF', \
+              s1, s2, s3 === '\\uFEFFb', afterFlush, keep === '\\uFEFFz', cut1 + cut2, trunc1, trunc2 === '\\uFFFD'].join('|')"
+        ),
+        "||TypeError|true||a|true|c|true|中||true"
+    );
+
+    // Fatal decoding throws TypeError and resets state after `stream: false`.
+    assert_eq!(
+        page.eval(
+            "const fd = new TextDecoder('utf-8', { fatal: true }); \
+             const e1 = (() => { try { fd.decode(new Uint8Array([0xC0])); return 'ok'; } catch (e) { return e.name; } })(); \
+             const e2 = (() => { try { fd.decode(new Uint8Array([0xE4, 0xB8]), { stream: true }); fd.decode(); return 'ok'; } catch (e) { return e.name; } })(); \
+             const okAfter = fd.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x4F, 0x4B])); \
+             const sb = new TextDecoder('iso-8859-3', { fatal: true }); \
+             const e3 = (() => { try { sb.decode(new Uint8Array([0xA5])); return 'ok'; } catch (e) { return e.name; } })(); \
+             const u16 = new TextDecoder('utf-16le', { fatal: true }); \
+             const e4 = (() => { try { u16.decode(new Uint8Array([0x00])); return 'ok'; } catch (e) { return e.name; } })(); \
+             [e1, e2, okAfter, e3, e4].join('|')"
+        ),
+        "TypeError|TypeError|OK|TypeError|TypeError"
+    );
+
+    // Views with byteOffset, detached fixed AB, and AllowShared (without AllowResizable).
+    let mut coi_engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = coi_engine.top_frame();
+    coi_engine
+        .create_sandboxed_window(
+            top,
+            "https://example.test/",
+            Instant::now(),
+            dom_api::SandboxFlags::NONE,
+            true,
+            true,
+            false,
+        )
+        .expect("coi window");
+    let mut coi = Page::of(coi_engine);
+    assert_eq!(
+        coi.eval(
+            "const d = new TextDecoder('utf-8'); \
+             const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } }; \
+             const sab = new SharedArrayBuffer(6); \
+             new Uint8Array(sab).set([0x00, 0x68, 0x69, 0x21, 0x00, 0x00]); \
+             const sabView = new DataView(sab, 1, 3); \
+             const ab = new ArrayBuffer(4); ab.transfer(); \
+             const rab = new ArrayBuffer(4, { maxByteLength: 16 }); \
+             const drab = new ArrayBuffer(4, { maxByteLength: 16 }); const drabV = new Uint8Array(drab); drab.transfer(); \
+             const gsab = new SharedArrayBuffer(4, { maxByteLength: 16 }); \
+             [d.decode(sab).length, d.decode(sabView), d.decode(ab), \
+              errName(() => d.decode(rab)), errName(() => d.decode(new Uint8Array(rab))), \
+              errName(() => d.decode(drabV)), errName(() => d.decode(gsab)), \
+              errName(() => d.decode(new Uint8Array(gsab)))].join('|')"
+        ),
+        "6|hi!||TypeError|TypeError|TypeError|TypeError|TypeError"
+    );
+
+    // Bytes are copied after `options` conversion: detaching or mutating `input`
+    // inside the `stream` getter must be observed, while invalid `input` throws
+    // before `options` is read.
+    assert_eq!(
+        coi.eval(
+            "const d = new TextDecoder('utf-8'); \
+             const mk = () => { const ab = new ArrayBuffer(3); new Uint8Array(ab).set([0x41, 0x42, 0x43]); return ab; }; \
+             const liveAb = mk(); \
+             const ab1 = mk(); \
+             const rAb = d.decode(ab1, { get stream() { ab1.transfer(); return false; } }); \
+             const ab2 = mk(); const u8 = new Uint8Array(ab2); \
+             const rU8 = d.decode(u8, { get stream() { ab2.transfer(); return false; } }); \
+             const ab3 = mk(); const dv = new DataView(ab3, 1, 2); \
+             const rDv = d.decode(dv, { get stream() { ab3.transfer(); return false; } }); \
+             const ab4 = mk(); const mut = new Uint8Array(ab4); \
+             const rMut = d.decode(mut, { get stream() { mut[0] = 0x5A; return false; } }); \
+             let touched = false; \
+             const rOrder = (() => { try { d.decode(123, { get stream() { touched = true; return false; } }); return 'ok'; } catch (e) { return e.name; } })(); \
+             [d.decode(liveAb), rAb, rU8, rDv, rMut, rOrder, touched].join('|')"
+        ),
+        "ABC||||ZBC|TypeError|false"
+    );
+}
+
+#[test]
+fn text_encoder_encode_and_encode_into_including_sab() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_sandboxed_window(
+            top,
+            "https://example.test/",
+            Instant::now(),
+            dom_api::SandboxFlags::NONE,
+            true,
+            true,
+            false,
+        )
+        .expect("coi window");
+    let mut page = Page::of(engine);
+
+    assert_eq!(
+        page.eval(
+            "const enc = new TextEncoder(); \
+             const a = enc.encode('a'); const b = enc.encode('a'); \
+             const lone = Array.from(enc.encode('\\uDC00\\uD800')); \
+             const pair = Array.from(enc.encode('\\u{1D306}')); \
+             [TextEncoder.length, enc.encode.length, enc.encodeInto.length, enc.encoding, \
+              enc.encode().length, enc.encode(undefined).length, \
+              Array.from(enc.encode(null)).join(','), a !== b, a instanceof Uint8Array, \
+              lone.join(','), pair.join(',')].join('|')"
+        ),
+        "0|0|2|utf-8|0|0|110,117,108,108|true|true|239,191,189,239,191,189|240,157,140,134"
+    );
+
+    // `encodeInto`: offsets, filler preservation, astral cutoff, lone surrogates, SAB atomic write,
+    // detached view, arg-0 detach side-effect, prototype setter bypass, and strict type/flag checks.
+    assert_eq!(
+        page.eval(
+            "const enc = new TextEncoder(); \
+             const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } }; \
+             const small = new Uint8Array(4); \
+             const rSmall = enc.encodeInto('\\u{1D306}', small); \
+             const cut = new Uint8Array(3); cut.fill(0xAA); \
+             const rCut = enc.encodeInto('\\u{1D306}A', cut); \
+             const sab = new SharedArrayBuffer(16); \
+             const full = new Uint8Array(sab); full.fill(0x80); \
+             const slice = new Uint8Array(sab, 3, 10); \
+             const rSab = enc.encodeInto('\\uD834A\\uDF06A\\u00A5Hi', slice); \
+             const sabCheck = full[2] === 0x80 && full[13] === 0x80 && \
+               Array.from(slice).join(',') === '239,191,189,65,239,191,189,65,194,165'; \
+             const detAb = new ArrayBuffer(8); const detView = new Uint8Array(detAb); detAb.transfer(); \
+             const rDet = enc.encodeInto('abc', detView); \
+             const sideAb = new ArrayBuffer(8); const sideView = new Uint8Array(sideAb); \
+             const rSide = enc.encodeInto({ toString() { sideAb.transfer(); return 'abc'; } }, sideView); \
+             let setterHit = false; \
+             Object.defineProperty(Object.prototype, 'read', { configurable: true, set() { setterHit = true; } }); \
+             const rProto = enc.encodeInto('x', new Uint8Array(1)); \
+             delete Object.prototype.read; \
+             const rab = new ArrayBuffer(8, { maxByteLength: 32 }); \
+             const drab = new ArrayBuffer(8, { maxByteLength: 32 }); const drabV = new Uint8Array(drab); drab.transfer(); \
+             const gsab = new SharedArrayBuffer(8, { maxByteLength: 32 }); \
+             [rSmall.read, rSmall.written, Array.from(small).join(','), \
+              rCut.read, rCut.written, cut[0], \
+              rSab.read, rSab.written, sabCheck, \
+              rDet.read, rDet.written, rSide.read, rSide.written, setterHit, rProto.read, \
+              errName(() => enc.encodeInto('a', new Uint8ClampedArray(4))), \
+              errName(() => enc.encodeInto('a', new Int8Array(sab))), \
+              errName(() => enc.encodeInto('a', new DataView(sab))), \
+              errName(() => enc.encodeInto('a', sab)), \
+              errName(() => enc.encodeInto('a', new ArrayBuffer(4))), \
+              errName(() => enc.encodeInto('a', new Uint8Array(rab))), \
+              errName(() => enc.encodeInto('a', drabV)), \
+              errName(() => enc.encodeInto('a', new Uint8Array(gsab))), \
+              errName(() => enc.encodeInto('a'))].join('|')"
+        ),
+        "2|4|240,157,140,134|0|0|170|5|10|true|0|0|0|0|false|1|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"
+    );
+}

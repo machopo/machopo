@@ -1328,6 +1328,9 @@ const BUFFER_TYPES: &[&str] = &[
     "AllowSharedBufferSource",
     "AllowResizableBufferSource",
     "AllowSharedResizableBufferSource",
+    "AllowSharedUint8Array",
+    "NewUint8Array",
+    "EncodeIntoWritten",
 ];
 
 /// Every `dom_api::typed` return type whose `TypeDesc` is `TypeDesc::Promise(_)`.

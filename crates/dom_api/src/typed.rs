@@ -883,12 +883,22 @@ pub trait Front: DictFront {
     }
 
     /// Argument `index` as a WebIDL `BufferSource` (`AllowSharedBufferSource`
-    /// when `flags.allow_shared`), its bytes copied according to `flags`;
-    /// throws `TypeError` otherwise.
-    fn buffer_source_arg(&mut self, index: usize, flags: BufferFlags) -> Option<Vec<u8>> {
+    /// when `flags.allow_shared`), validated against `flags` without copying
+    /// bytes yet; throws `TypeError` otherwise. Bytes are copied later via
+    /// [`OpFront::copy_buffer_source`] after all argument conversions finish so
+    /// detaches or writes performed by later getters are observed.
+    fn buffer_source_arg(&mut self, index: usize, flags: BufferFlags) -> Option<Self::Any> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (index, flags);
-        unreachable!("a front end binding a member taking a BufferSource reads it")
+        unreachable!("a front end binding a member taking a BufferSource validates it")
+    }
+
+    /// Argument `index` as a `Uint8Array` validated with `flags`, returning its
+    /// current `byteLength` and keeping the view handle for `finish_encode_into`.
+    fn uint8_array_arg(&mut self, index: usize, flags: BufferFlags) -> Option<usize> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, flags);
+        unreachable!("a front end binding `encodeInto` validates its Uint8Array")
     }
 
     /// Argument `index`, any value, serialized for `structuredClone` (HTML's
@@ -1458,6 +1468,19 @@ pub trait Front: DictFront {
         let _ = bytes;
         unreachable!("a front end binding `getRandomValues` fills its view")
     }
+    /// A brand-new `Uint8Array` owning `bytes` (`TextEncoder.encode`).
+    fn finish_new_uint8_array(&mut self, bytes: Vec<u8>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = bytes;
+        unreachable!("a front end binding `TextEncoder.encode` returns a Uint8Array")
+    }
+    /// Writes `result.bytes` into the second argument (`Uint8Array` checked by
+    /// `uint8_array_arg`) and returns `{ read, written }`.
+    fn finish_encode_into(&mut self, result: EncodeIntoResult) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = result;
+        unreachable!("a front end binding `TextEncoder.encodeInto` writes its destination")
+    }
     /// `payload` deserialized in the receiver's realm, its ports these
     /// objects (`structuredClone()`'s); a `DataCloneError` if it can't be.
     fn finish_cloned(&mut self, payload: dom::SerializedMessage, ports: Vec<(ObjectRoot, usize)>) {
@@ -1637,6 +1660,15 @@ pub trait OpFront: FrontTypes {
         edge: &JsEdge,
         f: &mut dyn FnMut(Option<&[u8]>),
     );
+
+    /// Copies the current bytes of a buffer source already validated by
+    /// [`Front::buffer_source_arg`], after all WebIDL argument conversions have
+    /// completed (detached buffers or views yield an empty `Vec`).
+    fn copy_buffer_source(&mut self, value: Self::Any) -> Vec<u8> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = value;
+        unreachable!("a front end binding a member taking a BufferSource reads it")
+    }
 
     /// `edge` (a new timer's) made to refer to the rest arguments `rest`
     /// (`Front::rest_arg`), strongly.
@@ -6079,6 +6111,34 @@ impl ObjectType for dom::DomParser {
     }
 }
 
+impl ObjectType for dom::TextDecoder {
+    type Ref<'gc> = Gc<'gc, dom::TextDecoder>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::TextDecoder>(cx)
+            .expect("the front end's checks: `this` is a TextDecoder")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::TextDecoder(object)
+    }
+}
+
+impl ObjectType for dom::TextEncoder {
+    type Ref<'gc> = Gc<'gc, dom::TextEncoder>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::TextEncoder>(cx)
+            .expect("the front end's checks: `this` is a TextEncoder")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::TextEncoder(object)
+    }
+}
+
 impl ObjectType for dom::DomStringMap {
     type Ref<'gc> = Gc<'gc, dom::DomStringMap>;
 
@@ -7652,6 +7712,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::DomStringMap(_) => const { crate::declare::interface_index("DOMStringMap") },
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
+        ObjectRef::TextDecoder(_) => const { crate::declare::interface_index("TextDecoder") },
+        ObjectRef::TextEncoder(_) => const { crate::declare::interface_index("TextEncoder") },
         ObjectRef::Range(range) => {
             if cx.is_static_range(range) {
                 const { crate::declare::interface_index("StaticRange") }
@@ -8660,20 +8722,126 @@ pub struct BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>;
 impl<const SHARED: bool, const RESIZABLE: bool> ArgType for BufferSourceArg<SHARED, RESIZABLE> {
     const DESC: TypeDesc = TypeDesc::Any;
     const UNDEFINED_IS_DEFAULT: bool = false;
-    type Taken<T: FrontTypes> = Vec<u8>;
-    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u8];
+    type Taken<T: FrontTypes> = T::Any;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Vec<u8>;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u8>> {
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<F::Any> {
         front.buffer_source_arg(index, BufferFlags::new(SHARED, RESIZABLE))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a O::Any,
+        _: usize,
+    ) -> Result<Vec<u8>, ApiError> {
+        Ok(op.copy_buffer_source(*taken))
+    }
+}
+
+impl<const SHARED: bool, const RESIZABLE: bool> ArgType
+    for Option<BufferSourceArg<SHARED, RESIZABLE>>
+{
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<T::Any>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<Vec<u8>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<F::Any>> {
+        if front.is_undefined(index) {
+            return Some(None);
+        }
+        front
+            .buffer_source_arg(index, BufferFlags::new(SHARED, RESIZABLE))
+            .map(Some)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<O::Any>,
+        _: usize,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        Ok(taken.map(|value| op.copy_buffer_source(value)))
+    }
+}
+
+/// WebIDL `[AllowShared] Uint8Array` argument (`TextEncoder.encodeInto`):
+/// validates `Uint8Array` (not other typed arrays or `DataView`) with
+/// `allow_shared = true, allow_resizable = false`, yielding `byteLength`.
+pub struct AllowSharedUint8Array;
+
+impl ArgType for AllowSharedUint8Array {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = usize;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = usize;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<usize> {
+        front.uint8_array_arg(index, BufferFlags::new(true, false))
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
         _: &mut O,
         _: &ApiCx<'_, 'gc>,
-        taken: &'a Vec<u8>,
+        taken: &'a usize,
         _: usize,
-    ) -> Result<&'a [u8], ApiError> {
-        Ok(taken.as_slice())
+    ) -> Result<usize, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// `[NewObject] Uint8Array` return value (`TextEncoder.encode`).
+pub struct NewUint8Array;
+
+impl RetType for NewUint8Array {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Vec<u8>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<u8>;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, bytes: Vec<u8>) -> Vec<u8> {
+        bytes
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, bytes: Vec<u8>) {
+        front.finish_new_uint8_array(bytes);
+    }
+}
+
+/// Result payload of `TextEncoder.encodeInto`: bytes to write into arg 1 plus
+/// `{ read, written }` counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeIntoResult {
+    pub read: usize,
+    pub written: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// Return wrapper for `TextEncoder.encodeInto`: writes `bytes` into the
+/// destination `[AllowShared] Uint8Array` (arg 1) and returns `{ read, written }`.
+pub struct EncodeIntoWritten;
+
+impl RetType for EncodeIntoWritten {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = EncodeIntoResult;
+    no_prepared!();
+    type Pending<F: FrontTypes> = EncodeIntoResult;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        result: EncodeIntoResult,
+    ) -> EncodeIntoResult {
+        result
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, result: EncodeIntoResult) {
+        front.finish_encode_into(result);
     }
 }
 

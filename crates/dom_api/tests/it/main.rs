@@ -1686,6 +1686,8 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::SvgRect(rect) => rect.erase(),
         ObjectRef::NamedNodeMap(map) => map.erase(),
         ObjectRef::DomParser(parser) => parser.erase(),
+        ObjectRef::TextDecoder(decoder) => decoder.erase(),
+        ObjectRef::TextEncoder(encoder) => encoder.erase(),
         ObjectRef::Range(range) => range.erase(),
         ObjectRef::NodeIterator(iterator) => iterator.erase(),
         ObjectRef::TreeWalker(walker) => walker.erase(),

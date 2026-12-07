@@ -11,24 +11,25 @@ use crate::frame::WindowOpenUrl;
 use crate::history::{HistoryState, SerializedState};
 use crate::message::{PortMessage, WindowMessage};
 use crate::typed::{
-    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AlwaysNull,
-    AnimationEventObject, AnimationObject, AnimationOptions, AnimationPlaybackEventObject, Any,
-    AnyArg, AnyOrNull, AnyOrUndefined, ArrayView, AttributeQualifiedName, BlobCallback, BlobParts,
-    BodyMember, ByteString, CanvasImageSource, CanvasStyleValue, CloneValue, Cloned,
-    ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut,
-    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EnforcedI32, EnforcedU64,
-    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FileObject, FileReaderObject,
-    FilledView, FocusEventObject, FormControlsCollectionObject, FrameRequestCallback, FrozenArray,
-    FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdleRequestCallback, InputEventObject, IntersectionObserverCallback,
+    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
+    AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
+    AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
+    AttributeQualifiedName, BlobCallback, BlobParts, BodyMember, ByteString, CanvasImageSource,
+    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CustomElementConstructor,
+    CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
+    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU64, EntryDetail, ErrorEventObject,
+    EventHandler, EventOrUndefined, FileObject, FileReaderObject, FilledView, FocusEventObject,
+    FormControlsCollectionObject, FrameRequestCallback, FrozenArray, FrozenStrings,
+    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
+    Hidden, IdleRequestCallback, InputEventObject, IntersectionObserverCallback,
     IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
     KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
     MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
     MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
     NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
-    NewImageData, NewNodeLikeThis, NewObject, NoObject, NoPositionObject, NodesOrStrings,
-    NullableBody, NullableElementOrLong, NullableU32, NumberIfNumber, Numbers, ObservableArray,
-    OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
+    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
+    NodesOrStrings, NullableBody, NullableElementOrLong, NullableU32, NumberIfNumber, Numbers,
+    ObservableArray, OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
@@ -53,8 +54,8 @@ use crate::{
     location, markup, media_query_list, menu_list, message, mutation_observer, navigator, node,
     parent_node, performance, query, range, reflect, request, resize_observer, response, script,
     scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
-    timer, token_list, traversal, ui_event, url, wake_lock, window, window_or_worker_global_scope,
-    worker,
+    text_encoding, timer, token_list, traversal, ui_event, url, wake_lock, window,
+    window_or_worker_global_scope, worker,
 };
 
 crate::declare! {
@@ -5181,5 +5182,35 @@ crate::declare! {
 
     interface ProcessingInstruction : CharacterData [ProcessingInstruction] {
         attribute target: DomString, get = document_type::name;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary TextDecoderOptions {
+        fatal: bool = false,
+        ignoreBOM: bool = false,
+    }
+
+    dictionary TextDecodeOptions {
+        stream: bool = false,
+    }
+
+    #[exposed(Window, Worker)]
+    interface TextDecoder [type = dom::TextDecoder] {
+        constructor(label?: OptionalString, options?: TextDecoderOptions) =
+            text_encoding::construct_decoder;
+        attribute encoding: DomString, get = text_encoding::decoder_encoding;
+        attribute fatal: bool, get = text_encoding::decoder_fatal;
+        attribute ignoreBOM: bool, get = text_encoding::decoder_ignore_bom;
+        method decode(input?: Option<AllowSharedBufferSource>, options?: TextDecodeOptions) -> DomString =
+            text_encoding::decode;
+    }
+
+    #[exposed(Window, Worker)]
+    interface TextEncoder [type = dom::TextEncoder] {
+        constructor() = text_encoding::construct_encoder;
+        attribute encoding: DomString, get = text_encoding::encoder_encoding;
+        method encode(input?: OptionalString) -> NewUint8Array = text_encoding::encode;
+        method encodeInto(source: DomString, destination: AllowSharedUint8Array) -> EncodeIntoWritten =
+            text_encoding::encode_into;
     }
 }

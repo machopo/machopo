@@ -294,7 +294,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "TreeWalker",
             "XMLDocument",
             "Comment",
-            "ProcessingInstruction"
+            "ProcessingInstruction",
+            "TextDecoder",
+            "TextEncoder"
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -434,6 +436,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSKeyframeRule"
                 | "NamedNodeMap"
                 | "DOMParser"
+                | "TextDecoder"
+                | "TextEncoder"
                 | "AbstractRange"
                 | "StaticRange"
                 | "Range"
@@ -503,6 +507,8 @@ fn interfaces_are_exposed_in_their_globals() {
             "PromiseRejectionEvent",
             "Request",
             "Response",
+            "TextDecoder",
+            "TextEncoder",
             "TextMetrics",
             "URL",
             "URLSearchParams",

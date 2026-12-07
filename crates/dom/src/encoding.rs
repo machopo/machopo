@@ -4,11 +4,15 @@
 //! parsing with an encoding override (`encoding-parse a URL`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt::Write as _;
 
+use elise::{Gc, GcObject, JsEdge, LocalExternal};
 use encoding_rs::EncoderResult;
 pub use encoding_rs::Encoding;
 use url::Url;
+
+use crate::{Cx, sites};
 
 /// WHATWG Encoding's "get an output encoding": maps `UTF-16BE`, `UTF-16LE`,
 /// and `replacement` to `UTF-8`, returning all other encodings unchanged.
@@ -131,6 +135,100 @@ pub fn parse_url_with_encoding(
         .base_url(base)
         .encoding_override(Some(&|s| encode_url_query(out, s)))
         .parse(input)
+}
+
+/// Mutable streaming state inside a `TextDecoder`.
+pub struct TextDecoderState {
+    pub decoder: encoding_rs::Decoder,
+    pub do_not_flush: bool,
+}
+
+/// WHATWG Encoding's `TextDecoder` (Blink's `TextDecoder`).
+#[derive(GcObject)]
+pub struct TextDecoder {
+    encoding: LocalExternal<&'static Encoding>,
+    fatal: bool,
+    ignore_bom: bool,
+    state: LocalExternal<RefCell<TextDecoderState>>,
+    wrapper: JsEdge,
+}
+
+/// WHATWG Encoding's `TextEncoder` (Blink's `TextEncoder`).
+#[derive(GcObject)]
+pub struct TextEncoder {
+    wrapper: JsEdge,
+}
+
+/// Constructs a fresh `encoding_rs::Decoder` matching `TextDecoder`'s
+/// `ignoreBOM` flag (BOM removal applies only to UTF-8, UTF-16BE, and UTF-16LE).
+#[must_use]
+pub fn new_text_decoder(encoding: &'static Encoding, ignore_bom: bool) -> encoding_rs::Decoder {
+    if ignore_bom {
+        encoding.new_decoder_without_bom_handling()
+    } else {
+        encoding.new_decoder_with_bom_removal()
+    }
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    /// Allocates a new `TextDecoder` for `encoding` with `fatal` and
+    /// `ignore_bom` flags.
+    pub fn create_text_decoder(
+        &self,
+        encoding: &'static Encoding,
+        fatal: bool,
+        ignore_bom: bool,
+    ) -> Gc<'gc, TextDecoder> {
+        let state = TextDecoderState {
+            decoder: new_text_decoder(encoding, ignore_bom),
+            do_not_flush: false,
+        };
+        self.gc.alloc_in(
+            &sites::OTHER,
+            TextDecoderInit {
+                encoding: LocalExternal::new(encoding),
+                fatal,
+                ignore_bom,
+                state: LocalExternal::new(RefCell::new(state)),
+                wrapper: (),
+            },
+        )
+    }
+
+    pub fn text_decoder_encoding(&self, decoder: Gc<'gc, TextDecoder>) -> &'static Encoding {
+        decoder.into_ref().encoding.get()
+    }
+
+    pub fn text_decoder_fatal(&self, decoder: Gc<'gc, TextDecoder>) -> bool {
+        decoder.into_ref().fatal
+    }
+
+    pub fn text_decoder_ignore_bom(&self, decoder: Gc<'gc, TextDecoder>) -> bool {
+        decoder.into_ref().ignore_bom
+    }
+
+    /// Runs `f` with mutable access to `decoder`'s streaming state.
+    pub fn with_text_decoder_state<R>(
+        &self,
+        decoder: Gc<'gc, TextDecoder>,
+        f: impl FnOnce(&mut TextDecoderState) -> R,
+    ) -> R {
+        f(&mut decoder.into_ref().state.get().borrow_mut())
+    }
+
+    pub(crate) fn text_decoder_wrapper_edge(&self, decoder: Gc<'gc, TextDecoder>) -> &'gc JsEdge {
+        &decoder.into_ref().wrapper
+    }
+
+    /// Allocates a new stateless UTF-8 `TextEncoder`.
+    pub fn create_text_encoder(&self) -> Gc<'gc, TextEncoder> {
+        self.gc
+            .alloc_in(&sites::OTHER, TextEncoderInit { wrapper: () })
+    }
+
+    pub(crate) fn text_encoder_wrapper_edge(&self, encoder: Gc<'gc, TextEncoder>) -> &'gc JsEdge {
+        &encoder.into_ref().wrapper
+    }
 }
 
 #[cfg(test)]
