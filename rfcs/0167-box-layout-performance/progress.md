@@ -53,3 +53,34 @@ Linux x86_64（Fedora 45）。
 沒有弄壞的：SVG 圖片的兩個 fragment 的範圍（`svg_image_fragment`）。它們經過同一個 `Reach::of_box`，現在沒有人問 SVG 圖片的 fragment 伸到哪裡（畫的時候用的是給它的大小）；有人問時 debug build 的交叉檢查會比對。
 
 **跑過的檢查**：`cargo test -p layout -p paint -p renderer`（`layout` 71 個單元測試、517 個整合測試；`paint` 10 和 314；`renderer` 161）、`cargo fmt --check`、`cargo clippy -p layout --all-targets -- -D warnings`、`sanity.py` 七項、`test.py reftest`（168 個，沒有非預期）、`test.py wpt css/css-overflow css/cssom-view css/css-contain css/css-position css/css-scroll-anchoring`（沒有非預期；`cssom-view/scroll-behavior-smooth-navigation.html` 是清單上的 known intermittent）。
+
+**量測**（Linux x86_64，`perf` profile；這一步 `e8a427ec` 對前一個 commit `64aff8f5`，兩個版本輪流各 3 輪）。
+
+Speedometer 的五個 suite（`bench.py speedometer --suites … --against 64aff8f5`，每輪 10 個 iteration；中位數和區間，ms）：
+
+| Suite | 之前 | 之後 | 變化 |
+| --- | --- | --- | ---: |
+| NewsSite-Next | 67.7 (66.7–68.9) | 65.0 (63.2–66.0) | −4.0% |
+| NewsSite-Nuxt | 56.4 (56.0–57.9) | 54.6 (53.8–56.4) | −3.0% |
+| TodoMVC-Svelte-Complex-DOM | 14.0 (13.7–14.4) | 14.1 (13.8–14.5) | +0.7% |
+| React-Stockcharts-SVG | 75.3 (73.7–76.3) | 76.0 (74.0–79.0) | +0.9% |
+| Perf-Dashboard | 46.8 (46.5–48.0) | 47.7 (46.9–48.9) | +1.9% |
+
+NewsSite 兩個 suite 少了 2.7 和 1.8 ms，取樣裡 `extend_overflow` 在這兩個是 2.3 和 2.5 ms。其餘三個的區間重疊；Perf-Dashboard 的 +1.9% 沒有另外查（它三輪是 47.4、47.6、48.8），整份做完重新取樣時看。
+
+blink-perf `layout/` 挑的十頁（這份 RFC 每一段都量這十頁；`bench.py blink-perf --against 64aff8f5 --pages …`）：
+
+| 頁 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | ---: |
+| `subtree-layout-scrollable-area.html` | ms | 27.4 | 27.6 | +0.5% |
+| `flexbox-nested-rows-and-columns-auto-overflow.html` | runs/s | 17186.5 | 16544.9 | −3.7% |
+| `nested-tables-with-overflow-auto.html` | runs/s | 10184.3 | 10161.4 | −0.2% |
+| `many-block-children-fixed-inline-size.html` | runs/s | 2249.3 | 2235.8 | −0.6% |
+| `chapter-reflow-once.html` | runs/s | 1072.1 | 1079.5 | +0.7% |
+| `flexbox-row-nowrap.html` | runs/s | 6778.8 | 6840.9 | +0.9% |
+| `flexbox-deeply-nested-column-flow.html` | runs/s | 96902.4 | 97716.1 | +0.8% |
+| `flexbox-lots-of-data.html` | runs/s | 723.1 | 726.8 | +0.5% |
+| `many-block-children-rebuild-box-tree.html` | runs/s | 1123.5 | 1123.3 | −0.0% |
+| `subtree-detaching.html` | ms | 83.6 | 83.6 | −0.1% |
+
+這些頁每次只改一小塊，原本的走法在裁切的盒子就停，所以沒有什麼可省；持平是預期的。**慢了的一頁**（`flexbox-nested-rows-and-columns-auto-overflow.html`，25 層每層都裁切的 flexbox，三輪都一致）：兩個版本各取樣一次（`perf record`，16141 對 15543 runs/s，重現）。照函式比每次 run 的時間：`scrollable_overflow` 加 `extend_overflow` 0.50 → 0.08 µs，`BoxTree::fragment` 3.53 → 3.41 µs；多出來的在這一步沒有改到的函式：taffy 的 `compute_flexbox_layout` 13.7 → 15.0 µs、`BoxTree::compute_box` 5.0 → 5.8 µs、`lay_out_box` 8.8 → 9.5 µs。這三個函式佔的指令數比例兩邊一樣（26.7% 對 26.8%、8.76% 對 8.80%、13.8% 對 14.3%），變的是每個指令花的 cycle。看起來是 build 的程式碼排列不同造成的，不是多做了事；沒有進一步證實（要換一種排列再編一次），之後各段量這一頁時看它會不會自己回來。
