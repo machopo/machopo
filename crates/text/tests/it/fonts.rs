@@ -60,8 +60,8 @@ fn primary_font_fast_path_serves_covered_clusters_without_fallback_query() {
     assert_eq!(lato.len(), 1);
 
     let mut shaper = ShapeContext::new();
-    // No word is shaped on its own: the segment is, and is asked about
-    // once, being wholly in the first font.
+    // No word is shaped on its own: the segment is, in the first font, and
+    // nothing is asked of what the font has.
     shaper.set_shape_words(false);
     let style = ShapeStyle::new(&lato, 16.0);
     let _ = shape_line(
@@ -76,7 +76,7 @@ fn primary_font_fast_path_serves_covered_clusters_without_fallback_query() {
     assert_eq!(stats.primary_font_hits, 1);
     assert_eq!(stats.fallback_font_queries, 0);
 
-    // Characters missing from Ahem trigger fallback queries to Lato.
+    // A character Ahem shapes to no glyph is looked for, and only that.
     shaper.reset_stats();
     let ahem_then_lato =
         fonts.resolve_families_direct(&[FontFamily::named("Ahem"), FontFamily::named("Lato")]);
@@ -93,7 +93,7 @@ fn primary_font_fast_path_serves_covered_clusters_without_fallback_query() {
     );
     assert_eq!(line.runs.len(), 3);
     let stats = shaper.stats();
-    assert_eq!(stats.primary_font_hits, 2);
+    assert_eq!(stats.primary_font_hits, 1);
     assert_eq!(stats.fallback_font_queries, 1);
 }
 
@@ -105,8 +105,8 @@ fn a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it() {
     let style = ShapeStyle::new(&ahem_then_lato, 16.0);
     let mut shaper = ShapeContext::new();
 
-    // Three words, the space between the two being one: each asked about
-    // once, however many characters it has.
+    // Three words, the space between the two being one: each shaped in
+    // the first font, with nothing asked of the characters it has.
     let line = shape_line(
         &mut fonts,
         &mut shaper,
@@ -121,10 +121,10 @@ fn a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it() {
     assert_eq!(stats.primary_font_hits, 3);
     assert_eq!(stats.fallback_font_queries, 0);
 
-    // A word with a character only the second font has is asked about a
-    // cluster at a time, as it was: the two in the first font, and the one
-    // looked for. Twice over, since Lato's space reaches into the words
-    // beside it and the segment is shaped whole in the end.
+    // A word with a character only the second font has is shaped in the
+    // first, and the one character it has no glyph for is looked for.
+    // Twice over, since Lato's space reaches into the words beside it and
+    // the segment is shaped whole in the end.
     shaper.reset_stats();
     let line = shape_line(
         &mut fonts,
@@ -137,7 +137,7 @@ fn a_word_s_font_is_asked_for_once_when_the_first_font_has_all_of_it() {
     assert_eq!(line.runs.len(), 3);
     let stats = shaper.stats();
     assert_eq!(stats.words_shaped, 0);
-    assert_eq!(stats.primary_font_hits, 4);
+    assert_eq!(stats.primary_font_hits, 2);
     assert_eq!(stats.fallback_font_queries, 2);
 }
 

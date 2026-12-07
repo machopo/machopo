@@ -159,6 +159,7 @@
   - quirks mode 的 `li { list-style-position: inside }`（在清單外的 `<li>`）沒有。
   - counter 照 css-lists 3 的「Inheriting Counters」（和 Chrome 一樣，前一個兄弟 reset 的 counter 在父元素已經有同名的時候不繼承）；照舊 CSS 2 scope 的 WPT（`counter-list-item-2.html`、`counter-reset-reversed-siblings-003.html`）和 Chrome 一樣失敗。
   - 文件有 counter 時，每次 layout 有內容要重新收集（插入、移除、不只影響繪製的 style 變化），就整份文件重算一次 counter（Blink 只在 counter 相關的改動時重算）：只走 DOM 和讀 computed style，但大的文件每次都多一趟。
+- 選字型：文字先用樣式的第一個可用字型 shaping，它缺 glyph 的部分才換字型（和 Blink 的 `HarfBuzzShaper` 一樣）；缺的部分是一個 cluster 一個 cluster 找「字元表裡有它每個字元」的第一個字型，Blink 是把整個缺的範圍交給下一個字型 shaping、看 shaping 出來還缺什麼。差別只在 fallback 的字型：字元表沒有、但組得出來的字（沒有 `á`、有 `a` 和重音符號）在 fallback 的字型裡會被跳過、落到更後面的字型。有 emoji 的 segment 整段都看字元表，第一個字型也是。
 - 不同元素裡的文字分開 shape：空白和下一個元素開頭的字之間沒有 kerning（`, <span>Third`），Chrome 有。生成的文字（`::before`、`::after`、marker）也和旁邊的文字分開 shape。
 - `text-indent` 只有 `<length-percentage>`（`hanging`、`each-line` Chrome 也沒有）；`word-spacing` 只收 `<length>`（css-text 3 的百分比 Chrome 也沒有）；`letter-spacing` 在每個字元之後都加，一行最後一個字元之後也加（照 Chrome）；零寬的格式字元（U+200B 等）之後不加。
 - 長度單位沒有 `ch`、`ex`（要字型的 metrics）：用它們的宣告整個無效（WPT 的 `css/css-text/` 有一大半用 `width: 5ch`）。

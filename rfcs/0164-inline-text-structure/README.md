@@ -192,7 +192,7 @@
 
 `ShapeInput::char_style_indices`（每個字元一格）改成 byte 的範圍。整段只有一種樣式的文字在 P4 已經不給每個字元的號碼（最常見的情況）；這一段剩下的是有幾種樣式的文字。第 5 段之後 `layout` 手上本來就是範圍；段落快取的 key 比範圍，不逐個字元掃。
 
-### 第 7 段：長文走字詞快取
+### 第 7 段：選字型
 
 原本的想法：`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取；先查清楚為什麼沒走，再決定怎麼做。
 
@@ -203,7 +203,17 @@
 - 差距也不是 2 倍了：第一次 shaping 的選字型改成整段問一次之後是 52.8 ms，Chrome 是 42.5 ms（1.24 倍）。
 - 現在的時間：shaping 佔取樣的 49%，其中 HarfBuzz 的工作（harfrust）17%，選字型 12%——整段問一次第一個字型有沒有每個字元（6.5%，幾乎都是逐個字元查字型的字元表），而有任何一個字元沒有時整段退回逐個 grapheme 問（5.8%）。
 
-所以這一段要做的是選字型的成本，不是字詞快取；做法在「待決定」。
+所以這一段要做的是選字型的成本，不是字詞快取（原本的標題是「長文走字詞快取」）。
+
+做法（「已決定的事項」第 17 條）：**一段文字先用樣式的第一個可用字型 shaping，缺什麼從 shaping 的結果讀**，不先問字型的字元表。Blink 的 `HarfBuzzShaper` 也是這樣：用主要字型 shaping，出來是 `.notdef` 的範圍才交給下一個字型。
+
+- 整段 shaping（`shape_text`）和以字為單位（`shape_words`）用同一個判斷（`lacking_units`）：shaping 出來沒有缺 glyph，這次 shaping 就是結果，沒有任何字元被查兩次。有缺的話，缺的部分一個「單位」一個單位問 `FontSelector::select`（照舊逐個字型看字元表、找第一個有的），其餘留在第一個字型；相鄰同字型的併成一個 run，每個 run 各自 shaping（和原本一樣）。單位是「shaping 的 cluster 和 grapheme cluster 都完整」的最小一段：重音符號跟著它的底字、沒有 glyph 的字元（soft hyphen）跟著前一個字。
+- 兩條路必須用同一個判斷：debug build 會把以字為單位的結果和整段 shaping 的比對，一條看字元表、一條看 glyph 的話，「字元表沒有、但 shaping 得出來」的字（例如字型沒有 `á`、但有 `a` 和重音符號）會對不上。所以原本「先問字元表」的 `select_whole`、`covers_whole` 整個拿掉，不是只改整段的那條路。
+- 控制字元（換行、歸位、換頁；tab 除外，它當成空白 shaping）不算缺：沒有字型畫它們。原本每個換行都要問遍所有 fallback 字型、最後回到第一個字型，`latin-ebook` 的 15,599 個換行佔了取樣的 5%。
+- 有 emoji 的 segment 照舊逐個 grapheme 看字元表（emoji 要在樣式的 family 之後、fallback 之前找 emoji 的 family，第一個字型不是它的答案）；inline object 照舊自己一個 run、用前一個 run 的字型。
+- 看得到的改變：字元表沒有、但 shaping 得出來的字留在第一個字型（Chrome 也是）；沒有 glyph 的字元跟著前一個字換字型（多一個寬度是零的 glyph，畫面不變）。
+
+還沒做的是「缺的部分怎麼找到字型」：現在一個單位問一次、每次逐個字型看字元表；Blink 是把整個缺的範圍交給下一個字型 shaping、再看還缺什麼。這在第一個字型沒有的文字上是最大的一塊（`japanese-kokoro-insert` 取樣的 21%），在「待決定」。
 
 ### 第 8 段：檔案照階段分
 
@@ -242,7 +252,7 @@
    - 5a：item 是一段樣式（只動 `layout`）。
    - 5b：一個 item 一片 fragment，裡面可以有幾種字型（`layout` 的 fragment、`paint`、DevTools）。先換 metrics 的來源（5b-1），再併（5b-2）。
 6. 交給 shaping 的樣式是範圍。
-7. 長文走字詞快取。
+7. 選字型。
 8. 檔案照階段分。
 
 第 1 到 4 段是整理（插進去的 P 是優化：量過之後發現行內排版的時間八成在準備內容，原本沒有任何一段處理它），第 5 段是結構也是優化，第 6、7 段是優化，第 8 段是搬動。每一段做完可以單獨 merge 回 `main`。第 5 段之後的任何一段，前面做完覺得夠了都可以不做。
@@ -296,10 +306,11 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 
 15. （2026-12-07）第 5 段做完時看的兩件都不做，移到「之後的可能」。spacing 和沒有 glyph 的 cluster 不收進位置表：第 2 段開始前量過，Speedometer 的 140 萬個 cluster 裡有 spacing 的 198 個、沒有 glyph 的 0 個，第 5 段沒有改變這個比例。tab 和強制換行不拆成自己的 item：有強制換行的 run 佔斷行的 0.9%，要改切 item 和斷行兩處，換到的只是和 Blink 的 `kControl` 對得上。
 16. （2026-12-07）第 5 段之後先做第 7 段（量得到和 Chrome 的差距的那一段），第 6 段等量得出它佔多少時間再決定做不做。為了查第 7 段，同意對 `latin-ebook` 取樣一次。5b-2 讓 `text-decoration-dotted-001.html` 變成預期失敗的事照樣留著，不為它把一個元素的裝飾線改成一條畫。
+17. （2026-12-07）第 7 段照 Blink 做：先用第一個字型 shaping，缺 glyph 的部分才問別的字型（選項 A，第 11 條當時沒選的 B）。「shaping 之前先問字元表」已經是第三次成為最花時間的一塊（逐個 grapheme 問、整個字問一次、這次的整段問一次加上有缺字時退回逐個問），再疊一層（每個字型記住有哪些字元，選項 B）是第四層；A 是拿掉一層，結構也和 Blink 對得上。第 11 條擔心的兩件做的時候確認了：換字型的依據改變只影響「字元表沒有、但 shaping 得出來」的字（往 Chrome 靠），reftest 和文字相關的 WPT 沒有一個結果改變；字詞快取裡一個字存幾段的地方不用改（一個字照舊是幾段各自 shaping 的 run）。原本打算分兩步（先只改整段的路），做的時候發現不能分：debug build 比對兩條路的結果，判斷必須是同一個。不做「看第一個 cluster 第一個字型有沒有、沒有就不試」的防護：它讓同一個字在整段的路和以字為單位的路走到不同的判斷，比對會對不上；代價是第一個字型完全沒有的文字多 shaping 一次（`japanese-kokoro-insert` 慢 2%、`character_fallback` 慢 8%），等「缺的範圍交給下一個字型」做了一起回來。缺 glyph 時第一趟 shaping 的結果整個不用、每段字型各自重新 shaping，不切出留下的 glyph（Blink 會切）：重新 shaping 的結果和原本逐位相同，切的話留下的 glyph 是在「旁邊是缺的 glyph」的情況下 shaping 的，Arabic 這類會看鄰居的 script 結果會變；混了缺字的 segment 多 shaping 一次，量到再看。不選「留著先問字元表、降低問的成本」（B）和「不做」（C）。
 
 ## 待決定
 
-1. 第 7 段怎麼做（選字型的成本）：照 Blink 先用第一個字型 shaping、只對缺 glyph 的範圍換字型重做；或是留著「先問字元表」、把問的成本降下來（每個字型記住有哪些字元、有缺字時只有缺的那幾個 cluster 另外問）；或是不做。
+1. 第一個字型缺的部分怎麼找到字型（第 7 段剩下的一半）：照 Blink 把整個缺的範圍交給下一個字型 shaping、還缺的再交給下一個；或是留著現在的一個單位問一次、把問的成本降下來；或是不做。`japanese-kokoro-insert` 上現在的問法佔取樣的 21%。
 2. 第 6 段做不做：等量得出每個字元一格的樣式號碼佔多少時間再決定（「已決定的事項」第 16 條）。
 
 ## 之後的可能
@@ -308,7 +319,6 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 - 要求了預設關閉的 feature（`font-variant-ligatures: discretionary-ligatures`、`font-feature-settings`）的文字也以字為單位 shaping：`space_reach` 要把要求的 feature 的 lookup 算進去。`latin-ebook` 上量過沒有差（第 7 段）；同一個大小反覆排、又開了這類 feature 的頁面量得到時再看。
 
 - 寬度改成定點數（Blink 的 `LayoutUnit`、`TextRunLayoutUnit`）：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。這份不做：整個 layout（包括 taffy）都是 `f32`，只改文字內部會讓算出來的數字差在次像素、reftest 和 WPT 要整批重新確認；而它要解決的最麻煩的一件（斷行和 max-content 要在同樣的地方捨入）在第 4 段兩邊走同一段程式之後就不存在。
-- 第一次 shaping 不先查字元表、直接用第一個字型 shaping 再處理缺 glyph 的範圍（Blink 的 `HarfBuzzShaper`；「已決定的事項」第 11 條的 B）：有缺字的文字成為瓶頸時再看。
 - 量內容寬度併進斷行，成為它的一個 mode（Blink 的 `LineBreakerMode::kMinContent`；「已決定的事項」第 12 條的 A）：第 5 段之後看。
 - taffy 的 flex 重複排 item 的原因。
 - canvas 的 `measureText` 算墨水範圍的成本。

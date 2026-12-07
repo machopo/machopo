@@ -81,7 +81,6 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | `FrameView` 跳過乾淨文件的 `BoxTree::update`（`renderer` 的 `update_style_and_layout_only`） | 文件為 `LayoutTreeFlags::CLEAN` 時仍執行 `BoxTree::update` 並斷言回傳空更新（`!full` 且 `built`/`shaped`/`restyled` 皆為 0） |
 | shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對；命中時連文字的分析也重做一次比對（命中不分析，沿用存下的） |
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |
-| 整個字或整段問一次字型（`text` 的 `FontSelector::select_whole`，以字為單位和整段 shaping 都用） | 拿到第一個字型時，也確認它的每個 grapheme 逐個問都會落在第一個字型上 |
 | 找下一個字的結尾時跳過一般的 byte、同一段裡上一個字型的縮放和空白的處理方式沿用（`text` 的 `WordRanges`、`shape_words`） | 每個字也逐個 byte 找一次，比對結尾和之後的狀態；每次沿用都重新查一次比對 |
 | 一份字型描述解析一次（`layout` 的 `ResolvedFonts`） | 用了留著的那一份時，也照問的那份描述在字型集合裡重新解析，比對 family、大小、粗細、寬度、斜體、feature、variation 和第一個可用字型的 metrics 完全相同 |
 | 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |

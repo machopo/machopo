@@ -23,7 +23,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::analysis::{AnalysisOptions, Analyzer, TextAnalysis};
-use crate::fonts::{FontContext, FontSelector, ScaledMetrics, SelectedFont, scaled_metrics};
+use crate::fonts::{
+    FontContext, FontSelector, ScaledMetrics, SelectedFont, is_undrawn_control, scaled_metrics,
+};
 
 use self::cache::{CacheKey, RunStyle, ShapeCache};
 use self::record::{
@@ -1405,52 +1407,257 @@ fn shape_segment_whole(
     selector: &mut FontSelector<'_>,
     shaped: &mut ShapedText,
 ) {
-    // A segment wholly in the first font is one run of it: asked about once,
-    // in place of once for each grapheme cluster. Not one with an inline
-    // object, which is a run of its own, or with an emoji, which is looked
-    // for with the emoji family after the style's. The selector comes set
-    // for the segment's style, and for no emoji.
-    let seg_text = &text[seg.byte_range.clone()];
-    if !shaped.analysis.has_emoji(seg.byte_range.clone())
-        && !seg_text.contains('\u{FFFC}')
-        && let Some(font) = selector.select_whole(seg_text)
-    {
-        #[cfg(debug_assertions)]
-        {
-            let mut at = seg.byte_range.start;
-            while at < seg.byte_range.end {
-                let end = shaped.analysis.grapheme_end(at, seg.byte_range.end);
-                debug_assert!(
-                    selector.first_covers(&text[at..end]),
-                    "a segment's font is not that of its cluster {:?}",
-                    &text[at..end]
-                );
-                at = end;
+    // An emoji is looked for with the emoji family after the style's: a
+    // segment with one is asked about a cluster at a time.
+    if shaped.analysis.has_emoji(seg.byte_range.clone()) {
+        shape_clusters(
+            harf,
+            text,
+            seg,
+            seg.byte_range.clone(),
+            style,
+            scale,
+            selector,
+            shaped,
+        );
+        return;
+    }
+    // An inline object is a run of its own, in the font of the run before
+    // it when there is one; the text between two is shaped as text of the
+    // style's fonts. The selector comes set for the segment's style, and
+    // for no emoji.
+    let mut before: Option<SelectedFont> = None;
+    let mut at = seg.byte_range.start;
+    while at < seg.byte_range.end {
+        if shaped.analysis.flags(at).is_inline_object() {
+            let end = shaped.analysis.grapheme_end(at, seg.byte_range.end);
+            if let Some(font) = before.take().or_else(|| selector.select(&text[at..end])) {
+                shape_run(harf, text, seg, style, scale, shaped, &font, at..end, true);
+                before = Some(font);
             }
+            at = end;
+            continue;
         }
-        let bytes = seg.byte_range.clone();
-        harf.shape(&font, text, bytes.clone(), true, |buf, coords| {
+        let end = text[at..seg.byte_range.end]
+            .match_indices('\u{FFFC}')
+            .map(|(offset, _)| at.saturating_add(offset))
+            .find(|&object| shaped.analysis.flags(object).is_inline_object())
+            .unwrap_or(seg.byte_range.end);
+        before = shape_text(harf, text, seg, at..end, style, scale, selector, shaped);
+        at = end;
+    }
+}
+
+/// Shapes bytes `range` of `seg`, text with no emoji and no inline object
+/// in it, as runs of the style's fonts; the font of the last of them.
+///
+/// The text is shaped in the style's first font before anything is asked of
+/// what the font has: what comes out with no glyph missing is the run, with
+/// no character looked up twice (Blink's `HarfBuzzShaper` shapes with the
+/// primary font and goes to the next for what came out `.notdef`). With
+/// some missing, each stretch of the text in one font is shaped as a run of
+/// its own.
+#[expect(clippy::too_many_arguments, reason = "all run metadata from shaper")]
+fn shape_text(
+    harf: &mut Harf<'_>,
+    text: &str,
+    seg: &Segment,
+    range: Range<usize>,
+    style: &ShapeStyle<'_>,
+    scale: f32,
+    selector: &mut FontSelector<'_>,
+    shaped: &mut ShapedText,
+) -> Option<SelectedFont> {
+    let Some(first) = selector.first_font() else {
+        // Every cluster is in the font of last resort.
+        shape_clusters(harf, text, seg, range, style, scale, selector, shaped);
+        return None;
+    };
+    let rtl = seg.bidi_level & 1 == 1;
+    let lacking = harf.shape(&first, text, range.clone(), true, |buf, coords| {
+        let lacking = lacking_units(buf, rtl, &shaped.analysis, &range, text);
+        if lacking.is_empty() {
             shaped.push_run(
-                bytes,
+                range.clone(),
                 seg.bidi_level,
                 seg.script,
                 style,
                 scale,
                 false,
-                &font,
+                &first,
                 HarfGlyph::of_buffer(buf),
                 coords,
             );
-        });
-        return;
+        }
+        lacking
+    });
+    if lacking.is_empty() {
+        return Some(first);
     }
+    let mut last = None;
+    for (font, of) in font_runs(&range, &lacking, &first, selector, text) {
+        shape_run(harf, text, seg, style, scale, shaped, &font, of, false);
+        last = Some(font);
+    }
+    last
+}
 
+/// What became of a part of a word given to its font.
+enum Part {
+    /// Shaped, and put in the run being put together.
+    Pushed,
+    /// The font's shaping reaches across spaces: its text isn't shaped a
+    /// word at a time.
+    Across,
+    /// The font lacks a glyph for these of its bytes, and nothing was kept
+    /// of it: [`lacking_units`].
+    Lacks(SmallVec<[Range<usize>; 2]>),
+}
+
+/// The bytes of `text` that what was shaped of `range` in a font has no
+/// glyph for: each a stretch of whole clusters of the shaping and whole
+/// grapheme clusters with a `.notdef` in it, in order; none when the font
+/// has all of the text. A control character is no lack, which no font
+/// draws.
+///
+/// What a font lacks is read from what it shaped, not from its character
+/// map: a font with no glyph for a character may still shape it, from the
+/// parts it is composed of or as the composed character of its parts.
+fn lacking_units(
+    buffer: &harfrust::Buffer,
+    rtl: bool,
+    analysis: &TextAnalysis,
+    range: &Range<usize>,
+    text: &str,
+) -> SmallVec<[Range<usize>; 2]> {
+    let byte = |cluster: u32| {
+        range
+            .start
+            .saturating_add(usize::try_from(cluster).unwrap_or(usize::MAX))
+    };
+    let lacks = |info: &harfrust::GlyphInfo| {
+        info.glyph_id == 0
+            && !text
+                .get(byte(info.cluster)..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(is_undrawn_control)
+    };
+    let mut units = SmallVec::new();
+    let infos = buffer.glyph_infos();
+    if !infos.iter().any(lacks) {
+        return units;
+    }
+    // In the order of the text: shaped from the right, the last is first.
+    let mut glyphs: SmallVec<[(usize, bool); 32]> = infos
+        .iter()
+        .map(|info| (byte(info.cluster), lacks(info)))
+        .collect();
+    if rtl {
+        glyphs.reverse();
+    }
+    let mut rest = &glyphs[..];
+    let mut from = range.start;
+    while let Some(&(first, _)) = rest.first() {
+        // To the next glyph that starts both a cluster of the shaping and a
+        // grapheme cluster.
+        let count = rest
+            .iter()
+            .zip(rest.iter().skip(1))
+            .position(|(&(before, _), &(at, _))| at != before && analysis.starts_grapheme(at))
+            .map_or(rest.len(), |pair| pair.saturating_add(1));
+        let (unit, after) = rest.split_at(count);
+        let to = after.first().map_or(range.end, |&(at, _)| at);
+        debug_assert!(
+            first >= from && to > from,
+            "glyphs in the order of the text"
+        );
+        if unit.iter().any(|&(_, lacks)| lacks) {
+            units.push(from..to);
+        }
+        from = to;
+        rest = after;
+    }
+    units
+}
+
+/// The stretches of `range` in one font each, in order, when `first` lacks
+/// `lacking` of it: the font picked for each of those, and `first` for the
+/// rest, as for what no font has.
+fn font_runs(
+    range: &Range<usize>,
+    lacking: &[Range<usize>],
+    first: &SelectedFont,
+    selector: &mut FontSelector<'_>,
+    text: &str,
+) -> SmallVec<[(SelectedFont, Range<usize>); 4]> {
+    let mut runs: SmallVec<[(SelectedFont, Range<usize>); 4]> = SmallVec::new();
+    // Next to what is in the same font, more of its run.
+    let mut push = |font: Option<SelectedFont>, of: Range<usize>| {
+        let font = font.as_ref().unwrap_or(first);
+        match runs.last_mut() {
+            _ if of.is_empty() => {}
+            Some((last, bytes)) if last.same_face(font) => bytes.end = of.end,
+            _ => runs.push((font.clone(), of)),
+        }
+    };
+    let mut at = range.start;
+    for unit in lacking {
+        push(None, at..unit.start);
+        push(selector.select(&text[unit.clone()]), unit.clone());
+        at = unit.end;
+    }
+    push(None, at..range.end);
+    runs
+}
+
+/// Shapes bytes `of` of `seg` in `font`, with the text around them, as a
+/// run of it.
+#[expect(clippy::too_many_arguments, reason = "all run metadata from shaper")]
+fn shape_run(
+    harf: &mut Harf<'_>,
+    text: &str,
+    seg: &Segment,
+    style: &ShapeStyle<'_>,
+    scale: f32,
+    shaped: &mut ShapedText,
+    font: &SelectedFont,
+    of: Range<usize>,
+    is_inline_object: bool,
+) {
+    harf.shape(font, text, of.clone(), true, |buf, coords| {
+        shaped.push_run(
+            of,
+            seg.bidi_level,
+            seg.script,
+            style,
+            scale,
+            is_inline_object,
+            font,
+            HarfGlyph::of_buffer(buf),
+            coords,
+        );
+    });
+}
+
+/// Shapes bytes `range` of `seg` a font at a time, each grapheme cluster in
+/// the font picked for it: a run for each stretch of clusters in one font.
+#[expect(clippy::too_many_arguments, reason = "all run metadata from shaper")]
+fn shape_clusters(
+    harf: &mut Harf<'_>,
+    text: &str,
+    seg: &Segment,
+    range: Range<usize>,
+    style: &ShapeStyle<'_>,
+    scale: f32,
+    selector: &mut FontSelector<'_>,
+    shaped: &mut ShapedText,
+) {
     let mut run: Option<(SelectedFont, Range<usize>, bool)> = None;
-    let mut at = seg.byte_range.start;
+    let mut at = range.start;
 
-    while at < seg.byte_range.end {
+    while at < range.end {
         let g_byte_start = at;
-        let g_byte_end = shaped.analysis.grapheme_end(at, seg.byte_range.end);
+        let g_byte_end = shaped.analysis.grapheme_end(at, range.end);
         at = g_byte_end;
 
         let g_text = &text[g_byte_start..g_byte_end];
@@ -1460,19 +1667,9 @@ fn shape_segment_whole(
         // An inline object is shaped as its own run taking the preceding run's
         // font when available.
         if is_inline_object && let Some((run_font, byte_r, was_obj)) = run.take() {
-            harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
-                shaped.push_run(
-                    byte_r,
-                    seg.bidi_level,
-                    seg.script,
-                    style,
-                    scale,
-                    was_obj,
-                    &run_font,
-                    HarfGlyph::of_buffer(buf),
-                    coords,
-                );
-            });
+            shape_run(
+                harf, text, seg, style, scale, shaped, &run_font, byte_r, was_obj,
+            );
             run = Some((run_font, g_byte_start..g_byte_end, true));
             continue;
         }
@@ -1490,38 +1687,18 @@ fn shape_segment_whole(
             byte_r.end = g_byte_end;
         } else {
             if let Some((run_font, byte_r, was_obj)) = run.take() {
-                harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
-                    shaped.push_run(
-                        byte_r,
-                        seg.bidi_level,
-                        seg.script,
-                        style,
-                        scale,
-                        was_obj,
-                        &run_font,
-                        HarfGlyph::of_buffer(buf),
-                        coords,
-                    );
-                });
+                shape_run(
+                    harf, text, seg, style, scale, shaped, &run_font, byte_r, was_obj,
+                );
             }
             run = Some((font, g_byte_start..g_byte_end, is_inline_object));
         }
     }
 
     if let Some((run_font, byte_r, was_obj)) = run {
-        harf.shape(&run_font, text, byte_r.clone(), true, |buf, coords| {
-            shaped.push_run(
-                byte_r,
-                seg.bidi_level,
-                seg.script,
-                style,
-                scale,
-                was_obj,
-                &run_font,
-                HarfGlyph::of_buffer(buf),
-                coords,
-            );
-        });
+        shape_run(
+            harf, text, seg, style, scale, shaped, &run_font, byte_r, was_obj,
+        );
     }
 }
 
@@ -1956,38 +2133,18 @@ fn shape_words(
             continue;
         }
 
-        // Most words are wholly in the first font: asked once for the word,
-        // in place of once for each grapheme cluster of it.
-        let whole = selector.select_whole(word_text);
-
-        // Collect grapheme boundaries inside this word before mutably borrowing
-        // `runs` in `shape_font_run`: of a word that is asked about a cluster
-        // at a time, and of every word where the two are checked to agree.
-        let mut graphemes: SmallVec<[Range<usize>; 8]> = SmallVec::new();
-        if whole.is_none() || cfg!(debug_assertions) {
-            let mut g_start = word_bytes.start;
-            while g_start < word_bytes.end {
-                let g_end = runs.shaped.analysis.grapheme_end(g_start, word_bytes.end);
-                graphemes.push(g_start..g_end);
-                g_start = g_end;
-            }
-        }
-        #[cfg(debug_assertions)]
-        if whole.is_some() {
-            for cluster in &graphemes {
-                debug_assert!(
-                    selector.first_covers(&text[cluster.clone()]),
-                    "a word's font is not that of its cluster {:?}",
-                    &text[cluster.clone()]
-                );
-            }
-        }
+        // Shaped in the style's first font before anything is asked of
+        // what the font has, as text shaped whole is: most words are wholly
+        // in it.
+        let Some(first) = selector.first_font() else {
+            return false;
+        };
 
         scratch.glyphs.clear();
         scratch.offsets.clear();
         let mut word_runs = Vec::new();
         let mut starts_word = true;
-        let mut shape_font_run = |font: SelectedFont, b_range: Range<usize>| -> bool {
+        let mut shape_font_run = |font: SelectedFont, b_range: Range<usize>, whole: bool| -> Part {
             let face = (font.blob.id(), font.index);
             let LastFont {
                 reach_id,
@@ -2008,7 +2165,7 @@ fn shape_words(
             );
             let reach = words.reach(reach_id);
             if *reach == SpaceReach::Across {
-                return false;
+                return Part::Across;
             }
             // Shaped into what a shaped text holds, placed from this
             // part's own start: what the word is kept as, and what goes
@@ -2017,7 +2174,13 @@ fn shape_words(
             let o_start = scratch.offsets.len();
             let analysis = &runs.shaped.analysis;
             let mut open = OpenRun::new(b_range.start, g_start);
-            let (coords, ends) = harf.shape(&font, text, b_range.clone(), false, |buf, coords| {
+            let shaped = harf.shape(&font, text, b_range.clone(), false, |buf, coords| {
+                if whole {
+                    let lacking = lacking_units(buf, false, analysis, &b_range, text);
+                    if !lacking.is_empty() {
+                        return Err(lacking);
+                    }
+                }
                 let ends = records_of(
                     analysis,
                     &b_range,
@@ -2028,8 +2191,12 @@ fn shape_words(
                     &mut scratch.glyphs,
                     &mut scratch.offsets,
                 );
-                (Box::<[i16]>::from(coords), ends)
+                Ok((Box::<[i16]>::from(coords), ends))
             });
+            let (coords, ends) = match shaped {
+                Ok(shaped) => shaped,
+                Err(lacking) => return Part::Lacks(lacking),
+            };
             // Numbered from the part's first glyph, as its places are from
             // its first byte.
             let first = u32::try_from(g_start).unwrap_or(u32::MAX);
@@ -2075,36 +2242,20 @@ fn shape_words(
                 coords,
                 reach: reach_id,
             });
-            true
+            Part::Pushed
         };
 
-        let mut current: Option<(SelectedFont, Range<usize>)> = None;
-        if let Some(font) = whole {
-            current = Some((font, word_bytes.clone()));
-            graphemes.clear();
-        }
-
-        for gb in graphemes {
-            let Some(font) = selector.select(&text[gb.clone()]) else {
-                return false;
-            };
-            if let Some((cur_font, cur_b)) = &mut current
-                && cur_font.same_face(&font)
-            {
-                cur_b.end = gb.end;
-            } else {
-                if let Some((cur_font, cur_b)) = current.take()
-                    && !shape_font_run(cur_font, cur_b)
-                {
-                    return false;
+        match shape_font_run(first.clone(), word_bytes.clone(), true) {
+            Part::Pushed => {}
+            Part::Across => return false,
+            // Each stretch of it in one font is a part of the word.
+            Part::Lacks(lacking) => {
+                for (font, of) in font_runs(&word_bytes, &lacking, &first, selector, text) {
+                    if !matches!(shape_font_run(font, of, false), Part::Pushed) {
+                        return false;
+                    }
                 }
-                current = Some((font, gb));
             }
-        }
-        if let Some((cur_font, cur_b)) = current
-            && !shape_font_run(cur_font, cur_b)
-        {
-            return false;
         }
 
         if keep {

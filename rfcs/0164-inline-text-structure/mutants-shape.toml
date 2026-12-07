@@ -1,6 +1,9 @@
 # Mutation test of a word's font asked for once, a word's end found over its
 # plain bytes, and a segment's last font kept for its words:
 # python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-shape.toml
+# The mutants of `select_whole` and `covers_whole` are of code that is gone:
+# a text is shaped in its first font before any is asked
+# (mutants-first-font.toml).
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
         "sh", "-c", "cargo test -q -p text"]
 timeout = 600

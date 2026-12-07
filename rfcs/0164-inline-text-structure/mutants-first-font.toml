@@ -1,0 +1,190 @@
+# Mutation test of a text being shaped in its style's first font before
+# another is looked for:
+# python3 scripts/test.py mutate rfcs/0164-inline-text-structure/mutants-first-font.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "sh", "-c", "cargo test -q -p text -p layout"]
+timeout = 900
+
+[[mutant]]
+name = "lacking: a control character is a lack"
+file = "crates/text/src/shape/mod.rs"
+from = """        info.glyph_id == 0
+            && !text
+                .get(byte(info.cluster)..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(is_undrawn_control)"""
+to = """        info.glyph_id == 0"""
+
+[[mutant]]
+name = "lacking: nothing is ever lacking"
+file = "crates/text/src/shape/mod.rs"
+from = """    if !infos.iter().any(lacks) {
+        return units;"""
+to = """    if true {
+        return units;"""
+
+[[mutant]]
+name = "lacking: text from the right is read as shaped"
+file = "crates/text/src/shape/mod.rs"
+from = """    if rtl {
+        glyphs.reverse();
+    }"""
+to = """    let _ = rtl;"""
+
+[[mutant]]
+name = "lacking: a unit ends inside a grapheme cluster"
+file = "crates/text/src/shape/mod.rs"
+from = """            .position(|(&(before, _), &(at, _))| at != before && analysis.starts_grapheme(at))"""
+to = """            .position(|(&(before, _), &(at, _))| at != before)"""
+
+[[mutant]]
+name = "lacking: a unit ends inside a cluster of the shaping"
+file = "crates/text/src/shape/mod.rs"
+from = """            .position(|(&(before, _), &(at, _))| at != before && analysis.starts_grapheme(at))"""
+to = """            .position(|(&(before, _), &(at, _))| { let _ = before; analysis.starts_grapheme(at) })"""
+
+[[mutant]]
+name = "lacking: a unit lacks only when all its glyphs are missing"
+file = "crates/text/src/shape/mod.rs"
+from = """        if unit.iter().any(|&(_, lacks)| lacks) {"""
+to = """        if unit.iter().all(|&(_, lacks)| lacks) {"""
+
+[[mutant]]
+name = "lacking: bytes are counted from the text's start"
+file = "crates/text/src/shape/mod.rs"
+from = """        range
+            .start
+            .saturating_add(usize::try_from(cluster).unwrap_or(usize::MAX))"""
+to = """        usize::try_from(cluster).unwrap_or(usize::MAX)"""
+
+[[mutant]]
+name = "lacking: a unit ends with the range"
+file = "crates/text/src/shape/mod.rs"
+from = """        let to = after.first().map_or(range.end, |&(at, _)| at);"""
+to = """        let to = after.first().map_or(first.saturating_add(1), |&(at, _)| at);"""
+
+[[mutant]]
+name = "font runs: stretches in one font are not joined"
+file = "crates/text/src/shape/mod.rs"
+from = """            Some((last, bytes)) if last.same_face(font) => bytes.end = of.end,
+            _ => runs.push((font.clone(), of)),"""
+to = """            _ => runs.push((font.clone(), of)),"""
+
+[[mutant]]
+name = "font runs: an empty stretch is a run"
+file = "crates/text/src/shape/mod.rs"
+from = """            _ if of.is_empty() => {}
+            Some((last, bytes)) if last.same_face(font)"""
+to = """            Some((last, bytes)) if last.same_face(font)"""
+
+[[mutant]]
+name = "font runs: the text before what is lacking is left out"
+file = "crates/text/src/shape/mod.rs"
+from = """        push(None, at..unit.start);"""
+to = """"""
+
+[[mutant]]
+name = "font runs: the text after what is lacking is left out"
+file = "crates/text/src/shape/mod.rs"
+from = """    push(None, at..range.end);"""
+to = """"""
+
+[[mutant]]
+name = "font runs: what is lacking stays in the first font"
+file = "crates/text/src/shape/mod.rs"
+from = """        push(selector.select(&text[unit.clone()]), unit.clone());"""
+to = """        push(None, unit.clone());"""
+
+[[mutant]]
+name = "text: the first font's run is kept with glyphs missing"
+file = "crates/text/src/shape/mod.rs"
+from = """        let lacking = lacking_units(buf, rtl, &shaped.analysis, &range, text);
+        if lacking.is_empty() {"""
+to = """        let lacking = lacking_units(buf, rtl, &shaped.analysis, &range, text);
+        if true {"""
+
+[[mutant]]
+name = "text: the last font of a text in several is not told"
+file = "crates/text/src/shape/mod.rs"
+from = """        shape_run(harf, text, seg, style, scale, shaped, &font, of, false);
+        last = Some(font);"""
+to = """        shape_run(harf, text, seg, style, scale, shaped, &font, of, false);
+        let _ = &mut last;"""
+
+[[mutant]]
+name = "segment: an inline object is looked for on its own"
+file = "crates/text/src/shape/mod.rs"
+from = """            if let Some(font) = before.take().or_else(|| selector.select(&text[at..end])) {"""
+to = """            if let Some(font) = selector.select(&text[at..end]) {"""
+
+[[mutant]]
+name = "segment: an inline object's font is not the next one's"
+file = "crates/text/src/shape/mod.rs"
+from = """                shape_run(harf, text, seg, style, scale, shaped, &font, at..end, true);
+                before = Some(font);"""
+to = """                shape_run(harf, text, seg, style, scale, shaped, &font, at..end, true);"""
+
+[[mutant]]
+name = "segment: an inline object is a run of text"
+file = "crates/text/src/shape/mod.rs"
+from = """                shape_run(harf, text, seg, style, scale, shaped, &font, at..end, true);
+                before = Some(font);"""
+to = """                shape_run(harf, text, seg, style, scale, shaped, &font, at..end, false);
+                before = Some(font);"""
+
+[[mutant]]
+name = "segment: one with an emoji is shaped in the first font"
+file = "crates/text/src/shape/mod.rs"
+from = """    if shaped.analysis.has_emoji(seg.byte_range.clone()) {
+        shape_clusters("""
+to = """    if false {
+        shape_clusters("""
+
+[[mutant]]
+name = "segment: text runs through the inline objects after it"
+file = "crates/text/src/shape/mod.rs"
+from = """            .find(|&object| shaped.analysis.flags(object).is_inline_object())
+            .unwrap_or(seg.byte_range.end);"""
+to = """            .find(|&object| !shaped.analysis.flags(object).is_inline_object())
+            .unwrap_or(seg.byte_range.end);"""
+
+[[mutant]]
+name = "words: a word is kept with glyphs missing"
+file = "crates/text/src/shape/mod.rs"
+from = """                if whole {
+                    let lacking = lacking_units(buf, false, analysis, &b_range, text);"""
+to = """                if false {
+                    let lacking = lacking_units(buf, false, analysis, &b_range, text);"""
+
+[[mutant]]
+name = "words: a first font that reaches across spaces shapes a word"
+file = "crates/text/src/shape/mod.rs"
+from = """            Part::Across => return false,"""
+to = """            Part::Across => {}"""
+
+[[mutant]]
+name = "words: another font that reaches across spaces shapes its part"
+file = "crates/text/src/shape/mod.rs"
+from = """                    if !matches!(shape_font_run(font, of, false), Part::Pushed) {
+                        return false;
+                    }"""
+to = """                    let _ = shape_font_run(font, of, false);"""
+
+[[mutant]]
+name = "fonts: the first font given is not counted"
+file = "crates/text/src/fonts.rs"
+from = """        let font = SelectedFont::from_query(self.first_usable()?);
+        self.fast_path_hits = self.fast_path_hits.wrapping_add(1);"""
+to = """        let font = SelectedFont::from_query(self.first_usable()?);"""
+
+[[mutant]]
+name = "fonts: a control character is to be covered"
+file = "crates/text/src/fonts.rs"
+from = """        if ignorables.contains(ch) || is_undrawn_control(ch) {"""
+to = """        if ignorables.contains(ch) {"""
+
+[[mutant]]
+name = "fonts: a tab is a control character no font is asked for"
+file = "crates/text/src/fonts.rs"
+from = """    ch.is_control() && ch != '\\t'"""
+to = """    ch.is_control()"""

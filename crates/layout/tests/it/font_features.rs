@@ -352,7 +352,10 @@ fn an_ellipsis_and_a_hyphen_are_measured_with_their_style_s_first_font() {
     assert_ne!(first, ahem);
     let x = own[1].glyphs().next().map(|(id, _)| id);
     let glyphs: Vec<usize> = runs.iter().map(|run| run.glyphs().count()).collect();
-    assert_eq!(glyphs, [8, 1, 2, 1, 4], "the text, an ellipsis; a hyphen");
+    // The soft hyphen is shaped with the `X` before it, in Ahem, which
+    // has a glyph to hide it as: one with no advance.
+    assert_eq!(glyphs, [8, 1, 3, 1, 4], "the text, an ellipsis; a hyphen");
+    assert_eq!(runs[2].advance, 40.0);
     for run in &runs {
         assert_eq!(font_of(run).font.id, font_of(&runs[0]).font.id);
         assert_eq!((run.ascent(), run.descent()), first);

@@ -11,6 +11,7 @@ mod font_service;
 mod fonts;
 mod line;
 mod shape_cache;
+mod shape_fonts;
 mod shape_read;
 mod shape_records;
 mod shape_stretch;
