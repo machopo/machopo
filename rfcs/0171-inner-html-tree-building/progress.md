@@ -47,6 +47,16 @@ mutation test（`mutants-1.toml`，18 條，測試指令 `cargo test -q -p dom -
 | `build`：元素在 `End` 不接、到結尾還開著的丟掉、void 元素不接、整份文件的節點對連上文件的 `<body>` 只接指標（4 條） | 抓到（html5lib 的 tree construction、`fast_path` 的測試、`append_new` 的 debug 檢查） |
 | 交給 script 的 fragment 不補跑（`parse_fragment_in`） | 等價：fast path 認得的元素在沒連上文件的樹裡沒有插入的步驟要跑。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」，寫明收進 `<form>` 這類元素時要補測試 |
 
+### 第 1 段：`scan` 傳元素名稱的編號（2026-12-07）
+
+做了什麼：`scan` 對每個 start tag 的名稱查一次固定名稱的表（`names::find_fixed`，改成 public），之後認不認得、void、標題、`closes_p`、`is_special`、`li` 和 `button`／`a` 的檢查都比編號，`Event::Start` 帶編號，`build` 不再從字串查；end tag 直接和開著的元素的名稱比字串，不查表；context 元素也比編號。
+
+和草稿不同：屬性的名稱留著字串，建的時候才給編號。`scan` 放棄時（例如 `<div fooBAR>` 讀到 `foo` 才發現不認得）不該在名稱表留下一個沒有人用的名稱；名稱表不回收。
+
+測試：`cargo test -p dom -p html -p dom_api` 通過（`html` 的 tree construction 和 `fast_path` 的「收什麼、不收什麼」）。
+
+mutation test（`mutants-1b.toml`，9 條，`cargo test -q -p html`）：8 條抓到（固定的名稱都當成認得的、end tag 不比名稱、沒有開著的元素時也收 end tag、不找開著的 `p`、不找開著的 `li`、巢狀的 `a`、巢狀的 `button`、任何 context 都收），1 條等價：`li` 往上找時 `p` 也算擋住的。有開著的 `p` 時 `li` 在前一個檢查（`closes_p`）就放棄了，走不到這裡；改成編號之前就是這樣，排除 `p` 是照規範的寫法留著。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」。
+
 ### 開始前的取樣（2026-12-07，Linux，machopo `ee4f24c0`）
 
 machopo 和 Fedora 的 Chromium 158.0.8127.88 各 20 個 suite × 5 個 iteration，樣本是 100 萬個 cycle。設定 `innerHTML` 底下（最內層的 JS frame 之下，經過 `dom_api::markup::set_inner_html`／`Element::setInnerHTML` 的樣本）：

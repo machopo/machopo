@@ -293,13 +293,14 @@ pub fn find(name: &str) -> Option<NameId> {
     find_fixed(name).or_else(|| TABLE.with_borrow(|table| table.find(name)))
 }
 
-/// `name`'s fixed number, if it has one. The empty string (no namespace,
+/// `name`'s fixed number, if it has one (`fixed`'s, found by its hash: for
+/// a name read at run time). The empty string (no namespace,
 /// no prefix: most looks) is `NONE` with no look in the map: comparing it
 /// there calls `memcmp` with length 0 on the empty slice's dangling
 /// address, which glibc's AVX-512 `memcmp` still loads from (masked), at
 /// page 0, a fault-suppression assist of hundreds of cycles on AMD's Zen 4
 /// and 5.
-fn find_fixed(name: &str) -> Option<NameId> {
+pub fn find_fixed(name: &str) -> Option<NameId> {
     if name.is_empty() {
         return Some(NONE);
     }

@@ -12,17 +12,22 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-/// What the scan found, in order: what building makes of it. Names are
-/// where they are in the input; text and attribute values too unless a
-/// character reference was replaced (`decode`, run once, as the scan
-/// checks them): building copies each once, the only time it is copied.
+use dom::names::{self, NameId, local};
+
+/// What the scan found, in order: what building makes of it. An element's
+/// name is its number, which the scan found to know it: building looks
+/// nothing up for it. Attribute names are where they are in the input
+/// (given numbers as they are built, so none is for an input the scan
+/// gives up on); text and attribute values too unless a character
+/// reference was replaced (`decode`, run once, as the scan checks them):
+/// building copies each once, the only time it is copied.
 pub(crate) enum Event<'a> {
     /// An element's start tag, with its attributes (in the scan's `attrs`)
     /// and the line its `>` is on (where its inline event handlers' sources
     /// are, as the tokenizer's line when it emits the tag); a void element
     /// has no end.
     Start {
-        name: &'a str,
+        name: NameId,
         attrs: Range<usize>,
         line: u32,
     },
@@ -40,132 +45,139 @@ pub(crate) struct Scan<'a> {
 /// The context elements whose children the tree builder parses in "in
 /// body" with nothing open: what the fast path's elements nest in as they
 /// would at the top of `<body>`.
-pub(crate) fn is_context(name: &str) -> bool {
+pub(crate) fn is_context(name: NameId) -> bool {
     matches!(
         name,
-        "body"
-            | "div"
-            | "span"
-            | "p"
-            | "li"
-            | "ul"
-            | "ol"
-            | "section"
-            | "article"
-            | "aside"
-            | "header"
-            | "footer"
-            | "main"
-            | "nav"
-            | "label"
-            | "button"
+        local::BODY
+            | local::DIV
+            | local::SPAN
+            | local::P
+            | local::LI
+            | local::UL
+            | local::OL
+            | local::SECTION
+            | local::ARTICLE
+            | local::ASIDE
+            | local::HEADER
+            | local::FOOTER
+            | local::MAIN
+            | local::NAV
+            | local::LABEL
+            | local::BUTTON
     )
 }
 
 /// The elements the fast path makes: ones "in body" makes by plain nesting
 /// (given the checks in `scan`), and that need nothing else of the parser.
-fn is_known(name: &str) -> bool {
+fn is_known(name: NameId) -> bool {
     is_void(name)
         || matches!(
             name,
-            "a" | "abbr"
-                | "article"
-                | "aside"
-                | "b"
-                | "bdi"
-                | "bdo"
-                | "button"
-                | "cite"
-                | "code"
-                | "dfn"
-                | "div"
-                | "em"
-                | "footer"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "header"
-                | "i"
-                | "kbd"
-                | "label"
-                | "li"
-                | "main"
-                | "mark"
-                | "nav"
-                | "ol"
-                | "p"
-                | "q"
-                | "s"
-                | "samp"
-                | "section"
-                | "small"
-                | "span"
-                | "strong"
-                | "sub"
-                | "sup"
-                | "u"
-                | "ul"
-                | "var"
+            local::A
+                | local::ABBR
+                | local::ARTICLE
+                | local::ASIDE
+                | local::B
+                | local::BDI
+                | local::BDO
+                | local::BUTTON
+                | local::CITE
+                | local::CODE
+                | local::DFN
+                | local::DIV
+                | local::EM
+                | local::FOOTER
+                | local::H1
+                | local::H2
+                | local::H3
+                | local::H4
+                | local::H5
+                | local::H6
+                | local::HEADER
+                | local::I
+                | local::KBD
+                | local::LABEL
+                | local::LI
+                | local::MAIN
+                | local::MARK
+                | local::NAV
+                | local::OL
+                | local::P
+                | local::Q
+                | local::S
+                | local::SAMP
+                | local::SECTION
+                | local::SMALL
+                | local::SPAN
+                | local::STRONG
+                | local::SUB
+                | local::SUP
+                | local::U
+                | local::UL
+                | local::VAR
         )
 }
 
-pub(crate) fn is_void(name: &str) -> bool {
-    matches!(name, "br" | "hr" | "img" | "input" | "wbr")
+pub(crate) fn is_void(name: NameId) -> bool {
+    matches!(
+        name,
+        local::BR | local::HR | local::IMG | local::INPUT | local::WBR
+    )
 }
 
-fn is_heading(name: &str) -> bool {
-    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+fn is_heading(name: NameId) -> bool {
+    matches!(
+        name,
+        local::H1 | local::H2 | local::H3 | local::H4 | local::H5 | local::H6
+    )
 }
 
 /// The start tags "in body" begins by closing a `p` element in button
 /// scope.
-fn closes_p(name: &str) -> bool {
+fn closes_p(name: NameId) -> bool {
     is_heading(name)
         || matches!(
             name,
-            "article"
-                | "aside"
-                | "div"
-                | "footer"
-                | "header"
-                | "hr"
-                | "li"
-                | "main"
-                | "nav"
-                | "ol"
-                | "p"
-                | "section"
-                | "ul"
+            local::ARTICLE
+                | local::ASIDE
+                | local::DIV
+                | local::FOOTER
+                | local::HEADER
+                | local::HR
+                | local::LI
+                | local::MAIN
+                | local::NAV
+                | local::OL
+                | local::P
+                | local::SECTION
+                | local::UL
         )
 }
 
 /// HTML's special elements among the known ones (what stops `li`'s walk
 /// down the stack).
-fn is_special(name: &str) -> bool {
+fn is_special(name: NameId) -> bool {
     is_heading(name)
         || matches!(
             name,
-            "article"
-                | "aside"
-                | "br"
-                | "button"
-                | "div"
-                | "footer"
-                | "header"
-                | "hr"
-                | "img"
-                | "input"
-                | "li"
-                | "main"
-                | "nav"
-                | "ol"
-                | "p"
-                | "section"
-                | "ul"
-                | "wbr"
+            local::ARTICLE
+                | local::ASIDE
+                | local::BR
+                | local::BUTTON
+                | local::DIV
+                | local::FOOTER
+                | local::HEADER
+                | local::HR
+                | local::IMG
+                | local::INPUT
+                | local::LI
+                | local::MAIN
+                | local::NAV
+                | local::OL
+                | local::P
+                | local::SECTION
+                | local::UL
+                | local::WBR
         )
 }
 
@@ -180,7 +192,7 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
     let mut events = Vec::new();
     let mut attrs: Vec<(&str, Cow<'_, str>)> = Vec::new();
     // The open elements' names, innermost last.
-    let mut open: Vec<&str> = Vec::new();
+    let mut open: Vec<NameId> = Vec::new();
     let mut line: u32 = 1;
     let mut i = 0;
     while i < bytes.len() {
@@ -208,27 +220,25 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
             return None;
         }
         let name = &input[name_start..i];
-        // Lowercase names only (the known ones are): the tokenizer's
-        // lowercasing needs no copy.
-        if !is_known(name) {
-            return None;
-        }
         if end_tag {
             i = skip_space(bytes, i, &mut line)?;
             if bytes.get(i) != Some(&b'>') {
                 return None;
             }
             i += 1;
-            // Only the current element's: anything else needs the tree
-            // builder's end tag steps (implied end tags, the adoption
-            // agency).
-            if open.last() != Some(&name) {
+            // Only the current element's (a known name, then): anything
+            // else needs the tree builder's end tag steps (implied end
+            // tags, the adoption agency).
+            if names::fixed_text(open.pop()?) != Some(name) {
                 return None;
             }
-            open.pop();
             events.push(Event::End);
             continue;
         }
+        // Lowercase names only (the known ones are): the tokenizer's
+        // lowercasing needs no copy. Looked up once, here: every check
+        // from here on, and building, go by its number.
+        let name = names::find_fixed(name).filter(|&name| is_known(name))?;
         let first_attr = attrs.len();
         loop {
             let after = skip_space(bytes, i, &mut line)?;
@@ -294,23 +304,23 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
             attrs.push((attr_name, decode(value)?));
         }
         // The start tag steps that do more than insert an element.
-        if closes_p(name) && open.contains(&"p") {
+        if closes_p(name) && open.contains(&local::P) {
             return None;
         }
-        if is_heading(name) && open.last().is_some_and(|current| is_heading(current)) {
+        if is_heading(name) && open.last().is_some_and(|&current| is_heading(current)) {
             return None;
         }
-        if name == "li" {
+        if name == local::LI {
             for &element in open.iter().rev() {
-                if element == "li" {
+                if element == local::LI {
                     return None;
                 }
-                if is_special(element) && !matches!(element, "div" | "p") {
+                if is_special(element) && !matches!(element, local::DIV | local::P) {
                     break;
                 }
             }
         }
-        if (name == "button" || name == "a") && open.contains(&name) {
+        if (name == local::BUTTON || name == local::A) && open.contains(&name) {
             return None;
         }
         events.push(Event::Start {

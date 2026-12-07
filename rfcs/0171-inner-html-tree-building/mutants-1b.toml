@@ -1,0 +1,57 @@
+# Stage 1: the scan's element names as numbers.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "html"]
+timeout = 600
+
+[[mutant]]
+name = "any fixed name is a known element"
+file = "crates/html/src/fast_path.rs"
+from = '''names::find_fixed(name).filter(|&name| is_known(name))?'''
+to = '''names::find_fixed(name)?'''
+
+[[mutant]]
+name = "an end tag of any name closes the current element"
+file = "crates/html/src/fast_path.rs"
+from = '''if names::fixed_text(open.pop()?) != Some(name) {'''
+to = '''if names::fixed_text(open.pop()?).is_none() {'''
+
+[[mutant]]
+name = "an end tag with nothing open is taken"
+file = "crates/html/src/fast_path.rs"
+from = '''if names::fixed_text(open.pop()?) != Some(name) {'''
+to = '''if open.pop().is_some_and(|open| names::fixed_text(open) != Some(name)) {'''
+
+[[mutant]]
+name = "an open p is not looked for"
+file = "crates/html/src/fast_path.rs"
+from = '''open.contains(&local::P)'''
+to = '''open.contains(&local::LI)'''
+
+[[mutant]]
+name = "li: a p stops the walk"
+file = "crates/html/src/fast_path.rs"
+from = '''!matches!(element, local::DIV | local::P)'''
+to = '''!matches!(element, local::DIV)'''
+
+[[mutant]]
+name = "li: an open li is not looked for"
+file = "crates/html/src/fast_path.rs"
+from = '''                if element == local::LI {'''
+to = '''                if element == local::OL {'''
+
+[[mutant]]
+name = "a nested a is taken"
+file = "crates/html/src/fast_path.rs"
+from = '''(name == local::BUTTON || name == local::A)'''
+to = '''(name == local::BUTTON)'''
+
+[[mutant]]
+name = "a nested button is taken"
+file = "crates/html/src/fast_path.rs"
+from = '''(name == local::BUTTON || name == local::A)'''
+to = '''(name == local::A)'''
+
+[[mutant]]
+name = "any context element"
+file = "crates/html/src/fast_path_build.rs"
+from = '''|| !is_context(name.local) {'''
+to = '''{'''

@@ -23,7 +23,7 @@ pub(crate) fn parse_fragment<'gc>(
     let Some(name) = cx.element_name(context) else {
         return false;
     };
-    if name.namespace != names::HTML_NAMESPACE || !is_context(&names::get(name.local)) {
+    if name.namespace != names::HTML_NAMESPACE || !is_context(name.local) {
         return false;
     }
     let Some(scanned) = scan(input) else {
@@ -103,11 +103,7 @@ fn build<'gc>(
                 );
                 // Where its event handlers' sources are: its tag's `>`.
                 cx.set_parser_line(line);
-                let element = cx.create_html_element_with_attributes(
-                    document,
-                    names::intern(name),
-                    &attributes,
-                );
+                let element = cx.create_html_element_with_attributes(document, name, &attributes);
                 cx.set_parser_line(0);
                 if is_void(name) {
                     place(&stack, element);
