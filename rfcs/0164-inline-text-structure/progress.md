@@ -1128,3 +1128,26 @@ peak memory −0.6% 到 +0.6%。
 - crate 裡其他模組的路徑：`control.rs`、`table.rs`、`tree_builder.rs`、`fragment.rs`、`lib.rs` 從 `crate::text::` 改成 `crate::inline::`（`Edge`、`InlineItem`、`Owner`、`AtomicInlines`、`relative_offset`、`TextSource`、`TextPlaced`、`InlineContent`……）；`TextContext`、`control_font_metrics`、`measure_single_line_width`、`shape_svg_runs` 照舊在 `crate::text`。
 - `cargo test -p text -p layout -p paint` 全過，數量和搬動前相同（`layout` 69 + 515、`text` 52 + 121、`paint` 9 + 314）。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。`scripts/bench/speedometer/speedometer_test.py`（取樣分類的測試裡的符號名字跟著改；`layout::inline` 開頭的照舊算文字）通過。
 - Mutation：沒有新的行為。這一份的 spec 裡指向這兩個檔案的 mutant 改成指向新的檔案（每一條的原文在新的檔案裡剛好出現一次才改）：指向 `layout` 原始碼的 179 條裡 168 條對得上。`mutants-items.toml` 有 4 條的原文在第 6 段（`TextStyles` 改裝 `StyleRange`）和這一段（`spacing_of` 多了可見度）變了，改寫後重跑這 4 條，全部抓到。對不上的 11 條（`mutants-2.toml` 6 條、`mutants-4a.toml` 3 條、`mutants-metrics.toml` 2 條）在搬動之前就對不上：它們改的程式在之後的段落（4b、5b）重寫過，那些段落各有自己的 spec。
+
+量測（`7650c64d` 對 `e3e8e449`；blink-perf `layout/` 六頁各 5 次、Speedometer 五個 suite 各 9 次）。純搬動，預期沒有差別；量到的都在兩邊的區間重疊的範圍裡：
+
+| 頁面 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | --- |
+| `layout/ArabicLineLayout.html` | runs/s | 2434.8 | 2441.2 | +0.3% |
+| `layout/hindi-line-layout.html` | runs/s | 3003.2 | 3008.1 | +0.2% |
+| `layout/japanese-kokoro-insert.html` | ms | 15.4 | 15.2 | -1.3% |
+| `layout/character_fallback.html` | ms | 4.9 | 4.8 | -1.0% |
+| `layout/latin-ebook.html` | ms | 42.3 | 42.1 | -0.5% |
+| `layout/line-layout.html` | runs/s | 1674.0 | 1683.0 | +0.5% |
+
+六頁時間的幾何平均 0.994。
+
+| Suite | 之前（ms） | 之後（ms） | 變化 | 記憶體 |
+| --- | --- | --- | --- | --- |
+| TodoMVC-WebComponents | 21.2 | 21.3 | +0.5% | +0.3% |
+| TodoMVC-Preact-Complex-DOM | 14.9 | 14.8 | -0.7% | -1.8% |
+| NewsSite-Next | 66.7 | 67.1 | +0.7% | -0.8% |
+| Editor-TipTap | 34.3 | 34.0 | -0.9% | -0.5% |
+| Perf-Dashboard | 47.4 | 47.7 | +0.7% | -1.1% |
+
+五個 suite 的幾何平均 1.001。
