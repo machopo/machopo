@@ -196,7 +196,7 @@
 
 原本的想法：`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取；先查清楚為什麼沒走，再決定怎麼做。
 
-查過了（2026-12-07，`progress.md` 的「第 7 段開始前」），原本的想法不成立：
+查過了（2026-12-07，`progress.md` 的「第 7 段開始前：`latin-ebook` 的時間在哪（2026-12-07）」），原本的想法不成立：
 
 - 沒走字詞快取的條件：這一頁開了 `font-variant-ligatures: historical-ligatures discretionary-ligatures`，也就是 `hlig`、`dlig`，預設關閉的 feature。`text` 判斷「shaping 會不會跨過空白」（`space_reach`）只看預設打開的 feature 的 lookup，所以要求了預設關閉的 feature 的文字一律整段 shaping（`Words::may_split`）。
 - 但讓它走字詞快取也不會變快：臨時把那個條件拿掉量過，同樣是 55 ms 上下。這一頁每次 layout 換一個字型大小，快取的鍵有大小，每個不同的字每次都要重新 shaping；省下的 shaping 被每個字查快取、接起來、選字型的固定成本吃掉。
