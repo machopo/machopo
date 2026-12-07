@@ -883,3 +883,28 @@ peak memory −0.6% 到 +0.6%。
 - 第一次改（字型一個 run 講一次、`for_each_part` 只有一個呼叫的地方）：都 inline 了，`text_run` 還是多 40% 的指令（226 → 319）：glyph 的迴圈包在一個 run 一圈的迴圈裡，迴圈的狀態留在記憶體。
 - 定下來的寫法（`c47fac5f`）：glyph 照原本的 `for_each_visible_glyph` 讀（整片一個平的迴圈，跨 run 的片也是——glyph 紀錄是一個陣列），字型另外問 `for_each_font_of_visible_glyphs`，整段文字只有一個字型時不讀 glyph。取樣：cycles +0.3%、instructions +0.9%，`text_run` 不在差異裡。建行時每片多問的一次 `stretch`（剩下的是空的）也拿掉。
 
+## 第 7 段開始前：`latin-ebook` 的時間在哪（2026-12-07）
+
+`c47fac5f` 的 `perf` profile（frame pointers），`perf record -e cycles:u -c 1000003 --call-graph fp --user-callchains` 包住只跑這一頁的 blink-perf（多 process，整頁 20 次量測都在裡面），一次，7557 個樣本；renderer 的 main thread 佔 86%，其餘是量測的 Python 和其他 process。下面的百分比是對全部樣本。
+
+| | 佔 |
+| --- | ---: |
+| 準備行內內容（`InlineContent::new`） | 57.9% |
+| 　shaping（`shape_with_line_breaks`） | 48.6% |
+| 　　harfrust（`harfrust::shape::shape`） | 17.0% |
+| 　　整段問一次第一個字型（`select_whole`；其中查字元表 5.3%） | 6.5% |
+| 　　逐個 grapheme 選字型（`select`：整段裡有第一個字型沒有的字元時） | 5.8% |
+| 　　把 glyph 收成紀錄（`push_run`、`records_of`） | 4.9% |
+| 　　分析字元（`analyze_with_char_rules`） | 5.4% |
+| 　其餘（收集文字、`InlineContent::new` 自己） | 9.3% |
+| 排版（`BoxTree::layout`） | 14.9% |
+| 　斷行（`break_lines`） | 7.6% |
+| 　做 fragment（`fragments_sharing`） | 4.2% |
+| 　位置表（第一次用到時算） | 4.1% |
+
+沒走字詞快取的條件：頁面的 `font-variant-ligatures: common-ligatures historical-ligatures discretionary-ligatures` 打開了 `hlig` 和 `dlig`，`Words::may_split` 對要求了預設關閉的 feature 的文字回答不能切（`asks_for_rare_features`：`space_reach` 只分析預設打開的 feature 的 lookup）。
+
+臨時把那個條件拿掉（沒有 commit，量完還原；這個字型的結果剛好一樣，一般不成立）再量同一頁：55.2、56.1 ms，原本 54.3 ms（都是 `perf` profile 的 build，比 release 慢一點）。取樣：`shape_words` 佔 36.8%（原本 `shape_segment_whole` 37.3%），其中沒中快取而 shaping 的 11.7%、`shape_words` 自己 9.5%、把字接成 run 6.5%、選字型 6.6%。這一頁每次量測換一個字型大小、整份重排，快取的鍵有大小，所以每個不同的字每次都重新 shaping，省下來的和每個字的固定成本相抵。
+
+結論：這一頁慢不是因為沒走字詞快取。和 Chrome 的差距現在是 52.8 對 42.5 ms（1.24 倍；42.5 是 RFC 開始前量的 Chrome），看得出多做的是選字型的 12.3%。
+

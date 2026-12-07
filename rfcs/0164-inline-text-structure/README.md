@@ -194,7 +194,16 @@
 
 ### 第 7 段：長文走字詞快取
 
-`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取。這一段先查清楚為什麼沒走（哪一個條件），再決定怎麼做；查出來是別的原因就改寫這一段。
+原本的想法：`layout/latin-ebook` 比 Chrome 慢 2 倍，RFC 0161 查到它的文字沒走字詞快取；先查清楚為什麼沒走，再決定怎麼做。
+
+查過了（2026-12-07，`progress.md` 的「第 7 段開始前」），原本的想法不成立：
+
+- 沒走字詞快取的條件：這一頁開了 `font-variant-ligatures: historical-ligatures discretionary-ligatures`，也就是 `hlig`、`dlig`，預設關閉的 feature。`text` 判斷「shaping 會不會跨過空白」（`space_reach`）只看預設打開的 feature 的 lookup，所以要求了預設關閉的 feature 的文字一律整段 shaping（`Words::may_split`）。
+- 但讓它走字詞快取也不會變快：臨時把那個條件拿掉量過，同樣是 55 ms 上下。這一頁每次 layout 換一個字型大小，快取的鍵有大小，每個不同的字每次都要重新 shaping；省下的 shaping 被每個字查快取、接起來、選字型的固定成本吃掉。
+- 差距也不是 2 倍了：第一次 shaping 的選字型改成整段問一次之後是 52.8 ms，Chrome 是 42.5 ms（1.24 倍）。
+- 現在的時間：shaping 佔取樣的 49%，其中 HarfBuzz 的工作（harfrust）17%，選字型 12%——整段問一次第一個字型有沒有每個字元（6.5%，幾乎都是逐個字元查字型的字元表），而有任何一個字元沒有時整段退回逐個 grapheme 問（5.8%）。
+
+所以這一段要做的是選字型的成本，不是字詞快取；做法在「待決定」。
 
 ### 第 8 段：檔案照階段分
 
@@ -285,12 +294,18 @@ Chromium 的對照在 `details.md` 的「Blink 怎麼分」（讀的是 2026-12-
 13. （2026-12-07）第 5 段整段都做：item 改成一段樣式，而且一行裡一個 item 的文字是一片 fragment、裡面可以有幾種字型（選項 A，Blink 的做法）。分兩半，5a 只動 `layout`（item 是一段樣式，行裡照舊一個 run 一片），5b 才動 fragment 和 `paint`；5a 剛好是選項 B 的全部，所以沒有做兩次的部分，5a 做完也是可以停的狀態。不選「只做 5a」（B，動手前的建議）：建議它是因為 5b 的效益在量測的頁面上看不出來、又要跨到 `paint`；但這份的目標是結構清楚，只做 5a 會留下兩種單位（斷行之前是一段樣式，行裡的片段、fragment 和 `paint` 仍是一個字型的 run），兩者的換算只是從斷行搬到建行。整段做完，fragment 就是「一個 item 落在這一行的部分」，剛好一個樣式，建行時另外照樣式再切一次的那段可以拿掉。不選「不做、直接到第 7 段」（C）：結構上最不清楚的一處（文字的 item 是字型的 run、樣式另外一張表）留著。代價是量得到差距的第 7 段晚一點做。5a 裡另外兩件照原樣：位置裡「第幾個 run」的提示留著（item 記它涵蓋哪幾個 run，讀的時候照舊帶提示；換成 item 的欄位要改 `text` 對外的問法，效益沒有量到）；tab 和強制換行不拆成自己的 item（它們已經是 `Clusters::plain` 停下來的地方，拆開只是換一個地方分支，5b 做完再看）。
 14. （2026-12-07）5b 裡一片文字的 ascent、descent、底線和刪除線的位置和粗細，用它的樣式的主要字型（第一個可用的字型）的 metrics（選項 A，Blink 的做法：`InlineBoxState::ComputeTextMetrics` 用 `PrimaryFont()` 的 metrics 當文字 item 的高度，fallback 字型只在 `line-height: normal` 時由 `AccumulateUsedFonts` 算進行高，我們的行高已經是這樣）。樣式的每個 family 都沒有字型時（Blink 會有 last resort 的字型當主要字型，我們沒有這個概念），用畫這段字的字型的。不選「每種字型留自己的量」（B）：畫面和原本一樣，但 hit test、選取、幾何、scroll anchoring 都要改成一片裡逐個字型讀，是把原本的複雜度搬進 fragment，也和 Blink 不同。不選「高度取用到的字型裡最大的」（C）：既不是原本的行為也不是 Blink 的。看得到的改變只在混了 fallback 字型的文字：選取的反白、`getClientRects()`、inline box 的高度在同一個樣式裡一致，底線和刪除線整段同一個高度和粗細；行高不變。分兩步，讓行為的改變和結構的改變分開看：5b-1 只換 metrics 從哪個字型來（fragment 照舊一個字型一片），5b-2 才把一個 item 的文字併成一片（畫面不應該再變）。省略號和選取疊圖怎麼對到幾個字型的 glyph 是內部的做法，照 Blink 的結構，5b-2 做的時候寫在這一段的說明裡。
 
+15. （2026-12-07）第 5 段做完時看的兩件都不做，移到「之後的可能」。spacing 和沒有 glyph 的 cluster 不收進位置表：第 2 段開始前量過，Speedometer 的 140 萬個 cluster 裡有 spacing 的 198 個、沒有 glyph 的 0 個，第 5 段沒有改變這個比例。tab 和強制換行不拆成自己的 item：有強制換行的 run 佔斷行的 0.9%，要改切 item 和斷行兩處，換到的只是和 Blink 的 `kControl` 對得上。
+16. （2026-12-07）第 5 段之後先做第 7 段（量得到和 Chrome 的差距的那一段），第 6 段等量得出它佔多少時間再決定做不做。為了查第 7 段，同意對 `latin-ebook` 取樣一次。5b-2 讓 `text-decoration-dotted-001.html` 變成預期失敗的事照樣留著，不為它把一個元素的裝飾線改成一條畫。
+
 ## 待決定
 
-1. spacing 和「沒有 glyph」的 cluster 要不要收進位置表：第 5 段做完時看逐個走的那條路還剩多少。
-2. tab 和強制換行要不要拆成自己的 item（Blink 的強制換行是 `kControl` 的 item）：5b 做完時看。
+1. 第 7 段怎麼做（選字型的成本）：照 Blink 先用第一個字型 shaping、只對缺 glyph 的範圍換字型重做；或是留著「先問字元表」、把問的成本降下來（每個字型記住有哪些字元、有缺字時只有缺的那幾個 cluster 另外問）；或是不做。
+2. 第 6 段做不做：等量得出每個字元一格的樣式號碼佔多少時間再決定（「已決定的事項」第 16 條）。
 
 ## 之後的可能
+
+- spacing 和沒有 glyph 的 cluster 收進位置表、tab 和強制換行拆成自己的 item（Blink 的強制換行是 `kControl` 的 item）：量到逐個 cluster 走的那條路成為瓶頸時再看（「已決定的事項」第 15 條）。
+- 要求了預設關閉的 feature（`font-variant-ligatures: discretionary-ligatures`、`font-feature-settings`）的文字也以字為單位 shaping：`space_reach` 要把要求的 feature 的 lookup 算進去。`latin-ebook` 上量過沒有差（第 7 段）；同一個大小反覆排、又開了這類 feature 的頁面量得到時再看。
 
 - 寬度改成定點數（Blink 的 `LayoutUnit`、`TextRunLayoutUnit`）：加法和順序無關，位置表相減和逐個相加完全相等，debug 的比對可以回到要求相等。這份不做：整個 layout（包括 taffy）都是 `f32`，只改文字內部會讓算出來的數字差在次像素、reftest 和 WPT 要整批重新確認；而它要解決的最麻煩的一件（斷行和 max-content 要在同樣的地方捨入）在第 4 段兩邊走同一段程式之後就不存在。
 - 第一次 shaping 不先查字元表、直接用第一個字型 shaping 再處理缺 glyph 的範圍（Blink 的 `HarfBuzzShaper`；「已決定的事項」第 11 條的 B）：有缺字的文字成為瓶頸時再看。
