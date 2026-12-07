@@ -1,28 +1,34 @@
 //! DOM's `Attr` nodes (Blink's `Attr` and `AttrNodeList`): an attribute as
 //! a node, made the first time script asks for one (an element's
-//! attributes are its list of `Attribute`s, not nodes). An `Attr` holds
-//! its attribute object and, while the attribute is one of an element's,
-//! that element; the element keeps the `Attr`s made for its attributes
-//! (`ElementData::attr_nodes`), so it is the same one each time. Taken off
-//! its element (`removeAttribute`, replaced by `setAttributeNode`), an
-//! `Attr` keeps its attribute object, so its value is what it was; one
-//! made by `createAttribute` has none until it is put on one.
+//! attributes are the slots of its `AttributeList`, not nodes). An `Attr`
+//! holds its name and, while the attribute is one of an element's, that
+//! element, whose attribute of that name has the value; the element keeps
+//! the `Attr`s made for its attributes (`ElementData::attr_nodes`), so it
+//! is the same one each time. Taken off its element (`removeAttribute`,
+//! replaced by `setAttributeNode`), an `Attr` is given the value the
+//! attribute had, so its value is what it was; one made by
+//! `createAttribute` has its own until it is put on an element.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use elise::{Gc, GcObject, HeapVector, LocalExternal, Member};
 
 use crate::{
-    Attribute, AttributeInit, Cx, DomError, DomString, NameIds, Node, NodeKind, NodeRareData,
-    NodeRef, QualName, QualifiedName, StrRef, sites, string,
+    Attribute, Cx, DomError, DomString, NameIds, Node, NodeKind, NodeRareData, NodeRef, QualName,
+    QualifiedName, StrRef, sites, string,
 };
 
-/// An `Attr`'s data: its element while it is one of its attributes, and
-/// its attribute; its listeners.
+/// An `Attr`'s data: its name, its element while it is one of its
+/// attributes, and its value while it is of none (Blink's
+/// `Attr::standalone_value_or_attached_local_name_`); its listeners.
 #[derive(GcObject)]
 pub struct AttrData {
     element: Member<Node>,
-    attribute: Member<Attribute>,
+    /// `QualifiedName::raw`.
+    name: Cell<u32>,
+    /// What its value is while it has no element: its element's attribute
+    /// of its name has the value otherwise.
+    value: LocalExternal<RefCell<DomString>>,
     pub(crate) rare: Member<NodeRareData>,
 }
 
@@ -34,11 +40,19 @@ impl<'gc> Cx<'_, 'gc> {
             .expect("an Attr's data")
     }
 
-    fn attr_attribute(&self, attr: NodeRef<'gc>) -> Gc<'gc, Attribute> {
-        self.attr_data(attr)
-            .attribute
-            .get(self.gc)
-            .expect("an Attr's attribute")
+    fn attr_qualified_name(&self, attr: NodeRef<'gc>) -> QualifiedName {
+        QualifiedName::from_raw(self.attr_data(attr).name.get())
+    }
+
+    /// The attribute `attr` is of its element, where it is: none for an
+    /// `Attr` of no element.
+    fn attr_attribute(&self, attr: NodeRef<'gc>) -> Option<(NodeRef<'gc>, &'gc Attribute)> {
+        let element = self.attr_owner(attr)?;
+        let name = self.attr_qualified_name(attr);
+        let attribute = self
+            .stored_attributes(element)
+            .find(|attribute| attribute.qualified_name() == name)?;
+        Some((element, attribute))
     }
 
     /// A new `Attr` node of `document`'s, of no element (`createAttribute`).
@@ -49,21 +63,21 @@ impl<'gc> Cx<'_, 'gc> {
         value: &str,
     ) -> NodeRef<'gc> {
         let name = QualifiedName::new(self.intern_name(name));
-        let attribute = self.gc.alloc_in(
-            &sites::ATTRIBUTE,
-            AttributeInit {
-                name: std::cell::Cell::new(name.raw()),
-                value: LocalExternal::new(RefCell::new(string::intern_value(value))),
-            },
-        );
-        self.new_attr_node(self.document_of(document), None, attribute)
+        self.new_attr_node(
+            self.document_of(document),
+            None,
+            name,
+            string::intern_value(value),
+        )
     }
 
+    /// An `Attr` named `name`: of `element`, or of none with `value`.
     fn new_attr_node(
         &self,
         document: NodeRef<'gc>,
         element: Option<NodeRef<'gc>>,
-        attribute: Gc<'gc, Attribute>,
+        name: QualifiedName,
+        value: DomString,
     ) -> NodeRef<'gc> {
         let node = self.node(NodeKind::Attr, Some(document), &sites::OTHER);
         let data = self.gc.alloc_beside(
@@ -71,7 +85,8 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             AttrDataInit {
                 element,
-                attribute: Some(attribute),
+                name: Cell::new(name.raw()),
+                value: LocalExternal::new(RefCell::new(value)),
                 rare: None,
             },
         );
@@ -83,15 +98,15 @@ impl<'gc> Cx<'_, 'gc> {
     /// (the same one after); none past its last.
     pub fn attr_node_at(&self, element: NodeRef<'gc>, index: usize) -> Option<NodeRef<'gc>> {
         self.synchronize_attributes(element);
-        let attribute = element.attributes.get(self.gc)?.get(self.gc, index)?;
-        Some(self.attr_node_of(element, attribute))
+        let attribute = self.stored_attribute(element, index)?;
+        Some(self.attr_node_of(element, attribute.qualified_name()))
     }
 
     /// `getAttributeNode(qualifiedName)` (lowercased first by the caller
     /// for an HTML element in an HTML document).
     pub fn attr_node(&self, element: NodeRef<'gc>, qualified: &str) -> Option<NodeRef<'gc>> {
         let (_, attribute) = self.attribute_by_name(element, qualified)?;
-        Some(self.attr_node_of(element, attribute))
+        Some(self.attr_node_of(element, attribute.qualified_name()))
     }
 
     /// `getAttributeNodeNS(namespace, localName)`.
@@ -102,31 +117,34 @@ impl<'gc> Cx<'_, 'gc> {
         local: &str,
     ) -> Option<NodeRef<'gc>> {
         let (_, attribute) = self.attribute_ns(element, namespace, local)?;
-        Some(self.attr_node_of(element, attribute))
+        Some(self.attr_node_of(element, attribute.qualified_name()))
     }
 
-    /// The `Attr` the element keeps for `attribute`, made if it has none.
-    fn attr_node_of(&self, element: NodeRef<'gc>, attribute: Gc<'gc, Attribute>) -> NodeRef<'gc> {
-        if let Some(attr) = self.kept_attr_node(element, attribute) {
+    /// The `Attr` the element keeps for its attribute `name`, made if it
+    /// has none.
+    fn attr_node_of(&self, element: NodeRef<'gc>, name: QualifiedName) -> NodeRef<'gc> {
+        if let Some(attr) = self.kept_attr_node(element, name) {
             return attr;
         }
-        let attr = self.new_attr_node(self.document_of(element), Some(element), attribute);
+        // Its value is the element's attribute's: its own is unused.
+        let attr = self.new_attr_node(
+            self.document_of(element),
+            Some(element),
+            name,
+            string::intern_value(""),
+        );
         self.keep_attr_node(element, attr);
         attr
     }
 
-    fn kept_attr_node(
-        &self,
-        element: NodeRef<'gc>,
-        attribute: Gc<'gc, Attribute>,
-    ) -> Option<NodeRef<'gc>> {
+    fn kept_attr_node(&self, element: NodeRef<'gc>, name: QualifiedName) -> Option<NodeRef<'gc>> {
         let kept = self
             .existing_element_data(element)?
             .attr_nodes
             .get(self.gc)?;
         (0..kept.len())
             .filter_map(|index| kept.get(self.gc, index))
-            .find(|&attr| Gc::ptr_eq(self.attr_attribute(attr), attribute))
+            .find(|&attr| self.attr_qualified_name(attr) == name)
     }
 
     fn keep_attr_node(&self, element: NodeRef<'gc>, attr: NodeRef<'gc>) {
@@ -142,9 +160,14 @@ impl<'gc> Cx<'_, 'gc> {
         kept.push(self.gc, attr);
     }
 
-    /// `attribute`, one of `element`'s no longer: its `Attr` (if it has
-    /// one) taken off the element, keeping the attribute (its value).
-    pub(crate) fn detach_attr_node(&self, element: NodeRef<'gc>, attribute: Gc<'gc, Attribute>) {
+    /// The attribute `name` of `value`, one of `element`'s no longer: its
+    /// `Attr` (if it has one) taken off the element, with that value.
+    pub(crate) fn detach_attr_node(
+        &self,
+        element: NodeRef<'gc>,
+        name: QualifiedName,
+        value: &DomString,
+    ) {
         let Some(kept) = self
             .existing_element_data(element)
             .and_then(|data| data.attr_nodes.get(self.gc))
@@ -153,22 +176,28 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let at = (0..kept.len()).find(|&index| {
             kept.get(self.gc, index)
-                .is_some_and(|attr| Gc::ptr_eq(self.attr_attribute(attr), attribute))
+                .is_some_and(|attr| self.attr_qualified_name(attr) == name)
         });
         if let Some(at) = at {
             let attr = kept.remove(self.gc, at);
-            self.attr_data(attr).element.set(self.gc, None);
+            let data = self.attr_data(attr);
+            data.element.set(self.gc, None);
+            data.value.get().replace(value.clone());
         }
     }
 
     /// An `Attr`'s name.
     pub fn attr_name(&self, attr: NodeRef<'gc>) -> NameIds {
-        self.attr_attribute(attr).qualified_name().ids()
+        self.attr_qualified_name(attr).ids()
     }
 
-    /// An `Attr`'s value, where it is.
+    /// An `Attr`'s value, where it is: its element's attribute's, its own
+    /// with no element.
     pub fn attr_value(&self, attr: NodeRef<'gc>) -> StrRef<'gc> {
-        StrRef(self.attr_attribute(attr).into_ref().value.get())
+        match self.attr_attribute(attr) {
+            Some((_, attribute)) => StrRef(&attribute.value),
+            None => StrRef(self.attr_data(attr).into_ref().value.get()),
+        }
     }
 
     /// An `Attr`'s element (`ownerElement`), while it is one of its
@@ -181,10 +210,14 @@ impl<'gc> Cx<'_, 'gc> {
     /// value"): through its element's attribute change steps while it has
     /// one, else its own.
     pub fn set_attr_value(&self, attr: NodeRef<'gc>, value: &str) {
-        let attribute = self.attr_attribute(attr);
-        match self.attr_owner(attr) {
-            Some(element) => self.change_attribute(element, attribute, value),
-            None => *attribute.value.get().borrow_mut() = string::intern_value(value),
+        match self.attr_attribute(attr) {
+            Some((element, attribute)) => self.change_attribute(element, attribute, value),
+            None => {
+                self.attr_data(attr)
+                    .value
+                    .get()
+                    .replace(string::intern_value(value));
+            }
         }
     }
 
@@ -203,26 +236,31 @@ impl<'gc> Cx<'_, 'gc> {
             Some(_) => return Err(DomError::InUseAttribute),
             None => {}
         }
-        let attribute = self.attr_attribute(attr);
-        let name = attribute.qualified_name();
+        let data = self.attr_data(attr);
+        let name = self.attr_qualified_name(attr);
         let ids = name.ids();
         let old = self.find_attribute(element, |at| {
             at.qualified_name().is(ids.namespace, ids.local)
         });
-        let new_value = attribute.value.get().borrow().clone();
-        self.attr_data(attr).element.set(self.gc, Some(element));
+        let new_value = data.value.get().borrow().clone();
         // Of the element's document now (DOM's "append" and "replace").
         attr.owner.set(self.gc, Some(self.document_of(element)));
-        let Some((index, old_attribute)) = old else {
-            self.append_attribute_object(element, attribute);
+        let Some((_, old_attribute)) = old else {
+            data.element.set(self.gc, Some(element));
+            self.append_attribute_value(element, name, new_value);
             self.keep_attr_node(element, attr);
             return Ok(None);
         };
-        let old_attr = self.attr_node_of(element, old_attribute);
-        let old_value = old_attribute.value.get().borrow().clone();
-        let attributes = element.attributes.get(self.gc).expect("its attributes");
-        attributes.set(self.gc, index, attribute);
-        self.detach_attr_node(element, old_attribute);
+        // The attribute replaced keeps its slot, with the new one's name
+        // (its prefix may be another) and value; its `Attr` leaves with
+        // the value it had.
+        let old_name = old_attribute.qualified_name();
+        let old_attr = self.attr_node_of(element, old_name);
+        let old_value = old_attribute.value.borrow().clone();
+        self.detach_attr_node(element, old_name, &old_value);
+        old_attribute.name.set(name.raw());
+        old_attribute.value.replace(new_value.clone());
+        data.element.set(self.gc, Some(element));
         self.keep_attr_node(element, attr);
         self.attribute_changed(
             element,
@@ -246,9 +284,9 @@ impl<'gc> Cx<'_, 'gc> {
         {
             return Err(DomError::NotFound);
         }
-        let attribute = self.attr_attribute(attr);
+        let name = self.attr_qualified_name(attr);
         let (index, _) = self
-            .find_attribute(element, |at| std::ptr::eq(at, attribute.into_ref()))
+            .find_attribute(element, |at| at.qualified_name() == name)
             .ok_or(DomError::NotFound)?;
         self.remove_attribute_at(element, index);
         Ok(attr)
@@ -271,21 +309,18 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// A copy of `attr` (`cloneNode`), of `document`'s, of no element.
     pub(crate) fn clone_attr(&self, attr: NodeRef<'gc>, document: NodeRef<'gc>) -> NodeRef<'gc> {
-        let attribute = self.attr_attribute(attr);
-        let copy = self.gc.alloc_in(
-            &sites::ATTRIBUTE,
-            AttributeInit {
-                name: std::cell::Cell::new(attribute.name.get()),
-                value: LocalExternal::new(RefCell::new(attribute.value.get().borrow().clone())),
-            },
-        );
-        self.new_attr_node(self.document_of(document), None, copy)
+        self.new_attr_node(
+            self.document_of(document),
+            None,
+            self.attr_qualified_name(attr),
+            self.attr_value_string(attr),
+        )
     }
 
     /// The `Attr`'s value as a `DomString` (its node value, its text
     /// content).
     pub fn attr_value_string(&self, attr: NodeRef<'gc>) -> DomString {
-        self.attr_attribute(attr).value.get().borrow().clone()
+        self.attr_value(attr).to_owned()
     }
 }
 

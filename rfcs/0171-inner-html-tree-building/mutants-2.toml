@@ -1,0 +1,207 @@
+# Stage 2: an element's attributes in one list of slots; `Attr` nodes by
+# their element and name.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "-p", "html", "-p", "dom_api"]
+timeout = 900
+
+[[mutant]]
+name = "the first list has one slot"
+file = "crates/dom/src/lib.rs"
+from = '''self.new_attribute_list(element, 2, std::iter::once(attribute));'''
+to = '''self.new_attribute_list(element, 1, std::iter::once(attribute));'''
+
+[[mutant]]
+name = "a list outgrown gets one slot more"
+file = "crates/dom/src/lib.rs"
+from = '''            slots.len().saturating_mul(2).max(2),'''
+to = '''            slots.len().saturating_add(1),'''
+
+[[mutant]]
+name = "an attribute in a free slot is not counted"
+file = "crates/dom/src/lib.rs"
+from = '''            list.len.set(len.saturating_add(1));'''
+to = ''''''
+
+[[mutant]]
+name = "a longer list has the new attribute only"
+file = "crates/dom/src/lib.rs"
+from = '''            copies.chain(std::iter::once(attribute)),'''
+to = '''            std::iter::once(attribute),'''
+
+[[mutant]]
+name = "a longer list is not the element's"
+file = "crates/dom/src/lib.rs"
+from = '''        element.attributes.set(self.gc, Some(longer));'''
+to = ''''''
+
+[[mutant]]
+name = "removing keeps only the one removed"
+file = "crates/dom/src/lib.rs"
+from = '''            .filter(|&(at, _)| at != index)'''
+to = '''            .filter(|&(at, _)| at == index)'''
+
+[[mutant]]
+name = "removing the last attribute leaves a list"
+file = "crates/dom/src/lib.rs"
+from = '''        let shorter = (list.len.get() > 1)'''
+to = '''        let shorter = (list.len.get() > 0)'''
+
+[[mutant]]
+name = "a list with one removed has no room"
+file = "crates/dom/src/lib.rs"
+from = '''.then(|| self.new_attribute_list(element, list.slots.get().len(), rest));'''
+to = '''.then(|| self.new_attribute_list(element, 0, rest));'''
+
+[[mutant]]
+name = "a removed attribute's Attr stays the element's"
+file = "crates/dom/src/lib.rs"
+from = '''        self.detach_attr_node(element, name, &value);
+        self.attribute_changed(element, name, Some(&value.to_str()), None);'''
+to = '''        self.attribute_changed(element, name, Some(&value.to_str()), None);'''
+
+[[mutant]]
+name = "a quiet write of an attribute it has changes nothing"
+file = "crates/dom/src/lib.rs"
+from = '''            Some(attribute) => {
+                attribute.value.replace(value);
+            }
+            None => self.push_attribute(element, name, value),'''
+to = '''            Some(_) => {}
+            None => self.push_attribute(element, name, value),'''
+
+[[mutant]]
+name = "a quiet write of a new attribute adds nothing"
+file = "crates/dom/src/lib.rs"
+from = '''            None => self.push_attribute(element, name, value),'''
+to = '''            None => drop(value),'''
+
+[[mutant]]
+name = "the parser's list has no room"
+file = "crates/dom/src/lib.rs"
+from = '''self.new_attribute_list(element, attributes.len(), std::iter::empty());'''
+to = '''self.new_attribute_list(element, 0, std::iter::empty());'''
+
+[[mutant]]
+name = "a copy gets no list made for its attributes"
+file = "crates/dom/src/lib.rs"
+from = '''                if count != 0 {'''
+to = '''                if false {'''
+
+[[mutant]]
+name = "a copy of an element with no attributes gets a list"
+file = "crates/dom/src/lib.rs"
+from = '''                if count != 0 {'''
+to = '''                if true {'''
+
+[[mutant]]
+name = "an attribute past the last is the first"
+file = "crates/dom/src/lib.rs"
+from = '''        list.slots.get().get(index)?.get()'''
+to = '''        list.slots.get().get(index).or(list.slots.get().first())?.get()'''
+
+[[mutant]]
+name = "an Attr of an element has its own value"
+file = "crates/dom/src/attr.rs"
+from = '''        match self.attr_attribute(attr) {
+            Some((_, attribute)) => StrRef(&attribute.value),'''
+to = '''        match None::<((), &'gc Attribute)> {
+            Some((_, attribute)) => StrRef(&attribute.value),'''
+
+[[mutant]]
+name = "an Attr of an element sets its own value"
+file = "crates/dom/src/attr.rs"
+from = '''        match self.attr_attribute(attr) {
+            Some((element, attribute)) => self.change_attribute(element, attribute, value),'''
+to = '''        match None::<(NodeRef<'gc>, &'gc Attribute)> {
+            Some((element, attribute)) => self.change_attribute(element, attribute, value),'''
+
+[[mutant]]
+name = "an Attr taken off is not given the value"
+file = "crates/dom/src/attr.rs"
+from = '''            data.value.get().replace(value.clone());'''
+to = ''''''
+
+[[mutant]]
+name = "an Attr taken off keeps its element"
+file = "crates/dom/src/attr.rs"
+from = '''            data.element.set(self.gc, None);'''
+to = ''''''
+
+[[mutant]]
+name = "an Attr taken off is still kept by the element"
+file = "crates/dom/src/attr.rs"
+from = '''            let attr = kept.remove(self.gc, at);
+            let data = self.attr_data(attr);'''
+to = '''            let attr = kept.get(self.gc, at).expect("a kept one");
+            let data = self.attr_data(attr);'''
+
+[[mutant]]
+name = "any kept Attr is the attribute's"
+file = "crates/dom/src/attr.rs"
+from = '''            .find(|&attr| self.attr_qualified_name(attr) == name)'''
+to = '''            .find(|_| true)'''
+
+[[mutant]]
+name = "the Attr detached is any kept one"
+file = "crates/dom/src/attr.rs"
+from = '''                .is_some_and(|attr| self.attr_qualified_name(attr) == name)'''
+to = '''                .is_some()'''
+
+[[mutant]]
+name = "an Attr put in place of another leaves the name"
+file = "crates/dom/src/attr.rs"
+from = '''        old_attribute.name.set(name.raw());'''
+to = ''''''
+
+[[mutant]]
+name = "an Attr put in place of another leaves the value"
+file = "crates/dom/src/attr.rs"
+from = '''        old_attribute.value.replace(new_value.clone());'''
+to = ''''''
+
+[[mutant]]
+name = "the Attr replaced is not taken off"
+file = "crates/dom/src/attr.rs"
+from = '''        self.detach_attr_node(element, old_name, &old_value);'''
+to = ''''''
+
+[[mutant]]
+name = "an Attr put in place of another has no element"
+file = "crates/dom/src/attr.rs"
+from = '''        data.element.set(self.gc, Some(element));
+        self.keep_attr_node(element, attr);'''
+to = '''        self.keep_attr_node(element, attr);'''
+
+[[mutant]]
+name = "an Attr put in place of another is not kept"
+file = "crates/dom/src/attr.rs"
+from = '''        data.element.set(self.gc, Some(element));
+        self.keep_attr_node(element, attr);'''
+to = '''        data.element.set(self.gc, Some(element));'''
+
+[[mutant]]
+name = "an Attr appended has no element"
+file = "crates/dom/src/attr.rs"
+from = '''            data.element.set(self.gc, Some(element));
+            self.append_attribute_value(element, name, new_value);'''
+to = '''            self.append_attribute_value(element, name, new_value);'''
+
+[[mutant]]
+name = "an Attr appended is not kept"
+file = "crates/dom/src/attr.rs"
+from = '''            self.append_attribute_value(element, name, new_value);
+            self.keep_attr_node(element, attr);'''
+to = '''            self.append_attribute_value(element, name, new_value);'''
+
+[[mutant]]
+name = "removeAttributeNode removes the first attribute"
+file = "crates/dom/src/attr.rs"
+from = '''            .find_attribute(element, |at| at.qualified_name() == name)'''
+to = '''            .find_attribute(element, |_| true)'''
+
+[[mutant]]
+name = "a copy of an Attr has no value"
+file = "crates/dom/src/attr.rs"
+from = '''            self.attr_qualified_name(attr),
+            self.attr_value_string(attr),'''
+to = '''            self.attr_qualified_name(attr),
+            string::intern_value(""),'''

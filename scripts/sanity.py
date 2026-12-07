@@ -400,6 +400,7 @@ STATICS_ALLOWED = {
     ("crates/dom/src/form.rs", "DISABLED_WALKS"): "tests' counters (thread-local)",
     ("crates/dom/src/collection.rs", "COLLECTION_STEPS"): "tests' counters (thread-local)",
     ("crates/dom/src/input.rs", "INPUT_TYPE_CHANGES"): "tests' counters (thread-local)",
+    ("crates/dom/src/lib.rs", "ATTRIBUTE_LISTS"): "tests' counters (thread-local)",
     ("crates/style/src/query.rs", "FULL_MATCHES"): "tests' counters (thread-local)",
     ("crates/style/src/query.rs", "COMPOUND_ELEMENTS"): "tests' counters (thread-local)",
     ("crates/dom_api/src/frame.rs", "FRAME_TREE_WALKS"): "tests' counters (thread-local)",

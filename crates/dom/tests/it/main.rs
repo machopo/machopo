@@ -8,6 +8,7 @@
     reason = "tests"
 )]
 
+mod attribute_list;
 mod attributes;
 mod bloom;
 mod collection;

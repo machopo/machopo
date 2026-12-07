@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
-| 2. 屬性的存法：每個元素一個屬性物件 | 進行中 | |
+| 2. 屬性的存法：每個元素一個屬性物件 | 實作和測試做完，等量測 | |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
 
@@ -18,6 +18,7 @@
 | 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471） |
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
 | 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
+| 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
 
 ## 做過的檢查
 
@@ -123,3 +124,27 @@ machopo 的呼叫樹（樣本）：
 Chromium 的呼叫樹：`ParseHTMLFragment` 825（`TryParsingHTMLFragment` 772、`ParserFinishedBuildingDocumentFragment` 46）、`ReplaceChildrenWithFragment` 447（`AppendChild` 244、`RemoveChildren` 201）。
 
 TodoMVC-jQuery 的樣板每個 `<li>` 建 15 個節點：6 個元素（3 個是表單控制項）、9 個文字節點（8 個是換行加縮排）。
+
+### 第 2 段：每個元素一個屬性物件（2026-12-08）
+
+做了什麼：`dom` 的 `AttributeList`（個數加一塊 slot，一個 GC 物件、一個 finalizer）取代「屬性的清單加每個屬性一個物件」；`Attribute` 不再是 GC 物件，是 slot 裡的名稱編號和值。`Cx` 的 `push_attribute`（填下一個空的 slot，沒有就換一個 slot 加倍的新物件）、`remove_attribute_at`（一個少了它、容量一樣的新物件）、`stored_attributes`／`stored_attribute`（照順序走、照 index 讀）；`create_html_element_with_attributes` 和 clone 先配一個剛好夠的。`Attr` 節點（`attr.rs`）改成記著名稱和元素，值在元素上時從 slot 讀，拿下來時（`detach_attr_node`）把那時的值給它；元素留著的 `Attr` 照名稱找。對外的 API 沒有變，沒有新的 `unsafe`。
+
+實作時多做的兩件：slot 是只能填一次的格子（「緩衝區不搬、填過的不動」由型別守住）；debug build 數建了幾個屬性物件（`attribute_lists_for_testing`），因為容量的策略弄壞了結果還是對的。clone 原本一個一個加屬性、每個值再查一次字串表，現在直接用原本的字串。都寫進「詳細設計」了。
+
+測試：`cargo test -p dom -p html -p dom_api -p dom_js -p style -p layout -p paint` 通過（`dom` 313 個，其中 `attribute_list` 新的 8 個）；`sanity.py` 的七項通過（計數器加進 `boundary` 的 thread-local 清單）；`cargo clippy -p dom --all-targets -- -D warnings` 通過。
+
+WPT（`python3 scripts/test.py wpt dom/ domparsing/ html/semantics/forms/ html/dom/ css/selectors/ custom-elements/`，清單上的 1532 個測試）：5 個非預期，都和這一段無關。`domparsing/parsed-document-origin.window.html` 的「Document.parseHTMLUnsafe()」是第 1 段記過的；`dom/events/EventListener-incumbent-global-1.sub.html`、`-2.sub.html`（預期 TIMEOUT，跑出 FAIL）和 `html/dom/elements/global-attributes/dir_auto-pre-mixed.html`、`dir_auto-pre-N-between-Rs.html`（預期 FAIL，跑出 PASS）在這份 RFC 之前的 `ac759eca` 上單獨跑也是一樣的結果，預期結果沒有跟上，沒有在這裡改。
+
+mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -p html -p dom_api`，在 16 GB 的 cgroup 裡）：31 條都抓到。
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 容量：第一個物件只有一個 slot、長大時只多一個、拿掉一個之後沒有空位、parser 的物件沒有空位、clone 不先配、沒有屬性的 clone 也配（6 條） | 抓到（`attribute_list::few_lists_are_made`） |
+| 加屬性：填了 slot 不加個數、新的物件只有新的屬性、新的物件沒有換上去（3 條） | 抓到 |
+| 移除：只留被移除的、拿掉最後一個還留著物件、它的 `Attr` 沒有拿下來（3 條） | 抓到 |
+| 不通知的寫入（`style` 的同步）：已有的不改、沒有的不加（2 條） | 抓到 |
+| 照 index 讀：超過最後一個時給第一個 | 抓到 |
+| `Attr` 的值：在元素上時讀自己的、寫自己的；拿下來時沒有拿到值、還記著元素、元素還留著它（5 條） | 抓到 |
+| 元素留著的 `Attr`：任何一個都算這個屬性的（找的時候、拿下來的時候各 1 條） | 抓到 |
+| `setAttributeNode`：換掉時不改名稱、不改值、被換掉的沒有拿下來、換上的沒有記元素、沒有留著；加在最後時沒有記元素、沒有留著（7 條） | 抓到（`an_attr_put_on_an_element_is_its_attribute`、`an_attr_put_in_place_of_another_brings_its_prefix`） |
+| `removeAttributeNode` 移除第一個屬性；`Attr` 的 clone 沒有值（2 條） | 抓到 |

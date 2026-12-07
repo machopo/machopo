@@ -27,7 +27,7 @@
     )
 )]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -319,7 +319,7 @@ pub struct Node {
     /// not three (Blink's `QualifiedName`): `QualifiedName::raw`.
     name: Cell<u32>,
     /// An element's attributes, made at the first.
-    attributes: Member<HeapVector<Attribute>>,
+    attributes: Member<AttributeList>,
     /// The kind's data, made when it has some (Blink's node subclasses'
     /// fields, and `NodeRareData`): a text's, a comment's or a processing
     /// instruction's `CharacterData`, a doctype's `DoctypeData`, an
@@ -348,19 +348,59 @@ impl Node {
     }
 }
 
+thread_local! {
+    /// How many attribute lists, on this thread, were made. Counted in
+    /// debug builds only.
+    static ATTRIBUTE_LISTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many attribute lists, on this thread, were made: what tells an
+/// element's attributes came into one list made for them, not into lists
+/// outgrown one after another. `None` in release builds. For tests.
+pub fn attribute_lists_for_testing() -> Option<u64> {
+    cfg!(debug_assertions).then(|| ATTRIBUTE_LISTS.get())
+}
+
 impl Attribute {
+    fn new(name: QualifiedName, value: DomString) -> Self {
+        Self {
+            name: Cell::new(name.raw()),
+            value: RefCell::new(value),
+        }
+    }
+
     #[inline]
     fn qualified_name(&self) -> QualifiedName {
         QualifiedName::from_raw(self.name.get())
     }
+
+    /// Another with its name and its value now (a reference counted).
+    fn copy(&self) -> Self {
+        Self::new(self.qualified_name(), self.value.borrow().clone())
+    }
 }
 
-/// An attribute: its name and value (an interned string).
-#[derive(GcObject)]
+/// An attribute: its name and value (an interned string), in a slot of its
+/// element's `AttributeList`.
 pub struct Attribute {
     /// `QualifiedName::raw`, as a node's.
     name: Cell<u32>,
-    value: LocalExternal<RefCell<DomString>>,
+    value: RefCell<DomString>,
+}
+
+/// An element's attributes (Gecko's `AttrArray`, the vector of Blink's
+/// `UniqueElementData`): one object, the attributes side by side in a
+/// buffer of slots, the first `len` filled, in the order they were added.
+/// A slot filled is never emptied nor filled again, and the buffer never
+/// moves: a value changes in its slot, an attribute more fills the next
+/// slot (or, with none left, the element gets a new list with more), and
+/// one fewer is a new list without it. So a value borrowed (`StrRef`) is
+/// where it was for the whole of an operation, whatever becomes of the
+/// element's attributes meanwhile: the list it is in lives that long.
+#[derive(GcObject)]
+pub struct AttributeList {
+    len: Cell<usize>,
+    slots: LocalExternal<Box<[OnceCell<Attribute>]>>,
 }
 
 /// A text's, a comment's or a processing instruction's data, and its
@@ -1594,7 +1634,9 @@ impl<'gc> Cx<'_, 'gc> {
         {
             self.input_made_of_type(element, kind);
         }
-        let list = HeapVector::new_beside(self.gc, element, attributes.len());
+        // Room for all of them, filled one by one: each one's steps see
+        // the attributes before it, as when they are set one by one.
+        let list = self.new_attribute_list(element, attributes.len(), std::iter::empty());
         element.attributes.set(self.gc, Some(list));
         for &(local, value) in attributes {
             let name = QualifiedName::new(NameIds {
@@ -1602,15 +1644,7 @@ impl<'gc> Cx<'_, 'gc> {
                 prefix: names::NONE,
                 local,
             });
-            let attribute = self.gc.alloc_beside(
-                element,
-                &sites::ATTRIBUTE,
-                AttributeInit {
-                    name: Cell::new(name.raw()),
-                    value: LocalExternal::new(RefCell::new(string::intern_value(value))),
-                },
-            );
-            list.push(self.gc, attribute);
+            self.push_attribute(element, name, string::intern_value(value));
             self.attribute_added(element, name);
             self.attribute_changed(element, name, None, Some(value));
         }
@@ -2736,23 +2770,100 @@ impl<'gc> Cx<'_, 'gc> {
         self.inserted(parent, node, previous, child);
     }
 
+    /// `element`'s attributes where they are, in order, as they are stored
+    /// (a `style` attribute CSSOM changed not written yet:
+    /// `synchronize_attributes`).
+    #[inline]
+    fn stored_attributes(
+        &self,
+        element: NodeRef<'gc>,
+    ) -> impl Iterator<Item = &'gc Attribute> + use<'gc> {
+        let slots: &'gc [OnceCell<Attribute>] = match element.attributes.get(self.gc) {
+            Some(list) => list.into_ref().slots.get(),
+            None => &[],
+        };
+        // The filled slots are the first ones.
+        slots.iter().map_while(OnceCell::get)
+    }
+
+    /// `element`'s attribute at `index` of `stored_attributes`, where it is.
+    #[inline]
+    fn stored_attribute(&self, element: NodeRef<'gc>, index: usize) -> Option<&'gc Attribute> {
+        let list = element.attributes.get(self.gc)?.into_ref();
+        // A slot past the last attribute is empty.
+        list.slots.get().get(index)?.get()
+    }
+
+    /// A list of `attributes` for `element`, with `capacity` slots (or as
+    /// many as there are attributes, if more).
+    fn new_attribute_list(
+        &self,
+        element: NodeRef<'gc>,
+        capacity: usize,
+        attributes: impl Iterator<Item = Attribute>,
+    ) -> Gc<'gc, AttributeList> {
+        if cfg!(debug_assertions) {
+            // A count for tests: wrapping would only miscount.
+            ATTRIBUTE_LISTS.set(ATTRIBUTE_LISTS.get().wrapping_add(1));
+        }
+        let mut slots: Vec<OnceCell<Attribute>> = Vec::with_capacity(capacity);
+        slots.extend(attributes.map(OnceCell::from));
+        let len = slots.len();
+        slots.resize_with(capacity.max(len), OnceCell::new);
+        self.gc.alloc_beside(
+            element,
+            &sites::ATTRIBUTE,
+            AttributeListInit {
+                len: Cell::new(len),
+                slots: LocalExternal::new(slots.into_boxed_slice()),
+            },
+        )
+    }
+
+    /// An attribute `name` of `value` last of `element`'s, with no notice:
+    /// in its list's next slot, or with none left in a new list of twice
+    /// the slots (two at the least), its attributes copied.
+    fn push_attribute(&self, element: NodeRef<'gc>, name: QualifiedName, value: DomString) {
+        let attribute = Attribute::new(name, value);
+        let Some(list) = element.attributes.get(self.gc) else {
+            let list = self.new_attribute_list(element, 2, std::iter::once(attribute));
+            element.attributes.set(self.gc, Some(list));
+            return;
+        };
+        let len = list.len.get();
+        let slots = list.slots.get();
+        if let Some(slot) = slots.get(len) {
+            let filled = slot.set(attribute);
+            debug_assert!(filled.is_ok(), "a slot past the list's length is free");
+            list.len.set(len.saturating_add(1));
+            return;
+        }
+        let copies = self.stored_attributes(element).map(Attribute::copy);
+        let longer = self.new_attribute_list(
+            element,
+            slots.len().saturating_mul(2).max(2),
+            copies.chain(std::iter::once(attribute)),
+        );
+        element.attributes.set(self.gc, Some(longer));
+    }
+
     /// `element.attributes.length`: none for another kind.
     pub fn attribute_count(&self, element: NodeRef<'gc>) -> usize {
         self.synchronize_attributes(element);
         element
             .attributes
             .get(self.gc)
-            .map_or(0, |attributes| attributes.len())
+            .map_or(0, |attributes| attributes.len.get())
     }
 
     /// The attribute at `index` in `element`'s list, in the order they were
     /// added.
     pub fn attribute_at(&self, element: NodeRef<'gc>, index: usize) -> Option<AttributeData> {
         self.synchronize_attributes(element);
-        let attribute = element.attributes.get(self.gc)?.get(self.gc, index)?;
+        let attribute = self.stored_attribute(element, index)?;
         Some(AttributeData {
             name: attribute.qualified_name().ids(),
-            value: attribute.value.get().borrow().clone(),
+            value: attribute.value.borrow().clone(),
         })
     }
 
@@ -2760,15 +2871,15 @@ impl<'gc> Cx<'_, 'gc> {
     /// number: what style compares, with no string.
     pub fn attribute_name_at(&self, element: NodeRef<'gc>, index: usize) -> Option<QualifiedName> {
         self.synchronize_attributes(element);
-        let attribute = element.attributes.get(self.gc)?.get(self.gc, index)?;
+        let attribute = self.stored_attribute(element, index)?;
         Some(attribute.qualified_name())
     }
 
     /// The value of the attribute at `index`, where it is (no clone).
     pub fn attribute_value_at(&self, element: NodeRef<'gc>, index: usize) -> Option<StrRef<'gc>> {
         self.synchronize_attributes(element);
-        let attribute = element.attributes.get(self.gc)?.get(self.gc, index)?;
-        Some(StrRef(attribute.into_ref().value.get()))
+        let attribute = self.stored_attribute(element, index)?;
+        Some(StrRef(&attribute.value))
     }
 
     /// Visits the local name of every attribute on `element` without forcing
@@ -2777,12 +2888,8 @@ impl<'gc> Cx<'_, 'gc> {
     /// set). For matching/bloom summaries that only inspect attribute names.
     #[inline]
     pub fn for_each_attribute_local(&self, element: NodeRef<'gc>, mut f: impl FnMut(NameId)) {
-        if let Some(attributes) = element.attributes.get(self.gc) {
-            for index in 0..attributes.len() {
-                if let Some(attribute) = attributes.get(self.gc, index) {
-                    f(attribute.qualified_name().local());
-                }
-            }
+        for attribute in self.stored_attributes(element) {
+            f(attribute.qualified_name().local());
         }
         if element.flags.get() & style::STYLE_ATTRIBUTE_DIRTY != 0 {
             f(names::local::STYLE);
@@ -2801,15 +2908,8 @@ impl<'gc> Cx<'_, 'gc> {
         if sync_style {
             self.synchronize_attributes(element);
         }
-        if let Some(attributes) = element.attributes.get(self.gc) {
-            for index in 0..attributes.len() {
-                if let Some(attribute) = attributes.get(self.gc, index) {
-                    f(
-                        attribute.qualified_name(),
-                        StrRef(attribute.into_ref().value.get()),
-                    );
-                }
-            }
+        for attribute in self.stored_attributes(element) {
+            f(attribute.qualified_name(), StrRef(&attribute.value));
         }
     }
 
@@ -2821,7 +2921,7 @@ impl<'gc> Cx<'_, 'gc> {
             || element
                 .attributes
                 .get(self.gc)
-                .is_some_and(|attributes| !attributes.is_empty())
+                .is_some_and(|attributes| attributes.len.get() != 0)
     }
 
     /// `element`'s attributes as they are: its `style` attribute written
@@ -2843,45 +2943,27 @@ impl<'gc> Cx<'_, 'gc> {
         value: &str,
     ) {
         let value = string::intern_value(value);
-        if let Some(attributes) = element.attributes.get(self.gc) {
-            for index in 0..attributes.len() {
-                if let Some(attribute) = attributes.get(self.gc, index)
-                    && attribute.qualified_name() == name
-                {
-                    *attribute.value.get().borrow_mut() = value;
-                    return;
-                }
+        match self
+            .stored_attributes(element)
+            .find(|attribute| attribute.qualified_name() == name)
+        {
+            Some(attribute) => {
+                attribute.value.replace(value);
             }
+            None => self.push_attribute(element, name, value),
         }
-        let attributes = match element.attributes.get(self.gc) {
-            Some(attributes) => attributes,
-            None => {
-                let attributes = HeapVector::new_beside(self.gc, element, 1);
-                element.attributes.set(self.gc, Some(attributes));
-                attributes
-            }
-        };
-        let attribute = self.gc.alloc_beside(
-            element,
-            &sites::ATTRIBUTE,
-            AttributeInit {
-                name: Cell::new(name.raw()),
-                value: LocalExternal::new(RefCell::new(value)),
-            },
-        );
-        attributes.push(self.gc, attribute);
     }
 
-    /// The index of the first of `element`'s attributes `matches` takes.
+    /// The index of the first of `element`'s attributes `matches` takes,
+    /// and the attribute where it is.
     fn find_attribute(
         &self,
         element: NodeRef<'gc>,
         mut matches: impl FnMut(&Attribute) -> bool,
-    ) -> Option<(usize, Gc<'gc, Attribute>)> {
+    ) -> Option<(usize, &'gc Attribute)> {
         self.synchronize_attributes(element);
-        let attributes = element.attributes.get(self.gc)?;
-        (0..attributes.len())
-            .filter_map(|index| Some((index, attributes.get(self.gc, index)?)))
+        self.stored_attributes(element)
+            .enumerate()
             .find(|(_, attribute)| matches(attribute))
     }
 
@@ -2892,7 +2974,7 @@ impl<'gc> Cx<'_, 'gc> {
         element: NodeRef<'gc>,
         namespace: Option<&str>,
         local: &str,
-    ) -> Option<(usize, Gc<'gc, Attribute>)> {
+    ) -> Option<(usize, &'gc Attribute)> {
         // An empty namespace is none, `names::NONE`, as in `intern_name`.
         let (namespace, local) = (names::find(namespace.unwrap_or(""))?, names::find(local)?);
         self.find_attribute(element, |attribute| {
@@ -2906,7 +2988,7 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         element: NodeRef<'gc>,
         qualified: &str,
-    ) -> Option<(usize, Gc<'gc, Attribute>)> {
+    ) -> Option<(usize, &'gc Attribute)> {
         // Every attribute's name is interned: one the table doesn't have is
         // no attribute's, and the rest compare as numbers. Split at a colon
         // only for an attribute with a prefix (rare).
@@ -2930,7 +3012,7 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         element: NodeRef<'gc>,
         local: NameId,
-    ) -> Option<(usize, Gc<'gc, Attribute>)> {
+    ) -> Option<(usize, &'gc Attribute)> {
         self.find_attribute(element, |attribute| {
             let name = attribute.qualified_name().ids();
             name.prefix == names::NONE && name.local == local
@@ -2945,7 +3027,7 @@ impl<'gc> Cx<'_, 'gc> {
         local: NameId,
     ) -> Option<StrRef<'gc>> {
         self.attribute_by_number(element, local)
-            .map(|(_, attribute)| StrRef(attribute.into_ref().value.get()))
+            .map(|(_, attribute)| StrRef(&attribute.value))
     }
 
     /// `set_attribute` of the name numbered `local`, one with no colon.
@@ -2996,7 +3078,7 @@ impl<'gc> Cx<'_, 'gc> {
         local: &str,
     ) -> Option<StrRef<'gc>> {
         self.attribute_ns(element, namespace, local)
-            .map(|(_, attribute)| StrRef(attribute.into_ref().value.get()))
+            .map(|(_, attribute)| StrRef(&attribute.value))
     }
 
     /// `attribute_value_ns` of an attribute in no namespace whose local
@@ -3020,7 +3102,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.find_attribute(element, |attribute| {
             attribute.qualified_name().is(names::NONE, local)
         })
-        .map(|(_, attribute)| StrRef(attribute.into_ref().value.get()))
+        .map(|(_, attribute)| StrRef(&attribute.value))
     }
 
     /// `getAttribute`: the value of the first attribute whose qualified name
@@ -3033,7 +3115,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `get_attribute`'s value where it is.
     pub fn attribute_value(&self, element: NodeRef<'gc>, qualified: &str) -> Option<StrRef<'gc>> {
         self.attribute_by_name(element, qualified)
-            .map(|(_, attribute)| StrRef(attribute.into_ref().value.get()))
+            .map(|(_, attribute)| StrRef(&attribute.value))
     }
 
     /// DOM's "set an attribute value": the attribute in `name`'s namespace
@@ -3069,11 +3151,8 @@ impl<'gc> Cx<'_, 'gc> {
         self.append_attribute(element, name, value);
     }
 
-    fn change_attribute(&self, element: NodeRef<'gc>, attribute: Gc<'gc, Attribute>, value: &str) {
-        let old = std::mem::replace(
-            &mut *attribute.value.get().borrow_mut(),
-            string::intern_value(value),
-        );
+    fn change_attribute(&self, element: NodeRef<'gc>, attribute: &'gc Attribute, value: &str) {
+        let old = attribute.value.replace(string::intern_value(value));
         self.attribute_changed(
             element,
             attribute.qualified_name(),
@@ -3082,37 +3161,24 @@ impl<'gc> Cx<'_, 'gc> {
         );
     }
 
+    /// DOM's "append an attribute": one named `name` of `value`, last of
+    /// `element`'s.
     fn append_attribute(&self, element: NodeRef<'gc>, name: NameIds, value: &str) {
-        let name = QualifiedName::new(name);
-        let attribute = self.gc.alloc_beside(
+        self.append_attribute_value(
             element,
-            &sites::ATTRIBUTE,
-            AttributeInit {
-                name: Cell::new(name.raw()),
-                value: LocalExternal::new(RefCell::new(string::intern_value(value))),
-            },
+            QualifiedName::new(name),
+            string::intern_value(value),
         );
-        self.append_attribute_object(element, attribute);
     }
 
-    /// DOM's "append an attribute": `attribute` last of `element`'s.
-    fn append_attribute_object(&self, element: NodeRef<'gc>, attribute: Gc<'gc, Attribute>) {
+    /// `append_attribute` of a value that is a string of the DOM's already.
+    fn append_attribute_value(&self, element: NodeRef<'gc>, name: QualifiedName, value: DomString) {
         assert_eq!(
             self.kind(element),
             NodeKind::Element,
             "only an element has attributes"
         );
-        let attributes = match element.attributes.get(self.gc) {
-            Some(attributes) => attributes,
-            None => {
-                let attributes = HeapVector::new_beside(self.gc, element, 1);
-                element.attributes.set(self.gc, Some(attributes));
-                attributes
-            }
-        };
-        attributes.push(self.gc, attribute);
-        let name = attribute.qualified_name();
-        let value = attribute.value.get().borrow().clone();
+        self.push_attribute(element, name, value.clone());
         self.attribute_added(element, name);
         self.attribute_changed(element, name, None, Some(&value.to_str()));
     }
@@ -3137,16 +3203,25 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     fn remove_attribute_at(&self, element: NodeRef<'gc>, index: usize) -> DomString {
-        let attributes = element.attributes.get(self.gc).expect("its attributes");
-        let attribute = attributes.remove(self.gc, index);
-        self.detach_attr_node(element, attribute);
-        let value = attribute.value.get().borrow().clone();
-        self.attribute_changed(
-            element,
-            attribute.qualified_name(),
-            Some(&value.to_str()),
-            None,
-        );
+        let list = element.attributes.get(self.gc).expect("its attributes");
+        let removed = self
+            .stored_attribute(element, index)
+            .expect("one of its attributes");
+        let name = removed.qualified_name();
+        let value = removed.value.borrow().clone();
+        // A new list without it, with as many slots (one put back fills
+        // one): the list it is in stays as it is, for what borrowed a
+        // value of it.
+        let rest = self
+            .stored_attributes(element)
+            .enumerate()
+            .filter(|&(at, _)| at != index)
+            .map(|(_, attribute)| attribute.copy());
+        let shorter = (list.len.get() > 1)
+            .then(|| self.new_attribute_list(element, list.slots.get().len(), rest));
+        element.attributes.set(self.gc, shorter);
+        self.detach_attr_node(element, name, &value);
+        self.attribute_changed(element, name, Some(&value.to_str()), None);
         value
     }
 
@@ -3426,11 +3501,22 @@ impl<'gc> Cx<'_, 'gc> {
                         self.enqueue_upgrade_reaction(copy, definition);
                     }
                 }
-                for index in 0..self.attribute_count(node) {
+                let count = self.attribute_count(node);
+                if count != 0 {
+                    // Room for them all: appended one by one, each with
+                    // its steps, into a list that isn't outgrown.
+                    let list = self.new_attribute_list(copy, count, std::iter::empty());
+                    copy.attributes.set(self.gc, Some(list));
+                }
+                for index in 0..count {
                     let attribute = self
                         .attribute_at(node, index)
                         .expect("an attribute below the count");
-                    self.append_attribute(copy, attribute.name, &attribute.value.to_str());
+                    self.append_attribute_value(
+                        copy,
+                        QualifiedName::new(attribute.name),
+                        attribute.value,
+                    );
                 }
                 self.input_cloned(node, copy);
                 self.textarea_cloned(node, copy);
