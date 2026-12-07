@@ -280,3 +280,21 @@ Linux x86_64（Fedora 45）。收尾之後加的；做法在 `README.md` 的第 
 
 **跑過的檢查**：`cargo test -p renderer -p layout -p paint`（`renderer` 162；`layout` 71 和 520；`paint` 10 和 314）、`cargo fmt --check`、`cargo clippy -p renderer --all-targets -- -D warnings`、`sanity.py` 七項、`test.py wpt css/css-overflow css/cssom-view css/css-scroll-anchoring css/css-scroll-snap css/css-position/sticky`（609 個測試、3170 個檢查，沒有非預期）、`test.py scenarios rtl-scroll scroll-anchoring sidebar-scroll`（4 次都過）；交叉檢查沒有觸發。
 
+**量測**（這一步 `cb73eaed` 對它之前的 `2fb49360`，兩個版本輪流各 3 輪）。效益分散在每個 suite，所以量整套 Speedometer（每輪 10 個 iteration；中位數和 95% 區間，ms）：20 個 suite 合計 764.1 → 757.4（−6.7 ms），比值的幾何平均 0.990（−1.0%）。變化超過 1% 的：
+
+| Suite | 之前 | 之後 | 變化 |
+| --- | --- | --- | ---: |
+| TodoMVC-Svelte-Complex-DOM | 13.9 (13.6–14.1) | 13.1 (12.8–13.4) | −5.4% |
+| TodoMVC-Preact-Complex-DOM | 15.0 (14.1–15.3) | 14.5 (14.0–15.0) | −3.7% |
+| NewsSite-Nuxt | 54.0 (53.2–54.7) | 52.0 (51.2–54.5) | −3.7% |
+| NewsSite-Next | 65.5 (64.5–67.1) | 64.3 (63.3–65.3) | −1.8% |
+| Charts-observable-plot | 35.1 (33.7–36.6) | 34.6 (34.2–35.9) | −1.6% |
+| Editor-CodeMirror | 19.9 (19.4–20.2) | 19.7 (19.0–20.3) | −1.3% |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 39.5 (38.9–39.9) | 39.0 (38.6–39.6) | −1.1% |
+| TodoMVC-React-Complex-DOM | 30.1 (29.8–30.3) | 29.9 (29.4–30.7) | −1.0% |
+| TodoMVC-Backbone | 21.0 (20.5–22.0) | 21.4 (20.8–21.9) | +1.7% |
+
+其他 11 個在 ±0.8% 以內。20 個裡 15 個變快；區間不重疊的只有 Svelte（每輪 13.8、13.8、14.1 對 13.3、12.9、12.8），沒有哪個 suite 慢到區間分開（Backbone 每輪是 20.4、21.1、21.6 對 21.2、21.4、21.7）。合計少的 6.7 ms 和收尾時取樣看到的這趟走訪自己的 5.8 ms 差不多：讀記憶體的成本沒有再搬到別的走訪上。
+
+blink-perf 的十頁時間的幾何平均 −0.7%：巢狀的 flexbox 三頁快 2.5% 到 3.0% runs/s（`flexbox-nested-rows-and-columns-auto-overflow`、`flexbox-deeply-nested-column-flow`、`flexbox-lots-of-data`），其餘七頁在 ±0.9% 以內。
+
