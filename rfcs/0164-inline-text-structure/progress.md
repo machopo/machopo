@@ -1151,3 +1151,5 @@ peak memory −0.6% 到 +0.6%。
 | Perf-Dashboard | 47.4 | 47.7 | +0.7% | -1.1% |
 
 五個 suite 的幾何平均 1.001。
+
+最後一段做完時（2026-12-07，Linux x86-64）：`cargo test --workspace` 全過，`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通過。
