@@ -1306,11 +1306,29 @@ fn not_plain(table: &Table) -> Vec<String> {
             ]
             .into_iter()
             .chain(PROMISE_TYPES.iter().copied())
+            .chain(BUFFER_TYPES.iter().copied())
             .map(str::to_owned),
         )
         .chain(KIND_UNTOLD.map(str::to_owned))
         .collect()
 }
+
+/// Every `dom_api::typed` WebIDL buffer-source argument wrapper and alias.
+const BUFFER_TYPES: &[&str] = &[
+    "ArrayBufferInput",
+    "ArrayBufferViewInput",
+    "BufferSourceArg",
+    "ArrayBuffer",
+    "AllowResizableArrayBuffer",
+    "ArrayBufferView",
+    "AllowSharedArrayBufferView",
+    "AllowResizableArrayBufferView",
+    "AllowSharedResizableArrayBufferView",
+    "BufferSource",
+    "AllowSharedBufferSource",
+    "AllowResizableBufferSource",
+    "AllowSharedResizableBufferSource",
+];
 
 /// Every `dom_api::typed` return type whose `TypeDesc` is `TypeDesc::Promise(_)`.
 const PROMISE_TYPES: &[&str] = &[

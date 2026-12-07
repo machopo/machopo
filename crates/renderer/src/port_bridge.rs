@@ -68,11 +68,37 @@ pub(crate) struct PortBridge {
     sent_in: Mutex<Vec<Option<u32>>>,
 }
 
+const _: () = assert!(
+    protocol::renderer::MAX_RESIZABLE_ARRAY_BUFFER_BYTES
+        == dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES
+);
+
 /// A message as the engine has it outside the process, for the channel.
+///
+/// If a legitimate sender exceeds [`dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES`]
+/// across its resizable buffers, strips the payload and marks the message
+/// `locked_to_agent_cluster` so the receiver fires `messageerror` without
+/// terminating the sender as a bad message (exported ports stay attached so
+/// the browser router accounts for them cleanly).
 pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> TransferableMessage {
+    if !dom_api::resizable_buffers_within_limit(&message.array_buffers) {
+        return TransferableMessage {
+            data: Vec::new().into(),
+            array_buffers: Vec::new(),
+            ports: message.ports,
+            locked_to_agent_cluster: true,
+        };
+    }
     TransferableMessage {
         data: message.data.into(),
-        array_buffers: message.array_buffers.into_iter().map(Into::into).collect(),
+        array_buffers: message
+            .array_buffers
+            .into_iter()
+            .map(|buffer| protocol::renderer::TransferredArrayBuffer {
+                data: buffer.bytes.into(),
+                max_byte_length: buffer.max_byte_length,
+            })
+            .collect(),
         ports: message.ports,
         locked_to_agent_cluster: message.locked_to_agent_cluster,
     }
@@ -85,7 +111,10 @@ pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::Transfera
         array_buffers: message
             .array_buffers
             .iter()
-            .map(|buffer| buffer.to_vec())
+            .map(|buffer| dom_api::TransferredArrayBuffer {
+                bytes: buffer.data.to_vec(),
+                max_byte_length: buffer.max_byte_length,
+            })
             .collect(),
         ports: message.ports.clone(),
         locked_to_agent_cluster: message.locked_to_agent_cluster,
@@ -909,5 +938,39 @@ mod tests {
             [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id && pending.is_empty()
         ));
         assert!(bridge.lock().releasing.is_empty());
+    }
+
+    #[test]
+    fn to_protocol_preserves_valid_resizable_and_degrades_over_limit() {
+        let port = PortId([7; 16]);
+        let ok = dom_api::TransferableMessage {
+            data: vec![1, 2],
+            array_buffers: vec![dom_api::TransferredArrayBuffer {
+                bytes: vec![3, 4],
+                max_byte_length: Some(64),
+            }],
+            ports: vec![port],
+            locked_to_agent_cluster: false,
+        };
+        let wire = to_protocol(ok.clone());
+        assert!(wire.check());
+        assert!(!wire.locked_to_agent_cluster);
+        assert_eq!(from_protocol(&wire), ok);
+
+        let over = dom_api::TransferableMessage {
+            data: vec![9, 9],
+            array_buffers: vec![dom_api::TransferredArrayBuffer {
+                bytes: Vec::new(),
+                max_byte_length: Some(dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES + 1),
+            }],
+            ports: vec![port],
+            locked_to_agent_cluster: false,
+        };
+        let degraded = to_protocol(over);
+        assert!(degraded.check());
+        assert!(degraded.locked_to_agent_cluster);
+        assert!(degraded.data.is_empty());
+        assert!(degraded.array_buffers.is_empty());
+        assert_eq!(degraded.ports, vec![port]);
     }
 }

@@ -865,6 +865,32 @@ pub trait Front: DictFront {
         unreachable!("a front end binding `getRandomValues` reads its view")
     }
 
+    /// Argument `index` as an `ArrayBuffer` (or `SharedArrayBuffer` when
+    /// `flags.allow_shared`), its bytes copied according to `flags`; throws
+    /// `TypeError` otherwise.
+    fn array_buffer_arg(&mut self, index: usize, flags: BufferFlags) -> Option<Vec<u8>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, flags);
+        unreachable!("a front end binding a member taking an ArrayBuffer reads it")
+    }
+
+    /// Argument `index` as an `ArrayBufferView`, its bytes copied according to
+    /// `flags`; throws `TypeError` otherwise.
+    fn array_buffer_view_bytes_arg(&mut self, index: usize, flags: BufferFlags) -> Option<Vec<u8>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, flags);
+        unreachable!("a front end binding a member taking an ArrayBufferView reads it")
+    }
+
+    /// Argument `index` as a WebIDL `BufferSource` (`AllowSharedBufferSource`
+    /// when `flags.allow_shared`), its bytes copied according to `flags`;
+    /// throws `TypeError` otherwise.
+    fn buffer_source_arg(&mut self, index: usize, flags: BufferFlags) -> Option<Vec<u8>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, flags);
+        unreachable!("a front end binding a member taking a BufferSource reads it")
+    }
+
     /// Argument `index`, any value, serialized for `structuredClone` (HTML's
     /// `StructuredSerializeWithTransfer`), its transfer list option
     /// `transfer` of the dictionary at `index + 1`: the serialization and
@@ -8552,6 +8578,117 @@ pub enum TransferArg {
     Options(usize),
     SequenceOrOptions(usize),
 }
+
+/// WebIDL extended-attribute flags for `ArrayBuffer`, `ArrayBufferView`, and
+/// `BufferSource` conversions (`[AllowShared]`, `[AllowResizable]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BufferFlags {
+    pub allow_shared: bool,
+    pub allow_resizable: bool,
+}
+
+impl BufferFlags {
+    /// Strict WebIDL default: rejects both shared and resizable buffers.
+    pub const DEFAULT: Self = Self {
+        allow_shared: false,
+        allow_resizable: false,
+    };
+
+    /// Constructs flags for `[AllowShared]` and `[AllowResizable]`.
+    pub const fn new(allow_shared: bool, allow_resizable: bool) -> Self {
+        Self {
+            allow_shared,
+            allow_resizable,
+        }
+    }
+}
+
+/// WebIDL `ArrayBuffer` argument copied to bytes; `RESIZABLE` corresponds to
+/// `[AllowResizable]`.
+pub struct ArrayBufferInput<const RESIZABLE: bool>;
+
+impl<const RESIZABLE: bool> ArgType for ArrayBufferInput<RESIZABLE> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<u8>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u8];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u8>> {
+        front.array_buffer_arg(index, BufferFlags::new(false, RESIZABLE))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<u8>,
+        _: usize,
+    ) -> Result<&'a [u8], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+/// WebIDL `ArrayBufferView` argument copied to bytes; `SHARED` and `RESIZABLE`
+/// correspond to `[AllowShared]` and `[AllowResizable]`.
+pub struct ArrayBufferViewInput<const SHARED: bool, const RESIZABLE: bool>;
+
+impl<const SHARED: bool, const RESIZABLE: bool> ArgType
+    for ArrayBufferViewInput<SHARED, RESIZABLE>
+{
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<u8>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u8];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u8>> {
+        front.array_buffer_view_bytes_arg(index, BufferFlags::new(SHARED, RESIZABLE))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<u8>,
+        _: usize,
+    ) -> Result<&'a [u8], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+/// WebIDL `BufferSource` (`ArrayBufferView or ArrayBuffer`, or
+/// `AllowSharedBufferSource` when `SHARED` is `true`) copied to bytes.
+pub struct BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>;
+
+impl<const SHARED: bool, const RESIZABLE: bool> ArgType for BufferSourceArg<SHARED, RESIZABLE> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<u8>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u8];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u8>> {
+        front.buffer_source_arg(index, BufferFlags::new(SHARED, RESIZABLE))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<u8>,
+        _: usize,
+    ) -> Result<&'a [u8], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+/// Readable WebIDL aliases for [`ArrayBufferInput`], [`ArrayBufferViewInput`],
+/// and [`BufferSourceArg`].
+pub type ArrayBuffer = ArrayBufferInput<false>;
+pub type AllowResizableArrayBuffer = ArrayBufferInput<true>;
+pub type ArrayBufferView = ArrayBufferViewInput<false, false>;
+pub type AllowSharedArrayBufferView = ArrayBufferViewInput<true, false>;
+pub type AllowResizableArrayBufferView = ArrayBufferViewInput<false, true>;
+pub type AllowSharedResizableArrayBufferView = ArrayBufferViewInput<true, true>;
+pub type BufferSource = BufferSourceArg<false, false>;
+pub type AllowSharedBufferSource = BufferSourceArg<true, false>;
+pub type AllowResizableBufferSource = BufferSourceArg<false, true>;
+pub type AllowSharedResizableBufferSource = BufferSourceArg<true, true>;
 
 /// What an `ArrayBufferView` argument is (`Front::array_view_arg`): its
 /// interface's name (`Uint8Array`, `DataView`), whether it is an integer

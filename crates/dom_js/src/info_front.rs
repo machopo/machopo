@@ -1981,6 +1981,30 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.array_view_arg(index))
     }
 
+    fn array_buffer_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        self.with_scoped(|scoped| scoped.array_buffer_arg(index, flags))
+    }
+
+    fn array_buffer_view_bytes_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        self.with_scoped(|scoped| scoped.array_buffer_view_bytes_arg(index, flags))
+    }
+
+    fn buffer_source_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        self.with_scoped(|scoped| scoped.buffer_source_arg(index, flags))
+    }
+
     fn objects_arg<T: elise::HeapType>(
         &mut self,
         index: usize,
@@ -2032,21 +2056,23 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.body_arg(index))
     }
 
-    /// A typed array is no allocation to tell: no scope unless it isn't
-    /// one (the `TypeError`).
+    /// Live unshared, fixed-length `Uint8ClampedArray`s are accepted with no
+    /// scope (`fixed_unshared_view_byte_length` checks the backing store
+    /// without allocating on V8's heap). Zero-length (possibly detached or
+    /// out-of-bounds resizable), shared, resizable, or non-array inputs fall
+    /// back to `Scoped` for exact `classify_view` / `TypeError` handling.
     #[inline]
     fn uint8_clamped_arg(
         &mut self,
         index: usize,
     ) -> Option<dom_api::typed::Uint8ClampedArg<v8::Local<'s, v8::Value>>> {
         let value = K::arg(&self.info, index);
-        match v8::Local::<v8::Uint8ClampedArray>::try_from(value) {
-            Ok(array) => Some(dom_api::typed::Uint8ClampedArg {
-                array: value,
-                len: array.byte_length(),
-            }),
-            Err(_) => self.with_scoped(|scoped| scoped.uint8_clamped_arg(index)),
+        if let Ok(array) = v8::Local::<v8::Uint8ClampedArray>::try_from(value)
+            && let Some(len) = bindings::fixed_unshared_view_byte_length(&array)
+        {
+            return Some(dom_api::typed::Uint8ClampedArg { array: value, len });
         }
+        self.with_scoped(|scoped| scoped.uint8_clamped_arg(index))
     }
 
     #[inline(always)]
@@ -2517,10 +2543,7 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
             .strong_value(edge)
             .and_then(|value| v8::Local::<v8::Uint8ClampedArray>::try_from(value).ok());
         match array {
-            Some(array) => {
-                let mut storage = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
-                f(Some(array.get_contents(&mut storage)));
-            }
+            Some(array) => bindings::with_view_bytes(&array, |bytes| f(Some(bytes))),
             None => f(None),
         }
     }

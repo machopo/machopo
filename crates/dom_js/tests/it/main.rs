@@ -12,6 +12,7 @@ mod abort;
 mod activation;
 mod bench;
 mod blobs;
+mod buffers;
 mod canvas;
 mod collections;
 mod conditional_features;

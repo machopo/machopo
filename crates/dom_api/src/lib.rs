@@ -162,10 +162,12 @@ pub use engine::{
     AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage,
     ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
     DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
-    FrameClient, LoadFrame, LoadSink, MessageCodec, NavigationAsked, NewWindow, NewWindowAsked,
-    NoPortBridge, OpenedPage, PageId, PlatformTaskPriority, PlatformTaskWaker, PortBridge,
-    RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
-    ScriptRunOutcome, TransferableMessage, WasmScript, WorkerEngine, WorkerGlobalParams,
+    FrameClient, LoadFrame, LoadSink, MAX_RESIZABLE_ARRAY_BUFFER_BYTES, MessageCodec,
+    NavigationAsked, NewWindow, NewWindowAsked, NoPortBridge, OpenedPage, PageId,
+    PlatformTaskPriority, PlatformTaskWaker, PortBridge, RemoteFrameAttachment, RemoteFrameInfo,
+    RemoteFrameInit, RoutedMessage, ScriptEngine, ScriptRunOutcome, TransferableMessage,
+    TransferredArrayBuffer, WasmScript, WorkerEngine, WorkerGlobalParams,
+    resizable_buffers_within_limit,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};

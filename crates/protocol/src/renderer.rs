@@ -272,6 +272,34 @@ pub struct RemoteMainFrame {
     pub opener: Option<crate::FrameToken>,
 }
 
+/// Maximum combined `max_byte_length` (64 MiB) across all resizable
+/// `ArrayBuffer`s in a single cross-process [`TransferableMessage`], aligned
+/// with the per-port queue limit and shared-memory region limit.
+///
+/// Guards receivers against virtual-address exhaustion because V8's public
+/// `ArrayBuffer::NewResizableBackingStore` has no fallible return path.
+pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
+
+/// One transferred `ArrayBuffer` on the wire (Blink's
+/// `SerializedArrayBufferContents`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferredArrayBuffer {
+    pub data: crate::RelayBuffer,
+    /// `Some(max)` for a user-resizable `ArrayBuffer` (`max >= data.len()`),
+    /// `None` for a fixed-length `ArrayBuffer`.
+    pub max_byte_length: Option<u64>,
+}
+
+impl TransferredArrayBuffer {
+    /// A fixed-length transferred `ArrayBuffer`.
+    pub fn fixed(data: crate::RelayBuffer) -> Self {
+        Self {
+            data,
+            max_byte_length: None,
+        }
+    }
+}
+
 /// A `postMessage`'s message as it crosses processes (Blink's
 /// `TransferableMessage`): its serialization, the contents of each
 /// `ArrayBuffer` it transfers, how many ports it ships (no pipe follows
@@ -282,7 +310,7 @@ pub struct RemoteMainFrame {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferableMessage {
     pub data: crate::RelayBuffer,
-    pub array_buffers: Vec<crate::RelayBuffer>,
+    pub array_buffers: Vec<TransferredArrayBuffer>,
     /// The ports it ships, by the ends the router knows: each one its
     /// sender exported (`ExportPort`) or released (`ReleasePort`) just
     /// before, the receiver's once the message reaches it.
@@ -292,13 +320,41 @@ pub struct TransferableMessage {
 
 impl TransferableMessage {
     /// How much of the browser's memory it holds while it waits in the
-    /// port router: its contents (not its few fixed fields).
+    /// port router: its committed contents (not uncommitted `max_byte_length`
+    /// reservations or its few fixed fields).
     pub fn size(&self) -> usize {
         self.array_buffers
             .iter()
             .fold(self.data.len(), |size, buffer| {
-                size.saturating_add(buffer.len())
+                size.saturating_add(buffer.data.len())
             })
+    }
+
+    /// Checks wire invariants for untrusted renderer messages: every resizable
+    /// buffer has `max_byte_length >= data.len()`, and the combined
+    /// `max_byte_length` across all resizable buffers in this message does not
+    /// exceed [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`].
+    pub fn check(&self) -> bool {
+        let mut total_max: u64 = 0;
+        for buffer in &self.array_buffers {
+            let Some(max) = buffer.max_byte_length else {
+                continue;
+            };
+            let Ok(len) = u64::try_from(buffer.data.len()) else {
+                return false;
+            };
+            if max < len {
+                return false;
+            }
+            let Some(sum) = total_max.checked_add(max) else {
+                return false;
+            };
+            if sum > MAX_RESIZABLE_ARRAY_BUFFER_BYTES {
+                return false;
+            }
+            total_max = sum;
+        }
+        true
     }
 }
 
@@ -1931,5 +1987,50 @@ impl RendererHostMsg {
             }),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resizable(len: usize, max: u64) -> TransferredArrayBuffer {
+        TransferredArrayBuffer {
+            data: crate::RelayBuffer::copy_from_slice(&vec![0; len]),
+            max_byte_length: Some(max),
+        }
+    }
+
+    #[test]
+    fn transferable_message_check_enforces_resizable_bounds_and_sum_cap() {
+        let msg = |array_buffers| TransferableMessage {
+            array_buffers,
+            ..Default::default()
+        };
+        assert!(msg(vec![]).check());
+        assert!(
+            msg(vec![TransferredArrayBuffer::fixed(
+                crate::RelayBuffer::copy_from_slice(&[1, 2, 3]),
+            )])
+            .check()
+        );
+        assert!(msg(vec![resizable(0, 0)]).check());
+        assert!(msg(vec![resizable(4, 4)]).check());
+        assert!(msg(vec![resizable(0, MAX_RESIZABLE_ARRAY_BUFFER_BYTES)]).check());
+        let half = MAX_RESIZABLE_ARRAY_BUFFER_BYTES / 2;
+        assert!(msg(vec![resizable(0, half), resizable(0, half)]).check());
+
+        // `max_byte_length < data.len()` is rejected.
+        assert!(!msg(vec![resizable(4, 3)]).check());
+        // Single buffer over cap is rejected.
+        assert!(!msg(vec![resizable(0, MAX_RESIZABLE_ARRAY_BUFFER_BYTES + 1)]).check());
+        // Combined sum over cap is rejected (prevents zero-byte amplification).
+        assert!(!msg(vec![resizable(0, half), resizable(0, half + 1)]).check());
+        // `u64::MAX` sum overflow is rejected without panic.
+        assert!(!msg(vec![resizable(0, 1), resizable(0, u64::MAX)]).check());
+
+        // `size()` tracks committed bytes only, not uncommitted `max_byte_length`.
+        let m = msg(vec![resizable(8, 1 << 20)]);
+        assert_eq!(m.size(), 8);
     }
 }

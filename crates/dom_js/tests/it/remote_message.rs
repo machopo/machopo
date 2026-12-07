@@ -226,7 +226,10 @@ fn a_buffer_transferred_to_a_remote_window_goes_with_the_message_and_is_detached
     engine.run_all_due_tasks();
     let routed = std::mem::take(&mut *router.0.borrow_mut());
     assert_eq!(routed.len(), 1);
-    assert_eq!(routed[0].message.array_buffers, [vec![1, 2, 3]]);
+    assert_eq!(
+        routed[0].message.array_buffers,
+        [dom_api::TransferredArrayBuffer::fixed(vec![1, 2, 3])]
+    );
     // Its port is shipped: no pipe follows it to the other process.
     assert_eq!(routed[0].message.ports.len(), 1);
 }
@@ -322,7 +325,10 @@ fn a_message_from_another_process_brings_its_buffers_and_dead_ports() {
         "globalThis.b = new Uint8Array([4, 5, 6]).buffer, globalThis.c = new MessageChannel(), \
          parent.postMessage({b, port: c.port1}, '*', [b, c.port1])",
     );
-    assert_eq!(message.array_buffers, [vec![4, 5, 6]]);
+    assert_eq!(
+        message.array_buffers,
+        [dom_api::TransferredArrayBuffer::fixed(vec![4, 5, 6])]
+    );
     eval(
         &mut engine,
         root,
@@ -396,4 +402,168 @@ fn wasm_module_posted_to_a_remote_window_is_locked_to_agent_cluster() {
         "parent.postMessage(new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])), '*')",
     );
     assert!(message.locked_to_agent_cluster);
+}
+
+#[test]
+fn resizable_array_buffer_and_length_tracking_views_survive_cross_process_transfer() {
+    let (mut engine, root, token, router) = subframe();
+    let message = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const ab = new ArrayBuffer(4, { maxByteLength: 64 });
+            new Uint8Array(ab).set([9, 8, 7, 6]);
+            const ta = new Uint8Array(ab);
+            const dv = new DataView(ab);
+            const zero = new ArrayBuffer(0, { maxByteLength: 0 });
+            parent.postMessage({ ab, ta, dv, zero }, '*', [ab, zero]);
+        })()",
+    );
+    assert!(!message.locked_to_agent_cluster);
+    assert_eq!(
+        message.array_buffers,
+        [
+            dom_api::TransferredArrayBuffer {
+                bytes: vec![9, 8, 7, 6],
+                max_byte_length: Some(64),
+            },
+            dom_api::TransferredArrayBuffer {
+                bytes: Vec::new(),
+                max_byte_length: Some(0),
+            },
+        ]
+    );
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', e => {
+            const { ab, ta, dv, zero } = e.data;
+            const before = [ab.resizable, ab.byteLength, ab.maxByteLength, ta.join(','), dv.byteLength].join(':');
+            ab.resize(12);
+            const after = [ab.byteLength, ta.byteLength, dv.byteLength, zero.resizable, zero.maxByteLength].join(':');
+            log.push(before + '|' + after);
+        }), 0)",
+    );
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        message
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.join(';')"),
+        "true:4:64:9,8,7,6:4|12:12:12:true:0"
+    );
+}
+
+#[test]
+fn over_limit_cross_process_resizable_buffer_degrades_to_messageerror_and_keeps_ports() {
+    let (mut engine, root, token, router) = subframe();
+    // Single buffer exceeding 64 MiB maxByteLength (0 bytes committed).
+    let single = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const ab = new ArrayBuffer(0, { maxByteLength: (64 * 1024 * 1024) + 1 });
+            const ch = new MessageChannel();
+            parent.postMessage({ ab, port: ch.port1 }, '*', [ab, ch.port1]);
+        })()",
+    );
+    assert!(single.locked_to_agent_cluster);
+    assert!(single.data.is_empty());
+    assert!(single.array_buffers.is_empty());
+    assert_eq!(single.ports.len(), 1);
+
+    // Two 33 MiB buffers whose combined maxByteLength exceeds 64 MiB.
+    let combined = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const a = new ArrayBuffer(0, { maxByteLength: 33 * 1024 * 1024 });
+            const b = new ArrayBuffer(0, { maxByteLength: 33 * 1024 * 1024 });
+            parent.postMessage([a, b], '*', [a, b]);
+        })()",
+    );
+    assert!(combined.locked_to_agent_cluster);
+    assert!(combined.array_buffers.is_empty());
+
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', () => log.push('msg')), \
+          addEventListener('messageerror', e => log.push('err:' + e.ports.length)), 0)",
+    );
+    assert!(engine.post_message_event(token, Some(TOP), "https://a.test".to_owned(), None, single));
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        combined
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "log.join(';')"), "err:1;err:0");
+}
+
+#[test]
+fn receiver_defensively_rejects_invalid_resizable_metadata_with_messageerror() {
+    let (mut engine, root, token, router) = subframe();
+    let valid = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => { const ab = new ArrayBuffer(4, { maxByteLength: 16 }); parent.postMessage(ab, '*', [ab]); })()",
+    );
+    let mut bad_len = valid.clone();
+    bad_len.array_buffers[0].max_byte_length = Some(2);
+    let mut bad_cap = valid;
+    bad_cap.array_buffers[0].max_byte_length = Some(dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES + 1);
+
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [], addEventListener('message', () => log.push('msg')), \
+          addEventListener('messageerror', () => log.push('err')), 0)",
+    );
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        bad_len
+    ));
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "https://a.test".to_owned(),
+        None,
+        bad_cap
+    ));
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "log.join(';')"), "err;err");
+}
+
+#[test]
+fn same_process_resizable_transfer_is_not_capped_by_cross_process_limit() {
+    let (mut engine, root, _, _) = subframe();
+    eval(
+        &mut engine,
+        root,
+        "(() => {
+            globalThis.got = '';
+            const ch = new MessageChannel();
+            ch.port2.onmessage = e => {
+                globalThis.got = [e.data.resizable, e.data.byteLength, e.data.maxByteLength].join(':');
+            };
+            const ab = new ArrayBuffer(0, { maxByteLength: 80 * 1024 * 1024 });
+            ch.port1.postMessage(ab, [ab]);
+        })()",
+    );
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "got"), "true:0:83886080");
 }

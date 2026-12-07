@@ -161,6 +161,7 @@ html/semantics/scripting-1/the-template-element/
 # proposal that `new DOMException()` has a `stack` (`Error.prototype.stack`
 # an accessor), which Chrome 152 doesn't have either, in a worker too.
 webidl/ecmascript-binding/es-exceptions/
+webidl/ecmascript-binding/allow-resizable.html
 
 # `AbortController` and `AbortSignal`.
 dom/abort/

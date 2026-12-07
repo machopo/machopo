@@ -112,12 +112,68 @@ fn read_dom_exception<'s>(
     }
 }
 
+/// One transferred `ArrayBuffer` held inside a [`SerializedMessage`]:
+/// same-process transfers keep the live `v8::BackingStore` zero-copy;
+/// cross-process transfers stay as raw bytes + optional `max_byte_length`
+/// until `deserialize_message` runs inside an entered `v8::Isolate` (avoiding
+/// V8 allocation on bridge/IO threads and skipping virtual-address reservation
+/// for unconsumed messages).
+enum TransferredBuffer {
+    Store(v8::SharedRef<v8::BackingStore>),
+    Pending(dom_api::TransferredArrayBuffer),
+}
+
+impl TransferredBuffer {
+    fn resizable_max_byte_length(&self) -> Option<u64> {
+        match self {
+            Self::Store(store) => store
+                .is_resizable_by_user_javascript()
+                .then(|| u64::try_from(store.max_byte_length()).unwrap_or(u64::MAX)),
+            Self::Pending(buffer) => buffer.max_byte_length,
+        }
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        let len = match self {
+            Self::Store(store) => store.byte_length(),
+            Self::Pending(buffer) => buffer.bytes.len(),
+        };
+        u64::try_from(len).ok()
+    }
+}
+
+/// Checks whether the resizable buffers in `buffers` satisfy
+/// `max_byte_length >= byte_len` and combined `max_byte_length <=
+/// MAX_RESIZABLE_ARRAY_BUFFER_BYTES`.
+fn transferred_resizable_within_limit(buffers: &[TransferredBuffer]) -> bool {
+    let mut total_max: u64 = 0;
+    for buffer in buffers {
+        let Some(max) = buffer.resizable_max_byte_length() else {
+            continue;
+        };
+        let Some(len) = buffer.byte_len() else {
+            return false;
+        };
+        if max < len {
+            return false;
+        }
+        let Some(sum) = total_max.checked_add(max) else {
+            return false;
+        };
+        if sum > dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES {
+            return false;
+        }
+        total_max = sum;
+    }
+    true
+}
+
 /// The backing stores of the `ArrayBuffer`s a message transfers, the
 /// `SharedArrayBuffer`s it shares, and the compiled `WebAssembly.Module`s it
 /// clones, each in order (`SerializedMessage::transferred`, which only this
 /// engine reads).
 struct Transferred {
-    buffers: Vec<v8::SharedRef<v8::BackingStore>>,
+    buffers: Vec<TransferredBuffer>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
     wasm_modules: Vec<v8::CompiledWasmModule>,
 }
@@ -167,28 +223,51 @@ pub(crate) fn into_transferable(
                 )
             },
         );
+    let ports: Vec<_> = payload
+        .ports
+        .into_iter()
+        .map(|end| bridge.export(end))
+        .collect();
+    if !transferred_resizable_within_limit(&buffers) {
+        return dom_api::TransferableMessage {
+            data: Vec::new(),
+            array_buffers: Vec::new(),
+            ports,
+            locked_to_agent_cluster: true,
+        };
+    }
+    let array_buffers = buffers
+        .into_iter()
+        .map(|buffer| match buffer {
+            TransferredBuffer::Store(store) => {
+                let max_byte_length = store
+                    .is_resizable_by_user_javascript()
+                    .then(|| u64::try_from(store.max_byte_length()).unwrap_or(u64::MAX));
+                let bytes = bindings::copy_backing_store_bytes(&store, 0, store.byte_length())
+                    .unwrap_or_default();
+                dom_api::TransferredArrayBuffer {
+                    bytes,
+                    max_byte_length,
+                }
+            }
+            TransferredBuffer::Pending(pending) => pending,
+        })
+        .collect();
     dom_api::TransferableMessage {
         data: payload.bytes,
-        array_buffers: buffers
-            .iter()
-            .map(|store| store.iter().map(Cell::get).collect())
-            .collect(),
-        ports: payload
-            .ports
-            .into_iter()
-            .map(|end| bridge.export(end))
-            .collect(),
+        array_buffers,
+        ports,
         locked_to_agent_cluster: !shared.is_empty()
             || !wasm_modules.is_empty()
             || payload.agent_cluster.is_some(),
     }
 }
 
-/// A message from another process, as this one's: a backing store of each
-/// buffer it transfers, its ports' ends the bridge's (the pipes it keeps
-/// to them), and, if it shares
-/// memory, an agent cluster no realm is of (its deserialization fails:
-/// `messageerror`).
+/// A message from another process, as this one's: transferred `ArrayBuffer`s
+/// remain pending until `deserialize_message` runs inside an entered isolate,
+/// its ports' ends the bridge's (the pipes it keeps to them), and, if it shares
+/// memory (or exceeded the cross-process resizable `max_byte_length` limit),
+/// an agent cluster no realm is of (its deserialization fails: `messageerror`).
 pub(crate) fn from_transferable(
     message: dom_api::TransferableMessage,
     bridge: &dyn dom_api::PortBridge,
@@ -196,7 +275,7 @@ pub(crate) fn from_transferable(
     let buffers: Vec<_> = message
         .array_buffers
         .into_iter()
-        .map(|bytes| v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared())
+        .map(TransferredBuffer::Pending)
         .collect();
     SerializedMessage {
         bytes: message.data,
@@ -613,7 +692,7 @@ pub(crate) fn serialize_message<'s>(
         .map(|(_, buffer)| {
             let store = buffer.get_backing_store();
             buffer.detach(None);
-            store
+            TransferredBuffer::Store(store)
         })
         .collect();
     let shared = shared.into_inner();
@@ -718,6 +797,22 @@ pub(crate) fn deserialize_message<'s>(
                 )
             },
         );
+    let mut pending_max_total: u64 = 0;
+    for entry in &stores {
+        let TransferredBuffer::Pending(pending) = entry else {
+            continue;
+        };
+        let Some(max) = pending.max_byte_length else {
+            continue;
+        };
+        let len = u64::try_from(pending.bytes.len()).ok()?;
+        if max < len || usize::try_from(max).is_err() {
+            return None;
+        }
+        pending_max_total = pending_max_total
+            .checked_add(max)
+            .filter(|&sum| sum <= dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES)?;
+    }
     v8::tc_scope!(let tc, scope);
     let deserializer = v8::ValueDeserializer::new(
         tc,
@@ -728,7 +823,21 @@ pub(crate) fn deserialize_message<'s>(
         }),
         &payload.bytes,
     );
-    for (place, store) in stores.into_iter().enumerate() {
+    for (place, entry) in stores.into_iter().enumerate() {
+        let store = match entry {
+            TransferredBuffer::Store(store) => store,
+            TransferredBuffer::Pending(dom_api::TransferredArrayBuffer {
+                bytes,
+                max_byte_length: None,
+            }) => v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared(),
+            TransferredBuffer::Pending(dom_api::TransferredArrayBuffer {
+                bytes,
+                max_byte_length: Some(max),
+            }) => {
+                let max = usize::try_from(max).ok()?;
+                bindings::new_resizable_backing_store(tc, &bytes, max)?
+            }
+        };
         let buffer = v8::ArrayBuffer::with_backing_store(tc, &store);
         deserializer.transfer_array_buffer(u32::try_from(place).unwrap_or(u32::MAX), buffer);
     }

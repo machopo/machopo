@@ -3817,6 +3817,59 @@ fn a_message_routed_with_a_port_that_isnt_its_renderers_ends_the_renderer() {
     tab.shutdown();
 }
 
+/// A window's cross-process message carrying an invalid resizable `ArrayBuffer`
+/// (`max_byte_length < data.len()` or sum above `MAX_RESIZABLE_ARRAY_BUFFER_BYTES`)
+/// ends the sending renderer without crashing the receiving page.
+#[test]
+fn a_message_routed_with_invalid_resizable_buffer_ends_the_renderer() {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let b_origin = b_url.trim_end_matches("/b").to_owned();
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>top</title><iframe src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(in_process_launcher());
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        tree.children(tree.root()).first().is_some_and(|&child| {
+            tree.url(child) == Some(b_url.as_str()) && !tree.has_speculative(child)
+        })
+    });
+    let root = tab.contents.frame_tree().root();
+    let child = tab.contents.frame_tree().children(root)[0];
+    let renderer = tab.contents.frame_tree().renderer_id(child).unwrap();
+    let top = tab
+        .contents
+        .frame_tree()
+        .proxy_token_in(root, renderer)
+        .expect("the frame's renderer has a proxy of the page");
+    tab.contents.on_renderer_message_from(
+        &mut tab.hosts,
+        renderer,
+        &RendererHostMsg::RouteMessageEvent {
+            source: tab.contents.frame_tree().local_token(child),
+            source_origin: b_origin,
+            target: top,
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage {
+                array_buffers: vec![protocol::renderer::TransferredArrayBuffer {
+                    data: protocol::RelayBuffer::copy_from_slice(&[1, 2, 3, 4]),
+                    max_byte_length: Some(2),
+                }],
+                ..Default::default()
+            },
+        },
+    );
+    tab.wait_for(|tab| tab.contents.frame_tree().is_crashed(child));
+    assert!(!tab.contents.is_crashed());
+    tab.shutdown();
+}
+
 impl OopifTab {
     /// WebDriver's `command` in the frame the driver calls `frame`, and its
     /// answer as the contents gives it.

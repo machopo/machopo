@@ -38,6 +38,7 @@
 )]
 #![allow(unsafe_code, reason = "FFI into V8 and cppgc")]
 
+mod buffer;
 pub mod devtools;
 mod gc_platform;
 mod isolate_state;
@@ -51,6 +52,11 @@ pub mod trace;
 mod unified_heap;
 mod v8_text;
 
+pub use buffer::{
+    BufferKind, classify_array_buffer, classify_shared_array_buffer, classify_view,
+    copy_backing_store_bytes, fixed_unshared_view_byte_length, new_resizable_backing_store,
+    with_view_bytes, write_backing_store_bytes,
+};
 pub use gc_platform::gc_platform;
 pub use isolate_state::{
     InfoHandles, InfoNoGc, InfoState, NamedAssigned, NamedDeleted, NamedOptions, NamedQueried,

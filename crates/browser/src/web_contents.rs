@@ -7406,6 +7406,13 @@ impl WebContents {
                 BadMessageReason::PostMessageInvalidSourceOrigin,
             );
         }
+        if !message.check() {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::InvalidPortMessage,
+            );
+        }
         // The ports it ships are the poster's to ship (each just exported,
         // or given back), or the renderer isn't to be believed.
         let ports = self.partition.ports().clone();

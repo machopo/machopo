@@ -210,20 +210,9 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
                 .map(BodyArg::SearchParams);
         }
         // A copy of a buffer's or a view's bytes, as they are now.
-        if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
-            let store = buffer.get_backing_store();
-            return Some(BodyArg::Bytes(
-                store
-                    .iter()
-                    .take(buffer.byte_length())
-                    .map(Cell::get)
-                    .collect(),
-            ));
-        }
-        if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
-            let mut bytes = vec![0; view.byte_length()];
-            let copied = view.copy_contents(&mut bytes);
-            bytes.truncate(copied);
+        if let Some(bytes) =
+            try_copy_buffer_source(scope, value, dom_api::typed::BufferFlags::DEFAULT)?
+        {
             return Some(BodyArg::Bytes(bytes));
         }
         let string = value.to_string(scope)?;
@@ -546,6 +535,12 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             ));
             return None;
         };
+        check_view(
+            self.scope.scope(),
+            &array,
+            dom_api::typed::BufferFlags::DEFAULT,
+            "Uint8ClampedArray",
+        )?;
         Some(Uint8ClampedArg {
             array: value,
             len: array.byte_length(),
@@ -561,6 +556,12 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             ));
             return None;
         };
+        check_view(
+            self.scope.scope(),
+            &view,
+            dom_api::typed::BufferFlags::DEFAULT,
+            "ArrayBufferView",
+        )?;
         let integer = [
             ("Int8Array", value.is_int8_array()),
             ("Uint8Array", value.is_uint8_array()),
@@ -594,6 +595,33 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             integer,
             byte_length,
         })
+    }
+
+    pub(crate) fn array_buffer_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        let value = arg(self.args, index);
+        copy_array_buffer_arg(self.scope.scope(), value, flags, index)
+    }
+
+    pub(crate) fn array_buffer_view_bytes_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        let value = arg(self.args, index);
+        copy_array_buffer_view_arg(self.scope.scope(), value, flags, index)
+    }
+
+    pub(crate) fn buffer_source_arg(
+        &mut self,
+        index: usize,
+        flags: dom_api::typed::BufferFlags,
+    ) -> Option<Vec<u8>> {
+        let value = arg(self.args, index);
+        copy_buffer_source_arg(self.scope.scope(), value, flags, index)
     }
 
     pub(crate) fn clone_arg(
@@ -843,19 +871,9 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         crate::observable_array::for_each_item(self.scope.scope(), value, |scope, value| {
             let part = if bindings::is_wrapper::<dom::Blob>(scope, value) {
                 BlobPartArg::Blob(v8::Local::<v8::Object>::try_from(value).ok()?)
-            } else if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
-                let store = buffer.get_backing_store();
-                BlobPartArg::Bytes(
-                    store
-                        .iter()
-                        .take(buffer.byte_length())
-                        .map(Cell::get)
-                        .collect(),
-                )
-            } else if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
-                let mut bytes = vec![0; view.byte_length()];
-                let copied = view.copy_contents(&mut bytes);
-                bytes.truncate(copied);
+            } else if let Some(bytes) =
+                try_copy_buffer_source(scope, value, dom_api::typed::BufferFlags::DEFAULT)?
+            {
                 BlobPartArg::Bytes(bytes)
             } else {
                 BlobPartArg::String(value.to_string(scope)?.to_rust_string_lossy(scope))
@@ -1575,12 +1593,12 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     pub(crate) fn finish_filled_view(&mut self, bytes: Vec<u8>) {
         let view = v8::Local::<v8::ArrayBufferView>::try_from(arg(self.args, 0))
             .expect("a view, checked as it was taken");
-        let scope = self.scope.scope();
-        let offset = view.byte_offset();
-        if let Some(buffer) = view.buffer(scope) {
-            let store = buffer.get_backing_store();
-            for (cell, byte) in store.iter().skip(offset).zip(bytes) {
-                cell.set(byte);
+        if !bytes.is_empty() {
+            let scope = self.scope.scope();
+            let offset = view.byte_offset();
+            if let Some(buffer) = view.buffer(scope) {
+                let store = backing_store_of_view_buffer(buffer);
+                let _ = bindings::write_backing_store_bytes(&store, offset, &bytes);
             }
         }
         self.rv().set(view.into());
@@ -3233,4 +3251,412 @@ fn radius<'s>(scope: &mut v8::PinScope<'s, '_>, value: v8::Local<'s, v8::Value>)
         x: point[0],
         y: point[1],
     })
+}
+
+/// Validates a classified WebIDL buffer against `flags`, throwing `TypeError`
+/// on disallowed shared (`[AllowShared]`) or resizable (`[AllowResizable]`)
+/// buffers in WebIDL's step order (shared before resizable).
+fn check_buffer_kind(
+    scope: &mut v8::PinScope<'_, '_>,
+    kind: bindings::BufferKind,
+    flags: dom_api::typed::BufferFlags,
+    type_name: &str,
+) -> Option<()> {
+    if kind.shared && !flags.allow_shared {
+        crate::throw_type_error(
+            scope,
+            &format!("The provided {type_name} value must not be shared."),
+        );
+        return None;
+    }
+    if kind.resizable && !flags.allow_resizable {
+        crate::throw_type_error(
+            scope,
+            &format!("The provided {type_name} value must not be resizable."),
+        );
+        return None;
+    }
+    Some(())
+}
+
+/// Validates `view`'s underlying buffer against `flags`, throwing `TypeError`
+/// if disallowed, and returns its [`bindings::BufferKind`].
+fn check_view(
+    scope: &mut v8::PinScope<'_, '_>,
+    view: &v8::ArrayBufferView,
+    flags: dom_api::typed::BufferFlags,
+    type_name: &str,
+) -> Option<bindings::BufferKind> {
+    let kind = bindings::classify_view(scope, view);
+    check_buffer_kind(scope, kind, flags, type_name)?;
+    Some(kind)
+}
+
+/// Extracts the `BackingStore` from `v8::ArrayBufferView::buffer()`, routing
+/// through `v8::SharedArrayBuffer` when the handle is an uncast SAB.
+fn backing_store_of_view_buffer(
+    buffer: v8::Local<'_, v8::ArrayBuffer>,
+) -> v8::SharedRef<v8::BackingStore> {
+    let value: v8::Local<'_, v8::Value> = buffer.into();
+    if let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value) {
+        return shared.get_backing_store();
+    }
+    buffer.get_backing_store()
+}
+
+/// Copies `view`'s bytes after `check_view` succeeds; uses relaxed `AtomicU8`
+/// loads for shared views so no Rust slice aliases shared memory.
+fn copy_view_bytes(
+    scope: &v8::PinScope<'_, '_, ()>,
+    view: &v8::ArrayBufferView,
+    kind: bindings::BufferKind,
+) -> Vec<u8> {
+    let len = view.byte_length();
+    if len == 0 {
+        return Vec::new();
+    }
+    if kind.shared {
+        let Some(buffer) = view.buffer(scope) else {
+            return Vec::new();
+        };
+        let store = backing_store_of_view_buffer(buffer);
+        return bindings::copy_backing_store_bytes(&store, view.byte_offset(), len)
+            .unwrap_or_default();
+    }
+    let mut bytes = vec![0; len];
+    let copied = view.copy_contents(&mut bytes);
+    bytes.truncate(copied);
+    bytes
+}
+
+/// Matches and copies a WebIDL `BufferSource` (`AllowSharedBufferSource` when
+/// `flags.allow_shared`) for union conversions (`BlobPart`, `BodyInit`):
+/// - `Some(Some(bytes))`: matched and valid.
+/// - `Some(None)`: did not match a buffer type (caller falls through to e.g.
+///   `USVString`; in particular, a bare `SharedArrayBuffer` returns
+///   `Some(None)` when `!flags.allow_shared`).
+/// - `None`: matched a buffer type, failed `flags`, and threw `TypeError`
+///   (caller must NOT fall through to `USVString`).
+pub(crate) fn try_copy_buffer_source(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    flags: dom_api::typed::BufferFlags,
+) -> Option<Option<Vec<u8>>> {
+    if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        let kind = bindings::classify_array_buffer(buffer);
+        check_buffer_kind(scope, kind, flags, "ArrayBuffer")?;
+        if kind.detached {
+            return Some(Some(Vec::new()));
+        }
+        let store = buffer.get_backing_store();
+        return Some(Some(
+            bindings::copy_backing_store_bytes(&store, 0, buffer.byte_length()).unwrap_or_default(),
+        ));
+    }
+    if flags.allow_shared
+        && let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value)
+    {
+        let kind = bindings::classify_shared_array_buffer(&shared);
+        check_buffer_kind(scope, kind, flags, "SharedArrayBuffer")?;
+        let store = shared.get_backing_store();
+        return Some(Some(
+            bindings::copy_backing_store_bytes(&store, 0, shared.byte_length()).unwrap_or_default(),
+        ));
+    }
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        let kind = check_view(scope, &view, flags, "ArrayBufferView")?;
+        return Some(Some(copy_view_bytes(scope, &view, kind)));
+    }
+    Some(None)
+}
+
+/// Standalone WebIDL `ArrayBuffer` (or `SharedArrayBuffer` when
+/// `flags.allow_shared`) argument conversion.
+pub(crate) fn copy_array_buffer_arg(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    flags: dom_api::typed::BufferFlags,
+    index: usize,
+) -> Option<Vec<u8>> {
+    if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        let kind = bindings::classify_array_buffer(buffer);
+        check_buffer_kind(scope, kind, flags, "ArrayBuffer")?;
+        if kind.detached {
+            return Some(Vec::new());
+        }
+        let store = buffer.get_backing_store();
+        return Some(
+            bindings::copy_backing_store_bytes(&store, 0, buffer.byte_length()).unwrap_or_default(),
+        );
+    }
+    if flags.allow_shared
+        && let Ok(shared) = v8::Local::<v8::SharedArrayBuffer>::try_from(value)
+    {
+        let kind = bindings::classify_shared_array_buffer(&shared);
+        check_buffer_kind(scope, kind, flags, "SharedArrayBuffer")?;
+        let store = shared.get_backing_store();
+        return Some(
+            bindings::copy_backing_store_bytes(&store, 0, shared.byte_length()).unwrap_or_default(),
+        );
+    }
+    crate::throw_type_error(
+        scope,
+        &format!(
+            "parameter {} is not of type 'ArrayBuffer'.",
+            index.saturating_add(1)
+        ),
+    );
+    None
+}
+
+/// Standalone WebIDL `ArrayBufferView` argument conversion.
+pub(crate) fn copy_array_buffer_view_arg(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    flags: dom_api::typed::BufferFlags,
+    index: usize,
+) -> Option<Vec<u8>> {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+        crate::throw_type_error(
+            scope,
+            &format!(
+                "parameter {} is not of type 'ArrayBufferView'.",
+                index.saturating_add(1)
+            ),
+        );
+        return None;
+    };
+    let kind = check_view(scope, &view, flags, "ArrayBufferView")?;
+    Some(copy_view_bytes(scope, &view, kind))
+}
+
+/// Standalone WebIDL `BufferSource` (`AllowSharedBufferSource` when
+/// `flags.allow_shared`) argument conversion.
+pub(crate) fn copy_buffer_source_arg(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    flags: dom_api::typed::BufferFlags,
+    index: usize,
+) -> Option<Vec<u8>> {
+    match try_copy_buffer_source(scope, value, flags)? {
+        Some(bytes) => Some(bytes),
+        None => {
+            let expected = if flags.allow_shared {
+                "AllowSharedBufferSource"
+            } else {
+                "BufferSource"
+            };
+            crate::throw_type_error(
+                scope,
+                &format!(
+                    "parameter {} is not of type '{expected}'.",
+                    index.saturating_add(1)
+                ),
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use dom_api::typed::BufferFlags;
+
+    use super::*;
+
+    fn with_context(f: impl FnOnce(&mut v8::PinScope<'_, '_>)) {
+        bindings::initialize();
+        let mut data = bindings::V8PerIsolateData::new();
+        let state = bindings::ScriptState::new(&mut data);
+        v8::scope!(let scope, data.isolate());
+        let context = v8::Local::new(scope, state.context());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        f(scope);
+    }
+
+    fn eval<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> v8::Local<'s, v8::Value> {
+        let code = v8::String::new(scope, source).expect("script string");
+        let script = v8::Script::compile(scope, code, None).expect("script compiles");
+        script.run(scope).expect("eval ok")
+    }
+
+    fn is_type_error(scope: &mut v8::PinScope<'_, '_>, exc: v8::Local<'_, v8::Value>) -> bool {
+        exc.to_string(scope)
+            .is_some_and(|s| s.to_rust_string_lossy(scope).starts_with("TypeError:"))
+    }
+
+    #[test]
+    fn buffer_flags_matrix_covers_shared_resizable_and_detached() {
+        with_context(|scope| {
+            let fixed = eval(scope, "new Uint8Array([1, 2, 3]).buffer");
+            let detached_fixed = eval(
+                scope,
+                "(() => { const b = new Uint8Array([1, 2]).buffer; b.transfer(); return b; })()",
+            );
+            let rab = eval(
+                scope,
+                "(() => { const b = new ArrayBuffer(3, { maxByteLength: 8 }); new Uint8Array(b).set([4, 5, 6]); return b; })()",
+            );
+            let detached_rab = eval(
+                scope,
+                "(() => { const b = new ArrayBuffer(3, { maxByteLength: 8 }); b.transfer(); return b; })()",
+            );
+            let rab_view = eval(
+                scope,
+                "(() => { const b = new ArrayBuffer(4, { maxByteLength: 8 }); new Uint8Array(b).set([7, 8, 9, 10]); return new Uint8Array(b, 1, 2); })()",
+            );
+            let detached_rab_view = eval(
+                scope,
+                "(() => { const b = new ArrayBuffer(4, { maxByteLength: 8 }); const v = new Uint8Array(b); b.transfer(); return v; })()",
+            );
+            let sab = eval(
+                scope,
+                "(() => { const SAB = new WebAssembly.Memory({ shared: true, initial: 0, maximum: 0 }).buffer.constructor; const s = new SAB(3); new Uint8Array(s).set([11, 12, 13]); return s; })()",
+            );
+            let sab_view = eval(
+                scope,
+                "(() => { const SAB = new WebAssembly.Memory({ shared: true, initial: 0, maximum: 0 }).buffer.constructor; const s = new SAB(4); new Uint8Array(s).set([21, 22, 23, 24]); return new Uint8Array(s, 1, 2); })()",
+            );
+            let gsab = eval(
+                scope,
+                "(() => { const SAB = new WebAssembly.Memory({ shared: true, initial: 0, maximum: 0 }).buffer.constructor; const s = new SAB(2, { maxByteLength: 16 }); new Uint8Array(s).set([31, 32]); return s; })()",
+            );
+            let gsab_view = eval(
+                scope,
+                "(() => { const SAB = new WebAssembly.Memory({ shared: true, initial: 0, maximum: 0 }).buffer.constructor; const s = new SAB(3, { maxByteLength: 16 }); new Uint8Array(s).set([41, 42, 43]); return new DataView(s, 1, 2); })()",
+            );
+            let on_heap = eval(scope, "new Uint8Array([51, 52])");
+            let text = eval(scope, "'hello'");
+
+            let strict = BufferFlags::DEFAULT;
+            let allow_shared = BufferFlags::new(true, false);
+            let allow_resizable = BufferFlags::new(false, true);
+            let allow_both = BufferFlags::new(true, true);
+
+            // Fixed, detached fixed, and on-heap succeed under strict flags.
+            assert_eq!(
+                copy_buffer_source_arg(scope, fixed, strict, 0),
+                Some(vec![1, 2, 3])
+            );
+            assert_eq!(
+                copy_array_buffer_arg(scope, detached_fixed, strict, 0),
+                Some(vec![])
+            );
+            let had_buffer = v8::Local::<v8::ArrayBufferView>::try_from(on_heap)
+                .unwrap()
+                .has_buffer();
+            assert_eq!(
+                copy_array_buffer_view_arg(scope, on_heap, strict, 0),
+                Some(vec![51, 52])
+            );
+            assert_eq!(
+                v8::Local::<v8::ArrayBufferView>::try_from(on_heap)
+                    .unwrap()
+                    .has_buffer(),
+                had_buffer
+            );
+
+            // Union mismatch (`Some(None)`) for bare SAB under strict flags and for strings.
+            assert_eq!(try_copy_buffer_source(scope, sab, strict), Some(None));
+            assert_eq!(try_copy_buffer_source(scope, text, allow_both), Some(None));
+
+            // Strict rejects RAB, detached RAB, RAB view, detached RAB view, SAB view, GSAB view.
+            for rejected in [
+                rab,
+                detached_rab,
+                rab_view,
+                detached_rab_view,
+                sab_view,
+                gsab_view,
+            ] {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(try_copy_buffer_source(tc, rejected, strict), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+            // Standalone strict BufferSource also rejects bare SAB and strings.
+            for rejected in [sab, text] {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(copy_buffer_source_arg(tc, rejected, strict, 0), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+            // Standalone strict ArrayBuffer rejects bare SAB and views.
+            for rejected in [sab, on_heap, rab, detached_rab] {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(copy_array_buffer_arg(tc, rejected, strict, 0), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+            // Standalone strict ArrayBufferView rejects bare ArrayBuffer.
+            {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(copy_array_buffer_view_arg(tc, fixed, strict, 0), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+
+            // [AllowShared] allows fixed SAB and SAB view, rejects RAB, GSAB, and GSAB view.
+            assert_eq!(
+                copy_buffer_source_arg(scope, sab, allow_shared, 0),
+                Some(vec![11, 12, 13])
+            );
+            assert_eq!(
+                copy_array_buffer_arg(scope, sab, allow_shared, 0),
+                Some(vec![11, 12, 13])
+            );
+            assert_eq!(
+                copy_array_buffer_view_arg(scope, sab_view, allow_shared, 0),
+                Some(vec![22, 23])
+            );
+            for rejected in [rab, detached_rab, gsab, gsab_view] {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(copy_buffer_source_arg(tc, rejected, allow_shared, 0), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+
+            // [AllowResizable] allows RAB, detached RAB, RAB view, detached RAB view; rejects SAB/GSAB.
+            assert_eq!(
+                copy_buffer_source_arg(scope, rab, allow_resizable, 0),
+                Some(vec![4, 5, 6])
+            );
+            assert_eq!(
+                copy_array_buffer_arg(scope, detached_rab, allow_resizable, 0),
+                Some(vec![])
+            );
+            assert_eq!(
+                copy_array_buffer_view_arg(scope, rab_view, allow_resizable, 0),
+                Some(vec![8, 9])
+            );
+            assert_eq!(
+                copy_array_buffer_view_arg(scope, detached_rab_view, allow_resizable, 0),
+                Some(vec![])
+            );
+            assert_eq!(
+                try_copy_buffer_source(scope, sab, allow_resizable),
+                Some(None)
+            );
+            for rejected in [sab_view, gsab_view] {
+                v8::tc_scope!(let tc, scope);
+                assert_eq!(try_copy_buffer_source(tc, rejected, allow_resizable), None);
+                let exc = tc.exception().expect("TypeError thrown");
+                assert!(is_type_error(tc, exc));
+            }
+
+            // [AllowShared, AllowResizable] accepts all of SAB, GSAB, GSAB view, RAB, RAB view.
+            assert_eq!(
+                copy_buffer_source_arg(scope, gsab, allow_both, 0),
+                Some(vec![31, 32])
+            );
+            assert_eq!(
+                copy_array_buffer_view_arg(scope, gsab_view, allow_both, 0),
+                Some(vec![42, 43])
+            );
+            assert_eq!(
+                copy_buffer_source_arg(scope, rab, allow_both, 0),
+                Some(vec![4, 5, 6])
+            );
+        });
+    }
 }

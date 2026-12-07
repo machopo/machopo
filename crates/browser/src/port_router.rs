@@ -194,6 +194,9 @@ impl PortRouter {
         from: PortId,
         message: TransferableMessage,
     ) -> Vec<Action> {
+        if !message.check() {
+            return vec![Action::Bad(renderer)];
+        }
         let mut actions = Vec::new();
         let Some(port) = self.ports.get(&from) else {
             // Closed since (the other end's renderer went): it hasn't
@@ -425,6 +428,9 @@ impl PortRouter {
         port: PortId,
         pending: Vec<TransferableMessage>,
     ) -> Vec<Action> {
+        if pending.iter().any(|message| !message.check()) {
+            return vec![Action::Bad(renderer)];
+        }
         let mut actions = Vec::new();
         // The ports those shipped were this renderer's: on their way
         // again, with their messages.
@@ -1031,7 +1037,9 @@ mod tests {
         const SENDER: usize = 256;
         let big = |size: usize| TransferableMessage {
             data: RelayBuffer::copy_from_slice(&vec![0; size / 2]),
-            array_buffers: vec![RelayBuffer::copy_from_slice(&vec![0; size - size / 2])],
+            array_buffers: vec![protocol::renderer::TransferredArrayBuffer::fixed(
+                RelayBuffer::copy_from_slice(&vec![0; size - size / 2]),
+            )],
             ports: Vec::new(),
             locked_to_agent_cluster: false,
         };
@@ -1423,5 +1431,61 @@ mod tests {
         let mid = RendererId(105);
         assert_eq!(router.renderer_gone(mid), [Action::Closed(A, id(1))]);
         assert!(!router.ports.contains_key(&id(2)));
+    }
+
+    #[test]
+    fn post_and_release_done_reject_invalid_resizable_array_buffers_as_bad() {
+        use protocol::renderer::{MAX_RESIZABLE_ARRAY_BUFFER_BYTES, TransferredArrayBuffer};
+
+        let bad_len = TransferableMessage {
+            array_buffers: vec![TransferredArrayBuffer {
+                data: RelayBuffer::copy_from_slice(&[1, 2, 3, 4]),
+                max_byte_length: Some(2),
+            }],
+            ..Default::default()
+        };
+        let bad_sum = TransferableMessage {
+            array_buffers: vec![
+                TransferredArrayBuffer {
+                    data: RelayBuffer::default(),
+                    max_byte_length: Some(MAX_RESIZABLE_ARRAY_BUFFER_BYTES),
+                },
+                TransferredArrayBuffer {
+                    data: RelayBuffer::default(),
+                    max_byte_length: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut router = PortRouter::default();
+        // Rejected even before port lookup (closed/unknown port).
+        assert_eq!(router.post(A, id(99), bad_len.clone()), [Action::Bad(A)]);
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        assert_eq!(router.post(A, id(1), bad_sum.clone()), [Action::Bad(A)]);
+        let _ = router.arrived_at(B, &[id(2)]);
+        let rel = router.release(B, id(2));
+        let serial = match rel.as_slice() {
+            [Action::Lane(A, p, None, s)] if *p == id(1) => *s,
+            other => panic!("expected Lane teardown from A, got {other:?}"),
+        };
+        assert_eq!(router.lane_left(A, serial), [Action::Released(B, id(2))]);
+        assert_eq!(
+            router.release_done(B, id(2), vec![bad_len]),
+            [Action::Bad(B)]
+        );
+        assert_eq!(
+            router.release_done(B, id(2), vec![bad_sum]),
+            [Action::Bad(B)]
+        );
+        // Valid resizable message completes the release cleanly.
+        let ok = TransferableMessage {
+            array_buffers: vec![TransferredArrayBuffer {
+                data: RelayBuffer::copy_from_slice(&[1, 2]),
+                max_byte_length: Some(64),
+            }],
+            ..Default::default()
+        };
+        assert!(router.release_done(B, id(2), vec![ok]).is_empty());
     }
 }

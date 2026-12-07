@@ -440,6 +440,58 @@ pub struct ChildNavigationAsked<'a> {
     pub has_user_activation: bool,
 }
 
+/// Maximum combined `max_byte_length` (64 MiB) across all resizable
+/// `ArrayBuffer`s in a single cross-process [`TransferableMessage`]. Mirrored
+/// and checked at compile time against
+/// `protocol::renderer::MAX_RESIZABLE_ARRAY_BUFFER_BYTES`.
+pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
+
+/// One transferred `ArrayBuffer` as it crosses to another process (Blink's
+/// `SerializedArrayBufferContents`): its committed bytes, plus
+/// `max_byte_length` when it is user-resizable (`ArrayBuffer.prototype.resizable`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferredArrayBuffer {
+    pub bytes: Vec<u8>,
+    /// `Some(max)` when resizable (`max >= bytes.len()`), `None` when fixed-length.
+    pub max_byte_length: Option<u64>,
+}
+
+impl TransferredArrayBuffer {
+    /// A fixed-length transferred `ArrayBuffer`.
+    pub fn fixed(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            max_byte_length: None,
+        }
+    }
+}
+
+/// Validates that every resizable entry has `max >= bytes.len()` and the
+/// combined `max_byte_length` does not exceed
+/// [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`].
+pub fn resizable_buffers_within_limit(buffers: &[TransferredArrayBuffer]) -> bool {
+    let mut total_max: u64 = 0;
+    for buffer in buffers {
+        let Some(max) = buffer.max_byte_length else {
+            continue;
+        };
+        let Ok(len) = u64::try_from(buffer.bytes.len()) else {
+            return false;
+        };
+        if max < len {
+            return false;
+        }
+        let Some(sum) = total_max.checked_add(max) else {
+            return false;
+        };
+        if sum > MAX_RESIZABLE_ARRAY_BUFFER_BYTES {
+            return false;
+        }
+        total_max = sum;
+    }
+    true
+}
+
 /// A message as it crosses to another process (Blink's
 /// `TransferableMessage`): its serialization, the contents of each
 /// `ArrayBuffer` it transfers (in the order the serialization numbers
@@ -450,7 +502,7 @@ pub struct ChildNavigationAsked<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransferableMessage {
     pub data: Vec<u8>,
-    pub array_buffers: Vec<Vec<u8>>,
+    pub array_buffers: Vec<TransferredArrayBuffer>,
     /// The ports it ships, by the ids their ends have outside this
     /// process (`PortBridge`).
     pub ports: Vec<crate::PortId>,

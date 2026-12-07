@@ -1,7 +1,7 @@
 # RFC 0169：WebIDL 執行環境基礎（Promise rejection、`[SecureContext]`、`BufferSource` 安全性與 `[AllowShared]`／`[AllowResizable]`）
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07
+- 狀態：✅ 已完成：2026-12-07（驗收與測試數字見 `progress.md`）
 - 細節：`details.md`
 
 ## 摘要
@@ -194,25 +194,30 @@ interface Crypto {
    - （已核對 V8 152 `v8-function-callback.h`：`v8::PropertyCallbackInfo::This()` 已由上游移除，故本次 `rusty_v8` 僅綁定上述 buffer API。）
 2. **`crates/bindings` 安全 Buffer Helper（`unsafe` 邊界）**：
    - 遵循 `soundness.md` I10，所有 raw pointer／`AtomicU8` 操作集中在 `crates/bindings` 新增的 `buffer` 模組（`buffer.rs`；`dom_js` 維持 `#![forbid(unsafe_code)]`）：
-     - `classify_array_buffer`／`classify_view`：回傳 `BufferKind { shared: bool, resizable: bool, detached: bool }`；對 `ArrayBufferView` 先看 `view.has_buffer()`，若為 `false`（on-heap `TypedArray`）直接判定為非共享、固定長度、未 detach，**不呼叫 `view.buffer(scope)` 避免 V8 配置**。
-     - `copy_backing_store_bytes(store: &v8::BackingStore, offset: usize, len: usize) -> Option<Vec<u8>>`：先 checked 驗證 `offset + len <= store.byte_length()`；非共享走一般複製，共享走 `AtomicU8::from_ptr(...).load(Ordering::Relaxed)` 逐 byte 複製（絕不建立 `&[u8]` 或 `&[Cell<u8>]`）。
-     - `write_backing_store_bytes(store: &v8::BackingStore, offset: usize, src: &[u8]) -> bool`：先 checked 驗證邊界；非共享寫入 `Cell::set`／`copy_nonoverlapping`，共享走 `AtomicU8::from_ptr(...).store(b, Ordering::Relaxed)`。
+     - `classify_array_buffer`／`classify_view`：回傳 `BufferKind { shared: bool, resizable: bool, detached: bool }`（`classify_array_buffer` 會先處理 `ArrayBufferView::buffer()` 回傳的未轉型 `SharedArrayBuffer`，並以 `buffer.is_resizable_by_user_javascript()` 讓 detached RAB 維持 `resizable: true`）；對 `ArrayBufferView` 先看 `view.has_buffer()`，若為 `false`（on-heap `TypedArray`）直接判定為非共享、固定長度、未 detach，**不呼叫 `view.buffer(scope)` 避免 V8 配置**。另提供 `fixed_unshared_view_byte_length` 供 `InfoFront::uint8_clamped_arg` 在零 `CallbackScope`、零 V8 heap 配置下驗證非空非共享固定長度 view。
+     - `copy_backing_store_bytes(store: &v8::BackingStore, offset: usize, len: usize) -> Option<Vec<u8>>`：先 checked 驗證 `offset + len <= store.byte_length()`（早於 `len == 0` 早退）；非共享透過 `BackingStore::deref` 安全 `Cell::get` 複製，共享走 `AtomicU8::from_ptr(...).load(Ordering::Relaxed)` 逐 byte 複製（絕不建立 `&[u8]` 或 `&[Cell<u8>]`）。
+     - `write_backing_store_bytes(store: &v8::BackingStore, offset: usize, src: &[u8]) -> bool`：先 checked 驗證邊界（早於空 slice 早退）；非共享走安全 `Cell::set`（避免 `copy_nonoverlapping` aliasing 風險，使 `buffer.rs` 的 `unsafe` 完全限定於 `store.is_shared()`），共享走 `AtomicU8::from_ptr(...).store(b, Ordering::Relaxed)`。
+     - `with_view_bytes`（非共享零複製、`NoGc`／`InfoNoGc` 下共享走 atomic 複製）與 `new_resizable_backing_store`（要求 `&v8::Isolate` 強制已進入 isolate 並驗證 `bytes.len() <= max_byte_length`）。
      - 同步更新 `crates/bindings/soundness.md`（對應 V8 `BackingStore::GrowInPlace` 原地單調遞增不搬移保證，以及與既有 C1 一致的 relaxed atomic 假設）。
 3. **WebIDL `BufferSource` 型別與轉換統一（`dom_api` 與 `dom_js`）**：
-   - 沿用 `dom_api` 型別包裝慣例，新增 `BufferFlags { allow_shared: bool, allow_resizable: bool }`（見待決定 `3A`）：
-     - 提供可重用的獨立參數型別：`ArrayBufferArg<const RESIZABLE: bool>`、`ArrayBufferViewArg<const SHARED: bool, const RESIZABLE: bool>`、`BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>`（及可讀別名 `AllowSharedBufferSource`、`AllowSharedUint8Array` 等）。
-     - 在 `dom_js/src/front.rs` 抽出單一共用驗證／複製函式 `check_and_copy_buffer_source` 與 `check_view`，消除 `body_of` 與 `blob_parts_arg` 的重複程式碼。
-   - **既有 6 處輸入全部套用 `BufferFlags { allow_shared: false, allow_resizable: false }`**：
-     - `Blob`、`File`、`Response`、`RequestInit.body`、`Crypto.getRandomValues`、`new ImageData`（＋ `putImageData` 透過 `with_array_bytes` 安全保證絕不收到 SAB-backed `Uint8ClampedArray`）。
+   - 沿用 `dom_api` 型別包裝慣例，新增 `BufferFlags { allow_shared: bool, allow_resizable: bool }`（見已決定事項 `3A-a`）：
+     - 提供可重用的獨立參數型別：`ArrayBufferInput<const RESIZABLE: bool>`、`ArrayBufferViewInput<const SHARED: bool, const RESIZABLE: bool>`、`BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>`（避開既有 `ArrayViewArg` 命名，搭配可讀別名 `ArrayBuffer`、`AllowResizableArrayBuffer`、`ArrayBufferView`、`AllowSharedArrayBufferView`、`AllowResizableArrayBufferView`、`AllowSharedResizableArrayBufferView`、`BufferSource`、`AllowSharedBufferSource`、`AllowResizableBufferSource`、`AllowSharedResizableBufferSource`，並於 `dom_api_macros` 的 `BUFFER_TYPES` 排除出 `not_plain`）。
+     - 在 `dom_js/src/front.rs` 抽出共用驗證／複製函式 `check_buffer_kind`、`check_view`、`copy_view_bytes`、`try_copy_buffer_source`、`copy_array_buffer_arg`、`copy_array_buffer_view_arg`、`copy_buffer_source_arg`，消除 `body_of` 與 `blob_parts_arg` 的重複程式碼。
+   - **既有 6 處輸入全部套用 `BufferFlags::DEFAULT`（`allow_shared: false, allow_resizable: false`）**：
+     - `Blob`、`File`、`Response`、`RequestInit.body`、`Crypto.getRandomValues`、`new ImageData`（＋ `putImageData` 透過 `with_array_bytes` 經 `bindings::with_view_bytes` 安全讀取，且建構期已擋下 SAB-backed `Uint8ClampedArray`）。
      - Union（`BlobPart`、`BodyInit`）：裸 `SharedArrayBuffer` 不匹配 `ArrayBuffer`，依 WebIDL 落回 `USVString`；SAB-backed view、resizable `ArrayBuffer`（含 detached RAB）、RAB／GSAB-backed view **必須匹配後直接丟 `TypeError`**，不可落回 `USVString`。
      - Overload（`ImageData`）：匹配 `Uint8ClampedArray` 後再丟 `TypeError`，不可退回 `(sw, sh)` overload。
      - 錯誤順序（`Crypto.getRandomValues`）：WebIDL 拒絕 SAB／RAB／GSAB（`TypeError`）早於 `TypeMismatchError` 與 `QuotaExceededError`。
-     - `InfoFront::uint8_clamped_arg` 保留 `!array.has_buffer()` 零 scope 快路徑，僅 off-heap 時開 scope 檢查。
-   - **同步更新 `crates/dom_wasm/src/wit.rs`**（若新增 `TypeDesc` 變體，`holdable`、`is_plain`、`wit_type` 同步排除）。
+     - `InfoFront::uint8_clamped_arg`：因 `../third_party/rusty_v8/.gn` 設定 `v8_typed_array_max_size_in_heap = 0`（所有 `TypedArray` 皆從 off-heap 開始），改透過 `bindings::fixed_unshared_view_byte_length` 保留非空非共享固定長度 view 的零 `CallbackScope` 快路徑，僅零長度／共享／resizable 時退回 `Scoped` 檢查（原本規劃只靠 `!array.has_buffer()` 會在 `handlers::an_objects_handle_is_taken_as_it_is` 多建 1 個 scope）。
+   - 三個新參數型別沿用 `TypeDesc::Any`，故 `crates/dom_wasm/src/wit.rs` 已自動排除，無需新增 `TypeDesc` 變體。
 4. **跨行程 `TransferableMessage` 保留 resizable `ArrayBuffer` `max_byte_length`**：
-   - `crates/dom_api/src/engine.rs` 與 `crates/protocol/src/renderer.rs`：將 `TransferableMessage.array_buffers` 的每筆項目擴充攜帶 `max_byte_length: Option<u64>`（`None` 表固定長度，`Some(max)` 表 resizable）。
-   - **Browser 不可信輸入檢查**（見待決定 `3B`）：因 `v8::ArrayBuffer::NewResizableBackingStore` 遇 `byte_length > max_byte_length` 會 `ApiCheck` abort、遇超大 `max_byte_length` 會 `FatalProcessOutOfMemory` 結束行程，`protocol` 的 `check()` 必須強制驗證 `max >= bytes.len()` 且 `max <= MAX_RESIZABLE_ARRAY_BUFFER_BYTES`，接收端配置失敗或超限時不可讓 Browser／目標 renderer 無條件崩潰。
-   - `crates/dom_js/src/serialize.rs`：`into_transferable` 依 `store.is_resizable_by_user_javascript()` 記錄 `Some(store.max_byte_length())`；`from_transferable` 遇 `Some(max)` 時改用 `v8::ArrayBuffer::new_resizable_backing_store(len, max)` 並寫入 bytes。
+   - `crates/dom_api/src/engine.rs` 與 `crates/protocol/src/renderer.rs`：將 `TransferableMessage.array_buffers` 的每筆項目改為 `TransferredArrayBuffer`，攜帶 `max_byte_length: Option<u64>`（`None` 表固定長度，`Some(max)` 表 resizable）。
+   - **Browser 不可信輸入檢查與正常超限降級（見已決定事項 `3B-a`）**：因 `v8::ArrayBuffer::NewResizableBackingStore` 遇 `byte_length > max_byte_length` 會 `ApiCheck` abort、且傳入 `isolate = nullptr` 在頁配置失敗時會於 `backing-store.cc` 觸發空指標解參考或 `FatalProcessOutOfMemory`：
+     - `protocol::renderer` 與 `dom_api::engine` 定義 `MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20`（64 MiB，對齊 `PORT_QUEUE_LIMIT` 與 `REGION_LIMIT`，`port_bridge.rs` 附編譯期 `assert!` 對齊）。
+     - 正常 sender 打包跨行程訊息時，若單則訊息內所有 resizable buffer 的 `max_byte_length` 總和超過上限，清空 `data`／`array_buffers` 並設 `locked_to_agent_cluster = true`（保留已 export 的 `ports`），讓接收端依既有路徑派發 `messageerror`（不誤殺正常 renderer；同行程走 zero-copy 不受此限）。
+     - Browser 在 `PostPortMessage`、`PortReleaseDone`、`RouteMessageEvent` 三處統一呼叫 `TransferableMessage::check()`，驗證每筆 `max >= bytes.len()` 且總和 `<= MAX_RESIZABLE_ARRAY_BUFFER_BYTES`（`checked_add`），違反一律判 `BadMessage`。
+     - `TransferableMessage::size()` 維持計算實際佔用的 Browser 記憶體（`RelayBuffer::len()`），不虛計未 commit 的 `max_byte_length`。
+   - `crates/dom_js/src/serialize.rs`：`into_transferable` 依 `store.is_resizable_by_user_javascript()` 記錄 `Some(store.max_byte_length())`（`Pending` 直接透傳不碰 V8）；`from_transferable` 先存為 `TransferredBuffer::Pending` 保留原始 bytes 與 `max_byte_length`，將 `bindings::new_resizable_backing_store` 延後至已進入 `v8::Isolate` 的 `deserialize_message`（避免在 bridge／IO 執行緒無 `IsolateGroup::current()` 且未消費訊息不預留 VA），呼叫前防禦性再驗 `max >= len`、`usize::try_from(max)` 與總和上限，不符回 `None` → `messageerror`。
 
 ### 測試
 
@@ -253,7 +258,7 @@ interface Crypto {
 
 - **為什麼改 `rusty_v8` glue 而不停留在現有 `BackingStore` API？（決定 `1-b`）**
   - 現有 `BackingStore::is_resizable_by_user_javascript()` 在 detached RAB 上誤回 `false`；而 `rusty_v8` 的 `machopo-release.yml` 有 `sccache`，只改 `src/binding.cc` 公開 API glue 不會重編整個 V8，且能同版解鎖 `NewResizableBackingStore` 與 `CopyContents(size_t)`。
-  - 不改 `v8` submodule 是為了避免打掉 `sccache` 與增加升級 V8 負擔。
+  - 不改 `v8` submodule 是為了守住 `wusyong/v8` fork 的最小邊界（僅放外界無法實作的 unified heap GC marking），避免升級 V8 時增加內部 API 的 rebase 負擔。
 - **為什麼不在此 RFC 一併實作 `TextEncoder`／`TextDecoder`？（決定 `2-a`）**
   - 單做 `TextEncoder` 不做 `TextDecoder` 會留下半套 Encoding API；兩個都做則引入串流解碼、BOM、多語系編碼表等無關複雜度，拆成獨立小 RFC 更乾淨。
 - **為什麼不為 secure／insecure 各建一份 `v8::FunctionTemplate`？**
@@ -283,18 +288,12 @@ interface Crypto {
 - **2026-12-07 — `2B-a`（`dom_js` per-context `[SecureContext]` 成員按需安裝）**：base `FunctionTemplate` 維持單一實例不含 `member.secure_context` 成員；於首次實例化 `interface_function`、`boilerplate`（含 `parent` 鏈）與 `namespace_object` 時按需安裝，`#[global]` 於 `conditional_features::install` 立即安裝，以 `v8::Private` 標記避免重複安裝與 `delete` 後復活（不留 Rust per-context map 洩漏），並於 `create_window_reusing` 由 `false → true` 時補裝；`interface.secure_context` 由 `templates::install` 條件掛載 lazy property。對齊 Blink `V8PerContextData::ConstructorForTypeSlowCase` ＋ `InstallConditionalFeatures`。不選 `2B-b`（每次建安全 realm 皆 eager 實例化所有含條件成員之 interface）。
 - **2026-12-07 — `2C-b`（同 `StorageKey` `SharedWorker` 安全狀態納入 `WorkerOptionsKey`）**：經複查 Chromium `shared_worker_service_impl.cc`，`SharedWorkerServiceImpl` 是在配對既有 `(storage_key, url, name)` 後檢查 `creation_context_type` 不符時呼叫 `client->OnScriptLoadFailed()` 派發 plain `Event("error")`，與 HTML 規範一致（修正草稿原本傾向 `2C-a` 的誤判）。不選 `2C-a`（納入 `SharedWorkerKey` 產生同名影子 worker）。
 - **2026-12-07 — `2D-a`（只放 `CommitNavigation.is_secure_context`，不改 `FrameReplicationState`）**：Browser 擁有權威 `FrameTree` 與 `PolicyContainer`，對齊既有的 `cross_origin_isolated` 與 `origin_agent_cluster` 維持單一真相來源（Chromium 保留 `FrameReplicationState` 欄位源於早期 Blink 單行程祖先走訪遺留，現代仍以 Browser `PolicyContainerPolicies::is_web_secure_context` 為權威）；DevTools 改以共用 `site` helper 搭配 `(url, is_secure_context, local_parent_type)` 推導 4 種 `Page.SecureContextType` 字串。不選 `2D-b`（額外複製未使用的遠端欄位）。
+- **2026-12-07 — `3A-a`（`dom_api` 緩衝區 const-generic 型別包裝）**：新增 `BufferFlags { allow_shared: bool, allow_resizable: bool }` 與 const-generic `ArgType` 包裝（`ArrayBufferInput<const RESIZABLE: bool>`、`ArrayBufferViewInput<const SHARED: bool, const RESIZABLE: bool>`、`BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>`，避開既有 `ArrayViewArg` 命名）及可讀 WebIDL 別名，經由共用 `Front` 方法與 `dom_js` 單一轉換 helper 實作。不選 `3A-b`（每種組合各自寫 `struct` 與 `Front` 方法）。
+- **2026-12-07 — `3B-a`（跨行程 resizable `ArrayBuffer` 64 MiB 總和上限，不動 `v8` fork）**：`protocol::renderer` 定義 `MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20`（64 MiB，對齊 `PORT_QUEUE_LIMIT` 與 `REGION_LIMIT`；WPT 僅用 1 KiB）。同行程 transfer 走 zero-copy 不受此限；跨行程正常 sender 超過總和上限時清掉 `data`／`array_buffers` 並設 `locked_to_agent_cluster = true`，讓接收端依既有路徑派發 `messageerror`（不誤殺正常 renderer）；Browser 在 `PostPortMessage`、`PortReleaseDone`、`PostMessage` 三處呼叫 `TransferableMessage::check()`，任一 `max < len` 或總和超限一律判 `BadMessage`（擋掉大量 0-byte 假大 `max_byte_length` 放大攻擊）；接收端將 `new_resizable_backing_store` 延後至已進入 `v8::Isolate` 的 `deserialize_message` 並防禦性再驗一次。不選 `3B-b`（僅驗 `u32::MAX` 貼近 Chrome），亦不為此修改 `wusyong/v8` fork（改 fork 仍無法省去 IPC 防 DoS 上限，且 `v8` 152 的 `NewResizableBackingStore` `isolate == nullptr` 空指標解參考 bug 先記為上游回報候選）。
 
 ## 待決定
 
-每段開始前逐條確認該段選項（第 1、2 段已全部確認）：
-
-### 第 3 段（`rusty_v8` 與 `BufferSource`）
-- **`3A`：`dom_api` 緩衝區型別設計**
-  - `3A-a`（2026-12-07 的看法：傾向採用）：使用 `const SHARED: bool, const RESIZABLE: bool` 泛型型別＋語意別名（`BufferSourceArg<const SHARED: bool, const RESIZABLE: bool>`、`AllowSharedBufferSource` 等），搭配共用 `BufferFlags` 傳入 `Front`／`dom_js` 單一轉換函式。
-  - `3A-b`：為每種組合各自寫獨立 `struct` 與 `Front` 方法。
-- **`3B`：跨行程 resizable `ArrayBuffer` 的 `max_byte_length` 上限與超限處理**
-  - `3B-a`（2026-12-07 的看法：傾向採用）：在 `protocol` 定義明確常數上限（對齊既有單則 port 訊息／renderer 記憶體上限，例如檢查 `max >= len` 且 `max <= MAX_RESIZABLE_ARRAY_BUFFER_BYTES`，實作前核對 WPT `structured-clone/shared.html` 用到的最大值與 Windows AppContainer 虛擬位址限制）；違反 `max < len` 視為 `BadMessage`，超過上限則依 port router 規則拒絕或以 `messageerror` 失敗，避免目標行程 `FatalProcessOutOfMemory`。
-  - `3B-b`：僅檢查 `max >= len && max <= u32::MAX`（在 Windows 記憶體受限環境仍有 OOM 風險）。
+無（第 1、2、3 段已全部確認）。
 
 ## 之後的可能
 
