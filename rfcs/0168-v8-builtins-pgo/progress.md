@@ -6,9 +6,9 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. 不開 sandbox，套 Google 的 profile | 進行中 | |
-| 2. 剩下的一半 builtin | 第 1 段量完再決定 | |
-| 3. 其他平台的 prebuilt | 還沒開始 | |
+| 1. 不開 sandbox，套 Google 的 profile | 量過，不採用 | 2026-12-07 |
+| 2. 剩下的一半 builtin | 不做 | |
+| 3. 其他平台的 prebuilt | 不做 | |
 
 ## 驗收
 
@@ -34,3 +34,7 @@
   - renderer main thread 的樣本裡，自己的時間在 builtin 的至少 7.8%（20 個 suite 合計約 60 ms）。
   - 其中三分之二在這次對不上、沒有拿到 profile 的 builtin：`LoadICGenericBaseline`（1.6%）、`KeyedLoadIC_Megamorphic`（1.0%）、`LoadIC_Megamorphic`（0.6%）、`KeyedStoreIC_Megamorphic`、`KeyedLoadIC`、`StoreIC`。拿到 profile 的只佔樣本的約 2.6%（約 20 ms），最多的是 `CallFunction_*` 和 `BaselineOutOfLinePrologue`。
   - 所以這一段能動的時間本來就只有約 20 ms，量到的合計 −5.2 ms（幾何平均 −0.3%）和雜訊分不開：其中 2.7 ms 是 TodoMVC-jQuery 一個 suite 的，它三輪的範圍是 102.4–109.4 對 106.1–110.7。
+
+### 收尾（2026-12-07）
+
+使用者決定這份 RFC 到此為止。量測用的東西都還原了：V8 的 build 目錄重新照沒有 profile 的設定編過（`mksnapshot` 的指令裡沒有 `--turbo-profiling-input`），`../third_party/rusty_v8_artifacts` 的 archive 和量測前的 sha256 相同；兩份暫時的 artifact 和兩個 target 目錄刪掉了。rusty_v8 的 fork 沒有修改，machopo 只有這份 RFC 的文件。過濾 profile 的做法：拿 `mksnapshot` 帶 `--warn-about-builtin-profile-data` 跑一次列出的 builtin，把 profile 裡它們的 `builtin_hash`、`block_hint`、`block`、`block_count` 各行拿掉，`builtin_count` 留著。

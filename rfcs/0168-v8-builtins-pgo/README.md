@@ -1,13 +1,13 @@
 # RFC 0168：V8 builtins 的 PGO
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07
+- 狀態：❌ 否決：2026-12-07（第 1 段量過，Speedometer 上看不出差別；使用者決定收掉，「已決定的事項」第 6 條。fork 和 machopo 的程式都沒有改）
 - 細節：無（還沒有需要分出去的）
 - 進度：`progress.md`
 
 ## 摘要
 
-machopo 連結的 V8 沒有用任何 profile 編。這份 RFC 只做其中一種：**builtins 的 PGO**，也就是 V8 在產生 builtin（inline cache、字串和 regexp 的 builtin、解譯器的 handler）時照 profile 排基本區塊、決定分支的方向、排 builtin 之間的順序。做法照 Chrome：build 的時候把一份 profile 交給 `mksnapshot`。第一段用 Google 照 V8 版本公開的 profile，套在現在的設定（sandbox 沒開）上，對得上的 builtin 約四分之三；量了再決定留不留、剩下的怎麼補。
+machopo 連結的 V8 沒有用任何 profile 編。這份 RFC 只做其中一種：**builtins 的 PGO**，也就是 V8 在產生 builtin（inline cache、字串和 regexp 的 builtin、解譯器的 handler）時照 profile 排基本區塊、決定分支的方向、排 builtin 之間的順序。做法照 Chrome：build 的時候把一份 profile 交給 `mksnapshot`。第一段用 Google 照 V8 版本公開的 profile，套在現在的設定（sandbox 沒開）上，對得上的 builtin 約四分之三。**量到的結果是 Speedometer 上看不出差別（幾何平均 −0.3%，沒有一個 suite 兩邊的範圍分開），這份 RFC 到第一段為止，沒有採用**；數字在 `progress.md`。下面各節是開始時的設計，留著給之後想走同一條路的人。
 
 ## 動機
 
@@ -50,7 +50,7 @@ build 上和 Chrome 的差別查到三項：
 
 - GN 參數 `v8_builtins_profiling_log_file` 指到 profile 檔時，`mksnapshot` 多帶 `--turbo-profiling-input <檔案>` 和 `--reorder-builtins`。只有 `mksnapshot` 的輸出（`embedded.S`、`snapshot.cc`）會變，V8 的 C++ 不用重編，所以換 profile 之後的重編是幾分鐘，不是整個 V8 的 40 分鐘。
 - profile 的內容是每個 builtin 一筆圖的雜湊（`builtin_hash`）、執行次數、每個分支的方向和每個區塊的次數。`mksnapshot` 產生一個 builtin 時比雜湊，不一樣就不套用那一個 builtin 的 profile。
-- V8 的 `BUILD.gn` 固定帶 `--abort-on-bad-builtin-profile-data`：有任何一個 builtin 對不上，build 就失敗。要容許部分對不上，得把它換成 `--warn-about-builtin-profile-data`（fork 裡一行 `machopo:` 的修改）。
+- V8 的 `BUILD.gn` 固定帶 `--abort-on-bad-builtin-profile-data`：有任何一個 builtin 對不上，build 就失敗。換成 `--warn-about-builtin-profile-data` 可以容許部分對不上，但有任何一個對不上時 V8 會把 builtin 的重新排序整個關掉；所以實際做的是先把 profile 裡對不上的 builtin 濾掉（「已決定的事項」第 5 條），V8 不用改。
 - 不指定檔案時，V8 只在 `v8_enable_builtins_optimization` 打開、而且 pointer compression、external code space 和 **sandbox 都開**的 x64／arm64 build 上，自己去找 `tools/builtins-pgo/profiles/x64.profile`。x64 的 profile 可以套在 arm64 上；在 Windows 上編的要用另一份（`x64-rl.profile`，編譯器求值的順序不同，圖的雜湊不一樣）。
 
 ### Google 的 profile
@@ -120,6 +120,7 @@ V8 的 `.gitignore` 不收 `tools/builtins-pgo/profiles/` 底下的檔案。兩�
 
 - **Chromium**：官方 build（`is_official_build`）預設 `chrome_pgo_phase = 2`，C++ 用 Clang 的 profile（訓練的負載是 Speedometer 3、JetStream 3、system_health、MotionMark），V8 的 builtin 用另一份 profile（JetStream 訓練，照 V8 版本放在 bucket，`gclient` 的 hook 下載）。兩套各自獨立。照做的是 builtin 這一套的用法；不照做的是 C++ 那一套（這份不做）。
 - **V8 自己的說明**（`BUILD.gn` 的註解）：自己訓練的五個步驟——用 `v8_enable_builtins_profiling` 編、帶 `--turbo-profiling-output` 跑負載、`get_hints.py` 轉成 hint、需要的話 `combine_hints.py` 合併幾個負載、用 `v8_builtins_profiling_log_file` 再編一次。選項 C 就是這五步。
+- **RFC 0086**（2026-11-06 否決）：machopo 的 Rust 和 V8 的 C++ 照 Chrome 的 official build 加 PGO，那時把 builtins 的 PGO 列在範圍外（以為一定要開 sandbox）。這份補上的是那一塊：不開 sandbox 也能套一部分，量過沒有效果。
 - **rusty_v8（上游）、Deno、Node.js**：就我查到的 GN 設定，都沒有打開 builtins 的 PGO（`v8_enable_builtins_optimization` 只在 `build_with_chromium` 時預設打開）。沒有另外查證它們各自的 build。
 
 ## 已決定的事項
@@ -130,12 +131,15 @@ V8 的 `.gitignore` 不收 `tools/builtins-pgo/profiles/` 底下的檔案。兩�
 2. **第 1 段做選項 B：不開 sandbox，套 Google 的 profile。** 不選 A：要先做完 V8 的 sandbox，而且和 PGO 一起量分不出各自的影響。不先選 C：多一個訓練流程和一份要跟著 V8 重新訓練的檔案，先用幾乎不花成本的 B 確認這個方向值多少。剩下的一半 builtin 怎麼補，第 1 段量完再決定。
 3. **profile 檔放進 rusty_v8 的 fork。** 不選 build 時下載：build 會多一個對外的請求，而且哪一份 profile 配哪一個 commit 不是由 repo 決定的。
 4. **第 1 段做完量 Speedometer 的前後比較**（使用者同意）。
+5. **profile 先過濾，不改 V8**（實作時發現、自己選的，量完一併告訴使用者）：V8 在任何一個 builtin 的 profile 對不上時把重新排序整個關掉，所以不把 abort 換成警告，改成把 profile 裡對不上的 202 個 builtin 的 hash、分支方向和區塊次數拿掉。V8 一行都不用改，排序保留，build 原本「對不上就失敗」的檢查也還在。
+6. **這份 RFC 到此為止，第 1 段不留**（使用者決定）。量到的：20 個 suite 合計 760.2 → 755.0 ms，幾何平均 −0.3%，沒有一個 suite 兩邊三輪的範圍是分開的。原因：main thread 的時間在 builtin 的約 60 ms（下限），三分之二在沒拿到 profile 的 inline cache，拿到的只有約 20 ms。不接著做自己訓練的 profile（選項 C）：能動的也只有那約 60 ms，換來一個訓練流程和一份每次升級 V8 都要重新訓練的檔案。沒有任何東西進 fork 或 machopo 的程式。
 
 ## 待決定
 
-1. **剩下的一半 builtin 怎麼補**（自己訓練，或等 sandbox）：第 1 段量完再決定。
-2. **JS 的時間有多少在 builtin 裡**：現有的取樣把 JS 函式和它呼叫的 builtin 都算成「JS」，沒有分解譯器、builtin、各層 JIT。分出來才知道 builtins 的 PGO 的上限。要重新取樣一次（Speedometer，要使用者同意）；也可以不先分，直接量第 1 段的前後。
-3. **開了 sandbox 之後 Google 的 profile 對得上幾個**：fork 的 GN 設定可能讓一部分 builtin 還是對不上。只有編一份開 sandbox 的 `mksnapshot` 才知道（不用改 machopo，但要完整編一次 V8）。只在考慮選項 A 時需要回答。
+無。沒有回答的兩個問題留給之後：
+
+- 自己訓練、涵蓋全部 builtin 的 profile 值多少，沒有量（估計是整體 0.5% 到 1% 的量級，是從取樣推的）。
+- 開了 sandbox 之後 Google 的 profile 對得上幾個：fork 的 GN 設定可能讓一部分還是對不上。做 sandbox 的時候順便看。
 
 ## 之後的可能
 
