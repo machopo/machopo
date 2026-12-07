@@ -1,13 +1,14 @@
 # RFC 0167 的進度：box layout 的效能
 
-開始日期：2026-12-07
+開始日期：2026-12-07。
+完成日期：2026-12-07（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. scrollable overflow 存在 fragment 上 | ✅ | 2026-12-07 |
-| 2. 建 fragment 和釋放盒子 | ✅ | 2026-12-07 |
+| 1. scrollable overflow 存在 fragment 上 | ✅（留） | 2026-12-07 |
+| 2. 建 fragment 和釋放盒子 | ✅（留） | 2026-12-07 |
 | 3. `lay_out_box` 的小事 | 不採用（程式還原，測試留著） | 2026-12-07 |
 | 4. SVG 的子樹 | 不採用（做完量過，程式還原；做過的那一版是 `f6af2a4f`） | 2026-12-07 |
 | 5. 巢狀的 flexbox | 不採用（做過一版，沒有 commit） | 2026-12-07 |
@@ -23,6 +24,8 @@
 | range 的 thumb 在它的值的位置上，只沿著 track 移動 | `cargo test -p layout --test it form_controls::a_ranges_thumb_is_at_its_value_along_the_track`；`cargo test -p paint --test it theme::` |
 
 ## 做過的檢查
+
+照做的順序，一段一節。mutation test 的 spec（`mutants-1.toml` 到 `mutants-4.toml`）在 git 的歷史裡，結果記在各節。
 
 ### 開始前的基準（2026-12-07）
 
@@ -228,4 +231,41 @@ Chrome 的照同樣的方式分：NewsSite-Next 是排版 11.7、建和拆 layou
 - Stockcharts 差的就是 SVG（6.8 對 2.1）。
 - NewsSite 兩個 suite，Chrome 自己也花 10–15 ms 排版；machopo 多的 1.5 和 3.4 ms，比第 5 段量到的「巢狀 flexbox 重複量大小」的上限（4.7 和 3.2 ms）小或差不多。Chrome 的 min/max sizes 只有 0.8 和 0.5 ms。NewsSite 的排版樣本有六成在 6 到 8 層深的 flexbox 裡。
 - 建 box tree 兩個 NewsSite 合計 5.0 ms，Chrome 的建和拆 layout tree 是 3.5 ms（Chrome 的分法是照函式名猜的，只能當大概）：差距不在這裡。
+
+### 整份做完時（2026-12-07）
+
+`ee4f24c0`（留下第 1、2 段；第 3、4、5 段的程式都還原了）。Linux x86_64（Fedora 45），`rust-toolchain.toml` 釘的 toolchain：`cargo fmt --check` 乾淨；`cargo clippy --workspace --all-targets -- -D warnings` 乾淨；`cargo test --workspace` 63 個 binary、6446 個測試通過，0 個失敗；`sanity.py` 的七項都過。
+
+**整套 Speedometer**（`bench.py speedometer`，各 10 個 iteration，Chrome for Testing 152.0.7977.82）：20 個 suite 合計 machopo 763.8 ms、Chrome 672.4 ms，比值的幾何平均 1.163（開始前 767.9 對 665.9，1.171）。這份每一段量的五個 suite：
+
+| Suite | 開始前 | 做完 | Chrome | 比值 |
+| --- | ---: | ---: | ---: | ---: |
+| NewsSite-Next | 67.2 | 65.8 | 65.0 | 1.01 |
+| NewsSite-Nuxt | 56.5 | 54.0 | 49.4 | 1.09 |
+| React-Stockcharts-SVG | 75.0 | 74.7 | 61.4 | 1.21 |
+| TodoMVC-Svelte-Complex-DOM | 14.3 | 14.3 | 10.0 | 1.43 |
+| Perf-Dashboard | 47.1 | 47.8 | 45.7 | 1.05 |
+
+**兩邊照種類取樣**（`bench.py speedometer --sample --iterations 5`；Chrome 那一側是同一天開始前取樣的 Chromium 的比例乘上這次 Chrome for Testing 的時間）：
+
+| 種類 | machopo | Chrome | 差 | 開始前的差 |
+| --- | ---: | ---: | ---: | ---: |
+| JS | 305.4 | 245.8 | +59.6 | +63 |
+| DOM | 107.9 | 72.6 | +35.3 | +33 |
+| bindings | 23.9 | 6.5 | +17.4 | |
+| GC | 31.7 | 14.8 | +16.9 | |
+| paint | 54.7 | 38.5 | +16.2 | |
+| box layout | 64.7 | 57.5 | +7.2 | +15.2 |
+| HTML parse | 16.0 | 14.3 | +1.7 | |
+| 文字 | 44.0 | 44.1 | −0.1 | |
+| style | 58.3 | 60.7 | −2.4 | |
+| V8 API | 14.3 | 19.4 | −5.0 | |
+
+box layout 是 72.0 → 64.7 ms（Chrome 56.8 和 57.5），差從 +15.2 降到 +7.2。照 suite：NewsSite-Next 18.6 → 16.3（差 +1.4）、NewsSite-Nuxt 15.2 → 12.4（+2.3）、React-Stockcharts-SVG 7.8 → 8.2（+5.2）、TodoMVC-Svelte-Complex-DOM 2.3 → 1.9（+0.9）、TodoMVC-Preact-Complex-DOM 1.9 → 1.6（+0.8）；其他 15 個各 0.2 到 4.7 ms，合計比 Chrome 少。上一節的「20 個 suite 合計差 11.7 ms」是五個 suite 的新樣本和其他 15 個開始前的樣本混著算的，以這裡的為準。
+
+這兩段動到的函式（20 個 suite 合計，ms）：`extend_overflow` 8.3 → 0，問 scrollable overflow 的（`scrollable_overflow`，現在讀一層）1.8；`BoxTree::release` 連同它底下的 5.1 → 4.3；`BoxTree::fragment`（照同樣的算法，配置和搬動算給它）5.2 → 5.5：它少了暫時的陣列，多了算每個 fragment 伸到哪裡，取樣裡分不開。machopo 最多的函式：taffy 的 `compute_flexbox_layout` 6.1、`BoxTree::fragment` 5.5、`BoxTree::release` 4.0、`lay_out_box` 3.0、taffy 的 block `compute_inner` 2.8、`SourceNode::lay_out`（SVG）2.2、`set_content` 2.2、`walk_element` 2.0。
+
+**box layout 少的 7.3 ms 有一半搬到別的類**：`renderer` 的 `scroll::container_nodes`（每次 layout 之後走整棵 fragment tree 找捲動容器，取樣算在「other」）自己的時間從約 1.9 變成 5.8 ms，「other」一類 37.2 → 40.8。原本 `extend_overflow` 先把每個捲動容器底下走過，`container_nodes` 走到時 fragment 已經在 cache 裡；現在它是第一個碰每個 fragment 的，讀記憶體的成本算到它頭上（從樣本搬動的樣子推測的，沒有另外證實）。照 suite 看：NewsSite 兩個 suite 這兩個函式的樣本合計從 263、253 降到 65、68（巢狀的捲動容器底下原本重複走）；Complex-DOM 的幾個 suite 合計前後差不多（例如 Svelte 21 → 19、Preact 23 → 16、Lit 13 → 10），只是從一個函式搬到另一個。所以第 1 段淨省的約 4 ms，和整套的合計（767.8 → 763.8）對得上，集中在 NewsSite。剩下的這 5.8 ms 是「找捲動容器仍走整棵」：`README.md` 的「之後的可能」。
+
+`docs/performance-gaps.md` 照這次的結果改寫了「整體」「各類」「每個 suite」和 box layout 的部分。
 

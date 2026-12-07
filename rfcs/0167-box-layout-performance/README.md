@@ -1,13 +1,13 @@
 # RFC 0167：box layout 的效能
 
 - 開始日期：2026-12-07
-- 狀態：🚧 已排程：2026-12-07（第 1、2 段做完，第 3、4、5 段不採用；剩收尾）
+- 狀態：✅ 已完成：2026-12-07
 - 細節：無（還沒有需要分出去的）
 - 進度：`progress.md`
 
 ## 摘要
 
-Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15）。差距不是平均分散的：三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段看：scrollable overflow 存在 fragment 上、不每次重走（做了）；建 fragment 和釋放盒子時少複製、少動計數（做了）；`lay_out_box` 裡每個盒子都付的幾件小事（量不到，不採用）；巢狀的 flexbox 重複量了幾次（做過一版，效益不夠換它帶來的維護負擔，不採用）；SVG 的子樹重排時沿用沒變的部分（做完量到一個 suite 的 3.4%，不夠換多出來的機制，不採用）。每一段開始前只決定那一段的事。
+開始時 Speedometer 上 box layout 一類是 machopo 72 ms、Chrome 57 ms（+15），三個 suite（NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG）佔了 +14，而且集中在少數幾個函式。這份 RFC 照取樣找到的五處一段一段看，每一段做完量了再決定留不留。留下兩處：scrollable overflow 存在 fragment 上、不每次重走（NewsSite 兩個 suite 快 3% 到 4%）；建 fragment 和釋放盒子時少配置、少動別的 thread 也動的計數（Speedometer 上分不出來，blink-perf 釋放盒子的兩頁快 15% 和 6%）。另外三處量過之後沒有採用：`lay_out_box` 裡每個盒子都付的小事（量不到）；巢狀的 flexbox 重複量大小（做過一版，NewsSite 快 2% 到 4%，但要多一條跟著 taffy 內部行為維護的規則）；SVG 的子樹重排時沿用沒變的部分（做完量到一個 suite 的 3.4%，不夠換多出來的機制）。做完後 box layout 是 64.7 對 Chrome 的 57.5 ms（+7.2；開始時 +15.2；少的 7 ms 裡約一半搬到了 layout 之後找捲動容器的走訪上，整套 Speedometer 淨省約 4 ms），剩下的差距都在這兩處（巢狀的 flexbox 和 SVG），要從底層改才拿得到，留給之後（「之後的可能」）。
 
 ## 動機
 
@@ -52,7 +52,7 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 - 換掉 taffy，或重寫它的演算法；對它的 fork 的修改要盡量小。
 - 寬度改成定點數。
 
-要解決的 `docs/limitations.md` 裡的限制：「CSS 和 layout」的「文件大小和捲動容器的 scrollable overflow 每次 layout 都走過整棵 fragment tree」（第 1 段；做完後那一條改寫成還留著的部分：找捲動容器的那一趟仍走整棵）。
+要解決的 `docs/limitations.md` 裡的限制：「CSS 和 layout」的「文件大小和捲動容器的 scrollable overflow 每次 layout 都走過整棵 fragment tree」（第 1 段；那一條改寫成還留著的部分：找捲動容器的那一趟仍走整棵）。
 
 ## 設計概要
 
@@ -65,7 +65,7 @@ machopo 最多的函式（自己的時間）：`extend_overflow` 8.3、taffy 的
 
 ## 詳細設計
 
-每一段開始前才決定那一段的事；這裡寫的是每一段要回答的問題和目前看到的選項。
+每一段開始前才決定那一段的事。留下的兩段（第 1、2 段）寫的是最後的設計和當時的選項；沒有採用的三段留著量到的數字和做過的那一版，之後要再做時不用從頭查。
 
 ### 第 1 段：scrollable overflow 存在 fragment 上
 
@@ -151,27 +151,28 @@ flexbox「會給 item 高度」：row 裡是自己的 `height` 不是長度的 i
 ### 測試
 
 - 第 1 段是快取：debug build 的交叉檢查（存的值對現在的走法），加進 `docs/testing.md` 的清單；每種會讓內容伸出去或被裁掉的情況（裁切、layout containment、fixed、out-of-flow、行、空的盒子、`rtl`）要有走到的測試，跑 mutation test。
-- 其餘各段不改行為：既有的 `layout`、`paint`、`renderer` 測試、reftest、相關的 WPT 目錄（`css/css-overflow`、`css/cssom-view`、`css/css-flexbox`、`svg`）要一直通過。
+- 第 2 段不改行為：既有的 `layout`、`paint`、`renderer` 測試、reftest、相關的 WPT 目錄（`css/css-overflow`、`css/cssom-view`、`css/css-flexbox`、`css/css-position`、`css/css-tables`）一直通過；mutation test 找到三個原本沒有測試守的行為，各補了測試。
+- 沒有採用的第 3 段留下一個測試（range 的 thumb 的位置直接從 fragment 讀）。
 - 量測：「已決定的事項」第 3 條。
 
 ### 分階段
 
-1. scrollable overflow 存在 fragment 上。
-2. 建 fragment 和釋放盒子。
-3. `lay_out_box` 的小事：不採用。
-4. SVG 的子樹：做完量了，不採用（已決定的事項第 8 條）。
-5. 巢狀的 flexbox：不採用。
+1. scrollable overflow 存在 fragment 上：留。
+2. 建 fragment 和釋放盒子：留。
+3. `lay_out_box` 的小事：不採用（已決定的事項第 7 條）。
+4. SVG 的子樹：做完量了，不採用（第 8 條）。
+5. 巢狀的 flexbox：做過一版，不採用（第 7 條）。
 
-每一段做完可以單獨 merge。順序照「原因清楚、範圍小」排，可能要動第三方 fork 的排在最後。
+順序照「原因清楚、範圍小」排，可能要動第三方 fork 的排在最後；第 5 段實際上先於第 4 段做。
 
 ## 缺點
 
 - 每個 fragment 多一個欄位，建 fragment 時多算一次（原本沒有人問的 fragment 也算）。
-- 五處加起來最多約 +15 ms 裡的十來 ms；JS（+63）和 DOM（+33）的差距更大，這份排在前面是因為原因集中、範圍清楚。
+- 留下的兩段在 Speedometer 上量得到的只有第 1 段；box layout 剩下的差距（巢狀的 flexbox 和 SVG）這份沒有解決。JS 和 DOM 的差距更大，這份排在前面是因為原因集中、範圍清楚。
 
 ## 理由和其他做法
 
-- **只做 `extend_overflow`**：一個函式就是差距的一半，做完這一類剩 +7 左右。其餘四處列在裡面是因為取樣已經指到函式，但每一段都可以在開始前決定不做。
+- **只做 `extend_overflow`**：一個函式就是差距的一半，做完這一類剩 +7 左右。其餘四處列在裡面是因為取樣已經指到函式，但每一段都可以在開始前決定不做。結果留下的就是它和第 2 段。
 - **先做 DOM**：差距是兩倍，也集中在幾個函式；但動的是 `dom` 的資料結構，和 GC 的配置連在一起。排在這份之後。
 
 ## 先例
@@ -188,11 +189,11 @@ Chromium（2026-12-04 的 `main`）：
 2. （2026-12-07）第 1 段選 A：建 fragment 時把「連同不裁切的內容伸到哪裡」算好、存成欄位（Blink 的做法）。不選「用到才算、記在 fragment 上」（B）：要在跨 thread 共用的不可變資料上放一個執行時才填的格子，第一次問還是整棵走一遍。不選「fragment 不動、三個呼叫的地方各自快取」（C）：三份快取各要知道什麼時候作廢，巢狀 scroller 重複走的問題還在。加法順序和原本不同造成的差，照第 1 段寫的確認。
 3. （2026-12-07）量測：每一段做完量 Speedometer 的 NewsSite-Next、NewsSite-Nuxt、React-Stockcharts-SVG、TodoMVC-Svelte-Complex-DOM、Perf-Dashboard（`bench.py speedometer --suites … --against 前一步`）；開始前和整份做完各量一次整套。blink-perf `layout/` 的頁在第 1 段開始前挑，挑了哪幾頁記在 `progress.md`。數字記在 `progress.md`。
 4. （2026-12-07）巢狀的 flexbox 排到最後一段，到那時量了次數再決定怎麼做：它是五處裡唯一可能要改 taffy 的 fork 的，其餘四處都在 machopo 自己的程式裡，先做完。草稿原本把它排在第 2 段（照估計的效益）。
-
 5. （2026-12-07）巢狀的 flexbox 選 A：在 machopo 這一側，量大小時不看可用高度的盒子用同一個可用高度去查快取，不改 taffy 的 fork。不選「改 taffy，量 item 時不把可用高度傳下去」（B）：一樣要知道盒子看不看可用高度，而那只有 machopo 知道，fork 上多一個不好送上游的修改。不選「改 taffy，min-content 和 max-content 一趟算完」（C）：要動三個演算法的介面。先於 SVG 做：量到的上限比較大（NewsSite 兩個 suite 各約 −6% 到 −7%）。
 6. （2026-12-07）SVG 的子樹選 A：重抓照舊，重排時沿用和上一次相等的子樹，排在巢狀的 flexbox 之後做。不選「再加上只重抓變了的元素」（B）：要 DOM 那一側的 dirty 資訊，範圍大得多，多省的上限約 2 ms。把 SVG 元素做成各自的盒子留給另一份 RFC。排好的 SVG 節點改成共用（`Arc`）：沒變的子樹要被新舊兩棵結果共用，和 box fragment 沿用子節點是同一種情況。
 7. （2026-12-07）第 3 段和第 5 段不採用，直接做第 4 段，做完量了再決定第 4 段留不留。第 3 段（slider 的 thumb）量不到效益，程式還原、測試留著。第 5 段做過一版、沒有 commit：實驗版量到 NewsSite 兩個 suite −2.2% 和 −4.1%，但要多一條照 taffy 內部行為寫的規則，之後每次動 layout 或更新 taffy 都要跟著維護，漏了是 release build 的尺寸錯；效益不夠換這個負擔（第 5 段的「為什麼不採用」）。第 5、6 條裡「第 5 段先於第 4 段做」因此不再適用。
 8. （2026-12-07）第 4 段不採用。做完量到 React-Stockcharts-SVG −3.4%（75.4 → 72.8 ms），其他 suite 沒有變化；多出來的機制和 `paint` 連帶的修改換這 2.6 ms 不值得。程式還原（`f6af2a4f` 是做過的那一版）。這份 RFC 留下的是第 1、2 段。
+9. （2026-12-07）第 1、2 段都留，RFC 收在這裡。第 1 段是唯一在 Speedometer 上量得到的，省的是重複的走訪，做法和 Blink 相同。第 2 段在 Speedometer 上分不出來，但 blink-perf 釋放盒子的兩頁快 15% 和 6%，沒有加新的機制或要守的規則，所以也留。不選「整份放棄」：之後要從底層改的兩個方向（「之後的可能」的第二、三項）動的是 taffy 和 SVG，和這兩段不重疊。
 
 ## 待決定
 
@@ -200,8 +201,13 @@ Chromium（2026-12-04 的 `main`）：
 
 ## 之後的可能
 
-- **巢狀的 flexbox**（第 5 段沒有採用；要再做時）：(1) 做過的那一版沒放行 column 的高度：「全部」和「沒有」兩種可用高度在 taffy 的 flexbox 裡走同一條路，只有定值的不同，把「跟著可用高度」分成這兩層可以多放行 column（多兩個旗標；row 把「沒有」換成 item 的 `min-height`、「全部」換成 `max-height` 傳下去，所以要連 item 有沒有這兩個值一起看）。(2) taffy 的 block 量子節點寬度時傳的可用高度是「沒有」（`determine_content_based_container_width`），排版時是「全部」：改成一樣就少一種，是 fork 上一行的修改，不需要 machopo 這一側的規則，效益沒有量過。(3) 行內內容的盒子只量寬度、高度未知的結果不進 taffy 的快取（量出來高度是 0，被當成 margin 會穿過去的盒子，taffy 不快取這種結果）：每次重算，但內容的寬度是留著的，所以便宜；NewsSite 兩個 suite 各兩個 iteration 有 3696 次這樣的重複。
-- 每次 layout 之後找捲動容器（`renderer` 的 `scroll::container_nodes`）仍走過整棵 fragment tree，自己約 1.9 ms（取樣裡算在「其他」，不在 box layout）：fragment 上記「底下有沒有捲動容器」就能跳過沒有的子樹，和 `sticky_below` 同一種做法。
-- 建 box tree 的成本（`set_content`、`collect`、`walk_element`、`build_block`、`taffy_style`，合計約 9 ms）。
+做完後的取樣（數字在 `progress.md`）：20 個 suite 的 box layout 差 Chrome 7.2 ms，都在三個 suite（React-Stockcharts-SVG +5.2、NewsSite-Nuxt +2.3、NewsSite-Next +1.4；其他 suite 合計比 Chrome 少），原因是下面的第二、三項，都要從底層改，不是再找熱點；第一項不算在 box layout 一類，是第 1 段留下的另一半。
+
+- **每次 layout 之後找捲動容器**（`renderer` 的 `scroll::container_nodes`）仍走過整棵 fragment tree，做完後的取樣裡自己 5.8 ms、連同問每個容器的 scrollable overflow 是 8.1 ms（20 個 suite 合計；算在「其他」，不在 box layout）：fragment 上記「底下有沒有捲動容器」就能跳過沒有的子樹，和 `sticky_below` 同一種做法。第 1 段之後它是第一個碰每個 fragment 的，原本算在 `extend_overflow` 的讀記憶體的成本有一半搬到它頭上（`progress.md` 的「整份做完時（2026-12-07）」）；這是三項裡範圍最小的，每個 suite 都付。
+- **內容的大小（min-content、max-content）變成每個盒子算一次、存起來的結果**。taffy 把量大小當成帶著各種可用空間的一般呼叫，同一個 flex 容器一次排版被問 6 到 13 次；Blink 每個盒子算一次 `MinMaxSizes`（NewsSite 兩個 suite 上 Chrome 算它只花 0.8 和 0.5 ms）。NewsSite 兩個 suite 的 box layout 比 Chrome 多 1.5 和 3.4 ms，第 5 段量到的上限是 4.7 和 3.2 ms。要改 taffy 的 fork 裡 flexbox 演算法問 item 大小的方式，寫成能送上游的樣子；還沒有設計，先做的是讀 taffy 為什麼問這麼多次、Blink 怎麼只算一次。和第 5 段做過的那一版不同的是，這是拿掉重複的工作，不是在 machopo 這一側加一條跟著 taffy 走的規則。
+- **SVG 的元素變成持久的、各自標 dirty 的物件**（Blink 的 `LayoutSVG*`），取代「有變動就整棵重抓」：抓來源、排版、畫三步都只做變了的部分。React-Stockcharts-SVG 上 SVG 是 6.8 ms，Chrome 是 2.1 ms。要重寫 `layout` 的 SVG 那幾個檔；第 4 段做過的那一版只處理了三步裡的排版。
+- **巢狀的 flexbox 的小項**（第 5 段沒有採用；要再做時）：(1) 做過的那一版沒放行 column 的高度：「全部」和「沒有」兩種可用高度在 taffy 的 flexbox 裡走同一條路，只有定值的不同，把「跟著可用高度」分成這兩層可以多放行 column（多兩個旗標；row 把「沒有」換成 item 的 `min-height`、「全部」換成 `max-height` 傳下去，所以要連 item 有沒有這兩個值一起看）。(2) taffy 的 block 量子節點寬度時傳的可用高度是「沒有」（`determine_content_based_container_width`），排版時是「全部」：改成一樣就少一種，是 fork 上一行的修改，不需要 machopo 這一側的規則，效益沒有量過。(3) 行內內容的盒子只量寬度、高度未知的結果不進 taffy 的快取（量出來高度是 0，被當成 margin 會穿過去的盒子，taffy 不快取這種結果）：每次重算，但內容的寬度是留著的，所以便宜；NewsSite 兩個 suite 各兩個 iteration 有 3696 次這樣的重複。
+- 建 box tree（`set_content`、`collect`、`walk_element`、`build_block`、`taffy_style`）：做完後的取樣裡 NewsSite 兩個 suite 合計 5.0 ms，Chrome 建和拆 layout tree 約 3.5 ms（照函式名分的，只是大概）。差距不在這裡。
+- relayout boundary（大小不受內容影響的盒子不往祖先標）：沒有量過在 Speedometer 上值多少；扣掉內容的大小和 SVG 那兩項，box layout 沒有剩下的差距。
 - out-of-flow 的排版。
 - DOM 那一類（照 id 查屬性、插入時的連結、名稱的查找、form 的關聯）。
