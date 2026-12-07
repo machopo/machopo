@@ -291,3 +291,155 @@ impl SiteForCookies {
         Site::of_url(&url) == *site
     }
 }
+
+/// Whether `host` refers to the local machine (`net::IsLocalhost`): an IPv4
+/// (`127.0.0.0/8`) or IPv6 (`::1`) loopback address, `localhost`, or a name
+/// under `.localhost` (with or without a single trailing dot, ASCII
+/// case-insensitive).
+fn is_localhost_host<S: AsRef<str>>(host: &Host<S>) -> bool {
+    match host {
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+        Host::Domain(name) => {
+            let name = name.as_ref();
+            let name = name.strip_suffix('.').unwrap_or(name);
+            name.eq_ignore_ascii_case("localhost")
+                || name
+                    .len()
+                    .checked_sub(".localhost".len())
+                    .filter(|&start| start > 0)
+                    .and_then(|start| name.get(start..))
+                    .is_some_and(|end| end.eq_ignore_ascii_case(".localhost"))
+        }
+    }
+}
+
+/// Whether `url` is a non-cryptographic (`http:` or `ws:`) loopback /
+/// `localhost` URL (W3C Secure Contexts §3.2, Chromium's `net::IsLocalhost`
+/// scoped to `http:` / `ws:`).
+pub fn is_localhost_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "ws") && url.host().as_ref().is_some_and(is_localhost_host)
+}
+
+/// Whether `origin` is potentially trustworthy (W3C Secure Contexts §3.1,
+/// Chromium's `network::IsOriginPotentiallyTrustworthy`): `https:` / `wss:`, or
+/// `http:` / `ws:` on a loopback / `localhost` host.
+pub fn is_potentially_trustworthy_origin(origin: &Origin) -> bool {
+    let Origin::Tuple(scheme, host, _) = origin else {
+        return false;
+    };
+    match scheme.as_str() {
+        "https" | "wss" => true,
+        "http" | "ws" => is_localhost_host(host),
+        _ => false,
+    }
+}
+
+/// Whether `url` is potentially trustworthy (W3C Secure Contexts §3.2,
+/// Chromium's `network::IsUrlPotentiallyTrustworthy`):
+/// - `about:blank` and `about:srcdoc` (callers must still check creator /
+///   ancestor secure context),
+/// - `data:` (callers must still check creator / ancestor secure context),
+/// - `file:` (checked before `url.origin()`, because `url` gives `file:` an
+///   opaque origin),
+/// - otherwise [`is_potentially_trustworthy_origin`] on `url.origin()` (which
+///   also unwraps `blob:` URLs' embedded tuple origin).
+pub fn is_potentially_trustworthy_url(url: &Url) -> bool {
+    match url.scheme() {
+        "about" => matches!(url.path(), "blank" | "srcdoc"),
+        "data" | "file" => true,
+        _ => is_potentially_trustworthy_origin(&url.origin()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localhost_url_requires_http_or_ws_scheme() {
+        for yes in [
+            "http://localhost/",
+            "http://localhost.:8080/a",
+            "HTTP://LOCALHOST/",
+            "http://sub.localhost/",
+            "http://a.b.LOCALHOST./",
+            "http://127.0.0.1/",
+            "http://127.42.0.1:9000/",
+            "http://[::1]:8000/",
+            "ws://localhost/",
+            "ws://127.0.0.1/",
+        ] {
+            let url = Url::parse(yes).unwrap();
+            assert!(is_localhost_url(&url), "expected localhost: {yes}");
+        }
+        for no in [
+            "https://localhost/",
+            "wss://localhost/",
+            "ftp://localhost/",
+            "custom://localhost/",
+            "http://notlocalhost/",
+            "http://.localhost/",
+            "http://localhost../",
+            "http://example.test/",
+            "http://192.168.1.1/",
+            "file:///localhost/a.html",
+        ] {
+            let url = Url::parse(no).unwrap();
+            assert!(!is_localhost_url(&url), "expected non-localhost: {no}");
+        }
+    }
+
+    #[test]
+    fn potentially_trustworthy_origin_and_url() {
+        for yes in [
+            "https://example.test/",
+            "wss://example.test/ws",
+            "http://localhost/",
+            "http://sub.localhost.:8000/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "ws://localhost:9000/",
+            "blob:https://example.test/1234",
+            "blob:http://localhost:8000/1234",
+            "about:blank",
+            "about:blank#frag",
+            "about:blank?q=1",
+            "about:srcdoc",
+            "data:text/html,hi",
+            "file:///tmp/index.html",
+        ] {
+            let url = Url::parse(yes).unwrap();
+            assert!(
+                is_potentially_trustworthy_url(&url),
+                "expected trustworthy URL: {yes}"
+            );
+        }
+        for no in [
+            "http://example.test/",
+            "ws://example.test/",
+            "ftp://localhost/",
+            "ftp://example.test/",
+            "about:demo",
+            "about:crash",
+            "blob:http://example.test/1234",
+            "blob:null/1234",
+        ] {
+            let url = Url::parse(no).unwrap();
+            assert!(
+                !is_potentially_trustworthy_url(&url),
+                "expected untrustworthy URL: {no}"
+            );
+        }
+        assert!(!is_potentially_trustworthy_origin(&Origin::new_opaque()));
+        assert!(!is_potentially_trustworthy_origin(
+            &Url::parse("ftp://localhost/").unwrap().origin()
+        ));
+        assert!(is_potentially_trustworthy_origin(
+            &Url::parse("https://example.test/").unwrap().origin()
+        ));
+        assert!(is_potentially_trustworthy_origin(
+            &Url::parse("http://sub.localhost./").unwrap().origin()
+        ));
+    }
+}

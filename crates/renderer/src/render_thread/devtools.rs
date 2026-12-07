@@ -514,7 +514,7 @@ impl ActiveRoot<'_> {
                 url: String::new(),
                 origin: "://".to_owned(),
                 mime_type: "text/html".to_owned(),
-                secure_context: secure_context("", None),
+                secure_context: secure_context("", false, None),
                 cross_origin_isolated: false,
                 source: Rc::from(""),
                 resources: Rc::default(),
@@ -1005,36 +1005,55 @@ fn command_of(message: &str) -> Option<(serde_json::Value, String)> {
     Some((id, method))
 }
 
-/// `Page.SecureContextType` of a document at `url`, in a frame whose parent
-/// is `parent`'s (Blink's `SecureContextMode`): an insecure parent's
-/// children aren't; `about:` and `data:` URLs (potentially trustworthy, per
-/// Secure Contexts) are as their parent (or, alone, secure); HTTPS and
-/// files are, and HTTP only on the machine itself.
-pub(super) fn secure_context(url: &str, parent: Option<&'static str>) -> &'static str {
-    if let Some(parent) = parent
-        && parent != "Secure"
-        && parent != "SecureLocalhost"
-    {
-        return "InsecureAncestor";
-    }
-    let Ok(url) = Url::parse(url) else {
+/// `Page.SecureContextType` of a document at `url`, whose browser-computed
+/// secure-context flag is `is_secure_context`, in a frame whose local parent
+/// (when in the same renderer) is `parent` (Blink's `SecureContextMode`).
+pub(super) fn secure_context(
+    url: &str,
+    is_secure_context: bool,
+    parent: Option<&'static str>,
+) -> &'static str {
+    let Ok(parsed) = Url::parse(url) else {
         return "InsecureScheme";
     };
-    match url.scheme() {
-        "about" | "data" => parent.unwrap_or("Secure"),
-        "https" | "wss" | "file" => "Secure",
-        "http" | "ws" => match url.host() {
-            Some(url::Host::Domain(host))
-                if host == "localhost" || host.ends_with(".localhost") =>
-            {
-                "SecureLocalhost"
+    let is_local = matches!(parsed.scheme(), "data" | "blob")
+        || (parsed.scheme() == "about" && matches!(parsed.path(), "blank" | "srcdoc"));
+    if is_local {
+        if is_secure_context {
+            if let Some(p @ ("Secure" | "SecureLocalhost")) = parent {
+                return p;
             }
-            Some(url::Host::Ipv4(ip)) if ip.is_loopback() => "SecureLocalhost",
-            Some(url::Host::Ipv6(ip)) if ip.is_loopback() => "SecureLocalhost",
-            _ => "InsecureScheme",
-        },
-        _ => "InsecureScheme",
+            if parsed.scheme() == "blob"
+                && Url::parse(parsed.path()).is_ok_and(|inner| site::is_localhost_url(&inner))
+            {
+                return "SecureLocalhost";
+            }
+            return "Secure";
+        }
+        if parent.is_some()
+            || (parsed.scheme() == "blob"
+                && Url::parse(parsed.path())
+                    .is_ok_and(|inner| site::is_potentially_trustworthy_url(&inner)))
+        {
+            return "InsecureAncestor";
+        }
+        return "InsecureScheme";
     }
+    if site::is_localhost_url(&parsed) {
+        return if is_secure_context {
+            "SecureLocalhost"
+        } else {
+            "InsecureAncestor"
+        };
+    }
+    if site::is_potentially_trustworthy_url(&parsed) {
+        return if is_secure_context {
+            "Secure"
+        } else {
+            "InsecureAncestor"
+        };
+    }
+    "InsecureScheme"
 }
 
 /// What each DevTools session has on, as last told to the browser
@@ -1127,4 +1146,72 @@ fn agents_state(
     .into_iter()
     .filter_map(|(domain, state)| Some((domain.to_owned(), state?.to_string())))
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secure_context;
+
+    #[test]
+    fn secure_context_type_respects_browser_flag_and_local_parent() {
+        assert_eq!(secure_context("", false, None), "InsecureScheme");
+        assert_eq!(
+            secure_context("https://example.test/", true, None),
+            "Secure"
+        );
+        // OOPIF `https:` child under a remote `http:` ancestor (`parent == None`).
+        assert_eq!(
+            secure_context("https://example.test/", false, None),
+            "InsecureAncestor"
+        );
+        assert_eq!(
+            secure_context("http://127.0.0.1:8000/", true, None),
+            "SecureLocalhost"
+        );
+        assert_eq!(
+            secure_context("http://localhost:8000/", false, None),
+            "InsecureAncestor"
+        );
+        assert_eq!(
+            secure_context("http://example.test/", false, None),
+            "InsecureScheme"
+        );
+        assert_eq!(
+            secure_context("http://example.test/", false, Some("Secure")),
+            "InsecureScheme"
+        );
+        assert_eq!(secure_context("file:///tmp/a.html", true, None), "Secure");
+        assert_eq!(
+            secure_context("file:///tmp/a.html", false, None),
+            "InsecureAncestor"
+        );
+        assert_eq!(secure_context("about:demo", false, None), "InsecureScheme");
+        // Local schemes preserve `SecureLocalhost` from a local parent.
+        assert_eq!(
+            secure_context("data:text/html,hi", true, Some("SecureLocalhost")),
+            "SecureLocalhost"
+        );
+        assert_eq!(
+            secure_context("about:srcdoc", true, Some("Secure")),
+            "Secure"
+        );
+        assert_eq!(
+            secure_context("about:blank", false, Some("InsecureScheme")),
+            "InsecureAncestor"
+        );
+        assert_eq!(secure_context("about:blank", false, None), "InsecureScheme");
+        assert_eq!(
+            secure_context("blob:http://localhost:8000/id", true, None),
+            "SecureLocalhost"
+        );
+        assert_eq!(
+            secure_context("blob:https://example.test/id", false, None),
+            "InsecureAncestor"
+        );
+        assert_eq!(
+            secure_context("blob:http://example.test/id", false, None),
+            "InsecureScheme"
+        );
+        assert_eq!(secure_context("blob:null/id", true, None), "Secure");
+    }
 }

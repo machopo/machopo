@@ -4826,8 +4826,7 @@ impl WebContents {
         // policy if of its origin, else none, whatever it inherits
         // (Chromium's "Set embedded documents' cross-origin-opener-policy
         // from their top level"): what an `about:blank` it navigates a
-        // window to inherits. Any is a secure context by its top-level
-        // document's URL, whatever it inherits.
+        // window to inherits.
         let root = self.frame_tree.root();
         if frame != root {
             document.policy_container.opener_policy =
@@ -4837,9 +4836,25 @@ impl WebContents {
                     CrossOriginOpenerPolicy::UnsafeNone
                 };
         }
-        document.policy_container.is_web_secure_context = self
-            .top_level_url(frame, &document.url)
-            .is_some_and(|top| net::is_potentially_trustworthy(&top));
+        // W3C Secure Contexts: a document is a secure context iff it is not an
+        // error page, its own URL (not its sandboxed opaque origin) is
+        // potentially trustworthy — or, for local schemes (`about:`, `blob:`,
+        // `data:`), its inherited creator/parent policy container is — and its
+        // parent frame (hence every ancestor up to the top-level frame) is also
+        // a secure context.
+        let own_or_inherited = if is_local_scheme(&document.url) {
+            document.policy_container.is_web_secure_context
+        } else {
+            url::Url::parse(&document.url)
+                .is_ok_and(|url| site::is_potentially_trustworthy_url(&url))
+        };
+        let parent_secure = self.frame_tree.parent(frame).is_none_or(|parent| {
+            self.frame_tree
+                .policy_container(parent)
+                .is_web_secure_context
+        });
+        document.policy_container.is_web_secure_context =
+            !document.error_page && own_or_inherited && parent_secure;
         // A document of a local scheme (but `about:srcdoc`, its parent's
         // again) keeps its policy container in its history item, for a
         // traversal to it.
@@ -4906,6 +4921,7 @@ impl WebContents {
                     .iter()
                     .all(|(_, ancestor)| *ancestor == origin.origin),
         );
+        params.set_is_secure_context(document.policy_container.is_web_secure_context);
         loader_params.policy_container = document.policy_container;
         let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts

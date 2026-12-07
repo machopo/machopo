@@ -105,6 +105,9 @@ struct InterfaceDef {
     /// `#[is_html_dda]`: HTML's [[IsHTMLDDA]] (`HTMLAllCollection`): its
     /// objects undetectable in JS, callable as its `item`.
     is_html_dda: bool,
+    /// `#[secure_context]`: WebIDL's `[SecureContext]`, exposed only in secure
+    /// contexts.
+    secure_context: bool,
     /// `#[exposed(Window, Worker)]`: WebIDL's `[Exposed]`, the globals
     /// whose realms have it (`GLOBALS`); `Window` alone if not given.
     exposed: Vec<Ident>,
@@ -156,6 +159,7 @@ enum MemberDef {
     Const {
         name: Ident,
         value: Expr,
+        secure_context: bool,
     },
     Attribute {
         name: Ident,
@@ -189,6 +193,8 @@ enum MemberDef {
         /// getter by default, as Blink's IDL): whether its getter and its
         /// setter are a cross-origin property's.
         cross_origin: (bool, bool),
+        /// `#[secure_context]`: WebIDL's `[SecureContext]`.
+        secure_context: bool,
     },
     Method {
         name: Ident,
@@ -257,6 +263,8 @@ enum MemberDef {
         /// `#[cross_origin]`: WebIDL's `[CrossOrigin]`, a cross-origin
         /// property's.
         cross_origin: bool,
+        /// `#[secure_context]`: WebIDL's `[SecureContext]`.
+        secure_context: bool,
     },
     Constructor {
         token: kw::constructor,
@@ -365,6 +373,19 @@ impl Parse for InterfaceDef {
         let namespace = attrs.iter().any(|attr| attr.path().is_ident("namespace"));
         let global = attrs.iter().any(|attr| attr.path().is_ident("global"));
         let is_html_dda = attrs.iter().any(|attr| attr.path().is_ident("is_html_dda"));
+        let mut secure_context = false;
+        for attr in attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("secure_context"))
+        {
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "`#[secure_context]` takes no arguments",
+                ));
+            }
+            secure_context = true;
+        }
         let mut exposed = None;
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("exposed")) {
             exposed = Some(globals(attr)?);
@@ -375,6 +396,7 @@ impl Parse for InterfaceDef {
                 && !attr.path().is_ident("namespace")
                 && !attr.path().is_ident("global")
                 && !attr.path().is_ident("is_html_dda")
+                && !attr.path().is_ident("secure_context")
                 && !attr.path().is_ident("exposed")
         });
         input.parse::<kw::interface>()?;
@@ -460,6 +482,7 @@ impl Parse for InterfaceDef {
             namespace,
             global,
             is_html_dda,
+            secure_context,
             exposed,
             name,
             parent,
@@ -515,8 +538,28 @@ impl MemberDef {
         let mut anonymous = false;
         let (mut indexed_setter, mut legacy_factory) = (false, false);
         let mut cross_origin = None;
+        let mut secure_context = false;
         // Each attribute, and the members it may mark.
         for attr in &attrs {
+            if attr.path().is_ident("secure_context") {
+                if !matches!(attr.meta, syn::Meta::Path(_)) {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[secure_context]` takes no arguments",
+                    ));
+                }
+                if !input.peek(kw::method)
+                    && !input.peek(kw::attribute)
+                    && !input.peek(Token![const])
+                {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "`#[secure_context]` marks a method, an attribute or a constant",
+                    ));
+                }
+                secure_context = true;
+                continue;
+            }
             if attr.path().is_ident("cross_origin") {
                 if !input.peek(kw::method) && !input.peek(kw::attribute) {
                     return Err(syn::Error::new_spanned(
@@ -742,7 +785,11 @@ impl MemberDef {
             }
             input.parse::<Token![=]>()?;
             let value = input.parse()?;
-            Self::Const { name, value }
+            Self::Const {
+                name,
+                value,
+                secure_context,
+            }
         } else if lookahead.peek(kw::constructor) {
             let token = input.parse::<kw::constructor>()?;
             let args;
@@ -798,6 +845,12 @@ impl MemberDef {
                     "a cross-origin attribute is a regular one, its setter one it has",
                 ));
             }
+            if secure_context && (cross_origin.0 || cross_origin.1) {
+                return Err(syn::Error::new_spanned(
+                    &attrs[0],
+                    "a `#[secure_context]` attribute cannot be `#[cross_origin]`",
+                ));
+            }
             Self::Attribute {
                 name,
                 ty,
@@ -810,6 +863,7 @@ impl MemberDef {
                 ce_reactions,
                 is_static,
                 cross_origin,
+                secure_context,
             }
         } else if lookahead.peek(kw::method) {
             input.parse::<kw::method>()?;
@@ -845,6 +899,19 @@ impl MemberDef {
                     "a cross-origin method is a regular one",
                 ));
             }
+            if secure_context
+                && (anonymous
+                    || indexed_setter
+                    || pairs
+                    || named.is_some()
+                    || observable.is_some()
+                    || cross_origin)
+            {
+                return Err(syn::Error::new_spanned(
+                    &attrs[0],
+                    "a `#[secure_context]` method must be a named, non-cross-origin operation",
+                ));
+            }
             input.parse::<Token![=]>()?;
             let function = input.parse()?;
             Self::Method {
@@ -869,6 +936,7 @@ impl MemberDef {
                 indexed_setter,
                 legacy_factory,
                 cross_origin,
+                secure_context,
             }
         } else {
             return Err(lookahead.error());
@@ -995,6 +1063,7 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
             namespace,
             global,
             is_html_dda,
+            secure_context,
             name,
             parent,
             objects,
@@ -1043,6 +1112,7 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                     namespace: #namespace,
                     global: #global,
                     is_html_dda: #is_html_dda,
+                    secure_context: #secure_context,
                     exposed: #exposed,
                     members: &[#(#descs),*],
                 };
@@ -1321,6 +1391,7 @@ fn check(table: &Table) -> syn::Result<()> {
             is_static: bool,
             globals: Option<Vec<String>>,
             returns_promise: bool,
+            secure_context: bool,
         }
         let mut methods: Vec<OverloadFirst> = Vec::new();
         for (member, exposed) in interface.members.iter().zip(&interface.member_exposed) {
@@ -1346,6 +1417,7 @@ fn check(table: &Table) -> syn::Result<()> {
                 name,
                 is_static,
                 ret,
+                secure_context,
                 ..
             } = member
             {
@@ -1371,12 +1443,19 @@ fn check(table: &Table) -> syn::Result<()> {
                                 "an overload's forms must either all return a promise or none",
                             ));
                         }
+                        if first.secure_context != *secure_context {
+                            fail(syn::Error::new(
+                                name.span(),
+                                "an overload's forms must either all be `#[secure_context]` or none",
+                            ));
+                        }
                     }
                     None => methods.push(OverloadFirst {
                         name: method_name,
                         is_static: *is_static,
                         globals,
                         returns_promise,
+                        secure_context: *secure_context,
                     }),
                 }
             }
@@ -1393,6 +1472,29 @@ fn check(table: &Table) -> syn::Result<()> {
                     name.span(),
                     "an attribute of a promise type must be read-only",
                 ));
+            }
+            if !interface.global {
+                let unforgeable_secure = match member {
+                    MemberDef::Attribute {
+                        name,
+                        unforgeable: true,
+                        secure_context: true,
+                        ..
+                    }
+                    | MemberDef::Method {
+                        name,
+                        unforgeable: true,
+                        secure_context: true,
+                        ..
+                    } => Some(name),
+                    _ => None,
+                };
+                if let Some(name) = unforgeable_secure {
+                    fail(syn::Error::new(
+                        name.span(),
+                        "`#[secure_context]` `#[unforgeable]` members are only supported on `#[global]` interfaces",
+                    ));
+                }
             }
             let (name, kinds): (Ident, &[u8]) = match member {
                 MemberDef::Const { name, .. } => (name.clone(), &[0]),
@@ -1482,7 +1584,11 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
     for (member, exposed) in interface.members.iter().zip(&interface.member_exposed) {
         let exposed = exposed_desc(exposed.as_deref().unwrap_or(&interface.exposed));
         match member {
-            MemberDef::Const { name, value } => {
+            MemberDef::Const {
+                name,
+                value,
+                secure_context,
+            } => {
                 let js = js_name(name);
                 entries.push(Entry {
                     name: name.clone(),
@@ -1499,6 +1605,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             is_static: false,
                             pairs: false,
                             replaceable: false,
+                            secure_context: #secure_context,
                             exposed: #exposed,
                         }
                     },
@@ -1520,6 +1627,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 ce_reactions,
                 is_static,
                 cross_origin,
+                secure_context,
             } => {
                 let js = js_name(name);
                 entries.push(Entry {
@@ -1537,6 +1645,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             is_static: #is_static,
                             pairs: false,
                             replaceable: #replaceable,
+                            secure_context: #secure_context,
                             exposed: #exposed,
                         }
                     },
@@ -1598,6 +1707,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                                 is_static: false,
                                 pairs: false,
                                 replaceable: false,
+                                secure_context: #secure_context,
                                 exposed: #exposed,
                             }
                         },
@@ -1640,6 +1750,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 indexed_setter,
                 legacy_factory,
                 cross_origin,
+                secure_context,
             } => {
                 let js = js_name(name);
                 let desc_name = if *anonymous {
@@ -1725,6 +1836,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             is_static: #is_static,
                             pairs: #pairs,
                             replaceable: false,
+                            secure_context: #secure_context,
                             exposed: #exposed,
                         }
                     },
@@ -1787,6 +1899,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             is_static: false,
                             pairs: false,
                             replaceable: false,
+                            secure_context: false,
                             exposed: #exposed,
                         }
                     },
@@ -3714,5 +3827,78 @@ mod tests {
         let tokens = expand(&table).unwrap().to_string();
         assert!(tokens.contains(". throw ("), "{tokens}");
         assert!(!tokens.contains("RetType > :: fail"), "{tokens}");
+    }
+
+    #[test]
+    fn secure_context_attribute_parsing_and_checks() {
+        let valid: Table = syn::parse_str(
+            "#[secure_context]
+             interface Sec [type = Sec] {
+                 #[secure_context] const FLAG: u32 = 1;
+                 #[secure_context] attribute a: u32, get = f, set = g;
+                 #[secure_context] method m() = f;
+                 #[secure_context] method m(x: u32) = g;
+                 #[secure_context] #[static_method] method s() = f;
+                 #[secure_context] #[legacy_factory] method Make() -> u32 = f;
+             }
+             #[global]
+             interface Glob [type = Glob] {
+                 #[secure_context] #[unforgeable] attribute g: u32, get = f;
+                 #[static_method] #[secure_context] method over() = f;
+                 method over(x: u32) = g;
+             }",
+        )
+        .unwrap();
+        check(&valid).unwrap();
+        let tokens = expand(&valid).unwrap().to_string();
+        assert!(tokens.contains("secure_context : true"), "{tokens}");
+        assert!(tokens.contains("secure_context : false"), "{tokens}");
+
+        assert_eq!(
+            error("#[secure_context(Window)] interface E [type = E] {}"),
+            "`#[secure_context]` takes no arguments"
+        );
+        assert_eq!(
+            error("interface E [type = E] { #[secure_context(1)] method m() = f; }"),
+            "`#[secure_context]` takes no arguments"
+        );
+        assert_eq!(
+            error("interface E [type = E] { #[secure_context] constructor() = f; }"),
+            "`#[secure_context]` marks a method, an attribute or a constant"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] { #[secure_context] #[cross_origin] attribute a: u32, get = f; }"
+            ),
+            "a `#[secure_context]` attribute cannot be `#[cross_origin]`"
+        );
+        assert_eq!(
+            error("interface E [type = E] { #[secure_context] #[cross_origin] method m() = f; }"),
+            "a `#[secure_context]` method must be a named, non-cross-origin operation"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] { attribute length: u32, get = l; #[secure_context] #[indexed(getter)] method g(i: u32) -> u32 = f; }"
+            ),
+            "a `#[secure_context]` method must be a named, non-cross-origin operation"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] { #[secure_context] #[unforgeable] attribute a: u32, get = f; }"
+            ),
+            "`#[secure_context]` `#[unforgeable]` members are only supported on `#[global]` interfaces"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] { #[secure_context] method m() = f; method m(x: u32) = g; }"
+            ),
+            "an overload's forms must either all be `#[secure_context]` or none"
+        );
+        assert_eq!(
+            error(
+                "interface E [type = E] { #[static_method] #[secure_context] method m() = f; #[static_method] method m(x: u32) = g; }"
+            ),
+            "an overload's forms must either all be `#[secure_context]` or none"
+        );
     }
 }

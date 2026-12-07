@@ -330,6 +330,9 @@ pub struct SharedWorkerInit {
     pub source: String,
     /// Whether the worker global scope has `crossOriginIsolated == true`.
     pub cross_origin_isolated: bool,
+    /// Whether the worker global scope is a secure context
+    /// (`self.isSecureContext`; W3C Secure Contexts).
+    pub is_secure_context: bool,
 }
 
 /// A message routed to or from a single local root instance inside a
@@ -636,6 +639,12 @@ pub enum RendererMsg {
         /// feature's default allowlist, `self`: it and each frame above it
         /// are of the top-level document's origin).
         cross_origin_isolated: bool,
+        /// Whether the document's realm is a secure context
+        /// (`window.isSecureContext`; W3C Secure Contexts, Chromium's
+        /// `PolicyContainerPolicies::is_web_secure_context`), computed by the
+        /// browser from its URL (or inherited policy container for local
+        /// schemes) and every ancestor frame in the tree.
+        is_secure_context: bool,
         /// The document's agent cluster is origin-keyed (`window.originAgentCluster`;
         /// HTML's `originAgentCluster`, Blink's `GetAgentClusterKey().IsOriginKeyed()`),
         /// as the browser decided for its browsing instance from its origin,

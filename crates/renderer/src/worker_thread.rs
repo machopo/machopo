@@ -1096,6 +1096,12 @@ fn run(thread: WorkerThread) {
             webdriver: agent.webdriver,
             module: start.module.is_some(),
             cross_origin_isolated: start.owner_cross_origin_isolated && url.scheme() != "data",
+            // A `blob:` URL created by a secure `data:` context serializes as
+            // `blob:null/<uuid>` whose `url.origin()` is opaque; trust the
+            // owner's secure-context flag for `blob:` (same-origin blob store
+            // prevents resolving an untrustworthy cross-origin blob).
+            is_secure_context: start.owner_is_secure_context
+                && (url.scheme() == "blob" || site::is_potentially_trustworthy_url(&url)),
             agent_cluster: (*start.owner_agent_cluster).clone(),
         },
         Box::new(host),
@@ -1237,6 +1243,7 @@ fn run_shared(thread: SharedWorkerThread) {
             webdriver: agent.webdriver,
             module: init.module,
             cross_origin_isolated: init.cross_origin_isolated,
+            is_secure_context: init.is_secure_context,
             // Each SharedWorker lives in its own unique agent cluster, shared
             // only with its own nested dedicated workers.
             agent_cluster: dom::AgentCluster::unique(),
@@ -1664,6 +1671,7 @@ mod tests {
             owner_loader: None,
             module: None,
             owner_cross_origin_isolated: false,
+            owner_is_secure_context: false,
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
         });
         workers.terminate_all();

@@ -50,6 +50,7 @@ pub fn create_window_realm<'s>(
     url: &str,
     proxy: Option<v8::Local<'s, v8::Object>>,
     cross_origin_isolated: bool,
+    is_secure_context: bool,
 ) -> v8::Local<'s, v8::Context> {
     state::install(scope, templates::GlobalKind::Window);
     let index = dom_api::INTERFACES
@@ -78,13 +79,20 @@ pub fn create_window_realm<'s>(
             let document = cx.create_document(true);
             cx.set_document_url(document, url);
             let window = cx.create_window(document);
-            cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
+            let exec_context = cx.window_context(window);
+            cx.set_context_cross_origin_isolated(exec_context, cross_origin_isolated);
+            cx.set_context_is_secure_context(exec_context, is_secure_context);
             wrap_new_object(&mut no_gc, cx, proxy, window.into());
             cx.node_id(document)
         })
     };
     set_realm_document(context, doc_id);
-    templates::install(scope, proxy, templates::GlobalKind::Window);
+    templates::install(
+        scope,
+        proxy,
+        templates::GlobalKind::Window,
+        is_secure_context,
+    );
     update_cached_accessors(&mut state::scope(scope).expect("installed"), proxy);
     crate::window_properties::install_in_realm(&mut state::scope(scope).expect("installed"), proxy);
     install_queue_microtask(scope, proxy);

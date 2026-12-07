@@ -210,10 +210,14 @@ impl ScriptHost for Host<'_> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         _: Option<&dom_api::WindowRoot>,
         _: dom_api::RealmOrigin,
     ) -> ((), NodeRoot) {
-        ((), crate::blank_window(self.dom(), cross_origin_isolated))
+        (
+            (),
+            crate::blank_window(self.dom(), cross_origin_isolated, is_secure_context),
+        )
     }
 
     /// No realm: a window's document is checked by its origin alone.
@@ -1039,8 +1043,14 @@ impl ScriptEngine for WasmEngine {
     ) -> Option<NodeRoot> {
         // Not cross-origin isolated till its host says
         // (`create_sandboxed_window`).
-        let document =
-            dom_api::install_new_document(&mut self.host(), frame, url, time_origin, false);
+        let document = dom_api::install_new_document(
+            &mut self.host(),
+            frame,
+            url,
+            time_origin,
+            false,
+            dom_api::is_url_potentially_trustworthy(url),
+        );
         // What the scripts of the document before printed last.
         self.flush_output();
         document

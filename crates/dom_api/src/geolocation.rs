@@ -79,20 +79,25 @@ fn request<'gc, O: OpFront>(
     if !crate::history::is_fully_active(cx, cx.window_document(window)) {
         return 0;
     }
+    let secure = cx.context_is_secure_context(cx.window_context(window));
     // Blink's `StartRequest`: one made while the page is hidden waits
-    // until it shows.
+    // until it shows, except an insecure-context request which fails
+    // immediately with `PERMISSION_DENIED` (ignoring `hidden` and `timeout: 0`).
     let visible = !cx.page_hidden(window);
     let timeout = clamp(options.timeout);
-    let request = cx.add_geolocation_request(geolocation, watch, timeout, visible);
+    let request = cx.add_geolocation_request(geolocation, watch, timeout, !secure || visible);
     let (success_edge, error_edge) = cx.geolocation_request_edges(request);
     op.store_callback(cx, success_edge, success);
     if let Some(error) = error {
         op.store_callback(cx, error_edge, error);
     }
-    if visible {
+    let (id, watch_id, _) = cx.geolocation_request(request);
+    if !secure {
+        cx.queue_geolocation_task(geolocation, GeolocationStep::InsecureContext(id));
+    } else if visible {
         start(cx, geolocation, request);
     }
-    cx.geolocation_request(request).1
+    watch_id
 }
 
 /// A `[Clamp] unsigned long` of a number (WebIDL's): NaN 0, into the
@@ -157,6 +162,27 @@ pub(crate) fn run_task<H: ScriptHost>(
             });
         }
         GeolocationStep::Permission { answered: true } => answer_permission(host, &geolocation),
+        GeolocationStep::InsecureContext(id) => insecure_context_failed(host, &geolocation, id),
+    }
+}
+
+/// Request `id` was initiated from a non-secure context (Geolocation API §5;
+/// Blink's `Geolocation::ReportGeolocationViolation` / `HandleError`).
+fn insecure_context_failed<H: ScriptHost>(
+    host: &mut H,
+    geolocation: &Persistent<Geolocation>,
+    id: u32,
+) {
+    let failed = host.mutate(|cx| {
+        let request = cx.geolocation_take_request(geolocation.get(cx.gc), id)?;
+        let error = cx.create_geolocation_insecure_error(PERMISSION_DENIED);
+        Some((
+            Persistent::new(cx.gc, request),
+            Persistent::new(cx.gc, error),
+        ))
+    });
+    if let Some((request, error)) = failed {
+        host.call_geolocation_error(&request, &error);
     }
 }
 
@@ -219,9 +245,13 @@ pub(crate) fn error_message<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, GeolocationPositionError>,
 ) -> Result<crate::typed::DomStr<'gc>, ApiError> {
-    let message = match cx.geolocation_position_error_code(this) {
-        PERMISSION_DENIED => "User denied Geolocation",
-        _ => "Timeout expired",
+    let message = if cx.geolocation_position_error_insecure(this) {
+        "Only secure origins are allowed (see: https://goo.gl/Y0ZkNV)."
+    } else {
+        match cx.geolocation_position_error_code(this) {
+            PERMISSION_DENIED => "User denied Geolocation",
+            _ => "Timeout expired",
+        }
     };
     Ok(crate::typed::DomStr::fresh(message))
 }

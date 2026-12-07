@@ -2444,3 +2444,47 @@ fn a_frame_targets_other_agents_answer_for_it() {
     assert_eq!(iframe["frameId"], frame_id, "{iframe}");
     assert!(iframe.get("contentDocument").is_none(), "{iframe}");
 }
+
+/// An out-of-process trustworthy child frame (`http://localhost`) embedded in
+/// an insecure parent (`http://insecure.test`) reports `InsecureAncestor` via
+/// DevTools `Page.getFrameTree` and `isSecureContext === false`.
+#[test]
+fn oopif_trustworthy_child_in_insecure_parent_reports_insecure_ancestor() {
+    let child_server = server(&[(
+        "/child",
+        Route::ok("text/html", "<!DOCTYPE html><title>Child</title>"),
+    )]);
+    let child_url = child_server.url("/child").replace("127.0.0.1", "localhost");
+    let parent_server = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<!DOCTYPE html><iframe src='{child_url}'></iframe>"),
+        ),
+    )]);
+    let parent_url = parent_server.url("/").replace("127.0.0.1", "insecure.test");
+    let machopo = Machopo::start_with(&["--host-resolver-rules", "MAP *.test 127.0.0.1"]);
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &parent_url);
+    let main_tree = page.call(None, "Page.getFrameTree", json!({}))["result"]["frameTree"].clone();
+    assert_eq!(
+        main_tree["frame"]["secureContextType"], "InsecureScheme",
+        "{main_tree}"
+    );
+    page.call(None, "Target.setAutoAttach", auto_attach());
+    let child = page.event("Target.attachedToTarget");
+    let child_session = child["params"]["sessionId"].as_str().unwrap().to_owned();
+    let child_tree =
+        page.call(Some(&child_session), "Page.getFrameTree", json!({}))["result"]["frameTree"]
+            .clone();
+    assert_eq!(
+        child_tree["frame"]["secureContextType"], "InsecureAncestor",
+        "{child_tree}"
+    );
+    let eval = page.call(
+        Some(&child_session),
+        "Runtime.evaluate",
+        json!({ "expression": "self.isSecureContext" }),
+    );
+    assert_eq!(eval["result"]["result"]["value"], json!(false), "{eval}");
+}

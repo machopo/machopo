@@ -511,6 +511,7 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
     fn create_window_realm(
         &mut self,
         _: bool,
+        _: bool,
         _: Option<&dom_api::WindowRoot>,
         _: dom_api::RealmOrigin,
     ) -> ((), NodeRoot) {
@@ -1327,6 +1328,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         proxy_of: Option<&dom_api::WindowRoot>,
         origin: dom_api::RealmOrigin,
     ) -> ((), NodeRoot) {
@@ -1344,7 +1346,8 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         let document = self.mutate(|cx| {
             let document = cx.create_document(true);
             cx.set_document_url(document, "about:blank");
-            cx.create_window(document);
+            let window = cx.create_window(document);
+            cx.set_context_is_secure_context(cx.window_context(window), is_secure_context);
             cx.root(document)
         });
         ((), document)

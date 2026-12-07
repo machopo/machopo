@@ -167,6 +167,7 @@ pub(crate) fn new_root_realms(scope: &mut Scope<'_, '_, '_>) -> RootRealms {
 pub(crate) fn create_realm(
     scope: &mut Scope<'_, '_, '_>,
     cross_origin_isolated: bool,
+    is_secure_context: bool,
     proxy_of: Option<&dom_api::WindowRoot>,
     origin: dom_api::RealmOrigin,
 ) -> (Realm, NodeRoot) {
@@ -180,7 +181,13 @@ pub(crate) fn create_realm(
             no_gc.wrapper(cx.object_wrapper_edge(window))
         })
     });
-    let context = create_window_realm(scope.scope(), "about:blank", proxy, cross_origin_isolated);
+    let context = create_window_realm(
+        scope.scope(),
+        "about:blank",
+        proxy,
+        cross_origin_isolated,
+        is_secure_context,
+    );
     set_origin(scope, context, origin);
     let global = v8::Global::new(scope.scope(), context);
     let (document, _) = window_document(scope, context);

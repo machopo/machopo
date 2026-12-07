@@ -587,9 +587,15 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     // Script on the stack made it, not the parser (Blink's
     // `is_created_by_script`), before any of its own realm's.
     let created_by_script = host.script_on_stack();
-    // Its initial `about:blank`'s realm has its creator's capability.
-    let cross_origin_isolated = host.with_frames(|_, dom| {
-        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
+    // Its initial `about:blank`'s realm inherits its creator's capabilities.
+    let (cross_origin_isolated, is_secure_context) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let doc = cx.document_of(owner.get(cx.gc));
+            (
+                crate::document_cross_origin_isolated(cx, doc),
+                crate::document_is_secure_context(cx, doc),
+            )
+        })
     });
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
@@ -611,6 +617,7 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     // sandboxed so.
     let (realm, document) = host.create_window_realm(
         cross_origin_isolated,
+        is_secure_context,
         None,
         RealmOrigin::inherited(opaque, parent_has_domain, parent),
     );
@@ -774,9 +781,15 @@ pub fn open_window<H: ScriptHost>(
             data.storage_host = Some(storage_host);
         }
     });
-    // Its initial `about:blank`'s realm has its opener's capability.
-    let cross_origin_isolated = host.with_frames(|_, dom| {
-        dom.read(|cx| crate::document_cross_origin_isolated(cx, opener.get(cx.gc)))
+    // Its initial `about:blank`'s realm inherits its opener's capabilities.
+    let (cross_origin_isolated, is_secure_context) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let doc = opener.get(cx.gc);
+            (
+                crate::document_cross_origin_isolated(cx, doc),
+                crate::document_is_secure_context(cx, doc),
+            )
+        })
     });
     // Sandboxed as its opener's document is, if that lets its windows be
     // (the browser works out the same).
@@ -798,6 +811,7 @@ pub fn open_window<H: ScriptHost>(
     // Its opener's document's origin; a new opaque one sandboxed so.
     let (realm, document) = host.create_window_realm(
         cross_origin_isolated,
+        is_secure_context,
         None,
         RealmOrigin::inherited(opaque, opener_has_domain, opener_frame),
     );
@@ -868,9 +882,15 @@ pub fn swap_remote_to_local<H: FrameHost>(
             frames.detach_remote(dom, remote_token)?;
             Some((owner, local_root, parent, window, replicated_name))
         })?;
-    // Its initial `about:blank`'s realm has its parent's capability.
-    let cross_origin_isolated = host.with_frames(|_, dom| {
-        dom.read(|cx| crate::document_cross_origin_isolated(cx, cx.document_of(owner.get(cx.gc))))
+    // Its initial `about:blank`'s realm inherits its parent's capabilities.
+    let (cross_origin_isolated, is_secure_context) = host.with_frames(|_, dom| {
+        dom.read(|cx| {
+            let doc = cx.document_of(owner.get(cx.gc));
+            (
+                crate::document_cross_origin_isolated(cx, doc),
+                crate::document_is_secure_context(cx, doc),
+            )
+        })
     });
     let (sandbox, parent_has_domain, parent_document) = host.with_frames(|_, dom| {
         dom.read(|cx| {
@@ -885,6 +905,7 @@ pub fn swap_remote_to_local<H: FrameHost>(
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
     let (realm, document) = host.create_window_realm(
         cross_origin_isolated,
+        is_secure_context,
         Some(&WindowRoot::Remote(window.clone())),
         RealmOrigin::inherited(opaque, parent_has_domain, parent),
     );
@@ -939,6 +960,7 @@ pub fn install_new_document<H: FrameHost>(
     url: &str,
     time_origin: std::time::Instant,
     cross_origin_isolated: bool,
+    is_secure_context: bool,
 ) -> Option<NodeRoot> {
     let (is_root, local_root, devtools_token, before, parent, owner) =
         host.with_frames(|frames, dom| {
@@ -1006,8 +1028,12 @@ pub fn install_new_document<H: FrameHost>(
             _ => RealmOrigin::Opaque,
         },
     };
-    let (realm, document) =
-        host.create_window_realm(cross_origin_isolated, proxy_of.as_ref(), origin);
+    let (realm, document) = host.create_window_realm(
+        cross_origin_isolated,
+        is_secure_context,
+        proxy_of.as_ref(),
+        origin,
+    );
     let (document_id, direct, detached) = host.with_frames(|_, dom| {
         // The frames in the document before go as the DOM's frame shows
         // the new one: by what the browser knows them by, read before.

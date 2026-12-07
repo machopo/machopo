@@ -182,12 +182,13 @@ pub use frame::{
     ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, PortId, RemoteFrameToken,
     ReplicatedOrigin, SurfaceId, WindowOpen, child_navigation_here, child_windows,
-    document_cross_origin_isolated, document_sandbox, documents_in_tree_order,
-    fill_initial_about_blank, frame_tree_walks_for_testing, iframe_sandbox, named_child_windows,
+    document_cross_origin_isolated, document_is_secure_context, document_sandbox,
+    documents_in_tree_order, fill_initial_about_blank, frame_tree_walks_for_testing,
+    iframe_sandbox, is_url_potentially_trustworthy, named_child_windows,
     navigate_child_to_fragment, new_frame_token, note_blocked_script, origin, remote_child_windows,
     remote_closed, remote_named_child_windows, remote_opener, remote_parent, remote_top,
     same_origin, same_origin_domain, scripting_disabled, set_document_cross_origin_isolated,
-    set_document_sandbox, update_elements,
+    set_document_is_secure_context, set_document_sandbox, update_elements,
 };
 pub use frame::{call_remote_window_ask, new_port_id};
 pub use frame_ops::{

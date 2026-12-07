@@ -126,6 +126,11 @@ html/browsers/origin/cross-origin-objects/
 # tests expecting site-keyed without `?0` are expected to fail in their `.ini`.
 html/browsers/origin/relaxing-the-same-origin-restriction/
 html/browsers/origin/origin-keyed-agent-clusters/
+# W3C Secure Contexts (`self.isSecureContext` and ancestor/worker propagation).
+# `shared-worker-{insecure,secure}-first.https.html` assume unpartitioned
+# `SharedWorker` keys; `basic-popup-and-iframe-tests.{,https.}html` are disabled
+# where their sequential runner waits on `<iframe src="javascript:...">`.
+secure-contexts/
 # `Cross-Origin-Opener-Policy`: the whole directory but for its reports
 # (`reporting/`, `disabled`: no Reporting API).
 html/cross-origin-opener-policy/

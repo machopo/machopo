@@ -36,7 +36,15 @@ fn setup_top(url: &str, sandbox: SandboxFlags, coi: bool, oac: bool) -> crate::T
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     let top = engine.top_frame();
     engine
-        .create_sandboxed_window(top, url, Instant::now(), sandbox, coi, oac)
+        .create_sandboxed_window(
+            top,
+            url,
+            Instant::now(),
+            sandbox,
+            coi,
+            dom_api::is_url_potentially_trustworthy(url),
+            oac,
+        )
         .expect("top window");
     run_top(
         &mut engine,
@@ -75,7 +83,15 @@ fn add_child(
         .find(|f| !before.contains(f))
         .expect("new child frame");
     let doc = engine
-        .create_sandboxed_window(frame, child_url, Instant::now(), sandbox, coi, oac)
+        .create_sandboxed_window(
+            frame,
+            child_url,
+            Instant::now(),
+            sandbox,
+            coi,
+            dom_api::is_url_potentially_trustworthy(child_url),
+            oac,
+        )
         .expect("child window");
     run_in(
         engine,
@@ -492,6 +508,7 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
             Instant::now(),
             SandboxFlags::NONE,
             false,
+            true,
             false,
         )
         .expect("navigated");
@@ -531,6 +548,7 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
             Instant::now(),
             SandboxFlags::NONE,
             false,
+            true,
             false,
         )
         .expect("committed");

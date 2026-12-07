@@ -1625,6 +1625,31 @@ pub fn document_cross_origin_isolated<'gc>(
         .is_some_and(|window| cx.context_cross_origin_isolated(cx.window_context(window)))
 }
 
+/// Sets whether `document`'s realm is a secure context
+/// (`CommitNavigation`'s `is_secure_context`).
+pub fn set_document_is_secure_context<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+    is_secure_context: bool,
+) {
+    if let Some(window) = cx.window_of(document) {
+        cx.set_context_is_secure_context(cx.window_context(window), is_secure_context);
+    }
+}
+
+/// Whether `document`'s realm is a secure context.
+pub fn document_is_secure_context<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) -> bool {
+    cx.window_of(document)
+        .is_some_and(|window| cx.context_is_secure_context(cx.window_context(window)))
+}
+
+/// Whether `url` parses as a potentially trustworthy URL (W3C Secure
+/// Contexts); used as the default for standalone `create_window` helpers that
+/// do not receive a browser-computed flag.
+pub fn is_url_potentially_trustworthy(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| site::is_potentially_trustworthy_url(&parsed))
+}
+
 /// What `document` is sandboxed by, as its host committed it (the DOM's
 /// bits, read as flags).
 pub fn document_sandbox<'gc>(

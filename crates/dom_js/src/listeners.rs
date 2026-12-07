@@ -135,10 +135,17 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         proxy_of: Option<&dom_api::WindowRoot>,
         origin: dom_api::RealmOrigin,
     ) -> (crate::frames::Realm, dom::NodeRoot) {
-        crate::frames::create_realm(self.scope, cross_origin_isolated, proxy_of, origin)
+        crate::frames::create_realm(
+            self.scope,
+            cross_origin_isolated,
+            is_secure_context,
+            proxy_of,
+            origin,
+        )
     }
 
     fn realm_made(

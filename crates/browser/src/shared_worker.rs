@@ -61,6 +61,10 @@ struct WorkerProcessKey {
 struct WorkerOptionsKey {
     module: bool,
     credentials: CredentialsMode,
+    /// Client creation context secure-contextness (HTML `#dom-sharedworker`,
+    /// Chromium's `SharedWorkerInstance::creation_context_type`): mismatching
+    /// clients within the same `StorageKey` receive a plain `error` event.
+    is_secure_context: bool,
 }
 
 /// One connecting `Window` document's client handle (HTML's owner set entry,
@@ -237,6 +241,7 @@ impl SharedWorkerService {
         let options = WorkerOptionsKey {
             module,
             credentials,
+            is_secure_context: owner_params.policy_container.is_web_secure_context,
         };
 
         // Per HTML `#dom-sharedworker`, tuple-origin documents deduplicate by
@@ -417,13 +422,13 @@ impl SharedWorkerService {
             fail_all(self, pool, pending);
             return;
         };
-        let worker_is_secure_context = if is_blob_url(&response.head.url) {
-            blob_maker
-                .unwrap_or(owner_params.policy_container)
-                .is_web_secure_context
-        } else {
-            owner_params.policy_container.is_web_secure_context
-        };
+        let is_blob = is_blob_url(&response.head.url);
+        let blob_secure = !is_blob || blob_maker.is_none_or(|maker| maker.is_web_secure_context);
+        let url_secure = is_blob
+            || url::Url::parse(&response.head.url)
+                .is_ok_and(|url| site::is_potentially_trustworthy_url(&url));
+        let worker_is_secure_context =
+            owner_params.policy_container.is_web_secure_context && blob_secure && url_secure;
 
         let opaque = is_data_url || !owner_params.origin.is_tuple();
         let (worker_origin, worker_storage_key, worker_isolation, cross_origin_isolated) = if opaque
@@ -509,6 +514,7 @@ impl SharedWorkerService {
                 credentials: host.options.credentials,
                 source,
                 cross_origin_isolated,
+                is_secure_context: worker_is_secure_context,
             })),
         );
         self.workers.insert(
@@ -942,6 +948,18 @@ mod tests {
             coep: Coep,
             isolation: Option<&str>,
         ) -> (RendererId, LocalFrameToken, u64) {
+            self.add_client_with_secure(partition, origin, top_origin, coep, isolation, true)
+        }
+
+        fn add_client_with_secure(
+            &mut self,
+            partition: &StoragePartition,
+            origin: &str,
+            top_origin: &str,
+            coep: Coep,
+            isolation: Option<&str>,
+            is_web_secure_context: bool,
+        ) -> (RendererId, LocalFrameToken, u64) {
             let on_event = self.on_event.clone();
             let mut rph = RenderProcessHost::launch(
                 test_flags(),
@@ -984,7 +1002,7 @@ mod tests {
                         opener_policy:
                             net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
                         embedder_policy: coep,
-                        is_web_secure_context: true,
+                        is_web_secure_context,
                     },
                     isolation,
                 })
@@ -1935,6 +1953,252 @@ mod tests {
             msgs.iter()
                 .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
         );
+
+        p.close();
+    }
+
+    #[test]
+    fn shared_worker_rejects_mismatched_secure_context_and_propagates_flag() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        // Same StorageKey (`https://a.test` top-level), differing only in
+        // `is_web_secure_context` (e.g. an intermediate `http:` ancestor inside
+        // an `https://a.test -> http://b.test -> https://a.test` chain vs a
+        // direct `https://a.test` frame).
+        let (r_sec, root_sec, l_sec) = f.add_client_with_secure(
+            &p,
+            "https://a.test/",
+            "https://a.test/",
+            Coep::UnsafeNone,
+            None,
+            true,
+        );
+        let (r_insec, root_insec, l_insec) = f.add_client_with_secure(
+            &p,
+            "https://a.test/",
+            "https://a.test/",
+            Coep::UnsafeNone,
+            None,
+            false,
+        );
+
+        // 1. Secure client creates the worker -> `init.is_secure_context == true`.
+        let (p1, _) = f.export_port(&p, r_sec, 1);
+        f.connect(
+            &p,
+            r_sec,
+            root_sec,
+            l_sec,
+            1,
+            "https://a.test/w.js",
+            "shared",
+            false,
+            CredentialsMode::SameOrigin,
+            p1,
+        )
+        .unwrap();
+        let t1 = f.only_worker_token();
+        f.hosts.on_shared_worker_script_fetched(
+            t1,
+            js_response("https://a.test/w.js", "onconnect = () => {};", None),
+        );
+        let w1 = f.hosts.shared_worker_renderer_for_testing(t1).unwrap();
+        let init1 = f
+            .drain_messages(w1)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for secure client");
+        assert!(init1.is_secure_context);
+
+        // 2. Insecure client with identical StorageKey/url/name/options gets error.
+        let (p2, s2) = f.export_port(&p, r_insec, 2);
+        f.connect(
+            &p,
+            r_insec,
+            root_insec,
+            l_insec,
+            2,
+            "https://a.test/w.js",
+            "shared",
+            false,
+            CredentialsMode::SameOrigin,
+            p2,
+        )
+        .unwrap();
+        let msgs = f.drain_messages(r_insec);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 2 })),
+            "expected SharedWorkerError on secure-context mismatch: {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
+        );
+
+        // 3. Reverse: insecure client first -> `init.is_secure_context == false`,
+        //    secure client second -> rejected with SharedWorkerError.
+        let (p3, _) = f.export_port(&p, r_insec, 3);
+        f.connect(
+            &p,
+            r_insec,
+            root_insec,
+            l_insec,
+            3,
+            "https://a.test/w2.js",
+            "rev",
+            false,
+            CredentialsMode::SameOrigin,
+            p3,
+        )
+        .unwrap();
+        let t2 = f.worker_tokens().into_iter().find(|t| *t != t1).unwrap();
+        f.hosts.on_shared_worker_script_fetched(
+            t2,
+            js_response("https://a.test/w2.js", "onconnect = () => {};", None),
+        );
+        let w2 = f.hosts.shared_worker_renderer_for_testing(t2).unwrap();
+        let init2 = f
+            .drain_messages(w2)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for insecure client");
+        assert!(!init2.is_secure_context);
+
+        let (p4, s4) = f.export_port(&p, r_sec, 4);
+        f.connect(
+            &p,
+            r_sec,
+            root_sec,
+            l_sec,
+            4,
+            "https://a.test/w2.js",
+            "rev",
+            false,
+            CredentialsMode::SameOrigin,
+            p4,
+        )
+        .unwrap();
+        let msgs_sec = f.drain_messages(r_sec);
+        assert!(
+            msgs_sec
+                .iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 4 })),
+            "expected SharedWorkerError when secure client joins insecure worker: {msgs_sec:?}"
+        );
+        assert!(
+            msgs_sec
+                .iter()
+                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s4))
+        );
+
+        // 4. `blob:` URL created by an insecure policy container yields
+        //    `is_secure_context == false` even when opened by a secure owner,
+        //    while one created by a secure policy container stays `true`
+        //    (including `blob:null/...` whose URL origin is opaque).
+        let origin = url::Url::parse("https://a.test/").unwrap().origin();
+        let blob_partition = BlobPartition::StorageKey(site::StorageKey::first_party(&origin));
+        let insec_blob = "blob:https://a.test/22222222-2222-2222-2222-222222222222";
+        p.network()
+            .register_blob_url(
+                r_sec.0,
+                None,
+                blob_partition.clone(),
+                insec_blob,
+                "text/javascript".to_owned(),
+                b"onconnect = () => {};".to_vec().into(),
+                net::policy_container::PolicyContainer {
+                    is_web_secure_context: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (p5, _) = f.export_port(&p, r_sec, 5);
+        f.connect(
+            &p,
+            r_sec,
+            root_sec,
+            l_sec,
+            5,
+            insec_blob,
+            "b-insec",
+            false,
+            CredentialsMode::SameOrigin,
+            p5,
+        )
+        .unwrap();
+        let ContentsEvent::SharedWorkerScriptFetched {
+            worker: tb1,
+            result: rb1,
+        } = f.events.try_recv().unwrap()
+        else {
+            panic!("expected SharedWorkerScriptFetched for insecure blob");
+        };
+        f.hosts.on_shared_worker_script_fetched(tb1, *rb1);
+        let wb1 = f.hosts.shared_worker_renderer_for_testing(tb1).unwrap();
+        let init_b1 = f
+            .drain_messages(wb1)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for insecure blob");
+        assert!(!init_b1.is_secure_context);
+
+        let sec_blob = "blob:https://a.test/33333333-3333-3333-3333-333333333333";
+        p.network()
+            .register_blob_url(
+                r_sec.0,
+                None,
+                blob_partition,
+                sec_blob,
+                "text/javascript".to_owned(),
+                b"onconnect = () => {};".to_vec().into(),
+                net::policy_container::PolicyContainer {
+                    is_web_secure_context: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (p6, _) = f.export_port(&p, r_sec, 6);
+        f.connect(
+            &p,
+            r_sec,
+            root_sec,
+            l_sec,
+            6,
+            sec_blob,
+            "b-sec",
+            false,
+            CredentialsMode::SameOrigin,
+            p6,
+        )
+        .unwrap();
+        let ContentsEvent::SharedWorkerScriptFetched {
+            worker: tb2,
+            result: rb2,
+        } = f.events.try_recv().unwrap()
+        else {
+            panic!("expected SharedWorkerScriptFetched for secure blob");
+        };
+        f.hosts.on_shared_worker_script_fetched(tb2, *rb2);
+        let wb2 = f.hosts.shared_worker_renderer_for_testing(tb2).unwrap();
+        let init_b2 = f
+            .drain_messages(wb2)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for secure blob");
+        assert!(init_b2.is_secure_context);
 
         p.close();
     }

@@ -216,12 +216,11 @@ fn create_worker_realm<'s>(
                 params.origin,
                 dom::DomString::new(&params.name),
             );
-            cx.set_context_time_origin(cx.worker_global_context(global), params.time_origin);
-            cx.set_context_cross_origin_isolated(
-                cx.worker_global_context(global),
-                params.cross_origin_isolated,
-            );
-            cx.set_context_agent_cluster(cx.worker_global_context(global), params.agent_cluster);
+            let exec_context = cx.worker_global_context(global);
+            cx.set_context_time_origin(exec_context, params.time_origin);
+            cx.set_context_cross_origin_isolated(exec_context, params.cross_origin_isolated);
+            cx.set_context_is_secure_context(exec_context, params.is_secure_context);
+            cx.set_context_agent_cluster(exec_context, params.agent_cluster);
             if params.module {
                 cx.set_worker_global_module(global);
             }
@@ -229,7 +228,7 @@ fn create_worker_realm<'s>(
             Persistent::new(cx.gc, global)
         })
     };
-    templates::install(scope, proxy, gkind);
+    templates::install(scope, proxy, gkind, params.is_secure_context);
     crate::window::install_queue_microtask(scope, proxy);
     if web_tests {
         crate::engine::install_test_runner(scope, proxy);

@@ -23,6 +23,46 @@ use crate::named::{IndexedSetter, NamedCalls, NamedProperties};
 use crate::state::{self, Scope, State};
 use crate::window::CachedAccessor;
 
+/// Per-interface `[SecureContext]` members withheld from the shared
+/// per-isolate `FunctionTemplate` and installed lazily per secure
+/// `v8::Context` (Blink's `InstallConditionalFeatures`).
+#[derive(Default)]
+pub(crate) struct SecureMembers {
+    /// Constants for the interface object (their prototype copies live in
+    /// `prototype` in table order).
+    constants: Vec<(&'static str, u32)>,
+    /// Static methods and getters for the interface object (or namespace).
+    static_members: Vec<SecureStatic>,
+    /// Prototype members (or own members for `#[global]`), in table order.
+    prototype: Vec<SecureProto>,
+    /// `[LegacyUnforgeable]` own members (on `#[global]` interfaces).
+    unforgeable: Vec<SecureProto>,
+}
+
+impl SecureMembers {
+    fn is_empty(&self) -> bool {
+        self.constants.is_empty()
+            && self.static_members.is_empty()
+            && self.prototype.is_empty()
+            && self.unforgeable.is_empty()
+    }
+}
+
+enum SecureStatic {
+    Method(&'static str, v8::Global<v8::FunctionTemplate>),
+    Getter(&'static str, v8::Global<v8::FunctionTemplate>),
+}
+
+enum SecureProto {
+    Constant(&'static str, u32),
+    Method(&'static str, v8::Global<v8::FunctionTemplate>),
+    Attribute {
+        name: &'static str,
+        getter: v8::Global<v8::FunctionTemplate>,
+        setter: Option<v8::Global<v8::FunctionTemplate>>,
+    },
+}
+
 /// `INTERFACES[interface]`'s template (`DOMException`'s at
 /// `INTERFACES.len()`, `QuotaExceededError`'s after it), made at the
 /// first ask.
@@ -44,8 +84,19 @@ pub(crate) fn template<'s>(
     } else if interface == exception::quota_slot() {
         exception::make_quota_template(scope)
     } else {
-        let (template, named) = make_template(scope, interface);
-        scope.state_mut().0.named[interface] = named;
+        let (template, named, secure) = make_template(scope, interface);
+        let parent_has_secure = INTERFACES[interface].parent.is_some_and(|parent| {
+            let parent_idx = INTERFACES
+                .iter()
+                .position(|desc| desc.name == parent)
+                .expect("a parent of the table");
+            scope.state().0.has_secure_in_chain[parent_idx]
+        });
+        let has_own_secure = secure.is_some();
+        let state = scope.state_mut().0;
+        state.named[interface] = named;
+        state.secure_members[interface] = secure;
+        state.has_secure_in_chain[interface] = has_own_secure || parent_has_secure;
         template
     };
     let global = v8::Global::new(scope.scope(), template);
@@ -53,12 +104,17 @@ pub(crate) fn template<'s>(
     template
 }
 
-/// `INTERFACES[interface]`'s template, and its named properties' special
-/// operations, which its interceptors call.
+/// `INTERFACES[interface]`'s template, its named properties' special
+/// operations, and any `[SecureContext]` members withheld for per-context
+/// installation.
 fn make_template<'s>(
     scope: &mut Scope<'_, 's, '_>,
     interface: usize,
-) -> (v8::Local<'s, v8::FunctionTemplate>, NamedCalls) {
+) -> (
+    v8::Local<'s, v8::FunctionTemplate>,
+    NamedCalls,
+    Option<SecureMembers>,
+) {
     let desc = INTERFACES[interface];
     let mut constructor = Constructor {
         scope: scope.scope(),
@@ -105,13 +161,18 @@ fn make_template<'s>(
     let scope = scope.scope();
     let prototype = template.prototype_template(scope);
     to_string_tag(scope, prototype, desc.name);
+    let mut secure = SecureMembers::default();
     // WebIDL's constants: on the interface object, read-only, not
     // configurable; on the prototype too, in the members' order (below).
     for member in desc.members {
         if let MemberKind::Constant(value) = member.kind {
-            let name = string(scope, member.name);
-            let value = v8::Integer::new_from_unsigned(scope, value);
-            template.set_with_attr(name.into(), value.into(), constant());
+            if member.secure_context {
+                secure.constants.push((member.name, value));
+            } else {
+                let name = string(scope, member.name);
+                let value = v8::Integer::new_from_unsigned(scope, value);
+                template.set_with_attr(name.into(), value.into(), constant());
+            }
         }
     }
     let signature = v8::Signature::new(scope, template);
@@ -128,6 +189,7 @@ fn make_template<'s>(
         setters: Vec::new(),
         pairs: None,
         named: NamedCalls::default(),
+        secure,
         only_unforgeable: false,
         kind,
     };
@@ -139,6 +201,7 @@ fn make_template<'s>(
         instance,
         pairs,
         named,
+        secure,
         ..
     } = members;
     for (ancestor, ancestor_template) in own_ancestors {
@@ -155,6 +218,7 @@ fn make_template<'s>(
             setters: Vec::new(),
             pairs: None,
             named: NamedCalls::default(),
+            secure: SecureMembers::default(),
             only_unforgeable: true,
             kind,
         };
@@ -248,7 +312,7 @@ fn make_template<'s>(
     if let Some(install) = pairs {
         install(scope, prototype, signature);
     }
-    (template, named)
+    (template, named, (!secure.is_empty()).then_some(secure))
 }
 
 /// An accessor's function named `prefix name` (WebIDL's for an attribute's
@@ -345,6 +409,7 @@ struct Members<'a, 's, 'i> {
     kind: GlobalKind,
     setters: Vec<(&'static str, v8::Local<'s, v8::FunctionTemplate>)>,
     named: NamedCalls,
+    secure: SecureMembers,
 }
 
 impl<'s> Members<'_, 's, '_> {
@@ -379,31 +444,46 @@ impl<'s> Members<'_, 's, '_> {
         ordered.sort_unstable_by_key(|(index, _)| *index);
         let global = desc.global;
         let signature = self.signature;
-        let (scope, prototype, instance, setters) = (
+        let (scope, prototype, instance, setters, secure) = (
             &mut *self.scope,
             self.prototype,
             self.instance,
             &mut self.setters,
+            &mut self.secure,
         );
         for (index, member) in ordered {
+            let is_secure = desc.members[index].secure_context;
             match member {
                 Ordered::Constant(name, value) => {
-                    let name = string(scope, name);
-                    let value = v8::Integer::new_from_unsigned(scope, value);
-                    prototype.set_with_attr(name.into(), value.into(), constant());
+                    if is_secure {
+                        secure.prototype.push(SecureProto::Constant(name, value));
+                    } else {
+                        let name = string(scope, name);
+                        let value = v8::Integer::new_from_unsigned(scope, value);
+                        prototype.set_with_attr(name.into(), value.into(), constant());
+                    }
                 }
                 Ordered::Method(name, function, is_unforgeable) => {
-                    let name = string(scope, name);
-                    if is_unforgeable {
-                        instance.set_with_attr(
-                            name.into(),
-                            function.into(),
-                            unforgeable() | v8::PropertyAttribute::READ_ONLY,
-                        );
-                    } else if global {
-                        instance.set(name.into(), function.into());
+                    if is_secure {
+                        let entry = SecureProto::Method(name, v8::Global::new(scope, function));
+                        if is_unforgeable {
+                            secure.unforgeable.push(entry);
+                        } else {
+                            secure.prototype.push(entry);
+                        }
                     } else {
-                        prototype.set(name.into(), function.into());
+                        let name = string(scope, name);
+                        if is_unforgeable {
+                            instance.set_with_attr(
+                                name.into(),
+                                function.into(),
+                                unforgeable() | v8::PropertyAttribute::READ_ONLY,
+                            );
+                        } else if global {
+                            instance.set(name.into(), function.into());
+                        } else {
+                            prototype.set(name.into(), function.into());
+                        }
                     }
                 }
                 // An attribute: its getter, and its setter if it isn't
@@ -422,15 +502,28 @@ impl<'s> Members<'_, 's, '_> {
                     if let Some(setter) = setter {
                         name_accessor(scope, setter, "set", name);
                     }
-                    let name = string(scope, name);
-                    let (on, attributes) = if is_unforgeable {
-                        (instance, unforgeable())
-                    } else if global {
-                        (instance, v8::PropertyAttribute::NONE)
+                    if is_secure {
+                        let entry = SecureProto::Attribute {
+                            name,
+                            getter: v8::Global::new(scope, getter),
+                            setter: setter.map(|s| v8::Global::new(scope, s)),
+                        };
+                        if is_unforgeable {
+                            secure.unforgeable.push(entry);
+                        } else {
+                            secure.prototype.push(entry);
+                        }
                     } else {
-                        (prototype, v8::PropertyAttribute::NONE)
-                    };
-                    on.set_accessor_property(name.into(), Some(getter), setter, attributes);
+                        let name = string(scope, name);
+                        let (on, attributes) = if is_unforgeable {
+                            (instance, unforgeable())
+                        } else if global {
+                            (instance, v8::PropertyAttribute::NONE)
+                        } else {
+                            (prototype, v8::PropertyAttribute::NONE)
+                        };
+                        on.set_accessor_property(name.into(), Some(getter), setter, attributes);
+                    }
                 }
             }
         }
@@ -584,7 +677,7 @@ impl Members<'_, '_, '_> {
     fn takes<M: TypedMember>(&self) -> bool {
         let desc = &INTERFACES[M::INTERFACE].members[M::MEMBER];
         M::INTERFACE == self.interface
-            && (!self.only_unforgeable || desc.unforgeable)
+            && (!self.only_unforgeable || (desc.unforgeable && !desc.secure_context))
             && self.kind.has(desc.exposed)
     }
 
@@ -617,7 +710,14 @@ impl Members<'_, '_, '_> {
                 let (function, length) = overloaded_template(self.scope, set, kind);
                 let function = maybe_rejecting(self.scope, function, desc.returns, length);
                 if desc.is_static {
-                    self.template.set(name.into(), function.into());
+                    if desc.secure_context {
+                        let global = v8::Global::new(self.scope, function);
+                        self.secure
+                            .static_members
+                            .push(SecureStatic::Method(M::NAME, global));
+                    } else {
+                        self.template.set(name.into(), function.into());
+                    }
                 } else {
                     self.methods
                         .push((M::MEMBER, M::NAME, function, desc.unforgeable));
@@ -749,13 +849,20 @@ impl Members<'_, '_, '_> {
             // object, read-only.
             MemberKind::Getter if desc.is_static => {
                 name_accessor(self.scope, function, "get", M::NAME);
-                let name = string(self.scope, M::NAME);
-                self.template.set_accessor_property(
-                    name.into(),
-                    Some(function),
-                    None,
-                    v8::PropertyAttribute::NONE,
-                );
+                if desc.secure_context {
+                    let global = v8::Global::new(self.scope, function);
+                    self.secure
+                        .static_members
+                        .push(SecureStatic::Getter(M::NAME, global));
+                } else {
+                    let name = string(self.scope, M::NAME);
+                    self.template.set_accessor_property(
+                        name.into(),
+                        Some(function),
+                        None,
+                        v8::PropertyAttribute::NONE,
+                    );
+                }
             }
             MemberKind::Getter => {
                 self.getters
@@ -764,8 +871,15 @@ impl Members<'_, '_, '_> {
             MemberKind::Setter => self.setters.push((M::NAME, function)),
             MemberKind::Method => {
                 if desc.is_static {
-                    let name = string(self.scope, M::NAME);
-                    self.template.set(name.into(), function.into());
+                    if desc.secure_context {
+                        let global = v8::Global::new(self.scope, function);
+                        self.secure
+                            .static_members
+                            .push(SecureStatic::Method(M::NAME, global));
+                    } else {
+                        let name = string(self.scope, M::NAME);
+                        self.template.set(name.into(), function.into());
+                    }
                 } else {
                     self.methods
                         .push((M::MEMBER, M::NAME, function, desc.unforgeable));
@@ -1493,6 +1607,9 @@ pub(crate) fn new_wrapper_unwrapped<'s>(
         bindings::Boilerplate::instantiate(scope_, instance).expect("a wrapper boilerplate");
     let context = v8::Global::new(scope_, context);
     scope.state_mut().0.boilerplates[interface] = Some((context, boilerplate));
+    if scope.state().0.has_secure_in_chain[interface] {
+        ensure_secure_prototype_chain(scope, interface);
+    }
     let boilerplate = {
         let (state, mut no_gc) = scope.state();
         let (_, boilerplate) = state.boilerplates[interface]
@@ -1534,12 +1651,18 @@ pub fn install(
     scope: &mut v8::PinScope<'_, '_>,
     global: v8::Local<'_, v8::Object>,
     kind: GlobalKind,
+    is_secure_context: bool,
 ) {
     state::install(scope, kind);
     let window = kind == GlobalKind::Window;
     let names = INTERFACES
         .iter()
-        .map(|interface| (interface.name, kind.has(interface.exposed)))
+        .map(|interface| {
+            (
+                interface.name,
+                kind.has(interface.exposed) && (!interface.secure_context || is_secure_context),
+            )
+        })
         .chain([("DOMException", true), ("QuotaExceededError", true)])
         .chain(
             CALLBACK_INTERFACES
@@ -1572,6 +1695,9 @@ pub fn install(
             .iter()
             .position(|interface| interface.name == name)
             .expect("an interface of the table");
+        if INTERFACES[index].secure_context && !is_secure_context {
+            continue;
+        }
         let alias = string(scope, alias);
         let data = v8::Integer::new(scope, i32::try_from(index).expect("a small table"));
         global.set_lazy_data_property_with_data(
@@ -1591,6 +1717,9 @@ pub fn install(
             if entry.kind != MemberKind::LegacyFactory {
                 continue;
             }
+            if (desc.secure_context || entry.secure_context) && !is_secure_context {
+                continue;
+            }
             let name = string(scope, entry.name);
             let data = v8::Integer::new_from_unsigned(scope, factory_data(interface, member));
             global.set_lazy_data_property_with_data(
@@ -1604,6 +1733,438 @@ pub fn install(
             );
         }
     }
+}
+
+/// Upgrades an existing reused initial `about:blank` realm whose
+/// `is_secure_context` transitioned from `false` to `true`: installs missing
+/// lazy `[SecureContext]` globals and adds `[SecureContext]` members to any
+/// interface templates already instantiated in this isolate.
+pub(crate) fn upgrade_to_secure_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    kind: GlobalKind,
+) {
+    let window = kind == GlobalKind::Window;
+    for (index, interface) in INTERFACES.iter().enumerate() {
+        if !interface.secure_context || !kind.has(interface.exposed) {
+            continue;
+        }
+        let name = string(scope, interface.name);
+        if global.has_own_property(scope, name.into()) != Some(false) {
+            continue;
+        }
+        let data = v8::Integer::new(scope, i32::try_from(index).expect("a small table"));
+        global.set_lazy_data_property_with_data(
+            scope,
+            name.into(),
+            interface_object,
+            data.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+            v8::SideEffectType::HasNoSideEffect,
+            v8::SideEffectType::HasSideEffect,
+        );
+    }
+    if window {
+        for (alias, name) in LEGACY_WINDOW_ALIASES {
+            let index = INTERFACES
+                .iter()
+                .position(|interface| interface.name == name)
+                .expect("an interface of the table");
+            if !INTERFACES[index].secure_context {
+                continue;
+            }
+            let alias = string(scope, alias);
+            if global.has_own_property(scope, alias.into()) != Some(false) {
+                continue;
+            }
+            let data = v8::Integer::new(scope, i32::try_from(index).expect("a small table"));
+            global.set_lazy_data_property_with_data(
+                scope,
+                alias.into(),
+                interface_object,
+                data.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+                v8::SideEffectType::HasNoSideEffect,
+                v8::SideEffectType::HasSideEffect,
+            );
+        }
+        for (interface, desc) in INTERFACES.iter().enumerate() {
+            for (member, entry) in desc.members.iter().enumerate() {
+                if entry.kind != MemberKind::LegacyFactory
+                    || !(desc.secure_context || entry.secure_context)
+                {
+                    continue;
+                }
+                let name = string(scope, entry.name);
+                if global.has_own_property(scope, name.into()) != Some(false) {
+                    continue;
+                }
+                let data = v8::Integer::new_from_unsigned(scope, factory_data(interface, member));
+                global.set_lazy_data_property_with_data(
+                    scope,
+                    name.into(),
+                    legacy_factory_object,
+                    data.into(),
+                    v8::PropertyAttribute::DONT_ENUM,
+                    v8::SideEffectType::HasNoSideEffect,
+                    v8::SideEffectType::HasSideEffect,
+                );
+            }
+        }
+    }
+    let current = scope.get_current_context();
+    let Some(mut state_scope) = state::scope(scope) else {
+        return;
+    };
+    let to_update: Vec<usize> = {
+        let state = state_scope.state_mut().0;
+        for slot in &mut state.boilerplates {
+            if slot.as_ref().is_some_and(|(ctx, _)| *ctx == current) {
+                *slot = None;
+            }
+        }
+        (0..INTERFACES.len())
+            .filter(|&index| {
+                !INTERFACES[index].namespace
+                    && state.templates[index].is_some()
+                    && state.secure_members[index].is_some()
+            })
+            .collect()
+    };
+    for index in to_update {
+        let function = template(&mut state_scope, index).get_function(state_scope.scope());
+        if let Some(function) = function {
+            ensure_secure_on_interface(&mut state_scope, index, function);
+        }
+    }
+}
+
+/// Eagerly installs any `[SecureContext]` members declared on the `#[global]`
+/// interface for `kind` and its ancestor prototype chain (e.g.
+/// `WorkerGlobalScope.prototype`) in `context`.
+pub(crate) fn install_global_secure_members(
+    scope: &mut Scope<'_, '_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    kind: GlobalKind,
+) {
+    let name = match kind {
+        GlobalKind::Window => "Window",
+        GlobalKind::DedicatedWorker => "DedicatedWorkerGlobalScope",
+        GlobalKind::SharedWorker => "SharedWorkerGlobalScope",
+    };
+    let Some(index) = INTERFACES.iter().position(|desc| desc.name == name) else {
+        return;
+    };
+    let _ = template(scope, index);
+    if !scope.state().0.has_secure_in_chain[index] {
+        return;
+    }
+    ensure_secure_prototype_chain(scope, index);
+    if scope.state().0.secure_members[index].is_none() {
+        return;
+    }
+    let global = context.global(scope.scope());
+    let marker = secure_global_marker(scope);
+    let scope_ = scope.scope();
+    let Some(proto_val) = global.get_prototype(scope_) else {
+        return;
+    };
+    let Ok(proto) = v8::Local::<v8::Object>::try_from(proto_val) else {
+        return;
+    };
+    if proto.has_private(scope_, marker) == Some(true) {
+        return;
+    }
+    let true_val = v8::Boolean::new(scope_, true);
+    let _ = proto.set_private(scope_, marker, true_val.into());
+    install_secure_proto_entries(scope, index, global, false, true);
+    install_secure_proto_entries(scope, index, global, true, true);
+}
+
+fn secure_marker<'s>(scope: &mut Scope<'_, 's, '_>) -> v8::Local<'s, v8::Private> {
+    let cached = {
+        let (state, mut no_gc) = scope.state();
+        state
+            .secure_marker
+            .as_ref()
+            .map(|marker| no_gc.local(marker))
+    };
+    if let Some(marker) = cached {
+        return marker;
+    }
+    let name = string(scope.scope(), "machopo:templates:secure_installed");
+    let marker = v8::Private::for_api(scope.scope(), Some(name));
+    let global = v8::Global::new(scope.scope(), marker);
+    scope.state_mut().0.secure_marker = Some(global);
+    marker
+}
+
+fn secure_global_marker<'s>(scope: &mut Scope<'_, 's, '_>) -> v8::Local<'s, v8::Private> {
+    let cached = {
+        let (state, mut no_gc) = scope.state();
+        state
+            .secure_global_marker
+            .as_ref()
+            .map(|marker| no_gc.local(marker))
+    };
+    if let Some(marker) = cached {
+        return marker;
+    }
+    let name = string(scope.scope(), "machopo:templates:secure_global_installed");
+    let marker = v8::Private::for_api(scope.scope(), Some(name));
+    let global = v8::Global::new(scope.scope(), marker);
+    scope.state_mut().0.secure_global_marker = Some(global);
+    marker
+}
+
+/// Ensures `[SecureContext]` members are installed on `interface` and every
+/// ancestor interface in the current realm, if the current realm is a secure
+/// context.
+fn ensure_secure_prototype_chain(scope: &mut Scope<'_, '_, '_>, interface: usize) {
+    let context = scope.scope().get_current_context();
+    if !crate::conditional_features::is_secure_context_in(scope, context) {
+        return;
+    }
+    let mut current = Some(interface);
+    while let Some(idx) = current {
+        if !scope.state().0.has_secure_in_chain[idx] {
+            break;
+        }
+        if scope.state().0.secure_members[idx].is_some()
+            && let Some(function) = template(scope, idx).get_function(scope.scope())
+        {
+            ensure_secure_on_interface_unchecked(scope, idx, function);
+        }
+        current = INTERFACES[idx].parent.map(|parent| {
+            INTERFACES
+                .iter()
+                .position(|desc| desc.name == parent)
+                .expect("a parent of the table")
+        });
+    }
+}
+
+/// Ensures `[SecureContext]` members are installed on `function` and its
+/// `prototype` in the current realm when it is a secure context.
+fn ensure_secure_on_interface(
+    scope: &mut Scope<'_, '_, '_>,
+    interface: usize,
+    function: v8::Local<'_, v8::Function>,
+) {
+    if scope.state().0.secure_members[interface].is_none() {
+        return;
+    }
+    let context = scope.scope().get_current_context();
+    if !crate::conditional_features::is_secure_context_in(scope, context) {
+        return;
+    }
+    ensure_secure_on_interface_unchecked(scope, interface, function);
+}
+
+fn ensure_secure_on_interface_unchecked(
+    scope: &mut Scope<'_, '_, '_>,
+    interface: usize,
+    function: v8::Local<'_, v8::Function>,
+) {
+    let marker = secure_marker(scope);
+    let scope_ = scope.scope();
+    let true_val = v8::Boolean::new(scope_, true);
+    if function.has_private(scope_, marker) != Some(true) {
+        let _ = function.set_private(scope_, marker, true_val.into());
+        install_secure_statics(scope, interface, function.into(), true);
+    }
+    let proto_key = string(scope.scope(), "prototype");
+    if let Some(proto_val) = function.get(scope.scope(), proto_key.into())
+        && let Ok(proto) = v8::Local::<v8::Object>::try_from(proto_val)
+    {
+        let marker = secure_marker(scope);
+        let scope_ = scope.scope();
+        if proto.has_private(scope_, marker) != Some(true) {
+            let _ = proto.set_private(scope_, marker, true_val.into());
+            // For `#[global]` interfaces, methods and attributes belong on the
+            // global object itself (installed by `install_global_secure_members`);
+            // only constants go on its prototype.
+            if INTERFACES[interface].global {
+                let constants: Vec<(&'static str, u32)> = scope.state().0.secure_members[interface]
+                    .as_ref()
+                    .map(|secure| secure.constants.clone())
+                    .unwrap_or_default();
+                let scope_ = scope.scope();
+                for (name, value) in constants {
+                    let key = string(scope_, name);
+                    let value = v8::Integer::new_from_unsigned(scope_, value);
+                    let _ = proto.define_own_property(scope_, key.into(), value.into(), constant());
+                }
+            } else {
+                install_secure_proto_entries(scope, interface, proto, false, false);
+            }
+        }
+    }
+}
+
+enum LocalStatic<'s> {
+    Method(&'static str, v8::Local<'s, v8::FunctionTemplate>),
+    Getter(&'static str, v8::Local<'s, v8::FunctionTemplate>),
+}
+
+enum LocalProto<'s> {
+    Constant(&'static str, u32),
+    Method(&'static str, v8::Local<'s, v8::FunctionTemplate>),
+    Attribute {
+        name: &'static str,
+        getter: v8::Local<'s, v8::FunctionTemplate>,
+        setter: Option<v8::Local<'s, v8::FunctionTemplate>>,
+    },
+}
+
+fn install_secure_statics(
+    scope: &mut Scope<'_, '_, '_>,
+    interface: usize,
+    target: v8::Local<'_, v8::Object>,
+    include_constants: bool,
+) {
+    let (constants, statics): (Vec<_>, Vec<_>) = {
+        let (state, mut no_gc) = scope.state();
+        let Some(secure) = state.secure_members[interface].as_ref() else {
+            return;
+        };
+        let constants = if include_constants {
+            secure.constants.clone()
+        } else {
+            Vec::new()
+        };
+        let statics = secure
+            .static_members
+            .iter()
+            .map(|entry| match entry {
+                SecureStatic::Method(name, ft) => LocalStatic::Method(name, no_gc.local(ft)),
+                SecureStatic::Getter(name, ft) => LocalStatic::Getter(name, no_gc.local(ft)),
+            })
+            .collect();
+        (constants, statics)
+    };
+    let scope_ = scope.scope();
+    for (name, value) in constants {
+        let key = string(scope_, name);
+        let value = v8::Integer::new_from_unsigned(scope_, value);
+        let _ = target.define_own_property(scope_, key.into(), value.into(), constant());
+    }
+    for entry in statics {
+        match entry {
+            LocalStatic::Method(name, ft) => {
+                if let Some(function) = ft.get_function(scope_) {
+                    let key = string(scope_, name);
+                    function.set_name(key);
+                    let _ = target.define_own_property(
+                        scope_,
+                        key.into(),
+                        function.into(),
+                        v8::PropertyAttribute::NONE,
+                    );
+                }
+            }
+            LocalStatic::Getter(name, ft) => {
+                define_secure_accessor(scope_, target, name, ft, None, false);
+            }
+        }
+    }
+}
+
+fn install_secure_proto_entries(
+    scope: &mut Scope<'_, '_, '_>,
+    interface: usize,
+    target: v8::Local<'_, v8::Object>,
+    unforgeable_entries: bool,
+    skip_constants: bool,
+) {
+    let entries: Vec<LocalProto<'_>> = {
+        let (state, mut no_gc) = scope.state();
+        let Some(secure) = state.secure_members[interface].as_ref() else {
+            return;
+        };
+        let list = if unforgeable_entries {
+            &secure.unforgeable
+        } else {
+            &secure.prototype
+        };
+        list.iter()
+            .filter_map(|entry| match entry {
+                SecureProto::Constant(name, value) => {
+                    (!skip_constants).then_some(LocalProto::Constant(name, *value))
+                }
+                SecureProto::Method(name, ft) => Some(LocalProto::Method(name, no_gc.local(ft))),
+                SecureProto::Attribute {
+                    name,
+                    getter,
+                    setter,
+                } => Some(LocalProto::Attribute {
+                    name,
+                    getter: no_gc.local(getter),
+                    setter: setter.as_ref().map(|s| no_gc.local(s)),
+                }),
+            })
+            .collect()
+    };
+    let scope_ = scope.scope();
+    for entry in entries {
+        match entry {
+            LocalProto::Constant(name, value) => {
+                let key = string(scope_, name);
+                let value = v8::Integer::new_from_unsigned(scope_, value);
+                let _ = target.define_own_property(scope_, key.into(), value.into(), constant());
+            }
+            LocalProto::Method(name, ft) => {
+                if let Some(function) = ft.get_function(scope_) {
+                    let key = string(scope_, name);
+                    function.set_name(key);
+                    let attrs = if unforgeable_entries {
+                        unforgeable() | v8::PropertyAttribute::READ_ONLY
+                    } else {
+                        v8::PropertyAttribute::NONE
+                    };
+                    let _ = target.define_own_property(scope_, key.into(), function.into(), attrs);
+                }
+            }
+            LocalProto::Attribute {
+                name,
+                getter,
+                setter,
+            } => {
+                define_secure_accessor(scope_, target, name, getter, setter, unforgeable_entries);
+            }
+        }
+    }
+}
+
+fn define_secure_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: v8::Local<'_, v8::Object>,
+    name: &str,
+    getter: v8::Local<'_, v8::FunctionTemplate>,
+    setter: Option<v8::Local<'_, v8::FunctionTemplate>>,
+    is_unforgeable: bool,
+) {
+    let Some(getter_fn) = getter.get_function(scope) else {
+        return;
+    };
+    let getter_name = string(scope, &format!("get {name}"));
+    getter_fn.set_name(getter_name);
+    let setter_val: v8::Local<'_, v8::Value> = match setter {
+        Some(setter) => {
+            let Some(setter_fn) = setter.get_function(scope) else {
+                return;
+            };
+            let setter_name = string(scope, &format!("set {name}"));
+            setter_fn.set_name(setter_name);
+            setter_fn.into()
+        }
+        None => v8::undefined(scope).into(),
+    };
+    let mut descriptor = v8::PropertyDescriptor::new_from_get_set(getter_fn.into(), setter_val);
+    descriptor.set_enumerable(true);
+    descriptor.set_configurable(!is_unforgeable);
+    let key = string(scope, name);
+    let _ = target.define_property(scope, key.into(), &descriptor);
 }
 
 /// The global's other names of interface objects, and theirs: Blink's
@@ -1752,16 +2313,31 @@ fn namespace_object<'s>(
     interface: usize,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let function = template(scope, interface).get_function(scope.scope())?;
-    let scope_ = scope.scope();
-    let object = v8::Object::new(scope_);
-    let desc = &INTERFACES[interface];
-    let mut names: Vec<&str> = desc.members.iter().map(|member| member.name).collect();
-    names.dedup();
-    for name in names {
-        let key = string(scope_, name);
-        let operation = function.get(scope_, key.into())?;
-        object.define_own_property(scope_, key.into(), operation, v8::PropertyAttribute::NONE);
+    let current = scope.scope().get_current_context();
+    let is_secure = crate::conditional_features::is_secure_context_in(scope, current);
+    let object = {
+        let scope_ = scope.scope();
+        let object = v8::Object::new(scope_);
+        let desc = &INTERFACES[interface];
+        let mut names: Vec<&str> = desc
+            .members
+            .iter()
+            .filter(|member| !member.secure_context)
+            .map(|member| member.name)
+            .collect();
+        names.dedup();
+        for name in names {
+            let key = string(scope_, name);
+            let operation = function.get(scope_, key.into())?;
+            object.define_own_property(scope_, key.into(), operation, v8::PropertyAttribute::NONE);
+        }
+        object
+    };
+    if is_secure {
+        install_secure_statics(scope, interface, object, false);
     }
+    let scope_ = scope.scope();
+    let desc = &INTERFACES[interface];
     let tag = v8::Symbol::get_to_string_tag(scope_);
     let name = string(scope_, desc.name);
     object.define_own_property(
@@ -1789,6 +2365,7 @@ fn interface_function<'s>(
         let parent = interface_function(scope, parent)?;
         function.set_prototype(scope.scope(), parent.into())?;
     }
+    ensure_secure_on_interface(scope, interface, function);
     Some(function)
 }
 
@@ -1855,6 +2432,7 @@ mod tests {
             observable: None,
             is_static: false,
             pairs: false,
+            secure_context: false,
             exposed: Exposed {
                 window: true,
                 worker: false,
@@ -1904,6 +2482,47 @@ mod tests {
             .find(|member| member.name == "promise" && member.kind == MemberKind::Getter)
             .expect("PromiseRejectionEvent.promise getter");
         assert!(matches!(promise.returns, TypeDesc::Promise("any")));
+    }
+
+    #[test]
+    fn declared_secure_context_items_and_overload_agreement() {
+        let mut secure_ifaces: Vec<&str> = Vec::new();
+        let mut secure_members: Vec<String> = Vec::new();
+        for interface in INTERFACES {
+            if interface.secure_context {
+                secure_ifaces.push(interface.name);
+            }
+            let mut groups: HashMap<(&str, bool), bool> = HashMap::new();
+            for member in interface.members {
+                if member.secure_context {
+                    secure_members.push(format!("{}.{}", interface.name, member.name));
+                }
+                if member.kind != MemberKind::Method {
+                    continue;
+                }
+                if let Some(&first) = groups.get(&(member.name, member.is_static)) {
+                    assert_eq!(
+                        first, member.secure_context,
+                        "{}.{} mixes #[secure_context] overloads",
+                        interface.name, member.name
+                    );
+                } else {
+                    groups.insert((member.name, member.is_static), member.secure_context);
+                }
+            }
+        }
+        secure_ifaces.sort_unstable();
+        secure_members.sort_unstable();
+        assert_eq!(
+            secure_ifaces,
+            [
+                "GeolocationCoordinates",
+                "GeolocationPosition",
+                "WakeLock",
+                "WakeLockSentinel",
+            ]
+        );
+        assert_eq!(secure_members, ["Crypto.randomUUID", "Navigator.wakeLock"]);
     }
 
     fn eval<'s>(

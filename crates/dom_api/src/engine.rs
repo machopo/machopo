@@ -1248,6 +1248,10 @@ pub trait ScriptEngine: ParserHost {
     /// capability or not, and what that lets the realm have. The DOM's by
     /// default; an engine whose realms have their own say (V8's security
     /// tokens, its windows, its conditional features) has them follow.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards flat browser commit flags into window realm creation"
+    )]
     fn create_sandboxed_window(
         &mut self,
         frame: crate::FrameId,
@@ -1255,6 +1259,7 @@ pub trait ScriptEngine: ParserHost {
         time_origin: Instant,
         flags: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         origin_agent_cluster: bool,
     ) -> Option<NodeRoot> {
         let document = self.create_window(frame, url, time_origin)?;
@@ -1263,6 +1268,7 @@ pub trait ScriptEngine: ParserHost {
             let document = document.get(cx.gc);
             crate::frame::set_document_sandbox(cx, document, flags);
             crate::frame::set_document_cross_origin_isolated(cx, document, cross_origin_isolated);
+            crate::frame::set_document_is_secure_context(cx, document, is_secure_context);
             cx.set_document_origin_agent_cluster(document, origin_agent_cluster || opaque);
         });
         Some(document)
@@ -1985,6 +1991,8 @@ pub struct WorkerGlobalParams {
     /// dedicated worker's agent cluster is its owner's), but for a worker
     /// of a `data:` URL (HTML's "run a worker").
     pub cross_origin_isolated: bool,
+    /// Whether this worker's realm is a secure context (W3C Secure Contexts).
+    pub is_secure_context: bool,
     /// Its agent cluster: its owner's, whatever its own origin.
     pub agent_cluster: dom::AgentCluster,
 }

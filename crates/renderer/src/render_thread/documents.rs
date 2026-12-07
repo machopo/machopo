@@ -185,6 +185,9 @@ pub(super) struct ChildCommit<'a> {
     /// Its realm has the cross-origin isolated capability, as the browser
     /// worked it out.
     pub(super) cross_origin_isolated: bool,
+    /// Its realm is a secure context, as the browser worked it out across the
+    /// full ancestor chain.
+    pub(super) is_secure_context: bool,
     /// Its agent cluster is origin-keyed, as the browser decided for its
     /// browsing instance.
     pub(super) origin_agent_cluster: bool,
@@ -220,6 +223,10 @@ fn set_document_metadata(
 /// The main frame, DevTools' `token`, and its document of navigation
 /// `navigation_id` as DevTools tells them; none before DevTools gave the
 /// frame its token.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles a FrameInfo snapshot from navigation metadata fields"
+)]
 fn main_frame_info(
     token: Option<DevToolsFrameToken>,
     navigation_id: u64,
@@ -228,6 +235,7 @@ fn main_frame_info(
     source: &Rc<str>,
     resources: &Rc<FrameResources>,
     cross_origin_isolated: bool,
+    is_secure_context: bool,
 ) -> Option<FrameInfo> {
     let token = token?;
     // As Blink's `SecurityOrigin::ToRawString`: an opaque one's scheme
@@ -247,7 +255,7 @@ fn main_frame_info(
         url: url.to_string(),
         origin,
         mime_type: mime_type.to_owned(),
-        secure_context: super::devtools::secure_context(url.as_str(), None),
+        secure_context: super::devtools::secure_context(url.as_str(), is_secure_context, None),
         cross_origin_isolated,
         source: source.clone(),
         resources: resources.clone(),
@@ -408,6 +416,7 @@ impl ActiveRoot<'_> {
         bypass_cache: bool,
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
@@ -472,6 +481,7 @@ impl ActiveRoot<'_> {
                 &source,
                 &Rc::default(),
                 cross_origin_isolated,
+                is_secure_context,
             )
         {
             self.root.page_agent.update(vec![main]);
@@ -499,6 +509,7 @@ impl ActiveRoot<'_> {
                 origin,
                 sandbox,
                 cross_origin_isolated,
+                is_secure_context,
                 origin_agent_cluster,
             )
             .expect("the top-level frame is the engine's");
@@ -1118,6 +1129,20 @@ impl ActiveRoot<'_> {
         })
     }
 
+    /// Whether `owner`'s current content document is a secure context
+    /// (inherited by a renderer-committed `javascript:` URL document replacing
+    /// it, including before `ensure_child_document` has run for an initial
+    /// `about:blank`).
+    fn child_is_secure_context(&mut self, owner: &NodeRoot) -> bool {
+        let Some(engine) = self.engine.as_mut() else {
+            return false;
+        };
+        engine.dom_mut().read(|cx| {
+            cx.content_document(owner.get(cx.gc))
+                .is_some_and(|doc| dom_api::document_is_secure_context(cx, doc))
+        })
+    }
+
     /// The top-level frame's document's URL (`document_url`).
     fn top_document_url(&mut self) -> Option<Url> {
         let top = self.root.render_frames.top()?;
@@ -1577,6 +1602,12 @@ impl ActiveRoot<'_> {
         let cross_origin_isolated = navigation
             .as_ref()
             .is_some_and(|navigation| navigation.cross_origin_isolated);
+        // Its secure-context status: the browser's say, or inherited from the
+        // previous document for a renderer-committed `javascript:` URL.
+        let is_secure_context = match &navigation {
+            Some(navigation) => navigation.is_secure_context,
+            None => self.child_is_secure_context(&owner),
+        };
         // Its agent cluster keying: the browser's say, or inherited from the
         // previous document for a renderer-committed `javascript:` URL.
         let origin_agent_cluster = match &navigation {
@@ -1620,8 +1651,13 @@ impl ActiveRoot<'_> {
         // DevTools hears of the new document as the engine makes it, before
         // its realm (`PageAgent::child_document_created`).
         if !self.root.devtools_sessions.is_empty()
-            && let Some(info) =
-                self.committing_child_info(frame, &url, mime_type, navigation.as_ref())
+            && let Some(info) = self.committing_child_info(
+                frame,
+                &url,
+                mime_type,
+                navigation.as_ref(),
+                is_secure_context,
+            )
         {
             self.root
                 .page_agent
@@ -1650,6 +1686,7 @@ impl ActiveRoot<'_> {
             now,
             sandbox,
             cross_origin_isolated,
+            is_secure_context,
             origin_agent_cluster,
         ) else {
             return;
@@ -2223,13 +2260,14 @@ impl ActiveRoot<'_> {
         let top_document = self
             .doc(self.root.render_frames.top()?)
             .map(|doc| doc.document.clone());
-        let (cross_origin_isolated, document_origin) = top_document
+        let (cross_origin_isolated, is_secure_context, document_origin) = top_document
             .zip(self.engine.as_mut())
-            .map_or((false, None), |(document, engine)| {
+            .map_or((false, false, None), |(document, engine)| {
                 engine.dom_mut().read(|cx| {
                     let document = document.get(cx.gc);
                     (
                         dom_api::document_cross_origin_isolated(cx, document),
+                        dom_api::document_is_secure_context(cx, document),
                         dom_api::origin(cx, document),
                     )
                 })
@@ -2243,6 +2281,7 @@ impl ActiveRoot<'_> {
             &source,
             &next.resources,
             cross_origin_isolated,
+            is_secure_context,
         )
         .map(|mut info| {
             // The document's, which isn't its URL's for an `about:blank`
@@ -2418,7 +2457,7 @@ impl ActiveRoot<'_> {
             )
         });
         let engine = self.engine.as_mut()?;
-        let (document, url, origin, name, loader, cross_origin_isolated) =
+        let (document, url, origin, name, loader, cross_origin_isolated, is_secure_context) =
             engine.dom_mut().read(|cx| {
                 let owner = owner.get(cx.gc);
                 let document = cx.content_document(owner)?;
@@ -2437,6 +2476,7 @@ impl ActiveRoot<'_> {
                     .map(|name| name.borrow().to_str().into_owned())
                     .unwrap_or_default();
                 let cross_origin_isolated = dom_api::document_cross_origin_isolated(cx, document);
+                let is_secure_context = dom_api::document_is_secure_context(cx, document);
                 Some((
                     cx.node_id(document),
                     url,
@@ -2444,11 +2484,13 @@ impl ActiveRoot<'_> {
                     name,
                     loader,
                     cross_origin_isolated,
+                    is_secure_context,
                 ))
             })?;
         let loader_id = crate::loader::devtools_loader_id(loader, document);
         let document = u64::from(document.get());
-        let secure_context = super::devtools::secure_context(&url, Some(parent.secure_context));
+        let secure_context =
+            super::devtools::secure_context(&url, is_secure_context, Some(parent.secure_context));
         let (mime_type, source, resources, initial) = committed
             .unwrap_or_else(|| ("text/html".to_owned(), Rc::from(""), Rc::default(), true));
         Some(FrameInfo {
@@ -2483,6 +2525,7 @@ impl ActiveRoot<'_> {
         url: &Url,
         mime_type: &str,
         navigation: Option<&ChildCommit<'_>>,
+        is_secure_context: bool,
     ) -> Option<FrameInfo> {
         let frames = self.document_frame_infos();
         let id = self.frame_id(frame);
@@ -2523,6 +2566,7 @@ impl ActiveRoot<'_> {
             mime_type: mime_type.to_owned(),
             secure_context: super::devtools::secure_context(
                 url.as_str(),
+                is_secure_context,
                 Some(parent.secure_context),
             ),
             // Committing: its realm isn't made yet.

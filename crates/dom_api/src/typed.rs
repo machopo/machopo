@@ -430,6 +430,7 @@ pub trait ScriptFront: Front {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         proxy_of: Option<&crate::WindowRoot>,
         origin: crate::RealmOrigin,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot);
@@ -2012,6 +2013,7 @@ pub trait ScriptHost {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         proxy_of: Option<&crate::WindowRoot>,
         origin: crate::RealmOrigin,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, dom::NodeRoot);
@@ -2624,11 +2626,12 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         proxy_of: Option<&crate::WindowRoot>,
         origin: crate::RealmOrigin,
     ) -> (<Self::Engine as crate::FrameEngine>::Frame, NodeRoot) {
         self.0
-            .create_window_realm(cross_origin_isolated, proxy_of, origin)
+            .create_window_realm(cross_origin_isolated, is_secure_context, proxy_of, origin)
     }
 
     fn realm_made(
@@ -9828,6 +9831,7 @@ mod tests {
         /// No frames: no window made.
         fn create_window_realm(
             &mut self,
+            _: bool,
             _: bool,
             _: Option<&crate::WindowRoot>,
             _: crate::RealmOrigin,

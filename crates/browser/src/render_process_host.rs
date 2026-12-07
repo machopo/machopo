@@ -549,6 +549,7 @@ impl RendererHandle {
             script_engine: params.script_engine,
             frame_name: params.frame_name,
             cross_origin_isolated: params.cross_origin_isolated,
+            is_secure_context: params.is_secure_context,
             origin_agent_cluster: params.origin_agent_cluster,
             origin_source,
         });
@@ -2146,6 +2147,9 @@ pub(crate) struct CommitParams {
     /// The document's realm is cross-origin isolated
     /// (`CommitNavigation`'s `cross_origin_isolated`).
     cross_origin_isolated: bool,
+    /// The document's realm is a secure context
+    /// (`CommitNavigation`'s `is_secure_context`).
+    is_secure_context: bool,
     /// The document's agent cluster is origin-keyed
     /// (`CommitNavigation`'s `origin_agent_cluster`).
     origin_agent_cluster: bool,
@@ -2242,6 +2246,12 @@ impl CommitParams {
         self.cross_origin_isolated = cross_origin_isolated;
     }
 
+    /// Whether the document's realm is a secure context, as the browser works
+    /// it out as it commits (`PolicyContainer::is_web_secure_context`).
+    pub(crate) fn set_is_secure_context(&mut self, is_secure_context: bool) {
+        self.is_secure_context = is_secure_context;
+    }
+
     /// Whether the document's agent cluster is origin-keyed, as the browser
     /// decided for its browsing instance as it commits.
     pub(crate) fn set_origin_agent_cluster(&mut self, origin_agent_cluster: bool) {
@@ -2276,6 +2286,7 @@ impl CommitParams {
             navigation_type,
             paint_holding: true,
             cross_origin_isolated: false,
+            is_secure_context: false,
             origin_agent_cluster: true,
             sandbox_flags,
             script_engine: ScriptEngineKind::JavaScript,

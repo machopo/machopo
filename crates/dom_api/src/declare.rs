@@ -93,6 +93,9 @@ pub struct InterfaceDesc {
     /// falsy; V8's undetectable objects, as Blink makes them), and calling
     /// one calls its `item` (its `legacycaller`).
     pub is_html_dda: bool,
+    /// WebIDL's `[SecureContext]` (`#[secure_context]`): exposed only in
+    /// realms whose `isSecureContext` is true.
+    pub secure_context: bool,
     /// The globals whose realms have it (WebIDL's `[Exposed]`).
     pub exposed: Exposed,
     pub members: &'static [Member],
@@ -174,6 +177,10 @@ pub struct Member {
     /// anonymous, what its `entries`, `keys`, `values`, `forEach` and
     /// `@@iterator` call each step.
     pub pairs: bool,
+    /// WebIDL's `[SecureContext]` (`#[secure_context]`): installed on the
+    /// per-context interface/prototype/global only when `isSecureContext` is
+    /// true.
+    pub secure_context: bool,
     /// The globals whose realms have it: its interface's, or fewer
     /// (WebIDL's `[Exposed]` on a member, `#[exposed(..)]` on it in the
     /// table: `Performance.timing`, a window's alone).

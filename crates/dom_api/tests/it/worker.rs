@@ -102,6 +102,7 @@ fn a_worker_starts_its_worker() {
             owner_loader: None,
             module: None,
             owner_cross_origin_isolated: false,
+            owner_is_secure_context: false,
             owner_agent_cluster: Box::new(cluster),
         })]
     );

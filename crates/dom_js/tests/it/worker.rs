@@ -148,6 +148,7 @@ fn worker_with_global_kind(
             webdriver: false,
             module,
             cross_origin_isolated: false,
+            is_secure_context: dom_api::is_url_potentially_trustworthy(url.as_str()),
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
         },
         Box::new(Host(sent.clone())),
@@ -1408,4 +1409,41 @@ fn shared_worker_constructor_options_and_plain_error_event() {
         )
         .expect("a window");
     assert!(workers.asked.borrow().is_empty());
+}
+
+#[test]
+fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
+    for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
+        for (secure, expected) in [(true, "true,true,36,false"), (false, "false,false,0,false")] {
+            let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
+            TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
+            let sent = Rc::new(RefCell::new(Sent::default()));
+            let url = url::Url::parse("https://example.test/w.js").unwrap();
+            engine.create_global(
+                dom_api::WorkerGlobalParams {
+                    url: url.clone(),
+                    origin: url.origin(),
+                    name: String::new(),
+                    time_origin: Instant::now(),
+                    user_agent: "Machopo/1".to_owned(),
+                    webdriver: false,
+                    module: false,
+                    cross_origin_isolated: false,
+                    is_secure_context: secure,
+                    agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+                },
+                Box::new(Host(sent.clone())),
+            );
+            assert_eq!(
+                result(
+                    &mut engine,
+                    "[self.isSecureContext, 'randomUUID' in crypto, \
+                      typeof crypto.randomUUID === 'function' ? crypto.randomUUID().length : 0, \
+                      'WakeLock' in self].join()"
+                ),
+                expected,
+                "kind={kind:?} secure={secure}"
+            );
+        }
+    }
 }

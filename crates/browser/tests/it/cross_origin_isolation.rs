@@ -245,3 +245,156 @@ onmessage = (e) => {{
     );
     web_contents.shutdown();
 }
+
+/// W3C Secure Contexts end-to-end across OOPIFs and local schemes:
+/// - `http://a.localhost` (trustworthy top-level): `true` (with `WakeLock` and
+///   `crypto.randomUUID`).
+/// - Sandboxed `http://a.localhost` child (`sandbox="allow-scripts"`): still
+///   `true` (URL, not sandboxed opaque origin, governs trustworthiness).
+/// - `about:srcdoc`, initial `about:blank`, `data:`, and `blob:` children under
+///   `a.localhost`: `true`; a `data:` child creating a `blob:null/...`
+///   dedicated worker: `true` (opaque blob origin inherits owner security).
+/// - `http://insecure.test` child (OOPIF): `false` (no `WakeLock`, no
+///   `randomUUID`).
+/// - `http://b.localhost` grandchild inside `http://insecure.test` (OOPIF back
+///   to a trustworthy origin): `false` (insecure ancestor poisons the chain).
+/// - `data:` and `about:srcdoc` grandchildren inside `http://insecure.test`:
+///   `false`.
+/// - `http://a.localhost` top-level `window` dedicated worker: `true`;
+///   `http://insecure.test` dedicated worker: `false`.
+#[test]
+fn secure_context_propagates_across_ancestor_chain_sandbox_local_schemes_and_workers() {
+    let report = "const ok = (w) => w.isSecureContext === ('WakeLock' in w) \
+                  && w.isSecureContext === ('wakeLock' in w.navigator) \
+                  && w.isSecureContext === ('randomUUID' in w.crypto) \
+                  ? w.isSecureContext : 'mismatch';";
+    let srv = server(&[
+        (
+            "/sandboxed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<script>{report} parent.postMessage(['sandboxed', ok(self)], '*');</script>"
+                ),
+            ),
+        ),
+        (
+            "/grandchild",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<script>{report} top.postMessage(['grandchild_local', ok(self)], '*');</script>"
+                ),
+            ),
+        ),
+        (
+            "/worker.js",
+            Route::ok(
+                "text/javascript",
+                "postMessage(self.isSecureContext === ('randomUUID' in crypto) ? self.isSecureContext : 'mismatch');",
+            ),
+        ),
+        (
+            "/insecure_worker.js",
+            Route::ok(
+                "text/javascript",
+                "postMessage(self.isSecureContext === ('randomUUID' in crypto) ? self.isSecureContext : 'mismatch');",
+            ),
+        ),
+    ]);
+    let grandchild_url = srv.url_for_host("b.localhost", "/grandchild");
+    let insecure_srv = server(&[
+        (
+            "/mid",
+            Route::ok(
+                "text/html",
+                format!(
+                    r#"<!DOCTYPE html>
+<iframe src="{grandchild_url}"></iframe>
+<iframe srcdoc="<script>{report} top.postMessage(['mid_srcdoc', ok(self)], '*');</script>"></iframe>
+<iframe src="data:text/html,<script>top.postMessage(['mid_data', self.isSecureContext], '*');</script>"></iframe>
+<script>
+{report}
+top.postMessage(['mid', ok(self)], '*');
+const w = new Worker('/insecure_worker.js');
+w.onmessage = (e) => top.postMessage(['mid_worker', e.data], '*');
+</script>"#
+                ),
+            ),
+        ),
+        (
+            "/insecure_worker.js",
+            Route::ok(
+                "text/javascript",
+                "postMessage(self.isSecureContext === ('randomUUID' in crypto) ? self.isSecureContext : 'mismatch');",
+            ),
+        ),
+    ]);
+    let mid_url = insecure_srv.url_for_host("insecure.test", "/mid");
+    let sandboxed_url = srv.url_for_host("a.localhost", "/sandboxed");
+    let top_srv = server(&[
+        (
+            "/top",
+            Route::ok(
+                "text/html",
+                format!(
+                    r#"<!DOCTYPE html>
+<iframe id="blank"></iframe>
+<iframe id="srcdoc" srcdoc="<script>{report} top.postMessage(['srcdoc', ok(self)], '*');</script>"></iframe>
+<iframe sandbox="allow-scripts" src="{sandboxed_url}"></iframe>
+<iframe src="{mid_url}"></iframe>
+<iframe id="data" src="data:text/html,<script>
+  const b = URL.createObjectURL(new Blob(['postMessage(self.isSecureContext && typeof crypto.randomUUID === &quot;function&quot;)'], {{type:'text/javascript'}}));
+  const w = new Worker(b);
+  w.onmessage = (e) => top.postMessage(['data_blob_worker', self.isSecureContext && e.data], '*');
+</script>"></iframe>
+<script>
+{report}
+const told = {{}};
+const tell = (k, v) => {{
+  told[k] = v;
+  if (Object.keys(told).length === 12) {{
+    document.title = JSON.stringify(told, Object.keys(told).sort());
+  }}
+}};
+tell('self', ok(self));
+tell('blank', ok(blank.contentWindow));
+const bf = document.createElement('iframe');
+bf.src = URL.createObjectURL(new Blob(['<script>top.postMessage(["blob", self.isSecureContext], "*")<\/script>'], {{type: 'text/html'}}));
+document.body.appendChild(bf);
+const w = new Worker('/worker.js');
+w.onmessage = (e) => tell('worker', e.data);
+onmessage = (e) => tell(e.data[0], e.data[1]);
+</script>"#
+                ),
+            ),
+        ),
+        (
+            "/worker.js",
+            Route::ok(
+                "text/javascript",
+                "postMessage(self.isSecureContext === ('randomUUID' in crypto) ? self.isSecureContext : 'mismatch');",
+            ),
+        ),
+    ]);
+    let partition = browser::StoragePartition::new(
+        &browser::Profile::in_memory(),
+        browser::NetworkContextParams {
+            user_agent: browser::user_agent(),
+            host_resolver_rules: browser::HostMappingRules::parse(
+                "MAP *.localhost 127.0.0.1, MAP *.test 127.0.0.1",
+            )
+            .expect("host mapping parses"),
+            ..Default::default()
+        },
+    )
+    .expect("storage partition starts");
+    let (mut web_contents, host_rx) = crate::navigation::tab_in(partition);
+    web_contents.navigate(top_srv.url_for_host("a.localhost", "/top"));
+    assert_eq!(
+        crate::dom_storage::titles_until(&mut web_contents, &host_rx, |title| title
+            .starts_with('{')),
+        r#"{"blank":true,"blob":true,"data_blob_worker":true,"grandchild_local":false,"mid":false,"mid_data":false,"mid_srcdoc":false,"mid_worker":false,"sandboxed":true,"self":true,"srcdoc":true,"worker":true}"#
+    );
+    web_contents.shutdown();
+}

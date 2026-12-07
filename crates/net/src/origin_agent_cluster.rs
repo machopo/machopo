@@ -3,7 +3,7 @@
 //! whether a document opts into (`?1`) or out of (`?0`) origin-keyed agent
 //! clustering.
 
-use url::{Origin, Url};
+use url::Origin;
 
 /// The parsed value of a response's `Origin-Agent-Cluster` header (Chromium's
 /// `OriginAgentClusterValue`).
@@ -60,18 +60,16 @@ pub fn parse(headers: &[(String, String)]) -> OriginAgentClusterValue {
 /// tuple origin that is potentially trustworthy (cryptographic `https:` or
 /// loopback / `localhost`).
 pub fn is_potentially_trustworthy_origin(origin: &Origin) -> bool {
-    let Origin::Tuple(scheme, _, _) = origin else {
-        return false;
-    };
-    if !matches!(scheme.as_str(), "http" | "https") {
-        return false;
-    }
-    Url::parse(&origin.ascii_serialization())
-        .is_ok_and(|url| crate::cookies::is_potentially_trustworthy(&url))
+    matches!(
+        origin,
+        Origin::Tuple(scheme, _, _) if matches!(scheme.as_str(), "http" | "https")
+    ) && site::is_potentially_trustworthy_origin(origin)
 }
 
 #[cfg(test)]
 mod tests {
+    use url::Url;
+
     use super::*;
 
     fn of(values: &[&str]) -> OriginAgentClusterValue {

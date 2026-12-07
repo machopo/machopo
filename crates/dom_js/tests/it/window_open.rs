@@ -322,6 +322,7 @@ fn a_new_windows_initial_about_blank_has_its_openers_capability() {
                 Instant::now(),
                 SandboxFlags::NONE,
                 isolated,
+                dom_api::is_url_potentially_trustworthy(url),
                 true,
             )
             .expect("the opener's window");
@@ -936,6 +937,7 @@ fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
             Instant::now(),
             SandboxFlags::POPUPS,
             false,
+            true,
             true,
         )
         .unwrap();

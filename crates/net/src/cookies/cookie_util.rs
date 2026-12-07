@@ -122,31 +122,12 @@ pub(crate) fn is_cryptographic(url: &Url) -> bool {
     matches!(url.scheme(), "https" | "wss")
 }
 
-/// Whether `url` is to this machine (`net::IsLocalhost`): a loopback
-/// address, `localhost`, or a name under `localhost.` (a last dot or not).
-pub(crate) fn is_localhost(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(name)) => {
-            let name = name.strip_suffix('.').unwrap_or(name);
-            name.eq_ignore_ascii_case("localhost")
-                || name
-                    .len()
-                    .checked_sub(".localhost".len())
-                    .and_then(|start| name.get(start..))
-                    .is_some_and(|end| end.eq_ignore_ascii_case(".localhost"))
-        }
-        None => false,
-    }
-}
-
 /// `cookie_util::ProvisionalAccessScheme`: without a `CookieAccessDelegate`,
 /// which in Chromium can make more URLs trustworthy (enterprise policy).
 pub(crate) fn provisional_access_scheme(url: &Url) -> CookieAccessScheme {
     if is_cryptographic(url) {
         CookieAccessScheme::Cryptographic
-    } else if is_localhost(url) {
+    } else if site::is_localhost_url(url) {
         CookieAccessScheme::Trustworthy
     } else {
         CookieAccessScheme::NonCryptographic
@@ -405,5 +386,23 @@ mod tests {
         assert!(is_subdomain_of("example.com", "example.com"));
         assert!(!is_subdomain_of("aexample.com", "example.com"));
         assert!(!is_subdomain_of("example.com", "a.example.com"));
+    }
+
+    #[test]
+    fn trustworthy_localhost_requires_http_or_ws() {
+        for (url, expected) in [
+            ("https://example.test/", true),
+            ("wss://example.test/", true),
+            ("http://localhost/", true),
+            ("http://sub.localhost./", true),
+            ("ws://127.0.0.1:8080/", true),
+            ("http://[::1]/", true),
+            ("ftp://localhost/", false),
+            ("http://.localhost/", false),
+            ("http://example.test/", false),
+        ] {
+            let parsed = Url::parse(url).expect("valid test URL");
+            assert_eq!(is_potentially_trustworthy(&parsed), expected, "{url}");
+        }
     }
 }

@@ -45,6 +45,8 @@ pub struct WorkerStart {
     /// The realm that made it has the cross-origin isolated capability,
     /// which a dedicated worker has too (but one of a `data:` URL).
     pub owner_cross_origin_isolated: bool,
+    /// Whether the realm that created this worker is a secure context.
+    pub owner_is_secure_context: bool,
     /// The agent cluster of the realm that made it, which a dedicated
     /// worker's agent is in (Blink's: its creator's `GetAgentClusterID`);
     /// boxed, so that a start stays small.
@@ -309,6 +311,7 @@ pub(crate) fn construct<'gc, O: OpFront>(
             .map(|loader| loader.loader),
         module,
         owner_cross_origin_isolated: cx.context_cross_origin_isolated(context),
+        owner_is_secure_context: cx.context_is_secure_context(context),
         owner_agent_cluster: Box::new(cx.context_agent_cluster(context)),
     };
     let host = op

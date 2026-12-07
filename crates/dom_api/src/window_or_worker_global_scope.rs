@@ -75,6 +75,15 @@ pub(crate) fn cross_origin_isolated<'gc>(
     Ok(cx.context_cross_origin_isolated(cx.window_context(this)))
 }
 
+/// `Window.isSecureContext` (W3C Secure Contexts; Blink's
+/// `ExecutionContext::IsSecureContext`).
+pub(crate) fn is_secure_context<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+) -> Result<bool, ApiError> {
+    Ok(cx.context_is_secure_context(cx.window_context(this)))
+}
+
 /// `Window.originAgentCluster` (HTML; Blink's
 /// `LocalDOMWindow::originAgentCluster`): whether the window's surrounding
 /// agent cluster is keyed by origin. Exposed on `Window` only, not workers.
@@ -91,6 +100,15 @@ pub(crate) fn worker_cross_origin_isolated<'gc>(
     this: Gc<'gc, dom::WorkerGlobalScope>,
 ) -> Result<bool, ApiError> {
     Ok(cx.context_cross_origin_isolated(cx.worker_global_context(this)))
+}
+
+/// `WorkerGlobalScope.isSecureContext` (W3C Secure Contexts; Blink's
+/// `ExecutionContext::IsSecureContext`).
+pub(crate) fn worker_is_secure_context<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, dom::WorkerGlobalScope>,
+) -> Result<bool, ApiError> {
+    Ok(cx.context_is_secure_context(cx.worker_global_context(this)))
 }
 
 fn serialized_origin<'gc>(

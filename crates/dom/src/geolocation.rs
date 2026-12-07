@@ -51,6 +51,9 @@ pub enum GeolocationStep {
     /// The permission was asked for (on its way to the browser, in
     /// Chrome), or `answered`.
     Permission { answered: bool },
+    /// The request was started from a non-secure context and fails immediately
+    /// with `PERMISSION_DENIED`.
+    InsecureContext(u32),
 }
 
 /// What an error callback gets: its code (`GeolocationPositionError`'s
@@ -58,6 +61,7 @@ pub enum GeolocationStep {
 #[derive(GcObject)]
 pub struct GeolocationPositionError {
     code: Cell<u16>,
+    insecure: Cell<bool>,
     wrapper: JsEdge,
 }
 
@@ -179,6 +183,24 @@ impl<'gc> Cx<'_, 'gc> {
         Some(request)
     }
 
+    /// Removes and returns request `id` if it is still queued (whether one-shot
+    /// or watch), for fatal per-request errors such as non-secure context.
+    pub fn geolocation_take_request(
+        &self,
+        geolocation: Gc<'gc, Geolocation>,
+        id: u32,
+    ) -> Option<Gc<'gc, GeoRequest>> {
+        let requests = geolocation.requests.get(self.gc)?;
+        let index = (0..requests.len()).find(|&index| {
+            requests
+                .get(self.gc, index)
+                .is_some_and(|r| r.id.get() == id)
+        })?;
+        let request = requests.get(self.gc, index)?;
+        requests.remove(self.gc, index);
+        Some(request)
+    }
+
     /// `clearWatch(watch_id)`: that watch, if any, taken out.
     pub fn geolocation_clear_watch(&self, geolocation: Gc<'gc, Geolocation>, watch_id: i32) {
         let Some(requests) = geolocation.requests.get(self.gc) else {
@@ -244,6 +266,7 @@ impl<'gc> Cx<'_, 'gc> {
         let data = match step {
             GeolocationStep::Timer(id) => u64::from(id).wrapping_shl(2),
             GeolocationStep::Permission { answered } => 1 | (u64::from(answered) << 1),
+            GeolocationStep::InsecureContext(id) => 2 | u64::from(id).wrapping_shl(2),
         };
         let document = self.window_document(window);
         self.push_element_task(
@@ -264,6 +287,22 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             GeolocationPositionErrorInit {
                 code: Cell::new(code),
+                insecure: Cell::new(false),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// A new `GeolocationPositionError` for a non-secure context failure.
+    pub fn create_geolocation_insecure_error(
+        &self,
+        code: u16,
+    ) -> Gc<'gc, GeolocationPositionError> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            GeolocationPositionErrorInit {
+                code: Cell::new(code),
+                insecure: Cell::new(true),
                 wrapper: (),
             },
         )
@@ -271,6 +310,13 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn geolocation_position_error_code(&self, error: Gc<'gc, GeolocationPositionError>) -> u16 {
         error.code.get()
+    }
+
+    pub fn geolocation_position_error_insecure(
+        &self,
+        error: Gc<'gc, GeolocationPositionError>,
+    ) -> bool {
+        error.insecure.get()
     }
 
     pub(crate) fn geolocation_wrapper_edge(

@@ -99,7 +99,7 @@ impl Env {
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
             let global = context.global(scope);
-            dom_js::install(scope, global, dom_js::GlobalKind::Window);
+            dom_js::install(scope, global, dom_js::GlobalKind::Window, false);
             dom_js::install_machopo_dom(scope, global);
             v8::Global::new(scope, context)
         };
@@ -116,7 +116,13 @@ impl Env {
             // Any context of the isolate to make its templates in.
             let bootstrap = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, bootstrap);
-            let context = dom_js::create_window_realm(scope, url, None, false);
+            let context = dom_js::create_window_realm(
+                scope,
+                url,
+                None,
+                false,
+                dom_api::is_url_potentially_trustworthy(url),
+            );
             v8::Global::new(scope, context)
         };
         Self::with(data, context)
@@ -129,7 +135,13 @@ impl Env {
         v8::scope!(let scope, isolate);
         let current = v8::Local::new(scope, &self.context);
         let scope = &mut v8::ContextScope::new(scope, current);
-        let context = dom_js::create_window_realm(scope, url, None, false);
+        let context = dom_js::create_window_realm(
+            scope,
+            url,
+            None,
+            false,
+            dom_api::is_url_potentially_trustworthy(url),
+        );
         self.context = v8::Global::new(scope, context);
     }
 

@@ -306,6 +306,7 @@ crate::declare! {
         method atob(data: DomString) -> DomString = window_or_worker_global_scope::worker_atob;
         #[replaceable]
         attribute origin: DomString, get = window_or_worker_global_scope::worker_origin;
+        attribute isSecureContext: bool, get = window_or_worker_global_scope::worker_is_secure_context;
         attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::worker_cross_origin_isolated;
         #[front]
         method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::worker_fetch;
@@ -1192,6 +1193,7 @@ crate::declare! {
         // whether it has the cross-origin isolated capability.
         #[replaceable]
         attribute origin: DomString, get = window_or_worker_global_scope::origin;
+        attribute isSecureContext: bool, get = window_or_worker_global_scope::is_secure_context;
         attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::cross_origin_isolated;
         attribute originAgentCluster: bool, get = window_or_worker_global_scope::origin_agent_cluster;
         // HTML's `Window.prototype.close` / `closed` (cross-origin accessible).
@@ -1309,6 +1311,7 @@ crate::declare! {
         // Lock's, and `scheduling` (`isInputPending`'s).
         attribute connection: NetworkInformation, get = navigator::connection;
         attribute geolocation: Geolocation, get = geolocation::navigator_geolocation;
+        #[secure_context]
         attribute wakeLock: WakeLock, get = wake_lock::navigator_wake_lock;
         attribute scheduling: Scheduling, get = navigator::scheduling;
     }
@@ -1562,6 +1565,7 @@ crate::declare! {
 
     // None is ever made (machopo has no position), but the interfaces are
     // there, as Chrome's.
+    #[secure_context]
     interface GeolocationPosition [type = NoPositionObject] {
         attribute coords: GeolocationCoordinates, get = geolocation::no_coords;
         // WebIDL's `EpochTimeStamp`, an `unsigned long long`.
@@ -1569,6 +1573,7 @@ crate::declare! {
         method toJSON() -> AnyOrNull = geolocation::no_json;
     }
 
+    #[secure_context]
     interface GeolocationCoordinates [type = NoPositionObject] {
         attribute latitude: f64, get = geolocation::no_position;
         attribute longitude: f64, get = geolocation::no_position;
@@ -1591,11 +1596,13 @@ crate::declare! {
 
     // A navigator's `wakeLock`, which grants every request of a visible
     // page; `screen` locks only.
+    #[secure_context]
     interface WakeLock [type = dom::WakeLock] {
         method request(r#type?: OptionalString) -> PendingPromise<WakeLockSentinel> = wake_lock::request;
     }
 
     // Its members in Chrome's order.
+    #[secure_context]
     interface WakeLockSentinel : EventTarget [type = WakeLockSentinelObject] {
         #[front]
         attribute onrelease: EventHandler, get = handlers::port_handler::<{ event_type::RELEASE }>, set = handlers::set_port_handler::<_, { event_type::RELEASE }>;
@@ -1849,6 +1856,7 @@ crate::declare! {
     #[exposed(Window, Worker)]
     interface Crypto [type = dom::Crypto] {
         method getRandomValues(array: ArrayView) -> FilledView = crypto::get_random_values;
+        #[secure_context]
         method randomUUID() -> DomString = crypto::random_uuid;
     }
 

@@ -1089,12 +1089,17 @@ impl<'r, 'g, A: ReadArgs> dom_api::typed::ScriptFront for WasmFront<'r, 'g, A> {
     fn create_window_realm(
         &mut self,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         _: Option<&dom_api::WindowRoot>,
         _: dom_api::RealmOrigin,
     ) -> ((), dom::NodeRoot) {
         (
             (),
-            crate::blank_window(&mut self.dom.borrow_mut(), cross_origin_isolated),
+            crate::blank_window(
+                &mut self.dom.borrow_mut(),
+                cross_origin_isolated,
+                is_secure_context,
+            ),
         )
     }
 

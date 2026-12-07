@@ -916,7 +916,8 @@ impl ScriptEngine for V8Engine {
         url: &str,
         time_origin: Instant,
     ) -> Option<NodeRoot> {
-        self.create_window_reusing(frame, url, time_origin, true, false)
+        let is_secure_context = dom_api::is_url_potentially_trustworthy(url);
+        self.create_window_reusing(frame, url, time_origin, true, false, is_secure_context)
     }
 
     fn create_sandboxed_window(
@@ -926,11 +927,18 @@ impl ScriptEngine for V8Engine {
         time_origin: Instant,
         flags: dom_api::SandboxFlags,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
         origin_agent_cluster: bool,
     ) -> Option<NodeRoot> {
         let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
-        let document =
-            self.create_window_reusing(frame, url, time_origin, !opaque, cross_origin_isolated)?;
+        let document = self.create_window_reusing(
+            frame,
+            url,
+            time_origin,
+            !opaque,
+            cross_origin_isolated,
+            is_secure_context,
+        )?;
         self.state().dom.mutate(|cx| {
             let doc = document.get(cx.gc);
             dom_api::set_document_sandbox(cx, doc, flags);
@@ -2323,6 +2331,7 @@ impl V8Engine {
         time_origin: Instant,
         reuse: bool,
         cross_origin_isolated: bool,
+        is_secure_context: bool,
     ) -> Option<NodeRoot> {
         // HTML's: an initial `about:blank` navigated to a document of its
         // origin keeps its window ("If browsingContext's active document's
@@ -2365,20 +2374,28 @@ impl V8Engine {
                     self.reuse_initial_top_window(frame, local_root, &context, url, time_origin)
                 }
             };
-            // The window has the capability its new document was committed
+            // The window has the capabilities its new document was committed
             // with (its initial `about:blank` had its creator's), and what
             // that now lets it have.
-            self.state().dom.mutate(|cx| {
-                dom_api::set_document_cross_origin_isolated(
-                    cx,
-                    document.get(cx.gc),
-                    cross_origin_isolated,
-                );
+            let was_secure = self.state().dom.mutate(|cx| {
+                let doc = document.get(cx.gc);
+                let prev = dom_api::document_is_secure_context(cx, doc);
+                dom_api::set_document_cross_origin_isolated(cx, doc, cross_origin_isolated);
+                dom_api::set_document_is_secure_context(cx, doc, is_secure_context);
+                prev
             });
             let isolate = self.data.isolate();
             v8::scope!(let scope, isolate);
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
+            if !was_secure && is_secure_context {
+                let proxy = context.global(scope);
+                crate::templates::upgrade_to_secure_context(
+                    scope,
+                    proxy,
+                    crate::templates::GlobalKind::Window,
+                );
+            }
             crate::conditional_features::install(scope, context);
             return Some(document);
         }
@@ -2393,6 +2410,7 @@ impl V8Engine {
             url,
             time_origin,
             cross_origin_isolated,
+            is_secure_context,
         )
     }
 

@@ -141,6 +141,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
                 Instant::now(),
                 SandboxFlags::NONE,
                 false,
+                true,
                 origin_keyed,
             )
             .expect("window");
@@ -194,6 +195,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             webdriver: false,
             module: false,
             cross_origin_isolated: false,
+            is_secure_context: true,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
         },
         Box::new(NoopWorkerHost(sent.clone())),
@@ -230,6 +232,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             Instant::now(),
             SandboxFlags::NONE,
             false,
+            true,
             false,
         )
         .expect("top window");
@@ -259,6 +262,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             Instant::now(),
             SandboxFlags::ORIGIN,
             false,
+            true,
             false,
         )
         .expect("sandboxed child");
@@ -284,6 +288,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             Instant::now(),
             SandboxFlags::NONE,
             false,
+            true,
             true,
         )
         .expect("about:blank");
@@ -313,6 +318,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 Instant::now(),
                 SandboxFlags::NONE,
                 false,
+                dom_api::is_url_potentially_trustworthy(url),
                 origin_keyed,
             )
             .expect("opener");
@@ -347,6 +353,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 Instant::now(),
                 SandboxFlags::NONE,
                 false,
+                dom_api::is_url_potentially_trustworthy(url),
                 origin_keyed,
             )
             .expect("parent");
@@ -410,7 +417,15 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
         let tok = dom_api::new_frame_token();
         let root = engine.create_local_root(page, tok, DevToolsFrameToken(tok.0));
         engine
-            .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, false, true)
+            .create_sandboxed_window(
+                root,
+                url,
+                Instant::now(),
+                SandboxFlags::NONE,
+                false,
+                dom_api::is_url_potentially_trustworthy(url),
+                true,
+            )
             .expect("window");
         let got = eval_str(&mut engine, root, url, "document.domain");
         assert_eq!(got, expected_domain, "url={url}");
@@ -425,7 +440,15 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
     let root = engine.create_local_root(page, tok, DevToolsFrameToken(tok.0));
     let url = "https://sub.example.test:8443/index.html";
     engine
-        .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::NONE, false, true)
+        .create_sandboxed_window(
+            root,
+            url,
+            Instant::now(),
+            SandboxFlags::NONE,
+            false,
+            dom_api::is_url_potentially_trustworthy(url),
+            true,
+        )
         .expect("window");
     let got = eval_str(
         &mut engine,
@@ -457,7 +480,15 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
     let tok = dom_api::new_frame_token();
     let root = sand_engine.create_local_root(page, tok, DevToolsFrameToken(tok.0));
     sand_engine
-        .create_sandboxed_window(root, url, Instant::now(), SandboxFlags::ORIGIN, false, true)
+        .create_sandboxed_window(
+            root,
+            url,
+            Instant::now(),
+            SandboxFlags::ORIGIN,
+            false,
+            dom_api::is_url_potentially_trustworthy(url),
+            true,
+        )
         .expect("sandboxed");
     assert_eq!(eval_str(&mut sand_engine, root, url, "document.domain"), "");
 }

@@ -819,6 +819,9 @@ impl<'gc> Cx<'_, 'gc> {
                     crate::GeolocationStep::Timer(u32::try_from(data >> 2).expect("a request's id"))
                 }
                 1 => crate::GeolocationStep::Permission { answered: false },
+                2 => crate::GeolocationStep::InsecureContext(
+                    u32::try_from(data >> 2).expect("a request's id"),
+                ),
                 _ => crate::GeolocationStep::Permission { answered: true },
             }),
             WAKE_LOCK => ElementTaskKind::WakeLockPermission {

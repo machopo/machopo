@@ -143,9 +143,10 @@ interface Crypto {
 ### 第 2 段：`[SecureContext]` 與 `self.isSecureContext`
 
 1. **Trustworthy 判定統一（`crates/site` 與 `crates/net`）**：
-   - 新增純函式（見 `2A` 決定 `file:` 策略）：
+   - 新增純函式（`file:` 視為 potentially trustworthy，見已決定事項 `2A-a`）：
      - `is_potentially_trustworthy_origin(&url::Origin) -> bool`：`https`／`wss`、`http`/`ws` 且 host 為 loopback IP（`127.0.0.0/8`、`::1`）或 `localhost`／`*.localhost`（去尾端 `.`、ASCII 不分大小寫）；修正原本未限制 scheme 的 bug。
-     - `is_potentially_trustworthy_url(&url::Url) -> bool`：`about:blank`、`about:srcdoc`、`data:` 屬 potentially trustworthy URL（須搭配 creator／祖先判定）；`blob:` 解析內嵌 origin；`file:` 依 `2A`；其餘委派 `is_potentially_trustworthy_origin(&url.origin())`。
+     - `is_potentially_trustworthy_url(&url::Url) -> bool`：`about:blank`、`about:srcdoc`、`data:` 屬 potentially trustworthy URL（須搭配 creator／祖先判定）；`file:` 直接回傳 `true`（須在查 `url.origin()` 之前判定，因 `url` crate 對 `file:` 回傳 `Origin::Opaque`）；`blob:` 依內嵌 origin 判定；其餘委派 `is_potentially_trustworthy_origin(&url.origin())`。
+   - 另提供 `is_localhost_url(&url::Url) -> bool`（僅限 `http:`/`ws:` 且 loopback／`localhost`／`*.localhost`，去尾端 `.`、ASCII 不分大小寫），供 DevTools 與 `net::cookies::cookie_util` 共用。
    - `net::cookies::cookie_util` 的 `is_potentially_trustworthy` 改用同一規則（保留 cookie access scheme 語意不變）。
 2. **Browser `PolicyContainer.is_web_secure_context` 修正（`crates/browser`）**：
    - `WebContents::commit_document`（`crates/browser/src/web_contents.rs`）：
@@ -155,7 +156,7 @@ interface Crypto {
    - **Browser → Renderer 傳遞（`crates/protocol/src/renderer.rs`）**：
      - `CommitNavigation` 新增 `is_secure_context: bool`（與 `cross_origin_isolated` 並列）。
      - `SharedWorkerInit` 新增 `is_secure_context: bool`。
-     - `FrameReplicationState` 視 `2D` 決定是否攜帶 `is_secure_context: bool`（供 OOPIF DevTools 與遠端父 frame 查詢）。
+     - 不改 `FrameReplicationState`（見已決定事項 `2D-a`，與 `cross_origin_isolated`、`origin_agent_cluster` 一致，維持 `CommitNavigation` 單一真相來源）。
    - **Renderer 本地建立的初始文件**：
      - `iframe` 插入、`window.open`、`swap_remote_to_local`（`crates/dom_api/src/frame_ops.rs`）同步繼承 creator／parent 的 `is_secure_context`。
      - `javascript:` 本地提交（`crates/renderer/src/render_thread/documents.rs`）繼承前一份文件的 `is_secure_context`。
@@ -163,9 +164,9 @@ interface Crypto {
    - `DedicatedWorker`（`crates/dom_api/src/worker.rs`、`crates/renderer/src/worker_thread.rs`）：`WorkerStart` 新增 `owner_is_secure_context: bool`；worker 端 `is_secure_context = owner_is_secure_context && is_potentially_trustworthy_url(&worker_url)`（其中 `data:` 與 `blob:` URL 本身為 potentially trustworthy，故隨 owner 決定；`blob:` 若跨 context 建立，Browser 端 `resolve_worker_embedder_policy` 同樣以 `blob_maker` 驗證）。
    - `SharedWorker`（`crates/browser/src/shared_worker.rs`）：
      - `worker_is_secure_context = base_secure && is_potentially_trustworthy_url(&response.head.url)`，其中 `base_secure` 對 `blob:` 取 `blob_maker.unwrap_or(owner).is_web_secure_context`、其餘取 `owner.is_web_secure_context`；送入 `SharedWorkerInit.is_secure_context`。
-     - 當兩個 client 具有相同 `StorageKey` 但 `is_web_secure_context` 不同（例如 `https://a → https://c → https://a` 與 `https://a → http://b → https://a`）時的處理見待決定 `2C`。
+     - 將 `is_secure_context: bool` 納入 `WorkerOptionsKey`（與 `module`、`credentials` 並列，見已決定事項 `2C-b`）：同 `(partition, storage_key, url, name)` 已存在時若安全狀態不符，對後來連線的 client 派發 plain `Event("error")`。
 4. **DevTools `secureContextType`**：
-   - 見待決定 `2D`，收斂 `crates/renderer/src/render_thread/devtools.rs` 的 `secure_context()` 與 `site`/`net` 判定一致，並修正 OOPIF `parent` 資訊。
+   - 依已決定事項 `2D-a`，收斂 `crates/renderer/src/render_thread/devtools.rs` 的 `secure_context()`，改用共用 `site` trustworthy／localhost helper 搭配 `(url, is_secure_context, local_parent_type)` 推導 `"Secure"`／`"SecureLocalhost"`／`"InsecureAncestor"`／`"InsecureScheme"`（OOPIF 自身 URL 安全但 `is_secure_context == false` 時直接回報 `"InsecureAncestor"`）。
 5. **`dom`、`dom_api` 與 `dom_api_macros`**：
    - `dom::ExecutionContext` 新增 `is_secure_context: Cell<bool>` 與讀寫方法（與 `cross_origin_isolated` 對稱）。
    - `InterfaceDesc` 與 `Member` 新增 `pub secure_context: bool`。
@@ -177,7 +178,7 @@ interface Crypto {
 6. **`dom_js` Per-Context 條件曝光**：
    - 單一 Window isolate 可同時存在安全與非安全的 `v8::Context`（如 `https://a → http://b → https://a` 內外層同 process），因此 **per-isolate `FunctionTemplate` 維持單一實例**（保護跨 realm `instanceof` 與 `v8::Signature`），**不放入** `member.secure_context == true` 的成員。
    - `interface.secure_context == true` 的 interface object：僅在 `is_secure_context == true` 時於 `templates::install` 掛載 lazy data property。
-   - `member.secure_context == true` 的成員安裝時機見待決定 `2B`（須涵蓋「未曾讀過 `window.Navigator`／`window.Crypto` 就直接存取 `navigator.wakeLock`／`crypto.randomUUID()`」的路徑，以及 `create_window_reusing` 由 `false → true` 的補裝）。
+   - `member.secure_context == true` 的成員採**按需（lazy）安裝**（見已決定事項 `2B-a`）：只在首次實例化該 context 的 `interface_function`、`boilerplate`（含走訪 `parent` 鏈）或 `namespace_object` 時安裝，`#[global]` 則在 `conditional_features::install` 立即安裝；以 `v8::Private` 標記避免重複安裝與 `delete` 後復活，並於 `create_window_reusing` 由 `false → true` 時補裝。
    - 測試入口 `V8Engine::create_window`（`crates/dom_js/src/engine.rs`）與 `machopoDom`（`crates/dom_js/src/machopo_dom.rs`）依 URL 判定或明確參數傳入 `is_secure_context`，避免現有單元測試誤設。
 
 ### 第 3 段：`rusty_v8` glue、`BufferSource` 統一檢查與 `[AllowShared]`／`[AllowResizable]`
@@ -278,24 +279,14 @@ interface Crypto {
 - **2026-12-07 — `1A-a`（移除 `RetType::fail`、`Front::reject` 與 `Scoped::reject_with`）**：所有 Promise 成員失敗時統一走 `front.throw(error)`，由外層 `call_rejecting` 單一 `TryCatch` 轉成 rejected promise。不選 `1A-b`（保留雙層轉換），避免冗餘巢狀 `TryCatch`、dead code 與 `ApiError::Thrown` 遺失原例外，並與 Blink `ExceptionToRejectPromiseScope` 對齊。
 - **2026-12-07 — `1B-a`（`call_rejecting` stack 小陣列暫存）**：維持單一共用 `call_rejecting`，`0` 參數傳 `&[]`、`1..=4` 參數使用純 safe stack 陣列、`> 4` 才 fallback 至 `Vec`。不選 `1B-b`（每次配置 `Vec`）與 `1B-c`（重寫單層 raw callback，對冷路徑過度複雜且易與 V8 `Signature`／cross-origin 檢查分岔）。
 - **2026-12-07 — `3C-a`（`rusty_v8` 僅綁 buffer API）**：經核對 V8 152 `v8-function-callback.h`，`v8::PropertyCallbackInfo::This()` 已由上游移除（`crbug.com/333672197`），`machopo-v152.2.0-36` 只包含上述 buffer glue。
+- **2026-12-07 — `2A-a`（`file:` 視為 potentially trustworthy）**：`site::is_potentially_trustworthy_url` 在查 `url.origin()` 前先判定 `scheme() == "file"` 回傳 `true`（因 `url` crate 對 `file:` 回傳 `Origin::Opaque`），對齊 Chromium `network::IsUrlPotentiallyTrustworthy`、Firefox、W3C Secure Contexts §3.2 建議與既有 DevTools `"Secure"` 行為；`file:` 仍維持 opaque origin、非 cookieable、`crossOriginIsolated == false`。不選 `2A-b`（視為非安全）。
+- **2026-12-07 — `2B-a`（`dom_js` per-context `[SecureContext]` 成員按需安裝）**：base `FunctionTemplate` 維持單一實例不含 `member.secure_context` 成員；於首次實例化 `interface_function`、`boilerplate`（含 `parent` 鏈）與 `namespace_object` 時按需安裝，`#[global]` 於 `conditional_features::install` 立即安裝，以 `v8::Private` 標記避免重複安裝與 `delete` 後復活（不留 Rust per-context map 洩漏），並於 `create_window_reusing` 由 `false → true` 時補裝；`interface.secure_context` 由 `templates::install` 條件掛載 lazy property。對齊 Blink `V8PerContextData::ConstructorForTypeSlowCase` ＋ `InstallConditionalFeatures`。不選 `2B-b`（每次建安全 realm 皆 eager 實例化所有含條件成員之 interface）。
+- **2026-12-07 — `2C-b`（同 `StorageKey` `SharedWorker` 安全狀態納入 `WorkerOptionsKey`）**：經複查 Chromium `shared_worker_service_impl.cc`，`SharedWorkerServiceImpl` 是在配對既有 `(storage_key, url, name)` 後檢查 `creation_context_type` 不符時呼叫 `client->OnScriptLoadFailed()` 派發 plain `Event("error")`，與 HTML 規範一致（修正草稿原本傾向 `2C-a` 的誤判）。不選 `2C-a`（納入 `SharedWorkerKey` 產生同名影子 worker）。
+- **2026-12-07 — `2D-a`（只放 `CommitNavigation.is_secure_context`，不改 `FrameReplicationState`）**：Browser 擁有權威 `FrameTree` 與 `PolicyContainer`，對齊既有的 `cross_origin_isolated` 與 `origin_agent_cluster` 維持單一真相來源（Chromium 保留 `FrameReplicationState` 欄位源於早期 Blink 單行程祖先走訪遺留，現代仍以 Browser `PolicyContainerPolicies::is_web_secure_context` 為權威）；DevTools 改以共用 `site` helper 搭配 `(url, is_secure_context, local_parent_type)` 推導 4 種 `Page.SecureContextType` 字串。不選 `2D-b`（額外複製未使用的遠端欄位）。
 
 ## 待決定
 
-每段開始前逐條確認該段選項（第 1 段已全部確認）：
-
-### 第 2 段（`[SecureContext]` 與 `self.isSecureContext`）
-- **`2A`：`file:` URL 是否視為 potentially trustworthy？**
-  - `2A-a`（2026-12-07 的看法：傾向採用）：**是**，對齊 Chromium `network::IsUrlPotentiallyTrustworthy`、W3C Secure Contexts §3.2 建議與 machopo 既有 DevTools 判定（`file:` 回 `"Secure"`）。
-  - `2A-b`：**否**，一律視為非安全（本機開 HTML 檔測試無法使用 `crypto.randomUUID()` 等 API）。
-- **`2B`：`dom_js` per-context `[SecureContext]` 成員安裝時機**
-  - `2B-a`（2026-12-07 的看法：傾向採用）：`interface.secure_context` 由 `templates::install` 依 `is_secure_context` 決定是否掛 lazy property；`member.secure_context` 在**首次實例化該 context 的 prototype／boilerplate（`interface_function` 與 `boilerplate` 建立時）＋ `#[global]` 於 `conditional_features::install` 立即安裝**，並以 per-context 標記避免重複安裝，且支援 `create_window_reusing` 由 `false → true` 補裝（不對未使用的 interface 提前配置 prototype）。
-  - `2B-b`：在 `conditional_features::install` 對所有「含 `[SecureContext]` 成員的 interface」立即呼叫 `get_function` 裝上（目前僅 `Navigator` 與 `Crypto` 2 個，最簡單，但未來每多一個這類 interface 就會拖慢每個安全 realm 建立）。
-- **`2C`：同 `StorageKey` 但 `is_web_secure_context` 不同的 `SharedWorker` 連線（如 `https://a → https://c → https://a` 對 `https://a → http://b → https://a`）**
-  - `2C-a`（2026-12-07 的看法：傾向採用）：對齊 Chromium `SharedWorkerInstance::Matches`（`creation_context_type`），將 `is_secure_context: bool` 納入 `SharedWorkerKey`，兩者各跑各自實例、互不共享也不誤連。
-  - `2C-b`：依 HTML 舊條文保留同 key 並對後來 mismatch 的 client 派發 `error` 事件（如早期未分區 WPT `shared-worker-{insecure,secure}-first.https.html`）。
-- **`2D`：DevTools `secureContextType` 與 `FrameReplicationState`**
-  - `2D-a`（2026-12-07 的看法：傾向採用）：讓 `CommitNavigation` 帶 `is_secure_context: bool`，DevTools 改以共用 `site::is_potentially_trustworthy_url` 搭配該布林推導 `"Secure"`／`"SecureLocalhost"`／`"InsecureAncestor"`／`"InsecureScheme"`（OOPIF 不必在 `FrameReplicationState` 另存祖先鏈即可正確回報 `"InsecureAncestor"`）。
-  - `2D-b`：同時將 `is_secure_context` 加入 `FrameReplicationState`。
+每段開始前逐條確認該段選項（第 1、2 段已全部確認）：
 
 ### 第 3 段（`rusty_v8` 與 `BufferSource`）
 - **`3A`：`dom_api` 緩衝區型別設計**

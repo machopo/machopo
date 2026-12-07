@@ -1865,6 +1865,7 @@ fn install(
             url,
             std::time::Instant::now(),
             cross_origin_isolated,
+            false,
         )
     })
 }

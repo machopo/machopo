@@ -79,6 +79,10 @@ pub struct ExecutionContext {
     /// (or a worker's owner had it): `crossOriginIsolated`, its times'
     /// resolution.
     pub(crate) cross_origin_isolated: Cell<bool>,
+    /// Whether this realm is a secure context (W3C Secure Contexts; Blink's
+    /// `ExecutionContext::IsSecureContext`), as its host committed its
+    /// document (or its worker resolved from its owner and URL).
+    pub(crate) is_secure_context: Cell<bool>,
     /// A dedicated worker's agent cluster, its owner's (`agent_cluster`);
     /// none for a window's, which its page and origin give. Taken and put
     /// back.
@@ -109,6 +113,7 @@ impl<'gc> Cx<'_, 'gc> {
                 performance: None,
                 reporting: Cell::new(false),
                 cross_origin_isolated: Cell::new(false),
+                is_secure_context: Cell::new(false),
                 agent_cluster: LocalExternal::new(Cell::new(None)),
             },
         )
@@ -223,6 +228,20 @@ impl<'gc> Cx<'_, 'gc> {
         cross_origin_isolated: bool,
     ) {
         context.cross_origin_isolated.set(cross_origin_isolated);
+    }
+
+    /// Whether `context`'s realm is a secure context.
+    pub fn context_is_secure_context(&self, context: Gc<'gc, ExecutionContext>) -> bool {
+        context.is_secure_context.get()
+    }
+
+    /// Sets whether `context`'s realm is a secure context.
+    pub fn set_context_is_secure_context(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        is_secure_context: bool,
+    ) {
+        context.is_secure_context.set(is_secure_context);
     }
 
     /// `context`'s time origin, in milliseconds since the DOM was made

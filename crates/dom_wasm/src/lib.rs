@@ -71,12 +71,18 @@ pub type Frames = dom_api::Frames<WasmFrames>;
 /// A window of a new, empty HTML document at `about:blank`, with the
 /// cross-origin isolated capability or not: all a wasm frame is made of
 /// (`ScriptHost::create_window_realm`; no realm, no global proxy).
-fn blank_window(dom: &mut dom::Dom, cross_origin_isolated: bool) -> dom::NodeRoot {
+fn blank_window(
+    dom: &mut dom::Dom,
+    cross_origin_isolated: bool,
+    is_secure_context: bool,
+) -> dom::NodeRoot {
     dom.mutate(|cx| {
         let document = cx.create_document(true);
         cx.set_document_url(document, "about:blank");
         let window = cx.create_window(document);
-        cx.set_context_cross_origin_isolated(cx.window_context(window), cross_origin_isolated);
+        let context = cx.window_context(window);
+        cx.set_context_cross_origin_isolated(context, cross_origin_isolated);
+        cx.set_context_is_secure_context(context, is_secure_context);
         cx.root(document)
     })
 }

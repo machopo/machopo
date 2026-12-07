@@ -49,6 +49,22 @@ pub(crate) struct State {
     /// Each interface's template, by its index in `INTERFACES`, and
     /// `DOMException`'s after them: made at the first use.
     pub(crate) templates: Vec<Option<v8::Global<v8::FunctionTemplate>>>,
+    /// Per-interface `[SecureContext]` members withheld from the shared
+    /// per-isolate `FunctionTemplate` and installed lazily per secure
+    /// `v8::Context`.
+    pub(crate) secure_members: Vec<Option<crate::templates::SecureMembers>>,
+    /// Whether `INTERFACES[i]` or any ancestor has at least one `[SecureContext]`
+    /// member in `secure_members` (avoids walking the parent chain on boilerplate
+    /// misses for the common case).
+    pub(crate) has_secure_in_chain: Vec<bool>,
+    /// Per-isolate private marker attached to interface functions and prototypes
+    /// once their `[SecureContext]` members have been installed in a context, so
+    /// repeat accesses are O(1) and `delete`d properties are never resurrected.
+    pub(crate) secure_marker: Option<v8::Global<v8::Private>>,
+    /// Per-isolate private marker attached to a `#[global]` object's prototype
+    /// once own `[SecureContext]` members have been installed on the global
+    /// (stored on the per-realm prototype rather than the recycled `WindowProxy`).
+    pub(crate) secure_global_marker: Option<v8::Global<v8::Private>>,
     /// Each interface's wrapper boilerplate, wrapping nothing, and its
     /// context: a new wrapper in that context is a copy of it (Blink's
     /// `V8PerContextData`'s wrapper boilerplates); in another, it is made
@@ -273,6 +289,10 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 worker_global_host: None,
             },
             templates: (0..slots).map(|_| None).collect(),
+            secure_members: (0..slots).map(|_| None).collect(),
+            has_secure_in_chain: vec![false; slots],
+            secure_marker: None,
+            secure_global_marker: None,
             boilerplates: (0..slots).map(|_| None).collect(),
             named: vec![NamedCalls::default(); slots],
             cross_origin: (0..crate::cross_origin::FUNCTION_COUNT)

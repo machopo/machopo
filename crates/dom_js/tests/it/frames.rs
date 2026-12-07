@@ -1568,6 +1568,7 @@ fn an_opaque_initial_window_is_kept_for_no_document() {
             dom_api::SandboxFlags::NONE,
             false,
             true,
+            true,
         )
         .expect("its frame");
     run(
@@ -1598,6 +1599,7 @@ fn a_document_sandboxed_so_is_of_an_opaque_origin() {
             Instant::now(),
             dom_api::SandboxFlags::ALL,
             false,
+            true,
             true,
         )
         .expect("its frame");
@@ -1953,6 +1955,7 @@ fn sandboxed_frame(tokens: &str) -> (crate::TestEngine, dom_api::FrameId, dom::N
             Instant::now(),
             protocol::sandbox::parse(tokens).flags,
             false,
+            true,
             true,
         )
         .expect("its frame");
