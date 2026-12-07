@@ -6,7 +6,7 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. fragment 裡只接指標、名稱用編號傳 | 進行中：只接指標做完，名稱的編號和量測還沒 | |
+| 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
 | 2. 屬性的存法 | 還沒開始（選項在開始前列） | |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
@@ -15,7 +15,7 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000 |
+| 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471） |
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
 | 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
 
@@ -56,6 +56,47 @@ mutation test（`mutants-1.toml`，18 條，測試指令 `cargo test -q -p dom -
 測試：`cargo test -p dom -p html -p dom_api` 通過（`html` 的 tree construction 和 `fast_path` 的「收什麼、不收什麼」）。
 
 mutation test（`mutants-1b.toml`，9 條，`cargo test -q -p html`）：8 條抓到（固定的名稱都當成認得的、end tag 不比名稱、沒有開著的元素時也收 end tag、不找開著的 `p`、不找開著的 `li`、巢狀的 `a`、巢狀的 `button`、任何 context 都收），1 條等價：`li` 往上找時 `p` 也算擋住的。有開著的 `p` 時 `li` 在前一個檢查（`closes_p`）就放棄了，走不到這裡；改成編號之前就是這樣，排除 `p` 是照規範的寫法留著。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」。
+
+### 第 1 段的量測（2026-12-07，Linux）
+
+都是 `bench.py` 的 `--against`：兩個版本輪流跑 3 輪。Speedometer 只跑 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，每輪 10 個 iteration；取樣的樣本是 100 萬個 cycle、100 萬個指令各一種，下面的樣本數是「設定 `innerHTML` 底下」（經過 `dom_api::markup::set_inner_html`、底下沒有 JS frame）兩個 suite、三輪的合計。
+
+**兩個 commit 合起來，對這一段之前（`ac759eca`）**
+
+| | 之前 | 之後 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms，三輪各自的中位數的範圍） | 108.3（107.4–109.9） | 100.0（99.4–100.1） | −7.6% |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（ms） | 39.2（38.8–39.5） | 38.0（37.6–38.3） | −3.1% |
+| `parser/innerHTML-setter.html`（runs/s） | 10877 | 13524 | +24.3% |
+| `parser/innerHTML-setter-siblings.html`（runs/s） | 54414 | 59597 | +9.5% |
+| `parser/tiny-innerHTML.html`（runs/s） | 58.4 | 73.1 | +25.2% |
+| `innerHTML` 底下，cycle 的樣本 | 8827 | 7791 | −11.7% |
+| 　解析加建樹 | 6668 | 5699 | |
+| 　換掉子節點 | 2149 | 2027 | |
+| `innerHTML` 底下，指令的樣本 | 41733 | 35460 | −15.0% |
+
+換算成開始前取樣的每 5 個 iteration（除以 6）：1471 → 1299（解析加建樹 1111 → 950，換掉子節點 358 → 338）；沒有 PGO 的 Blink 是 1300（20 個 suite）。
+
+之後的呼叫樹（cycle 的樣本，三輪合計）：`scan` 1781；`create_html_element_with_attributes` 2090（`make_element` 524、`attribute_changed` 434、`intern_value` 342、`HeapVector::new_in` 288、屬性的 `alloc_at` 181）；`character_data` 518；`append_new` 397、它算方向的 97（之前 `insert_noting` 1380）；`names::intern` 和 `find_fixed` 405；`replace_all_moving` 2027（`insert_moving` 1224，其中 `inserted_connected` 611、`form_subtree_inserted` 369；移除舊的子節點 771）。從 fragment 拿出來的那一步（之前 241）沒有了。
+
+比草稿估的少（估每 5 個 iteration 少約 250，量到 172）：接進 fragment 那一步估剩約 50、量到約 82（方向還要算）；名稱估少 49、量到很少（屬性的名稱沒有搬）。
+
+**`scan` 傳編號的那個 commit 單獨，對前一個 commit（`a12a8570`）**
+
+| | 之前 | 之後 | 變化 |
+| --- | ---: | ---: | ---: |
+| `innerHTML` 底下，cycle 的樣本 | 7876 | 7822 | −0.7%（雜訊裡） |
+| `innerHTML` 底下，指令的樣本 | 36036 | 35447 | −1.6% |
+| TodoMVC-jQuery 全部的指令的樣本（三輪） | 17265、17283、17183 | 17034、17039、17026 | −1.2%，每一輪都少 |
+| `parser/innerHTML-setter.html`（runs/s） | 12168 | 13511 | +11.0% |
+| `parser/innerHTML-setter-siblings.html`（runs/s） | 56710 | 59431 | +4.8% |
+| `parser/tiny-innerHTML.html`（runs/s） | 67.9 | 72.9 | +7.4% |
+
+blink-perf 的三頁每次呼叫只建一兩個節點，每次呼叫固定要做的（context 元素的名稱原本要從名稱表拿字串來比）佔得多，所以比 Speedometer 明顯；這台機器的 blink-perf 會因為程式的排列差到 9–10%，三頁同向但幅度不能全算它的。Speedometer 上只有指令數看得出來。
+
+### 第 1 段做完的檢查（2026-12-07）
+
+`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通過（63 個測試 binary）。
 
 ### 開始前的取樣（2026-12-07，Linux，machopo `ee4f24c0`）
 

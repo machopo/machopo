@@ -65,7 +65,7 @@ machopo 的「解析加建樹」拆開（`html::fast_path::scan` 316，`html::fa
    - `DOMParser` 的整份文件：頂層的子節點用一般的 `insert` 接到 `<body>`。
 
    原本的設計是在 fragment 上放一個旗標、debug build 檢查 operation 結束時沒有 fragment 帶著它。改成型別（2026-12-07 實作時）：節點的旗標位元已經用滿，而且型別讓「沒登記的 fragment 不會被當成一般的 fragment」在編譯時就成立，一般的 `insert` 不用多一個判斷。
-5. **`scan` 傳名稱的編號**（Firefox 的 token 帶 tag 的索引和已知屬性名稱）：`scan` 本來就要判斷名稱認不認得，改成查一次 `names` 的固定表、用編號判斷（認得、void），`Event::Start` 和屬性帶編號，`build` 不再從字串查。
+5. **`scan` 傳元素名稱的編號**（Firefox 的 token 帶 tag 的索引）：`scan` 本來就要判斷名稱認不認得，改成查一次 `names` 的固定表、之後的檢查都比編號，`Event::Start` 帶編號，`build` 不再從字串查；end tag 直接和開著的元素的名稱比。屬性的名稱留著字串、建的時候才登記（「已決定的事項」第 5 條）。
 
 預估：插入 fragment 226 → 約 50，從 fragment 拿出來 45 → 約 10，名稱 69 → 約 20，合計少約 250 個樣本（每個 iteration 約 10 ms，幾乎都在 TodoMVC-jQuery），到 1300 上下，也就是和沒有 PGO 的 Blink 持平。到 1000 要靠後面的段。
 
@@ -176,6 +176,11 @@ machopo 自己的：
 1. **第 1 段照 Chromium（甲）**：fragment 裡只接指標、由下往上接，馬上搬走的 fragment 接上目標時登記一次，留著的 fragment 建完補跑一趟。不選乙（照 Firefox 直接建在目標底下：多省估計 10 到 30 個樣本，parser 要知道插在哪裡，介面變大）、丙（照 WebKit 的前綴快取：外加的快取，只有「加一項」的改動用得上，省的只有解析）。
 2. **`scan` 傳名稱的編號放在第 1 段**（Firefox 的 token 的做法）：`build` 不再從字串查名稱。
 3. **量法**：每段做完，TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 兩個 suite 計時和取樣，和那一段之前的 commit 比（`bench.py speedometer --suites … --against REV`、`--sample`）；blink-perf 的 `parser/innerHTML-setter.html`、`innerHTML-setter-siblings.html`、`tiny-innerHTML.html`，連同 `perf stat` 的指令數。這台機器上 blink-perf 的頁面會因為程式排列差 9% 到 10%，判斷以取樣的樣本數和指令數為準。整套 Speedometer 只在整份做完時量一次。每段照量到的決定留不留。
+
+2026-12-07（使用者：「好，那留著吧」），第 1 段量過之後：
+
+4. **第 1 段的兩個改動都留**。只接指標：TodoMVC-jQuery −7.6%，設定 `innerHTML` 底下的樣本 −11.7%。`scan` 傳元素的編號：Speedometer 上只有指令數看得出來（`innerHTML` 底下 −1.6%），blink-perf 的三頁快 5% 到 11%（幅度含程式排列的雜訊）；留著的理由是它不多加機制，只是掃描到建樹之間少一種表示法，和其他地方認元素的寫法一致。數字在 `progress.md`。
+5. **屬性的名稱不在 `scan` 給編號**（第 2 條原本包含它）：留著字串，建的時候才登記，`scan` 放棄的輸入不在名稱表留下名稱（名稱表不回收）。Firefox 也是這樣（不認得的名稱等確定收了才 atomize）；Chromium 和 WebKit 掃到就登記，它們的 atom 是計數的，沒人用就拿掉。不選「固定表裡的屬性名稱在 `scan` 帶編號」：Firefox 帶指標是為了兩趟不各查一次，這裡本來就只在建的時候查一次，搬過去不會少。
 
 ## 待決定
 
