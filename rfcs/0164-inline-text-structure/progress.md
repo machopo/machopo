@@ -1041,3 +1041,26 @@ peak memory −0.6% 到 +0.6%。
 - 其他測試照舊寫「每個字元在哪個樣式」，經過測試裡的 `style_ranges(text, each)` 轉成範圍；`text` 的 `cache.rs` 的 `texts_under_one_hash_are_told_apart` 少一項（只給前四個字元號碼的那一個）。
 - `cargo test -p text -p layout -p paint`：`text` 52 + 121、`layout` 67 + 515、`paint` 9 + 314，全過。`test.py reftest`（整套）168 個檢查、`test.py wpt`（同樣的 14 個目錄）22099 個檢查，都是 0 個非預期。`sanity.py` 七項、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
 - Mutation（`mutants-ranges.toml`）：第一輪 20 條抓到 17 條。漏的 3 條裡 2 條是多寫的程式，刪掉了：空的文字不算一段範圍的判斷（改成「沒有範圍就是一段從 0 開始、第一個樣式的範圍」，同一條路處理）、鍵裡「號碼相同就不比樣式」的捷徑（相鄰的範圍號碼相同只在中間夾了沒有字元的範圍時才有，比一次樣式結果相同）。第二輪 18 條抓到 17 條；漏的 1 條是 atomic inline 的佔位字元算在 block 的樣式（拿掉後跟著前面文字的樣式，沒有地方讀得到；記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」）。`mutants-prepare.toml` 的「one style: the text is shaped in the block's」跟著新的程式改寫，抓到。
+
+量測（`891dd86b` 對 `cb943e6d`；blink-perf `layout/` 六頁各 5 次、Speedometer 五個 suite 各 9 次）：
+
+| 頁面 | 單位 | 之前 | 之後 | 變化 |
+| --- | --- | --- | --- | --- |
+| `layout/ArabicLineLayout.html` | runs/s | 2414.3 | 2411.8 | -0.1% |
+| `layout/hindi-line-layout.html` | runs/s | 2898.7 | 2991.6 | +3.2% |
+| `layout/japanese-kokoro-insert.html` | ms | 15.4 | 15.4 | +0.0% |
+| `layout/character_fallback.html` | ms | 4.7 | 4.7 | +0.0% |
+| `layout/latin-ebook.html` | ms | 44.5 | 44.3 | -0.4% |
+| `layout/line-layout.html` | runs/s | 1665.9 | 1690.0 | +1.4% |
+
+六頁時間的幾何平均 0.992。
+
+| Suite | 之前（ms） | 之後（ms） | 變化 | 記憶體 |
+| --- | --- | --- | --- | --- |
+| TodoMVC-WebComponents | 21.3 | 21.0 | -1.4% | -2.3% |
+| TodoMVC-Preact-Complex-DOM | 14.7 | 14.8 | +0.3% | -0.2% |
+| NewsSite-Next | 67.6 | 66.4 | -1.8% | +1.1% |
+| Editor-TipTap | 35.2 | 35.0 | -0.6% | -0.6% |
+| Perf-Dashboard | 47.1 | 47.5 | +1.0% | -0.7% |
+
+五個 suite 的幾何平均 0.995。和預期一樣在雜訊裡：這一段是結構，不是速度。
