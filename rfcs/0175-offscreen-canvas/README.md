@@ -38,7 +38,7 @@
 - `SVGImageElement`、`HTMLVideoElement`、`VideoFrame` 作為 `CanvasImageSource`。
 - 已自 WHATWG HTML 規範移除的 `OffscreenCanvasRenderingContext2D.commit()`。
 - `<img crossorigin>` 的 CORS 載入（不影響本 RFC 的 `origin_clean` 傳遞機制）。
-- `dom_wasm` WIT 介面擴充（見「待決定」第 4 項）。
+- `dom_wasm` WIT 介面擴充（見「已決定的事項」第 4 項）。
 
 **要解決的 `docs/limitations.md` 限制**：
 
@@ -97,32 +97,32 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 - **`OffscreenCanvasRenderingContext2d`**（決定 `1A`）：
   - 在 [crates/dom/src/canvas.rs](../../crates/dom/src/canvas.rs) 新增獨立 `#[derive(GcObject)] pub struct OffscreenCanvasRenderingContext2d`（欄位與 `CanvasRenderingContext2d` 對稱：`canvas: Member<EventTargetImpl>`、`settings`、`data`、`styles`、`wrapper`），並以 `CanvasContext2dRef<'gc> { Html(Gc<'gc, CanvasRenderingContext2d>), Offscreen(Gc<'gc, OffscreenCanvasRenderingContext2d>) }` 或共用 helper 統一操作 `settings`、`data`、`styles`（`save`/`restore`/`reset`/`style_slot`）。
   - 兩者為不同 Rust GC 型別，`dom_js` 的 `bindings::is_wrapper::<T>` 在編譯期靜態分離：`Object.getPrototypeOf(ctx) === OffscreenCanvasRenderingContext2D.prototype`、`Object.getPrototypeOf(OffscreenCanvasRenderingContext2D.prototype) === Object.prototype`，跨原型 `call`/`apply` 自動丟 `TypeError`。
-  - 在 [crates/dom_api/src/canvas.rs](../../crates/dom_api/src/canvas.rs) 仿 Blink `BaseRenderingContext2D`，將約 85 個共用 2D 方法改寫為接受 `C: Context2dObject` 泛型（或在內部轉為 `CanvasContext2dRef<'gc>`），保留僅有的 5 處分歧：
+  - 在 [crates/dom_api/src/canvas.rs](../../crates/dom_api/src/canvas.rs) 仿 Blink `BaseRenderingContext2D`，將約 85 個共用 2D 方法改寫為接受 `impl CanvasContext<'gc>` 泛型（在內部轉為 `CanvasContext2dRef<'gc>`），保留僅有的 5 處分歧：
     1. `canvas` getter（回傳 `HTMLCanvasElement` vs `OffscreenCanvas`）
     2. `record_draw`（HTML 呼叫 `record_canvas_draw(node)`；Offscreen 若無 placeholder 不觸發主畫面重繪，第 3 階段有 placeholder 才標記待提交）
-    3. `flush`（HTML 走 `FrameLayout::flush_canvas(node_id)`；Offscreen 依所在執行環境走 `FrameLayout::flush_offscreen_canvas` 或 `WorkerGlobalHost::flush_canvas`）
+    3. `flush`（HTML 走 `FrameLayout::flush_canvas(node_id)`；Offscreen 統一透過 `lend_frame_layout(doc_id, ...)` 走 `FrameLayout::flush_canvas_data`，`Window` 對應 `Frame`、`Worker` 對應註冊在 `FrameId(0)` 的 `WorkerCanvasLayout`）
     4. `currentcolor`（HTML 讀 inline `style`；Offscreen 固定不透明黑 `ComputedColor`）
-    5. `font`／`direction`／`shape_canvas_text`（HTML 依附 frame 與 computed style；Offscreen 固定 `10px sans-serif`、`rem = 16.0`、`Direction::Ltr`，font cache 掛在 `DocumentData` 或 `WorkerGlobalScope`，shaping 走 `FrameLayout` 或 `WorkerGlobalHost`）。
+    5. `font`／`direction`／`shape_canvas_text`（HTML 依附 frame 與 computed style；Offscreen 固定 `10px sans-serif`、`rem = 16.0`、`Direction::Ltr`，font cache 掛在 `DocumentData` 或 `WorkerGlobalScope`，shaping 統一走 `FrameLayout::shape_canvas_text`）。
 - **WebIDL 參數型別擴充（[crates/dom_api/src/typed.rs](../../crates/dom_api/src/typed.rs)）**：
-  - 新增 `EnforcedU64`（`[EnforceRange] unsigned long long`：`ToNumber` 後檢查有限、`trunc(x)` 落在 `0.0..=9_007_199_254_740_991.0`，否則 `TypeError`；getter 回傳精確 `u64` 轉 JS Number）。
+  - 重用既有的 `EnforcedU64`（`[EnforceRange] unsigned long long`：`ToNumber` 後檢查有限、`trunc(x)` 落在 `0.0..=9_007_199_254_740_991.0`，否則 `TypeError`），補上 `impl RetType for EnforcedU64`（以 `ret_f64` 回傳精確 `u64`）；另新增 `OffscreenRenderingContextId`（未知 enum 字串於參數轉換階段丟 `TypeError`）與 `OffscreenContextOptions`（透過 `front.is_dictionary_like` 忽略 primitive `options` 而不丟錯）。
   - 擴充 `CanvasImageSource` union：第 1 階段加入 `OffscreenCanvas`（`HTMLImageElement | HTMLCanvasElement | OffscreenCanvas`），第 2 階段加入 `ImageBitmap`；`source_image()` 檢查 `OffscreenCanvas` 是否 detached 或寬高為 0（丟 `InvalidStateError`），超限尺寸回 `invalid_canvas_source(size)`，並先 `flush(..., CanvasFlush::Read)` 讀取快照與 `origin_clean`。
-  - `ImageEncodeOptions` 字典（`type = "image/png"`、`quality?: f64`），新成員名依順序登錄於 `crates/dom/dictionary_members.txt`（待確認哪些名稱已存在）。
+  - `ImageEncodeOptions` 字典（`type = "image/png"`、`quality?: f64`，允許 `NaN` 並依 `jpeg_quality` 回落預設 `92`），於 `crates/dom/dictionary_members.txt` 補登 `quality`（`type` 已存在）。
 
 ### 2. Raster、字型與非同步編碼（`crates/renderer`、`crates/browser`、`crates/base`）
 
 - **Raster 執行位置**（決定 `2A`）：
   - `Window` 端：在 `FrameLayout`（[crates/dom_api/src/layout.rs](../../crates/dom_api/src/layout.rs)、[crates/renderer/src/frame_view.rs](../../crates/renderer/src/frame_view.rs)）新增 `flush_canvas_data(&mut self, data: &mut CanvasData, settings: CanvasSettings, flush: CanvasFlush)`，直接複用 [crates/renderer/src/canvas.rs](../../crates/renderer/src/canvas.rs) 的 `flush_data` 與 `CanvasRaster` 執行緒（含 `willReadFrequently` 與讀回 2 次搬回策略）。
-  - `Worker` 端：在 `WorkerGlobalHost`（[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）以 `RefCell<Option<raster::RasterCache>>` 惰性初始化 CPU `RasterCache`，`flush_canvas_data` 直接在該 worker 執行緒呼叫 `raster::draw_into` 寫入 `data.pixels`（不替每個 worker 額外建立 `CanvasRaster` 執行緒）。
+  - `Worker` 端：`WorkerCanvasLayout`（[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)，實作 `FrameLayout` 並註冊於 `V8WorkerEngine` 的 `FrameId(0)`）以 `Option<raster::RasterCache>` 惰性初始化 CPU `RasterCache`，`flush_canvas_data` 直接在該 worker 執行緒呼叫 `crate::canvas::draw_here_with_cache` 寫入 `data.pixels`（不替每個 worker 額外建立 `CanvasRaster` 執行緒）。
 - **Worker 端文字 shaping 與系統字型**（決定 `3A`）：
-  - `WorkerThread`（dedicated 與 shared）持有 `SystemFontSource` 設定與 `test_fonts` 旗標，於 `WorkerGlobalHost` 以 `RefCell<Option<layout::TextContext>>` 惰性初始化：未呼叫文字 API 的 worker 零成本。
+  - `WorkerThread`（dedicated 與 shared）持有 `WorkerFonts`（`test_fonts` 旗標與 `Arc<SystemFontSource>`），於 `WorkerCanvasLayout` 以 `Option<Option<layout::TextContext>>` 惰性初始化（呼叫 `render_thread::build_text_context`，`test_fonts` 優先於 `SystemFontSource::None`）：未呼叫文字 API 的 worker 零成本。
   - 正式多行程模式下沿用 [crates/renderer/src/font_data.rs](../../crates/renderer/src/font_data.rs) 的 `BrowserFontDataService`（`to_browser` + `Arc<MainThreadScheduler>`）。
-  - **併發修正**：[crates/base/src/sequence_manager.rs](../../crates/base/src/sequence_manager.rs) 的 `post_reply()` 目前呼叫 `self.ready.notify_one()`；當主執行緒與 worker 執行緒同時 `sync_wait()` 等待不同 `request_id` 的回覆時，可能喚醒錯誤執行緒導致死鎖。須改為 `self.ready.notify_all()` 並補多執行緒單元測試。
+  - **併發修正**：[crates/base/src/sequence_manager.rs](../../crates/base/src/sequence_manager.rs) 新增獨立的 `replies_ready: Condvar` 給 `sync_wait()`／`post_reply()`（並以 `replies_ready.notify_all()` 喚醒，`with_extra()` 與 `close()` 同時通知兩者），`post()`／`post_at()` 維持 `ready.notify_one()`：如此多執行緒併發 `sync_wait()` 不會互相遺失回覆喚醒，也不會偷走 owning thread 的 task 喚醒（已補兩項單元測試）。
   - [crates/browser/src/render_process_host.rs](../../crates/browser/src/render_process_host.rs) 的 `launch_worker_only`（及 [crates/renderer/src/child_process.rs](../../crates/renderer/src/child_process.rs)）改為在 `SERVES_SYSTEM_FONTS && !flags.test_fonts` 時同樣提供既有單例 `FontDataService`，sandbox 內仍絕不掃描本地字型檔。
 - **`convertToBlob(options?) -> Promise<Blob>`**（決定 `4A`）：
-  - 驗證順序依 HTML 規範（錯誤一律回傳 **rejected Promise**，沿用 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `PromiseEdge`／`maybe_rejecting`）：
+  - 驗證順序依 HTML 規範（錯誤一律回傳 **rejected Promise**，沿用 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `PendingPromise<Blob>`）：
     1. 若 `OffscreenCanvas` 已 detached → `InvalidStateError`。
     2. 若 `!origin_clean` → `SecurityError`。
-    3. 若 `width == 0 || height == 0` 或 `!canvas::is_valid_bitmap_size(size)` → `InvalidStateError`（或 `IndexSizeError`？依 HTML 規範為 `IndexSizeError`！實作前核對 WPT `offscreencanvas.convert.to.blob.html` 與最新規範）。
+    3. 若 `width == 0 || height == 0` → `IndexSizeError`（已核對 WPT `offscreencanvas.convert.to.blob.html`）；若 `!canvas::is_valid_bitmap_size(size)` → `EncodingError`。
     4. 擷取 `ExportBitmap`（先 `CanvasFlush::Read`，複用 [crates/canvas/src/export.rs](../../crates/canvas/src/export.rs) 的 `image_encoding` 與 `export_bitmap`），送交 `CanvasEncoder` 非同步編碼（PNG／JPEG；不支援格式回退 PNG，同 `HTMLCanvasElement.toBlob`）。
     5. 編碼完成後排回對應 realm（`Window` 或 `Worker` 的 `WorkerTask::CanvasEncoded`）：成功 resolve `Blob(bytes, mime)`，失敗（`None`）reject `EncodingError`。
 
@@ -194,7 +194,7 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 - **為何把 `ImageBitmap` 放進同一份 RFC（第 2 階段）而非另外開一份？**
   - `OffscreenCanvas.prototype.transferToImageBitmap()` 本身是 `OffscreenCanvas` 介面的必要方法，且 `html/canvas/offscreen/` 的影像繪製與 reftest 高度依賴 `createImageBitmap()` 與 `transferToImageBitmap()`。切為第 2 階段既保持每段可獨立 merge，又不必拆分兩份互相指涉的 RFC。
 - **為何暫不引入 `interface mixin` 到 `dom_api_macros`？**
-  - 改動 proc-macro 風險與維護面較大，且既有 `Body` mixin 已採各 interface 明確宣告、底層共用函式的慣例；本 RFC 僅新增 `OffscreenCanvasRenderingContext2D` 一處，直接以泛型函式路徑（如 `canvas::fill_rect::<OffscreenContext>`）共用實作最單純。
+  - 改動 proc-macro 風險與維護面較大，且既有 `Body` mixin 已採各 interface 明確宣告、底層共用函式的慣例；本 RFC 僅新增 `OffscreenCanvasRenderingContext2D` 一處，直接以泛型函式（接受 `impl CanvasContext<'gc>`）共用實作最單純。
 - **不做會怎樣？**
   - `html/canvas/offscreen/` 維持近乎全面失敗，已納管的 `html/canvas/element/` 影像合成 `.ini` 持續堆積，且網頁無法在 Worker 中做任何離屏繪圖或影像解碼。
 
@@ -216,7 +216,7 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 
 1. **`1A` — 獨立 `dom::OffscreenCanvasRenderingContext2d` GC 型別＋共用 2D 實作**：新增獨立 `#[derive(GcObject)] pub struct OffscreenCanvasRenderingContext2d`，在 [crates/dom_api/src/canvas.rs](../../crates/dom_api/src/canvas.rs) 以 Blink `BaseRenderingContext2D` 風格泛型共用所有 2D 方法、[crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs) 各自宣告。不選 `1B`（共用單一 `dom::CanvasRenderingContext2d` 加執行期 `ObjectType` marker），因為獨立 GC 型別在編譯期靜態隔離原型、跨原型呼叫自動丟 `TypeError`，且熱路徑零額外分支。
 2. **`2A` — `Window` 沿用 `CanvasRaster`、`Worker` 惰性同步 CPU 繪製**：`Window` 端複用 `FrameLayout` 既有的 `CanvasRaster` 執行緒（維持 off-main-thread 與 `willReadFrequently`／讀回 2 次搬回策略）；`Worker` 端於 worker 執行緒惰性建立 `raster::RasterCache` 同步 `raster::draw_into`。不選 `2B`（全行程共用單一 `CanvasRaster` 執行緒，多 worker 互相序列化且讀像素多一次跨執行緒往返）與 `2C`（`Window` 也全同步，大畫布會阻塞主執行緒）。
-3. **`3A` — DedicatedWorker 與 `SharedWorker` 皆惰性啟用 `TextContext`**：兩類 worker 皆在首次呼叫文字 API 時惰性建立 `layout::TextContext`（`test_fonts` 或 `BrowserFontDataService`，並將 [crates/base/src/sequence_manager.rs](../../crates/base/src/sequence_manager.rs) 的 `post_reply()` 改為 `notify_all()` 避免多執行緒 `sync_wait` 死鎖），[crates/browser/src/render_process_host.rs](../../crates/browser/src/render_process_host.rs) 的 `launch_worker_only` 與 [crates/renderer/src/child_process.rs](../../crates/renderer/src/child_process.rs) 同樣傳遞單例 `FontDataService`（sandbox 內仍不掃本地字型檔）。不選 `3B`（`SharedWorker` 回傳空字型），以對齊 Chromium 行為且未畫字時零成本。
+3. **`3A` — DedicatedWorker 與 `SharedWorker` 皆惰性啟用 `TextContext`**：兩類 worker 皆在首次呼叫文字 API 時惰性建立 `layout::TextContext`（`test_fonts` 或 `BrowserFontDataService`，並在 [crates/base/src/sequence_manager.rs](../../crates/base/src/sequence_manager.rs) 分離 `replies_ready: Condvar` 且於 `post_reply()` 呼叫 `notify_all()`，避免多執行緒 `sync_wait` 死鎖或偷走 task 喚醒），[crates/browser/src/render_process_host.rs](../../crates/browser/src/render_process_host.rs) 的 `launch_worker_only` 與 [crates/renderer/src/child_process.rs](../../crates/renderer/src/child_process.rs) 同樣傳遞單例 `FontDataService`（sandbox 內仍不掃本地字型檔）。不選 `3B`（`SharedWorker` 回傳空字型），以對齊 Chromium 行為且未畫字時零成本。
 4. **`4A` — 僅對 JS 暴露，`Window` 與 `Worker` 共用背景 `CanvasEncoder` 編碼**：`OffscreenCanvas`、`OffscreenCanvasRenderingContext2D`（及後續 `ImageBitmap`）不擴充 `dom_wasm` WIT（同 [RFC 0170](../0170-encoding-api-and-url-encoding/README.md)）；`convertToBlob()` 在呼叫端同步拍快照後，統一交由整個 renderer 行程共用的單條惰性 [crates/renderer/src/canvas_encoder.rs](../../crates/renderer/src/canvas_encoder.rs) 背景執行緒壓縮 PNG／JPEG，完成後依回送目標（`Main` 或 `Worker(Weak<WorkerScheduler>)`）排 task 建立 `Blob` 並 resolve `Promise`，對齊 Blink `CanvasAsyncBlobCreator`（差別僅在單執行緒 vs `worker_pool`）。不選 `4B`（Worker 在 DOM task 內同步壓縮，編大圖會阻塞 worker 事件迴圈）。
 
 ## 待決定

@@ -193,6 +193,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ResizeObserverEntry",
             "ResizeObserverSize",
             "CanvasRenderingContext2D",
+            "OffscreenCanvas",
+            "OffscreenCanvasRenderingContext2D",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",
@@ -353,6 +355,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ResizeObserverEntry"
                 | "ResizeObserverSize"
                 | "CanvasRenderingContext2D"
+                | "OffscreenCanvas"
+                | "OffscreenCanvasRenderingContext2D"
                 | "CanvasGradient"
                 | "CanvasPattern"
                 | "SVGAnimatedString"
@@ -494,6 +498,8 @@ fn interfaces_are_exposed_in_their_globals() {
             "MessageEvent",
             "MessagePort",
             "NetworkInformation",
+            "OffscreenCanvas",
+            "OffscreenCanvasRenderingContext2D",
             "Path2D",
             "Performance",
             "PerformanceEntry",

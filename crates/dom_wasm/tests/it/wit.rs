@@ -242,6 +242,8 @@ fn a_guest_gets_the_plain_members() {
             "ResizeObserverEntry",
             "ResizeObserverSize",
             "CanvasRenderingContext2D",
+            "OffscreenCanvas",
+            "OffscreenCanvasRenderingContext2D",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",

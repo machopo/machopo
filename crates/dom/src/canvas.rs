@@ -33,9 +33,41 @@ use canvas::{
 };
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 
-use crate::{Blob, BlobData, Cx, Dom, Node, NodeId, NodeRef, names, sites};
+use crate::{
+    Blob, BlobData, Cx, Dom, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef, names, sites,
+};
 
-/// A canvas's 2D context.
+/// An `OffscreenCanvas`'s context mode (HTML's "offscreen context mode").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OffscreenCanvasMode {
+    None = 0,
+    Context2d = 1,
+    Detached = 2,
+}
+
+impl OffscreenCanvasMode {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Context2d,
+            2 => Self::Detached,
+            _ => Self::None,
+        }
+    }
+}
+
+/// An `OffscreenCanvas`'s state on an [`EventTargetImpl`] (Blink's
+/// `OffscreenCanvas`).
+#[derive(GcObject)]
+pub struct OffscreenCanvasData {
+    width: Cell<u64>,
+    height: Cell<u64>,
+    /// [`OffscreenCanvasMode`] as a byte.
+    mode: Cell<u8>,
+    context_2d: Member<OffscreenCanvasRenderingContext2d>,
+}
+
+/// A `<canvas>`'s 2D context (Blink's `CanvasRenderingContext2D`).
 #[derive(GcObject)]
 pub struct CanvasRenderingContext2d {
     /// Its canvas element (HTML's `canvas` attribute), which keeps it.
@@ -48,6 +80,31 @@ pub struct CanvasRenderingContext2d {
     /// current one empty.
     styles: Member<HeapVector<CanvasStyleSlot>>,
     wrapper: JsEdge,
+}
+
+/// An `OffscreenCanvas`'s 2D context (Blink's
+/// `OffscreenCanvasRenderingContext2D`), kept as a distinct GC type so its
+/// prototype and receiver checks stay statically separated from
+/// [`CanvasRenderingContext2d`].
+#[derive(GcObject)]
+pub struct OffscreenCanvasRenderingContext2d {
+    /// Its `OffscreenCanvas` event target (HTML's `canvas` attribute).
+    canvas: Member<EventTargetImpl>,
+    settings: External<Box<CanvasSettings>>,
+    /// Taken and put back (a move, no borrow).
+    data: External<Cell<Option<Box<CanvasData>>>>,
+    /// Same per-level fill/stroke style slot layout as
+    /// [`CanvasRenderingContext2d`].
+    styles: Member<HeapVector<CanvasStyleSlot>>,
+    wrapper: JsEdge,
+}
+
+/// Either a `<canvas>` or an `OffscreenCanvas` 2D context (Blink's
+/// `BaseRenderingContext2D` handle).
+#[derive(Clone, Copy)]
+pub enum CanvasContext2dRef<'gc> {
+    Html(Gc<'gc, CanvasRenderingContext2d>),
+    Offscreen(Gc<'gc, OffscreenCanvasRenderingContext2d>),
 }
 
 /// One of a level's two styles' objects: its gradient or its pattern, if
@@ -133,14 +190,18 @@ pub struct ImageData {
     wrapper: JsEdge,
 }
 
-/// A `toBlob` call waiting for its file (HTML's "serialize as a file"):
-/// its number, its canvas, its callback (the engine's function), the file's
-/// type (as an `ImageEncoding`'s, `JPEG` or not), and the blob once the
-/// file came (none for no file).
+/// A `toBlob` callback or `OffscreenCanvas.convertToBlob` promise call
+/// waiting for its encoded file (HTML's "serialize as a file"): its number,
+/// either its `<canvas>` (`toBlob`) or execution context + promise id
+/// (`convertToBlob`), the file's type (`JPEG` or PNG), and the resulting
+/// `Blob` once encoded (none if encoding failed).
 #[derive(GcObject)]
 pub struct CanvasBlobCallback {
     id: u64,
     canvas: Member<Node>,
+    context: Member<ExecutionContext>,
+    has_promise: bool,
+    promise: u64,
     jpeg: bool,
     blob: Member<Blob>,
     callback: JsEdge,
@@ -176,7 +237,231 @@ fn style_slot(level: usize, target: CanvasStyleTarget) -> usize {
         }
 }
 
+fn offscreen_bitmap_size((width, height): (u64, u64)) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    match (u32::try_from(width), u32::try_from(height)) {
+        (Ok(w), Ok(h)) => (w, h),
+        // Non-zero size beyond `u32::MAX`: exceeds `is_valid_bitmap_size` while
+        // staying distinct from zero-sized canvases.
+        _ => (u32::MAX, u32::MAX),
+    }
+}
+
+fn parse_canvas_font_cached(
+    cell: &Cell<Option<Box<CanvasFontCache>>>,
+    text: &str,
+) -> Option<css::SpecifiedCanvasFont> {
+    let mut cache = cell.take().unwrap_or_default();
+    let parsed = match cache.fonts.get(text) {
+        Some(parsed) => parsed.clone(),
+        None => {
+            let parsed = css::parse_canvas_font(text);
+            if cache.order.len() >= MAX_CACHED_FONTS
+                && let Some(oldest) = cache.order.pop_front()
+            {
+                cache.fonts.remove(&oldest);
+            }
+            cache.fonts.insert(text.to_owned(), parsed.clone());
+            cache.order.push_back(text.to_owned());
+            parsed
+        }
+    };
+    cell.set(Some(cache));
+    parsed
+}
+
 impl<'gc> Cx<'_, 'gc> {
+    /// A new `OffscreenCanvas` belonging to `context`, with initial bitmap
+    /// dimensions `width` × `height` (`0..=2^53 - 1`).
+    pub fn create_offscreen_canvas(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        width: u64,
+        height: u64,
+    ) -> Gc<'gc, EventTargetImpl> {
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            OffscreenCanvasDataInit {
+                width: Cell::new(width),
+                height: Cell::new(height),
+                mode: Cell::new(OffscreenCanvasMode::None as u8),
+                context_2d: None,
+            },
+        );
+        let target = self.create_event_target();
+        target.offscreen_canvas.set(self.gc, Some(data));
+        self.set_event_target_context(target, Some(context));
+        target
+    }
+
+    /// Whether `target` is an `OffscreenCanvas`.
+    pub fn is_offscreen_canvas(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
+        target.offscreen_canvas.get(self.gc).is_some()
+    }
+
+    fn offscreen_canvas_data(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> Gc<'gc, OffscreenCanvasData> {
+        canvas
+            .offscreen_canvas
+            .get(self.gc)
+            .expect("an OffscreenCanvas's data")
+    }
+
+    /// `canvas`'s stored `[EnforceRange] unsigned long long` dimensions.
+    pub fn offscreen_canvas_size(&self, canvas: Gc<'gc, EventTargetImpl>) -> (u64, u64) {
+        let data = self.offscreen_canvas_data(canvas);
+        (data.width.get(), data.height.get())
+    }
+
+    /// `canvas`'s dimensions mapped to `u32` for bitmap allocation checks.
+    pub fn offscreen_canvas_bitmap_size(&self, canvas: Gc<'gc, EventTargetImpl>) -> (u32, u32) {
+        offscreen_bitmap_size(self.offscreen_canvas_size(canvas))
+    }
+
+    /// `canvas`'s current offscreen context mode.
+    pub fn offscreen_canvas_mode(&self, canvas: Gc<'gc, EventTargetImpl>) -> OffscreenCanvasMode {
+        OffscreenCanvasMode::from_code(self.offscreen_canvas_data(canvas).mode.get())
+    }
+
+    /// Marks `canvas` detached (neutered): size becomes 0 × 0 and no context
+    /// may be created or exported afterwards.
+    pub fn set_offscreen_canvas_detached(&self, canvas: Gc<'gc, EventTargetImpl>) {
+        let data = self.offscreen_canvas_data(canvas);
+        data.width.set(0);
+        data.height.set(0);
+        data.mode.set(OffscreenCanvasMode::Detached as u8);
+        data.context_2d.set(self.gc, None);
+    }
+
+    /// Sets `canvas`'s `width` (no-op if detached) and resets any attached 2D
+    /// context and `origin_clean` flag even when the value is unchanged.
+    pub fn set_offscreen_canvas_width(&self, canvas: Gc<'gc, EventTargetImpl>, width: u64) {
+        let data = self.offscreen_canvas_data(canvas);
+        if OffscreenCanvasMode::from_code(data.mode.get()) == OffscreenCanvasMode::Detached {
+            return;
+        }
+        data.width.set(width);
+        self.reset_offscreen_context_for_resize(canvas, data);
+    }
+
+    /// Sets `canvas`'s `height` (no-op if detached) and resets any attached 2D
+    /// context and `origin_clean` flag even when the value is unchanged.
+    pub fn set_offscreen_canvas_height(&self, canvas: Gc<'gc, EventTargetImpl>, height: u64) {
+        let data = self.offscreen_canvas_data(canvas);
+        if OffscreenCanvasMode::from_code(data.mode.get()) == OffscreenCanvasMode::Detached {
+            return;
+        }
+        data.height.set(height);
+        self.reset_offscreen_context_for_resize(canvas, data);
+    }
+
+    fn reset_offscreen_context_for_resize(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+        data: Gc<'gc, OffscreenCanvasData>,
+    ) {
+        if let Some(context) = data.context_2d.get(self.gc) {
+            let size = self.offscreen_canvas_bitmap_size(canvas);
+            let ctx_ref = CanvasContext2dRef::Offscreen(context);
+            self.reset_canvas_2d_context(ctx_ref, size);
+            self.with_canvas_2d_data(ctx_ref, |canvas_data| canvas_data.origin_clean = true);
+        }
+    }
+
+    /// `canvas`'s 2D context, if `getContext("2d")` created one.
+    pub fn offscreen_canvas_context_2d(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, OffscreenCanvasRenderingContext2d>> {
+        self.offscreen_canvas_data(canvas).context_2d.get(self.gc)
+    }
+
+    /// Creates and binds `canvas`'s 2D context with `settings`.
+    pub fn create_offscreen_canvas_context_2d(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+        settings: CanvasSettings,
+    ) -> Gc<'gc, OffscreenCanvasRenderingContext2d> {
+        let bitmap_size = self.offscreen_canvas_bitmap_size(canvas);
+        let data = CanvasData::new(bitmap_size);
+        let styles = HeapVector::new(self.gc, 2);
+        for _ in 0..2 {
+            styles.push(self.gc, self.new_style_slot());
+        }
+        let context = self.gc.alloc_in(
+            &sites::OTHER,
+            OffscreenCanvasRenderingContext2dInit {
+                canvas: Some(canvas),
+                settings: External::new(Box::new(settings)),
+                data: External::new(Cell::new(Some(Box::new(data)))),
+                styles: Some(styles),
+                wrapper: (),
+            },
+        );
+        let host = self.offscreen_canvas_data(canvas);
+        host.mode.set(OffscreenCanvasMode::Context2d as u8);
+        host.context_2d.set(self.gc, Some(context));
+        context
+    }
+
+    /// The `OffscreenCanvas` owning `context`.
+    pub fn offscreen_canvas_context_canvas(
+        &self,
+        context: Gc<'gc, OffscreenCanvasRenderingContext2d>,
+    ) -> Gc<'gc, EventTargetImpl> {
+        context
+            .canvas
+            .get(self.gc)
+            .expect("an offscreen context's canvas")
+    }
+
+    /// `canvas`'s owning execution context (window or worker).
+    pub fn offscreen_canvas_execution_context(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, ExecutionContext>> {
+        self.target_context(crate::TargetRef::EventTarget(canvas))
+    }
+
+    pub(crate) fn offscreen_canvas_context_wrapper_edge(
+        &self,
+        context: Gc<'gc, OffscreenCanvasRenderingContext2d>,
+    ) -> &'gc JsEdge {
+        &context.into_ref().wrapper
+    }
+
+    /// Settings of either a `<canvas>` or an `OffscreenCanvas` 2D context.
+    pub fn canvas_2d_settings(&self, context: CanvasContext2dRef<'gc>) -> CanvasSettings {
+        match context {
+            CanvasContext2dRef::Html(context) => **context.into_ref().settings,
+            CanvasContext2dRef::Offscreen(context) => **context.into_ref().settings,
+        }
+    }
+
+    /// Runs `f` on `context`'s [`CanvasData`] (moved out and restored).
+    ///
+    /// # Panics
+    ///
+    /// If `f` re-enters the same context's data.
+    pub fn with_canvas_2d_data<R>(
+        &self,
+        context: CanvasContext2dRef<'gc>,
+        f: impl FnOnce(&mut CanvasData) -> R,
+    ) -> R {
+        let cell = match context {
+            CanvasContext2dRef::Html(context) => context.into_ref().data.get(),
+            CanvasContext2dRef::Offscreen(context) => context.into_ref().data.get(),
+        };
+        let mut data = cell.take().expect("a context's data, not taken already");
+        let result = f(&mut data);
+        cell.set(Some(data));
+        result
+    }
+
     /// Whether `element` is an HTML `<canvas>`.
     pub fn is_canvas(&self, element: NodeRef<'gc>) -> bool {
         self.is_html_named(element, names::local::CANVAS)
@@ -322,11 +607,15 @@ impl<'gc> Cx<'_, 'gc> {
         )
     }
 
-    fn style_slots(
+    fn style_slots_2d(
         &self,
-        context: Gc<'gc, CanvasRenderingContext2d>,
+        context: CanvasContext2dRef<'gc>,
     ) -> Gc<'gc, HeapVector<CanvasStyleSlot>> {
-        context.styles.get(self.gc).expect("a context's slots")
+        match context {
+            CanvasContext2dRef::Html(context) => context.styles.get(self.gc),
+            CanvasContext2dRef::Offscreen(context) => context.styles.get(self.gc),
+        }
+        .expect("a context's slots")
     }
 
     fn slot(
@@ -342,13 +631,13 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `save()`: the state pushed (`canvas::context::save`), its styles'
     /// gradients and patterns with it.
-    pub fn save_canvas_state(&self, context: Gc<'gc, CanvasRenderingContext2d>) {
-        let (below, level) = self.with_canvas_data(context, |data| {
+    pub fn save_canvas_2d_state(&self, context: CanvasContext2dRef<'gc>) {
+        let (below, level) = self.with_canvas_2d_data(context, |data| {
             let below = data.level();
             canvas::context::save(data);
             (below, data.level())
         });
-        let slots = self.style_slots(context);
+        let slots = self.style_slots_2d(context);
         while slots.len() <= style_slot(level, CanvasStyleTarget::Stroke) {
             slots.push(self.gc, self.new_style_slot());
         }
@@ -362,42 +651,57 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// `save()` on an HTML `<canvas>` 2D context.
+    pub fn save_canvas_state(&self, context: Gc<'gc, CanvasRenderingContext2d>) {
+        self.save_canvas_2d_state(CanvasContext2dRef::Html(context));
+    }
+
     /// `restore()`: the state popped (`canvas::context::restore`), its
     /// styles' gradients and patterns let go of; `false` (and nothing) with none pushed.
-    pub fn restore_canvas_state(&self, context: Gc<'gc, CanvasRenderingContext2d>) -> bool {
-        let popped = self.with_canvas_data(context, |data| {
+    pub fn restore_canvas_2d_state(&self, context: CanvasContext2dRef<'gc>) -> bool {
+        let popped = self.with_canvas_2d_data(context, |data| {
             let popped = data.level();
             canvas::context::restore(data).then_some(popped)
         });
         let Some(popped) = popped else {
             return false;
         };
-        self.clear_canvas_styles(context, popped..=popped);
+        self.clear_canvas_2d_styles(context, popped..=popped);
         true
+    }
+
+    /// `restore()` on an HTML `<canvas>` 2D context.
+    pub fn restore_canvas_state(&self, context: Gc<'gc, CanvasRenderingContext2d>) -> bool {
+        self.restore_canvas_2d_state(CanvasContext2dRef::Html(context))
     }
 
     /// HTML's "reset the rendering context to its default state", for a
     /// bitmap of `size` (`CanvasData::reset`), every level's gradients and
     /// patterns let go of.
+    pub fn reset_canvas_2d_context(&self, context: CanvasContext2dRef<'gc>, size: (u32, u32)) {
+        let levels = self.with_canvas_2d_data(context, |data| {
+            let levels = data.states.len();
+            data.reset(size);
+            levels
+        });
+        self.clear_canvas_2d_styles(context, 0..levels);
+    }
+
+    /// Resets an HTML `<canvas>` 2D context.
     pub fn reset_canvas_context(
         &self,
         context: Gc<'gc, CanvasRenderingContext2d>,
         size: (u32, u32),
     ) {
-        let levels = self.with_canvas_data(context, |data| {
-            let levels = data.states.len();
-            data.reset(size);
-            levels
-        });
-        self.clear_canvas_styles(context, 0..levels);
+        self.reset_canvas_2d_context(CanvasContext2dRef::Html(context), size);
     }
 
-    fn clear_canvas_styles(
+    fn clear_canvas_2d_styles(
         &self,
-        context: Gc<'gc, CanvasRenderingContext2d>,
+        context: CanvasContext2dRef<'gc>,
         levels: impl IntoIterator<Item = usize>,
     ) {
-        let slots = self.style_slots(context);
+        let slots = self.style_slots_2d(context);
         for level in levels {
             for target in [CanvasStyleTarget::Fill, CanvasStyleTarget::Stroke] {
                 if let Some(slot) = slots.get(self.gc, style_slot(level, target)) {
@@ -410,30 +714,39 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The current state's `target` style's gradient or pattern, if it is
     /// one.
-    pub fn canvas_style_object(
+    pub fn canvas_2d_style_object(
         &self,
-        context: Gc<'gc, CanvasRenderingContext2d>,
+        context: CanvasContext2dRef<'gc>,
         target: CanvasStyleTarget,
     ) -> Option<CanvasStyleObject<'gc>> {
-        let level = self.with_canvas_data(context, |data| data.level());
-        let slot = self.slot(self.style_slots(context), level, target);
+        let level = self.with_canvas_2d_data(context, |data| data.level());
+        let slot = self.slot(self.style_slots_2d(context), level, target);
         match slot.gradient.get(self.gc) {
             Some(gradient) => Some(CanvasStyleObject::Gradient(gradient)),
             None => slot.pattern.get(self.gc).map(CanvasStyleObject::Pattern),
         }
     }
 
+    /// The current state's `target` style's object on an HTML `<canvas>` 2D context.
+    pub fn canvas_style_object(
+        &self,
+        context: Gc<'gc, CanvasRenderingContext2d>,
+        target: CanvasStyleTarget,
+    ) -> Option<CanvasStyleObject<'gc>> {
+        self.canvas_2d_style_object(CanvasContext2dRef::Html(context), target)
+    }
+
     /// The current state's `target` style made `style`, its gradient or
     /// pattern (if it is one: `CanvasStyle::Gradient`, `Pattern`) kept in
     /// its slot.
-    pub fn set_canvas_style(
+    pub fn set_canvas_2d_style(
         &self,
-        context: Gc<'gc, CanvasRenderingContext2d>,
+        context: CanvasContext2dRef<'gc>,
         target: CanvasStyleTarget,
         style: CanvasStyle,
         object: Option<CanvasStyleObject<'gc>>,
     ) {
-        let level = self.with_canvas_data(context, |data| {
+        let level = self.with_canvas_2d_data(context, |data| {
             let state = data.state_mut();
             match target {
                 CanvasStyleTarget::Fill => state.fill_style = style,
@@ -441,7 +754,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             data.level()
         });
-        let slot = self.slot(self.style_slots(context), level, target);
+        let slot = self.slot(self.style_slots_2d(context), level, target);
         let (gradient, pattern) = match object {
             Some(CanvasStyleObject::Gradient(gradient)) => (Some(gradient), None),
             Some(CanvasStyleObject::Pattern(pattern)) => (None, Some(pattern)),
@@ -449,6 +762,17 @@ impl<'gc> Cx<'_, 'gc> {
         };
         slot.gradient.set(self.gc, gradient);
         slot.pattern.set(self.gc, pattern);
+    }
+
+    /// Sets a style on an HTML `<canvas>` 2D context.
+    pub fn set_canvas_style(
+        &self,
+        context: Gc<'gc, CanvasRenderingContext2d>,
+        target: CanvasStyleTarget,
+        style: CanvasStyle,
+        object: Option<CanvasStyleObject<'gc>>,
+    ) {
+        self.set_canvas_2d_style(CanvasContext2dRef::Html(context), target, style, object);
     }
 
     /// A new `CanvasGradient` of `kind`, with no stops.
@@ -555,24 +879,26 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(data) = self.document_data(document) else {
             return css::parse_canvas_font(text);
         };
-        let cell = data.into_ref().canvas_fonts.get();
-        let mut cache = cell.take().unwrap_or_default();
-        let parsed = match cache.fonts.get(text) {
-            Some(parsed) => parsed.clone(),
-            None => {
-                let parsed = css::parse_canvas_font(text);
-                if cache.order.len() >= MAX_CACHED_FONTS
-                    && let Some(oldest) = cache.order.pop_front()
-                {
-                    cache.fonts.remove(&oldest);
-                }
-                cache.fonts.insert(text.to_owned(), parsed.clone());
-                cache.order.push_back(text.to_owned());
-                parsed
-            }
+        parse_canvas_font_cached(data.into_ref().canvas_fonts.get(), text)
+    }
+
+    /// `text` as a canvas `font` cached on `context`'s document or worker
+    /// global scope.
+    pub fn parse_canvas_font_in(
+        &self,
+        context: Option<Gc<'gc, ExecutionContext>>,
+        text: &str,
+    ) -> Option<css::SpecifiedCanvasFont> {
+        let Some(context) = context else {
+            return css::parse_canvas_font(text);
         };
-        cell.set(Some(cache));
-        parsed
+        if let Some(window) = self.context_window(context) {
+            return self.parse_canvas_font(self.window_document(window), text);
+        }
+        if let Some(worker) = self.context_worker_global(context) {
+            return parse_canvas_font_cached(worker.into_ref().canvas_fonts.get(), text);
+        }
+        css::parse_canvas_font(text)
     }
 
     /// How many fonts `document`'s cache has. For tests.
@@ -699,17 +1025,61 @@ impl<'gc> Cx<'_, 'gc> {
             CanvasBlobCallbackInit {
                 id,
                 canvas: Some(canvas),
+                context: None,
+                has_promise: false,
+                promise: 0,
                 jpeg: matches!(encoding, ImageEncoding::Jpeg { .. }),
                 blob: None,
                 callback: (),
             },
         );
+        self.push_canvas_encode(callback, id, bitmap, encoding);
+        &callback.into_ref().callback
+    }
+
+    /// An `OffscreenCanvas.convertToBlob` call in `context`, returning the
+    /// promise id queued to resolve with a `Blob` (or reject with
+    /// `EncodingError` if encoding returns `None`).
+    pub fn request_offscreen_canvas_blob(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        bitmap: Option<ExportBitmap>,
+        encoding: ImageEncoding,
+    ) -> u64 {
+        let promise = self.new_promise_number();
+        let made = &self.changes.canvas_blobs_made;
+        let id = made.get().wrapping_add(1);
+        made.set(id);
+        let entry = self.gc.alloc_in(
+            &sites::OTHER,
+            CanvasBlobCallbackInit {
+                id,
+                canvas: None,
+                context: Some(context),
+                has_promise: true,
+                promise,
+                jpeg: matches!(encoding, ImageEncoding::Jpeg { .. }),
+                blob: None,
+                callback: (),
+            },
+        );
+        self.push_canvas_encode(entry, id, bitmap, encoding);
+        promise
+    }
+
+    fn push_canvas_encode(
+        &self,
+        entry: Gc<'gc, CanvasBlobCallback>,
+        id: u64,
+        bitmap: Option<ExportBitmap>,
+        encoding: ImageEncoding,
+    ) {
         let waiting = &self.changes.canvas_blobs;
         let list = match waiting.take() {
             Some(list) => list,
             None => Persistent::new(self.gc, HeapVector::new(self.gc, 1)),
         };
-        list.get(self.gc).push(self.gc, callback);
+        list.get(self.gc).push(self.gc, entry);
         waiting.set(Some(list));
         let mut encodes = self.changes.canvas_encodes.take();
         encodes.push(CanvasEncode {
@@ -718,7 +1088,6 @@ impl<'gc> Cx<'_, 'gc> {
             encoding,
         });
         self.changes.canvas_encodes.set(encodes);
-        &callback.into_ref().callback
     }
 
     /// The waiting `toBlob` call `id` names (taken out if `take`).
@@ -756,6 +1125,14 @@ impl<'gc> Cx<'_, 'gc> {
             let blob = self.create_blob(BlobData::new(bytes, encoding.to_owned()));
             callback.blob.set(self.gc, Some(blob));
         }
+        if callback.has_promise {
+            if let Some(context) = callback.context.get(self.gc) {
+                self.push_context_task(context, crate::window::CANVAS_BLOB, id);
+            } else {
+                self.find_canvas_blob(id, true);
+            }
+            return;
+        }
         let canvas = callback.canvas.get(self.gc).expect("a call's canvas");
         if !self.queue_canvas_blob_task(canvas, id) {
             self.find_canvas_blob(id, true);
@@ -767,6 +1144,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// with (`canvas_blob_parts`).
     pub fn take_canvas_blob(&self, id: u64) -> Option<Gc<'gc, CanvasBlobCallback>> {
         self.find_canvas_blob(id, true)
+    }
+
+    /// If `callback` is an `OffscreenCanvas.convertToBlob` promise call, its
+    /// promise id and encoded `Blob` (`None` if encoding failed).
+    pub fn canvas_blob_promise(
+        &self,
+        callback: Gc<'gc, CanvasBlobCallback>,
+    ) -> Option<(u64, Option<Gc<'gc, Blob>>)> {
+        let callback = callback.into_ref();
+        callback
+            .has_promise
+            .then(|| (callback.promise, callback.blob.get(self.gc)))
     }
 
     /// A `toBlob` call's callback, and the blob it is called with (none:

@@ -3223,6 +3223,17 @@ impl dom_api::FrameLayout for Frame {
         self.canvas_raster.send(items, false);
     }
 
+    fn flush_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        flush: canvas::CanvasFlush,
+    ) {
+        let mut items = self.canvas_raster.releases();
+        crate::canvas::flush_data(data, settings, flush, &mut self.canvas_raster, &mut items);
+        self.canvas_raster.send(items, false);
+    }
+
     fn shape_canvas_text(
         &mut self,
         text: &str,

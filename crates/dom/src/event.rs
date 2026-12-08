@@ -145,6 +145,8 @@ pub struct EventTargetImpl {
     pub(crate) abort: Member<crate::AbortSignalData>,
     /// A `Worker`'s data (`worker`).
     pub(crate) worker: Member<crate::WorkerObjectData>,
+    /// An `OffscreenCanvas`'s data (`canvas`).
+    pub(crate) offscreen_canvas: Member<crate::OffscreenCanvasData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -356,6 +358,7 @@ pub enum ObjectRef<'gc> {
     ResizeObserverEntry(Gc<'gc, crate::ResizeObserverEntry>),
     ResizeObserverSize(Gc<'gc, crate::ResizeObserverSize>),
     CanvasRenderingContext2d(Gc<'gc, crate::CanvasRenderingContext2d>),
+    OffscreenCanvasRenderingContext2d(Gc<'gc, crate::OffscreenCanvasRenderingContext2d>),
     CanvasGradient(Gc<'gc, crate::CanvasGradient>),
     CanvasPattern(Gc<'gc, crate::CanvasPattern>),
     ImageData(Gc<'gc, crate::ImageData>),
@@ -432,6 +435,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::ResizeObserverEntry(object) => object.erase(),
             Self::ResizeObserverSize(object) => object.erase(),
             Self::CanvasRenderingContext2d(object) => object.erase(),
+            Self::OffscreenCanvasRenderingContext2d(object) => object.erase(),
             Self::CanvasGradient(object) => object.erase(),
             Self::CanvasPattern(object) => object.erase(),
             Self::ImageData(object) => object.erase(),
@@ -754,6 +758,12 @@ impl<'gc> From<Gc<'gc, crate::CanvasRenderingContext2d>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::OffscreenCanvasRenderingContext2d>> for ObjectRef<'gc> {
+    fn from(context: Gc<'gc, crate::OffscreenCanvasRenderingContext2d>) -> Self {
+        Self::OffscreenCanvasRenderingContext2d(context)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::CanvasGradient>> for ObjectRef<'gc> {
     fn from(gradient: Gc<'gc, crate::CanvasGradient>) -> Self {
         Self::CanvasGradient(gradient)
@@ -931,6 +941,7 @@ pub enum ObjectRoot {
     ResizeObserverEntry(Persistent<crate::ResizeObserverEntry>),
     ResizeObserverSize(Persistent<crate::ResizeObserverSize>),
     CanvasRenderingContext2d(Persistent<crate::CanvasRenderingContext2d>),
+    OffscreenCanvasRenderingContext2d(Persistent<crate::OffscreenCanvasRenderingContext2d>),
     CanvasGradient(Persistent<crate::CanvasGradient>),
     CanvasPattern(Persistent<crate::CanvasPattern>),
     ImageData(Persistent<crate::ImageData>),
@@ -1013,6 +1024,9 @@ impl ObjectRoot {
             Self::ResizeObserverSize(root) => ObjectRef::ResizeObserverSize(root.get(cx)),
             Self::CanvasRenderingContext2d(root) => {
                 ObjectRef::CanvasRenderingContext2d(root.get(cx))
+            }
+            Self::OffscreenCanvasRenderingContext2d(root) => {
+                ObjectRef::OffscreenCanvasRenderingContext2d(root.get(cx))
             }
             Self::CanvasGradient(root) => ObjectRef::CanvasGradient(root.get(cx)),
             Self::CanvasPattern(root) => ObjectRef::CanvasPattern(root.get(cx)),
@@ -1549,6 +1563,7 @@ impl<'gc> Cx<'_, 'gc> {
                 connection: None,
                 abort: None,
                 worker: None,
+                offscreen_canvas: None,
                 context: None,
                 wrapper: (),
             },
@@ -2237,6 +2252,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::CanvasRenderingContext2d(context) => {
                 self.canvas_context_wrapper_edge(context)
             }
+            ObjectRef::OffscreenCanvasRenderingContext2d(context) => {
+                self.offscreen_canvas_context_wrapper_edge(context)
+            }
             ObjectRef::CanvasGradient(gradient) => self.canvas_gradient_wrapper_edge(gradient),
             ObjectRef::CanvasPattern(pattern) => self.canvas_pattern_wrapper_edge(pattern),
             ObjectRef::ImageData(image_data) => self.image_data_wrapper_edge(image_data),
@@ -2386,6 +2404,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::CanvasRenderingContext2d(context) => {
                 ObjectRoot::CanvasRenderingContext2d(Persistent::new(self.gc, context))
+            }
+            ObjectRef::OffscreenCanvasRenderingContext2d(context) => {
+                ObjectRoot::OffscreenCanvasRenderingContext2d(Persistent::new(self.gc, context))
             }
             ObjectRef::CanvasGradient(gradient) => {
                 ObjectRoot::CanvasGradient(Persistent::new(self.gc, gradient))

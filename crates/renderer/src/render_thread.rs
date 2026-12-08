@@ -68,7 +68,33 @@ pub struct RendererEndpoints {
     pub gpu: bool,
 }
 
+/// Builds a `TextContext` from `system_fonts`, preferring built-in test fonts
+/// when `test_fonts` is set. Returns `None` only when `system_fonts` is
+/// [`SystemFontSource::None`] and `test_fonts` is false.
+pub(crate) fn build_text_context(
+    test_fonts: bool,
+    system_fonts: &SystemFontSource,
+    to_browser: &BrowserSender,
+    scheduler: &Arc<MainThreadScheduler>,
+) -> Option<TextContext> {
+    if test_fonts {
+        return Some(TextContext::new(true));
+    }
+    match system_fonts {
+        SystemFontSource::None => None,
+        SystemFontSource::Browser(names) => Some(TextContext::with_font_service(
+            crate::font_data::font_names(names.clone()),
+            Box::new(crate::font_data::BrowserFontDataService {
+                to_browser: to_browser.clone(),
+                scheduler: scheduler.clone(),
+            }),
+        )),
+        SystemFontSource::FindHere => Some(TextContext::new(false)),
+    }
+}
+
 /// Where a renderer's text gets the system's fonts.
+#[derive(Clone)]
 pub enum SystemFontSource {
     /// From the browser, as it needs them (Chromium's `FontDataService`):
     /// what the browser says of them to begin with. The renderer opens no
@@ -77,8 +103,9 @@ pub enum SystemFontSource {
     /// As the main thread finds them: where the browser doesn't serve them
     /// (a platform with no sandbox), or couldn't (no font thread).
     FindHere,
-    /// Worker-only renderer process: hosts no `LocalRoot` and has no access to
-    /// system fonts; attempting text layout is a bug.
+    /// No system font source (e.g. a sandboxed worker-only renderer when the
+    /// browser had no `FontDataService` names to supply); never scans local
+    /// font files.
     None,
 }
 
@@ -572,7 +599,7 @@ struct ThreadState {
     /// local root's `Frame`.
     shared: Rc<crate::frame_view::ThreadShared>,
     /// The thread the DOM's `toBlob` files are encoded on, once one is.
-    canvas_encoder: CanvasEncoder,
+    canvas_encoder: Arc<CanvasEncoder>,
     /// The dedicated workers its documents made (`worker_thread`).
     workers: Rc<crate::worker_thread::Workers>,
     /// Browser-owned `SharedWorker` threads hosted in this renderer process,
@@ -782,23 +809,15 @@ impl RenderThread {
         let id_prefix = webdriver::new_id_prefix();
         let blob_urls = BlobUrls::new(to_browser.clone());
         let test_fonts = flags.test_fonts;
+        let shared_fonts = Arc::new(system_fonts);
+        let main_fonts = shared_fonts.clone();
         let text_to_browser = to_browser.clone();
         let text_scheduler = scheduler.clone();
         let shared = Rc::new(crate::frame_view::ThreadShared::lazy(
             dom::LocalToken::new(),
-            move || match system_fonts {
-                SystemFontSource::None => {
-                    panic!("worker-only renderer attempted to initialize TextContext")
-                }
-                _ if test_fonts => TextContext::new(true),
-                SystemFontSource::Browser(names) => TextContext::with_font_service(
-                    crate::font_data::font_names(names),
-                    Box::new(crate::font_data::BrowserFontDataService {
-                        to_browser: text_to_browser,
-                        scheduler: text_scheduler,
-                    }),
-                ),
-                SystemFontSource::FindHere => TextContext::new(false),
+            move || {
+                build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
+                    .expect("worker-only renderer attempted to initialize main-thread TextContext")
             },
         ));
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
@@ -822,10 +841,14 @@ impl RenderThread {
             user_agent: flags.user_agent.clone(),
             webdriver: flags.automation,
         };
+        let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
+        let canvas_encoder = Arc::new(CanvasEncoder::new(scheduler.clone()));
         let workers = Rc::new(crate::worker_thread::Workers::new(
             script_engine.worker_engine,
             worker_settings,
             worker_agent.clone(),
+            worker_fonts.clone(),
+            canvas_encoder.clone(),
             scheduler.clone(),
             to_browser.clone(),
             crate::worker_thread::Owner::Main,
@@ -836,6 +859,8 @@ impl RenderThread {
             script_engine.worker_engine,
             worker_settings,
             worker_agent,
+            worker_fonts,
+            canvas_encoder.clone(),
             scheduler.clone(),
             to_browser.clone(),
         );
@@ -855,7 +880,7 @@ impl RenderThread {
             engine: None,
             thread: ThreadState {
                 shared,
-                canvas_encoder: CanvasEncoder::new(scheduler.clone()),
+                canvas_encoder,
                 workers,
                 shared_workers,
                 style_pool,

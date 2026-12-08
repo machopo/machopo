@@ -120,6 +120,7 @@ preventScroll
 priority
 propertyName
 pseudoElement
+quality
 redirect
 referrer
 referrerPolicy

@@ -2917,6 +2917,9 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::ResizeObserverEntry(entry) => no_gc.wrap(cx.gc, wrapper, entry),
         ObjectRef::ResizeObserverSize(size) => no_gc.wrap(cx.gc, wrapper, size),
         ObjectRef::CanvasRenderingContext2d(context) => no_gc.wrap(cx.gc, wrapper, context),
+        ObjectRef::OffscreenCanvasRenderingContext2d(context) => {
+            no_gc.wrap(cx.gc, wrapper, context)
+        }
         ObjectRef::CanvasGradient(gradient) => no_gc.wrap(cx.gc, wrapper, gradient),
         ObjectRef::CanvasPattern(pattern) => no_gc.wrap(cx.gc, wrapper, pattern),
         ObjectRef::ImageData(image_data) => no_gc.wrap(cx.gc, wrapper, image_data),

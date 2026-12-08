@@ -568,3 +568,141 @@ testRunner.reportHarnessResults([
             .expect("the page reports");
     assert_eq!(report, "true true true true true true");
 }
+
+/// End-to-end `OffscreenCanvas` 2D drawing, text shaping/rendering, and
+/// `convertToBlob()` across `Window`, `DedicatedWorker` (including nested),
+/// and `SharedWorker` (worker-only renderer process).
+#[test]
+fn offscreen_canvas_works_in_window_worker_and_shared_worker() {
+    let worker_js = r#"
+async function runCheck(label) {
+  const off = new OffscreenCanvas(40, 20);
+  const ctx = off.getContext('2d');
+  ctx.fillStyle = '#00ff00';
+  ctx.fillRect(0, 0, 20, 20);
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(20, 0, 20, 20);
+  const pxL = Array.from(ctx.getImageData(5, 5, 1, 1).data).join(',');
+  const pxR = Array.from(ctx.getImageData(25, 5, 1, 1).data).join(',');
+  ctx.font = '16px sans-serif';
+  const m = ctx.measureText('Machopo');
+  const txt = new OffscreenCanvas(80, 24);
+  const tctx = txt.getContext('2d');
+  tctx.font = '16px sans-serif';
+  tctx.fillStyle = '#0000ff';
+  tctx.fillText('A', 2, 18);
+  const tdata = tctx.getImageData(0, 0, 80, 24).data;
+  let blueInk = false;
+  for (let i = 0; i < tdata.length; i += 4) {
+    if (tdata[i + 2] > 0 && tdata[i + 3] > 0) { blueInk = true; break; }
+  }
+  // Snapshot immutability across convertToBlob.
+  const pngP = off.convertToBlob();
+  const jpgP = off.convertToBlob({ type: 'image/jpeg', quality: NaN });
+  const jpgDefP = off.convertToBlob({ type: 'image/jpeg' });
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 40, 20);
+  const afterP = off.convertToBlob();
+  const [png, jpg, jpgDef, after] = await Promise.all([pngP, jpgP, jpgDefP, afterP]);
+  const pngBytes = new Uint8Array(await png.arrayBuffer());
+  const jpgBytes = new Uint8Array(await jpg.arrayBuffer());
+  const afterBytes = new Uint8Array(await after.arrayBuffer());
+  const isPng = pngBytes[0] === 137 && pngBytes[1] === 80 && pngBytes[2] === 78 && pngBytes[3] === 71;
+  const isJpg = jpgBytes[0] === 255 && jpgBytes[1] === 216;
+  const snapDiff = pngBytes.length !== afterBytes.length || pngBytes.some((b, i) => b !== afterBytes[i]);
+  return [
+    label, pxL === '0,255,0,255', pxR === '255,0,0,255', m.width > 20, blueInk,
+    png.type === 'image/png', isPng, jpg.type === 'image/jpeg', isJpg,
+    jpg.size === jpgDef.size, snapDiff,
+  ].join(':');
+}
+self.onmessage = async (e) => {
+  if (e.data === 'nested') {
+    const res = await runCheck('nested');
+    self.postMessage(res);
+    return;
+  }
+  const own = await runCheck('worker');
+  const child = new Worker('/worker.js');
+  const nested = await new Promise(resolve => {
+    child.onmessage = ev => resolve(ev.data);
+    child.postMessage('nested');
+  });
+  child.terminate();
+  self.postMessage(own + '|' + nested);
+};
+"#;
+    let shared_js = r#"
+self.onconnect = async (e) => {
+  const port = e.ports[0];
+  const off = new OffscreenCanvas(30, 16);
+  const ctx = off.getContext('2d');
+  ctx.fillStyle = 'rgb(10, 20, 30)';
+  ctx.fillRect(0, 0, 30, 16);
+  const px = Array.from(ctx.getImageData(2, 2, 1, 1).data).join(',');
+  ctx.font = '16px sans-serif';
+  const widthOk = ctx.measureText('Machopo').width > 20;
+  const blob = await off.convertToBlob({ type: 'image/png' });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const isPng = bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
+  port.postMessage(['shared', px === '10,20,30,255', widthOk, blob.type === 'image/png', isPng].join(':'));
+};
+"#;
+    let html = r#"<!DOCTYPE html>
+<canvas id="dst" width="20" height="10"></canvas>
+<script>
+(async () => {
+  // Window OffscreenCanvas drawn onto HTML <canvas> and exported to Blob.
+  const off = new OffscreenCanvas(20, 10);
+  const octx = off.getContext('2d');
+  octx.fillStyle = '#00ff00';
+  octx.fillRect(0, 0, 10, 10);
+  octx.fillStyle = '#0000ff';
+  octx.fillRect(10, 0, 10, 10);
+  const dst = document.getElementById('dst').getContext('2d');
+  dst.drawImage(off, 0, 0);
+  const wPx = Array.from(dst.getImageData(2, 2, 1, 1).data).join(',') + ';' +
+              Array.from(dst.getImageData(12, 2, 1, 1).data).join(',');
+  octx.font = '16px sans-serif';
+  const wTextOk = octx.measureText('Machopo').width > 20;
+  const wBlob = await off.convertToBlob();
+  const wBytes = new Uint8Array(await wBlob.arrayBuffer());
+  const wIsPng = wBytes[0] === 137 && wBytes[1] === 80 && wBytes[2] === 78 && wBytes[3] === 71;
+  const winLine = ['win', wPx === '0,255,0,255;0,0,255,255', wTextOk, wBlob.type === 'image/png', wIsPng].join(':');
+
+  const worker = new Worker('/worker.js');
+  const workerLine = await new Promise(resolve => {
+    worker.onmessage = ev => resolve(ev.data);
+    worker.postMessage('go');
+  });
+  worker.terminate();
+
+  const sw = new SharedWorker('/shared.js');
+  const sharedLine = await new Promise(resolve => {
+    sw.port.onmessage = ev => resolve(ev.data);
+  });
+
+  testRunner.reportHarnessResults([winLine, workerLine, sharedLine].join('\n'));
+})();
+</script>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/".into(), Route::ok("text/html", html));
+    routes.insert("/worker.js".into(), Route::ok("text/javascript", worker_js));
+    routes.insert("/shared.js".into(), Route::ok("text/javascript", shared_js));
+    let server = TestServer::start(routes).expect("test server");
+    let report = headless::run_testharness(
+        &server.url("/"),
+        std::time::Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected report:\n{report}");
+    assert_eq!(lines[0], "win:true:true:true:true");
+    assert_eq!(
+        lines[1],
+        "worker:true:true:true:true:true:true:true:true:true:true|nested:true:true:true:true:true:true:true:true:true:true"
+    );
+    assert_eq!(lines[2], "shared:true:true:true:true");
+}

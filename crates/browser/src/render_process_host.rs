@@ -1347,9 +1347,9 @@ impl RenderProcessHost {
         Self::launch_inner(flags, launcher, viz, gpu, partition, on_message, false)
     }
 
-    /// Launches a worker-only renderer (no `LocalRoot`, no GPU shared memory,
-    /// no system fonts — `SystemFontSource::None`, never falling back to local
-    /// font scanning inside the sandbox).
+    /// Launches a worker-only renderer (no `LocalRoot`, no GPU shared memory;
+    /// lazily serves system fonts through `FontDataService` for worker
+    /// `OffscreenCanvas` text without local font scanning inside the sandbox).
     pub fn launch_worker_only(
         flags: RendererFlags,
         launcher: &RendererLauncher,
@@ -1381,10 +1381,10 @@ impl RenderProcessHost {
         let renderer_id = RENDERER_IDS.get_next();
         let loaders = Arc::new(Mutex::new(Loaders::default()));
         let loads: Loads = Loads::default();
-        // The system's fonts, which the renderer's text asks the browser
-        // for, where it does: skipped for worker-only renderers, which host no
-        // local roots and never initialize a `TextContext`.
-        let fonts = (!worker_only && SERVES_SYSTEM_FONTS && !flags.test_fonts)
+        // The system's fonts, which the renderer's text (including lazy worker
+        // `OffscreenCanvas` text) asks the browser for via the singleton
+        // `FontDataService`, never scanning font files inside the sandbox.
+        let fonts = (SERVES_SYSTEM_FONTS && !flags.test_fonts)
             .then(FontDataService::get)
             .flatten();
         // `BrowserThread::IO`: where a renderer's messages land before
@@ -1427,17 +1427,14 @@ impl RenderProcessHost {
                     let (to_renderer, to_compositor, from_browser) = renderer::channel();
                     let (to_browser, from_renderer) = crossbeam_channel::unbounded();
                     let terminator = renderer::MainThreadTerminator::default();
-                    let system_fonts = if worker_only {
-                        renderer::SystemFontSource::None
-                    } else {
-                        match fonts {
-                            Some(fonts) => {
-                                renderer::SystemFontSource::Browser(fonts.names().clone())
-                            }
-                            // Found by the renderer's main thread: a thread
-                            // of this process has the file system.
-                            None => renderer::SystemFontSource::FindHere,
+                    let system_fonts = match fonts {
+                        Some(fonts) => renderer::SystemFontSource::Browser(fonts.names().clone()),
+                        None if worker_only && SERVES_SYSTEM_FONTS => {
+                            renderer::SystemFontSource::None
                         }
+                        // Found by the renderer's thread: this platform has no
+                        // browser font service (or runs in-process without one).
+                        None => renderer::SystemFontSource::FindHere,
                     };
                     let renderer_thread = renderer::spawn_renderer_main_thread(
                         RendererEndpoints {
