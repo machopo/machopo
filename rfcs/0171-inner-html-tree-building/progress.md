@@ -1,27 +1,65 @@
 # RFC 0171 的進度：`innerHTML` 建樹的成本
 
-開始日期：2026-12-07
+開始日期：2026-12-07。
+完成日期：2026-12-08（Linux x86_64，Fedora 45；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
-| 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 做完，量過 | 2026-12-08 |
-| 3. input 少一個物件（空白文字的字串表量了之後拿掉） | 做完（2026-12-08） | 建元素每 5 個 iteration 少約 13 個樣本；`innerHTML` 底下合計的差別在雜訊裡（約 1230） |
-| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | 做完（2026-12-08） | `innerHTML` 底下每 5 個 iteration 約 1230 → 1033；TodoMVC-jQuery −2.4%、−6.9% |
+| 1. fragment 裡只接指標、名稱用編號傳 | ✅（兩個改動都留） | 2026-12-07 |
+| 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | ✅（留；slot 一律在 heap 外的第一版量過之後換掉） | 2026-12-08 |
+| 3. input 的型別狀態掛在 element data 上 | ✅（留）；同一段的空白文字的字串表量過之後不採用，程式還原 | 2026-12-08 |
+| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | ✅（三件都留） | 2026-12-08 |
 
 ## 驗收
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471），第 2 段之後 1236 |
-| 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
-| 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
-| 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件和各是哪一種大小、8 個 slot 以內的 bytes 算在 heap 裡、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
-| input 沒有表單關聯也有型別和狀態 | `cargo test -p dom --test it -- an_input_has_no_form_association`；`html/semantics/forms/` 的 WPT |
+| **量測** | |
+| 設定 `innerHTML` 底下的樣本數（每 5 個 iteration，20 個 suite）：開始時 1554，做完 1067；沒有 PGO 的 Blink 是 1300，目標 1000 沒有到 | `python3 scripts/bench.py speedometer --sample --against ac759eca`，照「JS 呼叫了哪個 DOM API」分（「整份做完時」） |
+| Speedometer 的時間 | `python3 scripts/bench.py speedometer --against ac759eca`（對開始前）、`python3 scripts/bench.py speedometer`（對 Chrome for Testing） |
+| **行為不變** | |
+| fast path 的樹和完整的 parser 的一樣 | debug build 的交叉檢查（`same_tree`，連同每個元素的方向）；`cargo test -p html -p dom -p dom_api -p dom_js`；`python3 scripts/test.py wpt domparsing/ html/syntax/parsing/ dom/ html/semantics/forms/` |
+| **`dom`** | |
+| 只接指標建的樹和一般插入建的一樣：指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；留著的 fragment 補跑；一般的 fragment 照樣跑移除的步驟 | `cargo test -p dom --test it new_fragment` |
+| 屬性放在一個物件裡，行為和一個屬性一個物件時一樣：順序、移除、借出去的值、建了幾個物件和各是哪一種大小、8 個 slot 以內的 bytes 算在 heap 裡、`Attr` 節點 | `cargo test -p dom --test it attribute_list`、`cargo test -p dom --test it attributes` |
+| input 沒有表單關聯也有型別和狀態 | `cargo test -p dom --test it -- an_input_has_no_form_association` |
+| 表單的步驟一趟走完：owner、option、radio group、fieldset 的 disabled 和各走一趟時一樣 | `cargo test -p dom -p dom_api -p dom_js`；`cargo test -p style --test it form_states`（radio button 進出樹時同一組的重新 style） |
+| 連上文件時有 `autofocus` 的元素照樹的順序記下 | `cargo test -p dom --test it -- elements_with_autofocus_are_recorded` |
+| **`html`** | |
+| 由下往上接：兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承 | `cargo test -p html --test it fast_path` |
+| 掃描一趟：文字裡的引號、值裡的 `<` 和另一種引號、character reference、行號、NUL 和 CR 放棄；只有有 reference 的才解碼 | `cargo test -p html --test it -- text_and_values_are_taken each_text_and_value_is_decoded_once inline_handlers_get_each_tags_line` |
 
 ## 做過的檢查
+
+照做的順序，一段一節。mutation test 的 spec（`mutants-1.toml`、`mutants-1b.toml`、`mutants-2.toml`、`mutants-3.toml`、`mutants-4a.toml`、`mutants-4b.toml`、`mutants-4c.toml`）在 git 的歷史裡（`fa838346` 和它之前），結果記在各節。這份文件裡這份 RFC 自己的 commit 編號是 merge 前 rebase 到 `main`（`df2dada0`）之後的；量的時候是 rebase 之前、內容相同的 commit。量測都在 Linux x86_64（Fedora 45，AMD Ryzen AI 9 HX 370，接電源）。
+
+### 開始前的取樣（2026-12-07，Linux，machopo `ee4f24c0`）
+
+machopo 和 Fedora 的 Chromium 158.0.8127.88 各 20 個 suite × 5 個 iteration，樣本是 100 萬個 cycle。設定 `innerHTML` 底下（最內層的 JS frame 之下，經過 `dom_api::markup::set_inner_html`／`Element::setInnerHTML` 的樣本）：
+
+| | machopo | Chromium |
+| --- | ---: | ---: |
+| 解析加建樹 | 1197 | 825 |
+| 把舊的子節點換成新的 | 357 | 447 |
+| 合計 | 1554 | 1300（含轉字串 24） |
+
+machopo 照類別：DOM 964、HTML parse 378、GC 194（另有 18 個在取樣本身）。照 suite：TodoMVC-jQuery 1246、TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 266、TodoMVC-Backbone 19、其他 5。
+
+machopo 的呼叫樹（樣本）：
+
+- `html::fast_path::scan` 316（`str::find` 54、`decode` 48）。
+- `html::fast_path_build::build` 839：
+  - `create_html_element_with_attributes` 387：`make_element` 106（`form_element_made` 70，其中 `association_or_new` 49）、`attribute_changed` 81、`HeapVector::new_in` 58、`intern_value` 47、屬性的 `alloc_at` 41。
+  - `insert_noting` 226：`link` 177（`form_subtree_inserted` 77、`directionality_moved` 14）。
+  - `character_data` 98（`alloc_at` 45、`Cx::node` 24）。
+  - `names::intern` 69（`find_fixed` 54）。
+- `Cx::replace_all` 357：fragment 的子節點接上目標 240（`link` 191：`inserted_connected` 92〔`connection_steps` 60〕、`form_subtree_inserted` 61；先從 fragment 移除 45，其中 `form_subtree_removed` 32）、移除舊的子節點 113（`form_subtree_removed` 44、`removed_connected` 29）。
+
+Chromium 的呼叫樹：`ParseHTMLFragment` 825（`TryParsingHTMLFragment` 772、`ParserFinishedBuildingDocumentFragment` 46）、`ReplaceChildrenWithFragment` 447（`AppendChild` 244、`RemoveChildren` 201）。
+
+TodoMVC-jQuery 的樣板每個 `<li>` 建 15 個節點：6 個元素（3 個是表單控制項）、9 個文字節點（8 個是換行加縮排）。
 
 ### 第 1 段：只接指標（2026-12-07）
 
@@ -83,7 +121,7 @@ mutation test（`mutants-1b.toml`，9 條，`cargo test -q -p html`）：8 條�
 
 比草稿估的少（估每 5 個 iteration 少約 250，量到 172）：接進 fragment 那一步估剩約 50、量到約 82（方向還要算）；名稱估少 49、量到很少（屬性的名稱沒有搬）。
 
-**`scan` 傳編號的那個 commit 單獨，對前一個 commit（`a12a8570`）**
+**`scan` 傳編號的那個 commit 單獨，對前一個 commit（`054e8be6`）**
 
 | | 之前 | 之後 | 變化 |
 | --- | ---: | ---: | ---: |
@@ -99,32 +137,6 @@ blink-perf 的三頁每次呼叫只建一兩個節點，每次呼叫固定要做
 ### 第 1 段做完的檢查（2026-12-07）
 
 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通過（63 個測試 binary）。
-
-### 開始前的取樣（2026-12-07，Linux，machopo `ee4f24c0`）
-
-machopo 和 Fedora 的 Chromium 158.0.8127.88 各 20 個 suite × 5 個 iteration，樣本是 100 萬個 cycle。設定 `innerHTML` 底下（最內層的 JS frame 之下，經過 `dom_api::markup::set_inner_html`／`Element::setInnerHTML` 的樣本）：
-
-| | machopo | Chromium |
-| --- | ---: | ---: |
-| 解析加建樹 | 1197 | 825 |
-| 把舊的子節點換成新的 | 357 | 447 |
-| 合計 | 1554 | 1300（含轉字串 24） |
-
-machopo 照類別：DOM 964、HTML parse 378、GC 194（另有 18 個在取樣本身）。照 suite：TodoMVC-jQuery 1246、TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 266、TodoMVC-Backbone 19、其他 5。
-
-machopo 的呼叫樹（樣本）：
-
-- `html::fast_path::scan` 316（`str::find` 54、`decode` 48）。
-- `html::fast_path_build::build` 839：
-  - `create_html_element_with_attributes` 387：`make_element` 106（`form_element_made` 70，其中 `association_or_new` 49）、`attribute_changed` 81、`HeapVector::new_in` 58、`intern_value` 47、屬性的 `alloc_at` 41。
-  - `insert_noting` 226：`link` 177（`form_subtree_inserted` 77、`directionality_moved` 14）。
-  - `character_data` 98（`alloc_at` 45、`Cx::node` 24）。
-  - `names::intern` 69（`find_fixed` 54）。
-- `Cx::replace_all` 357：fragment 的子節點接上目標 240（`link` 191：`inserted_connected` 92〔`connection_steps` 60〕、`form_subtree_inserted` 61；先從 fragment 移除 45，其中 `form_subtree_removed` 32）、移除舊的子節點 113（`form_subtree_removed` 44、`removed_connected` 29）。
-
-Chromium 的呼叫樹：`ParseHTMLFragment` 825（`TryParsingHTMLFragment` 772、`ParserFinishedBuildingDocumentFragment` 46）、`ReplaceChildrenWithFragment` 447（`AppendChild` 244、`RemoveChildren` 201）。
-
-TodoMVC-jQuery 的樣板每個 `<li>` 建 15 個節點：6 個元素（3 個是表單控制項）、9 個文字節點（8 個是換行加縮排）。
 
 ### 第 2 段：每個元素一個屬性物件（2026-12-08）
 
@@ -152,7 +164,7 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 
 ### 第 2 段的量測（2026-12-08，Linux）
 
-量法和第 1 段一樣，對這一段之前的 `f3948239`（程式和 `4c2eafd9` 一樣）。計時量了三次（第三次是下面的實驗版本），取樣兩次。
+量法和第 1 段一樣，對這一段之前的 `b432714e`（程式和 `6bb10f76` 一樣）。計時量了三次（第三次是下面的實驗版本），取樣兩次。
 
 | | 之前 | 之後 | 變化 |
 | --- | ---: | ---: | ---: |
@@ -179,7 +191,7 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 2. **jQuery 的時間三次都少 3–5%**，每一輪都少；Complex-DOM 和 blink-perf 的三頁持平。時間少得比 cycle 的樣本多，原因沒有查出來。
 3. **回報給 V8 的 DOM 大小變小了。** slot 在 GC heap 外面，`Dom::used_bytes` 只算 heap 裡的物件，原本每個屬性一個物件有算、現在沒有。取樣裡不是配置失敗觸發的 `Heap::CollectGarbage` 從 37 個樣本變成 0，`sweep_at_safepoint` 從 75 變成 1。
 
-**實驗（沒有 commit，patch 留在本機）**：把活著的 slot 的 bytes 加回 `used_bytes` 和 `counted_bytes`（thread-local 的計數，建的時候加、finalizer 減）。
+**實驗（沒有 commit）**：把活著的 slot 的 bytes 加回 `used_bytes` 和 `counted_bytes`（thread-local 的計數，建的時候加、finalizer 減）。
 
 | | 這一段之前 | 實驗版本 | 變化 |
 | --- | ---: | ---: | ---: |
@@ -195,7 +207,7 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 
 推測是上面第 1 點的原因在「slot 那一塊在 GC heap 外面」。實驗：屬性在 8 個以內時 slot 直接放在物件裡（1 到 8 個 slot 各一種固定大小的物件，`LocalExternal<[OnceCell<Attribute>; N]>`，元素的邊改成 `Member<Erased>`、讀的時候照型別分），超過 8 個照舊用 heap 外的一塊。不用改 elise。`dom`、`html`、`dom_api`、`dom_js` 的測試通過。
 
-| | 這一段之前（`f3948239`） | 實驗 | 變化 |
+| | 這一段之前（`b432714e`） | 實驗 | 變化 |
 | --- | ---: | ---: | ---: |
 | TodoMVC-jQuery（ms） | 101.6 | 95.1 | −6.4% |
 | Complex-DOM（ms） | 38.2 | 37.8 | −1.0% |
@@ -207,7 +219,7 @@ mutation test（`mutants-2.toml`，31 條，測試指令 `cargo test -q -p dom -
 | 兩個 suite 全部的 cycle／指令樣本 | 19453／69178 | 19183／68197 | −1.4%／−1.4% |
 | Complex-DOM 的 renderer 的 peak 記憶體 | 333 MB | 321 MB | 沒有變高 |
 
-| | slot 在 heap 外（`0a705a1e`） | 實驗 | 變化 |
+| | slot 在 heap 外（`908ef70f`） | 實驗 | 變化 |
 | --- | ---: | ---: | ---: |
 | TodoMVC-jQuery（ms） | 99.6 | 97.5 | −2.2% |
 | Complex-DOM（ms） | 37.9 | 37.5 | −0.9% |
@@ -238,7 +250,7 @@ mutation test（`mutants-2.toml`，37 條：前面的 31 條照新的程式改�
 
 ### 第 2 段做完的量測和檢查（2026-12-08，Linux）
 
-對這一段之前的 `f3948239`，量法同上；計時兩次、取樣一次。
+對這一段之前的 `b432714e`，量法同上；計時兩次、取樣一次。
 
 | | 之前 | 之後 | 變化 |
 | --- | ---: | ---: | ---: |
@@ -276,7 +288,7 @@ mutation test（`mutants-3.toml`，`cargo test -q -p dom -p html -p dom_api`，1
 
 ### 第 3 段的量測：空白文字的字串表拿掉（2026-12-08）
 
-對第 3 段之前的 `ed5c6c98`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次），blink-perf 三頁。兩件都做的時候：
+對第 3 段之前的 `708d0448`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次），blink-perf 三頁。兩件都做的時候：
 
 | | 第一輪 | 第二輪 |
 | --- | --- | --- |
@@ -287,14 +299,14 @@ mutation test（`mutants-3.toml`，`cargo test -q -p dom -p html -p dom_api`，1
 | 其中建文字節點 | 502 → 615 | 540 → 647 |
 
 - input 的那一半照估計：`make_element` 每輪少約 100 個樣本（每 5 個 iteration 約 17）。
-- 文字的那一半是反的：建文字節點每輪多約 110 個樣本，指令 2174 → 2968。它底下 malloc 的樣本 27 → 10、整個 suite 的 `mi_free` 81 → 66，省下的就這些；`create_text` 自己多了 108 個樣本（判斷和查表）。所以拿掉（決定第 10 條），程式回到 `ed5c6c98` 的樣子，測試和 mutation 的 7 條一起拿掉。
+- 文字的那一半是反的：建文字節點每輪多約 110 個樣本，指令 2174 → 2968。它底下 malloc 的樣本 27 → 10、整個 suite 的 `mi_free` 81 → 66，省下的就這些；`create_text` 自己多了 108 個樣本（判斷和查表）。所以拿掉（決定第 10 條），程式回到 `708d0448` 的樣子，測試和 mutation 的 7 條一起拿掉。
 - blink-perf 的 `parser/tiny-innerHTML.html` 在兩件都做的 build 上是 74.1 → 58.5（−21%），拿掉文字的那一半之後是 73.3 → 71.3（−2.7%）；另外兩頁都在 ±2.2% 以內。這一頁的數字會隨 build 在 58、68、73 幾個值之間跳（前兩段也出現過 58.4 對 73.1 和 67.9 對 72.9），不拿它當依據。
 
 只留 input 之後重跑 mutation test（`mutants-3.toml` 剩 2 條）：2 條都抓到；`cargo test -p dom` 通過。
 
 ### 第 3 段最後的量測：只留 input（2026-12-08）
 
-對 `ed5c6c98`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次）。
+對 `708d0448`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次）。
 
 | | 第一輪 | 第二輪 |
 | --- | --- | --- |
@@ -370,7 +382,7 @@ mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p 
 
 ### 第 4 段的量測（2026-12-08）
 
-對第 3 段結束時的 `3379eca3`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次），blink-perf 三頁。
+對第 3 段結束時的 `e34a3248`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次），blink-perf 三頁。
 
 | | 第一輪 | 第二輪 |
 | --- | --- | --- |
@@ -392,9 +404,11 @@ mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p 
 - 記憶體（renderer 的 peak）：jQuery 359 → 362、356 → 356 MB，Complex-DOM 325 → 339、335 → 327 MB，在兩輪之間的差別裡。
 - 整階段的檢查：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個 binary）、`cargo fmt --check` 通過。
 
-### 整套 Speedometer（2026-12-08）
+### 整份做完時（2026-12-08）
 
-四段都做完之後，對開始前的 `main`（`ac759eca`）量整套 20 個 suite：計時一次（兩邊各跑 3 次），取樣一次（兩邊各 3 次）。
+**檢查**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個測試 binary）在最後一個改程式的 commit（`bf7a2c7c`）上通過，之後只改文件；`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。merge 前 rebase 到 `main`（`df2dada0`，V8 的 fork 換到 `machopo-v152.2.0-37`）之後這幾項再跑一次，都通過（63 個測試 binary）。整套的 WPT 由 CI 跑；各段跑過的目錄裡只有 5 個和這份 RFC 無關的非預期，在開始前的 `ac759eca` 上單獨跑也一樣，沒有在這裡改：`domparsing/parsed-document-origin.window.html` 的「Document.parseHTMLUnsafe()」、`dom/events/EventListener-incumbent-global-1.sub.html` 和 `-2.sub.html`、`html/dom/elements/global-attributes/dir_auto-pre-mixed.html` 和 `dir_auto-pre-N-between-Rs.html`。
+
+**對開始前的 `main`（`ac759eca`）**，整套 20 個 suite：計時一次（兩邊各跑 3 次），取樣一次（兩邊各 3 次）。
 
 - 20 個 suite 的幾何平均：−1.5%。記憶體的 peak 各 suite −2.1% 到 +3.3%。
 - 設定 `innerHTML` 底下的 cycle 樣本（20 個 suite 合計，三次）：8987 → 6402（−28.8%），每 5 個 iteration 1498 → 1067；指令 42136 → 28580（−32.2%）。
@@ -409,3 +423,45 @@ mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p 
 | TodoMVC-React-Complex-DOM | 30.2 → 30.2 | +0.2% | −1.4% |
 
 其他 14 個 suite 的時間在 −1.7% 到 +3.2% 之間，取樣的指令數都在 ±0.8% 以內：沒有一個 suite 的指令變多。時間變多最多的是 TodoMVC-Preact-Complex-DOM（14.0 → 14.5，+3.2%），它取樣的 cycle 是 +0.1%、指令 −0.2%，是計時的雜訊。取樣那一次 Charts-observable-plot 和 React-Stockcharts-SVG 的 cycle 多了 13.6% 和 10.0%，指令沒有變（+0.3%、−0.4%），計時那一次是 +1.6% 和 −1.5%：是取樣那一次的雜訊。
+
+**設定 `innerHTML` 底下剩下的時間**（同一次取樣，做完的那一側，20 個 suite、三次合計的 cycle 樣本）：
+
+- 解析加建樹（`parse_fragment_with`）4912：建元素連同屬性 1842（`attribute_changed` 444、`make_element` 407、`intern_value` 337、`push_attribute` 278）、`scan` 1277、建文字節點（`character_data`）482、`append_new` 402、屬性名稱的 `names::intern` 244。
+- 換掉舊的子節點（`replace_all_moving`）1436：接上新的（`insert_moving`）828、移除舊的（`remove_noting`）583。
+
+和開始前取樣的 Chromium 158（沒有 PGO 的 Blink）比，每 5 個 iteration：
+
+| | 開始時 | 做完 | Blink（沒有 PGO） | 做完對 Blink |
+| --- | ---: | ---: | ---: | ---: |
+| 解析加建樹 | 1197 | 819 | 825 | 0.99 |
+| 把舊的子節點換成新的 | 357 | 239 | 447 | 0.53 |
+| 合計 | 1554 | 1067 | 1300 | 0.82 |
+
+目標是 0.77 倍（約 1000），沒有到。Blink 的數字是 2026-12-07 量的，這一次沒有重新取樣它；兩次取樣之間 machopo 開始前的那一側是 1554 和 1498，比值的不確定大約 ±0.03。剩下比目標多的在解析加建樹，最大的一塊是建元素本身。
+
+**對 Chrome for Testing 152.0.7977.82**（`bench.py speedometer`，machopo `fa838346`，兩邊各 10 個 iteration、一個接一個跑，每個 suite 總時間的中位數）：20 個 suite 合計 machopo 726.5 ms、Chrome 669.5 ms（1.09）；每個 suite 的比值的幾何平均 1.12。
+
+| Suite | machopo | Chrome | 比值 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-JavaScript-ES5 | 25.1 | 24.6 | 1.02 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 36.6 | 26.6 | 1.38 |
+| TodoMVC-WebComponents | 20.4 | 13.0 | 1.56 |
+| TodoMVC-React-Complex-DOM | 30.3 | 25.9 | 1.17 |
+| TodoMVC-React-Redux | 27.1 | 25.9 | 1.04 |
+| TodoMVC-Backbone | 19.8 | 20.3 | 0.97 |
+| TodoMVC-Angular-Complex-DOM | 29.1 | 24.2 | 1.20 |
+| TodoMVC-Vue | 21.9 | 17.1 | 1.28 |
+| TodoMVC-jQuery | 86.1 | 76.5 | 1.13 |
+| TodoMVC-Preact-Complex-DOM | 14.4 | 11.3 | 1.28 |
+| TodoMVC-Svelte-Complex-DOM | 13.3 | 10.0 | 1.34 |
+| TodoMVC-Lit-Complex-DOM | 17.8 | 14.4 | 1.23 |
+| NewsSite-Next | 63.4 | 64.9 | 0.98 |
+| NewsSite-Nuxt | 53.3 | 49.6 | 1.08 |
+| Editor-CodeMirror | 19.8 | 18.4 | 1.08 |
+| Editor-TipTap | 34.0 | 45.2 | 0.75 |
+| Charts-observable-plot | 34.9 | 36.4 | 0.96 |
+| Charts-chartjs | 58.1 | 61.8 | 0.94 |
+| React-Stockcharts-SVG | 74.6 | 57.3 | 1.30 |
+| Perf-Dashboard | 46.5 | 46.1 | 1.01 |
+
+2026-12-07 的快照（這份 RFC 之前）是 763.8 對 672.4 ms、幾何平均 1.16。TodoMVC-jQuery 從 1.38 降到 1.13，TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 從 1.52 降到 1.38；設定 `innerHTML` 只佔全部時間的 8%，所以整體只動這麼多。
