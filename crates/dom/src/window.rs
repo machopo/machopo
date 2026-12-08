@@ -150,6 +150,7 @@ const JAVASCRIPT_URLS: u8 = 16;
 pub(crate) const INTERSECTION_OBSERVERS: u8 = 17;
 const PARSE_ON: u8 = 18;
 pub(crate) const IMAGE_BITMAP: u8 = 19;
+const FORM_NAVIGATION: u8 = 20;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +205,10 @@ pub enum ElementTaskKind {
     /// What the worker of the `Worker` (the task's target) threw, fired at
     /// it (`Cx::queue_worker_error`).
     WorkerError(crate::ErrorInfo),
+    /// A `<form>` element's planned navigation task (DOM manipulation task
+    /// source), tagged with the form's generation counter so superseded
+    /// submissions become no-ops.
+    FormNavigation(u64),
 }
 
 /// A timer of the UA's own for an element (Blink's `TaskRunnerTimer`s of
@@ -552,6 +557,26 @@ impl<'gc> Cx<'_, 'gc> {
         self.push_element_task(window, element, crate::names::event::LOAD, SCRIPT, 0);
     }
 
+    /// Queues a `<form>` element's planned navigation on `document`'s window
+    /// (DOM manipulation task source).
+    pub fn queue_form_navigation_task(
+        &self,
+        form: NodeRef<'gc>,
+        document: NodeRef<'gc>,
+        generation: u64,
+    ) {
+        let Some(window) = self.window_of(document) else {
+            return;
+        };
+        self.push_element_task(
+            window,
+            form,
+            crate::names::event::SUBMIT,
+            FORM_NAVIGATION,
+            generation,
+        );
+    }
+
     /// `queue_element_task` of an `<img>`'s step.
     pub(crate) fn queue_element_task_with(
         &self,
@@ -835,6 +860,7 @@ impl<'gc> Cx<'_, 'gc> {
             WINDOW_LOAD => ElementTaskKind::WindowLoad,
             JAVASCRIPT_URLS => ElementTaskKind::JavaScriptUrls,
             PARSE_ON => ElementTaskKind::ParseOn,
+            FORM_NAVIGATION => ElementTaskKind::FormNavigation(data),
             INTERSECTION_OBSERVERS => ElementTaskKind::IntersectionObservers,
             STORAGE_EVENT => ElementTaskKind::Storage(
                 self.context_window(context)

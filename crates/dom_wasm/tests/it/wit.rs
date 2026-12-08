@@ -283,6 +283,7 @@ fn a_guest_gets_the_plain_members() {
             "TextEncoder",
             "FormDataEvent",
             "FormData",
+            "SubmitEvent",
         ]
     );
     for interface in interfaces {

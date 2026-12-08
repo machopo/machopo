@@ -327,11 +327,11 @@ fn edit<H: ScriptHost>(
 /// canceled; Blink's `EventHandler::HandleTextInputEvent`): in a text
 /// control, it takes the selection's place, as much of it as `maxlength`
 /// leaves room for; Enter (`"\r"`) is a line break in a `<textarea>`, and
-/// commits an `<input>`'s change (there is no implicit submission yet).
-/// Whether `element` is a text control, which takes the key: it does
-/// nothing else (a Space doesn't scroll).
+/// commits an `<input>`'s change and triggers HTML implicit submission.
+/// Whether `element` is a text control (or Enter-submittable `<input>`),
+/// which takes the key: it does nothing else (a Space doesn't scroll).
 pub fn type_text<H: ScriptHost>(host: &mut H, element: &NodeRoot, text: &str) -> bool {
-    let (field, textarea, mutable, room) = host.read(|cx| {
+    let (field, textarea, mutable, room, enter_submits) = host.read(|cx| {
         let node = element.get(cx.gc);
         let room = max_length(cx, node).map(|max| {
             let current = cx.text_selection(node).unwrap_or_default();
@@ -345,13 +345,19 @@ pub fn type_text<H: ScriptHost>(host: &mut H, element: &NodeRoot, text: &str) ->
             cx.is_textarea(node),
             is_mutable(cx, node),
             room,
+            text == "\r" && crate::forms::can_implicit_submit_on_enter(cx, node),
         )
     });
     if !field {
+        if enter_submits {
+            crate::forms::implicit_submit(host, element);
+            return true;
+        }
         return false;
     }
     if text == "\r" && !textarea {
         commit(host, element);
+        crate::forms::implicit_submit(host, element);
         return true;
     }
     if !mutable {

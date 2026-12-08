@@ -200,7 +200,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 
 ## 缺點
 
-- **新增 GC 型別**：`dom::FormData`、`dom::FormDataEntry` 與 `FormDataEventData` 進入 `elise` GC heap（merge 後需觸發 `gc.yml` 驗證）。
+- **新增 GC 型別**：`dom::FormData`、`dom::FormDataEntry`、`FormDataEventData` 與 `SubmitEventData` 進入 `elise` GC heap（merge 後需觸發 `gc.yml` 驗證）。
 - **立即序列化成單一 `Arc<[u8]>`（決定 `5A`）**：建構含大型 `Blob` 的 `Request`/`Response` 時會多一次完整記憶體複製；待未來支援磁碟 `Blob` 或 streaming upload 時再升級為分段 `EncodedFormData`。
 - **維持 `body.rs` 立即解析 Promise 模型**：與既有 `text()`／`json()`／`blob()` 一致，尚無 `ReadableStream` 串流消費。
 - **排除 `DataTransfer`／`FileList` 與 constraint validation（決定 `SCOPE-A`）**：透過 `input.files` 模擬檔案上傳的 `send-file-form*.html` 與 `requestSubmit()` invalid 阻擋測項須待後續 RFC 補齊。
@@ -240,11 +240,14 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 5. **`3A`（暴露範圍）**：僅對 JS 暴露（`FormData` `#[exposed(Window, Worker)]`、`FormDataEvent`／`SubmitEvent` `#[exposed(Window)]`），不擴充 `dom_wasm` WIT。不選 `3B`（同步擴充 WIT）。
 6. **`4A`（序列化器、boundary 與 `multipart` parser）**：純 safe Rust 自寫三種序列化器與 RFC 7578 `multipart/form-data` parser（沿用 `encoding_rs`、`url::form_urlencoded`、`getrandom`，不改 `Cargo.lock`）；boundary 比照 Chrome 使用 `----WebKitFormBoundary` + 16 碼安全亂數英數字（`& 0x3F` 查表、不掃描 body）。不選 `4B`（引入第三方 multipart crate）。
 7. **`5A`（`BodyArg::FormData` 序列化時機）**：於 `body::extract` 建構 `Request`/`Response` 當下立即序列化為 `Arc<[u8]>` snapshot 與 `multipart/form-data; boundary=<B>` 預設 `Content-Type`。不選 `5B`（延後序列化）。
+8. **`2A`（第 2 段 planned navigation 排程與同 `<form>` 覆寫）**：於 `FormAssociation` 新增 `firing_submission_events`、`planned_navigation_generation` 與 `LocalExternal<Cell<Option<Box<PlannedFormNavigation>>>>`（不用 `RefCell`），既有 frame 目標於送出當下解析並以 `Member<Node>`／`Member<RemoteWindow>` 存於 `FormAssociation` 納入 GC 追蹤，新視窗延後至 task 執行時開啟；排程沿用 `ElementTask`（`ElementTaskKind::FormNavigation(u64)`），不修改 `history.rs` 與 `location.rs`。不選 `2B`（同步送出，違反 HTML 規範）。
+9. **`3A`（第 2 段 `<input type=image>` 點擊座標保存）**：於 `dom::InputType` 新增 `selected_coordinate: Cell<[i32; 2]>`（因 `elise::HeapData` 支援定長純量陣列），click activation 時依 `MouseEvent` 與元素 border-box 寫入，供表單送出與 `submit` listener 內 `new FormData(form, submitter)` 共用讀取，結束後清回 `[0, 0]`（對齊 Blink `ImageInputType::click_location_`）。不選 `3B`（僅函式參數傳遞）。
+10. **`4A`（第 2 段 HTTP(S) `method="post"` 過渡行為）**：完整執行 `SubmitEvent`、`construct_entry_list`（`formdata` 事件）、`accept-charset`、`SandboxFlags::FORMS` 檢查與防重入，僅於 planned navigation 階段對 HTTP(S) `POST` 暫時 no-op（待第 3 段接上跨行程 `PostData` IPC）。不選 `4B`（降級為 `GET`）。
+11. **`5A-s2`（第 2 段 `encoding/` `encode-form` CI 納管粒度）**：本機先實測全量 46 檔（23 份主檔 + 23 份別名檔，共 584 variants）通過率與耗時；實測 45/46 檔全數通過（僅 `iso2022jp-encode-form-errors-stateful.html` 因缺少 `innerText` 逾時），CI `tests/wpt/include.txt` 比照既有 19 份 `encode-href*` 納管 22 份全數通過的主檔，全量實測記於 `progress.md`。
 
 ## 待決定
 
-1. **第 2 段細部設計**（第 2 段開始前決定）：planned navigation task 排程與同 `<form>` generation counter 覆寫細節；`<input type=image>` 點擊座標保存位置；`encoding/` `encode-form` 在每日 CI `tests/wpt/include.txt` 的納管粒度（依實測耗時評估，避免拖慢 `lavapipe` CI）。
-2. **第 3 段細部設計**（第 3 段開始前決定）：`PostData` 在 `BeginNavigationKind`/`OpenUrl`/`CreateNewWindow` 的欄位形狀與 Browser 端 `MAX_FORM_POST_BODY_BYTES` 上限；`NavigationController` 對 `POST` entry 的 reload／back-forward 策略（降級 `GET` 或保留 body 重送）；`net` `RequestMode::Navigate` 非 `GET`/`HEAD` `Origin` header 抽出介面；`html/semantics/forms/form-submission-0/` 與 `form-submission-target/` 納管範圍。
+1. **第 3 段細部設計**（第 3 段開始前決定）：`PostData` 在 `BeginNavigationKind`/`OpenUrl`/`CreateNewWindow` 的欄位形狀與 Browser 端 `MAX_FORM_POST_BODY_BYTES` 上限；`NavigationController` 對 `POST` entry 的 reload／back-forward 策略（降級 `GET` 或保留 body 重送）；`net` `RequestMode::Navigate` 非 `GET`/`HEAD` `Origin` header 抽出介面；`html/semantics/forms/form-submission-0/` 與 `form-submission-target/` 納管範圍。
 
 ## 之後的可能
 

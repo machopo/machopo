@@ -146,6 +146,7 @@ status
 statusText
 storageArea
 stream
+submitter
 subtree
 targetOrigin
 timelineTime

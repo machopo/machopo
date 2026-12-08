@@ -388,7 +388,7 @@ pub(crate) fn navigate_chosen_remote<'gc>(
     );
 }
 
-fn navigate_chosen_remote_with_referrer<'gc>(
+pub(crate) fn navigate_chosen_remote_with_referrer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     remote: elise::Gc<'gc, dom::RemoteWindow>,
@@ -632,7 +632,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
 
 /// Whether `element`'s `rel` attribute currently contains `noreferrer`
 /// (ASCII case-insensitive token check; reflects dynamic `rel` mutations).
-fn link_noreferrer<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+pub(crate) fn link_noreferrer<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.get_attribute(element, "rel").is_some_and(|rel| {
         rel.to_str()
             .split_ascii_whitespace()
@@ -642,7 +642,7 @@ fn link_noreferrer<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
 
 /// HTML's "get an element's noopener for window open": `noopener` or
 /// `noreferrer` in `rel`, or `_blank` without `opener` in `rel`.
-fn link_noopener<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, blank: bool) -> bool {
+pub(crate) fn link_noopener<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, blank: bool) -> bool {
     let (mut noopener, mut opener) = (false, false);
     if let Some(rel) = cx.get_attribute(element, "rel") {
         for token in rel.to_str().split_ascii_whitespace() {
@@ -658,7 +658,7 @@ fn link_noopener<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, blank: bool) -
 
 /// The `target` of `document`'s first `<base>` with one (HTML's
 /// "document's base target").
-fn base_target<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Option<DomString> {
+pub(crate) fn base_target<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Option<DomString> {
     let mut node = cx.first_child(document);
     while let Some(at) = node {
         if cx.is_base(at)

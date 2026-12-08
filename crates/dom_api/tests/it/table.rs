@@ -303,6 +303,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "TextEncoder",
             "FormDataEvent",
             "FormData",
+            "SubmitEvent",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -450,6 +451,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "TextEncoder"
                 | "FormDataEvent"
                 | "FormData"
+                | "SubmitEvent"
                 | "AbstractRange"
                 | "StaticRange"
                 | "Range"

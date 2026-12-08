@@ -354,6 +354,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::intersection_observer::notify_intersection_observers(host, &window);
                 }
             }
+            (ElementTaskKind::FormNavigation(generation), Some(form)) => {
+                crate::forms::run_planned_navigation(host, &form, generation);
+            }
             // An element's, in a worker: none is queued there (its global
             // has no document).
             (
@@ -364,7 +367,8 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::Storage(_)
                 | ElementTaskKind::WindowLoad
                 | ElementTaskKind::JavaScriptUrls
-                | ElementTaskKind::IntersectionObservers,
+                | ElementTaskKind::IntersectionObservers
+                | ElementTaskKind::FormNavigation(_),
                 None,
             ) => {}
         }

@@ -210,22 +210,103 @@ fn activation_behavior<H: ScriptHost>(
         }
         Activation::Label { target } => label_activation(host, element, &target, event),
         Activation::Hyperlink => crate::hyperlink::follow_hyperlink(host, element, event),
-        // A reset button resets its form owner, if its document is fully
-        // active (has a window); submitting comes later.
+        // A reset button resets its form owner; a submit / image button submits
+        // it (capturing the `<input type=image>` click coordinate during
+        // submission so `submit` listeners calling `new FormData(form, sub)`
+        // observe it too).
         Activation::Button => {
-            let form = host.mutate(|cx| {
+            enum ButtonAction {
+                None,
+                Reset(NodeRoot),
+                Submit {
+                    form: NodeRoot,
+                    trusted: bool,
+                    prev_coords: Option<(i32, i32)>,
+                },
+            }
+            let action = host.mutate(|cx| {
                 let node = element.get(cx.gc);
-                cx.form_owner(node)
-                    .filter(|_| {
-                        cx.resets_form(node) && cx.window_of(cx.document_of(node)).is_some()
-                    })
-                    .map(|form| cx.root(form))
+                if cx.is_disabled_form_control(node) {
+                    return ButtonAction::None;
+                }
+                let Some(form) = cx.form_owner(node) else {
+                    return ButtonAction::None;
+                };
+                if cx.resets_form(node) {
+                    return if cx.window_of(cx.document_of(node)).is_some() {
+                        ButtonAction::Reset(cx.root(form))
+                    } else {
+                        ButtonAction::None
+                    };
+                }
+                if cx.is_submit_button(node) {
+                    let ev = event.get(cx.gc);
+                    let trusted = cx.event_flags(ev).trusted;
+                    let prev_coords = if cx.input_kind(node) == Some(InputKind::Image) {
+                        let prev = cx.input_selected_coordinate(node);
+                        let coords = image_button_coordinate(cx, node, ev);
+                        cx.set_input_selected_coordinate(node, coords);
+                        Some(prev)
+                    } else {
+                        None
+                    };
+                    return ButtonAction::Submit {
+                        form: cx.root(form),
+                        trusted,
+                        prev_coords,
+                    };
+                }
+                ButtonAction::None
             });
-            if let Some(form) = form {
-                crate::forms::reset_form(host, &form);
+            match action {
+                ButtonAction::None => {}
+                ButtonAction::Reset(form) => crate::forms::reset_form(host, &form),
+                ButtonAction::Submit {
+                    form,
+                    trusted,
+                    prev_coords,
+                } => {
+                    crate::forms::submit_form(host, &form, Some(element), false, trusted);
+                    if let Some(prev) = prev_coords {
+                        host.mutate(|cx| {
+                            cx.set_input_selected_coordinate(element.get(cx.gc), prev);
+                        });
+                    }
+                }
             }
         }
     }
+}
+
+/// Computes the CSS px `(x, y)` coordinate relative to an `<input type=image>`
+/// element's border box for a click event (`(0, 0)` for simulated `.click()` or
+/// when the element has no box).
+fn image_button_coordinate<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    event: Gc<'gc, Event>,
+) -> (i32, i32) {
+    let id = cx.node_id(element);
+    let is_simulated = CLICKING.with(|cell| {
+        let list = cell.take();
+        let found = list.contains(&id);
+        cell.set(list);
+        found
+    });
+    if is_simulated {
+        return (0, 0);
+    }
+    let Some(data) = cx.mouse_event_data(event) else {
+        return (0, 0);
+    };
+    let info = cx.mouse_event_info(data);
+    let rect = crate::geometry::bounding_client_rect(cx, element);
+    if rect.width == 0.0 && rect.height == 0.0 {
+        return (0, 0);
+    }
+    let x: i32 = base::numerics::clamp_round(info.client_x - f64::from(rect.x));
+    let y: i32 = base::numerics::clamp_round(info.client_y - f64::from(rect.y));
+    (x.max(0), y.max(0))
 }
 
 /// `input` (composed) or `change`, trusted, bubbling, not cancelable, at

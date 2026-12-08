@@ -6187,8 +6187,35 @@ encoding/unsupported-labels.window.js
 encoding/utf-32-from-win1252.html
 encoding/utf-32.html
 
-# `FormData` and `FormDataEvent` (`<input type=image>` click coordinates need
-# form submission on activation; `constructor-formelement.html` checks lone
-# surrogates on `input.name`, which `DOMString` currently converts lossily).
+# `FormData`, `FormDataEvent`, `SubmitEvent`, and `<form>` `GET` submission
+# (`<input type=image>` coordinate tests also need image loading for intrinsic
+# sizing; `constructor-formelement.html` checks lone surrogates on `input.name`,
+# which `DOMString` currently converts lossily; `iso2022jp-encode-form-errors-stateful.html`
+# reads `document.body.innerText`, which is not implemented yet).
 xhr/formdata/
 html/semantics/forms/form-submission-0/FormDataEvent.window.js
+html/semantics/forms/form-submission-0/SubmitEvent.window.js
+html/semantics/forms/form-submission-0/form-double-submit-requestsubmit.html
+html/semantics/forms/form-submission-0/getactionurl.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-han.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-hangul.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-misc.html
+encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-form-errors-han.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-form-errors-hangul.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-form-errors-misc.html
+encoding/legacy-mb-japanese/iso-2022-jp/iso2022jp-encode-form.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-form-errors-han.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-form-errors-hangul.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-form-errors-misc.html
+encoding/legacy-mb-japanese/shift_jis/sjis-encode-form.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-form-errors-han.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-form-errors-misc.html
+encoding/legacy-mb-korean/euc-kr/euckr-encode-form.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-extBa.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-extBb.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-han.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-hangul.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-misc.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form-errors-pua.html
+encoding/legacy-mb-tchinese/big5/big5-encode-form.html

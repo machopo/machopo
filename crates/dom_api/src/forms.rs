@@ -8,11 +8,18 @@
 //! `checked` and `indeterminate`, a button's `type`, a form's `reset()`,
 //! `RadioNodeList`'s `value`.
 
-use dom::{EventFlags, FormItem, HtmlCollection, NodeList, NodeRef, NodeRoot, TargetRoot};
+use dom::{
+    Event, EventFlags, FormItem, HtmlCollection, InputKind, NodeKind, NodeList, NodeRef, NodeRoot,
+    PlannedFormNavigation, PlannedFormTarget, TargetRoot, names,
+};
 use elise::{Gc, Persistent};
+use encoding_rs::Encoding;
+use protocol::sandbox::SandboxFlags;
+use url::Url;
 
-use crate::typed::ScriptHost;
-use crate::{ApiCx, ApiError, DomStr, ExceptionName, dispatch};
+use crate::interfaces::SubmitEventInit;
+use crate::typed::{OpFront, ScriptHost};
+use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName, dispatch};
 
 /// A listed element's `form`: its form owner.
 pub(crate) fn form<'gc>(
@@ -360,4 +367,578 @@ pub(crate) fn step_down<'gc>(
     n: i32,
 ) -> Result<(), ApiError> {
     step(cx, this, -f64::from(n))
+}
+
+/// `new SubmitEvent(type, eventInitDict?)`
+/// (https://html.spec.whatwg.org/#the-submitevent-interface).
+pub(crate) fn construct_submit_event<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    event_type: &str,
+    init: &SubmitEventInit<O::Node>,
+) -> Result<Gc<'gc, Event>, ApiError> {
+    let submitter = match init.submitter {
+        Some(ref handle) => {
+            let node = op.object::<dom::Node>(cx, &handle.0);
+            let is_html = cx.kind(node) == NodeKind::Element
+                && cx
+                    .qualified_name(node)
+                    .is_some_and(|name| name.namespace() == names::HTML_NAMESPACE);
+            if !is_html {
+                return Err(ApiError::type_error(
+                    "Failed to construct 'SubmitEvent': Failed to read the 'submitter' property from 'SubmitEventInit': Failed to convert value to 'HTMLElement'.",
+                ));
+            }
+            Some(node)
+        }
+        None => None,
+    };
+    let event = cx.create_event(
+        names::intern(event_type),
+        EventFlags {
+            bubbles: init.bubbles,
+            cancelable: init.cancelable,
+            composed: init.composed,
+            trusted: false,
+        },
+        op.current_context(cx),
+    );
+    cx.set_submit_event_data(event, submitter);
+    Ok(event)
+}
+
+/// `SubmitEvent.prototype.submitter`.
+pub(crate) fn submit_event_submitter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<Option<NodeRef<'gc>>, ApiError> {
+    cx.submit_event_data(this)
+        .ok_or_else(|| ApiError::type_error("Illegal invocation"))
+}
+
+/// `HTMLFormElement.prototype.submit()`: submits `form` bypassing the `submit`
+/// event and `firing submission events` re-entrancy lock (still runs
+/// `construct the entry list` and fires `formdata`).
+pub(crate) fn submit<H: ScriptHost>(host: &mut H, this: NodeRoot) -> Result<(), ApiError> {
+    submit_form(host, &this, None, true, false);
+    Ok(())
+}
+
+/// `HTMLFormElement.prototype.requestSubmit(submitter?)`: validates `submitter`
+/// before checking whether `form` can navigate, then submits with `submit`
+/// event dispatch.
+pub(crate) fn request_submit<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+    submitter: Option<NodeRoot>,
+) -> Result<(), ApiError> {
+    if let Some(sub) = submitter.as_ref() {
+        host.read(|cx| {
+            let sub_node = sub.get(cx.gc);
+            if !cx.is_submit_button(sub_node) {
+                return Err(ApiError::type_error(
+                    "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.",
+                ));
+            }
+            if !cx
+                .form_owner(sub_node)
+                .is_some_and(|owner| Gc::ptr_eq(owner, this.get(cx.gc)))
+            {
+                return Err(ApiError::Dom(DomException {
+                    name: ExceptionName::NotFound,
+                    message: "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.".to_owned(),
+                }));
+            }
+            Ok(())
+        })?;
+    }
+    submit_form(host, &this, submitter.as_ref(), false, false);
+    Ok(())
+}
+
+/// HTML's "cannot navigate" check plus the `allow-forms` sandbox flag.
+fn form_can_submit<'gc>(cx: &ApiCx<'_, 'gc>, form: NodeRef<'gc>) -> bool {
+    if !cx.is_connected(form) {
+        return false;
+    }
+    let document = cx.document_of(form);
+    if !crate::history::is_fully_active(cx, document) {
+        return false;
+    }
+    !SandboxFlags::from_bits(cx.sandbox_flags(document)).contains(SandboxFlags::FORMS)
+}
+
+/// HTML's "pick an encoding for a form": first valid label in `accept-charset`
+/// (split on ASCII whitespace), else `document_encoding`, mapped through
+/// `output_encoding` (so UTF-16 and replacement map to UTF-8).
+fn pick_encoding_for_form(
+    accept_charset: Option<&str>,
+    document_encoding: &'static Encoding,
+) -> &'static Encoding {
+    if let Some(raw) = accept_charset {
+        for token in raw.split_ascii_whitespace() {
+            if let Some(enc) = Encoding::for_label(token.as_bytes()) {
+                return dom::encoding::output_encoding(enc);
+            }
+        }
+    }
+    dom::encoding::output_encoding(document_encoding)
+}
+
+fn enumerated_keyword<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    local: dom::NameId,
+    keywords: &[&'static str],
+    invalid: &'static str,
+) -> Option<&'static str> {
+    let raw = cx.attribute_value_by_id(element, local)?;
+    let text = raw.borrow().to_str().into_owned();
+    Some(
+        keywords
+            .iter()
+            .find(|kw| kw.eq_ignore_ascii_case(&text))
+            .copied()
+            .unwrap_or(invalid),
+    )
+}
+
+fn resolve_form_action<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    form: NodeRef<'gc>,
+    submitter: Option<NodeRef<'gc>>,
+    document: NodeRef<'gc>,
+) -> Option<Url> {
+    let raw_action = submitter
+        .and_then(|sub| cx.attribute_value_by_id(sub, names::local::FORMACTION))
+        .map(|s| s.borrow().to_str().into_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cx.attribute_value_by_id(form, names::local::ACTION)
+                .map(|s| s.borrow().to_str().into_owned())
+                .filter(|s| !s.is_empty())
+        });
+    match raw_action {
+        Some(action) => cx.resolve_url(document, &action),
+        None => crate::history::document_url(cx, document),
+    }
+}
+
+/// HTML's "mutate action URL": replaces `url`'s query with the
+/// `application/x-www-form-urlencoded` serialization of `entries` using
+/// `encoding`, preserving any fragment.
+fn mutate_action_url(
+    url: &mut Url,
+    entries: &[(String, crate::form_data::SerializedValue)],
+    encoding: &'static Encoding,
+) {
+    let query = crate::form_data::serialize_urlencoded(entries, encoding);
+    url.set_query(Some(&query));
+}
+
+/// HTML's form submission algorithm
+/// (https://html.spec.whatwg.org/#form-submission-algorithm; Blink's
+/// `HTMLFormElement::PrepareForSubmission` / `Submit`).
+///
+/// Supports `GET` submission and planned navigation (superseding any earlier
+/// pending submission on the same `<form>` via a monotonic generation counter).
+/// HTTP(S) `POST` runs validation, `SubmitEvent`, and `formdata` events, then
+/// stops before navigation until cross-process `POST` IPC is wired.
+pub(crate) fn submit_form<H: ScriptHost>(
+    host: &mut H,
+    form: &NodeRoot,
+    submitter: Option<&NodeRoot>,
+    submitted_from_submit_method: bool,
+    trusted: bool,
+) {
+    let can_start = host.read(|cx| {
+        let form_node = form.get(cx.gc);
+        if !form_can_submit(cx, form_node) {
+            return false;
+        }
+        submitted_from_submit_method || !cx.form_firing_submission_events(form_node)
+    });
+    if !can_start {
+        return;
+    }
+
+    if !submitted_from_submit_method {
+        let target = TargetRoot::Node(form.clone());
+        let event = host.mutate(|cx| {
+            let form_node = form.get(cx.gc);
+            cx.set_form_firing_submission_events(form_node, true);
+            let window = cx.target_window(dom::TargetRef::Node(form_node));
+            let event = cx.create_event(
+                names::event::SUBMIT,
+                EventFlags {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true,
+                    trusted: true,
+                },
+                window.map(|w| cx.window_context(w)),
+            );
+            cx.set_submit_event_data(event, submitter.map(|s| s.get(cx.gc)));
+            Persistent::new(cx.gc, event)
+        });
+        let not_canceled = dispatch(host, &target, &event);
+        let still_ok = host.mutate(|cx| {
+            let form_node = form.get(cx.gc);
+            cx.set_form_firing_submission_events(form_node, false);
+            not_canceled && form_can_submit(cx, form_node)
+        });
+        if !still_ok {
+            return;
+        }
+    }
+
+    let encoding = host.read(|cx| {
+        let form_node = form.get(cx.gc);
+        let document = cx.document_of(form_node);
+        let accept = cx
+            .attribute_value_by_id(form_node, names::local::ACCEPT_CHARSET)
+            .map(|s| s.borrow().to_str().into_owned());
+        pick_encoding_for_form(accept.as_deref(), cx.document_encoding(document))
+    });
+
+    let Some(entry_list) = crate::form_data::construct_entry_list(host, form, submitter, encoding)
+    else {
+        return;
+    };
+
+    let document = host.read(|cx| cx.root(cx.document_of(form.get(cx.gc))));
+    let related = host.related_top_documents(&document);
+    let related_remote = host.related_remote_windows(&document);
+
+    host.mutate(|cx| {
+        let form_node = form.get(cx.gc);
+        if !form_can_submit(cx, form_node) {
+            return;
+        }
+        let document = document.get(cx.gc);
+        let sub_node = submitter.map(|s| s.get(cx.gc));
+
+        let method = sub_node
+            .and_then(|sub| enumerated_keyword(cx, sub, names::local::FORMMETHOD, METHODS, "get"))
+            .or_else(|| enumerated_keyword(cx, form_node, names::local::METHOD, METHODS, "get"))
+            .unwrap_or("get");
+        if method == "dialog" {
+            return;
+        }
+        let _enctype = sub_node
+            .and_then(|sub| {
+                enumerated_keyword(cx, sub, names::local::FORMENCTYPE, ENCTYPES, ENCTYPES[0])
+            })
+            .or_else(|| {
+                enumerated_keyword(cx, form_node, names::local::ENCTYPE, ENCTYPES, ENCTYPES[0])
+            })
+            .unwrap_or(ENCTYPES[0]);
+
+        let Some(mut action_url) = resolve_form_action(cx, form_node, sub_node, document) else {
+            return;
+        };
+
+        let entries = crate::form_data::snapshot_entries(cx, entry_list.get(cx.gc));
+        match (action_url.scheme(), method) {
+            ("http" | "https", "get") => {
+                mutate_action_url(&mut action_url, &entries, encoding);
+            }
+            ("http" | "https", "post") => {
+                // Cross-process HTTP(S) `POST` body transport is not wired yet.
+                return;
+            }
+            ("data" | "file" | "about" | "blob" | "javascript" | "ftp", "get" | "post") => {}
+            _ => return,
+        }
+
+        let target_attr = sub_node
+            .and_then(|sub| cx.attribute_value_by_id(sub, names::local::FORMTARGET))
+            .map(|s| s.borrow().to_str().trim().to_owned())
+            .or_else(|| {
+                cx.attribute_value_by_id(form_node, names::local::TARGET)
+                    .map(|s| s.borrow().to_str().trim().to_owned())
+            })
+            .or_else(|| {
+                crate::hyperlink::base_target(cx, document).map(|s| s.to_str().trim().to_owned())
+            })
+            .unwrap_or_default();
+
+        let noreferrer = crate::hyperlink::link_noreferrer(cx, form_node);
+        let referrer_policy = if noreferrer {
+            dom::ReferrerPolicy::NoReferrer
+        } else {
+            dom::ReferrerPolicy::Default
+        };
+
+        let related_docs: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
+        let related_remotes: Vec<_> = related_remote.iter().map(|w| w.get(cx.gc)).collect();
+        let chosen =
+            crate::hyperlink::chosen(cx, document, &target_attr, &related_docs, &related_remotes);
+
+        // HTML §4.10.21.6: auto history handling becomes `replace` if the
+        // form's node document is not completely loaded (initial `about:blank`
+        // on `chosen_doc` is handled by `history::navigate_with_referrer`).
+        let replace_before_load = !trusted && !cx.is_completely_loaded(document);
+        let (target_doc, target_remote, replace, target) = match chosen {
+            Some(crate::hyperlink::Chosen::Document(chosen_doc)) => (
+                Some(chosen_doc),
+                None,
+                replace_before_load,
+                PlannedFormTarget::Document,
+            ),
+            Some(crate::hyperlink::Chosen::Remote(remote)) => (
+                None,
+                Some(remote),
+                replace_before_load,
+                PlannedFormTarget::Remote,
+            ),
+            None => {
+                let blank = target_attr.eq_ignore_ascii_case("_blank");
+                let noopener = crate::hyperlink::link_noopener(cx, form_node, blank);
+                let name = if blank { String::new() } else { target_attr };
+                let user_gesture = cx
+                    .window_of(document)
+                    .is_some_and(|w| cx.has_transient_activation(w));
+                let base_url = cx.document_base_url(document).map(String::from);
+                (
+                    None,
+                    None,
+                    false,
+                    PlannedFormTarget::NewWindow {
+                        name,
+                        noopener,
+                        user_gesture,
+                        base_url,
+                    },
+                )
+            }
+        };
+
+        let plan = PlannedFormNavigation {
+            url: action_url.into(),
+            replace,
+            referrer_policy,
+            noreferrer,
+            target,
+        };
+        let generation =
+            cx.set_form_planned_navigation(form_node, document, target_doc, target_remote, plan);
+        cx.queue_form_navigation_task(form_node, document, generation);
+    });
+}
+
+/// Executes a `<form>`'s planned navigation task (`ElementTaskKind::FormNavigation`)
+/// if `generation` is still the latest submission queued for `form`.
+pub(crate) fn run_planned_navigation<H: ScriptHost>(
+    host: &mut H,
+    form: &NodeRoot,
+    generation: u64,
+) {
+    let new_window = host.mutate(|cx| {
+        let (plan, source_doc, target_doc, target_remote) =
+            cx.take_form_planned_navigation(form.get(cx.gc), generation)?;
+        if !crate::history::is_fully_active(cx, source_doc) {
+            return None;
+        }
+        let Ok(url) = Url::parse(&plan.url) else {
+            return None;
+        };
+        match plan.target {
+            PlannedFormTarget::Document => {
+                let chosen = target_doc?;
+                if !crate::history::is_fully_active(cx, chosen) {
+                    return None;
+                }
+                let by = dom::NavigationInitiator::Document(source_doc);
+                crate::history::navigate_with_referrer(
+                    cx,
+                    chosen,
+                    url,
+                    plan.replace,
+                    by,
+                    plan.referrer_policy,
+                    plan.noreferrer,
+                );
+                None
+            }
+            PlannedFormTarget::Remote => {
+                let remote = target_remote?;
+                crate::hyperlink::navigate_chosen_remote_with_referrer(
+                    cx,
+                    source_doc,
+                    remote,
+                    url,
+                    plan.replace,
+                    plan.referrer_policy,
+                );
+                None
+            }
+            PlannedFormTarget::NewWindow {
+                name,
+                noopener,
+                user_gesture,
+                base_url,
+            } => Some((
+                cx.root(source_doc),
+                url,
+                name,
+                user_gesture,
+                noopener,
+                plan.noreferrer,
+                plan.referrer_policy,
+                base_url,
+            )),
+        }
+    });
+    if let Some((
+        source_doc,
+        url,
+        name,
+        user_gesture,
+        noopener,
+        noreferrer,
+        referrer_policy,
+        base_url,
+    )) = new_window
+    {
+        let _ = crate::frame::open_new_window(
+            host,
+            &source_doc,
+            Some(url),
+            &name,
+            user_gesture,
+            noopener,
+            noreferrer,
+            referrer_policy,
+            base_url.and_then(|raw| Url::parse(&raw).ok()),
+        );
+    }
+}
+
+/// HTML §4.10.21.2: `<input>` types that block implicit submission when more
+/// than one is owned by a `<form>` lacking a default button.
+fn blocks_implicit_submission(kind: InputKind) -> bool {
+    matches!(
+        kind,
+        InputKind::Text
+            | InputKind::Search
+            | InputKind::Url
+            | InputKind::Tel
+            | InputKind::Email
+            | InputKind::Password
+            | InputKind::Date
+            | InputKind::Month
+            | InputKind::Week
+            | InputKind::Time
+            | InputKind::DatetimeLocal
+            | InputKind::Number
+    )
+}
+
+/// Whether pressing Enter in `node` participates in HTML §4.10.21.2 implicit
+/// form submission (covers `email`/`number`/date-time types where
+/// `selection_applies` is false as well as plain text controls).
+pub(crate) fn can_implicit_submit_on_enter<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
+    cx.input_kind(node).is_some_and(blocks_implicit_submission)
+}
+
+/// HTML §4.10.21.2 implicit form submission on Enter inside `input`.
+pub(crate) fn implicit_submit<H: ScriptHost>(host: &mut H, input: &NodeRoot) {
+    enum Action {
+        None,
+        ClickDefault(NodeRoot),
+        SubmitForm(NodeRoot),
+    }
+    let action = host.read(|cx| {
+        let node = input.get(cx.gc);
+        if !cx.input_kind(node).is_some_and(blocks_implicit_submission) {
+            return Action::None;
+        }
+        let Some(form) = cx.form_owner(node) else {
+            return Action::None;
+        };
+        if let Some(default_button) = cx.default_button(form) {
+            if cx.is_disabled_form_control(default_button) {
+                return Action::None;
+            }
+            return Action::ClickDefault(cx.root(default_button));
+        }
+        let blocking_count = cx
+            .form_listed_element_nodes(form)
+            .into_iter()
+            .filter(|&el| cx.input_kind(el).is_some_and(blocks_implicit_submission))
+            .take(2)
+            .count();
+        if blocking_count == 1 {
+            Action::SubmitForm(cx.root(form))
+        } else {
+            Action::None
+        }
+    });
+    match action {
+        Action::None => {}
+        Action::ClickDefault(button) => {
+            crate::activation::simulated_click(host, &button, true, 0);
+        }
+        Action::SubmitForm(form) => {
+            submit_form(host, &form, None, false, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form_data::SerializedValue;
+
+    #[test]
+    fn pick_encoding_parses_accept_charset_and_maps_output_encoding() {
+        assert_eq!(
+            pick_encoding_for_form(Some("bogus  iso-8859-1\tshift_jis"), encoding_rs::UTF_8),
+            encoding_rs::WINDOWS_1252
+        );
+        // Comma is not ASCII whitespace per HTML spec.
+        assert_eq!(
+            pick_encoding_for_form(Some("iso-8859-1, shift_jis"), encoding_rs::UTF_8),
+            encoding_rs::SHIFT_JIS
+        );
+        // UTF-16 and replacement map to UTF-8 via `output_encoding`.
+        assert_eq!(
+            pick_encoding_for_form(Some("UTF-16"), encoding_rs::SHIFT_JIS),
+            encoding_rs::UTF_8
+        );
+        assert_eq!(
+            pick_encoding_for_form(Some("iso-2022-kr"), encoding_rs::SHIFT_JIS),
+            encoding_rs::UTF_8
+        );
+        assert_eq!(
+            pick_encoding_for_form(None, encoding_rs::UTF_16LE),
+            encoding_rs::UTF_8
+        );
+        assert_eq!(
+            pick_encoding_for_form(Some("invalid-only"), encoding_rs::EUC_JP),
+            encoding_rs::EUC_JP
+        );
+    }
+
+    #[test]
+    fn mutate_action_url_preserves_encoded_bytes_and_fragment() {
+        let mut url = Url::parse("https://example.test/search?old=1#sec").unwrap();
+        let entries = vec![
+            (
+                "q".to_owned(),
+                SerializedValue::String("あ🌟 'a*b".to_owned()),
+            ),
+            ("k".to_owned(), SerializedValue::String("v".to_owned())),
+        ];
+        mutate_action_url(&mut url, &entries, encoding_rs::ISO_2022_JP);
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/search?q=%1B%24B%24%22%1B%28B%26%23127775%3B+%27a*b&k=v#sec"
+        );
+
+        let mut empty = Url::parse("https://example.test/path?old=1#frag").unwrap();
+        mutate_action_url(&mut empty, &[], encoding_rs::UTF_8);
+        assert_eq!(empty.as_str(), "https://example.test/path?#frag");
+    }
 }

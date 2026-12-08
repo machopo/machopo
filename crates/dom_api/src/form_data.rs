@@ -72,14 +72,14 @@ pub(crate) fn construct<H: ScriptHost>(
             Ok(())
         })?;
     }
-    construct_entry_list(host, &form, submitter.as_ref(), (0, 0), encoding_rs::UTF_8).ok_or_else(
-        || {
-            ApiError::Dom(DomException {
-                name: ExceptionName::InvalidState,
-                message: "Failed to construct 'FormData': FormData is already being constructed for this form.".to_owned(),
-            })
-        },
-    )
+    construct_entry_list(host, &form, submitter.as_ref(), encoding_rs::UTF_8).ok_or_else(|| {
+        ApiError::Dom(DomException {
+            name: ExceptionName::InvalidState,
+            message:
+                "Failed to construct 'FormData': FormData is already being constructed for this form."
+                    .to_owned(),
+        })
+    })
 }
 
 /// HTML's "construct the entry list" (Blink's `HTMLFormElement::ConstructEntryList`).
@@ -94,7 +94,6 @@ pub(crate) fn construct_entry_list<H: ScriptHost>(
     host: &mut H,
     form: &NodeRoot,
     submitter: Option<&NodeRoot>,
-    image_coords: (i32, i32),
     encoding: &'static Encoding,
 ) -> Option<Persistent<FormData>> {
     let out_encoding = dom::encoding::output_encoding(encoding);
@@ -108,7 +107,7 @@ pub(crate) fn construct_entry_list<H: ScriptHost>(
         cx.set_form_constructing_entry_list(form_node, true);
         let temp = cx.create_form_data();
         let sub_node = submitter.map(|s| s.get(cx.gc));
-        populate_entry_list(cx, form_node, sub_node, image_coords, out_encoding, temp);
+        populate_entry_list(cx, form_node, sub_node, out_encoding, temp);
 
         let window = cx.target_window(dom::TargetRef::Node(form_node));
         let event = cx.create_event(
@@ -206,7 +205,6 @@ fn populate_entry_list<'gc>(
     cx: &ApiCx<'_, 'gc>,
     form: NodeRef<'gc>,
     submitter: Option<NodeRef<'gc>>,
-    image_coords: (i32, i32),
     out_encoding: &'static Encoding,
     form_data: Gc<'gc, FormData>,
 ) {
@@ -244,7 +242,7 @@ fn populate_entry_list<'gc>(
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("{s}."))
                     .unwrap_or_default();
-                let (x, y) = image_coords;
+                let (x, y) = cx.input_selected_coordinate(field);
                 append_control_string(cx, form_data, &format!("{prefix}x"), &x.to_string());
                 append_control_string(cx, form_data, &format!("{prefix}y"), &y.to_string());
                 continue;
@@ -664,10 +662,6 @@ fn push_urlencoded_bytes(out: &mut String, bytes: &[u8]) {
 /// HTML / URL Standard's `application/x-www-form-urlencoded` serializer using
 /// `encoding` (mapped via `output_encoding` with HTML numeric character
 /// references for unmappable code points).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by unit tests now and form submission next")
-)]
 pub(crate) fn serialize_urlencoded(
     entries: &[(String, SerializedValue)],
     encoding: &'static Encoding,

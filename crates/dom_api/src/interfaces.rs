@@ -43,9 +43,10 @@ use crate::typed::{
     Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback, Rest,
     RoundRectRadii, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember,
     SignalObject, Slottables, StaticRangeInitArg, StorageAreaObject, StorageEventObject,
-    StringOrNumber, StringPairs, Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler,
-    TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
-    ViewObject, WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    StringOrNumber, StringPairs, Strings, SubmitEventObject, SubmitterObject, TargetObject,
+    TextEventObject, TimelineArg, TimerHandler, TransitionEventObject, U16Default302,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, WakeLockSentinelObject,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -3455,6 +3456,10 @@ crate::declare! {
         method indexedGetter(index: u32) -> Option<Element> = forms::item;
         #[named(getter)]
         method namedGetter(name: DomString) -> Option<RadioNodeListOrElement> = forms::named_item;
+        #[calls_script]
+        method submit() = forms::submit;
+        #[calls_script]
+        method requestSubmit(submitter?: Option<HTMLElement>) = forms::request_submit;
         #[ce_reactions]
         #[calls_script]
         method reset() = forms::reset;
@@ -5542,5 +5547,19 @@ crate::declare! {
             form_data::set_blob;
         #[pairs]
         method iterableEntry(index: u32) -> FormDataEntryValues = form_data::pair;
+    }
+
+    dictionary SubmitEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        submitter: Option<SubmitterObject<T::Node>> = None,
+    }
+
+    interface SubmitEvent : Event [type = SubmitEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: SubmitEventInit) =
+            forms::construct_submit_event;
+        attribute submitter: Option<HTMLElement>, get = forms::submit_event_submitter;
     }
 }

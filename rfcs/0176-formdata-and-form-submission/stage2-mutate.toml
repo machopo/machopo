@@ -1,0 +1,111 @@
+# Stage 2 mutation test spec for RFC 0176 (SubmitEvent, form.submit(),
+# form.requestSubmit(), HTML GET submission, planned navigation, button click
+# activation + <input type=image> coordinates, and Enter implicit submission).
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_submission::"]
+timeout = 480
+
+[[mutant]]
+name = "pick_encoding_for_form skips output_encoding mapping"
+file = "crates/dom_api/src/forms.rs"
+from = '''return dom::encoding::output_encoding(enc);'''
+to = '''return enc;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "forms::"]
+
+[[mutant]]
+name = "mutate_action_url drops empty query string instead of keeping ?"
+file = "crates/dom_api/src/forms.rs"
+from = '''url.set_query(Some(&query));'''
+to = '''url.set_query((!query.is_empty()).then_some(query.as_str()));'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "forms::"]
+
+[[mutant]]
+name = "form_can_submit ignores SandboxFlags::FORMS"
+file = "crates/dom_api/src/forms.rs"
+from = '''!SandboxFlags::from_bits(cx.sandbox_flags(document)).contains(SandboxFlags::FORMS)'''
+to = '''true'''
+
+[[mutant]]
+name = "form_can_submit allows disconnected form submission"
+file = "crates/dom_api/src/forms.rs"
+from = '''if !cx.is_connected(form) {
+        return false;
+    }'''
+to = '''if false && !cx.is_connected(form) {
+        return false;
+    }'''
+
+[[mutant]]
+name = "firing_submission_events reentrancy guard disabled"
+file = "crates/dom_api/src/forms.rs"
+from = '''submitted_from_submit_method || !cx.form_firing_submission_events(form_node)'''
+to = '''true'''
+
+[[mutant]]
+name = "form.submit() blocked by firing_submission_events"
+file = "crates/dom_api/src/forms.rs"
+from = '''submitted_from_submit_method || !cx.form_firing_submission_events(form_node)'''
+to = '''!cx.form_firing_submission_events(form_node)'''
+
+[[mutant]]
+name = "firing_submission_events not cleared after dispatch"
+file = "crates/dom_api/src/forms.rs"
+from = '''cx.set_form_firing_submission_events(form_node, false);'''
+to = '''cx.set_form_firing_submission_events(form_node, true);'''
+
+[[mutant]]
+name = "replace_before_load checks chosen_doc instead of form node document"
+file = "crates/dom_api/src/forms.rs"
+from = '''let replace_before_load = !trusted && !cx.is_completely_loaded(document);'''
+to = '''let replace_before_load = !trusted && matches!(chosen, Some(crate::hyperlink::Chosen::Document(d)) if !cx.is_completely_loaded(d));'''
+
+[[mutant]]
+name = "rel=noreferrer does not force NoReferrer policy"
+file = "crates/dom_api/src/forms.rs"
+from = '''let referrer_policy = if noreferrer {
+            dom::ReferrerPolicy::NoReferrer
+        } else {
+            dom::ReferrerPolicy::Default
+        };'''
+to = '''let referrer_policy = dom::ReferrerPolicy::Default;'''
+
+[[mutant]]
+name = "image button selected coordinate not restored after submission"
+file = "crates/dom_api/src/activation.rs"
+from = '''cx.set_input_selected_coordinate(element.get(cx.gc), prev);'''
+to = '''let _ = prev;'''
+
+[[mutant]]
+name = "simulated image.click() leaks layout coordinate instead of (0, 0)"
+file = "crates/dom_api/src/activation.rs"
+from = '''if is_simulated {
+        return (0, 0);
+    }'''
+to = '''if false && is_simulated {
+        return (0, 0);
+    }'''
+
+[[mutant]]
+name = "implicit_submit ignores disabled default button"
+file = "crates/dom_api/src/forms.rs"
+from = '''if cx.is_disabled_form_control(default_button) {
+                return Action::None;
+            }'''
+to = '''if false && cx.is_disabled_form_control(default_button) {
+                return Action::None;
+            }'''
+
+[[mutant]]
+name = "implicit_submit submits with multiple blocking inputs"
+file = "crates/dom_api/src/forms.rs"
+from = '''if blocking_count == 1 {'''
+to = '''if blocking_count >= 1 {'''
+
+[[mutant]]
+name = "planned navigation generation guard ignored"
+file = "crates/dom/src/form.rs"
+from = '''if association.planned_navigation_generation.get() != generation {
+            return None;
+        }'''
+to = '''if false && association.planned_navigation_generation.get() != generation {
+            return None;
+        }'''

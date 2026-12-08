@@ -1965,6 +1965,22 @@ pub struct SignalObject<N>(pub N);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormDataObject<N>(pub N);
 
+/// A dictionary's `submitter` (`SubmitEventInit`': `HTMLElement?`, null by
+/// default) as the front end took it: a `Node`'s wrapper (`FrontTypes::Node`),
+/// checked to be an `HTMLElement` inside the constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitterObject<N>(pub N);
+
+impl<F: DictFront> DictHandle<F> for Option<SubmitterObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_nullable_object::<dom::Node>(dict, member, "HTMLElement")?
+                .map(SubmitterObject),
+        ))
+    }
+}
+
 /// An init dictionary's `view` (`Window?`, null by default) as the front
 /// end took it: a window's wrapper (`FrontTypes::Node`), which the
 /// member's function has the front end make the DOM's
@@ -5720,6 +5736,29 @@ impl ObjectType for FormDataEventObject {
     }
 }
 
+/// `SubmitEvent`'s objects: events with its data.
+pub struct SubmitEventObject;
+
+impl ObjectType for SubmitEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.submit_event_data(event).is_some(),
+            "the front end's checks: `this` is a SubmitEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `StorageEvent`'s objects: events with its data.
 pub struct StorageEventObject;
 
@@ -8040,6 +8079,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("PopStateEvent") }
             } else if cx.form_data_event_data(event).is_some() {
                 const { crate::declare::interface_index("FormDataEvent") }
+            } else if cx.submit_event_data(event).is_some() {
+                const { crate::declare::interface_index("SubmitEvent") }
             } else if cx.progress_event_data(event).is_some() {
                 const { crate::declare::interface_index("ProgressEvent") }
             } else if cx.hash_change_event_data(event).is_some() {

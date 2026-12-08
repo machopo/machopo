@@ -146,6 +146,35 @@ pub fn disabled_walks() -> u64 {
     DISABLED_WALKS.get()
 }
 
+/// Where a form's planned navigation lands (`FormAssociation::planned_navigation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedFormTarget {
+    /// An existing local document stored in `planned_target_document`.
+    Document,
+    /// An existing remote window stored in `planned_target_remote`.
+    Remote,
+    /// A new window opened when the planned navigation task executes (so a
+    /// superseded submission never spawns an extra popup tab).
+    NewWindow {
+        name: String,
+        noopener: bool,
+        user_gesture: bool,
+        base_url: Option<String>,
+    },
+}
+
+/// Payload queued by HTML's "plan to navigate" for a `<form>` element
+/// (Blink's `ScheduledFormSubmission`). GC-managed frame references live as
+/// direct `Member<...>` fields on `FormAssociation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFormNavigation {
+    pub url: String,
+    pub replace: bool,
+    pub referrer_policy: crate::ReferrerPolicy,
+    pub noreferrer: bool,
+    pub target: PlannedFormTarget,
+}
+
 /// A listed element's, a labelable element's or a form's (its data's
 /// `form`, made at the first).
 #[derive(GcObject)]
@@ -185,6 +214,22 @@ pub struct FormAssociation {
     /// A form's: HTML's constructing entry list flag (prevents re-entrant
     /// `new FormData(form)` or form submission inside a `formdata` listener).
     constructing_entry_list: Cell<bool>,
+    /// A form's: HTML's firing submission events flag (prevents re-entrant
+    /// non-`submit()` form submission while a `submit` event is firing).
+    firing_submission_events: Cell<bool>,
+    /// Monotonic counter identifying the active planned navigation task for
+    /// this `<form>`; incremented whenever a new submission supersedes an old
+    /// one so stale `ElementTaskKind::FormNavigation` tasks are skipped.
+    planned_navigation_generation: Cell<u64>,
+    /// Non-GC payload of this `<form>`'s pending planned navigation (`Cell`,
+    /// zero heap allocation when `None`).
+    planned_navigation: LocalExternal<Cell<Option<Box<PlannedFormNavigation>>>>,
+    /// Source document that initiated `planned_navigation`.
+    planned_source_document: Member<Node>,
+    /// Target local document for `PlannedFormTarget::Document`.
+    planned_target_document: Member<Node>,
+    /// Target remote window for `PlannedFormTarget::Remote`.
+    planned_target_remote: Member<crate::RemoteWindow>,
     /// A select's: its popup is open (`select`; Blink's
     /// `popup_is_visible_`).
     pub(crate) popup_open: Cell<bool>,
@@ -322,6 +367,12 @@ impl<'gc> Cx<'_, 'gc> {
                 list_box: None,
                 locked_for_reset: Cell::new(false),
                 constructing_entry_list: Cell::new(false),
+                firing_submission_events: Cell::new(false),
+                planned_navigation_generation: Cell::new(0),
+                planned_navigation: LocalExternal::new(Cell::new(None)),
+                planned_source_document: None,
+                planned_target_document: None,
+                planned_target_remote: None,
                 default_button: None,
                 past_names: None,
             },
@@ -409,7 +460,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `form`'s default button, as last found.
-    pub(crate) fn default_button(&self, form: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+    pub fn default_button(&self, form: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.association(form)?.default_button.get(self.gc)
     }
 
@@ -1167,6 +1218,82 @@ impl<'gc> Cx<'_, 'gc> {
         self.association_or_new(form)
             .constructing_entry_list
             .set(constructing);
+    }
+
+    /// Whether `form` is currently executing HTML's "firing submission events".
+    pub fn form_firing_submission_events(&self, form: NodeRef<'gc>) -> bool {
+        self.association(form)
+            .is_some_and(|association| association.firing_submission_events.get())
+    }
+
+    pub fn set_form_firing_submission_events(&self, form: NodeRef<'gc>, firing: bool) {
+        self.association_or_new(form)
+            .firing_submission_events
+            .set(firing);
+    }
+
+    /// Replaces `form`'s pending planned navigation, returning the generation
+    /// number to store in `ElementTaskKind::FormNavigation`.
+    pub fn set_form_planned_navigation(
+        &self,
+        form: NodeRef<'gc>,
+        source_document: NodeRef<'gc>,
+        target_document: Option<NodeRef<'gc>>,
+        target_remote: Option<Gc<'gc, crate::RemoteWindow>>,
+        plan: PlannedFormNavigation,
+    ) -> u64 {
+        let association = self.association_or_new(form);
+        let generation = association
+            .planned_navigation_generation
+            .get()
+            .wrapping_add(1);
+        association.planned_navigation_generation.set(generation);
+        association
+            .into_ref()
+            .planned_navigation
+            .get()
+            .set(Some(Box::new(plan)));
+        association
+            .planned_source_document
+            .set(self.gc, Some(source_document));
+        association
+            .planned_target_document
+            .set(self.gc, target_document);
+        association
+            .planned_target_remote
+            .set(self.gc, target_remote);
+        generation
+    }
+
+    /// Takes `form`'s pending planned navigation if its generation still
+    /// matches `generation`; otherwise returns `None` (superseded by a newer
+    /// submission of the same `<form>`).
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal return grouping the non-GC plan with its GC-traced frame members"
+    )]
+    pub fn take_form_planned_navigation(
+        &self,
+        form: NodeRef<'gc>,
+        generation: u64,
+    ) -> Option<(
+        PlannedFormNavigation,
+        NodeRef<'gc>,
+        Option<NodeRef<'gc>>,
+        Option<Gc<'gc, crate::RemoteWindow>>,
+    )> {
+        let association = self.association(form)?;
+        if association.planned_navigation_generation.get() != generation {
+            return None;
+        }
+        let plan = association.into_ref().planned_navigation.get().take()?;
+        let source = association.planned_source_document.get(self.gc);
+        let target_doc = association.planned_target_document.get(self.gc);
+        let target_remote = association.planned_target_remote.get(self.gc);
+        association.planned_source_document.set(self.gc, None);
+        association.planned_target_document.set(self.gc, None);
+        association.planned_target_remote.set(self.gc, None);
+        Some((*plan, source?, target_doc, target_remote))
     }
 
     /// `RadioNodeList`'s `value`: the first of its radio buttons that is

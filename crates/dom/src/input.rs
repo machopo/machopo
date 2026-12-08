@@ -193,6 +193,9 @@ pub struct InputType {
     /// it began in, the half the pointer is in now).
     spin_press: Cell<u64>,
     spin_halves: Cell<[u8; 2]>,
+    /// Selected coordinate for `<input type=image>` click activation (Blink's
+    /// `ImageInputType::click_location_`), reset to `[0, 0]` afterward.
+    selected_coordinate: Cell<[i32; 2]>,
 }
 
 /// A number's spin button's press, as the user holds it (Blink's
@@ -255,6 +258,7 @@ impl<'gc> Cx<'_, 'gc> {
                 before_edit: LocalExternal::new(Cell::new(None)),
                 spin_press: Cell::new(0),
                 spin_halves: Cell::new([0, 0]),
+                selected_coordinate: Cell::new([0, 0]),
             },
         );
         self.element_data(element).input.set(self.gc, Some(input));
@@ -266,6 +270,22 @@ impl<'gc> Cx<'_, 'gc> {
             return None;
         }
         self.existing_element_data(element)?.input.get(self.gc)
+    }
+
+    /// Selected `(x, y)` CSS px coordinate for `<input type=image>` activation
+    /// (`(0, 0)` outside an image button click or for non-`<input>` nodes).
+    pub fn input_selected_coordinate(&self, element: NodeRef<'gc>) -> (i32, i32) {
+        self.input(element).map_or((0, 0), |input| {
+            let [x, y] = input.selected_coordinate.get();
+            (x, y)
+        })
+    }
+
+    /// Stores the selected `(x, y)` coordinate on an `<input>` element.
+    pub fn set_input_selected_coordinate(&self, element: NodeRef<'gc>, coords: (i32, i32)) {
+        if let Some(input) = self.input(element) {
+            input.selected_coordinate.set([coords.0, coords.1]);
+        }
     }
 
     /// `element`'s type, if it is an HTML `<input>`.

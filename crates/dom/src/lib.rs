@@ -173,7 +173,8 @@ pub use file_reader::{
 };
 pub use flat::FlatChildren;
 pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, form_walks};
-pub use form_data::{FormData, FormDataEntry, FormDataEventData, FormDataValue};
+pub use form::{PlannedFormNavigation, PlannedFormTarget};
+pub use form_data::{FormData, FormDataEntry, FormDataEventData, FormDataValue, SubmitEventData};
 pub use frame::FocusedFrameState;
 pub use frame::{
     BlobUrlRequest, DocumentLoader, ElementChange, FrameNavigation, FrameOwnerChange,

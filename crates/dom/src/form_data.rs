@@ -8,7 +8,7 @@
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
-use crate::{Blob, Cx, DomString, Event, sites};
+use crate::{Blob, Cx, DomString, Event, Node, NodeRef, sites};
 
 /// One entry in a `FormData`'s entry list: `file` is `Some` for a `File`
 /// entry (a `dom::Blob` with `FileInfo`), otherwise `text` holds the string
@@ -32,6 +32,12 @@ pub struct FormData {
 #[derive(GcObject)]
 pub struct FormDataEventData {
     form_data: Member<FormData>,
+}
+
+/// HTML's `SubmitEvent` payload stored in `Event::data`.
+#[derive(GcObject)]
+pub struct SubmitEventData {
+    submitter: Member<Node>,
 }
 
 /// An entry value read from or written to a [`FormData`].
@@ -289,5 +295,20 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn form_data_event_data(&self, event: Gc<'gc, Event>) -> Option<Gc<'gc, FormData>> {
         let data = event.data.get(self.gc)?.downcast::<FormDataEventData>()?;
         data.form_data.get(self.gc)
+    }
+
+    /// Attaches `SubmitEvent` payload (`submitter`) to `event`.
+    pub fn set_submit_event_data(&self, event: Gc<'gc, Event>, submitter: Option<NodeRef<'gc>>) {
+        let data = self
+            .gc
+            .alloc_in(&sites::OTHER, SubmitEventDataInit { submitter });
+        event.data.set(self.gc, Some(data.erase()));
+    }
+
+    /// Returns `Some(submitter)` if `event` is a `SubmitEvent`, or `None` for
+    /// any other event.
+    pub fn submit_event_data(&self, event: Gc<'gc, Event>) -> Option<Option<NodeRef<'gc>>> {
+        let data = event.data.get(self.gc)?.downcast::<SubmitEventData>()?;
+        Some(data.submitter.get(self.gc))
     }
 }
