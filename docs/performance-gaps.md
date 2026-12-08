@@ -150,7 +150,32 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 - **所以「各類」的 JS +60 ms 是高估**。那張表的 Chrome 一側是 Fedora 的比例乘上 Chrome for Testing 的時間，等於假設 Google 的 build 讓每一類都快同樣的倍數；JIT 的程式和 builtin 其實沒有變快，變快的是 C++。JS 一類真正的差是上面的 3 到 15 ms，加上 V8 的 C++ runtime 那一部分（上限是 Google 的 build 在約 92 ms 上能省的，沒有直接量到）；表上算給 JS 的其餘部分，實際在 C++ 那幾類（DOM、GC、bindings…），它們真正的差比表上大。合計的差是直接量的，不受影響。
 - 試過替 V8 的 builtin 加 profile（照 Chrome 的 builtins PGO：Google 照 V8 版本公開的 profile，在沒開 sandbox 的 build 上對得上 905 個 builtin 裡的 703 個，把對不上的濾掉之後交給 `mksnapshot`）：20 個 suite 合計 760.2 → 755.0 ms，幾何平均 −0.3%，沒有一個 suite 兩邊的範圍分得開，沒有採用。
 
+## paint 照階段分
+
+**（2026-12-08，對沒有 PGO 的 Chromium 158，各用自己的時間）照階段算（一個階段底下的樣本都算它的，連同它呼叫的配置和複製）兩邊差不多，約 65 對 58 ms；machopo 的 pre-paint 少一半，多的是 scroll hit test 的區域、分 layer 和記錄 display item。**
+
+| 階段（ms） | machopo | Chromium |
+| --- | ---: | ---: |
+| pre-paint（Chromium 連同它之前更新 `PaintLayer` 旗標的那一步 11.1） | 7.1 | 24.5 |
+| 記錄 display item（`PaintController::paint` 對 `LocalFrameView::PaintTree`） | 26.3 | 20.4 |
+| 分 layer、raster invalidation（`PaintArtifactCompositor` 的 update） | 13.2 | 7.7 |
+| scroll hit test 和 frame 歸屬的區域 | 10.9 | 0.5（在上一列裡） |
+| 一個 frame 裡的其他 | 2.6 | 4.4 |
+| `elementFromPoint` 要的 pre-paint 和 hit test | 5.0 | 1.6（它在這裡還做了 18.5 的 style 和 layout） |
+
+- **區域的那 10.9 ms** 是 `main_thread_scroll_hit_test_region`（8.9）和 `frame_attribution_region`（2.0），每次 paint 之後整份重算，集中在 TodoMVC-WebComponents（3.0）和 TodoMVC-Vue（2.2）。原因是 layer 太多，不是演算法：這兩頁每個 todo 項目裡有一個 `overflow: hidden`、內容溢出的小盒子，machopo 讓有東西可捲的容器都成為 layer，一頁就有一百個（實際印出來的：TodoMVC-WebComponents 的 205 個 scroll node 裡 102 個是 layer、517 個 hit test chunk），`covered_scrollers` 對每個是 layer 的容器走它之後的每個 chunk。Chromium、WebKit 和 Firefox 都只讓使用者捲得動的容器走 compositor 的捲動（Blink 的 `ComputeNeedsCompositedScrolling`、WebKit 的 `computeHasCompositedScrollableOverflow`、Firefox 的 `WantAsyncScroll`）。把規則暫時換成那樣量過：四個 suite 的 trace 上這一趟從 6.4 降到 0.1 ms，paint 整個階段從 20.5 降到 12～15 ms。另外 Blink 的區域是每個 layer 走一遍自己的 chunk（`LayerPropertiesUpdater::Update`），「有沒有被蓋住」在 compositor thread 收到捲動時才判斷（`InputHandler::IsInitialScrollHitTestReliable`），不在 main thread 預先算。
+- **分 layer 的 13.2 ms**：有變的 layer 整份重建 display list（`chunks_to_display_list` 4.6，其中建 R-tree 1.7）、raster invalidation 記每個 item 的範圍（`PaintedLayer::painted` 3.6、`invalidation` 1.1）、丟掉上一次的 1.1。從快取整塊搬來的 chunk 兩邊都不逐項比（Blink 的 `is_moved_from_cached_subsequence`）。
+- **記錄的 26.3 ms** 分散：`Painter::text_run` 2.5、`background` 2.2、`memmove` 2.1、`stacking_context` 1.9、`PaintCache::moved` 1.3、`stacking_children::collect` 1.2，配置和釋放約 2，另外有 2.2 是丟掉上一次的 fragment（layout 的物件，在這裡釋放）。
+
 ## GC
+
+**2026-12-08 重新取樣（對沒有 PGO 的 Chromium 158，各用自己的時間）是 26.5 對 19.7 ms；回收本身持平，差的是算在這一類的 DOM 配置。** 這一段以下是更早的。
+
+- **取樣照樣本最裡面的函式分**（main thread、計時區間，ms）：V8 的 scavenge 7.8 對 6.2，V8 的其他 4.2 對 4.5，V8 的 marking 和 mark-compact 1.3 對 2.5，traced 和 global handle 1.2 對 0.8；DOM heap 這一側 machopo 是配置 7.4（`alloc_at` 配文字節點的資料 2.2、元素的資料 1.7、屬性的清單 1.3、`<input>` 的狀態 0.5）、wrapper 的建立和拆開 2.4、elise 的 marking 和 sweep 2.2，Chromium 的 cppgc 合計 5.6（它的配置 inline 在 Blink 裡、算在 DOM）。差距集中在 TodoMVC-jQuery（9.8 對 4.3）。
+- **V8 自己的紀錄**（`--trace-gc-nvp`，每個 suite 一頁、5 個 iteration，整頁從載入算起，每個 iteration、20 個 suite 合計）：scavenge machopo 48.2 次、停頓合計 33.8 ms，Chromium 75.4 次、36.2 ms；machopo 每次比較長（675 對 459 µs）、次數比較少，因為新生代長得比較大（最常見的 semi-space 是 4 MiB，Chromium 是 2 MiB）。新生代配置的量一樣（204 對 198 MB），machopo 活過 scavenge 的比較多：複製 31.8 對 25.4 MB，升到老生代 25.0 對 20.0 MB。Chromium 的 75.4 次裡有 10.4 次是 iframe 移除之後 V8 自己排的（`idle context disposal`：embedder 呼叫 `ContextDisposedNotification` 時 V8 貼一個做 scavenge 的 task），落在兩個 iteration 之間；machopo 不呼叫它。
+- **多活下來的是建 realm 留下的垃圾**：一個空的 iframe，machopo 在新生代配置約 440 KB、其中約 300 KB 活過 scavenge 再升到老生代，Chromium 配置約 190 KB、活下來 5 KB（另外有約 200 KB 一開始就在老生代）。活著的 realm 本身 machopo 比較小（V8 的物件 142 對 206 KB）。多出來的是 descriptor array：`v8::Context::New` 把 global 的 template 先實體化成一個暫時的一般物件（`Genesis::ConfigureApiObject`），每加一個 accessor 換一次 map，再把屬性搬到 global 上；每個 realm 留下約 360 KB 死掉的 descriptor array，被還沒回收的舊 map（在老生代）指著，所以活過兩次 scavenge。Speedometer 每個 suite 的每個 iteration 建一個 iframe，20 個合計和上面多複製的量相當（每個 iteration 多 11 MB，兩成）；換成時間估計是計時區間裡 1 到 2 ms（沒有另外量）。建一個空的 iframe 再移除 machopo 0.61 ms（建 realm 佔約八成）、Chromium 1.70 ms，時間本身不是差距。
+- **full GC machopo 比較多**（每個 iteration 1.4 對 0.6 次，停頓 3.8 對 1.5 ms，一半在 TodoMVC-jQuery）：這樣量時每個 suite 的頁都不到 7 秒，Chromium 整段都在 V8 的 loading 狀態（用量超過上限一個 margin 才開始 marking：它開始 full GC 時的用量是 101 到 115 MB，上限是 64 MiB 的 1.5 倍），machopo 不呼叫 `SetIsLoading`。jQuery 的第一次 full GC 之後 machopo 的上限降到 20 MB，71 ms 之後又做一次、只收回四分之一（停頓 4.3 ms）；Chromium 那時的上限是 55 MB（它的 V8 比較新，這個差別沒有查原因）。
+- **字串快取的 weak handle**：machopo 每次 scavenge 有約 330 個年輕的 weak `v8::Global` 死掉（`scavenge.weak_global_handles.process` 每次 68 對 40 µs），Chromium 是 0：Blink 的字串是 external string，V8 直接配置在老生代，快取的 weak handle 不年輕。
 
 **2026-12-05 的取樣是 43 對 16 ms（2026-11-10 是 28 對 16）**：machopo 的 43 ms 裡，V8 的 scavenge 18 ms（Chrome 7），DOM heap 的配置約 12 ms（和 11 月差不多：`alloc_at` 配屬性和文字節點、elise 的 `Inner::allocate`；Chrome 的 cppgc 配置算在 DOM，不是差距）；TodoMVC-jQuery 一個 suite 14 對 4 ms。多出來的 scavenge 是 V8 預先做的那一種：新生代用到 80% 時 V8 貼一個 task（`MinorGCJob`，貼到 `kUserVisible` 的 task runner），量的時候 machopo 把它當一般的 task 照順序跑，落在 runner 計時的區間裡（一個 test 是一個 animation frame 加它設的 0 ms timer，task 排在 timer 前面）；Chrome 的 scheduler 把這一級排在其他到期的 task 之後，落在兩個 test 之間。同一天從 Speedometer 的 trace 數 main thread 的 `MinorGC`（各 10 個 iteration，每個 iteration、20 個 suite 合計）：計時區間裡 task 觸發的 machopo 9.1 次、14.4 ms，Chrome 0 次（它的 21.5 次都在兩個 test 之間）；配置觸發的兩邊差不多（16.2 次、11.3 ms 對 21.8 次、11.4 ms）。取樣裡 machopo 的 scavenge 有 53% 在這個 task 底下。**之後 machopo 的 scheduler 照 V8 的優先權排**（`architecture.md` 的「Event loop：加新的工作時要跟著改的地方」）：這一類 task 在其他到期的 task 之後才跑。同一天改了之後重量：計時區間裡 task 觸發的 scavenge 是 0 次（每個 iteration 11.2 次、18.3 ms 在兩個 test 之間），配置觸發的不變（16.6 次、10.5 ms）；取樣的 GC 從 43 變成 33 ms（Chrome 16），少的就是 task 底下的那 10.5 ms；和改之前的版本輪流各跑 5 次，20 個 suite 的中位數合計 944.2 變成 923.8 ms（−2.2%，幾何平均 −2.3%，19 個 suite 變快）。上面「各類」和「每個 suite」的表是改之前的。剩下的 33 ms 照樣本最裡面的函式分：DOM heap 的配置 9.9 ms（`alloc_at` 連物件的初始化 7.1、elise 的 `Inner::allocate` 2.8；Chrome 的算在 DOM）、`bindings` 的 wrapper（`unified_heap` 的 `instantiate` 和 `unwrap_object`）2.7 ms、elise 的 barrier、marking 和 sweep 4.0 ms、V8 16.1 ms（其中 scavenge 8.5）；Chrome 的 16 ms 是 scavenge 7.0 和其他（cppgc、V8 的 marking）9.0。差的 17 ms 有 12 ms 在 TodoMVC-jQuery 一個 suite（16.2 對 4.1 ms）；其他 19 個 suite 合計 16.5 對 12.0 ms，扣掉配置和 wrapper 是 11.0 對 12.0。scavenge 每一次也比 Chrome 長（平行的那一段每個 iteration 17.6 對 7.1 ms，重設 traced handle 2.6 對 0.9 ms），這個沒有動。這一節以下是 2026-11-10 的。
 
