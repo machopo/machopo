@@ -1474,6 +1474,18 @@ pub trait Front: DictFront {
         let _ = bytes;
         unreachable!("a front end binding `TextEncoder.encode` returns a Uint8Array")
     }
+    /// A nullable `FormDataEntryValue` (`File`, `USVString`, or `null`).
+    fn finish_form_data_value(&mut self, value: Option<PendingFormDataValue>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = value;
+        unreachable!("a front end binding `FormData.get` returns a FormDataEntryValue")
+    }
+    /// A sequence of `FormDataEntryValue`s (`FormData.getAll` and pair iteration).
+    fn finish_form_data_values(&mut self, values: Vec<PendingFormDataValue>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = values;
+        unreachable!("a front end binding `FormData` returns FormDataEntryValues")
+    }
     /// Writes `result.bytes` into the second argument (`Uint8Array` checked by
     /// `uint8_array_arg`) and returns `{ read, written }`.
     fn finish_encode_into(&mut self, result: EncodeIntoResult) {
@@ -1947,6 +1959,12 @@ pub struct AnyArg<A>(pub A);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignalObject<N>(pub N);
 
+/// A dictionary's `formData` (`FormDataEventInit`') as the front end took it:
+/// a `FormData`'s wrapper (`FrontTypes::Node`), made the DOM's by
+/// `OpFront::object`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormDataObject<N>(pub N);
+
 /// An init dictionary's `view` (`Window?`, null by default) as the front
 /// end took it: a window's wrapper (`FrontTypes::Node`), which the
 /// member's function has the front end make the DOM's
@@ -1994,15 +2012,16 @@ impl<F: DictFront> DictHandle<F> for Option<RelatedTarget<F::Node>> {
     }
 }
 
-/// `BodyInit` (`(Blob or BufferSource or URLSearchParams or USVString)`)
-/// as the front end took it: a string, a buffer's bytes (a copy, as the
-/// buffer was), or a blob's or a `URLSearchParams`' wrapper
-/// (`FrontTypes::Node`, made the DOM's by `OpFront::object`).
+/// `BodyInit` (`(Blob or BufferSource or FormData or URLSearchParams or
+/// USVString)`) as the front end took it: a string, a buffer's bytes (a copy,
+/// as the buffer was), or a blob's, a `FormData`'s, or a `URLSearchParams`'
+/// wrapper (`FrontTypes::Node`, made the DOM's by `OpFront::object`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyArg<N> {
     String(String),
     Bytes(Vec<u8>),
     Blob(N),
+    FormData(N),
     SearchParams(N),
 }
 
@@ -2855,6 +2874,14 @@ impl<'gc, T: HeapType> Root<'gc> for Gc<'gc, T> {
     }
 }
 
+impl<'gc, T: HeapType> Root<'gc> for Option<Gc<'gc, T>> {
+    type Rooted = Option<Persistent<T>>;
+
+    fn root(self, cx: &ApiCx<'_, 'gc>) -> Option<Persistent<T>> {
+        self.map(|value| Persistent::new(cx.gc, value))
+    }
+}
+
 impl<'gc> Root<'gc> for TargetRef<'gc> {
     type Rooted = TargetRoot;
 
@@ -2915,6 +2942,12 @@ impl<'gc> Unroot<'gc, Option<dom::DomWindow<'gc>>> for Option<DomWindowRoot> {
 impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Window>>> for Option<Persistent<dom::Window>> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Window>> {
         self.map(|window| window.get(cx.gc))
+    }
+}
+
+impl<'gc> Unroot<'gc, Gc<'gc, dom::FormData>> for Persistent<dom::FormData> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::FormData> {
+        self.get(cx.gc)
     }
 }
 
@@ -4526,6 +4559,16 @@ impl<F: DictFront> DictHandle<F> for Option<SignalObject<F::Node>> {
     }
 }
 
+impl<F: DictFront> DictHandle<F> for Option<FormDataObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(
+            front
+                .dict_object::<dom::FormData>(dict, member, "FormData")?
+                .map(|object| Some(FormDataObject(object))),
+        )
+    }
+}
+
 /// An `any` member: none if it is undefined (missing).
 impl<F: DictFront> DictHandle<F> for Option<AnyArg<F::Any>> {
     fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
@@ -5645,6 +5688,29 @@ impl ObjectType for PopStateEventObject {
         debug_assert!(
             cx.pop_state_event_data(event).is_some(),
             "the front end's checks: `this` is a PopStateEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
+/// `FormDataEvent`'s objects: events with its data.
+pub struct FormDataEventObject;
+
+impl ObjectType for FormDataEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.form_data_event_data(event).is_some(),
+            "the front end's checks: `this` is a FormDataEvent"
         );
         event
     }
@@ -6775,6 +6841,129 @@ impl ObjectType for dom::Blob {
     }
 }
 
+impl ObjectType for dom::FormData {
+    type Ref<'gc> = Gc<'gc, dom::FormData>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::FormData>(cx)
+            .expect("the front end's checks: `this` is a FormData")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::FormData(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::FormData>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::FormData>(cx, taken)
+    }
+}
+
+/// An optional non-nullable interface argument (`optional HTMLFormElement form`):
+/// omitted or `undefined` gives `None`; `null` or any wrong type throws
+/// `TypeError` (unlike `Option<I>`, which converts `null` to `None`).
+pub struct OptionalInterface<I>(PhantomData<I>);
+
+impl<I: Interface + ArgType> ArgType for OptionalInterface<I> {
+    const DESC: TypeDesc = TypeDesc::Node(I::NAME);
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<I::Taken<T>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<I::Param<'a, 'gc, T>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Self::Taken<F>> {
+        if front.is_undefined(index) {
+            return Some(None);
+        }
+        I::take(front, index).map(Some)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a Self::Taken<O>,
+        index: usize,
+    ) -> Result<Self::Param<'a, 'gc, O>, ApiError> {
+        taken
+            .as_ref()
+            .map(|value| I::param(op, cx, value, index))
+            .transpose()
+    }
+}
+
+/// One `FormDataEntryValue` (`File` or `USVString`) rooted to cross out of a
+/// DOM operation.
+pub enum PendingFormDataValue {
+    String(DomString),
+    File(ObjectRoot, usize),
+}
+
+fn root_form_data_value<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    value: dom::FormDataValue<'gc>,
+) -> PendingFormDataValue {
+    match value {
+        dom::FormDataValue::String(text) => PendingFormDataValue::String(text),
+        dom::FormDataValue::File(file) => {
+            let object = ObjectRef::Blob(file);
+            PendingFormDataValue::File(cx.root_object(object), interface_of(cx, object))
+        }
+    }
+}
+
+/// WebIDL's `FormDataEntryValue?` (`(File or USVString)?`) as a result.
+pub struct FormDataEntryValue;
+
+impl RetType for FormDataEntryValue {
+    const DESC: TypeDesc = TypeDesc::NullableUnion(&["File", "USVString"]);
+    type Ret<'gc> = Option<dom::FormDataValue<'gc>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<PendingFormDataValue>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Option<PendingFormDataValue> {
+        value.map(|entry| root_form_data_value(cx, entry))
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, pending: Option<PendingFormDataValue>) {
+        front.finish_form_data_value(pending);
+    }
+}
+
+/// WebIDL's `sequence<FormDataEntryValue>` (also used for `FormData`'s pair
+/// iterator step `[USVString, FormDataEntryValue]`).
+pub struct FormDataEntryValues;
+
+impl RetType for FormDataEntryValues {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Vec<dom::FormDataValue<'gc>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<PendingFormDataValue>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        values: Self::Ret<'gc>,
+    ) -> Vec<PendingFormDataValue> {
+        values
+            .into_iter()
+            .map(|entry| root_form_data_value(cx, entry))
+            .collect()
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, pending: Vec<PendingFormDataValue>) {
+        front.finish_form_data_values(pending);
+    }
+}
+
 impl ObjectType for dom::MutationRecord {
     type Ref<'gc> = Gc<'gc, dom::MutationRecord>;
 
@@ -7849,6 +8038,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("AnimationPlaybackEvent") }
             } else if cx.pop_state_event_data(event).is_some() {
                 const { crate::declare::interface_index("PopStateEvent") }
+            } else if cx.form_data_event_data(event).is_some() {
+                const { crate::declare::interface_index("FormDataEvent") }
             } else if cx.progress_event_data(event).is_some() {
                 const { crate::declare::interface_index("ProgressEvent") }
             } else if cx.hash_change_event_data(event).is_some() {
@@ -8054,6 +8245,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             const { crate::declare::interface_index("File") }
         }
         ObjectRef::Blob(_) => const { crate::declare::interface_index("Blob") },
+        ObjectRef::FormData(_) => const { crate::declare::interface_index("FormData") },
         ObjectRef::Path2d(_) => const { crate::declare::interface_index("Path2D") },
         ObjectRef::TextMetrics(_) => const { crate::declare::interface_index("TextMetrics") },
         ObjectRef::SvgAnimatedString(_) => {

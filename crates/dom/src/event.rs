@@ -345,6 +345,7 @@ pub enum ObjectRef<'gc> {
     DomParser(Gc<'gc, crate::DomParser>),
     TextDecoder(Gc<'gc, crate::TextDecoder>),
     TextEncoder(Gc<'gc, crate::TextEncoder>),
+    FormData(Gc<'gc, crate::FormData>),
     Range(Gc<'gc, crate::Range>),
     NodeIterator(Gc<'gc, crate::NodeIterator>),
     TreeWalker(Gc<'gc, crate::TreeWalker>),
@@ -424,6 +425,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomParser(object) => object.erase(),
             Self::TextDecoder(object) => object.erase(),
             Self::TextEncoder(object) => object.erase(),
+            Self::FormData(object) => object.erase(),
             Self::Range(object) => object.erase(),
             Self::NodeIterator(object) => object.erase(),
             Self::TreeWalker(object) => object.erase(),
@@ -876,6 +878,12 @@ impl<'gc> From<Gc<'gc, crate::TextEncoder>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::FormData>> for ObjectRef<'gc> {
+    fn from(form_data: Gc<'gc, crate::FormData>) -> Self {
+        Self::FormData(form_data)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::Range>> for ObjectRef<'gc> {
     fn from(range: Gc<'gc, crate::Range>) -> Self {
         Self::Range(range)
@@ -944,6 +952,7 @@ pub enum ObjectRoot {
     DomParser(Persistent<crate::DomParser>),
     TextDecoder(Persistent<crate::TextDecoder>),
     TextEncoder(Persistent<crate::TextEncoder>),
+    FormData(Persistent<crate::FormData>),
     Range(Persistent<crate::Range>),
     NodeIterator(Persistent<crate::NodeIterator>),
     TreeWalker(Persistent<crate::TreeWalker>),
@@ -1026,6 +1035,7 @@ impl ObjectRoot {
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
             Self::TextDecoder(root) => ObjectRef::TextDecoder(root.get(cx)),
             Self::TextEncoder(root) => ObjectRef::TextEncoder(root.get(cx)),
+            Self::FormData(root) => ObjectRef::FormData(root.get(cx)),
             Self::Range(root) => ObjectRef::Range(root.get(cx)),
             Self::NodeIterator(root) => ObjectRef::NodeIterator(root.get(cx)),
             Self::TreeWalker(root) => ObjectRef::TreeWalker(root.get(cx)),
@@ -2253,6 +2263,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
             ObjectRef::TextDecoder(decoder) => self.text_decoder_wrapper_edge(decoder),
             ObjectRef::TextEncoder(encoder) => self.text_encoder_wrapper_edge(encoder),
+            ObjectRef::FormData(form_data) => self.form_data_wrapper_edge(form_data),
             ObjectRef::Range(range) => self.range_wrapper_edge(range),
             ObjectRef::NodeIterator(iterator) => self.node_iterator_wrapper_edge(iterator),
             ObjectRef::TreeWalker(walker) => self.tree_walker_wrapper_edge(walker),
@@ -2393,6 +2404,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::TextEncoder(encoder) => {
                 ObjectRoot::TextEncoder(Persistent::new(self.gc, encoder))
+            }
+            ObjectRef::FormData(form_data) => {
+                ObjectRoot::FormData(Persistent::new(self.gc, form_data))
             }
             ObjectRef::Range(range) => ObjectRoot::Range(Persistent::new(self.gc, range)),
             ObjectRef::NodeIterator(iterator) => {

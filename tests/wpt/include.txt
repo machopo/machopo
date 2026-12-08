@@ -6186,3 +6186,9 @@ encoding/textencoder-utf16-surrogates.any.js
 encoding/unsupported-labels.window.js
 encoding/utf-32-from-win1252.html
 encoding/utf-32.html
+
+# `FormData` and `FormDataEvent` (`<input type=image>` click coordinates need
+# form submission on activation; `constructor-formelement.html` checks lone
+# surrogates on `input.name`, which `DOMString` currently converts lossily).
+xhr/formdata/
+html/semantics/forms/form-submission-0/FormDataEvent.window.js

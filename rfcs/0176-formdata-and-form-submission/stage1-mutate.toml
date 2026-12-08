@@ -1,0 +1,101 @@
+# Stage 1 mutation test spec for RFC 0176 (FormData, FormDataEvent, entry
+# list construction, serializers, and Fetch Body formData() parsing).
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "form_data::"]
+timeout = 300
+
+[[mutant]]
+name = "multipart filename wrongly normalizes newlines"
+file = "crates/dom_api/src/form_data.rs"
+from = '''let enc_filename = dom::encoding::encode_html(out_encoding, filename);'''
+to = '''let norm_fn = normalize_newlines_crlf(filename); let enc_filename = dom::encoding::encode_html(out_encoding, &norm_fn);'''
+
+[[mutant]]
+name = "multipart does not escape double quotes"
+file = "crates/dom_api/src/form_data.rs"
+from = '''b'"' => out.extend_from_slice(b"%22"),'''
+to = '''b'"' => out.push(b'"'),'''
+
+[[mutant]]
+name = "multipart empty file type defaults to text/plain"
+file = "crates/dom_api/src/form_data.rs"
+from = '''out.extend_from_slice(b"application/octet-stream");'''
+to = '''out.extend_from_slice(b"text/plain");'''
+
+[[mutant]]
+name = "multipart parser accepts garbage immediately after closing delimiter"
+file = "crates/dom_api/src/form_data.rs"
+from = '''if pos == bytes.len() || bytes.get(pos..)?.starts_with(b"\r\n") {'''
+to = '''if pos <= bytes.len() {'''
+
+[[mutant]]
+name = "multipart parser skips form-data disposition check"
+file = "crates/dom_api/src/form_data.rs"
+from = '''if !trim_ows_bytes(disp_type).eq_ignore_ascii_case(b"form-data") {'''
+to = '''if trim_ows_bytes(disp_type).is_empty() {'''
+
+[[mutant]]
+name = "multipart parser defaults missing file Content-Type to octet-stream"
+file = "crates/dom_api/src/form_data.rs"
+from = '''None => "text/plain".to_owned(),'''
+to = '''None => "application/octet-stream".to_owned(),'''
+
+[[mutant]]
+name = "urlencoded encodes space as %20 instead of +"
+file = "crates/dom_api/src/form_data.rs"
+from = '''b' ' => out.push('+'),'''
+to = '''b' ' => out.push_str("%20"),'''
+
+[[mutant]]
+name = "mime parser lets last duplicate boundary win"
+file = "crates/dom_api/src/form_data.rs"
+from = '''&& !seen_names.iter().any(|seen| seen == &param_name)'''
+to = '''&& seen_names.len() < usize::MAX'''
+
+[[mutant]]
+name = "File entry without filename loses wrapper identity"
+file = "crates/dom_api/src/form_data.rs"
+from = '''(Some(_), None) => blob,'''
+to = '''(Some(info), None) => cx.create_blob(data.clone().with_file(info.clone())),'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_data::"]
+
+[[mutant]]
+name = "reentrant construct_entry_list guard disabled"
+file = "crates/dom_api/src/form_data.rs"
+from = '''if already_constructing {
+        return None;
+    }'''
+to = '''if false && already_constructing {
+        return None;
+    }'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_data::"]
+
+[[mutant]]
+name = "constructing_entry_list flag not cleared after dispatch"
+file = "crates/dom_api/src/form_data.rs"
+from = '''cx.set_form_constructing_entry_list(form.get(cx.gc), false);'''
+to = '''cx.set_form_constructing_entry_list(form.get(cx.gc), true);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_data::"]
+
+[[mutant]]
+name = "construct_entry_list returns event.formData directly without cloning"
+file = "crates/dom_api/src/form_data.rs"
+from = '''let result = cx.create_form_data();
+        cx.copy_form_data_entries(temp.get(cx.gc), result);
+        Persistent::new(cx.gc, result)'''
+to = '''temp.clone()'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_data::"]
+
+[[mutant]]
+name = "body formData rejects invalid Content-Type without consuming body"
+file = "crates/dom_api/src/body.rs"
+from = '''let bytes = consume(cx, body, "formData")?;
+    let values = body.content_type_values(cx);
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    crate::form_data::parse_body_form_data(cx, &refs, &bytes)'''
+to = '''let values = body.content_type_values(cx);
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    let parsed = crate::form_data::parse_body_form_data(cx, &refs, &[])?;
+    let bytes = consume(cx, body, "formData")?;
+    let _ = parsed;
+    crate::form_data::parse_body_form_data(cx, &refs, &bytes)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "form_data::"]

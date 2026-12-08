@@ -204,6 +204,11 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
                 .ok()
                 .map(BodyArg::Blob);
         }
+        if bindings::is_wrapper::<dom::FormData>(scope, value) {
+            return v8::Local::<v8::Object>::try_from(value)
+                .ok()
+                .map(BodyArg::FormData);
+        }
         if bindings::is_wrapper::<dom::UrlSearchParams>(scope, value) {
             return v8::Local::<v8::Object>::try_from(value)
                 .ok()
@@ -1638,6 +1643,52 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(array.into());
     }
 
+    pub(crate) fn finish_form_data_value(
+        &mut self,
+        value: Option<dom_api::typed::PendingFormDataValue>,
+    ) {
+        use dom_api::typed::PendingFormDataValue;
+        match value {
+            None => self.rv().set_null(),
+            Some(PendingFormDataValue::String(text)) => {
+                let Some(string) = strings::new_string(self.scope.scope(), &text) else {
+                    exception::throw_range_error(self.scope.scope(), "Invalid string length");
+                    return;
+                };
+                self.rv().set(string.into());
+            }
+            Some(PendingFormDataValue::File(object, interface)) => {
+                let wrapper = wrapper_of(&mut self.scope, &object, interface);
+                self.rv().set(wrapper.into());
+            }
+        }
+    }
+
+    pub(crate) fn finish_form_data_values(
+        &mut self,
+        values: Vec<dom_api::typed::PendingFormDataValue>,
+    ) {
+        use dom_api::typed::PendingFormDataValue;
+        let mut items: Vec<v8::Local<'_, v8::Value>> = Vec::with_capacity(values.len());
+        for value in values {
+            let item: v8::Local<'_, v8::Value> = match value {
+                PendingFormDataValue::String(text) => {
+                    let Some(string) = strings::new_string(self.scope.scope(), &text) else {
+                        exception::throw_range_error(self.scope.scope(), "Invalid string length");
+                        return;
+                    };
+                    string.into()
+                }
+                PendingFormDataValue::File(object, interface) => {
+                    wrapper_of(&mut self.scope, &object, interface).into()
+                }
+            };
+            items.push(item);
+        }
+        let array = v8::Array::new_with_elements(self.scope.scope(), &items);
+        self.rv().set(array.into());
+    }
+
     pub(crate) fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {
         let scope = self.scope.scope();
         if !result.bytes.is_empty() {
@@ -2926,6 +2977,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::CanvasPattern(pattern) => no_gc.wrap(cx.gc, wrapper, pattern),
         ObjectRef::ImageData(image_data) => no_gc.wrap(cx.gc, wrapper, image_data),
         ObjectRef::Blob(blob) => no_gc.wrap(cx.gc, wrapper, blob),
+        ObjectRef::FormData(form_data) => no_gc.wrap(cx.gc, wrapper, form_data),
         ObjectRef::Path2d(path) => no_gc.wrap(cx.gc, wrapper, path),
         ObjectRef::TextMetrics(metrics) => no_gc.wrap(cx.gc, wrapper, metrics),
         ObjectRef::MessageChannel(channel) => no_gc.wrap(cx.gc, wrapper, channel),

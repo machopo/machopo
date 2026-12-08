@@ -278,6 +278,10 @@ enum MemberDef {
         /// `ApiCx`), which only an interface exposed in `Window` alone may
         /// ask for (`check`): a member's own function can't find one.
         window: bool,
+        /// `#[calls_script]`: its function runs out of any operation and calls
+        /// script through the front end (`ScriptHost`), e.g. `new FormData(form)`
+        /// synchronously firing the `formdata` event.
+        calls_script: bool,
     },
 }
 
@@ -690,7 +694,9 @@ impl MemberDef {
             } else if attr.path().is_ident("calls_script") {
                 (
                     &mut calls_script,
-                    input.peek(kw::method) || input.peek(kw::attribute),
+                    input.peek(kw::method)
+                        || input.peek(kw::constructor)
+                        || input.peek(kw::attribute),
                 )
             } else if attr.path().is_ident("then_script") {
                 (&mut then_script, input.peek(kw::method))
@@ -734,7 +740,7 @@ impl MemberDef {
                 return Err(syn::Error::new_spanned(
                     attr,
                     "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a \
-                     method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
+                     method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
                      an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, \
                      `#[static_method]` a method or an attribute, `#[pairs]` a method, \
                      `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a \
@@ -758,7 +764,12 @@ impl MemberDef {
             ));
         }
         // Tried before a function that calls script: of no other.
-        if first.is_some() && (!calls_script || ce_reactions || input.peek(kw::attribute)) {
+        if first.is_some()
+            && (!calls_script
+                || ce_reactions
+                || input.peek(kw::attribute)
+                || input.peek(kw::constructor))
+        {
             return Err(syn::Error::new_spanned(
                 &attrs[0],
                 "`#[first(..)]` marks a `#[calls_script]` method that isn't `#[ce_reactions]`",
@@ -804,6 +815,7 @@ impl MemberDef {
                 function: input.parse()?,
                 front,
                 window,
+                calls_script,
             }
         } else if lookahead.peek(kw::attribute) {
             input.parse::<kw::attribute>()?;
@@ -1903,8 +1915,14 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                 function,
                 front,
                 window,
+                calls_script,
             } => {
                 let params = args.iter().map(param);
+                let tokens = if *calls_script {
+                    script_constructor(iface, args, function)
+                } else {
+                    constructor(iface, args, function, *front, *window)
+                };
                 entries.push(Entry {
                     name: Ident::new("constructor", token.span),
                     desc: quote! {
@@ -1924,11 +1942,7 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             exposed: #exposed,
                         }
                     },
-                    path: Some((
-                        Kind::Constructor,
-                        "constructor",
-                        constructor(iface, args, function, *front, *window),
-                    )),
+                    path: Some((Kind::Constructor, "constructor", tokens)),
                     types: args.iter().map(|arg| &arg.ty).collect(),
                     is_static: false,
                     anonymous: false,
@@ -2522,6 +2536,80 @@ fn constructor(
                     #front.finish()
                 }
                 ::std::result::Result::Err(#error) => #front.throw(#error),
+            }
+        }
+    }
+}
+
+/// A constructor that calls script (`#[calls_script]`): its arguments taken and
+/// rooted in an operation, its function invoked outside any operation with the
+/// front end as a `ScriptHost`, and its rooted result wrapped onto the call's
+/// new wrapper in a follow-up operation.
+fn script_constructor(iface: &Ident, args: &[Arg], function: &Path) -> Tokens {
+    let api = api();
+    let (front, op, cx, _, result, value, error) = locals();
+    let required = args.iter().take_while(|arg| !arg.optional).count();
+    let (names, types, optional) = args_of(args);
+    let indices = 0..args.len();
+    let param_indices = 0..args.len();
+    let rooting = if args.is_empty() {
+        quote!(read)
+    } else {
+        quote!(mutate)
+    };
+    quote! {
+        type Args = (#(#types,)*);
+        type Ret = ();
+
+        fn call<F: #api::typed::Front>(#front: &mut F) {
+            struct Whole;
+
+            impl #api::typed::WholeCall for Whole {
+                type Out = ();
+
+                fn run<F: #api::typed::ScriptFront>(self, #front: &mut F) {
+                    whole(#front);
+                }
+            }
+
+            #front.whole(Whole);
+
+            fn whole<F: #api::typed::ScriptFront>(#front: &mut F) {
+                #optional
+                if !#front.construct(<#iface as #api::declare::Interface>::INDEX, #required) {
+                    return;
+                }
+                #(
+                    let ::std::option::Option::Some(#names) = <#types as #api::typed::ArgType>::take(#front, #indices) else {
+                        return;
+                    };
+                )*
+                let #result = #front.#rooting(|#cx, #op| {
+                    #(
+                        let #names = <#types as #api::typed::ArgType>::param(#op, #cx, &#names, #param_indices)?;
+                    )*
+                    ::std::result::Result::Ok((#(#api::typed::Root::root(#names, #cx),)*))
+                });
+                #(#api::typed::release(#names);)*
+                let (#(#names,)*) = match #result {
+                    ::std::result::Result::Ok(#value) => #value,
+                    ::std::result::Result::Err(#error) => {
+                        #front.throw(#error);
+                        return;
+                    }
+                };
+                match #function(&mut #api::typed::FrontHost(&mut *#front) #(, #names)*) {
+                    ::std::result::Result::Ok(#value) => {
+                        let #value = #front.mutate(|#cx, #op| {
+                            let #value: <<#iface as #api::declare::Interface>::Object as #api::typed::ObjectType>::Ref<'_> =
+                                #api::typed::Unroot::unroot(#value, #cx);
+                            #api::typed::Constructed::construct(#value, #op, #cx)
+                        });
+                        #api::typed::finish_constructed(#front, #value);
+                        #front.finish();
+                    }
+                    ::std::result::Result::Err(#error) => #front.throw(#error),
+                }
             }
         }
     }
@@ -3307,7 +3395,7 @@ mod tests {
         assert_eq!(
             error("interface A [] { #[window] attribute a: u32, get = f; }"),
             "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a \
-             method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
+             method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or \
              an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, \
              `#[static_method]` a method or an attribute, `#[pairs]` a method, \
              `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a \
@@ -3515,29 +3603,37 @@ mod tests {
 
     #[test]
     fn member_attributes_go_where_they_may() {
+        let expected = "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method, a constructor or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method";
         assert_eq!(
             error("interface W [type = W] { #[unforgeable] constructor() = f; }"),
-            "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method"
+            expected
         );
         assert_eq!(
             error("interface W [type = W] { #[inline] method m() = f; }"),
             "a member's attribute is `#[front]`, `#[calls_script]`, `#[then_script]`, `#[unforgeable]`, `#[indexed]`, `#[ce_reactions]`, `#[static_method]`, `#[pairs]`, `#[replaceable]`, `#[realm]` or `#[window]`"
         );
         assert_eq!(
-            error("interface W [type = W] { #[calls_script] constructor() = f; }"),
-            "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method"
+            error("interface W [type = W] { #[calls_script] const C: u32 = 1; }"),
+            expected
         );
+        let tokens = syn::parse_str::<Table>(
+            "interface W [type = W] { #[calls_script] constructor() = f; }",
+        )
+        .and_then(|table| expand(&table))
+        .expect("`#[calls_script]` is allowed on constructors")
+        .to_string();
+        assert!(tokens.contains("FrontHost"), "{tokens}");
         assert_eq!(
             error("interface W [type = W] { #[indexed] attribute a: u32, get = f; }"),
-            "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method"
+            expected
         );
         assert_eq!(
             error("interface W [type = W] { #[realm] attribute a: u32, get = f; }"),
-            "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method"
+            expected
         );
         assert_eq!(
             error("interface W [type = W] { #[then_script] attribute a: u32, get = f; }"),
-            "`#[front]` marks a method, a constructor or an attribute, `#[calls_script]` a method or an attribute, `#[then_script]` a method, `#[unforgeable]` a method or an attribute, `#[indexed]` a method, `#[ce_reactions]` a method or an attribute, `#[static_method]` a method or an attribute, `#[pairs]` a method, `#[replaceable]` an attribute, `#[realm]` a method, `#[window]` a constructor or a method"
+            expected
         );
         for marks in ["#[calls_script]", "#[ce_reactions]", "#[static_method]"] {
             assert_eq!(

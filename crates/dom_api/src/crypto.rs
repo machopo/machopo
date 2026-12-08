@@ -14,7 +14,7 @@ use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 const MAX_BYTES: usize = 65536;
 
 /// `n` random bytes from the operating system (Blink's `crypto::RandBytes`).
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut bytes = vec![0; n];
     // Chromium can't go on without them either (BoringSSL aborts).
     getrandom::fill(&mut bytes).expect("the operating system gives random numbers");

@@ -1706,6 +1706,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::CanvasPattern(pattern) => pattern.erase(),
         ObjectRef::ImageData(image_data) => image_data.erase(),
         ObjectRef::Blob(blob) => blob.erase(),
+        ObjectRef::FormData(form_data) => form_data.erase(),
         ObjectRef::Path2d(path) => path.erase(),
         ObjectRef::TextMetrics(metrics) => metrics.erase(),
         ObjectRef::MessageChannel(channel) => channel.erase(),

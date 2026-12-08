@@ -64,6 +64,7 @@ mod fetch;
 mod file_reader;
 mod flat;
 mod form;
+mod form_data;
 mod form_state;
 mod frame;
 mod frame_tree;
@@ -172,6 +173,7 @@ pub use file_reader::{
 };
 pub use flat::FlatChildren;
 pub use form::{FormAssociation, FormItem, PastNames, RadioList, disabled_walks, form_walks};
+pub use form_data::{FormData, FormDataEntry, FormDataEventData, FormDataValue};
 pub use frame::FocusedFrameState;
 pub use frame::{
     BlobUrlRequest, DocumentLoader, ElementChange, FrameNavigation, FrameOwnerChange,

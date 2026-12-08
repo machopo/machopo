@@ -19,7 +19,8 @@ use crate::typed::{
     CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
     ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
     EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FileObject, FileReaderObject,
-    FilledView, FocusEventObject, FormControlsCollectionObject, FrameRequestCallback, FrozenArray,
+    FilledView, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
+    FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
     FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
     HeadersMember, Hidden, IdleRequestCallback, ImageBitmapSource, InputEventObject,
     IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
@@ -31,9 +32,9 @@ use crate::typed::{
     NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
     NullableU32, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
     OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
-    OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
-    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise,
-    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
+    OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
+    PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PopStateEventObject, PositionCallback, PositionErrorCallback,
     ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
@@ -51,13 +52,13 @@ use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, canvas, character_data,
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_type, dom_implementation,
-    effect, element, event, event_target, fetch, file_reader, focus, forms, frame, geolocation,
-    geometry, handlers, headers, history, html, hyperlink, idle, image, intersection_observer,
-    location, markup, media_query_list, menu_list, message, mutation_observer, navigator, node,
-    parent_node, performance, query, range, reflect, request, resize_observer, response, script,
-    scroll, select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
-    text_encoding, timer, token_list, traversal, ui_event, url, wake_lock, window,
-    window_or_worker_global_scope, worker,
+    effect, element, event, event_target, fetch, file_reader, focus, form_data, forms, frame,
+    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
+    intersection_observer, location, markup, media_query_list, menu_list, message,
+    mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
+    resize_observer, response, script, scroll, select, selection, shadow_root, slot, storage, svg,
+    svg_geometry, table, text_control, text_encoding, timer, token_list, traversal, ui_event, url,
+    wake_lock, window, window_or_worker_global_scope, worker,
 };
 
 crate::declare! {
@@ -1447,6 +1448,7 @@ crate::declare! {
         method arrayBuffer() -> PromiseOfArrayBuffer = request::array_buffer;
         method blob() -> Promise<Blob> = request::blob;
         method bytes() -> PromiseOfUint8Array = request::bytes;
+        method formData() -> Promise<FormData> = request::form_data;
         method json() -> PromiseOfJson = request::json;
         method text() -> PromiseOfString = request::text;
     }
@@ -1476,6 +1478,7 @@ crate::declare! {
         method arrayBuffer() -> PromiseOfArrayBuffer = response::array_buffer;
         method blob() -> Promise<Blob> = response::blob;
         method bytes() -> PromiseOfUint8Array = response::bytes;
+        method formData() -> Promise<FormData> = response::form_data;
         method json() -> PromiseOfJson = response::json;
         method text() -> PromiseOfString = response::text;
     }
@@ -5503,5 +5506,41 @@ crate::declare! {
         method encode(input?: OptionalString) -> NewUint8Array = text_encoding::encode;
         method encodeInto(source: DomString, destination: AllowSharedUint8Array) -> EncodeIntoWritten =
             text_encoding::encode_into;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary FormDataEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        formData: Option<FormDataObject<T::Node>> = None,
+    }
+
+    interface FormDataEvent : Event [type = FormDataEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict: FormDataEventInit) =
+            form_data::construct_event;
+        attribute formData: FormData, get = form_data::event_form_data;
+    }
+
+    #[exposed(Window, Worker)]
+    interface FormData [type = dom::FormData] {
+        #[calls_script]
+        constructor(
+            form?: OptionalInterface<HTMLFormElement>,
+            submitter?: Option<HTMLElement>,
+        ) = form_data::construct;
+        method append(name: DomString, value: DomString) = form_data::append_string;
+        method append(name: DomString, blobValue: Blob, filename?: OptionalString) =
+            form_data::append_blob;
+        method delete(name: DomString) = form_data::delete;
+        method get(name: DomString) -> FormDataEntryValue = form_data::get;
+        method getAll(name: DomString) -> FormDataEntryValues = form_data::get_all;
+        method has(name: DomString) -> bool = form_data::has;
+        method set(name: DomString, value: DomString) = form_data::set_string;
+        method set(name: DomString, blobValue: Blob, filename?: OptionalString) =
+            form_data::set_blob;
+        #[pairs]
+        method iterableEntry(index: u32) -> FormDataEntryValues = form_data::pair;
     }
 }

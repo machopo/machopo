@@ -280,7 +280,9 @@ fn a_guest_gets_the_plain_members() {
             "TreeWalker",
             "Comment",
             "TextDecoder",
-            "TextEncoder"
+            "TextEncoder",
+            "FormDataEvent",
+            "FormData",
         ]
     );
     for interface in interfaces {

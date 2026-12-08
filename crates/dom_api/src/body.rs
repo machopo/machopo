@@ -58,6 +58,20 @@ impl<'gc> Body<'gc> {
         cx.with_header_list(headers, |list| header_list::get(list, "Content-Type"))
             .unwrap_or_default()
     }
+
+    /// Its `Content-Type` header values in order (for MIME type extraction).
+    fn content_type_values(self, cx: &ApiCx<'_, 'gc>) -> Vec<String> {
+        let headers = match self {
+            Body::Request(request) => cx.request_headers(request),
+            Body::Response(response) => cx.response_headers(response),
+        };
+        cx.with_header_list(headers, |list| {
+            list.iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone())
+                .collect()
+        })
+    }
 }
 
 /// Fetch's "extract" a body (the parts without a stream): its bytes, and
@@ -73,6 +87,11 @@ pub(crate) fn extract<'gc, O: OpFront>(
             let data = cx.blob_data(op.object::<dom::Blob>(cx, blob));
             let content_type = (!data.type_().is_empty()).then(|| data.type_().to_owned());
             (data.shared_bytes(), content_type)
+        }
+        BodyArg::FormData(form_data) => {
+            let form_data = op.object::<dom::FormData>(cx, form_data);
+            let (bytes, content_type) = crate::form_data::serialize_for_fetch(cx, form_data);
+            (bytes.into(), Some(content_type))
         }
         BodyArg::Bytes(bytes) => (bytes.as_slice().into(), None),
         BodyArg::SearchParams(params) => {
@@ -156,4 +175,16 @@ pub(crate) fn blob<'gc>(
     let type_ = crate::blob::normalize_type(&body.content_type(cx));
     let bytes = consume(cx, body, "blob")?;
     Ok(cx.create_blob(dom::BlobData::from_shared(bytes, type_)))
+}
+
+/// `formData()`: consumes the body first (so rejections still disturb it),
+/// then parses per Fetch's "package data" using the extracted `Content-Type`.
+pub(crate) fn form_data<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    body: Body<'gc>,
+) -> Result<Gc<'gc, dom::FormData>, ApiError> {
+    let bytes = consume(cx, body, "formData")?;
+    let values = body.content_type_values(cx);
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    crate::form_data::parse_body_form_data(cx, &refs, &bytes)
 }

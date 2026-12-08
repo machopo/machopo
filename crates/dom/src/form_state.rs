@@ -159,7 +159,7 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Whether `element` is a submit button: an input whose type is
     /// `submit` or `image`, a `<button>` whose type is `submit`.
-    pub(crate) fn is_submit_button(&self, element: NodeRef<'gc>) -> bool {
+    pub fn is_submit_button(&self, element: NodeRef<'gc>) -> bool {
         match self.input_kind(element) {
             Some(kind) => matches!(kind, InputKind::Submit | InputKind::Image),
             None => {

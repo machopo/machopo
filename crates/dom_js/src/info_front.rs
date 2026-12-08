@@ -2061,6 +2061,14 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_new_uint8_array(bytes));
     }
 
+    fn finish_form_data_value(&mut self, value: Option<dom_api::typed::PendingFormDataValue>) {
+        self.with_scoped(|scoped| scoped.finish_form_data_value(value));
+    }
+
+    fn finish_form_data_values(&mut self, values: Vec<dom_api::typed::PendingFormDataValue>) {
+        self.with_scoped(|scoped| scoped.finish_form_data_values(values));
+    }
+
     fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {
         self.with_scoped(|scoped| scoped.finish_encode_into(result));
     }

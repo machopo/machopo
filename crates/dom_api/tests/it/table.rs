@@ -300,7 +300,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "Comment",
             "ProcessingInstruction",
             "TextDecoder",
-            "TextEncoder"
+            "TextEncoder",
+            "FormDataEvent",
+            "FormData",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -446,6 +448,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "DOMParser"
                 | "TextDecoder"
                 | "TextEncoder"
+                | "FormDataEvent"
+                | "FormData"
                 | "AbstractRange"
                 | "StaticRange"
                 | "Range"
@@ -496,6 +500,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "EventTarget",
             "File",
             "FileReader",
+            "FormData",
             "Headers",
             "ImageBitmap",
             "ImageBitmapRenderingContext",

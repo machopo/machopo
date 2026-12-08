@@ -84,7 +84,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
   - `FormDataEntry`：`name: LocalExternal<DomString>`、`text: LocalExternal<Option<DomString>>`、`file: Member<Blob>`（`file` 為 `Some` 時代表 `File` entry，否則讀 `text`）。
 - 沿用 [crates/dom/src/blob.rs](../../crates/dom/src/blob.rs) 的 `dom::Blob`（含 `FileInfo { name, last_modified }`）：
   - **建立 entry（「create an entry」）**：
-    - `USVString` 值直接保存字串（`FormData.append`／`set` **不做**換行正規化；換行 CRLF 正規化發生於 HTML「construct the entry list」與序列化階段）。
+    - `USVString` 值直接保存字串（`FormData.append`／`set` 與 HTML「construct the entry list」皆**不做**換行正規化；換行 CRLF 正規化僅發生於三個序列化階段）。
     - 非 `File` 的 `Blob`：配置新的 `Gc<Blob>`（共享 `Arc<[u8]>`，保留 `type_`，`FileInfo { name: filename.unwrap_or("blob"), last_modified: now_as_blink_time }`）。
     - 已是 `File` 且**未提供** `filename`：直接保存原 `Gc<Blob>`，確保 `fd.get(k) === file`、`fd.getAll(k)[0] === file` 與 iterator 皆回傳同一 JS wrapper。
     - 已是 `File` 且**提供** `filename`：配置新的 `Gc<Blob>`（共享 `Arc<[u8]>`，保留原 `type_` 與 `last_modified`，僅替換 `name` 為 `filename`）。
@@ -110,7 +110,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
   - 跳過未 checked 的 `checkbox`/`radio` 與 `<object>`（無 plugin）。
   - `<input type=image>`（且為 `submitter`）：輸出 `(name + ".x" 或 "x", x)` 與 `(name + ".y" 或 "y", y)`（即使 `name` 為空亦輸出 `"x"`／`"y"`；`new FormData` 呼叫時座標為 `(0, 0)`）。
   - 其餘控制項若無 `name` 或 `name` 為空則跳過。
-  - `<input type=hidden>` 且 `name` 不分大小寫為 `"_charset_"` 且無 `value` 屬性：值為 `encoding.name()`（`new FormData` 預設 `"UTF-8"`）。
+  - `<input type=hidden>` 且 `name` 不分大小寫為 `"_charset_"`：值無條件為 `output_encoding(encoding).name()`（無視 `value` 屬性，`new FormData` 預設 `"UTF-8"`）。
   - `<select>`：為每個已選取且非 disabled 的 `<option>` 輸出 `(name, option_value)`。
   - `<input type=checkbox/radio>`：輸出 `(name, input_value)`（無 `value` 屬性時為 `"on"`）。
   - `<input type=file>`：無選取檔案時輸出 `(name, File([], "", { type: "application/octet-stream" }))`。

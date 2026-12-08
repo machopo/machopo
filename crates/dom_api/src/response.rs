@@ -315,3 +315,10 @@ pub(crate) fn blob<'gc>(
 ) -> Result<Gc<'gc, dom::Blob>, ApiError> {
     body::blob(cx, Body::Response(this))
 }
+
+pub(crate) fn form_data<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Response>,
+) -> Result<Gc<'gc, dom::FormData>, ApiError> {
+    body::form_data(cx, Body::Response(this))
+}

@@ -287,21 +287,32 @@ pub(crate) fn construct_file<'gc, O: OpFront>(
         },
     )?;
     let last_modified = match options.lastModified {
-        Some(time) => to_int64(time),
+        Some(time) => as_blink_time(to_int64(time)),
         // `Date.now()`'s clock: the system's.
         None => {
             let _ = op;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
-            base::numerics::clamp_floor(now)
+            now_blink_time()
         }
     };
     let data = cx.blob_data(blob).clone().with_file(FileInfo {
         name: name.to_owned(),
-        last_modified: as_blink_time(last_modified),
+        last_modified,
     });
     Ok(cx.create_blob(data))
+}
+
+/// Current system time as milliseconds since the Unix epoch clamped to Blink's
+/// `base::Time` range (`new File` and `FormData` `Blob`-to-`File` wrapping).
+///
+/// Uses exact integer millisecond truncation (`Duration::as_millis`) rather
+/// than `as_secs_f64() * 1000.0`, which can round up by 1 ms past `Date.now()`.
+pub(crate) fn now_blink_time() -> i64 {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        });
+    as_blink_time(millis)
 }
 
 /// WebIDL's conversion of a number to a `long long` (`ToInt64`): toward

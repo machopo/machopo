@@ -1359,7 +1359,7 @@ impl Overloaded {
 const MOST_FORMS: usize = 8;
 
 /// The interfaces `implements` tells an object of.
-const TOLD_APART: [&str; 2] = ["Uint8ClampedArray", "Path2D"];
+const TOLD_APART: [&str; 3] = ["Uint8ClampedArray", "Path2D", "Blob"];
 
 /// Whether `value` is an object of the interface named `name`, for the
 /// interfaces an overload's forms are told apart by (`resolve_overload`,
@@ -1372,6 +1372,7 @@ fn implements(
     Some(match name {
         "Uint8ClampedArray" => value.is_uint8_clamped_array(),
         "Path2D" => bindings::is_wrapper::<dom::Path2d>(scope, value),
+        "Blob" => bindings::is_wrapper::<dom::Blob>(scope, value),
         _ => return None,
     })
 }

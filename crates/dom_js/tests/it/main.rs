@@ -33,6 +33,7 @@ mod events;
 mod exceptions;
 mod fetch;
 mod files;
+mod form_data;
 mod form_values;
 mod forms;
 mod frames;

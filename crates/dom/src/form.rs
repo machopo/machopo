@@ -182,6 +182,9 @@ pub struct FormAssociation {
     ancestor_disabled: Cell<u8>,
     /// A form's: HTML's locked for reset, while `reset()` resets it.
     locked_for_reset: Cell<bool>,
+    /// A form's: HTML's constructing entry list flag (prevents re-entrant
+    /// `new FormData(form)` or form submission inside a `formdata` listener).
+    constructing_entry_list: Cell<bool>,
     /// A select's: its popup is open (`select`; Blink's
     /// `popup_is_visible_`).
     pub(crate) popup_open: Cell<bool>,
@@ -318,6 +321,7 @@ impl<'gc> Cx<'_, 'gc> {
                 popup_open: Cell::new(false),
                 list_box: None,
                 locked_for_reset: Cell::new(false),
+                constructing_entry_list: Cell::new(false),
                 default_button: None,
                 past_names: None,
             },
@@ -855,6 +859,15 @@ impl<'gc> Cx<'_, 'gc> {
         elements
     }
 
+    /// All listed elements whose form owner is `form` in tree order,
+    /// including `<input type=image>` (used by HTML's "construct the entry list").
+    pub fn form_listed_element_nodes(&self, form: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        let elements = self.form_listed_elements(form);
+        (0..elements.len())
+            .filter_map(|index| elements.get(self.gc, index))
+            .collect()
+    }
+
     /// `f` of each element of `form`'s `elements` (its listed elements but
     /// image buttons), in tree order, until it says stop (`false`).
     pub(crate) fn for_each_form_control(
@@ -1142,6 +1155,18 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_form_locked_for_reset(&self, form: NodeRef<'gc>, locked: bool) {
         self.association_or_new(form).locked_for_reset.set(locked);
+    }
+
+    /// Whether `form` is currently executing HTML's "construct the entry list".
+    pub fn form_constructing_entry_list(&self, form: NodeRef<'gc>) -> bool {
+        self.association(form)
+            .is_some_and(|association| association.constructing_entry_list.get())
+    }
+
+    pub fn set_form_constructing_entry_list(&self, form: NodeRef<'gc>, constructing: bool) {
+        self.association_or_new(form)
+            .constructing_entry_list
+            .set(constructing);
     }
 
     /// `RadioNodeList`'s `value`: the first of its radio buttons that is
