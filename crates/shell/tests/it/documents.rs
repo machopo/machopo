@@ -2831,8 +2831,8 @@ fn fetch() {
 /// A document at `about:blank` has its origin from the one that navigated
 /// its frame there (HTML's initiator origin), in the DOM and in V8 alike: a
 /// child frame of another origin that navigates itself or its sibling to it
-/// has it be of that origin, which their parent can't reach; one its
-/// parent navigates there is its parent's.
+/// has it be of that origin, which their parent can't reach and the one
+/// that navigated it can; one its parent navigates there is its parent's.
 #[test]
 fn about_blank_has_its_initiators_origin() {
     use std::collections::HashMap;
@@ -2856,9 +2856,10 @@ const reached = f => {
   return `${document} ${window}`;
 };
 let pending = 3;
+let initiator;
 const done = () => {
   if (--pending) return;
-  testRunner.reportHarnessResults(`other ${reached(other)}, same ${reached(same)}, third ${reached(third)}`);
+  testRunner.reportHarnessResults(`other ${reached(other)}, same ${reached(same)}, third ${reached(third)}, by its initiator ${initiator}`);
 };
 // Each to `about:blank`: the same origin's by this document; the third by
 // the other origin's, which is still there; the other origin's by itself.
@@ -2866,18 +2867,26 @@ same.onload = () => { same.onload = done; same.src = 'about:blank'; };
 same.src = '/child.html';
 onmessage = e => {
   if (e.source !== other.contentWindow) return;
-  third.onload = () => {
+  if (e.data == 'ready') {
+    // Once it is there, whether the one that navigated it reaches it.
+    third.onload = () => other.contentWindow.postMessage('reach', '*');
+    other.contentWindow.postMessage('third', '*');
+  } else {
+    initiator = e.data;
     done();
     other.onload = done;
     other.contentWindow.postMessage('itself', '*');
-  };
-  other.contentWindow.postMessage('third', '*');
+  }
 };
 </script>"#;
     let child = r#"<!DOCTYPE html><script>
 onmessage = e => {
   if (e.data == 'third') parent.frames[2].location.href = 'about:blank';
-  else location.href = 'about:blank';
+  else if (e.data == 'reach') {
+    let reached;
+    try { reached = typeof parent.frames[2].document === 'object'; } catch { reached = false; }
+    parent.postMessage(String(reached), '*');
+  } else location.href = 'about:blank';
 };
 onload = () => parent.postMessage('ready', '*');
 </script>"#;
@@ -2888,6 +2897,65 @@ onload = () => parent.postMessage('ready', '*');
     .unwrap();
     assert_eq!(
         headless::run_testharness(&server.url("/"), Duration::from_secs(30), network).unwrap(),
-        "other false false, same true true, third false false"
+        "other false false, same true true, third false false, by its initiator true"
+    );
+}
+
+/// The same within one renderer: a child frame of another origin of its
+/// parent's site navigates its sibling to `about:blank`, which is of the
+/// child's origin from then on: their parent can't reach it, the child
+/// can.
+#[test]
+fn about_blank_has_its_initiators_origin_among_one_sites_frames() {
+    use std::collections::HashMap;
+
+    use net::test_server::{Route, TestServer};
+    let network = net::NetworkContextParams {
+        host_resolver_rules: net::HostMappingRules::parse(
+            "MAP other.test 127.0.0.1, MAP sub.other.test 127.0.0.1",
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let page = r#"<!DOCTYPE html>
+<iframe id=child></iframe><iframe id=blank></iframe>
+<script>
+child.src = location.href.replace('other.test', 'sub.other.test') + 'child.html';
+const reached = f => {
+  let document = f.contentDocument !== null;
+  let window;
+  try { window = typeof f.contentWindow.document === 'object'; } catch { window = false; }
+  return `${document} ${window}`;
+};
+onmessage = e => {
+  if (e.source !== child.contentWindow) return;
+  if (e.data == 'ready') {
+    blank.onload = () => child.contentWindow.postMessage('reach', '*');
+    child.contentWindow.postMessage('navigate', '*');
+  } else {
+    testRunner.reportHarnessResults(`its parent ${reached(blank)}, its initiator ${e.data}`);
+  }
+};
+</script>"#;
+    let child = r#"<!DOCTYPE html><script>
+onmessage = e => {
+  if (e.data == 'navigate') parent.frames[1].location.href = 'about:blank';
+  else {
+    let reached;
+    try { reached = typeof parent.frames[1].document === 'object'; } catch { reached = false; }
+    parent.postMessage(String(reached), '*');
+  }
+};
+onload = () => parent.postMessage('ready', '*');
+</script>"#;
+    let server = TestServer::start(HashMap::from([
+        ("/".to_owned(), Route::ok("text/html", page)),
+        ("/child.html".to_owned(), Route::ok("text/html", child)),
+    ]))
+    .unwrap();
+    let url = server.url("/").replace("127.0.0.1", "other.test");
+    assert_eq!(
+        headless::run_testharness(&url, Duration::from_secs(30), network).unwrap(),
+        "its parent false false, its initiator true"
     );
 }

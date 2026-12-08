@@ -254,7 +254,8 @@ pub(crate) fn set_shadow_html_unsafe<'gc>(
 
 /// `Document.parseHTMLUnsafe(html)`: a new HTML document parsed from
 /// `html`, scripting disabled (it has no browsing context), its
-/// `<template shadowrootmode>`s attaching declarative shadow roots.
+/// `<template shadowrootmode>`s attaching declarative shadow roots; of the
+/// origin of the document whose script made it.
 pub(crate) fn parse_html_unsafe<'gc>(
     cx: &ApiCx<'_, 'gc>,
     window: Option<Gc<'gc, dom::Window>>,
@@ -262,6 +263,13 @@ pub(crate) fn parse_html_unsafe<'gc>(
 ) -> Result<NodeRef<'gc>, ApiError> {
     let document = html::parser::parse_document_unsafe_in(cx, html);
     cx.set_document_relevant_window(document, window);
+    crate::frame::commit_document(
+        cx,
+        document,
+        None,
+        protocol::sandbox::SandboxFlags::NONE,
+        window.map(|window| cx.window_document(window)),
+    );
     Ok(document)
 }
 

@@ -144,6 +144,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
                 false,
                 true,
                 origin_keyed,
+                None,
             )
             .expect("window");
         let got = eval_str(
@@ -244,6 +245,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             false,
             true,
             false,
+            None,
         )
         .expect("top window");
     run(
@@ -274,6 +276,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             false,
             true,
             false,
+            None,
         )
         .expect("sandboxed child");
     assert!(
@@ -283,7 +286,8 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
     );
     assert_eq!(log(&mut engine), "false / false / false");
 
-    // `inherit_origin` propagates site-keyed (`false`) to `about:blank`.
+    // An `about:blank` of another document's origin is keyed as that one
+    // is: site-keyed (`false`), whatever its own commit says.
     run(
         &mut engine,
         "var f3 = document.createElement('iframe');
@@ -300,14 +304,14 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             false,
             true,
             true,
+            Some(&top_doc),
         )
         .expect("about:blank");
-    engine.inherit_origin(child3, &blank_doc, &top_doc);
     assert!(
         !engine
             .dom_mut()
             .read(|cx| cx.document_origin_agent_cluster(blank_doc.get(cx.gc))),
-        "inherit_origin must propagate site-keyed OAC from source"
+        "an origin's source's site-keyed OAC must carry over"
     );
 
     // `window.open()` initial `about:blank` inherits opener's `originAgentCluster`.
@@ -330,6 +334,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 false,
                 dom_api::is_url_potentially_trustworthy(url),
                 origin_keyed,
+                None,
             )
             .expect("opener");
         let got = eval_str(
@@ -365,6 +370,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 false,
                 dom_api::is_url_potentially_trustworthy(url),
                 origin_keyed,
+                None,
             )
             .expect("parent");
         swap_engine.run_classic_script(
@@ -436,6 +442,7 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
                 false,
                 dom_api::is_url_potentially_trustworthy(url),
                 true,
+                None,
             )
             .expect("window");
         let got = eval_str(&mut engine, root, url, "document.domain");
@@ -459,6 +466,7 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
             false,
             dom_api::is_url_potentially_trustworthy(url),
             true,
+            None,
         )
         .expect("window");
     let got = eval_str(
@@ -499,6 +507,7 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
             false,
             dom_api::is_url_potentially_trustworthy(url),
             true,
+            None,
         )
         .expect("sandboxed");
     assert_eq!(eval_str(&mut sand_engine, root, url, "document.domain"), "");

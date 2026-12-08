@@ -561,6 +561,27 @@ pub struct TemplateContentData {
     pub(crate) rare: Member<NodeRareData>,
 }
 
+/// A document's origin (Blink's `SecurityOrigin`): decided once, as the
+/// document is made (`Cx::commit_document_origin`), and the same object for
+/// every document that has another's (an `about:` child frame's, one script
+/// makes with no window), so that two documents of one object are of the
+/// same origin with nothing compared, and `document.domain` set through
+/// one is set for them all.
+#[derive(GcObject)]
+pub struct SecurityOrigin {
+    /// The document it was decided for: the one whose URL gave it, or the
+    /// one sandboxed into it.
+    pub(crate) document: Member<Node>,
+    /// A tuple, or an opaque one (sandboxed, or a URL with no tuple
+    /// origin); none for a document with no URL.
+    pub(crate) origin: LocalExternal<Option<::url::Origin>>,
+    /// A new opaque one its document was sandboxed into, whatever its URL
+    /// (HTML's sandboxed origin browsing context flag).
+    pub(crate) sandboxed: bool,
+    /// The relaxed domain set via `document.domain` (none until it is).
+    pub(crate) domain: LocalExternal<RefCell<Option<String>>>,
+}
+
 /// A document's URL as it was set, and as it parsed then (Blink's `KURL`:
 /// its parts are read with no parse at each ask). Written in one place
 /// (`Cx::set_document_url`), so the two never differ.
@@ -670,28 +691,23 @@ pub struct DocumentData {
     /// The fonts its canvases were given, parsed (`canvas`'s
     /// `CanvasFontCache`); taken and put back, none until the first.
     pub(crate) canvas_fonts: External<Cell<Option<Box<canvas::CanvasFontCache>>>>,
-    /// The document it has its origin from, if not its URL or its iframe's
-    /// (`frame`'s `set_origin_source`).
-    pub(crate) origin_source: Member<Node>,
+    /// Its origin, as it was decided when the document was made (`frame`'s
+    /// `commit_document_origin`); none for a document nothing decided one
+    /// for, whose origin is its URL's at each ask.
+    pub(crate) origin: Member<SecurityOrigin>,
     /// Discarded: its browsing context went (`frame`).
     pub(crate) discarded: Cell<bool>,
     /// Its sandbox flags, as its host committed them (`frame`'s
-    /// `set_sandbox`): bits the DOM keeps and doesn't read, but for the
-    /// one that makes its origin a new opaque one (`opaque_origin`).
+    /// `set_sandbox`): bits the DOM keeps and doesn't read (the one that
+    /// makes its origin a new opaque one is told as its origin is
+    /// decided).
     pub(crate) sandbox_flags: Cell<u32>,
-    /// Its origin is a new opaque one, whatever its URL (HTML's sandboxed
-    /// origin browsing context flag): no other document's (`frame`).
-    pub(crate) opaque_origin: Cell<bool>,
     /// Whether this document's agent cluster is origin-keyed
     /// (`window.originAgentCluster`; Blink's
     /// `GetAgentClusterKey().IsOriginKeyed()`). Defaults to `true` (matching
     /// Chrome's secure-context and opaque-origin default); Browser-committed
     /// documents set it from `CommitNavigation.origin_agent_cluster`.
     pub(crate) origin_agent_cluster: Cell<bool>,
-    /// The relaxed domain set via `document.domain` on this `origin_document`
-    /// (`None` until mutated; shared by any document whose `origin_document`
-    /// resolves here, such as `about:blank` and `about:srcdoc`).
-    pub(crate) domain: LocalExternal<RefCell<Option<String>>>,
     /// Scripting is disabled for it, sandboxed so (the sandboxed scripts
     /// flag): its lazy images aren't (`frame`, `image`).
     pub(crate) scripts_sandboxed: Cell<bool>,

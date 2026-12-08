@@ -13,11 +13,14 @@
 //! recorded before the first `<iframe>`, or script element that may run,
 //! is made.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use elise::Gc;
+use elise::{Gc, LocalExternal};
 
-use crate::{Cx, Microtasks, NodeId, NodeKind, NodeRef, QualifiedName, names};
+use crate::{
+    Cx, Microtasks, NodeId, NodeKind, NodeRef, QualifiedName, SecurityOrigin, SecurityOriginInit,
+    names, sites,
+};
 
 /// What happened to an element that has steps for the engine to run once
 /// the operation is over (`Cx::take_element_changes`).
@@ -589,60 +592,175 @@ impl<'gc> Cx<'_, 'gc> {
         self.frame_owner_element(self.frame_of_document(document)?)
     }
 
-    /// The document whose URL gives `document` its origin: the one it has
-    /// it from (`set_origin_source`), itself, or for an `about:` document
-    /// of a child frame (its initial `about:blank`, an `about:srcdoc`) or a
-    /// `javascript:` URL's (the empty document its host commits), its
-    /// iframe's document's, as its creator's (HTML's: a `javascript:` URL's
-    /// document has its initiator's origin).
-    /// A sandboxed one (`set_sandbox` with an opaque origin) is its own:
-    /// it has no other's.
-    pub fn origin_document(&self, document: NodeRef<'gc>) -> NodeRef<'gc> {
-        let mut at = document;
-        // A frame tree is fewer than u16::MAX deep.
-        for _ in 0..u16::MAX {
-            if self.has_opaque_origin(at) {
-                break;
-            }
-            if let Some(source) = self
-                .document_data(at)
-                .and_then(|data| data.into_ref().origin_source.get(self.gc))
-            {
-                return source;
-            }
-            let about = self.with_parsed_document_url(at, |url| {
-                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))
-            });
-            match self.frame_owner(at) {
-                Some(owner) if about => at = self.document_of(owner),
-                _ => break,
-            }
-        }
-        at
+    /// `document`'s origin as it was decided (`commit_document_origin`), if
+    /// one was.
+    pub fn security_origin(&self, document: NodeRef<'gc>) -> Option<Gc<'gc, SecurityOrigin>> {
+        self.document_data(document)?.into_ref().origin.get(self.gc)
     }
 
-    /// `document` has its origin from `source` (HTML's: an `about:blank`
-    /// navigated to has its initiator's), as `source` has it now: its
-    /// `origin_document` is `source`'s from now on.
-    pub fn set_origin_source(&self, document: NodeRef<'gc>, source: NodeRef<'gc>) {
-        let source = self.origin_document(source);
-        if Gc::ptr_eq(source, document) {
-            return;
+    /// `document`'s origin, decided now from its URL if nothing decided it
+    /// (a document another has its origin from, or `document.domain` is
+    /// set for, needs the object).
+    fn ensure_security_origin(&self, document: NodeRef<'gc>) -> Gc<'gc, SecurityOrigin> {
+        if let Some(origin) = self.security_origin(document) {
+            return origin;
         }
+        let origin = self.with_parsed_document_url(document, |url| url.map(url::Url::origin));
+        let made = self.new_security_origin(document, origin, false);
         self.ensure_document_data(document)
-            .origin_source
-            .set(self.gc, Some(source));
+            .origin
+            .set(self.gc, Some(made));
+        made
     }
 
-    /// `document`'s origin, as its URL's (`origin_document`'s): none
-    /// without one; an opaque one for a document sandboxed so (a new one
-    /// each time: which document has it is its `origin_document`).
-    pub fn document_origin(&self, document: NodeRef<'gc>) -> Option<url::Origin> {
-        let document = self.origin_document(document);
-        if self.has_opaque_origin(document) {
-            return Some(url::Origin::new_opaque());
+    fn new_security_origin(
+        &self,
+        document: NodeRef<'gc>,
+        origin: Option<url::Origin>,
+        sandboxed: bool,
+    ) -> Gc<'gc, SecurityOrigin> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            SecurityOriginInit {
+                document: Some(document),
+                origin: LocalExternal::new(origin),
+                sandboxed,
+                domain: LocalExternal::new(RefCell::new(None)),
+            },
+        )
+    }
+
+    /// `document` is at `url` (none for one with no URL), and its origin
+    /// is decided: once, as the document is made (HTML's "determine the
+    /// origin"; Blink's `DocumentLoader::CalculateOrigin`, WebKit's
+    /// `SecurityPolicy::determineOrigin`), from all that says what it is.
+    /// `sandboxed` into an origin of its own, a new opaque one whatever
+    /// else; else `source`'s, the same object (an `about:` or
+    /// `javascript:` document's creator's, a document script makes with no
+    /// window its maker's: `document.domain` set through either is set for
+    /// both); else its URL's. Its URL changes after this (`set_document_url`)
+    /// only to one of the same origin.
+    pub fn commit_document_origin(
+        &self,
+        document: NodeRef<'gc>,
+        url: Option<&str>,
+        sandboxed: bool,
+        source: Option<NodeRef<'gc>>,
+    ) {
+        debug_assert!(
+            self.security_origin(document).is_none(),
+            "a document's origin is decided once"
+        );
+        if let Some(url) = url {
+            self.set_document_url(document, url);
         }
-        self.with_parsed_document_url(document, |url| url.map(url::Url::origin))
+        let origin = match source.filter(|_| !sandboxed) {
+            Some(source) => self.ensure_security_origin(source),
+            None => {
+                let origin = if sandboxed {
+                    Some(url::Origin::new_opaque())
+                } else {
+                    self.with_parsed_document_url(document, |url| url.map(url::Url::origin))
+                };
+                self.new_security_origin(document, origin, sandboxed)
+            }
+        };
+        self.ensure_document_data(document)
+            .origin
+            .set(self.gc, Some(origin));
+    }
+
+    /// The document `document`'s origin was decided for: itself, or the
+    /// one it has its origin from (and that one's, as it was then).
+    pub fn origin_document(&self, document: NodeRef<'gc>) -> NodeRef<'gc> {
+        match self.security_origin(document) {
+            Some(origin) => origin.document.get(self.gc).expect("an origin's document"),
+            None => document,
+        }
+    }
+
+    /// `document`'s origin, lent: the one decided for it, or its URL's
+    /// for a document nothing decided one for; none without either.
+    fn with_document_origin<R>(
+        &self,
+        document: NodeRef<'gc>,
+        f: impl FnOnce(Option<&url::Origin>) -> R,
+    ) -> R {
+        match self.security_origin(document) {
+            Some(origin) => f(origin.into_ref().origin.as_ref()),
+            None => {
+                let origin =
+                    self.with_parsed_document_url(document, |url| url.map(url::Url::origin));
+                f(origin.as_ref())
+            }
+        }
+    }
+
+    /// `document`'s origin (an opaque one a new one each time: which
+    /// documents have it is their `origin_document`); none for a document
+    /// with no URL.
+    pub fn document_origin(&self, document: NodeRef<'gc>) -> Option<url::Origin> {
+        self.with_document_origin(document, |origin| match origin? {
+            tuple @ url::Origin::Tuple(..) => Some(tuple.clone()),
+            url::Origin::Opaque(_) => Some(url::Origin::new_opaque()),
+        })
+    }
+
+    /// Whether `a` and `b` have one origin: the same object, with nothing
+    /// compared (a document nothing decided one for is of its own).
+    fn one_origin(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
+        match (self.security_origin(a), self.security_origin(b)) {
+            (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+            _ => Gc::ptr_eq(a, b),
+        }
+    }
+
+    /// Whether `a` and `b` are of the same origin (HTML's "same origin"):
+    /// one origin, or the same tuple (an opaque one is no other's).
+    pub fn same_origin(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
+        self.one_origin(a, b)
+            || self.with_document_origin(a, |a| {
+                self.with_document_origin(
+                    b,
+                    |b| matches!((a, b), (Some(a), Some(b)) if a.is_tuple() && a == b),
+                )
+            })
+    }
+
+    /// Whether `a` and `b` are same origin-domain (HTML's "same
+    /// origin-domain"; Blink's `SecurityOrigin::IsSameOriginDomainWith`):
+    /// one origin (a shared opaque one too); else neither opaque, and with
+    /// `document.domain` set for both, of the same scheme and domain (the
+    /// port ignored); for neither, the same tuple; for one alone, not.
+    pub fn same_origin_domain(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
+        if self.one_origin(a, b) {
+            return true;
+        }
+        self.with_document_origin(a, |origin_a| {
+            self.with_document_origin(b, |origin_b| {
+                let (
+                    Some(url::Origin::Tuple(scheme_a, host_a, port_a)),
+                    Some(url::Origin::Tuple(scheme_b, host_b, port_b)),
+                ) = (origin_a, origin_b)
+                else {
+                    return false;
+                };
+                let domain = |document| self.security_origin(document);
+                let (domain_a, domain_b) = (domain(a), domain(b));
+                let domain_a = domain_a.as_ref().map(|origin| origin.domain.borrow());
+                let domain_b = domain_b.as_ref().map(|origin| origin.domain.borrow());
+                match (
+                    domain_a.as_ref().and_then(|domain| domain.as_deref()),
+                    domain_b.as_ref().and_then(|domain| domain.as_deref()),
+                ) {
+                    (Some(domain_a), Some(domain_b)) => {
+                        scheme_a == scheme_b && domain_a == domain_b
+                    }
+                    (None, None) => scheme_a == scheme_b && host_a == host_b && port_a == port_b,
+                    _ => false,
+                }
+            })
+        })
     }
 
     /// Sets whether `document`'s agent cluster is origin-keyed
@@ -668,16 +786,14 @@ impl<'gc> Cx<'_, 'gc> {
     /// The relaxed domain set via `document.domain` on `document`'s
     /// `origin_document`, if any.
     pub fn document_domain(&self, document: NodeRef<'gc>) -> Option<String> {
-        let origin_doc = self.origin_document(document);
-        self.document_data(origin_doc)
-            .and_then(|data| data.into_ref().domain.borrow().clone())
+        self.security_origin(document)
+            .and_then(|origin| origin.into_ref().domain.borrow().clone())
     }
 
     /// Whether `document`'s `origin_document` has had `document.domain` set.
     pub fn has_document_domain(&self, document: NodeRef<'gc>) -> bool {
-        let origin_doc = self.origin_document(document);
-        self.document_data(origin_doc)
-            .is_some_and(|data| data.into_ref().domain.borrow().is_some())
+        self.security_origin(document)
+            .is_some_and(|origin| origin.into_ref().domain.borrow().is_some())
     }
 
     /// Sets `document`'s `origin_document`'s relaxed domain (HTML's
@@ -685,8 +801,9 @@ impl<'gc> Cx<'_, 'gc> {
     /// so the engine updates affected realms' V8 security tokens synchronously
     /// before returning to script.
     pub fn set_document_domain(&self, document: NodeRef<'gc>, domain: String) {
+        let origin = self.ensure_security_origin(document);
+        *origin.into_ref().domain.borrow_mut() = Some(domain);
         let origin_doc = self.origin_document(document);
-        *self.ensure_document_data(origin_doc).domain.borrow_mut() = Some(domain);
         self.changes
             .domain_changes
             .borrow_mut()
@@ -985,19 +1102,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `document` is sandboxed by `flags` (its host's, as it committed or
     /// as its frame was made): bits the DOM keeps for its users
-    /// (`sandbox_flags`); with `opaque_origin`, its origin is a new opaque
-    /// one from now on, whatever its URL or creator; with
-    /// `scripts_sandboxed`, scripting is disabled for it.
-    pub fn set_sandbox(
-        &self,
-        document: NodeRef<'gc>,
-        flags: u32,
-        opaque_origin: bool,
-        scripts_sandboxed: bool,
-    ) {
+    /// (`sandbox_flags`); with `scripts_sandboxed`, scripting is disabled
+    /// for it. (One sandboxed into an origin of its own is told so as its
+    /// origin is decided: `commit_document_origin`.)
+    pub fn set_sandbox(&self, document: NodeRef<'gc>, flags: u32, scripts_sandboxed: bool) {
         let data = self.ensure_document_data(document);
         data.sandbox_flags.set(flags);
-        data.opaque_origin.set(opaque_origin);
         data.scripts_sandboxed.set(scripts_sandboxed);
     }
 
@@ -1014,9 +1124,10 @@ impl<'gc> Cx<'_, 'gc> {
             .map_or(0, |data| data.into_ref().sandbox_flags.get())
     }
 
-    /// Whether `document`'s origin is a new opaque one, sandboxed so.
+    /// Whether `document`'s origin is a new opaque one a document was
+    /// sandboxed into (its own, or its source's).
     pub fn has_opaque_origin(&self, document: NodeRef<'gc>) -> bool {
-        self.document_data(document)
-            .is_some_and(|data| data.into_ref().opaque_origin.get())
+        self.security_origin(document)
+            .is_some_and(|origin| origin.sandboxed)
     }
 }

@@ -1660,9 +1660,29 @@ fn refuse_sandboxed_navigation<'gc>(
     false
 }
 
-/// `document` is sandboxed by `flags`, as its host committed it: the DOM
-/// keeps them, its origin a new opaque one with the origin flag, scripting
-/// disabled for it with the scripts flag.
+/// A new document `document` is at `url` (none for one with no URL),
+/// sandboxed by `flags`, and its origin is decided, once, from them and
+/// `source` (`Cx::commit_document_origin`): a new opaque one with the
+/// origin flag; else `source`'s, the document it has its origin from (an
+/// `about:` or `javascript:` document's creator, a document script makes
+/// with no window its maker); else its URL's. Every document a host or
+/// script makes comes through here.
+pub fn commit_document<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+    url: Option<&str>,
+    flags: protocol::sandbox::SandboxFlags,
+    source: Option<dom::NodeRef<'gc>>,
+) {
+    use protocol::sandbox::SandboxFlags;
+    set_document_sandbox(cx, document, flags);
+    cx.commit_document_origin(document, url, flags.contains(SandboxFlags::ORIGIN), source);
+}
+
+/// `document` is sandboxed by `flags`: the DOM keeps them (what its
+/// windows and child frames are sandboxed by), scripting disabled for it
+/// with the scripts flag. Its origin is not theirs to change: one
+/// sandboxed into an origin of its own is made so (`commit_document`).
 pub fn set_document_sandbox<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     document: dom::NodeRef<'gc>,
@@ -1672,7 +1692,6 @@ pub fn set_document_sandbox<'gc>(
     cx.set_sandbox(
         document,
         flags.bits(),
-        flags.contains(SandboxFlags::ORIGIN),
         flags.contains(SandboxFlags::SCRIPTS),
     );
 }
@@ -1738,49 +1757,20 @@ pub fn origin<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) -> Option
     cx.document_origin(document)
 }
 
-/// Whether `a` and `b` are of the same origin: their origins' documents
-/// (`origin_document`) the same one, or their URLs' origins the same tuple
-/// (an opaque one is no other document's).
+/// Whether `a` and `b` are of the same origin: one origin (the object
+/// they share), or the same tuple (an opaque one is no other's).
 pub fn same_origin<'gc>(cx: &dom::Cx<'_, 'gc>, a: dom::NodeRef<'gc>, b: dom::NodeRef<'gc>) -> bool {
-    let (a, b) = (cx.origin_document(a), cx.origin_document(b));
-    if elise::Gc::ptr_eq(a, b) {
-        return true;
-    }
-    match (origin(cx, a), origin(cx, b)) {
-        (Some(a), Some(b)) => a.is_tuple() && a == b,
-        _ => false,
-    }
+    cx.same_origin(a, b)
 }
 
 /// Whether `a` and `b` are same origin-domain (HTML's "same origin-domain";
-/// Blink's `SecurityOrigin::IsSameOriginDomainWith`):
-/// - Same `origin_document`: always true (including shared opaque origins).
-/// - Either opaque: false.
-/// - Both have `document.domain` set: same scheme and equal domain (port ignored).
-/// - Neither has `document.domain` set: same tuple origin (scheme, host, port).
-/// - Only one has `document.domain` set: false.
+/// Blink's `SecurityOrigin::IsSameOriginDomainWith`): one origin (a shared
+/// opaque one too); else neither opaque, and by `document.domain` if both
+/// set it, by the tuple if neither did.
 pub fn same_origin_domain<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     a: dom::NodeRef<'gc>,
     b: dom::NodeRef<'gc>,
 ) -> bool {
-    let (a, b) = (cx.origin_document(a), cx.origin_document(b));
-    if elise::Gc::ptr_eq(a, b) {
-        return true;
-    }
-    if cx.has_opaque_origin(a) || cx.has_opaque_origin(b) {
-        return false;
-    }
-    let (
-        Some(url::Origin::Tuple(scheme_a, host_a, port_a)),
-        Some(url::Origin::Tuple(scheme_b, host_b, port_b)),
-    ) = (origin(cx, a), origin(cx, b))
-    else {
-        return false;
-    };
-    match (cx.document_domain(a), cx.document_domain(b)) {
-        (Some(domain_a), Some(domain_b)) => scheme_a == scheme_b && domain_a == domain_b,
-        (None, None) => scheme_a == scheme_b && host_a == host_b && port_a == port_b,
-        _ => false,
-    }
+    cx.same_origin_domain(a, b)
 }

@@ -114,19 +114,26 @@ impl V8Engine {
     }
 
     /// Whether a document at `url` replacing the initial `about:blank`
-    /// `initial` is same origin-domain with it (HTML's window reuse check):
-    /// one of the same tuple origin when `initial` has not set
-    /// `document.domain` (a new HTTP(S) document starts with no domain); in a
-    /// child frame, an `about:` one (`about:srcdoc`, `about:blank`) or a
-    /// `javascript:` URL's too, whose origin is the parent's. (A main frame's
-    /// `about:blank` has its origin from whoever navigated it, which the
-    /// commit says after this, if at all: it gets a window of its own, as
-    /// before.)
-    fn inherits_origin(&mut self, initial: &NodeRoot, main_frame: bool, url: &str) -> bool {
-        if !main_frame && (url.starts_with("about:") || url.starts_with("javascript:")) {
-            return true;
+    /// `initial` is same origin-domain with it (HTML's window reuse check),
+    /// by what decides the new one's origin (`dom_api::commit_document`):
+    /// `source`'s, the document it has its origin from (the one its host
+    /// named, or a child frame's iframe's for an `about:` or `javascript:`
+    /// URL), if it has one; else its URL's, the same tuple origin when
+    /// `initial` has not set `document.domain` (a new HTTP(S) document
+    /// starts with no domain).
+    fn keeps_initial_window(
+        &mut self,
+        initial: &NodeRoot,
+        url: &str,
+        source: Option<&NodeRoot>,
+    ) -> bool {
+        let state = self.state();
+        if let Some(source) = source {
+            return state
+                .dom
+                .read(|cx| dom_api::same_origin_domain(cx, initial.get(cx.gc), source.get(cx.gc)));
         }
-        let (of_initial, has_domain) = self.state().dom.read(|cx| {
+        let (of_initial, has_domain) = state.dom.read(|cx| {
             let doc = initial.get(cx.gc);
             (dom_api::origin(cx, doc), cx.has_document_domain(doc))
         });
@@ -150,14 +157,14 @@ impl V8Engine {
     }
 
     /// `create_window` for a child frame whose initial `about:blank`'s
-    /// window stays (`inherits_origin`).
+    /// window stays (`keeps_initial_window`), its new document as `new`
+    /// says.
     fn reuse_initial_window(
         &mut self,
         frame: FrameId,
         context: &v8::Global<v8::Context>,
-        url: &str,
         time_origin: Instant,
-        owner: &NodeRoot,
+        new: &Committed<'_>,
     ) -> NodeRoot {
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
@@ -171,14 +178,11 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_url(document, url);
+            let source = new.source.map(|source| source.get(cx.gc));
+            dom_api::commit_document(cx, document, Some(new.url), new.flags, source);
             cx.reuse_window(window, document);
             cx.set_window_time_origin(window, time_origin);
             cx.set_ready_state(document, dom::DocumentReadyState::Loading);
-            let owner_ref = owner.get(cx.gc);
-            if url.starts_with("about:") || url.starts_with("javascript:") {
-                cx.set_origin_source(document, cx.document_of(owner_ref));
-            }
             if let Some(shown) = cx.frame(frame.0) {
                 cx.set_frame_document(shown, document);
             }
@@ -197,7 +201,7 @@ impl V8Engine {
     }
 
     /// `create_window` for a main frame whose initial `about:blank`'s window
-    /// stays (`inherits_origin`): a popup's first document of its opener's
+    /// stays (`keeps_initial_window`): a popup's first document of its opener's
     /// origin, which keeps the window its opener had (`w = open(url);
     /// w.onload = ...`). As a main frame's new document does otherwise, the
     /// old one's workers and child frames go and the local root's input
@@ -207,8 +211,8 @@ impl V8Engine {
         frame: FrameId,
         local_root: FrameId,
         context: &v8::Global<v8::Context>,
-        url: &str,
         time_origin: Instant,
+        new: &Committed<'_>,
     ) -> NodeRoot {
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
@@ -239,7 +243,8 @@ impl V8Engine {
                 .unwrap::<Window>(cx.gc, global)
                 .expect("a realm's window");
             let document = cx.create_document(true);
-            cx.set_document_url(document, url);
+            let source = new.source.map(|source| source.get(cx.gc));
+            dom_api::commit_document(cx, document, Some(new.url), new.flags, source);
             cx.reuse_window(window, document);
             let gone: Vec<FrameId> = cx
                 .frame(frame.0)
@@ -910,16 +915,6 @@ impl ScriptEngine for V8Engine {
         });
     }
 
-    fn create_window(
-        &mut self,
-        frame: FrameId,
-        url: &str,
-        time_origin: Instant,
-    ) -> Option<NodeRoot> {
-        let is_secure_context = dom_api::is_url_potentially_trustworthy(url);
-        self.create_window_reusing(frame, url, time_origin, true, false, is_secure_context)
-    }
-
     fn create_sandboxed_window(
         &mut self,
         frame: FrameId,
@@ -929,74 +924,28 @@ impl ScriptEngine for V8Engine {
         cross_origin_isolated: bool,
         is_secure_context: bool,
         origin_agent_cluster: bool,
+        origin_source: Option<&NodeRoot>,
     ) -> Option<NodeRoot> {
         let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
         let document = self.create_window_reusing(
             frame,
             url,
             time_origin,
-            !opaque,
+            flags,
             cross_origin_isolated,
             is_secure_context,
+            origin_source,
         )?;
         self.state().dom.mutate(|cx| {
             let doc = document.get(cx.gc);
-            dom_api::set_document_sandbox(cx, doc, flags);
-            cx.set_document_origin_agent_cluster(doc, origin_agent_cluster || opaque);
+            // Keyed as the document it has its origin from is.
+            let origin_keyed = match origin_source.filter(|_| !opaque) {
+                Some(source) => cx.document_origin_agent_cluster(source.get(cx.gc)),
+                None => origin_agent_cluster || opaque,
+            };
+            cx.set_document_origin_agent_cluster(doc, origin_keyed);
         });
-        if opaque {
-            self.give_opaque_token(frame);
-        }
         Some(document)
-    }
-
-    fn inherit_origin(&mut self, frame: FrameId, document: &NodeRoot, source: &NodeRoot) {
-        let Some((context, _)) = self.frame_context_and_document(frame) else {
-            return;
-        };
-        if self
-            .state()
-            .dom
-            .read(|cx| cx.has_opaque_origin(document.get(cx.gc)))
-        {
-            return;
-        }
-        let state = self.state();
-        let (origin_document, origin, has_domain) = state.dom.mutate(|cx| {
-            let doc = document.get(cx.gc);
-            let src = source.get(cx.gc);
-            cx.set_origin_source(doc, src);
-            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(src));
-            let origin_document = cx.origin_document(src);
-            (
-                cx.node_id(origin_document),
-                cx.document_origin(origin_document),
-                cx.has_document_domain(origin_document),
-            )
-        });
-        let shown = state
-            .frames
-            .of_document(&state.dom, origin_document)
-            .map(|shown| shown.engine.context.clone());
-        let isolate = self.data.isolate();
-        v8::scope!(let scope, isolate);
-        let context = v8::Local::new(scope, &context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        if has_domain {
-            context.use_default_security_token();
-        } else {
-            match shown {
-                Some(shown) => {
-                    let shown = v8::Local::new(scope, &shown);
-                    let token = shown.get_security_token(scope);
-                    context.set_security_token(token);
-                }
-                None => {
-                    let mut scope = state::scope(scope).expect("the engine's DOM");
-                    crate::frames::set_origin_token(&mut scope, context, origin);
-                }
-            }
-        }
     }
 
     fn local_root_take_frame_requests(&mut self, root: FrameId) -> Vec<dom_api::FrameRequest> {
@@ -2312,46 +2261,51 @@ impl ScriptEngine for V8Engine {
     }
 }
 
-impl V8Engine {
-    fn give_opaque_token(&mut self, frame: FrameId) {
-        let Some((context, _)) = self.frame_context_and_document(frame) else {
-            return;
-        };
-        let isolate = self.data.isolate();
-        v8::scope!(let scope, isolate);
-        let context = v8::Local::new(scope, &context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let mut scope = state::scope(scope).expect("the engine's DOM");
-        crate::frames::set_origin_token(&mut scope, context, None);
-    }
+/// What a new document is committed with (`dom_api::commit_document`): its
+/// URL, its sandbox, and the document it has its origin from if not its
+/// URL.
+struct Committed<'a> {
+    url: &'a str,
+    flags: dom_api::SandboxFlags,
+    source: Option<&'a NodeRoot>,
+}
 
+impl V8Engine {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards flat browser commit flags into window realm creation"
+    )]
     fn create_window_reusing(
         &mut self,
         frame: FrameId,
         url: &str,
         time_origin: Instant,
-        reuse: bool,
+        flags: dom_api::SandboxFlags,
         cross_origin_isolated: bool,
         is_secure_context: bool,
+        origin_source: Option<&NodeRoot>,
     ) -> Option<NodeRoot> {
         // HTML's: an initial `about:blank` navigated to a document of its
         // origin keeps its window ("If browsingContext's active document's
         // is initial about:blank is true, and [its] origin is same
         // origin-domain with navigationParams's origin, then set window to
         // browsingContext's active window"): a child frame's, and a
-        // popup's (a main frame's, of its opener's origin).
+        // popup's (a main frame's, of its opener's origin). One sandboxed
+        // into an origin of its own is no document's before it.
+        let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
         let initial = {
             let state = self.state();
             state
                 .frames
                 .get(frame)
-                .filter(|known| reuse && known.initial)
+                .filter(|known| !opaque && known.initial)
                 .and_then(|known| {
                     // Where it is: the DOM's tree's.
                     let (local_root, owner) = state.dom.read(|cx| {
                         Some((
                             dom_api::frame_tree::local_root(cx, frame)?,
-                            dom_api::frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
+                            dom_api::frame_tree::owner(cx, frame)
+                                .map(|owner| cx.root(cx.document_of(owner))),
                         ))
                     })?;
                     Some((
@@ -2367,38 +2321,49 @@ impl V8Engine {
                 .state()
                 .dom
                 .read(|cx| cx.has_opaque_origin(document.get(cx.gc)))
-            && self.inherits_origin(&document, owner.is_none(), url)
         {
-            let document = match owner {
-                Some(owner) => self.reuse_initial_window(frame, &context, url, time_origin, &owner),
-                None => {
-                    self.reuse_initial_top_window(frame, local_root, &context, url, time_origin)
+            // The document the new one has its origin from, if not its
+            // URL: as `install_new_document` finds it.
+            let main_frame = owner.is_none();
+            let source = origin_source
+                .cloned()
+                .or_else(|| owner.filter(|_| dom_api::inherits_owners_origin(url)));
+            if self.keeps_initial_window(&document, url, source.as_ref()) {
+                let new = Committed {
+                    url,
+                    flags,
+                    source: source.as_ref(),
+                };
+                let document = if main_frame {
+                    self.reuse_initial_top_window(frame, local_root, &context, time_origin, &new)
+                } else {
+                    self.reuse_initial_window(frame, &context, time_origin, &new)
+                };
+                // The window has the capabilities its new document was committed
+                // with (its initial `about:blank` had its creator's), and what
+                // that now lets it have.
+                let was_secure = self.state().dom.mutate(|cx| {
+                    let doc = document.get(cx.gc);
+                    let prev = dom_api::document_is_secure_context(cx, doc);
+                    dom_api::set_document_cross_origin_isolated(cx, doc, cross_origin_isolated);
+                    dom_api::set_document_is_secure_context(cx, doc, is_secure_context);
+                    prev
+                });
+                let isolate = self.data.isolate();
+                v8::scope!(let scope, isolate);
+                let context = v8::Local::new(scope, &context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                if !was_secure && is_secure_context {
+                    let proxy = context.global(scope);
+                    crate::templates::upgrade_to_secure_context(
+                        scope,
+                        proxy,
+                        crate::templates::GlobalKind::Window,
+                    );
                 }
-            };
-            // The window has the capabilities its new document was committed
-            // with (its initial `about:blank` had its creator's), and what
-            // that now lets it have.
-            let was_secure = self.state().dom.mutate(|cx| {
-                let doc = document.get(cx.gc);
-                let prev = dom_api::document_is_secure_context(cx, doc);
-                dom_api::set_document_cross_origin_isolated(cx, doc, cross_origin_isolated);
-                dom_api::set_document_is_secure_context(cx, doc, is_secure_context);
-                prev
-            });
-            let isolate = self.data.isolate();
-            v8::scope!(let scope, isolate);
-            let context = v8::Local::new(scope, &context);
-            let scope = &mut v8::ContextScope::new(scope, context);
-            if !was_secure && is_secure_context {
-                let proxy = context.global(scope);
-                crate::templates::upgrade_to_secure_context(
-                    scope,
-                    proxy,
-                    crate::templates::GlobalKind::Window,
-                );
+                crate::conditional_features::install(scope, context);
+                return Some(document);
             }
-            crate::conditional_features::install(scope, context);
-            return Some(document);
         }
         let isolate = self.data.isolate();
         v8::scope!(let scope, isolate);
@@ -2412,6 +2377,8 @@ impl V8Engine {
             time_origin,
             cross_origin_isolated,
             is_secure_context,
+            flags,
+            origin_source,
         )
     }
 

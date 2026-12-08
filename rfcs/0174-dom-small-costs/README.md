@@ -161,13 +161,16 @@ WebKit 和 Gecko：
 2026-12-08（1b 開始前，使用者確認）：
 
 4. **origin 是一個 GC 管的物件，文件指向它**；繼承的文件指到同一個。裡面是 scheme、host、port 或 opaque，和 `document.domain`。同源檢查先比是不是同一個物件。不選「身分照舊是來源的那份文件，只在每份文件上快取推出來的結果」：行為不變、風險最小，但同一件事還是分散在幾個欄位。
-5. **origin 在一個地方決定**：每個建文件的地方把 URL、sandbox、來源一次交給同一個函式，當場決定；原本分開的「設來源」和「sandbox 成 opaque」併進去。之後只有同源的 URL 變更（`pushState` 等）會再設 URL，不動 origin。另留一個有名目的窄入口給「之後才知道要換成 opaque」的情況（有沒有這條路在整理時確認）；定了之後從別的地方再設，在 debug build 是 assert（Blink 的 `SetSecurityOrigin` 是 `CHECK`）。不選「三個 setter 留著、各自更新 origin 的物件」：結果會看呼叫的順序。三家都是前者（`details.md` 的「origin 在哪裡決定（2026-12-08 讀原始碼）」）。
+5. **origin 在一個地方決定**：每個建文件的地方把 URL、sandbox、來源一次交給同一個函式，當場決定；原本分開的「設來源」和「sandbox 成 opaque」併進去。之後只有同源的 URL 變更（`pushState` 等）會再設 URL，不動 origin。「之後才知道要換成 opaque」的窄入口沒有留：整理時確認實際的程式沒有這條路（sandbox 旗標在 commit 時就有），只有測試在文件建好之後才設旗標；之後才設的旗標（`set_document_sandbox`）只記著、不動 origin。定了之後從別的地方再設，在 debug build 是 assert（Blink 的 `SetSecurityOrigin` 是 `CHECK`）。不選「三個 setter 留著、各自更新 origin 的物件」：結果會看呼叫的順序。三家都是前者（`details.md` 的「origin 在哪裡決定（2026-12-08 讀原始碼）」）。
+
+2026-12-08（1b 做完，使用者看過之後確認）：
+
+6. **1b 留著，和改之前結果不同的七種情況都照新的**（`progress.md` 的「1b（2026-12-08，Linux x86-64）」）：對照的表格式測試改完一字不改地通過；初始 `about:blank` 的 window 沿不沿用的兩種情況照 HTML 的 same origin-domain，和 Blink 的 `ShouldReuseDOMWindow` 一致（子 frame 被別的 origin 的文件導覽到 `about:blank` 時建新的 window；popup 被同源的 opener 導覽過去時沿用）。不選「把建好之後換 token 的那一步加回來」維持原樣：舊的做法會讓新文件拿到舊 origin 放過東西的 window。
 
 ## 待決定
 
-1. **第 1 段 1b 和現在每次推的結果不同的情況**：先寫表格式的測試，改完對照，不同的逐一列給使用者看。
-2. **第 2 段要不要做陣列**（那一段開始時定）。2026-12-08 的看法：做。
-3. **第 5 段的 `unsafe` 規則**：到那一段再問。
+1. **第 2 段要不要做陣列**（那一段開始時定）。2026-12-08 的看法：做。
+2. **第 5 段的 `unsafe` 規則**：到那一段再問。
 
 ## 之後的可能
 

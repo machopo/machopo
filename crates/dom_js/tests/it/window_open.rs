@@ -325,6 +325,7 @@ fn a_new_windows_initial_about_blank_has_its_openers_capability() {
                 isolated,
                 dom_api::is_url_potentially_trustworthy(url),
                 true,
+                None,
             )
             .expect("the opener's window");
         let result = eval_in(
@@ -809,6 +810,39 @@ fn a_popups_first_document_of_its_openers_origin_keeps_its_window() {
             "{url}"
         );
     }
+
+    // An `about:blank` its opener navigated it to is of its opener's
+    // origin, as its host commits it: its window stays.
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/opener",
+        "window.open('').mark = 'kept';",
+    );
+    let root = engine
+        .frame_of_token(client.opened_tokens()[3])
+        .expect("popup frame");
+    let opener_document = engine
+        .local_root(opener_root)
+        .unwrap()
+        .document()
+        .expect("the opener's document");
+    engine
+        .create_sandboxed_window(
+            root,
+            "about:blank",
+            Instant::now(),
+            SandboxFlags::NONE,
+            false,
+            true,
+            true,
+            Some(&opener_document),
+        )
+        .unwrap();
+    assert_eq!(
+        eval_in(&mut engine, root, "about:blank", "window.mark"),
+        "kept"
+    );
 }
 
 #[test]
@@ -940,6 +974,7 @@ fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
             false,
             true,
             true,
+            None,
         )
         .unwrap();
     let got = eval_in(

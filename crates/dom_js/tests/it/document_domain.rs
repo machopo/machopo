@@ -1,7 +1,7 @@
 //! `document.domain` setter validation, COI / origin-keyed no-op warnings,
 //! synchronous V8 security token updates, `same_origin_domain` checks across
 //! `Window`/`Location`/`contentDocument`/`frameElement`/`javascript:`/fragment
-//! load/`isInputPending`/`inherits_origin`, and `WebAssembly.Module` structured
+//! load/`isInputPending`/`keeps_initial_window`, and `WebAssembly.Module` structured
 //! clone locked to the sender's agent cluster.
 
 use std::time::Instant;
@@ -45,6 +45,7 @@ fn setup_top(url: &str, sandbox: SandboxFlags, coi: bool, oac: bool) -> crate::T
             coi,
             dom_api::is_url_potentially_trustworthy(url),
             oac,
+            None,
         )
         .expect("top window");
     run_top(
@@ -92,6 +93,7 @@ fn add_child(
             coi,
             dom_api::is_url_potentially_trustworthy(child_url),
             oac,
+            None,
         )
         .expect("child window");
     run_in(
@@ -511,6 +513,7 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
             false,
             true,
             false,
+            None,
         )
         .expect("navigated");
     run_top(
@@ -522,7 +525,7 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
     );
     assert_eq!(log(&mut nav_engine), "ok / ok / SecurityError");
 
-    // 3. `inherits_origin` initial `about:blank` Window reuse check:
+    // 3. `keeps_initial_window` initial `about:blank` Window reuse check:
     //    - Without `document.domain`: same-origin HTTP commit reuses the Window.
     //    - After setting `document.domain` on parent (shared with initial `about:blank`):
     //      same-origin HTTP commit MUST NOT reuse the Window!
@@ -551,6 +554,7 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
             false,
             true,
             false,
+            None,
         )
         .expect("committed");
         run_in(

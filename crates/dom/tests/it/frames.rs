@@ -471,72 +471,190 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
     });
 }
 
-/// The document a document has its origin from: itself; for a child
-/// frame's `about:` or `javascript:` document with no source set, its
-/// iframe's document (and on up through such documents); the source it
-/// was given, whatever its URL; itself again once sandboxed into an
-/// origin of its own. Its origin is that document's URL's.
+/// A new document at `url`, its origin decided.
+fn committed<'gc>(
+    cx: &Cx<'_, 'gc>,
+    url: Option<&str>,
+    sandboxed: bool,
+    source: Option<NodeRef<'gc>>,
+) -> NodeRef<'gc> {
+    let document = cx.create_document(true);
+    cx.commit_document_origin(document, url, sandboxed, source);
+    document
+}
+
+/// A document's origin is decided once, as it is made, from its URL, its
+/// sandbox and the document it has its origin from: its URL's and its
+/// own; its source's, the same one (and that one's source's); a new
+/// opaque one sandboxed, whatever its source. One nothing decided an
+/// origin for has its URL's.
 #[test]
-fn a_document_has_its_origin_from_its_frames_owner_or_its_source() {
+fn a_documents_origin_is_decided_from_its_url_its_sandbox_and_its_source() {
     let mut dom = Dom::new();
     dom.mutate(|cx| {
-        let body = page(cx);
-        let top = cx.document_of(body);
-        cx.set_document_url(top, "https://a.test/top");
-        // A content document at `url` of a new iframe in `parent`, and
-        // its root element.
-        fn child_of<'gc>(
-            cx: &Cx<'_, 'gc>,
-            parent: NodeRef<'gc>,
-            url: &str,
-        ) -> (NodeRef<'gc>, NodeRef<'gc>) {
-            let iframe = cx.create_element(cx.document_of(parent), QualName::html("iframe"));
-            cx.append_child(parent, iframe).unwrap();
-            let child = cx.create_document(true);
-            cx.set_document_url(child, url);
-            set_content_document(cx, iframe, child);
-            let html = cx.create_element(child, QualName::html("html"));
-            cx.append_child(child, html).unwrap();
-            (child, html)
-        }
+        let made = |url, sandboxed, source| committed(cx, url, sandboxed, source);
         let from = |document| cx.node_id(cx.origin_document(document));
         let origin = |document| {
             cx.document_origin(document)
                 .map(|origin| origin.ascii_serialization())
         };
-        assert_eq!(from(top), cx.node_id(top));
 
-        // Through its iframe's document, and that one's.
-        let (blank, blank_html) = child_of(cx, body, "about:blank");
-        let (srcdoc, _) = child_of(cx, blank_html, "about:srcdoc");
-        let (script, _) = child_of(cx, body, "javascript:1");
-        for document in [blank, srcdoc, script] {
+        // Its URL's, and its own.
+        let top = made(Some("https://a.test/top"), false, None);
+        assert_eq!(cx.document_url(top).unwrap().to_str(), "https://a.test/top");
+        assert_eq!(from(top), cx.node_id(top));
+        assert_eq!(origin(top).as_deref(), Some("https://a.test"));
+        assert!(!cx.has_opaque_origin(top));
+
+        // Its source's, whatever its URL: the same one.
+        let blank = made(Some("about:blank"), false, Some(top));
+        let other = made(Some("https://b.test/"), false, None);
+        let given = made(Some("https://b.test/x"), false, Some(top));
+        // With no URL too (a document script makes).
+        let scripted = made(None, false, Some(top));
+        // A source's source: the first one's.
+        let third = made(Some("about:srcdoc"), false, Some(blank));
+        for document in [blank, given, scripted, third] {
             assert_eq!(from(document), cx.node_id(top));
             assert_eq!(origin(document).as_deref(), Some("https://a.test"));
+            assert!(cx.same_origin(document, top) && cx.same_origin_domain(document, top));
+            assert!(!cx.same_origin(document, other) && !cx.same_origin_domain(document, other));
         }
-
-        // One at a URL of its own is its own, in whatever document.
-        let (other, other_html) = child_of(cx, body, "https://b.test/");
         assert_eq!(from(other), cx.node_id(other));
         assert_eq!(origin(other).as_deref(), Some("https://b.test"));
-        let (inner, _) = child_of(cx, other_html, "about:blank");
-        assert_eq!(from(inner), cx.node_id(other));
 
-        // A source set, whatever the URLs and the frame's owner.
-        cx.set_origin_source(inner, top);
-        assert_eq!(from(inner), cx.node_id(top));
-        assert_eq!(origin(inner).as_deref(), Some("https://a.test"));
-        // A source's source: the first one's, as it is set.
-        let (third, _) = child_of(cx, other_html, "about:blank");
-        cx.set_origin_source(third, inner);
-        assert_eq!(from(third), cx.node_id(top));
+        // Sandboxed into an origin of its own: a new opaque one, whatever
+        // its URL and its source; no other document's, but one that has
+        // its origin from it.
+        let sandboxed = made(Some("https://a.test/top"), true, Some(top));
+        assert_eq!(from(sandboxed), cx.node_id(sandboxed));
+        assert!(!cx.document_origin(sandboxed).unwrap().is_tuple());
+        assert!(cx.has_opaque_origin(sandboxed) && !cx.has_opaque_origin(blank));
+        assert!(!cx.same_origin(sandboxed, top) && !cx.same_origin_domain(sandboxed, top));
+        let again = made(Some("https://a.test/top"), true, None);
+        assert!(!cx.same_origin(sandboxed, again) && !cx.same_origin_domain(sandboxed, again));
+        let within = made(Some("about:blank"), false, Some(sandboxed));
+        assert_eq!(from(within), cx.node_id(sandboxed));
+        assert!(cx.has_opaque_origin(within));
+        assert!(cx.same_origin(within, sandboxed) && cx.same_origin_domain(within, sandboxed));
+        assert!(cx.same_origin(sandboxed, sandboxed));
 
-        // Sandboxed into an origin of its own: itself, an opaque origin.
-        cx.set_sandbox(blank, 1, true, false);
-        assert_eq!(from(blank), cx.node_id(blank));
-        assert!(!cx.document_origin(blank).unwrap().is_tuple());
-        // And what had its origin through it has that one now.
-        assert_eq!(from(srcdoc), cx.node_id(blank));
+        // A URL with no tuple origin: an opaque one, no other's.
+        let data = made(Some("data:text/html,x"), false, None);
+        assert!(!cx.document_origin(data).unwrap().is_tuple());
+        assert!(!cx.has_opaque_origin(data));
+        assert!(cx.same_origin(data, data) && cx.same_origin_domain(data, data));
+        let data_too = made(Some("data:text/html,x"), false, None);
+        assert!(!cx.same_origin(data, data_too) && !cx.same_origin_domain(data, data_too));
+        // No URL and no source: none.
+        let none = made(None, false, None);
+        assert_eq!(cx.document_origin(none), None);
+        assert!(!cx.same_origin(none, top));
+
+        // Two of the same tuple, each decided from its URL: the same
+        // origin, by the tuple (the port's too).
+        let same = made(Some("https://a.test/other"), false, None);
+        assert_eq!(from(same), cx.node_id(same));
+        assert!(cx.same_origin(same, top) && cx.same_origin_domain(same, top));
+        let port = made(Some("https://a.test:8443/"), false, None);
+        assert!(!cx.same_origin(port, top) && !cx.same_origin_domain(port, top));
+        let scheme = made(Some("http://a.test/"), false, None);
+        assert!(!cx.same_origin(scheme, top) && !cx.same_origin_domain(scheme, top));
+
+        // One nothing decided an origin for: its URL's at each ask, its
+        // own; decided as another document takes it.
+        let bare = cx.create_document(true);
+        assert_eq!(cx.document_origin(bare), None);
+        assert!(cx.same_origin(bare, bare) && cx.same_origin_domain(bare, bare));
+        cx.set_document_url(bare, "https://c.test/");
+        assert_eq!(origin(bare).as_deref(), Some("https://c.test"));
+        cx.set_document_url(bare, "https://a.test/bare");
+        assert_eq!(from(bare), cx.node_id(bare));
+        assert!(cx.same_origin(bare, top) && cx.same_origin_domain(bare, top));
+        assert!(!cx.same_origin(bare, other));
+        let of_bare = made(Some("about:blank"), false, Some(bare));
+        assert_eq!(from(of_bare), cx.node_id(bare));
+        assert_eq!(origin(of_bare).as_deref(), Some("https://a.test"));
+
+        // A URL of the same origin set later leaves the origin as it is.
+        cx.set_document_url(top, "https://a.test/top#there");
+        cx.set_document_url(blank, "about:blank#there");
+        assert_eq!(origin(top).as_deref(), Some("https://a.test"));
+        assert_eq!(origin(blank).as_deref(), Some("https://a.test"));
+    });
+}
+
+/// `document.domain` is set for an origin: for every document that has
+/// it, and no other of the same tuple; two origins with it set are same
+/// origin-domain by scheme and domain, one with and one without are not.
+#[test]
+fn document_domain_is_set_for_all_that_have_the_origin() {
+    let mut dom = Dom::new();
+    let top = dom.mutate(|cx| {
+        let made = |url, source| committed(cx, Some(url), false, source);
+        let top = made("https://www.a.test/", None);
+        let blank = made("about:blank", Some(top));
+        let same = made("https://www.a.test/other", None);
+        let sub = made("https://sub.a.test:8443/", None);
+        assert!(!cx.has_document_domain(top) && cx.document_domain(top).is_none());
+        assert!(cx.same_origin_domain(top, same) && !cx.same_origin_domain(top, sub));
+
+        // Set through one that has the origin from another.
+        cx.set_document_domain(blank, "a.test".to_owned());
+        for document in [top, blank] {
+            assert!(cx.has_document_domain(document));
+            assert_eq!(cx.document_domain(document).as_deref(), Some("a.test"));
+        }
+        assert!(!cx.has_document_domain(same) && !cx.has_document_domain(sub));
+        // The same origin still, not the same origin-domain.
+        assert!(cx.same_origin(top, same) && !cx.same_origin_domain(top, same));
+        assert!(cx.same_origin_domain(top, blank));
+        assert!(!cx.same_origin_domain(top, sub));
+
+        // Both set: the scheme and the domain, whatever the host and port.
+        cx.set_document_domain(sub, "a.test".to_owned());
+        assert!(cx.same_origin_domain(top, sub) && cx.same_origin_domain(blank, sub));
+        assert!(!cx.same_origin(top, sub));
+        cx.set_document_domain(same, "www.a.test".to_owned());
+        assert!(!cx.same_origin_domain(top, same));
+        let plain = made("http://sub.a.test/", None);
+        cx.set_document_domain(plain, "a.test".to_owned());
+        assert!(!cx.same_origin_domain(plain, sub));
+
+        // One nothing decided an origin for has it decided as it is set.
+        let bare = cx.create_document(true);
+        cx.set_document_url(bare, "https://b.test/");
+        cx.set_document_domain(bare, "b.test".to_owned());
+        assert_eq!(cx.document_domain(bare).as_deref(), Some("b.test"));
+        cx.node_id(top)
+    });
+    // Told by the document the origin was decided for, the first first.
+    assert_eq!(dom.take_domain_changes().first(), Some(&top));
+}
+
+/// A document's origin is decided once: again, or its URL set to another
+/// origin's after, is a mistake of the caller's.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a document's origin is decided once")]
+fn a_documents_origin_is_not_decided_twice() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.commit_document_origin(document, Some("https://a.test/"), false, None);
+        cx.commit_document_origin(document, Some("https://a.test/"), true, None);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a document's URL changes to one of its origin")]
+fn a_documents_url_does_not_change_to_another_origins() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.commit_document_origin(document, Some("https://a.test/"), false, None);
+        cx.set_document_url(document, "https://b.test/");
     });
 }
 

@@ -356,7 +356,7 @@ fn a_document_navigated_from_is_no_longer_fully_active() {
 }
 
 /// A document may have its origin from another (an `about:blank` from
-/// its initiator, `ScriptEngine::inherit_origin`), as that one has it:
+/// its initiator, as its host commits it), as that one has it:
 /// from another origin's, it is of that origin, in the DOM and in V8; from
 /// an `about:srcdoc`, it is of the srcdoc's parent's, whatever comes of the
 /// srcdoc after.
@@ -385,13 +385,11 @@ fn a_document_has_its_origin_from_the_one_it_inherits() {
         .create_window(srcdoc, "about:srcdoc", Instant::now())
         .expect("its frame");
     let blank_document = engine
-        .create_window(blank, "about:blank", Instant::now())
+        .create_window_of_origin(blank, "about:blank", &other_document)
         .expect("its frame");
-    engine.inherit_origin(blank, &blank_document, &other_document);
     let again_document = engine
-        .create_window(again, "about:blank", Instant::now())
+        .create_window_of_origin(again, "about:blank", &srcdoc_document)
         .expect("its frame");
-    engine.inherit_origin(again, &again_document, &srcdoc_document);
     // The srcdoc's frame goes elsewhere: what has its origin from it keeps
     // its parent's.
     engine.create_window(srcdoc, "https://third.test/", Instant::now());
@@ -1571,6 +1569,7 @@ fn an_opaque_initial_window_is_kept_for_no_document() {
             false,
             true,
             true,
+            None,
         )
         .expect("its frame");
     run(
@@ -1603,6 +1602,7 @@ fn a_document_sandboxed_so_is_of_an_opaque_origin() {
             false,
             true,
             true,
+            None,
         )
         .expect("its frame");
     run(
@@ -1960,6 +1960,7 @@ fn sandboxed_frame(tokens: &str) -> (crate::TestEngine, dom_api::FrameId, dom::N
             false,
             true,
             true,
+            None,
         )
         .expect("its frame");
     engine

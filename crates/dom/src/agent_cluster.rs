@@ -142,12 +142,9 @@ mod tests {
             ];
             let make_window = |url: &str, page: usize, origin_keyed: bool, opaque: bool| {
                 let doc = cx.create_document(true);
-                cx.set_document_url(doc, url);
+                cx.commit_document_origin(doc, Some(url), opaque, None);
                 cx.set_frame_document(cx.create_frame(Some(pages[page - 1])), doc);
                 cx.set_document_origin_agent_cluster(doc, origin_keyed);
-                if opaque {
-                    cx.set_sandbox(doc, 1, true, false);
-                }
                 let win = cx.create_window(doc);
                 (doc, cx.window_context(win))
             };
@@ -204,9 +201,8 @@ mod tests {
             );
 
             let child_blank = cx.create_document(true);
-            cx.set_document_url(child_blank, "about:blank");
+            cx.commit_document_origin(child_blank, Some("about:blank"), false, Some(op1_doc));
             cx.set_frame_document(cx.create_frame(Some(pages[0])), child_blank);
-            cx.set_origin_source(child_blank, op1_doc);
             let child_win = cx.create_window(child_blank);
             assert_eq!(
                 cx.context_agent_cluster(op1_ctx),

@@ -397,6 +397,7 @@ fn text_decoder_labels_bom_streaming_fatal_and_allow_shared() {
             true,
             true,
             false,
+            None,
         )
         .expect("coi window");
     let mut coi = Page::of(coi_engine);
@@ -456,6 +457,7 @@ fn text_encoder_encode_and_encode_into_including_sab() {
             true,
             true,
             false,
+            None,
         )
         .expect("coi window");
     let mut page = Page::of(engine);

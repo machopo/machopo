@@ -6,21 +6,19 @@ timeout = 900
 [[mutant]]
 name = "1a: the URL is never parsed"
 file = "crates/dom/src/window.rs"
-from = '''            parsed: ::url::Url::parse(url).ok(),
-        };'''
-to = '''            parsed: None,
-        };'''
+from = '''        let parsed = ::url::Url::parse(url).ok();'''
+to = '''        let parsed: Option<::url::Url> = None;'''
 
 [[mutant]]
 name = "1a: a URL set again keeps what the first parsed to"
 file = "crates/dom/src/window.rs"
 from = '''        *data.into_ref().url.get().borrow_mut() = crate::DocumentUrl {
             text: DomString::new(url),
-            parsed: ::url::Url::parse(url).ok(),
+            parsed,
         };'''
 to = '''        let mut kept = data.into_ref().url.get().borrow_mut();
         kept.text = DomString::new(url);
-        kept.parsed = kept.parsed.take().or_else(|| ::url::Url::parse(url).ok());
+        kept.parsed = kept.parsed.take().or(parsed);
         drop(kept);'''
 
 [[mutant]]
@@ -30,28 +28,6 @@ from = '''            Some(url) => f(url),'''
 to = '''            Some(_) => f(&blank()),'''
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "location"]
-
-[[mutant]]
-name = "1a: no document has its origin from its frame's owner"
-file = "crates/dom/src/frame.rs"
-from = '''                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))'''
-to = '''                url.is_some_and(|_| false)'''
-test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
-        "cargo", "test", "-q", "-p", "dom", "--test", "it", "a_document_has_its_origin"]
-
-[[mutant]]
-name = "1a: a javascript: URL's document has its origin from itself"
-file = "crates/dom/src/frame.rs"
-from = '''                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))'''
-to = '''                url.is_some_and(|url| matches!(url.scheme(), "about"))'''
-test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
-        "cargo", "test", "-q", "-p", "dom", "--test", "it", "a_document_has_its_origin"]
-
-[[mutant]]
-name = "1a: a document's origin is its URL's whatever it parsed to"
-file = "crates/dom/src/frame.rs"
-from = '''        self.with_parsed_document_url(document, |url| url.map(url::Url::origin))'''
-to = '''        self.with_parsed_document_url(document, |_| None)'''
 
 [[mutant]]
 name = "1a: a srcdoc document keeps no base URL as its iframe lets it go"
@@ -68,3 +44,329 @@ from = '''url.and_then(about_path) == Some("blank"));'''
 to = '''url.and_then(about_path) == Some("no"));'''
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "dom", "-p", "dom_api", "-p", "dom_js"]
+
+# Stage 1b: a document's origin an object, decided once as the document is made.
+[[mutant]]
+name = "1b: a sandboxed document has its source's origin"
+file = "crates/dom/src/frame.rs"
+from = '''        let origin = match source.filter(|_| !sandboxed) {'''
+to = '''        let origin = match source {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a sandboxed document's origin is its URL's"
+file = "crates/dom/src/frame.rs"
+from = '''                let origin = if sandboxed {
+                    Some(url::Origin::new_opaque())'''
+to = '''                let origin = if false {
+                    Some(url::Origin::new_opaque())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a document with a source has a copy of its origin, not the same one"
+file = "crates/dom/src/frame.rs"
+from = '''            Some(source) => self.ensure_security_origin(source),'''
+to = '''            Some(source) => self.new_security_origin(document, self.document_origin(source), false),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: no two documents are of one origin without comparing"
+file = "crates/dom/src/frame.rs"
+from = '''            (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+            _ => Gc::ptr_eq(a, b),'''
+to = '''            (Some(_), Some(_)) => false,
+            _ => Gc::ptr_eq(a, b),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a document nothing decided an origin for is not of its own"
+file = "crates/dom/src/frame.rs"
+from = '''            (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+            _ => Gc::ptr_eq(a, b),'''
+to = '''            (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+            _ => false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: document.domain set for one alone leaves them same origin-domain"
+file = "crates/dom/src/frame.rs"
+from = '''                    _ => false,
+                }
+            })
+        })
+    }'''
+to = '''                    _ => scheme_a == scheme_b && host_a == host_b && port_a == port_b,
+                }
+            })
+        })
+    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: document.domain set for both compares the port too"
+file = "crates/dom/src/frame.rs"
+from = '''                        scheme_a == scheme_b && domain_a == domain_b'''
+to = '''                        scheme_a == scheme_b && domain_a == domain_b && port_a == port_b'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: document.domain set for both ignores the scheme"
+file = "crates/dom/src/frame.rs"
+from = '''                        scheme_a == scheme_b && domain_a == domain_b'''
+to = '''                        domain_a == domain_b'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: same origin ignores the port"
+file = "crates/dom/src/frame.rs"
+from = '''                    |b| matches!((a, b), (Some(a), Some(b)) if a.is_tuple() && a == b),'''
+to = '''                    |b| matches!((a, b), (Some(url::Origin::Tuple(sa, ha, _)), Some(url::Origin::Tuple(sb, hb, _))) if sa == sb && ha == hb),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: every decided origin is a sandboxed one"
+file = "crates/dom/src/frame.rs"
+from = '''            .is_some_and(|origin| origin.sandboxed)'''
+to = '''            .is_some()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: document.domain's change is told by the document it was set through"
+file = "crates/dom/src/frame.rs"
+from = '''        let origin_doc = self.origin_document(document);
+        self.changes'''
+to = '''        let origin_doc = document;
+        self.changes'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: deciding a document's origin leaves its URL"
+file = "crates/dom/src/frame.rs"
+from = '''        if let Some(url) = url {
+            self.set_document_url(document, url);
+        }'''
+to = '''        let _ = url;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a document's origin may be decided again"
+file = "crates/dom/src/frame.rs"
+from = '''            self.security_origin(document).is_none(),
+            "a document's origin is decided once"'''
+to = '''            true,
+            "a document's origin is decided once"'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a decided document's origin is its URL's at each ask"
+file = "crates/dom/src/frame.rs"
+from = '''            Some(origin) => f(origin.into_ref().origin.as_ref()),
+            None => {'''
+to = '''            Some(_) | None => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: a document's URL may change to another origin's"
+file = "crates/dom/src/window.rs"
+from = '''                        *decided == parsed.origin()'''
+to = '''                        *decided == parsed.origin() || true'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "--", "a_documents_origin", "document_domain_is", "a_documents_url_does"]
+
+[[mutant]]
+name = "1b: the sandbox's origin flag doesn't make a document's origin opaque"
+file = "crates/dom_api/src/frame.rs"
+from = '''    cx.commit_document_origin(document, url, flags.contains(SandboxFlags::ORIGIN), source);'''
+to = '''    cx.commit_document_origin(document, url, false, source);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: committing a document doesn't keep its sandbox flags"
+file = "crates/dom_api/src/frame.rs"
+from = '''    set_document_sandbox(cx, document, flags);
+    cx.commit_document_origin'''
+to = '''    cx.commit_document_origin'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: the origin source a host names is ignored"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            let source = origin_source.cloned().or_else(|| {'''
+to = '''            let source = None::<NodeRoot>.or_else(|| {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: an about: child frame's document isn't of its iframe's document's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                if is_root || !inherits_owners_origin(url) {'''
+to = '''                if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: a javascript: URL's document isn't of its iframe's document's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    url.starts_with("about:") || url.starts_with("javascript:")'''
+to = '''    url.starts_with("about:")'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: a sandboxed document's realm is of its URL's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''        if sandbox.contains(crate::SandboxFlags::ORIGIN) {
+            return Self::Opaque;
+        }'''
+to = '''        if false {
+            return Self::Opaque;
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: a realm shares its source's though that set document.domain"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                if has_domain {
+                    return Self::Unshared;
+                }'''
+to = '''                if false {
+                    return Self::Unshared;
+                }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: a realm is its source's origin's tuple's, not its frame's realm's"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                if let Some(shown) = frames.of_document(dom, of) {
+                    return Self::SameAs(shown.id);
+                }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: a child's initial about:blank isn't of its parent's origin"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(parent_doc));
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            // Its browsing context's name'''
+to = '''            crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, None);
+            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
+            // Its browsing context's name'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "frame_ops::"]
+
+[[mutant]]
+name = "1b: an initial window stays for a document of any source's origin"
+file = "crates/dom_js/src/engine.rs"
+from = '''            return state
+                .dom
+                .read(|cx| dom_api::same_origin_domain(cx, initial.get(cx.gc), source.get(cx.gc)));'''
+to = '''            return true;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: an initial window stays for a document sandboxed into its own origin"
+file = "crates/dom_js/src/engine.rs"
+from = '''                .filter(|known| !opaque && known.initial)'''
+to = '''                .filter(|known| known.initial)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: an initial window stays whatever source the host names"
+file = "crates/dom_js/src/engine.rs"
+from = '''            let source = origin_source
+                .cloned()
+                .or_else(|| owner.filter(|_| dom_api::inherits_owners_origin(url)));'''
+to = '''            let source = None::<NodeRoot>
+                .or_else(|| owner.filter(|_| dom_api::inherits_owners_origin(url)));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: an initial window doesn't stay for an about: document of its iframe's document's origin"
+file = "crates/dom_js/src/engine.rs"
+from = '''                .or_else(|| owner.filter(|_| dom_api::inherits_owners_origin(url)));'''
+to = '''                .or_else(|| owner.filter(|_| false));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: a document isn't keyed as its origin's source is"
+file = "crates/dom_js/src/engine.rs"
+from = '''                Some(source) => cx.document_origin_agent_cluster(source.get(cx.gc)),'''
+to = '''                Some(_) => origin_agent_cluster || opaque,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origin_agent_cluster::"]
+
+[[mutant]]
+name = "1b: new Document() isn't of its realm's document's origin"
+file = "crates/dom_api/src/document.rs"
+from = '''        Some(realm_doc),
+    );'''
+to = '''        None,
+    );'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: a DOMParser's document isn't of its window's document's origin"
+file = "crates/dom_api/src/attr.rs"
+from = '''        window.map(|window| cx.window_document(window)),'''
+to = '''        None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+[[mutant]]
+name = "1b: a top-level commit's origin source isn't given to the engine"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                origin_agent_cluster,
+                origin_source.as_ref(),'''
+to = '''                origin_agent_cluster,
+                None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "about_blank_has_its_initiators_origin"]
+
+[[mutant]]
+name = "1b: a child frame's commit's origin source isn't given to the engine"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            navigation
+                .as_ref()
+                .and_then(|navigation| navigation.origin_source.as_ref()),
+        ) else {'''
+to = '''            None,
+        ) else {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "about_blank_has_its_initiators_origin"]
+
+[[mutant]]
+name = "1b: parseHTMLUnsafe's document isn't of its maker's origin"
+file = "crates/dom_api/src/markup.rs"
+from = '''        window.map(|window| cx.window_document(window)),
+    );
+    Ok(document)'''
+to = '''        None,
+    );
+    Ok(document)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]

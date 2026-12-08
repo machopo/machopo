@@ -277,11 +277,13 @@ pub(crate) fn parse_from_string<'gc>(
     let url = window.and_then(|window| cx.document_url(cx.window_document(window)));
     let document = html::parser::parse_document_safe_in(cx, string);
     cx.set_document_relevant_window(document, window);
-    if let Some(window) = window {
-        cx.set_origin_source(document, cx.window_document(window));
-    }
-    if let Some(url) = url {
-        cx.set_document_url(document, &url.to_str());
-    }
+    // Its window's document's URL and origin.
+    crate::frame::commit_document(
+        cx,
+        document,
+        url.as_ref().map(|url| url.to_str()).as_deref(),
+        protocol::sandbox::SandboxFlags::NONE,
+        window.map(|window| cx.window_document(window)),
+    );
     Ok(document)
 }

@@ -541,8 +541,13 @@ pub(crate) fn construct_document<'gc>(
     let realm_doc = crate::character_data::realm_document(cx, window)?;
     let document = cx.create_document(false);
     cx.set_document_relevant_window(document, window);
-    cx.set_document_url(document, "about:blank");
-    cx.set_origin_source(document, realm_doc);
+    crate::frame::commit_document(
+        cx,
+        document,
+        Some("about:blank"),
+        protocol::sandbox::SandboxFlags::NONE,
+        Some(realm_doc),
+    );
     Ok(document)
 }
 

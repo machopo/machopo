@@ -560,7 +560,55 @@ pub enum RealmOrigin {
     SameAs(FrameId),
 }
 
+/// Whether a child frame's document at `url` has its iframe's document's
+/// origin when nothing else names one: an `about:` one (`about:blank`,
+/// `about:srcdoc`), and a `javascript:` URL's (the document its host
+/// commits for it, of its initiator's origin by HTML).
+pub fn inherits_owners_origin(url: &str) -> bool {
+    url.starts_with("about:") || url.starts_with("javascript:")
+}
+
 impl RealmOrigin {
+    /// A new document's realm's, from what decides the document's origin
+    /// (`commit_document`): a new opaque one's sandboxed so; `source`'s
+    /// (the realm of the frame showing its origin's document, if one
+    /// does); else `url`'s.
+    fn of_new<E: FrameEngine>(
+        frames: &Frames<E>,
+        dom: &dom::Dom,
+        url: &str,
+        sandbox: crate::SandboxFlags,
+        source: Option<&NodeRoot>,
+    ) -> Self {
+        if sandbox.contains(crate::SandboxFlags::ORIGIN) {
+            return Self::Opaque;
+        }
+        let origin = match source {
+            Some(source) => {
+                let (has_domain, of, origin) = dom.read(|cx| {
+                    let source = source.get(cx.gc);
+                    (
+                        cx.has_document_domain(source),
+                        cx.node_id(cx.origin_document(source)),
+                        cx.document_origin(source),
+                    )
+                });
+                if has_domain {
+                    return Self::Unshared;
+                }
+                if let Some(shown) = frames.of_document(dom, of) {
+                    return Self::SameAs(shown.id);
+                }
+                origin
+            }
+            None => url::Url::parse(url).ok().map(|url| url.origin()),
+        };
+        match origin {
+            Some(origin) if origin.is_tuple() => Self::Tuple(origin),
+            _ => Self::Opaque,
+        }
+    }
+
     /// A new document's that takes its origin from `source`'s frame's:
     /// `opaque` if it is sandboxed into one of its own, and not shared
     /// if `source`'s has set `document.domain`.
@@ -685,10 +733,9 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
             let owner = owner.get(cx.gc);
             let parent_doc = cx.document_of(owner);
             cx.set_initial_about_blank(doc);
-            // One sandboxed into an origin of its own has no other's,
-            // whatever its source.
-            cx.set_origin_source(doc, parent_doc);
-            crate::set_document_sandbox(cx, doc, sandbox);
+            // Its parent's origin; one sandboxed into an origin of its
+            // own has no other's.
+            crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(parent_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
             // Its browsing context's name: its iframe's `name` attribute
             // as made.
@@ -835,8 +882,7 @@ pub fn open_window<H: ScriptHost>(
             let window = cx.window_of(doc).expect("a realm's window");
             cx.set_initial_about_blank(doc);
             let opener_doc = opener.get(cx.gc);
-            cx.set_origin_source(doc, opener_doc);
-            crate::set_document_sandbox(cx, doc, sandbox);
+            crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(opener_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(opener_doc));
             cx.set_window_opener(window, cx.window_of(opener_doc).map(Into::into));
             cx.set_window_name(window, asked.name.to_owned());
@@ -928,10 +974,9 @@ pub fn swap_remote_to_local<H: FrameHost>(
             let doc = document.get(cx.gc);
             let parent_doc = cx.document_of(owner.get(cx.gc));
             cx.set_initial_about_blank(doc);
-            // One sandboxed into an origin of its own has no other's,
-            // whatever its source.
-            cx.set_origin_source(doc, parent_doc);
-            crate::set_document_sandbox(cx, doc, sandbox);
+            // Its parent's origin; one sandboxed into an origin of its
+            // own has no other's.
+            crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(parent_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(parent_doc));
             crate::fill_initial_about_blank(cx, doc);
             if let Some(shown) = cx.frame(id.0) {
@@ -962,8 +1007,19 @@ pub fn swap_remote_to_local<H: FrameHost>(
 /// (`Frames::local_root_committed`); a child frame's is told to its local
 /// root's client. None for a frame that went, or a proxy's.
 ///
+/// The document is sandboxed by `sandbox`, and its origin decided here
+/// (`commit_document`): `origin_source`'s if its host named one (HTML's:
+/// an `about:blank` its initiator navigated it to), else for an `about:`
+/// or `javascript:` document of a child frame its iframe's document's,
+/// else its URL's; a new opaque one sandboxed so. Its realm is of that
+/// origin to the engine's own checks.
+///
 /// An initial `about:blank`'s window kept for a document of its origin
 /// is the engine's to do before this, if its windows can be.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the browser's commit says of a new document, flat as it comes"
+)]
 pub fn install_new_document<H: FrameHost>(
     host: &mut H,
     frame: FrameId,
@@ -971,8 +1027,10 @@ pub fn install_new_document<H: FrameHost>(
     time_origin: std::time::Instant,
     cross_origin_isolated: bool,
     is_secure_context: bool,
+    sandbox: crate::SandboxFlags,
+    origin_source: Option<&NodeRoot>,
 ) -> Option<NodeRoot> {
-    let (is_root, local_root, devtools_token, before, parent, owner) =
+    let (is_root, local_root, devtools_token, before, source, origin) =
         host.with_frames(|frames, dom| {
             let is_root = frames.local_root_data(frame).is_some();
             // What it shows now, if it shows one: it navigates.
@@ -985,27 +1043,18 @@ pub fn install_new_document<H: FrameHost>(
             };
             frames.local_root_data(local_root)?;
             let devtools_token = frames.devtools_token(dom, frame)?;
-            // A child frame's place: its parent, if it is one of this
-            // process's the engine knows, and its iframe.
-            let place = (!is_root).then(|| {
+            // The document it has its origin from, if not its URL: the
+            // one its host named, or a child frame's iframe's.
+            let source = origin_source.cloned().or_else(|| {
+                if is_root || !inherits_owners_origin(url) {
+                    return None;
+                }
                 dom.read(|cx| {
-                    (
-                        frame_tree::local_parent(cx, frame),
-                        frame_tree::owner(cx, frame).map(|owner| cx.root(owner)),
-                    )
+                    frame_tree::owner(cx, frame).map(|owner| cx.root(cx.document_of(owner)))
                 })
             });
-            let parent = place
-                .as_ref()
-                .and_then(|(parent, _)| *parent)
-                .and_then(|parent| frames.get(parent))
-                .map(|parent| {
-                    let has_domain =
-                        dom.read(|cx| cx.has_document_domain(parent.document.get(cx.gc)));
-                    (parent.id, has_domain)
-                });
-            let owner = place.and_then(|(_, owner)| owner);
-            Some((is_root, local_root, devtools_token, before, parent, owner))
+            let origin = RealmOrigin::of_new(frames, dom, url, sandbox, source.as_ref());
+            Some((is_root, local_root, devtools_token, before, source, origin))
         })?;
     // A child frame that navigates: the frames of its document before go
     // with it.
@@ -1028,16 +1077,6 @@ pub fn install_new_document<H: FrameHost>(
         .clone()
         .map(WindowRoot::Local)
         .or_else(|| replaced.clone().map(WindowRoot::Remote));
-    // Its origin is its URL's; an `about:` document's is its parent's.
-    let origin = match parent {
-        Some((parent, has_domain)) if url.starts_with("about:") => {
-            RealmOrigin::inherited(false, has_domain, parent)
-        }
-        _ => match url::Url::parse(url).map(|url| url.origin()) {
-            Ok(origin) if origin.is_tuple() => RealmOrigin::Tuple(origin),
-            _ => RealmOrigin::Opaque,
-        },
-    };
     let (realm, document) = host.create_window_realm(
         cross_origin_isolated,
         is_secure_context,
@@ -1050,17 +1089,13 @@ pub fn install_new_document<H: FrameHost>(
         let direct = dom.read(|cx| frame_tree::children_tokens(cx, frame));
         dom.mutate(|cx| {
             let new = document.get(cx.gc);
-            cx.set_document_url(new, url);
+            let source = source.as_ref().map(|source| source.get(cx.gc));
+            crate::frame::commit_document(cx, new, Some(url), sandbox, source);
             if let Some(window) = cx.window_of(new) {
                 cx.set_window_time_origin(window, time_origin);
             }
             // The parser's: loading until it is parsed.
             cx.set_ready_state(new, dom::DocumentReadyState::Loading);
-            if let Some(owner) = &owner
-                && (url.starts_with("about:") || url.starts_with("javascript:"))
-            {
-                cx.set_origin_source(new, cx.document_of(owner.get(cx.gc)));
-            }
             let detached: Vec<FrameId> = cx
                 .frame(frame.0)
                 .map(|shown| cx.set_frame_document(shown, new))

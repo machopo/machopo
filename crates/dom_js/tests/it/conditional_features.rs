@@ -24,6 +24,7 @@ pub(crate) fn page(isolated: bool) -> crate::TestEngine {
             isolated,
             true,
             true,
+            None,
         )
         .expect("a window");
     run(
@@ -103,6 +104,7 @@ fn a_document_taking_an_initial_window_gains_with_its_capability() {
             true,
             true,
             true,
+            None,
         )
         .expect("its frame");
     run(
@@ -124,6 +126,7 @@ fn page_with_secure(url: &str, secure: bool) -> crate::TestEngine {
             false,
             secure,
             true,
+            None,
         )
         .expect("a window");
     run(
@@ -164,6 +167,7 @@ fn secure_context_isolation_lazy_install_descriptors_and_delete() {
             false,
             false,
             true,
+            None,
         )
         .expect("cross-origin intermediate");
     engine
@@ -175,6 +179,7 @@ fn secure_context_isolation_lazy_install_descriptors_and_delete() {
             false,
             false,
             true,
+            None,
         )
         .expect("insecure child");
     // Insecure child first (creates Crypto/Navigator boilerplates while insecure).
@@ -298,6 +303,7 @@ fn initial_about_blank_inherits_and_reused_window_upgrades_secure_context() {
             false,
             true,
             true,
+            None,
         )
         .expect("reused window");
     run(

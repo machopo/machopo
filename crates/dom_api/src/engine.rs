@@ -1324,22 +1324,40 @@ pub trait ScriptEngine: ParserHost {
     /// window of a new HTML document at `url` (it replaces the one before;
     /// a child frame's is its iframe's content document), its time origin
     /// `time_origin` (the navigation's start): the document, loading, for
-    /// the parser to fill. None for a frame that went.
+    /// the parser to fill. None for a frame that went. One no host says
+    /// more of: not sandboxed, its origin its URL's (an `about:` or
+    /// `javascript:` child frame's, its iframe's document's), a secure
+    /// context by its URL.
     fn create_window(
         &mut self,
         frame: crate::FrameId,
         url: &str,
         time_origin: Instant,
-    ) -> Option<NodeRoot>;
+    ) -> Option<NodeRoot> {
+        self.create_sandboxed_window(
+            frame,
+            url,
+            time_origin,
+            protocol::sandbox::SandboxFlags::NONE,
+            false,
+            crate::is_url_potentially_trustworthy(url),
+            true,
+            None,
+        )
+    }
 
     /// `create_window`, the document as its host committed it, before it
-    /// is parsed or any of its script runs: sandboxed by `flags` (with the
-    /// origin flag its origin is a new opaque one, so it takes no initial
-    /// `about:blank`'s window: HTML keeps that window for a document of
-    /// its origin alone), its realm with the cross-origin isolated
-    /// capability or not, and what that lets the realm have. The DOM's by
-    /// default; an engine whose realms have their own say (V8's security
-    /// tokens, its windows, its conditional features) has them follow.
+    /// is parsed or any of its script runs: sandboxed by `flags`, its realm
+    /// with the cross-origin isolated capability or not, and what that
+    /// lets the realm have. Its origin is decided here, once
+    /// (`commit_document`): a new opaque one with the origin flag (so it
+    /// takes no initial `about:blank`'s window: HTML keeps that window for
+    /// a document of its origin alone); else `origin_source`'s, the
+    /// document its host says it has its origin from (HTML's: an
+    /// `about:blank` its initiator navigated it to), whose agent cluster's
+    /// keying it has too; else as `create_window` says. An engine whose
+    /// realms have their own say (V8's security tokens, its windows, its
+    /// conditional features) has them follow.
     #[expect(
         clippy::too_many_arguments,
         reason = "forwards flat browser commit flags into window realm creation"
@@ -1353,36 +1371,8 @@ pub trait ScriptEngine: ParserHost {
         cross_origin_isolated: bool,
         is_secure_context: bool,
         origin_agent_cluster: bool,
-    ) -> Option<NodeRoot> {
-        let document = self.create_window(frame, url, time_origin)?;
-        let opaque = flags.contains(protocol::sandbox::SandboxFlags::ORIGIN);
-        self.dom_mut().mutate(|cx| {
-            let document = document.get(cx.gc);
-            crate::frame::set_document_sandbox(cx, document, flags);
-            crate::frame::set_document_cross_origin_isolated(cx, document, cross_origin_isolated);
-            crate::frame::set_document_is_secure_context(cx, document, is_secure_context);
-            cx.set_document_origin_agent_cluster(document, origin_agent_cluster || opaque);
-        });
-        Some(document)
-    }
-
-    /// `document`, `frame`'s, just made (`create_window`), has its origin
-    /// from `source` (HTML's: an `about:blank` its initiator navigated it
-    /// to), as `source` has it now, before any of its script runs. The
-    /// DOM's origin by default; an engine whose realms have their own say
-    /// (V8's security tokens) has them follow.
-    fn inherit_origin(&mut self, frame: crate::FrameId, document: &NodeRoot, source: &NodeRoot) {
-        let _ = frame;
-        self.dom_mut().mutate(|cx| {
-            let doc = document.get(cx.gc);
-            if cx.has_opaque_origin(doc) {
-                return;
-            }
-            let src = source.get(cx.gc);
-            cx.set_origin_source(doc, src);
-            cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(src));
-        });
-    }
+        origin_source: Option<&NodeRoot>,
+    ) -> Option<NodeRoot>;
 
     /// What the engine asks the host to do for local root `root`'s frames
     /// since the last time, in order, taken.

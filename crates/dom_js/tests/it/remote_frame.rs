@@ -653,6 +653,7 @@ fn swap_remote_to_local_restores_local_child_in_place_without_create_notificatio
             false,
             true,
             true,
+            None,
         )
         .expect("commit in restored local child");
     assert!(engine.dom_mut().read(|cx| {
@@ -687,6 +688,7 @@ fn a_child_made_local_again_has_its_parents_capability() {
                 isolated,
                 dom_api::is_url_potentially_trustworthy(url),
                 true,
+                None,
             )
             .expect("the parent's window");
         run_in(

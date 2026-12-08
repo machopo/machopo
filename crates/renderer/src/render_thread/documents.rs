@@ -509,9 +509,10 @@ impl ActiveRoot<'_> {
             previous.as_ref(),
             &document_url,
         );
-        // Sandboxed, and with its realm's capability as the browser worked
-        // it out, before it is parsed (`<noscript>`) or any of its script
-        // runs.
+        // Sandboxed, of the origin the commit says it has from another
+        // document if it does, and with its realm's capability as the
+        // browser worked it out, before it is parsed (`<noscript>`) or any
+        // of its script runs.
         let document = engine
             .create_sandboxed_window(
                 top,
@@ -521,6 +522,7 @@ impl ActiveRoot<'_> {
                 cross_origin_isolated,
                 is_secure_context,
                 origin_agent_cluster,
+                origin_source.as_ref(),
             )
             .expect("the top-level frame is the engine's");
         if let Some(mut lr) = engine.local_root(top) {
@@ -557,9 +559,6 @@ impl ActiveRoot<'_> {
         };
         let document_encoding = loading.encoding();
         engine.set_document_loader(top, loading);
-        if let Some(source) = &origin_source {
-            engine.inherit_origin(top, &document, source);
-        }
         let document_node = engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc)));
         self.root.dom_agent.document_committed(document_node);
         engine.set_navigation_timing(
@@ -1711,9 +1710,11 @@ impl ActiveRoot<'_> {
             .map(|(start, end)| (clock.at(start), clock.at(end)));
         let timing =
             crate::navigation_timing::with_unload(timing, unloaded, previous.as_ref(), &url);
-        // Sandboxed, and with its realm's capability as the browser worked
-        // it out, before it is parsed (`<noscript>`) or any of its script
-        // runs, in a window of its own if of an opaque origin.
+        // Sandboxed, of the origin the commit says it has from another
+        // document if it does, and with its realm's capability as the
+        // browser worked it out, before it is parsed (`<noscript>`) or any
+        // of its script runs, in a window of its own if of an opaque
+        // origin.
         let Some(document) = engine.create_sandboxed_window(
             frame,
             url.as_str(),
@@ -1722,6 +1723,9 @@ impl ActiveRoot<'_> {
             cross_origin_isolated,
             is_secure_context,
             origin_agent_cluster,
+            navigation
+                .as_ref()
+                .and_then(|navigation| navigation.origin_source.as_ref()),
         ) else {
             return;
         };
@@ -1760,12 +1764,6 @@ impl ActiveRoot<'_> {
         };
         let document_encoding = loading.encoding();
         engine.set_document_loader(frame, loading);
-        if let Some(source) = navigation
-            .as_ref()
-            .and_then(|navigation| navigation.origin_source.as_ref())
-        {
-            engine.inherit_origin(frame, &document, source);
-        }
         engine.set_navigation_timing(
             frame,
             crate::navigation_timing::document_timing(
@@ -2568,7 +2566,7 @@ impl ActiveRoot<'_> {
     /// (`PageAgent::child_document_created`), its loader the browser's
     /// `navigation`'s (none: the document's number, to come too), its
     /// origin the document's it inherits one from, if it does, as the
-    /// commit gives it (`ScriptEngine::inherit_origin`). None for a frame
+    /// commit gives it (`ScriptEngine::create_sandboxed_window`). None for a frame
     /// DevTools doesn't have now.
     fn committing_child_info(
         &mut self,
@@ -2597,7 +2595,7 @@ impl ActiveRoot<'_> {
                     .dom_mut()
                     .read(|cx| cx.document_origin(source.get(cx.gc))),
             ),
-            // An `about:` document's own is its parent's (`origin_document`).
+            // An `about:` document's own is its parent's.
             None if matches!(url.scheme(), "about" | "javascript") => parent.origin.clone(),
             None => serialize(Some(url.origin())),
         };

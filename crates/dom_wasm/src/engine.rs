@@ -1035,22 +1035,38 @@ impl ScriptEngine for WasmEngine {
         });
     }
 
-    fn create_window(
+    fn create_sandboxed_window(
         &mut self,
         frame: FrameId,
         url: &str,
         time_origin: Instant,
+        flags: dom_api::SandboxFlags,
+        cross_origin_isolated: bool,
+        is_secure_context: bool,
+        origin_agent_cluster: bool,
+        origin_source: Option<&NodeRoot>,
     ) -> Option<NodeRoot> {
-        // Not cross-origin isolated till its host says
-        // (`create_sandboxed_window`).
         let document = dom_api::install_new_document(
             &mut self.host(),
             frame,
             url,
             time_origin,
-            false,
-            dom_api::is_url_potentially_trustworthy(url),
+            cross_origin_isolated,
+            is_secure_context,
+            flags,
+            origin_source,
         );
+        if let Some(document) = &document {
+            let opaque = flags.contains(dom_api::SandboxFlags::ORIGIN);
+            self.dom_mut().mutate(|cx| {
+                // Keyed as the document it has its origin from is.
+                let origin_keyed = match origin_source.filter(|_| !opaque) {
+                    Some(source) => cx.document_origin_agent_cluster(source.get(cx.gc)),
+                    None => origin_agent_cluster || opaque,
+                };
+                cx.set_document_origin_agent_cluster(document.get(cx.gc), origin_keyed);
+            });
+        }
         // What the scripts of the document before printed last.
         self.flush_output();
         document

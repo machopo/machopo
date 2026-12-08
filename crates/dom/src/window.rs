@@ -1221,14 +1221,37 @@ impl<'gc> Cx<'_, 'gc> {
             .set(ready_state_bits(state));
     }
 
-    /// Sets `document`'s URL.
+    /// Sets `document`'s URL: as it is made, before its origin is decided
+    /// (`commit_document_origin`, which sets it), and after that to one of
+    /// the same origin alone (a fragment's or `history`'s change,
+    /// `document.open()`'s): its origin stays as decided.
     pub fn set_document_url(&self, document: NodeRef<'gc>, url: &str) {
         let data = self.ensure_document_data(document);
+        let parsed = ::url::Url::parse(url).ok();
+        debug_assert!(
+            data.origin.get(self.gc).is_none_or(|origin| {
+                // One decided from this document's URL: a tuple origin's
+                // document goes to no other origin's URL.
+                match (&*origin.into_ref().origin, &parsed) {
+                    (Some(decided @ ::url::Origin::Tuple(..)), Some(parsed))
+                        if !origin.sandboxed
+                            && origin
+                                .document
+                                .get(self.gc)
+                                .is_some_and(|of| Gc::ptr_eq(of, document)) =>
+                    {
+                        *decided == parsed.origin()
+                    }
+                    _ => true,
+                }
+            }),
+            "a document's URL changes to one of its origin"
+        );
         // Parsed here, once: its origin, its scheme and its `location`'s
         // parts are asked for far more often than it is set.
         *data.into_ref().url.get().borrow_mut() = crate::DocumentUrl {
             text: DomString::new(url),
-            parsed: ::url::Url::parse(url).ok(),
+            parsed,
         };
         self.base_url_stale(document);
     }
@@ -1811,12 +1834,10 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         lazy_load_observer: None,
         auto_sizes_observer: None,
         canvas_fonts: elise::External::new(Cell::new(None)),
-        origin_source: None,
+        origin: None,
         discarded: Cell::new(false),
         sandbox_flags: Cell::new(0),
-        opaque_origin: Cell::new(false),
         origin_agent_cluster: Cell::new(true),
-        domain: LocalExternal::new(RefCell::new(None)),
         scripts_sandboxed: Cell::new(false),
         focused_frame: None,
         focused_frame_kind: Cell::new(crate::frame::FOCUSED_FRAME_LOCAL),

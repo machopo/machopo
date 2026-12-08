@@ -3777,15 +3777,21 @@ mod tests {
         fn set_navigation_timing(&mut self, _: dom_api::FrameId, _: dom::NavigationTiming) {}
         fn navigation_body_ended(&mut self, _: dom_api::FrameId, _: f64, _: u64, _: u64) {}
 
-        fn create_window(
+        fn create_sandboxed_window(
             &mut self,
             frame: dom_api::FrameId,
             url: &str,
             _: Instant,
+            flags: dom_api::SandboxFlags,
+            _: bool,
+            _: bool,
+            _: bool,
+            origin_source: Option<&dom::NodeRoot>,
         ) -> Option<dom::NodeRoot> {
             let doc = self.dom.mutate(|cx| {
                 let doc = cx.create_document(true);
-                cx.set_document_url(doc, url);
+                let source = origin_source.map(|source| source.get(cx.gc));
+                dom_api::commit_document(cx, doc, Some(url), flags, source);
                 cx.create_window(doc);
                 cx.root(doc)
             });

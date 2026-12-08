@@ -1868,6 +1868,8 @@ fn install(
             std::time::Instant::now(),
             cross_origin_isolated,
             false,
+            SandboxFlags::NONE,
+            None,
         )
     })
 }
@@ -1933,8 +1935,8 @@ fn a_child_frame_shown_a_new_document_leaves_its_realm_for_a_new_one() {
 /// realm's as its parent's frame's, or no other's by the engine's check
 /// once the parent has set `document.domain`; the document's its
 /// parent's. A `javascript:` URL's document has its parent's origin too,
-/// its realm a new opaque one's. Each has it as its parent had it then:
-/// it keeps it once its frame is gone.
+/// and its realm follows. Each has it as its parent had it then: it keeps
+/// it once its frame is gone.
 #[test]
 fn an_about_document_in_a_child_frame_is_of_its_parents_origin() {
     let (dom, tree) = hosted_tree(false);
@@ -1954,7 +1956,10 @@ fn an_about_document_in_a_child_frame_is_of_its_parents_origin() {
     );
     assert!(same(&blank));
     let script = install(&dom, tree.child, "javascript:1", false).unwrap();
-    assert_eq!(origin(hooks(&dom)), "origin Opaque");
+    assert_eq!(
+        origin(hooks(&dom)),
+        format!("origin {:?}", dom_api::RealmOrigin::SameAs(tree.root))
+    );
     assert!(same(&script));
     change(&dom, |cx| {
         cx.set_document_domain(tree.document.get(cx.gc), "a.test".to_owned());

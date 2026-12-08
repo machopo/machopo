@@ -58,6 +58,7 @@ mod navigator;
 mod navigator_apis;
 mod node_tree;
 mod origin_agent_cluster;
+mod origins;
 mod performance;
 mod queries;
 mod ranges;
@@ -396,6 +397,27 @@ impl TestEngine {
         time_origin: std::time::Instant,
     ) -> Option<dom::NodeRoot> {
         dom_api::ScriptEngine::create_window(&mut self.engine, frame, url, time_origin)
+    }
+
+    /// `create_window`, the document of `source`'s origin: an
+    /// `about:blank` its initiator navigated the frame to.
+    pub(crate) fn create_window_of_origin(
+        &mut self,
+        frame: dom_api::FrameId,
+        url: &str,
+        source: &dom::NodeRoot,
+    ) -> Option<dom::NodeRoot> {
+        dom_api::ScriptEngine::create_sandboxed_window(
+            &mut self.engine,
+            frame,
+            url,
+            std::time::Instant::now(),
+            dom_api::SandboxFlags::NONE,
+            false,
+            dom_api::is_url_potentially_trustworthy(url),
+            true,
+            Some(source),
+        )
     }
 
     pub(crate) fn document_ready(
