@@ -202,6 +202,15 @@ fn inline_handlers_get_each_tags_line() {
     );
     let (fast, _) = lines("<p\r\nonclick=a>x</p>");
     assert!(!fast, "a carriage return");
+    // The lines text ends, and a value, with character references in them.
+    let input = "a\n&amp;\n<p title='x\n&lt;\n' onclick=a>b\n\n</p>&gt;\n<i onclick=\"\n\"></i>";
+    assert_eq!(
+        lines(input),
+        (
+            true,
+            vec![("onclick".to_owned(), 5), ("onclick".to_owned(), 9)]
+        )
+    );
     // A document's, the lines before it skipped counted too.
     let mut dom = Dom::new();
     let document = html::parser::parse_document(&mut dom, "\n\n<p onclick=a>x</p>", false);
@@ -303,8 +312,9 @@ fn inputs_are_made_of_their_types() {
     assert_eq!(changes, full_changes);
 }
 
-/// Each text and attribute value is decoded once, as the scan checks it:
-/// building takes what the scan decoded.
+/// Each text and attribute value with a character reference is decoded
+/// once, as the scan passes it: building takes what the scan decoded. One
+/// without is never.
 #[test]
 fn each_text_and_value_is_decoded_once() {
     let mut dom = Dom::new();
@@ -316,7 +326,7 @@ fn each_text_and_value_is_decoded_once() {
         "<p class=\"a &amp; b\" id=x>one &lt; two</p>three",
         true,
     );
-    assert_eq!(html::decodes_for_testing().unwrap() - before, 4);
+    assert_eq!(html::decodes_for_testing().unwrap() - before, 2);
     assert_eq!(
         dump(&mut dom, &fragment),
         "\
@@ -327,4 +337,53 @@ fn each_text_and_value_is_decoded_once() {
 | \"three\"
 "
     );
+    let before = html::decodes_for_testing().unwrap();
+    html::parser::parse_fragment(&mut dom, &context, "<p class=\"a\" id=x>one</p>\n", true);
+    assert_eq!(html::decodes_for_testing().unwrap() - before, 0);
+}
+
+/// Text and attribute values are passed once, whatever is in them: a
+/// quote in text, a `<` or the other quote in a quoted value, a
+/// character reference in any of them, where the input ends too. A NUL or
+/// a carriage return in any, and a quoted value nothing closes, are left
+/// to the full parser.
+#[test]
+fn text_and_values_are_taken_as_they_are_passed() {
+    let (taken, tree) = parse_in(
+        "div",
+        "say \"hi\" 'there'<p title=\"a<b 'c' &gt; d\" lang='x \"y\" > &amp;' id=a&amp;b>\
+         q &quot;\n</p>tail &lt;",
+    );
+    assert!(taken);
+    assert_eq!(
+        tree,
+        "\
+| \"say \"hi\" 'there'\"
+| <p>
+|   id=\"a&b\"
+|   lang=\"x \"y\" > &\"
+|   title=\"a<b 'c' > d\"
+|   \"q \"
+\"
+| \"tail <\"
+"
+    );
+    for input in [
+        "a\0b",
+        "<p>a\0</p>",
+        "<p title=\"a\0b\"></p>",
+        "<p title='a\0b'></p>",
+        "<p title=a\0b></p>",
+        "<p title=\"a\rb\"></p>",
+        "<p title='a\rb'></p>",
+        "<p>a\r</p>",
+        "<p title=\"a",
+        "<p title='a\">x</p>",
+        "<p title=\"a&nbsp;b\"></p>",
+        "<p title='a&nbsp;b'></p>",
+        "<p title=a&nbsp;b></p>",
+        "<p title=a&amp></p>",
+    ] {
+        assert!(!fast(input), "{input:?}");
+    }
 }

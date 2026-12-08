@@ -310,3 +310,22 @@ mutation test（`mutants-3.toml`，`cargo test -q -p dom -p html -p dom_api`，1
 - 留著的理由：少一個物件、沒有多機制（一個欄位換了位置），建元素的樣本每一輪都少。
 - 每 5 個 iteration：1236 → 約 1230（合計看不出差別；照 `make_element` 算是少 13）。
 - blink-perf 三頁（上一節，只留 input 的 build）：−0.5%、+0.5%、−2.7%（`tiny-innerHTML`，這一頁隨 build 跳）。
+
+### 第 4 段之一：掃描時每段文字和屬性值只看一趟（2026-12-08）
+
+做了什麼（決定第 11 條的第 1 件）：`html` 的 `fast_path::run` 從一個位置走到結尾的 byte（文字是 `<`，有引號的值是那個引號）或輸入的結尾，一趟裡數換行、記有沒有 `&`、碰到 NUL 或 CR 放棄；要多看一眼的 byte 用一張 256 格的表分出來（`NOTABLE`）。沒有引號的值在原本找結尾的迴圈裡順便看。有 `&` 的才進 `decode`（只剩替換的部分）。之前是找結尾、數換行、檢查 NUL 和 CR、找 `&` 各一趟。
+
+測試：`fast_path::text_and_values_are_taken_as_they_are_passed`（文字裡的引號、值裡的 `<` 和另一種引號、三種值和文字裡的 character reference、結尾在輸入最後的文字；NUL 和 CR 在文字、兩種引號的值、沒有引號的值裡都放棄，沒有關的值、不認得的 reference 也是）、`each_text_and_value_is_decoded_once`（計數改成只算真的替換的：有 reference 的各一次，沒有的 0 次）、`inline_handlers_get_each_tags_line` 加了文字和值裡有 reference 又有換行的行號。`cargo test -p html -p dom_api -p dom_js` 通過；`cargo clippy -p html --all-targets -- -D warnings` 通過。
+
+WPT（`domparsing/`、`html/syntax/parsing/`、`dom/nodes/`，500 個測試）：只有 `parsed-document-origin` 的 `parseHTMLUnsafe` 那一個既有的非預期。
+
+mutation test（`mutants-4a.toml`，`cargo test -q -p html`，16 GB 的 cgroup）：20 條裡 18 條抓到，2 條是等價的、從 spec 拿掉：
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 表裡少 `<`、`"`、`'`、`&`、換行、CR、NUL 其中一個（7 條） | 抓到 |
+| NUL 或 CR 放行（3 條）；`&` 沒記、換行沒數；結尾在輸入最後或在結尾的 byte 時當成沒有 reference（共 7 條） | 抓到 |
+| 沒有引號的值：NUL 放行、`&` 沒記（2 條） | 抓到 |
+| 全部都解碼、全部都不解碼（2 條） | 抓到（`each_text_and_value_is_decoded_once`） |
+| 沒有關的值不放棄 | 等價：值到輸入的結尾時後面沒有 `>`，下一步就放棄。原本寫的這個檢查是多的，拿掉了 |
+| 文字的下一個位置至少往前一格 | 等價：文字的第一個 byte 不是 `<`，結尾一定在它後面 |

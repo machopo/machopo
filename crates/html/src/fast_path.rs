@@ -19,8 +19,8 @@ use dom::names::{self, NameId, local};
 /// nothing up for it. Attribute names are where they are in the input
 /// (given numbers as they are built, so none is for an input the scan
 /// gives up on); text and attribute values too unless a character
-/// reference was replaced (`decode`, run once, as the scan checks them):
-/// building copies each once, the only time it is copied.
+/// reference was replaced (`decode`, run once, for those the scan found
+/// one in): building copies each once, the only time it is copied.
 pub(crate) enum Event<'a> {
     /// An element's start tag, with its attributes (in the scan's `attrs`)
     /// and the line its `>` is on (where its inline event handlers' sources
@@ -197,13 +197,9 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'<' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'<' {
-                i += 1;
-            }
-            let text = &input[start..i];
-            line = line.saturating_add(count_lines(text));
-            events.push(Event::Text(decode(text)?));
+            let (end, references) = run(bytes, i, b'<', &mut line)?;
+            events.push(Event::Text(decoded(&input[i..end], references)?));
+            i = end;
             continue;
         }
         // A tag.
@@ -273,35 +269,43 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
             {
                 return None;
             }
-            let value = if bytes.get(i) == Some(&b'=') {
+            let (value, references) = if bytes.get(i) == Some(&b'=') {
                 i += 1;
                 match bytes.get(i) {
                     Some(&quote @ (b'"' | b'\'')) => {
                         let value_start = i + 1;
-                        let close = input[value_start..].find(quote as char)? + value_start;
-                        let raw = &input[value_start..close];
-                        line = line.saturating_add(count_lines(raw));
+                        // One nothing closes ends with the input: no `>`
+                        // is after it, where the tag's end is looked for.
+                        let (close, references) = run(bytes, value_start, quote, &mut line)?;
                         i = close + 1;
-                        raw
+                        (&input[value_start..close], references)
                     }
                     _ => {
                         let value_start = i;
+                        let mut references = false;
+                        // No line ends in it, nor a carriage return: white
+                        // space ends it.
                         while i < bytes.len()
                             && !bytes[i].is_ascii_whitespace()
                             && !matches!(bytes[i], b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
                         {
+                            match bytes[i] {
+                                0 => return None,
+                                b'&' => references = true,
+                                _ => {}
+                            }
                             i += 1;
                         }
                         if value_start == i {
                             return None;
                         }
-                        &input[value_start..i]
+                        (&input[value_start..i], references)
                     }
                 }
             } else {
-                ""
+                ("", false)
             };
-            attrs.push((attr_name, decode(value)?));
+            attrs.push((attr_name, decoded(value, references)?));
         }
         // The start tag steps that do more than insert an element.
         if closes_p(name) && open.contains(&local::P) {
@@ -335,6 +339,61 @@ pub(crate) fn scan(input: &str) -> Option<Scan<'_>> {
     Some(Scan { events, attrs })
 }
 
+/// The bytes of text and of a quoted attribute value that `run` does more
+/// than pass: where either may end (a `<`, a quote), a character
+/// reference's start, a line's end, and what the tokenizer treats
+/// otherwise (a NUL, a carriage return). One load tells a byte is none of
+/// them, as most are.
+const NOTABLE: [bool; 256] = {
+    let mut table = [false; 256];
+    table[b'<' as usize] = true;
+    table[b'"' as usize] = true;
+    table[b'\'' as usize] = true;
+    table[b'&' as usize] = true;
+    table[b'\n' as usize] = true;
+    table[b'\r' as usize] = true;
+    table[0] = true;
+    table
+};
+
+/// Text, or a quoted attribute value, from `start` on, in the one pass
+/// over it: where it ends (its first `stop`, or the input's end if it has
+/// none) and whether a character reference may be in it, the lines it
+/// ends counted; `None` at a NUL or a carriage return. (Blink's `ScanText`
+/// and `ScanAttrValue`, which look for the same bytes sixteen at a time;
+/// most of these are shorter than that.)
+#[inline]
+fn run(bytes: &[u8], start: usize, stop: u8, line: &mut u32) -> Option<(usize, bool)> {
+    let mut references = false;
+    for (at, &b) in bytes.iter().enumerate().skip(start) {
+        if !NOTABLE[usize::from(b)] {
+            continue;
+        }
+        if b == stop {
+            return Some((at, references));
+        }
+        match b {
+            b'&' => references = true,
+            b'\n' => *line = line.saturating_add(1),
+            0 | b'\r' => return None,
+            // A quote in text, a `<` or the other quote in a value.
+            _ => {}
+        }
+    }
+    Some((bytes.len().max(start), references))
+}
+
+/// `raw` as it is in the input, or with its character references replaced
+/// if the scan found a `&` in it.
+#[inline]
+fn decoded(raw: &str, references: bool) -> Option<Cow<'_, str>> {
+    if references {
+        decode(raw).map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(raw))
+    }
+}
+
 /// Skips the white space the tokenizer skips in a tag; `None` at a
 /// carriage return (which the input stream normalizes).
 fn skip_space(bytes: &[u8], i: usize, line: &mut u32) -> Option<usize> {
@@ -358,18 +417,11 @@ pub(crate) fn count_lines(text: &str) -> u32 {
 /// Text or an attribute value with its character references replaced: the
 /// few the fast path knows (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and
 /// numeric ones for characters that need no replacement), each with its
-/// `;`. `None` for any other, a NUL or a carriage return, which the
-/// tokenizer treats otherwise.
-pub(crate) fn decode(raw: &str) -> Option<Cow<'_, str>> {
+/// `;`. `None` for any other, which the tokenizer treats otherwise.
+fn decode(raw: &str) -> Option<String> {
     #[cfg(debug_assertions)]
     // A count for tests: wrapping would only miscount.
     DECODES.set(DECODES.get().wrapping_add(1));
-    if raw.bytes().any(|b| b == 0 || b == b'\r') {
-        return None;
-    }
-    if !raw.contains('&') {
-        return Some(Cow::Borrowed(raw));
-    }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some((before, after)) = rest.split_once('&') {
@@ -405,7 +457,7 @@ pub(crate) fn decode(raw: &str) -> Option<Cow<'_, str>> {
         rest = after;
     }
     out.push_str(rest);
-    Some(Cow::Owned(out))
+    Some(out)
 }
 
 #[cfg(debug_assertions)]
@@ -434,8 +486,8 @@ pub fn fast_parses_for_testing() -> Option<usize> {
 }
 
 /// How many texts and attribute values, on this thread, the fast path
-/// decoded: what tells each is decoded once. `None` in release builds. For
-/// tests.
+/// replaced character references in: what tells each with one is decoded
+/// once, and one without never. `None` in release builds. For tests.
 pub fn decodes_for_testing() -> Option<usize> {
     #[cfg(debug_assertions)]
     {
