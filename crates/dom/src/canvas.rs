@@ -24,6 +24,8 @@
 //! the element task that calls the callback with a `Blob` of it.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use canvas::bitmap::{ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData};
 use canvas::export::{ExportBitmap, ImageEncoding};
@@ -59,6 +61,140 @@ impl OffscreenCanvasMode {
     }
 }
 
+/// Snapshot committed from a placeholder-linked `OffscreenCanvas` to its
+/// owning `<canvas>` element (`blink::OffscreenCanvasPlaceholder`).
+#[derive(Debug, Clone)]
+pub struct PlaceholderFrame {
+    /// Committed intrinsic `width` × `height` (`u32`, saturated from `u64`).
+    pub size: (u32, u32),
+    /// Premultiplied RGBA8 bitmap (or `None` when transparent blank / zero /
+    /// invalid size) and whether it is opaque (`!alpha`).
+    pub image: Option<(gfx::ImageData, bool)>,
+    /// Whether the committed bitmap is origin-clean.
+    pub origin_clean: bool,
+}
+
+#[derive(Default)]
+struct PlaceholderState {
+    latest: Option<PlaceholderFrame>,
+    version: u64,
+}
+
+#[derive(Default)]
+struct PlaceholderQueue {
+    nodes: Vec<NodeId>,
+    notified: bool,
+}
+
+/// Per-DOM cross-thread inbox collecting `<canvas>` node ids that have a new
+/// committed placeholder frame. Shared via `Arc` because a [`PlaceholderSink`]
+/// can move to a dedicated worker thread; `Mutex` holds only `NodeId` pushes
+/// coalesced by each canvas's `AtomicBool`.
+#[derive(Default)]
+pub(crate) struct PlaceholderInbox {
+    queue: Mutex<PlaceholderQueue>,
+    waker: Mutex<Option<crate::PortWaker>>,
+}
+
+impl PlaceholderInbox {
+    pub(crate) fn set_waker(&self, waker: crate::PortWaker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    fn enqueue(&self, node: NodeId) {
+        let should_wake = {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.nodes.push(node);
+            if queue.notified {
+                false
+            } else {
+                queue.notified = true;
+                true
+            }
+        };
+        if should_wake {
+            let waker = self
+                .waker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(waker) = waker {
+                waker();
+            }
+        }
+    }
+
+    fn drain(&self) -> Vec<NodeId> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.notified = false;
+        std::mem::take(&mut queue.nodes)
+    }
+}
+
+struct PlaceholderShared {
+    state: Mutex<PlaceholderState>,
+    /// Coalesces repeated commits on the same canvas so a fast worker only
+    /// locks `inbox.queue` once per main-thread drain.
+    queued: AtomicBool,
+    node: NodeId,
+    inbox: Arc<PlaceholderInbox>,
+}
+
+/// Sender half held by a placeholder-linked `OffscreenCanvas`. Moves with the
+/// canvas on same-process transfer (`DedicatedWorker` / same-site iframe);
+/// cross-process messages containing a `PlaceholderSink` degrade to
+/// `locked_to_agent_cluster` (`messageerror`).
+pub struct PlaceholderSink {
+    shared: Arc<PlaceholderShared>,
+}
+
+impl PlaceholderSink {
+    fn commit(&self, frame: PlaceholderFrame) {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.latest = Some(frame);
+            state.version = state.version.wrapping_add(1);
+        }
+        // `SeqCst` pairs with the `SeqCst` clear before reading `state` in
+        // `apply_placeholder_frames` so an update committed concurrently with a
+        // drain is never lost.
+        if !self.shared.queued.swap(true, Ordering::SeqCst) {
+            self.shared.inbox.enqueue(self.shared.node);
+        }
+    }
+}
+
+struct PlaceholderApplied {
+    size: (u32, u32),
+    frame: Option<(gfx::ImageData, bool)>,
+    origin_clean: bool,
+    version: u64,
+}
+
+/// Receiver half stored on `ElementData::canvas_placeholder` once
+/// `HTMLCanvasElement.transferControlToOffscreen()` succeeds (Blink's
+/// `OffscreenCanvasPlaceholder`).
+#[derive(GcObject)]
+pub struct CanvasPlaceholder {
+    shared: External<Arc<PlaceholderShared>>,
+    applied: External<Cell<Option<Box<PlaceholderApplied>>>>,
+}
+
+/// Payload moved when transferring an `OffscreenCanvas` via `postMessage` or
+/// `structuredClone`.
+pub struct TransferredOffscreenCanvas {
+    pub width: u64,
+    pub height: u64,
+    pub placeholder: Option<PlaceholderSink>,
+    /// Preserves pending pre-transfer resizes on a placeholder-linked canvas
+    /// so the receiver commits the updated dimensions at the end of its task.
+    pub dirty: bool,
+}
+
 /// An `OffscreenCanvas`'s state on an [`EventTargetImpl`] (Blink's
 /// `OffscreenCanvas`).
 #[derive(GcObject)]
@@ -67,6 +203,11 @@ pub struct OffscreenCanvasData {
     height: Cell<u64>,
     /// [`OffscreenCanvasMode`] as a byte.
     mode: Cell<u8>,
+    /// Fast-path flag mirroring `placeholder.is_some()` so 2D draw calls on
+    /// ordinary offscreen canvases avoid touching the `External` cell.
+    has_placeholder: Cell<bool>,
+    placeholder_dirty: Cell<bool>,
+    placeholder: External<Cell<Option<PlaceholderSink>>>,
     context_2d: Member<OffscreenCanvasRenderingContext2d>,
     bitmap_renderer: Member<ImageBitmapRenderingContext>,
 }
@@ -323,6 +464,13 @@ fn parse_canvas_font_cached(
     parsed
 }
 
+fn offscreen_placeholder_size((width, height): (u64, u64)) -> (u32, u32) {
+    (
+        u32::try_from(width).unwrap_or(u32::MAX),
+        u32::try_from(height).unwrap_or(u32::MAX),
+    )
+}
+
 impl<'gc> Cx<'_, 'gc> {
     /// A new `OffscreenCanvas` belonging to `context`, with initial bitmap
     /// dimensions `width` × `height` (`0..=2^53 - 1`).
@@ -332,12 +480,42 @@ impl<'gc> Cx<'_, 'gc> {
         width: u64,
         height: u64,
     ) -> Gc<'gc, EventTargetImpl> {
+        self.alloc_offscreen_canvas(context, width, height, None, false)
+    }
+
+    /// Creates a new `OffscreenCanvas` in `context` from a transferred payload.
+    pub fn create_offscreen_canvas_from_transfer(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        transferred: TransferredOffscreenCanvas,
+    ) -> Gc<'gc, EventTargetImpl> {
+        self.alloc_offscreen_canvas(
+            context,
+            transferred.width,
+            transferred.height,
+            transferred.placeholder,
+            transferred.dirty,
+        )
+    }
+
+    fn alloc_offscreen_canvas(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        width: u64,
+        height: u64,
+        placeholder: Option<PlaceholderSink>,
+        dirty: bool,
+    ) -> Gc<'gc, EventTargetImpl> {
+        let has_placeholder = placeholder.is_some();
         let data = self.gc.alloc_in(
             &sites::OTHER,
             OffscreenCanvasDataInit {
                 width: Cell::new(width),
                 height: Cell::new(height),
                 mode: Cell::new(OffscreenCanvasMode::None as u8),
+                has_placeholder: Cell::new(has_placeholder),
+                placeholder_dirty: Cell::new(false),
+                placeholder: External::new(Cell::new(placeholder)),
                 context_2d: None,
                 bitmap_renderer: None,
             },
@@ -345,6 +523,9 @@ impl<'gc> Cx<'_, 'gc> {
         let target = self.create_event_target();
         target.offscreen_canvas.set(self.gc, Some(data));
         self.set_event_target_context(target, Some(context));
+        if has_placeholder && dirty {
+            self.mark_offscreen_placeholder_dirty(target);
+        }
         target
     }
 
@@ -374,6 +555,15 @@ impl<'gc> Cx<'_, 'gc> {
         offscreen_bitmap_size(self.offscreen_canvas_size(canvas))
     }
 
+    /// `canvas`'s dimensions mapped to `u32` preserving each axis independently
+    /// when updating a placeholder `<canvas>` (so `0 × 40` stays `0 × 40`).
+    pub fn offscreen_canvas_placeholder_size(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> (u32, u32) {
+        offscreen_placeholder_size(self.offscreen_canvas_size(canvas))
+    }
+
     /// `canvas`'s current offscreen context mode.
     pub fn offscreen_canvas_mode(&self, canvas: Gc<'gc, EventTargetImpl>) -> OffscreenCanvasMode {
         OffscreenCanvasMode::from_code(self.offscreen_canvas_data(canvas).mode.get())
@@ -386,8 +576,87 @@ impl<'gc> Cx<'_, 'gc> {
         data.width.set(0);
         data.height.set(0);
         data.mode.set(OffscreenCanvasMode::Detached as u8);
+        data.has_placeholder.set(false);
+        data.placeholder_dirty.set(false);
+        let _ = data.placeholder.take();
         data.context_2d.set(self.gc, None);
         data.bitmap_renderer.set(self.gc, None);
+    }
+
+    /// Moves `canvas`'s `(width, height, placeholder)` out and detaches it
+    /// (`OffscreenCanvas` transfer steps; caller has verified `mode == None`).
+    pub fn take_offscreen_canvas_for_transfer(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> TransferredOffscreenCanvas {
+        let data = self.offscreen_canvas_data(canvas);
+        let transferred = TransferredOffscreenCanvas {
+            width: data.width.get(),
+            height: data.height.get(),
+            placeholder: data.placeholder.take(),
+            dirty: data.placeholder_dirty.get(),
+        };
+        data.width.set(0);
+        data.height.set(0);
+        data.mode.set(OffscreenCanvasMode::Detached as u8);
+        data.has_placeholder.set(false);
+        data.placeholder_dirty.set(false);
+        data.context_2d.set(self.gc, None);
+        data.bitmap_renderer.set(self.gc, None);
+        transferred
+    }
+
+    /// Marks a placeholder-linked `OffscreenCanvas` dirty so the end-of-task
+    /// flush commits its latest frame to its placeholder `<canvas>`.
+    pub fn mark_offscreen_placeholder_dirty(&self, canvas: Gc<'gc, EventTargetImpl>) {
+        let data = self.offscreen_canvas_data(canvas);
+        if !data.has_placeholder.get() || data.placeholder_dirty.get() {
+            return;
+        }
+        data.placeholder_dirty.set(true);
+        let slot = &self.changes.dirty_placeholders;
+        let list = match slot.take() {
+            Some(list) => list,
+            None => Persistent::new(self.gc, HeapVector::new(self.gc, 1)),
+        };
+        list.get(self.gc).push(self.gc, canvas);
+        slot.set(Some(list));
+    }
+
+    /// Drains all dirty placeholder-linked `OffscreenCanvas` objects queued
+    /// since the last flush (clearing each object's dirty flag).
+    pub fn take_dirty_offscreen_placeholders(&self) -> Vec<Gc<'gc, EventTargetImpl>> {
+        let Some(list) = self.changes.dirty_placeholders.take() else {
+            return Vec::new();
+        };
+        let entries = list.get(self.gc);
+        let mut out = Vec::with_capacity(entries.len());
+        for index in 0..entries.len() {
+            if let Some(canvas) = entries.get(self.gc, index) {
+                let data = self.offscreen_canvas_data(canvas);
+                data.placeholder_dirty.set(false);
+                if data.has_placeholder.get()
+                    && OffscreenCanvasMode::from_code(data.mode.get())
+                        != OffscreenCanvasMode::Detached
+                {
+                    out.push(canvas);
+                }
+            }
+        }
+        out
+    }
+
+    /// Publishes `frame` to `canvas`'s linked placeholder `<canvas>`, if any.
+    pub fn commit_offscreen_placeholder(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+        frame: PlaceholderFrame,
+    ) {
+        let cell = &self.offscreen_canvas_data(canvas).placeholder;
+        if let Some(sink) = cell.take() {
+            sink.commit(frame);
+            cell.set(Some(sink));
+        }
     }
 
     /// Sets `canvas`'s `width` (no-op if detached) and resets any attached 2D
@@ -426,6 +695,7 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(renderer) = data.bitmap_renderer.get(self.gc) {
             renderer.into_ref().bitmap.set(None);
         }
+        self.mark_offscreen_placeholder_dirty(canvas);
     }
 
     /// `canvas`'s 2D context, if `getContext("2d")` created one.
@@ -461,6 +731,9 @@ impl<'gc> Cx<'_, 'gc> {
         let host = self.offscreen_canvas_data(canvas);
         host.mode.set(OffscreenCanvasMode::Context2d as u8);
         host.context_2d.set(self.gc, Some(context));
+        if !settings.alpha {
+            self.mark_offscreen_placeholder_dirty(canvas);
+        }
         context
     }
 
@@ -524,10 +797,14 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A `<canvas>`'s bitmap size, in CSS px (Blink's
-    /// `HTMLCanvasElement::Size`): its `width` and `height` attributes,
+    /// `HTMLCanvasElement::Size`): for a placeholder canvas, the latest
+    /// committed offscreen size; otherwise its `width` and `height` attributes,
     /// each by HTML's rules for non-negative integers, 300 and 150 where
     /// missing or not one.
     pub fn canvas_size(&self, element: NodeRef<'gc>) -> (u32, u32) {
+        if let Some(size) = self.canvas_placeholder_size(element) {
+            return size;
+        }
         let dimension = |name, default| {
             self.attribute_value_by_id(element, name)
                 .and_then(|value| parse_non_negative_integer(&value.borrow().to_str()))
@@ -537,6 +814,134 @@ impl<'gc> Cx<'_, 'gc> {
             dimension(names::local::WIDTH, DEFAULT_CANVAS_WIDTH),
             dimension(names::local::HEIGHT, DEFAULT_CANVAS_HEIGHT),
         )
+    }
+
+    /// Whether `canvas` has transferred its control to an `OffscreenCanvas`.
+    pub fn is_canvas_placeholder(&self, canvas: NodeRef<'gc>) -> bool {
+        self.existing_element_data(canvas)
+            .and_then(|data| data.canvas_placeholder.get(self.gc))
+            .is_some()
+    }
+
+    fn with_canvas_placeholder_applied<R>(
+        &self,
+        canvas: NodeRef<'gc>,
+        f: impl FnOnce(&mut PlaceholderApplied) -> R,
+    ) -> Option<R> {
+        let placeholder = self
+            .existing_element_data(canvas)?
+            .canvas_placeholder
+            .get(self.gc)?;
+        let cell = &placeholder.into_ref().applied;
+        let mut applied = cell.take()?;
+        let result = f(&mut applied);
+        cell.set(Some(applied));
+        Some(result)
+    }
+
+    /// Committed `(width, height)` of a placeholder `<canvas>`, or `None` if
+    /// `canvas` is not a placeholder.
+    pub fn canvas_placeholder_size(&self, canvas: NodeRef<'gc>) -> Option<(u32, u32)> {
+        self.with_canvas_placeholder_applied(canvas, |applied| applied.size)
+    }
+
+    /// Latest applied [`PlaceholderFrame`] of a placeholder `<canvas>`, or
+    /// `None` if `canvas` is not a placeholder.
+    pub fn canvas_placeholder_snapshot(&self, canvas: NodeRef<'gc>) -> Option<PlaceholderFrame> {
+        self.with_canvas_placeholder_applied(canvas, |applied| PlaceholderFrame {
+            size: applied.size,
+            image: applied.frame.clone(),
+            origin_clean: applied.origin_clean,
+        })
+    }
+
+    /// Transitions `canvas` (caller verified mode is `none`) into placeholder
+    /// mode and returns its linked `OffscreenCanvas` owned by `exec_context`.
+    pub fn transfer_control_to_offscreen(
+        &self,
+        canvas: NodeRef<'gc>,
+        exec_context: Gc<'gc, ExecutionContext>,
+    ) -> Gc<'gc, EventTargetImpl> {
+        let size = self.canvas_size(canvas);
+        let shared = Arc::new(PlaceholderShared {
+            state: Mutex::new(PlaceholderState::default()),
+            queued: AtomicBool::new(false),
+            node: self.node_id(canvas),
+            inbox: Arc::clone(&self.changes.placeholder_inbox),
+        });
+        let placeholder = self.gc.alloc_in(
+            &sites::OTHER,
+            CanvasPlaceholderInit {
+                shared: External::new(Arc::clone(&shared)),
+                applied: External::new(Cell::new(Some(Box::new(PlaceholderApplied {
+                    size,
+                    frame: None,
+                    origin_clean: true,
+                    version: 0,
+                })))),
+            },
+        );
+        self.element_data(canvas)
+            .canvas_placeholder
+            .set(self.gc, Some(placeholder));
+        self.alloc_offscreen_canvas(
+            exec_context,
+            u64::from(size.0),
+            u64::from(size.1),
+            Some(PlaceholderSink { shared }),
+            false,
+        )
+    }
+
+    /// Applies any newly committed frames waiting in this DOM's placeholder
+    /// inbox to their `<canvas>` elements, returning whether any changed.
+    pub fn apply_placeholder_frames(&self) -> bool {
+        let nodes = self.changes.placeholder_inbox.drain();
+        let mut changed = false;
+        for node_id in nodes {
+            let Some(element) = self.node_by_id(node_id) else {
+                continue;
+            };
+            let Some(placeholder) = self
+                .existing_element_data(element)
+                .and_then(|data| data.canvas_placeholder.get(self.gc))
+            else {
+                continue;
+            };
+            let shared = placeholder.into_ref().shared.get();
+            shared.queued.store(false, Ordering::SeqCst);
+            let cell = &placeholder.into_ref().applied;
+            let Some(mut applied) = cell.take() else {
+                continue;
+            };
+            let incoming = {
+                let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.version != applied.version {
+                    state.latest.clone().map(|frame| (state.version, frame))
+                } else {
+                    None
+                }
+            };
+            let mut resized = false;
+            let mut updated = false;
+            if let Some((version, frame)) = incoming {
+                resized = frame.size != applied.size;
+                applied.size = frame.size;
+                applied.frame = frame.image;
+                applied.origin_clean = frame.origin_clean;
+                applied.version = version;
+                updated = true;
+            }
+            cell.set(Some(applied));
+            if updated {
+                if resized {
+                    self.set_needs_reattach(element);
+                }
+                self.record_canvas_draw(element);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// `canvas`'s 2D context, if `getContext("2d")` made it one.
@@ -1044,6 +1449,9 @@ impl<'gc> Cx<'_, 'gc> {
     /// again (origin-clean), even if the value is the same): drawn again,
     /// and laid out at its new natural size.
     pub(crate) fn canvas_size_changed(&self, canvas: NodeRef<'gc>) {
+        if self.is_canvas_placeholder(canvas) {
+            return;
+        }
         if let Some(context) = self.canvas_context(canvas) {
             let size = self.canvas_size(canvas);
             self.reset_canvas_context(context, size);
@@ -1346,6 +1754,9 @@ impl<'gc> Cx<'_, 'gc> {
         let host = self.offscreen_canvas_data(canvas);
         host.mode.set(OffscreenCanvasMode::BitmapRenderer as u8);
         host.bitmap_renderer.set(self.gc, Some(context));
+        if !alpha {
+            self.mark_offscreen_placeholder_dirty(canvas);
+        }
         context
     }
 
@@ -1380,6 +1791,8 @@ impl<'gc> Cx<'_, 'gc> {
         context.into_ref().bitmap.set(bitmap.map(Box::new));
         if let Some(node) = context.html_canvas.get(self.gc) {
             self.record_canvas_draw(node);
+        } else if let Some(offscreen) = context.offscreen_canvas.get(self.gc) {
+            self.mark_offscreen_placeholder_dirty(offscreen);
         }
     }
 
@@ -1391,6 +1804,8 @@ impl<'gc> Cx<'_, 'gc> {
         let taken = context.into_ref().bitmap.take().map(|boxed| *boxed);
         if let Some(node) = context.html_canvas.get(self.gc) {
             self.record_canvas_draw(node);
+        } else if let Some(offscreen) = context.offscreen_canvas.get(self.gc) {
+            self.mark_offscreen_placeholder_dirty(offscreen);
         }
         taken
     }

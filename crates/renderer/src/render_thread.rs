@@ -1049,6 +1049,14 @@ impl RenderThread {
             active.start_script_fetches();
         });
         self.start_canvas_encodes();
+        // Commit dirty main-thread placeholder `OffscreenCanvas` objects and
+        // apply any frames pushed from dedicated workers before
+        // `request_next_frame_if_dom_changed()` runs (Blink's
+        // `OffscreenCanvas::PushFrameIfNeeded` via `DidProcessTask`).
+        if let Some(engine) = &mut self.engine {
+            engine.flush_dirty_placeholders();
+            let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
+        }
         self.send_all_webdriver_results();
         self.for_each_root(|active| {
             active.log_canvas_raster_failure();
@@ -1238,6 +1246,12 @@ impl RenderThread {
             MainThreadTask::PortMessages => {
                 if let Some(engine) = &mut self.engine {
                     engine.port_messages_arrived();
+                }
+                true
+            }
+            MainThreadTask::PlaceholderFrames => {
+                if let Some(engine) = &mut self.engine {
+                    let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
                 }
                 true
             }
@@ -3323,8 +3337,23 @@ impl ActiveRoot<'_> {
             let _ = args.frame_time;
             self.report_media_query_changes();
             let next_frame_time = std::time::Instant::now();
+            // Apply worker placeholder frames before `rAF` callbacks read
+            // placeholder dimensions or draw them.
+            let mut placeholder_updated = self
+                .engine
+                .as_mut()
+                .is_some_and(|engine| engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames()));
             self.update_animations(next_frame_time);
             self.run_animation_frames(next_frame_time);
+            // Commit any main-thread placeholder `OffscreenCanvas` updated
+            // during `rAF` callbacks so it paints in this frame.
+            if let Some(engine) = self.engine.as_mut() {
+                engine.flush_dirty_placeholders();
+                placeholder_updated |= engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
+            }
+            if placeholder_updated {
+                self.request_next_frame_if_dom_changed();
+            }
         }
         self.run_resize_observer_steps();
         self.run_focus_fixup();

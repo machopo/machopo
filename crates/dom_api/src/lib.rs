@@ -151,6 +151,7 @@ pub use ::computed_style::CursorKeyword;
 pub use animation::{notice_steps, settle_animation_notices, settle_started_animations};
 pub use animation_frame::run_animation_frame_callbacks;
 pub use animations::{AnimationsUpdate, update_animations};
+pub use canvas::flush_dirty_placeholders;
 pub use computed_style::{computed_style_for_devtools, computed_values_for_devtools};
 pub use cookie::{CookieCall, CookieHost, CookieReply};
 pub use declare::{
@@ -164,12 +165,14 @@ pub use engine::{
     AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage,
     ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
     DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
-    FrameClient, LoadFrame, LoadSink, MAX_RESIZABLE_ARRAY_BUFFER_BYTES, MessageCodec,
-    NavigationAsked, NewWindow, NewWindowAsked, NoPortBridge, OpenedPage, PageId,
-    PlatformTaskPriority, PlatformTaskWaker, PortBridge, RemoteFrameAttachment, RemoteFrameInfo,
-    RemoteFrameInit, RoutedMessage, ScriptEngine, ScriptRunOutcome, TransferableMessage,
-    TransferredArrayBuffer, WasmScript, WorkerEngine, WorkerGlobalParams,
-    resizable_buffers_within_limit,
+    FrameClient, LoadFrame, LoadSink, MAX_OFFSCREEN_CANVAS_DIMENSION,
+    MAX_RESIZABLE_ARRAY_BUFFER_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_BYTES,
+    MAX_TRANSFERRED_IMAGE_BITMAP_SIDE, MessageCodec, NavigationAsked, NewWindow, NewWindowAsked,
+    NoPortBridge, OpenedPage, PageId, PlatformTaskPriority, PlatformTaskWaker, PortBridge,
+    RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
+    ScriptRunOutcome, TransferableMessage, TransferredArrayBuffer, TransferredImageBitmap,
+    TransferredOffscreenCanvas, WasmScript, WorkerEngine, WorkerGlobalParams,
+    image_bitmaps_within_limit, offscreen_canvases_within_limit, resizable_buffers_within_limit,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};

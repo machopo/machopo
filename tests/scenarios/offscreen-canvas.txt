@@ -1,0 +1,20 @@
+# A <canvas> whose control is transferred to a DedicatedWorker via
+# transferControlToOffscreen(): the worker paints the initial frame onto the
+# placeholder, recolors in place at the same size (verifying rendered pixels
+# change even without a border/box resize), then resizes and repaints the
+# canvas, updating both its painted pixels and its intrinsic layout size.
+window size=800x600
+navigate-site a.test pages/offscreen-canvas.html
+wait-loaded
+wait-text #status "Worker drew 160x80."
+capture initial
+screenshot initial
+click #recolor
+wait-text #status "Worker recolored 160x80."
+expect-differs initial #stage
+capture recolored
+screenshot recolored
+click #repaint
+wait-text #status "Worker resized to 240x100."
+expect-differs recolored #stage
+screenshot repainted

@@ -1,50 +1,78 @@
 # RFC 0175 的進度：`OffscreenCanvas`、`OffscreenCanvasRenderingContext2D` 與 `ImageBitmap`
 
-開始日期：2026-12-08
+- 開始日期：2026-12-08
+- 完成日期：2026-12-08
+- 驗證平台：macOS（Apple Silicon，Rust toolchain 依 `rust-toolchain.toml`）
+- 狀態：✅ 已完成（三階段全數完成；merge 後請於 GitHub Actions 手動觸發 `gc.yml`，因新增 `OffscreenCanvasData`、`OffscreenCanvasRenderingContext2d`、`ImageBitmap`、`ImageBitmapRenderingContext`、`ImageBitmapPending`、`CanvasPlaceholder` 等 `GcObject` 型別）
 
 ## 步驟
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 階段：`OffscreenCanvas`、`OffscreenCanvasRenderingContext2D`（`Window` + `Worker`）與 `convertToBlob()` | 已完成 | 2026-12-08 |
-| 第 2 階段：`ImageBitmap`、`transferToImageBitmap()`、`createImageBitmap()`（與 `ImageBitmapRenderingContext`） | 已完成 | 2026-12-08 |
-| 第 3 階段：`Transferable`／`Serializable` 與 `HTMLCanvasElement.transferControlToOffscreen()` | 待開始 | — |
+| 第 2 階段：`ImageBitmap`、`transferToImageBitmap()`、`createImageBitmap()` 與 `ImageBitmapRenderingContext` | 已完成 | 2026-12-08 |
+| 第 3 階段：`Transferable`／`Serializable` 與 `HTMLCanvasElement.transferControlToOffscreen()` | 已完成 | 2026-12-08 |
 
 ## 驗收
 
-| 項目 | 怎麼驗證 |
-| --- | --- |
-| `OffscreenCanvas` 建構子、`width`/`height` `[EnforceRange] unsigned long long` 邊界與設值重置（含 `origin_clean = true`） | `dom_js` `canvas::offscreen_canvas_basics_prototypes_and_get_context`、`canvas::offscreen_canvas_font_currentcolor_resize_and_taint`；WPT `html/canvas/offscreen/canvas-host/`、`manual/the-offscreen-canvas/offscreencanvas.constructor.{html,worker.js}` |
-| `OffscreenCanvas.getContext()` enum 驗證（未知字串 `TypeError`）、primitive `options` 忽略、不支援 id 回 `null`、detached 錯誤順序 | `dom_js` `canvas::offscreen_canvas_basics_prototypes_and_get_context`、`dom_api` `canvas::detached_offscreen_canvas_error_ordering_and_sources`；WPT `html/canvas/offscreen/canvas-context/` |
-| `OffscreenCanvasRenderingContext2D` 獨立原型與跨原型 `Illegal invocation`、共用約 85 個 2D 方法、`currentcolor` 固定不透明黑、`direction: "inherit"` 固定 `ltr`、無 frame `font` 解析（`10px sans-serif`、`rem = 16px`）與每 document／每 worker 字型快取 | `dom_js` `canvas::offscreen_canvas_basics_prototypes_and_get_context`、`canvas::offscreen_canvas_font_currentcolor_resize_and_taint`、`dom_api` `table::`、`dom_wasm` `wit::`；WPT `html/canvas/offscreen/{conformance-requirements,drawing-rectangles-to-the-canvas,the-canvas-state,transformations}/` |
-| `OffscreenCanvas` 作為 `CanvasImageSource`（零尺寸／detached 丟 `InvalidStateError`、非 `OffscreenCanvas` `EventTarget` 丟 `TypeError`、`origin_clean` 傳遞、self-draw 安全） | `dom_api` `canvas::detached_offscreen_canvas_error_ordering_and_sources`、`dom_js` `canvas::offscreen_canvas_font_currentcolor_resize_and_taint`、`canvas::offscreen_canvas_convert_to_blob_and_detached_errors`；WPT `html/canvas/element/compositing/2d.composite.grid.no_filter.{no_shadow,shadow}.{drawImage,pattern}.html`（4 份 reftest 移除 `.ini` 後全數通過） |
-| `Window`（`CanvasRaster`）、`DedicatedWorker`（含巢狀 worker）與 `SharedWorker`（獨立 worker-only renderer + `FontDataService`）端離屏繪圖、文字 shaping／渲染、與共用背景 `CanvasEncoder` 之 `convertToBlob()`（PNG／JPEG、`quality: NaN`、快照不可變、錯誤 Promise 拒絕順序） | `dom_js` `canvas::offscreen_canvas_convert_to_blob_and_detached_errors`、`shell` `canvas::offscreen_canvas_works_in_window_worker_and_shared_worker` |
-| `SequenceManager` 分離 `replies_ready: Condvar`＋`notify_all()`，避免多執行緒併發 `sync_wait` 死鎖或偷走 `post()`／`post_at()` 喚醒 | `base` `sequence_manager::tests::concurrent_sync_waits_receive_their_own_replies`、`task_wakeup_is_not_stolen_by_sync_wait` |
-| 零新增 `unsafe`、不擴充 `dom_wasm` WIT、V8 僅限 `bindings`/`dom_js` | `scripts/sanity.py`（`unsafe`/`deps`/`spans`/`boundary`/`tests`/`numerics`/`docs`）、`dom_wasm` `wit::the_wit_is_the_tables` |
-| `ImageBitmap`（`width`/`height`/`close()`、`premultiplied: bool` 與惰性 `premultiplied_cache`、`CanvasImageSource` 擴充與已關閉丟 `InvalidStateError`） | `canvas` `bitmap::tests::*`、`dom_js` `canvas::image_bitmap_transfer_and_bitmap_renderer`；WPT `createImageBitmap-drawImage-closed.html`、`createImageBitmap-premultiplyAlpha.html` |
-| `OffscreenCanvas.transferToImageBitmap()`（2D 保留狀態堆疊／clip／transform／path 並重置 `origin_clean = true`；`bitmaprenderer` 移出點陣圖並重設為空白；無 context／零尺寸／detached 丟 `InvalidStateError`） | `dom_api` `canvas::detached_offscreen_canvas_error_ordering_and_sources`、`dom_js` `canvas::image_bitmap_transfer_and_bitmap_renderer`；WPT `imagebitmap-renderingcontext/transferFromImageBitmap-TransferToImageBitmap-offscreen.html` |
-| `ImageBitmapRenderingContext`（`getContext("bitmaprenderer", { alpha })`、`<canvas>` 與 `OffscreenCanvas` 和 `"2d"` 互斥、`canvas` union、`transferFromImageBitmap(bitmap \| null)` 保留內在尺寸與 alpha 通道、`FrameView` 繪製、`HTMLCanvasElement.getContext()` 依 `contextId` 驗證與忽略 primitive `options`） | `dom_js` `canvas::get_context`、`canvas::image_bitmap_transfer_and_bitmap_renderer`、`shell` `canvas::image_bitmap_and_bitmap_renderer_end_to_end`；WPT `imagebitmap-renderingcontext/`（12 檔）、`2d.canvas.context.extraargs.{create,cache}.html` |
-| `createImageBitmap()`（`Window` 與 `WorkerGlobalScope` 2／6 參數重載、6 種來源、共用惰性 `CanvasEncoder` 背景執行緒、EXIF `from-image`/`flipY`/`none`、負 `sw`/`sh` 與越界透明填補、單軸 `div_ceil` 與四階 `image::imageops::FilterType` 縮放＋premultiplied overshoot clamp） | `raster` `image_decode::tests::*`、`dom_js` `canvas::create_image_bitmap_validation_and_queue`、`shell` `canvas::image_bitmap_and_bitmap_renderer_end_to_end`；WPT `html/canvas/element/`（移除 60 份 `.ini`）、`html/canvas/offscreen/shadows/`（112 檔）、`html/canvas/element/manual/imagebitmap/`（7 檔） |
+| 領域 | 項目 | 怎麼驗證 |
+| --- | --- | --- |
+| `OffscreenCanvas` 與 2D | 建構子、`width`/`height` `[EnforceRange] unsigned long long` 邊界與設值重置（含 `origin_clean = true`） | `cargo test -p dom_js --test it canvas::offscreen_canvas_`；WPT `html/canvas/offscreen/canvas-host/`、`manual/the-offscreen-canvas/offscreencanvas.constructor.{html,worker.js}` |
+| `OffscreenCanvas` 與 2D | `OffscreenCanvas.getContext()` enum 驗證（未知字串 `TypeError`）、primitive `options` 忽略、WebGL／WebGPU 回 `null`、detached 先丟 `InvalidStateError` | `cargo test -p dom_api --test it canvas::detached_offscreen_canvas_error_ordering_and_sources`、`cargo test -p dom_js --test it canvas::offscreen_canvas_basics_prototypes_and_get_context`；WPT `html/canvas/offscreen/canvas-context/` |
+| `OffscreenCanvas` 與 2D | `OffscreenCanvasRenderingContext2D` 獨立原型與跨原型 `Illegal invocation`、泛型共用約 85 個 2D 方法、`currentcolor` 固定不透明黑、`direction: "inherit"` 固定 `ltr`、無 frame `font` 解析（`10px sans-serif`、`rem = 16px`）與 per-document／per-worker 字型快取 | `cargo test -p dom_js --test it canvas::offscreen_canvas_`、`cargo test -p dom_api --test it table::`、`cargo test -p dom_wasm --test it wit::`；WPT `html/canvas/offscreen/{conformance-requirements,drawing-rectangles-to-the-canvas,shadows,the-canvas-state,transformations}/` |
+| `OffscreenCanvas` 與 2D | `OffscreenCanvas` 與 `ImageBitmap` 作為 `CanvasImageSource`（零尺寸／detached 丟 `InvalidStateError`、`origin_clean` 傳遞、self-draw 安全） | `cargo test -p dom_api --test it canvas::`、`cargo test -p dom_js --test it canvas::`；WPT `html/canvas/element/`（移除 65 份 `.ini`，含 4 份 `compositing` reftest 與 `2d.drawImage.detachedcanvas.html`） |
+| Worker 與背景管線 | `Window`（`CanvasRaster`）、`DedicatedWorker`（含巢狀 worker）與 `SharedWorker`（獨立 worker-only renderer + 單例 `FontDataService`）離屏繪圖、文字 shaping 與共用惰性 `Arc<CanvasEncoder>` 之 `convertToBlob()` | `cargo test -p shell --test it canvas::offscreen_canvas_works_in_window_worker_and_shared_worker`、`cargo test -p dom_js --test it canvas::offscreen_canvas_convert_to_blob_and_detached_errors` |
+| Worker 與背景管線 | `SequenceManager` 分離 `replies_ready: Condvar`＋`notify_all()`，避免多執行緒併發 `sync_wait` 死鎖或偷走 `post()`／`post_at()` 喚醒 | `cargo test -p base -- sequence_manager::tests::` |
+| `ImageBitmap` 與 `bitmaprenderer` | `ImageBitmap`（`width`/`height`/`close()`、`premultiplied: bool` 與惰性 `premultiplied_cache`）、`transferToImageBitmap()`（保留 2D 狀態堆疊與路徑並重置 `origin_clean = true`） | `cargo test -p canvas -- bitmap::`、`cargo test -p dom_js --test it canvas::image_bitmap_transfer_and_bitmap_renderer`；WPT `canvas-ImageBitmap-close.html`、`createImageBitmap-drawImage-closed.html`、`createImageBitmap-premultiplyAlpha.html` |
+| `ImageBitmap` 與 `bitmaprenderer` | `ImageBitmapRenderingContext`（`getContext("bitmaprenderer", { alpha })`、`<canvas>` 與 `OffscreenCanvas` 和 `"2d"` 互斥、保留移入點陣圖內在尺寸與 alpha 通道、`FrameView` 顯示、`HTMLCanvasElement.getContext()` per-`contextId` 驗證與忽略 primitive `options`） | `cargo test -p dom_js --test it canvas::`、`cargo test -p shell --test it canvas::image_bitmap_and_bitmap_renderer_end_to_end`；WPT `imagebitmap-renderingcontext/`（整目錄 14/14）、`2d.canvas.context.extraargs.{create,cache}.html` |
+| `ImageBitmap` 與 `bitmaprenderer` | `createImageBitmap()`（`Window`／`WorkerGlobalScope` 2／6 參數重載、6 種來源、共用 `CanvasEncoder` 背景執行緒、EXIF `from-image`/`flipY`/`none`、負 `sw`/`sh` 裁切與越界透明填補、單軸 `div_ceil` 與四階 `image::imageops::FilterType` 縮放＋premultiplied overshoot clamp） | `cargo test -p raster -- image_decode::`、`cargo test -p dom_js --test it canvas::create_image_bitmap_validation_and_queue`、`cargo test -p shell --test it canvas::image_bitmap_and_bitmap_renderer_end_to_end`；WPT `html/canvas/element/manual/imagebitmap/`（9 檔） |
+| 序列化與跨行程邊界 | `ImageBitmap` `[Serializable]`／`[Transferable]`（同行程零複製、object identity、storage 拒絕、closed／tainted 丟 `DataCloneError`）與 `OffscreenCanvas` `[Transferable]`（未 transfer／detached 丟 `DataCloneError`、已有 context 丟 `InvalidStateError`、getter 例外優先與 getter 期間修改尺寸／detach 順序） | `cargo test -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone_and_transfer`；WPT `transfer-errors.window.js`（刪除 `.ini`）、`messagechannel.any.js`、`window-postmessage.window.js`、`structured-clone.any.js`、`workers/semantics/structured-clone/{dedicated,shared}.html`、`imagebitmap-replication-exif-orientation.html`、`offscreencanvas.transferrable.html` |
+| 序列化與跨行程邊界 | 跨行程 `TransferableMessage`（`RelayBuffer` 64 MiB 上限、單邊 65535、`OffscreenCanvas` `<= 2^53 - 1`、含 placeholder 跨行程降級 `locked_to_agent_cluster` 發 `messageerror` 且保留 `ports`、Browser `check()` 零 panic `BadMessage`、接收端防禦性重驗含孤立 transfer 項目） | `cargo test -p protocol -- transferable_message_check`、`cargo test -p browser -- port_router::tests::post_and_release_done_reject`、`cargo test -p renderer -- port_bridge::tests::to_protocol_`、`cargo test -p dom_js --test it remote_message::cross_process_image_bitmap_`、`cargo test -p shell --test it canvas::transfer_control_to_offscreen_` |
+| Placeholder 管線 | `HTMLCanvasElement.transferControlToOffscreen()`（`#[window]` relevant realm、`getContext`/重複呼叫/`width`/`height` IDL 丟 `InvalidStateError`、`setAttribute` 忽略、`cloneNode()` 獨立、獨立雙軸 `offscreen_placeholder_size`、transfer 保留 `dirty`、worker dirty task 尾端與 `self.close()` 前及主執行緒 `after_task`/`begin_main_frame` 自動提交、`FrameView` 繪製與同尺寸重繪／resize 版面同步、taint 傳遞） | `cargo test -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle`、`cargo test -p shell --test it canvas::transfer_control_to_offscreen_worker_and_shared_worker_end_to_end`、`python3 scripts/test.py scenarios offscreen-canvas`；WPT `offscreencanvas.transfercontrol.to.offscreen*.html`、`transferFromImageBitmap-*-transferControlToOffscreen.html` |
+| 安全與邊界 | 零新增 `unsafe`、不改 `Cargo.lock`、不擴充 `dom_wasm` WIT、V8 僅限 `bindings`/`dom_js`、LF 換行 | `python3 scripts/sanity.py`（`unsafe`/`deps`/`spans`/`boundary`/`tests`/`numerics`/`docs`）、`cargo test -p dom_wasm --test it wit::the_wit_is_the_tables` |
 
 ## 做過的檢查
 
-### 2026-12-08（第 1 階段）
+### 最終總覽（2026-12-08，macOS Apple Silicon）
 
 - **建置、格式與靜態檢查**：
   - `cargo fmt --check`（不帶 `--all`）：通過。
-  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（33s，零警告）。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（30s，零警告；將 `Cx::canvas_placeholder_snapshot` 回傳型別改為既有的 `Option<PlaceholderFrame>` 以消除 `clippy::type_complexity`）。
   - `scripts/sanity.py` 全 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）：全數通過。
-  - LF 檢查：本次所有新增與修改檔案皆為 LF（0 個 `\r`）。
+  - LF 檢查：所有新增與修改文字檔皆為 LF（0 個 `\r`）。
 - **Workspace 測試**：
-  - `cargo test --workspace --no-fail-fast`（63 個測試 binary）：初跑 `6565 passed, 1 failed, 1 ignored`（`ignored` 為 `bench::bench_calls`）；唯一失敗為 `dom_wasm` `wit::a_guest_gets_the_plain_members` 缺少 JS-only 介面名稱 `"OffscreenCanvas"`、`"OffscreenCanvasRenderingContext2D"`（`wit::the_wit_is_the_tables` 本身已通過）。補齊 `crates/dom_wasm/tests/it/wit.rs` 後重跑 `cargo test -p dom_wasm --test it`：`83 passed, 0 failed`（合計 **6566 passed, 0 failed, 1 ignored**）。
+  - 第 1 階段：`6566 passed, 0 failed, 1 ignored`（補齊 `crates/dom_wasm/tests/it/wit.rs` 的 `"OffscreenCanvas"`、`"OffscreenCanvasRenderingContext2D"`）。
+  - 第 2 階段：`6575 passed, 0 failed, 1 ignored`（`+9` 項測試）。
+  - 第 3 階段最終 `caffeinate -i cargo test --workspace --no-fail-fast`（63 個測試 binary，5m54s）：初跑 `6579 passed, 1 failed, 1 ignored`（`ignored` 為 `bench::bench_calls`；`+5` 項新 `#[test]`，合計 **6580 passed**）。
+  - **已知低機率不穩定測試（與本 RFC 無關）**：`shell` 的 `web_animations::a_replaced_animation_is_removed` 在整套平行高負載時失敗一次（`finish a remove a removed 45 finish b ...` vs `finish a finish b remove a removed 45 ...`），原因為真實 `Instant::now()` 的 frame 時間剛好等於 `duration: 45` ms 時，依 Web Animations 規範改以 composite order 排序（先前已於 RFC 0109 與 RFC 0124 的 `progress.md` 記錄，該測試未使用任何 canvas 或 serialization）。單獨複跑 `cargo test -p shell --test it web_animations::a_replaced_animation_is_removed` 通過（1.56s）。
+- **視窗情境測試**：
+  - `python3 scripts/test.py scenarios offscreen-canvas`（`tests/scenarios/offscreen-canvas.txt` + `pages/offscreen-canvas.html`）：**`1 runs, 0 failed`**，並已人工檢視 `initial.png`（160×80 綠底白塊）、`recolored.png`（同尺寸 160×80 紅底，驗證 Viz 顯示像素確實更新）與 `repainted.png`（240×100 藍底黃塊且版面內在尺寸同步撐開）。
+  - `python3 scripts/test.py scenarios --window offscreen-canvas`（2026-12-09，真實 winit／Metal Core Animation 視窗，Apple M4，`CADisplayLink` VSync）：**`1 runs, 0 failed`**（3s），`machopo.log` 無警告或錯誤（renderer exit 0），並已檢視 `target/automation-results/offscreen-canvas/` 的 `initial.png`、`recolored.png`、`repainted.png`，三張截圖的像素顏色、同尺寸重繪、resize 版面推移與狀態文字皆正確。
 - **WPT（`--processes 4`，`target/debug/machopo`）**：
-  - 核心 `html/canvas/offscreen/` 試跑（`--all`，258 tests，9.4s）：`254 / 258` 通過（6 個子目錄 `canvas-context/` 30/30、`canvas-host/` 70/70、`conformance-requirements/` 4/4、`drawing-rectangles-to-the-canvas/` 64/64、`the-canvas-state/` 40/40、`transformations/` 44/44，以及 `manual/the-offscreen-canvas/offscreencanvas.constructor.{html,worker.js}` 2/2 全綠；其餘 4 份 `manual/` 失敗分別因第 2 階段 `ImageBitmap`／第 3 階段 transfer 與缺少 `WebGLRenderingContext`）。
-  - 其餘 10 個 `html/canvas/offscreen/` 子目錄試跑（`--no-build --all`，1801 tests，1m33s）：`1395 / 1801` 通過（合計 **1649 / 2059 = 80.1%**，0 crash、0 timeout、0 個第 1 階段實作 bug）：`color-type` 4/8、`compositing` 130/220、`drawing-images-to-the-canvas` 13/54、`fill-and-stroke-styles` 441/495、`line-styles` 64/66、`path-objects` 377/410、`pixel-manipulation` 108/118、`reset` 62/74、`shadows` 92/112、`text` 104/244（406 份失敗主因：182 份 `createImageBitmap`、95 份 `FontFace`、34 份 `transferToImageBitmap`/`filter` reftest、32 份 experimental `TextMetrics`、30 份 `DOMPoint`/`DOMMatrix`/`getTransform`、12 份 `display-p3`/`float16`/`pixelFormat`，其餘皆與既有 `element/` 失敗一致）。
-  - 既有收錄且提及 `OffscreenCanvas` 的測試（108 tests，1514 checks，12.7s）：0 regression、1 `UNEXPECTED-PASS`（修剪 `tests/wpt/metadata/html/infrastructure/safe-passing-of-structured-data/transfer-errors.window.js.ini` 的 `[Cannot transfer the same OffscreenCanvas twice]`）。
-  - 完整已收錄 `html/canvas/element/`（1088 tests，2270 checks，29.2s）：0 regression、4 `UNEXPECTED-PASS` reftest（`2d.composite.grid.no_filter.{no_shadow,shadow}.{drawImage,pattern}.html`；核對 HTML 與預烘 PNG 參考圖確認為真實像素比對通過，最大通道差 2–4、差異像素 29144–29568 皆在 `0-33000`／`0-4` 容許範圍內，已刪除 4 份 `.ini`）。
-  - 收錄 6 個全綠 `html/canvas/offscreen/` 子目錄與 `offscreencanvas.constructor.{html,worker.js}`（共 254 檔、0 份新 `.ini`）至 `tests/wpt/include.txt` 後，複跑 `html/canvas/offscreen/`、`transfer-errors.window.js` 與 4 份 `compositing` reftest：**259 tests / 627 checks，627 expected，0 unexpected**（12s）。
-- **Mutation test（`rfcs/0175-offscreen-canvas/mutate-stage1.toml`，RFC 還在進行中暫留於本資料夾）**：
-  - `caffeinate -i python3 scripts/test.py mutate rfcs/0175-offscreen-canvas/mutate-stage1.toml`（12m40s）：**25 / 25 全部抓到（24 caught、1 hung、0 missed、0 build failure）**，執行完畢已確認 `target/mutate/` 為空、所有檔案已還原。
+  - 累計新收錄 **395 份** 100% 通過測試（**0 份新 `.ini`**）：
+    - 第 1 階段（254 檔）：`html/canvas/offscreen/{canvas-context,canvas-host,conformance-requirements,drawing-rectangles-to-the-canvas,the-canvas-state,transformations}/` 與 `offscreencanvas.constructor.{html,worker.js}`。
+    - 第 2 階段（131 檔）：`html/canvas/offscreen/shadows/`（112）、`imagebitmap-renderingcontext/`（12）、`html/canvas/element/manual/imagebitmap/`（7；排除缺 `reftest-wait` 的非同步 reftest 與 `-webgl.html`）。
+    - 第 3 階段（10 檔）：補齊 `imagebitmap-renderingcontext/` 最後 2 檔（整目錄 **14 / 14** 納管）、`html/canvas/offscreen/manual/the-offscreen-canvas/` 6 檔（`offscreencanvas.transfercontrol.to.offscreen{,.w,-crash}.html`、`offscreencanvas.transferrable.html`、`offscreencanvas.transfer.lowlatency.nocrash.html`、`offscreencanvas.transfer.to.imagebitmap.nocrash.html`）、`html/canvas/element/manual/imagebitmap/` 2 檔（`canvas-ImageBitmap-close.html`、`imagebitmap-replication-exif-orientation.html`）。
+  - 累計**刪除 66 份**完全轉綠的既有 `.ini`（第 1 階段 4 份 `compositing` reftest；第 2 階段 60 份 `html/canvas/element/`；第 3 階段 `transfer-errors.window.js.ini` 與 `2d.drawImage.detachedcanvas.html.ini`），並修剪 7 份 `.ini`（`workers/semantics/interface-objects/{001.worker,003.any}.js.ini`、`messagechannel.any.js.ini`、`window-postmessage.window.js.ini`、`structured-clone.any.js.ini`、`workers/semantics/structured-clone/{dedicated,shared}.html.ini`；第 3 階段共 53 項 `UNEXPECTED-PASS`、0 regression）。
+  - 第 3 階段最終複跑已收錄 `html/webappapis/structured-clone`、`workers/semantics/structured-clone`、`html/infrastructure/safe-passing-of-structured-data`、`html/canvas/offscreen`、`imagebitmap-renderingcontext`、`html/canvas/element`（49s）：**1518 tests / 4517 checks（4516 expected、1 skipped），0 unexpected**。
+  - 完整 `html/canvas/offscreen/`（同組 2059 檔基準，0 crash、0 timeout）：第 1 階段 `1649 / 2059 (80.1%)` → 第 2 階段 `1829 / 2059 (88.8%)` → 第 3 階段 **`1851 / 2059 (89.9%)`**（`+22` 份 `.w.html` worker reftest 轉綠：`compositing` 208/220 [+6]、`drawing-images-to-the-canvas` 53/54、`fill-and-stroke-styles` 485/495、`line-styles` 64/66、`path-objects` 378/410 [+1]、`pixel-manipulation` 112/118、`reset` 70/74 [+8]、`shadows` 112/112、`text` 111/244 [+7]、`color-type` 4/8；其餘失敗皆因 `FontFace`、`filter`、`DOMMatrix`、`float16`、experimental `TextMetrics`、SVG `<img>` 或 WebGL）。
+  - `html/canvas/element/manual/imagebitmap/` + `offscreen/manual/the-offscreen-canvas/` 其餘未納管檔試跑確認零本 RFC 實作 bug（`offscreencanvas.resize.html` 所有 2D 與非同步 placeholder resize／`getComputedStyle`／detached placeholder `drawImage` subtest 全過，僅 2 項 `webgl` 失敗；`createImageBitmap-{serializable,transfer,in-worker-transfer}.html` 僅受 `HTMLVideoElement` 與 `XMLHttpRequest` 阻擋）。
+
+### 實作過程中發現並調整的事項
+
+- **第 1 階段**：`SequenceManager` 分離獨立的 `replies_ready: Condvar`（`post_reply()` 呼叫 `notify_all()`，`with_extra()` 與 `close()` 同時通知兩個 `Condvar`），避免停在 `sync_wait()` 的 worker 偷走 `ready.notify_one()`；`OffscreenCanvas.getContext()` 採 `OffscreenContextOptions` 忽略 primitive `options`；worker 透過 `WorkerCanvasLayout` 註冊於 `FrameId(0)` 直接複用 `FrameLayout`。
+- **第 2 階段**：`ImageBitmapRenderingContext.transferFromImageBitmap(nonNull)` 保留移入 `ImageBitmap` 的內在尺寸與原始 alpha 通道（即使 `{ alpha: false }`）；`<img>` 保留未解碼原始檔案 bytes 讓 EXIF `imageOrientation: "none"` 可直接解碼；`BlobData::shared_bytes()` 以 `Arc::new(...)` 零複製送往背景 `CanvasEncoder`；`HTMLCanvasElement.getContext()` 一併改用 `OffscreenContextOptions`。
+- **第 3 階段**：
+  - `HTMLCanvasElement.transferControlToOffscreen()` 屬於 instance method，初版標 `#[front]` 未觸發 `prepare_window()`，改標 `#[window]` 並優先取 `this` 文件的 relevant realm（對齊 HTML 規範）。
+  - `TransferableMessage` 新增 `offscreen_canvases: Vec<TransferredOffscreenCanvas>`（原草稿構想 inline 寫入 `ValueSerializer` 位元組流），可正確反映序列化期間 getter 對 `width`/`height` 的修改、由 `TransferableMessage::check()` 統一核驗 `<= 2^53 - 1`，且免去自訂 byte 封套。
+  - `offscreen_placeholder_size` 獨立保留雙軸 `u32`（不複用 `offscreen_bitmap_size`），避免 `0 × 25` 被歸零為 `0 × 0`。
+  - `worker_thread` 於 `if closing.get()` **之前**呼叫 `engine.flush_dirty_placeholders()`，避免畫完立刻 `self.close()` 遺失最後一幀。
+
+### Mutation test 總計：74 / 74 全數抓到（73 caught、1 hung、0 missed）
+
+三份工作用 TOML spec（`mutate-stage1.toml`、`mutate-stage2.toml`、`mutate-stage3.toml`）已於 RFC 收尾時刪除（歷史紀錄可於 git log 查閱），每次執行完畢皆確認 `target/mutate/` 已清空且原檔全數還原。
+
+#### 第 1 階段（25 / 25：24 caught、1 hung，12m40s）
 
 | Mutation | 檔案 | 結果 | 抓到的測試指令 |
 | --- | --- | --- | --- |
@@ -74,31 +102,9 @@
 | `renderer canvas_encoder drops worker reply` | `crates/renderer/src/canvas_encoder.rs` | caught (35s) | `cargo test -q -p shell --test it canvas::offscreen_canvas_` |
 | `renderer build_text_context ignores test_fonts` | `crates/renderer/src/render_thread.rs` | caught (9s) | `cargo test -q -p shell --test it canvas::offscreen_canvas_` |
 
-### 實作過程中發現並調整的事項
+#### 第 2 階段（24 / 24：24 caught，7m14s）
 
-- `SequenceManager` 原計畫僅將 `post_reply()` 改為 `self.ready.notify_all()`，實作時發現與 `post()`／`post_at()` 共用 `ready` 時，停在 `sync_wait()` 的 worker 仍可能偷走 `ready.notify_one()` 給 owning thread 的 task 喚醒；改為獨立的 `replies_ready: Condvar`（`post_reply()` 呼叫 `replies_ready.notify_all()`，`with_extra()` 與 `close()` 同時通知兩個 `Condvar`）並補兩項測試。
-- `OffscreenCanvas.getContext('2d', options)` 依 WPT `2d.canvas.context.extraargs.{create,cache}.html` 須接受 primitive（`false`/`123`/`'test'`/`Symbol`）而不丟 `TypeError`，改以 `OffscreenContextOptions`（`front.is_dictionary_like`）處理。
-- Worker 端繪圖與文字 shaping 透過 `WorkerCanvasLayout` 實作既有 `FrameLayout` 並註冊於 `V8WorkerEngine` 的 `FrameId(0)`，直接複用 `lend_frame_layout(None, ...)`，不需在 `WorkerGlobalHost` 重複介面。
-- 第 2 階段前置觀察：`createImageBitmap` 實作後將直接解鎖已收錄 `html/canvas/element/` 中的 59 份 `.ini`（36 `compositing`、20 `drawing-images-to-the-canvas`、3 `pixel-manipulation`）以及 `html/canvas/offscreen/` 中 182 份測試。
-
-### 2026-12-08（第 2 階段）
-
-- **建置、格式與靜態檢查**：
-  - `cargo fmt --check`（不帶 `--all`）：通過。
-  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（28s，零警告；移除 `crates/canvas/src/bitmap.rs` 一處多餘 `#[expect(clippy::arithmetic_side_effects)]`）。
-  - `scripts/sanity.py` 全 7 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`）：全數通過。
-  - LF 檢查：本次所有新增與修改檔案皆為 LF（0 個 `\r`）。
-- **Workspace 測試**：
-  - `cargo test --workspace --no-fail-fast`（63 個測試 binary，6m52s）：**6575 passed, 0 failed, 1 ignored**（`ignored` 為 `bench::bench_calls`；比第 1 階段新增 9 項測試）。
-- **WPT（`--processes 4`，`target/debug/machopo`）**：
-  - 試跑 `imagebitmap-renderingcontext/` + `html/canvas/element/manual/imagebitmap/` + `offscreencanvas.transfer.to.imagebitmap.html`（41 tests，56s）：零個第 2 階段實作 bug；`imagebitmap-renderingcontext/` 通過 **12 / 14**（僅 2 份待第 3 階段 `transferControlToOffscreen`）；`manual/imagebitmap/` 的 7 份核心 testharness 檔（`blob-invalidtype`、`bounds`、`drawImage-closed`、`exif-orientation`、`exif-orientation_none`、`premultiplyAlpha`、`sizeOverflow`）與 2D reftest 全綠（其餘失敗皆因第 3 階段 clone／transfer、`XMLHttpRequest`、`HTMLVideoElement`、`SVGImageElement` 或 `webgl`）。
-  - 其餘 10 個 `html/canvas/offscreen/` 子目錄試跑（`--no-build --all`，1801 tests，1m14s）：**1575 / 1801 通過（比第 1 階段再多 `+180` 檔全綠，合計 1829 / 2059 = 88.8%，0 crash、0 timeout）**：`color-type` 4/8、`compositing` 202/220（+72）、`drawing-images-to-the-canvas` 53/54（+40，僅剩 `2d.drawImage.svg.html`）、`fill-and-stroke-styles` 485/495（+44）、`line-styles` 64/66、`path-objects` 377/410、`pixel-manipulation` 112/118（+4）、`reset` 62/74、`shadows` **112/112**（+20，100%）、`text` 104/244。
-  - 既有已收錄 `html/canvas/element/` + `html/canvas/offscreen/` + `transfer-errors.window.js`（1343 tests，45s）：0 regression、**61 個 `UNEXPECTED-PASS`**（刪除 **60 份** `html/canvas/element/` `.ini`：2 `canvas-context` `extraargs`、36 `compositing`、20 `drawing-images-to-the-canvas`、2 `pixel-manipulation`；修剪 `transfer-errors.window.js.ini` `[Cannot transfer the same ImageBitmap twice]`）。
-  - 其他提及 `ImageBitmap` 的既有已收錄測試（11 tests，含修剪 `workers/semantics/interface-objects/001.worker.js.ini` 與 `003.any.js.ini`）：**1307 checks，0 unexpected**（2.4s）。
-  - 新收錄 **131 檔**（0 份新 `.ini`）至 `tests/wpt/include.txt`：`html/canvas/offscreen/shadows/`（112 檔）、`imagebitmap-renderingcontext/`（12 檔）、`html/canvas/element/manual/imagebitmap/`（7 檔；排除缺 `reftest-wait` 的非同步 reftest 與依賴 WebGL 的 `-webgl.html`）。複跑全體已收錄 `html/canvas/element/`、`html/canvas/offscreen/`、`imagebitmap-renderingcontext/` 與 `transfer-errors.window.js`：**1474 tests / 3194 checks，0 unexpected**（40s）。
-- **Mutation test（`rfcs/0175-offscreen-canvas/mutate-stage2.toml`，RFC 還在進行中暫留於本資料夾）**：
-  - 初次執行發現 `target_resize_dimensions` 內 `(Some(w), None)` 的 `if w == 0` 為等價 mutation（尾端 `is_valid_bitmap_size(dst).then_some(dst)` 已擋下），改為突變 `is_valid_bitmap_size(dst)`；第二次執行抓出 `raster resize_rgba8 skips premultiplied clamp` 未被偵測（原測試像素每點皆 `R == A`，卷積不會 ringing 超過 `A`），補上固定半透明 `alpha = 100`、`R` 在 `0 ↔ 100` 跳變的測試列（並於基準確認 `clamp_premultiplied = false` 確實產生 `R > A`）。
-  - 完整重跑 `caffeinate -i python3 scripts/test.py mutate rfcs/0175-offscreen-canvas/mutate-stage2.toml`（7m14s）：**24 / 24 全數抓到（24 caught、0 hung、0 missed、0 build failure）**，執行完畢已確認 `target/mutate/` 為空、所有檔案已還原。
+初跑抓出 `target_resize_dimensions` 內 `if w == 0` 為等價 mutation（尾端 `is_valid_bitmap_size(dst)` 已擋下，改突變 `is_valid_bitmap_size`），並補上固定 `alpha = 100` 階躍測試列抓出 `resize_rgba8` premultiplied ringing overshoot clamp。
 
 | Mutation | 檔案 | 結果 | 抓到的測試指令 |
 | --- | --- | --- | --- |
@@ -127,9 +133,34 @@
 | `renderer worker_thread skips take_image_bitmap_jobs` | `crates/renderer/src/worker_thread.rs` | caught (37s) | `cargo test -q -p shell --test it canvas::image_bitmap_` |
 | `renderer documents skips take_image_bitmap_jobs` | `crates/renderer/src/render_thread/documents.rs` | caught (37s) | `cargo test -q -p shell --test it canvas::image_bitmap_` |
 
-### 第 2 階段實作過程中確認的細節
+#### 第 3 階段（25 / 25：25 caught；主跑 13m46s 抓 23/25，補測 2 項後 `--only` 重跑 1m12s 抓 2/2）
 
-- `ImageBitmapRenderingContext.transferFromImageBitmap(bitmap)` 移入非 `null` 的 `ImageBitmap` 後，畫布作為圖片來源／`createImageBitmap`／匯出時沿用該 `ImageBitmap` 的內在尺寸（忽略 `canvas.width`/`height`）與原始 alpha 通道（即使以 `{ alpha: false }` 建立，`drawImage` 仍讀回半透明值，見 WPT `bitmaprenderer-as-imagesource.html` 與 `context-creation-with-alpha.html`）；僅在無移入點陣圖或 `transferFromImageBitmap(null)` 時回落至畫布屬性尺寸的透明／不透明黑。
-- `<img>` 的 `gfx::ImageData` 存的是未解碼原始檔案 bytes（含 EXIF），正好讓 `createImageBitmap(img, { imageOrientation: "none" })` 透過 `raster::decode_rgba8(bytes, false)` 讀取未旋轉的原始像素。
-- `dom::BlobData::shared_bytes()` 回傳 `Arc<[u8]>`，包一層 `Arc::new(...)` 即可轉成 `Arc<dyn AsRef<[u8]> + Send + Sync>` 零複製送往背景 `CanvasEncoder` 執行緒。
-- `crates/dom_api/src/canvas.rs` 讓 `HTMLCanvasElement.getContext()` 改用 `OffscreenContextOptions`（忽略 primitive、依 `contextId` 驗證）後，順帶解鎖既有的 `2d.canvas.context.extraargs.{create,cache}.html`。
+補齊的三個測試盲點：（1）`protocol` 測 `MAX_TRANSFERRED_IMAGE_BITMAP_SIDE + 1` 原傳入 `len = 0` 被 `len != expected` 提前擋下，改給 `(MAX_SIDE + 1) * 4`（256 KiB）雙軸測試；（2）`remote_message.rs` 補上未於 `value` 參照的孤立偽造 `OffscreenCanvas`（`postMessage(null, '*', [c])`），獨立守住 `from_transferable` 的 `offscreen_canvases_within_limit`；（3）`tests/scenarios/offscreen-canvas.txt` 原 `expect-differs` 同時 resize 靠 CSS 邊框位移通過，補上同尺寸 `#recolor` 步驟真正守住 `FrameView::flush_canvas` 渲染的 placeholder 像素。
+
+| Mutation | 檔案 | 結果 | 抓到的測試指令 |
+| --- | --- | --- | --- |
+| `protocol TransferableMessage size ignores image_bitmaps` | `crates/protocol/src/renderer.rs` | caught (4s) | `cargo test -q -p protocol -- transferable_message_check` |
+| `protocol TransferableMessage check ignores bitmap byte length mismatch` | `crates/protocol/src/renderer.rs` | caught (4s) | `cargo test -q -p protocol -- transferable_message_check` |
+| `protocol TransferableMessage check ignores bitmap max side` | `crates/protocol/src/renderer.rs` | caught (4s) | `cargo test -q -p protocol -- transferable_message_check` |
+| `protocol TransferableMessage check ignores offscreen max dimension` | `crates/protocol/src/renderer.rs` | caught (4s) | `cargo test -q -p protocol -- transferable_message_check` |
+| `renderer port_bridge to_protocol skips image_bitmaps_within_limit` | `crates/renderer/src/port_bridge.rs` | caught (10s) | `cargo test -q -p renderer -- port_bridge::tests::to_protocol_` |
+| `dom_js serialize allows cloning tainted ImageBitmap` | `crates/dom_js/src/serialize.rs` | caught (65s) | `cargo test -q -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone` |
+| `dom_js serialize allows transferring tainted ImageBitmap` | `crates/dom_js/src/serialize.rs` | caught (60s) | `cargo test -q -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone` |
+| `dom_js serialize throws DataCloneError instead of InvalidStateError for context-bound OffscreenCanvas` | `crates/dom_js/src/serialize.rs` | caught (61s) | `cargo test -q -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone` |
+| `dom_js serialize allows duplicate ImageBitmap in transfer list` | `crates/dom_js/src/serialize.rs` | caught (63s) | `cargo test -q -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone` |
+| `dom_js serialize allows duplicate OffscreenCanvas in transfer list` | `crates/dom_js/src/serialize.rs` | caught (63s) | `cargo test -q -p dom_js --test it canvas::image_bitmap_and_offscreen_canvas_structured_clone` |
+| `dom_js serialize allows placeholder OffscreenCanvas across processes` | `crates/dom_js/src/serialize.rs` | caught (64s) | `cargo test -q -p dom_js --test it remote_message::cross_process_image_bitmap_` |
+| `dom_js serialize skips cross-process ImageBitmap 64 MiB cap` | `crates/dom_js/src/serialize.rs` | caught (25s) | `cargo test -q -p dom_js --test it remote_message::cross_process_image_bitmap_` |
+| `dom_js serialize from_transferable skips image_bitmaps_within_limit` | `crates/dom_js/src/serialize.rs` | caught (24s) | `cargo test -q -p dom_js --test it remote_message::cross_process_image_bitmap_` |
+| `dom_js serialize from_transferable skips offscreen_canvases_within_limit` | `crates/dom_js/src/serialize.rs` | caught (23s) | `cargo test -q -p dom_js --test it remote_message::cross_process_image_bitmap_` |
+| `dom offscreen_placeholder_size zeros non-zero axis when other axis is zero` | `crates/dom/src/canvas.rs` | caught (29s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom alloc_offscreen_canvas drops pre-transfer dirty flag` | `crates/dom/src/canvas.rs` | caught (11s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api set_canvas_width skips placeholder guard` | `crates/dom_api/src/canvas.rs` | caught (14s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api set_canvas_height skips placeholder guard` | `crates/dom_api/src/canvas.rs` | caught (8s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api get_context skips placeholder guard` | `crates/dom_api/src/canvas.rs` | caught (8s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api transfer_control_to_offscreen allows second call` | `crates/dom_api/src/canvas.rs` | caught (8s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api bitmap_to_export ignores placeholder taint` | `crates/dom_api/src/canvas.rs` | caught (70s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom_api transferToImageBitmap skips mark_offscreen_placeholder_dirty` | `crates/dom_api/src/canvas.rs` | caught (70s) | `cargo test -q -p dom_js --test it canvas::transfer_control_to_offscreen_placeholder_lifecycle` |
+| `dom apply_placeholder_frames skips set_needs_reattach on resize` | `crates/dom/src/canvas.rs` | caught (23s) | `cargo test -q -p shell --test it canvas::transfer_control_to_offscreen_` |
+| `renderer worker_thread flushes placeholders only after closing check` | `crates/renderer/src/worker_thread.rs` | caught (47s) | `cargo test -q -p shell --test it canvas::transfer_control_to_offscreen_` |
+| `renderer frame_view flush_canvas skips placeholder snapshot` | `crates/renderer/src/frame_view.rs` | caught (24s) | `python3 scripts/test.py scenarios offscreen-canvas` |

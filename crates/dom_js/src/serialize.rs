@@ -24,10 +24,13 @@ use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 use crate::state::{self, Scope};
 
 /// The tags host objects are written after: a transferred port, a
-/// `DOMException` and a `QuotaExceededError`.
+/// `DOMException`, a `QuotaExceededError`, a serialized or transferred
+/// `ImageBitmap`, and a transferred `OffscreenCanvas`.
 const PORT_TAG: u32 = b'M' as u32;
 const DOM_EXCEPTION_TAG: u32 = b'x' as u32;
 const QUOTA_EXCEEDED_ERROR_TAG: u32 = b'q' as u32;
+const IMAGE_BITMAP_TAG: u32 = b'B' as u32;
+const OFFSCREEN_CANVAS_TAG: u32 = b'O' as u32;
 
 /// Writes `object` if it is a `DOMException` of either kind, and says
 /// whether it was.
@@ -169,13 +172,64 @@ fn transferred_resizable_within_limit(buffers: &[TransferredBuffer]) -> bool {
 }
 
 /// The backing stores of the `ArrayBuffer`s a message transfers, the
-/// `SharedArrayBuffer`s it shares, and the compiled `WebAssembly.Module`s it
-/// clones, each in order (`SerializedMessage::transferred`, which only this
-/// engine reads).
+/// `SharedArrayBuffer`s it shares, the compiled `WebAssembly.Module`s it
+/// clones, the `ImageBitmap`s it transfers or clones (transferred indices
+/// first, then cloned), and the `OffscreenCanvas`es it transfers, each in
+/// order (`SerializedMessage::transferred`, which only this engine reads).
 struct Transferred {
     buffers: Vec<TransferredBuffer>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
     wasm_modules: Vec<v8::CompiledWasmModule>,
+    bitmaps: Vec<dom::ImageBitmapData>,
+    offscreen_canvases: Vec<dom::TransferredOffscreenCanvas>,
+}
+
+/// Checks `bitmaps` dimensions and combined RGBA8 byte size against
+/// `MAX_TRANSFERRED_IMAGE_BITMAP_BYTES` before waiting on pending snapshots or
+/// copying pixels for cross-process transfer.
+fn encode_image_bitmaps(
+    bitmaps: Vec<dom::ImageBitmapData>,
+) -> Option<Vec<dom_api::TransferredImageBitmap>> {
+    let mut total: u64 = 0;
+    let mut expected_sizes = Vec::with_capacity(bitmaps.len());
+    for bitmap in &bitmaps {
+        let (width, height) = bitmap.size;
+        if width == 0
+            || height == 0
+            || width > dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+            || height > dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+        {
+            return None;
+        }
+        let expected = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))?;
+        let sum = total.checked_add(expected)?;
+        if sum > dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_BYTES {
+            return None;
+        }
+        total = sum;
+        expected_sizes.push(usize::try_from(expected).ok()?);
+    }
+    let mut out = Vec::with_capacity(bitmaps.len());
+    for (bitmap, expected) in bitmaps.into_iter().zip(expected_sizes) {
+        let bytes = bitmap.copy_rgba8_bytes(expected)?;
+        out.push(dom_api::TransferredImageBitmap {
+            width: bitmap.size.0,
+            height: bitmap.size.1,
+            premultiplied: bitmap.premultiplied,
+            bytes,
+        });
+    }
+    Some(out)
+}
+
+fn locked_message(ports: Vec<dom_api::PortId>) -> dom_api::TransferableMessage {
+    dom_api::TransferableMessage {
+        ports,
+        locked_to_agent_cluster: true,
+        ..Default::default()
+    }
 }
 
 /// The engine's messages for the host's port bridge
@@ -210,16 +264,18 @@ pub(crate) fn into_transferable(
     payload: SerializedMessage,
     bridge: &dyn dom_api::PortBridge,
 ) -> dom_api::TransferableMessage {
-    let (buffers, shared, wasm_modules) = payload
+    let (buffers, shared, wasm_modules, bitmaps, offscreen_canvases) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new(), Vec::new()),
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             |transferred| {
                 (
                     transferred.buffers,
                     transferred.shared,
                     transferred.wasm_modules,
+                    transferred.bitmaps,
+                    transferred.offscreen_canvases,
                 )
             },
         );
@@ -228,14 +284,25 @@ pub(crate) fn into_transferable(
         .into_iter()
         .map(|end| bridge.export(end))
         .collect();
-    if !transferred_resizable_within_limit(&buffers) {
-        return dom_api::TransferableMessage {
-            data: Vec::new(),
-            array_buffers: Vec::new(),
-            ports,
-            locked_to_agent_cluster: true,
-        };
+    if !transferred_resizable_within_limit(&buffers)
+        || offscreen_canvases.iter().any(|canvas| {
+            canvas.placeholder.is_some()
+                || canvas.width > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+                || canvas.height > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+        })
+    {
+        return locked_message(ports);
     }
+    let Some(image_bitmaps) = encode_image_bitmaps(bitmaps) else {
+        return locked_message(ports);
+    };
+    let wire_canvases: Vec<_> = offscreen_canvases
+        .into_iter()
+        .map(|canvas| dom_api::TransferredOffscreenCanvas {
+            width: canvas.width,
+            height: canvas.height,
+        })
+        .collect();
     let array_buffers = buffers
         .into_iter()
         .map(|buffer| match buffer {
@@ -256,6 +323,8 @@ pub(crate) fn into_transferable(
     dom_api::TransferableMessage {
         data: payload.bytes,
         array_buffers,
+        image_bitmaps,
+        offscreen_canvases: wire_canvases,
         ports,
         locked_to_agent_cluster: !shared.is_empty()
             || !wasm_modules.is_empty()
@@ -265,35 +334,73 @@ pub(crate) fn into_transferable(
 
 /// A message from another process, as this one's: transferred `ArrayBuffer`s
 /// remain pending until `deserialize_message` runs inside an entered isolate,
+/// `ImageBitmap`s are re-wrapped into `gfx::ImageData` without touching V8,
 /// its ports' ends the bridge's (the pipes it keeps to them), and, if it shares
-/// memory (or exceeded the cross-process resizable `max_byte_length` limit),
-/// an agent cluster no realm is of (its deserialization fails: `messageerror`).
+/// memory, carried a placeholder `OffscreenCanvas`, or exceeded a cross-process
+/// limit, an agent cluster no realm is of (its deserialization fails:
+/// `messageerror`).
 pub(crate) fn from_transferable(
     message: dom_api::TransferableMessage,
     bridge: &dyn dom_api::PortBridge,
 ) -> SerializedMessage {
+    let ports: Vec<_> = message
+        .ports
+        .into_iter()
+        .map(|id| bridge.import(id))
+        .collect();
+    if message.locked_to_agent_cluster
+        || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
+        || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
+    {
+        return SerializedMessage {
+            bytes: Vec::new(),
+            transferred: None,
+            ports,
+            agent_cluster: Some(Box::new(dom::AgentCluster::unique())),
+        };
+    }
     let buffers: Vec<_> = message
         .array_buffers
         .into_iter()
         .map(TransferredBuffer::Pending)
         .collect();
+    let bitmaps: Vec<_> = message
+        .image_bitmaps
+        .into_iter()
+        .map(|bitmap| {
+            dom::ImageBitmapData::from_rgba8(
+                (bitmap.width, bitmap.height),
+                bitmap.bytes,
+                bitmap.premultiplied,
+                true,
+            )
+        })
+        .collect();
+    let offscreen_canvases: Vec<_> = message
+        .offscreen_canvases
+        .into_iter()
+        .map(|canvas| dom::TransferredOffscreenCanvas {
+            width: canvas.width,
+            height: canvas.height,
+            placeholder: None,
+            dirty: false,
+        })
+        .collect();
+    let has_transferred =
+        !buffers.is_empty() || !bitmaps.is_empty() || !offscreen_canvases.is_empty();
     SerializedMessage {
         bytes: message.data,
-        transferred: (!buffers.is_empty()).then(|| {
+        transferred: has_transferred.then(|| {
             Box::new(Transferred {
                 buffers,
                 shared: Vec::new(),
                 wasm_modules: Vec::new(),
+                bitmaps,
+                offscreen_canvases,
             }) as Box<dyn std::any::Any + Send>
         }),
-        ports: message
-            .ports
-            .into_iter()
-            .map(|id| bridge.import(id))
-            .collect(),
-        agent_cluster: message
-            .locked_to_agent_cluster
-            .then(|| Box::new(dom::AgentCluster::unique())),
+        ports,
+        agent_cluster: None,
     }
 }
 
@@ -316,21 +423,30 @@ fn agent_cluster_of(
         .read(|cx| cx.context_agent_cluster(cx.global_context(global.get(cx.gc))))
 }
 
-/// Throws a `DataCloneError` with `message`.
-fn throw_data_clone_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
+/// Throws a `DOMException` named `name` with `message`.
+fn throw_dom_exception(scope: &mut v8::PinScope<'_, '_>, name: &str, message: &str) {
     if let Some(mut scope) = state::scope(scope) {
-        crate::exception::throw_dom_exception(&mut scope, "DataCloneError", message);
+        crate::exception::throw_dom_exception(&mut scope, name, message);
     }
 }
 
-/// The serializer's delegate: the ports transferred (their wrappers, in
-/// order) are written as their places; any other platform object is a
-/// `DataCloneError`, as V8's own refusals (a function) are. The
-/// `SharedArrayBuffer`s met have their backing stores put in `shared`, and
-/// `WebAssembly.Module`s put their compiled modules in `wasm_modules`, in the
-/// order their ids number them; both are `None` for storage.
+/// Throws a `DataCloneError` with `message`.
+fn throw_data_clone_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
+    throw_dom_exception(scope, "DataCloneError", message);
+}
+
+/// The serializer's delegate: transferred ports, `ImageBitmap`s, and
+/// `OffscreenCanvas`es (their wrappers, in order) are written as their places;
+/// non-transferred `ImageBitmap`s are cloned into `cloned_bitmaps` (when not
+/// for storage); any other platform object is a `DataCloneError`, as V8's own
+/// refusals (a function) are. `SharedArrayBuffer`s and `WebAssembly.Module`s
+/// are collected in `shared` and `wasm_modules`; all three side lists are
+/// `None` for storage.
 struct ForMessage<'a> {
     ports: Vec<v8::Global<v8::Object>>,
+    transferred_bitmaps: Vec<v8::Global<v8::Object>>,
+    offscreen_canvases: Vec<v8::Global<v8::Object>>,
+    cloned_bitmaps: Option<&'a Cell<Vec<dom::ImageBitmapData>>>,
     shared: Option<&'a Cell<Vec<v8::SharedRef<v8::BackingStore>>>>,
     wasm_modules: Option<&'a Cell<Vec<v8::CompiledWasmModule>>>,
 }
@@ -377,10 +493,90 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
             value_serializer.write_uint32(u32::try_from(place).unwrap_or(u32::MAX));
             return Some(true);
         }
+        if let Some(place) = self
+            .transferred_bitmaps
+            .iter()
+            .position(|bitmap| v8::Local::new(scope, bitmap).strict_equals(object.into()))
+        {
+            value_serializer.write_uint32(IMAGE_BITMAP_TAG);
+            value_serializer.write_uint32(u32::try_from(place).unwrap_or(u32::MAX));
+            return Some(true);
+        }
+        if let Some(place) = self
+            .offscreen_canvases
+            .iter()
+            .position(|canvas| v8::Local::new(scope, canvas).strict_equals(object.into()))
+        {
+            value_serializer.write_uint32(OFFSCREEN_CANVAS_TAG);
+            value_serializer.write_uint32(u32::try_from(place).unwrap_or(u32::MAX));
+            return Some(true);
+        }
+        if bindings::is_wrapper::<dom::ImageBitmap>(scope, object.into()) {
+            let Some(cloned_bitmaps) = self.cloned_bitmaps else {
+                throw_data_clone_error(scope, "An ImageBitmap can not be serialized for storage.");
+                return None;
+            };
+            enum CloneState {
+                Detached,
+                Tainted,
+                Ok(dom::ImageBitmapData),
+            }
+            let clone_state = state::scope(scope).map_or(CloneState::Detached, |mut dom_scope| {
+                let (state, mut no_gc) = dom_scope.state();
+                state.dom.read(|cx| {
+                    let Some(bitmap) = no_gc.unwrap::<dom::ImageBitmap>(cx.gc, object) else {
+                        return CloneState::Detached;
+                    };
+                    cx.with_image_bitmap_data(bitmap, |data| {
+                        if !data.origin_clean {
+                            CloneState::Tainted
+                        } else {
+                            CloneState::Ok(data.clone())
+                        }
+                    })
+                    .unwrap_or(CloneState::Detached)
+                })
+            });
+            let data = match clone_state {
+                CloneState::Detached => {
+                    throw_data_clone_error(
+                        scope,
+                        "An ImageBitmap is detached and could not be cloned.",
+                    );
+                    return None;
+                }
+                CloneState::Tainted => {
+                    throw_data_clone_error(
+                        scope,
+                        "The ImageBitmap could not be cloned because it is not origin-clean.",
+                    );
+                    return None;
+                }
+                CloneState::Ok(data) => data,
+            };
+            let mut list = cloned_bitmaps.take();
+            let id = self
+                .transferred_bitmaps
+                .len()
+                .checked_add(list.len())
+                .and_then(|index| u32::try_from(index).ok());
+            if let Some(id) = id {
+                list.push(data);
+                cloned_bitmaps.set(list);
+                value_serializer.write_uint32(IMAGE_BITMAP_TAG);
+                value_serializer.write_uint32(id);
+                return Some(true);
+            }
+            cloned_bitmaps.set(list);
+            throw_data_clone_error(scope, "Too many ImageBitmaps to clone.");
+            return None;
+        }
         let name = object.get_constructor_name().to_rust_string_lossy(scope);
         let message = if name == "MessagePort" {
             // Blink's message.
             "A MessagePort could not be cloned because it was not transferred.".to_owned()
+        } else if name == "OffscreenCanvas" {
+            "An OffscreenCanvas could not be cloned because it was not transferred.".to_owned()
         } else {
             format!("{name} object could not be cloned.")
         };
@@ -453,14 +649,24 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
     }
 }
 
-/// The deserializer's delegate: a host object is a transferred port, read
-/// as its place among `ports` (the message's, wrapped where it is read),
-/// or a `DOMException`; a `SharedArrayBuffer` or `WebAssembly.Module`, by its
-/// id, from `shared` or `wasm_modules`.
+/// The deserializer's delegate: a host object is a transferred port, a
+/// serialized/transferred `ImageBitmap`, a transferred `OffscreenCanvas`, or a
+/// `DOMException`; a `SharedArrayBuffer` or `WebAssembly.Module`, by its id,
+/// from `shared` or `wasm_modules`.
 struct FromMessage {
     ports: Vec<v8::Global<v8::Object>>,
     shared: Vec<v8::SharedRef<v8::BackingStore>>,
     wasm_modules: Vec<v8::CompiledWasmModule>,
+    bitmaps: Cell<Vec<Option<dom::ImageBitmapData>>>,
+    offscreen_canvases: Cell<Vec<Option<dom::TransferredOffscreenCanvas>>>,
+}
+
+fn take_slot<T>(cell: &Cell<Vec<Option<T>>>, place: u32) -> Option<T> {
+    let index = usize::try_from(place).ok()?;
+    let mut items = cell.take();
+    let taken = items.get_mut(index).and_then(Option::take);
+    cell.set(items);
+    taken
 }
 
 impl v8::ValueDeserializerImpl for FromMessage {
@@ -494,11 +700,54 @@ impl v8::ValueDeserializerImpl for FromMessage {
         if tag == DOM_EXCEPTION_TAG || tag == QUOTA_EXCEEDED_ERROR_TAG {
             return read_dom_exception(scope, tag, value_deserializer);
         }
-        if tag != PORT_TAG || !value_deserializer.read_uint32(&mut place) {
+        if !value_deserializer.read_uint32(&mut place) {
             return None;
         }
-        let port = self.ports.get(usize::try_from(place).ok()?)?;
-        Some(v8::Local::new(scope, port))
+        if tag == PORT_TAG {
+            let port = self.ports.get(usize::try_from(place).ok()?)?;
+            return Some(v8::Local::new(scope, port));
+        }
+        if tag == IMAGE_BITMAP_TAG {
+            let data = take_slot(&self.bitmaps, place)?;
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let bitmap = cx.create_image_bitmap_object(data);
+                    let obj = dom::ObjectRef::ImageBitmap(bitmap);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            return Some(crate::front::wrapper_of(&mut scope, &root, interface));
+        }
+        if tag == OFFSCREEN_CANVAS_TAG {
+            let entry = take_slot(&self.offscreen_canvases, place)?;
+            if entry.width > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+                || entry.height > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+            {
+                return None;
+            }
+            let context = scope.get_current_context();
+            let mut scope = state::scope(scope)?;
+            let global = crate::window::global_of(&mut scope, context)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let exec = cx.global_context(global.get(cx.gc));
+                    let canvas = cx.create_offscreen_canvas_from_transfer(exec, entry);
+                    let obj = dom::ObjectRef::EventTarget(canvas);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            return Some(crate::front::wrapper_of(&mut scope, &root, interface));
+        }
+        None
     }
 }
 
@@ -590,10 +839,13 @@ pub(crate) fn serialize_message<'s>(
     source: Option<v8::Local<'s, v8::Object>>,
 ) -> Option<(SerializedMessage, Vec<v8::Local<'s, v8::Object>>)> {
     let items = transfer_items(scope.scope(), transfer, form)?;
+    let cloned_bitmaps = Cell::new(Vec::new());
     let shared = Cell::new(Vec::new());
     let wasm_modules = Cell::new(Vec::new());
     let mut ports: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
     let mut buffers: Vec<(usize, v8::Local<'s, v8::ArrayBuffer>)> = Vec::new();
+    let mut bitmaps: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
+    let mut offscreens: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
     for (index, item) in items.into_iter().enumerate() {
         if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(item) {
             if buffers.iter().any(|(_, other)| other.strict_equals(item)) {
@@ -608,38 +860,85 @@ pub(crate) fn serialize_message<'s>(
             buffers.push((index, buffer));
             continue;
         }
-        let port = is_port(scope, item);
-        let Some(port) = port else {
-            throw_data_clone_error(
-                scope.scope(),
-                &format!("Value at index {index} does not have a transferable type."),
-            );
-            return None;
-        };
-        let problem = if source.is_some_and(|source| source.strict_equals(item)) {
-            Some("contains the source port")
-        } else if ports.iter().any(|(_, other)| other.strict_equals(item)) {
-            Some("is a duplicate of an earlier port")
-        } else {
-            None
-        };
-        if let Some(problem) = problem {
-            throw_data_clone_error(scope.scope(), &format!("Port at index {index} {problem}."));
-            return None;
+        if bindings::is_wrapper::<dom::ImageBitmap>(scope.scope(), item)
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(item)
+        {
+            if bitmaps.iter().any(|(_, other)| other.strict_equals(item)) {
+                throw_data_clone_error(
+                    scope.scope(),
+                    &format!(
+                        "ImageBitmap at index {index} is a duplicate of an earlier ImageBitmap."
+                    ),
+                );
+                return None;
+            }
+            bitmaps.push((index, object));
+            continue;
         }
-        ports.push((index, port));
+        match classify_event_target(scope, item) {
+            Some(TransferTarget::Port(port)) => {
+                let problem = if source.is_some_and(|source| source.strict_equals(item)) {
+                    Some("contains the source port")
+                } else if ports.iter().any(|(_, other)| other.strict_equals(item)) {
+                    Some("is a duplicate of an earlier port")
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
+                    throw_data_clone_error(
+                        scope.scope(),
+                        &format!("Port at index {index} {problem}."),
+                    );
+                    return None;
+                }
+                ports.push((index, port));
+            }
+            Some(TransferTarget::OffscreenCanvas(canvas)) => {
+                if offscreens
+                    .iter()
+                    .any(|(_, other)| other.strict_equals(item))
+                {
+                    throw_data_clone_error(
+                        scope.scope(),
+                        &format!(
+                            "OffscreenCanvas at index {index} is a duplicate of an earlier OffscreenCanvas."
+                        ),
+                    );
+                    return None;
+                }
+                offscreens.push((index, canvas));
+            }
+            None => {
+                throw_data_clone_error(
+                    scope.scope(),
+                    &format!("Value at index {index} does not have a transferable type."),
+                );
+                return None;
+            }
+        }
     }
     let bytes = {
         let scope = scope.scope();
         let context = scope.get_current_context();
-        let wrappers = ports
+        let port_wrappers = ports
             .iter()
             .map(|(_, port)| v8::Global::new(scope, *port))
+            .collect();
+        let bitmap_wrappers = bitmaps
+            .iter()
+            .map(|(_, bitmap)| v8::Global::new(scope, *bitmap))
+            .collect();
+        let canvas_wrappers = offscreens
+            .iter()
+            .map(|(_, canvas)| v8::Global::new(scope, *canvas))
             .collect();
         let serializer = v8::ValueSerializer::new(
             scope,
             Box::new(ForMessage {
-                ports: wrappers,
+                ports: port_wrappers,
+                transferred_bitmaps: bitmap_wrappers,
+                offscreen_canvases: canvas_wrappers,
+                cloned_bitmaps: Some(&cloned_bitmaps),
                 shared: Some(&shared),
                 wasm_modules: Some(&wasm_modules),
             }),
@@ -653,7 +952,7 @@ pub(crate) fn serialize_message<'s>(
             _ => return None,
         }
     };
-    let mut problems: Vec<(usize, String)> = buffers
+    let mut problems: Vec<(usize, &'static str, String)> = buffers
         .iter()
         .filter_map(|(index, buffer)| {
             let problem = if buffer.was_detached() {
@@ -663,7 +962,11 @@ pub(crate) fn serialize_message<'s>(
             } else {
                 return None;
             };
-            Some((*index, format!("ArrayBuffer at index {index} {problem}.")))
+            Some((
+                *index,
+                "DataCloneError",
+                format!("ArrayBuffer at index {index} {problem}."),
+            ))
         })
         .collect();
     for (index, port) in &ports {
@@ -678,13 +981,63 @@ pub(crate) fn serialize_message<'s>(
         if unusable {
             problems.push((
                 *index,
+                "DataCloneError",
                 format!("Port at index {index} is already detached."),
             ));
         }
     }
-    problems.sort_by_key(|(index, _)| *index);
-    if let Some((_, message)) = problems.first() {
-        throw_data_clone_error(scope.scope(), message);
+    for (index, bitmap) in &bitmaps {
+        let problem = {
+            let (state, mut no_gc) = scope.state();
+            state.dom.read(|cx| {
+                let Some(bitmap) = no_gc.unwrap::<dom::ImageBitmap>(cx.gc, *bitmap) else {
+                    return Some("is already detached");
+                };
+                match cx.with_image_bitmap_data(bitmap, |data| data.origin_clean) {
+                    None => Some("is already detached"),
+                    Some(false) => Some("is not origin-clean"),
+                    Some(true) => None,
+                }
+            })
+        };
+        if let Some(problem) = problem {
+            problems.push((
+                *index,
+                "DataCloneError",
+                format!("ImageBitmap at index {index} {problem}."),
+            ));
+        }
+    }
+    for (index, canvas) in &offscreens {
+        let problem = {
+            let (state, mut no_gc) = scope.state();
+            state.dom.read(|cx| {
+                let Some(canvas) = no_gc.unwrap::<EventTargetImpl>(cx.gc, *canvas) else {
+                    return Some(("DataCloneError", "is already detached"));
+                };
+                match cx.offscreen_canvas_mode(canvas) {
+                    dom::OffscreenCanvasMode::None => None,
+                    dom::OffscreenCanvasMode::Detached => {
+                        Some(("DataCloneError", "is already detached"))
+                    }
+                    dom::OffscreenCanvasMode::Context2d
+                    | dom::OffscreenCanvasMode::BitmapRenderer => {
+                        Some(("InvalidStateError", "already has a rendering context"))
+                    }
+                }
+            })
+        };
+        if let Some((exception, reason)) = problem {
+            problems.push((
+                *index,
+                exception,
+                format!("OffscreenCanvas at index {index} {reason}."),
+            ));
+        }
+    }
+    problems.sort_by_key(|(index, _, _)| *index);
+    if let Some((_, exception, message)) = problems.first() {
+        throw_dom_exception(scope.scope(), exception, message);
         return None;
     }
     let stores: Vec<_> = buffers
@@ -695,6 +1048,31 @@ pub(crate) fn serialize_message<'s>(
             TransferredBuffer::Store(store)
         })
         .collect();
+    let mut all_bitmaps: Vec<dom::ImageBitmapData> = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            bitmaps
+                .iter()
+                .filter_map(|(_, bitmap)| {
+                    let bitmap = no_gc.unwrap::<dom::ImageBitmap>(cx.gc, *bitmap)?;
+                    cx.take_image_bitmap_data(bitmap)
+                })
+                .collect()
+        })
+    };
+    all_bitmaps.extend(cloned_bitmaps.into_inner());
+    let transferred_canvases: Vec<dom::TransferredOffscreenCanvas> = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            offscreens
+                .iter()
+                .filter_map(|(_, canvas)| {
+                    let canvas = no_gc.unwrap::<EventTargetImpl>(cx.gc, *canvas)?;
+                    Some(cx.take_offscreen_canvas_for_transfer(canvas))
+                })
+                .collect()
+        })
+    };
     let shared = shared.into_inner();
     let wasm_modules = wasm_modules.into_inner();
     // Shared memory and compiled WebAssembly modules stay within the sender's
@@ -704,14 +1082,20 @@ pub(crate) fn serialize_message<'s>(
         let context = scope.get_current_context();
         Box::new(agent_cluster_of(scope, context))
     });
-    let transferred =
-        (!stores.is_empty() || !shared.is_empty() || !wasm_modules.is_empty()).then(|| {
-            Box::new(Transferred {
-                buffers: stores,
-                shared,
-                wasm_modules,
-            }) as Box<dyn Any + Send>
-        });
+    let has_transferred = !stores.is_empty()
+        || !shared.is_empty()
+        || !wasm_modules.is_empty()
+        || !all_bitmaps.is_empty()
+        || !transferred_canvases.is_empty();
+    let transferred = has_transferred.then(|| {
+        Box::new(Transferred {
+            buffers: stores,
+            shared,
+            wasm_modules,
+            bitmaps: all_bitmaps,
+            offscreen_canvases: transferred_canvases,
+        }) as Box<dyn Any + Send>
+    });
     Some((
         SerializedMessage {
             bytes,
@@ -735,6 +1119,9 @@ pub(crate) fn serialize_for_storage<'s>(
         scope,
         Box::new(ForMessage {
             ports: Vec::new(),
+            transferred_bitmaps: Vec::new(),
+            offscreen_canvases: Vec::new(),
+            cloned_bitmaps: None,
             shared: None,
             wasm_modules: None,
         }),
@@ -746,24 +1133,32 @@ pub(crate) fn serialize_for_storage<'s>(
     }
 }
 
-/// `value` as a message port's wrapper, if it is one.
-fn is_port<'s>(
+enum TransferTarget<'s> {
+    Port(v8::Local<'s, v8::Object>),
+    OffscreenCanvas(v8::Local<'s, v8::Object>),
+}
+
+/// Classifies `value` if it wraps a transferable `EventTargetImpl`
+/// (`MessagePort` or `OffscreenCanvas`).
+fn classify_event_target<'s>(
     scope: &mut Scope<'_, 's, '_>,
     value: v8::Local<'s, v8::Value>,
-) -> Option<v8::Local<'s, v8::Object>> {
+) -> Option<TransferTarget<'s>> {
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;
     if !bindings::is_wrapper::<EventTargetImpl>(scope.scope(), value) {
         return None;
     }
     let (state, mut no_gc) = scope.state();
-    state
-        .dom
-        .read(|cx| {
-            no_gc
-                .unwrap::<EventTargetImpl>(cx.gc, object)
-                .is_some_and(|target| cx.is_message_port(target))
-        })
-        .then_some(object)
+    state.dom.read(|cx| {
+        let target = no_gc.unwrap::<EventTargetImpl>(cx.gc, object)?;
+        if cx.is_message_port(target) {
+            Some(TransferTarget::Port(object))
+        } else if cx.is_offscreen_canvas(target) {
+            Some(TransferTarget::OffscreenCanvas(object))
+        } else {
+            None
+        }
+    })
 }
 
 /// `payload` deserialized in the current context, its host objects
@@ -784,16 +1179,18 @@ pub(crate) fn deserialize_message<'s>(
     {
         return None;
     }
-    let (stores, shared, wasm_modules) = payload
+    let (stores, shared, wasm_modules, bitmaps, offscreen_canvases) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new(), Vec::new()),
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             |transferred| {
                 (
                     transferred.buffers,
                     transferred.shared,
                     transferred.wasm_modules,
+                    transferred.bitmaps,
+                    transferred.offscreen_canvases,
                 )
             },
         );
@@ -820,6 +1217,8 @@ pub(crate) fn deserialize_message<'s>(
             ports,
             shared,
             wasm_modules,
+            bitmaps: Cell::new(bitmaps.into_iter().map(Some).collect()),
+            offscreen_canvases: Cell::new(offscreen_canvases.into_iter().map(Some).collect()),
         }),
         &payload.bytes,
     );

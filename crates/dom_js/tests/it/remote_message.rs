@@ -569,3 +569,154 @@ fn same_process_resizable_transfer_is_not_capped_by_cross_process_limit() {
     engine.run_all_due_tasks();
     assert_eq!(eval(&mut engine, root, "got"), "true:0:83886080");
 }
+
+#[test]
+fn cross_process_image_bitmap_and_offscreen_canvas_transfer_and_limits() {
+    let (mut engine, root, token, router) = subframe();
+
+    // Cross-process clone + transfer of ImageBitmap and unattached OffscreenCanvas.
+    let valid_off = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const c = new OffscreenCanvas(321, 9007199254740991);
+            parent.postMessage(c, '*', [c]);
+        })()",
+    );
+    assert!(!valid_off.locked_to_agent_cluster);
+    assert_eq!(valid_off.offscreen_canvases.len(), 1);
+    assert_eq!(valid_off.offscreen_canvases[0].width, 321);
+    assert_eq!(
+        valid_off.offscreen_canvases[0].height,
+        dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+    );
+
+    let valid_bmp = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const src = new OffscreenCanvas(3, 2);
+            src.getContext('2d', { alpha: false });
+            const t = src.transferToImageBitmap();
+            const c = src.transferToImageBitmap();
+            parent.postMessage({ t, c }, '*', [t]);
+        })()",
+    );
+    assert!(!valid_bmp.locked_to_agent_cluster);
+    assert_eq!(valid_bmp.image_bitmaps.len(), 2);
+    assert_eq!(valid_bmp.image_bitmaps[0].bytes.len(), 3 * 2 * 4);
+    assert_eq!(valid_bmp.image_bitmaps[0].bytes[0..4], [0, 0, 0, 255]);
+
+    // Placeholder-linked OffscreenCanvas cannot cross processes: degrades to
+    // locked_to_agent_cluster (messageerror on receiver) while keeping ports.
+    let placeholder_msg = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const el = document.createElement('canvas');
+            const off = el.transferControlToOffscreen();
+            const ch = new MessageChannel();
+            parent.postMessage({ off, port: ch.port1 }, '*', [off, ch.port1]);
+        })()",
+    );
+    assert!(placeholder_msg.locked_to_agent_cluster);
+    assert!(placeholder_msg.data.is_empty());
+    assert!(placeholder_msg.offscreen_canvases.is_empty());
+    assert_eq!(placeholder_msg.ports.len(), 1);
+
+    // Oversized combined ImageBitmap payload (> 64 MiB) degrades cleanly too.
+    let huge_bmp = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const a = new OffscreenCanvas(4096, 2560);
+            a.getContext('2d');
+            const ba = a.transferToImageBitmap();
+            const ch = new MessageChannel();
+            parent.postMessage({ ba, port: ch.port1, clone: ba }, '*', [ch.port1]);
+        })()",
+    );
+    // `ba` appears twice in one message -> V8 deduplicates host object (40 MiB);
+    // send two distinct 40 MiB bitmaps to exceed the 64 MiB combined cap.
+    assert!(!huge_bmp.locked_to_agent_cluster);
+    let over_cap = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const a = new OffscreenCanvas(4096, 2560);
+            a.getContext('2d');
+            const b1 = a.transferToImageBitmap();
+            const b2 = a.transferToImageBitmap();
+            const ch = new MessageChannel();
+            parent.postMessage({ b1, b2, port: ch.port1 }, '*', [b1, b2, ch.port1]);
+        })()",
+    );
+    assert!(over_cap.locked_to_agent_cluster);
+    assert!(over_cap.image_bitmaps.is_empty());
+    assert_eq!(over_cap.ports.len(), 1);
+
+    // Forged wire metadata is defensively rejected with `messageerror`.
+    let mut bad_bmp_len = valid_bmp.clone();
+    bad_bmp_len.image_bitmaps[0].bytes.truncate(4);
+    let mut bad_bmp_side = valid_bmp.clone();
+    let over_side = dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE + 1;
+    bad_bmp_side.image_bitmaps[0].width = over_side;
+    bad_bmp_side.image_bitmaps[0].height = 1;
+    bad_bmp_side.image_bitmaps[0].bytes = vec![0; (over_side as usize) * 4];
+    let mut bad_off_dim = valid_off.clone();
+    bad_off_dim.offscreen_canvases[0].width = dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION + 1;
+    // Unreferenced forged OffscreenCanvas (value is `null`): only
+    // `from_transferable`'s upfront `offscreen_canvases_within_limit` catches it.
+    let mut bad_unreferenced_off = posted(
+        &mut engine,
+        root,
+        &router,
+        "(() => {
+            const c = new OffscreenCanvas(10, 10);
+            parent.postMessage(null, '*', [c]);
+        })()",
+    );
+    bad_unreferenced_off.offscreen_canvases[0].width = dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION + 1;
+
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.log = [],
+          addEventListener('message', e => {
+              if (e.data instanceof OffscreenCanvas) {
+                  log.push('off:' + e.data.width + 'x' + e.data.height);
+              } else {
+                  log.push('bmp:' + e.data.t.width + 'x' + e.data.t.height + ':' + e.data.c.width + 'x' + e.data.c.height);
+              }
+          }),
+          addEventListener('messageerror', e => log.push('err:' + e.ports.length)), 0)",
+    );
+    for msg in [
+        valid_off,
+        valid_bmp,
+        placeholder_msg,
+        over_cap,
+        bad_bmp_len,
+        bad_bmp_side,
+        bad_off_dim,
+        bad_unreferenced_off,
+    ] {
+        assert!(engine.post_message_event(
+            token,
+            Some(TOP),
+            "https://a.test".to_owned(),
+            None,
+            msg
+        ));
+    }
+    engine.run_all_due_tasks();
+    assert_eq!(
+        eval(&mut engine, root, "log.join(';')"),
+        "off:321x9007199254740991;bmp:3x2:3x2;err:1;err:1;err:0;err:0;err:0;err:0"
+    );
+}

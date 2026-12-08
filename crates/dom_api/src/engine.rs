@@ -470,6 +470,85 @@ pub struct ChildNavigationAsked<'a> {
 /// `protocol::renderer::MAX_RESIZABLE_ARRAY_BUFFER_BYTES`.
 pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
 
+/// Maximum combined RGBA8 pixel byte count (64 MiB) across all serialized or
+/// transferred `ImageBitmap`s in a single cross-process [`TransferableMessage`].
+/// Checked at compile time against
+/// `protocol::renderer::MAX_TRANSFERRED_IMAGE_BITMAP_BYTES`.
+pub const MAX_TRANSFERRED_IMAGE_BITMAP_BYTES: u64 = 64 << 20;
+
+/// Maximum `width` or `height` (65535 px) accepted for a cross-process
+/// `ImageBitmap`. Checked at compile time against
+/// `protocol::renderer::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE`.
+pub const MAX_TRANSFERRED_IMAGE_BITMAP_SIDE: u32 = 65535;
+
+/// Maximum `width` or `height` (`2^53 - 1`) accepted for a cross-process
+/// `OffscreenCanvas`. Checked at compile time against
+/// `protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION`.
+pub const MAX_OFFSCREEN_CANVAS_DIMENSION: u64 = (1u64 << 53) - 1;
+
+/// One serialized or transferred `ImageBitmap` crossing processes (always
+/// origin-clean).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferredImageBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub premultiplied: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// One transferred unattached (no placeholder) `OffscreenCanvas` crossing
+/// processes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferredOffscreenCanvas {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Validates that every `ImageBitmap` has non-zero dimensions within
+/// [`MAX_TRANSFERRED_IMAGE_BITMAP_SIDE`], `bytes.len() == width * height * 4`,
+/// and combined byte size within [`MAX_TRANSFERRED_IMAGE_BITMAP_BYTES`].
+pub fn image_bitmaps_within_limit(bitmaps: &[TransferredImageBitmap]) -> bool {
+    let mut total: u64 = 0;
+    for bitmap in bitmaps {
+        if bitmap.width == 0
+            || bitmap.height == 0
+            || bitmap.width > MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+            || bitmap.height > MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+        {
+            return false;
+        }
+        let Some(expected) = u64::from(bitmap.width)
+            .checked_mul(u64::from(bitmap.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return false;
+        };
+        let Ok(len) = u64::try_from(bitmap.bytes.len()) else {
+            return false;
+        };
+        if len != expected {
+            return false;
+        }
+        let Some(sum) = total.checked_add(expected) else {
+            return false;
+        };
+        if sum > MAX_TRANSFERRED_IMAGE_BITMAP_BYTES {
+            return false;
+        }
+        total = sum;
+    }
+    true
+}
+
+/// Validates that every transferred `OffscreenCanvas` dimension is within
+/// [`MAX_OFFSCREEN_CANVAS_DIMENSION`].
+pub fn offscreen_canvases_within_limit(canvases: &[TransferredOffscreenCanvas]) -> bool {
+    canvases.iter().all(|canvas| {
+        canvas.width <= MAX_OFFSCREEN_CANVAS_DIMENSION
+            && canvas.height <= MAX_OFFSCREEN_CANVAS_DIMENSION
+    })
+}
+
 /// One transferred `ArrayBuffer` as it crosses to another process (Blink's
 /// `SerializedArrayBufferContents`): its committed bytes, plus
 /// `max_byte_length` when it is user-resizable (`ArrayBuffer.prototype.resizable`).
@@ -527,6 +606,10 @@ pub fn resizable_buffers_within_limit(buffers: &[TransferredArrayBuffer]) -> boo
 pub struct TransferableMessage {
     pub data: Vec<u8>,
     pub array_buffers: Vec<TransferredArrayBuffer>,
+    /// Serialized and transferred `ImageBitmap`s (transferred first, then cloned).
+    pub image_bitmaps: Vec<TransferredImageBitmap>,
+    /// Transferred unattached `OffscreenCanvas` dimensions, in transfer-list order.
+    pub offscreen_canvases: Vec<TransferredOffscreenCanvas>,
     /// The ports it ships, by the ids their ends have outside this
     /// process (`PortBridge`).
     pub ports: Vec<crate::PortId>,
@@ -1755,6 +1838,11 @@ pub trait ScriptEngine: ParserHost {
     /// scheduler: the task its port waker posts (`Cx::port_messages_arrived`).
     fn port_messages_arrived(&mut self) {}
 
+    /// Flushes dirty placeholder-linked `OffscreenCanvas` objects owned by the
+    /// main thread into their shared placeholder state (`after_task` and
+    /// `begin_main_frame`).
+    fn flush_dirty_placeholders(&mut self) {}
+
     /// How long until a guest of the engine's own waits no more (a wasm
     /// guest's wait, which isn't a task of the DOM's); none with none.
     fn until_due_guests(&mut self) -> Option<std::time::Duration> {
@@ -2266,6 +2354,10 @@ pub trait WorkerEngine {
     fn image_bitmap_ready(&mut self, id: u64, bitmap: Option<dom::ImageBitmapData>) {
         let _ = (id, bitmap);
     }
+
+    /// Flushes dirty placeholder-linked `OffscreenCanvas` objects owned by the
+    /// worker at the end of a task (and before closing).
+    fn flush_dirty_placeholders(&mut self) {}
 }
 
 /// Where a DevTools session's answers and events go, as JSON

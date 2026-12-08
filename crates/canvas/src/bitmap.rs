@@ -109,6 +109,40 @@ impl ImageBitmapData {
         }
     }
 
+    /// Constructs an `ImageBitmapData` directly from tightly packed RGBA8 bytes
+    /// (used when re-wrapping a validated cross-process bitmap without naming
+    /// `gfx` in engine front ends).
+    pub fn from_rgba8(
+        size: (u32, u32),
+        bytes: Vec<u8>,
+        premultiplied: bool,
+        origin_clean: bool,
+    ) -> Self {
+        Self::new(
+            size,
+            gfx::ImageData::decoded(Size::new(size.0, size.1), bytes),
+            premultiplied,
+            origin_clean,
+        )
+    }
+
+    /// Waits for any pending raster snapshot and copies tightly packed RGBA8
+    /// bytes when the backing buffer matches `expected` bytes (`None` on raster
+    /// failure, size mismatch, or allocation failure).
+    pub fn copy_rgba8_bytes(&self, expected: usize) -> Option<Vec<u8>> {
+        if !self.image.wait_ready() {
+            return None;
+        }
+        let src = self.image.as_bytes();
+        if src.len() != expected {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(expected).ok()?;
+        bytes.extend_from_slice(src);
+        Some(bytes)
+    }
+
     /// A solid `background` (premultiplied RGBA8) bitmap of `size`, or `None`
     /// if `size` is invalid or cannot be allocated.
     pub fn blank(size: (u32, u32), background: [u8; 4], origin_clean: bool) -> Option<Self> {

@@ -845,3 +845,187 @@ onload = async () => {
     assert_eq!(lines[1], "true:true:true:true:true:true");
     assert_eq!(lines[2], "true:true");
 }
+
+/// End-to-end Stage 3 verification: DedicatedWorker placeholder canvas drawing,
+/// async resize + computed style propagation, `self.close()` final frame flush,
+/// `bitmaprenderer` placeholder commit, and cross-process SharedWorker transfer
+/// (plain `OffscreenCanvas` + `ImageBitmap` succeed with alpha-type preserved,
+/// while placeholder-linked `OffscreenCanvas` fires `messageerror`).
+#[test]
+fn transfer_control_to_offscreen_worker_and_shared_worker_end_to_end() {
+    let draw_worker = r#"
+let off, ctx;
+self.onmessage = e => {
+  if (e.data.kind === 'init') {
+    off = e.data.canvas;
+    ctx = off.getContext('2d');
+    ctx.fillStyle = 'rgb(0, 255, 0)';
+    ctx.fillRect(0, 0, off.width, off.height);
+    self.postMessage('green');
+  } else if (e.data.kind === 'resize') {
+    off.width = 24;
+    off.height = 16;
+    ctx.fillStyle = 'rgb(0, 0, 255)';
+    ctx.fillRect(0, 0, 24, 16);
+    self.postMessage('blue');
+  } else if (e.data.kind === 'close-draw') {
+    const c = e.data.canvas;
+    const cctx = c.getContext('2d');
+    c.width = 14;
+    c.height = 10;
+    cctx.fillStyle = 'rgb(255, 0, 0)';
+    cctx.fillRect(0, 0, 14, 10);
+    self.close();
+  } else if (e.data.kind === 'br') {
+    const c = e.data.canvas;
+    const br = c.getContext('bitmaprenderer');
+    br.transferFromImageBitmap(e.data.bitmap);
+    self.postMessage('br-done');
+  }
+};
+"#;
+
+    let shared_js = r#"
+onconnect = ev => {
+  const port = ev.ports[0];
+  port.onmessage = async e => {
+    if (e.data.kind === 'plain') {
+      const off = e.data.canvas;
+      const okSize = off.width === 12 && off.height === 8;
+      const ctx = off.getContext('2d');
+      ctx.fillStyle = 'rgb(255, 0, 0)';
+      ctx.fillRect(0, 0, 12, 8);
+      const bmp = off.transferToImageBitmap();
+      // Preserve premultiplyAlpha: 'none' across process boundary.
+      const raw = new ImageData(new Uint8ClampedArray([200, 100, 50, 0]), 1, 1);
+      const unpremul = await createImageBitmap(raw, { premultiplyAlpha: 'none' });
+      port.postMessage({ okSize, bmp, unpremul }, [bmp, unpremul]);
+    }
+  };
+  port.onmessageerror = () => {
+    port.postMessage('placeholder-messageerror');
+  };
+};
+"#;
+
+    let html = r#"<!doctype html><meta charset=utf-8><body>
+<canvas id="c" width="10" height="10"></canvas>
+<canvas id="closec" width="6" height="6"></canvas>
+<canvas id="brc" width="8" height="8"></canvas>
+<canvas id="localc" width="8" height="8"></canvas>
+<script>
+function sample(el, x, y) {
+  const r = document.createElement('canvas');
+  r.width = Math.max(1, el.width);
+  r.height = Math.max(1, el.height);
+  const rctx = r.getContext('2d');
+  rctx.drawImage(el, 0, 0);
+  return Array.from(rctx.getImageData(x, y, 1, 1).data).join(',');
+}
+function waitUntil(pred) {
+  return new Promise(resolve => {
+    function step() {
+      if (pred()) resolve();
+      else requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  });
+}
+(async () => {
+  // 1. DedicatedWorker placeholder draw & resize.
+  const c = document.getElementById('c');
+  const off = c.transferControlToOffscreen();
+  const w = new Worker('/worker.js');
+  w.postMessage({ kind: 'init', canvas: off }, [off]);
+  const detachedOk = off.width === 0 && off.height === 0;
+  await waitUntil(() => sample(c, 5, 5) === '0,255,0,255');
+  w.postMessage({ kind: 'resize' });
+  await waitUntil(() => c.width === 24 && c.height === 16 && sample(c, 20, 12) === '0,0,255,255');
+  const style = getComputedStyle(c);
+  const styleOk = style.width === '24px' && style.height === '16px';
+  const snap = await createImageBitmap(c);
+  const snapOk = snap.width === 24 && snap.height === 16;
+  const dataUrlOk = c.toDataURL().startsWith('data:image/png;base64,');
+  snap.close();
+
+  // 2. Worker bitmaprenderer placeholder commit.
+  const brc = document.getElementById('brc');
+  const broff = brc.transferControlToOffscreen();
+  const src = new OffscreenCanvas(8, 8);
+  const sctx = src.getContext('2d');
+  sctx.fillStyle = 'rgb(255, 255, 0)';
+  sctx.fillRect(0, 0, 8, 8);
+  const ybmp = src.transferToImageBitmap();
+  w.postMessage({ kind: 'br', canvas: broff, bitmap: ybmp }, [broff, ybmp]);
+  await waitUntil(() => sample(brc, 4, 4) === '255,255,0,255');
+  w.terminate();
+
+  // 3. Final frame drawn right before self.close() is still committed.
+  const closec = document.getElementById('closec');
+  const closeOff = closec.transferControlToOffscreen();
+  const w2 = new Worker('/worker.js');
+  w2.postMessage({ kind: 'close-draw', canvas: closeOff }, [closeOff]);
+  await waitUntil(() => closec.width === 14 && closec.height === 10 && sample(closec, 7, 5) === '255,0,0,255');
+
+  // 4. Main-thread placeholder commits asynchronously (not synchronously).
+  const localc = document.getElementById('localc');
+  const localOff = localc.transferControlToOffscreen();
+  const lctx = localOff.getContext('2d');
+  localOff.width = 18;
+  localOff.height = 12;
+  lctx.fillStyle = 'rgb(12, 34, 56)';
+  lctx.fillRect(0, 0, 18, 12);
+  const asyncNotSync = localc.width === 8 && localc.height === 8;
+  await waitUntil(() => localc.width === 18 && localc.height === 12 && sample(localc, 9, 6) === '12,34,56,255');
+
+  // 5. Cross-process SharedWorker: plain OffscreenCanvas + ImageBitmap round-trip,
+  //    placeholder OffscreenCanvas fires messageerror without crashing.
+  const sw = new SharedWorker('/shared.js');
+  const plain = new OffscreenCanvas(12, 8);
+  const plainReply = await new Promise(resolve => {
+    sw.port.onmessage = ev => resolve(ev.data);
+    sw.port.postMessage({ kind: 'plain', canvas: plain }, [plain]);
+  });
+  const swBmpOk = plainReply.okSize
+    && plainReply.bmp instanceof ImageBitmap
+    && plainReply.bmp.width === 12
+    && plainReply.bmp.height === 8
+    && plainReply.unpremul.width === 1
+    && plainReply.unpremul.height === 1;
+  const check = document.createElement('canvas');
+  check.width = 12; check.height = 8;
+  const chCtx = check.getContext('2d');
+  chCtx.drawImage(plainReply.bmp, 0, 0);
+  const swRedOk = Array.from(chCtx.getImageData(6, 4, 1, 1).data).join(',') === '255,0,0,255';
+  const phCross = document.createElement('canvas').transferControlToOffscreen();
+  const phErr = await new Promise(resolve => {
+    sw.port.onmessage = ev => resolve(ev.data);
+    sw.port.postMessage({ kind: 'ph', canvas: phCross }, [phCross]);
+  });
+
+  testRunner.reportHarnessResults([
+    [detachedOk, styleOk, snapOk, dataUrlOk, asyncNotSync].join(':'),
+    [swBmpOk, swRedOk, phErr === 'placeholder-messageerror'].join(':'),
+  ].join('\n'));
+})();
+</script></body>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/".into(), Route::ok("text/html", html));
+    routes.insert(
+        "/worker.js".into(),
+        Route::ok("text/javascript", draw_worker),
+    );
+    routes.insert("/shared.js".into(), Route::ok("text/javascript", shared_js));
+    let server = TestServer::start(routes).expect("test server");
+    let report = headless::run_testharness(
+        &server.url("/"),
+        std::time::Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected report:\n{report}");
+    assert_eq!(lines[0], "true:true:true:true:true");
+    assert_eq!(lines[1], "true:true:true");
+}

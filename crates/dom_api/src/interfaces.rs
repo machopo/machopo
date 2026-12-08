@@ -3384,13 +3384,13 @@ crate::declare! {
         attribute height: u32, get = reflect::unsigned::<{ local::HEIGHT }, 0>, set = reflect::set_unsigned::<{ local::HEIGHT }, 0>;
     }
 
-    // `<canvas>`: its 2D context (no others, no `toDataURL` or `toBlob`
-    // yet).
+    // `<canvas>`: 2D and bitmaprenderer contexts, `toDataURL`, `toBlob`, and
+    // `transferControlToOffscreen`.
     interface HTMLCanvasElement : HTMLElement [element html canvas] {
         #[ce_reactions]
-        attribute width: u32, get = reflect::unsigned::<{ local::WIDTH }, 300>, set = reflect::set_unsigned::<{ local::WIDTH }, 300>;
+        attribute width: u32, get = canvas::canvas_width, set = canvas::set_canvas_width;
         #[ce_reactions]
-        attribute height: u32, get = reflect::unsigned::<{ local::HEIGHT }, 150>, set = reflect::set_unsigned::<{ local::HEIGHT }, 150>;
+        attribute height: u32, get = canvas::canvas_height, set = canvas::set_canvas_height;
         method getContext(
             contextId: DomString,
             options?: OffscreenContextOptions,
@@ -3401,6 +3401,9 @@ crate::declare! {
         #[front]
         method toBlob(callback: BlobCallback, r#type?: OptionalString, quality?: NumberIfNumber) =
             canvas::to_blob;
+        #[window]
+        method transferControlToOffscreen() -> OffscreenCanvas =
+            canvas::transfer_control_to_offscreen;
     }
 
     // `colorSpace` and `colorType`: their enumerations' values, checked

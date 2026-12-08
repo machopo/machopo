@@ -1913,3 +1913,260 @@ fn create_image_bitmap_validation_and_queue() {
          closed:InvalidStateError / ok1:ok:5x7 / fail2:InvalidStateError / ok3:ok:8x8"
     );
 }
+
+#[test]
+fn image_bitmap_and_offscreen_canvas_structured_clone_and_transfer() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "var err = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+         var src = new OffscreenCanvas(6, 4);
+         var sctx = src.getContext('2d');
+         sctx.fillStyle = '#0f0';
+         sctx.fillRect(0, 0, 6, 4);
+         var bmp = src.transferToImageBitmap();
+         // Clone keeps source open and preserves dimensions and identity within a graph.
+         var pair = structuredClone([bmp, bmp]);
+         log.push(
+             pair[0] instanceof ImageBitmap,
+             pair[0] === pair[1],
+             pair[0] !== bmp,
+             pair[0].width + 'x' + pair[0].height,
+             bmp.width + 'x' + bmp.height
+         );
+         // Transfer detaches source and preserves dimensions on destination.
+         var moved = structuredClone(bmp, { transfer: [bmp] });
+         log.push(
+             moved instanceof ImageBitmap,
+             moved.width + 'x' + moved.height,
+             bmp.width + 'x' + bmp.height,
+             err(() => structuredClone(bmp)),
+             err(() => structuredClone(bmp, { transfer: [bmp] })),
+             err(() => history.pushState(moved, ''))
+         );
+         // Duplicate in transfer list fails BEFORE value getters run.
+         var getterRan = false;
+         log.push(
+             err(() => structuredClone({ get x() { getterRan = true; } }, { transfer: [moved, moved] })),
+             getterRan
+         );
+         // Value getter error beats detached ImageBitmap in transfer list.
+         var customErr = new Error('boom');
+         var caught = '';
+         try {
+             structuredClone({ get x() { throw customErr; } }, { transfer: [bmp] });
+         } catch (e) {
+             caught = e === customErr ? 'custom' : e.name;
+         }
+         log.push(caught);
+         // Detaching ImageBitmap inside a getter fails transfer with DataCloneError.
+         var midBmp = src.transferToImageBitmap();
+         log.push(err(() => structuredClone({ get x() { midBmp.close(); return 1; } }, { transfer: [midBmp] })));
+         // OffscreenCanvas is transferable-only; clone without transfer throws DataCloneError.
+         var off = new OffscreenCanvas(12, 9);
+         log.push(err(() => structuredClone(off)));
+         // Duplicate OffscreenCanvas fails before getters.
+         log.push(
+             err(() => structuredClone({ get x() { getterRan = true; } }, { transfer: [off, off] })),
+             getterRan
+         );
+         // Transfer runs after serialization, so a getter resizing `off` takes effect.
+         var res = structuredClone(
+             { c: off, get resize() { off.width = 42; return 1; } },
+             { transfer: [off] }
+         );
+         log.push(
+             res.c instanceof OffscreenCanvas,
+             res.c.width + 'x' + res.c.height,
+             off.width + 'x' + off.height,
+             err(() => structuredClone(off, { transfer: [off] })),
+             err(() => off.getContext('2d'))
+         );
+         // Value getter error beats detached OffscreenCanvas.
+         caught = '';
+         try {
+             structuredClone({ get x() { throw customErr; } }, { transfer: [off] });
+         } catch (e) {
+             caught = e === customErr ? 'custom' : e.name;
+         }
+         log.push(caught);
+         // Transferring OffscreenCanvas with 2d or bitmaprenderer context throws InvalidStateError
+         // and does NOT detach earlier transferables in the same list.
+         var keep = new OffscreenCanvas(5, 5);
+         var has2d = new OffscreenCanvas(4, 4);
+         has2d.getContext('2d');
+         var hasBr = new OffscreenCanvas(4, 4);
+         hasBr.getContext('bitmaprenderer');
+         log.push(
+             err(() => structuredClone([keep, has2d], { transfer: [keep, has2d] })),
+             keep.width,
+             err(() => structuredClone(hasBr, { transfer: [hasBr] }))
+         );
+         // Detaching OffscreenCanvas inside a getter fails with DataCloneError.
+         log.push(err(() => structuredClone(
+             { get x() { structuredClone(null, { transfer: [keep] }); return 1; } },
+             { transfer: [keep] }
+         )));
+         // Transfer-list-only (not referenced in value) still detaches both types.
+         var dropBmp = src.transferToImageBitmap();
+         var dropOff = new OffscreenCanvas(3, 3);
+         structuredClone(null, { transfer: [dropBmp, dropOff] });
+         log.push(dropBmp.width, dropOff.width);",
+    );
+    assert_eq!(
+        page.log(),
+        "true / true / true / 6x4 / 6x4 / \
+         true / 6x4 / 0x0 / DataCloneError / DataCloneError / DataCloneError / \
+         DataCloneError / false / \
+         custom / \
+         DataCloneError / \
+         DataCloneError / \
+         DataCloneError / false / \
+         true / 42x9 / 0x0 / DataCloneError / InvalidStateError / \
+         custom / \
+         InvalidStateError / 5 / InvalidStateError / \
+         DataCloneError / \
+         0 / 0"
+    );
+
+    // Tainted ImageBitmap fails both clone and transfer with DataCloneError
+    // without detaching the bitmap.
+    page.run(
+        "var timg = document.createElement('img');
+         timg.src = 'https://cross.example/taint-clone.png';",
+    );
+    image_fetched(
+        &mut page,
+        "https://cross.example/taint-clone.png",
+        (2, 2),
+        false,
+    );
+    page.run(
+        "var tc = new OffscreenCanvas(4, 4);
+         tc.getContext('2d').drawImage(timg, 0, 0);
+         var tbmp = tc.transferToImageBitmap();
+         log = [
+             err(() => structuredClone(tbmp)),
+             err(() => structuredClone(tbmp, { transfer: [tbmp] })),
+             tbmp.width
+         ];",
+    );
+    assert_eq!(page.log(), "DataCloneError / DataCloneError / 4");
+}
+
+#[test]
+fn transfer_control_to_offscreen_placeholder_lifecycle() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "var err = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+         var has2d = document.createElement('canvas');
+         has2d.getContext('2d');
+         var hasBr = document.createElement('canvas');
+         hasBr.getContext('bitmaprenderer');
+         var ph = document.createElement('canvas');
+         ph.width = 12;
+         ph.height = 8;
+         var off = ph.transferControlToOffscreen();
+         log.push(
+             err(() => has2d.transferControlToOffscreen()),
+             err(() => hasBr.transferControlToOffscreen()),
+             off instanceof OffscreenCanvas,
+             off.width + 'x' + off.height,
+             err(() => ph.transferControlToOffscreen()),
+             err(() => ph.getContext('2d')),
+             err(() => ph.getContext('bitmaprenderer')),
+             err(() => ph.getContext('webgl')),
+             err(() => { ph.width = 1; }),
+             err(() => { ph.width = 12; }),
+             err(() => { ph.height = 8; })
+         );
+         // setAttribute does not throw and does not change placeholder size.
+         ph.setAttribute('width', '99');
+         log.push(ph.width + 'x' + ph.height);
+         // cloneNode produces an independent non-placeholder canvas.
+         var cloned = ph.cloneNode();
+         log.push(cloned.getContext('2d') !== null);
+         // Pre-transfer resize retains dirty flag across structuredClone transfer.
+         var pre = document.createElement('canvas');
+         pre.width = 4; pre.height = 4;
+         var preOff = pre.transferControlToOffscreen();
+         preOff.width = 33;
+         var preMoved = structuredClone(preOff, { transfer: [preOff] });
+         log.push(pre.width, preMoved.width);
+         // Resize & draw on `off` do NOT update `ph` synchronously.
+         var octx = off.getContext('2d');
+         off.width = 20;
+         off.height = 10;
+         octx.fillStyle = '#0f0';
+         octx.fillRect(0, 0, 20, 10);
+         log.push(ph.width + 'x' + ph.height);",
+    );
+    assert_eq!(
+        page.log(),
+        "InvalidStateError / InvalidStateError / true / 12x8 / \
+         InvalidStateError / InvalidStateError / InvalidStateError / InvalidStateError / \
+         InvalidStateError / InvalidStateError / InvalidStateError / \
+         12x8 / true / 4 / 33 / 12x8"
+    );
+
+    // Flushing dirty placeholders commits asynchronously and applies sizes & frames.
+    page.engine.flush_dirty_placeholders();
+    assert!(
+        page.engine
+            .dom_mut()
+            .mutate(|cx| cx.apply_placeholder_frames())
+    );
+    assert!(
+        !page
+            .engine
+            .dom_mut()
+            .mutate(|cx| cx.apply_placeholder_frames())
+    );
+    page.run(
+        "log = [ph.width + 'x' + ph.height, pre.width + 'x' + pre.height];
+         // Zero width preserves non-zero height axis independently.
+         off.width = 0;
+         off.height = 25;
+         // Tainted draw on a placeholder propagates SecurityError to toDataURL.
+         var timg = document.createElement('img');
+         timg.src = 'https://cross.example/taint-ph.png';
+         var tph = document.createElement('canvas');
+         tph.width = 4; tph.height = 4;
+         var toff = tph.transferControlToOffscreen();
+         var tctx = toff.getContext('2d');",
+    );
+    assert_eq!(page.log(), "20x10 / 33x4");
+    image_fetched(
+        &mut page,
+        "https://cross.example/taint-ph.png",
+        (2, 2),
+        false,
+    );
+    page.run("tctx.drawImage(timg, 0, 0);");
+    page.engine.flush_dirty_placeholders();
+    assert!(
+        page.engine
+            .dom_mut()
+            .mutate(|cx| cx.apply_placeholder_frames())
+    );
+    page.run(
+        "log = [
+             ph.width + 'x' + ph.height,
+             err(() => ctx.drawImage(ph, 0, 0)),
+             err(() => tph.toDataURL())
+         ];
+         // transferToImageBitmap resets source taint & marks placeholder dirty.
+         var dumped = toff.transferToImageBitmap();
+         dumped.close();",
+    );
+    assert_eq!(page.log(), "0x25 / InvalidStateError / SecurityError");
+    page.engine.flush_dirty_placeholders();
+    assert!(
+        page.engine
+            .dom_mut()
+            .mutate(|cx| cx.apply_placeholder_frames())
+    );
+    page.run("log = [err(() => tph.toDataURL())];");
+    assert_eq!(page.log(), "ok");
+}

@@ -70,6 +70,10 @@ pub(crate) enum MainThreadTask {
     /// (`dom::PortWaker`), which the DOM numbers as its tasks as this one
     /// ends, each a `DomTask` of its own.
     PortMessages,
+    /// From a dedicated worker thread: one or more placeholder `<canvas>`
+    /// elements received a newer committed `OffscreenCanvas` frame
+    /// (`Cx::apply_placeholder_frames`).
+    PlaceholderFrames,
     /// The DOM's task numbered `number` (`dom::TaskWaker`): queued as the
     /// DOM numbered it, or as it came due (a timer's).
     DomTask { number: u64 },
@@ -438,6 +442,19 @@ impl MainThreadScheduler {
         Arc::new(move || {
             if let Some(scheduler) = scheduler.upgrade() {
                 let _ = scheduler.post(TaskQueue::Worker, MainThreadTask::PortMessages, false);
+            }
+        })
+    }
+
+    /// What wakes the main thread when a dedicated worker commits a frame to a
+    /// placeholder `<canvas>` (`Dom::set_placeholder_waker`). Coalesced inside
+    /// the DOM's placeholder inbox so bursty workers enqueue at most one task
+    /// until drained.
+    pub(crate) fn placeholder_waker(self: &Arc<Self>) -> dom::PortWaker {
+        let scheduler = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(scheduler) = scheduler.upgrade() {
+                let _ = scheduler.post(TaskQueue::Worker, MainThreadTask::PlaceholderFrames, false);
             }
         })
     }
@@ -1186,6 +1203,7 @@ mod tests {
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),
             MainThreadTask::PortMessages => "ports".to_owned(),
+            MainThreadTask::PlaceholderFrames => "placeholder frames".to_owned(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),
             MainThreadTask::NavigationBody { navigation_id, .. } => {

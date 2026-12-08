@@ -1,9 +1,9 @@
 # RFC 0175：`OffscreenCanvas`、`OffscreenCanvasRenderingContext2D` 與 `ImageBitmap`
 
 - 開始日期：2026-12-08
-- 狀態：🚧 已排程：2026-12-08
+- 狀態：✅ 已完成：2026-12-08
 - 細節：無
-- 進度：`progress.md`
+- 進度：`progress.md`（驗收、WPT 納管與突變測試結果見該檔；目前仍成立的限制見 `docs/limitations.md`）
 
 ## 摘要
 
@@ -25,8 +25,8 @@
 **目標**：
 
 - 第 1 階段在 `Window`、`DedicatedWorker`、`SharedWorker` 提供完整的 `OffscreenCanvas` 與 `OffscreenCanvasRenderingContext2D`（含 `convertToBlob()`、worker 端離屏 raster 與字型 shaping、`OffscreenCanvas` 作為 `CanvasImageSource`），以最小改動解鎖絕大多數 `html/canvas/offscreen/` 測試。
-- 第 2 階段補齊 `ImageBitmap`、`OffscreenCanvas.transferToImageBitmap()`、`createImageBitmap()`（支援 `HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`Blob`、`ImageData` 與 `ImageBitmapOptions`），並評估納入 `ImageBitmapRenderingContext`（`getContext("bitmaprenderer")`）。
-- 第 3 階段接入 `OffscreenCanvas` 的 `[Transferable]`、`ImageBitmap` 的 `[Serializable]`／`[Transferable]`，以及 `HTMLCanvasElement.transferControlToOffscreen()` 的 placeholder 同步繪製管線。
+- 第 2 階段補齊 `ImageBitmap`、`OffscreenCanvas.transferToImageBitmap()`、`createImageBitmap()`（支援 `HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`Blob`、`ImageData` 與 `ImageBitmapOptions`），並納入 `ImageBitmapRenderingContext`（`getContext("bitmaprenderer")`）。
+- 第 3 階段接入 `OffscreenCanvas` 的 `[Transferable]`、`ImageBitmap` 的 `[Serializable]`／`[Transferable]`，以及 `HTMLCanvasElement.transferControlToOffscreen()` 的同行程 placeholder 同步繪製管線。
 - 維持零新增 `unsafe`、不改 `Cargo.lock`、V8 專屬程式嚴格留在 `crates/dom_js`。
 
 **不在範圍內**：
@@ -40,10 +40,10 @@
 - `<img crossorigin>` 的 CORS 載入（不影響本 RFC 的 `origin_clean` 傳遞機制）。
 - `dom_wasm` WIT 介面擴充（見「已決定的事項」第 4 項）。
 
-**要解決的 `docs/limitations.md` 限制**：
+**已解決的 `docs/limitations.md` 限制**：
 
-- 「Bindings 和 DOM API」中 `<canvas>` 條目：移除「沒有 `OffscreenCanvas`」、更新 `getContext("bitmaprenderer")` 狀態（若第 2 階段納入）、更新 `CanvasImageSource` 來源清單補上 `OffscreenCanvas` 與 `ImageBitmap`。
-- 「Bindings 和 DOM API」中 `postMessage`／`structuredClone()` 與 transfer 條目（第 3 階段）：移除 `ImageBitmap` 不可複製及 `ImageBitmap`／`OffscreenCanvas` 不可 transfer 的限制。
+- 「Bindings 和 DOM API」中 `<canvas>` 條目：移除「沒有 `OffscreenCanvas`」、補上 `getContext("bitmaprenderer")`（`ImageBitmapRenderingContext`）與 `HTMLCanvasElement.transferControlToOffscreen()`、更新 `CanvasImageSource` 來源清單補上 `OffscreenCanvas` 與 `ImageBitmap`，並新增獨立條目記錄剩餘限制（含跨行程 placeholder `messageerror`、尚未有 Worker `BeginFrame`／`rAF` 與獨立 Viz `FrameSink`、`ImageBitmap` 跨行程 64 MiB 上限與 storage 拒絕）。
+- 「Bindings 和 DOM API」中 `postMessage`／`structuredClone()` 與 transfer 條目：將 `ImageBitmap` 納入可複製與可 transfer 清單，將 `OffscreenCanvas` 納入可 transfer 清單。
 
 ## 設計概要
 
@@ -91,7 +91,7 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
     - `width: Cell<u64>`、`height: Cell<u64>`（`0..=9_007_199_254_740_991`）
     - `mode: Cell<OffscreenCanvasMode>`（`None`、`Context2d`、`BitmapRenderer`、`Detached`）
     - `context_2d: Member<OffscreenCanvasRenderingContext2d>`（與第 2 階段 `bitmap_renderer`）
-    - `placeholder: External<Cell<Option<PlaceholderSink>>>`（第 3 階段；未連結 placeholder 為 `None`）
+    - `has_placeholder: Cell<bool>`、`placeholder_dirty: Cell<bool>` 與 `placeholder: External<Cell<Option<PlaceholderSink>>>`（未連結 placeholder 為 `None`，一般離屏畫布的 2D 繪圖只讀 `has_placeholder` 快篩）
     - `context: Member<ExecutionContext>`（建立或反序列化所在 realm 的執行環境，供 `convertToBlob()` 排程與 worker font cache 查詢）
   - 支援 `oncontextlost` 與 `oncontextrestored` event handler 屬性（machopo 目前不遺失軟體點陣圖，但可透過 `dispatchEvent` 與屬性反射正常存取）。
 - **`OffscreenCanvasRenderingContext2d`**（決定 `1A`）：
@@ -145,16 +145,22 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 ### 4. `Transferable`／`Serializable` 與 `transferControlToOffscreen()`（第 3 階段）
 
 - **Structured Clone 與 Transfer（[crates/dom_js/src/serialize.rs](../../crates/dom_js/src/serialize.rs)）**：
-  - 沿用 [RFC 0034](../0034-message-channel/README.md) 與 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `ValueSerializer`／`Transferred`／`TransferableMessage` 架構，新增 host object tag：
-    - `OFFSCREEN_CANVAS_TAG`（僅 `[Transferable]`）：未放進 transfer list 丟 `DataCloneError`；已有 context（`mode != None`）丟 `InvalidStateError`；已 detached 或重複列於 transfer list 丟 `DataCloneError`。同行程搬移 `(width, height, Option<PlaceholderSink>)`，原物件 `width = 0`、`height = 0`、`mode = Detached`。
-    - `IMAGE_BITMAP_TAG`（`[Serializable]` 與 `[Transferable]`）：已 detached 丟 `DataCloneError`；`!origin_clean` 依 HTML 規範於 serialization steps 丟 `DataCloneError`。同行程零複製共用／轉移 `gfx::ImageData`（底層 `Arc`）；跨行程複製像素位元組進 [crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs) `TransferableMessage` 並比照 resizable `ArrayBuffer` 納入大小上限與 Browser 入口檢查（`BadMessage`／`messageerror`）。
-- **`HTMLCanvasElement.transferControlToOffscreen()` 與 placeholder 管線**：
-  - `ElementData` 新增 `<canvas>` 模式旗標與 `PlaceholderReceiver`（對應 Blink `HTMLCanvasElement::PlaceholderFrame` / `OffscreenCanvasPlaceholder`）。
-  - `PlaceholderSink` 為同行程輕量共享狀態（`Arc<Mutex<PlaceholderState>>` + 主執行緒喚醒回呼 `MainThreadScheduler::post_placeholder_frame(node_id)`）：
-    - `PlaceholderState` 記錄最新 `(size: (u64, u64), frame: Option<(gfx::ImageData, bool)>, origin_clean: bool, version: u64)`，並以 `AtomicBool` 合併連續提交，避免 worker 高頻繪圖灌爆主執行緒佇列。
-    - 主執行緒收到通知或於 `flush_shown_canvases()` 讀出最新快照，尺寸改變時更新 placeholder 的 `canvas_size` 與 `set_needs_reattach(node)`，像素改變時直接餵入既有的 [crates/renderer/src/frame_view.rs](../../crates/renderer/src/frame_view.rs) `canvases_drawn()`（沿用 `TextureLayer` 免重繪快路徑！）。
-    - Worker 端於每次 task（或 `after_task`）結束時，掃描該 worker 內已標記 dirty 的 placeholder `OffscreenCanvas`，flush 並推送最新快照（對齊 HTML event loop 的 "update the rendering" 語意）。
-    - Placeholder `<canvas>` 呼叫 `drawImage(placeholder)`、`toDataURL()`、`toBlob()` 時讀取 `PlaceholderState` 的最新快照與 `origin_clean`。
+  - 沿用 [RFC 0034](../0034-message-channel/README.md) 與 [RFC 0169](../0169-webidl-secure-context-and-buffers/README.md) 的 `ValueSerializer`／`Transferred`／`TransferableMessage` 架構，新增兩個 host object tag：
+    - `IMAGE_BITMAP_TAG`（`b'B'`，`[Serializable]` 與 `[Transferable]`）：共用單一 `bitmaps: Vec<ImageBitmapData>`（transfer list 物件佔 `0..T`，非 transfer clone 物件接續 `T..T+C`）。反序列化以 `take_slot` 單次取走，V8 正常序列化自動維護物件同一性（`[bmp, bmp]` 還原為同一 wrapper），偽造重複索引則安全失敗回 `messageerror`。非 transfer clone 若已關閉、`!origin_clean` 或為 `serialize_for_storage`（`history.pushState`）立刻丟 `DataCloneError`；transfer 物件依 HTML `StructuredSerializeWithTransfer` 順序於 `write_value` 之後檢查（使 getter 丟出的自訂例外優先，且 getter 期間關閉亦能攔截），任一 transfer 項目失敗皆先丟出最前面 index 的例外且不 detach 其他項目。
+    - `OFFSCREEN_CANVAS_TAG`（`b'O'`，僅 `[Transferable]`）：未放進 transfer list 丟 `DataCloneError`；`write_value` 之後依 index 檢查：已 detached 丟 `DataCloneError`，已有 context（`Context2d`／`BitmapRenderer`）丟 `InvalidStateError`；通過後才呼叫 `take_offscreen_canvas_for_transfer`（因此序列化期間 getter 對 `width`/`height` 的修改會正確反映到轉移結果），同行程搬移 `(width, height, Option<PlaceholderSink>, dirty)`，原物件 `width = 0`、`height = 0`、`mode = Detached`。
+  - **跨行程協定與安全檢查（[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs)、[crates/dom_api/src/engine.rs](../../crates/dom_api/src/engine.rs)、[crates/renderer/src/port_bridge.rs](../../crates/renderer/src/port_bridge.rs)，決定 `8A`）**：
+    - `TransferableMessage` 新增 `image_bitmaps: Vec<TransferredImageBitmap>`（`width: u32`、`height: u32`、`premultiplied: bool`、`data: RelayBuffer`；計入 `TransferableMessage::size()` 共用 `PORT_QUEUE_LIMIT`）與 `offscreen_canvases: Vec<TransferredOffscreenCanvas>`（`width: u64`、`height: u64`）；`origin_clean` 不走 wire（反序列化端固定為 `true`，tainted 物件已於發送端被 `DataCloneError` 擋下）。
+    - 三組常數以編譯期 `assert!` 在 `protocol` 與 `dom_api` 同步：`MAX_TRANSFERRED_IMAGE_BITMAP_BYTES = 64 MiB`、`MAX_TRANSFERRED_IMAGE_BITMAP_SIDE = 65535`、`MAX_OFFSCREEN_CANVAS_DIMENSION = 2^53 - 1`。
+    - `into_transferable()` 在任何 `OffscreenCanvas` 帶有 `PlaceholderSink`、維度越界、`ImageBitmap` 總像素超過 64 MiB（先以 checked 算術核驗再 `wait_ready()` 與複製）、pending snapshot 失敗或配置失敗時，皆清掉 payload、保留 `ports`、設 `locked_to_agent_cluster: true`（接收端觸發 `messageerror` 而不踢掉 sender）；`port_bridge::to_protocol()` 具相同保護；Browser 入口 `TransferableMessage::check()` 零 panic 驗證（違規回 `BadMessage`），`from_transferable()` 亦做防禦性重驗（含未在 `value` 中參照的孤立 transfer 項目）。
+    - `ImageBitmapData::from_rgba8()` 與 `copy_rgba8_bytes()`（[crates/canvas/src/bitmap.rs](../../crates/canvas/src/bitmap.rs)）使 `dom_js` 不必新增 `gfx` 正式依賴。
+- **`HTMLCanvasElement.transferControlToOffscreen()` 與 placeholder 管線（決定 `9A`）**：
+  - [crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs) 的 `transferControlToOffscreen()` 標記 `#[window]`（instance method 需此屬性觸發 `prepare_window()`），優先取 `this` 文件的 relevant realm（對齊 HTML 規範，跨 iframe 呼叫仍建立於元素所屬 realm），無 window 文件時回退至呼叫端 `window`；若 `<canvas>` 已有 `"2d"`、`"bitmaprenderer"` 或已是 placeholder 則丟 `InvalidStateError`。
+  - `ElementData::canvas_placeholder: Member<CanvasPlaceholder>` 持有 receiver 與 `PlaceholderApplied { size, frame, origin_clean, version }`；placeholder 模式下 `getContext()`（任意 id）、`transferControlToOffscreen()` 與 `width`/`height` IDL setter（即使值相同）皆丟 `InvalidStateError`，`setAttribute("width"/"height", ...)` 靜默忽略（不影響 placeholder 尺寸），`width`/`height` getter 與 `Cx::canvas_size()` 回傳已套用的 placeholder 尺寸（`offscreen_placeholder_size` 各自獨立保留雙軸 `u32`，避免 `0 × 25` 被歸零成 `0 × 0`），`cloneNode()` 產生獨立的非 placeholder `<canvas>`。
+  - `PlaceholderSink`（`Arc<PlaceholderShared>`）搭配 per-DOM `PlaceholderInbox`（`Dom::set_placeholder_waker` 送 `MainThreadTask::PlaceholderFrames`）與每畫布 `queued: AtomicBool`（`SeqCst` 配對 `apply_placeholder_frames` 先清旗標再讀 `state`，保證無遺失喚醒且高頻提交只排 O(1) 通知）；`dirty` 旗標隨 transfer 保留，確保 transfer 前的 resize 仍會提交。
+  - **提交時機**：共用 `dom_api::flush_dirty_placeholders(cx)`（沿用 `ApiCx::with_layouts` 同時服務主執行緒與 worker）：
+    - Worker（[crates/renderer/src/worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）：於每輪迴圈頂端、**`if closing.get()` 之前**呼叫 `engine.flush_dirty_placeholders()`，確保初始腳本、每個 dirty task 與緊接 `self.close()` 前的最後一幀皆會提交。
+    - 主執行緒（[crates/renderer/src/render_thread.rs](../../crates/renderer/src/render_thread.rs)）：於 `after_task()` 呼叫 `flush_dirty_placeholders()` 與 `apply_placeholder_frames()`（同步腳本與其 microtask 期間 placeholder 仍維持舊值，對齊 WPT `offscreencanvas.resize.html`），於 `MainThreadTask::PlaceholderFrames` 呼叫 `apply_placeholder_frames()`，並於 `begin_main_frame()` 的 `run_animation_frames()` 前套用 worker 新幀、後 flush 主執行緒 `rAF` 畫出的 placeholder 並按需呼叫 `request_next_frame_if_dom_changed()`。
+  - 尺寸變更時呼叫 `set_needs_reattach(element)` 更新內在版面大小與 `getComputedStyle`，並呼叫 `record_canvas_draw(element)`；[crates/renderer/src/frame_view.rs](../../crates/renderer/src/frame_view.rs) 的 `flush_canvas` 透過 `Cx::canvas_placeholder_snapshot`（回傳 `Option<PlaceholderFrame>`）直接餵入既有 `canvases_drawn()` `TextureLayer` 快路徑；`drawImage(placeholder)`、`createPattern(placeholder)`、`toDataURL()`、`toBlob()` 與 `createImageBitmap(placeholder)` 皆讀取最新已套用快照與 `origin_clean`（tainted 時匯出丟 `SecurityError`，`transferToImageBitmap()` 清空並標記 dirty 後恢復 clean）。
 
 ### 測試
 
@@ -162,29 +168,27 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
   - `crates/base`：`SequenceManager::sync_wait`／`post_reply` 多執行緒併發等待測試（覆蓋 `notify_all()`）。
   - `crates/dom` 與 `crates/dom_api`：`OffscreenCanvas` 尺寸驗證（`EnforcedU64` 邊界 `0`、`-1`、`2^53 - 1`、`2^53`、`NaN`、`Infinity`、`null`）、`getContext` enum 驗證與 detached 錯誤順序、寬高設值重置狀態、`CanvasImageSource` 零尺寸與 `origin_clean` 傳遞、`ImageBitmap` 生命週期。
   - `crates/dom_js`：`OffscreenCanvasRenderingContext2D` 原型鏈與跨原型 `Illegal invocation`、`currentcolor`／`font`／`direction` 獨立語意、`convertToBlob()` Promise resolve／reject、Worker 內繪圖與文字 shaping、`structuredClone`／`postMessage` transfer 錯誤與 detach 行為。
-  - `crates/renderer`／`crates/shell`：DedicatedWorker 透過 `transferControlToOffscreen()` 繪圖並於 `FrameView` 驗證像素更新與 resize；`about:demo` 與 `tests/scenarios/` 補上示範情境（第 3 階段視窗可見行為）。
+  - `crates/renderer`／`crates/shell`：DedicatedWorker 透過 `transferControlToOffscreen()` 繪圖、resize、`bitmaprenderer` 與 `self.close()` 尾幀提交、跨行程 SharedWorker 傳遞與 `messageerror`；視窗情境測試 [tests/scenarios/offscreen-canvas.txt](../../tests/scenarios/offscreen-canvas.txt)（含同尺寸重繪像素驗證與 resize 版面更新驗證）。
 - **WPT**：
-  - 跑 `html/canvas/offscreen/`、`html/canvas/element/`、`html/webappapis/structured-clone/` 與（若納入）`imagebitmap-renderingcontext/`；macOS 以 `--processes 4` 執行。各階段依實測結果收斂既有 `.ini` 並決定納入 `tests/wpt/include.txt` 的子目錄（排除尚未支援的 `filters/`、`layers/`、`wide-gamut-canvas/`）。
+  - 跑 `html/canvas/offscreen/`、`html/canvas/element/`、`imagebitmap-renderingcontext/`、`html/webappapis/structured-clone/`、`workers/semantics/structured-clone/` 與 `html/infrastructure/safe-passing-of-structured-data/`；macOS 以 `--processes 4` 執行。完整驗收、納管清單與突變測試結果見 `progress.md`。
 - **Mutation test 與靜態檢查**：
-  - 每階段撰寫對應 TOML spec 跑 `scripts/test.py mutate`（RFC 完成後依流程刪除 spec、結果留於 `progress.md`）。
-  - 跑 `scripts/sanity.py`、`cargo fmt --check`（不加 `--all`）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+  - 三個階段皆撰寫對應 TOML spec 跑 `scripts/test.py mutate` 並全數抓到（結果完整保留於 `progress.md`，完成收尾時刪除 spec 檔）。
+  - 跑 `scripts/sanity.py` 全 7 項、`cargo fmt --check`（不加 `--all`）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
 
-### 分階段
+### 分階段（皆已完成於 2026-12-08）
 
 1. **第 1 階段：`OffscreenCanvas` + `OffscreenCanvasRenderingContext2D` 核心（`Window` + `Worker` + `convertToBlob()`）**
-   - `OffscreenCanvas`、`OffscreenCanvasRenderingContext2D`、`EnforcedU64`、`CanvasImageSource` 納入 `OffscreenCanvas`、Window／Worker raster 與惰性 `TextContext`、`SequenceManager::post_reply` `notify_all()`、`convertToBlob()`。
-   - 完成後即可獨立驗收並 `--ff-only` merge 回 `main`。
-2. **第 2 階段：`ImageBitmap`、`transferToImageBitmap()`、`createImageBitmap()`（與 `ImageBitmapRenderingContext`）**
-   - 補齊 `ImageBitmap`、`CanvasImageSource` 納入 `ImageBitmap`、`transferToImageBitmap()`、全來源 `createImageBitmap()` 與 `ImageBitmapOptions`、以及（待確認）`ImageBitmapRenderingContext`。
-   - 同步收斂 `html/canvas/element/` 中受 `createImageBitmap` 阻擋的既有 `.ini`。
+   - `OffscreenCanvas`、`OffscreenCanvasRenderingContext2D`、`EnforcedU64`、`CanvasImageSource` 納入 `OffscreenCanvas`、Window／Worker raster 與惰性 `TextContext`、`SequenceManager::post_reply` 分離 `replies_ready: Condvar`＋`notify_all()`、`convertToBlob()`。
+2. **第 2 階段：`ImageBitmap`、`transferToImageBitmap()`、`createImageBitmap()` 與 `ImageBitmapRenderingContext`**
+   - `ImageBitmap`、`CanvasImageSource` 納入 `ImageBitmap`、`transferToImageBitmap()`、全來源 `createImageBitmap()` 與 `ImageBitmapOptions`、`ImageBitmapRenderingContext`（`getContext("bitmaprenderer")` 互斥與 per-`contextId` 選項驗證），並收斂 `html/canvas/element/` 既有 `.ini`。
 3. **第 3 階段：`Transferable`／`Serializable` 與 `HTMLCanvasElement.transferControlToOffscreen()`**
-   - `dom_js/src/serialize.rs` 支援 `OffscreenCanvas` transfer 與 `ImageBitmap` clone／transfer（含跨行程 `TransferableMessage` 與大小上限）。
-   - `HTMLCanvasElement.transferControlToOffscreen()` 與同行程 `PlaceholderSink` 自動提交管線、情境測試與 `about:demo`。
+   - `dom_js/src/serialize.rs` 支援 `OffscreenCanvas` transfer 與 `ImageBitmap` clone／transfer（含跨行程 `TransferableMessage`、`RelayBuffer` 64 MiB 上限與 Browser `check()`）。
+   - `HTMLCanvasElement.transferControlToOffscreen()`、同行程 `PlaceholderSink`／`PlaceholderInbox` 自動提交管線與視窗情境測試 `offscreen-canvas`。
 
 ## 缺點
 
 - `interfaces.rs` 需為 `OffscreenCanvasRenderingContext2D` 宣告一份約 85 個成員的項目清單（因 `declare!` 尚無 `interface mixin` 語法，同 `Request`/`Response` 的 `Body` mixin 慣例）；實作本身透過泛型共用，僅宣告表略增行數。
-- 若採選項 `3A`，每個實際呼叫 canvas 文字 API 的 worker 會各自持有一份 `layout::TextContext`（字型檔案位元組由 `Arc`／mmap 映射，但 shaping cache 各自獨立）；未呼叫文字 API 的 worker 則完全不配置。
+- 依決定 `3A`，每個實際呼叫 canvas 文字 API 的 worker 會各自持有一份 `layout::TextContext`（字型檔案位元組由 `Arc`／mmap 映射，但 shaping cache 各自獨立）；未呼叫文字 API 的 worker 則完全不配置。
 - 第 3 階段的 `PlaceholderSink` 僅支援同 renderer 行程的 placeholder 連結（`Window` 與其 `DedicatedWorker`／巢狀 worker 永遠同行程，覆蓋絕大多數情境）；若未來要將 placeholder `OffscreenCanvas` transfer 到跨站 iframe 或獨立行程的 `SharedWorker`，才需要改接跨行程 Viz `SurfaceId`（`OffscreenCanvasFrameSink`）。
 - 由於尚未實作 `vello_gpu` 加速，worker 繪圖的快照提交回主執行緒仍經由記憶體中的 `gfx::ImageData`（同現有 `HTMLCanvasElement`）。
 
@@ -226,17 +230,19 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 6. **`6A` — `image::imageops::FilterType` 四階縮放與 `premultiplied: bool` 儲存**：重用 workspace 既有 `image 0.25.10`（不改 `Cargo.lock`），`resizeQuality` 對應 `"pixelated"` → `Nearest`、`"low"` → `Triangle`、`"medium"` → `CatmullRom`、`"high"` → `Lanczos3`（premultiplied 縮放後 clamp `r, g, b <= a` 防 overshoot）；`ImageBitmapData` 追蹤 `premultiplied: bool`（`"default"`／`"premultiply"` 零轉換存 premultiplied RGBA8；`"none"` 保留 unpremultiplied 原始值，於繪入 canvas／`bitmaprenderer` 時再轉 premultiplied），對齊 Chromium `SkAlphaType`（`kPremul` vs `kUnpremul`）。不選 `6B`（統一轉 premultiplied 並只分 nearest／bilinear）。
 7. **`6b-A` — `createImageBitmap()` 統一走既有單條惰性背景 `CanvasEncoder` 執行緒**：6 種來源（`Blob`、`HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`ImageData`）皆在呼叫端同步驗證參數並擷取不可變快照（含 `<img>` 尚未解碼的 bytes 與 `CanvasRaster` 的 `PendingPixels`），交由既有共用的 `Arc<CanvasEncoder>` 背景執行緒執行 `wait_ready()`／解碼／`imageOrientation`／裁切／縮放／premultiply，完成後依 `Main` 或 `Worker(Weak<WorkerScheduler>)` 排回 task resolve／reject。不與 `style::StylePool` 共用（避免 `--num-style-threads 1` 無執行緒、阻塞式 `wait_ready()`／大圖解碼拖慢主執行緒平行 style `in_place_scope`、worker-only 行程開 8 MiB stack worker，以及破壞 `toBlob` 的 FIFO 順序）；亦暫不選 `B`（另開 1 條解碼執行緒）、`C`（記憶體來源同步處理阻塞呼叫端）或 `D`（另開專用惰性 `rayon::ThreadPool`，未來若有併發解碼瓶頸可於 `renderer` 內部替換而不改 DOM 介面）。
 
+2026-12-08 確認（第 3 階段）：
+
+8. **`8A` — 無 placeholder 的 `OffscreenCanvas` 支援跨行程 transfer，含 placeholder 跨行程改發 `messageerror`**：無 placeholder 且 `mode == None` 的 `OffscreenCanvas` 僅攜帶 `(width, height)`（兩個 `u64`，各驗證 `<= 2^53 - 1`），於 `TransferableMessage` 的 `offscreen_canvases` 欄位傳遞並由 `TransferableMessage::check()` 核驗（可正確反映序列化期間 getter 對寬高的修改，且免去在 V8 `ValueSerializer` 位元組流外加自訂封套），使 `SharedWorker` 與跨站 `iframe` 皆可正常接收並離屏繪圖；含 placeholder（持有同行程 `PlaceholderSink`）的 `OffscreenCanvas` 於 `into_transferable()` 跨行程轉碼時走既有 `locked_to_agent_cluster: true` 降級路徑（清掉 payload、保留 `ports` 維持 `PortRouter` 帳務、不踢掉 sender），讓接收端觸發 `messageerror` 而非靜默斷開顯示連結，並同步記錄於 `docs/limitations.md`。跨行程 `ImageBitmap` 則透過 `RelayBuffer` 放進 `TransferableMessage` 並計入 `size()`（共用 64 MiB 上限，合法超限同樣降級 `messageerror`，偽造尺寸／長度於 `check()` 回 `BadMessage`）。不選 `8B`（連無 placeholder 也禁止跨行程）與 `8C`（於本階段實作跨行程 Viz `SurfaceId` 嵌入）。
+9. **`9A` — `DedicatedWorker` 於每個 dirty task 尾端立即提交並以 `AtomicBool` 合併主執行緒喚醒**：每次 worker task 結束（含初始腳本結束與 `self.close()` 之前）對 dirty 的 placeholder `OffscreenCanvas` 執行 flush 並覆寫共享 `PlaceholderState` 的最新快照，以 `AtomicBool` 合併通知避免重複排入 `MainThreadScheduler`；主執行緒收到後再透過既有 `request_main_frame()` 對齊 `BeginMainFrame`（VSync）合成（未 transfer 的主執行緒 placeholder `OffscreenCanvas` 走同一條 `PlaceholderState` 路徑）。不選 `9B`（寫死 16 ms timer 既對不齊實際更新率又延遲單幀更新）與 `9C`（於本階段一併實作 Worker `BeginFrame`／`requestAnimationFrame`）；將「Worker 端 `BeginFrame`＋`requestAnimationFrame`」與「Worker 直連 Viz `FrameSink`」列入下方「之後的可能」，於本 RFC 完成後接續另開 RFC 補齊。
+
 ## 待決定
 
-第 3 階段開始前再確認：
-
-8. **（第 3 階段）跨行程 `OffscreenCanvas` transfer**：無 placeholder 的 `OffscreenCanvas` 是否支援透過 `TransferableMessage` 傳給 `SharedWorker`／遠端 iframe（僅傳 `width`、`height`）；含 placeholder 的 `OffscreenCanvas` 跨行程時是否先回 `DataCloneError`／`messageerror`。
-9. **（第 3 階段）DedicatedWorker 的 placeholder 自動提交節流**：於每個 dirty task 尾端立即提交（以 `AtomicBool` 合併主執行緒通知），或額外對齊 `requestAnimationFrame`（若未來補上 Worker `rAF`）。
+無。
 
 ## 之後的可能
 
-- **Worker 端的 `requestAnimationFrame` / `cancelAnimationFrame`**：搭配 `transferControlToOffscreen()` 讓 worker 動畫對齊系統 VSync。
-- **跨行程 placeholder `OffscreenCanvas`（Viz `SurfaceId`）**：若需要將 `<canvas>` 控制權轉交給跨站 iframe 或獨立行程的 `SharedWorker`，再接入獨立的 compositor frame sink。
+- **DedicatedWorker 的 `BeginFrame`（VSync）訊號與 `requestAnimationFrame` / `cancelAnimationFrame`（緊接於本 RFC 後規劃）**：將 compositor 的 VSync／`rendering opportunity` 傳遞至 `DedicatedWorkerGlobalScope`，支援 worker 端 `requestAnimationFrame`／`cancelAnimationFrame`，並將 placeholder `OffscreenCanvas` 的 raster 與提交改為對齊 `BeginFrame` 觸發（於兩次 VSync 之間累積 2D drawing ops、一次 raster，避免高頻 `setTimeout(0)` 重複 CPU raster）。
+- **Worker 直連 Viz 的獨立 `OffscreenCanvasFrameSink`（`SurfaceId`）**：讓 worker 畫布繞過主執行緒直接向 Viz 提交 `CompositorFrame`（主執行緒執行重 JS 阻塞時 worker 動畫仍維持 60/120 fps），同時解鎖含 placeholder 的 `OffscreenCanvas` 跨行程 transfer 至獨立行程的 `SharedWorker` 或跨站 `iframe`。
 - **Canvas 2D `filter`、layers（`beginLayer`／`endLayer`）與 `getTransform()`／`DOMMatrix`**：補上後會同時提升 `html/canvas/element/` 與 `html/canvas/offscreen/` 的剩餘子目錄。
 - **`FontFace` / `FontFaceSet`（CSS Font Loading API）**：解鎖 `html/canvas/offscreen/text/` 中依賴 `new FontFace(...)` 的測試。
 - **`ImageData` 的 `structuredClone()` 序列化**與 **WebP 編碼**。

@@ -651,6 +651,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         .dom_mut()
         .set_agent(&thread.user_agent, thread.automation);
     engine.set_worker_host(thread.workers.host());
+    engine
+        .dom_mut()
+        .set_placeholder_waker(thread.scheduler.placeholder_waker());
     engine.set_console_sink(Box::new(|message| {
         let kind = if message.uncaught {
             "uncaught"

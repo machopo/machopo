@@ -134,9 +134,10 @@ pub use blob::{Blob, BlobData, BlobRead, FileInfo};
 pub use bloom::{attribute_bloom, class_bloom};
 pub use canvas::{
     BitmapRendererCanvas, CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient,
-    CanvasGradientData, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageBitmap,
-    ImageBitmapJob, ImageBitmapRenderingContext, ImageData, MAX_CACHED_FONTS, OffscreenCanvasData,
-    OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d, TextMetrics,
+    CanvasGradientData, CanvasPattern, CanvasPlaceholder, CanvasRenderingContext2d,
+    CanvasStyleObject, ImageBitmap, ImageBitmapJob, ImageBitmapRenderingContext, ImageData,
+    MAX_CACHED_FONTS, OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d,
+    Path2d, PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
 };
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;
@@ -1186,6 +1187,13 @@ struct Changes {
     image_bitmaps_made: Cell<u64>,
     image_bitmaps: Cell<Option<Persistent<HeapVector<canvas::ImageBitmapPending>>>>,
     image_bitmap_jobs: Cell<Vec<canvas::ImageBitmapJob>>,
+    /// Placeholder-linked `OffscreenCanvas` objects modified during the current
+    /// task that need to commit their latest frame to their `<canvas>`.
+    dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,
+    /// Cross-thread inbox of `<canvas>` placeholder node ids whose linked
+    /// `OffscreenCanvas` committed a newer frame (`Arc` shared with each
+    /// placeholder's [`PlaceholderSink`], which may move to a dedicated worker).
+    placeholder_inbox: std::sync::Arc<canvas::PlaceholderInbox>,
     /// The `<use>`s and what each copied (`svg_use`).
     svg_uses: svg_use::UseState,
     /// What happened to the `<iframe>`s (`frame`).
@@ -1352,6 +1360,13 @@ impl Dom {
     /// whose ports stay on its thread needs none.
     pub fn set_port_waker(&mut self, waker: message_pipe::PortWaker) {
         self.changes.port_waker = Some(waker);
+    }
+
+    /// What wakes this DOM's thread when a dedicated worker commits a frame to
+    /// one of this DOM's placeholder `<canvas>` elements
+    /// (`Cx::apply_placeholder_frames`).
+    pub fn set_placeholder_waker(&mut self, waker: message_pipe::PortWaker) {
+        self.changes.placeholder_inbox.set_waker(waker);
     }
 
     /// What tells the host's scheduler of each task the DOM numbers, as it

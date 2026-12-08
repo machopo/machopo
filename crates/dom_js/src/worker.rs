@@ -616,4 +616,12 @@ impl WorkerEngine for V8WorkerEngine {
             .dom
             .mutate(|cx| cx.image_bitmap_ready(id, bitmap));
     }
+
+    fn flush_dirty_placeholders(&mut self) {
+        let state = self.state();
+        let layouts = &state.layouts;
+        state.dom.mutate(|cx| {
+            dom_api::flush_dirty_placeholders(&dom_api::ApiCx::with_layouts(cx, layouts))
+        });
+    }
 }

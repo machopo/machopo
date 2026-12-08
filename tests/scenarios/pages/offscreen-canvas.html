@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<title>OffscreenCanvas worker placeholder</title>
+<style>
+  body { margin: 20px; font-family: sans-serif; }
+  canvas { display: block; border: 1px solid #333; margin-bottom: 12px; }
+</style>
+<canvas id="stage" width="160" height="80"></canvas>
+<button id="recolor">Recolor in worker</button>
+<button id="repaint">Repaint &amp; resize in worker</button>
+<p id="status">Starting...</p>
+<script>
+  const workerSource = `
+    let off, ctx;
+    self.onmessage = e => {
+      if (e.data.kind === 'init') {
+        off = e.data.canvas;
+        ctx = off.getContext('2d');
+        ctx.fillStyle = '#2e7d32';
+        ctx.fillRect(0, 0, off.width, off.height);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(20, 20, 40, 40);
+        self.postMessage('initial');
+      } else if (e.data.kind === 'recolor') {
+        ctx.fillStyle = '#c62828';
+        ctx.fillRect(0, 0, off.width, off.height);
+        self.postMessage('recolored');
+      } else if (e.data.kind === 'repaint') {
+        off.width = 240;
+        off.height = 100;
+        ctx.fillStyle = '#1565c0';
+        ctx.fillRect(0, 0, off.width, off.height);
+        ctx.fillStyle = '#ffca28';
+        ctx.fillRect(40, 20, 160, 60);
+        self.postMessage('repainted');
+      }
+    };
+  `;
+  const stage = document.getElementById("stage");
+  const status = document.getElementById("status");
+  const off = stage.transferControlToOffscreen();
+  const worker = new Worker(URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" })));
+
+  function sample(x, y) {
+    const tmp = document.createElement("canvas");
+    tmp.width = stage.width;
+    tmp.height = stage.height;
+    const tctx = tmp.getContext("2d");
+    tctx.drawImage(stage, 0, 0);
+    return Array.from(tctx.getImageData(x, y, 1, 1).data).join(",");
+  }
+
+  function waitPixel(w, h, x, y, expected, label) {
+    function step() {
+      if (stage.width === w && stage.height === h && sample(x, y) === expected) {
+        status.textContent = label;
+      } else {
+        requestAnimationFrame(step);
+      }
+    }
+    requestAnimationFrame(step);
+  }
+
+  worker.onmessage = e => {
+    if (e.data === "initial") {
+      waitPixel(160, 80, 5, 5, "46,125,50,255", "Worker drew 160x80.");
+    } else if (e.data === "recolored") {
+      waitPixel(160, 80, 5, 5, "198,40,40,255", "Worker recolored 160x80.");
+    } else if (e.data === "repainted") {
+      waitPixel(240, 100, 5, 5, "21,101,192,255", "Worker resized to 240x100.");
+    }
+  };
+
+  worker.postMessage({ kind: "init", canvas: off }, [off]);
+  document.getElementById("recolor").addEventListener("click", () => {
+    worker.postMessage({ kind: "recolor" });
+  });
+  document.getElementById("repaint").addEventListener("click", () => {
+    worker.postMessage({ kind: "repaint" });
+  });
+</script>

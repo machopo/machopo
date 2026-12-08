@@ -2329,9 +2329,9 @@ html/canvas/element/transformations/
 html/semantics/embedded-content/the-canvas-element/
 
 # OffscreenCanvas 2D: the context, host sizing, conformance, rects, shadows,
-# state, transforms and constructor tests (Window and worker). Other offscreen
-# subdirectories still contain tests awaiting `FontFace`, `filter`, `DOMMatrix`,
-# `float16`, SVG `<img>` drawing, or worker transfer.
+# state, transforms, constructor, transfer and placeholder tests (Window and
+# worker). Other offscreen subdirectories still contain tests awaiting
+# `FontFace`, `filter`, `DOMMatrix`, `float16`, WebGL, or SVG `<img>` drawing.
 html/canvas/offscreen/canvas-context/
 html/canvas/offscreen/canvas-host/
 html/canvas/offscreen/conformance-requirements/
@@ -2341,10 +2341,17 @@ html/canvas/offscreen/the-canvas-state/
 html/canvas/offscreen/transformations/
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.worker.js
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.lowlatency.nocrash.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.to.imagebitmap.nocrash.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen-crash.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen.w.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transferrable.html
 
-# `createImageBitmap()` and `ImageBitmapRenderingContext`: the files that run
-# without `XMLHttpRequest`, `<video>`, SVG `<img>`, `structuredClone`/transfer,
-# or `transferControlToOffscreen()`.
+# `createImageBitmap()` and `ImageBitmapRenderingContext` (whole): the manual
+# `imagebitmap` files that run without `XMLHttpRequest`, `<video>`, SVG `<img>`,
+# or WebGL (and omitting async reftests missing `reftest-wait`).
+html/canvas/element/manual/imagebitmap/canvas-ImageBitmap-close.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-blob-invalidtype.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-bounds.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-drawImage-closed.html
@@ -2352,18 +2359,8 @@ html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation_none.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-premultiplyAlpha.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-sizeOverflow.html
-imagebitmap-renderingcontext/bitmaprenderer-as-imagesource.html
-imagebitmap-renderingcontext/context-creation-offscreen-with-alpha.html
-imagebitmap-renderingcontext/context-creation-offscreen.html
-imagebitmap-renderingcontext/context-creation-with-alpha.html
-imagebitmap-renderingcontext/context-creation.html
-imagebitmap-renderingcontext/context-preserves-canvas.html
-imagebitmap-renderingcontext/toBlob-origin-clean-offscreen.sub.html
-imagebitmap-renderingcontext/transferFromImageBitmap-ToBlob-offscreen.html
-imagebitmap-renderingcontext/transferFromImageBitmap-TransferToImageBitmap-offscreen.html
-imagebitmap-renderingcontext/transferFromImageBitmap-detached.html
-imagebitmap-renderingcontext/transferFromImageBitmap-null-offscreen.html
-imagebitmap-renderingcontext/transferFromImageBitmap-null.html
+html/canvas/element/manual/imagebitmap/imagebitmap-replication-exif-orientation.html
+imagebitmap-renderingcontext/
 
 # ===== Reftests =====
 

@@ -72,21 +72,35 @@ const _: () = assert!(
     protocol::renderer::MAX_RESIZABLE_ARRAY_BUFFER_BYTES
         == dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES
 );
+const _: () = assert!(
+    protocol::renderer::MAX_TRANSFERRED_IMAGE_BITMAP_BYTES
+        == dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_BYTES
+);
+const _: () = assert!(
+    protocol::renderer::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+        == dom_api::MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+);
+const _: () = assert!(
+    protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION == dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
+);
 
 /// A message as the engine has it outside the process, for the channel.
 ///
-/// If a legitimate sender exceeds [`dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES`]
-/// across its resizable buffers, strips the payload and marks the message
-/// `locked_to_agent_cluster` so the receiver fires `messageerror` without
-/// terminating the sender as a bad message (exported ports stay attached so
-/// the browser router accounts for them cleanly).
+/// If a legitimate sender exceeds any cross-process transfer limit (resizable
+/// buffers, `ImageBitmap` pixels, or `OffscreenCanvas` bounds), strips the
+/// payload and marks the message `locked_to_agent_cluster` so the receiver
+/// fires `messageerror` without terminating the sender as a bad message
+/// (exported ports stay attached so the browser router accounts for them
+/// cleanly).
 pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> TransferableMessage {
-    if !dom_api::resizable_buffers_within_limit(&message.array_buffers) {
+    if !dom_api::resizable_buffers_within_limit(&message.array_buffers)
+        || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
+        || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
+    {
         return TransferableMessage {
-            data: Vec::new().into(),
-            array_buffers: Vec::new(),
             ports: message.ports,
             locked_to_agent_cluster: true,
+            ..Default::default()
         };
     }
     TransferableMessage {
@@ -97,6 +111,24 @@ pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> Transferable
             .map(|buffer| protocol::renderer::TransferredArrayBuffer {
                 data: buffer.bytes.into(),
                 max_byte_length: buffer.max_byte_length,
+            })
+            .collect(),
+        image_bitmaps: message
+            .image_bitmaps
+            .into_iter()
+            .map(|bitmap| protocol::renderer::TransferredImageBitmap {
+                width: bitmap.width,
+                height: bitmap.height,
+                premultiplied: bitmap.premultiplied,
+                data: bitmap.bytes.into(),
+            })
+            .collect(),
+        offscreen_canvases: message
+            .offscreen_canvases
+            .into_iter()
+            .map(|canvas| protocol::renderer::TransferredOffscreenCanvas {
+                width: canvas.width,
+                height: canvas.height,
             })
             .collect(),
         ports: message.ports,
@@ -114,6 +146,24 @@ pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::Transfera
             .map(|buffer| dom_api::TransferredArrayBuffer {
                 bytes: buffer.data.to_vec(),
                 max_byte_length: buffer.max_byte_length,
+            })
+            .collect(),
+        image_bitmaps: message
+            .image_bitmaps
+            .iter()
+            .map(|bitmap| dom_api::TransferredImageBitmap {
+                width: bitmap.width,
+                height: bitmap.height,
+                premultiplied: bitmap.premultiplied,
+                bytes: bitmap.data.to_vec(),
+            })
+            .collect(),
+        offscreen_canvases: message
+            .offscreen_canvases
+            .iter()
+            .map(|canvas| dom_api::TransferredOffscreenCanvas {
+                width: canvas.width,
+                height: canvas.height,
             })
             .collect(),
         ports: message.ports.clone(),
@@ -446,7 +496,7 @@ mod tests {
                     .into_iter()
                     .map(|end| bridge.export(end))
                     .collect(),
-                locked_to_agent_cluster: false,
+                ..Default::default()
             }
         }
 
@@ -480,9 +530,8 @@ mod tests {
     fn wire(text: &str, ports: &[PortId]) -> TransferableMessage {
         TransferableMessage {
             data: protocol::RelayBuffer::copy_from_slice(text.as_bytes()),
-            array_buffers: Vec::new(),
             ports: ports.to_vec(),
-            locked_to_agent_cluster: false,
+            ..Default::default()
         }
     }
 
@@ -949,6 +998,16 @@ mod tests {
                 bytes: vec![3, 4],
                 max_byte_length: Some(64),
             }],
+            image_bitmaps: vec![dom_api::TransferredImageBitmap {
+                width: 1,
+                height: 2,
+                premultiplied: false,
+                bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }],
+            offscreen_canvases: vec![dom_api::TransferredOffscreenCanvas {
+                width: 300,
+                height: 150,
+            }],
             ports: vec![port],
             locked_to_agent_cluster: false,
         };
@@ -964,13 +1023,32 @@ mod tests {
                 max_byte_length: Some(dom_api::MAX_RESIZABLE_ARRAY_BUFFER_BYTES + 1),
             }],
             ports: vec![port],
-            locked_to_agent_cluster: false,
+            ..Default::default()
         };
         let degraded = to_protocol(over);
         assert!(degraded.check());
         assert!(degraded.locked_to_agent_cluster);
         assert!(degraded.data.is_empty());
         assert!(degraded.array_buffers.is_empty());
+        assert!(degraded.image_bitmaps.is_empty());
+        assert!(degraded.offscreen_canvases.is_empty());
         assert_eq!(degraded.ports, vec![port]);
+
+        let bad_bitmap = dom_api::TransferableMessage {
+            data: vec![7],
+            image_bitmaps: vec![dom_api::TransferredImageBitmap {
+                width: 2,
+                height: 2,
+                premultiplied: true,
+                bytes: vec![0; 4],
+            }],
+            ports: vec![port],
+            ..Default::default()
+        };
+        let degraded_bmp = to_protocol(bad_bitmap);
+        assert!(degraded_bmp.check());
+        assert!(degraded_bmp.locked_to_agent_cluster);
+        assert!(degraded_bmp.image_bitmaps.is_empty());
+        assert_eq!(degraded_bmp.ports, vec![port]);
     }
 }

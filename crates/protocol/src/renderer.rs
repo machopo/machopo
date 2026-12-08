@@ -280,6 +280,38 @@ pub struct RemoteMainFrame {
 /// `ArrayBuffer::NewResizableBackingStore` has no fallible return path.
 pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
 
+/// Maximum combined RGBA8 pixel byte count (64 MiB) across all serialized or
+/// transferred `ImageBitmap`s in a single cross-process [`TransferableMessage`],
+/// aligned with the per-port queue limit.
+pub const MAX_TRANSFERRED_IMAGE_BITMAP_BYTES: u64 = 64 << 20;
+
+/// Maximum `width` or `height` (65535 px) accepted for a cross-process
+/// `ImageBitmap`, matching `canvas::is_valid_bitmap_size`.
+pub const MAX_TRANSFERRED_IMAGE_BITMAP_SIDE: u32 = 65535;
+
+/// Maximum `width` or `height` (`2^53 - 1`, IEEE-754 exact integer range)
+/// accepted for a cross-process `OffscreenCanvas`.
+pub const MAX_OFFSCREEN_CANVAS_DIMENSION: u64 = (1u64 << 53) - 1;
+
+/// One serialized or transferred `ImageBitmap` on the wire (always
+/// origin-clean: tainted bitmaps fail serialization with `DataCloneError`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferredImageBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub premultiplied: bool,
+    pub data: crate::RelayBuffer,
+}
+
+/// One transferred unattached (no placeholder) `OffscreenCanvas` on the wire.
+/// Because transferable canvases have `context mode == none`, only their
+/// dimensions cross the process boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferredOffscreenCanvas {
+    pub width: u64,
+    pub height: u64,
+}
+
 /// One transferred `ArrayBuffer` on the wire (Blink's
 /// `SerializedArrayBufferContents`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +343,13 @@ impl TransferredArrayBuffer {
 pub struct TransferableMessage {
     pub data: crate::RelayBuffer,
     pub array_buffers: Vec<TransferredArrayBuffer>,
+    /// Serialized and transferred `ImageBitmap`s (transferred first, then
+    /// cloned, matching the indices written after the bitmap host-object tag).
+    pub image_bitmaps: Vec<TransferredImageBitmap>,
+    /// Transferred unattached `OffscreenCanvas` dimensions, in transfer-list
+    /// order. Placeholder-linked canvases stay in-process (`messageerror` if
+    /// they cross a process boundary).
+    pub offscreen_canvases: Vec<TransferredOffscreenCanvas>,
     /// The ports it ships, by the ends the router knows: each one its
     /// sender exported (`ExportPort`) or released (`ReleasePort`) just
     /// before, the receiver's once the message reaches it.
@@ -323,17 +362,28 @@ impl TransferableMessage {
     /// port router: its committed contents (not uncommitted `max_byte_length`
     /// reservations or its few fixed fields).
     pub fn size(&self) -> usize {
-        self.array_buffers
+        let with_buffers = self
+            .array_buffers
             .iter()
             .fold(self.data.len(), |size, buffer| {
                 size.saturating_add(buffer.data.len())
+            });
+        self.image_bitmaps
+            .iter()
+            .fold(with_buffers, |size, bitmap| {
+                size.saturating_add(bitmap.data.len())
             })
     }
 
-    /// Checks wire invariants for untrusted renderer messages: every resizable
-    /// buffer has `max_byte_length >= data.len()`, and the combined
-    /// `max_byte_length` across all resizable buffers in this message does not
-    /// exceed [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`].
+    /// Checks wire invariants for untrusted renderer messages:
+    /// - every resizable buffer has `max_byte_length >= data.len()`, and the
+    ///   combined `max_byte_length` does not exceed
+    ///   [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`];
+    /// - every `ImageBitmap` has non-zero dimensions within
+    ///   [`MAX_TRANSFERRED_IMAGE_BITMAP_SIDE`], `data.len() == width * height * 4`,
+    ///   and combined pixel bytes within [`MAX_TRANSFERRED_IMAGE_BITMAP_BYTES`];
+    /// - every `OffscreenCanvas` dimension is within
+    ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`].
     pub fn check(&self) -> bool {
         let mut total_max: u64 = 0;
         for buffer in &self.array_buffers {
@@ -353,6 +403,42 @@ impl TransferableMessage {
                 return false;
             }
             total_max = sum;
+        }
+        let mut total_bitmap_bytes: u64 = 0;
+        for bitmap in &self.image_bitmaps {
+            if bitmap.width == 0
+                || bitmap.height == 0
+                || bitmap.width > MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+                || bitmap.height > MAX_TRANSFERRED_IMAGE_BITMAP_SIDE
+            {
+                return false;
+            }
+            let Some(expected) = u64::from(bitmap.width)
+                .checked_mul(u64::from(bitmap.height))
+                .and_then(|pixels| pixels.checked_mul(4))
+            else {
+                return false;
+            };
+            let Ok(len) = u64::try_from(bitmap.data.len()) else {
+                return false;
+            };
+            if len != expected {
+                return false;
+            }
+            let Some(sum) = total_bitmap_bytes.checked_add(expected) else {
+                return false;
+            };
+            if sum > MAX_TRANSFERRED_IMAGE_BITMAP_BYTES {
+                return false;
+            }
+            total_bitmap_bytes = sum;
+        }
+        for canvas in &self.offscreen_canvases {
+            if canvas.width > MAX_OFFSCREEN_CANVAS_DIMENSION
+                || canvas.height > MAX_OFFSCREEN_CANVAS_DIMENSION
+            {
+                return false;
+            }
         }
         true
     }
@@ -2072,5 +2158,45 @@ mod tests {
         // `size()` tracks committed bytes only, not uncommitted `max_byte_length`.
         let m = msg(vec![resizable(8, 1 << 20)]);
         assert_eq!(m.size(), 8);
+    }
+
+    #[test]
+    fn transferable_message_check_enforces_bitmap_and_offscreen_bounds() {
+        let bmp = |width, height, len| TransferredImageBitmap {
+            width,
+            height,
+            premultiplied: true,
+            data: crate::RelayBuffer::copy_from_slice(&vec![0; len]),
+        };
+        let with_bmp = |image_bitmaps| TransferableMessage {
+            image_bitmaps,
+            ..Default::default()
+        };
+        let valid = with_bmp(vec![bmp(2, 3, 24)]);
+        assert!(valid.check());
+        assert_eq!(valid.size(), 24);
+        assert!(!with_bmp(vec![bmp(0, 1, 0)]).check());
+        assert!(!with_bmp(vec![bmp(1, 0, 0)]).check());
+        let over_side = MAX_TRANSFERRED_IMAGE_BITMAP_SIDE + 1;
+        let over_side_len = (over_side as usize) * 4;
+        assert!(!with_bmp(vec![bmp(over_side, 1, over_side_len)]).check());
+        assert!(!with_bmp(vec![bmp(1, over_side, over_side_len)]).check());
+        assert!(!with_bmp(vec![bmp(2, 2, 12)]).check());
+        assert!(!with_bmp(vec![bmp(u32::MAX, u32::MAX, 0)]).check());
+
+        let with_canvas = |width, height| TransferableMessage {
+            offscreen_canvases: vec![TransferredOffscreenCanvas { width, height }],
+            ..Default::default()
+        };
+        assert!(with_canvas(0, 0).check());
+        assert!(
+            with_canvas(
+                MAX_OFFSCREEN_CANVAS_DIMENSION,
+                MAX_OFFSCREEN_CANVAS_DIMENSION
+            )
+            .check()
+        );
+        assert!(!with_canvas(MAX_OFFSCREEN_CANVAS_DIMENSION + 1, 1).check());
+        assert!(!with_canvas(1, MAX_OFFSCREEN_CANVAS_DIMENSION + 1).check());
     }
 }

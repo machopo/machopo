@@ -738,9 +738,8 @@ mod tests {
     fn message(text: &str, ports: &[PortId]) -> TransferableMessage {
         TransferableMessage {
             data: RelayBuffer::copy_from_slice(text.as_bytes()),
-            array_buffers: Vec::new(),
             ports: ports.to_vec(),
-            locked_to_agent_cluster: false,
+            ..Default::default()
         }
     }
 
@@ -1040,8 +1039,7 @@ mod tests {
             array_buffers: vec![protocol::renderer::TransferredArrayBuffer::fixed(
                 RelayBuffer::copy_from_slice(&vec![0; size - size / 2]),
             )],
-            ports: Vec::new(),
-            locked_to_agent_cluster: false,
+            ..Default::default()
         };
         let mut router = PortRouter::with_limits(PORT, SENDER);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
@@ -1487,5 +1485,25 @@ mod tests {
             ..Default::default()
         };
         assert!(router.release_done(B, id(2), vec![ok]).is_empty());
+
+        // Malformed ImageBitmap and out-of-range OffscreenCanvas are also Bad.
+        let bad_bitmap = TransferableMessage {
+            image_bitmaps: vec![protocol::renderer::TransferredImageBitmap {
+                width: 4,
+                height: 4,
+                premultiplied: true,
+                data: RelayBuffer::copy_from_slice(&[0; 8]),
+            }],
+            ..Default::default()
+        };
+        let bad_canvas = TransferableMessage {
+            offscreen_canvases: vec![protocol::renderer::TransferredOffscreenCanvas {
+                width: protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION + 1,
+                height: 1,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(router.post(A, id(1), bad_bitmap), [Action::Bad(A)]);
+        assert_eq!(router.post(A, id(1), bad_canvas), [Action::Bad(A)]);
     }
 }

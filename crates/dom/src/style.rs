@@ -489,6 +489,8 @@ pub struct ElementData {
     pub(crate) canvas_context: Member<crate::CanvasRenderingContext2d>,
     /// A `<canvas>`'s bitmaprenderer context, from `getContext("bitmaprenderer")` (`canvas`).
     pub(crate) bitmap_renderer: Member<crate::ImageBitmapRenderingContext>,
+    /// A `<canvas>`'s placeholder receiver, from `transferControlToOffscreen()` (`canvas`).
+    pub(crate) canvas_placeholder: Member<crate::CanvasPlaceholder>,
     /// Its listeners and observers', made at the first.
     pub(crate) rare: Member<NodeRareData>,
     /// Its classes; none without any.
@@ -570,6 +572,7 @@ impl<'gc> Cx<'_, 'gc> {
                 resize_observations: None,
                 canvas_context: None,
                 bitmap_renderer: None,
+                canvas_placeholder: None,
                 script: None,
                 sheet: None,
                 rare: None,

@@ -2852,6 +2852,9 @@ impl Frame {
         items: &mut Vec<crate::canvas_raster::Item>,
     ) -> Option<(gfx::ImageData, bool)> {
         let element = cx.node_by_id(canvas)?;
+        if let Some(snapshot) = cx.canvas_placeholder_snapshot(element) {
+            return snapshot.image;
+        }
         if let Some(context) = cx.canvas_context(element) {
             let settings = cx.canvas_context_settings(context);
             let raster = &mut self.canvas_raster;

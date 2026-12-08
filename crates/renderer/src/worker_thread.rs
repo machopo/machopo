@@ -1656,6 +1656,10 @@ fn run_worker_loop(
         if shared.stopping() {
             break;
         }
+        // Flush dirty placeholder-linked `OffscreenCanvas` objects at the end
+        // of the initial script or preceding task (before `closing` exits so a
+        // final draw followed immediately by `self.close()` is not lost).
+        engine.flush_dirty_placeholders();
         // Closed by its script or the task before (Blink's `WorkerThread::
         // DidProcessTask`): what is queued goes, and it runs no more (HTML's
         // "close a worker": the tasks queued are discarded).
