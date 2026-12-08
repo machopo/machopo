@@ -1,0 +1,170 @@
+# RFC 0174：DOM 這一側剩下的小項
+
+- 開始日期：2026-12-08
+- 狀態：🚧 已排程：2026-12-08
+- 細節：`details.md`；進度：`progress.md`
+
+## 摘要
+
+Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大的結構差距；剩下的是幾個各自獨立的小項，照 JS 呼叫的 API 歸戶之後才看得到：每次同源檢查都重新解析文件的 URL、live collection 的走訪、`querySelector` 每個元素的比對、`input.value` 的 getter。這份 RFC 把它們一項一段整理掉，每段先讀程式、對照 Chromium、WebKit 和 Firefox、量過再決定留不留。第 1 段做到底：文件留著解析好的 URL，origin 是建文件時定下來、可以共用的一個物件（三家的做法）。最後一段是字串和屬性的表示法（當成記憶體和結構的整理，不期待速度）。新 wrapper 建在哪個 realm（上一份 RFC 沒選的做法）重新量過，不換。
+
+## 動機
+
+2026-12-08 在 Speedometer 上重新取樣（20 個 suite 各 5 個 iteration，只算計時區間裡 renderer 的 main thread，一個樣本是一百萬個 cycle，約每個 iteration 0.04 ms），machopo 對沒有 PGO 的 Fedora Chromium 158：DOM 2191 對 2150，其中約 200 個是分類的差異，實際約 0.93 倍。RFC 0171 之後建元素的三個候選都量過、都不採用（記在 `docs/performance-gaps.md`）。所以 DOM 這一側沒有一塊大的可以追，剩下的要照 API 一個一個看。
+
+把兩邊的樣本照最內層的 DOM API 歸戶、所有類別合計，machopo 明顯比較多的是這幾項（樣本數，machopo 對 Chromium；拆解在 `details.md`）：
+
+| API | machopo | Chromium | 多在哪裡 |
+| --- | ---: | ---: | --- |
+| `contentDocument`、`location.hash` 等 | 137 | 12 | 每次同源檢查和每次讀 `location` 都從字串重新解析 URL |
+| `HTMLCollection[i]`、`NodeList[i]` | 249 | 150 | 走訪約 63 對 22；新 wrapper 的 realm 判斷約 39 對 0；getter 的外殼約 45 對 25 |
+| `querySelector`、`querySelectorAll` | 250 | 107 | 每個元素的比對和走訪 |
+| `input.value` | 34 | 6 | 回傳的字串 |
+
+合計約多 400 個樣本，約每個 iteration 16 ms（全部是 17833 個樣本、739.5 ms，約 2%）。每一項都小，但都是「同樣的事 machopo 做了比較多的工」，而且各自獨立。
+
+目標：
+
+- 上面每一項降到和 Chromium 同一個量級，靠少做工，不加新的機制。
+- 每段量過才留；量不到、或換來的複雜度不值得的，還原並記下來。
+- DOM 這一側整理到沒有已知的、說得出原因的差距。
+
+**不在範圍內**：
+
+- `measureText`（175 對 29）、`getScreenCTM`（57 對 7）：是文字和 SVG 的排版，不是 DOM。
+- `dispatchEvent`：所有類別合計 205 對 202，持平。
+- `elise` 為了速度的改動（使用者 2026-12-08 決定不追）。
+- RFC 0173 否決的各段。其中新 wrapper 的 realm 規則重新量過，還是不換（「理由和其他做法」）。
+- 建元素的三個實驗（屬性值只在少數名稱共用、常用名稱比字面、配置時帶連結）：量過不採用。
+
+要解決的 `docs/limitations.md` 裡的限制：無。
+
+## 設計概要
+
+網頁看到的行為不變，除了第 1 段可能改到的邊角：文件的 origin 從「每次問的時候照 URL、frame 的 owner 和 sandbox 推出來」變成「建文件時定下來」，兩者只在之後又搬動 frame 這類情況不同（那一段開始時逐一列出）。對改程式的人：
+
+- 文件的 URL 解析一次、留著；讀 `location` 的各個部分不再解析。
+- 文件的 origin 是一個物件：繼承別人 origin 的文件（`about:blank`、`srcdoc`、`createHTMLDocument` 的……）指到同一個；同源檢查先比是不是同一個物件，不是才比 scheme、host 和 port。sandbox 的 opaque origin、`document.domain` 都記在這個物件上，不再分散在文件的幾個欄位。
+- collection 的走訪只準備用得到的東西。
+- 其餘各段開始時才定。
+
+## 詳細設計
+
+每段的現況和樣本在 `details.md`。這裡只寫每段要做什麼；設計在那一段開始時才定（「分階段」）。
+
+### 1. 文件的 URL 和 origin
+
+現況：文件資料只存 URL 的字串（`Cx::set_document_url` 是唯一寫入的地方）；origin 不存，每次問的時候推：
+
+- `Cx::origin_document`：找「origin 來自哪份文件」：sandbox 成 opaque 的是自己；有 `origin_source` 的是它（`set_origin_source` 有 12 個呼叫的地方：建 frame、`window.open`、`createHTMLDocument`、`DOMParser`、`new Document()`……）；否則 URL 是 `about:` 或 `javascript:` 而且有 frame 的 owner 的，往 owner 的文件找。為了看 scheme，每次把整個 URL 解析一次。
+- `Cx::document_origin`：對那份文件的 URL 再解析一次取 origin。
+- `dom_api` 的 `same_origin_domain`：兩邊各呼叫上面兩個，`document_domain` 又各呼叫一次 `origin_document`。兩份不同文件、同一個 origin 的檢查（Speedometer 的 runner 讀 suite 的 iframe 的 `contentDocument` 就是）最多解析七次。
+- `dom_api` 的 `history::document_url`、`location::url_of`：`location` 的每個 getter 每次解析。
+- `document.domain` 存在 origin 來源的那份文件上；opaque 是文件上的一個旗標。
+
+所以現在已經有「origin 是共用的」這個概念（`origin_document` 相同就是同一個 origin），只是它是每次推出來的，而且身分是一份文件、不是一個 origin。
+
+做法分兩步，兩步都做：
+
+- **1a. 文件留著解析好的 URL**：字串旁邊留一份 `url::Url`，`set_document_url` 時解析一次；`location` 的 getter、`history` 改成讀它。origin 的物件管不到 `location`，所以這一步不管 1b 怎麼做都需要。
+- **1b. origin 是一個物件**（Blink 和 WebKit 的 `SecurityOrigin`、Gecko 的 principal）：建文件時照 HTML 的「determine the origin」定下來，存在文件資料裡；繼承的直接指到同一個物件。`same_origin_domain` 變成：同一個物件 → opaque → 比 scheme、host、port 或 domain。`origin_source`、opaque 的旗標、存在來源文件上的 `document.domain`、`origin_document` 的走訪都收進這個物件，用到 `origin_document` 當身分的地方（agent cluster、V8 的 security token、cookie、worker）改成用它。
+
+1b 在速度上比 1a 多的大概量不出來（Speedometer 的情況是兩份不同的文件、同一個 origin，兩種做法最後都要比 scheme、host 和 port）；做它的理由是結構：origin 只在一個地方定、一個地方存，同源檢查不再依賴每次重新推。所以 1a 照取樣決定留不留，1b 照測試和結構（使用者 2026-12-08：希望一次根治）。
+
+物件怎麼持有（GC 的物件或別的）、建立的時機和現在每次推的結果在哪些情況不同，在這一段開始時讀完 12 個設定來源的地方再列出來定。
+
+### 2. collection 的走訪
+
+現況：策略已經和 Blink 的 `CollectionIndexCache` 相同（記著上一個找到的，從最近的一端走）。多出來的是：
+
+- 每次 `item` 或 `length` 都先建一份走訪的描述（`tree_walk`）：查 root 的文件、是不是 HTML 文件、是不是 quirks mode。多數種類的 collection（`getElementsByTagName('*')`、`children`、`forms`……）用不到後兩樣。
+- 每走一步在所有種類之間分派一次（`collection_matches`）。
+- Blink、WebKit 和 Gecko 都在第一次問 `length` 時把整個集合存成陣列，之後 `item(i)` 是陣列的索引；machopo 沒有這一層。jQuery 清理舊元素時正是先問 `length` 再逐一 `[i]`。
+
+把走訪的 63 個樣本拆開（`details.md` 的「走訪多在哪裡」）：樹走了兩遍（`length` 一遍、逐一 `[i]` 再一遍，每一步的成本和 Blink 相近）約多 15；每次 `[i]` 固定的準備約 22 對 5；其餘 11 在 `NodeList`。
+
+2026-12-08 的看法：做陣列那一層。它一次拿掉前兩塊（`[i]` 命中時不走樹、也不用準備走訪的描述），三家都有；失效沿用現在照版本號清快取的檢查，不多一套機制。代價是每個問過 `length` 的 collection 多留一個陣列到下一次變動。
+
+### 3. `querySelector` 每個元素的成本
+
+現況：結構已經和 Blink 現在的 `SelectorQuery` 相同（切成 compound、照子樹的 bloom filter 跳過、屬性值比位址、照文字的快取），解析也不是問題（3 個樣本）。差在走訪和比對本身：machopo 的 `query_first`、`Compound::matches`、`AttributeSlots::of`、`attribute_value_by_id` 合計 149，Blink 的 `SelectorQuery::Execute` 和 `ExecuteSearch` 合計 40。幾乎都在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，它對每個項目用 `[data-id="…"]` 查。
+
+這一段開始時逐行對照 Blink 的 `ExecuteSearchSingleCompound` 和 `MatchCompound`，找出每個元素多做的事再定。
+
+### 4. `input.value` 的 getter
+
+小（34 對 6）。現況：每次讀都把字串登記進字串快取（`StringCache::insert`），而剛打的字本來就是新的字串。Blink 回傳的是元素上同一個 `StringImpl`，V8 的字串直接指向它的內容、不複製。這一段開始時讀過再定；可能的結論是「不值得動」。
+
+### 5. 字串和屬性的表示法
+
+放最後，當成記憶體和結構的整理。現況：一個屬性的 slot 是 48 bytes（`Attribute { name: Cell<u32>, value: RefCell<DomString> }`，`DomString` 是 `Rc<str>` 加 flags，24 bytes），三家都是 16 bytes。屬性值的共用被 id 和 name 的表、style 的 rule index、attribute selector 的位址比對、`dom_js` 的字串快取依賴。開始前要使用者先決定 `unsafe` 的規則（細的字串指標在 `unsafe` 只能在 `bindings` 和 `ipc` 的規則下做不做得到），所以這一段的設計完全留到那時候。
+
+### 測試
+
+- 每段的行為不變，靠現有的測試守：`dom`、`dom_api`、`dom_js`、`style` 的測試，相關目錄的 WPT（第 1 段：`html/browsers/origin/`、`html/browsers/history/`、`html/browsers/windows/`、`html/semantics/embedded-content/the-iframe-element/`、`url/` 裡用到 `location` 的，以及 sandbox 和 `document.domain` 的；第 2 段：`dom/collections/`、`dom/nodes/`；第 3 段：`dom/nodes/` 裡 `querySelector` 的）。
+- 每段新增的不變式各有測試並跑 mutation test（例：URL 換了之後留著的那一份跟著換；`pushState` 不換 origin；繼承的文件和來源是同一個 origin 的物件；sandbox 成 opaque 的是新的物件；`document.domain` 設在共用的物件上、共用的一起變）。
+- 同源檢查是安全的邊界：第 1 段改之前先把現在每種文件（頂層、子 frame、`about:blank`、`srcdoc`、`javascript:`、`window.open`、`createHTMLDocument`、`DOMParser`、sandbox）的 origin 和彼此同不同源寫成表格式的測試，改完同一份測試要通過；結果不同的逐一列給使用者看。
+- debug build 的交叉檢查照舊（selector 的 compound 路和一般的比對互相對照、bloom 跳過的子樹沒有符合的）。
+
+### 分階段
+
+一項一段，照上面的順序；每段可以獨立 merge，也可以獨立還原。
+
+1. 文件的 URL 和 origin（1a：解析好的 URL；1b：origin 的物件）。
+2. collection 的走訪。
+3. `querySelector` 每個元素的成本。
+4. `input.value` 的 getter。
+5. 字串和屬性的表示法。
+
+每段的流程：讀程式和三家的做法 → 列那一段要決定的事 → 做 → 量 → 留或還原。
+
+## 缺點
+
+- 每項都小，合起來約 400 個樣本（全部的 2% 左右），而且取樣的雜訊在單一 suite 上約 1% 到 2%，小的幾段可能量不出來。
+- 第 1 段的 1a 多一份要和字串保持一致的資料（寫入只有一處，風險小）。
+- 第 1 段的 1b 改的是同源檢查：做錯是安全問題，而且它在速度上多的大概量不出來。靠改之前先寫好的表格式測試和相關的 WPT 守。
+
+## 理由和其他做法
+
+- **不做**：DOM 這一類已經持平，不做也不落後。做的理由是這幾項都是明確的重複做工，整理掉之後這一側沒有已知的差距，之後取樣時不用再繞過它們。
+- **第 1 段只留解析好的 URL，不做 origin 的物件**：改動小，Speedometer 上的差距大概就補完了。不選：origin 還是每次推出來的，同一件事（origin 來自誰、是不是 opaque、`document.domain`）分散在文件的幾個欄位和一段走訪裡；使用者希望一次根治。
+- **第 1 段只比 scheme 的前綴、同一份文件提早回**：最小，但 `document_origin` 和 `location` 還是每次解析。不選。
+- **新 wrapper 的 realm 換成 Blink 的規則**（建在 receiver 的 creation context，不看節點的文件；RFC 0173 的決定 2 沒選的做法）：重新量過，不換。machopo 現在每次要向 V8 要目前的 global、unwrap 成 window、讀它的文件，和節點的文件比（約 39 個樣本，幾乎都在 TodoMVC-jQuery）。把判斷整個拿掉當上限（跨 realm 時是錯的，只用來量；`details.md` 的「上限的實驗（2026-12-08，丟掉不留）」）：indexed getter 底下的指令少 18%，cycle 的中位數少 5.9%、三輪互相重疊，約每個 iteration 0.5 ms 以內；真的換成 Blink 的規則還要向 V8 問一次 receiver 的 context，會更少。換了之後 WPT 有增有減（`details.md` 的「兩種規則和 WPT」），WebKit 和 Gecko 也都用節點的文件。
+- **每項各開一份 RFC**：太碎；它們的做法和量法相同。
+
+## 先例
+
+逐項的比較在 `details.md` 的「其他實作」。摘要：
+
+- **URL 和 origin**：Blink 的文件存解析好的 `KURL`（canonical 的字串加各部分的 offset），讀各部分不解析；origin 是 window 上一個 refcounted 的物件，`about:blank`、`srcdoc` 和 `document.open` 直接別名同一個物件，`CanAccess` 第一步就是比指標。`contentDocument` 每次檢查不解析、不配置。
+- **collection**：Blink 的 `CollectionIndexCache` 加 `CollectionItemsCache`（問過 `length` 之後是陣列）；collection 物件掛在 owner node 上去重。
+- **`querySelector`**：Blink 現在是 compound 的狀態機加每個元素 32-bit 的子樹 bloom，屬性值比 `AtomicString` 的指標；machopo 已經照這個做。
+- **`input.value`**：Blink 回同一個 `StringImpl`，V8 那邊是照指標查的弱表，字串是 external 的、不複製。
+- **wrapper 的 realm**：Blink 用 receiver 的 creation context；`Document` 自己和事件另外處理成自己的、target 的 realm。
+
+WebKit 和 Gecko：
+
+- **URL 和 origin**：兩家的文件也都存解析好的 URL；origin（Gecko 是 principal）是共用的物件，比較的第一步是比指標，Gecko 再比兩個 atom。三家的 `contentDocument` 都不解析、不配置。Gecko 的 `Location` 還把 hash 的字串快取在物件上。
+- **collection**：兩家也都在問過 `length` 之後留一個陣列（Gecko 的可以只有前段，循序存取時多抓一些）。三家都有這一層，machopo 沒有。
+- **`querySelector`**：WebKit 沒有 bloom，靠每個 node 的結果快取（只收單一 tag 或 class）、單一 `[a="v"]` 的專屬路和 selector JIT；Gecko 是 64-bit 的子樹 bloom（多放 local name）。
+- **`input.value`**：兩家回 JS 都不複製字元（JS 的字串持有或共用同一個 buffer），快取只有一格（WebKit）或四格（Gecko）。
+- **wrapper 的 realm**：兩家都用節點的文件的 realm。WebKit 的判斷是一次指標比較（節點的文件的 window 快取的 global 是不是 receiver 的），並在節點搬到別的文件之前先把 wrapper 建好；Gecko 一律建在 owner document 的 global。
+
+## 已決定的事項
+
+2026-12-08（使用者確認）：
+
+1. **新 wrapper 的 realm 規則不換**：上限量過在雜訊裡（「理由和其他做法」）。
+2. **每段做完取樣**：在受影響的 suite 上用 `bench.py speedometer --sample --against` 和上一版輪流取樣三輪，看那個 API 底下的 cycle；看得到下降（超過兩邊各自的雜訊）才留，看不到就還原並記下來。第 1 段的 1b 例外，見下一條。
+3. **第 1 段做到 origin 的物件**（使用者：希望一次根治）：1a 留解析好的 URL，1b origin 是建文件時定下來、可以共用的物件。不選只做 1a、不選只比前綴（「理由和其他做法」）。1b 照測試和結構決定，不照取樣。
+
+## 待決定
+
+1. **第 1 段 1b 的設計**（那一段開始時定）：origin 的物件怎麼持有；建立的時機；和現在每次推的結果不同的情況要照哪一邊。
+2. **第 2 段要不要做陣列**（那一段開始時定）。2026-12-08 的看法：做。
+3. **第 5 段的 `unsafe` 規則**：到那一段再問。
+
+## 之後的可能
+
+- paint 這一類（1381 對 1235，1.12 倍）還沒細看過。
+- `measureText` 和 `getScreenCTM` 在文字和 SVG 那一側。
