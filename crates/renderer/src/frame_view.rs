@@ -4175,6 +4175,127 @@ mod tests {
         assert_eq!(tall.view.viewport_scroll_offset(), PointF::new(0.0, 40.0));
     }
 
+    /// The green at (10, 10) of `output`'s one layer, as raster draws it.
+    fn green_at_10_10(output: &PaintOutput) -> u8 {
+        let [Layer::Picture(layer)] = &output.layers[..] else {
+            panic!("one layer: {:?}", output.layers);
+        };
+        let size = gfx::Size {
+            width: 100,
+            height: 60,
+        };
+        let mut pixels = vec![0; 100 * 60 * 4];
+        raster::draw_into(
+            &layer.display_list,
+            &raster::RasterCache::default(),
+            size,
+            true,
+            &mut pixels,
+        );
+        pixels[(10 * 100 + 10) * 4 + 1]
+    }
+
+    /// A container only script scrolls (`overflow: hidden`) is no layer,
+    /// as one the user can scroll is: scrolled by script, it is painted
+    /// again in the layer it is in, where it scrolled to, only its own box
+    /// changed; a point in it finds what is there now.
+    #[test]
+    fn a_container_only_script_scrolls_is_painted_again_where_it_scrolls() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div style='overflow: hidden; height: 50px; width: 100px'>\
+             <div style='height: 100px; background: red'></div>\
+             <div style='height: 100px; background: lime'></div></div>\
+             <div style='height: 20px; background: blue'></div>",
+        );
+        let document = page.view.document.clone();
+        let (container, second) = page.dom.read(|cx| {
+            let body = cx
+                .last_child(cx.last_child(document.get(cx.gc)).unwrap())
+                .unwrap();
+            let container = cx.first_child(body).unwrap();
+            (
+                cx.node_id(container),
+                cx.node_id(cx.last_child(container).unwrap()),
+            )
+        });
+        let first = page.update(SIZE, 1.0);
+        assert!(page.view.composited.is_empty(), "no layer of its own");
+        assert_eq!(green_at_10_10(&first), 0, "the red one");
+        let top = page.view.document_node;
+        page.view.scroll_to(top, container, PointF::new(0.0, 100.0));
+        let scrolled = page.update(SIZE, 1.0);
+        assert!(!Arc::ptr_eq(&first, &scrolled), "painted again");
+        assert_eq!(green_at_10_10(&scrolled), 255, "the green one");
+        let [Layer::Picture(layer)] = &scrolled.layers[..] else {
+            panic!("one layer");
+        };
+        assert_eq!(
+            layer.invalidation.as_deref(),
+            Some(&[RectF::new(0.0, 0.0, 100.0, 50.0)][..]),
+            "the container's box alone"
+        );
+        assert_eq!(
+            page.view.hit_test(PointF::new(10.0, 10.0)).element,
+            Some(second)
+        );
+        // Not scrolled, nothing painted.
+        page.view.scroll_to(top, container, PointF::new(0.0, 100.0));
+        assert!(Arc::ptr_eq(&scrolled, &page.update(SIZE, 1.0)));
+    }
+
+    /// A sticky box in a container only script scrolls is the main
+    /// thread's to move: painted where it sticks as the container scrolls.
+    #[test]
+    fn a_sticky_box_in_a_container_only_script_scrolls_is_painted_where_it_sticks() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div style='overflow: hidden; height: 50px; width: 100px'>\
+             <div style='height: 30px; background: red'></div>\
+             <div style='position: sticky; top: 0; height: 20px; background: lime'></div>\
+             <div style='height: 200px; background: red'></div></div>",
+        );
+        let document = page.view.document.clone();
+        let container = page.dom.read(|cx| {
+            let body = cx
+                .last_child(cx.last_child(document.get(cx.gc)).unwrap())
+                .unwrap();
+            cx.node_id(cx.first_child(body).unwrap())
+        });
+        let first = page.update(SIZE, 1.0);
+        assert!(page.view.composited.is_empty());
+        assert_eq!(green_at_10_10(&first), 0, "below it");
+        let top = page.view.document_node;
+        page.view.scroll_to(top, container, PointF::new(0.0, 100.0));
+        let scrolled = page.update(SIZE, 1.0);
+        assert_eq!(green_at_10_10(&scrolled), 255, "stuck at the top");
+    }
+
+    /// A child frame the user can't scroll (`scrolling=no`) has no layer
+    /// for its viewport: scrolled by script, it is painted again. One the
+    /// user can scroll is a layer, which the compositor moves.
+    #[test]
+    fn a_child_frame_only_script_scrolls_is_painted_again() {
+        let child = "<!doctype html><body style='margin: 0'><div style='height: 200px'></div>";
+        for (attributes, layer) in [("scrolling=no", false), ("", true)] {
+            let (mut page, document) = page_with_child_of(attributes, child);
+            let first = page.update(SIZE, 1.0);
+            assert_eq!(
+                page.view.composited.contains(&document),
+                layer,
+                "{attributes}"
+            );
+            page.view
+                .scroll_to(document, document, PointF::new(0.0, 70.0));
+            assert_eq!(
+                page.view.view_of(document).unwrap().scroll.viewport,
+                PointF::new(0.0, 70.0)
+            );
+            let scrolled = page.update(SIZE, 1.0);
+            assert_eq!(Arc::ptr_eq(&first, &scrolled), layer, "{attributes}");
+        }
+    }
+
     /// A child frame below a tall page, `src` its document's markup: the
     /// page, the child frame's document's id. The iframe is at (10, 20), its
     /// content box 100×50.

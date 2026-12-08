@@ -8,7 +8,7 @@
 //! one only where the compositor can draw it by itself ([`can_be_layer`]):
 //! its space not flattened, under no opacity (the compositor draws no
 //! group), and its clips ones it draws without a render surface; a
-//! container also has to have something to scroll.
+//! container also has to be one the user can scroll.
 //! Transforms and opacity stay painted into their layer: without a reason
 //! such as an animation, Blink doesn't composite them either.
 //!
@@ -113,19 +113,22 @@ pub(crate) fn can_be_layer(trees: &PropertyTrees, transform: TransformNodeId) ->
     to_root(transform).is_some_and(|to| to.is_invertible())
 }
 
-/// For each scroll node, whether its container becomes a layer: something
-/// to scroll, and it can be one ([`can_be_layer`]; the rounded clip on its
-/// content: its own `border-radius` or one around it).
+/// For each scroll node, whether its container becomes a layer: the user
+/// can scroll it ([`ScrollNode::user_can_scroll`]), and it can be one
+/// ([`can_be_layer`]; the rounded clip on its content: its own
+/// `border-radius` or one around it). One only script scrolls
+/// (`overflow: hidden`) is painted in the layer it is in, again as it is
+/// scrolled, as Blink composites no scroller that isn't user scrollable
+/// (`PaintArtifactCompositor::ComputeNeedsCompositedScrolling`): a layer
+/// is for the compositor to move without the main thread, which only a
+/// wheel or a drag asks for.
 pub fn composited_scrollers(trees: &PropertyTrees) -> Vec<bool> {
     trees
         .scroll
         .iter()
         .map(|node| {
-            node.as_ref().is_some_and(|node| {
-                let overflows = node.contents.width > node.container.width
-                    || node.contents.height > node.container.height;
-                overflows && can_be_layer(trees, node.transform)
-            })
+            node.as_ref()
+                .is_some_and(|node| node.user_can_scroll() && can_be_layer(trees, node.transform))
         })
         .collect()
 }

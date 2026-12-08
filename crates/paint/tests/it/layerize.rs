@@ -123,6 +123,64 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
 }
 
+/// Only a container a wheel can move is a layer: on an axis the user may
+/// scroll, with something to scroll on that axis. One only script scrolls
+/// (`hidden` where it overflows) stays painted in the layer it is in, cut
+/// by its own clip.
+#[test]
+fn only_a_scroller_the_user_can_scroll_is_a_layer() {
+    for (overflow, content, layer) in [
+        ("overflow: auto", "width: 300px; height: 300px", true),
+        ("overflow: hidden", "width: 300px; height: 300px", false),
+        (
+            "overflow-x: auto; overflow-y: hidden",
+            "height: 300px",
+            false,
+        ),
+        (
+            "overflow-x: auto; overflow-y: hidden",
+            "width: 300px; height: 10px",
+            true,
+        ),
+        (
+            "overflow-x: hidden; overflow-y: auto",
+            "width: 300px; height: 10px",
+            false,
+        ),
+        (
+            "overflow-x: hidden; overflow-y: auto",
+            "height: 300px",
+            true,
+        ),
+    ] {
+        let p = paint_html(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 100px; height: 50px; {overflow}'>
+               <div style='{content}; background-color: green'></div>
+             </div>"
+        ));
+        let case = format!("{overflow}; {content}");
+        assert_eq!(paint::composited_scrollers(&p.pre.trees), [layer], "{case}");
+        let layers = layers_of(&p);
+        let scrollers: Vec<_> = layers.iter().filter_map(|l| l.scroller).collect();
+        if layer {
+            assert_eq!(scrollers, [ScrollNodeId(0)], "{case}");
+        } else {
+            // All of it in the document's layer, the content under the
+            // container's clip there.
+            assert_eq!(layers.len(), 1, "{case}");
+            assert!(scrollers.is_empty(), "{case}");
+            let clip = p.pre.trees.scroll(ScrollNodeId(0)).overflow_clip;
+            assert!(
+                p.artifact.chunks[layers[0].chunks.clone()]
+                    .iter()
+                    .any(|chunk| chunk.state.clip == clip),
+                "{case}"
+            );
+        }
+    }
+}
+
 /// A scroller under a `clip-path` of a path (a polygon) is a layer, in an
 /// effect synthesized at the clip (its render surface cut to the path's
 /// bounds, a mask layer of its paths in it); under one of a rounded rect
@@ -196,7 +254,7 @@ fn the_documents_layer_stays_first_out_of_an_effect_handed() {
     let p = paint_html(
         "<style>html, body { margin: 0 }</style>
          <div style='position: absolute; left: 50px; top: 50px; width: 200px; height: 100px;
-                     overflow: hidden; background-color: yellow; filter: blur(2px)'>
+                     overflow: auto; background-color: yellow; filter: blur(2px)'>
            <div style='height: 300px; background-color: green'></div>
          </div>",
     );
@@ -872,7 +930,7 @@ fn the_compositor_moves_the_sticky_boxes_that_can_be_layers() {
 #[test]
 fn a_sticky_box_the_compositor_moves_is_a_layer() {
     let html = "<style>html, body { margin: 0 }</style>
-        <div style='height: 100px; width: 100px; overflow: hidden'>
+        <div style='height: 100px; width: 100px; overflow: auto'>
           <div style='height: 200px'></div>
           <div style='position: sticky; bottom: 0; height: 20px; overflow: clip; background: green'>
             <div style='height: 50px; width: 300px; background: blue'></div>

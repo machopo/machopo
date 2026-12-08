@@ -189,6 +189,14 @@ pub struct ScrollNode {
 }
 
 impl ScrollNode {
+    /// Whether a wheel can move this container: on an axis the user may
+    /// scroll, with something to scroll on that axis. One the user can't
+    /// move (`overflow: hidden` with overflow) only script scrolls.
+    pub fn user_can_scroll(&self) -> bool {
+        (self.user_scrollable_x && self.contents.width > self.container.width)
+            || (self.user_scrollable_y && self.contents.height > self.container.height)
+    }
+
     /// Where a wheel picks this container, in its space: its border box,
     /// and where its content may be hit past it, its overflow clip (the
     /// padding box with each edge rounded, which a scale stretches past

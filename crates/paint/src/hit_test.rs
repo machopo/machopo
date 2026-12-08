@@ -18,8 +18,8 @@ use crate::layerize::{composited_scroller_of, composited_sticky_of};
 use crate::svg::{shape_bounds, shape_hit, text_cell_hit};
 use crate::{
     ClipNodeId, DisplayItemKind, EffectNodeId, EmbeddedFrame, HitTestData, LinePart, PaintArtifact,
-    PrePaint, PropertyTreeState, PropertyTrees, ScrollNode, ScrollNodeId, TransformNodeId,
-    children_on_lines, composited_sticky, line_parts, paints_children_whole, stacking_children,
+    PrePaint, PropertyTreeState, PropertyTrees, ScrollNodeId, TransformNodeId, children_on_lines,
+    composited_sticky, line_parts, paints_children_whole, stacking_children,
 };
 
 /// What [`hit_test`] found (`blink::HitTestResult`).
@@ -256,7 +256,7 @@ pub fn main_thread_scroll_hit_test_region(
         let needs_main_thread = if composited[index] {
             covered[index]
         } else {
-            user_can_scroll(node)
+            node.user_can_scroll()
         };
         if !needs_main_thread {
             continue;
@@ -819,13 +819,6 @@ fn attribution_space(mover: Mover) -> AttributionSpace {
         Mover::Scroller(scroller) => AttributionSpace::Scroller(scroller),
         Mover::Sticky(sticky) => AttributionSpace::Sticky(sticky),
     }
-}
-
-/// Whether a wheel can move `node`: on an axis the user may scroll, with
-/// something to scroll.
-fn user_can_scroll(node: &ScrollNode) -> bool {
-    (node.user_scrollable_x && node.contents.width > node.container.width)
-        || (node.user_scrollable_y && node.contents.height > node.container.height)
 }
 
 /// For each scroll node that is a layer, whether something hit testing can

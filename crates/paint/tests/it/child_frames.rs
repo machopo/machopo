@@ -562,6 +562,50 @@ fn hit_testing_nested_and_transformed_child_frames() {
     );
 }
 
+/// A child frame the user can't scroll (`scrolling=no`) has no layer for
+/// its viewport, as a container that is `hidden`: only script moves it, a
+/// wheel over it goes to what is around it, and nothing there is the main
+/// thread's.
+#[test]
+fn a_child_frames_viewport_the_user_cant_scroll_is_no_layer() {
+    for scrollable in [true, false] {
+        let mut frames = Frames::new();
+        let page = frames.lay_out(
+            "<style>body { margin: 0 }</style>\
+             <iframe id=f style='display: block; border: 0; width: 100px; height: 60px'></iframe>",
+            VIEWPORT,
+        );
+        let child = frames.lay_out(
+            "<style>body { margin: 0 }</style><div style='height: 200px'></div>",
+            SizeF::new(100.0, 60.0),
+        );
+        let mut frame = frames.child_frame(&child, PointF::new(0.0, 0.0));
+        frame.user_scrollable_x = scrollable;
+        frame.user_scrollable_y = scrollable;
+        let child_frames = ChildFrames::from_iter([(frames.id("f"), frame)]);
+        let pre = paint::pre_paint_frame_tree(
+            &page,
+            &Default::default(),
+            &Default::default(),
+            &child_frames,
+            1.0,
+            PointF::new(0.0, 0.0),
+            None,
+        );
+        let composited = paint::composited_scrollers(&pre.trees);
+        assert_eq!(composited, [scrollable]);
+        let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+        assert_eq!(
+            paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited),
+            paint::ScrollHitTestRegion {
+                root: Vec::new(),
+                scrollers: vec![Vec::new()],
+                sticky: Vec::new(),
+            }
+        );
+    }
+}
+
 /// A child frame's viewport that is a layer is the compositor's to scroll,
 /// unless something painted after the iframe may cover it: then a wheel
 /// there needs the main thread, as for any container. So does one hit
@@ -1080,9 +1124,11 @@ fn a_child_frame_under_a_rounded_clip_is_masked() {
 }
 
 /// A child frame's canvas is what the clips that move with it leave of
-/// it: an `overflow: clip` box smaller than the frame cuts it. An
-/// `overflow: hidden` one is a container that is a layer: the canvas is in
-/// its space, whole, and the compositor cuts it where the container is.
+/// it: an `overflow: clip` box smaller than the frame cuts it, and so does
+/// an `overflow: hidden` one, which the user can't scroll and so isn't a
+/// layer. An `overflow: auto` one is a container that is a layer: the
+/// canvas is in its space, whole, and the compositor cuts it where the
+/// container is.
 #[test]
 fn a_child_frames_canvas_is_cut_by_its_clips() {
     let mut frames = Frames::new();
@@ -1091,12 +1137,13 @@ fn a_child_frames_canvas_is_cut_by_its_clips() {
         &format!(
             "<style>body {{ margin: 0 }} div {{ width: 50px; height: 40px }}</style>\
              <div style='overflow: clip'><iframe id=a style='{IFRAME}'></iframe></div>\
-             <div style='overflow: hidden'><iframe id=b style='{IFRAME}'></iframe></div>"
+             <div style='overflow: hidden'><iframe id=b style='{IFRAME}'></iframe></div>\
+             <div style='overflow: auto'><iframe id=c style='{IFRAME}'></iframe></div>"
         ),
-        &[("a", "", SIZE), ("b", "", SIZE)],
+        &[("a", "", SIZE), ("b", "", SIZE), ("c", "", SIZE)],
     );
-    // Each frame's canvas: its first rect (what the second paints, which
-    // moves apart from the first, comes after them).
+    // Each frame's canvas: its first rect (what a later one paints, which
+    // moves apart from it, comes after them).
     let canvas = |frame| {
         let rect = region
             .rects
@@ -1115,8 +1162,15 @@ fn a_child_frames_canvas_is_cut_by_its_clips() {
     assert_eq!(
         canvas(1),
         (
-            RectF::new(0.0, 40.0, 100.0, 60.0),
-            paint::AttributionSpace::Scroller(paint::ScrollNodeId(1))
+            RectF::new(0.0, 40.0, 50.0, 40.0),
+            paint::AttributionSpace::Document
+        )
+    );
+    assert_eq!(
+        canvas(2),
+        (
+            RectF::new(0.0, 80.0, 100.0, 60.0),
+            paint::AttributionSpace::Scroller(paint::ScrollNodeId(3))
         )
     );
 }

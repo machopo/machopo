@@ -54,6 +54,20 @@ Chromium 的 `RequestMainFrameUpdate` 136.3 ms：style 和 layout 81.6；`PrePai
 
 實驗的規則下跑測試：`paint` 只有這幾個失敗（`child_frames::a_child_frames_canvas_is_cut_by_its_clips`、`layerize::a_sticky_box_the_compositor_moves_is_a_layer`、`layerize::the_documents_layer_stays_first_out_of_an_effect_handed`：都拿 `overflow: hidden` 的容器當「是 layer 的容器」）；`renderer`、`compositor`、`browser`、`shell` 全部通過。情境、reftest 和 WPT 沒有跑。
 
+## 第 1 段做完之後的 trace
+
+2026-12-08：同樣的四個 suite 各 5 個 iteration，`bench.py speedometer --trace`，改之前一次（和「實驗」的同一次）、做完之後兩次（ms／iteration，slice 自己的時間）：
+
+| suite | 區域（之前／之後） | `PaintArtifactCompositor::Update` | paint 整個階段 |
+| --- | --- | --- | --- |
+| TodoMVC-WebComponents | 3.12／0.01、0.01 | 1.30／0.64、0.70 | 6.1／2.1、2.2 |
+| TodoMVC-Vue | 2.17／0.01、0.01 | 0.99／0.55、0.56 | 4.7／2.0、2.1 |
+| TodoMVC-Preact-Complex-DOM | 0.24／0.06、0.06 | 0.76／0.73、0.74 | 2.8／2.6、2.7 |
+| NewsSite-Next | 0.85／0.02、0.02 | 1.10／0.74、0.76 | 6.8／5.5、5.7 |
+| 合計 | 6.38／0.10、0.10 | 4.15／2.66、2.76 | 20.4／12.2、12.7 |
+
+`frame_attribution_region`（合計 0.48／0.54、0.54）、`Paint`、`PrePaint` 的 slice 沒有變。
+
 ## 參考資料
 
 - Chromium（main，2026-12-08 讀）：`third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.cc` 的 `ComputeNeedsCompositedScrolling`；`paint_chunks_to_cc_layer.cc` 的 `LayerPropertiesUpdater`；`cc/input/input_handler.cc` 的 `IsInitialScrollHitTestReliable`；`third_party/blink/renderer/platform/graphics/paint/scroll_paint_property_node.h` 的 `UserScrollable`。
