@@ -370,3 +370,108 @@ to = '''        None,
     Ok(document)'''
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origins::"]
+
+# Stage 2: a collection's walk reads only what its kind matches by.
+
+[[mutant]]
+name = "2: a collection by a name has every element"
+file = "crates/dom/src/collection.rs"
+from = '''            BY_TAG => collection.all.get(),'''
+to = '''            BY_TAG => true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: a collection of another kind has every element"
+file = "crates/dom/src/collection.rs"
+from = '''            CHILDREN | ALL => true,
+            _ => false,'''
+to = '''            CHILDREN | ALL => true,
+            _ => true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: a name's collection doesn't read whether its document is an HTML one"
+file = "crates/dom/src/collection.rs"
+from = '''            BY_TAG if !every => (self.is_html_document(self.document_of(root)), false),'''
+to = '''            BY_TAG if !every => (false, false),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: classes' collection doesn't read its document's quirks mode"
+file = "crates/dom/src/collection.rs"
+from = '''                self.quirks_mode(self.document_of(root)) == QuirksMode::Quirks,
+            ),
+            _ => (false, false),'''
+to = '''                false,
+            ),
+            _ => (false, false),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: a list kept is kept through a change"
+file = "crates/dom/src/collection.rs"
+from = '''        if cache.version.get() == version && cache.length.get() != UNKNOWN {'''
+to = '''        if cache.length.get() != UNKNOWN {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: a list is found anew at each ask"
+file = "crates/dom/src/collection.rs"
+from = '''        if cache.version.get() == version && cache.length.get() != UNKNOWN {'''
+to = '''        if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: the changes a list is as of aren't kept"
+file = "crates/dom/src/collection.rs"
+from = '''        cache.version.set(version);
+        items'''
+to = '''        items'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: adopting a root into another document keeps its collections' lists"
+file = "crates/dom/src/lib.rs"
+from = '''        self.collections_children_changed();
+        if self.has_seen_live() {'''
+to = '''        if self.has_seen_live() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: getElementsByName's list has no item"
+file = "crates/dom/src/lists.rs"
+from = '''            return self.collection_item(collection, index);'''
+to = '''            return None;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: getElementsByName's list walks for its length at each ask"
+file = "crates/dom/src/lists.rs"
+from = '''            return self.collection_length(collection);'''
+to = '''            let mut count = 0u32;
+            self.collection_walk(collection, |_| {
+                count = count.saturating_add(1);
+                true
+            });
+            return count;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]
+
+[[mutant]]
+name = "2: a children's collection walks every descendant"
+file = "crates/dom/src/collection.rs"
+from = '''            at = if walk.children {
+                self.next_sibling(node)'''
+to = '''            at = if false {
+                self.next_sibling(node)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "collection"]

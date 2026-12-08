@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1a. 文件留著解析好的 URL | 完成（留） | 2026-12-08 |
 | 1b. origin 是建文件時定下來的物件 | 完成（留） | 2026-12-08 |
-| 2. collection 的走訪 | 未開始 | |
+| 2. collection 的走訪 | 完成（留） | 2026-12-08 |
 | 3. `querySelector` 每個元素的成本 | 未開始 | |
 | 4. `input.value` 的 getter | 未開始 | |
 | 5. 字串和屬性的表示法 | 未開始 | |
@@ -24,6 +24,7 @@
 | 1b：origin 照 URL、sandbox、來源決定一次；同源的比較 | `cargo test -p dom --test it -- a_documents_origin document_domain_is a_documents_url_does` |
 | 1b：每種文件的 origin、彼此同不同源、engine 的 realm 檢查、初始 window 沿不沿用 | `cargo test -p dom_js --test it origins::` |
 | 1b：commit 帶的來源從 renderer 一路到 engine | `cargo test -p shell --test it about_blank_has_its_initiators_origin` |
+| 2：collection 一次走完、存成清單，變動後重走 | `cargo test -p dom --test it collection` |
 
 ## 做過的檢查
 
@@ -144,3 +145,101 @@ WPT（`test.py wpt`，`html/browsers/origin/`、`sandboxing/`、`the-window-obje
 
 跑過的檢查：`cargo test --workspace`（0 個失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項。
 
+### 2（2026-12-08，Linux x86-64）
+
+開始時重新看走訪的樣本，原本的分析（「jQuery 先問 `length`，樹走了兩遍」）不對，改寫在 `details.md` 的「走訪多在哪裡」：jQuery 只用 `[i]`；Blink 的 indexed getter 自己先問 `length()`，第一次就在一個迴圈裡走完並建陣列；machopo 是 n 次 `[i]` 各自進出。
+
+#### 小修（先做的）
+
+`crates/dom/src/collection.rs`：
+
+- 走訪的描述（`tree_walk`）只讀這個種類比對用得到的：照名字比的（不是 `*`）才查是不是 HTML 文件，照 class 比的才查 quirks mode。
+- 每個元素都符合的種類（`*`、`children`、`document.all`）每一步不呼叫 `collection_matches`。
+
+Mutation test（`mutants.toml` 的「2:」前四條，測試是 `cargo test -p dom --test it collection`）：
+
+| 弄壞什麼 | 結果 |
+| --- | --- |
+| 照名字的 collection 當成每個元素都符合 | 抓到 |
+| 其他種類當成每個元素都符合 | 抓到 |
+| 照名字的不查是不是 HTML 文件 | 抓到 |
+| 照 class 的不查 quirks mode | 抓到 |
+
+「每個元素都符合的種類還是去呼叫比對」結果相同（只是多做），沒有測試分得出來，不算 mutant。
+
+量測：`python3 scripts/bench.py speedometer --sample --against HEAD --suites TodoMVC-jQuery --iterations 10`，`HEAD` 是 `b66446a3`，兩個版本輪流各三輪：
+
+| | 改之前 | 改之後 | 中位數 |
+| --- | --- | --- | ---: |
+| `collection_item` 底下的指令 | 403、393、408 | 349、370、354 | −12.2% |
+| `collection_item` 底下的 cycle | 95、99、103 | 110、81、74 | −18.2% |
+| `collection_matches` 底下的 cycle | 14、1、13 | 0、0、0 | |
+| indexed getter 底下的指令 | 1687、1686、1649 | 1621、1607、1593 | −4.7% |
+| indexed getter 底下的 cycle | 413、446、448 | 412、384、417 | −7.6% |
+| 整個 suite 的指令 | 14754（14685–14765） | 14594（14543–14688） | −1.1% |
+| 整個 suite 的 cycle | 4129（4103–4182） | 4036（4008–4125） | −2.3% |
+
+指令的下降兩邊不重疊（走訪底下少約 50 個樣本）；cycle 的三輪互相重疊（改之後有一輪 110），只能說沒有變慢。`tree_walk` 還是一次呼叫（59 → 55 個指令的樣本），沒有被 inline。
+
+#### 清單（「已決定的事項」7：照 Blink）
+
+做了什麼：
+
+- `HtmlCollection` 的游標（`cached`、`cached_index`）換成 `items: Member<HeapVector<Node>>`。第一次問任何一個元素或長度時（`collection_items` → `find_collection_items`）在一個迴圈裡（`walk_elements`）走完、每個元素放進清單，記下長度和當時的變動次數；之後 `collection_item` 是清單的索引，`collection_length` 是存的長度。變動次數不一樣時下一次問重新走（沒有元素的不建清單，長度 0 也記著）。
+- 拿掉的：`collection_next`、`collection_previous`、`fresh_index_cache`，和 `collection_item` 裡挑最近一端、往前往回走的那段。`collection_walk`（`namedItem` 等）用同一個 `walk_elements`。
+- `.item(i)` 和 `[i]` 走同一條路，都會建清單。Blink 的 `.item(i)` 不問長度、用游標；這裡只留一種機制。
+- `getElementsByName` 的 live `NodeList` 的 `length` 和 `[i]` 改用它的 collection 的（原本每次從頭走）。
+- 順手修的錯（改之前就有）：root 沒有 parent、被 adopt 到另一種文件（HTML ↔ XML）時，collection 存的結果沒有過期（照名字比的在兩種文件裡大小寫的規則不同）。`adopt` 現在算一次變動；測試 `a_collection_follows_its_roots_adoption` 在沒有這一行時失敗。
+- 1b 留下的失敗測試：`dom_js` 的 `document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents` 還照 `parseHTMLUnsafe()` 的舊預期（opaque）。1b 補那一項之後沒有重跑整個 `dom_js`，commit `b66446a3` 上它是失敗的。WPT 的 `domparsing/parsed-document-origin.window.js` 明寫要繼承建立者的 origin，測試的預期和註解改對了。
+
+知道而接受的代價（記在 `docs/limitations.md`）：只拿第一個的 `[0]` 走完整個 collection；過期的清單把裡面的元素留到下一次問或 collection 被回收（Blink 在變動當下清）。
+
+測試（`crates/dom/tests/it/collection.rs`）：`a_collection_is_found_in_one_walk`（第一個元素就走完 250 個節點、之後不再走；變動後再一次；沒有元素的只走一次；`getElementsByName` 的清單用 collection 的）、`a_collection_keeps_its_list_through_other_changes_and_back`（改無關的屬性清單還在；從最後一個開始、往回讀都不再走；`children` 只走子節點）、`a_collection_follows_its_roots_adoption`。
+
+Mutation test（`mutants.toml` 的「2:」後七條，同一個測試指令），七條都抓到：
+
+| 弄壞什麼 | 結果 |
+| --- | --- |
+| 變動之後清單照舊留著 | 抓到 |
+| 每次問都重新走 | 抓到 |
+| 不記清單是哪個變動次數的 | 抓到 |
+| root 被 adopt 到別的文件不算變動 | 抓到 |
+| `getElementsByName` 的清單沒有元素 | 抓到 |
+| `getElementsByName` 的清單問長度時每次都走 | 抓到 |
+| `children` 的 collection 走每個子孫 | 抓到 |
+
+WPT：`python3 scripts/test.py wpt dom/collections dom/nodes html/semantics/forms/the-form-element html/semantics/tabular-data`，477 個測試、15524 個 subtest，0 個預期以外。
+
+量測（同上的指令，`HEAD` 是 `b66446a3`，所以包含小修；兩個版本輪流各三輪）：
+
+| TodoMVC-jQuery | 改之前 | 改之後 | 中位數 |
+| --- | --- | --- | ---: |
+| `collection_item` 底下的 cycle | 84、126、91 | 78、73、58 | −19.8% |
+| `collection_item` 底下的指令 | 404、439、417 | 350、330、321 | −20.9% |
+| indexed getter 底下的 cycle | 446、462、446 | 405、380、389 | −12.8% |
+| indexed getter 底下的指令 | 1772、1727、1687 | 1609、1604、1621 | −6.8% |
+| 整個 suite 的 cycle | 4102（4086–4105） | 4084（4047–4169） | −0.4% |
+| 整個 suite 的指令 | 14705（14643–14725） | 14682（14616–14779） | −0.2% |
+
+走訪和 indexed getter 底下兩邊的範圍不重疊；整個 suite 在雜訊裡。走訪每輪約 100 → 約 70 個 cycle 的樣本（Chromium 換成同樣的單位約 44），比開始時估的上限（少約 60）少一半。剩下的 70 個（三輪合計除以三）：
+
+| | cycle | 指令 |
+| --- | ---: | ---: |
+| 走樹的迴圈（`find_collection_items`、`walk_elements`） | 24 | 110 |
+| 把元素放進清單（`HeapVector::push`，每個元素一次呼叫、過 write barrier、長大時整份複製） | 18 | 107 |
+| 每次 `[i]` 的索引（`collection_item`、`collection_items`：算變動次數、比、取清單、取元素） | 21 | 105 |
+
+改之前是 `collection_next` 44、`collection_item` 33、`tree_walk` 11、`collection_matches` 10。走樹本身從 65 降到 24（比 Chromium 的少）；多出來的是放進清單和每次索引的固定成本。
+
+TodoMVC-Backbone（另一個用到 collection 的 suite：照 class 的 collection 問 `length`；同樣的指令換 suite）：
+
+| TodoMVC-Backbone | 改之前 | 改之後 |
+| --- | --- | --- |
+| collection 的函式底下的 cycle | 6、8、4 | 8、10、10 |
+| collection 的函式底下的指令 | 21、15、20 | 16、12、14 |
+| 整個 suite 的 cycle | 1025（979–1061） | 1048（1028–1079） |
+| 整個 suite 的指令 | 1750（1746–1751） | 1736（1732–1744） |
+
+這裡 collection 只有個位數的樣本，改之前改之後分不出來；整個 suite 的 cycle 兩邊重疊。20 個 suite 裡其他 18 個的取樣沒有 collection 的樣本。
+
+跑過的檢查：`cargo test --workspace`（6542 個通過、0 個失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項。

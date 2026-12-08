@@ -276,6 +276,10 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(children) = list.children.get(self.gc) {
             return self.child_list_length(children.into_ref());
         }
+        // `getElementsByName`'s: its collection's, which keeps its list.
+        if let Some(collection) = list.collection.get(self.gc) {
+            return self.collection_length(collection);
+        }
         let mut count = 0u32;
         if self.for_each_found(list, |_| {
             count = count.saturating_add(1);
@@ -293,6 +297,9 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn node_list_item(&self, list: Gc<'gc, NodeList>, index: u32) -> Option<NodeRef<'gc>> {
         if let Some(children) = list.children.get(self.gc) {
             return self.child_list_item(children.into_ref(), index);
+        }
+        if let Some(collection) = list.collection.get(self.gc) {
+            return self.collection_item(collection, index);
         }
         let (mut left, mut item) = (index, None);
         if self.for_each_found(list, |node| match left.checked_sub(1) {
@@ -665,10 +672,6 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if let Some(element) = list.labeled.get(self.gc) {
             self.for_each_label(element, f);
-            return true;
-        }
-        if let Some(collection) = list.collection.get(self.gc) {
-            self.collection_walk(collection, f);
             return true;
         }
         false

@@ -46,25 +46,41 @@ machopo 照類別：V8 API 81、DOM 70、bindings 69、GC 29。Chromium：JS 80�
 | getter 的外殼 | 約 45（`info_indexed_trampoline`） | 約 25（`CallIndexedGetter` 14、`V8SetReturnValue` 8……） |
 | 走訪 | 約 63（`collection_next` 25、`tree_walk` 12、`collection_item` 10、`node_list_length` 6、`node_list_item` 5、`collection_matches` 5） | 約 22（`Traversal::Next` 10、`TraverseForwardToOffset` 5、`RootNode` 4、`TraverseToFirst` 2、`NodeCount` 1） |
 
-jQuery 換掉內容前用 `getElementsByTagName('*')` 取出舊的元素清理：`jQuery.merge` 先讀一次 `length`，再逐一 `[i]`。
+jQuery 換掉內容前用 `getElementsByTagName('*')` 取出舊的元素清理。Speedometer 的 TodoMVC-jQuery 用的是 jQuery 3.6.4，熱路徑是 `.html(value)`：`cleanData(getAll(elem, false))`。`getAll` 的第二個參數是 `false` 時直接回 live collection（不經過 `merge`），`cleanData` 的迴圈是 `for (; (elem = elems[i]) !== undefined; i++)`：**只用 `[i]`，從不問 `length`**。
 
 #### 走訪多在哪裡
 
-一個有 n 個元素的 collection，`length` 之後逐一 `[i]`：
+2026-12-08 第 2 段開始時重新看。先前這裡寫「jQuery 先問 `length`、之後逐一 `[i]`，machopo 走 2n 步」，是照程式推的，不對：machopo 的取樣裡 `collection_length` 底下沒有樣本，`collection_next` 全部在 `collection_item` 底下。實際是：
 
-| | machopo | Blink |
-| --- | --- | --- |
-| `length` | 走 n 步，只記個數 | 走 n 步，同時把每個元素放進陣列 |
-| 每次 `[i]` | 準備走訪的描述（`tree_walk`：root、root 的文件、是不是 HTML 文件、quirks mode、種類）→ 算版本號和存的比（`fresh_index_cache`）→ 讀長度、上一個位置和它的 index → 從上一個位置走一步（`following_within`、是不是元素、照種類分派比對）→ 把新的位置寫回 collection（GC 的指標，過 write barrier）和 index | 陣列有效就取 `cached_list_[i]` |
-| 走樹的步數合計 | 2n | n |
+- **machopo**：n 次 `[i]`，每次進來各做一遍：建走訪的描述（`tree_walk`，一次呼叫）→ 比版本號（`fresh_index_cache`）→ 從上一個位置走一步（`collection_next`，一次呼叫；每個節點再呼叫一次 `collection_matches`）→ 把新的位置寫回（GC 的指標，過 write barrier）。
+- **Blink**：產生出來的 indexed getter 每次先問 `length()` 做範圍檢查（`if (index >= blink_receiver->length()) return;`）。第一次的 `length()` 進 `CollectionItemsCache::NodeCount`，在**一個迴圈**裡把整個 collection 走完、每個元素放進陣列（`cached_list_`）；之後每次 `[i]` 是長度的比較加陣列的索引。Chromium 的樣本裡走樹的全部在 `IndexedPropertyGetterCallback` → `NodeCount` → `TraverseForwardToOffset` 底下。所以 JS 沒有問 `length`，Blink 的陣列還是建了。
 
-樣本（HTMLCollection 的 52 個）：
+Blink 這一點用三種方式確認過（2026-12-08）：
 
-- 走樹：`collection_next` 25 加 `collection_matches` 5，共 30，是 2n 步；Blink 的 n 步是 17（`Traversal::Next` 10、`TraverseForwardToOffset` 5、`TraverseToFirst` 2）。每一步的成本相近，多的是第二遍。
-- 每次 `[i]` 的準備：`tree_walk` 12 加 `collection_item` 10，共 22；Blink 是 5（`RootNode` 4、`NodeCount` 1），其餘 inline 在 getter 裡。
-- 另外 11 個是 `NodeList`（`node_list_length` 6、`node_list_item` 5），還沒有照呼叫者拆。
+1. 原始碼：`bindings/scripts/bind_gen/interface.py` 產生 indexed getter 的那段是 `CxxUnlikelyIfNode(cond="${index} >= ${blink_receiver}->length()", …)`；`html_collection.h` 的 `length()` 是 `collection_items_cache_.NodeCount(*this)`、`item()` 是 `NodeAt`；`collection_items_cache.h` 的 `NodeCount` 是 `while (current_node) { cached_list_.push_back(current_node); … }`。
+2. 取樣的堆疊：如上。
+3. 在 Fedora 的 Chromium 158 上跑一頁（`getElementsByTagName('*')`，每次先增刪一個子節點讓快取失效，再做一件事，各 300 次的平均）：
 
-`getElementsByTagName('*')` 每個元素都符合，`tree_walk` 查的是不是 HTML 文件和 quirks mode 都用不到。
+| 元素個數 | `c[0]` | `c.item(0)` | `c.length` |
+| ---: | ---: | ---: | ---: |
+| 1000 | 9.0 µs | 1.0 µs | 8.0 µs |
+| 10000 | 74.3 µs | 1.0 µs | 79.7 µs |
+| 100000 | 620.7 µs | 0.7 µs | 577.7 µs |
+
+`c[0]` 的時間跟著 collection 的大小走、和 `c.length` 一樣；`c.item(0)`（不經過範圍檢查）不變。這也是 Blink 這個做法的代價：只拿第一個的 `[0]` 會走完整個 collection。
+
+步數兩邊都是 n；差在 machopo 把同一遍拆成 n 次各自進出，Blink 是一個迴圈。20 個 suite 那次（5 個 iteration）TodoMVC-jQuery 的 indexed getter 底下，只算走訪：
+
+| | cycle 的樣本 | 指令的樣本 |
+| --- | ---: | ---: |
+| machopo（`collection_next` 25／108、`collection_item` 10／38、`tree_walk` 12／19、`collection_matches` 5／12、`fresh_index_cache` 1／2） | 53 | 179 |
+| Chromium（`Traversal::Next` 的 template 實例 10／49＋內層 9、`TraverseForwardToOffset` 5／19、`NodeCount` 1／16、`NextAncestorSibling` 0／16、`RootNode` 4／12、`IsMatch` 1／9） | 21 | 約 130 |
+
+machopo 多執行約四成的指令（每次 `[i]` 四到五次呼叫的進出、每次重建的描述、每次寫回位置），而且同樣的指令數花的 cycle 也比較多（每個 cycle 約 3.4 個指令對約 6 個）：Blink 的迴圈很短、分支好預測；machopo 的每一步之間隔著回到 V8、建一個 wrapper。逐指令看 machopo 的三個函式沒有單一的熱點，樣本分散在函式的進出和節點的載入上。10 個 iteration 的單位（第 2 段用的）machopo 約 108。
+
+`getElementsByTagName('*')` 每個元素都符合：`tree_walk` 查的是不是 HTML 文件和 quirks mode 都用不到，每一步的比對也不必呼叫。
+
+另外 `NodeList` 的 11 個（`node_list_length`、`node_list_item`）都在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，是 `querySelectorAll` 回的靜態清單（已經是陣列的索引），沒有可以拿掉的。
 
 ### `querySelector`
 

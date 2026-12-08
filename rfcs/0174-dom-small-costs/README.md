@@ -79,11 +79,11 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 - 每次 `item` 或 `length` 都先建一份走訪的描述（`tree_walk`）：查 root 的文件、是不是 HTML 文件、是不是 quirks mode。多數種類的 collection（`getElementsByTagName('*')`、`children`、`forms`……）用不到後兩樣。
 - 每走一步在所有種類之間分派一次（`collection_matches`）。
-- Blink、WebKit 和 Gecko 都在第一次問 `length` 時把整個集合存成陣列，之後 `item(i)` 是陣列的索引；machopo 沒有這一層。jQuery 清理舊元素時正是先問 `length` 再逐一 `[i]`。
+- Blink、WebKit 和 Gecko 都把走到的元素存成陣列，之後 `item(i)` 是陣列的索引；machopo 沒有這一層。jQuery 清理舊元素時只用 `[i]`、不問 `length`，但 Blink 的 indexed getter 自己每次先問 `length()` 做範圍檢查，第一次就在一個迴圈裡走完、建好陣列。
 
-把走訪的 63 個樣本拆開（`details.md` 的「走訪多在哪裡」）：樹走了兩遍（`length` 一遍、逐一 `[i]` 再一遍，每一步的成本和 Blink 相近）約多 15；每次 `[i]` 固定的準備約 22 對 5；其餘 11 在 `NodeList`。
+把走訪的樣本拆開（`details.md` 的「走訪多在哪裡」，2026-12-08 第 2 段開始時改寫）：兩邊都走 n 步；machopo 把這一遍拆成 n 次 `[i]` 各自進出（每次重建描述、比版本號、四到五次呼叫、寫回位置），Blink 是一個迴圈。只算走訪，cycle 的樣本 53 對 21、指令 179 對約 130；另外 11 個在 `NodeList`，是 `querySelectorAll` 的靜態清單，沒有可以拿掉的。
 
-2026-12-08 的看法：做陣列那一層。它一次拿掉前兩塊（`[i]` 命中時不走樹、也不用準備走訪的描述），三家都有；失效沿用現在照版本號清快取的檢查，不多一套機制。代價是每個問過 `length` 的 collection 多留一個陣列到下一次變動。
+做法（「已決定的事項」7）：照 Blink，第一次 `[i]` 或 `length` 就整個走完、存成陣列。失效沿用現在照版本號清快取的檢查。
 
 ### 3. `querySelector` 每個元素的成本
 
@@ -167,10 +167,17 @@ WebKit 和 Gecko：
 
 6. **1b 留著，和改之前結果不同的七種情況都照新的**（`progress.md` 的「1b（2026-12-08，Linux x86-64）」）：對照的表格式測試改完一字不改地通過；初始 `about:blank` 的 window 沿不沿用的兩種情況照 HTML 的 same origin-domain，和 Blink 的 `ShouldReuseDOMWindow` 一致（子 frame 被別的 origin 的文件導覽到 `about:blank` 時建新的 window；popup 被同源的 opener 導覽過去時沿用）。不選「把建好之後換 token 的那一步加回來」維持原樣：舊的做法會讓新文件拿到舊 origin 放過東西的 window。
 
+2026-12-08（第 2 段開始時）：
+
+7. **collection 照 Blink 做陣列**：第一次 `[i]` 或 `length` 就在一個迴圈裡把整個 collection 走完、存成陣列，之後是陣列的索引。Blink 這樣做用原始碼、取樣的堆疊和在 Chromium 上實際跑三種方式確認過（`details.md` 的「走訪多在哪裡」）。不選只存走到的前段（Gecko 的方向）：那是沒有量過、也沒有哪一家照著做的設計，這份 RFC 到這裡已經有幾次照推論提的看法被量測推翻，選確認過的做法。不選不做：差距在「n 次各自進出」對「一個迴圈」，小修只拿掉一小塊。代價（知道而接受）：只拿第一個的 `[0]` 會走完整個 collection，和 Chrome 一樣。
+
+2026-12-08（第 2 段量完）：
+
+8. **第 2 段留著，不往「只存前段」走**：走訪底下的 cycle 和指令都降約兩成、範圍不重疊（`progress.md` 的「2（2026-12-08，Linux x86-64）」），整個 suite 看不出來；留，因為比原本少一種機制（游標和往回走的程式拿掉了），還帶兩個修正。不做只存前段的做法：它相對現在的好處只在「只拿前幾個」的用法，Speedometer 沒有 suite 這樣用、量不到；剩下的差距在把元素放進清單和每次取出來的成本，它不會改善。放進清單的成本要動 elise 才省得掉，不追。
+
 ## 待決定
 
-1. **第 2 段要不要做陣列**（那一段開始時定）。2026-12-08 的看法：做。
-2. **第 5 段的 `unsafe` 規則**：到那一段再問。
+1. **第 5 段的 `unsafe` 規則**：到那一段再問。
 
 ## 之後的可能
 

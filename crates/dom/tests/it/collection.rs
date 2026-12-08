@@ -103,6 +103,29 @@ fn an_xml_documents_collection_compares_as_given() {
     });
 }
 
+/// A collection's list is of its root's document: a root adopted into a
+/// document of another kind, its children the same, is matched anew.
+#[test]
+fn a_collection_follows_its_roots_adoption() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let html = cx.create_document(true);
+        let xml = cx.create_document(false);
+        let root = cx.create_element(html, QualName::html("root"));
+        let upper = cx.create_element(html, QualName::html("A"));
+        cx.append_child(root, upper).unwrap();
+        // In an HTML document an HTML element is asked for lowercased.
+        let collection = cx.elements_by_tag_name(root, "A");
+        assert_eq!(cx.collection_length(collection), 0);
+        cx.adopt_node(root, xml);
+        assert_eq!(cx.collection_length(collection), 1);
+        assert!(elise::Gc::ptr_eq(
+            cx.collection_item(collection, 0).unwrap(),
+            upper
+        ));
+    });
+}
+
 /// `namedItem`: the first element whose `id` is the key, or an HTML
 /// element whose `name` is; none for the empty key.
 #[test]
@@ -167,12 +190,13 @@ fn a_collection_keeps_its_root() {
     dom.mutate(|cx| assert_eq!(cx.collection_length(collection.get(cx.gc)), 1));
 }
 
-/// Going through a collection in order (jQuery's `cleanData` reads
-/// `getElementsByTagName("*")[i]` until it runs out) looks at each node
-/// once, not at those before it again; its length is known then, counted
-/// with no walk, and an index past it found with none.
+/// Going through a collection (jQuery's `cleanData` reads
+/// `getElementsByTagName("*")[i]` until it runs out) walks its root's
+/// subtree once, the first time an element is asked for: the others, its
+/// length and an index past it are found with no walk, until a change;
+/// then one walk again. A collection with no element is walked once too.
 #[test]
-fn a_collection_walked_in_order_takes_a_step_an_element() {
+fn a_collection_is_found_in_one_walk() {
     let steps = || dom::collection_steps_for_testing();
     if steps().is_none() {
         // Counted in debug builds only.
@@ -195,38 +219,56 @@ fn a_collection_walked_in_order_takes_a_step_an_element() {
         }
         let items = cx.elements_by_tag_name(root, "li");
         let before = steps().unwrap();
+        assert!(cx.collection_item(items, 0).is_some());
+        assert_eq!(steps().unwrap() - before, 250, "each node once");
         let mut index = 0;
         while cx.collection_item(items, index).is_some() {
             index += 1;
         }
         assert_eq!(index, 100);
-        assert_eq!(steps().unwrap() - before, 250, "each node once");
-        let before = steps().unwrap();
         assert_eq!(cx.collection_length(items), 100);
         assert!(cx.collection_item(items, 120).is_none());
-        assert_eq!(steps().unwrap() - before, 0);
-        // The length counted from the last one found, after a change.
+        assert_eq!(steps().unwrap() - before, 250, "no node again");
+        // After a change, one walk again, whichever is asked first.
         cx.append_child(root, cx.create_element(document, QualName::html("li")))
             .unwrap();
-        assert!(cx.collection_item(items, 99).is_some());
         let before = steps().unwrap();
         assert_eq!(cx.collection_length(items), 101);
-        assert_eq!(
-            steps().unwrap() - before,
-            52,
-            "the last `b`, the spans, the new one"
-        );
+        assert!(cx.collection_item(items, 100).is_some());
+        assert!(cx.collection_item(items, 101).is_none());
+        assert_eq!(steps().unwrap() - before, 251);
+
+        // None found: known too.
+        let none = cx.elements_by_tag_name(root, "none");
+        let before = steps().unwrap();
+        assert!(cx.collection_item(none, 0).is_none());
+        assert_eq!(cx.collection_length(none), 0);
+        assert!(cx.collection_item(none, 0).is_none());
+        assert_eq!(steps().unwrap() - before, 251);
+
+        // `getElementsByName`'s list is its collection's.
+        let last = cx.collection_item(items, 100).unwrap();
+        cx.set_attribute(last, "name", "n");
+        let named = cx.elements_by_name_list(document, "n");
+        cx.append_child(document, root).unwrap();
+        let before = steps().unwrap();
+        assert_eq!(cx.node_list_length(named), 1);
+        assert!(elise::Gc::ptr_eq(
+            cx.node_list_item(named, 0).unwrap(),
+            last
+        ));
+        assert!(cx.node_list_item(named, 1).is_none());
+        assert_eq!(steps().unwrap() - before, 252, "the root and its 251");
     });
 }
 
 /// Changing the attributes of a collection's elements while going
-/// through it (`items[i].className = …`) keeps its place when its kind
-/// doesn't match by them: a step an element still, its length still
-/// known. Going back through one is a step an element too: from its last
-/// once its length is counted, then from the one before; a children's
-/// collection back by its children alone.
+/// through it (`items[i].className = …`) keeps its list when its kind
+/// doesn't match by them: no walk again, its length still known. Going
+/// back through one is no walk either once it is found; a children's
+/// collection is found by its root's children alone.
 #[test]
-fn a_collection_keeps_its_place_through_other_changes_and_back() {
+fn a_collection_keeps_its_list_through_other_changes_and_back() {
     let steps = || dom::collection_steps_for_testing();
     if steps().is_none() {
         // Counted in debug builds only.
@@ -260,9 +302,8 @@ fn a_collection_keeps_its_place_through_other_changes_and_back() {
         }
         assert_eq!(index, 100);
         assert_eq!(steps().unwrap() - before, 250, "each node once");
-        let before = steps().unwrap();
         assert_eq!(cx.collection_length(items), 100);
-        assert_eq!(steps().unwrap() - before, 0, "the length known");
+        assert_eq!(steps().unwrap() - before, 250, "the list kept");
         // A collection by class keeps its length through another
         // attribute's change.
         let done = cx.elements_by_class_name(root, "done");
@@ -273,10 +314,11 @@ fn a_collection_keeps_its_place_through_other_changes_and_back() {
         assert_eq!(cx.collection_length(done), 100);
         assert_eq!(steps().unwrap() - before, 0, "a title isn't a class");
 
-        // Back: another collection of the same elements, its length
-        // counted, then from its last.
+        // Back: another collection of the same elements, from its last.
         let back = cx.elements_by_tag_name(root, "LI");
-        assert_eq!(cx.collection_length(back), 100);
+        let before = steps().unwrap();
+        assert!(cx.collection_item(back, 99).is_some());
+        assert_eq!(steps().unwrap() - before, 250, "found by its last");
         let forward: Vec<_> = (0..100)
             .map(|index| cx.collection_item(items, index).unwrap())
             .collect();
@@ -285,13 +327,13 @@ fn a_collection_keeps_its_place_through_other_changes_and_back() {
             let item = cx.collection_item(back, index).unwrap();
             assert!(elise::Gc::ptr_eq(item, forward[index as usize]), "{index}");
         }
-        // The spans and the last `b` to the last, then a `b` and an `li`
-        // each; the first two from the root.
-        assert_eq!(steps().unwrap() - before, 250, "each node once");
+        assert_eq!(steps().unwrap() - before, 0, "its list kept");
 
-        // A children's collection goes back by the root's children.
+        // A children's collection is found by the root's children.
         let children = cx.children_collection(root);
+        let before = steps().unwrap();
         assert_eq!(cx.collection_length(children), 150);
+        assert_eq!(steps().unwrap() - before, 150, "no `b`");
         let before = steps().unwrap();
         for index in (0..150).rev() {
             let child = cx.collection_item(children, index).unwrap();
@@ -303,7 +345,8 @@ fn a_collection_keeps_its_place_through_other_changes_and_back() {
             };
             assert!(elise::Gc::ptr_eq(child, expected), "{index}");
         }
-        assert!(steps().unwrap() - before >= 150);
+        // The spans' collection alone is walked in the loop: once.
+        assert_eq!(steps().unwrap() - before, 250);
     });
 }
 

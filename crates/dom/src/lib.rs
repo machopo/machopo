@@ -2807,6 +2807,9 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         self.adopt_tree(node, old, document);
+        // A collection rooted in the tree matches by its document's kind
+        // and mode: its list is of the old one's.
+        self.collections_children_changed();
         if self.has_seen_live() {
             self.live_adopted(old, document);
         }

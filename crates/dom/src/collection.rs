@@ -3,9 +3,10 @@
 //! `HTMLCollection::kNodeChildren`): its root and what it matches
 //! (`getElementsByTagName`'s qualified name, `getElementsByClassName`'s
 //! classes, or the root's element children, `children`), its elements
-//! found by walking the root's descendants (children) in tree order,
-//! from the last one found while no change that could change them was made
-//! (Blink's `CollectionIndexCache`, cleared by kind as its
+//! found by walking the root's descendants (children) in tree order, all
+//! of them in one walk the first time one or its length is asked for, and
+//! kept as a list while no change that could change them was made
+//! (Blink's `CollectionItemsCache`, cleared by kind as its
 //! `NodeListInvalidationType` says). A form's `elements` (HTML's
 //! `HTMLFormControlsCollection`, Blink's) is the form's list of them
 //! (`form`), which the form keeps; a fieldset's, its listed descendants.
@@ -107,15 +108,18 @@ pub struct HtmlCollection {
     /// By class: its own object (a list has a finalizer: the others, most,
     /// have none).
     classes: Member<ClassList>,
-    /// Blink's `CollectionIndexCache`, of a kind found by walking the tree
-    /// (`walks_tree`): the element last found and its index, and the
-    /// length once counted (`UNKNOWN` before), while the changes its kind
-    /// is cleared by number `version` (`Cx::collection_version`: any
-    /// insertion or removal, and the attributes the kind matches by), so
-    /// that going through it in order, or back, is a step an element, not
-    /// a walk from the first each time.
-    cached: Member<Node>,
-    cached_index: Cell<u32>,
+    /// Blink's `CollectionItemsCache`, of a kind found by walking the tree
+    /// (`walks_tree`): its elements in tree order (none while it has
+    /// none) and how many (`UNKNOWN` before the walk), found in one walk
+    /// the first time one or the length is asked for (Blink's indexed
+    /// getter asks the length first, which fills its list), while the
+    /// changes its kind is cleared by number `version`
+    /// (`Cx::collection_version`: any insertion or removal, and the
+    /// attributes the kind matches by), so that going through it is an
+    /// index each, not a walk each. Blink clears its list as the change
+    /// is made; here the next ask finds it stale, and until then (or
+    /// until the collection dies) the list keeps the elements it has.
+    items: Member<HeapVector<Node>>,
     length: Cell<u32>,
     version: Cell<u64>,
     wrapper: JsEdge,
@@ -142,7 +146,7 @@ const NAMED_SLOTS: usize = 8;
 /// `HtmlCollection::length` not counted yet.
 const UNKNOWN: u32 = u32::MAX;
 
-/// The counts of the DOM's changes that clear collections' index caches,
+/// The counts of the DOM's changes that clear collections' lists,
 /// by what they can change in one (Blink's `NodeListInvalidationType`):
 /// any insertion or removal clears every collection's; an attribute's
 /// change only those of the kinds matching by it (a tag's collection none:
@@ -166,14 +170,14 @@ fn count_change(count: &Cell<u64>) {
 
 thread_local! {
     /// How many nodes collections' walks in tree order looked at
-    /// (`Cx::collection_next`), on this thread. Counted in debug builds
+    /// (`Cx::walk_elements`), on this thread. Counted in debug builds
     /// only.
     static COLLECTION_STEPS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many nodes, on this thread, the walks of collections in tree order
-/// looked at: what tells a walk through a collection in order takes a step
-/// an element, not one from the first each time. `None` in release builds.
+/// looked at: what tells going through a collection walks its root's
+/// subtree once, not again for each element. `None` in release builds.
 /// For tests.
 pub fn collection_steps_for_testing() -> Option<u64> {
     cfg!(debug_assertions).then(|| COLLECTION_STEPS.get())
@@ -183,6 +187,11 @@ pub fn collection_steps_for_testing() -> Option<u64> {
 struct TreeWalk<'gc> {
     collection: &'gc HtmlCollection,
     root: NodeRef<'gc>,
+    /// Every element the walk comes to is one of the collection's (`*`,
+    /// `children`, `document.all`): none is matched.
+    every: bool,
+    /// Whether the root's document is an HTML one, in quirks mode: read
+    /// for the kinds that match by them (a name's and classes') only.
     html: bool,
     quirks: bool,
     children: bool,
@@ -190,7 +199,7 @@ struct TreeWalk<'gc> {
 
 /// Whether a collection of `kind` is found by walking its root's
 /// descendants (or children) in tree order, matching each
-/// (`collection_matches`): the kinds its index cache keeps a place in.
+/// (`collection_matches`): the kinds that keep a list of their elements.
 /// The others walk lists of their own (a form's, a select's, a table's).
 fn walks_tree(kind: u8) -> bool {
     !matches!(
@@ -225,7 +234,7 @@ impl<'gc> Cx<'_, 'gc> {
         count_change(&self.changes.collections.classes);
     }
 
-    /// The number of the changes a collection of `kind`'s index cache is
+    /// The number of the changes a collection of `kind`'s list is
     /// cleared by, so far: their counts summed, each only grows, so the
     /// sum changes with any of them.
     fn collection_version(&self, kind: u8) -> u64 {
@@ -279,8 +288,7 @@ impl<'gc> Cx<'_, 'gc> {
                 lower_prefix: Cell::new(lower_prefix),
                 lower_local: Cell::new(lower_local),
                 classes: None,
-                cached: None,
-                cached_index: Cell::new(0),
+                items: None,
                 length: Cell::new(UNKNOWN),
                 version: Cell::new(0),
                 wrapper: (),
@@ -554,8 +562,7 @@ impl<'gc> Cx<'_, 'gc> {
                 lower_prefix: Cell::new(names::NONE),
                 lower_local: Cell::new(names::NONE),
                 classes,
-                cached: None,
-                cached_index: Cell::new(0),
+                items: None,
                 length: Cell::new(UNKNOWN),
                 version: Cell::new(0),
                 wrapper: (),
@@ -573,7 +580,9 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Whether `element` is one of `collection`'s (`html`: its root's
-    /// document is an HTML one; `quirks`: in quirks mode).
+    /// document is an HTML one; `quirks`: in quirks mode; each as
+    /// `tree_walk` read it for the kind). Not asked of a kind every
+    /// element is one of (`TreeWalk::every`).
     #[inline]
     fn collection_matches(
         &self,
@@ -765,120 +774,105 @@ impl<'gc> Cx<'_, 'gc> {
             }
             _ => {}
         }
-        let walk = self.tree_walk(collection);
-        let mut at = self.collection_next(&walk, None);
-        while let Some(element) = at {
-            if !found(element) {
-                return;
-            }
-            at = self.collection_next(&walk, Some(element));
-        }
+        self.walk_elements(&self.tree_walk(collection), found);
     }
 
     /// How a collection of a kind that `walks_tree` walks its root's
-    /// subtree: its root, its document's mode, whether only the root's
-    /// children.
+    /// subtree: its root, what of its document's mode its kind matches by,
+    /// whether only the root's children. Made at each ask (the root's
+    /// document changes as it is adopted), so only what the kind reads.
+    #[inline]
     fn tree_walk(&self, collection: Gc<'gc, HtmlCollection>) -> TreeWalk<'gc> {
         let root = collection.root.get(self.gc).expect("a collection's root");
-        let document = self.document_of(root);
         let collection = collection.into_ref();
+        let kind = collection.kind.get();
+        let every = match kind {
+            BY_TAG => collection.all.get(),
+            CHILDREN | ALL => true,
+            _ => false,
+        };
+        let (html, quirks) = match kind {
+            BY_TAG if !every => (self.is_html_document(self.document_of(root)), false),
+            BY_CLASS => (
+                false,
+                self.quirks_mode(self.document_of(root)) == QuirksMode::Quirks,
+            ),
+            _ => (false, false),
+        };
         TreeWalk {
             collection,
             root,
-            html: self.is_html_document(document),
-            quirks: self.quirks_mode(document) == QuirksMode::Quirks,
-            children: matches!(
-                collection.kind.get(),
-                CHILDREN | TABLE_BODIES | SECTION_ROWS | ROW_CELLS
-            ),
+            every,
+            html,
+            quirks,
+            children: matches!(kind, CHILDREN | TABLE_BODIES | SECTION_ROWS | ROW_CELLS),
         }
     }
 
-    /// The collection's first element in tree order after `after`, or its
-    /// first if none.
-    fn collection_next(
-        &self,
-        walk: &TreeWalk<'gc>,
-        after: Option<NodeRef<'gc>>,
-    ) -> Option<NodeRef<'gc>> {
-        let step = |node| {
-            if walk.children {
+    /// A walk's elements in tree order, each given to `found` until it
+    /// says stop (`false`): one loop over the root's descendants (or
+    /// children).
+    #[inline]
+    fn walk_elements(&self, walk: &TreeWalk<'gc>, mut found: impl FnMut(NodeRef<'gc>) -> bool) {
+        let mut at = self.first_child(walk.root);
+        while let Some(node) = at {
+            if cfg!(debug_assertions) {
+                COLLECTION_STEPS.set(COLLECTION_STEPS.get().wrapping_add(1));
+            }
+            if self.kind(node) == NodeKind::Element
+                && (walk.every
+                    || self.collection_matches(walk.collection, node, walk.html, walk.quirks))
+                && !found(node)
+            {
+                return;
+            }
+            at = if walk.children {
                 self.next_sibling(node)
             } else {
                 self.following_within(node, walk.root)
-            }
-        };
-        let mut at = match after {
-            Some(node) => step(node),
-            None => self.first_child(walk.root),
-        };
-        while let Some(node) = at {
-            if cfg!(debug_assertions) {
-                COLLECTION_STEPS.set(COLLECTION_STEPS.get().wrapping_add(1));
-            }
-            if self.kind(node) == NodeKind::Element
-                && self.collection_matches(walk.collection, node, walk.html, walk.quirks)
-            {
-                return Some(node);
-            }
-            at = step(node);
+            };
         }
-        None
     }
 
-    /// The collection's last element in tree order before `before`, or its
-    /// last if none.
-    fn collection_previous(
+    /// The list of `collection`'s elements (of a kind that `walks_tree`),
+    /// none if it has none: the one kept, or, if a change that could
+    /// change them was made since (or none is kept yet), found anew.
+    #[inline]
+    fn collection_items(
         &self,
-        walk: &TreeWalk<'gc>,
-        before: Option<NodeRef<'gc>>,
-    ) -> Option<NodeRef<'gc>> {
-        let last_within = |mut node: NodeRef<'gc>| {
-            while let Some(last) = self.last_child(node) {
-                node = last;
-            }
-            node
-        };
-        let step = |node: NodeRef<'gc>| {
-            if walk.children {
-                return self.previous_sibling(node);
-            }
-            match self.previous_sibling(node) {
-                Some(previous) => Some(last_within(previous)),
-                None => self
-                    .parent(node)
-                    .filter(|&parent| !Gc::ptr_eq(parent, walk.root)),
-            }
-        };
-        let mut at = match before {
-            Some(node) => step(node),
-            None if walk.children => self.last_child(walk.root),
-            None => self.last_child(walk.root).map(last_within),
-        };
-        while let Some(node) = at {
-            if cfg!(debug_assertions) {
-                COLLECTION_STEPS.set(COLLECTION_STEPS.get().wrapping_add(1));
-            }
-            if self.kind(node) == NodeKind::Element
-                && self.collection_matches(walk.collection, node, walk.html, walk.quirks)
-            {
-                return Some(node);
-            }
-            at = step(node);
+        collection: Gc<'gc, HtmlCollection>,
+    ) -> Option<Gc<'gc, HeapVector<Node>>> {
+        let cache = collection.into_ref();
+        let version = self.collection_version(cache.kind.get());
+        if cache.version.get() == version && cache.length.get() != UNKNOWN {
+            return cache.items.get(self.gc);
         }
-        None
+        self.find_collection_items(collection, version)
     }
 
-    /// `collection`'s index cache, cleared if a change that could change
-    /// its elements was made since it was kept.
-    fn fresh_index_cache(&self, collection: &HtmlCollection) {
-        let version = self.collection_version(collection.kind.get());
-        if collection.version.get() != version {
-            collection.version.set(version);
-            collection.cached.set(self.gc, None);
-            collection.cached_index.set(0);
-            collection.length.set(UNKNOWN);
-        }
+    /// `collection`'s elements found by one walk and kept, as of
+    /// `version` (Blink's `CollectionItemsCache::NodeCount`).
+    #[inline(never)]
+    fn find_collection_items(
+        &self,
+        collection: Gc<'gc, HtmlCollection>,
+        version: u64,
+    ) -> Option<Gc<'gc, HeapVector<Node>>> {
+        let mut items = None;
+        self.walk_elements(&self.tree_walk(collection), |element| {
+            items
+                .get_or_insert_with(|| HeapVector::new_beside(self.gc, collection, 16))
+                .push(self.gc, element);
+            true
+        });
+        let cache = collection.into_ref();
+        cache.items.set(self.gc, items);
+        cache.length.set(items.map_or(0, |items| {
+            u32::try_from(items.len())
+                .expect("a list of nodes is no longer than the heap's u32 ids")
+        }));
+        cache.version.set(version);
+        items
     }
 
     /// `collection`'s root: the node it was made for.
@@ -948,7 +942,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `length`: how many elements `collection` has now; counted once
-    /// while the trees don't change, from the last one found.
+    /// while the trees don't change, as its list is found.
     pub fn collection_length(&self, collection: Gc<'gc, HtmlCollection>) -> u32 {
         if !walks_tree(collection.kind.get()) {
             let mut count = 0u32;
@@ -958,32 +952,14 @@ impl<'gc> Cx<'_, 'gc> {
             });
             return count;
         }
-        let walk = self.tree_walk(collection);
-        let cache = walk.collection;
-        self.fresh_index_cache(cache);
-        if cache.length.get() != UNKNOWN {
-            return cache.length.get();
-        }
-        // A collection's elements are in the heap: fewer than u32::MAX.
-        let (mut at, mut count) = match cache.cached.get(self.gc) {
-            Some(cached) => (
-                self.collection_next(&walk, Some(cached)),
-                cache.cached_index.get().saturating_add(1),
-            ),
-            None => (self.collection_next(&walk, None), 0),
-        };
-        while let Some(element) = at {
-            count = count.saturating_add(1);
-            at = self.collection_next(&walk, Some(element));
-        }
-        cache.length.set(count);
-        count
+        self.collection_items(collection);
+        collection.length.get()
     }
 
     /// `item(index)`: `collection`'s element at `index` now, if it has one:
-    /// from the last one found, the first or (its length counted) the
-    /// last, whichever is nearest (Blink's `CollectionIndexCache::NodeAt`),
-    /// so that going back through it is a step an element too.
+    /// its list's (Blink's `CollectionItemsCache::NodeAt`), all found the
+    /// first time, so that going through it, in order or back, is an
+    /// index each.
     pub fn collection_item(
         &self,
         collection: Gc<'gc, HtmlCollection>,
@@ -1004,47 +980,8 @@ impl<'gc> Cx<'_, 'gc> {
             });
             return item;
         }
-        let walk = self.tree_walk(collection);
-        let cache = walk.collection;
-        self.fresh_index_cache(cache);
-        let length = cache.length.get();
-        if length != UNKNOWN && index >= length {
-            return None;
-        }
-        let cached_index = cache.cached_index.get();
-        let start = match cache.cached.get(self.gc) {
-            Some(cached) if index >= cached_index || index > cached_index / 2 => {
-                Some((cached, cached_index))
-            }
-            // The length counted, `index` below it: a last element.
-            _ if length != UNKNOWN && index > length / 2 => self
-                .collection_previous(&walk, None)
-                .map(|last| (last, length.saturating_sub(1))),
-            _ => self.collection_next(&walk, None).map(|first| (first, 0)),
-        };
-        let Some((mut at, mut at_index)) = start else {
-            cache.length.set(0);
-            return None;
-        };
-        while at_index > index {
-            at = self
-                .collection_previous(&walk, Some(at))
-                .expect("an element before the cached one's index");
-            at_index = at_index.saturating_sub(1);
-        }
-        while at_index < index {
-            match self.collection_next(&walk, Some(at)) {
-                Some(next) => at = next,
-                None => {
-                    cache.length.set(at_index.saturating_add(1));
-                    return None;
-                }
-            }
-            at_index = at_index.saturating_add(1);
-        }
-        cache.cached.set(self.gc, Some(at));
-        cache.cached_index.set(index);
-        Some(at)
+        self.collection_items(collection)?
+            .get(self.gc, usize::try_from(index).ok()?)
     }
 
     /// `namedItem(key)`: `collection`'s first element whose `id` is `key`,

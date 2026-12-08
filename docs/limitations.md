@@ -369,6 +369,7 @@
 - `NamedNodeMap` 的 named property 就是 `getNamedItem` 找得到的名稱：HTML 元素的 `attributes.ID` 也找到 `id`（規範的 supported property names 不算有大寫字母的名稱）。
 - 沒有 `HTMLDocument`：HTML 文件的物件也是 `Document`（`document.constructor.name` 是 `Document`，DevTools 的 Console 的 class 名也是；Chrome 是 `HTMLDocument`，它的原型鏈上多一層、成員都在 `Document` 上）。
 - `HTMLCollection`、`HTMLAllCollection`（`document.all`）、`NodeList` 和 `NamedNodeMap` 的 indexed 和 named property 只能讀：設定、刪除、`Object.defineProperty` 會在物件上建一般的屬性（WebIDL 是失敗，strict mode 丟 `TypeError`）；named property 不列在 `Object.getOwnPropertyNames` 裡（還沒有 supported property names）。
+- live 的 `HTMLCollection`（`getElementsByTagName`、`children`、`document.forms`……）存的元素清單在 DOM 變動之後不會當下清掉，要到下一次有人問它才發現過期：這之間清單裡的元素（包括已經從樹上移掉的）不會被回收，直到 collection 被問或它自己被回收（Blink 在變動當下清）。只拿第一個的 `collection[0]` 也會把整個 collection 走完，和 Chrome 一樣。
 - `document.all` 的一個名稱有好幾個元素時，script 拿著那個 `HTMLCollection` 的期間，每次查到的都是同一個（和 Chrome 152 一樣，HTML 規定每次建新的；WPT 的 `htmlallcollection.html` 的一項）。
 - MathML 的元素沒有 `dataset`（沒有 `MathMLElement`，WPT 的 `dataset.html` 那一項失敗）。`DOMStringMap` 的名稱每次從 attribute 算，和 Blink 一樣不快取。
 - 分頁的標題在每個 task（和 parser 的每一段）之後才更新：同一個 task 裡改好幾次 `document.title`，只送最後一次（Chrome 每次都送給 browser）。`.xhtml` 的 WPT（`document.title-02`、`-04`）跑不了：沒有 XML parser。

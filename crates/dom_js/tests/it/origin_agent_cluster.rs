@@ -450,8 +450,9 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
     }
 
     // Windowless documents inherit creator's origin (`new Document()`,
-    // `createHTMLDocument()`, `createDocument()`, `DOMParser`), while
-    // `<template>` contents owner document and `parseHTMLUnsafe` have opaque origins.
+    // `createHTMLDocument()`, `createDocument()`, `DOMParser`,
+    // `parseHTMLUnsafe`), while a `<template>`'s contents' owner document
+    // has an opaque origin.
     let mut engine = V8Engine::new(EngineSettings { web_tests: true });
     let page = engine.create_page();
     let tok = dom_api::new_frame_token();
@@ -490,7 +491,7 @@ fn document_domain_getter_covers_tuple_ip_opaque_and_windowless_documents() {
     );
     assert_eq!(
         got,
-        r#"{"doc":"sub.example.test","blank":"sub.example.test","ctor":"sub.example.test","htmlDoc":"sub.example.test","xmlDoc":"sub.example.test","parser":"sub.example.test","template":"","unsafeParse":""}"#
+        r#"{"doc":"sub.example.test","blank":"sub.example.test","ctor":"sub.example.test","htmlDoc":"sub.example.test","xmlDoc":"sub.example.test","parser":"sub.example.test","template":"","unsafeParse":"sub.example.test"}"#
     );
 
     // Sandboxed document with `SandboxFlags::ORIGIN` returns empty string.
