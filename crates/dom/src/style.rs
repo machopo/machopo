@@ -1575,6 +1575,7 @@ impl<'gc> Cx<'_, 'gc> {
         if steps {
             self.script_children_changed(parent);
         }
+        let autofocus = self.autofocus_bloom();
         let names = self.has_seen(crate::form::NAMES_SEEN);
         // Through its hosts' shadow trees too (DOM's "shadow-including"):
         // they are connected; their ids and sheets are their shadow
@@ -1587,7 +1588,7 @@ impl<'gc> Cx<'_, 'gc> {
             if uses {
                 self.svg_use_node_moved(at, true);
             }
-            if steps {
+            if steps && self.has_connection_steps(at, autofocus) {
                 self.connection_steps(at);
             }
             self.sheet_owner_moved(at, &mut sheets, false);

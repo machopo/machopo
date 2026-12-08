@@ -281,9 +281,28 @@ impl<'gc> Cx<'_, 'gc> {
             .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
     }
 
+    /// The bits a node with an `autofocus` attribute has in its bloom
+    /// filter (`bloom`), from the first element given one: what
+    /// `has_connection_steps` looks for. None before.
+    pub(crate) fn autofocus_bloom(&self) -> Option<u32> {
+        self.has_seen(crate::form::AUTOFOCUS_SEEN)
+            .then(|| crate::bloom::attribute_bloom(names::local::AUTOFOCUS))
+    }
+
+    /// Whether `node` may have `connection_steps`: its name is one that
+    /// has (Blink's elements that override `InsertedInto`), or it may have
+    /// an `autofocus` attribute (`autofocus`: `autofocus_bloom`). Two
+    /// loads tell most nodes have none, with no call.
+    #[inline]
+    pub(crate) fn has_connection_steps(&self, node: NodeRef<'gc>, autofocus: Option<u32>) -> bool {
+        names::connected_with_more(node.qualified_name().ids().local)
+            || autofocus.is_some_and(|bits| node.bloom.get() & bits == bits)
+    }
+
     /// `node` connected, as its subtree is walked in tree order: an
     /// `<iframe>`, or a script element to prepare, recorded. Out of line:
-    /// the walk stays small.
+    /// the walk stays small. Only for a node `has_connection_steps` tells
+    /// may have some.
     #[inline(never)]
     pub(crate) fn connection_steps(&self, node: NodeRef<'gc>) {
         // Any namespace's (HTML's `HTMLOrSVGElement`'s).

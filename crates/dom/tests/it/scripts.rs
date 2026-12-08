@@ -24,6 +24,65 @@ fn page<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
     body
 }
 
+/// An element with an `autofocus` attribute is recorded as it is
+/// connected, whatever its name and its namespace and however it was
+/// made (given the attribute, made with it, a clone), in tree order with
+/// the others; one without, or whose attribute was removed, isn't.
+#[test]
+fn elements_with_autofocus_are_recorded_as_they_are_connected() {
+    use dom::ElementChange::Autofocus;
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let document = cx.document_of(body);
+        let div = cx.create_element(document, QualName::html("div"));
+        let plain = cx.create_element(document, QualName::html("a"));
+        cx.set_attribute(plain, "href", "#");
+        cx.append_child(div, plain).unwrap();
+        let text = cx.create_text(document, "t");
+        cx.append_child(div, text).unwrap();
+        let given = cx.create_element(document, QualName::html("input"));
+        cx.set_attribute(given, "autofocus", "");
+        cx.append_child(div, given).unwrap();
+        let removed = cx.create_element(document, QualName::html("button"));
+        cx.set_attribute(removed, "autofocus", "");
+        cx.remove_attribute(removed, "autofocus");
+        cx.append_child(div, removed).unwrap();
+        let local = |name| dom::names::intern(name);
+        let made = cx.create_html_element_with_attributes(
+            document,
+            local("span"),
+            &[(local("class"), "c"), (local("autofocus"), "")],
+        );
+        cx.append_child(div, made).unwrap();
+        let svg = cx.create_element(
+            document,
+            QualName {
+                namespace: Some("http://www.w3.org/2000/svg"),
+                prefix: None,
+                local: "g",
+            },
+        );
+        cx.set_attribute(svg, "autofocus", "");
+        cx.append_child(made, svg).unwrap();
+        let copy = cx.clone_node(given, None, false);
+        cx.append_child(div, copy).unwrap();
+        assert!(!cx.has_element_changes(), "not connected");
+        cx.append_child(body, div).unwrap();
+        assert_eq!(
+            cx.take_element_changes(),
+            [given, made, svg, copy].map(|element| Autofocus(cx.node_id(element)))
+        );
+        // Connected again.
+        cx.remove(made);
+        cx.append_child(body, made).unwrap();
+        assert_eq!(
+            cx.take_element_changes(),
+            [made, svg].map(|element| Autofocus(cx.node_id(element)))
+        );
+    });
+}
+
 #[test]
 fn script_elements_to_prepare_are_recorded_in_tree_order() {
     let mut dom = crate::run::dom();

@@ -71,6 +71,19 @@ pub(crate) fn made_with_more(local: NameId) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether an element of the local name `local` may have steps as it is
+/// connected (an iframe, a script, a link, a base, a meta; whatever its
+/// namespace, which the steps look at): one load; false for a name not
+/// fixed.
+#[inline]
+pub(crate) fn connected_with_more(local: NameId) -> bool {
+    usize::try_from(local)
+        .ok()
+        .and_then(|index| CONNECTED_WITH_MORE.get(index))
+        .copied()
+        .unwrap_or(false)
+}
+
 /// What an attribute is as an event handler's content attribute: the
 /// event type its handler handles, and the sets it is in (HTML's
 /// `GlobalEventHandlers`, its `WindowEventHandlers`, and the global ones

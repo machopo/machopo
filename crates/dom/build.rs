@@ -423,6 +423,24 @@ fn main() {
         "static MADE_WITH_MORE: [bool; FIXED_COUNT] = {made_with_more:?};"
     )
     .unwrap();
+    // An HTML element of these names has steps as it is connected: an
+    // iframe's frame, a script's preparing, a modulepreload link's fetch, a
+    // base's URL, a meta's pragma.
+    let mut connected_with_more = vec![false; form_kinds.len()];
+    for name in ["iframe", "script", "link", "base", "meta"] {
+        connected_with_more[numbers_of(&names, name)] = true;
+    }
+    writeln!(
+        out,
+        "/// By number, whether an element of the local name has steps as it is"
+    )
+    .unwrap();
+    writeln!(out, "/// connected (`Cx::connection_steps`).").unwrap();
+    writeln!(
+        out,
+        "static CONNECTED_WITH_MORE: [bool; FIXED_COUNT] = {connected_with_more:?};"
+    )
+    .unwrap();
     for (set, constant) in [
         ("global", "GLOBAL_EVENT_HANDLERS"),
         ("window", "WINDOW_EVENT_HANDLERS"),

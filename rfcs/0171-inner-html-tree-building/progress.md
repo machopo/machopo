@@ -9,7 +9,7 @@
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
 | 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 做完，量過 | 2026-12-08 |
 | 3. input 少一個物件（空白文字的字串表量了之後拿掉） | 做完（2026-12-08） | 建元素每 5 個 iteration 少約 13 個樣本；`innerHTML` 底下合計的差別在雜訊裡（約 1230） |
-| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | 進行中 | |
+| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | 實作和測試做完，等量測 | |
 
 ## 驗收
 
@@ -349,3 +349,21 @@ mutation test（`mutants-4b.toml`，`cargo test -q -p dom -p dom_api -p dom_js -
 | 移除時 owner 留在外面的沒重設；有元素在外面的 form 沒記；fieldset 的 disabled 快取沒清；`form` 屬性沒重看（4 條） | 抓到 |
 | 不在文件裡的移除也記 radio button | 等價：`radio_groups_changed` 自己看父節點是不是 connected |
 | replace all 中途也記移除的 option | 等價：`options_removed` 自己看是不是在 replace all 裡。原本多寫了一次這個檢查，拿掉了 |
+
+### 第 4 段之三：connected 的步驟照節點先擋（2026-12-08）
+
+做了什麼（決定第 11 條的第 3 件）：`dom` 的名稱表多一張 `CONNECTED_WITH_MORE`（`build.rs` 產生，和 `MADE_WITH_MORE` 一樣一個名稱一格：iframe、script、link、base、meta），`names::connected_with_more` 讀它。插入的走訪對每個節點先看 `has_connection_steps`：名稱在表裡，或者頁面出現過 `autofocus` 而且節點的 bloom filter 有 `autofocus` 的 bits（bloom filter 本來就記著節點自己和子孫的屬性名稱，selector 的查詢靠它跳過子樹；沒有那些 bits 就一定沒有那個屬性），才呼叫 `connection_steps`。之前是每個節點都呼叫，裡面逐一比五種名稱、頁面出現過 `autofocus` 時每個元素查一次屬性。
+
+測試：`scripts::elements_with_autofocus_are_recorded_as_they_are_connected`（新的：`autofocus` 是設的、和元素一起建的、clone 來的、SVG 元素的，都照樹的順序記下；沒有的、設了又拿掉的不記；拿出來再接上再記一次）。五種名稱的步驟既有的測試都守得住（下面的 mutation）。`cargo test -p dom -p dom_api -p dom_js -p style -p html` 通過；`cargo clippy -p dom --all-targets -- -D warnings` 通過。
+
+WPT（`html/semantics/forms/`、`html/interaction/focus/`、`html/semantics/scripting-1/`、`html/semantics/document-metadata/`、`dom/nodes/`、`domparsing/`，1179 個測試）：只有 `parsed-document-origin` 的 `parseHTMLUnsafe` 那一個既有的非預期。
+
+mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p dom_js`，16 GB 的 cgroup）：9 條都抓到，其中 `autofocus` 的 3 條第一輪沒抓到（元素連上時記 `autofocus` 在這三個 crate 原本沒有測試），補了上面的測試之後抓到。
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 表裡少 iframe、script、link、base、meta 其中一個（5 條） | 抓到（既有的測試） |
+| 不看 `autofocus`；看的是別的屬性的 bits；出現過 `autofocus` 之前才看（3 條） | 抓到（新的測試） |
+| 判斷反過來 | 抓到 |
+
+判斷一律當成「是」是等價的（步驟自己再看一次），沒有放進 spec，記在 `docs/test-gaps.md`。
