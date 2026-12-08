@@ -2,7 +2,7 @@
 //! namespace, their order, a change keeping the prefix, and values
 //! interned.
 
-use dom::{DomString, QualName, names};
+use dom::{DomString, InputKind, QualName, names};
 
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 
@@ -220,5 +220,63 @@ fn an_element_made_with_its_attributes_is_one_given_them_one_by_one() {
         assert_eq!(cx.input_value(plain), "w");
         let (empty, _, _) = made("span", &[]);
         assert_eq!(cx.attribute_count(empty), 0);
+    });
+}
+
+/// An input is made with its type and state and no form association: it
+/// has one from when it has a form owner or its labels are asked for. Its
+/// type, checkedness, value and selection need none.
+#[test]
+fn an_input_has_no_form_association_until_it_needs_one() {
+    let mut dom = dom::Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let body = cx.create_element(doc, QualName::html("body"));
+        cx.append_child(doc, body).unwrap();
+        let associated = |element| cx.has_form_association_for_testing(element);
+        let local = |name| names::intern(name);
+        let parsed = cx.create_html_element_with_attributes(
+            doc,
+            local("input"),
+            &[(local("type"), "checkbox"), (local("checked"), "")],
+        );
+        let made = cx.create_element(doc, QualName::html("input"));
+        for input in [parsed, made] {
+            assert!(!associated(input));
+            cx.append_child(body, input).unwrap();
+            assert!(!associated(input), "inserted in no form");
+            assert!(cx.form_owner(input).is_none());
+        }
+        assert_eq!(cx.input_kind(parsed), Some(InputKind::Checkbox));
+        assert!(cx.checkedness(parsed));
+        cx.set_checked(parsed, false);
+        assert!(!cx.checkedness(parsed));
+        assert_eq!(cx.input_kind(made), Some(InputKind::Text));
+        cx.set_input_value(made, "typed").unwrap();
+        assert_eq!(cx.input_value(made), "typed");
+        cx.set_attribute(made, "type", "radio");
+        assert_eq!(cx.input_kind(made), Some(InputKind::Radio));
+        let copy = cx.clone_node(parsed, None, false);
+        assert_eq!(cx.input_kind(copy), Some(InputKind::Checkbox));
+        assert!(!associated(parsed) && !associated(made) && !associated(copy));
+        // Its labels asked for; a form owner.
+        assert!(cx.labels(made).is_some());
+        assert!(associated(made));
+        let form = cx.create_element(doc, QualName::html("form"));
+        cx.append_child(body, form).unwrap();
+        cx.append_child(form, parsed).unwrap();
+        assert!(
+            cx.form_owner(parsed)
+                .is_some_and(|owner| elise::Gc::ptr_eq(owner, form))
+        );
+        assert!(associated(parsed));
+        // With the association as without: its type and state where they were.
+        assert_eq!(cx.input_kind(parsed), Some(InputKind::Checkbox));
+        assert_eq!(cx.input_kind(made), Some(InputKind::Radio));
+        assert_eq!(cx.input_value(made), "typed");
+        // Another element has neither.
+        let div = cx.create_element(doc, QualName::html("div"));
+        assert!(!associated(div));
+        assert_eq!(cx.input_kind(div), None);
     });
 }

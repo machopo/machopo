@@ -475,6 +475,10 @@ pub struct ElementData {
     pub(crate) slot: Member<SlotData>,
     /// A listed element's form owner, a form's elements (`form`).
     pub(crate) form: Member<crate::FormAssociation>,
+    /// An `<input>`'s type and state (`input`), made with the element:
+    /// here, not its form association's, which an input in no form, with
+    /// no label asked for, never has.
+    pub(crate) input: Member<crate::InputType>,
     /// An `<img>`'s requests, from its first update (`image`).
     pub(crate) image: Member<crate::ImageLoader>,
     /// Its intersection observations, from the first (`intersection`).
@@ -558,6 +562,7 @@ impl<'gc> Cx<'_, 'gc> {
                 reactions: None,
                 slot: None,
                 form: None,
+                input: None,
                 image: None,
                 intersections: None,
                 resize_observations: None,
@@ -678,6 +683,13 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             raw.split_ascii_whitespace().any(|tok| tok == wanted)
         }
+    }
+
+    /// Whether `element` has a form association (for tests: what tells an
+    /// input is made without one).
+    #[doc(hidden)]
+    pub fn has_form_association_for_testing(&self, element: NodeRef<'gc>) -> bool {
+        self.association(element).is_some()
     }
 
     /// Whether `element`'s cached `ClassList` is currently stale (for tests).

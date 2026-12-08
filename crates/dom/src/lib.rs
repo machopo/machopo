@@ -1868,7 +1868,7 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         kind: NodeKind,
         document: NodeRef<'gc>,
-        data: &str,
+        data: DomString,
         site: &Site,
     ) -> NodeRef<'gc> {
         let node = self.node(kind, Some(self.document_of(document)), site);
@@ -1876,7 +1876,7 @@ impl<'gc> Cx<'_, 'gc> {
             node,
             &sites::TEXT_DATA,
             CharacterDataInit {
-                data: LocalExternal::new(RefCell::new(DomString::new(data))),
+                data: LocalExternal::new(RefCell::new(data)),
                 rare: None,
             },
         );
@@ -1884,8 +1884,11 @@ impl<'gc> Cx<'_, 'gc> {
         node
     }
 
-    /// A new text of `data` in `document`'s node document.
+    /// A new text of `data` in `document`'s node document. A line feed and
+    /// then spaces, as between the tags of indented markup, is the
+    /// thread's one string of it: such texts copy nothing.
     pub fn create_text(&self, document: NodeRef<'gc>, data: &str) -> NodeRef<'gc> {
+        let data = string::newline_then_spaces(data).unwrap_or_else(|| DomString::new(data));
         self.character_data(NodeKind::Text, document, data, &sites::TEXT)
     }
 
@@ -1922,7 +1925,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// A new comment of `data` in `document`'s node document.
     pub fn create_comment(&self, document: NodeRef<'gc>, data: &str) -> NodeRef<'gc> {
-        self.character_data(NodeKind::Comment, document, data, &sites::OTHER)
+        self.character_data(
+            NodeKind::Comment,
+            document,
+            DomString::new(data),
+            &sites::OTHER,
+        )
     }
 
     /// A new processing instruction in `document`'s node document (its
@@ -1936,7 +1944,7 @@ impl<'gc> Cx<'_, 'gc> {
         let node = self.character_data(
             NodeKind::ProcessingInstruction,
             document,
-            data,
+            DomString::new(data),
             &sites::OTHER,
         );
         node.name.set(local_name(names::intern(target)).raw());

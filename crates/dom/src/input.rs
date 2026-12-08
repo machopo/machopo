@@ -257,17 +257,15 @@ impl<'gc> Cx<'_, 'gc> {
                 spin_halves: Cell::new([0, 0]),
             },
         );
-        self.association_or_new(element)
-            .input
-            .set(self.gc, Some(input));
+        self.element_data(element).input.set(self.gc, Some(input));
     }
 
     /// `element`'s type's object, if it is an HTML `<input>`.
-    fn input(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, InputType>> {
+    pub(crate) fn input(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, InputType>> {
         if self.form_kind(element) & INPUT == 0 {
             return None;
         }
-        self.association(element)?.input.get(self.gc)
+        self.existing_element_data(element)?.input.get(self.gc)
     }
 
     /// `element`'s type, if it is an HTML `<input>`.

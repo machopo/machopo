@@ -171,8 +171,6 @@ pub struct FormAssociation {
     pub(crate) token_list: Member<crate::DomTokenList>,
     /// A labelable element's `labels`, the same each time.
     labels: Member<NodeList>,
-    /// An `<input>`'s type and state (`input`), made with the element.
-    pub(crate) input: Member<crate::InputType>,
     /// A `<textarea>`'s value and selection (`text_control`), made with
     /// the element.
     pub(crate) textarea: Member<crate::TextArea>,
@@ -314,7 +312,6 @@ impl<'gc> Cx<'_, 'gc> {
                 selected_options: None,
                 token_list: None,
                 labels: None,
-                input: None,
                 textarea: None,
                 output: None,
                 ancestor_disabled: Cell::new(UNKNOWN),

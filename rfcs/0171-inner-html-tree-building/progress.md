@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
 | 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 做完，量過 | 2026-12-08 |
-| 3. 空白文字的字串從表拿、input 少一個物件 | 進行中 | |
+| 3. 空白文字的字串從表拿、input 少一個物件 | 實作和測試做完，等量測 | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
 
 ## 驗收
@@ -19,6 +19,7 @@
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
 | 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
 | 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件和各是哪一種大小、8 個 slot 以內的 bytes 算在 heap 裡、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
+| 「換行加空格」的文字共用字串；input 沒有表單關聯也有型別和狀態 | `cargo test -p dom --test it -- texts_of_a_line_feed an_input_has_no_form_association`；`html/semantics/forms/` 的 WPT |
 
 ## 做過的檢查
 
@@ -260,3 +261,21 @@ mutation test（`mutants-2.toml`，37 條：前面的 31 條照新的程式改�
 換算成每 5 個 iteration：1291 → 1236（解析加建樹 955 → 901，換掉子節點 327 → 325）。
 
 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通過（63 個測試 binary）。
+
+### 第 3 段：空白文字的字串、input 的型別狀態（2026-12-08）
+
+做了什麼（決定第 9 條）：
+
+- `dom::string::newline_then_spaces`：thread 的一張表，「換行加 N 個空格」N 到 32 各一個字串，第一次用到時建；`Cx::create_text` 先問它（第一個 byte 不是換行就不看），不是才配新的字串。`character_data` 改成收做好的字串。
+- `ElementData::input`：input 的型別狀態從 `FormAssociation` 搬到 element data；`input_made` 不再建表單關聯，`Cx::input` 和文字控制項的兩處從 element data 讀。`FormAssociation` 少一個欄位。
+
+測試：`strings::texts_of_a_line_feed_and_spaces_share_their_string`（0 到 32 個空格各是一個共用的字串、不同文件也是；33 個空格、tab、空格在前、後面有別的字、`\r\n`、空字串都不是；改了其中一個的資料其他的不變；comment 不算）、`attributes::an_input_has_no_form_association_until_it_needs_one`（parser 的和 `createElement` 的 input、插進沒有 form 的樹、clone 都沒有表單關聯，型別、checkedness、值照常；問了 `labels` 或有了 form owner 才有，之後型別和值照舊）。`cargo test -p dom -p html -p dom_api -p dom_js -p style -p layout -p paint` 通過（`dom` 316 個）；`sanity.py` 的七項（表加進 `boundary` 的 thread-local 清單）、`cargo fmt --check`、`cargo clippy -p dom --all-targets -- -D warnings` 通過。
+
+WPT（上面那六個目錄加 `html/semantics/text-level-semantics/`，1536 個測試）：同樣那 5 個和這份 RFC 無關的非預期。
+
+mutation test（`mutants-3.toml`，9 條，`cargo test -q -p dom -p html -p dom_api`，16 GB 的 cgroup）：9 條都抓到。
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 不看第一個 byte 是不是換行；不檢查後面是不是都是空格；表多一格、少一格；每次重建字串；每種個數都拿第一格；`create_text` 不問表（7 條） | 抓到（`texts_of_a_line_feed_and_spaces_share_their_string`） |
+| input 建的時候也建表單關聯；型別狀態沒有掛上去（2 條） | 抓到（`an_input_has_no_form_association_until_it_needs_one`、input 的其他測試） |

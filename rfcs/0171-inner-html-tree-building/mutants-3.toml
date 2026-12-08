@@ -1,0 +1,64 @@
+# Stage 3: texts of a line feed and spaces share the thread's string; an
+# input's type and state on its element data, no form association with it.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "-p", "html", "-p", "dom_api"]
+timeout = 900
+
+[[mutant]]
+name = "any text is looked at as one that starts with a line feed"
+file = "crates/dom/src/string.rs"
+from = '''    if first != b'\n' {
+        return None;
+    }
+    NEWLINE_THEN_SPACES'''
+to = '''    NEWLINE_THEN_SPACES'''
+
+[[mutant]]
+name = "what follows the line feed isn't checked"
+file = "crates/dom/src/string.rs"
+from = '''        if spaces.iter().any(|&byte| byte != b' ') {
+            return None;
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "a string for one more space"
+file = "crates/dom/src/string.rs"
+from = '''const NEWLINE_THEN_SPACES_STRINGS: usize = 33;'''
+to = '''const NEWLINE_THEN_SPACES_STRINGS: usize = 34;'''
+
+[[mutant]]
+name = "a string for one space fewer"
+file = "crates/dom/src/string.rs"
+from = '''const NEWLINE_THEN_SPACES_STRINGS: usize = 33;'''
+to = '''const NEWLINE_THEN_SPACES_STRINGS: usize = 32;'''
+
+[[mutant]]
+name = "the string is made again each time"
+file = "crates/dom/src/string.rs"
+from = '''        Some(string.get_or_init(|| DomString::new(text)).clone())'''
+to = '''        Some(DomString::new(text))'''
+
+[[mutant]]
+name = "every number of spaces is the first string"
+file = "crates/dom/src/string.rs"
+from = '''        let string = strings.get(spaces.len())?;'''
+to = '''        let string = strings.get(spaces.len()).and(strings.first())?;'''
+
+[[mutant]]
+name = "a text never takes the thread's string"
+file = "crates/dom/src/lib.rs"
+from = '''        let data = string::newline_then_spaces(data).unwrap_or_else(|| DomString::new(data));'''
+to = '''        let data = DomString::new(data);'''
+
+[[mutant]]
+name = "an input is made with a form association"
+file = "crates/dom/src/input.rs"
+from = '''        self.element_data(element).input.set(self.gc, Some(input));'''
+to = '''        self.association_or_new(element);
+        self.element_data(element).input.set(self.gc, Some(input));'''
+
+[[mutant]]
+name = "an input's state isn't kept"
+file = "crates/dom/src/input.rs"
+from = '''        self.element_data(element).input.set(self.gc, Some(input));'''
+to = '''        let _ = input;'''

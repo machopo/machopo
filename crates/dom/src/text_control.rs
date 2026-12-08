@@ -222,7 +222,7 @@ impl<'gc> Cx<'_, 'gc> {
                 selectionchange_scheduled: &textarea.selectionchange_scheduled,
             });
         }
-        let input = self.association(element)?.input.get(self.gc)?.into_ref();
+        let input = self.input(element)?.into_ref();
         Some(SelectionCells {
             start: &input.selection_start,
             end: &input.selection_end,
@@ -501,7 +501,7 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(textarea) = self.textarea(element) {
             return Some(textarea.into_ref().before_edit.get());
         }
-        let input = self.association(element)?.input.get(self.gc)?;
+        let input = self.input(element)?;
         Some(input.into_ref().before_edit.get())
     }
 
