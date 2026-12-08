@@ -391,3 +391,21 @@ mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p 
 - blink-perf：`parser/innerHTML-setter.html` +2.5%、`innerHTML-setter-siblings.html` +2.3%、`tiny-innerHTML.html` +9.2%（72.0 → 78.6；這一頁會隨 build 跳，但 78 比之前看過的幾個值都高）。
 - 記憶體（renderer 的 peak）：jQuery 359 → 362、356 → 356 MB，Complex-DOM 325 → 339、335 → 327 MB，在兩輪之間的差別裡。
 - 整階段的檢查：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個 binary）、`cargo fmt --check` 通過。
+
+### 整套 Speedometer（2026-12-08）
+
+四段都做完之後，對開始前的 `main`（`ac759eca`）量整套 20 個 suite：計時一次（兩邊各跑 3 次），取樣一次（兩邊各 3 次）。
+
+- 20 個 suite 的幾何平均：−1.5%。記憶體的 peak 各 suite −2.1% 到 +3.3%。
+- 設定 `innerHTML` 底下的 cycle 樣本（20 個 suite 合計，三次）：8987 → 6402（−28.8%），每 5 個 iteration 1498 → 1067；指令 42136 → 28580（−32.2%）。
+
+| Suite | 時間（ms） | 變化 | 取樣的指令數 |
+| --- | --- | --- | --- |
+| TodoMVC-jQuery | 104.9 → 88.1 | −16.0% | −21.0% |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 39.0 → 37.2 | −4.9% | −9.2% |
+| TodoMVC-JavaScript-ES5 | 27.6 → 26.4 | −4.5% | −8.9% |
+| TodoMVC-Lit-Complex-DOM | 18.6 → 18.1 | −3.0% | −0.3% |
+| TodoMVC-Backbone | 21.2 → 20.8 | −2.1% | −2.0% |
+| TodoMVC-React-Complex-DOM | 30.2 → 30.2 | +0.2% | −1.4% |
+
+其他 14 個 suite 的時間在 −1.7% 到 +3.2% 之間，取樣的指令數都在 ±0.8% 以內：沒有一個 suite 的指令變多。時間變多最多的是 TodoMVC-Preact-Complex-DOM（14.0 → 14.5，+3.2%），它取樣的 cycle 是 +0.1%、指令 −0.2%，是計時的雜訊。取樣那一次 Charts-observable-plot 和 React-Stockcharts-SVG 的 cycle 多了 13.6% 和 10.0%，指令沒有變（+0.3%、−0.4%），計時那一次是 +1.6% 和 −1.5%：是取樣那一次的雜訊。
