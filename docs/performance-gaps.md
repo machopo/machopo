@@ -14,58 +14,58 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 
 ## 整體
 
-2026-12-08（Speedometer 3.1 的 20 個 suite）：machopo 合計 729.8 ms、Chrome for Testing 671.5 ms，每個 suite 的比值的幾何平均 1.12；沒有 PGO 的 Chromium 158 是 832.2 ms，machopo 對它的幾何平均是 0.92（它比 Chrome for Testing 慢，每個 suite 1.09 到 1.47 倍，幾何平均 1.21）。
+2026-12-08（Speedometer 3.1 的 20 個 suite）：machopo 合計 711.1 ms、Chrome for Testing 671.5 ms，每個 suite 的比值的幾何平均 1.09；沒有 PGO 的 Chromium 158 是 832.2 ms，machopo 對它的幾何平均是 0.90（它比 Chrome for Testing 慢，每個 suite 1.09 到 1.47 倍，幾何平均 1.21）。machopo 是當天最後量的（只有使用者捲得動的容器成為 layer 之後）；兩個 Chrome 是同一天稍早量的。
 
-對 Chrome for Testing 比值最大的是 TodoMVC-WebComponents（1.61）、TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（1.36）、TodoMVC-Svelte-Complex-DOM（1.33）、React-Stockcharts-SVG（1.31）、TodoMVC-Preact-Complex-DOM（1.24）、TodoMVC-React-Complex-DOM（1.23）、TodoMVC-Lit-Complex-DOM（1.22）；持平或比它快的是 NewsSite-Nuxt（1.00）、NewsSite-Next（0.98）、Charts-chartjs（0.98）、Charts-observable-plot（0.94）、Editor-TipTap（0.76）。
+對 Chrome for Testing 比值最大的是 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（1.33）、TodoMVC-Svelte-Complex-DOM（1.31）、React-Stockcharts-SVG（1.30）、TodoMVC-WebComponents（1.28）、TodoMVC-Preact-Complex-DOM（1.24）、TodoMVC-Lit-Complex-DOM（1.23）、TodoMVC-React-Complex-DOM（1.16）；持平或比它快的是 Charts-chartjs（1.00）、Charts-observable-plot（0.97）、NewsSite-Next（0.96）、NewsSite-Nuxt（0.94）、Editor-TipTap（0.75）。
 
-之前的快照：2026-12-05 幾何平均 1.38（946.7 對 677.9 ms），2026-12-07 是 1.16（763.8 對 672.4 ms）。12-05 到 12-07 少的 183 ms 裡文字佔 113 ms、style 33 ms、GC 11 ms；12-07 之後做的是 layout 之後只查捲動過的容器、設定 `innerHTML` 時的建樹、文件留著解析好的 URL 和 origin、collection 存成清單（TodoMVC-jQuery 1.38 → 1.10，TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 1.52 → 1.36）。
+之前的快照：2026-12-05 幾何平均 1.38（946.7 對 677.9 ms），2026-12-07 是 1.16（763.8 對 672.4 ms），2026-12-08 稍早是 1.12（729.8 ms；之後少的 19 ms 是使用者捲不動的容器不再成為 layer，TodoMVC-WebComponents 1.61 → 1.28、TodoMVC-Vue 1.19 → 1.06）。12-05 到 12-07 少的 183 ms 裡文字佔 113 ms、style 33 ms、GC 11 ms；12-07 之後做的是 layout 之後只查捲動過的容器、設定 `innerHTML` 時的建樹、文件留著解析好的 URL 和 origin、collection 存成清單（TodoMVC-jQuery 1.38 → 1.10，TodoMVC-JavaScript-ES6-Webpack-Complex-DOM 1.52 → 1.36）。
 
 ## 各類
 
-每個 iteration 的 ms，20 個 suite 合計（2026-12-08）。**直接和沒有 PGO 的 Chromium 比**（兩邊各用自己的時間；「只有這一類追平時」是只有這一類追平它時的幾何平均，現在是 0.924）：
+每個 iteration 的 ms，20 個 suite 合計（2026-12-08）。**直接和沒有 PGO 的 Chromium 比**（兩邊各用自己的時間；「只有這一類追平時」是只有這一類追平它時的幾何平均，現在是 0.895）：
 
 | 種類 | machopo | Chromium 158 | 差 | 比值 | 只有這一類追平時 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| bindings | 23.8 | 7.4 | +16.4 | 3.23 | 0.902 |
-| JS | 307.8 | 298.6 | +9.2 | 1.03 | 0.909 |
-| paint | 56.4 | 48.0 | +8.4 | 1.18 | 0.893 |
-| GC | 26.5 | 19.7 | +6.8 | 1.35 | 0.919 |
-| DOM | 89.7 | 83.2 | +6.4 | 1.08 | 0.915 |
-| HTML parse | 12.3 | 18.7 | −6.4 | 0.66 | 0.930 |
-| V8 API | 15.0 | 23.1 | −8.0 | 0.65 | 0.938 |
-| 文字 | 44.2 | 55.2 | −11.0 | 0.80 | 0.936 |
-| box layout | 63.4 | 77.0 | −13.6 | 0.82 | 0.939 |
-| style | 58.1 | 73.5 | −15.4 | 0.79 | 0.942 |
-| canvas | 3.3 | 44.7 | −41.4 | 0.07 | 0.954 |
-| other | 29.2 | 83.2 | −54.0 | 0.35 | 0.993 |
-| 合計 | 729.8 | 832.2 | −102.4 | 0.88 | |
+| bindings | 24.0 | 7.4 | +16.6 | 3.26 | 0.873 |
+| JS | 307.8 | 298.6 | +9.2 | 1.03 | 0.883 |
+| GC | 24.6 | 19.7 | +4.9 | 1.25 | 0.892 |
+| DOM | 86.3 | 83.2 | +3.1 | 1.04 | 0.889 |
+| paint | 47.0 | 48.0 | −1.0 | 0.98 | 0.880 |
+| HTML parse | 12.9 | 18.7 | −5.8 | 0.69 | 0.900 |
+| V8 API | 13.5 | 23.1 | −9.6 | 0.58 | 0.910 |
+| 文字 | 43.8 | 55.2 | −11.4 | 0.79 | 0.906 |
+| box layout | 63.3 | 77.0 | −13.7 | 0.82 | 0.910 |
+| style | 58.2 | 73.5 | −15.3 | 0.79 | 0.914 |
+| canvas | 3.3 | 44.7 | −41.4 | 0.07 | 0.924 |
+| other | 26.4 | 83.2 | −56.8 | 0.32 | 0.970 |
+| 合計 | 711.1 | 832.2 | −121.0 | 0.85 | |
 
 怎麼讀：
 
-- 同樣沒有 PGO 時 machopo 比較多的只有五類，合計 +47 ms：bindings、JS、paint、GC、DOM。
-- **bindings 要和 V8 API 合起來看**（Blink 的 callback 很薄，同一件工算在它呼叫的 V8 裡）：38.8 對 30.5 ms，+8.3，1.27 倍，不是表上一列的三倍多。
+- 同樣沒有 PGO 時 machopo 比較多的只有四類，合計 +34 ms：bindings、JS、GC、DOM。
+- **bindings 要和 V8 API 合起來看**（Blink 的 callback 很薄，同一件工算在它呼叫的 V8 裡）：37.5 對 30.5 ms，+7.0，1.23 倍，不是表上一列的三倍多。
 - **JS 幾乎持平**（1.03 倍）：之前照有 PGO 的時間換算看到的 +60 ms 是換算造成的。
-- **paint 是單一類別裡差最多的**（+8.4，1.18 倍），而且「只有這一類追平時」最低（0.893）：它的差集中在比值高的幾個小 suite（TodoMVC-WebComponents +3.9、TodoMVC-Vue +2.8、TodoMVC-Svelte-Complex-DOM +2.0、TodoMVC-React-Complex-DOM、TodoMVC-Lit-Complex-DOM、TodoMVC-Preact-Complex-DOM 各約 +1.7）。
-- **canvas 不是差距**：Chromium headless 在 Linux 上的 canvas 2D 在 main thread 上 raster，machopo 的在另一條 thread 上。扣掉 canvas，合計是 726.5 對 787.5 ms。
-- 分不到類的（other）machopo 29、Chromium 83 ms。machopo 的裡面最多的是 `gfx::Path::bounds`（5.0）、`PaintArtifactCompositor::update`（2.4）、`gfx::Transform::then`（2.3）、`gfx::Path::arc_to`（1.5）、`FrameView::paint`（1.5）：多半是 paint 和 canvas 呼叫的幾何運算，算進 paint 的話它的差更大。
+- **paint 合計持平**（47.0 對 48.0；當天稍早是 56.4，差的是使用者捲不動的容器也成為 layer，見「paint 照階段分」），但「只有這一類追平時」還是低（0.880）：它在小的 TodoMVC suite 還比較多（TodoMVC-Svelte-Complex-DOM +2.1、TodoMVC-Preact-Complex-DOM +1.6、TodoMVC-Lit-Complex-DOM +1.5、TodoMVC-React-Complex-DOM 和 TodoMVC-Angular-Complex-DOM 各 +1.3、TodoMVC-WebComponents +0.9），在大的 suite 比較少。
+- **canvas 不是差距**：Chromium headless 在 Linux 上的 canvas 2D 在 main thread 上 raster，machopo 的在另一條 thread 上。扣掉 canvas，合計是 707.8 對 787.5 ms。
+- 分不到類的（other）machopo 26、Chromium 83 ms。machopo 的裡面最多的是 `gfx::Path::bounds`（4.2）、`gfx::Path::arc_to`（1.7）、`PaintArtifactCompositor::update`（1.6）、`gfx::Transform::then`（1.2）：`Path` 的是 canvas 的 `fill` 和 `stroke` 呼叫的，其餘是 paint 呼叫的幾何運算。
 
 **照有 PGO 的 Chrome for Testing 的時間換算**（Chromium 各類的比例乘上 Chrome for Testing 的時間；偏向哪一邊見「量法」：JS 高估，Blink 的 C++ 那幾類低估）：
 
 | 種類 | machopo | Chrome | 差 | 只有這一類追平時 | 2026-12-07 的差 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JS | 307.8 | 245.3 | +62.4 | 1.026 | +60 |
-| DOM | 89.7 | 68.7 | +21.0 | 1.090 | +35 |
-| paint | 56.4 | 37.9 | +18.5 | 1.069 | +16 |
-| bindings | 23.8 | 6.0 | +17.9 | 1.093 | +17 |
-| GC | 26.5 | 16.1 | +10.4 | 1.110 | +17 |
-| box layout | 63.4 | 58.9 | +4.6 | 1.116 | +7 |
-| 文字 | 44.2 | 44.0 | +0.2 | 1.121 | −0.1 |
-| style | 58.1 | 58.1 | +0.0 | 1.121 | −2 |
-| HTML parse | 12.3 | 16.1 | −3.7 | 1.126 | +2 |
-| V8 API | 15.0 | 18.9 | −3.9 | 1.131 | −5 |
-| 合計 | 729.8 | 671.5 | +58.3 | | +91 |
+| JS | 307.8 | 245.3 | +62.4 | 0.995 | +60 |
+| bindings | 24.0 | 6.0 | +18.1 | 1.057 | +17 |
+| DOM | 86.3 | 68.7 | +17.6 | 1.058 | +35 |
+| paint | 47.0 | 37.9 | +9.1 | 1.053 | +16 |
+| GC | 24.6 | 16.1 | +8.5 | 1.077 | +17 |
+| box layout | 63.3 | 58.9 | +4.4 | 1.081 | +7 |
+| style | 58.2 | 58.1 | +0.1 | 1.087 | −2 |
+| 文字 | 43.8 | 44.0 | −0.2 | 1.085 | −0.1 |
+| HTML parse | 12.9 | 16.1 | −3.1 | 1.090 | +2 |
+| V8 API | 13.5 | 18.9 | −5.5 | 1.097 | −5 |
+| 合計 | 711.1 | 671.5 | +39.7 | | +91 |
 
-離有 PGO 的 Chrome 還差的 58 ms（幾何平均 1.12）：照上一張表，同樣的 build 方式下 machopo 整體已經比 Blink 少做工，所以這 58 ms 應該大半是 PGO 讓 Chrome 快的那一段（同一份 Blink 有沒有 PGO 差 1.21 倍），不是哪一類多做了工（這是從兩張表推的，沒有另外量）；要不靠 PGO 追上，machopo 每一類要到沒有 PGO 的 Chromium 的約 0.83 倍（1/1.21），現在到了的是文字（0.80）、style（0.79）、box layout（0.82）、HTML parse（0.66）。
+離有 PGO 的 Chrome 還差的 40 ms（幾何平均 1.09）：照上一張表，同樣的 build 方式下 machopo 整體已經比 Blink 少做工，所以這 40 ms 應該大半是 PGO 讓 Chrome 快的那一段（同一份 Blink 有沒有 PGO 差 1.21 倍），不是哪一類多做了工（這是從兩張表推的，沒有另外量）；要不靠 PGO 追上，machopo 每一類要到沒有 PGO 的 Chromium 的約 0.83 倍（1/1.21），現在到了的是文字（0.79）、style（0.79）、box layout（0.82）、HTML parse（0.69）。
 
 ## 每個 suite
 
@@ -73,19 +73,19 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 
 | suite | machopo | Chrome | 比值 | 差最多的（照有 PGO 的時間換算） | 對 Chromium 158 |
 | --- | ---: | ---: | ---: | --- | ---: |
-| React-Stockcharts-SVG | 75.1 | 57.3 | 1.31 | JS +9.3、box layout +4.7、style +2.8 | 1.13 |
-| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 37.1 | 27.2 | 1.36 | DOM +4.8、JS +3.3、style +3.1 | 1.25 |
-| TodoMVC-WebComponents | 21.2 | 13.2 | 1.61 | paint +4.1、DOM +1.4、bindings +1.2 | 1.28 |
-| TodoMVC-jQuery | 87.6 | 79.9 | 1.10 | DOM +6.3、GC +6.2、bindings +2.8 | 0.93 |
-| TodoMVC-React-Complex-DOM | 30.9 | 25.2 | 1.23 | JS +3.8、paint +2.1、DOM +1.3 | 1.05 |
-| TodoMVC-Vue | 21.8 | 18.3 | 1.19 | paint +3.1、JS +0.7、文字 +0.5 | 1.00 |
-| TodoMVC-Svelte-Complex-DOM | 13.3 | 10.1 | 1.33 | paint +2.1、JS +0.7、bindings +0.5 | 1.13 |
-| TodoMVC-Lit-Complex-DOM | 18.2 | 14.9 | 1.22 | paint +1.9、style +1.2、DOM +1.1 | 1.03 |
-| TodoMVC-Angular-Complex-DOM | 28.7 | 25.7 | 1.12 | JS +3.9、paint +1.5、bindings +0.9 | 0.97 |
-| TodoMVC-React-Redux | 28.2 | 25.3 | 1.12 | JS +4.3、bindings +0.8、paint +0.7 | 0.92 |
-| TodoMVC-Preact-Complex-DOM | 13.8 | 11.1 | 1.24 | paint +1.8、JS +1.1、DOM +0.6 | 1.08 |
+| React-Stockcharts-SVG | 74.6 | 57.3 | 1.30 | JS +9.1、box layout +4.1、style +3.1 | 1.13 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 36.2 | 27.2 | 1.33 | DOM +5.2、JS +3.1、style +1.9 | 1.22 |
+| TodoMVC-React-Complex-DOM | 29.2 | 25.2 | 1.16 | JS +3.9、paint +1.6、DOM +0.9 | 0.99 |
+| TodoMVC-jQuery | 83.7 | 79.9 | 1.05 | GC +5.7、DOM +4.5、bindings +3.4 | 0.89 |
+| TodoMVC-WebComponents | 16.9 | 13.2 | 1.28 | DOM +1.3、paint +1.2、bindings +0.9 | 1.02 |
+| TodoMVC-Lit-Complex-DOM | 18.3 | 14.9 | 1.23 | paint +1.8、style +1.7、DOM +0.7 | 1.03 |
+| TodoMVC-Svelte-Complex-DOM | 13.1 | 10.1 | 1.31 | paint +2.3、bindings +0.7、box layout +0.6 | 1.11 |
+| TodoMVC-Preact-Complex-DOM | 13.7 | 11.1 | 1.24 | paint +1.8、DOM +0.8、JS +0.8 | 1.07 |
+| TodoMVC-Angular-Complex-DOM | 28.1 | 25.7 | 1.10 | JS +3.7、paint +1.4、bindings +0.9 | 0.95 |
+| Perf-Dashboard | 47.2 | 45.0 | 1.05 | JS +6.4、文字 +2.0、bindings +1.7 | 0.79 |
+| TodoMVC-React-Redux | 27.4 | 25.3 | 1.09 | JS +4.1、paint +0.6、bindings +0.3 | 0.89 |
 
-其他 9 個 suite 各差 2 ms 以內或比 Chrome 快（Editor-TipTap 33.7 對 44.6 ms）。對沒有 PGO 的 Chromium 還比較慢的有七個：TodoMVC-WebComponents（paint +3.9）、TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（DOM +4.4、style +2.9，`querySelector` 的 bloom filter 那一項）、React-Stockcharts-SVG（box layout +4.2、JS +3.7）、TodoMVC-Svelte-Complex-DOM、TodoMVC-Preact-Complex-DOM、TodoMVC-React-Complex-DOM、TodoMVC-Lit-Complex-DOM（都是 paint 最多）。TodoMVC-jQuery 對它是 0.93，剩的是 GC +5.5。
+其他 9 個 suite 各差 2 ms 以內或比 Chrome 快（Editor-TipTap 33.5 對 44.6 ms）。對沒有 PGO 的 Chromium 還比較慢的有六個：TodoMVC-JavaScript-ES6-Webpack-Complex-DOM（DOM +4.8、JS +2.5，`querySelector` 的 bloom filter 那一項）、React-Stockcharts-SVG（box layout +3.6、JS +3.4）、TodoMVC-Svelte-Complex-DOM（paint +2.1）、TodoMVC-Preact-Complex-DOM（paint +1.6）、TodoMVC-Lit-Complex-DOM（paint +1.5）、TodoMVC-WebComponents（paint、bindings 各 +0.9）。TodoMVC-jQuery 對它是 0.89，剩的是 GC +5.1、bindings +3.2。
 
 ## 每一類最多的函式
 
@@ -99,7 +99,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 - **box layout**（2026-12-07）：machopo 是 taffy 的 flexbox（`compute_flexbox_layout`，自己 6.1 ms）、`BoxTree::fragment`（5.5）、`release`（4.0）、`lay_out_box`（3.0）、taffy 的 block（2.8）、SVG 的排版（`SourceNode::lay_out`，2.2）、`set_content`（2.2）、`walk_element`（2.0）；Chrome 是 `BlockLayoutAlgorithm::Layout`（1.7）、`FlexLayoutAlgorithm::LayoutInternal`（1.6）、`PhysicalBoxFragment::Create`（1.1），其餘每個都在 1 ms 以下。差的 7 ms 都在三個 suite（其他 suite 合計比 Chrome 少一點）：
   - **React-Stockcharts-SVG**（+5.2）：`<svg>` 的內容有變動就整棵重抓、重排，SVG 的部分是 6.8 對 Chrome 的 2.1 ms。
   - **NewsSite-Nuxt**（+2.3）和 **NewsSite-Next**（+1.4）：排版的樣本有六成在 6 到 8 層深的 flexbox 裡，同一個 flex 容器一次排版被量 6 到 13 次；Chrome 在這兩個 suite 算 min/max sizes 只花 0.8 和 0.5 ms。建 fragment、釋放盒子和排版之後的走訪合計已經比 Chrome 少。
-- **paint**（2026-12-08）：machopo 是 `PrePaint::walk`（4.6 ms）、`Painter` 的 `stacking_context`（3.3）、`background`（3.1）、`text_run`（3.0）、`PaintController::paint`（2.8）、main thread 的 scroll hit test 區域（`covered_scrollers` 2.8、`main_thread_scroll_hit_test_region` 2.7）、`PrePaint::release`（2.8）；Chrome 是 Skia 的 glyph bounds（`SkFontGetBoundsForGlyphs` 3.4、`SkFontGetGlyphWidthForHarfBuzz` 1.9）、`PaintPropertyTreeBuilder::UpdateForSelf`（2.7）、`FillPathWithPaint`（1.3）。
+- **paint**（2026-12-08）：machopo 是 `PrePaint::walk`（4.8 ms）、`Painter` 的 `background`（3.4）、`text_run`（3.0）、`stacking_context`（3.0）、`PaintController::paint`（2.9）、`PrePaint::release`（2.7）、`DisplayItemList::finalize`（2.3）、`frame_attribution_region`（1.8）；Chrome 是 Skia 的 glyph bounds（`SkFontGetBoundsForGlyphs` 3.4、`SkFontGetGlyphWidthForHarfBuzz` 1.9）、`PaintPropertyTreeBuilder::UpdateForSelf`（2.7）、`FillPathWithPaint`（1.3）。
 - **GC**（2026-12-08）：machopo 是 V8 的 scavenge（`Scavenger::ScavengeObject` 2.4 ms、`Scavenger::Process` 1.4、`TracedHandles::ProcessWeakYoungObjects` 1.2、`ComputeWeaknessForYoungObjects` 0.9）和 DOM heap 的配置（文字節點的資料 2.2、元素的資料 1.7、新 wrapper 的 `Boilerplate::instantiate` 1.5）；Chrome 是 `ScavengeObject`（1.3）、`ComputeWeaknessForYoungObjects`（1.3）、cppgc 取新的 page（1.0）。
 - **HTML parse**：兩邊都是 fast path（`innerHTML`），machopo 的 `scan` 10 ms，Chrome 的 `ParseAttributes` 8 ms。
 
@@ -152,20 +152,22 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 
 ## paint 照階段分
 
-**（2026-12-08，對沒有 PGO 的 Chromium 158，各用自己的時間）照階段算（一個階段底下的樣本都算它的，連同它呼叫的配置和複製）兩邊差不多，約 65 對 58 ms；machopo 的 pre-paint 少一半，多的是 scroll hit test 的區域、分 layer 和記錄 display item。**
+**（2026-12-08，對沒有 PGO 的 Chromium 158，各用自己的時間）照階段算（一個階段底下的樣本都算它的，連同它呼叫的配置和複製），layout 之後的工作 machopo 比較少，約 48 對 58 ms：pre-paint 少一半以上，記錄 display item 和分 layer 比較多。**
 
 | 階段（ms） | machopo | Chromium |
 | --- | ---: | ---: |
-| pre-paint（Chromium 連同它之前更新 `PaintLayer` 旗標的那一步 11.1） | 7.1 | 24.5 |
-| 記錄 display item（`PaintController::paint` 對 `LocalFrameView::PaintTree`） | 26.3 | 20.4 |
-| 分 layer、raster invalidation（`PaintArtifactCompositor` 的 update） | 13.2 | 7.7 |
-| scroll hit test 和 frame 歸屬的區域 | 10.9 | 0.5（在上一列裡） |
-| 一個 frame 裡的其他 | 2.6 | 4.4 |
-| `elementFromPoint` 要的 pre-paint 和 hit test | 5.0 | 1.6（它在這裡還做了 18.5 的 style 和 layout） |
+| pre-paint（Chromium 連同它之前更新 `PaintLayer` 旗標的那一步 11.1） | 7.2 | 24.5 |
+| 記錄 display item（`PaintController::paint` 對 `LocalFrameView::PaintTree`） | 26.5 | 20.4 |
+| 分 layer、raster invalidation（`PaintArtifactCompositor` 的 update） | 10.5 | 7.7 |
+| scroll hit test 和 frame 歸屬的區域 | 2.6 | 0.5（在上一列裡） |
+| 一個 frame 裡的其他 | 1.5 | 4.4 |
+| 合計 | 48.3 | 57.5 |
 
-- **區域的那 10.9 ms** 是 `main_thread_scroll_hit_test_region`（8.9）和 `frame_attribution_region`（2.0），每次 paint 之後整份重算，集中在 TodoMVC-WebComponents（3.0）和 TodoMVC-Vue（2.2）。原因是 layer 太多，不是演算法：這兩頁每個 todo 項目裡有一個 `overflow: hidden`、內容溢出的小盒子，machopo 讓有東西可捲的容器都成為 layer，一頁就有一百個（實際印出來的：TodoMVC-WebComponents 的 205 個 scroll node 裡 102 個是 layer、517 個 hit test chunk），`covered_scrollers` 對每個是 layer 的容器走它之後的每個 chunk。Chromium、WebKit 和 Firefox 都只讓使用者捲得動的容器走 compositor 的捲動（Blink 的 `ComputeNeedsCompositedScrolling`、WebKit 的 `computeHasCompositedScrollableOverflow`、Firefox 的 `WantAsyncScroll`）。取樣之後規則改成那樣了（只有使用者捲得動的成為 layer）：四個 suite 的 trace 上這一趟從 6.4 降到 0.1 ms，paint 整個階段從 20.4 降到約 12.5 ms；這一節的表是改之前的，整套還沒重新取樣。另外 Blink 的區域是每個 layer 走一遍自己的 chunk（`LayerPropertiesUpdater::Update`），「有沒有被蓋住」在 compositor thread 收到捲動時才判斷（`InputHandler::IsInitialScrollHitTestReliable`），不在 main thread 預先算。
-- **分 layer 的 13.2 ms**：有變的 layer 整份重建 display list（`chunks_to_display_list` 4.6，其中建 R-tree 1.7）、raster invalidation 記每個 item 的範圍（`PaintedLayer::painted` 3.6、`invalidation` 1.1）、丟掉上一次的 1.1。從快取整塊搬來的 chunk 兩邊都不逐項比（Blink 的 `is_moved_from_cached_subsequence`）。
-- **記錄的 26.3 ms** 分散：`Painter::text_run` 2.5、`background` 2.2、`memmove` 2.1、`stacking_context` 1.9、`PaintCache::moved` 1.3、`stacking_children::collect` 1.2，配置和釋放約 2，另外有 2.2 是丟掉上一次的 fragment（layout 的物件，在這裡釋放）。
+- **記錄的 26.5 ms** 分散：`Painter::text_run` 2.7、`background` 2.6、`memmove` 1.9、`stacking_context` 1.8、`stacking_children::collect` 1.2、`PaintCache::moved` 1.1，其餘每個函式不到 1；另外有 2.1 是丟掉上一次的 `Subsequence`。是不是比 Blink 重畫得多（每個 frame 新記錄的和從快取搬的 item 各多少）沒有數過。
+- **分 layer 的 10.5 ms**：有變的 layer 整份重建 display list（4.5，其中 `DisplayItemList::finalize` 建 R-tree 2.3）、raster invalidation 記每個 item 的範圍（`PaintedLayer::painted` 2.3、`invalidation` 1.05）、丟掉上一次的 0.8。從快取整塊搬來的 chunk 兩邊都不逐項比（Blink 的 `is_moved_from_cached_subsequence`）。沒有單一的原因，要省得加快取或換 display list 的表示法。
+- **區域的 2.6 ms**：`frame_attribution_region` 2.0（Speedometer 的 suite 在 iframe 裡，每次 paint 都走一遍 hit test chunk，分散在每個 TodoMVC suite）、`main_thread_scroll_hit_test_region` 0.6。Blink 的區域是每個 layer 走一遍自己的 chunk（`LayerPropertiesUpdater::Update`），「有沒有被蓋住」在 compositor thread 收到捲動時才判斷（`InputHandler::IsInitialScrollHitTestReliable`），不在 main thread 預先算。
+- **當天稍早這一節合計是 60 對 58 ms**，區域那兩趟 10.9 ms：TodoMVC 的頁每個 todo 項目裡有一個 `overflow: hidden`、內容溢出的小盒子，那時有東西可捲的容器都成為 layer，一頁就有一百個（TodoMVC-WebComponents 的 205 個 scroll node 裡 102 個是 layer、517 個 hit test chunk），`covered_scrollers` 對每個是 layer 的容器走它之後的每個 chunk。改成只有使用者捲得動的成為 layer（Chromium、WebKit 和 Firefox 的規則）之後，這一趟 8.9 → 0.6、分 layer 13.2 → 10.5，其餘階段沒有變。
+- `elementFromPoint` 要的 pre-paint 和 hit test 另外有 5 ms 左右（Chromium 在這裡還做了 18.5 的 style 和 layout），不在表裡。
 
 ## GC
 
@@ -217,7 +219,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 
 ## 可以開 RFC 的方向
 
-依 2026-12-05 取樣時估計的影響排，各項括號裡的差也是那時的（2026-12-08 的在「各類」：直接和沒有 PGO 的 Chromium 比，machopo 比較多的只剩 bindings 加 V8 API +8、paint +8、GC +7、DOM +6、JS +9（1.03 倍）；文字、style、box layout、HTML parse 都比它少）。GC、bindings、JS 的設定、DOM、style 各做過一到兩輪，文字三輪，box layout 一輪：
+依 2026-12-05 取樣時估計的影響排，各項括號裡的差也是那時的（2026-12-08 的在「各類」：直接和沒有 PGO 的 Chromium 比，machopo 比較多的只剩 bindings 加 V8 API +7、GC +5、DOM +3、JS +9（1.03 倍）；文字、style、box layout、HTML parse 都比它少）。GC、bindings、JS 的設定、DOM、style 各做過一到兩輪，文字三輪，box layout 一輪：
 
 1. **文字**（2026-12-05 取樣的時候 +114 ms，TipTap 一個 suite +72；做過三輪，2026-12-07 兩邊重新取樣是 45.4 對 45.2 ms，+0.2）：慢的不在 shaping 本身，在它外面的事。第一輪：段落 cache 命中時不分析；Linux 上 Liberation Sans（Arial、Helvetica 對到的）能以字為單位 shaping，字詞 cache 用得上；簡單的文字分析時不查 emoji、script、grapheme 的表；找第一個可用字型的結果留著。第二輪：字詞 cache 裡的字接回一段變便宜；簡單的文字一趟分析完；字型的 metrics 和 shaping 的樣式留著不重建；分析和 shaping 的結果不存每個字元、每個 cluster 一筆的紀錄，斷行讀累計位置的表（`architecture.md` 的對照表）。第三輪：shaping 的段落 cache 滿了不整個清空（分兩代）；一份字型描述對到一個解析好的字型、每個 span 只查一張表；文字先用第一個字型 shaping、缺 glyph 的才問別的字型；文字的 item 是一段樣式、一行裡一個 item 一片 fragment；收集文字時原樣留下的一句拿一次。Editor-TipTap 118.5 → 34 ms（對 Chrome 0.76 倍），20 個 suite 的幾何平均 1.38 → 1.18（其中也有 style 的兩輪）。剩下的：
    - 2026-12-07 的取樣裡比 Chrome 多的：Perf-Dashboard +3.9、Charts-chartjs +2.3（canvas 的文字）、TodoMVC-Vue +0.6、TodoMVC-WebComponents +0.4，其餘各在 0.3 ms 以內；Editor-TipTap 少 6.9。machopo 最多的函式在「每一類最多的函式」，照階段分的在「文字照階段分」。
@@ -249,7 +251,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
    - **內容的大小（min-content、max-content）每個盒子算一次、存起來**：taffy 把量大小當成帶著各種可用空間的一般排版呼叫，巢狀的 flexbox 裡同一個容器被問很多次；Blink 每個盒子算一次 `MinMaxSizes`。上限量過，NewsSite 兩個 suite 各 3 到 5 ms。要改 taffy 的 fork 裡 flexbox 問 item 大小的方式。試過在 machopo 這一側讓「量出來的大小不看可用高度」的盒子共用快取（NewsSite 快 2% 到 4%），沒有採用：那是一條照 taffy 內部現在的行為寫的規則，之後每次動 layout 或更新 taffy 都要跟著維護，漏了是尺寸錯。
    - **SVG 的元素變成持久的、各自標 dirty 的物件**（Blink 的 `LayoutSVG*`），取代有變動就整棵重抓：抓來源、排版、畫都只做變了的部分。試過只在重排時沿用和上一次相同的節點（Stockcharts 快 3.4%），沒有採用：多一層逐節點比對的機制，只處理了三步裡的一步。
    - 這次取樣之後另外做了一件：每次 layout 之後找捲動容器原本走過整棵 fragment tree（`renderer` 的 `scroll::container_nodes`，取樣裡算在「other」，20 個 suite 合計自己 5.8 ms），改成只查有捲動過的容器。machopo 前後互比，20 個 suite 合計 764.1 → 757.4 ms（幾何平均 −1.0%）；上面「整體」「各類」的數字是這之前的，沒有重新取樣。
-7. **paint**（+19 ms，每個 suite 各 2 到 4 ms）：`Painter`、pre-paint 的走樹和釋放、raster invalidation。還沒細看。
+7. **paint**（2026-12-05 取樣 +19 ms；2026-12-08 照階段細看過、做了一輪，類別合計持平，47.0 對 48.0）：使用者捲不動的容器不再成為 layer（「paint 照階段分」）。剩下比 Blink 多的是記錄 display item（約 +6）和分 layer（約 +3），都分散、沒有單一的原因；記錄的那一項沒有數過是不是比 Blink 重畫得多，要再看的話從那裡開始。
 
 ## 怎麼重做
 

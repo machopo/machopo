@@ -1,14 +1,17 @@
 # RFC 0177：paint 這一側的成本：哪些捲動容器成為 layer
 
 - 開始日期：2026-12-08
-- 狀態：🚧 已排程：2026-12-08
+- 狀態：✅ 已完成：2026-12-08（三段裡做了一段：只有使用者捲得動的容器成為 layer。分 layer 和記錄 display item 兩段重新取樣之後不做）
 - 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
-Speedometer 上 layout 之後的工作（pre-paint、記錄 display item、分 layer、給 compositor 的區域）machopo 和沒有 PGO 的 Chromium 差不多，約 60 對 58 ms；machopo 的 pre-paint 少一半以上，被後面三項吃回去。其中最大的一項（每次 paint 之後重算 scroll hit test 的區域，10.9 對 0.5 ms）量下來不是演算法的問題，是 layer 太多：machopo 讓每個有東西可捲的捲動容器都成為 layer，連 `overflow: hidden` 這種使用者捲不動的也是，TodoMVC 的一頁因此有一百個容器是 layer；Chromium、WebKit 和 Firefox 都只讓使用者捲得動的走 compositor 的捲動。
+Speedometer 上 layout 之後的工作（pre-paint、記錄 display item、分 layer、給 compositor 的區域）machopo 和沒有 PGO 的 Chromium 原本差不多，約 60 對 58 ms；machopo 的 pre-paint 少一半以上，被後面三項吃回去。其中最大的一項（每次 paint 之後重算 scroll hit test 的區域，10.9 對 0.5 ms）量下來不是演算法的問題，是 layer 太多：machopo 讓每個有東西可捲的捲動容器都成為 layer，連 `overflow: hidden` 這種使用者捲不動的也是，TodoMVC 的一頁因此有一百個容器是 layer；Chromium、WebKit 和 Firefox 都只讓使用者捲得動的走 compositor 的捲動。
 
-這份 RFC 分段做，每段量過才留。第 1 段：**只有使用者捲得動的容器成為 layer**（三家的規則），不加機制、少一條和 Chrome 不同的限制。之後的兩段（分 layer 和 raster invalidation、記錄 display item）等第 1 段做完重新取樣再決定做不做。
+結果：
+
+- **做了、留著**：只有使用者捲得動的容器成為 layer（三家的規則）。一個判斷搬到 scroll node 上、一個條件換掉，不加機制，少一條和 Chrome 不同的限制。整套 Speedometer 729.8 → 711.1 ms／iteration，paint 這一類 56.4 → 47.0（Chromium 48.0），layout 之後的工作 60.1 → 48.3（Chromium 57.5）。
+- **重新取樣之後不做**：分 layer 和 raster invalidation（差 2.8 ms）、記錄 display item（差 6.1 ms）。兩項都分散，沒有像第一段那樣的單一原因。
 
 ## 動機
 
@@ -30,24 +33,24 @@ Speedometer 上 layout 之後的工作（pre-paint、記錄 display item、分 l
 
 也就是說，花時間的不是「算區域」這件事，是 100 個不該是 layer 的容器。這一條本來就記在 `docs/limitations.md`（「使用者捲不動的容器（`overflow: hidden`、`clip`）有東西可捲時也成為 layer，Chrome 不會」），RFC 0043 在 2026-10-14 發現時留給「另寫一份 RFC」，RFC 0077 的草稿把它列在「之後的可能」。當時看到的只有畫面差 1 級；現在量到它也是 paint 這一類最大的一項成本。
 
-把規則暫時換成「使用者捲得動的才是 layer」量過（一行的實驗，量完還原；`details.md` 的「實驗」）：四個 suite 的 trace 上，區域那一趟從 6.4 降到 0.1 ms，分 layer 從 4.2 降到 2.7～3.3 ms，paint 整個階段從 20.5 降到 12.4～14.6 ms。
+排程前把規則暫時換成「使用者捲得動的才是 layer」量過（一行的實驗，量完還原；`details.md` 的「實驗」）：四個 suite 的 trace 上，區域那一趟從 6.4 降到 0.1 ms，paint 整個階段從 20.5 降到 12.4～14.6 ms。
 
 目標：
 
-- 第 1 段：只有使用者捲得動的容器成為 layer，三家都是這樣。區域那一趟不改演算法，靠少了 layer 降到量不到。
-- 之後每段重新取樣，量過才留；量不到、或換來的複雜度不值得的，還原並記下來。
-- paint 這一類從和沒有 PGO 的 Chromium 持平變成領先。
+- 第 1 段：只有使用者捲得動的容器成為 layer，三家都是這樣。區域那一趟不改演算法，靠少了 layer 降到量不到。（做到了：8.9 → 0.6 ms。）
+- 之後每段重新取樣，量過才留；量不到、或換來的複雜度不值得的，不做並記下來。（第 2、3 段不做。）
+- paint 這一類不再比沒有 PGO 的 Chromium 多。（47.0 對 48.0；layout 之後照階段合計 48.3 對 57.5。）
 
 **不在範圍內**：
 
-- 把「被蓋住」的判斷搬到 compositor thread（Chromium 的 scroll unification，`docs/limitations.md` 已經記著「之後改成」）：動到 compositor 和輸入的路；第 1 段之後區域那一趟已經量不到，沒有理由現在做。
+- 把「被蓋住」的判斷搬到 compositor thread（Chromium 的 scroll unification，`docs/limitations.md` 已經記著「之後改成」）：動到 compositor 和輸入的路；第 1 段之後區域那一趟是 0.6 ms，沒有理由現在做。
 - layer 的合併（RFC 0077 的草稿）。
 - canvas 的 `Path::bounds`（5.0 ms，分在 other）：是 canvas 的 `fill` 和 `stroke`，不是 paint。
 - `elementFromPoint`：machopo 5.8 對 Chromium 20.7 ms，不是差距。
 
-要解決的 `docs/limitations.md` 裡的限制：
+解決了的 `docs/limitations.md` 裡的限制（都已經照新的行為改寫）：
 
-- 「每個成為 layer 的容器把頁面切成……」那一條裡「使用者捲不動的容器（`overflow: hidden`、`clip`）有東西可捲時也成為 layer，Chrome 不會……」的那一句，連同它說的 `css/css-overflow/text-overflow-012`、`022`。
+- 「每個成為 layer 的容器把頁面切成……」那一條裡「使用者捲不動的容器（`overflow: hidden`、`clip`）有東西可捲時也成為 layer，Chrome 不會……」的那一句。它說這讓 `css/css-overflow/text-overflow-012`、`022` 差 1 級；在 Linux 上這兩個測試照舊失敗，但原因是缺字（`progress.md`），預期結果沒有動。
 - 「有東西可捲的捲動容器都成為 layer」那一條的開頭，改成「使用者捲得動、有東西可捲的」。
 
 ## 設計概要
@@ -64,65 +67,60 @@ Speedometer 上 layout 之後的工作（pre-paint、記錄 display item、分 l
 
 ### 1. 只有使用者捲得動的容器成為 layer
 
-現況（讀程式）：
+改之前（讀程式）：
 
 - `paint::composited_scrollers`：每個 scroll node，內容比容器寬或高、而且 `can_be_layer`（它的空間沒有被壓扁）就是 layer。不看 `user_scrollable_x`、`user_scrollable_y`。
 - `paint` 的 hit test 已經有 `user_can_scroll`（某個軸使用者可以捲、而且那個軸有東西可捲），用來決定不是 layer 的容器要不要放進 main thread 的區域。
-- 不是 layer 的容器怎麼畫、怎麼捲，已經有路：它的內容畫在所在的 layer 裡，script 捲它時 `FrameView::containers_moved` 讓它重新 paint。但現在只有「被壓扁、不能成為 layer」的容器走這條路，平常的頁面很少走到。
+- 不是 layer 的容器怎麼畫、怎麼捲，已經有路：它的內容畫在所在的 layer 裡，script 捲它時 `FrameView::containers_moved` 讓它重新 paint。但只有「被壓扁、不能成為 layer」的容器走這條路，平常的頁面很少走到，也沒有直接的測試。
 - 每個成為 layer 的容器把頁面切成「之前、容器、之後」，n 個容器最多 2n+1 個 layer：一百個容器是兩百個左右的 layer，每個都有自己的 display list、raster invalidation 的紀錄和 compositor 那一側的 tile。
 
-做法：
+最後的設計：
 
-- `user_can_scroll` 搬到 `ScrollNode` 上，`composited_scrollers` 的條件從「有東西可捲」換成它。其他問「是不是 layer」的地方（`layerize`、`composited_scroller_of`、`composited_sticky`、區域、compositor 的 scroll tree）都從 `composited_scrollers` 的結果來，不用各自改。
-- 區域那一趟的程式不動。
+- `ScrollNode::user_can_scroll`（從 hit test 搬過來）是唯一的判斷；`composited_scrollers` 的條件從「有東西可捲」換成它。其他問「是不是 layer」的地方（`layerize`、`composited_scroller_of`、`composited_sticky`、區域、compositor 的 scroll tree）都從 `composited_scrollers` 的結果來，沒有改。
+- 區域那一趟的程式沒有動。
+- 不是 layer 的容器被 script 捲時重新 paint 的路沒有改，補了測試：畫面（實際 raster 出來）、damage 剛好是容器的框、hit test、它裡面的 sticky 盒子、`scrolling=no` 的子 frame。
 
-要確認的（現在只有壓扁的容器會走到、之後 `overflow: hidden` 都會走到的路）：
+實作時碰到的：
 
-- script 捲這種容器之後畫面跟著變：`scrollTop`／`scrollLeft`、`scrollTo`、`scrollIntoView`、focus 和游標捲進來、`<a href="#...">` 的 fragment。
-- 它裡面的 sticky 盒子：外面的容器不是 layer 時，sticky 的位移由 main thread 算、重新 paint（`composited_sticky` 已經照容器是不是 layer 判斷）。
-- 它裡面的 canvas、子 frame、`position: fixed` 的內容，和它裡面使用者捲得動的容器（那個還是 layer，外面多一層不是 layer 的 clip）。
-- raster invalidation：捲動之後只有它的範圍是 damage。
-- hit test、`getBoundingClientRect` 在 script 捲過之後的位置。
+- 排程前的實驗裡只有 `paint` 的三個測試失敗，但那低估了依賴舊行為的測試：machopo 自己的 reftest 有 11 份的標題是「scroller 是自己的 layer」、容器卻是 `overflow: hidden`（當時為了不要捲軸）。新的規則下它們照樣通過，只是測不到 layer 那條路了。它們的容器改成 `overflow: auto`（machopo 不畫捲軸，畫面一樣）。之後加捲軸時這些 reference 要跟著看。
+- `docs/limitations.md` 說 `text-overflow-012`、`022` 因為舊的規則差 1 級；在這台 Linux 上它們是缺字（U+0E01 畫成方框），和 layer 無關，所以這份 RFC 沒有讓它們通過。
 
-實驗時 `paint`、`renderer`、`compositor`、`shell`、`browser` 的測試只有 `paint` 的三個失敗（都是用 `overflow: hidden` 的容器當「一個是 layer 的容器」的測試，換成 `overflow: auto` 或改預期）：規則本身幾乎沒有東西依賴舊的行為，風險在上面那幾條平常沒走到的路。
+### 2. 分 layer 和 raster invalidation
 
-### 2. 分 layer 和 raster invalidation（第 1 段之後再決定）
+**不做**（已決定的事項 4）。第 1 段之後重新取樣是 10.5 對 7.7 ms（改之前 13.2）：有變的 layer 整份重建 display list 4.5（其中 `DisplayItemList::finalize` 建 R-tree 2.3）、raster invalidation 記每個 item 的範圍 3.4、丟掉上一次的 0.8、`layerize_with` 0.6。從快取整塊搬來的 chunk 兩邊都不逐項比。差的 2.8 ms 沒有單一的原因；要省得替 display list 加快取或換它的表示法，是新的機制換不到 0.5%。
 
-取樣時 13.2 對 7.7 ms：有變的 layer 整份重建 display list（4.6，其中建 R-tree 1.7）、raster invalidation 記每個 item 的範圍（4.7）、丟掉上一次的 1.1。從快取整塊搬來的 chunk 兩邊都不逐項比。第 1 段會讓 layer 少很多，這一項的組成會變（實驗裡四個 suite 從 4.2 降到約 3），所以等重新取樣。
+### 3. 記錄 display item
 
-### 3. 記錄 display item（第 1 段之後再決定）
-
-26.3 對 20.4 ms，分散：畫文字 2.5、背景 2.2、`memmove` 2.1、stacking context 1.9、快取搬動 1.3、收集 stacking children 1.2、配置和釋放約 2，另有 2.2 是在這裡釋放上一次的 fragment。沒有單一的大項；重新取樣之後照函式一個一個看，沒有說得出原因的就不做。
+**不做**（已決定的事項 4）。第 1 段之後是 26.5 對 20.4 ms，和改之前一樣，分散：畫文字 2.7、背景 2.6、`memmove` 1.9、stacking context 1.8、收集 stacking children 1.2、快取搬動 1.1，其餘每個函式不到 1，另有 2.1 是丟掉上一次的 `Subsequence`。沒有說得出原因的單一項。是不是比 Blink 重畫得多（每個 frame 新記錄的和從快取搬的 item 各多少）沒有數過，記在「之後的可能」。
 
 ### 測試
 
-- 第 1 段：
-  - `paint`：哪些容器是 layer 的測試（`overflow: hidden` 有東西可捲不是；`overflow-x: hidden; overflow-y: auto` 只有橫向溢出不是、直向溢出是；`scrolling="no"` 的子 frame 的 viewport 不是）；區域的測試（不是 layer、使用者捲不動的不放進去）。
-  - script 捲 `overflow: hidden` 的容器：畫面（reftest 或 WPT 已有的）、damage 的範圍、裡面的 sticky、裡面的 `overflow: auto`、hit test。
-  - WPT：`css/css-overflow`、`css/cssom-view`、`css/css-position/sticky`，以及 `text-overflow-012`、`022` 的預期結果。
-  - mutation test：條件裡拿掉 `user_scrollable`、兩個軸對調、「有東西可捲」拿掉。
-- 量測：改之前和之後各取一次 trace（區域那一趟和 paint 階段的時間）；整套 Speedometer 等使用者要求時跑。
+測試、mutation test、WPT、reftest、情境和量測的結果在 `progress.md`。
+
+- `paint`：哪些容器是 layer（`overflow: hidden` 有東西可捲不是；`overflow-x: hidden; overflow-y: auto` 只有橫向溢出不是、直向溢出是，反過來也是；`scrolling=no` 的子 frame 的 viewport 不是）；區域不放使用者捲不動的。
+- `renderer`：script 捲 `overflow: hidden` 的容器之後的畫面、damage 的範圍、hit test、裡面的 sticky；`scrolling=no` 的子 frame。
+- WPT 的 `css/css-overflow/`、`css/cssom-view/`、`css/css-position/`、`css/CSS2/visufx/`，machopo 自己的 reftest 和情境。
+- mutation test：條件裡拿掉 `user_scrollable`、兩個軸對調、「有東西可捲」放寬、區域不看使用者能不能捲、被捲之後不重新 paint。
+- 量測：改之前和之後的 trace，以及使用者要求的整套 Speedometer 和重新取樣。
 
 ### 分階段
 
-1. 只有使用者捲得動的容器成為 layer。
-2. 重新取樣；分 layer 和 raster invalidation 值不值得做、做什麼。
-3. 記錄 display item 值不值得做、做什麼。
-
-每一段開始前只決定那一段的事。
+1. 只有使用者捲得動的容器成為 layer：做了。
+2. 分 layer 和 raster invalidation：重新取樣之後不做。
+3. 記錄 display item：重新取樣之後不做。
 
 ## 缺點
 
 - script 每個 frame 捲 `overflow: hidden` 的容器（用 `scrollLeft` 做的輪播）從「移動一個 layer」變成「每個 frame 重新 paint、raster 那一塊」。三家都是這樣；Blink 靠 `will-change` 這類直接的合成理由讓作者選回 layer，machopo 還沒有。
-- 平常沒走到的路（不是 layer 的容器被捲）變成常走的路：第一次會暴露出本來就在的 bug。
-- macOS 上照平台分的 reftest 預期結果可能要跟著改（這台是 Linux，改不到）。
+- 平常沒走到的路（不是 layer 的容器被捲）變成常走的路。這次補的測試、WPT、reftest 和情境沒有碰到問題；真的網頁上有沒有，要用了才知道。
+- macOS 上照平台分的 reftest 預期結果可能要跟著改（這台是 Linux，沒有驗證）。
 
 ## 理由和其他做法
 
 - **A（選這個，已決定的事項 1）：使用者捲得動的才成為 layer。** 少做工：少約一百個 layer 和它們在 paint、分 layer、區域、raster、Viz 的每一份成本。不加機制，反而少一條和 Chrome 不同的限制。
 - **B：規則不動，改區域的演算法**（clip 換到根空間的結果算一次留著、先用範圍排除再配置；2026-12-08 取樣之後原本的提議）。只治區域那一趟，一百個 layer 在其他地方的成本還在，而且多一份快取。A 做完之後這一趟已經量不到，B 沒有東西可省。
 - **C：照 cc 把「被蓋住」的判斷搬到 compositor thread。** 範圍大，動到輸入的路；A 之後沒有量得到的理由。
-- 不做：paint 這一類維持和沒有 PGO 的 Chromium 持平，TodoMVC 的小 suite 維持 1.2～1.6 倍。
+- 不做：paint 這一類維持比沒有 PGO 的 Chromium 多 8 ms，TodoMVC-WebComponents 對 Chrome 維持 1.6 倍（做了之後是 1.28）。
 
 「使用者捲得動」照哪個定義、script 捲這種容器時怎麼辦，見「已決定的事項」的 2、3。
 
@@ -141,12 +139,18 @@ Speedometer 上 layout 之後的工作（pre-paint、記錄 display item、分 l
 2. **「使用者捲得動」是某個軸使用者可以捲、而且那個軸有東西可捲**（2a；WebKit 和 Firefox 的定義，也是 machopo 決定 main thread 的區域時已經在用的判斷）。不選 2b（任一軸使用者可以捲、任一軸有東西可捲；Blink 的 `UserScrollable()`）：差別只在 `overflow-x: hidden; overflow-y: auto` 而且只有橫向溢出的盒子，2b 會讓它成為一個滾輪捲不動的 layer；2a 讓成為 layer 和放進區域用同一個判斷。
 3. **script 捲使用者捲不動的容器時重新 paint**（三家的做法）。不選「被 script 捲過的容器之後成為 layer」：那是新的機制和狀態。
 
+2026-12-08（第 1 段做完、重新取樣之後，使用者確認）：
+
+4. **第 2、3 段不做，RFC 在第 1 段收尾。** 分 layer 差 2.8 ms、記錄差 6.1 ms，都分散；要省得加快取或換表示法，或先另外數兩邊重畫了多少。paint 這一類已經不比沒有 PGO 的 Chromium 多，剩下差比較多的是別的類（bindings、JS、GC、DOM）。
+
 ## 待決定
 
-第 2、3 段做不做、做什麼：第 1 段做完重新取樣之後。
+無。
 
 ## 之後的可能
 
+- 記錄 display item：先數 machopo 和 Blink 每個 frame 新記錄的和從快取搬的 item 各多少，才知道那 6 ms 是重畫得多還是每個 item 貴。
+- frame 歸屬的區域（`frame_attribution_region`，2.0 ms）：頁面在 iframe 裡時每次 paint 走一遍 hit test chunk；第 1 段沒有碰到它。
 - `will-change`、transform 和 opacity 的動畫成為 layer（直接的合成理由）：輪播這類每個 frame 捲的內容靠它回到 compositor。
 - layer 的合併（RFC 0077）。
 - scroll unification：「被蓋住」由 compositor 判斷，main thread 不必每次 paint 算。有很多使用者捲得動的容器的頁面（第 1 段幫不到的）量到成本時再看。

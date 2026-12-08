@@ -68,6 +68,35 @@ Chromium 的 `RequestMainFrameUpdate` 136.3 ms：style 和 layout 81.6；`PrePai
 
 `frame_attribution_region`（合計 0.48／0.54、0.54）、`Paint`、`PrePaint` 的 slice 沒有變。
 
+## 第 1 段做完之後重新取樣
+
+2026-12-08，machopo 是 `0177` 的 `57d47f22`：`bench.py speedometer --browser machopo`（時間）之後 `bench.py speedometer --sample --iterations 5`（樣本）；Chromium 的樣本和時間是同一天稍早的那一份。兩次的時間各只量了一輪。
+
+| | 改之前 | 改之後 | Chromium |
+| --- | ---: | ---: | ---: |
+| 全部（ms／iteration，20 個 suite 相加） | 729.8 | 711.1 | 832.2 |
+| 各 suite 對 Chromium 的比值的幾何平均 | 0.924 | 0.895 | |
+| paint 這一類（照最裡面的函式分） | 56.4 | 47.0 | 48.0 |
+
+照階段（一個階段底下的樣本都算它的）：
+
+| 階段（ms） | 改之前 | 改之後 | Chromium |
+| --- | ---: | ---: | ---: |
+| 整個 lifecycle 的更新（連同 style 和 layout） | 85.9 | 73.8 | |
+| pre-paint | 7.1 | 7.2 | 24.5 |
+| 記錄 display item | 26.3 | 26.5 | 20.4 |
+| 分 layer、raster invalidation | 13.2 | 10.5 | 7.7 |
+| scroll hit test 的區域 | 8.9 | 0.6 | 0.5（兩種區域合計） |
+| frame 歸屬的區域 | 2.0 | 2.0 | |
+| 一個 frame 裡的其他 | 2.6 | 1.5 | 4.4 |
+| layout 之後合計 | 60.1 | 48.3 | 57.5 |
+
+剩下的：
+
+- 分 layer 的 10.5：`PendingLayer::display_list` 4.5（其中 `DisplayItemList::finalize` 2.3、`push` 0.6、`PaintOp::clone` 0.4）、`PaintedLayer::painted` 2.3、`invalidation` 1.05、釋放上一次的 0.8、`layerize_with` 0.6。
+- 記錄的 26.5，照最裡面的函式：`Painter::text_run` 2.7、`background` 2.6、`memmove` 1.9、`stacking_context` 1.8、`stacking_children::collect` 1.2、`PaintCache::moved` 1.1、`contents` 0.9，其餘每個不到 0.7；丟掉上一次的 `Subsequence` 2.1。
+- frame 歸屬的 2.0 分散在每個 TodoMVC suite（各 0.1～0.3）。
+
 ## 參考資料
 
 - Chromium（main，2026-12-08 讀）：`third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.cc` 的 `ComputeNeedsCompositedScrolling`；`paint_chunks_to_cc_layer.cc` 的 `LayerPropertiesUpdater`；`cc/input/input_handler.cc` 的 `IsInitialScrollHitTestReliable`；`third_party/blink/renderer/platform/graphics/paint/scroll_paint_property_node.h` 的 `UserScrollable`。
