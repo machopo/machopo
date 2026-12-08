@@ -1477,8 +1477,7 @@ impl FrameView {
         // The document's URL, which its `<style>`s' `url()`s resolve
         // against: known by its first style update.
         if !style.has_url_context()
-            && let Some(url) = cx.document_url(document.get(cx.gc))
-            && let Ok(base) = url::Url::parse(&url.to_str())
+            && let Some(base) = cx.parsed_document_url(document.get(cx.gc))
         {
             let referrer = base.to_string();
             style.set_url_context(Some(css::UrlContext::new(base, &referrer)));

@@ -61,9 +61,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `about:blank` one's about base URL, its creator's as it was made;
     /// else its own URL. None if that doesn't parse.
     pub fn fallback_base_url(&self, document: NodeRef<'gc>) -> Option<Url> {
-        let own = self
-            .document_url(document)
-            .and_then(|url| Url::parse(&url.to_str()).ok());
+        let own = self.parsed_document_url(document);
         match own.as_ref().and_then(about_path) {
             Some("srcdoc") => {
                 if let Some(owner) = self.frame_owner(document) {
@@ -98,9 +96,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// its creator's as it was made: `copy_about_base_url`).
     pub(crate) fn keep_about_base_url(&self, document: NodeRef<'gc>) {
         let srcdoc = self
-            .document_url(document)
-            .and_then(|url| Url::parse(&url.to_str()).ok())
-            .is_some_and(|url| about_path(&url) == Some("srcdoc"));
+            .with_parsed_document_url(document, |url| url.and_then(about_path) == Some("srcdoc"));
         let Some(owner) = self.frame_owner(document).filter(|_| srcdoc) else {
             return;
         };
@@ -121,9 +117,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// again as the creator's changes): its iframe's document's now.
     pub(crate) fn copy_about_base_url(&self, owner: NodeRef<'gc>, document: NodeRef<'gc>) {
         let blank = self
-            .document_url(document)
-            .and_then(|url| Url::parse(&url.to_str()).ok())
-            .is_some_and(|url| about_path(&url) == Some("blank"));
+            .with_parsed_document_url(document, |url| url.and_then(about_path) == Some("blank"));
         let container = self.document_of(owner);
         if !blank || elise::Gc::ptr_eq(container, document) {
             return;
@@ -181,7 +175,7 @@ impl<'gc> Cx<'_, 'gc> {
         {
             return f(kept.as_ref());
         }
-        let own = href.and_then(|url| Url::parse(&url.to_str()).ok());
+        let own = self.parsed_document_url(document);
         // A srcdoc or `about:blank` document's: its own `<base>` against
         // its fallback, else the fallback (HTML's document base URL). Not
         // kept: a srcdoc document's fallback follows its container's.

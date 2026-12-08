@@ -561,6 +561,16 @@ pub struct TemplateContentData {
     pub(crate) rare: Member<NodeRareData>,
 }
 
+/// A document's URL as it was set, and as it parsed then (Blink's `KURL`:
+/// its parts are read with no parse at each ask). Written in one place
+/// (`Cx::set_document_url`), so the two never differ.
+pub(crate) struct DocumentUrl {
+    /// Empty for none.
+    text: DomString,
+    /// None for no URL or one that doesn't parse.
+    parsed: Option<::url::Url>,
+}
+
 /// A document's: its inert document for its templates' contents (HTML's
 /// "appropriate template contents owner document"), made at the first,
 /// its listeners, its window, its URL and its readiness.
@@ -574,8 +584,7 @@ pub struct DocumentData {
     /// whose script made it, its relevant global (Blink's: it shares that
     /// window's `ExecutionContext`).
     relevant_window: Member<Window>,
-    /// Empty for none.
-    url: LocalExternal<RefCell<DomString>>,
+    url: LocalExternal<RefCell<DocumentUrl>>,
     /// Its content type as its host gave it; empty: the defaults
     /// (`document_content_type`).
     content_type: LocalExternal<RefCell<DomString>>,

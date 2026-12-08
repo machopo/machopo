@@ -30,7 +30,7 @@ pub(crate) fn is_fully_active<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) 
 /// `document`'s URL, parsed: none without one (or with one that doesn't
 /// parse).
 pub(crate) fn document_url<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Option<Url> {
-    Url::parse(&cx.document_url(document)?.to_str()).ok()
+    cx.parsed_document_url(document)
 }
 
 fn without_fragment(url: &Url) -> Url {

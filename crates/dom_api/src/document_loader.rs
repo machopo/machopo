@@ -489,9 +489,7 @@ pub fn sheet_fetched(
     let Some((document, quirks, document_url)) = engine.dom_mut().read(|cx| {
         let document = cx.node_by_id(sent.document)?;
         let quirks = cx.quirks_mode(document) == dom::QuirksMode::Quirks;
-        let url = cx
-            .document_url(document)
-            .and_then(|url| url::Url::parse(&url.to_string()).ok());
+        let url = cx.parsed_document_url(document);
         Some((cx.root(document), quirks, url))
     }) else {
         return (true, None, engine);
@@ -909,7 +907,7 @@ fn content_loaded(engine: &mut dyn ScriptEngine, frame: FrameId, document: &Node
         let (dom, layout) = engine.local_root_dom_and_layout(root);
         let target = dom.mutate(|cx| {
             let document = document.get(cx.gc);
-            let url = url::Url::parse(&cx.document_url(document)?.to_string()).ok()?;
+            let url = cx.parsed_document_url(document)?;
             let element = crate::fragment_target(cx, document, &url)?;
             Some((cx.node_id(document), element))
         });

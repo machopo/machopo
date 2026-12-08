@@ -29,6 +29,64 @@ fn a_window_and_its_document_know_each_other() {
     });
 }
 
+/// A document's URL is parsed as it is set, and what is kept follows it:
+/// its parts, its origin and its base URL are the new URL's at once. One
+/// that doesn't parse has none, its text still kept; the text is as it
+/// was given, not what it parsed to.
+#[test]
+fn a_documents_parsed_url_follows_its_url() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        assert!(cx.parsed_document_url(document).is_none());
+        cx.with_parsed_document_url(document, |url| assert!(url.is_none()));
+
+        cx.set_document_url(document, "https://a.test:8443/dir/page?q#one");
+        cx.with_parsed_document_url(document, |url| {
+            let url = url.expect("it parses");
+            assert_eq!(
+                (url.host_str(), url.port(), url.path(), url.fragment()),
+                (Some("a.test"), Some(8443), "/dir/page", Some("one"))
+            );
+        });
+        let origin = || {
+            cx.document_origin(document)
+                .map(|origin| origin.ascii_serialization())
+        };
+        assert_eq!(origin().as_deref(), Some("https://a.test:8443"));
+        assert_eq!(
+            cx.document_base_url(document).unwrap().host_str(),
+            Some("a.test")
+        );
+
+        cx.set_document_url(document, "http://b.test/#two");
+        assert_eq!(
+            cx.parsed_document_url(document).unwrap().as_str(),
+            "http://b.test/#two"
+        );
+        assert_eq!(origin().as_deref(), Some("http://b.test"));
+        assert_eq!(
+            cx.document_base_url(document).unwrap().host_str(),
+            Some("b.test")
+        );
+
+        cx.set_document_url(document, "not a url");
+        assert_eq!(&*cx.document_url(document).unwrap().to_str(), "not a url");
+        assert!(cx.parsed_document_url(document).is_none());
+        assert_eq!(origin(), None);
+
+        cx.set_document_url(document, "HTTPS://C.test");
+        assert_eq!(
+            &*cx.document_url(document).unwrap().to_str(),
+            "HTTPS://C.test"
+        );
+        assert_eq!(
+            cx.parsed_document_url(document).unwrap().as_str(),
+            "https://c.test/"
+        );
+    });
+}
+
 #[test]
 #[should_panic(expected = "a document has one window")]
 fn a_document_has_one_window() {

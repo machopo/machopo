@@ -610,10 +610,9 @@ impl<'gc> Cx<'_, 'gc> {
             {
                 return source;
             }
-            let about = self
-                .document_url(at)
-                .and_then(|url| url::Url::parse(&url.to_str()).ok())
-                .is_some_and(|url| matches!(url.scheme(), "about" | "javascript"));
+            let about = self.with_parsed_document_url(at, |url| {
+                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))
+            });
             match self.frame_owner(at) {
                 Some(owner) if about => at = self.document_of(owner),
                 _ => break,
@@ -643,9 +642,7 @@ impl<'gc> Cx<'_, 'gc> {
         if self.has_opaque_origin(document) {
             return Some(url::Origin::new_opaque());
         }
-        self.document_url(document)
-            .and_then(|url| url::Url::parse(&url.to_str()).ok())
-            .map(|url| url.origin())
+        self.with_parsed_document_url(document, |url| url.map(url::Url::origin))
     }
 
     /// Sets whether `document`'s agent cluster is origin-keyed

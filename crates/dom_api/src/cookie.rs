@@ -80,8 +80,7 @@ fn access<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Access {
     let in_context = crate::history::is_fully_active(cx, document);
     let through = cx.origin_document(document);
     let url = cx
-        .document_url(through)
-        .and_then(|url| url::Url::parse(&url.to_str()).ok())
+        .parsed_document_url(through)
         .filter(|url| matches!(url.scheme(), "http" | "https"));
     let (true, Some(url)) = (in_context, url) else {
         return Access::Averse;

@@ -38,9 +38,7 @@ fn url_context<'gc>(
     document: NodeRef<'gc>,
     base: Option<url::Url>,
 ) -> Option<css::UrlContext> {
-    let url = cx
-        .document_url(document)
-        .and_then(|url| url::Url::parse(&url.to_str()).ok());
+    let url = cx.parsed_document_url(document);
     let base = base.or_else(|| cx.document_base_url(document))?;
     Some(match url {
         Some(url) => css::UrlContext::new(base, url.as_str()),

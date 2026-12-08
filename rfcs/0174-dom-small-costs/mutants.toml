@@ -1,0 +1,70 @@
+# Stage 1a: a document's URL parsed once as it is set.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "a_documents_parsed_url"]
+timeout = 900
+
+[[mutant]]
+name = "1a: the URL is never parsed"
+file = "crates/dom/src/window.rs"
+from = '''            parsed: ::url::Url::parse(url).ok(),
+        };'''
+to = '''            parsed: None,
+        };'''
+
+[[mutant]]
+name = "1a: a URL set again keeps what the first parsed to"
+file = "crates/dom/src/window.rs"
+from = '''        *data.into_ref().url.get().borrow_mut() = crate::DocumentUrl {
+            text: DomString::new(url),
+            parsed: ::url::Url::parse(url).ok(),
+        };'''
+to = '''        let mut kept = data.into_ref().url.get().borrow_mut();
+        kept.text = DomString::new(url);
+        kept.parsed = kept.parsed.take().or_else(|| ::url::Url::parse(url).ok());
+        drop(kept);'''
+
+[[mutant]]
+name = "1a: a location reads about:blank whatever its document's URL"
+file = "crates/dom_api/src/location.rs"
+from = '''            Some(url) => f(url),'''
+to = '''            Some(_) => f(&blank()),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "location"]
+
+[[mutant]]
+name = "1a: no document has its origin from its frame's owner"
+file = "crates/dom/src/frame.rs"
+from = '''                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))'''
+to = '''                url.is_some_and(|_| false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "a_document_has_its_origin"]
+
+[[mutant]]
+name = "1a: a javascript: URL's document has its origin from itself"
+file = "crates/dom/src/frame.rs"
+from = '''                url.is_some_and(|url| matches!(url.scheme(), "about" | "javascript"))'''
+to = '''                url.is_some_and(|url| matches!(url.scheme(), "about"))'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "a_document_has_its_origin"]
+
+[[mutant]]
+name = "1a: a document's origin is its URL's whatever it parsed to"
+file = "crates/dom/src/frame.rs"
+from = '''        self.with_parsed_document_url(document, |url| url.map(url::Url::origin))'''
+to = '''        self.with_parsed_document_url(document, |_| None)'''
+
+[[mutant]]
+name = "1a: a srcdoc document keeps no base URL as its iframe lets it go"
+file = "crates/dom/src/base.rs"
+from = '''url.and_then(about_path) == Some("srcdoc"));'''
+to = '''url.and_then(about_path) == Some("no"));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "-p", "dom_api", "-p", "dom_js"]
+
+[[mutant]]
+name = "1a: an about:blank document takes no about base URL"
+file = "crates/dom/src/base.rs"
+from = '''url.and_then(about_path) == Some("blank"));'''
+to = '''url.and_then(about_path) == Some("no"));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "-p", "dom_api", "-p", "dom_js"]

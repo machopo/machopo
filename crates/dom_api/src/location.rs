@@ -25,9 +25,22 @@ pub(crate) fn url_of<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Location>) -> Url {
     if let Some(global) = cx.location_worker(this) {
         return cx.worker_global_url(global).clone();
     }
-    relevant_document(cx, this)
-        .and_then(|document| crate::history::document_url(cx, document))
-        .unwrap_or_else(blank)
+    with_url(cx, this, Url::clone)
+}
+
+/// `f` with the location's URL (`url_of`'s), lent: a getter reads its part
+/// with no copy of the URL.
+fn with_url<'gc, R>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Location>, f: impl FnOnce(&Url) -> R) -> R {
+    if let Some(global) = cx.location_worker(this) {
+        return f(cx.worker_global_url(global));
+    }
+    match relevant_document(cx, this) {
+        Some(document) => cx.with_parsed_document_url(document, |url| match url {
+            Some(url) => f(url),
+            None => f(&blank()),
+        }),
+        None => f(&blank()),
+    }
 }
 
 fn blank() -> Url {
@@ -92,7 +105,7 @@ fn check_may_navigate<'gc>(
 }
 
 fn get<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Location>, part: fn(&Url) -> &str) -> DomStr<'gc> {
-    DomStr::Owned(part(&url_of(cx, this)).into())
+    DomStr::Owned(with_url(cx, this, |url| part(url).into()))
 }
 
 /// A setter's steps: nothing without a relevant document; else `set`
@@ -276,9 +289,9 @@ pub(crate) fn origin<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Location>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    Ok(DomStr::Owned(
-        quirks::origin(&url_of(cx, this)).as_str().into(),
-    ))
+    Ok(DomStr::Owned(with_url(cx, this, |url| {
+        quirks::origin(url).as_str().into()
+    })))
 }
 
 pub(crate) fn protocol<'gc>(

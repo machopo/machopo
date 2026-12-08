@@ -946,7 +946,28 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn document_url(&self, document: NodeRef<'gc>) -> Option<DomString> {
         let data = self.document_data(document)?;
         let url = data.into_ref().url.get().borrow();
-        (!url.is_empty()).then(|| url.clone())
+        (!url.text.is_empty()).then(|| url.text.clone())
+    }
+
+    /// `f` with `document`'s URL as it parsed when it was set: none for a
+    /// document with no URL or one that didn't parse. Lent, no copy made;
+    /// `f` sets no document's URL.
+    pub fn with_parsed_document_url<R>(
+        &self,
+        document: NodeRef<'gc>,
+        f: impl FnOnce(Option<&::url::Url>) -> R,
+    ) -> R {
+        match self.document_data(document) {
+            Some(data) => f(data.into_ref().url.get().borrow().parsed.as_ref()),
+            None => f(None),
+        }
+    }
+
+    /// A copy of `document`'s URL as it parsed when it was set
+    /// (`with_parsed_document_url`'s), for a caller that keeps or changes
+    /// it.
+    pub fn parsed_document_url(&self, document: NodeRef<'gc>) -> Option<::url::Url> {
+        self.with_parsed_document_url(document, |url| url.cloned())
     }
 
     /// Whether something (an `<img>`'s request) delays `document`'s load
@@ -1203,7 +1224,12 @@ impl<'gc> Cx<'_, 'gc> {
     /// Sets `document`'s URL.
     pub fn set_document_url(&self, document: NodeRef<'gc>, url: &str) {
         let data = self.ensure_document_data(document);
-        *data.into_ref().url.get().borrow_mut() = DomString::new(url);
+        // Parsed here, once: its origin, its scheme and its `location`'s
+        // parts are asked for far more often than it is set.
+        *data.into_ref().url.get().borrow_mut() = crate::DocumentUrl {
+            text: DomString::new(url),
+            parsed: ::url::Url::parse(url).ok(),
+        };
         self.base_url_stale(document);
     }
 
@@ -1749,7 +1775,10 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         rare: None,
         window: None,
         relevant_window: None,
-        url: LocalExternal::new(RefCell::new(DomString::new(""))),
+        url: LocalExternal::new(RefCell::new(crate::DocumentUrl {
+            text: DomString::new(""),
+            parsed: None,
+        })),
         content_type: LocalExternal::new(RefCell::new(DomString::new(""))),
         encoding: LocalExternal::new(Cell::new(encoding_rs::UTF_8)),
         referrer: LocalExternal::new(RefCell::new(Box::from(""))),

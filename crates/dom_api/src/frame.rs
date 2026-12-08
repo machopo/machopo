@@ -138,8 +138,7 @@ pub fn child_navigation_here<'gc>(
     }
     url.fragment()?;
     let current = cx
-        .document_url(document)
-        .and_then(|current| url::Url::parse(&current.to_str()).ok())
+        .parsed_document_url(document)
         .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
     let without = |url: &url::Url| {
         let mut url = url.clone();

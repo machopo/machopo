@@ -471,6 +471,75 @@ fn a_remote_windows_children_are_in_the_order_they_are_put() {
     });
 }
 
+/// The document a document has its origin from: itself; for a child
+/// frame's `about:` or `javascript:` document with no source set, its
+/// iframe's document (and on up through such documents); the source it
+/// was given, whatever its URL; itself again once sandboxed into an
+/// origin of its own. Its origin is that document's URL's.
+#[test]
+fn a_document_has_its_origin_from_its_frames_owner_or_its_source() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let top = cx.document_of(body);
+        cx.set_document_url(top, "https://a.test/top");
+        // A content document at `url` of a new iframe in `parent`, and
+        // its root element.
+        fn child_of<'gc>(
+            cx: &Cx<'_, 'gc>,
+            parent: NodeRef<'gc>,
+            url: &str,
+        ) -> (NodeRef<'gc>, NodeRef<'gc>) {
+            let iframe = cx.create_element(cx.document_of(parent), QualName::html("iframe"));
+            cx.append_child(parent, iframe).unwrap();
+            let child = cx.create_document(true);
+            cx.set_document_url(child, url);
+            set_content_document(cx, iframe, child);
+            let html = cx.create_element(child, QualName::html("html"));
+            cx.append_child(child, html).unwrap();
+            (child, html)
+        }
+        let from = |document| cx.node_id(cx.origin_document(document));
+        let origin = |document| {
+            cx.document_origin(document)
+                .map(|origin| origin.ascii_serialization())
+        };
+        assert_eq!(from(top), cx.node_id(top));
+
+        // Through its iframe's document, and that one's.
+        let (blank, blank_html) = child_of(cx, body, "about:blank");
+        let (srcdoc, _) = child_of(cx, blank_html, "about:srcdoc");
+        let (script, _) = child_of(cx, body, "javascript:1");
+        for document in [blank, srcdoc, script] {
+            assert_eq!(from(document), cx.node_id(top));
+            assert_eq!(origin(document).as_deref(), Some("https://a.test"));
+        }
+
+        // One at a URL of its own is its own, in whatever document.
+        let (other, other_html) = child_of(cx, body, "https://b.test/");
+        assert_eq!(from(other), cx.node_id(other));
+        assert_eq!(origin(other).as_deref(), Some("https://b.test"));
+        let (inner, _) = child_of(cx, other_html, "about:blank");
+        assert_eq!(from(inner), cx.node_id(other));
+
+        // A source set, whatever the URLs and the frame's owner.
+        cx.set_origin_source(inner, top);
+        assert_eq!(from(inner), cx.node_id(top));
+        assert_eq!(origin(inner).as_deref(), Some("https://a.test"));
+        // A source's source: the first one's, as it is set.
+        let (third, _) = child_of(cx, other_html, "about:blank");
+        cx.set_origin_source(third, inner);
+        assert_eq!(from(third), cx.node_id(top));
+
+        // Sandboxed into an origin of its own: itself, an opaque origin.
+        cx.set_sandbox(blank, 1, true, false);
+        assert_eq!(from(blank), cx.node_id(blank));
+        assert!(!cx.document_origin(blank).unwrap().is_tuple());
+        // And what had its origin through it has that one now.
+        assert_eq!(from(srcdoc), cx.node_id(blank));
+    });
+}
+
 /// `document` is `iframe`'s content document now: its frame's (made if
 /// it has none).
 fn set_content_document<'gc>(
