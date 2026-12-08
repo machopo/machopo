@@ -50,6 +50,7 @@ impl FrameClient for Router {
         url: &str,
         replace: bool,
         _: bool,
+        _: protocol::network::ReferrerPolicy,
     ) {
         self.1
             .borrow_mut()

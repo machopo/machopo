@@ -1796,6 +1796,25 @@ impl RenderProcessHost {
             .cloned()
     }
 
+    /// Updates document `loader`'s policy container referrer policy in place
+    /// when a `<meta name="referrer">` element is applied (Chromium's
+    /// `PolicyContainerHost::SetReferrerPolicy`).
+    pub(crate) fn set_loader_referrer_policy(
+        &self,
+        loader: u64,
+        policy: protocol::network::ReferrerPolicy,
+    ) {
+        if let Some(params) = self
+            .loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .params
+            .get_mut(&loader)
+        {
+            params.policy_container.referrer_policy = policy;
+        }
+    }
+
     /// Registers a standalone loader for browser-owned `SharedWorker` `token`
     /// before `RendererMsg::CreateSharedWorker` is sent. `outside_origin` is
     /// the creator's origin so opaque `data:` module shared workers can issue

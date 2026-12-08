@@ -128,6 +128,7 @@ fn a_request_waits_for_its_fetch_and_delays_the_load_event() {
             url: "https://example.test/a.png".to_owned(),
             document: id,
             initiator: dom::LoadInitiator::Element(asker),
+            referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
         }]
     );
 }
@@ -998,4 +999,62 @@ fn a_waiting_image_is_held_by_its_window() {
             "nothing holds it after its task"
         )
     });
+}
+
+#[test]
+fn referrerpolicy_relevant_mutations_compare_canonical_state() {
+    let mut dom = crate::run::dom();
+    let (document, element) = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let element = img(cx, document, "a.png");
+        run_updates(cx);
+        cx.image_fetched("https://example.test/a.png", None, true);
+        (cx.root(document), cx.root(element))
+    });
+    let mut queued_after = |value: Option<&str>| {
+        dom.mutate(|cx| {
+            let el = element.get(cx.gc);
+            match value {
+                Some(v) => cx.set_attribute(el, "referrerpolicy", v),
+                None => {
+                    cx.remove_attribute(el, "referrerpolicy");
+                }
+            }
+            let queued = cx.image_update_queued(el);
+            if queued {
+                run_updates(cx);
+                cx.image_fetched("https://example.test/a.png", None, true);
+            }
+            queued
+        })
+    };
+
+    // Absent -> invalid stays in the default state.
+    assert!(!queued_after(Some("invalid")));
+    // Invalid -> other invalid stays in the default state.
+    assert!(!queued_after(Some("other-invalid")));
+    // Invalid -> empty stays in the default state.
+    assert!(!queued_after(Some("")));
+    // Empty -> empty stays in the default state.
+    assert!(!queued_after(Some("")));
+    // Empty -> invalid stays in the default state.
+    assert!(!queued_after(Some("bogus")));
+    // Invalid -> absent stays in the default state.
+    assert!(!queued_after(None));
+
+    // Default -> `no-referrer` is a state change.
+    assert!(queued_after(Some("no-referrer")));
+    // Case-only change stays in `no-referrer`.
+    assert!(!queued_after(Some("NO-REFERRER")));
+    // `no-referrer` -> `origin` is a state change and snapshots onto ImageFetch.
+    assert!(queued_after(Some("origin")));
+    let _ = dom.take_image_fetches();
+    dom.mutate(|cx| {
+        cx.set_document_referrer_policy(document.get(cx.gc), dom::ReferrerPolicy::NoReferrer);
+        cx.set_attribute(element.get(cx.gc), "src", "b.png");
+        run_updates(cx);
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].referrer_policy, dom::ReferrerPolicy::Origin);
 }

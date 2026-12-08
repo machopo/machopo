@@ -244,6 +244,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         initiator: &dom::NodeRoot,
         url: &str,
         replace: bool,
+        referrer_policy: dom::ReferrerPolicy,
     ) {
         let (state, _) = self.scope.state_mut();
         let (document, has_user_activation) = state.dom.read(|cx| {
@@ -278,6 +279,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 url,
                 replace,
                 has_user_activation,
+                dom_api::referrer_policy_to_protocol(referrer_policy),
             );
         }
     }

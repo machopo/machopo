@@ -124,6 +124,51 @@ pub enum ReferrerPolicy {
     UnsafeUrl = 8,
 }
 
+impl ReferrerPolicy {
+    /// Parses a W3C Referrer Policy token ASCII case-insensitively (HTML's
+    /// `referrerpolicy` enumerated attribute states; returns `None` for the
+    /// empty string or any unknown token).
+    pub fn parse_token(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("no-referrer") {
+            Some(Self::NoReferrer)
+        } else if value.eq_ignore_ascii_case("no-referrer-when-downgrade") {
+            Some(Self::NoReferrerWhenDowngrade)
+        } else if value.eq_ignore_ascii_case("same-origin") {
+            Some(Self::SameOrigin)
+        } else if value.eq_ignore_ascii_case("origin") {
+            Some(Self::Origin)
+        } else if value.eq_ignore_ascii_case("strict-origin") {
+            Some(Self::StrictOrigin)
+        } else if value.eq_ignore_ascii_case("origin-when-cross-origin") {
+            Some(Self::OriginWhenCrossOrigin)
+        } else if value.eq_ignore_ascii_case("strict-origin-when-cross-origin") {
+            Some(Self::StrictOriginWhenCrossOrigin)
+        } else if value.eq_ignore_ascii_case("unsafe-url") {
+            Some(Self::UnsafeUrl)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves [`Self::Default`] to the W3C default referrer policy
+    /// (`strict-origin-when-cross-origin`).
+    pub const fn effective(self) -> Self {
+        match self {
+            Self::Default => Self::StrictOriginWhenCrossOrigin,
+            other => other,
+        }
+    }
+
+    /// Returns `self` unless it is [`Self::Default`], in which case `fallback`
+    /// is returned.
+    pub const fn or_fallback(self, fallback: Self) -> Self {
+        match self {
+            Self::Default => fallback,
+            other => other,
+        }
+    }
+}
+
 /// Fetch's request referrer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Referrer {

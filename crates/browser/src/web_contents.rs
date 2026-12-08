@@ -8399,6 +8399,40 @@ impl WebContents {
                     self.received_bad_message_from(hosts, renderer, reason);
                 }
             }
+            RendererHostMsg::DidUpdateReferrerPolicy { frame, policy } => {
+                match self.frame_tree.lookup_local(renderer, *frame) {
+                    Some(LocalLookup::Current(node)) => {
+                        let Some(host) = self.frame_tree.host(node) else {
+                            return;
+                        };
+                        if local_root.is_some_and(|routed| routed != host.local_root) {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::ReferrerPolicyOfUnknownFrame,
+                            );
+                        }
+                        if host.crashed {
+                            return;
+                        }
+                        if let Some((loader_renderer, loader_id)) =
+                            self.frame_tree.set_referrer_policy(node, *policy)
+                            && loader_renderer == renderer
+                            && let Some(rph) = hosts.host_by_id(renderer)
+                        {
+                            rph.set_loader_referrer_policy(loader_id, *policy);
+                        }
+                    }
+                    Some(LocalLookup::Retired) => {}
+                    Some(LocalLookup::Speculative(_)) | None => {
+                        self.received_bad_message_from(
+                            hosts,
+                            renderer,
+                            BadMessageReason::ReferrerPolicyOfUnknownFrame,
+                        );
+                    }
+                }
+            }
             RendererHostMsg::DidChangeSrcDoc { frame, srcdoc } => {
                 let node = match self.frame_tree.resolve_owner_child_token(
                     renderer,

@@ -4516,6 +4516,8 @@ mod tests {
                 document: &doc,
                 navigation: &close,
                 has_user_activation: false,
+                referrer_policy: protocol::network::ReferrerPolicy::Default,
+                noreferrer: false,
             },
             &dom,
         );
@@ -4584,6 +4586,8 @@ mod tests {
                 document: &doc,
                 navigation: &close,
                 has_user_activation: false,
+                referrer_policy: protocol::network::ReferrerPolicy::Default,
+                noreferrer: false,
             },
             &dom,
         );

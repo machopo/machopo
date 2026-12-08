@@ -78,18 +78,19 @@ pub struct NavigationRequest {
 impl NavigationRequest {
     /// The navigation numbered `begin_id` to `url` (none: a reload), of the
     /// frame whose iframe is `owner` (none: the top-level frame's), as
-    /// script in `initiator` asked.
+    /// script in `initiator` asked, with request-level `request_policy`.
     pub fn new<'gc>(
         cx: &dom::Cx<'_, 'gc>,
         begin_id: u64,
         owner: Option<dom::NodeRef<'gc>>,
         initiator: dom::NodeRef<'gc>,
         url: Option<&str>,
+        request_policy: dom::ReferrerPolicy,
     ) -> Self {
-        let no_referrer = owner.is_some_and(|owner| {
-            cx.attribute_value_by_id(owner, dom::names::local::REFERRERPOLICY)
-                .is_some_and(|policy| policy.borrow().to_str().eq_ignore_ascii_case("no-referrer"))
-        });
+        let effective = request_policy
+            .or_fallback(cx.document_referrer_policy(initiator))
+            .effective();
+        let no_referrer = owner.is_some() && effective == dom::ReferrerPolicy::NoReferrer;
         let blank = url.is_some_and(|url| {
             url::Url::parse(url).is_ok_and(|url| url.scheme() == "about" && url.path() == "blank")
         });
@@ -276,6 +277,42 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
             }
             ElementChange::Autofocus(element) => {
                 crate::focus::autofocus_inserted(host, element);
+                continue;
+            }
+            ElementChange::MetaReferrer(meta) => {
+                // HTML §4.2.5.1 ("referrer"): re-check connectedness, document
+                // tree membership, `name="referrer"`, and current `content` at
+                // post-insertion time (earlier scripts in the same insertion
+                // may have mutated or disconnected the `<meta>`).
+                let updated = host.mutate(|cx| {
+                    let meta = cx.node_by_id(meta)?;
+                    if !cx.is_connected(meta) || cx.containing_shadow_root(meta).is_some() {
+                        return None;
+                    }
+                    let is_referrer = cx
+                        .attribute_value_by_id(meta, names::local::NAME)
+                        .is_some_and(|name| {
+                            name.borrow().to_str().eq_ignore_ascii_case("referrer")
+                        });
+                    if !is_referrer {
+                        return None;
+                    }
+                    let content = cx.attribute_value_by_id(meta, names::CONTENT)?;
+                    let policy = protocol::network::ReferrerPolicy::parse_meta_token(
+                        &content.borrow().to_str(),
+                    )?;
+                    let doc = cx.document_of(meta);
+                    cx.set_document_referrer_policy(
+                        doc,
+                        crate::referrer_policy_from_protocol(policy),
+                    );
+                    Some((cx.root(doc), policy))
+                });
+                if let Some((doc, policy)) = updated {
+                    host.with_frames(|frames, dom| {
+                        frames.referrer_policy_changed(dom, &doc, policy);
+                    });
+                }
                 continue;
             }
             ElementChange::ModulePreload(link) => {
@@ -691,6 +728,9 @@ pub struct WindowOpen<'a> {
     pub noopener: bool,
     /// It suppresses the navigation referrer (`noreferrer`).
     pub noreferrer: bool,
+    /// Element-level referrer policy override (`<a referrerpolicy>` /
+    /// `<area referrerpolicy>`), or `Default` to inherit the opener's policy.
+    pub referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// What was made of a new window (`frame_ops::open_window`).
@@ -827,6 +867,11 @@ pub(crate) fn open<H: ScriptHost>(
         user_gesture,
         noopener,
         noreferrer,
+        if noreferrer {
+            dom::ReferrerPolicy::NoReferrer
+        } else {
+            dom::ReferrerPolicy::Default
+        },
         entry_base_url,
     )
     .map(crate::typed::DomWindowRoot::Local))
@@ -857,6 +902,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     user_gesture: bool,
     noopener: bool,
     noreferrer: bool,
+    referrer_policy: dom::ReferrerPolicy,
     creator_base_url: Option<url::Url>,
 ) -> Option<Persistent<dom::Window>> {
     let creator_base_url = creator_base_url.filter(|_| {
@@ -868,6 +914,11 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     if !host.mutate(|cx| may_open_window(cx, opener.get(cx.gc), target)) {
         return None;
     }
+    let effective_policy = if noreferrer {
+        dom::ReferrerPolicy::NoReferrer
+    } else {
+        referrer_policy
+    };
     let opened = crate::frame_ops::open_window(
         host,
         opener,
@@ -877,6 +928,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             user_gesture,
             noopener,
             noreferrer,
+            referrer_policy: crate::referrer_policy_to_protocol(effective_policy),
         },
     );
     let new_document = match opened {
@@ -897,13 +949,15 @@ pub(crate) fn open_new_window<H: ScriptHost>(
         // its initial `about:blank`, no `load` fired (Blink commits it in
         // place).
         if let Some(url) = url.filter(|url| !url_matches_about_blank(url)) {
-            cx.request_navigation_from(
+            cx.request_navigation_with_referrer(
                 new_document,
                 dom::NavigationInitiator::Document(opener.get(cx.gc)),
                 dom::FrameNavigation::To {
                     url: url.into(),
                     replace: false,
                 },
+                effective_policy,
+                noreferrer,
             );
         }
         cx.window_of(new_document)

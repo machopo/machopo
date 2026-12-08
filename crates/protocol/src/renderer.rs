@@ -1561,6 +1561,15 @@ pub enum RendererHostMsg {
         frame: crate::FrameToken,
         sandbox: crate::sandbox::SandboxFlags,
     },
+    /// `PolicyContainerHost::SetReferrerPolicy`: `frame`'s active document
+    /// applied a `<meta name="referrer">` element; the browser updates the
+    /// frame's policy container and current loader params so subsequent
+    /// navigations, `blob:` URLs, and workers inherit `policy`. A frame this
+    /// renderer does not own is a bad message.
+    DidUpdateReferrerPolicy {
+        frame: crate::LocalFrameToken,
+        policy: crate::network::ReferrerPolicy,
+    },
     /// `FrameHost::DidChangeSrcDoc`: child frame `frame`'s iframe's `srcdoc`
     /// is `srcdoc` now (empty without one), as the frame was made and as
     /// the attribute changes: the browser keeps it, for the frame's

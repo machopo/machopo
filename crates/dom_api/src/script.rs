@@ -136,10 +136,14 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
             ScriptCors::Anonymous
         }
     });
+    let referrer_policy = crate::image::element_referrer_policy(cx, script)
+        .or_fallback(cx.document_referrer_policy(document))
+        .effective();
     Prepared::Wasm(ScriptRequest {
         url: url.into(),
         cors,
         charset: None,
+        referrer_policy,
     })
 }
 
@@ -260,10 +264,14 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
             cors.unwrap_or(ScriptCors::Anonymous),
         );
     }
+    let referrer_policy = crate::image::element_referrer_policy(cx, script)
+        .or_fallback(cx.document_referrer_policy(document))
+        .effective();
     let request = ScriptRequest {
         url: url.into(),
         cors,
         charset: attr(names::local::CHARSET),
+        referrer_policy,
     };
     // HTML's step that picks the list it waits in.
     if flags.parser_inserted && !is_async {
@@ -576,13 +584,21 @@ pub fn send_script_fetches_for(
         let Some((frame, frame_token, frame_document)) = frame_of(fetch.document) else {
             continue;
         };
-        let (origin, request_origin) = crate::engine::load_origin(
+        let (mut origin, request_origin) = crate::engine::load_origin(
             dom,
             fetch.document,
             frame_token,
             frame_document.as_ref(),
             &fetch.initiator,
         );
+        if !fetch.module {
+            origin.referrer = dom.read(|cx| {
+                let doc = cx.node_by_id(fetch.document)?;
+                crate::fetch::document_referrer_url(cx, doc)
+            });
+            origin.referrer_policy =
+                crate::referrer_policy_to_protocol(fetch.request.referrer_policy);
+        }
         if let Some(request_id) = sink.start_script_fetch(
             frame,
             fetch.document,

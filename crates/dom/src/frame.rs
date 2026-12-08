@@ -37,6 +37,11 @@ pub enum ElementChange {
     /// An element with an `autofocus` attribute became connected (HTML's
     /// "autofocus" steps are to run for it).
     Autofocus(NodeId),
+    /// A `<meta name="referrer">` element in a document tree became connected
+    /// or had its `name`/`content` attribute changed: processed in tree order
+    /// during post-insertion steps (HTML §4.2.5.1, Blink's
+    /// `HTMLMetaElement::ProcessReferrerPolicyData`).
+    MetaReferrer(NodeId),
 }
 
 /// What happened to an `<iframe>`.
@@ -96,6 +101,8 @@ pub struct NavigationRequest {
     pub document: NodeId,
     pub initiator: NodeId,
     pub navigation: FrameNavigation,
+    pub referrer_policy: crate::ReferrerPolicy,
+    pub noreferrer: bool,
 }
 
 /// A navigation of a frame of another process to `url`, asked for by
@@ -107,6 +114,7 @@ pub struct RemoteNavigationRequest {
     pub initiator: NodeId,
     pub url: String,
     pub replace: bool,
+    pub referrer_policy: crate::ReferrerPolicy,
 }
 
 /// What script asks of a window of another process, which the browser
@@ -361,6 +369,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             if self.has_seen(crate::form::PRAGMAS_SEEN)
                 && (name == QualifiedName::plain(names::local::HTTP_EQUIV)
+                    || name == QualifiedName::plain(names::local::NAME)
                     || name == QualifiedName::plain(names::local::CONTENT))
             {
                 self.pragma_connected(element);
@@ -408,6 +417,26 @@ impl<'gc> Cx<'_, 'gc> {
         initiator: NavigationInitiator<'gc>,
         navigation: FrameNavigation,
     ) {
+        self.request_navigation_with_referrer(
+            document,
+            initiator,
+            navigation,
+            crate::ReferrerPolicy::Default,
+            false,
+        );
+    }
+
+    /// `request_navigation_from` carrying an explicit element-level referrer
+    /// policy (from `<a referrerpolicy>` / `<area referrerpolicy>`) and
+    /// `noreferrer` flag (from `rel="noreferrer"`).
+    pub fn request_navigation_with_referrer(
+        &self,
+        document: NodeRef<'gc>,
+        initiator: NavigationInitiator<'gc>,
+        navigation: FrameNavigation,
+        referrer_policy: crate::ReferrerPolicy,
+        noreferrer: bool,
+    ) {
         let initiator = match initiator {
             NavigationInitiator::Document(initiator) => initiator,
             NavigationInitiator::Context(context) => self
@@ -420,6 +449,8 @@ impl<'gc> Cx<'_, 'gc> {
             document: self.node_id(document),
             initiator: self.node_id(initiator),
             navigation,
+            referrer_policy,
+            noreferrer,
         });
         state.navigations.set(navigations);
         self.changes
@@ -437,6 +468,25 @@ impl<'gc> Cx<'_, 'gc> {
         url: String,
         replace: bool,
     ) {
+        self.request_remote_navigation_with_referrer(
+            target,
+            initiator,
+            url,
+            replace,
+            crate::ReferrerPolicy::Default,
+        );
+    }
+
+    /// `request_remote_navigation` carrying an explicit referrer policy (for
+    /// `<a referrerpolicy>` / `rel="noreferrer"` targeting a remote frame).
+    pub fn request_remote_navigation_with_referrer(
+        &self,
+        target: Gc<'gc, crate::RemoteWindow>,
+        initiator: NodeRef<'gc>,
+        url: String,
+        replace: bool,
+        referrer_policy: crate::ReferrerPolicy,
+    ) {
         // One whose frame is gone has nothing to navigate.
         let Some(target) = self.remote_window_token(target) else {
             return;
@@ -448,6 +498,7 @@ impl<'gc> Cx<'_, 'gc> {
             initiator: self.node_id(initiator),
             url,
             replace,
+            referrer_policy,
         });
         state.remote_navigations.set(navigations);
         self.changes

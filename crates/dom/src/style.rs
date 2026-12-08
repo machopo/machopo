@@ -1808,7 +1808,11 @@ impl<'gc> Cx<'_, 'gc> {
         if name == crate::slot::NAME_ATTRIBUTE {
             self.name_attribute_changed(element, old);
         }
-        if name == QualifiedName::plain(names::local::HTTP_EQUIV) && new.is_some() {
+        if (name == QualifiedName::plain(names::local::HTTP_EQUIV) && new.is_some())
+            || (name == crate::slot::NAME_ATTRIBUTE
+                && new.is_some_and(|value| value.eq_ignore_ascii_case("referrer"))
+                && element.qualified_name() == QualifiedName::html(names::META))
+        {
             self.see(crate::form::PRAGMAS_SEEN);
         }
         if name == AUTOFOCUS_ATTRIBUTE && new.is_some() {
@@ -1819,7 +1823,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         // A plain name's number is its local name's: one read of a table.
         if names::form_kind(name.raw()) & crate::form::CONTROL_ATTRIBUTE != 0 {
-            self.control_attribute_changed(element, name.raw(), new.is_some());
+            self.control_attribute_changed(element, name.raw(), old, new);
         }
         // After the input's type above: an input's value and type decide
         // its directionality if `auto`.

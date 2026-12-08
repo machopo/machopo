@@ -1566,6 +1566,20 @@ impl FrameTree {
         Ok(())
     }
 
+    /// Updates `frame`'s committed document's referrer policy in place
+    /// (`DidUpdateReferrerPolicy`; Chromium's
+    /// `PolicyContainerHost::SetReferrerPolicy`) and returns its current
+    /// `(renderer, loader)` pair so the loader's policy container stays in sync.
+    pub(crate) fn set_referrer_policy(
+        &mut self,
+        frame: FrameTreeNodeId,
+        policy: protocol::network::ReferrerPolicy,
+    ) -> Option<(RendererId, u64)> {
+        let node = self.node_mut(frame)?;
+        node.policy_container.referrer_policy = policy;
+        node.current_loader
+    }
+
     /// What `frame`'s next document is sandboxed by (its pending flags);
     /// none for a frame the tree doesn't have.
     pub(crate) fn pending_sandbox(&self, frame: FrameTreeNodeId) -> SandboxFlags {

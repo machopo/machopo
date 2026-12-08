@@ -66,13 +66,20 @@ pub fn send_image_fetches_for(
 ) {
     for fetch in dom.take_image_fetches_for(pred) {
         let (frame, frame_token, frame_document) = frame_of(fetch.document);
-        let (origin, request_origin) = crate::engine::load_origin(
+        let (mut origin, request_origin) = crate::engine::load_origin(
             dom,
             fetch.document,
             frame_token,
             frame_document.as_ref(),
             &fetch.initiator,
         );
+        if matches!(fetch.initiator, dom::LoadInitiator::Element(_)) {
+            origin.referrer = dom.read(|cx| {
+                let doc = cx.node_by_id(fetch.document)?;
+                crate::fetch::document_referrer_url(cx, doc)
+            });
+            origin.referrer_policy = crate::referrer_policy_to_protocol(fetch.referrer_policy);
+        }
         match sink.start_image_fetch(
             frame,
             fetch.document,
@@ -504,6 +511,17 @@ macro_rules! enumerated {
             ))
         }
     };
+}
+
+/// Parses an HTML element's `referrerpolicy` content attribute into its
+/// enumerated state (`Default` when absent, empty, or unrecognized).
+pub fn element_referrer_policy<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+) -> dom::ReferrerPolicy {
+    cx.attribute_value_by_id(element, names::local::REFERRERPOLICY)
+        .and_then(|value| dom::ReferrerPolicy::parse_token(&value.borrow().to_str()))
+        .unwrap_or_default()
 }
 
 enumerated!(

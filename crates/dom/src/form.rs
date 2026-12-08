@@ -729,11 +729,13 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         element: NodeRef<'gc>,
         local: NameId,
-        present: bool,
+        old: Option<&str>,
+        new: Option<&str>,
     ) {
+        let present = new.is_some();
         let kind = self.form_kind(element);
         if kind == 0 {
-            self.image_attribute_changed(element, local);
+            self.image_attribute_changed(element, local, old, new);
             self.script_attribute_changed(element, local, present);
             self.link_rel_changed(element, local);
         }

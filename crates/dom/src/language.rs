@@ -44,13 +44,23 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `node` connected, or its `http-equiv` or `content` changed while it
-    /// is: a `<meta http-equiv="content-language">`'s pragma (HTML's: its
+    /// `node` connected, or its `http-equiv`, `name` or `content` changed while
+    /// it is: handles `<meta name="referrer">` (recorded for post-insertion
+    /// tree-order execution via [`crate::ElementChange::MetaReferrer`], per
+    /// HTML §4.2.5.1) and `<meta http-equiv="content-language">` (its
     /// `content`'s first word, none if it has a comma, sets the document's
     /// pragma-set default language).
     pub(crate) fn pragma_connected(&self, node: NodeRef<'gc>) {
         if self.qualified_name(node) != Some(QualifiedName::html(names::META)) {
             return;
+        }
+        if self.containing_shadow_root(node).is_none()
+            && self
+                .attribute_value_by_id(node, names::local::NAME)
+                .is_some_and(|name| name.borrow().to_str().eq_ignore_ascii_case("referrer"))
+            && self.attribute_value_by_id(node, names::CONTENT).is_some()
+        {
+            self.record_element_change(crate::ElementChange::MetaReferrer(self.node_id(node)));
         }
         let equiv = self.attribute_value_by_id(node, names::local::HTTP_EQUIV);
         if !equiv.is_some_and(|equiv| {

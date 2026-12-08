@@ -84,6 +84,28 @@ pub(crate) fn navigate<'gc>(
     replace: bool,
     initiator: dom::NavigationInitiator<'gc>,
 ) {
+    navigate_with_referrer(
+        cx,
+        document,
+        url,
+        replace,
+        initiator,
+        dom::ReferrerPolicy::Default,
+        false,
+    );
+}
+
+/// [`navigate`] carrying an explicit element-level referrer policy and
+/// `noreferrer` flag (for hyperlink activation).
+pub(crate) fn navigate_with_referrer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    url: Url,
+    replace: bool,
+    initiator: dom::NavigationInitiator<'gc>,
+    referrer_policy: dom::ReferrerPolicy,
+    noreferrer: bool,
+) {
     // HTML's: a document unloading navigates nowhere (its unload counter;
     // Blink's `FrameNavigationDisabler` as its frame detaches).
     if !may_navigate(cx, document, &url, initiator) || cx.unloading(document) {
@@ -132,13 +154,15 @@ pub(crate) fn navigate<'gc>(
         return;
     }
     cx.cancel_javascript_urls(document);
-    cx.request_navigation_from(
+    cx.request_navigation_with_referrer(
         document,
         initiator,
         FrameNavigation::To {
             url: url.into(),
             replace,
         },
+        referrer_policy,
+        noreferrer,
     );
 }
 
@@ -678,7 +702,13 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
     for request in host.mutate(|cx| cx.take_remote_navigation_requests()) {
         let initiator = host.read(|cx| cx.node_by_id(request.initiator).map(|node| cx.root(node)));
         if let Some(initiator) = initiator {
-            host.navigate_remote(request.target, &initiator, &request.url, request.replace);
+            host.navigate_remote(
+                request.target,
+                &initiator,
+                &request.url,
+                request.replace,
+                request.referrer_policy,
+            );
         }
     }
     for request in host.mutate(|cx| cx.take_remote_window_requests()) {
@@ -709,7 +739,14 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
         }
         let same_document = matches!(request.navigation, FrameNavigation::SameDocument { .. });
         host.with_frames(|frames, dom| {
-            frames.navigate(dom, &document, &initiator, request.navigation);
+            frames.navigate_with_referrer(
+                dom,
+                &document,
+                &initiator,
+                request.navigation,
+                request.referrer_policy,
+                request.noreferrer,
+            );
         });
         // Within its document: what changed (its URL, a fragment scrolled
         // to) is drawn at the next frame.

@@ -111,6 +111,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             url: url.as_str().to_owned(),
             cors: Some(credentials),
             charset: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
         };
         let initiator = importer.map_or_else(
             || self.root.clone(),

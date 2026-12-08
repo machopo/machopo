@@ -73,12 +73,15 @@ pub fn navigate_child<H: ScriptHost>(
                 let request = parent_document.map(|parent_document| {
                     dom.mutate(|cx| {
                         cx.set_frame_navigating(frame_document.get(cx.gc), true);
+                        let owner_node = owner.get(cx.gc);
+                        let request_policy = crate::image::element_referrer_policy(cx, owner_node);
                         crate::NavigationRequest::new(
                             cx,
                             begin_id,
-                            Some(owner.get(cx.gc)),
+                            Some(owner_node),
                             parent_document.get(cx.gc),
                             Some(url),
+                            request_policy,
                         )
                     })
                 });
@@ -746,6 +749,7 @@ pub fn open_window<H: ScriptHost>(
             user_gesture: asked.user_gesture,
             noopener: asked.noopener,
             noreferrer: asked.noreferrer,
+            referrer_policy: asked.referrer_policy,
         });
         Some((frame, made))
     });
@@ -1157,6 +1161,32 @@ impl<E: FrameEngine> Frames<E> {
         }
     }
 
+    /// Notifies the browser that `document`'s frame applied a `<meta
+    /// name="referrer">` policy (Chromium's
+    /// `PolicyContainerHost::SetReferrerPolicy`).
+    pub fn referrer_policy_changed(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        policy: protocol::network::ReferrerPolicy,
+    ) {
+        let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((token, local_root)) = self.of_document(dom, id).and_then(|frame| {
+            Some((
+                self.token(dom, frame.id)?,
+                self.local_root_of(dom, frame.id)?,
+            ))
+        }) else {
+            return;
+        };
+        if let Some(client) = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.did_update_referrer_policy(token, policy);
+        }
+    }
+
     /// The frame showing `document` navigated, or is to (`FrameNavigation`),
     /// as the frame showing `initiator` asked: the host told, its local root's
     /// client at once (`FrameClient::navigate`), then booked on the frame.
@@ -1166,6 +1196,27 @@ impl<E: FrameEngine> Frames<E> {
         document: &NodeRoot,
         initiator: &NodeRoot,
         navigation: dom::FrameNavigation,
+    ) {
+        self.navigate_with_referrer(
+            dom,
+            document,
+            initiator,
+            navigation,
+            dom::ReferrerPolicy::Default,
+            false,
+        );
+    }
+
+    /// [`Self::navigate`] carrying an explicit element-level referrer policy
+    /// and `noreferrer` flag (for hyperlink activation).
+    pub fn navigate_with_referrer(
+        &mut self,
+        dom: &mut Dom,
+        document: &NodeRoot,
+        initiator: &NodeRoot,
+        navigation: dom::FrameNavigation,
+        referrer_policy: dom::ReferrerPolicy,
+        noreferrer: bool,
     ) {
         let (id, by, has_user_activation) = dom.read(|cx| {
             let initiator = initiator.get(cx.gc);
@@ -1189,6 +1240,11 @@ impl<E: FrameEngine> Frames<E> {
             None if matches!(navigation, dom::FrameNavigation::To { .. }) => return,
             None => frame,
         };
+        let effective_request_policy = if noreferrer {
+            dom::ReferrerPolicy::NoReferrer
+        } else {
+            referrer_policy
+        };
         let asked = crate::NavigationAsked {
             frame: self.token(dom, frame),
             initiator: self.token(dom, initiator),
@@ -1196,6 +1252,8 @@ impl<E: FrameEngine> Frames<E> {
             document,
             navigation: &navigation,
             has_user_activation,
+            referrer_policy: crate::referrer_policy_to_protocol(effective_request_policy),
+            noreferrer,
         };
         let begin_id = self
             .local_root_data_mut(local_root)
@@ -1212,12 +1270,17 @@ impl<E: FrameEngine> Frames<E> {
                 if child {
                     cx.set_frame_navigating(document, true);
                 }
+                let owner = cx.frame_owner(document).filter(|_| child);
+                let owner_policy = owner
+                    .map(|owner| crate::image::element_referrer_policy(cx, owner))
+                    .unwrap_or_default();
                 crate::NavigationRequest::new(
                     cx,
                     begin_id,
-                    cx.frame_owner(document).filter(|_| child),
+                    owner,
                     initiator_document.get(cx.gc),
                     url,
+                    effective_request_policy.or_fallback(owner_policy),
                 )
             });
             if let Some(found) = self.get_mut(frame) {

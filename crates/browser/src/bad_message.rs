@@ -45,6 +45,9 @@ pub enum BadMessageReason {
     /// A focus notification (`DidFocusFrame` or `FocusRemoteFrame`) naming a
     /// frame token this renderer does not own.
     FocusUnknownFrame,
+    /// A `DidUpdateReferrerPolicy` notification naming a frame token this
+    /// renderer does not own (or routed through the wrong local root).
+    ReferrerPolicyOfUnknownFrame,
     /// A commit of a navigation the browser didn't send the frame to commit
     /// (or has heard of), or the renderer's own of something but a child
     /// frame's `javascript:` URL (Chromium's

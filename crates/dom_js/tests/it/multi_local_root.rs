@@ -430,6 +430,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 url: "https://a.test/p-a.js".into(),
                 cors: None,
                 charset: None,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
             false,
         );
@@ -439,6 +440,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 url: "https://b.test/p-b.js".into(),
                 cors: None,
                 charset: None,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
             false,
         );

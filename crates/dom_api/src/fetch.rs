@@ -144,6 +144,18 @@ fn start<'gc, O: OpFront>(
     let record = cx.add_fetch(context, signal, promise, data.redirect, data.credentials);
     // (Making the `Request` moved the input's body: script can't reach
     // this one.)
+    // For Window clients, snapshot the active document's referrer policy now
+    // (Fetch's request snapshot) so an in-flight `FetchResource` cannot race
+    // with a subsequent `<meta name="referrer">` `DidUpdateReferrerPolicy`
+    // update on the main IPC channel. Workers have no `<meta>` and leave
+    // `Default` to fall back to the browser's `TrustedParams::referrer_policy`.
+    let referrer_policy = if document.is_some() {
+        data.referrer_policy
+            .or_fallback(cx.context_referrer_policy(context))
+            .effective()
+    } else {
+        data.referrer_policy
+    };
     cx.request_fetch(FetchHostRequest::Start(FetchRequest {
         id: cx.fetch_state(record).id,
         document,
@@ -157,10 +169,35 @@ fn start<'gc, O: OpFront>(
         cache: data.cache,
         initiator,
         referrer,
-        referrer_policy: data.referrer_policy,
+        referrer_policy,
         keepalive: data.keepalive,
     }));
     Ok(promise)
+}
+
+/// Resolves a Window document's HTTP(S) referrer source URL (W3C Referrer
+/// Policy §8.3), walking up past any `about:srcdoc` ancestor. Returns `None`
+/// for opaque origins or non-HTTP(S) URLs.
+pub(crate) fn document_referrer_url<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+) -> Option<String> {
+    if !crate::origin(cx, document).is_some_and(|origin| origin.is_tuple()) {
+        return None;
+    }
+    let mut current = document;
+    let raw = loop {
+        let url = cx.document_url(current)?.to_string();
+        let is_srcdoc = url::Url::parse(&url)
+            .is_ok_and(|parsed| parsed.scheme() == "about" && parsed.path() == "srcdoc");
+        if !is_srcdoc {
+            break url;
+        }
+        let owner = cx.frame_owner(current)?;
+        current = cx.document_of(owner);
+    };
+    let parsed = url::Url::parse(&raw).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(raw)
 }
 
 /// Resolves Fetch's `"client"` referrer source URL (W3C Referrer Policy §8.3):
@@ -172,21 +209,11 @@ fn client_referrer_url<'gc>(
     context: Gc<'gc, ExecutionContext>,
     document: Option<NodeId>,
 ) -> Option<String> {
-    let raw = if let Some(doc_id) = document {
-        let mut current = cx.node_by_id(doc_id)?;
-        loop {
-            let url = cx.document_url(current)?.to_string();
-            let is_srcdoc = url::Url::parse(&url)
-                .is_ok_and(|parsed| parsed.scheme() == "about" && parsed.path() == "srcdoc");
-            if !is_srcdoc {
-                break url;
-            }
-            let owner = cx.frame_owner(current)?;
-            current = cx.document_of(owner);
-        }
-    } else {
-        cx.context_url(context)?.to_string()
-    };
+    if let Some(doc_id) = document {
+        let doc = cx.node_by_id(doc_id)?;
+        return document_referrer_url(cx, doc);
+    }
+    let raw = cx.context_url(context)?.to_string();
     let parsed = url::Url::parse(&raw).ok()?;
     matches!(parsed.scheme(), "http" | "https").then_some(raw)
 }

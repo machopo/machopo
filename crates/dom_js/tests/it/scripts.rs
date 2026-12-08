@@ -325,6 +325,7 @@ fn an_external_scripts_fetch() {
         url: url.to_owned(),
         cors,
         charset: charset.map(str::to_owned),
+        referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
     };
     assert_eq!(
         requests,

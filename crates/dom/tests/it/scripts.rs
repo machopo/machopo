@@ -240,6 +240,7 @@ fn queued_scripts_take_their_turns() {
                     url: format!("https://example.test/{name}.js"),
                     cors: None,
                     charset: None,
+                    referrer_policy: dom::ReferrerPolicy::Default,
                 };
                 // `a` as soon as it can; the rest in order.
                 cx.queue_script(script, request, *name != "a");
@@ -331,6 +332,7 @@ fn a_moved_scripts_turn_is_its_first_documents() {
             url: "https://example.test/a.js".to_owned(),
             cors: None,
             charset: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
         };
         cx.queue_script(script, request, false);
         let other = cx.create_document(true);

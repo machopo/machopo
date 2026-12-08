@@ -349,3 +349,85 @@ fn document_referrer_defaults_empty_and_reflects_setter() {
         dom::ReferrerPolicy::SameOrigin
     );
 }
+
+#[test]
+fn navigation_request_no_referrer_combines_request_and_initiator_policy() {
+    let mut dom = TestDom::new();
+    let doc = document(&mut dom, true);
+    let iframe = dom.mutate(|cx| {
+        let d = doc.get(cx.gc);
+        let el = cx.create_element(d, dom::QualName::html("iframe"));
+        cx.root(el)
+    });
+    dom.read(|cx| {
+        let d = doc.get(cx.gc);
+        let owner = iframe.get(cx.gc);
+        // Top-level navigation never marks child `no_referrer`.
+        assert!(
+            !dom_api::NavigationRequest::new(
+                cx,
+                1,
+                None,
+                d,
+                Some("https://a.test/"),
+                dom::ReferrerPolicy::NoReferrer
+            )
+            .no_referrer
+        );
+        // Default initiator + default request -> false.
+        assert!(
+            !dom_api::NavigationRequest::new(
+                cx,
+                2,
+                Some(owner),
+                d,
+                Some("https://a.test/"),
+                dom::ReferrerPolicy::Default
+            )
+            .no_referrer
+        );
+        // Explicit request `no-referrer` -> true.
+        assert!(
+            dom_api::NavigationRequest::new(
+                cx,
+                3,
+                Some(owner),
+                d,
+                Some("https://a.test/"),
+                dom::ReferrerPolicy::NoReferrer
+            )
+            .no_referrer
+        );
+    });
+    dom.mutate(|cx| {
+        cx.set_document_referrer_policy(doc.get(cx.gc), dom::ReferrerPolicy::NoReferrer);
+    });
+    dom.read(|cx| {
+        let d = doc.get(cx.gc);
+        let owner = iframe.get(cx.gc);
+        // Inherited initiator `no-referrer` -> true.
+        assert!(
+            dom_api::NavigationRequest::new(
+                cx,
+                4,
+                Some(owner),
+                d,
+                Some("https://a.test/"),
+                dom::ReferrerPolicy::Default
+            )
+            .no_referrer
+        );
+        // Element `referrerpolicy="origin"` overrides initiator `no-referrer` -> false.
+        assert!(
+            !dom_api::NavigationRequest::new(
+                cx,
+                5,
+                Some(owner),
+                d,
+                Some("https://a.test/"),
+                dom::ReferrerPolicy::Origin
+            )
+            .no_referrer
+        );
+    });
+}

@@ -44,6 +44,9 @@ pub struct ScriptRequest {
     pub url: String,
     pub cors: Option<ScriptCors>,
     pub charset: Option<String>,
+    /// Snapshotted referrer policy (`<script referrerpolicy>` falling back to
+    /// its document's policy; `Default` for module graph loads wired separately).
+    pub referrer_policy: crate::ReferrerPolicy,
 }
 
 /// A `crossorigin` attribute's credentials mode (HTML's CORS settings

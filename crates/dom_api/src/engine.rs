@@ -209,6 +209,17 @@ pub trait FrameClient {
         let _ = (frame, sandbox);
     }
 
+    /// Local frame `frame`'s active document updated its referrer policy via
+    /// `<meta name="referrer">` (Chromium's
+    /// `PolicyContainerHost::SetReferrerPolicy`). Nothing by default.
+    fn did_update_referrer_policy(
+        &mut self,
+        frame: crate::LocalFrameToken,
+        policy: protocol::network::ReferrerPolicy,
+    ) {
+        let _ = (frame, policy);
+    }
+
     /// Child frame `frame` has its new document `document`, a navigation's
     /// (`ScriptEngine::create_window`): before its realm is told to the
     /// inspector and any of its script runs, as Chrome tells
@@ -276,8 +287,16 @@ pub trait FrameClient {
         url: &str,
         replace: bool,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
-        let _ = (target, initiator, url, replace, has_user_activation);
+        let _ = (
+            target,
+            initiator,
+            url,
+            replace,
+            has_user_activation,
+            referrer_policy,
+        );
     }
 
     /// Script of frame `initiator` closed the window of another process
@@ -364,6 +383,9 @@ pub struct NewWindowAsked<'a> {
     pub noopener: bool,
     /// It suppresses the navigation referrer (`noreferrer`).
     pub noreferrer: bool,
+    /// Element-level referrer policy override (`<a referrerpolicy>` /
+    /// `<area referrerpolicy>`), or `Default` to inherit the opener's policy.
+    pub referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// What became of a new window script asked for.
@@ -629,6 +651,11 @@ pub struct NavigationAsked<'a> {
     /// (HTML's `has transient activation`, read without consuming), for
     /// Fetch Metadata's `Sec-Fetch-User`.
     pub has_user_activation: bool,
+    /// Request-level referrer policy override (`<a referrerpolicy>` /
+    /// `<area referrerpolicy>` or `NoReferrer` for `rel="noreferrer"`).
+    pub referrer_policy: protocol::network::ReferrerPolicy,
+    /// Whether the navigation came from a `rel="noreferrer"` hyperlink.
+    pub noreferrer: bool,
 }
 
 /// Where a `fetch()` comes from, as the engine knows it as it is sent:
@@ -653,6 +680,11 @@ pub struct FetchOrigin {
     /// How the document's load has its subresources use the HTTP cache
     /// (`Cx::subresource_cache_mode`), for a request that doesn't say.
     pub cache_mode: dom::SubresourceCacheMode,
+    /// Candidate HTTP(S) referrer URL for subresource loads (`<img>`, classic
+    /// `<script>`, `<link rel=stylesheet>`), or `None` when omitted.
+    pub referrer: Option<String>,
+    /// Snapshotted request-level referrer policy for subresource loads.
+    pub referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// The frame a document's load goes from, as an engine finds it for the
@@ -722,6 +754,8 @@ pub(crate) fn load_origin(
             _ => None,
         },
         cache_mode,
+        referrer: None,
+        referrer_policy: protocol::network::ReferrerPolicy::Default,
     };
     (origin, request_origin)
 }

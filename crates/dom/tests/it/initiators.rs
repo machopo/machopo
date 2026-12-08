@@ -198,6 +198,7 @@ fn fetches_say_who_asked() {
             url: url.to_owned(),
             cors: None,
             charset: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
         };
         cx.queue_script(script, request("https://example.test/a.js"), false);
         cx.queue_module_fetch(
@@ -214,16 +215,19 @@ fn fetches_say_who_asked() {
                 url: "https://example.test/a.png".into(),
                 document,
                 initiator: LoadInitiator::Element(img),
+                referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             },
             ImageFetch {
                 url: "https://example.test/bg.png".into(),
                 document,
                 initiator: LoadInitiator::Stylesheet(Arc::from("https://example.test/s.css")),
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
             ImageFetch {
                 url: "https://example.test/no.png".into(),
                 document,
                 initiator: LoadInitiator::Other,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         ]
     );

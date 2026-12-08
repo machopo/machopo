@@ -4733,6 +4733,16 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::DidChangeFramePolicy { frame, sandbox });
     }
 
+    fn did_update_referrer_policy(
+        &mut self,
+        frame: LocalFrameToken,
+        policy: protocol::network::ReferrerPolicy,
+    ) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::DidUpdateReferrerPolicy { frame, policy });
+    }
+
     fn navigate_remote(
         &mut self,
         target: protocol::RemoteFrameToken,
@@ -4740,6 +4750,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         url: &str,
         replace: bool,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
@@ -4754,7 +4765,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
             has_user_activation,
-            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            referrer_policy,
         });
         // As a navigation of a frame of its own: the browser holds the
         // commit till the task that asked is over.
@@ -4910,8 +4921,8 @@ impl dom_api::FrameClient for RendererFrameClient {
                     disposition,
                     new_window: *new_window,
                     has_user_activation: asked.has_user_activation,
-                    referrer_policy: protocol::network::ReferrerPolicy::Default,
-                    noreferrer: false,
+                    referrer_policy: asked.referrer_policy,
+                    noreferrer: asked.noreferrer,
                 });
                 return None;
             }
@@ -4985,7 +4996,11 @@ impl dom_api::FrameClient for RendererFrameClient {
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
             has_user_activation: asked.has_user_activation,
-            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            referrer_policy: if asked.noreferrer {
+                protocol::network::ReferrerPolicy::NoReferrer
+            } else {
+                asked.referrer_policy
+            },
         });
         self.end_cancellation_window_after_task(id);
         Some(id)
@@ -5016,7 +5031,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     user_gesture: asked.user_gesture,
                     noopener: asked.noopener,
                     noreferrer: asked.noreferrer,
-                    referrer_policy: protocol::network::ReferrerPolicy::Default,
+                    referrer_policy: asked.referrer_policy,
                 });
             });
         match reply {
@@ -5095,6 +5110,12 @@ impl dom_api::FrameClient for RendererFrameClient {
             .network_agent
             .enabled()
             .then(|| self.iframe_initiator(asked, dom));
+        let referrer_policy = dom.read(|cx| {
+            dom_api::referrer_policy_to_protocol(dom_api::element_referrer_policy(
+                cx,
+                asked.owner.get(cx.gc),
+            ))
+        });
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame,
@@ -5109,7 +5130,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             ),
             load_flags: child_navigation_load_flags(asked.owner, dom),
             has_user_activation: asked.has_user_activation,
-            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            referrer_policy,
         });
         self.end_cancellation_window_after_task(id);
         Some(id)
@@ -5365,6 +5386,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         let request_origin = request_origin?;
         let mut request = ResourceRequest::new(url, RequestDestination::Image);
         request.initiator = Some(request_origin.to_owned());
+        request.referrer = origin.referrer.clone();
+        request.referrer_policy = origin.referrer_policy;
         let request_id = crate::loader::next_request_id();
         self.send(request_id, document, request, origin);
         Some(request_id)
@@ -5394,6 +5417,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         let request_origin = request_origin?;
         let mut request = ResourceRequest::new(&script.url, RequestDestination::Script);
         request.initiator = Some(request_origin.to_owned());
+        request.referrer = origin.referrer.clone();
+        request.referrer_policy = origin.referrer_policy;
         // A module's (and a `crossorigin` one's) by CORS, its credentials
         // mode the module map's or the attribute's.
         if let Some(cors) = script.cors {
@@ -5416,6 +5441,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         let request_origin = request_origin?;
         let mut request = ResourceRequest::new(url, RequestDestination::Style);
         request.initiator = Some(request_origin.to_owned());
+        request.referrer = origin.referrer.clone();
+        request.referrer_policy = origin.referrer_policy;
         // By CORS, which an origin that allows it makes origin-clean (and
         // one that doesn't, a network error).
         if let Some(cors) = cors {

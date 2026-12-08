@@ -117,6 +117,7 @@ mod query;
 mod range;
 mod reflect;
 mod request;
+pub use image::element_referrer_policy;
 pub use request::{referrer_policy_from_protocol, referrer_policy_to_protocol};
 mod resize_observer;
 mod response;

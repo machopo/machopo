@@ -243,6 +243,9 @@ pub struct ImageFetch {
     pub url: String,
     pub document: NodeId,
     pub initiator: crate::LoadInitiator,
+    /// Snapshotted referrer policy (`<img>`'s `referrerpolicy` falling back to
+    /// its document's policy; `Default` for stylesheet background images).
+    pub referrer_policy: crate::ReferrerPolicy,
 }
 
 /// What an element's image task does (`Cx::queue_image_task`).
@@ -353,8 +356,28 @@ impl<'gc> Cx<'_, 'gc> {
     /// control attributes, which the relevant ones are among): an `<img>`'s,
     /// or a `<source>`'s in a `<picture>` (its `srcset`, `sizes`, `media`,
     /// `type`), whose later `<img>`s select again.
-    pub(crate) fn image_attribute_changed(&self, element: NodeRef<'gc>, local: names::NameId) {
+    pub(crate) fn image_attribute_changed(
+        &self,
+        element: NodeRef<'gc>,
+        local: names::NameId,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
         if is_relevant(local) && self.is_img(element) {
+            // HTML's relevant mutations for `<img>`: `referrerpolicy` only
+            // triggers an update when its enumerated state actually changes
+            // (so e.g. absent -> invalid, empty -> invalid, or case-only
+            // changes do not restart "update the image data").
+            if local == names::local::REFERRERPOLICY {
+                let state = |value: Option<&str>| {
+                    value
+                        .and_then(crate::ReferrerPolicy::parse_token)
+                        .unwrap_or_default()
+                };
+                if state(old) == state(new) {
+                    return;
+                }
+            }
             self.update_image_data(element);
         } else if matches!(local, names::local::WIDTH | names::local::HEIGHT)
             && self.is_canvas(element)
@@ -1104,7 +1127,14 @@ impl<'gc> Cx<'_, 'gc> {
     fn wait_for_image(&self, element: NodeRef<'gc>, url: String) {
         self.hold_pending_image(element);
         let id = self.node_id(element);
-        let document = self.node_id(self.document_of(element));
+        let doc = self.document_of(element);
+        let document = self.node_id(doc);
+        let referrer_policy = self
+            .attribute_value_by_id(element, names::local::REFERRERPOLICY)
+            .and_then(|value| crate::ReferrerPolicy::parse_token(&value.borrow().to_str()))
+            .unwrap_or_default()
+            .or_fallback(self.document_referrer_policy(doc))
+            .effective();
         let mut cache = self.changes.images.borrow_mut();
         cache.use_image(&url, document);
         match cache.entries.get_mut(&url) {
@@ -1122,6 +1152,7 @@ impl<'gc> Cx<'_, 'gc> {
                     url,
                     document,
                     initiator: crate::LoadInitiator::Element(id),
+                    referrer_policy,
                 });
             }
         }
@@ -1155,6 +1186,7 @@ impl<'gc> Cx<'_, 'gc> {
                     initiator: referrer.map_or(crate::LoadInitiator::Other, |referrer| {
                         crate::LoadInitiator::Stylesheet(referrer.clone())
                     }),
+                    referrer_policy: crate::ReferrerPolicy::Default,
                 });
                 cache.backgrounds.insert(url.to_owned());
                 None

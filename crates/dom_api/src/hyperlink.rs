@@ -378,11 +378,35 @@ pub(crate) fn navigate_chosen_remote<'gc>(
     url: Url,
     replace: bool,
 ) {
+    navigate_chosen_remote_with_referrer(
+        cx,
+        document,
+        remote,
+        url,
+        replace,
+        dom::ReferrerPolicy::Default,
+    );
+}
+
+fn navigate_chosen_remote_with_referrer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    remote: elise::Gc<'gc, dom::RemoteWindow>,
+    url: Url,
+    replace: bool,
+    referrer_policy: dom::ReferrerPolicy,
+) {
     if url.scheme() != "javascript"
         && !cx.remote_window_detached(remote)
         && crate::frame::sandbox_allows_remote_navigation(cx, document, remote)
     {
-        cx.request_remote_navigation(remote, document, url.into(), replace);
+        cx.request_remote_navigation_with_referrer(
+            remote,
+            document,
+            url.into(),
+            replace,
+            referrer_policy,
+        );
     }
 }
 
@@ -520,27 +544,51 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
         });
         let related: Vec<_> = related.iter().map(|top| top.get(cx.gc)).collect();
         let related_remote: Vec<_> = related_remote.iter().map(|top| top.get(cx.gc)).collect();
+        let noreferrer = link_noreferrer(cx, element);
+        let referrer_policy = if noreferrer {
+            dom::ReferrerPolicy::NoReferrer
+        } else {
+            crate::image::element_referrer_policy(cx, element)
+        };
         let chosen = chosen(cx, document, &target, &related, &related_remote);
         match (by_keys, chosen) {
             (Some(background), _) => {
-                cx.request_navigation(
+                cx.request_navigation_with_referrer(
                     document,
+                    dom::NavigationInitiator::Document(document),
                     FrameNavigation::NewTab {
                         url: url.into(),
                         background,
                         new_window: false,
                     },
+                    referrer_policy,
+                    noreferrer,
                 );
                 None
             }
             (None, Some(Chosen::Document(chosen))) => {
                 let replace = !trusted && !cx.is_completely_loaded(chosen);
                 let by = dom::NavigationInitiator::Document(document);
-                crate::history::navigate(cx, chosen, url, replace, by);
+                crate::history::navigate_with_referrer(
+                    cx,
+                    chosen,
+                    url,
+                    replace,
+                    by,
+                    referrer_policy,
+                    noreferrer,
+                );
                 None
             }
             (None, Some(Chosen::Remote(remote))) => {
-                navigate_chosen_remote(cx, document, remote, url, false);
+                navigate_chosen_remote_with_referrer(
+                    cx,
+                    document,
+                    remote,
+                    url,
+                    false,
+                    referrer_policy,
+                );
                 None
             }
             (None, None) => {
@@ -553,11 +601,21 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                 // The link's document asks (Blink's `FrameLoadRequest` of
                 // its window): its base URL as it does.
                 let base_url = cx.document_base_url(document);
-                Some((url, name, user_gesture, noopener, base_url))
+                Some((
+                    url,
+                    name,
+                    user_gesture,
+                    noopener,
+                    noreferrer,
+                    referrer_policy,
+                    base_url,
+                ))
             }
         }
     });
-    if let Some((url, name, user_gesture, noopener, base_url)) = new_window {
+    if let Some((url, name, user_gesture, noopener, noreferrer, referrer_policy, base_url)) =
+        new_window
+    {
         let _ = crate::frame::open_new_window(
             host,
             &document,
@@ -565,10 +623,21 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             &name,
             user_gesture,
             noopener,
-            false,
+            noreferrer,
+            referrer_policy,
             base_url,
         );
     }
+}
+
+/// Whether `element`'s `rel` attribute currently contains `noreferrer`
+/// (ASCII case-insensitive token check; reflects dynamic `rel` mutations).
+fn link_noreferrer<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    cx.get_attribute(element, "rel").is_some_and(|rel| {
+        rel.to_str()
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("noreferrer"))
+    })
 }
 
 /// HTML's "get an element's noopener for window open": `noopener` or

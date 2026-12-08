@@ -22,6 +22,7 @@ struct LinkToLoad {
     blocks_nothing: bool,
     parser_inserted: bool,
     media: Option<String>,
+    referrer_policy: dom::ReferrerPolicy,
 }
 
 /// The `<link>`s of `frame`'s `document` (its token `token`) whose sheets
@@ -82,6 +83,9 @@ pub fn send_sheet_fetches(
                         media: cx
                             .get_attribute(at, "media")
                             .map(|media| media.to_str().into_owned()),
+                        referrer_policy: crate::image::element_referrer_policy(cx, at)
+                            .or_fallback(cx.document_referrer_policy(document))
+                            .effective(),
                     });
                 }
                 node = next_in_tree_order(cx, at, root);
@@ -114,13 +118,16 @@ pub fn send_sheet_fetches(
             dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), link.href));
             continue;
         };
-        let (origin, request_origin) = crate::engine::load_origin(
+        let (mut origin, request_origin) = crate::engine::load_origin(
             dom,
             document_id,
             token.clone(),
             Some(document),
             &dom::LoadInitiator::Element(link.id),
         );
+        origin.referrer =
+            dom.read(|cx| crate::fetch::document_referrer_url(cx, document.get(cx.gc)));
+        origin.referrer_policy = crate::referrer_policy_to_protocol(link.referrer_policy);
         let Some(request_id) = sink.start_sheet_fetch(
             frame,
             document_id,

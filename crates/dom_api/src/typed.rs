@@ -2273,8 +2273,9 @@ pub trait ScriptHost {
         initiator: &dom::NodeRoot,
         url: &str,
         replace: bool,
+        referrer_policy: dom::ReferrerPolicy,
     ) {
-        let _ = (target, initiator, url, replace);
+        let _ = (target, initiator, url, replace, referrer_policy);
     }
 
     /// `ask` of the top-level window of another process whose token is
