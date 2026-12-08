@@ -387,9 +387,6 @@ STATICS_ALLOWED = {
     ("crates/dom/src/names.rs", "TABLE"):
         "the names with no fixed number, as Blink's AtomicStringTable (thread-local: each renderer's main thread "
         "has its own)",
-    ("crates/dom/src/string.rs", "NEWLINE_THEN_SPACES"):
-        "the strings of a line feed and spaces, as Blink's NewlineThenWhitespaceStringsTable (thread-local: each "
-        "renderer's main thread has its own)",
     ("crates/dom/src/string.rs", "VALUES"):
         "the interned attribute values, as Blink's AtomicStringTable (thread-local: each renderer's main thread "
         "has its own)",

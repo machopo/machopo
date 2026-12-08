@@ -1,7 +1,6 @@
 //! The DOM's strings: what they know of themselves, equality by content and
-//! by identity, the thread's table of interned values, shared by its
-//! DOMs, dropping those no attribute holds as it grows, and its strings of
-//! a line feed and spaces, which texts of indented markup share.
+//! by identity, and the thread's table of interned values, shared by its
+//! DOMs, dropping those no attribute holds as it grows.
 
 use dom::{Dom, DomString, QualName};
 
@@ -122,65 +121,4 @@ fn a_threads_doms_share_its_values() {
     let (_a, a) = value();
     let (_b, b) = value();
     assert!(DomString::ptr_eq(&a, &b));
-}
-
-/// Texts of a line feed and then spaces only (up to 32) are one string,
-/// whichever document's and however made; other texts, of whitespace too,
-/// are each their own. A text's data changed is another string: the one
-/// the others share is as it was.
-#[test]
-fn texts_of_a_line_feed_and_spaces_share_their_string() {
-    let mut dom = Dom::new();
-    dom.mutate(|cx| {
-        let document = cx.create_document(true);
-        let other = cx.create_document(false);
-        let string = |text: &str, document| {
-            let node = cx.create_text(document, text);
-            assert_eq!(cx.data(node).unwrap(), text);
-            (node, cx.data(node).unwrap())
-        };
-        let shared = |text: &str| {
-            let (_, a) = string(text, document);
-            let (_, b) = string(text, other);
-            DomString::ptr_eq(&a, &b)
-        };
-        for spaces in 0..=32 {
-            let text = format!("\n{}", " ".repeat(spaces));
-            assert!(shared(&text), "{spaces} spaces");
-            assert!(string(&text, document).1.is_ascii());
-        }
-        // Each number of spaces has its own.
-        assert!(!DomString::ptr_eq(
-            &string("\n ", document).1,
-            &string("\n  ", document).1
-        ));
-        // More spaces than the thread keeps strings for; other whitespace;
-        // spaces first; anything after; nothing.
-        for text in [
-            format!("\n{}", " ".repeat(33)),
-            "\n\t".to_owned(),
-            "\n \n".to_owned(),
-            "\n  \t ".to_owned(),
-            " \n".to_owned(),
-            " ".to_owned(),
-            "\n  a".to_owned(),
-            "\r\n ".to_owned(),
-            "a".to_owned(),
-            String::new(),
-        ] {
-            assert!(!shared(&text), "{text:?}");
-        }
-        // One changed leaves the others' as it was.
-        let (changed, _) = string("\n    ", document);
-        let (kept, before) = string("\n    ", document);
-        cx.append_data(changed, "more");
-        assert_eq!(cx.data(changed).unwrap(), "\n    more");
-        assert_eq!(cx.data(kept).unwrap(), "\n    ");
-        cx.set_data(changed, "\n    ");
-        assert_eq!(cx.data(kept).unwrap(), "\n    ");
-        assert!(DomString::ptr_eq(&cx.data(kept).unwrap(), &before));
-        // A comment of the same text has its own: only texts are looked at.
-        let comment = cx.create_comment(document, "\n    ");
-        assert!(!DomString::ptr_eq(&cx.data(comment).unwrap(), &before));
-    });
 }

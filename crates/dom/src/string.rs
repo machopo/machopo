@@ -24,7 +24,7 @@
 //! made of them finds by its address.
 
 use std::borrow::{Borrow, Cow};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -242,40 +242,6 @@ thread_local! {
             limit: MIN_LIMIT,
         })
     };
-}
-
-/// How many strings of a line feed and then spaces only a thread keeps:
-/// those of up to 32 spaces (WebKit's `maxSpaceCount`).
-const NEWLINE_THEN_SPACES_STRINGS: usize = 33;
-
-thread_local! {
-    /// The strings of a line feed and then spaces only, by how many
-    /// spaces, each made at its first text (Blink's and WebKit's
-    /// `NewlineThenWhitespaceStringsTable`). Never cleared: there are no
-    /// more than these.
-    static NEWLINE_THEN_SPACES: [OnceCell<DomString>; NEWLINE_THEN_SPACES_STRINGS] =
-        const { [const { OnceCell::new() }; NEWLINE_THEN_SPACES_STRINGS] };
-}
-
-/// The thread's one string of `text`, if `text` is a line feed and then
-/// spaces only, no more of them than the thread keeps strings for: what
-/// markup indented by its author makes most of its text nodes of, each of
-/// which would have its own copy otherwise. Anything else is told by its
-/// first byte.
-#[inline]
-pub fn newline_then_spaces(text: &str) -> Option<DomString> {
-    let (&first, spaces) = text.as_bytes().split_first()?;
-    if first != b'\n' {
-        return None;
-    }
-    NEWLINE_THEN_SPACES.with(|strings| {
-        // None for more spaces than there are strings for.
-        let string = strings.get(spaces.len())?;
-        if spaces.iter().any(|&byte| byte != b' ') {
-            return None;
-        }
-        Some(string.get_or_init(|| DomString::new(text)).clone())
-    })
 }
 
 /// The thread's table's string of the value `text`, if it has one: what
