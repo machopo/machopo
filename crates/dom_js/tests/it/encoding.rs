@@ -205,6 +205,7 @@ fn cross_frame_window_open_and_location_use_entry_encoding() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let child = crate::child_frames(&mut engine)[0];
@@ -228,6 +229,7 @@ fn cross_frame_window_open_and_location_use_entry_encoding() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
 
@@ -303,6 +305,7 @@ fn window_open_and_workers_use_document_encoding() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
 

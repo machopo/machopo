@@ -20,6 +20,7 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     engine.perform_microtask_checkpoint();

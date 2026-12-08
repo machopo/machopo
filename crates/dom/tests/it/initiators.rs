@@ -205,6 +205,7 @@ fn fetches_say_who_asked() {
             document,
             request("https://example.test/m.js"),
             LoadInitiator::Import("https://example.test/root.js".into()),
+            Some("https://example.test/root.js".into()),
         );
         (cx.node_id(img), cx.node_id(script), id)
     });
@@ -221,13 +222,13 @@ fn fetches_say_who_asked() {
                 url: "https://example.test/bg.png".into(),
                 document,
                 initiator: LoadInitiator::Stylesheet(Arc::from("https://example.test/s.css")),
-                referrer_policy: dom::ReferrerPolicy::Default,
+                referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             },
             ImageFetch {
                 url: "https://example.test/no.png".into(),
                 document,
                 initiator: LoadInitiator::Other,
-                referrer_policy: dom::ReferrerPolicy::Default,
+                referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             },
         ]
     );

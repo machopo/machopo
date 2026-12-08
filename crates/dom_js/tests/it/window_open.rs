@@ -254,6 +254,7 @@ fn run(engine: &mut V8Engine, frame: FrameId, url: &str, source: &str) {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     engine.perform_microtask_checkpoint();

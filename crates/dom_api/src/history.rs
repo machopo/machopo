@@ -204,6 +204,7 @@ pub(crate) fn run_javascript_urls<H: ScriptHost>(host: &mut H, document: &NodeRo
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
     }

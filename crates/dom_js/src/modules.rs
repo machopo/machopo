@@ -93,6 +93,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         delays_load: bool,
         credentials: ScriptCors,
         importer: Option<&Url>,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> u64 {
         let document = match self.realm {
             Realm::Document(document) => document,
@@ -103,24 +104,39 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                     .worker_global_host
                     .as_deref()
                     .map_or(0, |host| {
-                        host.start_module_fetch(url, credentials, delays_load)
+                        host.start_module_fetch(
+                            url,
+                            credentials,
+                            delays_load,
+                            importer,
+                            referrer_policy,
+                        )
                     });
             }
         };
+        let (state, _) = self.scope.state_mut();
+        let snapshotted_policy = state.dom.read(|cx| {
+            referrer_policy
+                .or_fallback(cx.document_referrer_policy(document.get(cx.gc)))
+                .effective()
+        });
         let request = ScriptRequest {
             url: url.as_str().to_owned(),
             cors: Some(credentials),
             charset: None,
-            referrer_policy: dom::ReferrerPolicy::Default,
+            referrer_policy: snapshotted_policy,
         };
-        let initiator = importer.map_or_else(
-            || self.root.clone(),
-            |importer| LoadInitiator::Import(importer.as_str().to_owned()),
-        );
-        let (state, _) = self.scope.state_mut();
-        let key = state
-            .dom
-            .mutate(|cx| cx.queue_module_fetch(document.get(cx.gc), request, initiator));
+        let importer_url = importer.map(|importer| importer.as_str().to_owned());
+        let initiator = if matches!(self.root, LoadInitiator::Script(_)) {
+            self.root.clone()
+        } else {
+            importer_url
+                .as_ref()
+                .map_or_else(|| self.root.clone(), |u| LoadInitiator::Import(u.clone()))
+        };
+        let key = state.dom.mutate(|cx| {
+            cx.queue_module_fetch(document.get(cx.gc), request, initiator, importer_url)
+        });
         // Requested now, as Blink's module map fetches as it is asked.
         crate::frames::send_all_script_fetches(state);
         key
@@ -133,6 +149,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         base_url: &Url,
         line: u32,
         credentials: ScriptCors,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> CompiledModule {
         let scope = self.scope.scope();
         let context = v8::Local::new(scope, self.context);
@@ -142,12 +159,17 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             line,
             base_url: Some(base_url.as_str()),
         };
+        let policy_str = match referrer_policy {
+            dom::ReferrerPolicy::Default => None,
+            other => Some(other.as_str()),
+        };
         let compiled = self.records.compile_with(
             scope,
             source,
             location,
             base_url.as_str(),
             Some(credentials_name(credentials)),
+            policy_str,
         );
         CompiledModule {
             id: id(compiled.module),
@@ -515,7 +537,7 @@ fn realm_of_context(
 pub(crate) fn import_dynamically<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     options: v8::Local<'s, v8::Data>,
-    _resource_name: v8::Local<'s, v8::Value>,
+    resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
     attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
@@ -526,6 +548,17 @@ pub(crate) fn import_dynamically<'s>(
         Some("omit") => ScriptCors::Omit,
         _ => ScriptCors::Anonymous,
     };
+    let referrer_policy = bindings::referrer_policy(scope, options)
+        .as_deref()
+        .and_then(dom::ReferrerPolicy::parse_token)
+        .unwrap_or_default();
+    // Preserve non-HTTP(S) `resource_name` URLs (e.g. `data:`, `blob:`) so the
+    // caller treats them as having no referrer rather than falling back to the
+    // enclosing document's or worker's URL.
+    let importer = v8::Local::<v8::String>::try_from(resource_name)
+        .ok()
+        .map(|name| name.to_rust_string_lossy(scope))
+        .and_then(|name| Url::parse(&name).ok());
     let attributes = import_attributes(scope, attributes);
     let current = scope.get_current_context();
     let realm = {
@@ -589,7 +622,14 @@ pub(crate) fn import_dynamically<'s>(
             root,
             |map, imports, host| {
                 imports.insert(import, url.clone());
-                map.fetch_tree(host, url, GraphFor::Import(import), credentials)
+                map.fetch_tree_with_referrer(
+                    host,
+                    url,
+                    GraphFor::Import(import),
+                    credentials,
+                    importer.as_ref(),
+                    referrer_policy,
+                )
             },
         ),
         Err(error) => {
@@ -646,9 +686,14 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
         |map, _, host| {
             match start.source {
                 ModuleSource::External(url) => match Url::parse(&url) {
-                    Ok(url) => {
-                        map.fetch_tree(host, url, GraphFor::Script(start.key), start.credentials)
-                    }
+                    Ok(url) => map.fetch_tree_with_referrer(
+                        host,
+                        url,
+                        GraphFor::Script(start.key),
+                        start.credentials,
+                        None,
+                        start.referrer_policy,
+                    ),
                     Err(_) => Vec::new(),
                 },
                 ModuleSource::Inline { source, url, line } => {
@@ -657,7 +702,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         return Vec::new();
                     };
                     let url = Url::parse(&url).unwrap_or_else(|_| base.clone());
-                    map.fetch_inline_tree(
+                    map.fetch_inline_tree_with_referrer(
                         host,
                         &source,
                         &url,
@@ -665,6 +710,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         line,
                         start.key,
                         start.credentials,
+                        start.referrer_policy,
                     )
                 }
             }
@@ -705,10 +751,12 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 }
                 _ => ScriptCors::Anonymous,
             };
+            let referrer_policy = dom_api::element_referrer_policy(cx, element);
             Some((
                 cx.root(document),
                 url,
                 credentials,
+                referrer_policy,
                 u64::from(cx.node_id(element).get()),
             ))
         })
@@ -718,7 +766,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
         let (state, _) = scope.state();
         LoadInitiator::Element(state.dom.read(|cx| cx.node_id(link.get(cx.gc))))
     };
-    let Some((document, url, credentials, link)) = found else {
+    let Some((document, url, credentials, referrer_policy, link)) = found else {
         return;
     };
     with_modules(
@@ -726,7 +774,16 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
         &Realm::Document(document),
         false,
         root,
-        |map, _, host| map.fetch_tree(host, url, GraphFor::Preload(link), credentials),
+        |map, _, host| {
+            map.fetch_tree_with_referrer(
+                host,
+                url,
+                GraphFor::Preload(link),
+                credentials,
+                None,
+                referrer_policy,
+            )
+        },
     );
 }
 

@@ -19,3 +19,4 @@ base.workspace = true
 gfx.workspace = true
 # SVG arcs' geometry, for path data.
 kurbo.workspace = true
+site.workspace = true

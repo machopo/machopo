@@ -1168,6 +1168,24 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeId,
         referrer: Option<&Arc<str>>,
     ) -> Option<Image> {
+        self.background_image_with_policy(url, document, referrer, crate::ReferrerPolicy::Default)
+    }
+
+    /// [`Self::background_image`] with an explicit stylesheet `referrer_policy`
+    /// (`Default` inherits `document`'s policy; external HTTP(S) stylesheets
+    /// pass their own resolved non-default policy).
+    pub fn background_image_with_policy(
+        &self,
+        url: &str,
+        document: NodeId,
+        referrer: Option<&Arc<str>>,
+        referrer_policy: crate::ReferrerPolicy,
+    ) -> Option<Image> {
+        let doc_policy = self
+            .node_by_id(document)
+            .map(|doc| self.document_referrer_policy(doc))
+            .unwrap_or_default();
+        let effective_policy = referrer_policy.or_fallback(doc_policy).effective();
         let mut cache = self.changes.images.borrow_mut();
         cache.use_image(url, document);
         match cache.entries.get(url) {
@@ -1186,7 +1204,7 @@ impl<'gc> Cx<'_, 'gc> {
                     initiator: referrer.map_or(crate::LoadInitiator::Other, |referrer| {
                         crate::LoadInitiator::Stylesheet(referrer.clone())
                     }),
-                    referrer_policy: crate::ReferrerPolicy::Default,
+                    referrer_policy: effective_policy,
                 });
                 cache.backgrounds.insert(url.to_owned());
                 None

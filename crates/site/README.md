@@ -46,6 +46,10 @@ key.is_third_party(); // 不是最上層的網站、中間隔著別的網站的 
 - 沒有 nonce（machopo 沒有 credentialless 的 iframe）。
 - 由 Browser 的 frame 樹算（`FrameTree::storage_key`），renderer 不自己算。
 
+## `ReferrerPolicy`
+
+W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`、`NoReferrerWhenDowngrade`、`SameOrigin`、`Origin`、`StrictOrigin`、`OriginWhenCrossOrigin`、`StrictOriginWhenCrossOrigin`、`UnsafeUrl`），對應 Chromium 的 `network::mojom::ReferrerPolicy`，附帶 `serde` 序列化與 `parse_token`、`parse_exact`、`parse_header`、`parse_meta_token`、`as_str`、`effective`、`or_fallback`。`protocol::network::ReferrerPolicy` 與 `dom::ReferrerPolicy` 直接 re-export 同一型別，`css::UrlContext` 與 `computed_style::ImageUrl` 也直接持有它，全 workspace 不留鏡像列舉或 `u8` 編碼。
+
 ## 測試
 
 `cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的）。

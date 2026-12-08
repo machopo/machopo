@@ -271,6 +271,7 @@ fn a_navigation_says_who_asked() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     assert_eq!(asked(&mut page, "0"), [(top, child)]);
@@ -285,6 +286,7 @@ fn a_navigation_says_who_asked() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     assert_eq!(asked(&mut page, "0"), []);

@@ -797,6 +797,10 @@ pub struct ClassicScript<'a> {
     /// is `use-credentials`; else same-origin): what an `import()` in it
     /// fetches with.
     pub use_credentials: bool,
+    /// Its fetch options' referrer policy (`<script referrerpolicy>`, or
+    /// `Default` to inherit the document's / worker's policy): what an
+    /// `import()` in it fetches with.
+    pub referrer_policy: dom::ReferrerPolicy,
 }
 
 /// One page (tab / browsing context group's top-level navigable chain)
@@ -2083,6 +2087,10 @@ pub struct WorkerGlobalParams {
     pub is_secure_context: bool,
     /// Its agent cluster: its owner's, whatever its own origin.
     pub agent_cluster: dom::AgentCluster,
+    /// This worker global scope's resolved policy container referrer policy
+    /// (propagated as `owner_referrer_policy` to nested dedicated module
+    /// workers).
+    pub referrer_policy: dom::ReferrerPolicy,
 }
 
 /// Outcome of running a worker's classic main script.

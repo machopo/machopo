@@ -279,7 +279,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 url,
                 replace,
                 has_user_activation,
-                dom_api::referrer_policy_to_protocol(referrer_policy),
+                referrer_policy,
             );
         }
     }

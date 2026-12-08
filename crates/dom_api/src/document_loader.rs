@@ -514,14 +514,20 @@ pub fn sheet_fetched(
             subresource::failed_url(result),
         );
     }
-    let base = result
-        .as_ref()
-        .ok()
-        .and_then(|response| url::Url::parse(response.url).ok())
-        .map(|url| {
-            let referrer = url.to_string();
-            css::UrlContext::new(url, &referrer)
-        });
+    let base = result.as_ref().ok().and_then(|response| {
+        let url = url::Url::parse(response.url).ok()?;
+        let referrer = url.to_string();
+        // External HTTP(S) stylesheets do not inherit the document's referrer
+        // policy: an absent or invalid `Referrer-Policy` header resolves to
+        // `strict-origin-when-cross-origin`. Local-scheme stylesheets (`data:`,
+        // `blob:`) keep `Default` to inherit the document's policy.
+        let policy = if matches!(url.scheme(), "http" | "https") {
+            response.referrer_policy.unwrap_or_default().effective()
+        } else {
+            site::ReferrerPolicy::Default
+        };
+        Some(css::UrlContext::new(url, &referrer).with_referrer_policy(policy))
+    });
     let contents = std::sync::Arc::new(css::StyleSheetContents::parse(
         css.as_deref().unwrap_or_default(),
         base,
@@ -783,7 +789,7 @@ fn run_inline(
     engine.perform_microtask_checkpoint();
     // The document it was set on gets none back, if the script moved the
     // element meanwhile.
-    let (document, url, use_credentials) = engine.dom_mut().mutate(|cx| {
+    let (document, url, use_credentials, referrer_policy) = engine.dom_mut().mutate(|cx| {
         let script = script.get(cx.gc);
         let document = cx.document_of(script);
         let current = cx
@@ -794,7 +800,12 @@ fn run_inline(
         let url = cx
             .document_url(document)
             .map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
-        (cx.root(document), url, crate::uses_credentials(cx, script))
+        (
+            cx.root(document),
+            url,
+            crate::uses_credentials(cx, script),
+            crate::element_referrer_policy(cx, script),
+        )
     });
     engine.run_classic_script(
         frame,
@@ -805,6 +816,7 @@ fn run_inline(
             line,
             muted: false,
             use_credentials,
+            referrer_policy,
         },
     );
     engine.dom_mut().mutate(|cx| {

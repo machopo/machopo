@@ -237,6 +237,7 @@ impl SpecifiedImage {
             Self::Url(url) => BackgroundImage::Url(ImageUrl {
                 url: url.computed(),
                 referrer: url.referrer().cloned(),
+                referrer_policy: url.referrer_policy(),
             }),
             Self::Gradient(gradient) => BackgroundImage::Gradient(Arc::new(gradient.compute(cx))),
             Self::Set(options) => BackgroundImage::Set(
@@ -312,6 +313,7 @@ impl SpecifiedImage {
             Self::Url(data) => BackgroundImage::Url(ImageUrl {
                 url: url(data),
                 referrer: data.referrer().cloned(),
+                referrer_policy: data.referrer_policy(),
             }),
             Self::Set(options) => BackgroundImage::Set(
                 options

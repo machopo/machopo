@@ -722,8 +722,12 @@ pub(crate) fn run_classic_script(
         return;
     };
     let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
-    let options =
-        bindings::script_options(scope, import_base_url(script), Some(credentials_of(script)));
+    let options = bindings::script_options_with_referrer(
+        scope,
+        import_base_url(script),
+        Some(credentials_of(script)),
+        referrer_policy_of(script),
+    );
     let origin = v8::ScriptOrigin::new(
         scope,
         name.into(),
@@ -761,6 +765,15 @@ pub(crate) fn credentials_of(script: &dom_api::ClassicScript<'_>) -> &'static st
         "include"
     } else {
         "same-origin"
+    }
+}
+
+/// A classic script's fetch options' referrer policy token, if explicitly set
+/// (`None` for [`dom::ReferrerPolicy::Default`]).
+pub(crate) fn referrer_policy_of(script: &dom_api::ClassicScript<'_>) -> Option<&'static str> {
+    match script.referrer_policy {
+        dom::ReferrerPolicy::Default => None,
+        other => Some(other.as_str()),
     }
 }
 

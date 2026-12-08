@@ -738,6 +738,14 @@ struct GlobalHost {
     /// The origin of the realm that made it, serialized: its module
     /// worker's graph's loads' (HTML's outside settings).
     owner_origin: String,
+    /// This worker's final script URL when HTTP(S) and non-opaque: candidate
+    /// referrer for `importScripts()` and fallback for module fetches without
+    /// a referencing script URL.
+    script_url: Option<String>,
+    /// Referrer policy of the outside settings object that created this
+    /// worker, used as the fallback for static module-graph descendants
+    /// (`outside == true`).
+    owner_referrer_policy: protocol::network::ReferrerPolicy,
     /// The last of its loads' request ids, from 1 (the browser knows them
     /// as the worker's).
     last_request: Cell<u64>,
@@ -847,6 +855,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         request.mode = RequestMode::NoCors;
         request.credentials = CredentialsMode::SameOrigin;
         request.initiator = Some(self.origin.clone());
+        request.referrer = self.script_url.clone();
         let result = self.load(request)?;
         let script = worker_script(&result)?;
         Some(dom_api::ImportedScript {
@@ -879,6 +888,8 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         url: &url::Url,
         credentials: dom::ScriptCors,
         outside: bool,
+        importer: Option<&url::Url>,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> u64 {
         let request_id = self.next_request_id();
         if self.shared.stopping() {
@@ -900,6 +911,17 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             self.origin.clone()
         });
+        request.referrer = match importer {
+            Some(url) => matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned()),
+            None => self.script_url.clone(),
+        };
+        request.referrer_policy = if outside {
+            referrer_policy
+                .or_fallback(self.owner_referrer_policy)
+                .effective()
+        } else {
+            referrer_policy
+        };
         self.module_fetches.borrow_mut().insert(request_id);
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
@@ -1066,6 +1088,19 @@ fn run(thread: WorkerThread) {
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let script_url = (origin.is_tuple() && matches!(url.scheme(), "http" | "https"))
+        .then(|| url.as_str().to_owned());
+    let worker_referrer_policy = if matches!(url.scheme(), "http" | "https") {
+        result
+            .as_ref()
+            .ok()
+            .and_then(|response| {
+                protocol::network::ReferrerPolicy::parse_header(&response.head.headers)
+            })
+            .unwrap_or_default()
+    } else {
+        start.owner_referrer_policy
+    };
     let host = GlobalHost {
         id,
         token: worker_token,
@@ -1079,6 +1114,8 @@ fn run(thread: WorkerThread) {
             .owner_origin
             .as_ref()
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
+        script_url,
+        owner_referrer_policy: start.owner_referrer_policy,
         last_request: Cell::new(0),
         fetches: fetches.clone(),
         module_fetches: module_fetches.clone(),
@@ -1103,6 +1140,7 @@ fn run(thread: WorkerThread) {
             is_secure_context: start.owner_is_secure_context
                 && (url.scheme() == "blob" || site::is_potentially_trustworthy_url(&url)),
             agent_cluster: (*start.owner_agent_cluster).clone(),
+            referrer_policy: worker_referrer_policy,
         },
         Box::new(host),
     );
@@ -1129,6 +1167,7 @@ fn run(thread: WorkerThread) {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             }) == ScriptRunOutcome::Ran,
         ),
         MainScript::Module(root, credentials) => {
@@ -1216,6 +1255,8 @@ fn run_shared(thread: SharedWorkerThread) {
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let script_url =
+        (!init.opaque && matches!(url.scheme(), "http" | "https")).then(|| url.as_str().to_owned());
     let host = GlobalHost {
         id: 0,
         token: worker_token,
@@ -1226,6 +1267,8 @@ fn run_shared(thread: SharedWorkerThread) {
         origin: origin_str,
         loader: 0,
         owner_origin: init.owner_origin,
+        script_url,
+        owner_referrer_policy: init.owner_referrer_policy,
         last_request: Cell::new(0),
         fetches: fetches.clone(),
         module_fetches: module_fetches.clone(),
@@ -1247,6 +1290,7 @@ fn run_shared(thread: SharedWorkerThread) {
             // Each SharedWorker lives in its own unique agent cluster, shared
             // only with its own nested dedicated workers.
             agent_cluster: dom::AgentCluster::unique(),
+            referrer_policy: init.referrer_policy,
         },
         Box::new(host),
     );
@@ -1265,6 +1309,7 @@ fn run_shared(thread: SharedWorkerThread) {
         let root = dom_api::module::FetchedModule {
             url: url.clone(),
             source: init.source,
+            referrer_policy: init.response_referrer_policy,
         };
         engine.run_module_graph(
             &request_url,
@@ -1280,6 +1325,7 @@ fn run_shared(thread: SharedWorkerThread) {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             }) == ScriptRunOutcome::Ran,
         )
     };
@@ -1522,6 +1568,16 @@ fn script_request(start: &WorkerStart) -> ResourceRequest {
             .as_ref()
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
     );
+    request.referrer = start.owner_referrer.clone();
+    // Window owners snapshot `.effective()` so a later `<meta name="referrer">`
+    // cannot race with `DidUpdateReferrerPolicy`. Worker owners have no `<meta>`
+    // and keep `Default` so Browser's authoritative `TrustedParams::referrer_policy`
+    // (including cross-document `blob:` makers) governs nested worker fetches.
+    request.referrer_policy = if start.owner_document.is_some() {
+        start.owner_referrer_policy
+    } else {
+        protocol::network::ReferrerPolicy::Default
+    };
     request
 }
 
@@ -1673,6 +1729,8 @@ mod tests {
             owner_cross_origin_isolated: false,
             owner_is_secure_context: false,
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
+            owner_referrer: None,
+            owner_referrer_policy: dom::ReferrerPolicy::Default,
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));

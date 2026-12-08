@@ -1288,9 +1288,14 @@ impl FrameTree {
     }
 
     /// Authoritative candidate referrer URL for a navigation initiated by
-    /// `frame` (W3C Referrer Policy §8.3): its last committed URL, walking up
-    /// through `parent` whenever a document is `about:srcdoc`.
+    /// `frame` (W3C Referrer Policy §8.3): `None` when `frame`'s origin is
+    /// opaque (e.g. a sandboxed iframe without `allow-same-origin`), otherwise
+    /// its last committed URL, walking up through `parent` whenever a document
+    /// is `about:srcdoc`.
     pub fn referrer_url(&self, frame: FrameTreeNodeId) -> Option<String> {
+        if !self.node(frame)?.origin.is_tuple() {
+            return None;
+        }
         let mut current = Some(frame);
         while let Some(id) = current {
             let node = self.node(id)?;
@@ -1302,6 +1307,21 @@ impl FrameTree {
             current = node.parent;
         }
         None
+    }
+
+    /// Authoritative candidate referrer URL for whichever live frame currently
+    /// owns `(renderer, loader)` (used by browser-initiated `SharedWorker`
+    /// main-script fetches).
+    pub fn referrer_url_for_loader(&self, renderer: RendererId, loader: u64) -> Option<String> {
+        let target = Some((renderer, loader));
+        if self.root_node.current_loader == target {
+            return self.referrer_url(self.root);
+        }
+        let (&id, _) = self
+            .descendants
+            .iter()
+            .find(|(_, node)| node.current_loader == target)?;
+        self.referrer_url(id)
     }
 
     /// Where `frame`'s document is in the session history, as it last
@@ -3825,5 +3845,24 @@ mod tests {
         );
         tree.did_commit(blank, 4, "about:blank").unwrap();
         assert_eq!(tree.referrer_url(blank).as_deref(), Some("about:blank"));
+
+        // An opaque-origin (sandboxed) `about:srcdoc` child emits no referrer.
+        let sandboxed = tree
+            .add_child(local(1), local(5), "sb", false, SandboxFlags::ORIGIN)
+            .unwrap();
+        tree.committing_on(
+            sandboxed,
+            local(5),
+            5,
+            "about:srcdoc",
+            CommittedOrigin {
+                origin: url::Origin::new_opaque(),
+                local: false,
+            },
+            SandboxFlags::ORIGIN,
+            PolicyContainer::default(),
+        );
+        tree.did_commit(sandboxed, 5, "about:srcdoc").unwrap();
+        assert_eq!(tree.referrer_url(sandboxed), None);
     }
 }

@@ -87,7 +87,8 @@ pub use promise_resolvers::{
 pub use script_state::{
     GlobalTemplate, NativeErrorCheck, RejectedPromise, ScriptError, ScriptLocation, ScriptState,
     SharedArrayBufferCheck, V8PerIsolateData, referrer_base_url, referrer_credentials,
-    run_classic_script_in, script_options, set_native_error_check, set_shared_array_buffer_check,
+    referrer_policy, run_classic_script_in, script_options, script_options_with_referrer,
+    set_native_error_check, set_shared_array_buffer_check,
 };
 pub use unified_heap::{
     Boilerplate, BoilerplateLocal, Detachedness, EmbedderHeap, EmbedderHeapState,

@@ -113,6 +113,7 @@ fn eval_str(engine: &mut V8Engine, frame: FrameId, url: &str, expr: &str) -> Str
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let mut results = Vec::new();
@@ -174,7 +175,14 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
         fn fetch_script(&self, _: &url::Url) -> Option<dom_api::ImportedScript> {
             None
         }
-        fn start_module_fetch(&self, _: &url::Url, _: dom::ScriptCors, _: bool) -> u64 {
+        fn start_module_fetch(
+            &self,
+            _: &url::Url,
+            _: dom::ScriptCors,
+            _: bool,
+            _: Option<&url::Url>,
+            _: dom::ReferrerPolicy,
+        ) -> u64 {
             1
         }
     }
@@ -197,6 +205,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             cross_origin_isolated: false,
             is_secure_context: true,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
         Box::new(NoopWorkerHost(sent.clone())),
     );
@@ -208,6 +217,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         }),
         dom_api::ScriptRunOutcome::Ran
     );
@@ -368,6 +378,7 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
         let child_id = swap_engine.child_frames(root)[0];

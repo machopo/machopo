@@ -118,6 +118,7 @@ impl Inspected {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
     }
@@ -733,6 +734,7 @@ fn a_session_goes_on_in_another_engine_from_its_state() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let events = next.events();
@@ -856,6 +858,7 @@ fn a_breakpoint_removed_goes_from_the_state() {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
         assert_eq!(pauses(&next.events()), Vec::<&str>::new(), "{removal}");

@@ -73,12 +73,30 @@ pub fn send_image_fetches_for(
             frame_document.as_ref(),
             &fetch.initiator,
         );
-        if matches!(fetch.initiator, dom::LoadInitiator::Element(_)) {
-            origin.referrer = dom.read(|cx| {
-                let doc = cx.node_by_id(fetch.document)?;
-                crate::fetch::document_referrer_url(cx, doc)
-            });
-            origin.referrer_policy = crate::referrer_policy_to_protocol(fetch.referrer_policy);
+        match &fetch.initiator {
+            dom::LoadInitiator::Element(_) => {
+                origin.referrer = dom.read(|cx| {
+                    let doc = cx.node_by_id(fetch.document)?;
+                    crate::fetch::document_referrer_url(cx, doc)
+                });
+                origin.referrer_policy = fetch.referrer_policy;
+            }
+            dom::LoadInitiator::Stylesheet(sheet_url) => {
+                origin.referrer = if let Ok(parsed) = url::Url::parse(sheet_url)
+                    && matches!(parsed.scheme(), "http" | "https")
+                {
+                    Some(parsed.into())
+                } else if sheet_url.is_empty() || sheet_url.eq_ignore_ascii_case("about:srcdoc") {
+                    dom.read(|cx| {
+                        let doc = cx.node_by_id(fetch.document)?;
+                        crate::fetch::document_referrer_url(cx, doc)
+                    })
+                } else {
+                    None
+                };
+                origin.referrer_policy = fetch.referrer_policy;
+            }
+            _ => {}
         }
         match sink.start_image_fetch(
             frame,

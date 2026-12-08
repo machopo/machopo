@@ -18,6 +18,7 @@ workspace = true
 base.workspace = true
 computed_style.workspace = true
 gfx.workspace = true
+site.workspace = true
 cssparser.workspace = true
 selectors.workspace = true
 svgtypes.workspace = true

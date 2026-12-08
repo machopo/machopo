@@ -104,6 +104,8 @@ fn a_worker_starts_its_worker() {
             owner_cross_origin_isolated: false,
             owner_is_secure_context: false,
             owner_agent_cluster: Box::new(cluster),
+            owner_referrer: Some("https://example.test/dir/page.html".to_owned()),
+            owner_referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
         })]
     );
     dom.read(|cx| {

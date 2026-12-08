@@ -392,6 +392,13 @@ pub struct SharedWorkerInit {
     /// Effective referrer policy of the worker's policy container (HTML's
     /// "create a policy container from a fetch response" / "run a worker").
     pub referrer_policy: crate::network::ReferrerPolicy,
+    /// Creator ("outside settings object") referrer policy, inherited by static
+    /// module-graph descendants when the worker script itself carries no
+    /// `Referrer-Policy` response header.
+    pub owner_referrer_policy: crate::network::ReferrerPolicy,
+    /// Parsed `Referrer-Policy` response header from the worker's main HTTP(S)
+    /// script, if any (`None` when absent/invalid or for local schemes).
+    pub response_referrer_policy: Option<crate::network::ReferrerPolicy>,
 }
 
 /// A message routed to or from a single local root instance inside a

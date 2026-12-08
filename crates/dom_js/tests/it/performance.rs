@@ -71,6 +71,7 @@ fn the_time_origin_is_the_windows() {
         line: 1,
         muted: false,
         use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
     });
     assert_eq!(engine.take_harness_results().as_deref(), Some("true"));
 }
@@ -100,6 +101,7 @@ fn a_time_origin_before_the_engine() {
         line: 1,
         muted: false,
         use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
     });
     assert_eq!(engine.take_harness_results().as_deref(), Some("true"));
 }
@@ -277,6 +279,7 @@ fn event_time_stamp_is_monotonic_with_performance_now() {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
         assert_eq!(

@@ -59,6 +59,7 @@ pub struct ModuleStart {
     pub key: u64,
     pub source: ModuleSource,
     pub credentials: ScriptCors,
+    pub referrer_policy: dom::ReferrerPolicy,
     pub deferred: bool,
 }
 
@@ -241,6 +242,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
                 line: 1,
             },
             cors.unwrap_or(ScriptCors::Anonymous),
+            crate::image::element_referrer_policy(cx, script),
         );
     };
     // HTML queues an `error` event for an empty `src` (stripped of ASCII
@@ -262,6 +264,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
             is_async,
             ModuleSource::External(url.into()),
             cors.unwrap_or(ScriptCors::Anonymous),
+            crate::image::element_referrer_policy(cx, script),
         );
     }
     let referrer_policy = crate::image::element_referrer_policy(cx, script)
@@ -309,6 +312,7 @@ fn queue_module<'gc>(
     is_async: bool,
     source: ModuleSource,
     credentials: ScriptCors,
+    referrer_policy: dom::ReferrerPolicy,
 ) -> Prepared {
     let external = matches!(source, ModuleSource::External(_));
     let deferred = flags.parser_inserted && !is_async;
@@ -318,6 +322,7 @@ fn queue_module<'gc>(
         key,
         source,
         credentials,
+        referrer_policy,
         deferred,
     })
 }
@@ -404,9 +409,10 @@ pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
             url,
             base_url,
             uses_credentials(cx, script),
+            crate::element_referrer_policy(cx, script),
         )))
     });
-    let (document, before, source, url, base_url, use_credentials) = match ran {
+    let (document, before, source, url, base_url, use_credentials, referrer_policy) = match ran {
         Some(Ok(inline)) => inline,
         Some(Err((document, start))) => {
             host.start_module_graph(&document, start);
@@ -423,6 +429,7 @@ pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
             line: 1,
             muted: false,
             use_credentials,
+            referrer_policy,
         },
     );
     // The document it was set on gets it back, if the script moved the
@@ -464,7 +471,7 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
         // A wasm document's are its parser's, which runs them itself.
         ScriptResult::Wasm { .. } => {}
         ScriptResult::Classic(loaded) => {
-            let (before, use_credentials) = host.mutate(|cx| {
+            let (before, use_credentials, referrer_policy) = host.mutate(|cx| {
                 let script = element.get(cx.gc);
                 let current = cx
                     .containing_shadow_root(script)
@@ -473,7 +480,11 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
                 let before = cx
                     .set_current_script(document.get(cx.gc), current)
                     .map(|before| cx.root(before));
-                (before, uses_credentials(cx, script))
+                (
+                    before,
+                    uses_credentials(cx, script),
+                    crate::element_referrer_policy(cx, script),
+                )
             });
             host.run_classic_script(
                 &document,
@@ -484,6 +495,7 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
                     line: 1,
                     muted: loaded.muted,
                     use_credentials,
+                    referrer_policy,
                 },
             );
             host.mutate(|cx| {
@@ -591,14 +603,27 @@ pub fn send_script_fetches_for(
             frame_document.as_ref(),
             &fetch.initiator,
         );
-        if !fetch.module {
-            origin.referrer = dom.read(|cx| {
+        origin.referrer = match fetch.importer.as_deref() {
+            Some(importer) if fetch.module => {
+                if url::Url::parse(importer)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+                {
+                    Some(importer.to_owned())
+                } else if importer.is_empty() || importer.eq_ignore_ascii_case("about:srcdoc") {
+                    dom.read(|cx| {
+                        let doc = cx.node_by_id(fetch.document)?;
+                        crate::fetch::document_referrer_url(cx, doc)
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => dom.read(|cx| {
                 let doc = cx.node_by_id(fetch.document)?;
                 crate::fetch::document_referrer_url(cx, doc)
-            });
-            origin.referrer_policy =
-                crate::referrer_policy_to_protocol(fetch.request.referrer_policy);
-        }
+            }),
+        };
+        origin.referrer_policy = fetch.request.referrer_policy;
         if let Some(request_id) = sink.start_script_fetch(
             frame,
             fetch.document,

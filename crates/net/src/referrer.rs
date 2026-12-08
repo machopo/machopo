@@ -16,19 +16,7 @@ pub const MAX_REFERRER_LENGTH: usize = 4096;
 /// Returns `None` if no valid token is present so callers preserve any existing
 /// policy.
 pub fn parse_header(headers: &[(String, String)]) -> Option<ReferrerPolicy> {
-    let mut parsed = None;
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("referrer-policy") {
-            continue;
-        }
-        for part in value.split(',') {
-            let token = part.trim_matches(|ch: char| matches!(ch, '\t' | '\n' | '\r' | ' '));
-            if let Some(policy) = ReferrerPolicy::parse_token(token) {
-                parsed = Some(policy);
-            }
-        }
-    }
-    parsed
+    ReferrerPolicy::parse_header(headers)
 }
 
 /// Strips `url` for use as a referrer (W3C Referrer Policy §8.4):

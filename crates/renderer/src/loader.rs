@@ -327,7 +327,7 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.headers.clone_from(&request.headers);
     resource.initiator = Some(request.initiator.clone());
     resource.referrer.clone_from(&request.referrer);
-    resource.referrer_policy = dom_api::referrer_policy_to_protocol(request.referrer_policy);
+    resource.referrer_policy = request.referrer_policy;
     resource.body = request
         .body
         .as_ref()
@@ -488,6 +488,7 @@ pub(crate) fn subresource<'a>(
         url: &response.head.url,
         opaque: response.head.tainting == protocol::network::ResponseTainting::Opaque,
         body: &response.body,
+        referrer_policy: protocol::network::ReferrerPolicy::parse_header(&response.head.headers),
     })
 }
 

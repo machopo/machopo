@@ -19,6 +19,8 @@ pub struct SubresourceResponse<'a> {
     /// (a script's errors muted, a sheet's rules unreadable).
     pub opaque: bool,
     pub body: &'a [u8],
+    /// Parsed `Referrer-Policy` HTTP response header, if present and valid.
+    pub referrer_policy: Option<protocol::network::ReferrerPolicy>,
 }
 
 /// A response, or a load that failed, named (`Err`) by the URL asked for,
@@ -101,6 +103,7 @@ pub fn module_loaded(result: &SubresourceResult<'_>) -> Option<crate::module::Fe
     Some(crate::module::FetchedModule {
         url: url::Url::parse(response.url).ok()?,
         source: source.into_owned(),
+        referrer_policy: response.referrer_policy,
     })
 }
 

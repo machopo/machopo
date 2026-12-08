@@ -22,6 +22,7 @@ fn run(source: &str) -> String {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
     };
@@ -178,6 +179,7 @@ fn a_read_settles_in_a_task() {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
     };

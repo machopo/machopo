@@ -224,6 +224,7 @@ fn create_worker_realm<'s>(
             if params.module {
                 cx.set_worker_global_module(global);
             }
+            cx.set_worker_global_referrer_policy(global, params.referrer_policy);
             wrap_new_object(&mut no_gc, cx, proxy, dom::ObjectRef::WorkerGlobal(global));
             Persistent::new(cx.gc, global)
         })
@@ -347,10 +348,11 @@ impl WorkerEngine for V8WorkerEngine {
                 return ScriptRunOutcome::ParseError;
             };
             let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
-            let options = bindings::script_options(
+            let options = bindings::script_options_with_referrer(
                 scope,
                 crate::frames::import_base_url(script),
                 Some(crate::frames::credentials_of(script)),
+                crate::frames::referrer_policy_of(script),
             );
             let origin = v8::ScriptOrigin::new(
                 scope,

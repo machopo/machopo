@@ -88,6 +88,8 @@ impl WorkerGlobalHost for Host {
         url: &url::Url,
         credentials: dom::ScriptCors,
         outside: bool,
+        _: Option<&url::Url>,
+        _: dom::ReferrerPolicy,
     ) -> u64 {
         let mut sent = self.0.borrow_mut();
         sent.modules.push((url.to_string(), credentials, outside));
@@ -150,6 +152,7 @@ fn worker_with_global_kind(
             cross_origin_isolated: false,
             is_secure_context: dom_api::is_url_potentially_trustworthy(url.as_str()),
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
         Box::new(Host(sent.clone())),
     );
@@ -164,6 +167,7 @@ fn run(engine: &mut V8WorkerEngine, source: &str) {
         line: 1,
         muted: false,
         use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
     });
 }
 
@@ -586,6 +590,7 @@ fn a_worker_s_script_that_doesn_t_parse_runs_nothing() {
         line: 1,
         muted: false,
         use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
     };
     assert_eq!(
         engine.run_classic_script(&script("postMessage(1); (")),
@@ -834,6 +839,7 @@ fn page_result(engine: &mut crate::TestEngine, source: &str) -> String {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     engine.take_harness_results().expect("a result")
@@ -1080,6 +1086,7 @@ fn module(url: &str, source: &str) -> dom_api::module::FetchedModule {
     dom_api::module::FetchedModule {
         url: url::Url::parse(url).unwrap(),
         source: source.to_owned(),
+        referrer_policy: None,
     }
 }
 
@@ -1234,6 +1241,7 @@ fn shared_worker_global_scope_and_connect_event() {
         line: 1,
         muted: false,
         use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
     };
     assert_eq!(
         engine.run_classic_script(&script("import './x.js';")),
@@ -1431,6 +1439,7 @@ fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
                     cross_origin_isolated: false,
                     is_secure_context: secure,
                     agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+                    referrer_policy: dom::ReferrerPolicy::Default,
                 },
                 Box::new(Host(sent.clone())),
             );

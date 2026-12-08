@@ -44,8 +44,8 @@ pub struct ScriptRequest {
     pub url: String,
     pub cors: Option<ScriptCors>,
     pub charset: Option<String>,
-    /// Snapshotted referrer policy (`<script referrerpolicy>` falling back to
-    /// its document's policy; `Default` for module graph loads wired separately).
+    /// Snapshotted referrer policy (`<script referrerpolicy>` or referencing
+    /// module's policy, falling back to its document's policy).
     pub referrer_policy: crate::ReferrerPolicy,
 }
 
@@ -77,6 +77,10 @@ pub struct ScriptFetch {
     pub module: bool,
     pub wasm: bool,
     pub initiator: crate::LoadInitiator,
+    /// Referencing script URL for module imports (static and dynamic
+    /// `import()`), stored separately from `initiator` so DevTools can retain
+    /// a `LoadInitiator::Script(stack)` for dynamic `import()`.
+    pub importer: Option<String>,
 }
 
 /// A fetched classic script: its source, decoded; the URL the response
@@ -272,6 +276,7 @@ impl<'gc> Cx<'_, 'gc> {
             module: false,
             wasm: false,
             initiator: crate::LoadInitiator::Element(id),
+            importer: None,
         });
     }
 
@@ -298,6 +303,7 @@ impl<'gc> Cx<'_, 'gc> {
             module: false,
             wasm,
             initiator: crate::LoadInitiator::Element(id),
+            importer: None,
         });
         key
     }
@@ -331,6 +337,7 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeRef<'gc>,
         request: ScriptRequest,
         initiator: crate::LoadInitiator,
+        importer: Option<String>,
     ) -> u64 {
         let state = &self.changes.scripts;
         let key = state.keys.get().wrapping_add(1);
@@ -342,6 +349,7 @@ impl<'gc> Cx<'_, 'gc> {
             module: true,
             wasm: false,
             initiator,
+            importer,
         });
         key
     }

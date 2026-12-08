@@ -16,6 +16,10 @@
     )
 )]
 
+mod referrer_policy;
+
+pub use referrer_policy::ReferrerPolicy;
+
 use url::{Host, Origin, Url};
 
 /// `host`'s registrable domain (its public suffix and one label more, its

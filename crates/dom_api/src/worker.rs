@@ -51,6 +51,15 @@ pub struct WorkerStart {
     /// worker's agent is in (Blink's: its creator's `GetAgentClusterID`);
     /// boxed, so that a start stays small.
     pub owner_agent_cluster: Box<dom::AgentCluster>,
+    /// Candidate HTTP(S) referrer URL of the realm that made this worker
+    /// (walking past `about:srcdoc` for windows; final worker script URL for
+    /// nested dedicated workers; `None` for opaque origins or non-HTTP(S)).
+    pub owner_referrer: Option<String>,
+    /// Referrer policy of the realm that made this worker (snapshotted to
+    /// `.effective()` for window owners so a later `<meta name="referrer">`
+    /// cannot race; the parent worker's resolved policy for nested dedicated
+    /// workers so their static module imports inherit outside settings).
+    pub owner_referrer_policy: dom::ReferrerPolicy,
 }
 
 /// A shared worker connection request (HTML's `new SharedWorker()` inputs).
@@ -143,7 +152,14 @@ pub trait WorkerGlobalHost {
     /// module worker's graph: HTML's outside settings), else its own (an
     /// `import()`'s), its request's number given; its response comes back
     /// as a task of the worker's (`WorkerEngine::module_fetched`).
-    fn start_module_fetch(&self, url: &Url, credentials: dom::ScriptCors, outside: bool) -> u64;
+    fn start_module_fetch(
+        &self,
+        url: &Url,
+        credentials: dom::ScriptCors,
+        outside: bool,
+        importer: Option<&Url>,
+        referrer_policy: dom::ReferrerPolicy,
+    ) -> u64;
 
     /// `url` stands for `data` (`URL.createObjectURL` in the worker), for
     /// its loads and its page's, until revoked or the worker ends.
@@ -295,13 +311,24 @@ pub(crate) fn construct<'gc, O: OpFront>(
             format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
         )
     })?;
+    let owner_origin = cx.context_origin(context);
+    let owner_document = cx.context_document_id(context);
+    let owner_referrer = if owner_origin.as_ref().is_some_and(url::Origin::is_tuple) {
+        crate::fetch::client_referrer_url(cx, context, owner_document)
+    } else {
+        None
+    };
+    let owner_referrer_policy = if owner_document.is_some() {
+        cx.context_referrer_policy(context).effective()
+    } else {
+        cx.context_referrer_policy(context)
+    };
     let start = WorkerStart {
         url,
         name: options.name.clone(),
-        owner_origin: cx.context_origin(context),
-        owner_document: cx.context_document_id(context),
-        owner_loader: cx
-            .context_document_id(context)
+        owner_origin,
+        owner_document,
+        owner_loader: owner_document
             .and_then(|document| cx.node_by_id(document))
             .and_then(|document| cx.document_loader(document))
             .map(|loader| loader.loader),
@@ -309,6 +336,8 @@ pub(crate) fn construct<'gc, O: OpFront>(
         owner_cross_origin_isolated: cx.context_cross_origin_isolated(context),
         owner_is_secure_context: cx.context_is_secure_context(context),
         owner_agent_cluster: Box::new(cx.context_agent_cluster(context)),
+        owner_referrer,
+        owner_referrer_policy,
     };
     let host = op
         .worker_host()

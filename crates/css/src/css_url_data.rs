@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use site::ReferrerPolicy;
+
 /// What the `url()`s of where they were parsed resolve against, and who
 /// they are fetched for (Blink's `CSSParserContext`'s base URL and
 /// referrer): a linked sheet's own URL for both; the document's base URL
@@ -18,6 +20,9 @@ pub struct UrlContext {
     /// Without its fragment: what DevTools names as having asked for an
     /// image (its request's initiator).
     pub referrer: Arc<str>,
+    /// Stylesheet referrer policy (`Default` = inherit document policy;
+    /// non-default = resolved policy of an external HTTP(S) stylesheet).
+    pub referrer_policy: ReferrerPolicy,
 }
 
 impl UrlContext {
@@ -27,7 +32,14 @@ impl UrlContext {
         Self {
             base,
             referrer: referrer.into(),
+            referrer_policy: ReferrerPolicy::Default,
         }
+    }
+
+    /// Attaches a stylesheet `ReferrerPolicy` (`Default` = inherit document policy).
+    pub fn with_referrer_policy(mut self, referrer_policy: ReferrerPolicy) -> Self {
+        self.referrer_policy = referrer_policy;
+        self
     }
 
     /// A linked sheet's, at `url`.
@@ -46,6 +58,8 @@ struct CssUrlDataInner {
     absolute: Option<Arc<str>>,
     /// Who it is fetched for, once resolved (`UrlContext::referrer`).
     referrer: Option<Arc<str>>,
+    /// Stylesheet referrer policy copied from `UrlContext::referrer_policy`.
+    referrer_policy: ReferrerPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +75,7 @@ impl CssUrlData {
                 specified: specified.into(),
                 absolute: None,
                 referrer: None,
+                referrer_policy: ReferrerPolicy::Default,
             }),
         }
     }
@@ -79,12 +94,18 @@ impl CssUrlData {
                 .ok()
                 .map(|url| url.as_str().into());
             inner.referrer = Some(context.referrer.clone());
+            inner.referrer_policy = context.referrer_policy;
         }
     }
 
     /// Who it is fetched for, if it was resolved.
     pub(crate) fn referrer(&self) -> Option<&Arc<str>> {
         self.inner.referrer.as_ref()
+    }
+
+    /// Referrer policy from the resolving `UrlContext` (`Default` = inherit).
+    pub(crate) fn referrer_policy(&self) -> ReferrerPolicy {
+        self.inner.referrer_policy
     }
 
     pub(crate) fn is_resolved(&self) -> bool {

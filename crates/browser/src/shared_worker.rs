@@ -127,6 +127,7 @@ pub(crate) struct ConnectRequest {
     pub(crate) name: String,
     pub(crate) module: bool,
     pub(crate) credentials: CredentialsMode,
+    pub(crate) referrer: Option<String>,
     pub(crate) port: PortId,
     pub(crate) launch: WorkerProcessLaunch,
 }
@@ -204,6 +205,7 @@ impl SharedWorkerService {
             name,
             module,
             credentials,
+            referrer,
             port,
             launch,
         } = request;
@@ -297,6 +299,7 @@ impl SharedWorkerService {
             CredentialsMode::SameOrigin
         };
         resource_request.initiator = Some(origin_lock(&owner_params.origin));
+        resource_request.referrer = owner_params.origin.is_tuple().then_some(referrer).flatten();
         let mut trusted = if owner_params.origin.is_tuple() {
             owner_params.trusted.clone()
         } else {
@@ -420,6 +423,14 @@ impl SharedWorkerService {
             owner_params.policy_container,
             blob_maker,
         );
+        // Only HTTP(S) responses can override the module worker root's fetch
+        // options referrer policy via a `Referrer-Policy` header; absent/invalid
+        // headers leave it unset so static imports inherit `owner_referrer_policy`
+        // while dynamic `import()` uses `referrer_policy`.
+        let response_referrer_policy = url::Url::parse(&response.head.url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .and_then(|_| protocol::network::ReferrerPolicy::parse_header(&response.head.headers));
         let decoded = if host.options.module {
             renderer::decode_module_worker_script(&result)
         } else {
@@ -525,6 +536,8 @@ impl SharedWorkerService {
                 cross_origin_isolated,
                 is_secure_context: worker_is_secure_context,
                 referrer_policy,
+                owner_referrer_policy: owner_params.policy_container.referrer_policy,
+                response_referrer_policy,
             })),
         );
         self.workers.insert(
@@ -1086,6 +1099,7 @@ mod tests {
                 name: name.to_owned(),
                 module,
                 credentials,
+                referrer: None,
                 port,
                 launch,
             })

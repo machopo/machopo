@@ -224,10 +224,7 @@ fn set_document_metadata(
         cx.set_document_encoding(document, encoding);
         cx.set_content_language(document, content_language);
         cx.set_document_referrer(document, referrer);
-        cx.set_document_referrer_policy(
-            document,
-            dom_api::referrer_policy_from_protocol(referrer_policy),
-        );
+        cx.set_document_referrer_policy(document, referrer_policy);
     });
 }
 
@@ -1672,7 +1669,7 @@ impl ActiveRoot<'_> {
                         let doc = prev.get(cx.gc);
                         (
                             cx.document_referrer(doc).to_string(),
-                            dom_api::referrer_policy_to_protocol(cx.document_referrer_policy(doc)),
+                            cx.document_referrer_policy(doc),
                         )
                     })
                 })
@@ -5110,12 +5107,8 @@ impl dom_api::FrameClient for RendererFrameClient {
             .network_agent
             .enabled()
             .then(|| self.iframe_initiator(asked, dom));
-        let referrer_policy = dom.read(|cx| {
-            dom_api::referrer_policy_to_protocol(dom_api::element_referrer_policy(
-                cx,
-                asked.owner.get(cx.gc),
-            ))
-        });
+        let referrer_policy =
+            dom.read(|cx| dom_api::element_referrer_policy(cx, asked.owner.get(cx.gc)));
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame,

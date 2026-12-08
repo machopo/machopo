@@ -1065,7 +1065,14 @@ impl dom_api::WorkerGlobalHost for TestFront<'_> {
 
     fn revoke_blob_url(&self, _: &str) {}
 
-    fn start_module_fetch(&self, _: &url::Url, _: dom::ScriptCors, _: bool) -> u64 {
+    fn start_module_fetch(
+        &self,
+        _: &url::Url,
+        _: dom::ScriptCors,
+        _: bool,
+        _: Option<&url::Url>,
+        _: dom::ReferrerPolicy,
+    ) -> u64 {
         0
     }
 }

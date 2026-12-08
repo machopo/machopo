@@ -51,6 +51,7 @@ fn run(engine: &mut crate::TestEngine, source: &str) {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
 }
@@ -518,6 +519,7 @@ fn module_fetched(engine: &mut dom_js::V8Engine, fetch: &ScriptFetch, source: Op
     let response = source.map(|source| FetchedModule {
         url: url::Url::parse(&fetch.request.url).unwrap(),
         source: source.to_owned(),
+        referrer_policy: None,
     });
     assert!(
         engine.module_fetched(fetch.key, response),
@@ -926,6 +928,7 @@ fn a_muted_scripts_import_has_no_base_url() {
             line: 1,
             muted: true,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     engine.perform_microtask_checkpoint();

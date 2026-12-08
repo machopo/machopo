@@ -204,7 +204,7 @@ pub(crate) fn document_referrer_url<'gc>(
 /// for a window, its document's URL walking up past any `about:srcdoc`
 /// ancestor; for a worker, its global's final response URL after redirects.
 /// Non-HTTP(S) URLs return `None`.
-fn client_referrer_url<'gc>(
+pub(crate) fn client_referrer_url<'gc>(
     cx: &ApiCx<'_, 'gc>,
     context: Gc<'gc, ExecutionContext>,
     document: Option<NodeId>,

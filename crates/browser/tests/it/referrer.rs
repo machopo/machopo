@@ -929,3 +929,572 @@ fn element_referrerpolicy_and_rel_noreferrer_end_to_end() {
         Some(origin_url.as_str())
     );
 }
+
+fn wait_for_requests(
+    tab: &mut browser::WebContents,
+    tabs: &mut Tabs,
+    server: &net::test_server::TestServer,
+    expected_targets: &[&str],
+) {
+    let deadline = std::time::Instant::now() + crate::navigation::TIMEOUT;
+    loop {
+        let reqs = server.requests();
+        if expected_targets
+            .iter()
+            .all(|t| reqs.iter().any(|r| r.target == *t))
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let missing: Vec<_> = expected_targets
+                .iter()
+                .filter(|t| !reqs.iter().any(|r| r.target == **t))
+                .collect();
+            panic!("timed out waiting for requests: {missing:?}");
+        }
+        let wait = (deadline - now).min(std::time::Duration::from_millis(10));
+        if let Ok((_, ev)) = tabs.events.recv_timeout(wait) {
+            match ev {
+                browser::ContentsEvent::Renderer {
+                    renderer,
+                    local_root,
+                    msg,
+                } => tab.on_renderer_message_for_root(&mut tabs.hosts, renderer, local_root, &msg),
+                ev => tab.on_navigation_event(&mut tabs.hosts, ev),
+            }
+        }
+    }
+}
+
+#[test]
+fn module_graph_dynamic_import_and_modulepreload_referrer() {
+    let cors_js = |body: &str| {
+        ServerRoute::ok("text/javascript", body).with_header("Access-Control-Allow-Origin", "*")
+    };
+    let server = server(&[
+        ("/mod/root.mjs", cors_js("import '/mod/inherit.mjs';")),
+        (
+            "/mod/inherit.mjs",
+            cors_js("import('./dyn-after-inherit.mjs');")
+                .with_header("Referrer-Policy", "unsafe-url, not-a-policy"),
+        ),
+        ("/mod/dyn-after-inherit.mjs", cors_js("export const d = 1;")),
+        (
+            "/mod/cross-parent.mjs",
+            cors_js("import './cross-peer.mjs';").with_header("Referrer-Policy", "same-origin"),
+        ),
+        (
+            "/mod/cross-peer.mjs",
+            cors_js(
+                "import(`http://a.test:${location.port}/mod/dyn-from-remote.mjs`);\
+                 import(`http://a.test:${location.port}/mod/back.mjs`);",
+            )
+            .with_header("Referrer-Policy", "unsafe-url"),
+        ),
+        (
+            "/mod/cross-static-parent.mjs",
+            cors_js("import './cross-same.mjs';").with_header("Referrer-Policy", "same-origin"),
+        ),
+        ("/mod/cross-same.mjs", cors_js("export const s = 1;")),
+        ("/mod/dyn-from-remote.mjs", cors_js("export const r = 1;")),
+        ("/mod/back.mjs", cors_js("export const b = 1;")),
+        ("/mod/inline-dep.mjs", cors_js("export const i = 1;")),
+        ("/mod/from-data-static.mjs", cors_js("export const ds = 1;")),
+        ("/mod/from-data-dyn.mjs", cors_js("export const dd = 1;")),
+        ("/mod/from-srcdoc.mjs", cors_js("export const sd = 1;")),
+        ("/mod/preload-origin.mjs", cors_js("export const p1 = 1;")),
+        ("/mod/preload-default.mjs", cors_js("export const p2 = 1;")),
+        (
+            "/mod/classic-parser-dyn.mjs",
+            cors_js("export const cp = 1;"),
+        ),
+        (
+            "/mod/classic-inline-dyn.mjs",
+            cors_js("export const ci = 1;"),
+        ),
+        (
+            "/mod/classic-ext.js",
+            cors_js("import('/mod/classic-ext-dyn.mjs');"),
+        ),
+        ("/mod/classic-ext-dyn.mjs", cors_js("export const ce = 1;")),
+        (
+            "/dir/mod-page",
+            ServerRoute::ok(
+                "text/html",
+                "<!doctype html><head>\
+                 <link rel='modulepreload' referrerpolicy='origin' href='/mod/preload-origin.mjs'>\
+                 <link rel='modulepreload' href='/mod/preload-default.mjs'>\
+                 <script type='module' referrerpolicy='origin' src='/mod/root.mjs'></script>\
+                 <script type='module' referrerpolicy='no-referrer'>\
+                   import '/mod/inline-dep.mjs';\
+                 </script>\
+                 <script referrerpolicy='origin'>\
+                   import('/mod/classic-parser-dyn.mjs');\
+                 </script>\
+                 <script referrerpolicy='no-referrer' src='/mod/classic-ext.js'></script>\
+                 </head><body>\
+                 <script>\
+                   const port = location.port;\
+                   const dynClassic = document.createElement('script');\
+                   dynClassic.referrerPolicy = 'origin';\
+                   dynClassic.textContent = \"import('/mod/classic-inline-dyn.mjs');\";\
+                   document.body.append(dynClassic);\
+                   const remote = document.createElement('script');\
+                   remote.type = 'module';\
+                   remote.referrerPolicy = 'unsafe-url';\
+                   remote.src = `http://b.test:${port}/mod/cross-parent.mjs`;\
+                   document.body.append(remote);\
+                   const dataMod = document.createElement('script');\
+                   dataMod.type = 'module';\
+                   dataMod.src = `data:text/javascript,import 'http://a.test:${port}/mod/from-data-static.mjs'; import('http://a.test:${port}/mod/from-data-dyn.mjs');`;\
+                   document.body.append(dataMod);\
+                   const frame = document.createElement('iframe');\
+                   frame.srcdoc = `<script type='module'>import 'http://a.test:${port}/mod/from-srcdoc.mjs';<\\/script>`;\
+                   document.body.append(frame);\
+                 </script>\
+                 </body>",
+            ),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let page_url = server.url_for_host("a.test", "/dir/mod-page");
+    let a_origin = server.url_for_host("a.test", "/");
+    let inherit_url = server.url_for_host("a.test", "/mod/inherit.mjs");
+    let cross_parent_url = server.url_for_host("b.test", "/mod/cross-parent.mjs");
+    let cross_peer_url = server.url_for_host("b.test", "/mod/cross-peer.mjs");
+    tabs.load(0, &mut [&mut tab], &page_url);
+
+    let expected_targets = [
+        "/mod/preload-origin.mjs",
+        "/mod/preload-default.mjs",
+        "/mod/root.mjs",
+        "/mod/inherit.mjs",
+        "/mod/dyn-after-inherit.mjs",
+        "/mod/cross-parent.mjs",
+        "/mod/cross-peer.mjs",
+        "/mod/dyn-from-remote.mjs",
+        "/mod/back.mjs",
+        "/mod/inline-dep.mjs",
+        "/mod/from-data-static.mjs",
+        "/mod/from-data-dyn.mjs",
+        "/mod/from-srcdoc.mjs",
+        "/mod/classic-parser-dyn.mjs",
+        "/mod/classic-inline-dyn.mjs",
+        "/mod/classic-ext-dyn.mjs",
+    ];
+    wait_for_requests(&mut tab, &mut tabs, &server, &expected_targets);
+
+    let reqs = server.requests();
+    let referer_of = |target: &str| {
+        reqs.iter()
+            .rfind(|r| r.target == target)
+            .and_then(|r| r.header("referer"))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        referer_of("/mod/preload-origin.mjs").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/mod/preload-default.mjs").as_deref(),
+        Some(page_url.as_str())
+    );
+    assert_eq!(
+        referer_of("/mod/root.mjs").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/mod/inherit.mjs").as_deref(),
+        Some(a_origin.as_str()),
+        "descendant inherits parent element origin policy when parent has no header"
+    );
+    assert_eq!(
+        referer_of("/mod/dyn-after-inherit.mjs").as_deref(),
+        Some(inherit_url.as_str()),
+        "parent response Referrer-Policy header overrides inherited origin policy (ignoring invalid token)"
+    );
+    assert_eq!(
+        referer_of("/mod/cross-parent.mjs").as_deref(),
+        Some(page_url.as_str()),
+        "cross-origin root module with referrerpolicy=unsafe-url receives full page URL"
+    );
+    assert_eq!(
+        referer_of("/mod/cross-peer.mjs").as_deref(),
+        Some(cross_parent_url.as_str()),
+        "cross-origin parent module URL is preserved as Referer under same-origin policy"
+    );
+    assert_eq!(
+        referer_of("/mod/dyn-from-remote.mjs").as_deref(),
+        Some(cross_peer_url.as_str()),
+        "dynamic import() uses referencing module URL and its compiled Referrer-Policy"
+    );
+    assert_eq!(referer_of("/mod/inline-dep.mjs"), None);
+    assert_eq!(
+        referer_of("/mod/from-data-static.mjs"),
+        None,
+        "static import from data: module must not leak document URL"
+    );
+    assert_eq!(
+        referer_of("/mod/from-data-dyn.mjs"),
+        None,
+        "dynamic import() from data: module must not leak document URL"
+    );
+    assert_eq!(
+        referer_of("/mod/from-srcdoc.mjs").as_deref(),
+        Some(page_url.as_str()),
+        "inline module inside about:srcdoc walks up to parent document URL"
+    );
+    assert_eq!(
+        referer_of("/mod/classic-parser-dyn.mjs").as_deref(),
+        Some(a_origin.as_str()),
+        "parser-inserted inline classic <script referrerpolicy=origin> applies policy to import()"
+    );
+    assert_eq!(
+        referer_of("/mod/classic-inline-dyn.mjs").as_deref(),
+        Some(a_origin.as_str()),
+        "dynamically-inserted inline classic <script referrerpolicy=origin> applies policy to import()"
+    );
+    assert_eq!(
+        referer_of("/mod/classic-ext-dyn.mjs"),
+        None,
+        "external classic <script referrerpolicy=no-referrer> applies policy to import()"
+    );
+}
+
+#[test]
+fn dedicated_and_shared_worker_script_import_scripts_and_module_referrer() {
+    let cors_js = |body: &str| {
+        ServerRoute::ok("text/javascript", body).with_header("Access-Control-Allow-Origin", "*")
+    };
+    let server = server(&[
+        (
+            "/w/classic.js",
+            cors_js("importScripts(`http://b.test:${location.port}/w/imported.js`);")
+                .with_header("Referrer-Policy", "unsafe-url"),
+        ),
+        ("/w/imported.js", cors_js("self.ok = 1;")),
+        (
+            "/w/mod-no-header.mjs",
+            cors_js("import '/w/dw-static.mjs'; import('/w/dw-dyn.mjs');"),
+        ),
+        ("/w/dw-static.mjs", cors_js("export const s = 1;")),
+        ("/w/dw-dyn.mjs", cors_js("export const d = 1;")),
+        (
+            "/w/mod-override.mjs",
+            cors_js("import '/w/dw-override-static.mjs'; import('/w/dw-override-dyn.mjs');")
+                .with_header("Referrer-Policy", "no-referrer"),
+        ),
+        ("/w/dw-override-static.mjs", cors_js("export const s = 1;")),
+        ("/w/dw-override-dyn.mjs", cors_js("export const d = 1;")),
+        ("/w/dw-from-data.mjs", cors_js("export const dd = 1;")),
+        (
+            "/w/parent-origin.js",
+            cors_js("new Worker('/w/nested-mod.mjs', { type: 'module' });")
+                .with_header("Referrer-Policy", "no-referrer"),
+        ),
+        (
+            "/w/nested-mod.mjs",
+            cors_js("import '/w/nested-static.mjs'; import('/w/nested-dyn.mjs');"),
+        ),
+        ("/w/nested-static.mjs", cors_js("export const ns = 1;")),
+        ("/w/nested-dyn.mjs", cors_js("export const nd = 1;")),
+        (
+            "/sw/classic.js",
+            cors_js("importScripts(`http://b.test:${location.port}/sw/imported.js`);")
+                .with_header("Referrer-Policy", "unsafe-url"),
+        ),
+        ("/sw/imported.js", cors_js("self.ok = 1;")),
+        (
+            "/sw/mod-no-header.mjs",
+            cors_js("import '/sw/static.mjs'; import('/sw/dyn.mjs');"),
+        ),
+        ("/sw/static.mjs", cors_js("export const s = 1;")),
+        ("/sw/dyn.mjs", cors_js("export const d = 1;")),
+        (
+            "/sw/mod-override.mjs",
+            cors_js("import '/sw/override-static.mjs';")
+                .with_header("Referrer-Policy", "no-referrer"),
+        ),
+        ("/sw/override-static.mjs", cors_js("export const s = 1;")),
+        ("/sw/from-child.js", cors_js("self.ok = 1;")),
+        (
+            "/dir/child-sw",
+            ServerRoute::ok(
+                "text/html",
+                "<script>new SharedWorker('/sw/from-child.js');</script>",
+            ),
+        ),
+        (
+            "/dir/worker-page",
+            ServerRoute::ok(
+                "text/html",
+                "<!doctype html><body>\
+                 <iframe src='/dir/child-sw'></iframe>\
+                 <script>\
+                   const port = location.port;\
+                   new Worker('/w/classic.js');\
+                   new Worker('/w/mod-no-header.mjs', { type: 'module' });\
+                   new Worker('/w/mod-override.mjs', { type: 'module' });\
+                   new Worker('/w/parent-origin.js');\
+                   new Worker(`data:text/javascript,import 'http://a.test:${port}/w/dw-from-data.mjs';`, { type: 'module' });\
+                   new SharedWorker('/sw/classic.js');\
+                   new SharedWorker('/sw/mod-no-header.mjs', { type: 'module' });\
+                   new SharedWorker('/sw/mod-override.mjs', { type: 'module' });\
+                 </script>\
+                 </body>",
+            )
+            .with_header("Referrer-Policy", "origin"),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let page_url = server.url_for_host("a.test", "/dir/worker-page");
+    let child_url = server.url_for_host("a.test", "/dir/child-sw");
+    let a_origin = server.url_for_host("a.test", "/");
+    let dw_classic_url = server.url_for_host("a.test", "/w/classic.js");
+    let dw_mod_url = server.url_for_host("a.test", "/w/mod-no-header.mjs");
+    let sw_classic_url = server.url_for_host("a.test", "/sw/classic.js");
+    let sw_mod_url = server.url_for_host("a.test", "/sw/mod-no-header.mjs");
+    let nested_mod_url = server.url_for_host("a.test", "/w/nested-mod.mjs");
+    tabs.load(0, &mut [&mut tab], &page_url);
+
+    let expected_targets = [
+        "/w/classic.js",
+        "/w/imported.js",
+        "/w/mod-no-header.mjs",
+        "/w/dw-static.mjs",
+        "/w/dw-dyn.mjs",
+        "/w/mod-override.mjs",
+        "/w/dw-override-static.mjs",
+        "/w/dw-override-dyn.mjs",
+        "/w/dw-from-data.mjs",
+        "/w/parent-origin.js",
+        "/w/nested-mod.mjs",
+        "/w/nested-static.mjs",
+        "/w/nested-dyn.mjs",
+        "/sw/classic.js",
+        "/sw/imported.js",
+        "/sw/mod-no-header.mjs",
+        "/sw/static.mjs",
+        "/sw/dyn.mjs",
+        "/sw/mod-override.mjs",
+        "/sw/override-static.mjs",
+        "/sw/from-child.js",
+    ];
+    wait_for_requests(&mut tab, &mut tabs, &server, &expected_targets);
+
+    let reqs = server.requests();
+    let referer_of = |target: &str| {
+        reqs.iter()
+            .rfind(|r| r.target == target)
+            .and_then(|r| r.header("referer"))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        referer_of("/w/classic.js").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/w/imported.js").as_deref(),
+        Some(dw_classic_url.as_str()),
+        "importScripts() sends worker script URL under worker policy"
+    );
+    assert_eq!(
+        referer_of("/w/mod-no-header.mjs").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/w/dw-static.mjs").as_deref(),
+        Some(a_origin.as_str()),
+        "dedicated worker static import inherits owner policy when root has no header"
+    );
+    assert_eq!(
+        referer_of("/w/dw-dyn.mjs").as_deref(),
+        Some(dw_mod_url.as_str()),
+        "dedicated worker dynamic import() uses worker's own default policy"
+    );
+    assert_eq!(referer_of("/w/dw-override-static.mjs"), None);
+    assert_eq!(referer_of("/w/dw-override-dyn.mjs"), None);
+    assert_eq!(referer_of("/w/dw-from-data.mjs"), None);
+    assert_eq!(
+        referer_of("/w/nested-mod.mjs"),
+        None,
+        "nested dedicated worker main script obeys parent worker's no-referrer policy"
+    );
+    assert_eq!(
+        referer_of("/w/nested-static.mjs"),
+        None,
+        "nested dedicated module worker static import inherits parent worker's no-referrer policy"
+    );
+    assert_eq!(
+        referer_of("/w/nested-dyn.mjs").as_deref(),
+        Some(nested_mod_url.as_str()),
+        "nested dedicated module worker dynamic import() uses its own default policy"
+    );
+
+    assert_eq!(
+        referer_of("/sw/classic.js").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/sw/imported.js").as_deref(),
+        Some(sw_classic_url.as_str())
+    );
+    assert_eq!(
+        referer_of("/sw/mod-no-header.mjs").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/sw/static.mjs").as_deref(),
+        Some(a_origin.as_str()),
+        "shared worker static import inherits owner policy when root has no header"
+    );
+    assert_eq!(
+        referer_of("/sw/dyn.mjs").as_deref(),
+        Some(sw_mod_url.as_str()),
+        "shared worker dynamic import() uses worker's own default policy"
+    );
+    assert_eq!(referer_of("/sw/override-static.mjs"), None);
+    assert_eq!(
+        referer_of("/sw/from-child.js").as_deref(),
+        Some(child_url.as_str()),
+        "shared worker from child iframe resolves descendant loader referrer URL"
+    );
+}
+
+#[test]
+fn css_stylesheet_background_image_referrer_and_policy() {
+    let png = || ServerRoute::ok("image/png", "");
+    let server = server(&[
+        (
+            "/styles/no-header.css",
+            ServerRoute::ok(
+                "text/css",
+                ".a { background-image: url(/bg/ext-default.png); }",
+            ),
+        ),
+        (
+            "/styles/origin.css",
+            ServerRoute::ok(
+                "text/css",
+                ".b { background-image: url(/bg/ext-origin.png); }",
+            )
+            .with_header("Referrer-Policy", "origin"),
+        ),
+        (
+            "/styles/none.css",
+            ServerRoute::ok(
+                "text/css",
+                ".c { background-image: url(/bg/ext-none.png); }",
+            )
+            .with_header("Referrer-Policy", "no-referrer"),
+        ),
+        ("/bg/ext-default.png", png()),
+        ("/bg/ext-origin.png", png()),
+        ("/bg/ext-none.png", png()),
+        ("/bg/data-sheet.png", png()),
+        ("/bg/inline-noref.png", png()),
+        ("/bg/inline-origin.png", png()),
+        ("/bg/attr-origin.png", png()),
+        ("/bg/srcdoc.png", png()),
+        (
+            "/dir/css-origin",
+            ServerRoute::ok(
+                "text/html",
+                "<!doctype html><head>\
+                 <meta name='referrer' content='origin'>\
+                 <style>.e { background-image: url(/bg/inline-origin.png); }</style>\
+                 </head><body>\
+                 <div class='e'></div><div class='g'></div>\
+                 <div style='background-image: url(/bg/attr-origin.png)'></div>\
+                 <script>\
+                   const l = document.createElement('link');\
+                   l.rel = 'stylesheet';\
+                   l.href = `data:text/css,.g{background-image:url(http://a.test:${location.port}/bg/data-sheet.png)}`;\
+                   document.head.append(l);\
+                   const f = document.createElement('iframe');\
+                   f.srcdoc = `<style>div{background-image:url(http://a.test:${location.port}/bg/srcdoc.png)}</style><div></div>`;\
+                   document.body.append(f);\
+                 </script>\
+                 </body>",
+            ),
+        ),
+        (
+            "/dir/css-page",
+            ServerRoute::ok(
+                "text/html",
+                "<!doctype html><head>\
+                 <meta name='referrer' content='no-referrer'>\
+                 <link rel='stylesheet' href='/styles/no-header.css'>\
+                 <link rel='stylesheet' href='/styles/origin.css'>\
+                 <link rel='stylesheet' href='/styles/none.css'>\
+                 <style>.e { background-image: url(/bg/inline-noref.png); }</style>\
+                 </head><body>\
+                 <div class='a'></div><div class='b'></div><div class='c'></div>\
+                 <div class='e'></div>\
+                 <iframe src='/dir/css-origin'></iframe>\
+                 </body>",
+            ),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let page_url = server.url_for_host("a.test", "/dir/css-page");
+    let no_header_css = server.url_for_host("a.test", "/styles/no-header.css");
+    let a_origin = server.url_for_host("a.test", "/");
+    tabs.load(0, &mut [&mut tab], &page_url);
+
+    let expected_targets = [
+        "/bg/ext-default.png",
+        "/bg/ext-origin.png",
+        "/bg/ext-none.png",
+        "/bg/data-sheet.png",
+        "/bg/inline-noref.png",
+        "/bg/inline-origin.png",
+        "/bg/attr-origin.png",
+        "/bg/srcdoc.png",
+    ];
+    wait_for_requests(&mut tab, &mut tabs, &server, &expected_targets);
+
+    let reqs = server.requests();
+    let referer_of = |target: &str| {
+        reqs.iter()
+            .rfind(|r| r.target == target)
+            .and_then(|r| r.header("referer"))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        referer_of("/bg/ext-default.png").as_deref(),
+        Some(no_header_css.as_str()),
+        "external HTTP stylesheet without Referrer-Policy does not inherit document no-referrer"
+    );
+    assert_eq!(
+        referer_of("/bg/ext-origin.png").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(referer_of("/bg/ext-none.png"), None);
+    assert_eq!(
+        referer_of("/bg/data-sheet.png"),
+        None,
+        "data: stylesheet must not leak document URL"
+    );
+    assert_eq!(referer_of("/bg/inline-noref.png"), None);
+    assert_eq!(
+        referer_of("/bg/inline-origin.png").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/bg/attr-origin.png").as_deref(),
+        Some(a_origin.as_str())
+    );
+    assert_eq!(
+        referer_of("/bg/srcdoc.png").as_deref(),
+        Some(a_origin.as_str()),
+        "inline style in about:srcdoc walks past srcdoc and inherits parent origin policy"
+    );
+}

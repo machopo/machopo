@@ -1497,8 +1497,13 @@ impl FrameView {
                 if self.background_images.contains_key(&url) {
                     continue;
                 }
-                // Its stylesheet asked, for DevTools.
-                match cx.background_image(&url, document_id, image.referrer.as_ref()) {
+                // Its stylesheet asked, for DevTools and `Referer`.
+                match cx.background_image_with_policy(
+                    &url,
+                    document_id,
+                    image.referrer.as_ref(),
+                    image.referrer_policy,
+                ) {
                     Some(image) => {
                         self.background_images.insert(url, image);
                     }

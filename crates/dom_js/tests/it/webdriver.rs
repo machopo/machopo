@@ -21,6 +21,7 @@ fn run(engine: &mut crate::TestEngine, source: &str) {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     engine.perform_microtask_checkpoint();
@@ -421,6 +422,7 @@ fn a_child_frames_script_runs_in_its_realm() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let html = engine

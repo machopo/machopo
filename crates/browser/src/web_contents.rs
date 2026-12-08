@@ -8235,6 +8235,7 @@ impl WebContents {
                     name: name.clone(),
                     module: *module,
                     credentials: *credentials,
+                    referrer: self.frame_tree.referrer_url_for_loader(renderer, *loader),
                     port: *port,
                     launch: crate::shared_worker::WorkerProcessLaunch {
                         flags: self.launch.flags.clone(),

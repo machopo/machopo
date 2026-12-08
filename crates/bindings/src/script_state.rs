@@ -481,15 +481,36 @@ pub fn script_options<'s>(
     base_url: &str,
     credentials: Option<&str>,
 ) -> Option<v8::Local<'s, v8::Data>> {
+    script_options_with_referrer(scope, base_url, credentials, None)
+}
+
+/// [`script_options`] with an optional serialized W3C Referrer Policy keyword
+/// (`""` / `None` when unset) stored at slot 2 for dynamic `import()`
+/// (Blink's `ReferrerScriptInfo::GetReferrerPolicy`).
+pub fn script_options_with_referrer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base_url: &str,
+    credentials: Option<&str>,
+    referrer_policy: Option<&str>,
+) -> Option<v8::Local<'s, v8::Data>> {
     let base_url = v8::String::new(scope, base_url)?;
-    let credentials = match credentials {
-        Some(credentials) => Some(v8::String::new(scope, credentials)?),
-        None => None,
+    let policy = referrer_policy.filter(|p| !p.is_empty());
+    let len = if policy.is_some() {
+        3
+    } else if credentials.is_some() {
+        2
+    } else {
+        1
     };
-    let options = v8::PrimitiveArray::new(scope, if credentials.is_some() { 2 } else { 1 });
+    let options = v8::PrimitiveArray::new(scope, len);
     options.set(scope, 0, base_url.into());
-    if let Some(credentials) = credentials {
-        options.set(scope, 1, credentials.into());
+    if len >= 2 {
+        let cred = v8::String::new(scope, credentials.unwrap_or(""))?;
+        options.set(scope, 1, cred.into());
+    }
+    if let Some(policy) = policy {
+        let policy = v8::String::new(scope, policy)?;
+        options.set(scope, 2, policy.into());
     }
     Some(options.into())
 }
@@ -502,13 +523,32 @@ pub fn referrer_credentials(
     options: v8::Local<'_, v8::Data>,
 ) -> Option<String> {
     let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    if options.length() != 2 {
+    if !(2..=3).contains(&options.length()) {
         return None;
     }
     let credentials = options.get(scope, 1)?;
     let credentials = v8::Local::<v8::Value>::try_from(credentials).ok()?;
     let credentials = v8::Local::<v8::String>::try_from(credentials).ok()?;
-    Some(credentials.to_rust_string_lossy(scope))
+    let value = credentials.to_rust_string_lossy(scope);
+    (!value.is_empty()).then_some(value)
+}
+
+/// The serialized W3C Referrer Policy keyword a script was compiled with
+/// ([`script_options_with_referrer`]), from the host-defined options V8 hands
+/// the dynamic import callback; `None` when unset.
+pub fn referrer_policy(
+    scope: &mut v8::PinScope<'_, '_>,
+    options: v8::Local<'_, v8::Data>,
+) -> Option<String> {
+    let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
+    if options.length() != 3 {
+        return None;
+    }
+    let policy = options.get(scope, 2)?;
+    let policy = v8::Local::<v8::Value>::try_from(policy).ok()?;
+    let policy = v8::Local::<v8::String>::try_from(policy).ok()?;
+    let value = policy.to_rust_string_lossy(scope);
+    (!value.is_empty()).then_some(value)
 }
 
 /// The base URL a script was compiled with, from the host-defined options
@@ -521,7 +561,7 @@ pub fn referrer_base_url(
     // A `PrimitiveArray` is a `FixedArray` inside V8, and comes back as
     // one.
     let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    if !(1..=2).contains(&options.length()) {
+    if !(1..=3).contains(&options.length()) {
         return None;
     }
     let base_url = options.get(scope, 0)?;

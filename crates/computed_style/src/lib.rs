@@ -1738,6 +1738,10 @@ pub enum BackgroundImage {
 pub struct ImageUrl {
     pub url: Arc<str>,
     pub referrer: Option<Arc<str>>,
+    /// Referrer policy from the originating `UrlContext` (`Default` = inherit
+    /// the document's policy; non-default = external stylesheet's effective
+    /// policy).
+    pub referrer_policy: site::ReferrerPolicy,
 }
 
 impl PartialEq for ImageUrl {
@@ -1752,6 +1756,7 @@ impl From<&str> for ImageUrl {
         Self {
             url: url.into(),
             referrer: None,
+            referrer_policy: site::ReferrerPolicy::Default,
         }
     }
 }

@@ -23,6 +23,7 @@ fn run(source: &str) -> String {
                 line: 1,
                 muted: false,
                 use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
             },
         );
     };

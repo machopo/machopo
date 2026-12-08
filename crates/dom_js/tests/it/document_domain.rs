@@ -23,6 +23,7 @@ fn run_in(engine: &mut crate::TestEngine, frame: FrameId, url: &str, source: &st
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
 }

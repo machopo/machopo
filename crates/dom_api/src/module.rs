@@ -75,9 +75,11 @@ pub trait ModuleHost {
         delays_load: bool,
         credentials: CredentialsMode,
         importer: Option<&Url>,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> u64;
     /// Compiles a module (its URL, base URL, first line), whose fetch
-    /// options are `credentials` (what an `import()` in it fetches with).
+    /// options are `credentials` and `referrer_policy` (what an `import()` in
+    /// it fetches with).
     fn compile(
         &mut self,
         source: &str,
@@ -85,6 +87,7 @@ pub trait ModuleHost {
         base_url: &Url,
         line: u32,
         credentials: CredentialsMode,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> CompiledModule;
     /// `ScriptEngine::set_module_parse_error`.
     fn set_parse_error(&mut self, module: ModuleScriptId, error: ModuleParseError);
@@ -101,6 +104,10 @@ pub struct FetchedModule {
     /// The response's URL (after redirects): the module's base URL.
     pub url: Url,
     pub source: String,
+    /// Parsed `Referrer-Policy` response header, if present and valid (HTML's
+    /// "fetch a single module script": overrides the descendant fetch options'
+    /// referrer policy when set).
+    pub referrer_policy: Option<dom::ReferrerPolicy>,
 }
 
 /// Who a graph is fetched for.
@@ -140,6 +147,10 @@ pub struct Finished {
 struct ModuleScript {
     /// Where it is: its imports' importer.
     url: Url,
+    /// Descendant script fetch options' referrer policy (its response's
+    /// `Referrer-Policy` header if valid, else inherited from the fetch options
+    /// that fetched it; `Default` inherits the fetch client's policy container).
+    referrer_policy: dom::ReferrerPolicy,
     /// The URL each request resolved to, in the order of the engine's
     /// requests; `None` if it has a parse error (whose descendants aren't
     /// fetched).
@@ -187,7 +198,7 @@ pub struct Modulator {
     linker_ids: SequenceNumber<u64>,
     /// The URL each module request in flight is for, and its fetch
     /// options (the first linker's: the module's).
-    fetches: HashMap<u64, (Url, CredentialsMode)>,
+    fetches: HashMap<u64, (Url, CredentialsMode, dom::ReferrerPolicy)>,
     /// Modules a linker waits for that have arrived (none: failed), to
     /// hand it in order (not from inside another linker's step).
     arrived: VecDeque<(u64, Option<ModuleScriptId>)>,
@@ -206,11 +217,34 @@ impl Modulator {
         target: GraphFor,
         credentials: CredentialsMode,
     ) -> Vec<Finished> {
+        self.fetch_tree_with_referrer(
+            host,
+            url,
+            target,
+            credentials,
+            None,
+            dom::ReferrerPolicy::Default,
+        )
+    }
+
+    /// [`Self::fetch_tree`] carrying an explicit referencing script `importer`
+    /// URL (for dynamic `import()`) and fetch options' `referrer_policy` (from
+    /// `<script referrerpolicy>`, `<link rel=modulepreload referrerpolicy>`, or
+    /// the referencing script's fetch options).
+    pub fn fetch_tree_with_referrer(
+        &mut self,
+        host: &mut dyn ModuleHost,
+        url: Url,
+        target: GraphFor,
+        credentials: CredentialsMode,
+        importer: Option<&Url>,
+        referrer_policy: dom::ReferrerPolicy,
+    ) -> Vec<Finished> {
         let linker = self.new_linker(target, credentials);
         let entry = self.linkers.get_mut(&linker).expect("just made");
         entry.visited.insert(url.clone());
         entry.incomplete = 1;
-        self.fetch_single(host, url, linker, None);
+        self.fetch_single(host, url, linker, importer, referrer_policy);
         self.run(host)
     }
 
@@ -226,7 +260,16 @@ impl Modulator {
         root: FetchedModule,
         credentials: CredentialsMode,
     ) -> Vec<Finished> {
-        let module = self.create(host, &root.source, &root.url, &root.url, 1, credentials);
+        let root_policy = root.referrer_policy.unwrap_or_default();
+        let module = self.create(
+            host,
+            &root.source,
+            &root.url,
+            &root.url,
+            1,
+            credentials,
+            root_policy,
+        );
         self.map.insert(url.clone(), Entry::Fetched(module));
         let linker = self.new_linker(GraphFor::Worker, credentials);
         let entry = self.linkers.get_mut(&linker).expect("just made");
@@ -253,7 +296,42 @@ impl Modulator {
         script: u64,
         credentials: CredentialsMode,
     ) -> Vec<Finished> {
-        let module = self.create(host, source, url, base_url, line, credentials);
+        self.fetch_inline_tree_with_referrer(
+            host,
+            source,
+            url,
+            base_url,
+            line,
+            script,
+            credentials,
+            dom::ReferrerPolicy::Default,
+        )
+    }
+
+    /// [`Self::fetch_inline_tree`] with the `<script type=module>` element's
+    /// `referrer_policy` attribute state (`Default` inherits the document's
+    /// policy container).
+    #[expect(clippy::too_many_arguments, reason = "HTML's own: each is the graph's")]
+    pub fn fetch_inline_tree_with_referrer(
+        &mut self,
+        host: &mut dyn ModuleHost,
+        source: &str,
+        url: &Url,
+        base_url: &Url,
+        line: u32,
+        script: u64,
+        credentials: CredentialsMode,
+        referrer_policy: dom::ReferrerPolicy,
+    ) -> Vec<Finished> {
+        let module = self.create(
+            host,
+            source,
+            url,
+            base_url,
+            line,
+            credentials,
+            referrer_policy,
+        );
         let linker = self.new_linker(GraphFor::Script(script), credentials);
         self.linkers.get_mut(&linker).expect("just made").root = Some(module);
         self.fetch_descendants(host, linker, module);
@@ -273,8 +351,9 @@ impl Modulator {
         request_id: u64,
         response: Option<FetchedModule>,
     ) -> Option<Vec<Finished>> {
-        let (url, credentials) = self.fetches.remove(&request_id)?;
+        let (url, credentials, options_policy) = self.fetches.remove(&request_id)?;
         let module = response.map(|module| {
+            let policy = module.referrer_policy.unwrap_or(options_policy);
             self.create(
                 host,
                 &module.source,
@@ -282,6 +361,7 @@ impl Modulator {
                 &module.url,
                 1,
                 credentials,
+                policy,
             )
         });
         let entry = match module {
@@ -327,6 +407,7 @@ impl Modulator {
         url: Url,
         linker: u64,
         importer: Option<&Url>,
+        referrer_policy: dom::ReferrerPolicy,
     ) {
         match self.map.get_mut(&url) {
             Some(Entry::Fetching(waiting)) => waiting.push(linker),
@@ -334,9 +415,17 @@ impl Modulator {
             None => {
                 let entry = &self.linkers[&linker];
                 let delays_load = matches!(entry.target, GraphFor::Script(_) | GraphFor::Worker);
-                let request_id = host.fetch(&url, delays_load, entry.credentials, importer);
-                self.fetches
-                    .insert(request_id, (url.clone(), entry.credentials));
+                let request_id = host.fetch(
+                    &url,
+                    delays_load,
+                    entry.credentials,
+                    importer,
+                    referrer_policy,
+                );
+                self.fetches.insert(
+                    request_id,
+                    (url.clone(), entry.credentials, referrer_policy),
+                );
                 self.map.insert(url, Entry::Fetching(vec![linker]));
             }
         }
@@ -344,6 +433,10 @@ impl Modulator {
 
     /// HTML "create a JavaScript module script": compiled, with each
     /// request resolved, or a parse error.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HTML's own: each is the module's"
+    )]
     fn create(
         &mut self,
         host: &mut dyn ModuleHost,
@@ -352,8 +445,9 @@ impl Modulator {
         base_url: &Url,
         line: u32,
         credentials: CredentialsMode,
+        referrer_policy: dom::ReferrerPolicy,
     ) -> ModuleScriptId {
-        let compiled = host.compile(source, url, base_url, line, credentials);
+        let compiled = host.compile(source, url, base_url, line, credentials, referrer_policy);
         let children = compiled.requests.and_then(|requests| {
             let resolved = requests
                 .iter()
@@ -371,6 +465,7 @@ impl Modulator {
             compiled.id,
             ModuleScript {
                 url: url.clone(),
+                referrer_policy,
                 children,
                 requests_set: false,
             },
@@ -436,6 +531,7 @@ impl Modulator {
             return;
         };
         let importer = self.modules[&module].url.clone();
+        let policy = self.modules[&module].referrer_policy;
         for child in children {
             let entry = self.linkers.get_mut(&linker).expect("a linker");
             if entry.visited.insert(child.clone()) {
@@ -446,7 +542,7 @@ impl Modulator {
                 {
                     entry.incomplete += 1;
                 }
-                self.fetch_single(host, child, linker, Some(&importer));
+                self.fetch_single(host, child, linker, Some(&importer), policy);
             }
         }
     }
@@ -597,9 +693,13 @@ mod tests {
         delays_load: Vec<bool>,
         /// Each fetch's credentials mode.
         credentials: Vec<CredentialsMode>,
+        /// Each fetch's referrer policy.
+        referrer_policies: Vec<dom::ReferrerPolicy>,
         compiled: Vec<(Url, Url, u32)>,
         /// Each compiled module's fetch options.
         compiled_credentials: Vec<CredentialsMode>,
+        /// Each compiled module's effective fetch-options referrer policy.
+        compiled_referrer_policies: Vec<dom::ReferrerPolicy>,
         parse_errors: Vec<(u32, ModuleParseError)>,
         requests: Vec<(u32, Vec<u32>)>,
         links: Vec<(u32, Option<u32>)>,
@@ -613,11 +713,13 @@ mod tests {
             delays_load: bool,
             credentials: CredentialsMode,
             importer: Option<&Url>,
+            referrer_policy: dom::ReferrerPolicy,
         ) -> u64 {
             self.importers.push(importer.cloned());
             self.fetched.push(url.clone());
             self.delays_load.push(delays_load);
             self.credentials.push(credentials);
+            self.referrer_policies.push(referrer_policy);
             100 + self.fetched.len() as u64
         }
 
@@ -628,9 +730,11 @@ mod tests {
             base_url: &Url,
             line: u32,
             credentials: CredentialsMode,
+            referrer_policy: dom::ReferrerPolicy,
         ) -> CompiledModule {
             self.compiled.push((url.clone(), base_url.clone(), line));
             self.compiled_credentials.push(credentials);
+            self.compiled_referrer_policies.push(referrer_policy);
             let id = ModuleScriptId::new(self.next_module);
             self.next_module += 1;
             let requests = (!source.contains('!')).then(|| {
@@ -693,6 +797,7 @@ mod tests {
         let response = source.map(|source| FetchedModule {
             url: url(path),
             source: source.into(),
+            referrer_policy: None,
         });
         modulator
             .fetched(host, 101 + index as u64, response)
@@ -829,6 +934,7 @@ mod tests {
                 Some(FetchedModule {
                     url: url("gone.mjs"),
                     source: String::new(),
+                    referrer_policy: None,
                 }),
             )
             .expect("one of its fetches");
@@ -990,6 +1096,7 @@ mod tests {
         let response = FetchedModule {
             url: Url::parse("https://b.test/base/x.mjs").unwrap(),
             source: String::new(),
+            referrer_policy: None,
         };
         assert_eq!(
             modulator.fetched(&mut host, 101, Some(response)),
@@ -1010,6 +1117,7 @@ mod tests {
         let root = FetchedModule {
             url: url("new/w.mjs"),
             source: "./dep.mjs".into(),
+            referrer_policy: None,
         };
         assert_eq!(
             modulator.fetch_worker_tree(&mut host, url("w.mjs"), root, include),
@@ -1034,6 +1142,7 @@ mod tests {
         let root = FetchedModule {
             url: url("v.mjs"),
             source: String::new(),
+            referrer_policy: None,
         };
         assert_eq!(
             modulator
@@ -1073,6 +1182,7 @@ mod tests {
         let response = FetchedModule {
             url: url("new/m.mjs"),
             source: "./dep.mjs".into(),
+            referrer_policy: None,
         };
         modulator.fetched(&mut host, 101, Some(response));
         assert_eq!(host.fetched, [url("old/m.mjs"), url("new/dep.mjs")]);
@@ -1198,5 +1308,121 @@ mod tests {
             [done(7, 0)]
         );
         assert_eq!(host.links, [(0, None)]);
+    }
+
+    #[test]
+    fn referrer_policy_inherits_overrides_and_forwards_importer() {
+        use dom::ReferrerPolicy;
+
+        let mut modulator = Modulator::default();
+        let mut host = Host::default();
+
+        // External root with explicit element policy `origin`.
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("root.mjs"),
+            GraphFor::Script(1),
+            SAME,
+            None,
+            ReferrerPolicy::Origin,
+        );
+        assert_eq!(host.importers, [None]);
+        assert_eq!(host.referrer_policies, [ReferrerPolicy::Origin]);
+
+        // Root has no `Referrer-Policy` header: inherits `origin` for compile
+        // and descendant fetch (`a.mjs`).
+        modulator.fetched(
+            &mut host,
+            101,
+            Some(FetchedModule {
+                url: url("root.mjs"),
+                source: "./a.mjs".to_owned(),
+                referrer_policy: None,
+            }),
+        );
+        assert_eq!(host.compiled_referrer_policies, [ReferrerPolicy::Origin]);
+        assert_eq!(host.fetched[1], url("a.mjs"));
+        assert_eq!(host.importers[1], Some(url("root.mjs")));
+        assert_eq!(host.referrer_policies[1], ReferrerPolicy::Origin);
+
+        // `a.mjs` overrides policy with `no-referrer`; descendant `b.mjs` gets it.
+        modulator.fetched(
+            &mut host,
+            102,
+            Some(FetchedModule {
+                url: url("a.mjs"),
+                source: "./b.mjs".to_owned(),
+                referrer_policy: Some(ReferrerPolicy::NoReferrer),
+            }),
+        );
+        assert_eq!(
+            host.compiled_referrer_policies[1],
+            ReferrerPolicy::NoReferrer
+        );
+        assert_eq!(host.fetched[2], url("b.mjs"));
+        assert_eq!(host.importers[2], Some(url("a.mjs")));
+        assert_eq!(host.referrer_policies[2], ReferrerPolicy::NoReferrer);
+        modulator.fetched(
+            &mut host,
+            103,
+            Some(FetchedModule {
+                url: url("b.mjs"),
+                source: String::new(),
+                referrer_policy: None,
+            }),
+        );
+
+        // Inline module carries its element policy to descendants.
+        modulator.fetch_inline_tree_with_referrer(
+            &mut host,
+            "./c.mjs",
+            &url("page.html"),
+            &url("page.html"),
+            1,
+            2,
+            SAME,
+            ReferrerPolicy::SameOrigin,
+        );
+        assert_eq!(host.fetched[3], url("c.mjs"));
+        assert_eq!(host.importers[3], Some(url("page.html")));
+        assert_eq!(host.referrer_policies[3], ReferrerPolicy::SameOrigin);
+
+        // Dynamic `import()` forwards both explicit importer URL and policy.
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("dyn.mjs"),
+            GraphFor::Import(3),
+            SAME,
+            Some(&url("caller.mjs")),
+            ReferrerPolicy::UnsafeUrl,
+        );
+        assert_eq!(host.fetched[4], url("dyn.mjs"));
+        assert_eq!(host.importers[4], Some(url("caller.mjs")));
+        assert_eq!(host.referrer_policies[4], ReferrerPolicy::UnsafeUrl);
+
+        // Worker root without header uses `Default` (host resolves `outside`
+        // fallback); worker root with header overrides directly.
+        modulator.fetch_worker_tree(
+            &mut host,
+            url("w-default.mjs"),
+            FetchedModule {
+                url: url("w-default.mjs"),
+                source: "./w-dep1.mjs".to_owned(),
+                referrer_policy: None,
+            },
+            SAME,
+        );
+        assert_eq!(host.referrer_policies[5], ReferrerPolicy::Default);
+        modulator.fetch_worker_tree(
+            &mut host,
+            url("w-strict.mjs"),
+            FetchedModule {
+                url: url("w-strict.mjs"),
+                source: "./w-dep2.mjs".to_owned(),
+                referrer_policy: Some(ReferrerPolicy::NoReferrer),
+            },
+            SAME,
+        );
+        assert_eq!(host.referrer_policies[6], ReferrerPolicy::NoReferrer);
     }
 }

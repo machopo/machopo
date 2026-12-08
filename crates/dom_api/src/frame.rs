@@ -302,10 +302,7 @@ fn update_element_changes<H: FrameHost>(host: &mut H) {
                         &content.borrow().to_str(),
                     )?;
                     let doc = cx.document_of(meta);
-                    cx.set_document_referrer_policy(
-                        doc,
-                        crate::referrer_policy_from_protocol(policy),
-                    );
+                    cx.set_document_referrer_policy(doc, policy);
                     Some((cx.root(doc), policy))
                 });
                 if let Some((doc, policy)) = updated {
@@ -928,7 +925,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             user_gesture,
             noopener,
             noreferrer,
-            referrer_policy: crate::referrer_policy_to_protocol(effective_policy),
+            referrer_policy: effective_policy,
         },
     );
     let new_document = match opened {

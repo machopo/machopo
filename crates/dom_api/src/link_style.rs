@@ -127,7 +127,7 @@ pub fn send_sheet_fetches(
         );
         origin.referrer =
             dom.read(|cx| crate::fetch::document_referrer_url(cx, document.get(cx.gc)));
-        origin.referrer_policy = crate::referrer_policy_to_protocol(link.referrer_policy);
+        origin.referrer_policy = link.referrer_policy;
         let Some(request_id) = sink.start_sheet_fetch(
             frame,
             document_id,

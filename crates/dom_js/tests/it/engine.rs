@@ -19,6 +19,7 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
 }
@@ -63,6 +64,7 @@ fn a_windows_scripts_run_in_its_realm() {
             line: 10,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     run(&mut engine, "testRunner.reportHarnessResults(log.join())");
@@ -255,6 +257,7 @@ fn console_messages_go_to_the_sink() {
             line: 1,
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let messages: Vec<_> = messages
@@ -522,6 +525,7 @@ fn the_parser_constructs_defined_elements_at_once() {
             line: u32::try_from(line).unwrap(),
             muted: false,
             use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
         },
     );
     let (state, back) = parser.resume(engine);

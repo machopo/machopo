@@ -1252,7 +1252,7 @@ impl<E: FrameEngine> Frames<E> {
             document,
             navigation: &navigation,
             has_user_activation,
-            referrer_policy: crate::referrer_policy_to_protocol(effective_request_policy),
+            referrer_policy: effective_request_policy,
             noreferrer,
         };
         let begin_id = self
