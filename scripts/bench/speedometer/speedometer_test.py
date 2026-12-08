@@ -2640,6 +2640,16 @@ class CategoryTests(unittest.TestCase):
         self.assertIn("| B | 10.0 | 10.0 | 1.00 |  |", text)
         self.assertIn("A 1.25, B 1.00; geometric mean 1.118.", text)
         self.assertIn("- machopo: `<dom::Cx>::link` 30.0", text)
+        self.assertNotIn("Beside the Chromium sampled", text)
+        # The Chromium sampled by its own times (A's 20 ms, not Chrome for
+        # Testing's 10): its DOM and style 10 and 10, over the suites it has.
+        chromium = {"A": suite(20, **{"blink::Element::InsertedInto()": 1, "blink::Element::RecalcStyle()": 1})}
+        text = categories.report(machopo, chrome, {"A": 1.25, "B": 1.0}, ["# t"], chromium=chromium)
+        self.assertIn("1 suites; the geometric mean of machopo / the Chromium: 1.500.", text)
+        self.assertIn("| DOM | 20.0 | 10.0 | +10.0 | 2.00 | 1.000 |", text)
+        self.assertIn("| A | 30.0 | 20.0 | 1.50 | DOM +10.0 |", text)
+        # Chrome for Testing's tables stay as they were.
+        self.assertIn("| DOM | 30.0 | 15.0 | +15.0 | 2.00 | 1.225 |", text)
 
     def test_a_threads_samples_by_its_tid(self):
         # Chromium's renderer main thread has the binary's name on Linux.

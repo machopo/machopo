@@ -1777,7 +1777,11 @@ def write_categories_report() -> Path | None:
               "shares standing for Chrome for Testing's. The categories and how a sample is put in one: "
               "`scripts/bench/speedometer/categories.py`."]
     report = RESULTS / "categories.md"
-    report.write_text(categories.report(machopo, chrome, ratio, header), encoding="utf-8", newline="\n")
+    # The Chromium sampled by its own times: the comparison no build's speed leans.
+    chromium = {name: categories.Suite(categories.read_folded(path), times["chromium"][name])
+                for name, path in folded["chrome"].items() if name in times["chromium"]}
+    report.write_text(categories.report(machopo, chrome, ratio, header, chromium=chromium or None),
+                      encoding="utf-8", newline="\n")
     print(f"the samples by category: {report}")
     return report
 

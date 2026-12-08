@@ -300,40 +300,66 @@ def caught_up(machopo: dict[str, Suite], chrome: dict[str, Suite], categories: t
                     / chrome[s].time_ms for s in machopo])
 
 
-def report(machopo: dict[str, Suite], chrome: dict[str, Suite], chromium_ratio: dict[str, float], header: list[str],
-           top: int = 8) -> str:
-    """`categories.md`: each category's ms of an iteration over the suites
-    both browsers have, what catching up in it alone would make the
-    geometric mean, each suite's three widest gaps, the categories' top
-    frames, and how the Chromium sampled compares with Chrome for Testing
-    (`chromium_ratio`: its time over Chrome for Testing's)."""
-    names = sorted(set(machopo) & set(chrome))
-    machopo = {s: machopo[s] for s in names}
-    chrome = {s: chrome[s] for s in names}
-    lines = [*header, "",
-             f"{len(names)} suites; the geometric mean of machopo / Chrome: {caught_up(machopo, chrome, ()):.3f}.", "",
-             "## By category", "",
-             "ms of an iteration, the suites summed; the last column is the geometric mean if machopo caught up in "
-             "that category alone.", "",
-             "| category | machopo | Chrome | gap | machopo / Chrome | caught up |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
+def comparison(machopo: dict[str, Suite], other: dict[str, Suite], name: str) -> list[str]:
+    """machopo beside `other` (the browser called `name`), over the same
+    suites: each category's ms of an iteration and what catching up in it
+    alone would make the geometric mean, then each suite's three widest
+    gaps."""
+    names = sorted(machopo)
+    lines = ["| category | machopo | " + name + " | gap | machopo / " + name + " | caught up |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
     rows = []
     for c in CATEGORIES:
         k = sum(machopo[s].by_category[c] for s in names)
-        ch = sum(chrome[s].by_category[c] for s in names)
-        rows.append((caught_up(machopo, chrome, (c,)), c, k, ch))
+        ch = sum(other[s].by_category[c] for s in names)
+        rows.append((caught_up(machopo, other, (c,)), c, k, ch))
     for caught, c, k, ch in sorted(rows):
         ratio = f"{k / ch:.2f}" if ch else "–"
         lines.append(f"| {c} | {k:.1f} | {ch:.1f} | {k - ch:+.1f} | {ratio} | {caught:.3f} |")
     k_all = sum(machopo[s].time_ms for s in names)
-    c_all = sum(chrome[s].time_ms for s in names)
+    c_all = sum(other[s].time_ms for s in names)
     lines += [f"| all | {k_all:.1f} | {c_all:.1f} | {k_all - c_all:+.1f} | {k_all / c_all:.2f} | |", "",
-              "## By suite", "", "| suite | machopo | Chrome | machopo / Chrome | the widest gaps |",
+              "| suite | machopo | " + name + " | machopo / " + name + " | the widest gaps |",
               "| --- | ---: | ---: | ---: | --- |"]
-    for s in sorted(names, key=lambda s: chrome[s].time_ms - machopo[s].time_ms):
-        gaps = [(g, c) for g, c in sorted(((machopo[s].by_category[c] - chrome[s].by_category[c], c)
+    for s in sorted(names, key=lambda s: other[s].time_ms - machopo[s].time_ms):
+        gaps = [(g, c) for g, c in sorted(((machopo[s].by_category[c] - other[s].by_category[c], c)
                                            for c in CATEGORIES), reverse=True)[:3] if g >= 0.05]
-        lines.append(f"| {s} | {machopo[s].time_ms:.1f} | {chrome[s].time_ms:.1f} | "
-                     f"{machopo[s].time_ms / chrome[s].time_ms:.2f} | " + ", ".join(f"{c} {g:+.1f}" for g, c in gaps) + " |")
+        lines.append(f"| {s} | {machopo[s].time_ms:.1f} | {other[s].time_ms:.1f} | "
+                     f"{machopo[s].time_ms / other[s].time_ms:.2f} | " + ", ".join(f"{c} {g:+.1f}" for g, c in gaps) + " |")
+    return lines
+
+
+def report(machopo: dict[str, Suite], chrome: dict[str, Suite], chromium_ratio: dict[str, float], header: list[str],
+           top: int = 8, chromium: dict[str, Suite] | None = None) -> str:
+    """`categories.md`: each category's ms of an iteration over the suites
+    both browsers have, what catching up in it alone would make the
+    geometric mean, each suite's three widest gaps, the categories' top
+    frames, and how the Chromium sampled compares with Chrome for Testing
+    (`chromium_ratio`: its time over Chrome for Testing's). With
+    `chromium` (the Chromium sampled, by its own times), machopo beside it
+    first: both sides' samples times their own times, so that no category
+    leans by what Chrome for Testing's build speeds up and the Chromium's
+    doesn't."""
+    names = sorted(set(machopo) & set(chrome))
+    machopo = {s: machopo[s] for s in names}
+    chrome = {s: chrome[s] for s in names}
+    lines = [*header, ""]
+    if chromium is not None:
+        direct = sorted(set(names) & set(chromium))
+        ours = {s: machopo[s] for s in direct}
+        theirs = {s: chromium[s] for s in direct}
+        lines += ["## Beside the Chromium sampled, by its own times", "",
+                  f"{len(direct)} suites; the geometric mean of machopo / the Chromium: "
+                  f"{caught_up(ours, theirs, ()):.3f}. ms of an iteration, the suites summed: each side's shares of "
+                  "its samples times its own time when not sampled.", "",
+                  *comparison(ours, theirs, "Chromium"), ""]
+    table = comparison(machopo, chrome, "Chrome")
+    split = table.index("")
+    lines += [f"{len(names)} suites; the geometric mean of machopo / Chrome: {caught_up(machopo, chrome, ()):.3f}.", "",
+              "## By category", "",
+              "ms of an iteration, the suites summed; the last column is the geometric mean if machopo caught up in "
+              "that category alone.", "", *table[:split], "",
+              "## By suite", "", *table[split + 1:]]
     lines += ["", "## The Chromium sampled and Chrome for Testing", "",
               "Its time over Chrome for Testing's, each suite (the shares stand for Chrome for Testing's the less "
               "alike they are): " + ", ".join(f"{s} {chromium_ratio[s]:.2f}" for s in names if s in chromium_ratio)
