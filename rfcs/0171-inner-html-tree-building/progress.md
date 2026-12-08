@@ -9,7 +9,7 @@
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
 | 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 做完，量過 | 2026-12-08 |
 | 3. input 少一個物件（空白文字的字串表量了之後拿掉） | 做完（2026-12-08） | 建元素每 5 個 iteration 少約 13 個樣本；`innerHTML` 底下合計的差別在雜訊裡（約 1230） |
-| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | 實作和測試做完，等量測 | |
+| 4. 掃描一次看完、表單的走訪合成一趟、connected 的步驟照名稱先擋 | 做完（2026-12-08） | `innerHTML` 底下每 5 個 iteration 約 1230 → 1033；TodoMVC-jQuery −2.4%、−6.9% |
 
 ## 驗收
 
@@ -367,3 +367,27 @@ mutation test（`mutants-4c.toml`，9 條，`cargo test -q -p dom -p dom_api -p 
 | 判斷反過來 | 抓到 |
 
 判斷一律當成「是」是等價的（步驟自己再看一次），沒有放進 spec，記在 `docs/test-gaps.md`。
+
+### 第 4 段的量測（2026-12-08）
+
+對第 3 段結束時的 `3379eca3`，兩個 suite 計時和取樣各兩輪（每輪各跑 3 次），blink-perf 三頁。
+
+| | 第一輪 | 第二輪 |
+| --- | --- | --- |
+| TodoMVC-jQuery（ms） | 96.5 → 94.2（−2.4%；三次是 89.9、153.0、88.5，中間那次是離群值） | 96.0 → 89.4（−6.9%） |
+| Complex-DOM（ms） | 38.4 → 36.8（−4.0%） | 37.9 → 37.0（−2.5%） |
+| `set_inner_html` 底下的 cycle 樣本 | 7421 → 6197（−16.5%） | 7275 → 6197（−14.8%） |
+| `set_inner_html` 底下的指令樣本 | 33883 → 28249（−16.6%） | 33926 → 28330（−16.5%） |
+
+三件各自的樣本（cycle，兩輪）：
+
+| | 第一輪 | 第二輪 | 每 5 個 iteration | 原本估的 |
+| --- | --- | --- | --- | --- |
+| 掃描（`fast_path::scan`） | 1719 → 1225 | 1653 → 1145 | 少約 83 | 50 到 60 |
+| 表單的步驟（插入加移除） | 692 → 437 | 659 → 493 | 少約 35 | 約 40 |
+| connected 的走訪 | 563 → 260 | 564 → 272 | 少約 50 | 約 30 |
+
+- 三件都留。合計每 5 個 iteration 約 1230 → 1033（目標 1000；沒有 PGO 的 Blink 是 1300）。
+- blink-perf：`parser/innerHTML-setter.html` +2.5%、`innerHTML-setter-siblings.html` +2.3%、`tiny-innerHTML.html` +9.2%（72.0 → 78.6；這一頁會隨 build 跳，但 78 比之前看過的幾個值都高）。
+- 記憶體（renderer 的 peak）：jQuery 359 → 362、356 → 356 MB，Complex-DOM 325 → 339、335 → 327 MB，在兩輪之間的差別裡。
+- 整階段的檢查：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個 binary）、`cargo fmt --check` 通過。
