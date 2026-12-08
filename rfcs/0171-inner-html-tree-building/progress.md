@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. fragment 裡只接指標、名稱用編號傳 | 做完，兩個改動都留 | 2026-12-07 |
-| 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 實作和測試做完，等最後一次量測 | |
+| 2. 屬性的存法：每個元素一個屬性物件，8 個 slot 以內在物件裡 | 做完，量過 | 2026-12-08 |
 | 3. input 和文字節點的配置 | 還沒開始（選項在開始前列） | |
 | 4. 換掉舊的子節點 | 前三段之後取樣再決定 | |
 
@@ -15,7 +15,7 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471） |
+| 設定 `innerHTML` 底下的樣本數 | 每段做完取樣 TodoMVC-jQuery 和 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，照「JS 呼叫了哪個 DOM API」分；開始時 1554（20 個 suite），目標約 1000。第 1 段之後這兩個 suite 是 1299（之前 1471），第 2 段之後 1236 |
 | 行為不變 | debug build 的交叉檢查、`html`／`dom`／`dom_api`／`dom_js` 的測試、相關的 WPT |
 | 只接指標建的樹和一般插入建的一樣 | `cargo test -p dom --test it new_fragment`（指標、bloom；搬進目標之後的 connected、表單的 owner、disabled、方向、radio group、id、MutationObserver 的紀錄；補跑；一般的 fragment 照樣跑移除的步驟）、`cargo test -p html --test it fast_path`（兄弟的順序、到輸入結尾還開著的元素、`dir` 往下繼承） |
 | 屬性放在一個物件裡，行為和一個屬性一個物件時一樣 | `cargo test -p dom --test it attribute_list`（順序、移除、借出去的值、建了幾個物件和各是哪一種大小、8 個 slot 以內的 bytes 算在 heap 裡、`Attr` 節點）和原本的 `attributes`；`dom/`、`domparsing/`、`custom-elements/` 的 WPT |
@@ -234,3 +234,29 @@ mutation test（`mutants-2.toml`，37 條：前面的 31 條照新的程式改�
 | 沒有一種 slot 在物件裡（都在 heap 外）；3 個屬性的在 heap 外；5 到 7 個的在 heap 外；1 個屬性的用兩個 slot 的（4 條） | 抓到（`a_short_lists_slots_are_the_heaps`、`few_lists_are_made`） |
 | slot 在物件裡的不數它的屬性 | 抓到 |
 | heap 外的那一種配兩倍的 slot | 抓到 |
+
+### 第 2 段做完的量測和檢查（2026-12-08，Linux）
+
+對這一段之前的 `f3948239`，量法同上；計時兩次、取樣一次。
+
+| | 之前 | 之後 | 變化 |
+| --- | ---: | ---: | ---: |
+| TodoMVC-jQuery（ms），第一次 | 100.9 | 96.8 | −4.1% |
+| TodoMVC-jQuery（ms），第二次 | 100.8 | 97.2 | −3.6% |
+| Complex-DOM（ms），第一次 | 38.8 | 38.3 | −1.3% |
+| Complex-DOM（ms），第二次 | 38.2 | 38.5 | +0.7% |
+| `parser/innerHTML-setter.html`（runs/s） | 13486 | 13566 | +0.6% |
+| `parser/innerHTML-setter-siblings.html`（runs/s） | 59759 | 59639 | −0.2% |
+| `parser/tiny-innerHTML.html`（runs/s） | 72.8 | 73.7 | +1.2% |
+| `innerHTML` 底下，cycle 的樣本 | 7747 | 7418 | −4.2% |
+| 　解析加建樹 | 5728 | 5405 | |
+| 　　`create_html_element_with_attributes` | 2111 | 1982 | |
+| 　換掉子節點 | 1960 | 1950 | |
+| `innerHTML` 底下，指令的樣本 | 35513 | 34275 | −3.5% |
+| 兩個 suite 全部的 cycle／指令樣本 | 19493／69417 | 19095／68165 | −2.0%／−1.8% |
+| Complex-DOM 的 renderer 的 peak 記憶體，兩次 | 322、321 MB | 302、312 MB | 沒有變高 |
+| `sweep_at_safepoint` 的 cycle 樣本 | 73 | 49 | GC 照常 |
+
+換算成每 5 個 iteration：1291 → 1236（解析加建樹 955 → 901，換掉子節點 327 → 325）。
+
+`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通過（63 個測試 binary）。
