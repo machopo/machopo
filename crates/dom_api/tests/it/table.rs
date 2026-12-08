@@ -195,6 +195,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CanvasRenderingContext2D",
             "OffscreenCanvas",
             "OffscreenCanvasRenderingContext2D",
+            "ImageBitmap",
+            "ImageBitmapRenderingContext",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",
@@ -357,6 +359,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CanvasRenderingContext2D"
                 | "OffscreenCanvas"
                 | "OffscreenCanvasRenderingContext2D"
+                | "ImageBitmap"
+                | "ImageBitmapRenderingContext"
                 | "CanvasGradient"
                 | "CanvasPattern"
                 | "SVGAnimatedString"
@@ -493,6 +497,8 @@ fn interfaces_are_exposed_in_their_globals() {
             "File",
             "FileReader",
             "Headers",
+            "ImageBitmap",
+            "ImageBitmapRenderingContext",
             "ImageData",
             "MessageChannel",
             "MessageEvent",

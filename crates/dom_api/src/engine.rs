@@ -2264,6 +2264,18 @@ pub trait WorkerEngine {
     fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
         let _ = (id, file);
     }
+
+    /// Pending `createImageBitmap()` jobs queued by the worker since the last
+    /// call, in order.
+    fn take_image_bitmap_jobs(&mut self) -> Vec<dom::ImageBitmapJob> {
+        Vec::new()
+    }
+
+    /// Delivers the decoded/resized `ImageBitmapData` (`None` on failure) for
+    /// the worker's `createImageBitmap()` job numbered `id`.
+    fn image_bitmap_ready(&mut self, id: u64, bitmap: Option<dom::ImageBitmapData>) {
+        let _ = (id, bitmap);
+    }
 }
 
 /// Where a DevTools session's answers and events go, as JSON

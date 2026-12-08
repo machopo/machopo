@@ -4,6 +4,10 @@
 //! and records that its canvas has ops to draw (`record_canvas_draw`); the
 //! renderer draws them (`FrameLayout::flush_canvas`, and before a frame).
 
+use canvas::bitmap::{
+    ColorSpaceConversion, ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData,
+    ImageOrientation, PremultiplyAlpha, ResizeQuality,
+};
 use canvas::context::{self, MAX_RECORDED_OPS};
 use canvas::export::{self, ExportBitmap};
 use canvas::image::{self, SourceImage};
@@ -19,40 +23,63 @@ use canvas::CanvasColorStop;
 use compositor_paint::{PaintFlags, PaintOp};
 use computed_style::ComputedColor;
 use dom::{
-    CanvasContext2dRef, CanvasGradient, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject,
-    EventTargetImpl, ImageData, ImageForCanvas, NodeRef, OffscreenCanvasMode,
-    OffscreenCanvasRenderingContext2d, Path2d, names,
+    BitmapRendererCanvas, CanvasContext2dRef, CanvasGradient, CanvasPattern,
+    CanvasRenderingContext2d, CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap,
+    ImageBitmapRenderingContext, ImageData, ImageForCanvas, NodeRef, OffscreenCanvasMode,
+    OffscreenCanvasRenderingContext2d, Path2d, Window, WorkerGlobalScope, names,
 };
 use elise::Gc;
 use gfx::{Color, FillRule};
 
 use crate::typed::{
-    Callback, CanvasImageSourceParam, CanvasStyleParam, CanvasStyleRet, ImageDataWithPixels,
-    OffscreenContextId, OpFront, Path2dOrString, ScriptHost, Uint8ClampedArg,
+    Callback, CanvasImageSourceParam, CanvasStyleParam, CanvasStyleRet, ImageBitmapSourceParam,
+    ImageDataWithPixels, OffscreenContextId, OffscreenRenderingContextRet, OpFront, Path2dOrString,
+    RenderingContextRet, ScriptHost, Uint8ClampedArg,
 };
 use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
 // --- HTMLCanvasElement ------------------------------------------------------
 
-/// HTML's `getContext(contextId, options)`: for `"2d"`, the canvas's 2D
-/// context, made with `options` the first time and the same one after
-/// (later options are ignored); `null` for any other id (machopo has no
-/// other context: WebGL, WebGPU, `bitmaprenderer`). The options are
-/// converted whatever the id.
+/// HTML's `getContext(contextId, options)`: supports `"2d"` and
+/// `"bitmaprenderer"` (mutually exclusive on a canvas; later calls with the
+/// same id return the existing context and ignore options); `null` for any
+/// other id (WebGL, WebGPU). Options are validated per `contextId`.
 pub(crate) fn get_context<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     context_id: &str,
-    options: &crate::interfaces::CanvasRenderingContext2DSettings,
-) -> Result<Option<Gc<'gc, CanvasRenderingContext2d>>, ApiError> {
-    let settings = settings(options, "HTMLCanvasElement")?;
-    if context_id != "2d" {
-        return Ok(None);
+    options: Option<&crate::interfaces::CanvasRenderingContext2DSettings>,
+) -> Result<Option<RenderingContextRet<'gc>>, ApiError> {
+    match context_id {
+        "2d" => {
+            if cx.canvas_bitmap_renderer(this).is_some() {
+                return Ok(None);
+            }
+            let context_settings = match options {
+                Some(options) => settings(options, "HTMLCanvasElement")?,
+                None => CanvasSettings::default(),
+            };
+            if let Some(context) = cx.canvas_context(this) {
+                return Ok(Some(RenderingContextRet::TwoD(context)));
+            }
+            Ok(Some(RenderingContextRet::TwoD(
+                cx.create_canvas_context(this, context_settings),
+            )))
+        }
+        "bitmaprenderer" => {
+            if cx.canvas_context(this).is_some() {
+                return Ok(None);
+            }
+            if let Some(context) = cx.canvas_bitmap_renderer(this) {
+                return Ok(Some(RenderingContextRet::BitmapRenderer(context)));
+            }
+            let alpha = options.is_none_or(|options| options.alpha);
+            Ok(Some(RenderingContextRet::BitmapRenderer(
+                cx.create_canvas_bitmap_renderer(this, alpha),
+            )))
+        }
+        _ => Ok(None),
     }
-    if let Some(context) = cx.canvas_context(this) {
-        return Ok(Some(context));
-    }
-    Ok(Some(cx.create_canvas_context(this, settings)))
 }
 
 /// The options as a context keeps them: `colorSpace` and `colorType` one
@@ -94,6 +121,9 @@ fn bitmap_to_export<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: NodeRef<'gc>,
 ) -> Result<Option<ExportBitmap>, ApiError> {
+    if let Some(renderer) = cx.canvas_bitmap_renderer(canvas) {
+        return bitmap_renderer_export(cx, renderer, cx.canvas_size(canvas));
+    }
     let context = cx.canvas_context(canvas);
     if let Some(context) = context
         && !with_data(cx, context, |data| data.origin_clean)
@@ -117,6 +147,43 @@ fn bitmap_to_export<'gc>(
         }
         None => export::export_bitmap(None, [0; 4], size),
     })
+}
+
+fn bitmap_renderer_export<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    renderer: Gc<'gc, ImageBitmapRenderingContext>,
+    fallback_size: (u32, u32),
+) -> Result<Option<ExportBitmap>, ApiError> {
+    if let Some(result) = cx.with_bitmap_renderer_bitmap(renderer, |bmp| {
+        if !bmp.origin_clean {
+            return Err(ApiError::Dom(DomException {
+                name: ExceptionName::Security,
+                message: export::TAINTED_MESSAGE.into(),
+            }));
+        }
+        Ok(bmp.premultiplied_for_draw().map(|pixels| ExportBitmap {
+            pixels,
+            size: bmp.size,
+            opaque: false,
+        }))
+    }) {
+        return result;
+    }
+    if !canvas::is_valid_bitmap_size(fallback_size) {
+        return Ok(None);
+    }
+    let alpha = cx.bitmap_renderer_alpha(renderer);
+    let background = if alpha { [0; 4] } else { [0, 0, 0, 255] };
+    Ok(
+        canvas::bitmap::solid_pixels(fallback_size, background).map(|bytes| ExportBitmap {
+            pixels: gfx::ImageData::decoded(
+                gfx::Size::new(fallback_size.0, fallback_size.1),
+                bytes,
+            ),
+            size: fallback_size,
+            opaque: !alpha,
+        }),
+    )
 }
 
 /// `toDataURL(type, quality)`: the bitmap (`bitmap_to_export`) as a
@@ -209,6 +276,31 @@ pub(crate) fn run_blob_task<H: ScriptHost>(host: &mut H, id: u64) {
     }
 }
 
+/// A `createImageBitmap()` promise task for job `id`.
+pub(crate) fn run_image_bitmap_task<H: ScriptHost>(host: &mut H, id: u64) {
+    enum Outcome {
+        Resolve(u64, dom::ObjectRoot),
+        Reject(u64),
+    }
+    let outcome = host.mutate(|cx| {
+        let (promise, bitmap) = cx.take_image_bitmap_result(id)?;
+        Some(match bitmap {
+            Some(bitmap) => {
+                Outcome::Resolve(promise, cx.root_object(dom::ObjectRef::ImageBitmap(bitmap)))
+            }
+            None => Outcome::Reject(promise),
+        })
+    });
+    match outcome {
+        None => {}
+        Some(Outcome::Resolve(promise, bitmap)) => host.resolve_promise_with(promise, &bitmap),
+        Some(Outcome::Reject(promise)) => host.settle_promises(
+            &[promise],
+            Some(invalid_state("The source image could not be decoded.")),
+        ),
+    }
+}
+
 // --- OffscreenCanvas --------------------------------------------------------
 
 #[expect(
@@ -281,24 +373,112 @@ pub(crate) fn offscreen_get_context<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     context_id: OffscreenContextId,
     options: Option<&crate::interfaces::CanvasRenderingContext2DSettings>,
-) -> Result<Option<Gc<'gc, OffscreenCanvasRenderingContext2d>>, ApiError> {
-    if cx.offscreen_canvas_mode(this) == OffscreenCanvasMode::Detached {
+) -> Result<Option<OffscreenRenderingContextRet<'gc>>, ApiError> {
+    let mode = cx.offscreen_canvas_mode(this);
+    if mode == OffscreenCanvasMode::Detached {
         return Err(invalid_state("OffscreenCanvas object is detached."));
     }
-    if context_id != OffscreenContextId::TwoD {
-        return Ok(None);
+    match context_id {
+        OffscreenContextId::TwoD => {
+            if mode == OffscreenCanvasMode::BitmapRenderer {
+                return Ok(None);
+            }
+            let context_settings = match options {
+                Some(options) => settings(options, "OffscreenCanvas")?,
+                None => CanvasSettings::default(),
+            };
+            if let Some(context) = cx.offscreen_canvas_context_2d(this) {
+                return Ok(Some(OffscreenRenderingContextRet::TwoD(context)));
+            }
+            Ok(Some(OffscreenRenderingContextRet::TwoD(
+                cx.create_offscreen_canvas_context_2d(this, context_settings),
+            )))
+        }
+        OffscreenContextId::BitmapRenderer => {
+            if mode == OffscreenCanvasMode::Context2d {
+                return Ok(None);
+            }
+            if let Some(context) = cx.offscreen_canvas_bitmap_renderer(this) {
+                return Ok(Some(OffscreenRenderingContextRet::BitmapRenderer(context)));
+            }
+            let alpha = options.is_none_or(|options| options.alpha);
+            Ok(Some(OffscreenRenderingContextRet::BitmapRenderer(
+                cx.create_offscreen_canvas_bitmap_renderer(this, alpha),
+            )))
+        }
+        OffscreenContextId::WebGl | OffscreenContextId::WebGl2 | OffscreenContextId::WebGpu => {
+            Ok(None)
+        }
     }
-    let context_settings = match options {
-        Some(options) => settings(options, "OffscreenCanvas")?,
-        None => CanvasSettings::default(),
-    };
-    if let Some(context) = cx.offscreen_canvas_context_2d(this) {
-        return Ok(Some(context));
+}
+
+/// HTML's `OffscreenCanvas.transferToImageBitmap()`: transfers the current
+/// bitmap out as a new `ImageBitmap` and replaces the canvas backing bitmap
+/// with a fresh clean one without altering 2D drawing state or current path.
+pub(crate) fn offscreen_transfer_to_image_bitmap<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<Gc<'gc, ImageBitmap>, ApiError> {
+    let mode = cx.offscreen_canvas_mode(this);
+    match mode {
+        OffscreenCanvasMode::Detached => Err(invalid_state("OffscreenCanvas object is detached.")),
+        OffscreenCanvasMode::None => Err(invalid_state(
+            "Cannot transfer an ImageBitmap from an OffscreenCanvas with no rendering context.",
+        )),
+        OffscreenCanvasMode::Context2d => {
+            let (width, height) = cx.offscreen_canvas_size(this);
+            let size = cx.offscreen_canvas_bitmap_size(this);
+            if width == 0 || height == 0 || !canvas::is_valid_bitmap_size(size) {
+                return Err(invalid_state(
+                    "Cannot transfer an ImageBitmap from an OffscreenCanvas with invalid size.",
+                ));
+            }
+            let context = cx
+                .offscreen_canvas_context_2d(this)
+                .ok_or_else(|| invalid_state("OffscreenCanvas has no 2D context."))?;
+            flush(cx, context, CanvasFlush::Read);
+            let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
+            let (snapshot, origin_clean) = with_data(cx, context, |data| {
+                let snapshot = data.snapshot(background);
+                let origin_clean = data.origin_clean;
+                data.clear_bitmap();
+                (snapshot, origin_clean)
+            });
+            let data = match snapshot {
+                Some(image) => ImageBitmapData::new(size, image, true, origin_clean),
+                None => {
+                    ImageBitmapData::blank(size, background, origin_clean).ok_or_else(|| {
+                        invalid_state("Failed to allocate ImageBitmap for OffscreenCanvas.")
+                    })?
+                }
+            };
+            Ok(cx.create_image_bitmap_object(data))
+        }
+        OffscreenCanvasMode::BitmapRenderer => {
+            let renderer = cx
+                .offscreen_canvas_bitmap_renderer(this)
+                .ok_or_else(|| invalid_state("OffscreenCanvas has no bitmaprenderer context."))?;
+            if let Some(bitmap) = cx.take_bitmap_renderer_bitmap(renderer) {
+                return Ok(cx.create_image_bitmap_object(bitmap));
+            }
+            let (width, height) = cx.offscreen_canvas_size(this);
+            let size = cx.offscreen_canvas_bitmap_size(this);
+            if width == 0 || height == 0 || !canvas::is_valid_bitmap_size(size) {
+                return Err(invalid_state(
+                    "Cannot transfer an ImageBitmap from an OffscreenCanvas with invalid size.",
+                ));
+            }
+            let background = if cx.bitmap_renderer_alpha(renderer) {
+                [0; 4]
+            } else {
+                [0, 0, 0, 255]
+            };
+            let data = ImageBitmapData::blank(size, background, true).ok_or_else(|| {
+                invalid_state("Failed to allocate ImageBitmap for OffscreenCanvas.")
+            })?;
+            Ok(cx.create_image_bitmap_object(data))
+        }
     }
-    Ok(Some(cx.create_offscreen_canvas_context_2d(
-        this,
-        context_settings,
-    )))
 }
 
 /// HTML's `OffscreenCanvas.convertToBlob(options)`: returns a pending promise
@@ -312,48 +492,467 @@ pub(crate) fn convert_to_blob<'gc, O: OpFront>(
     if cx.offscreen_canvas_mode(this) == OffscreenCanvasMode::Detached {
         return Err(invalid_state("OffscreenCanvas object is detached."));
     }
-    let context = cx.offscreen_canvas_context_2d(this);
-    if let Some(context) = context
-        && !with_data(cx, context, |data| data.origin_clean)
-    {
-        return Err(ApiError::Dom(DomException {
-            name: ExceptionName::Security,
-            message: export::TAINTED_MESSAGE.into(),
-        }));
-    }
-    let (width, height) = cx.offscreen_canvas_size(this);
-    if width == 0 || height == 0 {
-        return Err(index_size(
-            "The width or height of the OffscreenCanvas is zero.",
-        ));
-    }
-    let size = cx.offscreen_canvas_bitmap_size(this);
     let encoding_error = || {
         ApiError::Dom(DomException {
             name: ExceptionName::Encoding,
             message: "The source image could not be encoded.".into(),
         })
     };
-    if !canvas::is_valid_bitmap_size(size) {
-        return Err(encoding_error());
-    }
-    let bitmap = match context {
-        Some(context) => {
-            flush(cx, context, CanvasFlush::Read);
-            let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
-            with_data(cx, context, |data| {
-                export::export_bitmap(Some(data), background, size)
-            })
+    let bitmap = if let Some(renderer) = cx.offscreen_canvas_bitmap_renderer(this) {
+        let has_transferred = cx.with_bitmap_renderer_bitmap(renderer, |_| ()).is_some();
+        if !has_transferred {
+            let (width, height) = cx.offscreen_canvas_size(this);
+            if width == 0 || height == 0 {
+                return Err(index_size(
+                    "The width or height of the OffscreenCanvas is zero.",
+                ));
+            }
         }
-        None => export::export_bitmap(None, [0; 4], size),
-    }
-    .ok_or_else(encoding_error)?;
+        let size = cx.offscreen_canvas_bitmap_size(this);
+        bitmap_renderer_export(cx, renderer, size)?.ok_or_else(encoding_error)?
+    } else {
+        let context = cx.offscreen_canvas_context_2d(this);
+        if let Some(context) = context
+            && !with_data(cx, context, |data| data.origin_clean)
+        {
+            return Err(ApiError::Dom(DomException {
+                name: ExceptionName::Security,
+                message: export::TAINTED_MESSAGE.into(),
+            }));
+        }
+        let (width, height) = cx.offscreen_canvas_size(this);
+        if width == 0 || height == 0 {
+            return Err(index_size(
+                "The width or height of the OffscreenCanvas is zero.",
+            ));
+        }
+        let size = cx.offscreen_canvas_bitmap_size(this);
+        if !canvas::is_valid_bitmap_size(size) {
+            return Err(encoding_error());
+        }
+        match context {
+            Some(context) => {
+                flush(cx, context, CanvasFlush::Read);
+                let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
+                with_data(cx, context, |data| {
+                    export::export_bitmap(Some(data), background, size)
+                })
+            }
+            None => export::export_bitmap(None, [0; 4], size),
+        }
+        .ok_or_else(encoding_error)?
+    };
     let exec_context = op
         .current_context(cx)
         .or_else(|| cx.offscreen_canvas_execution_context(this))
         .ok_or_else(|| invalid_state("The OffscreenCanvas has no execution context."))?;
     let encoding = export::image_encoding(&options.r#type, options.quality);
     Ok(cx.request_offscreen_canvas_blob(exec_context, Some(bitmap), encoding))
+}
+
+// --- ImageBitmap & ImageBitmapRenderingContext ------------------------------
+
+pub(crate) fn image_bitmap_width<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ImageBitmap>,
+) -> Result<u32, ApiError> {
+    Ok(cx.image_bitmap_size(this).0)
+}
+
+pub(crate) fn image_bitmap_height<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ImageBitmap>,
+) -> Result<u32, ApiError> {
+    Ok(cx.image_bitmap_size(this).1)
+}
+
+pub(crate) fn image_bitmap_close<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ImageBitmap>,
+) -> Result<(), ApiError> {
+    cx.close_image_bitmap(this);
+    Ok(())
+}
+
+pub(crate) fn bitmap_renderer_canvas<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ImageBitmapRenderingContext>,
+) -> Result<BitmapRendererCanvas<'gc>, ApiError> {
+    Ok(cx.bitmap_renderer_canvas(this))
+}
+
+/// HTML's `ImageBitmapRenderingContext.transferFromImageBitmap(bitmap)`:
+/// consumes and detaches `bitmap` (or clears the output bitmap when `null`).
+pub(crate) fn bitmap_renderer_transfer_from_image_bitmap<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ImageBitmapRenderingContext>,
+    bitmap: Option<Gc<'gc, ImageBitmap>>,
+) -> Result<(), ApiError> {
+    match bitmap {
+        Some(bitmap) => {
+            let data = cx
+                .take_image_bitmap_data(bitmap)
+                .ok_or_else(|| invalid_state("The input ImageBitmap has been detached."))?;
+            cx.set_bitmap_renderer_bitmap(this, Some(data));
+        }
+        None => cx.set_bitmap_renderer_bitmap(this, None),
+    }
+    Ok(())
+}
+
+fn parse_image_bitmap_options(
+    options: &crate::interfaces::ImageBitmapOptions,
+    crop: Option<[i32; 4]>,
+) -> Result<ImageBitmapOptions, ApiError> {
+    if let Some([sx, sy, sw, sh]) = crop {
+        if sw == 0 || sh == 0 {
+            return Err(ApiError::Range(
+                "The crop rect's width or height is 0.".into(),
+            ));
+        }
+        let (_, _, cw, ch) = canvas::pixels::source_rect(sx, sy, sw, sh);
+        if !canvas::is_valid_bitmap_size((cw, ch)) {
+            return Err(invalid_state(
+                "The crop rect dimensions exceed the maximum bitmap size.",
+            ));
+        }
+    }
+    let invalid_enum = |value: &str, name: &str| {
+        ApiError::type_error(format!(
+            "Failed to execute 'createImageBitmap': The provided value '{value}' is not a valid enum value of type {name}."
+        ))
+    };
+    let color_space_conversion = match options.colorSpaceConversion.as_str() {
+        "default" => ColorSpaceConversion::Default,
+        "none" => ColorSpaceConversion::None,
+        other => return Err(invalid_enum(other, "ColorSpaceConversion")),
+    };
+    let image_orientation = match options.imageOrientation.as_str() {
+        "from-image" => ImageOrientation::FromImage,
+        "flipY" => ImageOrientation::FlipY,
+        "none" => ImageOrientation::None,
+        other => return Err(invalid_enum(other, "ImageOrientation")),
+    };
+    let premultiply_alpha = match options.premultiplyAlpha.as_str() {
+        "default" => PremultiplyAlpha::Default,
+        "none" => PremultiplyAlpha::None,
+        "premultiply" => PremultiplyAlpha::Premultiply,
+        other => return Err(invalid_enum(other, "PremultiplyAlpha")),
+    };
+    let resize_quality = match options.resizeQuality.as_str() {
+        "pixelated" => ResizeQuality::Pixelated,
+        "low" => ResizeQuality::Low,
+        "medium" => ResizeQuality::Medium,
+        "high" => ResizeQuality::High,
+        other => return Err(invalid_enum(other, "ResizeQuality")),
+    };
+    let resize_width = options.resizeWidth.map(|v| v.0);
+    let resize_height = options.resizeHeight.map(|v| v.0);
+    if resize_width == Some(0) || resize_height == Some(0) {
+        return Err(invalid_state(
+            "The resizeWidth or resizeHeight option cannot be 0.",
+        ));
+    }
+    Ok(ImageBitmapOptions {
+        crop,
+        image_orientation,
+        premultiply_alpha,
+        color_space_conversion,
+        resize_width,
+        resize_height,
+        resize_quality,
+    })
+}
+
+fn snapshot_bitmap_source<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    source: ImageBitmapSourceParam<'gc>,
+) -> Result<ImageBitmapSourceData, ApiError> {
+    match source {
+        ImageBitmapSourceParam::Node(node) if cx.is_img(node) => match cx.image_for_canvas(node) {
+            ImageForCanvas::Nothing => Err(invalid_state(
+                "The image element contains no usable image data.",
+            )),
+            ImageForCanvas::Broken => Err(invalid_state(image::BROKEN_IMAGE_MESSAGE)),
+            ImageForCanvas::Image {
+                data,
+                size,
+                origin_clean,
+                ..
+            } => {
+                if size.width == 0 || size.height == 0 {
+                    return Err(invalid_state(
+                        "The image element has a width or height of 0.",
+                    ));
+                }
+                if data.decoded.is_some() {
+                    Ok(ImageBitmapSourceData::Pixels {
+                        data,
+                        size: (size.width, size.height),
+                        premultiplied: true,
+                        origin_clean,
+                    })
+                } else {
+                    Ok(ImageBitmapSourceData::Encoded {
+                        bytes: data.bytes,
+                        origin_clean,
+                    })
+                }
+            }
+        },
+        ImageBitmapSourceParam::Node(canvas) => {
+            if let Some(renderer) = cx.canvas_bitmap_renderer(canvas) {
+                return snapshot_bitmap_renderer(cx, renderer, cx.canvas_size(canvas));
+            }
+            let size = cx.canvas_size(canvas);
+            if size.0 == 0 || size.1 == 0 {
+                return Err(invalid_state(image::empty_canvas_message(size.0 == 0)));
+            }
+            if !canvas::is_valid_bitmap_size(size) {
+                return Err(invalid_state(
+                    "The canvas element's bitmap size is invalid.",
+                ));
+            }
+            match cx.canvas_context(canvas) {
+                Some(context) => {
+                    flush(cx, context, CanvasFlush::Read);
+                    let background = canvas::background(cx.canvas_context_settings(context));
+                    let (snapshot, origin_clean) = with_data(cx, context, |data| {
+                        (data.snapshot(background), data.origin_clean)
+                    });
+                    Ok(match snapshot {
+                        Some(data) => ImageBitmapSourceData::Pixels {
+                            data,
+                            size,
+                            premultiplied: true,
+                            origin_clean,
+                        },
+                        None => ImageBitmapSourceData::Blank {
+                            size,
+                            background,
+                            origin_clean,
+                        },
+                    })
+                }
+                None => Ok(ImageBitmapSourceData::Blank {
+                    size,
+                    background: [0; 4],
+                    origin_clean: true,
+                }),
+            }
+        }
+        ImageBitmapSourceParam::Offscreen(canvas) => {
+            if cx.offscreen_canvas_mode(canvas) == OffscreenCanvasMode::Detached {
+                return Err(invalid_state("OffscreenCanvas object is detached."));
+            }
+            if let Some(renderer) = cx.offscreen_canvas_bitmap_renderer(canvas) {
+                let (w, h) = cx.offscreen_canvas_size(canvas);
+                let has_transferred = cx.with_bitmap_renderer_bitmap(renderer, |_| ()).is_some();
+                if !has_transferred && (w == 0 || h == 0) {
+                    return Err(invalid_state(image::empty_canvas_message(w == 0)));
+                }
+                return snapshot_bitmap_renderer(
+                    cx,
+                    renderer,
+                    cx.offscreen_canvas_bitmap_size(canvas),
+                );
+            }
+            let (width, height) = cx.offscreen_canvas_size(canvas);
+            if width == 0 || height == 0 {
+                return Err(invalid_state(image::empty_canvas_message(width == 0)));
+            }
+            let size = cx.offscreen_canvas_bitmap_size(canvas);
+            if !canvas::is_valid_bitmap_size(size) {
+                return Err(invalid_state("The OffscreenCanvas bitmap size is invalid."));
+            }
+            match cx.offscreen_canvas_context_2d(canvas) {
+                Some(context) => {
+                    flush(cx, context, CanvasFlush::Read);
+                    let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
+                    let (snapshot, origin_clean) = with_data(cx, context, |data| {
+                        (data.snapshot(background), data.origin_clean)
+                    });
+                    Ok(match snapshot {
+                        Some(data) => ImageBitmapSourceData::Pixels {
+                            data,
+                            size,
+                            premultiplied: true,
+                            origin_clean,
+                        },
+                        None => ImageBitmapSourceData::Blank {
+                            size,
+                            background,
+                            origin_clean,
+                        },
+                    })
+                }
+                None => Ok(ImageBitmapSourceData::Blank {
+                    size,
+                    background: [0; 4],
+                    origin_clean: true,
+                }),
+            }
+        }
+        ImageBitmapSourceParam::ImageBitmap(bitmap) => cx
+            .with_image_bitmap_data(bitmap, |data| ImageBitmapSourceData::Pixels {
+                data: data.image.clone(),
+                size: data.size,
+                premultiplied: data.premultiplied,
+                origin_clean: data.origin_clean,
+            })
+            .ok_or_else(|| invalid_state("The input ImageBitmap has been detached.")),
+        ImageBitmapSourceParam::Blob(blob) => Ok(ImageBitmapSourceData::Encoded {
+            bytes: Arc::new(cx.blob_data(blob).shared_bytes()),
+            origin_clean: true,
+        }),
+        ImageBitmapSourceParam::ImageData(image_data) => {
+            let size = cx.image_data_size(image_data);
+            let expected = gfx::Size::new(size.0, size.1).checked_byte_size();
+            if size.0 == 0 || size.1 == 0 || !canvas::is_valid_bitmap_size(size) {
+                return Err(invalid_state("The ImageData size is invalid."));
+            }
+            let mut copied: Option<Vec<u8>> = None;
+            let edge = cx.image_data_array_edge(image_data);
+            op.with_array_bytes(cx, edge, &mut |bytes| {
+                let Some(bytes) = bytes.filter(|bytes| Some(bytes.len()) == expected) else {
+                    return;
+                };
+                let mut vec = Vec::new();
+                if vec.try_reserve_exact(bytes.len()).is_ok() {
+                    vec.extend_from_slice(bytes);
+                    copied = Some(vec);
+                }
+            });
+            let pixels = copied.ok_or_else(|| {
+                invalid_state("The ImageData buffer has been detached or could not be copied.")
+            })?;
+            Ok(ImageBitmapSourceData::Pixels {
+                data: gfx::ImageData::decoded(gfx::Size::new(size.0, size.1), pixels),
+                size,
+                premultiplied: false,
+                origin_clean: true,
+            })
+        }
+    }
+}
+
+fn snapshot_bitmap_renderer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    renderer: Gc<'gc, ImageBitmapRenderingContext>,
+    fallback_size: (u32, u32),
+) -> Result<ImageBitmapSourceData, ApiError> {
+    if let Some(source) =
+        cx.with_bitmap_renderer_bitmap(renderer, |bmp| ImageBitmapSourceData::Pixels {
+            data: bmp.image.clone(),
+            size: bmp.size,
+            premultiplied: bmp.premultiplied,
+            origin_clean: bmp.origin_clean,
+        })
+    {
+        return Ok(source);
+    }
+    if fallback_size.0 == 0 || fallback_size.1 == 0 {
+        return Err(invalid_state(image::empty_canvas_message(
+            fallback_size.0 == 0,
+        )));
+    }
+    if !canvas::is_valid_bitmap_size(fallback_size) {
+        return Err(invalid_state("The canvas bitmap size is invalid."));
+    }
+    let background = if cx.bitmap_renderer_alpha(renderer) {
+        [0; 4]
+    } else {
+        [0, 0, 0, 255]
+    };
+    Ok(ImageBitmapSourceData::Blank {
+        size: fallback_size,
+        background,
+        origin_clean: true,
+    })
+}
+
+fn create_image_bitmap_in<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    exec_context: Gc<'gc, ExecutionContext>,
+    source: ImageBitmapSourceParam<'gc>,
+    crop: Option<[i32; 4]>,
+    options: &crate::interfaces::ImageBitmapOptions,
+) -> Result<u64, ApiError> {
+    let options = parse_image_bitmap_options(options, crop)?;
+    let source = snapshot_bitmap_source(op, cx, source)?;
+    Ok(cx.request_image_bitmap(exec_context, source, options))
+}
+
+pub(crate) fn create_image_bitmap<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+    image: ImageBitmapSourceParam<'gc>,
+    options: &crate::interfaces::ImageBitmapOptions,
+) -> Result<u64, ApiError> {
+    create_image_bitmap_in(op, cx, cx.window_context(this), image, None, options)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches WebIDL createImageBitmap(image, sx, sy, sw, sh, options)"
+)]
+pub(crate) fn create_image_bitmap_cropped<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Window>,
+    image: ImageBitmapSourceParam<'gc>,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    options: &crate::interfaces::ImageBitmapOptions,
+) -> Result<u64, ApiError> {
+    create_image_bitmap_in(
+        op,
+        cx,
+        cx.window_context(this),
+        image,
+        Some([sx, sy, sw, sh]),
+        options,
+    )
+}
+
+pub(crate) fn worker_create_image_bitmap<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, WorkerGlobalScope>,
+    image: ImageBitmapSourceParam<'gc>,
+    options: &crate::interfaces::ImageBitmapOptions,
+) -> Result<u64, ApiError> {
+    create_image_bitmap_in(op, cx, cx.worker_global_context(this), image, None, options)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches WebIDL createImageBitmap(image, sx, sy, sw, sh, options)"
+)]
+pub(crate) fn worker_create_image_bitmap_cropped<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, WorkerGlobalScope>,
+    image: ImageBitmapSourceParam<'gc>,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    options: &crate::interfaces::ImageBitmapOptions,
+) -> Result<u64, ApiError> {
+    create_image_bitmap_in(
+        op,
+        cx,
+        cx.worker_global_context(this),
+        image,
+        Some([sx, sy, sw, sh]),
+        options,
+    )
 }
 
 // --- CanvasRenderingContext2D & OffscreenCanvasRenderingContext2D -----------
@@ -2049,15 +2648,78 @@ fn invalid_state(message: impl Into<String>) -> ApiError {
 /// recording is drawn first, then its pixels taken as they are
 /// (`canvas::image::canvas_source`); one whose size can't have pixels has
 /// none.
+fn bitmap_renderer_source<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    renderer: Gc<'gc, ImageBitmapRenderingContext>,
+    fallback_size: (u32, u32),
+) -> Result<SourceImage, ApiError> {
+    if let Some(source) = cx.with_bitmap_renderer_bitmap(renderer, |bmp| SourceImage {
+        data: bmp.premultiplied_for_draw(),
+        size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
+        density: 1.0,
+        origin_clean: bmp.origin_clean,
+    }) {
+        return Ok(source);
+    }
+    if fallback_size.0 == 0 || fallback_size.1 == 0 {
+        return Err(invalid_state(image::empty_canvas_message(
+            fallback_size.0 == 0,
+        )));
+    }
+    if !canvas::is_valid_bitmap_size(fallback_size) {
+        return Ok(image::invalid_canvas_source(fallback_size));
+    }
+    let background = if cx.bitmap_renderer_alpha(renderer) {
+        [0; 4]
+    } else {
+        [0, 0, 0, 255]
+    };
+    let data = canvas::bitmap::solid_pixels(fallback_size, background).map(|bytes| {
+        gfx::ImageData::decoded(gfx::Size::new(fallback_size.0, fallback_size.1), bytes)
+    });
+    Ok(SourceImage {
+        data,
+        size: (f64::from(fallback_size.0), f64::from(fallback_size.1)),
+        density: 1.0,
+        origin_clean: true,
+    })
+}
+
 fn source_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
     source: CanvasImageSourceParam<'gc>,
 ) -> Result<Option<SourceImage>, ApiError> {
     let source = match source {
         CanvasImageSourceParam::Node(node) => node,
+        CanvasImageSourceParam::ImageBitmap(bitmap) => {
+            return cx
+                .with_image_bitmap_data(bitmap, |bmp| SourceImage {
+                    data: bmp.premultiplied_for_draw(),
+                    size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
+                    density: 1.0,
+                    origin_clean: bmp.origin_clean,
+                })
+                .map(Some)
+                .ok_or_else(|| invalid_state("The image source is detached."));
+        }
         CanvasImageSourceParam::Offscreen(canvas) => {
             if cx.offscreen_canvas_mode(canvas) == OffscreenCanvasMode::Detached {
                 return Err(invalid_state("OffscreenCanvas object is detached."));
+            }
+            if let Some(renderer) = cx.offscreen_canvas_bitmap_renderer(canvas) {
+                let has_transferred = cx.with_bitmap_renderer_bitmap(renderer, |_| ()).is_some();
+                if !has_transferred {
+                    let (width, height) = cx.offscreen_canvas_size(canvas);
+                    if width == 0 || height == 0 {
+                        return Err(invalid_state(image::empty_canvas_message(width == 0)));
+                    }
+                }
+                return bitmap_renderer_source(
+                    cx,
+                    renderer,
+                    cx.offscreen_canvas_bitmap_size(canvas),
+                )
+                .map(Some);
             }
             let (width, height) = cx.offscreen_canvas_size(canvas);
             if width == 0 || height == 0 {
@@ -2101,6 +2763,9 @@ fn source_image<'gc>(
                 }))
             }
         };
+    }
+    if let Some(renderer) = cx.canvas_bitmap_renderer(source) {
+        return bitmap_renderer_source(cx, renderer, cx.canvas_size(source)).map(Some);
     }
     let size = cx.canvas_size(source);
     if size.0 == 0 || size.1 == 0 {

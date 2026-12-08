@@ -4385,6 +4385,9 @@ impl RenderThread {
         for encode in engine.dom_mut().take_canvas_encodes() {
             self.thread.canvas_encoder.send(encode);
         }
+        for job in engine.dom_mut().take_image_bitmap_jobs() {
+            self.thread.canvas_encoder.send_bitmap(job);
+        }
     }
 
     pub(super) fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
@@ -4392,6 +4395,19 @@ impl RenderThread {
             return;
         };
         engine.dom_mut().mutate(|cx| cx.canvas_encoded(id, file));
+    }
+
+    pub(super) fn image_bitmap_ready(
+        &mut self,
+        id: u64,
+        bitmap: Option<canvas::bitmap::ImageBitmapData>,
+    ) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        engine
+            .dom_mut()
+            .mutate(|cx| cx.image_bitmap_ready(id, bitmap));
     }
 
     pub(super) fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) {

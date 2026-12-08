@@ -149,6 +149,7 @@ pub(crate) const STORAGE_EVENT: u8 = 15;
 const JAVASCRIPT_URLS: u8 = 16;
 pub(crate) const INTERSECTION_OBSERVERS: u8 = 17;
 const PARSE_ON: u8 = 18;
+pub(crate) const IMAGE_BITMAP: u8 = 19;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +160,8 @@ pub enum ElementTaskKind {
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
+    /// A `createImageBitmap()` promise task (`Cx::take_image_bitmap_result`).
+    ImageBitmap(u64),
     /// A script element's external script run, its turn come
     /// (`Cx::take_ready_script`).
     Script,
@@ -804,6 +807,7 @@ impl<'gc> Cx<'_, 'gc> {
                 ElementTaskKind::Image(crate::ImageTaskAction::Reject { promise: data })
             }
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
+            IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,
             FILE_READ => ElementTaskKind::FileRead(
                 data >> 2,

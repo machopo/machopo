@@ -1700,6 +1700,8 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::ResizeObserverSize(size) => size.erase(),
         ObjectRef::CanvasRenderingContext2d(context) => context.erase(),
         ObjectRef::OffscreenCanvasRenderingContext2d(context) => context.erase(),
+        ObjectRef::ImageBitmap(bitmap) => bitmap.erase(),
+        ObjectRef::ImageBitmapRenderingContext(context) => context.erase(),
         ObjectRef::CanvasGradient(gradient) => gradient.erase(),
         ObjectRef::CanvasPattern(pattern) => pattern.erase(),
         ObjectRef::ImageData(image_data) => image_data.erase(),

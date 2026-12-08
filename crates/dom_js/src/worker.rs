@@ -606,4 +606,14 @@ impl WorkerEngine for V8WorkerEngine {
     fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
         self.state().dom.mutate(|cx| cx.canvas_encoded(id, file));
     }
+
+    fn take_image_bitmap_jobs(&mut self) -> Vec<dom::ImageBitmapJob> {
+        self.state().dom.take_image_bitmap_jobs()
+    }
+
+    fn image_bitmap_ready(&mut self, id: u64, bitmap: Option<dom::ImageBitmapData>) {
+        self.state()
+            .dom
+            .mutate(|cx| cx.image_bitmap_ready(id, bitmap));
+    }
 }

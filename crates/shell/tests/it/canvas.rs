@@ -706,3 +706,142 @@ self.onconnect = async (e) => {
     );
     assert_eq!(lines[2], "shared:true:true:true:true");
 }
+
+/// End-to-end `ImageBitmap`, `createImageBitmap()` (Blob, `<img>`, `<canvas>`,
+/// `OffscreenCanvas`, `ImageBitmap`, `ImageData`, crop, resize, flipY,
+/// `premultiplyAlpha: "none"`), `transferToImageBitmap()`, and
+/// `ImageBitmapRenderingContext` across Window, DedicatedWorker, and SharedWorker.
+#[test]
+fn image_bitmap_and_bitmap_renderer_end_to_end() {
+    let worker_js = r#"
+self.onmessage = async (e) => {
+  const resp = await fetch('/img.png');
+  const blob = await resp.blob();
+  const fromBlob = await createImageBitmap(blob);
+  const flipped = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+  const resized = await createImageBitmap(fromBlob, { resizeWidth: 8, resizeQuality: 'high' });
+  const off = new OffscreenCanvas(10, 6);
+  const ctx = off.getContext('2d');
+  ctx.fillStyle = '#00ff00';
+  ctx.fillRect(0, 0, 10, 6);
+  const transferred = off.transferToImageBitmap();
+  const brCanvas = new OffscreenCanvas(2, 2);
+  const br = brCanvas.getContext('bitmaprenderer');
+  br.transferFromImageBitmap(transferred);
+  // Intrinsic size comes from the transferred bitmap (10x6), not 2x2.
+  const fromBr = await createImageBitmap(brCanvas);
+  const check = new OffscreenCanvas(10, 6);
+  const cctx = check.getContext('2d');
+  cctx.drawImage(fromBr, 0, 0);
+  const px = Array.from(cctx.getImageData(2, 2, 1, 1).data).join(',');
+  // Unpremultiplied ImageData preserves rgb values when alpha=128.
+  const id = new ImageData(new Uint8ClampedArray([64, 128, 255, 128]), 1, 1);
+  const unpremul = await createImageBitmap(id, { premultiplyAlpha: 'none' });
+  const ucheck = new OffscreenCanvas(1, 1).getContext('2d');
+  ucheck.drawImage(unpremul, 0, 0);
+  const upx = Array.from(ucheck.getImageData(0, 0, 1, 1).data);
+  const upxOk = Math.abs(upx[0] - 64) <= 2 && Math.abs(upx[1] - 128) <= 2 && upx[2] >= 253 && upx[3] === 128;
+  // Undecodable blob rejects with InvalidStateError.
+  let badErr = 'none';
+  try { await createImageBitmap(new Blob(['nope'])); } catch (err) { badErr = err.name; }
+  fromBlob.close();
+  flipped.close();
+  self.postMessage([
+    resized.width === 8 && resized.height === 8,
+    transferred.width === 0,
+    fromBr.width === 10 && fromBr.height === 6,
+    px === '0,255,0,255',
+    upxOk,
+    badErr === 'InvalidStateError',
+  ].join(':'));
+};
+"#;
+    let shared_js = r#"
+self.onconnect = async (e) => {
+  const port = e.ports[0];
+  const off = new OffscreenCanvas(6, 4);
+  const ctx = off.getContext('2d');
+  ctx.fillStyle = 'rgb(255, 0, 0)';
+  ctx.fillRect(0, 0, 6, 2);
+  ctx.fillStyle = 'rgb(0, 0, 255)';
+  ctx.fillRect(0, 2, 6, 2);
+  const flipped = await createImageBitmap(off, 0, 0, 6, 4, { imageOrientation: 'flipY' });
+  const dst = new OffscreenCanvas(6, 4).getContext('2d');
+  dst.drawImage(flipped, 0, 0);
+  const top = Array.from(dst.getImageData(1, 0, 1, 1).data).join(',');
+  const bot = Array.from(dst.getImageData(1, 3, 1, 1).data).join(',');
+  port.postMessage([top === '0,0,255,255', bot === '255,0,0,255'].join(':'));
+};
+"#;
+    let html = r#"<!DOCTYPE html>
+<img id="img" src="/img.png">
+<script>
+onload = async () => {
+  const img = document.getElementById('img');
+  // Window HTMLImageElement + negative crop + out-of-bounds transparent pad.
+  const bmpImg = await createImageBitmap(img, 4, 4, -4, -4);
+  const c = document.createElement('canvas');
+  c.width = 4; c.height = 4;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(bmpImg, 0, 0);
+  const px0 = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(',');
+  const px1 = Array.from(ctx.getImageData(1, 1, 1, 1).data).join(',');
+  const px3 = Array.from(ctx.getImageData(3, 3, 1, 1).data).join(',');
+
+  // HTMLCanvasElement bitmaprenderer preserves semi-transparent alpha on drawImage.
+  const semi = document.createElement('canvas');
+  semi.width = 4; semi.height = 4;
+  const sctx = semi.getContext('2d');
+  sctx.fillStyle = 'rgba(0, 255, 0, 0.5)';
+  sctx.fillRect(0, 0, 4, 4);
+  const sbmp = await createImageBitmap(semi);
+  const brc = document.createElement('canvas');
+  brc.width = 4; brc.height = 4;
+  const br = brc.getContext('bitmaprenderer', { alpha: false });
+  br.transferFromImageBitmap(sbmp);
+  const read = document.createElement('canvas');
+  read.width = 4; read.height = 4;
+  const rctx = read.getContext('2d');
+  rctx.drawImage(brc, 0, 0);
+  const rpx = Array.from(rctx.getImageData(1, 1, 1, 1).data);
+  const semiOk = rpx[0] === 0 && rpx[1] >= 254 && rpx[2] === 0 && Math.abs(rpx[3] - 128) <= 1;
+
+  // Verify createImageBitmap resolves in a task (after microtasks).
+  const order = [];
+  const p = createImageBitmap(semi).then(() => order.push('bmp'));
+  Promise.resolve().then(() => order.push('micro'));
+  await p;
+
+  const w = new Worker('/worker.js');
+  const wRes = await new Promise(r => { w.onmessage = ev => r(ev.data); w.postMessage('go'); });
+  w.terminate();
+
+  const sw = new SharedWorker('/shared.js');
+  const swRes = await new Promise(r => { sw.port.onmessage = ev => r(ev.data); });
+
+  testRunner.reportHarnessResults([
+    [bmpImg.width === 4 && bmpImg.height === 4, px0 === '255,0,0,255' && px1 === '255,255,0,255', px3 === '0,0,0,0', semiOk, order.join(',') === 'micro,bmp'].join(':'),
+    wRes,
+    swRes,
+  ].join('\n'));
+};
+</script>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/".into(), Route::ok("text/html", html));
+    routes.insert("/img.png".into(), Route::ok("image/png", PNG));
+    routes.insert("/worker.js".into(), Route::ok("text/javascript", worker_js));
+    routes.insert("/shared.js".into(), Route::ok("text/javascript", shared_js));
+    let server = TestServer::start(routes).expect("test server");
+    let report = headless::run_testharness(
+        &server.url("/"),
+        std::time::Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected report:\n{report}");
+    assert_eq!(lines[0], "true:true:true:true:true");
+    assert_eq!(lines[1], "true:true:true:true:true:true");
+    assert_eq!(lines[2], "true:true");
+}

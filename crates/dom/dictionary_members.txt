@@ -33,6 +33,7 @@ clonable
 code
 colno
 colorSpace
+colorSpaceConversion
 colorType
 composed
 container
@@ -68,6 +69,7 @@ hasUAVisualTransition
 headers
 height
 ignoreBOM
+imageOrientation
 includeContinuous
 inline
 inputType
@@ -116,6 +118,7 @@ oldValue
 once
 origin
 passive
+premultiplyAlpha
 preventScroll
 priority
 propertyName
@@ -126,6 +129,9 @@ referrer
 referrerPolicy
 relatedTarget
 repeat
+resizeHeight
+resizeQuality
+resizeWidth
 screenX
 screenY
 serializable

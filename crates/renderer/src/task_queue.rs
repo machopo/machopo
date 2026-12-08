@@ -40,6 +40,12 @@ pub(crate) enum MainThreadTask {
     /// From the canvas encoder thread: the file of the DOM's `toBlob`
     /// call numbered `id` (none if it couldn't be encoded).
     CanvasEncoded { id: u64, file: Option<Vec<u8>> },
+    /// From the shared canvas codec thread: finished `createImageBitmap()` job
+    /// `id` (`None` on decode/resize failure).
+    ImageBitmapReady {
+        id: u64,
+        bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
+    },
     /// The DOM's `fetch()` numbered `fetch` went nowhere (a revoked blob
     /// URL's): its network error, in a task of its own, as a response's.
     FetchFailed {
@@ -636,6 +642,18 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_image_bitmap_ready(
+        &self,
+        id: u64,
+        bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
+    ) {
+        let _ = self.post(
+            TaskQueue::Canvas,
+            MainThreadTask::ImageBitmapReady { id, bitmap },
+            false,
+        );
+    }
+
     /// The network error of the DOM's `fetch()` numbered `fetch`, which
     /// went nowhere: after the browser's messages posted before, as its
     /// response would have been.
@@ -1163,6 +1181,7 @@ mod tests {
                 ..
             } => "raster failed".to_owned(),
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
+            MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
             MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),

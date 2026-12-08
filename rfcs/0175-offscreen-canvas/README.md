@@ -128,18 +128,19 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 
 ### 3. `ImageBitmap`、`createImageBitmap()` 與 `ImageBitmapRenderingContext`（第 2 階段）
 
-- **`dom::ImageBitmap`**：`#[derive(GcObject)]`，持有 `External<Cell<Option<ImageBitmapData>>>`（`size: (u32, u32)`、`image: gfx::ImageData`（premultiplied RGBA8）、`origin_clean: bool`）與 `wrapper: JsEdge`。`close()` 或被 transfer 後設為 `None`，`width`／`height` 讀回 `0`。
+- **`dom::ImageBitmap`**：`#[derive(GcObject)]`，持有 `External<Cell<Option<Box<ImageBitmapData>>>>`（[crates/canvas/src/bitmap.rs](../../crates/canvas/src/bitmap.rs)：`size: (u32, u32)`、`image: gfx::ImageData`、`premultiplied: bool`、惰性 `premultiplied_cache: Option<gfx::ImageData>`、`origin_clean: bool`）與 `wrapper: JsEdge`（決定 `6A`）。`close()` 或被消費／transfer 後設為 `None`，`width`／`height` 讀回 `0`。
 - **`transferToImageBitmap()`**：
-  - detached 或 `mode == None` → `InvalidStateError`；寬或高為 `0` 或無效尺寸 → `InvalidStateError`。
-  - `"2d"` 模式：先 `CanvasFlush::Read` 取出當前快照（必要時 `wait_ready()` 轉成獨立 `gfx::ImageData`）與 `origin_clean`，將 `CanvasData` 的點陣圖清為空白（`pixels = None`、`resource = None`、`snapshot = None`），**保留 drawing state stack、path 與 `origin_clean`**（核對 HTML 規範：重置後新點陣圖的 `origin_clean` 依規範設為 `true`！實作時以 WPT 驗證）。
+  - detached 或 `mode == None` → `InvalidStateError`；`"2d"` 寬或高為 `0` 或無效尺寸 → `InvalidStateError`。
+  - `"2d"` 模式：先 `CanvasFlush::Read` 取出當前快照（保留 pending `CanvasRaster` 快照避免阻塞主執行緒）與 `origin_clean`，以 `CanvasData::clear_bitmap()` 清除點陣圖與錄製 op、**將來源 `origin_clean` 重設為 `true`**，同時保留 drawing state stack（含 clip 與 transform）與 current default path。
+  - `"bitmaprenderer"` 模式：若已有移入的 `ImageBitmapData` 則直接移出並重設為 `None`；否則以畫布尺寸與 `alpha` 背景建立空白 `ImageBitmap`（無效或零尺寸丟 `InvalidStateError`）。
 - **`createImageBitmap(image, [sx, sy, sw, sh,] options?) -> Promise<ImageBitmap>`**：
-  - 掛載於 `Window` 與 `WorkerGlobalScope`（`WindowOrWorkerGlobalScope`）。
-  - 來源支援：`HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`Blob`（公開 [crates/raster/src/image_decode.rs](../../crates/raster/src/image_decode.rs) 的解碼函式，保留 `catch_unwind` 與 `MAX_PIXELS` 上限）、`ImageData`。
-  - `sw == 0 || sh == 0` 依規範回 rejected `RangeError`；`Blob` 無法解碼回 rejected `InvalidStateError`；`Blob` 解碼於背景執行緒完成後回送 task resolve。
-  - `ImageBitmapOptions`：處理 `imageOrientation`（`"from-image"`／`"flipY"`／`"none"`）、`premultiplyAlpha`（`"default"`／`"none"`／`"premultiply"`）、`colorSpaceConversion`（`"default"`／`"none"`）、`resizeWidth`／`resizeHeight`／`resizeQuality`；若 `resizeWidth == 0` 或 `resizeHeight == 0` 回 rejected `InvalidStateError`。
-- **`ImageBitmapRenderingContext`**（若第 2 階段確認納入）：
-  - `getContext("bitmaprenderer", options?)` 同時支援 `HTMLCanvasElement` 與 `OffscreenCanvas`。
-  - `canvas` getter 回傳擁有者；`transferFromImageBitmap(bitmap: Option<ImageBitmap>)` 消費並 detach 傳入的 `ImageBitmap`（`null` 清空為透明黑），更新點陣圖與 `origin_clean`。
+  - 掛載於 `Window` 與 `WorkerGlobalScope`（重載 2 參數與 6 參數，錯誤透過 `maybe_rejecting` 一律回傳 rejected Promise）。
+  - 來源支援：`HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`Blob`（`raster::decode_rgba8` 保留 `catch_unwind` 與 `MAX_PIXELS` 上限）、`ImageData`（透過 `OpFront::with_array_bytes` 複製，已 detach 拒絕 `InvalidStateError`）。
+  - 呼叫端同步驗證參數並拍下不可變 `ImageBitmapSourceData` 快照（`Encoded`／`Pixels`／`Blank`）：`sw == 0 || sh == 0` 拒絕 `RangeError`；超限裁切／`resizeWidth == 0`／`resizeHeight == 0`（含 `EnforcedU32` 截斷 `0.5` 為 `0`）／空白或損毀 `<img>`／已關閉 `ImageBitmap` 拒絕 `InvalidStateError`；負數或非有限 `resizeWidth`/`resizeHeight` 與未知 enum 拒絕 `TypeError`。
+  - 後續 `wait_ready()`／解碼／EXIF 方向／裁切（支援負 `sw`/`sh` 與越界透明填補）／四階縮放（`Nearest`／`Triangle`／`CatmullRom`／`Lanczos3`，premultiplied 縮放後 clamp `r, g, b <= a`）／`flipY` 統一交由既有單條惰性 [crates/renderer/src/canvas_encoder.rs](../../crates/renderer/src/canvas_encoder.rs) 背景執行緒完成並排回 `ElementTaskKind::ImageBitmap` task（決定 `6b-A`）；未裁切／未縮放／未翻轉且 `premultiplied` 相同的 `Pixels` 來源走零複製快路徑。
+- **`ImageBitmapRenderingContext`**（決定 `5A`）：
+  - `getContext("bitmaprenderer", options?)` 同時支援 `HTMLCanvasElement` 與 `OffscreenCanvas`，與 `"2d"` 互斥；`HTMLCanvasElement.getContext()` 一併改為忽略 primitive `options` 並依 `contextId` 驗證設定。
+  - `canvas` getter 回傳 `(HTMLCanvasElement or OffscreenCanvas)`；`transferFromImageBitmap(bitmap)`（必填 nullable `ImageBitmap?`）消費並 detach 傳入的 `ImageBitmap`（已 detach 丟 `InvalidStateError`，`null` 或改畫布寬高重設為空白），保留移入 `ImageBitmap` 的內在尺寸與 alpha 通道（對齊 HTML 規範與 WPT `bitmaprenderer-as-imagesource.html`、`context-creation-with-alpha.html`）。
 
 ### 4. `Transferable`／`Serializable` 與 `transferControlToOffscreen()`（第 3 階段）
 
@@ -219,14 +220,18 @@ worker.postMessage({ canvas: workerCanvas }, [workerCanvas]);
 3. **`3A` — DedicatedWorker 與 `SharedWorker` 皆惰性啟用 `TextContext`**：兩類 worker 皆在首次呼叫文字 API 時惰性建立 `layout::TextContext`（`test_fonts` 或 `BrowserFontDataService`，並在 [crates/base/src/sequence_manager.rs](../../crates/base/src/sequence_manager.rs) 分離 `replies_ready: Condvar` 且於 `post_reply()` 呼叫 `notify_all()`，避免多執行緒 `sync_wait` 死鎖或偷走 task 喚醒），[crates/browser/src/render_process_host.rs](../../crates/browser/src/render_process_host.rs) 的 `launch_worker_only` 與 [crates/renderer/src/child_process.rs](../../crates/renderer/src/child_process.rs) 同樣傳遞單例 `FontDataService`（sandbox 內仍不掃本地字型檔）。不選 `3B`（`SharedWorker` 回傳空字型），以對齊 Chromium 行為且未畫字時零成本。
 4. **`4A` — 僅對 JS 暴露，`Window` 與 `Worker` 共用背景 `CanvasEncoder` 編碼**：`OffscreenCanvas`、`OffscreenCanvasRenderingContext2D`（及後續 `ImageBitmap`）不擴充 `dom_wasm` WIT（同 [RFC 0170](../0170-encoding-api-and-url-encoding/README.md)）；`convertToBlob()` 在呼叫端同步拍快照後，統一交由整個 renderer 行程共用的單條惰性 [crates/renderer/src/canvas_encoder.rs](../../crates/renderer/src/canvas_encoder.rs) 背景執行緒壓縮 PNG／JPEG，完成後依回送目標（`Main` 或 `Worker(Weak<WorkerScheduler>)`）排 task 建立 `Blob` 並 resolve `Promise`，對齊 Blink `CanvasAsyncBlobCreator`（差別僅在單執行緒 vs `worker_pool`）。不選 `4B`（Worker 在 DOM task 內同步壓縮，編大圖會阻塞 worker 事件迴圈）。
 
+2026-12-08 確認（第 2 階段）：
+
+5. **`5A` — 隨第 2 階段一併實作 `ImageBitmapRenderingContext`（`getContext("bitmaprenderer")`）**：`HTMLCanvasElement` 與 `OffscreenCanvas` 皆支援 `getContext("bitmaprenderer", { alpha })`、`canvas` getter 與 `transferFromImageBitmap(bitmap | null)`，並實作 `"2d"` 與 `"bitmaprenderer"` 互斥及 `HTMLCanvasElement.getContext()` 依 `contextId` 轉換 `options`。對齊 Chromium 獨立的 `ImageBitmapRenderingContext`，零複製接管 `gfx::ImageData` 並解鎖 WPT `imagebitmap-renderingcontext/`。不選 `5B`（延後實作）。
+6. **`6A` — `image::imageops::FilterType` 四階縮放與 `premultiplied: bool` 儲存**：重用 workspace 既有 `image 0.25.10`（不改 `Cargo.lock`），`resizeQuality` 對應 `"pixelated"` → `Nearest`、`"low"` → `Triangle`、`"medium"` → `CatmullRom`、`"high"` → `Lanczos3`（premultiplied 縮放後 clamp `r, g, b <= a` 防 overshoot）；`ImageBitmapData` 追蹤 `premultiplied: bool`（`"default"`／`"premultiply"` 零轉換存 premultiplied RGBA8；`"none"` 保留 unpremultiplied 原始值，於繪入 canvas／`bitmaprenderer` 時再轉 premultiplied），對齊 Chromium `SkAlphaType`（`kPremul` vs `kUnpremul`）。不選 `6B`（統一轉 premultiplied 並只分 nearest／bilinear）。
+7. **`6b-A` — `createImageBitmap()` 統一走既有單條惰性背景 `CanvasEncoder` 執行緒**：6 種來源（`Blob`、`HTMLImageElement`、`HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap`、`ImageData`）皆在呼叫端同步驗證參數並擷取不可變快照（含 `<img>` 尚未解碼的 bytes 與 `CanvasRaster` 的 `PendingPixels`），交由既有共用的 `Arc<CanvasEncoder>` 背景執行緒執行 `wait_ready()`／解碼／`imageOrientation`／裁切／縮放／premultiply，完成後依 `Main` 或 `Worker(Weak<WorkerScheduler>)` 排回 task resolve／reject。不與 `style::StylePool` 共用（避免 `--num-style-threads 1` 無執行緒、阻塞式 `wait_ready()`／大圖解碼拖慢主執行緒平行 style `in_place_scope`、worker-only 行程開 8 MiB stack worker，以及破壞 `toBlob` 的 FIFO 順序）；亦暫不選 `B`（另開 1 條解碼執行緒）、`C`（記憶體來源同步處理阻塞呼叫端）或 `D`（另開專用惰性 `rayon::ThreadPool`，未來若有併發解碼瓶頸可於 `renderer` 內部替換而不改 DOM 介面）。
+
 ## 待決定
 
-第 2、3 階段開始前再確認：
+第 3 階段開始前再確認：
 
-5. **（第 2 階段）`ImageBitmapRenderingContext`（`getContext("bitmaprenderer")`）**：是否隨第 2 階段一併實作（實作量極小，僅 `canvas` 與 `transferFromImageBitmap`，可順手解鎖 `imagebitmap-renderingcontext/` 與 offscreen reftest）。
-6. **（第 2 階段）`createImageBitmap()` 的 `ImageBitmapOptions` 縮放品質**：`pixelated`（最近鄰）與 `low`/`medium`/`high`（雙線性或 `image` crate filter）的具體對應，以及 `premultiplyAlpha: "none"` 的儲存策略（是否保留 unpremultiplied 或僅於 `ImageData` 轉換邊界處理）。
-7. **（第 3 階段）跨行程 `OffscreenCanvas` transfer**：無 placeholder 的 `OffscreenCanvas` 是否支援透過 `TransferableMessage` 傳給 `SharedWorker`／遠端 iframe（僅傳 `width`、`height`）；含 placeholder 的 `OffscreenCanvas` 跨行程時是否先回 `DataCloneError`／`messageerror`。
-8. **（第 3 階段）DedicatedWorker 的 placeholder 自動提交節流**：於每個 dirty task 尾端立即提交（以 `AtomicBool` 合併主執行緒通知），或額外對齊 `requestAnimationFrame`（若未來補上 Worker `rAF`）。
+8. **（第 3 階段）跨行程 `OffscreenCanvas` transfer**：無 placeholder 的 `OffscreenCanvas` 是否支援透過 `TransferableMessage` 傳給 `SharedWorker`／遠端 iframe（僅傳 `width`、`height`）；含 placeholder 的 `OffscreenCanvas` 跨行程時是否先回 `DataCloneError`／`messageerror`。
+9. **（第 3 階段）DedicatedWorker 的 placeholder 自動提交節流**：於每個 dirty task 尾端立即提交（以 `AtomicBool` 合併主執行緒通知），或額外對齊 `requestAnimationFrame`（若未來補上 Worker `rAF`）。
 
 ## 之後的可能
 

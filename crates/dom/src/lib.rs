@@ -120,6 +120,7 @@ mod window;
 mod worker;
 mod worker_global;
 
+pub use ::canvas::bitmap::ImageBitmapData;
 pub use abort::{AbortAlgorithm, AbortController, AbortSignalData, DependentRef};
 pub use animation_objects::{
     AnimationClass, AnimationObjectData, AnimationObjectRef, AnimationPlaybackEventData,
@@ -132,10 +133,10 @@ pub use animations::{
 pub use blob::{Blob, BlobData, BlobRead, FileInfo};
 pub use bloom::{attribute_bloom, class_bloom};
 pub use canvas::{
-    CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient, CanvasGradientData,
-    CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageData, MAX_CACHED_FONTS,
-    OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d,
-    TextMetrics,
+    BitmapRendererCanvas, CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient,
+    CanvasGradientData, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageBitmap,
+    ImageBitmapJob, ImageBitmapRenderingContext, ImageData, MAX_CACHED_FONTS, OffscreenCanvasData,
+    OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d, TextMetrics,
 };
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;
@@ -1156,6 +1157,10 @@ struct Changes {
     canvas_blobs_made: Cell<u64>,
     canvas_blobs: Cell<Option<Persistent<HeapVector<canvas::CanvasBlobCallback>>>>,
     canvas_encodes: Cell<Vec<canvas::CanvasEncode>>,
+    /// Pending `createImageBitmap()` calls awaiting background decode/resize.
+    image_bitmaps_made: Cell<u64>,
+    image_bitmaps: Cell<Option<Persistent<HeapVector<canvas::ImageBitmapPending>>>>,
+    image_bitmap_jobs: Cell<Vec<canvas::ImageBitmapJob>>,
     /// The `<use>`s and what each copied (`svg_use`).
     svg_uses: svg_use::UseState,
     /// What happened to the `<iframe>`s (`frame`).

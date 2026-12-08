@@ -4108,6 +4108,39 @@ pub enum OffscreenContextId {
     WebGpu,
 }
 
+/// WebIDL `[EnforceRange] unsigned long` dictionary member
+/// (`ImageBitmapOptions.resizeWidth` / `resizeHeight`): truncates fractional
+/// numbers (so `0.5` becomes `0`, later rejected with `InvalidStateError`) and
+/// throws `TypeError` for non-finite or out-of-range values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnforcedU32(pub u32);
+
+impl DictMember for Option<EnforcedU32> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<EnforcedU32>>> {
+        let Some(value) = front.dict_number(dict, member)? else {
+            return Some(None);
+        };
+        if !value.is_finite() {
+            front.throw(ApiError::type_error(format!(
+                "Value is infinite and cannot be converted to an unsigned long for '{member}'."
+            )));
+            return None;
+        }
+        let value = value.trunc() + 0.0;
+        if !(0.0..=f64::from(u32::MAX)).contains(&value) {
+            front.throw(ApiError::type_error(format!(
+                "Value is outside the 'unsigned long' value range for '{member}'."
+            )));
+            return None;
+        }
+        Some(Some(Some(EnforcedU32(saturated_cast(value)))))
+    }
+}
+
 /// WebIDL's `OffscreenRenderingContextId` argument: throws `TypeError` for any
 /// unknown string before `OffscreenCanvas.getContext` steps run.
 pub struct OffscreenRenderingContextId;
@@ -6366,6 +6399,162 @@ impl ObjectType for dom::OffscreenCanvasRenderingContext2d {
     }
 }
 
+impl ObjectType for dom::ImageBitmap {
+    type Ref<'gc> = Gc<'gc, dom::ImageBitmap>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::ImageBitmap>(cx)
+            .expect("the front end's checks: `this` is an ImageBitmap")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ImageBitmap(object)
+    }
+}
+
+impl ObjectType for dom::ImageBitmapRenderingContext {
+    type Ref<'gc> = Gc<'gc, dom::ImageBitmapRenderingContext>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::ImageBitmapRenderingContext>(cx)
+            .expect("the front end's checks: `this` is an ImageBitmapRenderingContext")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ImageBitmapRenderingContext(object)
+    }
+}
+
+/// HTML's `RenderingContext` (`HTMLCanvasElement.getContext()` return union).
+pub struct RenderingContext;
+
+/// Value returned by `HTMLCanvasElement.getContext()`.
+pub enum RenderingContextRet<'gc> {
+    TwoD(Gc<'gc, dom::CanvasRenderingContext2d>),
+    BitmapRenderer(Gc<'gc, dom::ImageBitmapRenderingContext>),
+}
+
+impl RetType for Option<RenderingContext> {
+    const DESC: TypeDesc =
+        TypeDesc::NullableUnion(&["CanvasRenderingContext2D", "ImageBitmapRenderingContext"]);
+    type Ret<'gc> = Option<RenderingContextRet<'gc>>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            Some(RenderingContextRet::TwoD(ctx)) => {
+                op.ret_object(cx, ObjectRef::CanvasRenderingContext2d(ctx))
+            }
+            Some(RenderingContextRet::BitmapRenderer(ctx)) => {
+                op.ret_object(cx, ObjectRef::ImageBitmapRenderingContext(ctx))
+            }
+            None => {
+                op.ret_null();
+                None
+            }
+        }
+    }
+}
+
+/// HTML's `OffscreenRenderingContext` (`OffscreenCanvas.getContext()` return union).
+pub struct OffscreenRenderingContext;
+
+/// Value returned by `OffscreenCanvas.getContext()`.
+pub enum OffscreenRenderingContextRet<'gc> {
+    TwoD(Gc<'gc, dom::OffscreenCanvasRenderingContext2d>),
+    BitmapRenderer(Gc<'gc, dom::ImageBitmapRenderingContext>),
+}
+
+impl RetType for Option<OffscreenRenderingContext> {
+    const DESC: TypeDesc = TypeDesc::NullableUnion(&[
+        "OffscreenCanvasRenderingContext2D",
+        "ImageBitmapRenderingContext",
+    ]);
+    type Ret<'gc> = Option<OffscreenRenderingContextRet<'gc>>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            Some(OffscreenRenderingContextRet::TwoD(ctx)) => {
+                op.ret_object(cx, ObjectRef::OffscreenCanvasRenderingContext2d(ctx))
+            }
+            Some(OffscreenRenderingContextRet::BitmapRenderer(ctx)) => {
+                op.ret_object(cx, ObjectRef::ImageBitmapRenderingContext(ctx))
+            }
+            None => {
+                op.ret_null();
+                None
+            }
+        }
+    }
+}
+
+/// `(HTMLCanvasElement or OffscreenCanvas)` (`ImageBitmapRenderingContext.canvas`).
+pub struct BitmapRendererOwner;
+
+impl RetType for BitmapRendererOwner {
+    const DESC: TypeDesc = TypeDesc::Union(&["HTMLCanvasElement", "OffscreenCanvas"]);
+    type Ret<'gc> = dom::BitmapRendererCanvas<'gc>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            dom::BitmapRendererCanvas::Html(node) => op.ret_object(cx, ObjectRef::Node(node)),
+            dom::BitmapRendererCanvas::Offscreen(target) => {
+                op.ret_object(cx, ObjectRef::EventTarget(target))
+            }
+        }
+    }
+}
+
+/// Required nullable `ImageBitmap?` (`transferFromImageBitmap(bitmap)`).
+pub struct NullableImageBitmap;
+
+impl ArgType for NullableImageBitmap {
+    const DESC: TypeDesc = TypeDesc::NullableNode("ImageBitmap");
+    type Taken<T: FrontTypes> = Option<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<Gc<'gc, dom::ImageBitmap>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<F::Node>> {
+        if front.is_null_or_undefined(index) {
+            return Some(None);
+        }
+        if let Some(bitmap) = front.object_if::<dom::ImageBitmap>(index) {
+            return Some(Some(bitmap));
+        }
+        front.throw(ApiError::type_error(format!(
+            "parameter {} is not of type 'ImageBitmap'.",
+            index.saturating_add(1)
+        )));
+        None
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a Option<O::Node>,
+        _: usize,
+    ) -> Result<Option<Gc<'gc, dom::ImageBitmap>>, ApiError> {
+        Ok(taken
+            .as_ref()
+            .map(|node| op.object::<dom::ImageBitmap>(cx, node)))
+    }
+}
+
 impl ObjectType for dom::CanvasGradient {
     type Ref<'gc> = Gc<'gc, dom::CanvasGradient>;
 
@@ -7854,6 +8043,10 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::OffscreenCanvasRenderingContext2d(_) => {
             const { crate::declare::interface_index("OffscreenCanvasRenderingContext2D") }
         }
+        ObjectRef::ImageBitmap(_) => const { crate::declare::interface_index("ImageBitmap") },
+        ObjectRef::ImageBitmapRenderingContext(_) => {
+            const { crate::declare::interface_index("ImageBitmapRenderingContext") }
+        }
         ObjectRef::CanvasGradient(_) => const { crate::declare::interface_index("CanvasGradient") },
         ObjectRef::CanvasPattern(_) => const { crate::declare::interface_index("CanvasPattern") },
         ObjectRef::ImageData(_) => const { crate::declare::interface_index("ImageData") },
@@ -8184,14 +8377,15 @@ impl RetType for CanvasStyleValue {
 }
 
 /// WebIDL's `CanvasImageSource` (`drawImage`'s, `createPattern`'s `image`), of
-/// the sources machopo has: an `<img>`, a `<canvas>`, or an `OffscreenCanvas`;
-/// anything else is a `TypeError`.
+/// the sources machopo has: an `<img>`, a `<canvas>`, an `OffscreenCanvas`, or
+/// an `ImageBitmap`; anything else is a `TypeError`.
 pub struct CanvasImageSource;
 
 /// What a [`CanvasImageSource`] is as taken by the front end.
 pub enum CanvasImageSourceTaken<N> {
     Node(N),
     EventTarget(N),
+    ImageBitmap(N),
 }
 
 /// What a [`CanvasImageSource`] resolves to inside an operation.
@@ -8199,9 +8393,11 @@ pub enum CanvasImageSourceTaken<N> {
 pub enum CanvasImageSourceParam<'gc> {
     Node(NodeRef<'gc>),
     Offscreen(Gc<'gc, dom::EventTargetImpl>),
+    ImageBitmap(Gc<'gc, dom::ImageBitmap>),
 }
 
-const CANVAS_IMAGE_SOURCE: &str = "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas)";
+const CANVAS_IMAGE_SOURCE: &str =
+    "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap)";
 
 fn canvas_image_source_error(index: usize) -> ApiError {
     ApiError::type_error(format!(
@@ -8211,8 +8407,12 @@ fn canvas_image_source_error(index: usize) -> ApiError {
 }
 
 impl ArgType for CanvasImageSource {
-    const DESC: TypeDesc =
-        TypeDesc::Union(&["HTMLImageElement", "HTMLCanvasElement", "OffscreenCanvas"]);
+    const DESC: TypeDesc = TypeDesc::Union(&[
+        "HTMLImageElement",
+        "HTMLCanvasElement",
+        "OffscreenCanvas",
+        "ImageBitmap",
+    ]);
     type Taken<T: FrontTypes> = CanvasImageSourceTaken<T::Node>;
     type Param<'a, 'gc, T: FrontTypes + 'a> = CanvasImageSourceParam<'gc>;
 
@@ -8222,6 +8422,9 @@ impl ArgType for CanvasImageSource {
         }
         if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
             return Some(CanvasImageSourceTaken::EventTarget(target));
+        }
+        if let Some(bitmap) = front.object_if::<dom::ImageBitmap>(index) {
+            return Some(CanvasImageSourceTaken::ImageBitmap(bitmap));
         }
         front.throw(canvas_image_source_error(index));
         None
@@ -8246,8 +8449,115 @@ impl ArgType for CanvasImageSource {
                     return Ok(CanvasImageSourceParam::Offscreen(target));
                 }
             }
+            CanvasImageSourceTaken::ImageBitmap(bitmap) => {
+                return Ok(CanvasImageSourceParam::ImageBitmap(
+                    op.object::<dom::ImageBitmap>(cx, bitmap),
+                ));
+            }
         }
         Err(canvas_image_source_error(index))
+    }
+}
+
+/// WebIDL's `ImageBitmapSource` (`createImageBitmap`'s `image`).
+pub struct ImageBitmapSource;
+
+/// What an [`ImageBitmapSource`] is as taken by the front end.
+pub enum ImageBitmapSourceTaken<N> {
+    Node(N),
+    EventTarget(N),
+    ImageBitmap(N),
+    Blob(N),
+    ImageData(N),
+}
+
+/// What an [`ImageBitmapSource`] resolves to inside `createImageBitmap()`.
+#[derive(Clone, Copy)]
+pub enum ImageBitmapSourceParam<'gc> {
+    Node(NodeRef<'gc>),
+    Offscreen(Gc<'gc, dom::EventTargetImpl>),
+    ImageBitmap(Gc<'gc, dom::ImageBitmap>),
+    Blob(Gc<'gc, dom::Blob>),
+    ImageData(Gc<'gc, dom::ImageData>),
+}
+
+const IMAGE_BITMAP_SOURCE: &str = "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap or Blob or ImageData)";
+
+fn image_bitmap_source_error(index: usize) -> ApiError {
+    ApiError::type_error(format!(
+        "parameter {} is not of type '{IMAGE_BITMAP_SOURCE}'.",
+        index.saturating_add(1)
+    ))
+}
+
+impl ArgType for ImageBitmapSource {
+    const DESC: TypeDesc = TypeDesc::Union(&[
+        "HTMLImageElement",
+        "HTMLCanvasElement",
+        "OffscreenCanvas",
+        "ImageBitmap",
+        "Blob",
+        "ImageData",
+    ]);
+    type Taken<T: FrontTypes> = ImageBitmapSourceTaken<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = ImageBitmapSourceParam<'gc>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<ImageBitmapSourceTaken<F::Node>> {
+        if let Some(node) = front.object_if::<dom::Node>(index) {
+            return Some(ImageBitmapSourceTaken::Node(node));
+        }
+        if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
+            return Some(ImageBitmapSourceTaken::EventTarget(target));
+        }
+        if let Some(bitmap) = front.object_if::<dom::ImageBitmap>(index) {
+            return Some(ImageBitmapSourceTaken::ImageBitmap(bitmap));
+        }
+        if let Some(blob) = front.object_if::<dom::Blob>(index) {
+            return Some(ImageBitmapSourceTaken::Blob(blob));
+        }
+        if let Some(image_data) = front.object_if::<dom::ImageData>(index) {
+            return Some(ImageBitmapSourceTaken::ImageData(image_data));
+        }
+        front.throw(image_bitmap_source_error(index));
+        None
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a ImageBitmapSourceTaken<O::Node>,
+        index: usize,
+    ) -> Result<ImageBitmapSourceParam<'gc>, ApiError> {
+        match taken {
+            ImageBitmapSourceTaken::Node(node) => {
+                let node = op.node(cx, node);
+                if cx.is_img(node) || cx.is_canvas(node) {
+                    return Ok(ImageBitmapSourceParam::Node(node));
+                }
+            }
+            ImageBitmapSourceTaken::EventTarget(target) => {
+                let target = op.object::<dom::EventTargetImpl>(cx, target);
+                if cx.is_offscreen_canvas(target) {
+                    return Ok(ImageBitmapSourceParam::Offscreen(target));
+                }
+            }
+            ImageBitmapSourceTaken::ImageBitmap(bitmap) => {
+                return Ok(ImageBitmapSourceParam::ImageBitmap(
+                    op.object::<dom::ImageBitmap>(cx, bitmap),
+                ));
+            }
+            ImageBitmapSourceTaken::Blob(blob) => {
+                return Ok(ImageBitmapSourceParam::Blob(
+                    op.object::<dom::Blob>(cx, blob),
+                ));
+            }
+            ImageBitmapSourceTaken::ImageData(image_data) => {
+                return Ok(ImageBitmapSourceParam::ImageData(
+                    op.object::<dom::ImageData>(cx, image_data),
+                ));
+            }
+        }
+        Err(image_bitmap_source_error(index))
     }
 }
 

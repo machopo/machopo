@@ -25,6 +25,7 @@
 
 use std::cell::Cell;
 
+use canvas::bitmap::{ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData};
 use canvas::export::{ExportBitmap, ImageEncoding};
 use canvas::{
     CanvasColorStop, CanvasData, CanvasGradientKind, CanvasPatternData, CanvasSettings,
@@ -44,6 +45,7 @@ pub enum OffscreenCanvasMode {
     None = 0,
     Context2d = 1,
     Detached = 2,
+    BitmapRenderer = 3,
 }
 
 impl OffscreenCanvasMode {
@@ -51,6 +53,7 @@ impl OffscreenCanvasMode {
         match code {
             1 => Self::Context2d,
             2 => Self::Detached,
+            3 => Self::BitmapRenderer,
             _ => Self::None,
         }
     }
@@ -65,6 +68,54 @@ pub struct OffscreenCanvasData {
     /// [`OffscreenCanvasMode`] as a byte.
     mode: Cell<u8>,
     context_2d: Member<OffscreenCanvasRenderingContext2d>,
+    bitmap_renderer: Member<ImageBitmapRenderingContext>,
+}
+
+/// An immutable decoded bitmap ready for painting (Blink's `ImageBitmap`).
+/// `data` becomes `None` once closed (`close()`) or consumed
+/// (`transferFromImageBitmap()` / transfer).
+#[derive(GcObject)]
+pub struct ImageBitmap {
+    data: External<Cell<Option<Box<ImageBitmapData>>>>,
+    wrapper: JsEdge,
+}
+
+/// The owning canvas of an [`ImageBitmapRenderingContext`].
+#[derive(Clone, Copy)]
+pub enum BitmapRendererCanvas<'gc> {
+    Html(NodeRef<'gc>),
+    Offscreen(Gc<'gc, EventTargetImpl>),
+}
+
+/// HTML's `ImageBitmapRenderingContext` (`getContext("bitmaprenderer")`,
+/// Blink's `ImageBitmapRenderingContext`). Holds the transferred output bitmap
+/// (if any) at its own intrinsic dimensions; `None` represents a blank bitmap
+/// at the owning canvas's `width` × `height` attribute size.
+#[derive(GcObject)]
+pub struct ImageBitmapRenderingContext {
+    html_canvas: Member<Node>,
+    offscreen_canvas: Member<EventTargetImpl>,
+    alpha: bool,
+    bitmap: External<Cell<Option<Box<ImageBitmapData>>>>,
+    wrapper: JsEdge,
+}
+
+/// A pending `createImageBitmap()` call waiting for off-thread pixel work.
+#[derive(GcObject)]
+pub(crate) struct ImageBitmapPending {
+    id: u64,
+    context: Member<ExecutionContext>,
+    promise: u64,
+    bitmap: External<Cell<Option<Box<ImageBitmapData>>>>,
+}
+
+/// Off-thread `createImageBitmap()` work item drained by the renderer host
+/// (`Dom::take_image_bitmap_jobs`).
+#[derive(Debug)]
+pub struct ImageBitmapJob {
+    pub id: u64,
+    pub source: ImageBitmapSourceData,
+    pub options: ImageBitmapOptions,
 }
 
 /// A `<canvas>`'s 2D context (Blink's `CanvasRenderingContext2D`).
@@ -288,6 +339,7 @@ impl<'gc> Cx<'_, 'gc> {
                 height: Cell::new(height),
                 mode: Cell::new(OffscreenCanvasMode::None as u8),
                 context_2d: None,
+                bitmap_renderer: None,
             },
         );
         let target = self.create_event_target();
@@ -335,6 +387,7 @@ impl<'gc> Cx<'_, 'gc> {
         data.height.set(0);
         data.mode.set(OffscreenCanvasMode::Detached as u8);
         data.context_2d.set(self.gc, None);
+        data.bitmap_renderer.set(self.gc, None);
     }
 
     /// Sets `canvas`'s `width` (no-op if detached) and resets any attached 2D
@@ -369,6 +422,9 @@ impl<'gc> Cx<'_, 'gc> {
             let ctx_ref = CanvasContext2dRef::Offscreen(context);
             self.reset_canvas_2d_context(ctx_ref, size);
             self.with_canvas_2d_data(ctx_ref, |canvas_data| canvas_data.origin_clean = true);
+        }
+        if let Some(renderer) = data.bitmap_renderer.get(self.gc) {
+            renderer.into_ref().bitmap.set(None);
         }
     }
 
@@ -993,6 +1049,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.reset_canvas_context(context, size);
             self.with_canvas_data(context, |data| data.origin_clean = true);
             self.record_canvas_draw(canvas);
+        } else if let Some(renderer) = self.canvas_bitmap_renderer(canvas) {
+            renderer.into_ref().bitmap.set(None);
+            self.record_canvas_draw(canvas);
         }
         self.set_needs_reattach(canvas);
     }
@@ -1166,5 +1225,284 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> (&'gc JsEdge, Option<Gc<'gc, Blob>>) {
         let callback = callback.into_ref();
         (&callback.callback, callback.blob.get(self.gc))
+    }
+
+    // --- ImageBitmap & ImageBitmapRenderingContext --------------------------
+
+    /// Creates a new `ImageBitmap` wrapping `data`.
+    pub fn create_image_bitmap_object(&self, data: ImageBitmapData) -> Gc<'gc, ImageBitmap> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            ImageBitmapInit {
+                data: External::new(Cell::new(Some(Box::new(data)))),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// `bitmap`'s intrinsic `(width, height)`, or `(0, 0)` when closed/detached.
+    pub fn image_bitmap_size(&self, bitmap: Gc<'gc, ImageBitmap>) -> (u32, u32) {
+        self.with_image_bitmap_data(bitmap, |data| data.size)
+            .unwrap_or((0, 0))
+    }
+
+    /// Whether `bitmap` has been closed (`close()`) or transferred/consumed.
+    pub fn image_bitmap_is_closed(&self, bitmap: Gc<'gc, ImageBitmap>) -> bool {
+        let cell = &bitmap.into_ref().data;
+        let data = cell.take();
+        let closed = data.is_none();
+        cell.set(data);
+        closed
+    }
+
+    /// Closes/detaches `bitmap`, releasing its pixel buffer.
+    pub fn close_image_bitmap(&self, bitmap: Gc<'gc, ImageBitmap>) {
+        let _ = bitmap.into_ref().data.take();
+    }
+
+    /// Consumes and detaches `bitmap`, returning its pixel data if still open.
+    pub fn take_image_bitmap_data(&self, bitmap: Gc<'gc, ImageBitmap>) -> Option<ImageBitmapData> {
+        bitmap.into_ref().data.take().map(|boxed| *boxed)
+    }
+
+    /// Runs `f` on `bitmap`'s data (taken out and returned) if not closed.
+    pub fn with_image_bitmap_data<R>(
+        &self,
+        bitmap: Gc<'gc, ImageBitmap>,
+        f: impl FnOnce(&mut ImageBitmapData) -> R,
+    ) -> Option<R> {
+        let cell = &bitmap.into_ref().data;
+        let mut data = cell.take()?;
+        let result = f(&mut data);
+        cell.set(Some(data));
+        Some(result)
+    }
+
+    pub(crate) fn image_bitmap_wrapper_edge(&self, bitmap: Gc<'gc, ImageBitmap>) -> &'gc JsEdge {
+        &bitmap.into_ref().wrapper
+    }
+
+    /// `canvas`'s `ImageBitmapRenderingContext`, if `getContext("bitmaprenderer")` created one.
+    pub fn canvas_bitmap_renderer(
+        &self,
+        canvas: NodeRef<'gc>,
+    ) -> Option<Gc<'gc, ImageBitmapRenderingContext>> {
+        self.existing_element_data(canvas)?
+            .bitmap_renderer
+            .get(self.gc)
+    }
+
+    /// Creates and binds an `ImageBitmapRenderingContext` on `<canvas>`.
+    pub fn create_canvas_bitmap_renderer(
+        &self,
+        canvas: NodeRef<'gc>,
+        alpha: bool,
+    ) -> Gc<'gc, ImageBitmapRenderingContext> {
+        let context = self.gc.alloc_in(
+            &sites::OTHER,
+            ImageBitmapRenderingContextInit {
+                html_canvas: Some(canvas),
+                offscreen_canvas: None,
+                alpha,
+                bitmap: External::new(Cell::new(None)),
+                wrapper: (),
+            },
+        );
+        self.element_data(canvas)
+            .bitmap_renderer
+            .set(self.gc, Some(context));
+        if !alpha {
+            self.record_canvas_draw(canvas);
+        }
+        context
+    }
+
+    /// `canvas`'s `ImageBitmapRenderingContext`, if created on this `OffscreenCanvas`.
+    pub fn offscreen_canvas_bitmap_renderer(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, ImageBitmapRenderingContext>> {
+        self.offscreen_canvas_data(canvas)
+            .bitmap_renderer
+            .get(self.gc)
+    }
+
+    /// Creates and binds an `ImageBitmapRenderingContext` on `OffscreenCanvas`.
+    pub fn create_offscreen_canvas_bitmap_renderer(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+        alpha: bool,
+    ) -> Gc<'gc, ImageBitmapRenderingContext> {
+        let context = self.gc.alloc_in(
+            &sites::OTHER,
+            ImageBitmapRenderingContextInit {
+                html_canvas: None,
+                offscreen_canvas: Some(canvas),
+                alpha,
+                bitmap: External::new(Cell::new(None)),
+                wrapper: (),
+            },
+        );
+        let host = self.offscreen_canvas_data(canvas);
+        host.mode.set(OffscreenCanvasMode::BitmapRenderer as u8);
+        host.bitmap_renderer.set(self.gc, Some(context));
+        context
+    }
+
+    /// Owning `<canvas>` or `OffscreenCanvas` of `context`.
+    pub fn bitmap_renderer_canvas(
+        &self,
+        context: Gc<'gc, ImageBitmapRenderingContext>,
+    ) -> BitmapRendererCanvas<'gc> {
+        if let Some(node) = context.html_canvas.get(self.gc) {
+            BitmapRendererCanvas::Html(node)
+        } else {
+            BitmapRendererCanvas::Offscreen(
+                context
+                    .offscreen_canvas
+                    .get(self.gc)
+                    .expect("a bitmaprenderer context's canvas"),
+            )
+        }
+    }
+
+    /// Whether `context` was created with `alpha: true`.
+    pub fn bitmap_renderer_alpha(&self, context: Gc<'gc, ImageBitmapRenderingContext>) -> bool {
+        context.into_ref().alpha
+    }
+
+    /// Replaces `context`'s output bitmap (`None` resets to blank at the canvas size).
+    pub fn set_bitmap_renderer_bitmap(
+        &self,
+        context: Gc<'gc, ImageBitmapRenderingContext>,
+        bitmap: Option<ImageBitmapData>,
+    ) {
+        context.into_ref().bitmap.set(bitmap.map(Box::new));
+        if let Some(node) = context.html_canvas.get(self.gc) {
+            self.record_canvas_draw(node);
+        }
+    }
+
+    /// Takes `context`'s output bitmap, leaving it reset to blank (`None`).
+    pub fn take_bitmap_renderer_bitmap(
+        &self,
+        context: Gc<'gc, ImageBitmapRenderingContext>,
+    ) -> Option<ImageBitmapData> {
+        let taken = context.into_ref().bitmap.take().map(|boxed| *boxed);
+        if let Some(node) = context.html_canvas.get(self.gc) {
+            self.record_canvas_draw(node);
+        }
+        taken
+    }
+
+    /// Runs `f` on `context`'s current output bitmap if one has been transferred.
+    pub fn with_bitmap_renderer_bitmap<R>(
+        &self,
+        context: Gc<'gc, ImageBitmapRenderingContext>,
+        f: impl FnOnce(&mut ImageBitmapData) -> R,
+    ) -> Option<R> {
+        let cell = &context.into_ref().bitmap;
+        let mut bitmap = cell.take()?;
+        let result = f(&mut bitmap);
+        cell.set(Some(bitmap));
+        Some(result)
+    }
+
+    pub(crate) fn bitmap_renderer_wrapper_edge(
+        &self,
+        context: Gc<'gc, ImageBitmapRenderingContext>,
+    ) -> &'gc JsEdge {
+        &context.into_ref().wrapper
+    }
+
+    /// Queues an off-thread `createImageBitmap()` job for `context`, returning
+    /// its promise id.
+    pub fn request_image_bitmap(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        source: ImageBitmapSourceData,
+        options: ImageBitmapOptions,
+    ) -> u64 {
+        let promise = self.new_promise_number();
+        let made = &self.changes.image_bitmaps_made;
+        let id = made.get().wrapping_add(1);
+        made.set(id);
+        let pending = self.gc.alloc_in(
+            &sites::OTHER,
+            ImageBitmapPendingInit {
+                id,
+                context: Some(context),
+                promise,
+                bitmap: External::new(Cell::new(None)),
+            },
+        );
+        let waiting = &self.changes.image_bitmaps;
+        let list = match waiting.take() {
+            Some(list) => list,
+            None => Persistent::new(self.gc, HeapVector::new(self.gc, 1)),
+        };
+        list.get(self.gc).push(self.gc, pending);
+        waiting.set(Some(list));
+        let mut jobs = self.changes.image_bitmap_jobs.take();
+        jobs.push(ImageBitmapJob {
+            id,
+            source,
+            options,
+        });
+        self.changes.image_bitmap_jobs.set(jobs);
+        promise
+    }
+
+    fn find_image_bitmap_pending(
+        &self,
+        id: u64,
+        take: bool,
+    ) -> Option<Gc<'gc, ImageBitmapPending>> {
+        let waiting = &self.changes.image_bitmaps;
+        let list = waiting.take()?;
+        let entries = list.get(self.gc);
+        let found = (0..entries.len()).find_map(|index| {
+            let entry = entries.get(self.gc, index)?;
+            (entry.id == id).then_some((index, entry))
+        });
+        if take && let Some((index, _)) = found {
+            entries.remove(self.gc, index);
+        }
+        waiting.set(Some(list));
+        found.map(|(_, entry)| entry)
+    }
+
+    /// Delivers the off-thread result of `createImageBitmap()` job `id` and
+    /// queues a context task (`ElementTaskKind::ImageBitmap`) to settle its promise.
+    pub fn image_bitmap_ready(&self, id: u64, bitmap: Option<ImageBitmapData>) {
+        let Some(entry) = self.find_image_bitmap_pending(id, false) else {
+            return;
+        };
+        entry.into_ref().bitmap.set(bitmap.map(Box::new));
+        if let Some(context) = entry.into_ref().context.get(self.gc) {
+            self.push_context_task(context, crate::window::IMAGE_BITMAP, id);
+        } else {
+            self.find_image_bitmap_pending(id, true);
+        }
+    }
+
+    /// Takes the finished `createImageBitmap()` entry `id`, returning its
+    /// promise id and newly allocated `ImageBitmap` (`None` on decode/resize failure).
+    pub fn take_image_bitmap_result(&self, id: u64) -> Option<(u64, Option<Gc<'gc, ImageBitmap>>)> {
+        let entry = self.find_image_bitmap_pending(id, true)?;
+        let promise = entry.into_ref().promise;
+        let bitmap = entry
+            .into_ref()
+            .bitmap
+            .take()
+            .map(|data| self.create_image_bitmap_object(*data));
+        Some((promise, bitmap))
+    }
+}
+
+impl Dom {
+    /// Drains queued off-thread `createImageBitmap()` jobs in order.
+    pub fn take_image_bitmap_jobs(&self) -> Vec<ImageBitmapJob> {
+        self.changes.image_bitmap_jobs.take()
     }
 }
