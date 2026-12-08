@@ -60,7 +60,148 @@ use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerT
 /// Constructor callback for a dedicated or shared [`WorkerEngine`].
 pub type WorkerEngineMake = fn(EngineSettings, dom::WorkerKind) -> Box<dyn WorkerEngine>;
 
+use crate::canvas_encoder::CanvasEncoder;
+use crate::render_thread::SystemFontSource;
 use crate::task_queue::MainThreadScheduler;
+
+/// Font source configuration shared cheaply across worker threads in a
+/// renderer process for lazy `OffscreenCanvas` 2D text shaping.
+#[derive(Clone)]
+pub(crate) struct WorkerFonts {
+    test_fonts: bool,
+    system_fonts: Arc<SystemFontSource>,
+}
+
+impl WorkerFonts {
+    pub(crate) fn new(test_fonts: bool, system_fonts: Arc<SystemFontSource>) -> Self {
+        Self {
+            test_fonts,
+            system_fonts,
+        }
+    }
+}
+
+/// Minimal `FrameLayout` installed on a worker thread: lazily creates a CPU
+/// `RasterCache` (no extra raster thread per worker) and a `TextContext`
+/// backed by built-in test fonts or `BrowserFontDataService`.
+struct WorkerCanvasLayout {
+    fonts: WorkerFonts,
+    to_browser: BrowserSender,
+    scheduler: Arc<MainThreadScheduler>,
+    raster_cache: Option<raster::RasterCache>,
+    text: Option<Option<layout::TextContext>>,
+}
+
+impl WorkerCanvasLayout {
+    fn new(
+        fonts: WorkerFonts,
+        to_browser: BrowserSender,
+        scheduler: Arc<MainThreadScheduler>,
+    ) -> Self {
+        Self {
+            fonts,
+            to_browser,
+            scheduler,
+            raster_cache: None,
+            text: None,
+        }
+    }
+}
+
+impl dom_api::FrameLayout for WorkerCanvasLayout {
+    fn shows(&mut self, _: dom::NodeId) -> bool {
+        false
+    }
+
+    fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+
+    fn element_box(&self, _: dom::NodeId) -> Option<gfx::ElementBox> {
+        None
+    }
+
+    fn client_rects(&self, _: dom::NodeId) -> Vec<gfx::RectF> {
+        Vec::new()
+    }
+
+    fn viewport(&self) -> gfx::Viewport {
+        gfx::Viewport {
+            size: gfx::SizeF::new(0.0, 0.0),
+            device_scale_factor: 1.0,
+            scroll: gfx::PointF::new(0.0, 0.0),
+            content_size: gfx::SizeF::new(0.0, 0.0),
+        }
+    }
+
+    fn window_screen_rect(&self) -> Option<gfx::RectF> {
+        None
+    }
+
+    fn computed_style<'gc>(
+        &self,
+        _: &dom::Cx<'_, 'gc>,
+        _: dom::NodeRef<'gc>,
+    ) -> Option<Arc<computed_style::ComputedStyle>> {
+        None
+    }
+
+    fn element_at(&mut self, _: gfx::PointF) -> Option<dom::NodeId> {
+        None
+    }
+
+    fn elements_at(&mut self, _: gfx::PointF) -> Vec<dom::NodeId> {
+        Vec::new()
+    }
+
+    fn flush_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        _flush: canvas::CanvasFlush,
+    ) {
+        let ops = std::mem::take(&mut data.ops);
+        data.matrix = None;
+        data.drawn_here = true;
+        if ops.is_empty() || !data.has_valid_size() {
+            return;
+        }
+        let cache = self.raster_cache.get_or_insert_with(Default::default);
+        crate::canvas::draw_here_with_cache(
+            data,
+            ops,
+            !settings.alpha,
+            canvas::background(settings),
+            cache,
+        );
+    }
+
+    fn shape_canvas_text(
+        &mut self,
+        text: &str,
+        style: &computed_style::CanvasTextStyle,
+        ink: bool,
+    ) -> Option<gfx::ShapedText> {
+        let text_cx = self
+            .text
+            .get_or_insert_with(|| {
+                crate::render_thread::build_text_context(
+                    self.fonts.test_fonts,
+                    &self.fonts.system_fonts,
+                    &self.to_browser,
+                    &self.scheduler,
+                )
+            })
+            .as_mut()?;
+        let mut shaped = layout::shape_canvas_text(text_cx, text, style);
+        if ink {
+            shaped.ink = raster::ink_bounds(&shaped.runs);
+        }
+        Some(shaped)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
 
 /// What a worker sends its `Worker`, as a task of the thread that made it.
 pub(crate) enum WorkerEvent {
@@ -94,6 +235,9 @@ pub(crate) enum WorkerTask {
     PlatformTasks(dom_api::PlatformTaskPriority),
     /// Its DOM's task numbered so (`dom::TaskWaker`): its token.
     DomTask { number: u64 },
+    /// From the shared `CanvasEncoder` thread: encoded bytes for a worker's
+    /// `OffscreenCanvas.convertToBlob()` call (`None` on encoding failure).
+    CanvasEncoded { id: u64, file: Option<Vec<u8>> },
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
@@ -107,9 +251,9 @@ impl WorkerTask {
             Self::Message(_) | Self::Connect(_) | Self::Child { .. } => WorkerQueue::Owner,
             Self::Browser(_) => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
-            Self::PortMessages | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => {
-                WorkerQueue::Internal
-            }
+            Self::PortMessages
+            | Self::CanvasEncoded { .. }
+            | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
                 WorkerQueue::LowPriorityPlatform
             }
@@ -288,6 +432,11 @@ pub(crate) struct Workers {
     /// The browser's user agent string and whether automation controls it,
     /// for each worker's `navigator` (as the page's is told).
     agent: Agent,
+    /// Font configuration passed to each spawned worker for lazy canvas text.
+    fonts: WorkerFonts,
+    /// Process-wide lazy background encoder shared by `toBlob` and
+    /// `OffscreenCanvas.convertToBlob`.
+    canvas_encoder: Arc<CanvasEncoder>,
     scheduler: Arc<MainThreadScheduler>,
     /// The browser's end: told of each worker as it starts and goes; what
     /// a worker's thread asks of it goes there too.
@@ -310,10 +459,16 @@ pub(crate) struct Workers {
 }
 
 impl Workers {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "worker registry carries shared renderer handles for spawning worker threads"
+    )]
     pub(crate) fn new(
         engine: Option<WorkerEngineMake>,
         settings: EngineSettings,
         agent: Agent,
+        fonts: WorkerFonts,
+        canvas_encoder: Arc<CanvasEncoder>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
         home: Owner,
@@ -323,6 +478,8 @@ impl Workers {
             engine,
             settings,
             agent,
+            fonts,
+            canvas_encoder,
             scheduler,
             to_browser,
             home,
@@ -439,6 +596,8 @@ impl Workers {
                 let scheduler = self.scheduler.clone();
                 let settings = self.settings;
                 let agent = self.agent.clone();
+                let fonts = self.fonts.clone();
+                let canvas_encoder = self.canvas_encoder.clone();
                 let to_browser = self.to_browser.clone();
                 let owner = self.home;
                 let tasks = tasks.clone();
@@ -449,6 +608,8 @@ impl Workers {
                         start,
                         time_origin,
                         agent,
+                        fonts,
+                        canvas_encoder,
                         make: engine,
                         settings,
                         tasks,
@@ -541,6 +702,8 @@ pub(crate) struct SharedWorkers {
     engine: Option<WorkerEngineMake>,
     settings: EngineSettings,
     agent: Agent,
+    fonts: WorkerFonts,
+    canvas_encoder: Arc<CanvasEncoder>,
     scheduler: Arc<MainThreadScheduler>,
     to_browser: BrowserSender,
     running: HashMap<SharedWorkerToken, RunningShared>,
@@ -552,6 +715,8 @@ impl SharedWorkers {
         engine: Option<WorkerEngineMake>,
         settings: EngineSettings,
         agent: Agent,
+        fonts: WorkerFonts,
+        canvas_encoder: Arc<CanvasEncoder>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
     ) -> Self {
@@ -559,6 +724,8 @@ impl SharedWorkers {
             engine,
             settings,
             agent,
+            fonts,
+            canvas_encoder,
             scheduler,
             to_browser,
             running: HashMap::new(),
@@ -595,12 +762,16 @@ impl SharedWorkers {
                 let to_browser = self.to_browser.clone();
                 let settings = self.settings;
                 let agent = self.agent.clone();
+                let fonts = self.fonts.clone();
+                let canvas_encoder = self.canvas_encoder.clone();
                 move || {
                     run_shared(SharedWorkerThread {
                         token,
                         init,
                         time_origin,
                         agent,
+                        fonts,
+                        canvas_encoder,
                         make: engine,
                         settings,
                         tasks,
@@ -1003,6 +1174,8 @@ struct WorkerThread {
     start: WorkerStart,
     time_origin: std::time::Instant,
     agent: Agent,
+    fonts: WorkerFonts,
+    canvas_encoder: Arc<CanvasEncoder>,
     make: WorkerEngineMake,
     settings: EngineSettings,
     /// Its thread's scheduler.
@@ -1028,6 +1201,8 @@ fn run(thread: WorkerThread) {
         start,
         time_origin,
         agent,
+        fonts,
+        canvas_encoder,
         make,
         settings,
         tasks,
@@ -1038,8 +1213,16 @@ fn run(thread: WorkerThread) {
         loader,
     } = thread;
     let worker_token = WorkerToken::Dedicated(token);
-    let (mut engine, platform_posted) =
-        setup_worker_engine(make, settings, dom::WorkerKind::Dedicated, &tasks, &shared);
+    let (mut engine, platform_posted) = setup_worker_engine(
+        make,
+        settings,
+        dom::WorkerKind::Dedicated,
+        &tasks,
+        &shared,
+        fonts.clone(),
+        to_browser.clone(),
+        scheduler.clone(),
+    );
     // Terminated before its engine was there to stop.
     if shared.stopping() {
         return;
@@ -1149,6 +1332,8 @@ fn run(thread: WorkerThread) {
         Some(make),
         settings,
         agent,
+        fonts,
+        canvas_encoder.clone(),
         scheduler.clone(),
         to_browser.clone(),
         Owner::Worker(worker_token),
@@ -1187,6 +1372,7 @@ fn run(thread: WorkerThread) {
         &closing,
         &platform_posted,
         &workers,
+        &canvas_encoder,
         &fetches,
         &module_fetches,
         &to_browser,
@@ -1208,6 +1394,8 @@ struct SharedWorkerThread {
     init: SharedWorkerInit,
     time_origin: std::time::Instant,
     agent: Agent,
+    fonts: WorkerFonts,
+    canvas_encoder: Arc<CanvasEncoder>,
     make: WorkerEngineMake,
     settings: EngineSettings,
     tasks: Arc<WorkerScheduler>,
@@ -1222,6 +1410,8 @@ fn run_shared(thread: SharedWorkerThread) {
         init,
         time_origin,
         agent,
+        fonts,
+        canvas_encoder,
         make,
         settings,
         tasks,
@@ -1230,8 +1420,16 @@ fn run_shared(thread: SharedWorkerThread) {
         scheduler,
     } = thread;
     let worker_token = WorkerToken::Shared(token);
-    let (mut engine, platform_posted) =
-        setup_worker_engine(make, settings, dom::WorkerKind::Shared, &tasks, &shared);
+    let (mut engine, platform_posted) = setup_worker_engine(
+        make,
+        settings,
+        dom::WorkerKind::Shared,
+        &tasks,
+        &shared,
+        fonts.clone(),
+        to_browser.clone(),
+        scheduler.clone(),
+    );
     if shared.stopping() {
         return;
     }
@@ -1298,6 +1496,8 @@ fn run_shared(thread: SharedWorkerThread) {
         Some(make),
         settings,
         agent,
+        fonts,
+        canvas_encoder.clone(),
         scheduler.clone(),
         to_browser.clone(),
         Owner::Worker(worker_token),
@@ -1356,6 +1556,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &closing,
         &platform_posted,
         &workers,
+        &canvas_encoder,
         &fetches,
         &module_fetches,
         &to_browser,
@@ -1372,17 +1573,27 @@ fn run_shared(thread: SharedWorkerThread) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker engine setup binds scheduler wakers, terminator, console sink, and canvas layout"
+)]
 fn setup_worker_engine(
     make: WorkerEngineMake,
     settings: EngineSettings,
     kind: dom::WorkerKind,
     tasks: &Arc<WorkerScheduler>,
     shared: &Shared,
+    fonts: WorkerFonts,
+    to_browser: BrowserSender,
+    scheduler: Arc<MainThreadScheduler>,
 ) -> (
     Box<dyn WorkerEngine>,
     Arc<crate::task_queue::PlatformTasksPosted>,
 ) {
     let mut engine = make(settings, kind);
+    engine.set_canvas_layout(Box::new(WorkerCanvasLayout::new(
+        fonts, to_browser, scheduler,
+    )));
     let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
     engine.set_platform_task_waker(platform_task_waker(tasks, &platform_posted));
     {
@@ -1421,11 +1632,12 @@ fn setup_worker_engine(
 )]
 fn run_worker_loop(
     engine: &mut dyn WorkerEngine,
-    tasks: &WorkerScheduler,
+    tasks: &Arc<WorkerScheduler>,
     shared: &Shared,
     closing: &Cell<bool>,
     platform_posted: &crate::task_queue::PlatformTasksPosted,
     workers: &Workers,
+    canvas_encoder: &CanvasEncoder,
     fetches: &RefCell<HashMap<u64, u64>>,
     module_fetches: &RefCell<HashSet<u64>>,
     to_browser: &BrowserSender,
@@ -1443,6 +1655,11 @@ fn run_worker_loop(
         if closing.get() {
             tasks.close();
             break;
+        }
+        // Drain any `OffscreenCanvas.convertToBlob()` snapshots queued by the
+        // initial script or the preceding task onto the shared encoder thread.
+        for encode in engine.take_canvas_encodes() {
+            canvas_encoder.send_to_worker(encode, Arc::downgrade(tasks));
         }
         let wanted = |queue| ran || queue != WorkerQueue::Owner;
         // A task of the DOM's due a while ago with nothing in the scheduler
@@ -1466,6 +1683,7 @@ fn run_worker_loop(
             }
             // Each a task of the DOM's, numbered now (a token each).
             WorkerTask::PortMessages => engine.port_messages_arrived(),
+            WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
             WorkerTask::PlatformTasks(priority) => {
                 platform_posted.of(priority).store(false, Ordering::Release);
                 engine.run_platform_tasks(priority);
@@ -1710,11 +1928,14 @@ mod tests {
     /// threads: each has let go of its engine by then.
     #[test]
     fn the_renderer_waits_for_its_workers_threads() {
+        let scheduler = Arc::new(MainThreadScheduler::default());
         let workers = Rc::new(Workers::new(
             Some(slow),
             EngineSettings { web_tests: false },
             Agent::default(),
-            Arc::new(MainThreadScheduler::default()),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            Arc::new(CanvasEncoder::new(scheduler.clone())),
+            scheduler,
             crossbeam_channel::unbounded().0.into(),
             Owner::Main,
             WorkerLoaders::Worker(1),

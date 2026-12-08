@@ -4088,6 +4088,92 @@ impl ArgType for EnforcedU64 {
     }
 }
 
+impl RetType for EnforcedU64 {
+    const DESC: TypeDesc = TypeDesc::Double;
+    type Ret<'gc> = f64;
+    pending!(PendingNumber, finish_number);
+
+    fn give<'gc, O: OpFront>(op: &mut O, _: &ApiCx<'_, 'gc>, value: f64) -> Self::Pending<O> {
+        op.ret_f64(value)
+    }
+}
+
+/// WebIDL enum `OffscreenRenderingContextId` (`OffscreenCanvas.getContext`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffscreenContextId {
+    TwoD,
+    BitmapRenderer,
+    WebGl,
+    WebGl2,
+    WebGpu,
+}
+
+/// WebIDL's `OffscreenRenderingContextId` argument: throws `TypeError` for any
+/// unknown string before `OffscreenCanvas.getContext` steps run.
+pub struct OffscreenRenderingContextId;
+
+impl ArgType for OffscreenRenderingContextId {
+    const DESC: TypeDesc = TypeDesc::String;
+    type Taken<T: FrontTypes> = T::Str;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = OffscreenContextId;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<F::Str> {
+        front.string_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a O::Str,
+        _: usize,
+    ) -> Result<OffscreenContextId, ApiError> {
+        match op.str_param(taken) {
+            "2d" => Ok(OffscreenContextId::TwoD),
+            "bitmaprenderer" => Ok(OffscreenContextId::BitmapRenderer),
+            "webgl" => Ok(OffscreenContextId::WebGl),
+            "webgl2" => Ok(OffscreenContextId::WebGl2),
+            "webgpu" => Ok(OffscreenContextId::WebGpu),
+            other => Err(ApiError::type_error(format!(
+                "Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '{other}' is not a valid enum value of type OffscreenRenderingContextId."
+            ))),
+        }
+    }
+}
+
+/// `OffscreenCanvas.getContext`'s `optional any options = null`: converts to
+/// `CanvasRenderingContext2DSettings` when an object/null/undefined is given,
+/// and ignores primitives (`false`, numbers, strings, symbols) without
+/// throwing (HTML's 2D offscreen context creation steps).
+pub struct OffscreenContextOptions;
+
+impl ArgType for OffscreenContextOptions {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<crate::interfaces::CanvasRenderingContext2DSettings>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Option<&'a crate::interfaces::CanvasRenderingContext2DSettings>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Option<crate::interfaces::CanvasRenderingContext2DSettings>> {
+        if front.is_dictionary_like(index) {
+            crate::interfaces::CanvasRenderingContext2DSettings::read(front, index).map(Some)
+        } else {
+            Some(None)
+        }
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<crate::interfaces::CanvasRenderingContext2DSettings>,
+        _: usize,
+    ) -> Result<Option<&'a crate::interfaces::CanvasRenderingContext2DSettings>, ApiError> {
+        Ok(taken.as_ref())
+    }
+}
+
 /// WebIDL's `ByteString`: a string each of whose characters is a byte
 /// (U+0000 to U+00FF); one past it a `TypeError`.
 pub struct ByteString;
@@ -6266,6 +6352,20 @@ impl ObjectType for dom::CanvasRenderingContext2d {
     }
 }
 
+impl ObjectType for dom::OffscreenCanvasRenderingContext2d {
+    type Ref<'gc> = Gc<'gc, dom::OffscreenCanvasRenderingContext2d>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::OffscreenCanvasRenderingContext2d>(cx)
+            .expect("the front end's checks: `this` is an offscreen 2D context")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::OffscreenCanvasRenderingContext2d(object)
+    }
+}
+
 impl ObjectType for dom::CanvasGradient {
     type Ref<'gc> = Gc<'gc, dom::CanvasGradient>;
 
@@ -7601,6 +7701,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_shared_worker(target) => {
             const { crate::declare::interface_index("SharedWorker") }
         }
+        ObjectRef::EventTarget(target) if cx.is_offscreen_canvas(target) => {
+            const { crate::declare::interface_index("OffscreenCanvas") }
+        }
         ObjectRef::EventTarget(target) if cx.is_message_port(target) => {
             const { crate::declare::interface_index("MessagePort") }
         }
@@ -7747,6 +7850,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::CanvasRenderingContext2d(_) => {
             const { crate::declare::interface_index("CanvasRenderingContext2D") }
+        }
+        ObjectRef::OffscreenCanvasRenderingContext2d(_) => {
+            const { crate::declare::interface_index("OffscreenCanvasRenderingContext2D") }
         }
         ObjectRef::CanvasGradient(_) => const { crate::declare::interface_index("CanvasGradient") },
         ObjectRef::CanvasPattern(_) => const { crate::declare::interface_index("CanvasPattern") },
@@ -8077,12 +8183,25 @@ impl RetType for CanvasStyleValue {
     }
 }
 
-/// WebIDL's `CanvasImageSource` (`drawImage`'s, `createPattern`'s
-/// `image`), of the sources machopo has: an `<img>` or a `<canvas>`; anything
-/// else a `TypeError`.
+/// WebIDL's `CanvasImageSource` (`drawImage`'s, `createPattern`'s `image`), of
+/// the sources machopo has: an `<img>`, a `<canvas>`, or an `OffscreenCanvas`;
+/// anything else is a `TypeError`.
 pub struct CanvasImageSource;
 
-const CANVAS_IMAGE_SOURCE: &str = "(HTMLImageElement or HTMLCanvasElement)";
+/// What a [`CanvasImageSource`] is as taken by the front end.
+pub enum CanvasImageSourceTaken<N> {
+    Node(N),
+    EventTarget(N),
+}
+
+/// What a [`CanvasImageSource`] resolves to inside an operation.
+#[derive(Clone, Copy)]
+pub enum CanvasImageSourceParam<'gc> {
+    Node(NodeRef<'gc>),
+    Offscreen(Gc<'gc, dom::EventTargetImpl>),
+}
+
+const CANVAS_IMAGE_SOURCE: &str = "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas)";
 
 fn canvas_image_source_error(index: usize) -> ApiError {
     ApiError::type_error(format!(
@@ -8092,29 +8211,41 @@ fn canvas_image_source_error(index: usize) -> ApiError {
 }
 
 impl ArgType for CanvasImageSource {
-    const DESC: TypeDesc = TypeDesc::Union(&["HTMLImageElement", "HTMLCanvasElement"]);
-    type Taken<T: FrontTypes> = T::Node;
-    type Param<'a, 'gc, T: FrontTypes + 'a> = NodeRef<'gc>;
+    const DESC: TypeDesc =
+        TypeDesc::Union(&["HTMLImageElement", "HTMLCanvasElement", "OffscreenCanvas"]);
+    type Taken<T: FrontTypes> = CanvasImageSourceTaken<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = CanvasImageSourceParam<'gc>;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<F::Node> {
-        match front.node_arg(index)? {
-            Some(node) => Some(node),
-            None => {
-                front.throw(canvas_image_source_error(index));
-                None
-            }
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<CanvasImageSourceTaken<F::Node>> {
+        if let Some(node) = front.object_if::<dom::Node>(index) {
+            return Some(CanvasImageSourceTaken::Node(node));
         }
+        if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
+            return Some(CanvasImageSourceTaken::EventTarget(target));
+        }
+        front.throw(canvas_image_source_error(index));
+        None
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
         op: &mut O,
         cx: &ApiCx<'_, 'gc>,
-        taken: &'a O::Node,
+        taken: &'a CanvasImageSourceTaken<O::Node>,
         index: usize,
-    ) -> Result<NodeRef<'gc>, ApiError> {
-        let node = op.node(cx, taken);
-        if cx.is_img(node) || cx.is_canvas(node) {
-            return Ok(node);
+    ) -> Result<CanvasImageSourceParam<'gc>, ApiError> {
+        match taken {
+            CanvasImageSourceTaken::Node(node) => {
+                let node = op.node(cx, node);
+                if cx.is_img(node) || cx.is_canvas(node) {
+                    return Ok(CanvasImageSourceParam::Node(node));
+                }
+            }
+            CanvasImageSourceTaken::EventTarget(target) => {
+                let target = op.object::<dom::EventTargetImpl>(cx, target);
+                if cx.is_offscreen_canvas(target) {
+                    return Ok(CanvasImageSourceParam::Offscreen(target));
+                }
+            }
         }
         Err(canvas_image_source_error(index))
     }
@@ -9259,6 +9390,8 @@ marked_objects! {
     WakeLockSentinelObject: dom::EventTargetImpl, is_wake_lock_sentinel, "a wake lock sentinel", EventTarget;
     /// A navigator's `connection`: an event target of its window's.
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
+    /// An `OffscreenCanvas`: an event target with its bitmap dimensions and context mode.
+    OffscreenCanvasObject: dom::EventTargetImpl, is_offscreen_canvas, "an OffscreenCanvas", EventTarget;
     /// `GeolocationPosition`'s and `GeolocationCoordinates`': none is made
     /// (machopo has no position), so the front end's check stops every call.
     NoPositionObject: dom::GeolocationPositionError, no_position, "a geolocation position", GeolocationPositionError;
@@ -9278,6 +9411,10 @@ fn is_wake_lock_sentinel<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTar
 
 fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_network_information(target)
+}
+
+fn is_offscreen_canvas<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_offscreen_canvas(target)
 }
 
 fn no_position<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, dom::GeolocationPositionError>) -> bool {

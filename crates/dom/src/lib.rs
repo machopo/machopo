@@ -132,8 +132,10 @@ pub use animations::{
 pub use blob::{Blob, BlobData, BlobRead, FileInfo};
 pub use bloom::{attribute_bloom, class_bloom};
 pub use canvas::{
-    CanvasBlobCallback, CanvasEncode, CanvasGradient, CanvasGradientData, CanvasPattern,
-    CanvasRenderingContext2d, CanvasStyleObject, ImageData, MAX_CACHED_FONTS, Path2d, TextMetrics,
+    CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient, CanvasGradientData,
+    CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageData, MAX_CACHED_FONTS,
+    OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d,
+    TextMetrics,
 };
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;

@@ -19,15 +19,16 @@ use canvas::CanvasColorStop;
 use compositor_paint::{PaintFlags, PaintOp};
 use computed_style::ComputedColor;
 use dom::{
-    CanvasGradient, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject, ImageData,
-    ImageForCanvas, NodeRef, Path2d, names,
+    CanvasContext2dRef, CanvasGradient, CanvasPattern, CanvasRenderingContext2d, CanvasStyleObject,
+    EventTargetImpl, ImageData, ImageForCanvas, NodeRef, OffscreenCanvasMode,
+    OffscreenCanvasRenderingContext2d, Path2d, names,
 };
 use elise::Gc;
 use gfx::{Color, FillRule};
 
 use crate::typed::{
-    Callback, CanvasStyleParam, CanvasStyleRet, ImageDataWithPixels, OpFront, Path2dOrString,
-    ScriptHost, Uint8ClampedArg,
+    Callback, CanvasImageSourceParam, CanvasStyleParam, CanvasStyleRet, ImageDataWithPixels,
+    OffscreenContextId, OpFront, Path2dOrString, ScriptHost, Uint8ClampedArg,
 };
 use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
@@ -44,7 +45,7 @@ pub(crate) fn get_context<'gc>(
     context_id: &str,
     options: &crate::interfaces::CanvasRenderingContext2DSettings,
 ) -> Result<Option<Gc<'gc, CanvasRenderingContext2d>>, ApiError> {
-    let settings = settings(options)?;
+    let settings = settings(options, "HTMLCanvasElement")?;
     if context_id != "2d" {
         return Ok(None);
     }
@@ -58,10 +59,11 @@ pub(crate) fn get_context<'gc>(
 /// of their enumerations' values (WebIDL: another is a `TypeError`).
 fn settings(
     options: &crate::interfaces::CanvasRenderingContext2DSettings,
+    interface: &str,
 ) -> Result<CanvasSettings, ApiError> {
     let invalid = |value: &str, name: &str| {
         ApiError::type_error(format!(
-            "Failed to execute 'getContext' on 'HTMLCanvasElement': The provided value '{value}' is not a valid enum value of type {name}."
+            "Failed to execute 'getContext' on '{interface}': The provided value '{value}' is not a valid enum value of type {name}."
         ))
     };
     let color_space = match options.colorSpace.as_str() {
@@ -175,21 +177,215 @@ pub(crate) fn to_blob<'gc, O: OpFront>(
     Ok(())
 }
 
-/// A `toBlob` call's element task, of the call `id` names: its callback
-/// called with its blob, or null (`ScriptHost::call_blob_callback`).
+/// A `toBlob` callback or `OffscreenCanvas.convertToBlob` promise task for `id`.
 pub(crate) fn run_blob_task<H: ScriptHost>(host: &mut H, id: u64) {
-    let callback = host.mutate(|cx| {
-        cx.take_canvas_blob(id)
-            .map(|callback| elise::Persistent::new(cx.gc, callback))
+    enum Outcome {
+        Callback(elise::Persistent<dom::CanvasBlobCallback>),
+        Resolve(u64, dom::ObjectRoot),
+        Reject(u64),
+    }
+    let outcome = host.mutate(|cx| {
+        let entry = cx.take_canvas_blob(id)?;
+        if let Some((promise, blob)) = cx.canvas_blob_promise(entry) {
+            Some(match blob {
+                Some(blob) => Outcome::Resolve(promise, cx.root_object(dom::ObjectRef::Blob(blob))),
+                None => Outcome::Reject(promise),
+            })
+        } else {
+            Some(Outcome::Callback(elise::Persistent::new(cx.gc, entry)))
+        }
     });
-    if let Some(callback) = callback {
-        host.call_blob_callback(&callback);
+    match outcome {
+        None => {}
+        Some(Outcome::Callback(callback)) => host.call_blob_callback(&callback),
+        Some(Outcome::Resolve(promise, blob)) => host.resolve_promise_with(promise, &blob),
+        Some(Outcome::Reject(promise)) => host.settle_promises(
+            &[promise],
+            Some(ApiError::Dom(DomException {
+                name: ExceptionName::Encoding,
+                message: "The source image could not be encoded.".into(),
+            })),
+        ),
     }
 }
 
-// --- CanvasRenderingContext2D -----------------------------------------------
+// --- OffscreenCanvas --------------------------------------------------------
 
-/// The context's `canvas`: its element.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "EnforcedU64 guarantees a truncated finite integer in 0..=2^53 - 1"
+)]
+fn enforced_u64(value: f64) -> u64 {
+    value as u64
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "OffscreenCanvas dimensions are capped at 2^53 - 1, exact in IEEE-754 f64"
+)]
+fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
+/// `new OffscreenCanvas(width, height)` in the current realm.
+pub(crate) fn construct_offscreen<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    width: f64,
+    height: f64,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let context = op
+        .current_context(cx)
+        .ok_or_else(|| invalid_state("no realm to make the OffscreenCanvas in"))?;
+    Ok(cx.create_offscreen_canvas(context, enforced_u64(width), enforced_u64(height)))
+}
+
+pub(crate) fn offscreen_width<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    Ok(u64_to_f64(cx.offscreen_canvas_size(this).0))
+}
+
+pub(crate) fn set_offscreen_width<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    value: f64,
+) -> Result<(), ApiError> {
+    cx.set_offscreen_canvas_width(this, enforced_u64(value));
+    Ok(())
+}
+
+pub(crate) fn offscreen_height<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<f64, ApiError> {
+    Ok(u64_to_f64(cx.offscreen_canvas_size(this).1))
+}
+
+pub(crate) fn set_offscreen_height<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    value: f64,
+) -> Result<(), ApiError> {
+    cx.set_offscreen_canvas_height(this, enforced_u64(value));
+    Ok(())
+}
+
+/// HTML's `OffscreenCanvas.getContext(contextId, options)`: `contextId` has
+/// already been validated as `OffscreenRenderingContextId`; a detached canvas
+/// throws `InvalidStateError` before returning `null` for unsupported ids.
+pub(crate) fn offscreen_get_context<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    context_id: OffscreenContextId,
+    options: Option<&crate::interfaces::CanvasRenderingContext2DSettings>,
+) -> Result<Option<Gc<'gc, OffscreenCanvasRenderingContext2d>>, ApiError> {
+    if cx.offscreen_canvas_mode(this) == OffscreenCanvasMode::Detached {
+        return Err(invalid_state("OffscreenCanvas object is detached."));
+    }
+    if context_id != OffscreenContextId::TwoD {
+        return Ok(None);
+    }
+    let context_settings = match options {
+        Some(options) => settings(options, "OffscreenCanvas")?,
+        None => CanvasSettings::default(),
+    };
+    if let Some(context) = cx.offscreen_canvas_context_2d(this) {
+        return Ok(Some(context));
+    }
+    Ok(Some(cx.create_offscreen_canvas_context_2d(
+        this,
+        context_settings,
+    )))
+}
+
+/// HTML's `OffscreenCanvas.convertToBlob(options)`: returns a pending promise
+/// settled once the shared background encoder produces the PNG/JPEG bytes.
+pub(crate) fn convert_to_blob<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    options: &crate::interfaces::ImageEncodeOptions,
+) -> Result<u64, ApiError> {
+    if cx.offscreen_canvas_mode(this) == OffscreenCanvasMode::Detached {
+        return Err(invalid_state("OffscreenCanvas object is detached."));
+    }
+    let context = cx.offscreen_canvas_context_2d(this);
+    if let Some(context) = context
+        && !with_data(cx, context, |data| data.origin_clean)
+    {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::Security,
+            message: export::TAINTED_MESSAGE.into(),
+        }));
+    }
+    let (width, height) = cx.offscreen_canvas_size(this);
+    if width == 0 || height == 0 {
+        return Err(index_size(
+            "The width or height of the OffscreenCanvas is zero.",
+        ));
+    }
+    let size = cx.offscreen_canvas_bitmap_size(this);
+    let encoding_error = || {
+        ApiError::Dom(DomException {
+            name: ExceptionName::Encoding,
+            message: "The source image could not be encoded.".into(),
+        })
+    };
+    if !canvas::is_valid_bitmap_size(size) {
+        return Err(encoding_error());
+    }
+    let bitmap = match context {
+        Some(context) => {
+            flush(cx, context, CanvasFlush::Read);
+            let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
+            with_data(cx, context, |data| {
+                export::export_bitmap(Some(data), background, size)
+            })
+        }
+        None => export::export_bitmap(None, [0; 4], size),
+    }
+    .ok_or_else(encoding_error)?;
+    let exec_context = op
+        .current_context(cx)
+        .or_else(|| cx.offscreen_canvas_execution_context(this))
+        .ok_or_else(|| invalid_state("The OffscreenCanvas has no execution context."))?;
+    let encoding = export::image_encoding(&options.r#type, options.quality);
+    Ok(cx.request_offscreen_canvas_blob(exec_context, Some(bitmap), encoding))
+}
+
+// --- CanvasRenderingContext2D & OffscreenCanvasRenderingContext2D -----------
+
+/// Shared receiver trait for 2D rendering contexts (Blink's
+/// `BaseRenderingContext2D`).
+pub(crate) trait CanvasContext<'gc>: Copy {
+    fn as_2d(self) -> CanvasContext2dRef<'gc>;
+}
+
+impl<'gc> CanvasContext<'gc> for CanvasContext2dRef<'gc> {
+    #[inline]
+    fn as_2d(self) -> CanvasContext2dRef<'gc> {
+        self
+    }
+}
+
+impl<'gc> CanvasContext<'gc> for Gc<'gc, CanvasRenderingContext2d> {
+    #[inline]
+    fn as_2d(self) -> CanvasContext2dRef<'gc> {
+        CanvasContext2dRef::Html(self)
+    }
+}
+
+impl<'gc> CanvasContext<'gc> for Gc<'gc, OffscreenCanvasRenderingContext2d> {
+    #[inline]
+    fn as_2d(self) -> CanvasContext2dRef<'gc> {
+        CanvasContext2dRef::Offscreen(self)
+    }
+}
+
+/// `CanvasRenderingContext2D.canvas`: its `<canvas>` element.
 pub(crate) fn canvas<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CanvasRenderingContext2d>,
@@ -197,12 +393,26 @@ pub(crate) fn canvas<'gc>(
     Ok(cx.canvas_context_canvas(this))
 }
 
+/// `OffscreenCanvasRenderingContext2D.canvas`: its `OffscreenCanvas`.
+pub(crate) fn offscreen_canvas<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, OffscreenCanvasRenderingContext2d>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    Ok(cx.offscreen_canvas_context_canvas(this))
+}
+
 fn with_data<'gc, R>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     f: impl FnOnce(&mut CanvasData) -> R,
 ) -> R {
-    cx.with_canvas_data(this, f)
+    cx.with_canvas_2d_data(this.as_2d(), f)
+}
+
+fn record_draw<'gc>(cx: &ApiCx<'_, 'gc>, this: CanvasContext2dRef<'gc>) {
+    if let CanvasContext2dRef::Html(context) = this {
+        cx.record_canvas_draw(cx.canvas_context_canvas(context));
+    }
 }
 
 /// Records the draw `ops` (`context::record_ops_into`): as one draw,
@@ -211,7 +421,7 @@ fn with_data<'gc, R>(
 /// are `MAX_RECORDED_OPS` (Blink's `FlushIfRecordingLimitExceeded`).
 fn record_ops<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     ops: Vec<PaintOp>,
     composited: bool,
 ) {
@@ -222,7 +432,7 @@ fn record_ops<'gc>(
 /// squeezed text's scale); nothing for none (text with no glyphs).
 fn record_ops_under<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     local: [f64; 6],
     ops: Vec<PaintOp>,
 ) {
@@ -233,33 +443,46 @@ fn record_ops_under<'gc>(
 
 fn record_ops_with<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     local: [f64; 6],
     ops: Vec<PaintOp>,
     composited: bool,
 ) {
-    let opaque = !cx.canvas_context_settings(this).alpha;
+    let opaque = !cx.canvas_2d_settings(this.as_2d()).alpha;
     let recorded = with_data(cx, this, |data| {
         context::record_ops_into(data, opaque, local, ops, composited)
     });
     let Some(count) = recorded else {
         return;
     };
-    cx.record_canvas_draw(cx.canvas_context_canvas(this));
+    record_draw(cx, this.as_2d());
     if count >= MAX_RECORDED_OPS {
         flush(cx, this, CanvasFlush::Draw);
     }
 }
 
-/// Has the frame's renderer draw what the context recorded onto its
-/// bitmap now, or send it to the thread that has the bitmap, as `flush`
-/// says (`FrameLayout::flush_canvas`): any canvas's, shown or not. Nothing
-/// without a frame.
-fn flush<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, flush: CanvasFlush) {
-    let canvas = cx.canvas_context_canvas(this);
-    let id = cx.node_id(canvas);
-    let doc_id = cx.node_id(cx.document_of(canvas));
-    cx.lend_frame_layout(Some(doc_id), |layout| layout.flush_canvas(cx, id, flush));
+/// Has the host draw what the context recorded onto its bitmap now, or send
+/// it to the raster thread, as `flush` says.
+fn flush<'gc>(cx: &ApiCx<'_, 'gc>, this: impl CanvasContext<'gc>, flush: CanvasFlush) {
+    match this.as_2d() {
+        CanvasContext2dRef::Html(context) => {
+            let canvas = cx.canvas_context_canvas(context);
+            let id = cx.node_id(canvas);
+            let doc_id = cx.node_id(cx.document_of(canvas));
+            cx.lend_frame_layout(Some(doc_id), |layout| layout.flush_canvas(cx, id, flush));
+        }
+        CanvasContext2dRef::Offscreen(context) => {
+            let settings = cx.canvas_2d_settings(CanvasContext2dRef::Offscreen(context));
+            let doc_id = cx
+                .offscreen_canvas_execution_context(cx.offscreen_canvas_context_canvas(context))
+                .and_then(|exec| cx.context_document_id(exec));
+            cx.with_canvas_2d_data(CanvasContext2dRef::Offscreen(context), |data| {
+                cx.lend_frame_layout(doc_id, |layout| {
+                    layout.flush_canvas_data(data, settings, flush);
+                });
+            });
+        }
+    }
 }
 
 /// `f` with the bitmap's pixels as script reads them, what was recorded
@@ -269,7 +492,7 @@ fn flush<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, flus
 /// ones that never came.
 fn with_read_pixels<'gc, R>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     f: impl FnOnce(&CanvasData, Option<&[u8]>) -> R,
 ) -> R {
     flush(cx, this, CanvasFlush::Read);
@@ -285,7 +508,7 @@ fn with_read_pixels<'gc, R>(
     })
 }
 
-fn record<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, op: Option<PaintOp>) {
+fn record<'gc>(cx: &ApiCx<'_, 'gc>, this: impl CanvasContext<'gc>, op: Option<PaintOp>) {
     if let Some(op) = op {
         record_ops(cx, this, vec![op], true);
     }
@@ -295,17 +518,17 @@ fn record<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, op:
 
 pub(crate) fn save<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
-    cx.save_canvas_state(this);
+    cx.save_canvas_2d_state(this.as_2d());
     Ok(())
 }
 
 pub(crate) fn restore<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
-    cx.restore_canvas_state(this);
+    cx.restore_canvas_2d_state(this.as_2d());
     Ok(())
 }
 
@@ -313,11 +536,11 @@ pub(crate) fn restore<'gc>(
 /// the bitmap cleared, the state stack emptied and the state the default.
 pub(crate) fn reset<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
     let size = with_data(cx, this, |data| data.size);
-    cx.reset_canvas_context(this, size);
-    cx.record_canvas_draw(cx.canvas_context_canvas(this));
+    cx.reset_canvas_2d_context(this.as_2d(), size);
+    record_draw(cx, this.as_2d());
     Ok(())
 }
 
@@ -325,7 +548,7 @@ pub(crate) fn reset<'gc>(
 /// memory, not on a GPU that can go).
 pub(crate) fn is_context_lost<'gc>(
     _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
+    _: impl CanvasContext<'gc>,
 ) -> Result<bool, ApiError> {
     Ok(false)
 }
@@ -334,7 +557,7 @@ pub(crate) fn is_context_lost<'gc>(
 
 pub(crate) fn scale<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
@@ -344,7 +567,7 @@ pub(crate) fn scale<'gc>(
 
 pub(crate) fn rotate<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     angle: f64,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| context::rotate(data, angle));
@@ -353,7 +576,7 @@ pub(crate) fn rotate<'gc>(
 
 pub(crate) fn translate<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
@@ -367,7 +590,7 @@ pub(crate) fn translate<'gc>(
 )]
 pub(crate) fn transform<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     a: f64,
     b: f64,
     c: f64,
@@ -387,7 +610,7 @@ pub(crate) fn transform<'gc>(
 )]
 pub(crate) fn set_transform<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     a: f64,
     b: f64,
     c: f64,
@@ -403,7 +626,7 @@ pub(crate) fn set_transform<'gc>(
 
 pub(crate) fn reset_transform<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
     with_data(cx, this, context::reset_transform_of);
     Ok(())
@@ -413,14 +636,14 @@ pub(crate) fn reset_transform<'gc>(
 
 pub(crate) fn global_alpha<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().global_alpha))
 }
 
 pub(crate) fn set_global_alpha<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| context::set_global_alpha(data, value));
@@ -429,7 +652,7 @@ pub(crate) fn set_global_alpha<'gc>(
 
 pub(crate) fn global_composite_operation<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let mode = with_data(cx, this, |data| data.state().global_composite);
     Ok(DomStr::fresh(context::composite_name(mode)))
@@ -437,7 +660,7 @@ pub(crate) fn global_composite_operation<'gc>(
 
 pub(crate) fn set_global_composite_operation<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| context::set_composite(data, value));
@@ -457,7 +680,7 @@ fn style_of(state: &CanvasDrawingState, target: CanvasStyleTarget) -> CanvasStyl
 /// pattern.
 fn style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     target: CanvasStyleTarget,
 ) -> Result<CanvasStyleRet<'gc>, ApiError> {
     let style = with_data(cx, this, |data| style_of(data.state(), target));
@@ -466,7 +689,7 @@ fn style<'gc>(
             CanvasStyleRet::String(DomStr::fresh(css::canvas::serialize_canvas_color(&color)))
         }
         CanvasStyle::Gradient | CanvasStyle::Pattern => CanvasStyleRet::Object(
-            cx.canvas_style_object(this, target)
+            cx.canvas_2d_style_object(this.as_2d(), target)
                 .expect("a gradient or pattern style's object, in its slot"),
         ),
     })
@@ -484,18 +707,21 @@ fn system_colors<'gc>(cx: &ApiCx<'_, 'gc>) -> gfx::SystemColors {
 /// black if it has none, or isn't connected. `None` for what isn't a color.
 fn parse_color<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Option<ComputedColor> {
     let system_colors = system_colors(cx);
-    let resolve_current = || {
-        let canvas = cx.canvas_context_canvas(this);
-        let inline = cx
-            .is_connected(canvas)
-            .then(|| cx.attribute_value_by_id(canvas, names::local::STYLE))
-            .flatten()
-            .map(|value| value.borrow().to_str().into_owned());
-        css::canvas::canvas_current_color(inline.as_deref(), &system_colors)
+    let resolve_current = || match this.as_2d() {
+        CanvasContext2dRef::Html(context) => {
+            let canvas = cx.canvas_context_canvas(context);
+            let inline = cx
+                .is_connected(canvas)
+                .then(|| cx.attribute_value_by_id(canvas, names::local::STYLE))
+                .flatten()
+                .map(|value| value.borrow().to_str().into_owned());
+            css::canvas::canvas_current_color(inline.as_deref(), &system_colors)
+        }
+        CanvasContext2dRef::Offscreen(_) => css::canvas::canvas_current_color(None, &system_colors),
     };
     match css::canvas::parse_canvas_color(value, &system_colors)? {
         css::canvas::CanvasColor::Color(color) => Some(color),
@@ -511,14 +737,14 @@ fn parse_color<'gc>(
 /// canvas not origin-clean from now on (Blink taints as the style is set).
 fn set_style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     target: CanvasStyleTarget,
     value: CanvasStyleParam<'_, 'gc>,
 ) {
     match value {
         CanvasStyleParam::String(value) => {
             if let Some(color) = parse_color(cx, this, value) {
-                cx.set_canvas_style(this, target, CanvasStyle::Color(color), None);
+                cx.set_canvas_2d_style(this.as_2d(), target, CanvasStyle::Color(color), None);
             }
         }
         CanvasStyleParam::Object(object) => {
@@ -531,21 +757,21 @@ fn set_style<'gc>(
                     CanvasStyle::Pattern
                 }
             };
-            cx.set_canvas_style(this, target, style, Some(object));
+            cx.set_canvas_2d_style(this.as_2d(), target, style, Some(object));
         }
     }
 }
 
 pub(crate) fn fill_style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<CanvasStyleRet<'gc>, ApiError> {
     style(cx, this, CanvasStyleTarget::Fill)
 }
 
 pub(crate) fn set_fill_style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: CanvasStyleParam<'_, 'gc>,
 ) -> Result<(), ApiError> {
     set_style(cx, this, CanvasStyleTarget::Fill, value);
@@ -554,14 +780,14 @@ pub(crate) fn set_fill_style<'gc>(
 
 pub(crate) fn stroke_style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<CanvasStyleRet<'gc>, ApiError> {
     style(cx, this, CanvasStyleTarget::Stroke)
 }
 
 pub(crate) fn set_stroke_style<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: CanvasStyleParam<'_, 'gc>,
 ) -> Result<(), ApiError> {
     set_style(cx, this, CanvasStyleTarget::Stroke, value);
@@ -575,7 +801,7 @@ pub(crate) fn set_stroke_style<'gc>(
 /// styles too (`canvas::context::paint_flags`).
 fn flags<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     target: CanvasStyleTarget,
 ) -> PaintFlags {
     let style = with_data(cx, this, |data| style_of(data.state(), target));
@@ -583,7 +809,7 @@ fn flags<'gc>(
         CanvasStyle::Color(color) => (color.to_srgb(), None),
         CanvasStyle::Gradient | CanvasStyle::Pattern => {
             let shader = match cx
-                .canvas_style_object(this, target)
+                .canvas_2d_style_object(this.as_2d(), target)
                 .expect("a gradient or pattern style's object, in its slot")
             {
                 CanvasStyleObject::Gradient(gradient) => cx
@@ -609,7 +835,7 @@ fn flags<'gc>(
 
 pub(crate) fn shadow_offset_x<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().shadow_offset.0))
 }
@@ -617,7 +843,7 @@ pub(crate) fn shadow_offset_x<'gc>(
 /// Ignored unless finite.
 pub(crate) fn set_shadow_offset_x<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| {
@@ -628,7 +854,7 @@ pub(crate) fn set_shadow_offset_x<'gc>(
 
 pub(crate) fn shadow_offset_y<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().shadow_offset.1))
 }
@@ -636,7 +862,7 @@ pub(crate) fn shadow_offset_y<'gc>(
 /// Ignored unless finite.
 pub(crate) fn set_shadow_offset_y<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| {
@@ -647,7 +873,7 @@ pub(crate) fn set_shadow_offset_y<'gc>(
 
 pub(crate) fn shadow_blur<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().shadow_blur))
 }
@@ -655,7 +881,7 @@ pub(crate) fn shadow_blur<'gc>(
 /// Ignored unless finite and not negative.
 pub(crate) fn set_shadow_blur<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| context::set_shadow_blur(data, value));
@@ -665,7 +891,7 @@ pub(crate) fn set_shadow_blur<'gc>(
 /// Serialized as `fillStyle`'s colors are.
 pub(crate) fn shadow_color<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let color = with_data(cx, this, |data| data.state().shadow_color.clone());
     Ok(DomStr::fresh(css::canvas::serialize_canvas_color(&color)))
@@ -675,7 +901,7 @@ pub(crate) fn shadow_color<'gc>(
 /// unless a color.
 pub(crate) fn set_shadow_color<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(color) = parse_color(cx, this, value) {
@@ -690,7 +916,7 @@ pub(crate) fn set_shadow_color<'gc>(
 /// in the space it is drawn in.
 pub(crate) fn create_linear_gradient<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
+    _: impl CanvasContext<'gc>,
     x0: f64,
     y0: f64,
     x1: f64,
@@ -704,7 +930,7 @@ pub(crate) fn create_linear_gradient<'gc>(
 #[expect(clippy::too_many_arguments, reason = "WebIDL's `createRadialGradient`")]
 pub(crate) fn create_radial_gradient<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
+    _: impl CanvasContext<'gc>,
     x0: f64,
     y0: f64,
     r0: f64,
@@ -725,7 +951,7 @@ pub(crate) fn create_radial_gradient<'gc>(
 /// from `startAngle` radians off the x axis.
 pub(crate) fn create_conic_gradient<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
+    _: impl CanvasContext<'gc>,
     start_angle: f64,
     x: f64,
     y: f64,
@@ -772,7 +998,7 @@ pub(crate) fn add_color_stop<'gc>(
 
 pub(crate) fn line_width<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().line_width))
 }
@@ -780,7 +1006,7 @@ pub(crate) fn line_width<'gc>(
 /// Ignored unless finite and more than 0.
 pub(crate) fn set_line_width<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     if let Some(value) = context::positive(value) {
@@ -791,7 +1017,7 @@ pub(crate) fn set_line_width<'gc>(
 
 pub(crate) fn line_cap<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let cap = with_data(cx, this, |data| data.state().line_cap);
     let name = context::LINE_CAPS
@@ -805,7 +1031,7 @@ pub(crate) fn line_cap<'gc>(
 /// attribute).
 pub(crate) fn set_line_cap<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(&(_, cap)) = context::LINE_CAPS.iter().find(|(name, _)| *name == value) {
@@ -816,7 +1042,7 @@ pub(crate) fn set_line_cap<'gc>(
 
 pub(crate) fn line_join<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let join = with_data(cx, this, |data| data.state().line_join);
     let name = context::LINE_JOINS
@@ -829,7 +1055,7 @@ pub(crate) fn line_join<'gc>(
 /// Ignored unless one of `CanvasLineJoin`'s values.
 pub(crate) fn set_line_join<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(&(_, join)) = context::LINE_JOINS.iter().find(|(name, _)| *name == value) {
@@ -840,7 +1066,7 @@ pub(crate) fn set_line_join<'gc>(
 
 pub(crate) fn miter_limit<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().miter_limit))
 }
@@ -848,7 +1074,7 @@ pub(crate) fn miter_limit<'gc>(
 /// Ignored unless finite and more than 0.
 pub(crate) fn set_miter_limit<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     if let Some(value) = context::positive(value) {
@@ -859,7 +1085,7 @@ pub(crate) fn set_miter_limit<'gc>(
 
 pub(crate) fn set_line_dash<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     segments: Vec<f64>,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| context::set_line_dash(data, segments));
@@ -869,14 +1095,14 @@ pub(crate) fn set_line_dash<'gc>(
 /// `getLineDash()`: the list `setLineDash` kept, an odd one repeated.
 pub(crate) fn get_line_dash<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<Vec<f64>, ApiError> {
     Ok(with_data(cx, this, |data| data.state().line_dash.clone()))
 }
 
 pub(crate) fn line_dash_offset<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<f64, ApiError> {
     Ok(with_data(cx, this, |data| data.state().line_dash_offset))
 }
@@ -884,7 +1110,7 @@ pub(crate) fn line_dash_offset<'gc>(
 /// Ignored unless finite.
 pub(crate) fn set_line_dash_offset<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
     if value.is_finite() {
@@ -897,7 +1123,7 @@ pub(crate) fn set_line_dash_offset<'gc>(
 
 pub(crate) fn fill_rect<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
     w: f64,
@@ -910,7 +1136,7 @@ pub(crate) fn fill_rect<'gc>(
 
 pub(crate) fn stroke_rect<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
     w: f64,
@@ -923,13 +1149,13 @@ pub(crate) fn stroke_rect<'gc>(
 
 pub(crate) fn clear_rect<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
 ) -> Result<(), ApiError> {
-    let alpha = cx.canvas_context_settings(this).alpha;
+    let alpha = cx.canvas_2d_settings(this.as_2d()).alpha;
     if let Some(op) = context::clear_rect_op(x, y, w, h, alpha) {
         record_ops(cx, this, vec![op], false);
     }
@@ -940,7 +1166,7 @@ pub(crate) fn clear_rect<'gc>(
 
 pub(crate) fn begin_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| data.path = gfx::Path::new());
     Ok(())
@@ -960,7 +1186,7 @@ fn fill_rule(rule: Option<&str>, member: &str) -> Result<FillRule, ApiError> {
 
 fn fill_with<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: gfx::Path,
     rule: FillRule,
 ) {
@@ -971,7 +1197,7 @@ fn fill_with<'gc>(
 /// `fill(fillRule)`: the current default path filled by the rule.
 pub(crate) fn fill<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     rule: Option<&str>,
 ) -> Result<(), ApiError> {
     let rule = fill_rule(rule, "fill")?;
@@ -984,7 +1210,7 @@ pub(crate) fn fill<'gc>(
 /// current transform.
 pub(crate) fn fill_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: Gc<'gc, Path2d>,
     rule: Option<&str>,
 ) -> Result<(), ApiError> {
@@ -994,14 +1220,14 @@ pub(crate) fn fill_path<'gc>(
     Ok(())
 }
 
-fn stroke_with<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CanvasRenderingContext2d>, path: gfx::Path) {
+fn stroke_with<'gc>(cx: &ApiCx<'_, 'gc>, this: impl CanvasContext<'gc>, path: gfx::Path) {
     let flags = flags(cx, this, CanvasStyleTarget::Stroke);
     record(cx, this, context::stroke_path_op(path, flags));
 }
 
 pub(crate) fn stroke<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<(), ApiError> {
     let path = with_data(cx, this, |data| data.path.clone());
     stroke_with(cx, this, path);
@@ -1011,7 +1237,7 @@ pub(crate) fn stroke<'gc>(
 /// `stroke(path)`: of the `Path2D`'s path as it is now.
 pub(crate) fn stroke_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: Gc<'gc, Path2d>,
 ) -> Result<(), ApiError> {
     let path = cx.with_path_2d(path, |path| path.clone());
@@ -1021,7 +1247,7 @@ pub(crate) fn stroke_path<'gc>(
 
 pub(crate) fn clip<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     rule: Option<&str>,
 ) -> Result<(), ApiError> {
     let rule = fill_rule(rule, "clip")?;
@@ -1035,7 +1261,7 @@ pub(crate) fn clip<'gc>(
 /// `clip(path, fillRule)`: to the `Path2D`'s path as it is now.
 pub(crate) fn clip_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: Gc<'gc, Path2d>,
     rule: Option<&str>,
 ) -> Result<(), ApiError> {
@@ -1049,7 +1275,7 @@ pub(crate) fn clip_path<'gc>(
 /// default path's fill (`canvas::context::point_in_path`).
 pub(crate) fn is_point_in_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
     rule: Option<&str>,
@@ -1063,7 +1289,7 @@ pub(crate) fn is_point_in_path<'gc>(
 /// `isPointInPath(path, x, y, fillRule)`: of the `Path2D`'s path.
 pub(crate) fn is_point_in_path_of<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: Gc<'gc, Path2d>,
     x: f64,
     y: f64,
@@ -1080,7 +1306,7 @@ pub(crate) fn is_point_in_path_of<'gc>(
 /// path's stroke (`canvas::context::point_in_stroke`).
 pub(crate) fn is_point_in_stroke<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     x: f64,
     y: f64,
 ) -> Result<bool, ApiError> {
@@ -1092,7 +1318,7 @@ pub(crate) fn is_point_in_stroke<'gc>(
 /// `isPointInStroke(path, x, y)`: of the `Path2D`'s path.
 pub(crate) fn is_point_in_stroke_of<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     path: Gc<'gc, Path2d>,
     x: f64,
     y: f64,
@@ -1113,6 +1339,12 @@ pub(crate) trait PathOwner<'gc>: Copy {
 }
 
 impl<'gc> PathOwner<'gc> for Gc<'gc, CanvasRenderingContext2d> {
+    fn with_path<R>(self, cx: &ApiCx<'_, 'gc>, f: impl FnOnce(&mut PathBuilder<'_>) -> R) -> R {
+        with_data(cx, self, |mut data| CanvasPath::with_path(&mut data, f))
+    }
+}
+
+impl<'gc> PathOwner<'gc> for Gc<'gc, OffscreenCanvasRenderingContext2d> {
     fn with_path<R>(self, cx: &ApiCx<'_, 'gc>, f: impl FnOnce(&mut PathBuilder<'_>) -> R) -> R {
         with_data(cx, self, |mut data| CanvasPath::with_path(&mut data, f))
     }
@@ -1332,7 +1564,7 @@ pub(crate) fn add_path<'gc>(
 /// one is set).
 pub(crate) fn font<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let font = with_data(cx, this, |data| {
         css::serialize_canvas_font(&data.state().font)
@@ -1386,11 +1618,12 @@ fn font_parent<'gc>(
 /// (Blink's `WillSetFont`).
 pub(crate) fn set_font<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
-    let canvas = cx.canvas_context_canvas(this);
-    if !in_frame(cx, canvas) {
+    if let CanvasContext2dRef::Html(context) = this.as_2d()
+        && !in_frame(cx, cx.canvas_context_canvas(context))
+    {
         return Ok(());
     }
     if with_data(cx, this, |data| {
@@ -1398,10 +1631,28 @@ pub(crate) fn set_font<'gc>(
     }) {
         return Ok(());
     }
-    let Some(parsed) = cx.parse_canvas_font(cx.document_of(canvas), value) else {
-        return Ok(());
+    let (parsed, parent, root_font_size) = match this.as_2d() {
+        CanvasContext2dRef::Html(context) => {
+            let canvas = cx.canvas_context_canvas(context);
+            let Some(parsed) = cx.parse_canvas_font(cx.document_of(canvas), value) else {
+                return Ok(());
+            };
+            let (parent, root_font_size) = font_parent(cx, canvas);
+            (parsed, parent, root_font_size)
+        }
+        CanvasContext2dRef::Offscreen(context) => {
+            let exec =
+                cx.offscreen_canvas_execution_context(cx.offscreen_canvas_context_canvas(context));
+            let Some(parsed) = cx.parse_canvas_font_in(exec, value) else {
+                return Ok(());
+            };
+            (
+                parsed,
+                Arc::new(css::canvas_font_parent()),
+                computed_style::ComputedStyle::initial().font.size,
+            )
+        }
     };
-    let (parent, root_font_size) = font_parent(cx, canvas);
     let font = parsed.compute(&parent, root_font_size);
     with_data(cx, this, |data| {
         let state = data.state_mut();
@@ -1428,7 +1679,7 @@ fn keyword<T: PartialEq + Copy>(
 /// enumeration's values (WebIDL's enumeration attribute: else ignored).
 fn set_keyword<'gc, T: Copy>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     table: &[(&'static str, T)],
     value: &str,
     set: impl FnOnce(&mut CanvasDrawingState, T),
@@ -1441,7 +1692,7 @@ fn set_keyword<'gc, T: Copy>(
 
 pub(crate) fn text_align<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let align = with_data(cx, this, |data| data.state().text_align);
     Ok(keyword(&text::TEXT_ALIGNS, align, "start"))
@@ -1449,7 +1700,7 @@ pub(crate) fn text_align<'gc>(
 
 pub(crate) fn set_text_align<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::TEXT_ALIGNS, value, |state, v| {
@@ -1459,7 +1710,7 @@ pub(crate) fn set_text_align<'gc>(
 
 pub(crate) fn text_baseline<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let baseline = with_data(cx, this, |data| data.state().text_baseline);
     Ok(keyword(&text::TEXT_BASELINES, baseline, "alphabetic"))
@@ -1467,7 +1718,7 @@ pub(crate) fn text_baseline<'gc>(
 
 pub(crate) fn set_text_baseline<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::TEXT_BASELINES, value, |state, v| {
@@ -1478,7 +1729,7 @@ pub(crate) fn set_text_baseline<'gc>(
 /// `direction`: as it was set, `inherit` too.
 pub(crate) fn direction<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let direction = with_data(cx, this, |data| data.state().direction);
     Ok(keyword(&text::DIRECTIONS, direction, "inherit"))
@@ -1486,7 +1737,7 @@ pub(crate) fn direction<'gc>(
 
 pub(crate) fn set_direction<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::DIRECTIONS, value, |state, v| {
@@ -1496,7 +1747,7 @@ pub(crate) fn set_direction<'gc>(
 
 pub(crate) fn letter_spacing<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let spacing = with_data(cx, this, |data| data.state().letter_spacing.clone());
     Ok(DomStr::fresh(spacing))
@@ -1506,7 +1757,7 @@ pub(crate) fn letter_spacing<'gc>(
 /// reads back in that unit.
 pub(crate) fn set_letter_spacing<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(spacing) = css::parse_canvas_spacing(value) {
@@ -1519,7 +1770,7 @@ pub(crate) fn set_letter_spacing<'gc>(
 
 pub(crate) fn word_spacing<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let spacing = with_data(cx, this, |data| data.state().word_spacing.clone());
     Ok(DomStr::fresh(spacing))
@@ -1528,7 +1779,7 @@ pub(crate) fn word_spacing<'gc>(
 /// As `letterSpacing`.
 pub(crate) fn set_word_spacing<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(spacing) = css::parse_canvas_spacing(value) {
@@ -1541,7 +1792,7 @@ pub(crate) fn set_word_spacing<'gc>(
 
 pub(crate) fn font_kerning<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let kerning = with_data(cx, this, |data| data.state().font_kerning);
     Ok(keyword(&text::FONT_KERNINGS, kerning, "auto"))
@@ -1549,7 +1800,7 @@ pub(crate) fn font_kerning<'gc>(
 
 pub(crate) fn set_font_kerning<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::FONT_KERNINGS, value, |state, v| {
@@ -1560,7 +1811,7 @@ pub(crate) fn set_font_kerning<'gc>(
 /// `fontStretch`: the font's (`font` sets it too).
 pub(crate) fn font_stretch<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let stretch = with_data(cx, this, |data| data.state().font.stretch);
     Ok(keyword(&text::FONT_STRETCHES, stretch, "normal"))
@@ -1568,7 +1819,7 @@ pub(crate) fn font_stretch<'gc>(
 
 pub(crate) fn set_font_stretch<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::FONT_STRETCHES, value, |state, v| {
@@ -1580,7 +1831,7 @@ pub(crate) fn set_font_stretch<'gc>(
 /// `normal`).
 pub(crate) fn font_variant_caps<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let caps = with_data(cx, this, |data| data.state().font.variant_caps);
     Ok(keyword(&text::FONT_VARIANT_CAPS, caps, "normal"))
@@ -1588,7 +1839,7 @@ pub(crate) fn font_variant_caps<'gc>(
 
 pub(crate) fn set_font_variant_caps<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::FONT_VARIANT_CAPS, value, |state, v| {
@@ -1598,7 +1849,7 @@ pub(crate) fn set_font_variant_caps<'gc>(
 
 pub(crate) fn text_rendering<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let rendering = with_data(cx, this, |data| data.state().text_rendering);
     Ok(keyword(&text::TEXT_RENDERINGS, rendering, "auto"))
@@ -1606,7 +1857,7 @@ pub(crate) fn text_rendering<'gc>(
 
 pub(crate) fn set_text_rendering<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     set_keyword(cx, this, &text::TEXT_RENDERINGS, value, |state, v| {
@@ -1641,7 +1892,7 @@ fn text_style(
 /// frame lays no text out.
 fn lay_out_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     text: &str,
     ink: bool,
 ) -> Option<(
@@ -1649,21 +1900,40 @@ fn lay_out_text<'gc>(
     computed_style::Direction,
     gfx::ShapedText,
 )> {
-    let canvas = cx.canvas_context_canvas(this);
-    if !in_frame(cx, canvas) {
-        return None;
+    match this.as_2d() {
+        CanvasContext2dRef::Html(context) => {
+            let canvas = cx.canvas_context_canvas(context);
+            if !in_frame(cx, canvas) {
+                return None;
+            }
+            let state = with_data(cx, this, |data| data.state().clone());
+            let direction = state.direction.unwrap_or_else(|| cx.directionality(canvas));
+            let style = text_style(&state, direction);
+            let text = text::prepare_text(text);
+            let doc_id = cx.node_id(cx.document_of(canvas));
+            let shaped = cx
+                .lend_document_layout(doc_id, |layout| {
+                    layout.shape_canvas_text(&text, &style, ink)
+                })
+                .flatten()?;
+            Some((state, direction, shaped))
+        }
+        CanvasContext2dRef::Offscreen(context) => {
+            let state = with_data(cx, this, |data| data.state().clone());
+            let direction = state.direction.unwrap_or(computed_style::Direction::Ltr);
+            let style = text_style(&state, direction);
+            let text = text::prepare_text(text);
+            let doc_id = cx
+                .offscreen_canvas_execution_context(cx.offscreen_canvas_context_canvas(context))
+                .and_then(|exec| cx.context_document_id(exec));
+            let shaped = cx
+                .lend_frame_layout(doc_id, |layout| {
+                    layout.shape_canvas_text(&text, &style, ink)
+                })
+                .flatten()?;
+            Some((state, direction, shaped))
+        }
     }
-    let state = with_data(cx, this, |data| data.state().clone());
-    let direction = state.direction.unwrap_or_else(|| cx.directionality(canvas));
-    let style = text_style(&state, direction);
-    let text = text::prepare_text(text);
-    let doc_id = cx.node_id(cx.document_of(canvas));
-    let shaped = cx
-        .lend_document_layout(doc_id, |layout| {
-            layout.shape_canvas_text(&text, &style, ink)
-        })
-        .flatten()?;
-    Some((state, direction, shaped))
 }
 
 /// `fillText` and `strokeText` (`canvas::text::text_ops`): nothing where
@@ -1671,7 +1941,7 @@ fn lay_out_text<'gc>(
 /// `maxWidth` that isn't finite or > 0.
 fn draw_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     text: &str,
     (x, y, max_width): (f64, f64, Option<f64>),
     stroke: bool,
@@ -1695,7 +1965,7 @@ fn draw_text<'gc>(
 /// `fillText(text, x, y, maxWidth)`: the text filled with `fillStyle`.
 pub(crate) fn fill_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     text: &str,
     x: f64,
     y: f64,
@@ -1709,7 +1979,7 @@ pub(crate) fn fill_text<'gc>(
 /// `strokeStyle` and the line styles.
 pub(crate) fn stroke_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     text: &str,
     x: f64,
     y: f64,
@@ -1723,7 +1993,7 @@ pub(crate) fn stroke_text<'gc>(
 /// frame shows the document, as in Blink.
 pub(crate) fn measure_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     text: &str,
 ) -> Result<Gc<'gc, dom::TextMetrics>, ApiError> {
     let values = lay_out_text(cx, this, text, true)
@@ -1781,8 +2051,34 @@ fn invalid_state(message: impl Into<String>) -> ApiError {
 /// none.
 fn source_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    source: NodeRef<'gc>,
+    source: CanvasImageSourceParam<'gc>,
 ) -> Result<Option<SourceImage>, ApiError> {
+    let source = match source {
+        CanvasImageSourceParam::Node(node) => node,
+        CanvasImageSourceParam::Offscreen(canvas) => {
+            if cx.offscreen_canvas_mode(canvas) == OffscreenCanvasMode::Detached {
+                return Err(invalid_state("OffscreenCanvas object is detached."));
+            }
+            let (width, height) = cx.offscreen_canvas_size(canvas);
+            if width == 0 || height == 0 {
+                return Err(invalid_state(image::empty_canvas_message(width == 0)));
+            }
+            let size = cx.offscreen_canvas_bitmap_size(canvas);
+            if !canvas::is_valid_bitmap_size(size) {
+                return Ok(Some(image::invalid_canvas_source(size)));
+            }
+            return Ok(Some(match cx.offscreen_canvas_context_2d(canvas) {
+                Some(context) => {
+                    flush(cx, context, CanvasFlush::Read);
+                    let background = canvas::background(cx.canvas_2d_settings(context.as_2d()));
+                    with_data(cx, context, |data| {
+                        image::canvas_source(Some(data), background, size)
+                    })
+                }
+                None => image::canvas_source(None, [0; 4], size),
+            }));
+        }
+    };
     if cx.is_img(source) {
         return match cx.image_for_canvas(source) {
             ImageForCanvas::Nothing => Ok(None),
@@ -1830,8 +2126,8 @@ fn source_image<'gc>(
 /// image another origin's isn't origin-clean after.
 fn draw_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
-    source: NodeRef<'gc>,
+    this: impl CanvasContext<'gc>,
+    source: CanvasImageSourceParam<'gc>,
     src: Option<[f64; 4]>,
     dst: ([f64; 2], Option<[f64; 2]>),
 ) -> Result<(), ApiError> {
@@ -1855,8 +2151,8 @@ fn draw_image<'gc>(
 /// `drawImage(image, dx, dy)`: the whole image at its size.
 pub(crate) fn draw_image_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
-    image: NodeRef<'gc>,
+    this: impl CanvasContext<'gc>,
+    image: CanvasImageSourceParam<'gc>,
     dx: f64,
     dy: f64,
 ) -> Result<(), ApiError> {
@@ -1867,8 +2163,8 @@ pub(crate) fn draw_image_at<'gc>(
 /// rect.
 pub(crate) fn draw_image_scaled<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
-    image: NodeRef<'gc>,
+    this: impl CanvasContext<'gc>,
+    image: CanvasImageSourceParam<'gc>,
     dx: f64,
     dy: f64,
     dw: f64,
@@ -1882,8 +2178,8 @@ pub(crate) fn draw_image_scaled<'gc>(
 #[expect(clippy::too_many_arguments, reason = "the WebIDL operation's")]
 pub(crate) fn draw_image_part<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
-    image: NodeRef<'gc>,
+    this: impl CanvasContext<'gc>,
+    image: CanvasImageSourceParam<'gc>,
     sx: f64,
     sy: f64,
     sw: f64,
@@ -1904,7 +2200,7 @@ pub(crate) fn draw_image_part<'gc>(
 
 pub(crate) fn image_smoothing_enabled<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<bool, ApiError> {
     Ok(with_data(cx, this, |data| {
         data.state().image_smoothing_enabled
@@ -1913,7 +2209,7 @@ pub(crate) fn image_smoothing_enabled<'gc>(
 
 pub(crate) fn set_image_smoothing_enabled<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: bool,
 ) -> Result<(), ApiError> {
     with_data(cx, this, |data| {
@@ -1924,7 +2220,7 @@ pub(crate) fn set_image_smoothing_enabled<'gc>(
 
 pub(crate) fn image_smoothing_quality<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let quality = with_data(cx, this, |data| data.state().image_smoothing_quality);
     Ok(DomStr::fresh(image::smoothing_quality_name(quality)))
@@ -1935,7 +2231,7 @@ pub(crate) fn image_smoothing_quality<'gc>(
 /// while smoothing is off.
 pub(crate) fn set_image_smoothing_quality<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
     if let Some(&(_, quality)) = image::SMOOTHING_QUALITIES
@@ -1955,8 +2251,8 @@ pub(crate) fn set_image_smoothing_quality<'gc>(
 /// image has nothing to draw.
 pub(crate) fn create_pattern<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
-    source: NodeRef<'gc>,
+    _: impl CanvasContext<'gc>,
+    source: CanvasImageSourceParam<'gc>,
     repetition: &str,
 ) -> Result<Option<Gc<'gc, CanvasPattern>>, ApiError> {
     let repeat = image::parse_repetition(repetition).map_err(|message| {
@@ -2017,7 +2313,7 @@ fn matrix_2d(
 /// given, the identity.
 pub(crate) fn set_transform_matrix<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     transform: &crate::interfaces::DOMMatrix2DInit,
 ) -> Result<(), ApiError> {
     let matrix = matrix_2d(transform, "CanvasRenderingContext2D")?;
@@ -2035,9 +2331,9 @@ fn color_space_name(space: PredefinedColorSpace) -> &'static str {
 /// `getContextAttributes()`: the settings it was made with.
 pub(crate) fn get_context_attributes<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<crate::interfaces::CanvasRenderingContext2DSettings, ApiError> {
-    let settings = cx.canvas_context_settings(this);
+    let settings = cx.canvas_2d_settings(this.as_2d());
     Ok(crate::interfaces::CanvasRenderingContext2DSettings {
         alpha: settings.alpha,
         colorSpace: color_space_name(settings.color_space).to_owned(),
@@ -2221,7 +2517,7 @@ pub(crate) fn image_data_color_space<'gc>(
 /// or height of 0. The color space is the settings', else the context's.
 pub(crate) fn create_image_data<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     sw: i32,
     sh: i32,
     settings: &crate::interfaces::ImageDataSettings,
@@ -2230,7 +2526,7 @@ pub(crate) fn create_image_data<'gc>(
     let (width, height) = (sw.unsigned_abs(), sh.unsigned_abs());
     check_size(width, height)?;
     let bytes = zeroed_pixels(width, height)?;
-    let space = space.unwrap_or(cx.canvas_context_settings(this).color_space);
+    let space = space.unwrap_or(cx.canvas_2d_settings(this.as_2d()).color_space);
     Ok(new_image_data(cx, (width, height), space, bytes))
 }
 
@@ -2238,7 +2534,7 @@ pub(crate) fn create_image_data<'gc>(
 /// color space.
 pub(crate) fn create_image_data_of<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CanvasRenderingContext2d>,
+    _: impl CanvasContext<'gc>,
     image_data: Gc<'gc, ImageData>,
 ) -> Result<ImageDataWithPixels<'gc>, ApiError> {
     let size = cx.image_data_size(image_data);
@@ -2255,7 +2551,7 @@ pub(crate) fn create_image_data_of<'gc>(
 /// the context's (the pixels aren't converted).
 pub(crate) fn get_image_data<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     sx: i32,
     sy: i32,
     sw: i32,
@@ -2275,7 +2571,7 @@ pub(crate) fn get_image_data<'gc>(
     }
     let (x, y, width, height) = canvas::pixels::source_rect(sx, sy, sw, sh);
     let mut bytes = zeroed_pixels(width, height)?;
-    let context_settings = cx.canvas_context_settings(this);
+    let context_settings = cx.canvas_2d_settings(this.as_2d());
     with_read_pixels(cx, this, |data, pixels| {
         canvas::pixels::read_rect(
             data,
@@ -2300,7 +2596,7 @@ pub(crate) fn get_image_data<'gc>(
 pub(crate) fn put_image_data<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     image_data: Gc<'gc, ImageData>,
     dx: i32,
     dy: i32,
@@ -2331,7 +2627,7 @@ pub(crate) fn put_image_data<'gc, O: OpFront>(
 pub(crate) fn put_image_data_part<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
-    this: Gc<'gc, CanvasRenderingContext2d>,
+    this: impl CanvasContext<'gc>,
     image_data: Gc<'gc, ImageData>,
     dx: i32,
     dy: i32,
@@ -2364,7 +2660,7 @@ pub(crate) fn put_image_data_part<'gc, O: OpFront>(
             flush(cx, this, CanvasFlush::Draw);
         }
     }
-    let settings = cx.canvas_context_settings(this);
+    let settings = cx.canvas_2d_settings(this.as_2d());
     op.with_array_bytes(cx, edge, &mut |bytes| {
         let Some(bytes) = bytes.filter(|bytes| Some(bytes.len()) == expected) else {
             detached = true;
@@ -2384,9 +2680,9 @@ pub(crate) fn put_image_data_part<'gc, O: OpFront>(
     }
     match put {
         None | Some(canvas::pixels::Put::NoMemory) => {}
-        Some(canvas::pixels::Put::Written) => cx.record_canvas_draw(cx.canvas_context_canvas(this)),
+        Some(canvas::pixels::Put::Written) => record_draw(cx, this.as_2d()),
         Some(canvas::pixels::Put::Recorded(count)) => {
-            cx.record_canvas_draw(cx.canvas_context_canvas(this));
+            record_draw(cx, this.as_2d());
             if count >= MAX_RECORDED_OPS {
                 flush(cx, this, CanvasFlush::Draw);
             }

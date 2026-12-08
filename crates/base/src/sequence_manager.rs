@@ -235,10 +235,14 @@ impl<S: Spec> State<S> {
     }
 }
 
-/// A thread's task queues: one lock and one condition for them all.
+/// A thread's task queues: one lock, one condition for the owning thread's
+/// task waits (`ready`), and a separate condition for `[Sync]` reply waiters
+/// (`replies_ready`) so concurrent `sync_wait` calls from worker threads never
+/// steal a task wakeup or miss a reply notification.
 pub struct SequenceManager<S: Spec> {
     state: Mutex<State<S>>,
     ready: Condvar,
+    replies_ready: Condvar,
 }
 
 impl<S: Spec> Default for SequenceManager<S> {
@@ -246,6 +250,7 @@ impl<S: Spec> Default for SequenceManager<S> {
         Self {
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
+            replies_ready: Condvar::new(),
         }
     }
 }
@@ -345,8 +350,9 @@ impl<S: Spec> SequenceManager<S> {
     /// Reads or changes the user's state under the queues' lock.
     pub fn with_extra<R>(&self, f: impl FnOnce(&mut S::Extra) -> R) -> R {
         let result = f(&mut self.lock().extra);
-        // A call waiting may give up on what was changed.
+        // Calls waiting in `sync_wait` may give up on what was changed.
         self.ready.notify_one();
+        self.replies_ready.notify_all();
         result
     }
 
@@ -441,7 +447,7 @@ impl<S: Spec> SequenceManager<S> {
                 return None;
             }
             state = self
-                .ready
+                .replies_ready
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
@@ -457,18 +463,25 @@ impl<S: Spec> SequenceManager<S> {
             }
             state.replies.insert(id, reply);
         }
-        self.ready.notify_one();
+        // Multiple threads (e.g. the main thread and a dedicated worker calling
+        // `BrowserFontDataService`) may `sync_wait` concurrently for distinct
+        // reply ids, so wake every reply waiter.
+        self.replies_ready.notify_all();
         Ok(())
     }
 
     /// The thread has gone: what is queued goes, and what is posted from
     /// now on fails.
     pub fn close(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        for queue in &mut state.queues {
-            queue.clear();
+        {
+            let mut state = self.lock();
+            state.closed = true;
+            for queue in &mut state.queues {
+                queue.clear();
+            }
         }
+        self.ready.notify_all();
+        self.replies_ready.notify_all();
     }
 }
 
@@ -751,5 +764,92 @@ mod tests {
         assert_eq!(manager.post_reply(1, "late"), Err(Closed));
         manager.post_with(|_| Some((Queue::A, 4, None)));
         assert!(!manager.has_task(all));
+    }
+
+    /// Concurrent `sync_wait` callers waiting for distinct reply ids all wake
+    /// when replies arrive (no missed wakeup from `notify_one`).
+    #[test]
+    fn concurrent_sync_waits_receive_their_own_replies() {
+        use std::sync::{Arc, Barrier};
+
+        let manager = Arc::new(SequenceManager::<Test>::default());
+        const WAITERS: u64 = 4;
+        for round in 0..20 {
+            let barrier = Arc::new(Barrier::new(usize::try_from(WAITERS).unwrap() + 1));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut handles = Vec::new();
+            for offset in 0..WAITERS {
+                let id = round * WAITERS + offset + 1;
+                let manager = manager.clone();
+                let barrier = barrier.clone();
+                let tx = tx.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let reply = manager.sync_wait(id, |_| false);
+                    let _ = tx.send((id, reply));
+                }));
+            }
+            drop(tx);
+            barrier.wait();
+            // Post in reverse order so a single `notify_one` waking an earlier
+            // waiter would stall the intended thread.
+            for offset in (0..WAITERS).rev() {
+                let id = round * WAITERS + offset + 1;
+                let label = match offset {
+                    0 => "r0",
+                    1 => "r1",
+                    2 => "r2",
+                    _ => "r3",
+                };
+                manager.post_reply(id, label).unwrap();
+            }
+            let mut got = Vec::new();
+            for _ in 0..WAITERS {
+                got.push(
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("sync_wait waiter must not stall"),
+                );
+            }
+            got.sort_by_key(|&(id, _)| id);
+            assert_eq!(
+                got.iter().map(|&(_, r)| r).collect::<Vec<_>>(),
+                vec![Some("r0"), Some("r1"), Some("r2"), Some("r3")]
+            );
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    /// A parked `sync_wait` on another thread cannot steal the `notify_one`
+    /// meant for the owning thread waiting in `next`.
+    #[test]
+    fn task_wakeup_is_not_stolen_by_sync_wait() {
+        use std::sync::Barrier;
+
+        let manager = Arc::new(SequenceManager::<Test>::default());
+        for round in 0..20 {
+            let barrier = Arc::new(Barrier::new(3));
+            let sync_mgr = manager.clone();
+            let sync_bar = barrier.clone();
+            let sync_thread = std::thread::spawn(move || {
+                sync_bar.wait();
+                sync_mgr.sync_wait(1000 + round, |_| false)
+            });
+            let next_mgr = manager.clone();
+            let next_bar = barrier.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let next_thread = std::thread::spawn(move || {
+                next_bar.wait();
+                let _ = tx.send(next_mgr.next(all, None));
+            });
+            barrier.wait();
+            let value = u32::try_from(round).unwrap();
+            manager.post(Queue::A, value).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(value)));
+            manager.post_reply(1000 + round, "ok").unwrap();
+            assert_eq!(sync_thread.join().unwrap(), Some("ok"));
+            next_thread.join().unwrap();
+        }
     }
 }

@@ -376,6 +376,16 @@ impl dom_api::FrameLayout for Drawing {
         });
         self.flushes.push((canvas, flush));
     }
+    fn flush_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        _flush: canvas::CanvasFlush,
+    ) {
+        data.ops.clear();
+        data.matrix = None;
+        let _ = data.pixels_mut(canvas::background(settings));
+    }
     /// Each character a glyph 10px across, of a font 8px up and 2px down
     /// (its 1em box 7 and 3) with no BASE table; its ink each glyph's
     /// box, 1 less on each side.
@@ -1481,4 +1491,255 @@ fn measure_text() {
         page.log(),
         "true / true / 30 / 14 / 14 / 1 / 9 / 0 / 8 / -0.5999999046325684 / -7 / -9 / TypeError"
     );
+}
+
+#[test]
+fn offscreen_canvas_basics_prototypes_and_get_context() {
+    let mut page = Page::new();
+    page.run(
+        "log.push(
+            error(() => OffscreenCanvas(10, 10)),
+            error(() => new OffscreenCanvas()),
+            error(() => new OffscreenCanvas(10)),
+            error(() => new OffscreenCanvas(-1, 1)),
+            error(() => new OffscreenCanvas(1, NaN)),
+            error(() => new OffscreenCanvas(Infinity, 1)),
+            error(() => new OffscreenCanvas(9007199254740992, 1)),
+            error(() => new OffscreenCanvas('400x', 1))
+        );
+        var o = new OffscreenCanvas(null, 301.999);
+        log.push(o instanceof EventTarget, o instanceof OffscreenCanvas, o.width, o.height);
+        o.width = 2147483647;
+        o.height = 9007199254740991;
+        log.push(o.width, o.height);
+        o.width = 12;
+        o.height = 8;
+        log.push(
+            error(() => { o.width = -5; }),
+            error(() => { o.height = 'foo'; })
+        );
+        var lost = 0;
+        o.oncontextlost = () => { lost += 1; };
+        o.dispatchEvent(new Event('contextlost'));
+        log.push(lost, typeof o.oncontextlost, o.oncontextrestored === null);
+        log.push(
+            error(() => o.getContext()),
+            error(() => o.getContext('')),
+            error(() => o.getContext('2D')),
+            error(() => o.getContext('3d'))
+        );
+        log.push(
+            o.getContext('webgl') === null,
+            o.getContext('webgl2') === null,
+            o.getContext('webgpu') === null,
+            o.getContext('bitmaprenderer') === null
+        );
+        var octx = o.getContext('2d', false);
+        log.push(
+            octx instanceof OffscreenCanvasRenderingContext2D,
+            !(octx instanceof CanvasRenderingContext2D),
+            Object.getPrototypeOf(octx) === OffscreenCanvasRenderingContext2D.prototype,
+            Object.getPrototypeOf(OffscreenCanvasRenderingContext2D.prototype) === Object.prototype,
+            octx.canvas === o,
+            o.getContext('2d', 123) === octx,
+            o.getContext('2d', 'test') === octx,
+            o.getContext('2d', Symbol.hasInstance) === octx,
+            o.getContext('webgl') === null
+        );
+        log.push(
+            error(() => CanvasRenderingContext2D.prototype.fillRect.call(octx, 0, 0, 1, 1)),
+            error(() => OffscreenCanvasRenderingContext2D.prototype.fillRect.call(ctx, 0, 0, 1, 1)),
+            error(() => new OffscreenCanvas(2, 2).getContext('2d', { colorSpace: 'nope' })),
+            error(() => new OffscreenCanvas(2, 2).getContext('2d', { colorType: 'nope' }))
+        );",
+    );
+    assert_eq!(
+        page.log(),
+        "TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / \
+         true / true / 0 / 301 / \
+         2147483647 / 9007199254740991 / \
+         TypeError / TypeError / \
+         1 / function / true / \
+         TypeError / TypeError / TypeError / TypeError / \
+         true / true / true / true / \
+         true / true / true / true / true / true / true / true / true / \
+         TypeError / TypeError / TypeError / TypeError"
+    );
+}
+
+#[test]
+fn offscreen_canvas_font_currentcolor_resize_and_taint() {
+    let mut page = Page::new();
+    // Without a frame: HTML canvas ignores `font`, while OffscreenCanvas resolves
+    // against 10px sans-serif and 16px root `rem`, and `currentcolor` is black.
+    page.run(
+        "var o = new OffscreenCanvas(20, 10);
+         var octx = o.getContext('2d');
+         octx.font = '2em sans-serif';
+         log.push(octx.font);
+         octx.font = '2rem serif';
+         log.push(octx.font);
+         octx.fillStyle = 'currentcolor';
+         log.push(octx.fillStyle);
+         octx.lineWidth = 7;
+         octx.save();
+         octx.lineWidth = 9;
+         o.width = 20;
+         log.push(octx.lineWidth, octx.font);
+         octx.restore();
+         log.push(octx.lineWidth);",
+    );
+    assert_eq!(
+        page.log(),
+        "20px sans-serif / 32px serif / #000000 / 1 / 10px sans-serif / 1"
+    );
+
+    with_drawing(&mut page);
+    // `measureText` works with LTR default direction, and `OffscreenCanvas` works
+    // as a `CanvasImageSource` (zero-size throws `InvalidStateError`).
+    page.run(
+        "log = [];
+         octx.font = '10px sans-serif';
+         log.push(octx.measureText('ab').width, octx.direction);
+         var zeroW = new OffscreenCanvas(0, 5);
+         var zeroH = new OffscreenCanvas(5, 0);
+         log.push(
+             error(() => ctx.drawImage(zeroW, 0, 0)),
+             error(() => octx.drawImage(zeroH, 0, 0)),
+             error(() => octx.createPattern(zeroW, 'repeat'))
+         );
+         ctx.drawImage(o, 0, 0);
+         log.push(octx.createPattern(o, 'repeat') instanceof CanvasPattern);
+         // Self-draw must not panic or re-enter CanvasData.
+         octx.drawImage(o, 1, 1);
+         log.push('self-ok');",
+    );
+    assert_eq!(
+        page.log(),
+        "20 / inherit / InvalidStateError / InvalidStateError / InvalidStateError / true / self-ok"
+    );
+}
+
+#[test]
+fn offscreen_canvas_convert_to_blob_and_detached_errors() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "var results = [];
+         var o = new OffscreenCanvas(4, 3);
+         var octx = o.getContext('2d');
+         octx.fillStyle = '#ff0000';
+         octx.fillRect(0, 0, 4, 3);
+         o.convertToBlob().then(b => results.push('png:' + b.type + ':' + b.size));
+         o.convertToBlob({ type: 'image/jpeg', quality: NaN }).then(b => results.push('jpg:' + b.type + ':' + b.size));
+         o.convertToBlob().then(() => results.push('unexpected'), e => results.push('fail:' + e.name));
+         new OffscreenCanvas(0, 4).convertToBlob().then(() => {}, e => results.push('zeroW:' + e.name));
+         new OffscreenCanvas(4, 0).convertToBlob().then(() => {}, e => results.push('zeroH:' + e.name));
+         new OffscreenCanvas(2147483647, 2147483647).convertToBlob().then(() => {}, e => results.push('big:' + e.name));
+         new OffscreenCanvas(2, 2).convertToBlob(123).then(() => {}, e => results.push('badopt:' + e.name));",
+    );
+    let encodes = page.engine.dom_mut().take_canvas_encodes();
+    assert_eq!(encodes.len(), 3);
+    assert_eq!(encodes[0].encoding, canvas::export::ImageEncoding::Png);
+    assert_eq!(
+        encodes[1].encoding,
+        canvas::export::ImageEncoding::Jpeg { quality: 92 }
+    );
+    page.engine.dom_mut().mutate(|cx| {
+        cx.canvas_encoded(encodes[0].id, Some(b"PNG!".to_vec()));
+        cx.canvas_encoded(encodes[1].id, Some(b"JPEG!!".to_vec()));
+        cx.canvas_encoded(encodes[2].id, None);
+    });
+    page.engine.run_due_tasks();
+    page.run("log = results;");
+    assert_eq!(
+        page.log(),
+        "zeroW:IndexSizeError / zeroH:IndexSizeError / big:EncodingError / badopt:TypeError / \
+         png:image/png:4 / jpg:image/jpeg:6 / fail:EncodingError"
+    );
+
+    // Also cover `convertToBlob()` when `getContext('2d')` was never called.
+    page.run(
+        "results = [];
+         new OffscreenCanvas(2, 2).convertToBlob().then(b => results.push('noctx:' + b.type + ':' + b.size));",
+    );
+    let no_ctx = page.engine.dom_mut().take_canvas_encodes();
+    assert_eq!(no_ctx.len(), 1);
+    assert_eq!(no_ctx[0].bitmap.as_ref().map(|b| b.size), Some((2, 2)));
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.canvas_encoded(no_ctx[0].id, Some(b"OK".to_vec())));
+    page.engine.run_due_tasks();
+    page.run("log = results;");
+    assert_eq!(page.log(), "noctx:image/png:2");
+
+    // Detached OffscreenCanvas checks (transfer is not yet supported, so detach
+    // via `Cx`): size becomes 0x0 and setters are no-ops.
+    let detached = page.engine.dom_mut().mutate(|cx| {
+        let win = cx.window_of(page.document.get(cx.gc)).unwrap();
+        let exec = cx.window_context(win);
+        let canvas = cx.create_offscreen_canvas(exec, 10, 12);
+        assert_eq!(cx.offscreen_canvas_size(canvas), (10, 12));
+        assert_eq!(cx.offscreen_canvas_bitmap_size(canvas), (10, 12));
+        cx.set_offscreen_canvas_width(canvas, 0);
+        cx.set_offscreen_canvas_height(canvas, 1u64 << 33);
+        assert_eq!(cx.offscreen_canvas_bitmap_size(canvas), (0, 0));
+        cx.set_offscreen_canvas_width(canvas, 1u64 << 33);
+        assert_eq!(
+            cx.offscreen_canvas_bitmap_size(canvas),
+            (u32::MAX, u32::MAX)
+        );
+        cx.set_offscreen_canvas_detached(canvas);
+        assert_eq!(cx.offscreen_canvas_size(canvas), (0, 0));
+        assert_eq!(
+            cx.offscreen_canvas_mode(canvas),
+            dom::OffscreenCanvasMode::Detached
+        );
+        cx.set_offscreen_canvas_width(canvas, 99);
+        cx.set_offscreen_canvas_height(canvas, 88);
+        assert_eq!(cx.offscreen_canvas_size(canvas), (0, 0));
+        // Worker font cache helper caches up to `MAX_CACHED_FONTS`.
+        let worker = cx.create_worker_global(
+            url::Url::parse("https://example.test/w.js").unwrap(),
+            url::Origin::new_opaque(),
+            dom::DomString::new(""),
+        );
+        let wexec = cx.worker_global_context(worker);
+        assert!(
+            cx.parse_canvas_font_in(Some(wexec), "12px sans-serif")
+                .is_some()
+        );
+        assert!(cx.parse_canvas_font_in(Some(wexec), "not-a-font").is_none());
+        elise::Persistent::new(cx.gc, canvas)
+    });
+    drop(detached);
+
+    // Tainted OffscreenCanvas rejects `convertToBlob` with `SecurityError`,
+    // taints any canvas that draws it, and becomes clean again on resize.
+    page.run(
+        "var src = document.createElement('img');
+         src.src = 'https://cross.example/taint.png';
+         var tainted = new OffscreenCanvas(4, 4);
+         var tctx = tainted.getContext('2d');",
+    );
+    image_fetched(&mut page, "https://cross.example/taint.png", (2, 2), false);
+    page.run(
+        "results = [];
+         tctx.drawImage(src, 0, 0);
+         tainted.convertToBlob().then(() => {}, e => results.push('taint:' + e.name));
+         log = [error(() => tctx.getImageData(0, 0, 1, 1))];
+         var dst = document.createElement('canvas').getContext('2d');
+         dst.drawImage(tainted, 0, 0);
+         log.push(error(() => dst.getImageData(0, 0, 1, 1)));
+         tainted.width = 4;
+         tctx.getImageData(0, 0, 1, 1);
+         log.push('clean-after-resize');",
+    );
+    page.engine.run_due_tasks();
+    assert_eq!(
+        page.log(),
+        "SecurityError / SecurityError / clean-after-resize"
+    );
+    page.run("log = results;");
+    assert_eq!(page.log(), "taint:SecurityError");
 }

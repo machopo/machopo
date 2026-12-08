@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
+use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
 use url::Url;
 
@@ -43,6 +43,9 @@ pub struct WorkerGlobalScope {
     module: Cell<bool>,
     /// Policy container referrer policy of this worker global scope.
     referrer_policy: LocalExternal<Cell<crate::ReferrerPolicy>>,
+    /// Parsed `OffscreenCanvas` 2D `font` strings cached per worker
+    /// (Blink's `CanvasFontCache`).
+    pub(crate) canvas_fonts: External<Cell<Option<Box<crate::canvas::CanvasFontCache>>>>,
     /// Its `location` and `navigator`, once asked for.
     pub(crate) location: Member<crate::Location>,
     pub(crate) navigator: Member<crate::Navigator>,
@@ -84,6 +87,7 @@ impl<'gc> Cx<'_, 'gc> {
                 name: LocalExternal::new(name),
                 module: Cell::new(false),
                 referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
+                canvas_fonts: External::new(Cell::new(None)),
                 location: None,
                 navigator: None,
                 listeners: None,

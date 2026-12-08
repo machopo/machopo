@@ -593,4 +593,17 @@ impl WorkerEngine for V8WorkerEngine {
         }
         self.module_graph_done()
     }
+
+    fn set_canvas_layout(&mut self, layout: Box<dyn dom_api::FrameLayout>) {
+        // Workers have no local root frames; slot 0 serves `lend_frame_layout(None, ...)`.
+        self.state().layouts.set(dom_api::FrameId(0), layout);
+    }
+
+    fn take_canvas_encodes(&mut self) -> Vec<dom::CanvasEncode> {
+        self.state().dom.take_canvas_encodes()
+    }
+
+    fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
+        self.state().dom.mutate(|cx| cx.canvas_encoded(id, file));
+    }
 }

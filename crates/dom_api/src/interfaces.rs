@@ -29,7 +29,8 @@ use crate::typed::{
     NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
     NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
     NodesOrStrings, NullableBody, NullableElementOrLong, NullableU32, NumberIfNumber, Numbers,
-    ObservableArray, OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
+    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContextId,
+    OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
@@ -4237,6 +4238,233 @@ crate::declare! {
             canvas::stroke_text;
         // CanvasTextDrawingStyles: the keywords' attributes `DOMString`s,
         // an invalid value ignored (WebIDL's enumerations).
+        attribute font: DomString, get = canvas::font, set = canvas::set_font;
+        attribute textAlign: DomString, get = canvas::text_align, set = canvas::set_text_align;
+        attribute textBaseline: DomString, get = canvas::text_baseline, set = canvas::set_text_baseline;
+        attribute direction: DomString, get = canvas::direction, set = canvas::set_direction;
+        attribute letterSpacing: DomString, get = canvas::letter_spacing, set = canvas::set_letter_spacing;
+        attribute fontKerning: DomString, get = canvas::font_kerning, set = canvas::set_font_kerning;
+        attribute fontStretch: DomString, get = canvas::font_stretch, set = canvas::set_font_stretch;
+        attribute fontVariantCaps: DomString, get = canvas::font_variant_caps, set = canvas::set_font_variant_caps;
+        attribute textRendering: DomString, get = canvas::text_rendering, set = canvas::set_text_rendering;
+        attribute wordSpacing: DomString, get = canvas::word_spacing, set = canvas::set_word_spacing;
+        attribute lineWidth: UnrestrictedDouble, get = canvas::line_width, set = canvas::set_line_width;
+        attribute lineCap: DomString, get = canvas::line_cap, set = canvas::set_line_cap;
+        attribute lineJoin: DomString, get = canvas::line_join, set = canvas::set_line_join;
+        attribute miterLimit: UnrestrictedDouble, get = canvas::miter_limit, set = canvas::set_miter_limit;
+        method setLineDash(segments: Doubles) = canvas::set_line_dash;
+        method getLineDash() -> Doubles = canvas::get_line_dash;
+        attribute lineDashOffset: UnrestrictedDouble,
+            get = canvas::line_dash_offset, set = canvas::set_line_dash_offset;
+        method closePath() = canvas::close_path;
+        method moveTo(x: UnrestrictedDouble, y: UnrestrictedDouble) = canvas::move_to;
+        method lineTo(x: UnrestrictedDouble, y: UnrestrictedDouble) = canvas::line_to;
+        method quadraticCurveTo(
+            cpx: UnrestrictedDouble,
+            cpy: UnrestrictedDouble,
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+        ) = canvas::quadratic_curve_to;
+        method bezierCurveTo(
+            cp1x: UnrestrictedDouble,
+            cp1y: UnrestrictedDouble,
+            cp2x: UnrestrictedDouble,
+            cp2y: UnrestrictedDouble,
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+        ) = canvas::bezier_curve_to;
+        method arcTo(
+            x1: UnrestrictedDouble,
+            y1: UnrestrictedDouble,
+            x2: UnrestrictedDouble,
+            y2: UnrestrictedDouble,
+            radius: UnrestrictedDouble,
+        ) = canvas::arc_to;
+        method rect(x: UnrestrictedDouble, y: UnrestrictedDouble, w: UnrestrictedDouble, h: UnrestrictedDouble) = canvas::rect;
+        method roundRect(
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+            w: UnrestrictedDouble,
+            h: UnrestrictedDouble,
+            radii?: RoundRectRadii,
+        ) = canvas::round_rect;
+        method arc(
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+            radius: UnrestrictedDouble,
+            startAngle: UnrestrictedDouble,
+            endAngle: UnrestrictedDouble,
+            counterclockwise?: bool,
+        ) = canvas::arc;
+        method ellipse(
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+            radiusX: UnrestrictedDouble,
+            radiusY: UnrestrictedDouble,
+            rotation: UnrestrictedDouble,
+            startAngle: UnrestrictedDouble,
+            endAngle: UnrestrictedDouble,
+            counterclockwise?: bool,
+        ) = canvas::ellipse;
+    }
+
+    // HTML's `OffscreenCanvas` (Window and Worker, JS-only): 2D context and
+    // `convertToBlob`; `transferToImageBitmap` and transfer follow separately.
+    #[exposed(Window, Worker)]
+    interface OffscreenCanvas : EventTarget [type = OffscreenCanvasObject] {
+        #[front]
+        constructor(width: EnforcedU64, height: EnforcedU64) = canvas::construct_offscreen;
+        attribute width: EnforcedU64, get = canvas::offscreen_width, set = canvas::set_offscreen_width;
+        attribute height: EnforcedU64, get = canvas::offscreen_height, set = canvas::set_offscreen_height;
+        method getContext(
+            contextId: OffscreenRenderingContextId,
+            options?: OffscreenContextOptions,
+        ) -> Option<OffscreenCanvasRenderingContext2D> = canvas::offscreen_get_context;
+        #[front]
+        method convertToBlob(options?: ImageEncodeOptions) -> PendingPromise<Blob> =
+            canvas::convert_to_blob;
+        #[front]
+        attribute oncontextlost: EventHandler, get = handlers::port_handler::<{ event_type::CONTEXTLOST }>, set = handlers::set_port_handler::<_, { event_type::CONTEXTLOST }>;
+        #[front]
+        attribute oncontextrestored: EventHandler, get = handlers::port_handler::<{ event_type::CONTEXTRESTORED }>, set = handlers::set_port_handler::<_, { event_type::CONTEXTRESTORED }>;
+    }
+
+    dictionary ImageEncodeOptions {
+        r#type: String = String::from("image/png"),
+        quality: Option<f64> = None,
+    }
+
+    // HTML's `OffscreenCanvasRenderingContext2D`: distinct interface sharing
+    // 2D drawing algorithms with `CanvasRenderingContext2D` (Blink's
+    // `BaseRenderingContext2D`).
+    #[exposed(Window, Worker)]
+    interface OffscreenCanvasRenderingContext2D [type = dom::OffscreenCanvasRenderingContext2d] {
+        attribute canvas: OffscreenCanvas, get = canvas::offscreen_canvas;
+        method getContextAttributes() -> CanvasRenderingContext2DSettings = canvas::get_context_attributes;
+        method save() = canvas::save;
+        method restore() = canvas::restore;
+        method reset() = canvas::reset;
+        method isContextLost() -> bool = canvas::is_context_lost;
+        method scale(x: UnrestrictedDouble, y: UnrestrictedDouble) = canvas::scale;
+        method rotate(angle: UnrestrictedDouble) = canvas::rotate;
+        method translate(x: UnrestrictedDouble, y: UnrestrictedDouble) = canvas::translate;
+        method transform(
+            a: UnrestrictedDouble,
+            b: UnrestrictedDouble,
+            c: UnrestrictedDouble,
+            d: UnrestrictedDouble,
+            e: UnrestrictedDouble,
+            f: UnrestrictedDouble,
+        ) = canvas::transform;
+        method setTransform(
+            a: UnrestrictedDouble,
+            b: UnrestrictedDouble,
+            c: UnrestrictedDouble,
+            d: UnrestrictedDouble,
+            e: UnrestrictedDouble,
+            f: UnrestrictedDouble,
+        ) = canvas::set_transform;
+        method setTransform(transform?: DOMMatrix2DInit) = canvas::set_transform_matrix;
+        method resetTransform() = canvas::reset_transform;
+        attribute globalAlpha: UnrestrictedDouble, get = canvas::global_alpha, set = canvas::set_global_alpha;
+        attribute globalCompositeOperation: DomString,
+            get = canvas::global_composite_operation, set = canvas::set_global_composite_operation;
+        attribute strokeStyle: CanvasStyleValue, get = canvas::stroke_style, set = canvas::set_stroke_style;
+        attribute fillStyle: CanvasStyleValue, get = canvas::fill_style, set = canvas::set_fill_style;
+        method createLinearGradient(
+            x0: f64,
+            y0: f64,
+            x1: f64,
+            y1: f64,
+        ) -> CanvasGradient = canvas::create_linear_gradient;
+        method createRadialGradient(
+            x0: f64,
+            y0: f64,
+            r0: f64,
+            x1: f64,
+            y1: f64,
+            r1: f64,
+        ) -> CanvasGradient = canvas::create_radial_gradient;
+        method createConicGradient(startAngle: f64, x: f64, y: f64) -> CanvasGradient =
+            canvas::create_conic_gradient;
+        method createPattern(image: CanvasImageSource, repetition: LegacyNullToEmptyString) -> Option<CanvasPattern> =
+            canvas::create_pattern;
+        attribute imageSmoothingEnabled: bool,
+            get = canvas::image_smoothing_enabled, set = canvas::set_image_smoothing_enabled;
+        attribute imageSmoothingQuality: DomString,
+            get = canvas::image_smoothing_quality, set = canvas::set_image_smoothing_quality;
+        attribute shadowOffsetX: UnrestrictedDouble, get = canvas::shadow_offset_x, set = canvas::set_shadow_offset_x;
+        attribute shadowOffsetY: UnrestrictedDouble, get = canvas::shadow_offset_y, set = canvas::set_shadow_offset_y;
+        attribute shadowBlur: UnrestrictedDouble, get = canvas::shadow_blur, set = canvas::set_shadow_blur;
+        attribute shadowColor: DomString, get = canvas::shadow_color, set = canvas::set_shadow_color;
+        method drawImage(image: CanvasImageSource, dx: UnrestrictedDouble, dy: UnrestrictedDouble) = canvas::draw_image_at;
+        method drawImage(
+            image: CanvasImageSource,
+            dx: UnrestrictedDouble,
+            dy: UnrestrictedDouble,
+            dw: UnrestrictedDouble,
+            dh: UnrestrictedDouble,
+        ) = canvas::draw_image_scaled;
+        method drawImage(
+            image: CanvasImageSource,
+            sx: UnrestrictedDouble,
+            sy: UnrestrictedDouble,
+            sw: UnrestrictedDouble,
+            sh: UnrestrictedDouble,
+            dx: UnrestrictedDouble,
+            dy: UnrestrictedDouble,
+            dw: UnrestrictedDouble,
+            dh: UnrestrictedDouble,
+        ) = canvas::draw_image_part;
+        method clearRect(x: UnrestrictedDouble, y: UnrestrictedDouble, w: UnrestrictedDouble, h: UnrestrictedDouble) = canvas::clear_rect;
+        method fillRect(x: UnrestrictedDouble, y: UnrestrictedDouble, w: UnrestrictedDouble, h: UnrestrictedDouble) = canvas::fill_rect;
+        method strokeRect(x: UnrestrictedDouble, y: UnrestrictedDouble, w: UnrestrictedDouble, h: UnrestrictedDouble) = canvas::stroke_rect;
+        method createImageData(sw: EnforcedI32, sh: EnforcedI32, settings?: ImageDataSettings) -> NewImageData =
+            canvas::create_image_data;
+        method createImageData(imagedata: ImageData) -> NewImageData = canvas::create_image_data_of;
+        method getImageData(
+            sx: EnforcedI32,
+            sy: EnforcedI32,
+            sw: EnforcedI32,
+            sh: EnforcedI32,
+            settings?: ImageDataSettings,
+        ) -> NewImageData = canvas::get_image_data;
+        #[front]
+        method putImageData(imagedata: ImageData, dx: EnforcedI32, dy: EnforcedI32) = canvas::put_image_data;
+        #[front]
+        method putImageData(
+            imagedata: ImageData,
+            dx: EnforcedI32,
+            dy: EnforcedI32,
+            dirtyX: EnforcedI32,
+            dirtyY: EnforcedI32,
+            dirtyWidth: EnforcedI32,
+            dirtyHeight: EnforcedI32,
+        ) = canvas::put_image_data_part;
+        method beginPath() = canvas::begin_path;
+        method fill(fillRule?: OptionalString) = canvas::fill;
+        method fill(path: Path2D, fillRule?: OptionalString) = canvas::fill_path;
+        method stroke() = canvas::stroke;
+        method stroke(path: Path2D) = canvas::stroke_path;
+        method clip(fillRule?: OptionalString) = canvas::clip;
+        method clip(path: Path2D, fillRule?: OptionalString) = canvas::clip_path;
+        method isPointInPath(x: UnrestrictedDouble, y: UnrestrictedDouble, fillRule?: OptionalString) -> bool =
+            canvas::is_point_in_path;
+        method isPointInPath(
+            path: Path2D,
+            x: UnrestrictedDouble,
+            y: UnrestrictedDouble,
+            fillRule?: OptionalString,
+        ) -> bool = canvas::is_point_in_path_of;
+        method isPointInStroke(x: UnrestrictedDouble, y: UnrestrictedDouble) -> bool =
+            canvas::is_point_in_stroke;
+        method isPointInStroke(path: Path2D, x: UnrestrictedDouble, y: UnrestrictedDouble) -> bool =
+            canvas::is_point_in_stroke_of;
+        method measureText(text: DomString) -> TextMetrics = canvas::measure_text;
+        method fillText(text: DomString, x: UnrestrictedDouble, y: UnrestrictedDouble, maxWidth?: OptionalUnrestrictedDouble) =
+            canvas::fill_text;
+        method strokeText(text: DomString, x: UnrestrictedDouble, y: UnrestrictedDouble, maxWidth?: OptionalUnrestrictedDouble) =
+            canvas::stroke_text;
         attribute font: DomString, get = canvas::font, set = canvas::set_font;
         attribute textAlign: DomString, get = canvas::text_align, set = canvas::set_text_align;
         attribute textBaseline: DomString, get = canvas::text_baseline, set = canvas::set_text_baseline;

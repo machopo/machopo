@@ -1,30 +1,53 @@
-//! The thread a canvas's `toBlob` files are encoded on, off the main
-//! thread, one for the renderer, started the first time (Blink encodes a
-//! PNG in the main thread's idle tasks and a JPEG on a worker thread:
-//! `CanvasAsyncBlobCreator`). The main thread sends each call's bitmap as
-//! it was at the call: a snapshot the canvas raster thread fills in later
-//! is waited for here, never on the main thread. The files go back to the
-//! main thread in the order the calls were made, each a task
-//! (`MainThreadTask::CanvasEncoded`), which hands it to the DOM.
+//! The thread canvases' `toBlob` and `OffscreenCanvas.convertToBlob` files are
+//! encoded on, off the main and worker threads: one lazy thread shared across
+//! the renderer process (Blink's `CanvasAsyncBlobCreator` encodes PNG in main
+//! thread idle tasks and JPEG/worker calls on `worker_pool`). Callers capture
+//! an immutable bitmap snapshot synchronously; a snapshot the canvas raster
+//! thread fills in later is waited for here, never on the caller's thread.
+//! Finished bytes are posted back to the requesting thread (`MainThreadTask::
+//! CanvasEncoded` or `WorkerTask::CanvasEncoded`).
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
 use canvas::export::{ExportBitmap, ImageEncoding};
 use dom::CanvasEncode;
 
 use crate::task_queue::MainThreadScheduler;
+use crate::worker_thread::{WorkerScheduler, WorkerTask, post_task};
 
-/// The encoder thread, once started, and the main thread's queue it posts
-/// the files to.
+enum EncodeTarget {
+    Main(Arc<MainThreadScheduler>),
+    Worker(Weak<WorkerScheduler>),
+}
+
+impl EncodeTarget {
+    fn deliver(self, id: u64, file: Option<Vec<u8>>) {
+        match self {
+            Self::Main(to_main) => to_main.post_canvas_encoded(id, file),
+            Self::Worker(to_worker) => {
+                if let Some(tasks) = to_worker.upgrade() {
+                    post_task(&tasks, WorkerTask::CanvasEncoded { id, file });
+                }
+            }
+        }
+    }
+}
+
+struct EncodeJob {
+    encode: CanvasEncode,
+    target: EncodeTarget,
+}
+
+/// The process-wide lazy encoder thread shared by the main thread and workers.
 pub(crate) struct CanvasEncoder {
     to_main: Arc<MainThreadScheduler>,
-    thread: Option<EncoderThread>,
+    thread: Mutex<Option<EncoderThread>>,
 }
 
 struct EncoderThread {
-    sender: Option<mpsc::Sender<CanvasEncode>>,
+    sender: Option<mpsc::Sender<EncodeJob>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -32,49 +55,66 @@ impl CanvasEncoder {
     pub(crate) fn new(to_main: Arc<MainThreadScheduler>) -> Self {
         Self {
             to_main,
-            thread: None,
+            thread: Mutex::new(None),
         }
     }
 
-    /// `encode` sent to the thread (started the first time); its file comes
-    /// back as a task. If the thread can't be started, the call's callback
-    /// gets null, in that task too.
-    pub(crate) fn send(&mut self, encode: CanvasEncode) {
-        let sent = match self.thread() {
-            Some(sender) => sender.send(encode).map_err(|error| error.0),
-            None => Err(encode),
+    /// Sends `encode` on behalf of the main thread (`toBlob` or main-thread
+    /// `OffscreenCanvas.convertToBlob`).
+    pub(crate) fn send(&self, encode: CanvasEncode) {
+        self.send_to(encode, EncodeTarget::Main(self.to_main.clone()));
+    }
+
+    /// Sends `encode` on behalf of a worker thread (`convertToBlob`), posting
+    /// the result back to `to_worker` if it is still alive.
+    pub(crate) fn send_to_worker(&self, encode: CanvasEncode, to_worker: Weak<WorkerScheduler>) {
+        self.send_to(encode, EncodeTarget::Worker(to_worker));
+    }
+
+    fn send_to(&self, encode: CanvasEncode, target: EncodeTarget) {
+        let job = EncodeJob { encode, target };
+        let sent = {
+            let mut guard = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+            match ensure_thread(&mut guard) {
+                Some(sender) => sender.send(job).map_err(|error| error.0),
+                None => Err(job),
+            }
         };
-        if let Err(encode) = sent {
-            self.to_main.post_canvas_encoded(encode.id, None);
+        if let Err(job) = sent {
+            job.target.deliver(job.encode.id, None);
         }
     }
+}
 
-    fn thread(&mut self) -> Option<&mpsc::Sender<CanvasEncode>> {
-        if self.thread.is_none() {
-            let (sender, receiver) = mpsc::channel();
-            let to_main = self.to_main.clone();
-            let handle = std::thread::Builder::new()
-                .name("CanvasEncoder".into())
-                .spawn(move || run(&receiver, &to_main));
-            let handle = match handle {
-                Ok(handle) => handle,
-                Err(error) => {
-                    tracing::error!(%error, "can't start the canvas encoder thread");
-                    return None;
-                }
-            };
-            self.thread = Some(EncoderThread {
-                sender: Some(sender),
-                handle: Some(handle),
-            });
-        }
-        self.thread.as_ref()?.sender.as_ref()
+fn ensure_thread(slot: &mut Option<EncoderThread>) -> Option<&mpsc::Sender<EncodeJob>> {
+    if slot.is_none() {
+        let (sender, receiver) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("CanvasEncoder".into())
+            .spawn(move || run(&receiver));
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::error!(%error, "can't start the canvas encoder thread");
+                return None;
+            }
+        };
+        *slot = Some(EncoderThread {
+            sender: Some(sender),
+            handle: Some(handle),
+        });
     }
+    slot.as_ref()?.sender.as_ref()
 }
 
 impl Drop for CanvasEncoder {
     fn drop(&mut self) {
-        let Some(mut thread) = self.thread.take() else {
+        let Some(mut thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
             return;
         };
         drop(thread.sender.take());
@@ -84,15 +124,16 @@ impl Drop for CanvasEncoder {
     }
 }
 
-fn run(receiver: &Receiver<CanvasEncode>, to_main: &MainThreadScheduler) {
-    while let Ok(encode) = receiver.recv() {
-        let _span = trace_event::trace_event!("CanvasEncoder::encode", id = encode.id);
-        let file = encode
+fn run(receiver: &Receiver<EncodeJob>) {
+    while let Ok(job) = receiver.recv() {
+        let _span = trace_event::trace_event!("CanvasEncoder::encode", id = job.encode.id);
+        let file = job
+            .encode
             .bitmap
             .as_ref()
-            .and_then(|bitmap| encode_bitmap(bitmap, encode.encoding));
-        // Dropped if the renderer is shutting down.
-        to_main.post_canvas_encoded(encode.id, file);
+            .and_then(|bitmap| encode_bitmap(bitmap, job.encode.encoding));
+        // Dropped if the requesting thread is shutting down.
+        job.target.deliver(job.encode.id, file);
     }
 }
 

@@ -12,6 +12,7 @@
 )]
 
 mod animation_frame;
+mod canvas;
 mod character_data;
 mod collection;
 mod computed_style;
@@ -849,10 +850,28 @@ impl<'d> Front for TestFront<'d> {
         Some((message, ports))
     }
 
+    fn object_if<T: elise::HeapType>(&mut self, index: usize) -> Option<Self::Node> {
+        match self.args.get(index).cloned().unwrap_or(Arg::Undefined) {
+            Arg::Node(node)
+                if std::any::TypeId::of::<T>() == std::any::TypeId::of::<dom::Node>() =>
+            {
+                Some(Taken::Node(node))
+            }
+            Arg::Object(object) => {
+                let matches = self
+                    .dom
+                    .borrow()
+                    .read(|cx| erase(object.get(cx.gc)).downcast::<T>().is_some());
+                matches.then_some(Taken::Object(object))
+            }
+            _ => None,
+        }
+    }
+
     fn is_dictionary_like(&mut self, index: usize) -> bool {
         !matches!(
             self.args.get(index).cloned().unwrap_or(Arg::Undefined),
-            Arg::Bool(_) | Arg::Str(_)
+            Arg::Bool(_) | Arg::Str(_) | Arg::Number(_)
         )
     }
 
@@ -1680,6 +1699,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::ResizeObserverEntry(entry) => entry.erase(),
         ObjectRef::ResizeObserverSize(size) => size.erase(),
         ObjectRef::CanvasRenderingContext2d(context) => context.erase(),
+        ObjectRef::OffscreenCanvasRenderingContext2d(context) => context.erase(),
         ObjectRef::CanvasGradient(gradient) => gradient.erase(),
         ObjectRef::CanvasPattern(pattern) => pattern.erase(),
         ObjectRef::ImageData(image_data) => image_data.erase(),

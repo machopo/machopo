@@ -904,8 +904,8 @@ webmessaging/postMessage_solidus_sorigin.htm
 # without workers, another origin or the `close` event; the structured
 # clone batteries over `structuredClone()`, a channel and a window (what
 # fails is platform objects machopo can't clone: `Blob`, `File`,
-# `ImageData`...); the transfer list's errors (what fails is `ImageBitmap`
-# and `OffscreenCanvas`, which machopo doesn't have). Left out:
+# `ImageData`...); the transfer list's errors (what fails is `ImageBitmap`,
+# which machopo doesn't have, and transferring `OffscreenCanvas`). Left out:
 # `postMessage_MessagePorts_sorigin.htm`, which posts to the
 # `contentWindow` it read before the iframe loaded (no `WindowProxy`).
 webmessaging/message-channels/basics.any.js
@@ -2327,6 +2327,18 @@ html/canvas/element/text/
 html/canvas/element/the-canvas-state/
 html/canvas/element/transformations/
 html/semantics/embedded-content/the-canvas-element/
+
+# OffscreenCanvas 2D: the context, host sizing, conformance, rects, state,
+# transforms and constructor tests (Window and worker). Other offscreen
+# subdirectories wait on `ImageBitmap`, `FontFace` or transfer.
+html/canvas/offscreen/canvas-context/
+html/canvas/offscreen/canvas-host/
+html/canvas/offscreen/conformance-requirements/
+html/canvas/offscreen/drawing-rectangles-to-the-canvas/
+html/canvas/offscreen/the-canvas-state/
+html/canvas/offscreen/transformations/
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.worker.js
 
 # ===== Reftests =====
 

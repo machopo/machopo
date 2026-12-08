@@ -2246,6 +2246,24 @@ pub trait WorkerEngine {
         let _ = (id, response);
         None
     }
+
+    /// Installs the worker thread's canvas helper layout (providing
+    /// `flush_canvas_data` and `shape_canvas_text` for `OffscreenCanvas` 2D).
+    fn set_canvas_layout(&mut self, layout: Box<dyn crate::FrameLayout>) {
+        let _ = layout;
+    }
+
+    /// Pending `OffscreenCanvas.convertToBlob()` encodes queued by script
+    /// since the last call, in order.
+    fn take_canvas_encodes(&mut self) -> Vec<dom::CanvasEncode> {
+        Vec::new()
+    }
+
+    /// Delivers the encoded bytes (`None` on failure) for the worker's
+    /// `convertToBlob()` call numbered `id`.
+    fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
+        let _ = (id, file);
+    }
 }
 
 /// Where a DevTools session's answers and events go, as JSON

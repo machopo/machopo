@@ -329,6 +329,18 @@ pub trait FrameLayout: Any {
         let _ = (cx, canvas, flush);
     }
 
+    /// Draws what an `OffscreenCanvas` 2D context recorded in `data` onto its
+    /// bitmap (via `CanvasRaster` on a window thread, or directly on CPU in a
+    /// worker thread). Nothing by default.
+    fn flush_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        flush: canvas::CanvasFlush,
+    ) {
+        let _ = (data, settings, flush);
+    }
+
     /// A canvas's bitmap (`canvas::export::ExportBitmap`) as an image file
     /// of `encoding`, for `toDataURL`, on this thread, its pixels waited
     /// for if another thread fills them in (Blink's `ImageEncoder`): `None`

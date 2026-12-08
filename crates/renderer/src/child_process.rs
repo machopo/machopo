@@ -37,8 +37,8 @@ pub struct ChildInit {
     /// is to ask it for them ([`SystemFontSource::Browser`]).
     pub fonts: Option<protocol::font::FontNames>,
     /// True for a worker-only renderer process that hosts no `LocalRoot` and
-    /// therefore receives no system fonts (`SystemFontSource::None`, never
-    /// falling back to local font discovery inside the sandbox).
+    /// never falls back to local font discovery inside the sandbox when the
+    /// browser supplied no `FontDataService` names (`fonts: None`).
     pub worker_only: bool,
 }
 
@@ -183,13 +183,10 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             };
             // A process of its own is killed if it doesn't end: nothing
             // stops its script from another thread.
-            let system_fonts = if worker_only {
-                SystemFontSource::None
-            } else {
-                match fonts {
-                    Some(names) => SystemFontSource::Browser(names),
-                    None => SystemFontSource::FindHere,
-                }
+            let system_fonts = match fonts {
+                Some(names) => SystemFontSource::Browser(names),
+                None if worker_only => SystemFontSource::None,
+                None => SystemFontSource::FindHere,
             };
             match spawn_renderer_main_thread(endpoints, flags, script_engine, None, system_fonts) {
                 Ok(main) => {

@@ -72,14 +72,14 @@ fn size(data: &CanvasData) -> Size {
     Size::new(width, height)
 }
 
-/// Draws `ops` onto the bitmap on this thread, the pixels made the first
-/// time.
-fn draw_here(
+/// Draws `ops` onto the bitmap on this thread using `cache`, allocating the
+/// backing pixels the first time.
+pub(crate) fn draw_here_with_cache(
     data: &mut CanvasData,
     ops: Vec<compositor_paint::PaintOp>,
     opaque: bool,
     background: [u8; 4],
-    raster: &CanvasRaster,
+    cache: &raster::RasterCache,
 ) {
     if ops.is_empty() {
         return;
@@ -93,7 +93,19 @@ fn draw_here(
         list.push(op, None);
     }
     list.finalize();
-    raster::draw_into(&list, raster.cache(), size, opaque, pixels);
+    raster::draw_into(&list, cache, size, opaque, pixels);
+}
+
+/// Draws `ops` onto the bitmap on this thread, the pixels made the first
+/// time.
+fn draw_here(
+    data: &mut CanvasData,
+    ops: Vec<compositor_paint::PaintOp>,
+    opaque: bool,
+    background: [u8; 4],
+    raster: &CanvasRaster,
+) {
+    draw_here_with_cache(data, ops, opaque, background, raster.cache());
 }
 
 #[cfg(test)]
