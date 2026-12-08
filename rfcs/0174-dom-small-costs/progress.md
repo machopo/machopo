@@ -1,6 +1,6 @@
 # RFC 0174 的進度：DOM 這一側剩下的小項
 
-開始日期：2026-12-08
+開始日期：2026-12-08；完成日期：2026-12-08（Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）。最後一次改程式的 commit 上跑過 `cargo test --workspace`（6542 個通過、0 個失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `sanity.py` 的七項；之後只改文件。merge 之前 rebase 到當時的 `main`（多了 referrer policy 的三段）：只有 `dom_js` 的 `origins` 測試的 helper 要補 `ClassicScript` 新的欄位；rebase 之後再跑一次 `cargo test --workspace`（6571 個通過、0 個失敗）、fmt、clippy、`sanity.py` 的七項，和 1b 的那幾個目錄的 WPT（527 個測試、1939 個 subtest，預期以外的只有 1b 那一節記的、改之前就 timeout 的那一個）。mutation test 的 spec 在做完時刪掉了，要看在 git 的歷史裡。
 
 ## 步驟
 
@@ -10,8 +10,8 @@
 | 1b. origin 是建文件時定下來的物件 | 完成（留） | 2026-12-08 |
 | 2. collection 的走訪 | 完成（留） | 2026-12-08 |
 | 3. `querySelector` 每個元素的成本 | 不做（量過現況：`details.md` 的「第 3 段開始時實際量的（2026-12-08）」；README 的已決定的事項 9） | |
-| 4. `input.value` 的 getter | 未開始 | |
-| 5. 字串和屬性的表示法 | 未開始 | |
+| 4. `input.value` 的 getter | 不做（量過現況：`details.md` 的「第 4 段開始時實際量的（2026-12-08）」；README 的已決定的事項 10） | |
+| 5. 字串和屬性的表示法 | 不做（README 的已決定的事項 11；數到的大小：`details.md` 的「屬性的 slot 佔多少（2026-12-08）」） | |
 
 ## 驗收
 
@@ -42,7 +42,7 @@
 - `dom` 的 `a_documents_parsed_url_follows_its_url`：沒有 URL 時沒有；設了之後各部分、origin、base URL 是它的；再設一次跟著換；解析不了的沒有、字串照留；字串是設定時的樣子、不是解析後的。
 - `dom` 的 `a_document_has_its_origin_from_its_frames_owner_or_its_source`：`origin_document` 的每條路（自己、`about:`／`javascript:` 經過 frame 的 owner 一路往上、自己的 URL、明確設的來源和來源的來源、sandbox 成 opaque 之後是自己、原本經過它的跟著變）。原本 `dom` 沒有 origin 的測試。
 
-mutation test（`mutants.toml`，8 條，全部抓到）：
+mutation test（8 條，全部抓到）：
 
 | 弄壞了什麼 | 哪個測試失敗 |
 | --- | --- |
@@ -106,7 +106,7 @@ mutation test（`mutants.toml`，8 條，全部抓到）：
 - `shell` 的 `about_blank_has_its_initiators_origin` 多一項（發起者自己讀得到它導覽過去的 `about:blank`），新增 `about_blank_has_its_initiators_origin_among_one_sites_frames`（同一個 site、不同 origin 的子 frame 在同一個 renderer 裡導覽它的兄弟）。原本只看 parent 讀不到，來源沒傳到 engine 時文件變成 opaque、一樣讀不到，分不出來。
 - 改了預期的：`dom_api` 的 `an_about_document_in_a_child_frame_is_of_its_parents_origin`（`javascript:` 的 realm 從 `Opaque` 變成 `SameAs`）。
 
-mutation test（`mutants.toml` 的 1b 那一段，34 條，全部抓到；1a 的 8 條裡有 3 條弄壞的是沿 frame 的 owner 推的那段程式，已經不存在，從 spec 拿掉，其餘 5 條照新的程式改寫後也都抓到）：
+mutation test（1b 的 34 條，全部抓到；1a 的 8 條裡有 3 條弄壞的是沿 frame 的 owner 推的那段程式，已經不存在，從 spec 拿掉，其餘 5 條照新的程式改寫後也都抓到）：
 
 | 弄壞了什麼 | 哪個測試失敗 |
 | --- | --- |
@@ -156,7 +156,7 @@ WPT（`test.py wpt`，`html/browsers/origin/`、`sandboxing/`、`the-window-obje
 - 走訪的描述（`tree_walk`）只讀這個種類比對用得到的：照名字比的（不是 `*`）才查是不是 HTML 文件，照 class 比的才查 quirks mode。
 - 每個元素都符合的種類（`*`、`children`、`document.all`）每一步不呼叫 `collection_matches`。
 
-Mutation test（`mutants.toml` 的「2:」前四條，測試是 `cargo test -p dom --test it collection`）：
+Mutation test（四條，測試是 `cargo test -p dom --test it collection`）：
 
 | 弄壞什麼 | 結果 |
 | --- | --- |
@@ -196,7 +196,7 @@ Mutation test（`mutants.toml` 的「2:」前四條，測試是 `cargo test -p d
 
 測試（`crates/dom/tests/it/collection.rs`）：`a_collection_is_found_in_one_walk`（第一個元素就走完 250 個節點、之後不再走；變動後再一次；沒有元素的只走一次；`getElementsByName` 的清單用 collection 的）、`a_collection_keeps_its_list_through_other_changes_and_back`（改無關的屬性清單還在；從最後一個開始、往回讀都不再走；`children` 只走子節點）、`a_collection_follows_its_roots_adoption`。
 
-Mutation test（`mutants.toml` 的「2:」後七條，同一個測試指令），七條都抓到：
+Mutation test（七條，同一個測試指令），七條都抓到：
 
 | 弄壞什麼 | 結果 |
 | --- | --- |

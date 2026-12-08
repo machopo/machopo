@@ -1,12 +1,16 @@
 # RFC 0174：DOM 這一側剩下的小項
 
 - 開始日期：2026-12-08
-- 狀態：🚧 已排程：2026-12-08
+- 狀態：✅ 已完成：2026-12-08（五段裡做了兩段：文件留著解析好的 URL、origin 是建文件時定下來的共用物件；collection 一次走完存成清單。`querySelector`、`input.value`、字串和屬性的表示法三段量過之後不做）
 - 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
-Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大的結構差距；剩下的是幾個各自獨立的小項，照 JS 呼叫的 API 歸戶之後才看得到：每次同源檢查都重新解析文件的 URL、live collection 的走訪、`querySelector` 每個元素的比對、`input.value` 的 getter。這份 RFC 把它們一項一段整理掉，每段先讀程式、對照 Chromium、WebKit 和 Firefox、量過再決定留不留。第 1 段做到底：文件留著解析好的 URL，origin 是建文件時定下來、可以共用的一個物件（三家的做法）。最後一段是字串和屬性的表示法（當成記憶體和結構的整理，不期待速度）。新 wrapper 建在哪個 realm（上一份 RFC 沒選的做法）重新量過，不換。
+Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大的結構差距；剩下的是幾個各自獨立的小項，照 JS 呼叫的 API 歸戶之後才看得到：每次同源檢查都重新解析文件的 URL、live collection 的走訪、`querySelector` 每個元素的比對、`input.value` 的 getter。這份 RFC 一項一段地看，每段先讀程式、對照 Chromium、WebKit 和 Firefox、量過再決定做不做、留不留。結果：
+
+- **做了、留著**：文件留著解析好的 URL，origin 是建文件時定下來、可以共用的一個物件（三家的做法）；collection 第一次被問就在一個迴圈裡走完、存成清單（Blink 的做法）。
+- **量過、不做**：`querySelector`（差距是子樹 bloom filter 上一個名字的運氣，不是多做的工）、`input.value` 的 getter（全部樣本的 0.17%，量到的兩個改法在 benchmark 上分不出來）、字串和屬性的表示法（只省記憶體，牽動整個字串型別，留到之後一次處理所有字串時再看）。
+- 新 wrapper 建在哪個 realm（上一份 RFC 沒選的做法）重新量過，不換。
 
 ## 動機
 
@@ -41,20 +45,19 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 ## 設計概要
 
-網頁看到的行為不變，除了第 1 段可能改到的邊角：文件的 origin 從「每次問的時候照 URL、frame 的 owner 和 sandbox 推出來」變成「建文件時定下來」，兩者只在之後又搬動 frame 這類情況不同（那一段開始時逐一列出）。對改程式的人：
+網頁看到的行為不變，除了第 1 段改到的邊角：文件的 origin 從「每次問的時候照 URL、frame 的 owner 和 sandbox 推出來」變成「建文件時定下來」，結果不同的七種情況列在 `progress.md` 的「1b（2026-12-08，Linux x86-64）」，都照新的（已決定的事項 6）。對改程式的人：
 
 - 文件的 URL 解析一次、留著；讀 `location` 的各個部分不再解析。
 - 文件的 origin 是一個物件：繼承別人 origin 的文件（`about:blank`、`srcdoc`、`createHTMLDocument` 的……）指到同一個；同源檢查先比是不是同一個物件，不是才比 scheme、host 和 port。sandbox 的 opaque origin、`document.domain` 都記在這個物件上，不再分散在文件的幾個欄位。
-- collection 的走訪只準備用得到的東西。
-- 其餘各段開始時才定。
+- collection 第一次被問元素或長度時走完整個、存成清單，之後是清單的索引；樹變動之後下一次問才重走。
 
 ## 詳細設計
 
-每段的現況和樣本在 `details.md`。這裡只寫每段要做什麼；設計在那一段開始時才定（「分階段」）。
+每段開始時的樣本和量測在 `details.md`。做了的兩段寫改之前的樣子和最後的設計；沒做的三段寫量到什麼、為什麼不做。
 
 ### 1. 文件的 URL 和 origin
 
-現況：文件資料只存 URL 的字串（`Cx::set_document_url` 是唯一寫入的地方）；origin 不存，每次問的時候推：
+改之前：文件資料只存 URL 的字串（`Cx::set_document_url` 是唯一寫入的地方）；origin 不存，每次問的時候推：
 
 - `Cx::origin_document`：找「origin 來自哪份文件」：sandbox 成 opaque 的是自己；有 `origin_source` 的是它（`set_origin_source` 有 12 個呼叫的地方：建 frame、`window.open`、`createHTMLDocument`、`DOMParser`、`new Document()`……）；否則 URL 是 `about:` 或 `javascript:` 而且有 frame 的 owner 的，往 owner 的文件找。為了看 scheme，每次把整個 URL 解析一次。
 - `Cx::document_origin`：對那份文件的 URL 再解析一次取 origin。
@@ -62,20 +65,20 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 - `dom_api` 的 `history::document_url`、`location::url_of`：`location` 的每個 getter 每次解析。
 - `document.domain` 存在 origin 來源的那份文件上；opaque 是文件上的一個旗標。
 
-所以現在已經有「origin 是共用的」這個概念（`origin_document` 相同就是同一個 origin），只是它是每次推出來的，而且身分是一份文件、不是一個 origin。
+所以改之前已經有「origin 是共用的」這個概念（`origin_document` 相同就是同一個 origin），只是它是每次推出來的，而且身分是一份文件、不是一個 origin。
 
-做法分兩步，兩步都做：
+做法分兩步，兩步都做了：
 
 - **1a. 文件留著解析好的 URL**：字串旁邊留一份 `url::Url`，`set_document_url` 時解析一次；`location` 的 getter、`history` 改成讀它。origin 的物件管不到 `location`，所以這一步不管 1b 怎麼做都需要。
 - **1b. origin 是一個物件**（Blink 和 WebKit 的 `SecurityOrigin`、Gecko 的 principal）：建文件時照 HTML 的「determine the origin」定下來，存在文件資料裡；繼承的直接指到同一個物件。`same_origin_domain` 變成：同一個物件 → opaque → 比 scheme、host、port 或 domain。`origin_source`、opaque 的旗標、存在來源文件上的 `document.domain`、`origin_document` 的走訪都收進這個物件，用到 `origin_document` 當身分的地方（agent cluster、V8 的 security token、cookie、worker）改成用它。
 
 1b 在速度上比 1a 多的大概量不出來（Speedometer 的情況是兩份不同的文件、同一個 origin，兩種做法最後都要比 scheme、host 和 port）；做它的理由是結構：origin 只在一個地方定、一個地方存，同源檢查不再依賴每次重新推。所以 1a 照取樣決定留不留，1b 照測試和結構（使用者 2026-12-08：希望一次根治）。
 
-物件怎麼持有（GC 的物件或別的）、建立的時機和現在每次推的結果在哪些情況不同，在這一段開始時讀完 12 個設定來源的地方再列出來定。
+最後的樣子（已決定的事項 4、5）：origin 是 heap 裡的物件 `SecurityOrigin`，文件資料指向它；`Cx::commit_document_origin` 是唯一決定的地方，每個建文件的地方把 URL、sandbox 和來源一次交給它。做了什麼、測試和量測在 `progress.md` 的「1a（2026-12-08，Linux x86-64）」和「1b（2026-12-08，Linux x86-64）」。
 
 ### 2. collection 的走訪
 
-現況：策略已經和 Blink 的 `CollectionIndexCache` 相同（記著上一個找到的，從最近的一端走）。多出來的是：
+改之前：策略和 Blink 的 `CollectionIndexCache` 相同（記著上一個找到的，從最近的一端走）。多出來的是：
 
 - 每次 `item` 或 `length` 都先建一份走訪的描述（`tree_walk`）：查 root 的文件、是不是 HTML 文件、是不是 quirks mode。多數種類的 collection（`getElementsByTagName('*')`、`children`、`forms`……）用不到後兩樣。
 - 每走一步在所有種類之間分派一次（`collection_matches`）。
@@ -83,7 +86,7 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 把走訪的樣本拆開（`details.md` 的「走訪多在哪裡」，2026-12-08 第 2 段開始時改寫）：兩邊都走 n 步；machopo 把這一遍拆成 n 次 `[i]` 各自進出（每次重建描述、比版本號、四到五次呼叫、寫回位置），Blink 是一個迴圈。只算走訪，cycle 的樣本 53 對 21、指令 179 對約 130；另外 11 個在 `NodeList`，是 `querySelectorAll` 的靜態清單，沒有可以拿掉的。
 
-做法（「已決定的事項」7）：照 Blink，第一次 `[i]` 或 `length` 就整個走完、存成陣列。失效沿用現在照版本號清快取的檢查。
+做法（「已決定的事項」7）：照 Blink，第一次 `[i]` 或 `length` 就整個走完、存成陣列。失效沿用照版本號的檢查，游標和往回走的程式拿掉了。走訪底下的 cycle 和指令各降約兩成（`progress.md` 的「2（2026-12-08，Linux x86-64）」）。
 
 ### 3. `querySelector` 每個元素的成本
 
@@ -93,11 +96,13 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 ### 4. `input.value` 的 getter
 
-小（34 對 6）。現況：每次讀都把字串登記進字串快取（`StringCache::insert`），而剛打的字本來就是新的字串。Blink 回傳的是元素上同一個 `StringImpl`，V8 的字串直接指向它的內容、不複製。這一段開始時讀過再定；可能的結論是「不值得動」。
+**不做**（已決定的事項 10）。小（34 對 6）。現況：每次讀都把字串登記進字串快取（`StringCache::insert`），而剛打的字本來就是新的字串。Blink 回傳的是元素上同一個 `StringImpl`，V8 的字串直接指向它的內容、不複製。
+
+在兩個瀏覽器上量過、做過三個丟掉不留的實驗（`details.md` 的「第 4 段開始時實際量的（2026-12-08）」）：getter 是全部樣本的 0.17%，getter 加 setter 是 79 對 104 個樣本，已經比 Chromium 少。量到的兩個改法記在「之後的可能」。
 
 ### 5. 字串和屬性的表示法
 
-放最後，當成記憶體和結構的整理。現況：一個屬性的 slot 是 48 bytes（`Attribute { name: Cell<u32>, value: RefCell<DomString> }`，`DomString` 是 `Rc<str>` 加 flags，24 bytes），三家都是 16 bytes。屬性值的共用被 id 和 name 的表、style 的 rule index、attribute selector 的位址比對、`dom_js` 的字串快取依賴。開始前要使用者先決定 `unsafe` 的規則（細的字串指標在 `unsafe` 只能在 `bindings` 和 `ipc` 的規則下做不做得到），所以這一段的設計完全留到那時候。
+**不做**（已決定的事項 11）：它牽動整個字串型別，留到之後一次處理所有字串時再看。原本排在最後，當成記憶體和結構的整理。現況：一個屬性的 slot 是 40 bytes（排程時寫 48 是算錯；2026-12-08 照同樣的欄位編一個小程式量的：`RefCell<DomString>` 32、加名稱 40。`Attribute { name: Cell<u32>, value: RefCell<DomString> }`，`DomString` 是 `Rc<str>` 加 flags，24 bytes），三家都是 16 bytes。屬性值的共用被 id 和 name 的表、style 的 rule index、attribute selector 的位址比對、`dom_js` 的字串快取依賴。slot 要到 16 bytes，字串得是一個 word 的指標、長度和旗標放在字串自己的那塊記憶體裡，標準函式庫沒有現成的，自己做要 `unsafe`（規則是只在 `bindings` 和 `ipc`）。在 Speedometer 的一頁上數到的大小在 `details.md` 的「屬性的 slot 佔多少（2026-12-08）」。
 
 ### 測試
 
@@ -110,11 +115,11 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 一項一段，照上面的順序；每段可以獨立 merge，也可以獨立還原。
 
-1. 文件的 URL 和 origin（1a：解析好的 URL；1b：origin 的物件）。
-2. collection 的走訪。
-3. `querySelector` 每個元素的成本。
-4. `input.value` 的 getter。
-5. 字串和屬性的表示法。
+1. 文件的 URL 和 origin（1a：解析好的 URL；1b：origin 的物件）：做了，留著。
+2. collection 的走訪：做了，留著。
+3. `querySelector` 每個元素的成本：量過，不做。
+4. `input.value` 的 getter：量過，不做。
+5. 字串和屬性的表示法：不做。
 
 每段的流程：讀程式和三家的做法 → 列那一段要決定的事 → 做 → 量 → 留或還原。
 
@@ -179,11 +184,22 @@ WebKit 和 Gecko：
 
 9. **第 3 段不做**：那個 suite 的差距來自 `data-id` 一個名字落在哪兩個 bit，是運氣，不是 machopo 多做了工（`details.md` 的「第 3 段開始時實際量的（2026-12-08）」）。不選加寬 filter（Gecko 的是 64 bit）：節點是 56 byte、加 header 剛好一個 64-byte 的格子，旗標的 byte 都滿了，多 4 byte 每個節點都掉到下一個大小。不選同樣 32 bit 換分法（class 和屬性名分開）：沒有量過、三家都沒有這樣做，各自的 bit 變少更容易滿。不選換 hash 到 `data-id` 跳得掉：那是對著 benchmark 調。順帶量到 class 的比對每個元素約慢 Chromium 1.7 倍，Speedometer 的取樣看不到，這份 RFC 不追，記在效能差距的文件裡。
 
+2026-12-08（第 4 段量完現況）：
+
+10. **第 4 段不做，兩個改法留在「之後的可能」**：getter 底下 32 個樣本是全部的 0.17%，不管做哪個改法，取樣三輪都分不出來，照「看得到下降才留」做完也要還原；getter 加 setter 合計已經比 Chromium 少（79 對 104）。不選只做 sanitize 的捷徑並改用每次呼叫的時間當標準：那是為這一段放寬規則。不選字串快取不帶 finalizer：死掉的項目和它們握著的文字要等表長到兩倍才清，記憶體放得晚，換到的在 benchmark 上看不到。
+
+2026-12-08（第 5 段開始前）：
+
+11. **第 5 段不做**（使用者：這會影響字串型別的處理方式，等之後想一次處理所有字串的狀況時再看）：它只省記憶體（Speedometer 的一頁上約 355 KB、每個元素約 50 bytes），要換掉 `DomString` 的表示法，整個 DOM 的字串都跟著動，而且要先定 `unsafe` 的規則。不選不用 `unsafe` 的寫法（指標指向一個小結構、裡面再指向文字）：每個字串兩次配置、讀文字多跳一層。不選用現成的 crate 或放寬 `unsafe` 的規則：留到處理所有字串時一起定。
+
 ## 待決定
 
-1. **第 5 段的 `unsafe` 規則**：到那一段再問。
+無。
 
 ## 之後的可能
 
 - paint 這一類（1381 對 1235，1.12 倍）還沒細看過。
 - `measureText` 和 `getScreenCTM` 在文字和 SVG 那一側。
+- 字串的表示法（原本的第 5 段）：`DomString` 是 `Rc<str>` 加一個 word 的旗標，握著它的地方每個多帶兩個 word，屬性的值再加一個 `RefCell` 的計數；三家的字串是一個指標。要做的話和所有字串的用法（屬性、文字節點、input 的值、回給 JS 的快取、id 和 name 的表）一起設計，並先定 `unsafe` 的規則。
+- input 的 sanitize 在沒有東西要改時回原字串、不配置（`details.md` 的「第 4 段開始時實際量的（2026-12-08）」的 E3）：三家都有這個捷徑（Blink 的 `TextFieldInputType::SanitizeValue`、WebKit 的 `sanitizeValue` 開頭先找換行，Firefox 的 `StripCRLF` 在原字串上做；讀原始碼的）。只動 `dom::Cx::sanitize` 一個函式（回傳借用或新配置的字串）。單獨量到重複讀 43 → 26 ns、設值 約 500 → 約 385 ns；Speedometer 上碰得到的約 8 個樣本。
+- 字串快取的弱 handle 不帶 finalizer、死掉的項目在表長到兩倍時掃（同一節的 E2）：新字串第一次回給 JS 約 610 → 約 310 ns，和 Chromium 相當，所有回傳字串的 getter 都受益（`finish_string` 共 60 個樣本）；拿掉 finalizer、死亡清單和 `prune`。代價是死掉的項目留得比較久，共用屬性值的表也跟著晚清；要做的話先比兩個版本的記憶體。

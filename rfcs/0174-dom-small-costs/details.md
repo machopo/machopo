@@ -139,6 +139,49 @@ machopo 的 filter 是不是比較滿（2026-12-08 查了，不是）。暫時�
 
 machopo 34 對 Chromium 6。machopo 最內層：`StringCache::insert` 8（其下 hash、`Weak` 的 drop、finalizer 的表）、`GlobalHandles::Create` 6、`StringCache::weak_of` 5、`input_value` 5、`new_from_utf8_in_callback` 3。`StringCache::insert` 在整段裡 25 個樣本，24 個來自回傳字串的 getter（`finish_string`）。
 
+#### 第 4 段開始時實際量的（2026-12-08）
+
+20 個 suite 的取樣裡 machopo 共 18586 個樣本、Chromium 20829 個；`input.value` 的 getter 底下是 32 對 6（重數的；排程時數的是 34），setter 底下是 47 對 98。getter 底下的樣本分成兩塊：`finish_string`（V8 沒有這個字串、建一個並登記進快取）26 個，`dom::Cx::input_value` 自己 8 個（其中 4 個在 sanitize 配置新字串）。Chromium 的 6 個裡看得到 `StringCache::SetReturnValueFromString`、`GlobalHandles::Create`、`ExternalOneByteString::set_resource`：它也是每個新字串建一個弱 handle 並登記，和讀原始碼的一致。
+
+在兩個瀏覽器上跑同一頁（四個 `<input>`），每個操作 20 萬次、五輪取中位數（ns；Chromium 158 沒有 PGO）：
+
+| | Chromium | machopo | 不登記快取（E1） | 快取不帶 finalizer（E2） | E2 加上 sanitize 不配置（E3） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `box.checked`（對照） | 8–14 | 8 | 9 | 8 | 8 |
+| `input.id`（對照，共用的屬性值） | 13–16 | 14 | 25 | 14 | 14 |
+| 讀沒設過值的 input | 12–15 | 80 | 82 | 80 | 29 |
+| 讀設成 `''` 之後的 input | 12 | 80 | 80 | 80 | 19 |
+| 讀 `value` 屬性的值（沒被改過） | 19–26 | 45–47 | 58 | 47 | 29 |
+| 重複讀同一個值 | 20–26 | 43 | 54 | 43 | 26 |
+| 設一個新字串 | 635–644 | 492–503 | 499 | 503 | 401 |
+| 設一個新字串、讀一次 | 934–1035 | 1109 | 584 | 811 | 676 |
+| 其中第一次讀（上兩列相減） | 約 300–400 | 約 610 | 約 85 | 約 310 | 約 275 |
+| 設新字串、讀、`trim()`、設成 `''` | 1359–1596 | 1793–1819 | 1247 | 1493 | 1263 |
+
+E1、E2、E3 是丟掉不留的實驗：
+
+- **E1**：`finish_string` 一律不登記（每次讀都複製出新的 V8 字串）。第一次讀便宜很多，但重複讀每次多約 11 ns，共用的屬性值（`id`）也一樣。登記一次約 525 ns、命中一次省約 11 ns，同一個字串要讀到近五十次才划算。
+- **E2**：快取留著，弱 handle 不帶 finalizer（`v8::Weak::new`），死掉的項目在表長到上次清完的兩倍時掃一次。第一次讀和 Chromium 相當。
+- **E3**：text 類的值沒有換行時直接回原字串，不配置（WebKit 的做法，讀原始碼的）。
+
+只做 E3（單獨量的，兩次）：讀沒設過值的 29、讀設成 `''` 之後的 19、讀 `value` 屬性的值 29、重複讀同一個值 26、設一個新字串 383–387、設新字串讀一次 959–960（第一次讀約 575）、設新字串讀 `trim()` 清空 1500–1509。
+
+第一次讀的 610 ns 花在哪（machopo，在「設新字串、讀一次」的迴圈裡取樣；getter 佔 37%，其中 `finish_string` 31%）：
+
+| | 佔整個迴圈 |
+| --- | ---: |
+| `StringCache::weak_of`（建弱 handle、finalizer 的 `Box`、登記進 rusty_v8 的 finalizer 表） | 12.5% |
+| `StringCache::insert`（含清掉死掉的項目；其中 drop 舊的 `Weak` 9.4%，裡面從 finalizer 表移除 8.2%） | 13.5% |
+| 建 V8 字串本身（含它觸發的 GC 3.1%） | 3.7% |
+
+rusty_v8 的 finalizer 表是標準函式庫的 `HashMap`（SipHash）；不帶 finalizer 的 `Weak` 不碰它（讀 fork 的 `src/handle.rs` 確認的）。
+
+讀空字串的 80 ns：`perf stat` 上每次呼叫有 3 次 pipeline resync（`bp_redirects.resync`；重複讀同一個非空的值是 0 次），取樣集中在 `input_value`、`sanitize` 和長度 0 的 `memcmp` 的三個指令上。E3 之後消失。推測是緊密迴圈裡同一個字串的引用計數一加一減、相鄰兩次呼叫的讀寫順序被猜錯；實際的頁面上兩次呼叫隔得遠，不一定會發生（這一點是推的）。
+
+### 屬性的 slot 佔多少（2026-12-08）
+
+Speedometer 的 `javascript-es6-webpack-complex` 那一頁加 100 個項目之後（兩個瀏覽器數到的一樣）：7143 個元素、14797 個屬性（6171 個元素有屬性，最多 7 個）；屬性值合計 487870 個字元，不同的值 410 個、合計 15110 個字元。slot 是 40 bytes 時合計約 592 KB（節點本身 64 bytes 一個，約 457 KB）；16 bytes 時約 237 KB，差約 355 KB，每個元素約 50 bytes。
+
 ## realm 的規則
 
 ### 上限的實驗（2026-12-08，丟掉不留）
