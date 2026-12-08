@@ -221,6 +221,14 @@ machopo 34 對 Chromium 6。machopo 最內層：`StringCache::insert` 8（其下
 - 沒有 wrapper 時一律建在**節點的 owner document 的 global**（`FindAssociatedGlobal(GetParentObject())`），和 receiver、呼叫者無關。每次回傳都比一次物件的 compartment 是不是目前的，不是就包 cross-compartment wrapper。
 - 搬到別的文件：已經有 wrapper 而且在別的 global 的留在原處並保住，不搬；沒有 wrapper 的之後建在新文件的 global。
 
+### origin 在哪裡決定（2026-12-08 讀原始碼）
+
+- **Blink**：commit 時 `DocumentLoader::CalculateOrigin` 一個地方決定：有 owner 的文件而且該繼承的，用 owner 的同一個物件（註解：這樣才連 `document.domain` 一起繼承）；否則用 browser process 給的；否則從 URL 建；最後有 sandbox 的 origin 旗標就換成 opaque。算完呼叫一次 `SecurityContext::SetSecurityOrigin`，裡面有 `CHECK`：script 跑過之後不准改變存取權。之後的例外只有 `document.open` 把指標換成呼叫者的（註解：規格沒有、只有 WebKit 和 Blink 這樣做、想拿掉，已經在一個開關後面）。`javascript:` URL 的文件沿用前一份的 origin（複製一份）。沒有 window 的文件（`createHTMLDocument` 等）共用建立它的 window 的 execution context，不另外存。
+- **WebKit**：`SecurityPolicy::determineOrigin(URL, sandbox 旗標, 來源的 origin)` 一個函式；`Document::initSecurityContext` 在建文件時先套上 frame 的 sandbox 旗標再呼叫它。通用的 setter（`setSecurityOriginPolicy`）呼叫的地方很少：`initSecurityContext` 的兩條路、`javascript:` URL 的文件設成 owner 文件的、`enforceSandboxFlags` 在之後才加上 origin 旗標時換成 opaque、QuickLook 預覽。有一句 FIXME：目標是讓 `determineOrigin()` 自己決定全部。
+- **Gecko**：principal 算好再傳進 `Document::ResetToURI`；沒傳才照 URI 和 load context 算。之後 CSP sandbox 和另一條錯誤頁的路換成 null principal（註解要求這時 window 還沒建起來）；文件拆掉時設成空的。
+
+沒有一家是幾個獨立的 setter 各自更新、結果看順序。
+
 ### 三家合起來看
 
 | | Blink | WebKit | Gecko | machopo |
