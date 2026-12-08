@@ -329,3 +329,23 @@ mutation test（`mutants-4a.toml`，`cargo test -q -p html`，16 GB 的 cgroup�
 | 全部都解碼、全部都不解碼（2 條） | 抓到（`each_text_and_value_is_decoded_once`） |
 | 沒有關的值不放棄 | 等價：值到輸入的結尾時後面沒有 `>`，下一步就放棄。原本寫的這個檢查是多的，拿掉了 |
 | 文字的下一個位置至少往前一格 | 等價：文字的第一個 byte 不是 `<`，結尾一定在它後面 |
+
+### 第 4 段之二：插入和移除時表單的步驟只走子樹一趟（2026-12-08）
+
+做了什麼（決定第 11 條的第 2 件）：`dom` 的 `form_subtree_inserted` 原本的那一趟（listed element）順便記子樹裡有沒有 option，有才呼叫 `options_inserted`（它原本自己先走一趟找 option）；子樹裡每個 listed element 最近的祖先 form 只在第一次要用時往上找一次（`reset_form_owner_under`：父節點是 form 就是它，否則父節點最近的祖先 form），那一趟走到子樹裡的 form 之後的元素照舊各自往上找。`form_subtree_removed` 的四趟（option、radio button、沒有 form 時的 listed element、有 form 時的 listed element 和 form）合成一趟，走完再做 select 的選項、radio 的群組的步驟（都只是標記，和 owner 重設的先後無關）。找文字的那一趟留著：碰到第一個文字就停，通常是第一個子節點。
+
+測試：既有的測試已經涵蓋 owner 的各種情形（下面的 mutation）；radio button 進出樹時「在別處的同一組」要重新 style 原本沒有測試守，加了 `style` 的 `form_states::indeterminate_follows_a_radio_button_elsewhere_in_the_tree`。`cargo test -p dom -p dom_api -p dom_js -p style -p html` 通過；`cargo clippy -p dom --all-targets -- -D warnings` 通過。
+
+WPT（`html/semantics/forms/`、`html/semantics/selectors/`、`dom/nodes/`、`domparsing/`，750 個測試）：只有 `parsed-document-origin` 的 `parseHTMLUnsafe` 那一個既有的非預期。
+
+mutation test（`mutants-4b.toml`，`cargo test -q -p dom -p dom_api -p dom_js -p style`，16 GB 的 cgroup）：18 條裡 16 條抓到（其中 2 條第一輪沒抓到：指令原本沒有跑 `style` 的測試，加上之後抓到 1 條，另 1 條補了上面的測試之後抓到），2 條等價、從 spec 拿掉：
+
+| 弄壞了什麼 | 結果 |
+| --- | --- |
+| 沒記子樹裡的 form；子樹裡有 form 也用父節點那邊的；父節點是 form 時沒當成它；只看父節點不往上找（4 條） | 抓到（`dom` 既有的測試） |
+| 不看 `form` 屬性；重設時沒清 parser 的旗標（2 條） | 抓到 |
+| 插入、移除時沒記 option；文字進出時沒看 option（4 條） | 抓到 |
+| 插入、移除時沒記 radio button（2 條） | 抓到（`style` 的 `form_states`；移除的那一條要新的測試） |
+| 移除時 owner 留在外面的沒重設；有元素在外面的 form 沒記；fieldset 的 disabled 快取沒清；`form` 屬性沒重看（4 條） | 抓到 |
+| 不在文件裡的移除也記 radio button | 等價：`radio_groups_changed` 自己看父節點是不是 connected |
+| replace all 中途也記移除的 option | 等價：`options_removed` 自己看是不是在 replace all 裡。原本多寫了一次這個檢查，拿掉了 |

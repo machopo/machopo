@@ -129,6 +129,34 @@ fn indeterminate() {
     assert_eq!(width(&mut page, "y"), Size::Auto);
 }
 
+/// A radio button's group is its tree's: one going out of the tree, or
+/// coming into it, below an element far from the others, styles them
+/// again (nothing else of the removal or the insertion would: they are
+/// neither its siblings nor below its parent).
+#[test]
+fn indeterminate_follows_a_radio_button_elsewhere_in_the_tree() {
+    let mut page = Page::new(
+        "<!doctype html><style>input { appearance: none } :indeterminate { width: 1px }</style>\
+         <div id=from><p id=holder><span><input type=radio name=k id=k1 checked></span></p></div>\
+         <section><div><input type=radio name=k id=k2></div></section>",
+    );
+    assert_eq!(width(&mut page, "k2"), Size::Auto);
+    // The subtree with the checked one taken out.
+    let holder = page.with("holder", |cx, holder| {
+        let root = cx.root(holder);
+        cx.remove(holder);
+        root
+    });
+    page.recalc();
+    assert_eq!(width(&mut page, "k2"), px(1.0));
+    // And put back.
+    page.with("from", |cx, from| {
+        cx.append_child(from, holder.get(cx.gc)).unwrap();
+    });
+    page.recalc();
+    assert_eq!(width(&mut page, "k2"), Size::Auto);
+}
+
 /// Radio buttons the parser's fast path makes, of their type from the
 /// start (`create_html_element_with_attributes`), are radio buttons seen:
 /// a checked one coming into their group styles the others again, in a

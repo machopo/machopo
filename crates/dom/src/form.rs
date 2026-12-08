@@ -426,10 +426,21 @@ impl<'gc> Cx<'_, 'gc> {
     /// inserted flag unset; its owner the form its `form` attribute names,
     /// if it has one and is connected, else its nearest ancestor form.
     fn reset_form_owner(&self, element: NodeRef<'gc>) {
+        self.reset_form_owner_under(element, || self.ancestor_form(element));
+    }
+
+    /// `reset_form_owner` of an `element` whose nearest ancestor form is
+    /// `ancestor`'s: what the caller has found already for a subtree's
+    /// elements, asked for only if no `form` attribute counts.
+    fn reset_form_owner_under(
+        &self,
+        element: NodeRef<'gc>,
+        ancestor: impl FnOnce() -> Option<NodeRef<'gc>>,
+    ) {
         self.set_flag(element, PARSER_INSERTED, false);
         let form = match self.form_attribute_target(element) {
             Some(named) => named,
-            None => self.ancestor_form(element),
+            None => ancestor(),
         };
         self.set_form_owner(element, form);
     }
@@ -524,15 +535,27 @@ impl<'gc> Cx<'_, 'gc> {
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
-        let (forms, fieldsets, radios) = (
+        let (forms, fieldsets, radios, selects) = (
             self.has_seen(FORMS_SEEN),
             self.has_seen(FIELDSETS_SEEN),
             self.has_seen(RADIOS_SEEN),
+            self.has_seen(SELECTS_SEEN),
         );
         let connected = self.is_connected(node);
-        let mut radio = false;
+        // The one walk of the subtree finds what the steps after it would
+        // each walk it for.
+        let (mut radio, mut option) = (false, false);
+        // The nearest form at or above `parent`, found once: the nearest
+        // ancestor form of each of the subtree's elements, until the walk
+        // has passed a form in the subtree (in tree order, an element's
+        // ancestors are before it).
+        let mut above = None;
+        let mut form_inside = false;
         self.for_each_inclusive_descendant(node, |at| {
-            if !self.is_listed(at) {
+            let kind = self.form_kind(at);
+            if kind & LISTED == 0 {
+                form_inside |= kind & FORM != 0;
+                option |= selects && self.is_option(at);
                 return;
             }
             radio |= radios && self.input_kind(at) == Some(InputKind::Radio);
@@ -545,7 +568,18 @@ impl<'gc> Cx<'_, 'gc> {
             // tree, which a default button's search found its elements in
             // without it: they, and the default button, are found again.
             if forms && !self.flag(at, PARSER_INSERTED) {
-                self.reset_form_owner(at);
+                self.reset_form_owner_under(at, || {
+                    if form_inside {
+                        return self.ancestor_form(at);
+                    }
+                    *above.get_or_insert_with(|| {
+                        if self.is_form(parent) {
+                            Some(parent)
+                        } else {
+                            self.ancestor_form(parent)
+                        }
+                    })
+                });
             } else if forms && let Some(form) = self.form_owner(at) {
                 self.form_elements_changed(form);
                 if self.is_submit_button(at) {
@@ -561,8 +595,10 @@ impl<'gc> Cx<'_, 'gc> {
         if fieldsets {
             self.fieldset_children_changed(parent, node);
         }
-        self.options_inserted(parent, node);
-        if self.has_seen(SELECTS_SEEN) && self.has_text(node) {
+        if option {
+            self.options_inserted(parent, node);
+        }
+        if selects && self.has_text(node) {
             self.option_text_changed(parent);
         }
         // Radio buttons came into the tree's groups.
@@ -610,58 +646,59 @@ impl<'gc> Cx<'_, 'gc> {
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
         }
-        let fieldsets = self.has_seen(FIELDSETS_SEEN);
+        let (forms_seen, fieldsets, selects) = (
+            self.has_seen(FORMS_SEEN),
+            self.has_seen(FIELDSETS_SEEN),
+            self.has_seen(SELECTS_SEEN),
+        );
+        // Radio buttons leave a tree's groups only out of a document.
+        let radios = self.has_seen(RADIOS_SEEN) && was_connected;
         if fieldsets {
             self.fieldset_children_changed(parent, node);
         }
-        self.options_removed(parent, node);
-        if self.has_seen(SELECTS_SEEN) && self.has_text(node) {
-            self.option_text_changed(parent);
-        }
-        // Radio buttons left the tree's groups.
-        if self.has_seen(RADIOS_SEEN) && was_connected {
-            let mut radio = false;
-            self.for_each_inclusive_descendant(node, |at| {
-                radio |= self.input_kind(at) == Some(InputKind::Radio);
-            });
-            if radio {
-                self.radio_groups_changed(parent);
-            }
-        }
-        if !self.has_seen(FORMS_SEEN) {
-            if fieldsets {
-                self.for_each_inclusive_descendant(node, |at| {
-                    if self.is_listed(at) {
-                        self.ancestor_disabled_changed(at);
-                    }
-                });
-            }
-            return;
-        }
+        // The one walk of the subtree finds what the steps after it would
+        // each walk it for.
+        let (mut radio, mut option) = (false, false);
         let mut forms = Vec::new();
         self.for_each_inclusive_descendant(node, |at| {
             let kind = self.form_kind(at);
-            if kind & LISTED != 0 && fieldsets {
-                self.ancestor_disabled_changed(at);
-            }
             if kind & LISTED != 0 {
+                radio |= radios && self.input_kind(at) == Some(InputKind::Radio);
+                if fieldsets {
+                    self.ancestor_disabled_changed(at);
+                }
                 // Its owner left behind. (One whose `form` attribute no
                 // longer counts, out of the document, is reset with the
                 // others below.)
-                if self
-                    .form_owner(at)
-                    .is_some_and(|owner| !self.is_within(owner, node))
+                if forms_seen
+                    && self
+                        .form_owner(at)
+                        .is_some_and(|owner| !self.is_within(owner, node))
                 {
                     self.reset_form_owner(at);
                 }
-            } else if kind & FORM != 0
-                && self
-                    .association(at)
-                    .is_some_and(|association| association.outside.get())
-            {
-                forms.push(at);
+            } else if kind & FORM != 0 {
+                if forms_seen
+                    && self
+                        .association(at)
+                        .is_some_and(|association| association.outside.get())
+                {
+                    forms.push(at);
+                }
+            } else {
+                option |= selects && self.is_option(at);
             }
         });
+        if option {
+            self.options_removed(parent, node);
+        }
+        if selects && self.has_text(node) {
+            self.option_text_changed(parent);
+        }
+        // Radio buttons left the tree's groups.
+        if radio {
+            self.radio_groups_changed(parent);
+        }
         // The elements outside whose owner is a form removed: no longer in
         // its tree.
         if !forms.is_empty() {
@@ -678,7 +715,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.reset_form_owner(element);
             }
         }
-        if was_connected {
+        if forms_seen && was_connected {
             self.reset_attributed();
         }
     }
