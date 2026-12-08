@@ -644,6 +644,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             kind: BeginNavigationKind::To {
                 url: a_server.url("/after"),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -664,6 +665,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             kind: BeginNavigationKind::To {
                 url: a_server.url("/after"),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,

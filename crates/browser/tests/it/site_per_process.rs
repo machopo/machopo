@@ -394,6 +394,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             kind: BeginNavigationKind::To {
                 url: srv.url("/other"),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -419,6 +420,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             noopener: false,
             noreferrer: false,
             referrer_policy: Default::default(),
+            post_data: None,
         },
         RendererHostMsg::OpenStorageArea {
             frame: main_token,
@@ -2330,6 +2332,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             kind: BeginNavigationKind::To {
                 url: nope_url.clone(),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -2418,6 +2421,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             kind: BeginNavigationKind::To {
                 url: two_b_url.clone(),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -3759,6 +3763,7 @@ fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
             kind: protocol::renderer::BeginNavigationKind::To {
                 url: b_url.clone(),
                 replace: false,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,

@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Form submission scenario</title>
+<form id="f" action="form-submit-result.html" method="get">
+  <input id="q" name="q" value="hello">
+  <button id="go" type="submit" name="btn" value="ok">Go</button>
+</form>
+<p id="status">ready</p>
+<script>
+  document.getElementById("f").addEventListener("submit", (e) => {
+    const fd = new FormData(e.target, e.submitter);
+    document.getElementById("status").textContent =
+      `submitting:${e.submitter ? e.submitter.id : "null"}:${fd.get("q")}`;
+  });
+</script>

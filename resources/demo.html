@@ -438,6 +438,33 @@
           `the list box is ${rows} rows high.`;
       })();
     </script>
+    <div class="script form-demo" id="form-submit-demo">
+      <p>Form submission and <code>FormData</code>: press Enter in the text field or click a
+         submit button to inspect the trusted <code>SubmitEvent</code>, its <code>submitter</code>,
+         and the constructed <code>FormData</code> payload.</p>
+      <form id="demo-submit-form" action="#submitted">
+        <p><label for="submit-name">Name:</label>
+           <input id="submit-name" name="name" value="machopo">
+           <button type="submit" id="submit-get" name="via" value="get" formmethod="get">Preview GET</button>
+           <button type="submit" id="submit-post" name="via" value="post" formmethod="post"
+                   formenctype="text/plain">Preview POST</button></p>
+      </form>
+      <p id="submit-note">Not submitted yet.</p>
+    </div>
+    <script>
+      (() => {
+        const form = document.getElementById("demo-submit-form");
+        const note = document.getElementById("submit-note");
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const sub = event.submitter;
+          const fd = new FormData(form, sub);
+          const method = (sub && sub.getAttribute("formmethod")) || form.method;
+          const query = new URLSearchParams(fd).toString();
+          note.textContent = `Submitted (${method.toUpperCase()}) via ${sub ? sub.id : "none"}: ${query}`;
+        });
+      })();
+    </script>
     <p class="layer-note">The boxes below scroll with the wheel. Each is a layer of its own:
        scrolling moves its tiles and paints nothing again. The compositor scrolls the first one
        itself, so it keeps scrolling while the page is busy ("Busy for 3 seconds"). The green

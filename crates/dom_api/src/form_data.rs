@@ -676,27 +676,21 @@ pub(crate) fn serialize_urlencoded(
         let enc_name = dom::encoding::encode_html(out_encoding, &norm_name);
         push_urlencoded_bytes(&mut out, &enc_name);
         out.push('=');
-        match value {
-            SerializedValue::String(text) => {
-                let norm_val = normalize_newlines_crlf(text);
-                let enc_val = dom::encoding::encode_html(out_encoding, &norm_val);
-                push_urlencoded_bytes(&mut out, &enc_val);
-            }
-            SerializedValue::File { name: filename, .. } => {
-                let enc_val = dom::encoding::encode_html(out_encoding, filename);
-                push_urlencoded_bytes(&mut out, &enc_val);
-            }
-        }
+        // HTML "converting an entry list to a list of name-value pairs": replace
+        // a `File` with its name and normalize lone CR/LF to CRLF before encoding.
+        let raw_val = match value {
+            SerializedValue::String(text) => text.as_str(),
+            SerializedValue::File { name: filename, .. } => filename.as_str(),
+        };
+        let norm_val = normalize_newlines_crlf(raw_val);
+        let enc_val = dom::encoding::encode_html(out_encoding, &norm_val);
+        push_urlencoded_bytes(&mut out, &enc_val);
     }
     out
 }
 
 /// HTML's `text/plain` encoding algorithm
 /// (https://html.spec.whatwg.org/#text/plain-encoding-algorithm).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by unit tests now and form submission next")
-)]
 pub(crate) fn serialize_text_plain(
     entries: &[(String, SerializedValue)],
     encoding: &'static Encoding,
@@ -706,10 +700,11 @@ pub(crate) fn serialize_text_plain(
     for (name, value) in entries {
         text.push_str(&normalize_newlines_crlf(name));
         text.push('=');
-        match value {
-            SerializedValue::String(s) => text.push_str(&normalize_newlines_crlf(s)),
-            SerializedValue::File { name: filename, .. } => text.push_str(filename),
-        }
+        let raw_val = match value {
+            SerializedValue::String(s) => s.as_str(),
+            SerializedValue::File { name: filename, .. } => filename.as_str(),
+        };
+        text.push_str(&normalize_newlines_crlf(raw_val));
         text.push_str("\r\n");
     }
     dom::encoding::encode_html(out_encoding, &text).into_owned()
@@ -1262,7 +1257,7 @@ mod tests {
                 (
                     "f".to_owned(),
                     SerializedValue::File {
-                        name: "doc.txt".to_owned(),
+                        name: "doc\n1\r2\n\r3.txt".to_owned(),
                         content_type: "text/plain".to_owned(),
                         bytes: b"ignored".to_vec(),
                     },
@@ -1270,7 +1265,19 @@ mod tests {
             ],
             encoding_rs::UTF_8,
         );
-        assert_eq!(plain, b"k=a\r\nb\r\nf=doc.txt\r\n");
+        assert_eq!(plain, b"k=a\r\nb\r\nf=doc\r\n1\r\n2\r\n\r\n3.txt\r\n");
+        let file_url = serialize_urlencoded(
+            &[(
+                "a".to_owned(),
+                SerializedValue::File {
+                    name: "b\nc\rd\n\re".to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    bytes: b"ignored".to_vec(),
+                },
+            )],
+            encoding_rs::UTF_8,
+        );
+        assert_eq!(file_url, "a=b%0D%0Ac%0D%0Ad%0D%0A%0D%0Ae");
     }
 
     #[test]

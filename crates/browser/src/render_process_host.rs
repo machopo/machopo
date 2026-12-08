@@ -2316,6 +2316,12 @@ pub(crate) struct CommittedDocument {
     /// Request referrer policy used on the final hop (stored in session history
     /// for reloads and back/forward traversals).
     pub(crate) request_referrer_policy: protocol::network::ReferrerPolicy,
+    /// Whether the final committed HTTP load used `POST`.
+    pub(crate) is_post: bool,
+    /// Serialized `POST` body for session-history replay when `is_post`.
+    pub(crate) post_data: Option<protocol::network::PostData>,
+    /// Serialized initiator origin paired with `post_data`.
+    pub(crate) post_initiator: Option<String>,
 }
 
 impl CommittedDocument {
@@ -2334,6 +2340,9 @@ impl CommittedDocument {
             origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
             referrer: String::new(),
             request_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            is_post: false,
+            post_data: None,
+            post_initiator: None,
         }
     }
 

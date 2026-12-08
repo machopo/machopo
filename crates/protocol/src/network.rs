@@ -178,6 +178,73 @@ pub struct TrustedParams {
 /// referrer cap.
 pub const MAX_REFERRER_URL: usize = 64 * 1024;
 
+/// Maximum byte length of an HTML form `POST` body accepted over IPC
+/// (aligned with `MAX_RESIZABLE_ARRAY_BUFFER_BYTES`).
+pub const MAX_FORM_POST_BODY_BYTES: usize = 64 << 20;
+
+/// Maximum byte length of an HTML form `POST` `Content-Type` header accepted
+/// over IPC.
+pub const MAX_FORM_POST_CONTENT_TYPE_BYTES: usize = 256;
+
+/// Serialized HTML `<form method="post">` entity body carried across IPC
+/// (`BeginNavigationKind::To`, `RendererHostMsg::CreateNewWindow`) and stored
+/// on `FrameNavigationEntry` for reload / back-forward replay (Chromium's
+/// `network::ResourceRequestBody` + `content_type` single-buffer equivalent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostData {
+    pub content_type: String,
+    pub body: BigBuffer,
+}
+
+impl PostData {
+    /// Validates `content_type` and `body` size from an untrusted renderer:
+    /// rejects oversized bodies/headers, control characters, and any MIME type
+    /// outside the three HTML form submission encodings.
+    pub fn check(&self) -> bool {
+        self.check_with_limit(MAX_FORM_POST_BODY_BYTES)
+    }
+
+    fn check_with_limit(&self, max_body_bytes: usize) -> bool {
+        if self.body.len() > max_body_bytes
+            || self.content_type.len() > MAX_FORM_POST_CONTENT_TYPE_BYTES
+            || !self
+                .content_type
+                .bytes()
+                .all(|b| b.is_ascii() && (0x20..0x7f).contains(&b))
+        {
+            return false;
+        }
+        if self.content_type == "application/x-www-form-urlencoded"
+            || self.content_type == "text/plain"
+        {
+            return true;
+        }
+        self.content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .is_some_and(|boundary| {
+                !boundary.is_empty()
+                    && boundary.len() <= 70
+                    && boundary
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+
+    /// Whether an optional `post_data` payload is valid for a navigation to
+    /// `url` (`POST` bodies are permitted only on `http:` / `https:` URLs).
+    pub fn check_for_url(url: &str, post_data: Option<&Self>) -> bool {
+        post_data.is_none_or(|data| data.check() && is_http_or_https_url(url))
+    }
+}
+
+fn is_http_or_https_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
 pub use site::ReferrerPolicy;
 
 /// A document's or worker's `Cross-Origin-Embedder-Policy` (Chromium's
@@ -771,3 +838,60 @@ impl NetError {
 }
 
 pub type LoadResult = Result<ResourceResponse, NetError>;
+
+#[cfg(test)]
+mod post_data_tests {
+    use super::*;
+
+    fn post(ct: &str, body: &[u8]) -> PostData {
+        PostData {
+            content_type: ct.to_owned(),
+            body: BigBuffer::copy_from_slice(body),
+        }
+    }
+
+    #[test]
+    fn validates_allowed_form_content_types_and_limits() {
+        assert!(post("application/x-www-form-urlencoded", b"a=1").check());
+        assert!(post("text/plain", b"a=1\r\n").check());
+        assert!(
+            post(
+                "multipart/form-data; boundary=----WebKitFormBoundaryAbCdEf0123456789",
+                b""
+            )
+            .check()
+        );
+        // Disallowed MIME types, header injection, and bad boundaries.
+        assert!(!post("application/json", b"{}").check());
+        assert!(!post("text/plain\r\nX-Injected: 1", b"").check());
+        assert!(!post("text/plain; charset=utf-8", b"").check());
+        assert!(!post("multipart/form-data; boundary=", b"").check());
+        assert!(!post("multipart/form-data; boundary=a;x=1", b"").check());
+        assert!(
+            !post(
+                &format!("multipart/form-data; boundary={}", "a".repeat(71)),
+                b""
+            )
+            .check()
+        );
+        assert!(!post("text/plain", b"12345").check_with_limit(4));
+        assert!(post("text/plain", b"1234").check_with_limit(4));
+        // URL scheme restriction.
+        let valid = post("text/plain", b"x");
+        assert!(PostData::check_for_url(
+            "https://example.test/p",
+            Some(&valid)
+        ));
+        assert!(PostData::check_for_url(
+            "HTTP://example.test/p",
+            Some(&valid)
+        ));
+        assert!(!PostData::check_for_url(
+            "javascript:alert(1)",
+            Some(&valid)
+        ));
+        assert!(!PostData::check_for_url("data:text/html,hi", Some(&valid)));
+        assert!(!PostData::check_for_url("file:///etc/passwd", Some(&valid)));
+        assert!(PostData::check_for_url("data:text/html,hi", None));
+    }
+}

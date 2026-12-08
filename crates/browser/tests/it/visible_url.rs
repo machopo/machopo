@@ -80,6 +80,7 @@ pub(crate) fn page_navigates(web_contents: &mut TestTab, begin_id: u64, url: &st
         kind: BeginNavigationKind::To {
             url: url.into(),
             replace: false,
+            post_data: None,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,

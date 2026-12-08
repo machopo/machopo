@@ -89,6 +89,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
         noopener: false,
         noreferrer: false,
         referrer_policy: Default::default(),
+        post_data: None,
     };
 
     // With `opens_windows == false`, even a user-gesture open is blocked.
@@ -164,6 +165,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
             noopener: false,
             noreferrer: false,
             referrer_policy: Default::default(),
+            post_data: None,
         },
     );
     let [params] = <[_; 1]>::try_from(auto_tab.take_new_windows()).expect("automation allows");
@@ -216,6 +218,7 @@ fn create_new_window_without_allow_popups_kills_renderer() {
         noopener: false,
         noreferrer: false,
         referrer_policy: Default::default(),
+        post_data: None,
     });
     assert!(tab.is_crashed());
     assert!(tab.take_new_windows().is_empty());
@@ -278,6 +281,7 @@ fn a_cross_site_iframes_window_keeps_its_opener() {
             noopener: false,
             noreferrer: false,
             referrer_policy: Default::default(),
+            post_data: None,
         },
     );
     let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");
@@ -397,6 +401,7 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
             noopener: false,
             noreferrer: false,
             referrer_policy: Default::default(),
+            post_data: None,
         },
     );
     let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
@@ -493,6 +498,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
         kind: BeginNavigationKind::To {
             url: server.url("/after"),
             replace: false,
+            post_data: None,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,
@@ -516,6 +522,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
         kind: BeginNavigationKind::To {
             url: server.url("/after"),
             replace: false,
+            post_data: None,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,

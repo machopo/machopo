@@ -1,7 +1,7 @@
 # RFC 0176：`FormData` 與 HTML `<form>` 送出
 
 - 開始日期：2026-12-08
-- 狀態：🚧 已排程：2026-12-08
+- 狀態：✅ 已完成：2026-12-09
 - 細節：無
 - 進度：`progress.md`
 
@@ -33,7 +33,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 - 在 `Window`、`DedicatedWorker` 與 `SharedWorker`（僅 JS）提供符合規範的 `FormData`（含 `new FormData(form?, submitter?)`、pair iterable、`File` 物件身分一致性與 GC 追蹤），並在 `Window` 提供 `FormDataEvent` 與 `SubmitEvent`。
 - 實作 HTML「construct the entry list」、三種表單序列化器（`application/x-www-form-urlencoded`、`multipart/form-data`、`text/plain`）與 Fetch `Body` 整合（`BodyInit` 支援 `FormData`、`Request.prototype.formData()`、`Response.prototype.formData()`）。
 - 實作完整 HTML `<form>` 送出流程：`submit()`、`requestSubmit(submitter?)`、送出按鈕 click activation（含 `<input type=image>` 座標）、`<input>` Enter implicit submission、`accept-charset` 挑選編碼、`SandboxFlags::FORMS`（`allow-forms`）封鎖、`rel="noreferrer"`／`noopener`／`opener`、`target` 解析（local／remote frame／`_blank`／具名新視窗）與 planned navigation。
-- 補齊跨行程 HTTP `POST` 導覽管線（`BeginNavigation`、`OpenUrl`、`CreateNewWindow`）、Browser 端安全驗證（零未註明 panic）與 `RequestMode::Navigate` 非 `GET`/`HEAD` 請求的 `Origin` header（含 `ReferrerPolicy` 遮罩與跨源 redirect tainting）。
+- 補齊跨行程 HTTP `POST` 導覽管線（`BeginNavigationKind::To` 與 `CreateNewWindow`）、Browser 端安全驗證（零未註明 panic）、`NavigationController` 4 MiB 重送機制與 `RequestMode::Navigate` 非 `GET`/`HEAD` 請求的 `Origin` header（含 `ReferrerPolicy` 遮罩與跨源 redirect tainting）。
 - 維持零新增 `unsafe`、不修改 `Cargo.lock`（沿用既有 `encoding_rs`、`url`、`getrandom`），且不修改 [crates/dom_api/src/history.rs](../../crates/dom_api/src/history.rs) 與 [crates/dom_api/src/location.rs](../../crates/dom_api/src/location.rs)。
 
 **不在範圍內**（決定 `SCOPE-A`）：
@@ -76,7 +76,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 
 ## 詳細設計
 
-### 1. 第 1 段：`FormData`、`FormDataEvent`、序列化器與 `fetch` Body（已定案）
+### 1. 第 1 段：`FormData`、`FormDataEvent`、序列化器與 `fetch` Body
 
 #### 1.1 `dom::FormData` 與 `dom::FormDataEntry`（決定 `1A`）
 - 新增 `crates/dom/src/form_data.rs`（對應 Blink `core/html/forms/form_data.h`），定義兩個 `#[derive(GcObject)]` 型別：
@@ -114,7 +114,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
   - `<select>`：為每個已選取且非 disabled 的 `<option>` 輸出 `(name, option_value)`。
   - `<input type=checkbox/radio>`：輸出 `(name, input_value)`（無 `value` 屬性時為 `"on"`）。
   - `<input type=file>`：無選取檔案時輸出 `(name, File([], "", { type: "application/octet-stream" }))`。
-  - `<textarea>`／其餘 `<input>`／`<button>`：輸出 `(name, value)`；`name` 與字串 `value` 依 HTML 規則將獨立 `\r`／`\n` 正規化為 `\r\n`。
+  - `<textarea>`／其餘 `<input>`／`<button>`：輸出 `(name, value)`（不於建構期做換行正規化；換行轉 CRLF 統一於序列化階段執行）。
   - 具非空 `dirname` 屬性之適用控制項：依 `cx.directionality(element)` 附加 `(dirname, "ltr" | "rtl")`。
 - 建立獨立的暫存 `FormData` 包裝該 entry list，同步於 `form` 派發 trusted、bubbling、non-cancelable、non-composed 的 `FormDataEvent("formdata", { formData })`，派發後一律重設 `constructing_entry_list = false`，並**複製** `event.formData` 的 entry list 回傳（確保 `event.formData !== returnedFormData`，同時保留 listener 的增刪修改）。
 
@@ -126,7 +126,7 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
     - Boundary 產生比照 Blink `FormDataEncoder::GenerateUniqueBoundaryString`：固定前綴 **`----WebKitFormBoundary`** 加上以既有 `getrandom::fill`（[crates/dom_api/src/crypto.rs](../../crates/dom_api/src/crypto.rs)）取得的 16 bytes 經 `& 0x3F` 映射至 64 字元安全 ASCII 英數字表（**不掃描 body**）。
     - 空 `FormData` 序列化為 `--<boundary>--\r\n`。
     - 非空每筆 part：`name` 先正規化 CRLF、以 `encode_html` 編碼後將 `0x0A`／`0x0D`／`0x22` 轉為 `%0A`／`%0D`／`%22`；字串 `value` 先正規化 CRLF 再以 `encode_html` 編碼；`File` 的 `filename` **不做** CRLF 正規化、以 `encode_html` 編碼後將 `0x0A`／`0x0D`／`0x22` 轉為 `%0A`／`%0D`／`%22`，`Content-Type` 為 `file.type_`（空則 `application/octet-stream`），body 輸出原始 bytes。
-  - **`text/plain` 序列化**：每筆 `(name, value)`（`File` 取 `file.name`）以 `encode_html` 編碼、輸出 `<name>=<value>\r\n`（不做 percent-encode；CRLF 正規化依 HTML 規則）。
+  - **`text/plain` 序列化**：每筆 `(name, value)`（`File` 取 `file.name`）先正規化 CRLF、以 `encode_html` 編碼、輸出 `<name>=<value>\r\n`（不做 percent-encode；與 `application/x-www-form-urlencoded` 相同，依 HTML「converting an entry list to a list of name-value pairs」將 `File.name` 一併正規化換行為 CRLF，`multipart/form-data` 的 `filename` 則維持不正規化）。
   - **`Request.prototype.formData()` 與 `Response.prototype.formData()` 解析**（沿用 [crates/dom_api/src/body.rs](../../crates/dom_api/src/body.rs) 立即解析並回傳 resolved／rejected `Promise<FormData>`）：
     - 解析 `Content-Type` essence 與參數：
       - `application/x-www-form-urlencoded`：以 `url::form_urlencoded::parse` 解碼成 `FormData`（空 body 回傳空 `FormData`）。
@@ -138,30 +138,30 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 - [crates/dom_api/src/body.rs](../../crates/dom_api/src/body.rs) 的 `extract` 於建構 `Request`／`Response` 當下立即以 UTF-8 執行 `multipart/form-data` 序列化，回傳 `(Arc<[u8]>, Some(format!("multipart/form-data; boundary={boundary}")))`（複用既有 `RequestData.body`／`ResponseData.body` 與 `Content-Type` 不覆寫呼叫者自訂值的規則）。
 - 後續對原 `FormData` 的修改不影響已建構的 `Request`／`Response`；因 bytes 已在建構當下快照至 `Arc<[u8]>`，`Request`/`Response`/clone/move 在 GC 後仍保有完整 body。
 
-### 2. 第 2 段：HTML `<form>` `GET` 送出、`SubmitEvent`、planned navigation 與 `encode-form`（細部設計於開工前定案）
+### 2. 第 2 段：HTML `<form>` `GET` 送出、`SubmitEvent`、planned navigation 與 `encode-form`
 
 - 新增 `#[exposed(Window)] interface SubmitEvent : Event`（`submitter: Option<HTMLElement>`，並於 [crates/dom/dictionary_members.txt](../../crates/dom/dictionary_members.txt) 補入 `submitter`）。
-- 在 `HTMLFormElement` 新增 `submit()` 與 `requestSubmit(submitter?)`（`submitter` 驗證同 `new FormData`；`requestSubmit` 派發 cancelable 的 `SubmitEvent("submit", { submitter, bubbles: true, cancelable: true })`，`submit()` 略過 `submit` 事件但仍執行 `construct the entry list` 與 `formdata` 事件）。
+- 在 `HTMLFormElement` 新增 `submit()` 與 `requestSubmit(submitter?)`（`submitter` 驗證先於 disconnected／sandbox 檢查；`requestSubmit` 派發 cancelable 的 `SubmitEvent("submit", { submitter, bubbles: true, cancelable: true, composed: true })`，`submit()` 略過 `submit` 事件但仍執行 `construct the entry list` 與 `formdata` 事件）。
 - 依 HTML「form submission algorithm」實作：
   - `cannot navigate`／`SandboxFlags::FORMS`（`allow-forms`）檢查與 `firing submission events` 防重入。
   - `pick an encoding for a form`（解析 `accept-charset` ASCII 空白分隔清單，以 `encoding_rs::Encoding::for_label` 取第一個合法編碼並套用 `output_encoding`；無則回退文件編碼的 `output_encoding`）。
-  - 解析 `action`/`formaction`（空值回退文件 URL，透過 `Cx::resolve_url` 套用文件編碼）、`method`/`formmethod`、`enctype`/`formenctype`、`target`/`formtarget`（回退 `<base target>`，重用 [crates/dom_api/src/hyperlink.rs](../../crates/dom_api/src/hyperlink.rs) 的 `chosen`、`link_noreferrer`、`link_noopener`）。
-  - `GET` 導覽（`mutate action URL`、`data:`／`javascript:`／`about:`／`mailto:` 規則）與 `replace` 判斷（未載入完成、初始 `about:blank`、同 URL）。
-  - **planned navigation**：透過 DOM manipulation task source 排程，同一 `<form>` 的後續送出以 generation counter 覆寫先前尚未執行的 task（不影響其他 `<form>`，且於 task 執行時直接透過 `host: &mut H` 觸發 local／remote／`open_new_window` 導覽，**不修改** [crates/dom_api/src/history.rs](../../crates/dom_api/src/history.rs) 與 [crates/dom_api/src/location.rs](../../crates/dom_api/src/location.rs)）。
+  - 解析 `action`/`formaction`（submitter 具 `formaction=""` 時覆蓋 `<form action>` 並解析為文件 URL，不退回 `form[action]`；非空時透過 `Cx::resolve_url` 套用文件編碼）、`method`/`formmethod`、`enctype`/`formenctype`、`target`/`formtarget`（回退 `<base target>`，重用 [crates/dom_api/src/hyperlink.rs](../../crates/dom_api/src/hyperlink.rs) 的 `chosen`、`link_noreferrer`、`link_noopener`）。
+  - `GET` 導覽（`mutate action URL`，保留 `#fragment` 與空 `?`）與 `replace` 判斷（依 `form` 所屬 `document` 是否 completely loaded，initial `about:blank` 亦替換）。
+  - **planned navigation**：於 `FormAssociation` 以 `LocalExternal<Cell<Option<Box<PlannedFormNavigation>>>>`、monotonic generation counter 與 GC 追蹤的目標 `Member` 透過 `ElementTaskKind::FormNavigation(u64)` 排程；同一 `<form>` 的後續送出覆寫先前尚未執行的 task（不影響其他 `<form>`），**不修改** [crates/dom_api/src/history.rs](../../crates/dom_api/src/history.rs) 與 [crates/dom_api/src/location.rs](../../crates/dom_api/src/location.rs)。
 - 互動入口：
-  - [crates/dom_api/src/activation.rs](../../crates/dom_api/src/activation.rs) 補上 submit／image button click 送出（含 `<input type=image>` 記錄點擊座標，合成點擊與 `requestSubmit` 為 `(0, 0)`）。
-  - [crates/dom_api/src/editing.rs](../../crates/dom_api/src/editing.rs) 補上 `<input>` 按 Enter 的 implicit submission。
+  - [crates/dom_api/src/activation.rs](../../crates/dom_api/src/activation.rs) 補上 submit／image button click 送出（`dom::InputType::selected_coordinate: Cell<[i32; 2]>` 記錄點擊座標，合成點擊與 `requestSubmit` 為 `(0, 0)`，結束後重設）。
+  - [crates/dom_api/src/editing.rs](../../crates/dom_api/src/editing.rs) 補上 `<input>` 按 Enter 的 implicit submission（含 `email`、`number`、`date`、`month`、`week`、`time`、`datetime-local` 7 種 `selection_applies == false` 型別）。
 
-### 3. 第 3 段：跨行程 HTTP `POST` 導覽管線與 `Origin` header（細部設計於開工前定案）
+### 3. 第 3 段：跨行程 HTTP `POST` 導覽管線、`NavigationController` 與 `Origin` header
 
-- **`crates/protocol`**（[renderer.rs](../../crates/protocol/src/renderer.rs)、[network.rs](../../crates/protocol/src/network.rs)）：定義 `PostData`（`content_type: String`、`body: BigBuffer`、上限常數與 `check()`），貫穿 `BeginNavigationKind`、`OpenUrl` 與 **`CreateNewWindow`**（因 `noopener == true` 包含 `_blank` 預設、`rel="noopener"`／`"noreferrer"` 時是由 Browser 直接 `navigate_opened`）。
-- **`crates/dom`／`crates/dom_api`／`crates/renderer`**（[dom/src/frame.rs](../../crates/dom/src/frame.rs)、[frame_ops.rs](../../crates/dom_api/src/frame_ops.rs)、[documents.rs](../../crates/renderer/src/render_thread/documents.rs)）：傳遞 `POST` payload，確保 `POST` 不誤走 `SameDocument` fragment 短路，並維持 `history.rs` 與 `location.rs` 零修改。
-- **`crates/browser`**（[web_contents.rs](../../crates/browser/src/web_contents.rs)、[navigation_request.rs](../../crates/browser/src/navigation_request.rs)、[navigation_controller.rs](../../crates/browser/src/navigation_controller.rs)、[bad_message.rs](../../crates/browser/src/bad_message.rs)）：
-  - 驗證 `SandboxFlags::FORMS`、`Content-Type` 合法性（非 forbidden header、合法 header value）、body 大小上限與 scheme（零未註明 panic）。
-  - `Asked`、`InitiatedElsewhere`、`NewWindowParams`、`OpenUrlParams` 攜帶 `PostData`，組裝 `ResourceRequest` 的 `method = "POST"`、`content-type` header 與 `body`。
-  - `on_navigation_redirected` 追蹤 `redirect.new_method`；DevTools `NavigationStarted` 補上實際 method。
-  - `NavigationController` 紀錄 `POST` entry（reload／back-forward 策略於第 3 段開工前拍板）。
-- **`crates/net`**（[url_loader.rs](../../crates/net/src/url_loader.rs)、[cors.rs](../../crates/net/src/cors.rs)）：抽出 `Cors::add_origin` 的 `Origin` 附掛與 `ReferrerPolicy` 遮罩規則（含跨源 redirect origin-tainting → `"null"`），套用於 `RequestMode::Navigate` 的非 `GET`/`HEAD` 請求（依 `trusted.initiator` 計算，不開放 `request.headers` 直接塞入 forbidden `Origin`）。
+- **`crates/protocol`**（[network.rs](../../crates/protocol/src/network.rs)、[renderer.rs](../../crates/protocol/src/renderer.rs)）：定義 `PostData { content_type: String, body: BigBuffer }`、`MAX_FORM_POST_BODY_BYTES = 64 MiB`、`MAX_FORM_POST_CONTENT_TYPE_BYTES = 256`、`PostData::check()` 與 `PostData::check_for_url()`（僅允許三種 HTML 表單 MIME 與 `http://`/`https://` URL，拒絕控制字元、超長 header 與非法 multipart boundary，boundary 限 1–70 bytes ASCII 英數字或 `-`），以 `post_data: Option<PostData>` 掛於 `BeginNavigationKind::To` 與 `RendererHostMsg::CreateNewWindow`（不動僅供連結快捷鍵使用的 `OpenUrl`）。
+- **`crates/dom`／`crates/dom_api`／`crates/dom_js`／`crates/renderer`**（[dom/src/form.rs](../../crates/dom/src/form.rs)、[dom/src/frame.rs](../../crates/dom/src/frame.rs)、[forms.rs](../../crates/dom_api/src/forms.rs)、[frame.rs](../../crates/dom_api/src/frame.rs)、[frame_ops.rs](../../crates/dom_api/src/frame_ops.rs)、[documents.rs](../../crates/renderer/src/render_thread/documents.rs)）：維持 `FrameNavigation::To` 不動、新增 `FrameNavigation::Post { url, replace, content_type, body }`（不走同文件 `#fragment` 短路）；跨 process remote `POST` 由 `forms::run_planned_navigation` 直呼 `ScriptHost::navigate_remote_post`／`FrameClient::navigate_remote_post`；新視窗經 `WindowOpen`／`NewWindowAsked` 攜帶 `post_data`（強制升級 `noopener` 時由 Browser 直接 `navigate_opened`）；維持 `history.rs` 與 `location.rs` 零修改。
+- **`crates/browser`**（[bad_message.rs](../../crates/browser/src/bad_message.rs)、[web_contents.rs](../../crates/browser/src/web_contents.rs)、[navigation_request.rs](../../crates/browser/src/navigation_request.rs)、[navigation_controller.rs](../../crates/browser/src/navigation_controller.rs)、[render_process_host.rs](../../crates/browser/src/render_process_host.rs)）：
+  - `begin_renderer_navigation` 與 `create_new_window` 入口一律檢查 `PostData::check_for_url`，不合法立即以 `BadMessageReason::InvalidPostData` 終止 renderer（零未註明 panic）。
+  - `NewWindowAsked`、`Asked`、`NewWindowParams`、`OpenUrlParams`、`NavigationRequest`、`CommittedDocument` 攜帶 `post_data`（並將 `HeldCommit::{Page,Blob}` 裝箱維持 72 B）；`start_navigation` 設定 `method = "POST"`、`content-type` header 與 `body`。
+  - `on_navigation_redirected` 於 `!redirect.new_method.eq_ignore_ascii_case("POST")`（`301`/`302`/`303` 轉 `GET`）時清除 `is_post`、`post_data` 與 `post_initiator`；`307`/`308` 則保留。
+  - `FrameNavigationEntry` 記錄 `is_post`、`post_data`（單筆上限 `MAX_HISTORY_POST_BODY_BYTES = 4 MiB`，超過即捨棄並於重送時降級為 `GET`）與 `post_initiator`（供重送計算 `Origin`），同文件導覽（`did_commit_same_document`）沿用，`Reload`／`ReloadBypassingCache`／`BackForward` 若有保存即重送 `POST`。
+- **`crates/net`**（[cors.rs](../../crates/net/src/cors.rs)、[url_loader.rs](../../crates/net/src/url_loader.rs)）：抽出共用 `append_non_cors_origin` 供 `Cors::add_origin` 與 `RequestMode::Navigate` 非 `GET`/`HEAD` 共用，並抽出 `is_redirect_tainted_origin` 與 `embedder_policy_allows_credentials` 共用；依 `trusted.initiator`（回退 `request.initiator`、`"null"`）每 hop 套用 `ReferrerPolicy` 遮罩與跨源 redirect tainting。
 
 ### 測試
 
@@ -193,8 +193,8 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
    - 送出按鈕 click activation（含 `<input type=image>` 座標）與 `<input>` Enter implicit submission。
    - 驗證並收斂 `encoding/` `encode-form` 與 `html/semantics/forms/`、`navigating-across-documents/`、`sandbox-disallow-forms.html` 等 `.ini`。
 3. **第 3 段：跨行程 HTTP `POST` 導覽、`Origin` header、`NavigationController` 與收尾**
-   - `protocol` `PostData` 與 `check()` 貫穿 `BeginNavigation`、`OpenUrl`、`CreateNewWindow`。
-   - `dom`／`dom_api`／`renderer`／`browser` `POST` 導覽接線、`BadMessage` 驗證、redirect `new_method` 追蹤與 `NavigationController` 紀錄。
+   - `protocol` `PostData` 與 `check()`／`check_for_url()` 貫穿 `BeginNavigationKind::To` 與 `CreateNewWindow`（不動 `OpenUrl`）。
+   - `dom`／`dom_api`／`dom_js`／`renderer`／`browser` `POST` 導覽接線、`BadMessageReason::InvalidPostData` 驗證、redirect `new_method` 追蹤與 `NavigationController` 4 MiB 重送機制。
    - `net` 為 `RequestMode::Navigate` 非 `GET`/`HEAD` 附掛 `Origin` header（含 `ReferrerPolicy` 遮罩與跨源 redirect tainting）。
    - 收斂剩餘 WPT `.ini`、補上 `about:demo` 與情境測試、更新 `docs/limitations.md`、`docs/test-gaps.md` 與各 crate `README.md`。
 
@@ -245,9 +245,16 @@ machopo 在 [RFC 0023](../0023-forms/README.md) 補齊了表單元素與 form ow
 10. **`4A`（第 2 段 HTTP(S) `method="post"` 過渡行為）**：完整執行 `SubmitEvent`、`construct_entry_list`（`formdata` 事件）、`accept-charset`、`SandboxFlags::FORMS` 檢查與防重入，僅於 planned navigation 階段對 HTTP(S) `POST` 暫時 no-op（待第 3 段接上跨行程 `PostData` IPC）。不選 `4B`（降級為 `GET`）。
 11. **`5A-s2`（第 2 段 `encoding/` `encode-form` CI 納管粒度）**：本機先實測全量 46 檔（23 份主檔 + 23 份別名檔，共 584 variants）通過率與耗時；實測 45/46 檔全數通過（僅 `iso2022jp-encode-form-errors-stateful.html` 因缺少 `innerText` 逾時），CI `tests/wpt/include.txt` 比照既有 19 份 `encode-href*` 納管 22 份全數通過的主檔，全量實測記於 `progress.md`。
 
+2026-12-09（使用者確認）：
+
+12. **`P-A`（第 3 段 `PostData` IPC 形狀與上限）**：新增 `protocol::network::PostData { content_type: String, body: BigBuffer }`，以 `post_data: Option<PostData>` 掛於 `BeginNavigationKind::To` 與 `CreateNewWindow`（不擴充僅供連結快速鍵使用的 `OpenUrl`）；`MAX_FORM_POST_BODY_BYTES = 64 MiB`（`64 << 20`，對齊 `MAX_RESIZABLE_ARRAY_BUFFER_BYTES`），`check()` 與 Browser 端檢查 `body.len() <= 64 MiB`、`content_type` 長度 `<= 256`、無 CR/LF／控制字元且僅允許三種表單 MIME 前綴，且 `post_data.is_some()` 時目標 URL 必須為 `http:`/`https:`。DOM 層維持 `FrameNavigation::To { url, replace }` 不動、新增 `FrameNavigation::Post { url, replace, content_type, body }` 以避免改動 `history.rs` 與 `location.rs`。不選 `P-B`（`Vec<u8>` + `1 MiB` 上限，無法利用 `BigBuffer` 共享記憶體）。
+13. **`N-A`（第 3 段 `NavigationController` `POST` entry 重送策略）**：`FrameNavigationEntry` 記錄最終 commit method（若經 `301`/`302`/`303` 轉為 `GET` 則不保存 `post_data`）與單筆上限 `4 MiB` 的 `post_data: Option<PostData>`；`Reload` 與（因無 `POST` HTTP cache 的）`BackForward` 若存有 `post_data` 則重送 `POST`，超過 `4 MiB` 未保存者降級 `GET`，並於 `docs/limitations.md` 註明尚無「確認重新送出表單」對話框。不選 `N-B`（一律降級 `GET`，破壞 `POST` reload 語意）與 `N-C`（無上限保存，單一 tab 記憶體可膨脹至數百 MiB）。
+14. **`O-A`（第 3 段 `net` `RequestMode::Navigate` `Origin` header）**：從 `crates/net/src/cors.rs` 抽出共用 `append_non_cors_origin` 供 `Cors::add_origin` 與 `url_loader.rs` 的 `RequestMode::Navigate` 非 `GET`/`HEAD` 共用；沿用 `url_chain` 實作跨源 redirect tainting（tainted 或 opaque initiator 送 `Origin: null`），並套用每 hop 的 `ReferrerPolicy` 遮罩；`301`/`302`/`303` 降級為 `GET` 後不附掛 `Origin`。不選 `O-B`（讓 `Navigate` 建構 `Cors` 物件，易與 preflight／opaque filtering 混淆）。
+15. **`W-A`（第 3 段 WPT 納管與收尾）**：實測並納管 `html/semantics/forms/form-submission-0/` 與 `form-submission-target/` 中可快速執行的檔案，解除 `navigation-timing/navigation-type-post-backforward.html` 與 `cookies/samesite/form-{get,post}-blank*.https.html` 視實測收斂；全站掃描既有 `.ini` 避免 `UNEXPECTED-PASS`；補上 `about:demo` 表單示範與 `tests/scenarios/` 情境測試，更新文件並刪除暫存 `stage{1,2,3}-mutate.toml`。不選 `W-B`（只納管 100% 全過檔案）。
+
 ## 待決定
 
-1. **第 3 段細部設計**（第 3 段開始前決定）：`PostData` 在 `BeginNavigationKind`/`OpenUrl`/`CreateNewWindow` 的欄位形狀與 Browser 端 `MAX_FORM_POST_BODY_BYTES` 上限；`NavigationController` 對 `POST` entry 的 reload／back-forward 策略（降級 `GET` 或保留 body 重送）；`net` `RequestMode::Navigate` 非 `GET`/`HEAD` `Origin` header 抽出介面；`html/semantics/forms/form-submission-0/` 與 `form-submission-target/` 納管範圍。
+無（第 1–3 段設計皆已確認）。
 
 ## 之後的可能
 

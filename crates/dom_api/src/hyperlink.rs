@@ -626,6 +626,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             noreferrer,
             referrer_policy,
             base_url,
+            None,
         );
     }
 }

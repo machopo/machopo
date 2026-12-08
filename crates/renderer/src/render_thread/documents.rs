@@ -4771,6 +4771,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             kind: protocol::renderer::BeginNavigationKind::To {
                 url: url.to_owned(),
                 replace,
+                post_data: None,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -4780,6 +4781,39 @@ impl dom_api::FrameClient for RendererFrameClient {
         });
         // As a navigation of a frame of its own: the browser holds the
         // commit till the task that asked is over.
+        self.end_cancellation_window_after_task(id);
+    }
+
+    fn navigate_remote_post(
+        &mut self,
+        target: protocol::RemoteFrameToken,
+        initiator: LocalFrameToken,
+        url: &str,
+        replace: bool,
+        has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let id = crate::loader::next_begin_navigation_id();
+        let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Remote(target),
+            initiator,
+            id,
+            kind: protocol::renderer::BeginNavigationKind::To {
+                url: url.to_owned(),
+                replace,
+                post_data: Some(protocol::network::PostData {
+                    content_type: content_type.to_owned(),
+                    body: protocol::BigBuffer::copy_from_slice(body),
+                }),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: protocol::network::LoadFlags::default(),
+            has_user_activation,
+            referrer_policy,
+        });
         self.end_cancellation_window_after_task(id);
     }
 
@@ -4883,6 +4917,20 @@ impl dom_api::FrameClient for RendererFrameClient {
             FrameNavigation::To { url, replace } => BeginNavigationKind::To {
                 url: url.clone(),
                 replace: *replace,
+                post_data: None,
+            },
+            FrameNavigation::Post {
+                url,
+                replace,
+                content_type,
+                body,
+            } => BeginNavigationKind::To {
+                url: url.clone(),
+                replace: *replace,
+                post_data: Some(protocol::network::PostData {
+                    content_type: content_type.clone(),
+                    body: protocol::BigBuffer::copy_from_slice(body),
+                }),
             },
             FrameNavigation::Reload => BeginNavigationKind::Reload,
             FrameNavigation::SameDocument {
@@ -5043,6 +5091,12 @@ impl dom_api::FrameClient for RendererFrameClient {
                     noopener: asked.noopener,
                     noreferrer: asked.noreferrer,
                     referrer_policy: asked.referrer_policy,
+                    post_data: asked
+                        .post_data
+                        .map(|(ct, body)| protocol::network::PostData {
+                            content_type: ct.to_owned(),
+                            body: protocol::BigBuffer::copy_from_slice(body),
+                        }),
                 });
             });
         match reply {
@@ -5104,6 +5158,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         let kind = protocol::renderer::BeginNavigationKind::To {
             url,
             replace: false,
+            post_data: None,
         };
         let (Some(frame), Some(initiator)) = (asked.frame, asked.parent) else {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");

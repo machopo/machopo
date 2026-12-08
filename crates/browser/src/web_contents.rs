@@ -639,6 +639,7 @@ struct NewWindowAsked<'a> {
     noopener: bool,
     noreferrer: bool,
     referrer_policy: protocol::network::ReferrerPolicy,
+    post_data: Option<&'a protocol::network::PostData>,
 }
 
 /// What the browser has of a navigation's initiator, a frame of a tab
@@ -727,6 +728,8 @@ struct Asked {
     /// Request-level referrer policy override (`Default` inherits the
     /// initiator's `PolicyContainer`).
     referrer_policy: protocol::network::ReferrerPolicy,
+    /// Optional HTTP(S) `POST` body from HTML form submission.
+    post_data: Option<protocol::network::PostData>,
 }
 
 impl Asked {
@@ -1002,6 +1005,8 @@ pub struct OpenUrlParams {
     referrer: Option<String>,
     /// Request-level referrer policy override (`NoReferrer` when `noreferrer`).
     referrer_policy: protocol::network::ReferrerPolicy,
+    /// Optional HTTP(S) `POST` body carried from `CreateNewWindow`.
+    post_data: Option<protocol::network::PostData>,
 }
 
 /// A new window script asked for (`RendererHostMsg::CreateNewWindow`,
@@ -1042,6 +1047,9 @@ pub struct NewWindowParams {
     referrer: Option<String>,
     /// Request-level referrer policy override (`NoReferrer` when `noreferrer`).
     referrer_policy: protocol::network::ReferrerPolicy,
+    /// Optional HTTP(S) `POST` body when a `<form method="post">` targets a
+    /// new window.
+    post_data: Option<protocol::network::PostData>,
 }
 
 impl NewWindowParams {
@@ -1062,6 +1070,11 @@ impl NewWindowParams {
             has_user_activation: self.has_user_activation,
             referrer: self.referrer.clone(),
             referrer_policy: self.referrer_policy,
+            post_data: if self.url.is_empty() {
+                None
+            } else {
+                self.post_data.clone()
+            },
         }
     }
 }
@@ -1749,6 +1762,7 @@ impl WebContents {
                 }),
                 has_user_activation: params.has_user_activation,
                 referrer_policy: params.referrer_policy,
+                post_data: params.post_data.clone(),
                 ..Asked::default()
             },
         );
@@ -2064,6 +2078,15 @@ impl WebContents {
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
     ) {
+        if let BeginNavigationKind::To { url, post_data, .. } = kind
+            && !protocol::network::PostData::check_for_url(url, post_data.as_ref())
+        {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::InvalidPostData,
+            );
+        }
         let frame = match frame_token {
             FrameToken::Local(local) => match self.frame_tree.lookup_local(renderer, local) {
                 Some(LocalLookup::Current(node)) => node,
@@ -2298,7 +2321,11 @@ impl WebContents {
             Initiator::Here(initiator) => (Some(initiator), None),
             Initiator::Elsewhere(state) => (None, Some(state)),
         };
-        let asked = Asked {
+        let post_data = match kind {
+            BeginNavigationKind::To { post_data, .. } => post_data.clone(),
+            BeginNavigationKind::Reload => None,
+        };
+        let mut asked = Asked {
             begin: Some(begin.clone()),
             initiator,
             devtools_initiator: devtools_initiator.map(String::from),
@@ -2310,6 +2337,7 @@ impl WebContents {
             elsewhere,
             has_user_activation,
             referrer_policy,
+            post_data,
         };
         // A new child frame of a document back or forward loaded: what the
         // session history has for it in the entry its parent's document is
@@ -2326,6 +2354,7 @@ impl WebContents {
                 })
                 .map(|(index, item)| (index, item.url.clone()));
             if let Some((index, url)) = restored {
+                asked.post_data = None;
                 return self.history_load(hosts, peers, frame, index, url, asked);
             }
         }
@@ -2434,7 +2463,13 @@ impl WebContents {
                     }
                 }
                 Some(HeldCommit::Blob(result)) => {
-                    self.on_navigation_blob_loaded_with(hosts, peers, frame, navigation_id, result);
+                    self.on_navigation_blob_loaded_with(
+                        hosts,
+                        peers,
+                        frame,
+                        navigation_id,
+                        *result,
+                    );
                 }
                 Some(HeldCommit::Page(document, origin)) => {
                     if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id)
@@ -2449,7 +2484,7 @@ impl WebContents {
                             frame,
                             navigation_id,
                             navigation.commit_params,
-                            document,
+                            *document,
                             Some(origin),
                             source,
                         );
@@ -2545,6 +2580,7 @@ impl WebContents {
             has_user_activation,
             referrer,
             referrer_policy,
+            post_data: None,
         });
     }
 
@@ -2565,6 +2601,13 @@ impl WebContents {
         renderer: RendererId,
         asked: NewWindowAsked<'_>,
     ) {
+        if !protocol::network::PostData::check_for_url(asked.url, asked.post_data) {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::InvalidPostData,
+            );
+        }
         let opener_node = match self.frame_tree.lookup_local(renderer, asked.opener) {
             Some(LocalLookup::Current(node)) => node,
             Some(LocalLookup::Retired) => {
@@ -2674,6 +2717,7 @@ impl WebContents {
                     } else {
                         asked.referrer_policy
                     },
+                    asked.post_data,
                 );
                 return;
             }
@@ -2690,14 +2734,14 @@ impl WebContents {
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
         // The others' are their renderer's, checked as they come.
-        let url = if noopener
+        let (url, post_data) = if noopener
             && !asked.url.is_empty()
             && let Err(why) = self.page_may_navigate_to(asked.url, true, origin.local)
         {
             tracing::warn!(url = asked.url, why, "a page's new window goes nowhere");
-            String::new()
+            (String::new(), None)
         } else {
-            asked.url.to_owned()
+            (asked.url.to_owned(), asked.post_data.cloned())
         };
         let (referrer, referrer_policy) = if asked.noreferrer {
             (None, protocol::network::ReferrerPolicy::NoReferrer)
@@ -2724,9 +2768,14 @@ impl WebContents {
             has_user_activation: asked.user_gesture,
             referrer,
             referrer_policy,
+            post_data,
         });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stores the validated opener state needed to later open a blocked popup"
+    )]
     fn record_blocked_popup(
         &mut self,
         asked_url: &str,
@@ -2735,6 +2784,7 @@ impl WebContents {
         policy_container: net::policy_container::PolicyContainer,
         referrer: Option<String>,
         referrer_policy: protocol::network::ReferrerPolicy,
+        post_data: Option<&protocol::network::PostData>,
     ) {
         self.blocked_popup_total = self.blocked_popup_total.saturating_add(1);
         if self.blocked_popups.len() >= MAX_BLOCKED_POPUPS {
@@ -2742,13 +2792,13 @@ impl WebContents {
         }
         // Validate before storing so the popup blocker UI never displays or
         // later opens a URL a page may not navigate to (matching `noopener`).
-        let url = if asked_url.is_empty() {
-            "about:blank".to_owned()
+        let (url, post_data) = if asked_url.is_empty() {
+            ("about:blank".to_owned(), None)
         } else if let Err(why) = self.page_may_navigate_to(asked_url, true, initiator.local) {
             tracing::warn!(url = asked_url, why, "a page's blocked popup goes nowhere");
-            "about:blank".to_owned()
+            ("about:blank".to_owned(), None)
         } else {
-            asked_url.to_owned()
+            (asked_url.to_owned(), post_data.cloned())
         };
         self.blocked_popups.push(BlockedPopup {
             display_url: url.clone(),
@@ -2761,6 +2811,7 @@ impl WebContents {
                 has_user_activation: true,
                 referrer,
                 referrer_policy,
+                post_data,
             },
         });
     }
@@ -3537,6 +3588,22 @@ impl WebContents {
                 (source_url, asked.referrer_policy, env_policy)
             };
         let effective_nav_policy = nav_request_policy.or_fallback(nav_trusted_policy);
+        let (nav_post_data, nav_post_initiator) = if matches!(
+            navigation_type,
+            FrameLoadType::Reload
+                | FrameLoadType::ReloadBypassingCache
+                | FrameLoadType::BackForward
+        ) {
+            match self
+                .controller
+                .kept_post_data(&self.frame_tree, frame, navigation_id, &url)
+            {
+                Some((post, init)) => (Some(post), init),
+                None => (None, None),
+            }
+        } else {
+            (asked.post_data.clone(), None)
+        };
         let page = self.about_document(
             frame,
             &url,
@@ -3602,11 +3669,14 @@ impl WebContents {
                     response: None,
                     end: None,
                     cancellation_window: true,
-                    held: Some(HeldCommit::Page(document, origin)),
+                    held: Some(HeldCommit::Page(Box::new(document), origin)),
                     opener_policy: None,
                     blob_policy_container: net::policy_container::PolicyContainer::default(),
                     initiator_policy_container,
                     request_referrer_policy: effective_nav_policy,
+                    is_post: false,
+                    post_data: None,
+                    post_initiator: None,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -3655,6 +3725,20 @@ impl WebContents {
         trusted.has_user_activation =
             asked.has_user_activation || (!asked.renderer_initiated && asked.elsewhere.is_none());
         trusted.referrer_policy = nav_trusted_policy;
+        let is_post = nav_post_data.is_some();
+        if let Some(post) = nav_post_data.as_ref() {
+            request.method = "POST".to_owned();
+            request
+                .headers
+                .push(("content-type".to_owned(), post.content_type.clone()));
+            request.body = Some(post.body.clone());
+            if trusted.initiator.is_none()
+                && let Some(init) = nav_post_initiator.as_ref()
+            {
+                trusted.initiator = Some(init.clone());
+            }
+        }
+        let post_initiator = is_post.then(|| trusted.initiator.clone()).flatten();
         request.trusted = Some(trusted);
         request.load_flags = navigation_load_flags(navigation_type).union(asked.load_flags);
         // DevTools' cache disabled: past it, whatever the navigation
@@ -3683,6 +3767,9 @@ impl WebContents {
             blob_policy_container: net::policy_container::PolicyContainer::default(),
             initiator_policy_container,
             request_referrer_policy: effective_nav_policy,
+            is_post,
+            post_data: nav_post_data,
+            post_initiator,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -5018,6 +5105,20 @@ impl WebContents {
                 document.request_referrer_policy
             },
         );
+        self.controller.committing_post_data(
+            navigation_id,
+            !document.error_page && document.is_post,
+            if document.error_page {
+                None
+            } else {
+                document.post_data.clone()
+            },
+            if document.error_page {
+                None
+            } else {
+                document.post_initiator.clone()
+            },
+        );
         let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
             if !self.prepare_main_frame_commit(
                 hosts,
@@ -5274,6 +5375,11 @@ impl WebContents {
             return;
         };
         navigation.redirects.push(RedirectHop::of(redirect));
+        if navigation.is_post && !redirect.new_method.eq_ignore_ascii_case("POST") {
+            navigation.is_post = false;
+            navigation.post_data = None;
+            navigation.post_initiator = None;
+        }
         if let Some(next_policy) = net::referrer::parse_header(&redirect.response.headers) {
             navigation.request_referrer_policy = next_policy;
         }
@@ -5569,6 +5675,9 @@ impl WebContents {
             mut opener_policy,
             initiator_policy_container,
             request_referrer_policy,
+            is_post,
+            post_data,
+            post_initiator,
             ..
         } = navigation;
         let source = CommitSource {
@@ -5757,6 +5866,9 @@ impl WebContents {
             origin_agent_cluster_header,
             referrer: head.effective_referrer.unwrap_or_default(),
             request_referrer_policy,
+            is_post,
+            post_data,
+            post_initiator,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -5798,7 +5910,7 @@ impl WebContents {
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id)
             && navigation.cancellation_window
         {
-            navigation.held = Some(HeldCommit::Blob(result));
+            navigation.held = Some(HeldCommit::Blob(Box::new(result)));
             return;
         }
         let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
@@ -5905,6 +6017,9 @@ impl WebContents {
                         net::origin_agent_cluster::OriginAgentClusterValue::Absent,
                     referrer: head.effective_referrer.unwrap_or_default(),
                     request_referrer_policy,
+                    is_post: false,
+                    post_data: None,
+                    post_initiator: None,
                 }
             }
             Err(error) => {
@@ -8017,6 +8132,7 @@ impl WebContents {
                 noopener,
                 noreferrer,
                 referrer_policy,
+                post_data,
             } => self.create_new_window(
                 hosts,
                 renderer,
@@ -8029,6 +8145,7 @@ impl WebContents {
                     noopener: *noopener,
                     noreferrer: *noreferrer,
                     referrer_policy: *referrer_policy,
+                    post_data: post_data.as_ref(),
                 },
             ),
             RendererHostMsg::RequestClose => {

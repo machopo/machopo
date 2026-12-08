@@ -299,6 +299,36 @@ pub trait FrameClient {
         );
     }
 
+    /// Cross-process HTTP(S) `<form method="post">` navigation of remote frame
+    /// `target` (same contract as [`Self::navigate_remote`], carrying the
+    /// serialized `content_type` and `body`). Nothing by default.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors BeginNavigation fields for remote POST form submission"
+    )]
+    fn navigate_remote_post(
+        &mut self,
+        target: crate::RemoteFrameToken,
+        initiator: crate::LocalFrameToken,
+        url: &str,
+        replace: bool,
+        has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let _ = (
+            target,
+            initiator,
+            url,
+            replace,
+            has_user_activation,
+            referrer_policy,
+            content_type,
+            body,
+        );
+    }
+
     /// Script of frame `initiator` closed the window of another process
     /// whose proxy is `target`, a main frame's it may close (Blink's
     /// `RemoteMainFrameHost::RouteCloseEvent`), or, as what opened it,
@@ -386,6 +416,9 @@ pub struct NewWindowAsked<'a> {
     /// Element-level referrer policy override (`<a referrerpolicy>` /
     /// `<area referrerpolicy>`), or `Default` to inherit the opener's policy.
     pub referrer_policy: protocol::network::ReferrerPolicy,
+    /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
+    /// opens a new window.
+    pub post_data: Option<(&'a str, &'a [u8])>,
 }
 
 /// What became of a new window script asked for.

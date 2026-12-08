@@ -2987,6 +2987,9 @@ mod tests {
             blob_policy_container: PolicyContainer::default(),
             initiator_policy_container: None,
             request_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            is_post: false,
+            post_data: None,
+            post_initiator: None,
             cancellation_window: false,
             held: None,
         };
@@ -3257,6 +3260,9 @@ mod tests {
                 blob_policy_container: PolicyContainer::default(),
                 initiator_policy_container: None,
                 request_referrer_policy: protocol::network::ReferrerPolicy::Default,
+                is_post: false,
+                post_data: None,
+                post_initiator: None,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))

@@ -75,6 +75,15 @@ pub(crate) struct NavigationRequest {
     /// header), stored in the session history item on commit for reloads and
     /// back/forward traversals.
     pub(crate) request_referrer_policy: protocol::network::ReferrerPolicy,
+    /// Whether the current hop of this navigation uses HTTP `POST` (cleared if
+    /// a `301`/`302`/`303` redirect converts the request to `GET`).
+    pub(crate) is_post: bool,
+    /// Serialized `POST` body for session-history replay if the navigation
+    /// commits as `POST` (cleared when a redirect downgrades to `GET`).
+    pub(crate) post_data: Option<protocol::network::PostData>,
+    /// Serialized initiator origin kept alongside `post_data` so reloads and
+    /// back/forward traversals preserve the request `Origin` header.
+    pub(crate) post_initiator: Option<String>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window
@@ -86,10 +95,10 @@ pub(crate) enum HeldCommit {
     /// Its load failed without a response, as `end` says: its error page.
     Failed,
     /// A blob URL's blob, whole, or how getting it failed.
-    Blob(protocol::network::LoadResult),
+    Blob(Box<protocol::network::LoadResult>),
     /// A document of the browser's own (`about:blank`, `about:srcdoc`).
     Page(
-        crate::render_process_host::CommittedDocument,
+        Box<crate::render_process_host::CommittedDocument>,
         crate::frame_tree::CommittedOrigin,
     ),
 }

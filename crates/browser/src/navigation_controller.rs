@@ -10,8 +10,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base::SequenceNumber;
-use protocol::network::ReferrerPolicy;
+use protocol::network::{PostData, ReferrerPolicy};
 use protocol::renderer::HistoryEntryParams;
+
+/// Maximum `POST` body size retained per [`FrameNavigationEntry`] for in-memory
+/// reload and back/forward replay; larger `POST` submissions still send in full
+/// (up to `MAX_FORM_POST_BODY_BYTES`) but downgrade to `GET` on replay.
+pub const MAX_HISTORY_POST_BODY_BYTES: usize = 4 << 20;
 
 use crate::frame_tree::{FrameTree, FrameTreeNodeId};
 use crate::site_info::SiteInfo;
@@ -52,6 +57,13 @@ pub struct FrameNavigationEntry {
     pub(crate) referrer: Option<String>,
     /// The request referrer policy used on the final hop of this item's load.
     pub(crate) referrer_policy: ReferrerPolicy,
+    /// Whether the final committed load used HTTP `POST`.
+    pub(crate) is_post: bool,
+    /// Retained `POST` body for reload / back-forward replay (omitted when
+    /// `body.len() > MAX_HISTORY_POST_BODY_BYTES` or after redirect to `GET`).
+    pub(crate) post_data: Option<PostData>,
+    /// Serialized initiator origin paired with `post_data` for replay `Origin`.
+    pub(crate) post_initiator: Option<String>,
 }
 
 /// A frame's place in an entry: its item, and its child frames' places.
@@ -279,6 +291,10 @@ struct Pending {
     /// in the item on commit (`committing_referrer`).
     referrer: Option<String>,
     referrer_policy: ReferrerPolicy,
+    /// Committed `POST` state stored in the item on commit (`committing_post_data`).
+    is_post: bool,
+    post_data: Option<PostData>,
+    post_initiator: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -393,6 +409,9 @@ impl NavigationController {
                 policy_container: None,
                 referrer: None,
                 referrer_policy: ReferrerPolicy::Default,
+                is_post: false,
+                post_data: None,
+                post_initiator: None,
             },
         );
     }
@@ -489,6 +508,20 @@ impl NavigationController {
         Some((item.referrer.clone(), item.referrer_policy))
     }
 
+    /// The retained `POST` body and initiator origin kept by the history item
+    /// that `frame`'s reload or traversal `navigation_id` to `url` loads again.
+    pub(crate) fn kept_post_data(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        url: &str,
+    ) -> Option<(PostData, Option<String>)> {
+        let item = self.kept_item(tree, frame, navigation_id, url)?;
+        let post_data = item.post_data.clone()?;
+        Some((post_data, item.post_initiator.clone()))
+    }
+
     /// The item `frame`'s navigation `navigation_id` to `url` goes to, if
     /// it goes to an entry there is (a reload, a traversal) whose item's
     /// document was at `url` too.
@@ -553,6 +586,31 @@ impl NavigationController {
         }
     }
 
+    /// Records the committed `POST` state for `navigation_id`; bodies larger
+    /// than [`MAX_HISTORY_POST_BODY_BYTES`] or non-`POST` commits discard the
+    /// body so session history memory stays bounded.
+    pub(crate) fn committing_post_data(
+        &mut self,
+        navigation_id: u64,
+        is_post: bool,
+        post_data: Option<PostData>,
+        post_initiator: Option<String>,
+    ) {
+        if let Some(pending) = self.pending.get_mut(&navigation_id) {
+            pending.is_post = is_post;
+            if is_post
+                && let Some(data) = post_data
+                && data.body.len() <= MAX_HISTORY_POST_BODY_BYTES
+            {
+                pending.post_data = Some(data);
+                pending.post_initiator = post_initiator;
+            } else {
+                pending.post_data = None;
+                pending.post_initiator = None;
+            }
+        }
+    }
+
     /// Where the entry a navigation of `kind` commits to will be, and how
     /// many entries there will be then, as things are now.
     fn place(&self, kind: NavigationType) -> (usize, usize) {
@@ -599,19 +657,8 @@ impl NavigationController {
         url: String,
     ) {
         let main_frame = frame == tree.root();
-        let (kind, site, policy_container, referrer, referrer_policy) =
-            self.pending.remove(&navigation_id).map_or(
-                (None, None, None, None, ReferrerPolicy::Default),
-                |pending| {
-                    (
-                        Some(pending.kind),
-                        pending.site,
-                        pending.policy_container,
-                        pending.referrer,
-                        pending.referrer_policy,
-                    )
-                },
-            );
+        let pending = self.pending.remove(&navigation_id);
+        let kind = pending.as_ref().map(|p| p.kind);
         self.pending
             .retain(|id, pending| *id > navigation_id || !(main_frame || pending.frame == frame));
         if main_frame {
@@ -628,10 +675,23 @@ impl NavigationController {
                 .map(|node| node.item)
             && let Some(item) = self.items.get_mut(&item_id)
         {
-            item.site_info = site;
-            item.policy_container = policy_container;
-            item.referrer = referrer;
-            item.referrer_policy = referrer_policy;
+            if let Some(pending) = pending {
+                item.site_info = pending.site;
+                item.policy_container = pending.policy_container;
+                item.referrer = pending.referrer;
+                item.referrer_policy = pending.referrer_policy;
+                item.is_post = pending.is_post;
+                item.post_data = pending.post_data;
+                item.post_initiator = pending.post_initiator;
+            } else {
+                item.site_info = None;
+                item.policy_container = None;
+                item.referrer = None;
+                item.referrer_policy = ReferrerPolicy::Default;
+                item.is_post = false;
+                item.post_data = None;
+                item.post_initiator = None;
+            }
         }
         self.sweep();
     }
@@ -842,6 +902,9 @@ impl NavigationController {
                 policy_container: before.policy_container,
                 referrer: before.referrer,
                 referrer_policy: before.referrer_policy,
+                is_post: before.is_post,
+                post_data: before.post_data,
+                post_initiator: before.post_initiator,
             },
         );
         if !root.place_keeping(&path, item, true) {
@@ -2069,6 +2132,93 @@ mod tests {
         assert_eq!(
             controller.kept_site(&tree, n1, 5, "https://c.test/2"),
             Some(site_c)
+        );
+    }
+
+    #[test]
+    fn post_data_retention_cap_redirect_clear_and_same_document_clone() {
+        let tree = frames();
+        let root = tree.root();
+        let mut controller = NavigationController::default();
+        let small = PostData {
+            content_type: "application/x-www-form-urlencoded".to_owned(),
+            body: protocol::BigBuffer::copy_from_slice(b"a=1"),
+        };
+
+        // 1. Committed POST within 4 MiB cap is retained across reload and traversal.
+        controller.did_start(1, root, NavigationType::NewEntry);
+        controller.committing_post_data(
+            1,
+            true,
+            Some(small.clone()),
+            Some("https://a.test".to_owned()),
+        );
+        controller.did_commit(&tree, root, 1, "https://a.test/post".into());
+
+        controller.did_start(2, root, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 2, "https://a.test/post"),
+            Some((small.clone(), Some("https://a.test".to_owned())))
+        );
+
+        // 2. Same-document commit inherits `is_post`, `post_data`, and `post_initiator`.
+        controller.did_commit_same_document(
+            &tree,
+            root,
+            "https://a.test/post#h".into(),
+            false,
+            None,
+        );
+        controller.did_start(3, root, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 3, "https://a.test/post#h"),
+            Some((small.clone(), Some("https://a.test".to_owned())))
+        );
+
+        // 3. Body exceeding `MAX_HISTORY_POST_BODY_BYTES` is dropped while `is_post` stays true.
+        let oversized = PostData {
+            content_type: "text/plain".to_owned(),
+            body: protocol::BigBuffer::from(vec![b'x'; MAX_HISTORY_POST_BODY_BYTES + 1]),
+        };
+        controller.did_start(4, root, NavigationType::NewEntry);
+        controller.committing_post_data(
+            4,
+            true,
+            Some(oversized),
+            Some("https://a.test".to_owned()),
+        );
+        controller.did_commit(&tree, root, 4, "https://a.test/big".into());
+        controller.did_start(5, root, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 5, "https://a.test/big"),
+            None
+        );
+        assert!(
+            controller
+                .item_at(&tree, root, 2)
+                .is_some_and(|i| i.is_post)
+        );
+
+        // 4. Non-POST commit (e.g. after 301/302/303 downgrade) discards `post_data`.
+        controller.did_start(6, root, NavigationType::NewEntry);
+        controller.committing_post_data(
+            6,
+            false,
+            Some(small.clone()),
+            Some("https://a.test".to_owned()),
+        );
+        controller.did_commit(&tree, root, 6, "https://a.test/get".into());
+        controller.did_start(7, root, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 7, "https://a.test/get"),
+            None
+        );
+
+        // 5. Back traversal to entry 0 still replays `small` POST.
+        controller.did_start(8, root, NavigationType::HistoryIndex(0));
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 8, "https://a.test/post"),
+            Some((small, Some("https://a.test".to_owned())))
         );
     }
 }

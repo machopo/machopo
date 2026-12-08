@@ -1035,6 +1035,7 @@ fn open(dom: &crate::TestDom, tree: &Tree) -> dom_api::OpenedWindow {
                 noopener: false,
                 noreferrer: false,
                 referrer_policy: protocol::network::ReferrerPolicy::Default,
+                post_data: None,
             },
         )
     })

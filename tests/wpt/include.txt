@@ -6187,16 +6187,52 @@ encoding/unsupported-labels.window.js
 encoding/utf-32-from-win1252.html
 encoding/utf-32.html
 
-# `FormData`, `FormDataEvent`, `SubmitEvent`, and `<form>` `GET` submission
-# (`<input type=image>` coordinate tests also need image loading for intrinsic
-# sizing; `constructor-formelement.html` checks lone surrogates on `input.name`,
-# which `DOMString` currently converts lossily; `iso2022jp-encode-form-errors-stateful.html`
-# reads `document.body.innerText`, which is not implemented yet).
+# `FormData`, `FormDataEvent`, `SubmitEvent`, `<form>` `GET`/`POST` submission,
+# and `Origin` header on navigation `POST` (`<input type=image>` coordinate
+# tests also need image loading for intrinsic sizing; `constructor-formelement.html`
+# checks lone surrogates on `input.name`, which `DOMString` currently converts
+# lossily; `iso2022jp-encode-form-errors-stateful.html` reads
+# `document.body.innerText`, which is not implemented yet; the remaining
+# `form-submission-target/` files require `BroadcastChannel`; `form-double-submit-multiple-targets.html`
+# assumes per-target queuing rather than per-form planned navigation; the
+# omitted `form-submission-0/` files rely on `<frame>`, `DataTransfer`,
+# constraint validation, `javascript:` cancellation, or dynamic input type
+# change during click activation).
 xhr/formdata/
+fetch/origin/
 html/semantics/forms/form-submission-0/FormDataEvent.window.js
 html/semantics/forms/form-submission-0/SubmitEvent.window.js
+html/semantics/forms/form-submission-0/action-encoding.html
+html/semantics/forms/form-submission-0/constructing-form-data-set.html
+html/semantics/forms/form-submission-0/form-data-set-empty-file.window.js
+html/semantics/forms/form-submission-0/form-data-set-usv.html
+html/semantics/forms/form-submission-0/form-double-submit-2.html
+html/semantics/forms/form-submission-0/form-double-submit-3.html
+html/semantics/forms/form-submission-0/form-double-submit-default-action.html
+html/semantics/forms/form-submission-0/form-double-submit-preventdefault-click.html
+html/semantics/forms/form-submission-0/form-double-submit-preventdefault.html
 html/semantics/forms/form-submission-0/form-double-submit-requestsubmit.html
+html/semantics/forms/form-submission-0/form-double-submit-to-different-origin-frame.html
+html/semantics/forms/form-submission-0/form-double-submit.html
+html/semantics/forms/form-submission-0/form-submission-algorithm.html
+html/semantics/forms/form-submission-0/form-submit-action.html
+html/semantics/forms/form-submission-0/form-submitters.html
 html/semantics/forms/form-submission-0/getactionurl.html
+html/semantics/forms/form-submission-0/historical.window.js
+html/semantics/forms/form-submission-0/implicit-submission.optional.html
+html/semantics/forms/form-submission-0/jsurl-form-submit.tentative.html
+html/semantics/forms/form-submission-0/multipart-formdata.window.js
+html/semantics/forms/form-submission-0/newline-normalization.html
+html/semantics/forms/form-submission-0/reparent-form-during-planned-navigation-task.html
+html/semantics/forms/form-submission-0/request-submit-activation.html
+html/semantics/forms/form-submission-0/submit-button-clicked-in-data-document.html
+html/semantics/forms/form-submission-0/submit-entity-body.html
+html/semantics/forms/form-submission-0/submit-event-shadow-host.html
+html/semantics/forms/form-submission-0/submit-event.html
+html/semantics/forms/form-submission-0/text-plain.window.js
+html/semantics/forms/form-submission-0/url-encoded.html
+html/semantics/forms/form-submission-0/urlencoded2.window.js
+html/semantics/forms/form-submission-target/form-target-iframe.html
 encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-han.html
 encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-hangul.html
 encoding/legacy-mb-japanese/euc-jp/eucjp-encode-form-errors-misc.html

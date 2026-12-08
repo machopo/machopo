@@ -163,6 +163,13 @@ pub enum PlannedFormTarget {
     },
 }
 
+/// Serialized entity body for an HTTP(S) `<form method="post">` submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormPostData {
+    pub content_type: String,
+    pub body: std::sync::Arc<[u8]>,
+}
+
 /// Payload queued by HTML's "plan to navigate" for a `<form>` element
 /// (Blink's `ScheduledFormSubmission`). GC-managed frame references live as
 /// direct `Member<...>` fields on `FormAssociation`.
@@ -172,6 +179,7 @@ pub struct PlannedFormNavigation {
     pub replace: bool,
     pub referrer_policy: crate::ReferrerPolicy,
     pub noreferrer: bool,
+    pub post_data: Option<FormPostData>,
     pub target: PlannedFormTarget,
 }
 

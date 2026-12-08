@@ -307,6 +307,24 @@ pub(crate) async fn load(
                     .await?;
                 cors.check_preflight(&url, &answer, &method, &headers)?;
             }
+        } else if request.mode == protocol::network::RequestMode::Navigate
+            && !matches!(method.as_str(), "GET" | "HEAD")
+        {
+            let initiator = request
+                .trusted
+                .as_ref()
+                .and_then(|trusted| trusted.initiator.as_deref())
+                .or(request.initiator.as_deref())
+                .unwrap_or("null");
+            let tainted = is_redirect_tainted_origin(initiator, &url_chain, &url);
+            crate::cors::append_non_cors_origin(
+                initiator,
+                tainted,
+                &method,
+                &url,
+                current_policy,
+                &mut sent,
+            );
         }
         // Attach `Referer` and Fetch Metadata (`Sec-Fetch-*`) before the HTTP
         // cache so `Vary: Referer` and `Vary: Sec-Fetch-*` match the hop.
@@ -423,6 +441,23 @@ pub(crate) async fn load(
     ))
 }
 
+/// Fetch's "redirect-tainted origin": whether any redirect hop left an origin
+/// different from `initiator` for another origin.
+fn is_redirect_tainted_origin(initiator: &str, chain: &[Url], url: &Url) -> bool {
+    let Ok(parsed) = Url::parse(initiator) else {
+        return false;
+    };
+    let origin = parsed.origin();
+    if !origin.is_tuple() {
+        return false;
+    }
+    let urls: Vec<&Url> = chain.iter().chain([url]).collect();
+    urls.iter().zip(urls.iter().skip(1)).any(|(last, next)| {
+        let last = last.origin();
+        next.origin() != last && origin != last
+    })
+}
+
 /// Fetch's "cross-origin embedder policy allows credentials" for the hop
 /// to `url` after `chain`: only a `no-cors` request of a `credentialless`
 /// client to another origin than its own (or after a redirect through one,
@@ -447,14 +482,7 @@ fn embedder_policy_allows_credentials(
         Ok(initiator) if initiator.origin().is_tuple() => initiator.origin(),
         _ => return false,
     };
-    // "redirect-tainted origin": a hop from another origin than the
-    // request's to yet another.
-    let urls: Vec<&Url> = chain.iter().chain([url]).collect();
-    let tainted = urls.iter().zip(urls.iter().skip(1)).any(|(last, next)| {
-        let last = last.origin();
-        next.origin() != last && origin != last
-    });
-    origin == url.origin() && !tainted
+    origin == url.origin() && !is_redirect_tainted_origin(initiator, chain, url)
 }
 
 /// Chromium's `Accept` header for each destination, minus the image

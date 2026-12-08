@@ -192,6 +192,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
         kind: protocol::renderer::BeginNavigationKind::To {
             url: "about:blank".into(),
             replace: false,
+            post_data: None,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,

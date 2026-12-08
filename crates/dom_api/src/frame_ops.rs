@@ -797,6 +797,7 @@ pub fn open_window<H: ScriptHost>(
             noopener: asked.noopener,
             noreferrer: asked.noreferrer,
             referrer_policy: asked.referrer_policy,
+            post_data: asked.post_data,
         });
         Some((frame, made))
     });
@@ -1272,7 +1273,13 @@ impl<E: FrameEngine> Frames<E> {
         let initiator_document = initiator.clone();
         let initiator = match self.of_document(dom, by) {
             Some(initiator) => initiator.id,
-            None if matches!(navigation, dom::FrameNavigation::To { .. }) => return,
+            None if matches!(
+                navigation,
+                dom::FrameNavigation::To { .. } | dom::FrameNavigation::Post { .. }
+            ) =>
+            {
+                return;
+            }
             None => frame,
         };
         let effective_request_policy = if noreferrer {
@@ -1296,7 +1303,9 @@ impl<E: FrameEngine> Frames<E> {
             .and_then(|client| client.navigate(&asked, dom));
         if let Some(begin_id) = begin_id {
             let url = match &navigation {
-                dom::FrameNavigation::To { url, .. } => Some(url.as_str()),
+                dom::FrameNavigation::To { url, .. } | dom::FrameNavigation::Post { url, .. } => {
+                    Some(url.as_str())
+                }
                 _ => None,
             };
             let child = !is_top;

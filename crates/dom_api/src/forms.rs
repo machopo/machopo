@@ -9,8 +9,8 @@
 //! `RadioNodeList`'s `value`.
 
 use dom::{
-    Event, EventFlags, FormItem, HtmlCollection, InputKind, NodeKind, NodeList, NodeRef, NodeRoot,
-    PlannedFormNavigation, PlannedFormTarget, TargetRoot, names,
+    Event, EventFlags, FormItem, FormPostData, HtmlCollection, InputKind, NodeKind, NodeList,
+    NodeRef, NodeRoot, PlannedFormNavigation, PlannedFormTarget, TargetRoot, names,
 };
 use elise::{Gc, Persistent};
 use encoding_rs::Encoding;
@@ -509,15 +509,14 @@ fn resolve_form_action<'gc>(
     submitter: Option<NodeRef<'gc>>,
     document: NodeRef<'gc>,
 ) -> Option<Url> {
+    // HTML §4.10.21.4 & §4.10.21.6: a present `formaction=""` on the submitter
+    // overrides the form's `action` and resolves to the document's URL rather
+    // than falling back to `form[action]`.
     let raw_action = submitter
         .and_then(|sub| cx.attribute_value_by_id(sub, names::local::FORMACTION))
+        .or_else(|| cx.attribute_value_by_id(form, names::local::ACTION))
         .map(|s| s.borrow().to_str().into_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            cx.attribute_value_by_id(form, names::local::ACTION)
-                .map(|s| s.borrow().to_str().into_owned())
-                .filter(|s| !s.is_empty())
-        });
+        .filter(|s| !s.is_empty());
     match raw_action {
         Some(action) => cx.resolve_url(document, &action),
         None => crate::history::document_url(cx, document),
@@ -540,10 +539,9 @@ fn mutate_action_url(
 /// (https://html.spec.whatwg.org/#form-submission-algorithm; Blink's
 /// `HTMLFormElement::PrepareForSubmission` / `Submit`).
 ///
-/// Supports `GET` submission and planned navigation (superseding any earlier
-/// pending submission on the same `<form>` via a monotonic generation counter).
-/// HTTP(S) `POST` runs validation, `SubmitEvent`, and `formdata` events, then
-/// stops before navigation until cross-process `POST` IPC is wired.
+/// Supports `GET` and `POST` submission with planned navigation (superseding
+/// any earlier pending submission on the same `<form>` via a monotonic
+/// generation counter).
 pub(crate) fn submit_form<H: ScriptHost>(
     host: &mut H,
     form: &NodeRoot,
@@ -625,7 +623,7 @@ pub(crate) fn submit_form<H: ScriptHost>(
         if method == "dialog" {
             return;
         }
-        let _enctype = sub_node
+        let enctype = sub_node
             .and_then(|sub| {
                 enumerated_keyword(cx, sub, names::local::FORMENCTYPE, ENCTYPES, ENCTYPES[0])
             })
@@ -639,17 +637,39 @@ pub(crate) fn submit_form<H: ScriptHost>(
         };
 
         let entries = crate::form_data::snapshot_entries(cx, entry_list.get(cx.gc));
-        match (action_url.scheme(), method) {
+        let post_data = match (action_url.scheme(), method) {
             ("http" | "https", "get") => {
                 mutate_action_url(&mut action_url, &entries, encoding);
+                None
             }
             ("http" | "https", "post") => {
-                // Cross-process HTTP(S) `POST` body transport is not wired yet.
-                return;
+                let (content_type, body) = match enctype {
+                    "multipart/form-data" => {
+                        let boundary = crate::form_data::generate_boundary();
+                        let body =
+                            crate::form_data::serialize_multipart(&entries, encoding, &boundary);
+                        (format!("multipart/form-data; boundary={boundary}"), body)
+                    }
+                    "text/plain" => (
+                        "text/plain".to_owned(),
+                        crate::form_data::serialize_text_plain(&entries, encoding),
+                    ),
+                    _ => (
+                        "application/x-www-form-urlencoded".to_owned(),
+                        crate::form_data::serialize_urlencoded(&entries, encoding).into_bytes(),
+                    ),
+                };
+                if body.len() > protocol::network::MAX_FORM_POST_BODY_BYTES {
+                    return;
+                }
+                Some(FormPostData {
+                    content_type,
+                    body: body.into(),
+                })
             }
-            ("data" | "file" | "about" | "blob" | "javascript" | "ftp", "get" | "post") => {}
+            ("data" | "file" | "about" | "blob" | "javascript" | "ftp", "get" | "post") => None,
             _ => return,
-        }
+        };
 
         let target_attr = sub_node
             .and_then(|sub| cx.attribute_value_by_id(sub, names::local::FORMTARGET))
@@ -719,6 +739,7 @@ pub(crate) fn submit_form<H: ScriptHost>(
             replace,
             referrer_policy,
             noreferrer,
+            post_data,
             target,
         };
         let generation =
@@ -734,7 +755,28 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
     form: &NodeRoot,
     generation: u64,
 ) {
-    let new_window = host.mutate(|cx| {
+    enum Deferred {
+        RemotePost {
+            target: [u8; 16],
+            source_doc: NodeRoot,
+            url: String,
+            replace: bool,
+            referrer_policy: dom::ReferrerPolicy,
+            post: FormPostData,
+        },
+        NewWindow {
+            source_doc: NodeRoot,
+            url: Url,
+            name: String,
+            user_gesture: bool,
+            noopener: bool,
+            noreferrer: bool,
+            referrer_policy: dom::ReferrerPolicy,
+            base_url: Option<String>,
+            post_data: Option<FormPostData>,
+        },
+    }
+    let deferred = host.mutate(|cx| {
         let (plan, source_doc, target_doc, target_remote) =
             cx.take_form_planned_navigation(form.get(cx.gc), generation)?;
         if !crate::history::is_fully_active(cx, source_doc) {
@@ -750,68 +792,140 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
                     return None;
                 }
                 let by = dom::NavigationInitiator::Document(source_doc);
-                crate::history::navigate_with_referrer(
-                    cx,
-                    chosen,
-                    url,
-                    plan.replace,
-                    by,
-                    plan.referrer_policy,
-                    plan.noreferrer,
-                );
+                match plan.post_data {
+                    Some(post) => {
+                        if !crate::history::may_navigate(cx, chosen, &url, by)
+                            || cx.unloading(chosen)
+                        {
+                            return None;
+                        }
+                        // `POST` never takes the same-document fragment shortcut
+                        // and does not collapse same-URL submits into `replace`.
+                        let replace = plan.replace || cx.is_initial_about_blank(chosen);
+                        cx.request_navigation_with_referrer(
+                            chosen,
+                            by,
+                            dom::FrameNavigation::Post {
+                                url: url.into(),
+                                replace,
+                                content_type: post.content_type,
+                                body: post.body,
+                            },
+                            plan.referrer_policy,
+                            plan.noreferrer,
+                        );
+                    }
+                    None => {
+                        crate::history::navigate_with_referrer(
+                            cx,
+                            chosen,
+                            url,
+                            plan.replace,
+                            by,
+                            plan.referrer_policy,
+                            plan.noreferrer,
+                        );
+                    }
+                }
                 None
             }
             PlannedFormTarget::Remote => {
                 let remote = target_remote?;
-                crate::hyperlink::navigate_chosen_remote_with_referrer(
-                    cx,
-                    source_doc,
-                    remote,
-                    url,
-                    plan.replace,
-                    plan.referrer_policy,
-                );
-                None
+                match plan.post_data {
+                    Some(post) => {
+                        if url.scheme() == "javascript"
+                            || cx.remote_window_detached(remote)
+                            || !crate::frame::sandbox_allows_remote_navigation(
+                                cx, source_doc, remote,
+                            )
+                        {
+                            return None;
+                        }
+                        let target = cx.remote_window_token(remote)?;
+                        Some(Deferred::RemotePost {
+                            target,
+                            source_doc: cx.root(source_doc),
+                            url: url.into(),
+                            replace: plan.replace,
+                            referrer_policy: plan.referrer_policy,
+                            post,
+                        })
+                    }
+                    None => {
+                        crate::hyperlink::navigate_chosen_remote_with_referrer(
+                            cx,
+                            source_doc,
+                            remote,
+                            url,
+                            plan.replace,
+                            plan.referrer_policy,
+                        );
+                        None
+                    }
+                }
             }
             PlannedFormTarget::NewWindow {
                 name,
                 noopener,
                 user_gesture,
                 base_url,
-            } => Some((
-                cx.root(source_doc),
+            } => Some(Deferred::NewWindow {
+                source_doc: cx.root(source_doc),
                 url,
                 name,
                 user_gesture,
                 noopener,
-                plan.noreferrer,
-                plan.referrer_policy,
+                noreferrer: plan.noreferrer,
+                referrer_policy: plan.referrer_policy,
                 base_url,
-            )),
+                post_data: plan.post_data,
+            }),
         }
     });
-    if let Some((
-        source_doc,
-        url,
-        name,
-        user_gesture,
-        noopener,
-        noreferrer,
-        referrer_policy,
-        base_url,
-    )) = new_window
-    {
-        let _ = crate::frame::open_new_window(
-            host,
-            &source_doc,
-            Some(url),
-            &name,
+    match deferred {
+        Some(Deferred::RemotePost {
+            target,
+            source_doc,
+            url,
+            replace,
+            referrer_policy,
+            post,
+        }) => {
+            host.navigate_remote_post(
+                target,
+                &source_doc,
+                &url,
+                replace,
+                referrer_policy,
+                &post.content_type,
+                &post.body,
+            );
+        }
+        Some(Deferred::NewWindow {
+            source_doc,
+            url,
+            name,
             user_gesture,
             noopener,
             noreferrer,
             referrer_policy,
-            base_url.and_then(|raw| Url::parse(&raw).ok()),
-        );
+            base_url,
+            post_data,
+        }) => {
+            let _ = crate::frame::open_new_window(
+                host,
+                &source_doc,
+                Some(url),
+                &name,
+                user_gesture,
+                noopener,
+                noreferrer,
+                referrer_policy,
+                base_url.and_then(|raw| Url::parse(&raw).ok()),
+                post_data,
+            );
+        }
+        None => {}
     }
 }
 

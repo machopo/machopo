@@ -1,0 +1,16 @@
+# about:demo's form submission preview (`SubmitEvent`, `FormData`, Enter
+# implicit submission) and a real HTTP GET form submission navigation.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #form-submit-demo
+click #submit-post
+wait-text #submit-note "Submitted (POST) via submit-post: name=machopo&via=post"
+click #submit-name
+key Enter
+wait-text #submit-note "Submitted (GET) via submit-get: name=machopo&via=get"
+navigate-site a.test pages/form-submit.html
+wait-loaded
+click #go
+wait-title "Form submission result"
+wait-text #result "?q=hello&btn=ok"

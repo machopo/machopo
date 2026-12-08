@@ -181,6 +181,15 @@ pub enum FrameNavigation {
     /// loads it (the top-level frame's, the browser), its entry taking the
     /// current one's place if `replace`.
     To { url: String, replace: bool },
+    /// HTTP(S) `<form method="post">` navigation to `url` carrying its
+    /// serialized `content_type` and `body` (separate from [`Self::To`] so
+    /// non-form callers stay untouched).
+    Post {
+        url: String,
+        replace: bool,
+        content_type: String,
+        body: std::sync::Arc<[u8]>,
+    },
     /// `location.reload()`, `history.go(0)`.
     Reload,
     /// Within the document, which happened (HTML's navigate to a fragment,

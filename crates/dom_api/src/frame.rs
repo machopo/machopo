@@ -727,6 +727,9 @@ pub struct WindowOpen<'a> {
     /// Element-level referrer policy override (`<a referrerpolicy>` /
     /// `<area referrerpolicy>`), or `Default` to inherit the opener's policy.
     pub referrer_policy: protocol::network::ReferrerPolicy,
+    /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
+    /// opens a new window.
+    pub post_data: Option<(&'a str, &'a [u8])>,
 }
 
 /// What was made of a new window (`frame_ops::open_window`).
@@ -869,6 +872,7 @@ pub(crate) fn open<H: ScriptHost>(
             dom::ReferrerPolicy::Default
         },
         entry_base_url,
+        None,
     )
     .map(crate::typed::DomWindowRoot::Local))
 }
@@ -900,6 +904,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     noreferrer: bool,
     referrer_policy: dom::ReferrerPolicy,
     creator_base_url: Option<url::Url>,
+    post_data: Option<dom::FormPostData>,
 ) -> Option<Persistent<dom::Window>> {
     let creator_base_url = creator_base_url.filter(|_| {
         url.as_ref().is_none_or(|url| {
@@ -925,6 +930,9 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             noopener,
             noreferrer,
             referrer_policy: effective_policy,
+            post_data: post_data
+                .as_ref()
+                .map(|data| (data.content_type.as_str(), data.body.as_ref())),
         },
     );
     let new_document = match opened {
@@ -945,13 +953,22 @@ pub(crate) fn open_new_window<H: ScriptHost>(
         // its initial `about:blank`, no `load` fired (Blink commits it in
         // place).
         if let Some(url) = url.filter(|url| !url_matches_about_blank(url)) {
-            cx.request_navigation_with_referrer(
-                new_document,
-                dom::NavigationInitiator::Document(opener.get(cx.gc)),
-                dom::FrameNavigation::To {
+            let navigation = match post_data {
+                Some(post) => dom::FrameNavigation::Post {
+                    url: url.into(),
+                    replace: false,
+                    content_type: post.content_type,
+                    body: post.body,
+                },
+                None => dom::FrameNavigation::To {
                     url: url.into(),
                     replace: false,
                 },
+            };
+            cx.request_navigation_with_referrer(
+                new_document,
+                dom::NavigationInitiator::Document(opener.get(cx.gc)),
+                navigation,
                 effective_policy,
                 noreferrer,
             );

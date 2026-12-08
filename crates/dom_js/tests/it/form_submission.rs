@@ -34,6 +34,7 @@ struct RecordedOpen {
     noopener: bool,
     noreferrer: bool,
     referrer_policy: ReferrerPolicy,
+    post_data: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ struct RecordedRemoteNav {
     url: String,
     replace: bool,
     referrer_policy: ReferrerPolicy,
+    post_data: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +97,9 @@ impl FrameClient for RecordingClient {
             noopener: asked.noopener,
             noreferrer: asked.noreferrer,
             referrer_policy: asked.referrer_policy,
+            post_data: asked
+                .post_data
+                .map(|(ct, body)| (ct.to_owned(), body.to_vec())),
         });
         NewWindow::Ignored
     }
@@ -113,6 +118,27 @@ impl FrameClient for RecordingClient {
             url: url.to_owned(),
             replace,
             referrer_policy,
+            post_data: None,
+        });
+    }
+
+    fn navigate_remote_post(
+        &mut self,
+        target: RemoteFrameToken,
+        _: LocalFrameToken,
+        url: &str,
+        replace: bool,
+        _: bool,
+        referrer_policy: ReferrerPolicy,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        self.remote_navs.borrow_mut().push(RecordedRemoteNav {
+            target,
+            url: url.to_owned(),
+            replace,
+            referrer_policy,
+            post_data: Some((content_type.to_owned(), body.to_vec())),
         });
     }
 }
@@ -537,6 +563,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
                 noopener: true,
                 noreferrer: false,
                 referrer_policy: ReferrerPolicy::Default,
+                post_data: None,
             },
             RecordedOpen {
                 url: "https://example.test/pop2?".to_owned(),
@@ -544,6 +571,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
                 noopener: false,
                 noreferrer: false,
                 referrer_policy: ReferrerPolicy::Default,
+                post_data: None,
             },
         ]
     );
@@ -582,9 +610,9 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
     assert_eq!(navs.len(), 1);
     assert_eq!(navs[0].navigation, to("https://example.test/child?", false));
 
-    // HTTP POST (until cross-process POST IPC is wired) and `method=dialog`
-    // fire `submit` and `formdata` events and queue no navigation.
-    // `data:`, `about:`, `javascript:` GET navigate without mutating query.
+    // HTTP POST emits `FrameNavigation::Post`; `method=dialog` fires `submit`
+    // and `formdata` events and queues no navigation; `data:` navigates without
+    // mutating query.
     assert_eq!(
         eval_on(
             &mut engine,
@@ -607,12 +635,25 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
     engine.run_all_due_tasks();
     assert_eq!(
         client.take_navs(),
-        [RecordedNav {
-            frame: top_token,
-            navigation: to("data:text/plain,hello", false),
-            referrer_policy: ReferrerPolicy::Default,
-            noreferrer: false,
-        }]
+        [
+            RecordedNav {
+                frame: top_token,
+                navigation: FrameNavigation::Post {
+                    url: "https://example.test/post".to_owned(),
+                    replace: false,
+                    content_type: "application/x-www-form-urlencoded".to_owned(),
+                    body: b"k=v".as_slice().into(),
+                },
+                referrer_policy: ReferrerPolicy::Default,
+                noreferrer: false,
+            },
+            RecordedNav {
+                frame: top_token,
+                navigation: to("data:text/plain,hello", false),
+                referrer_policy: ReferrerPolicy::Default,
+                noreferrer: false,
+            },
+        ]
     );
 
     // `SandboxFlags::FORMS` blocks both `submit()` and `requestSubmit()` before `submit`,
@@ -852,13 +893,121 @@ fn remote_form_submission_respects_noreferrer() {
                 url: "https://a.test/priv?k=1".to_owned(),
                 replace: false,
                 referrer_policy: ReferrerPolicy::NoReferrer,
+                post_data: None,
             },
             RecordedRemoteNav {
                 target: crate::remote_message::TOP,
                 url: "https://a.test/pub?".to_owned(),
                 replace: false,
                 referrer_policy: ReferrerPolicy::Default,
+                post_data: None,
             },
         ]
+    );
+
+    // Cross-process `POST` calls `navigate_remote_post` with body + policy.
+    crate::remote_message::eval(
+        &mut engine,
+        root,
+        "(() => { \
+           document.body.innerHTML = \
+             '<form id=rp method=post enctype=\"text/plain\" target=_top rel=noreferrer action=\"https://a.test/submit\">' + \
+               '<input name=a value=\"hello\">' + \
+             '</form>'; \
+           document.getElementById('rp').submit(); \
+           return 'ok'; \
+         })()",
+    );
+    engine.run_all_due_tasks();
+    assert_eq!(
+        client.take_remote_navs(),
+        [RecordedRemoteNav {
+            target: crate::remote_message::TOP,
+            url: "https://a.test/submit".to_owned(),
+            replace: false,
+            referrer_policy: ReferrerPolicy::NoReferrer,
+            post_data: Some(("text/plain".to_owned(), b"a=hello\r\n".to_vec())),
+        }]
+    );
+}
+
+#[test]
+fn post_submission_enctypes_fragment_and_new_window() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    let _doc = engine
+        .create_window(top, "https://example.test/page.html", Instant::now())
+        .expect("window");
+    let client = RecordingClient::default();
+    engine.set_frame_client(Box::new(client.clone()));
+    engine.document_ready(top, DocumentReadiness::Loaded);
+
+    // 1. All three `enctype`s, `formmethod`/`formenctype` overrides, and `accept-charset`.
+    // 2. Same-URL `#frag` `POST` sends a real `FrameNavigation::Post` (not `SameDocument`, `replace: false`).
+    // 3. `_blank` `POST` carries `post_data` in `NewWindowAsked`.
+    eval_on(
+        &mut engine,
+        "document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
+         document.body.innerHTML =
+           '<form id=u method=post action=\"/u\" accept-charset=\"iso-2022-jp\"><input name=k value=\"\\u3042\"></form>' +
+           '<form id=t method=get action=\"/page.html#frag\"><input name=x value=\"a b\">' +
+             '<button id=tp formmethod=post formenctype=\"text/plain\">go</button></form>' +
+           '<form id=m method=post enctype=\"multipart/form-data\" target=_blank action=\"/up\"><input name=n value=\"v\"></form>';
+         document.getElementById('u').submit();
+         document.getElementById('t').requestSubmit(document.getElementById('tp'));
+         document.getElementById('m').submit(); 0",
+    );
+    engine.run_all_due_tasks();
+    let navs = client.take_navs();
+    assert_eq!(navs.len(), 2);
+    assert_eq!(
+        navs[0].navigation,
+        FrameNavigation::Post {
+            url: "https://example.test/u".to_owned(),
+            replace: false,
+            content_type: "application/x-www-form-urlencoded".to_owned(),
+            body: b"k=%1B%24B%24%22%1B%28B".as_slice().into(),
+        }
+    );
+    assert_eq!(
+        navs[1].navigation,
+        FrameNavigation::Post {
+            url: "https://example.test/page.html#frag".to_owned(),
+            replace: false,
+            content_type: "text/plain".to_owned(),
+            body: b"x=a b\r\n".as_slice().into(),
+        }
+    );
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].url, "https://example.test/up");
+    assert!(opens[0].noopener);
+    let (ct, body) = opens[0].post_data.as_ref().expect("multipart post_data");
+    let boundary = ct
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("multipart boundary header");
+    assert!(boundary.starts_with("----WebKitFormBoundary"));
+    let body_str = std::str::from_utf8(body).expect("utf8 multipart");
+    assert!(body_str.contains(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--{boundary}--\r\n"
+    )));
+
+    // 4. Present empty `formaction=""` overrides `<form action="...">` and resolves
+    // to the document URL (HTML §4.10.21.4 & §4.10.21.6).
+    eval_on(
+        &mut engine,
+        "document.body.innerHTML =
+           '<form id=ea method=get action=\"/other\"><button id=eb formaction=\"\">go</button></form>';
+         document.getElementById('ea').requestSubmit(document.getElementById('eb')); 0",
+    );
+    engine.run_all_due_tasks();
+    let navs = client.take_navs();
+    assert_eq!(navs.len(), 1);
+    assert_eq!(
+        navs[0].navigation,
+        FrameNavigation::To {
+            url: "https://example.test/page.html?".to_owned(),
+            replace: false,
+        }
     );
 }

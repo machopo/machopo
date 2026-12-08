@@ -156,29 +156,11 @@ impl<'r> Cors<'r> {
         if matches!(method, "GET" | "HEAD") {
             return;
         }
-        let mut origin = self.request_origin();
-        if self.request.mode != RequestMode::Cors {
-            match policy.effective() {
-                ReferrerPolicy::NoReferrer => origin = "null",
-                ReferrerPolicy::NoReferrerWhenDowngrade
-                | ReferrerPolicy::StrictOrigin
-                | ReferrerPolicy::StrictOriginWhenCrossOrigin
-                | ReferrerPolicy::Default => {
-                    if origin.starts_with("https://") && target.scheme() != "https" {
-                        origin = "null";
-                    }
-                }
-                ReferrerPolicy::SameOrigin => {
-                    if !same_origin(target, origin) {
-                        origin = "null";
-                    }
-                }
-                ReferrerPolicy::Origin
-                | ReferrerPolicy::OriginWhenCrossOrigin
-                | ReferrerPolicy::UnsafeUrl => {}
-            }
+        if self.request.mode == RequestMode::Cors {
+            headers.push(("Origin".to_owned(), self.request_origin().to_owned()));
+            return;
         }
-        headers.push(("Origin".to_owned(), origin.to_owned()));
+        append_non_cors_origin(self.origin, self.tainted, method, target, policy, headers);
     }
 
     /// The headers of the preflight a CORS request of `method` with
@@ -330,4 +312,42 @@ impl<'r> Cors<'r> {
         }
         response
     }
+}
+
+/// Fetch's "append a request `Origin` header" for non-CORS request modes
+/// (`no-cors`, `same-origin`, `navigate`): skips `GET`/`HEAD`, masks tainted
+/// origins to `"null"`, and applies `policy` downgrade / cross-origin masking
+/// (Chromium's `URLRequestHttpJob::SetOriginHeader`).
+pub(crate) fn append_non_cors_origin(
+    origin: &str,
+    tainted: bool,
+    method: &str,
+    target: &Url,
+    policy: ReferrerPolicy,
+    headers: &mut Vec<(String, String)>,
+) {
+    if matches!(method, "GET" | "HEAD") {
+        return;
+    }
+    let mut value = if tainted { "null" } else { origin };
+    match policy.effective() {
+        ReferrerPolicy::NoReferrer => value = "null",
+        ReferrerPolicy::NoReferrerWhenDowngrade
+        | ReferrerPolicy::StrictOrigin
+        | ReferrerPolicy::StrictOriginWhenCrossOrigin
+        | ReferrerPolicy::Default => {
+            if value.starts_with("https://") && target.scheme() != "https" {
+                value = "null";
+            }
+        }
+        ReferrerPolicy::SameOrigin => {
+            if !same_origin(target, value) {
+                value = "null";
+            }
+        }
+        ReferrerPolicy::Origin
+        | ReferrerPolicy::OriginWhenCrossOrigin
+        | ReferrerPolicy::UnsafeUrl => {}
+    }
+    headers.push(("Origin".to_owned(), value.to_owned()));
 }

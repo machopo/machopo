@@ -1683,6 +1683,7 @@ fn page_navigates(web_contents: &mut TestTab, url: &str) {
         kind: BeginNavigationKind::To {
             url: url.into(),
             replace: false,
+            post_data: None,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,
@@ -1711,6 +1712,95 @@ fn a_page_may_not_navigate_to_a_data_url() {
     assert_eq!(web_contents.take_opened(), []);
     web_contents.navigate("data:text/html,x");
     assert_eq!(web_contents.latest_navigation_id(), 1);
+    web_contents.shutdown();
+}
+
+/// Invalid `PostData` (disallowed MIME, CR/LF injection, or non-HTTP(S) URL)
+/// kills the offending renderer with `BadMessageReason::InvalidPostData` on
+/// both `BeginNavigation` and `CreateNewWindow`.
+#[test]
+fn invalid_post_data_kills_renderer() {
+    let cases = [
+        ("https://a.test/post", "application/json"),
+        ("https://a.test/post", "text/plain\r\nX-Evil: 1"),
+        ("javascript:alert(1)", "text/plain"),
+        ("data:text/html,hi", "application/x-www-form-urlencoded"),
+    ];
+    for (url, ct) in cases {
+        let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
+        let main = web_contents.frame_tree().root_local_token();
+        web_contents.on_renderer_message(&RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Local(main),
+            initiator: main,
+            id: 1,
+            kind: BeginNavigationKind::To {
+                url: url.to_owned(),
+                replace: false,
+                post_data: Some(protocol::network::PostData {
+                    content_type: ct.to_owned(),
+                    body: protocol::BigBuffer::copy_from_slice(b"k=v"),
+                }),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: true,
+            referrer_policy: Default::default(),
+        });
+        assert!(web_contents.is_crashed(), "BeginNavigation {url} {ct}");
+        assert_eq!(web_contents.latest_navigation_id(), 0, "{url} {ct}");
+        web_contents.shutdown();
+    }
+
+    for (url, ct) in [
+        ("", "text/plain"),
+        ("https://a.test/pop", "application/octet-stream"),
+    ] {
+        let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
+        let main = web_contents.frame_tree().root_local_token();
+        web_contents.on_renderer_message(&RendererHostMsg::CreateNewWindow {
+            request_id: 9,
+            opener: main,
+            url: url.to_owned(),
+            name: String::new(),
+            user_gesture: true,
+            noopener: true,
+            noreferrer: false,
+            referrer_policy: Default::default(),
+            post_data: Some(protocol::network::PostData {
+                content_type: ct.to_owned(),
+                body: protocol::BigBuffer::copy_from_slice(b"k=v"),
+            }),
+        });
+        assert!(web_contents.is_crashed(), "CreateNewWindow {url} {ct}");
+        assert!(web_contents.take_new_windows().is_empty(), "{url} {ct}");
+        web_contents.shutdown();
+    }
+
+    // Valid `CreateNewWindow` with `post_data` preserves it through `open_url_params()`.
+    let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
+    web_contents.set_opens_windows(true);
+    let main = web_contents.frame_tree().root_local_token();
+    let pd = protocol::network::PostData {
+        content_type: "text/plain".to_owned(),
+        body: protocol::BigBuffer::copy_from_slice(b"hello=world\r\n"),
+    };
+    web_contents.on_renderer_message(&RendererHostMsg::CreateNewWindow {
+        request_id: 10,
+        opener: main,
+        url: "https://a.test/pop".to_owned(),
+        name: String::new(),
+        user_gesture: true,
+        noopener: true,
+        noreferrer: false,
+        referrer_policy: Default::default(),
+        post_data: Some(pd.clone()),
+    });
+    assert!(!web_contents.is_crashed());
+    let opened = web_contents.take_new_windows();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].url, "https://a.test/pop");
+    let _params = opened[0].open_url_params();
     web_contents.shutdown();
 }
 
@@ -1821,6 +1911,123 @@ mod links {
                 return found;
             }
         }
+    }
+
+    /// End-to-end HTTP `POST` form submission: `reload()` and `go_back()`
+    /// replay `POST` with `Content-Type`, body, and `Origin`; a `302` redirect
+    /// to `GET` clears stored `post_data` so `reload()` sends `GET`; a `307`
+    /// redirect preserves `POST` across `reload()`.
+    #[test]
+    fn post_data_replay_and_redirect_clear() {
+        let form = |action: &str, name: &str, val: &str| {
+            format!(
+                "<!doctype html><form id=f method=post enctype=\"text/plain\" action=\"{action}\">\
+                 <input name=\"{name}\" value=\"{val}\"></form>\
+                 <script>addEventListener('load', () => setTimeout(() => f.submit(), 0));</script>"
+            )
+        };
+        let srv = server(&[
+            ("/f-echo", Route::ok("text/html", form("/echo", "k", "v"))),
+            ("/echo", Route::ok("text/html", "<title>echo</title>")),
+            ("/other", Route::ok("text/html", "<title>other</title>")),
+            (
+                "/f-302",
+                Route::ok("text/html", form("/redir302", "r", "1")),
+            ),
+            ("/redir302", Route::redirect(302, "/land")),
+            ("/land", Route::ok("text/html", "<title>land</title>")),
+            (
+                "/f-307",
+                Route::ok("text/html", form("/redir307", "r", "2")),
+            ),
+            ("/redir307", Route::redirect(307, "/kept")),
+            ("/kept", Route::ok("text/html", "<title>kept</title>")),
+        ]);
+        let origin = url::Url::parse(&srv.url("/"))
+            .expect("server url")
+            .origin()
+            .ascii_serialization();
+        let (mut web_contents, host_rx) = tab();
+        let wait_title = |wc: &mut TestTab, expected: &str| {
+            wait_for(wc, &host_rx, |msg| match msg {
+                RendererHostMsg::UpdateTitle(t) if t == expected => Some(()),
+                _ => None,
+            });
+        };
+        let wait_latest_load = |wc: &mut TestTab| {
+            let latest = wc.latest_navigation_id();
+            wait_for(wc, &host_rx, |msg| match msg {
+                RendererHostMsg::DidFinishLoad { navigation_id, .. }
+                    if *navigation_id == latest =>
+                {
+                    Some(())
+                }
+                _ => None,
+            });
+        };
+
+        // 1. Direct POST, reload replay, and back-forward replay.
+        web_contents.navigate(srv.url("/f-echo"));
+        wait_title(&mut web_contents, "echo");
+        web_contents.reload();
+        wait_latest_load(&mut web_contents);
+        web_contents.navigate(srv.url("/other"));
+        wait_title(&mut web_contents, "other");
+        assert!(web_contents.go_back());
+        wait_latest_load(&mut web_contents);
+
+        let echo_reqs: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|r| r.target == "/echo")
+            .collect();
+        assert_eq!(echo_reqs.len(), 3, "{echo_reqs:?}");
+        for req in &echo_reqs {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.header("content-type"), Some("text/plain"));
+            assert_eq!(req.header("origin"), Some(origin.as_str()));
+            assert_eq!(req.body, b"k=v\r\n");
+        }
+
+        // 2. POST -> 302 -> GET clears saved post_data before reload.
+        web_contents.navigate(srv.url("/f-302"));
+        wait_title(&mut web_contents, "land");
+        web_contents.reload();
+        wait_latest_load(&mut web_contents);
+
+        let land_reqs: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|r| r.target == "/land")
+            .collect();
+        assert_eq!(land_reqs.len(), 2, "{land_reqs:?}");
+        for req in &land_reqs {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.header("content-type"), None);
+            assert_eq!(req.header("origin"), None);
+            assert!(req.body.is_empty());
+        }
+
+        // 3. POST -> 307 -> POST preserves saved post_data across reload.
+        web_contents.navigate(srv.url("/f-307"));
+        wait_title(&mut web_contents, "kept");
+        web_contents.reload();
+        wait_latest_load(&mut web_contents);
+
+        let kept_reqs: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|r| r.target == "/kept")
+            .collect();
+        assert_eq!(kept_reqs.len(), 2, "{kept_reqs:?}");
+        for req in &kept_reqs {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.header("content-type"), Some("text/plain"));
+            assert_eq!(req.header("origin"), Some(origin.as_str()));
+            assert_eq!(req.body, b"r=2\r\n");
+        }
+
+        web_contents.shutdown();
     }
 
     /// `about:crash` ends the renderer, and nothing more comes from it; the
@@ -5834,6 +6041,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 noopener: false,
                 noreferrer: false,
                 referrer_policy: Default::default(),
+                post_data: None,
             },
             |_, _| RendererHostMsg::DidChangeName {
                 frame: LocalFrameToken([0xEE; 16]),

@@ -518,3 +518,171 @@ fn data_url_computes_effective_referrer() {
         Some("https://a.test/")
     );
 }
+
+#[test]
+fn navigate_post_origin_header_and_redirects() {
+    let srv = server(&[
+        ("/ok", Route::ok("text/plain", "ok")),
+        ("/r302", Route::redirect(302, "/ok")),
+        ("/r303", Route::redirect(303, "/ok")),
+    ]);
+    let origin_a = srv
+        .url_for_host("a.test", "")
+        .trim_end_matches('/')
+        .to_owned();
+    let url_a = srv.url_for_host("a.test", "/ok");
+    let url_b = srv.url_for_host("b.test", "/ok");
+    let network = network();
+
+    let send_nav = |method: &str,
+                    url: &str,
+                    initiator: Option<&str>,
+                    policy: ReferrerPolicy|
+     -> Option<String> {
+        let mut req = ResourceRequest::new(url, RequestDestination::Document);
+        req.mode = RequestMode::Navigate;
+        req.method = method.to_owned();
+        req.referrer_policy = policy;
+        if method == "POST" {
+            req.headers.push((
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ));
+            req.body = Some(protocol::BigBuffer::copy_from_slice(b"k=v"));
+        }
+        req.trusted = Some(TrustedParams {
+            initiator: initiator.map(str::to_owned),
+            ..TrustedParams::default()
+        });
+        load(&network, req).expect("nav request succeeds");
+        let last = srv.requests().into_iter().last().expect("recorded");
+        last.header("origin").map(str::to_owned)
+    };
+
+    // GET navigation omits `Origin`.
+    assert_eq!(
+        send_nav("GET", &url_a, Some(&origin_a), ReferrerPolicy::Default),
+        None
+    );
+    // Same-origin and cross-origin POST carry initiator `Origin`.
+    assert_eq!(
+        send_nav("POST", &url_a, Some(&origin_a), ReferrerPolicy::Default).as_deref(),
+        Some(origin_a.as_str())
+    );
+    assert_eq!(
+        send_nav("POST", &url_b, Some(&origin_a), ReferrerPolicy::Default).as_deref(),
+        Some(origin_a.as_str())
+    );
+    // Missing or opaque initiator sends `null`.
+    assert_eq!(
+        send_nav("POST", &url_b, None, ReferrerPolicy::Default).as_deref(),
+        Some("null")
+    );
+    assert_eq!(
+        send_nav("POST", &url_b, Some("null"), ReferrerPolicy::Default).as_deref(),
+        Some("null")
+    );
+    // ReferrerPolicy masking: `no-referrer`, `same-origin`, and HTTPS -> HTTP downgrade.
+    assert_eq!(
+        send_nav("POST", &url_a, Some(&origin_a), ReferrerPolicy::NoReferrer).as_deref(),
+        Some("null")
+    );
+    assert_eq!(
+        send_nav("POST", &url_a, Some(&origin_a), ReferrerPolicy::SameOrigin).as_deref(),
+        Some(origin_a.as_str())
+    );
+    assert_eq!(
+        send_nav("POST", &url_b, Some(&origin_a), ReferrerPolicy::SameOrigin).as_deref(),
+        Some("null")
+    );
+    assert_eq!(
+        send_nav(
+            "POST",
+            &url_b,
+            Some("https://a.test"),
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        )
+        .as_deref(),
+        Some("null")
+    );
+    assert_eq!(
+        send_nav(
+            "POST",
+            &url_b,
+            Some("https://a.test"),
+            ReferrerPolicy::UnsafeUrl
+        )
+        .as_deref(),
+        Some("https://a.test")
+    );
+
+    // 302 and 303 convert POST -> GET and strip `Origin`, `content-type`, and body.
+    for path in ["/r302", "/r303"] {
+        let target = srv.url_for_host("a.test", path);
+        assert_eq!(
+            send_nav("POST", &target, Some(&origin_a), ReferrerPolicy::Default),
+            None
+        );
+        let final_req = srv.requests().into_iter().last().expect("final hop");
+        assert_eq!(final_req.method, "GET");
+        assert_eq!(final_req.header("content-type"), None);
+        assert!(final_req.body.is_empty());
+    }
+
+    // Separate server so 307 redirect targets match the exact bound port.
+    let target_server = server(&[("/ok", Route::ok("text/plain", "ok"))]);
+    let redir_c = target_server.url_for_host("c.test", "/ok");
+    let redir_b = target_server.url_for_host("b.test", "/ok");
+    let hop_server = server(&[
+        ("/to-c", Route::redirect(307, &redir_c)),
+        ("/to-b", Route::redirect(307, &redir_b)),
+    ]);
+    let hop_origin_a = hop_server
+        .url_for_host("a.test", "")
+        .trim_end_matches('/')
+        .to_owned();
+
+    // `a.test` -> `a.test/to-b` (307) -> `b.test/ok`: initiator == first hop, NOT tainted.
+    let mut untainted = ResourceRequest::new(
+        hop_server.url_for_host("a.test", "/to-b"),
+        RequestDestination::Document,
+    );
+    untainted.mode = RequestMode::Navigate;
+    untainted.method = "POST".to_owned();
+    untainted.headers.push((
+        "content-type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    ));
+    untainted.body = Some(protocol::BigBuffer::copy_from_slice(b"k=1"));
+    untainted.trusted = Some(TrustedParams {
+        initiator: Some(hop_origin_a.clone()),
+        ..TrustedParams::default()
+    });
+    load(&network, untainted).expect("untainted 307");
+    let req1 = target_server.requests().into_iter().last().expect("req1");
+    assert_eq!(req1.method, "POST");
+    assert_eq!(req1.body, b"k=1");
+    assert_eq!(req1.header("origin"), Some(hop_origin_a.as_str()));
+
+    // `a.test` -> `b.test/to-c` (307) -> `c.test/ok`: cross-origin hop from non-initiator => TAINTED (`null`).
+    let mut tainted = ResourceRequest::new(
+        hop_server.url_for_host("b.test", "/to-c"),
+        RequestDestination::Document,
+    );
+    tainted.mode = RequestMode::Navigate;
+    tainted.method = "POST".to_owned();
+    tainted.headers.push((
+        "content-type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    ));
+    tainted.body = Some(protocol::BigBuffer::copy_from_slice(b"k=2"));
+    tainted.trusted = Some(TrustedParams {
+        initiator: Some(hop_origin_a),
+        ..TrustedParams::default()
+    });
+    load(&network, tainted).expect("tainted 307");
+    let req2 = target_server.requests().into_iter().last().expect("req2");
+    assert_eq!(req2.method, "POST");
+    assert_eq!(req2.body, b"k=2");
+    assert_eq!(req2.header("origin"), Some("null"));
+}

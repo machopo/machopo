@@ -1272,7 +1272,12 @@ pub enum BeginNavigationKind {
     /// To `url` (a link followed, `location`), its entry taking the
     /// current one's place in the session history if `replace`
     /// (`location.replace`; Chromium's `should_replace_current_entry`).
-    To { url: String, replace: bool },
+    To {
+        url: String,
+        replace: bool,
+        /// Optional HTTP(S) `POST` body from HTML form submission.
+        post_data: Option<crate::network::PostData>,
+    },
     /// The frame's document loaded again (`location.reload()`), as the
     /// browser's own reload does.
     Reload,
@@ -1621,6 +1626,10 @@ pub enum RendererHostMsg {
         /// Request-level referrer policy override; [`ReferrerPolicy::Default`]
         /// inherits the opener's policy container.
         referrer_policy: crate::network::ReferrerPolicy,
+        /// Optional HTTP(S) `POST` body when a `<form method="post">` targets
+        /// a new window (carried even when `noopener == false` because the
+        /// browser may force `noopener` on process-lock or COOP mismatch).
+        post_data: Option<crate::network::PostData>,
     },
     /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
     /// script-closable top-level window. Routed by `local_root` to the tab
