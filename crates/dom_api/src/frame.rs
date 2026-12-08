@@ -689,6 +689,8 @@ pub struct WindowOpen<'a> {
     pub user_gesture: bool,
     /// It has no opener (`noopener`, `noreferrer`).
     pub noopener: bool,
+    /// It suppresses the navigation referrer (`noreferrer`).
+    pub noreferrer: bool,
 }
 
 /// What was made of a new window (`frame_ops::open_window`).
@@ -824,6 +826,7 @@ pub(crate) fn open<H: ScriptHost>(
         name,
         user_gesture,
         noopener,
+        noreferrer,
         entry_base_url,
     )
     .map(crate::typed::DomWindowRoot::Local))
@@ -842,6 +845,10 @@ pub(crate) fn open<H: ScriptHost>(
 /// `about:blank` or `about:srcdoc`, as Blink's `FrameLoadRequest` hands
 /// it its requestor's (HTML: whatever `url` is). Its window, if it opened
 /// here (not noopener).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors HTML window open steps inputs"
+)]
 pub(crate) fn open_new_window<H: ScriptHost>(
     host: &mut H,
     opener: &NodeRoot,
@@ -849,6 +856,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     name: &str,
     user_gesture: bool,
     noopener: bool,
+    noreferrer: bool,
     creator_base_url: Option<url::Url>,
 ) -> Option<Persistent<dom::Window>> {
     let creator_base_url = creator_base_url.filter(|_| {
@@ -868,6 +876,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             name,
             user_gesture,
             noopener,
+            noreferrer,
         },
     );
     let new_document = match opened {
@@ -877,8 +886,10 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     };
     host.mutate(|cx| {
         consume_activation(cx, opener.get(cx.gc));
+        let opener_doc = opener.get(cx.gc);
         let new_document = new_document?.get(cx.gc);
         fill_initial_about_blank(cx, new_document);
+        cx.set_document_referrer_policy(new_document, cx.document_referrer_policy(opener_doc));
         if let Some(base) = creator_base_url {
             cx.set_about_base_url(new_document, base);
         }

@@ -552,6 +552,8 @@ impl RendererHandle {
             is_secure_context: params.is_secure_context,
             origin_agent_cluster: params.origin_agent_cluster,
             origin_source,
+            referrer: document.referrer,
+            referrer_policy: document.policy_container.referrer_policy,
         });
         completer
     }
@@ -725,6 +727,8 @@ struct Worker {
     /// no script before): set once, so read without a lock. Chromium's
     /// `DedicatedWorkerHost` keeps it, on the UI thread.
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+    /// Set alongside `embedder_policy` when the main script response arrives.
+    referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
 }
 
 impl Worker {
@@ -758,6 +762,7 @@ impl Worker {
             opaque,
             blob_opaque_owner,
             embedder_policy: Arc::new(OnceLock::new()),
+            referrer_policy: Arc::new(OnceLock::new()),
         }
     }
 
@@ -769,6 +774,8 @@ impl Worker {
     ) -> Self {
         let embedder_policy = Arc::new(OnceLock::new());
         let _ = embedder_policy.set(params.policy_container.embedder_policy);
+        let referrer_policy = Arc::new(OnceLock::new());
+        let _ = referrer_policy.set(params.policy_container.referrer_policy);
         Self {
             creator_loader: 0,
             params,
@@ -776,6 +783,7 @@ impl Worker {
             opaque,
             blob_opaque_owner: crate::shared_worker::shared_blob_opaque_owner(token, opaque),
             embedder_policy,
+            referrer_policy,
         }
     }
 
@@ -786,6 +794,11 @@ impl Worker {
                 .get()
                 .copied()
                 .unwrap_or(self.params.policy_container.embedder_policy),
+            referrer_policy: self
+                .referrer_policy
+                .get()
+                .copied()
+                .unwrap_or(self.params.policy_container.referrer_policy),
             ..self.params.policy_container
         }
     }
@@ -822,6 +835,28 @@ struct WorkerScriptCheck {
     owner: net::policy_container::PolicyContainer,
     blob_maker: Option<net::policy_container::PolicyContainer>,
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+    referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
+}
+
+/// Resolves a worker global scope's effective `ReferrerPolicy` from its main
+/// script response URL/headers, its creator's policy container, and (for
+/// `blob:` scripts) the blob creator's policy container (HTML's "create a
+/// policy container from a fetch response" / "run a worker"). Unlike COEP,
+/// `Referrer-Policy` applies regardless of secure-context status.
+pub(crate) fn resolve_worker_referrer_policy(
+    response_url: &str,
+    headers: &[(String, String)],
+    owner: net::policy_container::PolicyContainer,
+    blob_maker: Option<net::policy_container::PolicyContainer>,
+) -> protocol::network::ReferrerPolicy {
+    let scheme = url::Url::parse(response_url).map(|url| url.scheme().to_owned());
+    if scheme.as_deref() == Ok("blob") {
+        blob_maker.unwrap_or(owner).referrer_policy
+    } else if matches!(scheme.as_deref(), Ok("about" | "data")) {
+        owner.referrer_policy
+    } else {
+        net::referrer::parse_header(headers).unwrap_or_default()
+    }
 }
 
 /// Resolves a worker global scope's effective `CrossOriginEmbedderPolicy` from
@@ -875,7 +910,14 @@ impl WorkerScriptCheck {
                 ),
             ));
         }
+        let referrer_policy = resolve_worker_referrer_policy(
+            &response.head.url,
+            &response.head.headers,
+            self.owner,
+            self.blob_maker,
+        );
         let _ = self.embedder_policy.set(policy);
+        let _ = self.referrer_policy.set(referrer_policy);
         Ok(response)
     }
 }
@@ -919,16 +961,65 @@ fn lookup_worker<'a>(
 struct CheckedRequest {
     trusted: TrustedParams,
     blob_partition: BlobPartition,
+    /// Validated and stripped (`http:`/`https:`, without credentials/fragment)
+    /// candidate referrer URL to pass to `net`.
+    referrer: Option<String>,
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
 /// (`parent_worker == None`) or an existing worker (`parent_worker == Some`).
 struct CheckedWorkerCreate {
     trusted: TrustedParams,
+    referrer: Option<String>,
     owner_params: LoaderParams,
     owner_opaque: bool,
     parent_blob_opaque_owner: Option<WorkerToken>,
     creator_blob_partition: BlobPartition,
+}
+
+/// Validates and sanitizes a renderer-supplied referrer for `request`
+/// (Chromium's `Referrer::SanitizeForRequest` plus strict `origin_lock`
+/// matching for `fetch()`, `RequestDestination::Empty`):
+/// - forbids raw `Referer` headers inside `request.headers`,
+/// - rejects candidate referrer URLs longer than `MAX_REFERRER_URL`,
+/// - drops unparseable or non-HTTP(S) candidate URLs to `None`,
+/// - for `RequestDestination::Empty` (`fetch()`), forces `None` in opaque
+///   contexts and rejects any tuple-origin mismatch against `lock`, and
+/// - strips credentials and fragments for all accepted HTTP(S) URLs.
+fn sanitize_referrer(
+    request: &ResourceRequest,
+    opaque: bool,
+    lock: &str,
+) -> Result<Option<String>, BadMessageReason> {
+    if request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("referer"))
+    {
+        return Err(BadMessageReason::ReferrerHeaderFromRenderer);
+    }
+    let Some(raw) = request.referrer.as_deref() else {
+        return Ok(None);
+    };
+    if raw.len() > protocol::network::MAX_REFERRER_URL {
+        return Err(BadMessageReason::InvalidReferrer);
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return Ok(None);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Ok(None);
+    }
+    if request.destination == RequestDestination::Empty {
+        if opaque {
+            return Ok(None);
+        }
+        let origin = parsed.origin();
+        if !origin.is_tuple() || origin.ascii_serialization() != lock {
+            return Err(BadMessageReason::InvalidReferrer);
+        }
+    }
+    Ok(net::referrer::strip_url(&parsed, false))
 }
 
 /// A request's trusted params and [`BlobPartition`], its loader's or worker's,
@@ -984,12 +1075,14 @@ fn check_request(
             Some(initiator) if initiator == lock || outside_lock.as_deref() == Some(initiator) => {}
             Some(_) => return Err(BadMessageReason::InitiatorMismatch),
         }
+        let referrer = sanitize_referrer(request, opaque, &lock)?;
         let mut trusted = if opaque && params.origin.is_tuple() {
             opaque_context(&params.trusted)
         } else {
             params.trusted
         };
         trusted.embedder_policy = params.policy_container.embedder_policy;
+        trusted.referrer_policy = params.policy_container.referrer_policy;
         let blob_partition = if opaque || !params.origin.is_tuple() {
             known.opaque_blob_partition(renderer_id)
         } else {
@@ -998,6 +1091,7 @@ fn check_request(
         return Ok(Some(CheckedRequest {
             trusted,
             blob_partition,
+            referrer,
         }));
     }
     let params = loaders
@@ -1012,12 +1106,14 @@ fn check_request(
         Some(initiator) if initiator == lock => {}
         Some(_) => return Err(BadMessageReason::InitiatorMismatch),
     }
+    let referrer = sanitize_referrer(request, opaque, &lock)?;
     let mut trusted = if opaque && params.origin.is_tuple() {
         opaque_context(&params.trusted)
     } else {
         params.trusted.clone()
     };
     trusted.embedder_policy = params.policy_container.embedder_policy;
+    trusted.referrer_policy = params.policy_container.referrer_policy;
     let blob_partition = if opaque {
         BlobPartition::Opaque {
             renderer: renderer_id,
@@ -1030,6 +1126,7 @@ fn check_request(
     Ok(Some(CheckedRequest {
         trusted,
         blob_partition,
+        referrer,
     }))
 }
 
@@ -1061,6 +1158,7 @@ fn check_worker_create(
         };
         return Ok(Some(CheckedWorkerCreate {
             trusted: checked.trusted,
+            referrer: checked.referrer,
             owner_params: known.effective_params(),
             owner_opaque: known.opaque,
             parent_blob_opaque_owner: known.blob_opaque_owner,
@@ -1073,6 +1171,7 @@ fn check_worker_create(
         .ok_or(BadMessageReason::UnknownLoader)?;
     Ok(Some(CheckedWorkerCreate {
         trusted: checked.trusted,
+        referrer: checked.referrer,
         owner_params: params.clone(),
         owner_opaque: !params.origin.is_tuple(),
         parent_blob_opaque_owner: None,
@@ -2196,6 +2295,11 @@ pub(crate) struct CommittedDocument {
     /// Parsed `Origin-Agent-Cluster` header of the final HTTP response
     /// (`Absent` for local schemes, blobs, built-ins, and error pages).
     pub(crate) origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue,
+    /// Committed `Document.referrer` string (empty when omitted).
+    pub(crate) referrer: String,
+    /// Request referrer policy used on the final hop (stored in session history
+    /// for reloads and back/forward traversals).
+    pub(crate) request_referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 impl CommittedDocument {
@@ -2212,6 +2316,8 @@ impl CommittedDocument {
             error_page: false,
             policy_container: net::policy_container::PolicyContainer::default(),
             origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
+            referrer: String::new(),
+            request_referrer_policy: protocol::network::ReferrerPolicy::Default,
         }
     }
 
@@ -2565,6 +2671,7 @@ impl IoThreadHost {
                 };
                 if let Some(checked) = checked {
                     request.trusted = Some(checked.trusted);
+                    request.referrer = checked.referrer;
                     self.fetch(load, &checked.blob_partition, request);
                 } else {
                     // One it didn't make, or gone.
@@ -2625,6 +2732,7 @@ impl IoThreadHost {
                             created.parent_blob_opaque_owner
                         };
                         request.trusted = Some(created.trusted);
+                        request.referrer = created.referrer;
                         let known = Worker::for_child(
                             loader,
                             &created.owner_params,
@@ -2643,6 +2751,7 @@ impl IoThreadHost {
                             blob_maker,
                             owner: created.owner_params.policy_container,
                             embedder_policy: known.embedder_policy.clone(),
+                            referrer_policy: known.referrer_policy.clone(),
                         };
                         self.workers.insert(token, known);
                         fetch_for_renderer(
@@ -3071,6 +3180,7 @@ pub(crate) mod tests {
                     opener_policy:
                         net::cross_origin_opener_policy::CrossOriginOpenerPolicy::SameOrigin,
                     embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
+                    referrer_policy: protocol::network::ReferrerPolicy::Default,
                     is_web_secure_context: true,
                 },
             },
@@ -3295,6 +3405,7 @@ pub(crate) mod tests {
                     protocol: String::new(),
                     encoded_headers_length: 0,
                     was_fetched_via_cache: false,
+                    effective_referrer: None,
                 },
                 encoded_body_length: 0,
                 body: Vec::new().into(),
@@ -3314,6 +3425,7 @@ pub(crate) mod tests {
                 owner,
                 blob_maker,
                 embedder_policy: Arc::new(OnceLock::new()),
+                referrer_policy: Arc::new(OnceLock::new()),
             };
             check
                 .check(response(url, coep))
@@ -3377,6 +3489,219 @@ pub(crate) mod tests {
                 protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader
             )),
             "blob: a maker's of none, which its owner refuses"
+        );
+    }
+
+    #[test]
+    fn check_request_validates_and_sanitizes_referrer_and_sets_trusted_policy() {
+        use protocol::network::{MAX_REFERRER_URL, ReferrerPolicy};
+        let mut loaders = loaders();
+        loaders
+            .params
+            .get_mut(&1)
+            .unwrap()
+            .policy_container
+            .referrer_policy = ReferrerPolicy::Origin;
+        let workers = HashMap::new();
+
+        let make = |dest: RequestDestination, initiator: &str, referrer: Option<String>| {
+            let mut req = ResourceRequest::new("https://b.example/x", dest);
+            req.initiator = Some(initiator.to_owned());
+            req.referrer = referrer;
+            req
+        };
+
+        // Raw `Referer` header in `request.headers` is a bad message (case-insensitive).
+        let mut raw_header = make(RequestDestination::Empty, "https://a.example", None);
+        raw_header
+            .headers
+            .push(("ReFeReR".to_owned(), "https://a.example/".to_owned()));
+        assert_eq!(
+            check_request(7, &loaders, &workers, None, 1, &raw_header),
+            Err(BadMessageReason::ReferrerHeaderFromRenderer)
+        );
+
+        // `MAX_REFERRER_URL` accepted; `MAX_REFERRER_URL + 1` rejected.
+        let prefix = "https://a.example/";
+        let exact = format!("{prefix}{}", "p".repeat(MAX_REFERRER_URL - prefix.len()));
+        assert_eq!(exact.len(), MAX_REFERRER_URL);
+        let ok = check_request(
+            7,
+            &loaders,
+            &workers,
+            None,
+            1,
+            &make(
+                RequestDestination::Empty,
+                "https://a.example",
+                Some(exact.clone()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.referrer.as_deref(), Some(exact.as_str()));
+        assert_eq!(ok.trusted.referrer_policy, ReferrerPolicy::Origin);
+
+        let too_long = format!("{exact}x");
+        assert_eq!(
+            check_request(
+                7,
+                &loaders,
+                &workers,
+                None,
+                1,
+                &make(
+                    RequestDestination::Empty,
+                    "https://a.example",
+                    Some(too_long)
+                ),
+            ),
+            Err(BadMessageReason::InvalidReferrer)
+        );
+
+        // Non-HTTP(S) candidate referrer URLs sanitize to `None`.
+        for local in [
+            "about:blank",
+            "data:text/html,hi",
+            "blob:https://a.example/uuid",
+            "file:///tmp/a.html",
+            "not a url",
+        ] {
+            let checked = check_request(
+                7,
+                &loaders,
+                &workers,
+                None,
+                1,
+                &make(
+                    RequestDestination::Empty,
+                    "https://a.example",
+                    Some(local.to_owned()),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(checked.referrer, None, "{local}");
+        }
+
+        // `fetch()` (`Empty`): same-origin passes and strips credentials/fragment.
+        let creds = check_request(
+            7,
+            &loaders,
+            &workers,
+            None,
+            1,
+            &make(
+                RequestDestination::Empty,
+                "https://a.example",
+                Some("https://user:pass@a.example/path?k=v#frag".to_owned()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            creds.referrer.as_deref(),
+            Some("https://a.example/path?k=v")
+        );
+
+        // `fetch()` (`Empty`): cross-origin tuple is rejected as a bad message.
+        assert_eq!(
+            check_request(
+                7,
+                &loaders,
+                &workers,
+                None,
+                1,
+                &make(
+                    RequestDestination::Empty,
+                    "https://a.example",
+                    Some("https://evil.example/spoof".to_owned()),
+                ),
+            ),
+            Err(BadMessageReason::InvalidReferrer)
+        );
+
+        // `fetch()` (`Empty`) in an opaque context clears referrer to `None`.
+        let opaque_loader = check_request(
+            7,
+            &loaders,
+            &workers,
+            None,
+            2,
+            &make(
+                RequestDestination::Empty,
+                "null",
+                Some("https://a.example/page".to_owned()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opaque_loader.referrer, None);
+
+        // Non-`fetch` subresources allow cross-origin HTTP(S) (e.g. module/stylesheet)
+        // while stripping credentials and fragment.
+        let script = check_request(
+            7,
+            &loaders,
+            &workers,
+            None,
+            1,
+            &make(
+                RequestDestination::Script,
+                "https://a.example",
+                Some("https://u:p@cdn.example/mod.js#top".to_owned()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            script.referrer.as_deref(),
+            Some("https://cdn.example/mod.js")
+        );
+    }
+
+    #[test]
+    fn worker_referrer_policy_inheritance() {
+        use net::policy_container::PolicyContainer;
+        use protocol::network::ReferrerPolicy;
+
+        let owner = PolicyContainer {
+            referrer_policy: ReferrerPolicy::Origin,
+            is_web_secure_context: false,
+            ..PolicyContainer::default()
+        };
+        let maker = PolicyContainer {
+            referrer_policy: ReferrerPolicy::NoReferrer,
+            ..PolicyContainer::default()
+        };
+
+        // `blob:` uses maker's policy container (or owner's when absent).
+        assert_eq!(
+            resolve_worker_referrer_policy("blob:http://a.example/1", &[], owner, Some(maker)),
+            ReferrerPolicy::NoReferrer
+        );
+        assert_eq!(
+            resolve_worker_referrer_policy("blob:http://a.example/1", &[], owner, None),
+            ReferrerPolicy::Origin
+        );
+        // `data:` and `about:` inherit owner's policy.
+        assert_eq!(
+            resolve_worker_referrer_policy("data:text/javascript,", &[], owner, None),
+            ReferrerPolicy::Origin
+        );
+        assert_eq!(
+            resolve_worker_referrer_policy("about:blank", &[], owner, None),
+            ReferrerPolicy::Origin
+        );
+        // HTTP(S) uses main script response header even in insecure contexts.
+        let headers = vec![("referrer-policy".to_owned(), "same-origin".to_owned())];
+        assert_eq!(
+            resolve_worker_referrer_policy("http://a.example/w.js", &headers, owner, None),
+            ReferrerPolicy::SameOrigin
+        );
+        assert_eq!(
+            resolve_worker_referrer_policy("http://a.example/w.js", &[], owner, None),
+            ReferrerPolicy::Default
         );
     }
 

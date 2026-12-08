@@ -1033,6 +1033,7 @@ fn open(dom: &crate::TestDom, tree: &Tree) -> dom_api::OpenedWindow {
                 name: "popup",
                 user_gesture: true,
                 noopener: false,
+                noreferrer: false,
             },
         )
     })

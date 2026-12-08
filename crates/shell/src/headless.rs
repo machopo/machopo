@@ -66,10 +66,11 @@ const DEADLINE_TICK_INTERVAL: Duration = Duration::from_micros(16_667);
 enum Event {
     Viz(VizMsg),
     /// From a renderer: the tab's, or one it ended.
+    /// Boxed: renderer host messages are much bigger than the other events.
     Host(
         browser::RendererId,
         Option<LocalFrameToken>,
-        RendererHostMsg,
+        Box<RendererHostMsg>,
     ),
     /// What a renderer's IO thread found bad.
     Bad(browser::RendererId, browser::BadMessageReason),
@@ -383,7 +384,7 @@ fn drive(
                     renderer,
                     local_root,
                     msg,
-                } => Event::Host(renderer, local_root, msg),
+                } => Event::Host(renderer, local_root, Box::new(msg)),
                 ContentsEvent::BadMessage { renderer, reason } => Event::Bad(renderer, reason),
                 ContentsEvent::VisualStateReady {
                     request_id,
@@ -771,7 +772,7 @@ fn drive(
                 }
                 let is_main = local_root == Some(web_contents.frame_tree().root_local_token());
                 web_contents.on_renderer_message_for_root(&mut hosts, renderer, local_root, &msg);
-                match msg {
+                match *msg {
                     RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t),
                     RendererHostMsg::DidFinishLoad {
                         navigation_id,

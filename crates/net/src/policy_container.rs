@@ -2,11 +2,10 @@
 //! `PolicyContainerPolicies`): the policies it has from its response, or
 //! from the document it inherits them from (an `about:blank`'s or a
 //! `data:` URL's initiator, an `about:srcdoc`'s parent, a blob URL's
-//! maker), copied whole. machopo's holds the two that need it: its
-//! sandbox flags are still kept apart, and it has no CSP or referrer
-//! policy of its own.
+//! maker), copied whole. Sandbox flags are kept apart, and CSP is not yet
+//! stored here.
 
-use protocol::network::CrossOriginEmbedderPolicy;
+use protocol::network::{CrossOriginEmbedderPolicy, ReferrerPolicy};
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 
@@ -17,6 +16,10 @@ pub struct PolicyContainer {
     pub opener_policy: CrossOriginOpenerPolicy,
     /// Its `Cross-Origin-Embedder-Policy`: a secure context's response's.
     pub embedder_policy: CrossOriginEmbedderPolicy,
+    /// Its `Referrer-Policy` (Chromium's `PolicyContainerPolicies::
+    /// referrer_policy`). [`ReferrerPolicy::Default`] resolves to
+    /// `strict-origin-when-cross-origin` when computing a `Referer`.
+    pub referrer_policy: ReferrerPolicy,
     /// It is a secure context (Chromium's `is_web_secure_context`): its
     /// top-level document's URL is potentially trustworthy, as it commits.
     /// A dedicated worker's is its owner's.

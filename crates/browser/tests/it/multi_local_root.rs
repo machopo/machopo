@@ -869,6 +869,8 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             is_secure_context: false,
             origin_agent_cluster: true,
             origin_source: None,
+            referrer: String::new(),
+            referrer_policy: Default::default(),
         });
     };
 

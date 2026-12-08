@@ -159,9 +159,9 @@ pub use event::{
 };
 pub use execution_context::ExecutionContext;
 pub use fetch::{
-    FetchHostRequest, FetchRecord, FetchRequest, FetchState, Referrer, Request, RequestCache,
-    RequestCredentials, RequestData, RequestMode, RequestPriority, RequestRedirect, Response,
-    ResponseData, ResponseType, SentFetch, SentImage, SentScript,
+    FetchHostRequest, FetchRecord, FetchRequest, FetchState, Referrer, ReferrerPolicy, Request,
+    RequestCache, RequestCredentials, RequestData, RequestMode, RequestPriority, RequestRedirect,
+    Response, ResponseData, ResponseType, SentFetch, SentImage, SentScript,
 };
 pub use file_reader::{
     FileReaderData, FileReaderResult, FileReaderState, ProgressEventData, ReadAs, ReadStep,
@@ -581,6 +581,10 @@ pub struct DocumentData {
     content_type: LocalExternal<RefCell<DomString>>,
     /// Its character encoding as its host decoded it (defaults to UTF-8).
     encoding: LocalExternal<Cell<&'static encoding_rs::Encoding>>,
+    /// Its referrer (`Document.referrer`), empty when omitted.
+    referrer: LocalExternal<RefCell<Box<str>>>,
+    /// Its policy container's referrer policy (`Default` when unspecified).
+    referrer_policy: LocalExternal<Cell<ReferrerPolicy>>,
     /// HTML's "currently executing script": the classic script element its
     /// host runs now (`set_current_script`).
     current_script: Member<Node>,

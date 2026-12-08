@@ -106,6 +106,24 @@ pub enum RequestPriority {
     Auto,
 }
 
+/// W3C Referrer Policy value held on DOM documents, workers, and fetch
+/// requests (mirrors `protocol::network::ReferrerPolicy` without coupling
+/// `dom` to IPC/wire serialization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ReferrerPolicy {
+    #[default]
+    Default = 0,
+    NoReferrer = 1,
+    NoReferrerWhenDowngrade = 2,
+    SameOrigin = 3,
+    Origin = 4,
+    StrictOrigin = 5,
+    OriginWhenCrossOrigin = 6,
+    StrictOriginWhenCrossOrigin = 7,
+    UnsafeUrl = 8,
+}
+
 /// Fetch's request referrer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Referrer {
@@ -124,8 +142,8 @@ pub struct RequestData {
     /// Its current URL, serialized.
     pub url: String,
     pub referrer: Referrer,
-    /// Referrer Policy's value, as script gave it ("" for none).
-    pub referrer_policy: String,
+    /// Referrer Policy's value (`Default` for `""`).
+    pub referrer_policy: ReferrerPolicy,
     pub mode: RequestMode,
     pub credentials: RequestCredentials,
     pub cache: RequestCache,
@@ -146,7 +164,7 @@ impl Default for RequestData {
             method: "GET".to_owned(),
             url: String::new(),
             referrer: Referrer::Client,
-            referrer_policy: String::new(),
+            referrer_policy: ReferrerPolicy::Default,
             mode: RequestMode::NoCors,
             credentials: RequestCredentials::SameOrigin,
             cache: RequestCache::Default,
@@ -221,6 +239,12 @@ pub struct FetchRequest {
     /// The fetching global's origin, serialized (`null` for an opaque
     /// one).
     pub initiator: String,
+    /// Candidate referrer URL before policy stripping (`None` for
+    /// `"no-referrer"` or local/opaque clients).
+    pub referrer: Option<String>,
+    /// Request-level referrer policy (`Default` falls back to the environment
+    /// `PolicyContainer`).
+    pub referrer_policy: ReferrerPolicy,
     /// Fetch's keepalive flag: the request is to be sent though its
     /// document goes first.
     pub keepalive: bool,

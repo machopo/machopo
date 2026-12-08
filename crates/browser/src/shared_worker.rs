@@ -28,7 +28,7 @@ use crate::bad_message::BadMessageReason;
 use crate::port_router::PortRouting;
 use crate::render_process_host::{
     LoaderParams, RenderProcessHost, RendererId, RendererLauncher, is_blob_url, opaque_context,
-    origin_lock, resolve_worker_embedder_policy,
+    origin_lock, resolve_worker_embedder_policy, resolve_worker_referrer_policy,
 };
 use crate::site_info::SiteInfo;
 use crate::site_instance::WorkerHostPool;
@@ -303,6 +303,7 @@ impl SharedWorkerService {
             opaque_context(&owner_params.trusted)
         };
         trusted.embedder_policy = owner_params.policy_container.embedder_policy;
+        trusted.referrer_policy = owner_params.policy_container.referrer_policy;
         resource_request.trusted = Some(trusted);
 
         let is_blob = is_blob_url(parsed_url.as_str());
@@ -413,6 +414,12 @@ impl SharedWorkerService {
             owner_params.policy_container,
             blob_maker,
         );
+        let referrer_policy = resolve_worker_referrer_policy(
+            &response.head.url,
+            &response.head.headers,
+            owner_params.policy_container,
+            blob_maker,
+        );
         let decoded = if host.options.module {
             renderer::decode_module_worker_script(&result)
         } else {
@@ -479,12 +486,14 @@ impl SharedWorkerService {
             trusted
         };
         worker_trusted.embedder_policy = embedder_policy;
+        worker_trusted.referrer_policy = referrer_policy;
         let worker_params = LoaderParams {
             origin: worker_origin.clone(),
             storage_key: worker_storage_key,
             trusted: worker_trusted,
             policy_container: net::policy_container::PolicyContainer {
                 embedder_policy,
+                referrer_policy,
                 is_web_secure_context: worker_is_secure_context,
                 ..owner_params.policy_container
             },
@@ -515,6 +524,7 @@ impl SharedWorkerService {
                 source,
                 cross_origin_isolated,
                 is_secure_context: worker_is_secure_context,
+                referrer_policy,
             })),
         );
         self.workers.insert(
@@ -1002,6 +1012,7 @@ mod tests {
                         opener_policy:
                             net::cross_origin_opener_policy::CrossOriginOpenerPolicy::UnsafeNone,
                         embedder_policy: coep,
+                        referrer_policy: protocol::network::ReferrerPolicy::Default,
                         is_web_secure_context,
                     },
                     isolation,
@@ -1122,6 +1133,7 @@ mod tests {
                 protocol: String::new(),
                 encoded_headers_length: 0,
                 was_fetched_via_cache: false,
+                effective_referrer: None,
             },
             encoded_body_length: body.len() as u64,
             body: body.as_bytes().to_vec().into(),

@@ -46,6 +46,8 @@ fn process_level_and_refusal_messages() {
         name: "panel".into(),
         user_gesture: true,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: protocol::network::ReferrerPolicy::Default,
     };
     assert!(!create.is_process_level());
     assert!(matches!(

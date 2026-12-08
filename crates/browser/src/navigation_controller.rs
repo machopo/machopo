@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base::SequenceNumber;
+use protocol::network::ReferrerPolicy;
 use protocol::renderer::HistoryEntryParams;
 
 use crate::frame_tree::{FrameTree, FrameTreeNodeId};
@@ -45,6 +46,12 @@ pub struct FrameNavigationEntry {
     /// container in history"; Chromium's `FrameNavigationEntry::
     /// policy_container_policies`).
     pub(crate) policy_container: Option<PolicyContainer>,
+    /// The effective referrer URL committed for this item (Chromium's
+    /// `FrameNavigationEntry::referrer_`), replayed on reload and back/forward
+    /// traversal.
+    pub(crate) referrer: Option<String>,
+    /// The request referrer policy used on the final hop of this item's load.
+    pub(crate) referrer_policy: ReferrerPolicy,
 }
 
 /// A frame's place in an entry: its item, and its child frames' places.
@@ -268,6 +275,10 @@ struct Pending {
     /// The policy container of its document, if the item it commits to
     /// keeps it (`committing_policy_container`).
     policy_container: Option<PolicyContainer>,
+    /// The effective referrer URL and final-hop request referrer policy stored
+    /// in the item on commit (`committing_referrer`).
+    referrer: Option<String>,
+    referrer_policy: ReferrerPolicy,
 }
 
 #[derive(Debug, Default)]
@@ -380,6 +391,8 @@ impl NavigationController {
                 kind,
                 site: None,
                 policy_container: None,
+                referrer: None,
+                referrer_policy: ReferrerPolicy::Default,
             },
         );
     }
@@ -463,6 +476,19 @@ impl NavigationController {
             .policy_container
     }
 
+    /// The referrer URL and request referrer policy kept by the history item
+    /// that `frame`'s reload or traversal `navigation_id` to `url` loads again.
+    pub(crate) fn kept_referrer(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        url: &str,
+    ) -> Option<(Option<String>, ReferrerPolicy)> {
+        let item = self.kept_item(tree, frame, navigation_id, url)?;
+        Some((item.referrer.clone(), item.referrer_policy))
+    }
+
     /// The item `frame`'s navigation `navigation_id` to `url` goes to, if
     /// it goes to an entry there is (a reload, a traversal) whose item's
     /// document was at `url` too.
@@ -513,6 +539,20 @@ impl NavigationController {
         }
     }
 
+    /// Records the committed referrer URL and final-hop request referrer
+    /// policy for `navigation_id` so reloads and traversals replay them.
+    pub(crate) fn committing_referrer(
+        &mut self,
+        navigation_id: u64,
+        referrer: Option<String>,
+        referrer_policy: ReferrerPolicy,
+    ) {
+        if let Some(pending) = self.pending.get_mut(&navigation_id) {
+            pending.referrer = referrer;
+            pending.referrer_policy = referrer_policy;
+        }
+    }
+
     /// Where the entry a navigation of `kind` commits to will be, and how
     /// many entries there will be then, as things are now.
     fn place(&self, kind: NavigationType) -> (usize, usize) {
@@ -559,12 +599,19 @@ impl NavigationController {
         url: String,
     ) {
         let main_frame = frame == tree.root();
-        let (kind, site, policy_container) = self
-            .pending
-            .remove(&navigation_id)
-            .map_or((None, None, None), |pending| {
-                (Some(pending.kind), pending.site, pending.policy_container)
-            });
+        let (kind, site, policy_container, referrer, referrer_policy) =
+            self.pending.remove(&navigation_id).map_or(
+                (None, None, None, None, ReferrerPolicy::Default),
+                |pending| {
+                    (
+                        Some(pending.kind),
+                        pending.site,
+                        pending.policy_container,
+                        pending.referrer,
+                        pending.referrer_policy,
+                    )
+                },
+            );
         self.pending
             .retain(|id, pending| *id > navigation_id || !(main_frame || pending.frame == frame));
         if main_frame {
@@ -583,6 +630,8 @@ impl NavigationController {
         {
             item.site_info = site;
             item.policy_container = policy_container;
+            item.referrer = referrer;
+            item.referrer_policy = referrer_policy;
         }
         self.sweep();
     }
@@ -791,6 +840,8 @@ impl NavigationController {
                 // The same document's.
                 site_info: before.site_info,
                 policy_container: before.policy_container,
+                referrer: before.referrer,
+                referrer_policy: before.referrer_policy,
             },
         );
         if !root.place_keeping(&path, item, true) {

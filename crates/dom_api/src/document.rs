@@ -762,6 +762,15 @@ pub(crate) fn anchors<'gc>(
     Ok(cx.document_links(this, true))
 }
 
+/// `referrer` (HTML's `Document::referrer`): the URL serialized as the
+/// document's navigation referrer, or the empty string when omitted.
+pub(crate) fn referrer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(DomStr::Owned(cx.document_referrer(this)))
+}
+
 /// `characterSet`, `charset` and `inputEncoding`: its encoding's name.
 pub(crate) fn character_set<'gc>(
     cx: &ApiCx<'_, 'gc>,

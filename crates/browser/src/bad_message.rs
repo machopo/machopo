@@ -78,6 +78,14 @@ pub enum BadMessageReason {
     /// A request with the params only the browser gives one (Chromium's
     /// `TRUSTED_PARAMS_FROM_UNTRUSTED_FACTORY`).
     TrustedParamsFromRenderer,
+    /// A request whose renderer-supplied header list contains a forbidden
+    /// `Referer` header.
+    ReferrerHeaderFromRenderer,
+    /// A request whose renderer-supplied referrer URL exceeds
+    /// `protocol::network::MAX_REFERRER_URL` or (for `fetch()`,
+    /// `RequestDestination::Empty`) names an origin different from its loader's
+    /// origin lock.
+    InvalidReferrer,
     /// Script's cookies through the loader of a document of an opaque
     /// origin, which has none (`RestrictedCookieManager`'s "Access is
     /// denied in this context").

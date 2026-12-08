@@ -1259,6 +1259,40 @@ impl<'gc> Cx<'_, 'gc> {
         DomString::new(self.document_encoding(document).name())
     }
 
+    /// `document.referrer` (HTML's `Document::referrer`), empty string when
+    /// none.
+    pub fn document_referrer(&self, document: NodeRef<'gc>) -> DomString {
+        self.document_data(document).map_or_else(
+            || DomString::new(""),
+            |data| DomString::new(data.into_ref().referrer.get().borrow().as_ref()),
+        )
+    }
+
+    /// Sets `document.referrer` (called on commit and for renderer-committed
+    /// `javascript:` URL replacements).
+    pub fn set_document_referrer(&self, document: NodeRef<'gc>, referrer: &str) {
+        let data = self.ensure_document_data(document);
+        *data.into_ref().referrer.get().borrow_mut() = Box::from(referrer);
+    }
+
+    /// `document`'s policy container referrer policy (`Default` when none).
+    pub fn document_referrer_policy(&self, document: NodeRef<'gc>) -> crate::ReferrerPolicy {
+        self.document_data(document)
+            .map_or(crate::ReferrerPolicy::Default, |data| {
+                data.into_ref().referrer_policy.get().get()
+            })
+    }
+
+    /// Sets `document`'s policy container referrer policy.
+    pub fn set_document_referrer_policy(
+        &self,
+        document: NodeRef<'gc>,
+        policy: crate::ReferrerPolicy,
+    ) {
+        let data = self.ensure_document_data(document);
+        data.into_ref().referrer_policy.get().set(policy);
+    }
+
     /// `document.currentScript`.
     pub fn current_script(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.document_data(document)?.current_script.get(self.gc)
@@ -1718,6 +1752,8 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         url: LocalExternal::new(RefCell::new(DomString::new(""))),
         content_type: LocalExternal::new(RefCell::new(DomString::new(""))),
         encoding: LocalExternal::new(Cell::new(encoding_rs::UTF_8)),
+        referrer: LocalExternal::new(RefCell::new(Box::from(""))),
+        referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),
         frame: None,

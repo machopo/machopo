@@ -362,6 +362,8 @@ pub struct NewWindowAsked<'a> {
     /// It opens with no opener, in a browsing context group of its own
     /// (`noopener`, `noreferrer`).
     pub noopener: bool,
+    /// It suppresses the navigation referrer (`noreferrer`).
+    pub noreferrer: bool,
 }
 
 /// What became of a new window script asked for.

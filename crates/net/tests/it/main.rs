@@ -18,6 +18,7 @@ mod embedder_policy;
 mod http_cache;
 mod load;
 mod redirects;
+mod referrer;
 mod resend;
 mod sec_fetch;
 mod timing;

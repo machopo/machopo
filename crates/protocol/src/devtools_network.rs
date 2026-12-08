@@ -63,12 +63,22 @@ pub fn request_json(request: &ResourceRequest, max_post_data_size: usize) -> Val
         Some((url, fragment)) => (url, Some(format!("#{fragment}"))),
         None => (request.url.as_str(), None),
     };
+    let referrer_policy = request
+        .referrer_policy
+        .or_fallback(
+            request
+                .trusted
+                .as_ref()
+                .map_or(Default::default(), |trusted| trusted.referrer_policy),
+        )
+        .effective()
+        .as_str();
     let mut json = json!({
         "url": url,
         "method": request.method,
         "headers": headers_json(&request.headers),
         "initialPriority": priority(resource_type(request.destination)),
-        "referrerPolicy": "strict-origin-when-cross-origin",
+        "referrerPolicy": referrer_policy,
         "mixedContentType": "none",
     });
     if let Some(fragment) = fragment {

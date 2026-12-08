@@ -9,8 +9,9 @@
 //! the tainted origin) and the CORS-filtered and opaque responses.
 
 use protocol::network::{
-    CredentialsMode, NetError, NetErrorCode, RedirectMode, RequestDestination, RequestMode,
-    ResourceRequest, ResponseTainting, cors_unsafe_request_header_names, is_cors_safelisted_method,
+    CredentialsMode, NetError, NetErrorCode, RedirectMode, ReferrerPolicy, RequestDestination,
+    RequestMode, ResourceRequest, ResponseTainting, cors_unsafe_request_header_names,
+    is_cors_safelisted_method,
 };
 use url::Url;
 
@@ -139,11 +140,45 @@ impl<'r> Cors<'r> {
     }
 
     /// Fetch's "append a request `Origin` header", to `headers`: a CORS
-    /// request's, or one other than a `GET` or `HEAD`.
-    pub(crate) fn add_origin(&self, method: &str, headers: &mut Vec<(String, String)>) {
-        if self.tainting == ResponseTainting::Cors || !matches!(method, "GET" | "HEAD") {
+    /// request's, or one other than a `GET` or `HEAD` (masked to `null` for
+    /// non-CORS mode requests under restrictive referrer policies).
+    pub(crate) fn add_origin(
+        &self,
+        method: &str,
+        target: &Url,
+        policy: ReferrerPolicy,
+        headers: &mut Vec<(String, String)>,
+    ) {
+        if self.tainting == ResponseTainting::Cors {
             headers.push(("Origin".to_owned(), self.request_origin().to_owned()));
+            return;
         }
+        if matches!(method, "GET" | "HEAD") {
+            return;
+        }
+        let mut origin = self.request_origin();
+        if self.request.mode != RequestMode::Cors {
+            match policy.effective() {
+                ReferrerPolicy::NoReferrer => origin = "null",
+                ReferrerPolicy::NoReferrerWhenDowngrade
+                | ReferrerPolicy::StrictOrigin
+                | ReferrerPolicy::StrictOriginWhenCrossOrigin
+                | ReferrerPolicy::Default => {
+                    if origin.starts_with("https://") && target.scheme() != "https" {
+                        origin = "null";
+                    }
+                }
+                ReferrerPolicy::SameOrigin => {
+                    if !same_origin(target, origin) {
+                        origin = "null";
+                    }
+                }
+                ReferrerPolicy::Origin
+                | ReferrerPolicy::OriginWhenCrossOrigin
+                | ReferrerPolicy::UnsafeUrl => {}
+            }
+        }
+        headers.push(("Origin".to_owned(), origin.to_owned()));
     }
 
     /// The headers of the preflight a CORS request of `method` with
@@ -177,7 +212,9 @@ impl<'r> Cors<'r> {
                 unsafe_names.join(","),
             ));
         }
-        self.add_origin("OPTIONS", &mut preflight);
+        // Preflight is always for `ResponseTainting::Cors`, so `Origin` is
+        // never masked by referrer policy (Fetch "append a request `Origin` header").
+        preflight.push(("Origin".to_owned(), self.request_origin().to_owned()));
         Some(preflight)
     }
 

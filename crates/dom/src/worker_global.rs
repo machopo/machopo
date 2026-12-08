@@ -41,6 +41,8 @@ pub struct WorkerGlobalScope {
     name: LocalExternal<DomString>,
     /// A module worker's (HTML's worker global scope's type `module`).
     module: Cell<bool>,
+    /// Policy container referrer policy of this worker global scope.
+    referrer_policy: LocalExternal<Cell<crate::ReferrerPolicy>>,
     /// Its `location` and `navigator`, once asked for.
     pub(crate) location: Member<crate::Location>,
     pub(crate) navigator: Member<crate::Navigator>,
@@ -81,6 +83,7 @@ impl<'gc> Cx<'_, 'gc> {
                 origin: LocalExternal::new(origin),
                 name: LocalExternal::new(name),
                 module: Cell::new(false),
+                referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
                 location: None,
                 navigator: None,
                 listeners: None,
@@ -134,6 +137,23 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether `global` is a module worker's.
     pub fn worker_global_is_module(&self, global: Gc<'gc, WorkerGlobalScope>) -> bool {
         global.module.get()
+    }
+
+    /// `global`'s policy container referrer policy.
+    pub fn worker_global_referrer_policy(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+    ) -> crate::ReferrerPolicy {
+        global.into_ref().referrer_policy.get().get()
+    }
+
+    /// Sets `global`'s policy container referrer policy.
+    pub fn set_worker_global_referrer_policy(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+        policy: crate::ReferrerPolicy,
+    ) {
+        global.into_ref().referrer_policy.get().set(policy);
     }
 
     pub(crate) fn worker_global_wrapper_edge(

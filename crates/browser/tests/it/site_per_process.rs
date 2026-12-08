@@ -399,6 +399,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
         RendererHostMsg::OpenUrl {
             initiator: main_token,
@@ -406,6 +407,8 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             disposition: WindowOpenDisposition::NewForegroundTab,
             new_window: true,
             has_user_activation: true,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         },
         RendererHostMsg::CreateNewWindow {
             request_id: 42,
@@ -414,6 +417,8 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             name: "popup".into(),
             user_gesture: true,
             noopener: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         },
         RendererHostMsg::OpenStorageArea {
             frame: main_token,
@@ -2330,6 +2335,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     tab.contents.on_renderer_message_from(
@@ -2366,6 +2372,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     tab.contents.on_renderer_message_from(
@@ -2416,6 +2423,7 @@ fn parent_navigation_and_owner_ops_using_retired_child_token_succeed_while_swap_
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     tab.contents.on_renderer_message_from(
@@ -3756,6 +3764,7 @@ fn a_navigation_of_a_proxy_that_is_gone_is_dropped() {
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     assert!(!tab.contents.frame_tree().is_crashed(child));

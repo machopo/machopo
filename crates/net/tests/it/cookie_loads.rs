@@ -101,6 +101,7 @@ fn first_party(site: &str) -> TrustedParams {
         is_main_frame_navigation: false,
         has_user_activation: false,
         embedder_policy: Default::default(),
+        referrer_policy: Default::default(),
     }
 }
 
@@ -229,6 +230,7 @@ fn same_site_by_the_requests_context() {
         is_main_frame_navigation: true,
         has_user_activation: false,
         embedder_policy: Default::default(),
+        referrer_policy: Default::default(),
     };
     load(
         &network,
@@ -268,6 +270,7 @@ fn a_third_partys_cookies_by_the_policy() {
         is_main_frame_navigation: false,
         has_user_activation: false,
         embedder_policy: Default::default(),
+        referrer_policy: Default::default(),
     };
     for site_for_cookies in [Some("http://b.localhost"), None] {
         load(
@@ -302,6 +305,7 @@ fn embedded_in(top: &str) -> TrustedParams {
         is_main_frame_navigation: false,
         has_user_activation: false,
         embedder_policy: Default::default(),
+        referrer_policy: Default::default(),
     }
 }
 

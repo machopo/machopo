@@ -600,18 +600,20 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     // Sandboxed by its iframe's flags and its parent's document's, its
     // initial `about:blank` too (the browser adds the parent's to what it
     // is told: the iframe's alone).
-    let (own_sandbox, sandbox, parent_has_domain) = host.with_frames(|_, dom| {
-        dom.read(|cx| {
-            let owner = owner.get(cx.gc);
-            let parent = cx.document_of(owner);
-            let own = crate::iframe_sandbox(cx, owner);
-            (
-                own,
-                own | crate::document_sandbox(cx, parent),
-                cx.has_document_domain(parent),
-            )
-        })
-    });
+    let (own_sandbox, sandbox, parent_has_domain, parent_referrer_policy) =
+        host.with_frames(|_, dom| {
+            dom.read(|cx| {
+                let owner = owner.get(cx.gc);
+                let parent = cx.document_of(owner);
+                let own = crate::iframe_sandbox(cx, owner);
+                (
+                    own,
+                    own | crate::document_sandbox(cx, parent),
+                    cx.has_document_domain(parent),
+                    cx.document_referrer_policy(parent),
+                )
+            })
+        });
     let opaque = sandbox.contains(crate::SandboxFlags::ORIGIN);
     // Its initial `about:blank`'s origin, its parent's; a new opaque one
     // sandboxed so.
@@ -624,7 +626,10 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
     // Its frame, the last child of its iframe's document's: its number is
     // what its records here go by.
     let id = host.with_frames(|_, dom| {
-        dom.mutate(|cx| FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc)))))
+        dom.mutate(|cx| {
+            cx.set_document_referrer_policy(document.get(cx.gc), parent_referrer_policy);
+            FrameId(cx.frame_id(cx.create_child_frame(owner.get(cx.gc))))
+        })
     });
     let token = crate::new_frame_token();
     let devtools_token = crate::DevToolsFrameToken(token.0);
@@ -740,6 +745,7 @@ pub fn open_window<H: ScriptHost>(
             name: asked.name,
             user_gesture: asked.user_gesture,
             noopener: asked.noopener,
+            noreferrer: asked.noreferrer,
         });
         Some((frame, made))
     });

@@ -93,12 +93,20 @@ pub struct ResourceRequest {
     /// forbidden; the transport adds its own (`Accept` unless given,
     /// `User-Agent`).
     pub headers: Vec<(String, String)>,
-    /// The origin of the document that asked (Chromium's
-    /// `request_initiator`), serialized (`null` for an opaque one); `None`
-    /// for one the browser makes itself (a navigation), which goes by no
-    /// CORS. A renderer's has one, or is a bad message, and goes by its
-    /// `mode` and `credentials`.
+    /// Its initiator's origin (`request_initiator`), serialized (`null` for
+    /// an opaque one); `None` for one the browser makes itself (a navigation),
+    /// which goes by no CORS. A renderer's has one, or is a bad message, and
+    /// goes by its `mode` and `credentials`.
     pub initiator: Option<String>,
+    /// Candidate referrer URL before policy stripping (`None` represents
+    /// Fetch's `"no-referrer"`). Navigations always populate this
+    /// authoritatively in the browser; subresource requests from a renderer
+    /// are validated in `check_request` before reaching `net`.
+    pub referrer: Option<String>,
+    /// Request-level referrer policy (W3C Referrer Policy, Chromium's
+    /// `ResourceRequest::referrer_policy`). [`ReferrerPolicy::Default`] falls
+    /// back to [`TrustedParams::referrer_policy`].
+    pub referrer_policy: ReferrerPolicy,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
     /// Its body, whole; `None` for a null one.
@@ -158,6 +166,146 @@ pub struct TrustedParams {
     /// its credentials go by; `unsafe-none` for a navigation, which the
     /// browser checks by its parent's.
     pub embedder_policy: CrossOriginEmbedderPolicy,
+    /// The referrer policy of the environment whose policy container governs
+    /// the request (Chromium's `PolicyContainerPolicies::referrer_policy`),
+    /// used by the network service when [`ResourceRequest::referrer_policy`]
+    /// is [`ReferrerPolicy::Default`].
+    pub referrer_policy: ReferrerPolicy,
+}
+
+/// Maximum byte length of a renderer-supplied candidate referrer URL accepted
+/// over IPC before the network service strips it and applies the 4096-byte
+/// referrer cap.
+pub const MAX_REFERRER_URL: usize = 64 * 1024;
+
+/// A request's or policy container's referrer policy (W3C Referrer Policy,
+/// Chromium's `network::mojom::ReferrerPolicy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ReferrerPolicy {
+    /// Empty string (`""`): unspecified; inherits the environment policy or
+    /// falls back to [`Self::StrictOriginWhenCrossOrigin`].
+    #[default]
+    Default = 0,
+    NoReferrer = 1,
+    NoReferrerWhenDowngrade = 2,
+    SameOrigin = 3,
+    Origin = 4,
+    StrictOrigin = 5,
+    OriginWhenCrossOrigin = 6,
+    StrictOriginWhenCrossOrigin = 7,
+    UnsafeUrl = 8,
+}
+
+impl ReferrerPolicy {
+    /// All canonical referrer-policy attribute keywords in WebIDL enum order,
+    /// starting with the empty default.
+    pub const KEYWORDS: &'static [&'static str] = &[
+        "",
+        "no-referrer",
+        "no-referrer-when-downgrade",
+        "same-origin",
+        "origin",
+        "strict-origin",
+        "origin-when-cross-origin",
+        "strict-origin-when-cross-origin",
+        "unsafe-url",
+    ];
+
+    /// Parses one non-empty referrer-policy token, ASCII case-insensitively
+    /// (W3C Referrer Policy §8.1 header parsing and HTML attribute parsing).
+    pub fn parse_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("no-referrer") {
+            Some(Self::NoReferrer)
+        } else if token.eq_ignore_ascii_case("no-referrer-when-downgrade") {
+            Some(Self::NoReferrerWhenDowngrade)
+        } else if token.eq_ignore_ascii_case("same-origin") {
+            Some(Self::SameOrigin)
+        } else if token.eq_ignore_ascii_case("origin") {
+            Some(Self::Origin)
+        } else if token.eq_ignore_ascii_case("strict-origin") {
+            Some(Self::StrictOrigin)
+        } else if token.eq_ignore_ascii_case("origin-when-cross-origin") {
+            Some(Self::OriginWhenCrossOrigin)
+        } else if token.eq_ignore_ascii_case("strict-origin-when-cross-origin") {
+            Some(Self::StrictOriginWhenCrossOrigin)
+        } else if token.eq_ignore_ascii_case("unsafe-url") {
+            Some(Self::UnsafeUrl)
+        } else {
+            None
+        }
+    }
+
+    /// Parses a case-sensitive WebIDL `ReferrerPolicy` enum string, including
+    /// `""` (`Self::Default`).
+    pub fn parse_exact(token: &str) -> Option<Self> {
+        match token {
+            "" => Some(Self::Default),
+            "no-referrer" => Some(Self::NoReferrer),
+            "no-referrer-when-downgrade" => Some(Self::NoReferrerWhenDowngrade),
+            "same-origin" => Some(Self::SameOrigin),
+            "origin" => Some(Self::Origin),
+            "strict-origin" => Some(Self::StrictOrigin),
+            "origin-when-cross-origin" => Some(Self::OriginWhenCrossOrigin),
+            "strict-origin-when-cross-origin" => Some(Self::StrictOriginWhenCrossOrigin),
+            "unsafe-url" => Some(Self::UnsafeUrl),
+            _ => None,
+        }
+    }
+
+    /// Parses a `<meta name="referrer" content="...">` value (HTML §4.2.5.1),
+    /// trimming leading and trailing ASCII whitespace and mapping legacy
+    /// keywords (`never`, `always`, `default`, `origin-when-crossorigin`).
+    pub fn parse_meta_token(value: &str) -> Option<Self> {
+        let trimmed = value.trim_matches(|ch: char| ch.is_ascii_whitespace());
+        if let Some(policy) = Self::parse_token(trimmed) {
+            return Some(policy);
+        }
+        if trimmed.eq_ignore_ascii_case("never") {
+            Some(Self::NoReferrer)
+        } else if trimmed.eq_ignore_ascii_case("always") {
+            Some(Self::UnsafeUrl)
+        } else if trimmed.eq_ignore_ascii_case("default") {
+            Some(Self::StrictOriginWhenCrossOrigin)
+        } else if trimmed.eq_ignore_ascii_case("origin-when-crossorigin") {
+            Some(Self::OriginWhenCrossOrigin)
+        } else {
+            None
+        }
+    }
+
+    /// Canonical lowercase serialization (`""` for [`Self::Default`]).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::NoReferrer => "no-referrer",
+            Self::NoReferrerWhenDowngrade => "no-referrer-when-downgrade",
+            Self::SameOrigin => "same-origin",
+            Self::Origin => "origin",
+            Self::StrictOrigin => "strict-origin",
+            Self::OriginWhenCrossOrigin => "origin-when-cross-origin",
+            Self::StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
+            Self::UnsafeUrl => "unsafe-url",
+        }
+    }
+
+    /// Resolves [`Self::Default`] to the W3C default referrer policy
+    /// (`strict-origin-when-cross-origin`).
+    pub const fn effective(self) -> Self {
+        match self {
+            Self::Default => Self::StrictOriginWhenCrossOrigin,
+            other => other,
+        }
+    }
+
+    /// Returns `self` unless it is [`Self::Default`], in which case `fallback`
+    /// is returned.
+    pub const fn or_fallback(self, fallback: Self) -> Self {
+        match self {
+            Self::Default => fallback,
+            other => other,
+        }
+    }
 }
 
 /// A document's or worker's `Cross-Origin-Embedder-Policy` (Chromium's
@@ -197,6 +345,8 @@ impl ResourceRequest {
             destination,
             headers: Vec::new(),
             initiator: None,
+            referrer: None,
+            referrer_policy: ReferrerPolicy::Default,
             mode: RequestMode::NoCors,
             credentials: CredentialsMode::Include,
             body: None,
@@ -495,6 +645,10 @@ pub struct ResponseHead {
     /// The HTTP cache answered it from a stored response
     /// (`URLResponseHead::was_fetched_via_cache`): DevTools' `fromDiskCache`.
     pub was_fetched_via_cache: bool,
+    /// The `Referer` URL determined for the final hop (after policy stripping
+    /// and redirect overrides), `None` when omitted. Single source of truth
+    /// for `Document.referrer` on committed navigations.
+    pub effective_referrer: Option<String>,
 }
 
 /// A response with the whole of its body, for those who take it in one

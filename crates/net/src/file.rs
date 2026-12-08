@@ -58,6 +58,7 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
             protocol: "file".to_owned(),
             encoded_headers_length: 0,
             was_fetched_via_cache: false,
+            effective_referrer: None,
         },
         body,
         local: true,

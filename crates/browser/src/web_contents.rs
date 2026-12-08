@@ -637,6 +637,8 @@ struct NewWindowAsked<'a> {
     name: &'a str,
     user_gesture: bool,
     noopener: bool,
+    noreferrer: bool,
+    referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// What the browser has of a navigation's initiator, a frame of a tab
@@ -647,6 +649,10 @@ pub struct InitiatorState {
     origin: CommittedOrigin,
     sandbox: protocol::sandbox::SandboxFlags,
     policy_container: net::policy_container::PolicyContainer,
+    /// Authoritative candidate referrer URL from the initiator's `FrameTree`
+    /// (walking past `about:srcdoc`), `None` if suppressed (`noreferrer`) or
+    /// unavailable.
+    referrer: Option<String>,
 }
 
 /// A navigation of a frame of this tab's the renderer asked for, which a
@@ -668,6 +674,7 @@ pub struct InitiatedElsewhere {
     history_in_new_child_frame: bool,
     load_flags: LoadFlags,
     has_user_activation: bool,
+    referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 impl InitiatedElsewhere {
@@ -717,6 +724,9 @@ struct Asked {
     /// (`Sec-Fetch-User`). Browser-initiated navigations (neither
     /// `renderer_initiated` nor `elsewhere`) get `?1` regardless.
     has_user_activation: bool,
+    /// Request-level referrer policy override (`Default` inherits the
+    /// initiator's `PolicyContainer`).
+    referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 impl Asked {
@@ -987,6 +997,11 @@ pub struct OpenUrlParams {
     /// Whether the opening page had transient user activation
     /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
     has_user_activation: bool,
+    /// Authoritative candidate referrer URL of the opening frame (`None` when
+    /// suppressed by `noreferrer`).
+    referrer: Option<String>,
+    /// Request-level referrer policy override (`NoReferrer` when `noreferrer`).
+    referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// A new window script asked for (`RendererHostMsg::CreateNewWindow`,
@@ -1022,6 +1037,11 @@ pub struct NewWindowParams {
     policy_container: net::policy_container::PolicyContainer,
     /// Whether the opener's window had transient user activation.
     has_user_activation: bool,
+    /// Authoritative candidate referrer URL of the opener (`None` when
+    /// suppressed by `noreferrer`).
+    referrer: Option<String>,
+    /// Request-level referrer policy override (`NoReferrer` when `noreferrer`).
+    referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 impl NewWindowParams {
@@ -1040,6 +1060,8 @@ impl NewWindowParams {
             sandbox: self.sandbox,
             policy_container: self.policy_container,
             has_user_activation: self.has_user_activation,
+            referrer: self.referrer.clone(),
+            referrer_policy: self.referrer_policy,
         }
     }
 }
@@ -1329,6 +1351,7 @@ impl WebContents {
                 is_main_frame_navigation: false,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer_policy: Default::default(),
             },
             policy_container: params.policy_container,
             // Its opener's browsing instance's, which it shares.
@@ -1722,8 +1745,10 @@ impl WebContents {
                     origin: params.initiator.clone(),
                     sandbox: protocol::sandbox::SandboxFlags::NONE,
                     policy_container: params.policy_container,
+                    referrer: params.referrer.clone(),
                 }),
                 has_user_activation: params.has_user_activation,
+                referrer_policy: params.referrer_policy,
                 ..Asked::default()
             },
         );
@@ -1957,6 +1982,7 @@ impl WebContents {
         devtools_initiator: Option<&str>,
         load_flags: LoadFlags,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let Some(LocalLookup::Current(initiator_node)) =
             self.frame_tree.lookup_local(renderer, initiator)
@@ -1995,6 +2021,7 @@ impl WebContents {
                 false,
                 load_flags,
                 has_user_activation,
+                referrer_policy,
             );
         });
     }
@@ -2035,6 +2062,7 @@ impl WebContents {
         history_in_new_child_frame: bool,
         load_flags: LoadFlags,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let frame = match frame_token {
             FrameToken::Local(local) => match self.frame_tree.lookup_local(renderer, local) {
@@ -2083,6 +2111,7 @@ impl WebContents {
                         devtools_initiator,
                         load_flags,
                         has_user_activation,
+                        referrer_policy,
                     );
                 };
                 node
@@ -2124,6 +2153,7 @@ impl WebContents {
                 history_in_new_child_frame,
                 load_flags,
                 has_user_activation,
+                referrer_policy,
             });
             return;
         };
@@ -2151,6 +2181,7 @@ impl WebContents {
             history_in_new_child_frame,
             load_flags,
             has_user_activation,
+            referrer_policy,
         );
     }
 
@@ -2169,6 +2200,7 @@ impl WebContents {
             origin: self.frame_tree.committed_origin(node)?,
             sandbox: self.frame_tree.sandbox(node),
             policy_container: self.frame_tree.policy_container(node),
+            referrer: self.frame_tree.referrer_url(node),
         })
     }
 
@@ -2193,6 +2225,7 @@ impl WebContents {
             history_in_new_child_frame,
             load_flags,
             has_user_activation,
+            referrer_policy,
             ..
         } = navigation;
         let begin_handle = self
@@ -2233,6 +2266,7 @@ impl WebContents {
             history_in_new_child_frame,
             load_flags,
             has_user_activation,
+            referrer_policy,
         );
     }
 
@@ -2252,6 +2286,7 @@ impl WebContents {
         history_in_new_child_frame: bool,
         load_flags: LoadFlags,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let main_frame = frame == self.frame_tree.root();
         // A local file only a local file's document may open.
@@ -2274,6 +2309,7 @@ impl WebContents {
             renderer_initiated: true,
             elsewhere,
             has_user_activation,
+            referrer_policy,
         };
         // A new child frame of a document back or forward loaded: what the
         // session history has for it in the entry its parent's document is
@@ -2447,6 +2483,8 @@ impl WebContents {
         disposition: WindowOpenDisposition,
         new_window: bool,
         has_user_activation: bool,
+        referrer_policy: protocol::network::ReferrerPolicy,
+        noreferrer: bool,
     ) {
         let initiator = match self.frame_tree.lookup_local(renderer, initiator) {
             Some(LocalLookup::Current(node)) => node,
@@ -2493,6 +2531,11 @@ impl WebContents {
             SandboxFlags::NONE
         };
         let policy_container = self.frame_tree.policy_container(initiator);
+        let (referrer, referrer_policy) = if noreferrer {
+            (None, protocol::network::ReferrerPolicy::NoReferrer)
+        } else {
+            (self.frame_tree.referrer_url(initiator), referrer_policy)
+        };
         self.opened.push(OpenUrlParams {
             url: url.to_owned(),
             disposition,
@@ -2500,6 +2543,8 @@ impl WebContents {
             sandbox,
             policy_container,
             has_user_activation,
+            referrer,
+            referrer_policy,
         });
     }
 
@@ -2614,7 +2659,22 @@ impl WebContents {
                     request_id: asked.request_id,
                     reply: CreateNewWindowReply::Blocked,
                 });
-                self.record_blocked_popup(asked.url, origin, propagated_sandbox, policy_container);
+                self.record_blocked_popup(
+                    asked.url,
+                    origin,
+                    propagated_sandbox,
+                    policy_container,
+                    if asked.noreferrer {
+                        None
+                    } else {
+                        self.frame_tree.referrer_url(opener_node)
+                    },
+                    if asked.noreferrer {
+                        protocol::network::ReferrerPolicy::NoReferrer
+                    } else {
+                        asked.referrer_policy
+                    },
+                );
                 return;
             }
         }
@@ -2626,7 +2686,7 @@ impl WebContents {
         let lock_allows = hosts
             .host(&opener_site)
             .is_some_and(|host| site_info::allows_origin(host.site_info(), &initial_origin));
-        let noopener = asked.noopener || !lock_allows || suppressed;
+        let noopener = asked.noopener || asked.noreferrer || !lock_allows || suppressed;
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
         // The others' are their renderer's, checked as they come.
@@ -2638,6 +2698,14 @@ impl WebContents {
             String::new()
         } else {
             asked.url.to_owned()
+        };
+        let (referrer, referrer_policy) = if asked.noreferrer {
+            (None, protocol::network::ReferrerPolicy::NoReferrer)
+        } else {
+            (
+                self.frame_tree.referrer_url(opener_node),
+                asked.referrer_policy,
+            )
         };
         self.new_windows.push(NewWindowParams {
             request_id: asked.request_id,
@@ -2654,6 +2722,8 @@ impl WebContents {
             sandbox: propagated_sandbox,
             policy_container,
             has_user_activation: asked.user_gesture,
+            referrer,
+            referrer_policy,
         });
     }
 
@@ -2663,6 +2733,8 @@ impl WebContents {
         initiator: CommittedOrigin,
         sandbox: protocol::sandbox::SandboxFlags,
         policy_container: net::policy_container::PolicyContainer,
+        referrer: Option<String>,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         self.blocked_popup_total = self.blocked_popup_total.saturating_add(1);
         if self.blocked_popups.len() >= MAX_BLOCKED_POPUPS {
@@ -2687,6 +2759,8 @@ impl WebContents {
                 sandbox,
                 policy_container,
                 has_user_activation: true,
+                referrer,
+                referrer_policy,
             },
         });
     }
@@ -3415,7 +3489,62 @@ impl WebContents {
                     .as_ref()
                     .map(|elsewhere| elsewhere.policy_container)
             });
-        let page = self.about_document(frame, &url, &asked, initiator_policy_container);
+        // Authoritative navigation referrer URL & policy: reloads and history
+        // traversals replay the history item's stored referrer (HTML's reload /
+        // session history document state); fresh navigations read the
+        // initiator's URL from `FrameTree` (walking past `about:srcdoc`).
+        let (nav_referrer, nav_request_policy, nav_trusted_policy) =
+            if let Some((kept_referrer, kept_policy)) =
+                self.controller
+                    .kept_referrer(&self.frame_tree, frame, navigation_id, &url)
+            {
+                (
+                    kept_referrer,
+                    kept_policy,
+                    protocol::network::ReferrerPolicy::Default,
+                )
+            } else if matches!(
+                navigation_type,
+                FrameLoadType::Reload
+                    | FrameLoadType::ReloadBypassingCache
+                    | FrameLoadType::BackForward
+            ) {
+                (
+                    None,
+                    protocol::network::ReferrerPolicy::Default,
+                    protocol::network::ReferrerPolicy::Default,
+                )
+            } else {
+                let source_url = asked
+                    .initiator
+                    .and_then(|initiator| self.frame_tree.referrer_url(initiator))
+                    .or_else(|| {
+                        asked
+                            .elsewhere
+                            .as_ref()
+                            .and_then(|elsewhere| elsewhere.referrer.clone())
+                    });
+                let env_policy = asked
+                    .initiator
+                    .map(|initiator| self.frame_tree.policy_container(initiator).referrer_policy)
+                    .or_else(|| {
+                        asked
+                            .elsewhere
+                            .as_ref()
+                            .map(|elsewhere| elsewhere.policy_container.referrer_policy)
+                    })
+                    .unwrap_or_default();
+                (source_url, asked.referrer_policy, env_policy)
+            };
+        let effective_nav_policy = nav_request_policy.or_fallback(nav_trusted_policy);
+        let page = self.about_document(
+            frame,
+            &url,
+            &asked,
+            initiator_policy_container,
+            nav_referrer.as_deref(),
+            effective_nav_policy,
+        );
         self.post(ContentsEvent::NavigationStarted(NavigationStarted {
             frame: devtools_frame,
             main_frame,
@@ -3477,6 +3606,7 @@ impl WebContents {
                     opener_policy: None,
                     blob_policy_container: net::policy_container::PolicyContainer::default(),
                     initiator_policy_container,
+                    request_referrer_policy: effective_nav_policy,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -3508,6 +3638,8 @@ impl WebContents {
         };
         let mut request = ResourceRequest::new(url.clone(), destination);
         request.mode = protocol::network::RequestMode::Navigate;
+        request.referrer = nav_referrer;
+        request.referrer_policy = nav_request_policy;
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
@@ -3522,6 +3654,7 @@ impl WebContents {
         }
         trusted.has_user_activation =
             asked.has_user_activation || (!asked.renderer_initiated && asked.elsewhere.is_none());
+        trusted.referrer_policy = nav_trusted_policy;
         request.trusted = Some(trusted);
         request.load_flags = navigation_load_flags(navigation_type).union(asked.load_flags);
         // DevTools' cache disabled: past it, whatever the navigation
@@ -3549,6 +3682,7 @@ impl WebContents {
             opener_policy: main_frame.then(|| self.opener_policy_status()),
             blob_policy_container: net::policy_container::PolicyContainer::default(),
             initiator_policy_container,
+            request_referrer_policy: effective_nav_policy,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -3808,6 +3942,8 @@ impl WebContents {
         url: &str,
         asked: &Asked,
         inherited: Option<net::policy_container::PolicyContainer>,
+        nav_referrer: Option<&str>,
+        nav_policy: protocol::network::ReferrerPolicy,
     ) -> Option<(CommittedDocument, CommittedOrigin)> {
         let main_frame = frame == self.frame_tree.root();
         let page = |markup: &str| CommittedDocument::page(url.to_owned(), markup.to_owned());
@@ -3832,7 +3968,16 @@ impl WebContents {
         match crate::loader::about_path(url)? {
             "blank" => {
                 let origin = initiator.unwrap_or_else(CommittedOrigin::opaque);
-                Some((with(page(""), inherited.unwrap_or_default()), origin))
+                let mut document = with(page(""), inherited.unwrap_or_default());
+                document.referrer = nav_referrer
+                    .and_then(|src| url::Url::parse(src).ok())
+                    .zip(url::Url::parse(url).ok())
+                    .and_then(|(src, dst)| {
+                        net::referrer::determine_referrer(&src, &dst, nav_policy)
+                    })
+                    .unwrap_or_default();
+                document.request_referrer_policy = nav_policy;
+                Some((document, origin))
             }
             "srcdoc" if !main_frame => {
                 if initiator
@@ -4863,6 +5008,16 @@ impl WebContents {
             && crate::loader::about_path(&document.url) != Some("srcdoc");
         self.controller
             .committing_policy_container(navigation_id, kept.then_some(document.policy_container));
+        self.controller.committing_referrer(
+            navigation_id,
+            (!document.error_page && !document.referrer.is_empty())
+                .then(|| document.referrer.clone()),
+            if document.error_page {
+                protocol::network::ReferrerPolicy::Default
+            } else {
+                document.request_referrer_policy
+            },
+        );
         let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
             if !self.prepare_main_frame_commit(
                 hosts,
@@ -5119,6 +5274,9 @@ impl WebContents {
             return;
         };
         navigation.redirects.push(RedirectHop::of(redirect));
+        if let Some(next_policy) = net::referrer::parse_header(&redirect.response.headers) {
+            navigation.request_referrer_policy = next_policy;
+        }
         // Each step of a top-level navigation's redirects is compared with
         // the one before (Chromium's `EnforceCOOP` as it redirects); a
         // sandboxed popup is refused a redirect with a policy as it is the
@@ -5410,6 +5568,7 @@ impl WebContents {
             end,
             mut opener_policy,
             initiator_policy_container,
+            request_referrer_policy,
             ..
         } = navigation;
         let source = CommitSource {
@@ -5577,6 +5736,7 @@ impl WebContents {
             inherited_policy_container.unwrap_or(net::policy_container::PolicyContainer {
                 opener_policy: policy,
                 embedder_policy: document_embedder_policy,
+                referrer_policy: net::referrer::parse_header(&head.headers).unwrap_or_default(),
                 ..Default::default()
             });
         let origin_agent_cluster_header = if inherited_policy_container.is_some() {
@@ -5595,6 +5755,8 @@ impl WebContents {
             error_page: false,
             policy_container,
             origin_agent_cluster_header,
+            referrer: head.effective_referrer.unwrap_or_default(),
+            request_referrer_policy,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -5650,6 +5812,7 @@ impl WebContents {
             initiator_renderer,
             mut opener_policy,
             blob_policy_container,
+            request_referrer_policy,
             ..
         } = navigation;
         let source = CommitSource {
@@ -5740,6 +5903,8 @@ impl WebContents {
                     },
                     origin_agent_cluster_header:
                         net::origin_agent_cluster::OriginAgentClusterValue::Absent,
+                    referrer: head.effective_referrer.unwrap_or_default(),
+                    request_referrer_policy,
                 }
             }
             Err(error) => {
@@ -7809,6 +7974,7 @@ impl WebContents {
                 history_in_new_child_frame,
                 load_flags,
                 has_user_activation,
+                referrer_policy,
             } => self.begin_renderer_navigation(
                 hosts,
                 peers,
@@ -7821,6 +7987,7 @@ impl WebContents {
                 *history_in_new_child_frame,
                 *load_flags,
                 *has_user_activation,
+                *referrer_policy,
             ),
             RendererHostMsg::OpenUrl {
                 initiator,
@@ -7828,6 +7995,8 @@ impl WebContents {
                 disposition,
                 new_window,
                 has_user_activation,
+                referrer_policy,
+                noreferrer,
             } => self.open_url(
                 hosts,
                 renderer,
@@ -7836,6 +8005,8 @@ impl WebContents {
                 *disposition,
                 *new_window,
                 *has_user_activation,
+                *referrer_policy,
+                *noreferrer,
             ),
             RendererHostMsg::CreateNewWindow {
                 request_id,
@@ -7844,6 +8015,8 @@ impl WebContents {
                 name,
                 user_gesture,
                 noopener,
+                noreferrer,
+                referrer_policy,
             } => self.create_new_window(
                 hosts,
                 renderer,
@@ -7854,6 +8027,8 @@ impl WebContents {
                     name,
                     user_gesture: *user_gesture,
                     noopener: *noopener,
+                    noreferrer: *noreferrer,
+                    referrer_policy: *referrer_policy,
                 },
             ),
             RendererHostMsg::RequestClose => {

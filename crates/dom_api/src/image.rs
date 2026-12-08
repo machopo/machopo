@@ -488,19 +488,6 @@ pub(crate) fn decode<'gc>(
     }
 }
 
-/// `referrerPolicy`'s keywords (HTML's referrer policy attribute).
-const REFERRER_POLICIES: &[&str] = &[
-    "",
-    "no-referrer",
-    "no-referrer-when-downgrade",
-    "same-origin",
-    "origin",
-    "strict-origin",
-    "origin-when-cross-origin",
-    "strict-origin-when-cross-origin",
-    "unsafe-url",
-];
-
 macro_rules! enumerated {
     ($get:ident, $local:ident, $keywords:expr, $default:expr) => {
         pub(crate) fn $get<'gc>(
@@ -519,7 +506,12 @@ macro_rules! enumerated {
     };
 }
 
-enumerated!(referrer_policy, REFERRERPOLICY, REFERRER_POLICIES, "");
+enumerated!(
+    referrer_policy,
+    REFERRERPOLICY,
+    protocol::network::ReferrerPolicy::KEYWORDS,
+    ""
+);
 enumerated!(decoding, DECODING, &["sync", "async", "auto"], "auto");
 enumerated!(loading, LOADING, &["lazy", "eager"], "eager");
 enumerated!(

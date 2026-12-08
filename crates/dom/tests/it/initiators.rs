@@ -42,6 +42,8 @@ fn fetch(id: u64) -> FetchHostRequest {
         redirect: RequestRedirect::Follow,
         cache: dom::RequestCache::Default,
         initiator: "null".into(),
+        referrer: None,
+        referrer_policy: dom::ReferrerPolicy::Default,
         keepalive: false,
     })
 }

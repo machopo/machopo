@@ -49,6 +49,10 @@ pub(super) struct NavigationCommit {
     /// Target name (`window.name`) carried from the browser's `FrameTreeNode`
     /// when a navigation lands in a fresh local root (process swap).
     pub(super) frame_name: Option<String>,
+    /// Committed `Document.referrer` string (empty when omitted).
+    pub(super) referrer: String,
+    /// Initial `PolicyContainer` referrer policy of the committed document.
+    pub(super) referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// A document's body as a commit brings it: its start (all of it, for one

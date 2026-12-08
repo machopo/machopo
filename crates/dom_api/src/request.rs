@@ -64,18 +64,43 @@ const PRIORITIES: &[(&str, RequestPriority)] = &[
     ("low", RequestPriority::Low),
     ("auto", RequestPriority::Auto),
 ];
-/// Referrer Policy's values, and "" (none).
-const REFERRER_POLICIES: &[(&str, ())] = &[
-    ("", ()),
-    ("no-referrer", ()),
-    ("no-referrer-when-downgrade", ()),
-    ("same-origin", ()),
-    ("origin", ()),
-    ("strict-origin", ()),
-    ("origin-when-cross-origin", ()),
-    ("strict-origin-when-cross-origin", ()),
-    ("unsafe-url", ()),
-];
+/// Converts a DOM [`dom::ReferrerPolicy`] to the wire
+/// [`protocol::network::ReferrerPolicy`].
+pub const fn referrer_policy_to_protocol(
+    policy: dom::ReferrerPolicy,
+) -> protocol::network::ReferrerPolicy {
+    use protocol::network::ReferrerPolicy as Wire;
+    match policy {
+        dom::ReferrerPolicy::Default => Wire::Default,
+        dom::ReferrerPolicy::NoReferrer => Wire::NoReferrer,
+        dom::ReferrerPolicy::NoReferrerWhenDowngrade => Wire::NoReferrerWhenDowngrade,
+        dom::ReferrerPolicy::SameOrigin => Wire::SameOrigin,
+        dom::ReferrerPolicy::Origin => Wire::Origin,
+        dom::ReferrerPolicy::StrictOrigin => Wire::StrictOrigin,
+        dom::ReferrerPolicy::OriginWhenCrossOrigin => Wire::OriginWhenCrossOrigin,
+        dom::ReferrerPolicy::StrictOriginWhenCrossOrigin => Wire::StrictOriginWhenCrossOrigin,
+        dom::ReferrerPolicy::UnsafeUrl => Wire::UnsafeUrl,
+    }
+}
+
+/// Converts a wire [`protocol::network::ReferrerPolicy`] to
+/// [`dom::ReferrerPolicy`].
+pub const fn referrer_policy_from_protocol(
+    policy: protocol::network::ReferrerPolicy,
+) -> dom::ReferrerPolicy {
+    use protocol::network::ReferrerPolicy as Wire;
+    match policy {
+        Wire::Default => dom::ReferrerPolicy::Default,
+        Wire::NoReferrer => dom::ReferrerPolicy::NoReferrer,
+        Wire::NoReferrerWhenDowngrade => dom::ReferrerPolicy::NoReferrerWhenDowngrade,
+        Wire::SameOrigin => dom::ReferrerPolicy::SameOrigin,
+        Wire::Origin => dom::ReferrerPolicy::Origin,
+        Wire::StrictOrigin => dom::ReferrerPolicy::StrictOrigin,
+        Wire::OriginWhenCrossOrigin => dom::ReferrerPolicy::OriginWhenCrossOrigin,
+        Wire::StrictOriginWhenCrossOrigin => dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+        Wire::UnsafeUrl => dom::ReferrerPolicy::UnsafeUrl,
+    }
+}
 
 fn text_of<T: PartialEq + Copy>(values: &[(&'static str, T)], value: T) -> &'static str {
     values
@@ -174,7 +199,7 @@ pub(crate) fn new_request<'gc, O: OpFront>(
             data.mode = RequestMode::SameOrigin;
         }
         data.referrer = Referrer::Client;
-        data.referrer_policy = String::new();
+        data.referrer_policy = dom::ReferrerPolicy::Default;
     }
     if let Some(referrer) = &init.referrer {
         data.referrer = if referrer.is_empty() {
@@ -197,8 +222,12 @@ pub(crate) fn new_request<'gc, O: OpFront>(
         };
     }
     if let Some(policy) = &init.referrerPolicy {
-        enum_value(policy, "ReferrerPolicy", REFERRER_POLICIES)?;
-        policy.clone_into(&mut data.referrer_policy);
+        let parsed = protocol::network::ReferrerPolicy::parse_exact(policy).ok_or_else(|| {
+            ApiError::type_error(format!(
+                "The provided value '{policy}' is not a valid enum value of type ReferrerPolicy."
+            ))
+        })?;
+        data.referrer_policy = referrer_policy_from_protocol(parsed);
     }
     let mode = match &init.mode {
         Some(mode) => Some(enum_value(mode, "RequestMode", MODES)?),
@@ -379,7 +408,10 @@ pub(crate) fn referrer_policy<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Request>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    cx.with_request_data(this, |data| string(data.referrer_policy.clone()))
+    string(
+        referrer_policy_to_protocol(cx.with_request_data(this, |data| data.referrer_policy))
+            .as_str(),
+    )
 }
 
 pub(crate) fn mode<'gc>(

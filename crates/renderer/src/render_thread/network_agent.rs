@@ -801,6 +801,7 @@ mod tests {
                 protocol: "http/1.1".into(),
                 encoded_headers_length: 10,
                 was_fetched_via_cache: false,
+                effective_referrer: None,
             },
             encoded_body_length: 3,
             body: protocol::BigBuffer::copy_from_slice(body),

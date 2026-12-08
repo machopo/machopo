@@ -98,7 +98,7 @@ machopo 目前完全不送 `Referer` request header，也未實作 `Document.ref
   - 每個 hop 開始：
     - 若有 `current_referrer`，執行 `let hop_referer = determine_referrer(&r, &url, current_policy);`，並**立即將 `current_referrer` 更新為 `hop_referer.as_deref().and_then(|s| Url::parse(s).ok())`**（確保跨 redirect 單調降級：已被裁成 origin 或 `None` 者，不會因後續 redirect header 設 `unsafe-url` 而還原；對齊 `fetch/api/redirect/redirect-referrer-override.any.js`）。
     - 若 `hop_referer` 為 `Some(ref r)`，於 `http_cache::transaction::send` 之前加入 `("referer", r.clone())`（自動參與 `Vary: Referer`），並同步附掛於 CORS preflight `OPTIONS` 請求（對齊 `cors-preflight-referrer.any.js`）。
-    - `Cors::add_origin`：依 Fetch「append a request `Origin` header」，當 `request.mode != RequestMode::Cors` 且 `current_policy == NoReferrer`（或 `hop_referer` 依規範判定需降為 `"null"`）時，核對 `fetch/api/basic/referrer.any.js` 與 Chrome 152 行為輸出 `"null"`。
+    - `Cors::add_origin`：依 Fetch「append a request `Origin` header」，對非 `GET`／`HEAD` 且 `request.mode != RequestMode::Cors` 的請求（不可改用 `tainting != ResponseTainting::Cors`：核對 `fetch/origin/assorted.window.js` 確認同源 `mode: "cors"` `POST` 在 `no-referrer` 下 `tainting` 為 `Basic` 但仍須送出實際 `Origin`），於 `NoReferrer`、跨源 `SameOrigin`，或 `NoReferrerWhenDowngrade`／`StrictOrigin`／`StrictOriginWhenCrossOrigin` 由 `https:` 降級至非 `https:` 時輸出 `"null"`；CORS preflight `OPTIONS` 一律送出實際 `request_origin`。
   - 收到 redirect 回應時：若 `parse_header(&raw.headers)` 回傳 `Some(next_policy)`，更新 `current_policy = next_policy`（先於下一 hop 計算 `Referer`）。
   - 收到最終回應時，將該 hop 的 `hop_referer` 寫入 `response.head.effective_referrer`。
 
@@ -119,11 +119,11 @@ machopo 目前完全不送 `Referer` request header，也未實作 `Document.ref
 ### 3. `Document.referrer`、`<meta name="referrer">` 與與 RFC 0171 的隔離
 
 - **`crates/dom`**（刻意不碰 `ElementData` 屬性存法、`FormAssociation`、文字節點、`link` 與 `html::fast_path*`）：
-  - `DocumentData`（[crates/dom/src/lib.rs](../../crates/dom/src/lib.rs)）：新增 `referrer: LocalExternal<RefCell<Box<str>>>`（預設 `""`）與 `referrer_policy: LocalExternal<Cell<ReferrerPolicy>>`（預設 `Default`），以及對應的 `Cx::{document_referrer, set_document_referrer, document_referrer_policy, set_document_referrer_policy}` 與 `WorkerGlobalScope` 的 `referrer_policy`（由 `ExecutionContext::context_referrer_policy` 統一讀取，比照 `context_encoding`）。
+  - `DocumentData`（[crates/dom/src/lib.rs](../../crates/dom/src/lib.rs)）：因 `crates/dom` 不依賴 `protocol`，比照 `dom::RequestMode` 在 [crates/dom/src/fetch.rs](../../crates/dom/src/fetch.rs) 定義 1-byte `dom::ReferrerPolicy` 鏡像列舉（由 `dom_api::{referrer_policy_to_protocol, referrer_policy_from_protocol}` 以 `const fn` 雙向轉換）；新增 `referrer: LocalExternal<RefCell<Box<str>>>`（預設 `""`）與 `referrer_policy: LocalExternal<Cell<ReferrerPolicy>>`（預設 `Default`），以及對應的 `Cx::{document_referrer, set_document_referrer, document_referrer_policy, set_document_referrer_policy}` 與 `WorkerGlobalScope` 的 `referrer_policy: LocalExternal<Cell<ReferrerPolicy>>`（由 `ExecutionContext::context_referrer_policy` 統一讀取，比照 `context_encoding`）。
   - **`<meta name="referrer" content="...">`**：於 [crates/dom/src/language.rs](../../crates/dom/src/language.rs) 的 `pragma_connected`（或相鄰小函式）複用既有 **`PRAGMAS_SEEN` 旗標**（僅在 `<meta>` 帶 `name="referrer"` 時觸發，依 HTML §4.2.5.1 解析 legacy 關鍵字，**若多個 `<meta name="referrer">` 出現，最後一個有效值覆寫；空字串或無效值忽略**；透過 per-document dirty flag 通知 renderer 送出 `DidUpdateReferrerPolicy`）。對未含 `<meta>` 的頁面零熱路徑成本。
 - **`Document.referrer`（[crates/dom_api/src/interfaces.rs](../../crates/dom_api/src/interfaces.rs)）**：
   - HTTP(S) commit：由 `CommitNavigation` 傳入 `response.head.effective_referrer.unwrap_or_default()`。
-  - `about:blank`、`about:srcdoc`、`data:`：依 HTML 規範取發起導覽文件的 stripped referrer（對齊 `navigate-child-src-about-blank.html`、`iframe-referrer.html`）。
+  - `about:blank`、`about:srcdoc`、`data:`：顯式導覽至 `about:blank` 與 `data:` 依 `determine_referrer` 計算發起導覽文件的 stripped referrer（`about:blank` 的 URL origin 為 opaque 且屬 trustworthy，預設政策下為 `origin + "/"`，對齊 `navigate-child-src-about-blank.html`）；`about:srcdoc` 為 `""`（對齊 `iframe-referrer.html`）。
   - `javascript:` URL 回傳字串取代文件時，沿用既有文件的 `referrer` 與 `referrer_policy`（對齊 `javascript-url-referrer.window.js`）。
   - `location.assign()`／`replace()`：依 HTML 規範核對來源文件（entry vs incumbent，對齊 `assign-replace-from-iframe.html`、`assign-with-nested-iframe.html`、`replace-with-nested-iframe.html`）。
   - 既有 `NavigationTiming` 的 `no_referrer`（[crates/dom_api/src/frame.rs](../../crates/dom_api/src/frame.rs)）改為依實際 `effective_referrer.is_none()`／`referrer_policy` 判斷。

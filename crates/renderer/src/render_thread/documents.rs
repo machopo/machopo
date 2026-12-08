@@ -191,6 +191,10 @@ pub(super) struct ChildCommit<'a> {
     /// Its agent cluster is origin-keyed, as the browser decided for its
     /// browsing instance.
     pub(super) origin_agent_cluster: bool,
+    /// Committed `Document.referrer` string (empty when omitted).
+    pub(super) referrer: &'a str,
+    /// Initial `PolicyContainer` referrer policy of the committed document.
+    pub(super) referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// A committed document's content type (its MIME type's essence: the
@@ -203,6 +207,8 @@ fn set_document_metadata(
     mime_type: &str,
     encoding: &'static encoding_rs::Encoding,
     content_language: Option<&str>,
+    referrer: &str,
+    referrer_policy: protocol::network::ReferrerPolicy,
 ) {
     let essence = mime_type
         .split(';')
@@ -217,6 +223,11 @@ fn set_document_metadata(
         }
         cx.set_document_encoding(document, encoding);
         cx.set_content_language(document, content_language);
+        cx.set_document_referrer(document, referrer);
+        cx.set_document_referrer_policy(
+            document,
+            dom_api::referrer_policy_from_protocol(referrer_policy),
+        );
     });
 }
 
@@ -420,6 +431,8 @@ impl ActiveRoot<'_> {
         origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
+        referrer: &str,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
         let document_id = crate::frame_view::next_document_id();
@@ -566,6 +579,8 @@ impl ActiveRoot<'_> {
             mime_type,
             document_encoding,
             content_language,
+            referrer,
+            referrer_policy,
         );
         // Where its entry is in the session history, and its state.
         engine.set_session_history(
@@ -1642,6 +1657,27 @@ impl ActiveRoot<'_> {
             }
         };
         let previous = self.document_url(frame);
+        // A renderer-committed `javascript:` URL preserves the outgoing
+        // document's referrer and referrer policy (HTML navigate-to-javascript).
+        let (child_referrer, child_referrer_policy) = match &navigation {
+            Some(navigation) => (navigation.referrer.to_owned(), navigation.referrer_policy),
+            None => self
+                .root
+                .render_frames
+                .document(frame)
+                .map(|doc| doc.document.clone())
+                .zip(self.engine.as_mut())
+                .map(|(prev, engine)| {
+                    engine.dom_mut().read(|cx| {
+                        let doc = prev.get(cx.gc);
+                        (
+                            cx.document_referrer(doc).to_string(),
+                            dom_api::referrer_policy_to_protocol(cx.document_referrer_policy(doc)),
+                        )
+                    })
+                })
+                .unwrap_or_default(),
+        };
         // What it is sandboxed by: the browser's say; a document the
         // renderer commits itself (a `javascript:` URL's), as the one it
         // replaces.
@@ -1751,6 +1787,8 @@ impl ActiveRoot<'_> {
             mime_type,
             document_encoding,
             content_language,
+            &child_referrer,
+            child_referrer_policy,
         );
         // Where its entry is in the session history (every frame's), and
         // its item's state.
@@ -4716,6 +4754,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
             has_user_activation,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
         });
         // As a navigation of a frame of its own: the browser holds the
         // commit till the task that asked is over.
@@ -4871,6 +4910,8 @@ impl dom_api::FrameClient for RendererFrameClient {
                     disposition,
                     new_window: *new_window,
                     has_user_activation: asked.has_user_activation,
+                    referrer_policy: protocol::network::ReferrerPolicy::Default,
+                    noreferrer: false,
                 });
                 return None;
             }
@@ -4944,6 +4985,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             history_in_new_child_frame: false,
             load_flags: protocol::network::LoadFlags::default(),
             has_user_activation: asked.has_user_activation,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
         });
         self.end_cancellation_window_after_task(id);
         Some(id)
@@ -4973,6 +5015,8 @@ impl dom_api::FrameClient for RendererFrameClient {
                     name: asked.name.to_owned(),
                     user_gesture: asked.user_gesture,
                     noopener: asked.noopener,
+                    noreferrer: asked.noreferrer,
+                    referrer_policy: protocol::network::ReferrerPolicy::Default,
                 });
             });
         match reply {
@@ -5065,6 +5109,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             ),
             load_flags: child_navigation_load_flags(asked.owner, dom),
             has_user_activation: asked.has_user_activation,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
         });
         self.end_cancellation_window_after_task(id);
         Some(id)

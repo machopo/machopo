@@ -2834,6 +2834,8 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
             name: String::new(),
             user_gesture: false,
             noopener: true,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         },
     );
     assert_eq!(window.view.tab_count(), 3);

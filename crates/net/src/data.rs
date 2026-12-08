@@ -34,6 +34,7 @@ pub(crate) fn load(url: &Url) -> LoadResult {
             protocol: "data".to_owned(),
             encoded_headers_length: 0,
             was_fetched_via_cache: false,
+            effective_referrer: None,
         },
         encoded_body_length: 0,
         body: body.into(),

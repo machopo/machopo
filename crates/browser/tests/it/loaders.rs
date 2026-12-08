@@ -265,6 +265,8 @@ document.body.append(child);
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     let [opened] = <[_; 1]>::try_from(web_contents.take_opened()).expect("one new tab");
     let (mut opened_tab, opened_rx) = tab_in(partition);

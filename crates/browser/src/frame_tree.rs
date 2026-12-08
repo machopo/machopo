@@ -1287,6 +1287,23 @@ impl FrameTree {
         self.node(frame)?.url.as_deref()
     }
 
+    /// Authoritative candidate referrer URL for a navigation initiated by
+    /// `frame` (W3C Referrer Policy §8.3): its last committed URL, walking up
+    /// through `parent` whenever a document is `about:srcdoc`.
+    pub fn referrer_url(&self, frame: FrameTreeNodeId) -> Option<String> {
+        let mut current = Some(frame);
+        while let Some(id) = current {
+            let node = self.node(id)?;
+            if let Some(url) = node.url.as_deref()
+                && crate::loader::about_path(url) != Some("srcdoc")
+            {
+                return Some(url.to_owned());
+            }
+            current = node.parent;
+        }
+        None
+    }
+
     /// Where `frame`'s document is in the session history, as it last
     /// committed one.
     pub(crate) fn history_place(&self, frame: FrameTreeNodeId) -> Option<HistoryPlace> {
@@ -1416,6 +1433,7 @@ impl FrameTree {
                 is_main_frame_navigation: false,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer_policy: Default::default(),
             },
         }
     }
@@ -1458,6 +1476,7 @@ impl FrameTree {
                 is_main_frame_navigation: true,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer_policy: Default::default(),
             };
         };
         let (parent, parent_node) = parent;
@@ -2933,6 +2952,7 @@ mod tests {
             opener_policy: None,
             blob_policy_container: PolicyContainer::default(),
             initiator_policy_container: None,
+            request_referrer_policy: protocol::network::ReferrerPolicy::Default,
             cancellation_window: false,
             held: None,
         };
@@ -3202,6 +3222,7 @@ mod tests {
                 opener_policy: None,
                 blob_policy_container: PolicyContainer::default(),
                 initiator_policy_container: None,
+                request_referrer_policy: protocol::network::ReferrerPolicy::Default,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))
@@ -3711,5 +3732,84 @@ mod tests {
         assert!(tree.set_focused_frame(child_b));
         tree.reset();
         assert_eq!(tree.focused_frame(), root_a);
+    }
+
+    #[test]
+    fn referrer_url_walks_past_srcdoc_ancestors_only() {
+        let mut tree = FrameTree::new(DevToolsFrameToken([1; 16]), local(1));
+        let root = tree.root();
+        let origin_a = CommittedOrigin {
+            origin: url::Url::parse("https://a.example/page.html")
+                .unwrap()
+                .origin(),
+            local: false,
+        };
+        tree.committing_on(
+            root,
+            local(1),
+            1,
+            "https://a.example/page.html",
+            origin_a.clone(),
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit(root, 1, "https://a.example/page.html")
+            .unwrap();
+        assert_eq!(
+            tree.referrer_url(root).as_deref(),
+            Some("https://a.example/page.html")
+        );
+
+        let srcdoc1 = tree
+            .add_child(local(1), local(2), "s1", false, SandboxFlags::NONE)
+            .unwrap();
+        tree.committing_on(
+            srcdoc1,
+            local(2),
+            2,
+            "about:srcdoc",
+            origin_a.clone(),
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit(srcdoc1, 2, "about:srcdoc").unwrap();
+        assert_eq!(
+            tree.referrer_url(srcdoc1).as_deref(),
+            Some("https://a.example/page.html")
+        );
+
+        let srcdoc2 = tree
+            .add_child(local(2), local(3), "s2", false, SandboxFlags::NONE)
+            .unwrap();
+        tree.committing_on(
+            srcdoc2,
+            local(3),
+            3,
+            "about:srcdoc",
+            origin_a.clone(),
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit(srcdoc2, 3, "about:srcdoc").unwrap();
+        assert_eq!(
+            tree.referrer_url(srcdoc2).as_deref(),
+            Some("https://a.example/page.html")
+        );
+
+        // `about:blank` does not walk up past itself.
+        let blank = tree
+            .add_child(local(1), local(4), "b", false, SandboxFlags::NONE)
+            .unwrap();
+        tree.committing_on(
+            blank,
+            local(4),
+            4,
+            "about:blank",
+            origin_a,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit(blank, 4, "about:blank").unwrap();
+        assert_eq!(tree.referrer_url(blank).as_deref(), Some("about:blank"));
     }
 }

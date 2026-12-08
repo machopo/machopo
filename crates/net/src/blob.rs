@@ -318,6 +318,20 @@ impl BlobUrlRegistry {
         // without a `Content-Type`.
         let (essence, charset) = mime::parse_content_type(&mime_type)
             .unwrap_or_else(|| (mime::sniff(&body).to_owned(), None));
+        let effective_referrer = request
+            .referrer
+            .as_deref()
+            .and_then(|src| url::Url::parse(src).ok())
+            .zip(url::Url::parse(&request.url).ok())
+            .and_then(|(src, dst)| {
+                let policy = request.referrer_policy.or_fallback(
+                    request
+                        .trusted
+                        .as_ref()
+                        .map_or(Default::default(), |trusted| trusted.referrer_policy),
+                );
+                crate::referrer::determine_referrer(&src, &dst, policy)
+            });
         Ok(ResourceResponse {
             head: ResponseHead {
                 url: request.url.clone(),
@@ -334,6 +348,7 @@ impl BlobUrlRegistry {
                 protocol: "blob".to_owned(),
                 encoded_headers_length: 0,
                 was_fetched_via_cache: false,
+                effective_referrer,
             },
             encoded_body_length: 0,
             body: body.into(),
@@ -352,6 +367,7 @@ mod tests {
     const MAKERS: PolicyContainer = PolicyContainer {
         opener_policy: CrossOriginOpenerPolicy::SameOrigin,
         embedder_policy: CrossOriginEmbedderPolicy::RequireCorp,
+        referrer_policy: protocol::network::ReferrerPolicy::Origin,
         is_web_secure_context: true,
     };
 

@@ -78,6 +78,7 @@ mod mime;
 mod orb;
 pub mod origin_agent_cluster;
 pub mod policy_container;
+pub mod referrer;
 mod sec_fetch;
 pub mod test_server;
 mod url_loader;

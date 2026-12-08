@@ -126,9 +126,19 @@ fn start<'gc, O: OpFront>(
         headers
     });
     let (document, origin) = client;
+    let is_tuple_origin = origin.as_ref().is_some_and(url::Origin::is_tuple);
     let initiator = match origin {
         Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
         _ => "null".to_owned(),
+    };
+    let referrer = if !is_tuple_origin {
+        None
+    } else {
+        match data.referrer {
+            dom::Referrer::NoReferrer => None,
+            dom::Referrer::Url(url) => Some(url),
+            dom::Referrer::Client => client_referrer_url(cx, context, document),
+        }
     };
     let promise = cx.new_promise_number();
     let record = cx.add_fetch(context, signal, promise, data.redirect, data.credentials);
@@ -146,9 +156,39 @@ fn start<'gc, O: OpFront>(
         redirect: data.redirect,
         cache: data.cache,
         initiator,
+        referrer,
+        referrer_policy: data.referrer_policy,
         keepalive: data.keepalive,
     }));
     Ok(promise)
+}
+
+/// Resolves Fetch's `"client"` referrer source URL (W3C Referrer Policy §8.3):
+/// for a window, its document's URL walking up past any `about:srcdoc`
+/// ancestor; for a worker, its global's final response URL after redirects.
+/// Non-HTTP(S) URLs return `None`.
+fn client_referrer_url<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    document: Option<NodeId>,
+) -> Option<String> {
+    let raw = if let Some(doc_id) = document {
+        let mut current = cx.node_by_id(doc_id)?;
+        loop {
+            let url = cx.document_url(current)?.to_string();
+            let is_srcdoc = url::Url::parse(&url)
+                .is_ok_and(|parsed| parsed.scheme() == "about" && parsed.path() == "srcdoc");
+            if !is_srcdoc {
+                break url;
+            }
+            let owner = cx.frame_owner(current)?;
+            current = cx.document_of(owner);
+        }
+    } else {
+        cx.context_url(context)?.to_string()
+    };
+    let parsed = url::Url::parse(&raw).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(raw)
 }
 
 /// A `fetch()`'s signal aborted (Fetch's "abort the `fetch()` call"): if

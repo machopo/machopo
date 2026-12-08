@@ -565,6 +565,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             &name,
             user_gesture,
             noopener,
+            false,
             base_url,
         );
     }

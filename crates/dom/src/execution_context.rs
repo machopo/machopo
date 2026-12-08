@@ -166,6 +166,21 @@ impl<'gc> Cx<'_, 'gc> {
         self.document_base_url(self.context_document(context)?)
     }
 
+    /// `context`'s policy container referrer policy: its worker global's or
+    /// its window's document's.
+    pub fn context_referrer_policy(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> crate::ReferrerPolicy {
+        if let Some(global) = context.worker.get(self.gc) {
+            return self.worker_global_referrer_policy(global);
+        }
+        self.context_document(context)
+            .map_or(crate::ReferrerPolicy::Default, |document| {
+                self.document_referrer_policy(document)
+            })
+    }
+
     /// `context`'s API URL character encoding (HTML's): its global's
     /// document's encoding for a window, and UTF-8 for a worker.
     pub fn context_encoding(

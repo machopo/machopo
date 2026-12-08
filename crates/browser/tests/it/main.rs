@@ -22,6 +22,7 @@ mod origin_agent_cluster;
 mod popup_blocker;
 mod process_swap;
 mod profile;
+mod referrer;
 mod renderer_gone;
 mod renderer_message_fuzz;
 mod renderer_process;

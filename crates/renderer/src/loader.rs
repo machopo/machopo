@@ -326,6 +326,8 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.method.clone_from(&request.method);
     resource.headers.clone_from(&request.headers);
     resource.initiator = Some(request.initiator.clone());
+    resource.referrer.clone_from(&request.referrer);
+    resource.referrer_policy = dom_api::referrer_policy_to_protocol(request.referrer_policy);
     resource.body = request
         .body
         .as_ref()

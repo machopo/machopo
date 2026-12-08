@@ -62,6 +62,7 @@ fn document(origin: &str, site: &str, embedder: CrossOriginEmbedderPolicy) -> Tr
         is_main_frame_navigation: false,
         has_user_activation: false,
         embedder_policy: embedder,
+        referrer_policy: Default::default(),
     }
 }
 

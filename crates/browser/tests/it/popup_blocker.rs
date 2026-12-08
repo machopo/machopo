@@ -240,6 +240,8 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
             name: String::new(),
             user_gesture: false,
             noopener: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         });
     }
     assert_eq!(tab.blocked_popups().len(), MAX_BLOCKED_POPUPS);
@@ -288,6 +290,8 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
         name: String::new(),
         user_gesture: false,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     let [allowed] = <[_; 1]>::try_from(tab.take_new_windows()).expect("override allows");
     assert_eq!(allowed.url, srv.url("/override-allow"));
@@ -331,6 +335,8 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
         name: String::new(),
         user_gesture: false,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     assert!(tab.blocked_popups().is_empty());
     assert_eq!(tab.blocked_popup_total(), 0);
@@ -353,6 +359,8 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
             name: String::new(),
             user_gesture: false,
             noopener: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         });
     }
 
@@ -453,6 +461,8 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         name: String::new(),
         user_gesture: false,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     assert_eq!(tab.blocked_popups().len(), 1);
     tab.reload();
@@ -469,6 +479,8 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         name: String::new(),
         user_gesture: false,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     assert_eq!(tab.blocked_popups().len(), 1);
     tab.navigate("about:crash");
@@ -529,6 +541,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         assert!(tab1.take_new_windows().is_empty());
@@ -551,6 +565,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         let [allowed] = <[_; 1]>::try_from(tab2.take_new_windows()).expect("tab2 allowed");
@@ -572,6 +588,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         assert!(tab2.take_new_windows().is_empty());
@@ -624,6 +642,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: true,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         let [gestured] = <[_; 1]>::try_from(tab.take_new_windows()).expect("gesture allowed");
@@ -639,6 +659,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         let [allowed] = <[_; 1]>::try_from(tab.take_new_windows()).expect("persisted allow works");
@@ -665,6 +687,8 @@ fn content_settings_allows_across_tabs_persists_to_disk_and_rejects_opaque() {
                 name: String::new(),
                 user_gesture: false,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         assert!(tab.take_new_windows().is_empty());
@@ -760,6 +784,8 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
             name: String::new(),
             user_gesture: false,
             noopener: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         },
     );
     assert!(tab.take_new_windows().is_empty());
@@ -780,6 +806,8 @@ fn oopif_unprompted_popup_checks_top_level_origin_permission() {
             name: String::new(),
             user_gesture: false,
             noopener: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         },
     );
     let [allowed] =
@@ -829,6 +857,8 @@ fn sandboxed_blocked_popup_preserves_sandbox_flags_on_reopen() {
         name: String::new(),
         user_gesture: false,
         noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     assert!(tab.take_new_windows().is_empty());
     let params = tab.take_blocked_popup(0).expect("sandboxed popup recorded");

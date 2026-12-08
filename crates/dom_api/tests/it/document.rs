@@ -326,3 +326,26 @@ fn the_documents_title() {
         "the first one's text children"
     );
 }
+
+#[test]
+fn document_referrer_defaults_empty_and_reflects_setter() {
+    let mut dom = TestDom::new();
+    let doc = document(&mut dom, true);
+    assert_eq!(get(&mut dom, &doc, "Document", "referrer").string(), "");
+    dom.mutate(|cx| cx.set_document_referrer(doc.get(cx.gc), "https://a.example/from"));
+    assert_eq!(
+        get(&mut dom, &doc, "Document", "referrer").string(),
+        "https://a.example/from"
+    );
+    assert_eq!(
+        dom.read(|cx| cx.document_referrer_policy(doc.get(cx.gc))),
+        dom::ReferrerPolicy::Default
+    );
+    dom.mutate(|cx| {
+        cx.set_document_referrer_policy(doc.get(cx.gc), dom::ReferrerPolicy::SameOrigin)
+    });
+    assert_eq!(
+        dom.read(|cx| cx.document_referrer_policy(doc.get(cx.gc))),
+        dom::ReferrerPolicy::SameOrigin
+    );
+}

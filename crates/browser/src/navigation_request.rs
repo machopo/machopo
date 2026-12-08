@@ -70,6 +70,11 @@ pub(crate) struct NavigationRequest {
     /// document of a local scheme it commits inherits; none for the
     /// browser's own.
     pub(crate) initiator_policy_container: Option<net::policy_container::PolicyContainer>,
+    /// Effective referrer policy governing the navigation request across its
+    /// hops (updated when a redirect response carries a valid `Referrer-Policy`
+    /// header), stored in the session history item on commit for reloads and
+    /// back/forward traversals.
+    pub(crate) request_referrer_policy: protocol::network::ReferrerPolicy,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

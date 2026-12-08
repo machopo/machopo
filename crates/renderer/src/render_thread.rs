@@ -2155,6 +2155,8 @@ impl RenderThread {
                 is_secure_context,
                 origin_agent_cluster,
                 origin_source,
+                referrer,
+                referrer_policy,
             } => {
                 let Some(target) = local_root else {
                     return true;
@@ -2200,6 +2202,8 @@ impl RenderThread {
                     origin_agent_cluster,
                     script_engine,
                     frame_name,
+                    referrer,
+                    referrer_policy,
                 };
                 if let Some(mut active) = self.active_root(target) {
                     active.commit_navigation_body(commit, body.into_bytes(), body_pipe);
@@ -2742,6 +2746,8 @@ impl ActiveRoot<'_> {
             origin_agent_cluster,
             script_engine,
             frame_name,
+            referrer,
+            referrer_policy,
         } = commit;
         let time_origin = self
             .thread
@@ -2801,6 +2807,8 @@ impl ActiveRoot<'_> {
                 origin_agent_cluster,
                 script_engine,
                 frame_name.as_deref(),
+                &referrer,
+                referrer_policy,
             )
         } else {
             let Ok(document_url) = Url::parse(&document_url) else {
@@ -2829,6 +2837,8 @@ impl ActiveRoot<'_> {
                     cross_origin_isolated,
                     is_secure_context,
                     origin_agent_cluster,
+                    referrer: &referrer,
+                    referrer_policy,
                 },
             )
         };
@@ -2907,6 +2917,8 @@ impl ActiveRoot<'_> {
         origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
+        referrer: &str,
+        referrer_policy: protocol::network::ReferrerPolicy,
     ) -> bool {
         if self
             .root
@@ -2939,6 +2951,8 @@ impl ActiveRoot<'_> {
             origin_agent_cluster,
             script_engine,
             frame_name,
+            referrer,
+            referrer_policy,
         );
         true
     }
@@ -4174,6 +4188,8 @@ mod tests {
             is_secure_context: false,
             origin_agent_cluster: true,
             origin_source: None,
+            referrer: String::new(),
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
         }
     }
 

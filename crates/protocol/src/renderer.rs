@@ -389,6 +389,9 @@ pub struct SharedWorkerInit {
     /// Whether the worker global scope is a secure context
     /// (`self.isSecureContext`; W3C Secure Contexts).
     pub is_secure_context: bool,
+    /// Effective referrer policy of the worker's policy container (HTML's
+    /// "create a policy container from a fetch response" / "run a worker").
+    pub referrer_policy: crate::network::ReferrerPolicy,
 }
 
 /// A message routed to or from a single local root instance inside a
@@ -713,6 +716,12 @@ pub enum RendererMsg {
         /// was another renderer's till now) and so has no record of who
         /// did; Chromium's browser gives the origin to commit.
         origin_source: Option<crate::LocalFrameToken>,
+        /// The committed document's referrer (`Document.referrer`), determined
+        /// by the network service / browser; empty string when omitted.
+        referrer: String,
+        /// The committed document's initial referrer policy from its
+        /// `PolicyContainer` (Chromium's `PolicyContainerPolicies::referrer_policy`).
+        referrer_policy: crate::network::ReferrerPolicy,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
@@ -1466,6 +1475,10 @@ pub enum RendererHostMsg {
         /// Whether the initiating frame's window had transient user activation
         /// (`BeginNavigationParams::has_user_gesture` / `Sec-Fetch-User`).
         has_user_activation: bool,
+        /// Request-level referrer policy override (e.g. element
+        /// `referrerpolicy` or `no-referrer` for `rel="noreferrer"`);
+        /// [`ReferrerPolicy::Default`] inherits the initiator's policy container.
+        referrer_policy: crate::network::ReferrerPolicy,
     },
     /// `FrameHost::OpenURL`: a link followed to a new tab, which the
     /// browser decides whether to open, as frame `initiator` asked (its
@@ -1483,6 +1496,11 @@ pub enum RendererHostMsg {
         /// Whether the initiating frame's window had transient user activation
         /// (`OpenURLParams::user_gesture` / `Sec-Fetch-User`).
         has_user_activation: bool,
+        /// Request-level referrer policy override; [`ReferrerPolicy::Default`]
+        /// inherits the initiator's policy container.
+        referrer_policy: crate::network::ReferrerPolicy,
+        /// Whether the navigation suppresses the referrer (`rel="noreferrer"`).
+        noreferrer: bool,
     },
     /// `FrameHost::CreateNewWindow` (`[Sync]`): script in frame `opener`
     /// opens a new window (`window.open` with a target no window has),
@@ -1504,6 +1522,12 @@ pub enum RendererHostMsg {
         name: String,
         user_gesture: bool,
         noopener: bool,
+        /// Whether the window-open request suppresses the referrer
+        /// (`noreferrer` feature or `rel="noreferrer"`).
+        noreferrer: bool,
+        /// Request-level referrer policy override; [`ReferrerPolicy::Default`]
+        /// inherits the opener's policy container.
+        referrer_policy: crate::network::ReferrerPolicy,
     },
     /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
     /// script-closable top-level window. Routed by `local_root` to the tab

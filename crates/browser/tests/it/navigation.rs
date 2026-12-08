@@ -1626,6 +1626,8 @@ fn a_link_to_a_new_tab_is_handed_to_the_embedder() {
             disposition,
             new_window: true,
             has_user_activation: false,
+            noreferrer: false,
+            referrer_policy: Default::default(),
         });
     };
     open(
@@ -1686,6 +1688,7 @@ fn page_navigates(web_contents: &mut TestTab, url: &str) {
         history_in_new_child_frame: false,
         load_flags: Default::default(),
         has_user_activation: false,
+        referrer_policy: Default::default(),
     });
 }
 
@@ -1701,6 +1704,8 @@ fn a_page_may_not_navigate_to_a_data_url() {
         disposition: WindowOpenDisposition::NewForegroundTab,
         new_window: true,
         has_user_activation: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
     });
     assert_eq!(web_contents.latest_navigation_id(), 0);
     assert_eq!(web_contents.take_opened(), []);
@@ -5269,6 +5274,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window,
                 has_user_activation: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             });
             let Some(opaque) = opaque else {
                 assert!(opener.is_crashed(), "{tokens}");
@@ -5815,6 +5822,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 history_in_new_child_frame: false,
                 load_flags: Default::default(),
                 has_user_activation: false,
+                referrer_policy: Default::default(),
             },
             // A new window asked by a frame not there, or a name change on one.
             |_, _| RendererHostMsg::CreateNewWindow {
@@ -5824,6 +5832,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 name: String::new(),
                 user_gesture: true,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
             |_, _| RendererHostMsg::DidChangeName {
                 frame: LocalFrameToken([0xEE; 16]),
@@ -5836,6 +5846,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 disposition: WindowOpenDisposition::NewForegroundTab,
                 new_window: true,
                 has_user_activation: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
             // A commit in a frame not there.
             |_, _| RendererHostMsg::DidCommitNavigation {

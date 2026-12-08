@@ -215,9 +215,26 @@ pub(crate) async fn load(
             response
         })
     };
+    let trusted_policy = request
+        .trusted
+        .as_ref()
+        .map_or(Default::default(), |trusted| trusted.referrer_policy);
+    let mut current_policy = request.referrer_policy.or_fallback(trusted_policy);
+    let mut current_referrer = request
+        .referrer
+        .as_deref()
+        .and_then(|value| Url::parse(value).ok());
     match url.scheme() {
         "file" => return head(local(file::load(url).await)),
-        "data" => return head(local(data::load(&url).map(Response::whole))),
+        "data" => {
+            let effective_referrer = current_referrer.as_ref().and_then(|source| {
+                crate::referrer::determine_referrer(source, &url, current_policy)
+            });
+            return head(local(data::load(&url).map(|mut response| {
+                response.head.effective_referrer = effective_referrer;
+                Response::whole(response)
+            })));
+        }
         "http" | "https" => {}
         _ => {
             return Err(NetError::new(
@@ -242,8 +259,17 @@ pub(crate) async fn load(
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
+        let hop_referer = current_referrer
+            .as_ref()
+            .and_then(|source| crate::referrer::determine_referrer(source, &url, current_policy));
+        // Update the candidate referrer immediately so subsequent redirects can
+        // only keep or further strip it, never restore stripped path/query
+        // components after a looser `Referrer-Policy` redirect header.
+        current_referrer = hop_referer
+            .as_deref()
+            .and_then(|value| Url::parse(value).ok());
         // Fetch's "append a request `Origin` header", afresh for each hop:
-        // the tainting, and the origin, may change on a redirect.
+        // the tainting, the origin, and the referrer policy may change on a redirect.
         let mut sent = headers.clone();
         // Fetch's "include credentials" for this hop: `include`, or
         // `same-origin` while the response would be basic (of the
@@ -266,10 +292,13 @@ pub(crate) async fn load(
             sent.push(("cookie".to_owned(), cookie));
         }
         if let Some(cors) = &cors {
-            cors.add_origin(&method, &mut sent);
+            cors.add_origin(&method, &url, current_policy, &mut sent);
             // Fetch's "CORS-preflight fetch", for each hop that needs one
             // (no cache): the other origin has to allow the request first.
             if let Some(mut preflight) = cors.preflight(&method, &headers) {
+                if let Some(referer) = &hop_referer {
+                    preflight.push(("referer".to_owned(), referer.clone()));
+                }
                 crate::sec_fetch::add_preflight_headers(request, &url_chain, &url, &mut preflight);
                 // Its body isn't read (Chromium's isn't either): one that
                 // never ends mustn't stall the request.
@@ -279,8 +308,11 @@ pub(crate) async fn load(
                 cors.check_preflight(&url, &answer, &method, &headers)?;
             }
         }
-        // Fetch Metadata (`Sec-Fetch-*`), before the HTTP cache so `Vary`
-        // sees them.
+        // Attach `Referer` and Fetch Metadata (`Sec-Fetch-*`) before the HTTP
+        // cache so `Vary: Referer` and `Vary: Sec-Fetch-*` match the hop.
+        if let Some(referer) = &hop_referer {
+            sent.push(("referer".to_owned(), referer.clone()));
+        }
         crate::sec_fetch::add_headers(request, &url_chain, &url, &mut sent);
         let mut raw = crate::http_cache::transaction::send(
             cache,
@@ -328,7 +360,7 @@ pub(crate) async fn load(
                 }
                 // The redirect itself, which the renderer filters.
                 RedirectMode::Manual => {
-                    return Ok(filter(&cors, respond(url, raw, false).await?));
+                    return Ok(filter(&cors, respond(url, raw, false, hop_referer).await?));
                 }
             }
         }
@@ -354,11 +386,17 @@ pub(crate) async fn load(
                 if next.origin() != url.origin() {
                     headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
                 }
+                // Apply the redirect response's `Referrer-Policy` header (if
+                // any valid token is present) before computing the next hop's
+                // `Referer` (Fetch "HTTP-redirect fetch" step 10).
+                if let Some(next_policy) = crate::referrer::parse_header(&raw.headers) {
+                    current_policy = next_policy;
+                }
                 // Its body isn't read: dropping it closes the connection.
                 if let Some(redirects) = &mut redirects {
                     let mime = content_type(&raw.headers)
                         .unwrap_or_else(|| (mime::sniff(b"").into(), None));
-                    let (response, _body) = split(url.clone(), raw, hops > 0, mime);
+                    let (response, _body) = split(url.clone(), raw, hops > 0, mime, hop_referer);
                     redirects
                         .wait_at(RedirectInfo {
                             new_url: next.to_string(),
@@ -374,7 +412,7 @@ pub(crate) async fn load(
                 }
             }
             None => {
-                let response = filter(&cors, respond(url, raw, hops > 0).await?);
+                let response = filter(&cors, respond(url, raw, hops > 0, hop_referer).await?);
                 return crate::orb::check(request, response).await;
             }
         }
@@ -543,9 +581,20 @@ fn content_type(headers: &[(String, String)]) -> Option<(String, Option<String>)
 /// The final response: its head, once its type is known: from
 /// `Content-Type`, or sniffed from the start of its body (Chromium's
 /// `network::URLLoader` sniffs before it gives the head too).
-async fn respond(url: Url, raw: RawResponse, redirected: bool) -> Result<Response, NetError> {
+async fn respond(
+    url: Url,
+    raw: RawResponse,
+    redirected: bool,
+    effective_referrer: Option<String>,
+) -> Result<Response, NetError> {
     let content_type = content_type(&raw.headers);
-    let (mut head, body) = split(url, raw, redirected, (String::new(), None));
+    let (mut head, body) = split(
+        url,
+        raw,
+        redirected,
+        (String::new(), None),
+        effective_referrer,
+    );
     let mut body = Body::http(body);
     (head.mime_type, head.charset) = match content_type {
         Some(parsed) => parsed,
@@ -568,6 +617,7 @@ fn split(
     mut raw: RawResponse,
     redirected: bool,
     (mime_type, charset): (String, Option<String>),
+    effective_referrer: Option<String>,
 ) -> (ResponseHead, HttpBody) {
     // Cookies never go to a renderer, whatever the tainting (machopo keeps
     // none, and script may never read them).
@@ -587,6 +637,7 @@ fn split(
         protocol: raw.protocol.to_owned(),
         encoded_headers_length: raw.encoded_headers_length,
         was_fetched_via_cache: raw.from_cache,
+        effective_referrer,
     };
     (head, raw.body)
 }

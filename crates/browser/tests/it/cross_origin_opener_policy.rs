@@ -210,6 +210,8 @@ impl Tabs {
                 name: name.to_owned(),
                 user_gesture: true,
                 noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
             },
         );
         let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
@@ -417,6 +419,8 @@ fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
                     name: "asked".into(),
                     user_gesture: true,
                     noopener: false,
+                    noreferrer: false,
+                    referrer_policy: Default::default(),
                 },
             );
             let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");

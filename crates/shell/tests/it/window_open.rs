@@ -649,6 +649,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     assert!(!h.view.contents(tab_b).unwrap().is_crashed());
@@ -668,6 +669,7 @@ fn browser_view_kills_cross_renderer_forged_initiator_and_drops_gone_initiator()
             history_in_new_child_frame: false,
             load_flags: Default::default(),
             has_user_activation: false,
+            referrer_policy: Default::default(),
         },
     );
     assert!(
