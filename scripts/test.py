@@ -503,15 +503,46 @@ def timeout_after(baseline_seconds: float) -> float:
     return max(MIN_TIMEOUT, TIMEOUT_FACTOR * baseline_seconds)
 
 
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+FAILURE_EXCERPT_PATTERN = re.compile(
+    r"panicked at|FAILED|STATUS_|exit code|was thrown in -fno-exceptions mode"
+    r"|process didn't exit successfully:|signal:\s*\d+|\bSIG[A-Z0-9]+\b"
+    r"|error: test failed|^error(?::|\[)|^# Fatal|^# Check failed|seed"
+)
+
+
+def _strip_passing_binaries(lines: list[str]) -> list[str]:
+    """Drop `Running ...` .. `test result: ok.` sections so stderr from passing
+    `#[should_panic]` tests does not drown out a crash in another binary."""
+    kept: list[str] = []
+    section: list[str] | None = None
+    for line in lines:
+        if re.match(r"^\s*(?:Running|Doc-tests)\s+", line):
+            if section is not None:
+                kept.extend(section)
+            section = [line]
+            continue
+        if section is not None:
+            section.append(line)
+            if re.match(r"^test result: ok\.", line):
+                section = None
+            elif re.match(r"^test result: ", line):
+                kept.extend(section)
+                section = None
+            continue
+        kept.append(line)
+    if section is not None:
+        kept.extend(section)
+    return kept
+
+
 def failure_excerpt(output: str, lines: int = 40) -> str:
     """The part of a failed run worth printing: panics, failed tests, and
     crashes, or else the tail."""
-    keep = [
-        line
-        for line in output.splitlines()
-        if re.search(r"panicked at|FAILED|STATUS_|exit code|^error|^# Fatal|^# Check failed|seed", line)
-    ]
-    return "\n".join((keep or output.splitlines())[-lines:])
+    plain = [ANSI_ESCAPE.sub("", line) for line in output.splitlines()]
+    relevant = _strip_passing_binaries(plain)
+    keep = [line for line in relevant if FAILURE_EXCERPT_PATTERN.search(line)]
+    return "\n".join((keep or relevant or plain)[-lines:])
 
 
 # --- matrix -----------------------------------------------------------------

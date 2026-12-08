@@ -117,6 +117,17 @@ fn check(v8_crate: &Path) {
             "WriteBarrier::ForCppHeapPointer( object_, object_->RawCppHeapPointerField(offset_), instance);",
         ],
     );
+    // Two-phase embedder marking: `InitializeMarking` initializes the embedder
+    // marker so V8 can create locals without starting background threads, and
+    // `StartMarking` releases those background threads only after V8's marking
+    // worklists, barriers and traced handles are initialized.
+    expect(
+        "v8/src/heap/cppgc-js/cpp-heap.cc",
+        &[
+            "if (embedder_marking_started_) embedder_marking_->Initialize();",
+            "if (embedder_marks()) embedder_marking_->Start(); marking_done_ = false;",
+        ],
+    );
 }
 
 /// Collapses every run of whitespace to one space.

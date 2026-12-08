@@ -338,5 +338,58 @@ class Commands(unittest.TestCase):
         self.assertEqual([line.split()[0] for line in lines], ["ok"] * 3 + ["slow"] + ["ok"] * (configs - 4))
 
 
+class FailureExcerpt(unittest.TestCase):
+    def test_drops_should_panic_from_passing_binary_and_keeps_libcpp_abort(self) -> None:
+        output = "\n".join([
+            "\x1b[1m\x1b[92m     Running\x1b[0m tests/it/main.rs (target/v8-debug/debug/deps/it-aaaa)",
+            "running 2 tests",
+            "thread '<unnamed>' (1) panicked at crates/bindings/tests/it/gc_platform.rs:145:9:",
+            "test result: ok. 2 passed; 0 failed; 0 ignored",
+            "\x1b[1m\x1b[92m     Running\x1b[0m tests/it/main.rs (target/v8-debug/debug/deps/it-bbbb)",
+            "running 10 tests",
+            "test frames::ok_test ... ok",
+            'out_of_range was thrown in -fno-exceptions mode with message "unordered_map::at: key not found" '
+            "\x1b[1m\x1b[91merror\x1b[0m: test failed, to rerun pass `-p dom_js --test it`",
+            "Caused by:",
+            "  process didn't exit successfully: `target/v8-debug/debug/deps/it-bbbb` (signal: 6, SIGABRT: process abort signal)",
+            "\x1b[1m\x1b[92m     Running\x1b[0m tests/marking.rs (target/v8-debug/debug/deps/marking-cccc)",
+            "test result: ok. 1 passed; 0 failed; 0 ignored",
+            "\x1b[1m\x1b[91merror\x1b[0m: 1 target failed:",
+            "    `-p dom_js --test it`",
+        ])
+        excerpt = test_py.failure_excerpt(output)
+        self.assertNotIn("gc_platform.rs", excerpt)
+        self.assertIn("unordered_map::at: key not found", excerpt)
+        self.assertIn("SIGABRT", excerpt)
+        self.assertIn("error: 1 target failed:", excerpt)
+        self.assertNotIn("\x1b[", excerpt)
+
+    def test_keeps_failing_test_and_compile_errors(self) -> None:
+        output = "\n".join([
+            "     Running tests/it/main.rs (target/debug/deps/it-aaaa)",
+            "test a ... FAILED",
+            "thread 'a' panicked at crates/dom_js/tests/it/a.rs:10:5:",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored",
+            "error: 1 target failed:",
+        ])
+        excerpt = test_py.failure_excerpt(output)
+        self.assertIn("test a ... FAILED", excerpt)
+        self.assertIn("panicked at crates/dom_js/tests/it/a.rs:10:5:", excerpt)
+        self.assertIn("error: 1 target failed:", excerpt)
+
+        compile_err = "\x1b[1m\x1b[91merror[E0308]\x1b[0m: mismatched types"
+        self.assertEqual(test_py.failure_excerpt(compile_err), "error[E0308]: mismatched types")
+
+    def test_keeps_teardown_crash_after_test_result_ok(self) -> None:
+        output = "\n".join([
+            "     Running tests/it/main.rs (target/debug/deps/it-aaaa)",
+            "test result: ok. 1 passed; 0 failed; 0 ignored",
+            "error: test failed, to rerun pass `-p bindings --test it`",
+            "  process didn't exit successfully: `target/debug/deps/it-aaaa` (signal: 11, SIGSEGV)",
+        ])
+        excerpt = test_py.failure_excerpt(output)
+        self.assertIn("SIGSEGV", excerpt)
+
+
 if __name__ == "__main__":
     unittest.main()

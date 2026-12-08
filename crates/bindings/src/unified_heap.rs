@@ -68,10 +68,13 @@ fn tag_of(index: u32) -> u16 {
 /// The heap's side of a major GC's marking, on the isolate's thread: what
 /// V8 calls at its marking's start, steps and end.
 pub trait EmbedderHeap: 'static {
-    /// A major GC's marking starts (`elise::Heap::start_marking`): the heap's
-    /// marker gives `sink` the JS edges of what it marks, which V8 marks;
-    /// V8's threads hand the wrapped objects over through what it returns
-    /// (none if the heap is going).
+    /// A major GC's marking initializes (`elise::Heap::start_marking`): the
+    /// heap's marker gives `sink` the JS edges of what it marks, which V8
+    /// marks; V8's threads hand the wrapped objects over through what it
+    /// returns (none if the heap is going). Background jobs posted through
+    /// `gc_platform` are held back until V8's `CppHeap::StartMarking` so no
+    /// worker constructs a `TracedMarker` while V8 is still initializing its
+    /// marking worklists, barriers and traced handles.
     fn start(&self, sink: Arc<dyn elise::JsEdgeSink>) -> Option<elise::WrapperMarker>;
     /// Marks for up to `budget`, what V8's step leaves after cppgc's (all
     /// that is left in the `atomic` pause): whether nothing is left.
@@ -97,6 +100,7 @@ struct Marking {
     heap: Rc<dyn EmbedderHeap>,
     marker: Mutex<Option<elise::WrapperMarker>>,
     running: Mutex<Option<Running>>,
+    deferred: Mutex<Option<crate::gc_platform::DeferredJobs>>,
     isolate: IsolatePtr,
     thread: ThreadId,
 }
@@ -121,33 +125,59 @@ impl Marking {
     fn running(&self) -> MutexGuard<'_, Option<Running>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn deferred(&self) -> MutexGuard<'_, Option<crate::gc_platform::DeferredJobs>> {
+        self.deferred.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// Whether a marking V8 drives still runs, for the locals its threads and
-/// the heap's take of it: false once V8 ended it. Checked in debug builds
-/// only: a local used after its marking is the protocol broken, with no
-/// symptom of its own until much later (an object handed over then is
-/// never marked, and is freed while its wrapper lives; a reference marked
-/// then lands in V8's next marking, and keeps garbage).
+struct RunningState {
+    alive: AtomicBool,
+    started: AtomicBool,
+}
+
+/// Whether a marking V8 drives is initialized, has started concurrent marking,
+/// and has not ended, for the locals its threads and the heap's take of it.
+/// Checked in debug builds only: a `TracedMarker` taken before
+/// `CppHeap::StartMarking` races with V8's worklist setup; a local used after
+/// its marking ended is the protocol broken, with no symptom of its own until
+/// much later (an object handed over then is never marked, and is freed while
+/// its wrapper lives; a reference marked then lands in V8's next marking, and
+/// keeps garbage).
 #[derive(Clone)]
-struct Running(Arc<AtomicBool>);
+struct Running(Arc<RunningState>);
 
 impl Running {
     fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self(Arc::new(RunningState {
+            alive: AtomicBool::new(true),
+            started: AtomicBool::new(false),
+        }))
+    }
+
+    fn start(&self) {
+        self.0.started.store(true, Ordering::Release);
     }
 
     fn end(&self) {
         // A check, not a synchronization: V8's end comes after every
         // thread's use, or the protocol is broken anyway.
-        self.0.store(false, Ordering::Relaxed);
+        self.0.alive.store(false, Ordering::Relaxed);
     }
 
     fn check(&self, what: &str) {
         debug_assert!(
-            self.0.load(Ordering::Relaxed),
+            self.0.alive.load(Ordering::Relaxed),
             "{what} after its marking ended"
         );
+    }
+
+    fn check_started(&self, what: &str) {
+        debug_assert!(
+            self.0.started.load(Ordering::Acquire),
+            "{what} before V8 started marking"
+        );
+        self.check(what);
     }
 }
 
@@ -185,14 +215,27 @@ fn on_thread(thread: ThreadId) {
 impl v8::machopo::EmbedderMarking for Marking {
     type Local = Local;
 
-    fn start(&self) {
+    fn initialize(&self) {
         let running = Running::new();
-        let marker = self.heap().start(Arc::new(TracedSink {
+        let sink = Arc::new(TracedSink {
             isolate: self.isolate,
             running: running.clone(),
-        }));
+        });
+        let (marker, deferred) = crate::gc_platform::defer_post_jobs(|| self.heap().start(sink));
         *self.marker() = marker;
         *self.running() = Some(running);
+        *self.deferred() = Some(deferred);
+    }
+
+    fn start(&self) {
+        on_thread(self.thread);
+        if let Some(running) = self.running().as_ref() {
+            running.start();
+        }
+        let deferred = self.deferred().take();
+        if let Some(deferred) = deferred {
+            deferred.flush();
+        }
     }
 
     fn advance(&self, max_duration_ms: f64, in_atomic_pause: bool) -> bool {
@@ -207,6 +250,7 @@ impl v8::machopo::EmbedderMarking for Marking {
 
     fn end(&self) -> usize {
         let used = self.heap().end();
+        *self.deferred() = None;
         *self.marker() = None;
         if let Some(running) = self.running().take() {
             running.end();
@@ -332,7 +376,10 @@ pub struct EmbedderRegistration {
 /// # Safety
 ///
 /// The registration is dropped on the isolate's thread, before the isolate
-/// is.
+/// is. A heap that posts concurrent marking jobs must run on `gc_platform()`
+/// (so jobs posted during `CppHeap::InitializeMarking` wait until
+/// `CppHeap::StartMarking`) or otherwise refrain from calling
+/// `JsEdgeSink::local` until `advance` runs.
 ///
 /// # Panics
 ///
@@ -347,6 +394,7 @@ pub unsafe fn register_embedder_heap(
         heap: heap.clone(),
         marker: Mutex::new(None),
         running: Mutex::new(None),
+        deferred: Mutex::new(None),
         isolate: IsolatePtr::new(isolate),
         thread,
     });
@@ -1395,11 +1443,13 @@ struct TracedSink {
 
 impl elise::JsEdgeSink for TracedSink {
     fn local(&self) -> Box<dyn elise::JsEdgeLocal> {
-        self.running.check("the heap's marker takes a local");
-        // SAFETY: V8 runs the marking the sink was made at the start of:
-        // the heap's marker, which calls this, runs in it, and drops the
-        // local (its run's or step's end) before it is done, which V8's end
-        // waits for.
+        self.running
+            .check_started("the heap's marker takes a local");
+        // SAFETY: V8 has completed `CppHeap::StartMarking` for the marking
+        // this sink belongs to (background jobs posted during `initialize` are
+        // flushed in `start`), so V8's marking worklists, barriers and traced
+        // handles are initialized; the heap's marker drops every local before
+        // reporting done, which V8's end waits for.
         let marker = unsafe { v8::machopo::TracedMarker::new(self.isolate.0) };
         Box::new(TracedLocal {
             marker,
@@ -1415,7 +1465,8 @@ struct TracedLocal {
 
 impl elise::JsEdgeLocal for TracedLocal {
     unsafe fn mark(&mut self, edge: NonNull<elise::JsEdge>) {
-        self.running.check("the heap's marker marks a reference");
+        self.running
+            .check_started("the heap's marker marks a reference");
         // SAFETY: as the heap promises, a live object's JS edge, which is a
         // `TracedReference` V8 reads atomically (`GetSlotThreadSafe`), as
         // the heap's thread writes it (`SetSlotThreadSafe`).
@@ -1427,7 +1478,8 @@ impl Drop for TracedLocal {
     fn drop(&mut self) {
         // Its marker publishes what it holds to V8's worklists next.
         if !thread::panicking() {
-            self.running.check("the heap's marker publishes references");
+            self.running
+                .check_started("the heap's marker publishes references");
         }
     }
 }
@@ -1601,21 +1653,124 @@ mod tests {
             heap: std::rc::Rc::new(Driven(heap)),
             marker: std::sync::Mutex::new(None),
             running: std::sync::Mutex::new(None),
+            deferred: std::sync::Mutex::new(None),
             // Unused: nothing the heap marks has a JS edge to give V8.
             isolate: IsolatePtr(v8::UnsafeRawIsolatePtr::null()),
             thread: std::thread::current().id(),
         };
-        marking.start();
+        marking.initialize();
         let mut local = marking.new_local().expect("a marking runs");
+        marking.start();
         while !marking.advance(f64::INFINITY, true) {}
         marking.end();
         Marking::hand(&mut local, object);
     }
 
     #[test]
+    fn initialize_defers_background_marking_until_start() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct JobState {
+            ran: AtomicBool,
+            handle: std::sync::Mutex<Option<Box<dyn elise::JobHandle>>>,
+        }
+        struct Mirror(Arc<JobState>);
+        impl elise::Job for Mirror {
+            fn run(&self, _: &dyn elise::JobDelegate) {
+                self.0.ran.store(true, Ordering::SeqCst);
+            }
+            fn max_concurrency(&self, _: usize) -> usize {
+                usize::from(!self.0.ran.load(Ordering::SeqCst))
+            }
+        }
+        struct PostingHeap(Arc<JobState>);
+        impl super::EmbedderHeap for PostingHeap {
+            fn start(&self, _: Arc<dyn elise::JsEdgeSink>) -> Option<elise::WrapperMarker> {
+                *self.0.handle.lock().unwrap() =
+                    crate::gc_platform().post_job(Arc::new(Mirror(self.0.clone())));
+                None
+            }
+            fn advance(&self, _: Duration, _: bool) -> bool {
+                true
+            }
+            fn end(&self) -> usize {
+                if let Some(handle) = self.0.handle.lock().unwrap().take() {
+                    handle.cancel();
+                }
+                0
+            }
+        }
+
+        let state = Arc::new(JobState {
+            ran: AtomicBool::new(false),
+            handle: std::sync::Mutex::new(None),
+        });
+        let marking = Marking {
+            heap: std::rc::Rc::new(PostingHeap(state.clone())),
+            marker: std::sync::Mutex::new(None),
+            running: std::sync::Mutex::new(None),
+            deferred: std::sync::Mutex::new(None),
+            isolate: IsolatePtr(v8::UnsafeRawIsolatePtr::null()),
+            thread: std::thread::current().id(),
+        };
+        marking.initialize();
+        assert!(
+            marking
+                .deferred()
+                .as_ref()
+                .is_some_and(|jobs| !jobs.is_empty()),
+            "jobs posted during initialize must be captured"
+        );
+        assert!(
+            !marking
+                .running()
+                .as_ref()
+                .unwrap()
+                .0
+                .started
+                .load(Ordering::Acquire),
+            "running must stay unstarted until start()"
+        );
+        assert!(!state.ran.load(Ordering::SeqCst));
+        marking.start();
+        assert!(
+            marking
+                .running()
+                .as_ref()
+                .unwrap()
+                .0
+                .started
+                .load(Ordering::Acquire),
+            "start() must mark running as started"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !state.ran.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred job was not flushed by start"
+            );
+            thread::yield_now();
+        }
+        assert!(marking.deferred().is_none());
+        marking.end();
+    }
+
+    #[test]
+    #[should_panic(expected = "the heap's marker takes a local before V8 started marking")]
+    fn the_heaps_local_before_marking_starts_is_caught() {
+        let running = Running::new();
+        let sink = TracedSink {
+            isolate: IsolatePtr(v8::UnsafeRawIsolatePtr::null()),
+            running,
+        };
+        let _ = sink.local();
+    }
+
+    #[test]
     #[should_panic(expected = "the heap's marker takes a local after its marking ended")]
     fn the_heaps_local_after_the_marking_is_caught() {
         let running = Running::new();
+        running.start();
         running.end();
         let sink = TracedSink {
             isolate: IsolatePtr(v8::UnsafeRawIsolatePtr::null()),
@@ -1627,6 +1782,7 @@ mod tests {
     /// A `TracedLocal` of `isolate`'s, whose marking then ended.
     fn traced_local(isolate: &v8::Isolate) -> TracedLocal {
         let running = Running::new();
+        running.start();
         let local = TracedLocal {
             // SAFETY: outside a marking, but it marks nothing (the check
             // stops it first) and publishes nothing: V8's worklists, the

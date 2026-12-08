@@ -422,6 +422,9 @@ STATICS_ALLOWED = {
         "thread-local: the DOM of each renderer's main thread's wasm engine, which installs it (a store's data must be `Send`)",
     ("crates/compositor/src/layer_tree_host_impl.rs", "TILE_PIXELS"):
         "thread-local: the buffer each thread that rasters tiles draws into",
+    ("crates/bindings/src/gc_platform.rs", "DEFERRED"):
+        "thread-local: background GC jobs held during CppHeap::InitializeMarking on an isolate's thread until "
+        "CppHeap::StartMarking flushes them",
     ("crates/bindings/src/platform.rs", "PLATFORM"): "V8's platform: one per process, as in Chromium",
     ("crates/bindings/src/platform_tasks.rs", "TASKS"):
         "V8's platform's foreground tasks, kept apart by isolate: part of the one platform per process",
