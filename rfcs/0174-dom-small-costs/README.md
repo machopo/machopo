@@ -87,9 +87,9 @@ Speedometer 上 DOM 這一類已經和沒有 PGO 的 Chromium 持平，沒有大
 
 ### 3. `querySelector` 每個元素的成本
 
-現況：結構已經和 Blink 現在的 `SelectorQuery` 相同（切成 compound、照子樹的 bloom filter 跳過、屬性值比位址、照文字的快取），解析也不是問題（3 個樣本）。差在走訪和比對本身：machopo 的 `query_first`、`Compound::matches`、`AttributeSlots::of`、`attribute_value_by_id` 合計 149，Blink 的 `SelectorQuery::Execute` 和 `ExecuteSearch` 合計 40。幾乎都在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，它對每個項目用 `[data-id="…"]` 查。
+**不做**（已決定的事項 9）。現況：結構已經和 Blink 現在的 `SelectorQuery` 相同（切成 compound、照子樹的 bloom filter 跳過、屬性值比位址、照文字的快取），解析也不是問題（3 個樣本）。樣本上 machopo 的 `query_first`、`Compound::matches`、`AttributeSlots::of`、`attribute_value_by_id` 合計 149，Blink 的 `SelectorQuery::Execute` 和 `ExecuteSearch` 合計 40，幾乎都在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM，它對每個項目從 document 用 `[data-id="…"]` 查。
 
-這一段開始時逐行對照 Blink 的 `ExecuteSearchSingleCompound` 和 `MatchCompound`，找出每個元素多做的事再定。
+在兩個瀏覽器上實際跑那一頁之後（`details.md` 的「第 3 段開始時實際量的（2026-12-08）」）：差的不是每個元素的成本，是 `data-id` 這個名字在 Chromium 的 hash 下子樹的 filter 跳得掉、在 machopo 的 hash 下跳不掉；同一頁上也有反過來的名字。machopo 的 filter 存的和規則算的一樣，hash 也沒有比較差。
 
 ### 4. `input.value` 的 getter
 
@@ -174,6 +174,10 @@ WebKit 和 Gecko：
 2026-12-08（第 2 段量完）：
 
 8. **第 2 段留著，不往「只存前段」走**：走訪底下的 cycle 和指令都降約兩成、範圍不重疊（`progress.md` 的「2（2026-12-08，Linux x86-64）」），整個 suite 看不出來；留，因為比原本少一種機制（游標和往回走的程式拿掉了），還帶兩個修正。不做只存前段的做法：它相對現在的好處只在「只拿前幾個」的用法，Speedometer 沒有 suite 這樣用、量不到；剩下的差距在把元素放進清單和每次取出來的成本，它不會改善。放進清單的成本要動 elise 才省得掉，不追。
+
+2026-12-08（第 3 段量完現況）：
+
+9. **第 3 段不做**：那個 suite 的差距來自 `data-id` 一個名字落在哪兩個 bit，是運氣，不是 machopo 多做了工（`details.md` 的「第 3 段開始時實際量的（2026-12-08）」）。不選加寬 filter（Gecko 的是 64 bit）：節點是 56 byte、加 header 剛好一個 64-byte 的格子，旗標的 byte 都滿了，多 4 byte 每個節點都掉到下一個大小。不選同樣 32 bit 換分法（class 和屬性名分開）：沒有量過、三家都沒有這樣做，各自的 bit 變少更容易滿。不選換 hash 到 `data-id` 跳得掉：那是對著 benchmark 調。順帶量到 class 的比對每個元素約慢 Chromium 1.7 倍，Speedometer 的取樣看不到，這份 RFC 不追，記在效能差距的文件裡。
 
 ## 待決定
 

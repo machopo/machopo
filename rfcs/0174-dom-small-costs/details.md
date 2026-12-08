@@ -96,6 +96,45 @@ machopo 多執行約四成的指令（每次 `[i]` 四到五次呼叫的進出�
 - 110 個在 TodoMVC-JavaScript-ES6-Webpack-Complex-DOM。它的原始碼對每個項目用 `` qs(`[data-id="${id}"]`) ``，事件委派每次事件跑一次 `qsa(selector, target)`。selector 的文字每個 id 不同，兩邊都是每次重新解析（machopo 的快取滿 256 個整個清空，Blink 滿 256 個丟掉任意一個）；解析在兩邊都不是主要的成本。
 - `selection_range` 落在 `querySelector` 底下（合計 12）要在這一段確認是誰呼叫的。
 
+#### 第 3 段開始時實際量的（2026-12-08）
+
+上面「差在走訪和比對本身」是照樣本的函式名推的，量了之後不對。在兩個瀏覽器上跑 Speedometer 自己的那一頁（`javascript-es6-webpack-complex`，加 100 個項目之後 7143 個元素、class 和屬性名合計 261 個不同的），用 debugging pipe 執行同一段 script，每個 selector 重複幾百到幾千次取平均（µs）：
+
+| `querySelector` | Chromium 158 | machopo |
+| --- | ---: | ---: |
+| `[data-id="…"]`，從 document（benchmark 的用法；第一個、最後一個、輪流） | 0.5、2.2、1.4 | 19.8、20.7、20.4 |
+| `[data-id="…"]`，從 `.todo-list` | 0.9 | 0.77 |
+| `nosuchtag`，從 document（整份走完、每個元素比 tag） | 26 | 23.5 |
+| `[data-nothing="1"]` | 0.77 | 26.7 |
+| `[aria-foo]` | 2.2 | 83.1 |
+| `.no-such-class-x` | 8.5 | 1.2 |
+| `.qqq` | 58.7 | 18.4 |
+
+200 個不同名字、都不存在的 selector，各自從 document 查：
+
+| | Chromium | machopo |
+| --- | --- | --- |
+| `[x-probe-N]`：比整份走完的三分之一快的有幾個／中位數／最慢 | 84／15.3／66 | 68／29.3／74.8 |
+| `.x-probe-N`：同上 | 128／5.8／17.8 | 106／5.3／37 |
+
+看得出來的：
+
+- **每個元素的成本兩邊相當**：整份走完 machopo 23.5、Chromium 26；沒被跳過的屬性 selector 最慢的 74.8 對 66。
+- **差在有沒有跳過子樹**。兩邊的子樹 bloom filter 是同一個設計（32 bit、每個名字兩個 bit、class 和屬性名放在一起，machopo 照 Blink 做的），在這種大小的頁面上跳不跳得掉看這個名字剛好落在哪兩個 bit：同一頁上有的名字 Chromium 快幾十倍、有的 machopo 快幾倍。
+- benchmark 用的 `data-id` 在 Chromium 的 hash 下跳得掉、在 machopo 的 hash 下跳不掉，這就是那個 suite 上 147 對 25 個樣本的來源，不是比對慢。
+- 200 個名字裡 machopo 跳得掉的比 Chromium 少一些（68 對 84、106 對 128）。
+
+machopo 的 filter 是不是比較滿（2026-12-08 查了，不是）。暫時在 `querySelector` 裡加一段程式（沒有留），在同一頁上把 7143 個元素各自存的 filter 和照規則從子樹裡現有的名字重算的比：
+
+- 多出來的 bit：0 個元素、0 個 bit（少 1 個，是延後寫回的 `style` 屬性，規則本來就不算）。存的就是規則說的，沒有過期或多放的。
+- hash 的品質：換一個獨立的 hash（標準函式庫的 SipHash）重算，各層平均的 bit 數幾乎一樣；把 1000 個探測用的名字各走一遍，平均要比對的元素比例是 0.216（屬性）、0.201（class），換 hash 是 0.194、0.179。
+- 最上層（`<html>`、`<body>`）32 個 bit 全滿，跳過都發生在第 4 層以下；全部 1024 種 bit 的組合平均要比對 20% 的元素。
+- 個別的 selector 要比對的元素數和量到的時間對得上：`[data-id]` 1749 個（另外讀 4653 個節點的 filter）、`[aria-foo]` 5822、`.todo-list` 4601、`.no-such-class-x` 146。
+
+所以 filter 的內容和 hash 都沒有問題；`data-id` 在 machopo 的 hash 下落在常見的兩個 bit 上，純粹是運氣。
+
+另外量到、和 filter 無關的：沒被跳過時整份走完的時間，比 tag 是 23.5 對 26，比屬性是 71.7 對 65，比 class 是 31.7 對 18.3（machopo 對 Chromium）。class 的比對每個元素 machopo 約慢 1.7 倍；1000 個隨機名字平均下來屬性約 25 對 18 µs、class 約 12.5 對 6.5 µs。Speedometer 的取樣裡看不到這一塊（扣掉 `data-id` 那個 suite，`querySelector` 兩邊約 100 對 82 個樣本）。
+
 ### `input.value`
 
 machopo 34 對 Chromium 6。machopo 最內層：`StringCache::insert` 8（其下 hash、`Weak` 的 drop、finalizer 的表）、`GlobalHandles::Create` 6、`StringCache::weak_of` 5、`input_value` 5、`new_from_utf8_in_callback` 3。`StringCache::insert` 在整段裡 25 個樣本，24 個來自回傳字串的 getter（`finish_string`）。
