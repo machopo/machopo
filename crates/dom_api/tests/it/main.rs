@@ -1560,7 +1560,7 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
     /// less 200.
     fn call_animation_frame(
         &mut self,
-        window: &elise::Persistent<dom::Window>,
+        global: &dom::GlobalRoot,
         frame: &elise::Persistent<dom::AnimationFrame>,
         time: f64,
     ) {
@@ -1574,12 +1574,12 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
             .borrow_mut()
             .push((callback, time));
         self.mutate(|cx| {
-            let window = window.get(cx.gc);
+            let context = cx.global_context(global.get(cx.gc));
             if callback >= 200 {
-                let handle = i32::try_from(callback - 200).unwrap();
-                cx.take_animation_frame(window, handle);
+                let handle = u32::try_from(callback - 200).unwrap();
+                cx.take_animation_frame(context, handle);
             } else if callback >= 100 {
-                let frame = cx.add_animation_frame(window);
+                let frame = cx.add_animation_frame(context);
                 cx.animation_frame_callback_edge(frame)
                     .set_embedder_word(cx.gc, callback - 100);
             }

@@ -429,7 +429,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn call_animation_frame(
         &mut self,
-        _: &Persistent<Window>,
+        _: &dom::GlobalRoot,
         frame: &Persistent<dom::AnimationFrame>,
         time: f64,
     ) {

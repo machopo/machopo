@@ -1456,3 +1456,114 @@ fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
         }
     }
 }
+
+#[test]
+fn dedicated_worker_animation_frames_semantics_and_shared_worker_omission() {
+    // `SharedWorkerGlobalScope` must NOT expose `AnimationFrameProvider`.
+    let mut shared =
+        V8WorkerEngine::new(EngineSettings { web_tests: true }, dom::WorkerKind::Shared);
+    TOKENS.with(|tokens| shared.set_task_waker(tokens.waker()));
+    let shared_sent = Rc::new(RefCell::new(Sent::default()));
+    let url = url::Url::parse("https://example.test/sw.js").unwrap();
+    shared.create_global(
+        dom_api::WorkerGlobalParams {
+            url: url.clone(),
+            origin: url.origin(),
+            name: String::new(),
+            time_origin: Instant::now(),
+            user_agent: "Machopo/1".to_owned(),
+            webdriver: false,
+            module: false,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            agent_cluster: dom::AgentCluster::unique(),
+            referrer_policy: dom::ReferrerPolicy::Default,
+        },
+        Box::new(Host(shared_sent)),
+    );
+    assert_eq!(
+        result(
+            &mut shared,
+            "['requestAnimationFrame' in self, 'cancelAnimationFrame' in self, \
+              typeof self.requestAnimationFrame, typeof self.cancelAnimationFrame].join()"
+        ),
+        "false,false,undefined,undefined"
+    );
+    assert!(!shared.has_animation_frames());
+
+    // `DedicatedWorkerGlobalScope` exposes both with `length === 1` and full
+    // HTML animation-frame callback ordering, microtask checkpoints, canceling,
+    // exception reporting, re-entrancy, and `unsigned long` (`ToUint32`) handles.
+    let (mut engine, sent) = worker();
+    assert!(!engine.has_animation_frames());
+    assert_eq!(
+        result(
+            &mut engine,
+            "(() => { \
+               'use strict'; \
+               let bad = 'none'; \
+               try { requestAnimationFrame(123); } catch (e) { bad = e.name; } \
+               globalThis.log = []; \
+               globalThis.times = []; \
+               const h1 = requestAnimationFrame(function(t) { \
+                 log.push('cb1:' + (this === undefined)); \
+                 times.push(t); \
+                 cancelAnimationFrame(h2); \
+                 Promise.resolve().then(() => log.push('micro1')); \
+                 requestAnimationFrame(t2 => { log.push('nested'); times.push(t2); }); \
+               }); \
+               const h2 = requestAnimationFrame(() => log.push('cb2-cancelled')); \
+               const h3 = requestAnimationFrame(t => { \
+                 log.push('cb3'); \
+                 times.push(t); \
+                 throw new Error('raf-boom'); \
+               }); \
+               const h4 = requestAnimationFrame(t => { \
+                 log.push('cb4'); \
+                 times.push(t); \
+                 Promise.resolve().then(() => log.push('micro4')); \
+               }); \
+               const h5 = requestAnimationFrame(() => log.push('cb5-wrap-cancelled')); \
+               cancelAnimationFrame(-1); \
+               cancelAnimationFrame(4294967296 + h5); \
+               return [typeof requestAnimationFrame, requestAnimationFrame.length, \
+                       cancelAnimationFrame.length, bad, h1, h2, h3, h4, h5].join(','); \
+             })()"
+        ),
+        "function,1,1,TypeError,1,2,3,4,5"
+    );
+    assert!(engine.has_animation_frames());
+
+    let t1 = Instant::now() + std::time::Duration::from_millis(16);
+    engine.run_animation_frames(t1);
+    assert!(
+        engine.has_animation_frames(),
+        "nested rAF requested during frame 1 waits for frame 2"
+    );
+    assert_eq!(
+        result(
+            &mut engine,
+            "[log.join('|'), times.length, times[0] >= 0, \
+              times[0] === times[1], times[1] === times[2]].join(',')"
+        ),
+        "cb1:true|micro1|cb3|cb4|micro4,3,true,true,true"
+    );
+    let errors: Vec<_> = sent
+        .borrow()
+        .errors
+        .iter()
+        .map(|e| e.message.clone())
+        .collect();
+    assert_eq!(errors, ["Uncaught Error: raf-boom"]);
+
+    let t2 = t1 + std::time::Duration::from_millis(17);
+    engine.run_animation_frames(t2);
+    assert!(!engine.has_animation_frames());
+    assert_eq!(
+        result(
+            &mut engine,
+            "[log.join('|'), times.length, times[3] > times[0]].join(',')"
+        ),
+        "cb1:true|micro1|cb3|cb4|micro4|nested,4,true"
+    );
+}

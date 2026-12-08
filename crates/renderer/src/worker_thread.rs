@@ -244,6 +244,9 @@ pub(crate) enum WorkerTask {
         id: u64,
         bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
     },
+    /// From the owning local root's compositor `ProxyImpl`: a `BeginFrame`
+    /// tick carrying the compositor-captured instant shared across observers.
+    BeginFrame { frame_time: std::time::Instant },
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
@@ -260,6 +263,7 @@ impl WorkerTask {
             Self::PortMessages
             | Self::CanvasEncoded { .. }
             | Self::ImageBitmapReady { .. }
+            | Self::BeginFrame { .. }
             | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
                 WorkerQueue::LowPriorityPlatform
@@ -456,6 +460,13 @@ pub(crate) struct Workers {
     /// `LocalFrameToken` so `new SharedWorker()` stamps `ConnectSharedWorker`
     /// with the right local root (populated on the main thread only).
     loader_roots: Rc<RefCell<HashMap<u64, LocalFrameToken>>>,
+    /// Owning `LocalFrameToken` inherited by a nested dedicated worker's child
+    /// registry (`None` on the main thread, which resolves via `loader_roots`,
+    /// and `None` inside `SharedWorker`, which has no browsing context).
+    inherited_local_root: Cell<Option<LocalFrameToken>>,
+    /// Handle to the renderer's shared compositor thread so dedicated workers
+    /// can subscribe directly to their owning local root's `BeginFrame` ticks.
+    begin_frame: RefCell<Option<compositor::BeginFrameRegistrar>>,
     /// Main-thread `BlobUrls` registry, flushed selectively ahead of
     /// `ConnectSharedWorker` for `blob:` URLs revoked earlier in the same task.
     blob_urls: RefCell<Option<crate::loader::BlobUrls>>,
@@ -492,6 +503,8 @@ impl Workers {
             home,
             loaders,
             loader_roots: Rc::new(RefCell::new(HashMap::new())),
+            inherited_local_root: Cell::new(None),
+            begin_frame: RefCell::new(None),
             blob_urls: RefCell::new(None),
             running: RefCell::new(HashMap::new()),
             threads: RefCell::new(Vec::new()),
@@ -507,6 +520,24 @@ impl Workers {
     /// Records that `loader` belongs to `local_root`.
     pub(crate) fn record_loader_root(&self, loader: u64, local_root: LocalFrameToken) {
         self.loader_roots.borrow_mut().insert(loader, local_root);
+    }
+
+    /// Installs the renderer's shared compositor [`BeginFrameRegistrar`] once
+    /// the compositor thread has been spawned on the main thread.
+    pub(crate) fn set_begin_frame_registrar(&self, registrar: compositor::BeginFrameRegistrar) {
+        *self.begin_frame.borrow_mut() = Some(registrar);
+    }
+
+    /// Installs the inherited `(local_root, registrar)` pair on a dedicated
+    /// worker's child registry so nested dedicated workers receive the same
+    /// local root's `BeginFrame` stream.
+    fn set_inherited_begin_frame(
+        &self,
+        local_root: LocalFrameToken,
+        registrar: compositor::BeginFrameRegistrar,
+    ) {
+        self.inherited_local_root.set(Some(local_root));
+        *self.begin_frame.borrow_mut() = Some(registrar);
     }
 
     /// Attaches the main thread's [`BlobUrls`](crate::loader::BlobUrls) table
@@ -594,6 +625,13 @@ impl Workers {
         let shared = Arc::new(Shared::default());
         let request = script_request(&start);
         let loader = self.loaders.of(&start);
+        let begin_frame = self.begin_frame.borrow().as_ref().and_then(|registrar| {
+            let local_root = self
+                .inherited_local_root
+                .get()
+                .or_else(|| self.loader_roots.borrow().get(&loader).copied())?;
+            Some((local_root, registrar.clone()))
+        });
         // Its time origin (Blink's `WorkerThread` takes it as it is made).
         let time_origin = std::time::Instant::now();
         let thread = std::thread::Builder::new()
@@ -625,6 +663,7 @@ impl Workers {
                         scheduler,
                         owner,
                         loader,
+                        begin_frame,
                     });
                 }
             });
@@ -1194,6 +1233,10 @@ struct WorkerThread {
     owner: Owner,
     /// The loader its loads go through, its creator's.
     loader: u64,
+    /// Owning local root and compositor registrar for `requestAnimationFrame`
+    /// (`None` for workers spawned under a `SharedWorker` or without a
+    /// compositor).
+    begin_frame: Option<(LocalFrameToken, compositor::BeginFrameRegistrar)>,
 }
 
 /// A worker's thread: its engine made, its global, its script run, then
@@ -1218,6 +1261,7 @@ fn run(thread: WorkerThread) {
         scheduler,
         owner,
         loader,
+        begin_frame,
     } = thread;
     let worker_token = WorkerToken::Dedicated(token);
     let (mut engine, platform_posted) = setup_worker_engine(
@@ -1346,6 +1390,18 @@ fn run(thread: WorkerThread) {
         Owner::Worker(worker_token),
         WorkerLoaders::Worker(loader),
     ));
+    let mut begin_frame_sub = begin_frame.map(|(local_root, registrar)| {
+        workers.set_inherited_begin_frame(local_root, registrar.clone());
+        let weak_tasks = Arc::downgrade(&tasks);
+        registrar.subscribe(
+            local_root,
+            Box::new(move |_args, frame_time| {
+                if let Some(tasks) = weak_tasks.upgrade() {
+                    post_task(&tasks, WorkerTask::BeginFrame { frame_time });
+                }
+            }),
+        )
+    });
     engine.set_worker_host(workers.host());
     // Run (`Some(true)`), not runnable (`Some(false)`: HTML's "run a worker"
     // fires a plain `error` at its `Worker`, and it runs no more), or a
@@ -1385,7 +1441,11 @@ fn run(thread: WorkerThread) {
         &to_browser,
         worker_token,
         ran == Some(true),
+        &mut begin_frame_sub,
     );
+    // Drop the `BeginFrame` subscription immediately so the compositor stops
+    // asking Viz for frames without waiting for child worker joins.
+    drop(begin_frame_sub);
     // The workers it made end with it (HTML: no owner left; Blink's
     // `DedicatedWorker::Dispose` terminates each), before its engine goes.
     workers.terminate_all();
@@ -1556,6 +1616,7 @@ fn run_shared(thread: SharedWorkerThread) {
         }
         let _ = to_browser.send(RendererHostMsg::SharedWorkerStarted { worker: token });
     }
+    let mut no_begin_frame = None;
     let failed = run_worker_loop(
         &mut *engine,
         &tasks,
@@ -1569,6 +1630,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &to_browser,
         worker_token,
         ran == Some(true),
+        &mut no_begin_frame,
     );
     workers.terminate_all();
     if failed && !shared.stopping() {
@@ -1650,6 +1712,7 @@ fn run_worker_loop(
     to_browser: &BrowserSender,
     worker_token: WorkerToken,
     mut ran: bool,
+    begin_frame: &mut Option<compositor::BeginFrameSubscription>,
 ) -> bool {
     let mut failed = false;
     loop {
@@ -1666,6 +1729,9 @@ fn run_worker_loop(
         if closing.get() {
             tasks.close();
             break;
+        }
+        if let Some(sub) = begin_frame.as_mut() {
+            sub.set_needs(engine.has_animation_frames());
         }
         // Drain any `OffscreenCanvas.convertToBlob()` snapshots queued by the
         // initial script or the preceding task onto the shared encoder thread.
@@ -1700,6 +1766,15 @@ fn run_worker_loop(
             WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
             WorkerTask::ImageBitmapReady { id, bitmap } => {
                 engine.image_bitmap_ready(id, bitmap.map(|b| *b));
+            }
+            WorkerTask::BeginFrame { frame_time } => {
+                engine.run_animation_frames(frame_time);
+                if !closing.get()
+                    && !shared.stopping()
+                    && let Some(sub) = begin_frame.as_mut()
+                {
+                    sub.finish_frame(engine.has_animation_frames());
+                }
             }
             WorkerTask::PlatformTasks(priority) => {
                 platform_posted.of(priority).store(false, Ordering::Release);

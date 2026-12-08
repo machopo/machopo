@@ -624,4 +624,37 @@ impl WorkerEngine for V8WorkerEngine {
             dom_api::flush_dirty_placeholders(&dom_api::ApiCx::with_layouts(cx, layouts))
         });
     }
+
+    fn has_animation_frames(&mut self) -> bool {
+        let Some(global) = self.global.clone() else {
+            return false;
+        };
+        self.state()
+            .dom
+            .read(|cx| cx.has_animation_frames(cx.worker_global_context(global.get(cx.gc))))
+    }
+
+    fn run_animation_frames(&mut self, frame_time: std::time::Instant) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let now = {
+                let (state, _) = scope.state();
+                state
+                    .dom
+                    .read(|cx| cx.time_at(cx.worker_global_context(global.get(cx.gc)), frame_time))
+            };
+            let root = dom::GlobalRoot::WorkerGlobal(global);
+            dom_api::run_animation_frame_callbacks(
+                &mut crate::listeners::Host { scope: &mut scope },
+                &root,
+                now,
+            );
+            state::report(&mut scope);
+        });
+    }
 }

@@ -407,7 +407,8 @@ pub fn run_animation_frames(
             .dom
             .read(|cx| cx.time_at(cx.window_context(window.get(cx.gc)), frame_time))
     };
-    dom_api::run_animation_frame_callbacks(&mut Host { scope: &mut scope }, &window, now);
+    let global = dom::GlobalRoot::Window(window);
+    dom_api::run_animation_frame_callbacks(&mut Host { scope: &mut scope }, &global, now);
     state::report(&mut scope);
 }
 

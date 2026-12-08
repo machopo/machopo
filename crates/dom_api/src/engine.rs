@@ -2391,6 +2391,19 @@ pub trait WorkerEngine {
     /// Flushes dirty placeholder-linked `OffscreenCanvas` objects owned by the
     /// worker at the end of a task (and before closing).
     fn flush_dirty_placeholders(&mut self) {}
+
+    /// Whether this worker's global has queued `requestAnimationFrame`
+    /// callbacks awaiting a `BeginFrame`.
+    fn has_animation_frames(&mut self) -> bool {
+        false
+    }
+
+    /// Runs this worker's queued `requestAnimationFrame` callbacks at
+    /// `frame_time` (Blink's `WorkerAnimationFrameProvider::BeginFrame`), each
+    /// followed by a microtask checkpoint and uncaught exception reporting.
+    fn run_animation_frames(&mut self, frame_time: Instant) {
+        let _ = frame_time;
+    }
 }
 
 /// Where a DevTools session's answers and events go, as JSON

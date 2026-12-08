@@ -44,6 +44,12 @@ pub struct ExecutionContext {
     /// The nesting level of the timer whose callback runs, 0 out of one
     /// (HTML's "timer nesting level").
     pub(crate) nesting: Cell<u8>,
+    /// Animation frame callbacks requested on this realm's global
+    /// (HTML's map of animation frame callbacks, Blink's
+    /// `FrameRequestCallbackCollection`), in the order requested.
+    pub(crate) animation_frames: Member<HeapVector<crate::AnimationFrame>>,
+    /// The last animation frame callback's handle (from 1, WebIDL `unsigned long`).
+    pub(crate) last_animation_frame: Cell<u32>,
     /// The UA's own timers (`add_native_timer`, `add_target_timer`), in the
     /// order made.
     pub(crate) native_timers: Member<HeapVector<NativeTimer>>,
@@ -102,6 +108,8 @@ impl<'gc> Cx<'_, 'gc> {
                 timers: None,
                 last_timer_id: Cell::new(0),
                 nesting: Cell::new(0),
+                animation_frames: None,
+                last_animation_frame: Cell::new(0),
                 native_timers: None,
                 element_tasks: None,
                 posted_messages: None,

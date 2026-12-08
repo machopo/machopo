@@ -343,6 +343,11 @@ crate::declare! {
         #[front]
         method close() = worker::close;
         #[front]
+        method requestAnimationFrame(callback: FrameRequestCallback) -> u32 =
+            animation_frame::worker_request_animation_frame;
+        method cancelAnimationFrame(handle: u32) =
+            animation_frame::worker_cancel_animation_frame;
+        #[front]
         attribute onmessage: EventHandler, get = handlers::worker_global_handler::<{ event_type::MESSAGE }>, set = handlers::set_worker_global_handler::<_, { event_type::MESSAGE }>;
         #[front]
         attribute onmessageerror: EventHandler, get = handlers::worker_global_handler::<{ event_type::MESSAGEERROR }>, set = handlers::set_worker_global_handler::<_, { event_type::MESSAGEERROR }>;
@@ -1181,12 +1186,12 @@ crate::declare! {
         method clearTimeout(id?: i32) = timer::clear_timer;
         method clearInterval(id?: i32) = timer::clear_timer;
 
-        // HTML's animation frames. WebIDL `unsigned long` handles, given as
-        // a `long` (they go up from 1).
+        // HTML's animation frames (`AnimationFrameProvider`, WebIDL `unsigned long`
+        // handles starting at 1).
         #[front]
-        method requestAnimationFrame(callback: FrameRequestCallback) -> i32 =
+        method requestAnimationFrame(callback: FrameRequestCallback) -> u32 =
             animation_frame::request_animation_frame;
-        method cancelAnimationFrame(handle: i32) = animation_frame::cancel_animation_frame;
+        method cancelAnimationFrame(handle: u32) = animation_frame::cancel_animation_frame;
 
         // requestIdleCallback's.
         #[front]

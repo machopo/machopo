@@ -1846,3 +1846,381 @@ fn shared_worker_multi_tab_and_process_reuse_multi_process() {
         wasm_engine: false,
     });
 }
+
+#[test]
+fn dedicated_worker_and_nested_worker_request_animation_frame_end_to_end() {
+    let report = report_served(
+        "(async () => { \
+           const askWorker = (url, opts) => new Promise((resolve, reject) => { \
+             const w = new Worker(url, opts); \
+             w.onerror = e => reject(new Error(e.message || 'worker error')); \
+             w.onmessage = e => resolve(e.data); \
+           }); \
+           const classic = await askWorker('/classic.js'); \
+           const pageNow = performance.now(); \
+           const mod = await askWorker('/mod.mjs', { type: 'module' }); \
+           const nested = await askWorker('/outer.js'); \
+           const sw = new SharedWorker('/sw.js'); \
+           const swRes = await new Promise((resolve, reject) => { \
+             sw.onerror = () => reject(new Error('sw error')); \
+             sw.port.onmessage = e => resolve(e.data); \
+           }); \
+           report([ \
+             classic.count, classic.nonNeg, classic.mono, classic.cancelled, \
+             classic.last <= pageNow, mod, nested, swRes \
+           ].join('|')); \
+         })();",
+        |_| {
+            vec![
+                (
+                    "/classic.js",
+                    js("const ts = []; \
+                        let cancelledRan = false; \
+                        const dropId = requestAnimationFrame(() => { cancelledRan = true; }); \
+                        cancelAnimationFrame(dropId); \
+                        function step(t) { \
+                          ts.push(t); \
+                          if (ts.length < 3) { \
+                            requestAnimationFrame(step); \
+                          } else { \
+                            postMessage({ \
+                              count: ts.length, \
+                              nonNeg: ts[0] >= 0, \
+                              mono: ts[0] <= ts[1] && ts[1] <= ts[2], \
+                              cancelled: !cancelledRan, \
+                              last: ts[2], \
+                            }); \
+                            self.close(); \
+                          } \
+                        } \
+                        requestAnimationFrame(step);"),
+                ),
+                (
+                    "/mod.mjs",
+                    js("import { tag } from '/dep.mjs'; \
+                        requestAnimationFrame(t => { \
+                          postMessage(tag + ':' + (typeof t === 'number' && t >= 0)); \
+                          self.close(); \
+                        });"),
+                ),
+                ("/dep.mjs", js("export const tag = 'mod';")),
+                (
+                    "/outer.js",
+                    js("const inner = new Worker('/inner.js'); \
+                        inner.onmessage = e => { postMessage('outer:' + e.data); self.close(); };"),
+                ),
+                (
+                    "/inner.js",
+                    js("let n = 0; \
+                        requestAnimationFrame(t1 => { \
+                          n++; \
+                          requestAnimationFrame(t2 => { \
+                            n++; \
+                            postMessage(n + ':' + (t1 >= 0 && t2 >= t1)); \
+                            self.close(); \
+                          }); \
+                        });"),
+                ),
+                (
+                    "/sw.js",
+                    js("onconnect = e => { \
+                          const port = e.ports[0]; \
+                          const swHas = ('requestAnimationFrame' in self) || ('cancelAnimationFrame' in self); \
+                          const child = new Worker('/sw-child.js'); \
+                          child.onmessage = m => port.postMessage('sw=' + swHas + ',' + m.data); \
+                        };"),
+                ),
+                (
+                    "/sw-child.js",
+                    js(
+                        "const has = ('requestAnimationFrame' in self) && ('cancelAnimationFrame' in self); \
+                        let fired = 0; \
+                        const h1 = requestAnimationFrame(() => { fired++; }); \
+                        const h2 = requestAnimationFrame(() => { fired++; }); \
+                        cancelAnimationFrame(h2); \
+                        setTimeout(() => { \
+                          postMessage('child=' + has + ':' + h1 + ':' + h2 + ':fired=' + fired); \
+                          self.close(); \
+                        }, 80);",
+                    ),
+                ),
+            ]
+        },
+        &[],
+    );
+    assert_eq!(
+        report,
+        "3|true|true|true|true|mod:true|outer:2:true|sw=false,child=true:1:2:fired=0"
+    );
+}
+
+#[test]
+fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
+    use std::time::Instant;
+
+    use browser::{
+        ContentsEvent, NetworkContextParams, NewWindowParams, Profile, RenderProcessHosts,
+        RendererFlags, StoragePartition, WebContents,
+    };
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use gfx::Size;
+    use protocol::TabId;
+    use protocol::viz::{CompositorFrameSinkMsg, VizMsg};
+    use shell::browser_view::{BrowserView, TabFactory};
+    use shell::omnibox::Clipboard;
+    use viz::BeginFrameSource;
+
+    struct NoClip;
+    impl Clipboard for NoClip {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: &str) {}
+    }
+
+    struct Tabs {
+        flags: RendererFlags,
+        viz: Sender<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+        partition: StoragePartition,
+    }
+
+    impl TabFactory for Tabs {
+        fn create(
+            &mut self,
+            hosts: &mut RenderProcessHosts,
+            tab: TabId,
+        ) -> Result<WebContents, String> {
+            let host = self.host.clone();
+            let contents = WebContents::new(
+                tab,
+                hosts,
+                self.flags.clone(),
+                browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
+                self.viz.clone(),
+                None,
+                self.partition.clone(),
+                Box::new(move |t, ev| {
+                    let _ = host.send((t, ev));
+                }),
+            )
+            .map_err(|e| format!("failed to start renderer: {e}"))?;
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+                contents.frame_sink_id(),
+                contents.begin_frame_observer(),
+            ));
+            Ok(contents)
+        }
+
+        fn create_window(
+            &mut self,
+            _: &mut RenderProcessHosts,
+            _: TabId,
+            _: &WebContents,
+            _: &NewWindowParams,
+        ) -> Result<(WebContents, u64), String> {
+            Err("unused".to_owned())
+        }
+
+        fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
+            let sink = contents.frame_sink_id();
+            contents.shutdown(hosts);
+            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+        }
+    }
+
+    let server = serve(&[
+        (
+            "/anim",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>
+                   let count = 0;
+                   let sawHidden = false;
+                   let afterVisible = 0;
+                   document.addEventListener('visibilitychange', () => {
+                     if (document.visibilityState === 'hidden') sawHidden = true;
+                   });
+                   window.w = new Worker('/tick.js');
+                   window.w.onmessage = () => {
+                     count++;
+                     if (sawHidden && document.visibilityState === 'visible') {
+                       afterVisible++;
+                       if (afterVisible >= 2) {
+                         window.w.terminate();
+                         document.title = 'stopped';
+                         return;
+                       }
+                     }
+                     document.title = 'f=' + count;
+                   };
+                 </script>",
+            ),
+        ),
+        (
+            "/tick.js",
+            js(
+                "function tick() { postMessage(1); requestAnimationFrame(tick); }
+                requestAnimationFrame(tick);",
+            ),
+        ),
+        (
+            "/idle",
+            Route::ok("text/html", "<!DOCTYPE html><title>idle</title>"),
+        ),
+    ]);
+
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let partition = StoragePartition::new(
+        &Profile::in_memory(),
+        NetworkContextParams {
+            user_agent: browser::user_agent(),
+            ..Default::default()
+        },
+    )
+    .expect("partition starts");
+    let flags = RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: false,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: Duration::ZERO,
+    };
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = Tabs {
+        flags,
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition: partition.clone(),
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
+    let tab0_sink = first.frame_sink_id();
+    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    view.set_tab_factory(Box::new(factory));
+    view.resize(Size::new(320, 240), 1.0);
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients = HashMap::new();
+    let mut sink_needs = HashMap::<protocol::viz::FrameSinkId, bool>::new();
+    let mut frame_time = 0.0;
+
+    let pump_once =
+        |view: &mut BrowserView,
+         begin_frames: &mut BeginFrameSource,
+         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+         sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
+         frame_time: &mut f64,
+         wait: Duration| {
+            while let Ok(msg) = viz_rx.try_recv() {
+                match msg {
+                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                        let o = obs.clone();
+                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                        clients.insert(sink, obs);
+                        sink_needs.insert(sink, false);
+                    }
+                    VizMsg::InvalidateFrameSinkId(sink) => {
+                        begin_frames.remove_client(sink);
+                        clients.remove(&sink);
+                        sink_needs.remove(&sink);
+                    }
+                    VizMsg::FrameSink(sink, msg) => {
+                        if let CompositorFrameSinkMsg::SetNeedsBeginFrame(needs) = msg {
+                            sink_needs.insert(sink, needs);
+                        }
+                        if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                            local_surface_id,
+                            frame,
+                        } = &msg
+                            && let Some(c) = clients.get(&sink)
+                        {
+                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        }
+                        begin_frames.did_receive(sink, &msg);
+                    }
+                    _ => {}
+                }
+            }
+            if begin_frames.wants_begin_frame() {
+                begin_frames.issue(*frame_time);
+                *frame_time += 1000.0 / 60.0;
+            }
+            if let Ok((tab, ev)) = host_rx.recv_timeout(wait) {
+                let _ = view.on_contents_event(tab, ev);
+            }
+        };
+
+    let parse_count = |v: &BrowserView| -> Option<u32> {
+        v.contents(TabId(0))?
+            .title()
+            .strip_prefix("f=")?
+            .parse()
+            .ok()
+    };
+
+    view.navigate(&server.url("/anim"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while parse_count(&view).unwrap_or(0) < 2 {
+        assert!(Instant::now() < deadline, "worker rAF did not advance");
+        pump_once(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut sink_needs,
+            &mut frame_time,
+            Duration::from_millis(10),
+        );
+    }
+
+    // Opening a second foreground tab (`background = false`) hides Tab 0 ->
+    // Tab 0 stops requesting BeginFrame.
+    let _tab1 = view.open_tab(&server.url("/idle"), false).expect("tab 1");
+    let hide_deadline = Instant::now() + Duration::from_secs(10);
+    while sink_needs.get(&tab0_sink).copied().unwrap_or(false) {
+        assert!(
+            Instant::now() < hide_deadline,
+            "hidden tab kept requesting BeginFrame"
+        );
+        pump_once(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut sink_needs,
+            &mut frame_time,
+            Duration::from_millis(10),
+        );
+    }
+
+    // Re-activating Tab 0 resumes the worker's rAF loop until it hits 6 and terminates.
+    assert!(view.activate(TabId(0)));
+    let stop_deadline = Instant::now() + Duration::from_secs(30);
+    while view.contents(TabId(0)).map(WebContents::title) != Some("stopped")
+        || sink_needs.get(&tab0_sink).copied().unwrap_or(false)
+    {
+        assert!(
+            Instant::now() < stop_deadline,
+            "timed out waiting for resume+terminate cleanup (title={:?}, needs={:?})",
+            view.contents(TabId(0)).map(WebContents::title),
+            sink_needs.get(&tab0_sink)
+        );
+        pump_once(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut sink_needs,
+            &mut frame_time,
+            Duration::from_millis(10),
+        );
+    }
+
+    view.shutdown();
+    partition.close();
+}

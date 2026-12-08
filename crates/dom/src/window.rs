@@ -38,9 +38,6 @@ pub struct Window {
     /// (`history`'s `queue_hash_change`); taken and put back.
     pub(crate) hash_changes: LocalExternal<Cell<HashChanges>>,
     pub(crate) listeners: Member<HeapVector<Listener>>,
-    /// Its animation frame callbacks (HTML's map of them, Blink's
-    /// `FrameRequestCallbackCollection`), in the order requested.
-    animation_frames: Member<HeapVector<AnimationFrame>>,
     /// Its intersection observers, weakly, in the order they were made; and
     /// those waiting for the task that delivers their entries, in the
     /// order they got their first (`intersection`).
@@ -49,8 +46,6 @@ pub struct Window {
     /// Its resize observers, weakly, in the order they were made
     /// (`resize`).
     pub(crate) resize_observers: Member<HeapVector<crate::resize::ResizeObserverRef>>,
-    /// The last animation frame callback's handle (from 1, a `long`).
-    last_animation_frame: Cell<i32>,
     /// Its idle callbacks (`idle`), in the order requested, and the last
     /// one's handle (from 1, an `unsigned long`).
     pub(crate) idle_callbacks: Member<HeapVector<crate::IdleCallback>>,
@@ -100,12 +95,13 @@ pub struct Timer {
     arguments: JsEdge,
 }
 
-/// An animation frame callback of a window (`requestAnimationFrame`'s):
-/// its handle, and its callback, the JS engine's (a function), which only
-/// the engine reads and writes.
+/// An animation frame callback of a window or dedicated worker
+/// (`requestAnimationFrame`'s): its handle (WebIDL `unsigned long`), and its
+/// callback, the JS engine's (a function), which only the engine reads and
+/// writes.
 #[derive(GcObject)]
 pub struct AnimationFrame {
-    handle: Cell<i32>,
+    handle: Cell<u32>,
     callback: JsEdge,
 }
 
@@ -327,11 +323,9 @@ impl<'gc> Cx<'_, 'gc> {
                 navigation_timing: LocalExternal::new(Cell::new(None)),
                 hash_changes: LocalExternal::new(Cell::new(Vec::new())),
                 listeners: None,
-                animation_frames: None,
                 intersection_observers: None,
                 pending_intersection_observers: None,
                 resize_observers: None,
-                last_animation_frame: Cell::new(0),
                 idle_callbacks: None,
                 pending_images: None,
                 last_idle_callback: Cell::new(0),
@@ -1450,16 +1444,19 @@ impl<'gc> Cx<'_, 'gc> {
         timer
     }
 
-    /// A new animation frame callback of `window` (`requestAnimationFrame`),
+    /// A new animation frame callback of `context` (`requestAnimationFrame`),
     /// its handle one more than the last; its callback is the engine's to
     /// set.
-    pub fn add_animation_frame(&self, window: Gc<'gc, Window>) -> Gc<'gc, AnimationFrame> {
-        let handle = window
+    pub fn add_animation_frame(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+    ) -> Gc<'gc, AnimationFrame> {
+        let handle = context
             .last_animation_frame
             .get()
             .checked_add(1)
-            .expect("fewer than 2^31 animation frame callbacks a window");
-        window.last_animation_frame.set(handle);
+            .expect("fewer than 2^32 animation frame callbacks a context");
+        context.last_animation_frame.set(handle);
         let frame = self.gc.alloc_in(
             &sites::OTHER,
             AnimationFrameInit {
@@ -1467,11 +1464,11 @@ impl<'gc> Cx<'_, 'gc> {
                 callback: (),
             },
         );
-        let frames = match window.animation_frames.get(self.gc) {
+        let frames = match context.animation_frames.get(self.gc) {
             Some(frames) => frames,
             None => {
                 let frames = HeapVector::new(self.gc, 1);
-                window.animation_frames.set(self.gc, Some(frames));
+                context.animation_frames.set(self.gc, Some(frames));
                 frames
             }
         };
@@ -1479,7 +1476,7 @@ impl<'gc> Cx<'_, 'gc> {
         frame
     }
 
-    pub fn animation_frame_handle(&self, frame: Gc<'gc, AnimationFrame>) -> i32 {
+    pub fn animation_frame_handle(&self, frame: Gc<'gc, AnimationFrame>) -> u32 {
         frame.handle.get()
     }
 
@@ -1489,11 +1486,11 @@ impl<'gc> Cx<'_, 'gc> {
         &frame.into_ref().callback
     }
 
-    /// The handles of `window`'s animation frame callbacks, in the order
+    /// The handles of `context`'s animation frame callbacks, in the order
     /// requested: what a frame runs (HTML's "getting the keys" of the map:
     /// one requested meanwhile waits for the next frame).
-    pub fn animation_frame_handles(&self, window: Gc<'gc, Window>) -> Vec<i32> {
-        window
+    pub fn animation_frame_handles(&self, context: Gc<'gc, crate::ExecutionContext>) -> Vec<u32> {
+        context
             .animation_frames
             .get(self.gc)
             .map_or_else(Vec::new, |frames| {
@@ -1504,23 +1501,23 @@ impl<'gc> Cx<'_, 'gc> {
             })
     }
 
-    /// Whether `window` has an animation frame callback: what asks for a
+    /// Whether `context` has an animation frame callback: what asks for a
     /// frame.
-    pub fn has_animation_frames(&self, window: Gc<'gc, Window>) -> bool {
-        window
+    pub fn has_animation_frames(&self, context: Gc<'gc, crate::ExecutionContext>) -> bool {
+        context
             .animation_frames
             .get(self.gc)
             .is_some_and(|frames| !frames.is_empty())
     }
 
-    /// `window`'s animation frame callback `handle` taken out, if it has it
+    /// `context`'s animation frame callback `handle` taken out, if it has it
     /// (`cancelAnimationFrame`, and a frame running it).
     pub fn take_animation_frame(
         &self,
-        window: Gc<'gc, Window>,
-        handle: i32,
+        context: Gc<'gc, crate::ExecutionContext>,
+        handle: u32,
     ) -> Option<Gc<'gc, AnimationFrame>> {
-        let frames = window.animation_frames.get(self.gc)?;
+        let frames = context.animation_frames.get(self.gc)?;
         let index = (0..frames.len()).find(|&index| {
             frames
                 .get(self.gc, index)

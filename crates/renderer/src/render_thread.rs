@@ -1526,7 +1526,12 @@ impl RenderThread {
                 .num_raster_threads
                 .unwrap_or(defaults.num_raster_threads);
             match CompositorHandle::spawn(compositor, num_raster_threads) {
-                Ok(handle) => self.thread.compositor_handle = Some(handle),
+                Ok(handle) => {
+                    self.thread
+                        .workers
+                        .set_begin_frame_registrar(handle.begin_frame_registrar());
+                    self.thread.compositor_handle = Some(handle);
+                }
                 Err(error) => tracing::error!(%error, "could not spawn compositor thread"),
             }
         }

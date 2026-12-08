@@ -2381,16 +2381,16 @@ pub trait ScriptHost {
     /// leaves out.
     fn perform_microtask_checkpoint(&mut self) {}
 
-    /// Calls animation frame callback `frame` of `window` with `time` (its
+    /// Calls animation frame callback `frame` of `global` with `time` (its
     /// argument, a `DOMHighResTimeStamp`), `this` undefined (WebIDL's
     /// "invoke a callback function"), reporting what it throws.
     fn call_animation_frame(
         &mut self,
-        window: &Persistent<dom::Window>,
+        global: &dom::GlobalRoot,
         frame: &Persistent<dom::AnimationFrame>,
         time: f64,
     ) {
-        let _ = (window, frame, time);
+        let _ = (global, frame, time);
         unreachable!("a host running animation frames calls their callbacks")
     }
 

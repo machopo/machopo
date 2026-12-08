@@ -13,6 +13,7 @@ use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, send_over, to_renderer};
 use protocol::renderer::{CompositorMsg, Routed};
 
+use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
 use crate::layer_tree_host_impl::CommitState;
 use crate::proxy_impl::{ProxyImpl, ToMainThread};
 use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SwapPromise};
@@ -37,6 +38,9 @@ pub(crate) enum CompositorTask {
     /// in-process child frame's) that frames before the commit numbered
     /// so (the next) don't show.
     DocumentCommitted(LocalFrameToken, u64),
+    /// Register, update, acknowledge, or remove an in-process `BeginFrame`
+    /// observer bound to a local root.
+    Observer(LocalFrameToken, ObserverOp),
     /// One local root's main side has gone (`ProxyMain::Stop`). Removes
     /// only that `ProxyImpl`; the compositor thread stays alive for other
     /// local roots until [`CompositorTask::Exit`].
@@ -118,6 +122,7 @@ impl CompositorReceiver {
             CompositorHandle {
                 tx,
                 raster_pool: Arc::new(RasterPool::new(num_raster_threads)),
+                next_observer_id: Arc::new(base::AtomicSequenceNumber::<u64>::starting_at(1)),
                 thread: None,
             },
             CompositorRunner { rx },
@@ -134,6 +139,9 @@ impl CompositorReceiver {
 pub struct CompositorHandle {
     tx: Sender<CompositorTask>,
     raster_pool: Arc<RasterPool>,
+    /// Per-compositor observer id counter (never process-global so in-process
+    /// renderers remain isolated).
+    next_observer_id: Arc<base::AtomicSequenceNumber<u64>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -153,6 +161,13 @@ impl CompositorHandle {
     /// compositor thread.
     pub fn raster_pool(&self) -> Arc<RasterPool> {
         Arc::clone(&self.raster_pool)
+    }
+
+    /// Returns a cloneable [`BeginFrameRegistrar`] targeting this compositor
+    /// thread so worker threads can subscribe directly to their owning local
+    /// root's `BeginFrame`s.
+    pub fn begin_frame_registrar(&self) -> BeginFrameRegistrar {
+        BeginFrameRegistrar::new(self.tx.clone(), Arc::clone(&self.next_observer_id))
     }
 
     /// Posts [`CompositorTask::Exit`] and joins the compositor thread if one
@@ -192,6 +207,8 @@ impl CompositorRunner {
         // thread posts `Initialize(token, ...)`; keep them in order per local
         // root and deliver once initialized.
         let mut early: HashMap<LocalFrameToken, Vec<CompositorMsg>> = HashMap::new();
+        // Observer operations that arrive before `Initialize(token, ...)`.
+        let mut early_observers: HashMap<LocalFrameToken, Vec<ObserverOp>> = HashMap::new();
         // Local roots already shut down: late external messages for them are
         // silently dropped rather than buffered in `early`.
         let mut retired: HashSet<LocalFrameToken> = HashSet::new();
@@ -265,6 +282,11 @@ impl CompositorRunner {
                         "LocalFrameToken must never be reused"
                     );
                     let proxy = proxies.entry(token).or_insert(*impl_side);
+                    if let Some(ops) = early_observers.remove(&token) {
+                        for op in ops {
+                            proxy.observer_op(op);
+                        }
+                    }
                     if let Some(pending) = early.remove(&token) {
                         for msg in pending {
                             dispatch_external(proxy, msg);
@@ -274,6 +296,7 @@ impl CompositorRunner {
                 CompositorTask::Shutdown(token) => {
                     proxies.remove(&token);
                     early.remove(&token);
+                    early_observers.remove(&token);
                     retired.insert(token);
                 }
                 CompositorTask::Exit => break,
@@ -323,6 +346,13 @@ impl CompositorRunner {
                 CompositorTask::DocumentCommitted(token, from_commit) => {
                     if let Some(proxy) = proxies.get_mut(&token) {
                         proxy.document_committed(from_commit);
+                    }
+                }
+                CompositorTask::Observer(token, op) => {
+                    if let Some(proxy) = proxies.get_mut(&token) {
+                        proxy.observer_op(op);
+                    } else if !retired.contains(&token) {
+                        early_observers.entry(token).or_default().push(op);
                     }
                 }
             }
@@ -583,6 +613,28 @@ mod tests {
                 CompositorTask::SetVisible(_, true) => "SetVisible(true)",
                 CompositorTask::SetVisible(_, false) => "SetVisible(false)",
                 CompositorTask::DocumentCommitted(_, _) => "DocumentCommitted",
+                CompositorTask::Observer(_, ObserverOp::Register { .. }) => "Observer::Register",
+                CompositorTask::Observer(_, ObserverOp::SetNeeds { needs: true, .. }) => {
+                    "Observer::SetNeeds(true)"
+                }
+                CompositorTask::Observer(_, ObserverOp::SetNeeds { needs: false, .. }) => {
+                    "Observer::SetNeeds(false)"
+                }
+                CompositorTask::Observer(
+                    _,
+                    ObserverOp::Done {
+                        needs_next: true, ..
+                    },
+                ) => "Observer::Done(true)",
+                CompositorTask::Observer(
+                    _,
+                    ObserverOp::Done {
+                        needs_next: false, ..
+                    },
+                ) => "Observer::Done(false)",
+                CompositorTask::Observer(_, ObserverOp::Unregister { .. }) => {
+                    "Observer::Unregister"
+                }
                 CompositorTask::Shutdown(_) => "Shutdown",
                 CompositorTask::Exit => "Exit",
             })
@@ -1278,6 +1330,112 @@ mod tests {
         assert_eq!(gpu.made(), 8);
 
         drop(host);
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn begin_frame_subscription_is_lazy_deduplicates_and_unregisters_on_drop() {
+        let (_host, handle, rx) = host();
+        let registrar = handle.begin_frame_registrar();
+        let root = token(99);
+
+        // A subscription that never needs a frame posts zero compositor tasks.
+        let mut idle = registrar.subscribe(root, Box::new(|_, _| {}));
+        idle.set_needs(false);
+        idle.finish_frame(false);
+        drop(idle);
+        assert!(posted(&rx).is_empty());
+
+        // Deduplicates unchanged `set_needs`, synchronizes `last_needs` across
+        // `finish_frame`, and unregisters automatically on drop.
+        let mut active = registrar.subscribe(root, Box::new(|_, _| {}));
+        active.set_needs(true);
+        active.set_needs(true);
+        active.finish_frame(true);
+        active.set_needs(true);
+        active.finish_frame(false);
+        active.set_needs(false);
+        active.set_needs(true);
+        active.set_needs(false);
+        drop(active);
+        assert_eq!(
+            posted(&rx),
+            [
+                "Observer::Register",
+                "Observer::Done(true)",
+                "Observer::Done(false)",
+                "Observer::SetNeeds(true)",
+                "Observer::SetNeeds(false)",
+                "Observer::Unregister",
+            ]
+        );
+    }
+
+    #[test]
+    fn begin_frame_observer_early_registration_replays_and_shutdown_drops_late_ops() {
+        struct NeedsSink(Sender<bool>);
+        impl LayerTreeFrameSink for NeedsSink {
+            fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) {}
+            fn set_needs_begin_frame(&mut self, needs: bool) {
+                let _ = self.0.send(needs);
+            }
+            fn did_not_produce_frame(&mut self) {}
+        }
+
+        let (needs_tx, needs_rx) = unbounded();
+        let (tick_tx, tick_rx) = unbounded();
+        let (main_tx, main_rx) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let registrar = handle.begin_frame_registrar();
+        let root = token(77);
+
+        // Subscribe and request a frame before `LayerTreeHost::new_threaded`
+        // posts `Initialize` for `root`.
+        let mut sub = registrar.subscribe(
+            root,
+            Box::new(move |args, _| {
+                let _ = tick_tx.send(args.sequence);
+            }),
+        );
+        sub.set_needs(true);
+
+        let host = LayerTreeHost::new_threaded(
+            root,
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                ..LayerTreeSettings::default()
+            },
+            Box::new(NeedsSink(needs_tx)),
+            &handle,
+            move |task| {
+                let _ = main_tx.send(task);
+            },
+            unbounded().0.into(),
+        );
+        assert_eq!(needs_rx.recv_timeout(TIMEOUT), Ok(true));
+
+        viz_sender
+            .send(
+                Some(root),
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 5,
+                    frame_time: 16.0,
+                    interval_ms: 16.667,
+                }),
+            )
+            .unwrap();
+        assert_eq!(tick_rx.recv_timeout(TIMEOUT), Ok(5));
+        assert!(
+            main_rx.try_recv().is_err(),
+            "observer-only tick must not post BeginMainFrame"
+        );
+
+        // Dropping the host retires `root`; late observer ops and drop must be ignored.
+        drop(host);
+        sub.finish_frame(true);
+        sub.set_needs(false);
+        drop(sub);
         assert!(handle.shutdown());
     }
 }

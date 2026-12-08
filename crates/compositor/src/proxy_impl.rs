@@ -11,6 +11,7 @@ use protocol::control_channel::BrowserSender;
 use protocol::renderer::RendererHostMsg;
 
 use crate::DocumentId;
+use crate::begin_frame_observers::{BeginFrameObservers, ObserverOp};
 use crate::input_handler::{self, EventDisposition};
 use crate::layer_tree_host_impl::{CommitState, LayerTreeHostImpl};
 use crate::{ElementId, LayerTreeFrameSink, LayerTreeSettings, SwapPromise};
@@ -166,6 +167,9 @@ pub(crate) struct ProxyImpl {
     /// The commit from whose frames on the main thread's documents are
     /// shown, as it last told (`document_committed`): none before it does.
     documents_drawn_from: Option<u64>,
+    /// In-process non-main-thread `BeginFrame` observers (dedicated workers)
+    /// sharing this local root's VSync cadence.
+    begin_frame_observers: BeginFrameObservers,
 }
 
 /// Brief idle pause before starting background prepaint after a viewport resize
@@ -211,6 +215,7 @@ impl ProxyImpl {
             needs_begin_frame: false,
             visible: true,
             documents_drawn_from: None,
+            begin_frame_observers: BeginFrameObservers::default(),
         }
     }
 
@@ -282,6 +287,13 @@ impl ProxyImpl {
         self.update_needs_begin_frame();
     }
 
+    /// Applies an in-process `BeginFrame` observer operation and updates
+    /// whether this local root asks Viz for `BeginFrame`s.
+    pub(crate) fn observer_op(&mut self, op: ObserverOp) {
+        self.begin_frame_observers.apply(op);
+        self.update_needs_begin_frame();
+    }
+
     /// `OnBeginFrame`: a frame is due. Starts a main frame if the main
     /// thread wants one, or has scrolling to get or confirm, and isn't
     /// still on the last.
@@ -312,6 +324,7 @@ impl ProxyImpl {
         if starts_main_frame {
             self.send_begin_main_frame(args);
         }
+        self.begin_frame_observers.dispatch(args, now);
         if starts_main_frame && self.wait_for_all_pipeline_stages_before_draw {
             self.begin_frame_pending = true;
             self.commit_deadline = None;
@@ -604,7 +617,10 @@ impl ProxyImpl {
         let needs = self.visible
             && (self.needs_begin_main_frame
                 || self.host_impl.scroll_needs_main_frame()
-                || self.needs_redraw);
+                || self.needs_redraw
+                || self
+                    .begin_frame_observers
+                    .wants_begin_frame(self.wait_for_all_pipeline_stages_before_draw));
         if needs != self.needs_begin_frame {
             self.needs_begin_frame = needs;
             self.host_impl.frame_sink().set_needs_begin_frame(needs);
@@ -2930,9 +2946,154 @@ mod tests {
     }
 
     #[test]
+    fn begin_frame_observer_drives_vsync_without_waking_main_thread_and_respects_visibility_and_backpressure()
+     {
+        use crate::begin_frame_observers::ObserverId;
+
+        let mut s = setup_drawing(false);
+        let id1 = ObserverId::from_raw(1);
+        let id2 = ObserverId::from_raw(2);
+        let log = Arc::new(Mutex::new(Vec::<(u8, u64, Instant)>::new()));
+
+        let log1 = Arc::clone(&log);
+        s.proxy.observer_op(ObserverOp::Register {
+            id: id1,
+            notify: Box::new(move |a, t| log1.lock().unwrap().push((1, a.sequence, t))),
+            needs: true,
+        });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
+
+        let log2 = Arc::clone(&log);
+        s.proxy.observer_op(ObserverOp::Register {
+            id: id2,
+            notify: Box::new(move |a, t| log2.lock().unwrap().push((2, a.sequence, t))),
+            needs: true,
+        });
+        // Already requesting `BeginFrame` from Viz: no redundant message.
+        assert!(s.viz.take().is_empty());
+
+        let t0 = Instant::now();
+        s.proxy.begin_frame_at(args(1), t0);
+        assert!(
+            s.to_main.lock().unwrap().is_empty(),
+            "observer-only BeginFrame must not wake an idle main thread"
+        );
+        // Under real/software VSync (`wait = false`), keep `NeedsBeginFrame(true)`
+        // so continuous animation does not toggle the OS display link every frame.
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(1, 1, t0), (2, 1, t0)],
+            "observers fire in registration order with the exact same frame instant"
+        );
+        log.lock().unwrap().clear();
+
+        // While both observers are still `in_flight`, a second `BeginFrame` must
+        // not double-dispatch to them (per-observer backpressure).
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // Acknowledge only observer 1 (wants next) and observer 2 (done).
+        s.proxy.observer_op(ObserverOp::Done {
+            id: id1,
+            needs_next: true,
+        });
+        s.proxy.observer_op(ObserverOp::Done {
+            id: id2,
+            needs_next: false,
+        });
+        assert!(s.viz.take().is_empty());
+
+        let t2 = t1 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(3), t2);
+        assert_eq!(*log.lock().unwrap(), [(1, 3, t2)]);
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // Clearing `needs` turns off `BeginFrame` requests; re-enabling turns on.
+        s.proxy.observer_op(ObserverOp::SetNeeds {
+            id: id1,
+            needs: false,
+        });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(false)]);
+        s.proxy.observer_op(ObserverOp::SetNeeds {
+            id: id1,
+            needs: true,
+        });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
+
+        // Hiding the local root pauses `SetNeedsBeginFrame`; showing resumes it
+        // (and sets `needs_redraw`, which the next `BeginFrame` clears).
+        s.proxy.set_visible(false);
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(false)]);
+        s.proxy.set_visible(true);
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
+        s.proxy
+            .begin_frame_at(args(4), t2 + Duration::from_millis(16));
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // Unregistering the last active observer immediately stops `BeginFrame`s.
+        s.proxy.observer_op(ObserverOp::Unregister { id: id1 });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(false)]);
+    }
+
+    #[test]
+    fn begin_frame_observer_pauses_while_in_flight_in_wait_for_all_mode() {
+        use crate::begin_frame_observers::ObserverId;
+
+        let mut s = setup_drawing(true);
+        let id = ObserverId::from_raw(7);
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_cb = Arc::clone(&seen);
+        s.proxy.observer_op(ObserverOp::Register {
+            id,
+            notify: Box::new(move |a, _| seen_cb.lock().unwrap().push(a.sequence)),
+            needs: true,
+        });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
+
+        // In headless back-to-back mode (`wait = true`), `BeginFrame` answers
+        // immediately (no deadlock) and pauses `NeedsBeginFrame` while the
+        // observer is `in_flight` so virtual frames do not spin ahead.
+        let t0 = Instant::now();
+        s.proxy.begin_frame_at(args(1), t0);
+        assert!(s.to_main.lock().unwrap().is_empty());
+        assert_eq!(*seen.lock().unwrap(), [1]);
+        assert_eq!(
+            s.viz.take(),
+            [ToViz::DidNotProduceFrame, ToViz::NeedsBeginFrame(false)]
+        );
+
+        // Requesting another frame via `Done { needs_next: true }` re-arms Viz.
+        s.proxy.observer_op(ObserverOp::Done {
+            id,
+            needs_next: true,
+        });
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
+
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+        assert_eq!(
+            s.viz.take(),
+            [ToViz::DidNotProduceFrame, ToViz::NeedsBeginFrame(false)]
+        );
+
+        // Finishing without needing another frame leaves Viz idle.
+        s.proxy.observer_op(ObserverOp::Done {
+            id,
+            needs_next: false,
+        });
+        assert!(s.viz.take().is_empty());
+    }
+
+    #[test]
     fn the_impl_side_can_move_to_the_compositor_thread() {
         fn assert_send<T: Send>() {}
         assert_send::<ProxyImpl>();
         assert_send::<CommitState>();
+        assert_send::<crate::BeginFrameRegistrar>();
+        assert_send::<crate::BeginFrameSubscription>();
     }
 }

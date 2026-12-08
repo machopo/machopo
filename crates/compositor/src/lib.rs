@@ -32,6 +32,7 @@
     )
 )]
 
+mod begin_frame_observers;
 #[cfg(test)]
 mod fake_gpu;
 mod frame_sink;
@@ -50,6 +51,7 @@ mod single_thread_proxy;
 mod swap_promise;
 mod synced_scroll_offset;
 
+pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFrameSubscription};
 pub use frame_sink::LayerTreeFrameSink;
 pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, TextureLayer};
 pub use layer_tree_host::{

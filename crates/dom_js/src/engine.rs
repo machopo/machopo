@@ -1459,7 +1459,7 @@ impl ScriptEngine for V8Engine {
         dom.read(|cx| {
             frames.iter().any(|frame| {
                 cx.window_of(frame.document.get(cx.gc))
-                    .is_some_and(|window| cx.has_animation_frames(window))
+                    .is_some_and(|window| cx.has_animation_frames(cx.window_context(window)))
             })
         })
     }
