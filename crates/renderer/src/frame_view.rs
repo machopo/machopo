@@ -2852,14 +2852,34 @@ impl Frame {
         items: &mut Vec<crate::canvas_raster::Item>,
     ) -> Option<(gfx::ImageData, bool)> {
         let element = cx.node_by_id(canvas)?;
-        let context = cx.canvas_context(element)?;
-        let settings = cx.canvas_context_settings(context);
-        let raster = &mut self.canvas_raster;
-        cx.with_canvas_data(context, |data| {
-            crate::canvas::flush_data(data, settings, flush, raster, items);
-            data.snapshot(canvas::background(settings))
-                .map(|snapshot| (snapshot, !settings.alpha))
-        })
+        if let Some(context) = cx.canvas_context(element) {
+            let settings = cx.canvas_context_settings(context);
+            let raster = &mut self.canvas_raster;
+            return cx.with_canvas_data(context, |data| {
+                crate::canvas::flush_data(data, settings, flush, raster, items);
+                data.snapshot(canvas::background(settings))
+                    .map(|snapshot| (snapshot, !settings.alpha))
+            });
+        }
+        let renderer = cx.canvas_bitmap_renderer(element)?;
+        let alpha = cx.bitmap_renderer_alpha(renderer);
+        let snapshot = cx
+            .with_bitmap_renderer_bitmap(renderer, |bmp| bmp.premultiplied_for_draw())
+            .flatten()
+            .or_else(|| {
+                if alpha {
+                    None
+                } else {
+                    let size = cx.canvas_size(element);
+                    canvas::is_valid_bitmap_size(size)
+                        .then(|| canvas::bitmap::solid_pixels(size, [0, 0, 0, 255]))
+                        .flatten()
+                        .map(|pixels| {
+                            gfx::ImageData::decoded(gfx::Size::new(size.0, size.1), pixels)
+                        })
+                }
+            })?;
+        Some((snapshot, !alpha))
     }
 
     /// Before a frame is painted: draws the canvases with something

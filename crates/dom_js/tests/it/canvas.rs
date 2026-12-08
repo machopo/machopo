@@ -107,7 +107,7 @@ fn get_context() {
          log.push(...[c.getContext('webgl'), c.getContext('bitmaprenderer'), c.getContext('2D')].map(String));
          log.push(error(() => c.getContext()));
          log.push(error(() => c.getContext('2d', {colorSpace: 'rec2020'})));
-         log.push(error(() => c.getContext('webgl', {colorType: 'float32'})));
+         log.push(String(c.getContext('webgl', {colorType: 'float32'})));
          var other = document.createElement('canvas');
          var opaque = other.getContext('2d', {alpha: false, colorSpace: 'display-p3',
                                               colorType: 'float16', willReadFrequently: true});
@@ -117,7 +117,7 @@ fn get_context() {
         page.log(),
         "function / function / true / [object CanvasRenderingContext2D] / true / TypeError / \
          300x150 / 20x10 20 / 300 / true / true / null / null / null / TypeError / TypeError / \
-         TypeError / true / true / false"
+         null / true / true / false"
     );
     let settings = page.engine.dom_mut().read(|cx| {
         let canvas = cx
@@ -1532,7 +1532,7 @@ fn offscreen_canvas_basics_prototypes_and_get_context() {
             o.getContext('webgl') === null,
             o.getContext('webgl2') === null,
             o.getContext('webgpu') === null,
-            o.getContext('bitmaprenderer') === null
+            new OffscreenCanvas(2, 2).getContext('bitmaprenderer') instanceof ImageBitmapRenderingContext
         );
         var octx = o.getContext('2d', false);
         log.push(
@@ -1742,4 +1742,174 @@ fn offscreen_canvas_convert_to_blob_and_detached_errors() {
     );
     page.run("log = results;");
     assert_eq!(page.log(), "taint:SecurityError");
+}
+
+#[test]
+fn image_bitmap_transfer_and_bitmap_renderer() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "log.push(
+            error(() => new ImageBitmap()),
+            error(() => new ImageBitmapRenderingContext()),
+            error(() => new OffscreenCanvas(4, 4).transferToImageBitmap()),
+            error(() => { var z = new OffscreenCanvas(0, 4); z.getContext('2d'); z.transferToImageBitmap(); }),
+            error(() => { var z = new OffscreenCanvas(4, 0); z.getContext('2d'); z.transferToImageBitmap(); })
+        );
+        // transferToImageBitmap preserves drawing state & clips, resets origin_clean.
+        var o = new OffscreenCanvas(10, 6);
+        var octx = o.getContext('2d');
+        octx.lineWidth = 5;
+        octx.fillStyle = '#00ff00';
+        octx.fillRect(0, 0, 10, 6);
+        var bmp = o.transferToImageBitmap();
+        log.push(bmp instanceof ImageBitmap, bmp.width, bmp.height, octx.lineWidth);
+        ctx.drawImage(bmp, 0, 0);
+        // Context mutual exclusion & ImageBitmapRenderingContext lifecycle.
+        var hc = document.createElement('canvas');
+        hc.width = 20; hc.height = 20;
+        var br = hc.getContext('bitmaprenderer', { colorSpace: 'ignored', alpha: false });
+        log.push(
+            br instanceof ImageBitmapRenderingContext,
+            br.canvas === hc,
+            hc.getContext('bitmaprenderer') === br,
+            hc.getContext('2d') === null,
+            error(() => br.transferFromImageBitmap())
+        );
+        br.transferFromImageBitmap(bmp);
+        log.push(bmp.width, bmp.height, error(() => br.transferFromImageBitmap(bmp)));
+        log.push(error(() => ctx.drawImage(bmp, 0, 0)), error(() => ctx.createPattern(bmp, 'repeat')));
+        // OffscreenCanvas bitmaprenderer + transferToImageBitmap round-trip.
+        var ob = new OffscreenCanvas(8, 4);
+        var obr = ob.getContext('bitmaprenderer');
+        log.push(obr.canvas === ob, ob.getContext('2d') === null, o.getContext('bitmaprenderer') === null);
+        var bmp2 = o.transferToImageBitmap();
+        obr.transferFromImageBitmap(bmp2);
+        var out = ob.transferToImageBitmap();
+        log.push(out.width, out.height);
+        out.close();
+        log.push(out.width, out.height);
+        // Resize clears transferred bitmap on bitmaprenderer.
+        hc.width = 12;
+        br.transferFromImageBitmap(null);
+        log.push('ok');",
+    );
+    assert_eq!(
+        page.log(),
+        "TypeError / TypeError / InvalidStateError / InvalidStateError / InvalidStateError / \
+         true / 10 / 6 / 5 / \
+         true / true / true / true / TypeError / \
+         0 / 0 / InvalidStateError / \
+         InvalidStateError / InvalidStateError / \
+         true / true / true / \
+         10 / 6 / \
+         0 / 0 / \
+         ok"
+    );
+
+    // Taint propagates through transferToImageBitmap and bitmaprenderer, while
+    // the source OffscreenCanvas becomes origin-clean again after transfer.
+    page.run(
+        "var img = document.createElement('img');
+         img.src = 'https://cross.example/taint-bmp.png';
+         var to = new OffscreenCanvas(4, 4);
+         var toctx = to.getContext('2d');",
+    );
+    image_fetched(
+        &mut page,
+        "https://cross.example/taint-bmp.png",
+        (2, 2),
+        false,
+    );
+    page.run(
+        "var results = [];
+         toctx.drawImage(img, 0, 0);
+         var tbmp = to.transferToImageBitmap();
+         // Source OffscreenCanvas is clean again after transferToImageBitmap.
+         toctx.getImageData(0, 0, 1, 1);
+         var dst = new OffscreenCanvas(4, 4);
+         var dbr = dst.getContext('bitmaprenderer');
+         dbr.transferFromImageBitmap(tbmp);
+         dst.convertToBlob().then(() => {}, e => results.push('br-taint:' + e.name));
+         log = ['clean-src'];",
+    );
+    page.engine.run_due_tasks();
+    assert_eq!(page.log(), "clean-src");
+    page.run("log = results;");
+    assert_eq!(page.log(), "br-taint:SecurityError");
+}
+
+#[test]
+fn create_image_bitmap_validation_and_queue() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "var results = [];
+         var record = (tag, p) => p.then(
+             b => results.push(tag + ':ok:' + b.width + 'x' + b.height),
+             e => results.push(tag + ':' + e.name)
+         );
+         var good = new OffscreenCanvas(4, 3);
+         good.getContext('2d');
+         record('0args', createImageBitmap());
+         record('3args', createImageBitmap(good, 0, 0));
+         record('null', createImageBitmap(null));
+         record('ctx', createImageBitmap(ctx));
+         record('sw0', createImageBitmap(good, 0, 0, 0, 2));
+         record('sh0', createImageBitmap(good, 0, 0, 2, 0));
+         record('hugecrop', createImageBitmap(good, 0, 0, 100000000, 100000000));
+         record('rw0', createImageBitmap(good, { resizeWidth: 0 }));
+         record('rh05', createImageBitmap(good, { resizeHeight: 0.5 }));
+         record('rwneg', createImageBitmap(good, { resizeWidth: -1 }));
+         record('rwnan', createImageBitmap(good, { resizeWidth: NaN }));
+         record('badorient', createImageBitmap(good, { imageOrientation: 'bad' }));
+         record('badpremul', createImageBitmap(good, { premultiplyAlpha: 'bad' }));
+         record('badcs', createImageBitmap(good, { colorSpaceConversion: 'bad' }));
+         record('badqual', createImageBitmap(good, { resizeQuality: 'ultra' }));
+         record('emptyimg', createImageBitmap(new Image()));
+         record('zerooff', createImageBitmap(new OffscreenCanvas(0, 2)));
+         record('bigoff', createImageBitmap(new OffscreenCanvas(1000000, 1000000)));
+         var closedBmp = good.transferToImageBitmap();
+         closedBmp.close();
+         record('closed', createImageBitmap(closedBmp));
+         // Valid queued requests (Blob, ImageData, OffscreenCanvas).
+         record('ok1', createImageBitmap(new Blob([new Uint8Array([1, 2, 3])])));
+         record('fail2', createImageBitmap(new ImageData(2, 2)));
+         record('ok3', createImageBitmap(good, 1, 1, 2, 2, { resizeWidth: 8, resizeQuality: 'high', premultiplyAlpha: 'none', imageOrientation: 'flipY' }));",
+    );
+    let jobs = page.engine.dom_mut().take_image_bitmap_jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].options.crop, Some([1, 1, 2, 2]));
+    assert_eq!(jobs[2].options.resize_width, Some(8));
+    assert_eq!(
+        jobs[2].options.resize_quality,
+        canvas::bitmap::ResizeQuality::High
+    );
+    assert_eq!(
+        jobs[2].options.premultiply_alpha,
+        canvas::bitmap::PremultiplyAlpha::None
+    );
+    assert_eq!(
+        jobs[2].options.image_orientation,
+        canvas::bitmap::ImageOrientation::FlipY
+    );
+    let data_ok = canvas::bitmap::ImageBitmapData::blank((5, 7), [0, 255, 0, 255], true).unwrap();
+    let data_ok3 = canvas::bitmap::ImageBitmapData::blank((8, 8), [0, 0, 255, 255], true).unwrap();
+    page.engine.dom_mut().mutate(|cx| {
+        cx.image_bitmap_ready(jobs[0].id, Some(data_ok));
+        cx.image_bitmap_ready(jobs[1].id, None);
+        cx.image_bitmap_ready(jobs[2].id, Some(data_ok3));
+        cx.image_bitmap_ready(999, None);
+    });
+    assert!(page.engine.run_due_tasks());
+    page.run("log = results;");
+    assert_eq!(
+        page.log(),
+        "0args:TypeError / 3args:TypeError / null:TypeError / ctx:TypeError / \
+         sw0:RangeError / sh0:RangeError / hugecrop:InvalidStateError / \
+         rw0:InvalidStateError / rh05:InvalidStateError / rwneg:TypeError / rwnan:TypeError / \
+         badorient:TypeError / badpremul:TypeError / badcs:TypeError / badqual:TypeError / \
+         emptyimg:InvalidStateError / zerooff:InvalidStateError / bigoff:InvalidStateError / \
+         closed:InvalidStateError / ok1:ok:5x7 / fail2:InvalidStateError / ok3:ok:8x8"
+    );
 }

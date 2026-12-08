@@ -44,23 +44,94 @@ pub fn image_size(bytes: &[u8]) -> Option<Size> {
     .flatten()
 }
 
-/// `bytes` decoded; `None` if they aren't an image read here, are broken,
-/// or the decoder panicked on them.
-pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
+/// Resampling filter for [`resize_rgba8`], corresponding to HTML
+/// `ResizeQuality` (`image::imageops::FilterType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeFilter {
+    Nearest,
+    Low,
+    Medium,
+    High,
+}
+
+/// Decodes `bytes` to tightly packed **unpremultiplied** RGBA8 pixels, applying
+/// embedded EXIF orientation only when `apply_exif` is `true`
+/// (`ImageBitmapOptions.imageOrientation`). Returns `None` on unsupported or
+/// invalid images, headers past `MAX_PIXELS`, or decoder panics.
+pub fn decode_rgba8(bytes: &[u8], apply_exif: bool) -> Option<(Size, Vec<u8>)> {
     std::panic::catch_unwind(|| {
         let mut decoder = decoder(bytes)?;
         stored_size(&decoder)?;
-        let orientation = orientation(&mut decoder);
+        let orientation = if apply_exif {
+            orientation(&mut decoder)
+        } else {
+            Orientation::NoTransforms
+        };
         let mut image = DynamicImage::from_decoder(decoder).ok()?;
-        image.apply_orientation(orientation);
+        if apply_exif {
+            image.apply_orientation(orientation);
+        }
         let image = image.into_rgba8();
         let size = Size::new(image.width(), image.height());
-        let mut pixels = image.into_raw();
-        premultiply(&mut pixels);
-        Some(Decoded { size, pixels })
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        Some((size, image.into_raw()))
     })
     .ok()
     .flatten()
+}
+
+/// Resizes tightly packed RGBA8 `pixels` from `src` to `dst` using `filter`.
+/// When `clamp_premultiplied` is `true`, clamps `r, g, b <= a` after cubic /
+/// Lanczos filters so overshoot cannot break premultiplied RGBA invariants.
+pub fn resize_rgba8(
+    pixels: Vec<u8>,
+    src: Size,
+    dst: Size,
+    filter: ResizeFilter,
+    clamp_premultiplied: bool,
+) -> Option<Vec<u8>> {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+        return None;
+    }
+    let dst_pixels = u64::from(dst.width).checked_mul(u64::from(dst.height))?;
+    if dst_pixels > MAX_PIXELS {
+        return None;
+    }
+    dst.checked_byte_size()?;
+    if src == dst {
+        return (pixels.len() == src.checked_byte_size()?).then_some(pixels);
+    }
+    let filter_type = match filter {
+        ResizeFilter::Nearest => image::imageops::FilterType::Nearest,
+        ResizeFilter::Low => image::imageops::FilterType::Triangle,
+        ResizeFilter::Medium => image::imageops::FilterType::CatmullRom,
+        ResizeFilter::High => image::imageops::FilterType::Lanczos3,
+    };
+    let mut out = std::panic::catch_unwind(move || {
+        let buffer = image::RgbaImage::from_raw(src.width, src.height, pixels)?;
+        Some(image::imageops::resize(&buffer, dst.width, dst.height, filter_type).into_raw())
+    })
+    .ok()
+    .flatten()?;
+    if clamp_premultiplied && matches!(filter, ResizeFilter::Medium | ResizeFilter::High) {
+        for pixel in out.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3];
+            pixel[0] = pixel[0].min(alpha);
+            pixel[1] = pixel[1].min(alpha);
+            pixel[2] = pixel[2].min(alpha);
+        }
+    }
+    Some(out)
+}
+
+/// `bytes` decoded; `None` if they aren't an image read here, are broken,
+/// or the decoder panicked on them.
+pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
+    let (size, mut pixels) = decode_rgba8(bytes, true)?;
+    premultiply(&mut pixels);
+    Some(Decoded { size, pixels })
 }
 
 /// The decoder for `bytes`' format, their header read.
@@ -411,5 +482,123 @@ pub(crate) mod tests {
         // An image of no pixels isn't one either: the decoders say so.
         assert_eq!(image_size(&claiming(JPEG, 0, 30)), None);
         assert_eq!(image_size(&bmp(0, 30, [0, 0, 0])), None);
+    }
+
+    #[test]
+    fn decode_rgba8_can_skip_exif_and_keeps_unpremultiplied_alpha() {
+        let png = png_of(1, 1, &[200, 100, 50, 128]);
+        let (size, raw) = decode_rgba8(&png, true).unwrap();
+        assert_eq!(size, Size::new(1, 1));
+        assert_eq!(raw, vec![200, 100, 50, 128]);
+
+        let rotated = with_orientation(JPEG, 6);
+        let (applied, _) = decode_rgba8(&rotated, true).unwrap();
+        let (ignored, _) = decode_rgba8(&rotated, false).unwrap();
+        assert_eq!((applied.width, applied.height), (30, 40));
+        assert_eq!((ignored.width, ignored.height), (40, 30));
+    }
+
+    #[test]
+    fn resize_rgba8_supports_four_filters_and_clamps_premultiplied_overshoot() {
+        // High-contrast 4x1 premultiplied row triggers ringing/overshoot with Lanczos3.
+        let src = vec![
+            0, 0, 0, 0, // transparent
+            255, 0, 0, 255, // opaque red
+            255, 0, 0, 255, // opaque red
+            0, 0, 0, 0, // transparent
+        ];
+        let nearest = resize_rgba8(
+            src.clone(),
+            Size::new(4, 1),
+            Size::new(12, 1),
+            ResizeFilter::Nearest,
+            true,
+        )
+        .unwrap();
+        let low = resize_rgba8(
+            src.clone(),
+            Size::new(4, 1),
+            Size::new(12, 1),
+            ResizeFilter::Low,
+            true,
+        )
+        .unwrap();
+        let medium = resize_rgba8(
+            src.clone(),
+            Size::new(4, 1),
+            Size::new(12, 1),
+            ResizeFilter::Medium,
+            true,
+        )
+        .unwrap();
+        let high = resize_rgba8(
+            src,
+            Size::new(4, 1),
+            Size::new(12, 1),
+            ResizeFilter::High,
+            true,
+        )
+        .unwrap();
+        assert_ne!(nearest, low);
+        assert_ne!(nearest, medium);
+        assert_ne!(nearest, high);
+        for buf in [&medium, &high] {
+            for px in buf.as_chunks::<4>().0 {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+            }
+        }
+        // Flat semi-transparent alpha with sharp RGB step: cubic/Lanczos rings
+        // R above alpha=100 unless premultiplied clamping runs.
+        let ringing = vec![
+            0, 0, 0, 100, // semi-transparent black
+            100, 0, 0, 100, // semi-transparent red
+            100, 0, 0, 100, // semi-transparent red
+            0, 0, 0, 100, // semi-transparent black
+        ];
+        for filter in [ResizeFilter::Medium, ResizeFilter::High] {
+            let clamped = resize_rgba8(
+                ringing.clone(),
+                Size::new(4, 1),
+                Size::new(16, 1),
+                filter,
+                true,
+            )
+            .unwrap();
+            for px in clamped.as_chunks::<4>().0 {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+            }
+        }
+        let unclamped = resize_rgba8(
+            ringing,
+            Size::new(4, 1),
+            Size::new(16, 1),
+            ResizeFilter::High,
+            false,
+        )
+        .unwrap();
+        assert!(
+            unclamped.as_chunks::<4>().0.iter().any(|px| px[0] > px[3]),
+            "fixture must trigger Lanczos3 overshoot when clamp_premultiplied=false: {unclamped:?}"
+        );
+        assert!(
+            resize_rgba8(
+                vec![0; 4],
+                Size::new(1, 1),
+                Size::new(0, 1),
+                ResizeFilter::Low,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            resize_rgba8(
+                vec![0; 4],
+                Size::new(1, 1),
+                Size::new(30_000, 30_000),
+                ResizeFilter::Low,
+                true
+            )
+            .is_none()
+        );
     }
 }

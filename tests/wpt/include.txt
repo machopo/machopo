@@ -904,8 +904,8 @@ webmessaging/postMessage_solidus_sorigin.htm
 # without workers, another origin or the `close` event; the structured
 # clone batteries over `structuredClone()`, a channel and a window (what
 # fails is platform objects machopo can't clone: `Blob`, `File`,
-# `ImageData`...); the transfer list's errors (what fails is `ImageBitmap`,
-# which machopo doesn't have, and transferring `OffscreenCanvas`). Left out:
+# `ImageData`...); the transfer list's errors (what fails is transferring
+# `ImageBitmap` and `OffscreenCanvas`). Left out:
 # `postMessage_MessagePorts_sorigin.htm`, which posts to the
 # `contentWindow` it read before the iframe loaded (no `WindowProxy`).
 webmessaging/message-channels/basics.any.js
@@ -2328,17 +2328,42 @@ html/canvas/element/the-canvas-state/
 html/canvas/element/transformations/
 html/semantics/embedded-content/the-canvas-element/
 
-# OffscreenCanvas 2D: the context, host sizing, conformance, rects, state,
-# transforms and constructor tests (Window and worker). Other offscreen
-# subdirectories wait on `ImageBitmap`, `FontFace` or transfer.
+# OffscreenCanvas 2D: the context, host sizing, conformance, rects, shadows,
+# state, transforms and constructor tests (Window and worker). Other offscreen
+# subdirectories still contain tests awaiting `FontFace`, `filter`, `DOMMatrix`,
+# `float16`, SVG `<img>` drawing, or worker transfer.
 html/canvas/offscreen/canvas-context/
 html/canvas/offscreen/canvas-host/
 html/canvas/offscreen/conformance-requirements/
 html/canvas/offscreen/drawing-rectangles-to-the-canvas/
+html/canvas/offscreen/shadows/
 html/canvas/offscreen/the-canvas-state/
 html/canvas/offscreen/transformations/
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.worker.js
+
+# `createImageBitmap()` and `ImageBitmapRenderingContext`: the files that run
+# without `XMLHttpRequest`, `<video>`, SVG `<img>`, `structuredClone`/transfer,
+# or `transferControlToOffscreen()`.
+html/canvas/element/manual/imagebitmap/createImageBitmap-blob-invalidtype.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-bounds.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-drawImage-closed.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation_none.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-premultiplyAlpha.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-sizeOverflow.html
+imagebitmap-renderingcontext/bitmaprenderer-as-imagesource.html
+imagebitmap-renderingcontext/context-creation-offscreen-with-alpha.html
+imagebitmap-renderingcontext/context-creation-offscreen.html
+imagebitmap-renderingcontext/context-creation-with-alpha.html
+imagebitmap-renderingcontext/context-creation.html
+imagebitmap-renderingcontext/context-preserves-canvas.html
+imagebitmap-renderingcontext/toBlob-origin-clean-offscreen.sub.html
+imagebitmap-renderingcontext/transferFromImageBitmap-ToBlob-offscreen.html
+imagebitmap-renderingcontext/transferFromImageBitmap-TransferToImageBitmap-offscreen.html
+imagebitmap-renderingcontext/transferFromImageBitmap-detached.html
+imagebitmap-renderingcontext/transferFromImageBitmap-null-offscreen.html
+imagebitmap-renderingcontext/transferFromImageBitmap-null.html
 
 # ===== Reftests =====
 

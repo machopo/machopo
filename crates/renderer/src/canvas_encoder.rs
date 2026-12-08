@@ -1,18 +1,23 @@
-//! The thread canvases' `toBlob` and `OffscreenCanvas.convertToBlob` files are
-//! encoded on, off the main and worker threads: one lazy thread shared across
-//! the renderer process (Blink's `CanvasAsyncBlobCreator` encodes PNG in main
-//! thread idle tasks and JPEG/worker calls on `worker_pool`). Callers capture
-//! an immutable bitmap snapshot synchronously; a snapshot the canvas raster
-//! thread fills in later is waited for here, never on the caller's thread.
-//! Finished bytes are posted back to the requesting thread (`MainThreadTask::
-//! CanvasEncoded` or `WorkerTask::CanvasEncoded`).
+//! Shared background thread for canvas encoding (`toBlob`,
+//! `OffscreenCanvas.convertToBlob`) and `createImageBitmap()` decoding /
+//! cropping / resizing: one lazy thread shared across the renderer process
+//! (keeping FIFO ordering for `toBlob` callbacks while staying isolated from
+//! `style::StylePool` so blocking `wait_ready()` calls and large image decodes
+//! never stall main-thread parallel style recalc). Callers capture immutable
+//! snapshots synchronously; pending `CanvasRaster` snapshots are waited on
+//! here, never on the caller's thread. Finished results are posted back to the
+//! requesting thread (`MainThreadTask` or `WorkerTask`).
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
+use canvas::bitmap::{
+    ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, ImageOrientation, ResizeQuality,
+    convert_alpha_in_place, crop_and_convert, flip_y_in_place, target_resize_dimensions,
+};
 use canvas::export::{ExportBitmap, ImageEncoding};
-use dom::CanvasEncode;
+use dom::{CanvasEncode, ImageBitmapJob};
 
 use crate::task_queue::MainThreadScheduler;
 use crate::worker_thread::{WorkerScheduler, WorkerTask, post_task};
@@ -23,7 +28,7 @@ enum EncodeTarget {
 }
 
 impl EncodeTarget {
-    fn deliver(self, id: u64, file: Option<Vec<u8>>) {
+    fn deliver_encoded(self, id: u64, file: Option<Vec<u8>>) {
         match self {
             Self::Main(to_main) => to_main.post_canvas_encoded(id, file),
             Self::Worker(to_worker) => {
@@ -33,21 +38,46 @@ impl EncodeTarget {
             }
         }
     }
+
+    fn deliver_bitmap(self, id: u64, bitmap: Option<Box<ImageBitmapData>>) {
+        match self {
+            Self::Main(to_main) => to_main.post_image_bitmap_ready(id, bitmap),
+            Self::Worker(to_worker) => {
+                if let Some(tasks) = to_worker.upgrade() {
+                    post_task(&tasks, WorkerTask::ImageBitmapReady { id, bitmap });
+                }
+            }
+        }
+    }
 }
 
-struct EncodeJob {
-    encode: CanvasEncode,
+enum CodecWork {
+    Encode(CanvasEncode),
+    DecodeBitmap(ImageBitmapJob),
+}
+
+struct CodecJob {
+    work: CodecWork,
     target: EncodeTarget,
 }
 
-/// The process-wide lazy encoder thread shared by the main thread and workers.
+impl CodecJob {
+    fn fail(self) {
+        match self.work {
+            CodecWork::Encode(encode) => self.target.deliver_encoded(encode.id, None),
+            CodecWork::DecodeBitmap(job) => self.target.deliver_bitmap(job.id, None),
+        }
+    }
+}
+
+/// The process-wide lazy encoder/decoder thread shared by the main thread and workers.
 pub(crate) struct CanvasEncoder {
     to_main: Arc<MainThreadScheduler>,
     thread: Mutex<Option<EncoderThread>>,
 }
 
 struct EncoderThread {
-    sender: Option<mpsc::Sender<EncodeJob>>,
+    sender: Option<mpsc::Sender<CodecJob>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -62,17 +92,40 @@ impl CanvasEncoder {
     /// Sends `encode` on behalf of the main thread (`toBlob` or main-thread
     /// `OffscreenCanvas.convertToBlob`).
     pub(crate) fn send(&self, encode: CanvasEncode) {
-        self.send_to(encode, EncodeTarget::Main(self.to_main.clone()));
+        self.send_work(
+            CodecWork::Encode(encode),
+            EncodeTarget::Main(self.to_main.clone()),
+        );
     }
 
     /// Sends `encode` on behalf of a worker thread (`convertToBlob`), posting
     /// the result back to `to_worker` if it is still alive.
     pub(crate) fn send_to_worker(&self, encode: CanvasEncode, to_worker: Weak<WorkerScheduler>) {
-        self.send_to(encode, EncodeTarget::Worker(to_worker));
+        self.send_work(CodecWork::Encode(encode), EncodeTarget::Worker(to_worker));
     }
 
-    fn send_to(&self, encode: CanvasEncode, target: EncodeTarget) {
-        let job = EncodeJob { encode, target };
+    /// Sends a `createImageBitmap()` job on behalf of the main thread.
+    pub(crate) fn send_bitmap(&self, job: ImageBitmapJob) {
+        self.send_work(
+            CodecWork::DecodeBitmap(job),
+            EncodeTarget::Main(self.to_main.clone()),
+        );
+    }
+
+    /// Sends a `createImageBitmap()` job on behalf of a worker thread.
+    pub(crate) fn send_bitmap_to_worker(
+        &self,
+        job: ImageBitmapJob,
+        to_worker: Weak<WorkerScheduler>,
+    ) {
+        self.send_work(
+            CodecWork::DecodeBitmap(job),
+            EncodeTarget::Worker(to_worker),
+        );
+    }
+
+    fn send_work(&self, work: CodecWork, target: EncodeTarget) {
+        let job = CodecJob { work, target };
         let sent = {
             let mut guard = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
             match ensure_thread(&mut guard) {
@@ -81,12 +134,12 @@ impl CanvasEncoder {
             }
         };
         if let Err(job) = sent {
-            job.target.deliver(job.encode.id, None);
+            job.fail();
         }
     }
 }
 
-fn ensure_thread(slot: &mut Option<EncoderThread>) -> Option<&mpsc::Sender<EncodeJob>> {
+fn ensure_thread(slot: &mut Option<EncoderThread>) -> Option<&mpsc::Sender<CodecJob>> {
     if slot.is_none() {
         let (sender, receiver) = mpsc::channel();
         let handle = std::thread::Builder::new()
@@ -124,17 +177,143 @@ impl Drop for CanvasEncoder {
     }
 }
 
-fn run(receiver: &Receiver<EncodeJob>) {
+fn run(receiver: &Receiver<CodecJob>) {
     while let Ok(job) = receiver.recv() {
-        let _span = trace_event::trace_event!("CanvasEncoder::encode", id = job.encode.id);
-        let file = job
-            .encode
-            .bitmap
-            .as_ref()
-            .and_then(|bitmap| encode_bitmap(bitmap, job.encode.encoding));
-        // Dropped if the requesting thread is shutting down.
-        job.target.deliver(job.encode.id, file);
+        match job.work {
+            CodecWork::Encode(encode) => {
+                let _span = trace_event::trace_event!("CanvasEncoder::encode", id = encode.id);
+                let file = encode
+                    .bitmap
+                    .as_ref()
+                    .and_then(|bitmap| encode_bitmap(bitmap, encode.encoding));
+                // Dropped if the requesting thread is shutting down.
+                job.target.deliver_encoded(encode.id, file);
+            }
+            CodecWork::DecodeBitmap(request) => {
+                let _span =
+                    trace_event::trace_event!("CanvasEncoder::image_bitmap", id = request.id);
+                let bitmap = build_image_bitmap(request.source, request.options).map(Box::new);
+                job.target.deliver_bitmap(request.id, bitmap);
+            }
+        }
     }
+}
+
+/// Decodes, orients, crops, resizes, and converts alpha for a
+/// `createImageBitmap()` request (`None` on invalid/corrupt image, oversized
+/// output, allocation failure, or abandoned pending snapshot).
+pub(crate) fn build_image_bitmap(
+    source: ImageBitmapSourceData,
+    options: ImageBitmapOptions,
+) -> Option<ImageBitmapData> {
+    let want_premultiplied = options.wants_premultiplied();
+    let apply_exif = options.applies_exif_orientation();
+
+    let (origin_clean, cur_size, mut pixels) = match source {
+        ImageBitmapSourceData::Pixels {
+            data,
+            size,
+            premultiplied,
+            origin_clean,
+        } => {
+            if !data.wait_ready() {
+                return None;
+            }
+            if options.crop.is_none()
+                && options.resize_width.is_none()
+                && options.resize_height.is_none()
+                && options.image_orientation != ImageOrientation::FlipY
+                && premultiplied == want_premultiplied
+            {
+                if !canvas::is_valid_bitmap_size(size)
+                    || data.as_bytes().len() != canvas::pixels::pixel_bytes(size.0, size.1)?
+                {
+                    return None;
+                }
+                return Some(ImageBitmapData::new(
+                    size,
+                    data,
+                    want_premultiplied,
+                    origin_clean,
+                ));
+            }
+            let (out_size, out) = crop_and_convert(
+                size,
+                Some(data.as_bytes()),
+                [0; 4],
+                premultiplied,
+                options.crop,
+                want_premultiplied,
+            )?;
+            (origin_clean, out_size, out)
+        }
+        ImageBitmapSourceData::Encoded {
+            bytes,
+            origin_clean,
+        } => {
+            let (decoded_size, mut raw) =
+                raster::decode_rgba8(bytes.as_ref().as_ref(), apply_exif)?;
+            let src_size = (decoded_size.width, decoded_size.height);
+            if options.crop.is_none() {
+                if !canvas::is_valid_bitmap_size(src_size) {
+                    return None;
+                }
+                convert_alpha_in_place(&mut raw, false, want_premultiplied);
+                (origin_clean, src_size, raw)
+            } else {
+                let (out_size, out) = crop_and_convert(
+                    src_size,
+                    Some(&raw),
+                    [0; 4],
+                    false,
+                    options.crop,
+                    want_premultiplied,
+                )?;
+                (origin_clean, out_size, out)
+            }
+        }
+        ImageBitmapSourceData::Blank {
+            size,
+            background,
+            origin_clean,
+        } => {
+            let (out_size, out) = crop_and_convert(
+                size,
+                None,
+                background,
+                true,
+                options.crop,
+                want_premultiplied,
+            )?;
+            (origin_clean, out_size, out)
+        }
+    };
+
+    let dst_size = target_resize_dimensions(cur_size, options.resize_width, options.resize_height)?;
+    if dst_size != cur_size {
+        let filter = match options.resize_quality {
+            ResizeQuality::Pixelated => raster::ResizeFilter::Nearest,
+            ResizeQuality::Low => raster::ResizeFilter::Low,
+            ResizeQuality::Medium => raster::ResizeFilter::Medium,
+            ResizeQuality::High => raster::ResizeFilter::High,
+        };
+        pixels = raster::resize_rgba8(
+            pixels,
+            gfx::Size::new(cur_size.0, cur_size.1),
+            gfx::Size::new(dst_size.0, dst_size.1),
+            filter,
+            want_premultiplied,
+        )?;
+    }
+    if options.image_orientation == ImageOrientation::FlipY {
+        flip_y_in_place(&mut pixels, dst_size);
+    }
+    Some(ImageBitmapData::new(
+        dst_size,
+        gfx::ImageData::decoded(gfx::Size::new(dst_size.0, dst_size.1), pixels),
+        want_premultiplied,
+        origin_clean,
+    ))
 }
 
 /// `bitmap` as a file of `encoding`, its pixels waited for (Blink's

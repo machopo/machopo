@@ -282,6 +282,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 crate::image::run_image_task(host, &element, action);
             }
             (ElementTaskKind::CanvasBlob(id), _) => crate::canvas::run_blob_task(host, id),
+            (ElementTaskKind::ImageBitmap(id), _) => crate::canvas::run_image_bitmap_task(host, id),
             (ElementTaskKind::Script, Some(element)) => {
                 crate::script::run_script_task(host, &element);
             }

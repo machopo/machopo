@@ -166,6 +166,39 @@ fn detached_offscreen_canvas_error_ordering_and_sources() {
         method(&mut dom, &detached, "OffscreenCanvas", "convertToBlob", &[]),
         ExceptionName::InvalidState,
     );
+    assert_dom_error(
+        method(
+            &mut dom,
+            &detached,
+            "OffscreenCanvas",
+            "transferToImageBitmap",
+            &[],
+        ),
+        ExceptionName::InvalidState,
+    );
+    assert_dom_error(
+        method(
+            &mut dom,
+            &detached,
+            "OffscreenCanvas",
+            "getContext",
+            &[Arg::Str("bitmaprenderer")],
+        ),
+        ExceptionName::InvalidState,
+    );
+    // `createImageBitmap(detached)` rejects with `InvalidStateError`.
+    let window = dom.1.current_window.borrow().as_ref().unwrap().clone();
+    let window_obj = dom.read(|cx| Rc::new(cx.root_object(ObjectRef::Window(window.get(cx.gc)))));
+    assert_dom_error(
+        method(
+            &mut dom,
+            &window_obj,
+            "Window",
+            "createImageBitmap",
+            &[Arg::Object(detached.clone())],
+        ),
+        ExceptionName::InvalidState,
+    );
     let draw_msg = assert_dom_error(
         method(
             &mut dom,

@@ -16,6 +16,7 @@
         reason = "tests"
     )
 )]
+pub mod bitmap;
 pub mod context;
 pub mod export;
 pub mod image;
@@ -350,6 +351,19 @@ impl CanvasData {
             drawn_here,
             ..Self::new(size)
         };
+    }
+
+    /// Clears only the backing bitmap and recorded ops while preserving the
+    /// drawing state stack, current path, and raster placement (`drawn_here` /
+    /// `readbacks`), resetting `origin_clean` to `true` (HTML's
+    /// `OffscreenCanvas.transferToImageBitmap()`).
+    pub fn clear_bitmap(&mut self) {
+        self.ops.clear();
+        self.matrix = None;
+        self.pixels = None;
+        self.resource = None;
+        self.snapshot = None;
+        self.origin_clean = true;
     }
 
     /// Whether the bitmap can have pixels (`is_valid_bitmap_size`). A

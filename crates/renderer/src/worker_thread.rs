@@ -238,6 +238,12 @@ pub(crate) enum WorkerTask {
     /// From the shared `CanvasEncoder` thread: encoded bytes for a worker's
     /// `OffscreenCanvas.convertToBlob()` call (`None` on encoding failure).
     CanvasEncoded { id: u64, file: Option<Vec<u8>> },
+    /// From the shared `CanvasEncoder` thread: finished `createImageBitmap()`
+    /// job `id` (`None` on decode/resize failure).
+    ImageBitmapReady {
+        id: u64,
+        bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
+    },
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
@@ -253,6 +259,7 @@ impl WorkerTask {
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
+            | Self::ImageBitmapReady { .. }
             | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
                 WorkerQueue::LowPriorityPlatform
@@ -1661,6 +1668,9 @@ fn run_worker_loop(
         for encode in engine.take_canvas_encodes() {
             canvas_encoder.send_to_worker(encode, Arc::downgrade(tasks));
         }
+        for job in engine.take_image_bitmap_jobs() {
+            canvas_encoder.send_bitmap_to_worker(job, Arc::downgrade(tasks));
+        }
         let wanted = |queue| ran || queue != WorkerQueue::Owner;
         // A task of the DOM's due a while ago with nothing in the scheduler
         // for it never runs (its token was lost), and nothing else says
@@ -1684,6 +1694,9 @@ fn run_worker_loop(
             // Each a task of the DOM's, numbered now (a token each).
             WorkerTask::PortMessages => engine.port_messages_arrived(),
             WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
+            WorkerTask::ImageBitmapReady { id, bitmap } => {
+                engine.image_bitmap_ready(id, bitmap.map(|b| *b));
+            }
             WorkerTask::PlatformTasks(priority) => {
                 platform_posted.of(priority).store(false, Ordering::Release);
                 engine.run_platform_tasks(priority);

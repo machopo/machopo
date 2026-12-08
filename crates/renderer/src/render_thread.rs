@@ -1217,6 +1217,10 @@ impl RenderThread {
                 self.canvas_encoded(id, file);
                 true
             }
+            MainThreadTask::ImageBitmapReady { id, bitmap } => {
+                self.image_bitmap_ready(id, bitmap.map(|b| *b));
+                true
+            }
             MainThreadTask::FetchFailed { local_root, fetch } => {
                 if let Some(mut active) = self.active_root(local_root) {
                     active.fetch_went_nowhere(fetch);

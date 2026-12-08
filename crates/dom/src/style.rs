@@ -487,6 +487,8 @@ pub struct ElementData {
     pub(crate) resize_observations: Member<HeapVector<crate::resize::ResizeObservation>>,
     /// A `<canvas>`'s 2D context, from `getContext("2d")` (`canvas`).
     pub(crate) canvas_context: Member<crate::CanvasRenderingContext2d>,
+    /// A `<canvas>`'s bitmaprenderer context, from `getContext("bitmaprenderer")` (`canvas`).
+    pub(crate) bitmap_renderer: Member<crate::ImageBitmapRenderingContext>,
     /// Its listeners and observers', made at the first.
     pub(crate) rare: Member<NodeRareData>,
     /// Its classes; none without any.
@@ -567,6 +569,7 @@ impl<'gc> Cx<'_, 'gc> {
                 intersections: None,
                 resize_observations: None,
                 canvas_context: None,
+                bitmap_renderer: None,
                 script: None,
                 sheet: None,
                 rare: None,

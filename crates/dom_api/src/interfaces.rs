@@ -14,22 +14,23 @@ use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
-    AttributeQualifiedName, BlobCallback, BlobParts, BodyMember, ByteString, CanvasImageSource,
-    CanvasStyleValue, CloneValue, Cloned, ConfidenceObject, CustomElementConstructor,
-    CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
-    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU64, EntryDetail, ErrorEventObject,
-    EventHandler, EventOrUndefined, FileObject, FileReaderObject, FilledView, FocusEventObject,
-    FormControlsCollectionObject, FrameRequestCallback, FrozenArray, FrozenStrings,
-    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
-    Hidden, IdleRequestCallback, InputEventObject, IntersectionObserverCallback,
-    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
-    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
-    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
-    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
-    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
-    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
-    NodesOrStrings, NullableBody, NullableElementOrLong, NullableU32, NumberIfNumber, Numbers,
-    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContextId,
+    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember, ByteString,
+    CanvasImageSource, CanvasStyleValue, CloneValue, Cloned, ConfidenceObject,
+    CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
+    ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
+    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FileObject, FileReaderObject,
+    FilledView, FocusEventObject, FormControlsCollectionObject, FrameRequestCallback, FrozenArray,
+    FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
+    HeadersMember, Hidden, IdleRequestCallback, ImageBitmapSource, InputEventObject,
+    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
+    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
+    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
+    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
+    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
+    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
+    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    NullableU32, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
+    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
     OptionOrOptGroup, OptionalClampedI64, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingPromise,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
@@ -38,12 +39,12 @@ use crate::typed::{
     ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
     PromiseOfArrayBuffer, PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
     PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderResult,
-    Records, RelatedTarget, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
-    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler, TransitionEventObject,
-    U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
-    WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback, Rest,
+    RoundRectRadii, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember,
+    SignalObject, Slottables, StaticRangeInitArg, StorageAreaObject, StorageEventObject,
+    StringOrNumber, StringPairs, Strings, TargetObject, TextEventObject, TimelineArg, TimerHandler,
+    TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
+    ViewObject, WakeLockSentinelObject, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -312,6 +313,20 @@ crate::declare! {
         attribute crossOriginIsolated: bool, get = window_or_worker_global_scope::worker_cross_origin_isolated;
         #[front]
         method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::worker_fetch;
+        #[front]
+        method createImageBitmap(
+            image: ImageBitmapSource,
+            options?: ImageBitmapOptions,
+        ) -> PendingPromise<ImageBitmap> = canvas::worker_create_image_bitmap;
+        #[front]
+        method createImageBitmap(
+            image: ImageBitmapSource,
+            sx: i32,
+            sy: i32,
+            sw: i32,
+            sh: i32,
+            options?: ImageBitmapOptions,
+        ) -> PendingPromise<ImageBitmap> = canvas::worker_create_image_bitmap_cropped;
         #[calls_script]
         method importScripts(urls?: Strings) = worker::import_scripts;
     }
@@ -1180,6 +1195,20 @@ crate::declare! {
         // Fetch's.
         #[front]
         method fetch(input: RequestInfo, init?: RequestInit) -> PendingPromise<Response> = fetch::fetch;
+        #[front]
+        method createImageBitmap(
+            image: ImageBitmapSource,
+            options?: ImageBitmapOptions,
+        ) -> PendingPromise<ImageBitmap> = canvas::create_image_bitmap;
+        #[front]
+        method createImageBitmap(
+            image: ImageBitmapSource,
+            sx: i32,
+            sy: i32,
+            sw: i32,
+            sh: i32,
+            options?: ImageBitmapOptions,
+        ) -> PendingPromise<ImageBitmap> = canvas::create_image_bitmap_cropped;
         // HTML's window post message steps (`message.rs`).
         #[window]
         #[cross_origin]
@@ -3364,8 +3393,8 @@ crate::declare! {
         attribute height: u32, get = reflect::unsigned::<{ local::HEIGHT }, 150>, set = reflect::set_unsigned::<{ local::HEIGHT }, 150>;
         method getContext(
             contextId: DomString,
-            options?: CanvasRenderingContext2DSettings,
-        ) -> Option<CanvasRenderingContext2D> = canvas::get_context;
+            options?: OffscreenContextOptions,
+        ) -> Option<RenderingContext> = canvas::get_context;
         // WebIDL `USVString`: the URL is ASCII.
         method toDataURL(r#type?: OptionalString, quality?: NumberIfNumber) -> DomString =
             canvas::to_data_url;
@@ -4308,8 +4337,8 @@ crate::declare! {
         ) = canvas::ellipse;
     }
 
-    // HTML's `OffscreenCanvas` (Window and Worker, JS-only): 2D context and
-    // `convertToBlob`; `transferToImageBitmap` and transfer follow separately.
+    // HTML's `OffscreenCanvas` (Window and Worker, JS-only): 2D and
+    // `bitmaprenderer` contexts, `transferToImageBitmap`, and `convertToBlob`.
     #[exposed(Window, Worker)]
     interface OffscreenCanvas : EventTarget [type = OffscreenCanvasObject] {
         #[front]
@@ -4319,7 +4348,8 @@ crate::declare! {
         method getContext(
             contextId: OffscreenRenderingContextId,
             options?: OffscreenContextOptions,
-        ) -> Option<OffscreenCanvasRenderingContext2D> = canvas::offscreen_get_context;
+        ) -> Option<OffscreenRenderingContext> = canvas::offscreen_get_context;
+        method transferToImageBitmap() -> ImageBitmap = canvas::offscreen_transfer_to_image_bitmap;
         #[front]
         method convertToBlob(options?: ImageEncodeOptions) -> PendingPromise<Blob> =
             canvas::convert_to_blob;
@@ -4332,6 +4362,16 @@ crate::declare! {
     dictionary ImageEncodeOptions {
         r#type: String = String::from("image/png"),
         quality: Option<f64> = None,
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary ImageBitmapOptions {
+        colorSpaceConversion: String = String::from("default"),
+        imageOrientation: String = String::from("from-image"),
+        premultiplyAlpha: String = String::from("default"),
+        resizeHeight: Option<EnforcedU32> = None,
+        resizeQuality: String = String::from("low"),
+        resizeWidth: Option<EnforcedU32> = None,
     }
 
     // HTML's `OffscreenCanvasRenderingContext2D`: distinct interface sharing
@@ -4533,6 +4573,25 @@ crate::declare! {
             endAngle: UnrestrictedDouble,
             counterclockwise?: bool,
         ) = canvas::ellipse;
+    }
+
+    // HTML's `ImageBitmap` (Window and Worker, JS-only): immutable decoded
+    // RGBA8 pixels ready for `drawImage`, `createPattern`, `createImageBitmap`,
+    // and `ImageBitmapRenderingContext.transferFromImageBitmap`.
+    #[exposed(Window, Worker)]
+    interface ImageBitmap [type = dom::ImageBitmap] {
+        attribute width: u32, get = canvas::image_bitmap_width;
+        attribute height: u32, get = canvas::image_bitmap_height;
+        method close() = canvas::image_bitmap_close;
+    }
+
+    // HTML's `ImageBitmapRenderingContext` (Window and Worker, JS-only):
+    // lightweight canvas context displaying transferred `ImageBitmap` frames.
+    #[exposed(Window, Worker)]
+    interface ImageBitmapRenderingContext [type = dom::ImageBitmapRenderingContext] {
+        attribute canvas: BitmapRendererOwner, get = canvas::bitmap_renderer_canvas;
+        method transferFromImageBitmap(bitmap: NullableImageBitmap) =
+            canvas::bitmap_renderer_transfer_from_image_bitmap;
     }
 
     // `colorStop`'s offset a (finite) `double`.
