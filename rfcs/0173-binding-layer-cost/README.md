@@ -1,15 +1,17 @@
 # RFC 0173：binding 那一層剩下的成本
 
 - 開始日期：2026-12-08
-- 狀態：🚧 已排程：2026-12-08
+- 狀態：❌ 否決：2026-12-08（量過：這一層現在沒有值得做的；第 1 段做完、量過之後不留）
 - 細節：`details.md`（開始前的取樣、三家的逐項比較）
-- 進度：`progress.md`
+- 進度：`progress.md`（第 1 段試過的做法和量到的數字）
 
 ## 摘要
 
 JS 呼叫 DOM 的那一層（callback 的外殼、參數和回傳值的轉換、wrapper 的查找和建立）在 Speedometer 上是沒有 PGO 的 Chromium 的 1.16 倍（5 個 iteration 的樣本 879 對 760），不是各類的表上「bindings」那一列看起來的 3.5 倍：那一列只算 Rust 那一半，Blink 的 callback 呼叫的 V8 算在另一列，兩列要合起來比。差距分散在 186 個函式裡，沒有一個大的熱點；建 wrapper、字串、呼叫 script 三組已經比沒有 PGO 的 Chromium 少。
 
-這份照量到的大小，分段拿掉找得到的、可以不做的工：先做 indexed getter 的那條路（`HTMLCollection[i]`）和成員的 callback 進出時存的暫存器；overload 的分派、字串快取的回收、constructor 的 dictionary 三段等前兩段量完再決定做不做。五段找得到的合計約 60 到 95 個樣本（每個 iteration 2.5 到 4 ms，Speedometer 合計的 0.3% 到 0.5%）。到目標（沒有 PGO 的 Blink 的 0.77 倍，約 585 個樣本）要少 294 個；剩下的是兩邊都付給 V8 的工（替新的 wrapper 配一格指標表、複製 boilerplate、字串轉換），這份不碰。
+這份原本要照量到的大小，分段拿掉找得到的、可以不做的工：indexed getter 的那條路（`HTMLCollection[i]`）、成員的 callback 進出時存的暫存器，其次是 overload 的分派、字串快取的回收、constructor 的 dictionary。五段找得到的合計估約 60 到 95 個樣本（每個 iteration 2.5 到 4 ms，Speedometer 合計的 0.3% 到 0.5%）；到目標（沒有 PGO 的 Blink 的 0.77 倍，約 585 個樣本）要少 294 個，剩下的是兩邊都付給 V8 的工（替新的 wrapper 配一格指標表、複製 boilerplate、字串轉換）。
+
+**否決（2026-12-08，決定 3）**：第 1 段做完、量過，每個第一次拿到的節點少約 125 條指令，但 TodoMVC-jQuery 的取樣上量不出來，而步驟變複雜（判斷排到複製之後、多一種白複製的情況、沒有 window 的 realm 要另外跳出），不留。第 2 段看過機器碼，不改 `elise` 做不了。第 3 到 5 段比第 1 段還小。結論是這一層現在沒有值得做的；取樣、三家的對照和試過的做法留在這裡，之後有人想走同一條路時先看。程式沒有任何改動留下。
 
 ## 動機
 
@@ -62,17 +64,31 @@ JS 呼叫 DOM 的那一層（callback 的外殼、參數和回傳值的轉換、
 
 ### 第 1 段：indexed getter 的路
 
-`HTMLCollection[i]` 拿到沒有 wrapper 的元素時（jQuery 的 TodoMVC 每次 `innerHTML` 之後都是）：
+`HTMLCollection[i]` 拿到沒有 wrapper 的元素時（jQuery 的 TodoMVC 每次 `innerHTML` 之後都是），開始前的路：
 
-- `InfoOp::root_node` 判斷新 wrapper 屬於哪個 realm：向 V8 要目前的 context 的 global（`GetCurrentContext`、`Context::Global`）、unwrap 成 `Window`（指標表的一次讀取加檢查）、讀它的文件，和節點的文件比。這一段約 36 個樣本（`unwrap_object::<Window>` 16、`realm_document` 8、`Context::Global` 5、`GetCurrentContext` 4、`root_node` 自己 3）。
+- `InfoOp::root_node` 在操作裡判斷新 wrapper 屬於哪個 realm：向 V8 要目前的 context 的 global（`GetCurrentContext`、`Context::Global`）、unwrap 成 `Window`（指標表的一次讀取加檢查）、讀它的文件，和節點的 realm 的文件比。這一段約 36 個樣本（`unwrap_object::<Window>` 16、`realm_document` 8、`Context::Global` 5、`GetCurrentContext` 4、`root_node` 自己 3）。
 - 之後 `wrap_node_here` 又讀一次目前的 context，和快取的 boilerplate 的 context 比。
-- callback 自己（`info_indexed_trampoline`）42 個樣本，Chromium 的是 3 個：照原始碼的行，最多的是讀指標表那一格（unwrap receiver，兩邊都要）和 inline 進來的 collection 的操作，其次是函式的進出。
+
+試過的做法（決定 2；量過之後不留，決定 3）：
+
+- boilerplate 的快取每一筆多記那個 context 的 global 的 window（DOM 的 heap 的一個 root；global 不是 window 的 realm 沒有）。它在第一次建那個 interface 的 boilerplate 時記下（那條路本來就開 scope）。那一筆留著 context，context 留著 global 的 wrapper，wrapper 留著 window，所以這個 root 不會讓 window 多活。
+- 判斷搬到 `wrap_node_here` 把 wrapper 交給節點的那個操作裡：目前的 context 是這一筆的（原本就比的），節點的 realm 的文件是這一筆的 window 的文件。V8 只被問一次目前的 context。window 的文件每次現讀，realm 換文件時（window 沿用）不用更新任何東西。
+- `root_node` 只 root 節點、查它的 interface；`PendingNode::Elsewhere` 拿掉。
+- 這個 realm 沒有 window 時（測試用的 realm）在複製 boilerplate 之前就交給完整的 front，和之前走的路相同、少了那次失敗的 unwrap。
+
+代價：另一個 realm 的節點第一次從這個 realm 被拿到時，先複製了一份這個 realm 的 boilerplate 才發現不是（那一份丟掉），再交給完整的 front 在它的 realm 建。之前是先判斷、不複製。
+
+callback 自己（`info_indexed_trampoline`，42 個樣本）逐行看過：是讀指標表那一格（unwrap receiver，Blink 也讀）、inline 進來的 collection 的操作和函式的進出，沒有可以不做的。
 
 Blink 不判斷：wrapper 建在 receiver 的 creation context（`V8SetReturnValue(info, ret, blink_receiver)`）。WebKit（`globalObjectForNode`）和 Gecko（`FindAssociatedGlobal`）照節點的文件，machopo 和它們一樣。
 
 ### 第 2 段：成員的 callback 的進出
 
 `info_method_trampoline` 函式開頭和結尾那兩行（存、還原 callee-saved 的暫存器）佔所有 callback 自己的樣本的 6.3%（718 個裡 45 個），分散在所有 suite。之前逐條指令量到 12 條，估把冷的路搬出去能省 8 到 10 條（RFC 0097 的 `measurements.md`，沒做過）。
+
+第 1 段做完之後看了 `nodeType` 的 callback 的機器碼（2026-12-08）：它存 6 個暫存器，是因為熱的路中間有兩個「呼叫完會回來」的冷的路，值要跨過它們留著：型別的 tag 第一次用時向 `elise` 登記，和標記進行中的 read barrier。其餘的冷的路是 panic，不回來、不佔暫存器。要讓熱的路不存暫存器，這兩個檢查要搬到 callback 的最前面（成立就整個交給另一份不 inline 的 callback），而它們讀的是 `elise` 裡面的狀態：標記的旗標（`marking_active`）沒有公開，公開的 `is_marking` 讀的是另一個欄位、編譯器沒辦法把後面 barrier 的檢查消掉；型別的編號也是 `elise` 的全域狀態。所以這一段不改 `elise` 做不了，而且只有中間完全沒有別的呼叫的 getter（`nodeType` 這類）受惠。
+
+不做（決定 3），和「型別的 tag 改成編譯期的常數」一起記在「之後的可能」（同一次 `elise` 的改動）。
 
 ### 測試
 
@@ -93,7 +109,8 @@ Blink 不判斷：wrapper 建在 receiver 的 creation context（`V8SetReturnVal
 ## 缺點
 
 - 整份的效益小：全部做完約 0.3% 到 0.5%，到不了這一層的目標。
-- 第 2 段是照編譯器現在怎麼排暫存器在調，toolchain 升級之後可能要重看。
+- 第 1 段之後，另一個 realm 的節點第一次被拿到時多複製一份 boilerplate（丟掉的那一份）。
+- 第 2 段是照編譯器現在怎麼排暫存器在調，toolchain 升級之後可能要重看，而且要改 `elise`。
 - 每一段都在已經調過幾輪的程式上再動一次，審查的成本不比效益小多少。
 
 ## 理由和其他做法
@@ -120,13 +137,18 @@ machopo 現在的結構和 Blink 同一種（V8 的 signature、指標表、節�
 1. **先只做第 1、2 段**（indexed getter 的路、成員的 callback 的進出）；第 3 到 5 段等這兩段量完再看要不要做。不選五段都做：後三段各不到 0.6 ms，計時量不出來，每段都要單獨量、單獨決定留不留。不選不做、直接轉去 DOM 那一類：第 1 段集中在一個 suite、量得出來，成本低。
 2. **第 1 段的 realm 判斷照舊，只是不經過 V8**：目前的 realm 的 window 從 `dom_js` 自己記的地方拿（boilerplate 的快取已經記著它是哪個 context 的），不向 V8 要目前的 global 再 unwrap；判斷的結果和現在相同。不選照 Blink 不看節點的文件、把 wrapper 建在 receiver 的 realm：另一個文件的節點第一次從這個 realm 被拿到時，wrapper 的 prototype 會是這個 realm 的，和 WebKit、Gecko 不同。window 記在哪裡、怎麼保持有效，在第 1 段開始時讀過程式再定；做不到不改行為就回報、不硬做。
 
+2026-12-08（使用者，第 1 段量完之後）：
+
+3. **整份否決，branch 放棄，程式不留任何改動**。第 1 段（決定 2 的做法）量到每個第一次拿到的節點少約 125 條指令（`progress.md`），TodoMVC-jQuery 的 `HTMLCollection[i]` 整條路 219 → 217 個樣本、在雜訊裡；換來的是步驟變複雜：boilerplate 的快取多記一個 window，判斷排到複製 boilerplate 之後（另一個 realm 的節點白複製一份），沒有 window 的 realm 要另外提早跳出。使用者：「感覺讓步驟變得很複雜」。第 2 段不改 `elise` 做不了、只有最簡單的 getter 受惠；第 3 到 5 段各自比第 1 段還小，同樣會是指令數看得到、取樣量不出來。不選留下第 1 段：量不到的效益不夠換多出來的情況。
+
 ## 待決定
 
-1. 第 2 段的做法：第 1 段量完之後，照當時的逐條指令再定。
-2. 第 3 到 5 段做不做：第 1、2 段量完之後（決定 1）。
+無。
 
 ## 之後的可能
 
-- 型別的 tag 改成編譯期的常數（要 `elise` 的 release）。
+- 型別的 tag 改成編譯期的常數，以及讓最簡單的 getter 不存暫存器（「第 2 段」：型別的登記和標記中的檢查搬到 callback 最前面）：都要 `elise` 的 release，哪天本來就要動 `elise` 的這一部分時一起看。
+- `bench.py calls` 的 `nextSibling (first)`、`list[i] (first)` 在沒有 window 的 realm 裡跑，節點的 wrapper 一律開 scope 建，量不到頁面上走的路（從 realm 的 boilerplate 複製、不開 scope）。這次在 branch 上加過兩列在 window 的 realm 裡量的（`bench::bench_calls` 的 `MACHOPO_BENCH_WINDOW`，用頁面自己的文件），隨 branch 一起放棄了；下次要量這條路時先補上。
+- overload 的分派、字串快取的回收、constructor 的 dictionary（原本的第 3 到 5 段）：各不到 0.6 ms，沒有做。
 - 參數的字串：DOM 的字串能直接收 V8 的 one-byte 字串時，`converted_string_arg` 的轉換可以少一趟複製。
 - `HTMLElement` 的 constructor 每次建 scope 檢查 `new.target`（RFC 0097 留下的）。
