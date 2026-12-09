@@ -144,16 +144,16 @@ impl LengthPercentage {
     }
 }
 
-/// `auto | <length-percentage>`: `width`, `height`, `min-*`, `margin-*`.
+/// `auto | <length-percentage>`: `margin-*`, `top`, `right`, `bottom`, `left`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LengthPercentageOrAuto {
     Auto,
     LengthPercentage(LengthPercentage),
 }
 
-/// `width` / `height` (css-sizing 3): `auto`, a length or percentage, or
-/// an intrinsic size keyword, which layout resolves from the content. In
-/// the block axis (`height`), the keywords behave as `auto`.
+/// `width`, `height`, `min-width`, `min-height` (css-sizing 3/4): `auto`,
+/// a length or percentage, an intrinsic size keyword, `fit-content(<lp>)`,
+/// or `stretch` (Blink's `Length`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Size {
     Auto,
@@ -161,9 +161,34 @@ pub enum Size {
     MinContent,
     MaxContent,
     FitContent,
+    FitContentLimit(LengthPercentage),
+    Stretch,
 }
 
 impl Size {
+    /// The length or percentage, if it is one.
+    pub fn length_percentage(self) -> Option<LengthPercentage> {
+        match self {
+            Self::LengthPercentage(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// `max-width` / `max-height` (css-sizing 3/4): `none`, a length or
+/// percentage, an intrinsic size keyword, `fit-content(<lp>)`, or `stretch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxSize {
+    None,
+    LengthPercentage(LengthPercentage),
+    MinContent,
+    MaxContent,
+    FitContent,
+    FitContentLimit(LengthPercentage),
+    Stretch,
+}
+
+impl MaxSize {
     /// The length or percentage, if it is one.
     pub fn length_percentage(self) -> Option<LengthPercentage> {
         match self {
@@ -333,13 +358,6 @@ pub enum GridLine {
     Ident(Arc<str>),
     Named(Arc<str>, i32),
     NamedSpan(Arc<str>, u32),
-}
-
-/// `none | <length-percentage>`: `max-*`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LengthPercentageOrNone {
-    None,
-    LengthPercentage(LengthPercentage),
 }
 
 /// `display`, the values laid out so far.
@@ -2729,10 +2747,10 @@ pub struct BoxData {
     pub box_sizing: BoxSizing,
     pub width: Size,
     pub height: Size,
-    pub min_width: LengthPercentageOrAuto,
-    pub min_height: LengthPercentageOrAuto,
-    pub max_width: LengthPercentageOrNone,
-    pub max_height: LengthPercentageOrNone,
+    pub min_width: Size,
+    pub min_height: Size,
+    pub max_width: MaxSize,
+    pub max_height: MaxSize,
     pub vertical_align: VerticalAlign,
     /// `None` is `auto`.
     pub z_index: Option<i32>,
@@ -2748,10 +2766,10 @@ impl BoxData {
             box_sizing: BoxSizing::ContentBox,
             width: Size::Auto,
             height: Size::Auto,
-            min_width: LengthPercentageOrAuto::Auto,
-            min_height: LengthPercentageOrAuto::Auto,
-            max_width: LengthPercentageOrNone::None,
-            max_height: LengthPercentageOrNone::None,
+            min_width: Size::Auto,
+            min_height: Size::Auto,
+            max_width: MaxSize::None,
+            max_height: MaxSize::None,
             vertical_align: VerticalAlign::Baseline,
             z_index: None,
             effective_z_index: None,

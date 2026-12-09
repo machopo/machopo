@@ -455,3 +455,40 @@ fn partial_hit_shares_non_inherited_groups_and_backfills_full_hit() {
     );
     assert!(Arc::ptr_eq(&c1.surround, &page.style("c5").surround));
 }
+
+/// `fit-content(<lp>)` stored directly on `Value::FitContentLimit` must not
+/// reuse stale `em` or `vw` pixel results across parent `font-size` changes or
+/// viewport resizes in the matched properties cache.
+#[test]
+fn fit_content_limit_respects_font_size_and_viewport() {
+    use computed_style::{LengthPercentage, Size};
+    let fit_px = |v| Size::FitContentLimit(LengthPercentage::Px(v));
+
+    let mut page = Page::new(
+        "<style>
+         .f10 { font-size: 10px }
+         .f24 { font-size: 24px }
+         .em { width: fit-content(2em); max-width: fit-content(3em) }
+         .vw { width: fit-content(10vw) }
+         </style>
+         <div class=f10 id=p1><p class=em id=e1></p></div>
+         <div class=f24 id=p2></div>
+         <div id=vbox><div class=vw id=v1></div></div>",
+    );
+    assert_eq!(page.style("e1").box_data.width, fit_px(20.0));
+    assert_eq!(
+        append(&mut page, "p2", "p", &[("class", "em"), ("id", "e2")]),
+        0
+    );
+    assert_eq!(page.style("e2").box_data.width, fit_px(48.0));
+    assert_eq!(
+        page.style("e2").box_data.max_width,
+        computed_style::MaxSize::FitContentLimit(LengthPercentage::Px(72.0))
+    );
+
+    for (vw, expected) in [(1000.0, 100.0), (600.0, 60.0)] {
+        page.set_viewport(SizeF::new(vw, 400.0), 1.0);
+        page.recalc();
+        assert_eq!(page.style("v1").box_data.width, fit_px(expected));
+    }
+}

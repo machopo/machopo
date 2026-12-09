@@ -83,9 +83,9 @@ use std::sync::Arc;
 use computed_style::{
     BorderCollapse, BoxSizing, Clear, ComputedStyle, ContentAlignment, Display, FlexBasis,
     FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, GridTemplateAreas, GridTrack,
-    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone, LineNames,
-    Overflow, Position, PseudoId, RepeatCount, Sides, Size, TableDisplay, TextOverflow,
-    TrackBreadth, TrackList, TrackSize,
+    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LineNames, MaxSize, Overflow,
+    Position, PseudoId, RepeatCount, Sides, Size, TableDisplay, TextOverflow, TrackBreadth,
+    TrackList, TrackSize,
 };
 use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet, PointF, SizeF};
 
@@ -1000,25 +1000,28 @@ fn replaced_taffy_style(
     // A percentage (or a `calc()` with one) stays as `taffy_style` has it.
     taffy_style.size.width = match style.box_data.width {
         Size::LengthPercentage(v) if v.has_percent() => taffy_style.size.width,
+        Size::Stretch => taffy_style.size.width,
         _ => Dimension::length(known.width),
     };
     let height_is_px = matches!(
         style.box_data.height,
         Size::LengthPercentage(LengthPercentage::Px(_))
     );
-    let width_is_percent =
-        matches!(style.box_data.width, Size::LengthPercentage(v) if v.has_percent());
+    let width_depends_on_parent = matches!(style.box_data.width, Size::Stretch)
+        || matches!(
+            style.box_data.width,
+            Size::LengthPercentage(v) if v.has_percent()
+        );
     // `min-width` or `max-width` may change the width taffy lays it out at.
-    let width_is_clamped = style.box_data.max_width != LengthPercentageOrNone::None
-        || style.box_data.min_width != LengthPercentageOrAuto::Auto
-            && style.box_data.min_width
-                != LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(0.0));
+    let width_is_clamped = style.box_data.max_width != MaxSize::None
+        || style.box_data.min_width != Size::Auto
+            && style.box_data.min_width != Size::LengthPercentage(LengthPercentage::Px(0.0));
     // An `auto` height follows the width through the ratio where the width
-    // isn't known here: a percentage, or what `max-width` and `min-width`
-    // leave of it (CSS 2 § 10.4's table: a `max-width: 100%` image or
-    // `<svg>` shrinks keeping its shape).
+    // isn't known here: a percentage, `stretch`, or what `max-width` and
+    // `min-width` leave of it (CSS 2 § 10.4's table: a `max-width: 100%`
+    // image or `<svg>` shrinks keeping its shape).
     taffy_style.size.height = match ratio {
-        Some(ratio) if !height_is_px && (width_is_percent || width_is_clamped) => {
+        Some(ratio) if !height_is_px && (width_depends_on_parent || width_is_clamped) => {
             taffy_style.aspect_ratio = Some(ratio);
             Dimension::auto()
         }
@@ -1946,9 +1949,11 @@ impl BoxTree {
         // room, when it lays it out for real: only a box given none is as
         // wide as its content makes it, as is one whose width is
         // `fit-content` (a button's).
-        let fit_content = style.size.width == taffy::Dimension::fit_content();
+        let fit_content = style.size.width.is_sizing_keyword() && !style.size.width.is_stretch();
         let sized_by_content = inputs.known_dimensions.width.is_none()
-            && (style.size.width.is_auto() || fit_content)
+            && (inputs.sizing_mode == SizingMode::ContentSize
+                || style.size.width.is_auto()
+                || fit_content)
             && style.aspect_ratio.is_none();
         let given_width = inputs.known_dimensions.width.is_some();
         let mut output = compute_leaf_layout(
@@ -2980,7 +2985,7 @@ impl BoxTree {
                 && (matches!(style.box_data.width, Size::LengthPercentage(v) if v.has_percent())
                     || matches!(
                         style.box_data.max_width,
-                        LengthPercentageOrNone::LengthPercentage(v) if v.has_percent()
+                        MaxSize::LengthPercentage(v) if v.has_percent()
                     ));
             let mut inputs = inputs;
             if compressible {
@@ -3416,10 +3421,10 @@ impl taffy::CoreStyle for ContainerStyle<'_> {
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         self.style.size()
     }
-    fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+    fn min_size(&self) -> taffy::Size<taffy::Dimension> {
         self.style.min_size()
     }
-    fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+    fn max_size(&self) -> taffy::Size<taffy::Dimension> {
         self.style.max_size()
     }
     fn aspect_ratio(&self) -> Option<f32> {
@@ -3998,8 +4003,8 @@ fn block_item_style(
     }
     let mut taffy_style = taffy_style.clone();
     taffy_style.size.width = taffy::Dimension::auto();
-    taffy_style.min_size.width = taffy::LengthPercentageAuto::auto();
-    taffy_style.max_size.width = taffy::LengthPercentageAuto::auto();
+    taffy_style.min_size.width = taffy::Dimension::auto();
+    taffy_style.max_size.width = taffy::Dimension::auto();
     Some(Box::new(taffy_style))
 }
 
@@ -4026,9 +4031,9 @@ fn webkit_box_item(
     taffy_style.flex_grow = flex;
     taffy_style.flex_shrink = flex;
     taffy_style.align_self = None;
-    let zero = |min: &mut taffy::LengthPercentageAuto| {
+    let zero = |min: &mut taffy::Dimension| {
         if min.is_auto() {
-            *min = taffy::LengthPercentageAuto::length(0.0);
+            *min = taffy::Dimension::length(0.0);
         }
     };
     zero(&mut taffy_style.min_size.width);
@@ -4088,21 +4093,33 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         LengthPercentageOrAuto::Auto => Dimension::auto(),
         LengthPercentageOrAuto::LengthPercentage(v) => lp(v).into(),
     };
-    // taffy resolves the keywords against the content; in the block axis
-    // (and where it doesn't), they are `auto`.
+    let fit_content_limit = |v: LengthPercentage| match v {
+        LengthPercentage::Px(px) => Dimension::fit_content_px(px),
+        LengthPercentage::Percent(p) => Dimension::fit_content_percent(p / 100.0),
+        LengthPercentage::Calc {
+            px,
+            percent,
+            non_negative,
+        } => Dimension::fit_content_calc(calcs.handle(px, percent, non_negative)),
+    };
     let sized = |v: Size| match v {
         Size::Auto => Dimension::auto(),
         Size::LengthPercentage(v) => dimension(LengthPercentageOrAuto::LengthPercentage(v)),
         Size::MinContent => Dimension::min_content(),
         Size::MaxContent => Dimension::max_content(),
         Size::FitContent => Dimension::fit_content(),
+        Size::FitContentLimit(v) => fit_content_limit(v),
+        Size::Stretch => Dimension::stretch(),
     };
     // taffy spells `none` as `auto` here.
-    let max = |v: LengthPercentageOrNone| match v {
-        LengthPercentageOrNone::None => Lpa::auto(),
-        LengthPercentageOrNone::LengthPercentage(v) => {
-            lpa(LengthPercentageOrAuto::LengthPercentage(v))
-        }
+    let max = |v: MaxSize| match v {
+        MaxSize::None => Dimension::auto(),
+        MaxSize::LengthPercentage(v) => dimension(LengthPercentageOrAuto::LengthPercentage(v)),
+        MaxSize::MinContent => Dimension::min_content(),
+        MaxSize::MaxContent => Dimension::max_content(),
+        MaxSize::FitContent => Dimension::fit_content(),
+        MaxSize::FitContentLimit(v) => fit_content_limit(v),
+        MaxSize::Stretch => Dimension::stretch(),
     };
     let content_alignment = |v: ContentAlignment| {
         use taffy::AlignContent as A;
@@ -4224,8 +4241,8 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             height: sized(style.box_data.height),
         },
         min_size: taffy::Size {
-            width: lpa(style.box_data.min_width),
-            height: lpa(style.box_data.min_height),
+            width: sized(style.box_data.min_width),
+            height: sized(style.box_data.min_height),
         },
         max_size: taffy::Size {
             width: max(style.box_data.max_width),
@@ -4359,7 +4376,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             }
         }
         Some(table::TablePart::Cell) => {
-            taffy_style.max_size.height = taffy::LengthPercentageAuto::auto();
+            taffy_style.max_size.height = taffy::Dimension::auto();
         }
         _ => {}
     }
@@ -4442,16 +4459,72 @@ impl AtomicInlines for InlineChildren<'_, '_, '_> {
 }
 
 /// The width an atomic inline is measured in: the room it has, or the
-/// intrinsic size its `width` names (`min-content`, `max-content`; as
-/// taffy's block layout sizes a float, and Blink's
+/// intrinsic size its `width` names (`min-content`, `max-content`,
+/// `fit-content(<lp>)`; as taffy's block layout sizes a float, and Blink's
 /// `ComputeInlineSizeFromKeyword`). `fit-content` is the room, as `auto`
 /// is: the shrink-to-fit width.
 fn keyword_space(style: &ComputedStyle, space: AvailableSpace) -> AvailableSpace {
     match style.box_data.width {
         Size::MinContent => AvailableSpace::MinContent,
         Size::MaxContent => AvailableSpace::MaxContent,
+        Size::FitContentLimit(v) => match (v.px(), space) {
+            (Some(px), _) => AvailableSpace::Definite(px),
+            (None, AvailableSpace::Definite(room)) => AvailableSpace::Definite(v.resolve(room)),
+            (None, _) => space,
+        },
         _ => space,
     }
+}
+
+/// Resolves a sizing keyword on an atomic inline's `min-width` or `max-width`
+/// (which has no enclosing taffy parent to resolve keyword bounds for it).
+fn atomic_keyword_width_bound(
+    tree: &mut BoxTree,
+    id: taffy::NodeId,
+    bound: taffy::Dimension,
+    stretch_width: Option<f32>,
+    parent_width: Option<f32>,
+    parent_height: Option<f32>,
+) -> Option<f32> {
+    use taffy::ExpandedDimension;
+    let available = match bound.expand() {
+        ExpandedDimension::MinContent => AvailableSpace::MinContent,
+        ExpandedDimension::MaxContent => AvailableSpace::MaxContent,
+        ExpandedDimension::FitContent => AvailableSpace::Definite(stretch_width?),
+        ExpandedDimension::FitContentPx(px) => AvailableSpace::Definite(px),
+        ExpandedDimension::FitContentPercent(p) => AvailableSpace::Definite(parent_width? * p),
+        ExpandedDimension::FitContentCalc(h) => {
+            AvailableSpace::Definite(tree.resolve_calc_value(h, parent_width?))
+        }
+        ExpandedDimension::Stretch => return stretch_width,
+        _ => return None,
+    };
+    Some(
+        tree.compute_child_layout(
+            id,
+            LayoutInput {
+                known_dimensions: taffy::Size::NONE,
+                known_dimensions_are_definite: taffy::Size {
+                    width: true,
+                    height: true,
+                },
+                parent_size: taffy::Size {
+                    width: parent_width,
+                    height: parent_height,
+                },
+                available_space: taffy::Size {
+                    width: available,
+                    height: AvailableSpace::MaxContent,
+                },
+                sizing_mode: SizingMode::ContentSize,
+                run_mode: RunMode::ComputeSize,
+                axis: RequestedAxis::Horizontal,
+                vertical_margins_are_collapsible: taffy::Line::FALSE,
+            },
+        )
+        .size
+        .width,
+    )
 }
 
 impl AtomicInlines for BoxTree {
@@ -4520,7 +4593,31 @@ impl AtomicInlines for BoxTree {
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
             },
         );
-        output.size.width + margins
+        let mut measured_width = output.size.width;
+        let taffy_min = self.boxes[index].taffy_style.min_size.width;
+        let taffy_max = self.boxes[index].taffy_style.max_size.width;
+        if taffy_min.is_sizing_keyword() || taffy_max.is_sizing_keyword() {
+            let pb = edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
+            let adj = if style.box_data.box_sizing == BoxSizing::ContentBox {
+                pb
+            } else {
+                0.0
+            };
+            let min_w =
+                atomic_keyword_width_bound(self, id, taffy_min, None, None, None).or_else(|| {
+                    taffy_min
+                        .maybe_resolve(None, |h, b| self.resolve_calc_value(h, b))
+                        .map(|w| w + adj)
+                });
+            let max_w =
+                atomic_keyword_width_bound(self, id, taffy_max, None, None, None).or_else(|| {
+                    taffy_max
+                        .maybe_resolve(None, |h, b| self.resolve_calc_value(h, b))
+                        .map(|w| w + adj)
+                });
+            measured_width = measured_width.maybe_clamp(min_w, max_w).max(pb);
+        }
+        measured_width + margins
     }
 
     fn lay_out(
@@ -4564,6 +4661,7 @@ impl AtomicInlines for BoxTree {
         // is as wide as its content the same way). The room taffy takes is
         // the border box's: the margins are off it already.
         let margins = m.left + m.right;
+        let stretch_width = width.map(|room| (room - margins).max(0.0));
         let input = |known_width, run_mode, axis| LayoutInput {
             known_dimensions: taffy::Size {
                 width: known_width,
@@ -4575,11 +4673,14 @@ impl AtomicInlines for BoxTree {
             },
             parent_size: taffy::Size { width, height },
             available_space: taffy::Size {
-                width: match keyword_space(&style, space) {
-                    AvailableSpace::Definite(room) => {
-                        AvailableSpace::Definite((room - margins).max(0.0))
-                    }
-                    intrinsic => intrinsic,
+                width: match style.box_data.width {
+                    Size::FitContentLimit(_) => keyword_space(&style, space),
+                    _ => match keyword_space(&style, space) {
+                        AvailableSpace::Definite(room) => {
+                            AvailableSpace::Definite((room - margins).max(0.0))
+                        }
+                        intrinsic => intrinsic,
+                    },
                 },
                 height: AvailableSpace::MaxContent,
             },
@@ -4593,14 +4694,59 @@ impl AtomicInlines for BoxTree {
         // gaps) does against that. (A form control with content, a text
         // control's shadow tree's, is its own size still: `compute_content`
         // sizes it as it does one without.)
-        let measured = self.compute_child_layout(
-            id,
-            input(None, RunMode::ComputeSize, RequestedAxis::Horizontal),
-        );
+        let is_table = table::TablePart::of(style.display) == Some(table::TablePart::Table);
+        let base_width = if style.box_data.width == Size::Stretch && !is_table {
+            stretch_width.unwrap_or_else(|| {
+                self.compute_child_layout(
+                    id,
+                    input(None, RunMode::ComputeSize, RequestedAxis::Horizontal),
+                )
+                .size
+                .width
+            })
+        } else {
+            self.compute_child_layout(
+                id,
+                input(None, RunMode::ComputeSize, RequestedAxis::Horizontal),
+            )
+            .size
+            .width
+        };
+        let taffy_min = self.boxes[index].taffy_style.min_size.width;
+        let taffy_max = self.boxes[index].taffy_style.max_size.width;
+        let final_width = if !is_table
+            && (style.box_data.width == Size::Stretch
+                || taffy_min.is_sizing_keyword()
+                || taffy_max.is_sizing_keyword())
+        {
+            let pb = edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
+            let adj = if style.box_data.box_sizing == BoxSizing::ContentBox {
+                pb
+            } else {
+                0.0
+            };
+            let min_w =
+                atomic_keyword_width_bound(self, id, taffy_min, stretch_width, width, height)
+                    .or_else(|| {
+                        taffy_min
+                            .maybe_resolve(width, |h, b| self.resolve_calc_value(h, b))
+                            .map(|w| w + adj)
+                    });
+            let max_w =
+                atomic_keyword_width_bound(self, id, taffy_max, stretch_width, width, height)
+                    .or_else(|| {
+                        taffy_max
+                            .maybe_resolve(width, |h, b| self.resolve_calc_value(h, b))
+                            .map(|w| w + adj)
+                    });
+            base_width.maybe_clamp(min_w, max_w).max(pb)
+        } else {
+            base_width
+        };
         let mut output = self.compute_child_layout(
             id,
             input(
-                Some(measured.size.width),
+                Some(final_width),
                 RunMode::PerformLayout,
                 RequestedAxis::Both,
             ),
@@ -4675,7 +4821,7 @@ impl LayoutPartialTree for BoxTree {
     }
 
     /// A `calc()` of a length and a percentage (see `calc`).
-    fn resolve_calc_value(&self, handle: *const (), basis: f32) -> f32 {
+    fn resolve_calc_value(&self, handle: taffy::CalcHandle, basis: f32) -> f32 {
         self.calcs.resolve(handle, basis)
     }
 
@@ -4685,7 +4831,7 @@ impl LayoutPartialTree for BoxTree {
 }
 
 impl CacheTree for BoxTree {
-    fn cache_get(&mut self, id: taffy::NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+    fn cache_get(&self, id: taffy::NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         self.boxes[usize::from(id)].cache.get(input)
     }
 
@@ -5047,8 +5193,7 @@ mod style_difference_tests {
         assert!(disables_scroll_anchoring(&base, &s));
 
         let mut s = base.clone();
-        s.box_data_mut().max_height =
-            LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(20.0));
+        s.box_data_mut().max_height = MaxSize::LengthPercentage(LengthPercentage::Px(20.0));
         assert!(disables_scroll_anchoring(&base, &s));
 
         let mut s = base.clone();

@@ -1478,8 +1478,8 @@ impl<A: App> LayoutPartialTree for LayoutPass<'_, A> {
 }
 
 impl<A: App> CacheTree for LayoutPass<'_, A> {
-    fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.node_mut(id).cache.get(input)
+    fn cache_get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+        self.node(id).cache.get(input)
     }
 
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {

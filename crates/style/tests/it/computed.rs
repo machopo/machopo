@@ -980,3 +980,61 @@ fn border_images() {
         Some("1px solid rgb(255, 0, 0)")
     );
 }
+
+/// `-webkit-*` sizing keyword aliases normalize to their standard keywords in
+/// computed values (matching Blink), and `fit-content(<lp>)` resolves lengths
+/// while keeping percentages across physical, logical, and `flex-basis`.
+#[test]
+fn sizing_keywords_and_webkit_aliases_compute_to_standard() {
+    let html = r#"<style>
+      #a {
+        font-size: 20px;
+        width: -webkit-min-content;
+        height: -webkit-max-content;
+        min-width: -webkit-fit-content;
+        min-height: -webkit-fill-available;
+        max-width: -webkit-fill-available;
+        max-height: -webkit-min-content;
+        flex-basis: -webkit-fill-available;
+      }
+      #b {
+        font-size: 20px;
+        width: fit-content(2em);
+        height: fit-content(50%);
+        min-width: fit-content(1.5em);
+        max-width: fit-content(75%);
+        max-height: -webkit-max-content;
+        flex-basis: fit-content(3em);
+      }
+      #c {
+        font-size: 10px;
+        inline-size: -webkit-fill-available;
+        block-size: fit-content(4em);
+        min-inline-size: -webkit-min-content;
+        max-block-size: -webkit-fit-content;
+      }
+    </style><div id=a></div><div id=b></div><div id=c></div>"#;
+    let styles = styles(html);
+    let v = |id: &str, prop: &str| {
+        computed_value(&styles[id], prop).expect("a supported sizing property")
+    };
+    assert_eq!(v("a", "width"), "min-content");
+    assert_eq!(v("a", "height"), "max-content");
+    assert_eq!(v("a", "min-width"), "fit-content");
+    assert_eq!(v("a", "min-height"), "stretch");
+    assert_eq!(v("a", "max-width"), "stretch");
+    assert_eq!(v("a", "max-height"), "min-content");
+    assert_eq!(v("a", "flex-basis"), "stretch");
+
+    assert_eq!(v("b", "width"), "fit-content(40px)");
+    assert_eq!(v("b", "height"), "fit-content(50%)");
+    assert_eq!(v("b", "min-width"), "fit-content(30px)");
+    assert_eq!(v("b", "max-width"), "fit-content(75%)");
+    assert_eq!(v("b", "max-height"), "max-content");
+    assert_eq!(v("b", "flex-basis"), "fit-content(60px)");
+
+    assert_eq!(v("c", "width"), "stretch");
+    assert_eq!(v("c", "height"), "fit-content(40px)");
+    assert_eq!(v("c", "min-width"), "min-content");
+    assert_eq!(v("c", "max-height"), "fit-content");
+}

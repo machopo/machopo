@@ -538,3 +538,55 @@ fn a_body_under_another_root_isnt_the_body() {
     assert_eq!(body.node, Some(laid.node("b")));
     assert_eq!(body.role, layout::BoxRole::Other, "{}", view.dump());
 }
+
+/// Sizing keywords (`min-content`, `max-content`, `fit-content(<lp>)`,
+/// `stretch`, `-webkit-fill-available`) across blocks, inline formatting
+/// contexts, floats, abspos, flexbox, and grid.
+#[test]
+fn sizing_keywords_on_blocks_flex_grid_abspos_and_floats() {
+    let l = lay_out(&format!(
+        "{RESET}<style>div {{ font: 20px/1 Ahem }}</style>
+         <div style='width: 300px'>
+           <div id=fit-block style='width: fit-content(80px)'>XX XXX X</div>
+           <div id=fit-short style='width: fit-content(150px); text-align: right'>X</div>
+           <div id=fit-pct style='width: fit-content(50%)'>XX XXX XX XXX</div>
+           <div id=min-max style='width: 20px; min-width: max-content'>XX XXX</div>
+           <div id=max-min style='width: 250px; max-width: min-content'>XX XXX</div>
+           <div id=stretch style='width: stretch; margin: 0 15px 0 25px; height: 10px'></div>
+           <div id=webkit-stretch style='width: -webkit-fill-available; margin: 0 10px; height: 10px'></div>
+           <div id=float-max style='float: left; max-width: min-content'>XX XXX</div>
+         </div>
+         <div style='clear: both; width: 200px; height: 120px; padding: 1px 0; position: relative'>
+           <div id=min-h-stretch style='min-height: stretch; margin: 10px 0'>X</div>
+           <div id=abs-fit style='position: absolute; top: 0; left: 0; width: 180px; max-width: fit-content(80px)'>XX XXX X</div>
+         </div>
+         <div style='width: 200px; height: 120px'>
+           <div id=max-h-min style='height: 100px; max-height: min-content'>X</div>
+         </div>
+         <div style='display: flex; width: 50px'>
+           <div id=flex-min style='overflow: hidden; min-width: min-content; width: 10px'>XXX X</div>
+         </div>
+         <div style='display: flex; flex-direction: column; width: 200px; min-height: 100px'>
+           <div id=flex-indef-min style='min-height: stretch; flex-basis: 0'>XX</div>
+         </div>
+         <div style='display: grid; width: 300px; grid-template-columns: auto'>
+           <div id=grid-fit style='width: 250px; max-width: fit-content(80px)'>XX XXX X</div>
+         </div>"
+    ));
+    // `XX`(40) `XXX`(60) `X`(20): min=60, max=160; fit-content(80px) wraps at 80px.
+    assert_eq!(l.rect("fit-block").size(), SizeF::new(80.0, 60.0));
+    assert_eq!(l.rect("fit-short").size(), SizeF::new(20.0, 20.0));
+    assert_eq!(l.fragment("fit-short").lines[0].runs[0].x, 0.0);
+    assert_eq!(l.rect("fit-pct").width, 150.0);
+    assert_eq!(l.rect("min-max").width, 120.0);
+    assert_eq!(l.rect("max-min").size(), SizeF::new(60.0, 40.0));
+    assert_eq!(l.rect("stretch").width, 260.0);
+    assert_eq!(l.rect("webkit-stretch").width, 280.0);
+    assert_eq!(l.rect("float-max").size(), SizeF::new(60.0, 40.0));
+    assert_eq!(l.rect("min-h-stretch").height, 100.0);
+    assert_eq!(l.rect("abs-fit").width, 80.0);
+    assert_eq!(l.rect("max-h-min").height, 20.0);
+    assert_eq!(l.rect("flex-min").width, 60.0);
+    assert_eq!(l.rect("flex-indef-min").height, 0.0);
+    assert_eq!(l.rect("grid-fit").width, 80.0);
+}

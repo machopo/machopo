@@ -11,9 +11,8 @@ use std::sync::Arc;
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize,
     BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexBasis, GradientItem, GradientKind,
-    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone,
-    LinearDirection, Position2D, PositionComponent, PseudoId, RadialShape, RadialSize, Sides, Size,
-    StyleColor, VerticalSide,
+    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LinearDirection, MaxSize, Position2D,
+    PositionComponent, PseudoId, RadialShape, RadialSize, Sides, Size, StyleColor, VerticalSide,
 };
 use css::{StyleSheetContents, UrlContext};
 use gfx::Color;
@@ -282,7 +281,7 @@ fn order_importance_and_the_style_attribute() {
     assert_eq!(width(&s, "attr-both"), px(9.0));
     // A block's important declarations don't lift its normal ones.
     assert_eq!(style_of(&s, "mixed").box_data.height, size_px(1.0));
-    assert_eq!(style_of(&s, "mixed").box_data.min_height, px(3.0));
+    assert_eq!(style_of(&s, "mixed").box_data.min_height, size_px(3.0));
 }
 
 /// A document's adopted stylesheets cascade as author sheets after its own,
@@ -503,7 +502,7 @@ fn flex_properties() {
          <div id=flow-wrap-only style='flex-flow: wrap; gap: 5px'></div>
          <div id=invalid style='flex-grow: -1; flex-shrink: 1px; order: 1.5; justify-content: left;
            align-items: last baseline; align-self: space-between; row-gap: -1px;
-           flex-basis: stretch; flex-direction: row-reverse; flex-direction: inherit-not'></div>",
+           flex-basis: none; flex-direction: row-reverse; flex-direction: inherit-not'></div>",
     );
     let initial = style_of(&s, "initial");
     assert_eq!(initial.flex.flex_direction, FlexDirection::Row);
@@ -650,13 +649,13 @@ fn values() {
     );
     // No `font-size` yet: `em` and `rem` are 16px.
     assert_eq!(all.box_data.height, size_px(32.0));
-    assert_eq!(all.box_data.min_width, px(16.0));
-    assert_eq!(all.box_data.min_height, px(10.0));
+    assert_eq!(all.box_data.min_width, size_px(16.0));
+    assert_eq!(all.box_data.min_height, size_px(10.0));
     assert_eq!(
         all.box_data.max_width,
-        LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(100.0))
+        MaxSize::LengthPercentage(LengthPercentage::Px(100.0))
     );
-    assert_eq!(all.box_data.max_height, LengthPercentageOrNone::None);
+    assert_eq!(all.box_data.max_height, MaxSize::None);
     assert_eq!(
         all.surround.margin,
         Sides {
@@ -754,11 +753,11 @@ fn what_is_ignored() {
     // An invalid declaration doesn't override an earlier valid one.
     assert_eq!(d.surround.padding, Sides::all(LengthPercentage::Px(5.0)));
     assert_eq!(d.surround.margin, Sides::all(px(0.0)));
-    assert_eq!(d.box_data.min_width, LengthPercentageOrAuto::Auto);
+    assert_eq!(d.box_data.min_width, Size::Auto);
     // `type=text/css` is case-insensitive; other types are not CSS.
     assert_eq!(
         d.box_data.max_width,
-        LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(3.0))
+        MaxSize::LengthPercentage(LengthPercentage::Px(3.0))
     );
     // Template contents are not in the document: not styled, and their
     // `<style>` doesn't apply.
@@ -2029,10 +2028,17 @@ fn intrinsic_size_keywords() {
          <div id=basis style='flex-basis: max-content'></div>
          <div id=content style='flex-basis: content'></div>
          <div id=flex-content style='flex: content'></div>
-         <div id=invalid style='width: 1px; width: content; width: stretch;
-           width: fit-content(10px); width: -webkit-fit-content; height: 2px;
-           height: -webkit-fill-available; min-width: 3px; min-width: min-content;
-           max-width: 4px; max-width: max-content; margin-left: 5px; margin-left: fit-content'></div>",
+         <div id=ext style='width: stretch; height: fit-content(10px);
+           min-width: min-content; min-height: fit-content(25%);
+           max-width: max-content; max-height: stretch'></div>
+         <div id=webkit style='width: -webkit-fill-available; height: -webkit-fit-content;
+           min-width: -webkit-min-content; max-width: -webkit-max-content;
+           flex-basis: -webkit-fill-available'></div>
+         <div id=invalid style='width: 1px; width: content; width: none;
+           width: fit-content(-10px); width: fit-content(); height: 2px;
+           height: -moz-available; min-width: 3px; min-width: none; min-width: content;
+           max-width: 4px; max-width: auto; max-width: content;
+           margin-left: 5px; margin-left: fit-content; margin-left: stretch'></div>",
     );
     let min = style_of(&s, "min");
     assert_eq!(
@@ -2058,18 +2064,38 @@ fn intrinsic_size_keywords() {
         ),
         (1.0, 1.0, FlexBasis::Content)
     );
-    // `content` is only `flex-basis`'s; `stretch`, `fit-content()` and the
-    // prefixed keywords aren't supported, nor any keyword on `min-*`,
-    // `max-*` or margins: each of them is dropped.
+    let ext = style_of(&s, "ext");
+    assert_eq!(ext.box_data.width, Size::Stretch);
+    assert_eq!(
+        ext.box_data.height,
+        Size::FitContentLimit(LengthPercentage::Px(10.0))
+    );
+    assert_eq!(ext.box_data.min_width, Size::MinContent);
+    assert_eq!(
+        ext.box_data.min_height,
+        Size::FitContentLimit(LengthPercentage::Percent(25.0))
+    );
+    assert_eq!(ext.box_data.max_width, MaxSize::MaxContent);
+    assert_eq!(ext.box_data.max_height, MaxSize::Stretch);
+    // `-webkit-*` sizing keywords compute to the standard keywords.
+    let wk = style_of(&s, "webkit");
+    assert_eq!(wk.box_data.width, Size::Stretch);
+    assert_eq!(wk.box_data.height, Size::FitContent);
+    assert_eq!(wk.box_data.min_width, Size::MinContent);
+    assert_eq!(wk.box_data.max_width, MaxSize::MaxContent);
+    assert_eq!(wk.flex.flex_basis, FlexBasis::Size(Size::Stretch));
+    // `content` is only `flex-basis`'s, `none` is only `max-*`'s, `auto` is
+    // rejected on `max-*`, negative `fit-content()` is invalid, `-moz-available`
+    // is unsupported, and margins do not accept sizing keywords.
     let i = style_of(&s, "invalid");
     assert_eq!(
         (i.box_data.width, i.box_data.height),
         (size_px(1.0), size_px(2.0))
     );
-    assert_eq!(i.box_data.min_width, px(3.0));
+    assert_eq!(i.box_data.min_width, size_px(3.0));
     assert_eq!(
         i.box_data.max_width,
-        LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(4.0))
+        MaxSize::LengthPercentage(LengthPercentage::Px(4.0))
     );
     assert_eq!(i.surround.margin.left, px(5.0));
 }

@@ -12,9 +12,7 @@
 use std::sync::Arc;
 
 use base::numerics::clamp_floor;
-use computed_style::{
-    ComputedStyle, LengthPercentageOrAuto, LengthPercentageOrNone, TableDisplay, TextDecorationLine,
-};
+use computed_style::{ComputedStyle, LengthPercentageOrAuto, TableDisplay, TextDecorationLine};
 use cssparser::{Parser, match_ignore_ascii_case};
 
 use crate::animation::{
@@ -1772,8 +1770,7 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            Width | Height => Value::Size(SizeValue::parse(input, false)?),
-            MinWidth | MinHeight => Value::AutoOr(auto_or(input, false)?),
+            Width | Height | MinWidth | MinHeight => parse_size_value(input, SizeParseKind::Auto)?,
             MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right | Bottom | Left => {
                 Value::AutoOr(auto_or(input, true)?)
             }
@@ -1823,13 +1820,7 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            MaxWidth | MaxHeight => Value::NoneOr(
-                if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-                    None
-                } else {
-                    Some(LengthPercentage::parse(input, false)?)
-                },
-            ),
+            MaxWidth | MaxHeight => parse_size_value(input, SizeParseKind::Max)?,
             PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
                 Value::LengthPercentage(LengthPercentage::parse(input, false)?)
             }
@@ -2008,7 +1999,7 @@ impl LonghandId {
                 })
             })?),
             FlexGrow | FlexShrink => Value::Number(parse_non_negative_number(input)?),
-            FlexBasis => Value::Size(SizeValue::parse(input, true)?),
+            FlexBasis => parse_size_value(input, SizeParseKind::FlexBasis)?,
             Order => Value::Integer(parse_integer(input)?),
             ZIndex => Value::AutoOrInteger(
                 if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
@@ -2985,48 +2976,103 @@ fn parse_item_alignment<'i>(
     })
 }
 
-/// `width`, `height` and `flex-basis` as declared.
+/// Which base keyword grammar `SizeValue::parse` accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeParseKind {
+    /// `width`, `height`, `min-width`, `min-height`: accepts `auto`.
+    Auto,
+    /// `max-width`, `max-height`: accepts `none` instead of `auto`.
+    Max,
+    /// `flex-basis`: accepts `auto` and `content`.
+    FlexBasis,
+}
+
+/// `width`, `height`, `min-*`, `max-*` and `flex-basis` as declared (except
+/// `fit-content(<lp>)`, which lives directly on [`Value::FitContentLimit`] so
+/// `SizeValue` keeps a single `LengthPercentage` payload and fits in 16 bytes
+/// via niche optimization, keeping `Value <= 24` bytes without heap allocation).
+/// Prefixed `-webkit-*` sizing keywords are preserved here for specified-value
+/// serialization and normalized to the standard keywords in `compute()` /
+/// `compute_max()` (matching Blink's `StyleBuilderConverter::ConvertLengthSizing`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SizeValue {
     Auto,
+    /// `max-width` / `max-height` only.
+    None,
     LengthPercentage(LengthPercentage),
     MinContent,
     MaxContent,
     FitContent,
+    Stretch,
+    WebkitMinContent,
+    WebkitMaxContent,
+    WebkitFitContent,
+    WebkitFillAvailable,
     /// `flex-basis` only.
     Content,
 }
 
-impl SizeValue {
-    /// `auto | <length-percentage [0,∞]> | min-content | max-content |
-    /// fit-content`, and `content` if `content` (`flex-basis`).
-    fn parse<'i>(input: &mut Parser<'i, '_>, content: bool) -> ParseResult<'i, Self> {
-        if let Ok(keyword) = input.try_parse(|i| {
-            parse_keyword(i, |k| {
-                Some(match_ignore_ascii_case! { k,
-                    "auto" => Self::Auto,
-                    "min-content" => Self::MinContent,
-                    "max-content" => Self::MaxContent,
-                    "fit-content" => Self::FitContent,
-                    "content" if content => Self::Content,
-                    _ => return None,
-                })
+/// Parses `<base-keyword> | <length-percentage [0,∞]> | min-content |
+/// max-content | fit-content | fit-content(<length-percentage [0,∞]>) |
+/// stretch` plus the legacy `-webkit-*` keyword aliases.
+fn parse_size_value<'i>(input: &mut Parser<'i, '_>, kind: SizeParseKind) -> ParseResult<'i, Value> {
+    if let Ok(keyword) = input.try_parse(|i| {
+        parse_keyword(i, |k| {
+            Some(match_ignore_ascii_case! { k,
+                "auto" if kind != SizeParseKind::Max => SizeValue::Auto,
+                "none" if kind == SizeParseKind::Max => SizeValue::None,
+                "min-content" => SizeValue::MinContent,
+                "max-content" => SizeValue::MaxContent,
+                "fit-content" => SizeValue::FitContent,
+                "stretch" => SizeValue::Stretch,
+                "-webkit-min-content" => SizeValue::WebkitMinContent,
+                "-webkit-max-content" => SizeValue::WebkitMaxContent,
+                "-webkit-fit-content" => SizeValue::WebkitFitContent,
+                "-webkit-fill-available" => SizeValue::WebkitFillAvailable,
+                "content" if kind == SizeParseKind::FlexBasis => SizeValue::Content,
+                _ => return None,
             })
-        }) {
-            return Ok(keyword);
-        }
-        LengthPercentage::parse(input, false).map(Self::LengthPercentage)
+        })
+    }) {
+        return Ok(Value::Size(keyword));
     }
+    if let Ok(limit) = input.try_parse(|i| {
+        i.expect_function_matching("fit-content")?;
+        i.parse_nested_block(|inner| LengthPercentage::parse(inner, false))
+    }) {
+        return Ok(Value::FitContentLimit(limit));
+    }
+    LengthPercentage::parse(input, false).map(|v| Value::Size(SizeValue::LengthPercentage(v)))
+}
 
-    /// The computed size; not for `content`, which only `flex-basis` takes.
+impl SizeValue {
+    /// The computed size for `width`, `height`, `min-*`, and `flex-basis`
+    /// (excluding `content`, which the `FlexBasis` arm handles directly).
     fn compute(&self, cx: &ComputeContext) -> computed_style::Size {
         use computed_style::Size;
         match self {
             Self::Auto => Size::Auto,
             Self::LengthPercentage(v) => Size::LengthPercentage(v.compute(cx)),
-            Self::MinContent => Size::MinContent,
-            Self::MaxContent => Size::MaxContent,
-            Self::FitContent => Size::FitContent,
+            Self::MinContent | Self::WebkitMinContent => Size::MinContent,
+            Self::MaxContent | Self::WebkitMaxContent => Size::MaxContent,
+            Self::FitContent | Self::WebkitFitContent => Size::FitContent,
+            Self::Stretch | Self::WebkitFillAvailable => Size::Stretch,
+            Self::None => unreachable!("only max-width / max-height take none"),
+            Self::Content => unreachable!("only flex-basis takes content"),
+        }
+    }
+
+    /// The computed size for `max-width` and `max-height`.
+    fn compute_max(&self, cx: &ComputeContext) -> computed_style::MaxSize {
+        use computed_style::MaxSize;
+        match self {
+            Self::None => MaxSize::None,
+            Self::LengthPercentage(v) => MaxSize::LengthPercentage(v.compute(cx)),
+            Self::MinContent | Self::WebkitMinContent => MaxSize::MinContent,
+            Self::MaxContent | Self::WebkitMaxContent => MaxSize::MaxContent,
+            Self::FitContent | Self::WebkitFitContent => MaxSize::FitContent,
+            Self::Stretch | Self::WebkitFillAvailable => MaxSize::Stretch,
+            Self::Auto => unreachable!("max-width / max-height do not take auto"),
             Self::Content => unreachable!("only flex-basis takes content"),
         }
     }
@@ -3101,8 +3147,9 @@ pub enum Value {
     /// `None` is `auto`.
     AutoOr(Option<LengthPercentage>),
     Size(SizeValue),
-    /// `None` is `none`.
-    NoneOr(Option<LengthPercentage>),
+    /// `fit-content(<length-percentage>)` for sizing properties (kept out of
+    /// [`SizeValue`] so `SizeValue` stays 16 bytes via niche optimization).
+    FitContentLimit(LengthPercentage),
     LengthPercentage(LengthPercentage),
     LineWidth(LineWidth),
     /// `outline-offset`.
@@ -4911,19 +4958,52 @@ pub fn apply(
             }
         }
         (Width, Value::Size(v)) => set_box!(style, width, v.compute(cx)),
+        (Width, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                width,
+                computed_style::Size::FitContentLimit(v.compute(cx))
+            )
+        }
         (Height, Value::Size(v)) => set_box!(style, height, v.compute(cx)),
-        (MinWidth, Value::AutoOr(v)) => set_box!(style, min_width, auto_or(v)),
-        (MinHeight, Value::AutoOr(v)) => set_box!(style, min_height, auto_or(v)),
-        (MaxWidth | MaxHeight, Value::NoneOr(v)) => {
-            let v = match v {
-                None => LengthPercentageOrNone::None,
-                Some(lp) => LengthPercentageOrNone::LengthPercentage(lp.compute(cx)),
-            };
-            if id == MaxWidth {
-                set_box!(style, max_width, v);
-            } else {
-                set_box!(style, max_height, v);
-            }
+        (Height, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                height,
+                computed_style::Size::FitContentLimit(v.compute(cx))
+            )
+        }
+        (MinWidth, Value::Size(v)) => set_box!(style, min_width, v.compute(cx)),
+        (MinWidth, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                min_width,
+                computed_style::Size::FitContentLimit(v.compute(cx))
+            )
+        }
+        (MinHeight, Value::Size(v)) => set_box!(style, min_height, v.compute(cx)),
+        (MinHeight, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                min_height,
+                computed_style::Size::FitContentLimit(v.compute(cx))
+            )
+        }
+        (MaxWidth, Value::Size(v)) => set_box!(style, max_width, v.compute_max(cx)),
+        (MaxWidth, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                max_width,
+                computed_style::MaxSize::FitContentLimit(v.compute(cx))
+            )
+        }
+        (MaxHeight, Value::Size(v)) => set_box!(style, max_height, v.compute_max(cx)),
+        (MaxHeight, Value::FitContentLimit(v)) => {
+            set_box!(
+                style,
+                max_height,
+                computed_style::MaxSize::FitContentLimit(v.compute(cx))
+            )
         }
         (MarginTop | MarginRight | MarginBottom | MarginLeft, Value::AutoOr(v)) => {
             let i = side(MARGIN);
@@ -5089,6 +5169,11 @@ pub fn apply(
                 SizeValue::Content => computed_style::FlexBasis::Content,
                 v => computed_style::FlexBasis::Size(v.compute(cx)),
             }
+        ),
+        (FlexBasis, Value::FitContentLimit(v)) => set_flex!(
+            style,
+            flex_basis,
+            computed_style::FlexBasis::Size(computed_style::Size::FitContentLimit(v.compute(cx)))
         ),
         (Order, Value::Integer(v)) => set_flex!(style, order, v),
         (JustifyContent, Value::ContentAlignment(v)) => set_flex!(style, justify_content, v),

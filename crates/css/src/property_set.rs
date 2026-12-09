@@ -1289,4 +1289,67 @@ mod tests {
         assert_eq!(css_property_for_attribute("all"), Some("all"));
         assert!(css_property_attributes().iter().any(|n| n == "all"));
     }
+
+    #[test]
+    fn sizing_keywords_parse_and_serialize_specified_values() {
+        let round_trip = |prop: &str, val: &str| {
+            let set = CssPropertyValueSet::parse(&format!("{prop}: {val};"));
+            set.property_value(prop)
+        };
+        // Standard keywords and `-webkit-*` aliases preserve specified spelling.
+        for prop in [
+            "width",
+            "height",
+            "min-width",
+            "min-height",
+            "max-width",
+            "max-height",
+            "inline-size",
+            "block-size",
+            "min-inline-size",
+            "min-block-size",
+            "max-inline-size",
+            "max-block-size",
+            "flex-basis",
+        ] {
+            for kw in [
+                "min-content",
+                "max-content",
+                "fit-content",
+                "stretch",
+                "-webkit-min-content",
+                "-webkit-max-content",
+                "-webkit-fit-content",
+                "-webkit-fill-available",
+            ] {
+                assert_eq!(round_trip(prop, kw), kw, "{prop}: {kw}");
+            }
+            assert_eq!(round_trip(prop, "fit-content(10px)"), "fit-content(10px)");
+            assert_eq!(round_trip(prop, "fit-content(25%)"), "fit-content(25%)");
+            assert_eq!(
+                round_trip(prop, "fit-content(calc(10% + 4px))"),
+                "fit-content(calc(10% + 4px))"
+            );
+            // Negative, empty, and trailing-token `fit-content(...)` are rejected.
+            assert_eq!(round_trip(prop, "fit-content(-1px)"), "", "{prop}");
+            assert_eq!(round_trip(prop, "fit-content(-5%)"), "", "{prop}");
+            assert_eq!(round_trip(prop, "fit-content()"), "", "{prop}");
+            assert_eq!(round_trip(prop, "fit-content(10px 20px)"), "", "{prop}");
+        }
+        // `SizeParseKind` guards: `auto`, `none`, and `content`.
+        assert_eq!(round_trip("width", "auto"), "auto");
+        assert_eq!(round_trip("width", "none"), "");
+        assert_eq!(round_trip("width", "content"), "");
+        assert_eq!(round_trip("min-width", "auto"), "auto");
+        assert_eq!(round_trip("min-width", "none"), "");
+        assert_eq!(round_trip("min-width", "content"), "");
+        assert_eq!(round_trip("max-width", "none"), "none");
+        assert_eq!(round_trip("max-width", "auto"), "");
+        assert_eq!(round_trip("max-width", "content"), "");
+        assert_eq!(round_trip("max-inline-size", "none"), "none");
+        assert_eq!(round_trip("max-inline-size", "auto"), "");
+        assert_eq!(round_trip("flex-basis", "auto"), "auto");
+        assert_eq!(round_trip("flex-basis", "content"), "content");
+        assert_eq!(round_trip("flex-basis", "none"), "");
+    }
 }

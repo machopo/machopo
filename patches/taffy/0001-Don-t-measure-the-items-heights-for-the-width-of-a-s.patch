@@ -24,10 +24,10 @@ decide the width.
  create mode 100644 tests/hand_written/column_width.rs
 
 diff --git a/src/compute/flexbox.rs b/src/compute/flexbox.rs
-index a8dbbcf2b42e0d2ef171f2a857d85aed1d4412db..52a87b39c5073dc8fc93e041ee053977974bac65 100644
+index f754f981c48136a0845ff311b3b90d1e039003db..5a368d1c3696d6a54b55d5969be950fc0e598816 100644
 --- a/src/compute/flexbox.rs
 +++ b/src/compute/flexbox.rs
-@@ -387,6 +387,31 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -385,6 +385,31 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      debug_log!("determine_available_space");
      let available_space = determine_available_space(known_dimensions, available_space, &constants);
  
@@ -59,7 +59,7 @@ index a8dbbcf2b42e0d2ef171f2a857d85aed1d4412db..52a87b39c5073dc8fc93e041ee053977
      // 3. Determine the flex base size and hypothetical main size of each item.
      debug_log!("determine_flex_base_size");
      determine_flex_base_size(tree, &constants, available_space, &mut flex_items);
-@@ -461,7 +486,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -454,7 +479,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      // 7. Determine the hypothetical cross size of each item.
      debug_log!("determine_hypothetical_cross_size");
      for line in &mut flex_lines {
@@ -104,7 +104,7 @@ index a8dbbcf2b42e0d2ef171f2a857d85aed1d4412db..52a87b39c5073dc8fc93e041ee053977
  
          // Sizes transferred through the aspect ratio clamp the hypothetical cross size
          // https://github.com/w3c/csswg-drafts/issues/10997
-@@ -2075,8 +2116,8 @@ fn determine_hypothetical_cross_size(
+@@ -2083,8 +2124,8 @@ fn determine_hypothetical_cross_size(
                      sizing_mode: SizingMode::ContentSize,
                      axis: constants.dir.cross_axis().into(),
                      known_dimensions: Size {
@@ -128,7 +128,7 @@ index 28dafb3ab43ac13200bd705bb6bf26628838fcca..38e1d7f43561adbb2900221b73606dd7
      mod detailed_grid_info;
      mod fit_content_calc;
 diff --git a/tests/hand_written/caching.rs b/tests/hand_written/caching.rs
-index 8d58f933120c8ef9a063f6d11a604e9fdfbd0d7a..c35c8743e7ca6f7e1c4422264ee5573e9fff6df4 100644
+index 258103e12871acfa2946108c3e20f6186c7af227..4c56ae5f7204e426b74db90d8c3cfbf1a0732685 100644
 --- a/tests/hand_written/caching.rs
 +++ b/tests/hand_written/caching.rs
 @@ -135,11 +135,12 @@ mod caching {

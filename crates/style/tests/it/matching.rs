@@ -497,10 +497,7 @@ fn subject_bloom_rejects_mismatched_tag_class_and_id_without_full_match() {
     let s = style(&styles, "mine");
     assert_eq!(s.box_data.width, px(11.0));
     assert_eq!(s.box_data.height, px(12.0));
-    assert_eq!(
-        s.box_data.min_width,
-        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
-    );
+    assert_eq!(s.box_data.min_width, px(13.0));
 }
 
 #[test]
@@ -684,10 +681,7 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
     assert_eq!(style(&styles, "d").box_data.width, px(11.0));
     assert_eq!(style(&styles, "d").box_data.height, px(12.0));
     assert_eq!(style(&styles, "no").box_data.width, Size::Auto);
-    assert_eq!(
-        style(&styles, "s").box_data.min_width,
-        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(13.0))
-    );
+    assert_eq!(style(&styles, "s").box_data.min_width, px(13.0));
 
     // CSSOM `set_inline_style` on a zero-attribute element (no `id` so nothing
     // synchronizes attributes before `for_each_attribute_local`) marks
@@ -893,8 +887,7 @@ fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
     let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
     let lp_auto =
         |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
-    let lp_none =
-        |v| computed_style::LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(v));
+    let lp_none = |v| computed_style::MaxSize::LengthPercentage(LengthPercentage::Px(v));
 
     // Quirks mode `:hover` / `:active` quirk: bare `:hover` and `:hover:active`
     // only match links (`<a href>`/`<area href>`), whereas compound `div:hover`,
@@ -938,7 +931,7 @@ fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
             assert_eq!(d_style.box_data.width, px(10.0));
             assert_eq!(d_style.box_data.height, px(11.0));
         }
-        assert_eq!(d_style.box_data.min_width, lp_auto(12.0));
+        assert_eq!(d_style.box_data.min_width, px(12.0));
         assert_eq!(d_style.box_data.max_width, lp_none(13.0));
         assert!(page.pseudo("d").and_then(|p| p.before).is_some());
         assert_eq!(d_style.surround.margin.left, lp_auto(3.0));
@@ -955,13 +948,10 @@ fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
         page.recalc();
         assert_eq!(page.style("lnk").box_data.width, px(10.0));
         assert_eq!(page.style("lnk").box_data.height, px(11.0));
-        assert_eq!(page.style("lnk").box_data.min_height, lp_auto(14.0));
+        assert_eq!(page.style("lnk").box_data.min_height, px(14.0));
         assert_eq!(page.style("lnk").box_data.max_height, lp_none(15.0));
-        assert_eq!(
-            page.style("nolnk").box_data.min_height,
-            computed_style::LengthPercentageOrAuto::Auto
-        );
-        assert_eq!(page.style("ar").box_data.min_height, lp_auto(14.0));
+        assert_eq!(page.style("nolnk").box_data.min_height, Size::Auto);
+        assert_eq!(page.style("ar").box_data.min_height, px(14.0));
 
         // DevTools forced pseudo-classes override real DOM state via cold path.
         page.with("nolnk", |cx, nolnk| {
@@ -985,10 +975,7 @@ fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
 #[test]
 fn bytecode_structural_nth_sibling_backtracking_and_invalidation() {
     let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
-    let lp_auto =
-        |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
-    let lp_none =
-        |v| computed_style::LengthPercentageOrNone::LengthPercentage(LengthPercentage::Px(v));
+    let lp_none = |v| computed_style::MaxSize::LengthPercentage(LengthPercentage::Px(v));
     let css = "
         :root { width: 100px }
         .box:empty { height: 10px }
@@ -1026,8 +1013,8 @@ fn bytecode_structural_nth_sibling_backtracking_and_invalidation() {
     assert_eq!(style(&std_styles, "empty").box_data.height, px(10.0));
     assert_eq!(style(&std_styles, "nonempty").box_data.height, Size::Auto);
     assert_eq!(style(&std_styles, "i1").box_data.width, px(11.0));
-    assert_eq!(style(&std_styles, "i2").box_data.min_width, lp_auto(14.0));
-    assert_eq!(style(&std_styles, "i3").box_data.min_height, lp_auto(15.0));
+    assert_eq!(style(&std_styles, "i2").box_data.min_width, px(14.0));
+    assert_eq!(style(&std_styles, "i3").box_data.min_height, px(15.0));
     assert_eq!(style(&std_styles, "i3").box_data.width, px(16.0));
     assert_eq!(style(&std_styles, "i3").box_data.height, px(17.0));
     assert_eq!(style(&std_styles, "i3").box_data.max_width, lp_none(19.0));
@@ -1129,8 +1116,8 @@ fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
     let std_styles = same_as_linear(&html, &[]);
     assert_eq!(style(&std_styles, "c1").box_data.width, px(30.0));
     assert_eq!(style(&std_styles, "c1").box_data.height, px(31.0));
-    assert_eq!(style(&std_styles, "c1").box_data.min_width, lp_auto(32.0));
-    assert_eq!(style(&std_styles, "c1").box_data.min_height, lp_auto(33.0));
+    assert_eq!(style(&std_styles, "c1").box_data.min_width, px(32.0));
+    assert_eq!(style(&std_styles, "c1").box_data.min_height, px(33.0));
     assert_eq!(style(&std_styles, "c1").surround.margin.top, lp_auto(5.0));
     assert_eq!(style(&std_styles, "k12").box_data.width, px(41.0));
     assert_eq!(style(&std_styles, "k12").box_data.height, px(46.0));
@@ -1159,10 +1146,7 @@ fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
     let quirks_styles = same_as_linear(&quirks_html, &[]);
     assert_eq!(style(&quirks_styles, "myid").box_data.width, px(43.0));
     assert_eq!(style(&quirks_styles, "myid").box_data.height, px(44.0));
-    assert_eq!(
-        style(&quirks_styles, "myid").box_data.min_width,
-        lp_auto(50.0)
-    );
+    assert_eq!(style(&quirks_styles, "myid").box_data.min_width, px(50.0));
     assert_eq!(style(&quirks_styles, "other").box_data.height, Size::Auto);
 
     // Deferred `::marker`, `::selection` + `:window-inactive`, and `explain()` parity.
@@ -1285,21 +1269,12 @@ fn bytecode_shadow_host_slotted_parts_and_namespaced_attrs_zero_fallback() {
     });
     page.recalc();
     assert_eq!(page.style("ns").box_data.width, px(11.0));
-    assert_eq!(
-        page.style("ns").box_data.min_width,
-        computed_style::LengthPercentageOrAuto::Auto
-    );
+    assert_eq!(page.style("ns").box_data.min_width, Size::Auto);
     assert_eq!(page.style("ns").box_data.height, px(12.0));
-    assert_eq!(
-        page.style("nons").box_data.min_width,
-        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(99.0))
-    );
+    assert_eq!(page.style("nons").box_data.min_width, px(99.0));
     assert_eq!(page.style("host").box_data.width, px(20.0));
     assert_eq!(page.style("host").box_data.height, px(21.0));
-    assert_eq!(
-        page.style("host").box_data.min_width,
-        computed_style::LengthPercentageOrAuto::Auto
-    );
+    assert_eq!(page.style("host").box_data.min_width, Size::Auto);
     assert!(page.pseudo("host").and_then(|p| p.before).is_some());
     assert_eq!(
         page.style("host")

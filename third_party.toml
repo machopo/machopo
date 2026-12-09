@@ -22,11 +22,11 @@ rev = "465373ec5b24249a266f80b399bb14897bac7635"
 
 [taffy]
 repository = "https://github.com/wusyong/taffy"
-# The `machopo` branch: upstream's main (2026-11-06) at `upstream_rev` and the
+# The `machopo` branch: upstream's main (2026-12-08) at `upstream_rev` and the
 # commits in `patches/taffy/`.
-rev = "0de7a64fed42872d210b16c3e35cfdcfb12e7007"
+rev = "c07528b209131510d6cec8bd49b904e45c24bd1b"
 upstream = "https://github.com/DioxusLabs/taffy"
-upstream_rev = "4aca4f4933aa9cb7a3266050c788aad4c90288d2"
+upstream_rev = "6d53ad8f1512974d8bdeb9d1a298702388106173"
 
 [vello]
 repository = "https://github.com/wusyong/vello"

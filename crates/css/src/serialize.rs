@@ -49,11 +49,13 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::ListStyleImage => keyword(dest, "none"),
         Value::BoxSizing(v) => keyword(dest, box_sizing_name(*v)),
         Value::AutoOr(None) => keyword(dest, "auto"),
-        Value::AutoOr(Some(v)) | Value::NoneOr(Some(v)) | Value::LengthPercentage(v) => {
-            v.to_css(dest)
-        }
-        Value::NoneOr(None) => keyword(dest, "none"),
+        Value::AutoOr(Some(v)) | Value::LengthPercentage(v) => v.to_css(dest),
         Value::Size(v) => size_to_css(v, dest),
+        Value::FitContentLimit(v) => {
+            dest.push_str("fit-content(");
+            v.to_css(dest);
+            dest.push(')');
+        }
         Value::LineWidth(v) => v.to_css(dest),
         Value::BorderStyle(v) => keyword(dest, border_style_name(*v)),
         Value::OutlineStyle(v) => keyword(dest, outline_style_name(*v)),
@@ -825,10 +827,16 @@ fn grid_template_to_css(values: &[(&Value, bool)]) -> Option<String> {
 fn size_to_css(size: &SizeValue, dest: &mut String) {
     match size {
         SizeValue::Auto => dest.push_str("auto"),
+        SizeValue::None => dest.push_str("none"),
         SizeValue::LengthPercentage(v) => v.to_css(dest),
         SizeValue::MinContent => dest.push_str("min-content"),
         SizeValue::MaxContent => dest.push_str("max-content"),
         SizeValue::FitContent => dest.push_str("fit-content"),
+        SizeValue::Stretch => dest.push_str("stretch"),
+        SizeValue::WebkitMinContent => dest.push_str("-webkit-min-content"),
+        SizeValue::WebkitMaxContent => dest.push_str("-webkit-max-content"),
+        SizeValue::WebkitFitContent => dest.push_str("-webkit-fit-content"),
+        SizeValue::WebkitFillAvailable => dest.push_str("-webkit-fill-available"),
         SizeValue::Content => dest.push_str("content"),
     }
 }

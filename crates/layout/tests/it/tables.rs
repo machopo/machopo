@@ -1158,3 +1158,42 @@ fn an_inline_tables_baseline_is_below_its_padding() {
     // inline-block's bottom there.
     assert_eq!(laid.rect("after").y - laid.rect("line").y, 16.0);
 }
+
+/// Tables and cells honor `stretch` / `-webkit-fill-available`,
+/// `fit-content(<lp>)`, and keyword `min-width` / `max-width`.
+#[test]
+fn table_and_cell_sizing_keywords() {
+    let laid = lay_out(&format!(
+        "{AHEM}
+         <div style='width: 200px'>
+           <table id=t-stretch style='width: stretch; margin: 0 10px'><tr><td>X</td></tr></table>
+           <table id=t-webkit style='width: -webkit-fill-available; margin: 0 20px'><tr><td>X</td></tr></table>
+           <table id=t-fit style='width: fit-content(80px)'><tr><td>XX XXX X</td></tr></table>
+           <table id=t-min-max style='width: 20px; min-width: max-content'><tr><td>XX XXX</td></tr></table>
+           <table id=t-max-min style='width: 200px; max-width: min-content'><tr><td>XX XXX</td></tr></table>
+           <table id=t-cell-bounds><tr>
+             <td id=c-min style='width: 20px; min-width: max-content'>XX XXX</td>
+             <td id=c-max style='width: 180px; max-width: min-content'>XX XXX</td>
+           </tr></table>
+           <table style='width: 160px'><tr>
+             <td><div id=cell-child style='width: stretch; margin: 0 10px'>X</div></td>
+           </tr></table>
+         </div>
+         <div style='width: 200px; height: 90px'>
+           <table id=t-h-stretch style='height: stretch'><tr><td>X</td></tr></table>
+         </div>
+         <div style='width: 200px; height: 90px'>
+           <table id=t-min-h-stretch style='min-height: stretch; margin: 5px 0'><tr><td>X</td></tr></table>
+         </div>"
+    ));
+    assert_eq!(laid.rect("t-stretch").width, 180.0);
+    assert_eq!(laid.rect("t-webkit").width, 160.0);
+    assert_eq!(laid.rect("t-fit").width, 80.0);
+    assert_eq!(laid.rect("t-min-max").width, 120.0);
+    assert_eq!(laid.rect("t-max-min").width, 60.0);
+    assert_eq!(laid.rect("c-min").width, 120.0);
+    assert_eq!(laid.rect("c-max").width, 60.0);
+    assert_eq!(laid.rect("cell-child").width, 140.0);
+    assert_eq!(laid.rect("t-h-stretch").height, 90.0);
+    assert_eq!(laid.rect("t-min-h-stretch").height, 80.0);
+}

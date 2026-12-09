@@ -1,0 +1,285 @@
+# Stage 1 mutation testing: sizing keywords (`min-content`, `max-content`,
+# `fit-content`, `fit-content(<lp>)`, `stretch`, `-webkit-*` aliases) across
+# `css`, `style`, `layout`, and `../third_party/taffy` Patch 1.
+
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "sizing_keywords"]
+timeout = 180
+
+# --- crates/css: parsing, specified serialization, computed normalization ---
+
+[[mutant]]
+name = "css: allow auto on max-*"
+file = "crates/css/src/properties.rs"
+from = '''"auto" if kind != SizeParseKind::Max => SizeValue::Auto,'''
+to = '''"auto" => SizeValue::Auto,'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: allow none on non-max-*"
+file = "crates/css/src/properties.rs"
+from = '''"none" if kind == SizeParseKind::Max => SizeValue::None,'''
+to = '''"none" => SizeValue::None,'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: allow content outside flex-basis"
+file = "crates/css/src/properties.rs"
+from = '''"content" if kind == SizeParseKind::FlexBasis => SizeValue::Content,'''
+to = '''"content" => SizeValue::Content,'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: allow negative fit-content limit"
+file = "crates/css/src/properties.rs"
+from = '''i.parse_nested_block(|inner| LengthPercentage::parse(inner, false))'''
+to = '''i.parse_nested_block(|inner| LengthPercentage::parse(inner, true))'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: drop -webkit-fill-available prefix in specified serialization"
+file = "crates/css/src/serialize.rs"
+from = '''SizeValue::WebkitFillAvailable => dest.push_str("-webkit-fill-available"),'''
+to = '''SizeValue::WebkitFillAvailable => dest.push_str("stretch"),'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: drop -webkit-min-content prefix in specified serialization"
+file = "crates/css/src/serialize.rs"
+from = '''SizeValue::WebkitMinContent => dest.push_str("-webkit-min-content"),'''
+to = '''SizeValue::WebkitMinContent => dest.push_str("min-content"),'''
+test = ["cargo", "test", "-q", "-p", "css", "sizing_keywords_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: normalize WebkitFillAvailable to FitContent in compute()"
+file = "crates/css/src/properties.rs"
+from = '''Self::Stretch | Self::WebkitFillAvailable => Size::Stretch,'''
+to = '''Self::Stretch => Size::Stretch, Self::WebkitFillAvailable => Size::FitContent,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "computed::sizing_keywords_and_webkit_aliases_compute_to_standard"]
+
+[[mutant]]
+name = "css: normalize WebkitFillAvailable to None in compute_max()"
+file = "crates/css/src/properties.rs"
+from = '''Self::Stretch | Self::WebkitFillAvailable => MaxSize::Stretch,'''
+to = '''Self::Stretch => MaxSize::Stretch, Self::WebkitFillAvailable => MaxSize::None,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "computed::sizing_keywords_and_webkit_aliases_compute_to_standard"]
+
+[[mutant]]
+name = "css: serialize computed Size::Stretch wrongly"
+file = "crates/css/src/computed.rs"
+from = '''fn size_to_css(size: Size, dest: &mut String) {
+    match size {
+        Size::Auto => dest.push_str("auto"),
+        Size::LengthPercentage(value) => length_percentage(value, dest),
+        Size::MinContent => dest.push_str("min-content"),
+        Size::MaxContent => dest.push_str("max-content"),
+        Size::FitContent => dest.push_str("fit-content"),
+        Size::FitContentLimit(value) => {
+            dest.push_str("fit-content(");
+            length_percentage(value, dest);
+            dest.push(')');
+        }
+        Size::Stretch => dest.push_str("stretch"),
+    }
+}'''
+to = '''fn size_to_css(size: Size, dest: &mut String) {
+    match size {
+        Size::Auto => dest.push_str("auto"),
+        Size::LengthPercentage(value) => length_percentage(value, dest),
+        Size::MinContent => dest.push_str("min-content"),
+        Size::MaxContent => dest.push_str("max-content"),
+        Size::FitContent => dest.push_str("fit-content"),
+        Size::FitContentLimit(value) => {
+            dest.push_str("fit-content(");
+            length_percentage(value, dest);
+            dest.push(')');
+        }
+        Size::Stretch => dest.push_str("auto"),
+    }
+}'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "computed::sizing_keywords_and_webkit_aliases_compute_to_standard"]
+
+[[mutant]]
+name = "css: serialize computed MaxSize::Stretch wrongly"
+file = "crates/css/src/computed.rs"
+from = '''MaxSize::Stretch => dest.push_str("stretch"),'''
+to = '''MaxSize::Stretch => dest.push_str("none"),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "computed::sizing_keywords_and_webkit_aliases_compute_to_standard"]
+
+# --- crates/css: interpolation & negative clamping ---
+
+[[mutant]]
+name = "css: break Size::FitContentLimit interpolation"
+file = "crates/css/src/interpolate.rs"
+from = '''impl Animate for Size {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        match (self, other) {
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
+                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
+                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
+            }
+            _ => None,
+        }
+    }
+}'''
+to = '''impl Animate for Size {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        match (self, other) {
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
+                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            _ => None,
+        }
+    }
+}'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::sizing_keywords_and_fit_content_limit"]
+
+[[mutant]]
+name = "css: break MaxSize::FitContentLimit interpolation"
+file = "crates/css/src/interpolate.rs"
+from = '''impl Animate for MaxSize {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        match (self, other) {
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
+                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
+                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
+            }
+            _ => None,
+        }
+    }
+}'''
+to = '''impl Animate for MaxSize {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        match (self, other) {
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
+                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            _ => None,
+        }
+    }
+}'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::sizing_keywords_and_fit_content_limit"]
+
+[[mutant]]
+name = "css: skip clamping Size::FitContentLimit to non-negative"
+file = "crates/css/src/interpolate.rs"
+from = '''Size::LengthPercentage(v) | Size::FitContentLimit(v) => lp(v),'''
+to = '''Size::LengthPercentage(v) => lp(v),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::sizing_keywords_and_fit_content_limit"]
+
+[[mutant]]
+name = "css: skip clamping MaxSize::FitContentLimit to non-negative"
+file = "crates/css/src/interpolate.rs"
+from = '''MaxSize::LengthPercentage(v) | MaxSize::FitContentLimit(v) => lp(v),'''
+to = '''MaxSize::LengthPercentage(v) => lp(v),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::sizing_keywords_and_fit_content_limit"]
+
+# --- crates/layout: taffy mapping, inline, atomic inline, replaced, table ---
+
+[[mutant]]
+name = "layout: map Size::FitContentLimit to auto in taffy_style"
+file = "crates/layout/src/lib.rs"
+from = '''        Size::FitContent => Dimension::fit_content(),
+        Size::FitContentLimit(v) => fit_content_limit(v),
+        Size::Stretch => Dimension::stretch(),'''
+to = '''        Size::FitContent => Dimension::fit_content(),
+        Size::FitContentLimit(_) => Dimension::auto(),
+        Size::Stretch => Dimension::stretch(),'''
+
+[[mutant]]
+name = "layout: map MaxSize::FitContentLimit to auto in taffy_style"
+file = "crates/layout/src/lib.rs"
+from = '''MaxSize::FitContentLimit(v) => fit_content_limit(v),'''
+to = '''MaxSize::FitContentLimit(_) => Dimension::auto(),'''
+
+[[mutant]]
+name = "layout: disable fit_content sizing keyword in compute_inline"
+file = "crates/layout/src/lib.rs"
+from = '''let fit_content = style.size.width.is_sizing_keyword() && !style.size.width.is_stretch();'''
+to = '''let fit_content = false;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+# Note: `!style.size.width.is_stretch()` and `inputs.sizing_mode == SizingMode::ContentSize`
+# in `compute_inline` are verified equivalent defensive guards (see `docs/test-gaps.md` and `progress.md`).
+
+[[mutant]]
+name = "layout: ignore Size::Stretch on atomic inline width"
+file = "crates/layout/src/lib.rs"
+from = '''let base_width = if style.box_data.width == Size::Stretch && !is_table {'''
+to = '''let base_width = if false && !is_table {'''
+
+[[mutant]]
+name = "layout: drop percent branch in keyword_space FitContentLimit"
+file = "crates/layout/src/lib.rs"
+from = '''(None, AvailableSpace::Definite(room)) => AvailableSpace::Definite(v.resolve(room)),'''
+to = '''(None, AvailableSpace::Definite(_)) => space,'''
+
+[[mutant]]
+name = "layout: ignore Stretch on replaced element width_auto check"
+file = "crates/layout/src/replaced.rs"
+from = '''let width_auto = !(matches!(style.box_data.width, computed_style::Size::Stretch)
+            && percent_base.is_some())'''
+to = '''let width_auto = true'''
+
+[[mutant]]
+name = "layout: ignore Stretch on table css_width"
+file = "crates/layout/src/table.rs"
+from = '''Size::Stretch => available_width.map(|w| w.max(table_min)),'''
+to = '''Size::Stretch => None,'''
+
+[[mutant]]
+name = "layout: ignore MaxContent on table cell min_width"
+file = "crates/layout/src/table.rs"
+from = '''        let min_width = match style.box_data.min_width {
+            Size::LengthPercentage(v) => v.px().map(border_box),
+            Size::MinContent => Some(min_content),
+            Size::MaxContent => Some(max_content),'''
+to = '''        let min_width = match style.box_data.min_width {
+            Size::LengthPercentage(v) => v.px().map(border_box),
+            Size::MinContent => Some(min_content),
+            Size::MaxContent => None,'''
+
+[[mutant]]
+name = "layout: ignore Stretch on table css_height"
+file = "crates/layout/src/table.rs"
+from = '''        let css_height = match style.box_data.height {
+            Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
+            Size::Stretch => stretch_height(),'''
+to = '''        let css_height = match style.box_data.height {
+            Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
+            Size::Stretch => None,'''
+
+# --- ../third_party/taffy Patch 1 key branches ---
+
+[[mutant]]
+name = "taffy: disable resolve_min_max_sizing_keyword"
+file = "../third_party/taffy/src/compute/common/sizing_keyword.rs"
+from = '''    if !style.is_sizing_keyword() {
+        return None;
+    }'''
+to = '''    if style.is_sizing_keyword() || !style.is_sizing_keyword() {
+        return None;
+    }'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "min_max_sizing_keywords"]
+
+[[mutant]]
+name = "taffy: revert indefinite main-axis min-*: stretch resolving to 0"
+file = "../third_party/taffy/src/compute/flexbox.rs"
+from = '''.or_else(|| child.min_size_style.main(dir).is_stretch().then_some(0.0));'''
+to = ''';'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "min_max_sizing_keywords"]
+
+[[mutant]]
+name = "taffy: revert wrap flex cross-axis max-*: stretch base_cross"
+file = "../third_party/taffy/src/compute/flexbox.rs"
+from = '''                    child
+                        .size
+                        .cross(constants.dir)
+                        .unwrap_or_else(|| child.hypothetical_inner_size.cross(constants.dir))'''
+to = '''                    child
+                        .hypothetical_inner_size
+                        .cross(constants.dir)'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "min_max_sizing_keywords"]

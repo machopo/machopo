@@ -1,0 +1,2437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Wed, 9 Dec 2026 12:52:36 +0900
+Subject: [PATCH] Support sizing keywords on min_size and max_size
+
+Change CoreStyle::{min_size, max_size} and Style::{min_size, max_size} from Size<LengthPercentageAuto> to Size<Dimension>, and resolve min-content, max-content, fit-content, fit-content(...), and stretch via resolve_sizing_keyword across root, block, float, flexbox, grid, and out-of-flow layout. Measure keyword bounds under SizingMode::ContentSize, ignoring a container's own min_size and max_size in that mode so a keyword min_size is not clamped by a definite max_size.
+---
+ src/compute/block.rs                          | 339 ++++++++--
+ src/compute/common/sizing_keyword.rs          |  40 ++
+ src/compute/flexbox.rs                        | 259 ++++++--
+ src/compute/grid/alignment.rs                 |  92 ++-
+ src/compute/grid/mod.rs                       |  30 +-
+ src/compute/grid/types/grid_item.rs           | 237 ++++++-
+ src/compute/leaf.rs                           |  14 +-
+ src/compute/mod.rs                            | 108 +++-
+ src/compute/oof.rs                            |  97 ++-
+ src/style/mod.rs                              |  18 +-
+ tests/hand_written.rs                         |   1 +
+ tests/hand_written/min_max_overrides.rs       |  20 +-
+ tests/hand_written/min_max_sizing_keywords.rs | 587 ++++++++++++++++++
+ tests/xml.rs                                  |   8 +-
+ 14 files changed, 1674 insertions(+), 176 deletions(-)
+ create mode 100644 tests/hand_written/min_max_sizing_keywords.rs
+
+diff --git a/src/compute/block.rs b/src/compute/block.rs
+index b0c15b9ef0e34845db190a7c9a8d7e434eed557d..1652d03382904256934d4de1fbbd3e2fe94a13b2 100644
+--- a/src/compute/block.rs
++++ b/src/compute/block.rs
+@@ -324,7 +324,7 @@ use super::common::alignment::{apply_alignment_fallback, child_first_baseline, c
+ use super::common::scrollable_overflow::{
+     ScrollableOverflowContainer, compute_scrollable_overflow_contribution, finalize_scrollable_overflow,
+ };
+-use super::common::sizing_keyword::{SizingKeywordResolution, resolve_sizing_keyword};
++use super::common::sizing_keyword::{SizingKeywordResolution, resolve_min_max_sizing_keyword, resolve_sizing_keyword};
+ 
+ /// Per-child data that is accumulated and modified over the course of the layout algorithm
+ struct BlockItem {
+@@ -363,6 +363,10 @@ struct BlockItem {
+     /// keywords are all equal to the content size, which is what an auto height already
+     /// resolves to.
+     size_style: Size<Dimension>,
++    /// Raw `min_size` style for resolving sizing keywords. (machopo)
++    min_size_style: Size<Dimension>,
++    /// Raw `max_size` style for resolving sizing keywords. (machopo)
++    max_size_style: Size<Dimension>,
+ 
+     /// The base size of this item
+     size: Size<Option<f32>>,
+@@ -443,25 +447,27 @@ pub fn compute_block_layout(
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+ 
+-    let min_size = style
+-        .min_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let max_size = style
+-        .max_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
+-        style
++    // machopo: ignore own min/max size styles when measuring content size
++    let (min_size, max_size, clamped_style_size) = if inputs.sizing_mode == SizingMode::InherentSize {
++        let min_size = style
++            .min_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let max_size = style
++            .max_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let clamped_style_size = style
+             .size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+             .maybe_apply_aspect_ratio(aspect_ratio)
+             .maybe_add(box_sizing_adjustment)
+-            .maybe_clamp(min_size, max_size)
++            .maybe_clamp(min_size, max_size);
++        (min_size, max_size, clamped_style_size)
+     } else {
+-        Size::NONE
++        (Size::NONE, Size::NONE, Size::NONE)
+     };
+ 
+     drop(style);
+@@ -562,21 +568,27 @@ fn compute_inner(
+ 
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+-    let size = style
+-        .size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let min_size = style
+-        .min_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let max_size = style
+-        .max_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
++    // machopo: ignore own size / min_size / max_size styles under ContentSize
++    let (size, min_size, max_size) = if inputs.sizing_mode == SizingMode::InherentSize {
++        let size = style
++            .size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let min_size = style
++            .min_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let max_size = style
++            .max_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        (size, min_size, max_size)
++    } else {
++        (Size::NONE, Size::NONE, Size::NONE)
++    };
+ 
+     // css-sizing-4: a definite size in one axis transfers through `aspect-ratio`
+     // to make the other definite. Deriving it from `known_dimensions` self-gates
+@@ -996,6 +1008,8 @@ fn generate_item_list(
+                 #[cfg(feature = "float_layout")]
+                 clear: child_style.clear(),
+                 size_style: child_style.size(),
++                min_size_style: child_style.min_size(),
++                max_size_style: child_style.max_size(),
+                 size: child_style
+                     .size()
+                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
+@@ -1090,6 +1104,127 @@ fn resolve_relative_offset(
+     Point { x: x.unwrap_or(0.0), y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0) }
+ }
+ 
++/// Resolve sizing keywords on a block item's `min-width` / `max-width`. (machopo)
++#[inline]
++fn resolve_block_item_min_max_width(
++    tree: &mut impl LayoutPartialTree,
++    item: &BlockItem,
++    stretch_width: Option<f32>,
++    container_inner_width: Option<f32>,
++    parent_size: Size<Option<f32>>,
++) -> (Option<f32>, Option<f32>) {
++    let collapsible = if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE };
++    let min_width = item.min_size.width.or_else(|| {
++        resolve_min_max_sizing_keyword(
++            tree,
++            item.node_id,
++            item.min_size_style.width,
++            stretch_width,
++            container_inner_width,
++            Size::NONE,
++            parent_size,
++            AvailableSpace::MaxContent,
++            crate::AbsoluteAxis::Horizontal,
++            collapsible,
++        )
++    });
++    let max_width = item.max_size.width.or_else(|| {
++        resolve_min_max_sizing_keyword(
++            tree,
++            item.node_id,
++            item.max_size_style.width,
++            stretch_width,
++            container_inner_width,
++            Size::NONE,
++            parent_size,
++            AvailableSpace::MaxContent,
++            crate::AbsoluteAxis::Horizontal,
++            collapsible,
++        )
++    });
++    (min_width, max_width)
++}
++
++/// Resolve sizing keywords on a block item's `min-height` / `max-height`. (machopo)
++#[inline]
++#[allow(clippy::too_many_arguments)]
++fn resolve_block_item_min_max_height(
++    tree: &mut impl LayoutPartialTree,
++    item: &BlockItem,
++    used_width: Option<f32>,
++    container_inner_height: Option<f32>,
++    item_non_auto_margin: Rect<f32>,
++    margins_treated_as_zero: Line<bool>,
++    parent_size: Size<Option<f32>>,
++    measure_intrinsic: bool,
++) -> (Option<f32>, Option<f32>) {
++    let collapsible = if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE };
++    let other_available = used_width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++    let known = Size { width: used_width, height: None };
++    let stretch_height = container_inner_height.map(|mut h| {
++        if !margins_treated_as_zero.start {
++            h -= item_non_auto_margin.top;
++        }
++        if !margins_treated_as_zero.end {
++            h -= item_non_auto_margin.bottom;
++        }
++        h.max(0.0)
++    });
++    let min_height = item.min_size.height.or_else(|| {
++        if item.min_size_style.height.is_stretch() {
++            resolve_stretch_height(
++                item.min_size_style.height,
++                container_inner_height,
++                item_non_auto_margin,
++                margins_treated_as_zero,
++            )
++            .map(|h| h.max(0.0))
++        } else if measure_intrinsic {
++            resolve_min_max_sizing_keyword(
++                tree,
++                item.node_id,
++                item.min_size_style.height,
++                stretch_height,
++                container_inner_height,
++                known,
++                parent_size,
++                other_available,
++                crate::AbsoluteAxis::Vertical,
++                collapsible,
++            )
++        } else {
++            None
++        }
++    });
++    let max_height = item.max_size.height.or_else(|| {
++        if item.max_size_style.height.is_stretch() {
++            resolve_stretch_height(
++                item.max_size_style.height,
++                container_inner_height,
++                item_non_auto_margin,
++                margins_treated_as_zero,
++            )
++            .map(|h| h.max(0.0))
++        } else if measure_intrinsic {
++            resolve_min_max_sizing_keyword(
++                tree,
++                item.node_id,
++                item.max_size_style.height,
++                stretch_height,
++                container_inner_height,
++                known,
++                parent_size,
++                other_available,
++                crate::AbsoluteAxis::Vertical,
++                collapsible,
++            )
++        } else {
++            None
++        }
++    });
++    (min_height, max_height)
++}
++
+ /// Compute the content-based width in the case that the width of the container is not known
+ #[inline]
+ fn determine_content_based_container_width(
+@@ -1103,7 +1238,11 @@ fn determine_content_based_container_width(
+     #[cfg(feature = "float_layout")]
+     let mut float_contribution = FloatIntrinsicWidthCalculator::new(available_width);
+     for item in items.iter().filter(|item| !item.position.is_out_of_flow()) {
+-        let known_dimensions = item.size.maybe_clamp(item.min_size, item.max_size);
++        // machopo: resolve keyword min/max widths for intrinsic container width
++        let (min_width, max_width) = resolve_block_item_min_max_width(tree, item, None, None, Size::NONE);
++        let min_size = Size { width: min_width, height: item.min_size.height };
++        let max_size = Size { width: max_width, height: item.max_size.height };
++        let known_dimensions = item.size.maybe_clamp(min_size, max_size);
+ 
+         let item_x_margin_sum = item
+             .margin
+@@ -1128,13 +1267,12 @@ fn determine_content_based_container_width(
+             );
+             // The cap is the item's min-content contribution, so its fit-content contribution is
+             // min(max-content, max(cap, available))
+-            match (item.min_content_width_cap, item_available_width) {
+-                (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
+-                (Some(cap), AvailableSpace::Definite(available)) => {
+-                    width.min(cap.max(available)).maybe_max(item.min_size.width)
+-                }
++            let width = match (item.min_content_width_cap, item_available_width) {
++                (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(min_width),
++                (Some(cap), AvailableSpace::Definite(available)) => width.min(cap.max(available)).maybe_max(min_width),
+                 _ => width,
+-            }
++            };
++            width.maybe_clamp(min_width, max_width)
+         });
+ 
+         let width = f32_max(width, item.padding_border_sum.width) + item_x_margin_sum;
+@@ -1204,24 +1342,50 @@ fn block_item_known_dimensions(
+                 ),
+             });
+ 
++        // machopo: resolve keyword min/max widths and clamp block item width
++        let (min_width, max_width) =
++            resolve_block_item_min_max_width(tree, item, Some(stretch_width), Some(container_inner_width), parent_size);
++        let used_width = item.size.width.or(keyword_width).unwrap_or(stretch_width).maybe_clamp(min_width, max_width);
++
+         let keyword_height = resolve_stretch_height(
+             item.size_style.height,
+             container_percentage_resolution_height,
+             item_non_auto_margin,
+             children_margins_adjoin_own_edges,
+         );
++        let preferred_height = item.size.height.or(keyword_height);
++        let (min_height, max_height) = resolve_block_item_min_max_height(
++            tree,
++            item,
++            Some(used_width.max(item.padding_border_sum.width)),
++            container_percentage_resolution_height,
++            item_non_auto_margin,
++            children_margins_adjoin_own_edges,
++            parent_size,
++            preferred_height.is_some(),
++        );
++        let used_height = match preferred_height {
++            Some(height) => Some(height.maybe_clamp(min_height, max_height)),
++            None if (item.min_size_style.height.is_stretch() || item.max_size_style.height.is_stretch())
++                && (min_height.is_some() || max_height.is_some()) =>
++            {
++                let width = used_width.max(item.padding_border_sum.width);
++                let measured = tree.measure_child_size(
++                    item.node_id,
++                    Size { width: Some(width), height: None },
++                    parent_size,
++                    Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
++                    SizingMode::InherentSize,
++                    crate::AbsoluteAxis::Vertical,
++                    if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
++                );
++                let clamped = measured.maybe_clamp(min_height, max_height).max(item.padding_border_sum.height);
++                (clamped != measured).then_some(clamped)
++            }
++            None => None,
++        };
+ 
+-        item.size
+-            .map_width(|width| {
+-                Some(
+-                    width
+-                        .or(keyword_width)
+-                        .unwrap_or(stretch_width)
+-                        .maybe_clamp(item.min_size.width, item.max_size.width),
+-                )
+-            })
+-            .map_height(|height| height.or(keyword_height))
+-            .maybe_clamp(item.min_size, item.max_size)
++        Size { width: Some(used_width), height: used_height }
+     }
+ }
+ 
+@@ -1348,6 +1512,79 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                     // The margins of a float never collapse
+                     Line::FALSE,
+                 );
++                // machopo: resolve keyword min/max size bounds on floats
++                let item_known_width =
++                    if item.min_size_style.width.is_sizing_keyword() || item.max_size_style.width.is_sizing_keyword() {
++                        let (min_w, max_w) = resolve_block_item_min_max_width(
++                            tree,
++                            item,
++                            Some(available_width),
++                            Some(container_inner_width),
++                            parent_size,
++                        );
++                        let base_width = item.size.width.or(item_known_width).unwrap_or_else(|| {
++                            tree.measure_child_size(
++                                item.node_id,
++                                Size::NONE,
++                                parent_size,
++                                Size { width: item_available_width, height: AvailableSpace::MaxContent },
++                                SizingMode::ContentSize,
++                                crate::AbsoluteAxis::Horizontal,
++                                Line::FALSE,
++                            )
++                        });
++                        Some(base_width.maybe_clamp(min_w, max_w).max(item.padding_border_sum.width))
++                    } else {
++                        item_known_width
++                    };
++                let item_known_height = if item.min_size_style.height.is_sizing_keyword()
++                    || item.max_size_style.height.is_sizing_keyword()
++                {
++                    let preferred_height = item.size.height.or(item_known_height);
++                    let width_for_height = item_known_width.or(item.size.width).unwrap_or_else(|| {
++                        tree.measure_child_size(
++                            item.node_id,
++                            Size::NONE,
++                            parent_size,
++                            Size { width: item_available_width, height: AvailableSpace::MaxContent },
++                            SizingMode::InherentSize,
++                            crate::AbsoluteAxis::Horizontal,
++                            Line::FALSE,
++                        )
++                    });
++                    let (min_h, max_h) = resolve_block_item_min_max_height(
++                        tree,
++                        item,
++                        Some(width_for_height),
++                        container_percentage_resolution_height,
++                        item_non_auto_margin,
++                        Line::FALSE,
++                        parent_size,
++                        preferred_height.is_some(),
++                    );
++                    match preferred_height {
++                        Some(h) => Some(h.maybe_clamp(min_h, max_h).max(item.padding_border_sum.height)),
++                        None if min_h.is_some() || max_h.is_some() => {
++                            let measured = tree.measure_child_size(
++                                item.node_id,
++                                Size { width: Some(width_for_height), height: None },
++                                parent_size,
++                                Size {
++                                    width: AvailableSpace::Definite(width_for_height),
++                                    height: AvailableSpace::MaxContent,
++                                },
++                                SizingMode::InherentSize,
++                                crate::AbsoluteAxis::Vertical,
++                                Line::FALSE,
++                            );
++                            let clamped = measured.maybe_clamp(min_h, max_h).max(item.padding_border_sum.height);
++                            (clamped != measured).then_some(clamped)
++                        }
++                        None => None,
++                    }
++                } else {
++                    item_known_height
++                };
+                 let mut item_layout = tree.perform_child_layout(
+                     item.node_id,
+                     Size { width: item_known_width, height: item_known_height },
+@@ -1547,7 +1784,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                         // (e.g. a table is never narrower than its min-content width), so its
+                         // laid-out width is checked against the slot too.
+                         // Returns `None` if the item doesn't fit beside the floats at this position.
+-                        let check_laid_out_width = (item.is_table || item.is_compressible_replaced) && !is_stretch;
++                        // machopo: also verify laid-out width when width/min-width/max-width is a sizing keyword
++                        let check_laid_out_width = ((item.is_table || item.is_compressible_replaced) && !is_stretch)
++                            || item.size_style.width.is_sizing_keyword()
++                            || item.min_size_style.width.is_sizing_keyword()
++                            || item.max_size_style.width.is_sizing_keyword();
+                         let fit_to_slot = |tree: &mut Tree, mut slot: BfcSlot, after: Option<usize>| {
+                             if slot.height == f32::INFINITY && !check_laid_out_width {
+                                 return Some(slot);
+diff --git a/src/compute/common/sizing_keyword.rs b/src/compute/common/sizing_keyword.rs
+index b347f4b7a28b4a7fb0657d8c5102445f14a0950c..f3c710d9c991da7837b546dccb6c9a7ae67e9317 100644
+--- a/src/compute/common/sizing_keyword.rs
++++ b/src/compute/common/sizing_keyword.rs
+@@ -54,6 +54,46 @@ pub(crate) fn resolve_sizing_keyword(
+     }
+ }
+ 
++/// Resolve a single-axis sizing keyword on `min_size` / `max_size` without
++/// recursing into the node's own sizing styles (`SizingMode::ContentSize`).
++/// (machopo)
++#[inline]
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn resolve_min_max_sizing_keyword(
++    tree: &mut impl LayoutPartialTree,
++    node: NodeId,
++    style: Dimension,
++    stretch_size: Option<f32>,
++    percent_resolution_basis: Option<f32>,
++    known_dimensions: Size<Option<f32>>,
++    parent_size: Size<Option<f32>>,
++    other_axis_available: AvailableSpace,
++    axis: AbsoluteAxis,
++    vertical_margins_are_collapsible: Line<bool>,
++) -> Option<f32> {
++    if !style.is_sizing_keyword() {
++        return None;
++    }
++    match resolve_sizing_keyword(style, stretch_size, percent_resolution_basis, |val, basis| tree.calc(val, basis))? {
++        SizingKeywordResolution::Exact(size) => Some(size),
++        SizingKeywordResolution::Measure(available) => {
++            let available_space = match axis {
++                AbsoluteAxis::Horizontal => Size { width: available, height: other_axis_available },
++                AbsoluteAxis::Vertical => Size { width: other_axis_available, height: available },
++            };
++            Some(tree.measure_child_size(
++                node,
++                known_dimensions,
++                parent_size,
++                available_space,
++                SizingMode::ContentSize,
++                axis,
++                vertical_margins_are_collapsible,
++            ))
++        }
++    }
++}
++
+ /// The output of [`resolve_absolute_sizing_keywords`]
+ pub(crate) struct AbsoluteSizingKeywordsOutput {
+     /// Whether the height was resolved by measuring the item's content (`min-content`,
+diff --git a/src/compute/flexbox.rs b/src/compute/flexbox.rs
+index 5a368d1c3696d6a54b55d5969be950fc0e598816..59d7f7b8f603b214f963974cd0e59fd6a9fa8eb9 100644
+--- a/src/compute/flexbox.rs
++++ b/src/compute/flexbox.rs
+@@ -25,7 +25,7 @@ use super::common::alignment::apply_alignment_fallback;
+ use super::common::scrollable_overflow::{
+     ScrollableOverflowContainer, compute_scrollable_overflow_contribution, finalize_scrollable_overflow,
+ };
+-use super::common::sizing_keyword::{SizingKeywordResolution, resolve_sizing_keyword};
++use super::common::sizing_keyword::{SizingKeywordResolution, resolve_min_max_sizing_keyword, resolve_sizing_keyword};
+ 
+ /// The intermediate results of a flexbox calculation for a single item
+ struct FlexItem {
+@@ -40,6 +40,10 @@ struct FlexItem {
+     /// The raw size style of this item. Used to detect and resolve sizing
+     /// keywords (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, and `stretch`)
+     size_style: Size<Dimension>,
++    /// Raw `min_size` style for resolving sizing keywords. (machopo)
++    min_size_style: Size<Dimension>,
++    /// Raw `max_size` style for resolving sizing keywords. (machopo)
++    max_size_style: Size<Dimension>,
+     /// The minimum allowable size of this item
+     min_size: Size<Option<f32>>,
+     /// The maximum allowable size of this item
+@@ -271,25 +275,27 @@ pub fn compute_flexbox_layout(
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+ 
+-    let min_size = style
+-        .min_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let max_size = style
+-        .max_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
+-        style
++    // machopo: ignore own min/max size styles under ContentSize
++    let (min_size, max_size, clamped_style_size) = if inputs.sizing_mode == SizingMode::InherentSize {
++        let min_size = style
++            .min_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let max_size = style
++            .max_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let clamped_style_size = style
+             .size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+             .maybe_apply_aspect_ratio(aspect_ratio)
+             .maybe_add(box_sizing_adjustment)
+-            .maybe_clamp(min_size, max_size)
++            .maybe_clamp(min_size, max_size);
++        (min_size, max_size, clamped_style_size)
+     } else {
+-        Size::NONE
++        (Size::NONE, Size::NONE, Size::NONE)
+     };
+ 
+     // If both min and max in a given axis are set and max <= min then this determines the size in that axis
+@@ -363,6 +369,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+         known_dimensions,
+         inputs.known_dimensions_are_definite,
+         parent_size,
++        inputs.sizing_mode,
+     );
+ 
+     // A container with no children has no flex items or lines, so its size follows directly
+@@ -689,6 +696,7 @@ fn compute_constants(
+     known_dimensions: Size<Option<f32>>,
+     known_dimensions_are_definite: Size<bool>,
+     parent_size: Size<Option<f32>>,
++    sizing_mode: SizingMode,
+ ) -> AlgoConstants {
+     let dir = style.flex_direction();
+     let is_row = dir.is_row();
+@@ -784,16 +792,25 @@ fn compute_constants(
+         is_balance,
+         #[cfg(feature = "flexbox_balance")]
+         line_count,
+-        min_size: style
+-            .min_size()
+-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment),
+-        max_size: style
+-            .max_size()
+-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment),
++        // machopo: ignore own min/max size styles under ContentSize
++        min_size: if sizing_mode == SizingMode::InherentSize {
++            style
++                .min_size()
++                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++                .maybe_apply_aspect_ratio(aspect_ratio)
++                .maybe_add(box_sizing_adjustment)
++        } else {
++            Size::NONE
++        },
++        max_size: if sizing_mode == SizingMode::InherentSize {
++            style
++                .max_size()
++                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++                .maybe_apply_aspect_ratio(aspect_ratio)
++                .maybe_add(box_sizing_adjustment)
++        } else {
++            Size::NONE
++        },
+         border,
+         gap,
+         content_box_inset,
+@@ -891,6 +908,8 @@ fn generate_anonymous_flex_items(
+                     .maybe_apply_aspect_ratio(aspect_ratio)
+                     .maybe_add(box_sizing_adjustment),
+                 size_style: child_style.size(),
++                min_size_style: child_style.min_size(),
++                max_size_style: child_style.max_size(),
+                 min_size: child_style
+                     .min_size()
+                     .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
+@@ -1026,12 +1045,49 @@ fn determine_flex_base_size(
+     let dir = constants.dir;
+ 
+     for child in flex_items.iter_mut() {
+-        let child_style = tree.get_flexbox_child_style(child.node);
+-
+         // Parent size for child sizing
+         let cross_axis_parent_size = constants.node_inner_size.cross(dir);
+         let child_parent_size = Size::from_cross(dir, cross_axis_parent_size);
+ 
++        // machopo: resolve cross-axis sizing keywords on `min_size` / `max_size` before clamping available space
++        let cross_percent_basis = if constants.known_cross_size_is_definite { cross_axis_parent_size } else { None };
++        let cross_stretch_size = cross_percent_basis
++            .map(|val| constants.divided_cross_space(val))
++            .maybe_sub(child.margin.cross_axis_sum(dir))
++            .maybe_max(0.0);
++        if child.min_size_style.cross(dir).is_sizing_keyword() {
++            let resolved = resolve_min_max_sizing_keyword(
++                tree,
++                child.node,
++                child.min_size_style.cross(dir),
++                cross_stretch_size,
++                cross_percent_basis,
++                Size::NONE,
++                child_parent_size,
++                AvailableSpace::MaxContent,
++                dir.cross_axis(),
++                Line::FALSE,
++            );
++            child.min_size.set_cross(dir, resolved);
++        }
++        if child.max_size_style.cross(dir).is_sizing_keyword() {
++            let resolved = resolve_min_max_sizing_keyword(
++                tree,
++                child.node,
++                child.max_size_style.cross(dir),
++                cross_stretch_size,
++                cross_percent_basis,
++                Size::NONE,
++                child_parent_size,
++                AvailableSpace::MaxContent,
++                dir.cross_axis(),
++                Line::FALSE,
++            );
++            child.max_size.set_cross(dir, resolved);
++        }
++
++        let child_style = tree.get_flexbox_child_style(child.node);
++
+         // Available space for child sizing (excluding the child's margins)
+         // Min/max sizes transferred through the aspect ratio are taken into account here
+         // https://github.com/w3c/csswg-drafts/issues/10997
+@@ -1096,6 +1152,41 @@ fn determine_flex_base_size(
+ 
+         drop(child_style);
+ 
++        // machopo: resolve main-axis sizing keywords on `min_size` / `max_size`
++        let main_stretch_size = percent_resolution_main_size.maybe_sub(child.margin.main_axis_sum(dir)).maybe_max(0.0);
++        if child.min_size_style.main(dir).is_sizing_keyword() {
++            let resolved = resolve_min_max_sizing_keyword(
++                tree,
++                child.node,
++                child.min_size_style.main(dir),
++                main_stretch_size,
++                percent_resolution_main_size,
++                child_known_dimensions,
++                child_parent_size,
++                cross_axis_available_space,
++                dir.main_axis(),
++                Line::FALSE,
++            );
++            child.min_size.set_main(dir, resolved);
++        }
++        if child.max_size_style.main(dir).is_sizing_keyword() {
++            let resolved = resolve_min_max_sizing_keyword(
++                tree,
++                child.node,
++                child.max_size_style.main(dir),
++                main_stretch_size,
++                percent_resolution_main_size,
++                child_known_dimensions,
++                child_parent_size,
++                cross_axis_available_space,
++                dir.main_axis(),
++                Line::FALSE,
++            );
++            child.max_size.set_main(dir, resolved);
++        }
++        let transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
++        let transferred_max_size = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
++
+         child.flex_basis = 'flex_basis: {
+             // A. If the item has a definite used flex basis, that’s the flex base size.
+ 
+@@ -1105,8 +1196,6 @@ fn determine_flex_base_size(
+             //    cross size and the flex item’s intrinsic aspect ratio.
+ 
+             let main_size = child.size.main(dir);
+-            let main_stretch_size =
+-                percent_resolution_main_size.maybe_sub(child.margin.main_axis_sum(dir)).maybe_max(0.0);
+ 
+             // A flex basis that is a sizing keyword (min-content, max-content, fit-content,
+             // fit-content(...), stretch) is used in place of the main size property: `stretch`
+@@ -1242,8 +1331,13 @@ fn determine_flex_base_size(
+         // be set to their usual values in the cross axis so that wrapping content can wrap correctly.
+         //
+         // See https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
+-        let style_min_main_size =
+-            child.min_size.or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into()).main(dir);
++        // machopo: indefinite `min-*: stretch` in the main axis resolves to 0
++        // rather than invoking flex automatic minimum sizing (csswg#11006).
++        let style_min_main_size = child
++            .min_size
++            .or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into())
++            .main(dir)
++            .or_else(|| child.min_size_style.main(dir).is_stretch().then_some(0.0));
+ 
+         child.resolved_minimum_main_size = style_min_main_size.unwrap_or_else(|| {
+             let min_content_main_size = {
+@@ -2040,16 +2134,6 @@ fn determine_hypothetical_cross_size(
+     for child in line.items.iter_mut() {
+         let padding_border_sum = (child.padding + child.border).cross_axis_sum(constants.dir);
+ 
+-        // An item that will be stretched to a line whose cross size is already known is not measured: its
+-        // hypothetical cross size would be used neither for the line nor for the item
+-        // (see `calculate_cross_size` and `determine_used_cross_size`)
+-        if line_cross_size_is_known
+-            && child.is_stretched(constants.dir)
+-            && !child.participates_in_baseline_alignment(constants.dir)
+-        {
+-            continue;
+-        }
+-
+         // The main size the child is measured at, and the available space passed to it, which excludes the
+         // child's margins. Before the main sizes are resolved the child's is the one its style gives it (if any),
+         // and the container's is not known unless it was passed in: it will be large enough for the child.
+@@ -2069,6 +2153,62 @@ fn determine_hypothetical_cross_size(
+             AvailableSpace::MaxContent
+         };
+ 
++        // machopo: resolve cross-axis `min_size` / `max_size` sizing keywords at the resolved main size
++        let cross_min_style = child.min_size_style.cross(constants.dir);
++        let cross_max_style = child.max_size_style.cross(constants.dir);
++        if cross_min_style.is_sizing_keyword() || cross_max_style.is_sizing_keyword() {
++            let cross_percent_basis = if constants.known_cross_size_is_definite {
++                constants.node_inner_size.cross(constants.dir)
++            } else {
++                None
++            };
++            let cross_stretch_size = cross_percent_basis
++                .map(|val| constants.divided_cross_space(val))
++                .maybe_sub(child.margin.cross_axis_sum(constants.dir))
++                .maybe_max(0.0);
++            let known_for_cross = Size::NONE.with_main(constants.dir, child_main);
++            if cross_min_style.is_sizing_keyword() {
++                let resolved = resolve_min_max_sizing_keyword(
++                    tree,
++                    child.node,
++                    cross_min_style,
++                    cross_stretch_size,
++                    cross_percent_basis,
++                    known_for_cross,
++                    constants.node_inner_size,
++                    child_available_main,
++                    constants.dir.cross_axis(),
++                    Line::FALSE,
++                );
++                child.min_size.set_cross(constants.dir, resolved);
++            }
++            if cross_max_style.is_sizing_keyword() {
++                let resolved = resolve_min_max_sizing_keyword(
++                    tree,
++                    child.node,
++                    cross_max_style,
++                    cross_stretch_size,
++                    cross_percent_basis,
++                    known_for_cross,
++                    constants.node_inner_size,
++                    child_available_main,
++                    constants.dir.cross_axis(),
++                    Line::FALSE,
++                );
++                child.max_size.set_cross(constants.dir, resolved);
++            }
++        }
++
++        // An item that will be stretched to a line whose cross size is already known is not measured: its
++        // hypothetical cross size would be used neither for the line nor for the item
++        // (see `calculate_cross_size` and `determine_used_cross_size`)
++        if line_cross_size_is_known
++            && child.is_stretched(constants.dir)
++            && !child.participates_in_baseline_alignment(constants.dir)
++        {
++            continue;
++        }
++
+         // Sizes transferred through the aspect ratio clamp the hypothetical cross size
+         // https://github.com/w3c/csswg-drafts/issues/10997
+         let transferred_min_cross = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir);
+@@ -2344,6 +2484,13 @@ fn determine_used_cross_size(
+             let child_style = tree.get_flexbox_child_style(child.node);
+             // A cross size of `stretch` stretches to the flex line like align-self: stretch
+             // (but regardless of the alignment style)
++            let line_stretch = (line_cross_size - child.margin.cross_axis_sum(constants.dir)).max(0.0);
++            // machopo: resolve cross-axis `stretch` min/max sizes against the flex line size
++            let min_cross = if child.min_size_style.cross(constants.dir).is_stretch() {
++                Some(line_stretch)
++            } else {
++                child.min_size.cross(constants.dir)
++            };
+             child.target_size.set_cross(
+                 constants.dir,
+                 if child.is_stretched(constants.dir) {
+@@ -2358,11 +2505,33 @@ fn determine_used_cross_size(
+                         .max_size()
+                         .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
+                         .maybe_add(box_sizing_adjustment);
++                    let max_cross = if child.max_size_style.cross(constants.dir).is_stretch() {
++                        Some(line_stretch)
++                    } else {
++                        max_size_ignoring_aspect_ratio.cross(constants.dir).or(child.max_size.cross(constants.dir))
++                    };
+ 
+-                    (line_cross_size - child.margin.cross_axis_sum(constants.dir)).max(0.0).maybe_clamp(
+-                        child.min_size.cross(constants.dir),
+-                        max_size_ignoring_aspect_ratio.cross(constants.dir),
+-                    )
++                    line_stretch.maybe_clamp(min_cross, max_cross)
++                } else if child.min_size_style.cross(constants.dir).is_stretch()
++                    || child.max_size_style.cross(constants.dir).is_stretch()
++                {
++                    let min_cross = if child.min_size_style.cross(constants.dir).is_stretch() {
++                        Some(line_stretch)
++                    } else {
++                        child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir)
++                    };
++                    let max_cross = if child.max_size_style.cross(constants.dir).is_stretch() {
++                        Some(line_stretch)
++                    } else {
++                        child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir)
++                    };
++                    let padding_border_sum = (child.padding + child.border).cross_axis_sum(constants.dir);
++                    child
++                        .size
++                        .cross(constants.dir)
++                        .unwrap_or_else(|| child.hypothetical_inner_size.cross(constants.dir))
++                        .maybe_clamp(min_cross, max_cross)
++                        .max(padding_border_sum)
+                 } else {
+                     child.hypothetical_inner_size.cross(constants.dir)
+                 },
+diff --git a/src/compute/grid/alignment.rs b/src/compute/grid/alignment.rs
+index c6375aeca4818d51b6567470ed03b72ab9e0d5c3..a638c6c64a4e3df218bbb0f3cb9556419f28a2a2 100644
+--- a/src/compute/grid/alignment.rs
++++ b/src/compute/grid/alignment.rs
+@@ -18,7 +18,9 @@ use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
+ use crate::compute::common::scrollable_overflow::{
+     ScrollableOverflowContainer, compute_scrollable_overflow_contribution,
+ };
+-use crate::compute::common::sizing_keyword::{SizingKeywordResolution, resolve_sizing_keyword};
++use crate::compute::common::sizing_keyword::{
++    SizingKeywordResolution, resolve_min_max_sizing_keyword, resolve_sizing_keyword,
++};
+ use crate::{AbsoluteAxis, BoxSizing, Direction, LayoutGridContainer};
+ 
+ /// Align the grid tracks within the grid according to the align-content (rows) or
+@@ -150,19 +152,20 @@ pub(super) fn align_and_position_item(
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+ 
+     let size_style = style.size();
++    // machopo: retain raw min/max size styles to resolve sizing keywords
++    let min_size_style = style.min_size();
++    let max_size_style = style.max_size();
+     let inherent_size = size_style
+         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment);
+-    let min_size = style
+-        .min_size()
++    let mut min_size = min_size_style
+         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
+         .maybe_add(box_sizing_adjustment)
+         .or(padding_border_size.map(Some))
+         .maybe_max(padding_border_size)
+         .maybe_apply_aspect_ratio(aspect_ratio);
+-    let max_size = style
+-        .max_size()
++    let mut max_size = max_size_style
+         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment);
+@@ -212,6 +215,44 @@ pub(super) fn align_and_position_item(
+         height: (grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - baseline_shim).max(0.0),
+     };
+ 
++    // machopo: resolve horizontal min/max sizing keywords (and vertical `stretch`) for final grid item layout
++    if min_size_style.width.is_sizing_keyword() {
++        if let Some(w) = resolve_min_max_sizing_keyword(
++            tree,
++            node,
++            min_size_style.width,
++            Some(grid_area_minus_item_margins_size.width),
++            Some(containing_block_size.width),
++            Size::NONE,
++            containing_block_size.map(Option::Some),
++            AvailableSpace::Definite(grid_area_minus_item_margins_size.height),
++            AbsoluteAxis::Horizontal,
++            Line::FALSE,
++        ) {
++            min_size.width = Some(w.max(padding_border_size.width));
++        }
++    }
++    if max_size_style.width.is_sizing_keyword() {
++        max_size.width = resolve_min_max_sizing_keyword(
++            tree,
++            node,
++            max_size_style.width,
++            Some(grid_area_minus_item_margins_size.width),
++            Some(containing_block_size.width),
++            Size::NONE,
++            containing_block_size.map(Option::Some),
++            AvailableSpace::Definite(grid_area_minus_item_margins_size.height),
++            AbsoluteAxis::Horizontal,
++            Line::FALSE,
++        );
++    }
++    if min_size_style.height.is_stretch() {
++        min_size.height = Some(grid_area_minus_item_margins_size.height.max(padding_border_size.height));
++    }
++    if max_size_style.height.is_stretch() {
++        max_size.height = Some(grid_area_minus_item_margins_size.height);
++    }
++
+     // A size that is a sizing keyword (min-content, max-content, fit-content,
+     // fit-content(...), stretch) either resolves to an exact size or is resolved
+     // by measuring the item under the corresponding available space constraint
+@@ -351,6 +392,47 @@ pub(super) fn align_and_position_item(
+     // Reapply aspect ratio after stretch and absolute position height adjustments
+     let Size { width, height } = Size { width, height }.maybe_apply_aspect_ratio(aspect_ratio);
+ 
++    // machopo: resolve vertical intrinsic min/max sizing keywords once width is known
++    if (min_size_style.height.is_sizing_keyword() && !min_size_style.height.is_stretch())
++        || (max_size_style.height.is_sizing_keyword() && !max_size_style.height.is_stretch())
++    {
++        let clamped_width = width.maybe_clamp(min_size.width, max_size.width);
++        let other_available = clamped_width
++            .map(AvailableSpace::Definite)
++            .unwrap_or(AvailableSpace::Definite(grid_area_minus_item_margins_size.width));
++        let known_for_height = Size { width: clamped_width, height: None };
++        if min_size_style.height.is_sizing_keyword() && !min_size_style.height.is_stretch() {
++            if let Some(h) = resolve_min_max_sizing_keyword(
++                tree,
++                node,
++                min_size_style.height,
++                Some(grid_area_minus_item_margins_size.height),
++                Some(containing_block_size.height),
++                known_for_height,
++                containing_block_size.map(Option::Some),
++                other_available,
++                AbsoluteAxis::Vertical,
++                Line::FALSE,
++            ) {
++                min_size.height = Some(h.max(padding_border_size.height));
++            }
++        }
++        if max_size_style.height.is_sizing_keyword() && !max_size_style.height.is_stretch() {
++            max_size.height = resolve_min_max_sizing_keyword(
++                tree,
++                node,
++                max_size_style.height,
++                Some(grid_area_minus_item_margins_size.height),
++                Some(containing_block_size.height),
++                known_for_height,
++                containing_block_size.map(Option::Some),
++                other_available,
++                AbsoluteAxis::Vertical,
++                Line::FALSE,
++            );
++        }
++    }
++
+     // Clamp size by min and max width/height
+     let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);
+ 
+diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
+index a4690fbc1082d0c6b6ef45c9ef028cd563300b66..6bac79a5fd24fc679e8c547db333eade6602b0f4 100644
+--- a/src/compute/grid/mod.rs
++++ b/src/compute/grid/mod.rs
+@@ -113,24 +113,26 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+ 
+-    let min_size = style
+-        .min_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let max_size = style
+-        .max_size()
+-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
+-    let preferred_size = if inputs.sizing_mode == SizingMode::InherentSize {
+-        style
++    // machopo: ignore own min/max size styles under ContentSize
++    let (min_size, max_size, preferred_size) = if inputs.sizing_mode == SizingMode::InherentSize {
++        let min_size = style
++            .min_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let max_size = style
++            .max_size()
++            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
++            .maybe_apply_aspect_ratio(aspect_ratio)
++            .maybe_add(box_sizing_adjustment);
++        let preferred_size = style
+             .size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+             .maybe_apply_aspect_ratio(style.aspect_ratio())
+-            .maybe_add(box_sizing_adjustment)
++            .maybe_add(box_sizing_adjustment);
++        (min_size, max_size, preferred_size)
+     } else {
+-        Size::NONE
++        (Size::NONE, Size::NONE, Size::NONE)
+     };
+ 
+     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
+diff --git a/src/compute/grid/types/grid_item.rs b/src/compute/grid/types/grid_item.rs
+index 4a4e0a2c1357881f83fb90e29b4792e604127ce6..b6afd89aeca55b18dbf24e10202f43a4e8eaa8b3 100644
+--- a/src/compute/grid/types/grid_item.rs
++++ b/src/compute/grid/types/grid_item.rs
+@@ -1,6 +1,8 @@
+ //! Contains GridItem used to represent a single grid item during layout
+ use super::GridTrack;
+-use crate::compute::common::sizing_keyword::{SizingKeywordResolution, resolve_sizing_keyword};
++use crate::compute::common::sizing_keyword::{
++    SizingKeywordResolution, resolve_min_max_sizing_keyword, resolve_sizing_keyword,
++};
+ use crate::compute::grid::OriginZeroLine;
+ use crate::geometry::AbstractAxis;
+ use crate::geometry::{Line, Point, Rect, Size};
+@@ -48,10 +50,11 @@ pub(in super::super) struct GridItem {
+     pub box_sizing: BoxSizing,
+     /// The item's size style
+     pub size: Size<Dimension>,
++    // machopo: allow sizing keywords on grid item min_size / max_size
+     /// The item's min_size style
+-    pub min_size: Size<LengthPercentageAuto>,
++    pub min_size: Size<Dimension>,
+     /// The item's max_size style
+-    pub max_size: Size<LengthPercentageAuto>,
++    pub max_size: Size<Dimension>,
+     /// The item's aspect_ratio style
+     pub aspect_ratio: Option<f32>,
+     /// The item's padding style
+@@ -366,6 +369,48 @@ impl GridItem {
+ 
+         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins).maybe_max(Size::ZERO);
+ 
++        // machopo: resolve keyword min/max sizes for grid item known_dimensions
++        let mut min_size = min_size;
++        let mut max_size = max_size;
++        if self.min_size.width.is_sizing_keyword() {
++            if let Some(w) = resolve_min_max_sizing_keyword(
++                tree,
++                self.node,
++                self.min_size.width,
++                grid_area_minus_item_margins_size.width,
++                grid_area_size.width,
++                Size::NONE,
++                grid_area_size,
++                grid_area_minus_item_margins_size.height.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
++                crate::AbsoluteAxis::Horizontal,
++                Line::FALSE,
++            ) {
++                min_size.width = Some(w.max(padding_border_size.width));
++            }
++        }
++        if self.max_size.width.is_sizing_keyword() {
++            max_size.width = resolve_min_max_sizing_keyword(
++                tree,
++                self.node,
++                self.max_size.width,
++                grid_area_minus_item_margins_size.width,
++                grid_area_size.width,
++                Size::NONE,
++                grid_area_size,
++                grid_area_minus_item_margins_size.height.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
++                crate::AbsoluteAxis::Horizontal,
++                Line::FALSE,
++            );
++        }
++        if self.min_size.height.is_stretch() {
++            if let Some(h) = grid_area_minus_item_margins_size.height {
++                min_size.height = Some(h.max(padding_border_size.height));
++            }
++        }
++        if self.max_size.height.is_stretch() {
++            max_size.height = grid_area_minus_item_margins_size.height;
++        }
++
+         // If node is absolutely positioned and width is not set explicitly, then deduce it
+         // from left, right and container_content_box if both are set.
+         let width = inherent_size.width.or_else(|| {
+@@ -429,6 +474,47 @@ impl GridItem {
+         // Reapply aspect ratio after stretch and absolute position height adjustments
+         let Size { width, height } = Size { width, height }.maybe_apply_aspect_ratio(aspect_ratio);
+ 
++        // machopo: resolve vertical intrinsic min/max sizing keywords once width is known
++        if (self.min_size.height.is_sizing_keyword() && !self.min_size.height.is_stretch())
++            || (self.max_size.height.is_sizing_keyword() && !self.max_size.height.is_stretch())
++        {
++            let clamped_width = width.maybe_clamp(min_size.width, max_size.width);
++            let other_available = clamped_width
++                .or(grid_area_minus_item_margins_size.width)
++                .map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++            let known_for_height = Size { width: clamped_width, height: None };
++            if self.min_size.height.is_sizing_keyword() && !self.min_size.height.is_stretch() {
++                if let Some(h) = resolve_min_max_sizing_keyword(
++                    tree,
++                    self.node,
++                    self.min_size.height,
++                    grid_area_minus_item_margins_size.height,
++                    grid_area_size.height,
++                    known_for_height,
++                    grid_area_size,
++                    other_available,
++                    crate::AbsoluteAxis::Vertical,
++                    Line::FALSE,
++                ) {
++                    min_size.height = Some(h.max(padding_border_size.height));
++                }
++            }
++            if self.max_size.height.is_sizing_keyword() && !self.max_size.height.is_stretch() {
++                max_size.height = resolve_min_max_sizing_keyword(
++                    tree,
++                    self.node,
++                    self.max_size.height,
++                    grid_area_minus_item_margins_size.height,
++                    grid_area_size.height,
++                    known_for_height,
++                    grid_area_size,
++                    other_available,
++                    crate::AbsoluteAxis::Vertical,
++                    Line::FALSE,
++                );
++            }
++        }
++
+         // Clamp size by min and max width/height
+         let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);
+ 
+@@ -551,7 +637,7 @@ impl GridItem {
+         // Spec:
+         // https://www.w3.org/TR/css-grid-1/#grid-item-sizing
+         // https://www.w3.org/TR/css-grid-1/#algo-overview
+-        tree.measure_child_size(
++        let size = tree.measure_child_size(
+             self.node,
+             known_dimensions,
+             grid_area_size,
+@@ -566,7 +652,8 @@ impl GridItem {
+             SizingMode::InherentSize,
+             axis.as_abs_naive(),
+             Line::FALSE,
+-        )
++        );
++        self.clamp_by_keyword_min_max(axis, size, tree, grid_area_size, known_dimensions)
+     }
+ 
+     /// Retrieve the item's min content contribution from the cache or compute it using the provided parameters
+@@ -602,7 +689,7 @@ impl GridItem {
+         // See the min-content path above. Max-content measurement uses the same containing-block
+         // basis so percentage-dependent item geometry is measured from the grid area rather than
+         // from the container.
+-        tree.measure_child_size(
++        let size = tree.measure_child_size(
+             self.node,
+             known_dimensions,
+             grid_area_size,
+@@ -617,7 +704,72 @@ impl GridItem {
+             SizingMode::InherentSize,
+             axis.as_abs_naive(),
+             Line::FALSE,
+-        )
++        );
++        self.clamp_by_keyword_min_max(axis, size, tree, grid_area_size, known_dimensions)
++    }
++
++    /// Clamp a measured intrinsic grid item contribution by keyword min/max bounds. (machopo)
++    fn clamp_by_keyword_min_max(
++        &self,
++        axis: AbstractAxis,
++        size: f32,
++        tree: &mut impl LayoutPartialTree,
++        grid_area_size: Size<Option<f32>>,
++        known_dimensions: Size<Option<f32>>,
++    ) -> f32 {
++        let min_style = self.min_size.get(axis);
++        let max_style = self.max_size.get(axis);
++        if !min_style.is_sizing_keyword() && !max_style.is_sizing_keyword() {
++            return size;
++        }
++        let margins = self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
++        let stretch_size = grid_area_size.get(axis).maybe_sub(margins.get(axis)).maybe_max(0.0);
++        let other_available = known_dimensions
++            .get(axis.other())
++            .or_else(|| grid_area_size.get(axis.other()).maybe_sub(margins.get(axis.other())).maybe_max(0.0))
++            .map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++        let known = known_dimensions.with(axis, None);
++        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
++        let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
++        let pb = (padding + border).sum_axes().get(axis);
++        let box_sizing_adj = if self.box_sizing == BoxSizing::ContentBox { pb } else { 0.0 };
++        let min_val = if min_style.is_sizing_keyword() {
++            resolve_min_max_sizing_keyword(
++                tree,
++                self.node,
++                min_style,
++                stretch_size,
++                grid_area_size.get(axis),
++                known,
++                grid_area_size,
++                other_available,
++                axis.as_abs_naive(),
++                Line::FALSE,
++            )
++        } else {
++            min_style
++                .maybe_resolve(grid_area_size.get(axis), |val, basis| tree.calc(val, basis))
++                .maybe_add(box_sizing_adj)
++        };
++        let max_val = if max_style.is_sizing_keyword() {
++            resolve_min_max_sizing_keyword(
++                tree,
++                self.node,
++                max_style,
++                stretch_size,
++                grid_area_size.get(axis),
++                known,
++                grid_area_size,
++                other_available,
++                axis.as_abs_naive(),
++                Line::FALSE,
++            )
++        } else {
++            max_style
++                .maybe_resolve(grid_area_size.get(axis), |val, basis| tree.calc(val, basis))
++                .maybe_add(box_sizing_adj)
++        };
++        size.maybe_clamp(min_val, max_val).max(pb)
+     }
+ 
+     /// Subtract the item's margins (and baseline shim) from the definite axes of the space available
+@@ -729,9 +881,51 @@ impl GridItem {
+                 let basis = grid_area_size.get(axis);
+                 let max_size_basis = if self.is_replaced { basis.or(Some(0.0)) } else { basis };
+                 let adjustment = box_sizing_adjustment.get(axis);
+-                let min_size = min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis));
+-                let max_size = max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis));
+-                size.maybe_clamp(min_size.maybe_add(adjustment), max_size.maybe_add(adjustment))
++                // machopo: resolve keyword min/max sizes when clamping a definite preferred size
++                let margins = if min_size.is_sizing_keyword() || max_size.is_sizing_keyword() {
++                    self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree)
++                } else {
++                    Size::ZERO
++                };
++                let stretch_size = basis.maybe_sub(margins.get(axis)).maybe_max(0.0);
++                let other_available = grid_area_size
++                    .get(axis.other())
++                    .maybe_sub(margins.get(axis.other()))
++                    .maybe_max(0.0)
++                    .map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++                let min_size = if min_size.is_sizing_keyword() {
++                    resolve_min_max_sizing_keyword(
++                        tree,
++                        self.node,
++                        min_size,
++                        stretch_size,
++                        basis,
++                        Size::NONE,
++                        grid_area_size,
++                        other_available,
++                        axis.as_abs_naive(),
++                        Line::FALSE,
++                    )
++                } else {
++                    min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis)).maybe_add(adjustment)
++                };
++                let max_size = if max_size.is_sizing_keyword() {
++                    resolve_min_max_sizing_keyword(
++                        tree,
++                        self.node,
++                        max_size,
++                        stretch_size,
++                        basis,
++                        Size::NONE,
++                        grid_area_size,
++                        other_available,
++                        axis.as_abs_naive(),
++                        Line::FALSE,
++                    )
++                } else {
++                    max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis)).maybe_add(adjustment)
++                };
++                size.maybe_clamp(min_size, max_size)
+             })
+             .or_else(|| {
+                 // A preferred size that is a sizing keyword other than `stretch` does not behave as auto,
+@@ -741,6 +935,29 @@ impl GridItem {
+                     .then(|| self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size))
+             })
+             .or_else(|| {
++                // machopo: resolve keyword min_size (except indefinite stretch) for minimum contribution
++                let min_style = self.min_size.get(axis);
++                if min_style.is_sizing_keyword() {
++                    let margins = self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
++                    let stretch_size = grid_area_size.get(axis).maybe_sub(margins.get(axis)).maybe_max(0.0);
++                    let other_available = grid_area_size
++                        .get(axis.other())
++                        .maybe_sub(margins.get(axis.other()))
++                        .maybe_max(0.0)
++                        .map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++                    return resolve_min_max_sizing_keyword(
++                        tree,
++                        self.node,
++                        min_style,
++                        stretch_size,
++                        grid_area_size.get(axis),
++                        Size::NONE,
++                        grid_area_size,
++                        other_available,
++                        axis.as_abs_naive(),
++                        Line::FALSE,
++                    );
++                }
+                 self.min_size
+                     .maybe_resolve(grid_area_size.map(|size| size.unwrap_or(0.0)), |val, basis| tree.calc(val, basis))
+                     .maybe_apply_aspect_ratio(self.aspect_ratio)
+diff --git a/src/compute/leaf.rs b/src/compute/leaf.rs
+index 1394861136d72f1a6237f63af152cf8cdd7420d2..4db0816e6329b91e9e9117c75a03e88cede514e1 100644
+--- a/src/compute/leaf.rs
++++ b/src/compute/leaf.rs
+@@ -242,7 +242,7 @@ impl LeafSizing {
+ mod tests {
+     use super::*;
+     use crate::style_helpers::{FromLength, TaffyAuto};
+-    use crate::{Dimension, LengthPercentage, LengthPercentageAuto, Style};
++    use crate::{Dimension, LengthPercentage, Style};
+ 
+     fn assert_leaf_size(
+         style: Style,
+@@ -304,10 +304,7 @@ mod tests {
+         };
+         assert_leaf_size(style.clone(), Size::NONE, Size::ZERO, Size { width: 100.0, height: 44.0 }, false);
+         assert_leaf_size(
+-            Style {
+-                max_size: Size { width: LengthPercentageAuto::from_length(60.0), height: LengthPercentageAuto::AUTO },
+-                ..style.clone()
+-            },
++            Style { max_size: Size { width: Dimension::from_length(60.0), height: Dimension::AUTO }, ..style.clone() },
+             Size::NONE,
+             Size::ZERO,
+             Size { width: 80.0, height: 34.0 },
+@@ -324,7 +321,7 @@ mod tests {
+ 
+     #[test]
+     fn aspect_ratio_respects_max_height_on_either_side_of_transfer() {
+-        let max_size = Size { width: LengthPercentageAuto::AUTO, height: LengthPercentageAuto::from_length(25.0) };
++        let max_size = Size { width: Dimension::AUTO, height: Dimension::from_length(25.0) };
+         let style = Style {
+             size: Size { width: Dimension::AUTO, height: Dimension::from_length(100.0) },
+             max_size,
+@@ -359,10 +356,7 @@ mod tests {
+             true,
+         );
+         assert_leaf_size(
+-            Style {
+-                max_size: Size { width: LengthPercentageAuto::AUTO, height: LengthPercentageAuto::from_length(25.0) },
+-                ..style
+-            },
++            Style { max_size: Size { width: Dimension::AUTO, height: Dimension::from_length(25.0) }, ..style },
+             Size { width: Some(100.0), height: None },
+             Size::ZERO,
+             Size { width: 100.0, height: 25.0 },
+diff --git a/src/compute/mod.rs b/src/compute/mod.rs
+index 44ba4f94febeceaaced50bbce06b9d74d772b773..f7b673d7cb86935d0e60859b7b74469b6c60ab86 100644
+--- a/src/compute/mod.rs
++++ b/src/compute/mod.rs
+@@ -220,22 +220,53 @@ fn compute_in_flow_root_layout(
+             let box_sizing_adjustment =
+                 if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+ 
+-            let min_size = style
+-                .min_size()
++            let size_style = style.size();
++            let min_size_style = style.min_size();
++            let max_size_style = style.max_size();
++            let mut min_size = min_size_style
+                 .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+                 .maybe_apply_aspect_ratio(aspect_ratio)
+                 .maybe_add(box_sizing_adjustment);
+-            let max_size = style
+-                .max_size()
++            let mut max_size = max_size_style
+                 .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+                 .maybe_apply_aspect_ratio(aspect_ratio)
+                 .maybe_add(box_sizing_adjustment);
+-            let clamped_style_size = style
+-                .size()
++            let style_size = size_style
+                 .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+                 .maybe_apply_aspect_ratio(aspect_ratio)
+-                .maybe_add(box_sizing_adjustment)
+-                .maybe_clamp(min_size, max_size);
++                .maybe_add(box_sizing_adjustment);
++            drop(style);
++
++            // machopo: resolve sizing keywords on root block `min_size` / `max_size`
++            if min_size_style.width.is_sizing_keyword() {
++                min_size.width = common::sizing_keyword::resolve_min_max_sizing_keyword(
++                    tree,
++                    root,
++                    min_size_style.width,
++                    root_available_space.width.into_option(),
++                    parent_size.width,
++                    Size::NONE,
++                    parent_size,
++                    AvailableSpace::MaxContent,
++                    crate::AbsoluteAxis::Horizontal,
++                    Line::FALSE,
++                );
++            }
++            if max_size_style.width.is_sizing_keyword() {
++                max_size.width = common::sizing_keyword::resolve_min_max_sizing_keyword(
++                    tree,
++                    root,
++                    max_size_style.width,
++                    root_available_space.width.into_option(),
++                    parent_size.width,
++                    Size::NONE,
++                    parent_size,
++                    AvailableSpace::MaxContent,
++                    crate::AbsoluteAxis::Horizontal,
++                    Line::FALSE,
++                );
++            }
++            let clamped_style_size = style_size.maybe_clamp(min_size, max_size);
+ 
+             // If both min and max in a given axis are set and max <= min then this determines the size in that axis
+             let min_max_definite_size = min_size.zip_map(max_size, |min, max| match (min, max) {
+@@ -244,14 +275,71 @@ fn compute_in_flow_root_layout(
+             });
+ 
+             // Block nodes automatically stretch fit their width to fit available space if available space is definite
+-            let available_space_based_size = Size { width: root_available_space.width.into_option(), height: None };
++            let available_space_based_size = Size {
++                width: root_available_space.width.into_option().maybe_clamp(min_size.width, max_size.width),
++                height: None,
++            };
+ 
+-            let styled_based_known_dimensions = known_dimensions
++            let mut styled_based_known_dimensions = known_dimensions
+                 .or(min_max_definite_size)
+                 .or(clamped_style_size)
+                 .or(available_space_based_size)
+                 .maybe_max(padding_border_size);
+ 
++            // machopo: resolve vertical sizing keywords on root block `min_size` / `max_size`
++            if min_size_style.height.is_sizing_keyword() || max_size_style.height.is_sizing_keyword() {
++                let used_width = styled_based_known_dimensions.width;
++                let other_available = used_width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
++                let has_height = styled_based_known_dimensions.height.is_some();
++                if min_size_style.height.is_stretch() || (has_height && min_size_style.height.is_sizing_keyword()) {
++                    min_size.height = common::sizing_keyword::resolve_min_max_sizing_keyword(
++                        tree,
++                        root,
++                        min_size_style.height,
++                        root_available_space.height.into_option(),
++                        parent_size.height,
++                        Size { width: used_width, height: None },
++                        parent_size,
++                        other_available,
++                        crate::AbsoluteAxis::Vertical,
++                        Line::FALSE,
++                    );
++                }
++                if max_size_style.height.is_stretch() || (has_height && max_size_style.height.is_sizing_keyword()) {
++                    max_size.height = common::sizing_keyword::resolve_min_max_sizing_keyword(
++                        tree,
++                        root,
++                        max_size_style.height,
++                        root_available_space.height.into_option(),
++                        parent_size.height,
++                        Size { width: used_width, height: None },
++                        parent_size,
++                        other_available,
++                        crate::AbsoluteAxis::Vertical,
++                        Line::FALSE,
++                    );
++                }
++                if let Some(height) = styled_based_known_dimensions.height {
++                    styled_based_known_dimensions.height =
++                        Some(height.maybe_clamp(min_size.height, max_size.height).max(padding_border_size.height));
++                } else if min_size.height.is_some() || max_size.height.is_some() {
++                    let measured = tree.measure_child_size(
++                        root,
++                        Size { width: used_width, height: None },
++                        parent_size,
++                        Size { width: other_available, height: AvailableSpace::MaxContent },
++                        SizingMode::InherentSize,
++                        crate::AbsoluteAxis::Vertical,
++                        Line::FALSE,
++                    );
++                    let clamped =
++                        measured.maybe_clamp(min_size.height, max_size.height).max(padding_border_size.height);
++                    if clamped != measured {
++                        styled_based_known_dimensions.height = Some(clamped);
++                    }
++                }
++            }
++
+             known_dimensions = styled_based_known_dimensions;
+         }
+     }
+diff --git a/src/compute/oof.rs b/src/compute/oof.rs
+index 70b88ecc461dc399b9c9dee9fa16a9f456bfc098..344db593fbe63a038507da19fbda3fba2bfe0054 100644
+--- a/src/compute/oof.rs
++++ b/src/compute/oof.rs
+@@ -23,7 +23,7 @@ use crate::{AxisStaticEdge, BoxSizing, Direction};
+ use super::common::scrollable_overflow::{
+     ScrollableOverflowContainer, compute_scrollable_overflow_contribution, finalize_scrollable_overflow,
+ };
+-use super::common::sizing_keyword::resolve_absolute_sizing_keywords;
++use super::common::sizing_keyword::{resolve_absolute_sizing_keywords, resolve_min_max_sizing_keyword};
+ 
+ /// Resolve the final static offset of an out-of-flow box from its static position, given the
+ /// box's final size and resolved margins.
+@@ -547,19 +547,20 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+ 
+     // Compute known dimensions from min/max/inherent size styles
+     let size_style = child_style.size();
++    // machopo: retain raw min/max size styles to resolve sizing keywords
++    let min_size_style = child_style.min_size();
++    let max_size_style = child_style.max_size();
+     let style_size = size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment);
+-    let mut min_size = child_style
+-        .min_size()
++    let mut min_size = min_size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment)
+         .or(padding_border_sum.map(Some))
+         .maybe_max(padding_border_sum);
+-    let max_size = child_style
+-        .max_size()
++    let mut max_size = max_size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment);
+@@ -618,6 +619,50 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+         is_scroll_axis: container_overflow.y.is_scroll_container(),
+     };
+     let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
++    // machopo: resolve horizontal min/max sizing keywords (and vertical `stretch`) before sizing the OOF box
++    if min_size_style.width.is_sizing_keyword() {
++        if let Some(w) = resolve_min_max_sizing_keyword(
++            tree,
++            candidate.node,
++            min_size_style.width,
++            Some(stretch_fit_size.width),
++            Some(area_size.width),
++            Size::NONE,
++            area_size.map(Some),
++            AvailableSpace::Definite(stretch_fit_size.height),
++            crate::AbsoluteAxis::Horizontal,
++            Line::FALSE,
++        ) {
++            min_size.width = Some(w.max(padding_border_sum.width));
++        }
++    }
++    if max_size_style.width.is_sizing_keyword() {
++        max_size.width = resolve_min_max_sizing_keyword(
++            tree,
++            candidate.node,
++            max_size_style.width,
++            Some(stretch_fit_size.width),
++            Some(area_size.width),
++            Size::NONE,
++            area_size.map(Some),
++            AvailableSpace::Definite(stretch_fit_size.height),
++            crate::AbsoluteAxis::Horizontal,
++            Line::FALSE,
++        );
++    }
++    if min_size_style.height.is_stretch() {
++        min_size.height = Some(stretch_fit_size.height.max(padding_border_sum.height));
++    }
++    if max_size_style.height.is_stretch() {
++        max_size.height = Some(stretch_fit_size.height);
++    }
++    if min_size_style.width.is_sizing_keyword()
++        || max_size_style.width.is_sizing_keyword()
++        || min_size_style.height.is_stretch()
++        || max_size_style.height.is_stretch()
++    {
++        known_dimensions = style_size.maybe_clamp(min_size, max_size);
++    }
+     // The space available to the box's border box is its stretch-fit size (the IMCB minus its
+     // non-auto margins). The available space for a table never exceeds that of the containing
+     // block (minus the margins) <https://www.w3.org/TR/css-tables-3/#abspos>
+@@ -686,6 +731,48 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+         }
+     }
+ 
++    // machopo: resolve vertical intrinsic min/max sizing keywords once width is known
++    if (min_size_style.height.is_sizing_keyword() && !min_size_style.height.is_stretch())
++        || (max_size_style.height.is_sizing_keyword() && !max_size_style.height.is_stretch())
++    {
++        let other_available = known_dimensions
++            .width
++            .map(AvailableSpace::Definite)
++            .unwrap_or(AvailableSpace::Definite(stretch_fit_size.width));
++        let known_for_height = Size { width: known_dimensions.width, height: None };
++        if min_size_style.height.is_sizing_keyword() && !min_size_style.height.is_stretch() {
++            if let Some(h) = resolve_min_max_sizing_keyword(
++                tree,
++                candidate.node,
++                min_size_style.height,
++                Some(stretch_fit_size.height),
++                Some(area_size.height),
++                known_for_height,
++                area_size.map(Some),
++                other_available,
++                crate::AbsoluteAxis::Vertical,
++                Line::FALSE,
++            ) {
++                min_size.height = Some(h.max(padding_border_sum.height));
++            }
++        }
++        if max_size_style.height.is_sizing_keyword() && !max_size_style.height.is_stretch() {
++            max_size.height = resolve_min_max_sizing_keyword(
++                tree,
++                candidate.node,
++                max_size_style.height,
++                Some(stretch_fit_size.height),
++                Some(area_size.height),
++                known_for_height,
++                area_size.map(Some),
++                other_available,
++                crate::AbsoluteAxis::Vertical,
++                Line::FALSE,
++            );
++        }
++        known_dimensions.height = known_dimensions.height.maybe_clamp(min_size.height, max_size.height);
++    }
++
+     // A height that is measured from the box's content (rather than coming from its styles, its
+     // containing block, or an aspect ratio) is not definite: percentage heights of the box's
+     // children do not resolve against it.
+diff --git a/src/style/mod.rs b/src/style/mod.rs
+index 5ccd1368dd398e2eeb1d29c400cbcc1c62432459..88a5e25727bd6792e398387c2b5fc321bbd29dde 100644
+--- a/src/style/mod.rs
++++ b/src/style/mod.rs
+@@ -165,14 +165,15 @@ pub trait CoreStyle {
+     fn size(&self) -> Size<Dimension> {
+         Style::<Self::CustomIdent>::DEFAULT.size
+     }
++    // machopo: allow sizing keywords on min_size and max_size
+     /// Controls the minimum size of the item
+     #[inline(always)]
+-    fn min_size(&self) -> Size<LengthPercentageAuto> {
++    fn min_size(&self) -> Size<Dimension> {
+         Style::<Self::CustomIdent>::DEFAULT.min_size
+     }
+     /// Controls the maximum size of the item
+     #[inline(always)]
+-    fn max_size(&self) -> Size<LengthPercentageAuto> {
++    fn max_size(&self) -> Size<Dimension> {
+         Style::<Self::CustomIdent>::DEFAULT.max_size
+     }
+     /// Sets the preferred aspect ratio for the item
+@@ -752,12 +753,13 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
+     /// Sets the initial size of the item
+     #[cfg_attr(feature = "serde", serde(default = "style_helpers::auto"))]
+     pub size: Size<Dimension>,
++    // machopo: allow sizing keywords on min_size and max_size
+     /// Controls the minimum size of the item
+     #[cfg_attr(feature = "serde", serde(default = "style_helpers::auto"))]
+-    pub min_size: Size<LengthPercentageAuto>,
++    pub min_size: Size<Dimension>,
+     /// Controls the maximum size of the item
+     #[cfg_attr(feature = "serde", serde(default = "style_helpers::auto"))]
+-    pub max_size: Size<LengthPercentageAuto>,
++    pub max_size: Size<Dimension>,
+     /// Sets the preferred aspect ratio for the item
+     ///
+     /// The ratio is calculated as width divided by height.
+@@ -1008,11 +1010,11 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
+         self.size
+     }
+     #[inline(always)]
+-    fn min_size(&self) -> Size<LengthPercentageAuto> {
++    fn min_size(&self) -> Size<Dimension> {
+         self.min_size
+     }
+     #[inline(always)]
+-    fn max_size(&self) -> Size<LengthPercentageAuto> {
++    fn max_size(&self) -> Size<Dimension> {
+         self.max_size
+     }
+     #[inline(always)]
+@@ -1116,11 +1118,11 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
+         (*self).size()
+     }
+     #[inline(always)]
+-    fn min_size(&self) -> Size<LengthPercentageAuto> {
++    fn min_size(&self) -> Size<Dimension> {
+         (*self).min_size()
+     }
+     #[inline(always)]
+-    fn max_size(&self) -> Size<LengthPercentageAuto> {
++    fn max_size(&self) -> Size<Dimension> {
+         (*self).max_size()
+     }
+     #[inline(always)]
+diff --git a/tests/hand_written.rs b/tests/hand_written.rs
+index 38e1d7f43561adbb2900221b73606dd782f7cc46..17097918196c8cd2ef7db304d5be54231b85d76b 100644
+--- a/tests/hand_written.rs
++++ b/tests/hand_written.rs
+@@ -17,6 +17,7 @@ mod hand_written {
+     mod initial_containing_block;
+     mod measure;
+     mod min_max_overrides;
++    mod min_max_sizing_keywords;
+     mod negative_available_space;
+     #[cfg(all(feature = "flexbox", feature = "grid", feature = "block_layout"))]
+     mod oof_hoisting;
+diff --git a/tests/hand_written/min_max_overrides.rs b/tests/hand_written/min_max_overrides.rs
+index 1c23595a49ed877c6b5f08d46653b189b49d360c..4ffd39cd953c80cb24ff2ad231163d6815129e8e 100644
+--- a/tests/hand_written/min_max_overrides.rs
++++ b/tests/hand_written/min_max_overrides.rs
+@@ -10,14 +10,8 @@ mod min_max_overrides {
+         let child = taffy
+             .new_leaf(Style {
+                 size: Size { width: Dimension::from_length(50.0), height: Dimension::from_length(50.0) },
+-                min_size: Size {
+-                    width: LengthPercentageAuto::from_length(100.0),
+-                    height: LengthPercentageAuto::from_length(100.0),
+-                },
+-                max_size: Size {
+-                    width: LengthPercentageAuto::from_length(10.0),
+-                    height: LengthPercentageAuto::from_length(10.0),
+-                },
++                min_size: Size { width: Dimension::from_length(100.0), height: Dimension::from_length(100.0) },
++                max_size: Size { width: Dimension::from_length(10.0), height: Dimension::from_length(10.0) },
+                 ..Default::default()
+             })
+             .unwrap();
+@@ -39,10 +33,7 @@ mod min_max_overrides {
+         let child = taffy
+             .new_leaf(Style {
+                 size: Size { width: Dimension::from_length(50.0), height: Dimension::from_length(50.0) },
+-                max_size: Size {
+-                    width: LengthPercentageAuto::from_length(10.0),
+-                    height: LengthPercentageAuto::from_length(10.0),
+-                },
++                max_size: Size { width: Dimension::from_length(10.0), height: Dimension::from_length(10.0) },
+                 ..Default::default()
+             })
+             .unwrap();
+@@ -64,10 +55,7 @@ mod min_max_overrides {
+         let child = taffy
+             .new_leaf(Style {
+                 size: Size { width: Dimension::from_length(50.0), height: Dimension::from_length(50.0) },
+-                min_size: Size {
+-                    width: LengthPercentageAuto::from_length(100.0),
+-                    height: LengthPercentageAuto::from_length(100.0),
+-                },
++                min_size: Size { width: Dimension::from_length(100.0), height: Dimension::from_length(100.0) },
+                 ..Default::default()
+             })
+             .unwrap();
+diff --git a/tests/hand_written/min_max_sizing_keywords.rs b/tests/hand_written/min_max_sizing_keywords.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaa2d349e1816e2d9ca31115415777ebe79ff376
+--- /dev/null
++++ b/tests/hand_written/min_max_sizing_keywords.rs
+@@ -0,0 +1,587 @@
++// machopo: tests for sizing keywords (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, `stretch`)
++// on `min_size` and `max_size` across block, float, root, flexbox, grid, and out-of-flow layouts.
++#[cfg(all(feature = "block_layout", feature = "flexbox", feature = "grid", feature = "float_layout"))]
++mod min_max_sizing_keywords {
++    use taffy::prelude::*;
++    use taffy::{Overflow, Point, Position, TaffyTree};
++
++    /// Leaf node whose width is `min_w` under `MinContent`, `max_w` under `MaxContent`,
++    /// `room.min(max_w).max(min_w)` under `Definite(room)`, and height is `tall_h` when
++    /// narrower than `max_w` else `short_h`.
++    #[derive(Clone, Copy)]
++    struct TextLeaf {
++        min_w: f32,
++        max_w: f32,
++        short_h: f32,
++        tall_h: f32,
++    }
++
++    fn measure_leaf(
++        known: Size<Option<f32>>,
++        available: Size<AvailableSpace>,
++        ctx: Option<&mut TextLeaf>,
++    ) -> Size<f32> {
++        let Some(leaf) = ctx else { return Size::ZERO };
++        let w = known.width.unwrap_or(match available.width {
++            AvailableSpace::MinContent => leaf.min_w,
++            AvailableSpace::MaxContent => leaf.max_w,
++            AvailableSpace::Definite(room) => room.min(leaf.max_w).max(leaf.min_w),
++        });
++        let h = known.height.unwrap_or(if w < leaf.max_w { leaf.tall_h } else { leaf.short_h });
++        Size { width: w, height: h }
++    }
++
++    fn text(tree: &mut TaffyTree<TextLeaf>, style: Style, min_w: f32, max_w: f32, short_h: f32, tall_h: f32) -> NodeId {
++        tree.new_leaf_with_context(style, TextLeaf { min_w, max_w, short_h, tall_h }).unwrap()
++    }
++
++    fn compute(tree: &mut TaffyTree<TextLeaf>, root: NodeId, w: f32, h: f32) {
++        tree.compute_layout_with_measure(
++            root,
++            Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) },
++            |inputs, _id, ctx, style| {
++                taffy::compute_leaf_layout(
++                    inputs,
++                    style,
++                    |_, _| 0.0,
++                    |known, available| measure_leaf(known, available, ctx),
++                )
++            },
++        )
++        .unwrap();
++    }
++
++    #[test]
++    fn block_item_min_max_width_keywords() {
++        let mut t = TaffyTree::new();
++        let min_max_c = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(20.0), height: auto() },
++                min_size: Size { width: Dimension::max_content(), height: auto() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let max_min_c = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(200.0), height: auto() },
++                max_size: Size { width: Dimension::min_content(), height: auto() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let max_fit_px = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(200.0), height: auto() },
++                max_size: Size { width: Dimension::fit_content_px(80.0), height: auto() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let max_fit_pct = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(200.0), height: auto() },
++                max_size: Size { width: Dimension::fit_content_percent(0.3), height: auto() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let min_stretch = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(20.0), height: auto() },
++                min_size: Size { width: Dimension::stretch(), height: auto() },
++                margin: Rect { left: length(10.0), right: length(15.0), top: zero(), bottom: zero() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(300.0), height: auto() },
++                    ..Default::default()
++                },
++                &[min_max_c, max_min_c, max_fit_px, max_fit_pct, min_stretch],
++            )
++            .unwrap();
++        compute(&mut t, root, 300.0, 400.0);
++
++        assert_eq!(t.layout(min_max_c).unwrap().size.width, 120.0);
++        assert_eq!(t.layout(max_min_c).unwrap().size.width, 40.0);
++        assert_eq!(t.layout(max_fit_px).unwrap().size.width, 80.0);
++        assert_eq!(t.layout(max_fit_pct).unwrap().size.width, 90.0);
++        assert_eq!(t.layout(min_stretch).unwrap().size.width, 275.0);
++    }
++
++    #[test]
++    fn block_container_min_keyword_overrides_definite_max() {
++        let mut t = TaffyTree::new();
++        let inner = text(&mut t, Style { display: Display::Block, ..Default::default() }, 40.0, 120.0, 20.0, 40.0);
++        let box_node = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(30.0), height: auto() },
++                    min_size: Size { width: Dimension::max_content(), height: auto() },
++                    max_size: Size { width: length(50.0), height: auto() },
++                    ..Default::default()
++                },
++                &[inner],
++            )
++            .unwrap();
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(300.0), height: auto() },
++                    ..Default::default()
++                },
++                &[box_node],
++            )
++            .unwrap();
++        compute(&mut t, root, 300.0, 400.0);
++        assert_eq!(t.layout(box_node).unwrap().size.width, 120.0);
++    }
++
++    #[test]
++    fn block_intrinsic_parent_respects_child_max_min_content() {
++        let mut t = TaffyTree::new();
++        let child = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                max_size: Size { width: Dimension::min_content(), height: auto() },
++                ..Default::default()
++            },
++            45.0,
++            130.0,
++            20.0,
++            40.0,
++        );
++        let wrapper = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: Dimension::max_content(), height: auto() },
++                    ..Default::default()
++                },
++                &[child],
++            )
++            .unwrap();
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(300.0), height: auto() },
++                    ..Default::default()
++                },
++                &[wrapper],
++            )
++            .unwrap();
++        compute(&mut t, root, 300.0, 400.0);
++        assert_eq!(t.layout(wrapper).unwrap().size.width, 45.0);
++    }
++
++    #[test]
++    fn block_item_min_max_height_keywords() {
++        let mut t = TaffyTree::new();
++        let min_content_h = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(150.0), height: length(10.0) },
++                min_size: Size { width: auto(), height: Dimension::min_content() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            35.0,
++            60.0,
++        );
++        let max_content_h = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                size: Size { width: length(150.0), height: length(100.0) },
++                max_size: Size { width: auto(), height: Dimension::max_content() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            35.0,
++            60.0,
++        );
++        let min_stretch_h = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                min_size: Size { width: auto(), height: Dimension::stretch() },
++                margin: Rect { top: length(10.0), bottom: length(20.0), left: zero(), right: zero() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            25.0,
++            50.0,
++        );
++        let max_stretch_h = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                max_size: Size { width: auto(), height: Dimension::stretch() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            300.0,
++            300.0,
++        );
++        let root_a = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(200.0), height: length(200.0) },
++                    padding: Rect { top: length(1.0), bottom: length(1.0), left: zero(), right: zero() },
++                    ..Default::default()
++                },
++                &[min_content_h, max_content_h, min_stretch_h],
++            )
++            .unwrap();
++        compute(&mut t, root_a, 200.0, 200.0);
++        assert_eq!(t.layout(min_content_h).unwrap().size.height, 35.0);
++        assert_eq!(t.layout(max_content_h).unwrap().size.height, 35.0);
++        assert_eq!(t.layout(min_stretch_h).unwrap().size.height, 168.0);
++
++        let root_b = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(200.0), height: length(150.0) },
++                    ..Default::default()
++                },
++                &[max_stretch_h],
++            )
++            .unwrap();
++        compute(&mut t, root_b, 200.0, 150.0);
++        assert_eq!(t.layout(max_stretch_h).unwrap().size.height, 150.0);
++    }
++
++    #[test]
++    fn float_and_root_min_max_keywords() {
++        let mut t = TaffyTree::new();
++        let floated = text(
++            &mut t,
++            Style {
++                display: Display::Block,
++                float: taffy::Float::Left,
++                size: Size { width: length(200.0), height: auto() },
++                max_size: Size { width: Dimension::min_content(), height: auto() },
++                min_size: Size { width: auto(), height: Dimension::stretch() },
++                ..Default::default()
++            },
++            50.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    max_size: Size { width: Dimension::max_content(), height: auto() },
++                    min_size: Size { width: auto(), height: Dimension::stretch() },
++                    ..Default::default()
++                },
++                &[floated],
++            )
++            .unwrap();
++        compute(&mut t, root, 300.0, 180.0);
++        assert_eq!(t.layout(floated).unwrap().size.width, 50.0);
++        assert_eq!(t.layout(floated).unwrap().size.height, 180.0);
++        assert_eq!(t.layout(root).unwrap().size.width, 50.0);
++        assert_eq!(t.layout(root).unwrap().size.height, 180.0);
++    }
++
++    #[test]
++    fn flexbox_min_max_keywords() {
++        let mut t = TaffyTree::new();
++        // Scroll container with explicit `min-width: min-content` keeps its min-content floor.
++        let scroll_min = text(
++            &mut t,
++            Style {
++                overflow: Point { x: Overflow::Hidden, y: Overflow::Hidden },
++                flex_shrink: 1.0,
++                size: Size { width: length(150.0), height: length(20.0) },
++                min_size: Size { width: Dimension::min_content(), height: auto() },
++                ..Default::default()
++            },
++            70.0,
++            150.0,
++            20.0,
++            40.0,
++        );
++        let row_narrow = t
++            .new_with_children(
++                Style {
++                    display: Display::Flex,
++                    size: Size { width: length(40.0), height: auto() },
++                    ..Default::default()
++                },
++                &[scroll_min],
++            )
++            .unwrap();
++        compute(&mut t, row_narrow, 300.0, 200.0);
++        assert_eq!(t.layout(scroll_min).unwrap().size.width, 70.0);
++
++        // `flex-grow: 1` capped by `max-width: max-content` and `fit-content(80px)`, plus cross-axis `stretch` & `min-content`.
++        let grow_capped = text(
++            &mut t,
++            Style {
++                flex_grow: 1.0,
++                align_self: Some(AlignSelf::START),
++                max_size: Size { width: Dimension::max_content(), height: auto() },
++                min_size: Size { width: auto(), height: Dimension::stretch() },
++                ..Default::default()
++            },
++            30.0,
++            90.0,
++            20.0,
++            40.0,
++        );
++        let stretched_capped = text(
++            &mut t,
++            Style {
++                flex_grow: 1.0,
++                align_self: Some(AlignSelf::STRETCH),
++                max_size: Size { width: Dimension::fit_content_px(75.0), height: Dimension::min_content() },
++                ..Default::default()
++            },
++            30.0,
++            110.0,
++            20.0,
++            45.0,
++        );
++        let row_wide = t
++            .new_with_children(
++                Style {
++                    display: Display::Flex,
++                    size: Size { width: length(300.0), height: length(120.0) },
++                    ..Default::default()
++                },
++                &[grow_capped, stretched_capped],
++            )
++            .unwrap();
++        compute(&mut t, row_wide, 300.0, 200.0);
++        assert_eq!(t.layout(grow_capped).unwrap().size, Size { width: 90.0, height: 120.0 });
++        assert_eq!(t.layout(stretched_capped).unwrap().size, Size { width: 75.0, height: 45.0 });
++    }
++
++    #[test]
++    fn grid_min_max_keywords() {
++        let mut t = TaffyTree::new();
++        let auto_capped = text(
++            &mut t,
++            Style {
++                max_size: Size { width: Dimension::min_content(), height: auto() },
++                align_self: Some(AlignSelf::START),
++                min_size: Size { width: auto(), height: Dimension::stretch() },
++                ..Default::default()
++            },
++            55.0,
++            140.0,
++            20.0,
++            40.0,
++        );
++        let grid_auto = t
++            .new_with_children(
++                Style {
++                    display: Display::Grid,
++                    grid_template_columns: vec![auto()],
++                    grid_template_rows: vec![length(100.0)],
++                    size: Size { width: Dimension::max_content(), height: auto() },
++                    ..Default::default()
++                },
++                &[auto_capped],
++            )
++            .unwrap();
++        compute(&mut t, grid_auto, 300.0, 300.0);
++        assert_eq!(t.layout(auto_capped).unwrap().size, Size { width: 55.0, height: 100.0 });
++        assert_eq!(t.layout(grid_auto).unwrap().size.width, 55.0);
++
++        let fixed_expanded = text(
++            &mut t,
++            Style {
++                size: Size { width: length(20.0), height: length(10.0) },
++                min_size: Size { width: Dimension::max_content(), height: Dimension::max_content() },
++                ..Default::default()
++            },
++            40.0,
++            115.0,
++            32.0,
++            64.0,
++        );
++        let grid_fixed = t
++            .new_with_children(
++                Style {
++                    display: Display::Grid,
++                    grid_template_columns: vec![length(200.0)],
++                    grid_template_rows: vec![length(200.0)],
++                    ..Default::default()
++                },
++                &[fixed_expanded],
++            )
++            .unwrap();
++        compute(&mut t, grid_fixed, 300.0, 300.0);
++        assert_eq!(t.layout(fixed_expanded).unwrap().size, Size { width: 115.0, height: 32.0 });
++    }
++
++    #[test]
++    fn oof_min_max_keywords() {
++        let mut t = TaffyTree::new();
++        let abs_min = text(
++            &mut t,
++            Style {
++                position: Position::Absolute,
++                inset: Rect { left: length(10.0), right: auto(), top: length(0.0), bottom: auto() },
++                size: Size { width: length(20.0), height: length(100.0) },
++                min_size: Size { width: Dimension::max_content(), height: auto() },
++                max_size: Size { width: auto(), height: Dimension::min_content() },
++                ..Default::default()
++            },
++            40.0,
++            110.0,
++            28.0,
++            56.0,
++        );
++        let abs_stretch = text(
++            &mut t,
++            Style {
++                position: Position::Absolute,
++                inset: Rect { left: length(10.0), right: length(30.0), top: length(5.0), bottom: length(15.0) },
++                size: Size { width: length(20.0), height: auto() },
++                min_size: Size { width: Dimension::stretch(), height: Dimension::stretch() },
++                ..Default::default()
++            },
++            40.0,
++            110.0,
++            20.0,
++            40.0,
++        );
++        let abs_fit = text(
++            &mut t,
++            Style {
++                position: Position::Absolute,
++                inset: Rect { left: length(0.0), right: auto(), top: length(0.0), bottom: auto() },
++                size: Size { width: length(200.0), height: auto() },
++                max_size: Size { width: Dimension::fit_content_px(75.0), height: auto() },
++                ..Default::default()
++            },
++            40.0,
++            120.0,
++            20.0,
++            40.0,
++        );
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    position: Position::Relative,
++                    size: Size { width: length(200.0), height: length(150.0) },
++                    ..Default::default()
++                },
++                &[abs_min, abs_stretch, abs_fit],
++            )
++            .unwrap();
++        compute(&mut t, root, 200.0, 150.0);
++        assert_eq!(t.layout(abs_min).unwrap().size, Size { width: 110.0, height: 28.0 });
++        assert_eq!(t.layout(abs_stretch).unwrap().size, Size { width: 160.0, height: 130.0 });
++        assert_eq!(t.layout(abs_fit).unwrap().size.width, 75.0);
++    }
++
++    #[test]
++    fn flexbox_indefinite_min_stretch_and_wrap_max_stretch() {
++        let mut t = TaffyTree::new();
++        // Indefinite main-axis `min-height: stretch` resolves to 0, not automatic min size.
++        let item = text(
++            &mut t,
++            Style {
++                flex_basis: Dimension::length(0.0),
++                min_size: Size { width: auto(), height: Dimension::stretch() },
++                border: Rect::length(3.0),
++                ..Default::default()
++            },
++            60.0,
++            100.0,
++            20.0,
++            40.0,
++        );
++        let col = t
++            .new_with_children(
++                Style {
++                    display: Display::Flex,
++                    flex_direction: FlexDirection::Column,
++                    size: Size { width: length(200.0), height: auto() },
++                    min_size: Size { width: auto(), height: length(100.0) },
++                    ..Default::default()
++                },
++                &[item],
++            )
++            .unwrap();
++        compute(&mut t, col, 200.0, 400.0);
++        assert_eq!(t.layout(item).unwrap().size.height, 6.0);
++
++        // Multi-line flex item's `max-width: stretch` clamps against its flex line cross size.
++        let clamped = t
++            .new_leaf(Style {
++                box_sizing: BoxSizing::BorderBox,
++                size: Size { width: length(55.0), height: length(20.0) },
++                max_size: Size { width: Dimension::stretch(), height: auto() },
++                margin: Rect { left: length(2.0), right: length(3.0), top: zero(), bottom: zero() },
++                ..Default::default()
++            })
++            .unwrap();
++        let wide_sibling = t
++            .new_leaf(Style { size: Size { width: length(60.0), height: length(10.0) }, ..Default::default() })
++            .unwrap();
++        let wrap_col = t
++            .new_with_children(
++                Style {
++                    display: Display::Flex,
++                    flex_direction: FlexDirection::Column,
++                    flex_wrap: FlexWrap::Wrap,
++                    size: Size { width: length(50.0), height: length(40.0) },
++                    ..Default::default()
++                },
++                &[clamped, wide_sibling],
++            )
++            .unwrap();
++        compute(&mut t, wrap_col, 200.0, 200.0);
++        assert_eq!(t.layout(clamped).unwrap().size.width, 55.0);
++    }
++}
+diff --git a/tests/xml.rs b/tests/xml.rs
+index 737b12764b5f85cfb54b8e58f1c9ec25758b680e..d9dad924d73899972fc15ebab9305801935d0c9d 100644
+--- a/tests/xml.rs
++++ b/tests/xml.rs
+@@ -383,12 +383,12 @@ fn build_style<S: CheapCloneStr>(xnode: roxmltree::Node) -> taffy::Style<S> {
+             height: parse_or(xnode.attribute("height"), Dimension::auto()),
+         },
+         min_size: Size {
+-            width: parse_or(xnode.attribute("min-width"), LengthPercentageAuto::auto()),
+-            height: parse_or(xnode.attribute("min-height"), LengthPercentageAuto::auto()),
++            width: parse_or(xnode.attribute("min-width"), Dimension::auto()),
++            height: parse_or(xnode.attribute("min-height"), Dimension::auto()),
+         },
+         max_size: Size {
+-            width: parse_or(xnode.attribute("max-width"), LengthPercentageAuto::auto()),
+-            height: parse_or(xnode.attribute("max-height"), LengthPercentageAuto::auto()),
++            width: parse_or(xnode.attribute("max-width"), Dimension::auto()),
++            height: parse_or(xnode.attribute("max-height"), Dimension::auto()),
+         },
+         inset: Rect {
+             top: parse_or(xnode.attribute("top"), LengthPercentageAuto::auto()),

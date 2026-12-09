@@ -8,8 +8,8 @@
 //! caller's: this takes only the style, and writes the computed value.
 
 use computed_style::{
-    ComputedColor, ComputedStyle, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone,
-    Overflow, Size, StyleColor, SvgPaint, SvgPaintFallback, TransformOperation,
+    ComputedColor, ComputedStyle, LengthPercentage, LengthPercentageOrAuto, MaxSize, Overflow,
+    Size, StyleColor, SvgPaint, SvgPaintFallback, TransformOperation,
 };
 use gfx::SizeF;
 
@@ -357,6 +357,28 @@ fn size_to_css(size: Size, dest: &mut String) {
         Size::MinContent => dest.push_str("min-content"),
         Size::MaxContent => dest.push_str("max-content"),
         Size::FitContent => dest.push_str("fit-content"),
+        Size::FitContentLimit(value) => {
+            dest.push_str("fit-content(");
+            length_percentage(value, dest);
+            dest.push(')');
+        }
+        Size::Stretch => dest.push_str("stretch"),
+    }
+}
+
+fn max_size_to_css(size: MaxSize, dest: &mut String) {
+    match size {
+        MaxSize::None => dest.push_str("none"),
+        MaxSize::LengthPercentage(value) => length_percentage(value, dest),
+        MaxSize::MinContent => dest.push_str("min-content"),
+        MaxSize::MaxContent => dest.push_str("max-content"),
+        MaxSize::FitContent => dest.push_str("fit-content"),
+        MaxSize::FitContentLimit(value) => {
+            dest.push_str("fit-content(");
+            length_percentage(value, dest);
+            dest.push(')');
+        }
+        MaxSize::Stretch => dest.push_str("stretch"),
     }
 }
 
@@ -478,10 +500,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BoxSizing => dest.push_str(box_sizing_name(style.box_data.box_sizing)),
         Width => size_to_css(style.box_data.width, dest),
         Height => size_to_css(style.box_data.height, dest),
-        MinWidth => auto_or(style.box_data.min_width, dest),
-        MinHeight => auto_or(style.box_data.min_height, dest),
-        MaxWidth => none_or(style.box_data.max_width, dest),
-        MaxHeight => none_or(style.box_data.max_height, dest),
+        MinWidth => size_to_css(style.box_data.min_width, dest),
+        MinHeight => size_to_css(style.box_data.min_height, dest),
+        MaxWidth => max_size_to_css(style.box_data.max_width, dest),
+        MaxHeight => max_size_to_css(style.box_data.max_height, dest),
         MarginTop => auto_or(style.surround.margin.top, dest),
         MarginRight => auto_or(style.surround.margin.right, dest),
         MarginBottom => auto_or(style.surround.margin.bottom, dest),
@@ -924,12 +946,5 @@ fn corner_radius_to_css(radius: computed_style::CornerRadius, dest: &mut String)
     if radius.y != radius.x {
         dest.push(' ');
         length_percentage(radius.y, dest);
-    }
-}
-
-fn none_or(value: LengthPercentageOrNone, dest: &mut String) {
-    match value {
-        LengthPercentageOrNone::None => dest.push_str("none"),
-        LengthPercentageOrNone::LengthPercentage(value) => length_percentage(value, dest),
     }
 }

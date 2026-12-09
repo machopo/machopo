@@ -14,9 +14,8 @@ use std::sync::Arc;
 use base::numerics::{clamp_floor, clamp_round, f32_from_f64};
 use computed_style::{
     BackgroundSize, BoxShadow, ColorSpace, ComputedColor, ComputedStyle, CornerRadius, FlexBasis,
-    HueInterpolationMethod, LengthPercentage, LengthPercentageOrAuto, LengthPercentageOrNone,
-    LineHeight, PositionComponent, Size, StyleColor, SvgPaint, TransformOperation, VerticalAlign,
-    Visibility,
+    HueInterpolationMethod, LengthPercentage, LengthPercentageOrAuto, LineHeight, MaxSize,
+    PositionComponent, Size, StyleColor, SvgPaint, TransformOperation, VerticalAlign, Visibility,
 };
 use gfx::Color;
 
@@ -829,11 +828,14 @@ impl Animate for LengthPercentageOrAuto {
     }
 }
 
-impl Animate for LengthPercentageOrNone {
+impl Animate for MaxSize {
     fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         match (self, other) {
             (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
                 Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
+                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
             }
             _ => None,
         }
@@ -845,6 +847,9 @@ impl Animate for Size {
         match (self, other) {
             (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
                 Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
+            }
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
+                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
             }
             _ => None,
         }
@@ -1749,39 +1754,26 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
             lp(v)
         }
     };
+    let clamp_size = |size: &mut Size| match size {
+        Size::LengthPercentage(v) | Size::FitContentLimit(v) => lp(v),
+        _ => {}
+    };
+    let clamp_max_size = |size: &mut MaxSize| match size {
+        MaxSize::LengthPercentage(v) | MaxSize::FitContentLimit(v) => lp(v),
+        _ => {}
+    };
     match id {
-        Width => {
-            if let Size::LengthPercentage(v) = &mut style.box_data_mut().width {
-                lp(v)
-            }
-        }
-        Height => {
-            if let Size::LengthPercentage(v) = &mut style.box_data_mut().height {
-                lp(v)
-            }
-        }
+        Width => clamp_size(&mut style.box_data_mut().width),
+        Height => clamp_size(&mut style.box_data_mut().height),
         FlexBasis => {
-            if let computed_style::FlexBasis::Size(Size::LengthPercentage(v)) =
-                &mut style.flex_mut().flex_basis
-            {
-                lp(v)
+            if let computed_style::FlexBasis::Size(size) = &mut style.flex_mut().flex_basis {
+                clamp_size(size);
             }
         }
-        MinWidth => lp_or_auto(&mut style.box_data_mut().min_width),
-        MinHeight => lp_or_auto(&mut style.box_data_mut().min_height),
-        MaxWidth => {
-            if let LengthPercentageOrNone::LengthPercentage(v) = &mut style.box_data_mut().max_width
-            {
-                lp(v)
-            }
-        }
-        MaxHeight => {
-            if let LengthPercentageOrNone::LengthPercentage(v) =
-                &mut style.box_data_mut().max_height
-            {
-                lp(v)
-            }
-        }
+        MinWidth => clamp_size(&mut style.box_data_mut().min_width),
+        MinHeight => clamp_size(&mut style.box_data_mut().min_height),
+        MaxWidth => clamp_max_size(&mut style.box_data_mut().max_width),
+        MaxHeight => clamp_max_size(&mut style.box_data_mut().max_height),
         PaddingTop => lp(&mut style.surround_mut().padding.top),
         PaddingRight => lp(&mut style.surround_mut().padding.right),
         PaddingBottom => lp(&mut style.surround_mut().padding.bottom),

@@ -1,27 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Wu Yuwei <yuweiwu@pm.me>
-Date: Tue, 10 Nov 2026 15:08:42 +0900
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Wed, 9 Dec 2026 12:53:24 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 63 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 63 insertions(+)
+ README.machopo.md | 64 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..b68171767f96022c20283f43b8073a7965fb8dd9
+index 0000000000000000000000000000000000000000..751b01a8c08de4f131ffbd01e4124b73efede701
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +# taffy (machopo's fork)
 +
 +| | |
 +| --- | --- |
 +| Upstream | https://github.com/DioxusLabs/taffy (fetched by URL; no remote) |
 +| Fork | https://github.com/wusyong/taffy (remote `origin`) |
-+| Branch | `machopo`, from upstream's `main` at `4aca4f4933` (2026-11-06); the fork's `main` is upstream's, untouched |
-+| Version | 0.15.0 in `Cargo.toml`: v0.15.1's changes and the unreleased ones after it |
++| Branch | `machopo`, from upstream's `main` at `6d53ad8f15` (2026-12-08); the fork's `main` is upstream's, untouched |
++| Version | 0.16.1 in `Cargo.toml`: v0.16.1's changes and the unreleased ones after it |
 +| License | MIT (`LICENSE`) |
 +| Used by | machopo's `crates/layout` (block, flexbox and grid layout, through taffy's low-level traits on machopo's own box tree), by path |
 +
@@ -47,10 +47,11 @@ index 0000000000000000000000000000000000000000..b68171767f96022c20283f43b8073a79
 +| Commit | What | Upstream |
 +| --- | --- | --- |
 +| Don't measure the items' heights for the width of a single-line column | A column flex container that is only asked for its width takes the largest of its items' hypothetical outer widths, each measured at the height its own style gives it, without measuring their heights first: one line breaking less of every paragraph in it. An item whose width follows the height it is given other than through `aspect-ratio` (a measure function's own, a column that wraps) gets the width of its style's height, not of the height it flexes to. Tests: `tests/hand_written/column_width.rs` and the measure count in `caching.rs`. | Drafted, not sent |
++| Support sizing keywords on min_size and max_size | Change `CoreStyle::{min_size, max_size}` and `Style::{min_size, max_size}` from `Size<LengthPercentageAuto>` to `Size<Dimension>` and resolve `min-content`, `max-content`, `fit-content`, `fit-content(...)`, and `stretch` via `resolve_sizing_keyword` across root, block, float, flexbox, grid, and out-of-flow layout (measuring with `SizingMode::ContentSize`, under which container algorithms ignore their own `min_size` / `max_size`). Tests: `tests/hand_written/min_max_sizing_keywords.rs`. | Not sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +Changes are marked with `machopo:` comments. A change meant for upstream
-+keeps taffy's `rust-version` (1.71), checked with that toolchain before it
++keeps taffy's `rust-version` (1.85), checked with that toolchain before it
 +is sent; the fork itself builds with machopo's pinned toolchain (taffy pins
 +none). Anything sent upstream is drafted first and reviewed before it goes
 +out.

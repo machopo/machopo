@@ -990,3 +990,62 @@ fn inherited_values_are_the_styles_own() {
         Some("rgb(128, 0, 128)")
     );
 }
+
+/// `fit-content(<lp>)` interpolates smoothly against `fit-content(<lp>)` and
+/// clamps negative overshoots to 0 on every sizing property; mixing with bare
+/// keywords or plain lengths falls back to discrete stepping at 50%.
+#[test]
+fn sizing_keywords_and_fit_content_limit() {
+    for prop in [
+        "width",
+        "height",
+        "min-width",
+        "min-height",
+        "max-width",
+        "max-height",
+        "flex-basis",
+    ] {
+        assert!(interpolates(prop, "fit-content(10px)", "fit-content(50px)"));
+        assert_at(
+            prop,
+            "fit-content(10px)",
+            "fit-content(50px)",
+            &[
+                (-1.0, "fit-content(0px)"),
+                (0.25, "fit-content(20px)"),
+                (0.5, "fit-content(30px)"),
+                (1.5, "fit-content(70px)"),
+            ],
+        );
+        assert_at(
+            prop,
+            "fit-content(20%)",
+            "fit-content(60%)",
+            &[(-1.0, "fit-content(0%)"), (0.5, "fit-content(40%)")],
+        );
+        assert!(!interpolates(prop, "fit-content(10px)", "fit-content"));
+        assert!(!interpolates(prop, "fit-content(10px)", "10px"));
+        assert!(!interpolates(prop, "min-content", "max-content"));
+        assert!(!interpolates(prop, "stretch", "min-content"));
+    }
+    assert!(!interpolates("width", "stretch", "auto"));
+    assert_at(
+        "width",
+        "stretch",
+        "auto",
+        &[(0.49, "stretch"), (0.5, "auto")],
+    );
+    assert!(!interpolates("max-width", "stretch", "none"));
+    assert_at(
+        "max-width",
+        "stretch",
+        "none",
+        &[(0.49, "stretch"), (0.5, "none")],
+    );
+    assert_at(
+        "width",
+        "fit-content(10px)",
+        "fit-content(50%)",
+        &[(0.5, "fit-content(calc(25% + 5px))")],
+    );
+}

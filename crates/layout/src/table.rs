@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use computed_style::{
     BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ComputedStyle, Display, LengthPercentage,
-    LengthPercentageOrAuto, LengthPercentageOrNone, Size, TableDisplay, TableLayout, VerticalAlign,
-    Visibility, WritingDirectionMode,
+    LengthPercentageOrAuto, MaxSize, Size, TableDisplay, TableLayout, VerticalAlign, Visibility,
+    WritingDirectionMode,
 };
 use dom::{Cx, NodeRef, QualifiedName};
 use gfx::{PointF, SizeF};
@@ -1170,18 +1170,26 @@ impl BoxTree {
             _ => (None, None),
         };
         let min_width = match style.box_data.min_width {
-            LengthPercentageOrAuto::LengthPercentage(v) => v.px().map(border_box),
-            LengthPercentageOrAuto::Auto => None,
+            Size::LengthPercentage(v) => v.px().map(border_box),
+            Size::MinContent => Some(min_content),
+            Size::MaxContent => Some(max_content),
+            Size::FitContentLimit(v) => v
+                .px()
+                .map(|px| border_box(px).min(max_content).max(min_content)),
+            Size::Auto | Size::FitContent | Size::Stretch => None,
         };
         // A `max-width` under the `min-width` is the `min-width` (Blink's
         // `InlineSizesFromStyle`).
         let max_width = match style.box_data.max_width {
-            LengthPercentageOrNone::LengthPercentage(v) => v
+            MaxSize::LengthPercentage(v) => v.px().map(border_box),
+            MaxSize::MinContent => Some(min_content),
+            MaxSize::MaxContent => Some(max_content),
+            MaxSize::FitContentLimit(v) => v
                 .px()
-                .map(border_box)
-                .map(|max| max.max(min_width.unwrap_or(0.0))),
-            LengthPercentageOrNone::None => None,
-        };
+                .map(|px| border_box(px).min(max_content).max(min_content)),
+            MaxSize::None | MaxSize::FitContent | MaxSize::Stretch => None,
+        }
+        .map(|max| max.max(min_width.unwrap_or(0.0)));
         let mut min = min_content.max(min_width.unwrap_or(0.0));
         let mut max = width.unwrap_or(max_content);
         if let Some(max_width) = max_width {
@@ -1312,7 +1320,7 @@ impl BoxTree {
             collapsed: style.visibility == Visibility::Collapse,
             ..Column::default()
         };
-        if let LengthPercentageOrAuto::LengthPercentage(v) = style.box_data.min_width
+        if let Size::LengthPercentage(v) = style.box_data.min_width
             && let Some(px) = v.px().filter(|&px| px > 0.0)
         {
             column.min = px;
@@ -1520,33 +1528,57 @@ impl BoxTree {
             None => base.map(|base| v.resolve(base)),
         };
         let (parent_width, parent_height) = (inputs.parent_size.width, inputs.parent_size.height);
+        let available_width = inputs.available_space.width.into_option();
+        let fit_limit = |v: LengthPercentage| {
+            resolve(v, parent_width)
+                .map(|w| border_box(w, inset_x).min(intrinsic_max).max(table_min))
+        };
         let css_width = match style.box_data.width {
             Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
+            Size::FitContentLimit(v) => fit_limit(v),
+            Size::Stretch => available_width.map(|w| w.max(table_min)),
             Size::Auto | Size::FitContent => None,
         };
         let min_width = match style.box_data.min_width {
-            LengthPercentageOrAuto::LengthPercentage(v) => {
-                resolve(v, parent_width).map(|w| border_box(w, inset_x))
-            }
-            LengthPercentageOrAuto::Auto => None,
+            Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
+            Size::MinContent => Some(table_min),
+            Size::MaxContent => Some(intrinsic_max),
+            Size::FitContent => available_width.map(|w| w.min(intrinsic_max).max(table_min)),
+            Size::FitContentLimit(v) => fit_limit(v),
+            Size::Stretch => available_width,
+            Size::Auto => None,
         };
         let max_width = match style.box_data.max_width {
-            LengthPercentageOrNone::LengthPercentage(v) => {
+            MaxSize::LengthPercentage(v) => {
                 resolve(v, parent_width).map(|w| border_box(w, inset_x))
             }
-            LengthPercentageOrNone::None => None,
+            MaxSize::MinContent => Some(table_min),
+            MaxSize::MaxContent => Some(intrinsic_max),
+            MaxSize::FitContent => available_width.map(|w| w.min(intrinsic_max).max(table_min)),
+            MaxSize::FitContentLimit(v) => fit_limit(v),
+            MaxSize::Stretch => available_width,
+            MaxSize::None => None,
+        };
+        let stretch_height = || {
+            let h = parent_height?;
+            let margin_base = parent_width.unwrap_or(0.0);
+            let m = |side: LengthPercentageOrAuto| match side {
+                LengthPercentageOrAuto::Auto => 0.0,
+                LengthPercentageOrAuto::LengthPercentage(v) => v.resolve(margin_base),
+            };
+            Some((h - m(style.surround.margin.top) - m(style.surround.margin.bottom)).max(0.0))
         };
         let css_height = match style.box_data.height {
             Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
+            Size::Stretch => stretch_height(),
             _ => None,
         };
         let min_height = match style.box_data.min_height {
-            LengthPercentageOrAuto::LengthPercentage(v) => {
-                resolve(v, parent_height).map(|h| border_box(h, inset_y))
-            }
-            LengthPercentageOrAuto::Auto => None,
+            Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
+            Size::Stretch => stretch_height(),
+            _ => None,
         };
         let grid_min_height =
             (css_height.unwrap_or(0.0).max(min_height.unwrap_or(0.0)) - inset_y).max(0.0);
@@ -2197,9 +2229,11 @@ impl BoxTree {
         let percent_children = definite && self.boxes[index].children.iter().any(|&child| {
             let style = &self.boxes[usize::from(child)].style;
             !style.is_out_of_flow()
-                && (matches!(style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
-                    || matches!(style.box_data.min_height,
-                            LengthPercentageOrAuto::LengthPercentage(v) if v.has_percent()))
+                && (matches!(style.box_data.height, Size::Stretch)
+                    || matches!(style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
+                    || matches!(style.box_data.min_height, Size::Stretch)
+                    || matches!(style.box_data.min_height, Size::LengthPercentage(v) if v.has_percent())
+                    || matches!(style.box_data.max_height, MaxSize::Stretch))
         });
         let narrowed;
         let laid = if cell_width != laid.width {

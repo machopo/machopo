@@ -319,3 +319,54 @@ fn canvases_are_replaced_elements_as_big_as_their_bitmaps() {
     assert!(laid.fragments["fallback"].children.is_empty());
     assert!(laid.fragments["fallback"].lines.is_empty());
 }
+
+/// Atomic inline-blocks and replaced canvases honor `fit-content(<lp>)`,
+/// `stretch` / `-webkit-fill-available`, and keyword `min-width` / `max-width`.
+#[test]
+fn atomic_inline_and_replaced_sizing_keywords() {
+    let laid = lay_out(&format!(
+        "{AHEM}
+         <div style='width: 200px'>
+           <span id=ib-stretch style='width: stretch; margin: 0 10px'>X</span>
+         </div>
+         <div style='width: 200px'>
+           <span id=ib-fit-px style='width: fit-content(80px)'>XX XXX X</span>
+         </div>
+         <div style='width: 200px'>
+           <span id=ib-fit-pct style='width: fit-content(40%)'>XX XXX X</span>
+         </div>
+         <div style='width: 200px'>
+           <span id=ib-min-max style='width: 20px; min-width: max-content'>XX XXX</span>
+         </div>
+         <div style='width: 200px'>
+           <span id=ib-max-min style='width: 180px; max-width: min-content'>XX XXX</span>
+         </div>
+         <div style='width: 200px'>
+           <span id=ib-max-stretch style='width: 260px; max-width: stretch; margin: 0 15px'>X</span>
+         </div>
+         <div style='width: 200px'>
+           <canvas id=cv-stretch width=100 height=50 style='width: -webkit-fill-available; margin: 0 20px'></canvas>
+         </div>
+         <div style='width: 200px'>
+           <canvas id=cv-stretch-maxh width=100 height=50 style='width: stretch; max-height: 40px'></canvas>
+         </div>
+         <div style='width: 200px'>
+           <canvas id=cv-max-min width=80 height=40 style='width: 160px; max-width: min-content'></canvas>
+         </div>
+         <div style='width: 200px'>
+           <canvas id=cv-min-max width=100 height=50 style='width: 40px; min-width: max-content'></canvas>
+         </div>"
+    ));
+    assert_eq!(laid.rect("ib-stretch").width, 180.0);
+    assert_eq!(laid.rect("ib-fit-px").width, 80.0);
+    assert_eq!(laid.rect("ib-fit-pct").width, 80.0);
+    assert_eq!(laid.rect("ib-min-max").width, 120.0);
+    assert_eq!(laid.rect("ib-max-min").width, 60.0);
+    assert_eq!(laid.rect("ib-max-stretch").width, 170.0);
+    // Replaced canvas keeps its 2:1 natural ratio under `stretch` and keyword bounds.
+    assert_eq!(laid.rect("cv-stretch").size(), SizeF::new(160.0, 80.0));
+    // Definite `width: stretch` keeps stretched width when `max-height` clamps height.
+    assert_eq!(laid.rect("cv-stretch-maxh").size(), SizeF::new(200.0, 40.0));
+    assert_eq!(laid.rect("cv-max-min").size(), SizeF::new(80.0, 40.0));
+    assert_eq!(laid.rect("cv-min-max").size(), SizeF::new(100.0, 50.0));
+}

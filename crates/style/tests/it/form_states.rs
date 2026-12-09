@@ -511,7 +511,7 @@ fn an_options_checked_default_and_disabled() {
     // select's `color`, which the UA's `select:disabled` changes, is the
     // author's: nothing it inherits changes).
     let disabled = |page: &mut Page, id: &str| {
-        page.style(id).box_data.max_height != computed_style::LengthPercentageOrNone::None
+        page.style(id).box_data.max_height != computed_style::MaxSize::None
     };
     assert!(!disabled(&mut page, "g"));
     page.with("s", |cx, s| cx.set_attribute(s, "disabled", ""));
