@@ -1795,6 +1795,37 @@ fn filters_and_isolation_make_stacking_contexts() {
     assert!(!stacking("none"));
 }
 
+/// Non-`none` `backdrop-filter` (including `-webkit-backdrop-filter`) creates
+/// a stacking context (filter-effects 2); `backdrop-filter: none` keeps
+/// sharing `RareNonInherited`; `@supports` tracks valid values only.
+#[test]
+fn backdrop_filter_stacking_context_arc_sharing_and_supports() {
+    let s = styles(
+        "<style>
+           @supports (backdrop-filter: blur(4px)) { #sup { opacity: 0.5 } }
+           @supports (-webkit-backdrop-filter: blur(4px)) { #wsup { opacity: 0.25 } }
+           @supports (backdrop-filter: url(#f)) { #bad { opacity: 0.5 } }
+         </style>
+         <div id=plain></div>
+         <div id=none style='backdrop-filter: none'></div>
+         <div id=on style='backdrop-filter: opacity(1)'></div>
+         <div id=prefixed style='-webkit-backdrop-filter: blur(2px)'></div>
+         <div id=sup></div>
+         <div id=wsup></div>
+         <div id=bad></div>",
+    );
+    let stacking = |id| style_of(&s, id).is_stacking_context();
+    assert!(stacking("on") && stacking("prefixed"));
+    assert!(!stacking("plain") && !stacking("none"));
+    assert!(Arc::ptr_eq(
+        &style_of(&s, "plain").rare,
+        &style_of(&s, "none").rare
+    ));
+    assert_eq!(style_of(&s, "sup").opacity, 0.5);
+    assert_eq!(style_of(&s, "wsup").opacity, 0.25);
+    assert_eq!(style_of(&s, "bad").opacity, 1.0);
+}
+
 #[test]
 fn img_width_and_height_are_presentational_hints() {
     let s = styles(

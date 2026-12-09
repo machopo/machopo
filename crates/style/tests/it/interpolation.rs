@@ -773,6 +773,40 @@ fn filters() {
     assert!(!interpolates("isolation", "auto", "isolate"));
 }
 
+/// `backdrop-filter` (and `-webkit-backdrop-filter`) interpolates with the
+/// same filter-list rules as `filter`.
+#[test]
+fn backdrop_filters() {
+    assert_at(
+        "backdrop-filter",
+        "blur(0px) saturate(1)",
+        "blur(10px) saturate(3)",
+        &[
+            (0.5, "blur(5px) saturate(2)"),
+            (-1.0, "blur(0px) saturate(0)"),
+        ],
+    );
+    assert_at(
+        "backdrop-filter",
+        "none",
+        "opacity(0) hue-rotate(90deg)",
+        &[(0.5, "opacity(0.5) hue-rotate(45deg)")],
+    );
+    assert_at(
+        "backdrop-filter",
+        "drop-shadow(red 0px 0px 0px)",
+        "drop-shadow(blue 10px 20px 30px)",
+        &[(0.5, "drop-shadow(rgb(128, 0, 128) 5px 10px 15px)")],
+    );
+    assert_at(
+        "-webkit-backdrop-filter",
+        "blur(2px)",
+        "blur(6px)",
+        &[(0.5, "blur(4px)")],
+    );
+    assert!(!interpolates("backdrop-filter", "blur(1px)", "sepia(1)"));
+}
+
 /// `clip-path`: a shape with one of its kind on the same box, each value
 /// (a radius never below 0, a keyword not even with itself, a polygon's
 /// points with as many, a path's numbers with the same commands); `clip`:

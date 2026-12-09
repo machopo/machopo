@@ -104,6 +104,7 @@ impl LonghandId {
             | TextShadow
             | WebkitTextFillColor
             | Filter
+            | BackdropFilter
             | OutlineColor
             | OutlineWidth
             | OutlineOffset
@@ -377,6 +378,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | TextDecorationColor
         | TextDecorationThickness
         | Filter
+        | BackdropFilter
         | Isolation
         | ObjectFit
         | ObjectPosition
@@ -2077,6 +2079,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TextShadow => field!(rare_inherited.text_shadow),
         WebkitTextFillColor => field!(rare_inherited.text_fill_color),
         Filter => field!(rare.filter),
+        BackdropFilter => field!(rare.backdrop_filter),
         Isolation => field!(rare.isolation),
         Opacity => field!(opacity),
         OverflowX => field!(overflow_x),
@@ -2330,6 +2333,15 @@ mod tests {
             LengthPercentage::Px(0.0),
         )]);
         cases.push(("effects", s, StyleGroupMask::EFFECTS, LonghandId::Transform));
+
+        let mut s = base.clone();
+        s.rare_mut().backdrop_filter = Arc::new([computed_style::FilterFunction::Blur(4.0)]);
+        cases.push((
+            "rare.backdrop_filter",
+            s,
+            StyleGroupMask::RARE,
+            LonghandId::BackdropFilter,
+        ));
 
         let mut s = base.clone();
         s.font_mut().size = 24.0;

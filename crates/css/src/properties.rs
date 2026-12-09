@@ -117,6 +117,7 @@ pub enum LonghandId {
     WebkitTextFillColor,
     Opacity,
     Filter,
+    BackdropFilter,
     Isolation,
     OverflowX,
     OverflowY,
@@ -538,7 +539,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 257] = [
+    pub const ALL: [Self; 258] = [
         Display,
         BoxSizing,
         Position,
@@ -606,6 +607,7 @@ impl LonghandId {
         WebkitTextFillColor,
         Opacity,
         Filter,
+        BackdropFilter,
         Isolation,
         OverflowX,
         OverflowY,
@@ -887,6 +889,7 @@ impl LonghandId {
             "text-shadow" => TextShadow,
             "-webkit-text-fill-color" => WebkitTextFillColor,
             "filter" => Filter,
+            "backdrop-filter" | "-webkit-backdrop-filter" => BackdropFilter,
             "isolation" => Isolation,
             "opacity" => Opacity,
             "overflow-x" => OverflowX,
@@ -1153,6 +1156,7 @@ impl LonghandId {
             TextShadow => "text-shadow",
             WebkitTextFillColor => "-webkit-text-fill-color",
             Filter => "filter",
+            BackdropFilter => "backdrop-filter",
             Isolation => "isolation",
             Opacity => "opacity",
             OverflowX => "overflow-x",
@@ -1868,7 +1872,7 @@ impl LonghandId {
             OutlineOffset => Value::Length(Length::parse(input, true)?),
             BoxShadow => Value::BoxShadows(parse_shadows(input)?),
             TextShadow => Value::BoxShadows(crate::shadow::parse_text_shadows(input)?),
-            Filter => Value::Filter(crate::filter::parse_filter(input)?),
+            Filter | BackdropFilter => Value::Filter(crate::filter::parse_filter(input)?),
             Isolation => Value::Isolation(parse_keyword(input, crate::filter::isolation)?),
             BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => {
                 Value::BorderStyle(parse_keyword(input, border_style)?)
@@ -5237,6 +5241,13 @@ pub fn apply(
         (Filter, Value::Filter(v)) => {
             style.rare_mut().filter = crate::filter::compute_filter(&v, cx)
         }
+        (BackdropFilter, Value::Filter(v)) => {
+            set_rare!(
+                style,
+                backdrop_filter,
+                crate::filter::compute_filter(&v, cx)
+            )
+        }
         (Isolation, Value::Isolation(v)) => style.rare_mut().isolation = v,
         (Opacity, Value::Opacity(v)) => style.opacity = v.clamp(0.0, 1.0),
         (OverflowX, Value::Overflow(v)) => style.overflow_x = v.compute(),
@@ -5863,6 +5874,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_inherited_mut().text_fill_color = from.rare_inherited.text_fill_color.clone()
         }
         Filter => to.rare_mut().filter = from.rare.filter.clone(),
+        BackdropFilter => set_rare!(to, backdrop_filter, from.rare.backdrop_filter.clone()),
         Isolation => to.rare_mut().isolation = from.rare.isolation,
         Opacity => to.opacity = from.opacity,
         OverflowX => to.overflow_x = from.overflow_x,

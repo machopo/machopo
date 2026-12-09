@@ -354,6 +354,29 @@ fn filters() {
     );
 }
 
+/// `backdrop-filter` computes and serializes like `filter`, accepts the
+/// `-webkit-backdrop-filter` alias, does not inherit by default, honors
+/// `inherit` / `initial` / `all: initial`, and stays separate from `filter`.
+#[test]
+fn backdrop_filter_computed_and_keywords() {
+    let html = r#"<div id=a style="font-size: 20px; color: lime; filter: sepia(1);
+           -webkit-backdrop-filter: blur(1em) brightness(300%) grayscale(calc(3)) opacity(calc(-10%)) hue-rotate(0.25turn) drop-shadow(1px 2px) contrast()">
+      <span id=b></span>
+      <span id=c style="backdrop-filter: inherit"></span>
+      <span id=d style="backdrop-filter: blur(4px); backdrop-filter: initial"></span>
+      <span id=e style="backdrop-filter: blur(4px); all: initial"></span>
+    </div>"#;
+    let v = |id: &str, property: &str| value(html, id, property);
+    let expected = "blur(20px) brightness(3) grayscale(1) opacity(0) hue-rotate(90deg) drop-shadow(rgb(0, 255, 0) 1px 2px 0px) contrast(1)";
+    assert_eq!(v("a", "backdrop-filter"), expected);
+    assert_eq!(v("a", "-webkit-backdrop-filter"), expected);
+    assert_eq!(v("a", "filter"), "sepia(1)");
+    assert_eq!(v("b", "backdrop-filter"), "none");
+    assert_eq!(v("c", "backdrop-filter"), expected);
+    assert_eq!(v("d", "backdrop-filter"), "none");
+    assert_eq!(v("e", "backdrop-filter"), "none");
+}
+
 /// `clip` and `clip-path`: lengths in px, `rect()` and `xywh()` as the
 /// `inset()` they are, the center given, `closest-side` and a zero
 /// rounding left out (Blink's `ValueForBasicShape`); not inherited.

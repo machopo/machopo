@@ -34,6 +34,8 @@ fn animation_types() {
         ("object-fit", AnimationType::Discrete),
         ("visibility", AnimationType::ByComputedValue),
         ("box-shadow", AnimationType::ByComputedValue),
+        ("backdrop-filter", AnimationType::ByComputedValue),
+        ("-webkit-backdrop-filter", AnimationType::ByComputedValue),
         ("text-size-adjust", AnimationType::ByComputedValue),
         (
             "-webkit-tap-highlight-color",

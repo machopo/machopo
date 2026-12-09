@@ -654,6 +654,7 @@ fn a_transform_origin_makes_fragments_only() {
         "text-shadow: 1px 1px red",
         "-webkit-text-fill-color: red",
         "filter: blur(1px)",
+        "backdrop-filter: blur(1px)",
         "isolation: isolate",
     ] {
         let mut page = Page::new(THREE);
@@ -3122,6 +3123,21 @@ fn containing_blocks_follow_transforms_and_containment() {
         "c",
         "margin-top: 50px; height: 10px; filter: blur(1px)",
     );
+    set_style(&mut page, "c", "margin-top: 50px; height: 10px");
+    set_style(
+        &mut page,
+        "c",
+        "margin-top: 50px; height: 10px; backdrop-filter: blur(1px)",
+    );
+    assert!(page.laid_out().0 > 0);
+    set_style(
+        &mut page,
+        "c",
+        "margin-top: 50px; height: 10px; backdrop-filter: blur(4px)",
+    );
+    assert_eq!(page.laid_out().0, 0);
+    set_style(&mut page, "c", "margin-top: 50px; height: 10px");
+    assert!(page.laid_out().0 > 0);
 }
 
 /// What clips to a `<clipPath>` follows it (each step checked against the

@@ -3096,6 +3096,8 @@ pub struct RareNonInherited {
     pub text_decoration_thickness: TextDecorationThickness,
     /// `filter`, applied in order; empty for `none`.
     pub filter: Arc<[FilterFunction]>,
+    /// `backdrop-filter`, applied in order; empty for `none`.
+    pub backdrop_filter: Arc<[FilterFunction]>,
     pub isolation: Isolation,
     /// Its `display` was `-webkit-box` or `-webkit-inline-box`, made
     /// `flow-root` or `inline-block` by a vertical `-webkit-line-clamp`
@@ -3681,6 +3683,7 @@ impl ComputedStyle {
                 text_decoration_thickness: TextDecorationThickness::Auto,
                 highlight_variables: None,
                 filter: Arc::new([]),
+                backdrop_filter: Arc::new([]),
                 isolation: Isolation::Auto,
                 specified_display_webkit_box: false,
                 resize: Resize::None,
@@ -4002,7 +4005,8 @@ impl ComputedStyle {
 
     /// Whether this element's box is a stacking context (no positioning
     /// yet): `opacity < 1`, a transform, a `clip-path` (css-masking 1), a
-    /// `filter` or `isolation: isolate` (filter-effects 1, compositing 1),
+    /// `filter`, `backdrop-filter`, or `isolation: isolate` (filter-effects 1
+    /// and 2, compositing 1),
     /// a `z-index` that applies, or layout or paint containment (css-contain
     /// 2; on a box it applies to: not a non-atomic inline one, nor a table
     /// row, row group or column). The root element's is the root stacking
@@ -4012,6 +4016,7 @@ impl ComputedStyle {
             || !self.effects.transform.is_empty()
             || self.rare.clip_path != ClipPath::None
             || !self.rare.filter.is_empty()
+            || !self.rare.backdrop_filter.is_empty()
             || self.rare.isolation == Isolation::Isolate
             // A sticky box moves as a whole as its scrollport scrolls
             // (Blink's `StyleAdjuster` makes it one with `z-index: auto`).

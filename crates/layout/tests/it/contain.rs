@@ -108,6 +108,33 @@ fn a_filtered_root_contains_nothing() {
     assert_eq!(laid.rect("f").y, 10.0);
 }
 
+/// Non-`none` `backdrop-filter` contains absolute and fixed descendants unless
+/// it is set on the document root element (filter-effects 2).
+#[test]
+fn backdrop_filter_contains_out_of_flow_except_root() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div style='margin-top: 50px; height: 10px; backdrop-filter: opacity(1)'>
+          <div id=a style='position: absolute; top: 0'>X</div>
+          <div id=f style='position: fixed; top: 0'>X</div>
+         </div>
+         <div style='margin-top: 50px; height: 10px; backdrop-filter: none'>
+          <div id=n style='position: fixed; top: 0'>X</div>
+         </div>"
+    ));
+    assert_eq!(laid.rect("a").y, 50.0);
+    assert_eq!(laid.rect("f").y, 50.0);
+    assert!(!laid.fragment("f").fixed_to_viewport);
+    assert_eq!(laid.rect("n").y, 0.0);
+    assert!(laid.fragment("n").fixed_to_viewport);
+
+    let root = lay_out(
+        "<html style='backdrop-filter: blur(1px)'><body style='margin: 0'>
+         <div style='height: 50px'></div><div id=f style='position: fixed; top: 10px'>X</div>",
+    );
+    assert!(root.fragment("f").fixed_to_viewport);
+    assert_eq!(root.rect("f").y, 10.0);
+}
+
 /// What paint containment clips, and a fixed box fixed to the viewport,
 /// reach nowhere in the document's size; a fixed box a box around
 /// contains does, there and in a scroll container's overflow; and that

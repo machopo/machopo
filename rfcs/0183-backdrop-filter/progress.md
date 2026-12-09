@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. `protocol::viz` 與 `viz` 後端及跨表面隔離 | 做完 | 2026-12-09 |
-| 2. CSS 屬性、computed style、layout containing block 與動畫 | 還沒開始 | |
+| 2. CSS 屬性、computed style、layout containing block 與動畫 | 做完 | 2026-12-09 |
 | 3. `paint`、`compositor` 與 `renderer` 接線及 Backdrop Root | 還沒開始 | |
 | 4. WPT、情境測試、真視窗驗收與文件收尾 | 還沒開始 | |
 
@@ -92,4 +92,60 @@ Mutation test（`rfcs/0183-backdrop-filter/mutants-1.toml`，18/18 caught，43s�
 - `python3 scripts/test.py mutate rfcs/0183-backdrop-filter/mutants-1.toml`：通過（18/18 caught）。
 - `python3 scripts/test.py scenarios rounded text-effects`：通過（2 runs, 0 failed）。
 - `python3 scripts/test.py scenarios --window rounded text-effects`：通過（2 runs, 0 failed，首次因 `status="occluded"` 未繪出，解除遮擋後重跑通過並確認 4 張截圖無回歸）。
+- `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+
+### 2（2026-12-09，macOS Apple Silicon，Apple M4）
+
+完成項目：
+- `crates/computed_style/src/lib.rs`：`RareNonInherited` 新增 `pub backdrop_filter: Arc<[FilterFunction]>`（初始為空 `Arc::new([])`，未設定時維持共用 `Arc` 不增加 `ComputedStyle` 本體大小）；`ComputedStyle::is_stacking_context()` 納入 `!self.rare.backdrop_filter.is_empty()`。
+- `crates/css/src/properties.rs`：新增 `LonghandId::BackdropFilter`（`LonghandId::ALL` 擴為 258 項，使 `all` shorthand 與 `CSSStyleDeclaration` 屬性列舉自動涵蓋）；`from_name` 同時接受 `"backdrop-filter" | "-webkit-backdrop-filter"`（正規名稱 `"backdrop-filter"`，`css_property_for_attribute` 自動支援 `backdropFilter`、`webkitBackdropFilter`、`WebkitBackdropFilter`，`CSS.supports`／`@supports` 自動接通）；解析複用 `crate::filter::parse_filter`；`apply` 與 `copy` 均以 `set_rare!` 寫入，避免 `backdrop-filter: none` 無故複製 `RareNonInherited`。
+- `crates/css/src/computed.rs`：`longhand_to_css` 新增 `BackdropFilter` 分支，複用 `crate::filter::computed_filter_to_css`。
+- `crates/css/src/interpolate.rs`：`LonghandId::animation_type()` 將 `BackdropFilter` 歸類為 `ByComputedValue`；`style_group()` 歸類為 `StyleGroupMask::RARE`；`visit()` 對應至 `field!(rare.backdrop_filter)`。
+- `crates/layout/src/lib.rs` 與 `crates/layout/src/tree_builder.rs`：`rare_layout_equal` 忽略 `backdrop_filter`（使 `StyleDifference::between` 回傳 `StyleDifference::Paint`，與 `filter` 一致）；`contains_out_of_flow` 納入 `(!style.rare.backdrop_filter.is_empty() && !root)`，讓 `tree_builder.rs` 在 `none` ↔ 非 `none` 且子樹含 out-of-flow 盒子時升級呼叫 `mark_needs_layout(index)`，無 out-of-flow 或兩者皆非 `none` 時僅重建 fragment。
+
+新的與擴充的測試：
+- `style_resolver`（`tests/it/cssom.rs`）：新增 `backdrop_filter_and_its_alias`（標準名與 `-webkit-backdrop-filter` 解析與正規化、非法值拒收、`css_text`、`css_property_for_attribute`、`css_property_attributes`）。
+- `style_resolver`（`tests/it/interpolation.rs`）：擴充 `animation_types`，驗證 `backdrop-filter` 與 `-webkit-backdrop-filter` 皆為 `AnimationType::ByComputedValue`。
+- `style`（`tests/it/computed.rs`）：新增 `backdrop_filter_computed_and_keywords`（計算值序列化、別名讀回、與 `filter` 獨立、預設不繼承、`inherit`、`initial`、`all: initial`）。
+- `style`（`tests/it/cascade.rs`）：新增 `backdrop_filter_stacking_context_arc_sharing_and_supports`（stacking context 建立、`backdrop-filter: none` 與未宣告元素共用 `rare` 的 `Arc`、`@supports` 接受合法值與 `-webkit-` 別名並拒絕 `url(#f)`）。
+- `style`（`tests/it/interpolation.rs`）：新增 `backdrop_filters`（filter 清單插值、負進度下限、`none` 補初始值、`drop-shadow()` 插值、`-webkit-backdrop-filter` 別名、不匹配清單不插值）。
+- `css`（`src/interpolate.rs`）：擴充 `diff_groups_detects_inline_and_every_arc_group_and_skips_shared`，納入 `rare.backdrop_filter` → `StyleGroupMask::RARE`。
+- `layout`（`tests/it/contain.rs`）：新增 `backdrop_filter_contains_out_of_flow_except_root`（非根元素包含 `absolute`／`fixed` 後代，根元素不包含）。
+- `layout`（`tests/it/update.rs`）：擴充 `a_transform_origin_makes_fragments_only`（無 out-of-flow 後代不重排）與 `containing_blocks_follow_transforms_and_containment`（`none` ↔ `blur(1px)` 觸發重排、`blur(1px)` → `blur(4px)` 僅重建 fragment 不重排）。
+
+Mutation test（`rfcs/0183-backdrop-filter/mutants-2.toml`，12/12 caught，1m16s；已確認原檔還原且 `target/mutate/` 為空）：
+
+| 弄壞的項目 | 抓到的測試 | 結果 |
+| --- | --- | --- |
+| `computed_style`: drop `backdrop_filter` from `is_stacking_context` | `backdrop_filter_stacking_context_arc_sharing_and_supports` | caught |
+| `css/properties`: drop `-webkit-backdrop-filter` alias | `backdrop_filter_and_its_alias` | caught |
+| `css/properties`: parse `BackdropFilter` always as empty | `backdrop_filter_and_its_alias` | caught |
+| `css/properties`: drop `BackdropFilter` apply | `backdrop_filter_computed_and_keywords` | caught |
+| `css/properties`: eagerly clone `rare` on `backdrop-filter` apply | `backdrop_filter_stacking_context_arc_sharing_and_supports` | caught |
+| `css/properties`: drop `BackdropFilter` copy | `backdrop_filter_computed_and_keywords` | caught |
+| `css/computed`: serialize `BackdropFilter` from `rare.filter` | `backdrop_filter_computed_and_keywords` | caught |
+| `css/interpolate`: drop `BackdropFilter` from interpolable `animation_type` | `animation_types` | caught（補強後） |
+| `css/interpolate`: map `BackdropFilter` field to `rare.filter` | `backdrop_filters` | caught |
+| `css/interpolate`: classify `BackdropFilter` under `EFFECTS` mask | `diff_groups_detects_inline_and_every_arc_group_and_skips_shared` | caught |
+| `layout`: drop `backdrop_filter` from `contains_out_of_flow` | `backdrop_filter_contains_out_of_flow_except_root` | caught |
+| `layout`: drop `!root` guard for `backdrop_filter` in `contains_out_of_flow` | `backdrop_filter_contains_out_of_flow_except_root` | caught |
+
+- 初跑漏抓的 1 條已補強（無等價 mutant）：`css/interpolate: drop BackdropFilter from interpolable animation_type` 原指向 `style::tests::it::interpolation::backdrop_filters`，但該 helper 直接呼叫插值函式未檢查 `LonghandId::animation_type()`；於 `crates/style_resolver/tests/it/interpolation.rs` 的 `animation_types` 補上 `backdrop-filter` 與 `-webkit-backdrop-filter` 斷言並指向該測試後補捉。
+
+視窗裡的手動確認：
+- 本階段未改動視窗層或 `viz`，且尚未接上 `paint`／`compositor`，不重複跑 `--window` 情境。
+
+找到的 bug／修正：
+- 無實作 bug。測試初次執行時，`crates/layout/tests/it/update.rs` 的 `containing_blocks_follow_transforms_and_containment` 誤將 `page.laid_out()` 當作累計值比對（實際為單次增量計數：`none` → `blur(1px)` 為 `(6, 7)`、`blur(1px)` → `blur(4px)` 為 `(0, 4)`），已修正為直接斷言 `.0 > 0` 與 `.0 == 0`。
+
+不穩定的測試：
+- `shell` 整合測試 `webdriver::frames_of_another_site_are_worked_in`（`crates/shell/tests/it/webdriver.rs:849`）在階段 1（`06e4a7de`）全量執行時通過，但在本階段 `cargo test --workspace` 與單獨重跑時回傳 HTTP 400 `element not interactable: the element isn't in view`（第 824–848 行皆已通過）。`RUST_LOG=browser=debug,renderer=debug,driver=debug` 顯示子 renderer 啟動後僅 9.5 ms 即失敗並退出；檢視 `crates/dom_api/src/webdriver.rs:207-212` 與 `crates/shell/src/automation_session.rs:3371-3374`，`MachopoGetElementClickPoint` 以 `ready(...)` 直接轉發 `WebDriverCommand::ElementClickPoint` 到子 renderer，未等待父 frame 同步跨站 `<iframe>` 尺寸。未在本 RFC 改動無關的 WebDriver 程式碼，亦尚未切回 `06e4a7de` 單獨交叉重測。
+
+跑過的檢查與結果：
+- `cargo test -p computed_style -p css -p style_resolver -p style -p animation -p layout`：通過（`animation` 1 + 24、`computed_style` 18、`css` 53、`layout` 71 + 528、`style` 18 + 638、`style_resolver` 24 + 66，0 failed）。
+- `python3 scripts/test.py mutate rfcs/0183-backdrop-filter/mutants-2.toml`：通過（12/12 caught）。
+- `cargo fmt --check`：通過。
+- `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings）。
+- `cargo test --workspace`：前 49 個測試套件共 5507 passed、1 ignored，於 `shell` 整合測試 `webdriver::frames_of_another_site_are_worked_in` 失敗 1 項（其餘 `shell` 整合測試 948 passed，詳見上方「不穩定的測試」）。
+- `cargo test -p site -p sql -p style -p style_resolver -p text -p ui -p viz -p viz_platform`（補跑 `cargo test --workspace` 中斷後的其餘 crate）：通過（13 個測試套件，1184 passed、0 failed、0 ignored）。
 - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。

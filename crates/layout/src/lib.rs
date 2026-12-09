@@ -742,6 +742,7 @@ fn rare_layout_equal(
         text_decoration_color: _,
         text_decoration_thickness: _,
         filter: _,
+        backdrop_filter: _,
         isolation: _,
         resize: _,
         scroll_behavior: _,
@@ -3500,7 +3501,8 @@ pub fn paint_contained(style: &ComputedStyle) -> bool {
 
 /// Whether a box in `style` is the containing block of the absolute and
 /// fixed boxes inside it whatever its `position`: it has a `transform`, a
-/// `filter` (unless it is the `root`'s), or layout or paint containment
+/// `filter` or `backdrop-filter` (unless it is the `root`'s), or layout or
+/// paint containment
 /// (Blink's `ComputeIsFixedContainer`, and `ComputeIsAbsoluteContainer`
 /// for a fixed container).
 pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
@@ -3508,6 +3510,7 @@ pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
     let contain = applied_containment(style);
     !style.effects.transform.is_empty()
         || (!style.rare.filter.is_empty() && !root)
+        || (!style.rare.backdrop_filter.is_empty() && !root)
         || contain.contains(Contain::LAYOUT)
         || contain.contains(Contain::PAINT)
 }

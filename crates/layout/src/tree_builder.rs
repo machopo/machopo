@@ -1243,9 +1243,9 @@ impl BoxTree {
                         inline.set_style(id, &style);
                     }
                 }
-                // A `transform` or a `filter` makes the box the containing
-                // block of the out-of-flow boxes in it: one coming or going
-                // lays it out again if there are any.
+                // A `transform`, `filter`, or `backdrop-filter` makes the box
+                // the containing block of the out-of-flow boxes in it: one
+                // coming or going lays it out again if there are any.
                 let root = self.boxes[index].role == BoxRole::RootElement;
                 let contains_changed = contains_out_of_flow(&self.boxes[index].style, root)
                     != contains_out_of_flow(&style, root);

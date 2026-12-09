@@ -290,6 +290,67 @@ fn filters() {
     assert_eq!(read_back("isolation", "none"), None);
 }
 
+/// `backdrop-filter` and its legacy alias `-webkit-backdrop-filter` share
+/// `filter`'s grammar and canonicalize to `backdrop-filter` (filter-effects 2).
+#[test]
+fn backdrop_filter_and_its_alias() {
+    assert_values(&[
+        ("backdrop-filter", "NONE", "none"),
+        ("backdrop-filter", "blur(0)", "blur(0px)"),
+        ("backdrop-filter", "blur()", "blur()"),
+        (
+            "backdrop-filter",
+            "blur(12px) saturate(1.4) brightness(120%)",
+            "blur(12px) saturate(1.4) brightness(120%)",
+        ),
+        (
+            "backdrop-filter",
+            "grayscale(300%) invert(2) opacity(150%) sepia(1.5) contrast(0.5) hue-rotate(0.5turn)",
+            "grayscale(100%) invert(1) opacity(100%) sepia(1) contrast(0.5) hue-rotate(0.5turn)",
+        ),
+        (
+            "backdrop-filter",
+            "drop-shadow(1px 2px rgb(4, 5, 6))",
+            "drop-shadow(rgb(4, 5, 6) 1px 2px)",
+        ),
+        ("-webkit-backdrop-filter", "blur(8px)", "blur(8px)"),
+        ("-webkit-backdrop-filter", "NONE", "none"),
+    ]);
+    for property in ["backdrop-filter", "-webkit-backdrop-filter"] {
+        for value in [
+            "auto",
+            "none blur(1px)",
+            "blur(10)",
+            "blur(-1px)",
+            "brightness(-20)",
+            "drop-shadow(inset 1px 2px)",
+            "url(#f)",
+        ] {
+            assert_eq!(read_back(property, value), None, "{property}: {value}");
+        }
+    }
+    assert_eq!(
+        css_text("-webkit-backdrop-filter: blur(8px)"),
+        "backdrop-filter: blur(8px);"
+    );
+    for attr in [
+        "backdropFilter",
+        "webkitBackdropFilter",
+        "WebkitBackdropFilter",
+    ] {
+        assert_eq!(
+            css_property_for_attribute(attr),
+            Some("backdrop-filter"),
+            "{attr}"
+        );
+    }
+    assert!(
+        css_property_attributes()
+            .iter()
+            .any(|name| name == "backdropFilter")
+    );
+}
+
 /// Chrome's (152) keywords, by either name: the alias reads back as
 /// `appearance`; its old keywords don't parse.
 #[test]
