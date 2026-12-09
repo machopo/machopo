@@ -187,8 +187,68 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 - runner 的 `benchmark-runner.mjs`：`frame.setAttribute("scrolling", "no")`。
 
+## 三家怎麼知道一個盒子畫到哪裡
+
+2026-12-09 讀三家 `main` 的原始碼（檔名在「參考資料」）。沒讀到的寫明。
+
+### 盒子連同裡面的範圍（ink overflow）
+
+| | 存在哪裡 | 從哪裡算 | 什麼時候算 | paint 怎麼用 |
+| --- | --- | --- | --- | --- |
+| Blink | fragment 上（`PhysicalBoxFragment::ink_overflow_`，行內的在 `FragmentItem`），自己的和裡面的分開存；沒有超出時不佔空間，小的存在一個指標的大小裡 | 自己的原點 | layout 之後、pre-paint 之前，有標記的才算（`PaintLayer::UpdateDescendantDependentFlags` 呼叫 `RecalcVisualOverflow`）：只改 outline、陰影的 style 不重新 layout，fragment 沿用，所以另外走一趟、改在原本的 fragment 上（`GetMutableForPainting`） | `BoxFragmentPainter::ShouldPaint` 拿 `InkOverflowRect()` 和 cull rect 比，不相交就整個不畫；每個行內的 item、每個子 fragment 再各比一次；一行一行只比 block 方向 |
+| WebKit | 盒子上（`RenderBox` 的 `RenderOverflow`，有超出才配置）；行內的每個 display box 和每一行各有 `inkOverflow` | 自己的原點 | layout 的最後（`RenderBlock::computeOverflow`） | `BlockPainter::isVisualContentClippedOut` 拿 `visualOverflowRect()` 和 `paintInfo.rect` 比；行內用 `InlineContent::boxesForRect` 從平均行高估出第幾行、再往兩邊找 |
+| Firefox | frame 上：四邊各超出多少，小的直接存在 frame 裡（`mInkOverflowDeltas`），大的另外配置 | 自己的原點 | reflow 的最後（`FinishAndStoreOverflow`）；只影響範圍的 style 改變走 `UpdateOverflow`，不 reflow | `nsIFrame::BuildDisplayListForChild` 之前拿 `aChild->InkOverflowRect()` 和 dirty rect 比；block 的每一行各有 `InkOverflowRect()`，行多時用 line cursor 直接跳到第一行 |
+
+- 三家都存在盒子（fragment）上、從自己的原點算、由下往上合。沒有哪一家存絕對位置，也沒有哪一家不存。
+- Blink 的 `RecalcContentsInkOverflow` 跳過自己是 self-painting layer 的子 fragment：layer 另外照 layer tree 走，各有自己的 cull rect。裁內容的盒子的 `InkOverflowRect()` 只算自己的（有 `overflow-clip-margin` 時多那一圈）。
+- WebKit 和 Firefox 的子盒子怎麼合（哪些不算）沒有細讀。
+
+### 文字的 ink
+
+| | 怎麼算 | 什麼時候 | 省掉的情況 |
+| --- | --- | --- | --- |
+| Blink | 每個 glyph 的 bounds（`ShapeResultView::ComputeInkBounds`：一次向 Skia 問一整批 glyph，`BoundsForGlyphs`），加上 shaping 的位移，再和文字的框取聯集；之後加 stroke、裝飾線、emphasis mark、陰影（`InkOverflow::ComputeTextInkOverflow`） | 和盒子的一起（layout 之後） | 沒有超出文字的框時不存（`HasOverflow` 為 false 回 `nullopt`） |
+| WebKit | 量寬度時順便算 glyph 的 bounds（`GlyphOverflow::computeBounds`），只留上下超出 ascent 和 descent 多少（夾在 31 和 7 px，到頂的事後重算）；一行的第一個和最後一個文字框另外算左右（`glyphOverflowInInlineDirection`） | layout（量寬度時） | 走簡單路徑、又不是網頁字型的文字不算，當成沒有超出（`textBoxMayHaveGlyphOverflow`） |
+| Firefox | `LOOSE_INK_EXTENTS`：字型的框（advance × ascent 和 descent）和每個 glyph 的範圍取聯集。glyph 的範圍每個字型一份快取（`gfxGlyphExtents`），其中「ink 在字型的框裡」的 glyph 只存寬度；合成的斜體另外放寬 | reflow（`nsTextFrame::ReflowText` 的 `BreakAndMeasureText`） | `text-rendering: optimizeSpeed`（不設 `TEXT_NEED_BOUNDING_BOX`）、又不是網頁字型、又沒有 detailed glyph 時只用字型的框 |
+
+- 三家預設都讀 glyph 真正的範圍，各有快取或省略的條件。沒有哪一家用字級的固定倍數，也沒有哪一家用字型自己報的 bounding box。
+- 省略時的假設都是「ink 在 ascent 和 descent 之間」，不另外放寬。
+- Skia 那一側 glyph bounds 的快取沒有讀。
+
+### machopo 現在
+
+- 每個 display item 已經有 `visual_rect`，raster 的 invalidation、layer 的範圍、hit test 都用它。文字的是文字的框（advance × ascent 和 descent）左右各放寬一個字級、上下各半個（`paint` 的 `glyph_reach`）：glyph 畫到這之外的，現在就可能被 layer 的範圍切掉或沒有重畫。
+- 讀 glyph 外框的碼在 `raster`（canvas 的 `measureText` 用），每次把外框畫一遍，沒有快取；`text` 和 `layout` 拿不到。
+- 只影響 paint 的 style 改變也重建那個盒子的 fragment（`mark_needs_fragment`），所以建 fragment 時算的範圍不會過期，不需要 Blink 那樣另外一趟。
+- scrollable overflow 已經照同樣的方式存在 fragment 上（`reach`，`Reach::of_box`）。
+
+## 使用者捲得動的容器：兩邊現在怎麼做
+
+2026-12-09 讀的（machopo `db5b22bc`；Chromium `main` 的 `cull_rect.cc`、`cull_rect_updater.cc`、`third_party/blink/common/features.cc`、`cc/layers/recording_source.cc`、`picture_layer.cc`、`picture_layer_impl.cc`）。
+
+### Blink 和 cc
+
+- 往外擴 `kCullRectPixelDistanceToExpand`：預設 4000 px（Android 和 Fuchsia 2000），乘上 `1 + (DPR − 1) × kCullRectExpansionDPRCoef`（預設 1）。兩個軸都能捲時各減半（之前讀的）。
+- 「changed enough」是 `kCullRectChangedEnoughDistance`，預設 512 px：捲動超過這麼多才換 cull rect。最少擴 2 倍（1024），註解寫的理由是不讓沒畫的範圍在重新 paint 之前捲進 scrollport。
+- 小的捲動容器（scrollport 的面積 ≤ 100000 px²、不是 root scroller）只擴最小的。
+- transform：cull rect 用 `GeometryMapper::SourceToDestinationRect` 映射到 transform 底下的空間；compositor 會動的 transform（`RequiresCullRectExpansion`）和捲動一樣往外擴。
+- 不裁（infinite）的：會移動像素的 filter 底下（`ShouldUseInfiniteCullRect`：filter 的輸入可能在 cull rect 外面而輸出在裡面）、有 perspective 的子樹、canvas 的子樹。`cull_rect.cc` 的註解也寫著 effect 不處理。
+- cc 的 layer 知道只記錄了哪裡：`RecordingSource` 的 `recorded_bounds_` 是 layer 的範圍和 display list 的 bounds 的交集；變了時新露出來的和不再有的兩塊都算 invalidation（`UpdateInvalidationForRecordedBounds`）；`PictureLayerImpl` 的 quad 和 `recorded_bounds` 取交集，外面不畫。`ComputeCheckerboardedNeedsRecord` 算看得到的範圍裡有沒有還沒記錄的（它的結果拿去做什麼沒有讀）。
+
+### machopo
+
+- compositor 捲的位移已經隨 `BeginMainFrame`（和每個轉給 main thread 的輸入）回到 main thread（`SyncedScrollOffset`）。只有捲動的 frame 沿用上一次的 paint（`FrameWidget::painted`）：要加的判斷就在這裡。
+- 成為 layer 的捲動容器用沒捲的 pre-paint 畫（`PrePaint::unscrolled`），內容在自己的空間裡：cull rect 是 scrollport 移到目前的位移、再往外擴。
+- tile：還沒 raster 好的不畫，露出後面的底色。raster 的範圍主 frame 是 viewport 往外一個 viewport 的長邊，子 frame 是看得到的部分往外 256 CSS px。「捲得比畫得快」現在在 raster 這一層就有。
+- `PictureLayer` 不知道 display list 只涵蓋哪裡。不加的話，raster 的 invalidation 會把被裁掉的 item 當成不見了，把那些 tile 重畫成空的。
+- main thread 的 hit test（`paint::hit_test`、`hit_test_all`）走 fragment tree 和 pre-paint，不讀 artifact：不受裁的影響。debug build 有交叉檢查（`assert_recorded`）比 paint 記錄的 hit test 對象和這個走訪，裁了之後兩邊要用同一個 cull rect。
+- 給 compositor 的區域（`main_thread_scroll_hit_test_region`、`wheel_event_handler_region`、`frame_attribution_region`）從 artifact 的 hit test 對象來，現在刻意不照 viewport 切（註解：compositor 捲 viewport 不重新 paint，可能把容器帶進來）。裁了之後只有記錄過的範圍有。Blink 的區域也是 paint 時記錄的（照結構推的，沒有逐行讀）。
+- 元素的 visual overflow（`VisualOverflow::of`，遮擋的判斷用）也從 artifact 來。
+- compositor（`compositor` crate）在 renderer 這個 process 裡，交給 Viz 的是 quad：這一段不改 `protocol` 和 Viz。
+
 ## 參考資料
 
 - Chromium：`cull_rect.cc`、`cull_rect_updater.cc`、`paint_layer_painter.cc`、`paint_layer.cc`、`paint_controller.cc`、`local_frame_view.cc`（<https://chromium.googlesource.com/chromium/src>）。
 - Firefox：`ScrollContainerFrame.cpp`（<https://github.com/mozilla-firefox/firefox>）。
 - WebKit：`RenderLayer.cpp`（<https://github.com/WebKit/WebKit>）。
+- 盒子和文字的 ink 範圍：Blink 的 `core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。

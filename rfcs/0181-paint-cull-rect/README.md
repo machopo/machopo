@@ -11,7 +11,14 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 - **Speedometer**：runner 把 suite 放在 `scrolling="no"` 的 iframe 裡，100 個 todo 只看得到十個左右。Chromium 只記錄看得到的，machopo 記錄全部，TodoMVC 類的 suite 每個 iteration 新記錄的 item 是 Chromium 的 6 到 15 倍。粗略的實驗（可見範圍以下的盒子直接不畫）量到整套 720.5 → 699.0 ms，幾何平均 −4.7%（上限）。
 - **長的頁面**：每個 frame 只換一個 20 px 的盒子的顏色，machopo 在 paint 上花的時間和文件的長度成正比：高 1.8 萬 px 的頁面 1.1 ms，17.7 萬 px 是 6.9 ms，59 萬 px 是 25.8 ms（超過一個 frame）；Chrome 是 0.5、0.9、2.4 ms，它記錄的 item 停在 468 個（可見範圍前後約 4000 px）。
 
-**目標是 Blink 的整套 cull rect（下面的 B），分兩段做**（2026-12-09 確認）。第 1 段只照「不重新 paint 就不會動」的 clip 裁（使用者捲不動的容器）：不需要新的機制，Speedometer 的差距全部在這裡。第 2 段擴到使用者捲得動的容器和主 frame 的 viewport：可見範圍往外多記錄一段，捲得夠遠時重新 paint。兩段用同一套 cull rect，第 1 段不寫死「只有捲不動的」。
+**目標是 Blink 的整套 cull rect（下面的 B），分四段做**（2026-12-09 確認）：
+
+1. 文字真正的 ink 範圍：每個 glyph 畫到哪裡從字型讀，不再用字級的固定倍數。
+2. 盒子連同它裡面畫到哪裡，存在 fragment 上。
+3. 照「不重新 paint 就不會動」的 clip 裁（使用者捲不動的容器）：Speedometer 的差距全部在這裡。
+4. 擴到使用者捲得動的容器和主 frame 的 viewport：可見範圍往外多記錄一段，捲得夠遠時重新 paint。
+
+前兩段是後兩段的地基：裁的時候要知道一棵子樹畫到哪裡，而且要和 raster 的 invalidation 看同一個範圍。第 3、4 段用同一套 cull rect，第 3 段不寫死「只有捲不動的」。
 
 ## 動機
 
@@ -63,117 +70,176 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 
 目標：
 
-- 第 1 段：被「不重新 paint 就不會動」的 clip 裁掉的盒子不記錄：不走、不產生 display item 和 hit test 的對象。
-- 第 2 段：使用者捲得動的容器和主 frame 的 viewport，只記錄可見範圍和它前後的一段；paint 的成本不再跟著文件的長度走。
+- 第 1 段：文字的 display item 的範圍是 glyph 真正畫到的地方（三家的做法）；canvas 的 `measureText` 用同一份資料。
+- 第 2 段：每個 fragment 知道自己連同裡面畫到哪裡，paint 記錄的每個 item 都在這個範圍裡。
+- 第 3 段：被「不重新 paint 就不會動」的 clip 裁掉的盒子不記錄：不走、不產生 display item 和 hit test 的對象。
+- 第 4 段：使用者捲得動的容器和主 frame 的 viewport，只記錄可見範圍和它前後的一段；paint 的成本不再跟著文件的長度走。
 - 每段量過才留。
 
 **不在範圍內**：
 
 - hit test 的對象每個盒子記一個（Complex-DOM 一次 paint 約 2400 到 2900 個）：裁掉之後跟著變少，本身的設計不動。
 - 沿用的 item 從上一次的 artifact 複製（Blink 是搬動）、有變的 layer 整份重建 display list：裁過之後它們的量有上限，這次不改做法。
-- Chrome 在長頁面上還跟著文件長的那一段：沒有查是哪一步，第 2 段做完再和它比。
+- 一個 block 裡行很多時直接找到第一行（WebKit 的 `boxesForRect`、Firefox 的 line cursor）：第 4 段量到再說。
+- main thread 的 hit test 用 ink 範圍跳過子樹。
+- Chrome 在長頁面上還跟著文件長的那一段：沒有查是哪一步，第 4 段做完再和它比。
 
 要解決的 `docs/limitations.md` 裡的限制：
 
-- 「paint 沒有 cull rect……」那一條：第 1 段之後改成只剩使用者捲得動的容器和主 frame 的 viewport 不裁，第 2 段之後刪掉。
+- 「paint 沒有 cull rect……」那一條：第 3 段之後改成只剩使用者捲得動的容器和主 frame 的 viewport 不裁，第 4 段之後刪掉。
 
 ## 設計概要
 
-網頁看到的行為不變。變的是 paint 做多少工：
+網頁看到的行為不變（第 1 段例外：glyph 畫到字級的固定倍數之外的，現在可能被 layer 的範圍切掉，之後不會）。變的是 paint 做多少工：
 
-- 第 1 段：`overflow: hidden`、`overflow: clip` 的盒子和 `scrolling="no"` 的 iframe 裡，完全在 clip 外面的盒子不記錄。script 捲這種容器（`scrollTop`、`scrollIntoView`、focus）時本來就重新 paint，新露出來的那一段在那次 paint 記錄。
-- 第 2 段：`overflow: auto`、`scroll` 的容器和主 frame 的文件只記錄可見範圍和它前後的一段。compositor 照舊自己捲；捲到離記錄的邊緣夠近時 main thread 重新 paint、把範圍往前移。捲得比 main thread 補得快時會先看到沒畫的部分（Chrome 也是）。
+- 第 1、2 段：layout 多留兩樣資料（每段文字的 ink、每個盒子連同裡面的 ink），paint 的 item 的範圍從它們來。
+- 第 3 段：`overflow: hidden`、`overflow: clip` 的盒子和 `scrolling="no"` 的 iframe 裡，完全在 clip 外面的盒子不記錄。script 捲這種容器（`scrollTop`、`scrollIntoView`、focus）時本來就重新 paint，新露出來的那一段在那次 paint 記錄。
+- 第 4 段：`overflow: auto`、`scroll` 的容器和主 frame 的文件只記錄可見範圍和它前後的一段。compositor 照舊自己捲；捲到離記錄的邊緣夠近時 main thread 重新 paint、把範圍往前移。捲得比 main thread 補得快時會先看到沒畫的部分（Chrome 也是）。
 
-對改程式的人：「這個盒子要不要畫」是 paint 走訪時的一個判斷；沿用上一次的 stacking context 時多比一項（上次有沒有東西被裁掉、裁的範圍一不一樣）。第 2 段另外多一條路：捲動位移變了 → cull rect 要不要動 → 要的話重新 paint。
+對改程式的人：「這個盒子要不要畫」是 paint 走訪時的一個判斷；沿用上一次的 stacking context 時多比一項（上次有沒有東西被裁掉、裁的範圍一不一樣）。第 4 段另外多一條路：捲動位移變了 → cull rect 要不要動 → 要的話重新 paint。會畫出新東西的功能要記得讓 fragment 的 ink 範圍包含它（debug build 檢查）。
 
 ## 詳細設計
 
-### 1. 照不會自己動的 clip 裁
+各段的細節在那一段開始前定；這裡是已經知道的。三家的做法和 machopo 現在的樣子在 `details.md` 的「三家怎麼知道一個盒子畫到哪裡」和「使用者捲得動的容器：兩邊現在怎麼做」。
+
+### 1. 文字真正的 ink 範圍
 
 現況（讀程式）：
 
-- `paint::paint_with` 從 `LayoutView` 走整棵 fragment tree；子 frame 的文件在同一次走訪裡畫進同一份 artifact。
+- 文字的 display item 的 `visual_rect` 是文字的框（advance × ascent 和 descent）左右各放寬一個字級、上下各半個（`paint` 的 `glyph_reach`；SVG 的文字是 `svg_glyph_reach`）。raster 的 invalidation、layer 的範圍都用它；hit test 把它減回去還原文字的框。
+- 讀 glyph 外框算範圍的碼在 `raster`（`ink_bounds`：彩色 glyph、bitmap glyph、合成的粗體和斜體都處理），給 canvas 的 `measureText` 用，每次把外框畫一遍，沒有快取。
+
+要做的：
+
+1. `text` 有每個字型（連同它的軸的值）一份的 glyph 範圍，用字型的單位，第一次用到時從外框算、之後查。
+2. 每個 `TextFragment` 的 ink：建行時把它的 glyph 的範圍合起來（加上 shaping 給的位移、合成的粗體和斜體）。
+3. paint 的 `visual_rect`（HTML 和 SVG 的文字、文字的陰影）換成它；hit test 的文字的框另外帶，不再從 `visual_rect` 減回來。
+4. canvas 的 `measureText` 查同一份；結果要和現在一樣（合成粗體的外框照現在的算法）。
+
+要量的：建行時每個 glyph 多查一次的成本（layout 的時間）。Firefox 和 WebKit 都有「glyph 都在字型的框裡就不算」的捷徑，量到成本才加。
+
+### 2. 盒子的 ink 範圍存在 fragment 上
+
+- layout 建 fragment 時算，照 scrollable overflow（`BoxFragment` 的 `reach`，`Reach::of_box`）的做法一層一層合：自己的 border box 加陰影和 outline、每一行文字的 ink、每個子 fragment 的（移到自己的原點）。裁內容的盒子只算自己的。
+- 從 border box 的原點算，和位置無關：盒子被推著移動時不用重算。只影響 paint 的 style 改變也重建 fragment（`mark_needs_fragment`），所以不會過期，不需要 Blink 在 layout 之後另外那一趟。
+- 用一個平移表達不了的（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）怎麼算，這一段開始前定。
+- debug build 的交叉檢查：paint 記錄的每個 item 的 `visual_rect` 都在它的 fragment 的 ink 範圍裡。
+
+### 3. 照不會自己動的 clip 裁
+
+現況（讀程式）：
+
+- `paint::paint_with` 從 `LayoutView` 走整棵 fragment tree；子 frame 的文件在同一次走訪裡畫進同一份 artifact。一個 stacking context 的子樹走五趟（找子 stacking context、背景、float、文字、outline）。
 - 每個盒子的 property tree 狀態（transform、clip、effect）和它在 transform 空間裡的位置在 pre-paint 的紀錄上（`PrePaint::properties`）。
 - 沿用有兩層：整個 stacking context 沒變就整塊拿（`Previous::subsequence`），否則逐個盒子比（`Previous::cached`）。
-- fragment 上存著 scrollable overflow；沒有連同子孫的 ink 範圍（陰影、outline、文字超出行框的部分）。
 
 要做的三件事：
 
-1. **cull rect 從 property tree 來**：一個狀態的 cull rect 是它的 clip 鏈上的矩形的交集，往上走到「不重新 paint 也會動」的 transform 為止（成為 layer 的捲動容器的捲動位移、compositor 移動的 sticky、主 frame 的 viewport 的捲動）；第 1 段裡那之上的 clip 不算，第 2 段在這裡接上「往外擴」。同一個狀態的盒子共用一個，一次 paint 裡算一次。不是平移的 transform 底下先不裁。
-2. **盒子連同它裡面畫到哪裡**：要跳過整棵子樹，得知道子樹畫的範圍。怎麼得到是第 1 段開始前要決定的事（「待決定」）。
+1. **cull rect 從 property tree 來**：一個狀態的 cull rect 是它的 clip 鏈上的矩形的交集，往上走到「不重新 paint 也會動」的 transform 為止（成為 layer 的捲動容器的捲動位移、compositor 移動的 sticky、主 frame 的 viewport 的捲動）；這一段裡那之上的 clip 不算，第 4 段在這裡接上「往外擴」。同一個狀態的盒子共用一個，一次 paint 裡算一次。經過 transform 時映射到它底下的空間（Blink 的 `CullRect::ApplyTransform`）；會移動像素的 filter 和有 perspective 的子樹底下不裁（Blink 的 `ShouldUseInfiniteCullRect`）。
+2. **走訪時跳過**：fragment 的 ink 範圍（第 2 段）和 cull rect 不相交就整棵不走，五趟都是。
 3. **沿用時比 cull rect**：stacking context 記下上次有沒有東西被裁掉和當時的 cull rect；整塊沿用的條件多一項「沒有東西被裁掉，或 cull rect 一樣」（Blink 的 `kMayBeClippedByCullRect`）。
 
 要確認的：
 
 - script 捲 `overflow: hidden` 的容器、`scrolling="no"` 的 iframe 之後，新露出來的內容有畫、hit test 找得到。
-- 被裁掉的元素之後要重畫（它的背景圖載入、選取改變）時，不能讓整份文件都不沿用（現在找不到那個元素的盒子時是這樣）。
+- 被裁掉的元素之後要重畫（它的背景圖載入、選取改變）時：照現在的規則，找不到它上次畫的盒子時那一次 paint 不整塊沿用 stacking context，盒子還是逐個沿用。不另外處理；量到有影響再說。
 - 被裁掉的盒子裡的 out-of-flow 盒子、float、stacking context：它們的位置可能在 clip 裡面。
-- debug build 的交叉檢查（hit test 的對象和 fragment tree 對得上）要知道哪些盒子被裁掉。
+- debug build 的交叉檢查（`assert_recorded`：hit test 的對象和 fragment tree 對得上）要用同一個 cull rect。
 
-### 2. 使用者捲得動的容器和主 frame 的 viewport
+### 4. 使用者捲得動的容器和主 frame 的 viewport
 
-第 1 段做完、量過之後才定細節。已經知道要有的：
+第 3 段做完、量過之後才定細節。已經知道要有的：
 
-- 往外擴多少、兩個軸怎麼分、小的容器要不要少一點（Blink 的做法在「先例」）。
-- 捲動位移變了時（compositor 捲的回報給 main thread、script 捲的）判斷 cull rect 要不要動：離記錄的邊緣還遠就不動、不重新 paint。
-- compositor 那一側：raster 現在只預畫可見範圍外 256 CSS px，比 paint 往外擴的小很多；捲到沒記錄的地方時畫什麼（底色）要定。
-- hit test 和給 compositor 的區域只有記錄過的部分：捲進來、還沒重新 paint 的那一段怎麼處理。
+- 往外擴多少、兩個軸怎麼分、小的容器要不要少一點。Blink 的預設：擴 4000 px、捲超過 512 px 才換、最少擴 1024 px、scrollport 的面積在 100000 px² 以下的只擴最少的。
+- 捲動位移變了時（compositor 捲的隨 `BeginMainFrame` 回到 main thread、script 捲的）判斷 cull rect 要不要動：離記錄的邊緣還遠就不動、不重新 paint。只有捲動的 frame 現在沿用上一次的 paint（`FrameWidget::painted`），判斷加在這裡。
+- compositor 那一側：`PictureLayer` 要知道 display list 只涵蓋哪裡（cc 的 `recorded_bounds`），外面的 tile 不 raster，範圍變了時新露出來的那一塊算 invalidation。還沒 raster 好的 tile 現在就不畫、露出底色，沒記錄的地方照這個。不改 `protocol` 和 Viz。
+- main thread 的 hit test 走 fragment tree，不受影響。給 compositor 的區域（wheel listener、要 main thread 捲的、子 frame 的歸屬）只有記錄過的範圍有：捲進來、還沒重新 paint 的那一段，compositor 會當成沒有 listener。Blink 也是；往外擴的距離就是為了這個。
 
 ### 測試
 
 - 第 1 段：
-  - `paint`：clip 外面的盒子沒有 item 和 hit test 的對象；裡面的、跨在邊上的有；被裁掉的父盒子裡位置在 clip 裡的 out-of-flow 盒子有；成為 layer 的捲動容器和主 frame 裡不裁。
+  - `text`：glyph 的範圍和 `raster` 現在算的一樣（外框、彩色、bitmap、可變字型的軸）；查第二次不再讀字型。
+  - `layout`、`paint`：文字的 item 的範圍包含 glyph 畫的地方（斜體、組合符號、合成的粗體和斜體）；hit test 的文字的框不變。
+  - canvas 的 `measureText` 的測試和 WPT（`html/canvas/element/text`）結果不變。
+  - 文字的 reftest 和 WPT（`css/css-text`、`css/css-fonts`）跑過。
+- 第 2 段：`layout` 的測試（陰影、outline、文字、子盒子、裁內容的盒子）；debug 的交叉檢查在整套測試裡都過。
+- 第 3 段：
+  - `paint`：clip 外面的盒子沒有 item 和 hit test 的對象；裡面的、跨在邊上的有；被裁掉的父盒子裡位置在 clip 裡的 out-of-flow 盒子有；transform 底下的照映射過去的裁；filter 底下、成為 layer 的捲動容器和主 frame 裡不裁。
   - `renderer`：script 捲使用者捲不動的容器、子 frame 之後畫面、invalidation 和 hit test；捲回去不重畫沒變的。
-  - reftest 和 WPT：`css/css-overflow`、`css/cssom-view`、`css/css-position` 跑過；用得到 `overflow: hidden` 加 script 捲動的 reftest 沒有的話補。
-  - mutation test：cull rect 的交集、往上停的條件、沿用時比 cull rect 的條件。
-- 第 2 段：捲動之後新的範圍有記錄、舊的沿用；離邊緣還遠時不重新 paint；捲動的情境測試；長頁面的量測重跑一次。
-- 量測：每段改之前和之後各錄一次 trace（新記錄的 item 數和 paint 階段的時間）；整套 Speedometer 等使用者要求時跑。
+  - reftest 和 WPT：`css/css-overflow`、`css/cssom-view`、`css/css-position`、`css/css-transforms` 跑過；用得到 `overflow: hidden` 加 script 捲動的 reftest 沒有的話補。
+- 第 4 段：捲動之後新的範圍有記錄、舊的沿用；離邊緣還遠時不重新 paint；範圍外的 tile 不 raster；捲動的情境測試；長頁面的量測重跑一次。
+- 每段的新行為跑 mutation test。
+- 量測：每段改之前和之後各錄一次 trace（第 1、2 段看 layout 的時間，第 3、4 段看新記錄的 item 數和 paint 階段的時間）；整套 Speedometer 等使用者要求時跑。
 
 ### 分階段
 
-1. 照不會自己動的 clip 裁（上面第 1 節的三件事）。量 Speedometer。
-2. 使用者捲得動的容器和主 frame 的 viewport。量長的頁面。
+1. 文字真正的 ink 範圍。量 layout 多出來的時間。
+2. 盒子的 ink 範圍存在 fragment 上。
+3. 照不會自己動的 clip 裁。量 Speedometer。
+4. 使用者捲得動的容器和主 frame 的 viewport。量長的頁面。
 
 每一段開始前只決定那一段的事。
 
 ## 缺點
 
 - paint 的沿用多一個輸入（cull rect）：漏比的話是該畫的沒畫，比配置或效能的錯難發現。
-- 第 1 段：script 每個 frame 捲 `overflow: hidden` 的容器時，每個 frame 新露出來的那一段要記錄（現在是整份都在、只重新 raster）。
-- 第 2 段：machopo 現在整份都記錄，compositor 捲到哪裡都有內容可以 raster；之後捲得比 main thread 快時會露出沒畫的部分，而且多一條「捲動 → 判斷 → 重新 paint」的路要維護。
+- 會畫出新東西的功能要讓 fragment 的 ink 範圍包含它；漏了是那個東西在邊上被裁掉。靠 debug 的交叉檢查守。
+- 第 1 段：建行時每個 glyph 多查一次；`text` 多一份跟著字型的快取。
+- 第 3 段：script 每個 frame 捲 `overflow: hidden` 的容器時，每個 frame 新露出來的那一段要記錄（現在是整份都在、只重新 raster）。
+- 第 4 段：machopo 現在整份都記錄，compositor 捲到哪裡都有內容可以 raster，給 compositor 的區域也是整份文件的；之後捲得比 main thread 快時會露出沒畫的部分、那一段的 wheel listener 也還不知道，而且多一條「捲動 → 判斷 → 重新 paint」的路要維護。
 - 短的頁面（兩個畫面以內）上沒有效益，只多了判斷。
 
 ## 理由和其他做法
 
+範圍：
+
 - **A：只照不會自己動的 clip 裁**。Speedometer 上的差距全部在這裡；不需要新的機制，compositor 捲動的路不變。一般頁面的主文件使用者捲得動，A 不碰，長頁面上的成本照舊。
-- **B：Blink 的整套**（選這個，A 是它的第 1 段）。使用者捲得動的容器和主 frame 的 viewport 也裁，可見範圍往外擴一段，捲得夠遠時重新 paint。paint 的成本有上限，不跟著文件走。代價在「缺點」的第三條。
+- **B：Blink 的整套**（選這個，A 是它的第 3 段）。使用者捲得動的容器和主 frame 的 viewport 也裁，可見範圍往外擴一段，捲得夠遠時重新 paint。paint 的成本有上限，不跟著文件走。代價在「缺點」。
 - **C：不做**。paint 這一類合計已經和沒有 PGO 的 Chromium 持平；但差距集中在對 Chrome 比值最差的幾個 suite，長頁面上是成本跟著文件走，都是「多做了用不到的工」，不是 build 的差別。
 - **不裁，改成沿用時不複製、display list 不整份重建**：也能讓「只變一點」的 frame 不跟著文件走，但整份文件移動（頁首多一行）時還是全部重畫，Speedometer 的那一塊也拿不到；三家都沒有這樣做。
 
+盒子連同它裡面畫到哪裡，怎麼得到：
+
+- **存在 fragment 上、從自己的原點算**（選這個；三家都是）。
+- 存在 pre-paint 的紀錄上，用 transform 空間裡的絕對位置：位置變了（上面多一行）整份重算，pre-paint 多一趟由下往上。沒有哪一家這樣做。
+- 不存，每個盒子只判斷自己：資料最少，但每一趟還是走整棵樹，第 4 段做不到「不跟著文件的長度走」。沒有哪一家這樣做。
+
+文字的 ink 算多大：
+
+- **讀每個 glyph 真正的範圍**（選這個；三家預設都是，各有快取和省略的條件）。
+- 文字的框往外放寬字級的固定倍數（machopo 現在的 `visual_rect`）：不加機制，但 glyph 超過的（疊得很高的組合符號）會被切掉，裁了之後多一種情況：文字的框連同放寬的都在 clip 外面時，露進來的那一塊不畫。沒有哪一家這樣做。
+- 字型的 bounding box 加上 shaping 給的位移：字型自己報的可能不準（variable font）。沒有哪一家這樣做。
+
 ## 先例
 
-2026-12-09 讀的原始碼（`details.md` 的「三家怎麼限制畫的範圍」）：
+2026-12-09 讀的原始碼（`details.md` 的「三家怎麼限制畫的範圍」「三家怎麼知道一個盒子畫到哪裡」「使用者捲得動的容器：兩邊現在怎麼做」）：
 
-- **Chromium**：每個 `PaintLayer` 的 fragment 有 cull rect，`CullRectUpdater` 在 paint 之前照 property tree 算。經過捲動容器時（`CullRect::ApplyScrollTranslation`）：使用者捲不動、不偏好合成或沒有東西可捲的（`CanExpandForScroll` 回 false）只和容器的矩形取交集；其他的從容器的矩形往外擴（`kCullRectPixelDistanceToExpand` 乘上照 device pixel ratio 算的比例，兩個軸都能捲時各減半，小的容器用最小值），擴出來的範圍和上次差得不夠遠就沿用上次的。cull rect 變了時，上次「可能被 cull rect 裁到」的 layer 才重畫（`SetLayerNeedsRepaintOnCullRectChange`）。長頁面上量到它記錄的 item 停在 468 個，不跟著文件變。
-- **Firefox**：`ScrollContainerFrame::BuildDisplayList` 把 dirty rect 和 scrollport 取交集；能非同步捲的（`WantAsyncScroll`）在 `DecideScrollableLayer` 換成 displayport。
-- **WebKit**：`RenderLayer` 照 dirty rect 畫，每個 layer 用 `intersectsDamageRect` 決定畫不畫內容（`updatePaintingInfoForFragments`）。
+- **Chromium**：每個 `PaintLayer` 的 fragment 有 cull rect，`CullRectUpdater` 在 paint 之前照 property tree 算。經過捲動容器時（`CullRect::ApplyScrollTranslation`）：使用者捲不動、不偏好合成或沒有東西可捲的（`CanExpandForScroll` 回 false）只和容器的矩形取交集；其他的從容器的矩形往外擴（`kCullRectPixelDistanceToExpand` 乘上照 device pixel ratio 算的比例，兩個軸都能捲時各減半，小的容器用最小值），擴出來的範圍和上次差得不夠遠就沿用上次的。cull rect 變了時，上次「可能被 cull rect 裁到」的 layer 才重畫（`SetLayerNeedsRepaintOnCullRectChange`）。長頁面上量到它記錄的 item 停在 468 個，不跟著文件變。ink overflow 存在 fragment 上，文字的讀每個 glyph 的 bounds。
+- **Firefox**：`ScrollContainerFrame::BuildDisplayList` 把 dirty rect 和 scrollport 取交集；能非同步捲的（`WantAsyncScroll`）在 `DecideScrollableLayer` 換成 displayport。ink overflow 存在 frame 上，reflow 時算；glyph 的範圍每個字型一份快取。
+- **WebKit**：`RenderLayer` 照 dirty rect 畫，每個 layer 用 `intersectsDamageRect` 決定畫不畫內容（`updatePaintingInfoForFragments`）；block 用 `visualOverflowRect()` 比（`BlockPainter::isVisualContentClippedOut`）。visual overflow 存在盒子上，layout 時算；glyph 的範圍量寬度時順便算。
 
-三家都不畫使用者捲不動的容器外面的內容（第 1 段）；使用者捲得動的，Chromium 和 Firefox 都是可見範圍加一圈（第 2 段）。
+三家都不畫使用者捲不動的容器外面的內容（第 3 段）；使用者捲得動的，Chromium 和 Firefox 都是可見範圍加一圈（第 4 段）。
 
 ## 已決定的事項
 
 2026-12-09 確認：
 
 1. 範圍是 B：Blink 的整套 cull rect，使用者捲得動的容器和主 frame 的 viewport 也裁。不選只做 A（長頁面上 paint 的成本照舊跟著文件走：59 萬 px 的頁面換一個顏色 25.8 ms），不選 C。
-2. 分兩段：第 1 段照不重新 paint 就不會動的 clip 裁，第 2 段擴到使用者捲得動的容器和主 frame 的 viewport。cull rect 從第 1 段起照兩段共用的方式設計。每段量過才留。
+2. 盒子連同它裡面的 ink 範圍存在 fragment 上、從自己的原點算、建 fragment 時由下往上合（三家的做法）。不存在 pre-paint 的紀錄上，也不是每個盒子只判斷自己。
+3. 文字的 ink 讀每個 glyph 真正的範圍（三家的做法），`visual_rect` 和 canvas 的 `measureText` 一起換。不用字級的固定倍數：這個主題一次做完，裁的和 invalidation 的範圍要一致，也不留「glyph 超過固定倍數時被切掉」。
+4. cull rect 經過 transform 時映射過去；會移動像素的 filter 和有 perspective 的子樹底下不裁（Blink 的做法）。
+5. 分四段：文字的 ink、fragment 上的 ink 範圍、照不會自己動的 clip 裁、使用者捲得動的容器和主 frame 的 viewport。原本的兩段是第 3、4 段；前兩段先做，後面裁的範圍才準。cull rect 從第 3 段起照兩段共用的方式設計。每段量過才留。
 
 ## 待決定
 
-- 第 1 段開始前：盒子連同它裡面畫到哪裡，怎麼得到。想到的做法：pre-paint 算每個 fragment 的子樹的 ink 範圍、存在它的紀錄上（Blink 的 ink overflow 也是存在 fragment 上、pre-paint 時算）；或不跳子樹、只對每個盒子自己判斷（走訪的成本留著）。要先讀 pre-paint 才知道各自的成本，還沒讀。
-- 第 1 段開始前：被裁掉的元素要重畫時怎麼不讓整份文件失去沿用。
-- 第 2 段開始前：往外擴多少、什麼時候重新 paint、沒記錄的地方畫什麼（第 2 節列的）。
+- 第 1 段開始前：glyph 的範圍的快取放在哪裡、用什麼當 key、佔多少；`TextFragment` 的 ink 怎麼存（沒超出文字的框時不佔空間，Blink 是這樣）；合成的粗體怎麼算才和現在的 `measureText` 一樣。
+- 第 2 段開始前：一個平移表達不了的子孫（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）怎麼算。
+- 第 3 段開始前：cull rect 放在哪裡（pre-paint 的紀錄或 paint 時算）、沿用時記什麼。
+- 第 4 段開始前：往外擴多少、什麼時候重新 paint；cc 的 `ComputeCheckerboardedNeedsRecord` 的結果拿去做什麼（還沒讀）。
 
 ## 之後的可能
 
 - hit test 的對象不必每個盒子一個。
 - 沿用的 item 搬動而不是複製。
+- main thread 的 hit test 用 fragment 的 ink 範圍跳過子樹（現在每次走整棵樹；在長頁面上花多少沒有量）。
+- 一個 block 裡行很多時直接找到第一行。
