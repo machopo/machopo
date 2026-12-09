@@ -132,13 +132,6 @@ impl PartialEq for ChildFrame {
 /// The child frames of a frame tree, all the way down, by their iframe.
 pub type ChildFrames = NodeIdHashMap<ChildFrame>;
 
-/// How far past its text box (its advance, and the font's ascent and
-/// descent) a run's glyphs at `size` may draw, across and up and down:
-/// what its item's visual rect allows for, glyphs' ink being unknown here.
-pub(crate) fn glyph_reach(size: f32) -> (f32, f32) {
-    (size, size / 2.0)
-}
-
 /// What a display item paints (`blink::DisplayItem::Type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayItemKind {
@@ -3346,12 +3339,13 @@ impl Painter<'_> {
         let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
 
         let size = run.font_size();
-        let (across, up) = glyph_reach(size);
+        // Its ink (with its text box), measured from its start on its
+        // baseline, where they are painted.
         let bounds = RectF::new(
-            x - across,
-            baseline - run.ascent() - up,
-            run.visible_advance + 2.0 * across,
-            run.ascent() + run.descent() + 2.0 * up,
+            origin.x + run.x + run.ink.x,
+            baseline + run.ink.y,
+            run.ink.width,
+            run.ink.height,
         );
         // Each font's glyphs, in the order they are drawn (Blink's
         // `ShapeResultBloberizer` makes a blob run for each font).

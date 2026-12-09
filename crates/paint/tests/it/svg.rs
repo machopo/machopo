@@ -597,6 +597,46 @@ fn svg_text_paints_its_glyphs() {
     assert_eq!(&rotations[..], &[90.0]);
 }
 
+/// An SVG run's items cover its glyphs' ink, each glyph turned as it is
+/// drawn, with its cells (Ahem's glyphs fill theirs); its stroke's, the
+/// stroke around them too. An oblique glyph leans past its cell, and its
+/// item with it.
+#[test]
+fn svg_text_items_cover_their_ink() {
+    let (_, artifact, _) = paint_html(&format!(
+        "{RESET}<style>text {{ font: 10px Ahem }}</style><svg width=100 height=100>\
+         <text y=10 stroke=lime stroke-width=2>XX<tspan stroke=none rotate=90>X</tspan></text>\
+         <text y=50 style='font-style: italic'>X</text></svg>"
+    ));
+    let rects: Vec<RectF> = artifact
+        .items
+        .iter()
+        .filter(|item| item.kind == DisplayItemKind::SvgText)
+        .map(|item| item.visual_rect)
+        .collect();
+    let [fill, stroke, turned, oblique] = rects[..] else {
+        panic!("{rects:?}");
+    };
+    assert_eq!(fill, RectF::new(0.0, 2.0, 20.0, 10.0));
+    assert!(
+        stroke.x <= -1.0 && stroke.y <= 1.0 && stroke.right() >= 21.0 && stroke.bottom() >= 13.0,
+        "{stroke:?}"
+    );
+    // Turned a quarter about its origin at (20, 10): 2px of it left of
+    // there, 8 right.
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    assert!(
+        near(turned.x, 18.0)
+            && near(turned.y, 10.0)
+            && near(turned.width, 10.0)
+            && near(turned.height, 10.0),
+        "{turned:?}"
+    );
+    // Its cell is 0 to 10 across, 42 to 52 down.
+    assert_eq!((oblique.y, oblique.bottom()), (42.0, 52.0));
+    assert!(oblique.x < 0.0 && oblique.right() > 10.0, "{oblique:?}");
+}
+
 /// A character's cell is found: its innermost element; between chunks,
 /// above the ascent or past the cell (a stroke too), nothing; a turned
 /// cell where it turned to (about (200, 20): x from 198 to 208, y from 20

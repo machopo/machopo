@@ -1,6 +1,6 @@
 # `text`
 
-字型集合管理、跨行程字型服務、Unicode 文字分析、OpenType shaping 與快取，以及單行文字排版與 cluster 幾何查詢（對應 Chromium 的 `//third_party/blink/renderer/platform/fonts/` 與 `shaping/`，同時供 `ui` 與 `browser` 共用）。
+字型集合管理、跨行程字型服務、Unicode 文字分析、OpenType shaping 與快取、單行文字排版與 cluster 幾何查詢，以及 glyph 的 ink 範圍（對應 Chromium 的 `//third_party/blink/renderer/platform/fonts/` 與 `shaping/`，同時供 `ui` 與 `browser` 共用）。
 
 ## 邊界與相依規則
 
@@ -26,6 +26,7 @@
     - `ShapedText::stretch(range, until, spacing, backwards)` 是一行的一片文字（一個 run 裡、到樣式換的地方為止的 cluster）的頭尾和寬度：簡單的 run、沒有 spacing、表已經建了時是表上兩個位置相減，和斷行時算的是同一個數；否則（有 spacing、run 不簡單、或表還沒建）逐個 cluster 讀。選哪一條只寫在一個地方（`ShapedText::advance_of`）：哪些文字能讀位置表的條件變了，改那裡。逐個讀的很少：一行先斷了才建，那時表已經在了。
     - 所以同一段文字的寬度，照「加起來」和照「位置相減」差在最後幾個 bit；斷行、量寬度、建行三處讀同一張表，彼此一致。新的讀法要寬度時也從這裡問，不要自己把 cluster 的寬度加起來和行寬比。
 - `line`：單行文字排版（`shape_line`）與單行 cluster 幾何查詢（byte offset ↔ 視覺 x 座標、視覺選取區段）。
+- `ink`：glyph 的 ink 範圍（`GlyphInk`，在 `FontContext` 的 `glyph_ink`；Blink 的 `SimpleFontData` 記的 glyph bounds）。每個字型（blob 和 index）、字級、合成粗體和斜體、variation 座標一份（`strike`），每個 glyph 第一次問時才量，以 px 存、相對於它的原點、y 往下：skrifa 取的外框線控制點的範圍，照 `raster` 畫的時候合成粗體和斜體（兩邊用 `gfx` 的 `embolden_side`、`slant`），點陣的 glyph 是它畫的矩形（尺寸從 PNG 的 IHDR 讀），沒有外框線也不是點陣的是空的。256 個 glyph 一頁、頁數到 1 MiB 時整份丟掉；debug build 用記住的那一份時重量比對。查一個 glyph 有兩種：`StrikeInk::kept` 只讀記住的（沒量過的回 `None`，裡面沒有呼叫），`glyph` 沒量過就量（量的那一段是另一個不 inline 的函式）。走一段文字每個 glyph 的迴圈用 `kept`：迴圈裡有呼叫時，即使不會走到，累加的值每個 glyph 都要存進 stack 再讀回來（呼叫會用掉所有浮點 register），沒量過的 glyph（那個 strike 第一次碰到的）另外走一次用 `glyph`。用的人：layout 做文字 fragment 和 SVG 文字時量它們的 ink（`layout` 的 `BoxTree` 排版時把它借走、排完還回來），canvas 的 `measureText`（`ink_bounds`：一串 `gfx::GlyphRun` 的 ink 合起來）。
 
 ## 測試
 

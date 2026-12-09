@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use dom::{Cx, Dom, LocalToken, NodeId, NodeRef};
 use layout::{BoxTree, TextContext};
 
-/// `html`'s box tree, before layout, and the elements of each `id`.
-pub(crate) fn box_tree(html: &str) -> (BoxTree, HashMap<String, NodeId>) {
+/// `html`'s box tree, before layout, the elements of each `id`, and the
+/// text context (of the test fonts) it was built and is laid out with.
+pub(crate) fn box_tree(html: &str) -> (BoxTree, HashMap<String, NodeId>, TextContext) {
     let mut dom = Dom::new();
     let document = html::parser::parse_document(&mut dom, html, true)
         .root()
@@ -20,8 +21,9 @@ pub(crate) fn box_tree(html: &str) -> (BoxTree, HashMap<String, NodeId>) {
         let document = document.get(cx.gc);
         let mut ids = HashMap::new();
         collect_ids(cx, document, &mut ids);
-        let tree = BoxTree::build(cx, &token, document, &mut TextContext::new(true));
-        (tree, ids)
+        let mut text = TextContext::new(true);
+        let tree = BoxTree::build(cx, &token, document, &mut text);
+        (tree, ids, text)
     })
 }
 

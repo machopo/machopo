@@ -489,6 +489,27 @@ fn a_fallback_font_s_text_is_decorated_as_its_style_s_first_font_s() {
     assert_eq!(widths, [end.round(), end.round()]);
 }
 
+/// A run's item covers its glyphs' ink with its text box, where it is
+/// painted: an Ahem glyph's ink is its em box, so its text box; a
+/// synthesized oblique glyph leans past it, and its item with it.
+#[test]
+fn a_runs_visual_rect_is_its_ink() {
+    let artifact = paint_html(
+        "<style>html, body { margin: 0 } div { font: 20px/1 Ahem; padding-left: 10px }</style>\
+         <div>XX</div><div style='font-style: italic'>XX</div>",
+    );
+    let rects: Vec<RectF> = artifact
+        .items
+        .iter()
+        .filter(|item| item.kind == DisplayItemKind::Text)
+        .map(|item| item.visual_rect)
+        .collect();
+    assert_eq!(rects[0], RectF::new(10.0, 0.0, 40.0, 20.0));
+    let oblique = rects[1];
+    assert_eq!((oblique.y, oblique.bottom()), (20.0, 40.0));
+    assert!(oblique.x < 10.0 && oblique.right() > 50.0, "{oblique:?}");
+}
+
 /// The glyphs `html`'s text draws, in paint order: each op's font (its
 /// data's id), its glyphs and where each is drawn from across.
 fn text_ops(html: &str) -> Vec<(u64, Vec<u16>, Vec<f32>)> {

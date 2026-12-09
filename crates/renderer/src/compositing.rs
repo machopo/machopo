@@ -813,9 +813,9 @@ mod tests {
         canvases: CanvasSnapshot<'_>,
         layers: Option<Vec<bool>>,
     ) -> (Vec<Layer>, PropertyTrees) {
-        let (mut tree, _) = crate::testing::box_tree(html);
+        let (mut tree, _, mut text) = crate::testing::box_tree(html);
         let viewport = SizeF::new(400.0, 300.0);
-        let view = tree.layout(viewport);
+        let view = tree.layout(viewport, &mut text);
         let size = layout::document_size(&view);
         // The sticky boxes where they were laid out, as `FrameView`
         // hands them over.
@@ -1405,9 +1405,9 @@ mod tests {
 
         let html = "<style>html, body { margin: 0 }</style>
              <iframe style='display: block; width: 120px; height: 80px; border: 0'></iframe>";
-        let (mut tree, _) = crate::testing::box_tree(html);
+        let (mut tree, _, mut text) = crate::testing::box_tree(html);
         let viewport = SizeF::new(400.0, 300.0);
-        let view = Arc::new(tree.layout(viewport));
+        let view = Arc::new(tree.layout(viewport, &mut text));
         let size = layout::document_size(&view);
         let iframe = {
             fn find_iframe(fragment: &layout::BoxFragment) -> Option<gfx::NodeId> {

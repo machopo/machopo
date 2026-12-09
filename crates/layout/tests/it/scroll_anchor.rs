@@ -47,7 +47,7 @@ fn lay_out(html: &str) -> Laid {
         });
         ids
     });
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     // Not the page: a test lays out more than one, and a thread reads
     // one DOM at a time.
     let Page { tree, .. } = page;

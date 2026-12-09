@@ -95,6 +95,8 @@ fn substitute_fragment(
         visible_start: 0.0,
         visible_advance: cursor_x,
         baseline: 0.0,
+        // Measured where it is placed on a line.
+        ink: RectF::default(),
     }
 }
 
@@ -443,14 +445,18 @@ impl InlineContent {
     }
 
     /// The lines as broken last, offset by `origin` (the content box's
-    /// position in the fragment), where each atomic inline's margin box is,
-    /// in order, and the text's clusters and glyphs placed meanwhile.
+    /// position in the fragment), each text fragment's ink measured with
+    /// the glyphs' ink kept in `glyph_ink`; where each atomic inline's
+    /// margin box is, in order; and the text's clusters and glyphs placed
+    /// meanwhile.
     pub(crate) fn fragments(
         &mut self,
         origin: PointF,
+        glyph_ink: &mut text::GlyphInk,
     ) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
         let mut shared = std::mem::take(&mut self.shared_runs);
-        let (lines, placed, mut text) = self.fragments_sharing(origin, &mut shared);
+        let (lines, placed, mut text) =
+            self.fragments_sharing(origin, &mut shared, Some(glyph_ink));
         text.runs_made = std::mem::take(&mut shared.made);
         text.space_advances_read = std::mem::take(&mut shared.space_advances_read);
         self.shared_runs = shared;
@@ -458,15 +464,18 @@ impl InlineContent {
     }
 
     /// Where its atomic inlines are, from `origin`: [`Self::fragments`]'s,
-    /// for a caller that makes no fragments of them.
+    /// for a caller that makes no fragments of them (nor measures their
+    /// ink).
     pub(crate) fn atomics_placed(&self, origin: PointF) -> Vec<PointF> {
-        self.fragments_sharing(origin, &mut SharedRuns::default()).1
+        self.fragments_sharing(origin, &mut SharedRuns::default(), None)
+            .1
     }
 
     fn fragments_sharing(
         &self,
         origin: PointF,
         shared: &mut SharedRuns,
+        mut glyph_ink: Option<&mut text::GlyphInk>,
     ) -> (Vec<LineFragment>, Vec<PointF>, TextPlaced) {
         shared.looked_from.clear();
         shared.looked_from.resize(self.sources.len(), 0);
@@ -739,6 +748,12 @@ impl InlineContent {
                     runs.push(ellipsis);
                 }
             }
+            // Each run's ink, once what `text-overflow` hides is known.
+            if let Some(glyph_ink) = glyph_ink.as_deref_mut() {
+                for run in &mut runs {
+                    run.measure_ink(glyph_ink);
+                }
+            }
             #[expect(
                 clippy::arithmetic_side_effects,
                 reason = "index < self.layout.line_count()"
@@ -944,6 +959,8 @@ impl InlineContent {
             visible_start: 0.0,
             visible_advance: advance,
             baseline: origin.y + glyph_run.baseline,
+            // Measured once the line is made.
+            ink: RectF::default(),
         }
     }
 
@@ -1256,6 +1273,59 @@ mod tests {
     use crate::inline::source::TextSource;
     use crate::text::{TextContext, shape_single};
 
+    /// A fragment's ink is each glyph's where it is, from the fragment's
+    /// start on its baseline, with its text box: an ellipsis's dots, on
+    /// the baseline and below it, reach the text box's top only with it.
+    #[test]
+    fn each_glyph_is_measured_where_it_is() {
+        let cx = &mut TextContext::new(true);
+        let style = Arc::new(ComputedStyle::default());
+        let mut f = ellipsis_fragment(cx, &style);
+        let TextGlyphs::Owned(glyphs) = &f.glyphs else {
+            panic!("its own glyphs");
+        };
+        let id = glyphs[0].0;
+        f.glyphs = TextGlyphs::Owned(Arc::from([
+            (id, PointF::new(0.0, 0.0)),
+            (id, PointF::new(30.0, 10.0)),
+        ]));
+        (f.x, f.baseline, f.visible_start, f.visible_advance) = (7.0, 3.0, 2.0, 1.0);
+        f.measure_ink(&mut cx.fonts.glyph_ink);
+        let font = &f.run.fonts[0];
+        let glyph = cx
+            .fonts
+            .glyph_ink
+            .strike(
+                &font.font,
+                f.font_size(),
+                font.embolden,
+                font.skew,
+                &font.variations,
+            )
+            .glyph(id);
+        let text_box = ::text::InkBounds {
+            left: 2.0,
+            top: -f.ascent(),
+            right: 3.0,
+            bottom: f.descent(),
+        };
+        let want = glyph.union(glyph.moved(30.0, 10.0)).union(text_box);
+        assert!(glyph.top > -f.ascent(), "the dots are below the ascent");
+        assert!(
+            want.bottom > f.descent() && want.right > 30.0,
+            "past its text box"
+        );
+        assert_eq!(
+            f.ink,
+            RectF::new(
+                want.left,
+                want.top,
+                want.right - want.left,
+                want.bottom - want.top
+            )
+        );
+    }
+
     /// Two text fragments are the same when they are the same by value:
     /// each thing a fragment has, its run's too, makes two differ, but for
     /// which shaped text their glyphs are of and whether their clusters
@@ -1313,6 +1383,7 @@ mod tests {
             visible_start: 0.0,
             visible_advance: 2.0,
             baseline: 3.0,
+            ink: RectF::default(),
         };
         assert_eq!(base, base.clone());
 
@@ -1332,6 +1403,9 @@ mod tests {
         run.text = Some(text_of("ab"));
         run.style = Arc::new(ComputedStyle::default());
         run.fonts[0].space_advance = OnceLock::from(5.0);
+        assert_eq!(same, base);
+        // Its ink, which is measured from what is compared.
+        same.ink = RectF::new(0.0, -9.0, 4.0, 12.0);
         assert_eq!(same, base);
 
         // What is.

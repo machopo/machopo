@@ -136,6 +136,12 @@ impl TextContext {
             .collect()
     }
 
+    /// Where `runs` put ink ([`text::GlyphInk::ink_bounds`]), from the
+    /// glyphs' ink kept for this thread: a canvas's `measureText`.
+    pub fn ink_bounds(&mut self, runs: &[gfx::GlyphRun]) -> gfx::RectF {
+        self.fonts.glyph_ink.ink_bounds(runs)
+    }
+
     /// Its font and shaping contexts, for a layout of its own (a canvas's
     /// text).
     pub(crate) fn contexts(&mut self) -> (&mut FontContext, &mut ShapeContext) {

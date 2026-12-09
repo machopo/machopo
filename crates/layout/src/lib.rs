@@ -188,6 +188,11 @@ pub struct BoxTree {
     inlines: BTreeSet<(NodeId, usize)>,
     document: DocumentBoxes,
     last_layout: LayoutUpdate,
+    /// The glyphs' ink the thread's fonts keep ([`::text::GlyphInk`]), held
+    /// while the tree is laid out: text fragments and SVG text measure
+    /// their ink as they are made, deep in taffy's calls, which take only
+    /// the tree. Given back after; empty between layouts.
+    glyph_ink: ::text::GlyphInk,
     /// The `calc()` values the boxes' taffy styles refer to.
     calcs: CalcValues,
     /// The document's counters, as the boxes show them.
@@ -478,7 +483,9 @@ pub struct LayoutUpdate {
     /// min-content and max-content widths differ), none when kept.
     pub content_widths_measured: usize,
     /// Text clusters and glyphs placed (`text-overflow` needs them): the
-    /// rest are placed when asked, by paint and hit testing.
+    /// rest are placed when asked, by paint and hit testing. Not the walk
+    /// over each fragment's glyphs that measures its ink, which keeps
+    /// none of them placed.
     pub clusters_placed: usize,
     pub glyphs_placed: usize,
     /// What the text fragments of one shaped run in one style share (their
@@ -489,6 +496,10 @@ pub struct LayoutUpdate {
     /// over a line's end draws: once for the lines ending in the same run
     /// and style.
     pub space_advances_read: usize,
+    /// Glyphs whose ink was measured from their fonts for the text's ink,
+    /// not found among those the thread's fonts keep: none for text in
+    /// glyphs and fonts laid out before.
+    pub glyph_inks_measured: usize,
 }
 
 /// How a new style differs from the one a box has (Blink's
@@ -1091,6 +1102,7 @@ impl BoxTree {
             inlines: BTreeSet::new(),
             document,
             last_layout: LayoutUpdate::default(),
+            glyph_ink: ::text::GlyphInk::default(),
             calcs,
             counters: counters::Counters::default(),
             lists: list_items::ListOrdinals::default(),
@@ -1524,9 +1536,11 @@ impl BoxTree {
     }
 
     /// Lays the tree out for a viewport of `viewport` CSS px and returns
-    /// the `LayoutView`'s fragment.
-    pub fn layout(&mut self, viewport: SizeF) -> Arc<BoxFragment> {
+    /// the `LayoutView`'s fragment; its text's ink is measured with the
+    /// glyphs' ink `text`'s fonts keep.
+    pub fn layout(&mut self, viewport: SizeF, text: &mut TextContext) -> Arc<BoxFragment> {
         let _span = trace_event::trace_event!("Layout");
+        std::mem::swap(&mut self.glyph_ink, &mut text.fonts.glyph_ink);
         let size = taffy::Size {
             width: taffy::Dimension::length(viewport.width),
             height: taffy::Dimension::length(viewport.height),
@@ -1536,6 +1550,8 @@ impl BoxTree {
         // doesn't change are kept.
         self.boxes[LAYOUT_VIEW].taffy_style.size = size;
         self.last_layout = LayoutUpdate::default();
+        // Only this layout's: not those measured for others since.
+        self.glyph_ink.take_measured();
         compute_root_layout(
             self,
             LAYOUT_VIEW.into(),
@@ -1545,6 +1561,8 @@ impl BoxTree {
             },
         );
         let fragment = self.fragment(LAYOUT_VIEW.into());
+        self.last_layout.glyph_inks_measured = self.glyph_ink.take_measured();
+        std::mem::swap(&mut self.glyph_ink, &mut text.fonts.glyph_ink);
         tracing::debug!(
             laid_out = self.last_layout.laid_out,
             fragments = self.last_layout.fragments,
@@ -1555,6 +1573,7 @@ impl BoxTree {
             content_widths_measured = self.last_layout.content_widths_measured,
             clusters_placed = self.last_layout.clusters_placed,
             glyphs_placed = self.last_layout.glyphs_placed,
+            glyph_inks_measured = self.last_layout.glyph_inks_measured,
             "layout"
         );
         fragment
@@ -1752,7 +1771,7 @@ impl BoxTree {
                 .replaced
                 .as_ref()
                 .and_then(|r| r.svg.as_ref())
-                .map(|source| Arc::new(source.lay_out(content_size))),
+                .map(|source| Arc::new(source.lay_out(content_size, &mut self.glyph_ink))),
             svg_image: b
                 .replaced
                 .as_ref()
@@ -1932,7 +1951,8 @@ impl BoxTree {
             let update = &mut self.last_layout;
             update.lines_broken_for_fragments = update.lines_broken_for_fragments.wrapping_add(1);
         }
-        let (lines, placed, text) = inline.fragments(content_origin(&self.boxes[index]));
+        let (lines, placed, text) =
+            inline.fragments(content_origin(&self.boxes[index]), &mut self.glyph_ink);
         self.count_text_placed(text);
         for (&atomic, placed_at) in inline.atomics().iter().zip(placed) {
             let b = &mut self.boxes[usize::from(atomic)];

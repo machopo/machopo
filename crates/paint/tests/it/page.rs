@@ -104,7 +104,7 @@ impl Page {
 
     /// The box tree laid out in `viewport`.
     pub fn lay_out(&mut self, viewport: SizeF) -> Arc<BoxFragment> {
-        self.tree.layout(viewport)
+        self.tree.layout(viewport, &mut self.text)
     }
 
     /// Runs the `<img>`s' image updates that are due, and gives the URLs
@@ -200,7 +200,7 @@ impl Frames {
             }
             Some(page) => {
                 let (mut tree, document) = page.frame(html, listen_for_wheels);
-                (tree.layout(viewport), document)
+                (tree.layout(viewport, &mut page.text), document)
             }
         };
         let page = self.page.as_ref().expect("laid out");

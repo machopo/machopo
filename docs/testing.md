@@ -86,6 +86,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 找下一個字的結尾時跳過一般的 byte、同一段裡上一個字型的縮放和空白的處理方式沿用（`text` 的 `WordRanges`、`shape_words`） | 每個字也逐個 byte 找一次，比對結尾和之後的狀態；每次沿用都重新查一次比對 |
 | 一份字型描述解析一次（`layout` 的 `ResolvedFonts`） | 用了留著的那一份時，也照問的那份描述在字型集合裡重新解析，比對 family、大小、粗細、寬度、斜體、feature、variation 和第一個可用字型的 metrics 完全相同 |
 | 記住的字型 metrics（`text` 的 `FontContext::scaled_metrics`） | 用了記住的那一份時，也從字型的表重讀一次，比對相同 |
+| 記住的 glyph 的 ink 範圍（`text` 的 `GlyphInk`） | 用了記住的那一份時，也從字型的外框線或點陣圖重量一次，比對相同 |
 | 文字分析不查表的幾條路（`text` 的 `analysis`：沒有會造成 emoji 呈現的字元、整段留在 Latin、每個字元自己就是一個 grapheme） | 走了這條路時，也跑逐字查表的那一條，比對結果相同；每個範圍另有測試對 ICU 的資料驗證 |
 | Latin 和一般標點的文字一趟分析完（`text` 的 `analysis` 的 `latin_flags_of`） | 走了這條路時，也照原本的一趟一趟分析，比對整個結果相同；範圍裡的每個字元另有測試逐一比對 |
 | 文字分析的結果怎麼存（`text` 的 `TextAnalysis`：每個 byte 一個旗標 byte、script 和 level 的範圍） | 一趟一趟分析完時檢查照 byte 讀依賴的前提：旗標和文字一樣長，字元的其他 byte 重複它「是什麼」的部分，文字從一個 grapheme 的開頭開始，範圍照順序、到文字結尾、相鄰的不相同。旗標的內容由測試和上一列的比對（Latin 的文字兩條路的結果相同）守 |

@@ -698,8 +698,8 @@ mod tests {
 
     /// As `lay_out`, with the tree the fragments are the last layout of.
     fn lay_out_tree(html: &str) -> (BoxTree, Arc<BoxFragment>, HashMap<String, NodeId>) {
-        let (mut tree, ids) = crate::testing::box_tree(html);
-        let view = tree.layout(VIEWPORT);
+        let (mut tree, ids, mut text) = crate::testing::box_tree(html);
+        let view = tree.layout(VIEWPORT, &mut text);
         (tree, view, ids)
     }
 

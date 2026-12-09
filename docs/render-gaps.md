@@ -44,7 +44,7 @@
 | 8-bit 的混色用整數算，捨入和 Skia 不同 | 設計如此（f32 的管線準，但每個 tile 慢三到八成，不用） | 看不出來；`getImageData` 讀得到差 1（半透明的顏色疊兩次、漸層中間的顏色） | 接受 |
 | 同一塊內容切成 tile 畫和整塊畫，邊緣和模糊的範圍最多差 1 | 設計如此：覆蓋率用浮點數算，從不同的原點算捨入不同 | 看不出來；scale 是 1 的形狀、文字和陰影逐位相同 | 接受 |
 | 邊長超過 65,535 的像素不畫 | context 的邊長是 `u16` | tile 不會這麼大；這麼大的 canvas 畫不出東西（記一筆 log） | 需要時分塊畫 |
-| 沒有外框線的 COLR glyph 沒有 ink bounds | 和 Vello 無關：`raster` 的 `ink_bounds` 只量外框線和點陣圖 | `measureText` 的 `actualBoundingBox*` 對這種 glyph 是 0 | 需要時照 COLR 的 clip box 或 paint 的範圍量 |
+| 沒有外框線的 COLR glyph 沒有 ink bounds | 和 Vello 無關：`text` 的 `GlyphInk` 只量外框線和點陣圖 | `measureText` 的 `actualBoundingBox*` 對這種 glyph 是 0；頁面上的文字只算 text box，glyph 畫到 text box 外的部分在別的 tile 裡被切掉 | 需要時照 COLR 的 clip box 或 paint 的範圍量 |
 | release 沒有整數溢位的檢查 | Vello 裡的溢位在 release 算出錯的值繼續跑，不 panic，接不到 | 已知的右邊界 clip 溢位已在 fork 修掉；其他的不知道 | 只對 Vello 的 crate 打開溢位檢查：慢多少還沒量 |
 
 ## 只在速度上看得出來的

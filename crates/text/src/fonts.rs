@@ -232,6 +232,10 @@ pub struct FontContext {
     /// invalidate automatically.
     generation: u64,
     metrics: KeptMetrics,
+    /// Where each glyph of each strike text is drawn in puts ink, kept as
+    /// it is measured. Public so that layout can hold it while it makes
+    /// text fragments, deep in calls that take only the box tree.
+    pub glyph_ink: crate::GlyphInk,
 }
 
 /// How many metrics are kept before all are dropped: a page has a few fonts
@@ -267,6 +271,7 @@ impl FontContext {
             served: None,
             generation: 0,
             metrics: KeptMetrics::default(),
+            glyph_ink: crate::GlyphInk::default(),
         }
     }
 
@@ -298,6 +303,7 @@ impl FontContext {
             served: None,
             generation: 0,
             metrics: KeptMetrics::default(),
+            glyph_ink: crate::GlyphInk::default(),
         }
     }
 

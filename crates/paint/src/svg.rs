@@ -244,7 +244,7 @@ impl Painter<'_> {
                     bounds: visual_rect,
                 },
             };
-            let ink = run.bounds.inset(-svg_glyph_reach(run.font_size));
+            let ink = run.ink;
             if let Some(flags) =
                 paint_flags(style, &svg.fill, run.fill_server.as_ref(), svg.fill_opacity)
             {
@@ -477,12 +477,6 @@ fn gradient_shader(gradient: &SvgGradient) -> GradientShader {
 /// A stroked path's reach past its bounds, as `compositor_paint` takes it
 /// for an op's bounds: half the width, or as far as a miter or a square
 /// cap goes.
-/// How far past its cells an SVG run's glyphs at `size` may draw, every
-/// way: about the font size, what its items' visual rects allow for.
-pub(crate) fn svg_glyph_reach(size: f32) -> f32 {
-    size
-}
-
 fn stroke_bounds(bounds: RectF, flags: &PaintFlags) -> RectF {
     let PaintStyle::Stroke { width } = flags.style else {
         return bounds;

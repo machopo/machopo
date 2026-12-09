@@ -21,7 +21,7 @@ pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextSty
         runs,
         width,
         metrics,
-        // The renderer adds it (`raster::ink_bounds`).
+        // The renderer adds it when asked (`TextContext::ink_bounds`).
         ink: RectF::default(),
     }
 }

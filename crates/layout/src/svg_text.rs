@@ -407,6 +407,9 @@ pub struct SvgTextRun {
     pub stroke_server: Option<SvgPaintServer>,
     /// The cells' bounds, past which only ink goes.
     pub bounds: RectF,
+    /// Where it paints: its glyphs' ink, each turned as it is, and its
+    /// cells together (Blink's `SetSvgTextInkOverflow`), in user units.
+    pub ink: RectF,
 }
 
 /// A character's cell: from its origin along its advance, from its font's
@@ -478,7 +481,7 @@ impl SourceText {
     /// moved to its first character's `x` and `y` and by its `dx` and
     /// `dy`; a character with an `x` or `y` starts a text chunk, which its
     /// first cluster's `text-anchor` places against its start.
-    pub(crate) fn lay_out(&self, viewport: SizeF) -> SvgText {
+    pub(crate) fn lay_out(&self, viewport: SizeF, glyph_ink: &mut text::GlyphInk) -> SvgText {
         let resolve = |value: LengthPercentage, base: f32| value.resolve(base);
         let mut pen = PointF::default();
         let mut placed: Vec<PointF> = Vec::with_capacity(self.clusters.len());
@@ -590,6 +593,7 @@ impl SourceText {
                     fill_server: server(&element.servers[0]),
                     stroke_server: server(&element.servers[1]),
                     bounds: RectF::default(),
+                    ink: RectF::default(),
                 });
                 run_bounds.push(None);
             }
@@ -611,6 +615,7 @@ impl SourceText {
             if run.rotations.iter().all(|&r| r == 0.0) {
                 run.rotations.clear();
             }
+            run.ink = run_ink(run, glyph_ink);
         }
         SvgText {
             runs,
@@ -618,4 +623,60 @@ impl SourceText {
             bounds,
         }
     }
+}
+
+/// Where `run`'s glyphs put ink, each turned about its origin as it is
+/// drawn ([`text::GlyphInk`]), with its cells.
+fn run_ink(run: &SvgTextRun, glyph_ink: &mut text::GlyphInk) -> RectF {
+    let mut strike = glyph_ink.strike(
+        &run.font,
+        run.font_size,
+        run.embolden,
+        run.skew,
+        &run.variations,
+    );
+    let cells = &run.bounds;
+    let mut ink = text::InkBounds {
+        left: cells.x,
+        top: cells.y,
+        right: cells.right(),
+        bottom: cells.bottom(),
+    };
+    for (index, (&glyph, at)) in run.glyphs.iter().zip(&run.positions).enumerate() {
+        let glyph = strike.glyph(u32::from(glyph));
+        if glyph.is_empty() {
+            continue;
+        }
+        let degrees = run.rotations.get(index).copied().unwrap_or(0.0);
+        let turned = if degrees == 0.0 {
+            glyph
+        } else {
+            // Its corners turned clockwise (y down), as its position was.
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [
+                (glyph.left, glyph.top),
+                (glyph.right, glyph.top),
+                (glyph.left, glyph.bottom),
+                (glyph.right, glyph.bottom),
+            ]
+            .into_iter()
+            .map(|(x, y)| {
+                let (x, y) = (x * cos - y * sin, x * sin + y * cos);
+                text::InkBounds {
+                    left: x,
+                    top: y,
+                    right: x,
+                    bottom: y,
+                }
+            })
+            .fold(text::InkBounds::EMPTY, text::InkBounds::union)
+        };
+        ink = ink.union(turned.moved(at.x, at.y));
+    }
+    RectF::new(
+        ink.left,
+        ink.top,
+        ink.right - ink.left,
+        ink.bottom - ink.top,
+    )
 }

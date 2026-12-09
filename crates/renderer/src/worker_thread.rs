@@ -193,7 +193,7 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
             .as_mut()?;
         let mut shaped = layout::shape_canvas_text(text_cx, text, style);
         if ink {
-            shaped.ink = raster::ink_bounds(&shaped.runs);
+            shaped.ink = text_cx.ink_bounds(&shaped.runs);
         }
         Some(shaped)
     }

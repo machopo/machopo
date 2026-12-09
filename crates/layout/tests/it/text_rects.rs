@@ -25,7 +25,7 @@ fn lay_out(html: &str, id: &str, index: usize) -> (Arc<BoxFragment>, NodeId, Nod
         }
         (cx.node_id(element), cx.node_id(text.expect("the text")))
     });
-    (page.tree.layout(VIEWPORT), element, text)
+    (page.tree.layout(VIEWPORT, &mut page.text), element, text)
 }
 
 fn rects(html: &str, id: &str, index: usize, start: u32, end: u32) -> Vec<RectF> {

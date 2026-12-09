@@ -1631,7 +1631,7 @@ impl FrameView {
                 &anchoring,
             );
         }
-        let fragment = box_tree.layout(viewport);
+        let fragment = box_tree.layout(viewport, text);
         self.document_size = layout::document_size(&fragment);
         // What can be scrolled may have changed.
         let mut viewport_scroll = scroll::viewport_scroll_node(
@@ -3267,12 +3267,13 @@ impl dom_api::FrameLayout for Frame {
         style: &computed_style::CanvasTextStyle,
         ink: bool,
     ) -> Option<gfx::ShapedText> {
-        let mut shaped = self
-            .shared
-            .with_text(|text_cx| layout::shape_canvas_text(text_cx, text, style));
-        if ink {
-            shaped.ink = raster::ink_bounds(&shaped.runs);
-        }
+        let shaped = self.shared.with_text(|text_cx| {
+            let mut shaped = layout::shape_canvas_text(text_cx, text, style);
+            if ink {
+                shaped.ink = text_cx.ink_bounds(&shaped.runs);
+            }
+            shaped
+        });
         Some(shaped)
     }
 

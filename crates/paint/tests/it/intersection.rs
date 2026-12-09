@@ -650,12 +650,12 @@ fn what_distorts_a_target_in_a_child_frame() {
 /// What covers a target, so it isn't visible (Blink's
 /// `HitTestForOcclusion`), as Chrome 152 has it: what is painted after it
 /// over its rect, by its box and by how far its paint reaches (shadows, an
-/// outline, its text's shadows, a filter), `pointer-events: none` and an
-/// empty box too, an SVG shape by what it paints; not a turned box only
-/// around the rect, what a clip cuts away (`overflow`, `clip-path`, a
-/// scroll container), `visibility: hidden`, an opacity of 0, a run's
-/// glyphs past its text box. Nothing over it, it is visible. Each case is
-/// a page of its own: the target at (10, 10), 40px wide and high.
+/// outline, its text's shadows and its glyphs' ink, a filter),
+/// `pointer-events: none` and an empty box too, an SVG shape by what it
+/// paints; not a turned box only around the rect, what a clip cuts away
+/// (`overflow`, `clip-path`, a scroll container), `visibility: hidden`, an
+/// opacity of 0. Nothing over it, it is visible. Each case is a page of
+/// its own: the target at (10, 10), 40px wide and high.
 #[test]
 fn what_covers_a_target() {
     let cases = [
@@ -758,13 +758,22 @@ fn what_covers_a_target() {
             false,
         ),
         (
-            "text's glyphs, only around its text box",
+            "text by its glyphs' ink, in its text box",
             // Its text box ends 4px above the target (the tests' font's
-            // ascent and descent are 72px); what the item leaves room for
-            // reaches 30px further.
+            // ascent and descent are 72px), and the tails of its glyphs in
+            // it.
             "<div style='position: absolute; left: 30px; top: -35px; font: 60px serif; \
              line-height: 10px; height: 10px'>gj</div>",
             true,
+        ),
+        (
+            "text by its glyphs' ink, past its text box",
+            // Its text box starts 2px right of the target, below its
+            // baseline (the bottom fifth of an Ahem glyph): an oblique
+            // glyph leans left there, over the target.
+            "<div style='position: absolute; left: 52px; top: -50px; font: 100px/1 Ahem; \
+             font-style: italic'>X</div>",
+            false,
         ),
         (
             "an SVG shape at its corner",
@@ -946,6 +955,6 @@ fn what_covers_a_target_scrolled() {
     // `a` is under the box after it; `b` under the fixed box, at the
     // document's 160 with the viewport scrolled 100; `c`, at the
     // document's 300, not under the fixed one, at its 400. `e`'s text's
-    // cells start 5px below it; what its item leaves room for, above.
+    // cells, and its glyph's ink in them, start 5px below it.
     assert_eq!(visible, [false, false, true, false, true]);
 }

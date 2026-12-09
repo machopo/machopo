@@ -15,7 +15,7 @@ fn fonts_are_counted_by_their_glyphs() {
          <div id=a>ab  <b>cde</b> f</div><div id=other>xyz</div>",
     );
     let other = page.read(|cx, document| cx.node_id(find(cx, document, "other")));
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let ahem = |glyph_count| PlatformFont {
         family_name: "Ahem".to_owned(),
         postscript_name: "Ahem".to_owned(),
@@ -47,7 +47,7 @@ fn fonts_come_in_tree_order() {
     let mut page = Page::build(
         "<style>p { font: 20px Lato } p + p { font: 20px Ahem }</style><div><p>a</p><p>b</p></div>",
     );
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let names: Vec<String> = platform_fonts(&view, &|_| true)
         .into_iter()
         .map(|font| font.family_name)
@@ -61,7 +61,7 @@ fn fonts_come_in_tree_order() {
 fn a_run_s_glyphs_are_counted_in_the_font_that_drew_them() {
     let mut page =
         Page::build("<div style='font: 20px Ahem, Lato'>XX\u{20AC}\u{20AC}\u{20AC}X</div>");
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let counts: Vec<(String, usize)> = platform_fonts(&view, &|_| true)
         .into_iter()
         .map(|font| (font.family_name, font.glyph_count))

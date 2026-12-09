@@ -37,6 +37,7 @@ mod shaping;
 mod sticky;
 mod svg;
 mod tables;
+mod text_ink;
 mod text_overflow;
 mod text_rects;
 mod text_words;

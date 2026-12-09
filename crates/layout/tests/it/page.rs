@@ -184,7 +184,7 @@ impl Page {
         assert_eq!(got, want, "rendered, and in the block of");
         assert_eq!(tree.texts_for_testing(), fresh.texts_for_testing());
         assert_eq!(tree.inlines_for_testing(), fresh.inlines_for_testing());
-        let (got, want) = (tree.layout(*viewport), fresh.layout(*viewport));
+        let (got, want) = (tree.layout(*viewport, text), fresh.layout(*viewport, text));
         assert!(
             got == want,
             "updated:\n{}\nbuilt:\n{}",
@@ -214,7 +214,7 @@ impl Page {
 
     /// The tree laid out at the viewport, and its elements' boxes by `id`.
     pub fn lay_out(&mut self) -> Laid {
-        let view = self.tree.layout(self.viewport);
+        let view = self.tree.layout(self.viewport, &mut self.text);
         assert_found_from_boxes(&self.tree, &view, self.viewport);
         let layout = self.tree.last_layout();
         Laid::new(view, self.ids(), layout)

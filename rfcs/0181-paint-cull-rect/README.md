@@ -104,19 +104,21 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 
 ### 1. 文字真正的 ink 範圍
 
-現況（讀程式）：
+做之前的樣子（讀程式）：
 
 - 文字的 display item 的 `visual_rect` 是文字的框（advance × ascent 和 descent）左右各放寬一個字級、上下各半個（`paint` 的 `glyph_reach`；SVG 的文字是 `svg_glyph_reach`）。raster 的 invalidation、layer 的範圍都用它；hit test 把它減回去還原文字的框。
 - 讀 glyph 外框算範圍的碼在 `raster`（`ink_bounds`：彩色 glyph、bitmap glyph、合成的粗體和斜體都處理），給 canvas 的 `measureText` 用，每次把外框畫一遍，沒有快取。
 
 要做的：
 
-1. `text` 有每個字型（連同它的軸的值）一份的 glyph 範圍，用字型的單位，第一次用到時從外框算、之後查。
-2. 每個 `TextFragment` 的 ink：建行時把它的 glyph 的範圍合起來（加上 shaping 給的位移、合成的粗體和斜體）。
-3. paint 的 `visual_rect`（HTML 和 SVG 的文字、文字的陰影）換成它；hit test 的文字的框另外帶，不再從 `visual_rect` 減回來。
-4. canvas 的 `measureText` 查同一份；結果要和現在一樣（合成粗體的外框照現在的算法）。
+1. `text` 的 `FontContext` 有每個 strike（字型和軸的值、字級、合成的粗體、合成的斜體）一份每個 glyph 的範圍（px），第一次用到時從外框或 bitmap 算、之後查，滿了全部清掉（`text` 的 `GlyphInk`：256 個 glyph 一頁，頁數到 1 MiB 時清；debug build 查到時重量比對，和字型的 metrics 的快取一樣）。讀外框的碼從 `raster` 搬過來；合成粗體和斜體的量（`embolden_side`、`slant`）放到 `gfx`，`raster` 畫和 `text` 量用同一份，`raster` 的測試照舊比對畫出來的像素和量到的範圍。
+2. 每個 `TextFragment` 的 ink（`ink`）：每一行做完、`text-overflow` 截好之後（省略號和 soft hyphen 的 hyphen 已經在行上），走沒被藏起來的 glyph（加上 shaping 給的位移），每一段字型查它那一份，合起來再和文字的框合起來（Blink 的 `ComputeTextInkOverflow`：glyph 的 ink 加上 item 的框），存成一個矩形，從 fragment 自己的位置（`x` 和 baseline）算。走 glyph 的迴圈裡只讀記住的範圍，沒量過的 glyph 另外走一次量（下面量到的）。原本寫「建 fragment 時」：`text-overflow` 在建好之後才決定藏哪些 glyph，所以改成一行的最後。排版時 taffy 往下呼叫只帶 box tree，拿不到 `TextContext`：`BoxTree::layout` 多收 `TextContext`，排版的期間把它的 `GlyphInk` 借進 box tree、排完還回去，快取照樣跟著那條 thread 的字型。SVG 的文字（`SvgTextRun::ink`）：每個 glyph 的範圍照它的角度繞原點轉、合起來，再和 cell 的範圍合起來（Blink 的 `SetSvgTextInkOverflow`）。
+3. paint 的 `visual_rect`（HTML 和 SVG 的文字、文字的陰影）換成它，`glyph_reach`、`svg_glyph_reach` 拿掉。原本打算 hit test 另外帶文字的框，不再從 `visual_rect` 減回來；讀了 Blink：只有 `IntersectionObserver` 的可見判斷（occlusion test）用到這個框，而 Blink 的 occlusion test 對文字用的就是 ink overflow（`FragmentItem::ComputeTextBoundsRectForHitTest` 在 `kHitTestVisualOverflow` 時給 `SelfInkOverflowRect`），所以直接用 `visual_rect`，不另外帶。glyph 斜出 text box 的部分因此也算遮住（和 Chrome 一樣）。
+4. canvas 的 `measureText` 查同一份（`TextContext::ink_bounds`），結果和現在一樣；`fillText` 的 op 範圍不換（第 8 條）。
 
-要量的：建行時每個 glyph 多查一次的成本（layout 的時間）。Firefox 和 WebKit 都有「glyph 都在字型的框裡就不算」的捷徑，量到成本才加。
+glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的範圍也不另外放寬：Blink 的文字沒有 raster effect outset（只有 `LayoutBox` 有小數的 visual effect outset、`LayoutSVGShape` 有描邊時有）。machopo 的 raster 把 glyph 的原點橫向對齊到四分之一個 device pixel、縱向對齊到整數（Skia 的 glyph 快取的做法），實際的像素可能超出 ink 不到一個 device pixel：raster 照 visual rect 挑一個 tile 的 op 時另外留一個 device pixel，畫的時候不會被切掉；raster invalidation 在只有平移時不留，超出的那一點點覆蓋率可能在文字改變時留下（Blink 也一樣）。
+
+量到的（2026-12-09，`progress.md`）：每個 frame 改寬度、每一行都重新斷行時，layout 多 6%（合成的長頁面）到 11%（Gutenberg），paint 不變。先做的兩版迴圈裡都有呼叫（第一版每個 glyph 呼叫查的函式；第二版查的路 inline，量的呼叫只在沒量過時走到），累加的值每個 glyph 都存進 stack 再讀回來，多的是 16% 到 26%；改成迴圈裡只讀記住的（`StrikeInk::kept`）、有沒量過的 glyph 時（那個 strike 第一次碰到的）另外走一次量，才是上面的數字。剩下的是走 glyph 本身（每個 glyph 約 8 個 cycle）和每個 fragment 查一次 strike（約兩成）。Firefox 和 WebKit 的「glyph 都在字型的框裡就不算」的捷徑不加：Firefox 的一半是每個 glyph 照樣查、ink 在框裡的只存寬度（省的是記憶體），另一半（`optimizeSpeed`、不是網頁字型、沒有 detailed glyph 時整段不讀 glyph）和 WebKit 的（走簡單路徑、不是網頁字型時不讀）是估的，不是真正的範圍。
 
 ### 2. 盒子的 ink 範圍存在 fragment 上
 
@@ -159,7 +161,7 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 
 - 第 1 段：
   - `text`：glyph 的範圍和 `raster` 現在算的一樣（外框、彩色、bitmap、可變字型的軸）；查第二次不再讀字型。
-  - `layout`、`paint`：文字的 item 的範圍包含 glyph 畫的地方（斜體、組合符號、合成的粗體和斜體）；hit test 的文字的框不變。
+  - `layout`、`paint`：文字的 item 的範圍包含 glyph 畫的地方（斜體、組合符號、合成的粗體和斜體）；`IntersectionObserver` 的可見判斷照它（glyph 斜出 text box 的部分也遮住，第 1 段的第 3 條）。
   - canvas 的 `measureText` 的測試和 WPT（`html/canvas/element/text`）結果不變。
   - 文字的 reftest 和 WPT（`css/css-text`、`css/css-fonts`）跑過。
 - 第 2 段：`layout` 的測試（陰影、outline、文字、子盒子、裁內容的盒子）；debug 的交叉檢查在整套測試裡都過。
@@ -207,7 +209,7 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 文字的 ink 算多大：
 
 - **讀每個 glyph 真正的範圍**（選這個；三家預設都是，各有快取和省略的條件）。
-- 文字的框往外放寬字級的固定倍數（machopo 現在的 `visual_rect`）：不加機制，但 glyph 超過的（疊得很高的組合符號）會被切掉，裁了之後多一種情況：文字的框連同放寬的都在 clip 外面時，露進來的那一塊不畫。沒有哪一家這樣做。
+- 文字的框往外放寬字級的固定倍數（machopo 原本的 `visual_rect`）：不加機制，但 glyph 超過的（疊得很高的組合符號）會被切掉，裁了之後多一種情況：文字的框連同放寬的都在 clip 外面時，露進來的那一塊不畫。沒有哪一家這樣做。
 - 字型的 bounding box 加上 shaping 給的位移：字型自己報的可能不準（variable font）。沒有哪一家這樣做。
 
 ## 先例
@@ -229,10 +231,12 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 3. 文字的 ink 讀每個 glyph 真正的範圍（三家的做法），`visual_rect` 和 canvas 的 `measureText` 一起換。不用字級的固定倍數：這個主題一次做完，裁的和 invalidation 的範圍要一致，也不留「glyph 超過固定倍數時被切掉」。
 4. cull rect 經過 transform 時映射過去；會移動像素的 filter 和有 perspective 的子樹底下不裁（Blink 的做法）。
 5. 分四段：文字的 ink、fragment 上的 ink 範圍、照不會自己動的 clip 裁、使用者捲得動的容器和主 frame 的 viewport。原本的兩段是第 3、4 段；前兩段先做，後面裁的範圍才準。cull rect 從第 3 段起照兩段共用的方式設計。每段量過才留。
+6. glyph 的範圍照 strike 快取：`text` 的 `FontContext` 裡，每個「字型和軸的值、字級、合成的粗體、合成的斜體」一份每個 glyph 的範圍（px），第一次用到時從外框或 bitmap 算，滿了全部清掉（和字型的 metrics 的快取一樣）。Blink（`SimpleFontData`）和 WebKit（`Font`）就是這樣。不選不分字級、存字型單位的（沒有哪一家這樣做；bitmap、合成的粗斜體要另外算，`measureText` 要另一條路才會一樣），也不選 Firefox 那樣照字級分、但合成的粗斜體在快取外面放寬（`measureText` 要精確，一樣得另走一條路）。所以合成的粗體和現在的 `measureText` 是同一個算法，不另外定。
+7. 文字 fragment 的 ink 在 layout 建 `TextFragment` 時走它的 glyph 精確地算（Blink 和 Firefox 的時機），存成一個矩形欄位（WebKit 的存法），從 fragment 自己的位置算：每個 fragment 多 16 bytes（現在 144 bytes）。不選只存超出文字的框多少的緊湊存法（Blink 的四邊各一個 `u16`，Firefox 的 `u8`）：Blink 的 `FragmentItem` 整個只有 56 到 72 bytes，ink 壓成 8 bytes 有意義；machopo 的 `TextFragment` 是它的兩倍多，緊湊存法單獨做只省半成，多一套編碼和一條例外的路。也不選 shaping 時估每個 run 最多超出多少（接近 WebKit）：一個 run 裡最超出的 glyph 決定每一段，`measureText` 還要另一條路。把 `TextFragment` 壓到 Blink 的大小這次不做：和 cull rect 無關，片段的記憶體沒有量過；要做的話先量、另開一份。
+8. canvas 的 `fillText` 的 op 範圍不換，還是字級的固定倍數；`measureText` 照第 3 條換。這個範圍現在沒有人讀（canvas 記的 op 整份都畫、沒有 dirty rect，Vello 不看它），換成 glyph 的範圍只是每次 `fillText` 每個 glyph 多查一次表。三家都有讀它的地方：Blink 每次算 glyph 的範圍，拿來略過 clip 外的 draw 和當 dirty rect；WebKit 用字型的 metrics 估，用處一樣；Firefox 要用時才算（陰影、filter、fill 的重畫範圍）。所以照 Firefox：在算它的地方寫明沒有人讀，canvas 之後要做 dirty rect 或略過 clip 外的 draw 時再換。
 
 ## 待決定
 
-- 第 1 段開始前：glyph 的範圍的快取放在哪裡、用什麼當 key、佔多少；`TextFragment` 的 ink 怎麼存（沒超出文字的框時不佔空間，Blink 是這樣）；合成的粗體怎麼算才和現在的 `measureText` 一樣。
 - 第 2 段開始前：一個平移表達不了的子孫（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）怎麼算。
 - 第 3 段開始前：cull rect 放在哪裡（pre-paint 的紀錄或 paint 時算）、沿用時記什麼。
 - 第 4 段開始前：往外擴多少、什麼時候重新 paint；cc 的 `ComputeCheckerboardedNeedsRecord` 的結果拿去做什麼（還沒讀）。
