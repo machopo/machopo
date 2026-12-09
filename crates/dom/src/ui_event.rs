@@ -67,6 +67,34 @@ pub struct WheelEventData {
     delta_mode: Cell<u32>,
 }
 
+/// One node of a `PointerEvent`'s GC-traced `coalescedEvents` or
+/// `predictedEvents` chain (avoids storing `Persistent` handles inside a
+/// `GcObject`).
+#[derive(GcObject)]
+pub struct PointerEventListNode {
+    event: Member<Event>,
+    next: Member<PointerEventListNode>,
+}
+
+/// A `PointerEvent`'s data: its `MouseEvent`'s (an object of its own, matching
+/// `WheelEventData` so plain `MouseEvent` stays compact), its contact/tilt
+/// properties, its `pointerType`, and optional coalesced/predicted chains.
+#[derive(GcObject)]
+pub struct PointerEventData {
+    mouse: Member<MouseEventData>,
+    pointer_id: Cell<i32>,
+    /// `width`, `height`, `altitudeAngle`, `azimuthAngle`.
+    doubles: Cell<[f64; 4]>,
+    /// `pressure`, `tangentialPressure`.
+    floats: Cell<[f32; 2]>,
+    /// `tiltX`, `tiltY`, `twist`, `persistentDeviceId`.
+    ints: Cell<[i32; 4]>,
+    is_primary: Cell<bool>,
+    pointer_type: LocalExternal<DomString>,
+    coalesced: Member<PointerEventListNode>,
+    predicted: Member<PointerEventListNode>,
+}
+
 /// An `InputEvent`'s data, its `UIEvent`'s too.
 #[derive(GcObject)]
 pub struct InputEventData {
@@ -134,6 +162,52 @@ pub struct WheelEventInfo {
     pub delta_z: f64,
     /// `DOM_DELTA_PIXEL` (0), `_LINE`, `_PAGE`.
     pub delta_mode: u32,
+}
+
+/// Borrowed `coalescedEvents` and `predictedEvents` slices passed into
+/// [`Cx::set_pointer_event_data`].
+#[derive(Default, Clone, Copy)]
+pub struct PointerEventLists<'a, 'gc> {
+    pub coalesced: &'a [Gc<'gc, Event>],
+    pub predicted: &'a [Gc<'gc, Event>],
+}
+
+/// What a pointer event says besides its mouse event's and event lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointerEventInfo {
+    pub pointer_id: i32,
+    pub width: f64,
+    pub height: f64,
+    pub pressure: f32,
+    pub tangential_pressure: f32,
+    pub tilt_x: i32,
+    pub tilt_y: i32,
+    pub twist: i32,
+    pub altitude_angle: f64,
+    pub azimuth_angle: f64,
+    pub persistent_device_id: i32,
+    pub pointer_type: DomString,
+    pub is_primary: bool,
+}
+
+impl Default for PointerEventInfo {
+    fn default() -> Self {
+        Self {
+            pointer_id: 0,
+            width: 1.0,
+            height: 1.0,
+            pressure: 0.0,
+            tangential_pressure: 0.0,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            altitude_angle: std::f64::consts::FRAC_PI_2,
+            azimuth_angle: 0.0,
+            persistent_device_id: 0,
+            pointer_type: DomString::new(""),
+            is_primary: false,
+        }
+    }
 }
 
 /// What an input event says, besides its type's flags and its view.
@@ -212,9 +286,12 @@ impl<'gc> Cx<'_, 'gc> {
                 related_target: related_target.map(TargetRef::erase),
             },
         );
-        match self.wheel_event_data(event) {
-            Some(wheel) => wheel.mouse.set(self.gc, Some(data)),
-            None => event.data.set(self.gc, Some(data.erase())),
+        if let Some(wheel) = self.wheel_event_data(event) {
+            wheel.mouse.set(self.gc, Some(data));
+        } else if let Some(pointer) = self.pointer_event_data(event) {
+            pointer.mouse.set(self.gc, Some(data));
+        } else {
+            event.data.set(self.gc, Some(data.erase()));
         }
     }
 
@@ -258,6 +335,118 @@ impl<'gc> Cx<'_, 'gc> {
             },
         );
         event.data.set(self.gc, Some(data.erase()));
+    }
+
+    /// Makes `event` a `PointerEvent` of `view`, `mouse`, `related_target`,
+    /// `pointer`, and optional `coalesced` / `predicted` event sequences.
+    pub fn set_pointer_event_data(
+        &self,
+        event: Gc<'gc, Event>,
+        view: Option<Gc<'gc, Window>>,
+        mouse: &MouseEventInfo,
+        related_target: Option<TargetRef<'gc>>,
+        pointer: &PointerEventInfo,
+        lists: PointerEventLists<'_, 'gc>,
+    ) {
+        let coalesced = self.alloc_pointer_event_list(lists.coalesced);
+        let predicted = self.alloc_pointer_event_list(lists.predicted);
+        let data = self.gc.alloc_in(
+            &sites::OTHER,
+            PointerEventDataInit {
+                mouse: None,
+                pointer_id: Cell::new(pointer.pointer_id),
+                doubles: Cell::new([
+                    pointer.width,
+                    pointer.height,
+                    pointer.altitude_angle,
+                    pointer.azimuth_angle,
+                ]),
+                floats: Cell::new([pointer.pressure, pointer.tangential_pressure]),
+                ints: Cell::new([
+                    pointer.tilt_x,
+                    pointer.tilt_y,
+                    pointer.twist,
+                    pointer.persistent_device_id,
+                ]),
+                is_primary: Cell::new(pointer.is_primary),
+                pointer_type: LocalExternal::new(pointer.pointer_type.clone()),
+                coalesced,
+                predicted,
+            },
+        );
+        event.data.set(self.gc, Some(data.erase()));
+        self.set_mouse_event_data(event, view, mouse, related_target);
+    }
+
+    fn alloc_pointer_event_list(
+        &self,
+        events: &[Gc<'gc, Event>],
+    ) -> Option<Gc<'gc, PointerEventListNode>> {
+        let mut head = None;
+        for &item in events.iter().rev() {
+            head = Some(self.gc.alloc_in(
+                &sites::OTHER,
+                PointerEventListNodeInit {
+                    event: Some(item),
+                    next: head,
+                },
+            ));
+        }
+        head
+    }
+
+    fn collect_pointer_event_list(
+        &self,
+        mut head: Option<Gc<'gc, PointerEventListNode>>,
+    ) -> Vec<Gc<'gc, Event>> {
+        let mut out = Vec::new();
+        while let Some(node) = head {
+            if let Some(event) = node.event.get(self.gc) {
+                out.push(event);
+            }
+            head = node.next.get(self.gc);
+        }
+        out
+    }
+
+    /// `event`'s `PointerEvent` data, if it is one.
+    pub fn pointer_event_data(&self, event: Gc<'gc, Event>) -> Option<Gc<'gc, PointerEventData>> {
+        event.data.get(self.gc)?.downcast::<PointerEventData>()
+    }
+
+    /// What a pointer event says besides its mouse event's and event lists.
+    pub fn pointer_event_info(&self, data: Gc<'gc, PointerEventData>) -> PointerEventInfo {
+        let [width, height, altitude_angle, azimuth_angle] = data.doubles.get();
+        let [pressure, tangential_pressure] = data.floats.get();
+        let [tilt_x, tilt_y, twist, persistent_device_id] = data.ints.get();
+        let pointer_id = data.pointer_id.get();
+        let is_primary = data.is_primary.get();
+        let pointer_type = data.into_ref().pointer_type.get().clone();
+        PointerEventInfo {
+            pointer_id,
+            width,
+            height,
+            pressure,
+            tangential_pressure,
+            tilt_x,
+            tilt_y,
+            twist,
+            altitude_angle,
+            azimuth_angle,
+            persistent_device_id,
+            pointer_type,
+            is_primary,
+        }
+    }
+
+    /// The `PointerEvent` entries returned by `getCoalescedEvents()`.
+    pub fn pointer_coalesced_events(&self, data: Gc<'gc, PointerEventData>) -> Vec<Gc<'gc, Event>> {
+        self.collect_pointer_event_list(data.coalesced.get(self.gc))
+    }
+
+    /// The `PointerEvent` entries returned by `getPredictedEvents()`.
+    pub fn pointer_predicted_events(&self, data: Gc<'gc, PointerEventData>) -> Vec<Gc<'gc, Event>> {
+        self.collect_pointer_event_list(data.predicted.get(self.gc))
     }
 
     /// `event`'s `WheelEvent` data, if it is one.
@@ -403,13 +592,18 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `event`'s `MouseEvent` data, if it is one (a wheel event's too).
+    /// `event`'s `MouseEvent` data, if it is one (a wheel or pointer event's too).
     pub fn mouse_event_data(&self, event: Gc<'gc, Event>) -> Option<Gc<'gc, MouseEventData>> {
         let data = event.data.get(self.gc)?;
-        data.downcast::<MouseEventData>().or_else(|| {
-            data.downcast::<WheelEventData>()
-                .and_then(|wheel| wheel.mouse.get(self.gc))
-        })
+        data.downcast::<MouseEventData>()
+            .or_else(|| {
+                data.downcast::<WheelEventData>()
+                    .and_then(|wheel| wheel.mouse.get(self.gc))
+            })
+            .or_else(|| {
+                data.downcast::<PointerEventData>()
+                    .and_then(|pointer| pointer.mouse.get(self.gc))
+            })
     }
 
     /// Whether `event` is a `UIEvent` (a mouse event too).
@@ -418,6 +612,7 @@ impl<'gc> Cx<'_, 'gc> {
             data.downcast::<UiEventData>().is_some()
                 || data.downcast::<MouseEventData>().is_some()
                 || data.downcast::<WheelEventData>().is_some()
+                || data.downcast::<PointerEventData>().is_some()
                 || data.downcast::<KeyboardEventData>().is_some()
                 || data.downcast::<FocusEventData>().is_some()
                 || data.downcast::<InputEventData>().is_some()

@@ -19,7 +19,7 @@ use crate::typed::{
     CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
     ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
     EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FileObject, FileReaderObject,
-    FilledView, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
+    FilledView, FiniteDouble, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
     FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
     FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
     HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource,
@@ -43,18 +43,19 @@ use crate::typed::{
     OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
     PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
-    PerformanceTimingObject, PopStateEventObject, PositionCallback, PositionErrorCallback,
-    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
-    PromiseOfArrayBuffer, PromiseOfJson, PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined,
-    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderResult,
-    Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback, Rest,
-    RoundRectRadii, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember,
-    SignalObject, Slottables, StaticRangeInitArg, StorageAreaObject, StorageEventObject,
-    StringOrNumber, StringPairs, Strings, SubmitEventObject, SubmitterObject, TargetObject,
-    TextEventObject, TimelineArg, TimerHandler, TransitionEventObject, U16Default302,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, WakeLockSentinelObject,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
-    XhrResponse, XhrUploadObject,
+    PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
+    PopStateEventObject, PositionCallback, PositionErrorCallback, ProgressEventObject, Promise,
+    PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfArrayBuffer, PromiseOfJson,
+    PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined, PromiseRejectionEventObject,
+    RadioNodeListObject, RadioNodeListOrElement, ReaderResult, Records, RelatedTarget,
+    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
+    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
+    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
+    TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
+    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow,
+    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
+    XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -757,6 +758,77 @@ crate::declare! {
         deltaZ: f64 = 0.0,
     }
 
+    // Pointer Events Level 3 (`blink::PointerEvent`).
+    interface PointerEvent : MouseEvent [type = PointerEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: PointerEventInit) = ui_event::construct_pointer_event;
+        attribute pointerId: i32, get = ui_event::pointer_id;
+        attribute width: f64, get = ui_event::pointer_width;
+        attribute height: f64, get = ui_event::pointer_height;
+        attribute pressure: f64, get = ui_event::pointer_pressure;
+        attribute tangentialPressure: f64, get = ui_event::pointer_tangential_pressure;
+        attribute tiltX: i32, get = ui_event::pointer_tilt_x;
+        attribute tiltY: i32, get = ui_event::pointer_tilt_y;
+        attribute twist: i32, get = ui_event::pointer_twist;
+        attribute altitudeAngle: f64, get = ui_event::pointer_altitude_angle;
+        attribute azimuthAngle: f64, get = ui_event::pointer_azimuth_angle;
+        attribute pointerType: DomString, get = ui_event::pointer_type;
+        attribute isPrimary: bool, get = ui_event::pointer_is_primary;
+        attribute persistentDeviceId: i32, get = ui_event::pointer_persistent_device_id;
+        #[secure_context]
+        method getCoalescedEvents() -> PointerEventSequence = ui_event::pointer_coalesced_events;
+        method getPredictedEvents() -> PointerEventSequence = ui_event::pointer_predicted_events;
+    }
+
+    // `MouseEventInit`'s members, then `PointerEventInit`'s in lexicographical order.
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary PointerEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        detail: i32 = 0,
+        view: Option<ViewObject<T::Node>> = None,
+        which: u32 = 0,
+        altKey: bool = false,
+        ctrlKey: bool = false,
+        metaKey: bool = false,
+        modifierAltGraph: bool = false,
+        modifierCapsLock: bool = false,
+        modifierFn: bool = false,
+        modifierFnLock: bool = false,
+        modifierHyper: bool = false,
+        modifierNumLock: bool = false,
+        modifierScrollLock: bool = false,
+        modifierSuper: bool = false,
+        modifierSymbol: bool = false,
+        modifierSymbolLock: bool = false,
+        shiftKey: bool = false,
+        button: i16 = 0,
+        buttons: u16 = 0,
+        clientX: f64 = 0.0,
+        clientY: f64 = 0.0,
+        movementX: f64 = 0.0,
+        movementY: f64 = 0.0,
+        relatedTarget: Option<RelatedTarget<T::Node>> = None,
+        screenX: f64 = 0.0,
+        screenY: f64 = 0.0,
+        altitudeAngle: Option<FiniteDouble> = None,
+        azimuthAngle: Option<FiniteDouble> = None,
+        coalescedEvents: Option<PointerEventListArg<T::Node>> = None,
+        height: f64 = 1.0,
+        isPrimary: bool = false,
+        persistentDeviceId: i32 = 0,
+        pointerId: i32 = 0,
+        pointerType: String = String::new(),
+        predictedEvents: Option<PointerEventListArg<T::Node>> = None,
+        pressure: WebIdlFloat = WebIdlFloat(0.0),
+        tangentialPressure: WebIdlFloat = WebIdlFloat(0.0),
+        tiltX: Option<i32> = None,
+        tiltY: Option<i32> = None,
+        twist: i32 = 0,
+        width: f64 = 1.0,
+    }
+
     // The focus events'.
     interface FocusEvent : UIEvent [type = FocusEventObject] {
         #[front]
@@ -1037,6 +1109,8 @@ crate::declare! {
         #[front]
         attribute onformdata: EventHandler, get = handlers::window_handler::<{ event_type::FORMDATA }>, set = handlers::set_window_handler::<_, { event_type::FORMDATA }>;
         #[front]
+        attribute ongotpointercapture: EventHandler, get = handlers::window_handler::<{ event_type::GOTPOINTERCAPTURE }>, set = handlers::set_window_handler::<_, { event_type::GOTPOINTERCAPTURE }>;
+        #[front]
         attribute oninput: EventHandler, get = handlers::window_handler::<{ event_type::INPUT }>, set = handlers::set_window_handler::<_, { event_type::INPUT }>;
         #[front]
         attribute oninvalid: EventHandler, get = handlers::window_handler::<{ event_type::INVALID }>, set = handlers::set_window_handler::<_, { event_type::INVALID }>;
@@ -1054,6 +1128,8 @@ crate::declare! {
         attribute onloadedmetadata: EventHandler, get = handlers::window_handler::<{ event_type::LOADEDMETADATA }>, set = handlers::set_window_handler::<_, { event_type::LOADEDMETADATA }>;
         #[front]
         attribute onloadstart: EventHandler, get = handlers::window_handler::<{ event_type::LOADSTART }>, set = handlers::set_window_handler::<_, { event_type::LOADSTART }>;
+        #[front]
+        attribute onlostpointercapture: EventHandler, get = handlers::window_handler::<{ event_type::LOSTPOINTERCAPTURE }>, set = handlers::set_window_handler::<_, { event_type::LOSTPOINTERCAPTURE }>;
         #[front]
         attribute onmousedown: EventHandler, get = handlers::window_handler::<{ event_type::MOUSEDOWN }>, set = handlers::set_window_handler::<_, { event_type::MOUSEDOWN }>;
         #[front]
@@ -1076,6 +1152,22 @@ crate::declare! {
         attribute onplay: EventHandler, get = handlers::window_handler::<{ event_type::PLAY }>, set = handlers::set_window_handler::<_, { event_type::PLAY }>;
         #[front]
         attribute onplaying: EventHandler, get = handlers::window_handler::<{ event_type::PLAYING }>, set = handlers::set_window_handler::<_, { event_type::PLAYING }>;
+        #[front]
+        attribute onpointercancel: EventHandler, get = handlers::window_handler::<{ event_type::POINTERCANCEL }>, set = handlers::set_window_handler::<_, { event_type::POINTERCANCEL }>;
+        #[front]
+        attribute onpointerdown: EventHandler, get = handlers::window_handler::<{ event_type::POINTERDOWN }>, set = handlers::set_window_handler::<_, { event_type::POINTERDOWN }>;
+        #[front]
+        attribute onpointerenter: EventHandler, get = handlers::window_handler::<{ event_type::POINTERENTER }>, set = handlers::set_window_handler::<_, { event_type::POINTERENTER }>;
+        #[front]
+        attribute onpointerleave: EventHandler, get = handlers::window_handler::<{ event_type::POINTERLEAVE }>, set = handlers::set_window_handler::<_, { event_type::POINTERLEAVE }>;
+        #[front]
+        attribute onpointermove: EventHandler, get = handlers::window_handler::<{ event_type::POINTERMOVE }>, set = handlers::set_window_handler::<_, { event_type::POINTERMOVE }>;
+        #[front]
+        attribute onpointerout: EventHandler, get = handlers::window_handler::<{ event_type::POINTEROUT }>, set = handlers::set_window_handler::<_, { event_type::POINTEROUT }>;
+        #[front]
+        attribute onpointerover: EventHandler, get = handlers::window_handler::<{ event_type::POINTEROVER }>, set = handlers::set_window_handler::<_, { event_type::POINTEROVER }>;
+        #[front]
+        attribute onpointerup: EventHandler, get = handlers::window_handler::<{ event_type::POINTERUP }>, set = handlers::set_window_handler::<_, { event_type::POINTERUP }>;
         #[front]
         attribute onprogress: EventHandler, get = handlers::window_handler::<{ event_type::PROGRESS }>, set = handlers::set_window_handler::<_, { event_type::PROGRESS }>;
         #[front]
@@ -1350,6 +1442,8 @@ crate::declare! {
         attribute cookieEnabled: bool, get = cookie::cookie_enabled;
         // NavigatorConcurrentHardware
         attribute hardwareConcurrency: u32, get = navigator::hardware_concurrency;
+        // Pointer Events Level 3
+        attribute maxTouchPoints: i32, get = navigator::max_touch_points;
         // NavigatorAutomationInformation (WebDriver's)
         attribute webdriver: bool, get = navigator::webdriver;
         // HTML's `NavigatorUserActivation`; `[SameObject]`.
@@ -2127,6 +2221,8 @@ crate::declare! {
         #[front]
         attribute onformdata: EventHandler, get = handlers::document_handler::<{ event_type::FORMDATA }>, set = handlers::set_document_handler::<_, { event_type::FORMDATA }>;
         #[front]
+        attribute ongotpointercapture: EventHandler, get = handlers::document_handler::<{ event_type::GOTPOINTERCAPTURE }>, set = handlers::set_document_handler::<_, { event_type::GOTPOINTERCAPTURE }>;
+        #[front]
         attribute oninput: EventHandler, get = handlers::document_handler::<{ event_type::INPUT }>, set = handlers::set_document_handler::<_, { event_type::INPUT }>;
         #[front]
         attribute oninvalid: EventHandler, get = handlers::document_handler::<{ event_type::INVALID }>, set = handlers::set_document_handler::<_, { event_type::INVALID }>;
@@ -2144,6 +2240,8 @@ crate::declare! {
         attribute onloadedmetadata: EventHandler, get = handlers::document_handler::<{ event_type::LOADEDMETADATA }>, set = handlers::set_document_handler::<_, { event_type::LOADEDMETADATA }>;
         #[front]
         attribute onloadstart: EventHandler, get = handlers::document_handler::<{ event_type::LOADSTART }>, set = handlers::set_document_handler::<_, { event_type::LOADSTART }>;
+        #[front]
+        attribute onlostpointercapture: EventHandler, get = handlers::document_handler::<{ event_type::LOSTPOINTERCAPTURE }>, set = handlers::set_document_handler::<_, { event_type::LOSTPOINTERCAPTURE }>;
         #[front]
         attribute onmousedown: EventHandler, get = handlers::document_handler::<{ event_type::MOUSEDOWN }>, set = handlers::set_document_handler::<_, { event_type::MOUSEDOWN }>;
         #[front]
@@ -2166,6 +2264,22 @@ crate::declare! {
         attribute onplay: EventHandler, get = handlers::document_handler::<{ event_type::PLAY }>, set = handlers::set_document_handler::<_, { event_type::PLAY }>;
         #[front]
         attribute onplaying: EventHandler, get = handlers::document_handler::<{ event_type::PLAYING }>, set = handlers::set_document_handler::<_, { event_type::PLAYING }>;
+        #[front]
+        attribute onpointercancel: EventHandler, get = handlers::document_handler::<{ event_type::POINTERCANCEL }>, set = handlers::set_document_handler::<_, { event_type::POINTERCANCEL }>;
+        #[front]
+        attribute onpointerdown: EventHandler, get = handlers::document_handler::<{ event_type::POINTERDOWN }>, set = handlers::set_document_handler::<_, { event_type::POINTERDOWN }>;
+        #[front]
+        attribute onpointerenter: EventHandler, get = handlers::document_handler::<{ event_type::POINTERENTER }>, set = handlers::set_document_handler::<_, { event_type::POINTERENTER }>;
+        #[front]
+        attribute onpointerleave: EventHandler, get = handlers::document_handler::<{ event_type::POINTERLEAVE }>, set = handlers::set_document_handler::<_, { event_type::POINTERLEAVE }>;
+        #[front]
+        attribute onpointermove: EventHandler, get = handlers::document_handler::<{ event_type::POINTERMOVE }>, set = handlers::set_document_handler::<_, { event_type::POINTERMOVE }>;
+        #[front]
+        attribute onpointerout: EventHandler, get = handlers::document_handler::<{ event_type::POINTEROUT }>, set = handlers::set_document_handler::<_, { event_type::POINTEROUT }>;
+        #[front]
+        attribute onpointerover: EventHandler, get = handlers::document_handler::<{ event_type::POINTEROVER }>, set = handlers::set_document_handler::<_, { event_type::POINTEROVER }>;
+        #[front]
+        attribute onpointerup: EventHandler, get = handlers::document_handler::<{ event_type::POINTERUP }>, set = handlers::set_document_handler::<_, { event_type::POINTERUP }>;
         #[front]
         attribute onprogress: EventHandler, get = handlers::document_handler::<{ event_type::PROGRESS }>, set = handlers::set_document_handler::<_, { event_type::PROGRESS }>;
         #[front]
@@ -2592,6 +2706,8 @@ crate::declare! {
         #[front]
         attribute onformdata: EventHandler, get = handlers::element_handler::<{ event_type::FORMDATA }>, set = handlers::set_element_handler::<_, { event_type::FORMDATA }>;
         #[front]
+        attribute ongotpointercapture: EventHandler, get = handlers::element_handler::<{ event_type::GOTPOINTERCAPTURE }>, set = handlers::set_element_handler::<_, { event_type::GOTPOINTERCAPTURE }>;
+        #[front]
         attribute oninput: EventHandler, get = handlers::element_handler::<{ event_type::INPUT }>, set = handlers::set_element_handler::<_, { event_type::INPUT }>;
         #[front]
         attribute oninvalid: EventHandler, get = handlers::element_handler::<{ event_type::INVALID }>, set = handlers::set_element_handler::<_, { event_type::INVALID }>;
@@ -2609,6 +2725,8 @@ crate::declare! {
         attribute onloadedmetadata: EventHandler, get = handlers::element_handler::<{ event_type::LOADEDMETADATA }>, set = handlers::set_element_handler::<_, { event_type::LOADEDMETADATA }>;
         #[front]
         attribute onloadstart: EventHandler, get = handlers::element_handler::<{ event_type::LOADSTART }>, set = handlers::set_element_handler::<_, { event_type::LOADSTART }>;
+        #[front]
+        attribute onlostpointercapture: EventHandler, get = handlers::element_handler::<{ event_type::LOSTPOINTERCAPTURE }>, set = handlers::set_element_handler::<_, { event_type::LOSTPOINTERCAPTURE }>;
         #[front]
         attribute onmousedown: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEDOWN }>, set = handlers::set_element_handler::<_, { event_type::MOUSEDOWN }>;
         #[front]
@@ -2631,6 +2749,22 @@ crate::declare! {
         attribute onplay: EventHandler, get = handlers::element_handler::<{ event_type::PLAY }>, set = handlers::set_element_handler::<_, { event_type::PLAY }>;
         #[front]
         attribute onplaying: EventHandler, get = handlers::element_handler::<{ event_type::PLAYING }>, set = handlers::set_element_handler::<_, { event_type::PLAYING }>;
+        #[front]
+        attribute onpointercancel: EventHandler, get = handlers::element_handler::<{ event_type::POINTERCANCEL }>, set = handlers::set_element_handler::<_, { event_type::POINTERCANCEL }>;
+        #[front]
+        attribute onpointerdown: EventHandler, get = handlers::element_handler::<{ event_type::POINTERDOWN }>, set = handlers::set_element_handler::<_, { event_type::POINTERDOWN }>;
+        #[front]
+        attribute onpointerenter: EventHandler, get = handlers::element_handler::<{ event_type::POINTERENTER }>, set = handlers::set_element_handler::<_, { event_type::POINTERENTER }>;
+        #[front]
+        attribute onpointerleave: EventHandler, get = handlers::element_handler::<{ event_type::POINTERLEAVE }>, set = handlers::set_element_handler::<_, { event_type::POINTERLEAVE }>;
+        #[front]
+        attribute onpointermove: EventHandler, get = handlers::element_handler::<{ event_type::POINTERMOVE }>, set = handlers::set_element_handler::<_, { event_type::POINTERMOVE }>;
+        #[front]
+        attribute onpointerout: EventHandler, get = handlers::element_handler::<{ event_type::POINTEROUT }>, set = handlers::set_element_handler::<_, { event_type::POINTEROUT }>;
+        #[front]
+        attribute onpointerover: EventHandler, get = handlers::element_handler::<{ event_type::POINTEROVER }>, set = handlers::set_element_handler::<_, { event_type::POINTEROVER }>;
+        #[front]
+        attribute onpointerup: EventHandler, get = handlers::element_handler::<{ event_type::POINTERUP }>, set = handlers::set_element_handler::<_, { event_type::POINTERUP }>;
         #[front]
         attribute onprogress: EventHandler, get = handlers::element_handler::<{ event_type::PROGRESS }>, set = handlers::set_element_handler::<_, { event_type::PROGRESS }>;
         #[front]
@@ -4717,6 +4851,8 @@ crate::declare! {
         #[front]
         attribute onformdata: EventHandler, get = handlers::element_handler::<{ event_type::FORMDATA }>, set = handlers::set_element_handler::<_, { event_type::FORMDATA }>;
         #[front]
+        attribute ongotpointercapture: EventHandler, get = handlers::element_handler::<{ event_type::GOTPOINTERCAPTURE }>, set = handlers::set_element_handler::<_, { event_type::GOTPOINTERCAPTURE }>;
+        #[front]
         attribute oninput: EventHandler, get = handlers::element_handler::<{ event_type::INPUT }>, set = handlers::set_element_handler::<_, { event_type::INPUT }>;
         #[front]
         attribute oninvalid: EventHandler, get = handlers::element_handler::<{ event_type::INVALID }>, set = handlers::set_element_handler::<_, { event_type::INVALID }>;
@@ -4734,6 +4870,8 @@ crate::declare! {
         attribute onloadedmetadata: EventHandler, get = handlers::element_handler::<{ event_type::LOADEDMETADATA }>, set = handlers::set_element_handler::<_, { event_type::LOADEDMETADATA }>;
         #[front]
         attribute onloadstart: EventHandler, get = handlers::element_handler::<{ event_type::LOADSTART }>, set = handlers::set_element_handler::<_, { event_type::LOADSTART }>;
+        #[front]
+        attribute onlostpointercapture: EventHandler, get = handlers::element_handler::<{ event_type::LOSTPOINTERCAPTURE }>, set = handlers::set_element_handler::<_, { event_type::LOSTPOINTERCAPTURE }>;
         #[front]
         attribute onmousedown: EventHandler, get = handlers::element_handler::<{ event_type::MOUSEDOWN }>, set = handlers::set_element_handler::<_, { event_type::MOUSEDOWN }>;
         #[front]
@@ -4756,6 +4894,22 @@ crate::declare! {
         attribute onplay: EventHandler, get = handlers::element_handler::<{ event_type::PLAY }>, set = handlers::set_element_handler::<_, { event_type::PLAY }>;
         #[front]
         attribute onplaying: EventHandler, get = handlers::element_handler::<{ event_type::PLAYING }>, set = handlers::set_element_handler::<_, { event_type::PLAYING }>;
+        #[front]
+        attribute onpointercancel: EventHandler, get = handlers::element_handler::<{ event_type::POINTERCANCEL }>, set = handlers::set_element_handler::<_, { event_type::POINTERCANCEL }>;
+        #[front]
+        attribute onpointerdown: EventHandler, get = handlers::element_handler::<{ event_type::POINTERDOWN }>, set = handlers::set_element_handler::<_, { event_type::POINTERDOWN }>;
+        #[front]
+        attribute onpointerenter: EventHandler, get = handlers::element_handler::<{ event_type::POINTERENTER }>, set = handlers::set_element_handler::<_, { event_type::POINTERENTER }>;
+        #[front]
+        attribute onpointerleave: EventHandler, get = handlers::element_handler::<{ event_type::POINTERLEAVE }>, set = handlers::set_element_handler::<_, { event_type::POINTERLEAVE }>;
+        #[front]
+        attribute onpointermove: EventHandler, get = handlers::element_handler::<{ event_type::POINTERMOVE }>, set = handlers::set_element_handler::<_, { event_type::POINTERMOVE }>;
+        #[front]
+        attribute onpointerout: EventHandler, get = handlers::element_handler::<{ event_type::POINTEROUT }>, set = handlers::set_element_handler::<_, { event_type::POINTEROUT }>;
+        #[front]
+        attribute onpointerover: EventHandler, get = handlers::element_handler::<{ event_type::POINTEROVER }>, set = handlers::set_element_handler::<_, { event_type::POINTEROVER }>;
+        #[front]
+        attribute onpointerup: EventHandler, get = handlers::element_handler::<{ event_type::POINTERUP }>, set = handlers::set_element_handler::<_, { event_type::POINTERUP }>;
         #[front]
         attribute onprogress: EventHandler, get = handlers::element_handler::<{ event_type::PROGRESS }>, set = handlers::set_element_handler::<_, { event_type::PROGRESS }>;
         #[front]

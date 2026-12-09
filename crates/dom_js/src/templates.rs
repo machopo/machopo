@@ -2523,7 +2523,14 @@ mod tests {
                 "WakeLockSentinel",
             ]
         );
-        assert_eq!(secure_members, ["Crypto.randomUUID", "Navigator.wakeLock"]);
+        assert_eq!(
+            secure_members,
+            [
+                "Crypto.randomUUID",
+                "Navigator.wakeLock",
+                "PointerEvent.getCoalescedEvents",
+            ]
+        );
     }
 
     fn eval<'s>(

@@ -301,6 +301,20 @@ pub trait DictFront: FrontTypes {
         unreachable!("a front end binding a member with a dictionary of strings reads them")
     }
 
+    /// `dict`'s member `member` as a `sequence<T>` (`T`'s wrappers, of
+    /// interface `interface`): `Some(None)` if it is undefined (missing);
+    /// another value a `TypeError`, thrown.
+    fn dict_objects<T: HeapType>(
+        &mut self,
+        dict: &Self::Dict,
+        member: MemberName,
+        interface: &str,
+    ) -> Option<Option<Vec<Self::Node>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member, interface);
+        unreachable!("a front end binding a dictionary with an object sequence reads it")
+    }
+
     /// `dict`'s member `member` as an object (`T`'s wrapper, of interface
     /// `interface`): `Some(None)` if it is undefined (missing); another
     /// value a `TypeError`, thrown.
@@ -2208,6 +2222,22 @@ impl<F: DictFront> DictHandle<F> for Option<SubmitterObject<F::Node>> {
             front
                 .dict_nullable_object::<dom::Node>(dict, member, "HTMLElement")?
                 .map(SubmitterObject),
+        ))
+    }
+}
+
+/// An init dictionary's `sequence<PointerEvent>` (`coalescedEvents` and
+/// `predictedEvents`), validated to hold `dom::Event` wrappers here and
+/// narrowed to `PointerEvent` via `Cx::pointer_event_data` inside the op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerEventListArg<N>(pub Vec<N>);
+
+impl<F: DictFront> DictHandle<F> for Option<PointerEventListArg<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_objects::<dom::Event>(dict, member, "PointerEvent")?
+                .map(PointerEventListArg),
         ))
     }
 }
@@ -5578,6 +5608,50 @@ impl DictMember for f64 {
     }
 }
 
+/// A WebIDL `double` member with no default (rejects non-finite numbers,
+/// unlike `Option<f64>` which matches `unrestricted double`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiniteDouble(pub f64);
+
+impl DictMember for Option<FiniteDouble> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Self>> {
+        Some(<f64 as DictMember>::read(front, dict, member)?.map(|v| Some(FiniteDouble(v))))
+    }
+}
+
+/// A WebIDL `float` member: rounded from binary64 to binary32, throwing
+/// `TypeError` when the rounded result is non-finite.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WebIdlFloat(pub f32);
+
+impl DictMember for WebIdlFloat {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Self>> {
+        let Some(value) = front.dict_number(dict, member)? else {
+            return Some(None);
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "WebIDL `float` rounds IEEE 754 binary64 to binary32 and rejects non-finite results"
+        )]
+        let rounded = value as f32;
+        if !rounded.is_finite() {
+            front.throw(ApiError::type_error(format!(
+                "The provided float value for '{member}' is non-finite."
+            )));
+            return None;
+        }
+        Some(Some(Self(rounded)))
+    }
+}
+
 /// WebIDL's conversion of a number to an integer type of `bits` bits
 /// (`ToInt32` and its kin): NaN and the infinities 0, else truncated and
 /// taken modulo 2^`bits`, `signed` from -2^(`bits` - 1).
@@ -5617,6 +5691,17 @@ integer_members! {
     i16: 16, true;
     u32: 32, false;
     u16: 16, false;
+}
+
+/// A WebIDL `long` member with no default: `None` when omitted.
+impl DictMember for Option<i32> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Self>> {
+        Some(<i32 as DictMember>::read(front, dict, member)?.map(Some))
+    }
 }
 
 /// A `sequence<DOMString>` member with no default: none if it is missing.
@@ -5854,6 +5939,29 @@ impl ObjectType for MouseEventObject {
         debug_assert!(
             cx.mouse_event_data(event).is_some(),
             "the front end's checks: `this` is a mouse event"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
+/// `PointerEvent`'s objects: events with a pointer event's data.
+pub struct PointerEventObject;
+
+impl ObjectType for PointerEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.pointer_event_data(event).is_some(),
+            "the front end's checks: `this` is a pointer event"
         );
         event
     }
@@ -8301,6 +8409,31 @@ impl<I: Interface> RetType for PendingPromise<I> {
     }
 }
 
+/// WebIDL's `sequence<PointerEvent>` returned from `PointerEvent`'s own
+/// methods (`getCoalescedEvents`, `getPredictedEvents`): avoids the const-eval
+/// cycle that `Sequence<PointerEvent>` triggers through `PointerEvent::DESC`.
+pub struct PointerEventSequence;
+
+impl RetType for PointerEventSequence {
+    const DESC: TypeDesc = TypeDesc::Sequence("PointerEvent");
+    type Ret<'gc> = Vec<Gc<'gc, dom::Event>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<(ObjectRoot, usize)>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Vec<(ObjectRoot, usize)> {
+        rooted_objects::<crate::interfaces::PointerEvent>(cx, value)
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, objects: Vec<(ObjectRoot, usize)>) {
+        front.finish_objects(objects);
+    }
+}
+
 /// WebIDL's `sequence<I>` as a result: a new array of `I`'s objects.
 pub struct Sequence<I>(PhantomData<I>);
 
@@ -8441,6 +8574,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             } else if cx.wheel_event_data(event).is_some() {
                 // Before `MouseEvent`: a wheel event's mouse data is one's.
                 const { crate::declare::interface_index("WheelEvent") }
+            } else if cx.pointer_event_data(event).is_some() {
+                // Before `MouseEvent`: a pointer event's mouse data is one's.
+                const { crate::declare::interface_index("PointerEvent") }
             } else if cx.mouse_event_data(event).is_some() {
                 const { crate::declare::interface_index("MouseEvent") }
             } else if cx.keyboard_event_data(event).is_some() {

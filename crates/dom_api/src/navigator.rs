@@ -165,6 +165,15 @@ pub(crate) fn hardware_concurrency<'gc>(
         .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX)))
 }
 
+/// Desktop mouse-only input has no simultaneous touch contacts (Pointer Events
+/// Level 3 `Navigator.maxTouchPoints`).
+pub(crate) fn max_touch_points<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, Navigator>,
+) -> Result<i32, ApiError> {
+    Ok(0)
+}
+
 /// WebDriver's webdriver-active flag: whether automation controls the
 /// browser, the DOM's (`Dom::set_agent`, Blink's from
 /// `--enable-automation`); `false` if the host said nothing.

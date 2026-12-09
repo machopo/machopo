@@ -763,6 +763,36 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         Some(objects)
     }
 
+    /// The member's value as a `sequence<T>` iterable (`PointerEventInit`'s
+    /// `coalescedEvents` and `predictedEvents`).
+    pub(crate) fn dict_objects<T: elise::HeapType>(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+        interface: &str,
+    ) -> Option<Option<Vec<v8::Local<'s, v8::Object>>>> {
+        let value = self.dict_value(dict, member)?;
+        if value.is_undefined() {
+            return Some(None);
+        }
+        let values = crate::observable_array::sequence(self.scope.scope(), value)?;
+        let mut objects = Vec::with_capacity(values.len());
+        for value in values {
+            match v8::Local::<v8::Object>::try_from(value) {
+                Ok(object) if bindings::is_wrapper::<T>(self.scope.scope(), value) => {
+                    objects.push(object);
+                }
+                _ => {
+                    self.throw_type_error(&format!(
+                        "Failed to read the '{member}' property: Failed to convert value to '{interface}'."
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(Some(objects))
+    }
+
     /// The member's value itself (`addEventListener`'s `signal`).
     pub(crate) fn dict_object<T: elise::HeapType>(
         &mut self,
@@ -3529,6 +3559,16 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> DictFront for Scoped<'a, 's, 'i, 'r, A> {
         member: dom_api::typed::MemberName,
     ) -> Option<Option<Vec<String>>> {
         Scoped::dict_strings(self, dict, member)
+    }
+
+    #[inline]
+    fn dict_objects<T: elise::HeapType>(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+        interface: &str,
+    ) -> Option<Option<Vec<v8::Local<'s, v8::Object>>>> {
+        Scoped::dict_objects::<T>(self, dict, member, interface)
     }
 
     /// The member's value itself (`addEventListener`'s `signal`).

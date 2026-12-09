@@ -9,15 +9,19 @@
 use base::numerics::saturated_cast;
 use dom::{
     DomString, Event, EventFlags, InputEventInfo, KeyboardEventInfo, MouseEventInfo, NodeKind,
-    NodeRef, TargetRef, WheelEventInfo, Window, modifiers, names,
+    NodeRef, PointerEventInfo, PointerEventLists, TargetRef, WheelEventInfo, Window, modifiers,
+    names,
 };
 use elise::Gc;
 use gfx::{ElementBox, PointF};
 
 use crate::interfaces::{
-    InputEventInit, KeyboardEventInit, MouseEventInit, UIEventInit, WheelEventInit,
+    InputEventInit, KeyboardEventInit, MouseEventInit, PointerEventInit, UIEventInit,
+    WheelEventInit,
 };
-use crate::typed::{DomStr, NullableStr, OpFront, RelatedTarget, ViewObject};
+use crate::typed::{
+    DomStr, FiniteDouble, NullableStr, OpFront, PointerEventListArg, RelatedTarget, ViewObject,
+};
 use crate::{ApiCx, ApiError};
 
 /// `EventModifierInit`'s modifier keys of `init` (a dictionary that
@@ -169,6 +173,188 @@ pub(crate) fn construct_wheel_event<'gc, O: OpFront>(
         &mouse_info!(init),
         related,
         &wheel,
+    );
+    Ok(event)
+}
+
+/// Converts Pointer Events Level 3 planar tilt degrees (`tiltX`, `tiltY`) to
+/// spherical radians `(altitudeAngle, azimuthAngle)`.
+fn tilt_to_angles(tilt_x: i32, tilt_y: i32) -> (f64, f64) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    // Divide by 180 before multiplying by PI so exact multiples of 45 degrees
+    // yield bit-exact fractions of `Math.PI`.
+    let tilt_x_rad = (f64::from(tilt_x) / 180.0) * PI;
+    let tilt_y_rad = (f64::from(tilt_y) / 180.0) * PI;
+    let at_horizon = tilt_x.unsigned_abs() == 90 || tilt_y.unsigned_abs() == 90;
+    let azimuth = if tilt_x == 0 {
+        if tilt_y > 0 {
+            FRAC_PI_2
+        } else if tilt_y < 0 {
+            3.0 * FRAC_PI_2
+        } else {
+            0.0
+        }
+    } else if tilt_y == 0 {
+        if tilt_x < 0 { PI } else { 0.0 }
+    } else if at_horizon {
+        0.0
+    } else {
+        let angle = tilt_y_rad.tan().atan2(tilt_x_rad.tan());
+        if angle < 0.0 { angle + TAU } else { angle }
+    };
+    let altitude = if at_horizon {
+        0.0
+    } else if tilt_x == 0 {
+        FRAC_PI_2 - tilt_y_rad.abs()
+    } else if tilt_y == 0 {
+        FRAC_PI_2 - tilt_x_rad.abs()
+    } else {
+        let tan_x = tilt_x_rad.tan();
+        let tan_y = tilt_y_rad.tan();
+        (1.0 / (tan_x * tan_x + tan_y * tan_y).sqrt()).atan()
+    };
+    (altitude, azimuth)
+}
+
+/// Converts Pointer Events Level 3 spherical radians (`altitudeAngle`,
+/// `azimuthAngle`) to rounded planar tilt degrees `(tiltX, tiltY)`.
+fn angles_to_tilt(altitude: f64, azimuth: f64) -> (i32, i32) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let three_halves_pi = 3.0 * FRAC_PI_2;
+    if altitude == 0.0 {
+        return if azimuth == 0.0 || azimuth == TAU {
+            (90, 0)
+        } else if azimuth == FRAC_PI_2 {
+            (0, 90)
+        } else if azimuth == PI {
+            (-90, 0)
+        } else if azimuth == three_halves_pi {
+            (0, -90)
+        } else if azimuth > 0.0 && azimuth < FRAC_PI_2 {
+            (90, 90)
+        } else if azimuth > FRAC_PI_2 && azimuth < PI {
+            (-90, 90)
+        } else if azimuth > PI && azimuth < three_halves_pi {
+            (-90, -90)
+        } else if azimuth > three_halves_pi && azimuth < TAU {
+            (90, -90)
+        } else {
+            (0, 0)
+        };
+    }
+    let tan_alt = altitude.tan();
+    let deg_per_rad = 180.0 / PI;
+    let tilt_x = (azimuth.cos() / tan_alt).atan() * deg_per_rad;
+    let tilt_y = (azimuth.sin() / tan_alt).atan() * deg_per_rad;
+    (
+        saturated_cast(tilt_x.round()),
+        saturated_cast(tilt_y.round()),
+    )
+}
+
+fn resolve_pointer_angles(
+    tilt_x: Option<i32>,
+    tilt_y: Option<i32>,
+    altitude: Option<FiniteDouble>,
+    azimuth: Option<FiniteDouble>,
+) -> (i32, i32, f64, f64) {
+    let default_alt = std::f64::consts::FRAC_PI_2;
+    match ((tilt_x, tilt_y), (altitude, azimuth)) {
+        ((None, None), (None, None)) => (0, 0, default_alt, 0.0),
+        ((tx, ty), (None, None)) => {
+            let tx = tx.unwrap_or(0);
+            let ty = ty.unwrap_or(0);
+            let (alt, azi) = tilt_to_angles(tx, ty);
+            (tx, ty, alt, azi)
+        }
+        ((None, None), (alt, azi)) => {
+            let alt = alt.map_or(default_alt, |v| v.0);
+            let azi = azi.map_or(0.0, |v| v.0);
+            let (tx, ty) = angles_to_tilt(alt, azi);
+            (tx, ty, alt, azi)
+        }
+        ((tx, ty), (alt, azi)) => (
+            tx.unwrap_or(0),
+            ty.unwrap_or(0),
+            alt.map_or(default_alt, |v| v.0),
+            azi.map_or(0.0, |v| v.0),
+        ),
+    }
+}
+
+fn collect_pointer_events<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    member: &str,
+    list: &Option<PointerEventListArg<O::Node>>,
+) -> Result<Vec<Gc<'gc, Event>>, ApiError> {
+    let Some(PointerEventListArg(handles)) = list else {
+        return Ok(Vec::new());
+    };
+    let mut events = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let item = op.object::<Event>(cx, handle);
+        if cx.pointer_event_data(item).is_none() {
+            return Err(ApiError::type_error(format!(
+                "Failed to read the '{member}' property: Failed to convert value to 'PointerEvent'."
+            )));
+        }
+        events.push(item);
+    }
+    Ok(events)
+}
+
+/// `new PointerEvent(type, eventInitDict)` (Blink's `PointerEvent::Create`).
+pub(crate) fn construct_pointer_event<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    event_type: &str,
+    init: &PointerEventInit<O::Node>,
+) -> Result<Gc<'gc, Event>, ApiError> {
+    let coalesced = collect_pointer_events(op, cx, "coalescedEvents", &init.coalescedEvents)?;
+    let predicted = collect_pointer_events(op, cx, "predictedEvents", &init.predictedEvents)?;
+    let (tilt_x, tilt_y, altitude_angle, azimuth_angle) = resolve_pointer_angles(
+        init.tiltX,
+        init.tiltY,
+        init.altitudeAngle,
+        init.azimuthAngle,
+    );
+    let event = cx.create_event(
+        names::intern(event_type),
+        EventFlags {
+            bubbles: init.bubbles,
+            cancelable: init.cancelable,
+            composed: init.composed,
+            trusted: false,
+        },
+        op.current_context(cx),
+    );
+    let pointer = PointerEventInfo {
+        pointer_id: init.pointerId,
+        width: init.width,
+        height: init.height,
+        pressure: init.pressure.0,
+        tangential_pressure: init.tangentialPressure.0,
+        tilt_x,
+        tilt_y,
+        twist: init.twist,
+        altitude_angle,
+        azimuth_angle,
+        persistent_device_id: init.persistentDeviceId,
+        pointer_type: DomString::new(&init.pointerType),
+        is_primary: init.isPrimary,
+    };
+    let related = related_target_of(op, cx, &init.relatedTarget);
+    cx.set_pointer_event_data(
+        event,
+        init_view(op, cx, &init.view),
+        &mouse_info!(init),
+        related,
+        &pointer,
+        PointerEventLists {
+            coalesced: &coalesced,
+            predicted: &predicted,
+        },
     );
     Ok(event)
 }
@@ -557,6 +743,117 @@ pub(crate) fn wheel_delta<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Res
         return Ok(y);
     }
     wheel_delta_x(cx, this)
+}
+
+fn pointer_data<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Gc<'gc, dom::PointerEventData> {
+    cx.pointer_event_data(this)
+        .expect("`this` is a pointer event")
+}
+
+fn pointer<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> PointerEventInfo {
+    cx.pointer_event_info(pointer_data(cx, this))
+}
+
+pub(crate) fn pointer_id<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<i32, ApiError> {
+    Ok(pointer(cx, this).pointer_id)
+}
+
+pub(crate) fn pointer_width<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(pointer(cx, this).width)
+}
+
+pub(crate) fn pointer_height<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(pointer(cx, this).height)
+}
+
+pub(crate) fn pointer_pressure<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(f64::from(pointer(cx, this).pressure))
+}
+
+pub(crate) fn pointer_tangential_pressure<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(f64::from(pointer(cx, this).tangential_pressure))
+}
+
+pub(crate) fn pointer_tilt_x<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<i32, ApiError> {
+    Ok(pointer(cx, this).tilt_x)
+}
+
+pub(crate) fn pointer_tilt_y<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<i32, ApiError> {
+    Ok(pointer(cx, this).tilt_y)
+}
+
+pub(crate) fn pointer_twist<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<i32, ApiError> {
+    Ok(pointer(cx, this).twist)
+}
+
+pub(crate) fn pointer_altitude_angle<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(pointer(cx, this).altitude_angle)
+}
+
+pub(crate) fn pointer_azimuth_angle<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<f64, ApiError> {
+    Ok(pointer(cx, this).azimuth_angle)
+}
+
+pub(crate) fn pointer_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(DomStr::Owned(pointer(cx, this).pointer_type))
+}
+
+pub(crate) fn pointer_is_primary<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<bool, ApiError> {
+    Ok(pointer(cx, this).is_primary)
+}
+
+pub(crate) fn pointer_persistent_device_id<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<i32, ApiError> {
+    Ok(pointer(cx, this).persistent_device_id)
+}
+
+pub(crate) fn pointer_coalesced_events<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<Vec<Gc<'gc, Event>>, ApiError> {
+    Ok(cx.pointer_coalesced_events(pointer_data(cx, this)))
+}
+
+pub(crate) fn pointer_predicted_events<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<Vec<Gc<'gc, Event>>, ApiError> {
+    Ok(cx.pointer_predicted_events(pointer_data(cx, this)))
 }
 
 fn input<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> InputEventInfo {

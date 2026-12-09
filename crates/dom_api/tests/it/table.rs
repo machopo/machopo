@@ -48,6 +48,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "UIEvent",
             "MouseEvent",
             "WheelEvent",
+            "PointerEvent",
             "FocusEvent",
             "KeyboardEvent",
             "InputEvent",
@@ -346,6 +347,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "UIEvent"
                 | "MouseEvent"
                 | "WheelEvent"
+                | "PointerEvent"
                 | "FocusEvent"
                 | "KeyboardEvent"
                 | "InputEvent"
@@ -1253,4 +1255,29 @@ fn a_static_and_a_regular_operation_are_no_overload() {
             members[index].is_static
         );
     }
+}
+
+/// `interface_of` must match `PointerEvent` before `MouseEvent` when wrapping
+/// an uncached engine-created event, and `is_ui_event` must hold for it.
+#[test]
+fn pointer_event_interface_of_precedes_mouse_event() {
+    let mut dom = crate::TestDom::new();
+    dom.mutate(|cx| {
+        let event = cx.create_event(
+            dom::names::event::POINTERDOWN,
+            dom::EventFlags::default(),
+            None,
+        );
+        cx.set_pointer_event_data(
+            event,
+            None,
+            &dom::MouseEventInfo::default(),
+            None,
+            &dom::PointerEventInfo::default(),
+            dom::PointerEventLists::default(),
+        );
+        assert!(cx.is_ui_event(event));
+        let index = dom_api::interface_of(&dom_api::ApiCx::new(cx), dom::ObjectRef::Event(event));
+        assert_eq!(dom_api::INTERFACES[index].name, "PointerEvent");
+    });
 }

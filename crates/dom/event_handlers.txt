@@ -41,6 +41,7 @@ global onended ended
 global onerror error
 global onfocus focus
 global onformdata formdata
+global ongotpointercapture gotpointercapture
 global oninput input
 global oninvalid invalid
 global onkeydown keydown
@@ -50,6 +51,7 @@ global onload load
 global onloadeddata loadeddata
 global onloadedmetadata loadedmetadata
 global onloadstart loadstart
+global onlostpointercapture lostpointercapture
 global onmousedown mousedown
 global onmouseenter mouseenter
 global onmouseleave mouseleave
@@ -61,6 +63,14 @@ global onmousewheel mousewheel
 global onpause pause
 global onplay play
 global onplaying playing
+global onpointercancel pointercancel
+global onpointerdown pointerdown
+global onpointerenter pointerenter
+global onpointerleave pointerleave
+global onpointermove pointermove
+global onpointerout pointerout
+global onpointerover pointerover
+global onpointerup pointerup
 global onprogress progress
 global onratechange ratechange
 global onreset reset

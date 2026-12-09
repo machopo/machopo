@@ -1133,6 +1133,15 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.dict_any(dict, member))
     }
 
+    fn dict_objects<T: elise::HeapType>(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+        interface: &str,
+    ) -> Option<Option<Vec<v8::Local<'s, v8::Object>>>> {
+        self.with_scoped(|scoped| scoped.dict_objects::<T>(dict, member, interface))
+    }
+
     fn dict_object<T: elise::HeapType>(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,

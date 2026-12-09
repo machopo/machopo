@@ -259,8 +259,8 @@ pub use traversal::{NodeIterator, Traversal, TraversalRoot, TreeWalker};
 pub use tree::DOCUMENT_POSITION_FOLLOWING;
 pub use ui_event::{
     FocusEventData, InputEventData, InputEventInfo, KeyboardEventData, KeyboardEventInfo,
-    MouseEventData, MouseEventInfo, TextEventData, UiEventData, WheelEventData, WheelEventInfo,
-    modifiers,
+    MouseEventData, MouseEventInfo, PointerEventData, PointerEventInfo, PointerEventLists,
+    TextEventData, UiEventData, WheelEventData, WheelEventInfo, modifiers,
 };
 pub use url::{Url, UrlSearchParams};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};

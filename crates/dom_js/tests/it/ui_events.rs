@@ -187,3 +187,248 @@ fn focus_events_are_made_and_read() {
         assert_eq!(env.eval(script), expected, "{script}");
     }
 }
+
+#[test]
+fn pointer_events_are_made_and_read() {
+    let mut env = Env::window("about:blank");
+    let cases = [
+        (
+            "var d = new PointerEvent('pointerdown'); \
+             [d.type, d.bubbles, d.cancelable, d.composed, d.pointerId, d.width, d.height, \
+              d.pressure, d.tangentialPressure, d.tiltX, d.tiltY, d.twist, \
+              d.altitudeAngle === Math.PI / 2, d.azimuthAngle, d.pointerType, d.isPrimary, \
+              d.persistentDeviceId, d.clientX, d.clientY, d.button, d.buttons, d.isTrusted].join()",
+            "pointerdown,false,false,false,0,1,1,0,0,0,0,0,true,0,,false,0,0,0,0,0,false",
+        ),
+        (
+            "var rel = document.createElement('div'); \
+             var e = new PointerEvent('pointermove', { \
+               bubbles: true, cancelable: true, composed: true, clientX: 12.25, clientY: 34.5, \
+               button: 2, buttons: 3, ctrlKey: true, detail: 1, view: window, relatedTarget: rel, \
+               pointerId: 7, width: 10.5, height: 20.5, pressure: 0.3, tangentialPressure: -0.2, \
+               twist: 95, pointerType: 'pen', isPrimary: true, persistentDeviceId: 99 \
+             }); \
+             [e.type, e.bubbles, e.cancelable, e.composed, e.clientX, e.clientY, e.button, \
+              e.buttons, e.ctrlKey, e.detail, e.view === window, e.relatedTarget === rel, \
+              e.pointerId, e.width, e.height, e.pressure === Math.fround(0.3), \
+              e.tangentialPressure === Math.fround(-0.2), e.twist, e.pointerType, \
+              e.isPrimary, e.persistentDeviceId].join()",
+            "pointermove,true,true,true,12.25,34.5,2,3,true,1,true,true,7,10.5,20.5,true,true,95,pen,true,99",
+        ),
+        (
+            "[e instanceof PointerEvent, e instanceof MouseEvent, e instanceof UIEvent, e instanceof Event, \
+              Object.getPrototypeOf(e) === PointerEvent.prototype, \
+              Object.getPrototypeOf(PointerEvent.prototype) === MouseEvent.prototype].join()",
+            "true,true,true,true,true,true",
+        ),
+        // `initMouseEvent` replaces only the mouse payload and keeps `PointerEvent` identity.
+        (
+            "e.initMouseEvent('pointerup', false, true, window, 4, 1, 2, 55, 66, false, true, false, false, 1, null); \
+             [e instanceof PointerEvent, e.type, e.bubbles, e.clientX, e.clientY, e.altKey, e.shiftKey, \
+              e.detail, e.button, e.pointerId, e.pointerType, e.isPrimary, e.persistentDeviceId].join()",
+            "true,pointerup,false,55,66,true,false,4,1,7,pen,true,99",
+        ),
+        // Non-finite `float` (including binary32 overflow) and `double` throw `TypeError`.
+        (
+            "['NaN', 'Infinity', '-Infinity', '1e39'].every(v => { \
+               try { new PointerEvent('x', { pressure: Number(v) }); return false; } catch (err) { return err instanceof TypeError; } \
+             })",
+            "true",
+        ),
+        (
+            "['NaN', 'Infinity', '1e39'].every(v => { \
+               try { new PointerEvent('x', { tangentialPressure: Number(v) }); return false; } catch (err) { return err instanceof TypeError; } \
+             })",
+            "true",
+        ),
+        (
+            "['altitudeAngle', 'azimuthAngle', 'width', 'height'].every(k => \
+               [NaN, Infinity, -Infinity].every(v => { \
+                 try { new PointerEvent('x', { [k]: v }); return false; } catch (err) { return err instanceof TypeError; } \
+               }) \
+             )",
+            "true",
+        ),
+        // Brand check on `PointerEvent` getter against `MouseEvent`.
+        (
+            "var get = Object.getOwnPropertyDescriptor(PointerEvent.prototype, 'pointerId').get; \
+             (() => { try { get.call(new MouseEvent('m')); return 'no'; } catch (err) { return err instanceof TypeError; } })()",
+            "true",
+        ),
+        // `document.createEvent('PointerEvent')` throws `NotSupportedError` per spec.
+        (
+            "(() => { try { document.createEvent('PointerEvent'); return 'no'; } catch (err) { return err.name; } })()",
+            "NotSupportedError",
+        ),
+        ("navigator.maxTouchPoints", "0"),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(env.eval(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn pointer_event_angle_conversions_match_spec() {
+    let mut env = Env::window("about:blank");
+    assert_eq!(
+        env.eval(
+            "const PI = Math.PI; \
+             const tiltCases = [ \
+               [0, 0, 0, PI / 2], [0, 90, PI / 2, 0], [0, -90, 3 * PI / 2, 0], \
+               [90, 0, 0, 0], [90, 90, 0, 0], [90, -90, 0, 0], \
+               [-90, 0, PI, 0], [-90, 90, 0, 0], [-90, -90, 0, 0], \
+               [0, 45, PI / 2, PI / 4], [0, -45, 3 * PI / 2, PI / 4], \
+               [45, 0, 0, PI / 4], [-45, 0, PI, PI / 4], \
+             ]; \
+             const tiltOk = tiltCases.every(([tx, ty, az, al]) => { \
+               const e = new PointerEvent('pointermove', { tiltX: tx, tiltY: ty }); \
+               return e.azimuthAngle === az && e.altitudeAngle === al; \
+             }); \
+             const q1 = new PointerEvent('pointermove', { tiltX: 30, tiltY: 45 }); \
+             const q3 = new PointerEvent('pointermove', { tiltX: -30, tiltY: -45 }); \
+             const tan30 = Math.tan(30 * PI / 180); \
+             const expectedAlt = Math.atan(1 / Math.sqrt(tan30 * tan30 + 1)); \
+             const expectedAz1 = Math.atan2(1, tan30); \
+             const expectedAz3 = Math.atan2(-1, -tan30) + 2 * PI; \
+             const diagOk = Math.abs(q1.altitudeAngle - expectedAlt) < 1e-12 \
+               && Math.abs(q1.azimuthAngle - expectedAz1) < 1e-12 \
+               && Math.abs(q3.altitudeAngle - expectedAlt) < 1e-12 \
+               && Math.abs(q3.azimuthAngle - expectedAz3) < 1e-12; \
+             const angleCases = [ \
+               [0, 0, 90, 0], [2 * PI, 0, 90, 0], [PI / 2, 0, 0, 90], [PI, 0, -90, 0], \
+               [3 * PI / 2, 0, 0, -90], [PI / 4, 0, 90, 90], [3 * PI / 4, 0, -90, 90], \
+               [5 * PI / 4, 0, -90, -90], [7 * PI / 4, 0, 90, -90], [-1, 0, 0, 0], \
+               [0, PI / 4, 45, 0], [0, PI / 2, 0, 0], [PI / 2, PI / 4, 0, 45], \
+               [PI, PI / 4, -45, 0], [3 * PI / 2, PI / 4, 0, -45], [PI / 4, PI / 4, 35, 35], \
+               [PI / 4, PI / 2, 0, 0], \
+             ]; \
+             const angleOk = angleCases.every(([az, al, tx, ty]) => { \
+               const e = new PointerEvent('pointermove', { azimuthAngle: az, altitudeAngle: al }); \
+               return e.tiltX === tx && e.tiltY === ty; \
+             }); \
+             const singleTx = new PointerEvent('pointermove', { tiltX: 45 }); \
+             const singleTy = new PointerEvent('pointermove', { tiltY: 45 }); \
+             const singleAz = new PointerEvent('pointermove', { azimuthAngle: PI / 4 }); \
+             const singleAl = new PointerEvent('pointermove', { altitudeAngle: PI / 4 }); \
+             const singleOk = singleTx.tiltY === 0 && singleTx.altitudeAngle === PI / 4 && singleTx.azimuthAngle === 0 \
+               && singleTy.tiltX === 0 && singleTy.altitudeAngle === PI / 4 && singleTy.azimuthAngle === PI / 2 \
+               && singleAz.altitudeAngle === PI / 2 && singleAz.tiltX === 0 && singleAz.tiltY === 0 \
+               && singleAl.azimuthAngle === 0 && singleAl.tiltX === 45 && singleAl.tiltY === 0; \
+             const mixed = new PointerEvent('pointermove', { tiltX: 45, azimuthAngle: PI / 4 }); \
+             const mixed2 = new PointerEvent('pointermove', { tiltY: 30, altitudeAngle: PI / 4 }); \
+             const mixedOk = mixed.tiltX === 45 && mixed.tiltY === 0 && mixed.azimuthAngle === PI / 4 && mixed.altitudeAngle === PI / 2 \
+               && mixed2.tiltX === 0 && mixed2.tiltY === 30 && mixed2.azimuthAngle === 0 && mixed2.altitudeAngle === PI / 4; \
+             [tiltOk, diagOk, angleOk, singleOk, mixedOk].join()"
+        ),
+        "true,true,true,true,true"
+    );
+}
+
+#[test]
+fn pointer_event_lists_and_secure_context_gating() {
+    use dom_api::{EngineSettings, ScriptEngine};
+    use std::time::Instant;
+
+    let make = |secure: bool| {
+        let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+        let top = engine.top_frame();
+        let url = if secure {
+            "https://example.test/"
+        } else {
+            "http://example.test/"
+        };
+        engine
+            .create_sandboxed_window(
+                top,
+                url,
+                Instant::now(),
+                dom_api::SandboxFlags::NONE,
+                false,
+                secure,
+                true,
+                None,
+            )
+            .expect("a window");
+        crate::frames::run(&mut engine, "var log = [];");
+        engine
+    };
+
+    let mut insecure = make(false);
+    crate::frames::run(
+        &mut insecure,
+        "const p = new PointerEvent('pointermove', { \
+           coalescedEvents: [new PointerEvent('pointermove', { clientX: 1 })], \
+           predictedEvents: [new PointerEvent('pointermove', { clientX: 2 })], \
+         }); \
+         log.push('getCoalescedEvents' in p, 'getPredictedEvents' in p, p.getPredictedEvents()[0].clientX);",
+    );
+    assert_eq!(crate::frames::log(&mut insecure), "false / true / 2");
+
+    let mut secure = make(true);
+    crate::frames::run(
+        &mut secure,
+        "let c1 = new PointerEvent('pointermove', { clientX: 10, pointerId: 11 }); \
+         let c2 = new PointerEvent('pointermove', { clientX: 20, pointerId: 12 }); \
+         let pr = new PointerEvent('pointermove', { clientX: 30, pointerId: 13 }); \
+         const e = new PointerEvent('pointermove', { \
+           coalescedEvents: new Set([c1, c2]), \
+           predictedEvents: [pr], \
+         }); \
+         const a1 = e.getCoalescedEvents(); \
+         const a2 = e.getCoalescedEvents(); \
+         const sameBefore = a1 !== a2 && a1.length === 2 && a1[0] === c1 && a1[1] === c2 \
+           && e.getPredictedEvents().length === 1 && e.getPredictedEvents()[0] === pr; \
+         c1 = c2 = pr = null; \
+         gc(); \
+         const coalescedAfter = e.getCoalescedEvents(); \
+         const predictedAfter = e.getPredictedEvents(); \
+         const wrappedAsPointer = coalescedAfter.every(x => x instanceof PointerEvent) \
+           && predictedAfter.every(x => x instanceof PointerEvent); \
+         const after = coalescedAfter.map(x => x.clientX + '#' + x.pointerId).join(',') + ':' \
+           + predictedAfter.map(x => x.clientX + '#' + x.pointerId).join(','); \
+         const bad = [ \
+           () => new PointerEvent('x', { coalescedEvents: 42 }), \
+           () => new PointerEvent('x', { coalescedEvents: [{}] }), \
+           () => new PointerEvent('x', { coalescedEvents: [new MouseEvent('pointermove')] }), \
+           () => new PointerEvent('x', { predictedEvents: [new Event('pointermove')] }), \
+         ].every(fn => { try { fn(); return false; } catch (err) { return err instanceof TypeError; } }); \
+         log.push('getCoalescedEvents' in e, sameBefore, wrappedAsPointer, after, bad);",
+    );
+    assert_eq!(
+        crate::frames::log(&mut secure),
+        "true / true / true / 10#11,20#12:30#13 / true"
+    );
+}
+
+#[test]
+fn pointer_event_global_handlers_work_on_all_hosts() {
+    let mut env = Env::window("about:blank");
+    assert_eq!(
+        env.eval(
+            "const types = [ \
+               'gotpointercapture', 'lostpointercapture', 'pointercancel', 'pointerdown', \
+               'pointerenter', 'pointerleave', 'pointermove', 'pointerout', 'pointerover', 'pointerup' \
+             ]; \
+             const div = document.createElement('div'); \
+             const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); \
+             const hosts = [window, document, div, svg]; \
+             const idlOk = hosts.every(h => types.every(t => { \
+               const prop = 'on' + t; \
+               if (!(prop in h) || h[prop] !== null) return false; \
+               let seen = null; \
+               const fn = ev => { seen = ev.type; }; \
+               h[prop] = fn; \
+               const okSet = h[prop] === fn; \
+               h.dispatchEvent(new PointerEvent(t)); \
+               h[prop] = null; \
+               return okSet && seen === t && h[prop] === null; \
+             })); \
+             let attrFired = 0; \
+             window.__ptrAttr = () => { attrFired++; }; \
+             div.setAttribute('onpointerdown', '__ptrAttr()'); \
+             div.dispatchEvent(new PointerEvent('pointerdown')); \
+             [idlOk, attrFired].join()"
+        ),
+        "true,1"
+    );
+}
