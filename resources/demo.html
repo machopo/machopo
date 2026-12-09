@@ -967,6 +967,44 @@
         });
       })();
     </script>
+    <div class="script" id="backdrop-filter-demo">
+      <p>CSS <code>backdrop-filter</code> (including the <code>-webkit-backdrop-filter</code>
+         alias): scroll the striped card behind the frosted rounded panel or toggle the filter.</p>
+      <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+        <div style="position:relative;width:260px;height:116px;border-radius:10px;border:1px solid #cbd5e1">
+          <div id="bf-scroll" style="width:100%;height:100%;overflow:auto;border-radius:9px">
+            <div style="height:34px;padding:8px 10px;background:#e63946;color:#fff;font-weight:700">CORAL STRIPE</div>
+            <div style="height:34px;padding:8px 10px;background:#f4a261;color:#fff;font-weight:700">AMBER STRIPE</div>
+            <div style="height:34px;padding:8px 10px;background:#2a9d8f;color:#fff;font-weight:700">TEAL STRIPE</div>
+            <div style="height:34px;padding:8px 10px;background:#457b9d;color:#fff;font-weight:700">SLATE STRIPE</div>
+            <div style="height:34px;padding:8px 10px;background:#9b5de5;color:#fff;font-weight:700">VIOLET STRIPE</div>
+          </div>
+          <div id="bf-card" style="position:absolute;left:28px;top:24px;width:186px;height:68px;padding:10px 12px;border-radius:14px;background:rgba(255,255,255,0.26);border:1px solid rgba(255,255,255,0.8);color:#0f172a;font-weight:700;backdrop-filter:blur(8px) saturate(1.5);pointer-events:none">
+            Frosted panel
+          </div>
+        </div>
+        <div style="position:relative;width:140px;height:116px;border-radius:10px;background:linear-gradient(135deg,#0d9488 0 50%,#f97316 50% 100%)">
+          <div style="position:absolute;left:22px;top:24px;width:96px;height:68px;border-radius:12px;border:2px solid #fff;transform:rotate(-8deg);-webkit-backdrop-filter:invert(1) blur(2px)"></div>
+        </div>
+        <div>
+          <button id="bf-toggle" type="button">Toggle backdrop-filter</button>
+          <p id="bf-note">blur(8px) saturate(1.5)</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const card = document.getElementById("bf-card");
+        const note = document.getElementById("bf-note");
+        let on = true;
+        document.getElementById("bf-toggle").addEventListener("click", () => {
+          on = !on;
+          const value = on ? "blur(8px) saturate(1.5)" : "none";
+          card.style.backdropFilter = value;
+          note.textContent = value;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

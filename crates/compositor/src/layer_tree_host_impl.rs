@@ -2828,11 +2828,6 @@ impl Drawing<'_> {
             .as_ref()
             .map(|filter| filter_operations(filter, surface.scale))
             .unwrap_or_default();
-        let content = if content.is_empty() {
-            content
-        } else {
-            grow(content, filters_reach(&filters))
-        };
         let backdrop_filters = effect
             .backdrop_filter
             .as_ref()
@@ -2858,6 +2853,9 @@ impl Drawing<'_> {
                         .map(|r| SizeF::new(r.width * surface.scale.x, r.height * surface.scale.y)),
                 },
             });
+        // Union `backdrop_filter_bounds` before expanding by `filters_reach`
+        // because an element's own `filter` applies to the composite of its
+        // filtered backdrop and foreground.
         let content = match backdrop_filter_bounds {
             Some(bounds) if !bounds.rect.is_empty() => {
                 if content.is_empty() {
@@ -2867,6 +2865,11 @@ impl Drawing<'_> {
                 }
             }
             _ => content,
+        };
+        let content = if content.is_empty() {
+            content
+        } else {
+            grow(content, filters_reach(&filters))
         };
         let output_rect = pass_rect(content)?;
         // Its effect's own: Viz keeps its texture while frames have it.
@@ -6475,6 +6478,24 @@ mod tests {
             root.shared_quad_state_list[quad.shared_quad_state].opacity,
             0.5
         );
+    }
+
+    #[test]
+    fn backdrop_filter_with_own_filter_grows_output_past_bounds() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        let bounds = gfx::RRectF::from_rect(RectF::new(20.0, 20.0, 40.0, 30.0));
+        trees.effect.push(crate::EffectNode {
+            filter: Some(ImageFilter::Blur { sigma: 2.0 }),
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 5.0 }),
+            backdrop_filter_bounds: Some(bounds),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let frame = drawn(trees, vec![empty_layer_in(1, 1)]);
+        let pass = &frame.render_pass_list[0];
+        assert_eq!(pass.backdrop_filter_bounds, Some(bounds));
+        // Blur sigma 2 grows each side by 6 px around the 40x30 backdrop bounds.
+        assert_eq!(pass.output_rect, RectF::new(14.0, 14.0, 52.0, 42.0));
     }
 
     /// A filter's operations are numbers Viz takes: as many as it takes at

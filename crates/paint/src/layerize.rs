@@ -437,9 +437,7 @@ fn handed_effects(
                         handed[effect.0] = true;
                     }
                 }
-                if node.backdrop_filter.is_some()
-                    || (node.filter.is_some() && trees.effect[parent.0].backdrop_filter.is_some())
-                {
+                if node.backdrop_filter.is_some() {
                     handed[effect.0] = true;
                 }
                 if node.filter.is_some()
@@ -916,20 +914,37 @@ impl PendingLayer {
     /// remote frame's own (and so all around it), the one its sticky box is
     /// under, its container's overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
-        if let Some(canvas) = self.canvas {
-            return canvas.state.clip;
-        }
-        if let Some(remote_frame) = self.remote_frame {
-            return remote_frame.state.clip;
-        }
-        if let Some(sticky) = self.sticky {
-            return trees.transform[sticky.0]
+        let base = if let Some(canvas) = self.canvas {
+            canvas.state.clip
+        } else if let Some(remote_frame) = self.remote_frame {
+            remote_frame.state.clip
+        } else if let Some(sticky) = self.sticky {
+            trees.transform[sticky.0]
                 .sticky
                 .expect("a sticky box's translation")
-                .clip;
+                .clip
+        } else {
+            self.scroller
+                .map_or(ClipNodeId(0), |s| trees.scroll(s).overflow_clip)
+        };
+        // A non-root `backdrop-filter` box contains all absolute and fixed
+        // descendants, so none of its chunks can escape its `output_clip`.
+        // Keep that clip on the layer when non-composited ancestor clips (such
+        // as `overflow: hidden`) sit deeper than `base`, otherwise grouping
+        // widens the render surface clip back to `base` and leaks backdrop
+        // filtering past the ancestor clip.
+        let mut effect = self.effect;
+        while let Some(parent) = trees.effect[effect.0].parent {
+            let node = &trees.effect[effect.0];
+            if node.backdrop_filter.is_some() {
+                if base == ClipNodeId(0) || trees.clip_chain(node.output_clip).contains(&base) {
+                    return node.output_clip;
+                }
+                break;
+            }
+            effect = parent;
         }
-        self.scroller
-            .map_or(ClipNodeId(0), |s| trees.scroll(s).overflow_clip)
+        base
     }
 
     /// The layer's chunks as a display list in its own space, its origin at

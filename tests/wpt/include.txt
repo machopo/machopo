@@ -4496,16 +4496,64 @@ css/css-text-decor/text-underline-position-auto-001.html
 css/css-text-decor/text-underline-position-from-font-variable.html
 css/css-text-decor/text-underline-position-horizontal.html
 
-# `filter`'s functions and `isolation` (css/filter-effects, the isolation
-# tests of css/compositing): the tests that pass whole, and the parsing,
-# computed-value, inheritance and interpolation ones whose failures are what
-# machopo hasn't (`url()` and SVG's filters, `backdrop-filter`, `calc()` written
-# back as written, `sign()`, `add` and `accumulate`). Not those of what machopo
-# hasn't (SVG's `<filter>` and its primitives, `backdrop-filter`,
-# `mix-blend-mode`, 3D, a filter on an inline element or on the root
-# element's background, `filter()` images), nor those that pass only because
+# `filter` and `backdrop-filter` functions and `isolation` (css/filter-effects,
+# the isolation tests of css/compositing): the tests that pass whole, and the
+# parsing, computed-value, inheritance and interpolation ones whose failures
+# are what machopo hasn't (`url()` and SVG's filters, `calc()` written back as
+# written, `sign()`, `add` and `accumulate`). Not those of what machopo hasn't
+# (SVG's `<filter>` and its primitives, `backdrop-filter` on SVG elements or
+# non-atomic inline boxes, `mix-blend-mode`, `will-change`, `zoom`,
+# `corner-shape`, `view-transition-name`, `popover`, 3D, a filter on an inline
+# element or on the root element's background, `filter()` images), not
+# `backdrop-filter` tests isolated by a synthetic rounded-corner render
+# surface, blurred through `simulate-backdrop-blur.js` (whose mirrored ref
+# tiles sit under a clipped single-layer `filter`), or sensitive to multi-level
+# blur decimation drift at extreme radii, nor those that pass only because
 # machopo has neither (a `url()` that filters nothing).
 css/compositing/isolation/isolation-establishes-stacking-context.html
+css/filter-effects/backdrop-filter-basic-opacity-2.html
+css/filter-effects/backdrop-filter-basic-opacity.html
+css/filter-effects/backdrop-filter-basic.html
+css/filter-effects/backdrop-filter-border-radius-change.html
+css/filter-effects/backdrop-filter-box-shadow.html
+css/filter-effects/backdrop-filter-clip-rect-2.html
+css/filter-effects/backdrop-filter-clip-rect.html
+css/filter-effects/backdrop-filter-clip-rounded-clip.html
+css/filter-effects/backdrop-filter-clipped.html
+css/filter-effects/backdrop-filter-edge-behavior.html
+css/filter-effects/backdrop-filter-edge-clipping.html
+css/filter-effects/backdrop-filter-edge-pixels.html
+css/filter-effects/backdrop-filter-fixed-clip.html
+css/filter-effects/backdrop-filter-image-size-filter-size-mismatch.html
+css/filter-effects/backdrop-filter-important.html
+css/filter-effects/backdrop-filter-in-transform-clip-surface.html
+css/filter-effects/backdrop-filter-invalid.html
+css/filter-effects/backdrop-filter-isolation-fixed.html
+css/filter-effects/backdrop-filter-isolation-isolate.html
+css/filter-effects/backdrop-filter-opacity-rounded-clip.html
+css/filter-effects/backdrop-filter-paint-order.html
+css/filter-effects/backdrop-filter-plus-filter-2.html
+css/filter-effects/backdrop-filter-plus-filter.html
+css/filter-effects/backdrop-filter-plus-opacity.html
+css/filter-effects/backdrop-filter-root-element.html
+css/filter-effects/backdrop-filter-scale-transform.html
+css/filter-effects/backdrop-filter-svg-background-image-blur.html
+css/filter-effects/backdrop-filter-transform.html
+css/filter-effects/backdrop-filter-update.html
+css/filter-effects/backdrop-filter-with-background-clip-content-box.html
+css/filter-effects/backdrop-filter-with-background-clip-padding-box.html
+css/filter-effects/backdrop-filter-zero-size.html
+css/filter-effects/backdrop-filters-blur-large.html
+css/filter-effects/backdrop-filters-brightness.html
+css/filter-effects/backdrop-filters-contrast.html
+css/filter-effects/backdrop-filters-grayscale-001.html
+css/filter-effects/backdrop-filters-grayscale-002.html
+css/filter-effects/backdrop-filters-grayscale-003.html
+css/filter-effects/backdrop-filters-hue-rotate.html
+css/filter-effects/backdrop-filters-invert.html
+css/filter-effects/backdrop-filters-opacity.html
+css/filter-effects/backdrop-filters-saturate.html
+css/filter-effects/backdrop-filters-sepia.html
 css/filter-effects/background-image-blur-repaint.html
 css/filter-effects/blur-clip-stacking-context-001.html
 css/filter-effects/blur-clip-stacking-context-002.html
@@ -4520,6 +4568,18 @@ css/filter-effects/crashtests/filter-empty-element.html
 css/filter-effects/crashtests/filter-hw-sw-switch.html
 css/filter-effects/crashtests/kernelUnitLength-crash.html
 css/filter-effects/crashtests/multiple-references-id-crash-001.html
+css/filter-effects/css-backdrop-filter-transform-clip.html
+css/filter-effects/css-backdrop-filters-animation-blur.html
+css/filter-effects/css-backdrop-filters-animation-brightness.html
+css/filter-effects/css-backdrop-filters-animation-combined.html
+css/filter-effects/css-backdrop-filters-animation-contrast.html
+css/filter-effects/css-backdrop-filters-animation-drop-shadow.html
+css/filter-effects/css-backdrop-filters-animation-grayscale.html
+css/filter-effects/css-backdrop-filters-animation-hue-rotate.html
+css/filter-effects/css-backdrop-filters-animation-invert.html
+css/filter-effects/css-backdrop-filters-animation-opacity.html
+css/filter-effects/css-backdrop-filters-animation-saturate.html
+css/filter-effects/css-backdrop-filters-animation-sepia.html
 css/filter-effects/css-filters-animation-blur.html
 css/filter-effects/css-filters-animation-brightness.html
 css/filter-effects/css-filters-animation-combined-001.html
@@ -4579,10 +4639,14 @@ css/filter-effects/filters-test-brightness-003.html
 css/filter-effects/fixed-pos-filter-clip-001.html
 css/filter-effects/fixed-pos-filter-clip-002.html
 css/filter-effects/inheritance.html
+css/filter-effects/parsing/backdrop-filter-computed.html
+css/filter-effects/parsing/backdrop-filter-parsing-invalid.html
+css/filter-effects/parsing/backdrop-filter-parsing-valid.html
 css/filter-effects/parsing/filter-computed.html
 css/filter-effects/parsing/filter-parsing-invalid.html
 css/filter-effects/parsing/filter-parsing-valid.html
 css/filter-effects/remove-filter-repaint.html
+css/filter-effects/repaint-added-backdrop-filter.html
 css/filter-effects/root-element-with-opacity-filter-001.html
 css/filter-effects/svg-shorthand-drop-shadow-001.html
 css/filter-effects/svg-shorthand-hue-rotate-001.html

@@ -478,9 +478,6 @@ pub(crate) enum NodeRole {
     StickyTranslation,
     Transform,
     Effect,
-    /// Inner foreground `filter` node when a box carries both `backdrop-filter`
-    /// and `filter`, keeping `filter` scoped to the box's own content.
-    Filter,
     /// Hidden by layout.
     Hidden,
     /// `clip` and `clip-path` (Blink's `CssClip`, `ClipPathClip`): a

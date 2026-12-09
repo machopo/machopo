@@ -1,0 +1,21 @@
+# CSS `backdrop-filter`: a frosted rounded card over a scrollable striped layer
+# updates as the container scrolls and toggles cleanly to `none`; an empty
+# transparent box still filters; a rotated rounded box clips its backdrop
+# without growing for an overflowing child badge; `opacity: 0.5` modulates
+# backdrop and foreground as one group; same-element `filter` runs over the
+# composited result; and `clip-path: inset(0)` isolates a Backdrop Root while
+# `isolation: isolate` does not. Visual appearance is checked in screenshots.
+window size=800x600
+navigate pages/backdrop-filter.html
+wait-loaded
+screenshot initial
+capture before-scroll
+wheel #scroller 0 90
+wait-text #status "on 90"
+expect-differs before-scroll #scroller-wrap
+screenshot scrolled
+capture before-toggle
+click #toggle
+wait-text #status "off 90"
+expect-differs before-toggle #scroller-wrap
+screenshot toggled-off

@@ -1318,57 +1318,27 @@ impl PrePaint {
             }
         }
         // Its opacity, `backdrop-filter`, `filter`, and Backdrop Root boundary
-        // (Filter Effects Level 2 §4.1). When both `backdrop-filter` and
-        // `filter` apply, `backdrop-filter` and `opacity` live on the outer
-        // node and `filter` on an inner node so `filter` affects only the
-        // element's own foreground.
+        // (Filter Effects Level 2 §4.1; `isolation: isolate` creates a stacking
+        // context but not a Backdrop Root). When both `backdrop-filter` and
+        // `filter` apply on the same box, both stay on one `EffectNode` so Viz
+        // applies `filter` after compositing the filtered backdrop and the
+        // box's foreground.
         let filter = filter::image_filter(style);
         let has_backdrop_filter = !style.rare.backdrop_filter.is_empty();
-        // A `visibility: hidden` box still establishes a Backdrop Root when
-        // `backdrop-filter` is non-`none`, but does not filter its backdrop
-        // even if a descendant overrides `visibility: visible`.
-        let backdrop_filter =
-            (style.is_visible() && fragment.size.width > 0.0 && fragment.size.height > 0.0)
-                .then(|| filter::backdrop_image_filter(style))
-                .flatten();
+        // The document root element has no backdrop behind its canvas, and a
+        // hidden or zero-area box still establishes a Backdrop Root when
+        // `backdrop-filter` is non-`none` without filtering its backdrop.
+        let backdrop_filter = (fragment.role != BoxRole::RootElement
+            && style.is_visible()
+            && fragment.size.width > 0.0
+            && fragment.size.height > 0.0)
+            .then(|| filter::backdrop_image_filter(style))
+            .flatten();
         let is_backdrop_root = style.opacity < 1.0
             || filter.is_some()
             || has_backdrop_filter
-            || style.rare.isolation == computed_style::Isolation::Isolate
             || fragment.clip_path.is_some();
-        if backdrop_filter.is_some() && filter.is_some() {
-            let bounds = border_rrect(fragment, offset, self.device_scale_factor);
-            let outer_state = PropertyTreeState {
-                effect: parent.effect,
-                ..local
-            };
-            let outer = self.effect_node(
-                key(NodeRole::Effect),
-                outer_state,
-                EffectSpec {
-                    opacity: style.opacity,
-                    filter: None,
-                    backdrop_filter,
-                    backdrop_filter_bounds: Some(bounds),
-                    is_backdrop_root: true,
-                },
-            );
-            let inner_state = PropertyTreeState {
-                effect: outer,
-                ..local
-            };
-            local.effect = self.effect_node(
-                key(NodeRole::Filter),
-                inner_state,
-                EffectSpec {
-                    opacity: 1.0,
-                    filter,
-                    backdrop_filter: None,
-                    backdrop_filter_bounds: None,
-                    is_backdrop_root: true,
-                },
-            );
-        } else if is_backdrop_root {
+        if is_backdrop_root {
             let bounds = backdrop_filter
                 .is_some()
                 .then(|| border_rrect(fragment, offset, self.device_scale_factor));
@@ -2562,7 +2532,8 @@ impl Painter<'_> {
         // `visibility: hidden`: laid out, not painted (its descendants
         // may be).
         if style.is_visible() {
-            if !style.rare.backdrop_filter.is_empty()
+            if fragment.role != BoxRole::RootElement
+                && !style.rare.backdrop_filter.is_empty()
                 && fragment.size.width > 0.0
                 && fragment.size.height > 0.0
             {

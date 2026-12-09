@@ -1913,9 +1913,9 @@ fn backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list()
 }
 
 #[test]
-fn backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter() {
+fn backdrop_filter_with_zero_size_root_or_visibility_hidden_emits_no_active_filter() {
     let p = paint_html(
-        "<style>html, body { margin: 0 }</style>
+        "<html style='backdrop-filter: blur(5px)'><body style='margin: 0'>
          <div id='zero' style='width: 0; height: 40px; backdrop-filter: blur(6px)'></div>
          <div id='hidden' style='width: 80px; height: 40px; visibility: hidden; backdrop-filter: blur(7px)'>
            <div id='child' style='width: 40px; height: 20px; visibility: visible; backdrop-filter: blur(2px)'></div>
@@ -1928,12 +1928,22 @@ fn backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter() 
             .all(|i| i.client != Some(p.ids["zero"])),
         "zero-area element emits no BackdropFilter placeholder"
     );
+    assert_eq!(
+        p.artifact
+            .items
+            .iter()
+            .filter(|i| i.kind == paint::DisplayItemKind::BackdropFilter)
+            .count(),
+        1,
+        "only the visible non-root non-empty child emits a BackdropFilter placeholder"
+    );
     assert!(
         p.pre.trees.effect.iter().all(|e| {
-            e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
+            e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 5.0 })
+                && e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
                 && e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 7.0 })
         }),
-        "zero-size and visibility: hidden boxes must not keep an active backdrop-filter"
+        "root, zero-size, and visibility: hidden boxes must not keep an active backdrop-filter"
     );
     let layers = layers_of(&p);
     let effects = paint::composited_effects(&p.pre.trees, &layers);
@@ -1947,43 +1957,51 @@ fn backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter() 
 }
 
 #[test]
-fn backdrop_filter_splits_inner_filter_and_keeps_outer_opacity() {
+fn backdrop_filter_shares_effect_node_with_own_filter_and_keeps_ancestor_clip() {
     let p = paint_html(
         "<style>html, body { margin: 0 }</style>
-         <div style='width: 100px; height: 60px; opacity: 0.5;
-              backdrop-filter: blur(6px); filter: sepia(1)'></div>",
+         <div style='width: 60px; height: 40px; overflow: hidden'>
+           <div style='width: 100px; height: 60px; opacity: 0.5;
+                backdrop-filter: blur(6px); filter: sepia(1)'></div>
+         </div>",
     );
     let layers = layers_of(&p);
     let layer = layers
         .iter()
-        .find(|layer| p.pre.trees.effect[layer.effect.0].filter.is_some())
-        .expect("inner foreground filter node is handed to compositor");
-    let inner = &p.pre.trees.effect[layer.effect.0];
-    assert_eq!(inner.opacity, 1.0);
-    assert!(inner.backdrop_filter.is_none());
-    let outer_id = inner.parent.expect("outer backdrop-filter node");
-    let outer = &p.pre.trees.effect[outer_id.0];
-    assert_eq!(outer.opacity, 0.5);
-    assert!(outer.filter.is_none());
+        .find(|layer| p.pre.trees.effect[layer.effect.0].backdrop_filter.is_some())
+        .expect("backdrop-filter node is handed to compositor");
+    let node = &p.pre.trees.effect[layer.effect.0];
+    assert_eq!(node.opacity, 0.5);
+    assert!(node.filter.is_some());
     assert_eq!(
-        outer.backdrop_filter,
+        node.backdrop_filter,
         Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
     );
+    assert_eq!(node.parent, Some(EffectNodeId(0)));
+    assert_ne!(
+        layer.clip(&p.pre.trees),
+        ClipNodeId(0),
+        "non-composited overflow: hidden ancestor clip must stay on the backdrop-filter layer"
+    );
+    assert_eq!(layer.clip(&p.pre.trees), node.output_clip);
 }
 
 #[test]
 fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
-    // Without a backdrop-filter descendant, none of the triggers promote, and
-    // a plain `isolation: isolate` wrapper emits no `SaveLayerAlpha` and does
-    // not split scrollers into a handed effect.
+    // Without a backdrop-filter descendant, none of the triggers promote; a
+    // plain `clip-path` wrapper emits no `SaveLayerAlpha(1.0)` and does not
+    // split scrollers into a handed effect; `isolation: isolate` is not a
+    // Backdrop Root (Filter Effects Level 2 §4.1).
     let plain = paint_html(
         "<style>html, body { margin: 0 }</style>
-         <div style='isolation: isolate'>
+         <div style='clip-path: inset(0px)'>
            <div style='height: 40px; overflow: auto'><div style='height: 120px; background: red'></div></div>
            <div style='height: 40px; overflow: auto'><div style='height: 120px; background: blue'></div></div>
          </div>
          <div style='opacity: 0.5; width: 40px; height: 40px; background: green'></div>
-         <div style='clip-path: inset(4px); width: 40px; height: 40px; background: yellow'></div>",
+         <div style='isolation: isolate'>
+           <div style='width: 40px; height: 40px; backdrop-filter: blur(4px)'></div>
+         </div>",
     );
     let plain_layers = layers_of(&plain);
     let plain_effects = paint::composited_effects(&plain.pre.trees, &plain_layers);
@@ -1992,11 +2010,14 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
             .iter()
             .flatten()
             .all(|e| !matches!(e, paint::CompositedEffect::BackdropRoot(_))),
-        "no BackdropRoot promotion without a backdrop-filter descendant: {plain_effects:?}"
+        "isolation: isolate and triggers without a backdrop-filter descendant must not promote: {plain_effects:?}"
     );
     assert!(
-        plain_layers.iter().all(|l| l.effect == EffectNodeId(0)),
-        "plain isolation wrapper must not force layers into a handed effect: {plain_layers:?}"
+        plain_layers
+            .iter()
+            .filter(|l| plain.pre.trees.effect[l.effect.0].backdrop_filter.is_none())
+            .all(|l| l.effect == EffectNodeId(0)),
+        "plain clip-path wrapper must not force unrelated layers into a handed effect: {plain_layers:?}"
     );
     let flat = paint::to_display_list(&plain.artifact, &plain.pre.trees);
     assert!(
@@ -2008,11 +2029,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
     );
 
     // Each non-filter Backdrop Root trigger promotes when wrapping a backdrop-filter.
-    for trigger in [
-        "isolation: isolate",
-        "opacity: 0.5",
-        "clip-path: inset(4px)",
-    ] {
+    for trigger in ["opacity: 0.5", "clip-path: inset(4px)"] {
         let p = paint_html(&format!(
             "<style>html, body {{ margin: 0 }}</style>
              <div style='{trigger}'>
@@ -2035,7 +2052,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
     // Nested triggers promote only the nearest Backdrop Root ancestor.
     let nested = paint_html(
         "<style>html, body { margin: 0 }</style>
-         <div style='isolation: isolate'>
+         <div style='clip-path: inset(2px)'>
            <div style='opacity: 0.5'>
              <div style='width: 50px; height: 50px; backdrop-filter: blur(4px)'></div>
            </div>

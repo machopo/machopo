@@ -1082,21 +1082,21 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_filter_maps_reasons_inner_filter_and_backdrop_root() {
+    fn backdrop_filter_maps_reasons_combined_filter_and_backdrop_root() {
         use compositor::RenderSurfaceReason;
         let (layers, trees) = compose(
             &mut PaintArtifactCompositor::default(),
             "<style>html, body { margin: 0 }</style>
-             <div style='isolation: isolate'>
+             <div style='clip-path: inset(2px)'>
                <div style='opacity: 0.6'>
                  <div style='width: 80px; height: 40px; border-radius: 8px;
                       opacity: 0.5; backdrop-filter: blur(4px); filter: sepia(1)'></div>
                </div>
              </div>",
         );
-        let [_, outer, mid, bf, inner] = &trees.effect[..] else {
+        let [_, outer, mid, bf] = &trees.effect[..] else {
             panic!(
-                "expected root, isolate, opacity BackdropRoot, backdrop-filter, inner filter: {:?}",
+                "expected root, clip-path effect, opacity BackdropRoot, combined backdrop-filter: {:?}",
                 trees.effect
             );
         };
@@ -1111,7 +1111,7 @@ mod tests {
             Some(RenderSurfaceReason::BackdropFilter)
         );
         assert_eq!(bf.opacity, 0.5);
-        assert!(bf.filter.is_none());
+        assert!(bf.filter.is_some());
         assert_eq!(
             bf.backdrop_filter,
             Some(compositor_paint::ImageFilter::Blur { sigma: 4.0 })
@@ -1123,18 +1123,10 @@ mod tests {
                 8.0,
             ))
         );
-        assert_eq!(inner.parent, Some(EffectNodeId(3)));
-        assert_eq!(
-            inner.render_surface_reason,
-            Some(RenderSurfaceReason::Filter)
-        );
-        assert_eq!(inner.opacity, 1.0);
-        assert!(inner.filter.is_some());
-        assert!(inner.backdrop_filter.is_none());
         assert!(
             layers
                 .iter()
-                .any(|l| l.properties.effect == EffectNodeId(4)
+                .any(|l| l.properties.effect == EffectNodeId(3)
                     && l.bounds == SizeF::new(0.0, 0.0)),
             "empty backdrop-filter element retains a zero-sized picture layer: {layers:?}"
         );

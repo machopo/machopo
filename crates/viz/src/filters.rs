@@ -20,7 +20,16 @@ use bytemuck::{Pod, Zeroable};
 use gfx::{Color, Size, Vector2dF};
 use protocol::viz::FilterOperation;
 use vello_common::filter::gaussian_blur::{DecimationAxes, GaussianBlur, decimation_levels};
-pub(crate) use vello_common::filter_effects::EdgeMode;
+use vello_common::filter_effects::EdgeMode as VelloEdgeMode;
+
+/// How filter sampling resolves texels outside the source texture's bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EdgeMode {
+    /// Out-of-bounds texels are transparent black (Skia's `kDecal`, CSS `filter`).
+    None,
+    /// Out-of-bounds texels reflect across `[0, size)` (Skia's `kMirror`, CSS `backdrop-filter`).
+    Mirror,
+}
 
 use crate::gpu_context::RENDER_PASS_FORMAT;
 use crate::rounded_corner::ROUNDED_CLIP_WGSL;
@@ -139,15 +148,18 @@ fn load_or_clear(at: vec2<i32>) -> vec4<f32> {
 }
 
 // The source bilinearly at `texel` (its texel (i, j) at (i, j)). When
-// `params.v[4].x != 0.0` (`EdgeMode::Duplicate`, used by backdrop filters),
-// coordinates past the edge clamp to the outermost texel so edge panels do
-// not bleed transparent dark fringes. Otherwise what is past the edges is
-// clear, as vello_cpu takes it (Skia's decal).
+// `params.v[4].x != 0.0` (`EdgeMode::Mirror`, used by backdrop filters),
+// coordinates reflect across `[0, size)` matching Skia's `kMirror` so edge
+// panels neither bleed dark fringes nor smear a 1px border across the blur.
+// Otherwise what is past the edges is clear, as vello_cpu takes it (Skia's decal).
 fn sample_at(texel: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(source));
     if params.v[4].x != 0.0 {
-        let clamped = clamp(texel, vec2<f32>(0.0), max(size - 1.0, vec2<f32>(0.0)));
-        return textureSampleLevel(source, linear_sampler, (clamped + 0.5) / size, 0.0);
+        let period = size * 2.0;
+        let p = abs(texel + 0.5);
+        let m = p - period * floor(p / period);
+        let uv = select(period - m, m, m <= size) / size;
+        return textureSampleLevel(source, linear_sampler, uv, 0.0);
     }
     if all(texel >= vec2<f32>(0.0)) && all(texel <= size - 1.0) {
         return textureSampleLevel(source, linear_sampler, (texel + 0.5) / size, 0.0);
@@ -602,7 +614,7 @@ impl FilterPipelines {
     /// `source` through `filters`, each a few passes recorded on `encoder`
     /// into textures from `textures`: the last of them (`source` itself if
     /// there are none). `edge_mode` selects decal (`EdgeMode::None`, CSS
-    /// `filter`) or clamp-to-edge (`EdgeMode::Duplicate`, CSS
+    /// `filter`) or mirror-repeat (`EdgeMode::Mirror`, CSS
     /// `backdrop-filter`). `None` where a pass's parameters had no buffer
     /// (the GPU out of memory: the frame's error scope has it).
     pub(crate) fn apply(
@@ -614,7 +626,7 @@ impl FilterPipelines {
         edge_mode: EdgeMode,
         textures: &mut FilterTextures,
     ) -> Option<UploadedResource> {
-        let edge_flag = if edge_mode == EdgeMode::Duplicate {
+        let edge_flag = if edge_mode == EdgeMode::Mirror {
             1.0
         } else {
             0.0
@@ -780,7 +792,7 @@ impl FilterPipelines {
         textures: &mut FilterTextures,
     ) -> Option<UploadedResource> {
         let edge = [
-            if edge_mode == EdgeMode::Duplicate {
+            if edge_mode == EdgeMode::Mirror {
                 1.0
             } else {
                 0.0
@@ -789,10 +801,14 @@ impl FilterPipelines {
             0.0,
             0.0,
         ];
+        let vello_edge = match edge_mode {
+            EdgeMode::None => VelloEdgeMode::None,
+            EdgeMode::Mirror => VelloEdgeMode::Duplicate,
+        };
         let plan = GaussianBlur::new(
             sigma.x.min(MAX_BLUR_SIGMA),
             sigma.y.min(MAX_BLUR_SIGMA),
-            edge_mode,
+            vello_edge,
         );
         let levels = decimation_levels(plan.n_decimations_x, plan.n_decimations_y);
         let axes_of = |axes: DecimationAxes| {
