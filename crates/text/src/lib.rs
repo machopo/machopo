@@ -16,6 +16,7 @@ pub mod analysis;
 pub mod font_families;
 pub mod font_service;
 pub mod fonts;
+pub mod ink;
 pub mod line;
 pub mod shape;
 
@@ -37,6 +38,7 @@ pub use fonts::{
     AHEM, FontContext, LATO, ScaledMetrics, SelectedFont, SystemFonts, font_has_usable_em,
     gfx_font_metrics, needs_synthetic_bold, scaled_metrics, selected_font_metrics,
 };
+pub use ink::{GlyphInk, InkBounds, StrikeInk};
 pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
 pub use shape::{
     Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, LineRoom, PlainCluster, PlainEnd,

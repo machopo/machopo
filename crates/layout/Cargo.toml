@@ -24,6 +24,8 @@ css.workspace = true
 dom.workspace = true
 gfx.workspace = true
 kurbo.workspace = true
+# The fonts of a text fragment's glyphs: nearly always one.
+smallvec.workspace = true
 svgtypes.workspace = true
 icu_segmenter.workspace = true
 taffy.workspace = true

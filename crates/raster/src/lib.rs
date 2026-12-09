@@ -26,7 +26,6 @@ use gfx::{Color, RectF, Size, Vector2dF};
 
 mod encode;
 mod image_decode;
-mod ink;
 mod vello_backend;
 
 #[cfg(test)]
@@ -34,8 +33,6 @@ mod playback_tests;
 
 /// Name of the raster backend, for logs.
 pub const BACKEND: &str = "vello";
-
-pub use ink::ink_bounds;
 
 /// What raster keeps between playbacks: fonts and decoded images. One per
 /// compositor (cc's `ImageDecodeCache`, which a `LayerTreeHostImpl` owns):

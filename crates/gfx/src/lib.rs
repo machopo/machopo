@@ -1263,6 +1263,22 @@ pub struct GlyphRun {
     pub variations: Arc<[FontVariation]>,
 }
 
+/// How much wider a glyph made bold is on each side, in px at `size`:
+/// Skia's fake bold, an outline wider by a 24th of the size at 9 px and a
+/// 32nd at 36 px, half on each side. Raster draws it so and text measures
+/// its ink so, which must agree.
+pub fn embolden_side(size: f32) -> f64 {
+    let t = ((size - 9.0) / (36.0 - 9.0)).clamp(0.0, 1.0);
+    let extra = size * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0));
+    f64::from(extra) * 0.5
+}
+
+/// The slant a run's `skew` (degrees) gives its glyphs, y down: as raster
+/// draws them and text measures their ink.
+pub fn slant(skew: f32) -> kurbo::Affine {
+    kurbo::Affine::skew(-f64::from(skew.to_radians().tan()), 0.0)
+}
+
 /// A font's lines, in px above the alphabetic baseline (below is
 /// negative but for the descents, which are below it): what a canvas's
 /// `textBaseline` and `TextMetrics` are measured with (Blink's
@@ -1555,6 +1571,18 @@ pub type Margins = [MarginLength; 4];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How much wider bold is goes by the size: a 24th of it up to 9 px,
+    /// a 32nd from 36 px, half on each side.
+    #[test]
+    fn bold_is_wider_by_the_size() {
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        close(embolden_side(6.0), 6.0 / 48.0);
+        close(embolden_side(9.0), 9.0 / 48.0);
+        close(embolden_side(36.0), 36.0 / 64.0);
+        close(embolden_side(72.0), 72.0 / 64.0);
+        close(embolden_side(22.5), 22.5 * (1.0 / 24.0 + 1.0 / 32.0) / 4.0);
+    }
 
     /// A pending snapshot's pixels are read once filled in, by another
     /// thread, which a waiter waits for; its size and id are known before.

@@ -785,7 +785,7 @@ fn text_knows_its_element() {
         })
     };
     let (div, link) = (find(names::local::DIV), find(names::local::A));
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     fn runs(fragment: &BoxFragment) -> Vec<Option<NodeId>> {
         fragment
             .lines

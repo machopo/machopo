@@ -2465,7 +2465,7 @@ fn a_bitmap_glyphs_ink_is_where_it_is_drawn() {
             skew,
             variations: Arc::new([]),
         };
-        let ink = crate::ink_bounds(std::slice::from_ref(&run));
+        let ink = text::GlyphInk::default().ink_bounds(std::slice::from_ref(&run));
         let drawn = drawn_bounds(&run);
         let ink = [ink.x, ink.y, ink.right(), ink.bottom()];
         let name = format!("{size} {skew}: {ink:?} {drawn:?}");
@@ -2529,7 +2529,7 @@ fn ink_bounds_are_where_glyphs_are_drawn() {
             (40.0, true, 14.0),
         ] {
             let run = lato(text, size, embolden, skew);
-            let ink = crate::ink_bounds(std::slice::from_ref(&run));
+            let ink = text::GlyphInk::default().ink_bounds(std::slice::from_ref(&run));
             let drawn = drawn_bounds(&run);
             let ink = [ink.x, ink.y, ink.right(), ink.bottom()];
             let name = format!("{text} {size} {embolden} {skew}: {ink:?} {drawn:?}");

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use computed_style::{BorderStyle, ComputedStyle, PseudoId, Sides};
 use gfx::NodeId;
 use gfx::{Color, FontData, ImageData, PointF, RectF, SizeF};
+use smallvec::SmallVec;
 
 use crate::svg::SvgFragment;
 
@@ -450,6 +451,76 @@ impl TextFragment {
         });
     }
 
+    /// Measures [`Self::ink`] with the ink of glyphs kept in `glyph_ink`
+    /// (Blink's `InkOverflow::ComputeTextInkOverflow`): each glyph
+    /// `text-overflow` doesn't hide where it is, in its font at the text's
+    /// size, with the text box. It goes over the glyphs as the line is
+    /// made (once, or twice for a font with glyphs not measured yet), and
+    /// keeps none of their places: paint and hit testing place them as
+    /// they draw or hit them.
+    pub(crate) fn measure_ink(&mut self, glyph_ink: &mut text::GlyphInk) {
+        self.ink = self.glyphs_ink(glyph_ink);
+    }
+
+    fn glyphs_ink(&self, glyph_ink: &mut text::GlyphInk) -> RectF {
+        let size = self.font_size();
+        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
+        self.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
+        let ends = fonts
+            .iter()
+            .skip(1)
+            .map(|&(_, start)| start)
+            .chain([usize::MAX]);
+        let mut ink = text::InkBounds::EMPTY;
+        for (&(font, start), end) in fonts.iter().zip(ends) {
+            let mut strike =
+                glyph_ink.strike(&font.font, size, font.embolden, font.skew, &font.variations);
+            // Each glyph's as kept, with nothing measured in the walk (see
+            // `StrikeInk::kept`); glyphs the strike hasn't measured yet
+            // (the first text in it) are measured as the walk is made
+            // again.
+            let glyphs = start..end;
+            let ink_of_font = self
+                .visible_glyphs_ink(glyphs.clone(), |id| strike.kept(id))
+                .or_else(|| self.visible_glyphs_ink(glyphs, |id| Some(strike.glyph(id))));
+            ink = ink.union(ink_of_font.unwrap_or(text::InkBounds::EMPTY));
+        }
+        let ink = ink.union(text::InkBounds {
+            left: self.visible_start,
+            top: -self.ascent(),
+            right: self.visible_start + self.visible_advance,
+            bottom: self.descent(),
+        });
+        RectF::new(
+            ink.left,
+            ink.top,
+            ink.right - ink.left,
+            ink.bottom - ink.top,
+        )
+    }
+
+    /// Where `glyphs` of those [`Self::for_each_visible_glyph`] gives put
+    /// ink from its start on its baseline, each glyph's ink from its origin
+    /// as `ink_of` gives it: `None` if it gives none for one.
+    fn visible_glyphs_ink(
+        &self,
+        glyphs: std::ops::Range<usize>,
+        mut ink_of: impl FnMut(u32) -> Option<text::InkBounds>,
+    ) -> Option<text::InkBounds> {
+        let (x, baseline) = (self.x, self.baseline);
+        let (mut ink, mut index, mut all) = (text::InkBounds::EMPTY, 0_usize, true);
+        self.for_each_visible_glyph(|id, at| {
+            if glyphs.contains(&index) {
+                match ink_of(id) {
+                    Some(glyph) => ink = ink.union(glyph.moved(at.x - x, at.y - baseline)),
+                    None => all = false,
+                }
+            }
+            index = index.saturating_add(1);
+        });
+        all.then_some(ink)
+    }
+
     /// The fonts the glyphs [`Self::for_each_visible_glyph`] gives are
     /// drawn in: `f` is given the font of each stretch of them in one
     /// font, in the order they are drawn, and which of them the stretch
@@ -659,6 +730,9 @@ impl PartialEq for TextFragment {
             visible_start,
             visible_advance,
             baseline,
+            // Made of its glyphs, their fonts and what hides them, and its
+            // metrics, all compared.
+            ink: _,
         } = self;
         let same_glyphs = match (glyphs, &other.glyphs) {
             (TextGlyphs::Shaped(a), TextGlyphs::Shaped(b)) => {
@@ -869,6 +943,14 @@ pub struct TextFragment {
     pub visible_start: f32,
     pub visible_advance: f32,
     pub baseline: f32,
+    /// Where it paints, from its start (`x`) on its baseline, y down: its
+    /// glyphs' ink, those `text-overflow` doesn't hide, and its text box
+    /// (`visible_start` for `visible_advance`, the ascent above the
+    /// baseline to the descent below) together (Blink's text item's
+    /// `SelfInkOverflowRect`). Measured once its line is made
+    /// (`Self::measure_ink`); by its own position, so it stays as it is
+    /// when the fragment is moved.
+    pub ink: RectF,
 }
 
 impl TextFragment {

@@ -148,9 +148,12 @@ pub fn text_ops(
     // left end is `left` scaled back.
     let scale = squeeze.map_or(1.0, |width| width / font_width);
     let origin = PointF::new(f32_from_f64(left / scale), baseline);
-    // As a page's text's: the ink may go past the font's lines and the
-    // advances by up to about the size; a stroke past that by as far as
-    // its joins reach.
+    // How far the ink may go past the font's lines and the advances: up
+    // to about the size, a stroke past that by as far as its joins reach.
+    // A guess, not the glyphs' ink as a page's text has it: nothing reads
+    // it (a canvas's ops are all drawn, and nothing is drawn again by
+    // where they are), and the guess keeps `fillText` from looking up each
+    // glyph's ink.
     let metrics = &shaped.metrics;
     let size = state.font.size;
     let mut bounds = RectF::new(

@@ -193,7 +193,7 @@ fn runs(view: &BoxFragment) -> Vec<Run> {
 
 fn laid_out(html: &str, text: TextContext) -> (Vec<Run>, TextContext) {
     let mut page = Page::build_with_text(html, text);
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let runs = runs(&view);
     (runs, page.text)
 }

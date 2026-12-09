@@ -463,7 +463,7 @@ pub fn svg_image_fragment(
         inline_lines: Default::default(),
         image: None,
         canvas: false,
-        svg: Some(Arc::new(source.lay_out(size))),
+        svg: Some(Arc::new(source.lay_out(size, &mut text.fonts.glyph_ink))),
         svg_image: None,
         object_rect: None,
         columns: Vec::new(),
@@ -596,8 +596,9 @@ pub struct SvgShape {
 }
 
 impl SvgSource {
-    /// The content laid out in a content box `size` big.
-    pub(crate) fn lay_out(&self, size: SizeF) -> SvgFragment {
+    /// The content laid out in a content box `size` big, its text's ink
+    /// measured with the glyphs' kept in `glyph_ink`.
+    pub(crate) fn lay_out(&self, size: SizeF, glyph_ink: &mut text::GlyphInk) -> SvgFragment {
         if self.viewport.disabled {
             return SvgFragment {
                 content_transform: Transform::IDENTITY,
@@ -610,7 +611,7 @@ impl SvgSource {
             children: self
                 .children
                 .iter()
-                .map(|child| child.lay_out(reference, None))
+                .map(|child| child.lay_out(reference, None, glyph_ink))
                 .collect(),
         }
     }
@@ -624,14 +625,15 @@ impl SourceNode {
         &self,
         viewport: SizeF,
         sized_by: Option<(Option<LengthPercentage>, Option<LengthPercentage>)>,
+        glyph_ink: &mut text::GlyphInk,
     ) -> SvgNode {
         let style = &self.style;
         let units = Units { viewport };
         let mut clip = None;
         let mut content_transform = Transform::IDENTITY;
         let kind = match &self.kind {
-            SourceKind::Group => SvgNodeKind::Container(self.lay_out_children(viewport)),
-            SourceKind::Hidden => SvgNodeKind::Hidden(self.lay_out_children(viewport)),
+            SourceKind::Group => SvgNodeKind::Container(self.lay_out_children(viewport, glyph_ink)),
+            SourceKind::Hidden => SvgNodeKind::Hidden(self.lay_out_children(viewport, glyph_ink)),
             // Placed at its `x` and `y`, after its own `transform`.
             SourceKind::Use(width, height) => {
                 content_transform = Transform::translate(
@@ -641,7 +643,7 @@ impl SourceNode {
                 SvgNodeKind::Container(
                     self.children
                         .iter()
-                        .map(|child| child.lay_out(viewport, Some((*width, *height))))
+                        .map(|child| child.lay_out(viewport, Some((*width, *height)), glyph_ink))
                         .collect(),
                 )
             }
@@ -676,11 +678,11 @@ impl SourceNode {
                 let children = if nested.disabled || rect.width <= 0.0 || rect.height <= 0.0 {
                     Vec::new()
                 } else {
-                    self.lay_out_children(nested.reference(rect.size()))
+                    self.lay_out_children(nested.reference(rect.size()), glyph_ink)
                 };
                 SvgNodeKind::Container(children)
             }
-            SourceKind::Text(text) => SvgNodeKind::Text(text.lay_out(viewport)),
+            SourceKind::Text(text) => SvgNodeKind::Text(text.lay_out(viewport, glyph_ink)),
             kind => {
                 let path = shape_path(kind, style, &units);
                 let bbox = match &path {
@@ -743,10 +745,10 @@ impl SourceNode {
         node
     }
 
-    fn lay_out_children(&self, viewport: SizeF) -> Vec<SvgNode> {
+    fn lay_out_children(&self, viewport: SizeF, glyph_ink: &mut text::GlyphInk) -> Vec<SvgNode> {
         self.children
             .iter()
-            .map(|child| child.lay_out(viewport, None))
+            .map(|child| child.lay_out(viewport, None, glyph_ink))
             .collect()
     }
 }
@@ -879,7 +881,8 @@ impl ClipSource {
             .shapes
             .iter()
             .filter_map(|shape| {
-                let node = shape.lay_out(units, None);
+                // Shapes only: no text's ink to measure.
+                let node = shape.lay_out(units, None, &mut text::GlyphInk::default());
                 let SvgNodeKind::Shape(laid) = &node.kind else {
                     return None;
                 };

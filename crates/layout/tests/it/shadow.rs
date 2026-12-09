@@ -39,7 +39,7 @@ fn page(html: &str, shadows: &[(&str, &str)]) -> Page {
 /// [`page`], laid out.
 fn lay_out(html: &str, shadows: &[(&str, &str)]) -> Laid {
     let mut page = page(html, shadows);
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let ids = page.ids();
     let Page {
         document,
@@ -279,7 +279,8 @@ fn counters_go_in_the_flat_trees_order() {
 #[test]
 fn text_in_a_contents_element_has_its_font() {
     let font_sizes = |html: &str, shadows: &[(&str, &str)]| {
-        let view = page(html, shadows).tree.layout(VIEWPORT);
+        let mut page = page(html, shadows);
+        let view = page.tree.layout(VIEWPORT, &mut page.text);
         fn sizes(fragment: &BoxFragment, out: &mut Vec<(f32, f32)>) {
             for line in &fragment.lines {
                 for run in &line.runs {

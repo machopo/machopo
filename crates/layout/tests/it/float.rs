@@ -334,9 +334,9 @@ fn floats_in_lines_are_placed_at_every_layout() {
          </div>"
     ));
     let tree = &mut page.tree;
-    tree.layout(SizeF::new(800.0, 600.0));
+    tree.layout(SizeF::new(800.0, 600.0), &mut page.text);
     // Another height only: the paragraph is laid out at the same width.
-    let view = tree.layout(SizeF::new(800.0, 500.0));
+    let view = tree.layout(SizeF::new(800.0, 500.0), &mut page.text);
     let html = &view.children[0].fragment;
     let body = &html.children[0].fragment;
     let outer = &body.children[0].fragment;

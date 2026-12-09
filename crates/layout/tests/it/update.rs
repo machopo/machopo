@@ -3019,7 +3019,7 @@ fn list_boxes_follow_their_size_and_options() {
 /// The border box of the element whose `id` is `id`, laid out.
 fn border_box(page: &mut Page, id: &str) -> gfx::RectF {
     let element = page.id(id);
-    let view = page.tree.layout(page.viewport);
+    let view = page.tree.layout(page.viewport, &mut page.text);
     layout::element_box(&view, &Default::default(), &Default::default(), element)
         .expect("a box")
         .border_box

@@ -1169,9 +1169,9 @@ pub fn hit_test_all(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) ->
 /// How far each element's paint reaches (Blink's ink overflow, its
 /// filters' included): its display items' visual rects, in the root space
 /// (the document's coordinates), cut by their clips and grown by the
-/// filters they are under; a run's glyphs by its text box (an SVG run's
-/// by its cells), not the room the visual rect leaves for them (as
-/// Blink's text fragments are hit).
+/// filters they are under. A run's text's is its glyphs' ink with its text
+/// box (an SVG run's with its cells), as Blink's occlusion test hits a
+/// text item (`ComputeTextBoundsRectForHitTest`: its ink overflow).
 /// What the occlusion test finds an element by besides its boxes: its
 /// shadows, its outline, its text's shadows.
 #[derive(Debug, Default)]
@@ -1200,22 +1200,12 @@ impl VisualOverflow {
                 let Some(client) = item.client else {
                     continue;
                 };
-                let glyphs = match (item.kind, glyph_size(&item.op)) {
-                    (crate::DisplayItemKind::Text, Some(size)) => crate::glyph_reach(size),
-                    (crate::DisplayItemKind::SvgText, Some(size)) => {
-                        let reach = crate::svg::svg_glyph_reach(size);
-                        (reach, reach)
-                    }
-                    _ => (0.0, 0.0),
-                };
-                let r = item.visual_rect;
-                let visual_rect = RectF::new(
-                    r.x + glyphs.0,
-                    r.y + glyphs.1,
-                    r.width - 2.0 * glyphs.0,
-                    r.height - 2.0 * glyphs.1,
-                );
-                let mut rect = bounds(&in_document(pre, &to_root, state.transform, visual_rect));
+                let mut rect = bounds(&in_document(
+                    pre,
+                    &to_root,
+                    state.transform,
+                    item.visual_rect,
+                ));
                 if let Some(clip) = clip {
                     rect = rect.intersect(&clip);
                 }
@@ -1280,16 +1270,6 @@ pub(crate) fn occluded(
     .stacking_context(layout_view, None);
     hit.and_then(|hit| hit.node)
         .is_some_and(|node| !contains(target, node))
-}
-
-/// The size of the glyphs `op` draws, if it draws a run's (cut to one side
-/// of a selection, or not).
-fn glyph_size(op: &compositor_paint::PaintOp) -> Option<f32> {
-    match op {
-        compositor_paint::PaintOp::DrawGlyphs { size, .. } => Some(*size),
-        compositor_paint::PaintOp::DrawClipped { op, .. } => glyph_size(op),
-        _ => None,
-    }
 }
 
 /// `effect` and the effects around it.

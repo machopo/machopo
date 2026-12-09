@@ -1047,6 +1047,42 @@ fn svg_text_runs_have_their_glyphs_and_their_element_s_font() {
     );
 }
 
+/// An SVG run's ink is its glyphs', each turned about its origin as it
+/// is, with its cells: an oblique glyph turned a quarter leans down past
+/// its cell. Ahem's square at 10px is 8px above its baseline and 2 below,
+/// and leans across by `lean` for each px above; its `p` is the part
+/// below, whose cell is the whole square.
+#[test]
+fn svg_text_runs_ink_is_their_glyphs_turned() {
+    let laid = lay_out(&format!(
+        "{AHEM}<svg id=svg width=200 height=100>\
+         <text id=t x=10 y=50 rotate=90 style='font-style: italic'>X</text>\
+         <text id=p x=10 y=80>p</text></svg>"
+    ));
+    let SvgNodeKind::Text(text) = laid.svg_node("svg", "t").kind else {
+        panic!("#t isn't text");
+    };
+    let run = &text.runs[0];
+    let lean = run.skew.to_radians().tan();
+    assert!(lean > 0.0, "oblique");
+    // Turned, its top is to the right, 2px of it left of its origin, and
+    // what was right of its origin is below it, leaning down at the top.
+    let want = RectF::new(8.0, 50.0 - 2.0 * lean, 10.0, 10.0 + 10.0 * lean);
+    let ink = run.ink;
+    for (got, want) in [
+        (ink.x, want.x),
+        (ink.y, want.y),
+        (ink.right(), want.right()),
+        (ink.bottom(), want.bottom()),
+    ] {
+        assert!((got - want).abs() < 1e-3, "{ink:?} isn't {want:?}");
+    }
+    let SvgNodeKind::Text(text) = laid.svg_node("svg", "p").kind else {
+        panic!("#p isn't text");
+    };
+    assert_eq!(text.runs[0].ink, RectF::new(10.0, 72.0, 10.0, 10.0));
+}
+
 /// A `<use>`'s copy of a `<text>`: its characters, styled as copied, all
 /// found as the `<use>`.
 #[test]
@@ -1191,7 +1227,7 @@ fn the_svg_queries() {
         <defs><rect id=r width=10 height=10 /></defs><use id=u href='#r' x=7 y=8 />\
         <rect id=line width=10 height=0 /></svg>";
     let mut page = Page::build(html);
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let Page { dom, token, .. } = &page;
     dom.read(|cx| {
         let document = page.document.get(cx.gc);
@@ -1241,7 +1277,7 @@ fn the_pages_scroll_and_svg_geometry() {
         <svg style='position: fixed; top: 50px' width=20 height=20><rect id=f width=5 height=5 /></svg>\
         <svg width=20 height=20><rect id=n width=5 height=5 /></svg>";
     let mut page = Page::build(html);
-    let view = page.tree.layout(VIEWPORT);
+    let view = page.tree.layout(VIEWPORT, &mut page.text);
     let Page { dom, token, .. } = &page;
     dom.read(|cx| {
         let document = page.document.get(cx.gc);

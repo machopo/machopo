@@ -30,3 +30,5 @@ skrifa.workspace = true
 
 [dev-dependencies]
 fdeflate.workspace = true
+# Glyphs' ink as text measures it, checked against what is drawn.
+text.workspace = true

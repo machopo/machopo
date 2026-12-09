@@ -156,12 +156,12 @@ fn text_that_changed_is_rastered_again_where_it_is() {
         page("<div style='font: 20px/1 Ahem'>Ab</div><div style='font: 20px/1 Ahem'>Cd</div>");
     let new =
         page("<div style='font: 20px/1 Ahem'>Ab</div><div style='font: 20px/1 Ahem'>Ce</div>");
-    // The second box's text, at 50 (each box is 50 high), whose bounds
-    // reach half a font size past its line: 40 to 80.
+    // The second box's text, at 50 (each box is 50 high): its glyphs'
+    // ink, which an Ahem glyph's em box is, 50 to 70.
     let rect = invalidated(&old, &new).expect("rastered again");
     assert_eq!(
         (rect.y, rect.bottom()),
-        (40.0, 80.0),
+        (50.0, 70.0),
         "only the second box's"
     );
 }
@@ -194,10 +194,9 @@ fn only_the_line_that_changed_is_rastered_again() {
             "<div style='width: 40px; font: 20px/1 Ahem'>{words}</div>"
         ))
     };
-    // Two lines: 0 to 20 and 20 to 40; the second's bounds reach half a
-    // font size past it, 10 to 50.
+    // Two lines: 0 to 20 and 20 to 40, which Ahem's glyphs' ink fills.
     let rect = invalidated(&text("XX XX"), &text("XX XY")).expect("rastered again");
-    assert_eq!((rect.y, rect.bottom()), (10.0, 50.0), "{rect:?}");
+    assert_eq!((rect.y, rect.bottom()), (20.0, 40.0), "{rect:?}");
 }
 
 /// Under a transform that isn't a translation, anti-aliasing reaches a

@@ -1923,7 +1923,7 @@ impl<'a> Player<'a> {
         if !positions.iter().any(near) || !self.set_flags(flags) {
             return;
         }
-        let slant = crate::ink::slant(skew);
+        let slant = gfx::slant(skew);
         let (font, bitmaps) = self.cache.font(font);
         self.cpu_only.bitmap_glyphs |= bitmaps;
         let coords = normalized_coords(&font, variations);
@@ -2026,9 +2026,9 @@ fn glyph_run<'a>(
         run = run.glyph_transform(transform);
     }
     if embolden {
-        // With `FontEmbolden`'s own joins, which `ink_bounds` measures
-        // with too.
-        let side = crate::ink::embolden_side(size);
+        // With `FontEmbolden`'s own joins, which text measures glyphs'
+        // ink with too.
+        let side = gfx::embolden_side(size);
         run = run.font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(side, side)));
     }
     run

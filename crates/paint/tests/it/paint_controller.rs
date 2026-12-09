@@ -109,7 +109,7 @@ impl Page {
     fn set_child_frame(&mut self, id: &str, html: &str) -> Painted {
         let iframe = self.id(id);
         let (mut tree, document) = self.page.frame(html, |_, _| {});
-        let layout_view = tree.layout(SizeF::new(300.0, 150.0));
+        let layout_view = tree.layout(SizeF::new(300.0, 150.0), &mut self.page.text);
         let frame = paint::ChildFrame {
             document,
             viewport_scroll: gfx::PointF::new(0.0, 0.0),

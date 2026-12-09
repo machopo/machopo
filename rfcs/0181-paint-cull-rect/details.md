@@ -212,13 +212,38 @@ machopo 的 paint 階段照 slice 分（ms）：
 | Firefox | `LOOSE_INK_EXTENTS`：字型的框（advance × ascent 和 descent）和每個 glyph 的範圍取聯集。glyph 的範圍每個字型一份快取（`gfxGlyphExtents`），其中「ink 在字型的框裡」的 glyph 只存寬度；合成的斜體另外放寬 | reflow（`nsTextFrame::ReflowText` 的 `BreakAndMeasureText`） | `text-rendering: optimizeSpeed`（不設 `TEXT_NEED_BOUNDING_BOX`）、又不是網頁字型、又沒有 detailed glyph 時只用字型的框 |
 
 - 三家預設都讀 glyph 真正的範圍，各有快取或省略的條件。沒有哪一家用字級的固定倍數，也沒有哪一家用字型自己報的 bounding box。
+- glyph 範圍的快取（2026-12-09 讀的）：
+  - Blink：`SimpleFontData` 一份，它的 key 是 `FontPlatformData`：字型（連同軸的值）、字級、合成的粗體、合成的斜體（`FontPlatformData::operator==`；建 `SkFont` 時 `setEmbolden`、`setSkewX`）。precise bounds 存在它上面（`PreciseBoundsForGlyph` 的 `glyph_to_precise_bounds_map_`），批次的 `BoundsForGlyphs` 問 Skia（`SkFontGetBoundsForGlyphs`；Skia 那一側的快取沒有讀）。
+  - WebKit（Skia 的那一版，`FontSkia.cpp`；Mac 的 CoreText 那一版沒有讀）：`Font` 一份 `m_glyphToBoundsMap`（`FontInlines.h` 的 `boundsForGlyph`），`Font` 建的時候帶字級、合成的粗體和斜體，範圍從 `SkFont::getBounds` 來。
+  - Firefox：`gfxFont`（它的 `gfxFontStyle` 有字級和 synthesis）每個 app units 的比例一份 `gfxGlyphExtents`（`GetOrCreateGlyphExtents`），SVG glyph 和 COLRv1 有自己的算法（`SetupGlyphExtents`）。合成的斜體不在快取裡：量完一整段之後才把框放寬（`gfxFont::Measure`）；合成的粗體是畫兩次錯開、advance 加寬（`PostShapingFixup`），快取的是原本的 glyph。
+- canvas 的 `fillText` 的範圍（2026-12-09 讀的）：
+  - Blink：每次畫都算 glyph 的範圍（`BaseRenderingContext2D::DrawTextInternal`：`ShapedText::ComputeGlyphBoundsForRange`，或 `PlainTextPainter::ComputeInlineSize` 帶出的 bounds），交給 `Canvas2DRecorderContext::Draw`：加上陰影之後整個在 clip 外就不記（`ComputeDirtyRect` 回 false），不然當 dirty rect（`WillDraw` → `DidDraw`；之後怎麼用沒有讀）。
+  - WebKit：從字型的 metrics 估，不讀 glyph（`drawTextUnchecked`：左右各放寬半個字型的高、上面加 line gap、高是行距，stroke 再放寬；註解說和 Windows GDI 的估法一樣）。沒有陰影時整個在 clip 外就不畫，不然當 dirty rect（`willUpdateContents`），也是 filter 的範圍。
+  - Firefox：要用的時候才算 glyph 的範圍（`TIGHT_INK_EXTENTS`）：有陰影或 filter 時當暫存的範圍（`NeedToCalculateBounds`），canvas 還沒有整個要重畫時給 fill 當重畫的範圍（`RedrawUser`）；stroke、陰影、filter 整個 canvas 重畫。
+  - machopo：`fillText` 的 op 範圍（字級的固定倍數）沒有人讀。canvas 記的 op 不帶 visual rect、畫的時候整份都畫（`DisplayItemList::push` 給 `None`），Vello 不看 `DrawGlyphs` 的 `bounds`，canvas 沒有 dirty rect，陰影和 filter 的 layer 不設範圍。
 - 省略時的假設都是「ink 在 ascent 和 descent 之間」，不另外放寬。
 - Skia 那一側 glyph bounds 的快取沒有讀。
+- 誰讀文字的 ink（2026-12-09 讀的）：Blink 的 occlusion test（`IntersectionObserver` 的可見判斷，`HitTestForOcclusion`）帶 `kHitTestVisualOverflow`，文字的 item 在這時照 `FragmentItem::ComputeTextBoundsRectForHitTest` 給 `SelfInkOverflowRect`（glyph 的 ink 加上 item 的框），一般的 hit test 才是 item 的框。
+- 放不放寬（2026-12-09 讀的）：`ComputeTextInkOverflow` 把 glyph 的範圍 `EnclosingRect` 到 LayoutUnit（1/64 px），不取整到像素（`ExpandEdgesToPixelBoundaries` 在盒子的那幾個函式裡）；SVG 的文字照 item 的 transform 映射之後才取整到像素（`SetSvgTextInkOverflow`）。raster invalidation 照 paint chunk 的 `RasterEffectOutset` 放寬半個或一個像素，只有 `LayoutBox` 有小數的 visual effect outset 時（`VisualRectOutsetForRasterEffects`）、`LayoutSVGShape` 有描邊時設，文字沒有。
+
+### 文字 fragment 的 ink：什麼時候算、怎麼存
+
+2026-12-09 讀的。
+
+| | 什麼時候算 | 怎麼算 | 怎麼存 |
+| --- | --- | --- | --- |
+| Blink | 文字的 item 在 layout 時重建、標成還沒算（`kNotSet`），layout 之後、pre-paint 之前算一次（`FragmentItem::RecalcInkOverflow`；註解：會改到 ink 的都會重新 layout） | 每個 glyph 的範圍合起來（`InkOverflow::ComputeTextInkOverflow`） | 沒超出文字的框就不存；超出的四邊各一個 `uint16_t`（1/64 px，最多約 1023 px），放在一個指標的大小裡；更大的另外配置（`ink_overflow.h` 的 `SmallRawValue`） |
+| WebKit | 建 inline item、量寬度時（`InlineItemsBuilder` 的 `nonWhitespaceContentWidth`，`GlyphOverflow::computeBounds`） | 上下超出多少（夾在 31 和 7 px，到頂的事後重算）；一行的頭尾另算左右（`glyphOverflowInInlineDirection`）；走簡單路徑、又不是網頁字型的文字不算 | 每個 display box 一個 `FloatRect m_inkOverflow`，另外各一個 `uint8_t` 存上下超出（`InlineDisplayBox.h`） |
+| Firefox | reflow 時每個 text frame 一次（`nsTextFrame::ReflowText`） | 字型的框和每個 glyph 的範圍取聯集（`LOOSE_INK_EXTENTS`） | 四邊各一個 `uint8_t`（app unit，最多 254，約 4 CSS px）直接放在 frame 裡，更大的另外配置（`nsIFrame.h` 的 `InkOverflowDeltas`） |
+
+大小：machopo 的 `TextFragment` 144 bytes（2026-12-09 量的，`size_of`；`LineFragment` 160、`BoxFragment` 344），其中 glyph 的那一段（`TextGlyphs`）40、cluster 的快取（`OnceLock`）、`text-overflow` 的欄位、來源的範圍各十幾到二十幾 bytes。Blink 的 `FragmentItem` 照欄位算是 56 到 72 bytes（`SameSizeAsFragmentItem`：兩個 Oilpan 指標加上文字的起訖、矩形、8 bytes 的 `InkOverflow`、一個指標、兩個 `wtf_size_t`、旗標；多少看 Oilpan 的指標有沒有壓縮），少用的放在 `rare_data` 另外配置。所以 8 bytes 的 ink 在 Blink 是一成多，16 bytes 的矩形在 machopo 是一成。
 
 ### machopo 現在
 
-- 每個 display item 已經有 `visual_rect`，raster 的 invalidation、layer 的範圍、hit test 都用它。文字的是文字的框（advance × ascent 和 descent）左右各放寬一個字級、上下各半個（`paint` 的 `glyph_reach`）：glyph 畫到這之外的，現在就可能被 layer 的範圍切掉或沒有重畫。
-- 讀 glyph 外框的碼在 `raster`（canvas 的 `measureText` 用），每次把外框畫一遍，沒有快取；`text` 和 `layout` 拿不到。
+- 每個 display item 已經有 `visual_rect`，raster 的 invalidation、layer 的範圍、hit test 都用它。文字的原本是文字的框（advance × ascent 和 descent）左右各放寬一個字級、上下各半個（`paint` 的 `glyph_reach`）：glyph 畫到這之外的，可能被 layer 的範圍切掉或沒有重畫。第 1 段換成 fragment 的 ink。
+- 讀 glyph 外框的碼原本在 `raster`（canvas 的 `measureText` 用），每次把外框畫一遍，沒有快取，`text` 和 `layout` 拿不到；第 1 段搬到 `text`（`GlyphInk`）。
+- canvas 的 `fillText` 的 op 範圍也是字級的固定倍數（`canvas` 的 `text_ops`：左右一個字級、上下半個）。
+- `TextFragment` 的 glyph 是段落的 shaped text 的一段（`TextGlyphs::Shaped`），建 fragment 時原本不走 glyph，paint 畫的時候才排出位置；第 1 段起每一行做完時走一次量 ink（不留下位置）。
 - 只影響 paint 的 style 改變也重建那個盒子的 fragment（`mark_needs_fragment`），所以建 fragment 時算的範圍不會過期，不需要 Blink 那樣另外一趟。
 - scrollable overflow 已經照同樣的方式存在 fragment 上（`reach`，`Reach::of_box`）。
 
@@ -251,4 +276,4 @@ machopo 的 paint 階段照 slice 分（ms）：
 - Chromium：`cull_rect.cc`、`cull_rect_updater.cc`、`paint_layer_painter.cc`、`paint_layer.cc`、`paint_controller.cc`、`local_frame_view.cc`（<https://chromium.googlesource.com/chromium/src>）。
 - Firefox：`ScrollContainerFrame.cpp`（<https://github.com/mozilla-firefox/firefox>）。
 - WebKit：`RenderLayer.cpp`（<https://github.com/WebKit/WebKit>）。
-- 盒子和文字的 ink 範圍：Blink 的 `core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。
+- 盒子和文字的 ink 範圍：Blink 的 `platform/fonts/simple_font_data.cc`、`platform/fonts/font_platform_data.{h,cc}`、`core/layout/inline/fragment_item.{h,cc}`、WebKit 的 `platform/graphics/Font.h`、`FontInlines.h`、`skia/FontSkia.cpp`、`layout/formattingContexts/inline/display/InlineDisplayBox.h`、Firefox 的 `layout/generic/nsIFrame.h`、`dom/canvas/CanvasRenderingContext2D.{h,cpp}`、WebKit 的 `html/canvas/CanvasRenderingContext2DBase.cpp`、Blink 的 `modules/canvas/canvas2d/base_rendering_context_2d.{h,cc}`、`canvas_2d_recorder_context.h`、`core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。

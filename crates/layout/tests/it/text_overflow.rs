@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gfx::{NodeId, PointF};
+use gfx::{NodeId, PointF, RectF};
 use layout::{BoxFragment, LayoutUpdate};
 
 fn lay_out(html: &str) -> Arc<BoxFragment> {
@@ -220,6 +220,23 @@ fn visible(laid: &crate::page::Laid, id: &str, line: usize) -> Vec<(f32, f32, us
             )
         })
         .collect()
+}
+
+/// A cut run's ink is that of the glyphs it shows (an Ahem glyph's is its
+/// em box): its visible part's, not the whole run's, whichever end is cut.
+#[test]
+fn a_cut_runs_ink_is_what_it_shows() {
+    let laid = crate::page::lay_out(&format!(
+        "{AHEM}<div id=l class=e>XXXXXXXXXX</div><div id=r class=e dir=rtl>XXXXXXXX</div>"
+    ));
+    for id in ["l", "r"] {
+        let runs = &laid.fragment(id).lines[0].runs;
+        assert!(runs[0].advance > runs[0].visible_advance, "#{id} is cut");
+        for run in runs {
+            let shown = RectF::new(run.visible_start, -16.0, run.visible_advance, 20.0);
+            assert_eq!(run.ink, shown, "#{id}");
+        }
+    }
 }
 
 /// An `rtl` line overflows on its left, its end: it is cut there, from the
