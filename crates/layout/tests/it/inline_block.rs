@@ -370,3 +370,35 @@ fn atomic_inline_and_replaced_sizing_keywords() {
     assert_eq!(laid.rect("cv-max-min").size(), SizeF::new(80.0, 40.0));
     assert_eq!(laid.rect("cv-min-max").size(), SizeF::new(100.0, 50.0));
 }
+
+/// Replaced canvases honor `aspect-ratio` with `contain: size`, `box-sizing:
+/// border-box` (standalone `<ratio>` vs `auto <ratio>`), auto-auto intrinsic
+/// width transfer, degenerate fallback, and flex item measurement.
+#[test]
+fn aspect_ratio_replaced_elements_and_containment() {
+    let laid = lay_out(
+        "<body style='margin: 0'>
+           <canvas id=contain-hint width=250 height=100 style='contain: size; width: 100px; height: auto'></canvas>
+           <canvas id=contain-override width=200 height=100 style='contain: size; width: 100px; aspect-ratio: auto 1 / 1'></canvas>
+           <canvas id=contain-auto width=200 height=100 style='contain: size; width: 100px; aspect-ratio: auto'></canvas>
+           <canvas id=bb-ratio width=100 height=100 style='width: 100px; padding: 10px; box-sizing: border-box; aspect-ratio: 2 / 1'></canvas>
+           <canvas id=bb-auto width=100 height=100 style='width: 100px; padding: 10px; box-sizing: border-box; aspect-ratio: auto 2 / 1'></canvas>
+           <canvas id=auto-both width=50 height=25 style='aspect-ratio: 1'></canvas>
+           <canvas id=degen width=80 height=40 style='width: 120px; aspect-ratio: 0 / 1'></canvas>
+           <div style='display: flex'>
+             <canvas id=flex-cv width=100 height=100 style='width: 120px; aspect-ratio: 2 / 1'></canvas>
+           </div>
+         </body>",
+    );
+    assert_eq!(laid.rect("contain-hint").size(), SizeF::new(100.0, 40.0));
+    assert_eq!(
+        laid.rect("contain-override").size(),
+        SizeF::new(100.0, 100.0)
+    );
+    assert_eq!(laid.rect("contain-auto").size(), SizeF::new(100.0, 0.0));
+    assert_eq!(laid.rect("bb-ratio").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(laid.rect("bb-auto").size(), SizeF::new(100.0, 100.0));
+    assert_eq!(laid.rect("auto-both").size(), SizeF::new(50.0, 50.0));
+    assert_eq!(laid.rect("degen").size(), SizeF::new(120.0, 60.0));
+    assert_eq!(laid.rect("flex-cv").size(), SizeF::new(120.0, 60.0));
+}

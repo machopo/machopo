@@ -102,6 +102,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::TransformBox(v) => keyword(dest, transform_box_name(*v)),
         Value::ObjectFit(v) => keyword(dest, object_fit_name(*v)),
         Value::ObjectPosition(v) => v.to_css(dest),
+        Value::AspectRatio(v) => aspect_ratio_to_css(*v, dest),
         Value::BoxOrient(v) => keyword(dest, box_orient_name(*v)),
         Value::BoxDirection(v) => keyword(dest, box_direction_name(*v)),
         Value::BoxPack(v) => keyword(dest, box_pack_name(*v)),
@@ -1552,6 +1553,30 @@ pub(crate) fn scroll_behavior_name(value: computed_style::ScrollBehavior) -> &'s
         computed_style::ScrollBehavior::Auto => "auto",
         computed_style::ScrollBehavior::Smooth => "smooth",
     }
+}
+
+/// Serializes `aspect-ratio` with `auto` first and both sides of `<ratio>`
+/// written out (`w / h`), matching Blink and css-sizing 4.
+pub(crate) fn aspect_ratio_to_css(value: computed_style::AspectRatio, dest: &mut String) {
+    let write_part = |dest: &mut String, n: f32| {
+        if n.is_infinite() {
+            dest.push_str("calc(infinity)");
+        } else {
+            write_number(dest, f64::from(n));
+        }
+    };
+    let (prefix, w, h) = match value {
+        computed_style::AspectRatio::Auto => {
+            dest.push_str("auto");
+            return;
+        }
+        computed_style::AspectRatio::Ratio(w, h) => ("", w, h),
+        computed_style::AspectRatio::AutoAndRatio(w, h) => ("auto ", w, h),
+    };
+    dest.push_str(prefix);
+    write_part(dest, w);
+    dest.push_str(" / ");
+    write_part(dest, h);
 }
 
 pub(crate) fn empty_cells_name(value: computed_style::EmptyCells) -> &'static str {

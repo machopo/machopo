@@ -1352,4 +1352,40 @@ mod tests {
         assert_eq!(round_trip("flex-basis", "content"), "content");
         assert_eq!(round_trip("flex-basis", "none"), "");
     }
+
+    #[test]
+    fn aspect_ratio_parse_and_serialize_specified_values() {
+        let round_trip = |val: &str| {
+            let set = CssPropertyValueSet::parse(&format!("aspect-ratio: {val};"));
+            set.property_value("aspect-ratio")
+        };
+        assert_eq!(round_trip("auto"), "auto");
+        assert_eq!(round_trip("16"), "16 / 1");
+        assert_eq!(round_trip("16 / 9"), "16 / 9");
+        assert_eq!(round_trip("auto 16 / 9"), "auto 16 / 9");
+        assert_eq!(round_trip("16 auto"), "auto 16 / 1");
+        assert_eq!(round_trip("16 / 9 auto"), "auto 16 / 9");
+        assert_eq!(round_trip("0 / 9"), "0 / 9");
+        assert_eq!(round_trip("16 / 0"), "16 / 0");
+        assert_eq!(round_trip("0 / 0"), "0 / 0");
+        assert_eq!(round_trip("calc(16 / 2) / 9"), "8 / 9");
+        assert_eq!(round_trip("calc(-2) / 3"), "0 / 3");
+        // Overflowing numeric literals preserve `+infinity` (serialized as `calc(infinity)`).
+        assert_eq!(round_trip("1e40 / 2"), "calc(infinity) / 2");
+        assert_eq!(round_trip("2 / 1e40"), "2 / calc(infinity)");
+
+        for invalid in [
+            "-1",
+            "16 / -9",
+            "auto / 5",
+            "16 9",
+            "16px / 9px",
+            "16 /",
+            "auto 16 /",
+            "16 / auto",
+            "auto 1 / 1 auto",
+        ] {
+            assert_eq!(round_trip(invalid), "", "aspect-ratio: {invalid}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
 # RFC 0180：CSS Sizing（Intrinsic／`stretch` 關鍵字、`aspect-ratio` 與 `contain-intrinsic-size`）
 
 - 開始日期：2026-12-09
-- 狀態：🚧 已排程：2026-12-09
+- 狀態：🚧 進行中：2026-12-09
 - 細節：無
 - 進度：`progress.md`
 
@@ -141,7 +141,7 @@
 - `LonghandId::AspectRatio`（非繼承，存於 `RareNonInherited`，不膨脹 `ComputedStyle`），語法 `auto || <ratio>`（`<ratio> = <number [0,∞]> [ / <number [0,∞]> ]?`，退化比例 `0 / x`、`x / 0`、`0 / 0` 保留於 specified／computed value 且 layout 視為無 preferred aspect ratio）。
 - 動畫插值：兩端皆為非退化 `<ratio>`（且同有或同無 `auto`）時依 CSS Values 4 在對數空間（`exp(lerp(ln(a), ln(b), p))`）插值；其餘走離散／`allow-discrete`。
 - HTML presentational hint（[crates/style_resolver/src/hints.rs](../../crates/style_resolver/src/hints.rs)）：`<img>`（與視第 2 段確認之 `<canvas>`／`<input type=image>`／`<video>` 等）的合法 `width`/`height` 屬性映射 `aspect-ratio: auto <w> / <h>`。
-- `../third_party/taffy` **Patch 2**：補齊 `block.rs` `known_dimensions` 的 `box-sizing: content-box` 換算與 CSS Sizing 4 §4.3 自動內容最小高度（`height: auto`、`min-height: auto`、`overflow` 非 scroll/clip、無 `contain: size` 時不小於內容高度）。
+- `../third_party/taffy` **Patch 2**：補齊 `block.rs` `known_dimensions` 的 `box-sizing: content-box` 換算與 CSS Sizing 4 §4.3 自動內容最小高度（`height: auto`、`min-height: auto`、`overflow` 非 scroll container〔`visible`／`clip` 皆套用〕、無 `contain: size` 時不小於內容高度）。
 - `crates/layout`：將有效 `aspect-ratio` 接入 `taffy_style`、`replaced_taffy_style`、`replaced.rs`（`auto <ratio>` 優先取自然比例，無自然比例或有 size containment 時退回 `<ratio>`）、`compute_inline` 與 `table.rs`。
 
 ### 3. 第 3 段：`contain-intrinsic-size`（概要；細部選項於第 3 段開工前確認）
@@ -207,13 +207,12 @@
 2. **`2C` — 先升級 `../third_party/taffy` 至上游 `6d53ad8f15`（2026-12-08）再補 2 個最小 upstreamable patch**：第 0 步打舊 tag `machopo-2026-12-09`、rebase 升級直接吃下 `#1447`（`leaf.rs` `aspect-ratio`）與 `#1454`/`#1458`/`#1459`（flex `stretch`）；第 1 段補 Patch 1（`min_size`/`max_size` 改為 `Size<Dimension>` 並重用 `resolve_sizing_keyword`）；第 2 段補 Patch 2（`block.rs` `known_dimensions` `content-box` 換算與 §4.3 自動最小高度）；第 3 段零 `taffy` 改動。先 push `wusyong/taffy` 再 push machopo，不對上游開 issue／PR。不選 `2A`（停在 `4aca4f49` 需多 port 上游修正）、`2C-min`（不動 `CoreStyle` 簽章導致 `min-*`/`max-*` 關鍵字排版不完整）與 `2B`（完全不動 fork）。
 3. **`3A` — 擴充 `computed_style::Size` 並新增獨立 `Copy` enum `MaxSize`**：`Size` 新增扁平 variant `FitContentLimit(LengthPercentage)` 與 `Stretch` 供 `width`/`height`/`min-width`/`min-height`/`flex-basis` 共用；`max-width`/`max-height` 使用 `MaxSize`（`None` 取代 `Auto`）；`margin`/`inset` 維持 `LengthPercentageOrAuto`；零 heap 配置並守住 `ComputedStyle <= 176 B` 與 `Value <= 24 B`。不選 `3B`（單一 `Size` 混用 `Auto`／`None`）。
 4. **`4C` — 比照 Chromium `main`，specified value 保留 `-webkit-*`、computed value 與 layout 統一為標準關鍵字**：`css::SizeValue` 保留 `WebkitMinContent`、`WebkitMaxContent`、`WebkitFitContent`、`WebkitFillAvailable` 四個 unit variant（`element.style` 序列化保留原前綴），`compute()` 直接轉成標準 `Size`／`MaxSize`（`getComputedStyle()` 與 layout 100% 同標準值，零 `Value` 膨脹，並覆蓋 `stretch-alias-*-001.tentative.html` 與舊站）。不選 `4A`（拒絕 `-webkit-*`）與 `4B`（specified value 提前正規化而與 Chrome 序列化不同）。
+5. **`5A` — HTML `width`／`height` presentational hint 映射 `aspect-ratio: auto <w> / <h>` 涵蓋 `<img>`、`<input type="image">` 與 `<canvas>`**：`<img>` 與 `<input type="image">` 採 HTML dimension 規則（支援小數與尾端非數字、忽略 `%`）；`<canvas>` 採 HTML non-negative integer 規則且維持不映射 CSS `width`/`height`；`<iframe>` 依 HTML 規範與 Chrome 不映射；`<video>` 待有媒體元素時補上；`<picture>` 的 `<source width height>` 留待後續以避免碰觸 `crates/dom/src/image.rs`。不選 `5B`（僅 `<img>`）與 `5C`（納入尚無實作的 `<video>`）。
+6. **`6A` — 扁平 12 B `Copy` enum `AspectRatio { Auto, Ratio(f32, f32), AutoAndRatio(f32, f32) }` 搭配既有 `parse_number_at_least(input, 0.0)` 與 `f64` 對數插值**：specified 與 computed 共用型別（存於 `RareNonInherited` 與 `css::Value`，零 `Box`、`Value <= 24 B`、`ComputedStyle <= 176 B`），對齊 Blink `StyleAspectRatio`；保留原始 `(w, h)`（省略分母補 `1`、`auto` 排前）與退化比例（任一側 `<= 0` 或非有限，`layout_ratio()` 回 `None`）；動畫插值於 `f64` 計算 `exp(lerp(ln(a), ln(b), p))` 並存為 `(res as f32, 1.0)`（兩端皆非退化且 `auto` 狀態相同，其餘離散切換）；純數字 `calc()` 沿用 repo 既有 parse-time 求值慣例。不選 `6B`（單獨為 `aspect-ratio` 新增 specified `calc()` AST `Box`）與 `6C`（單一商數 `f32` 破壞序列化）。
+7. **`7A` — `../third_party/taffy` Patch 2 採兩個最小共用 helper + WPT 驅動收斂**：於 `src/util/resolve.rs` 新增 `maybe_apply_aspect_ratio_in_box(aspect_ratio, box_sizing_adjustment)` 統一修正對 border-box `known_dimensions` 套 `aspect-ratio` 的 `content-box` 換算（`block.rs` 與 `oof.rs` 三處；實跑 WPT 若發現 `flexbox.rs` 的 `transferred_min/max` 等同類小缺口且不破 `taffy` 既有 XML 測試一併切換），並新增 CSS Sizing 4 §4.3 自動內容最小高度 helper 接於 `block.rs` 與 `leaf.rs`；其餘深層多軸 transfer 缺口以 `.ini` 與 `docs/limitations.md` 記錄。不選 `7B`（僅修 `block.rs` 留重複算式與 `oof.rs` 同類 bug）與 `7C`（全面重寫全 93 處）。
 
 ## 待決定
 
-- **第 2 段開工前確認（`aspect-ratio`）**：
-  - HTML presentational hint `aspect-ratio: auto <w> / <h>` 的適用元素範圍（`<img>`、`<canvas>`、`<input type=image>`、`<iframe>`／`<video>` 等）。
-  - 退化比例（`0 / x`、`x / 0`、`0 / 0`）、`calc()` 比例與 `auto <ratio>` 的儲存與序列化格式。
-  - 若 `aspect-ratio/` WPT 暴露 `oof.rs`／`flexbox.rs`／`grid/` 的同類 `content-box` 邊角，決定納入 Patch 2 或記為限制。
 - **第 3 段開工前確認（`contain-intrinsic-size`）**：
   - 在尚無 `content-visibility` 下，`auto <length>`／`auto none` 的 last-remembered size 實作範圍（僅解析／計算／退回 fallback `<length>` vs 順帶實作 `ResizeObserver` timing 的 per-element remembered size）。
 

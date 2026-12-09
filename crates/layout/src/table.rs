@@ -1465,6 +1465,7 @@ impl BoxTree {
         leaf_style.size = taffy::Size::auto();
         leaf_style.min_size = taffy::Size::auto();
         leaf_style.max_size = taffy::Size::auto();
+        leaf_style.aspect_ratio = None;
         let table_border = borders.as_ref().map(TableBorders::table_border);
         // (Its padding is 0 in its taffy style already.)
         if let Some(border) = table_border {
@@ -1580,7 +1581,20 @@ impl BoxTree {
             Size::Stretch => stretch_height(),
             _ => None,
         };
-        let grid_min_height =
+        let aspect_ratio = style.rare.aspect_ratio.layout_ratio();
+        let (ratio_adj_x, ratio_adj_y) = if style.rare.aspect_ratio.uses_content_box()
+            || style.box_data.box_sizing == BoxSizing::ContentBox
+        {
+            (inset_x, inset_y)
+        } else {
+            (0.0, 0.0)
+        };
+        let css_width = css_width.or_else(|| {
+            let ratio = aspect_ratio?;
+            let h = css_height?;
+            Some(((h - ratio_adj_y).max(0.0) * ratio + ratio_adj_x).max(table_min))
+        });
+        let base_grid_min_height =
             (css_height.unwrap_or(0.0).max(min_height.unwrap_or(0.0)) - inset_y).max(0.0);
         let known = inputs.known_dimensions;
         let run_mode = inputs.run_mode;
@@ -1657,6 +1671,13 @@ impl BoxTree {
                             inset_strut.inline_start,
                             y + inset_strut.block_start,
                         );
+                        let grid_min_height = match aspect_ratio {
+                            Some(ratio) if css_height.is_none() && known.height.is_none() => {
+                                let ratio_h = (width - ratio_adj_x).max(0.0) / ratio + ratio_adj_y;
+                                base_grid_min_height.max((ratio_h - inset_y).max(0.0))
+                            }
+                            _ => base_grid_min_height,
+                        };
                         let layout = self.lay_out_grid(
                             &grid,
                             &sizing,

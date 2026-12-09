@@ -1197,3 +1197,25 @@ fn table_and_cell_sizing_keywords() {
     assert_eq!(laid.rect("t-h-stretch").height, 90.0);
     assert_eq!(laid.rect("t-min-h-stretch").height, 80.0);
 }
+
+/// `aspect-ratio` transfers between width and minimum grid height on `table`
+/// elements while being ignored on internal table boxes (`td` / `th`).
+#[test]
+fn aspect_ratio_on_tables_and_ignored_on_cells() {
+    let laid = lay_out(&format!(
+        "{AHEM}
+         <table id=t-from-w style='width: 120px; aspect-ratio: 2 / 1'><tr><td>X</td></tr></table>
+         <table id=t-from-h style='height: 80px; aspect-ratio: 2 / 1'><tr><td>X</td></tr></table>
+         <table id=t-auto-bb style='width: 120px; border: 10px solid; box-sizing: border-box; aspect-ratio: auto 2 / 1'><tr><td>X</td></tr></table>
+         <table><tr>
+           <th id=cell-th style='width: 100px; aspect-ratio: 1 / 1'><div></div></th>
+           <td id=cell-td style='height: 40px; aspect-ratio: 4 / 1'></td>
+         </tr></table>"
+    ));
+    assert_eq!(laid.rect("t-from-w").size(), SizeF::new(120.0, 60.0));
+    assert_eq!(laid.rect("t-from-h").size(), SizeF::new(160.0, 80.0));
+    // Content width 120 - 20 = 100; 100 / 2 + 20 = 70.
+    assert_eq!(laid.rect("t-auto-bb").size(), SizeF::new(120.0, 70.0));
+    assert_eq!(laid.rect("cell-th").size(), SizeF::new(100.0, 40.0));
+    assert_eq!(laid.rect("cell-td").width, 0.0);
+}

@@ -276,17 +276,48 @@ impl Replaced {
             && style.box_data.height.length_percentage().is_none()
     }
 
-    /// A replaced flex item's content size given what is known of it: the
-    /// natural size, or the other axis through the natural ratio (or the
-    /// natural size on that axis without one); 0×0 without an image. taffy
-    /// resolves the style's sizes, min and max around it.
-    pub(crate) fn measure(&self, width: Option<f32>, height: Option<f32>) -> SizeF {
+    /// A replaced flex or grid item's content size given what is known of it:
+    /// the natural size, or the other axis through the effective aspect ratio
+    /// (natural or CSS `aspect-ratio`, respecting `box-sizing` when the
+    /// preferred ratio applies); 0×0 without an image. taffy resolves the
+    /// style's sizes, min and max around it.
+    pub(crate) fn measure(
+        &self,
+        style: &ComputedStyle,
+        width: Option<f32>,
+        height: Option<f32>,
+        extra_horizontal: f32,
+        extra_vertical: f32,
+    ) -> SizeF {
         let natural = self.sizing_size().unwrap_or(SizeF::new(0.0, 0.0));
-        let ratio = self.ratio();
+        let (ratio, uses_box_sizing) = self.effective_ratio(style);
+        let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
         match (width, height) {
             (Some(w), Some(h)) => SizeF::new(w, h),
-            (Some(w), None) => SizeF::new(w, ratio.map_or(natural.height, |r| w / r)),
-            (None, Some(h)) => SizeF::new(ratio.map_or(natural.width, |r| h * r), h),
+            (Some(w), None) => SizeF::new(
+                w,
+                ratio.map_or(natural.height, |r| {
+                    ratio_height_from_width(
+                        w,
+                        r,
+                        border_box_ratio,
+                        extra_horizontal,
+                        extra_vertical,
+                    )
+                }),
+            ),
+            (None, Some(h)) => SizeF::new(
+                ratio.map_or(natural.width, |r| {
+                    ratio_width_from_height(
+                        h,
+                        r,
+                        border_box_ratio,
+                        extra_horizontal,
+                        extra_vertical,
+                    )
+                }),
+                h,
+            ),
             (None, None) => natural,
         }
     }
@@ -390,17 +421,37 @@ impl Replaced {
         let clamp_w = |w: f32| w.clamp(min_w, max_w);
         let clamp_h = |h: f32| h.clamp(min_h, max_h);
         let (w, h) = (size.width, size.height);
-        let ratio = self.sizing_ratio(style).filter(|_| w > 0.0 && h > 0.0);
+        let (effective_ratio, uses_box_sizing) = self.effective_ratio(style);
+        let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
+        let ratio = effective_ratio.filter(|_| border_box_ratio || (w > 0.0 && h > 0.0));
         let (width, height) = match (width_auto, height_auto, ratio) {
             (false, true, Some(r)) => {
                 let w = clamp_w(w);
-                (w, clamp_h(w / r))
+                (
+                    w,
+                    clamp_h(ratio_height_from_width(
+                        w,
+                        r,
+                        border_box_ratio,
+                        extra.horizontal,
+                        extra.vertical,
+                    )),
+                )
             }
             (true, false, Some(r)) => {
                 let h = clamp_h(h);
-                (clamp_w(h * r), h)
+                (
+                    clamp_w(ratio_width_from_height(
+                        h,
+                        r,
+                        border_box_ratio,
+                        extra.horizontal,
+                        extra.vertical,
+                    )),
+                    h,
+                )
             }
-            (true, true, Some(_)) => {
+            (true, true, Some(_)) if w > 0.0 && h > 0.0 => {
                 // § 10.4's table, by which constraints the size breaks.
                 let (over_w, under_w) = (w > max_w, w < min_w);
                 let (over_h, under_h) = (h > max_h, h < min_h);
@@ -437,16 +488,19 @@ impl Replaced {
         SizeF::new(width, height).max_zero()
     }
 
-    /// The natural ratio sizing goes by: none with size containment, or
-    /// inline-size containment (css-contain 2).
-    fn sizing_ratio(&self, style: &ComputedStyle) -> Option<f32> {
+    /// The effective aspect ratio for sizing (combining the natural ratio —
+    /// suppressed under `size` or `inline-size` containment — with CSS
+    /// `aspect-ratio`), and whether it came from the preferred `<ratio>` (so
+    /// `box-sizing: border-box` applies to it).
+    pub(crate) fn effective_ratio(&self, style: &ComputedStyle) -> (Option<f32>, bool) {
         use computed_style::Contain;
         let contain = crate::applied_containment(style);
-        if contain.contains(Contain::SIZE) || contain.contains(Contain::INLINE_SIZE) {
+        let natural = if contain.contains(Contain::SIZE) || contain.contains(Contain::INLINE_SIZE) {
             None
         } else {
             self.ratio()
-        }
+        };
+        style.rare.aspect_ratio.resolve_for_replaced(natural)
     }
 
     /// [`Replaced::content_size`] before `min-*` and `max-*`: for taffy's
@@ -476,25 +530,43 @@ impl Replaced {
         let height =
             specified(sized(style.box_data.height), None).map(|h| extra.to_content_height(h));
         let contain = crate::applied_containment(style);
-        let (natural, ratio) = if contain.contains(Contain::SIZE) {
-            (Some(SizeF::new(0.0, 0.0)), None)
+        let natural = if contain.contains(Contain::SIZE) {
+            Some(SizeF::new(0.0, 0.0))
         } else if contain.contains(Contain::INLINE_SIZE) {
-            (self.sizing_size().map(|n| SizeF::new(0.0, n.height)), None)
+            self.sizing_size().map(|n| SizeF::new(0.0, n.height))
         } else {
-            (self.sizing_size(), self.ratio())
+            self.sizing_size()
         };
+        let (ratio, uses_box_sizing) = self.effective_ratio(style);
+        let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
         let (width, height) = match (width, height) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (
                 w,
                 ratio
-                    .map(|r| w / r)
+                    .map(|r| {
+                        ratio_height_from_width(
+                            w,
+                            r,
+                            border_box_ratio,
+                            extra.horizontal,
+                            extra.vertical,
+                        )
+                    })
                     .or(natural.map(|n| n.height))
                     .unwrap_or(0.0),
             ),
             (None, Some(h)) => (
                 ratio
-                    .map(|r| h * r)
+                    .map(|r| {
+                        ratio_width_from_height(
+                            h,
+                            r,
+                            border_box_ratio,
+                            extra.horizontal,
+                            extra.vertical,
+                        )
+                    })
                     .or(natural.map(|n| n.width))
                     .unwrap_or(0.0),
                 h,
@@ -514,10 +586,56 @@ impl Replaced {
                     });
                     (width, width / ratio)
                 }
-                None => natural.map_or((0.0, 0.0), |n| (n.width, n.height)),
+                None => natural.map_or((0.0, 0.0), |n| {
+                    if uses_box_sizing
+                        && n.width > 0.0
+                        && let Some(r) = ratio
+                    {
+                        (
+                            n.width,
+                            ratio_height_from_width(
+                                n.width,
+                                r,
+                                border_box_ratio,
+                                extra.horizontal,
+                                extra.vertical,
+                            ),
+                        )
+                    } else {
+                        (n.width, n.height)
+                    }
+                }),
             },
         };
         SizeF::new(width, height).max_zero()
+    }
+}
+
+fn ratio_height_from_width(
+    content_width: f32,
+    ratio: f32,
+    border_box: bool,
+    extra_horizontal: f32,
+    extra_vertical: f32,
+) -> f32 {
+    if border_box {
+        ((content_width + extra_horizontal) / ratio - extra_vertical).max(0.0)
+    } else {
+        content_width / ratio
+    }
+}
+
+fn ratio_width_from_height(
+    content_height: f32,
+    ratio: f32,
+    border_box: bool,
+    extra_horizontal: f32,
+    extra_vertical: f32,
+) -> f32 {
+    if border_box {
+        ((content_height + extra_vertical) * ratio - extra_horizontal).max(0.0)
+    } else {
+        content_height * ratio
     }
 }
 
@@ -658,7 +776,10 @@ mod tests {
         assert_eq!(size(&ratio, AUTO, px(10.0)), SizeF::new(20.0, 10.0));
         let none = svg_image(None, None, None);
         assert_eq!(size(&none, AUTO, AUTO), SizeF::new(300.0, 150.0));
-        assert_eq!(none.measure(None, Some(15.0)), SizeF::new(300.0, 15.0));
+        assert_eq!(
+            none.measure(&ComputedStyle::initial(), None, Some(15.0), 0.0, 0.0),
+            SizeF::new(300.0, 15.0)
+        );
     }
 
     fn missing() -> Replaced {
@@ -687,17 +808,19 @@ mod tests {
 
     #[test]
     fn measure_fills_in_what_isnt_known() {
+        let initial = ComputedStyle::initial();
+        let m = |r: &Replaced, w, h| r.measure(&initial, w, h, 0.0, 0.0);
         let image = loaded(40, 30);
-        assert_eq!(image.measure(None, None), SizeF::new(40.0, 30.0));
-        assert_eq!(image.measure(Some(80.0), None), SizeF::new(80.0, 60.0));
-        assert_eq!(image.measure(None, Some(15.0)), SizeF::new(20.0, 15.0));
-        assert_eq!(image.measure(Some(1.0), Some(2.0)), SizeF::new(1.0, 2.0));
+        assert_eq!(m(&image, None, None), SizeF::new(40.0, 30.0));
+        assert_eq!(m(&image, Some(80.0), None), SizeF::new(80.0, 60.0));
+        assert_eq!(m(&image, None, Some(15.0)), SizeF::new(20.0, 15.0));
+        assert_eq!(m(&image, Some(1.0), Some(2.0)), SizeF::new(1.0, 2.0));
         // No ratio (a 0-high image): the natural size on the other axis.
         let flat = loaded(40, 0);
-        assert_eq!(flat.measure(Some(80.0), None), SizeF::new(80.0, 0.0));
-        assert_eq!(flat.measure(None, Some(15.0)), SizeF::new(40.0, 15.0));
-        assert_eq!(missing().measure(None, None), SizeF::new(0.0, 0.0));
-        assert_eq!(missing().measure(Some(5.0), None), SizeF::new(5.0, 0.0));
+        assert_eq!(m(&flat, Some(80.0), None), SizeF::new(80.0, 0.0));
+        assert_eq!(m(&flat, None, Some(15.0)), SizeF::new(40.0, 15.0));
+        assert_eq!(m(&missing(), None, None), SizeF::new(0.0, 0.0));
+        assert_eq!(m(&missing(), Some(5.0), None), SizeF::new(5.0, 0.0));
     }
 
     #[test]

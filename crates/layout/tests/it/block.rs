@@ -590,3 +590,54 @@ fn sizing_keywords_on_blocks_flex_grid_abspos_and_floats() {
     assert_eq!(l.rect("flex-indef-min").height, 0.0);
     assert_eq!(l.rect("grid-fit").width, 80.0);
 }
+
+/// `aspect-ratio` across blocks (content-box, border-box, `auto <ratio>`
+/// forced content-box, CSS Sizing 4 §4.3 automatic minimum height), floats,
+/// abspos shrink-to-fit / stretched content-box, degenerate ratios, and
+/// dynamic style updates.
+#[test]
+fn aspect_ratio_blocks_oof_and_auto_min_height() {
+    let mut page = Page::new(&format!(
+        "{RESET}
+         <div style='width: 240px'>
+           <div id=cb-stretch style='padding: 20px; aspect-ratio: 2 / 1'></div>
+           <div id=bb-plain style='width: 100px; border: 20px solid; box-sizing: border-box; aspect-ratio: 2 / 1'></div>
+           <div id=bb-auto style='width: 100px; border: 20px solid; box-sizing: border-box; aspect-ratio: auto 2 / 1'></div>
+           <div id=min-vis style='width: 100px; aspect-ratio: 2 / 1'><div style='height: 120px'></div></div>
+           <div id=min-hid style='width: 100px; aspect-ratio: 2 / 1; overflow: hidden'><div style='height: 120px'></div></div>
+           <div id=min-zero style='width: 100px; min-height: 0; aspect-ratio: 2 / 1'><div style='height: 120px'></div></div>
+           <div id=min-cap style='width: 100px; max-height: 80px; aspect-ratio: 2 / 1'><div style='height: 120px'></div></div>
+           <div id=float-stf style='float: left; aspect-ratio: 1 / 1'><div style='width: 90px'></div></div>
+           <div id=degen style='clear: both; width: 100px; aspect-ratio: 0 / 1'></div>
+           <div id=dyn style='width: 100px; aspect-ratio: 2 / 1'></div>
+         </div>
+         <div style='position: relative; width: 240px; height: 240px'>
+           <div id=abs-cb style='position: absolute; left: 0; right: 0; padding: 20px; aspect-ratio: 2 / 1'></div>
+           <div id=abs-stf style='position: absolute; aspect-ratio: 1 / 1'><div style='width: 75px'></div></div>
+         </div>"
+    ));
+    let l = page.lay_out();
+    assert_eq!(l.rect("cb-stretch").size(), SizeF::new(240.0, 140.0));
+    assert_eq!(l.rect("bb-plain").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(l.rect("bb-auto").size(), SizeF::new(100.0, 70.0));
+    assert_eq!(l.rect("min-vis").size(), SizeF::new(100.0, 120.0));
+    assert_eq!(l.rect("min-hid").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(l.rect("min-zero").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(l.rect("min-cap").size(), SizeF::new(100.0, 80.0));
+    assert_eq!(l.rect("float-stf").size(), SizeF::new(90.0, 90.0));
+    assert_eq!(l.rect("degen").size(), SizeF::new(100.0, 0.0));
+    assert_eq!(l.rect("dyn").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(l.rect("abs-cb").size(), SizeF::new(240.0, 140.0));
+    assert_eq!(l.rect("abs-stf").size(), SizeF::new(75.0, 75.0));
+
+    // Mutating `aspect-ratio` triggers relayout through `StyleDifference`.
+    page.change(|cx, document| {
+        cx.set_attribute(
+            crate::page::find(cx, document, "dyn"),
+            "style",
+            "width: 100px; aspect-ratio: 1 / 1",
+        );
+    });
+    let updated = page.lay_out();
+    assert_eq!(updated.rect("dyn").size(), SizeF::new(100.0, 100.0));
+}

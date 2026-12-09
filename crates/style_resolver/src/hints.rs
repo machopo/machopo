@@ -280,6 +280,8 @@ pub enum HintElement {
     Hr,
     Img,
     Iframe,
+    Canvas,
+    Input,
 }
 
 /// The attributes HTML elements' presentational hints are of.
@@ -337,7 +339,53 @@ pub fn html_hints(element: HintElement, source: &impl HintSource) -> Vec<Declara
     table_declarations(element, source, &mut out);
     legacy_declarations(element, source, &mut out);
     let iframe = element == HintElement::Iframe;
-    if element != HintElement::Img && !iframe {
+    let img = element == HintElement::Img;
+    let image_input = element == HintElement::Input
+        && source
+            .attribute(HintAttribute::Type)
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("image"));
+    let canvas = element == HintElement::Canvas;
+    if !img && !iframe && !image_input && !canvas {
+        return out;
+    }
+    // HTML §15.4.4: `<img>` and `<input type=image>` map non-percentage
+    // `width` + `height` dimension attributes to `aspect-ratio: auto w / h`;
+    // `<canvas>` maps valid non-negative integer `width` + `height` without
+    // mapping CSS `width` / `height`. `<iframe>` never maps `aspect-ratio`.
+    if img || image_input {
+        if let (Some((w, false)), Some((h, false))) = (
+            source
+                .attribute(HintAttribute::Width)
+                .and_then(|v| dimension_parts(&v)),
+            source
+                .attribute(HintAttribute::Height)
+                .and_then(|v| dimension_parts(&v)),
+        ) {
+            out.push(Declaration {
+                id: LonghandId::AspectRatio,
+                value: Value::AspectRatio(computed_style::AspectRatio::AutoAndRatio(
+                    computed_style::AspectRatio::normalize(w),
+                    computed_style::AspectRatio::normalize(h),
+                )),
+            });
+        }
+    } else if canvas {
+        if let (Some(w), Some(h)) = (
+            source
+                .attribute(HintAttribute::Width)
+                .and_then(|v| html_non_negative_integer(&v)),
+            source
+                .attribute(HintAttribute::Height)
+                .and_then(|v| html_non_negative_integer(&v)),
+        ) {
+            out.push(Declaration {
+                id: LonghandId::AspectRatio,
+                value: Value::AspectRatio(computed_style::AspectRatio::AutoAndRatio(w, h)),
+            });
+        }
+        return out;
+    }
+    if !img && !iframe {
         return out;
     }
     // Blink's `HTMLIFrameElement::CollectStyleForPresentationAttribute`:
@@ -1655,7 +1703,7 @@ fn svg_attribute_declarations_slow(name: &str, value: &str) -> Vec<Declaration> 
 /// HTML's "rules for parsing dimension values": leading white space, then
 /// digits with an optional fraction, then optionally `%`; whatever follows
 /// is ignored. `None` if there are no digits.
-fn dimension(value: &str) -> Option<LengthPercentage> {
+fn dimension_parts(value: &str) -> Option<(f32, bool)> {
     let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let digits = value
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1672,11 +1720,34 @@ fn dimension(value: &str) -> Option<LengthPercentage> {
         [whole, fraction] => format!("{whole}.{fraction}").parse().ok()?,
         _ => return None,
     };
-    Some(if rest.starts_with('%') {
+    number
+        .is_finite()
+        .then_some((number, rest.starts_with('%')))
+}
+
+fn dimension(value: &str) -> Option<LengthPercentage> {
+    let (number, is_percent) = dimension_parts(value)?;
+    Some(if is_percent {
         LengthPercentage::Percent(number)
     } else {
         LengthPercentage::Length(Length::px(number))
     })
+}
+
+/// HTML "rules for parsing non-negative integers", used by `<canvas>`'s
+/// `width` / `height` `aspect-ratio` presentational hint.
+fn html_non_negative_integer(value: &str) -> Option<f32> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let digits_len = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let digits = value.get(..digits_len)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let parsed: u32 = digits.parse().ok()?;
+    (parsed <= i32::MAX as u32).then_some(parsed as f32)
 }
 
 #[cfg(test)]

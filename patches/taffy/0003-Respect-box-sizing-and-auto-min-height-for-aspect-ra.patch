@@ -1,0 +1,736 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Wed, 9 Dec 2026 15:08:55 +0900
+Subject: [PATCH] Respect box-sizing and auto min-height for aspect-ratio
+
+---
+ src/compute/block.rs                          |  81 +++++---
+ src/compute/common/mod.rs                     |  28 +++
+ src/compute/leaf.rs                           |  35 +++-
+ src/compute/oof.rs                            |  38 ++--
+ src/geometry.rs                               |  25 +++
+ src/style/mod.rs                              |  20 ++
+ tests/hand_written.rs                         |   1 +
+ tests/hand_written/aspect_ratio_box_sizing.rs | 179 ++++++++++++++++++
+ tests/xml.rs                                  |   1 +
+ 9 files changed, 366 insertions(+), 42 deletions(-)
+ create mode 100644 tests/hand_written/aspect_ratio_box_sizing.rs
+
+diff --git a/src/compute/block.rs b/src/compute/block.rs
+index 1652d03382904256934d4de1fbbd3e2fe94a13b2..f7199b5ab9d8939397cd95023b67f31ff2278762 100644
+--- a/src/compute/block.rs
++++ b/src/compute/block.rs
+@@ -446,30 +446,35 @@ pub fn compute_block_layout(
+     let padding_border_size = (padding + border).sum_axes();
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
++    let ratio_box_adj = super::common::aspect_ratio_box_adjustment(&style, padding_border_size, box_sizing_adjustment);
+ 
+     // machopo: ignore own min/max size styles when measuring content size
+     let (min_size, max_size, clamped_style_size) = if inputs.sizing_mode == SizingMode::InherentSize {
+         let min_size = style
+             .min_size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment);
++            .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+         let max_size = style
+             .max_size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment);
++            .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+         let clamped_style_size = style
+             .size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+             .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
+             .maybe_clamp(min_size, max_size);
+         (min_size, max_size, clamped_style_size)
+     } else {
+         (Size::NONE, Size::NONE, Size::NONE)
+     };
+ 
++    // machopo: CSS Sizing 4 §4.3 automatic content-based minimum height
++    let auto_min_height =
++        inputs.sizing_mode == SizingMode::InherentSize && super::common::applies_aspect_ratio_auto_min_height(&style);
++
+     drop(style);
+ 
+     // If both min and max in a given axis are set and max <= min then this determines the size in that axis
+@@ -484,8 +489,10 @@ pub fn compute_block_layout(
+     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
+     // is ComputeSize (and thus the container's size is all that we're interested in)
+     if run_mode == RunMode::ComputeSize {
+-        if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
+-            return LayoutOutput::from_outer_size(Size { width, height });
++        if !auto_min_height {
++            if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
++                return LayoutOutput::from_outer_size(Size { width, height });
++            }
+         }
+ 
+         // We can also short-circuit if the width is known and only the width has been requested.
+@@ -568,23 +575,24 @@ fn compute_inner(
+ 
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
++    let ratio_box_adj = super::common::aspect_ratio_box_adjustment(&style, padding_border_size, box_sizing_adjustment);
+     // machopo: ignore own size / min_size / max_size styles under ContentSize
+     let (size, min_size, max_size) = if inputs.sizing_mode == SizingMode::InherentSize {
+         let size = style
+             .size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment);
++            .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+         let min_size = style
+             .min_size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment);
++            .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+         let max_size = style
+             .max_size()
+             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+-            .maybe_apply_aspect_ratio(aspect_ratio)
+-            .maybe_add(box_sizing_adjustment);
++            .maybe_add(box_sizing_adjustment)
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+         (size, min_size, max_size)
+     } else {
+         (Size::NONE, Size::NONE, Size::NONE)
+@@ -597,8 +605,13 @@ fn compute_inner(
+     // while probing intrinsic sizes, so measure passes stay content-based. Only a
+     // newly-filled axis is adopted (and clamped); an incoming known size is left
+     // as the parent resolved it (re-clamping would undo padding/border overrides).
++    // machopo: convert border-box `known_dimensions` through `box_sizing_adjustment` when applying `aspect-ratio`
++    let auto_min_height =
++        inputs.sizing_mode == SizingMode::InherentSize && super::common::applies_aspect_ratio_auto_min_height(&style);
+     let known_dimensions = {
+-        let derived = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
++        let derived = known_dimensions
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
++            .maybe_clamp(min_size, max_size);
+         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
+     };
+     let percentage_basis_dimensions = Size {
+@@ -724,10 +737,21 @@ fn compute_inner(
+             .max(block_ctx.floated_content_height_contribution() + resolved_content_box_inset.bottom);
+     }
+ 
+-    let container_outer_height = known_dimensions
+-        .height
+-        .unwrap_or(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
+-        .maybe_max(Some(padding_border_size.height));
++    // machopo: transfer shrink-to-fit width through `aspect-ratio` and apply CSS Sizing 4 §4.3 auto min-height
++    let ratio_height = if inputs.sizing_mode == SizingMode::InherentSize {
++        Size { width: Some(container_outer_width), height: None }
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
++            .height
++            .maybe_clamp(min_size.height, max_size.height)
++    } else {
++        None
++    };
++    let container_outer_height = match known_dimensions.height.or(ratio_height) {
++        Some(h) if auto_min_height => f32_max(h, intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height)),
++        Some(h) => h,
++        None => intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height),
++    }
++    .maybe_max(Some(padding_border_size.height));
+     let final_outer_size = Size { width: container_outer_width, height: container_outer_height };
+ 
+     // CSS2 §8.3.1: the bottom margin of a block with `height: auto` collapses with its last
+@@ -1013,18 +1037,27 @@ fn generate_item_list(
+                 size: child_style
+                     .size()
+                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
+-                    .maybe_apply_aspect_ratio(aspect_ratio)
+-                    .maybe_add(box_sizing_adjustment),
++                    .maybe_add(box_sizing_adjustment)
++                    .maybe_apply_aspect_ratio_in_box(
++                        aspect_ratio,
++                        super::common::aspect_ratio_box_adjustment(&child_style, pb_sum, box_sizing_adjustment),
++                    ),
+                 min_size: child_style
+                     .min_size()
+                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
+-                    .maybe_apply_aspect_ratio(aspect_ratio)
+-                    .maybe_add(box_sizing_adjustment),
++                    .maybe_add(box_sizing_adjustment)
++                    .maybe_apply_aspect_ratio_in_box(
++                        aspect_ratio,
++                        super::common::aspect_ratio_box_adjustment(&child_style, pb_sum, box_sizing_adjustment),
++                    ),
+                 max_size: child_style
+                     .max_size()
+                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
+-                    .maybe_apply_aspect_ratio(aspect_ratio)
+-                    .maybe_add(box_sizing_adjustment),
++                    .maybe_add(box_sizing_adjustment)
++                    .maybe_apply_aspect_ratio_in_box(
++                        aspect_ratio,
++                        super::common::aspect_ratio_box_adjustment(&child_style, pb_sum, box_sizing_adjustment),
++                    ),
+                 overflow,
+                 contain,
+                 scrollbar_width: child_style.scrollbar_width(),
+diff --git a/src/compute/common/mod.rs b/src/compute/common/mod.rs
+index f7807e92326b0d908f6b254aa427ea35c3671557..64b0f51d52986e634a7ce94cdecfd6fb60b5becd 100644
+--- a/src/compute/common/mod.rs
++++ b/src/compute/common/mod.rs
+@@ -4,3 +4,31 @@ pub(crate) mod sizing_keyword;
+ 
+ #[cfg(feature = "content_size")]
+ pub(crate) mod scrollable_overflow;
++
++use crate::geometry::Size;
++use crate::style::CoreStyle;
++
++/// Inset subtracted before (and added back after) transferring a border-box
++/// size through `aspect_ratio`: padding + border for `content-box` or
++/// `aspect-ratio: auto <ratio>`, otherwise `box_sizing_adjustment`. (machopo)
++#[inline]
++pub(crate) fn aspect_ratio_box_adjustment<S: CoreStyle + ?Sized>(
++    style: &S,
++    padding_border_size: Size<f32>,
++    box_sizing_adjustment: Size<f32>,
++) -> Size<f32> {
++    if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment }
++}
++
++/// Whether CSS Sizing 4 §4.3 applies an automatic content-based minimum height
++/// to a non-replaced box whose block size is transferred through
++/// `aspect-ratio` (`height: auto`, `min-height: auto`, and not a block-axis
++/// scroll container). (machopo)
++#[inline]
++pub(crate) fn applies_aspect_ratio_auto_min_height<S: CoreStyle + ?Sized>(style: &S) -> bool {
++    style.aspect_ratio().is_some()
++        && !style.is_replaced()
++        && style.size().height.is_auto()
++        && style.min_size().height.is_auto()
++        && !style.overflow().y.is_scroll_container()
++}
+diff --git a/src/compute/leaf.rs b/src/compute/leaf.rs
+index 4db0816e6329b91e9e9117c75a03e88cede514e1..f3be4f4c8ee75fdeda944cf9dc08e2cb59845b75 100644
+--- a/src/compute/leaf.rs
++++ b/src/compute/leaf.rs
+@@ -39,6 +39,7 @@ where
+ 
+     // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
+     // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
++    let ratio_box_adj = super::common::aspect_ratio_box_adjustment(style, pb_sum, box_sizing_adjustment);
+     let (style_size, node_min_size, node_max_size, aspect_ratio) = match sizing_mode {
+         SizingMode::ContentSize => (Size::NONE, Size::NONE, Size::NONE, None),
+         SizingMode::InherentSize => {
+@@ -48,8 +49,8 @@ where
+             let style_min_size = style
+                 .min_size()
+                 .maybe_resolve(parent_size, &resolve_calc_value)
+-                .maybe_apply_aspect_ratio(aspect_ratio)
+-                .maybe_add(box_sizing_adjustment);
++                .maybe_add(box_sizing_adjustment)
++                .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+             let style_max_size =
+                 style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment);
+ 
+@@ -61,8 +62,12 @@ where
+         min_size: node_min_size,
+         max_size: node_max_size,
+         padding_border: pb_sum,
+-        box_sizing_adjustment,
++        box_sizing_adjustment: ratio_box_adj,
+         aspect_ratio,
++        // machopo: CSS Sizing 4 §4.3 automatic content-based minimum height
++        auto_min_height: sizing_mode == SizingMode::InherentSize
++            && super::common::applies_aspect_ratio_auto_min_height(style)
++            && (style_size.width.is_some() || known_dimensions.height.is_none()),
+     };
+     let node_size = sizing.preferred_size(known_dimensions, style_size);
+ 
+@@ -96,7 +101,14 @@ where
+     debug_log!("max_size ", dbg:node_max_size);
+ 
+     // Return early if both width and height are known
++    let needs_auto_min_height_measure = sizing.auto_min_height
++        && (style_size.width.is_some() || known_dimensions.height.is_none())
++        && match (node_size.height, node_max_size.height) {
++            (Some(h), Some(max)) => max > h,
++            _ => true,
++        };
+     if run_mode == RunMode::ComputeSize
++        && !needs_auto_min_height_measure
+         && has_styles_preventing_being_collapsed_through
+         && node_size.both_axis_defined()
+     {
+@@ -126,6 +138,7 @@ where
+     // Measure node
+     let measured_size = measure_function(
+         match run_mode {
++            RunMode::ComputeSize if sizing.auto_min_height => Size { width: known_dimensions.width, height: None },
+             RunMode::ComputeSize => known_dimensions,
+             RunMode::PerformLayout => Size::NONE,
+             RunMode::PerformHiddenLayout => unreachable!(),
+@@ -186,6 +199,9 @@ struct LeafSizing {
+     box_sizing_adjustment: Size<f32>,
+     /// Preferred width-to-height ratio.
+     aspect_ratio: Option<f32>,
++    /// Whether CSS Sizing 4 §4.3 prevents a ratio-transferred height from
++    /// shrinking below the measured content height. (machopo)
++    auto_min_height: bool,
+ }
+ 
+ impl LeafSizing {
+@@ -212,8 +228,12 @@ impl LeafSizing {
+     fn used_size(&self, preferred: Size<Option<f32>>, measured: Size<f32>) -> Size<f32> {
+         let width = self.clamp_width(preferred.width.unwrap_or(measured.width));
+         let height = match (preferred.height, self.aspect_ratio) {
++            (Some(height), Some(_)) if self.auto_min_height => f32_max(measured.height, height),
+             (Some(height), _) => height,
+-            (None, Some(ratio)) => f32_max(measured.height, self.height_from_width(width, ratio)),
++            (None, Some(ratio)) if self.auto_min_height => {
++                f32_max(measured.height, self.height_from_width(width, ratio))
++            }
++            (None, Some(ratio)) => self.height_from_width(width, ratio),
+             (None, None) => measured.height,
+         };
+         Size { width, height: self.clamp_height(height) }
+@@ -302,20 +322,21 @@ mod tests {
+             aspect_ratio: Some(2.0),
+             ..Style::default()
+         };
+-        assert_leaf_size(style.clone(), Size::NONE, Size::ZERO, Size { width: 100.0, height: 44.0 }, false);
++        // machopo: CSS Sizing 4 §4.3 measures auto-height non-replaced leaves with aspect-ratio
++        assert_leaf_size(style.clone(), Size::NONE, Size::ZERO, Size { width: 100.0, height: 44.0 }, true);
+         assert_leaf_size(
+             Style { max_size: Size { width: Dimension::from_length(60.0), height: Dimension::AUTO }, ..style.clone() },
+             Size::NONE,
+             Size::ZERO,
+             Size { width: 80.0, height: 34.0 },
+-            false,
++            true,
+         );
+         assert_leaf_size(
+             style,
+             Size { width: Some(140.0), height: None },
+             Size::ZERO,
+             Size { width: 140.0, height: 64.0 },
+-            false,
++            true,
+         );
+     }
+ 
+diff --git a/src/compute/oof.rs b/src/compute/oof.rs
+index 344db593fbe63a038507da19fbda3fba2bfe0054..2606eeaf4c2ace82a766d0fa11594ef23770861d 100644
+--- a/src/compute/oof.rs
++++ b/src/compute/oof.rs
+@@ -531,6 +531,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     let area_height = area_size.height;
+ 
+     let aspect_ratio = child_style.aspect_ratio();
++    let auto_min_height = super::common::applies_aspect_ratio_auto_min_height(&child_style);
+     let margin =
+         child_style.margin().map(|margin| margin.resolve_to_option(area_width, |val, basis| tree.calc(val, basis)));
+     let padding = child_style.padding().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
+@@ -538,6 +539,8 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     let padding_border_sum = (padding + border).sum_axes();
+     let box_sizing_adjustment =
+         if child_style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
++    let ratio_box_adj =
++        super::common::aspect_ratio_box_adjustment(&child_style, padding_border_sum, box_sizing_adjustment);
+ 
+     // Resolve inset
+     let left = child_style.inset().left.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
+@@ -552,18 +555,18 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     let max_size_style = child_style.max_size();
+     let style_size = size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
++        .maybe_add(box_sizing_adjustment)
++        .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+     let mut min_size = min_size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment)
++        .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
+         .or(padding_border_sum.map(Some))
+         .maybe_max(padding_border_sum);
+     let mut max_size = max_size_style
+         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
+-        .maybe_apply_aspect_ratio(aspect_ratio)
+-        .maybe_add(box_sizing_adjustment);
++        .maybe_add(box_sizing_adjustment)
++        .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj);
+     let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
+ 
+     let is_replaced = child_style.is_replaced();
+@@ -690,7 +693,10 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+             margin,
+             SizingMode::ContentSize,
+         );
+-        known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
++        // machopo: apply `aspect-ratio` using `ratio_box_adj` on border-box `known_dimensions`
++        known_dimensions = known_dimensions
++            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
++            .maybe_clamp(min_size, max_size);
+         keywords_output.height_is_measured
+     } else {
+         false
+@@ -717,8 +723,9 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+             min_size.width = Some(f32_max(min_size.width.unwrap_or(0.0), stretch_fit_size.width));
+         } else {
+             known_dimensions.width = Some(stretch_fit_size.width);
+-            known_dimensions =
+-                known_dimensions.maybe_apply_aspect_ratio(stretch_aspect_ratio).maybe_clamp(min_size, max_size);
++            known_dimensions = known_dimensions
++                .maybe_apply_aspect_ratio_in_box(stretch_aspect_ratio, ratio_box_adj)
++                .maybe_clamp(min_size, max_size);
+         }
+     }
+     if known_dimensions.height.is_none() && stretch_height {
+@@ -726,8 +733,9 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+             min_size.height = Some(f32_max(min_size.height.unwrap_or(0.0), stretch_fit_size.height));
+         } else {
+             known_dimensions.height = Some(stretch_fit_size.height);
+-            known_dimensions =
+-                known_dimensions.maybe_apply_aspect_ratio(stretch_aspect_ratio).maybe_clamp(min_size, max_size);
++            known_dimensions = known_dimensions
++                .maybe_apply_aspect_ratio_in_box(stretch_aspect_ratio, ratio_box_adj)
++                .maybe_clamp(min_size, max_size);
+         }
+     }
+ 
+@@ -789,7 +797,15 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+                 SizingMode::ContentSize,
+                 Line::FALSE,
+             );
+-            known_dimensions.unwrap_or(measured_size)
++            let mut resolved = known_dimensions.unwrap_or(measured_size);
++            // machopo: transfer shrink-to-fit abspos inline size through `aspect-ratio`
++            if known_dimensions.width.is_none() && known_dimensions.height.is_none() {
++                let width_only = Size { width: Some(resolved.width), height: None };
++                if let Some(ratio_h) = width_only.maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj).height {
++                    resolved.height = if auto_min_height { f32_max(resolved.height, ratio_h) } else { ratio_h };
++                }
++            }
++            resolved
+         }
+     }
+     .maybe_clamp(min_size, max_size);
+diff --git a/src/geometry.rs b/src/geometry.rs
+index 308c192e1210a7f87c3f379386c1823231e81c6f..c49af8affc2f727d47457b35ae5a6d2fbada93b0 100644
+--- a/src/geometry.rs
++++ b/src/geometry.rs
+@@ -634,6 +634,31 @@ impl Size<Option<f32>> {
+             None => self,
+         }
+     }
++
++    /// Applies `aspect_ratio` to a border-box size, subtracting and re-adding
++    /// `box_sizing_adjustment` (padding + border for `content-box`, zero for
++    /// `border-box`) only when computing the derived axis so an already-known
++    /// axis stays verbatim. (machopo)
++    pub fn maybe_apply_aspect_ratio_in_box(
++        self,
++        aspect_ratio: Option<f32>,
++        box_sizing_adjustment: Size<f32>,
++    ) -> Size<Option<f32>> {
++        match aspect_ratio {
++            Some(ratio) => match (self.width, self.height) {
++                (Some(width), None) => {
++                    let inner_w = (width - box_sizing_adjustment.width).max(0.0);
++                    Size { width: Some(width), height: Some(inner_w / ratio + box_sizing_adjustment.height) }
++                }
++                (None, Some(height)) => {
++                    let inner_h = (height - box_sizing_adjustment.height).max(0.0);
++                    Size { width: Some(inner_h * ratio + box_sizing_adjustment.width), height: Some(height) }
++                }
++                _ => self,
++            },
++            None => self,
++        }
++    }
+ }
+ 
+ impl<T> Size<Option<T>> {
+diff --git a/src/style/mod.rs b/src/style/mod.rs
+index 88a5e25727bd6792e398387c2b5fc321bbd29dde..06c88008a02feba0c2aab2a5ce5332acf25569ce 100644
+--- a/src/style/mod.rs
++++ b/src/style/mod.rs
+@@ -183,6 +183,13 @@ pub trait CoreStyle {
+         Style::<Self::CustomIdent>::DEFAULT.aspect_ratio
+     }
+ 
++    /// Whether `aspect_ratio` applies to the content box even when `box_sizing`
++    /// is `BorderBox` (CSS Sizing 4 `aspect-ratio: auto <ratio>`). (machopo)
++    #[inline(always)]
++    fn aspect_ratio_uses_content_box(&self) -> bool {
++        false
++    }
++
+     // Spacing Properties
+     /// How large should the margin be on each side?
+     #[inline(always)]
+@@ -764,6 +771,9 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
+     ///
+     /// The ratio is calculated as width divided by height.
+     pub aspect_ratio: Option<f32>,
++    /// Whether `aspect_ratio` applies to the content box regardless of
++    /// `box_sizing` (CSS Sizing 4 `aspect-ratio: auto <ratio>`). (machopo)
++    pub aspect_ratio_uses_content_box: bool,
+ 
+     // Spacing Properties
+     /// How large should the margin be on each side?
+@@ -899,6 +909,7 @@ impl<S: CheapCloneStr> Style<S> {
+         min_size: Size::auto(),
+         max_size: Size::auto(),
+         aspect_ratio: None,
++        aspect_ratio_uses_content_box: false,
+         #[cfg(any(feature = "flexbox", feature = "grid"))]
+         gap: Size::zero(),
+         // Alignment
+@@ -1022,6 +1033,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
+         self.aspect_ratio
+     }
+     #[inline(always)]
++    fn aspect_ratio_uses_content_box(&self) -> bool {
++        self.aspect_ratio_uses_content_box
++    }
++    #[inline(always)]
+     fn margin(&self) -> Rect<LengthPercentageAuto> {
+         self.margin
+     }
+@@ -1130,6 +1145,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
+         (*self).aspect_ratio()
+     }
+     #[inline(always)]
++    fn aspect_ratio_uses_content_box(&self) -> bool {
++        (*self).aspect_ratio_uses_content_box()
++    }
++    #[inline(always)]
+     fn margin(&self) -> Rect<LengthPercentageAuto> {
+         (*self).margin()
+     }
+@@ -1683,6 +1702,7 @@ mod tests {
+             min_size: Size::auto(),
+             max_size: Size::auto(),
+             aspect_ratio: Default::default(),
++            aspect_ratio_uses_content_box: false,
+             #[cfg(feature = "grid")]
+             grid_template_rows: Default::default(),
+             #[cfg(feature = "grid")]
+diff --git a/tests/hand_written.rs b/tests/hand_written.rs
+index 17097918196c8cd2ef7db304d5be54231b85d76b..e2a6ce9f46330d69b58d467896cc4a1d0d9f87b7 100644
+--- a/tests/hand_written.rs
++++ b/tests/hand_written.rs
+@@ -1,6 +1,7 @@
+ mod hand_written {
+     mod absolute_replaced;
+     mod adversarial_styles;
++    mod aspect_ratio_box_sizing;
+     mod baseline;
+     mod block_margin;
+     mod block_replaced;
+diff --git a/tests/hand_written/aspect_ratio_box_sizing.rs b/tests/hand_written/aspect_ratio_box_sizing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb1f928f7cc79955b0226bdc38c5a37d59eb8a72
+--- /dev/null
++++ b/tests/hand_written/aspect_ratio_box_sizing.rs
+@@ -0,0 +1,179 @@
++#[cfg(feature = "block_layout")]
++mod aspect_ratio_box_sizing {
++    use taffy::prelude::*;
++    use taffy::{Overflow, Point};
++
++    fn compute(tree: &mut TaffyTree<()>, root: NodeId, w: f32, h: f32) {
++        tree.compute_layout(root, Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) })
++            .unwrap();
++    }
++
++    #[test]
++    fn block_stretched_width_uses_content_box_ratio() {
++        let mut t = TaffyTree::new();
++        let child = t
++            .new_leaf(Style {
++                box_sizing: BoxSizing::ContentBox,
++                padding: Rect::length(20.0),
++                aspect_ratio: Some(2.0),
++                ..Default::default()
++            })
++            .unwrap();
++        let container = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    box_sizing: BoxSizing::ContentBox,
++                    padding: Rect::length(20.0),
++                    aspect_ratio: Some(2.0),
++                    ..Default::default()
++                },
++                &[],
++            )
++            .unwrap();
++        let inner = t
++            .new_leaf(Style { size: Size { width: length(10.0), height: length(10.0) }, ..Default::default() })
++            .unwrap();
++        t.add_child(container, inner).unwrap();
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(240.0), height: auto() },
++                    ..Default::default()
++                },
++                &[child, container],
++            )
++            .unwrap();
++        compute(&mut t, root, 240.0, 600.0);
++        // Border-box width 240 minus horizontal padding 40 = 200 content width; 200 / 2 + 40 = 140.
++        assert_eq!(t.layout(child).unwrap().size, Size { width: 240.0, height: 140.0 });
++        assert_eq!(t.layout(container).unwrap().size, Size { width: 240.0, height: 140.0 });
++    }
++
++    #[test]
++    fn border_box_auto_ratio_forces_content_box_basis() {
++        let mut t = TaffyTree::new();
++        let plain = t
++            .new_leaf(Style {
++                display: Display::Block,
++                box_sizing: BoxSizing::BorderBox,
++                size: Size { width: length(100.0), height: auto() },
++                border: Rect::length(20.0),
++                aspect_ratio: Some(2.0),
++                aspect_ratio_uses_content_box: false,
++                ..Default::default()
++            })
++            .unwrap();
++        let auto_ratio = t
++            .new_leaf(Style {
++                display: Display::Block,
++                box_sizing: BoxSizing::BorderBox,
++                size: Size { width: length(100.0), height: auto() },
++                border: Rect::length(20.0),
++                aspect_ratio: Some(2.0),
++                aspect_ratio_uses_content_box: true,
++                ..Default::default()
++            })
++            .unwrap();
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(200.0), height: auto() },
++                    ..Default::default()
++                },
++                &[plain, auto_ratio],
++            )
++            .unwrap();
++        compute(&mut t, root, 200.0, 400.0);
++        assert_eq!(t.layout(plain).unwrap().size, Size { width: 100.0, height: 50.0 });
++        // Content width 100 - 40 = 60; 60 / 2 + 40 = 70.
++        assert_eq!(t.layout(auto_ratio).unwrap().size, Size { width: 100.0, height: 70.0 });
++    }
++
++    #[test]
++    fn block_auto_min_height_expands_unless_clamped_or_scroll_container() {
++        let mut t = TaffyTree::new();
++        let make_card = |t: &mut TaffyTree<()>, overflow_y: Overflow, min_h: Dimension, max_h: Dimension| {
++            let tall = t
++                .new_leaf(Style { size: Size { width: length(100.0), height: length(120.0) }, ..Default::default() })
++                .unwrap();
++            t.new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(100.0), height: auto() },
++                    min_size: Size { width: auto(), height: min_h },
++                    max_size: Size { width: auto(), height: max_h },
++                    overflow: Point { x: Overflow::Visible, y: overflow_y },
++                    aspect_ratio: Some(2.0),
++                    ..Default::default()
++                },
++                &[tall],
++            )
++            .unwrap()
++        };
++        let visible = make_card(&mut t, Overflow::Visible, auto(), auto());
++        let hidden = make_card(&mut t, Overflow::Hidden, auto(), auto());
++        let min_zero = make_card(&mut t, Overflow::Visible, length(0.0), auto());
++        let capped = make_card(&mut t, Overflow::Visible, auto(), length(80.0));
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    size: Size { width: length(200.0), height: auto() },
++                    ..Default::default()
++                },
++                &[visible, hidden, min_zero, capped],
++            )
++            .unwrap();
++        compute(&mut t, root, 200.0, 600.0);
++        assert_eq!(t.layout(visible).unwrap().size.height, 120.0);
++        assert_eq!(t.layout(hidden).unwrap().size.height, 50.0);
++        assert_eq!(t.layout(min_zero).unwrap().size.height, 50.0);
++        assert_eq!(t.layout(capped).unwrap().size.height, 80.0);
++    }
++
++    #[test]
++    fn abspos_content_box_stretch_and_shrink_to_fit_ratio() {
++        let mut t = TaffyTree::new();
++        let stretched = t
++            .new_leaf(Style {
++                position: Position::Absolute,
++                box_sizing: BoxSizing::ContentBox,
++                inset: Rect { left: length(0.0), right: length(0.0), top: length(0.0), bottom: auto() },
++                padding: Rect::length(20.0),
++                aspect_ratio: Some(2.0),
++                ..Default::default()
++            })
++            .unwrap();
++        let inner = t
++            .new_leaf(Style { size: Size { width: length(100.0), height: length(0.0) }, ..Default::default() })
++            .unwrap();
++        let shrink = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    position: Position::Absolute,
++                    aspect_ratio: Some(1.0),
++                    ..Default::default()
++                },
++                &[inner],
++            )
++            .unwrap();
++        let root = t
++            .new_with_children(
++                Style {
++                    display: Display::Block,
++                    position: Position::Relative,
++                    size: Size { width: length(240.0), height: length(240.0) },
++                    ..Default::default()
++                },
++                &[stretched, shrink],
++            )
++            .unwrap();
++        compute(&mut t, root, 240.0, 240.0);
++        assert_eq!(t.layout(stretched).unwrap().size, Size { width: 240.0, height: 140.0 });
++        assert_eq!(t.layout(shrink).unwrap().size, Size { width: 100.0, height: 100.0 });
++    }
++}
+diff --git a/tests/xml.rs b/tests/xml.rs
+index d9dad924d73899972fc15ebab9305801935d0c9d..995babb7753d188966e261382e6238c0e302bfba 100644
+--- a/tests/xml.rs
++++ b/tests/xml.rs
+@@ -390,6 +390,7 @@ fn build_style<S: CheapCloneStr>(xnode: roxmltree::Node) -> taffy::Style<S> {
+             width: parse_or(xnode.attribute("max-width"), Dimension::auto()),
+             height: parse_or(xnode.attribute("max-height"), Dimension::auto()),
+         },
++        aspect_ratio_uses_content_box: false,
+         inset: Rect {
+             top: parse_or(xnode.attribute("top"), LengthPercentageAuto::auto()),
+             left: parse_or(xnode.attribute("left"), LengthPercentageAuto::auto()),

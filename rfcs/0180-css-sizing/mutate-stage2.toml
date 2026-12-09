@@ -1,0 +1,341 @@
+# Stage 2 mutation testing: `aspect-ratio: auto || <ratio>` across
+# `computed_style`, `css`, `style_resolver`, `layout`, and `../third_party/taffy`
+# Patch 2.
+
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "aspect_ratio_"]
+timeout = 180
+
+# --- crates/computed_style ---
+
+[[mutant]]
+name = "computed_style: skip positive/finite guard in AspectRatio::layout_ratio"
+file = "crates/computed_style/src/lib.rs"
+from = '''        if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+            let r = w / h;
+            (r > 0.0 && r.is_finite()).then_some(r)'''
+to = '''        if h != 0.0 {
+            Some(w / h)'''
+
+[[mutant]]
+name = "computed_style: return false from AspectRatio::uses_content_box"
+file = "crates/computed_style/src/lib.rs"
+from = '''    pub fn uses_content_box(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoAndRatio(..))
+    }'''
+to = '''    pub fn uses_content_box(self) -> bool {
+        false
+    }'''
+
+[[mutant]]
+name = "computed_style: ignore natural ratio for AspectRatio::AutoAndRatio"
+file = "crates/computed_style/src/lib.rs"
+from = '''Self::AutoAndRatio(..) => (natural_ratio.or_else(|| self.layout_ratio()), false),'''
+to = '''Self::AutoAndRatio(..) => (self.layout_ratio(), false),'''
+
+[[mutant]]
+name = "computed_style: drop applies_to_box_sizing for standalone AspectRatio::Ratio"
+file = "crates/computed_style/src/lib.rs"
+from = '''            Self::Ratio(..) => match self.layout_ratio() {
+                Some(r) => (Some(r), true),
+                None => (natural_ratio, false),
+            },'''
+to = '''            Self::Ratio(..) => match self.layout_ratio() {
+                Some(r) => (Some(r), false),
+                None => (natural_ratio, false),
+            },'''
+
+# --- crates/css: parse, serialize, interpolate ---
+
+[[mutant]]
+name = "css: allow negative numerator in parse_ratio"
+file = "crates/css/src/properties.rs"
+from = '''    let w = computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?);'''
+to = '''    let w = computed_style::AspectRatio::normalize(parse_number_at_least(input, -100.0)?);'''
+test = ["cargo", "test", "-q", "-p", "css", "aspect_ratio_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: wrong implicit denominator in parse_ratio"
+file = "crates/css/src/properties.rs"
+from = '''    let h = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+        computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?)
+    } else {
+        1.0
+    };'''
+to = '''    let h = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+        computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?)
+    } else {
+        2.0
+    };'''
+test = ["cargo", "test", "-q", "-p", "css", "aspect_ratio_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: drop trailing auto in parse_aspect_ratio"
+file = "crates/css/src/properties.rs"
+from = '''    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        Ok(computed_style::AspectRatio::AutoAndRatio(w, h))
+    } else {
+        Ok(computed_style::AspectRatio::Ratio(w, h))
+    }'''
+to = '''    Ok(computed_style::AspectRatio::Ratio(w, h))'''
+test = ["cargo", "test", "-q", "-p", "css", "aspect_ratio_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: drop calc(infinity) branch in aspect_ratio_to_css"
+file = "crates/css/src/serialize.rs"
+from = '''        if n.is_infinite() {
+            dest.push_str("calc(infinity)");
+        } else {'''
+to = '''        if false && n.is_infinite() {
+            dest.push_str("calc(infinity)");
+        } else {'''
+test = ["cargo", "test", "-q", "-p", "css", "aspect_ratio_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: drop auto prefix in aspect_ratio_to_css"
+file = "crates/css/src/serialize.rs"
+from = '''computed_style::AspectRatio::AutoAndRatio(w, h) => ("auto ", w, h),'''
+to = '''computed_style::AspectRatio::AutoAndRatio(w, h) => ("", w, h),'''
+test = ["cargo", "test", "-q", "-p", "css", "aspect_ratio_parse_and_serialize_specified_values"]
+
+[[mutant]]
+name = "css: interpolate AspectRatio across mismatched auto keyword"
+file = "crates/css/src/interpolate.rs"
+from = '''            (Self::Ratio(aw, ah), Self::Ratio(bw, bh)) => (false, (aw, ah), (bw, bh)),
+            (Self::AutoAndRatio(aw, ah), Self::AutoAndRatio(bw, bh)) => (true, (aw, ah), (bw, bh)),
+            _ => return None,'''
+to = '''            (Self::Ratio(aw, ah), Self::Ratio(bw, bh)) => (false, (aw, ah), (bw, bh)),
+            (Self::AutoAndRatio(aw, ah), Self::AutoAndRatio(bw, bh))
+            | (Self::Ratio(aw, ah), Self::AutoAndRatio(bw, bh))
+            | (Self::AutoAndRatio(aw, ah), Self::Ratio(bw, bh)) => (true, (aw, ah), (bw, bh)),
+            _ => return None,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_log_space_interpolation"]
+
+[[mutant]]
+name = "css: skip degenerate guard in AspectRatio::animate"
+file = "crates/css/src/interpolate.rs"
+from = '''        let ratio = |(w, h): (f32, f32)| -> Option<f64> {
+            if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                let r = f64::from(w) / f64::from(h);
+                (r > 0.0 && r.is_finite()).then_some(r)
+            } else {
+                None
+            }
+        };'''
+to = '''        let ratio = |(w, h): (f32, f32)| -> Option<f64> {
+            Some((f64::from(w) / f64::from(h).max(1.0)).max(0.01))
+        };'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_log_space_interpolation"]
+
+[[mutant]]
+name = "css: use linear instead of log-space interpolation for AspectRatio"
+file = "crates/css/src/interpolate.rs"
+from = '''let value = (ra.ln() + (rb.ln() - ra.ln()) * progress).exp() as f32;'''
+to = '''let value = (ra + (rb - ra) * progress) as f32;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_log_space_interpolation"]
+
+# --- crates/style_resolver: HTML presentational hints ---
+
+[[mutant]]
+name = "style_resolver: allow percentage dimension in img/input aspect-ratio hint"
+file = "crates/style_resolver/src/hints.rs"
+from = '''        if let (Some((w, false)), Some((h, false))) = ('''
+to = '''        if let (Some((w, _)), Some((h, _))) = ('''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_presentational_hints"]
+
+[[mutant]]
+name = "style_resolver: emit aspect-ratio hint on non-image input"
+file = "crates/style_resolver/src/hints.rs"
+from = '''    let image_input = element == HintElement::Input
+        && source
+            .attribute(HintAttribute::Type)
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("image"));'''
+to = '''    let image_input = element == HintElement::Input;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_presentational_hints"]
+
+[[mutant]]
+name = "style_resolver: use case-sensitive type=image match"
+file = "crates/style_resolver/src/hints.rs"
+from = '''.is_some_and(|ty| ty.eq_ignore_ascii_case("image"));'''
+to = '''.is_some_and(|ty| ty == "image");'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_presentational_hints"]
+
+[[mutant]]
+name = "style_resolver: parse canvas hint with dimension_parts instead of integer rules"
+file = "crates/style_resolver/src/hints.rs"
+from = '''            source
+                .attribute(HintAttribute::Width)
+                .and_then(|v| html_non_negative_integer(&v)),
+            source
+                .attribute(HintAttribute::Height)
+                .and_then(|v| html_non_negative_integer(&v)),'''
+to = '''            source
+                .attribute(HintAttribute::Width)
+                .and_then(|v| dimension_parts(&v).map(|(w, _)| w)),
+            source
+                .attribute(HintAttribute::Height)
+                .and_then(|v| dimension_parts(&v).map(|(h, _)| h)),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "aspect_ratio_presentational_hints"]
+
+# --- crates/layout ---
+
+[[mutant]]
+name = "layout: skip aspect_ratio comparison in rare_layout_equal"
+file = "crates/layout/src/lib.rs"
+from = '''        && *object_position == new.object_position
+        && *aspect_ratio == new.aspect_ratio'''
+to = '''        && *object_position == new.object_position'''
+
+[[mutant]]
+name = "layout: forward aspect-ratio on internal table boxes"
+file = "crates/layout/src/lib.rs"
+from = '''        aspect_ratio: if matches!(
+            table::TablePart::of(style.display),
+            Some(part) if part != table::TablePart::Table && part != table::TablePart::Caption
+        ) {
+            None
+        } else {
+            style.rare.aspect_ratio.layout_ratio()
+        },'''
+to = '''        aspect_ratio: style.rare.aspect_ratio.layout_ratio(),'''
+
+[[mutant]]
+name = "layout: ignore aspect_ratio_uses_content_box in taffy_style"
+file = "crates/layout/src/lib.rs"
+from = '''        aspect_ratio_uses_content_box: style.rare.aspect_ratio.uses_content_box(),'''
+to = '''        aspect_ratio_uses_content_box: false,'''
+
+[[mutant]]
+name = "layout: keep natural ratio under size containment in Replaced::effective_ratio"
+file = "crates/layout/src/replaced.rs"
+from = '''        let natural = if contain.contains(Contain::SIZE) || contain.contains(Contain::INLINE_SIZE) {
+            None
+        } else {
+            self.ratio()
+        };'''
+to = '''        let natural = self.ratio();'''
+
+[[mutant]]
+name = "layout: ignore border_box in ratio_height_from_width"
+file = "crates/layout/src/replaced.rs"
+from = '''fn ratio_height_from_width(
+    content_width: f32,
+    ratio: f32,
+    border_box: bool,
+    extra_horizontal: f32,
+    extra_vertical: f32,
+) -> f32 {
+    if border_box {
+        ((content_width + extra_horizontal) / ratio - extra_vertical).max(0.0)
+    } else {
+        content_width / ratio
+    }
+}'''
+to = '''fn ratio_height_from_width(
+    content_width: f32,
+    ratio: f32,
+    _border_box: bool,
+    _extra_horizontal: f32,
+    _extra_vertical: f32,
+) -> f32 {
+    content_width / ratio
+}'''
+
+[[mutant]]
+name = "layout: skip auto-auto explicit ratio transfer in Replaced::unclamped_content_size"
+file = "crates/layout/src/replaced.rs"
+from = '''                    if uses_box_sizing
+                        && n.width > 0.0
+                        && let Some(r) = ratio'''
+to = '''                    if false
+                        && uses_box_sizing
+                        && n.width > 0.0
+                        && let Some(r) = ratio'''
+
+[[mutant]]
+name = "layout: disable aspect-ratio css_width derivation on tables"
+file = "crates/layout/src/table.rs"
+from = '''        let css_width = css_width.or_else(|| {
+            let ratio = aspect_ratio?;
+            let h = css_height?;
+            Some(((h - ratio_adj_y).max(0.0) * ratio + ratio_adj_x).max(table_min))
+        });'''
+to = '''        let css_width = css_width;'''
+
+[[mutant]]
+name = "layout: disable aspect-ratio grid_min_height transfer on tables"
+file = "crates/layout/src/table.rs"
+from = '''                        let grid_min_height = match aspect_ratio {
+                            Some(ratio) if css_height.is_none() && known.height.is_none() => {
+                                let ratio_h = (width - ratio_adj_x).max(0.0) / ratio + ratio_adj_y;
+                                base_grid_min_height.max((ratio_h - inset_y).max(0.0))
+                            }
+                            _ => base_grid_min_height,
+                        };'''
+to = '''                        let grid_min_height = base_grid_min_height;'''
+
+[[mutant]]
+name = "layout: ignore uses_content_box on table aspect-ratio"
+file = "crates/layout/src/table.rs"
+from = '''        let (ratio_adj_x, ratio_adj_y) = if style.rare.aspect_ratio.uses_content_box()
+            || style.box_data.box_sizing == BoxSizing::ContentBox'''
+to = '''        let (ratio_adj_x, ratio_adj_y) = if style.box_data.box_sizing == BoxSizing::ContentBox'''
+
+# --- ../third_party/taffy Patch 2 key branches ---
+
+[[mutant]]
+name = "taffy: ignore box_sizing_adjustment in maybe_apply_aspect_ratio_in_box"
+file = "../third_party/taffy/src/geometry.rs"
+from = '''                (Some(width), None) => {
+                    let inner_w = (width - box_sizing_adjustment.width).max(0.0);
+                    Size { width: Some(width), height: Some(inner_w / ratio + box_sizing_adjustment.height) }
+                }'''
+to = '''                (Some(width), None) => Size { width: Some(width), height: Some(width / ratio) },'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "aspect_ratio_box_sizing"]
+
+[[mutant]]
+name = "taffy: ignore aspect_ratio_uses_content_box in aspect_ratio_box_adjustment"
+file = "../third_party/taffy/src/compute/common/mod.rs"
+from = '''    if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment }'''
+to = '''    box_sizing_adjustment'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "aspect_ratio_box_sizing"]
+
+[[mutant]]
+name = "taffy: ignore scroll container check in applies_aspect_ratio_auto_min_height"
+file = "../third_party/taffy/src/compute/common/mod.rs"
+from = '''        && style.min_size().height.is_auto()
+        && !style.overflow().y.is_scroll_container()'''
+to = '''        && style.min_size().height.is_auto()'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "aspect_ratio_box_sizing"]
+
+[[mutant]]
+name = "taffy: disable auto_min_height branch in block compute_inner"
+file = "../third_party/taffy/src/compute/block.rs"
+from = '''        Some(h) if auto_min_height => f32_max(h, intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height)),'''
+to = '''        Some(h) if false && auto_min_height => f32_max(h, intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height)),'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "aspect_ratio_box_sizing"]
+
+[[mutant]]
+name = "taffy: disable shrink-to-fit ratio transfer in block compute_inner"
+file = "../third_party/taffy/src/compute/block.rs"
+from = '''    let ratio_height = if inputs.sizing_mode == SizingMode::InherentSize {
+        Size { width: Some(container_outer_width), height: None }
+            .maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj)
+            .height
+            .maybe_clamp(min_size.height, max_size.height)
+    } else {
+        None
+    };'''
+to = '''    let ratio_height: Option<f32> = None;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "aspect_ratio_"]
+
+[[mutant]]
+name = "taffy: disable shrink-to-fit ratio transfer in layout_oof_box"
+file = "../third_party/taffy/src/compute/oof.rs"
+from = '''            if known_dimensions.width.is_none() && known_dimensions.height.is_none() {
+                let width_only = Size { width: Some(resolved.width), height: None };
+                if let Some(ratio_h) = width_only.maybe_apply_aspect_ratio_in_box(aspect_ratio, ratio_box_adj).height {
+                    resolved.height = if auto_min_height { f32_max(resolved.height, ratio_h) } else { ratio_h };
+                }
+            }'''
+to = '''            let _ = auto_min_height;'''
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/taffy/Cargo.toml", "--test", "hand_written", "aspect_ratio_box_sizing"]

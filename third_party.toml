@@ -24,7 +24,7 @@ rev = "465373ec5b24249a266f80b399bb14897bac7635"
 repository = "https://github.com/wusyong/taffy"
 # The `machopo` branch: upstream's main (2026-12-08) at `upstream_rev` and the
 # commits in `patches/taffy/`.
-rev = "c07528b209131510d6cec8bd49b904e45c24bd1b"
+rev = "6f90b06e5583f828b4145ecf9b07f7e2d9a648f7"
 upstream = "https://github.com/DioxusLabs/taffy"
 upstream_rev = "6d53ad8f1512974d8bdeb9d1a298702388106173"
 

@@ -4,16 +4,16 @@ Date: Wed, 9 Dec 2026 12:53:24 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 64 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 64 insertions(+)
+ README.machopo.md | 65 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..751b01a8c08de4f131ffbd01e4124b73efede701
+index 0000000000000000000000000000000000000000..1f1c6bb3b19cc64314d12ab515f8ef41793b74b3
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +# taffy (machopo's fork)
 +
 +| | |
@@ -48,6 +48,7 @@ index 0000000000000000000000000000000000000000..751b01a8c08de4f131ffbd01e4124b73
 +| --- | --- | --- |
 +| Don't measure the items' heights for the width of a single-line column | A column flex container that is only asked for its width takes the largest of its items' hypothetical outer widths, each measured at the height its own style gives it, without measuring their heights first: one line breaking less of every paragraph in it. An item whose width follows the height it is given other than through `aspect-ratio` (a measure function's own, a column that wraps) gets the width of its style's height, not of the height it flexes to. Tests: `tests/hand_written/column_width.rs` and the measure count in `caching.rs`. | Drafted, not sent |
 +| Support sizing keywords on min_size and max_size | Change `CoreStyle::{min_size, max_size}` and `Style::{min_size, max_size}` from `Size<LengthPercentageAuto>` to `Size<Dimension>` and resolve `min-content`, `max-content`, `fit-content`, `fit-content(...)`, and `stretch` via `resolve_sizing_keyword` across root, block, float, flexbox, grid, and out-of-flow layout (measuring with `SizingMode::ContentSize`, under which container algorithms ignore their own `min_size` / `max_size`). Tests: `tests/hand_written/min_max_sizing_keywords.rs`. | Not sent |
++| Respect box-sizing and auto min-height for aspect-ratio | Add `Size::maybe_apply_aspect_ratio_in_box`, `CoreStyle::aspect_ratio_uses_content_box` (for CSS Sizing 4 `aspect-ratio: auto <ratio>` under `box-sizing: border-box`), `aspect_ratio_box_adjustment`, and `applies_aspect_ratio_auto_min_height` (CSS Sizing 4 §4.3 automatic content-based minimum height for non-replaced boxes), applying them across `block.rs`, `leaf.rs`, and `oof.rs` (including shrink-to-fit inline width transfer). Tests: `tests/hand_written/aspect_ratio_box_sizing.rs`. | Not sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +Changes are marked with `machopo:` comments. A change meant for upstream

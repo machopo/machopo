@@ -381,3 +381,69 @@ fn dynamic_dir_bdi_contenteditable_and_svg_single_pass_hints() {
     });
     assert_eq!(zero_attr_bdi_dir, Direction::Rtl);
 }
+
+/// HTML `width` / `height` attributes map to `aspect-ratio: auto w / h` on
+/// `<img>`, `<input type="image">` (dimension rules, rejecting `%`), and
+/// `<canvas>` (non-negative integers, without mapping CSS `width` / `height`),
+/// while leaving `<iframe>` and other `<input>` types at `auto`.
+#[test]
+fn aspect_ratio_presentational_hints() {
+    use computed_style::{AspectRatio, Size};
+    let mut page = Page::new(
+        "<img id=img1 width=10 height=20>
+         <img id=img-dec width=0.5 height=1.5>
+         <img id=img-tail width=50pp height=25xx>
+         <img id=img-zero width=0 height=1>
+         <img id=img-pct width=10% height=20>
+         <img id=img-one width=10>
+         <input id=inp-img type=image width=16 height=9>
+         <input id=inp-sub type=submit width=16 height=9>
+         <canvas id=cv-int width=10 height=20></canvas>
+         <canvas id=cv-dec width=0.5 height=1.5></canvas>
+         <canvas id=cv-pct width=10% height=20></canvas>
+         <canvas id=cv-bad width=xx height=20></canvas>
+         <iframe id=ifr width=300 height=150></iframe>",
+    );
+    let ar = |page: &mut Page, id: &str| page.style(id).rare.aspect_ratio;
+    assert_eq!(ar(&mut page, "img1"), AspectRatio::AutoAndRatio(10.0, 20.0));
+    assert_eq!(
+        ar(&mut page, "img-dec"),
+        AspectRatio::AutoAndRatio(0.5, 1.5)
+    );
+    assert_eq!(
+        ar(&mut page, "img-tail"),
+        AspectRatio::AutoAndRatio(50.0, 25.0)
+    );
+    assert_eq!(
+        ar(&mut page, "img-zero"),
+        AspectRatio::AutoAndRatio(0.0, 1.0)
+    );
+    assert_eq!(ar(&mut page, "img-pct"), AspectRatio::Auto);
+    assert_eq!(ar(&mut page, "img-one"), AspectRatio::Auto);
+    assert_eq!(
+        ar(&mut page, "inp-img"),
+        AspectRatio::AutoAndRatio(16.0, 9.0)
+    );
+    assert_eq!(ar(&mut page, "inp-sub"), AspectRatio::Auto);
+    assert_eq!(
+        ar(&mut page, "cv-int"),
+        AspectRatio::AutoAndRatio(10.0, 20.0)
+    );
+    assert_eq!(page.style("cv-int").box_data.width, Size::Auto);
+    assert_eq!(page.style("cv-int").box_data.height, Size::Auto);
+    assert_eq!(ar(&mut page, "cv-dec"), AspectRatio::AutoAndRatio(0.0, 1.0));
+    assert_eq!(
+        ar(&mut page, "cv-pct"),
+        AspectRatio::AutoAndRatio(10.0, 20.0)
+    );
+    assert_eq!(ar(&mut page, "cv-bad"), AspectRatio::Auto);
+    assert_eq!(ar(&mut page, "ifr"), AspectRatio::Auto);
+
+    // Changing `<input type>` updates its `aspect-ratio` hint.
+    page.with("inp-sub", |cx, el| cx.set_attribute(el, "type", "IMAGE"));
+    page.recalc();
+    assert_eq!(
+        ar(&mut page, "inp-sub"),
+        AspectRatio::AutoAndRatio(16.0, 9.0)
+    );
+}

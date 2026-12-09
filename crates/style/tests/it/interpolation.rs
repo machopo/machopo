@@ -1049,3 +1049,43 @@ fn sizing_keywords_and_fit_content_limit() {
         &[(0.5, "fit-content(calc(25% + 5px))")],
     );
 }
+
+/// `aspect-ratio` interpolates in log space when both endpoints are
+/// non-degenerate and match `auto` keyword presence; otherwise it steps at 50%.
+#[test]
+fn aspect_ratio_log_space_interpolation() {
+    assert!(interpolates("aspect-ratio", "1 / 2", "2 / 1"));
+    assert_at(
+        "aspect-ratio",
+        "1 / 2",
+        "2 / 1",
+        &[
+            (-0.5, "0.25 / 1"),
+            (0.0, "0.5 / 1"),
+            (0.5, "1 / 1"),
+            (1.0, "2 / 1"),
+            (1.5, "4 / 1"),
+        ],
+    );
+    assert_at(
+        "aspect-ratio",
+        "auto 1 / 2",
+        "auto 2 / 1",
+        &[
+            (-0.5, "auto 0.25 / 1"),
+            (0.5, "auto 1 / 1"),
+            (1.5, "auto 4 / 1"),
+        ],
+    );
+    assert!(!interpolates("aspect-ratio", "auto", "2 / 1"));
+    assert!(!interpolates("aspect-ratio", "auto 1 / 1", "2 / 1"));
+    assert!(!interpolates("aspect-ratio", "1 / 0", "1 / 1"));
+    assert!(!interpolates("aspect-ratio", "1 / 1", "0 / 1"));
+    assert!(!interpolates("aspect-ratio", "1e40 / 1", "1 / 1"));
+    assert_at(
+        "aspect-ratio",
+        "auto",
+        "2 / 1",
+        &[(0.49, "auto"), (0.5, "2 / 1")],
+    );
+}

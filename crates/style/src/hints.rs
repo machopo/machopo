@@ -215,6 +215,8 @@ pub(crate) fn hint_element_local(local: NameId) -> Option<HintElement> {
         local::HR => HintElement::Hr,
         local::IMG => HintElement::Img,
         local::IFRAME => HintElement::Iframe,
+        local::CANVAS => HintElement::Canvas,
+        local::INPUT => HintElement::Input,
         _ => return None,
     })
 }

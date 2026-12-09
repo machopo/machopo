@@ -74,6 +74,7 @@ impl LonghandId {
             | MinHeight
             | MaxWidth
             | MaxHeight
+            | AspectRatio
             | MarginTop
             | MarginRight
             | MarginBottom
@@ -377,6 +378,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Isolation
         | ObjectFit
         | ObjectPosition
+        | AspectRatio
         | Clip
         | ClipPath
         | WebkitBoxOrient
@@ -853,6 +855,39 @@ impl Animate for Size {
             }
             _ => None,
         }
+    }
+}
+
+impl Animate for computed_style::AspectRatio {
+    /// Log-space interpolation of non-degenerate ratios with matching `auto`
+    /// keyword presence (css-values 4 `#combine-ratio`; Blink's
+    /// `CSSAspectRatioInterpolationType`).
+    fn animate(&self, other: &Self, progress: f64, _cx: Context<'_>) -> Option<Self> {
+        let (has_auto, a, b) = match (*self, *other) {
+            (Self::Ratio(aw, ah), Self::Ratio(bw, bh)) => (false, (aw, ah), (bw, bh)),
+            (Self::AutoAndRatio(aw, ah), Self::AutoAndRatio(bw, bh)) => (true, (aw, ah), (bw, bh)),
+            _ => return None,
+        };
+        let ratio = |(w, h): (f32, f32)| -> Option<f64> {
+            if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                let r = f64::from(w) / f64::from(h);
+                (r > 0.0 && r.is_finite()).then_some(r)
+            } else {
+                None
+            }
+        };
+        let (ra, rb) = (ratio(a)?, ratio(b)?);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "computed aspect-ratio stores f32; overflow becomes +infinity (degenerate)"
+        )]
+        let value = (ra.ln() + (rb.ln() - ra.ln()) * progress).exp() as f32;
+        let width = Self::normalize(value.max(0.0));
+        Some(if has_auto {
+            Self::AutoAndRatio(width, 1.0)
+        } else {
+            Self::Ratio(width, 1.0)
+        })
     }
 }
 
@@ -2033,6 +2068,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TransformBox => field!(effects.transform_box),
         ObjectFit => field!(rare.object_fit),
         ObjectPosition => field!(rare.object_position),
+        AspectRatio => field!(rare.aspect_ratio),
         Clip => field!(rare.clip),
         ClipPath => field!(rare.clip_path),
         WebkitBoxOrient => field!(rare.box_orient),

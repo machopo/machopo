@@ -125,6 +125,7 @@ pub enum LonghandId {
     TransformBox,
     ObjectFit,
     ObjectPosition,
+    AspectRatio,
     WebkitBoxOrient,
     WebkitBoxDirection,
     WebkitBoxPack,
@@ -531,7 +532,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 252] = [
+    pub const ALL: [Self; 253] = [
         Display,
         BoxSizing,
         Position,
@@ -607,6 +608,7 @@ impl LonghandId {
         TransformBox,
         ObjectFit,
         ObjectPosition,
+        AspectRatio,
         WebkitBoxOrient,
         WebkitBoxDirection,
         WebkitBoxPack,
@@ -884,6 +886,7 @@ impl LonghandId {
             "transform-box" => TransformBox,
             "object-fit" => ObjectFit,
             "object-position" => ObjectPosition,
+            "aspect-ratio" => AspectRatio,
             "-webkit-box-orient" => WebkitBoxOrient,
             "-webkit-box-direction" => WebkitBoxDirection,
             "-webkit-box-pack" => WebkitBoxPack,
@@ -1145,6 +1148,7 @@ impl LonghandId {
             TransformBox => "transform-box",
             ObjectFit => "object-fit",
             ObjectPosition => "object-position",
+            AspectRatio => "aspect-ratio",
             WebkitBoxOrient => "-webkit-box-orient",
             WebkitBoxDirection => "-webkit-box-direction",
             WebkitBoxPack => "-webkit-box-pack",
@@ -1934,6 +1938,7 @@ impl LonghandId {
             ObjectPosition => {
                 Value::ObjectPosition(Box::new(SpecifiedPosition::parse_position(input)?))
             }
+            AspectRatio => Value::AspectRatio(parse_aspect_ratio(input)?),
             // Blink's keywords: no `inline-axis` and `block-axis`.
             WebkitBoxOrient => Value::BoxOrient(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
@@ -3078,6 +3083,34 @@ impl SizeValue {
     }
 }
 
+fn parse_ratio<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (f32, f32)> {
+    let w = computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?);
+    let h = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+        computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?)
+    } else {
+        1.0
+    };
+    Ok((w, h))
+}
+
+/// Parses `aspect-ratio`: `auto || <ratio>` (css-sizing 4 §4.1).
+fn parse_aspect_ratio<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, computed_style::AspectRatio> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(match input.try_parse(parse_ratio) {
+            Ok((w, h)) => computed_style::AspectRatio::AutoAndRatio(w, h),
+            Err(_) => computed_style::AspectRatio::Auto,
+        });
+    }
+    let (w, h) = parse_ratio(input)?;
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        Ok(computed_style::AspectRatio::AutoAndRatio(w, h))
+    } else {
+        Ok(computed_style::AspectRatio::Ratio(w, h))
+    }
+}
+
 fn auto_or<'i>(
     input: &mut Parser<'i, '_>,
     negative: bool,
@@ -3198,6 +3231,7 @@ pub enum Value {
     TabSize(SpecifiedTabSize),
     ObjectFit(computed_style::ObjectFit),
     ObjectPosition(Box<SpecifiedPosition>),
+    AspectRatio(computed_style::AspectRatio),
     BoxOrient(computed_style::BoxOrient),
     BoxDirection(computed_style::BoxDirection),
     BoxPack(computed_style::BoxPack),
@@ -5141,6 +5175,7 @@ pub fn apply(
         (ObjectPosition, Value::ObjectPosition(v)) => {
             style.rare_mut().object_position = v.compute(cx)
         }
+        (AspectRatio, Value::AspectRatio(v)) => style.rare_mut().aspect_ratio = v,
         (WebkitBoxOrient, Value::BoxOrient(v)) => style.rare_mut().box_orient = v,
         (WebkitBoxDirection, Value::BoxDirection(v)) => style.rare_mut().box_direction = v,
         (WebkitBoxPack, Value::BoxPack(v)) => style.rare_mut().box_pack = v,
@@ -5716,6 +5751,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TransformBox => set_effects!(to, transform_box, from.effects.transform_box),
         ObjectFit => to.rare_mut().object_fit = from.rare.object_fit,
         ObjectPosition => to.rare_mut().object_position = from.rare.object_position,
+        AspectRatio => to.rare_mut().aspect_ratio = from.rare.aspect_ratio,
         WebkitBoxOrient => to.rare_mut().box_orient = from.rare.box_orient,
         WebkitBoxDirection => to.rare_mut().box_direction = from.rare.box_direction,
         WebkitBoxPack => to.rare_mut().box_pack = from.rare.box_pack,

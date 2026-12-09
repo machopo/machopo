@@ -198,6 +198,69 @@ impl MaxSize {
     }
 }
 
+/// `aspect-ratio` (css-sizing 4; Blink's `StyleAspectRatio`): `auto`,
+/// `<ratio>`, or `auto <ratio>`. Raw numerator and denominator (including
+/// degenerate `0` or `infinity`) are retained for serialization; `NaN` and
+/// `-0.0` are normalized to `0.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AspectRatio {
+    Auto,
+    Ratio(f32, f32),
+    AutoAndRatio(f32, f32),
+}
+
+impl AspectRatio {
+    /// Normalizes `NaN` and `-0.0` to `0.0` so stored ratios censor `NaN`
+    /// (matching `ComputedStyle`'s `PartialEq` invariant) and never serialize
+    /// `-0`.
+    pub fn normalize(value: f32) -> f32 {
+        if value.is_nan() || value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    }
+
+    /// The preferred width-over-height ratio for layout, or `None` for `auto`
+    /// and degenerate ratios (either side `<= 0`, non-finite, or overflowing /
+    /// underflowing quotient).
+    pub fn layout_ratio(self) -> Option<f32> {
+        let (w, h) = match self {
+            Self::Auto => return None,
+            Self::Ratio(w, h) | Self::AutoAndRatio(w, h) => (w, h),
+        };
+        if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+            let r = w / h;
+            (r > 0.0 && r.is_finite()).then_some(r)
+        } else {
+            None
+        }
+    }
+
+    /// Whether CSS Sizing 4 §4.1 forces `aspect-ratio` to apply to the content
+    /// box even when `box-sizing` is `border-box` (true whenever the `auto`
+    /// keyword is present).
+    pub fn uses_content_box(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoAndRatio(..))
+    }
+
+    /// Resolves `aspect-ratio` for a replaced element with optional natural
+    /// ratio, returning `(effective_ratio, applies_to_box_sizing)`. Whenever
+    /// `auto` is present (or a degenerate `<ratio>` falls back to `auto`), the
+    /// ratio applies to the content box; only a standalone non-degenerate
+    /// `<ratio>` honors `box-sizing: border-box` (css-sizing 4 §4.1).
+    pub fn resolve_for_replaced(self, natural_ratio: Option<f32>) -> (Option<f32>, bool) {
+        match self {
+            Self::Auto => (natural_ratio, false),
+            Self::AutoAndRatio(..) => (natural_ratio.or_else(|| self.layout_ratio()), false),
+            Self::Ratio(..) => match self.layout_ratio() {
+                Some(r) => (Some(r), true),
+                None => (natural_ratio, false),
+            },
+        }
+    }
+}
+
 /// `flex-basis`: `content`, or a size as for `width`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FlexBasis {
@@ -2978,6 +3041,7 @@ pub struct RareNonInherited {
     pub content: Content,
     pub object_fit: ObjectFit,
     pub object_position: Position2D,
+    pub aspect_ratio: AspectRatio,
     /// The `-webkit-box` longhands: they apply to a `-webkit-box` and its
     /// items only.
     pub box_orient: BoxOrient,
@@ -3565,6 +3629,7 @@ impl ComputedStyle {
                 content: Content::Normal,
                 object_fit: ObjectFit::Fill,
                 object_position: Position2D::CENTER,
+                aspect_ratio: AspectRatio::Auto,
                 box_orient: BoxOrient::Horizontal,
                 box_direction: BoxDirection::Normal,
                 box_pack: BoxPack::Start,

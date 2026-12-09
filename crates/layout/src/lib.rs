@@ -721,6 +721,7 @@ fn rare_layout_equal(
         content,
         object_fit,
         object_position,
+        aspect_ratio,
         box_orient,
         box_direction,
         box_pack,
@@ -766,6 +767,7 @@ fn rare_layout_equal(
         && *content == new.content
         && *object_fit == new.object_fit
         && *object_position == new.object_position
+        && *aspect_ratio == new.aspect_ratio
         && *box_orient == new.box_orient
         && *box_direction == new.box_direction
         && *box_pack == new.box_pack
@@ -955,14 +957,24 @@ fn replaced_taffy_style(
 ) -> taffy::Style {
     use taffy::Dimension;
 
+    let (effective_ratio, uses_box_sizing) = replaced.effective_ratio(style);
     if let Some(container) = container {
         let mut taffy_style = taffy_style(style, calcs);
+        taffy_style.aspect_ratio = if uses_box_sizing {
+            effective_ratio
+        } else {
+            None
+        };
         taffy_style.item_is_replaced =
             container.display.is_grid() && replaced.natural_size().is_some();
         return taffy_style;
     }
     let mut taffy_style = taffy_style(style, calcs);
-    taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
+    taffy_style.aspect_ratio = None;
+    let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
+    if !border_box_ratio {
+        taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
+    }
     // Only a natural ratio: its margin box the containing block's width
     // (CSS 2 § 10.3.3's `auto` width, as a block's), the height through
     // the ratio (`Replaced::fills_width`).
@@ -987,7 +999,8 @@ fn replaced_taffy_style(
         leave(style.surround.padding.right);
         taffy_style.size.width = Dimension::calc(calcs.handle(px, percent, true));
         taffy_style.size.height = Dimension::auto();
-        taffy_style.aspect_ratio = replaced.ratio();
+        taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
+        taffy_style.aspect_ratio = effective_ratio;
         return taffy_style;
     }
     // What the element would be with no containing block: pixel sizes and
@@ -995,13 +1008,21 @@ fn replaced_taffy_style(
     // with percentages of the containing block it knows (a `max-width:
     // 100%` resolved against no width here would be 0).
     let known = replaced.unclamped_content_size(style, Some(0.0));
-    let ratio = replaced.ratio();
+    let ratio = effective_ratio;
+    let pad_border_x = style.border.width.left
+        + style.border.width.right
+        + style.surround.padding.left.px().unwrap_or(0.0)
+        + style.surround.padding.right.px().unwrap_or(0.0);
+    let pad_border_y = style.border.width.top
+        + style.border.width.bottom
+        + style.surround.padding.top.px().unwrap_or(0.0)
+        + style.surround.padding.bottom.px().unwrap_or(0.0);
     // The intrinsic size keywords are its natural size, as `auto`.
     // A percentage (or a `calc()` with one) stays as `taffy_style` has it.
     taffy_style.size.width = match style.box_data.width {
         Size::LengthPercentage(v) if v.has_percent() => taffy_style.size.width,
         Size::Stretch => taffy_style.size.width,
-        _ => Dimension::length(known.width),
+        _ => Dimension::length(known.width + if border_box_ratio { pad_border_x } else { 0.0 }),
     };
     let height_is_px = matches!(
         style.box_data.height,
@@ -1025,7 +1046,7 @@ fn replaced_taffy_style(
             taffy_style.aspect_ratio = Some(ratio);
             Dimension::auto()
         }
-        _ => Dimension::length(known.height),
+        _ => Dimension::length(known.height + if border_box_ratio { pad_border_y } else { 0.0 }),
     };
     taffy_style
 }
@@ -2944,7 +2965,13 @@ impl BoxTree {
                 |_, _| 0.0,
                 |_, _| {
                     let known = content_box_size(known, inset);
-                    let size = sizing.measure(known.width, known.height);
+                    let size = sizing.measure(
+                        style,
+                        known.width,
+                        known.height,
+                        inset.left + inset.right,
+                        inset.top + inset.bottom,
+                    );
                     taffy::Size {
                         width: size.width,
                         height: size.height,
@@ -2998,7 +3025,13 @@ impl BoxTree {
                 |_, _| 0.0,
                 |_, _| {
                     let known = content_box_size(known, inset);
-                    let size = replaced.measure(known.width, known.height);
+                    let size = replaced.measure(
+                        style,
+                        known.width,
+                        known.height,
+                        inset.left + inset.right,
+                        inset.top + inset.bottom,
+                    );
                     taffy::Size {
                         width: size.width,
                         height: size.height,
@@ -3063,7 +3096,13 @@ impl BoxTree {
         let parent = inputs.parent_size.width;
         let calc = |handle, basis| self.resolve_calc_value(handle, basis);
         if inputs.sizing_mode == SizingMode::InherentSize
-            && style.size.width.maybe_resolve(parent, calc).is_some()
+            && (style.size.width.maybe_resolve(parent, calc).is_some()
+                || (style.aspect_ratio.is_some()
+                    && style
+                        .size
+                        .height
+                        .maybe_resolve(inputs.parent_size.height, calc)
+                        .is_some()))
         {
             return None;
         }
@@ -3429,6 +3468,9 @@ impl taffy::CoreStyle for ContainerStyle<'_> {
     }
     fn aspect_ratio(&self) -> Option<f32> {
         self.style.aspect_ratio()
+    }
+    fn aspect_ratio_uses_content_box(&self) -> bool {
+        self.style.aspect_ratio_uses_content_box()
     }
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         self.style.margin()
@@ -4236,6 +4278,17 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
             BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
         },
+        // Internal table boxes (rows, row groups, columns, column groups,
+        // cells) ignore `aspect-ratio` (css-sizing 4 §4.1).
+        aspect_ratio: if matches!(
+            table::TablePart::of(style.display),
+            Some(part) if part != table::TablePart::Table && part != table::TablePart::Caption
+        ) {
+            None
+        } else {
+            style.rare.aspect_ratio.layout_ratio()
+        },
+        aspect_ratio_uses_content_box: style.rare.aspect_ratio.uses_content_box(),
         size: taffy::Size {
             width: sized(style.box_data.width),
             height: sized(style.box_data.height),

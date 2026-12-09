@@ -599,6 +599,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             dest.push(' ');
             crate::background::position_component_to_css(position.y, dest);
         }
+        AspectRatio => crate::serialize::aspect_ratio_to_css(style.rare.aspect_ratio, dest),
         WebkitBoxOrient => dest.push_str(crate::serialize::box_orient_name(style.rare.box_orient)),
         WebkitBoxDirection => dest.push_str(crate::serialize::box_direction_name(
             style.rare.box_direction,
