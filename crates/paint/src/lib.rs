@@ -37,6 +37,8 @@ mod background;
 mod clip_path;
 mod filter;
 mod hit_test;
+#[cfg(debug_assertions)]
+mod ink_check;
 mod intersection;
 mod layerize;
 mod paint_controller;
@@ -61,8 +63,8 @@ use gfx::{
     Transform,
 };
 use layout::{
-    BoxFragment, BoxRole, CollapsedBorders, InlineBoxFragment, LineEndKind, LineFragment, RunFont,
-    TextFragment,
+    BoxFragment, BoxRole, CollapsedBorders, FOCUS_RING_WIDTH, InlineBoxFragment, LineEndKind,
+    LineFragment, RunFont, TextFragment,
 };
 use smallvec::SmallVec;
 
@@ -1839,6 +1841,8 @@ fn paint_with(
         subsequences: 0,
         glyph_ids: Vec::new(),
         glyph_positions: Vec::new(),
+        #[cfg(debug_assertions)]
+        ink_check: ink_check::InkCheck::default(),
     };
 
     painter.document(layout_view, document_size, PropertyTreeState::ROOT, true);
@@ -1891,6 +1895,10 @@ struct Painter<'a> {
     /// run allocates only what it keeps.
     glyph_ids: Vec<u16>,
     glyph_positions: Vec<PointF>,
+    /// The box the items recorded now are for, which debug builds check
+    /// they are in the ink of.
+    #[cfg(debug_assertions)]
+    ink_check: ink_check::InkCheck,
 }
 
 impl Painter<'_> {
@@ -1973,6 +1981,8 @@ impl Painter<'_> {
     }
 
     fn push_item(&mut self, state: PropertyTreeState, item: DisplayItem, cached: Option<usize>) {
+        #[cfg(debug_assertions)]
+        self.ink_check.check(self.pre, state, &item);
         let index = self.artifact.items.len();
         let alone = matches!(
             item.kind,
@@ -2269,6 +2279,8 @@ impl Painter<'_> {
             return;
         }
         let properties = self.pre.properties(fragment);
+        #[cfg(debug_assertions)]
+        let outer = self.ink_check.own(self.pre, fragment, &properties);
         let origin = properties.offset;
         let dsf = self.pre.device_scale_factor;
         let per_row = (columns + 1) * 2;
@@ -2336,6 +2348,8 @@ impl Painter<'_> {
                 properties.local,
             );
         }
+        #[cfg(debug_assertions)]
+        self.ink_check.restore(outer);
     }
 
     /// One side of a border drawn in `rect` (the top, `i` 0, or the left,
@@ -2405,6 +2419,8 @@ impl Painter<'_> {
             return;
         }
         let properties = self.pre.properties(fragment);
+        #[cfg(debug_assertions)]
+        let outer = self.ink_check.own(self.pre, fragment, &properties);
         let skips_background =
             self.skip_background.is_some() && fragment.node == self.skip_background;
         let cached = self.previous.and_then(|previous| {
@@ -2434,6 +2450,8 @@ impl Painter<'_> {
                 self.box_decoration(fragment, &properties, skips_background);
             }
         }
+        #[cfg(debug_assertions)]
+        self.ink_check.restore(outer);
         let end = self.artifact.items.len();
         // Its border box, found by hit testing unless hidden or `pointer-
         // events: none` (the target is cheaper made again than kept).
@@ -2704,6 +2722,8 @@ impl Painter<'_> {
             let address = Arc::as_ptr(fragment);
             let painted = &self.cache.boxes[&address];
             let (properties, cached) = (painted.properties, painted.cached.clone());
+            #[cfg(debug_assertions)]
+            let outer = self.ink_check.own(self.pre, fragment, &properties);
             let start = self.start();
             match cached {
                 // With atomic inlines, its lines are painted again: they
@@ -2738,6 +2758,8 @@ impl Painter<'_> {
             // The caret after it all, painted anew each time: taking the
             // box's items from the last paint leaves it out.
             self.caret(fragment, &properties);
+            #[cfg(debug_assertions)]
+            self.ink_check.restore(outer);
         }
         if children_on_lines(fragment) {
             return;
@@ -3053,6 +3075,8 @@ impl Painter<'_> {
         }
         if fragment.role != BoxRole::LayoutView {
             let properties = self.cache.boxes[&Arc::as_ptr(fragment)].properties;
+            #[cfg(debug_assertions)]
+            let outer = self.ink_check.own(self.pre, fragment, &properties);
             let rect = RectF::new(
                 properties.offset.x,
                 properties.offset.y,
@@ -3078,6 +3102,8 @@ impl Painter<'_> {
                     }
                 }
             }
+            #[cfg(debug_assertions)]
+            self.ink_check.restore(outer);
         }
         if children_on_lines(fragment) || paints_children_whole(fragment) {
             return;
@@ -4570,10 +4596,6 @@ fn best_dash_gap(length: f32, dash: f32, gap: f32, closed: bool) -> f32 {
         max_gap
     }
 }
-
-/// The focus ring's width (Chrome's for `outline: auto 1px`): 2px of the
-/// outline color and 1px of white.
-const FOCUS_RING_WIDTH: f32 = 3.0;
 
 /// Rounds each edge to the nearest device pixel (`dsf` of them per CSS px),
 /// like Blink's `PixelSnappedIntRect`, so adjacent boxes share an edge

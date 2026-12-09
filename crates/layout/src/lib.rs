@@ -61,6 +61,7 @@ mod counters;
 mod font_features;
 mod fragment;
 mod geometry;
+mod ink;
 mod inline;
 mod list_items;
 mod logical;
@@ -121,6 +122,7 @@ pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_quads, box_transform,
     client_rects, element_box, pseudo_box_quads, scroll_size, text_rects,
 };
+pub use ink::FOCUS_RING_WIDTH;
 use inline::{
     AtomicInlines, AtomicLayout, Edge, FloatBand, FloatBands, InlineContent, InlineItem, PassedUp,
     relative_offset,
@@ -1753,8 +1755,9 @@ impl BoxTree {
             .any(|child| child.fragment.sticky_below || sticky::sticks(&child.fragment));
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
-        let fragment = Arc::new(BoxFragment {
+        let mut fragment = BoxFragment {
             reach: Reach::of_box(size, fixed_to_viewport, &b.style, &lines, &children),
+            ink: gfx::RectF::default(),
             node: b.node,
             pseudo: b.pseudo,
             role: b.role,
@@ -1808,7 +1811,9 @@ impl BoxTree {
             out_of_flow,
             inline_lines: fragment::InlineLines::new(&lines),
             lines,
-        });
+        };
+        fragment.ink = ink::of_box(&fragment);
+        let fragment = Arc::new(fragment);
         b.fragment = Some(fragment.clone());
         b.needs_fragment = false;
         b.needs_layout = false;
@@ -5415,6 +5420,7 @@ mod reach_tests {
         };
         Arc::new(BoxFragment {
             reach,
+            ink: gfx::RectF::default(),
             node: None,
             pseudo: None,
             role: BoxRole::Other,

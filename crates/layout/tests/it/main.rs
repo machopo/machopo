@@ -23,6 +23,7 @@ mod form_controls;
 mod generated;
 mod geometry;
 mod grid;
+mod ink;
 mod inline;
 mod inline_block;
 mod line_breaks;

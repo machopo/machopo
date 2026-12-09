@@ -204,7 +204,7 @@ impl Painter<'_> {
         // its own space: turned with it (`SVGModelObjectPainter::
         // PaintOutline`).
         if node.style.rare.outline_style.is_drawn()
-            && let Some(rect) = outline_rect(node)
+            && let Some(rect) = node.outline_rect()
         {
             let state = self.pre.svg_states[&(node as *const SvgNode)];
             self.outline(
@@ -356,31 +356,6 @@ impl Painter<'_> {
             );
         }
     }
-}
-
-/// What an SVG element's outline goes around, in its space (its
-/// `transform` aside): what it draws, a stroke's half width included, a
-/// container's children's together (Blink's
-/// `VisualRectInLocalSVGCoordinates`); `None` if it draws nothing.
-fn outline_rect(node: &SvgNode) -> Option<RectF> {
-    let rect = match &node.kind {
-        SvgNodeKind::Shape(shape) => {
-            let bbox = shape.path.as_ref().and(shape.bbox)?;
-            let stroked = shape.stroke_width > 0.0 && node.style.svg.stroke != SvgPaint::None;
-            if stroked {
-                bbox.inset(-shape.stroke_width / 2.0)
-            } else {
-                bbox
-            }
-        }
-        SvgNodeKind::Text(text) => text.bounds?,
-        SvgNodeKind::Container(children) => children
-            .iter()
-            .filter_map(|child| Some(child.transform.map_rect(outline_rect(child)?)))
-            .reduce(|a, b| a.union(&b))?,
-        SvgNodeKind::Hidden(_) => return None,
-    };
-    Some(node.content_transform.map_rect(rect))
 }
 
 /// A shape's bounds in its space, its stroke's reach included: where hit

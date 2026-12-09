@@ -122,10 +122,21 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 
 ### 2. 盒子的 ink 範圍存在 fragment 上
 
-- layout 建 fragment 時算，照 scrollable overflow（`BoxFragment` 的 `reach`，`Reach::of_box`）的做法一層一層合：自己的 border box 加陰影和 outline、每一行文字的 ink、每個子 fragment 的（移到自己的原點）。裁內容的盒子只算自己的。
+- layout 建 fragment 時算（`layout` 的 `ink::of_box`，存在 `BoxFragment::ink`），照 scrollable overflow（`BoxFragment` 的 `reach`，`Reach::of_box`）的做法一層一層合：
+  - 自己的 border box 加外側的陰影（位移、spread、模糊半徑的 1.5 倍，也就是 3σ；`inset` 的在裡面）和 outline（`outline-offset` 加寬度，`auto` 是 focus ring 的 3 px；往內翻過來時照 paint 以中心至少兩倍寬）。
+  - 每一行的 ink：每段文字的（第 1 段）加上裝飾線、文字的陰影、選取時畫的框（文字的 advance 乘行高：paint 在 `text-overflow` 藏起來的字上也畫選取，文字的 ink 不含它們）和 `::selection` 自己的裝飾線、陰影；行內盒子自己的（背景、陰影、outline，和盒子一樣算）；選取跨過行尾時畫的那一格（`LineEnd::reach`：換行符號的那一格從行的文字的結尾加上掛在行外的空白算，不碰還沒算的 cluster）。裝飾線的位置和粗細照 paint 的 `line_ops` 的公式（粗細至少 1；底線的 `auto`、`from-font`、`under` 和 `text-underline-offset`；上線在上面一個粗細；刪除線在 ascent 的三分之二；`double` 的第二條、`wavy` 的振幅）。line clamp 藏起來的行不算。
+  - 每個不是 stacked 的子 fragment 的（移到自己的原點）；layout 藏起來的（`visibility: collapse` 的列、所在的欄都 collapse 的格子）不算。
+  - `<svg>` 的內容畫到的範圍經過 `viewBox`（形狀的外框加描邊：寬度的一半乘上 miter 和方形端點能超出的倍數，和 paint 的 `visual_rect` 一樣，矩形、圓、橢圓也是。它們的角其實只到寬度的一半，原本照 layout 的 stroke bounding box 這樣算，WPT 的交叉檢查抓到 paint 記錄的 SVG 圖片裡描邊的矩形超出 ink，改成和 paint 一樣；收緊 paint 的範圍會動到 invalidation 和 hit test，不在這一段做；文字的 ink 加描邊；巢狀的 `<svg>` 照它的 viewport 裁；outline；filter；`transform`）；被替換元素的內容（`object-fit` 放到 content box 外時）。
+  - 裁內容的盒子裡面的只算 border box 裡的：真正的 clip（padding box；`<svg>`、被替換元素是 content box）在 border box 裡，border box 本來就在 ink 裡，裁到它結果一樣，少一段照各種盒子找 clip 的算法；只差在只裁一個軸時，整個落在 border 那一條裡的內容多算了另一個軸的範圍（只會多、不會少）。原本照 clip 本身裁，寫完發現裁到 border box 等價而且簡單，改掉。只裁一個軸的 `overflow: clip` 只裁那個軸，`contain: paint` 兩個軸都裁。原本寫「`overflow-clip-margin` 照規範加上」：machopo 沒有這個屬性，不加。
+  - table 的 collapsed border 不另外算：table 自己的 border 是每一邊最寬的邊的一半（`table_border`），畫的都在 border box 裡。原本照格線往外放寬最寬的邊的一半另外合進去，寫測試時發現多餘（上下還多算了），拿掉，交由交叉檢查守。
+- 盒子上存一個矩形，自己的和裡面的不分開存（Blink 分開存，用在一次判斷整個 layer 的自己和裡面；machopo 不是 stacked 的子盒子本來就一個一個走）。每一行不另外存：第 3 段裁的單位是盒子，一個 block 很多行（長的 `<pre>`）時要不要一行一行裁，第 3 段量了再看。
+- 會移動像素的 filter 存的時候就套上（WebKit 和 Firefox 存套過 filter 的範圍，Blink 判斷時才套）：和 compositor 的 `ImageFilter::reach` 同一個算法（blur 的 3σ；drop-shadow 的位移較大的一個加 3σ，σ 是半徑的一半），layout 從 style 算。不裁內容的 SVG 根元素（Font Awesome 的圖示設 `overflow: visible`）算進它的內容畫到的範圍。
 - 從 border box 的原點算，和位置無關：盒子被推著移動時不用重算。只影響 paint 的 style 改變也重建 fragment（`mark_needs_fragment`），所以不會過期，不需要 Blink 在 layout 之後另外那一趟。
-- 用一個平移表達不了的（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）怎麼算，這一段開始前定。
-- debug build 的交叉檢查：paint 記錄的每個 item 的 `visual_rect` 都在它的 fragment 的 ink 範圍裡。
+- stacked 的子孫（定位的四種和 stacking context：不是平移的 transform、`position: fixed`、sticky 都在裡面）不算進祖先的 ink：paint 本來就在 stacking context 的清單裡另外畫它們，第 3 段各自判斷（第 9 條）。所以算進去的都只平移。
+- 用 CSS px 算，不對齊 device pixel：layout 不知道 device scale factor。paint 對齊之後邊緣最多多出幾個 device pixel（盒子的邊半個；outline 的矩形和 offset 各半個、寬度進位到整數；裝飾線的位置進位三次、粗細一次），交叉檢查和第 3 段的判斷把 ink 往外多放 3 個 device pixel（`paint` 的 `SNAP_SLACK`，換成 CSS px 是除以 device scale factor）。
+- debug build 的交叉檢查（`paint` 的 `ink_check`）：盒子的背景、collapsed border、行、outline 四個階段記錄的每個 item，`visual_rect` 經過它和盒子之間的 clip（盒子自己的 overflow clip、子 frame、`<svg>` 的 viewport、被替換元素的 content box）裁過之後，都在盒子的 ink 加上上面放寬的範圍裡，兩者都換到 root 的空間比。caret 不檢查：位置由選取決定，layout 不知道；空的可編輯元素比一行矮時它會超出盒子。`visual_rect` 是空的 item 也不檢查（只有 ZWSP 的文字、`<line>` 的 fill）：什麼都不畫，但轉過的話外框不是空的。
+
+量到的（2026-12-09，`progress.md`）：每個 frame 改寬度、每一行都重新斷行、fragment 重建時，layout 多 2% 到 3%（每個 fragment 建好時合一次自己的、行的和子盒子的），paint 不變（交叉檢查只在 debug build）。Speedometer 上第 1、2 段合起來整套持平（cycle +0.2%）：ink 約 4 ms（整套的 0.6%；Editor-TipTap 編輯時重排的行逐 glyph 重讀 +3.9%，React-Stockcharts-SVG 每次重算 path 的範圍 +3.0%），第 1 段的 canvas `measureText` 少約 3 ms。
 
 ### 3. 照不會自己動的 clip 裁
 
@@ -147,6 +158,7 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 - 被裁掉的元素之後要重畫（它的背景圖載入、選取改變）時：照現在的規則，找不到它上次畫的盒子時那一次 paint 不整塊沿用 stacking context，盒子還是逐個沿用。不另外處理；量到有影響再說。
 - 被裁掉的盒子裡的 out-of-flow 盒子、float、stacking context：它們的位置可能在 clip 裡面。
 - debug build 的交叉檢查（`assert_recorded`：hit test 的對象和 fragment tree 對得上）要用同一個 cull rect。
+- caret 在盒子的 ink 外時（第 2 段的交叉檢查不查它）：盒子被裁掉時 caret 也不畫。
 
 ### 4. 使用者捲得動的容器和主 frame 的 viewport
 
@@ -164,7 +176,7 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
   - `layout`、`paint`：文字的 item 的範圍包含 glyph 畫的地方（斜體、組合符號、合成的粗體和斜體）；`IntersectionObserver` 的可見判斷照它（glyph 斜出 text box 的部分也遮住，第 1 段的第 3 條）。
   - canvas 的 `measureText` 的測試和 WPT（`html/canvas/element/text`）結果不變。
   - 文字的 reftest 和 WPT（`css/css-text`、`css/css-fonts`）跑過。
-- 第 2 段：`layout` 的測試（陰影、outline、文字、子盒子、裁內容的盒子）；debug 的交叉檢查在整套測試裡都過。
+- 第 2 段：`layout` 的測試（陰影、outline、文字和裝飾線、選取、行內盒子、子盒子、裁內容的盒子、filter、SVG、被替換元素、table、line clamp）；`paint` 的測試（ink 比畫的小時交叉檢查抓得到、放寬的量照 device scale factor、小數的 device scale factor 下對齊多出的在放寬的範圍裡、SVG 描邊照 paint 的範圍、clip 擋住的、空的 item 和 caret 不查）；debug 的交叉檢查在整套測試、reftest 和畫面相關的 WPT 裡都過。
 - 第 3 段：
   - `paint`：clip 外面的盒子沒有 item 和 hit test 的對象；裡面的、跨在邊上的有；被裁掉的父盒子裡位置在 clip 裡的 out-of-flow 盒子有；transform 底下的照映射過去的裁；filter 底下、成為 layer 的捲動容器和主 frame 裡不裁。
   - `renderer`：script 捲使用者捲不動的容器、子 frame 之後畫面、invalidation 和 hit test；捲回去不重畫沒變的。
@@ -234,10 +246,10 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 6. glyph 的範圍照 strike 快取：`text` 的 `FontContext` 裡，每個「字型和軸的值、字級、合成的粗體、合成的斜體」一份每個 glyph 的範圍（px），第一次用到時從外框或 bitmap 算，滿了全部清掉（和字型的 metrics 的快取一樣）。Blink（`SimpleFontData`）和 WebKit（`Font`）就是這樣。不選不分字級、存字型單位的（沒有哪一家這樣做；bitmap、合成的粗斜體要另外算，`measureText` 要另一條路才會一樣），也不選 Firefox 那樣照字級分、但合成的粗斜體在快取外面放寬（`measureText` 要精確，一樣得另走一條路）。所以合成的粗體和現在的 `measureText` 是同一個算法，不另外定。
 7. 文字 fragment 的 ink 在 layout 建 `TextFragment` 時走它的 glyph 精確地算（Blink 和 Firefox 的時機），存成一個矩形欄位（WebKit 的存法），從 fragment 自己的位置算：每個 fragment 多 16 bytes（現在 144 bytes）。不選只存超出文字的框多少的緊湊存法（Blink 的四邊各一個 `u16`，Firefox 的 `u8`）：Blink 的 `FragmentItem` 整個只有 56 到 72 bytes，ink 壓成 8 bytes 有意義；machopo 的 `TextFragment` 是它的兩倍多，緊湊存法單獨做只省半成，多一套編碼和一條例外的路。也不選 shaping 時估每個 run 最多超出多少（接近 WebKit）：一個 run 裡最超出的 glyph 決定每一段，`measureText` 還要另一條路。把 `TextFragment` 壓到 Blink 的大小這次不做：和 cull rect 無關，片段的記憶體沒有量過；要做的話先量、另開一份。
 8. canvas 的 `fillText` 的 op 範圍不換，還是字級的固定倍數；`measureText` 照第 3 條換。這個範圍現在沒有人讀（canvas 記的 op 整份都畫、沒有 dirty rect，Vello 不看它），換成 glyph 的範圍只是每次 `fillText` 每個 glyph 多查一次表。三家都有讀它的地方：Blink 每次算 glyph 的範圍，拿來略過 clip 外的 draw 和當 dirty rect；WebKit 用字型的 metrics 估，用處一樣；Firefox 要用時才算（陰影、filter、fill 的重畫範圍）。所以照 Firefox：在算它的地方寫明沒有人讀，canvas 之後要做 dirty rect 或略過 clip 外的 draw 時再換。
+9. 平移表達不了的子孫（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）不算進祖先的 ink：盒子的 ink 只合不是 stacked 的子孫（它們只會平移）；stacked 的盒子（定位的四種和 stacking context，上面這幾種都是）第 3 段在 stacking context 的清單裡各自判斷，cull rect 照第 4 條映射進它的空間。Blink 和 WebKit 的做法（`details.md` 的「平移表達不了的子孫」）；machopo 的 paint 本來就照 Blink 的 `PaintLayer` 把它們另外畫。layout 不必知道 transform 的矩陣、sticky 的位移和 viewport，捲動、sticky 移動、transform 改變都不必重算祖先的。不選全部算進去（Firefox）：sticky 的位移在 layout 之後才算、每次捲動都變，祖先的 ink 要跟著重算，main thread 的 transform 動畫每個 frame 也是；fixed 照樣要另一條路，stacked 的盒子也不經過祖先的那一次判斷。也不選遇到就當無限大：有定位子孫（卡片裡 `position: relative` 的徽章）的盒子就永遠不裁。代價：整個在畫面外的 stacking context 不能一次跳過，底下 stacked 的盒子一個一個看（Blink、WebKit 也是）；`stacking_children` 找它們時走整棵子樹，第 3 段另外處理、量了再定。
 
 ## 待決定
 
-- 第 2 段開始前：一個平移表達不了的子孫（不是平移的 transform、`position: fixed`、sticky、compositor 會動的）怎麼算。
 - 第 3 段開始前：cull rect 放在哪裡（pre-paint 的紀錄或 paint 時算）、沿用時記什麼。
 - 第 4 段開始前：往外擴多少、什麼時候重新 paint；cc 的 `ComputeCheckerboardedNeedsRecord` 的結果拿去做什麼（還沒讀）。
 
@@ -247,3 +259,4 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 - 沿用的 item 搬動而不是複製。
 - main thread 的 hit test 用 fragment 的 ink 範圍跳過子樹（現在每次走整棵樹；在長頁面上花多少沒有量）。
 - 一個 block 裡行很多時直接找到第一行。
+- paint 的 SVG 形狀的 `visual_rect` 照形狀收緊：填色用 layout 存的緊的 `bbox`（現在是含控制點的 `Path::bounds`），描邊的角照形狀（矩形、圓、橢圓的只到寬度的一半，和 layout 的 stroke bounding box 一樣）；盒子的 ink 跟著收緊、直接用 `bbox`，不再每次重排都重算 path 的範圍（Speedometer 的 React-Stockcharts-SVG 上這一項約 1.5%）；raster invalidation 和 hit test 的範圍也跟著變小。

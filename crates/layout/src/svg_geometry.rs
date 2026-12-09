@@ -328,7 +328,7 @@ fn stroke_bbox(node: &SvgNode, is_use: bool, painted: bool) -> Option<RectF> {
 }
 
 /// How far past half the stroke width its corners reach.
-fn stroke_reach(style: &computed_style::ComputedStyle) -> f32 {
+pub(crate) fn stroke_reach(style: &computed_style::ComputedStyle) -> f32 {
     let mut reach: f32 = 1.0;
     if style.svg.stroke_linejoin == computed_style::StrokeLinejoin::Miter {
         reach = reach.max(style.svg.stroke_miterlimit);

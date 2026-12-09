@@ -90,6 +90,19 @@ pub struct BoxFragment {
     /// and walking the subtree each time costs more than the layout of a
     /// small change.
     pub(crate) reach: crate::Reach,
+    /// Where it and what is in it paint, from its border box's origin
+    /// (Blink's ink overflow; `ink::of_box`): its border box with its outer
+    /// shadows and outline, its lines' ink (the text, its decorations and
+    /// shadows, where a selection over it draws; the inline elements'
+    /// boxes), its SVG or replaced content's, and the ink of its children
+    /// that aren't stacked (paint walks into those from it; a stacked one
+    /// it paints from its stacking context), cut where it clips them, grown
+    /// by its `filter`. In CSS px, before paint snaps to device pixels.
+    /// Kept when the fragment is made, from its children's; by its own
+    /// origin, so it stays as it is when the fragment is moved. Paint
+    /// records nothing for it, or for the boxes it walks into from it,
+    /// outside it (debug builds check, with what snapping may add).
+    pub ink: RectF,
     /// A box below it is sticky with an inset (Blink's
     /// `PropagatedData::sticky_descendants`): what moves as a scrollport
     /// scrolls is found under the boxes that say so.
@@ -251,6 +264,9 @@ pub(crate) struct TextEnd {
     pub(crate) x: f32,
     pub(crate) end: f32,
     pub(crate) start: u32,
+    /// The white space hanging past the line's content: a newline after
+    /// it is that much further.
+    pub(crate) hanging: f32,
 }
 
 impl TextEnd {
@@ -282,6 +298,26 @@ impl LineEnd {
             }),
             LineEndAt::Wrap(text) | LineEndAt::End(text) => text.end,
         }
+    }
+
+    /// How far left and right its box may be (`Self::x` for its left
+    /// edge), without working out the clusters that place a newline's:
+    /// that is between its run's start and its content's end, white space
+    /// hanging past that taken in.
+    pub(crate) fn reach(&self) -> (f32, f32) {
+        let (left, right) = match &self.at {
+            LineEndAt::Break { x, .. }
+            | LineEndAt::Newline {
+                atomic_end: Some(x),
+                ..
+            } => (*x, *x),
+            LineEndAt::Newline {
+                text,
+                atomic_end: None,
+            } => (text.x, text.end + text.hanging),
+            LineEndAt::Wrap(text) | LineEndAt::End(text) => (text.end, text.end),
+        };
+        (left, right + self.width)
     }
 
     /// What ends the line, whose runs `runs` are.

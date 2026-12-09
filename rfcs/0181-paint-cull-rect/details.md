@@ -201,7 +201,22 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 - 三家都存在盒子（fragment）上、從自己的原點算、由下往上合。沒有哪一家存絕對位置，也沒有哪一家不存。
 - Blink 的 `RecalcContentsInkOverflow` 跳過自己是 self-painting layer 的子 fragment：layer 另外照 layer tree 走，各有自己的 cull rect。裁內容的盒子的 `InkOverflowRect()` 只算自己的（有 `overflow-clip-margin` 時多那一圈）。
-- WebKit 和 Firefox 的子盒子怎麼合（哪些不算）沒有細讀。
+- 子盒子哪些不算、平移表達不了的怎麼辦：下一節。
+
+### 平移表達不了的子孫
+
+2026-12-09 讀三家 `main` 的原始碼（檔名在「參考資料」）：不是平移的 transform、`position: fixed`、sticky、compositor 會動的子孫，算不算進祖先的 ink，paint 時怎麼判斷它們。
+
+| | 祖先的 ink 算不算 | paint 時怎麼判斷它 | 不裁或放寬的地方 |
+| --- | --- | --- | --- |
+| Blink | 不算有 self-painting layer 的子孫（`PhysicalBoxFragment::RecalcContentsInkOverflow` 跳過 `HasSelfPaintingLayer()`）：定位的四種、transform、stacking context（含 `will-change` 和正在跑的 transform 動畫）都有這種 layer（`LayoutBox::LayerTypeRequired`、`LayoutObject::IsStacked`）。算進去的只平移，不經過 transform。自己的和裡面的分開存 | 每個 layer 拿自己的 cull rect 比自己的和裡面的範圍（`PaintLayerPainter::Paint`）；都不相交時只是不畫自己，子 layer 照樣一個一個看，只有兩軸都裁、底下沒有跑出去的定位盒子時整個跳過。layer 裡沒有 layer 的盒子一次判斷整棵（`BoxFragmentPainter::ShouldPaint`，判斷時才套 filter）。cull rect 從 containing block 的 layer 反方向映射過 transform 進來；fixed 從 `LayoutView` 的開始；sticky 照目前的位移，compositor 移動它時不更新 cull rect | 會移動像素的 filter、perspective、正在跑的 transform 動畫：無限大（`CullRectUpdater` 的 `ShouldUseInfiniteCullRect`）。`will-change: transform`、3D、sticky 這類合成理由：往外放寬一段（`CullRect::ApplyPaintProperties`） |
+| WebKit | 不算有 self-painting layer 的子孫（`RenderBox::addOverflowWithRendererOffset`，自己有 filter 時例外）；fixed 不算，absolute 也一定有 layer，只算進 layout overflow。例外是有自己 layer 的 float：算進去，layer 不畫自己時 block 不必重新 layout。盒子自己的含陰影、border-image、outline、filter | 每個 layer 判斷自己的範圍（`intersectsDamageRect`，範圍是 `visualOverflowRect`），子 layer 全部照樣走（`paintList`）；layer 裡的盒子照 ink 跳過（`BlockPainter::isVisualContentClippedOut`）。transform 把 dirty rect 用反矩陣映射、那個 layer 當新的 root，不可逆就整個不畫；fixed 不映射、換成 fixed 的 clip；sticky 的 layer 位置帶著目前的位移，捲動時更新 | 合成的 layer 畫 GraphicsLayer 要的那一塊；transform 動畫的範圍（`setAnimationExtent`）怎麼影響畫的範圍，讀的檔案裡沒有 |
+| Firefox | 都算：transform 之後的是映射四個角的外框（3D 也映射，限制在有限範圍）；absolute 算進 containing block；fixed 不算進任何祖先，viewport 也不算；sticky 的 ink 算原位和目前黏住的位置，main thread 捲動之後重算祖先的。存的是套過 filter 的範圍 | 進 child 前拿它的 ink 比 dirty rect（`nsIFrame::DescendIntoChild`）；out-of-flow 另外拿自己的 ink 比 containing block 當時的 rect，相交的話沿 placeholder 一路強制往下走。transform 把 dirty rect 用反矩陣投影回去，不可逆就是空的；fixed 從 viewport（或 displayport）開始 | compositor 上跑 transform 動畫的 ink 放寬 32 px，可能整個 prerender（有上限）；filter 把 dirty rect 放大成它需要的來源範圍；preserve-3d 強制往下走 |
+
+- Blink 和 WebKit 一樣：會讓位置不只是平移的子孫都有自己的 layer，祖先的 ink 不算它們，paint 時一個一個 layer 判斷。Firefox 全部算進祖先，但 fixed 例外，out-of-flow 也另外判斷，所以「祖先的一次判斷就跳過整棵」也只涵蓋它自己是 containing block 的部分。
+- machopo 的 paint 照 Blink 的 `PaintLayer` 分：`is_stacked`（定位的四種，或 stacking context：transform、opacity、filter、clip-path、z-index、containment、sticky）的盒子在 stacking context 的清單裡另外畫（`stacking_children`），不跟著父盒子的那幾趟。所以上面四種在 machopo 都是這一種。
+- `stacking_children` 找這些盒子時，每次走過 stacking context 底下所有的 fragment：cull rect 縮短不了這一趟。
+- machopo 沒有在 compositor 上跑的動畫；compositor 會動的只有捲動，和跟著捲動的 sticky、fixed。scrollable overflow（`Reach`）不算 fixed，不看 transform。
 
 ### 文字的 ink
 
@@ -276,4 +291,5 @@ machopo 的 paint 階段照 slice 分（ms）：
 - Chromium：`cull_rect.cc`、`cull_rect_updater.cc`、`paint_layer_painter.cc`、`paint_layer.cc`、`paint_controller.cc`、`local_frame_view.cc`（<https://chromium.googlesource.com/chromium/src>）。
 - Firefox：`ScrollContainerFrame.cpp`（<https://github.com/mozilla-firefox/firefox>）。
 - WebKit：`RenderLayer.cpp`（<https://github.com/WebKit/WebKit>）。
+- 平移表達不了的子孫：Blink 的 `core/layout/physical_box_fragment.cc`、`layout_box.cc`、`layout_object.h`、`core/paint/paint_layer.cc`、`paint_layer_painter.cc`、`box_fragment_painter.cc`、`cull_rect_updater.cc`、`core/style/computed_style.{h,cc}`、`platform/graphics/paint/cull_rect.{h,cc}`、`transform_paint_property_node.{h,cc}`、`platform/graphics/compositing_reasons.h`；WebKit 的 `rendering/RenderBox.cpp`、`RenderBlock.cpp`、`RenderBlockFlow.cpp`、`RenderLayer.cpp`、`RenderBoxModelObject.cpp`、`RenderLayerModelObject.cpp`、`RenderLayerBacking.cpp`、`RenderObject.h`、`RenderElementInlines.h`、`paint/BlockPainter.cpp`、`paint/PaintTransformScope.h`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsContainerFrame.cpp`、`AbsoluteContainingBlock.cpp`、`nsBlockFrame.cpp`、`ViewportFrame.{h,cpp}`、`StickyScrollContainer.cpp`、`layout/painting/nsDisplayList.{h,cpp}`、`layout/base/nsLayoutUtils.cpp`、`layout/svg/SVGIntegrationUtils.cpp`。
 - 盒子和文字的 ink 範圍：Blink 的 `platform/fonts/simple_font_data.cc`、`platform/fonts/font_platform_data.{h,cc}`、`core/layout/inline/fragment_item.{h,cc}`、WebKit 的 `platform/graphics/Font.h`、`FontInlines.h`、`skia/FontSkia.cpp`、`layout/formattingContexts/inline/display/InlineDisplayBox.h`、Firefox 的 `layout/generic/nsIFrame.h`、`dom/canvas/CanvasRenderingContext2D.{h,cpp}`、WebKit 的 `html/canvas/CanvasRenderingContext2DBase.cpp`、Blink 的 `modules/canvas/canvas2d/base_rendering_context_2d.{h,cc}`、`canvas_2d_recorder_context.h`、`core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。

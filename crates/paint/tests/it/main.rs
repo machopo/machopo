@@ -13,6 +13,7 @@ mod artifact;
 mod child_frames;
 mod geometry;
 mod hit_test;
+mod ink;
 mod intersection;
 mod layerize;
 mod page;

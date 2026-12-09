@@ -80,6 +80,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | SVG presentation hints 快路徑與快取（`style_resolver` 的 `try_fast_svg_property`、`style` 的 `SvgHintTable`、`PRESENTATION_VALID` 重用與 `Walk::cascade` 有序合併） | `try_fast_svg_property` 命中時與慢路徑 `cssparser` 結果比對；`SvgHintTable` 每次查表核對 `style_resolver::svg_hint`；`ElementStyle::presentation` 重用時重新收集比對；`Walk::cascade` 合併後斷言 `is_sorted_by_key` |
 | `FrameView` 跳過乾淨文件的 `BoxTree::update`（`renderer` 的 `update_style_and_layout_only`） | 文件為 `LayoutTreeFlags::CLEAN` 時仍執行 `BoxTree::update` 並斷言回傳空更新（`!full` 且 `built`/`shaped`/`restyled` 皆為 0） |
 | fragment 上存的範圍（`layout` 的 `BoxFragment::reach`：盒子連同它不裁切的內容伸到哪裡，建 fragment 時由子節點的合起來） | 每次有人問一個 fragment 伸到哪裡（scrollable overflow、文件的大小、scroll anchoring 的範圍），把它底下整棵走一遍比對；兩邊加位移的順序不同，容許途中最大座標的萬分之一 |
+| fragment 上存的 ink（`layout` 的 `BoxFragment::ink`：盒子連同它的行和不是 stacked 的子孫畫到哪裡，建 fragment 時由子節點的合起來） | paint 在盒子的背景、collapsed border、行、outline 四個階段記錄的每個 item（caret 除外：位置由選取決定；`visual_rect` 是空的也除外：什麼都不畫），經過它和盒子之間的 clip 裁過之後，都在盒子的 ink 裡；ink 用 CSS px 算、paint 對齊 device pixel，容許多出 3 個 device pixel（`paint` 的 `ink_check`） |
 | layout 之後每個有 offset 的捲動容器的 scroller（`renderer` 的 `ScrollState::clamp`：從 box tree 的索引找到它自己的盒子的 fragment） | 有容器有 offset 時，把整棵 fragment tree 走一遍找每個捲動容器，比對查到的 scroller 相同 |
 | shaping 的快取（`text` 的段落與字詞快取） | 段落的快取命中時、有字取用或存下了字的 shaping 時，也整段 shape 一次比對；命中時連文字的分析也重做一次比對（命中不分析，沿用存下的） |
 | 選字型記住的第一個字型（`text` 的 `FontSelector`） | 不經過 query 用了它時，也跑整個 query，比對字型、index 和 synthesis |

@@ -446,8 +446,9 @@ pub fn svg_image_fragment(
     };
     let initial = Arc::new(ComputedStyle::initial());
     let style = root.computed_style().unwrap_or_else(|| initial.clone());
-    let svg = BoxFragment {
+    let mut svg = BoxFragment {
         reach: crate::Reach::of_box(size, false, &style, &[], &[]),
+        ink: RectF::default(),
         pseudo: None,
         node: Some(root.id()),
         role: BoxRole::RootElement,
@@ -476,12 +477,14 @@ pub fn svg_image_fragment(
         collapsed_borders: None,
         control_state: None,
     };
+    svg.ink = crate::ink::of_box(&svg);
     let children = vec![FragmentLink {
         offset: PointF::new(0.0, 0.0),
         fragment: Arc::new(svg),
     }];
-    Arc::new(BoxFragment {
+    let mut view = BoxFragment {
         reach: crate::Reach::of_box(size, false, &initial, &[], &children),
+        ink: RectF::default(),
         pseudo: None,
         node: None,
         role: BoxRole::LayoutView,
@@ -509,7 +512,9 @@ pub fn svg_image_fragment(
         background_inside_border: false,
         collapsed_borders: None,
         control_state: None,
-    })
+    };
+    view.ink = crate::ink::of_box(&view);
+    Arc::new(view)
 }
 
 /// `points`: pairs of numbers, an odd one at the end left out; up to the
@@ -554,6 +559,34 @@ pub struct SvgNode {
     /// space; `None` for nothing.
     pub clip_path: Option<ClipPaths>,
     pub kind: SvgNodeKind,
+}
+
+impl SvgNode {
+    /// What its outline goes around, in its space (its `transform` aside):
+    /// what it draws, a stroke's half width included, a container's
+    /// children's together (Blink's `VisualRectInLocalSVGCoordinates`);
+    /// `None` if it draws nothing.
+    pub fn outline_rect(&self) -> Option<RectF> {
+        let rect = match &self.kind {
+            SvgNodeKind::Shape(shape) => {
+                let bbox = shape.path.as_ref().and(shape.bbox)?;
+                let stroked = shape.stroke_width > 0.0
+                    && self.style.svg.stroke != computed_style::SvgPaint::None;
+                if stroked {
+                    bbox.inset(-shape.stroke_width / 2.0)
+                } else {
+                    bbox
+                }
+            }
+            SvgNodeKind::Text(text) => text.bounds?,
+            SvgNodeKind::Container(children) => children
+                .iter()
+                .filter_map(|child| Some(child.transform.map_rect(child.outline_rect()?)))
+                .reduce(|a, b| a.union(&b))?,
+            SvgNodeKind::Hidden(_) => return None,
+        };
+        Some(self.content_transform.map_rect(rect))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

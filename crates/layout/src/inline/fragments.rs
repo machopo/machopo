@@ -846,6 +846,7 @@ impl InlineContent {
             x: fragment.x,
             end: fragment.x + fragment.advance,
             start: source.start,
+            hanging: line.metrics.hanging_advance,
         };
         let at = if explicit {
             LineEndAt::Newline { text, atomic_end }
