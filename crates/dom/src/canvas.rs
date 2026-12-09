@@ -623,6 +623,30 @@ impl<'gc> Cx<'_, 'gc> {
         slot.set(Some(list));
     }
 
+    /// Whether any live (still attached, non-detached) placeholder-linked
+    /// `OffscreenCanvas` is waiting to be flushed to its placeholder `<canvas>`.
+    /// Drops a stale queue whose entries were all transferred away before flush.
+    pub fn has_dirty_offscreen_placeholders(&self) -> bool {
+        let slot = &self.changes.dirty_placeholders;
+        let Some(list) = slot.take() else {
+            return false;
+        };
+        let entries = list.get(self.gc);
+        let has_live = (0..entries.len()).any(|index| {
+            entries.get(self.gc, index).is_some_and(|canvas| {
+                let data = self.offscreen_canvas_data(canvas);
+                data.placeholder_dirty.get()
+                    && data.has_placeholder.get()
+                    && OffscreenCanvasMode::from_code(data.mode.get())
+                        != OffscreenCanvasMode::Detached
+            })
+        });
+        if has_live {
+            slot.set(Some(list));
+        }
+        has_live
+    }
+
     /// Drains all dirty placeholder-linked `OffscreenCanvas` objects queued
     /// since the last flush (clearing each object's dirty flag).
     pub fn take_dirty_offscreen_placeholders(&self) -> Vec<Gc<'gc, EventTargetImpl>> {

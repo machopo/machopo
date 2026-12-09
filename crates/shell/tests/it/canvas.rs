@@ -1029,3 +1029,449 @@ function waitUntil(pred) {
     assert_eq!(lines[0], "true:true:true:true:true");
     assert_eq!(lines[1], "true:true:true");
 }
+
+#[test]
+fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_close() {
+    use std::time::{Duration, Instant};
+
+    use browser::{
+        ContentsEvent, NetworkContextParams, NewWindowParams, Profile, RenderProcessHosts,
+        RendererFlags, StoragePartition, WebContents,
+    };
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use gfx::Size;
+    use protocol::TabId;
+    use protocol::viz::{CompositorFrameSinkMsg, VizMsg};
+    use shell::browser_view::{BrowserView, TabFactory};
+    use shell::omnibox::Clipboard;
+    use viz::BeginFrameSource;
+
+    struct NoClip;
+    impl Clipboard for NoClip {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: &str) {}
+    }
+
+    struct Tabs {
+        flags: RendererFlags,
+        viz: Sender<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+        partition: StoragePartition,
+    }
+
+    impl TabFactory for Tabs {
+        fn create(
+            &mut self,
+            hosts: &mut RenderProcessHosts,
+            tab: TabId,
+        ) -> Result<WebContents, String> {
+            let host = self.host.clone();
+            let contents = WebContents::new(
+                tab,
+                hosts,
+                self.flags.clone(),
+                browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
+                self.viz.clone(),
+                None,
+                self.partition.clone(),
+                Box::new(move |t, ev| {
+                    let _ = host.send((t, ev));
+                }),
+            )
+            .map_err(|e| format!("failed to start renderer: {e}"))?;
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+                contents.frame_sink_id(),
+                contents.begin_frame_observer(),
+            ));
+            Ok(contents)
+        }
+
+        fn create_window(
+            &mut self,
+            _: &mut RenderProcessHosts,
+            _: TabId,
+            _: &WebContents,
+            _: &NewWindowParams,
+        ) -> Result<(WebContents, u64), String> {
+            Err("unused".to_owned())
+        }
+
+        fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
+            let sink = contents.frame_sink_id();
+            contents.shutdown(hosts);
+            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+        }
+    }
+
+    let worker_js = r#"
+let off, ctx;
+self.onmessage = e => {
+  if (e.data.kind === 'init') {
+    off = e.data.canvas;
+    ctx = off.getContext('2d');
+    self.postMessage('inited');
+  } else if (e.data.kind === 'draw') {
+    ctx.fillStyle = e.data.color;
+    ctx.fillRect(0, 0, off.width, off.height);
+    self.postMessage('ack');
+  } else if (e.data.kind === 'ping') {
+    self.postMessage('pong');
+  } else if (e.data.kind === 'raf-orange') {
+    requestAnimationFrame(() => {
+      ctx.fillStyle = 'rgb(255, 128, 0)';
+      ctx.fillRect(0, 0, off.width, off.height);
+      self.postMessage('raf-done');
+    });
+    self.postMessage('raf-armed');
+  } else if (e.data.kind === 'close-purple') {
+    const c = e.data.canvas;
+    c.width = 14;
+    c.height = 10;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgb(128, 0, 255)';
+    g.fillRect(0, 0, 14, 10);
+    self.close();
+  }
+};
+"#;
+
+    let html = r#"<!doctype html><meta charset=utf-8><body>
+<canvas id="c" width="10" height="10"></canvas>
+<canvas id="closec" width="6" height="6"></canvas>
+<script>
+const c = document.getElementById('c');
+const closec = document.getElementById('closec');
+const off = c.transferControlToOffscreen();
+const w = new Worker('/worker.js');
+function sample(el, x, y) {
+  const r = document.createElement('canvas');
+  r.width = Math.max(1, el.width);
+  r.height = Math.max(1, el.height);
+  const g = r.getContext('2d');
+  g.drawImage(el, 0, 0);
+  return Array.from(g.getImageData(x, y, 1, 1).data).join(',');
+}
+function pollTimer(pred, onDone) {
+  if (pred()) onDone();
+  else setTimeout(() => pollTimer(pred, onDone), 1);
+}
+window.startCoalesce = () => {
+  let acks = 0;
+  w.onmessage = e => {
+    if (e.data === 'ack') {
+      acks++;
+      if (acks === 3) w.postMessage({ kind: 'ping' });
+    } else if (e.data === 'pong') {
+      // One macrotask turn lets any spurious end-of-task PlaceholderFrames task run.
+      setTimeout(() => {
+        document.title = 'before:' + sample(c, 5, 5);
+        pollTimer(
+          () => sample(c, 5, 5) === '0,0,255,255',
+          () => { document.title = 'after-vsync:blue'; }
+        );
+      }, 0);
+    }
+  };
+  w.postMessage({ kind: 'draw', color: 'rgb(255, 0, 0)' });
+  w.postMessage({ kind: 'draw', color: 'rgb(0, 255, 0)' });
+  w.postMessage({ kind: 'draw', color: 'rgb(0, 0, 255)' });
+};
+window.startRaf = () => {
+  w.onmessage = e => {
+    if (e.data === 'raf-armed') {
+      document.title = 'raf-armed';
+    } else if (e.data === 'raf-done') {
+      pollTimer(
+        () => sample(c, 5, 5) === '255,128,0,255',
+        () => { document.title = 'after-raf:orange'; }
+      );
+    }
+  };
+  w.postMessage({ kind: 'raf-orange' });
+};
+window.startClose = () => {
+  const closeOff = closec.transferControlToOffscreen();
+  const w2 = new Worker('/worker.js');
+  w2.postMessage({ kind: 'close-purple', canvas: closeOff }, [closeOff]);
+  pollTimer(
+    () => closec.width === 14 && closec.height === 10 && sample(closec, 7, 5) === '128,0,255,255',
+    () => { document.title = 'after-close:purple'; }
+  );
+};
+w.onmessage = e => {
+  if (e.data === 'inited') document.title = 'ready';
+};
+w.postMessage({ kind: 'init', canvas: off }, [off]);
+</script></body>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/".into(), Route::ok("text/html", html));
+    routes.insert("/worker.js".into(), Route::ok("text/javascript", worker_js));
+    let server = TestServer::start(routes).expect("test server");
+
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let partition = StoragePartition::new(
+        &Profile::in_memory(),
+        NetworkContextParams {
+            user_agent: browser::user_agent(),
+            ..Default::default()
+        },
+    )
+    .expect("partition starts");
+    let flags = RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: true,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: Duration::ZERO,
+    };
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = Tabs {
+        flags,
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition: partition.clone(),
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
+    let mut view = BrowserView::new(first, hosts, viz_tx, None, true, Box::new(NoClip));
+    view.set_tab_factory(Box::new(factory));
+    view.resize(Size::new(320, 240), 1.0);
+    let eval = |view: &mut BrowserView, id: u64, body: &str| {
+        view.contents_mut(TabId(0))
+            .expect("tab 0")
+            .webdriver(
+                id,
+                None,
+                protocol::webdriver::WebDriverCommand::ExecuteScript {
+                    body: body.to_owned(),
+                    args: Vec::new(),
+                    is_async: false,
+                },
+            )
+            .expect("execute script");
+    };
+    let current_needs =
+        |v: &BrowserView, needs: &HashMap<protocol::viz::FrameSinkId, bool>| -> bool {
+            v.contents(TabId(0))
+                .and_then(|c| needs.get(&c.frame_sink_id()).copied())
+                .unwrap_or(false)
+        };
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients = HashMap::new();
+    let mut sink_needs = HashMap::<protocol::viz::FrameSinkId, bool>::new();
+    let mut frame_time = 0.0;
+
+    let pump =
+        |view: &mut BrowserView,
+         begin_frames: &mut BeginFrameSource,
+         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+         sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
+         frame_time: &mut f64,
+         issue_frames: bool| {
+            while let Ok(msg) = viz_rx.try_recv() {
+                match msg {
+                    VizMsg::RegisterFrameSinkId(sink, obs) => {
+                        let o = obs.clone();
+                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                        clients.insert(sink, obs);
+                        sink_needs.insert(sink, false);
+                    }
+                    VizMsg::InvalidateFrameSinkId(sink) => {
+                        begin_frames.remove_client(sink);
+                        clients.remove(&sink);
+                        sink_needs.remove(&sink);
+                    }
+                    VizMsg::FrameSink(sink, msg) => {
+                        if let CompositorFrameSinkMsg::SetNeedsBeginFrame(needs) = msg {
+                            sink_needs.insert(sink, needs);
+                        }
+                        if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                            local_surface_id,
+                            frame,
+                        } = &msg
+                            && let Some(c) = clients.get(&sink)
+                        {
+                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        }
+                        begin_frames.did_receive(sink, &msg);
+                    }
+                    _ => {}
+                }
+            }
+            if issue_frames && begin_frames.wants_begin_frame() {
+                begin_frames.issue(*frame_time);
+                *frame_time += 1000.0 / 60.0;
+            }
+            if let Ok((tab, ev)) = host_rx.recv_timeout(Duration::from_millis(5)) {
+                let _ = view.on_contents_event(tab, ev);
+            }
+        };
+
+    let wait_cond = |view: &mut BrowserView,
+                     begin_frames: &mut BeginFrameSource,
+                     clients: &mut HashMap<
+        protocol::viz::FrameSinkId,
+        protocol::viz::BeginFrameObserver,
+    >,
+                     sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
+                     frame_time: &mut f64,
+                     issue_frames: bool,
+                     msg: &str,
+                     cond: &mut dyn FnMut(
+        &BrowserView,
+        &HashMap<protocol::viz::FrameSinkId, bool>,
+    ) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cond(view, sink_needs) {
+            assert!(
+                Instant::now() < deadline,
+                "{msg} (title={:?}, needs={:?})",
+                view.contents(TabId(0)).map(WebContents::title),
+                view.contents(TabId(0))
+                    .and_then(|c| sink_needs.get(&c.frame_sink_id()).copied())
+            );
+            pump(
+                view,
+                begin_frames,
+                clients,
+                sink_needs,
+                frame_time,
+                issue_frames,
+            );
+        }
+    };
+
+    // 1. Load page, wait until worker initialized and compositor is completely idle.
+    view.navigate(&server.url("/"));
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        true,
+        "initial ready+idle",
+        &mut |v, needs| {
+            v.contents(TabId(0)).map(WebContents::title) == Some("ready")
+                && !current_needs(v, needs)
+        },
+    );
+
+    // 2. With BeginFrames HELD, run 3 consecutive worker draw tasks + a causal
+    //    `ping`/`pong` fence: placeholder MUST remain blank (0,0,0,0) while the
+    //    worker asks the compositor for a BeginFrame (`needs == true`).
+    eval(&mut view, 1, "window.startCoalesce();");
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        false,
+        "held draws + BeginFrame request",
+        &mut |v, needs| {
+            v.contents(TabId(0))
+                .is_some_and(|c| c.title().starts_with("before:"))
+                && current_needs(v, needs)
+        },
+    );
+    assert_eq!(
+        view.contents(TabId(0)).map(WebContents::title),
+        Some("before:0,0,0,0"),
+        "placeholder must not commit between BeginFrames across 3 worker tasks"
+    );
+
+    // 3. Issue a SINGLE BeginFrame: worker coalesces and commits final blue.
+    assert!(begin_frames.issue(frame_time) > 0);
+    frame_time += 1000.0 / 60.0;
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        false,
+        "single BeginFrame commits blue",
+        &mut |v, _| v.contents(TabId(0)).map(WebContents::title) == Some("after-vsync:blue"),
+    );
+
+    // Drain the main-thread repaint triggered by applying the placeholder frame.
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        true,
+        "idle after blue commit",
+        &mut |v, needs| !current_needs(v, needs),
+    );
+
+    // 4. Worker rAF callback draws orange and flushes on the SAME BeginFrame.
+    eval(&mut view, 2, "window.startRaf();");
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        false,
+        "rAF armed",
+        &mut |v, needs| {
+            v.contents(TabId(0)).map(WebContents::title) == Some("raf-armed")
+                && current_needs(v, needs)
+        },
+    );
+    assert!(begin_frames.issue(frame_time) > 0);
+    frame_time += 1000.0 / 60.0;
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        false,
+        "same BeginFrame commits rAF orange",
+        &mut |v, _| v.contents(TabId(0)).map(WebContents::title) == Some("after-raf:orange"),
+    );
+
+    // Drain main-thread repaint so BeginFrames are idle again.
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        true,
+        "idle before close test",
+        &mut |v, needs| !current_needs(v, needs),
+    );
+
+    // 5. Final draw followed immediately by `self.close()` MUST commit even
+    //    with ZERO BeginFrames issued.
+    eval(&mut view, 3, "window.startClose();");
+    wait_cond(
+        &mut view,
+        &mut begin_frames,
+        &mut clients,
+        &mut sink_needs,
+        &mut frame_time,
+        false,
+        "self.close() flushes without waiting for BeginFrame",
+        &mut |v, _| v.contents(TabId(0)).map(WebContents::title) == Some("after-close:purple"),
+    );
+
+    view.shutdown();
+    partition.close();
+}

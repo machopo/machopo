@@ -7,6 +7,7 @@
 <canvas id="stage" width="160" height="80"></canvas>
 <button id="recolor">Recolor in worker</button>
 <button id="repaint">Repaint &amp; resize in worker</button>
+<button id="animate">Animate via worker rAF</button>
 <p id="status">Starting...</p>
 <script>
   const workerSource = `
@@ -32,6 +33,25 @@
         ctx.fillStyle = '#ffca28';
         ctx.fillRect(40, 20, 160, 60);
         self.postMessage('repainted');
+      } else if (e.data.kind === 'animate') {
+        let frames = 0;
+        let firstTime = -1;
+        function step(t) {
+          frames++;
+          if (frames === 1) {
+            firstTime = t;
+            ctx.fillStyle = '#4a148c';
+            ctx.fillRect(0, 0, off.width, off.height);
+            requestAnimationFrame(step);
+          } else {
+            ctx.fillStyle = '#6a1b9a';
+            ctx.fillRect(0, 0, off.width, off.height);
+            ctx.fillStyle = '#00e5ff';
+            ctx.fillRect(20, 30, 200, 40);
+            self.postMessage({ kind: 'animated', ok: t > firstTime && firstTime >= 0 });
+          }
+        }
+        requestAnimationFrame(step);
       }
     };
   `;
@@ -67,6 +87,8 @@
       waitPixel(160, 80, 5, 5, "198,40,40,255", "Worker recolored 160x80.");
     } else if (e.data === "repainted") {
       waitPixel(240, 100, 5, 5, "21,101,192,255", "Worker resized to 240x100.");
+    } else if (e.data && e.data.kind === "animated" && e.data.ok) {
+      waitPixel(240, 100, 5, 5, "106,27,154,255", "Worker animated 240x100 (2 rAF frames).");
     }
   };
 
@@ -76,5 +98,8 @@
   });
   document.getElementById("repaint").addEventListener("click", () => {
     worker.postMessage({ kind: "repaint" });
+  });
+  document.getElementById("animate").addEventListener("click", () => {
+    worker.postMessage({ kind: "animate" });
   });
 </script>

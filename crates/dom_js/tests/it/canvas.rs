@@ -2170,3 +2170,72 @@ fn transfer_control_to_offscreen_placeholder_lifecycle() {
     page.run("log = [err(() => tph.toDataURL())];");
     assert_eq!(page.log(), "ok");
 }
+
+#[test]
+fn has_dirty_offscreen_placeholders_tracks_live_and_drops_detached() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    assert!(
+        !page
+            .engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    );
+
+    // Plain `OffscreenCanvas` without a placeholder never marks dirty.
+    page.run(
+        "var plain = new OffscreenCanvas(10, 10);
+         plain.getContext('2d').fillRect(0, 0, 4, 4);
+         plain.width = 12;",
+    );
+    assert!(
+        !page
+            .engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    );
+
+    // Drawing onto a placeholder-linked `OffscreenCanvas` marks dirty until flushed.
+    page.run(
+        "var c1 = document.createElement('canvas');
+         var o1 = c1.transferControlToOffscreen();
+         o1.getContext('2d').fillRect(0, 0, 4, 4);",
+    );
+    assert!(
+        page.engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    );
+    page.engine.flush_dirty_placeholders();
+    assert!(
+        !page
+            .engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    );
+
+    // If the only dirty placeholder `OffscreenCanvas` is detached via transfer
+    // before flush, `has_dirty_offscreen_placeholders()` returns false so the
+    // sender does not request a spurious `BeginFrame`.
+    page.run(
+        "var c2 = document.createElement('canvas');
+         var o2 = c2.transferControlToOffscreen();
+         o2.width = 20;",
+    );
+    assert!(
+        page.engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    );
+    page.run(
+        "var ch = new MessageChannel();
+         ch.port1.postMessage(o2, [o2]);",
+    );
+    assert!(
+        !page
+            .engine
+            .dom_mut()
+            .read(|cx| cx.has_dirty_offscreen_placeholders()),
+        "transfer-detached placeholder must not leave sender requesting BeginFrame"
+    );
+}

@@ -1158,7 +1158,8 @@ fn record_draw<'gc>(cx: &ApiCx<'_, 'gc>, this: CanvasContext2dRef<'gc>) {
 
 /// Flushes all dirty placeholder-linked `OffscreenCanvas` objects in the
 /// current DOM and commits their latest snapshot to each linked `<canvas>`
-/// (`after_task` on the main thread and end-of-task / before-close on workers).
+/// (`after_task` / `begin_main_frame` on the main thread, and on `BeginFrame`
+/// or before closing on dedicated workers).
 pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
     let dirty = cx.take_dirty_offscreen_placeholders();
     for canvas in dirty {

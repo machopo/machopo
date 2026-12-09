@@ -17,4 +17,9 @@ screenshot recolored
 click #repaint
 wait-text #status "Worker resized to 240x100."
 expect-differs recolored #stage
+capture repainted
 screenshot repainted
+click #animate
+wait-text #status "Worker animated 240x100 (2 rAF frames)."
+expect-differs repainted #stage
+screenshot animated

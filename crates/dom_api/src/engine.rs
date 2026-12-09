@@ -2388,8 +2388,15 @@ pub trait WorkerEngine {
         let _ = (id, bitmap);
     }
 
+    /// Whether any live placeholder-linked `OffscreenCanvas` owned by this
+    /// worker has uncommitted changes waiting for the next `BeginFrame`.
+    fn has_dirty_placeholders(&mut self) -> bool {
+        false
+    }
+
     /// Flushes dirty placeholder-linked `OffscreenCanvas` objects owned by the
-    /// worker at the end of a task (and before closing).
+    /// worker on `BeginFrame` (after animation frame callbacks) and before
+    /// closing.
     fn flush_dirty_placeholders(&mut self) {}
 
     /// Whether this worker's global has queued `requestAnimationFrame`

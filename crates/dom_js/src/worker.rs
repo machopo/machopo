@@ -617,6 +617,12 @@ impl WorkerEngine for V8WorkerEngine {
             .mutate(|cx| cx.image_bitmap_ready(id, bitmap));
     }
 
+    fn has_dirty_placeholders(&mut self) -> bool {
+        self.state()
+            .dom
+            .read(|cx| cx.has_dirty_offscreen_placeholders())
+    }
+
     fn flush_dirty_placeholders(&mut self) {
         let state = self.state();
         let layouts = &state.layouts;

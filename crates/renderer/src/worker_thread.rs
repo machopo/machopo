@@ -1719,19 +1719,23 @@ fn run_worker_loop(
         if shared.stopping() {
             break;
         }
-        // Flush dirty placeholder-linked `OffscreenCanvas` objects at the end
-        // of the initial script or preceding task (before `closing` exits so a
-        // final draw followed immediately by `self.close()` is not lost).
-        engine.flush_dirty_placeholders();
         // Closed by its script or the task before (Blink's `WorkerThread::
-        // DidProcessTask`): what is queued goes, and it runs no more (HTML's
-        // "close a worker": the tasks queued are discarded).
+        // DidProcessTask`): flush pending placeholder-linked `OffscreenCanvas`
+        // objects first so a final draw followed immediately by `self.close()`
+        // is not lost, then discard queued tasks and exit (HTML's "close a
+        // worker").
         if closing.get() {
+            engine.flush_dirty_placeholders();
             tasks.close();
             break;
         }
         if let Some(sub) = begin_frame.as_mut() {
-            sub.set_needs(engine.has_animation_frames());
+            sub.set_needs(engine.has_animation_frames() || engine.has_dirty_placeholders());
+        } else {
+            // Workers without a compositor `BeginFrame` subscription (for
+            // instance unit tests with no local root) still flush per task so
+            // updates cannot be stranded.
+            engine.flush_dirty_placeholders();
         }
         // Drain any `OffscreenCanvas.convertToBlob()` snapshots queued by the
         // initial script or the preceding task onto the shared encoder thread.
@@ -1769,6 +1773,12 @@ fn run_worker_loop(
             }
             WorkerTask::BeginFrame { frame_time } => {
                 engine.run_animation_frames(frame_time);
+                if !shared.stopping() {
+                    // HTML dedicated-worker "update the rendering": raster and
+                    // commit dirty placeholder `OffscreenCanvas` frames once
+                    // per `BeginFrame`, right after animation frame callbacks.
+                    engine.flush_dirty_placeholders();
+                }
                 if !closing.get()
                     && !shared.stopping()
                     && let Some(sub) = begin_frame.as_mut()
