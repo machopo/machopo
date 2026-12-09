@@ -425,6 +425,16 @@ pub struct CompositorRenderPass {
     /// them into its space (Chromium's `filters_scale`). The root's are
     /// ignored.
     pub filters: Vec<FilterOperation>,
+    /// Filters applied to what was already drawn behind a quad drawing this
+    /// pass, inside [`Self::backdrop_filter_bounds`]
+    /// (`CompositorRenderPass::backdrop_filters`), in the pass's pixels.
+    /// The root's are ignored.
+    pub backdrop_filters: Vec<FilterOperation>,
+    /// The region in this pass's coordinate space where
+    /// [`Self::backdrop_filters`] takes effect: the element's border box
+    /// with its rounded corners (`CompositorRenderPass::backdrop_filter_bounds`).
+    /// `None`, empty, or non-finite bounds leave the backdrop unfiltered.
+    pub backdrop_filter_bounds: Option<RRectF>,
 }
 
 /// `cc::FilterOperation`, those CSS `filter` makes: what a render pass drew
@@ -774,6 +784,11 @@ impl CompositorFrame {
             states = states.saturating_add(pass.shared_quad_state_list.len());
             if pass.filters.len() > MAX_FILTERS
                 || !pass.filters.iter().all(FilterOperation::can_be_right)
+                || pass.backdrop_filters.len() > MAX_FILTERS
+                || !pass
+                    .backdrop_filters
+                    .iter()
+                    .all(FilterOperation::can_be_right)
             {
                 return Err(InvalidFrameSinkMsg::Filters);
             }
@@ -1356,6 +1371,8 @@ mod tests {
         let area = RectF::new(0.0, 0.0, 8.0, 8.0);
         CompositorRenderPass {
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
             id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,
@@ -1524,6 +1541,49 @@ mod tests {
             },
         ] {
             refused(&with(vec![filter]), InvalidFrameSinkMsg::Filters);
+        }
+    }
+
+    /// A pass's backdrop filters obey the same count and finite/non-negative
+    /// limits as `filters`; missing, empty, or non-finite bounds are accepted
+    /// and treated as no-ops during rendering (matching `rounded_clip`).
+    #[test]
+    fn a_passs_backdrop_filters_follow_filter_limits() {
+        let blur = |x: f32, y: f32| FilterOperation::Blur {
+            sigma: Vector2dF::new(x, y),
+        };
+        let with = |backdrop_filters: Vec<FilterOperation>, bounds: Option<RRectF>| {
+            let mut frame = page();
+            let mut pass = pass_of(2, 1, Vec::new());
+            pass.backdrop_filters = backdrop_filters;
+            pass.backdrop_filter_bounds = bounds;
+            frame.render_pass_list.insert(0, pass);
+            frame
+        };
+        assert_eq!(
+            with(vec![blur(2.0, 0.0); MAX_FILTERS], None).check(false),
+            Ok(())
+        );
+        assert_eq!(
+            with(
+                vec![blur(2.0, 0.0)],
+                Some(RRectF::from_rect(RectF::new(f32::NAN, 0.0, 0.0, -1.0)))
+            )
+            .check(false),
+            Ok(())
+        );
+        refused(
+            &with(vec![blur(2.0, 0.0); MAX_FILTERS + 1], None),
+            InvalidFrameSinkMsg::Filters,
+        );
+        let mut matrix = [0.0; 20];
+        matrix[3] = f32::NEG_INFINITY;
+        for filter in [
+            blur(0.0, -0.5),
+            blur(f32::NAN, 1.0),
+            FilterOperation::ColorMatrix(matrix),
+        ] {
+            refused(&with(vec![filter], None), InvalidFrameSinkMsg::Filters);
         }
     }
 

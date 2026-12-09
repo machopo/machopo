@@ -1947,6 +1947,8 @@ impl LayerTreeHostImpl {
         self.drawn_at = Some(drawn_at);
         passes.push(CompositorRenderPass {
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
             id: RenderPassId(1),
             output_rect: viewport,
             damage_rect,
@@ -2837,6 +2839,8 @@ impl Drawing<'_> {
             RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
         passes.push(CompositorRenderPass {
             filters,
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -3432,6 +3436,8 @@ mod tests {
             let area = RectF::new(0.0, 0.0, 8.0, 8.0);
             let mut passes = [CompositorRenderPass {
                 filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                backdrop_filter_bounds: None,
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -3460,6 +3466,8 @@ mod tests {
             resource_list: Vec::new(),
             render_pass_list: vec![CompositorRenderPass {
                 filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                backdrop_filter_bounds: None,
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -6922,6 +6930,8 @@ mod tests {
         };
         let pass = |id: u64, n: usize| CompositorRenderPass {
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
             id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,

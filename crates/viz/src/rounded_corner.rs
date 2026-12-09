@@ -9,10 +9,7 @@
 /// clip's rect as (x0, y0, x1, y1), none if `x1 < x0`; `rx` and `ry` the
 /// corners' radii (top left, top right, bottom right, bottom left).
 pub(crate) const ROUNDED_CLIP_WGSL: &str = r#"
-fn rounded_clip_coverage(p: vec2<f32>, r: vec4<f32>, rx: vec4<f32>, ry: vec4<f32>) -> f32 {
-    if (r.z < r.x) {
-        return 1.0;
-    }
+fn rounded_sdf(p: vec2<f32>, r: vec4<f32>, rx: vec4<f32>, ry: vec4<f32>) -> f32 {
     var d = max(max(r.x - p.x, p.x - r.z), max(r.y - p.y, p.y - r.w));
     let centers = array<vec2<f32>, 4>(
         vec2<f32>(r.x + rx.x, r.y + ry.x),
@@ -38,6 +35,13 @@ fn rounded_clip_coverage(p: vec2<f32>, r: vec4<f32>, rx: vec4<f32>, ry: vec4<f32
         let g = max(length(2.0 * q / vec2<f32>(a, b)), 1e-4);
         d = max(d, f / g);
     }
-    return clamp(0.5 - d, 0.0, 1.0);
+    return d;
+}
+
+fn rounded_clip_coverage(p: vec2<f32>, r: vec4<f32>, rx: vec4<f32>, ry: vec4<f32>) -> f32 {
+    if (r.z < r.x) {
+        return 1.0;
+    }
+    return clamp(0.5 - rounded_sdf(p, r, rx, ry), 0.0, 1.0);
 }
 "#;

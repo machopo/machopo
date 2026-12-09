@@ -5253,6 +5253,8 @@ pub(crate) mod tests {
                     resource_list: Vec::new(),
                     render_pass_list: vec![CompositorRenderPass {
                         filters: Vec::new(),
+                        backdrop_filters: Vec::new(),
+                        backdrop_filter_bounds: None,
                         id: RenderPassId(1),
                         output_rect: area,
                         damage_rect: area,
@@ -5451,6 +5453,8 @@ pub(crate) mod tests {
                     resource_list: Vec::new(),
                     render_pass_list: vec![CompositorRenderPass {
                         filters: Vec::new(),
+                        backdrop_filters: Vec::new(),
+                        backdrop_filter_bounds: None,
                         id: RenderPassId(1),
                         output_rect: area,
                         damage_rect: area,
@@ -5638,6 +5642,8 @@ pub(crate) mod tests {
                     resource_list: Vec::new(),
                     render_pass_list: vec![CompositorRenderPass {
                         filters: Vec::new(),
+                        backdrop_filters: Vec::new(),
+                        backdrop_filter_bounds: None,
                         id: RenderPassId(1),
                         output_rect: area,
                         damage_rect: area,

@@ -1,0 +1,157 @@
+timeout = 180
+
+[[mutant]]
+name = "protocol: drop backdrop_filters length check"
+file = "crates/protocol/src/viz.rs"
+from = '''                || pass.backdrop_filters.len() > MAX_FILTERS'''
+to = '''                || false'''
+test = ["cargo", "test", "-q", "-p", "protocol", "a_passs_backdrop_filters_follow_filter_limits"]
+
+[[mutant]]
+name = "protocol: drop backdrop_filters can_be_right check"
+file = "crates/protocol/src/viz.rs"
+from = '''                || !pass
+                    .backdrop_filters
+                    .iter()
+                    .all(FilterOperation::can_be_right)'''
+to = '''                || false'''
+test = ["cargo", "test", "-q", "-p", "protocol", "a_passs_backdrop_filters_follow_filter_limits"]
+
+[[mutant]]
+name = "surface_aggregator: drop backdrop isolation in merges"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''        || draws_backdrop_filter(frame, pass)'''
+to = '''        || false'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "surface_with_root_backdrop_filter_stays_isolated"]
+
+[[mutant]]
+name = "surface_aggregator: always isolate surfaces in draws_backdrop_filter"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''            .any(|pass| pass.id == render_pass_id && !pass.backdrop_filters.is_empty())'''
+to = '''            .any(|pass| pass.id == render_pass_id)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "surface_with_nested_backdrop_filter_still_merges"]
+
+[[mutant]]
+name = "surface_aggregator: drop copied backdrop_filters on intermediate pass"
+file = "crates/viz/src/surface_aggregator.rs"
+from = '''                pass.backdrop_filters.clone(),
+                pass.backdrop_filter_bounds,'''
+to = '''                Vec::new(),
+                None,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "surface_with_root_backdrop_filter_stays_isolated"]
+
+[[mutant]]
+name = "filters: disable EdgeMode::Duplicate flag in blur"
+file = "crates/viz/src/filters.rs"
+from = '''        let edge = [
+            if edge_mode == EdgeMode::Duplicate {
+                1.0
+            } else {
+                0.0
+            },'''
+to = '''        let edge = [
+            0.0,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_blur_clamps_edges_and_reads_outset"]
+
+[[mutant]]
+name = "filters: zero out blur outset"
+file = "crates/viz/src/filters.rs"
+from = '''                let sx = sigma.x.clamp(0.0, MAX_BLUR_SIGMA) * 3.0;
+                let sy = sigma.y.clamp(0.0, MAX_BLUR_SIGMA) * 3.0;
+                left += sx;
+                top += sy;
+                right += sx;
+                bottom += sy;'''
+to = '''                let _ = sigma;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_blur_clamps_edges_and_reads_outset"]
+
+[[mutant]]
+name = "filters: flip DropShadow outset offset sign"
+file = "crates/viz/src/filters.rs"
+from = '''                left += (sx + offset.x).max(0.0);
+                right += (sx - offset.x).max(0.0);
+                top += (sy + offset.y).max(0.0);
+                bottom += (sy - offset.y).max(0.0);'''
+to = '''                left += (sx - offset.x).max(0.0);
+                right += (sx + offset.x).max(0.0);
+                top += (sy - offset.y).max(0.0);
+                bottom += (sy + offset.y).max(0.0);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "filter_outset_accumulates_blur_and_shadow_direction"]
+
+[[mutant]]
+name = "wgpu_renderer: skip inline QuadMatrices split for backdrop_filters"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    let (pass_filters, quad_filters) = pass
+                        .backdrop_filters
+                        .split_at_checked(quad_matrices_at(&pass.backdrop_filters))
+                        .unwrap_or((&pass.backdrop_filters, &[]));'''
+to = '''                    let (pass_filters, quad_filters) = (pass.backdrop_filters.as_slice(), &[][..]);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_color_matrix_filters_empty_pass_inline"]
+
+[[mutant]]
+name = "wgpu_renderer: disable grouped opacity path when opacity < 1"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    if sqs.opacity >= 1.0 {'''
+to = '''    if true {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_opacity_modulates_grouped_backdrop_and_foreground_once"]
+
+[[mutant]]
+name = "wgpu_renderer: drop opacity <= 0 early skip for backdrop quad"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                        if !(sqs.opacity > 0.0 && sqs.opacity.is_finite()) {
+                            continue;
+                        }'''
+to = '''                        if !sqs.opacity.is_finite() {
+                            continue;
+                        }'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_opacity_modulates_grouped_backdrop_and_foreground_once"]
+
+[[mutant]]
+name = "wgpu_renderer: clamp snapshot to texture size instead of content_size"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        let content_limit = (0, 0, target.content_size.width, target.content_size.height);'''
+to = '''        let content_limit = (0, 0, target.size.width, target.size.height);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_clears_first_and_clamps_reused_parent_pass"]
+
+[[mutant]]
+name = "wgpu_renderer: disable pass-local rounded anti-aliasing flag"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    let flags = [u32::from(anti_alias), 0, 0, 0];'''
+to = '''    let flags = [0, 0, 0, 0];'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_bounds_clips_rounded_overflow_and_rotation"]
+
+[[mutant]]
+name = "wgpu_renderer: drop parent rounded_clip on fast-path backdrop"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        let (clip_r, clip_rx, clip_ry) = encode_rounded_clip(sqs.rounded_clip, dx, dy);'''
+to = '''        let (clip_r, clip_rx, clip_ry) = encode_rounded_clip(None, dx, dy);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_outer_rounded_clip_and_degenerate_bounds"]
+
+[[mutant]]
+name = "wgpu_renderer: skip negative radius clamp in sanitize_rrect"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        corner.width = corner.width.max(0.0);
+        corner.height = corner.height.max(0.0);'''
+to = '''        let _ = corner;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_outer_rounded_clip_and_degenerate_bounds"]
+
+[[mutant]]
+name = "wgpu_renderer: skip overlapping corner radius scaling"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''    if scale < 1.0 {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_outer_rounded_clip_and_degenerate_bounds"]
+
+[[mutant]]
+name = "wgpu_renderer: drop format check in root_needs_offscreen"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        && (format != RENDER_PASS_FORMAT || !usage.contains(wgpu::TextureUsages::COPY_SRC))'''
+to = '''        && !usage.contains(wgpu::TextureUsages::COPY_SRC)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_root_offscreen_fallback_handles_bgra_output"]
+
+[[mutant]]
+name = "wgpu_renderer: drop COPY_SRC check in root_needs_offscreen"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        && (format != RENDER_PASS_FORMAT || !usage.contains(wgpu::TextureUsages::COPY_SRC))'''
+to = '''        && format != RENDER_PASS_FORMAT'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "backdrop_root_offscreen_fallback_handles_bgra_output"]

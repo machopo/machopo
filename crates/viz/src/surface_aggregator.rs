@@ -662,15 +662,20 @@ struct PassOut {
 
 impl PassOut {
     /// The pass of `id`, drawing `output_rect`, its texture through
-    /// `filters` before a quad draws it.
+    /// `filters` before a quad draws it, and its backdrop through
+    /// `backdrop_filters` within `backdrop_filter_bounds`.
     fn finish(
         self,
         id: RenderPassId,
         output_rect: RectF,
         filters: Vec<FilterOperation>,
+        backdrop_filters: Vec<FilterOperation>,
+        backdrop_filter_bounds: Option<RRectF>,
     ) -> CompositorRenderPass {
         CompositorRenderPass {
             filters,
+            backdrop_filters,
+            backdrop_filter_bounds,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -707,15 +712,35 @@ fn area(rect: RectF) -> f32 {
     rect.width.max(0.0) * rect.height.max(0.0)
 }
 
+/// Whether `root` directly draws an earlier render pass of `frame` carrying
+/// `backdrop_filters`. Such a surface must stay in its own intermediate pass
+/// when embedded so its backdrop readback stops at the surface boundary and
+/// cannot read pixels belonging to the embedder or browser UI.
+fn draws_backdrop_filter(frame: &CompositorFrame, root: &CompositorRenderPass) -> bool {
+    let Some((_, others)) = frame.render_pass_list.split_last() else {
+        return false;
+    };
+    root.quad_list.iter().any(|quad| {
+        let Material::RenderPass { render_pass_id } = quad.material else {
+            return false;
+        };
+        others
+            .iter()
+            .any(|pass| pass.id == render_pass_id && !pass.backdrop_filters.is_empty())
+    })
+}
+
 /// Whether a surface's root `pass`, drawn under `embedding`, goes into the
 /// pass embedding it rather than into one of its own (Chromium's
 /// `CanPotentiallyMergePass`, `CanMergeMaskFilterInfo`): it is opaque,
-/// keeps its axes (its clips stay rects), and each of its quads with a
-/// rounded clip of its own has it inside the embedder's, which then cuts
-/// nothing of that quad (a quad takes one rounded clip).
-fn merges(pass: &CompositorRenderPass, embedding: &Embedding) -> bool {
+/// keeps its axes (its clips stay rects), does not directly sample its
+/// backdrop via `backdrop_filters`, and each of its quads with a rounded
+/// clip of its own has it inside the embedder's, which then cuts nothing of
+/// that quad (a quad takes one rounded clip).
+fn merges(frame: &CompositorFrame, pass: &CompositorRenderPass, embedding: &Embedding) -> bool {
     if embedding.opacity < 1.0 - OPACITY_EPSILON
         || !embedding.to_target.preserves_2d_axis_alignment()
+        || draws_backdrop_filter(frame, pass)
     {
         return false;
     }
@@ -769,7 +794,7 @@ impl SurfaceAggregator {
         );
         let id = self.pass_id(PassKey::Own(root_sid, root_pass.id), &mut out);
         out.passes
-            .push(into.finish(id, root_pass.output_rect, Vec::new()));
+            .push(into.finish(id, root_pass.output_rect, Vec::new(), Vec::new(), None));
         // Ids nothing uses any more are forgotten, as a renderer drops
         // their uploads and their textures.
         self.resource_ids = out.used_ids;
@@ -834,8 +859,13 @@ impl SurfaceAggregator {
                 out,
             );
             let id = self.pass_id(PassKey::Own(surface_id, pass.id), out);
-            out.passes
-                .push(pass_out.finish(id, pass.output_rect, pass.filters.clone()));
+            out.passes.push(pass_out.finish(
+                id,
+                pass.output_rect,
+                pass.filters.clone(),
+                pass.backdrop_filters.clone(),
+                pass.backdrop_filter_bounds,
+            ));
             passes.insert(pass.id, id);
         }
         self.copy_pass(
@@ -941,7 +971,7 @@ impl SurfaceAggregator {
                     });
                     match child {
                         Some((child_sink, child_surface, child_root))
-                            if merges(child_root, &child_embedding) =>
+                            if merges(child_surface.frame(), child_root, &child_embedding) =>
                         {
                             path.push(child_sink);
                             self.copy_frame(
@@ -1139,7 +1169,7 @@ impl SurfaceAggregator {
         );
         let id = self.pass_id(key, out);
         out.passes
-            .push(pass_out.finish(id, output_rect, Vec::new()));
+            .push(pass_out.finish(id, output_rect, Vec::new(), Vec::new(), None));
         Some((id, output_rect))
     }
 
@@ -1357,6 +1387,8 @@ mod tests {
             resource_list: resources,
             render_pass_list: vec![CompositorRenderPass {
                 filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                backdrop_filter_bounds: None,
                 id: RenderPassId(1),
                 output_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
                 damage_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
@@ -1741,6 +1773,8 @@ mod tests {
     fn render_pass(id: u64, output_rect: RectF, quads: Vec<DrawQuad>) -> CompositorRenderPass {
         CompositorRenderPass {
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
             id: RenderPassId(id),
             output_rect,
             damage_rect: output_rect,
@@ -2490,6 +2524,8 @@ mod tests {
             resource_list: resources,
             render_pass_list: vec![CompositorRenderPass {
                 filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                backdrop_filter_bounds: None,
                 id: RenderPassId(1),
                 output_rect: rect,
                 damage_rect: rect,
@@ -3416,5 +3452,80 @@ mod tests {
         assert_eq!(activated[0].sink, CHILD);
         assert_eq!(activated[1].sink, TAB);
         assert_eq!(activated[1].frame_token, 5);
+    }
+
+    /// Intermediate passes keep `backdrop_filters` and
+    /// `backdrop_filter_bounds`; an embedded surface whose root pass draws
+    /// such a pass is wrapped in its own intermediate pass so backdrop
+    /// readback cannot escape into the embedder.
+    #[test]
+    fn surface_with_root_backdrop_filter_stays_isolated() {
+        let mut manager = manager_with_tab();
+        let full = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let small = RectF::new(1.0, 1.0, 4.0, 4.0);
+        let bounds = RRectF::from_rect(small);
+        let blur = vec![FilterOperation::Blur {
+            sigma: gfx::Vector2dF::new(3.0, 3.0),
+        }];
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![surface(TAB, full)], vec![], Color::WHITE),
+        );
+        let mut child = render_pass(5, small, vec![solid(RED, small)]);
+        child.backdrop_filters = blur.clone();
+        child.backdrop_filter_bounds = Some(bounds);
+        let mut tab = frame(vec![draws(5, small)], vec![], GREEN);
+        tab.render_pass_list[0].backdrop_filters = blur.clone();
+        tab.render_pass_list.insert(0, child);
+        submit(&mut manager, TAB, tab);
+
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        // Child backdrop pass (0), isolated tab wrapper surface pass (1), root pass (2).
+        assert_eq!(aggregated.render_pass_list.len(), 3);
+        let backdrop_pass = &aggregated.render_pass_list[0];
+        assert_eq!(backdrop_pass.backdrop_filters, blur);
+        assert_eq!(backdrop_pass.backdrop_filter_bounds, Some(bounds));
+        let wrapper_pass = &aggregated.render_pass_list[1];
+        assert!(wrapper_pass.backdrop_filters.is_empty());
+        assert_eq!(wrapper_pass.backdrop_filter_bounds, None);
+        let root_pass = &aggregated.render_pass_list[2];
+        assert!(root_pass.backdrop_filters.is_empty());
+        assert_eq!(pass_drawn(root_pass.quad_list[0].material), wrapper_pass.id);
+    }
+
+    /// An embedded surface whose backdrop filter already lives inside a
+    /// non-root intermediate pass is already isolated from the embedder and
+    /// still merges its root pass normally.
+    #[test]
+    fn surface_with_nested_backdrop_filter_still_merges() {
+        let mut manager = manager_with_tab();
+        let full = RectF::new(0.0, 0.0, 8.0, 8.0);
+        let small = RectF::new(1.0, 1.0, 4.0, 4.0);
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![surface(TAB, full)], vec![], Color::WHITE),
+        );
+        let mut inner = render_pass(5, small, vec![]);
+        inner.backdrop_filters = vec![FilterOperation::Blur {
+            sigma: gfx::Vector2dF::new(2.0, 2.0),
+        }];
+        inner.backdrop_filter_bounds = Some(RRectF::from_rect(small));
+        let outer = render_pass(6, full, vec![draws(5, small)]);
+        let mut tab = frame(vec![draws(6, full)], vec![], GREEN);
+        tab.render_pass_list.insert(0, inner);
+        tab.render_pass_list.insert(1, outer);
+        submit(&mut manager, TAB, tab);
+
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        // Inner backdrop pass (0), enclosing outer pass (1), merged root pass (2).
+        assert_eq!(aggregated.render_pass_list.len(), 3);
+        assert_eq!(
+            pass_drawn(aggregated.render_pass_list[2].quad_list[0].material),
+            aggregated.render_pass_list[1].id
+        );
     }
 }

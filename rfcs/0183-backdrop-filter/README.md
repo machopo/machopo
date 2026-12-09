@@ -56,9 +56,8 @@
   - `backdrop_filters: Vec<FilterOperation>`：以該 pass 的縮放空間 device px 表示，預設為空 `Vec`。
   - `backdrop_filter_bounds: Option<RRectF>`：元素 border box（含 `border-radius`）在該 pass 本地座標系中的圓角矩形。
 - 在 frame 驗證路徑補上不可信輸入檢查（不 panic）：
-  - `backdrop_filters.len() <= MAX_FILTERS`，且每項皆滿足 `FilterOperation::can_be_right`。
-  - 若 `backdrop_filter_bounds` 為 `Some(rrect)`，確認矩形位置、寬高與四角橢圓半徑皆為有限值且非負（沿用既有 `RRectF` 驗證 helper）。
-  - 若 `backdrop_filters` 非空但 `backdrop_filter_bounds` 為 `None` 或寬高任一為 `0`，驗證端拒絕或 renderer 視為無作用（於第 1 階段實作前依 `viz.rs` 既有慣例定案並寫入單元測試）。
+  - `backdrop_filters.len() <= MAX_FILTERS`，且每項皆滿足 `FilterOperation::can_be_right`（違規回 `InvalidFrameSinkMsg::Filters`，與 `filters` 一致）。
+  - `backdrop_filter_bounds` 沿用同檔 `SharedQuadState.rounded_clip` 與座標欄位的慣例：`check()` 允許 `None`、寬高 `<= 0` 或含非有限值，由 `crates/viz/src/wgpu_renderer.rs` 視為 no-op 略過（並將負的圓角半徑夾到 `0.0`、依標準比例正規化重疊半徑）。
 
 ### 2. Viz 聚合隔離與 GPU 繪製（`crates/viz/`）
 
@@ -69,7 +68,7 @@
   - 中間 render pass 紋理（`RENDER_PASS_FORMAT`）的 usage 補上 `wgpu::TextureUsages::COPY_SRC`。
 - **邊緣取樣（`crates/viz/src/filters.rs`）**：
   - `FilterPipelines::apply`（與 blur 的 uniform／`GaussianBlur::new`）接受 `EdgeMode`：`filter` 維持 `EdgeMode::None`（透明黑 decal）；`backdrop-filter` 使用 `EdgeMode::Duplicate`，在 `load_or_clear`／`sample_at` 中將越界 texel 座標 clamp 至 `[0, size - 1]`，避免貼齊視窗或 Backdrop Root 邊緣的毛玻璃滲出暗邊。
-  - blur sigma 上限沿用既有的 `532` device px；若 `backdrop_filters` 僅含結尾 color matrix，視是否需先拷貝子矩形直接於採樣 shader 或 filter pass 套用。
+  - blur sigma 上限沿用既有的 `532` device px；沿用 `crates/viz/src/wgpu_renderer.rs` 既有的 `quad_matrices_at` 與 `QuadMatrices`，將 `backdrop_filters` 結尾最多 8 個 `ColorMatrix` 合併進 backdrop quad 的 fragment shader，僅將之前的操作送入 `FilterPipelines::apply`。
 - **子矩形拷貝與根 target fallback（`crates/viz/src/wgpu_renderer.rs`）**：
   - 若根 pass 本身直接畫到帶 `backdrop_filters` 的 `Material::RenderPass` quad，且目標 surface 格式不等於 `RENDER_PASS_FORMAT` 或不具 `COPY_SRC` usage，當幀改先將根 pass 畫進 `FilterTextures`／render pass 池化紋理，結束後再 blit 到 swapchain；一般畫面零額外整幀 blit。
   - 在父 pass 以 `quad_list.iter().rev()` 由後往前繪製時，遇到指向含非空 `backdrop_filters` 與非空 `backdrop_filter_bounds` 子 pass 的 `Material::RenderPass` quad：
@@ -106,7 +105,7 @@
 
 ### 測試
 
-- **第 1 階段**：`protocol` 的 `viz` 單元測試（超量 filter、非有限／負數 bounds 與半徑拒收）；`viz` 的 `surface_aggregator` 測試（欄位傳遞、含 `backdrop_filters` 的子 `Surface` 不被攤平）；`viz` 的 `wgpu_renderer` 像素測試（blur、color matrix、outset 讀取框外色彩、貼邊 `EdgeMode::Duplicate` 不滲黑、pass 本地空間圓角與旋轉圓角裁切、空子 pass、`opacity == 0`／`0.5`／`1.0` 合成誤差檢查、根 pass 離屏 fallback）。
+- **第 1 階段**：`protocol` 的 `viz` 單元測試（超量與非法 `backdrop_filters` 拒收，`None`／退化 `backdrop_filter_bounds` 放行）；`viz` 的 `surface_aggregator` 測試（欄位傳遞、含 `backdrop_filters` 的子 `Surface` 不被攤平）；`viz` 的 `wgpu_renderer` 像素測試（blur、color matrix、outset 讀取框外色彩、貼邊 `EdgeMode::Duplicate` 不滲黑、pass 本地空間圓角與旋轉圓角裁切、空子 pass、`opacity == 0`／`0.5`／`1.0` 合成誤差檢查、根 pass 離屏 fallback）。
 - **第 2 階段**：`css`／`computed_style`／`layout` 測試（`backdrop-filter` 與 `-webkit-backdrop-filter` 解析與序列化、invalid 值拒收、transitions／animations 插值、stacking context 與 `fixed`／`absolute` containing block、切換 `none` ↔ 非 `none` 的 restyle diff）。
 - **第 3 階段**：`paint`／`compositor`／`renderer` 測試（強制成層、空透明元素仍出 `CompositorRenderPass`、溢出子元素不擴大 `backdrop_filter_bounds`、`filter` 位於 `backdrop-filter` 內層、各 Backdrop Root 在有無 `backdrop-filter` 後代時是否升成 `BackdropRoot` surface）。
 - **第 4 階段**：WPT `css/filter-effects/backdrop-filter-*` 匯入與收斂；在 `resources/demo.html` 加上 `backdrop-filter` 示範區塊並補 `tests/scenarios/` 情境（含捲動、圓角、空元素、`opacity < 1` 與 Backdrop Root 隔離）；因改動 `crates/viz/src/wgpu_renderer.rs`，在 macOS Metal 執行 `python3 scripts/test.py scenarios --window` 並目視檢查 `target/automation-results/` 截圖。
@@ -160,11 +159,11 @@
 3. **3A（Viz 背景讀取與邊緣取樣）**：中斷當前 pass 並以 `copy_texture_to_texture` 截取往外擴 filter outset（裁切至父 target）的子矩形；中間 pass 補 `COPY_SRC`；根 pass 僅在自身直接畫到 `backdrop_filters` quad 且無法直接拷貝時改畫進 pooled `RENDER_PASS_FORMAT` 紋理；`crates/viz/src/filters.rs` 新增 `EdgeMode::Duplicate` 供 `backdrop-filter` 使用（`filter` 維持 `EdgeMode::None`）。
 4. **4A（邊界與合成順序）**：`CompositorRenderPass` 新增 `backdrop_filters` 與 pass 本地座標系的 `backdrop_filter_bounds: Option<RRectF>`（元素 border box 含 `border-radius`，支援空元素與旋轉，溢出子元素不撐大模糊區）；`filter` 置於內層只濾前景；`opacity == 1` 直接依序 `SrcOver` 貼回，`0 < opacity < 1` 先於 pooled 暫存紋理將濾後背景墊在前景下方再整組以 `opacity` 疊回。
 5. **5A（屬性／動畫範圍與分階段順序）**：支援 `backdrop-filter` 與 legacy 別名 `-webkit-backdrop-filter`，複用既有 10 個 filter 函式與 main-thread 插值（不含 SVG `url()` filter）；採由下而上 4 階段（`protocol::viz` + `viz` → CSS／style／layout → `paint`／`compositor`／`renderer` → WPT／情境／真視窗／收尾）。
+6. **1-1A（`backdrop_filter_bounds` 驗證）**：`CompositorFrame::check` 對 `backdrop_filters` 沿用 `InvalidFrameSinkMsg::Filters` 檢查；缺失、空（寬高 `<= 0`）或含非有限值的 `backdrop_filter_bounds` 由 `check()` 放行並由 `crates/viz/src/wgpu_renderer.rs` 安全視為 no-op（負半徑夾到 `0.0`），對齊 `SharedQuadState.rounded_clip` 慣例。
+7. **1-2A（結尾 `ColorMatrix` 合併）**：`backdrop_filters` 沿用 `quad_matrices_at` 與 `QuadMatrices`，將結尾最多 8 個 `ColorMatrix` 直接在 backdrop quad 的 fragment shader 乘入，不另開中間 filter pass。
 
 ## 待決定
 
-- 第 1 階段開始前：`protocol::viz` 對「`backdrop_filters` 非空但 `backdrop_filter_bounds` 為 `None` 或寬高為 0」要視為無效 frame 拒收，還是允許提交並於 `wgpu_renderer.rs` 視為 no-op（讀 `crates/protocol/src/viz.rs` 既有驗證慣例後決定）。
-- 第 1 階段開始前：`backdrop_filters` 全為 `ColorMatrix` 時是否一律先拷貝子矩形進池化紋理再以 `QuadMatrices` 單 pass 採樣貼回，避免額外 filter pass（依 `crates/viz/src/wgpu_renderer.rs` 既有 `QuadMatrices` 結構決定）。
 - 第 3 階段開始前：空 `backdrop-filter` 元素在 `paint` 中以何種最小記錄形式保留 chunk，以同時相容 `paint_controller` 快取與 debug 交叉檢查。
 
 ## 之後的可能
