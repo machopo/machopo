@@ -68,6 +68,9 @@ pub struct ExecutionContext {
     /// workers run till then (Chrome's `DedicatedWorker::
     /// HasPendingActivity`), found by their workers' numbers.
     pub(crate) workers: Member<HeapVector<crate::EventTargetImpl>>,
+    /// Its active `XMLHttpRequest`s in flight (`xhr`): alive until settled
+    /// (Blink's `XMLHttpRequest::HasPendingActivity`).
+    pub(crate) xhrs: Member<HeapVector<crate::EventTargetImpl>>,
     /// The blob reads queued (`text()`, `arrayBuffer()`, `bytes()`), by
     /// their promises' numbers, what each resolves with (`blob`); taken
     /// and put back.
@@ -116,6 +119,7 @@ impl<'gc> Cx<'_, 'gc> {
                 message_ports: None,
                 fetches: None,
                 workers: None,
+                xhrs: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,
                 performance: None,

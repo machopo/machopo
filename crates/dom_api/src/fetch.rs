@@ -171,6 +171,8 @@ fn start<'gc, O: OpFront>(
         referrer,
         referrer_policy,
         keepalive: data.keepalive,
+        use_cors_preflight: false,
+        is_xhr: false,
     }));
     Ok(promise)
 }

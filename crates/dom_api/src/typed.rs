@@ -817,6 +817,15 @@ pub trait Front: DictFront {
         unreachable!("a front end binding a member with a body reads it")
     }
 
+    /// Argument `index` as `(Document or XMLHttpRequestBodyInit)?`
+    /// (`XMLHttpRequest.send(body)`): `Some(None)` for null or undefined, a
+    /// `Document` wrapper, or any `BodyInit`.
+    fn xhr_body_arg(&mut self, index: usize) -> Option<Option<XhrBodyArg<Self::Node>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `XMLHttpRequest.send` reads its body")
+    }
+
     /// Argument `index` serialized as JSON (`Response.json()`'s data): a
     /// value JSON can't serialize is a `TypeError`, and what serializing
     /// throws is thrown.
@@ -1454,6 +1463,13 @@ pub trait Front: DictFront {
         let _ = reader;
         unreachable!("a front end binding `FileReader` gives its buffer")
     }
+    /// An `XMLHttpRequest`'s cached JS response (`ArrayBuffer` or parsed JSON),
+    /// materialized once per completed request and reused on repeated reads.
+    fn finish_xhr_response(&mut self, xhr: Persistent<EventTargetImpl>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = xhr;
+        unreachable!("a front end binding `XMLHttpRequest.response` materializes JS responses")
+    }
     /// `history.state`: the current state's deserialization, made at the
     /// first ask and the same value after.
     fn finish_history_state(&mut self, history: Persistent<dom::History>) {
@@ -2039,6 +2055,13 @@ pub enum BodyArg<N> {
     Blob(N),
     FormData(N),
     SearchParams(N),
+}
+
+/// `(Document or XMLHttpRequestBodyInit)` for `XMLHttpRequest.send(body)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XhrBodyArg<N> {
+    Document(N),
+    Body(BodyArg<N>),
 }
 
 /// `RequestInit`'s `body` (`BodyInit?`) given: null, or a body.
@@ -4455,6 +4478,30 @@ impl ArgType for NullableBody {
         taken: &'a Option<BodyArg<O::Node>>,
         _: usize,
     ) -> Result<Option<&'a BodyArg<O::Node>>, ApiError> {
+        Ok(taken.as_ref())
+    }
+}
+
+/// `(Document or XMLHttpRequestBodyInit)?` whose default is null
+/// (`XMLHttpRequest.send(body)`).
+pub struct NullableXhrBody;
+
+impl ArgType for NullableXhrBody {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<XhrBodyArg<T::Node>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<&'a XhrBodyArg<T::Node>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<XhrBodyArg<F::Node>>> {
+        front.xhr_body_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<XhrBodyArg<O::Node>>,
+        _: usize,
+    ) -> Result<Option<&'a XhrBodyArg<O::Node>>, ApiError> {
         Ok(taken.as_ref())
     }
 }
@@ -8134,6 +8181,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_file_reader(target) => {
             const { crate::declare::interface_index("FileReader") }
         }
+        ObjectRef::EventTarget(target) if cx.is_xhr(target) => {
+            const { crate::declare::interface_index("XMLHttpRequest") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_xhr_upload(target) => {
+            const { crate::declare::interface_index("XMLHttpRequestUpload") }
+        }
         ObjectRef::EventTarget(target) if cx.is_abort_signal(target) => {
             const { crate::declare::interface_index("AbortSignal") }
         }
@@ -9740,6 +9793,61 @@ impl RetType for ReaderResult {
     }
 }
 
+/// `XMLHttpRequest.response`'s `any`: `null`, string, `Blob`, `Document`, or a
+/// cached `ArrayBuffer` / parsed JSON value (`Front::finish_xhr_response`).
+pub struct XhrResponse;
+
+/// What `XMLHttpRequest.response` leaves for after the operation.
+pub enum XhrResponsePending<S, N, O> {
+    String(S),
+    Node(N),
+    Object(O),
+    Js(Persistent<EventTargetImpl>),
+}
+
+impl RetType for XhrResponse {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = crate::xhr::XhrResponseValue<'gc>;
+    no_prepared!();
+    type Pending<F: FrontTypes> =
+        Option<XhrResponsePending<F::PendingString, F::PendingNode, F::PendingObject>>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match value {
+            crate::xhr::XhrResponseValue::Null => {
+                op.ret_null();
+                None
+            }
+            crate::xhr::XhrResponseValue::Text(text) => op
+                .ret_string(&DomString::new(&text))
+                .map(XhrResponsePending::String),
+            crate::xhr::XhrResponseValue::Document(doc) => {
+                op.ret_node(cx, doc).map(XhrResponsePending::Node)
+            }
+            crate::xhr::XhrResponseValue::Blob(blob) => op
+                .ret_object(cx, ObjectRef::Blob(blob))
+                .map(XhrResponsePending::Object),
+            crate::xhr::XhrResponseValue::Js(xhr) => {
+                Some(XhrResponsePending::Js(Persistent::new(cx.gc, xhr)))
+            }
+        }
+    }
+
+    fn finish<F: Front>(front: &mut F, pending: Self::Pending<F>) {
+        match pending {
+            Some(XhrResponsePending::String(string)) => front.finish_string(string),
+            Some(XhrResponsePending::Node(node)) => front.finish_node(node),
+            Some(XhrResponsePending::Object(object)) => front.finish_object(object),
+            Some(XhrResponsePending::Js(xhr)) => front.finish_xhr_response(xhr),
+            None => {}
+        }
+    }
+}
+
 /// WebIDL's `(DOMString or DOMHighResTimeStamp)` (User Timing's marks), as
 /// the front end took it.
 #[derive(Debug, Clone, PartialEq)]
@@ -10219,6 +10327,75 @@ impl ObjectType for FileReaderObject {
 
     fn object<'gc>(reader: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::EventTarget(reader)
+    }
+}
+
+/// `XMLHttpRequestEventTarget`'s objects: `XMLHttpRequest` or `XMLHttpRequestUpload`.
+pub struct XhrEventTargetObject;
+
+impl ObjectType for XhrEventTargetObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let target = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_xhr(target) || cx.is_xhr_upload(target),
+            "the front end's checks: `this` is an XMLHttpRequestEventTarget"
+        );
+        target
+    }
+
+    fn object<'gc>(target: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(target)
+    }
+}
+
+/// `XMLHttpRequestUpload`'s objects: event targets with upload data.
+pub struct XhrUploadObject;
+
+impl ObjectType for XhrUploadObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let upload = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_xhr_upload(upload),
+            "the front end's checks: `this` is an XMLHttpRequestUpload"
+        );
+        upload
+    }
+
+    fn object<'gc>(upload: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(upload)
+    }
+}
+
+/// `XMLHttpRequest`'s objects: event targets with XHR data.
+pub struct XhrObject;
+
+impl ObjectType for XhrObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let xhr = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_xhr(xhr),
+            "the front end's checks: `this` is an XMLHttpRequest"
+        );
+        xhr
+    }
+
+    fn object<'gc>(xhr: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(xhr)
     }
 }
 

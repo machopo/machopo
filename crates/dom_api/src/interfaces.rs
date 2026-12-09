@@ -30,7 +30,7 @@ use crate::typed::{
     MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
     NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
     NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
-    NullableU32, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
+    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
     OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
     OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
     OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
@@ -46,7 +46,8 @@ use crate::typed::{
     StringOrNumber, StringPairs, Strings, SubmitEventObject, SubmitterObject, TargetObject,
     TextEventObject, TimelineArg, TimerHandler, TransitionEventObject, U16Default302,
     UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, WakeLockSentinelObject,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
+    XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -59,7 +60,7 @@ use crate::{
     mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
     resize_observer, response, script, scroll, select, selection, shadow_root, slot, storage, svg,
     svg_geometry, table, text_control, text_encoding, timer, token_list, traversal, ui_event, url,
-    wake_lock, window, window_or_worker_global_scope, worker,
+    wake_lock, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -5138,6 +5139,71 @@ crate::declare! {
         lengthComputable: bool = false,
         loaded: f64 = 0.0,
         total: f64 = 0.0,
+    }
+
+    #[exposed(Window, Worker)]
+    interface XMLHttpRequestEventTarget : EventTarget [type = XhrEventTargetObject] {
+        #[front]
+        attribute onloadstart: EventHandler, get = handlers::port_handler::<{ event_type::LOADSTART }>, set = handlers::set_port_handler::<_, { event_type::LOADSTART }>;
+        #[front]
+        attribute onprogress: EventHandler, get = handlers::port_handler::<{ event_type::PROGRESS }>, set = handlers::set_port_handler::<_, { event_type::PROGRESS }>;
+        #[front]
+        attribute onabort: EventHandler, get = handlers::port_handler::<{ event_type::ABORT }>, set = handlers::set_port_handler::<_, { event_type::ABORT }>;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        #[front]
+        attribute onload: EventHandler, get = handlers::port_handler::<{ event_type::LOAD }>, set = handlers::set_port_handler::<_, { event_type::LOAD }>;
+        #[front]
+        attribute ontimeout: EventHandler, get = handlers::port_handler::<{ event_type::TIMEOUT }>, set = handlers::set_port_handler::<_, { event_type::TIMEOUT }>;
+        #[front]
+        attribute onloadend: EventHandler, get = handlers::port_handler::<{ event_type::LOADEND }>, set = handlers::set_port_handler::<_, { event_type::LOADEND }>;
+    }
+
+    #[exposed(Window, Worker)]
+    interface XMLHttpRequestUpload : XMLHttpRequestEventTarget [type = XhrUploadObject] {}
+
+    #[exposed(Window, Worker)]
+    interface XMLHttpRequest : XMLHttpRequestEventTarget [type = XhrObject] {
+        #[front]
+        constructor() = xhr::construct;
+        #[front]
+        attribute onreadystatechange: EventHandler, get = handlers::port_handler::<{ event_type::READYSTATECHANGE }>, set = handlers::set_port_handler::<_, { event_type::READYSTATECHANGE }>;
+        const UNSENT: u32 = 0;
+        const OPENED: u32 = 1;
+        const HEADERS_RECEIVED: u32 = 2;
+        const LOADING: u32 = 3;
+        const DONE: u32 = 4;
+        attribute readyState: u16, get = xhr::ready_state;
+        #[then_script]
+        method open(method: ByteString, url: DomString) = xhr::open_async;
+        #[then_script]
+        method open(
+            method: ByteString,
+            url: DomString,
+            r#async: bool,
+            username?: Option<DomString>,
+            password?: Option<DomString>,
+        ) = xhr::open;
+        method setRequestHeader(name: ByteString, value: ByteString) = xhr::set_request_header;
+        attribute timeout: u32, get = xhr::timeout, set = xhr::set_timeout;
+        attribute withCredentials: bool, get = xhr::with_credentials, set = xhr::set_with_credentials;
+        attribute upload: XMLHttpRequestUpload, get = xhr::upload;
+        #[front]
+        #[then_script]
+        method send(body?: NullableXhrBody) = xhr::send;
+        #[calls_script]
+        method abort() = xhr::abort;
+        attribute responseURL: DomString, get = xhr::response_url;
+        attribute status: u16, get = xhr::status;
+        attribute statusText: DomString, get = xhr::status_text;
+        method getResponseHeader(name: ByteString) -> Option<DomString> = xhr::get_response_header;
+        method getAllResponseHeaders() -> DomString = xhr::get_all_response_headers;
+        method overrideMimeType(mime: DomString) = xhr::override_mime_type;
+        attribute responseType: DomString, get = xhr::response_type, set = xhr::set_response_type;
+        attribute response: XhrResponse, get = xhr::response;
+        attribute responseText: DomString, get = xhr::response_text;
+        #[exposed(Window)]
+        attribute responseXML: Option<Document>, get = xhr::response_xml;
     }
 
     // `endings`: `EndingType`'s value, checked by the constructor.

@@ -766,15 +766,67 @@ fn is_http_quoted_string_token_value(s: &str) -> bool {
         .all(|c| matches!(c, '\t' | '\u{20}'..='\u{7E}' | '\u{80}'..='\u{FF}'))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ParsedMimeType {
-    essence: String,
-    boundary: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedMimeType {
+    pub(crate) essence: String,
+    pub(crate) params: Vec<(String, String)>,
 }
 
-/// MIME Sniffing Standard §4.4 "parse a MIME type", keeping `essence` and the
-/// first valid `boundary` parameter (if any).
-fn parse_mime_type(input: &str) -> Option<ParsedMimeType> {
+impl ParsedMimeType {
+    pub(crate) fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn boundary(&self) -> Option<&str> {
+        self.param("boundary")
+    }
+
+    pub(crate) fn charset(&self) -> Option<&str> {
+        self.param("charset")
+    }
+
+    /// MIME Sniffing Standard §4.6 "serialize a MIME type".
+    pub(crate) fn serialize(&self) -> String {
+        let mut out = self.essence.clone();
+        for (name, value) in &self.params {
+            out.push(';');
+            out.push_str(name);
+            out.push('=');
+            if value.is_empty() || !is_http_token(value) {
+                out.push('"');
+                for ch in value.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(value);
+            }
+        }
+        out
+    }
+}
+
+/// WHATWG XHR §4.5.7 step 4.6: if `raw` parses as a MIME type with a `charset`
+/// parameter whose value is not ASCII case-insensitively `"UTF-8"`, replaces
+/// that parameter value with `"UTF-8"` and returns the serialized MIME type.
+pub(crate) fn replace_mime_charset_utf8(raw: &str) -> Option<String> {
+    let mut parsed = parse_mime_type(raw)?;
+    let entry = parsed.params.iter_mut().find(|(k, _)| k == "charset")?;
+    if entry.1.eq_ignore_ascii_case("utf-8") {
+        return None;
+    }
+    "UTF-8".clone_into(&mut entry.1);
+    Some(parsed.serialize())
+}
+
+/// MIME Sniffing Standard §4.4 "parse a MIME type".
+pub(crate) fn parse_mime_type(input: &str) -> Option<ParsedMimeType> {
     let trimmed = trim_http_whitespace(input);
     let (ty, rest) = trimmed.split_once('/')?;
     if !is_http_token(ty) {
@@ -794,8 +846,7 @@ fn parse_mime_type(input: &str) -> Option<ParsedMimeType> {
         subtype.to_ascii_lowercase()
     );
 
-    let mut boundary: Option<String> = None;
-    let mut seen_names: Vec<String> = Vec::new();
+    let mut params: Vec<(String, String)> = Vec::new();
     let bytes = params_raw.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -873,31 +924,37 @@ fn parse_mime_type(input: &str) -> Option<ParsedMimeType> {
         };
         if is_http_token(&param_name)
             && is_http_quoted_string_token_value(&param_value)
-            && !seen_names.iter().any(|seen| seen == &param_name)
+            && !params.iter().any(|(seen, _)| seen == &param_name)
         {
-            if param_name == "boundary" {
-                boundary = Some(param_value);
-            }
-            seen_names.push(param_name);
+            params.push((param_name, param_value));
         }
     }
-    Some(ParsedMimeType { essence, boundary })
+    Some(ParsedMimeType { essence, params })
 }
 
 /// Fetch Standard §2.2.5 "extract a MIME type" over all `Content-Type` header
-/// values in order.
-fn extract_mime_type(values: &[&str]) -> Option<ParsedMimeType> {
+/// values in order, preserving the last non-empty `charset` when a subsequent
+/// header keeps the same essence (per step 11.4).
+pub(crate) fn extract_mime_type(values: &[&str]) -> Option<ParsedMimeType> {
     let mut mime_type: Option<ParsedMimeType> = None;
+    let mut charset: Option<String> = None;
     for value in values {
-        let Some(parsed) = parse_mime_type(value) else {
+        let Some(mut parsed) = parse_mime_type(value) else {
             continue;
         };
         if parsed.essence == "*/*" {
             continue;
         }
-        // When a subsequent header has the same essence and omits `boundary`,
-        // Fetch replaces parameters with the newer header (except `charset`,
-        // which does not affect `formData()`).
+        let same_essence = mime_type
+            .as_ref()
+            .is_some_and(|prev| prev.essence == parsed.essence);
+        if let Some(cs) = parsed.charset() {
+            charset = Some(cs.to_owned());
+        } else if same_essence && let Some(prev_cs) = charset.as_ref() {
+            parsed.params.push(("charset".to_owned(), prev_cs.clone()));
+        } else {
+            charset = None;
+        }
         mime_type = Some(parsed);
     }
     mime_type
@@ -930,7 +987,7 @@ pub(crate) fn parse_body_form_data<'gc>(
             Ok(form_data)
         }
         "multipart/form-data" => {
-            let boundary = mime.boundary.as_deref().ok_or_else(parse_error)?;
+            let boundary = mime.boundary().ok_or_else(parse_error)?;
             let parsed = parse_multipart(bytes, boundary).ok_or_else(parse_error)?;
             let form_data = cx.create_form_data();
             let now = crate::file_reader::now_blink_time();
@@ -1336,13 +1393,23 @@ mod tests {
     fn parse_mime_type_extracts_quoted_and_unquoted_boundary() {
         let m1 = parse_mime_type("MULTIPART/FORM-DATA; Boundary=abc123").unwrap();
         assert_eq!(m1.essence, "multipart/form-data");
-        assert_eq!(m1.boundary.as_deref(), Some("abc123"));
+        assert_eq!(m1.boundary(), Some("abc123"));
 
         let m2 = parse_mime_type("multipart/form-data; boundary=\"a b;c\"").unwrap();
-        assert_eq!(m2.boundary.as_deref(), Some("a b;c"));
+        assert_eq!(m2.boundary(), Some("a b;c"));
 
         // First parameter wins per MIME Sniffing §4.4.
         let m3 = parse_mime_type("multipart/form-data; boundary=first; boundary=second").unwrap();
-        assert_eq!(m3.boundary.as_deref(), Some("first"));
+        assert_eq!(m3.boundary(), Some("first"));
+    }
+
+    #[test]
+    fn replace_mime_charset_utf8_rewrites_non_utf8_only() {
+        assert_eq!(replace_mime_charset_utf8("text/plain"), None);
+        assert_eq!(replace_mime_charset_utf8("text/plain; charset=utf-8"), None);
+        assert_eq!(
+            replace_mime_charset_utf8("Text/Plain; charset=iso-8859-1; foo=\"a b\"").as_deref(),
+            Some("text/plain;charset=UTF-8;foo=\"a b\"")
+        );
     }
 }

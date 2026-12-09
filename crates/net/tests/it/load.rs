@@ -1302,3 +1302,66 @@ fn a_load_is_cancelled() {
     let answered = server.requests().iter().filter(|r| !r.abandoned).count();
     assert_eq!(answered, 1);
 }
+
+#[test]
+fn http1_preserves_custom_and_empty_reason_phrases() {
+    let server = server(&[
+        ("/ok", Route::ok("text/plain", "a")),
+        (
+            "/custom",
+            Route::ok("text/plain", "b").with_reason("AWESOME"),
+        ),
+        ("/empty", Route::ok("text/plain", "c").with_reason("")),
+        (
+            "/nonstandard",
+            Route::new(210, "d")
+                .with_header("Content-Type", "text/plain")
+                .with_reason("FOOBAR"),
+        ),
+        (
+            "/latin1",
+            Route::ok("text/plain", "e").with_reason(b"caf\xe9".to_vec()),
+        ),
+    ]);
+    let network = NetworkContext::start(params()).unwrap();
+    let get = |path: &str| {
+        load(
+            &network,
+            ResourceRequest::new(server.url(path), RequestDestination::Empty),
+        )
+        .unwrap()
+        .head
+        .status_text
+    };
+    assert_eq!(get("/ok"), "OK");
+    assert_eq!(get("/custom"), "AWESOME");
+    assert_eq!(get("/empty"), "");
+    assert_eq!(get("/nonstandard"), "FOOBAR");
+    // hyper's HTTP/1 parser drops non-ASCII obs-text reason bytes as empty.
+    assert_eq!(get("/latin1"), "");
+}
+
+#[test]
+fn use_cors_preflight_forces_options_for_safelisted_post() {
+    let server = server(&[
+        (
+            "OPTIONS /post",
+            Route::new(204, "").with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        (
+            "POST /post",
+            Route::ok("text/plain", "ok").with_header("Access-Control-Allow-Origin", "*"),
+        ),
+    ]);
+    let network = NetworkContext::start(params()).unwrap();
+    let mut request = send(server.url("/post"), "POST", Some("hello"));
+    request.initiator = Some("https://caller.example".into());
+    request.mode = RequestMode::Cors;
+    request.credentials = CredentialsMode::SameOrigin;
+    request.use_cors_preflight = true;
+    let resp = load(&network, request).unwrap();
+    assert_eq!(resp.head.status, 200);
+    let requests = server.requests();
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["OPTIONS", "POST"]);
+}

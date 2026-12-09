@@ -280,6 +280,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "File",
             "FileReader",
             "ProgressEvent",
+            "XMLHttpRequestEventTarget",
+            "XMLHttpRequestUpload",
+            "XMLHttpRequest",
             "ImageData",
             "DOMRectReadOnly",
             "DOMRect",
@@ -416,6 +419,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "File"
                 | "FileReader"
                 | "ProgressEvent"
+                | "XMLHttpRequestEventTarget"
+                | "XMLHttpRequestUpload"
+                | "XMLHttpRequest"
                 | "CSS"
                 | "MediaQueryList"
                 | "MediaQueryListEvent"
@@ -535,6 +541,9 @@ fn interfaces_are_exposed_in_their_globals() {
             "WorkerGlobalScope",
             "WorkerLocation",
             "WorkerNavigator",
+            "XMLHttpRequest",
+            "XMLHttpRequestEventTarget",
+            "XMLHttpRequestUpload",
         ]
     );
     // Every one in a window's but a worker's globals' own, its location's
@@ -607,7 +616,14 @@ fn members_are_exposed_in_their_interface_s_globals_or_fewer() {
             }
         }
     }
-    assert_eq!(fewer, ["Performance.timing", "Performance.navigation"]);
+    assert_eq!(
+        fewer,
+        [
+            "Performance.timing",
+            "Performance.navigation",
+            "XMLHttpRequest.responseXML",
+        ]
+    );
     assert_eq!(
         interface("Performance").members[0].exposed,
         interface("Performance").exposed

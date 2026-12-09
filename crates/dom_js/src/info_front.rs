@@ -1716,6 +1716,10 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_reader_buffer(reader));
     }
 
+    fn finish_xhr_response(&mut self, xhr: Persistent<dom::EventTargetImpl>) {
+        self.with_scoped(|scoped| scoped.finish_xhr_response(xhr));
+    }
+
     fn finish_history_state(&mut self, history: Persistent<dom::History>) {
         self.with_scoped(|scoped| scoped.finish_history_state(history));
     }
@@ -2078,6 +2082,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         index: usize,
     ) -> Option<Option<dom_api::typed::BodyArg<v8::Local<'s, v8::Object>>>> {
         self.with_scoped(|scoped| scoped.body_arg(index))
+    }
+
+    fn xhr_body_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Option<dom_api::typed::XhrBodyArg<v8::Local<'s, v8::Object>>>> {
+        self.with_scoped(|scoped| scoped.xhr_body_arg(index))
     }
 
     /// Live unshared, fixed-length `Uint8ClampedArray`s are accepted with no

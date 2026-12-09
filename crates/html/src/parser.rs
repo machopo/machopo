@@ -62,7 +62,9 @@ use html5ever::{
 
 pub use crate::serialize::{
     ShadowRoots, serialize_children, serialize_children_with, serialize_node,
+    serialize_xml_document,
 };
+pub use crate::xml::declaration_encoding as xml_declaration_encoding;
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const SVG: &str = "http://www.w3.org/2000/svg";
@@ -769,14 +771,16 @@ impl<'gc> FragmentSink<'_, '_, 'gc> {
 
 impl<'gc> TreeSink for FragmentSink<'_, '_, 'gc> {
     type Handle = NodeRef<'gc>;
-    type Output = ();
+    type Output = usize;
     type ElemName<'a>
         = ElementName
     where
         Self: 'a;
 
-    fn finish(self) {
-        tracing::debug!(errors = self.errors.get(), "parsed fragment");
+    fn finish(self) -> usize {
+        let errors = self.errors.get();
+        tracing::debug!(errors, "parsed fragment");
+        errors
     }
 
     fn parse_error(&self, msg: Cow<'static, str>) {
@@ -1131,6 +1135,58 @@ pub fn parse_document_unsafe_in<'gc>(cx: &Cx<'_, 'gc>, input: &str) -> NodeRef<'
 /// them not allowed).
 pub fn parse_document_safe_in<'gc>(cx: &Cx<'_, 'gc>, input: &str) -> NodeRef<'gc> {
     parse_document_in(cx, input, false)
+}
+
+/// A new XML document of `cx`'s DOM parsed with `xml5ever` for `XMLHttpRequest`
+/// `responseXML`: requires zero tokenizer/tree-builder errors, valid prolog
+/// `<?xml` placement, no non-whitespace top-level text, and exactly one root
+/// element; otherwise returns `None` (no `<parsererror>` document). Does not
+/// affect the lenient SVG image path (`parse_xml_document`).
+pub fn parse_xml_document_checked_in<'gc>(cx: &Cx<'_, 'gc>, input: &str) -> Option<NodeRef<'gc>> {
+    let _span = trace_event::trace_event!("ParseXMLChecked");
+    let prepared = crate::xml::prepare_checked(input)?;
+    if !crate::xml::is_well_formed(&prepared) {
+        return None;
+    }
+    let document = cx.create_document(false);
+    cx.set_xml_document_interface(document);
+    let sink = FragmentSink {
+        cx,
+        document,
+        fragment: document,
+        root: Cell::new(None),
+        integration_point: None,
+        errors: Cell::new(0),
+        declarative_shadows: false,
+        whole_document: true,
+        current_line: Cell::new(1),
+    };
+    let errors = xml5ever::driver::parse_document(sink, xml5ever::driver::XmlParseOpts::default())
+        .one(&*prepared);
+    if errors != 0 {
+        return None;
+    }
+    let mut elements: usize = 0;
+    let mut child = cx.first_child(document);
+    while let Some(node) = child {
+        match cx.kind(node) {
+            NodeKind::Element => elements = elements.saturating_add(1),
+            NodeKind::Text => {
+                let has_content = cx.data(node).is_some_and(|text| {
+                    text.to_str()
+                        .chars()
+                        .any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+                });
+                if has_content {
+                    return None;
+                }
+            }
+            NodeKind::Comment | NodeKind::ProcessingInstruction | NodeKind::DocumentType => {}
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Attr => return None,
+        }
+        child = cx.next_sibling(node);
+    }
+    (elements == 1).then_some(document)
 }
 
 fn parse_document_in<'gc>(

@@ -478,6 +478,7 @@ pub(super) struct OpenedRootFactory {
     scheduler: Arc<MainThreadScheduler>,
     request_urls: crate::loader::RequestUrls,
     blob_urls: BlobUrls,
+    xhr_streams: documents::XhrStreams,
     loader_roots: Rc<RefCell<std::collections::HashMap<u64, LocalFrameToken>>>,
     pending: RefCell<Vec<PendingOpenedRoot>>,
 }
@@ -530,6 +531,7 @@ impl OpenedRootFactory {
             request_urls: self.request_urls.clone(),
             blob_urls: self.blob_urls.clone(),
             network_agent: network_agent.clone(),
+            xhr_streams: self.xhr_streams.clone(),
         });
         let frame_client = Box::new(documents::RendererFrameClient {
             local_root,
@@ -627,6 +629,8 @@ struct ThreadState {
     request_urls: crate::loader::RequestUrls,
     /// The blob URLs this renderer's realms registered.
     blob_urls: BlobUrls,
+    /// Active streaming `XMLHttpRequest` pipes on the main thread.
+    xhr_streams: documents::XhrStreams,
     web_tests: bool,
     automation: bool,
     user_agent: Rc<str>,
@@ -864,12 +868,14 @@ impl RenderThread {
             scheduler.clone(),
             to_browser.clone(),
         );
+        let xhr_streams = documents::XhrStreams::default();
         let opened_roots = Rc::new(OpenedRootFactory {
             process_to_browser: to_browser.clone(),
             id_prefix,
             scheduler: scheduler.clone(),
             request_urls: request_urls.clone(),
             blob_urls: blob_urls.clone(),
+            xhr_streams: xhr_streams.clone(),
             loader_roots: workers.loader_roots(),
             pending: RefCell::new(Vec::new()),
         });
@@ -896,6 +902,7 @@ impl RenderThread {
                 new_content_rendering_delay: flags.new_content_rendering_delay,
                 request_urls,
                 blob_urls,
+                xhr_streams,
                 web_tests: flags.web_tests,
                 automation: flags.automation,
                 user_agent: Rc::from(flags.user_agent.as_str()),
@@ -1270,6 +1277,15 @@ impl RenderThread {
             } => {
                 if let Some(mut active) = self.active_root(local_root) {
                     active.read_body_of(frame, navigation_id);
+                }
+                true
+            }
+            MainThreadTask::XhrBody {
+                local_root,
+                request_id,
+            } => {
+                if let Some(mut active) = self.active_root(local_root) {
+                    active.read_xhr_stream(request_id);
                 }
                 true
             }
@@ -2340,11 +2356,41 @@ impl RenderThread {
                     active.did_receive_resource(request_id, asked, result);
                 }
             }
+            RendererMsg::ResourceResponseHead {
+                request_id,
+                worker: None,
+                head,
+                body,
+                body_pipe,
+            } => {
+                if let Some(owner) = self.thread.request_urls.owner(request_id)
+                    && let Some(mut active) = self.active_root(owner)
+                {
+                    active.did_receive_resource_head(request_id, head, body, body_pipe);
+                }
+            }
+            RendererMsg::ResourceComplete {
+                request_id,
+                worker: None,
+                status,
+            } => {
+                if let Some(owner) = self.thread.request_urls.owner(request_id)
+                    && let Some(mut active) = self.active_root(owner)
+                {
+                    active.did_receive_resource_complete(request_id, status);
+                }
+            }
             // A worker's go to its thread (`RendererSender::send`).
             RendererMsg::ReceivedRedirect {
                 worker: Some(_), ..
             }
             | RendererMsg::ResourceResponse {
+                worker: Some(_), ..
+            }
+            | RendererMsg::ResourceResponseHead {
+                worker: Some(_), ..
+            }
+            | RendererMsg::ResourceComplete {
                 worker: Some(_), ..
             }
             | RendererMsg::DedicatedWorkerScript { .. }
@@ -4547,6 +4593,7 @@ mod tests {
             scheduler: receiver.scheduler.clone(),
             request_urls: crate::loader::RequestUrls::default(),
             blob_urls: BlobUrls::new(bound.clone()),
+            xhr_streams: documents::XhrStreams::default(),
             loader_roots: Default::default(),
             pending: RefCell::new(Vec::new()),
         });

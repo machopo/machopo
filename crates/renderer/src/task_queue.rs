@@ -89,6 +89,12 @@ pub(crate) enum MainThreadTask {
         frame: LocalFrameToken,
         navigation_id: u64,
     },
+    /// From the network service's thread: a streaming `XMLHttpRequest`
+    /// response pipe has more bytes or closed (`Consumer::watch`).
+    XhrBody {
+        local_root: LocalFrameToken,
+        request_id: u64,
+    },
 }
 
 /// The renderer's own work that is a task of its own (Blink's internal
@@ -428,6 +434,27 @@ impl MainThreadScheduler {
                         local_root,
                         frame,
                         navigation_id,
+                    },
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Waker registered on a streaming `XMLHttpRequest` response `data_pipe`.
+    pub(crate) fn xhr_body_waker(
+        self: &Arc<Self>,
+        local_root: LocalFrameToken,
+        request_id: u64,
+    ) -> impl Fn() + Send + Sync + 'static {
+        let scheduler = Arc::downgrade(self);
+        move || {
+            if let Some(scheduler) = scheduler.upgrade() {
+                let _ = scheduler.post(
+                    TaskQueue::Browser,
+                    MainThreadTask::XhrBody {
+                        local_root,
+                        request_id,
                     },
                     false,
                 );
@@ -1014,6 +1041,14 @@ impl RendererSender {
             | RendererMsg::ResourceResponse {
                 worker: Some(worker),
                 ..
+            }
+            | RendererMsg::ResourceResponseHead {
+                worker: Some(worker),
+                ..
+            }
+            | RendererMsg::ResourceComplete {
+                worker: Some(worker),
+                ..
             } => Some(*worker),
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))
@@ -1208,6 +1243,9 @@ mod tests {
             MainThreadTask::Internal(task) => format!("internal {task:?}"),
             MainThreadTask::NavigationBody { navigation_id, .. } => {
                 format!("navigation body {navigation_id}")
+            }
+            MainThreadTask::XhrBody { request_id, .. } => {
+                format!("xhr body {request_id}")
             }
             MainThreadTask::DevTools(DevToolsQueued::Message { message, .. }) => {
                 format!("devtools {message}")

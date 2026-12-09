@@ -5,7 +5,9 @@ use gfx::{Color, PointF, RectF, Size, SizeF};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputEvent;
-use crate::network::{CompletionStatus, LoadResult, LoadTiming, RedirectInfo, ResourceRequest};
+use crate::network::{
+    CompletionStatus, LoadResult, LoadTiming, RedirectInfo, ResourceRequest, ResponseHead,
+};
 
 /// What a navigation's load took, as far as its head (Chromium's
 /// `URLResponseHead`, the part DevTools' `Network.responseReceived` tells):
@@ -898,6 +900,27 @@ pub enum RendererMsg {
         /// As `ReceivedRedirect`'s.
         worker: Option<crate::WorkerToken>,
         result: LoadResult,
+    },
+    /// Response headers and body pipe for a streaming `FetchResource`
+    /// (`ResourceRequest::stream_response == true`;
+    /// `URLLoaderClient::OnReceiveResponse`). `body` holds inline bytes when
+    /// no `body_pipe` is needed (e.g. a `blob:` URL); otherwise the body
+    /// streams through `body_pipe` until `Read::Done`. Followed by
+    /// [`Self::ResourceComplete`].
+    ResourceResponseHead {
+        request_id: u64,
+        worker: Option<crate::WorkerToken>,
+        head: Box<ResponseHead>,
+        body: BigBuffer,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
+    },
+    /// End of a streaming `FetchResource` (`URLLoaderClient::OnComplete`):
+    /// sent after `body_pipe` is closed, or instead of
+    /// [`Self::ResourceResponseHead`] if the load failed before a response.
+    ResourceComplete {
+        request_id: u64,
+        worker: Option<crate::WorkerToken>,
+        status: CompletionStatus,
     },
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's

@@ -178,7 +178,10 @@ impl<'r> Cors<'r> {
             return None;
         }
         let unsafe_names = cors_unsafe_request_header_names(headers);
-        if is_cors_safelisted_method(method) && unsafe_names.is_empty() {
+        if !self.request.use_cors_preflight
+            && is_cors_safelisted_method(method)
+            && unsafe_names.is_empty()
+        {
             return None;
         }
         let mut preflight = vec![

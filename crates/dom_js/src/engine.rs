@@ -1024,6 +1024,81 @@ impl ScriptEngine for V8Engine {
         true
     }
 
+    fn xhr_response_head(&mut self, id: u64, head: dom_api::XhrResponseHead) -> bool {
+        let frames = self.frames_as_made();
+        let found = {
+            let dom = &self.state().dom;
+            frames.into_iter().find_map(|(_, context, document)| {
+                dom.read(|cx| {
+                    let window = cx.window_of(document.get(cx.gc))?;
+                    cx.find_active_xhr(cx.window_context(window), id)
+                        .map(|_| ())
+                })
+                .map(|()| context)
+            })
+        };
+        let Some(context) = found else {
+            return false;
+        };
+        let mut head = Some(head);
+        self.in_context(&context, |scope| {
+            let context = scope.get_current_context();
+            if let Some(head) = head.take() {
+                crate::window::xhr_response_head(scope, context, id, head);
+            }
+        });
+        self.perform_microtask_checkpoint();
+        true
+    }
+
+    fn xhr_response_chunk(&mut self, id: u64, bytes: &[u8]) -> bool {
+        let frames = self.frames_as_made();
+        let found = {
+            let dom = &self.state().dom;
+            frames.into_iter().find_map(|(_, context, document)| {
+                dom.read(|cx| {
+                    let window = cx.window_of(document.get(cx.gc))?;
+                    cx.find_active_xhr(cx.window_context(window), id)
+                        .map(|_| ())
+                })
+                .map(|()| context)
+            })
+        };
+        let Some(context) = found else {
+            return false;
+        };
+        self.in_context(&context, |scope| {
+            let context = scope.get_current_context();
+            crate::window::xhr_response_chunk(scope, context, id, bytes);
+        });
+        self.perform_microtask_checkpoint();
+        true
+    }
+
+    fn xhr_response_complete(&mut self, id: u64, ok: bool) -> bool {
+        let frames = self.frames_as_made();
+        let found = {
+            let dom = &self.state().dom;
+            frames.into_iter().find_map(|(_, context, document)| {
+                dom.read(|cx| {
+                    let window = cx.window_of(document.get(cx.gc))?;
+                    cx.find_active_xhr(cx.window_context(window), id)
+                        .map(|_| ())
+                })
+                .map(|()| context)
+            })
+        };
+        let Some(context) = found else {
+            return false;
+        };
+        self.in_context(&context, |scope| {
+            let context = scope.get_current_context();
+            crate::window::xhr_response_complete(scope, context, id, ok);
+        });
+        self.perform_microtask_checkpoint();
+        true
+    }
+
     fn run_classic_script(&mut self, frame: FrameId, script: &ClassicScript<'_>) {
         let Some(context) = self.frame_context(frame) else {
             return;

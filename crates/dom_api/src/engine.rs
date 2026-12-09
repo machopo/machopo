@@ -1539,6 +1539,28 @@ pub trait ScriptEngine: ParserHost {
     /// flight.
     fn fetch_response(&mut self, id: u64, response: Result<crate::FetchedResponse, ()>) -> bool;
 
+    /// Response headers arrived for an active streaming `XMLHttpRequest`
+    /// numbered `id`, delivered in its owning window's realm with a microtask
+    /// checkpoint. Returns whether an active XHR matched `id`.
+    fn xhr_response_head(&mut self, id: u64, head: crate::XhrResponseHead) -> bool {
+        let _ = (id, head);
+        false
+    }
+
+    /// A decoded response body chunk arrived for an active streaming
+    /// `XMLHttpRequest` numbered `id`.
+    fn xhr_response_chunk(&mut self, id: u64, bytes: &[u8]) -> bool {
+        let _ = (id, bytes);
+        false
+    }
+
+    /// Completion (`ok = true`) or network/CORS failure (`ok = false`) for an
+    /// active streaming `XMLHttpRequest` numbered `id`.
+    fn xhr_response_complete(&mut self, id: u64, ok: bool) -> bool {
+        let _ = (id, ok);
+        false
+    }
+
     /// HTML's "run a classic script" in `frame`'s window's realm: what it
     /// throws (a syntax error too) is reported at the window, not
     /// rethrown. No microtask checkpoint: the host performs it.
@@ -2248,6 +2270,24 @@ pub trait WorkerEngine {
     /// error), in a task of its own: its promise settled, a microtask
     /// checkpoint after. Nothing if it was aborted.
     fn fetch_response(&mut self, id: u64, response: Result<crate::FetchedResponse, ()>);
+
+    /// Response headers arrived for an active streaming `XMLHttpRequest`
+    /// numbered `id` in this worker global.
+    fn xhr_response_head(&mut self, id: u64, head: crate::XhrResponseHead) {
+        let _ = (id, head);
+    }
+
+    /// A decoded response body chunk arrived for an active streaming
+    /// `XMLHttpRequest` numbered `id` in this worker global.
+    fn xhr_response_chunk(&mut self, id: u64, bytes: &[u8]) {
+        let _ = (id, bytes);
+    }
+
+    /// Completion (`ok = true`) or failure (`ok = false`) for an active
+    /// streaming `XMLHttpRequest` numbered `id` in this worker global.
+    fn xhr_response_complete(&mut self, id: u64, ok: bool) {
+        let _ = (id, ok);
+    }
 
     /// Runs its engine's platform tasks of `priority` that are due (V8's
     /// foreground tasks), from its outermost loop: whether any ran. None

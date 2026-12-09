@@ -45,6 +45,8 @@ fn fetch(id: u64) -> FetchHostRequest {
         referrer: None,
         referrer_policy: dom::ReferrerPolicy::Default,
         keepalive: false,
+        use_cors_preflight: false,
+        is_xhr: false,
     })
 }
 

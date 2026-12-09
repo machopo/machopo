@@ -1,7 +1,7 @@
 # RFC 0179：`XMLHttpRequest` 與 `<img crossorigin>`
 
 - 開始日期：2026-12-09
-- 狀態：🚧 已排程：2026-12-09
+- 狀態：🚧 進行中：2026-12-09
 - 細節：無
 - 進度：`progress.md`
 
@@ -59,7 +59,7 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 
 #### 1.1 `ImageCacheKey` 與 per-request `origin_clean`（決定 `1A`）
 - 在 [crates/dom/src/image.rs](../../crates/dom/src/image.rs) 新增：
-  - `pub enum ImageOriginKey { Origin(url::Origin), Document(NodeId) }`：直接重用 [RFC 0174](../0174-dom-small-costs/README.md) 掛於 `Document` 的 `SecurityOrigin.origin: Option<url::Origin>`。`url::Origin` 已實作 `Clone + PartialEq + Eq + Hash`，且 `Opaque` 內建唯一 id（不同 `sandbox`／`data:` iframe 天然互不相等，繼承父／建立者 `SecurityOrigin` 的 `about:blank`／`about:srcdoc` 則共用同一 `url::Origin`）；無 URL 文件（`origin == None`，如 `createHTMLDocument()`）改以 `Document(NodeId)` 隔離。
+  - `pub enum ImageOriginKey { Tuple(url::Origin), Document(NodeId) }`：tuple origin 直接重用 [RFC 0174](../0174-dom-small-costs/README.md) 掛於 `Document` 的 `SecurityOrigin.origin`；因 `Cx::document_origin` 對 opaque origin 每次回傳全新的 `url::Origin::new_opaque()`，opaque 與無 URL 文件統一改以 `ImageOriginKey::Document(node_id(origin_document(document)))`（不同 `sandbox`／`data:` iframe 互不相等，繼承父／建立者 `SecurityOrigin` 的 `about:blank`／`about:srcdoc` 則共用同一 canonical `origin_document`）。
   - `pub struct ImageCacheKey { pub url: String, pub cors: Option<ScriptCors>, pub origin: ImageOriginKey }`：所有 CORS 模式（包含 `cors: None` 的 `no-cors` 與 CSS 背景圖）皆帶 `origin`，因為 machopo 的 `ImageCache` 由同一 `Dom` 內所有 document 共用；若 `no-cors` 不帶 `origin`，同站跨源 iframe（例如 `a.example` 與 `b.example`）載入 `https://a.example/pic.png` 時會誤命中同源快取而繞過 canvas taint 檢查。同源 document（例如父頁與同源 iframe）仍可共享已解碼的 `Image`（底層 `Arc`）。
 - `ImageCache` 的 `entries`、`users`、`backgrounds` 全面改以 `ImageCacheKey` 為鍵值，並**移除 `opaque: HashSet<String>`**。
 - `CacheEntry::Loaded(Image, bool)` 與 `ImageRequest`（新增 `cors: Option<ScriptCors>` 與 `origin_clean: bool`）直接保存 `origin_clean`：
@@ -68,7 +68,7 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 - 併發回報與請求比對：
   - `ImageFetch` 與 `SentImage`（[crates/dom/src/fetch.rs](../../crates/dom/src/fetch.rs)）攜帶 `key: ImageCacheKey`（`url` 可由 `key.url` 讀取或維持同步），並新增 `Cx::image_fetched_for(&self, key: &ImageCacheKey, image: Option<Image>, origin_clean: bool)` 精準結算對應 `Loading` entry（避免同 URL 同時進行 `no-cors` 與 `anonymous` 抓取時互相配錯）。
   - `image.rs` 內全部請求比對位置（`update_image_data`、`run_image_update`、`image_request_done`）一併比對 `request.cors == cors`，使 `loading="lazy"` 圖片在 `crossorigin` 不同時不誤用 list of available images，且 deferred 期間修改 `crossorigin` 時能替換請求並於進入視口後以新 CORS 模式抓取。
-- CSS 背景圖固定 `cors: None`；`Cx::cached_image` 僅於 [crates/dom_api/src/image.rs](../../crates/dom_api/src/image.rs) 與 [crates/renderer/src/frame_view.rs](../../crates/renderer/src/frame_view.rs) 呼叫（`crates/paint` 無呼叫），改帶 `document` 查 `ImageCacheKey { url, cors: None, origin }`。
+- CSS 背景圖固定 `cors: None`；`Cx::cached_image` 改為 `Cx::cached_image_for(document, url, cors)`，於 [crates/dom_api/src/image.rs](../../crates/dom_api/src/image.rs)（`select_among` 帶入 `cx.image_cors(element)`）與 [crates/renderer/src/frame_view.rs](../../crates/renderer/src/frame_view.rs)（背景圖帶 `None`）呼叫（`crates/paint` 無呼叫）。
 
 #### 1.2 `ImageFetch` 與 `LoadSink::start_image_fetch` 的 CORS 傳遞（決定 `2A`）
 - [crates/dom/src/script.rs](../../crates/dom/src/script.rs) 的 `ScriptCors` 補上 `#[derive(Hash)]` 並直接重用 `Option<dom::ScriptCors>`（不另建 `ImageCors`，亦不塞入 `FetchOrigin`）。
@@ -82,13 +82,17 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 - 在 [crates/dom/src/image.rs](../../crates/dom/src/image.rs) 的 `image_attribute_changed` 比照 `REFERRERPOLICY` 既有機制，對 `names::local::CROSSORIGIN` 比對 `old.map(ScriptCors::from_attribute) == new.map(ScriptCors::from_attribute)`，狀態未變時提早返回不觸發 `update_image_data`（例如 `""` ↔ `"anonymous"` ↔ `"foobar"` 與 `"use-credentials"` ↔ `"USE-CREDENTIALS"` 皆不重抓；缺席 ↔ `""` 則重抓）。
 - `run_image_update` 於 microtask 階段（「await a stable state」）讀取 `<img>` 當下的 `crossorigin` 狀態（`<picture><source>` 不具 `crossorigin`）。
 
-### 2. 第 2 段：非同步 `XMLHttpRequest`（細部設計於開工前定案）
+### 2. 第 2 段：非同步 `XMLHttpRequest`（已定案：`2-1A` + `2-2A` + `2-3A` + `2-4A`）
 
-- `dom::Xhr` / `dom::XhrUpload`（獨立於 `crates/dom/src/xhr.rs`，透過 `EventTargetImpl` 支援 `XMLHttpRequestEventTarget : EventTarget`、`XMLHttpRequestUpload : XMLHttpRequestEventTarget`、`XMLHttpRequest : XMLHttpRequestEventTarget`，更新 `Cx::target_context`、`typed.rs` `interface_index` 與 `ObjectType`）。
-- `ProgressEventInit` 補上 `dict_number` 的 `is_finite()` 檢查，抽出共用 `fire_progress_event`。
-- 完整非同步狀態機（`UNSENT`/`OPENED`/`HEADERS_RECEIVED`/`LOADING`/`DONE`）：`open`、`setRequestHeader`、`send`（`Blob`/`BufferSource`/`FormData`/`URLSearchParams`/`USVString`/`Document` + `charset=UTF-8` 覆寫）、`abort`、`timeout`、`overrideMimeType`、`withCredentials`、`getResponseHeader`、`getAllResponseHeaders`、`responseURL`（剝除 `#fragment`）、`status`、`statusText`、`responseType`（`""`/`"text"`/`"arraybuffer"`/`"blob"`/`"json"`/`"document"`）、`response`（透過 `JsEdge` 快取 `ArrayBuffer` 與 JSON 值確保 `===`）、`responseText`、`responseXML`。
-- `ResourceRequest`／`Cors::preflight` 補上 `use_cors_preflight`（`xhr.upload` 有 listener 時強制送 `OPTIONS`）；`url_loader.rs` 對 `data:` 拒收非 `GET`；`NetworkAgent` 區分 `"XHR"` 與 `"Fetch"`（維持 `Sec-Fetch-Dest: empty`）。
-- **待第 2 段開工前拍板**：(a) 回應傳輸採整包合成 `HEADERS_RECEIVED`/`LOADING`/`progress` 或接既有 `NetworkContext::load()` + `data_pipe` 串流；(b) XML `responseXML` 與 `send(xmlDoc)` 策略（`xml5ever` + well-formed 檢查 vs 暫回 `null`）；(c) HTTP/1.1 自訂 `statusText` reason phrase 是否從 hyper extension 保留。
+- **回應真串流（決定 `2-1A`）**：`ResourceRequest` 新增 `stream_response: bool`（僅 XHR 設 `true`），Browser 改呼既有 `net::NetworkContext::load(request, AtRedirects::Wait, client)`，收到 header 時送 `RendererMsg::ResourceResponseHead { request_id, worker, head, body_pipe }`（沿用 `ipc::data_pipe::Consumer`，512 KiB `BODY_PIPE_CAPACITY`），結束時送 `RendererMsg::ResourceComplete { request_id, worker, status }`；`render_thread` 與 `worker_thread` 邊讀 pipe 邊推進 `HEADERS_RECEIVED` → `LOADING` → `progress`（50 ms 節流）→ `DONE`，並做增量文字解碼；`abort()` 或 `timeout` 直接 drop `Consumer` 即刻中斷下載。
+- **XML `responseXML` 與 `send(xmlDoc)`（決定 `2-2A`）**：HTML `responseXML` 用 `html::parser::parse_document_safe_in`、`send(htmlDoc)` 用 `serialize_children`；XML `responseXML` 新增 `html::parser::parse_xml_document_checked_in`（複用 `xml5ever` 與 `xml::prepare`，要求 `Sink::errors == 0` 且恰有一個 root element，否則依 XHR 規範回 `null`，支援 BOM 與 `<?xml encoding="..."?>`，不影響 SVG 寬容路徑）；`send(xmlDoc)` 新增精簡 `html::serialize::serialize_xml_document`（`application/xml;charset=UTF-8`，不暴露 `XMLSerializer`）。`xml5ever` 的 XML5 邊角差異與精簡序列化不含完整 namespace prefix fixup 記於 `docs/limitations.md`。
+- **HTTP/1.1 自訂 `statusText`（決定 `2-3A`）**：[crates/net/src/http.rs](../../crates/net/src/http.rs) 對 HTTP/1.x 先讀取 `response.extensions().get::<hyper::ext::ReasonPhrase>()` 做 isomorphic decode，無值時回退 `canonical_reason()`（HTTP/2+ 維持 `""`），零改 `Cargo.lock`；開工先以 `TestServer` 測試驗證 `reqwest 0.13` 保留行為（若遭剝除則退回 `2-3B`）。
+- **`xhr.upload` 進度事件（決定 `2-4A`）**：`send()` 當下若 `xhr.upload` 有 listener 則設 `upload_listener = true` 並強制 `use_cors_preflight = true`；收到 `ResourceResponseHead` 時於 `readyState === 1`（`HEADERS_RECEIVED` 之前）合成單次 `upload.progress(total, total, true)` → `upload.load` → `upload.loadend`；於此之前發生 `error`/`abort`/`timeout` 則依規範先對 `xhr.upload` 派發再對 `xhr` 派發，避免早於延遲測試 timeout 的競態且不動 `Cargo.lock`。
+- **DOM / WebIDL 與基礎規範**：
+  - `dom::Xhr` / `dom::XhrUpload`（獨立於 `crates/dom/src/xhr.rs`，透過 `EventTargetImpl` 支援 `XMLHttpRequestEventTarget : EventTarget`、`XMLHttpRequestUpload : XMLHttpRequestEventTarget`、`XMLHttpRequest : XMLHttpRequestEventTarget`，更新 `Cx::target_context`、`typed.rs` `interface_index` 與 `ObjectType`，並以 `ExecutionContext` 保活進行中的 XHR 防止 GC 過早回收）。
+  - `ProgressEventInit` 補上 `dict_number` 的 `is_finite()` 檢查，抽出共用 `fire_progress_event`。
+  - 完整非同步狀態機（`UNSENT`/`OPENED`/`HEADERS_RECEIVED`/`LOADING`/`DONE`）：`open`、`setRequestHeader`、`send`（`Blob`/`BufferSource`/`FormData`/`URLSearchParams`/`USVString`/`Document` + `charset=UTF-8` 覆寫）、`abort`、`timeout`、`overrideMimeType`、`withCredentials`、`getResponseHeader`、`getAllResponseHeaders`、`responseURL`（剝除 `#fragment`）、`status`、`statusText`、`responseType`（`""`/`"text"`/`"arraybuffer"`/`"blob"`/`"json"`/`"document"`）、`response`（透過 `JsEdge` 快取 `ArrayBuffer` 與 JSON 值確保 `===`）、`responseText`、`responseXML`。
+  - `ResourceRequest`／`Cors::preflight` 補上 `use_cors_preflight`；`data:` 維持 Fetch 現行規則接受所有非禁用 method（`HEAD` 回空 body，見 `xhr/data-uri.htm`）；`form_data::parse_mime_type` 擴充保留 `charset`／參數；`NetworkAgent` 區分 `"XHR"` 與 `"Fetch"`（維持 `Sec-Fetch-Dest: empty`）。
 
 ### 3. 第 3 段：同步 `XMLHttpRequest`、Basic Auth 與收尾（細部設計於開工前定案）
 
@@ -101,7 +105,7 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 
 - **第 1 段**：
   - `crates/dom/tests/it/images.rs`：`ImageCacheKey`（同 URL 不同 `cors`、同站跨源／不同 opaque origin、`about:blank` 繼承 origin）、per-request `origin_clean`（含 `release_document_images` 後保留）、併發 `no-cors` + `anonymous` 回報配對、`crossorigin` canonical state `relevant-mutations` 去重（含不 trim 空白與 `loading="lazy"` 切換）。
-  - `crates/browser/tests/it/`：端對端跨源 `<img crossorigin="anonymous">`／`use-credentials`（含帶／不帶 ACAO／ACAC、`Sec-Fetch-Mode: cors`、`Origin` header、canvas `getImageData` origin-clean vs tainted、redirect）。
+  - `crates/shell/tests/it/images.rs`：端對端跨源 `<img crossorigin="anonymous">`／`use-credentials`（含帶／不帶 ACAO／ACAC、`Sec-Fetch-Mode: cors`、`Origin` header、cookie、canvas `getImageData` origin-clean vs tainted、同站跨源 iframe 隔離、redirect、CORP）。
   - WPT：收斂 `the-img-element/`（`relevant-mutations.html`、`image-loading-lazy-{crossorigin-change.sub,different-crossorigin}.html`）、`fetch/metadata/generated/element-{img,picture}.https.sub.html`、`cookies/samesite/img.https.html`、`fetch/cross-origin-resource-policy/`、`html/cross-origin-embedder-policy/`、`the-canvas-element/` security 測項，並本機實測 `referrer-policy/{4K,4K-1,4K+1}` 的 `img-tag` 測項。
   - Mutation test：`stage1-mutate.toml`（整份 RFC 完成後刪除並記結果於 `progress.md`）。
 - **第 2／3 段**：單元／整合測試、mutation test、`xhr/` 與 `referrer-policy/` 實測與納管、既有 37 份 XHR `.ini` 收斂、`about:demo` 與情境測試。因第 2 段將新增 `GcObject` 型別，整份 merge 後手動觸發 `gc.yml`。
@@ -145,10 +149,13 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 3. **`1A`（第 1 段 `ImageCache` key 與 `origin_clean` 存放）**：`ImageCache` 改以 `ImageCacheKey { url, cors: Option<ScriptCors>, origin: ImageOriginKey }`（重用 RFC 0174 的 `SecurityOrigin.origin: Option<url::Origin>`，無 URL 文件以 `Document(NodeId)` 隔離，含 `no-cors` 皆帶 `origin`）為 key，移除 `opaque: HashSet<String>`，將 `origin_clean: bool` 直接存入 `CacheEntry::Loaded` 與 `ImageRequest`；`ImageFetch`/`SentImage` 攜帶 `key` 並新增 `Cx::image_fetched_for` 精準結算併發請求；`image.rs` 內請求比對一併比對 `request.cors == cors`；`document.domain` 跨文件借用 `no-cors` `<img>` 繪製至另一 origin `<canvas>` 的邊角記入 `docs/limitations.md` 以免動到 `canvas.rs`。不選 `1B`（缺 `origin` 會跨源繞過 taint）與 `1C`（同源文件失去快取共享）。
 4. **`2A`（第 1 段 `ImageFetch`／`LoadSink` CORS 型別）**：對 `dom::ScriptCors` 補 `#[derive(Hash)]` 並直接重用 `Option<dom::ScriptCors>`，對齊 `LoadSink::start_sheet_fetch` 與 `loader::script_credentials`；HTTP cache 沿用既有 `credentials` 切 key（`no-cors` 與 `use-credentials` 依賴 `Vary: Origin`，同 Chromium）。不選 `2B`（重複 `ImageCors` 列舉）與 `2C`（混入 `FetchOrigin`）。
 5. **`3A`（第 1 段 `crossorigin` 解析與 `relevant-mutations` 去重）**：於 `dom::ScriptCors` 新增 `from_attribute(&str) -> Self`（不 trim 空白，ASCII 不分大小寫比對 `"use-credentials"`，其餘為 `Anonymous`），由 `image_attribute_changed` 比對 canonical state 去重，並於 `dom_api/src/{image,script,link_style}.rs` 共用。不選 `3B`（保留重複邏輯）與 `3C`（不做去重）。
+6. **`2-1A`（第 2 段非同步回應傳輸模式）**：重用 `net::NetworkContext::load(request, AtRedirects::Wait, client)` 與 `ipc::data_pipe::Consumer`（512 KiB `BODY_PIPE_CAPACITY`）真串流，新增 `RendererMsg::ResourceResponseHead` 與 `ResourceComplete`（僅 `ResourceRequest.stream_response` 為 `true` 時啟用），與 Chromium 的 `URLLoaderClient` + data pipe 對齊。不選 `2-1B`（IPC chunk 缺天然 backpressure 且多一次拷貝）與 `2-1C`（整包合成無法支援 `trickle`、漸進 `responseText` 與即時 `abort`/`timeout`）。
+7. **`2-2A`（第 2 段 XML `responseXML` 與 `send(xmlDoc)`）**：複用 `xml5ever` 新增 `parse_xml_document_checked_in`（要求 `Sink::errors == 0` 且恰有 1 個 root element，否則回 `null`，不影響 SVG 寬容路徑），並補精簡 `serialize_xml_document` 供 `send(xmlDoc)`（不暴露 `XMLSerializer`），零改 `Cargo.lock`。不選 `2-2B`（HTML 序列化破壞 XML 語法）與 `2-2C`（XML 測項全數失效）。
+8. **`2-3A`（第 2 段 HTTP/1.1 自訂 `statusText`）**：在 `crates/net/src/http.rs` 對 HTTP/1.x 讀取 `response.extensions().get::<hyper::ext::ReasonPhrase>()` 做 isomorphic decode，無值回退 `canonical_reason()`（先以 `TestServer` 驗證 `reqwest 0.13` 保留行為；若遭剝除則退回 `2-3B`）。不選直接放棄（`2-3B`）或替換 `reqwest`。
+9. **`2-4A`（第 2 段 `xhr.upload` 進度事件）**：於 `ResourceResponseHead` 抵達、`readyState === 1` 時合成單次 `upload.progress(total, total, true)` → `upload.load` → `upload.loadend`，提前 `error`/`abort`/`timeout` 依規範先對 `xhr.upload` 派發再對 `xhr` 派發。實查 WPT `xhr/` 全部 29 份含 `upload` 測項皆無需多段 `loaded < total`，且 `event-timeout-order.any.js`（5 ms timeout 送 12 bytes 到 `delay.py`）要求 `upload.timeout` 而非搶先觸發 `upload.load`；不選 `2-4B`（`reqwest` `stream` 僅量到寫入 TCP buffer，還需額外輪詢節流器避免 timeout 競態與重送處理）。
 
 ## 待決定
 
-- 第 2 段開工前：回應傳輸模式（整包合成 vs `data_pipe` 串流）、XML `responseXML`／`send(xmlDoc)` 策略、HTTP/1.1 自訂 `statusText` reason phrase 保留與否。
 - 第 3 段開工前：Main thread（`Window`）同步 XHR 的 IPC 與 redirect 等待機制、`open(user, pass)` Basic Auth 細節、`xhr/` 與 `referrer-policy/` 的 CI 納管粒度。
 
 ## 之後的可能

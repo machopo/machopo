@@ -226,7 +226,13 @@ impl NetworkAgent {
             return;
         }
         let id = self.request_id(request_id);
-        let kind = resource_type(request.destination);
+        let kind = if request.stream_response
+            && request.destination == protocol::network::RequestDestination::Empty
+        {
+            "XHR"
+        } else {
+            resource_type(request.destination)
+        };
         let loader_id = frame.loader_id;
         let initiator = Initiator::to_json(initiator);
         let (timestamp, wall_time) = (TimeTicks::now().as_secs_f64(), wall_time());

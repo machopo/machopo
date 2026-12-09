@@ -691,6 +691,7 @@ fn bind_local_root_on(
         request_urls: thread.request_urls.clone(),
         blob_urls: thread.blob_urls.clone(),
         network_agent: root.network_agent.clone(),
+        xhr_streams: thread.xhr_streams.clone(),
     }));
     lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
         local_root: root.token,

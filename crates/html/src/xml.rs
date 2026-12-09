@@ -27,6 +27,275 @@ const MAX_GROWTH: usize = 1 << 20;
 /// expanded where content and attribute values refer to them (not in
 /// comments, CDATA sections or processing instructions). External and
 /// parameter entities aren't read.
+/// Extracts the `encoding` pseudo-attribute label from a leading ASCII-compatible
+/// XML declaration (`<?xml ... encoding="..." ?>`), skipping an optional UTF-8 BOM.
+pub fn declaration_encoding(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let after_open = rest.strip_prefix(b"<?xml")?;
+    if !after_open
+        .first()
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    let head = after_open.get(..after_open.len().min(512))?;
+    let end = head.windows(2).position(|w| w == b"?>")?;
+    let decl = std::str::from_utf8(head.get(..end)?).ok()?;
+    let mut cursor = decl;
+    while let Some(pos) = cursor.find("encoding") {
+        let before = cursor.get(..pos).unwrap_or("");
+        let after = cursor.get(pos.saturating_add("encoding".len())..)?;
+        let boundary_ok = before.is_empty()
+            || before
+                .as_bytes()
+                .last()
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        if !boundary_ok {
+            cursor = after;
+            continue;
+        }
+        let after_eq = after
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .strip_prefix('=')?;
+        let val = after_eq.trim_start_matches([' ', '\t', '\r', '\n']);
+        let quote = val.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let rest_val = val.get(1..)?;
+        let close = rest_val.find(quote)?;
+        let label = rest_val.get(..close)?.trim();
+        return (!label.is_empty()).then(|| label.to_owned());
+    }
+    None
+}
+
+/// Checks XML prolog invariants required by [`crate::parser::parse_xml_document_checked_in`]
+/// (no unclosed `<?xml` declaration and no misplaced `<?xml` declaration after
+/// leading whitespace), then delegates to [`prepare`].
+pub(crate) fn prepare_checked(input: &str) -> Option<Cow<'_, str>> {
+    let rest = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let is_xml_decl = |s: &str| {
+        s.strip_prefix("<?xml").is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '?')
+        })
+    };
+    if is_xml_decl(rest) {
+        rest.split_once("?>")?;
+    } else if is_xml_decl(rest.trim_start_matches([' ', '\t', '\r', '\n'])) {
+        // XML 1.0 §2.8: XMLDecl may only appear at the very start of the document.
+        return None;
+    }
+    Some(prepare(input))
+}
+
+/// Fast single-pass XML 1.0 lexical / tag-stack well-formedness check run on
+/// prepared XML input before `xml5ever` builds the tree (since `xml5ever`
+/// implements XML5 error recovery and silently closes open tags at EOF or
+/// accepts duplicate attributes and disallowed control characters).
+pub(crate) fn is_well_formed(input: &str) -> bool {
+    if input.chars().any(|c| {
+        matches!(c, '\u{0000}'..='\u{0008}' | '\u{000B}' | '\u{000C}' | '\u{000E}'..='\u{001F}' | '\u{FFFE}' | '\u{FFFF}')
+    }) {
+        return false;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    let mut seen_root = false;
+    let mut rest = input;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            if stack.is_empty() && rest.chars().any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                return false;
+            }
+            break;
+        };
+        let text = rest.get(..lt).unwrap_or("");
+        if stack.is_empty() && text.chars().any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            return false;
+        }
+        if !has_valid_references(text) || text.contains("]]>") {
+            return false;
+        }
+        rest = rest.get(lt..).unwrap_or("");
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some((body, tail)) = after.split_once("-->") else {
+                return false;
+            };
+            if body.contains("--") || body.ends_with('-') {
+                return false;
+            }
+            rest = tail;
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            if stack.is_empty() {
+                return false;
+            }
+            let Some((_, tail)) = after.split_once("]]>") else {
+                return false;
+            };
+            rest = tail;
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            let Some((body, tail)) = after.split_once("?>") else {
+                return false;
+            };
+            let target_end = body.find([' ', '\t', '\r', '\n']).unwrap_or(body.len());
+            let target = body.get(..target_end).unwrap_or("");
+            if target.is_empty() || target.eq_ignore_ascii_case("xml") {
+                return false;
+            }
+            rest = tail;
+        } else if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
+            if !stack.is_empty() || seen_root {
+                return false;
+            }
+            let Some(end) = find_tag_end(after) else {
+                return false;
+            };
+            rest = after.get(end.saturating_add(1)..).unwrap_or("");
+        } else if let Some(after) = rest.strip_prefix("</") {
+            let Some((inside, tail)) = after.split_once('>') else {
+                return false;
+            };
+            let name = inside.trim_end_matches([' ', '\t', '\r', '\n']);
+            if name.is_empty()
+                || name.contains([' ', '\t', '\r', '\n', '<', '/'])
+                || stack.pop() != Some(name)
+            {
+                return false;
+            }
+            rest = tail;
+        } else if let Some(after) = rest.strip_prefix('<') {
+            if stack.is_empty() {
+                if seen_root {
+                    return false;
+                }
+                seen_root = true;
+            }
+            let Some(end) = find_tag_end(after) else {
+                return false;
+            };
+            let raw_inside = after.get(..end).unwrap_or("");
+            let (inside, self_closing) = match raw_inside.strip_suffix('/') {
+                Some(stripped) => (stripped, true),
+                None => (raw_inside, false),
+            };
+            let name_end = inside.find([' ', '\t', '\r', '\n']).unwrap_or(inside.len());
+            let name = inside.get(..name_end).unwrap_or("");
+            if !is_xml_name(name) {
+                return false;
+            }
+            let mut attrs_rest = inside.get(name_end..).unwrap_or("");
+            let mut seen_attrs: Vec<&str> = Vec::new();
+            loop {
+                let had_ws = attrs_rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+                attrs_rest = attrs_rest.trim_start_matches([' ', '\t', '\r', '\n']);
+                if attrs_rest.is_empty() {
+                    break;
+                }
+                if !had_ws {
+                    return false;
+                }
+                let Some(attr_end) = attrs_rest.find(['=', ' ', '\t', '\r', '\n']) else {
+                    return false;
+                };
+                let attr_name = attrs_rest.get(..attr_end).unwrap_or("");
+                if !is_xml_name(attr_name) || seen_attrs.contains(&attr_name) {
+                    return false;
+                }
+                seen_attrs.push(attr_name);
+                attrs_rest = attrs_rest
+                    .get(attr_end..)
+                    .unwrap_or("")
+                    .trim_start_matches([' ', '\t', '\r', '\n']);
+                let Some(after_eq) = attrs_rest.strip_prefix('=') else {
+                    return false;
+                };
+                attrs_rest = after_eq.trim_start_matches([' ', '\t', '\r', '\n']);
+                let Some(quote) = attrs_rest.chars().next().filter(|&c| c == '"' || c == '\'')
+                else {
+                    return false;
+                };
+                let val_rest = attrs_rest.get(1..).unwrap_or("");
+                let Some(close) = val_rest.find(quote) else {
+                    return false;
+                };
+                let val = val_rest.get(..close).unwrap_or("");
+                if val.contains('<') || !has_valid_references(val) {
+                    return false;
+                }
+                attrs_rest = val_rest.get(close.saturating_add(1)..).unwrap_or("");
+            }
+            if !self_closing {
+                stack.push(name);
+            }
+            rest = after.get(end.saturating_add(1)..).unwrap_or("");
+        } else {
+            return false;
+        }
+    }
+    seen_root && stack.is_empty()
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), c) if q == c => quote = None,
+            (None, b'>') => return Some(idx),
+            (None, b'<') => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let start_ok = first.is_ascii_alphabetic() || matches!(first, '_' | ':') || !first.is_ascii();
+    start_ok
+        && chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.') || !c.is_ascii()
+        })
+}
+
+fn has_valid_references(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        let after = rest.get(amp.saturating_add(1)..).unwrap_or("");
+        let Some((name, tail)) = after.split_once(';') else {
+            return false;
+        };
+        if let Some(num) = name.strip_prefix('#') {
+            let code = if let Some(hex) = num.strip_prefix('x') {
+                (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok())
+            } else {
+                (!num.is_empty()).then(|| num.parse::<u32>().ok())
+            };
+            let Some(Some(cp)) = code else {
+                return false;
+            };
+            let valid = matches!(
+                cp,
+                0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+            );
+            if !valid {
+                return false;
+            }
+        } else if !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
+            // Any declared internal DOCTYPE entity was already expanded by `prepare`.
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
 pub(crate) fn prepare(input: &str) -> Cow<'_, str> {
     let mut rest = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut out = String::new();

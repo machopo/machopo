@@ -120,6 +120,7 @@ mod wake_lock;
 mod window;
 mod worker;
 mod worker_global;
+mod xhr;
 
 pub use ::canvas::bitmap::ImageBitmapData;
 pub use abort::{AbortAlgorithm, AbortController, AbortSignalData, DependentRef};
@@ -261,6 +262,7 @@ pub use window::{
 };
 pub use worker::WorkerObjectData;
 pub use worker_global::{GlobalRef, GlobalRoot, WorkerGlobalScope, WorkerKind};
+pub use xhr::{XhrData, XhrReadyState, XhrResponseType, XhrState, XhrUploadData};
 
 pub use elise::LocalToken;
 pub use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet};

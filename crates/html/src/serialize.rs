@@ -282,3 +282,193 @@ fn write_node<'gc, S: Serializer>(
         }
     }
 }
+
+/// Compact XML serializer for `XMLHttpRequest.send(xmlDoc)`: writes doctypes,
+/// elements (self-closing when empty), escaped attributes and text, comments,
+/// processing instructions, and basic `xmlns` / `xmlns:prefix` declarations
+/// without exposing a full `XMLSerializer` interface or prefix fixup.
+pub fn serialize_xml_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> String {
+    let mut out = String::new();
+    let mut prefixes = Vec::new();
+    let mut child = cx.first_child(document);
+    while let Some(at) = child {
+        write_xml_node(cx, at, "", &mut prefixes, &mut out);
+        child = cx.next_sibling(at);
+    }
+    out
+}
+
+fn write_xml_node<'gc>(
+    cx: &Cx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    default_ns: &str,
+    prefixes: &mut Vec<(String, String)>,
+    out: &mut String,
+) {
+    match cx.kind(node) {
+        NodeKind::Element => {
+            let name = cx.element_name(node).expect("an element");
+            let qname = qualified(&name);
+            let elem_ns = if name.namespace == names::NONE {
+                String::new()
+            } else {
+                names::get(name.namespace).to_string()
+            };
+            let elem_prefix = if name.prefix == names::NONE {
+                None
+            } else {
+                Some(names::get(name.prefix).to_string())
+            };
+            let saved_prefixes = prefixes.len();
+            let mut explicit_default_ns: Option<String> = None;
+            let mut has_prefix_decl = false;
+            let mut attrs = Vec::with_capacity(cx.attribute_count(node));
+            for index in 0..cx.attribute_count(node) {
+                let Some(attr) = cx.attribute_at(node, index) else {
+                    continue;
+                };
+                let attr_local = names::get(attr.name.local).to_string();
+                let attr_prefix = (attr.name.prefix != names::NONE)
+                    .then(|| names::get(attr.name.prefix).to_string());
+                let attr_value = attr.value.to_str().into_owned();
+                if attr_prefix.is_none() && attr_local == "xmlns" {
+                    explicit_default_ns = Some(attr_value.clone());
+                } else if attr_prefix.as_deref() == Some("xmlns") {
+                    if elem_prefix.as_deref() == Some(attr_local.as_str()) {
+                        has_prefix_decl = true;
+                    }
+                    prefixes.push((attr_local.clone(), attr_value.clone()));
+                }
+                let attr_qname = match attr_prefix {
+                    Some(prefix) => format!("{prefix}:{attr_local}"),
+                    None => attr_local,
+                };
+                attrs.push((attr_qname, attr_value));
+            }
+            out.push('<');
+            out.push_str(&qname);
+            let next_default_ns = if let Some(ns) = explicit_default_ns {
+                ns
+            } else if elem_prefix.is_none() && elem_ns != default_ns {
+                out.push_str(" xmlns=\"");
+                push_xml_attr_escaped(&elem_ns, out);
+                out.push('"');
+                elem_ns.clone()
+            } else {
+                default_ns.to_owned()
+            };
+            if let Some(prefix) = &elem_prefix
+                && !elem_ns.is_empty()
+                && prefix != "xml"
+                && !has_prefix_decl
+                && !prefixes
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p == prefix)
+                    .is_some_and(|(_, uri)| uri == &elem_ns)
+            {
+                out.push_str(" xmlns:");
+                out.push_str(prefix);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&elem_ns, out);
+                out.push('"');
+                prefixes.push((prefix.clone(), elem_ns));
+            }
+            for (attr_qname, attr_value) in attrs {
+                out.push(' ');
+                out.push_str(&attr_qname);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&attr_value, out);
+                out.push('"');
+            }
+            let mut child = cx.first_child(node);
+            if child.is_none() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                while let Some(at) = child {
+                    write_xml_node(cx, at, &next_default_ns, prefixes, out);
+                    child = cx.next_sibling(at);
+                }
+                out.push_str("</");
+                out.push_str(&qname);
+                out.push('>');
+            }
+            prefixes.truncate(saved_prefixes);
+        }
+        NodeKind::Text => {
+            if let Some(data) = cx.data(node) {
+                push_xml_text_escaped(&data.to_str(), out);
+            }
+        }
+        NodeKind::Comment => {
+            out.push_str("<!--");
+            if let Some(data) = cx.data(node) {
+                out.push_str(&data.to_str());
+            }
+            out.push_str("-->");
+        }
+        NodeKind::ProcessingInstruction => {
+            out.push_str("<?");
+            if let Some(target) = cx.target(node) {
+                out.push_str(&target.to_str());
+            }
+            if let Some(data) = cx.data(node) {
+                let text = data.to_str();
+                if !text.is_empty() {
+                    out.push(' ');
+                    out.push_str(&text);
+                }
+            }
+            out.push_str("?>");
+        }
+        NodeKind::DocumentType => {
+            if let Some(doctype) = cx.doctype(node) {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(&doctype.name.to_str());
+                let public_id = doctype.public_id.to_str();
+                let system_id = doctype.system_id.to_str();
+                if !public_id.is_empty() {
+                    out.push_str(" PUBLIC \"");
+                    out.push_str(&public_id);
+                    out.push_str("\" \"");
+                    out.push_str(&system_id);
+                    out.push('"');
+                } else if !system_id.is_empty() {
+                    out.push_str(" SYSTEM \"");
+                    out.push_str(&system_id);
+                    out.push('"');
+                }
+                out.push('>');
+            }
+        }
+        NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Attr => {}
+    }
+}
+
+fn push_xml_text_escaped(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn push_xml_attr_escaped(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            other => out.push(other),
+        }
+    }
+}

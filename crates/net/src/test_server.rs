@@ -26,6 +26,9 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Route {
     pub status: u16,
+    /// Optional raw HTTP/1.1 reason phrase bytes; when `None`, writes the
+    /// status code's canonical reason phrase (or empty if unknown).
+    pub reason: Option<Vec<u8>>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// How long to wait before answering.
@@ -79,6 +82,7 @@ impl Route {
     pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
+            reason: None,
             headers: Vec::new(),
             body: body.into(),
             delay: Duration::ZERO,
@@ -105,6 +109,11 @@ impl Route {
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn with_reason(mut self, reason: impl Into<Vec<u8>>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 
@@ -582,9 +591,18 @@ fn serve(
     let head_only = head_only || not_modified;
     let keep_alive = site.keep_alive && !route.close_delimited;
     let connection = if keep_alive { "keep-alive" } else { "close" };
-    let mut head = format!("HTTP/1.1 {status} X\r\nConnection: {connection}\r\n");
+    let mut head = format!("HTTP/1.1 {status} ").into_bytes();
+    if let Some(reason) = &route.reason {
+        head.extend_from_slice(reason);
+    } else if let Some(canonical) = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|code| code.canonical_reason())
+    {
+        head.extend_from_slice(canonical.as_bytes());
+    }
+    head.extend_from_slice(format!("\r\nConnection: {connection}\r\n").as_bytes());
     if !route.close_delimited && !not_modified {
-        head.push_str(&format!("Content-Length: {}\r\n", route.body.len()));
+        head.extend_from_slice(format!("Content-Length: {}\r\n", route.body.len()).as_bytes());
     }
     let replaced = |name: &str| {
         not_modified
@@ -594,16 +612,16 @@ fn serve(
                 .any(|(other, _)| other.eq_ignore_ascii_case(name))
     };
     for (name, value) in route.headers.iter().filter(|(name, _)| !replaced(name)) {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     if not_modified {
         for (name, value) in &route.not_modified_headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
+            head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
     }
-    head.push_str("\r\n");
+    head.extend_from_slice(b"\r\n");
     let stream = reader.get_mut();
-    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&head);
     if !route.body_delay.is_zero() {
         let _ = stream.flush();
         std::thread::sleep(route.body_delay);
@@ -617,6 +635,14 @@ fn serve(
         if let Some((_, pause)) = route.body_pause {
             let _ = stream.flush();
             std::thread::sleep(pause);
+            if closed() {
+                if let Ok(mut guard) = requests.lock()
+                    && let Some(entry) = guard.get_mut(index)
+                {
+                    entry.abandoned = true;
+                }
+                return None;
+            }
         }
         let _ = stream.write_all(rest);
     }

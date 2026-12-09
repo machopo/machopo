@@ -145,6 +145,7 @@ mod webdriver;
 mod window;
 mod window_or_worker_global_scope;
 mod worker;
+mod xhr;
 
 /// What `EventHandler` says the pointer looks like: `cursor`'s keyword,
 /// `auto` resolved.
@@ -282,6 +283,7 @@ pub use worker::{
     ImportError, ImportedScript, SharedWorkerStart, WorkerError, WorkerGlobalHost, WorkerHost,
     WorkerStart, dispatch_connect, worker_error,
 };
+pub use xhr::{XhrResponseHead, xhr_did_complete, xhr_did_receive_chunk, xhr_did_receive_head};
 
 /// A member's call: the DOM's operation (`dom::Cx`, which it derefs
 /// to), and what the engine gives the API: its frame's layout, if it has

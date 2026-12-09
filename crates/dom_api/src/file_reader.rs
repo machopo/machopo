@@ -188,6 +188,34 @@ pub(crate) fn abort<H: ScriptHost>(
     Ok(())
 }
 
+/// A trusted, non-bubbling, non-cancelable `ProgressEvent` of `event_type`
+/// dispatched at `target` (shared by `FileReader` and `XMLHttpRequest`).
+pub(crate) fn fire_progress_event<H: ScriptHost>(
+    host: &mut H,
+    target: &Persistent<EventTargetImpl>,
+    event_type: names::NameId,
+    length_computable: bool,
+    loaded: f64,
+    total: f64,
+) {
+    let event = host.mutate(|cx| {
+        let target_ref = dom::TargetRef::EventTarget(target.get(cx.gc));
+        let event = cx.create_event(
+            event_type,
+            EventFlags {
+                bubbles: false,
+                cancelable: false,
+                composed: false,
+                trusted: true,
+            },
+            cx.target_context(target_ref),
+        );
+        cx.set_progress_event_data(event, length_computable, loaded, total);
+        Persistent::new(cx.gc, event)
+    });
+    dispatch(host, &TargetRoot::EventTarget(target.clone()), &event);
+}
+
 /// A trusted `ProgressEvent` of `event_type` at the reader, that doesn't
 /// bubble and can't be canceled, with how many of how many bytes were
 /// read; for an abort, none of an unknown length (Chrome 152's).
@@ -197,27 +225,19 @@ fn fire<H: ScriptHost>(
     event_type: names::NameId,
     read: Option<(usize, usize)>,
 ) {
-    let event = host.mutate(|cx| {
-        let target = dom::TargetRef::EventTarget(reader.get(cx.gc));
-        let event = cx.create_event(
-            event_type,
-            EventFlags {
-                bubbles: false,
-                cancelable: false,
-                composed: false,
-                trusted: true,
-            },
-            cx.target_context(target),
-        );
-        let (loaded, total) = read.unwrap_or_default();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a double is what script reads, as Blink's are; a blob in memory is far below 2^53 bytes"
-        )]
-        cx.set_progress_event_data(event, read.is_some(), loaded as f64, total as f64);
-        Persistent::new(cx.gc, event)
-    });
-    dispatch(host, &TargetRoot::EventTarget(reader.clone()), &event);
+    let (loaded, total) = read.unwrap_or_default();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a double is what script reads, as Blink's are; a blob in memory is far below 2^53 bytes"
+    )]
+    fire_progress_event(
+        host,
+        reader,
+        event_type,
+        read.is_some(),
+        loaded as f64,
+        total as f64,
+    );
 }
 
 /// File API's "package data": the read's result.

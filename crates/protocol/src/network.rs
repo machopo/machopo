@@ -121,6 +121,14 @@ pub struct ResourceRequest {
     /// on with the request though the renderer that asked goes first (a
     /// page's last word as it unloads; Chromium's `KeepAliveURLLoader`).
     pub keepalive: bool,
+    /// Fetch's `use-CORS-preflight` flag: forces a CORS preflight (`OPTIONS`)
+    /// on cross-origin CORS requests even when the method and headers are
+    /// CORS-safelisted (set by `XMLHttpRequest` when `upload` has listeners).
+    pub use_cors_preflight: bool,
+    /// Deliver the response progressively via `RendererMsg::ResourceResponseHead`
+    /// (with an `ipc::data_pipe::Consumer`) and `RendererMsg::ResourceComplete`
+    /// instead of a single whole-body `RendererMsg::ResourceResponse`.
+    pub stream_response: bool,
     /// What only the browser gives a request (Chromium's
     /// `ResourceRequest::TrustedParams`): none from a renderer, whose
     /// requests the browser gives their document's loader's (one a
@@ -292,6 +300,8 @@ impl ResourceRequest {
             redirect: RedirectMode::Follow,
             load_flags: LoadFlags::default(),
             keepalive: false,
+            use_cors_preflight: false,
+            stream_response: false,
             trusted: None,
         }
     }
@@ -548,8 +558,9 @@ pub struct ResponseHead {
     pub url: String,
     /// The HTTP status; 200 for `file:`.
     pub status: u16,
-    /// The status line's reason phrase (Fetch's status message): the
-    /// status's canonical one for HTTP, "" for `file:` and `data:`.
+    /// The status line's reason phrase (Fetch's status message): the HTTP/1.x
+    /// wire reason phrase (isomorphic-decoded) when preserved by the transport,
+    /// else the status's canonical reason; `""` for HTTP/2+ and `file:`.
     pub status_text: String,
     /// Whether it followed a redirect to get here (its URL list has more
     /// than one entry).

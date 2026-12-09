@@ -350,6 +350,8 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     };
     resource.load_flags = cache_load_flags(request.cache);
     resource.keepalive = request.keepalive;
+    resource.use_cors_preflight = request.use_cors_preflight;
+    resource.stream_response = request.is_xhr;
     resource
 }
 
@@ -444,6 +446,20 @@ pub(crate) fn fetched_response(result: &LoadResult) -> Result<dom_api::FetchedRe
             body: std::sync::Arc::from(&response.body[..]),
         }),
         Err(_) => Err(()),
+    }
+}
+
+/// Converts a network [`protocol::network::ResponseHead`] into the engine-agnostic
+/// [`dom_api::XhrResponseHead`] delivered on `HEADERS_RECEIVED`.
+pub(crate) fn xhr_response_head(
+    head: &protocol::network::ResponseHead,
+) -> dom_api::XhrResponseHead {
+    dom_api::XhrResponseHead {
+        tainting: head.tainting,
+        url: head.url.clone(),
+        status: head.status,
+        status_text: head.status_text.clone(),
+        headers: head.headers.clone(),
     }
 }
 

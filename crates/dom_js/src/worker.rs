@@ -429,6 +429,58 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn xhr_response_head(&mut self, id: u64, head: dom_api::XhrResponseHead) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        let global = dom::GlobalRoot::WorkerGlobal(global);
+        let mut head = Some(head);
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let Some(head) = head.take() else {
+                return;
+            };
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::xhr_did_receive_head(&mut host, &global, id, head);
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn xhr_response_chunk(&mut self, id: u64, bytes: &[u8]) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        let global = dom::GlobalRoot::WorkerGlobal(global);
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::xhr_did_receive_chunk(&mut host, &global, id, bytes);
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn xhr_response_complete(&mut self, id: u64, ok: bool) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        let global = dom::GlobalRoot::WorkerGlobal(global);
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::xhr_did_complete(&mut host, &global, id, ok);
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) -> bool {
         // V8's own tasks may run script (a finalization registry's cleanup).
         let _entry = bindings::trace::enter_script();

@@ -246,6 +246,9 @@ pub enum NativeAction {
     /// An iframe's `load`, put off after a navigation within its frame's
     /// document, of the one its data numbers (`Cx::owner_load`).
     OwnerLoad,
+    /// An `XMLHttpRequest`'s `timeout` fired (its `data` holds the generation
+    /// token `XhrState::timeout_token`).
+    XhrTimeout,
 }
 
 impl NativeAction {
@@ -254,6 +257,7 @@ impl NativeAction {
             Self::SpinRepeat => 0,
             Self::AbortTimeout => 1,
             Self::OwnerLoad => 2,
+            Self::XhrTimeout => 3,
         }
     }
 
@@ -261,7 +265,8 @@ impl NativeAction {
         match raw {
             0 => Self::SpinRepeat,
             1 => Self::AbortTimeout,
-            _ => Self::OwnerLoad,
+            2 => Self::OwnerLoad,
+            _ => Self::XhrTimeout,
         }
     }
 }
@@ -721,6 +726,46 @@ impl<'gc> Cx<'_, 'gc> {
         let element = self.context_element(context);
         let due = self.now_in(Some(context)) + delay;
         self.push_native_timer(context, element, Some(target), action, 0, due);
+    }
+
+    /// Like [`Self::add_target_timer`], with an explicit `data` tag and
+    /// absolute context-clock `due` time (milliseconds since time origin).
+    pub fn add_target_timer_at(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        target: Gc<'gc, crate::EventTargetImpl>,
+        action: NativeAction,
+        data: u64,
+        due: f64,
+    ) {
+        let element = self.context_element(context);
+        self.push_native_timer(context, element, Some(target), action, data, due);
+    }
+
+    /// Cancels all pending native timers of `context` for `target` with `action`.
+    pub fn cancel_target_timers(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        target: Gc<'gc, crate::EventTargetImpl>,
+        action: NativeAction,
+    ) {
+        let Some(timers) = context.native_timers.get(self.gc) else {
+            return;
+        };
+        let raw = action.raw();
+        let mut i = 0;
+        while let Some(timer) = timers.get(self.gc, i) {
+            if timer.action.get() == raw
+                && timer
+                    .target
+                    .get(self.gc)
+                    .is_some_and(|t| Gc::ptr_eq(t, target))
+            {
+                timers.remove(self.gc, i);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
     }
 
     fn push_native_timer(

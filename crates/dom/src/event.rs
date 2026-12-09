@@ -147,6 +147,10 @@ pub struct EventTargetImpl {
     pub(crate) worker: Member<crate::WorkerObjectData>,
     /// An `OffscreenCanvas`'s data (`canvas`).
     pub(crate) offscreen_canvas: Member<crate::OffscreenCanvasData>,
+    /// An `XMLHttpRequest`'s data (`xhr`).
+    pub(crate) xhr: Member<crate::xhr::XhrData>,
+    /// An `XMLHttpRequestUpload`'s data (`xhr`).
+    pub(crate) xhr_upload: Member<crate::xhr::XhrUploadData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -1596,10 +1600,21 @@ impl<'gc> Cx<'_, 'gc> {
                 abort: None,
                 worker: None,
                 offscreen_canvas: None,
+                xhr: None,
+                xhr_upload: None,
                 context: None,
                 wrapper: (),
             },
         )
+    }
+
+    /// Whether `target` has at least one registered event listener (used by
+    /// `XMLHttpRequest.send()` to compute the upload listener flag).
+    pub fn event_target_has_any_listeners(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
+        target
+            .listeners
+            .get(self.gc)
+            .is_some_and(|list| !list.is_empty())
     }
 
     /// `target`'s listeners, in the order they were added; none if it never
@@ -2559,6 +2574,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or_else(|| self.message_port_owner(target))
                 .or_else(|| self.abort_signal_context(target))
                 .or_else(|| self.file_reader_context(target))
+                .or_else(|| self.xhr_context(target))
                 .or_else(|| {
                     self.wake_lock_sentinel_window(target)
                         .or_else(|| self.network_information_window(target))

@@ -264,6 +264,8 @@ fn a_guest_gets_the_plain_members() {
             "File",
             "FileReader",
             "ProgressEvent",
+            "XMLHttpRequestEventTarget",
+            "XMLHttpRequest",
             "ImageData",
             "DOMRectReadOnly",
             "DOMRect",

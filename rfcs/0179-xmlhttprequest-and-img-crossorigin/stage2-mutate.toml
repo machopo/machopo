@@ -1,0 +1,160 @@
+# Mutation testing spec for RFC 0179 Stage 2 (async `XMLHttpRequest`).
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::"]
+timeout = 600
+
+[[mutant]]
+name = "cors_preflight_ignores_use_cors_preflight"
+file = "crates/net/src/cors.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "load::use_cors_preflight_forces_options_for_safelisted_post"]
+from = '''        if !self.request.use_cors_preflight
+            && is_cors_safelisted_method(method)
+            && unsafe_names.is_empty()'''
+to = '''        if is_cors_safelisted_method(method)
+            && unsafe_names.is_empty()'''
+
+[[mutant]]
+name = "http1_ignores_custom_reason_phrase"
+file = "crates/net/src/http.rs"
+test = ["cargo", "test", "-q", "-p", "net", "--test", "it", "load::http1_preserves_custom_and_empty_reason_phrases"]
+from = '''        } else if let Some(phrase) = response.extensions().get::<hyper::ext::ReasonPhrase>() {
+            phrase.as_bytes().iter().map(|&b| char::from(b)).collect()'''
+to = '''        } else if false {
+            String::new()'''
+
+[[mutant]]
+name = "http_empty_explicit_body_omits_content_length"
+file = "crates/net/src/http.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::send_body_variants_charset_override_and_validation"]
+from = '''            Some(_) | None if body.is_some() || empty_body => {'''
+to = '''            None if empty_body => {'''
+
+[[mutant]]
+name = "xml_decl_encoding_ignores_bom"
+file = "crates/html/src/xml.rs"
+test = ["cargo", "test", "-q", "-p", "html", "--test", "it", "xml::xml_declaration_encoding_extracts_label"]
+from = '''    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);'''
+to = '''    let rest = bytes;'''
+
+[[mutant]]
+name = "xml_decl_encoding_returns_none"
+file = "crates/html/src/xml.rs"
+test = ["cargo", "test", "-q", "-p", "html", "--test", "it", "xml::xml_declaration_encoding_extracts_label"]
+from = '''        return (!label.is_empty()).then(|| label.to_owned());'''
+to = '''        return None;'''
+
+[[mutant]]
+name = "xml_checked_skips_well_formed_check"
+file = "crates/html/src/parser.rs"
+test = ["cargo", "test", "-q", "-p", "html", "--test", "it", "xml::parse_xml_document_checked_accepts_well_formed_and_rejects_malformed"]
+from = '''    if !crate::xml::is_well_formed(&prepared) {
+        return None;
+    }'''
+to = '''    let _ = crate::xml::is_well_formed(&prepared);'''
+
+[[mutant]]
+name = "xml_checked_skips_xml_document_interface"
+file = "crates/html/src/parser.rs"
+test = ["cargo", "test", "-q", "-p", "html", "--test", "it", "xml::parse_xml_document_checked_accepts_well_formed_and_rejects_malformed"]
+from = '''    let document = cx.create_document(false);
+    cx.set_xml_document_interface(document);'''
+to = '''    let document = cx.create_document(false);'''
+
+[[mutant]]
+name = "replace_mime_charset_always_none"
+file = "crates/dom_api/src/form_data.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "form_data::tests::replace_mime_charset_utf8_rewrites_non_utf8_only"]
+from = '''    "UTF-8".clone_into(&mut entry.1);
+    Some(parsed.serialize())'''
+to = '''    let _ = entry;
+    None'''
+
+[[mutant]]
+name = "replace_mime_charset_skips_utf8_noop"
+file = "crates/dom_api/src/form_data.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--lib", "form_data::tests::replace_mime_charset_utf8_rewrites_non_utf8_only"]
+from = '''    if entry.1.eq_ignore_ascii_case("utf-8") {
+        return None;
+    }'''
+to = '''    if false {
+        return None;
+    }'''
+
+[[mutant]]
+name = "xhr_strip_url_fragment_keeps_hash"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::basic_async_get_headers_status_text_and_response_url"]
+from = '''fn strip_url_fragment(raw: &str) -> String {
+    match raw.find('#') {
+        Some(idx) => raw[..idx].to_owned(),
+        None => raw.to_owned(),
+    }
+}'''
+to = '''fn strip_url_fragment(raw: &str) -> String {
+    raw.to_owned()
+}'''
+
+[[mutant]]
+name = "xhr_send_empty_string_fires_upload_loadstart"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::send_body_variants_charset_override_and_validation"]
+from = '''    let upload_complete = upload_total == 0;'''
+to = '''    let upload_complete = body_bytes.is_none();'''
+
+[[mutant]]
+name = "xhr_response_type_document_allowed_in_worker"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::dedicated_worker_shared_worker_and_gc_keepalive"]
+from = '''    if parsed == XhrResponseType::Document && cx.xhr_in_worker(this) {
+        return Ok(());
+    }'''
+to = '''    if false && parsed == XhrResponseType::Document && cx.xhr_in_worker(this) {
+        return Ok(());
+    }'''
+
+[[mutant]]
+name = "xhr_abort_inside_loadstart_ignores_generation"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::abort_inside_loadstart_prevents_network_request"]
+from = '''        fire_xhr_progress(host, &self.xhr, names::event::LOADSTART, 0, 0);
+        if !generation_matches(host, &self.xhr, self.generation) {
+            return;
+        }'''
+to = '''        fire_xhr_progress(host, &self.xhr, names::event::LOADSTART, 0, 0);'''
+
+[[mutant]]
+name = "xhr_cors_response_headers_unfiltered"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::cors_credentials_and_upload_listener_preflight"]
+from = '''            let filtered = match head.tainting {
+                ResponseTainting::Cors => cors_filtered_headers('''
+to = '''            let filtered = match ResponseTainting::Basic {
+                ResponseTainting::Cors => cors_filtered_headers('''
+
+[[mutant]]
+name = "xhr_html_response_xml_parsed_for_empty_type"
+file = "crates/dom_api/src/xhr.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::response_types_and_caching"]
+from = '''        if final_mime == "text/html" {
+            if response_type != XhrResponseType::Document {
+                None'''
+to = '''        if final_mime == "text/html" {
+            if false && response_type != XhrResponseType::Document {
+                None'''
+
+[[mutant]]
+name = "xhr_body_arg_skips_document_check"
+file = "crates/dom_js/src/front.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::send_body_variants_charset_override_and_validation"]
+from = '''            if is_document {
+                return Some(Some(dom_api::typed::XhrBodyArg::Document(object)));
+            }'''
+to = '''            let _ = is_document;'''
+
+[[mutant]]
+name = "xhr_loader_disables_stream_response"
+file = "crates/renderer/src/loader.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "xhr::streaming_progressive_response_text_and_midstream_abort"]
+from = '''    resource.use_cors_preflight = request.use_cors_preflight;
+    resource.stream_response = request.is_xhr;'''
+to = '''    resource.use_cors_preflight = request.use_cors_preflight;
+    resource.stream_response = false;'''

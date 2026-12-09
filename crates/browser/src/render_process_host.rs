@@ -11,11 +11,12 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
-use net::{BlobPartition, LoadHandle, NetworkContext};
+use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
 use protocol::control_channel::{self, ChannelLink, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::network::{
-    LoadResult, NetError, NetErrorCode, RequestDestination, ResourceRequest, TrustedParams,
+    CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, RequestDestination,
+    ResourceRequest, ResponseHead, TrustedParams,
 };
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
@@ -3082,6 +3083,104 @@ fn cancel_worker_loads(loads: &Loads, token: WorkerToken) {
     }
 }
 
+struct StreamingResourceClient {
+    request_id: u64,
+    worker: Option<WorkerToken>,
+    load: LoadKey,
+    loads: Loads,
+    to_renderer: RendererSender,
+}
+
+impl UrlLoaderClient for StreamingResourceClient {
+    fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
+        let _ = self.to_renderer.send(
+            None,
+            RendererMsg::ReceivedRedirect {
+                request_id: self.request_id,
+                worker: self.worker,
+                redirect: Box::new(redirect),
+            },
+        );
+    }
+
+    fn on_receive_response(&mut self, head: ResponseHead, body: ipc::data_pipe::Consumer) {
+        let _ = self.to_renderer.send(
+            None,
+            RendererMsg::ResourceResponseHead {
+                request_id: self.request_id,
+                worker: self.worker,
+                head: Box::new(head),
+                body: protocol::BigBuffer::default(),
+                body_pipe: Some(body),
+            },
+        );
+    }
+
+    fn on_complete(&mut self, status: CompletionStatus) {
+        self.loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.load);
+        let _ = self.to_renderer.send(
+            None,
+            RendererMsg::ResourceComplete {
+                request_id: self.request_id,
+                worker: self.worker,
+                status,
+            },
+        );
+    }
+}
+
+fn send_streaming_result(
+    to_renderer: &RendererSender,
+    request_id: u64,
+    worker: Option<WorkerToken>,
+    result: LoadResult,
+) {
+    let completion_time = ipc::TimeTicks::now();
+    match result {
+        Ok(response) => {
+            let _ = to_renderer.send(
+                None,
+                RendererMsg::ResourceResponseHead {
+                    request_id,
+                    worker,
+                    head: Box::new(response.head),
+                    body: response.body,
+                    body_pipe: None,
+                },
+            );
+            let _ = to_renderer.send(
+                None,
+                RendererMsg::ResourceComplete {
+                    request_id,
+                    worker,
+                    status: CompletionStatus {
+                        error: None,
+                        encoded_body_length: response.encoded_body_length,
+                        completion_time,
+                    },
+                },
+            );
+        }
+        Err(error) => {
+            let _ = to_renderer.send(
+                None,
+                RendererMsg::ResourceComplete {
+                    request_id,
+                    worker,
+                    status: CompletionStatus {
+                        error: Some(error),
+                        encoded_body_length: 0,
+                        completion_time,
+                    },
+                },
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_for_renderer(
     network: &NetworkContext,
@@ -3093,23 +3192,37 @@ fn fetch_for_renderer(
     request: ResourceRequest,
     script_check: Option<WorkerScriptCheck>,
 ) {
+    let streaming = match load {
+        LoadKey::Resource { worker, request_id }
+            if request.stream_response && script_check.is_none() =>
+        {
+            Some((worker, request_id))
+        }
+        _ => None,
+    };
     let checked = move |result: LoadResult| match &script_check {
         Some(check) => check.check(result),
         None => result,
     };
     if is_file_url(&request.url) && !file_access.load(Ordering::Relaxed) {
         tracing::warn!(url = %request.url, "renderer may not read local files");
-        let _ = to_renderer.send(
-            None,
-            load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
-        );
+        let err = Err(NetError::new(NetErrorCode::AccessDenied, request.url));
+        if let Some((worker, request_id)) = streaming {
+            send_streaming_result(to_renderer, request_id, worker, err);
+        } else {
+            let _ = to_renderer.send(None, load.answer(err));
+        }
         return;
     }
     // A blob URL's blob, as it is now: answered at once, so a revoke after
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
-        let result = network.load_blob_url(&request, Some(blob_partition));
-        let _ = to_renderer.send(None, load.answer(checked(result)));
+        let result = checked(network.load_blob_url(&request, Some(blob_partition)));
+        if let Some((worker, request_id)) = streaming {
+            send_streaming_result(to_renderer, request_id, worker, result);
+        } else {
+            let _ = to_renderer.send(None, load.answer(result));
+        }
         return;
     }
     // Held while the load starts, so one that is over at once finds its
@@ -3119,29 +3232,43 @@ fn fetch_for_renderer(
     let mut held = loads.lock().unwrap_or_else(|e| e.into_inner());
     let over = loads.clone();
     let answered = to_renderer.clone();
-    let done = move |result| {
-        over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
-        let _ = answered.send(None, load.answer(checked(result)));
-    };
-    let handle = match load {
-        LoadKey::Resource { worker, request_id } => {
-            let redirected = to_renderer.clone();
-            network.fetch_with_redirects(
-                request,
-                move |redirect| {
-                    let _ = redirected.send(
-                        None,
-                        RendererMsg::ReceivedRedirect {
-                            request_id,
-                            worker,
-                            redirect: Box::new(redirect),
-                        },
-                    );
-                },
-                done,
-            )
+    let handle = if let Some((worker, request_id)) = streaming {
+        network.load(
+            request,
+            AtRedirects::Wait,
+            StreamingResourceClient {
+                request_id,
+                worker,
+                load,
+                loads: over,
+                to_renderer: answered,
+            },
+        )
+    } else {
+        let done = move |result| {
+            over.lock().unwrap_or_else(|e| e.into_inner()).remove(&load);
+            let _ = answered.send(None, load.answer(checked(result)));
+        };
+        match load {
+            LoadKey::Resource { worker, request_id } => {
+                let redirected = to_renderer.clone();
+                network.fetch_with_redirects(
+                    request,
+                    move |redirect| {
+                        let _ = redirected.send(
+                            None,
+                            RendererMsg::ReceivedRedirect {
+                                request_id,
+                                worker,
+                                redirect: Box::new(redirect),
+                            },
+                        );
+                    },
+                    done,
+                )
+            }
+            LoadKey::WorkerScript(_) => network.fetch(request, done),
         }
-        LoadKey::WorkerScript(_) => network.fetch(request, done),
     };
     held.insert(
         load,

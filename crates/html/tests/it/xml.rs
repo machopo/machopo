@@ -143,3 +143,121 @@ fn entities_referring_to_themselves_stop() {
     assert!(dump.contains("&"), "the last reference left as it is");
     assert!(dump.len() < 1000, "{} bytes", dump.len());
 }
+
+#[test]
+fn xml_declaration_encoding_extracts_label() {
+    assert_eq!(
+        html::parser::xml_declaration_encoding(
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>"
+        )
+        .as_deref(),
+        Some("ISO-8859-1")
+    );
+    assert_eq!(
+        html::parser::xml_declaration_encoding(
+            b"\xEF\xBB\xBF<?xml version='1.0' encoding = 'shift_jis' ?><a/>"
+        )
+        .as_deref(),
+        Some("shift_jis")
+    );
+    assert_eq!(
+        html::parser::xml_declaration_encoding(b"<?xml version=\"1.0\"?><a/>"),
+        None
+    );
+    assert_eq!(
+        html::parser::xml_declaration_encoding(b" <?xml version=\"1.0\" encoding=\"latin1\"?><a/>"),
+        None
+    );
+    assert_eq!(
+        html::parser::xml_declaration_encoding(b"<?xml version=\"1.0\" encoding=\"latin1\""),
+        None
+    );
+}
+
+#[test]
+fn parse_xml_document_checked_accepts_well_formed_and_rejects_malformed() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = html::parser::parse_xml_document_checked_in(
+            cx,
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- c --><root a=\"1\"><child>x &amp; y</child><br/></root>\n",
+        )
+        .expect("well-formed XML");
+        assert!(!cx.is_html_document(doc));
+        assert!(cx.is_xml_document_interface(doc));
+        let serialized = html::parser::serialize_xml_document(cx, doc);
+        assert_eq!(
+            serialized,
+            "<!-- c --><root a=\"1\"><child>x &amp; y</child><br/></root>"
+        );
+
+        for bad in [
+            "",
+            "   \n\t ",
+            "plain text",
+            "<a/>trailing",
+            "leading<a/>",
+            "<a/><b/>",
+            "<a><b></a>",
+            "<a>unclosed",
+            "<?xml version=\"1.0\"<a/>",
+            " <?xml version=\"1.0\"?><a/>",
+            "<a attr=\"unterminated/>",
+            "<a x=\"1\" x=\"2\"/>",
+            "<a><!-- bad -- comment --></a>",
+            "<a>&undeclared;</a>",
+            "<a>\u{000B}</a>",
+            "<a x=\"1<2\"/>",
+            "<a x=\"1\"y=\"2\"/>",
+        ] {
+            assert!(
+                html::parser::parse_xml_document_checked_in(cx, bad).is_none(),
+                "expected None for malformed XML: {bad:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn serialize_xml_document_handles_namespaces_escaping_pi_and_doctype() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(false);
+        let dt = cx.create_doctype(doc, "root", "-//TEST//EN", "http://example.test/r.dtd");
+        cx.append_child(doc, dt).unwrap();
+        let pi = cx.create_processing_instruction(doc, "pi", "k=\"v\"");
+        cx.append_child(doc, pi).unwrap();
+        let root = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://example.test/ns"),
+                prefix: None,
+                local: "root",
+            },
+        );
+        cx.set_attribute(root, "attr", "a&b<c>\"d\"\t\n\r");
+        cx.append_child(doc, root).unwrap();
+        let plain = cx.create_element(doc, dom::QualName::local("plain"));
+        let txt = cx.create_text(doc, "1<2&3>4\r5");
+        cx.append_child(plain, txt).unwrap();
+        cx.append_child(root, plain).unwrap();
+        let prefixed = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("http://other.test/p"),
+                prefix: Some("p"),
+                local: "item",
+            },
+        );
+        cx.append_child(root, prefixed).unwrap();
+        assert_eq!(
+            html::parser::serialize_xml_document(cx, doc),
+            "<!DOCTYPE root PUBLIC \"-//TEST//EN\" \"http://example.test/r.dtd\">\
+             <?pi k=\"v\"?>\
+             <root xmlns=\"http://example.test/ns\" attr=\"a&amp;b&lt;c&gt;&quot;d&quot;&#9;&#10;&#13;\">\
+             <plain xmlns=\"\">1&lt;2&amp;3&gt;4&#13;5</plain>\
+             <p:item xmlns:p=\"http://other.test/p\"/>\
+             </root>"
+        );
+    });
+}

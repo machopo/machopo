@@ -232,6 +232,13 @@ pub struct FetchRequest {
     /// Fetch's keepalive flag: the request is to be sent though its
     /// document goes first.
     pub keepalive: bool,
+    /// Fetch's `use-CORS-preflight` flag (forced `OPTIONS` preflight when
+    /// `XMLHttpRequest.upload` has event listeners).
+    pub use_cors_preflight: bool,
+    /// True when originated by `XMLHttpRequest` (uses streaming `data_pipe`
+    /// response delivery and reports DevTools resource type `"XHR"` while
+    /// keeping `Sec-Fetch-Dest: empty`).
+    pub is_xhr: bool,
 }
 
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's
@@ -252,6 +259,7 @@ pub struct SentFetch {
     pub fetch: u64,
     pub document: crate::NodeId,
     pub url: String,
+    pub is_xhr: bool,
 }
 
 impl crate::Dom {

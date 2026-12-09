@@ -140,14 +140,17 @@ impl HttpTransport {
         let empty_body = matches!(method, reqwest::Method::POST | reqwest::Method::PUT);
         let mut request = client.request(method, url.as_str());
         match body {
-            Some(body) => request = request.body(body.to_vec()),
-            // Hyper sends no length for an empty body.
-            None if empty_body => {
+            Some(body) if !body.is_empty() => request = request.body(body.to_vec()),
+            // Hyper omits `Content-Length` for an empty body (`None` or
+            // `Some(&[])`). Per Fetch §4.5 ("HTTP-network-or-cache fetch"),
+            // explicit empty bodies (`send("")`) and bodiless `POST`/`PUT`
+            // carry `Content-Length: 0`.
+            Some(_) | None if body.is_some() || empty_body => {
                 request = request
                     .header(reqwest::header::CONTENT_LENGTH, "0")
                     .body(Vec::new());
             }
-            None => {}
+            Some(_) | None => {}
         }
         if !headers
             .iter()
@@ -210,9 +213,13 @@ impl HttpTransport {
         let remote_address = response.remote_addr();
         let protocol = protocol_name(response.version());
         let status = response.status().as_u16();
-        // HTTP/2 and later have no reason phrase.
+        // HTTP/2 and later have no reason phrase. For HTTP/1.x, hyper attaches
+        // `ReasonPhrase` when the wire phrase differs from the status code's
+        // canonical one (including an empty phrase); decode bytes isomorphically.
         let status_text = if response.version() >= reqwest::Version::HTTP_2 {
             String::new()
+        } else if let Some(phrase) = response.extensions().get::<hyper::ext::ReasonPhrase>() {
+            phrase.as_bytes().iter().map(|&b| char::from(b)).collect()
         } else {
             response
                 .status()
@@ -405,7 +412,10 @@ pub(crate) fn headers_value(headers: &[(String, String)], name: &str) -> Option<
 /// line, each header's line and the blank line.
 fn head_length(status_text: &str, headers: &[(String, String)]) -> u64 {
     // "HTTP/1.1 200 OK\r\n", each "name: value\r\n", and the final "\r\n".
-    let status_line = "HTTP/1.1 200 \r\n".len().saturating_add(status_text.len());
+    // `status_text` is isomorphic-decoded Latin-1: one `char` per wire byte.
+    let status_line = "HTTP/1.1 200 \r\n"
+        .len()
+        .saturating_add(status_text.chars().count());
     let lines = headers
         .iter()
         .map(|(name, value)| name.len().saturating_add(value.len()).saturating_add(4))

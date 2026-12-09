@@ -250,6 +250,9 @@ pub(crate) enum WorkerTask {
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
+    /// A streaming `XMLHttpRequest` response `data_pipe` became readable or
+    /// closed (`Consumer::watch`).
+    XhrBody { request_id: u64 },
 }
 
 impl WorkerTask {
@@ -258,7 +261,7 @@ impl WorkerTask {
         match self {
             Self::Stop => WorkerQueue::Control,
             Self::Message(_) | Self::Connect(_) | Self::Child { .. } => WorkerQueue::Owner,
-            Self::Browser(_) => WorkerQueue::Browser,
+            Self::Browser(_) | Self::XhrBody { .. } => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -969,6 +972,8 @@ struct GlobalHost {
     /// Its `fetch()`es on their way: each one's number by its request id.
     /// Shared with its loop, which hands their answers to its engine.
     fetches: Rc<RefCell<HashMap<u64, u64>>>,
+    /// Active streaming `XMLHttpRequest` pipes on this worker thread.
+    xhr_streams: Rc<RefCell<HashMap<u64, WorkerXhrStream>>>,
     /// Its modules on their way, by request id (the module map's numbers
     /// for them), shared with its loop as `fetches`.
     module_fetches: Rc<RefCell<HashSet<u64>>>,
@@ -1162,6 +1167,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             fetches.remove(&request_id);
             request_id
         };
+        self.xhr_streams.borrow_mut().remove(&request_id);
         let _ = self.to_browser.send(RendererHostMsg::CancelResource {
             request_id,
             worker: Some(self.token),
@@ -1322,6 +1328,7 @@ fn run(thread: WorkerThread) {
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let script_url = (origin.is_tuple() && matches!(url.scheme(), "http" | "https"))
         .then(|| url.as_str().to_owned());
     let worker_referrer_policy = if matches!(url.scheme(), "http" | "https") {
@@ -1352,6 +1359,7 @@ fn run(thread: WorkerThread) {
         owner_referrer_policy: start.owner_referrer_policy,
         last_request: Cell::new(0),
         fetches: fetches.clone(),
+        xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         blob_urls: RefCell::new(HashSet::new()),
         closing: closing.clone(),
@@ -1437,6 +1445,7 @@ fn run(thread: WorkerThread) {
         &workers,
         &canvas_encoder,
         &fetches,
+        &xhr_streams,
         &module_fetches,
         &to_browser,
         worker_token,
@@ -1519,6 +1528,7 @@ fn run_shared(thread: SharedWorkerThread) {
     };
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
+    let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let module_fetches = Rc::new(RefCell::new(HashSet::new()));
     let script_url =
         (!init.opaque && matches!(url.scheme(), "http" | "https")).then(|| url.as_str().to_owned());
@@ -1536,6 +1546,7 @@ fn run_shared(thread: SharedWorkerThread) {
         owner_referrer_policy: init.owner_referrer_policy,
         last_request: Cell::new(0),
         fetches: fetches.clone(),
+        xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         blob_urls: RefCell::new(HashSet::new()),
         closing: closing.clone(),
@@ -1626,6 +1637,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &workers,
         &canvas_encoder,
         &fetches,
+        &xhr_streams,
         &module_fetches,
         &to_browser,
         worker_token,
@@ -1695,6 +1707,96 @@ fn setup_worker_engine(
     (engine, platform_posted)
 }
 
+struct WorkerXhrStream {
+    fetch_id: u64,
+    body_pipe: Option<ipc::data_pipe::Consumer>,
+    completion: Option<protocol::network::CompletionStatus>,
+}
+
+fn worker_xhr_waker(
+    tasks: &Arc<WorkerScheduler>,
+    request_id: u64,
+) -> impl Fn() + Send + Sync + 'static {
+    let tasks = Arc::downgrade(tasks);
+    move || {
+        if let Some(tasks) = tasks.upgrade() {
+            post_task(&tasks, WorkerTask::XhrBody { request_id });
+        }
+    }
+}
+
+fn read_worker_xhr_stream(
+    engine: &mut dyn WorkerEngine,
+    tasks: &Arc<WorkerScheduler>,
+    fetches: &RefCell<HashMap<u64, u64>>,
+    xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
+    request_id: u64,
+) {
+    use ipc::data_pipe::Read;
+    const BYTES_PER_TASK: usize = 1024 * 1024;
+    let mut read = 0usize;
+    loop {
+        let step = {
+            let mut streams = xhr_streams.borrow_mut();
+            let Some(stream) = streams.get_mut(&request_id) else {
+                break;
+            };
+            let left = BYTES_PER_TASK.saturating_sub(read);
+            if left == 0 {
+                (worker_xhr_waker(tasks, request_id))();
+                break;
+            }
+            match stream.body_pipe.as_mut() {
+                Some(pipe) => match pipe.read(left) {
+                    Read::Data(bytes) => Some((stream.fetch_id, bytes)),
+                    Read::Empty => {
+                        pipe.watch(worker_xhr_waker(tasks, request_id));
+                        None
+                    }
+                    Read::Done => {
+                        stream.body_pipe = None;
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        let Some((fetch_id, bytes)) = step else {
+            break;
+        };
+        read = read.saturating_add(bytes.len());
+        engine.xhr_response_chunk(fetch_id, &bytes);
+    }
+    maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
+}
+
+fn maybe_finish_worker_xhr_stream(
+    engine: &mut dyn WorkerEngine,
+    fetches: &RefCell<HashMap<u64, u64>>,
+    xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
+    request_id: u64,
+) {
+    let finished = {
+        let mut streams = xhr_streams.borrow_mut();
+        let ready = streams
+            .get(&request_id)
+            .is_some_and(|s| s.body_pipe.is_none() && s.completion.is_some());
+        if ready {
+            streams.remove(&request_id)
+        } else {
+            None
+        }
+    };
+    let Some(stream) = finished else {
+        return;
+    };
+    fetches.borrow_mut().remove(&request_id);
+    let ok = stream
+        .completion
+        .is_some_and(|status| status.error.is_none());
+    engine.xhr_response_complete(stream.fetch_id, ok);
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared worker event loop takes the thread-owned engine, queues, fetch tables, and child worker registry"
@@ -1708,6 +1810,7 @@ fn run_worker_loop(
     workers: &Workers,
     canvas_encoder: &CanvasEncoder,
     fetches: &RefCell<HashMap<u64, u64>>,
+    xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     module_fetches: &RefCell<HashSet<u64>>,
     to_browser: &BrowserSender,
     worker_token: WorkerToken,
@@ -1804,7 +1907,63 @@ fn run_worker_loop(
                     workers.forget(child);
                 }
             },
+            WorkerTask::XhrBody { request_id } => {
+                read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+            }
             WorkerTask::Browser(msg) => match *msg {
+                RendererMsg::ResourceResponseHead {
+                    request_id,
+                    head,
+                    body,
+                    body_pipe,
+                    ..
+                } => {
+                    let fetch_id = fetches.borrow().get(&request_id).copied();
+                    let Some(fetch_id) = fetch_id else {
+                        continue;
+                    };
+                    let xhr_head = crate::loader::xhr_response_head(&head);
+                    xhr_streams.borrow_mut().insert(
+                        request_id,
+                        WorkerXhrStream {
+                            fetch_id,
+                            body_pipe,
+                            completion: None,
+                        },
+                    );
+                    engine.xhr_response_head(fetch_id, xhr_head);
+                    let still_active = xhr_streams.borrow().contains_key(&request_id);
+                    if !body.is_empty() && still_active {
+                        engine.xhr_response_chunk(fetch_id, &body);
+                    }
+                    read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+                }
+                RendererMsg::ResourceComplete {
+                    request_id, status, ..
+                } => {
+                    let had_stream = {
+                        let mut streams = xhr_streams.borrow_mut();
+                        if let Some(stream) = streams.get_mut(&request_id) {
+                            if status.error.is_some() {
+                                stream.body_pipe = None;
+                            }
+                            stream.completion = Some(status);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if had_stream {
+                        maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
+                    } else {
+                        // Drop `fetches` borrow before running script (`onerror`
+                        // may synchronously call `xhr.send()`).
+                        let fetch_id = fetches.borrow_mut().remove(&request_id);
+                        if let Some(fetch_id) = fetch_id {
+                            engine.xhr_response_complete(fetch_id, false);
+                        }
+                    }
+                }
                 // A `fetch()`'s: its promise settled.
                 RendererMsg::ResourceResponse {
                     request_id, result, ..

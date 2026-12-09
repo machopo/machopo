@@ -4168,10 +4168,203 @@ impl ActiveRoot<'_> {
     /// The `fetch()` numbered `fetch` went nowhere (a revoked blob URL): a
     /// network error, in a task of its own (`MainThreadTask::FetchFailed`).
     pub(super) fn fetch_went_nowhere(&mut self, fetch: u64) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.fetch_response(fetch, Err(()));
+        if let Some(engine) = self.engine.as_mut()
+            && !engine.fetch_response(fetch, Err(()))
+        {
+            engine.xhr_response_complete(fetch, false);
         }
         self.send_harness_results();
+    }
+
+    /// Handles `RendererMsg::ResourceResponseHead` for a main-thread streaming
+    /// `XMLHttpRequest`. Never holds `xhr_streams` borrowed while calling into
+    /// script (which may synchronously call `xhr.abort()`).
+    pub(super) fn did_receive_resource_head(
+        &mut self,
+        request_id: u64,
+        head: Box<protocol::network::ResponseHead>,
+        body: protocol::BigBuffer,
+        body_pipe: Option<ipc::data_pipe::Consumer>,
+    ) {
+        let Some(sent) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.dom_mut().sent_fetch(request_id))
+        else {
+            return;
+        };
+        let xhr_head = crate::loader::xhr_response_head(&head);
+        let record_for_devtools = self.root.network_agent.enabled();
+        self.thread.xhr_streams.borrow_mut().insert(
+            request_id,
+            ActiveXhrStream {
+                fetch_id: sent.fetch,
+                head,
+                body_pipe,
+                completion: None,
+                devtools_bytes: Vec::new(),
+                record_for_devtools,
+            },
+        );
+        if let Some(engine) = self.engine.as_mut() {
+            engine.xhr_response_head(sent.fetch, xhr_head);
+        }
+        let still_active = self.thread.xhr_streams.borrow().contains_key(&request_id);
+        if !body.is_empty() && still_active {
+            let chunk = body.into_bytes();
+            if record_for_devtools
+                && let Some(stream) = self.thread.xhr_streams.borrow_mut().get_mut(&request_id)
+            {
+                stream.devtools_bytes.push(chunk.clone());
+            }
+            if let Some(engine) = self.engine.as_mut() {
+                engine.xhr_response_chunk(sent.fetch, &chunk);
+            }
+        }
+        self.read_xhr_stream(request_id);
+        self.send_harness_results();
+    }
+
+    /// Reads available chunks from the streaming `XMLHttpRequest` response pipe
+    /// up to `BYTES_PER_TASK` per turn and re-arms its watcher when empty.
+    pub(super) fn read_xhr_stream(&mut self, request_id: u64) {
+        use ipc::data_pipe::Read;
+
+        use super::document_body::BYTES_PER_TASK;
+        let local_root = self.root.token;
+        let scheduler = std::sync::Arc::clone(&self.thread.scheduler);
+        let mut read = 0usize;
+        loop {
+            let step = {
+                let mut streams = self.thread.xhr_streams.borrow_mut();
+                let Some(stream) = streams.get_mut(&request_id) else {
+                    break;
+                };
+                let left = BYTES_PER_TASK.saturating_sub(read);
+                if left == 0 {
+                    (scheduler.xhr_body_waker(local_root, request_id))();
+                    break;
+                }
+                match stream.body_pipe.as_mut() {
+                    Some(pipe) => match pipe.read(left) {
+                        Read::Data(bytes) => {
+                            if stream.record_for_devtools && !bytes.is_empty() {
+                                stream.devtools_bytes.push(bytes.clone());
+                            }
+                            Some((stream.fetch_id, bytes))
+                        }
+                        Read::Empty => {
+                            pipe.watch(scheduler.xhr_body_waker(local_root, request_id));
+                            None
+                        }
+                        Read::Done => {
+                            stream.body_pipe = None;
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
+            let Some((fetch_id, bytes)) = step else {
+                break;
+            };
+            read = read.saturating_add(bytes.len());
+            if let Some(engine) = self.engine.as_mut() {
+                engine.xhr_response_chunk(fetch_id, &bytes);
+            }
+        }
+        self.maybe_finish_xhr_stream(request_id);
+        self.send_harness_results();
+    }
+
+    /// Handles `RendererMsg::ResourceComplete` for a main-thread streaming
+    /// `XMLHttpRequest`.
+    pub(super) fn did_receive_resource_complete(
+        &mut self,
+        request_id: u64,
+        status: protocol::network::CompletionStatus,
+    ) {
+        let unmatched = {
+            let mut streams = self.thread.xhr_streams.borrow_mut();
+            if let Some(stream) = streams.get_mut(&request_id) {
+                if status.error.is_some() {
+                    // Drop the pipe immediately on network/decode error so the
+                    // error event does not wait behind an incomplete stream.
+                    stream.body_pipe = None;
+                }
+                stream.completion = Some(status);
+                None
+            } else {
+                Some(status)
+            }
+        };
+        let Some(status) = unmatched else {
+            self.maybe_finish_xhr_stream(request_id);
+            self.send_harness_results();
+            return;
+        };
+        let asked = self
+            .thread
+            .request_urls
+            .answered(request_id)
+            .and_then(|(_, url)| url);
+        let sent = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.dom_mut().take_sent_fetch(request_id));
+        let url = asked
+            .or_else(|| sent.as_ref().map(|s| s.url.clone()))
+            .unwrap_or_default();
+        let error = status.error.unwrap_or_else(|| {
+            protocol::network::NetError::new(protocol::network::NetErrorCode::Failed, url)
+        });
+        self.root.network_agent.did_finish(request_id, &Err(error));
+        if let Some(sent) = sent
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.xhr_response_complete(sent.fetch, false);
+        }
+        self.send_harness_results();
+    }
+
+    fn maybe_finish_xhr_stream(&mut self, request_id: u64) {
+        let finished = {
+            let mut streams = self.thread.xhr_streams.borrow_mut();
+            let ready = streams
+                .get(&request_id)
+                .is_some_and(|s| s.body_pipe.is_none() && s.completion.is_some());
+            if ready {
+                streams.remove(&request_id)
+            } else {
+                None
+            }
+        };
+        let Some(stream) = finished else {
+            return;
+        };
+        let status = stream.completion.expect("checked above");
+        self.thread.request_urls.answered(request_id);
+        if let Some(engine) = self.engine.as_mut() {
+            engine.dom_mut().take_sent_fetch(request_id);
+        }
+        let ok = status.error.is_none();
+        let devtools_result: protocol::network::LoadResult = match status.error {
+            Some(error) => Err(error),
+            None => {
+                let body = concat_bytes(stream.devtools_bytes);
+                Ok(protocol::network::ResourceResponse {
+                    head: *stream.head,
+                    body: protocol::BigBuffer::from(body),
+                    encoded_body_length: status.encoded_body_length,
+                })
+            }
+        };
+        self.root
+            .network_agent
+            .did_finish(request_id, &devtools_result);
+        if let Some(engine) = self.engine.as_mut() {
+            engine.xhr_response_complete(stream.fetch_id, ok);
+        }
     }
 
     /// The `fetch()`es of this local root still on their way whose documents
@@ -4202,6 +4395,7 @@ impl ActiveRoot<'_> {
         });
         for request_id in gone {
             dom.take_sent_fetch(request_id);
+            self.thread.xhr_streams.borrow_mut().remove(&request_id);
             cancel_request(
                 &self.root.to_browser,
                 &self.root.network_agent,
@@ -5362,6 +5556,40 @@ pub(super) struct RendererLoadSink {
     /// page does as it does it (Blink's are its probes' `GarbageCollected`
     /// objects); it asks whether it is on before anything else.
     pub(super) network_agent: Rc<super::network_agent::NetworkAgent>,
+    /// Active main-thread streaming `XMLHttpRequest` pipes, keyed by
+    /// `request_id`, so `cancel_fetch` drops `Consumer` synchronously on abort.
+    pub(super) xhr_streams: XhrStreams,
+}
+
+/// Shared table of active main-thread streaming `XMLHttpRequest` responses.
+pub(super) type XhrStreams =
+    Rc<std::cell::RefCell<std::collections::HashMap<u64, ActiveXhrStream>>>;
+
+/// In-flight streaming `XMLHttpRequest` state on the renderer main thread.
+pub(super) struct ActiveXhrStream {
+    pub(super) fetch_id: u64,
+    pub(super) head: Box<protocol::network::ResponseHead>,
+    pub(super) body_pipe: Option<ipc::data_pipe::Consumer>,
+    pub(super) completion: Option<protocol::network::CompletionStatus>,
+    pub(super) devtools_bytes: Vec<bytes::Bytes>,
+    pub(super) record_for_devtools: bool,
+}
+
+fn concat_bytes(pieces: Vec<bytes::Bytes>) -> bytes::Bytes {
+    match pieces.len() {
+        0 => bytes::Bytes::new(),
+        1 => pieces.into_iter().next().unwrap_or_default(),
+        _ => {
+            let total: usize = pieces
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+            let mut out = bytes::BytesMut::with_capacity(total);
+            for piece in pieces {
+                out.extend_from_slice(&piece);
+            }
+            out.freeze()
+        }
+    }
 }
 
 impl dom_api::LoadSink for RendererLoadSink {
@@ -5417,6 +5645,7 @@ impl dom_api::LoadSink for RendererLoadSink {
     }
 
     fn cancel_fetch(&mut self, request_id: u64) {
+        self.xhr_streams.borrow_mut().remove(&request_id);
         cancel_request(
             &self.to_browser,
             &self.network_agent,

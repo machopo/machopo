@@ -431,6 +431,63 @@ pub fn fetch_response(
     state::report(&mut scope);
 }
 
+/// Response headers arrived for the window's active streaming `XMLHttpRequest`
+/// numbered `id`.
+pub fn xhr_response_head(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    id: u64,
+    head: dom_api::XhrResponseHead,
+) {
+    let Some(mut scope) = state::scope(scope) else {
+        return;
+    };
+    let Some(window) = window_of(&mut scope, context) else {
+        return;
+    };
+    let global = dom::GlobalRoot::Window(window);
+    dom_api::xhr_did_receive_head(&mut Host { scope: &mut scope }, &global, id, head);
+    state::report(&mut scope);
+}
+
+/// A decoded body chunk arrived for the window's active streaming
+/// `XMLHttpRequest` numbered `id`.
+pub fn xhr_response_chunk(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    id: u64,
+    bytes: &[u8],
+) {
+    let Some(mut scope) = state::scope(scope) else {
+        return;
+    };
+    let Some(window) = window_of(&mut scope, context) else {
+        return;
+    };
+    let global = dom::GlobalRoot::Window(window);
+    dom_api::xhr_did_receive_chunk(&mut Host { scope: &mut scope }, &global, id, bytes);
+    state::report(&mut scope);
+}
+
+/// Completion or failure for the window's active streaming `XMLHttpRequest`
+/// numbered `id`.
+pub fn xhr_response_complete(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    id: u64,
+    ok: bool,
+) {
+    let Some(mut scope) = state::scope(scope) else {
+        return;
+    };
+    let Some(window) = window_of(&mut scope, context) else {
+        return;
+    };
+    let global = dom::GlobalRoot::Window(window);
+    dom_api::xhr_did_complete(&mut Host { scope: &mut scope }, &global, id, ok);
+    state::report(&mut scope);
+}
+
 /// One idle callback of the window that is `context`'s global
 /// (`dom_api::run_idle_callback`), of the idle period ending at
 /// `deadline`; `scope` is in `context`, with no script running. Whether

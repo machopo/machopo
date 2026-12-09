@@ -70,3 +70,4 @@ mod wheel;
 mod window_open;
 mod windowless;
 mod workers;
+mod xhr;

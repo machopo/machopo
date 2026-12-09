@@ -174,6 +174,9 @@ fn run_native_timer<H: ScriptHost>(
             (dom::NativeAction::AbortTimeout, Some(signal), _) => {
                 crate::abort::timeout_fired(host, &signal);
             }
+            (dom::NativeAction::XhrTimeout, Some(xhr), _) => {
+                crate::xhr::timeout_fired(host, &xhr, data);
+            }
             (_, _, Some(element)) => {
                 crate::controls::run_native_timer(host, &element, action, data, now);
             }

@@ -804,6 +804,43 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.body_of(value).map(Some)
     }
 
+    pub(crate) fn xhr_body_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Option<dom_api::typed::XhrBodyArg<v8::Local<'s, v8::Object>>>> {
+        let value = arg(self.args, index);
+        if value.is_null_or_undefined() {
+            return Some(None);
+        }
+        // WebIDL `BufferSource` rejects `SharedArrayBuffer` (views backed by
+        // one are rejected inside `try_copy_buffer_source`, while a bare
+        // `SharedArrayBuffer` would otherwise fall through to `USVString`).
+        if value.is_shared_array_buffer() {
+            self.throw_type_error(
+                "Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBuffer value must not be shared.",
+            );
+            return None;
+        }
+        if bindings::is_wrapper::<Node>(self.scope.scope(), value)
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+        {
+            let is_document = {
+                let (state, mut no_gc) = self.scope.state();
+                state.dom.read(|cx| {
+                    no_gc
+                        .unwrap::<Node>(cx.gc, object)
+                        .is_some_and(|node| cx.kind(node) == dom::NodeKind::Document)
+                })
+            };
+            if is_document {
+                return Some(Some(dom_api::typed::XhrBodyArg::Document(object)));
+            }
+        }
+        self.body_of(value)
+            .map(dom_api::typed::XhrBodyArg::Body)
+            .map(Some)
+    }
+
     pub(crate) fn dict_body(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -1614,6 +1651,11 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(buffer);
     }
 
+    pub(crate) fn finish_xhr_response(&mut self, xhr: Persistent<dom::EventTargetImpl>) {
+        let value = xhr_response_value(&mut self.scope, &xhr);
+        self.rv().set(value);
+    }
+
     pub(crate) fn finish_history_state(&mut self, history: Persistent<dom::History>) {
         let state = history_state(&mut self.scope, &history);
         self.rv().set(state);
@@ -2265,6 +2307,89 @@ fn reader_buffer<'s>(
         cx.set_file_reader_buffer_fresh(reader);
     });
     buffer
+}
+
+/// `xhr`'s cached `ArrayBuffer` or parsed JSON response (`responseType == "arraybuffer"`
+/// or `"json"`): materialized once per completed request and reused across reads.
+fn xhr_response_value<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    xhr: &Persistent<dom::EventTargetImpl>,
+) -> v8::Local<'s, v8::Value> {
+    let cached = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let xhr = xhr.get(cx.gc);
+            let (edge, computed, is_null) = cx.xhr_response_js_edge(xhr);
+            if computed {
+                Ok((!is_null).then(|| no_gc.strong_value(edge)).flatten())
+            } else {
+                let (ty, bytes) =
+                    cx.with_xhr_state(xhr, |s| (s.response_type, s.received_bytes.clone()));
+                Err((ty, bytes))
+            }
+        })
+    };
+    let (response_type, bytes) = match cached {
+        Ok(Some(value)) => return value,
+        Ok(None) => return v8::null(scope.scope()).into(),
+        Err(pair) => pair,
+    };
+    let value: Option<v8::Local<'s, v8::Value>> = match response_type {
+        dom::XhrResponseType::ArrayBuffer => {
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+            Some(v8::ArrayBuffer::with_backing_store(scope.scope(), &store).into())
+        }
+        dom::XhrResponseType::Json => {
+            let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            let text = String::from_utf8_lossy(trimmed);
+            let v8_scope = scope.scope();
+            let Some(string) = v8::String::new(v8_scope, &text) else {
+                return v8::null(v8_scope).into();
+            };
+            let mut terminated = false;
+            let parsed = {
+                v8::tc_scope!(let tc, v8_scope);
+                match v8::json::parse(tc, string) {
+                    Some(parsed) => Some(parsed),
+                    None if tc.has_terminated() => {
+                        bindings::stop_again(tc);
+                        terminated = true;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if terminated {
+                return v8::null(scope.scope()).into();
+            }
+            parsed
+        }
+        _ => None,
+    };
+    match value {
+        Some(val) => {
+            let (state, mut no_gc) = scope.state();
+            state.dom.read(|cx| {
+                let xhr = xhr.get(cx.gc);
+                no_gc.set_strong_value(cx.xhr_response_js_edge(xhr).0, val);
+                cx.with_xhr_state(xhr, |s| {
+                    s.response_object_computed = true;
+                    s.response_object_is_null = false;
+                });
+            });
+            val
+        }
+        None => {
+            let (state, _) = scope.state();
+            state.dom.read(|cx| {
+                cx.with_xhr_state(xhr.get(cx.gc), |s| {
+                    s.response_object_computed = true;
+                    s.response_object_is_null = true;
+                });
+            });
+            v8::null(scope.scope()).into()
+        }
+    }
 }
 
 /// `value` as `(sequence<sequence<S>> or record<S, S> or S)`, `S` a
