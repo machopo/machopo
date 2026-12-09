@@ -373,6 +373,7 @@ dependencies = [
  "dom_js",
  "getrandom 0.3.4",
  "gfx",
+ "indexed_db",
  "ipc",
  "net",
  "protocol",

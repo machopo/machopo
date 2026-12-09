@@ -307,6 +307,14 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "FormDataEvent",
             "FormData",
             "SubmitEvent",
+            "DOMStringList",
+            "IDBVersionChangeEvent",
+            "IDBKeyRange",
+            "IDBRequest",
+            "IDBOpenDBRequest",
+            "IDBFactory",
+            "IDBDatabase",
+            "IDBTransaction",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -471,6 +479,14 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "SharedWorkerGlobalScope"
                 | "WorkerLocation"
                 | "WorkerNavigator"
+                | "DOMStringList"
+                | "IDBVersionChangeEvent"
+                | "IDBKeyRange"
+                | "IDBRequest"
+                | "IDBOpenDBRequest"
+                | "IDBFactory"
+                | "IDBDatabase"
+                | "IDBTransaction"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);
@@ -502,6 +518,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "CustomEvent",
             "DOMRect",
             "DOMRectReadOnly",
+            "DOMStringList",
             "DedicatedWorkerGlobalScope",
             "ErrorEvent",
             "Event",
@@ -510,6 +527,13 @@ fn interfaces_are_exposed_in_their_globals() {
             "FileReader",
             "FormData",
             "Headers",
+            "IDBDatabase",
+            "IDBFactory",
+            "IDBKeyRange",
+            "IDBOpenDBRequest",
+            "IDBRequest",
+            "IDBTransaction",
+            "IDBVersionChangeEvent",
             "ImageBitmap",
             "ImageBitmapRenderingContext",
             "ImageData",

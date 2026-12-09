@@ -286,6 +286,14 @@ fn a_guest_gets_the_plain_members() {
             "FormDataEvent",
             "FormData",
             "SubmitEvent",
+            "DOMStringList",
+            "IDBVersionChangeEvent",
+            "IDBKeyRange",
+            "IDBRequest",
+            "IDBOpenDBRequest",
+            "IDBFactory",
+            "IDBDatabase",
+            "IDBTransaction",
         ]
     );
     for interface in interfaces {

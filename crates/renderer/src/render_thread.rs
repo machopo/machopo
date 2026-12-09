@@ -2393,6 +2393,9 @@ impl RenderThread {
             | RendererMsg::ResourceComplete {
                 worker: Some(_), ..
             }
+            | RendererMsg::IndexedDb {
+                worker: Some(_), ..
+            }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
             RendererMsg::CreateSharedWorker(init) => {
@@ -2404,6 +2407,16 @@ impl RenderThread {
             RendererMsg::SharedWorkerError { client_id } => {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.shared_worker_error(client_id);
+                    self.send_harness_results();
+                }
+            }
+            RendererMsg::IndexedDb {
+                worker: None,
+                scope_id,
+                event,
+            } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.indexed_db_event(scope_id, event);
                     self.send_harness_results();
                 }
             }

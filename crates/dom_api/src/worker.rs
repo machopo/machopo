@@ -186,6 +186,17 @@ pub trait WorkerGlobalHost {
     fn port_waker(&self) -> Option<dom::PortWaker> {
         None
     }
+
+    /// Returns this worker's browser-tracked token for IndexedDB routing.
+    fn worker_token(&self) -> Option<protocol::WorkerToken> {
+        None
+    }
+
+    /// Forwards an IndexedDB request directly from the worker thread to the
+    /// browser IO thread.
+    fn send_indexed_db(&self, request: protocol::indexed_db::IdbHostRequest) {
+        let _ = request;
+    }
 }
 
 /// A script `importScripts()` fetched.

@@ -74,6 +74,7 @@ mod history;
 mod idle;
 mod ids;
 mod image;
+mod indexed_db;
 mod initiator;
 mod input;
 mod intersection;
@@ -191,6 +192,11 @@ pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{
     Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader,
     ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction,
+};
+pub use indexed_db::{
+    DomStringList, IdbContextData, IdbFactory, IdbIndexMeta, IdbKeyRange, IdbKeyRangeData,
+    IdbReadyState, IdbRequestResultKind, IdbStoreMeta, IdbTargetData, IdbTargetKind,
+    IdbTargetState, IdbTxDurability, IdbTxLifecycle, IdbTxMode, IdbVersionChangeEventData,
 };
 pub use initiator::{LoadInitiator, StackAsker};
 pub use input::{

@@ -1722,6 +1722,9 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::NodeIterator(iterator) => iterator.erase(),
         ObjectRef::TreeWalker(walker) => walker.erase(),
         ObjectRef::Selection(selection) => selection.erase(),
+        ObjectRef::DomStringList(list) => list.erase(),
+        ObjectRef::IdbKeyRange(range) => range.erase(),
+        ObjectRef::IdbFactory(factory) => factory.erase(),
     }
 }
 

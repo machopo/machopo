@@ -647,6 +647,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         to_browser: thread.process_to_browser.clone(),
         scheduler: thread.scheduler.clone(),
     }));
+    engine.set_indexed_db_sink(Box::new(super::documents::RendererIndexedDbSink {
+        to_browser: thread.process_to_browser.clone(),
+    }));
     engine
         .dom_mut()
         .set_agent(&thread.user_agent, thread.automation);

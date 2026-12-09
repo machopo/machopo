@@ -240,6 +240,19 @@ pub trait DictFront: FrontTypes {
         unreachable!("a front end binding a member with a dictionary of numbers reads them")
     }
 
+    /// `dict`'s member `member` as a nullable number (`ToNumber`, which may run
+    /// script): `Some(None)` if it is undefined (missing), `Some(Some(None))`
+    /// if it is null; `None` if reading or converting it threw.
+    fn dict_nullable_number(
+        &mut self,
+        dict: &Self::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<f64>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member);
+        unreachable!("a front end binding a member with a nullable number reads them")
+    }
+
     /// `dict`'s member `member` as a `DOMString` (`ToString`, which may run
     /// script): `Some(None)` if it is undefined (missing); `None` if
     /// reading or converting it threw.
@@ -1482,6 +1495,74 @@ pub trait Front: DictFront {
         let _ = xhr;
         unreachable!("a front end binding `XMLHttpRequest.response` materializes JS responses")
     }
+    /// Reads argument `index` via WebIDL `DOMString` conversion without replacing
+    /// unpaired UTF-16 surrogates (for IndexedDB keys, names, and `DOMStringList`).
+    fn idb_utf16_arg(&mut self, index: usize) -> Option<Vec<u16>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding IndexedDB reads raw UTF-16 strings")
+    }
+    /// Reads argument `index` as WebIDL `(DOMString or sequence<DOMString>)` in
+    /// raw UTF-16 code units (`IDBDatabase.transaction`).
+    fn idb_store_names_arg(&mut self, index: usize) -> Option<Vec<Vec<u16>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding IndexedDB reads store name lists")
+    }
+    /// Converts argument `index` into a canonical encoded IndexedDB key. Returns
+    /// `None` if JS threw while evaluating the value, or `Some(Err(()))` if the
+    /// value is not a valid IndexedDB key (`DataError`).
+    fn idb_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::EncodedIdbKey, ()>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding IndexedDB converts JS values to keys")
+    }
+    /// Reads argument `index` as `[EnforceRange] unsigned long long` for
+    /// `IDBFactory.open(name, version)` (`undefined` yields `Some(None)`).
+    fn idb_enforce_range_u64_arg(&mut self, index: usize) -> Option<Option<u64>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding IndexedDB enforces unsigned long long range")
+    }
+    /// Completes a return value with a raw UTF-16 string.
+    fn finish_idb_utf16(&mut self, units: Vec<u16>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = units;
+        unreachable!("a front end binding IndexedDB returns raw UTF-16 strings")
+    }
+    /// Completes a nullable return value with a raw UTF-16 string or `null`.
+    fn finish_idb_opt_utf16(&mut self, units: Option<Vec<u16>>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = units;
+        unreachable!("a front end binding IndexedDB returns optional raw UTF-16 strings")
+    }
+    /// Materializes and caches `IDBKeyRange.lower` (`is_upper = false`) or
+    /// `upper` (`is_upper = true`).
+    fn finish_idb_key_range_bound(&mut self, range: Persistent<dom::IdbKeyRange>, is_upper: bool) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (range, is_upper);
+        unreachable!("a front end binding IDBKeyRange materializes key bounds")
+    }
+    /// Completes `IDBRequest.result` from the settled request state.
+    fn finish_idb_request_result(&mut self, request: Persistent<EventTargetImpl>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = request;
+        unreachable!("a front end binding IDBRequest returns its result")
+    }
+    /// Materializes and caches a `DOMException` in `target`'s `error_edge`.
+    fn finish_idb_dom_error(
+        &mut self,
+        target: Persistent<EventTargetImpl>,
+        name: String,
+        message: String,
+    ) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (target, name, message);
+        unreachable!("a front end binding IndexedDB materializes DOMException attributes")
+    }
     /// `history.state`: the current state's deserialization, made at the
     /// first ask and the same value after.
     fn finish_history_state(&mut self, history: Persistent<dom::History>) {
@@ -1809,6 +1890,28 @@ pub trait OpFront: FrontTypes {
     /// a dedicated worker's (`postMessage()`, `close()` of its global).
     fn worker_global_host(&mut self) -> Option<&dyn crate::WorkerGlobalHost> {
         None
+    }
+
+    /// Assigns and records a per-engine monotonic `scope_id` mapping back to
+    /// `context` for inbound `IdbClientEvent` delivery and microtask cleanup.
+    fn register_idb_scope<'gc>(
+        &mut self,
+        cx: &ApiCx<'_, 'gc>,
+        context: Gc<'gc, dom::ExecutionContext>,
+    ) -> u64 {
+        let _ = (cx, context);
+        0
+    }
+
+    /// Allocates the next monotonic IndexedDB request or transaction id on this
+    /// renderer thread.
+    fn next_idb_id(&mut self) -> u64 {
+        0
+    }
+
+    /// Sends an outbound IndexedDB request on a window execution context.
+    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+        let _ = request;
     }
 
     /// The call's result: kept, and made the engine's value after the
@@ -2432,6 +2535,35 @@ pub trait ScriptHost {
     /// script", the stack empty after each), which a host that runs none
     /// leaves out.
     fn perform_microtask_checkpoint(&mut self) {}
+
+    /// Returns this host's worker token when running inside a dedicated or
+    /// shared worker global.
+    fn idb_worker_token(&mut self) -> Option<protocol::WorkerToken> {
+        None
+    }
+
+    /// Forwards an IndexedDB request to the browser IO thread.
+    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+        let _ = request;
+    }
+
+    /// Drops an unloaded document's `scope_id -> ExecutionContext` entry.
+    fn forget_idb_scope(&mut self, scope_id: u64) {
+        let _ = scope_id;
+    }
+
+    /// Settles a pending `IDBFactory.databases()` promise with an array of
+    /// `{ name, version }` plain objects or rejects it with a `DOMException`.
+    fn resolve_idb_databases_promise(
+        &mut self,
+        promise_id: u64,
+        result: Result<
+            Vec<protocol::indexed_db::IdbDatabaseInfo>,
+            protocol::indexed_db::IdbWireError,
+        >,
+    ) {
+        let _ = (promise_id, result);
+    }
 
     /// Calls animation frame callback `frame` of `global` with `time` (its
     /// argument, a `DOMHighResTimeStamp`), `this` undefined (WebIDL's
@@ -5292,6 +5424,25 @@ impl DictMember for Option<f64> {
 
     fn out(&self) -> Option<DictValue> {
         self.map(DictValue::Number)
+    }
+}
+
+/// A nullable numeric dictionary member distinguishing explicit `null` from
+/// `0` (`IDBVersionChangeEventInit.newVersion`).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct NullableNumber(pub Option<f64>);
+
+impl DictMember for Option<NullableNumber> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<NullableNumber>>> {
+        Some(
+            front
+                .dict_nullable_number(dict, member)?
+                .map(|value| Some(NullableNumber(value))),
+        )
     }
 }
 
@@ -8196,6 +8347,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("FormDataEvent") }
             } else if cx.submit_event_data(event).is_some() {
                 const { crate::declare::interface_index("SubmitEvent") }
+            } else if cx.idb_version_change_event_data(event).is_some() {
+                const { crate::declare::interface_index("IDBVersionChangeEvent") }
             } else if cx.progress_event_data(event).is_some() {
                 const { crate::declare::interface_index("ProgressEvent") }
             } else if cx.hash_change_event_data(event).is_some() {
@@ -8245,6 +8398,18 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_offscreen_canvas(target) => {
             const { crate::declare::interface_index("OffscreenCanvas") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_idb_open_db_request(target) => {
+            const { crate::declare::interface_index("IDBOpenDBRequest") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_idb_request(target) => {
+            const { crate::declare::interface_index("IDBRequest") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_idb_database(target) => {
+            const { crate::declare::interface_index("IDBDatabase") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_idb_transaction(target) => {
+            const { crate::declare::interface_index("IDBTransaction") }
         }
         ObjectRef::EventTarget(target) if cx.is_message_port(target) => {
             const { crate::declare::interface_index("MessagePort") }
@@ -8453,6 +8618,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::CustomElementRegistry(_) => {
             const { crate::declare::interface_index("CustomElementRegistry") }
         }
+        ObjectRef::DomStringList(_) => const { crate::declare::interface_index("DOMStringList") },
+        ObjectRef::IdbKeyRange(_) => const { crate::declare::interface_index("IDBKeyRange") },
+        ObjectRef::IdbFactory(_) => const { crate::declare::interface_index("IDBFactory") },
     }
 }
 
@@ -10437,6 +10605,376 @@ impl ObjectType for XhrObject {
 
     fn object<'gc>(xhr: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::EventTarget(xhr)
+    }
+}
+
+/// `IDBVersionChangeEvent`'s objects: events carrying version-change payload.
+pub struct IdbVersionChangeEventObject;
+
+impl ObjectType for IdbVersionChangeEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.idb_version_change_event_data(event).is_some(),
+            "the front end's checks: `this` is an IDBVersionChangeEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
+impl ObjectType for dom::DomStringList {
+    type Ref<'gc> = Gc<'gc, dom::DomStringList>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::DomStringList>(cx)
+            .expect("the front end's checks: `this` is a DOMStringList")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::DomStringList(object)
+    }
+}
+
+impl ObjectType for dom::IdbKeyRange {
+    type Ref<'gc> = Gc<'gc, dom::IdbKeyRange>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::IdbKeyRange>(cx)
+            .expect("the front end's checks: `this` is an IDBKeyRange")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbKeyRange(object)
+    }
+}
+
+impl ObjectType for dom::IdbFactory {
+    type Ref<'gc> = Gc<'gc, dom::IdbFactory>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::IdbFactory>(cx)
+            .expect("the front end's checks: `this` is an IDBFactory")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbFactory(object)
+    }
+}
+
+/// `IDBRequest` (and `IDBOpenDBRequest`) event targets.
+pub struct IdbRequestObject;
+
+impl ObjectType for IdbRequestObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let target = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(cx.is_idb_request(target));
+        target
+    }
+
+    fn object<'gc>(target: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(target)
+    }
+}
+
+/// `IDBOpenDBRequest` event targets.
+pub struct IdbOpenDbRequestObject;
+
+impl ObjectType for IdbOpenDbRequestObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let target = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(cx.is_idb_open_db_request(target));
+        target
+    }
+
+    fn object<'gc>(target: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(target)
+    }
+}
+
+/// `IDBDatabase` event targets.
+pub struct IdbDatabaseObject;
+
+impl ObjectType for IdbDatabaseObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let target = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(cx.is_idb_database(target));
+        target
+    }
+
+    fn object<'gc>(target: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(target)
+    }
+}
+
+/// `IDBTransaction` event targets.
+pub struct IdbTransactionObject;
+
+impl ObjectType for IdbTransactionObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let target = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(cx.is_idb_transaction(target));
+        target
+    }
+
+    fn object<'gc>(target: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(target)
+    }
+}
+
+/// Raw UTF-16 `DOMString` preserving unpaired surrogates.
+pub struct IdbUtf16;
+
+impl ArgType for IdbUtf16 {
+    const DESC: TypeDesc = TypeDesc::String;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<u16>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u16];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u16>> {
+        front.idb_utf16_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<u16>,
+        _: usize,
+    ) -> Result<&'a [u16], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+impl RetType for IdbUtf16 {
+    const DESC: TypeDesc = TypeDesc::String;
+    type Ret<'gc> = Vec<u16>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<u16>;
+
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, value: Vec<u16>) -> Vec<u16> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, value: Vec<u16>) {
+        front.finish_idb_utf16(value);
+    }
+}
+
+/// Nullable raw UTF-16 `DOMString?` preserving unpaired surrogates.
+pub struct IdbOptUtf16;
+
+impl RetType for IdbOptUtf16 {
+    const DESC: TypeDesc = TypeDesc::NullableString;
+    type Ret<'gc> = Option<Vec<u16>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<Vec<u16>>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Option<Vec<u16>>,
+    ) -> Option<Vec<u16>> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, value: Option<Vec<u16>>) {
+        front.finish_idb_opt_utf16(value);
+    }
+}
+
+/// `(DOMString or sequence<DOMString>)` in raw UTF-16 code units.
+pub struct IdbStoreNames;
+
+impl ArgType for IdbStoreNames {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Vec<Vec<u16>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [Vec<u16>];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<Vec<u16>>> {
+        front.idb_store_names_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<Vec<u16>>,
+        _: usize,
+    ) -> Result<&'a [Vec<u16>], ApiError> {
+        Ok(taken.as_slice())
+    }
+}
+
+/// JS value converted to a canonical encoded IndexedDB key.
+pub struct IdbKeyArg;
+
+impl ArgType for IdbKeyArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<protocol::indexed_db::EncodedIdbKey, ()>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Result<&'a protocol::indexed_db::EncodedIdbKey, ()>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::EncodedIdbKey, ()>> {
+        front.idb_key_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<protocol::indexed_db::EncodedIdbKey, ()>,
+        _: usize,
+    ) -> Result<Result<&'a protocol::indexed_db::EncodedIdbKey, ()>, ApiError> {
+        Ok(match taken {
+            Ok(key) => Ok(key),
+            Err(()) => Err(()),
+        })
+    }
+}
+
+/// Optional `[EnforceRange] unsigned long long` for `IDBFactory.open`.
+pub struct IdbEnforceRangeU64;
+
+impl ArgType for IdbEnforceRangeU64 {
+    const DESC: TypeDesc = TypeDesc::Double;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<u64>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<u64>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<u64>> {
+        front.idb_enforce_range_u64_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<u64>,
+        _: usize,
+    ) -> Result<Option<u64>, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// Cached `IDBKeyRange.lower` / `upper` getter return type.
+pub struct IdbKeyRangeBound;
+
+impl RetType for IdbKeyRangeBound {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = (Persistent<dom::IdbKeyRange>, bool);
+    no_prepared!();
+    type Pending<F: FrontTypes> = (Persistent<dom::IdbKeyRange>, bool);
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: (Persistent<dom::IdbKeyRange>, bool),
+    ) -> (Persistent<dom::IdbKeyRange>, bool) {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, (range, is_upper): (Persistent<dom::IdbKeyRange>, bool)) {
+        front.finish_idb_key_range_bound(range, is_upper);
+    }
+}
+
+/// `IDBRequest.result` getter return type.
+pub struct IdbRequestResult;
+
+impl RetType for IdbRequestResult {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Persistent<EventTargetImpl>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<EventTargetImpl>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Persistent<EventTargetImpl>,
+    ) -> Persistent<EventTargetImpl> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, request: Persistent<EventTargetImpl>) {
+        front.finish_idb_request_result(request);
+    }
+}
+
+/// Cached nullable `DOMException?` getter return type for `IDBRequest.error`
+/// and `IDBTransaction.error`.
+pub struct IdbDomError;
+
+impl RetType for IdbDomError {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Option<crate::indexed_db::IdbDomErrorValue>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<crate::indexed_db::IdbDomErrorValue>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Option<crate::indexed_db::IdbDomErrorValue>,
+    ) -> Option<crate::indexed_db::IdbDomErrorValue> {
+        if value.is_none() {
+            op.ret_null();
+        }
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, value: Option<crate::indexed_db::IdbDomErrorValue>) {
+        if let Some(err) = value {
+            front.finish_idb_dom_error(err.target, err.name, err.message);
+        }
+    }
+}
+
+/// Pending `Promise<sequence<IDBDatabaseInfo>>` returned by `IDBFactory.databases()`.
+pub struct IdbDatabasesPromise;
+
+impl RetType for IdbDatabasesPromise {
+    const DESC: TypeDesc = TypeDesc::Promise("any");
+    type Ret<'gc> = u64;
+    no_prepared!();
+    type Pending<F: FrontTypes> = u64;
+
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, promise: u64) -> u64 {
+        promise
+    }
+
+    fn finish<F: Front>(front: &mut F, promise: u64) {
+        front.finish_pending_promise(promise, false);
     }
 }
 

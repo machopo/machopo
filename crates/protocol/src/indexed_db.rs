@@ -31,7 +31,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::BigBuffer;
+use crate::{BigBuffer, WorkerToken};
 
 /// Maximum nesting depth for array keys (matches Blink's
 /// `IDBKey::kMaximumDepth`). A scalar key has depth 0; `[1]` has depth 1.
@@ -920,6 +920,207 @@ pub struct IdbDatabaseMetadata {
 pub struct IdbDatabaseInfo {
     pub name: IdbString,
     pub version: u64,
+}
+
+/// Identifies the requesting renderer execution context without letting the
+/// renderer self-report a `StorageKey` (resolved on the browser IO thread from
+/// trusted `LoaderParams`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IdbSource {
+    /// Window document carrying its browser-assigned `loader` id and a
+    /// per-renderer monotonic `scope_id` isolating documents (such as an
+    /// initial `about:blank` child iframe) that momentarily share a loader.
+    Document { loader: u64, scope_id: u64 },
+    /// Dedicated or shared worker execution context.
+    Worker(WorkerToken),
+}
+
+/// Transaction durability hint reflected back via `IDBTransaction.durability`
+/// (WebIDL `IDBTransactionDurability`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbDurability {
+    #[default]
+    Default,
+    Strict,
+    Relaxed,
+}
+
+impl IdbDurability {
+    /// Returns the WebIDL string spelling of this durability hint.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
+        }
+    }
+}
+
+/// Wire error corresponding to `indexed_db::IdbError` and DOMException names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbWireError {
+    Security,
+    Version,
+    Abort,
+    Constraint,
+    Data,
+    InvalidAccess,
+    InvalidState,
+    NotFound,
+    ReadOnly,
+    Syntax,
+    TransactionInactive,
+    PayloadTooLarge,
+    Unknown(String),
+}
+
+impl IdbWireError {
+    /// Returns the WebIDL `DOMException` name for this error.
+    #[must_use]
+    pub const fn dom_name(&self) -> &'static str {
+        match self {
+            Self::Security => "SecurityError",
+            Self::Version => "VersionError",
+            Self::Abort => "AbortError",
+            Self::Constraint => "ConstraintError",
+            Self::Data => "DataError",
+            Self::InvalidAccess => "InvalidAccessError",
+            Self::InvalidState => "InvalidStateError",
+            Self::NotFound => "NotFoundError",
+            Self::ReadOnly => "ReadOnlyError",
+            Self::Syntax => "SyntaxError",
+            Self::TransactionInactive => "TransactionInactiveError",
+            Self::PayloadTooLarge => "QuotaExceededError",
+            Self::Unknown(_) => "UnknownError",
+        }
+    }
+
+    /// Returns a human-readable diagnostic message for this error.
+    #[must_use]
+    pub fn dom_message(&self) -> &str {
+        match self {
+            Self::Security => "Access to IndexedDB is denied in this context.",
+            Self::Version => "The requested version is less than the existing database version.",
+            Self::Abort => "The transaction was aborted.",
+            Self::Constraint => "A mutation operation in the transaction failed a constraint.",
+            Self::Data => "Data provided to an operation does not meet requirements.",
+            Self::InvalidAccess => "An invalid operation was performed on an object.",
+            Self::InvalidState => "An operation was called on an object in an invalid state.",
+            Self::NotFound => "The requested object store or index was not found.",
+            Self::ReadOnly => "A mutating operation was attempted in a readonly transaction.",
+            Self::Syntax => "The keyPath argument contains an invalid key path.",
+            Self::TransactionInactive => "The transaction is not active.",
+            Self::PayloadTooLarge => "The serialized IndexedDB payload exceeds the size limit.",
+            Self::Unknown(msg) if !msg.is_empty() => msg.as_str(),
+            Self::Unknown(_) => "An internal IndexedDB error occurred.",
+        }
+    }
+}
+
+/// Renderer-to-browser IndexedDB request forwarded by `IoThreadHost` directly
+/// to the profile's background `indexed_db` thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbHostRequest {
+    Databases {
+        source: IdbSource,
+        request_id: u64,
+    },
+    Open {
+        source: IdbSource,
+        request_id: u64,
+        name: IdbString,
+        version: Option<u64>,
+    },
+    DeleteDatabase {
+        source: IdbSource,
+        request_id: u64,
+        name: IdbString,
+    },
+    AckVersionChange {
+        source: IdbSource,
+        connection_id: u64,
+        request_id: u64,
+    },
+    CloseConnection {
+        source: IdbSource,
+        connection_id: u64,
+    },
+    BeginTransaction {
+        source: IdbSource,
+        connection_id: u64,
+        transaction_id: u64,
+        mode: IdbTransactionMode,
+        scope: Vec<i64>,
+    },
+    CommitTransaction {
+        source: IdbSource,
+        transaction_id: u64,
+    },
+    AbortTransaction {
+        source: IdbSource,
+        transaction_id: u64,
+        error: IdbWireError,
+    },
+    /// Unregisters one unloaded document scope and aborts its active handles.
+    ForgetScope {
+        scope_id: u64,
+    },
+}
+
+/// Browser-to-renderer asynchronous IndexedDB reply or lifecycle event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbClientEvent {
+    DatabasesResult {
+        request_id: u64,
+        result: Result<Vec<IdbDatabaseInfo>, IdbWireError>,
+    },
+    VersionChange {
+        connection_id: u64,
+        request_id: u64,
+        old_version: u64,
+        new_version: Option<u64>,
+    },
+    Blocked {
+        request_id: u64,
+        old_version: u64,
+        new_version: Option<u64>,
+    },
+    UpgradeNeeded {
+        request_id: u64,
+        connection_id: u64,
+        transaction_id: u64,
+        old_version: u64,
+        new_version: u64,
+        metadata: IdbDatabaseMetadata,
+    },
+    OpenSuccess {
+        request_id: u64,
+        connection_id: u64,
+        metadata: IdbDatabaseMetadata,
+    },
+    OpenError {
+        request_id: u64,
+        error: IdbWireError,
+    },
+    DeleteSuccess {
+        request_id: u64,
+        old_version: u64,
+    },
+    DeleteError {
+        request_id: u64,
+        error: IdbWireError,
+    },
+    TransactionComplete {
+        transaction_id: u64,
+    },
+    TransactionAbort {
+        transaction_id: u64,
+        error: IdbWireError,
+    },
+    ConnectionClosed {
+        connection_id: u64,
+    },
 }
 
 fn normalize_zero(value: f64) -> f64 {

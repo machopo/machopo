@@ -151,6 +151,8 @@ pub struct EventTargetImpl {
     pub(crate) xhr: Member<crate::xhr::XhrData>,
     /// An `XMLHttpRequestUpload`'s data (`xhr`).
     pub(crate) xhr_upload: Member<crate::xhr::XhrUploadData>,
+    /// An IndexedDB `EventTarget` subclass's payload (`indexed_db`).
+    pub(crate) idb: Member<crate::IdbTargetData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -204,6 +206,9 @@ const PHASE_MASK: u16 = 0b11 << PHASE_SHIFT;
 /// DOM's "initialized flag": unset only for `createEvent`'s events, until
 /// an `init*Event` (a dispatch of one is an `InvalidStateError`).
 const INITIALIZED: u16 = 1 << 11;
+/// Set during dispatch when any listener throws an uncaught exception (DOM's
+/// `legacyOutputDidListenersThrowFlag`, read by IndexedDB request dispatch).
+const LISTENERS_THREW: u16 = 1 << 12;
 
 /// `Listener::type_and_flags`: its type below, its flags above.
 const LISTENER_TYPE: u32 = (1 << names::NAME_BITS) - 1;
@@ -388,6 +393,9 @@ pub enum ObjectRef<'gc> {
     KeyframeEffect(Gc<'gc, crate::KeyframeEffectObject>),
     DocumentTimeline(Gc<'gc, crate::DocumentTimeline>),
     CustomElementRegistry(Gc<'gc, crate::CustomElementRegistry>),
+    DomStringList(Gc<'gc, crate::DomStringList>),
+    IdbKeyRange(Gc<'gc, crate::IdbKeyRange>),
+    IdbFactory(Gc<'gc, crate::IdbFactory>),
 }
 
 impl<'gc> ObjectRef<'gc> {
@@ -468,7 +476,28 @@ impl<'gc> ObjectRef<'gc> {
             Self::KeyframeEffect(object) => object.erase(),
             Self::DocumentTimeline(object) => object.erase(),
             Self::CustomElementRegistry(object) => object.erase(),
+            Self::DomStringList(object) => object.erase(),
+            Self::IdbKeyRange(object) => object.erase(),
+            Self::IdbFactory(object) => object.erase(),
         }
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::DomStringList>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::DomStringList>) -> Self {
+        Self::DomStringList(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::IdbKeyRange>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::IdbKeyRange>) -> Self {
+        Self::IdbKeyRange(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::IdbFactory>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::IdbFactory>) -> Self {
+        Self::IdbFactory(object)
     }
 }
 
@@ -995,6 +1024,9 @@ pub enum ObjectRoot {
     KeyframeEffect(Persistent<crate::KeyframeEffectObject>),
     DocumentTimeline(Persistent<crate::DocumentTimeline>),
     CustomElementRegistry(Persistent<crate::CustomElementRegistry>),
+    DomStringList(Persistent<crate::DomStringList>),
+    IdbKeyRange(Persistent<crate::IdbKeyRange>),
+    IdbFactory(Persistent<crate::IdbFactory>),
 }
 
 impl ObjectRoot {
@@ -1086,6 +1118,9 @@ impl ObjectRoot {
             Self::DocumentTimeline(root) => ObjectRef::DocumentTimeline(root.get(cx)),
             Self::StyleSheetList(root) => ObjectRef::StyleSheetList(root.get(cx)),
             Self::CustomElementRegistry(root) => ObjectRef::CustomElementRegistry(root.get(cx)),
+            Self::DomStringList(root) => ObjectRef::DomStringList(root.get(cx)),
+            Self::IdbKeyRange(root) => ObjectRef::IdbKeyRange(root.get(cx)),
+            Self::IdbFactory(root) => ObjectRef::IdbFactory(root.get(cx)),
         }
     }
 }
@@ -1121,6 +1156,21 @@ impl<'gc> Cx<'_, 'gc> {
                 wrapper: (),
             },
         )
+    }
+
+    /// Resets DOM's `legacyOutputDidListenersThrowFlag` at the start of dispatch.
+    pub fn clear_event_listeners_threw(&self, event: Gc<'gc, Event>) {
+        set_bits(&event.flags, LISTENERS_THREW, false);
+    }
+
+    /// Marks DOM's `legacyOutputDidListenersThrowFlag` after an uncaught listener exception.
+    pub fn mark_event_listeners_threw(&self, event: Gc<'gc, Event>) {
+        set_bits(&event.flags, LISTENERS_THREW, true);
+    }
+
+    /// Returns whether any listener threw an uncaught exception during the latest dispatch.
+    pub fn event_listeners_threw(&self, event: Gc<'gc, Event>) -> bool {
+        event.flags.get() & LISTENERS_THREW != 0
     }
 
     /// A new event of no type, not initialized (DOM's "create an event" of
@@ -1602,6 +1652,7 @@ impl<'gc> Cx<'_, 'gc> {
                 offscreen_canvas: None,
                 xhr: None,
                 xhr_upload: None,
+                idb: None,
                 context: None,
                 wrapper: (),
             },
@@ -2335,6 +2386,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::CustomElementRegistry(registry) => {
                 self.custom_elements_wrapper_edge(registry)
             }
+            ObjectRef::DomStringList(list) => self.dom_string_list_wrapper_edge(list),
+            ObjectRef::IdbKeyRange(range) => self.idb_key_range_wrapper_edge(range),
+            ObjectRef::IdbFactory(factory) => self.idb_factory_wrapper_edge(factory),
         }
     }
 
@@ -2515,6 +2569,15 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::CustomElementRegistry(registry) => {
                 ObjectRoot::CustomElementRegistry(Persistent::new(self.gc, registry))
             }
+            ObjectRef::DomStringList(list) => {
+                ObjectRoot::DomStringList(Persistent::new(self.gc, list))
+            }
+            ObjectRef::IdbKeyRange(range) => {
+                ObjectRoot::IdbKeyRange(Persistent::new(self.gc, range))
+            }
+            ObjectRef::IdbFactory(factory) => {
+                ObjectRoot::IdbFactory(Persistent::new(self.gc, factory))
+            }
         }
     }
 
@@ -2575,6 +2638,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or_else(|| self.abort_signal_context(target))
                 .or_else(|| self.file_reader_context(target))
                 .or_else(|| self.xhr_context(target))
+                .or_else(|| self.idb_target_context(target))
                 .or_else(|| {
                     self.wake_lock_sentinel_window(target)
                         .or_else(|| self.network_information_window(target))

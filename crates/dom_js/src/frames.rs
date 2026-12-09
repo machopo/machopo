@@ -836,6 +836,27 @@ pub(crate) fn unload_frame_document(
 /// realm's of the same origin by its token, and gone for the inspector
 /// (`ScriptHost::realms_gone`).
 pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
+    let mut forgotten = Vec::new();
+    {
+        let (state, _) = scope.state_mut();
+        state.dom.mutate(|cx| {
+            for frame in removed {
+                if let Some(window) = cx.window_of(frame.document.get(cx.gc))
+                    && let Some(scope_id) =
+                        cx.clear_execution_context_indexed_db(cx.window_context(window))
+                {
+                    forgotten.push(scope_id);
+                }
+            }
+        });
+        for scope_id in forgotten {
+            state.caches.indexed_db.scopes.remove(&scope_id);
+            state
+                .caches
+                .indexed_db
+                .send(protocol::indexed_db::IdbHostRequest::ForgetScope { scope_id });
+        }
+    }
     reset_detached_tokens(scope.scope(), removed);
     for removed in removed {
         crate::devtools::realm_destroyed(scope.scope(), &removed.engine.context);

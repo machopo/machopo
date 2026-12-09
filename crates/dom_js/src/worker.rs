@@ -117,9 +117,14 @@ impl V8WorkerEngine {
             if let Some(mut scope) = state::scope(scope) {
                 state::report(&mut scope);
             }
-            let _span = trace_event::trace_event!("RunMicrotasks");
-            let _entry = bindings::trace::enter_script();
-            scope.perform_microtask_checkpoint();
+            {
+                let _span = trace_event::trace_event!("RunMicrotasks");
+                let _entry = bindings::trace::enter_script();
+                scope.perform_microtask_checkpoint();
+            }
+            if let Some(mut scope) = state::scope(scope) {
+                crate::indexed_db::deactivate_all(scope.state_mut().0);
+            }
         });
     }
 }
@@ -476,6 +481,25 @@ impl WorkerEngine for V8WorkerEngine {
             };
             let mut host = crate::listeners::Host { scope: &mut scope };
             dom_api::xhr_did_complete(&mut host, &global, id, ok);
+            state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let exec_context = scope.state().0.dom.read(|cx| {
+                let exec = cx.worker_global_context(global.get(cx.gc));
+                Persistent::new(cx.gc, exec)
+            });
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::handle_indexed_db_event(&mut host, &exec_context, event);
             state::report(&mut scope);
         });
         self.perform_microtask_checkpoint();

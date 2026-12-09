@@ -71,6 +71,8 @@ pub struct ExecutionContext {
     /// Its active `XMLHttpRequest`s in flight (`xhr`): alive until settled
     /// (Blink's `XMLHttpRequest::HasPendingActivity`).
     pub(crate) xhrs: Member<HeapVector<crate::EventTargetImpl>>,
+    /// Lazily allocated IndexedDB factory and GC roots (`indexed_db`).
+    pub(crate) indexed_db: Member<crate::IdbContextData>,
     /// The blob reads queued (`text()`, `arrayBuffer()`, `bytes()`), by
     /// their promises' numbers, what each resolves with (`blob`); taken
     /// and put back.
@@ -120,6 +122,7 @@ impl<'gc> Cx<'_, 'gc> {
                 fetches: None,
                 workers: None,
                 xhrs: None,
+                indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,
                 performance: None,
@@ -237,6 +240,23 @@ impl<'gc> Cx<'_, 'gc> {
             return Some(self.worker_global_origin(global).clone());
         }
         self.document_origin(self.context_document(context)?)
+    }
+
+    /// Returns the browser-assigned loader id for a window execution context's
+    /// document (falling back to `origin_document` for an initial empty
+    /// `about:blank` or `about:srcdoc` child document that has none yet).
+    pub fn context_loader_id(&self, context: Gc<'gc, ExecutionContext>) -> Option<u64> {
+        let document = self.context_document(context)?;
+        if let Some(loader) = self.document_loader(document) {
+            return Some(loader.loader);
+        }
+        let origin_doc = self.origin_document(document);
+        self.document_loader(origin_doc).map(|loader| loader.loader)
+    }
+
+    /// Returns `true` when `context` belongs to a dedicated or shared worker.
+    pub fn context_is_worker(&self, context: Gc<'gc, ExecutionContext>) -> bool {
+        context.worker.get(self.gc).is_some()
     }
 
     /// `context`'s global, as an event target: what a message posted to

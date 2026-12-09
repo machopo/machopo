@@ -32,6 +32,7 @@ mod forms;
 mod geometry;
 mod history;
 mod images;
+mod indexed_db;
 mod inserted_scripts;
 mod intersection_observers;
 mod keys;

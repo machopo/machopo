@@ -7,6 +7,7 @@ use std::time::Instant;
 use base::AtomicSequenceNumber;
 use net::{NetworkContext, NetworkContextParams};
 
+use crate::indexed_db::IndexedDbHost;
 use crate::{ContentSettings, DomStorageContext, Profile, shutdown};
 
 /// Unique identifier for a [`StoragePartition`] instance, used to keep
@@ -27,6 +28,7 @@ pub struct StoragePartition {
     id: StoragePartitionId,
     network: NetworkContext,
     dom_storage: DomStorageContext,
+    indexed_db: IndexedDbHost,
     /// The router of the message pipes between its renderers.
     ports: crate::port_router::PortRouting,
     content_settings: ContentSettings,
@@ -46,6 +48,7 @@ impl StoragePartition {
                 ..network
             })?,
             dom_storage: DomStorageContext::new(profile)?,
+            indexed_db: IndexedDbHost::new(profile),
             ports: crate::port_router::PortRouting::default(),
             content_settings: ContentSettings::new(profile)?,
         })
@@ -61,6 +64,10 @@ impl StoragePartition {
 
     pub fn dom_storage(&self) -> &DomStorageContext {
         &self.dom_storage
+    }
+
+    pub fn indexed_db(&self) -> &IndexedDbHost {
+        &self.indexed_db
     }
 
     pub(crate) fn ports(&self) -> &crate::port_router::PortRouting {
@@ -91,10 +98,14 @@ impl StoragePartition {
         let deadline = start + shutdown::PROFILE_LIMIT;
         self.content_settings.close();
         self.dom_storage.close();
+        self.indexed_db.close();
         self.network.close();
         let mut late = self.network.closed_by(deadline);
         if !self.dom_storage.closed_by(deadline) {
             late.push("the localStorage database");
+        }
+        if !self.indexed_db.closed_by(deadline) {
+            late.push("the IndexedDB databases");
         }
         if !self.content_settings.closed_by(deadline) {
             late.push("the content settings database");

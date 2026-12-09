@@ -190,6 +190,7 @@ pub fn dispatch<H: ScriptHost>(
         let mut state = cx.event_state(event);
         state.dispatching = true;
         cx.set_event_state(event, state);
+        cx.clear_event_listeners_threw(event);
         cx.set_event_target(event, Some(target));
         let related = cx.event_related_target(event);
         // A target or related target in a shadow tree: DOM's path through
@@ -337,7 +338,8 @@ fn parent_of<'gc>(
             }
             None => None,
         },
-        TargetRef::Window(_) | TargetRef::EventTarget(_) | TargetRef::WorkerGlobal(_) => None,
+        TargetRef::EventTarget(target) => cx.idb_event_parent(target).map(TargetRef::EventTarget),
+        TargetRef::Window(_) | TargetRef::WorkerGlobal(_) => None,
     }
 }
 

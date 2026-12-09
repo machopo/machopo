@@ -28,6 +28,7 @@ mod exception;
 mod frames;
 mod front;
 mod handlers;
+mod indexed_db;
 mod info_front;
 mod keyframes;
 mod listeners;

@@ -1,7 +1,7 @@
 # RFC 0182：IndexedDB 核心
 
 - 開始日期：2026-12-09
-- 狀態：🚧 進行中（第 1 段，branch `0182`）
+- 狀態：🚧 進行中（第 2 段，branch `0182`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -69,10 +69,14 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
   - **連線佇列與交易排程**：每 DB 維護單一 FIFO `connection_queue`；升級或刪庫只對 `close_pending == false` 既有連線送 `VersionChange`，等全部 `ack_version_change`（或關連／`forget_renderer`）後若仍有未關閉連線則發一次 `Blocked`，全關後才啟動 `versionchange`（`old_version == 0` 且 abort 時刪檔）或刪庫（先 drop 句柄再刪檔與 `-journal`）。交易於 `begin_transaction` 建立當下按 FIFO 入列（保留 `scope`）；前段無寫入交易阻擋時連續 `readonly` 並行共享單一 SQLite `BEGIN DEFERRED` snapshot（`active_readonly_count`）；`readwrite`／`versionchange` 獨佔 `BEGIN IMMEDIATE`。
   - **CRUD／索引／游標引擎與背景服務**：提供完整 `create_object_store`/`delete_object_store`/`rename_object_store`、`create_index`（含既有記錄回填輸入）／`delete_index`/`rename_index`、`put`/`add`（含 `autoIncrement` 產生與外來數值鍵推進）／`delete`/`clear`/`get`/`get_key`/`get_all`/`get_all_keys`/`count`/`scan_store_records`（供第 4 段 renderer 索引回填讀取）、以及四方向游標（`open_cursor`/`advance`/`continue_to`/`update`/`delete`，交易結束自動釋放）；`IndexedDbContext` 封裝單一背景執行緒、預設上限 `64` 的磁碟閒置連線 LRU（絕不淘汰 in-memory DB）、`forget_renderer` 與 `closed_by` deadline shutdown。
 
-### 2. 第 2 段：IPC、連線與交易生命週期（細部設計於開工前定案）
+### 2. 第 2 段：IPC、連線與交易生命週期（決定 `2-1A`、`2-2A`、`2-3A`）
 
-- 定義 `protocol` 的 IndexedDB 請求／回應／通知 IPC 訊息，於 `StoragePartition`／`RenderProcessHost`／`render_thread`／`worker_thread` 串接 `Window`、`DedicatedWorker` 與 `SharedWorker`（opaque origin 與未授權 `StorageKey` 於 Browser 側拒絕）。
-- 新增 `DOMStringList`、`IDBVersionChangeEvent`、`IDBKeyRange`、`IDBRequest`、`IDBOpenDBRequest`、`IDBFactory`、`IDBDatabase` 與 `IDBTransaction`（含 `commit()`、`abort()`、冒泡與 `preventDefault()` 中止語意、microtask auto-commit 與 `HasPendingActivity` 保活）。
+- 於 `crates/protocol/src/indexed_db.rs` 補入第 2 段 wire 訊息型別（`IdbSource`、`IdbHostRequest`、`IdbClientEvent`、`IdbWireError`、`IdbDurability`），並於 `RendererHostMsg`／`RendererMsg` 各新增單一封裝 variant（`IndexedDb`）。
+- `StoragePartition` 持有 `IndexedDbContext`（磁碟 profile 置於 `<profile>/IndexedDB/`，in-memory 為 `None`）與 `IndexedDbRouter`（`RwLock<HashMap<ClientId, (renderer_id, Option<WorkerToken>, RendererSender)>>`），於 `StoragePartition::close()` 依 `deadline` 一併關閉等待。
+- `RenderProcessHost::IoThreadHost` 直接驗證並轉送 `RendererHostMsg::IndexedDb` 至背景執行緒（不繞經 UI thread）：wire 訊息不帶 `StorageKey`，由 `loaders` 與 `lookup_worker` 查出權威 `LoaderParams.storage_key`，並為每個 `ExecutionContext`（`Document { loader, scope_id }` 或 `Worker(WorkerToken)`）各自配發 Browser 端單調 `ClientId`（同 `scope_id` 企圖改綁不同 `loader` 視為 `BadMessage`；已移除的 `loader`/`worker` 對晚到 factory 請求回 `Abort`）。文件卸載送 `ForgetScope(scope_id)`，worker 終止於 Browser 反註冊點直接 `forget_client`，renderer 斷線一次清理其名下全部 `ClientId`。
+- Renderer 端於 `task_queue::RendererSender::send` 與跨行程接收端將 `worker: Some(worker)` 直接 `post_to_worker` 繞過主執行緒；`Window`（主執行緒）與 `DedicatedWorker`／`SharedWorker` 各自經 `GlobalHost` 收發 IndexedDB 訊息。
+- 新增 `DOMStringList`、`IDBVersionChangeEvent`、`IDBKeyRange`（含完整 JS ↔ `IdbKey` 雙向轉換與 raw UTF-16 `IdbString` 支援）、`IDBRequest`、`IDBOpenDBRequest`、`IDBFactory`（`self.indexedDB` 於 opaque origin 維持存在，`open()`／`deleteDatabase()` 同步擲 `SecurityError`，`databases()` 回傳 rejected `Promise(SecurityError)`，Browser 側仍二次強制拒絕）、`IDBDatabase` 與 `IDBTransaction`（`commit()`、`abort()`、`durability` 字串反映、事件冒泡鏈 `IDBRequest → IDBTransaction → IDBDatabase`、listener 未捕獲例外或未 `preventDefault()` 的 `error` 事件自動 abort）。
+- 於 `dom_js` 的 `perform_microtask_checkpoint()`（主執行緒與 worker 兩處）排空微任務之後呼叫 `deactivate_pending_transactions()`（派發期間以 `dispatch_depth` 保護當前交易不誤關）；GC 保活比照 `xhr` 掛載惰性 `IndexedDbState` 於 `dom::ExecutionContext`。
 
 ### 3. 第 3 段：`IDBObjectStore` CRUD 與 schema 操作（細部設計於開工前定案）
 
@@ -131,10 +135,12 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 6. **`1-2A`（單庫 SQLite schema，含 `row_id`）**：每庫固定 5 張表（`db_meta`、`object_stores`、`indexes`、`records`、`index_entries`），以單調遞增不重用的 `i64` `store_id`／`index_id` 關聯、名稱共用 `1-1A` UTF-16 保序 `BLOB`、`records` 保留整數 `row_id INTEGER PRIMARY KEY` 並搭配 `index_entries_by_record(record_row_id)`（對齊 Chromium、避免大複合 primary key 於反向索引重複複製，並預留給未來 `Blob`/`File` 外部儲存的 `blob_references` 免重建表）、`unique` 索引以 partial unique index（`WHERE is_unique = 1`）原子把關、`autoIncrement` `next_key` 存於 `object_stores` 並以單筆 SQLite `SAVEPOINT` 確保請求失敗加 `preventDefault()` 時連同索引與 `next_key` 一併回滾。不選 `1-2A` 無 `row_id` 版（未來加 `Blob` 參照需搬移 `WITHOUT ROWID` 表）、`1-2B`（動態 `CREATE TABLE` 破壞 prepared statement cache 且增加 DDL 複雜度）與 `1-2C`（無反向索引導致刪除／覆寫退化或往返 renderer 重算）。
 7. **`1-3A`（交易鎖排程與 `open`/`deleteDatabase` 佇列）**：交易於 `begin_transaction` 建立當下按 FIFO 入列（保留 `scope`）；前段無寫入交易阻擋時連續 `readonly` 並行共享單一 SQLite `BEGIN DEFERRED` snapshot（`active_readonly_count`，避免雙 `readonly` 交錯保活測試 deadlock）；因 SQLite 單庫為 single-writer，`readwrite`／`versionchange` 獨佔 `BEGIN IMMEDIATE` 且寫入排隊後採 FIFO 防飢餓；`open`／`deleteDatabase` 共用每庫 FIFO `connection_queue`，對 `close_pending == false` 既有連線發送 `VersionChange` 並等待顯式 `ack_version_change`（或關連／`forget_renderer`）後若仍有未關閉連線才發一次 `Blocked`。不選 `1-3B`（全序列連 `readonly` 都互擋會直接卡死上游雙 `readonly` 並行 WPT）與 `1-3C`（在 SQLite 上實作 per-transaction staging overlay 複雜度過高且留待後續 RFC）。
 8. **`1-4A`（`Catalog`、檔名雜湊、損毀復原與閒置 LRU）**：磁碟檔以長度前綴 `(storage_key, encoded_db_name)` 的 SHA-256 決定性命名為 `db-<hex>.sqlite`，每檔 `db_meta` 併存 `storage_key` 作為唯一真相來源，`Catalog` SQLite 僅作 `databases()` 可重建索引（缺失或被 `.corrupt` 隔離為空時掃描目錄下 `db-*.sqlite` 自動重建）；opaque `StorageKey` 拒擲 `Security`；重用 `sql::Database` 的 `.corrupt` 隔離與 `raze()`，遇到 `sql::Error::Newer` 絕不覆寫或刪檔直接回 `Unknown`；閒置磁碟連線 LRU 預設上限 `64`（可於測試注入較小上限），僅淘汰無連線／無佇列／無交易條目，絕不淘汰 in-memory DB。不選 `1-4B`（遞增序號檔名失去決定性定位且 `Catalog` 壞損即失聯）與 `1-4C`（無 `Catalog` 每次 `databases()` 掃目錄全開 SQLite）。
+9. **`2-1A`（IPC 訊息與 `RenderProcessHost` 路由）**：於 `RendererHostMsg`／`RendererMsg` 各新增 1 個封裝 variant（`IndexedDb`），由 `IoThreadHost` 直接驗證並轉送至 `StoragePartition` 的 `IndexedDbContext` 背景執行緒（不繞經 Browser UI thread），worker 回應比照 `ResourceResponse` 直接 `post_to_worker` 繞過 renderer main thread；第 2 段僅加入本段所需 wire 變體，不留未接線死協定，延續 `BigBuffer` 承載二進位欄位。不選 `2-1B`（經 UI thread 增加跳轉且不利 `SharedWorker`）與 `2-1C`（為每個 `ExecutionContext` 動態建 OS IPC 通道成本過高）。
+10. **`2-2A`（`StorageKey` 授權與 `ClientId` 清理粒度）**：wire 訊息不帶 `StorageKey`，僅帶 `IdbSource`（`Document { loader, scope_id }` 或 `Worker(WorkerToken)`），`IoThreadHost` 重用 `loaders` 與 `lookup_worker` 取得權威 `LoaderParams.storage_key`（一次覆蓋 `Window`、`DedicatedWorker`、`SharedWorker`），並為每個 `ExecutionContext` 配置 Browser 端單調 `ClientId`（同 `scope_id` 改綁 `loader` 視為 `BadMessage`；已撤銷 `loader`/`worker` 對晚到 factory 請求回 `Abort`）；opaque origin 採雙層守門（renderer 側依 WPT 同步對 `open()`／`deleteDatabase()` 擲 `SecurityError`、`databases()` 回傳 rejected `Promise`，Browser 側仍以 `serialize() == None` 強制拒絕）。不選 `2-2B`（全行程共用單一 `ClientId` 無法於單頁導覽或 `worker.terminate()` 獨立原子清理）與 `2-2C`（信任 renderer 自報 `StorageKey` 僅核對 `ProcessLock` 粒度過粗）。
+11. **`2-3A`（Microtask auto-commit 與 GC 保活掛勾點）**：在 `dom_js` 主執行緒與 worker 的 `perform_microtask_checkpoint()` 排空微任務之後呼叫 `deactivate_pending_transactions()`，事件派發期間以 `dispatch_depth` 保護外層正在派發的交易，對齊 WPT `transaction-deactivation-timing.any.js` 語意且零新增 `rusty_v8`／`elise` 改動；GC 保活比照 `xhr` 在 `dom::ExecutionContext` 掛載惰性 `IndexedDbState`（`elise` `Member` 追蹤）。不選 `2-3B`（建立交易時排入普通 FIFO microtask 會早於下一行 `Promise.then` 誤關交易）與 `2-3C`（延後至 macrotask 尾端 `after_task` 會使前一個 listener 新建的交易洩漏至下一個 listener）。
 
 ## 待決定
 
-- **第 2 段開工前**：IndexedDB IPC 訊息設計與 `RenderProcessHost` 路由（IO thread 轉送背景執行緒 vs UI thread）、`StorageKey` 授權查詢方式（含 `DedicatedWorker`/`SharedWorker`）、transaction microtask auto-commit 的事件迴圈掛勾點。
 - **第 3 段開工前**：`keyPath` 抽取／key injection 於 `dom_js` 的序列化順序（依規範 `StructuredSerializeForStorage` 與 `clone` 副本注入）。
 - **第 4 段開工前**：cursor 伺服器端狀態生命週期（交易結束自動釋放、上限與 `nextunique`/`prevunique` 掃描語意）、`IndexedDB/` WPT 納管粒度。
 

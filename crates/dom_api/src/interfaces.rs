@@ -22,14 +22,17 @@ use crate::typed::{
     FilledView, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
     FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
     FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdleRequestCallback, ImageBitmapSource, InputEventObject,
-    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
-    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
-    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
-    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
-    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
-    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
-    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    HeadersMember, Hidden, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU64,
+    IdbKeyArg, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptUtf16, IdbRequestObject,
+    IdbRequestResult, IdbStoreNames, IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject,
+    IdleRequestCallback, ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
+    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
+    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
+    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
+    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
+    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
     NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
     OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
     OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
@@ -55,7 +58,7 @@ use crate::{
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
     css_style_sheet, cssom, custom_elements, dataset, document, document_type, dom_implementation,
     effect, element, event, event_target, fetch, file_reader, focus, form_data, forms, frame,
-    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
+    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
     intersection_observer, location, markup, media_query_list, menu_list, message,
     mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
     resize_observer, response, script, scroll, select, selection, shadow_root, slot, storage, svg,
@@ -295,6 +298,7 @@ crate::declare! {
         #[front]
         attribute onerror: EventHandler, get = handlers::worker_global_handler::<{ event_type::ERROR }>, set = handlers::set_worker_global_handler::<_, { event_type::ERROR }>;
         attribute crypto: Crypto, get = crypto::worker_crypto;
+        attribute indexedDB: IDBFactory, get = indexed_db::worker_indexed_db;
         attribute location: WorkerLocation, get = worker::location;
         attribute navigator: WorkerNavigator, get = worker::navigator;
         #[replaceable]
@@ -1178,6 +1182,7 @@ crate::declare! {
         attribute sessionStorage: Option<Storage>, get = storage::session_storage;
         attribute customElements: CustomElementRegistry, get = custom_elements::registry;
         attribute crypto: Crypto, get = crypto::window_crypto;
+        attribute indexedDB: IDBFactory, get = indexed_db::window_indexed_db;
         #[front]
         method setTimeout(handler: TimerHandler, timeout?: i32, arguments?: Rest) -> i32 =
             timer::set_timeout;
@@ -5632,5 +5637,158 @@ crate::declare! {
         constructor(r#type: DomString, eventInitDict?: SubmitEventInit) =
             forms::construct_submit_event;
         attribute submitter: Option<HTMLElement>, get = forms::submit_event_submitter;
+    }
+
+    #[exposed(Window, Worker)]
+    interface DOMStringList [type = dom::DomStringList] {
+        attribute length: u32, get = indexed_db::string_list_length;
+        #[indexed]
+        method item(index: u32) -> IdbOptUtf16 = indexed_db::string_list_item;
+        method contains(string: IdbUtf16) -> bool = indexed_db::string_list_contains;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary IDBVersionChangeEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        oldVersion: f64 = 0.0,
+        newVersion: Option<NullableNumber> = None,
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBVersionChangeEvent : Event [type = IdbVersionChangeEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: IDBVersionChangeEventInit) =
+            indexed_db::construct_version_change_event;
+        attribute oldVersion: f64, get = indexed_db::version_change_old_version;
+        attribute newVersion: Option<f64>, get = indexed_db::version_change_new_version;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBKeyRange [type = dom::IdbKeyRange] {
+        attribute lower: IdbKeyRangeBound, get = indexed_db::key_range_lower;
+        attribute upper: IdbKeyRangeBound, get = indexed_db::key_range_upper;
+        attribute lowerOpen: bool, get = indexed_db::key_range_lower_open;
+        attribute upperOpen: bool, get = indexed_db::key_range_upper_open;
+        #[static_method]
+        method only(value: IdbKeyArg) -> IDBKeyRange = indexed_db::key_range_only;
+        #[static_method]
+        method lowerBound(lower: IdbKeyArg, open?: bool) -> IDBKeyRange =
+            indexed_db::key_range_lower_bound;
+        #[static_method]
+        method upperBound(upper: IdbKeyArg, open?: bool) -> IDBKeyRange =
+            indexed_db::key_range_upper_bound;
+        #[static_method]
+        method bound(
+            lower: IdbKeyArg,
+            upper: IdbKeyArg,
+            lowerOpen?: bool,
+            upperOpen?: bool
+        ) -> IDBKeyRange = indexed_db::key_range_bound;
+        method includes(key: IdbKeyArg) -> bool = indexed_db::key_range_includes;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBRequest : EventTarget [type = IdbRequestObject] {
+        attribute result: IdbRequestResult, get = indexed_db::request_result;
+        attribute error: IdbDomError, get = indexed_db::request_error;
+        attribute source: Option<EventTarget>, get = indexed_db::request_source;
+        attribute transaction: Option<IDBTransaction>, get = indexed_db::request_transaction;
+        attribute readyState: DomString, get = indexed_db::request_ready_state;
+        #[front]
+        attribute onsuccess: EventHandler,
+            get = handlers::port_handler::<{ event_type::SUCCESS }>,
+            set = handlers::set_port_handler::<_, { event_type::SUCCESS }>;
+        #[front]
+        attribute onerror: EventHandler,
+            get = handlers::port_handler::<{ event_type::ERROR }>,
+            set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBOpenDBRequest : IDBRequest [type = IdbOpenDbRequestObject] {
+        #[front]
+        attribute onblocked: EventHandler,
+            get = handlers::port_handler::<{ event_type::BLOCKED }>,
+            set = handlers::set_port_handler::<_, { event_type::BLOCKED }>;
+        #[front]
+        attribute onupgradeneeded: EventHandler,
+            get = handlers::port_handler::<{ event_type::UPGRADENEEDED }>,
+            set = handlers::set_port_handler::<_, { event_type::UPGRADENEEDED }>;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBFactory [type = dom::IdbFactory] {
+        #[front]
+        method open(name: IdbUtf16, version?: IdbEnforceRangeU64) -> IDBOpenDBRequest =
+            indexed_db::factory_open;
+        #[front]
+        method deleteDatabase(name: IdbUtf16) -> IDBOpenDBRequest =
+            indexed_db::factory_delete_database;
+        #[front]
+        method databases() -> IdbDatabasesPromise = indexed_db::factory_databases;
+        method cmp(first: IdbKeyArg, second: IdbKeyArg) -> i32 = indexed_db::factory_cmp;
+    }
+
+    dictionary IDBTransactionOptions {
+        durability: Option<String> = None,
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBDatabase : EventTarget [type = IdbDatabaseObject] {
+        attribute name: IdbUtf16, get = indexed_db::database_name;
+        attribute version: f64, get = indexed_db::database_version;
+        attribute objectStoreNames: DOMStringList, get = indexed_db::database_object_store_names;
+        #[front]
+        method transaction(
+            storeNames: IdbStoreNames,
+            mode?: OptionalString,
+            options?: IDBTransactionOptions
+        ) -> IDBTransaction = indexed_db::database_transaction;
+        #[front]
+        method close() = indexed_db::database_close;
+        #[front]
+        attribute onabort: EventHandler,
+            get = handlers::port_handler::<{ event_type::ABORT }>,
+            set = handlers::set_port_handler::<_, { event_type::ABORT }>;
+        #[front]
+        attribute onclose: EventHandler,
+            get = handlers::port_handler::<{ event_type::CLOSE }>,
+            set = handlers::set_port_handler::<_, { event_type::CLOSE }>;
+        #[front]
+        attribute onerror: EventHandler,
+            get = handlers::port_handler::<{ event_type::ERROR }>,
+            set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        #[front]
+        attribute onversionchange: EventHandler,
+            get = handlers::port_handler::<{ event_type::VERSIONCHANGE }>,
+            set = handlers::set_port_handler::<_, { event_type::VERSIONCHANGE }>;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBTransaction : EventTarget [type = IdbTransactionObject] {
+        attribute objectStoreNames: DOMStringList,
+            get = indexed_db::transaction_object_store_names;
+        attribute mode: DomString, get = indexed_db::transaction_mode;
+        attribute durability: DomString, get = indexed_db::transaction_durability;
+        attribute db: IDBDatabase, get = indexed_db::transaction_db;
+        attribute error: IdbDomError, get = indexed_db::transaction_error;
+        #[front]
+        method commit() = indexed_db::transaction_commit;
+        #[front]
+        method abort() = indexed_db::transaction_abort;
+        #[front]
+        attribute onabort: EventHandler,
+            get = handlers::port_handler::<{ event_type::ABORT }>,
+            set = handlers::set_port_handler::<_, { event_type::ABORT }>;
+        #[front]
+        attribute oncomplete: EventHandler,
+            get = handlers::port_handler::<{ event_type::COMPLETE }>,
+            set = handlers::set_port_handler::<_, { event_type::COMPLETE }>;
+        #[front]
+        attribute onerror: EventHandler,
+            get = handlers::port_handler::<{ event_type::ERROR }>,
+            set = handlers::set_port_handler::<_, { event_type::ERROR }>;
     }
 }

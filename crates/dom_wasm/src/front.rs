@@ -72,6 +72,12 @@ pub fn exception_code(name: ExceptionName) -> u32 {
         ExceptionName::InvalidModification => 25,
         ExceptionName::Timeout => 26,
         ExceptionName::Network => 27,
+        ExceptionName::Constraint => 28,
+        ExceptionName::Data => 29,
+        ExceptionName::TransactionInactive => 30,
+        ExceptionName::ReadOnly => 31,
+        ExceptionName::Version => 32,
+        ExceptionName::Unknown => 33,
     }
 }
 

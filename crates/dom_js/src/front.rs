@@ -382,6 +382,24 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         Some(Some(value.number_value(scope)?))
     }
 
+    #[cold]
+    pub(crate) fn dict_nullable_number(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<f64>>> {
+        let key = member_key(&mut self.scope, member);
+        let scope = self.scope.scope();
+        let value = dict.get(scope, key.into())?;
+        if value.is_undefined() {
+            return Some(None);
+        }
+        if value.is_null() {
+            return Some(Some(None));
+        }
+        Some(Some(Some(value.number_value(scope)?)))
+    }
+
     /// Cold: only a constructor's dictionary reads one (`KeyboardEvent`'s),
     /// and placed among the hot calls it made `appendChild` and
     /// `dispatchEvent` a third slower (the same instructions).
@@ -1463,6 +1481,72 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             wrapper.set_prototype(self.scope.scope(), prototype);
         }
         self.rv().set(wrapper.into());
+    }
+
+    #[cold]
+    pub(crate) fn idb_utf16_arg(&mut self, index: usize) -> Option<Vec<u16>> {
+        crate::indexed_db::read_utf16_string(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn idb_store_names_arg(&mut self, index: usize) -> Option<Vec<Vec<u16>>> {
+        crate::indexed_db::read_store_names(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn idb_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::EncodedIdbKey, ()>> {
+        crate::indexed_db::js_value_to_idb_key(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn idb_enforce_range_u64_arg(&mut self, index: usize) -> Option<Option<u64>> {
+        crate::indexed_db::read_enforce_range_u64(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_utf16(&mut self, units: Vec<u16>) {
+        if let Some(string) = crate::indexed_db::new_utf16_string(self.scope.scope(), &units) {
+            self.rv().set(string.into());
+        }
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_opt_utf16(&mut self, units: Option<Vec<u16>>) {
+        match units {
+            Some(units) => self.finish_idb_utf16(units),
+            None => self.rv().set_null(),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_key_range_bound(
+        &mut self,
+        range: Persistent<dom::IdbKeyRange>,
+        is_upper: bool,
+    ) {
+        let value = crate::indexed_db::key_range_bound_value(&mut self.scope, &range, is_upper);
+        self.rv().set(value);
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_request_result(&mut self, request: Persistent<dom::EventTargetImpl>) {
+        let value = crate::indexed_db::request_result_value(&mut self.scope, &request);
+        self.rv().set(value);
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_dom_error(
+        &mut self,
+        target: Persistent<dom::EventTargetImpl>,
+        name: String,
+        message: String,
+    ) {
+        let value =
+            crate::indexed_db::cached_dom_error_value(&mut self.scope, &target, &name, &message);
+        self.rv().set(value);
     }
 
     /// A new promise, its resolver kept by its number; or the one whose
@@ -3121,6 +3205,9 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::CustomElementRegistry(registry) => no_gc.wrap(cx.gc, wrapper, registry),
         ObjectRef::KeyframeEffect(effect) => no_gc.wrap(cx.gc, wrapper, effect),
         ObjectRef::DocumentTimeline(timeline) => no_gc.wrap(cx.gc, wrapper, timeline),
+        ObjectRef::DomStringList(list) => no_gc.wrap(cx.gc, wrapper, list),
+        ObjectRef::IdbKeyRange(range) => no_gc.wrap(cx.gc, wrapper, range),
+        ObjectRef::IdbFactory(factory) => no_gc.wrap(cx.gc, wrapper, factory),
     }
     no_gc.set_wrapper(cx.object_wrapper_edge(object), wrapper);
 }
@@ -3271,6 +3358,15 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> DictFront for Scoped<'a, 's, 'i, 'r, A> {
         member: dom_api::typed::MemberName,
     ) -> Option<Option<f64>> {
         Scoped::dict_number(self, dict, member)
+    }
+
+    #[cold]
+    fn dict_nullable_number(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<f64>>> {
+        Scoped::dict_nullable_number(self, dict, member)
     }
 
     /// Cold: only a constructor's dictionary reads one (`KeyboardEvent`'s),

@@ -1201,6 +1201,7 @@ impl ScriptEngine for V8Engine {
         let entry = bindings::trace::enter_script();
         self.data.isolate().perform_microtask_checkpoint();
         drop(entry);
+        crate::indexed_db::deactivate_all(self.state());
         self.notify_rejected_promises();
     }
 
@@ -2163,6 +2164,36 @@ impl ScriptEngine for V8Engine {
 
     fn set_cookie_host(&mut self, host: Box<dyn dom_api::CookieHost>) {
         self.state().cookie_host = Some(host);
+    }
+
+    fn set_indexed_db_sink(&mut self, sink: Box<dyn dom_api::IndexedDbSink>) {
+        self.state().caches.indexed_db.sink = Some(sink);
+    }
+
+    fn indexed_db_event(&mut self, scope_id: u64, event: protocol::indexed_db::IdbClientEvent) {
+        let frames = self.frames_as_made();
+        let target = self.state().dom.read(|cx| {
+            frames.iter().find_map(|(_, context, document)| {
+                let window = cx.window_of(document.get(cx.gc))?;
+                let exec = cx.window_context(window);
+                (cx.idb_scope_id(exec) == scope_id)
+                    .then(|| (context.clone(), Persistent::new(cx.gc, exec)))
+            })
+        });
+        let Some((v8_context, exec_context)) = target else {
+            return;
+        };
+        self.in_context(&v8_context, |scope| {
+            if let Some(mut scope) = state::scope(scope) {
+                dom_api::handle_indexed_db_event(
+                    &mut Host { scope: &mut scope },
+                    &exec_context,
+                    event,
+                );
+                state::report(&mut scope);
+            }
+        });
+        self.perform_microtask_checkpoint();
     }
 
     fn storage_area_changed(

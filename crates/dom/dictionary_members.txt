@@ -51,6 +51,7 @@ desynchronized
 detail
 disabled
 duplex
+durability
 duration
 e
 elapsedTime
@@ -114,8 +115,10 @@ movementY
 name
 newURL
 newValue
+newVersion
 oldURL
 oldValue
+oldVersion
 once
 origin
 passive

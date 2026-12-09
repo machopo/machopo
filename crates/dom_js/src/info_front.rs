@@ -885,7 +885,7 @@ pub(crate) struct InfoOp<'o, 's, K: InfoKind<'s> = Method> {
     other_window: Option<v8::Local<'s, v8::Object>>,
     incumbent_window: Option<v8::Local<'s, v8::Object>>,
     noted: &'o mut K::Noted,
-    caches: &'o Caches,
+    caches: &'o mut Caches,
 }
 
 impl<'s, K: InfoKind<'s>> FrontTypes for InfoFront<'s, K> {
@@ -1215,6 +1215,14 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.dict_number(dict, member))
     }
 
+    fn dict_nullable_number(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<f64>>> {
+        self.with_scoped(|scoped| scoped.dict_nullable_number(dict, member))
+    }
+
     fn dict_string(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -1294,7 +1302,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         let this = K::this(&self.info);
         let (window, other_window, incumbent_window) =
             (self.window, self.other_window, self.incumbent_window);
-        let (state, no_gc) = self.info.state();
+        let (state, no_gc) = self.info.state_mut();
         let mut op = InfoOp {
             no_gc,
             this,
@@ -1302,7 +1310,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
             other_window,
             incumbent_window,
             noted: &mut self.noted,
-            caches: &state.caches,
+            caches: &mut state.caches,
         };
         state
             .dom
@@ -1766,6 +1774,50 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
 
     fn finish_upgrading(&mut self, element: NodeRoot) {
         self.with_scoped(|scoped| scoped.finish_upgrading(element));
+    }
+
+    fn idb_utf16_arg(&mut self, index: usize) -> Option<Vec<u16>> {
+        self.with_scoped(|scoped| scoped.idb_utf16_arg(index))
+    }
+
+    fn idb_store_names_arg(&mut self, index: usize) -> Option<Vec<Vec<u16>>> {
+        self.with_scoped(|scoped| scoped.idb_store_names_arg(index))
+    }
+
+    fn idb_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::EncodedIdbKey, ()>> {
+        self.with_scoped(|scoped| scoped.idb_key_arg(index))
+    }
+
+    fn idb_enforce_range_u64_arg(&mut self, index: usize) -> Option<Option<u64>> {
+        self.with_scoped(|scoped| scoped.idb_enforce_range_u64_arg(index))
+    }
+
+    fn finish_idb_utf16(&mut self, units: Vec<u16>) {
+        self.with_scoped(|scoped| scoped.finish_idb_utf16(units));
+    }
+
+    fn finish_idb_opt_utf16(&mut self, units: Option<Vec<u16>>) {
+        self.with_scoped(|scoped| scoped.finish_idb_opt_utf16(units));
+    }
+
+    fn finish_idb_key_range_bound(&mut self, range: Persistent<dom::IdbKeyRange>, is_upper: bool) {
+        self.with_scoped(|scoped| scoped.finish_idb_key_range_bound(range, is_upper));
+    }
+
+    fn finish_idb_request_result(&mut self, request: Persistent<dom::EventTargetImpl>) {
+        self.with_scoped(|scoped| scoped.finish_idb_request_result(request));
+    }
+
+    fn finish_idb_dom_error(
+        &mut self,
+        target: Persistent<dom::EventTargetImpl>,
+        name: String,
+        message: String,
+    ) {
+        self.with_scoped(|scoped| scoped.finish_idb_dom_error(target, name, message));
     }
 
     fn finish_pending_promise(&mut self, id: u64, existing: bool) {
@@ -2629,6 +2681,22 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
 
     fn worker_global_host(&mut self) -> Option<&dyn dom_api::WorkerGlobalHost> {
         self.caches.worker_global_host.as_deref()
+    }
+
+    fn register_idb_scope<'gc>(
+        &mut self,
+        cx: &ApiCx<'_, 'gc>,
+        context: elise::Gc<'gc, dom::ExecutionContext>,
+    ) -> u64 {
+        self.caches.indexed_db.register_scope(cx, context)
+    }
+
+    fn next_idb_id(&mut self) -> u64 {
+        self.caches.indexed_db.next_id()
+    }
+
+    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+        self.caches.indexed_db.send(request);
     }
 
     #[inline(always)]

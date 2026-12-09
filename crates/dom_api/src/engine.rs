@@ -1975,6 +1975,18 @@ pub trait ScriptEngine: ParserHost {
         let _ = host;
     }
 
+    /// Registers the process-level IndexedDB request sink (an engine without
+    /// IndexedDB drops it).
+    fn set_indexed_db_sink(&mut self, sink: Box<dyn crate::IndexedDbSink>) {
+        let _ = sink;
+    }
+
+    /// Delivers an asynchronous IndexedDB reply or notification addressed to
+    /// the document scope identified by `scope_id`.
+    fn indexed_db_event(&mut self, scope_id: u64, event: protocol::indexed_db::IdbClientEvent) {
+        let _ = (scope_id, event);
+    }
+
     /// The browser's news of a change to the `localStorage` area `area`,
     /// which this engine's DOM opened (`dom`'s `storage_area_changed`):
     /// taken into the DOM's copy, `storage` events queued at its windows.
@@ -2301,6 +2313,12 @@ pub trait WorkerEngine {
     /// streaming `XMLHttpRequest` numbered `id` in this worker global.
     fn xhr_response_complete(&mut self, id: u64, ok: bool) {
         let _ = (id, ok);
+    }
+
+    /// Delivers an asynchronous IndexedDB reply or notification to this worker
+    /// global scope.
+    fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
+        let _ = event;
     }
 
     /// Runs its engine's platform tasks of `priority` that are due (V8's

@@ -31,6 +31,8 @@ url.workspace = true
 site.workspace = true
 # `localStorage`'s database (`DomStorageContext`).
 sql.workspace = true
+# IndexedDB SQLite backing store and scheduler (`IndexedDbHost`).
+indexed_db.workspace = true
 crossbeam-channel.workspace = true
 # A tab's DevTools id, which a page can't guess.
 getrandom.workspace = true

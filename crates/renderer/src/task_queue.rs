@@ -1049,6 +1049,10 @@ impl RendererSender {
             | RendererMsg::ResourceComplete {
                 worker: Some(worker),
                 ..
+            }
+            | RendererMsg::IndexedDb {
+                worker: Some(worker),
+                ..
             } => Some(*worker),
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))

@@ -596,6 +596,9 @@ pub struct RenderProcessHost {
     /// on the UI thread to forget revoked blob URLs even when no tab hosts a
     /// local root on it.
     network: NetworkContext,
+    /// IndexedDB service of the `StoragePartition` that launched this host,
+    /// used on the UI thread when `unregister_shared_worker` drops a worker.
+    indexed_db: crate::indexed_db::IndexedDbHost,
     /// What the IO thread forwards (`Forwarding` as `u8`).
     forwarding: Arc<AtomicU8>,
     /// Handle to clear the IO thread's forward callback when this host itself
@@ -1373,6 +1376,8 @@ impl RenderProcessHost {
         let network = partition.network().clone();
         let host_network = network.clone();
         let dom_storage = partition.dom_storage().clone();
+        let indexed_db = partition.indexed_db().clone();
+        let host_indexed_db = indexed_db.clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
         let forwarding = Arc::new(AtomicU8::new(Forwarding::All as u8));
@@ -1404,6 +1409,8 @@ impl RenderProcessHost {
                 renderer_id,
                 network,
                 dom_storage,
+                indexed_db,
+                idb_scopes: HashMap::new(),
                 to_renderer,
                 fonts,
                 file_access: file_access.clone(),
@@ -1556,6 +1563,7 @@ impl RenderProcessHost {
             detached,
             renderer_id,
             network: host_network,
+            indexed_db: host_indexed_db,
             forwarding,
             clear_forward,
             loaders,
@@ -1850,6 +1858,8 @@ impl RenderProcessHost {
         {
             self.forget_blob_url(Some(worker_token), 0, &url);
         }
+        self.indexed_db
+            .forget_shared_worker(self.renderer_id, token);
         cancel_worker_loads(&self.loads, worker_token);
     }
 
@@ -2590,10 +2600,21 @@ impl HeldLoad {
 /// One way in, [`on_message`](Self::on_message): whatever reads the
 /// renderer's channel (a thread's queue now, a process's pipe later) hands
 /// each message here, and the checks are the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IdbScopeKey {
+    Document(u64),
+    Worker(WorkerToken),
+}
+
 struct IoThreadHost {
     renderer_id: u64,
     network: NetworkContext,
     dom_storage: crate::dom_storage::DomStorageContext,
+    indexed_db: crate::indexed_db::IndexedDbHost,
+    /// Browser-allocated IndexedDB `ClientId` per execution context scope
+    /// (`(bound_loader, client_id)` for documents and `(0, client_id)` for
+    /// workers), enforcing loader affinity and independent unload cleanup.
+    idb_scopes: HashMap<IdbScopeKey, (u64, ::indexed_db::ClientId)>,
     to_renderer: RendererSender,
     /// What answers the renderer's questions of the system's fonts, if it
     /// was given them.
@@ -2813,6 +2834,9 @@ impl IoThreadHost {
                         },
                     });
                 }
+                if let Some((_, client)) = self.idb_scopes.remove(&IdbScopeKey::Worker(token)) {
+                    self.indexed_db.forget_client(client);
+                }
                 cancel_worker_loads(&self.loads, token);
             }
             RendererHostMsg::SharedWorkerScriptFailed { worker }
@@ -2836,6 +2860,9 @@ impl IoThreadHost {
                         },
                     });
                 }
+                self.idb_scopes.remove(&IdbScopeKey::Worker(token));
+                self.indexed_db
+                    .forget_shared_worker(self.renderer_id, worker);
                 cancel_worker_loads(&self.loads, token);
                 self.forward_on(Routed { local_root, msg });
             }
@@ -2921,7 +2948,12 @@ impl IoThreadHost {
                 self.dom_storage
                     .change(self.renderer_id, area, change, source, url);
             }
-            RendererHostMsg::ForgetStorageAreas => self.dom_storage.forget(self.renderer_id),
+            RendererHostMsg::ForgetStorageAreas => {
+                self.dom_storage.forget(self.renderer_id);
+                self.idb_scopes.clear();
+                self.indexed_db.forget_renderer(self.renderer_id);
+            }
+            RendererHostMsg::IndexedDb(request) => self.handle_indexed_db(request),
             // Script's cookies, to the network service at
             // once, in order (the frame's
             // `RestrictedCookieManager`); a bad one answered
@@ -3103,6 +3135,91 @@ impl IoThreadHost {
         }
     }
 
+    fn handle_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+        use protocol::indexed_db::{IdbHostRequest, IdbSource};
+
+        let source = match &request {
+            IdbHostRequest::ForgetScope { scope_id } => {
+                if let Some((_, client)) = self.idb_scopes.remove(&IdbScopeKey::Document(*scope_id))
+                {
+                    self.indexed_db.forget_client(client);
+                }
+                return;
+            }
+            IdbHostRequest::Databases { source, .. }
+            | IdbHostRequest::Open { source, .. }
+            | IdbHostRequest::DeleteDatabase { source, .. }
+            | IdbHostRequest::AckVersionChange { source, .. }
+            | IdbHostRequest::CloseConnection { source, .. }
+            | IdbHostRequest::BeginTransaction { source, .. }
+            | IdbHostRequest::CommitTransaction { source, .. }
+            | IdbHostRequest::AbortTransaction { source, .. } => *source,
+        };
+
+        let (scope_key, expected_loader, worker, scope_id) = match source {
+            IdbSource::Document { loader, scope_id } => {
+                (IdbScopeKey::Document(scope_id), loader, None, scope_id)
+            }
+            IdbSource::Worker(token) => (IdbScopeKey::Worker(token), 0, Some(token), 0),
+        };
+
+        let storage_key = {
+            let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+            match source {
+                IdbSource::Document { loader, .. } => {
+                    loaders.params.get(&loader).map(|p| p.storage_key.clone())
+                }
+                IdbSource::Worker(token) => lookup_worker(&loaders, &self.workers, token)
+                    .map(|w| w.params.storage_key.clone()),
+            }
+        };
+
+        let Some(storage_key) = storage_key else {
+            if let Some(WorkerToken::Shared(_)) = worker {
+                self.idb_scopes.remove(&scope_key);
+            }
+            crate::indexed_db::IndexedDbHost::abort_stale_request(
+                &request,
+                worker,
+                scope_id,
+                &self.to_renderer,
+            );
+            return;
+        };
+
+        let client = if let Some(&(bound_loader, existing)) = self.idb_scopes.get(&scope_key) {
+            if matches!(source, IdbSource::Document { .. }) && bound_loader != expected_loader {
+                (self.forward)(Err(BadMessageReason::IndexedDbLoaderMismatch));
+                return;
+            }
+            existing
+        } else {
+            let Some(fresh) = self.indexed_db.register_client(
+                self.renderer_id,
+                worker,
+                scope_id,
+                self.to_renderer.clone(),
+            ) else {
+                crate::indexed_db::IndexedDbHost::abort_stale_request(
+                    &request,
+                    worker,
+                    scope_id,
+                    &self.to_renderer,
+                );
+                return;
+            };
+            self.idb_scopes.insert(scope_key, (expected_loader, fresh));
+            fresh
+        };
+
+        self.indexed_db.dispatch(
+            client,
+            storage_key,
+            request,
+            &(worker, scope_id, &self.to_renderer),
+        );
+    }
+
     fn on_channel_closed(self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
@@ -3110,6 +3227,7 @@ impl IoThreadHost {
         }
         self.network.revoke_blob_urls_of(self.renderer_id);
         self.dom_storage.forget(self.renderer_id);
+        self.indexed_db.forget_renderer(self.renderer_id);
         self.forward_on(Routed {
             local_root: None,
             msg: RendererHostMsg::RendererGone,
@@ -3981,6 +4099,120 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn indexed_db_scope_loader_mismatch_opaque_and_stale_loader() {
+        use protocol::indexed_db::{IdbClientEvent, IdbHostRequest, IdbSource, IdbWireError};
+
+        let (mut host, forwarded, renderer) = io_thread_host();
+        let wait_event = |want_scope: u64, want_req: u64| -> IdbClientEvent {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                for (_, msg) in renderer.drain_browser_messages_for_testing() {
+                    if let RendererMsg::IndexedDb {
+                        worker: None,
+                        scope_id,
+                        event,
+                    } = msg
+                        && scope_id == want_scope
+                    {
+                        let matches_req = match &event {
+                            IdbClientEvent::DatabasesResult { request_id, .. } => {
+                                *request_id == want_req
+                            }
+                            _ => false,
+                        };
+                        if matches_req {
+                            return event;
+                        }
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for IndexedDB reply (scope={want_scope}, req={want_req})"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // Loader 1 (https://a.example) binds scope 9 and lists empty databases.
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::Databases {
+                source: IdbSource::Document {
+                    loader: 1,
+                    scope_id: 9,
+                },
+                request_id: 1,
+            },
+        )));
+        assert_eq!(
+            wait_event(9, 1),
+            IdbClientEvent::DatabasesResult {
+                request_id: 1,
+                result: Ok(Vec::new()),
+            }
+        );
+        assert!(forwarded.try_recv().is_err());
+
+        // Unknown loader 99 yields an immediate Abort reply without terminating.
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::Databases {
+                source: IdbSource::Document {
+                    loader: 99,
+                    scope_id: 11,
+                },
+                request_id: 2,
+            },
+        )));
+        assert_eq!(
+            wait_event(11, 2),
+            IdbClientEvent::DatabasesResult {
+                request_id: 2,
+                result: Err(IdbWireError::Abort),
+            }
+        );
+        assert!(forwarded.try_recv().is_err());
+
+        // Reusing scope 9 with a different loader flags a bad message.
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::Databases {
+                source: IdbSource::Document {
+                    loader: 2,
+                    scope_id: 9,
+                },
+                request_id: 3,
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::IndexedDbLoaderMismatch)
+        );
+
+        // Opaque loader 2 on a fresh scope is rejected browser-side with Security.
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::Databases {
+                source: IdbSource::Document {
+                    loader: 2,
+                    scope_id: 10,
+                },
+                request_id: 4,
+            },
+        )));
+        assert_eq!(
+            wait_event(10, 4),
+            IdbClientEvent::DatabasesResult {
+                request_id: 4,
+                result: Err(IdbWireError::Security),
+            }
+        );
+
+        // Forgetting scope 9 clears the loader binding cleanly.
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::ForgetScope { scope_id: 9 },
+        )));
+        assert!(!host.idb_scopes.contains_key(&IdbScopeKey::Document(9)));
+        host.indexed_db.close();
+    }
+
     /// An `IoThreadHost` with no renderer and no thread: what it passes
     /// on, and the renderer's end of its queue (kept, so sends reach it).
     fn io_thread_host() -> (
@@ -4009,6 +4241,8 @@ pub(crate) mod tests {
             network: NetworkContext::start(net::NetworkContextParams::default()).unwrap(),
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
+            indexed_db: crate::indexed_db::IndexedDbHost::new(&crate::Profile::in_memory()),
+            idb_scopes: HashMap::new(),
             to_renderer,
             fonts: None,
             file_access: Arc::new(AtomicBool::new(false)),

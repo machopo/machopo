@@ -5923,6 +5923,17 @@ impl dom_api::StorageHost for RendererStorageHost {
 /// read is the answer the main thread waits for, every task left queued
 /// (`[Sync] GetCookiesString`); a write is sent as the engine hands it
 /// (`SetCookieFromString`). The engine gives the document's loader.
+/// Process-level outbound IndexedDB request sink installed once per engine.
+pub(super) struct RendererIndexedDbSink {
+    pub(super) to_browser: BrowserSender,
+}
+
+impl dom_api::IndexedDbSink for RendererIndexedDbSink {
+    fn send(&self, request: protocol::indexed_db::IdbHostRequest) {
+        let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+    }
+}
+
 pub(super) struct RendererCookieHost {
     pub(super) to_browser: BrowserSender,
     pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,

@@ -188,6 +188,8 @@ pub(crate) struct Caches {
     /// operation reads. None till the host gives one.
     pub(crate) worker_host: Option<Box<dyn dom_api::WorkerHost>>,
     pub(crate) worker_global_host: Option<Box<dyn dom_api::WorkerGlobalHost>>,
+    /// Boxed IndexedDB outbound sink, monotonic ids, and active scope roots.
+    pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
 }
 
 impl bindings::EmbedderHeapState for State {
@@ -287,6 +289,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 fresh_strings: Cell::new(0),
                 worker_host: None,
                 worker_global_host: None,
+                indexed_db: Box::new(crate::indexed_db::IdbState::default()),
             },
             templates: (0..slots).map(|_| None).collect(),
             secure_members: (0..slots).map(|_| None).collect(),

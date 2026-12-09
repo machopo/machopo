@@ -620,6 +620,48 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn idb_worker_token(&mut self) -> Option<protocol::WorkerToken> {
+        self.scope
+            .state()
+            .0
+            .caches
+            .worker_global_host
+            .as_deref()
+            .and_then(dom_api::WorkerGlobalHost::worker_token)
+    }
+
+    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+        let state = self.scope.state().0;
+        if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
+            worker_host.send_indexed_db(request);
+        } else {
+            state.caches.indexed_db.send(request);
+        }
+    }
+
+    fn forget_idb_scope(&mut self, scope_id: u64) {
+        self.scope
+            .state_mut()
+            .0
+            .caches
+            .indexed_db
+            .scopes
+            .remove(&scope_id);
+    }
+
+    fn resolve_idb_databases_promise(
+        &mut self,
+        promise_id: u64,
+        result: Result<
+            Vec<protocol::indexed_db::IdbDatabaseInfo>,
+            protocol::indexed_db::IdbWireError,
+        >,
+    ) {
+        in_script(self.scope, |scope| {
+            crate::indexed_db::resolve_databases_promise(scope, promise_id, result);
+        });
+    }
+
     fn pending_input(&mut self, include_continuous: bool) -> Vec<dom_api::PendingInput> {
         pending_input(self.scope, include_continuous)
     }
@@ -777,9 +819,12 @@ fn in_script<'s, R>(
 /// are script.
 fn perform_microtask_checkpoint(scope: &mut Scope<'_, '_, '_>) {
     let _span = trace_event::trace_event!("RunMicrotasks");
-    let _entry = bindings::trace::enter_script();
-    crate::state::report(scope);
-    scope.scope().perform_microtask_checkpoint();
+    {
+        let _entry = bindings::trace::enter_script();
+        crate::state::report(scope);
+        scope.scope().perform_microtask_checkpoint();
+    }
+    crate::indexed_db::deactivate_all(scope.state_mut().0);
 }
 
 /// DOM's "notify mutation observers" for one observer: its callback
@@ -1050,11 +1095,11 @@ pub(crate) fn call_listener(
     // "call a user object's operation" cleans up inside "inner invoke", as
     // Blink's `V8ScriptRunner::CallFunction` runs them). Not if script
     // dispatched it (`entry` false: script is on the stack, no checkpoint).
-    if entry {
+    let threw = if entry {
         run_callback(scope, |scope| match handler {
             Some(handler) => call_handler(scope, event, callback, this, argument, handler),
             None => call_callback(scope, callback, this, argument),
-        });
+        })
     } else {
         // Script is on the stack: a call nested in it, never the outermost.
         let _call = trace_event::trace_event!("v8.callFunction");
@@ -1062,6 +1107,12 @@ pub(crate) fn call_listener(
             Some(handler) => call_handler(scope, event, callback, this, argument, handler),
             None => call_callback(scope, callback, this, argument),
         }
+    };
+    if threw {
+        let (state, _) = scope.state();
+        state
+            .dom
+            .read(|cx| cx.mark_event_listeners_threw(event.get(cx.gc)));
     }
     if let Some(current) = current {
         leave_current_event(scope, current);
@@ -1121,9 +1172,9 @@ fn call_callback<'s>(
     callback: v8::Local<'s, v8::Object>,
     this: v8::Local<'s, v8::Object>,
     argument: v8::Local<'s, v8::Object>,
-) {
+) -> bool {
     if stopped(scope.scope()) {
-        return;
+        return false;
     }
     v8::tc_scope!(let scope, scope.scope());
     let result = match v8::Local::<v8::Function>::try_from(callback) {
@@ -1148,7 +1199,9 @@ fn call_callback<'s>(
         // The callback's realm's global (WebIDL's "invoke a callback
         // function" reports in it).
         report_caught(scope, ReportAt::RealmOf(callback));
+        return true;
     }
+    false
 }
 
 /// A traversal's filter called with `node` (DOM's "filter", its call of
@@ -1238,14 +1291,14 @@ fn call_handler<'s>(
     this: v8::Local<'s, v8::Object>,
     argument: v8::Local<'s, v8::Object>,
     handler: HandlerCall<'s>,
-) {
+) -> bool {
     if stopped(scope.scope()) {
-        return;
+        return false;
     }
     let Ok(function) = v8::Local::<v8::Function>::try_from(callback) else {
-        return;
+        return false;
     };
-    let cancels = {
+    let (cancels, threw) = {
         let v8_scope = scope.scope();
         let (arguments, cancel_on): (Vec<v8::Local<'_, v8::Value>>, bool) = match handler {
             HandlerCall::Event => (vec![argument.into()], false),
@@ -1269,15 +1322,16 @@ fn call_handler<'s>(
         v8::tc_scope!(let tc, v8_scope);
         match function.call(tc, this.into(), &arguments) {
             Some(returned) => {
-                if cancel_on {
+                let cancel = if cancel_on {
                     returned.is_true()
                 } else {
                     returned.is_false()
-                }
+                };
+                (cancel, false)
             }
             None => {
                 report_caught(tc, ReportAt::RealmOf(callback));
-                false
+                (false, true)
             }
         }
     };
@@ -1287,6 +1341,7 @@ fn call_handler<'s>(
             .dom
             .read(|cx| dom_api::cancel_event(&ApiCx::new(cx), event.get(cx.gc)));
     }
+    threw
 }
 
 /// An animation frame callback called with the frame's time, `this`

@@ -59,6 +59,7 @@ mod css_style;
 mod css_style_sheet;
 mod cssom;
 mod custom_elements;
+mod indexed_db;
 /// The document parser's host, which `ScriptEngine` is.
 pub use ::html::parser::ParserHost;
 pub use custom_elements::{
@@ -214,6 +215,11 @@ pub use history::{
 pub use idle::run_idle_callback;
 pub use image::{
     react_to_environment_changes, run_image_updates, send_image_fetches, send_image_fetches_for,
+};
+pub use indexed_db::{
+    IndexedDbSink, deactivate_context as deactivate_indexed_db_context,
+    deactivate_pending_transactions as deactivate_indexed_db_transactions,
+    handle_event as handle_indexed_db_event,
 };
 pub use input::{
     EventHandler, KeyInput, KeyResult, MouseAction, MouseButton, MouseInput, WheelInput,

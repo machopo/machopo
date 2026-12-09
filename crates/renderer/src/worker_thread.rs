@@ -1259,6 +1259,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     fn port_waker(&self) -> Option<dom::PortWaker> {
         Some(self.scheduler.worker_port_waker(self.token))
     }
+
+    fn worker_token(&self) -> Option<protocol::WorkerToken> {
+        Some(self.token)
+    }
+
+    fn send_indexed_db(&self, request: protocol::indexed_db::IdbHostRequest) {
+        let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+    }
 }
 
 /// The browser's user agent string and whether automation controls it
@@ -2056,6 +2064,9 @@ fn run_worker_loop(
                         request_id,
                         worker: Some(worker_token),
                     });
+                }
+                RendererMsg::IndexedDb { event, .. } => {
+                    engine.indexed_db_event(event);
                 }
                 // An answer to a load it no longer waits for.
                 _ => {}

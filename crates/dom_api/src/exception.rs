@@ -125,6 +125,12 @@ pub enum ExceptionName {
     InvalidModification,
     Timeout,
     Network,
+    Constraint,
+    Data,
+    TransactionInactive,
+    ReadOnly,
+    Version,
+    Unknown,
 }
 
 impl ExceptionName {
@@ -154,6 +160,12 @@ impl ExceptionName {
             Self::InvalidModification => "InvalidModificationError",
             Self::Timeout => "TimeoutError",
             Self::Network => "NetworkError",
+            Self::Constraint => "ConstraintError",
+            Self::Data => "DataError",
+            Self::TransactionInactive => "TransactionInactiveError",
+            Self::ReadOnly => "ReadOnlyError",
+            Self::Version => "VersionError",
+            Self::Unknown => "UnknownError",
         }
     }
 
