@@ -79,6 +79,10 @@ struct TxState {
     scope: BTreeSet<i64>,
     queued_ops: VecDeque<QueuedOp>,
     cursors: HashMap<CursorId, CursorState>,
+    /// Set to `Some(store_id)` after `ScanStoreRecords` returns records inside
+    /// a `versionchange` transaction so queued operations and commit wait for
+    /// the renderer's matching `PopulateIndex` reply.
+    awaiting_backfill: Option<i64>,
     commit_requested: bool,
     abort_requested: Option<IdbError>,
 }
@@ -518,6 +522,7 @@ impl IndexedDbEngine {
             scope: scope_set,
             queued_ops: VecDeque::new(),
             cursors: HashMap::new(),
+            awaiting_backfill: None,
             commit_requested: false,
             abort_requested: None,
         });
@@ -558,7 +563,7 @@ impl IndexedDbEngine {
             );
             return;
         }
-        let Some(slot) = self.dbs.get_mut(&db_key) else {
+        if !self.dbs.contains_key(&db_key) {
             emit(
                 out,
                 client,
@@ -569,21 +574,80 @@ impl IndexedDbEngine {
                 },
             );
             return;
+        }
+        enum BackfillReply {
+            NotApplicable(TxOp),
+            Populated,
+            Abort(IdbError),
+            Corrupt(String),
+        }
+
+        let backfill_reply = if let Some(slot) = self.dbs.get_mut(&db_key)
+            && let DbSlot {
+                store: Some(store),
+                active_tx: ActiveTx::Write(tx),
+                ..
+            } = slot
+            && tx.transaction_id == transaction_id
+            && tx.abort_requested.is_none()
+            && let TxOp::PopulateIndex { store_id, .. } = &op
+            && tx.awaiting_backfill == Some(*store_id)
+        {
+            tx.awaiting_backfill = None;
+            match store.execute_op(op, &mut tx.cursors) {
+                Ok(_) => BackfillReply::Populated,
+                Err(StoreError::Idb(err)) => BackfillReply::Abort(err),
+                Err(StoreError::Corrupt(msg)) => BackfillReply::Corrupt(msg),
+            }
+        } else {
+            BackfillReply::NotApplicable(op)
         };
-        if let Some(tx) = find_tx_mut(slot, transaction_id) {
-            if tx.commit_requested || tx.abort_requested.is_some() {
-                emit(
-                    out,
-                    client,
-                    IdbEvent::OpResult {
-                        transaction_id,
-                        request_id,
-                        result: Err(IdbError::TransactionInactive),
-                    },
-                );
+
+        match backfill_reply {
+            BackfillReply::Populated => {
+                if request_id.0 != 0 {
+                    emit(
+                        out,
+                        client,
+                        IdbEvent::OpResult {
+                            transaction_id,
+                            request_id,
+                            result: Ok(crate::TxOpResult::Unit),
+                        },
+                    );
+                }
+                self.pump_db(&db_key, out);
                 return;
             }
-            tx.queued_ops.push_back(QueuedOp { request_id, op });
+            BackfillReply::Abort(err) => {
+                self.finish_write_abort(&db_key, err, out);
+                self.pump_db(&db_key, out);
+                return;
+            }
+            BackfillReply::Corrupt(msg) => {
+                self.handle_runtime_corruption(&db_key, msg, out);
+                self.pump_db(&db_key, out);
+                return;
+            }
+            BackfillReply::NotApplicable(op) => {
+                if let Some(slot) = self.dbs.get_mut(&db_key)
+                    && let Some(tx) = find_tx_mut(slot, transaction_id)
+                {
+                    if tx.commit_requested || tx.abort_requested.is_some() {
+                        emit(
+                            out,
+                            client,
+                            IdbEvent::OpResult {
+                                transaction_id,
+                                request_id,
+                                result: Err(IdbError::TransactionInactive),
+                            },
+                        );
+                        return;
+                    }
+                    tx.queued_ops.push_back(QueuedOp { request_id, op });
+                }
+            }
         }
         self.pump_db(&db_key, out);
     }
@@ -1027,21 +1091,34 @@ impl IndexedDbEngine {
                 Finish::Abort(err)
             } else {
                 let mut outcome = Finish::Continue;
-                while let Some(queued) = tx.queued_ops.pop_front() {
+                while tx.awaiting_backfill.is_none()
+                    && let Some(queued) = tx.queued_ops.pop_front()
+                {
                     progressed = true;
+                    let scan_store_id = matches!(tx.mode, IdbTransactionMode::VersionChange)
+                        .then_some(&queued.op)
+                        .and_then(|op| match op {
+                            TxOp::ScanStoreRecords { store_id } => Some(*store_id),
+                            _ => None,
+                        });
                     match authorize_op(tx.mode, &tx.scope, &queued.op)
                         .map_err(StoreError::Idb)
                         .and_then(|()| store.execute_op(queued.op, &mut tx.cursors))
                     {
-                        Ok(result) => emit(
-                            out,
-                            tx.client,
-                            IdbEvent::OpResult {
-                                transaction_id: tx.transaction_id,
-                                request_id: queued.request_id,
-                                result: Ok(result),
-                            },
-                        ),
+                        Ok(result) => {
+                            if let Some(store_id) = scan_store_id {
+                                tx.awaiting_backfill = Some(store_id);
+                            }
+                            emit(
+                                out,
+                                tx.client,
+                                IdbEvent::OpResult {
+                                    transaction_id: tx.transaction_id,
+                                    request_id: queued.request_id,
+                                    result: Ok(result),
+                                },
+                            );
+                        }
                         Err(StoreError::Idb(err)) => emit(
                             out,
                             tx.client,
@@ -1057,7 +1134,10 @@ impl IndexedDbEngine {
                         }
                     }
                 }
-                if matches!(outcome, Finish::Continue) && tx.commit_requested {
+                if matches!(outcome, Finish::Continue)
+                    && tx.awaiting_backfill.is_none()
+                    && tx.commit_requested
+                {
                     outcome = Finish::Commit;
                 }
                 outcome
@@ -1704,6 +1784,7 @@ impl IndexedDbEngine {
             scope: BTreeSet::new(),
             queued_ops: VecDeque::new(),
             cursors: HashMap::new(),
+            awaiting_backfill: None,
             commit_requested: false,
             abort_requested: None,
         }));

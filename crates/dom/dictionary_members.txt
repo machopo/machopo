@@ -114,6 +114,7 @@ modifierSymbol
 modifierSymbolLock
 movementX
 movementY
+multiEntry
 name
 newURL
 newValue
@@ -159,6 +160,7 @@ timeout
 top
 total
 type
+unique
 url
 view
 w

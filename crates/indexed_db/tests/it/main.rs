@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 
 use indexed_db::{
     ClientId, ConnectionId, CursorEntry, CursorId, DEFAULT_MAX_IDLE_DBS, IdbError, IdbEvent,
-    IndexBackfillEntry, IndexKeys, IndexedDbContext, IndexedDbEngine, QuerySource, RecordEntry,
-    RecordInput, RequestId, TargetedEvent, TransactionId, TxOp, TxOpResult,
+    IndexBackfillEntry, IndexKeys, IndexedDbContext, IndexedDbEngine, MAX_CURSORS_PER_TRANSACTION,
+    QuerySource, RecordEntry, RecordInput, RequestId, TargetedEvent, TransactionId, TxOp,
+    TxOpResult,
 };
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbKey, IdbKeyPath,
-    IdbKeyRange, IdbString, IdbTransactionMode, MAX_DB_VERSION, MAX_IPC_PAYLOAD_BYTES,
-    MAX_KEY_GENERATOR_VALUE,
+    IdbKeyRange, IdbString, IdbTransactionMode, IdbWireIndexKey, IdbWireIndexKeys, MAX_DB_VERSION,
+    MAX_IPC_PAYLOAD_BYTES, MAX_KEY_GENERATOR_VALUE,
 };
 use site::StorageKey;
 use url::Url;
@@ -369,6 +370,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     54,
                     TxOp::CreateIndex {
                         store_id: first_id,
+                        index_id: 1,
                         name: s("bad-multi"),
                         key_path: IdbKeyPath::Sequence(vec![s("a"), s("b")]),
                         unique: false,
@@ -1202,6 +1204,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                     5,
                     TxOp::CreateIndex {
                         store_id,
+                        index_id: 1,
                         name: s("email"),
                         key_path: IdbKeyPath::Single(s("email")),
                         unique: true,
@@ -1228,6 +1231,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 6,
                 TxOp::CreateIndex {
                     store_id,
+                    index_id: 1,
                     name: s("email"),
                     key_path: IdbKeyPath::Single(s("email")),
                     unique: true,
@@ -1256,6 +1260,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 7,
                 TxOp::CreateIndex {
                     store_id,
+                    index_id: 2,
                     name: s("tags_old"),
                     key_path: IdbKeyPath::Single(s("tags")),
                     unique: false,
@@ -1323,9 +1328,9 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: Some(k_num(2.0)),
                     value: b"bob-corrupted".to_vec(),
-                    index_keys: vec![IndexKeys {
+                    index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
-                        keys: vec![k_str("a@example.test")],
+                        keys: vec![IdbWireIndexKey::Exact(k_str("a@example.test"))],
                     }],
                     no_overwrite: false,
                 },
@@ -1362,9 +1367,9 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: None,
                     value: b"dup".to_vec(),
-                    index_keys: vec![IndexKeys {
+                    index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
-                        keys: vec![k_str("a@example.test")],
+                        keys: vec![IdbWireIndexKey::Exact(k_str("a@example.test"))],
                     }],
                     no_overwrite: false,
                 },
@@ -1385,9 +1390,12 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: None,
                     value: b"carol".to_vec(),
-                    index_keys: vec![IndexKeys {
+                    index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
-                        keys: vec![k_str("c@example.test"), k_str("c@example.test")],
+                        keys: vec![
+                            IdbWireIndexKey::Exact(k_str("c@example.test")),
+                            IdbWireIndexKey::Exact(k_str("c@example.test")),
+                        ],
                     }],
                     no_overwrite: false,
                 },
@@ -1556,6 +1564,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
                 3,
                 TxOp::CreateIndex {
                     store_id,
+                    index_id: 1,
                     name: s("by_group"),
                     key_path: IdbKeyPath::Single(s("g")),
                     unique: false,
@@ -1581,9 +1590,9 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
                         record: RecordInput {
                             key: Some(k_num(pk)),
                             value: format!("{group}-{pk}").into_bytes(),
-                            index_keys: vec![IndexKeys {
+                            index_keys: vec![IdbWireIndexKeys {
                                 index_id: idx_id,
-                                keys: vec![k_str(group)],
+                                keys: vec![IdbWireIndexKey::Exact(k_str(group))],
                             }],
                             no_overwrite: false,
                         },
@@ -2665,4 +2674,404 @@ fn context_background_thread_roundtrip_and_shutdown() {
     }
     ctx.close();
     assert!(ctx.closed_by(Instant::now() + Duration::from_secs(5)));
+}
+
+#[test]
+fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
+    let mut engine = IndexedDbEngine::new(None, DEFAULT_MAX_IDLE_DBS);
+    let sk = origin_key("https://stage4.example");
+    let client = ClientId(1);
+    let mut events = Vec::new();
+
+    engine.open_database(client, RequestId(1), &sk, s("s4"), Some(1), &mut events);
+    let IdbEvent::UpgradeNeeded {
+        connection_id: conn,
+        transaction_id: tx,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected UpgradeNeeded");
+    };
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        2,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("items"),
+            key_path: Some(IdbKeyPath::Single(s("id"))),
+            auto_increment: true,
+        },
+    )
+    .unwrap();
+    // Create and delete index_id = 1, then verify stale index_id = 1 is rejected.
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        3,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 1,
+            name: s("temp"),
+            key_path: IdbKeyPath::Single(s("id")),
+            unique: false,
+            multi_entry: false,
+            backfill: vec![],
+        },
+    )
+    .unwrap();
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        4,
+        TxOp::DeleteIndex {
+            store_id: 1,
+            index_id: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            5,
+            TxOp::CreateIndex {
+                store_id: 1,
+                index_id: 1,
+                name: s("stale"),
+                key_path: IdbKeyPath::Single(s("id")),
+                unique: false,
+                multi_entry: false,
+                backfill: vec![],
+            },
+        ),
+        Err(IdbError::Data)
+    );
+    // Single and compound generated primary-key placeholders.
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        6,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 2,
+            name: s("by_id"),
+            key_path: IdbKeyPath::Single(s("id")),
+            unique: true,
+            multi_entry: false,
+            backfill: vec![],
+        },
+    )
+    .unwrap();
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        7,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 3,
+            name: s("by_id_tag"),
+            key_path: IdbKeyPath::Sequence(vec![s("id"), s("tag")]),
+            unique: false,
+            multi_entry: false,
+            backfill: vec![],
+        },
+    )
+    .unwrap();
+    let pk1 = run_op(
+        &mut engine,
+        client,
+        tx,
+        8,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: None,
+                value: b"row1".to_vec(),
+                index_keys: vec![
+                    IdbWireIndexKeys {
+                        index_id: 2,
+                        keys: vec![IdbWireIndexKey::GeneratedPrimaryKey],
+                    },
+                    IdbWireIndexKeys {
+                        index_id: 3,
+                        keys: vec![IdbWireIndexKey::Array(vec![
+                            IdbWireIndexKey::GeneratedPrimaryKey,
+                            IdbWireIndexKey::Exact(k_str("alpha")),
+                        ])],
+                    },
+                ],
+                no_overwrite: false,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(pk1, TxOpResult::Key(k_num(1.0)));
+    // Placeholder accompanied by an explicit key must be rejected with DataError.
+    assert_eq!(
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            9,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(99.0)),
+                    value: b"bad".to_vec(),
+                    index_keys: vec![IdbWireIndexKeys {
+                        index_id: 2,
+                        keys: vec![IdbWireIndexKey::GeneratedPrimaryKey],
+                    }],
+                    no_overwrite: false,
+                },
+            },
+        ),
+        Err(IdbError::Data)
+    );
+    assert_eq!(
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            10,
+            TxOp::GetKey {
+                source: QuerySource::Index {
+                    store_id: 1,
+                    index_id: 2,
+                },
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+        ),
+        Ok(TxOpResult::OptionalKey(Some(k_num(1.0))))
+    );
+    let compound = IdbKey::Array(vec![IdbKey::Number(1.0), IdbKey::from_utf8("alpha")])
+        .encode()
+        .unwrap();
+    assert_eq!(
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            11,
+            TxOp::GetKey {
+                source: QuerySource::Index {
+                    store_id: 1,
+                    index_id: 3,
+                },
+                range: IdbKeyRange::only(compound),
+            },
+        ),
+        Ok(TxOpResult::OptionalKey(Some(k_num(1.0))))
+    );
+
+    // Backfill barrier pauses subsequent ops and commit until PopulateIndex arrives.
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        12,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 4,
+            name: s("by_tag"),
+            key_path: IdbKeyPath::Single(s("tag")),
+            unique: false,
+            multi_entry: false,
+            backfill: vec![],
+        },
+    )
+    .unwrap();
+    let scanned = run_op(
+        &mut engine,
+        client,
+        tx,
+        13,
+        TxOp::ScanStoreRecords { store_id: 1 },
+    )
+    .unwrap();
+    assert_eq!(
+        scanned,
+        TxOpResult::Records(vec![RecordEntry {
+            key: k_num(1.0),
+            value: b"row1".to_vec(),
+        }])
+    );
+    events.clear();
+    engine.submit_op(
+        client,
+        tx,
+        RequestId(14),
+        TxOp::GetKey {
+            source: QuerySource::Index {
+                store_id: 1,
+                index_id: 4,
+            },
+            range: IdbKeyRange::only(k_str("alpha")),
+        },
+        &mut events,
+    );
+    engine.commit_transaction(client, tx, &mut events);
+    assert!(
+        events.is_empty(),
+        "ops and commit must stay paused behind the backfill barrier, got {events:?}"
+    );
+    engine.submit_op(
+        client,
+        tx,
+        RequestId(0),
+        TxOp::PopulateIndex {
+            store_id: 1,
+            index_id: 4,
+            entries: vec![IndexBackfillEntry {
+                primary_key: k_num(1.0),
+                keys: vec![k_str("alpha")],
+            }],
+        },
+        &mut events,
+    );
+    assert_eq!(
+        events[0].event,
+        IdbEvent::OpResult {
+            transaction_id: tx,
+            request_id: RequestId(14),
+            result: Ok(TxOpResult::OptionalKey(Some(k_num(1.0)))),
+        }
+    );
+    assert_eq!(
+        events[1].event,
+        IdbEvent::TransactionComplete { transaction_id: tx }
+    );
+    assert!(matches!(events[2].event, IdbEvent::OpenSuccess { .. }));
+
+    // Cursor cap rejects opening more than MAX_CURSORS_PER_TRANSACTION active cursors.
+    events.clear();
+    let rtx = TransactionId(1);
+    engine.begin_transaction(
+        client,
+        conn,
+        rtx,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    for i in 0..MAX_CURSORS_PER_TRANSACTION {
+        let res = run_op(
+            &mut engine,
+            client,
+            rtx,
+            100 + i as u64,
+            TxOp::OpenCursor {
+                cursor_id: CursorId(1 + i as u64),
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::unbounded(),
+                direction: IdbCursorDirection::Next,
+                key_only: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(res, TxOpResult::Cursor(Some(_))));
+    }
+    let overflow = run_op(
+        &mut engine,
+        client,
+        rtx,
+        9_999,
+        TxOp::OpenCursor {
+            cursor_id: CursorId(9_999),
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::unbounded(),
+            direction: IdbCursorDirection::Next,
+            key_only: true,
+        },
+    );
+    assert!(matches!(overflow, Err(IdbError::Unknown(_))));
+
+    // Unique violation during barrier-tracked PopulateIndex aborts the upgrade tx.
+    events.clear();
+    engine.commit_transaction(client, rtx, &mut events);
+    engine.close_connection(client, conn, &mut events);
+    events.clear();
+    engine.open_database(client, RequestId(50), &sk, s("s4"), Some(2), &mut events);
+    let IdbEvent::UpgradeNeeded {
+        transaction_id: tx2,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected UpgradeNeeded v2");
+    };
+    run_op(
+        &mut engine,
+        client,
+        tx2,
+        51,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: None,
+                value: b"row2".to_vec(),
+                index_keys: vec![],
+                no_overwrite: false,
+            },
+        },
+    )
+    .unwrap();
+    run_op(
+        &mut engine,
+        client,
+        tx2,
+        52,
+        TxOp::CreateIndex {
+            store_id: 1,
+            index_id: 5,
+            name: s("uniq_dup"),
+            key_path: IdbKeyPath::Single(s("tag")),
+            unique: true,
+            multi_entry: false,
+            backfill: vec![],
+        },
+    )
+    .unwrap();
+    run_op(
+        &mut engine,
+        client,
+        tx2,
+        53,
+        TxOp::ScanStoreRecords { store_id: 1 },
+    )
+    .unwrap();
+    events.clear();
+    engine.submit_op(
+        client,
+        tx2,
+        RequestId(0),
+        TxOp::PopulateIndex {
+            store_id: 1,
+            index_id: 5,
+            entries: vec![
+                IndexBackfillEntry {
+                    primary_key: k_num(1.0),
+                    keys: vec![k_str("dup")],
+                },
+                IndexBackfillEntry {
+                    primary_key: k_num(2.0),
+                    keys: vec![k_str("dup")],
+                },
+            ],
+        },
+        &mut events,
+    );
+    assert_eq!(
+        events[0].event,
+        IdbEvent::TransactionAbort {
+            transaction_id: tx2,
+            error: IdbError::Constraint,
+        }
+    );
 }

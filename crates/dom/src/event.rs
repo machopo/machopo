@@ -397,6 +397,8 @@ pub enum ObjectRef<'gc> {
     IdbKeyRange(Gc<'gc, crate::IdbKeyRange>),
     IdbFactory(Gc<'gc, crate::IdbFactory>),
     IdbObjectStore(Gc<'gc, crate::IdbObjectStore>),
+    IdbIndex(Gc<'gc, crate::IdbIndex>),
+    IdbCursor(Gc<'gc, crate::IdbCursor>),
 }
 
 impl<'gc> ObjectRef<'gc> {
@@ -481,6 +483,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::IdbKeyRange(object) => object.erase(),
             Self::IdbFactory(object) => object.erase(),
             Self::IdbObjectStore(object) => object.erase(),
+            Self::IdbIndex(object) => object.erase(),
+            Self::IdbCursor(object) => object.erase(),
         }
     }
 }
@@ -506,6 +510,18 @@ impl<'gc> From<Gc<'gc, crate::IdbFactory>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::IdbObjectStore>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::IdbObjectStore>) -> Self {
         Self::IdbObjectStore(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::IdbIndex>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::IdbIndex>) -> Self {
+        Self::IdbIndex(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::IdbCursor>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::IdbCursor>) -> Self {
+        Self::IdbCursor(object)
     }
 }
 
@@ -1036,6 +1052,8 @@ pub enum ObjectRoot {
     IdbKeyRange(Persistent<crate::IdbKeyRange>),
     IdbFactory(Persistent<crate::IdbFactory>),
     IdbObjectStore(Persistent<crate::IdbObjectStore>),
+    IdbIndex(Persistent<crate::IdbIndex>),
+    IdbCursor(Persistent<crate::IdbCursor>),
 }
 
 impl ObjectRoot {
@@ -1131,6 +1149,8 @@ impl ObjectRoot {
             Self::IdbKeyRange(root) => ObjectRef::IdbKeyRange(root.get(cx)),
             Self::IdbFactory(root) => ObjectRef::IdbFactory(root.get(cx)),
             Self::IdbObjectStore(root) => ObjectRef::IdbObjectStore(root.get(cx)),
+            Self::IdbIndex(root) => ObjectRef::IdbIndex(root.get(cx)),
+            Self::IdbCursor(root) => ObjectRef::IdbCursor(root.get(cx)),
         }
     }
 }
@@ -2400,6 +2420,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::IdbKeyRange(range) => self.idb_key_range_wrapper_edge(range),
             ObjectRef::IdbFactory(factory) => self.idb_factory_wrapper_edge(factory),
             ObjectRef::IdbObjectStore(store) => self.idb_object_store_wrapper_edge(store),
+            ObjectRef::IdbIndex(index) => self.idb_index_wrapper_edge(index),
+            ObjectRef::IdbCursor(cursor) => self.idb_cursor_wrapper_edge(cursor),
         }
     }
 
@@ -2592,6 +2614,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::IdbObjectStore(store) => {
                 ObjectRoot::IdbObjectStore(Persistent::new(self.gc, store))
             }
+            ObjectRef::IdbIndex(index) => ObjectRoot::IdbIndex(Persistent::new(self.gc, index)),
+            ObjectRef::IdbCursor(cursor) => ObjectRoot::IdbCursor(Persistent::new(self.gc, cursor)),
         }
     }
 

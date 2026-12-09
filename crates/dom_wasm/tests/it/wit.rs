@@ -295,6 +295,9 @@ fn a_guest_gets_the_plain_members() {
             "IDBDatabase",
             "IDBTransaction",
             "IDBObjectStore",
+            "IDBIndex",
+            "IDBCursor",
+            "IDBCursorWithValue",
         ]
     );
     for interface in interfaces {

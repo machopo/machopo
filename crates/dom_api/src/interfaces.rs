@@ -22,9 +22,11 @@ use crate::typed::{
     FilledView, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
     FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
     FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32,
-    IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound,
-    IdbOpenDbRequestObject, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg,
+    HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource,
+    IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject,
+    IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg,
+    IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg,
+    IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg,
     IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
     IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
     InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
@@ -5838,5 +5840,89 @@ crate::declare! {
             indexed_db::object_store_get_all_keys;
         #[front]
         method count(query?: IdbOptQueryArg) -> IDBRequest = indexed_db::object_store_count;
+        #[front]
+        method createIndex(
+            name: IdbUtf16,
+            keyPath: IdbReqKeyPathArg,
+            options?: IDBIndexParameters
+        ) -> IDBIndex = indexed_db::object_store_create_index;
+        #[front]
+        method deleteIndex(name: IdbUtf16) = indexed_db::object_store_delete_index;
+        method index(name: IdbUtf16) -> IDBIndex = indexed_db::object_store_index;
+        #[front]
+        method openCursor(
+            query?: IdbOptQueryArg,
+            direction?: OptionalString
+        ) -> IDBRequest = indexed_db::object_store_open_cursor;
+        #[front]
+        method openKeyCursor(
+            query?: IdbOptQueryArg,
+            direction?: OptionalString
+        ) -> IDBRequest = indexed_db::object_store_open_key_cursor;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary IDBIndexParameters {
+        unique: bool = false,
+        multiEntry: bool = false,
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBIndex [type = dom::IdbIndex] {
+        #[front]
+        attribute name: IdbUtf16,
+            get = indexed_db::index_name,
+            set = indexed_db::index_set_name;
+        attribute objectStore: IDBObjectStore, get = indexed_db::index_object_store;
+        attribute keyPath: IdbKeyPathRet, get = indexed_db::index_key_path;
+        attribute multiEntry: bool, get = indexed_db::index_multi_entry;
+        attribute unique: bool, get = indexed_db::index_unique;
+        #[front]
+        method get(query: IdbQueryArg) -> IDBRequest = indexed_db::index_get;
+        #[front]
+        method getKey(query: IdbQueryArg) -> IDBRequest = indexed_db::index_get_key;
+        #[front]
+        method getAll(query?: IdbOptQueryArg, count?: IdbEnforceRangeU32) -> IDBRequest =
+            indexed_db::index_get_all;
+        #[front]
+        method getAllKeys(query?: IdbOptQueryArg, count?: IdbEnforceRangeU32) -> IDBRequest =
+            indexed_db::index_get_all_keys;
+        #[front]
+        method count(query?: IdbOptQueryArg) -> IDBRequest = indexed_db::index_count;
+        #[front]
+        method openCursor(
+            query?: IdbOptQueryArg,
+            direction?: OptionalString
+        ) -> IDBRequest = indexed_db::index_open_cursor;
+        #[front]
+        method openKeyCursor(
+            query?: IdbOptQueryArg,
+            direction?: OptionalString
+        ) -> IDBRequest = indexed_db::index_open_key_cursor;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBCursor [type = dom::IdbCursor] {
+        attribute source: IdbCursorSource, get = indexed_db::cursor_source;
+        attribute direction: DomString, get = indexed_db::cursor_direction;
+        attribute key: IdbCursorKey, get = indexed_db::cursor_key;
+        attribute primaryKey: IdbCursorPrimaryKey, get = indexed_db::cursor_primary_key;
+        attribute request: IDBRequest, get = indexed_db::cursor_request;
+        #[front]
+        method advance(count: IdbReqEnforceRangeU32) = indexed_db::cursor_advance;
+        #[front]
+        method r#continue(key?: IdbOptKeyArg) = indexed_db::cursor_continue;
+        #[front]
+        method continuePrimaryKey(key: IdbKeyArg, primaryKey: IdbKeyArg) =
+            indexed_db::cursor_continue_primary_key;
+        #[front]
+        method update(value: IdbCursorUpdateInput) -> IDBRequest = indexed_db::cursor_update;
+        #[front]
+        method delete() -> IDBRequest = indexed_db::cursor_delete;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBCursorWithValue : IDBCursor [type = IdbCursorWithValueObject] {
+        attribute value: IdbCursorValue, get = indexed_db::cursor_value;
     }
 }

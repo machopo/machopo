@@ -1823,12 +1823,41 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.idb_put_input_arg(value_index, key_index))
     }
 
-    fn finish_idb_key_path(&mut self, store: Persistent<dom::IdbObjectStore>) {
-        self.with_scoped(|scoped| scoped.finish_idb_key_path(store));
+    fn idb_required_key_path_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<protocol::indexed_db::IdbKeyPath> {
+        self.with_scoped(|scoped| scoped.idb_required_key_path_arg(index))
     }
 
-    fn finish_idb_request_source(&mut self, store: Persistent<dom::IdbObjectStore>) {
-        self.with_scoped(|scoped| scoped.finish_idb_request_source(store));
+    fn idb_opt_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Option<Result<protocol::indexed_db::EncodedIdbKey, ()>>> {
+        self.with_scoped(|scoped| scoped.idb_opt_key_arg(index))
+    }
+
+    fn idb_cursor_update_input_arg(
+        &mut self,
+        value_index: usize,
+    ) -> Option<Result<dom_api::IdbPreparedCursorUpdate, dom_api::IdbPutFailure>> {
+        self.with_scoped(|scoped| scoped.idb_cursor_update_input_arg(value_index))
+    }
+
+    fn finish_idb_key_path(&mut self, owner: dom_api::IdbKeyPathOwner) {
+        self.with_scoped(|scoped| scoped.finish_idb_key_path(owner));
+    }
+
+    fn finish_idb_source_object(&mut self, source: dom_api::IdbSourceObject) {
+        self.with_scoped(|scoped| scoped.finish_idb_source_object(source));
+    }
+
+    fn finish_idb_cursor_field(
+        &mut self,
+        cursor: Persistent<dom::IdbCursor>,
+        field: dom_api::IdbCursorField,
+    ) {
+        self.with_scoped(|scoped| scoped.finish_idb_cursor_field(cursor, field));
     }
 
     fn finish_idb_utf16(&mut self, units: Vec<u16>) {

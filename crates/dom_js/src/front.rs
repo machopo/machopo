@@ -1549,14 +1549,50 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     }
 
     #[cold]
-    pub(crate) fn finish_idb_key_path(&mut self, store: Persistent<dom::IdbObjectStore>) {
-        let value = crate::indexed_db::object_store_key_path_value(&mut self.scope, &store);
+    pub(crate) fn idb_required_key_path_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<protocol::indexed_db::IdbKeyPath> {
+        crate::indexed_db::read_required_idb_key_path(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn idb_opt_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Option<Result<protocol::indexed_db::EncodedIdbKey, ()>>> {
+        crate::indexed_db::read_opt_idb_key(self.scope.scope(), arg(self.args, index))
+    }
+
+    #[cold]
+    pub(crate) fn idb_cursor_update_input_arg(
+        &mut self,
+        value_index: usize,
+    ) -> Option<Result<dom_api::IdbPreparedCursorUpdate, dom_api::IdbPutFailure>> {
+        let this_obj = self.args.this();
+        let value = arg(self.args, value_index);
+        crate::indexed_db::prepare_cursor_update_input(&mut self.scope, this_obj, value)
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_key_path(&mut self, owner: dom_api::IdbKeyPathOwner) {
+        let value = crate::indexed_db::key_path_value(&mut self.scope, &owner);
         self.rv().set(value);
     }
 
     #[cold]
-    pub(crate) fn finish_idb_request_source(&mut self, store: Persistent<dom::IdbObjectStore>) {
-        let value = crate::indexed_db::request_source_value(&mut self.scope, &store);
+    pub(crate) fn finish_idb_source_object(&mut self, source: dom_api::IdbSourceObject) {
+        let value = crate::indexed_db::source_object_value(&mut self.scope, &source);
+        self.rv().set(value);
+    }
+
+    #[cold]
+    pub(crate) fn finish_idb_cursor_field(
+        &mut self,
+        cursor: Persistent<dom::IdbCursor>,
+        field: dom_api::IdbCursorField,
+    ) {
+        let value = crate::indexed_db::cursor_field_value(&mut self.scope, &cursor, field);
         self.rv().set(value);
     }
 
@@ -3263,6 +3299,8 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::IdbKeyRange(range) => no_gc.wrap(cx.gc, wrapper, range),
         ObjectRef::IdbFactory(factory) => no_gc.wrap(cx.gc, wrapper, factory),
         ObjectRef::IdbObjectStore(store) => no_gc.wrap(cx.gc, wrapper, store),
+        ObjectRef::IdbIndex(index) => no_gc.wrap(cx.gc, wrapper, index),
+        ObjectRef::IdbCursor(cursor) => no_gc.wrap(cx.gc, wrapper, cursor),
     }
     no_gc.set_wrapper(cx.object_wrapper_edge(object), wrapper);
 }

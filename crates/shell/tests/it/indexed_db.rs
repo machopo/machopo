@@ -1240,3 +1240,617 @@ fn object_store_rejects_unclonable_value_with_data_clone_error() {
         "PASS"
     );
 }
+
+#[test]
+fn index_lifecycle_identity_rename_and_abort_revert() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              let v1Checks = false;
+              const db1 = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-lifecycle', 1);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.result.createObjectStore('books', { keyPath: 'id' });
+                    assertThrows('SyntaxError', () => s.createIndex('bad', '123bad'), 'invalid keyPath');
+                    assertThrows(
+                      'InvalidAccessError',
+                      () => s.createIndex('badMulti', ['a', 'b'], { multiEntry: true }),
+                      'multiEntry sequence rejected'
+                    );
+                    const byTitle = s.createIndex('title', 'title', { unique: true });
+                    assert(byTitle instanceof IDBIndex, 'instanceof IDBIndex');
+                    assert(byTitle.name === 'title', 'index name');
+                    assert(byTitle.objectStore === s, 'index objectStore identity');
+                    assert(byTitle.unique === true && byTitle.multiEntry === false, 'index flags');
+                    assert(s.index('title') === byTitle, 'per-store index identity');
+                    assertThrows('ConstraintError', () => s.createIndex('title', 'other'), 'dup index name');
+
+                    const compound = s.createIndex('comp', ['author', 'year']);
+                    assert(Array.isArray(compound.keyPath), 'sequence keyPath is Array');
+                    assert(compound.keyPath === compound.keyPath, 'sequence keyPath identity cached');
+                    assert(compound.keyPath.join(',') === 'author,year', 'sequence keyPath contents');
+
+                    const nullKp = s.createIndex('nullish', null);
+                    assert(nullKp.keyPath === 'null', 'null keyPath coerces to "null"');
+                    s.deleteIndex('nullish');
+                    assertThrows('InvalidStateError', () => nullKp.get('x'), 'deleted index query');
+                    assertThrows('NotFoundError', () => s.index('nullish'), 'deleted index lookup');
+
+                    const recreated = s.createIndex('nullish', 'other');
+                    assert(recreated !== nullKp, 'recreated index gets distinct handle');
+                    s.deleteIndex('nullish');
+
+                    // UTF-16 sorting (U+D834 U+DD1E sorts before U+FFFD).
+                    const high = s.createIndex('\uFFFD', 'a');
+                    const astral = s.createIndex('\u{1D11E}', 'b');
+                    assert(
+                      Array.from({ length: s.indexNames.length }, (_, i) => s.indexNames.item(i)).join('|') ===
+                        'comp|title|\u{1D11E}|\uFFFD',
+                      'indexNames UTF-16 sorted'
+                    );
+                    s.deleteIndex(high.name);
+                    s.deleteIndex(astral.name);
+
+                    // Self-rename is a no-op; colliding rename throws ConstraintError.
+                    byTitle.name = 'title';
+                    assertThrows('ConstraintError', () => byTitle.name = 'comp', 'rename collision');
+                    v1Checks = true;
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              assert(v1Checks, 'v1 upgrade checks completed');
+
+              const rtx = db1.transaction('books', 'readonly');
+              const rs = rtx.objectStore('books');
+              const rIdx = rs.index('title');
+              assert(rs.index('title') === rIdx, 'readonly index identity');
+              assertThrows('InvalidStateError', () => rIdx.name = 'x', 'rename outside upgrade');
+              assertThrows('InvalidStateError', () => rs.createIndex('x', 'x'), 'create outside upgrade');
+              assertThrows('InvalidStateError', () => rs.deleteIndex('title'), 'delete outside upgrade');
+              await new Promise((resolve, reject) => {
+                rtx.oncomplete = resolve;
+                rtx.onabort = () => reject(new Error('unexpected readonly abort'));
+              });
+              assertThrows('InvalidStateError', () => rs.index('title'), 'index() after tx finished');
+              db1.close();
+
+              // Aborting v2 upgrade reverts pre-existing index name synchronously while
+              // preserving the last assigned name on newly created upgrade indexes.
+              let abortSyncChecked = false;
+              await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-lifecycle', 2);
+                req.onupgradeneeded = () => {
+                  try {
+                    const tx = req.transaction;
+                    const s = tx.objectStore('books');
+                    const existing = s.index('title');
+                    existing.name = 'title_v2';
+                    assert(existing.name === 'title_v2', 'renamed existing index');
+                    const deletedExisting = s.index('comp');
+                    s.deleteIndex('comp');
+                    const created = s.createIndex('temp', 'temp');
+                    created.name = 'temp_renamed';
+                    tx.abort();
+                    assert(existing.name === 'title', 'existing index name reverted synchronously, got ' + existing.name);
+                    assert(deletedExisting.name === 'comp', 'deleted existing index kept original name');
+                    assert(created.name === 'temp_renamed', 'created index kept last name, got ' + created.name);
+                    assert(
+                      s.indexNames.length === 2 && s.indexNames[0] === 'comp' && s.indexNames[1] === 'title',
+                      'store.indexNames reverted synchronously'
+                    );
+                    abortSyncChecked = true;
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onerror = () => resolve();
+                req.onsuccess = () => reject(new Error('expected aborted v2 open'));
+              });
+              assert(abortSyncChecked, 'abort sync revert checks completed');
+
+              const dbCheck = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-lifecycle');
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const checkStore = dbCheck.transaction('books', 'readonly').objectStore('books');
+              assert(
+                dbCheck.version === 1 &&
+                  checkStore.indexNames.length === 2 &&
+                  checkStore.indexNames.contains('title') &&
+                  checkStore.indexNames.contains('comp'),
+                'v1 schema intact after abort'
+              );
+              dbCheck.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn index_queries_unique_multientry_compound_and_generated_key() {
+    assert_eq!(
+        report(
+            r#"
+            const reqP = req => new Promise((resolve, reject) => {
+              req.onsuccess = () => resolve(req.result);
+              req.onerror = () => reject(req.error);
+            });
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-queries', 1);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.result.createObjectStore('items', { keyPath: 'id', autoIncrement: true });
+                    s.createIndex('by_email', 'email', { unique: true });
+                    s.createIndex('by_tag', 'tags', { multiEntry: true, unique: true });
+                    s.createIndex('by_dept_rank', ['dept', 'rank']);
+                    s.createIndex('by_id', 'id', { unique: true });
+                    s.createIndex('by_id_tag', ['id', 'label']);
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              const tx = db.transaction('items', 'readwrite');
+              const s = tx.objectStore('items');
+              const sparse = ['rust', , null, {}, NaN, 'rust', 'db'];
+              const k1 = await reqP(s.add({ email: 'a@test', tags: sparse, dept: 'eng', rank: 1, label: 'first' }));
+              assert(k1 === 1, 'k1 is 1');
+              // Missing or invalid index values are silently skipped (no error thrown).
+              const k2 = await reqP(s.add({ email: {}, tags: 'solo', dept: 'eng', label: 'second' }));
+              assert(k2 === 2, 'k2 is 2');
+
+              // Duplicate unique email with preventDefault keeps transaction alive.
+              await new Promise((resolve, reject) => {
+                const dup = s.add({ email: 'a@test', tags: ['other'], dept: 'ops', rank: 2, label: 'dup' });
+                dup.onerror = e => {
+                  try {
+                    assert(dup.error.name === 'ConstraintError', 'expected ConstraintError');
+                    e.preventDefault();
+                    resolve();
+                  } catch (err) {
+                    reject(err);
+                  }
+                };
+                dup.onsuccess = () => reject(new Error('dup email succeeded'));
+              });
+
+              const byEmail = s.index('by_email');
+              const getReq = byEmail.get('a@test');
+              assert(getReq.source === byEmail, 'IDBRequest.source is IDBIndex');
+              const rec1 = await reqP(getReq);
+              assert(rec1.id === 1 && rec1.label === 'first', 'index.get lazily injects generated id');
+
+              const byTag = s.index('by_tag');
+              assert(await reqP(byTag.count()) === 3, 'multiEntry deduped and skipped invalid entries');
+              assert(await reqP(byTag.getKey('rust')) === 1, 'multiEntry lookup rust');
+              assert(await reqP(byTag.getKey('db')) === 1, 'multiEntry lookup db');
+              assert(await reqP(byTag.getKey('solo')) === 2, 'multiEntry non-array scalar indexed');
+
+              const byDeptRank = s.index('by_dept_rank');
+              assert(await reqP(byDeptRank.count()) === 1, 'incomplete compound index skipped');
+              assert(await reqP(byDeptRank.getKey(['eng', 1])) === 1, 'compound index lookup');
+
+              // Generated autoIncrement inline key placeholders (single and compound).
+              const byId = s.index('by_id');
+              assert(await reqP(byId.getKey(1)) === 1, 'single generated-key index entry');
+              const allById = await reqP(byId.getAll(IDBKeyRange.only(2)));
+              assert(allById.length === 1 && allById[0].id === 2, 'index.getAll lazily injects id');
+              const byIdTag = s.index('by_id_tag');
+              assert(await reqP(byIdTag.getKey([1, 'first'])) === 1, 'compound generated-key index entry 1');
+              assert(await reqP(byIdTag.getKey([2, 'second'])) === 2, 'compound generated-key index entry 2');
+              assert((await reqP(byId.getAllKeys())).join(',') === '1,2', 'getAllKeys in order');
+              assert((await reqP(byId.getAllKeys(null, 1))).join(',') === '1', 'getAllKeys count limit');
+
+              await new Promise((resolve, reject) => {
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(new Error('unexpected abort: ' + (tx.error && tx.error.name)));
+              });
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn index_backfill_ordering_preexisting_records_and_unique_abort() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              let sameUpgradeFound = null;
+              const db1 = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-backfill', 1);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.result.createObjectStore('users', { keyPath: 'id', autoIncrement: true });
+                    s.add({ name: 'alice', group: 'same' });
+                    s.add({ name: 'bob', group: 'same' });
+                    const byName = s.createIndex('by_name', 'name', { unique: true });
+                    const r = byName.get('bob');
+                    r.onsuccess = () => { sameUpgradeFound = r.result; };
+                    r.onerror = () => reject(r.error);
+                    // Create and immediately delete an index after writes must not wedge the barrier.
+                    s.createIndex('ephemeral', 'name');
+                    s.deleteIndex('ephemeral');
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              assert(
+                sameUpgradeFound && sameUpgradeFound.id === 2 && sameUpgradeFound.name === 'bob',
+                'same-upgrade createIndex backfilled before queued index.get'
+              );
+              db1.close();
+
+              // Pre-existing v1 records backfilled in v2 even when tx.commit() is called explicitly.
+              const db2 = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-backfill', 2);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.transaction.objectStore('users');
+                    s.createIndex('by_id_copy', 'id', { unique: true });
+                    req.transaction.commit();
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const byIdCopy = db2.transaction('users', 'readonly').objectStore('users').index('by_id_copy');
+              const got2 = await new Promise((resolve, reject) => {
+                const r = byIdCopy.get(2);
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(got2 && got2.id === 2 && got2.name === 'bob', 'v2 backfilled generated inline key');
+              db2.close();
+
+              // Conflicting unique backfill in v3 aborts upgrade transaction with ConstraintError.
+              let v3TxErr = null;
+              await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-backfill', 3);
+                req.onupgradeneeded = () => {
+                  try {
+                    const tx = req.transaction;
+                    const s = tx.objectStore('users');
+                    s.createIndex('by_group_uniq', 'group', { unique: true });
+                    tx.onabort = () => {
+                      v3TxErr = tx.error ? tx.error.name : 'null';
+                    };
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onerror = () => resolve();
+                req.onsuccess = () => reject(new Error('expected v3 ConstraintError abort'));
+              });
+              assert(v3TxErr === 'ConstraintError', 'unique backfill aborted with ConstraintError, got ' + v3TxErr);
+
+              const dbAfter = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('idx-backfill');
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              assert(dbAfter.version === 2, 'version stayed 2 after failed unique backfill');
+              dbAfter.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn cursor_store_and_index_directions_advance_and_continue() {
+    assert_eq!(
+        report(
+            r#"
+            const collect = (source, method, range, direction) => new Promise((resolve, reject) => {
+              const req = source[method](range, direction);
+              const out = [];
+              let firstCursor = null;
+              req.onsuccess = () => {
+                try {
+                  const cursor = req.result;
+                  if (cursor === null) {
+                    resolve(out);
+                    return;
+                  }
+                  assert(cursor !== undefined, 'exhausted cursor must be null, never undefined');
+                  if (firstCursor === null) {
+                    firstCursor = cursor;
+                  } else {
+                    assert(cursor === firstCursor, 'same cursor wrapper reused across iterations');
+                  }
+                  assert(cursor.source === source, 'cursor.source matches');
+                  assert(cursor.request === req, 'cursor.request matches');
+                  assert(cursor.direction === (direction || 'next'), 'cursor.direction matches');
+                  if (method === 'openKeyCursor') {
+                    assert(cursor instanceof IDBCursor && !(cursor instanceof IDBCursorWithValue), 'key cursor class');
+                    assert(cursor.value === undefined, 'key cursor has no value');
+                    out.push(cursor.key + ':' + cursor.primaryKey);
+                  } else {
+                    assert(cursor instanceof IDBCursorWithValue, 'value cursor class');
+                    out.push(cursor.key + ':' + cursor.primaryKey + '=' + cursor.value.label);
+                  }
+                  const savedKey = cursor.key;
+                  cursor.continue();
+                  assert(cursor.key === savedKey, 'cursor.key stays cached right after continue()');
+                  assertThrows('InvalidStateError', () => cursor.continue(), 'double continue rejected');
+                } catch (e) {
+                  reject(e);
+                }
+              };
+              req.onerror = () => reject(req.error);
+            });
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('cursor-nav', 1);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.result.createObjectStore('rows', { keyPath: 'id' });
+                    s.createIndex('by_g', 'g');
+                    s.add({ id: 1, g: 'a', label: 'a1' });
+                    s.add({ id: 2, g: 'a', label: 'a2' });
+                    s.add({ id: 3, g: 'b', label: 'b3' });
+                    s.add({ id: 4, g: 'b', label: 'b4' });
+                    s.add({ id: 5, g: 'c', label: 'c5' });
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              const tx = db.transaction('rows', 'readonly');
+              const s = tx.objectStore('rows');
+              const idx = s.index('by_g');
+              assertThrows('TypeError', () => s.openCursor(null, 'sideways'), 'invalid direction');
+
+              assert((await collect(s, 'openCursor', null, 'next')).join(',') === '1:1=a1,2:2=a2,3:3=b3,4:4=b4,5:5=c5', 'store next');
+              assert((await collect(s, 'openKeyCursor', null, 'prev')).join(',') === '5:5,4:4,3:3,2:2,1:1', 'store key prev');
+              assert((await collect(idx, 'openCursor', null, 'next')).join(',') === 'a:1=a1,a:2=a2,b:3=b3,b:4=b4,c:5=c5', 'index next');
+              assert((await collect(idx, 'openCursor', null, 'nextunique')).join(',') === 'a:1=a1,b:3=b3,c:5=c5', 'index nextunique');
+              assert((await collect(idx, 'openCursor', null, 'prev')).join(',') === 'c:5=c5,b:4=b4,b:3=b3,a:2=a2,a:1=a1', 'index prev');
+              assert((await collect(idx, 'openCursor', null, 'prevunique')).join(',') === 'c:5=c5,b:3=b3,a:1=a1', 'index prevunique picks smallest pk');
+              assert((await collect(s, 'openCursor', IDBKeyRange.only(999), 'next')).length === 0, 'empty range yields null');
+
+              // Empty result explicitly checks strict null.
+              const emptyVal = await new Promise((resolve, reject) => {
+                const r = s.openCursor(IDBKeyRange.only(999));
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(emptyVal === null, 'empty openCursor result is strictly null');
+
+              // advance(), continue(key), continue(null), and continuePrimaryKey().
+              const stepped = await new Promise((resolve, reject) => {
+                const seen = [];
+                const r = s.openCursor();
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    if (!c) { resolve(seen); return; }
+                    seen.push(c.key);
+                    if (seen.length === 1) {
+                      assertThrows('TypeError', () => c.advance(0), 'advance(0) TypeError');
+                      assertThrows('TypeError', () => c.advance(-1), 'advance(-1) TypeError');
+                      assertThrows('TypeError', () => c.advance(NaN), 'advance(NaN) TypeError');
+                      assertThrows('DataError', () => c.continue(null), 'continue(null) DataError');
+                      assertThrows('DataError', () => c.continue(1), 'continue(current) DataError');
+                      assertThrows('InvalidAccessError', () => c.continuePrimaryKey(2, 2), 'object store continuePrimaryKey');
+                      c.advance(2);
+                    } else if (c.key === 3) {
+                      c.continue(5);
+                    } else {
+                      c.continue();
+                    }
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+              assert(stepped.join(',') === '1,3,5', 'advance + continue(key): ' + stepped.join(','));
+
+              // continuePrimaryKey on index next & rejected on nextunique.
+              await new Promise((resolve, reject) => {
+                const r = idx.openCursor(null, 'nextunique');
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    assertThrows('InvalidAccessError', () => c.continuePrimaryKey('b', 3), 'nextunique continuePrimaryKey');
+                    resolve();
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+              const cpk = await new Promise((resolve, reject) => {
+                const seen = [];
+                const r = idx.openCursor(null, 'next');
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    if (!c) { resolve(seen); return; }
+                    seen.push(c.key + ':' + c.primaryKey);
+                    if (seen.length === 1) {
+                      assertThrows('DataError', () => c.continuePrimaryKey('a', 1), 'cpk same position');
+                      c.continuePrimaryKey('b', 4);
+                    } else {
+                      c.continue();
+                    }
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+              assert(cpk.join(',') === 'a:1,b:4,c:5', 'continuePrimaryKey next: ' + cpk.join(','));
+
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn cursor_update_delete_live_visibility_and_key_injection() {
+    assert_eq!(
+        report(
+            r#"
+            const reqP = req => new Promise((resolve, reject) => {
+              req.onsuccess = () => resolve(req.result);
+              req.onerror = () => reject(req.error);
+            });
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('cursor-mut', 1);
+                req.onupgradeneeded = () => {
+                  try {
+                    const s = req.result.createObjectStore('items', { keyPath: 'id', autoIncrement: true });
+                    s.createIndex('by_tag', 'tag');
+                    s.add({ tag: 'one' });
+                    s.add({ tag: 'two' });
+                    s.add({ tag: 'three' });
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              // Readonly checks happen before serializing value getters.
+              const rtx = db.transaction('items', 'readonly');
+              let getterRan = false;
+              await new Promise((resolve, reject) => {
+                const r = rtx.objectStore('items').openCursor();
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    assertThrows(
+                      'ReadOnlyError',
+                      () => c.update({ get id() { getterRan = true; return 1; } }),
+                      'readonly update before serialize'
+                    );
+                    assertThrows('ReadOnlyError', () => c.delete(), 'readonly delete');
+                    resolve();
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+              assert(!getterRan, 'getter must not execute on readonly cursor.update');
+
+              // Key cursor rejects update() and delete() with InvalidStateError.
+              const rw = db.transaction('items', 'readwrite');
+              const s = rw.objectStore('items');
+              await new Promise((resolve, reject) => {
+                const r = s.openKeyCursor();
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    assertThrows('InvalidStateError', () => c.update({ id: 1, tag: 'x' }), 'key cursor update');
+                    assertThrows('InvalidStateError', () => c.delete(), 'key cursor delete');
+                    resolve();
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+
+              // Read-time key injection, inline key mismatch, update index re-keying,
+              // delete, and live visibility of put/delete ahead of cursor position.
+              const visited = [];
+              await new Promise((resolve, reject) => {
+                const r = s.openCursor();
+                r.onsuccess = () => {
+                  try {
+                    const c = r.result;
+                    if (!c) { resolve(); return; }
+                    const val = c.value;
+                    visited.push(val.id + ':' + val.tag);
+                    if (val.id === 1) {
+                      assertThrows('DataError', () => c.update({ id: 99, tag: 'mismatch' }), 'inline key mismatch');
+                      assertThrows('DataError', () => c.update({ tag: 'missing-id' }), 'missing inline key');
+                      const updReq = c.update({ id: 1, tag: 'one-updated' });
+                      assert(updReq.source === c, 'update request.source is cursor');
+                      s.delete(2);
+                      s.add({ id: 4, tag: 'four-live' });
+                    } else if (val.id === 3) {
+                      const delReq = c.delete();
+                      assert(delReq.source === c, 'delete request.source is cursor');
+                    }
+                    c.continue();
+                    assertThrows('InvalidStateError', () => c.update({ id: val.id, tag: 'late' }), 'update after continue');
+                    assertThrows('InvalidStateError', () => c.delete(), 'delete after continue');
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                r.onerror = () => reject(r.error);
+              });
+              assert(visited.join(',') === '1:one,3:three,4:four-live', 'live visibility: ' + visited.join(','));
+
+              const byTag = s.index('by_tag');
+              assert(await reqP(byTag.getKey('one')) === undefined, 'old index key removed by update');
+              assert(await reqP(byTag.getKey('one-updated')) === 1, 'new index key written by update');
+              assert(await reqP(byTag.getKey('three')) === undefined, 'index key removed by cursor.delete');
+              assert(await reqP(s.count()) === 2, 'two records remain (1 and 4)');
+
+              await new Promise((resolve, reject) => {
+                rw.oncomplete = resolve;
+                rw.onabort = () => reject(new Error('unexpected rw abort'));
+              });
+
+              // Explicit commit() with an in-flight uncanceled ConstraintError still aborts.
+              const cTx = db.transaction('items', 'readwrite');
+              const cStore = cTx.objectStore('items');
+              cStore.put({ id: 50, tag: 'rolled-back' });
+              cStore.add({ id: 1, tag: 'conflict' });
+              cTx.commit();
+              const cErr = await new Promise((resolve, reject) => {
+                cTx.onabort = () => resolve(cTx.error ? cTx.error.name : 'null');
+                cTx.oncomplete = () => reject(new Error('explicit commit with uncanceled error completed'));
+              });
+              assert(cErr === 'ConstraintError', 'explicit commit aborted with ConstraintError, got ' + cErr);
+              assert(await reqP(db.transaction('items', 'readonly').objectStore('items').get(50)) === undefined, 'rolled-back write absent');
+
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}

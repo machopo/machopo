@@ -316,6 +316,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "IDBDatabase",
             "IDBTransaction",
             "IDBObjectStore",
+            "IDBIndex",
+            "IDBCursor",
+            "IDBCursorWithValue",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -489,6 +492,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "IDBDatabase"
                 | "IDBTransaction"
                 | "IDBObjectStore"
+                | "IDBIndex"
+                | "IDBCursor"
+                | "IDBCursorWithValue"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);
@@ -529,8 +535,11 @@ fn interfaces_are_exposed_in_their_globals() {
             "FileReader",
             "FormData",
             "Headers",
+            "IDBCursor",
+            "IDBCursorWithValue",
             "IDBDatabase",
             "IDBFactory",
+            "IDBIndex",
             "IDBKeyRange",
             "IDBObjectStore",
             "IDBOpenDBRequest",

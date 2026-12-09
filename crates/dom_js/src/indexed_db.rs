@@ -4,19 +4,23 @@
 //! materialization, `IDBFactory.databases()` promise resolution, and
 //! end-of-microtask-checkpoint transaction deactivation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dom::{
-    EventTargetImpl, ExecutionContext, IdbKeyRange, IdbObjectStore, IdbRequestResultKind,
-    IdbTargetState, IdbTxLifecycle, IdbTxMode, ObjectRef,
+    EventTargetImpl, ExecutionContext, IdbCursor, IdbKeyRange, IdbObjectStore,
+    IdbRequestResultKind, IdbTargetState, IdbTxLifecycle, IdbTxMode, ObjectRef,
 };
-use dom_api::{IdbPreparedPut, IdbPutFailure};
+use dom_api::{
+    IdbBackfillInput, IdbCursorField, IdbKeyPathOwner, IdbPreparedCursorUpdate, IdbPreparedPut,
+    IdbPutFailure, IdbSourceObject,
+};
 use elise::{Gc, Persistent};
 use protocol::BigBuffer;
 use protocol::indexed_db::{
     EncodedIdbKey, IdbDatabaseInfo, IdbHostRequest, IdbKey, IdbKeyPath,
-    IdbKeyRange as WireKeyRange, IdbString, IdbWireError, MAX_DB_VERSION, MAX_IPC_PAYLOAD_BYTES,
-    MAX_KEY_DEPTH, decode_key,
+    IdbKeyRange as WireKeyRange, IdbString, IdbWireError, IdbWireIndexBackfillEntry,
+    IdbWireIndexKey, IdbWireIndexKeys, IdbWireResolvedIndexKeys, MAX_DB_VERSION,
+    MAX_IPC_PAYLOAD_BYTES, MAX_KEY_DEPTH, decode_key,
 };
 
 use crate::state::{Scope, State};
@@ -201,6 +205,38 @@ pub(crate) fn read_idb_key_path(
     Some(Some(IdbKeyPath::Single(IdbString(read_utf16_string(
         scope, value,
     )?))))
+}
+
+/// Reads a required `(DOMString or sequence<DOMString>)` argument for
+/// `IDBObjectStore.createIndex`, converting `null` to `"null"` per WebIDL.
+pub(crate) fn read_required_idb_key_path(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<IdbKeyPath> {
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        let method = obj.get(scope, iter_sym.into())?;
+        if !method.is_null_or_undefined() {
+            let names = read_store_names(scope, value)?;
+            return Some(IdbKeyPath::Sequence(
+                names.into_iter().map(IdbString).collect(),
+            ));
+        }
+    }
+    Some(IdbKeyPath::Single(IdbString(read_utf16_string(
+        scope, value,
+    )?)))
+}
+
+/// Reads an optional IndexedDB key argument (`undefined` yields `Some(None)`).
+pub(crate) fn read_opt_idb_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<Option<Result<EncodedIdbKey, ()>>> {
+    if value.is_undefined() {
+        return Some(None);
+    }
+    js_value_to_idb_key(scope, value).map(Some)
 }
 
 /// Reads an optional `[EnforceRange] unsigned long` count for `getAll` /
@@ -478,10 +514,122 @@ fn inject_key_if_missing<'s>(
     }
 }
 
+type IndexDescriptor = (i64, Vec<u8>, bool);
+
+fn single_key_path_from_blob(blob: Option<&[u8]>) -> Option<IdbString> {
+    match IdbKeyPath::decode_blob(blob?).ok()? {
+        IdbKeyPath::Single(path) => Some(path),
+        IdbKeyPath::Sequence(_) => None,
+    }
+}
+
+fn live_indexes_for_store<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    tx: Gc<'gc, EventTargetImpl>,
+    store_id: i64,
+) -> Vec<IndexDescriptor> {
+    let Some(db) = cx.idb_target_db(tx) else {
+        return Vec::new();
+    };
+    cx.with_idb_state(db, |state| {
+        let IdbTargetState::Database { stores, .. } = state else {
+            return Vec::new();
+        };
+        stores
+            .iter()
+            .find(|s| s.id == store_id)
+            .map(|s| {
+                s.indexes
+                    .iter()
+                    .map(|idx| (idx.id, idx.key_path_blob.clone(), idx.multi_entry))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// Evaluates `key_path` on a deserialized record `clone` according to W3C
+/// IndexedDB 3.0 §4.7 / §5.1, silently skipping missing or invalid index keys.
+/// When `generated_store_path` matches a missing segment, emits
+/// [`IdbWireIndexKey::GeneratedPrimaryKey`]. Returns `None` if V8 threw and
+/// `Some(Err(()))` if a compound key exceeds [`MAX_IPC_PAYLOAD_BYTES`].
+fn extract_wire_index_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    clone: v8::Local<'s, v8::Value>,
+    key_path: &IdbKeyPath,
+    multi_entry: bool,
+    generated_store_path: Option<&IdbString>,
+) -> Option<Result<Vec<IdbWireIndexKey>, ()>> {
+    match key_path {
+        IdbKeyPath::Single(path) => match evaluate_single_key_path(scope, clone, path)? {
+            None => {
+                if generated_store_path.is_some_and(|sp| sp == path) {
+                    Some(Ok(vec![IdbWireIndexKey::GeneratedPrimaryKey]))
+                } else {
+                    Some(Ok(Vec::new()))
+                }
+            }
+            Some(val) if multi_entry && val.is_array() => {
+                let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
+                    return Some(Ok(Vec::new()));
+                };
+                let len = arr.length();
+                let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let key_name = v8::String::new(scope, &i.to_string())?;
+                    if !arr.has_own_property(scope, key_name.into())? {
+                        continue;
+                    }
+                    let elem = arr.get_index(scope, i)?;
+                    if let Ok(encoded) = js_value_to_idb_key(scope, elem)?
+                        && seen.insert(encoded.as_bytes().to_vec())
+                    {
+                        out.push(IdbWireIndexKey::Exact(encoded));
+                    }
+                }
+                Some(Ok(out))
+            }
+            Some(val) => match js_value_to_idb_key(scope, val)? {
+                Ok(encoded) => Some(Ok(vec![IdbWireIndexKey::Exact(encoded)])),
+                Err(()) => Some(Ok(Vec::new())),
+            },
+        },
+        IdbKeyPath::Sequence(paths) => {
+            let mut has_placeholder = false;
+            let mut parts = Vec::with_capacity(paths.len());
+            for path in paths {
+                match evaluate_single_key_path(scope, clone, path)? {
+                    None if generated_store_path.is_some_and(|sp| sp == path) => {
+                        has_placeholder = true;
+                        parts.push(IdbWireIndexKey::GeneratedPrimaryKey);
+                    }
+                    None => return Some(Ok(Vec::new())),
+                    Some(val) => match js_value_to_idb_key(scope, val)? {
+                        Ok(encoded) => parts.push(IdbWireIndexKey::Exact(encoded)),
+                        Err(()) => return Some(Ok(Vec::new())),
+                    },
+                }
+            }
+            let expr = IdbWireIndexKey::Array(parts);
+            if has_placeholder {
+                Some(Ok(vec![expr]))
+            } else {
+                match expr.resolve(None, MAX_IPC_PAYLOAD_BYTES) {
+                    Ok(encoded) => Some(Ok(vec![IdbWireIndexKey::Exact(encoded)])),
+                    Err(IdbWireError::PayloadTooLarge) => Some(Err(())),
+                    Err(_) => Some(Ok(Vec::new())),
+                }
+            }
+        }
+    }
+}
+
 /// Validates `IDBObjectStore.put(value, key)` / `add(value, key)` preconditions
 /// in W3C step order before running `StructuredSerializeForStorage(value)` and,
-/// when the store uses inline keys, deserializing the snapshot to extract or
-/// verify injectability of the primary key without re-invoking input getters.
+/// when the store uses inline keys or has indexes, deserializing the snapshot
+/// once without re-invoking input getters.
 pub(crate) fn prepare_put_input<'s>(
     scope: &mut Scope<'_, 's, '_>,
     this_obj: v8::Local<'s, v8::Object>,
@@ -492,9 +640,14 @@ pub(crate) fn prepare_put_input<'s>(
         let (state, mut no_gc) = scope.state();
         state.dom.read(|cx| {
             let store = no_gc.unwrap::<IdbObjectStore>(cx.gc, this_obj)?;
-            let (deleted, key_path_blob, auto_increment) = cx
-                .with_idb_object_store(store, |st| {
-                    (st.deleted, st.key_path_blob.clone(), st.auto_increment)
+            let (store_id, deleted, key_path_blob, auto_increment) =
+                cx.with_idb_object_store(store, |st| {
+                    (
+                        st.store_id,
+                        st.deleted,
+                        st.key_path_blob.clone(),
+                        st.auto_increment,
+                    )
                 })?;
             let tx = cx.idb_object_store_transaction(store)?;
             let (lifecycle, mode) = cx.with_idb_state(tx, |st| match st {
@@ -503,10 +656,17 @@ pub(crate) fn prepare_put_input<'s>(
                 } => (*lifecycle, *mode),
                 _ => (IdbTxLifecycle::Finished, IdbTxMode::ReadOnly),
             })?;
-            Some((deleted, lifecycle, mode, key_path_blob, auto_increment))
+            Some((
+                store_id,
+                deleted,
+                lifecycle,
+                mode,
+                key_path_blob,
+                auto_increment,
+            ))
         })
     };
-    let Some((deleted, lifecycle, mode, key_path_blob, auto_increment)) = meta else {
+    let Some((store_id, deleted, lifecycle, mode, key_path_blob, auto_increment)) = meta else {
         return Some(Err(IdbPutFailure::Deleted));
     };
     if deleted {
@@ -532,9 +692,8 @@ pub(crate) fn prepare_put_input<'s>(
             "The object store uses out-of-line keys and has no key generator and the key parameter was not provided.",
         )));
     }
-    let v8_scope = scope.scope();
     let mut effective_key = if has_explicit_key {
-        match js_value_to_idb_key(v8_scope, key_val)? {
+        match js_value_to_idb_key(scope.scope(), key_val)? {
             Ok(encoded) => Some(encoded),
             Err(()) => {
                 return Some(Err(IdbPutFailure::Data(
@@ -545,60 +704,324 @@ pub(crate) fn prepare_put_input<'s>(
     } else {
         None
     };
-    let bytes = crate::serialize::serialize_for_storage(v8_scope, value)?;
-    if bytes.len() > MAX_IPC_PAYLOAD_BYTES {
+    let bytes = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let mut total_bytes = bytes.len();
+    if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
-    if let Some(ref kp) = key_path {
+    // Read live indexes after serialization in case a getter during
+    // `StructuredSerializeForStorage` mutated upgrade schema.
+    let indexes = {
+        let (state, mut no_gc) = scope.state();
+        state
+            .dom
+            .read(|cx| {
+                let store = no_gc.unwrap::<IdbObjectStore>(cx.gc, this_obj)?;
+                let tx = cx.idb_object_store_transaction(store)?;
+                Some(live_indexes_for_store(cx, tx, store_id))
+            })
+            .unwrap_or_default()
+    };
+    let mut index_keys = Vec::new();
+    let v8_scope = scope.scope();
+    if key_path.is_some() || !indexes.is_empty() {
         let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;
-        match extract_key_from_value(v8_scope, clone, kp)? {
-            KeyExtract::Found(encoded) => effective_key = Some(encoded),
-            KeyExtract::Invalid => {
-                return Some(Err(IdbPutFailure::Data(
-                    "Evaluating the object store's key path yielded a value that is not a valid key.",
-                )));
-            }
-            KeyExtract::Missing => {
-                let injectable = auto_increment
-                    && matches!(kp, IdbKeyPath::Single(path) if can_inject_key_into_value(v8_scope, clone, path) == Some(true));
-                if !injectable {
+        if let Some(ref kp) = key_path {
+            match extract_key_from_value(v8_scope, clone, kp)? {
+                KeyExtract::Found(encoded) => effective_key = Some(encoded),
+                KeyExtract::Invalid => {
                     return Some(Err(IdbPutFailure::Data(
-                        "Evaluating the object store's key path did not yield a value.",
+                        "Evaluating the object store's key path yielded a value that is not a valid key.",
                     )));
                 }
-                effective_key = None;
+                KeyExtract::Missing => {
+                    let injectable = auto_increment
+                        && matches!(kp, IdbKeyPath::Single(path) if can_inject_key_into_value(v8_scope, clone, path) == Some(true));
+                    if !injectable {
+                        return Some(Err(IdbPutFailure::Data(
+                            "Evaluating the object store's key path did not yield a value.",
+                        )));
+                    }
+                    effective_key = None;
+                }
+            }
+        }
+        let generated_store_path = if effective_key.is_none() {
+            match key_path.as_ref() {
+                Some(IdbKeyPath::Single(path)) => Some(path),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        for (index_id, kp_blob, multi_entry) in indexes {
+            let Ok(idx_kp) = IdbKeyPath::decode_blob(&kp_blob) else {
+                continue;
+            };
+            let Ok(keys) = extract_wire_index_keys(
+                v8_scope,
+                clone,
+                &idx_kp,
+                multi_entry,
+                generated_store_path,
+            )?
+            else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            if !keys.is_empty() {
+                for key in &keys {
+                    if let Err(IdbWireError::PayloadTooLarge) =
+                        key.validate_within_budget(&mut total_bytes, MAX_IPC_PAYLOAD_BYTES)
+                    {
+                        return Some(Err(IdbPutFailure::PayloadTooLarge));
+                    }
+                }
+                index_keys.push(IdbWireIndexKeys { index_id, keys });
             }
         }
     }
-    if effective_key
-        .as_ref()
-        .is_some_and(|k| k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES)
+    if let Some(ref k) = effective_key
+        && k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES
     {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
     Some(Ok(IdbPreparedPut {
         key: effective_key,
         value: BigBuffer::from(bytes),
+        index_keys,
     }))
 }
 
-/// Materializes and caches `IDBObjectStore.keyPath` (preserving JS `Array`
-/// identity across repeated reads of a sequence key path).
-pub(crate) fn object_store_key_path_value<'s>(
+/// Validates `IDBCursor.update(value)` preconditions in W3C step order before
+/// serializing `value`, enforcing inline primary-key equality, and extracting
+/// resolved index keys.
+pub(crate) fn prepare_cursor_update_input<'s>(
     scope: &mut Scope<'_, 's, '_>,
-    store: &Persistent<IdbObjectStore>,
+    this_obj: v8::Local<'s, v8::Object>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<Result<IdbPreparedCursorUpdate, IdbPutFailure>> {
+    let meta = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let cursor = no_gc.unwrap::<IdbCursor>(cx.gc, this_obj)?;
+            let tx = cx.idb_cursor_transaction(cursor)?;
+            let (lifecycle, mode) = cx.with_idb_state(tx, |st| match st {
+                IdbTargetState::Transaction {
+                    lifecycle, mode, ..
+                } => (*lifecycle, *mode),
+                _ => (IdbTxLifecycle::Finished, IdbTxMode::ReadOnly),
+            })?;
+            let store_deleted = cx
+                .idb_cursor_source_store(cursor)
+                .and_then(|store| cx.with_idb_object_store(store, |st| st.deleted))
+                .unwrap_or(true);
+            let index_deleted = cx
+                .idb_cursor_source_index(cursor)
+                .and_then(|index| cx.with_idb_index(index, |st| st.deleted))
+                .unwrap_or(false);
+            let (store_id, got_value, key_only, primary_key_bytes, store_key_path_blob) = cx
+                .with_idb_cursor(cursor, |st| {
+                    (
+                        st.store_id,
+                        st.got_value,
+                        st.key_only,
+                        st.primary_key_bytes.clone(),
+                        st.store_key_path_blob.clone(),
+                    )
+                })?;
+            Some((
+                lifecycle,
+                mode,
+                store_deleted || index_deleted,
+                got_value,
+                key_only,
+                store_id,
+                primary_key_bytes,
+                store_key_path_blob,
+            ))
+        })
+    };
+    let Some((
+        lifecycle,
+        mode,
+        deleted,
+        got_value,
+        key_only,
+        store_id,
+        primary_key_bytes,
+        store_key_path_blob,
+    )) = meta
+    else {
+        return Some(Err(IdbPutFailure::Deleted));
+    };
+    if lifecycle != IdbTxLifecycle::Active {
+        return Some(Err(IdbPutFailure::Inactive));
+    }
+    if mode == IdbTxMode::ReadOnly {
+        return Some(Err(IdbPutFailure::ReadOnly));
+    }
+    if deleted {
+        return Some(Err(IdbPutFailure::Deleted));
+    }
+    if !got_value {
+        return Some(Err(IdbPutFailure::InvalidState(
+            "The cursor is being iterated or has iterated past its end.",
+        )));
+    }
+    if key_only {
+        return Some(Err(IdbPutFailure::InvalidState(
+            "The cursor is a key cursor.",
+        )));
+    }
+    let bytes = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let mut total_bytes = bytes.len();
+    if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    }
+    let indexes = {
+        let (state, mut no_gc) = scope.state();
+        state
+            .dom
+            .read(|cx| {
+                let cursor = no_gc.unwrap::<IdbCursor>(cx.gc, this_obj)?;
+                let tx = cx.idb_cursor_transaction(cursor)?;
+                Some(live_indexes_for_store(cx, tx, store_id))
+            })
+            .unwrap_or_default()
+    };
+    let store_key_path = store_key_path_blob
+        .as_deref()
+        .and_then(|blob| IdbKeyPath::decode_blob(blob).ok());
+    let mut index_keys = Vec::new();
+    let v8_scope = scope.scope();
+    if store_key_path.is_some() || !indexes.is_empty() {
+        let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;
+        if let Some(ref kp) = store_key_path {
+            match extract_key_from_value(v8_scope, clone, kp)? {
+                KeyExtract::Found(encoded)
+                    if encoded.as_bytes() == primary_key_bytes.as_slice() => {}
+                KeyExtract::Found(_) => {
+                    return Some(Err(IdbPutFailure::Data(
+                        "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.",
+                    )));
+                }
+                KeyExtract::Missing | KeyExtract::Invalid => {
+                    return Some(Err(IdbPutFailure::Data(
+                        "Evaluating the object store's key path did not yield a valid key.",
+                    )));
+                }
+            }
+        }
+        for (index_id, kp_blob, multi_entry) in indexes {
+            let Ok(idx_kp) = IdbKeyPath::decode_blob(&kp_blob) else {
+                continue;
+            };
+            let Ok(raw_keys) =
+                extract_wire_index_keys(v8_scope, clone, &idx_kp, multi_entry, None)?
+            else {
+                return Some(Err(IdbPutFailure::PayloadTooLarge));
+            };
+            let mut resolved = Vec::with_capacity(raw_keys.len());
+            for expr in &raw_keys {
+                if let IdbWireIndexKey::Exact(enc) = expr {
+                    let Some(next) = total_bytes.checked_add(enc.as_bytes().len().max(1)) else {
+                        return Some(Err(IdbPutFailure::PayloadTooLarge));
+                    };
+                    if next > MAX_IPC_PAYLOAD_BYTES {
+                        return Some(Err(IdbPutFailure::PayloadTooLarge));
+                    }
+                    total_bytes = next;
+                    resolved.push(enc.clone());
+                }
+            }
+            if !resolved.is_empty() {
+                index_keys.push(IdbWireResolvedIndexKeys {
+                    index_id,
+                    keys: resolved,
+                });
+            }
+        }
+    }
+    Some(Ok(IdbPreparedCursorUpdate {
+        value: BigBuffer::from(bytes),
+        index_keys,
+    }))
+}
+
+/// Deserializes scanned records (injecting generated inline primary keys when
+/// applicable) and extracts deduplicated index keys for async index backfill.
+pub(crate) fn extract_index_backfill(
+    scope: &mut Scope<'_, '_, '_>,
+    input: IdbBackfillInput,
+) -> Vec<IdbWireIndexBackfillEntry> {
+    let Ok(index_key_path) = IdbKeyPath::decode_blob(&input.index_key_path_blob) else {
+        return Vec::new();
+    };
+    let inject_path = input
+        .store_auto_increment
+        .then(|| single_key_path_from_blob(input.store_key_path_blob.as_deref()))
+        .flatten();
+    let v8_scope = scope.scope();
+    let mut out = Vec::new();
+    for record in input.records {
+        let inject_key = inject_path.as_ref().map(|_| record.key.as_bytes());
+        let val = deserialize_record_value(
+            v8_scope,
+            Vec::from(record.value),
+            inject_key,
+            inject_path.as_ref(),
+        );
+        let Some(Ok(raw_keys)) =
+            extract_wire_index_keys(v8_scope, val, &index_key_path, input.multi_entry, None)
+        else {
+            continue;
+        };
+        let keys: Vec<EncodedIdbKey> = raw_keys
+            .iter()
+            .filter_map(|expr| match expr {
+                IdbWireIndexKey::Exact(enc) => Some(enc.clone()),
+                IdbWireIndexKey::GeneratedPrimaryKey | IdbWireIndexKey::Array(_) => None,
+            })
+            .collect();
+        if !keys.is_empty() {
+            out.push(IdbWireIndexBackfillEntry {
+                primary_key: record.key,
+                keys,
+            });
+        }
+    }
+    out
+}
+
+/// Materializes and caches `IDBObjectStore.keyPath` or `IDBIndex.keyPath`
+/// (preserving JS `Array` identity across repeated reads of a sequence key
+/// path).
+pub(crate) fn key_path_value<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    owner: &IdbKeyPathOwner,
 ) -> v8::Local<'s, v8::Value> {
     let cached = {
         let (state, mut no_gc) = scope.state();
-        state.dom.read(|cx| {
-            let s = store.get(cx.gc);
-            let (edge, computed) = cx.idb_object_store_key_path_cache(s);
-            if computed {
-                Ok(no_gc.strong_value(edge))
-            } else {
-                Err(cx
-                    .with_idb_object_store(s, |st| st.key_path_blob.clone())
-                    .flatten())
+        state.dom.read(|cx| match owner {
+            IdbKeyPathOwner::Store(store) => {
+                let s = store.get(cx.gc);
+                let (edge, computed) = cx.idb_object_store_key_path_cache(s);
+                if computed {
+                    Ok(no_gc.strong_value(edge))
+                } else {
+                    Err(cx
+                        .with_idb_object_store(s, |st| st.key_path_blob.clone())
+                        .flatten())
+                }
+            }
+            IdbKeyPathOwner::Index(index) => {
+                let idx = index.get(cx.gc);
+                let (edge, computed) = cx.idb_index_key_path_cache(idx);
+                if computed {
+                    Ok(no_gc.strong_value(edge))
+                } else {
+                    Err(cx.with_idb_index(idx, |st| st.key_path_blob.clone()))
+                }
             }
         })
     };
@@ -627,27 +1050,132 @@ pub(crate) fn object_store_key_path_value<'s>(
         Err(_) => v8::null(v8_scope).into(),
     };
     let (state, mut no_gc) = scope.state();
-    state.dom.read(|cx| {
-        let s = store.get(cx.gc);
-        let (edge, _) = cx.idb_object_store_key_path_cache(s);
-        no_gc.set_strong_value(edge, val);
-        cx.mark_idb_object_store_key_path_cached(s);
+    state.dom.read(|cx| match owner {
+        IdbKeyPathOwner::Store(store) => {
+            let s = store.get(cx.gc);
+            let (edge, _) = cx.idb_object_store_key_path_cache(s);
+            no_gc.set_strong_value(edge, val);
+            cx.mark_idb_object_store_key_path_cached(s);
+        }
+        IdbKeyPathOwner::Index(index) => {
+            let idx = index.get(cx.gc);
+            let (edge, _) = cx.idb_index_key_path_cache(idx);
+            no_gc.set_strong_value(edge, val);
+            cx.mark_idb_index_key_path_cached(idx);
+        }
     });
     val
 }
 
-/// Wraps an `IDBObjectStore` returned by `IDBRequest.source`.
-pub(crate) fn request_source_value<'s>(
+/// Wraps an `IDBObjectStore`, `IDBIndex`, or `IDBCursor` returned by
+/// `IDBRequest.source` or `IDBCursor.source`.
+pub(crate) fn source_object_value<'s>(
     scope: &mut Scope<'_, 's, '_>,
-    store: &Persistent<IdbObjectStore>,
+    source: &IdbSourceObject,
 ) -> v8::Local<'s, v8::Value> {
     let obj = {
         let (state, mut no_gc) = scope.state();
         state.dom.read(|cx| {
-            crate::listeners::have(&mut no_gc, cx, ObjectRef::IdbObjectStore(store.get(cx.gc)))
+            let object_ref = match source {
+                IdbSourceObject::Store(store) => ObjectRef::IdbObjectStore(store.get(cx.gc)),
+                IdbSourceObject::Index(index) => ObjectRef::IdbIndex(index.get(cx.gc)),
+                IdbSourceObject::Cursor(cursor) => ObjectRef::IdbCursor(cursor.get(cx.gc)),
+            };
+            crate::listeners::have(&mut no_gc, cx, object_ref)
         })
     };
     crate::listeners::wrap(scope, obj).into()
+}
+
+/// Materializes and caches `IDBCursor.key`, `IDBCursor.primaryKey`, or
+/// `IDBCursorWithValue.value` (applying read-time primary key injection for
+/// `autoIncrement` inline-key stores).
+pub(crate) fn cursor_field_value<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    cursor: &Persistent<IdbCursor>,
+    field: IdbCursorField,
+) -> v8::Local<'s, v8::Value> {
+    enum RawField<'s> {
+        Cached(v8::Local<'s, v8::Value>),
+        Key(Vec<u8>),
+        Value {
+            bytes: Vec<u8>,
+            primary_key: Vec<u8>,
+            auto_increment: bool,
+            store_key_path_blob: Option<Vec<u8>>,
+        },
+        Undefined,
+    }
+
+    let raw = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let c = cursor.get(cx.gc);
+            let (edge, computed) = match field {
+                IdbCursorField::Key => cx.idb_cursor_key_cache(c),
+                IdbCursorField::PrimaryKey => cx.idb_cursor_primary_key_cache(c),
+                IdbCursorField::Value => cx.idb_cursor_value_cache(c),
+            };
+            if computed {
+                return no_gc
+                    .strong_value(edge)
+                    .map_or(RawField::Undefined, RawField::Cached);
+            }
+            cx.with_idb_cursor(c, |st| match field {
+                IdbCursorField::Key => RawField::Key(st.key_bytes.clone()),
+                IdbCursorField::PrimaryKey => RawField::Key(st.primary_key_bytes.clone()),
+                IdbCursorField::Value => match st.value_bytes.clone() {
+                    Some(bytes) => RawField::Value {
+                        bytes,
+                        primary_key: st.primary_key_bytes.clone(),
+                        auto_increment: st.store_auto_increment,
+                        store_key_path_blob: st.store_key_path_blob.clone(),
+                    },
+                    None => RawField::Undefined,
+                },
+            })
+            .unwrap_or(RawField::Undefined)
+        })
+    };
+    let val: v8::Local<'s, v8::Value> = match raw {
+        RawField::Cached(val) => return val,
+        RawField::Undefined => return v8::undefined(scope.scope()).into(),
+        RawField::Key(bytes) => {
+            let v8_scope = scope.scope();
+            decode_key(&bytes)
+                .ok()
+                .and_then(|key| idb_key_to_js_value(v8_scope, &key))
+                .unwrap_or_else(|| v8::undefined(v8_scope).into())
+        }
+        RawField::Value {
+            bytes,
+            primary_key,
+            auto_increment,
+            store_key_path_blob,
+        } => {
+            let inject_path = auto_increment
+                .then(|| single_key_path_from_blob(store_key_path_blob.as_deref()))
+                .flatten();
+            let inject_key = inject_path.as_ref().map(|_| primary_key.as_slice());
+            deserialize_record_value(scope.scope(), bytes, inject_key, inject_path.as_ref())
+        }
+    };
+    let (state, mut no_gc) = scope.state();
+    state.dom.read(|cx| {
+        let c = cursor.get(cx.gc);
+        let (edge, _) = match field {
+            IdbCursorField::Key => cx.idb_cursor_key_cache(c),
+            IdbCursorField::PrimaryKey => cx.idb_cursor_primary_key_cache(c),
+            IdbCursorField::Value => cx.idb_cursor_value_cache(c),
+        };
+        no_gc.set_strong_value(edge, val);
+        match field {
+            IdbCursorField::Key => cx.mark_idb_cursor_key_cached(c),
+            IdbCursorField::PrimaryKey => cx.mark_idb_cursor_primary_key_cached(c),
+            IdbCursorField::Value => cx.mark_idb_cursor_value_cached(c),
+        }
+    });
+    val
 }
 
 /// Reads an optional `[EnforceRange] unsigned long long` bounded to
@@ -980,7 +1508,8 @@ pub(crate) fn request_result_value<'s>(
     enum ResultSlot<'s> {
         Cached(v8::Local<'s, v8::Value>),
         Undefined,
-        Database(dom::ObjectRoot),
+        Null,
+        Object(dom::ObjectRoot),
         Kind(IdbRequestResultKind),
     }
 
@@ -996,7 +1525,9 @@ pub(crate) fn request_result_value<'s>(
             let kind = cx.with_idb_state(req, |st| match st {
                 IdbTargetState::Request { result_kind, .. } => match result_kind {
                     IdbRequestResultKind::Undefined => IdbRequestResultKind::Undefined,
+                    IdbRequestResultKind::Null => IdbRequestResultKind::Null,
                     IdbRequestResultKind::Database => IdbRequestResultKind::Database,
+                    IdbRequestResultKind::Cursor => IdbRequestResultKind::Cursor,
                     IdbRequestResultKind::Edge => IdbRequestResultKind::Edge,
                     other => std::mem::replace(other, IdbRequestResultKind::Edge),
                 },
@@ -1005,8 +1536,13 @@ pub(crate) fn request_result_value<'s>(
             match kind {
                 Some(IdbRequestResultKind::Database) => cx
                     .idb_target_db(req)
-                    .map(|db| ResultSlot::Database(cx.root_object(ObjectRef::EventTarget(db))))
+                    .map(|db| ResultSlot::Object(cx.root_object(ObjectRef::EventTarget(db))))
                     .unwrap_or(ResultSlot::Undefined),
+                Some(IdbRequestResultKind::Cursor) => cx
+                    .idb_request_cursor(req)
+                    .map(|cursor| ResultSlot::Object(cx.root_object(ObjectRef::IdbCursor(cursor))))
+                    .unwrap_or(ResultSlot::Null),
+                Some(IdbRequestResultKind::Null) => ResultSlot::Null,
                 Some(IdbRequestResultKind::Edge) => cx
                     .idb_result_edge(req)
                     .and_then(|edge| no_gc.strong_value(edge))
@@ -1020,7 +1556,8 @@ pub(crate) fn request_result_value<'s>(
         match slot {
             ResultSlot::Cached(val) => return val,
             ResultSlot::Undefined => return v8::undefined(scope.scope()).into(),
-            ResultSlot::Database(root) => {
+            ResultSlot::Null => return v8::null(scope.scope()).into(),
+            ResultSlot::Object(root) => {
                 let obj = {
                     let (state, mut no_gc) = scope.state();
                     state
@@ -1037,9 +1574,11 @@ pub(crate) fn request_result_value<'s>(
                         .ok()
                         .and_then(|key| idb_key_to_js_value(v8_scope, &key))
                         .unwrap_or_else(|| v8::undefined(v8_scope).into()),
+                    IdbRequestResultKind::Null => v8::null(v8_scope).into(),
                     IdbRequestResultKind::OptionalKey(None)
                     | IdbRequestResultKind::Undefined
                     | IdbRequestResultKind::Database
+                    | IdbRequestResultKind::Cursor
                     | IdbRequestResultKind::Edge => v8::undefined(v8_scope).into(),
                     IdbRequestResultKind::Value {
                         bytes,

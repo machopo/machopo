@@ -7,16 +7,17 @@ use std::path::Path;
 
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseMetadata, IdbIndexMetadata, IdbKey, IdbKeyPath,
-    IdbKeyRange, IdbObjectStoreMetadata, IdbString, KEY_GENERATOR_EXHAUSTED, MAX_IPC_PAYLOAD_BYTES,
-    MAX_KEY_GENERATOR_VALUE, advance_key_generator,
+    IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireError, IdbWireIndexKey,
+    IdbWireIndexKeys, KEY_GENERATOR_EXHAUSTED, MAX_IPC_PAYLOAD_BYTES, MAX_KEY_GENERATOR_VALUE,
+    advance_key_generator,
 };
 use sql::Database;
 use sql::rusqlite::types::Value as SqlValue;
 use sql::rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 
 use crate::{
-    CursorEntry, CursorId, IdbError, IndexBackfillEntry, IndexKeys, QuerySource, RecordEntry,
-    RecordInput, TxOp, TxOpResult,
+    CursorEntry, CursorId, IdbError, IndexBackfillEntry, IndexKeys, MAX_CURSORS_PER_TRANSACTION,
+    QuerySource, RecordEntry, RecordInput, TxOp, TxOpResult,
 };
 
 /// Current `PRAGMA user_version` for per-database IndexedDB SQLite files.
@@ -378,13 +379,22 @@ impl DatabaseStore {
                 .map(|()| TxOpResult::Unit),
             TxOp::CreateIndex {
                 store_id,
+                index_id,
                 name,
                 key_path,
                 unique,
                 multi_entry,
                 backfill,
             } => self
-                .create_index(store_id, name, key_path, unique, multi_entry, backfill)
+                .create_index(
+                    store_id,
+                    index_id,
+                    name,
+                    key_path,
+                    unique,
+                    multi_entry,
+                    backfill,
+                )
                 .map(TxOpResult::IndexCreated),
             TxOp::PopulateIndex {
                 store_id,
@@ -732,15 +742,24 @@ impl DatabaseStore {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the CreateIndex schema metadata fields directly"
+    )]
     fn create_index(
         &mut self,
         store_id: i64,
+        id: i64,
         name: IdbString,
         key_path: IdbKeyPath,
         unique: bool,
         multi_entry: bool,
         backfill: Vec<IndexBackfillEntry>,
     ) -> Result<IdbIndexMetadata, StoreError> {
+        if id < self.next_index_id || self.stores.values().any(|s| s.indexes.contains_key(&id)) {
+            return Err(IdbError::Data.into());
+        }
+        let next_index_id = id.checked_add(1).ok_or(IdbError::Data)?;
         if !key_path.is_valid() {
             return Err(IdbError::Syntax.into());
         }
@@ -757,10 +776,6 @@ impl DatabaseStore {
 
         let encoded_name = name.encode_sortable();
         let encoded_kp = key_path.encode_blob().map_err(|_| IdbError::Syntax)?;
-        let id = self.next_index_id;
-        let next_index_id = id
-            .checked_add(1)
-            .ok_or_else(|| IdbError::Unknown("index id overflow".to_owned()))?;
         let unique_flag = i64::from(unique);
         let multi_flag = i64::from(multi_entry);
 
@@ -891,6 +906,7 @@ impl DatabaseStore {
             return Err(IdbError::NotFound.into());
         };
 
+        let was_generated = record.key.is_none();
         let (primary_key, next_key_update) = match record.key {
             None => {
                 if !store.auto_increment {
@@ -923,9 +939,11 @@ impl DatabaseStore {
             }
         };
 
-        // Group and deduplicate extracted keys per index so repeated multiEntry
-        // entries inside a single record collapse before SQLite's unique check.
-        let mut grouped_indexes: BTreeMap<i64, (i64, BTreeSet<&[u8]>)> = BTreeMap::new();
+        // Resolve any generated primary-key placeholders and deduplicate keys
+        // per index so repeated multiEntry values inside a single record
+        // collapse before SQLite's unique check.
+        let generated_ref = was_generated.then_some(&primary_key);
+        let mut grouped_indexes: BTreeMap<i64, (i64, BTreeSet<Vec<u8>>)> = BTreeMap::new();
         for entry in &record.index_keys {
             let Some(index_meta) = store.indexes.get(&entry.index_id) else {
                 return Err(IdbError::NotFound.into());
@@ -934,8 +952,13 @@ impl DatabaseStore {
                 .entry(entry.index_id)
                 .or_insert_with(|| (i64::from(index_meta.unique), BTreeSet::new()));
             for idx_key in &entry.keys {
-                idx_key.validate().map_err(|_| IdbError::Data)?;
-                bucket.1.insert(idx_key.as_bytes());
+                let resolved = idx_key
+                    .resolve(generated_ref, MAX_IPC_PAYLOAD_BYTES)
+                    .map_err(|err| match err {
+                        IdbWireError::PayloadTooLarge => IdbError::PayloadTooLarge,
+                        _ => IdbError::Data,
+                    })?;
+                bucket.1.insert(resolved.as_bytes().to_vec());
             }
         }
         let has_indexes = !store.indexes.is_empty();
@@ -1006,7 +1029,7 @@ impl DatabaseStore {
                                 index_id,
                                 store_id,
                                 unique_flag,
-                                *idx_key,
+                                idx_key.as_slice(),
                                 pk_bytes,
                                 row_id
                             ])
@@ -1297,8 +1320,19 @@ impl DatabaseStore {
             })
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
         for row in rows {
             let (raw_key, value) = row.map_err(map_sqlite_err)?;
+            let entry_bytes = raw_key
+                .len()
+                .checked_add(value.len())
+                .ok_or(IdbError::PayloadTooLarge)?;
+            total_bytes = total_bytes
+                .checked_add(entry_bytes)
+                .ok_or(IdbError::PayloadTooLarge)?;
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbError::PayloadTooLarge.into());
+            }
             out.push(RecordEntry {
                 key: decode_stored_key(raw_key)?,
                 value,
@@ -1318,6 +1352,9 @@ impl DatabaseStore {
     ) -> Result<Option<CursorEntry>, StoreError> {
         if cursors.contains_key(&cursor_id) {
             return Err(IdbError::InvalidState.into());
+        }
+        if cursors.len() >= MAX_CURSORS_PER_TRANSACTION {
+            return Err(IdbError::Unknown("too many open cursors".to_owned()).into());
         }
         range.validate().map_err(|_| IdbError::Data)?;
         self.ensure_source_exists(source)?;
@@ -1413,12 +1450,19 @@ impl DatabaseStore {
     ) -> Result<EncodedIdbKey, StoreError> {
         let (store_id, source, primary_key) = positioned_value_cursor(cursors, cursor_id)?;
         self.ensure_source_exists(source)?;
+        let wire_index_keys = index_keys
+            .into_iter()
+            .map(|entry| IdbWireIndexKeys {
+                index_id: entry.index_id,
+                keys: entry.keys.into_iter().map(IdbWireIndexKey::Exact).collect(),
+            })
+            .collect();
         self.put(
             store_id,
             RecordInput {
                 key: Some(primary_key),
                 value,
-                index_keys,
+                index_keys: wire_index_keys,
                 no_overwrite: false,
             },
         )

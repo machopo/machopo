@@ -6,23 +6,25 @@ use std::collections::BTreeMap;
 
 use dom::names::{self, event as event_type};
 use dom::{
-    DomStringList, Event, EventFlags, EventTargetImpl, ExecutionContext, IdbFactory, IdbIndexMeta,
-    IdbKeyRange, IdbKeyRangeData, IdbObjectStore, IdbObjectStoreState, IdbReadyState,
+    DomStringList, Event, EventFlags, EventTargetImpl, ExecutionContext, IdbCursor, IdbCursorDir,
+    IdbCursorState, IdbFactory, IdbIndex, IdbIndexMeta, IdbIndexState, IdbKeyRange,
+    IdbKeyRangeData, IdbObjectStore, IdbObjectStoreState, IdbPendingBackfill, IdbReadyState,
     IdbRequestResultKind, IdbStoreMeta, IdbTargetKind, IdbTargetState, IdbTxDurability,
     IdbTxLifecycle, IdbTxMode, IdbUpgradeSnapshot, NodeRoot, TargetRoot, Window, WorkerGlobalScope,
 };
 use elise::{Gc, Persistent};
 use protocol::BigBuffer;
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbClientEvent, IdbDatabaseMetadata, IdbHostRequest, IdbIndexMetadata,
-    IdbKeyPath, IdbKeyRange as WireKeyRange, IdbObjectStoreMetadata, IdbSource, IdbString,
-    IdbTransactionMode, IdbWireError, IdbWireOp, IdbWireOpResult,
+    EncodedIdbKey, IdbClientEvent, IdbCursorDirection, IdbDatabaseMetadata, IdbHostRequest,
+    IdbIndexMetadata, IdbKeyPath, IdbKeyRange as WireKeyRange, IdbObjectStoreMetadata, IdbSource,
+    IdbString, IdbTransactionMode, IdbWireError, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult,
+    IdbWireQuerySource, IdbWireRecord, IdbWireResolvedIndexKeys,
 };
 
 use crate::event_target;
 use crate::exception::{DomException, ExceptionName};
 use crate::interfaces::{
-    IDBObjectStoreParameters, IDBTransactionOptions, IDBVersionChangeEventInit,
+    IDBIndexParameters, IDBObjectStoreParameters, IDBTransactionOptions, IDBVersionChangeEventInit,
 };
 use crate::typed::{DomStr, OpFront, ScriptHost};
 use crate::{ApiCx, ApiError};
@@ -41,19 +43,59 @@ pub struct IdbDomErrorValue {
     pub message: String,
 }
 
-/// Serialized record and resolved optional key prepared by the JS front end for
-/// `IDBObjectStore.put` / `add` after validating preconditions in W3C order.
+/// Serialized record, resolved optional key, and extracted index key
+/// expressions prepared by the JS front end for `IDBObjectStore.put` / `add`.
 pub struct IdbPreparedPut {
     pub key: Option<EncodedIdbKey>,
     pub value: BigBuffer,
+    pub index_keys: Vec<IdbWireIndexKeys>,
 }
 
-/// Synchronous precondition failure detected while preparing `put` / `add`.
+/// Serialized record and resolved index keys prepared by the JS front end for
+/// `IDBCursor.update`.
+pub struct IdbPreparedCursorUpdate {
+    pub value: BigBuffer,
+    pub index_keys: Vec<IdbWireResolvedIndexKeys>,
+}
+
+/// Owner passed across `Front::finish_idb_key_path`.
+pub enum IdbKeyPathOwner {
+    Store(Persistent<IdbObjectStore>),
+    Index(Persistent<IdbIndex>),
+}
+
+/// Source wrapper passed across `Front::finish_idb_source_object`.
+pub enum IdbSourceObject {
+    Store(Persistent<IdbObjectStore>),
+    Index(Persistent<IdbIndex>),
+    Cursor(Persistent<IdbCursor>),
+}
+
+/// Cached getter field passed across `Front::finish_idb_cursor_field`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdbCursorField {
+    Key,
+    PrimaryKey,
+    Value,
+}
+
+/// Scanned store snapshot handed to `ScriptHost::extract_idb_index_backfill`.
+pub struct IdbBackfillInput {
+    pub records: Vec<IdbWireRecord>,
+    pub index_key_path_blob: Vec<u8>,
+    pub multi_entry: bool,
+    pub store_auto_increment: bool,
+    pub store_key_path_blob: Option<Vec<u8>>,
+}
+
+/// Synchronous precondition failure detected while preparing `put`, `add`, or
+/// `IDBCursor.update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdbPutFailure {
     Deleted,
     Inactive,
     ReadOnly,
+    InvalidState(&'static str),
     Data(&'static str),
     PayloadTooLarge,
 }
@@ -157,12 +199,15 @@ fn send_from_op<O: OpFront>(op: &mut O, request: IdbHostRequest) {
 }
 
 fn mirror_store_meta(store: IdbObjectStoreMetadata) -> IdbStoreMeta {
+    let mut indexes: Vec<IdbIndexMeta> = store.indexes.into_iter().map(mirror_index_meta).collect();
+    indexes.sort_by(|a, b| a.name.cmp(&b.name));
     IdbStoreMeta {
         id: store.id,
         name: store.name.0,
         key_path_blob: store.key_path.and_then(|kp| kp.encode_blob().ok()),
         auto_increment: store.auto_increment,
-        indexes: store.indexes.into_iter().map(mirror_index_meta).collect(),
+        indexes,
+        has_writes: true,
     }
 }
 
@@ -620,10 +665,19 @@ pub(crate) fn request_error<'gc>(
 pub(crate) fn request_source<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
-) -> Result<Option<Persistent<IdbObjectStore>>, ApiError> {
-    Ok(cx
-        .idb_request_source_store(this)
-        .map(|store| Persistent::new(cx.gc, store)))
+) -> Result<Option<IdbSourceObject>, ApiError> {
+    if let Some(store) = cx.idb_request_source_store(this) {
+        return Ok(Some(IdbSourceObject::Store(Persistent::new(cx.gc, store))));
+    }
+    if let Some(index) = cx.idb_request_source_index(this) {
+        return Ok(Some(IdbSourceObject::Index(Persistent::new(cx.gc, index))));
+    }
+    if let Some(cursor) = cx.idb_request_source_cursor(this) {
+        return Ok(Some(IdbSourceObject::Cursor(Persistent::new(
+            cx.gc, cursor,
+        ))));
+    }
+    Ok(None)
 }
 
 pub(crate) fn request_transaction<'gc>(
@@ -795,6 +849,7 @@ pub(crate) fn database_transaction<'gc, O: OpFront>(
             store_names: sorted_names,
             store_ids: store_ids.clone(),
             pending_requests: 0,
+            pending_backfills: Vec::new(),
             dispatch_depth: 0,
             error: None,
             explicit_abort: false,
@@ -946,6 +1001,7 @@ pub(crate) fn database_create_object_store<'gc, O: OpFront>(
                 key_path_blob: key_path_blob.clone(),
                 auto_increment,
                 indexes: Vec::new(),
+                has_writes: false,
             });
             stores.sort_by(|a, b| a.name.cmp(&b.name));
             let names: Vec<Vec<u16>> = stores.iter().map(|s| s.name.clone()).collect();
@@ -1046,6 +1102,7 @@ pub(crate) fn database_delete_object_store<'gc, O: OpFront>(
     if let Some(handle) = cx.idb_tx_find_store(upgrade_tx, store_id) {
         cx.with_idb_object_store(handle, |st| {
             st.deleted = true;
+            st.index_names.clear();
         });
     }
     if let Some(source) = source_from_op_ids(op, scope_id, loader) {
@@ -1289,8 +1346,8 @@ pub(crate) fn object_store_set_name<'gc, O: OpFront>(
 pub(crate) fn object_store_key_path<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, IdbObjectStore>,
-) -> Result<Persistent<IdbObjectStore>, ApiError> {
-    Ok(Persistent::new(cx.gc, this))
+) -> Result<IdbKeyPathOwner, ApiError> {
+    Ok(IdbKeyPathOwner::Store(Persistent::new(cx.gc, this)))
 }
 
 pub(crate) fn object_store_index_names<'gc>(
@@ -1396,10 +1453,29 @@ fn check_store_request_preconditions<'gc>(
     })
 }
 
-fn enqueue_store_request<'gc, O: OpFront>(
+enum ReqSource<'gc> {
+    Store(Gc<'gc, IdbObjectStore>),
+    Index(Gc<'gc, IdbIndex>),
+    Cursor(Gc<'gc, IdbCursor>),
+}
+
+fn mark_store_has_writes<'gc>(cx: &dom::Cx<'_, 'gc>, tx: Gc<'gc, EventTargetImpl>, store_id: i64) {
+    let Some(db) = cx.idb_target_db(tx) else {
+        return;
+    };
+    cx.with_idb_state(db, |state| {
+        if let IdbTargetState::Database { stores, .. } = state
+            && let Some(entry) = stores.iter_mut().find(|s| s.id == store_id)
+        {
+            entry.has_writes = true;
+        }
+    });
+}
+
+fn enqueue_request<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
-    store: Gc<'gc, IdbObjectStore>,
+    req_source: ReqSource<'gc>,
     info: StoreTxContext<'gc>,
     wire_op: IdbWireOp,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
@@ -1424,7 +1500,11 @@ fn enqueue_store_request<'gc, O: OpFront>(
     cx.set_idb_target_db(request, cx.idb_target_db(info.tx));
     cx.set_idb_target_transaction(request, Some(info.tx));
     cx.set_idb_event_parent(request, Some(info.tx));
-    cx.set_idb_request_source_store(request, Some(store));
+    match req_source {
+        ReqSource::Store(store) => cx.set_idb_request_source_store(request, Some(store)),
+        ReqSource::Index(index) => cx.set_idb_request_source_index(request, Some(index)),
+        ReqSource::Cursor(cursor) => cx.set_idb_request_source_cursor(request, Some(cursor)),
+    }
     cx.idb_register_request(info.context, request);
     cx.idb_tx_push_request(info.tx, request);
     cx.with_idb_state(info.tx, |state| {
@@ -1447,6 +1527,39 @@ fn enqueue_store_request<'gc, O: OpFront>(
     Ok(request)
 }
 
+fn map_put_failure(interface: &str, method: &str, failure: IdbPutFailure) -> ApiError {
+    match failure {
+        IdbPutFailure::Deleted => dom_error(
+            ExceptionName::InvalidState,
+            format!(
+                "Failed to execute '{method}' on '{interface}': The source or object store has been deleted."
+            ),
+        ),
+        IdbPutFailure::Inactive => dom_error(
+            ExceptionName::TransactionInactive,
+            format!(
+                "Failed to execute '{method}' on '{interface}': The transaction is not active."
+            ),
+        ),
+        IdbPutFailure::ReadOnly => dom_error(
+            ExceptionName::ReadOnly,
+            format!("Failed to execute '{method}' on '{interface}': The transaction is read-only."),
+        ),
+        IdbPutFailure::InvalidState(msg) => dom_error(
+            ExceptionName::InvalidState,
+            format!("Failed to execute '{method}' on '{interface}': {msg}"),
+        ),
+        IdbPutFailure::Data(msg) => dom_error(
+            ExceptionName::Data,
+            format!("Failed to execute '{method}' on '{interface}': {msg}"),
+        ),
+        IdbPutFailure::PayloadTooLarge => dom_error(
+            ExceptionName::QuotaExceeded,
+            "The serialized IndexedDB payload exceeds the size limit.",
+        ),
+    }
+}
+
 fn object_store_write<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
@@ -1455,41 +1568,22 @@ fn object_store_write<'gc, O: OpFront>(
     no_overwrite: bool,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let method = if no_overwrite { "add" } else { "put" };
-    let prepared = input.map_err(|failure| match failure {
-        IdbPutFailure::Deleted => dom_error(
-            ExceptionName::InvalidState,
-            format!("Failed to execute '{method}' on 'IDBObjectStore': The object store has been deleted."),
-        ),
-        IdbPutFailure::Inactive => dom_error(
-            ExceptionName::TransactionInactive,
-            format!("Failed to execute '{method}' on 'IDBObjectStore': The transaction is not active."),
-        ),
-        IdbPutFailure::ReadOnly => dom_error(
-            ExceptionName::ReadOnly,
-            format!("Failed to execute '{method}' on 'IDBObjectStore': The transaction is read-only."),
-        ),
-        IdbPutFailure::Data(msg) => dom_error(
-            ExceptionName::Data,
-            format!("Failed to execute '{method}' on 'IDBObjectStore': {msg}"),
-        ),
-        IdbPutFailure::PayloadTooLarge => dom_error(
-            ExceptionName::QuotaExceeded,
-            "The serialized IndexedDB payload exceeds the size limit.",
-        ),
-    })?;
+    let prepared = input.map_err(|failure| map_put_failure("IDBObjectStore", method, failure))?;
     // Re-check preconditions because JS getters during `StructuredSerializeForStorage`
     // may have deleted the object store or aborted the transaction.
     let info = check_store_request_preconditions(cx, this, true, method)?;
     let store_id = info.store_id;
-    enqueue_store_request(
+    mark_store_has_writes(cx, info.tx, store_id);
+    enqueue_request(
         op,
         cx,
-        this,
+        ReqSource::Store(this),
         info,
         IdbWireOp::Put {
             store_id,
             key: prepared.key.clone(),
             value: prepared.value.clone(),
+            index_keys: prepared.index_keys.clone(),
             no_overwrite,
         },
     )
@@ -1513,13 +1607,42 @@ pub(crate) fn object_store_add<'gc, O: OpFront>(
     object_store_write(op, cx, this, input, true)
 }
 
-fn require_query(query: Result<&WireKeyRange, ()>, method: &str) -> Result<WireKeyRange, ApiError> {
+fn require_query_on(
+    query: Result<&WireKeyRange, ()>,
+    interface: &str,
+    method: &str,
+) -> Result<WireKeyRange, ApiError> {
     query.cloned().map_err(|()| {
         dom_error(
             ExceptionName::Data,
-            format!("Failed to execute '{method}' on 'IDBObjectStore': The parameter is not a valid key or key range."),
+            format!("Failed to execute '{method}' on '{interface}': The parameter is not a valid key or key range."),
         )
     })
+}
+
+fn parse_cursor_direction(
+    direction: Option<&str>,
+    interface: &str,
+    method: &str,
+) -> Result<(IdbCursorDir, IdbCursorDirection), ApiError> {
+    match direction.unwrap_or("next") {
+        "next" => Ok((IdbCursorDir::Next, IdbCursorDirection::Next)),
+        "nextunique" => Ok((IdbCursorDir::NextUnique, IdbCursorDirection::NextUnique)),
+        "prev" => Ok((IdbCursorDir::Prev, IdbCursorDirection::Prev)),
+        "prevunique" => Ok((IdbCursorDir::PrevUnique, IdbCursorDirection::PrevUnique)),
+        other => Err(ApiError::type_error(format!(
+            "Failed to execute '{method}' on '{interface}': The direction provided ('{other}') is not one of 'next', 'nextunique', 'prev', or 'prevunique'."
+        ))),
+    }
+}
+
+fn dir_to_wire(dir: IdbCursorDir) -> IdbCursorDirection {
+    match dir {
+        IdbCursorDir::Next => IdbCursorDirection::Next,
+        IdbCursorDir::NextUnique => IdbCursorDirection::NextUnique,
+        IdbCursorDir::Prev => IdbCursorDirection::Prev,
+        IdbCursorDir::PrevUnique => IdbCursorDirection::PrevUnique,
+    }
 }
 
 pub(crate) fn object_store_delete<'gc, O: OpFront>(
@@ -1529,9 +1652,15 @@ pub(crate) fn object_store_delete<'gc, O: OpFront>(
     query: Result<&WireKeyRange, ()>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, true, "delete")?;
-    let range = require_query(query, "delete")?;
+    let range = require_query_on(query, "IDBObjectStore", "delete")?;
     let store_id = info.store_id;
-    enqueue_store_request(op, cx, this, info, IdbWireOp::Delete { store_id, range })
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Store(this),
+        info,
+        IdbWireOp::Delete { store_id, range },
+    )
 }
 
 pub(crate) fn object_store_clear<'gc, O: OpFront>(
@@ -1541,7 +1670,13 @@ pub(crate) fn object_store_clear<'gc, O: OpFront>(
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, true, "clear")?;
     let store_id = info.store_id;
-    enqueue_store_request(op, cx, this, info, IdbWireOp::Clear { store_id })
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Store(this),
+        info,
+        IdbWireOp::Clear { store_id },
+    )
 }
 
 pub(crate) fn object_store_get<'gc, O: OpFront>(
@@ -1551,9 +1686,17 @@ pub(crate) fn object_store_get<'gc, O: OpFront>(
     query: Result<&WireKeyRange, ()>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, false, "get")?;
-    let range = require_query(query, "get")?;
-    let store_id = info.store_id;
-    enqueue_store_request(op, cx, this, info, IdbWireOp::Get { store_id, range })
+    let range = require_query_on(query, "IDBObjectStore", "get")?;
+    let source = IdbWireQuerySource::ObjectStore {
+        store_id: info.store_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Store(this),
+        info,
+        IdbWireOp::Get { source, range },
+    )
 }
 
 pub(crate) fn object_store_get_key<'gc, O: OpFront>(
@@ -1563,9 +1706,17 @@ pub(crate) fn object_store_get_key<'gc, O: OpFront>(
     query: Result<&WireKeyRange, ()>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, false, "getKey")?;
-    let range = require_query(query, "getKey")?;
-    let store_id = info.store_id;
-    enqueue_store_request(op, cx, this, info, IdbWireOp::GetKey { store_id, range })
+    let range = require_query_on(query, "IDBObjectStore", "getKey")?;
+    let source = IdbWireQuerySource::ObjectStore {
+        store_id: info.store_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Store(this),
+        info,
+        IdbWireOp::GetKey { source, range },
+    )
 }
 
 pub(crate) fn object_store_get_all<'gc, O: OpFront>(
@@ -1576,15 +1727,17 @@ pub(crate) fn object_store_get_all<'gc, O: OpFront>(
     count: Option<u32>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, false, "getAll")?;
-    let range = require_query(query, "getAll")?;
-    let store_id = info.store_id;
-    enqueue_store_request(
+    let range = require_query_on(query, "IDBObjectStore", "getAll")?;
+    let source = IdbWireQuerySource::ObjectStore {
+        store_id: info.store_id,
+    };
+    enqueue_request(
         op,
         cx,
-        this,
+        ReqSource::Store(this),
         info,
         IdbWireOp::GetAll {
-            store_id,
+            source,
             range,
             count,
         },
@@ -1599,15 +1752,17 @@ pub(crate) fn object_store_get_all_keys<'gc, O: OpFront>(
     count: Option<u32>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, false, "getAllKeys")?;
-    let range = require_query(query, "getAllKeys")?;
-    let store_id = info.store_id;
-    enqueue_store_request(
+    let range = require_query_on(query, "IDBObjectStore", "getAllKeys")?;
+    let source = IdbWireQuerySource::ObjectStore {
+        store_id: info.store_id,
+    };
+    enqueue_request(
         op,
         cx,
-        this,
+        ReqSource::Store(this),
         info,
         IdbWireOp::GetAllKeys {
-            store_id,
+            source,
             range,
             count,
         },
@@ -1621,9 +1776,1325 @@ pub(crate) fn object_store_count<'gc, O: OpFront>(
     query: Result<&WireKeyRange, ()>,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let info = check_store_request_preconditions(cx, this, false, "count")?;
-    let range = require_query(query, "count")?;
+    let range = require_query_on(query, "IDBObjectStore", "count")?;
+    let source = IdbWireQuerySource::ObjectStore {
+        store_id: info.store_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Store(this),
+        info,
+        IdbWireOp::Count { source, range },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared openCursor/openKeyCursor helper for both IDBObjectStore and IDBIndex"
+)]
+fn enqueue_open_cursor<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    store: Gc<'gc, IdbObjectStore>,
+    index: Option<(Gc<'gc, IdbIndex>, i64)>,
+    info: StoreTxContext<'gc>,
+    range: WireKeyRange,
+    dom_dir: IdbCursorDir,
+    wire_dir: IdbCursorDirection,
+    key_only: bool,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (store_auto_increment, store_key_path_blob) = cx
+        .with_idb_object_store(store, |st| (st.auto_increment, st.key_path_blob.clone()))
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid object store."))?;
+    let cursor_id = op.next_idb_id();
+    let (req_source, wire_source, index_id, index_gc) = match index {
+        Some((idx_gc, idx_id)) => (
+            ReqSource::Index(idx_gc),
+            IdbWireQuerySource::Index {
+                store_id: info.store_id,
+                index_id: idx_id,
+            },
+            Some(idx_id),
+            Some(idx_gc),
+        ),
+        None => (
+            ReqSource::Store(store),
+            IdbWireQuerySource::ObjectStore {
+                store_id: info.store_id,
+            },
+            None,
+            None,
+        ),
+    };
+    let tx = info.tx;
     let store_id = info.store_id;
-    enqueue_store_request(op, cx, this, info, IdbWireOp::Count { store_id, range })
+    let request = enqueue_request(
+        op,
+        cx,
+        req_source,
+        info,
+        IdbWireOp::OpenCursor {
+            cursor_id,
+            source: wire_source,
+            range,
+            direction: wire_dir,
+            key_only,
+        },
+    )?;
+    let cursor = cx.create_idb_cursor(
+        tx,
+        request,
+        store,
+        index_gc,
+        IdbCursorState {
+            cursor_id,
+            store_id,
+            index_id,
+            direction: dom_dir,
+            key_only,
+            got_value: false,
+            key_bytes: Vec::new(),
+            primary_key_bytes: Vec::new(),
+            value_bytes: None,
+            store_auto_increment,
+            store_key_path_blob,
+        },
+    );
+    cx.set_idb_request_cursor(request, Some(cursor));
+    Ok(request)
+}
+
+pub(crate) fn object_store_open_cursor<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbObjectStore>,
+    query: Result<&WireKeyRange, ()>,
+    direction: Option<&str>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (dom_dir, wire_dir) = parse_cursor_direction(direction, "IDBObjectStore", "openCursor")?;
+    let info = check_store_request_preconditions(cx, this, false, "openCursor")?;
+    let range = require_query_on(query, "IDBObjectStore", "openCursor")?;
+    enqueue_open_cursor(op, cx, this, None, info, range, dom_dir, wire_dir, false)
+}
+
+pub(crate) fn object_store_open_key_cursor<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbObjectStore>,
+    query: Result<&WireKeyRange, ()>,
+    direction: Option<&str>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (dom_dir, wire_dir) = parse_cursor_direction(direction, "IDBObjectStore", "openKeyCursor")?;
+    let info = check_store_request_preconditions(cx, this, false, "openKeyCursor")?;
+    let range = require_query_on(query, "IDBObjectStore", "openKeyCursor")?;
+    enqueue_open_cursor(op, cx, this, None, info, range, dom_dir, wire_dir, true)
+}
+
+fn read_tx_upgrade_info<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    tx: Gc<'gc, EventTargetImpl>,
+) -> (bool, IdbTxLifecycle, u64, u64, u64) {
+    cx.with_idb_state(tx, |state| match state {
+        IdbTargetState::Transaction {
+            mode,
+            lifecycle,
+            transaction_id,
+            scope_id,
+            loader,
+            ..
+        } => (
+            *mode == IdbTxMode::VersionChange,
+            *lifecycle,
+            *transaction_id,
+            *scope_id,
+            *loader,
+        ),
+        _ => (false, IdbTxLifecycle::Finished, 0, 0, 0),
+    })
+    .unwrap_or((false, IdbTxLifecycle::Finished, 0, 0, 0))
+}
+
+pub(crate) fn object_store_create_index<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbObjectStore>,
+    name: &[u16],
+    key_path: &IdbKeyPath,
+    options: &IDBIndexParameters,
+) -> Result<Gc<'gc, IdbIndex>, ApiError> {
+    let Some(tx) = cx.idb_object_store_transaction(this) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid object store.",
+        ));
+    };
+    let (is_upgrade, lifecycle, transaction_id, scope_id, loader) = read_tx_upgrade_info(cx, tx);
+    if !is_upgrade {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'createIndex' on 'IDBObjectStore': The database is not running a version change transaction.",
+        ));
+    }
+    let (store_id, deleted, store_auto_increment, store_key_path_blob) = cx
+        .with_idb_object_store(this, |st| {
+            (
+                st.store_id,
+                st.deleted,
+                st.auto_increment,
+                st.key_path_blob.clone(),
+            )
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid object store."))?;
+    if deleted {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'createIndex' on 'IDBObjectStore': The object store has been deleted.",
+        ));
+    }
+    if lifecycle != IdbTxLifecycle::Active {
+        return Err(dom_error(
+            ExceptionName::TransactionInactive,
+            "Failed to execute 'createIndex' on 'IDBObjectStore': The transaction is not active.",
+        ));
+    }
+    if !key_path.is_valid() {
+        return Err(dom_error(
+            ExceptionName::Syntax,
+            "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.",
+        ));
+    }
+    let key_path_blob = key_path.encode_blob().map_err(|_| {
+        dom_error(
+            ExceptionName::Syntax,
+            "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.",
+        )
+    })?;
+    let unique = options.unique;
+    let multi_entry = options.multiEntry;
+    let Some(db) = cx.idb_target_db(tx) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+    };
+    let name_vec = name.to_vec();
+    let (index_id, sorted_index_names, needs_backfill) = cx
+        .with_idb_state(db, |state| {
+            let IdbTargetState::Database {
+                next_index_id,
+                stores,
+                ..
+            } = state
+            else {
+                return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+            };
+            let Some(store_meta) = stores.iter_mut().find(|s| s.id == store_id) else {
+                return Err(dom_error(
+                    ExceptionName::InvalidState,
+                    "Failed to execute 'createIndex' on 'IDBObjectStore': The object store has been deleted.",
+                ));
+            };
+            if store_meta.indexes.iter().any(|idx| idx.name == name_vec) {
+                return Err(dom_error(
+                    ExceptionName::Constraint,
+                    "Failed to execute 'createIndex' on 'IDBObjectStore': An index with the specified name already exists.",
+                ));
+            }
+            if multi_entry && matches!(key_path, IdbKeyPath::Sequence(_)) {
+                return Err(dom_error(
+                    ExceptionName::InvalidAccess,
+                    "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument was an array and the multiEntry option is true.",
+                ));
+            }
+            let index_id = *next_index_id;
+            let bumped = index_id.checked_add(1).ok_or_else(|| {
+                dom_error(
+                    ExceptionName::Data,
+                    "Failed to execute 'createIndex' on 'IDBObjectStore': Index id overflow.",
+                )
+            })?;
+            *next_index_id = bumped;
+            store_meta.indexes.push(IdbIndexMeta {
+                id: index_id,
+                name: name_vec.clone(),
+                key_path_blob: key_path_blob.clone(),
+                unique,
+                multi_entry,
+            });
+            store_meta.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            let names: Vec<Vec<u16>> = store_meta.indexes.iter().map(|i| i.name.clone()).collect();
+            Ok((index_id, names, store_meta.has_writes))
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid database."))??;
+    cx.with_idb_object_store(this, |st| {
+        st.index_names = sorted_index_names;
+    });
+    if let Some(source) = source_from_op_ids(op, scope_id, loader) {
+        send_from_op(
+            op,
+            IdbHostRequest::SubmitOp {
+                source,
+                transaction_id,
+                request_id: 0,
+                op: IdbWireOp::CreateIndex {
+                    store_id,
+                    index_id,
+                    name: IdbString(name_vec.clone()),
+                    key_path: key_path.clone(),
+                    unique,
+                    multi_entry,
+                },
+            },
+        );
+        if needs_backfill {
+            let scan_request_id = op.next_idb_id();
+            cx.with_idb_state(tx, |state| {
+                if let IdbTargetState::Transaction {
+                    pending_requests,
+                    pending_backfills,
+                    ..
+                } = state
+                {
+                    *pending_requests = pending_requests.saturating_add(1);
+                    pending_backfills.push(IdbPendingBackfill {
+                        request_id: scan_request_id,
+                        store_id,
+                        index_id,
+                        index_key_path_blob: key_path_blob.clone(),
+                        multi_entry,
+                        store_auto_increment,
+                        store_key_path_blob,
+                    });
+                }
+            });
+            send_from_op(
+                op,
+                IdbHostRequest::SubmitOp {
+                    source,
+                    transaction_id,
+                    request_id: scan_request_id,
+                    op: IdbWireOp::ScanStoreRecords { store_id },
+                },
+            );
+        }
+    }
+    let handle = cx.create_idb_index(
+        this,
+        IdbIndexState {
+            index_id,
+            store_id,
+            name: name_vec,
+            key_path_blob,
+            unique,
+            multi_entry,
+            deleted: false,
+            created_in_upgrade: true,
+        },
+    );
+    cx.idb_store_register_index(this, handle);
+    Ok(handle)
+}
+
+pub(crate) fn object_store_delete_index<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbObjectStore>,
+    name: &[u16],
+) -> Result<(), ApiError> {
+    let Some(tx) = cx.idb_object_store_transaction(this) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid object store.",
+        ));
+    };
+    let (is_upgrade, lifecycle, transaction_id, scope_id, loader) = read_tx_upgrade_info(cx, tx);
+    if !is_upgrade {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'deleteIndex' on 'IDBObjectStore': The database is not running a version change transaction.",
+        ));
+    }
+    let (store_id, deleted) = cx
+        .with_idb_object_store(this, |st| (st.store_id, st.deleted))
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid object store."))?;
+    if deleted {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'deleteIndex' on 'IDBObjectStore': The object store has been deleted.",
+        ));
+    }
+    if lifecycle != IdbTxLifecycle::Active {
+        return Err(dom_error(
+            ExceptionName::TransactionInactive,
+            "Failed to execute 'deleteIndex' on 'IDBObjectStore': The transaction is not active.",
+        ));
+    }
+    let Some(db) = cx.idb_target_db(tx) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+    };
+    let (index_id, sorted_index_names) = cx
+        .with_idb_state(db, |state| {
+            let IdbTargetState::Database { stores, .. } = state else {
+                return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+            };
+            let Some(store_meta) = stores.iter_mut().find(|s| s.id == store_id) else {
+                return Err(dom_error(
+                    ExceptionName::InvalidState,
+                    "Failed to execute 'deleteIndex' on 'IDBObjectStore': The object store has been deleted.",
+                ));
+            };
+            let Some(pos) = store_meta
+                .indexes
+                .iter()
+                .position(|idx| idx.name.as_slice() == name)
+            else {
+                return Err(dom_error(
+                    ExceptionName::NotFound,
+                    "Failed to execute 'deleteIndex' on 'IDBObjectStore': The specified index was not found.",
+                ));
+            };
+            let index_id = store_meta.indexes.remove(pos).id;
+            let names: Vec<Vec<u16>> = store_meta.indexes.iter().map(|i| i.name.clone()).collect();
+            Ok((index_id, names))
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid database."))??;
+    cx.with_idb_object_store(this, |st| {
+        st.index_names = sorted_index_names;
+    });
+    if let Some(handle) = cx.idb_store_find_index(this, index_id) {
+        cx.with_idb_index(handle, |st| {
+            st.deleted = true;
+        });
+    }
+    if let Some(source) = source_from_op_ids(op, scope_id, loader) {
+        send_from_op(
+            op,
+            IdbHostRequest::SubmitOp {
+                source,
+                transaction_id,
+                request_id: 0,
+                op: IdbWireOp::DeleteIndex { store_id, index_id },
+            },
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn object_store_index<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbObjectStore>,
+    name: &[u16],
+) -> Result<Gc<'gc, IdbIndex>, ApiError> {
+    let (store_id, deleted) = cx
+        .with_idb_object_store(this, |st| (st.store_id, st.deleted))
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid object store."))?;
+    if deleted {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'index' on 'IDBObjectStore': The object store has been deleted.",
+        ));
+    }
+    let Some(tx) = cx.idb_object_store_transaction(this) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid object store.",
+        ));
+    };
+    let finished = cx
+        .with_idb_state(tx, |state| {
+            matches!(
+                state,
+                IdbTargetState::Transaction {
+                    lifecycle: IdbTxLifecycle::Finished,
+                    ..
+                }
+            )
+        })
+        .unwrap_or(true);
+    if finished {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'index' on 'IDBObjectStore': The transaction has finished.",
+        ));
+    }
+    let Some(db) = cx.idb_target_db(tx) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+    };
+    let meta = cx
+        .with_idb_state(db, |state| {
+            let IdbTargetState::Database { stores, .. } = state else {
+                return None;
+            };
+            stores
+                .iter()
+                .find(|s| s.id == store_id)?
+                .indexes
+                .iter()
+                .find(|idx| idx.name.as_slice() == name)
+                .cloned()
+        })
+        .flatten()
+        .ok_or_else(|| {
+            dom_error(
+                ExceptionName::NotFound,
+                "Failed to execute 'index' on 'IDBObjectStore': The specified index was not found.",
+            )
+        })?;
+    if let Some(existing) = cx.idb_store_find_index(this, meta.id) {
+        return Ok(existing);
+    }
+    let handle = cx.create_idb_index(
+        this,
+        IdbIndexState {
+            index_id: meta.id,
+            store_id,
+            name: meta.name,
+            key_path_blob: meta.key_path_blob,
+            unique: meta.unique,
+            multi_entry: meta.multi_entry,
+            deleted: false,
+            created_in_upgrade: false,
+        },
+    );
+    cx.idb_store_register_index(this, handle);
+    Ok(handle)
+}
+
+// --- IDBIndex ---
+
+pub(crate) fn index_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+) -> Result<Vec<u16>, ApiError> {
+    Ok(cx
+        .with_idb_index(this, |st| st.name.clone())
+        .unwrap_or_default())
+}
+
+pub(crate) fn index_set_name<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    new_name: &[u16],
+) -> Result<(), ApiError> {
+    let Some(store) = cx.idb_index_object_store(this) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid index."));
+    };
+    let Some(tx) = cx.idb_object_store_transaction(store) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid object store.",
+        ));
+    };
+    let (is_upgrade, lifecycle, transaction_id, scope_id, loader) = read_tx_upgrade_info(cx, tx);
+    if !is_upgrade {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to set the 'name' property on 'IDBIndex': The index's transaction is not an upgrade transaction.",
+        ));
+    }
+    let store_deleted = cx
+        .with_idb_object_store(store, |st| st.deleted)
+        .unwrap_or(true);
+    let (index_id, store_id, deleted, current_name) = cx
+        .with_idb_index(this, |st| {
+            (st.index_id, st.store_id, st.deleted, st.name.clone())
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid index."))?;
+    if deleted || store_deleted {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to set the 'name' property on 'IDBIndex': The index or its object store has been deleted.",
+        ));
+    }
+    if lifecycle != IdbTxLifecycle::Active {
+        return Err(dom_error(
+            ExceptionName::TransactionInactive,
+            "Failed to set the 'name' property on 'IDBIndex': The transaction is not active.",
+        ));
+    }
+    if current_name.as_slice() == new_name {
+        return Ok(());
+    }
+    let Some(db) = cx.idb_target_db(tx) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+    };
+    let new_vec = new_name.to_vec();
+    let updated_names = cx
+        .with_idb_state(db, |state| {
+            let IdbTargetState::Database { stores, .. } = state else {
+                return Err(dom_error(ExceptionName::InvalidState, "Invalid database."));
+            };
+            let Some(store_meta) = stores.iter_mut().find(|s| s.id == store_id) else {
+                return Err(dom_error(
+                    ExceptionName::InvalidState,
+                    "Failed to set the 'name' property on 'IDBIndex': The object store has been deleted.",
+                ));
+            };
+            if store_meta
+                .indexes
+                .iter()
+                .any(|idx| idx.id != index_id && idx.name == new_vec)
+            {
+                return Err(dom_error(
+                    ExceptionName::Constraint,
+                    "Failed to set the 'name' property on 'IDBIndex': An index with the specified name already exists.",
+                ));
+            }
+            let Some(entry) = store_meta.indexes.iter_mut().find(|idx| idx.id == index_id) else {
+                return Err(dom_error(
+                    ExceptionName::InvalidState,
+                    "Failed to set the 'name' property on 'IDBIndex': The index has been deleted.",
+                ));
+            };
+            entry.name = new_vec.clone();
+            store_meta.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(store_meta
+                .indexes
+                .iter()
+                .map(|i| i.name.clone())
+                .collect::<Vec<_>>())
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid database."))??;
+    cx.with_idb_index(this, |st| {
+        st.name = new_vec.clone();
+    });
+    cx.with_idb_object_store(store, |st| {
+        st.index_names = updated_names;
+    });
+    if let Some(source) = source_from_op_ids(op, scope_id, loader) {
+        send_from_op(
+            op,
+            IdbHostRequest::SubmitOp {
+                source,
+                transaction_id,
+                request_id: 0,
+                op: IdbWireOp::RenameIndex {
+                    store_id,
+                    index_id,
+                    new_name: IdbString(new_vec),
+                },
+            },
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn index_object_store<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+) -> Result<Gc<'gc, IdbObjectStore>, ApiError> {
+    cx.idb_index_object_store(this)
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid index."))
+}
+
+pub(crate) fn index_key_path<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+) -> Result<IdbKeyPathOwner, ApiError> {
+    Ok(IdbKeyPathOwner::Index(Persistent::new(cx.gc, this)))
+}
+
+pub(crate) fn index_multi_entry<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+) -> Result<bool, ApiError> {
+    Ok(cx
+        .with_idb_index(this, |st| st.multi_entry)
+        .unwrap_or(false))
+}
+
+pub(crate) fn index_unique<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+) -> Result<bool, ApiError> {
+    Ok(cx.with_idb_index(this, |st| st.unique).unwrap_or(false))
+}
+
+fn check_index_request_preconditions<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    index: Gc<'gc, IdbIndex>,
+    method: &str,
+) -> Result<(Gc<'gc, IdbObjectStore>, i64, StoreTxContext<'gc>), ApiError> {
+    let (index_id, deleted) = cx
+        .with_idb_index(index, |st| (st.index_id, st.deleted))
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid index."))?;
+    let Some(store) = cx.idb_index_object_store(index) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid index."));
+    };
+    let (store_id, store_deleted) = cx
+        .with_idb_object_store(store, |st| (st.store_id, st.deleted))
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid object store."))?;
+    if deleted || store_deleted {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            format!(
+                "Failed to execute '{method}' on 'IDBIndex': The index or its object store has been deleted."
+            ),
+        ));
+    }
+    let Some(tx) = cx.idb_object_store_transaction(store) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid object store.",
+        ));
+    };
+    let Some(context) = cx.idb_target_context(tx) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid transaction.",
+        ));
+    };
+    let (transaction_id, scope_id, loader) = cx
+        .with_idb_state(tx, |state| {
+            let IdbTargetState::Transaction {
+                transaction_id,
+                scope_id,
+                loader,
+                lifecycle,
+                ..
+            } = state
+            else {
+                return Err(dom_error(
+                    ExceptionName::InvalidState,
+                    "Invalid transaction.",
+                ));
+            };
+            if *lifecycle != IdbTxLifecycle::Active {
+                return Err(dom_error(
+                    ExceptionName::TransactionInactive,
+                    format!(
+                        "Failed to execute '{method}' on 'IDBIndex': The transaction is not active."
+                    ),
+                ));
+            }
+            Ok((*transaction_id, *scope_id, *loader))
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid transaction."))??;
+    Ok((
+        store,
+        index_id,
+        StoreTxContext {
+            store_id,
+            tx,
+            context,
+            transaction_id,
+            scope_id,
+            loader,
+        },
+    ))
+}
+
+pub(crate) fn index_get<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (_, index_id, info) = check_index_request_preconditions(cx, this, "get")?;
+    let range = require_query_on(query, "IDBIndex", "get")?;
+    let source = IdbWireQuerySource::Index {
+        store_id: info.store_id,
+        index_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Index(this),
+        info,
+        IdbWireOp::Get { source, range },
+    )
+}
+
+pub(crate) fn index_get_key<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (_, index_id, info) = check_index_request_preconditions(cx, this, "getKey")?;
+    let range = require_query_on(query, "IDBIndex", "getKey")?;
+    let source = IdbWireQuerySource::Index {
+        store_id: info.store_id,
+        index_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Index(this),
+        info,
+        IdbWireOp::GetKey { source, range },
+    )
+}
+
+pub(crate) fn index_get_all<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+    count: Option<u32>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (_, index_id, info) = check_index_request_preconditions(cx, this, "getAll")?;
+    let range = require_query_on(query, "IDBIndex", "getAll")?;
+    let source = IdbWireQuerySource::Index {
+        store_id: info.store_id,
+        index_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Index(this),
+        info,
+        IdbWireOp::GetAll {
+            source,
+            range,
+            count,
+        },
+    )
+}
+
+pub(crate) fn index_get_all_keys<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+    count: Option<u32>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (_, index_id, info) = check_index_request_preconditions(cx, this, "getAllKeys")?;
+    let range = require_query_on(query, "IDBIndex", "getAllKeys")?;
+    let source = IdbWireQuerySource::Index {
+        store_id: info.store_id,
+        index_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Index(this),
+        info,
+        IdbWireOp::GetAllKeys {
+            source,
+            range,
+            count,
+        },
+    )
+}
+
+pub(crate) fn index_count<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (_, index_id, info) = check_index_request_preconditions(cx, this, "count")?;
+    let range = require_query_on(query, "IDBIndex", "count")?;
+    let source = IdbWireQuerySource::Index {
+        store_id: info.store_id,
+        index_id,
+    };
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Index(this),
+        info,
+        IdbWireOp::Count { source, range },
+    )
+}
+
+pub(crate) fn index_open_cursor<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+    direction: Option<&str>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (dom_dir, wire_dir) = parse_cursor_direction(direction, "IDBIndex", "openCursor")?;
+    let (store, index_id, info) = check_index_request_preconditions(cx, this, "openCursor")?;
+    let range = require_query_on(query, "IDBIndex", "openCursor")?;
+    enqueue_open_cursor(
+        op,
+        cx,
+        store,
+        Some((this, index_id)),
+        info,
+        range,
+        dom_dir,
+        wire_dir,
+        false,
+    )
+}
+
+pub(crate) fn index_open_key_cursor<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbIndex>,
+    query: Result<&WireKeyRange, ()>,
+    direction: Option<&str>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let (dom_dir, wire_dir) = parse_cursor_direction(direction, "IDBIndex", "openKeyCursor")?;
+    let (store, index_id, info) = check_index_request_preconditions(cx, this, "openKeyCursor")?;
+    let range = require_query_on(query, "IDBIndex", "openKeyCursor")?;
+    enqueue_open_cursor(
+        op,
+        cx,
+        store,
+        Some((this, index_id)),
+        info,
+        range,
+        dom_dir,
+        wire_dir,
+        true,
+    )
+}
+
+// --- IDBCursor / IDBCursorWithValue ---
+
+pub(crate) fn cursor_source<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<IdbSourceObject, ApiError> {
+    if let Some(index) = cx.idb_cursor_source_index(this) {
+        return Ok(IdbSourceObject::Index(Persistent::new(cx.gc, index)));
+    }
+    let store = cx
+        .idb_cursor_source_store(this)
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid cursor."))?;
+    Ok(IdbSourceObject::Store(Persistent::new(cx.gc, store)))
+}
+
+pub(crate) fn cursor_direction<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<DomStr<'static>, ApiError> {
+    let dir = cx
+        .with_idb_cursor(this, |st| dir_to_wire(st.direction).as_str())
+        .unwrap_or("next");
+    Ok(DomStr::Fresh(dir.into()))
+}
+
+pub(crate) fn cursor_key<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<Persistent<IdbCursor>, ApiError> {
+    Ok(Persistent::new(cx.gc, this))
+}
+
+pub(crate) fn cursor_primary_key<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<Persistent<IdbCursor>, ApiError> {
+    Ok(Persistent::new(cx.gc, this))
+}
+
+pub(crate) fn cursor_request<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    cx.idb_cursor_request(this)
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid cursor."))
+}
+
+pub(crate) fn cursor_value<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<Persistent<IdbCursor>, ApiError> {
+    Ok(Persistent::new(cx.gc, this))
+}
+
+fn is_cursor_source_deleted<'gc>(cx: &dom::Cx<'_, 'gc>, cursor: Gc<'gc, IdbCursor>) -> bool {
+    let store_deleted = cx
+        .idb_cursor_source_store(cursor)
+        .and_then(|store| cx.with_idb_object_store(store, |st| st.deleted))
+        .unwrap_or(true);
+    let index_deleted = cx
+        .idb_cursor_source_index(cursor)
+        .and_then(|index| cx.with_idb_index(index, |st| st.deleted))
+        .unwrap_or(false);
+    store_deleted || index_deleted
+}
+
+struct CursorTxContext<'gc> {
+    tx: Gc<'gc, EventTargetImpl>,
+    request: Gc<'gc, EventTargetImpl>,
+    context: Gc<'gc, ExecutionContext>,
+    transaction_id: u64,
+    scope_id: u64,
+    loader: u64,
+    cursor_id: u64,
+    store_id: i64,
+    is_index: bool,
+    direction: IdbCursorDir,
+    key_only: bool,
+    got_value: bool,
+    key_bytes: Vec<u8>,
+    primary_key_bytes: Vec<u8>,
+}
+
+fn check_cursor_base<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    cursor: Gc<'gc, IdbCursor>,
+    require_write: bool,
+    method: &str,
+) -> Result<CursorTxContext<'gc>, ApiError> {
+    let Some(tx) = cx.idb_cursor_transaction(cursor) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid cursor."));
+    };
+    let Some(request) = cx.idb_cursor_request(cursor) else {
+        return Err(dom_error(ExceptionName::InvalidState, "Invalid cursor."));
+    };
+    let Some(context) = cx.idb_target_context(tx) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Invalid transaction.",
+        ));
+    };
+    let (transaction_id, scope_id, loader) = cx
+        .with_idb_state(tx, |state| {
+            let IdbTargetState::Transaction {
+                transaction_id,
+                scope_id,
+                loader,
+                mode,
+                lifecycle,
+                ..
+            } = state
+            else {
+                return Err(dom_error(ExceptionName::InvalidState, "Invalid transaction."));
+            };
+            if *lifecycle != IdbTxLifecycle::Active {
+                return Err(dom_error(
+                    ExceptionName::TransactionInactive,
+                    format!("Failed to execute '{method}' on 'IDBCursor': The transaction is not active."),
+                ));
+            }
+            if require_write && *mode == IdbTxMode::ReadOnly {
+                return Err(dom_error(
+                    ExceptionName::ReadOnly,
+                    format!("Failed to execute '{method}' on 'IDBCursor': The transaction is read-only."),
+                ));
+            }
+            Ok((*transaction_id, *scope_id, *loader))
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid transaction."))??;
+    if is_cursor_source_deleted(cx, cursor) {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            format!(
+                "Failed to execute '{method}' on 'IDBCursor': The cursor's source or effective object store has been deleted."
+            ),
+        ));
+    }
+    let snapshot = cx
+        .with_idb_cursor(cursor, |st| {
+            (
+                st.cursor_id,
+                st.store_id,
+                st.index_id.is_some(),
+                st.direction,
+                st.key_only,
+                st.got_value,
+                st.key_bytes.clone(),
+                st.primary_key_bytes.clone(),
+            )
+        })
+        .ok_or_else(|| dom_error(ExceptionName::InvalidState, "Invalid cursor."))?;
+    Ok(CursorTxContext {
+        tx,
+        request,
+        context,
+        transaction_id,
+        scope_id,
+        loader,
+        cursor_id: snapshot.0,
+        store_id: snapshot.1,
+        is_index: snapshot.2,
+        direction: snapshot.3,
+        key_only: snapshot.4,
+        got_value: snapshot.5,
+        key_bytes: snapshot.6,
+        primary_key_bytes: snapshot.7,
+    })
+}
+
+fn dispatch_cursor_step<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    cursor: Gc<'gc, IdbCursor>,
+    info: CursorTxContext<'gc>,
+    wire_op: IdbWireOp,
+) -> Result<(), ApiError> {
+    let Some(source) = source_from_op_ids(op, info.scope_id, info.loader) else {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "The transaction is no longer attached to an active scope.",
+        ));
+    };
+    cx.with_idb_cursor(cursor, |st| {
+        st.got_value = false;
+    });
+    let request_id = op.next_idb_id();
+    cx.with_idb_state(info.request, |state| {
+        if let IdbTargetState::Request {
+            request_id: id_slot,
+            ready_state,
+            error,
+            result_kind,
+            ..
+        } = state
+        {
+            *id_slot = request_id;
+            *ready_state = IdbReadyState::Pending;
+            *error = None;
+            *result_kind = IdbRequestResultKind::Undefined;
+        }
+    });
+    cx.set_idb_result_cached(info.request, false);
+    cx.set_idb_error_cached(info.request, false);
+    cx.set_idb_request_cursor(info.request, Some(cursor));
+    cx.idb_register_request(info.context, info.request);
+    cx.idb_tx_push_request(info.tx, info.request);
+    cx.with_idb_state(info.tx, |state| {
+        if let IdbTargetState::Transaction {
+            pending_requests, ..
+        } = state
+        {
+            *pending_requests = pending_requests.saturating_add(1);
+        }
+    });
+    send_from_op(
+        op,
+        IdbHostRequest::SubmitOp {
+            source,
+            transaction_id: info.transaction_id,
+            request_id,
+            op: wire_op,
+        },
+    );
+    Ok(())
+}
+
+pub(crate) fn cursor_advance<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+    count: Option<u32>,
+) -> Result<(), ApiError> {
+    let Some(count) = count else {
+        return Err(ApiError::type_error(
+            "Failed to execute 'advance' on 'IDBCursor': Value is outside the 'unsigned long' value range.",
+        ));
+    };
+    if count == 0 {
+        return Err(ApiError::type_error(
+            "Failed to execute 'advance' on 'IDBCursor': A count argument with value 0 (zero) was supplied, must be greater than 0.",
+        ));
+    }
+    let info = check_cursor_base(cx, this, false, "advance")?;
+    if !info.got_value {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'advance' on 'IDBCursor': The cursor is being iterated or has iterated past its end.",
+        ));
+    }
+    let cursor_id = info.cursor_id;
+    dispatch_cursor_step(
+        op,
+        cx,
+        this,
+        info,
+        IdbWireOp::CursorAdvance { cursor_id, count },
+    )
+}
+
+pub(crate) fn cursor_continue<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+    key: Option<Result<&EncodedIdbKey, ()>>,
+) -> Result<(), ApiError> {
+    let info = check_cursor_base(cx, this, false, "continue")?;
+    if !info.got_value {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'continue' on 'IDBCursor': The cursor is being iterated or has iterated past its end.",
+        ));
+    }
+    let target_key = match key {
+        None => None,
+        Some(Ok(encoded)) => {
+            let ascending = matches!(
+                info.direction,
+                IdbCursorDir::Next | IdbCursorDir::NextUnique
+            );
+            let target = encoded.as_bytes();
+            let current = info.key_bytes.as_slice();
+            if (ascending && target <= current) || (!ascending && target >= current) {
+                return Err(dom_error(
+                    ExceptionName::Data,
+                    "Failed to execute 'continue' on 'IDBCursor': The parameter is less than or equal to this cursor's position.",
+                ));
+            }
+            Some(encoded.clone())
+        }
+        Some(Err(())) => {
+            return Err(dom_error(
+                ExceptionName::Data,
+                "Failed to execute 'continue' on 'IDBCursor': The parameter is not a valid key.",
+            ));
+        }
+    };
+    let cursor_id = info.cursor_id;
+    dispatch_cursor_step(
+        op,
+        cx,
+        this,
+        info,
+        IdbWireOp::CursorContinue {
+            cursor_id,
+            key: target_key,
+            primary_key: None,
+        },
+    )
+}
+
+pub(crate) fn cursor_continue_primary_key<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+    key: Result<&EncodedIdbKey, ()>,
+    primary_key: Result<&EncodedIdbKey, ()>,
+) -> Result<(), ApiError> {
+    let info = check_cursor_base(cx, this, false, "continuePrimaryKey")?;
+    if !info.is_index {
+        return Err(dom_error(
+            ExceptionName::InvalidAccess,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor's source is not an index.",
+        ));
+    }
+    if matches!(
+        info.direction,
+        IdbCursorDir::NextUnique | IdbCursorDir::PrevUnique
+    ) {
+        return Err(dom_error(
+            ExceptionName::InvalidAccess,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor's direction is not 'next' or 'prev'.",
+        ));
+    }
+    if !info.got_value {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor is being iterated or has iterated past its end.",
+        ));
+    }
+    let key = key.map_err(|()| {
+        dom_error(
+            ExceptionName::Data,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The key parameter is not a valid key.",
+        )
+    })?;
+    let primary_key = primary_key.map_err(|()| {
+        dom_error(
+            ExceptionName::Data,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The primaryKey parameter is not a valid key.",
+        )
+    })?;
+    let ascending = info.direction == IdbCursorDir::Next;
+    let target_pair = (key.as_bytes(), primary_key.as_bytes());
+    let current_pair = (info.key_bytes.as_slice(), info.primary_key_bytes.as_slice());
+    if (ascending && target_pair <= current_pair) || (!ascending && target_pair >= current_pair) {
+        return Err(dom_error(
+            ExceptionName::Data,
+            "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The target position does not advance the cursor.",
+        ));
+    }
+    let cursor_id = info.cursor_id;
+    dispatch_cursor_step(
+        op,
+        cx,
+        this,
+        info,
+        IdbWireOp::CursorContinue {
+            cursor_id,
+            key: Some(key.clone()),
+            primary_key: Some(primary_key.clone()),
+        },
+    )
+}
+
+pub(crate) fn cursor_update<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+    input: Result<&IdbPreparedCursorUpdate, IdbPutFailure>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let prepared = input.map_err(|failure| map_put_failure("IDBCursor", "update", failure))?;
+    // Re-check preconditions because JS getters during `StructuredSerializeForStorage`
+    // may have aborted the transaction, deleted the source, or stepped the cursor.
+    let info = check_cursor_base(cx, this, true, "update")?;
+    if !info.got_value {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'update' on 'IDBCursor': The cursor is being iterated or has iterated past its end.",
+        ));
+    }
+    if info.key_only {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'update' on 'IDBCursor': The cursor is a key cursor.",
+        ));
+    }
+    mark_store_has_writes(cx, info.tx, info.store_id);
+    let cursor_id = info.cursor_id;
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Cursor(this),
+        StoreTxContext {
+            store_id: info.store_id,
+            tx: info.tx,
+            context: info.context,
+            transaction_id: info.transaction_id,
+            scope_id: info.scope_id,
+            loader: info.loader,
+        },
+        IdbWireOp::CursorUpdate {
+            cursor_id,
+            value: prepared.value.clone(),
+            index_keys: prepared.index_keys.clone(),
+        },
+    )
+}
+
+pub(crate) fn cursor_delete<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, IdbCursor>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    let info = check_cursor_base(cx, this, true, "delete")?;
+    if !info.got_value {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'delete' on 'IDBCursor': The cursor is being iterated or has iterated past its end.",
+        ));
+    }
+    if info.key_only {
+        return Err(dom_error(
+            ExceptionName::InvalidState,
+            "Failed to execute 'delete' on 'IDBCursor': The cursor is a key cursor.",
+        ));
+    }
+    let cursor_id = info.cursor_id;
+    enqueue_request(
+        op,
+        cx,
+        ReqSource::Cursor(this),
+        StoreTxContext {
+            store_id: info.store_id,
+            tx: info.tx,
+            context: info.context,
+            transaction_id: info.transaction_id,
+            scope_id: info.scope_id,
+            loader: info.loader,
+        },
+        IdbWireOp::CursorDelete { cursor_id },
+    )
 }
 
 /// Restores committed schema metadata when a `versionchange` transaction aborts
@@ -1672,7 +3143,7 @@ fn revert_upgrade_metadata<'gc>(cx: &dom::Cx<'_, 'gc>, tx: Gc<'gc, EventTargetIm
         }
     });
     for handle in cx.idb_tx_stores(tx) {
-        cx.with_idb_object_store(handle, |st| {
+        let store_id = cx.with_idb_object_store(handle, |st| {
             if st.created_in_upgrade {
                 st.deleted = true;
                 st.index_names.clear();
@@ -1686,7 +3157,23 @@ fn revert_upgrade_metadata<'gc>(cx: &dom::Cx<'_, 'gc>, tx: Gc<'gc, EventTargetIm
             } else {
                 st.deleted = true;
             }
+            st.store_id
         });
+        let orig_store = store_id.and_then(|id| snap.stores.iter().find(|s| s.id == id));
+        for idx_handle in cx.idb_store_indexes(handle) {
+            cx.with_idb_index(idx_handle, |idx| {
+                if idx.created_in_upgrade {
+                    idx.deleted = true;
+                } else if let Some(orig_idx) =
+                    orig_store.and_then(|s| s.indexes.iter().find(|i| i.id == idx.index_id))
+                {
+                    idx.name = orig_idx.name.clone();
+                    idx.deleted = false;
+                } else {
+                    idx.deleted = true;
+                }
+            });
+        }
     }
 }
 
@@ -1779,6 +3266,8 @@ pub(crate) fn transaction_commit<'gc, O: OpFront>(
             scope_id,
             loader,
             lifecycle,
+            pending_requests,
+            pending_backfills,
             finish_sent,
             ..
         } = state
@@ -1795,7 +3284,7 @@ pub(crate) fn transaction_commit<'gc, O: OpFront>(
             ));
         }
         *lifecycle = IdbTxLifecycle::Committing;
-        if *finish_sent {
+        if *finish_sent || *pending_requests > 0 || !pending_backfills.is_empty() {
             Ok(None)
         } else {
             *finish_sent = true;
@@ -2018,6 +3507,7 @@ pub fn handle_event<H: ScriptHost>(
                         store_names,
                         store_ids,
                         pending_requests: 0,
+                        pending_backfills: Vec::new(),
                         dispatch_depth: 1,
                         error: None,
                         explicit_abort: false,
@@ -2404,6 +3894,62 @@ pub(crate) fn unload_document<H: ScriptHost>(host: &mut H, document: &NodeRoot) 
     }
 }
 
+fn abort_tx_from_internal_error<H: ScriptHost>(
+    host: &mut H,
+    context: &Persistent<ExecutionContext>,
+    transaction_id: u64,
+    err: IdbWireError,
+) {
+    let abort_info = host.mutate(|cx| {
+        let ctx = context.get(cx.gc);
+        let tx = cx.idb_find_transaction(ctx, transaction_id)?;
+        let out = cx
+            .with_idb_state(tx, |state| {
+                let IdbTargetState::Transaction {
+                    scope_id,
+                    loader,
+                    lifecycle,
+                    error,
+                    explicit_abort,
+                    finish_sent,
+                    ..
+                } = state
+                else {
+                    return None;
+                };
+                if *lifecycle == IdbTxLifecycle::Finished || *explicit_abort || error.is_some() {
+                    return None;
+                }
+                *lifecycle = IdbTxLifecycle::Committing;
+                *error = Some((err.dom_name().to_owned(), err.dom_message().to_owned()));
+                if *finish_sent {
+                    None
+                } else {
+                    *finish_sent = true;
+                    Some((*scope_id, *loader))
+                }
+            })
+            .flatten();
+        if out.is_some() {
+            cx.set_idb_error_cached(tx, false);
+            revert_upgrade_metadata(cx, tx);
+        }
+        out
+    });
+    if let Some((scope_id, loader)) = abort_info {
+        let worker_token = host.idb_worker_token();
+        if let Some(source) = host
+            .read(|cx| source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader))
+        {
+            host.send_indexed_db(IdbHostRequest::AbortTransaction {
+                source,
+                transaction_id,
+                error: err,
+            });
+        }
+    }
+}
+
 fn handle_op_result<H: ScriptHost>(
     host: &mut H,
     context: &Persistent<ExecutionContext>,
@@ -2412,56 +3958,115 @@ fn handle_op_result<H: ScriptHost>(
     result: Result<IdbWireOpResult, IdbWireError>,
 ) {
     if request_id == 0 {
-        let Err(err) = result else {
+        if let Err(err) = result {
+            abort_tx_from_internal_error(host, context, transaction_id, err);
+        }
+        return;
+    }
+
+    let backfill_match = host.mutate(|cx| {
+        let ctx = context.get(cx.gc);
+        let tx = cx.idb_find_transaction(ctx, transaction_id)?;
+        cx.with_idb_state(tx, |state| {
+            let IdbTargetState::Transaction {
+                scope_id,
+                loader,
+                lifecycle,
+                pending_requests,
+                pending_backfills,
+                error,
+                explicit_abort,
+                ..
+            } = state
+            else {
+                return None;
+            };
+            let pos = pending_backfills
+                .iter()
+                .position(|entry| entry.request_id == request_id)?;
+            let entry = pending_backfills.remove(pos);
+            *pending_requests = pending_requests.saturating_sub(1);
+            let alive =
+                *lifecycle != IdbTxLifecycle::Finished && !*explicit_abort && error.is_none();
+            Some((alive, *scope_id, *loader, entry))
+        })
+        .flatten()
+    });
+    if let Some((alive, scope_id, loader, entry)) = backfill_match {
+        if !alive {
             return;
-        };
-        let abort_info = host.mutate(|cx| {
-            let ctx = context.get(cx.gc);
-            let tx = cx.idb_find_transaction(ctx, transaction_id)?;
-            let out = cx
-                .with_idb_state(tx, |state| {
-                    let IdbTargetState::Transaction {
-                        scope_id,
-                        loader,
-                        lifecycle,
-                        error,
-                        explicit_abort,
-                        finish_sent,
-                        ..
-                    } = state
-                    else {
-                        return None;
-                    };
-                    if *lifecycle == IdbTxLifecycle::Finished || *explicit_abort || error.is_some()
-                    {
-                        return None;
-                    }
-                    *lifecycle = IdbTxLifecycle::Committing;
-                    *error = Some((err.dom_name().to_owned(), err.dom_message().to_owned()));
-                    if *finish_sent {
-                        None
-                    } else {
-                        *finish_sent = true;
-                        Some((*scope_id, *loader))
-                    }
-                })
-                .flatten();
-            if out.is_some() {
-                cx.set_idb_error_cached(tx, false);
-                revert_upgrade_metadata(cx, tx);
-            }
-            out
-        });
-        if let Some((scope_id, loader)) = abort_info {
-            let worker_token = host.idb_worker_token();
-            if let Some(source) = host.read(|cx| {
-                source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
-            }) {
-                host.send_indexed_db(IdbHostRequest::AbortTransaction {
-                    source,
-                    transaction_id,
-                    error: err,
+        }
+        match result {
+            Ok(IdbWireOpResult::Records(records)) => {
+                let entries = host.extract_idb_index_backfill(
+                    context,
+                    IdbBackfillInput {
+                        records,
+                        index_key_path_blob: entry.index_key_path_blob,
+                        multi_entry: entry.multi_entry,
+                        store_auto_increment: entry.store_auto_increment,
+                        store_key_path_blob: entry.store_key_path_blob,
+                    },
+                );
+                let worker_token = host.idb_worker_token();
+                let source = host.read(|cx| {
+                    source_for_context(worker_token, cx, context.get(cx.gc), scope_id, loader)
                 });
+                if let Some(source) = source {
+                    host.send_indexed_db(IdbHostRequest::SubmitOp {
+                        source,
+                        transaction_id,
+                        request_id: 0,
+                        op: IdbWireOp::PopulateIndex {
+                            store_id: entry.store_id,
+                            index_id: entry.index_id,
+                            entries,
+                        },
+                    });
+                    let should_commit = host.mutate(|cx| {
+                        let ctx = context.get(cx.gc);
+                        let tx = cx.idb_find_transaction(ctx, transaction_id)?;
+                        cx.with_idb_state(tx, |state| {
+                            let IdbTargetState::Transaction {
+                                lifecycle,
+                                pending_requests,
+                                dispatch_depth,
+                                error,
+                                explicit_abort,
+                                finish_sent,
+                                ..
+                            } = state
+                            else {
+                                return false;
+                            };
+                            let ready = matches!(
+                                *lifecycle,
+                                IdbTxLifecycle::Inactive | IdbTxLifecycle::Committing
+                            ) && *dispatch_depth == 0
+                                && *pending_requests == 0;
+                            if ready && !*explicit_abort && error.is_none() && !*finish_sent {
+                                *lifecycle = IdbTxLifecycle::Committing;
+                                *finish_sent = true;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    if should_commit == Some(true) {
+                        host.send_indexed_db(IdbHostRequest::CommitTransaction {
+                            source,
+                            transaction_id,
+                        });
+                    }
+                }
+            }
+            other => {
+                let err = match other {
+                    Err(err) => err,
+                    Ok(_) => IdbWireError::Unknown("unexpected index backfill reply".to_owned()),
+                };
+                abort_tx_from_internal_error(host, context, transaction_id, err);
             }
         }
         return;
@@ -2500,11 +4105,41 @@ fn handle_op_result<H: ScriptHost>(
         cx.idb_tx_remove_request(tx, req);
         let store_kp_blob = cx
             .idb_request_source_store(req)
+            .or_else(|| {
+                cx.idb_request_source_index(req)
+                    .and_then(|idx| cx.idb_index_object_store(idx))
+            })
             .and_then(|store| cx.with_idb_object_store(store, |st| st.key_path_blob.clone()))
             .flatten();
         let req_error = match result {
             Ok(wire_res) => {
-                let kind = wire_result_to_kind(wire_res, store_kp_blob);
+                let kind = match wire_res {
+                    IdbWireOpResult::Cursor(Some(entry)) => {
+                        if let Some(cursor) = cx.idb_request_cursor(req) {
+                            cx.with_idb_cursor(cursor, |st| {
+                                st.got_value = true;
+                                st.key_bytes = Vec::from(entry.key.into_big_buffer());
+                                st.primary_key_bytes =
+                                    Vec::from(entry.primary_key.into_big_buffer());
+                                st.value_bytes = entry.value.map(Vec::from);
+                            });
+                            cx.clear_idb_cursor_caches(cursor);
+                            IdbRequestResultKind::Cursor
+                        } else {
+                            IdbRequestResultKind::Null
+                        }
+                    }
+                    IdbWireOpResult::Cursor(None) => {
+                        if let Some(cursor) = cx.idb_request_cursor(req) {
+                            cx.with_idb_cursor(cursor, |st| {
+                                st.got_value = false;
+                            });
+                            cx.set_idb_request_cursor(req, None);
+                        }
+                        IdbRequestResultKind::Null
+                    }
+                    other => wire_result_to_kind(other, store_kp_blob),
+                };
                 cx.with_idb_state(req, |state| {
                     if let IdbTargetState::Request {
                         ready_state,
@@ -2606,6 +4241,7 @@ fn wire_result_to_kind(
                 .collect(),
         ),
         IdbWireOpResult::Count(count) => IdbRequestResultKind::Count(count),
+        IdbWireOpResult::Cursor(_) => IdbRequestResultKind::Null,
     }
 }
 
@@ -2647,6 +4283,7 @@ fn finish_tx_event_dispatch<H: ScriptHost>(
                     pending_requests,
                     dispatch_depth,
                     error,
+                    explicit_abort,
                     finish_sent,
                     ..
                 } = state
@@ -2657,37 +4294,42 @@ fn finish_tx_event_dispatch<H: ScriptHost>(
                 if *dispatch_depth > 0 {
                     return Action::None;
                 }
-                let abort_wire = if threw {
+                // Per IndexedDB 3.0, throwing inside a callback after an
+                // explicit `commit()` does not abort a committing transaction,
+                // while an uncanceled request error still does.
+                let abort_wire = if threw && *lifecycle != IdbTxLifecycle::Committing {
                     Some(IdbWireError::Abort)
                 } else {
                     uncanceled_error
                 };
                 if let Some(wire) = abort_wire
-                    && !matches!(
-                        *lifecycle,
-                        IdbTxLifecycle::Committing | IdbTxLifecycle::Finished
-                    )
+                    && *lifecycle != IdbTxLifecycle::Finished
+                    && !*explicit_abort
+                    && !*finish_sent
                 {
                     *lifecycle = IdbTxLifecycle::Committing;
                     aborted_now = true;
                     if error.is_none() {
                         *error = Some((wire.dom_name().to_owned(), wire.dom_message().to_owned()));
                     }
-                    if !*finish_sent {
-                        *finish_sent = true;
-                        return Action::Abort {
-                            transaction_id: *transaction_id,
-                            scope_id: *scope_id,
-                            loader: *loader,
-                            error: wire,
-                        };
-                    }
-                    return Action::None;
+                    *finish_sent = true;
+                    return Action::Abort {
+                        transaction_id: *transaction_id,
+                        scope_id: *scope_id,
+                        loader: *loader,
+                        error: wire,
+                    };
                 }
                 if *lifecycle == IdbTxLifecycle::Active {
                     *lifecycle = IdbTxLifecycle::Inactive;
                 }
-                if *lifecycle == IdbTxLifecycle::Inactive && *pending_requests == 0 && !*finish_sent
+                if matches!(
+                    *lifecycle,
+                    IdbTxLifecycle::Inactive | IdbTxLifecycle::Committing
+                ) && !*explicit_abort
+                    && error.is_none()
+                    && *pending_requests == 0
+                    && !*finish_sent
                 {
                     *lifecycle = IdbTxLifecycle::Committing;
                     *finish_sent = true;
@@ -2754,7 +4396,6 @@ fn settle_transaction<H: ScriptHost>(
         let ctx = context.get(cx.gc);
         let tx = cx.idb_find_transaction(ctx, transaction_id)?;
         cx.idb_unregister_transaction(ctx, tx);
-        cx.idb_clear_request_transaction(ctx, tx);
         let mut clear_cached_err = false;
         cx.with_idb_state(tx, |state| {
             if let IdbTargetState::Transaction {
@@ -2826,6 +4467,11 @@ fn settle_transaction<H: ScriptHost>(
                 }
             }
         }
+        // Clear `transaction` / propagation parent only on remaining pending
+        // `IDBOpenDBRequest` entries after normal transaction requests have
+        // been unregistered so their abort `error` events still bubble to the
+        // transaction and database.
+        cx.idb_clear_request_transaction(ctx, tx);
         if is_abort {
             revert_upgrade_metadata(cx, tx);
         }

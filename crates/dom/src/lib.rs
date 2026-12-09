@@ -194,10 +194,11 @@ pub use image::{
     ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction,
 };
 pub use indexed_db::{
-    DomStringList, IdbContextData, IdbFactory, IdbIndexMeta, IdbKeyRange, IdbKeyRangeData,
-    IdbObjectStore, IdbObjectStoreState, IdbReadyState, IdbRequestResultKind, IdbStoreMeta,
-    IdbTargetData, IdbTargetKind, IdbTargetState, IdbTxDurability, IdbTxLifecycle, IdbTxMode,
-    IdbUpgradeSnapshot, IdbVersionChangeEventData,
+    DomStringList, IdbContextData, IdbCursor, IdbCursorDir, IdbCursorState, IdbFactory, IdbIndex,
+    IdbIndexMeta, IdbIndexState, IdbKeyRange, IdbKeyRangeData, IdbObjectStore, IdbObjectStoreState,
+    IdbPendingBackfill, IdbReadyState, IdbRequestResultKind, IdbStoreMeta, IdbTargetData,
+    IdbTargetKind, IdbTargetState, IdbTxDurability, IdbTxLifecycle, IdbTxMode, IdbUpgradeSnapshot,
+    IdbVersionChangeEventData,
 };
 pub use initiator::{LoadInitiator, StackAsker};
 pub use input::{

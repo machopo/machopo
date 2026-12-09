@@ -885,6 +885,19 @@ pub enum IdbCursorDirection {
     PrevUnique,
 }
 
+impl IdbCursorDirection {
+    /// Returns the WebIDL string spelling of this cursor direction.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::NextUnique => "nextunique",
+            Self::Prev => "prev",
+            Self::PrevUnique => "prevunique",
+        }
+    }
+}
+
 /// Schema snapshot for one index (Chromium's `blink::IndexedDBIndexMetadata`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbIndexMetadata {
@@ -1028,7 +1041,202 @@ pub struct IdbWireRecord {
     pub value: BigBuffer,
 }
 
-/// Single object-store schema or CRUD operation sent over
+/// Extracted index key expression sent with `put` / `add`.
+///
+/// When an `autoIncrement` object store omits its inline primary key
+/// (`key: None`), index key-path segments matching that store's `keyPath` emit
+/// [`Self::GeneratedPrimaryKey`] (including inside compound [`Self::Array`]
+/// keys) so the browser resolves and encodes them atomically once SQLite
+/// generates the numeric primary key. Validation, resolution, and `Drop` all
+/// run iteratively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbWireIndexKey {
+    Exact(EncodedIdbKey),
+    GeneratedPrimaryKey,
+    Array(Vec<IdbWireIndexKey>),
+}
+
+impl IdbWireIndexKey {
+    /// Validates nesting depth (bounded by [`MAX_KEY_DEPTH`]), canonical
+    /// encoded leaves, and cumulative node/byte budget without recursing.
+    pub fn validate_within_budget(
+        &self,
+        total_bytes: &mut usize,
+        max_bytes: usize,
+    ) -> Result<(), IdbWireError> {
+        let mut stack = vec![(0_usize, self)];
+        while let Some((depth, node)) = stack.pop() {
+            match node {
+                Self::Exact(encoded) => {
+                    let cost = encoded.as_bytes().len().max(1);
+                    *total_bytes = total_bytes
+                        .checked_add(cost)
+                        .ok_or(IdbWireError::PayloadTooLarge)?;
+                    if *total_bytes > max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    encoded.validate().map_err(|_| IdbWireError::Data)?;
+                }
+                Self::GeneratedPrimaryKey => {
+                    *total_bytes = total_bytes
+                        .checked_add(9)
+                        .ok_or(IdbWireError::PayloadTooLarge)?;
+                    if *total_bytes > max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                }
+                Self::Array(items) => {
+                    let next_depth = depth.checked_add(1).ok_or(IdbWireError::Data)?;
+                    if next_depth > MAX_KEY_DEPTH {
+                        return Err(IdbWireError::Data);
+                    }
+                    *total_bytes = total_bytes
+                        .checked_add(2)
+                        .ok_or(IdbWireError::PayloadTooLarge)?;
+                    if *total_bytes > max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    for item in items.iter().rev() {
+                        stack.push((next_depth, item));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves any [`Self::GeneratedPrimaryKey`] leaves into a canonical
+    /// [`EncodedIdbKey`]. Pass `None` when the write supplied an explicit key
+    /// so unexpected placeholders fail with [`IdbWireError::Data`].
+    pub fn resolve(
+        &self,
+        generated_primary_key: Option<&EncodedIdbKey>,
+        max_bytes: usize,
+    ) -> Result<EncodedIdbKey, IdbWireError> {
+        enum Step<'a> {
+            Node(&'a IdbWireIndexKey),
+            EndArray,
+        }
+
+        if let Self::Exact(encoded) = self {
+            if encoded.as_bytes().len() > max_bytes {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            encoded.validate().map_err(|_| IdbWireError::Data)?;
+            return Ok(encoded.clone());
+        }
+
+        let mut out = Vec::new();
+        let mut stack = vec![Step::Node(self)];
+        let mut depth = 0_usize;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::EndArray => {
+                    depth = depth.saturating_sub(1);
+                    if out.len() >= max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    out.push(TAG_ARRAY_END);
+                }
+                Step::Node(Self::Exact(encoded)) => {
+                    encoded.validate().map_err(|_| IdbWireError::Data)?;
+                    let bytes = encoded.as_bytes();
+                    let next_len = out
+                        .len()
+                        .checked_add(bytes.len())
+                        .ok_or(IdbWireError::PayloadTooLarge)?;
+                    if next_len > max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    out.extend_from_slice(bytes);
+                }
+                Step::Node(Self::GeneratedPrimaryKey) => {
+                    let pk = generated_primary_key.ok_or(IdbWireError::Data)?;
+                    let bytes = pk.as_bytes();
+                    let next_len = out
+                        .len()
+                        .checked_add(bytes.len())
+                        .ok_or(IdbWireError::PayloadTooLarge)?;
+                    if next_len > max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    out.extend_from_slice(bytes);
+                }
+                Step::Node(Self::Array(items)) => {
+                    let next_depth = depth.checked_add(1).ok_or(IdbWireError::Data)?;
+                    if next_depth > MAX_KEY_DEPTH {
+                        return Err(IdbWireError::Data);
+                    }
+                    if out.len() >= max_bytes {
+                        return Err(IdbWireError::PayloadTooLarge);
+                    }
+                    depth = next_depth;
+                    out.push(TAG_ARRAY);
+                    stack.push(Step::EndArray);
+                    for item in items.iter().rev() {
+                        stack.push(Step::Node(item));
+                    }
+                }
+            }
+        }
+        EncodedIdbKey::from_validated_bytes(out).map_err(|_| IdbWireError::Data)
+    }
+}
+
+impl Drop for IdbWireIndexKey {
+    fn drop(&mut self) {
+        let Self::Array(root_items) = self else {
+            return;
+        };
+        if root_items.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(root_items);
+        while let Some(mut item) = stack.pop() {
+            if let Self::Array(ref mut children) = item {
+                stack.append(children);
+            }
+        }
+    }
+}
+
+/// Extracted index keys targeting one index during `put` / `add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireIndexKeys {
+    pub index_id: i64,
+    pub keys: Vec<IdbWireIndexKey>,
+}
+
+/// Already-resolved index keys targeting one index during `IDBCursor.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireResolvedIndexKeys {
+    pub index_id: i64,
+    pub keys: Vec<EncodedIdbKey>,
+}
+
+/// Extracted index keys for one existing record during async index backfill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireIndexBackfillEntry {
+    pub primary_key: EncodedIdbKey,
+    pub keys: Vec<EncodedIdbKey>,
+}
+
+/// Wire query or cursor target (`IDBObjectStore` or `IDBIndex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbWireQuerySource {
+    ObjectStore { store_id: i64 },
+    Index { store_id: i64, index_id: i64 },
+}
+
+/// Cursor record returned by `OpenCursor`, `CursorAdvance`, or `CursorContinue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireCursorEntry {
+    pub key: EncodedIdbKey,
+    pub primary_key: EncodedIdbKey,
+    pub value: Option<BigBuffer>,
+}
+
+/// Single object-store, index, or cursor operation sent over
 /// [`IdbHostRequest::SubmitOp`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbWireOp {
@@ -1045,10 +1253,33 @@ pub enum IdbWireOp {
         store_id: i64,
         new_name: IdbString,
     },
+    CreateIndex {
+        store_id: i64,
+        index_id: i64,
+        name: IdbString,
+        key_path: IdbKeyPath,
+        unique: bool,
+        multi_entry: bool,
+    },
+    PopulateIndex {
+        store_id: i64,
+        index_id: i64,
+        entries: Vec<IdbWireIndexBackfillEntry>,
+    },
+    DeleteIndex {
+        store_id: i64,
+        index_id: i64,
+    },
+    RenameIndex {
+        store_id: i64,
+        index_id: i64,
+        new_name: IdbString,
+    },
     Put {
         store_id: i64,
         key: Option<EncodedIdbKey>,
         value: BigBuffer,
+        index_keys: Vec<IdbWireIndexKeys>,
         no_overwrite: bool,
     },
     Delete {
@@ -1059,26 +1290,53 @@ pub enum IdbWireOp {
         store_id: i64,
     },
     Get {
-        store_id: i64,
+        source: IdbWireQuerySource,
         range: IdbKeyRange,
     },
     GetKey {
-        store_id: i64,
+        source: IdbWireQuerySource,
         range: IdbKeyRange,
     },
     GetAll {
-        store_id: i64,
+        source: IdbWireQuerySource,
         range: IdbKeyRange,
         count: Option<u32>,
     },
     GetAllKeys {
-        store_id: i64,
+        source: IdbWireQuerySource,
         range: IdbKeyRange,
         count: Option<u32>,
     },
     Count {
-        store_id: i64,
+        source: IdbWireQuerySource,
         range: IdbKeyRange,
+    },
+    ScanStoreRecords {
+        store_id: i64,
+    },
+    OpenCursor {
+        cursor_id: u64,
+        source: IdbWireQuerySource,
+        range: IdbKeyRange,
+        direction: IdbCursorDirection,
+        key_only: bool,
+    },
+    CursorAdvance {
+        cursor_id: u64,
+        count: u32,
+    },
+    CursorContinue {
+        cursor_id: u64,
+        key: Option<EncodedIdbKey>,
+        primary_key: Option<EncodedIdbKey>,
+    },
+    CursorUpdate {
+        cursor_id: u64,
+        value: BigBuffer,
+        index_keys: Vec<IdbWireResolvedIndexKeys>,
+    },
+    CursorDelete {
+        cursor_id: u64,
     },
 }
 
@@ -1094,6 +1352,7 @@ pub enum IdbWireOpResult {
     Records(Vec<IdbWireRecord>),
     Keys(Vec<EncodedIdbKey>),
     Count(u64),
+    Cursor(Option<IdbWireCursorEntry>),
 }
 
 /// Renderer-to-browser IndexedDB request forwarded by `IoThreadHost` directly

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>IndexedDB Scenario</title>
+<p id="result">pending</p>
+<script>
+  const reqP = (req) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  (async () => {
+    const db1 = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("scenario-idb", 1);
+      req.onupgradeneeded = () => {
+        const store = req.result.createObjectStore("items", { keyPath: "id", autoIncrement: true });
+        store.createIndex("by_tag", "tags", { multiEntry: true });
+        store.add({ name: "alpha", tags: ["core", "rust"] });
+        store.add({ name: "beta", tags: ["core"] });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const rtx = db1.transaction("items", "readwrite");
+    const items = rtx.objectStore("items");
+    const coreKeys = await reqP(items.index("by_tag").getAllKeys("core"));
+    const visited = await new Promise((resolve, reject) => {
+      const out = [];
+      const curReq = items.openCursor(null, "prev");
+      curReq.onsuccess = () => {
+        const c = curReq.result;
+        if (!c) {
+          resolve(out);
+          return;
+        }
+        out.push(`${c.value.id}:${c.value.name}`);
+        if (c.value.id === 2) {
+          c.update({ id: 2, name: "beta-2", tags: ["core", "updated"] });
+        }
+        c.continue();
+      };
+      curReq.onerror = () => reject(curReq.error);
+    });
+    await new Promise((resolve, reject) => {
+      rtx.oncomplete = resolve;
+      rtx.onabort = () => reject(new Error("tx aborted"));
+    });
+    db1.close();
+
+    // Upgrade to v2 and backfill a unique index over existing rows.
+    const db2 = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("scenario-idb", 2);
+      req.onupgradeneeded = () => {
+        req.transaction.objectStore("items").createIndex("by_name", "name", { unique: true });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const found = await reqP(db2.transaction("items", "readonly").objectStore("items").index("by_name").get("beta-2"));
+    db2.close();
+    document.getElementById("result").textContent =
+      `core=${coreKeys.join(",")} rev=${visited.join(",")} v2=${found.id}:${found.name}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `error:${err.name}:${err.message}`;
+  });
+</script>

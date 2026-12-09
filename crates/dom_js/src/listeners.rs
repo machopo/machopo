@@ -662,6 +662,18 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn extract_idb_index_backfill(
+        &mut self,
+        _context: &Persistent<dom::ExecutionContext>,
+        input: dom_api::IdbBackfillInput,
+    ) -> Vec<protocol::indexed_db::IdbWireIndexBackfillEntry> {
+        let mut entries = Vec::new();
+        in_script(self.scope, |scope| {
+            entries = crate::indexed_db::extract_index_backfill(scope, input);
+        });
+        entries
+    }
+
     fn pending_input(&mut self, include_continuous: bool) -> Vec<dom_api::PendingInput> {
         pending_input(self.scope, include_continuous)
     }

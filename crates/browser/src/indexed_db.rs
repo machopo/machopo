@@ -8,13 +8,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use ::indexed_db::{
-    ClientId, ConnectionId, IdbError, IdbEvent, IndexedDbContext, QuerySource, RecordInput,
-    RequestId, TransactionId, TxOp, TxOpResult,
+    ClientId, ConnectionId, CursorId, IdbError, IdbEvent, IndexBackfillEntry, IndexKeys,
+    IndexedDbContext, QuerySource, RecordInput, RequestId, TransactionId, TxOp, TxOpResult,
 };
 use protocol::BigBuffer;
 use protocol::indexed_db::{
-    IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbWireError, IdbWireOp, IdbWireOpResult,
-    IdbWireRecord, MAX_IPC_PAYLOAD_BYTES,
+    IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbWireCursorEntry, IdbWireError,
+    IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult, IdbWireQuerySource,
+    IdbWireRecord, IdbWireResolvedIndexKeys, MAX_IPC_PAYLOAD_BYTES,
 };
 use protocol::renderer::RendererMsg;
 use protocol::{SharedWorkerToken, WorkerToken};
@@ -219,26 +220,39 @@ impl IndexedDbHost {
                 request_id,
                 op,
                 ..
-            } => match validate_and_convert_op(op, max_name_units) {
-                Ok(tx_op) => {
-                    self.context.submit_op(
-                        client,
-                        TransactionId(transaction_id),
-                        RequestId(request_id),
-                        tx_op,
-                    );
+            } => {
+                let is_populate = matches!(op, IdbWireOp::PopulateIndex { .. });
+                match validate_and_convert_op(op, max_name_units) {
+                    Ok(tx_op) => {
+                        self.context.submit_op(
+                            client,
+                            TransactionId(transaction_id),
+                            RequestId(request_id),
+                            tx_op,
+                        );
+                    }
+                    Err(error) => {
+                        if is_populate {
+                            // Abort the upgrade transaction so an invalid or
+                            // oversized backfill reply never wedges the barrier.
+                            self.context.abort_transaction(
+                                client,
+                                TransactionId(transaction_id),
+                                from_wire_error(error),
+                            );
+                        } else {
+                            send_event(
+                                reply_to,
+                                IdbClientEvent::OpResult {
+                                    transaction_id,
+                                    request_id,
+                                    result: Err(error),
+                                },
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    send_event(
-                        reply_to,
-                        IdbClientEvent::OpResult {
-                            transaction_id,
-                            request_id,
-                            result: Err(error),
-                        },
-                    );
-                }
-            },
+            }
             IdbHostRequest::CommitTransaction { transaction_id, .. } => {
                 self.context
                     .commit_transaction(client, TransactionId(transaction_id));
@@ -540,6 +554,104 @@ fn validate_key_path_bounds(key_path: &IdbKeyPath, max_units: usize) -> Result<(
     Ok(())
 }
 
+fn convert_query_source(source: IdbWireQuerySource) -> QuerySource {
+    match source {
+        IdbWireQuerySource::ObjectStore { store_id } => QuerySource::ObjectStore { store_id },
+        IdbWireQuerySource::Index { store_id, index_id } => {
+            QuerySource::Index { store_id, index_id }
+        }
+    }
+}
+
+fn validate_wire_index_keys(
+    groups: &[IdbWireIndexKeys],
+    total_bytes: &mut usize,
+) -> Result<(), IdbWireError> {
+    if groups.len() > MAX_SCOPE_STORES {
+        return Err(IdbWireError::PayloadTooLarge);
+    }
+    for group in groups {
+        *total_bytes = total_bytes
+            .checked_add(1)
+            .ok_or(IdbWireError::PayloadTooLarge)?;
+        if *total_bytes > MAX_IPC_PAYLOAD_BYTES {
+            return Err(IdbWireError::PayloadTooLarge);
+        }
+        for key in &group.keys {
+            key.validate_within_budget(total_bytes, MAX_IPC_PAYLOAD_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_resolved_index_keys(
+    groups: Vec<IdbWireResolvedIndexKeys>,
+    total_bytes: &mut usize,
+) -> Result<Vec<IndexKeys>, IdbWireError> {
+    if groups.len() > MAX_SCOPE_STORES {
+        return Err(IdbWireError::PayloadTooLarge);
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        *total_bytes = total_bytes
+            .checked_add(1)
+            .ok_or(IdbWireError::PayloadTooLarge)?;
+        if *total_bytes > MAX_IPC_PAYLOAD_BYTES {
+            return Err(IdbWireError::PayloadTooLarge);
+        }
+        for key in &group.keys {
+            let cost = key.as_bytes().len().max(1);
+            *total_bytes = total_bytes
+                .checked_add(cost)
+                .ok_or(IdbWireError::PayloadTooLarge)?;
+            if *total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            key.validate().map_err(|_| IdbWireError::Data)?;
+        }
+        out.push(IndexKeys {
+            index_id: group.index_id,
+            keys: group.keys,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_backfill(
+    entries: Vec<IdbWireIndexBackfillEntry>,
+) -> Result<Vec<IndexBackfillEntry>, IdbWireError> {
+    let mut total_bytes = 0_usize;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let pk_cost = entry.primary_key.as_bytes().len().max(1);
+        total_bytes = total_bytes
+            .checked_add(pk_cost)
+            .ok_or(IdbWireError::PayloadTooLarge)?;
+        if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+            return Err(IdbWireError::PayloadTooLarge);
+        }
+        entry
+            .primary_key
+            .validate()
+            .map_err(|_| IdbWireError::Data)?;
+        for key in &entry.keys {
+            let cost = key.as_bytes().len().max(1);
+            total_bytes = total_bytes
+                .checked_add(cost)
+                .ok_or(IdbWireError::PayloadTooLarge)?;
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            key.validate().map_err(|_| IdbWireError::Data)?;
+        }
+        out.push(IndexBackfillEntry {
+            primary_key: entry.primary_key,
+            keys: entry.keys,
+        });
+    }
+    Ok(out)
+}
+
 fn validate_and_convert_op(op: IdbWireOp, max_name_units: usize) -> Result<TxOp, IdbWireError> {
     Ok(match op {
         IdbWireOp::CreateObjectStore {
@@ -568,27 +680,79 @@ fn validate_and_convert_op(op: IdbWireOp, max_name_units: usize) -> Result<TxOp,
             }
             TxOp::RenameObjectStore { store_id, new_name }
         }
+        IdbWireOp::CreateIndex {
+            store_id,
+            index_id,
+            name,
+            key_path,
+            unique,
+            multi_entry,
+        } => {
+            if name.len() > max_name_units {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            validate_key_path_bounds(&key_path, max_name_units)?;
+            TxOp::CreateIndex {
+                store_id,
+                index_id,
+                name,
+                key_path,
+                unique,
+                multi_entry,
+                backfill: Vec::new(),
+            }
+        }
+        IdbWireOp::PopulateIndex {
+            store_id,
+            index_id,
+            entries,
+        } => TxOp::PopulateIndex {
+            store_id,
+            index_id,
+            entries: validate_backfill(entries)?,
+        },
+        IdbWireOp::DeleteIndex { store_id, index_id } => TxOp::DeleteIndex { store_id, index_id },
+        IdbWireOp::RenameIndex {
+            store_id,
+            index_id,
+            new_name,
+        } => {
+            if new_name.len() > max_name_units {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            TxOp::RenameIndex {
+                store_id,
+                index_id,
+                new_name,
+            }
+        }
         IdbWireOp::Put {
             store_id,
             key,
             value,
+            index_keys,
             no_overwrite,
         } => {
-            if value.len() > MAX_IPC_PAYLOAD_BYTES {
+            let mut total_bytes = value.len();
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                 return Err(IdbWireError::PayloadTooLarge);
             }
             if let Some(ref encoded) = key {
-                if encoded.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                total_bytes = total_bytes
+                    .checked_add(encoded.as_bytes().len())
+                    .ok_or(IdbWireError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                     return Err(IdbWireError::PayloadTooLarge);
                 }
                 encoded.validate().map_err(|_| IdbWireError::Data)?;
             }
+            validate_wire_index_keys(&index_keys, &mut total_bytes)?;
             TxOp::Put {
                 store_id,
                 record: RecordInput {
                     key,
                     value: Vec::from(value),
-                    index_keys: Vec::new(),
+                    index_keys,
                     no_overwrite,
                 },
             }
@@ -598,51 +762,114 @@ fn validate_and_convert_op(op: IdbWireOp, max_name_units: usize) -> Result<TxOp,
             TxOp::Delete { store_id, range }
         }
         IdbWireOp::Clear { store_id } => TxOp::Clear { store_id },
-        IdbWireOp::Get { store_id, range } => {
+        IdbWireOp::Get { source, range } => {
             range.validate().map_err(|_| IdbWireError::Data)?;
             TxOp::Get {
-                source: QuerySource::ObjectStore { store_id },
+                source: convert_query_source(source),
                 range,
             }
         }
-        IdbWireOp::GetKey { store_id, range } => {
+        IdbWireOp::GetKey { source, range } => {
             range.validate().map_err(|_| IdbWireError::Data)?;
             TxOp::GetKey {
-                source: QuerySource::ObjectStore { store_id },
+                source: convert_query_source(source),
                 range,
             }
         }
         IdbWireOp::GetAll {
-            store_id,
+            source,
             range,
             count,
         } => {
             range.validate().map_err(|_| IdbWireError::Data)?;
             TxOp::GetAll {
-                source: QuerySource::ObjectStore { store_id },
+                source: convert_query_source(source),
                 range,
                 count,
             }
         }
         IdbWireOp::GetAllKeys {
-            store_id,
+            source,
             range,
             count,
         } => {
             range.validate().map_err(|_| IdbWireError::Data)?;
             TxOp::GetAllKeys {
-                source: QuerySource::ObjectStore { store_id },
+                source: convert_query_source(source),
                 range,
                 count,
             }
         }
-        IdbWireOp::Count { store_id, range } => {
+        IdbWireOp::Count { source, range } => {
             range.validate().map_err(|_| IdbWireError::Data)?;
             TxOp::Count {
-                source: QuerySource::ObjectStore { store_id },
+                source: convert_query_source(source),
                 range,
             }
         }
+        IdbWireOp::ScanStoreRecords { store_id } => TxOp::ScanStoreRecords { store_id },
+        IdbWireOp::OpenCursor {
+            cursor_id,
+            source,
+            range,
+            direction,
+            key_only,
+        } => {
+            range.validate().map_err(|_| IdbWireError::Data)?;
+            TxOp::OpenCursor {
+                cursor_id: CursorId(cursor_id),
+                source: convert_query_source(source),
+                range,
+                direction,
+                key_only,
+            }
+        }
+        IdbWireOp::CursorAdvance { cursor_id, count } => TxOp::CursorAdvance {
+            cursor_id: CursorId(cursor_id),
+            count,
+        },
+        IdbWireOp::CursorContinue {
+            cursor_id,
+            key,
+            primary_key,
+        } => {
+            if let Some(ref k) = key {
+                if k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                    return Err(IdbWireError::PayloadTooLarge);
+                }
+                k.validate().map_err(|_| IdbWireError::Data)?;
+            }
+            if let Some(ref pk) = primary_key {
+                if pk.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES {
+                    return Err(IdbWireError::PayloadTooLarge);
+                }
+                pk.validate().map_err(|_| IdbWireError::Data)?;
+            }
+            TxOp::CursorContinue {
+                cursor_id: CursorId(cursor_id),
+                key,
+                primary_key,
+            }
+        }
+        IdbWireOp::CursorUpdate {
+            cursor_id,
+            value,
+            index_keys,
+        } => {
+            let mut total_bytes = value.len();
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbWireError::PayloadTooLarge);
+            }
+            let converted = validate_resolved_index_keys(index_keys, &mut total_bytes)?;
+            TxOp::CursorUpdate {
+                cursor_id: CursorId(cursor_id),
+                value: Vec::from(value),
+                index_keys: converted,
+            }
+        }
+        IdbWireOp::CursorDelete { cursor_id } => TxOp::CursorDelete {
+            cursor_id: CursorId(cursor_id),
+        },
     })
 }
 
@@ -676,6 +903,10 @@ fn to_wire_op_result(result: TxOpResult) -> Option<IdbWireOpResult> {
         ),
         TxOpResult::Keys(keys) => IdbWireOpResult::Keys(keys),
         TxOpResult::Count(count) => IdbWireOpResult::Count(count),
-        TxOpResult::Cursor(_) => return None,
+        TxOpResult::Cursor(entry) => IdbWireOpResult::Cursor(entry.map(|c| IdbWireCursorEntry {
+            key: c.key,
+            primary_key: c.primary_key,
+            value: c.value.map(BigBuffer::from),
+        })),
     })
 }

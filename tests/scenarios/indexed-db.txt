@@ -1,0 +1,14 @@
+# about:demo's inline IndexedDB panel (key comparison and opaque-origin
+# SecurityError) plus a live HTTP page exercising object stores, autoIncrement,
+# multiEntry index queries, reverse cursors with update(), and v2 backfill.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #idb-demo
+click #idb-key-btn
+wait-text #idb-note "cmp=-1, includes(10)=true, includes(20)=false"
+click #idb-open-btn
+wait-text #idb-note "Blocked on opaque origin: SecurityError"
+navigate-site a.test pages/indexed-db.html
+wait-loaded
+wait-text #result "core=1,2 rev=2:beta,1:alpha v2=2:beta-2"

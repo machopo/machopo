@@ -1606,17 +1606,62 @@ pub trait Front: DictFront {
         let _ = (value_index, key_index);
         unreachable!("a front end binding IDBObjectStore serializes put/add records")
     }
-    /// Materializes (and caches when a sequence) `IDBObjectStore.keyPath`.
-    fn finish_idb_key_path(&mut self, store: Persistent<dom::IdbObjectStore>) {
+    /// Reads argument `index` as a required `(DOMString or sequence<DOMString>)`
+    /// key path (`IDBObjectStore.createIndex`).
+    fn idb_required_key_path_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<protocol::indexed_db::IdbKeyPath> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = store;
-        unreachable!("a front end binding IDBObjectStore returns keyPath values")
+        let _ = index;
+        unreachable!("a front end binding IDBObjectStore reads createIndex keyPath arguments")
     }
-    /// Completes `IDBRequest.source` with the wrapped `IDBObjectStore`.
-    fn finish_idb_request_source(&mut self, store: Persistent<dom::IdbObjectStore>) {
+    /// Reads argument `index` as an optional IndexedDB key (`undefined` maps
+    /// to `Some(None)`; any other invalid key yields `Some(Some(Err(())))`).
+    fn idb_opt_key_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<Option<Result<protocol::indexed_db::EncodedIdbKey, ()>>> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = store;
-        unreachable!("a front end binding IDBRequest returns its source object")
+        let _ = index;
+        unreachable!("a front end binding IDBCursor reads optional continue key arguments")
+    }
+    /// Validates `IDBCursor.update(value)` preconditions in W3C step order,
+    /// serializes `value` (`value_index`), enforces inline key equality with
+    /// the cursor's primary key, and extracts resolved index keys.
+    fn idb_cursor_update_input_arg(
+        &mut self,
+        value_index: usize,
+    ) -> Option<Result<crate::indexed_db::IdbPreparedCursorUpdate, crate::indexed_db::IdbPutFailure>>
+    {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = value_index;
+        unreachable!("a front end binding IDBCursor serializes update records")
+    }
+    /// Materializes (and caches when a sequence) `IDBObjectStore.keyPath` or
+    /// `IDBIndex.keyPath`.
+    fn finish_idb_key_path(&mut self, owner: crate::indexed_db::IdbKeyPathOwner) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = owner;
+        unreachable!("a front end binding IndexedDB returns keyPath values")
+    }
+    /// Completes `IDBRequest.source` or `IDBCursor.source` with the wrapped
+    /// `IDBObjectStore`, `IDBIndex`, or `IDBCursor`.
+    fn finish_idb_source_object(&mut self, source: crate::indexed_db::IdbSourceObject) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = source;
+        unreachable!("a front end binding IndexedDB returns source objects")
+    }
+    /// Materializes (and caches) `IDBCursor.key`, `IDBCursor.primaryKey`, or
+    /// `IDBCursorWithValue.value`.
+    fn finish_idb_cursor_field(
+        &mut self,
+        cursor: Persistent<dom::IdbCursor>,
+        field: crate::indexed_db::IdbCursorField,
+    ) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (cursor, field);
+        unreachable!("a front end binding IDBCursor materializes cursor fields")
     }
     /// `history.state`: the current state's deserialization, made at the
     /// first ask and the same value after.
@@ -2618,6 +2663,18 @@ pub trait ScriptHost {
         >,
     ) {
         let _ = (promise_id, result);
+    }
+
+    /// Deserializes scanned object-store records (injecting generated inline
+    /// primary keys when needed) and extracts deduplicated index keys for an
+    /// in-flight `createIndex` backfill.
+    fn extract_idb_index_backfill(
+        &mut self,
+        context: &Persistent<dom::ExecutionContext>,
+        input: crate::indexed_db::IdbBackfillInput,
+    ) -> Vec<protocol::indexed_db::IdbWireIndexBackfillEntry> {
+        let _ = (context, input);
+        Vec::new()
     }
 
     /// Calls animation frame callback `frame` of `global` with `time` (its
@@ -8677,6 +8734,14 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::IdbKeyRange(_) => const { crate::declare::interface_index("IDBKeyRange") },
         ObjectRef::IdbFactory(_) => const { crate::declare::interface_index("IDBFactory") },
         ObjectRef::IdbObjectStore(_) => const { crate::declare::interface_index("IDBObjectStore") },
+        ObjectRef::IdbIndex(_) => const { crate::declare::interface_index("IDBIndex") },
+        ObjectRef::IdbCursor(cursor) => {
+            if cx.idb_cursor_key_only(cursor) {
+                const { crate::declare::interface_index("IDBCursor") }
+            } else {
+                const { crate::declare::interface_index("IDBCursorWithValue") }
+            }
+        }
     }
 }
 
@@ -10935,6 +11000,158 @@ impl ObjectType for dom::IdbObjectStore {
     }
 }
 
+impl ObjectType for dom::IdbIndex {
+    type Ref<'gc> = Gc<'gc, dom::IdbIndex>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::IdbIndex>(cx)
+            .expect("the front end's checks: `this` is an IDBIndex")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbIndex(object)
+    }
+}
+
+impl ObjectType for dom::IdbCursor {
+    type Ref<'gc> = Gc<'gc, dom::IdbCursor>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::IdbCursor>(cx)
+            .expect("the front end's checks: `this` is an IDBCursor")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbCursor(object)
+    }
+}
+
+/// Marker `ObjectType` for WebIDL subinterface `IDBCursorWithValue : IDBCursor`.
+pub struct IdbCursorWithValueObject;
+
+impl ObjectType for IdbCursorWithValueObject {
+    type Ref<'gc> = Gc<'gc, dom::IdbCursor>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let cursor = op
+            .this_as::<dom::IdbCursor>(cx)
+            .expect("the front end's checks: `this` is an IDBCursorWithValue");
+        debug_assert!(!cx.idb_cursor_key_only(cursor));
+        cursor
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbCursor(object)
+    }
+}
+
+/// Required `(DOMString or sequence<DOMString>)` argument for
+/// `IDBObjectStore.createIndex(name, keyPath, options)`.
+pub struct IdbReqKeyPathArg;
+
+impl ArgType for IdbReqKeyPathArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = protocol::indexed_db::IdbKeyPath;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a protocol::indexed_db::IdbKeyPath;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<protocol::indexed_db::IdbKeyPath> {
+        front.idb_required_key_path_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a protocol::indexed_db::IdbKeyPath,
+        _: usize,
+    ) -> Result<&'a protocol::indexed_db::IdbKeyPath, ApiError> {
+        Ok(taken)
+    }
+}
+
+/// Optional IndexedDB key argument (`IDBCursor.continue(key)`): `undefined`
+/// maps to `None`; any other supplied value is converted without throwing so
+/// algorithm preconditions run before `DataError`.
+pub struct IdbOptKeyArg;
+
+impl ArgType for IdbOptKeyArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<Result<protocol::indexed_db::EncodedIdbKey, ()>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Option<Result<&'a protocol::indexed_db::EncodedIdbKey, ()>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Self::Taken<F>> {
+        front.idb_opt_key_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Self::Taken<O>,
+        _: usize,
+    ) -> Result<Self::Param<'a, 'gc, O>, ApiError> {
+        Ok(taken.as_ref().map(|res| match res {
+            Ok(key) => Ok(key),
+            Err(()) => Err(()),
+        }))
+    }
+}
+
+/// Required `[EnforceRange] unsigned long` count for `IDBCursor.advance(count)`.
+pub struct IdbReqEnforceRangeU32;
+
+impl ArgType for IdbReqEnforceRangeU32 {
+    const DESC: TypeDesc = TypeDesc::Double;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Option<u32>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<u32>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<u32>> {
+        front.idb_enforce_range_u32_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<u32>,
+        _: usize,
+    ) -> Result<Option<u32>, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// Prepared `IDBCursor.update(value)` payload serialized after precondition checks.
+pub struct IdbCursorUpdateInput;
+
+impl ArgType for IdbCursorUpdateInput {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> =
+        Result<crate::indexed_db::IdbPreparedCursorUpdate, crate::indexed_db::IdbPutFailure>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<&'a crate::indexed_db::IdbPreparedCursorUpdate, crate::indexed_db::IdbPutFailure>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Self::Taken<F>> {
+        front.idb_cursor_update_input_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Self::Taken<O>,
+        _: usize,
+    ) -> Result<Self::Param<'a, 'gc, O>, ApiError> {
+        Ok(match taken {
+            Ok(prepared) => Ok(prepared),
+            Err(failure) => Err(*failure),
+        })
+    }
+}
+
 /// Optional `(DOMString or sequence<DOMString>)?` dictionary member for
 /// `IDBObjectStoreParameters.keyPath`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -11066,52 +11283,142 @@ impl ArgType for IdbPutInput {
     }
 }
 
-/// `IDBObjectStore.keyPath` getter return type.
+/// `IDBObjectStore.keyPath` and `IDBIndex.keyPath` getter return type.
 pub struct IdbKeyPathRet;
 
 impl RetType for IdbKeyPathRet {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Ret<'gc> = Persistent<dom::IdbObjectStore>;
+    type Ret<'gc> = crate::indexed_db::IdbKeyPathOwner;
     no_prepared!();
-    type Pending<F: FrontTypes> = Persistent<dom::IdbObjectStore>;
+    type Pending<F: FrontTypes> = crate::indexed_db::IdbKeyPathOwner;
 
     fn give<'gc, O: OpFront>(
         _: &mut O,
         _: &ApiCx<'_, 'gc>,
-        value: Persistent<dom::IdbObjectStore>,
-    ) -> Persistent<dom::IdbObjectStore> {
+        value: crate::indexed_db::IdbKeyPathOwner,
+    ) -> crate::indexed_db::IdbKeyPathOwner {
         value
     }
 
-    fn finish<F: Front>(front: &mut F, store: Persistent<dom::IdbObjectStore>) {
-        front.finish_idb_key_path(store);
+    fn finish<F: Front>(front: &mut F, owner: crate::indexed_db::IdbKeyPathOwner) {
+        front.finish_idb_key_path(owner);
     }
 }
 
-/// Nullable `IDBRequest.source` getter return type (`IDBObjectStore` or `null`).
+/// Nullable `IDBRequest.source` getter return type (`IDBObjectStore`,
+/// `IDBIndex`, `IDBCursor`, or `null`).
 pub struct IdbRequestSource;
 
 impl RetType for IdbRequestSource {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Ret<'gc> = Option<Persistent<dom::IdbObjectStore>>;
+    type Ret<'gc> = Option<crate::indexed_db::IdbSourceObject>;
     no_prepared!();
-    type Pending<F: FrontTypes> = Option<Persistent<dom::IdbObjectStore>>;
+    type Pending<F: FrontTypes> = Option<crate::indexed_db::IdbSourceObject>;
 
     fn give<'gc, O: OpFront>(
         op: &mut O,
         _: &ApiCx<'_, 'gc>,
-        value: Option<Persistent<dom::IdbObjectStore>>,
-    ) -> Option<Persistent<dom::IdbObjectStore>> {
+        value: Option<crate::indexed_db::IdbSourceObject>,
+    ) -> Option<crate::indexed_db::IdbSourceObject> {
         if value.is_none() {
             op.ret_null();
         }
         value
     }
 
-    fn finish<F: Front>(front: &mut F, store: Option<Persistent<dom::IdbObjectStore>>) {
-        if let Some(store) = store {
-            front.finish_idb_request_source(store);
+    fn finish<F: Front>(front: &mut F, source: Option<crate::indexed_db::IdbSourceObject>) {
+        if let Some(source) = source {
+            front.finish_idb_source_object(source);
         }
+    }
+}
+
+/// Non-nullable `IDBCursor.source` getter return type (`IDBObjectStore` or
+/// `IDBIndex`).
+pub struct IdbCursorSource;
+
+impl RetType for IdbCursorSource {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = crate::indexed_db::IdbSourceObject;
+    no_prepared!();
+    type Pending<F: FrontTypes> = crate::indexed_db::IdbSourceObject;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: crate::indexed_db::IdbSourceObject,
+    ) -> crate::indexed_db::IdbSourceObject {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, source: crate::indexed_db::IdbSourceObject) {
+        front.finish_idb_source_object(source);
+    }
+}
+
+/// `IDBCursor.key` getter return type.
+pub struct IdbCursorKey;
+
+impl RetType for IdbCursorKey {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Persistent<dom::IdbCursor>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::IdbCursor>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Persistent<dom::IdbCursor>,
+    ) -> Persistent<dom::IdbCursor> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, cursor: Persistent<dom::IdbCursor>) {
+        front.finish_idb_cursor_field(cursor, crate::indexed_db::IdbCursorField::Key);
+    }
+}
+
+/// `IDBCursor.primaryKey` getter return type.
+pub struct IdbCursorPrimaryKey;
+
+impl RetType for IdbCursorPrimaryKey {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Persistent<dom::IdbCursor>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::IdbCursor>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Persistent<dom::IdbCursor>,
+    ) -> Persistent<dom::IdbCursor> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, cursor: Persistent<dom::IdbCursor>) {
+        front.finish_idb_cursor_field(cursor, crate::indexed_db::IdbCursorField::PrimaryKey);
+    }
+}
+
+/// `IDBCursorWithValue.value` getter return type.
+pub struct IdbCursorValue;
+
+impl RetType for IdbCursorValue {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Persistent<dom::IdbCursor>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::IdbCursor>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Persistent<dom::IdbCursor>,
+    ) -> Persistent<dom::IdbCursor> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, cursor: Persistent<dom::IdbCursor>) {
+        front.finish_idb_cursor_field(cursor, crate::indexed_db::IdbCursorField::Value);
     }
 }
 

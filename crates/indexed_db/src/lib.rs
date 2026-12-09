@@ -43,12 +43,16 @@ pub use context::{IndexedDbContext, OnEvent};
 pub use engine::IndexedDbEngine;
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbIndexMetadata,
-    IdbKeyPath, IdbKeyRange, IdbObjectStoreMetadata, IdbString,
+    IdbKeyPath, IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireIndexKeys,
 };
 
 /// Default LRU cap on idle file-backed SQLite database connections kept open in
 /// memory. Active databases and in-memory databases are never evicted.
 pub const DEFAULT_MAX_IDLE_DBS: usize = 64;
+
+/// Maximum number of live server-side cursors permitted concurrently within a
+/// single transaction.
+pub const MAX_CURSORS_PER_TRANSACTION: usize = 1_024;
 
 /// Identifies one client host (renderer process) so disconnect cleans up its
 /// open connections, pending open/delete requests, and active transactions.
@@ -101,12 +105,14 @@ pub struct IndexKeys {
 }
 
 /// Write payload for `IDBObjectStore.put` (`no_overwrite = false`) and `add`
-/// (`no_overwrite = true`).
+/// (`no_overwrite = true`). Index keys may contain
+/// [`protocol::indexed_db::IdbWireIndexKey::GeneratedPrimaryKey`] placeholders
+/// when `key` is `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordInput {
     pub key: Option<EncodedIdbKey>,
     pub value: Vec<u8>,
-    pub index_keys: Vec<IndexKeys>,
+    pub index_keys: Vec<IdbWireIndexKeys>,
     pub no_overwrite: bool,
 }
 
@@ -158,6 +164,7 @@ pub enum TxOp {
     },
     CreateIndex {
         store_id: i64,
+        index_id: i64,
         name: IdbString,
         key_path: IdbKeyPath,
         unique: bool,

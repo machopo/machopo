@@ -1005,6 +1005,51 @@
         });
       })();
     </script>
+    <div class="script" id="idb-demo">
+      <p><code>IndexedDB</code> (keys, ranges, and origin isolation): click a button to compare
+         keys with <code>indexedDB.cmp()</code> and <code>IDBKeyRange.bound()</code>, or verify
+         that opening a database on this opaque <code>about:demo</code> origin is rejected with
+         <code>SecurityError</code> (tuple HTTP/HTTPS origins persist records across reloads).</p>
+      <p>
+        <button id="idb-key-btn" type="button">Check key range</button>
+        <button id="idb-open-btn" type="button">Open database</button>
+      </p>
+      <p id="idb-note">IndexedDB not queried yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("idb-note");
+        document.getElementById("idb-key-btn").addEventListener("click", () => {
+          const cmp = indexedDB.cmp([1, "a"], [1, "b"]);
+          const range = IDBKeyRange.bound(10, 20, false, true);
+          note.textContent = `cmp=${cmp}, includes(10)=${range.includes(10)}, includes(20)=${range.includes(20)}`;
+        });
+        document.getElementById("idb-open-btn").addEventListener("click", () => {
+          try {
+            const req = indexedDB.open("demo-notes", 1);
+            req.onupgradeneeded = () => {
+              const store = req.result.createObjectStore("notes", { keyPath: "id", autoIncrement: true });
+              store.createIndex("by_tag", "tag");
+              store.add({ tag: "demo", text: "saved" });
+            };
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction("notes", "readonly");
+              const r = tx.objectStore("notes").index("by_tag").count("demo");
+              r.onsuccess = () => {
+                note.textContent = `Opened demo-notes v${db.version}: ${r.result} record(s).`;
+                db.close();
+              };
+            };
+            req.onerror = () => {
+              note.textContent = `Open error: ${req.error.name}`;
+            };
+          } catch (err) {
+            note.textContent = `Blocked on opaque origin: ${err.name}`;
+          }
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

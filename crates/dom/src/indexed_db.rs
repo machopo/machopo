@@ -131,9 +131,91 @@ pub struct IdbObjectStoreState {
 pub struct IdbObjectStore {
     state: LocalExternal<Cell<Option<Box<IdbObjectStoreState>>>>,
     transaction: Member<EventTargetImpl>,
+    indexes: Member<HeapVector<IdbIndex>>,
     key_path_edge: JsEdge,
     key_path_cached: Cell<bool>,
     wrapper: JsEdge,
+}
+
+/// Non-GC state backing an `IDBIndex` handle scoped to one `IDBObjectStore`
+/// handle (and therefore one transaction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbIndexState {
+    pub index_id: i64,
+    pub store_id: i64,
+    pub name: Vec<u16>,
+    pub key_path_blob: Vec<u8>,
+    pub unique: bool,
+    pub multi_entry: bool,
+    pub deleted: bool,
+    pub created_in_upgrade: bool,
+}
+
+/// WebIDL `IDBIndex` (Chromium's `blink::IDBIndex`).
+#[derive(GcObject)]
+pub struct IdbIndex {
+    state: LocalExternal<Cell<Option<Box<IdbIndexState>>>>,
+    object_store: Member<IdbObjectStore>,
+    key_path_edge: JsEdge,
+    key_path_cached: Cell<bool>,
+    wrapper: JsEdge,
+}
+
+/// Cursor iteration direction stored without coupling `dom` to `protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IdbCursorDir {
+    Next = 0,
+    NextUnique = 1,
+    Prev = 2,
+    PrevUnique = 3,
+}
+
+/// Non-GC state backing an `IDBCursor` or `IDBCursorWithValue` handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbCursorState {
+    pub cursor_id: u64,
+    pub store_id: i64,
+    pub index_id: Option<i64>,
+    pub direction: IdbCursorDir,
+    pub key_only: bool,
+    pub got_value: bool,
+    pub key_bytes: Vec<u8>,
+    pub primary_key_bytes: Vec<u8>,
+    pub value_bytes: Option<Vec<u8>>,
+    pub store_auto_increment: bool,
+    pub store_key_path_blob: Option<Vec<u8>>,
+}
+
+/// WebIDL `IDBCursor` and `IDBCursorWithValue` (distinguished by `key_only`).
+#[derive(GcObject)]
+pub struct IdbCursor {
+    state: LocalExternal<Cell<Option<Box<IdbCursorState>>>>,
+    key_only: Cell<bool>,
+    transaction: Member<EventTargetImpl>,
+    request: Member<EventTargetImpl>,
+    source_store: Member<IdbObjectStore>,
+    source_index: Member<IdbIndex>,
+    key_edge: JsEdge,
+    key_cached: Cell<bool>,
+    primary_key_edge: JsEdge,
+    primary_key_cached: Cell<bool>,
+    value_edge: JsEdge,
+    value_cached: Cell<bool>,
+    wrapper: JsEdge,
+}
+
+/// In-flight internal `ScanStoreRecords` backfill waiting for the renderer to
+/// deserialize records and reply with `PopulateIndex`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbPendingBackfill {
+    pub request_id: u64,
+    pub store_id: i64,
+    pub index_id: i64,
+    pub index_key_path_blob: Vec<u8>,
+    pub multi_entry: bool,
+    pub store_auto_increment: bool,
+    pub store_key_path_blob: Option<Vec<u8>>,
 }
 
 /// Snapshot of a database's committed schema captured when `upgradeneeded`
@@ -166,6 +248,9 @@ pub struct IdbStoreMeta {
     pub key_path_blob: Option<Vec<u8>>,
     pub auto_increment: bool,
     pub indexes: Vec<IdbIndexMeta>,
+    /// `false` only for stores created in the current `versionchange` that have
+    /// not queued any writes yet, allowing `createIndex` to skip scanning rows.
+    pub has_writes: bool,
 }
 
 /// Non-GC state payload attached to an [`IdbTargetData`].
@@ -203,6 +288,7 @@ pub enum IdbTargetState {
         store_names: Vec<Vec<u16>>,
         store_ids: Vec<i64>,
         pending_requests: usize,
+        pending_backfills: Vec<IdbPendingBackfill>,
         dispatch_depth: usize,
         error: Option<(String, String)>,
         explicit_abort: bool,
@@ -214,7 +300,9 @@ pub enum IdbTargetState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdbRequestResultKind {
     Undefined,
+    Null,
     Database,
+    Cursor,
     Edge,
     Key(Vec<u8>),
     OptionalKey(Option<Vec<u8>>),
@@ -241,6 +329,9 @@ pub struct IdbTargetData {
     db: Member<EventTargetImpl>,
     transaction: Member<EventTargetImpl>,
     source_store: Member<IdbObjectStore>,
+    source_index: Member<IdbIndex>,
+    source_cursor: Member<IdbCursor>,
+    request_cursor: Member<IdbCursor>,
     tx_stores: Member<HeapVector<IdbObjectStore>>,
     tx_requests: Member<HeapVector<EventTargetImpl>>,
     result_edge: JsEdge,
@@ -463,6 +554,7 @@ impl<'gc> Cx<'_, 'gc> {
             IdbObjectStoreInit {
                 state: LocalExternal::new(Cell::new(Some(Box::new(state)))),
                 transaction: Some(transaction),
+                indexes: None,
                 key_path_edge: (),
                 key_path_cached: Cell::new(false),
                 wrapper: (),
@@ -505,6 +597,216 @@ impl<'gc> Cx<'_, 'gc> {
         store: Gc<'gc, IdbObjectStore>,
     ) -> &'gc JsEdge {
         &store.into_ref().wrapper
+    }
+
+    pub fn idb_store_find_index(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+        index_id: i64,
+    ) -> Option<Gc<'gc, IdbIndex>> {
+        let list = store.indexes.get(self.gc)?;
+        for i in 0..list.len() {
+            let index = list.get(self.gc, i)?;
+            let matched = self.with_idb_index(index, |st| st.index_id == index_id)?;
+            if matched {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    pub fn idb_store_register_index(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+        index: Gc<'gc, IdbIndex>,
+    ) {
+        let list = match store.indexes.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::new(self.gc, 2);
+                store.indexes.set(self.gc, Some(list));
+                list
+            }
+        };
+        for i in 0..list.len() {
+            if let Some(existing) = list.get(self.gc, i)
+                && Gc::ptr_eq(existing, index)
+            {
+                return;
+            }
+        }
+        list.push(self.gc, index);
+    }
+
+    pub fn idb_store_indexes(&self, store: Gc<'gc, IdbObjectStore>) -> Vec<Gc<'gc, IdbIndex>> {
+        let Some(list) = store.indexes.get(self.gc) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for i in 0..list.len() {
+            if let Some(index) = list.get(self.gc, i) {
+                out.push(index);
+            }
+        }
+        out
+    }
+
+    /// Allocates a new `IDBIndex` handle bound to `object_store`.
+    pub fn create_idb_index(
+        &self,
+        object_store: Gc<'gc, IdbObjectStore>,
+        state: IdbIndexState,
+    ) -> Gc<'gc, IdbIndex> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            IdbIndexInit {
+                state: LocalExternal::new(Cell::new(Some(Box::new(state)))),
+                object_store: Some(object_store),
+                key_path_edge: (),
+                key_path_cached: Cell::new(false),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// Exclusively accesses an `IDBIndex`'s mutable metadata state.
+    pub fn with_idb_index<R>(
+        &self,
+        index: Gc<'gc, IdbIndex>,
+        f: impl FnOnce(&mut IdbIndexState) -> R,
+    ) -> Option<R> {
+        let mut state = index.state.take()?;
+        let out = f(&mut state);
+        index.state.set(Some(state));
+        Some(out)
+    }
+
+    pub fn idb_index_object_store(
+        &self,
+        index: Gc<'gc, IdbIndex>,
+    ) -> Option<Gc<'gc, IdbObjectStore>> {
+        index.object_store.get(self.gc)
+    }
+
+    pub fn idb_index_key_path_cache(&self, index: Gc<'gc, IdbIndex>) -> (&'gc JsEdge, bool) {
+        (&index.into_ref().key_path_edge, index.key_path_cached.get())
+    }
+
+    pub fn mark_idb_index_key_path_cached(&self, index: Gc<'gc, IdbIndex>) {
+        index.key_path_cached.set(true);
+    }
+
+    pub(crate) fn idb_index_wrapper_edge(&self, index: Gc<'gc, IdbIndex>) -> &'gc JsEdge {
+        &index.into_ref().wrapper
+    }
+
+    /// Allocates a new `IDBCursor` (when `state.key_only`) or
+    /// `IDBCursorWithValue` handle bound to `transaction` and `request`.
+    pub fn create_idb_cursor(
+        &self,
+        transaction: Gc<'gc, EventTargetImpl>,
+        request: Gc<'gc, EventTargetImpl>,
+        source_store: Gc<'gc, IdbObjectStore>,
+        source_index: Option<Gc<'gc, IdbIndex>>,
+        state: IdbCursorState,
+    ) -> Gc<'gc, IdbCursor> {
+        let key_only = state.key_only;
+        self.gc.alloc_in(
+            &sites::OTHER,
+            IdbCursorInit {
+                state: LocalExternal::new(Cell::new(Some(Box::new(state)))),
+                key_only: Cell::new(key_only),
+                transaction: Some(transaction),
+                request: Some(request),
+                source_store: Some(source_store),
+                source_index,
+                key_edge: (),
+                key_cached: Cell::new(false),
+                primary_key_edge: (),
+                primary_key_cached: Cell::new(false),
+                value_edge: (),
+                value_cached: Cell::new(false),
+                wrapper: (),
+            },
+        )
+    }
+
+    pub fn idb_cursor_key_only(&self, cursor: Gc<'gc, IdbCursor>) -> bool {
+        cursor.key_only.get()
+    }
+
+    /// Exclusively accesses an `IDBCursor`'s mutable state.
+    pub fn with_idb_cursor<R>(
+        &self,
+        cursor: Gc<'gc, IdbCursor>,
+        f: impl FnOnce(&mut IdbCursorState) -> R,
+    ) -> Option<R> {
+        let mut state = cursor.state.take()?;
+        let out = f(&mut state);
+        cursor.state.set(Some(state));
+        Some(out)
+    }
+
+    pub fn idb_cursor_transaction(
+        &self,
+        cursor: Gc<'gc, IdbCursor>,
+    ) -> Option<Gc<'gc, EventTargetImpl>> {
+        cursor.transaction.get(self.gc)
+    }
+
+    pub fn idb_cursor_request(
+        &self,
+        cursor: Gc<'gc, IdbCursor>,
+    ) -> Option<Gc<'gc, EventTargetImpl>> {
+        cursor.request.get(self.gc)
+    }
+
+    pub fn idb_cursor_source_store(
+        &self,
+        cursor: Gc<'gc, IdbCursor>,
+    ) -> Option<Gc<'gc, IdbObjectStore>> {
+        cursor.source_store.get(self.gc)
+    }
+
+    pub fn idb_cursor_source_index(&self, cursor: Gc<'gc, IdbCursor>) -> Option<Gc<'gc, IdbIndex>> {
+        cursor.source_index.get(self.gc)
+    }
+
+    pub fn idb_cursor_key_cache(&self, cursor: Gc<'gc, IdbCursor>) -> (&'gc JsEdge, bool) {
+        (&cursor.into_ref().key_edge, cursor.key_cached.get())
+    }
+
+    pub fn mark_idb_cursor_key_cached(&self, cursor: Gc<'gc, IdbCursor>) {
+        cursor.key_cached.set(true);
+    }
+
+    pub fn idb_cursor_primary_key_cache(&self, cursor: Gc<'gc, IdbCursor>) -> (&'gc JsEdge, bool) {
+        (
+            &cursor.into_ref().primary_key_edge,
+            cursor.primary_key_cached.get(),
+        )
+    }
+
+    pub fn mark_idb_cursor_primary_key_cached(&self, cursor: Gc<'gc, IdbCursor>) {
+        cursor.primary_key_cached.set(true);
+    }
+
+    pub fn idb_cursor_value_cache(&self, cursor: Gc<'gc, IdbCursor>) -> (&'gc JsEdge, bool) {
+        (&cursor.into_ref().value_edge, cursor.value_cached.get())
+    }
+
+    pub fn mark_idb_cursor_value_cached(&self, cursor: Gc<'gc, IdbCursor>) {
+        cursor.value_cached.set(true);
+    }
+
+    pub fn clear_idb_cursor_caches(&self, cursor: Gc<'gc, IdbCursor>) {
+        cursor.key_cached.set(false);
+        cursor.primary_key_cached.set(false);
+        cursor.value_cached.set(false);
+    }
+
+    pub(crate) fn idb_cursor_wrapper_edge(&self, cursor: Gc<'gc, IdbCursor>) -> &'gc JsEdge {
+        &cursor.into_ref().wrapper
     }
 
     /// Attaches `IDBVersionChangeEvent` payload fields to `event`.
@@ -555,6 +857,9 @@ impl<'gc> Cx<'_, 'gc> {
                 db: None,
                 transaction: None,
                 source_store: None,
+                source_index: None,
+                source_cursor: None,
+                request_cursor: None,
                 tx_stores: None,
                 tx_requests: None,
                 result_edge: (),
@@ -683,6 +988,57 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         if let Some(data) = target.idb.get(self.gc) {
             data.source_store.set(self.gc, store);
+        }
+    }
+
+    pub fn idb_request_source_index(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, IdbIndex>> {
+        target.idb.get(self.gc)?.source_index.get(self.gc)
+    }
+
+    pub fn set_idb_request_source_index(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+        index: Option<Gc<'gc, IdbIndex>>,
+    ) {
+        if let Some(data) = target.idb.get(self.gc) {
+            data.source_index.set(self.gc, index);
+        }
+    }
+
+    pub fn idb_request_source_cursor(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, IdbCursor>> {
+        target.idb.get(self.gc)?.source_cursor.get(self.gc)
+    }
+
+    pub fn set_idb_request_source_cursor(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+        cursor: Option<Gc<'gc, IdbCursor>>,
+    ) {
+        if let Some(data) = target.idb.get(self.gc) {
+            data.source_cursor.set(self.gc, cursor);
+        }
+    }
+
+    pub fn idb_request_cursor(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, IdbCursor>> {
+        target.idb.get(self.gc)?.request_cursor.get(self.gc)
+    }
+
+    pub fn set_idb_request_cursor(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+        cursor: Option<Gc<'gc, IdbCursor>>,
+    ) {
+        if let Some(data) = target.idb.get(self.gc) {
+            data.request_cursor.set(self.gc, cursor);
         }
     }
 
