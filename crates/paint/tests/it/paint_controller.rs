@@ -1224,3 +1224,270 @@ fn what_gone_fragments_painted_is_let_go_of() {
     let (_, whole) = page.controller.walked_for_testing();
     assert_eq!(whole, 1, "the stacking context away from it taken whole");
 }
+
+/// Scrolling an `overflow: hidden` box, as script does, changes the cull
+/// rect its content is judged at: the stacking context it is in is walked
+/// again, not taken whole, though it culled nothing, as a box it painted
+/// may now be culled (here the first, scrolled out). The boxes that still
+/// show take their items. Scrolled back, the box culled is painted anew.
+#[test]
+fn scrolling_a_box_out_of_a_clip_walks_its_stacking_context_again() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } #s { width: 100px; height: 50px; overflow: hidden } \
+         #s > div { height: 20px; background-color: green }</style>\
+         <div id=s><div id=top style='height: 5px'></div><div></div><div></div><div></div></div>",
+    );
+    let s = page.id("s");
+    page.scroll.insert(s, gfx::PointF::new(0.0, 15.0));
+    let scrolled = page.paint();
+    assert_eq!(page.controller.culled_for_testing(), 1);
+    assert_eq!(
+        page.controller.walked_for_testing().1,
+        0,
+        "none taken whole"
+    );
+    assert_eq!(scrolled.repainted(), BTreeSet::new());
+    page.scroll.insert(s, gfx::PointF::new(0.0, 0.0));
+    let back = page.paint();
+    assert_eq!(page.controller.culled_for_testing(), 0);
+    assert_eq!(back.repainted(), BTreeSet::from([Some(page.id("top"))]));
+}
+
+/// Taking a stacking context whole checks the cull rects the stacking
+/// contexts in it judged their boxes at too: the outer one here judged none
+/// of its own under the scrolled box's clip. The one beside the scrolled
+/// box is taken whole.
+#[test]
+fn a_stacking_context_in_a_scrolled_box_walks_those_around_it_again() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } .leaf { height: 20px; background-color: green }</style>\
+         <div id=outer style='position: relative; z-index: 0'>\
+         <div id=s style='width: 100px; height: 50px; overflow: hidden'>\
+         <div id=inner style='position: relative; z-index: 0'>\
+         <div id=top class=leaf style='height: 5px'></div>\
+         <div class=leaf></div><div class=leaf></div><div class=leaf></div></div></div></div>\
+         <div id=beside style='position: relative; z-index: 0'><div class=leaf></div></div>",
+    );
+    page.scroll
+        .insert(page.id("s"), gfx::PointF::new(0.0, 15.0));
+    page.paint();
+    assert_eq!(page.controller.culled_for_testing(), 1);
+    assert_eq!(page.controller.walked_for_testing().1, 1, "`#beside` whole");
+}
+
+/// Taking a stacking context whole works out again only the cull rects it
+/// judged at whose states' nodes, or those they are under, changed: none
+/// when a color did; when the first clip's box is scrolled, that of the
+/// stacking context in it, twice (the one around both tried first), and
+/// not that of the one in the other.
+#[test]
+fn a_stacking_context_taken_whole_works_out_only_changed_cull_rects() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } .clip { width: 100px; height: 50px; overflow: hidden } \
+         .leaf { height: 20px; background-color: green }</style>\
+         <div id=one class=clip><div style='position: relative; z-index: 0'>\
+         <div id=top class=leaf style='height: 5px'></div>\
+         <div class=leaf></div><div class=leaf></div><div class=leaf></div></div></div>\
+         <div class=clip><div style='position: relative; z-index: 0'><div class=leaf></div></div></div>\
+         <div id=other style='width: 10px; height: 10px; background-color: red'></div>",
+    );
+    page.set_style("other", "width: 10px; height: 10px; background-color: blue");
+    assert_eq!(
+        page.controller.walked_for_testing().1,
+        2,
+        "those in the clips"
+    );
+    assert_eq!(page.controller.rechecked_for_testing(), 0);
+    page.scroll
+        .insert(page.id("one"), gfx::PointF::new(0.0, 15.0));
+    page.paint();
+    assert_eq!(page.controller.culled_for_testing(), 1, "`#top`");
+    assert_eq!(page.controller.walked_for_testing().1, 1);
+    assert_eq!(page.controller.rechecked_for_testing(), 2);
+}
+
+/// A state whose nodes are as they were but one they are under isn't has
+/// its cull rect worked out again: in each tree, a stacking context whose
+/// boxes are in a node of its own under one that changed; and one whose
+/// node the compositor comes to move. Each culls a box it didn't, or the
+/// other way round.
+#[test]
+fn a_cull_rect_under_a_changed_node_is_worked_out_again() {
+    /// The page, what changes, and the boxes culled before and after and
+    /// the cull rects worked out again.
+    type Case = (String, fn(&mut Page), (usize, usize, usize));
+    let leaves = "<div class=leaf></div>".repeat(3);
+    let cases: [Case; 4] = [
+        // A transform in a box scrolled by script: the first box culled,
+        // tried with the stacking context around it first.
+        (
+            format!(
+                "<div id=s style='width: 100px; height: 40px; overflow: hidden'>\
+                 <div style='transform: translateX(0px)'>{leaves}</div></div>"
+            ),
+            |page| {
+                page.scroll
+                    .insert(page.id("s"), gfx::PointF::new(0.0, 25.0));
+                page.paint();
+            },
+            (0, 1, 2),
+        ),
+        // A box clipped in a box that shrinks: the last culled.
+        (
+            format!(
+                "<div id=s style='width: 100px; height: 80px; overflow: hidden'>\
+                 <div style='height: 200px; overflow: hidden'>\
+                 <div style='position: relative; z-index: 0'>{leaves}</div></div></div>"
+            ),
+            |page| {
+                page.set_style("s", "width: 100px; height: 30px; overflow: hidden");
+            },
+            (0, 1, 1),
+        ),
+        // An opacity in a filter that comes to move pixels: the last no
+        // longer culled.
+        (
+            format!(
+                "<div style='width: 100px; height: 30px; overflow: hidden'>\
+                 <div id=f style='filter: blur(0px)'><div style='opacity: 0.5'>{leaves}</div>\
+                 </div></div>"
+            ),
+            |page| {
+                page.set_style("f", "filter: blur(2px)");
+            },
+            (1, 0, 1),
+        ),
+        // A box scrolled by script coming to be scrolled by the compositor.
+        (
+            format!(
+                "<div id=s style='width: 100px; height: 30px; overflow: hidden'>\
+                 <div style='position: relative; z-index: 0'>{leaves}</div></div>"
+            ),
+            |page| {
+                page.set_style("s", "width: 100px; height: 30px; overflow: auto");
+            },
+            (1, 0, 1),
+        ),
+    ];
+    for (html, change, (before, culled, rechecked)) in cases {
+        let mut page = Page::new(&format!(
+            "<style>html, body {{ margin: 0 }} \
+             .leaf {{ height: 20px; background-color: green }}</style>{html}"
+        ));
+        assert_eq!(page.controller.culled_for_testing(), before, "{html}");
+        change(&mut page);
+        let controller = &page.controller;
+        assert_eq!(controller.culled_for_testing(), culled, "{html}");
+        assert_eq!(controller.walked_for_testing().1, 0, "{html}");
+        assert_eq!(controller.rechecked_for_testing(), rechecked, "{html}");
+    }
+}
+
+/// The cull rects a stacking context taken whole judged at go where its
+/// items do: here after that of a box come before it (positioned, so the
+/// rest stay where they were), and are found there when its clip's box is
+/// scrolled.
+#[test]
+fn the_cull_rects_of_a_stacking_context_taken_whole_move_with_it() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } .clip { width: 100px; height: 50px; overflow: hidden } \
+         .leaf { height: 20px; background-color: green }</style>\
+         <div class=clip><div style='position: relative; z-index: 0'><div class=leaf></div></div></div>\
+         <div id=new class=clip style='position: absolute; top: 300px; display: none'>\
+         <div class=leaf></div></div>\
+         <div id=s class=clip><div style='position: relative; z-index: 0'>\
+         <div class=leaf style='height: 5px'></div>\
+         <div class=leaf></div><div class=leaf></div><div class=leaf></div></div></div>",
+    );
+    page.set_style("new", "position: absolute; top: 300px");
+    assert_eq!(page.controller.walked_for_testing().1, 2);
+    page.scroll
+        .insert(page.id("s"), gfx::PointF::new(0.0, 15.0));
+    page.paint();
+    assert_eq!(page.controller.culled_for_testing(), 1);
+    assert_eq!(
+        page.controller.walked_for_testing().1,
+        2,
+        "the first stacking context and the positioned box"
+    );
+}
+
+/// A box culled with the one it is in keeps what it last painted, which is
+/// from a paint of its stacking context before the last: shown again, it
+/// is painted anew, not taken from where its items were then.
+#[test]
+fn a_box_in_a_culled_box_shown_again_is_painted_anew() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } #s { width: 100px; height: 50px; overflow: hidden } \
+         #s div { height: 10px; background-color: green }</style>\
+         <div id=s><div id=a style='height: auto'><div id=b></div><div id=c></div></div>\
+         <div style='height: 200px'></div></div>",
+    );
+    let s = page.id("s");
+    page.scroll.insert(s, gfx::PointF::new(0.0, 100.0));
+    page.paint();
+    assert_eq!(
+        page.controller.culled_for_testing(),
+        1,
+        "`#a`, with `#b` and `#c`"
+    );
+    page.scroll.insert(s, gfx::PointF::new(0.0, 0.0));
+    let back = page.paint();
+    let ids = ["a", "b", "c"].map(|id| Some(page.id(id)));
+    assert_eq!(back.repainted(), BTreeSet::from(ids));
+}
+
+/// What scrolling a clip by script walks each frame: the stacking context
+/// its content is in, all its boxes, each taking its items unless culled
+/// (here twenty paragraphs beside the clip too); the stacking contexts in
+/// it under the clip, though they show whole. Not one beside it. A ticker
+/// (a strip wider than its box, moved a pixel a frame: nothing culled), a
+/// carousel (slides a box wide, moved a slide a frame: those but the one
+/// shown and the two beside it, in snapping's reach, culled), and the
+/// carousel with each slide a stacking context: the same boxes walked.
+#[test]
+fn what_scrolling_a_clip_walks() {
+    let slides = |style: &str| {
+        format!("<div class=slide style='{style}'><p>title</p><p>text</p></div>").repeat(10)
+    };
+    let carousel = "width: 300px; height: 100px; overflow: hidden; display: flex";
+    for (html, step, counts) in [
+        (
+            format!(
+                "<div id=s style='width: 300px; height: 20px; overflow: hidden; white-space: nowrap'>\
+                 <div style='width: 3000px'>{}</div></div>",
+                "<span>item</span> ".repeat(50)
+            ),
+            1.0,
+            // `<html>`, `<body>`, the box, the strip and the paragraphs.
+            (24, 1, 0),
+        ),
+        (
+            format!("<div id=s style='{carousel}'>{}</div>", slides("")),
+            300.0,
+            (32, 1, 7),
+        ),
+        (
+            format!(
+                "<div id=s style='{carousel}'>{}</div>",
+                slides("position: relative; z-index: 0")
+            ),
+            300.0,
+            (32, 1, 7),
+        ),
+    ] {
+        let mut page = Page::new(&format!(
+            "<style>html, body {{ margin: 0 }} .slide {{ flex: none; width: 300px }}</style>{html}\
+             {}<div style='position: relative; z-index: 0'><p>beside</p></div>",
+            "<p>other</p>".repeat(20)
+        ));
+        let s = page.id("s");
+        for frame in [1.0, 2.0, 3.0] {
+            page.scroll.insert(s, gfx::PointF::new(step * frame, 0.0));
+            page.paint();
+            let (walked, whole) = page.controller.walked_for_testing();
+            let culled = page.controller.culled_for_testing();
+            assert_eq!((walked, whole, culled), counts, "{html}");
+        }
+    }
+}

@@ -14,6 +14,7 @@ use computed_style::PointerEvents;
 use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet, PointF, RRectF, RectF, Transform};
 use layout::{BoxFragment, BoxRole, SvgNode, SvgNodeKind, SvgTextCell};
 
+use crate::cull_rect::{self, CullRects};
 use crate::layerize::{composited_scroller_of, composited_sticky_of};
 use crate::svg::{shape_bounds, shape_hit, text_cell_hit};
 use crate::{
@@ -752,6 +753,7 @@ pub fn remote_frame_hit_test_ask(
         Walker {
             pre,
             pointer_events_none: false,
+            cull: None,
             visit: RemoteAskVisitor {
                 pre,
                 to_root: &to_root,
@@ -1010,6 +1012,7 @@ pub(crate) fn assert_recorded(layout_view: &BoxFragment, pre: &PrePaint, data: &
     Walker {
         pre,
         pointer_events_none: false,
+        cull: Some(CullRects::default()),
         visit: |target: &Target<'_>| {
             walked.push((
                 bits(target.rect.rect),
@@ -1075,6 +1078,7 @@ pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Hit
     Walker {
         pre,
         pointer_events_none: false,
+        cull: None,
         visit: hits,
     }
     .stacking_context(layout_view, None)
@@ -1151,6 +1155,7 @@ pub fn hit_test_all(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) ->
     Walker {
         pre,
         pointer_events_none: false,
+        cull: None,
         visit: |target: &Target<'_>| {
             if let Some(node) = target.node
                 && target.own_box
@@ -1244,6 +1249,7 @@ pub(crate) fn occluded(
     let hit = Walker {
         pre,
         pointer_events_none: true,
+        cull: None,
         visit: |found: &Target<'_>| {
             let Some(node) = found.node else {
                 return false;
@@ -1597,6 +1603,9 @@ struct Walker<'a, V> {
     /// Whether what is `pointer-events: none` is found too (Blink's
     /// `kIgnorePointerEventsNone`, the occlusion test's).
     pointer_events_none: bool,
+    /// To skip what paint culls, as it does: for checking what it recorded.
+    /// Hit testing finds what is under the clips itself.
+    cull: Option<CullRects>,
     visit: V,
 }
 
@@ -1609,6 +1618,26 @@ impl<V: WalkVisitor> Walker<'_, V> {
         } else {
             hittable(style)
         }
+    }
+
+    /// Whether paint culls `fragment` (`Painter::background`), if this walk
+    /// skips what it does.
+    fn culled(&mut self, fragment: &BoxFragment) -> bool {
+        let Some(rects) = &mut self.cull else {
+            return false;
+        };
+        if fragment.role == BoxRole::LayoutView {
+            return false;
+        }
+        let properties = self.pre.properties(fragment);
+        cull_rect::judge(self.pre, rects, fragment, &properties).culled
+    }
+
+    /// Whether paint culls `fragment`, painted whole where it comes: it
+    /// judges it unless it is stacked or a float, whose own phases come
+    /// elsewhere.
+    fn whole_culled(&mut self, fragment: &BoxFragment) -> bool {
+        !fragment.style.is_stacked() && !fragment.floating && self.culled(fragment)
     }
 
     fn found(&mut self, target: Target<'_>) -> Option<HitTestResult> {
@@ -1640,10 +1669,12 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 return Some(hit);
             }
         }
-        if let Some(hit) = self
-            .lines(root, true, around)
-            .or_else(|| self.floats(root, node))
-            .or_else(|| self.child_backgrounds(root, node))
+        let shows = !self.culled(root);
+        if shows
+            && let Some(hit) = self
+                .lines(root, true, around)
+                .or_else(|| self.floats(root, node))
+                .or_else(|| self.child_backgrounds(root, node))
         {
             return Some(hit);
         }
@@ -1651,6 +1682,9 @@ impl<V: WalkVisitor> Walker<'_, V> {
             if let Some(hit) = self.stacking_context(child, around) {
                 return Some(hit);
             }
+        }
+        if !shows {
+            return None;
         }
         self.border_box(root, node)
     }
@@ -1665,7 +1699,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         is_root: bool,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
-        if !is_root && (fragment.style.is_stacked() || fragment.floating) {
+        if !is_root && (fragment.style.is_stacked() || fragment.floating || self.culled(fragment)) {
             return None;
         }
         let node = fragment.node.or(around);
@@ -1677,11 +1711,16 @@ impl<V: WalkVisitor> Walker<'_, V> {
             &fragment.children[..]
         };
         for child in children.iter().rev() {
-            let hit = self.lines(&child.fragment, false, node).or_else(|| {
+            let child = &child.fragment;
+            // Culled whole, all its phases.
+            if whole && self.whole_culled(child) {
+                continue;
+            }
+            let hit = self.lines(child, false, node).or_else(|| {
                 whole
                     .then(|| {
-                        self.floats(&child.fragment, node)
-                            .or_else(|| self.backgrounds(&child.fragment, node))
+                        self.floats(child, node)
+                            .or_else(|| self.backgrounds(child, node))
                     })
                     .flatten()
             });
@@ -1761,9 +1800,13 @@ impl<V: WalkVisitor> Walker<'_, V> {
                     }),
                     (LinePart::Atomic(child), None) => {
                         let atomic = &fragment.children[child].fragment;
-                        self.lines(atomic, false, node)
-                            .or_else(|| self.floats(atomic, node))
-                            .or_else(|| self.backgrounds(atomic, node))
+                        if self.whole_culled(atomic) {
+                            None
+                        } else {
+                            self.lines(atomic, false, node)
+                                .or_else(|| self.floats(atomic, node))
+                                .or_else(|| self.backgrounds(atomic, node))
+                        }
                     }
                     (_, None) => None,
                 };
@@ -1872,7 +1915,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         fragment: &BoxFragment,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
-        if fragment.style.is_stacked() || fragment.floating {
+        if fragment.style.is_stacked() || fragment.floating || self.culled(fragment) {
             return None;
         }
         let node = fragment.node.or(around);
@@ -1895,7 +1938,9 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 return None;
             }
             let inner = child.node.or(node);
-            if child.floating {
+            if self.culled(child) {
+                None
+            } else if child.floating {
                 self.lines(child, true, node)
                     .or_else(|| self.floats(child, inner))
                     .or_else(|| self.child_backgrounds(child, inner))

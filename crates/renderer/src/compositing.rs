@@ -37,10 +37,79 @@ pub(crate) fn same_token_surface_range(surface_id: SurfaceId) -> SurfaceRange {
     SurfaceRange::new(start, surface_id)
 }
 
-/// Which layer is which from one paint to the next: what moves it (its
-/// container and sticky box, or none for the document's own) and how many
-/// layers with the same came before it.
-type LayerKey = (Option<gfx::NodeId>, Option<StickyKey>, usize);
+/// Which layer is which from one paint to the next (Blink's
+/// `PendingLayer::Matches`, by the first paint chunk): what moves it (its
+/// container and sticky box, or none for the document's own), what it
+/// starts with, and how many layers moved by the same before it start with
+/// the same. What it starts with is its first item's element and what that
+/// paints (Blink's `PaintChunk::Id`), not where it comes: a layer coming or
+/// going before it (one with all it has culled) leaves it the same.
+type LayerKey = (Option<gfx::NodeId>, Option<StickyKey>, LayerStart, usize);
+
+/// A layer's first item's element and what it paints; `None` for the
+/// document's own layer, always first whatever it starts with.
+type LayerStart = Option<(Option<gfx::NodeId>, paint::DisplayItemKind)>;
+
+/// Where a layer comes among those moved by the same: one whose first item
+/// changed takes the last paint's in its place, if none starting the same
+/// took it, and rasters again only what changed. (Blink makes it a new
+/// layer, rastered whole.)
+type LayerPlace = (Option<gfx::NodeId>, Option<StickyKey>, usize);
+
+/// A picture layer as the next paint finds it: its id, what it painted and
+/// the display list made of it.
+type KeptLayer = (LayerId, PaintedLayer, Arc<DisplayItemList>);
+
+/// The key and place of each of `pending` that is a picture layer, by
+/// index: what moves it, as the compositor's nodes are, and what it
+/// starts with.
+fn layer_keys(
+    artifact: &PaintArtifact,
+    trees: &paint::PropertyTrees,
+    pending: &[paint::PendingLayer],
+) -> Vec<Option<(LayerKey, LayerPlace)>> {
+    let mut places: HashMap<(Option<gfx::NodeId>, Option<StickyKey>), usize> = HashMap::new();
+    let mut starts: HashMap<(Option<gfx::NodeId>, Option<StickyKey>, LayerStart), usize> =
+        HashMap::new();
+    pending
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            if layer.canvas.is_some() || layer.remote_frame.is_some() {
+                return None;
+            }
+            let scroller = layer.scroller.map(|s| trees.scroll(s).element);
+            let stuck = layer
+                .sticky
+                .and_then(|s| trees.transform[s.0].sticky)
+                .map(|s| s.key);
+            let start = if index == 0 {
+                None
+            } else {
+                artifact
+                    .chunks
+                    .get(layer.chunks.start)
+                    .and_then(|chunk| artifact.items.get(chunk.items.start))
+                    .map(|first| (first.client, first.kind))
+            };
+            let place = places.entry((scroller, stuck)).or_default();
+            let ordinal = starts.entry((scroller, stuck, start)).or_default();
+            let keyed = (
+                (scroller, stuck, start, *ordinal),
+                (scroller, stuck, *place),
+            );
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "one per layer of a container: fewer than usize::MAX"
+            )]
+            {
+                *place += 1;
+                *ordinal += 1;
+            }
+            Some(keyed)
+        })
+        .collect()
+}
 
 /// The sticky boxes of a frame tree as layout has them, for the
 /// compositor's nodes of those it moves.
@@ -59,7 +128,9 @@ pub(crate) struct StickyBoxes {
 /// `blink::PaintArtifactCompositor`, across paints of a document: each
 /// layer's id, what it last painted, and the display list made of it.
 pub(crate) struct PaintArtifactCompositor {
-    layers: HashMap<LayerKey, (LayerId, PaintedLayer, Arc<DisplayItemList>)>,
+    layers: HashMap<LayerKey, KeptLayer>,
+    /// The keys of the layers in `layers` by their places.
+    places: HashMap<LayerPlace, LayerKey>,
     /// The canvases that are layers, by element: each keeps its layer's id
     /// while it is one.
     canvases: HashMap<gfx::NodeId, LayerId>,
@@ -83,6 +154,7 @@ impl Default for PaintArtifactCompositor {
     fn default() -> Self {
         Self {
             layers: HashMap::new(),
+            places: HashMap::new(),
             canvases: HashMap::new(),
             remote_frames: HashMap::new(),
             max_texture_size: protocol::viz::MAX_TEXTURE_SIZE,
@@ -108,8 +180,9 @@ impl PaintArtifactCompositor {
     /// regions were made with) in the scroll tree, the main thread's
     /// scroll hit test `region` and the frames' `attribution` for input.
     /// The first layer is the document's own, opaque. A layer that was
-    /// there last time keeps its id, and says what to raster again; a new
-    /// one is rastered whole. A canvas's layer
+    /// there last time ([`LayerKey`], or else [`LayerPlace`]) keeps its id,
+    /// and says what to raster again; a new one is rastered whole. A
+    /// canvas's layer
     /// shows its bitmap as `canvases` has it now (not its display item's,
     /// which may be one kept from an earlier paint); one that shows
     /// nothing is left out.
@@ -138,8 +211,24 @@ impl PaintArtifactCompositor {
             PropertyTreeManager::new(trees, composited, sticky, artifact.device_scale_factor);
         manager.scroll_tree(region);
         manager.frame_attribution(attribution);
-        let mut seen: HashMap<(Option<gfx::NodeId>, Option<StickyKey>), usize> = HashMap::new();
+        let keys = layer_keys(artifact, trees, &pending);
         let mut last = std::mem::take(&mut self.layers);
+        let last_places = std::mem::take(&mut self.places);
+        // The last paint's layer each is: the one of its key, then for
+        // those with none, the one in its place no other took. Not one
+        // after another, which would give a layer whose first item changed
+        // the one another starts with.
+        let mut taken: Vec<Option<KeptLayer>> = keys
+            .iter()
+            .map(|key| key.and_then(|(key, _)| last.remove(&key)))
+            .collect();
+        for (taken, key) in taken.iter_mut().zip(&keys) {
+            if taken.is_none()
+                && let Some((_, place)) = key
+            {
+                *taken = last_places.get(place).and_then(|key| last.remove(key));
+            }
+        }
         let mut last_canvases = std::mem::take(&mut self.canvases);
         let mut last_remote_frames = std::mem::take(&mut self.remote_frames);
         let mut last_masks = std::mem::take(&mut self.masks);
@@ -186,39 +275,28 @@ impl PaintArtifactCompositor {
                         hit_test_ask: remote.hittable && remote_ask.contains(&remote.element),
                     }));
                 }
-                let scroller = layer.scroller.map(|s| trees.scroll(s).element);
-                let stuck = layer
-                    .sticky
-                    .and_then(|s| trees.transform[s.0].sticky)
-                    .map(|s| s.key);
-                let ordinal = seen.entry((scroller, stuck)).or_default();
-                let key = (scroller, stuck, *ordinal);
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "one per layer of a container: fewer than usize::MAX"
-                )]
-                {
-                    *ordinal += 1;
-                }
-                let (painted, id, invalidation, display_list) = match last.remove(&key) {
-                    Some((id, old, display_list)) => {
-                        let (painted, invalidation) =
-                            PaintedLayer::after(artifact, trees, layer, &old);
-                        // Nothing to raster again: it paints what it did,
-                        // the same way.
-                        let kept = invalidation.is_empty().then_some(display_list);
-                        (painted, id, Some(invalidation.into()), kept)
-                    }
-                    None => (
-                        PaintedLayer::new(artifact, trees, layer),
-                        LayerId::next(),
-                        None,
-                        None,
-                    ),
-                };
+                let (key, place) = keys.get(index).copied().flatten()?;
+                let (painted, id, invalidation, display_list) =
+                    match taken.get_mut(index).and_then(Option::take) {
+                        Some((id, old, display_list)) => {
+                            let (painted, invalidation) =
+                                PaintedLayer::after(artifact, trees, layer, &old);
+                            // Nothing to raster again: it paints what it did,
+                            // the same way.
+                            let kept = invalidation.is_empty().then_some(display_list);
+                            (painted, id, Some(invalidation.into()), kept)
+                        }
+                        None => (
+                            PaintedLayer::new(artifact, trees, layer),
+                            LayerId::next(),
+                            None,
+                            None,
+                        ),
+                    };
                 let display_list =
                     display_list.unwrap_or_else(|| Arc::new(layer.display_list(artifact, trees)));
                 self.layers.insert(key, (id, painted, display_list.clone()));
+                self.places.insert(place, key);
                 let first = index == 0;
                 Some(Layer::Picture(PictureLayer {
                     id,
@@ -930,6 +1008,87 @@ mod tests {
                 .iter()
                 .all(|l| l.invalidation.is_none() && !ids(&first).contains(&l.id))
         );
+    }
+
+    /// A layer is known by what it starts with, not by where it comes: the
+    /// box between two scrollers hidden, its layer goes and the scrollers
+    /// are side by side, and the document's layer after them is the same,
+    /// nothing to raster again. The first box in that one hidden too, it
+    /// starts with another and takes the one in its place, rastering again
+    /// the chunk that box began, gone, and the one the next begins, not
+    /// the rest (the box clipped after them).
+    #[test]
+    fn a_layer_is_known_by_what_it_starts_with() {
+        let page = |between: &str, first: &str| {
+            format!(
+                "<style>html, body {{ margin: 0 }} div {{ width: 100px; height: 50px }} \
+                 .s {{ height: 100px; overflow: auto }} \
+                 .s > div {{ height: 300px; background-color: green }}</style>\
+                 <div style='background-color: green'></div><div class=s><div></div></div>\
+                 <div style='background-color: blue; visibility: {between}'></div>\
+                 <div class=s><div></div></div>\
+                 <div style='background-color: yellow; visibility: {first}'></div>\
+                 <div style='background-color: red'></div>\
+                 <div style='overflow: hidden'><div style='background-color: purple'></div></div>"
+            )
+        };
+        let ids = |layers: &[PictureLayer]| layers.iter().map(|l| l.id).collect::<Vec<_>>();
+        let mut compositor = PaintArtifactCompositor::default();
+        let (shown, _) = compose(&mut compositor, &page("visible", "visible"));
+        assert_eq!(
+            shown.len(),
+            5,
+            "the document's, between the scrollers, after them"
+        );
+        let (hidden, _) = compose(&mut compositor, &page("hidden", "visible"));
+        assert_eq!(
+            ids(&hidden),
+            [shown[0].id, shown[1].id, shown[3].id, shown[4].id]
+        );
+        assert_eq!(hidden[3].invalidation.as_deref(), Some(&[][..]));
+        assert!(Arc::ptr_eq(&hidden[3].display_list, &shown[4].display_list));
+
+        let (first_hidden, _) = compose(&mut compositor, &page("hidden", "hidden"));
+        assert_eq!(ids(&first_hidden), ids(&hidden));
+        let origin = first_hidden[3].properties.origin;
+        let at = |y: f32| gfx::RectF::new(-origin.x, y - origin.y, 100.0, 50.0);
+        assert_eq!(
+            first_hidden[3].invalidation.as_deref(),
+            Some(&[at(350.0), at(300.0), at(350.0)][..]),
+            "the red box now, the yellow and the red then"
+        );
+    }
+
+    /// A layer that starts with an item no layer did takes the one in its
+    /// place only if no layer starting the same takes it, and the
+    /// document's layer is the same one whatever it starts with: a
+    /// scroller come before the rest, the document's layer is empty, and
+    /// the green box starts a layer where the red box's was, which keeps
+    /// its id.
+    #[test]
+    fn a_new_layer_takes_none_another_starts_with() {
+        let page = |before: &str| {
+            format!(
+                "<style>html, body {{ margin: 0 }} div {{ width: 100px; height: 50px }} \
+                 .s {{ height: 100px; overflow: auto }} \
+                 .s > div {{ height: 300px; background-color: green }}</style>\
+                 <div class=s style='display: {before}'><div></div></div>\
+                 <div style='background-color: green'></div>\
+                 <div class=s><div></div></div><div style='background-color: red'></div>"
+            )
+        };
+        let mut compositor = PaintArtifactCompositor::default();
+        let (without, _) = compose(&mut compositor, &page("none"));
+        assert_eq!(without.len(), 3);
+        let (with, _) = compose(&mut compositor, &page("block"));
+        assert_eq!(with.len(), 5);
+        assert_eq!(
+            [with[0].id, with[3].id, with[4].id],
+            [without[0].id, without[1].id, without[2].id],
+            "the document's, the scroller, the document's after it"
+        );
+        let old: Vec<_> = without.iter().map(|l| l.id).collect();
+        assert!(!old.contains(&with[1].id) && !old.contains(&with[2].id));
     }
 
     /// Each container that is a layer has a scroll node, its parent the

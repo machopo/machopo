@@ -16,16 +16,22 @@
 //!
 //! A stacking context paints the same if it is the same fragment (so is
 //! all in it), pre-paint didn't walk it again since the last paint (so its
-//! nodes are the same; their matrices don't change what is painted), no
-//! child frame is in it, and no element in it waits to paint anew: one
-//! does marks the stacking contexts it was painted in, out to the root
-//! (Blink's `PaintLayer::SetNeedsRepaint` up the ancestors).
+//! nodes are the same; their matrices change what is painted only through
+//! the cull rects), no child frame is in it, no element in it waits to
+//! paint anew (one that does marks the stacking contexts it was painted
+//! in, out to the root: Blink's `PaintLayer::SetNeedsRepaint` up the
+//! ancestors), and it would judge its boxes as it did: the cull rect of
+//! each state it judged one in, and of those the stacking contexts in it
+//! did, is the same (Blink repaints a `PaintLayer` whose cull rect
+//! changed, `CullRectUpdater`'s `SetFragmentCullRect`).
 //!
 //! What each box and stacking context painted is kept across paints, the
 //! boxes' items placed from their stacking context's start, so a stacking
 //! context taken whole changes nothing kept but where its items start
 //! (Blink keeps it on each `DisplayItemClient` and `PaintLayer`). So are
-//! the targets for hit testing each recorded, which go with the items.
+//! the targets for hit testing each recorded, which go with the items. A
+//! box keeps what it painted until its stacking context is painted again:
+//! one culled then keeps what it painted before, which is no longer there.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,6 +41,7 @@ use gfx::{NodeId, NodeIdHashSet, SizeF};
 use layout::BoxFragment;
 use rustc_hash::FxHashMap;
 
+use crate::cull_rect::{self, Changes, CullInputs, CullRects, Judged};
 use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part};
 
 /// Which paint an artifact is from: the items it copied say which paint
@@ -97,6 +104,12 @@ pub(crate) struct PaintedBox {
     pub(crate) child_frame: bool,
     /// While painting it: what it took from the last paint.
     pub(crate) cached: Option<CachedBox>,
+    /// Nothing of it showed, nor of what is in it but stacked: it painted
+    /// nothing, and its phases after the background's skip it.
+    pub(crate) culled: bool,
+    /// The paint that painted its stacking context, and it: its items are
+    /// there while that is the last to have (`Subsequence::walked`).
+    pub(crate) walked: PaintId,
 }
 
 /// What a stacking context painted (Blink's subsequence of a
@@ -108,6 +121,13 @@ pub(crate) struct Subsequence {
     pub(crate) paint: PaintId,
     pub(crate) items: Range<usize>,
     pub(crate) hits: Range<usize>,
+    /// The last paint that painted it, not taking it whole: the boxes it
+    /// painted then are the ones whose items are in it.
+    pub(crate) walked: PaintId,
+    /// The cull rects it, and the stacking contexts in it, judged their own
+    /// boxes at when walked: where they are in its paint's
+    /// ([`Previous::judged`]).
+    pub(crate) judged: Range<usize>,
     /// The stacking contexts painted in it.
     pub(crate) nested: Vec<*const BoxFragment>,
     /// The out-of-flow boxes painted in it, at any depth: where their
@@ -136,22 +156,20 @@ pub(crate) struct PaintCache {
 }
 
 impl PaintCache {
-    /// Where the items and targets of the stacking context `owner` started
-    /// in paint `paint`, if they are last there. (A box looked up in a paint is in
-    /// the stacking context it was in, not painted yet: the same fragment
-    /// stays under its parent, and a moved element is styled again, which
-    /// its new fragment doesn't take items with.)
-    pub(crate) fn start_in(&self, owner: *const BoxFragment, paint: PaintId) -> Option<Start> {
-        let subsequence = self.subsequences.get(&owner)?;
-        (subsequence.paint == paint).then_some(Start {
+    /// Where the items and targets of `painted`'s stacking context started
+    /// in paint `paint`, if they are last there and `painted`'s are in them:
+    /// it painted when its stacking context last did. (A box looked up in a
+    /// paint is in the stacking context it was in, not painted yet: the same
+    /// fragment stays under its parent, and a moved element is styled again,
+    /// which its new fragment doesn't take items with.)
+    fn start_of(&self, painted: &PaintedBox, paint: PaintId) -> Option<Start> {
+        let subsequence = self.subsequences.get(&painted.owner)?;
+        (subsequence.paint == paint && subsequence.walked == painted.walked).then_some(Start {
             items: subsequence.items.start,
             hits: subsequence.hits.start,
         })
     }
 
-    /// Stacking context `root`'s items and targets, and those of the ones
-    /// in it, are now in paint `paint`, `by` further on; `root` in
-    /// `parent`.
     /// The out-of-flow boxes painted in the stacking contexts `nested`
     /// (each painted in one), and in those in them.
     pub(crate) fn out_of_flow_in(&self, nested: &[*const BoxFragment]) -> Vec<Arc<BoxFragment>> {
@@ -166,12 +184,15 @@ impl PaintCache {
         out
     }
 
+    /// Stacking context `root`'s items, targets and cull rects, and those of
+    /// the ones in it, are now in paint `paint`, `by` further on; `root` in
+    /// `parent`.
     pub(crate) fn moved(
         &mut self,
         root: *const BoxFragment,
         parent: Option<*const BoxFragment>,
         paint: PaintId,
-        by: (isize, isize),
+        by: Shift,
     ) {
         let subsequence = self
             .subsequences
@@ -182,8 +203,9 @@ impl PaintCache {
         let shift = |range: &Range<usize>, by: isize| {
             range.start.saturating_add_signed(by)..range.end.saturating_add_signed(by)
         };
-        subsequence.items = shift(&subsequence.items, by.0);
-        subsequence.hits = shift(&subsequence.hits, by.1);
+        subsequence.items = shift(&subsequence.items, by.items);
+        subsequence.hits = shift(&subsequence.hits, by.hits);
+        subsequence.judged = shift(&subsequence.judged, by.judged);
         for nested in subsequence.nested.clone() {
             self.moved(nested, Some(root), paint, by);
         }
@@ -229,6 +251,15 @@ impl PaintCache {
     }
 }
 
+/// How far a stacking context's items, targets and cull rects moved, each
+/// from where they were in the last paint to where they are in this one.
+#[derive(Clone, Copy)]
+pub(crate) struct Shift {
+    pub(crate) items: isize,
+    pub(crate) hits: isize,
+    pub(crate) judged: isize,
+}
+
 /// The last paint, as the next one finds it.
 pub(crate) struct Previous {
     pub(crate) artifact: Arc<PaintArtifact>,
@@ -239,6 +270,12 @@ pub(crate) struct Previous {
     pub(crate) repaint: Option<rustc_hash::FxHashSet<*const BoxFragment>>,
     /// The pre-paint it was painted from (`PrePaint::generation`).
     pub(crate) pre: (PaintId, u64),
+    /// The cull rects its stacking contexts judged their own boxes at, in
+    /// paint order (`Subsequence::judged`).
+    pub(crate) judged: Vec<Judged>,
+    /// What its states' cull rects were worked out from: the next paint
+    /// tells by it whose changed.
+    pub(crate) cull_inputs: CullInputs,
 }
 
 impl Previous {
@@ -291,13 +328,14 @@ impl Previous {
             }
             None => return None,
         };
-        if painted.properties != *properties
+        if painted.culled
+            || painted.properties != *properties
             || painted.skips_background != skips_background
             || painted.hit_testable != hit_testable
         {
             return None;
         }
-        let start = cache.start_in(painted.owner, self.artifact.id)?;
+        let start = cache.start_of(painted, self.artifact.id)?;
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "the box's items, at `start` in the artifact being painted, are in it"
@@ -385,9 +423,10 @@ pub struct PaintController {
     carets: NodeIdHashSet,
     /// What the last paint snapped to: at another, nothing is the same.
     device_scale_factor: f32,
-    /// How many boxes the last paint walked, and how many stacking
-    /// contexts it took whole.
-    walked: (usize, usize),
+    /// How many boxes the last paint walked, how many stacking contexts it
+    /// took whole, how many boxes it culled, and how many cull rects the
+    /// stacking contexts taken whole had judged at it worked out again.
+    walked: (usize, usize, usize, usize),
 }
 
 impl PaintController {
@@ -419,13 +458,23 @@ impl PaintController {
         }
         self.invalidated.clear();
         self.carets.clear();
-        let (artifact, walked) = crate::paint_with(
+        let moves = cull_rect::moved_by_compositor(&pre.trees);
+        let cull_inputs = CullInputs::of(&pre.trees, &moves);
+        let changes = self
+            .previous
+            .as_ref()
+            .map_or_else(Changes::default, |previous| {
+                Changes::between(&previous.cull_inputs, &cull_inputs)
+            });
+        let (artifact, walked, judged) = crate::paint_with(
             layout_view,
             pre,
             document_size,
             images,
             self.previous.as_ref(),
             &mut self.cache,
+            CullRects::with_moves(moves),
+            &changes,
         );
         let artifact = Arc::new(artifact);
         self.walked = walked;
@@ -435,6 +484,8 @@ impl PaintController {
             invalidated: NodeIdHashSet::default(),
             repaint: Some(Default::default()),
             pre: pre.generation(),
+            judged,
+            cull_inputs,
         });
         artifact
     }
@@ -463,7 +514,20 @@ impl PaintController {
     /// How many boxes the last paint walked, and how many stacking
     /// contexts it took whole from the paint before. For tests.
     pub fn walked_for_testing(&self) -> (usize, usize) {
-        self.walked
+        (self.walked.0, self.walked.1)
+    }
+
+    /// How many of the boxes the last paint walked it culled: nothing of
+    /// them could show, and it went no further into them. For tests.
+    pub fn culled_for_testing(&self) -> usize {
+        self.walked.2
+    }
+
+    /// How many of the cull rects the stacking contexts the last paint took
+    /// whole had judged their boxes at it worked out again to compare, their
+    /// states' nodes, or those they are under, having changed. For tests.
+    pub fn rechecked_for_testing(&self) -> usize {
+        self.walked.3
     }
 
     /// How many boxes' and stacking contexts' paintings are kept for the

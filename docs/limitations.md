@@ -219,7 +219,8 @@
   - 邊長超過 65,535 的 canvas 畫不出東西。
   - 沒有外框線的彩色 glyph（只有 COLR 的 paint）沒有 ink：`measureText` 的 `actualBoundingBox*` 是 0，頁面上這種 glyph 畫到 text box 外的部分在別的 tile 裡被切掉。
 - raster 的 playback panic 時（沒開 debug assertions 的 build），那個 tile 留成底色，要等它的內容下次失效才重畫；canvas 那一次 flush 剩下的不畫，已經寫回 bitmap 的留著（`putImageData` 之前的，或最後寫到一半的）。DevTools 的 Console 有警告。Rust 預設的 panic hook 每次都印一行到 stderr，不受「第一次和次數翻倍才記」的限制：每次重畫都 panic 的 tile 會一直印。
-- paint 沒有 cull rect：每一步把每個變了的 fragment 都轉成 `PaintOp`，文字的 run 每個 glyph 都放一次，畫面外的也一樣（Blink 的 `CullRect` 只畫和可見範圍相交的）。很長的文字（Speedometer 的 Editor-TipTap，23 萬個 glyph）每一步在 paint 上約花 2 ms（release），大部分是畫面外的。
+- paint 只照不重新 paint 就不會動的 clip 跳過盒子（不是 layer 的捲動容器、使用者捲不動的子 frame 的 viewport 這些）：成為 layer 的捲動容器裡和主 frame 的 viewport 外的，每一步照樣把每個變了的 fragment 都轉成 `PaintOp`，文字的 run 每個 glyph 都放一次（Blink 的 `CullRect` 只畫和可見範圍往外擴一段相交的）。很長的文字（Speedometer 的 Editor-TipTap，23 萬個 glyph，在 `overflow: auto` 的容器裡）每一步在 paint 上約花 2 ms（release），大部分是畫面外的。
+- script 每個 frame 捲使用者捲不動的容器時，容器所在的 stacking context 每次重走，盒子照舊從上次拿 item（Blink 也重畫它）；裡面整個看得到的 stacking context 也重走，Blink 沿用整個畫完的（`kFullyPainted`）。
 - 比 1 個 device pixel 還薄的背景（例如 `height: 0.25px`）對齊之後可能變成 0，整個不見；Chrome 至少畫 1 個 device pixel。
 - border 寬度只在 paint 時取整到 device pixel，layout 照舊用沒取整的寬度（Blink 在 style 時就取整）：border 和裡面的東西之間可能差不到 1 個 device px（layout 不知道 device scale factor）。
 - tile 的 raster 是同步的，預設在 compositor thread 上一個一個畫：raster 慢的頁面（tile 多的，改大小時）frame 變長（Chrome 先畫已經好的 tile，沒好的畫 checkerboard）。`--num-raster-threads N` 讓它平行，但每條 thread 畫一個 tile 的時間比一條時長（節能核心、和其他 thread 搶核心），頁面跑的時候多用 CPU 和記憶體，所以預設不開；開了之後每個分頁一組 thread。上傳到 GPU 也在畫 tile 的那條 thread 上一個一個做（每個 tile 把像素複製進一張 texture，有同樣大小、沒人用的就重用；一輪的 tile 都上傳完才送一次 queue），headless 和視窗都一樣。

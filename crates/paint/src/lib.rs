@@ -35,6 +35,7 @@
 
 mod background;
 mod clip_path;
+mod cull_rect;
 mod filter;
 mod hit_test;
 #[cfg(debug_assertions)]
@@ -1807,13 +1808,23 @@ pub fn paint(
         images,
         None,
         &mut PaintCache::default(),
+        cull_rect::CullRects::default(),
+        &cull_rect::Changes::default(),
     )
     .0
 }
 
 /// [`paint`], taking the items of the boxes and stacking contexts that
 /// paint as they did from `previous`, and keeping in `cache` what each
-/// painted, for the next.
+/// painted, for the next. `cull_rects` works out this paint's cull rects;
+/// `changes` says which states' may be other than in `previous`. With the
+/// artifact, how many boxes it walked, stacking contexts it took whole,
+/// boxes it culled and cull rects it rechecked, and the cull rects its
+/// stacking contexts judged their boxes at (`Previous::judged`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a paint's inputs, from `paint` and `PaintController`"
+)]
 fn paint_with(
     layout_view: &Arc<BoxFragment>,
     pre: &PrePaint,
@@ -1821,7 +1832,13 @@ fn paint_with(
     images: &dyn BackgroundImages,
     previous: Option<&Previous>,
     cache: &mut PaintCache,
-) -> (PaintArtifact, (usize, usize)) {
+    cull_rects: cull_rect::CullRects,
+    changes: &cull_rect::Changes,
+) -> (
+    PaintArtifact,
+    (usize, usize, usize, usize),
+    Vec<cull_rect::Judged>,
+) {
     let _span = trace_event::trace_event!("Paint");
     let mut painter = Painter {
         pre,
@@ -1835,10 +1852,15 @@ fn paint_with(
         cached: Vec::new(),
         cache,
         stacking: Vec::new(),
+        cull_rects,
+        changes,
+        judged: Vec::new(),
         hit_testable: true,
         painted: 0,
         walked: 0,
+        culled: 0,
         subsequences: 0,
+        rechecked: 0,
         glyph_ids: Vec::new(),
         glyph_positions: Vec::new(),
         #[cfg(debug_assertions)]
@@ -1849,10 +1871,17 @@ fn paint_with(
     tracing::debug!(
         painted = painter.painted,
         cached = painter.walked.saturating_sub(painter.painted),
+        culled = painter.culled,
         subsequences = painter.subsequences,
+        rechecked = painter.rechecked,
         "paint"
     );
-    let walked = (painter.walked, painter.subsequences);
+    let walked = (
+        painter.walked,
+        painter.subsequences,
+        painter.culled,
+        painter.rechecked,
+    );
     let mut artifact = painter.artifact;
     #[cfg(debug_assertions)]
     hit_test::assert_recorded(layout_view, pre, &artifact.hit_test);
@@ -1862,7 +1891,7 @@ fn paint_with(
             indices: painter.cached,
         });
     }
-    (artifact, walked)
+    (artifact, walked, painter.judged)
 }
 
 struct Painter<'a> {
@@ -1877,19 +1906,28 @@ struct Painter<'a> {
     /// What each box and stacking context painted, by its fragment's
     /// address: the last paint's until painted in this one.
     cache: &'a mut PaintCache,
-    /// The stacking contexts being painted, innermost last: each one's
-    /// root, where its items and targets start, and the stacking contexts
-    /// painted in it.
-    stacking: Vec<(*const BoxFragment, Start, Vec<*const BoxFragment>)>,
+    /// The stacking contexts being painted, innermost last.
+    stacking: Vec<Stacking>,
+    /// This paint's states' cull rects.
+    cull_rects: cull_rect::CullRects,
+    /// Which states' cull rects may be other than in the last paint.
+    changes: &'a cull_rect::Changes,
+    /// The cull rects the stacking contexts judged their own boxes at, in
+    /// paint order (`Previous::judged`).
+    judged: Vec<cull_rect::Judged>,
     /// Hit testing goes into what is painted: not into a child frame whose
     /// iframe it doesn't find.
     hit_testable: bool,
     /// The boxes painted anew, not taken from the previous paint.
     painted: usize,
-    /// The boxes walked.
+    /// The boxes walked, and those culled of them: the walk went no
+    /// further into those.
     walked: usize,
-    /// The stacking contexts taken whole from the previous paint.
+    culled: usize,
+    /// The stacking contexts taken whole from the previous paint, and the
+    /// cull rects they had judged at that were worked out again to compare.
     subsequences: usize,
+    rechecked: usize,
     /// A text run's glyph ids and positions as they are placed, before
     /// they go into its `DrawGlyphs`: kept for the next run, so that a
     /// run allocates only what it keeps.
@@ -1899,6 +1937,20 @@ struct Painter<'a> {
     /// they are in the ink of.
     #[cfg(debug_assertions)]
     ink_check: ink_check::InkCheck,
+}
+
+/// A stacking context being painted (Blink's `SubsequenceRecorder`).
+struct Stacking {
+    /// Its root's address.
+    root: *const BoxFragment,
+    /// Where its items and targets start.
+    start: Start,
+    /// The stacking contexts painted in it.
+    nested: Vec<*const BoxFragment>,
+    /// Where the cull rects it and those in it judged their boxes at start
+    /// (`Painter::judged`), and whether it culled any of its own.
+    judged: usize,
+    culled: bool,
 }
 
 impl Painter<'_> {
@@ -2026,18 +2078,27 @@ impl Painter<'_> {
     fn stacking_context(&mut self, root: &Arc<BoxFragment>) {
         let address = Arc::as_ptr(root);
         if self.take_subsequence(root) {
-            if let Some((_, _, nested)) = self.stacking.last_mut() {
-                nested.push(address);
+            if let Some(parent) = self.stacking.last_mut() {
+                parent.nested.push(address);
             }
             return;
         }
         let start = self.start();
         let skip_background = self.skip_background;
-        self.stacking.push((address, start, Vec::new()));
+        self.stacking.push(Stacking {
+            root: address,
+            start,
+            nested: Vec::new(),
+            judged: self.judged.len(),
+            culled: false,
+        });
         self.stacking_context_items(root);
-        let (_, _, nested) = self.stacking.pop().expect("pushed above");
-        let parent = self.stacking.last().map(|&(parent, _, _)| parent);
+        let Stacking { nested, judged, .. } = self.stacking.pop().expect("pushed above");
         let out_of_flow = self.cache.out_of_flow_in(&nested);
+        let parent = self.stacking.last_mut().map(|parent| {
+            parent.nested.push(address);
+            parent.root
+        });
         self.cache.subsequences.insert(
             address,
             paint_controller::Subsequence {
@@ -2045,6 +2106,8 @@ impl Painter<'_> {
                 paint: self.artifact.id,
                 items: start.items..self.artifact.items.len(),
                 hits: start.hits..self.artifact.hit_test.rects.len(),
+                walked: self.artifact.id,
+                judged: judged..self.judged.len(),
                 nested,
                 out_of_flow,
                 parent,
@@ -2052,14 +2115,15 @@ impl Painter<'_> {
                 hit_testable: self.hit_testable,
             },
         );
-        if let Some((_, _, nested)) = self.stacking.last_mut() {
-            nested.push(address);
-        }
     }
 
     /// Takes stacking context `root`'s items and targets from the previous
     /// paint, if it paints as it did: in their chunks' states, which give
-    /// the same chunks painting it gives. Whether it took them.
+    /// the same chunks painting it gives, and judging its boxes, and those
+    /// of the stacking contexts in it, as they did (taken whole with it,
+    /// they are checked with it, as Blink marks the ancestors of a layer to
+    /// repaint, `PaintLayer::MarkPaintingContainerChainForNeedsRepaint`).
+    /// Whether it took them.
     fn take_subsequence(&mut self, root: &BoxFragment) -> bool {
         let Some(previous) = self.previous else {
             return false;
@@ -2073,7 +2137,28 @@ impl Painter<'_> {
         ) else {
             return false;
         };
+        let Some(judged) = previous.judged.get(subsequence.judged.clone()) else {
+            return false;
+        };
+        for &(state, then) in judged {
+            if !self.changes.touch(state) {
+                continue;
+            }
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "one per cull rect a paint kept: fewer than usize::MAX"
+            )]
+            {
+                self.rechecked += 1;
+            }
+            if self.cull_rects.of(&self.pre.trees, state) != then {
+                return false;
+            }
+        }
         let (old, old_hits) = (subsequence.items.clone(), subsequence.hits.clone());
+        let old_judged = subsequence.judged.start;
+        let judged_start = self.judged.len();
+        self.judged.extend_from_slice(judged);
         let start = self.start();
         let chunks = &previous.artifact.chunks;
         let mut chunk = chunks.partition_point(|chunk| chunk.items.end <= old.start);
@@ -2091,16 +2176,17 @@ impl Painter<'_> {
         }
         self.push_hits_cached(old_hits.clone());
         let paint = self.artifact.id;
-        let parent = self.stacking.last().map(|&(parent, _, _)| parent);
+        let parent = self.stacking.last().map(|parent| parent.root);
         #[expect(
             clippy::arithmetic_side_effects,
             clippy::cast_possible_wrap,
             reason = "lengths of Vecs, at most isize::MAX: they and their difference fit"
         )]
-        let moved_by = (
-            start.items as isize - old.start as isize,
-            start.hits as isize - old_hits.start as isize,
-        );
+        let moved_by = paint_controller::Shift {
+            items: start.items as isize - old.start as isize,
+            hits: start.hits as isize - old_hits.start as isize,
+            judged: judged_start as isize - old_judged as isize,
+        };
         self.cache
             .moved(root as *const BoxFragment, parent, paint, moved_by);
         #[expect(
@@ -2186,24 +2272,40 @@ impl Painter<'_> {
         }
     }
 
-    /// [`Self::stacking_context`]'s items, painted.
+    /// [`Self::stacking_context`]'s items, painted: of the root, if it
+    /// isn't culled, and of the stacking contexts and positioned boxes in
+    /// it, each judged on its own.
     fn stacking_context_items(&mut self, root: &Arc<BoxFragment>) {
         let children = stacking_children(root, None);
         let negative = children
             .iter()
             .take_while(|(child, _)| child.style.stack_level() < 0)
             .count();
-        self.background(root);
+        let shows = self.background(root);
         for (child, _) in &children[..negative] {
             self.stacking_context(child);
         }
-        self.child_backgrounds(root);
-        self.floats(root);
-        self.text(root, true);
-        self.outlines(root, true);
+        if shows {
+            self.child_backgrounds(root);
+            self.floats(root);
+            self.text(root, true);
+            self.outlines(root, true);
+        }
         for (child, _) in &children[negative..] {
             self.stacking_context(child);
         }
+    }
+
+    /// Whether `fragment`'s background phase culled it: its later phases
+    /// skip it then, and all in it. Looked up only if anything was culled in
+    /// this stacking context, the background phase coming first.
+    fn was_culled(&self, fragment: &Arc<BoxFragment>) -> bool {
+        self.stacking.last().is_some_and(|stacking| stacking.culled)
+            && self
+                .cache
+                .boxes
+                .get(&Arc::as_ptr(fragment))
+                .is_some_and(|painted| painted.culled)
     }
 
     /// The float phase below `fragment` (CSS 2 Appendix E step 5; Blink's
@@ -2224,12 +2326,14 @@ impl Painter<'_> {
                 continue;
             }
             if child.floating {
-                self.background(child);
+                if !self.background(child) {
+                    continue;
+                }
                 self.child_backgrounds(child);
                 self.floats(child);
                 self.text(child, true);
                 self.outlines(child, true);
-            } else if !on_lines {
+            } else if !on_lines && !self.was_culled(child) {
                 self.floats(child);
             }
         }
@@ -2237,13 +2341,17 @@ impl Painter<'_> {
 
     /// The background phase below `fragment`, skipping child stacking
     /// contexts, floats (painted whole in the float phase) and the flex
-    /// items, painted whole in the line phase.
-    fn backgrounds(&mut self, fragment: &Arc<BoxFragment>) {
+    /// items, painted whole in the line phase. Whether it may show: not
+    /// culled (those it skips may).
+    fn backgrounds(&mut self, fragment: &Arc<BoxFragment>) -> bool {
         if fragment.style.is_stacked() || fragment.floating {
-            return;
+            return true;
         }
-        self.background(fragment);
+        if !self.background(fragment) {
+            return false;
+        }
         self.child_backgrounds(fragment);
+        true
     }
 
     fn child_backgrounds(&mut self, fragment: &Arc<BoxFragment>) {
@@ -2413,16 +2521,47 @@ impl Painter<'_> {
     }
 
     /// A box's own background and border. Each box is looked up in the
-    /// previous paint here, for both phases.
-    fn background(&mut self, fragment: &Arc<BoxFragment>) {
+    /// previous paint here, for both phases, and judged for all its phases:
+    /// whether it may show, not culled. One culled paints nothing, nor does
+    /// what is in it but the stacked boxes, judged where they are painted.
+    fn background(&mut self, fragment: &Arc<BoxFragment>) -> bool {
         if fragment.role == BoxRole::LayoutView {
-            return;
+            return true;
         }
         let properties = self.pre.properties(fragment);
-        #[cfg(debug_assertions)]
-        let outer = self.ink_check.own(self.pre, fragment, &properties);
         let skips_background =
             self.skip_background.is_some() && fragment.node == self.skip_background;
+        let judgment = cull_rect::judge(self.pre, &mut self.cull_rects, fragment, &properties);
+        let stacking = self.stacking.last_mut().expect("in a stacking context");
+        cull_rect::keep(&mut self.judged, stacking.judged, &judgment);
+        if judgment.culled {
+            stacking.culled = true;
+            let owner = stacking.root;
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "one per fragment walked: fewer than usize::MAX"
+            )]
+            {
+                self.culled += 1;
+            }
+            self.keep_painted(PaintedBox {
+                fragment: fragment.clone(),
+                properties,
+                skips_background,
+                owner,
+                backgrounds: 0..0,
+                text: 0..0,
+                text_hits: 0..0,
+                hit_testable: self.hit_testable,
+                child_frame: false,
+                cached: None,
+                culled: true,
+                walked: self.artifact.id,
+            });
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        let outer = self.ink_check.own(self.pre, fragment, &properties);
         let cached = self.previous.and_then(|previous| {
             previous.cached(
                 self.cache,
@@ -2473,7 +2612,11 @@ impl Painter<'_> {
             );
         }
         let hits = self.artifact.hit_test.rects.len();
-        let &(owner, from, _) = self.stacking.last().expect("in a stacking context");
+        let &Stacking {
+            root: owner,
+            start: from,
+            ..
+        } = self.stacking.last().expect("in a stacking context");
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "one per fragment walked: fewer than usize::MAX"
@@ -2481,26 +2624,33 @@ impl Painter<'_> {
         {
             self.walked += 1;
         }
+        self.keep_painted(PaintedBox {
+            fragment: fragment.clone(),
+            properties,
+            skips_background,
+            owner,
+            backgrounds: relative(start, end, from.items),
+            text: relative(end, end, from.items),
+            text_hits: relative(hits, hits, from.hits),
+            hit_testable: self.hit_testable,
+            child_frame: self.pre.child_frame(fragment).is_some(),
+            cached,
+            culled: false,
+            walked: self.artifact.id,
+        });
+        true
+    }
+
+    /// Keeps what a box painted, for its later phases and the next paint.
+    fn keep_painted(&mut self, painted: PaintedBox) {
+        let fragment = &painted.fragment;
+        let address = Arc::as_ptr(fragment);
         if fragment.pseudo.is_none()
             && let Some(node) = fragment.node
         {
-            self.cache.by_node.insert(node, Arc::as_ptr(fragment));
+            self.cache.by_node.insert(node, address);
         }
-        self.cache.boxes.insert(
-            Arc::as_ptr(fragment),
-            PaintedBox {
-                fragment: fragment.clone(),
-                properties,
-                skips_background,
-                owner,
-                backgrounds: relative(start, end, from.items),
-                text: relative(end, end, from.items),
-                text_hits: relative(hits, hits, from.hits),
-                hit_testable: self.hit_testable,
-                child_frame: self.pre.child_frame(fragment).is_some(),
-                cached,
-            },
-        );
+        self.cache.boxes.insert(address, painted);
     }
 
     /// `BoxPainter`: a box's outer shadows, its background unless it went
@@ -2708,12 +2858,12 @@ impl Painter<'_> {
     }
 
     /// The line phase: every line in tree order, skipping child stacking
-    /// contexts as `backgrounds` does. An atomic inline is painted whole
-    /// where it comes in its line (CSS 2 Appendix E step 7.2.1.4; Blink's
-    /// `PaintAllPhasesAtomically`), and so is a flex item where it comes
-    /// (css-flexbox 1, "Flex Item Z-Ordering"): its backgrounds, then its
-    /// lines; the stacking contexts in it are its stacking context's, as
-    /// any others.
+    /// contexts as `backgrounds` does, and what it culled. An atomic inline
+    /// is painted whole where it comes in its line (CSS 2 Appendix E step
+    /// 7.2.1.4; Blink's `PaintAllPhasesAtomically`), and so is a flex item
+    /// where it comes (css-flexbox 1, "Flex Item Z-Ordering"): its
+    /// backgrounds, then its lines; the stacking contexts in it are its
+    /// stacking context's, as any others.
     fn text(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
         if !is_root && (fragment.style.is_stacked() || fragment.floating) {
             return;
@@ -2721,6 +2871,9 @@ impl Painter<'_> {
         if fragment.role != BoxRole::LayoutView {
             let address = Arc::as_ptr(fragment);
             let painted = &self.cache.boxes[&address];
+            if painted.culled {
+                return;
+            }
             let (properties, cached) = (painted.properties, painted.cached.clone());
             #[cfg(debug_assertions)]
             let outer = self.ink_check.own(self.pre, fragment, &properties);
@@ -2747,7 +2900,7 @@ impl Painter<'_> {
                 _ => self.contents(fragment, &properties),
             }
             let end = self.start();
-            let from = self.stacking.last().expect("in a stacking context").1;
+            let from = self.stacking.last().expect("in a stacking context").start;
             let painted = self
                 .cache
                 .boxes
@@ -2767,7 +2920,9 @@ impl Painter<'_> {
         let whole = paints_children_whole(fragment);
         for child in &fragment.children {
             if whole {
-                self.backgrounds(&child.fragment);
+                if !self.backgrounds(&child.fragment) {
+                    continue;
+                }
                 self.floats(&child.fragment);
             }
             self.text(&child.fragment, false);
@@ -2924,10 +3079,11 @@ impl Painter<'_> {
                     LinePart::InlineBox(inline_box) => self.inline_box(inline_box, origin, state),
                     LinePart::Atomic(child) => {
                         let child = &fragment.children[child].fragment;
-                        self.backgrounds(child);
-                        self.floats(child);
-                        self.text(child, false);
-                        self.outlines(child, false);
+                        if self.backgrounds(child) {
+                            self.floats(child);
+                            self.text(child, false);
+                            self.outlines(child, false);
+                        }
                     }
                     LinePart::Run(run) => {
                         self.text_run(run.node.or(fragment.node), run, line, origin, state)
@@ -3065,16 +3221,20 @@ impl Painter<'_> {
 
     /// The outline phase below `fragment`, in tree order: each box's
     /// outline, then its lines' inline elements', skipping child stacking
-    /// contexts and what is painted whole (where it comes in the line
-    /// phase, all its phases there). Painted anew each time, not taken
-    /// from the last paint: outlines are rare, and their items are under
-    /// the box's state and its lines'.
+    /// contexts, what the background phase culled and what is painted whole
+    /// (where it comes in the line phase, all its phases there). Painted
+    /// anew each time, not taken from the last paint: outlines are rare,
+    /// and their items are under the box's state and its lines'.
     fn outlines(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
         if !is_root && (fragment.style.is_stacked() || fragment.floating) {
             return;
         }
         if fragment.role != BoxRole::LayoutView {
-            let properties = self.cache.boxes[&Arc::as_ptr(fragment)].properties;
+            let painted = &self.cache.boxes[&Arc::as_ptr(fragment)];
+            if painted.culled {
+                return;
+            }
+            let properties = painted.properties;
             #[cfg(debug_assertions)]
             let outer = self.ink_check.own(self.pre, fragment, &properties);
             let rect = RectF::new(

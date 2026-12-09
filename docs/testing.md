@@ -69,7 +69,7 @@ machopo 有哪些測試、怎麼跑、怎麼寫才不會時過時不過、CI 的
 | 做法 | debug build 比對什麼 |
 | --- | --- |
 | 增量的 pre-paint（`paint`） | 每次增量的 pre-paint 之後從頭做一次，逐個 fragment 比對解析之後的狀態，連同活著的 node 和紀錄 |
-| paint 記下的 hit test 目標（`paint`） | 每次 paint 之後用 hit test 的走訪收集目標，比對和記下的完全相同；被蓋住的 scroller 用外框排除的都是不會蓋到的 |
+| paint 記下的 hit test 目標（`paint`） | 每次 paint 之後用 hit test 的走訪收集目標（跳過 paint 裁掉的盒子，用同一個判斷：裁得對不對由測試守），比對和記下的完全相同；被蓋住的 scroller 用外框排除的都是不會蓋到的 |
 | `MatchedPropertiesCache`（`style_resolver`） | full hit 與 partial hit 命中時皆重新完整 cascade 加依位置的調整，比對和共用的 style 完全相同 |
 | selector 快速比對與查詢（`style` 的 `eval_covered`、統一 bytecode matcher、`HotEntry::matches_namespace`、`subject_bloom`、`key_bits` 與 `SelectorQuery`） | 每次 `eval_covered` 結果、統一 bytecode matcher 真假結果、`HotEntry::matches_namespace` 拒絕、`subject_bloom` 拒絕以及 `SelectorQuery` 的 `query_first`/`query_all`/`matches`/`closest` 與 bloom 跳過子樹皆以無副作用的 `StyleElement::verify_only` 跑完整 `matches_selector`／`matches_selector_list` 核對；`key_bits` 跳桶則斷言對應桶表確實無該鍵 |
 | descendant invalidation set（`style`：屬性、state 改了只重算 set 找到的後代） | 以前會重算整棵子樹、set 跳過的元素，不帶動畫的重新 cascade 一次（不設 selector 旗標），比對 style 和 pseudo-element 的 style 相同；為了檢查才往下走的元素不套用任何 set，和 release build 重算的範圍一樣 |

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. 文字真正的 ink 範圍 | 做完 | 2026-12-09 |
 | 2. 盒子的 ink 範圍存在 fragment 上 | 做完 | 2026-12-09 |
-| 3. 照不重新 paint 就不會動的 clip 裁 | 還沒開始 | |
+| 3. 照不重新 paint 就不會動的 clip 裁 | 做完 | 2026-12-10 |
 | 4. 使用者捲得動的容器和主 frame 的 viewport | 還沒開始 | |
 
 ## 驗收
@@ -22,8 +22,10 @@
 | paint 的文字 item 的範圍是放好的 ink（HTML、SVG 的填色和描邊）；可見的判斷用它（glyph 斜出 text box 的部分也遮住） | `cargo test -p paint --test it artifact::a_runs_visual_rect_is_its_ink svg::svg_text_items_cover_their_ink intersection::what_covers_a_target raster_invalidation::` |
 | 盒子的 ink 是它和它裡面不是 stacked 的子孫畫到的範圍：border box、陰影、outline、行（文字、裝飾線、陰影、選取、行尾的那一格）、行內盒子、SVG 和被替換元素的內容，裁內容的裁到 border box，套上 filter | `cargo test -p layout --test it ink::` |
 | paint 記錄的每個 item 都在它的盒子的 ink 範圍裡（對齊 device pixel 多出的 3 個 device pixel 以內） | `cargo test -p paint --test it ink::`；debug build 的交叉檢查，整套測試、`test.py reftest`、`test.py wpt` |
-| 被使用者捲不動的容器裁掉的盒子不記錄 | `paint` 的測試；Speedometer 的 trace 上每次 paint 新記錄的 item 數 |
-| script 捲這種容器之後畫面、hit test 正確 | `renderer` 的測試、reftest、WPT |
+| 被使用者捲不動的容器裁掉的盒子不記錄 | `cargo test -p paint --test it cull:: paint_controller::`；Speedometer 的 trace 上每次 paint 新記錄的 item 數 |
+| 整塊沿用 stacking context 時，只算狀態的 node 或它們的祖先和上一次 paint 不同的 cull rect；紀錄跟著整塊沿用的 stacking context 搬 | `cargo test -p paint --test it paint_controller::`；Speedometer 的 `--sample` 上整塊沿用時比 cull rect 的樣本 |
+| compositor 照第一個 item 認 layer：前面有 layer 出現或消失時，後面的保有 id、沿用 display list；第一個 item 換了的照位置對上 | `cargo test -p renderer --lib compositing::` |
+| script 捲這種容器之後畫面、hit test 正確 | `cargo test -p shell --test it documents::what_script_scrolls_into_a_clip_is_drawn wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`；`python3 scripts/test.py wpt css/css-overflow/ css/css-position/ css/css-transforms/ css/cssom-view/`（debug build 的交叉檢查開著） |
 | 長的頁面上 paint 的時間不跟著文件的長度走 | 重跑 `details.md` 的「長的頁面」 |
 
 ## 做過的檢查
@@ -269,3 +271,266 @@ Speedometer（`bench.py speedometer --against 7d8cdb9e --sample`：第 1 段之�
 - 照函式加總（cycle 樣本，各 suite 的中位數相加）：ink 多了約 210 個，約整套 cycle 的 0.6%、每個 iteration 4 ms 上下：文字約 117（`fragments_sharing` +98、`GlyphInk::strike` +19），盒子約 93（`of_box` +38、`Path::bounds` 和它的迭代 +38、`svg_node_ink` +17）；`measureText` 少了約 140 個（約 3 ms）。第 3 段的粗略實驗量到的收益上限是 21.5 ms。
 
 整個階段的檢查：`cargo fmt --check`、`cargo test --workspace`（6668 個通過、1 個 ignored；交叉檢查開著，沒有觸發）、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項：通過。改到的 crate 的測試：`layout` 72 + 542、`paint` 10 + 324（lib + 整合測試）。
+
+### 3（2026-12-09 到 2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
+
+做了什麼：
+
+- `paint` 的 `cull_rect` 模組：
+  - `CullRects` 照 pre-paint 的 property tree 算每個狀態的 cull rect，這次 paint 第一次問時算、記著。從狀態的 clip 往外，每個 clip 映射到狀態的空間取交集。
+  - 往外遇到 compositor 會移動的 transform（成為 layer 的捲動容器的捲動位移、它移動的 sticky、主 frame 的 fixed）、不可逆的 transform、會移動像素的 filter 的 output clip 時，從那裡往外的 clip 不裁。
+  - `judge` 拿盒子的 ink（移到它的位置、四邊放寬 3 個 device pixel）和它的狀態的 cull rect 比，不相交就裁掉。自己有會移動像素的 filter 的盒子在 filter 外面判斷，它的 ink 已經含 filter 的範圍。
+- paint 的五趟裡，被裁掉的盒子和它裡面的都不畫：行、float、子盒子、outline、caret。stacked 的照樣在 stacking context 的清單裡另外判斷（第 9 條）。
+- 沿用：
+  - 被裁掉的盒子在 `PaintCache` 記成 `culled`，下次不從那裡拿 item；盒子的紀錄記著是所在的 stacking context 哪一次走訪記的。
+  - 判斷盒子時用到的狀態和 cull rect 照 paint 的順序記成一條（`Previous::judged`），stacking context 記自己和裡面的那一段（`Subsequence::judged`），整塊沿用前比那一段、照搬到這次的那一條（第 11、13 條）。
+  - paint 開始時拿這次和上一次 paint 的 property tree 逐個 node 比 cull rect 讀的值（`cull_rect::CullInputs`、`Changes`），一趟標出自己或祖先變了的 node；紀錄的狀態的三個 node 都沒被標到的不算，其他的算出來比。
+- compositor 照 layer 的第一個 item 的元素和種類認 layer，對不上的照它在同一個容器的 layer 裡排第幾，對上一次沒被認走的；document 自己的 layer 一直是第一個（第 14 條）。
+- debug build 的交叉檢查（hit test 的對象）照同樣的判斷裁。`PaintController::culled_for_testing` 給測試數這次 paint 裁掉了幾個盒子，`rechecked_for_testing` 數整塊沿用時算出來比的 cull rect。
+
+做到一半改的設計（README 的第 3 段和第 11 條已改）：
+
+- 整塊沿用的條件改了兩次：
+  - README 原本寫記 stacking context 自己的 cull rect：`overflow: hidden` 的容器在 stacking context 裡被 script 捲動時，stacking context 的 cull rect 不變、會少畫，改成照狀態記。
+  - 接著是「只記有盒子被跳過的狀態，現在的包在記下的裡面才沿用」。寫測試時（現在的 `paint_controller::scrolling_a_box_out_of_a_clip_walks_its_stacking_context_again`）debug build 的 `assert_recorded` 失敗：沒跳過東西的 stacking context 什麼都不記，容器捲動之後整塊沿用，留下現在整個在 clip 外的盒子的 item 和 hit test 的對象，和重畫的不同。
+  - 列了選項（照 Blink 平常沿用整個畫完的、檢查時一律重走；放寬檢查；判斷用到的每個狀態都記、一樣才沿用），2026-12-09 使用者選了最後一個。
+- 整塊沿用時怎麼比、compositor 怎麼認 layer（第 13、14 條，README 的第 3 段第 3、4 條已改）：做完之後量 Speedometer（下面的「取樣」）找到兩件事。
+  - 原本每個 stacking context 記自己的紀錄，整塊沿用時照記下的 `nested` 一層一層到 `subsequences` 裡找、每一筆查這次 paint 的 cull rect：每次 paint 整頁比一次，Complex-DOM 約 2.5 ms／iteration，比出來全部一樣。
+  - 裁掉一個元素讓它的 layer 不見時，compositor 照序號認的 layer 錯開，內容沒變的也重建。
+  - 列了選項（Blink 的 `CullRectUpdater`、在寫 node 的地方記下改變、比 tree；照第一個 item 認、照 Blink 的 `LayerizeGroup` 把 layer 併回去），2026-12-10 使用者選了比 tree 和照第一個 item 認，併 layer 之後另開 RFC。
+
+新的測試：
+
+- `paint` 的 `cull` 的 11 個：
+  - clip 外的盒子不記（item 和 hit test 的對象），四邊各差一點的盒子和空的 clip；
+  - 放寬的像素照 device pixel 算；
+  - 被裁掉的盒子裡什麼都不畫（文字、outline、子盒子、float；被裁掉的 float、stacking context、atomic inline、flex item 裡的），裡面的 float 也不找；
+  - clip 外的盒子裡 stacked 的照它畫的地方判斷；被拉進 clip 的 float 算進父盒子的 ink，父盒子不裁；
+  - 經過 transform 映射（平移、兩層、平移之後 scale、旋轉後伸進 clip 的）；
+  - filter（會移動像素的外面的 clip 不裁、裡面的照裁，只改顏色的照裁，自己有 filter 的照 ink 判斷）；
+  - compositor 捲的不裁，compositor 移動的 sticky 不照外面的 clip 裁；
+  - 使用者捲不動的子 frame 照它的 viewport 裁；
+  - 被裁掉的盒子的 caret 不畫（Blink 也是：`BoxFragmentPainter::PaintInternal` 在 `PaintCaretsIfNeeded` 之前回去）。
+- `paint_controller` 的 7 個：
+  - script 把盒子捲出 clip 時重走所在的 stacking context，捲回來時重畫它；
+  - 捲動的容器裡的 stacking context 讓外面的重走，旁邊的整塊沿用；
+  - 被裁掉的盒子裡的盒子再露出來時重畫；
+  - 捲 clip 時每個 frame 走多少（下面的量測）；
+  - 整塊沿用時只算 node 變了的 cull rect：只改顏色時一個都不算，捲一個 clip 時不算另一個 clip 裡的；
+  - 三棵樹各一例，狀態的 node 沒變、祖先變了的照算（script 捲動的盒子裡的 transform、縮小的盒子裡的 clip、filter 變成會移動像素時裡面的 opacity），和 compositor 開始捲的容器裡的，每一例裁掉的盒子都和之前不同；
+  - 整塊沿用的 stacking context 的紀錄跟著它搬：前面多了一筆之後，捲它的 clip 時找得到。
+- `renderer` 的 `compositing` 的 2 個：
+  - 兩個捲動容器中間的盒子藏起來、它的 layer 不見時，後面的 layer 還是同一個、沿用 display list；那個 layer 的第一個盒子也藏起來時，照位置對上同一個 layer，只重新 raster 換掉的那個 chunk；
+  - 最前面多一個捲動容器時，document 的 layer（變成空的）還是同一個，第一個 item 沒見過的 layer 不搶走後面照第一個 item 對上的。
+- `shell` 的 2 個（整個 renderer）：
+  - `documents::what_script_scrolls_into_a_clip_is_drawn`：一個 frame 畫過之後，script 把被裁掉的盒子捲進 `overflow: hidden` 的盒子和 `scrolling=no` 的子 frame（`file:` 的子 frame 是別的 origin，用 `postMessage` 請它自己捲），畫面上有它、捲出去的沒有留著。
+  - `wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`：有 blocking `wheel` listener 的元素被裁掉之後，script 把它捲進 clip，滾輪在它上面時等 main thread（給 compositor 的區域從 paint 記錄的對象來）。
+- WPT 清單加 7 個（照清單跑都通過）：`css/css-overflow/clipped-scroller-add-content.html`、`document-element-overflow-hidden-scroll.html`、`css/css-position/containing-block-change-scrollframe.html`、`position-absolute-under-non-containing-stacking-context.html`、`sticky/position-sticky-escape-scroller-001.html`、`003`、`css/css-transforms/transform-containing-block-and-scrolling-area-for-fixed.html`。
+  - 找的方法：這幾個目錄裡用 script 捲 `overflow: hidden`（或 `clip`）的盒子的 reftest，清單沒有的 9 個用 `--all` 試。
+  - 沒加的兩個：`css/css-overflow/single-axis-overflow-scroll-to-clip.html` 失敗，`overflow-y` 換成 `clip` 之後那個軸的捲動位移沒有歸零，畫的位置就錯了，和裁切無關；`css/css-position/fixed-z-index-blend.html` 通過，但它測 `mix-blend-mode`，machopo 沒有，通過只是剛好。
+
+mutation test（`mutants-3.toml`，62 條，全部抓到；失敗的測試很多時照模組數）。第一次跑是 39 條；改了整塊沿用時的比法和 compositor 認 layer 的方法之後（第 13、14 條），拿掉「裡面的 stacking context 不比」（遞迴的比法沒有了，stacking context 的那一段本來就含裡面的），加 26 條，整份重跑：
+
+| 弄壞了什麼 | 哪個測試失敗 |
+| --- | --- |
+| 成為 layer 的捲動容器裡的內容也裁 | 7 個：`cull::` 2 個、`hit_test::` 2 個、`paint_controller::` 2 個、`layerize::` 1 個 |
+| compositor 移動的 sticky 盒子照外面的 clip 裁 | `cull::a_sticky_box_the_compositor_moves_is_not_culled_by_clips_around_it` |
+| compositor 移動的 transform 外面的 clip 照樣裁 | 8 個：`cull::` 3 個、`hit_test::` 2 個、`paint_controller::` 2 個、`layerize::` 1 個 |
+| 中間的 transform 不合起來（只用最近的一個） | `cull::the_cull_rect_is_mapped_through_transforms`、`layerize::remote_frame_irregular_clips_set_ask_and_clean_rotation_stays_fast` |
+| 中間的 transform 合的順序反了 | `cull::the_cull_rect_is_mapped_through_transforms` |
+| 只改顏色的 filter 也讓外面的 clip 不裁 | `cull::filters_that_move_pixels`、`paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again` |
+| 會移動像素的 filter 裡面的 clip 也不裁 | `cull::filters_that_move_pixels` |
+| 會移動像素的 filter 底下照樣裁（不記它的 output clip） | `cull::filters_that_move_pixels`、`paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again` |
+| 過了 filter 的 output clip，外面的 clip 照樣裁 | 同上 |
+| 自己有會移動像素的 filter 的盒子在 filter 底下判斷 | `cull::filters_that_move_pixels` |
+| 不放寬對齊 device pixel 的那幾個像素 | 7 個：`cull::` 5 個、`paint_controller::` 2 個 |
+| 放寬的 3 個 device pixel 當成 CSS px（不除以 device scale factor） | `cull::the_slack_for_snapping_is_in_device_pixels` |
+| 空的 cull rect 不裁 | `cull::a_box_is_culled_on_each_side_of_the_clip` |
+| 剛好碰到 clip 左邊的盒子不裁 | 同上 |
+| 剛好碰到 clip 右邊的盒子不裁 | 同上 |
+| 剛好碰到 clip 上邊的盒子不裁 | 同上 |
+| 剛好碰到 clip 下邊的盒子不裁 | 同上 |
+| 被裁掉的盒子照畫 | 22 個：`cull::` 11 個、`paint_controller::` 8 個、`intersection::` 2 個、`layerize::` 1 個 |
+| stacking context 不知道它裁過盒子 | `cull::nothing_in_a_culled_box_is_painted` |
+| 裁掉的盒子不計數 | 10 個：`paint_controller::` 7 個、`cull::` 3 個 |
+| 被裁掉的盒子記成有畫 | 6 個：`paint_controller::` 4 個、`cull::` 2 個 |
+| 被裁掉的 stacking context 照畫裡面的 | `cull::nothing_in_a_culled_box_is_painted`、`paint_controller::what_scrolling_a_clip_walks` |
+| 被裁掉的 float 照畫後面幾趟 | `cull::nothing_in_a_culled_box_is_painted` |
+| 被裁掉的盒子裡照樣找 float | 同上 |
+| 被裁掉的盒子的行照畫 | 4 個：`cull::` 2 個、`paint_controller::` 2 個 |
+| 被裁掉的盒子的 outline 照畫 | `cull::nothing_in_a_culled_box_is_painted`、`paint_controller::a_box_in_a_culled_box_shown_again_is_painted_anew`、`paint_controller::an_out_of_flow_box_paints_under_its_parents_effect_again` |
+| 被裁掉的 flex item 裡照樣找 float | `cull::nothing_in_a_culled_box_is_painted` |
+| 被裁掉的 atomic inline 照畫各趟 | 同上 |
+| 不記狀態的 cull rect | 7 個：`paint_controller::` 7 個 |
+| 只比有沒有 cull rect | 同上 |
+| 不管 cull rect 都整塊沿用 | 同上 |
+| 和別的 stacking context 那一段的最後一筆同一個狀態的不記 | `paint_controller::what_scrolling_a_clip_walks` |
+| stacking context 的那一段從整次 paint 的開頭算起 | `paint_controller::a_stacking_context_in_a_scrolled_box_walks_those_around_it_again`、`paint_controller::a_stacking_context_taken_whole_works_out_only_changed_cull_rects`、`paint_controller::what_scrolling_a_clip_walks` |
+| 整塊沿用的 stacking context 的紀錄不搬到這次的那一條 | `paint_controller::a_stacking_context_taken_whole_works_out_only_changed_cull_rects`、`paint_controller::the_cull_rects_of_a_stacking_context_taken_whole_move_with_it` |
+| 整塊沿用的 stacking context 的那一段不跟著移 | `paint_controller::the_cull_rects_of_a_stacking_context_taken_whole_move_with_it` |
+| 上次被裁掉的盒子從上次拿 item | `paint_controller::a_box_in_a_culled_box_shown_again_is_painted_anew`、`paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again`、`paint_controller::scrolling_a_box_out_of_a_clip_walks_its_stacking_context_again` |
+| 盒子的紀錄比所在的 stacking context 最近一次走訪舊也拿 | `paint_controller::a_box_in_a_culled_box_shown_again_is_painted_anew` |
+| 每一筆都算出來比 | `paint_controller::a_stacking_context_taken_whole_works_out_only_changed_cull_rects` |
+| 算出來比的不計數 | `paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again`、`paint_controller::a_stacking_context_taken_whole_works_out_only_changed_cull_rects` |
+| 不和上一次 paint 的 node 比（全部當成變了） | `paint_controller::a_stacking_context_taken_whole_works_out_only_changed_cull_rects` |
+| 不留這次 paint 的 node 給下一次比 | 同上 |
+| node 自己變了當成沒變（只有新的 node 算變了） | 7 個：`paint_controller::` 7 個 |
+| 祖先變了的 node 當成沒變 | `paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again` |
+| transform node 不跟著 parent | 同上 |
+| clip node 不跟著 parent | 同上 |
+| effect node 不跟著 parent | 同上 |
+| 不看狀態的 transform node | 7 個：`paint_controller::` 7 個 |
+| 不看狀態的 clip node | `paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again` |
+| 不看狀態的 effect node | 同上 |
+| 不比 transform 的矩陣 | 7 個：`paint_controller::` 7 個 |
+| 不比 compositor 會不會移動 transform | `paint_controller::a_cull_rect_under_a_changed_node_is_worked_out_again` |
+| 不比 clip 的矩形 | 同上 |
+| 不比 filter 會不會移動像素 | 同上 |
+| compositor 照位置認 layer（原本的做法） | `compositing::tests::a_layer_is_known_by_what_it_starts_with`、`compositing::tests::a_new_layer_takes_none_another_starts_with` |
+| document 的 layer 也照第一個 item 認 | `compositing::tests::a_new_layer_takes_none_another_starts_with` |
+| 第一個 item 換了的 layer 當成新的 | `compositing::tests::a_layer_is_known_by_what_it_starts_with` |
+| 第一個 item 換了的 layer 先照位置拿，不等照第一個 item 的對完 | `compositing::tests::a_new_layer_takes_none_another_starts_with` |
+| 交叉檢查（hit test 的對象）不照 paint 裁 | 22 個：`cull::` 11 個、`paint_controller::` 8 個、`intersection::` 2 個、`layerize::` 1 個 |
+| 交叉檢查走進被裁掉的 stacking context | 8 個：`cull::` 5 個、`paint_controller::` 2 個、`intersection::` 1 個 |
+| 交叉檢查要被裁掉的盒子的行 | `cull::nothing_in_a_culled_box_is_painted` |
+| 交叉檢查要被裁掉的盒子的 border box | 19 個：`cull::` 10 個、`paint_controller::` 7 個、`intersection::` 1 個、`layerize::` 1 個 |
+| 交叉檢查要被裁掉的 float | `cull::nothing_in_a_culled_box_is_painted` |
+
+第一次跑時沒抓到的兩條，和補的一條：
+
+- 「filter 的 output clip 不在盒子的 clip 上時整個不裁」（`cull_rect` 最後的 `outputs.is_empty()`）：
+  - 測試裡那一例（filter 裡、containing block 照說在 filter 外面的 `position: absolute` 盒子）其實在 filter 的 output clip 底下判斷。filter 是它裡面定位的盒子（含 fixed）的 containing block，所以 output clip 一定在盒子的 clip 上，這個判斷走不到。
+  - 測試的那一例拿掉。判斷留著，因為不裁是安全的那一邊，程式的註解寫明。spec 拿掉這一條，記進 `docs/test-gaps.md` 的等價的 mutation。
+- 「被裁掉的 float 照畫後面幾趟」：測試裡 float 的父盒子沒有高度，ink 只有 float 的，父盒子自己被裁掉，float 根本沒被判斷到。float 裡原本是文字，先改成子盒子，還是沒抓到，才找到這個原因。最後給父盒子 10 px 的高度；照畫的話，子盒子也被判斷、裁掉的數目多一。
+- 補的「會移動像素的 filter 裡面的 clip 也不裁」：寫這份紀錄時重讀測試的說明，發現 README 寫 filter 裡面的 clip 照樣裁，但測試沒有這一例。加了 `clipped_in_blur` 和這一條 mutant，抓到。
+
+`shell` 的兩個測試另外拿三條 mutant（不記狀態的 cull rect、不管 cull rect 都整塊沿用、上次被裁掉的盒子從上次拿 item）只跑它們：都抓到；改了比法之後重跑，也都抓到。
+
+等價、沒放進 spec 的 mutation（記進 `docs/test-gaps.md`）：
+
+- 只省工：
+  - `CullRects::of` 對不在任何 clip 底下的狀態直接回 `None`，每個狀態算過的記著；
+  - `unmap` 的平移捷徑；
+  - `cull_rect` 不再裁、又沒有要找的 output clip 時提早停；
+  - `judged_state` 沒有 filter 時提早回去；
+  - `keep` 跳過不在 clip 底下的狀態，和跟同一個 stacking context 那一段的上一筆一樣的；
+  - hit test 的走訪在 flex 和 grid 的 item、atomic inline 整個被裁掉時不往裡面走（`whole_culled`；拿掉時每一趟各自判斷，結果一樣），和 `Walker::culled` 跳過 `LayoutView`（在根的 clip 底下，本來就不裁）。
+- 結果一樣：
+  - `moved_by_compositor` 不把主 frame 的 fixed 盒子的 transform 當成 compositor 會動的：fixed 盒子的狀態在根的 clip 底下，本來就不裁；它裡面的 clip 在它的 transform 底下，往外映射時碰不到它。
+  - 映射不過去時不是停下、而是跳過那一個 clip 繼續往外：之後的每一個都要經過同一個不可逆的矩陣，乘起來還是不可逆，也都映射不過去。
+  - `judged_state` 的 `reach() > 0.0` 改成 `>= 0.0`（自己只改顏色的盒子也在 filter 外面判斷）：cull rect 只看會移動像素的 filter 的 output clip，兩邊算出來一樣。
+  - `cull_rect` 最後的 `outputs.is_empty()`：上面的第一條。
+  - `take_subsequence` 在上一次 paint 的紀錄裡找不到它的那一段時不沿用（`previous.judged.get`）：走不到，那一段是它在上一次 paint 的位置（那次重走時記下，整塊沿用時連同裡面的跟著搬）。
+  - `cull_rect::changed` 的 parent 還沒標到時當成變了、`Changes::touch` 的 node 不在這次的 tree 裡時當成變了（兩個 `unwrap_or(true)`）：走不到，pre-paint 給 node 的位置在 parent 之後，整塊沿用的 stacking context 的狀態的 node 都還在。
+  - `CullInputs` 比 clip 在哪個 transform 的空間、filter 的 output clip 是哪一個：只有它們變了的情況碰不到（clip 裁的都在它的盒子的 transform 底下，盒子換了 transform 時裡面的 node 也被標到；output clip 也是 filter 裡面的 clip 鏈經過的）。
+- compositor 的 `layer_keys` 的 `ordinal`（同一個容器裡第一個 item 一樣的 layer 照順序分開）：拿掉時只多 raster（後面的蓋過前面的紀錄，下一次前面的拿到後面的），id 照樣不重複；要同一個元素的同一種 item 開始同一個容器的兩個 layer，測試沒有這樣的頁面。記進 `docs/test-gaps.md` 的「等價、不用處理的 mutation」（只會變慢的那幾項）。
+
+WPT、reftest 和情境：
+
+- `test.py wpt` 用 debug build（交叉檢查開著）跑清單裡的 `css/css-overflow`、`cssom-view`、`css-position`、`css-transforms`、`filter-effects`、`css-masking`、`css-contain`，18723 個結果；改了整塊沿用時的比法和 compositor 認 layer 的方法之後重跑，結果一樣。
+  - 不符預期的 3 個都是第 2 段記過的：`css/css-contain/contain-paint-clip-002` 意外通過，`css/filter-effects/drop-shadow-clipped-001`、`will-change-blur-filter-under-clip` 失敗。
+  - 交叉檢查沒有觸發。已知不穩定的 `css/cssom-view/scroll-behavior-smooth-navigation.html` 這次是預期裡列著的另一個結果。
+- machopo 自己的 reftest 168 個全部通過，交叉檢查沒有觸發；改了比法和認 layer 的方法之後重跑也是。
+- 情境（`test.py scenarios`，debug build；選取、caret、編輯、捲動這些 WPT 少碰到的狀態）117 次全部通過，交叉檢查沒有觸發；重跑也是。
+
+量測（`paint_controller::what_scrolling_a_clip_walks`：script 每個 frame 捲一次，連續三個 frame；頁面上 clip 之外另有 20 段 `<p>` 和旁邊一個 stacking context）：
+
+| 頁面 | 每個 frame 走過的盒子 | 整塊沿用的 stacking context | 裁掉的盒子 |
+| --- | ---: | ---: | ---: |
+| 跑馬燈（比容器寬的一條，每個 frame 移 1 px，沒有盒子整個出去） | 24 | 1 | 0 |
+| 輪播（10 張和容器一樣寬的投影片，每個 frame 移一張） | 32 | 1 | 7 |
+| 輪播，每張投影片是 stacking context | 32 | 1 | 7 |
+
+- 三種都重走 clip 所在的 stacking context（這裡是根）的每個盒子，盒子照舊從上次拿 item；旁邊的 stacking context 整塊沿用。
+- 輪播裁掉的 7 張是看得到的那張和兩邊各一張（在放寬的像素裡）以外的。每張投影片是 stacking context 時，它們判斷了 clip 裡的狀態，所以也重走；Blink 整塊沿用整個看得到的（`kFullyPainted`），只重畫可能被裁的。
+
+Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動機那張表同一套：暫時的計數寫成 trace 的 mark，量完還原；`bench.py speedometer --trace --browser machopo`，20 個 suite 各 10 個 iteration，計時區間裡每個 iteration 的合計。之前是動機那次的 trace（`e0840126` 加計數，沒有裁），Chromium 也是那次的。兩邊都算計時區間裡的每一次 paint（動機那張表只算 item 多的），所以之前的數字和那張表差一點。
+
+| suite（每個 iteration） | 新記錄的 item | Chromium | 走過的盒子 | 裁掉的盒子 |
+| --- | ---: | ---: | ---: | ---: |
+| Complex-DOM 的六個 | 679–775 → 69–76 | 52–64 | 783–989 → 100–126 | 293–479 |
+| 其他的 TodoMVC 六個 | 374–770 → 57–74 | 58–68 | 478–1174 → 96–134 | 191–762 |
+| NewsSite 兩個 | 2175–2194 → 2174–2201 | 1462–1507 | 2310–2371 → 2310–2367 | 0–2 |
+| Editor-TipTap | 4009 → 4007 | 488 | 625 → 624 | 0 |
+| Perf-Dashboard | 282 → 185 | 140 | 324 → 223 | 38 |
+| 其他四個 | 不變 | | | 0–1 |
+| 20 個合計 | 21585 → 14668 | 7483 | 16212 → 7318 | 4386 |
+
+- TodoMVC 的十二個新記錄的 item 和 Chromium 差不多了：iframe 是 `scrolling="no"`，看不到的 todo 都裁掉。
+- 沒有變的都在使用者捲得動的容器裡，第 4 段的事：NewsSite 的 `#page`（`overflow-x: hidden`，y 算成 `auto`）、TipTap 和 CodeMirror 的 `#editor`（`overflow: auto`）。
+- Complex-DOM 的 artifact 裡每個 iteration 還有約 2480 個 item（之前約 3150；粗略的實驗約 790）。
+  - iframe 的 viewport 外沒裁的只有使用者捲得動的容器裡的（和 compositor 會動的、會移動像素的 filter 底下的）。這幾頁上多出來的主要是外面那一大片 DOM 的 `.tree-area`（`overflow-y: scroll`），第 4 段的事。
+  - ES6-Webpack 和 React 兩個（它們的 `.tree-area` 多了 `isolation: isolate`）每個 iteration 進到約 3710 個 stacking context 和定位的盒子，約 3375 個整塊沿用；實驗裡整塊沿用的約 676 個。
+- trace 上的 paint 階段（pre-paint、記錄、分 layer、給 compositor 的區域）合計 48.0 → 42.4 ms／iteration。之前那次和這次中間還有第 1、2 段，各只錄一次，只當參考，時間看下面的比較。
+  - 少的在 TodoMVC：不是 Complex-DOM 的六個各約少一半（例如 TodoMVC-Vue 2.0 → 1.1）；Complex-DOM 的四個少 0.4 到 0.6 ms，ES6-Webpack 和 React 兩個 3.7 → 3.7。
+  - 粗略的實驗（裁掉 iframe 裡 900 px 以下的一切）是 28.0：差的在 NewsSite、TipTap 和 Complex-DOM 的 `.tree-area`，都在使用者捲得動的容器裡。
+
+時間（`bench.py speedometer --against 846e7433`：第 2 段做完時的 commit 對這一步的工作目錄，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數）：
+
+- 20 個 suite 合計 715.7 → 706.9 ms（−8.8），幾何平均 −1.6%。粗略的實驗（上限，連使用者捲得動的容器裡的也裁）是 −21.5 ms、−4.7%。
+- 三次的範圍分得開的三個都變快：TodoMVC-WebComponents 17.2 → 16.0（−6.7%）、TodoMVC-Vue 19.7 → 18.5（−5.9%）、TodoMVC-Lit-Complex-DOM 18.2 → 16.9（−7.4%）。實驗裡 WebComponents 和 Vue 各少 1.6、1.7 ms。
+- 其他的範圍都重疊：ES6-Webpack 和 React 兩個 Complex-DOM 是 −1.7%、−0.3%，和 trace 上一樣看不出變化；變慢最多的是 Editor-CodeMirror +3.1%（19.2 → 19.8，範圍 19.0–19.8 對 19.1–20.2）。
+- 記憶體 −3.6% 到 +4.0%，沒有一致的方向。
+
+取樣（同一次比較加 `--sample`，輪流各三次，每次 10 個 iteration，取樣 renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 取三次的中位數）：
+
+- 整套：cycle 35101 → 34834（−0.8%），指令 83743 → 83215（−0.6%）。
+- 照函式加總（cycle 樣本，各 suite 的中位數相加；一個樣本約 0.02 ms／iteration）：
+
+| 部分 | 之前 → 之後 |
+| --- | ---: |
+| `FrameView::paint` | 2042 → 1804 |
+| 其中記錄（`paint_with`） | 1163 → 1026 |
+| 其中整塊沿用時比 cull rect（`judges_the_same`） | 0 → 123 |
+| 其中 `stacking_children` | 96 → 93 |
+| 分 layer 和給 compositor（`PaintArtifactCompositor::update`） | 510 → 438 |
+| 其中重建 display list | 240 → 211 |
+| pre-paint | 471 → 478 |
+
+- 比 cull rect 的 123 個裡 121 個在 Complex-DOM 的六個（每個約 0.4 ms／iteration），約是記錄省下的一半。
+  - 每次 paint，整塊沿用的 stacking context 連同裡面的每一個都比一次：Complex-DOM 每個 iteration 4605 次、4625 筆，Angular 和 React 一樣多。一次約 400 個 cycle：一半是遞迴時到 `subsequences` 的 map 裡找裡面的 stacking context（`judges_the_same` 自己 61 個），一半是查和算 cull rect（`CullRects::of` 59 個；每個 iteration 查約 5000 次、算 822 次）。
+  - 成本跟著頁面裡 stacking context 和定位的盒子的數量走，不跟著改變的範圍走，什麼都沒動的 paint 也一樣。第 11 條估的「不超過重走時判斷的盒子數」只算了一個 stacking context，沒算到每次 paint 整頁都比。
+  - 再暫時加計數錄 React 和 Angular 兩個（各 2 個 iteration，量完還原）：每次 paint 比 1500 到 1600 次，全部一樣。和上一次 paint 比，transform 和 clip node 每一步只變 0 到 3 個（加 todo 時另外多 101 個 effect node，刪掉時它們變空）；完成全部 todo 那一步一個都沒變。
+  - 同一條路上原本就有的 `PaintCache::moved`（整塊沿用時把裡面的 stacking context 一個一個移到新的 paint，也是遞迴查 map）在這六個是 53 → 45 個。
+- ES6-Webpack 和 React 兩個 Complex-DOM 重建的 display list 變多（`display_list` 11 → 25、10 → 30）。暫時把每次分 layer 的結果寫成 trace 的 mark（量完還原），React 每個 iteration 重建的 item 900 → 1716。
+  - 它們的 `.tree-area`（`isolation: isolate`）的內容在 paint 的順序裡被不跟著它捲動的內容隔開，分成三個 layer。夾在第一、二個中間的一個元素（8 個 item）在前兩步整個在 clip 外，第三步（刪掉全部的 todo）才看得到。
+  - 不裁時它照樣記錄，留著一個範圍是空的 layer。裁掉時它沒有 item、沒有 layer，兩邊的 `.tree-area` 的 layer 合成一個，後面的序號都少一；compositor 照（捲動容器、sticky、序號）認 layer，序號錯開之後內容沒變的 layer（536 個 item）也當成新的重建。第三步它出現時再錯開一次，每個 iteration 兩次。
+- `stacking_children`（第 12 條）：96 → 93，`paint_with` 的 8.3% → 9.1%、整套 cycle 的 0.27%；ES6-Webpack 23、React 24（各約是它們 `paint_with` 的兩成）。
+
+第 13、14 條做完之後再量（2026-12-10，同樣的三種量法，`846e7433` 對工作目錄）。
+
+時間（`--against 846e7433`）：
+
+- 20 個 suite 合計 720.3 → 714.5 ms（−5.8），幾何平均 −1.4%（第一次做的是 −1.6%）。同一個 `846e7433` 兩次量到 715.7、720.3 ms；這次比第一次做的多省的約 1.2 ms／iteration（只在 Complex-DOM 的六個），在這個差裡面，時間上看不出來。
+- 三次的範圍分得開的三個都變快：TodoMVC-WebComponents 16.8 → 16.1（−3.9%）、TodoMVC-Angular-Complex-DOM 28.6 → 27.7（−3.1%）、TodoMVC-Vue 19.5 → 18.3（−6.2%）。
+- 記憶體 −5.2% 到 +8.5%，沒有一致的方向。
+
+取樣（`--against 846e7433 --sample`，cycle 樣本，各 suite 三次的中位數相加）：
+
+| 部分 | 第一次做 | 現在 |
+| --- | ---: | ---: |
+| 整套 | 35101 → 34834 | 35525 → 35259 |
+| `FrameView::paint` | 2042 → 1804 | 2066 → 1753 |
+| 其中 Complex-DOM 的六個 | 888 → 825 | 888 → 763 |
+| 記錄（`paint_with`） | 1163 → 1026 | 1192 → 963 |
+| 其中整塊沿用時比 cull rect（`judges_the_same`） | 0 → 123 | 拿掉 |
+| 其中 `PaintCache::moved` | 53 → 44 | 46 → 73 |
+| 分 layer 和給 compositor（`PaintArtifactCompositor::update`） | 510 → 438 | 523 → 438 |
+| 其中重建 display list | 240 → 211 | 222 → 183 |
+| pre-paint | 471 → 478 | 472 → 475 |
+
+- 整套分不出來：同一個 `846e7433` 兩次差 424 個樣本，單一 suite 也差到上百（Charts-chartjs 2580、2703）；這一段改不到的 suite，前後的差每次跳幾十個。
+- `FrameView::paint` 分得出來：每個 suite 都一樣或更好（ES6-Webpack +4 → −26、React +1 → −13），除了 NewsSite 兩個。NewsSite 的 paint 的指令比第 2 段多約 3%，第一次做和現在一樣：內容在使用者捲得動的 `#page` 裡，這一段沒有東西可裁，只多了判斷和記錄；cycle 的差在同一個版本自己三次的範圍裡（`846e7433` 的 NewsSite-Next 是 154 到 169）。
+- 比對的成本（第 13 條估計每次 paint 從約 150 µs 降到 25 µs）量到約 70 到 80 µs。Complex-DOM 的六個，三次的平均：
+  - 第一次做的 `judges_the_same` 是 121 個 cycle 樣本、54 個指令樣本，大半在等記憶體。現在記錄比第一次做的再少 67 個樣本；paint 開始時比 tree（inline 在 `PaintController::paint` 裡）約 11 個 cycle 樣本、24 個指令樣本。
+  - `moved` 的指令 29.0 → 30.7，cycle 44.7 → 75.0；整塊沿用時掃、搬紀錄的迴圈（inline 在 `stacking_context` 裡）cycle 多 25、指令多 7。原本的遞迴先讀過一次同一批 `subsequences` 的項目，`moved` 接著改它們時已經在 cache 裡；拿掉之後由 `moved` 付。這是從 cycle 和指令的差推的，沒有量 cache miss。
+  - `moved` 也比第 2 段的（49.0 個 cycle、38.3 個指令樣本）多等：那時也沒有東西先讀；第 3 段給 `Subsequence` 加了 24 bytes（`walked`、`judged`），是不是原因沒有驗證。怎麼處理見 README 的第 15 條。
+
+計數（暫時的計數寫成 trace 的 mark，量完還原；`bench.py speedometer --trace --browser machopo`，每個 iteration 的合計）：
+
+- 整塊沿用時算出來比的 cull rect（`rechecked`）在 20 個 suite 都是 0：沒有一筆紀錄的狀態碰到比 tree 標出來的 node。
+- Complex-DOM 每個 iteration 記約 4950 筆紀錄（三次 paint）；ES6-Webpack 和 React 每個 iteration 整塊沿用約 3375 個 stacking context，其他四個 162 個。
+- React 每個 iteration 重建的 item 1716 → 665（估計約 640），ES6-Webpack 670；三次分 layer 合計 17 個 layer，重建 11 個、新的 2 個。
+- 這兩個 suite 重建 display list 的指令仍約是第 2 段的 1.7 倍（React 23.7 → 40.0 個指令樣本，三次的平均），雖然重建的 item 比較少。推測是那個元素被裁掉和出現時，`.tree-area` 的 layer 合起來又拆開，內容變了，照哪種方式認都要重建（Blink 的 `LayerizeGroup` 把 layer 併回去才避得掉，「之後的可能」）；沒有驗證，要把每個 layer 的內容寫進 trace。兩個 suite 的 paint 整體仍比第 2 段少。
+
+整個階段的檢查：`cargo fmt --check`、`cargo test --workspace`（6690 個通過、1 個 ignored；交叉檢查開著，沒有觸發）、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項：通過（改了比法和認 layer 的方法之後重跑；之前那次是 6685 個）。改到的 crate 的測試：`paint` 10 + 342（lib + 整合測試）、`renderer` 169（lib）、`shell` 113 + 14 + 944（lib、`machopo` 執行檔 + 整合測試）。

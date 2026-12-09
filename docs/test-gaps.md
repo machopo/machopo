@@ -503,6 +503,16 @@
 - `dom` 的 `window_named` 在 id 和 name 的表都只有同一個元素、或只有一邊有一個時直接回答它（不經過集合）：拿掉時改成「好幾個」，`dom_api` 建 window 的集合、看到只有一個再回傳它，結果一樣，只多建一個集合。
 - 新的 GC 的 scavenge 切 LAB 時，頁剩下的不夠就把頁尾填成空段（`heap/young.rs` 的 `Source::cut`）：LAB 一次 32 KiB、整除一頁，nursery 的物件最大 32 KiB，所以頁尾不會短，這段走不到；留著是為了 LAB 的大小改了時，young 的頁照樣從頭走得到 `top`（verifier 檢查）。
 
+- `paint` 判斷盒子畫不畫的捷徑（`cull_rect.rs`）：
+  - 不在任何 clip 底下的狀態直接當成沒有 cull rect，每個狀態的 cull rect 一次 paint 只算一次（`CullRects::of`）；
+  - 平移的 transform 直接移，不求反矩陣（`unmap`）；
+  - 外面已經沒有 clip 會裁、也沒有要找的 filter 的 output clip 時，不再往外走（`cull_rect`）；
+  - 盒子沒有 filter 時不找 filter 外面的狀態（`judged_state`）；
+  - stacking context 記判斷用到的狀態時，跳過不在 clip 底下的，和跟它那一段（含裡面的 stacking context 的）的上一筆一樣的（`keep`）；
+  - debug build 的交叉檢查照 paint 裁 hit test 的對象時，flex 和 grid 的 item、atomic inline 整個被裁掉就不往裡面走（`hit_test` 的 `whole_culled`；拿掉時行、float、背景每一趟各自判斷同一個盒子），根的盒子不判斷（它的狀態在根的 clip 底下）。
+  - 拿掉都只是多算、多記，結果一樣。
+- compositor 照第一個 item 認 layer 時，同一個容器裡第一個 item 一樣的 layer 照順序分開（`renderer` 的 `compositing.rs` 的 `layer_keys` 的 `ordinal`）：拿掉時兩個 layer 的 key 一樣，後面的蓋過前面的紀錄，下一次前面的拿到後面的、後面的是新的，多 raster 一次，id 照樣不重複（每個舊的只被拿走一次）。要同一個元素的同一種 item 開始同一個容器的兩個 layer（例如 bidi 重排把一段文字分在一個 layer 的兩邊），測試沒有這樣的頁面。
+
 **DOM、bindings 和 script**
 
 - 同一個 frame 的導覽被另一個取代時，browser 告訴 renderer 舊的被丟掉了（`web_contents.rs` 的 `replaced`）：拿掉也一樣。取代它的導覽是 renderer 自己請求的時候，renderer 已經只等新的，舊的編號的 `NavigationDropped` 本來就不理；browser 自己發起的（子 frame 的上一頁、下一頁）取代 renderer 請求的時候，它的 commit 不帶 renderer 的編號，renderer 照樣收下、不再等舊的，結果一樣。
@@ -617,6 +627,14 @@
 - `paint` 的 `PaintController` 照元素找上一次 paint 的盒子時不排除 pseudo-element 的（`by_node`：pseudo-element 的盒子的 style 和元素的不是同一個 `Arc`，接著比對 style 一定不同，只是少搬一次、照樣重畫，結果一樣；元素和 pseudo-element 哪個留在表裡又看 `HashMap` 的順序，寫成測試也抓不穩）。
 - raster invalidation 的 item 序號不在每個 chunk 重新算（`raster_invalidator` 的 `ordinals.clear()`：前面的 chunk 裡同一個元素和種類的 item 數變了時，後面的 chunk 的 item 對不上、多 raster 一次，不會少；要前面的 chunk 多一個同元素、同種類的 item，後面的 chunk 又不動，沒有構造出這樣的頁面）、一個舊的 chunk 只對上一個新的（`matched` 的篩選：要一個新的 chunk 的 id 剛好是另一個新 chunk 整段搬自的舊 chunk 的，前者照樣逐個比、後者沒變，結果一樣）。
 - 截斷的 run 在給 compositor 的 hit 範圍裡的位置（`paint` 的 `push_hit` 用 `visible_start`）：run 一定在它的 block 或行內盒子的範圍裡（`text-overflow` 要 block 裁切內容），範圍是聯集，結果一樣。
+
+- `paint` 的 cull rect 把主 frame 的 fixed 盒子的 transform 當成 compositor 會動的（`cull_rect::moved_by_compositor` 的 `node.fixed`）：拿掉時結果一樣。fixed 盒子的狀態在根的 clip 底下，本來就不裁；它裡面的 clip 都在它的 transform 底下，往外映射時碰不到它。留著是照它的意思（compositor 捲 viewport 時 fixed 的不動），fixed 盒子的狀態不在根的 clip 底下時就不再等價，那時補測試。
+- `paint` 的 cull rect 映射不過去（不可逆的 transform）時停下、不再往外裁（`cull_rect::cull_rect` 的 `cutting = false`）：改成跳過那一個 clip、繼續往外，結果一樣：之後的每一個都要經過同一個不可逆的矩陣，乘起來還是不可逆，也都映射不過去。
+- `paint` 判斷自己有 filter 的盒子時，只有會移動像素的換到 filter 外面判斷（`cull_rect::judged_state` 的 `reach() > 0.0`）：只改顏色的也換過去，結果一樣：cull rect 只看會移動像素的 filter 的 output clip，兩個狀態算出來一樣。
+- `paint` 的 cull rect 在會移動像素的 filter 的 output clip 不在狀態的 clip 上時不裁（`cull_rect::cull_rect` 最後的 `outputs.is_empty()`）：走不到。filter 是它裡面定位的盒子（含 fixed）的 containing block，裡面每個盒子的 clip 都經過 filter 的 output clip。留著是安全的那一邊：有不經過它的盒子時，不知道哪些 clip 在 filter 之前套。
+- `paint` 整塊沿用 stacking context 時，在上一次 paint 的紀錄裡找不到它的那一段就不沿用（`take_subsequence` 的 `previous.judged.get`）：走不到。那一段是它在上一次 paint 的位置：那次重走時記下，整塊沿用時連同裡面的跟著搬，只認上一次 paint 的（`Subsequence::paint`）。
+- `paint` 比這次和上一次 paint 的 property tree 時，node 的 parent 還沒標到就當成變了（`cull_rect::changed` 的 `unwrap_or(true)`），紀錄的狀態的 node 不在這次的 tree 裡也當成變了（`Changes::touch` 的 `unwrap_or(true)`）：都走不到。pre-paint 給每個 node 的位置都在它的 parent 之後（`Slots::give`；`paint_controller::a_free_place_before_the_parent_isnt_taken`、`a_node_new_around_another_moves_it_after_it`、`an_outer_scroll_container_moves_an_inner_one_after_it` 檢查空出來的位置、新包在外面的和換到外面的 node）；整塊沿用的 stacking context 從記下之後沒被 pre-paint 重走，它的狀態的 node 都還在（算 cull rect 時本來就照位置讀它們）。
+- `paint` 比 property tree 時，也比 clip 在哪個 transform node 的空間、filter 的 output clip 是哪一個（`CullInputs` 的 clip 的 `transform`、effect 的 `output_clip`）：只有它們變了、其他都一樣的情況碰不到。clip 裁的只有它的盒子裡面的，那些的 transform 在盒子的 transform 底下；盒子換了 transform node，裡面的 node 的 parent 跟著換（或狀態的 node 就是它），已經被標到。output clip 是 filter 的盒子所在的 clip，換了的話 filter 裡面的 clip 鏈也經過新的那個，一樣。留著是讓比的值就是 cull rect 讀的值，不靠這兩個推論。
 
 **renderer、browser 和自動化**
 

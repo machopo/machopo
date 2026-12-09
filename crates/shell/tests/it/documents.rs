@@ -561,6 +561,47 @@ fn script_scrolls_and_its_scroll_events() {
     assert_eq!(pixel(&frame, 80, 10), WHITE);
 }
 
+/// What paint left out, outside a clip only script moves, is drawn once
+/// script scrolls it in, and what it scrolls out isn't left drawn: in a box
+/// that clips (`overflow: hidden`) and in a child frame the user can't
+/// scroll (`scrolling=no`, which scrolls itself when asked: a `file:`
+/// frame is another origin). Each is scrolled after a frame drew it at the
+/// top, with the green box far below.
+#[test]
+fn what_script_scrolls_into_a_clip_is_drawn() {
+    let content = "<div style='height: 50px; background: red'></div><div style='height: 300px'></div>\
+                   <div style='height: 50px; background: green'></div><div style='height: 300px'></div>";
+    let url = site(
+        "scrolled-in",
+        &[
+            (
+                "index.html",
+                &format!(
+                    "<!DOCTYPE html><html class=reftest-wait><style>html, body {{ margin: 0 }}\
+                     #s {{ width: 50px; height: 50px; overflow: hidden }}\
+                     iframe {{ position: absolute; left: 60px; top: 0; width: 50px; height: 50px; border: 0 }}\
+                     </style><div id=s>{content}</div><iframe scrolling=no src=inner.html></iframe><script>\
+                     const frame = (f) => requestAnimationFrame(() => requestAnimationFrame(f));\
+                     onmessage = () => frame(() => document.documentElement.removeAttribute('class'));\
+                     onload = () => frame(() => {{ document.getElementById('s').scrollTop = 350;\
+                       frames[0].postMessage('scroll', '*'); }});</script>"
+                ),
+            ),
+            (
+                "inner.html",
+                &format!(
+                    "<!DOCTYPE html><style>html, body {{ margin: 0 }}</style>{content}<script>\
+                     onmessage = () => {{ scrollTo(0, 350); parent.postMessage('scrolled', '*'); }};</script>"
+                ),
+            ),
+        ],
+    );
+    let frame = headless::render_after_input(&url, gfx::Size::new(200, 100), 1.0, true, &[])
+        .expect("drawn");
+    assert_eq!(pixel(&frame, 10, 10), GREEN, "in the box that clips");
+    assert_eq!(pixel(&frame, 70, 10), GREEN, "in the child frame");
+}
+
 /// CSS transitions and animations through the renderer: a transition
 /// started by a style change once drawn, its `transitionrun`,
 /// `transitionstart` and `transitionend` (trusted, bubbling, its

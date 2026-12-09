@@ -84,6 +84,33 @@ document.addEventListener('wheel', e => {
     );
 }
 
+/// An element with a blocking listener that paint left out, outside a clip
+/// only script moves (`overflow: hidden`), waits the wheel over it once
+/// script scrolls it in: paint records it where it then shows.
+#[test]
+fn a_listener_script_scrolls_into_a_clip_waits_the_wheel() {
+    let url = page(
+        "scrolled_in.html",
+        r#"<!DOCTYPE html><html class="reftest-wait"><title></title><style>html, body { margin: 0 }
+#s { height: 100px; overflow: hidden } #s div { height: 100px }</style>
+<div id="s"><div></div><div style="height: 300px"></div><div id="map">map</div><div style="height: 300px"></div></div>
+<div style="height: 2000px"></div>
+<script>
+document.getElementById('map').addEventListener('wheel', e => {
+  document.querySelector('title').textContent = `map:${e.cancelable}:${scrollY}`;
+  e.preventDefault();
+});
+const frame = f => requestAnimationFrame(() => requestAnimationFrame(f));
+onload = () => frame(() => {
+  document.getElementById('s').scrollTop = 400;
+  frame(() => document.documentElement.removeAttribute('class'));
+});
+</script>"#,
+    );
+    let frame = after(&url, &[wheel(10.0, 50.0, 40.0, Modifiers::NONE)]);
+    assert_eq!(frame.title.as_deref(), Some("map:true:0"));
+}
+
 /// A blocking listener on the window covers the whole document, where no
 /// box is too (below the document's few px): every wheel waits for it.
 #[test]

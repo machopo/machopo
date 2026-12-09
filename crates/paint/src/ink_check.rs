@@ -7,16 +7,9 @@
 use gfx::{PointF, RectF, Transform};
 use layout::BoxFragment;
 
+use crate::cull_rect::SNAP_SLACK;
 use crate::property_trees::TransformNodeId;
 use crate::{DisplayItem, DisplayItemKind, FragmentProperties, PrePaint, PropertyTreeState};
-
-/// How far past a box's ink, in device pixels, paint may draw what it
-/// records for it: it snaps edges and widths to them after layout placed
-/// them in CSS px. A box's edge moves to the nearest, half a pixel; an
-/// outline's rect and offset each do, and its width rounds up to a whole
-/// pixel; a decoration's line takes three roundings of its offset (the
-/// ascent's, the gap's, `text-underline-offset`'s) and its thickness's.
-const SNAP_SLACK: f32 = 3.0;
 
 /// The box the items recorded now are for: its ink grown by the slack,
 /// where it is painted (in its state's transform's space), and its state.

@@ -1,0 +1,430 @@
+# Mutation test of the third stage: paint culls what is outside the cull
+# rect of its state, and takes a stacking context whole only if each cull
+# rect it judged its boxes at is the same, working out again only those
+# whose nodes changed; the compositor knows a layer by what it starts with:
+# python3 scripts/test.py mutate rfcs/0181-paint-cull-rect/mutants-3.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "paint"]
+timeout = 900
+
+# What cuts: a state's cull rect.
+
+[[mutant]]
+name = "a composited scroller's content is culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            moves[node.scroll_translation.0] = true;'''
+to = ''''''
+
+[[mutant]]
+name = "a sticky box the compositor moves is culled by the clips around it"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        *moved |= node.fixed;'''
+to = '''        *moved = node.fixed;'''
+
+[[mutant]]
+name = "a transform the compositor moves doesn't stop the clips"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                Some(parent) if !moves[at.0] => {'''
+to = '''                Some(parent) if !moves.is_empty() => {'''
+
+[[mutant]]
+name = "the transforms between aren't composed"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                    to_at = transform.matrix.then(&to_at);'''
+to = '''                    to_at = transform.matrix;'''
+
+[[mutant]]
+name = "the transforms between are composed backwards"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                    to_at = transform.matrix.then(&to_at);'''
+to = '''                    to_at = to_at.then(&transform.matrix);'''
+
+[[mutant]]
+name = "a filter that only changes colours stops the clips"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        .is_some_and(|filter| filter.reach() > 0.0)'''
+to = '''        .is_some_and(|filter| filter.reach() >= 0.0)'''
+
+[[mutant]]
+name = "the clips in a filter that moves pixels don't cut either"
+file = "crates/paint/src/cull_rect.rs"
+from = '''    let mut cutting = true;'''
+to = '''    let mut cutting = outputs.is_empty();'''
+
+[[mutant]]
+name = "a filter's output clip isn't kept"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            outputs.push(node.output_clip);'''
+to = ''''''
+
+[[mutant]]
+name = "the clips still cut past a filter's output clip"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            outputs.retain(|&output| output != clip);
+            cutting = false;'''
+to = '''            outputs.retain(|&output| output != clip);'''
+
+# Judging a box.
+
+[[mutant]]
+name = "a box with a filter of its own is judged under it"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        (Some(filter), Some(parent)) if filter.reach() > 0.0 => PropertyTreeState {'''
+to = '''        (Some(filter), Some(parent)) if filter.reach() < 0.0 => PropertyTreeState {'''
+
+[[mutant]]
+name = "no slack for snapping"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        let slack = SNAP_SLACK / pre.device_scale_factor;'''
+to = '''        let slack = 0.0;'''
+
+[[mutant]]
+name = "the slack for snapping is in CSS px"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        let slack = SNAP_SLACK / pre.device_scale_factor;'''
+to = '''        let slack = SNAP_SLACK;'''
+
+[[mutant]]
+name = "an empty cull rect culls nothing"
+file = "crates/paint/src/cull_rect.rs"
+from = '''cull.is_empty() ||'''
+to = '''false ||'''
+
+[[mutant]]
+name = "a box touching the clip on the left isn't culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''|| x1 <= cull.x'''
+to = '''|| x1 < cull.x'''
+
+[[mutant]]
+name = "a box touching the clip on the right isn't culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''|| cull.right() <= x0'''
+to = '''|| cull.right() < x0'''
+
+[[mutant]]
+name = "a box touching the clip above isn't culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''|| y1 <= cull.y'''
+to = '''|| y1 < cull.y'''
+
+[[mutant]]
+name = "a box touching the clip below isn't culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''|| cull.bottom() <= y0'''
+to = '''|| cull.bottom() < y0'''
+
+# Painting what isn't culled.
+
+[[mutant]]
+name = "a culled box is painted"
+file = "crates/paint/src/lib.rs"
+from = '''        if judgment.culled {'''
+to = '''        if false && judgment.culled {'''
+
+[[mutant]]
+name = "the stacking context doesn't know it culled a box"
+file = "crates/paint/src/lib.rs"
+from = '''            stacking.culled = true;'''
+to = ''''''
+
+[[mutant]]
+name = "culled boxes aren't counted"
+file = "crates/paint/src/lib.rs"
+from = '''                self.culled += 1;'''
+to = ''''''
+
+[[mutant]]
+name = "a culled box is kept as painted"
+file = "crates/paint/src/lib.rs"
+from = '''                culled: true,'''
+to = '''                culled: false,'''
+
+[[mutant]]
+name = "a culled stacking context paints what is in it"
+file = "crates/paint/src/lib.rs"
+from = '''        if shows {'''
+to = '''        if shows || !shows {'''
+
+[[mutant]]
+name = "a culled float's phases are painted"
+file = "crates/paint/src/lib.rs"
+from = '''                if !self.background(child) {
+                    continue;
+                }'''
+to = '''                self.background(child);'''
+
+[[mutant]]
+name = "floats are looked for in a culled box"
+file = "crates/paint/src/lib.rs"
+from = '''            } else if !on_lines && !self.was_culled(child) {'''
+to = '''            } else if !on_lines {'''
+
+[[mutant]]
+name = "a culled box's lines are painted"
+file = "crates/paint/src/lib.rs"
+from = '''            let painted = &self.cache.boxes[&address];
+            if painted.culled {
+                return;
+            }'''
+to = '''            let painted = &self.cache.boxes[&address];'''
+
+[[mutant]]
+name = "a culled box's outline is painted"
+file = "crates/paint/src/lib.rs"
+from = '''            let painted = &self.cache.boxes[&Arc::as_ptr(fragment)];
+            if painted.culled {
+                return;
+            }'''
+to = '''            let painted = &self.cache.boxes[&Arc::as_ptr(fragment)];'''
+
+[[mutant]]
+name = "floats are looked for in a culled flex item"
+file = "crates/paint/src/lib.rs"
+from = '''                if !self.backgrounds(&child.fragment) {
+                    continue;
+                }'''
+to = '''                self.backgrounds(&child.fragment);'''
+
+[[mutant]]
+name = "a culled atomic inline's phases are painted"
+file = "crates/paint/src/lib.rs"
+from = '''                        if self.backgrounds(child) {'''
+to = '''                        if self.backgrounds(child) || true {'''
+
+# Taking a stacking context whole.
+
+[[mutant]]
+name = "a state's cull rect isn't kept"
+file = "crates/paint/src/cull_rect.rs"
+from = '''    judged.push((judgment.state, judgment.cull));'''
+to = ''''''
+
+[[mutant]]
+name = "only whether a cull rect cuts is compared"
+file = "crates/paint/src/lib.rs"
+from = '''            if self.cull_rects.of(&self.pre.trees, state) != then {'''
+to = '''            if self.cull_rects.of(&self.pre.trees, state).is_some() != then.is_some() {'''
+
+[[mutant]]
+name = "a stacking context is taken whole whatever its cull rects"
+file = "crates/paint/src/lib.rs"
+from = '''            if self.cull_rects.of(&self.pre.trees, state) != then {'''
+to = '''            if false {'''
+
+[[mutant]]
+name = "a state the same as the last of another stacking context's isn't kept"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            .get(from..)
+            .and_then(<[Judged]>::last)'''
+to = '''            .last()'''
+
+[[mutant]]
+name = "a stacking context's cull rects start where the paint's do"
+file = "crates/paint/src/lib.rs"
+from = '''            judged: self.judged.len(),
+            culled: false,'''
+to = '''            judged: 0,
+            culled: false,'''
+
+[[mutant]]
+name = "the cull rects of a stacking context taken whole aren't kept"
+file = "crates/paint/src/lib.rs"
+from = '''        self.judged.extend_from_slice(judged);'''
+to = ''''''
+
+[[mutant]]
+name = "the cull rects of a stacking context taken whole are where they were"
+file = "crates/paint/src/paint_controller.rs"
+from = '''        subsequence.judged = shift(&subsequence.judged, by.judged);'''
+to = ''''''
+
+[[mutant]]
+name = "a box culled last time takes its items"
+file = "crates/paint/src/paint_controller.rs"
+from = '''        if painted.culled
+            || painted.properties != *properties'''
+to = '''        if painted.properties != *properties'''
+
+[[mutant]]
+name = "a box takes its items from a later walk of its stacking context"
+file = "crates/paint/src/paint_controller.rs"
+from = '''        (subsequence.paint == paint && subsequence.walked == painted.walked).then_some(Start {'''
+to = '''        (subsequence.paint == paint).then_some(Start {'''
+
+# Which cull rects are worked out again: those of states whose nodes, or
+# those they are under, changed.
+
+[[mutant]]
+name = "every cull rect is worked out again"
+file = "crates/paint/src/lib.rs"
+from = '''            if !self.changes.touch(state) {
+                continue;
+            }'''
+to = ''''''
+
+[[mutant]]
+name = "the cull rects worked out again aren't counted"
+file = "crates/paint/src/lib.rs"
+from = '''                self.rechecked += 1;'''
+to = ''''''
+
+[[mutant]]
+name = "the nodes aren't compared with the last paint's"
+file = "crates/paint/src/paint_controller.rs"
+from = '''                Changes::between(&previous.cull_inputs, &cull_inputs)'''
+to = '''                Changes::default()'''
+
+[[mutant]]
+name = "a paint's nodes aren't kept for the next"
+file = "crates/paint/src/paint_controller.rs"
+from = '''            cull_inputs,
+        });'''
+to = '''            cull_inputs: CullInputs::default(),
+        });'''
+
+[[mutant]]
+name = "a node that changed counts as the same"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        let own = old.get(index) != Some(node);'''
+to = '''        let own = old.get(index).is_none();'''
+
+[[mutant]]
+name = "a node under one that changed counts as the same"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        changed.push(own || under);'''
+to = '''        changed.push(own);'''
+
+[[mutant]]
+name = "a transform node isn't under its parent"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            transform: changed(&old.transform, &new.transform, |node| node.0.map(|id| id.0)),'''
+to = '''            transform: changed(&old.transform, &new.transform, |_| None),'''
+
+[[mutant]]
+name = "a clip node isn't under its parent"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            clip: changed(&old.clip, &new.clip, |node| node.0.map(|id| id.0)),'''
+to = '''            clip: changed(&old.clip, &new.clip, |_| None),'''
+
+[[mutant]]
+name = "an effect node isn't under its parent"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            effect: changed(&old.effect, &new.effect, |node| node.0.map(|id| id.0)),'''
+to = '''            effect: changed(&old.effect, &new.effect, |_| None),'''
+
+[[mutant]]
+name = "a state's transform node isn't looked at"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        at(&self.transform, state.transform.0)
+            || at(&self.clip, state.clip.0)'''
+to = '''        at(&self.clip, state.clip.0)'''
+
+[[mutant]]
+name = "a state's clip node isn't looked at"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            || at(&self.clip, state.clip.0)'''
+to = ''''''
+
+[[mutant]]
+name = "a state's effect node isn't looked at"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            || at(&self.effect, state.effect.0)'''
+to = ''''''
+
+[[mutant]]
+name = "a transform's matrix isn't compared"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                .map(|(node, &moved)| (node.parent, node.matrix, moved))'''
+to = '''                .map(|(node, &moved)| (node.parent, Transform::IDENTITY, moved))'''
+
+[[mutant]]
+name = "whether the compositor moves a transform isn't compared"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                .map(|(node, &moved)| (node.parent, node.matrix, moved))'''
+to = '''                .map(|(node, &_moved)| (node.parent, node.matrix, false))'''
+
+[[mutant]]
+name = "a clip's rect isn't compared"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                .map(|node| (node.parent, node.transform, node.rect))'''
+to = '''                .map(|node| (node.parent, node.transform, None))'''
+
+[[mutant]]
+name = "whether a filter moves pixels isn't compared"
+file = "crates/paint/src/cull_rect.rs"
+from = '''                .map(|node| (node.parent, moves_pixels(node), node.output_clip))'''
+to = '''                .map(|node| (node.parent, false, node.output_clip))'''
+
+# The compositor knows a layer by what it starts with.
+
+[[mutant]]
+name = "a layer is known by where it comes"
+file = "crates/renderer/src/compositing.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "compositing"]
+from = '''                (scroller, stuck, start, *ordinal),'''
+to = '''                (scroller, stuck, None, *place),'''
+
+[[mutant]]
+name = "the document's layer is known by what it starts with"
+file = "crates/renderer/src/compositing.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "compositing"]
+from = '''            let start = if index == 0 {'''
+to = '''            let start = if index == usize::MAX {'''
+
+[[mutant]]
+name = "a layer whose first item changed is new"
+file = "crates/renderer/src/compositing.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "compositing"]
+from = '''                *taken = last_places.get(place).and_then(|key| last.remove(key));'''
+to = ''''''
+
+[[mutant]]
+name = "a layer whose first item changed takes the one in its place before the others"
+file = "crates/renderer/src/compositing.rs"
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "compositing"]
+from = '''            .map(|key| key.and_then(|(key, _)| last.remove(&key)))'''
+to = '''            .map(|key| {
+                key.and_then(|(key, place)| {
+                    last.remove(&key)
+                        .or_else(|| last_places.get(&place).and_then(|key| last.remove(key)))
+                })
+            })'''
+
+# The debug check of the targets for hit testing culls as paint does.
+
+[[mutant]]
+name = "the check expects what paint culls"
+file = "crates/paint/src/hit_test.rs"
+from = '''        cull_rect::judge(self.pre, rects, fragment, &properties).culled'''
+to = '''        cull_rect::judge(self.pre, rects, fragment, &properties).culled && false'''
+
+[[mutant]]
+name = "the check expects what is in a culled stacking context"
+file = "crates/paint/src/hit_test.rs"
+from = '''        let shows = !self.culled(root);'''
+to = '''        let shows = !self.culled(root) || true;'''
+
+[[mutant]]
+name = "the check expects a culled box's lines"
+file = "crates/paint/src/hit_test.rs"
+from = '''        if !is_root && (fragment.style.is_stacked() || fragment.floating || self.culled(fragment)) {'''
+to = '''        if !is_root && (fragment.style.is_stacked() || fragment.floating) {'''
+
+[[mutant]]
+name = "the check expects a culled box's border box"
+file = "crates/paint/src/hit_test.rs"
+from = '''        if fragment.style.is_stacked() || fragment.floating || self.culled(fragment) {'''
+to = '''        if fragment.style.is_stacked() || fragment.floating {'''
+
+[[mutant]]
+name = "the check expects a culled float"
+file = "crates/paint/src/hit_test.rs"
+from = '''            if self.culled(child) {
+                None
+            } else if child.floating {'''
+to = '''            if child.floating {'''

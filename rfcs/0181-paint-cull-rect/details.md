@@ -286,10 +286,103 @@ machopo 的 paint 階段照 slice 分（ms）：
 - 元素的 visual overflow（`VisualOverflow::of`，遮擋的判斷用）也從 artifact 來。
 - compositor（`compositor` crate）在 renderer 這個 process 裡，交給 Viz 的是 quad：這一段不改 `protocol` 和 Viz。
 
+## cull rect 什麼時候算、存在哪裡
+
+2026-12-09 讀的（README 的第 10 條）。
+
+**Blink 2021 年以前：paint 時算**（tag `86.0.4240.198` 的 `paint_layer_painter.cc`）
+
+- `PaintLayerPainter::PaintLayerContents` 先呼叫 `AdjustForPaintProperties`：`painting_info.cull_rect` 在 root layer 的空間裡，沿 property tree 從 root layer 的 transform 映射到這個 layer 的（`CullRect::ApplyTransforms`；捲動容器那一段拿上一次的 cull rect 判斷變得夠不夠多）。
+- 畫完記下 `SetPreviousPaintResult` 和 `SetPreviousCullRect`。下一次 `ShouldRepaintSubsequence`：上次是 `kMayBeClippedByCullRect`，而且 cull rect 和記下的不同，就不整塊沿用。
+
+**Blink 2021 年起：paint 之前另外一趟**（crbug 1046544；Gerrit 2629653「Update cull rect before paint」2021-01、2615578「Use calculated cull rect during paint」2021-02、2662397「Enable CullRectUpdate for CompositeAfterPaint」2021-03）
+
+- commit 訊息寫的理由：2629653 是「mainly for CompositeAfterPaint to fix the issue of always repainting on scroll. By updating cull rect before paint, we know which layer will change cull rect and needs repaint」，也「avoid whole subtree repaint on clip change」；2662397 是「avoids unnecessary repaint on composited scroll」。
+- 現在（`main` 的 `cull_rect_updater.{h,cc}`）：pre-paint 的階段走 `PaintLayer` 樹，cull rect 和內容的 cull rect 存在每個 layer 的 `FragmentData`。transform、clip、捲動改變時 `PaintPropertiesChanged` 標 `NeedsCullRectUpdate`，只更新標了的和底下的（`force_update_children`）。cull rect 變了而且上次是 `kMayBeClippedByCullRect` 就 `SetNeedsRepaint`，沿 painting container 往上標記（`PaintLayer::MarkPaintingContainerChainForNeedsRepaint`），所在的 stacking context 不整塊沿用。
+- 「可能被裁」怎麼來（`main` 的 `paint_layer_painter.cc`、`paint_layer.cc`）：stacked 的 layer 自己或內容的範圍沒有整個在 cull rect 裡，或子 layer 回報了，就是 `kMayBeClippedByCullRect`（`PaintLayerPainter::Paint` 最後 `SetPreviousPaintResult`）。不 stacked 的 `overflow: hidden` 盒子有 `kOverflowClipPaintLayer`（`LayoutBox::LayerTypeRequired`），不自己畫：`Paint` 一開頭遇到不自己畫、底下也沒有自己畫的 layer 就回去，結果停在建構時的 `kMayBeClippedByCullRect`。
+
+**WebKit**（`RenderLayer.cpp`、`paint/BlockPainter.cpp`）：paint 時每個 layer 從 root layer 算 clip 和要畫的範圍（`collectFragments` 呼叫 `calculateRects`，有 `ClipRectsCache`），layer 裡往下傳 `PaintInfo::rect`。
+
+**Firefox**（`layout/generic/nsIFrame.cpp`、`layout/painting/nsDisplayList.{h,cpp}`）：建 display list 時往下傳 visible 和 dirty rect，子 frame 的 ink overflow 不相交就不進去（`DescendIntoChild`）。out-of-flow 的 frame 在 placeholder 的位置建，用的是 containing block 先存下的範圍和 clip（`OutOfFlowDisplayData`）。
+
+**machopo**
+
+- 每個盒子在 pre-paint 的紀錄上有自己的 property tree 狀態（`PrePaint::properties`）；`local` 含自己的 transform、`clip`、`clip-path`、opacity 和 filter。out-of-flow 的盒子被當成 containing block 的子盒子走，狀態裡是 containing block 的 clip。
+- pre-paint 是增量的：輸入一樣的子樹整棵沿用，捲動和 sticky 的位移在走完之後直接改 matrix（`pre_paint_frame_tree`）。存在紀錄上的 cull rect 會因此過期。
+- 沒有 `PaintLayer` 這種物件：paint 照 stacking context 走，一個 stacking context 的子樹走五趟。
+- 成為 layer 的只有使用者捲得動的捲動容器和 canvas（`layerize`）；transform 和動畫都畫在所在的 layer 裡。transform 是 2D 仿射。
+
+## cull rect 變了時沿用什麼
+
+2026-12-09 讀的（README 的第 11 條）。
+
+**Blink：上次可能被裁的才重畫**
+
+- M47（tag `47.0.2526.111` 的 `PaintLayerPainter.cpp`）：子 layer 整塊沿用（`SubsequenceRecorder::useCachedSubsequenceIfPossible`）的條件是不用重畫、捲動位移的累計沒變，不比 paint 的範圍。會裁的 layer（`hasOverflowClip() || hasClip()`）底下的子 layer 都不沿用（`disableChildSubsequenceCache`，SPv2 例外）。
+- M50（tag `50.0.2661.102`）：`shouldRepaintSubsequence` 另外比 clip（`previousPaintingClipRects`）、捲動位移的累計和 paint 的範圍。範圍的那一項：上次是 `MayBeClippedByPaintDirtyRect`、`previousPaintDirtyRect()` 和這次的不同才重畫，上次整個畫完（`FullyPainted`）的照舊沿用。
+- M63（tag `63.0.3239.132`）：多一個條件，`RuntimeEnabledFeatures::PaintUnderInvalidationCheckingEnabled()` 時範圍一變就重畫。註解：「When PaintUnderInvalidationChecking is enabled, always repaint the subsequence when the paint rect changes because we will strictly match new and cached subsequences. Normally we can reuse the cached fully painted subsequence even if we would partially paint this time.」
+  - 加的是 Gerrit 661379（2017-09-12，crbug 755478，「Fix false-positive of under-invalidation checking」）。
+  - commit 訊息：整個畫完的 subsequence 在 interest rect 改變時不重畫，因為結果還能用；但這讓嚴格比對新舊 subsequence 的 checking 誤報。
+- 同一版 composited layer 畫的範圍（`CompositedLayerMapping.cpp`）：
+  - interest rect 是可見範圍往外 `kPixelDistanceToRecord` 4000 px（`RecomputeInterestRect`）。
+  - 新的超出舊的往外 `kMinimumDistanceBeforeRepaint` 512 px 的範圍、或碰到 layer 新的一邊，才換（`InterestRectChangedEnoughToRepaint`）。
+- M86（tag `86.0.4240.198` 的 `paint_layer_painter.cc`）：一樣的條件，名字換成 `kMayBeClippedByCullRect`、`PreviousCullRect()`。
+- 現在（`main` 的 `cull_rect_updater.cc`）：
+  - `SetFragmentCullRect`：cull rect 和 `FragmentData` 記著的不同時呼叫 `SetLayerNeedsRepaintOnCullRectChange`。上次是 `kMayBeClippedByCullRect`，或開了 checking，才 `SetNeedsRepaint`。
+  - `ShouldUseInfiniteCullRect`：沒有直接合成理由的 transform 底下、上次整個畫完（`kFullyPainted`）的 layer 不映射 cull rect，直接用無限大的。註解說映射可能比多畫還貴。
+- checking 是 runtime flag，預設關：`runtime_enabled_features.json5` 的 `PaintUnderInvalidationChecking` 沒有 `status`，只 `settable_from_internals`。paint invalidation 的 web test 開著它（`web_tests/paint/invalidation/resources/text-based-repaint.js`）。所以 Blink 平常跑的是「整個畫完的照舊沿用」，檢查時跑的是另一條。
+- 不 stacked 的 `overflow: hidden` 盒子的 layer 一直是「可能被裁」（上一節），cull rect 一變，所在的 stacking context 就重畫。所以 script 每個 frame 捲這種容器時，Blink 也每次重畫所在的 stacking context。
+- 被裁掉的盒子的 caret 不畫：`BoxFragmentPainter::PaintInternal` 在 `!ShouldPaint` 時就回去，在 `PaintCaretsIfNeeded` 之前（`box_fragment_painter.cc`）；ink overflow 不含 caret。
+
+**Firefox：重建容器裡的 display item**
+
+- `ScrollContainerFrame.cpp` 的 `ScrollToImpl`：
+  - `schedulePaint` 預設 true。APZ 開著、容器有 displayport、對齊 tile 之後的 displayport 沒變（還有幾個條件）時才跳過 paint，交給 APZ 移。
+  - `overflow: hidden` 的容器：兩個軸都 hidden 時 `WantAsyncScroll()` 直接回 false，沒有 displayport（上面的 `DecideScrollableLayer`）。
+- `nsIFrame::SchedulePaint`（`nsIFrame.cpp`）經 `InvalidateRenderingObservers` 呼叫 `MarkNeedsDisplayItemRebuild()`，容器標成改過。
+- `RetainedDisplayListBuilder.cpp` 的 `PreProcessDisplayList`：上一次的 item，它的 frame 或祖先改過（`AnyContentAncestorModified`）就丟掉、重建。所以 script 捲這種容器時，容器裡的 display item 全部重建。
+
+**WebKit：重畫容器的範圍**
+
+- `RenderLayerScrollableArea.cpp` 的 `scrollTo`：`requiresRepaint` 預設 true，合成捲動的看 `needsRepaintOnCompositedScroll()`。要重畫時呼叫 `repaintUsingContainer(repaintContainer, rectForRepaint)`（註解「Just schedule a full repaint of our object.」），容器的範圍下一次重畫。
+- WebKit 有沒有留到下一次、可以沿用的 display list，沒有讀。
+
+**Speedometer**（`third_party.toml` 釘的 `1386415`，`../third_party/speedometer/resources/` 底下）
+
+- 測的步驟裡用 script 捲的：
+  - Editor-CodeMirror、Editor-TipTap：`#layout` 在頂端和底部之間切 `#editor` 的 `scrollTop`（`editors/codemirror.html`、`tiptap.html`）。`#editor` 是 `overflow: auto`（`editors/style.css`），`Long` 把長的文字放進去之後才捲得動。
+  - NewsSite-Next、NewsSite-Nuxt：換頁（`NavigateToUS` 等）時把 `#page` 捲回頂端（`newssite/news-next/src/partials/layout/layout.jsx`、`news-nuxt/composables/scroll-behavior.js`；Nuxt 的網址帶 hash 時改成 `scrollIntoView`）。`.page` 是 `overflow-x: hidden`（`news-site-css/src/css/layout.css`），y 方向算成 `auto`。
+- 其他是框架的程式，只在特定情況跑：
+  - Angular 的 `ViewportScroller`、Vue router 的 `scrollBehavior` 在換頁時捲視窗。TodoMVC 的步驟（加、完成、刪除項目）不換頁。
+  - jQuery 的 `scrollTop` 是給 app 呼叫的函式。
+  - React 在 commit 之後把 focus 還給原本的元素，focus 之前讀的祖先的捲動位置，focus 之後寫回去（`restoreSelection`）。focus 沒有捲動時，寫的是一樣的值。
+- `#editor` 和 `#page` 是使用者捲得動的容器，捲得動時成為 layer，捲它們不改變 cull rect（第 3 段）。
+- suite 在 `scrolling="no"` 的 iframe 裡（上面的 `benchmark-runner.mjs`），iframe 的 viewport 照樣裁，但測的步驟不捲它。
+- 以上是讀程式的結果，沒有跑過確認。
+
+## 比 cull rect 的成本和 compositor 怎麼認 layer
+
+2026-12-10 讀的（README 的第 13、14 條），都是 `main` 的。
+
+**Blink**
+
+- `PaintController`（`paint_controller.cc`）：subsequence 存成 `SubsequencesData`：`tree` 照 paint 的順序存每個 subsequence 的起訖 chunk，`map` 從 client 找它在 `tree` 的位置。整塊沿用（`UseCachedSubsequenceIfPossible`）時 item 整段搬過來（`AppendSubsequenceByMoving`），再從它在 `tree` 的下一個往後掃，起點還在它的範圍裡的都是裡面的 subsequence，照搬進新的 `tree` 和 `map`（「Keep descendant subsequence entries」）。不比 cull rect。
+- `CullRectUpdater`（`cull_rect_updater.cc`）：`UpdateInternal` 一開始，起點的 layer 和底下都沒標 `NeedsCullRectUpdate`、也沒有要重畫的，就直接返回。`PaintPropertiesChanged` 在 transform、clip、捲動的 property 改變（`kChangedOnlySimpleValues` 以上）或捲得夠遠（`HasScrolledEnough`）時標 layer；不是 layer 的物件改了 property 而有子物件時，標它所在的 layer 的 `ForcesChildrenCullRectUpdate`。另外的情況：SVG 隱藏的容器底下不更新；LayoutView 的 overflow clip 變了時，fixed 的子 layer 要更新；subframe（`SetCullRectNeedsUpdateForFrames`）；`ShouldUseInfiniteCullRect`（參數有 view transition）；`OverriddenCullRectScope` 暫時換 cull rect、結束時還原。
+- `PaintArtifactCompositor`（`paint_artifact_compositor.cc`、`pending_layer.cc`）：
+  - 對上次的 layer：`OldPendingLayerMatcher::Find` 從上次對到的下一個開始繞一圈，找第一個 `PendingLayer::Matches` 的：比要不要自己一個 layer、compositing 的種類、canvas 的 id 和第一個 paint chunk（`FirstPaintChunk().Matches`）。找不到就是新的 layer。
+  - 分 layer（`Layerizer::LayerizeGroup`）：新的 pending layer 從最後一個往前找（最多 `layer_merge_distance_limit_` 個）能 `Merge` 進去的，可能重疊（`MightOverlap`）就停、標成 `kOverlap`。第一個用到某個 directly composited transform 的不往前找。
+- `ViewPainter::PaintBoxDecorationBackground`（`view_painter.cc`）：在捲動內容的空間畫背景時（`IsPaintingBackgroundInContentsSpace`）一定以 view 的背景的 client 和 `kDocumentBackground` 開一個 chunk（`ScopedPaintChunkProperties`），沒有背景要畫也記 hit test 的資料；所以 root layer 的第一個 chunk 一直是它，`PendingLayer::Matches` 比第一個 chunk 時 root layer 一直對得上。
+
+**WebKit**（`RenderLayer.cpp`）：compositing layer 是 `RenderLayer` 的 `RenderLayerBacking`（`ensureBacking` 建），跟著元素。
+
+**Firefox**（`gfx/wr/webrender/src/tile_cache/mod.rs`）：picture cache 的 key 是 `SliceId`，「the index of the slice as it was created during scene building」。
+
 ## 參考資料
 
 - Chromium：`cull_rect.cc`、`cull_rect_updater.cc`、`paint_layer_painter.cc`、`paint_layer.cc`、`paint_controller.cc`、`local_frame_view.cc`（<https://chromium.googlesource.com/chromium/src>）。
 - Firefox：`ScrollContainerFrame.cpp`（<https://github.com/mozilla-firefox/firefox>）。
+- cull rect 什麼時候算：Chromium tag `86.0.4240.198` 的 `core/paint/paint_layer_painter.cc`、`paint_layer.{h,cc}`，`main` 的 `core/paint/cull_rect_updater.{h,cc}`、`paint_layer_painter.cc`、`paint_layer.cc`，Gerrit 的 change 2629653、2615578、2662397（<https://chromium-review.googlesource.com>）；WebKit 的 `rendering/RenderLayer.cpp`、`paint/BlockPainter.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`layout/painting/nsDisplayList.{h,cpp}`、`RetainedDisplayListBuilder.cpp`。
 - WebKit：`RenderLayer.cpp`（<https://github.com/WebKit/WebKit>）。
 - 平移表達不了的子孫：Blink 的 `core/layout/physical_box_fragment.cc`、`layout_box.cc`、`layout_object.h`、`core/paint/paint_layer.cc`、`paint_layer_painter.cc`、`box_fragment_painter.cc`、`cull_rect_updater.cc`、`core/style/computed_style.{h,cc}`、`platform/graphics/paint/cull_rect.{h,cc}`、`transform_paint_property_node.{h,cc}`、`platform/graphics/compositing_reasons.h`；WebKit 的 `rendering/RenderBox.cpp`、`RenderBlock.cpp`、`RenderBlockFlow.cpp`、`RenderLayer.cpp`、`RenderBoxModelObject.cpp`、`RenderLayerModelObject.cpp`、`RenderLayerBacking.cpp`、`RenderObject.h`、`RenderElementInlines.h`、`paint/BlockPainter.cpp`、`paint/PaintTransformScope.h`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsContainerFrame.cpp`、`AbsoluteContainingBlock.cpp`、`nsBlockFrame.cpp`、`ViewportFrame.{h,cpp}`、`StickyScrollContainer.cpp`、`layout/painting/nsDisplayList.{h,cpp}`、`layout/base/nsLayoutUtils.cpp`、`layout/svg/SVGIntegrationUtils.cpp`。
+- cull rect 變了時沿用什麼：Chromium tag `47.0.2526.111`、`50.0.2661.102`、`63.0.3239.132` 的 `third_party/WebKit/Source/core/paint/PaintLayerPainter.cpp`，`63.0.3239.132` 的 `core/paint/compositing/CompositedLayerMapping.cpp`，`86.0.4240.198` 的 `third_party/blink/renderer/core/paint/paint_layer_painter.cc`，`main` 的 `core/paint/cull_rect_updater.cc`、`box_fragment_painter.cc`、`platform/runtime_enabled_features.json5`、`web_tests/paint/invalidation/resources/text-based-repaint.js`，Gerrit 的 change 661379；Firefox 的 `layout/generic/ScrollContainerFrame.cpp`、`nsIFrame.cpp`、`layout/painting/RetainedDisplayListBuilder.cpp`；WebKit 的 `rendering/RenderLayerScrollableArea.cpp`；Speedometer（<https://github.com/WebKit/Speedometer>）`1386415` 的 `../third_party/speedometer/resources/tests.mjs`，同一個目錄的 `editors/`、`newssite/`、`todomvc/`。
 - 盒子和文字的 ink 範圍：Blink 的 `platform/fonts/simple_font_data.cc`、`platform/fonts/font_platform_data.{h,cc}`、`core/layout/inline/fragment_item.{h,cc}`、WebKit 的 `platform/graphics/Font.h`、`FontInlines.h`、`skia/FontSkia.cpp`、`layout/formattingContexts/inline/display/InlineDisplayBox.h`、Firefox 的 `layout/generic/nsIFrame.h`、`dom/canvas/CanvasRenderingContext2D.{h,cpp}`、WebKit 的 `html/canvas/CanvasRenderingContext2DBase.cpp`、Blink 的 `modules/canvas/canvas2d/base_rendering_context_2d.{h,cc}`、`canvas_2d_recorder_context.h`、`core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。

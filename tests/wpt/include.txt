@@ -3407,6 +3407,8 @@ css/CSS2/positioning/top-111.xht
 css/CSS2/positioning/top-112.xht
 
 # css/css-position
+css/css-position/containing-block-change-scrollframe.html
+css/css-position/position-absolute-under-non-containing-stacking-context.html
 css/css-position/position-relative-001.html
 css/css-position/position-relative-002.html
 css/css-position/position-relative-006.html
@@ -3539,6 +3541,7 @@ css/css-transforms/transform-background-007.html
 css/css-transforms/transform-background-008.html
 css/css-transforms/transform-clip-001.html
 css/css-transforms/transform-compound-001.html
+css/css-transforms/transform-containing-block-and-scrolling-area-for-fixed.html
 css/css-transforms/transform-containing-block-dynamic-1a.html
 css/css-transforms/transform-descendant-001.html
 css/css-transforms/transform-display-001.html
@@ -4668,7 +4671,9 @@ css/css-position/sticky/position-sticky-bottom.html
 css/css-position/sticky/position-sticky-contained-by-display-table.html
 css/css-position/sticky/position-sticky-continuation-crash.html
 css/css-position/sticky/position-sticky-details-crash.html
+css/css-position/sticky/position-sticky-escape-scroller-001.html
 css/css-position/sticky/position-sticky-escape-scroller-002.html
+css/css-position/sticky/position-sticky-escape-scroller-003.html
 css/css-position/sticky/position-sticky-escape-scroller-004.html
 css/css-position/sticky/position-sticky-fixed-ancestor-002.html
 css/css-position/sticky/position-sticky-fixed-ancestor-003.html
@@ -4742,6 +4747,8 @@ css/css-overflow/clip-002.html
 css/css-overflow/clip-004.html
 css/css-overflow/clip-006.html
 css/css-overflow/clip-007.html
+css/css-overflow/clipped-scroller-add-content.html
+css/css-overflow/document-element-overflow-hidden-scroll.html
 css/css-overflow/grid-nested-container-with-scrollable-descendant.html
 css/css-overflow/inline-block-with-scrollable-descendant.html
 css/css-overflow/max-content-with-multiple-scrollable-descendants.html
