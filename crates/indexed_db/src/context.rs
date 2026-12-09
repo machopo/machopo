@@ -1,0 +1,347 @@
+//! Single-threaded background service hosting [`IndexedDbEngine`] (mirrors
+//! `StoragePartition`'s `dom_storage` thread lifecycle and `closed_by`
+//! deadline shutdown).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use protocol::indexed_db::{IdbString, IdbTransactionMode};
+use site::StorageKey;
+
+use crate::{
+    ClientId, ConnectionId, DEFAULT_MAX_IDLE_DBS, IdbError, IdbEvent, IndexedDbEngine, RequestId,
+    TransactionId, TxOp,
+};
+
+/// Callback receiving outbound IndexedDB replies and lifecycle events from the
+/// background thread, addressed by [`ClientId`].
+pub type OnEvent = Arc<dyn Fn(ClientId, IdbEvent) + Send + Sync>;
+
+enum Command {
+    Databases {
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: StorageKey,
+    },
+    Open {
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: StorageKey,
+        name: IdbString,
+        version: Option<u64>,
+    },
+    DeleteDatabase {
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: StorageKey,
+        name: IdbString,
+    },
+    AckVersionChange {
+        client: ClientId,
+        connection_id: ConnectionId,
+        request_id: RequestId,
+    },
+    CloseConnection {
+        client: ClientId,
+        connection_id: ConnectionId,
+    },
+    BeginTransaction {
+        client: ClientId,
+        connection_id: ConnectionId,
+        transaction_id: TransactionId,
+        mode: IdbTransactionMode,
+        scope: Vec<i64>,
+    },
+    SubmitOp {
+        client: ClientId,
+        transaction_id: TransactionId,
+        request_id: RequestId,
+        op: TxOp,
+    },
+    CommitTransaction {
+        client: ClientId,
+        transaction_id: TransactionId,
+    },
+    AbortTransaction {
+        client: ClientId,
+        transaction_id: TransactionId,
+        error: IdbError,
+    },
+    ForgetClient {
+        client: ClientId,
+    },
+    Flush(Sender<()>),
+    Close,
+}
+
+struct Shared {
+    to_thread: Sender<Command>,
+    closed: AtomicBool,
+    // Disconnected when the worker thread returns after draining queued work.
+    ended: Receiver<()>,
+}
+
+/// Cloneable handle to one profile's background IndexedDB thread (Chromium's
+/// `content::IndexedDBContextImpl`).
+#[derive(Clone)]
+pub struct IndexedDbContext {
+    shared: Arc<Shared>,
+}
+
+impl IndexedDbContext {
+    /// Starts a background IndexedDB service storing files under `dir` (or in
+    /// dedicated per-database in-memory SQLite instances when `dir` is `None`).
+    #[must_use]
+    pub fn new(dir: Option<PathBuf>, on_event: OnEvent) -> Self {
+        Self::with_max_idle_dbs(dir, DEFAULT_MAX_IDLE_DBS, on_event)
+    }
+
+    /// Like [`Self::new`], overriding the LRU cap on idle file-backed SQLite
+    /// connections.
+    #[must_use]
+    pub fn with_max_idle_dbs(dir: Option<PathBuf>, max_idle_dbs: usize, on_event: OnEvent) -> Self {
+        let (to_thread, rx) = crossbeam_channel::unbounded();
+        let (end_tx, ended) = crossbeam_channel::bounded::<()>(0);
+        let spawn = thread::Builder::new()
+            .name("indexed-db".to_owned())
+            .spawn(move || {
+                let _end_guard = end_tx;
+                run_loop(IndexedDbEngine::new(dir, max_idle_dbs), rx, on_event);
+            });
+        if let Err(err) = spawn {
+            tracing::error!(%err, "failed to spawn indexed-db thread");
+        }
+        Self {
+            shared: Arc::new(Shared {
+                to_thread,
+                closed: AtomicBool::new(false),
+                ended,
+            }),
+        }
+    }
+
+    pub fn databases(&self, client: ClientId, request_id: RequestId, storage_key: StorageKey) {
+        self.send(Command::Databases {
+            client,
+            request_id,
+            storage_key,
+        });
+    }
+
+    pub fn open_database(
+        &self,
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: StorageKey,
+        name: IdbString,
+        version: Option<u64>,
+    ) {
+        self.send(Command::Open {
+            client,
+            request_id,
+            storage_key,
+            name,
+            version,
+        });
+    }
+
+    pub fn delete_database(
+        &self,
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: StorageKey,
+        name: IdbString,
+    ) {
+        self.send(Command::DeleteDatabase {
+            client,
+            request_id,
+            storage_key,
+            name,
+        });
+    }
+
+    pub fn ack_version_change(
+        &self,
+        client: ClientId,
+        connection_id: ConnectionId,
+        request_id: RequestId,
+    ) {
+        self.send(Command::AckVersionChange {
+            client,
+            connection_id,
+            request_id,
+        });
+    }
+
+    pub fn close_connection(&self, client: ClientId, connection_id: ConnectionId) {
+        self.send(Command::CloseConnection {
+            client,
+            connection_id,
+        });
+    }
+
+    pub fn begin_transaction(
+        &self,
+        client: ClientId,
+        connection_id: ConnectionId,
+        transaction_id: TransactionId,
+        mode: IdbTransactionMode,
+        scope: Vec<i64>,
+    ) {
+        self.send(Command::BeginTransaction {
+            client,
+            connection_id,
+            transaction_id,
+            mode,
+            scope,
+        });
+    }
+
+    pub fn submit_op(
+        &self,
+        client: ClientId,
+        transaction_id: TransactionId,
+        request_id: RequestId,
+        op: TxOp,
+    ) {
+        self.send(Command::SubmitOp {
+            client,
+            transaction_id,
+            request_id,
+            op,
+        });
+    }
+
+    pub fn commit_transaction(&self, client: ClientId, transaction_id: TransactionId) {
+        self.send(Command::CommitTransaction {
+            client,
+            transaction_id,
+        });
+    }
+
+    pub fn abort_transaction(
+        &self,
+        client: ClientId,
+        transaction_id: TransactionId,
+        error: IdbError,
+    ) {
+        self.send(Command::AbortTransaction {
+            client,
+            transaction_id,
+            error,
+        });
+    }
+
+    pub fn forget_client(&self, client: ClientId) {
+        self.send(Command::ForgetClient { client });
+    }
+
+    /// Blocks until every previously queued command has finished running or the
+    /// background thread exits.
+    pub fn flush(&self) -> bool {
+        let (tx, rx) = crossbeam_channel::bounded(0);
+        if self.shared.to_thread.send(Command::Flush(tx)).is_err() {
+            return false;
+        }
+        matches!(rx.recv(), Err(crossbeam_channel::RecvError))
+    }
+
+    /// Signals the background thread to stop once queued commands complete.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::Relaxed);
+        let _ = self.shared.to_thread.send(Command::Close);
+    }
+
+    /// Returns `true` if the background thread has exited by `deadline`.
+    #[must_use]
+    pub fn closed_by(&self, deadline: Instant) -> bool {
+        matches!(
+            self.shared.ended.recv_deadline(deadline),
+            Err(RecvTimeoutError::Disconnected)
+        )
+    }
+
+    fn send(&self, command: Command) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.shared.to_thread.send(command).is_err() {
+            tracing::debug!("dropping IndexedDB command after background thread exit");
+        }
+    }
+}
+
+fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEvent) {
+    let mut events = Vec::new();
+    while let Ok(command) = rx.recv() {
+        events.clear();
+        match command {
+            Command::Databases {
+                client,
+                request_id,
+                storage_key,
+            } => engine.databases(client, request_id, &storage_key, &mut events),
+            Command::Open {
+                client,
+                request_id,
+                storage_key,
+                name,
+                version,
+            } => engine.open_database(client, request_id, &storage_key, name, version, &mut events),
+            Command::DeleteDatabase {
+                client,
+                request_id,
+                storage_key,
+                name,
+            } => engine.delete_database(client, request_id, &storage_key, name, &mut events),
+            Command::AckVersionChange {
+                client,
+                connection_id,
+                request_id,
+            } => engine.ack_version_change(client, connection_id, request_id, &mut events),
+            Command::CloseConnection {
+                client,
+                connection_id,
+            } => engine.close_connection(client, connection_id, &mut events),
+            Command::BeginTransaction {
+                client,
+                connection_id,
+                transaction_id,
+                mode,
+                scope,
+            } => engine.begin_transaction(
+                client,
+                connection_id,
+                transaction_id,
+                mode,
+                scope,
+                &mut events,
+            ),
+            Command::SubmitOp {
+                client,
+                transaction_id,
+                request_id,
+                op,
+            } => engine.submit_op(client, transaction_id, request_id, op, &mut events),
+            Command::CommitTransaction {
+                client,
+                transaction_id,
+            } => engine.commit_transaction(client, transaction_id, &mut events),
+            Command::AbortTransaction {
+                client,
+                transaction_id,
+                error,
+            } => engine.abort_transaction(client, transaction_id, error, &mut events),
+            Command::ForgetClient { client } => engine.forget_client(client, &mut events),
+            Command::Flush(done) => drop(done),
+            Command::Close => break,
+        }
+        for targeted in events.drain(..) {
+            on_event(targeted.client, targeted.event);
+        }
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "indexed_db"
+description = "Browser-side IndexedDB SQLite backing store, connection queue, and transaction scheduler (Chromium's content/browser/indexed_db)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+protocol.workspace = true
+sha2.workspace = true
+site.workspace = true
+sql.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+url.workspace = true

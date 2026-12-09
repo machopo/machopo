@@ -14,6 +14,8 @@
 //! | [`renderer`] | `content/common/{widget,frame}.mojom`, `blink.mojom.Widget` |
 //! | [`viz`] | `services/viz/public/mojom/compositing/*.mojom` |
 //! | [`network`] | `services/network/public/mojom` |
+//! | [`header_list`] | HTTP header list shared between browser and renderer |
+//! | [`indexed_db`] | `blink/public/common/indexeddb/` shared keys, key ranges, key paths, and metadata |
 //! | [`input`] | `blink.mojom.WidgetInputHandler`, `blink::WebInputEvent` |
 //! | [`webdriver`] | (chromedriver's injected JS) WebDriver's work in the renderer |
 
@@ -34,6 +36,7 @@ pub mod control_channel;
 pub mod devtools_network;
 pub mod font;
 pub mod header_list;
+pub mod indexed_db;
 pub mod input;
 pub mod network;
 pub mod prescan;

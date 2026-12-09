@@ -26,6 +26,7 @@ bindings = { path = "crates/bindings" }
 ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
 sql = { path = "crates/sql" }
+indexed_db = { path = "crates/indexed_db" }
 # machopo's own projects (not forks), released on crates.io; Cargo.lock pins
 # each release. A change to one is tried here before it is released by
 # patching it to a checkout beside the repo, in a `.cargo/config.toml` in the

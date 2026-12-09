@@ -1,0 +1,2115 @@
+//! Deterministic IndexedDB coordinator owning per-database SQLite stores, the
+//! optional on-disk [`Catalog`], FIFO `open` / `deleteDatabase` queues,
+//! creation-ordered transaction scheduling with shared `readonly` snapshots,
+//! client disconnect cleanup, and idle file-backed LRU eviction.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
+
+use protocol::indexed_db::{IdbDatabaseInfo, IdbString, IdbTransactionMode, MAX_DB_VERSION};
+use site::StorageKey;
+
+use crate::catalog::{Catalog, filename_for, remove_db_files};
+use crate::store::{CursorState, DatabaseStore, OpenStoreError, StoreError};
+use crate::{
+    ClientId, ConnectionId, CursorId, IdbError, IdbEvent, QuerySource, RequestId, TargetedEvent,
+    TransactionId, TxOp,
+};
+
+// High bit separates engine-allocated `versionchange` transaction ids from
+// sequential client-allocated ids (`1, 2, 3, ...`).
+const UPGRADE_TX_ID_BASE: u64 = 1_u64 << 63;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbKey {
+    storage_key: String,
+    encoded_name: Vec<u8>,
+}
+
+struct ConnectionState {
+    client: ClientId,
+    close_pending: bool,
+    tx_count: usize,
+}
+
+enum ConnRequestKind {
+    Open { version: Option<u64> },
+    Delete,
+}
+
+enum ConnRequestPhase {
+    Queued,
+    WaitingForClose {
+        old_version: u64,
+        new_version: Option<u64>,
+        pending_acks: BTreeSet<ConnectionIdKey>,
+        blocked_sent: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ConnectionIdKey(u64);
+
+struct ConnRequest {
+    client: ClientId,
+    request_id: RequestId,
+    name: IdbString,
+    kind: ConnRequestKind,
+    phase: ConnRequestPhase,
+}
+
+struct ActiveUpgrade {
+    client: ClientId,
+    request_id: RequestId,
+    connection_id: ConnectionId,
+    transaction_id: TransactionId,
+    old_version: u64,
+}
+
+struct QueuedOp {
+    request_id: RequestId,
+    op: TxOp,
+}
+
+struct TxState {
+    client: ClientId,
+    connection_id: ConnectionId,
+    transaction_id: TransactionId,
+    mode: IdbTransactionMode,
+    scope: BTreeSet<i64>,
+    queued_ops: VecDeque<QueuedOp>,
+    cursors: HashMap<CursorId, CursorState>,
+    commit_requested: bool,
+    abort_requested: Option<IdbError>,
+}
+
+enum ActiveTx {
+    None,
+    ReadOnly(BTreeMap<u64, TxState>),
+    Write(Box<TxState>),
+}
+
+struct DbSlot {
+    name: IdbString,
+    filename: String,
+    store: Option<DatabaseStore>,
+    open_connections: BTreeMap<u64, ConnectionState>,
+    connection_queue: VecDeque<ConnRequest>,
+    active_upgrade: Option<ActiveUpgrade>,
+    active_tx: ActiveTx,
+    pending_txs: VecDeque<TxState>,
+    last_used: u64,
+}
+
+impl DbSlot {
+    fn new(name: IdbString, filename: String, last_used: u64) -> Self {
+        Self {
+            name,
+            filename,
+            store: None,
+            open_connections: BTreeMap::new(),
+            connection_queue: VecDeque::new(),
+            active_upgrade: None,
+            active_tx: ActiveTx::None,
+            pending_txs: VecDeque::new(),
+            last_used,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.open_connections.is_empty()
+            && self.connection_queue.is_empty()
+            && self.active_upgrade.is_none()
+            && matches!(self.active_tx, ActiveTx::None)
+            && self.pending_txs.is_empty()
+    }
+}
+
+/// Synchronous state machine behind [`crate::IndexedDbContext`]. Exposed
+/// directly so pure Rust tests can drive interleavings deterministically.
+pub struct IndexedDbEngine {
+    dir: Option<PathBuf>,
+    max_idle_dbs: usize,
+    catalog: Option<Catalog>,
+    dbs: HashMap<DbKey, DbSlot>,
+    conn_index: HashMap<ConnectionId, (ClientId, DbKey)>,
+    tx_index: HashMap<TransactionId, (ClientId, DbKey)>,
+    next_conn_id: u64,
+    next_upgrade_tx_id: u64,
+    lru_tick: u64,
+}
+
+impl IndexedDbEngine {
+    /// Creates an engine backed by SQLite files under `dir`, or dedicated
+    /// in-memory databases when `dir` is `None`.
+    #[must_use]
+    pub fn new(dir: Option<PathBuf>, max_idle_dbs: usize) -> Self {
+        Self {
+            dir,
+            max_idle_dbs,
+            catalog: None,
+            dbs: HashMap::new(),
+            conn_index: HashMap::new(),
+            tx_index: HashMap::new(),
+            next_conn_id: 1,
+            next_upgrade_tx_id: UPGRADE_TX_ID_BASE.saturating_add(1),
+            lru_tick: 0,
+        }
+    }
+
+    /// Returns the number of per-database SQLite instances currently held open.
+    #[must_use]
+    pub fn open_store_count(&self) -> usize {
+        self.dbs
+            .values()
+            .filter(|slot| slot.store.is_some())
+            .count()
+    }
+
+    pub fn databases(
+        &mut self,
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: &StorageKey,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some(sk) = storage_key.serialize() else {
+            emit(
+                out,
+                client,
+                IdbEvent::DatabasesResult {
+                    request_id,
+                    result: Err(IdbError::Security),
+                },
+            );
+            return;
+        };
+        let result = if let Some(dir) = &self.dir {
+            if !dir.exists() {
+                Ok(Vec::new())
+            } else {
+                match self.ensure_catalog() {
+                    Ok(Some(catalog)) => catalog
+                        .list(&sk)
+                        .map_err(|err| IdbError::Unknown(err.into_message())),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(err) => Err(err),
+                }
+            }
+        } else {
+            let mut list: Vec<IdbDatabaseInfo> = self
+                .dbs
+                .iter()
+                .filter_map(|(key, slot)| {
+                    if key.storage_key != sk {
+                        return None;
+                    }
+                    let version = slot.store.as_ref()?.committed_version();
+                    (version > 0).then(|| IdbDatabaseInfo {
+                        name: slot.name.clone(),
+                        version,
+                    })
+                })
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(list)
+        };
+        emit(
+            out,
+            client,
+            IdbEvent::DatabasesResult { request_id, result },
+        );
+    }
+
+    pub fn open_database(
+        &mut self,
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: &StorageKey,
+        name: IdbString,
+        version: Option<u64>,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some(sk) = storage_key.serialize() else {
+            emit(
+                out,
+                client,
+                IdbEvent::OpenError {
+                    request_id,
+                    error: IdbError::Security,
+                },
+            );
+            return;
+        };
+        if let Some(requested) = version
+            && (requested == 0 || requested > MAX_DB_VERSION)
+        {
+            emit(
+                out,
+                client,
+                IdbEvent::OpenError {
+                    request_id,
+                    error: IdbError::Data,
+                },
+            );
+            return;
+        }
+        let db_key = make_db_key(sk, &name);
+        let tick = self.bump_tick();
+        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+        let slot = self
+            .dbs
+            .entry(db_key.clone())
+            .or_insert_with(|| DbSlot::new(name.clone(), filename, tick));
+        slot.last_used = tick;
+        slot.connection_queue.push_back(ConnRequest {
+            client,
+            request_id,
+            name,
+            kind: ConnRequestKind::Open { version },
+            phase: ConnRequestPhase::Queued,
+        });
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn delete_database(
+        &mut self,
+        client: ClientId,
+        request_id: RequestId,
+        storage_key: &StorageKey,
+        name: IdbString,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some(sk) = storage_key.serialize() else {
+            emit(
+                out,
+                client,
+                IdbEvent::DeleteError {
+                    request_id,
+                    error: IdbError::Security,
+                },
+            );
+            return;
+        };
+        let db_key = make_db_key(sk, &name);
+        if !self.dbs.contains_key(&db_key) {
+            let Some(dir) = self.dir.clone() else {
+                emit(
+                    out,
+                    client,
+                    IdbEvent::DeleteSuccess {
+                        request_id,
+                        old_version: 0,
+                    },
+                );
+                return;
+            };
+            let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+            if !dir.join(&filename).exists() {
+                if dir.exists()
+                    && let Ok(Some(catalog)) = self.ensure_catalog()
+                {
+                    let _ = catalog.remove(&db_key.storage_key, &db_key.encoded_name);
+                }
+                emit(
+                    out,
+                    client,
+                    IdbEvent::DeleteSuccess {
+                        request_id,
+                        old_version: 0,
+                    },
+                );
+                return;
+            }
+        }
+        let tick = self.bump_tick();
+        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+        let slot = self
+            .dbs
+            .entry(db_key.clone())
+            .or_insert_with(|| DbSlot::new(name.clone(), filename, tick));
+        slot.last_used = tick;
+        slot.connection_queue.push_back(ConnRequest {
+            client,
+            request_id,
+            name,
+            kind: ConnRequestKind::Delete,
+            phase: ConnRequestPhase::Queued,
+        });
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn ack_version_change(
+        &mut self,
+        client: ClientId,
+        connection_id: ConnectionId,
+        request_id: RequestId,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+            return;
+        };
+        if owner != client {
+            return;
+        }
+        if let Some(slot) = self.dbs.get_mut(&db_key)
+            && let Some(front) = slot.connection_queue.front_mut()
+            && front.request_id == request_id
+            && let ConnRequestPhase::WaitingForClose { pending_acks, .. } = &mut front.phase
+        {
+            pending_acks.remove(&ConnectionIdKey(connection_id.0));
+        }
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn close_connection(
+        &mut self,
+        client: ClientId,
+        connection_id: ConnectionId,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+            return;
+        };
+        if owner != client {
+            return;
+        }
+        if let Some(slot) = self.dbs.get_mut(&db_key) {
+            if let Some(conn) = slot.open_connections.get_mut(&connection_id.0) {
+                conn.close_pending = true;
+            }
+            if let Some(front) = slot.connection_queue.front_mut()
+                && let ConnRequestPhase::WaitingForClose { pending_acks, .. } = &mut front.phase
+            {
+                pending_acks.remove(&ConnectionIdKey(connection_id.0));
+            }
+        }
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn begin_transaction(
+        &mut self,
+        client: ClientId,
+        connection_id: ConnectionId,
+        transaction_id: TransactionId,
+        mode: IdbTransactionMode,
+        scope: Vec<i64>,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        if self.tx_index.contains_key(&transaction_id) {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        }
+        let Some((owner, db_key)) = self.conn_index.get(&connection_id).cloned() else {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        };
+        if owner != client {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        }
+        if matches!(mode, IdbTransactionMode::VersionChange) {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidAccess,
+                },
+            );
+            return;
+        }
+        if scope.is_empty() {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidAccess,
+                },
+            );
+            return;
+        }
+        let Some(slot) = self.dbs.get_mut(&db_key) else {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        };
+        let upgrade_on_same_conn = slot
+            .active_upgrade
+            .as_ref()
+            .is_some_and(|upgrade| upgrade.connection_id == connection_id);
+        let conn_closing = slot
+            .open_connections
+            .get(&connection_id.0)
+            .is_none_or(|conn| conn.close_pending);
+        if upgrade_on_same_conn || conn_closing {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        }
+        let Some(store) = slot.store.as_ref() else {
+            emit(
+                out,
+                client,
+                IdbEvent::TransactionAbort {
+                    transaction_id,
+                    error: IdbError::InvalidState,
+                },
+            );
+            return;
+        };
+        let mut scope_set = BTreeSet::new();
+        for store_id in scope {
+            if !store.has_store(store_id) {
+                emit(
+                    out,
+                    client,
+                    IdbEvent::TransactionAbort {
+                        transaction_id,
+                        error: IdbError::NotFound,
+                    },
+                );
+                return;
+            }
+            scope_set.insert(store_id);
+        }
+        if let Some(conn) = slot.open_connections.get_mut(&connection_id.0) {
+            conn.tx_count = conn.tx_count.saturating_add(1);
+        }
+        slot.pending_txs.push_back(TxState {
+            client,
+            connection_id,
+            transaction_id,
+            mode,
+            scope: scope_set,
+            queued_ops: VecDeque::new(),
+            cursors: HashMap::new(),
+            commit_requested: false,
+            abort_requested: None,
+        });
+        self.tx_index
+            .insert(transaction_id, (client, db_key.clone()));
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn submit_op(
+        &mut self,
+        client: ClientId,
+        transaction_id: TransactionId,
+        request_id: RequestId,
+        op: TxOp,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
+            emit(
+                out,
+                client,
+                IdbEvent::OpResult {
+                    transaction_id,
+                    request_id,
+                    result: Err(IdbError::TransactionInactive),
+                },
+            );
+            return;
+        };
+        if owner != client {
+            emit(
+                out,
+                client,
+                IdbEvent::OpResult {
+                    transaction_id,
+                    request_id,
+                    result: Err(IdbError::TransactionInactive),
+                },
+            );
+            return;
+        }
+        let Some(slot) = self.dbs.get_mut(&db_key) else {
+            emit(
+                out,
+                client,
+                IdbEvent::OpResult {
+                    transaction_id,
+                    request_id,
+                    result: Err(IdbError::TransactionInactive),
+                },
+            );
+            return;
+        };
+        if let Some(tx) = find_tx_mut(slot, transaction_id) {
+            if tx.commit_requested || tx.abort_requested.is_some() {
+                emit(
+                    out,
+                    client,
+                    IdbEvent::OpResult {
+                        transaction_id,
+                        request_id,
+                        result: Err(IdbError::TransactionInactive),
+                    },
+                );
+                return;
+            }
+            tx.queued_ops.push_back(QueuedOp { request_id, op });
+        }
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn commit_transaction(
+        &mut self,
+        client: ClientId,
+        transaction_id: TransactionId,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
+            return;
+        };
+        if owner != client {
+            return;
+        }
+        if let Some(slot) = self.dbs.get_mut(&db_key)
+            && let Some(tx) = find_tx_mut(slot, transaction_id)
+            && tx.abort_requested.is_none()
+        {
+            tx.commit_requested = true;
+        }
+        self.pump_db(&db_key, out);
+    }
+
+    pub fn abort_transaction(
+        &mut self,
+        client: ClientId,
+        transaction_id: TransactionId,
+        error: IdbError,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some((owner, db_key)) = self.tx_index.get(&transaction_id).cloned() else {
+            return;
+        };
+        if owner != client {
+            return;
+        }
+        if let Some(slot) = self.dbs.get_mut(&db_key)
+            && let Some(tx) = find_tx_mut(slot, transaction_id)
+            && tx.abort_requested.is_none()
+        {
+            tx.abort_requested = Some(error);
+        }
+        self.pump_db(&db_key, out);
+    }
+
+    /// Drops all connections, pending open/delete requests, and active/queued
+    /// transactions belonging to `client`, suppressing outbound events aimed at
+    /// that disconnected client while advancing waiters from other clients.
+    pub fn forget_client(&mut self, client: ClientId, out: &mut Vec<TargetedEvent>) {
+        let mut affected = Vec::new();
+        for (db_key, slot) in &self.dbs {
+            let touches = slot.open_connections.values().any(|c| c.client == client)
+                || slot.connection_queue.iter().any(|r| r.client == client)
+                || slot
+                    .active_upgrade
+                    .as_ref()
+                    .is_some_and(|u| u.client == client);
+            if touches {
+                affected.push(db_key.clone());
+            }
+        }
+        let mut scratch = Vec::new();
+        for db_key in affected {
+            let mut drop_new_db_file = false;
+            if let Some(slot) = self.dbs.get_mut(&db_key) {
+                slot.connection_queue.retain(|req| req.client != client);
+                if let Some(upgrade) = slot.active_upgrade.as_ref()
+                    && upgrade.client == client
+                {
+                    if upgrade.old_version == 0 {
+                        drop_new_db_file = true;
+                    }
+                    let tx_id = upgrade.transaction_id;
+                    let conn_id = upgrade.connection_id;
+                    if let Some(store) = slot.store.as_mut() {
+                        let _ = store.rollback_write();
+                    }
+                    slot.active_tx = ActiveTx::None;
+                    slot.active_upgrade = None;
+                    slot.open_connections.remove(&conn_id.0);
+                    self.tx_index.remove(&tx_id);
+                    self.conn_index.remove(&conn_id);
+                }
+
+                // Abort client's active non-upgrade transactions.
+                match &mut slot.active_tx {
+                    ActiveTx::None => {}
+                    ActiveTx::ReadOnly(map) => {
+                        let doomed: Vec<u64> = map
+                            .values()
+                            .filter(|tx| tx.client == client)
+                            .map(|tx| tx.transaction_id.0)
+                            .collect();
+                        for tx_id_raw in doomed {
+                            if let Some(tx) = map.remove(&tx_id_raw) {
+                                self.tx_index.remove(&tx.transaction_id);
+                            }
+                        }
+                        if map.is_empty() {
+                            if let Some(store) = slot.store.as_mut() {
+                                let _ = store.end_read();
+                            }
+                            slot.active_tx = ActiveTx::None;
+                        }
+                    }
+                    ActiveTx::Write(tx) if tx.client == client => {
+                        let tx_id = tx.transaction_id;
+                        if let Some(store) = slot.store.as_mut() {
+                            let _ = store.rollback_write();
+                        }
+                        slot.active_tx = ActiveTx::None;
+                        self.tx_index.remove(&tx_id);
+                    }
+                    ActiveTx::Write(_) => {}
+                }
+
+                // Drop client's queued transactions.
+                slot.pending_txs.retain(|tx| {
+                    if tx.client == client {
+                        self.tx_index.remove(&tx.transaction_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                // Remove client's open connections and clear any pending acks.
+                let doomed_conns: Vec<u64> = slot
+                    .open_connections
+                    .iter()
+                    .filter(|(_, conn)| conn.client == client)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for conn_id_raw in doomed_conns {
+                    slot.open_connections.remove(&conn_id_raw);
+                    self.conn_index.remove(&ConnectionId(conn_id_raw));
+                    if let Some(front) = slot.connection_queue.front_mut()
+                        && let ConnRequestPhase::WaitingForClose { pending_acks, .. } =
+                            &mut front.phase
+                    {
+                        pending_acks.remove(&ConnectionIdKey(conn_id_raw));
+                    }
+                }
+            }
+            if drop_new_db_file {
+                let _ = self.destroy_db_backing(&db_key);
+            }
+            scratch.clear();
+            self.pump_db(&db_key, &mut scratch);
+            for event in scratch.drain(..) {
+                if event.client != client {
+                    out.push(event);
+                }
+            }
+        }
+    }
+
+    fn pump_db(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) {
+        loop {
+            let mut progressed = false;
+
+            if self.advance_transactions(db_key, out) {
+                progressed = true;
+            }
+            if self.reap_closing_connections(db_key) {
+                progressed = true;
+            }
+            if self.advance_connection_queue(db_key, out) {
+                progressed = true;
+            }
+
+            if !progressed {
+                break;
+            }
+        }
+        self.finalize_if_idle(db_key);
+    }
+
+    fn advance_transactions(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+        let mut progressed = false;
+
+        // Abort queued transactions before starting them so they never hold a
+        // SQLite transaction unnecessarily.
+        if let Some(slot) = self.dbs.get_mut(db_key) {
+            let mut retained = VecDeque::with_capacity(slot.pending_txs.len());
+            while let Some(mut tx) = slot.pending_txs.pop_front() {
+                if let Some(err) = tx.abort_requested.take() {
+                    fail_queued_ops(&mut tx, IdbError::Abort, out);
+                    emit(
+                        out,
+                        tx.client,
+                        IdbEvent::TransactionAbort {
+                            transaction_id: tx.transaction_id,
+                            error: err,
+                        },
+                    );
+                    if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
+                        conn.tx_count = conn.tx_count.saturating_sub(1);
+                    }
+                    self.tx_index.remove(&tx.transaction_id);
+                    progressed = true;
+                } else {
+                    retained.push_back(tx);
+                }
+            }
+            slot.pending_txs = retained;
+        }
+
+        // Start waiting transactions in FIFO creation order, grouping contiguous
+        // `readonly` transactions behind one shared SQLite read snapshot.
+        loop {
+            let next_mode = self
+                .dbs
+                .get(db_key)
+                .and_then(|slot| {
+                    slot.pending_txs
+                        .front()
+                        .map(|tx| (tx.mode, &slot.active_tx))
+                })
+                .map(|(mode, active)| {
+                    (
+                        mode,
+                        match active {
+                            ActiveTx::None => 0_u8,
+                            ActiveTx::ReadOnly(_) => 1_u8,
+                            ActiveTx::Write(_) => 2_u8,
+                        },
+                    )
+                });
+            match next_mode {
+                Some((IdbTransactionMode::ReadOnly, 0)) => {
+                    let begin_res = self
+                        .dbs
+                        .get_mut(db_key)
+                        .and_then(|slot| slot.store.as_mut())
+                        .map(DatabaseStore::begin_read);
+                    match begin_res {
+                        Some(Ok(())) => {
+                            if let Some(slot) = self.dbs.get_mut(db_key)
+                                && let Some(tx) = slot.pending_txs.pop_front()
+                            {
+                                let mut map = BTreeMap::new();
+                                map.insert(tx.transaction_id.0, tx);
+                                slot.active_tx = ActiveTx::ReadOnly(map);
+                                progressed = true;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            self.handle_tx_begin_error(db_key, err, out);
+                            return true;
+                        }
+                        None => break,
+                    }
+                }
+                Some((IdbTransactionMode::ReadOnly, 1)) => {
+                    if let Some(slot) = self.dbs.get_mut(db_key)
+                        && let Some(tx) = slot.pending_txs.pop_front()
+                        && let ActiveTx::ReadOnly(map) = &mut slot.active_tx
+                    {
+                        map.insert(tx.transaction_id.0, tx);
+                        progressed = true;
+                    }
+                }
+                Some((IdbTransactionMode::ReadWrite, 0)) => {
+                    let begin_res = self
+                        .dbs
+                        .get_mut(db_key)
+                        .and_then(|slot| slot.store.as_mut())
+                        .map(DatabaseStore::begin_write);
+                    match begin_res {
+                        Some(Ok(())) => {
+                            if let Some(slot) = self.dbs.get_mut(db_key)
+                                && let Some(tx) = slot.pending_txs.pop_front()
+                            {
+                                slot.active_tx = ActiveTx::Write(Box::new(tx));
+                                progressed = true;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            self.handle_tx_begin_error(db_key, err, out);
+                            return true;
+                        }
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        // Execute queued operations and finish any active `readonly` or `write`
+        // transactions whose commit or abort was requested.
+        let active_kind = self.dbs.get(db_key).map(|slot| match slot.active_tx {
+            ActiveTx::None => 0_u8,
+            ActiveTx::ReadOnly(_) => 1_u8,
+            ActiveTx::Write(_) => 2_u8,
+        });
+        match active_kind {
+            Some(1) if self.drive_active_readonly(db_key, out) => {
+                progressed = true;
+            }
+            Some(2) if self.drive_active_write(db_key, out) => {
+                progressed = true;
+            }
+            _ => {}
+        }
+
+        progressed
+    }
+
+    fn drive_active_readonly(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+        let mut progressed = false;
+        let mut corrupt_msg: Option<String> = None;
+        let mut finished: Vec<(ConnectionId, TransactionId)> = Vec::new();
+        let mut end_snapshot = false;
+
+        if let Some(slot) = self.dbs.get_mut(db_key) {
+            let DbSlot {
+                store: Some(store),
+                active_tx: ActiveTx::ReadOnly(map),
+                ..
+            } = slot
+            else {
+                return false;
+            };
+            let ids: Vec<u64> = map.keys().copied().collect();
+            for tx_id_raw in ids {
+                let Some(tx) = map.get_mut(&tx_id_raw) else {
+                    continue;
+                };
+                if let Some(err) = tx.abort_requested.take() {
+                    fail_queued_ops(tx, IdbError::Abort, out);
+                    emit(
+                        out,
+                        tx.client,
+                        IdbEvent::TransactionAbort {
+                            transaction_id: tx.transaction_id,
+                            error: err,
+                        },
+                    );
+                    finished.push((tx.connection_id, tx.transaction_id));
+                    map.remove(&tx_id_raw);
+                    progressed = true;
+                    continue;
+                }
+                while let Some(queued) = tx.queued_ops.pop_front() {
+                    progressed = true;
+                    match authorize_op(tx.mode, &tx.scope, &queued.op)
+                        .map_err(StoreError::Idb)
+                        .and_then(|()| store.execute_op(queued.op, &mut tx.cursors))
+                    {
+                        Ok(result) => emit(
+                            out,
+                            tx.client,
+                            IdbEvent::OpResult {
+                                transaction_id: tx.transaction_id,
+                                request_id: queued.request_id,
+                                result: Ok(result),
+                            },
+                        ),
+                        Err(StoreError::Idb(err)) => emit(
+                            out,
+                            tx.client,
+                            IdbEvent::OpResult {
+                                transaction_id: tx.transaction_id,
+                                request_id: queued.request_id,
+                                result: Err(err),
+                            },
+                        ),
+                        Err(StoreError::Corrupt(msg)) => {
+                            corrupt_msg = Some(msg);
+                            break;
+                        }
+                    }
+                }
+                if corrupt_msg.is_some() {
+                    break;
+                }
+                if tx.commit_requested {
+                    emit(
+                        out,
+                        tx.client,
+                        IdbEvent::TransactionComplete {
+                            transaction_id: tx.transaction_id,
+                        },
+                    );
+                    finished.push((tx.connection_id, tx.transaction_id));
+                    map.remove(&tx_id_raw);
+                    progressed = true;
+                }
+            }
+            if corrupt_msg.is_none() && map.is_empty() {
+                end_snapshot = true;
+                if let Err(StoreError::Corrupt(msg)) = store.end_read() {
+                    corrupt_msg = Some(msg);
+                }
+            }
+            if corrupt_msg.is_none() {
+                for (conn_id, tx_id) in finished {
+                    if let Some(conn) = slot.open_connections.get_mut(&conn_id.0) {
+                        conn.tx_count = conn.tx_count.saturating_sub(1);
+                    }
+                    self.tx_index.remove(&tx_id);
+                }
+                if end_snapshot {
+                    slot.active_tx = ActiveTx::None;
+                }
+            }
+        }
+
+        if let Some(msg) = corrupt_msg {
+            self.handle_runtime_corruption(db_key, msg, out);
+            return true;
+        }
+        progressed
+    }
+
+    fn drive_active_write(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+        enum Finish {
+            Continue,
+            Commit,
+            Abort(IdbError),
+            Corrupt(String),
+        }
+
+        let mut progressed = false;
+        let finish = {
+            let Some(slot) = self.dbs.get_mut(db_key) else {
+                return false;
+            };
+            let DbSlot {
+                store: Some(store),
+                active_tx: ActiveTx::Write(tx),
+                ..
+            } = slot
+            else {
+                return false;
+            };
+            if let Some(err) = tx.abort_requested.take() {
+                Finish::Abort(err)
+            } else {
+                let mut outcome = Finish::Continue;
+                while let Some(queued) = tx.queued_ops.pop_front() {
+                    progressed = true;
+                    match authorize_op(tx.mode, &tx.scope, &queued.op)
+                        .map_err(StoreError::Idb)
+                        .and_then(|()| store.execute_op(queued.op, &mut tx.cursors))
+                    {
+                        Ok(result) => emit(
+                            out,
+                            tx.client,
+                            IdbEvent::OpResult {
+                                transaction_id: tx.transaction_id,
+                                request_id: queued.request_id,
+                                result: Ok(result),
+                            },
+                        ),
+                        Err(StoreError::Idb(err)) => emit(
+                            out,
+                            tx.client,
+                            IdbEvent::OpResult {
+                                transaction_id: tx.transaction_id,
+                                request_id: queued.request_id,
+                                result: Err(err),
+                            },
+                        ),
+                        Err(StoreError::Corrupt(msg)) => {
+                            outcome = Finish::Corrupt(msg);
+                            break;
+                        }
+                    }
+                }
+                if matches!(outcome, Finish::Continue) && tx.commit_requested {
+                    outcome = Finish::Commit;
+                }
+                outcome
+            }
+        };
+
+        match finish {
+            Finish::Continue => progressed,
+            Finish::Corrupt(msg) => {
+                self.handle_runtime_corruption(db_key, msg, out);
+                true
+            }
+            Finish::Commit => {
+                self.finish_write_commit(db_key, out);
+                true
+            }
+            Finish::Abort(err) => {
+                self.finish_write_abort(db_key, err, out);
+                true
+            }
+        }
+    }
+
+    fn finish_write_commit(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) {
+        let Some(slot) = self.dbs.get_mut(db_key) else {
+            return;
+        };
+        let ActiveTx::Write(tx) = std::mem::replace(&mut slot.active_tx, ActiveTx::None) else {
+            return;
+        };
+        let commit_res = slot.store.as_mut().map(DatabaseStore::commit_write);
+        match commit_res {
+            Some(Ok(())) => {}
+            Some(Err(StoreError::Corrupt(msg))) => {
+                slot.active_tx = ActiveTx::Write(tx);
+                self.handle_runtime_corruption(db_key, msg, out);
+                return;
+            }
+            Some(Err(StoreError::Idb(err))) => {
+                slot.active_tx = ActiveTx::Write(tx);
+                self.finish_write_abort(db_key, err, out);
+                return;
+            }
+            None => return,
+        }
+
+        let upgrade = slot
+            .active_upgrade
+            .take_if(|u| u.transaction_id == tx.transaction_id);
+        let final_meta = slot.store.as_ref().map(DatabaseStore::metadata);
+        let filename = slot.filename.clone();
+        self.tx_index.remove(&tx.transaction_id);
+        let mut close_pending = false;
+        if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
+            conn.tx_count = conn.tx_count.saturating_sub(1);
+            close_pending = conn.close_pending;
+        }
+
+        if let Some(upgrade) = upgrade {
+            let new_version = final_meta.as_ref().map_or(0, |meta| meta.version);
+            if self.dir.is_some()
+                && new_version > 0
+                && let Ok(Some(catalog)) = self.ensure_catalog()
+                && let Err(err) = catalog.upsert(
+                    &db_key.storage_key,
+                    &db_key.encoded_name,
+                    new_version,
+                    &filename,
+                )
+            {
+                tracing::warn!(error = %err.into_message(), "failed to update IndexedDB catalog after upgrade commit");
+            }
+            emit(
+                out,
+                tx.client,
+                IdbEvent::TransactionComplete {
+                    transaction_id: tx.transaction_id,
+                },
+            );
+            if close_pending {
+                if let Some(slot) = self.dbs.get_mut(db_key) {
+                    slot.open_connections.remove(&upgrade.connection_id.0);
+                }
+                self.conn_index.remove(&upgrade.connection_id);
+                emit(
+                    out,
+                    upgrade.client,
+                    IdbEvent::OpenError {
+                        request_id: upgrade.request_id,
+                        error: IdbError::Abort,
+                    },
+                );
+            } else if let Some(metadata) = final_meta {
+                emit(
+                    out,
+                    upgrade.client,
+                    IdbEvent::OpenSuccess {
+                        request_id: upgrade.request_id,
+                        connection_id: upgrade.connection_id,
+                        metadata,
+                    },
+                );
+            }
+        } else {
+            emit(
+                out,
+                tx.client,
+                IdbEvent::TransactionComplete {
+                    transaction_id: tx.transaction_id,
+                },
+            );
+        }
+    }
+
+    fn finish_write_abort(
+        &mut self,
+        db_key: &DbKey,
+        error: IdbError,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some(slot) = self.dbs.get_mut(db_key) else {
+            return;
+        };
+        let ActiveTx::Write(mut tx) = std::mem::replace(&mut slot.active_tx, ActiveTx::None) else {
+            return;
+        };
+        if let Some(store) = slot.store.as_mut()
+            && let Err(StoreError::Corrupt(msg)) = store.rollback_write()
+        {
+            slot.active_tx = ActiveTx::Write(tx);
+            self.handle_runtime_corruption(db_key, msg, out);
+            return;
+        }
+        fail_queued_ops(&mut tx, IdbError::Abort, out);
+        let upgrade = slot
+            .active_upgrade
+            .take_if(|u| u.transaction_id == tx.transaction_id);
+        self.tx_index.remove(&tx.transaction_id);
+        if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
+            conn.tx_count = conn.tx_count.saturating_sub(1);
+        }
+        emit(
+            out,
+            tx.client,
+            IdbEvent::TransactionAbort {
+                transaction_id: tx.transaction_id,
+                error,
+            },
+        );
+        if let Some(upgrade) = upgrade {
+            slot.open_connections.remove(&upgrade.connection_id.0);
+            self.conn_index.remove(&upgrade.connection_id);
+            if upgrade.old_version == 0 {
+                let _ = self.destroy_db_backing(db_key);
+            }
+            emit(
+                out,
+                upgrade.client,
+                IdbEvent::OpenError {
+                    request_id: upgrade.request_id,
+                    error: IdbError::Abort,
+                },
+            );
+        }
+    }
+
+    fn handle_tx_begin_error(
+        &mut self,
+        db_key: &DbKey,
+        err: StoreError,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        match err {
+            StoreError::Corrupt(msg) => self.handle_runtime_corruption(db_key, msg, out),
+            StoreError::Idb(idb_err) => {
+                if let Some(slot) = self.dbs.get_mut(db_key)
+                    && let Some(mut tx) = slot.pending_txs.pop_front()
+                {
+                    fail_queued_ops(&mut tx, IdbError::Abort, out);
+                    emit(
+                        out,
+                        tx.client,
+                        IdbEvent::TransactionAbort {
+                            transaction_id: tx.transaction_id,
+                            error: idb_err,
+                        },
+                    );
+                    if let Some(conn) = slot.open_connections.get_mut(&tx.connection_id.0) {
+                        conn.tx_count = conn.tx_count.saturating_sub(1);
+                    }
+                    self.tx_index.remove(&tx.transaction_id);
+                }
+            }
+        }
+    }
+
+    fn reap_closing_connections(&mut self, db_key: &DbKey) -> bool {
+        let Some(slot) = self.dbs.get_mut(db_key) else {
+            return false;
+        };
+        let done: Vec<u64> = slot
+            .open_connections
+            .iter()
+            .filter(|(_, conn)| conn.close_pending && conn.tx_count == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        if done.is_empty() {
+            return false;
+        }
+        for id_raw in done {
+            slot.open_connections.remove(&id_raw);
+            self.conn_index.remove(&ConnectionId(id_raw));
+            if let Some(front) = slot.connection_queue.front_mut()
+                && let ConnRequestPhase::WaitingForClose { pending_acks, .. } = &mut front.phase
+            {
+                pending_acks.remove(&ConnectionIdKey(id_raw));
+            }
+        }
+        true
+    }
+
+    fn advance_connection_queue(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent>) -> bool {
+        let is_upgrade_active = self
+            .dbs
+            .get(db_key)
+            .is_none_or(|slot| slot.active_upgrade.is_some() || slot.connection_queue.is_empty());
+        if is_upgrade_active {
+            return false;
+        }
+
+        let is_queued = self.dbs.get(db_key).is_some_and(|slot| {
+            matches!(
+                slot.connection_queue.front().map(|r| &r.phase),
+                Some(ConnRequestPhase::Queued)
+            )
+        });
+        if is_queued {
+            let is_delete = self.dbs.get(db_key).is_some_and(|slot| {
+                matches!(
+                    slot.connection_queue.front().map(|r| &r.kind),
+                    Some(ConnRequestKind::Delete)
+                )
+            });
+            let load_name = self
+                .dbs
+                .get(db_key)
+                .and_then(|slot| slot.connection_queue.front().map(|r| r.name.clone()));
+            let Some(name) = load_name else {
+                return false;
+            };
+            if let Err(err) = self.ensure_store_loaded(db_key, &name) {
+                if let Some(slot) = self.dbs.get_mut(db_key)
+                    && let Some(req) = slot.connection_queue.pop_front()
+                {
+                    let event = if is_delete {
+                        IdbEvent::DeleteError {
+                            request_id: req.request_id,
+                            error: err,
+                        }
+                    } else {
+                        IdbEvent::OpenError {
+                            request_id: req.request_id,
+                            error: err,
+                        }
+                    };
+                    emit(out, req.client, event);
+                }
+                return true;
+            }
+        }
+
+        enum QueueAction {
+            Idle,
+            Progressed,
+            DirectOpen(ConnRequest),
+            StartUpgrade {
+                req: ConnRequest,
+                old_version: u64,
+                target_version: u64,
+            },
+            DeleteNow {
+                req: ConnRequest,
+                old_version: u64,
+            },
+        }
+
+        let action = {
+            let Some(slot) = self.dbs.get_mut(db_key) else {
+                return false;
+            };
+            let current = slot
+                .store
+                .as_ref()
+                .map_or(0, DatabaseStore::committed_version);
+            let open_empty = slot.open_connections.is_empty();
+            let Some(front) = slot.connection_queue.front() else {
+                return false;
+            };
+            match (&front.kind, &front.phase) {
+                (ConnRequestKind::Open { version }, ConnRequestPhase::Queued) => {
+                    let requested = *version;
+                    if current > 0 {
+                        match requested {
+                            Some(v) if v < current => {
+                                if let Some(req) = slot.connection_queue.pop_front() {
+                                    emit(
+                                        out,
+                                        req.client,
+                                        IdbEvent::OpenError {
+                                            request_id: req.request_id,
+                                            error: IdbError::Version,
+                                        },
+                                    );
+                                }
+                                QueueAction::Progressed
+                            }
+                            None => slot
+                                .connection_queue
+                                .pop_front()
+                                .map_or(QueueAction::Idle, QueueAction::DirectOpen),
+                            Some(v) if v == current => slot
+                                .connection_queue
+                                .pop_front()
+                                .map_or(QueueAction::Idle, QueueAction::DirectOpen),
+                            Some(target) => {
+                                let req_id = front.request_id;
+                                let pending_acks = dispatch_version_change(
+                                    &slot.open_connections,
+                                    req_id,
+                                    current,
+                                    Some(target),
+                                    out,
+                                );
+                                if let Some(front_mut) = slot.connection_queue.front_mut() {
+                                    front_mut.phase = ConnRequestPhase::WaitingForClose {
+                                        old_version: current,
+                                        new_version: Some(target),
+                                        pending_acks,
+                                        blocked_sent: false,
+                                    };
+                                }
+                                QueueAction::Progressed
+                            }
+                        }
+                    } else {
+                        let target = requested.unwrap_or(1);
+                        let req_id = front.request_id;
+                        let pending_acks = dispatch_version_change(
+                            &slot.open_connections,
+                            req_id,
+                            0,
+                            Some(target),
+                            out,
+                        );
+                        if let Some(front_mut) = slot.connection_queue.front_mut() {
+                            front_mut.phase = ConnRequestPhase::WaitingForClose {
+                                old_version: 0,
+                                new_version: Some(target),
+                                pending_acks,
+                                blocked_sent: false,
+                            };
+                        }
+                        QueueAction::Progressed
+                    }
+                }
+                (ConnRequestKind::Delete, ConnRequestPhase::Queued) => {
+                    if current == 0 && open_empty {
+                        slot.connection_queue
+                            .pop_front()
+                            .map_or(QueueAction::Idle, |req| QueueAction::DeleteNow {
+                                req,
+                                old_version: 0,
+                            })
+                    } else {
+                        let req_id = front.request_id;
+                        let pending_acks = dispatch_version_change(
+                            &slot.open_connections,
+                            req_id,
+                            current,
+                            None,
+                            out,
+                        );
+                        if let Some(front_mut) = slot.connection_queue.front_mut() {
+                            front_mut.phase = ConnRequestPhase::WaitingForClose {
+                                old_version: current,
+                                new_version: None,
+                                pending_acks,
+                                blocked_sent: false,
+                            };
+                        }
+                        QueueAction::Progressed
+                    }
+                }
+                (
+                    ConnRequestKind::Open { .. },
+                    ConnRequestPhase::WaitingForClose {
+                        old_version,
+                        new_version,
+                        pending_acks,
+                        blocked_sent,
+                    },
+                ) => {
+                    let old_v = *old_version;
+                    let target_v = new_version.unwrap_or(1);
+                    if open_empty {
+                        slot.connection_queue
+                            .pop_front()
+                            .map_or(QueueAction::Idle, |req| QueueAction::StartUpgrade {
+                                req,
+                                old_version: old_v,
+                                target_version: target_v,
+                            })
+                    } else if pending_acks.is_empty() && !*blocked_sent {
+                        let client = front.client;
+                        let request_id = front.request_id;
+                        if let Some(front_mut) = slot.connection_queue.front_mut()
+                            && let ConnRequestPhase::WaitingForClose { blocked_sent, .. } =
+                                &mut front_mut.phase
+                        {
+                            *blocked_sent = true;
+                        }
+                        emit(
+                            out,
+                            client,
+                            IdbEvent::Blocked {
+                                request_id,
+                                old_version: old_v,
+                                new_version: Some(target_v),
+                            },
+                        );
+                        QueueAction::Progressed
+                    } else {
+                        QueueAction::Idle
+                    }
+                }
+                (
+                    ConnRequestKind::Delete,
+                    ConnRequestPhase::WaitingForClose {
+                        old_version,
+                        pending_acks,
+                        blocked_sent,
+                        ..
+                    },
+                ) => {
+                    let old_v = *old_version;
+                    if open_empty {
+                        slot.connection_queue
+                            .pop_front()
+                            .map_or(QueueAction::Idle, |req| QueueAction::DeleteNow {
+                                req,
+                                old_version: old_v,
+                            })
+                    } else if pending_acks.is_empty() && !*blocked_sent {
+                        let client = front.client;
+                        let request_id = front.request_id;
+                        if let Some(front_mut) = slot.connection_queue.front_mut()
+                            && let ConnRequestPhase::WaitingForClose { blocked_sent, .. } =
+                                &mut front_mut.phase
+                        {
+                            *blocked_sent = true;
+                        }
+                        emit(
+                            out,
+                            client,
+                            IdbEvent::Blocked {
+                                request_id,
+                                old_version: old_v,
+                                new_version: None,
+                            },
+                        );
+                        QueueAction::Progressed
+                    } else {
+                        QueueAction::Idle
+                    }
+                }
+            }
+        };
+
+        match action {
+            QueueAction::Idle => false,
+            QueueAction::Progressed => true,
+            QueueAction::DirectOpen(req) => {
+                self.complete_direct_open(db_key, req, out);
+                true
+            }
+            QueueAction::StartUpgrade {
+                req,
+                old_version,
+                target_version,
+            } => {
+                self.start_upgrade(db_key, req, old_version, target_version, out);
+                true
+            }
+            QueueAction::DeleteNow { req, old_version } => {
+                match self.destroy_db_backing(db_key) {
+                    Ok(()) => emit(
+                        out,
+                        req.client,
+                        IdbEvent::DeleteSuccess {
+                            request_id: req.request_id,
+                            old_version,
+                        },
+                    ),
+                    Err(error) => emit(
+                        out,
+                        req.client,
+                        IdbEvent::DeleteError {
+                            request_id: req.request_id,
+                            error,
+                        },
+                    ),
+                }
+                true
+            }
+        }
+    }
+
+    fn complete_direct_open(
+        &mut self,
+        db_key: &DbKey,
+        req: ConnRequest,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let Some(conn_id) = self.alloc_conn_id() else {
+            emit(
+                out,
+                req.client,
+                IdbEvent::OpenError {
+                    request_id: req.request_id,
+                    error: IdbError::Unknown("connection id overflow".to_owned()),
+                },
+            );
+            return;
+        };
+        let Some(slot) = self.dbs.get_mut(db_key) else {
+            return;
+        };
+        let Some(metadata) = slot.store.as_ref().map(DatabaseStore::metadata) else {
+            return;
+        };
+        slot.open_connections.insert(
+            conn_id.0,
+            ConnectionState {
+                client: req.client,
+                close_pending: false,
+                tx_count: 0,
+            },
+        );
+        self.conn_index
+            .insert(conn_id, (req.client, db_key.clone()));
+        emit(
+            out,
+            req.client,
+            IdbEvent::OpenSuccess {
+                request_id: req.request_id,
+                connection_id: conn_id,
+                metadata,
+            },
+        );
+    }
+
+    fn start_upgrade(
+        &mut self,
+        db_key: &DbKey,
+        req: ConnRequest,
+        old_version: u64,
+        target_version: u64,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        let (Some(conn_id), Some(tx_id)) = (self.alloc_conn_id(), self.alloc_upgrade_tx_id())
+        else {
+            emit(
+                out,
+                req.client,
+                IdbEvent::OpenError {
+                    request_id: req.request_id,
+                    error: IdbError::Unknown("id counter overflow".to_owned()),
+                },
+            );
+            return;
+        };
+        let Some(slot) = self.dbs.get_mut(db_key) else {
+            return;
+        };
+        let Some(store) = slot.store.as_mut() else {
+            return;
+        };
+        if let Err(err) = store.begin_write().and_then(|()| {
+            if let Err(set_err) = store.set_version(target_version) {
+                let _ = store.rollback_write();
+                return Err(set_err);
+            }
+            Ok(())
+        }) {
+            match err {
+                StoreError::Corrupt(msg) => {
+                    emit(
+                        out,
+                        req.client,
+                        IdbEvent::OpenError {
+                            request_id: req.request_id,
+                            error: IdbError::Unknown(msg.clone()),
+                        },
+                    );
+                    self.handle_runtime_corruption(db_key, msg, out);
+                }
+                StoreError::Idb(error) => {
+                    if old_version == 0 {
+                        let _ = self.destroy_db_backing(db_key);
+                    }
+                    emit(
+                        out,
+                        req.client,
+                        IdbEvent::OpenError {
+                            request_id: req.request_id,
+                            error,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        let metadata = store.metadata();
+        slot.open_connections.insert(
+            conn_id.0,
+            ConnectionState {
+                client: req.client,
+                close_pending: false,
+                tx_count: 1,
+            },
+        );
+        slot.active_upgrade = Some(ActiveUpgrade {
+            client: req.client,
+            request_id: req.request_id,
+            connection_id: conn_id,
+            transaction_id: tx_id,
+            old_version,
+        });
+        slot.active_tx = ActiveTx::Write(Box::new(TxState {
+            client: req.client,
+            connection_id: conn_id,
+            transaction_id: tx_id,
+            mode: IdbTransactionMode::VersionChange,
+            scope: BTreeSet::new(),
+            queued_ops: VecDeque::new(),
+            cursors: HashMap::new(),
+            commit_requested: false,
+            abort_requested: None,
+        }));
+        self.conn_index
+            .insert(conn_id, (req.client, db_key.clone()));
+        self.tx_index.insert(tx_id, (req.client, db_key.clone()));
+        emit(
+            out,
+            req.client,
+            IdbEvent::UpgradeNeeded {
+                request_id: req.request_id,
+                connection_id: conn_id,
+                transaction_id: tx_id,
+                old_version,
+                new_version: target_version,
+                metadata,
+            },
+        );
+    }
+
+    fn ensure_catalog(&mut self) -> Result<Option<&mut Catalog>, IdbError> {
+        let Some(dir) = &self.dir else {
+            return Ok(None);
+        };
+        if self.catalog.is_none() {
+            let catalog = Catalog::open(dir).map_err(|err| {
+                let msg = err.into_message();
+                tracing::warn!(%msg, "failed to open IndexedDB catalog");
+                IdbError::Unknown(msg)
+            })?;
+            self.catalog = Some(catalog);
+        }
+        Ok(self.catalog.as_mut())
+    }
+
+    fn ensure_store_loaded(&mut self, db_key: &DbKey, name: &IdbString) -> Result<(), IdbError> {
+        if self
+            .dbs
+            .get(db_key)
+            .is_some_and(|slot| slot.store.is_some())
+        {
+            let tick = self.bump_tick();
+            if let Some(slot) = self.dbs.get_mut(db_key) {
+                slot.last_used = tick;
+            }
+            return Ok(());
+        }
+        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+        if self.dir.is_some() {
+            let _ = self.ensure_catalog()?;
+        }
+        let dir_ref = self.dir.as_deref();
+        let store =
+            DatabaseStore::open(dir_ref, &filename, &db_key.storage_key, name).map_err(|err| {
+                match err {
+                    OpenStoreError::NewerSchema(msg) | OpenStoreError::Failed(msg) => {
+                        tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
+                        IdbError::Unknown(msg)
+                    }
+                }
+            })?;
+        let committed = store.committed_version();
+        if self.dir.is_some()
+            && let Some(catalog) = self.catalog.as_mut()
+        {
+            if committed == 0 {
+                // Clear any stale catalog row left behind when `sql::Database::open`
+                // moved a corrupt backing file aside to `*.corrupt`.
+                let _ = catalog.remove(&db_key.storage_key, &db_key.encoded_name);
+            } else {
+                // Each database file's `db_meta` is the source of truth; reconcile
+                // if a prior crash landed between upgrade commit and catalog upsert.
+                let _ = catalog.upsert(
+                    &db_key.storage_key,
+                    &db_key.encoded_name,
+                    committed,
+                    &filename,
+                );
+            }
+        }
+        let tick = self.bump_tick();
+        if let Some(slot) = self.dbs.get_mut(db_key) {
+            slot.store = Some(store);
+            slot.last_used = tick;
+        }
+        self.evict_idle_file_dbs();
+        Ok(())
+    }
+
+    fn destroy_db_backing(&mut self, db_key: &DbKey) -> Result<(), IdbError> {
+        let filename = self
+            .dbs
+            .get_mut(db_key)
+            .map(|slot| {
+                // Drop the SQLite connection first so Windows releases the handle.
+                slot.store = None;
+                slot.filename.clone()
+            })
+            .unwrap_or_else(|| filename_for(&db_key.storage_key, &db_key.encoded_name));
+        if let Some(dir) = self.dir.clone() {
+            remove_db_files(&dir, &filename)
+                .map_err(|err| IdbError::Unknown(format!("{filename}: {err}")))?;
+            if let Ok(Some(catalog)) = self.ensure_catalog() {
+                catalog
+                    .remove(&db_key.storage_key, &db_key.encoded_name)
+                    .map_err(|err| IdbError::Unknown(err.into_message()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_runtime_corruption(
+        &mut self,
+        db_key: &DbKey,
+        reason: String,
+        out: &mut Vec<TargetedEvent>,
+    ) {
+        tracing::warn!(storage_key = %db_key.storage_key, %reason, "IndexedDB database corrupt at runtime: aborting and razing");
+        let err = IdbError::Unknown(reason);
+        if let Some(mut slot) = self.dbs.remove(db_key) {
+            match std::mem::replace(&mut slot.active_tx, ActiveTx::None) {
+                ActiveTx::None => {}
+                ActiveTx::ReadOnly(map) => {
+                    for (_, mut tx) in map {
+                        fail_queued_ops(&mut tx, err.clone(), out);
+                        emit(
+                            out,
+                            tx.client,
+                            IdbEvent::TransactionAbort {
+                                transaction_id: tx.transaction_id,
+                                error: err.clone(),
+                            },
+                        );
+                        self.tx_index.remove(&tx.transaction_id);
+                    }
+                }
+                ActiveTx::Write(mut tx) => {
+                    fail_queued_ops(&mut tx, err.clone(), out);
+                    emit(
+                        out,
+                        tx.client,
+                        IdbEvent::TransactionAbort {
+                            transaction_id: tx.transaction_id,
+                            error: err.clone(),
+                        },
+                    );
+                    self.tx_index.remove(&tx.transaction_id);
+                }
+            }
+            while let Some(mut tx) = slot.pending_txs.pop_front() {
+                fail_queued_ops(&mut tx, err.clone(), out);
+                emit(
+                    out,
+                    tx.client,
+                    IdbEvent::TransactionAbort {
+                        transaction_id: tx.transaction_id,
+                        error: err.clone(),
+                    },
+                );
+                self.tx_index.remove(&tx.transaction_id);
+            }
+            if let Some(upgrade) = slot.active_upgrade.take() {
+                emit(
+                    out,
+                    upgrade.client,
+                    IdbEvent::OpenError {
+                        request_id: upgrade.request_id,
+                        error: err.clone(),
+                    },
+                );
+            }
+            for (conn_id_raw, conn) in slot.open_connections {
+                let connection_id = ConnectionId(conn_id_raw);
+                self.conn_index.remove(&connection_id);
+                emit(
+                    out,
+                    conn.client,
+                    IdbEvent::ConnectionClosed { connection_id },
+                );
+            }
+            while let Some(req) = slot.connection_queue.pop_front() {
+                let event = match req.kind {
+                    ConnRequestKind::Open { .. } => IdbEvent::OpenError {
+                        request_id: req.request_id,
+                        error: err.clone(),
+                    },
+                    ConnRequestKind::Delete => IdbEvent::DeleteError {
+                        request_id: req.request_id,
+                        error: err.clone(),
+                    },
+                };
+                emit(out, req.client, event);
+            }
+            if let Some(mut store) = slot.store.take() {
+                store.raze();
+                drop(store);
+            }
+            if let Some(dir) = &self.dir {
+                let _ = remove_db_files(dir, &slot.filename);
+            }
+        }
+        if let Some(catalog) = self.catalog.as_mut() {
+            let _ = catalog.remove(&db_key.storage_key, &db_key.encoded_name);
+        }
+    }
+
+    fn finalize_if_idle(&mut self, db_key: &DbKey) {
+        let tick = self.bump_tick();
+        let remove = match self.dbs.get_mut(db_key) {
+            None => return,
+            Some(slot) if !slot.is_idle() => return,
+            Some(slot) => {
+                slot.last_used = tick;
+                slot.store
+                    .as_ref()
+                    .is_none_or(|store| store.committed_version() == 0)
+            }
+        };
+        if remove {
+            self.dbs.remove(db_key);
+        } else if self.dir.is_some() {
+            self.evict_idle_file_dbs();
+        }
+    }
+
+    fn evict_idle_file_dbs(&mut self) {
+        if self.dir.is_none() {
+            return;
+        }
+        loop {
+            let mut idle_count = 0_usize;
+            let mut oldest: Option<(u64, DbKey)> = None;
+            for (key, slot) in &self.dbs {
+                if slot.store.is_some() && slot.is_idle() {
+                    idle_count = idle_count.saturating_add(1);
+                    if oldest
+                        .as_ref()
+                        .is_none_or(|(tick, _)| slot.last_used < *tick)
+                    {
+                        oldest = Some((slot.last_used, key.clone()));
+                    }
+                }
+            }
+            if idle_count <= self.max_idle_dbs {
+                break;
+            }
+            let Some((_, victim)) = oldest else {
+                break;
+            };
+            self.dbs.remove(&victim);
+        }
+    }
+
+    fn alloc_conn_id(&mut self) -> Option<ConnectionId> {
+        let id = self.next_conn_id;
+        self.next_conn_id = id.checked_add(1)?;
+        Some(ConnectionId(id))
+    }
+
+    fn alloc_upgrade_tx_id(&mut self) -> Option<TransactionId> {
+        let id = self.next_upgrade_tx_id;
+        self.next_upgrade_tx_id = id.checked_add(1)?;
+        Some(TransactionId(id))
+    }
+
+    fn bump_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.saturating_add(1);
+        self.lru_tick
+    }
+}
+
+fn dispatch_version_change(
+    open_connections: &BTreeMap<u64, ConnectionState>,
+    request_id: RequestId,
+    old_version: u64,
+    new_version: Option<u64>,
+    out: &mut Vec<TargetedEvent>,
+) -> BTreeSet<ConnectionIdKey> {
+    let mut pending_acks = BTreeSet::new();
+    for (&conn_id_raw, conn) in open_connections {
+        if !conn.close_pending {
+            pending_acks.insert(ConnectionIdKey(conn_id_raw));
+            emit(
+                out,
+                conn.client,
+                IdbEvent::VersionChange {
+                    connection_id: ConnectionId(conn_id_raw),
+                    request_id,
+                    old_version,
+                    new_version,
+                },
+            );
+        }
+    }
+    pending_acks
+}
+
+fn find_tx_mut(slot: &mut DbSlot, transaction_id: TransactionId) -> Option<&mut TxState> {
+    match &mut slot.active_tx {
+        ActiveTx::None => {}
+        ActiveTx::ReadOnly(map) => {
+            if let Some(tx) = map.get_mut(&transaction_id.0) {
+                return Some(tx);
+            }
+        }
+        ActiveTx::Write(tx) => {
+            if tx.transaction_id == transaction_id {
+                return Some(tx);
+            }
+        }
+    }
+    slot.pending_txs
+        .iter_mut()
+        .find(|tx| tx.transaction_id == transaction_id)
+}
+
+fn fail_queued_ops(tx: &mut TxState, error: IdbError, out: &mut Vec<TargetedEvent>) {
+    while let Some(queued) = tx.queued_ops.pop_front() {
+        emit(
+            out,
+            tx.client,
+            IdbEvent::OpResult {
+                transaction_id: tx.transaction_id,
+                request_id: queued.request_id,
+                result: Err(error.clone()),
+            },
+        );
+    }
+}
+
+fn authorize_op(
+    mode: IdbTransactionMode,
+    scope: &BTreeSet<i64>,
+    op: &TxOp,
+) -> Result<(), IdbError> {
+    let is_schema = matches!(
+        op,
+        TxOp::CreateObjectStore { .. }
+            | TxOp::DeleteObjectStore { .. }
+            | TxOp::RenameObjectStore { .. }
+            | TxOp::CreateIndex { .. }
+            | TxOp::PopulateIndex { .. }
+            | TxOp::DeleteIndex { .. }
+            | TxOp::RenameIndex { .. }
+    );
+    if is_schema && !matches!(mode, IdbTransactionMode::VersionChange) {
+        return Err(IdbError::InvalidState);
+    }
+    let is_write = is_schema
+        || matches!(
+            op,
+            TxOp::Put { .. }
+                | TxOp::Delete { .. }
+                | TxOp::Clear { .. }
+                | TxOp::CursorUpdate { .. }
+                | TxOp::CursorDelete { .. }
+        );
+    if is_write && matches!(mode, IdbTransactionMode::ReadOnly) {
+        return Err(IdbError::ReadOnly);
+    }
+    if !matches!(mode, IdbTransactionMode::VersionChange)
+        && let Some(store_id) = op_store_id(op)
+        && !scope.contains(&store_id)
+    {
+        return Err(IdbError::NotFound);
+    }
+    Ok(())
+}
+
+fn op_store_id(op: &TxOp) -> Option<i64> {
+    match op {
+        TxOp::CreateObjectStore { .. }
+        | TxOp::CursorAdvance { .. }
+        | TxOp::CursorContinue { .. }
+        | TxOp::CursorUpdate { .. }
+        | TxOp::CursorDelete { .. } => None,
+        TxOp::DeleteObjectStore { store_id }
+        | TxOp::RenameObjectStore { store_id, .. }
+        | TxOp::CreateIndex { store_id, .. }
+        | TxOp::PopulateIndex { store_id, .. }
+        | TxOp::DeleteIndex { store_id, .. }
+        | TxOp::RenameIndex { store_id, .. }
+        | TxOp::Put { store_id, .. }
+        | TxOp::Delete { store_id, .. }
+        | TxOp::Clear { store_id }
+        | TxOp::ScanStoreRecords { store_id } => Some(*store_id),
+        TxOp::Get { source, .. }
+        | TxOp::GetKey { source, .. }
+        | TxOp::GetAll { source, .. }
+        | TxOp::GetAllKeys { source, .. }
+        | TxOp::Count { source, .. }
+        | TxOp::OpenCursor { source, .. } => Some(match source {
+            QuerySource::ObjectStore { store_id } | QuerySource::Index { store_id, .. } => {
+                *store_id
+            }
+        }),
+    }
+}
+
+fn make_db_key(storage_key: String, name: &IdbString) -> DbKey {
+    DbKey {
+        storage_key,
+        encoded_name: name.encode_sortable(),
+    }
+}
+
+fn emit(out: &mut Vec<TargetedEvent>, client: ClientId, event: IdbEvent) {
+    out.push(TargetedEvent { client, event });
+}

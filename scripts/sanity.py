@@ -276,7 +276,7 @@ RENDERER_SIDE = {
 # What they must not depend on: the browser's side.
 # `ui` too: the renderer draws its own way (Blink), not with the browser's UI
 # framework.
-BROWSER_SIDE = {"browser", "net", "viz", "viz_platform", "shell", "ui"}
+BROWSER_SIDE = {"browser", "indexed_db", "net", "viz", "viz_platform", "shell", "ui"}
 # What their code must not name: Viz's whole queue (the renderer gets a
 # `CompositorFrameSinkSender`, bound to its sink), and Viz's context lost
 # observers (the browser tells the renderer, with `CompositorMsg::ContextLost`).
@@ -331,6 +331,24 @@ PROTOCOL_BYTES_ALLOWED = {
             "a `<meta>`'s attributes as the prescan reads them: a function's, not a message's",
         "fn attribute(bytes: &[u8], i: &mut usize) -> Option<(Vec<u8>, Vec<u8>)> {":
             "the prescan's \"get an attribute\": a function's, not a message's",
+    },
+    "crates/protocol/src/indexed_db.rs": {
+        "pub fn encode_sortable(&self) -> Vec<u8> {":
+            "local UTF-16 sortable SQLite blob encoder, not an IPC message field (`EncodedIdbKey` uses `BigBuffer`)",
+        "pub fn encode_sortable_into(&self, out: &mut Vec<u8>) {":
+            "local encoder scratch buffer, not an IPC message field",
+        "Binary(Vec<u8>),":
+            "decoded in-memory `IdbKey` (not `Serialize`); wire keys travel as `EncodedIdbKey(BigBuffer)`",
+        "pub fn encode_blob(&self) -> Result<Vec<u8>, KeyError> {":
+            "local SQLite metadata `keyPath` blob encoder, not an IPC message field",
+        "fn encode_f64(value: f64, out: &mut Vec<u8>) {":
+            "local encoder scratch buffer, not an IPC message field",
+        "fn encode_utf16_units(units: &[u16], out: &mut Vec<u8>) {":
+            "local encoder scratch buffer, not an IPC message field",
+        "fn encode_binary(bytes: &[u8], out: &mut Vec<u8>) {":
+            "local encoder scratch buffer, not an IPC message field",
+        "fn read_encoded_binary(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, KeyError> {":
+            "local decoder helper returning decoded `IdbKey::Binary`, not an IPC message field",
     },
 }
 

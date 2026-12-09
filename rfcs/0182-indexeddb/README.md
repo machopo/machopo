@@ -1,7 +1,7 @@
 # RFC 0182：IndexedDB 核心
 
 - 開始日期：2026-12-09
-- 狀態：🚧 已排程：2026-12-09
+- 狀態：🚧 進行中（第 1 段，branch `0182`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -57,14 +57,17 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 
 ## 詳細設計
 
-### 1. 第 1 段：`protocol` 共用鍵值層與 `indexed_db` SQLite 儲存引擎（細部設計於開工前定案）
+### 1. 第 1 段：`protocol` 共用鍵值層與 `indexed_db` SQLite 儲存引擎（決定 `1-1A`、`1-2A`、`1-3A`、`1-4A`）
 
-- 於 `protocol` 新增 `indexed_db` 模組：`IdbKey`、`encode_key`／`decode_key`（IEEE 754 `f64` 總序、`date`、UTF-16 code unit 序 `string`、`binary`、巢狀 `array` 與遞迴深度上限）、`IdbKeyRange`（lower/upper/open 邊界驗證與 `contains`）、`keyPath` 解析與 WebIDL 識別字驗證。
-- 新建 workspace crate `indexed_db`（開啟 `unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable` lints，加入 `scripts/sanity.py` 的 `BROWSER_SIDE`）：
-  - SQLite schema 與 `Catalog` 設計（object stores、records、index entries、`autoIncrement` key generator、per-database `user_version`）。
-  - 單一 DB 的連線生命週期、`open`／`deleteDatabase` 佇列、`versionchange`／`blocked` 通知與強制關連（renderer 斷線）。
-  - 交易排程與 SQLite transaction 對應（`readonly`、`readwrite`、`versionchange` 與 abort rollback 回復 schema 與資料）。
-  - `IndexedDbContext` 背景執行緒、閒置檔案連線 LRU 與 `closed_by` deadline shutdown。
+- 於 `crates/protocol/src/indexed_db.rs` 新增純資料與保序編解碼模組（零 closure／`serde(skip)`，啟用無 panic clippy lints）：
+  - `IdbString(Vec<u16>)`：保留 lone surrogate 與內嵌 `\0`，採 UTF-16 code unit 序，提供無終止符保序編碼（`U+0000..=U+00FD` → 單 byte `0x01..=0xFE`；`U+00FE..=U+FFFF` → 3 bytes `[0xFF, hi, lo]`）。
+  - `IdbKey` 與 `EncodedIdbKey`：type tag `0x00` 陣列結尾、`0x10` `Number`（拒 `NaN`，`-0.0 → +0.0`，IEEE 754 `f64` 符號翻轉 big-endian 8 bytes）、`0x20` `Date`（僅收 finite，同 `f64` 編碼）、`0x30` `String`（共用 `IdbString` 編碼後補 `0x00`）、`0x40` `Binary`（`0x00` 跳脫為 `0x00 0x01`，`0x00 0x00` 結尾）、`0x50` `Array`（元素接續後補 `0x00`）。陣列深度上限 `MAX_KEY_DEPTH = 2000`（對齊 Blink），encode／decode／`validate`／比較／`Drop` 皆採顯式迴圈避免爆 stack；解碼器嚴格拒絕非規範編碼、負零位元組、截斷與尾端多餘位元組。
+  - `IdbKeyRange`（`unbounded`/`only`/`lower_bound`/`upper_bound`/`bound`/`validate`/`contains`）、`IdbKeyPath`（單字串／非空字串陣列語法驗證與二進位編碼）、`IdbTransactionMode`、`IdbCursorDirection` 與資料庫／store／index metadata 結構。
+- 新建 workspace crate `crates/indexed_db`（開啟 `unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable` lints，加入 `scripts/sanity.py` 的 `BROWSER_SIDE`）：
+  - **SQLite schema**（每庫 `PRAGMA user_version = 1`，固定 5 張表）：`db_meta`（單列 `id = 1`，含 `storage_key TEXT`、`name BLOB`、`version`、`next_store_id`、`next_index_id`）、`object_stores`（含 `next_key`，初始 `1`、耗盡哨兵 `2^53 + 1`）、`indexes`、`records(row_id INTEGER PRIMARY KEY, store_id, key, value, UNIQUE(store_id, key))`、`index_entries(index_id, store_id, is_unique, index_key, primary_key, record_row_id, PRIMARY KEY(index_id, index_key, primary_key)) WITHOUT ROWID` 搭配 partial unique index（`WHERE is_unique = 1`）與反向索引 `index_entries_by_record(record_row_id)`。單筆寫入／schema 變更／索引回填包在 SQLite `SAVEPOINT` 內，失敗時精確回滾該筆記錄、索引與 `next_key`。
+  - **Catalog 與復原**：磁碟 profile 於 `<profile>/IndexedDB/` 以 `db-<sha256>.sqlite`（長度前綴 `(storage_key, encoded_db_name)`）扁平存放，每檔 `db_meta` 為唯一真相來源；`Catalog` SQLite（`databases(storage_key, name, version, filename) WITHOUT ROWID`）作為 `databases()` 快速索引，啟動時若為空且目錄已有 `db-*.sqlite` 則掃描自動重建。opaque `StorageKey`（`serialize() == None`）拒擲 `Security`；重用 `sql::Database` `.corrupt` 隔離與 `raze()`，`sql::Error::Newer` 絕不覆寫或刪檔而直接回 `Unknown`。
+  - **連線佇列與交易排程**：每 DB 維護單一 FIFO `connection_queue`；升級或刪庫只對 `close_pending == false` 既有連線送 `VersionChange`，等全部 `ack_version_change`（或關連／`forget_renderer`）後若仍有未關閉連線則發一次 `Blocked`，全關後才啟動 `versionchange`（`old_version == 0` 且 abort 時刪檔）或刪庫（先 drop 句柄再刪檔與 `-journal`）。交易於 `begin_transaction` 建立當下按 FIFO 入列（保留 `scope`）；前段無寫入交易阻擋時連續 `readonly` 並行共享單一 SQLite `BEGIN DEFERRED` snapshot（`active_readonly_count`）；`readwrite`／`versionchange` 獨佔 `BEGIN IMMEDIATE`。
+  - **CRUD／索引／游標引擎與背景服務**：提供完整 `create_object_store`/`delete_object_store`/`rename_object_store`、`create_index`（含既有記錄回填輸入）／`delete_index`/`rename_index`、`put`/`add`（含 `autoIncrement` 產生與外來數值鍵推進）／`delete`/`clear`/`get`/`get_key`/`get_all`/`get_all_keys`/`count`/`scan_store_records`（供第 4 段 renderer 索引回填讀取）、以及四方向游標（`open_cursor`/`advance`/`continue_to`/`update`/`delete`，交易結束自動釋放）；`IndexedDbContext` 封裝單一背景執行緒、預設上限 `64` 的磁碟閒置連線 LRU（絕不淘汰 in-memory DB）、`forget_renderer` 與 `closed_by` deadline shutdown。
 
 ### 2. 第 2 段：IPC、連線與交易生命週期（細部設計於開工前定案）
 
@@ -124,10 +127,13 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 2. **`0-1A`（儲存後端布局）**：採每個 `(StorageKey, db_name)` 獨立 SQLite 檔案（磁碟 profile 置於 `<profile>/IndexedDB/` 搭配 `Catalog` SQLite 與 SHA-256 檔名，閒置無活躍連線設 LRU 上限；in-memory profile 各開獨立 `:memory:` 連線），由 `StoragePartition` 下的背景執行緒管理。不選 `0-1B`（全 profile 單檔導致跨站寫入互鎖或被迫手刻 MVCC overlay）與 `0-1C`（自訂 WAL 重造輪子）。
 3. **`0-2A`（模組與 crate 落點）**：共用純資料鍵值／UTF-16 保序編碼／`IdbKeyRange`／`keyPath` 模組放於 `protocol`；Browser 側 SQLite backing store、排程器與 `IndexedDbContext` 新建獨立 workspace crate `indexed_db`（零新外部 crate、開啟無 panic clippy lints、列入 `scripts/sanity.py` 的 `BROWSER_SIDE`），`crates/browser` 僅保留薄膠水。不選 `0-2B`（放進 `crates/browser` 拖慢重編與突變測試且邊界較鬆）與 `0-2C`（過度拆成兩個新 crate）。
 4. **`0-3A`（核心範圍邊界與 4 段切分）**：涵蓋 `Window`／`DedicatedWorker`／`SharedWorker`（僅 JS）、12 個核心 WebIDL 介面（含 `indexedDB.databases()` 與 `transaction.commit()`）、`serialize_for_storage` 純 JS 值 + `DOMException`、`site::StorageKey` 分區（opaque origin 擲 `SecurityError`）與單筆 IPC payload 上限（64 MiB）；排除 `Blob`/`File`/`FileList`/`ImageData` 序列化與外部 blob GC、`durability: "relaxed"` 磁碟同步分流、quota／eviction、cursor prefetch、同 DB 非重疊 `readwrite` 多連線併發、`getAllRecords()`、Storage Buckets、DevTools `IndexedDB` domain 與 `dom_wasm` WIT 擴充。不選 `0-3B`（內嵌 blob 波及全站 `serialize.rs` 與日後 migration）與 `0-3C`（割捨 worker／`databases()`／`commit()` 得不償失）。
+5. **`1-1A`（UTF-16 保序鍵編碼與巢狀深度上限）**：`IdbKey::String` 採 `IdbString(Vec<u16>)`（只限 IndexedDB 模組內，不動全站 `DomString`，保留 lone surrogate 與 UTF-16 code unit 序），搭配極簡 self-delimiting 保序二進位編碼存入 SQLite `BLOB`（直接使用原生 `BINARY` `memcmp`，ASCII／Latin-1 `U+0000..=U+00FD` 僅 1 byte），陣列巢狀深度上限 `2000`（對齊 Blink），encode／decode／`validate`／比較／`Drop` 全採顯式迴圈。不選 `1-1A'`（`String` 會把 lone surrogate 轉成 `U+FFFD`）、`1-1B`（自訂 SQLite collation 每次比較跨 FFI 且不利外部工具讀寫）與 `1-1C`（UTF-8 位元組序違反規範，連合法 Unicode 如 `U+1D11E` 與 `U+FFFD` 都會排反）。
+6. **`1-2A`（單庫 SQLite schema，含 `row_id`）**：每庫固定 5 張表（`db_meta`、`object_stores`、`indexes`、`records`、`index_entries`），以單調遞增不重用的 `i64` `store_id`／`index_id` 關聯、名稱共用 `1-1A` UTF-16 保序 `BLOB`、`records` 保留整數 `row_id INTEGER PRIMARY KEY` 並搭配 `index_entries_by_record(record_row_id)`（對齊 Chromium、避免大複合 primary key 於反向索引重複複製，並預留給未來 `Blob`/`File` 外部儲存的 `blob_references` 免重建表）、`unique` 索引以 partial unique index（`WHERE is_unique = 1`）原子把關、`autoIncrement` `next_key` 存於 `object_stores` 並以單筆 SQLite `SAVEPOINT` 確保請求失敗加 `preventDefault()` 時連同索引與 `next_key` 一併回滾。不選 `1-2A` 無 `row_id` 版（未來加 `Blob` 參照需搬移 `WITHOUT ROWID` 表）、`1-2B`（動態 `CREATE TABLE` 破壞 prepared statement cache 且增加 DDL 複雜度）與 `1-2C`（無反向索引導致刪除／覆寫退化或往返 renderer 重算）。
+7. **`1-3A`（交易鎖排程與 `open`/`deleteDatabase` 佇列）**：交易於 `begin_transaction` 建立當下按 FIFO 入列（保留 `scope`）；前段無寫入交易阻擋時連續 `readonly` 並行共享單一 SQLite `BEGIN DEFERRED` snapshot（`active_readonly_count`，避免雙 `readonly` 交錯保活測試 deadlock）；因 SQLite 單庫為 single-writer，`readwrite`／`versionchange` 獨佔 `BEGIN IMMEDIATE` 且寫入排隊後採 FIFO 防飢餓；`open`／`deleteDatabase` 共用每庫 FIFO `connection_queue`，對 `close_pending == false` 既有連線發送 `VersionChange` 並等待顯式 `ack_version_change`（或關連／`forget_renderer`）後若仍有未關閉連線才發一次 `Blocked`。不選 `1-3B`（全序列連 `readonly` 都互擋會直接卡死上游雙 `readonly` 並行 WPT）與 `1-3C`（在 SQLite 上實作 per-transaction staging overlay 複雜度過高且留待後續 RFC）。
+8. **`1-4A`（`Catalog`、檔名雜湊、損毀復原與閒置 LRU）**：磁碟檔以長度前綴 `(storage_key, encoded_db_name)` 的 SHA-256 決定性命名為 `db-<hex>.sqlite`，每檔 `db_meta` 併存 `storage_key` 作為唯一真相來源，`Catalog` SQLite 僅作 `databases()` 可重建索引（缺失或被 `.corrupt` 隔離為空時掃描目錄下 `db-*.sqlite` 自動重建）；opaque `StorageKey` 拒擲 `Security`；重用 `sql::Database` 的 `.corrupt` 隔離與 `raze()`，遇到 `sql::Error::Newer` 絕不覆寫或刪檔直接回 `Unknown`；閒置磁碟連線 LRU 預設上限 `64`（可於測試注入較小上限），僅淘汰無連線／無佇列／無交易條目，絕不淘汰 in-memory DB。不選 `1-4B`（遞增序號檔名失去決定性定位且 `Catalog` 壞損即失聯）與 `1-4C`（無 `Catalog` 每次 `databases()` 掃目錄全開 SQLite）。
 
 ## 待決定
 
-- **第 1 段開工前**：UTF-16 保序鍵編碼細節與巢狀陣列深度上限、SQLite schema 表結構（records／index_entries／meta 與 `autoIncrement` 儲存）、同 DB 內 `readonly` 與 `readwrite` 交易的鎖排程與 `open`/`deleteDatabase` 佇列規則、`Catalog` 與檔名雜湊／損毀復原細節。
 - **第 2 段開工前**：IndexedDB IPC 訊息設計與 `RenderProcessHost` 路由（IO thread 轉送背景執行緒 vs UI thread）、`StorageKey` 授權查詢方式（含 `DedicatedWorker`/`SharedWorker`）、transaction microtask auto-commit 的事件迴圈掛勾點。
 - **第 3 段開工前**：`keyPath` 抽取／key injection 於 `dom_js` 的序列化順序（依規範 `StructuredSerializeForStorage` 與 `clone` 副本注入）。
 - **第 4 段開工前**：cursor 伺服器端狀態生命週期（交易結束自動釋放、上限與 `nextunique`/`prevunique` 掃描語意）、`IndexedDB/` WPT 納管粒度。
@@ -136,6 +142,6 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 
 - `Blob`／`File`／`FileList`／`ImageData` 的 `[Serializable]` 與 IndexedDB 磁碟外部 blob 檔參照計數與回收。
 - Per-origin quota／eviction 與 `navigator.storage`。
-- 單一 DB 切換 WAL 並支援非重疊 `readwrite` 與多路 `readonly` 的跨連線併發，以及 `durability: "relaxed"` 分流。
+- 單一 DB 切換 WAL 並開副讀連線讓不重疊 `readonly` 與單筆 `readwrite` 並行，或以 per-transaction staging overlay 支援非重疊 `readwrite` 交錯排程，以及 `durability: "relaxed"` 分流。
 - Cursor prefetch 批次快取以降低大量列舉時的 IPC 往返。
 - IndexedDB 3.0 `getAllRecords()`、Storage Buckets、`Clear-Site-Data` 與 DevTools `IndexedDB` domain。

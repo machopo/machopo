@@ -2334,6 +2334,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "indexed_db"
+version = "0.0.1"
+dependencies = [
+ "crossbeam-channel",
+ "protocol",
+ "sha2",
+ "site",
+ "sql",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
