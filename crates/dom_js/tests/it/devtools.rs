@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Instant;
 
+use dom_api::module::FetchedModule;
 use dom_api::{
     ClassicScript, DevToolsFrameToken, DevToolsPage, DevToolsQueue, DevToolsQueued, EngineSettings,
     FrameId, LocalFrameToken, ScriptEngine,
@@ -340,6 +341,57 @@ fn uncaught_exceptions_and_rejections_are_told() {
         .expect("struck out")
         .1;
     assert_eq!(revoked["exceptionId"], rejected["exceptionId"], "{revoked}");
+}
+
+/// Reporting an error built outside JS with an empty `v8::StackTrace`
+/// (such as a rejected bare-specifier module import) keeps `thrown`
+/// instead of reading frame 0 past V8's empty stack.
+#[test]
+fn empty_stack_module_rejection_is_told_without_crashing() {
+    let mut page = Inspected::new();
+    page.call("Runtime.enable", json!({}));
+    let top = page.engine.top_frame();
+    page.engine
+        .create_window(top, "https://example.test/a/", Instant::now())
+        .unwrap();
+    page.events();
+    page.run(
+        top,
+        "const html = document.appendChild(document.createElement('html'));
+         const s = document.createElement('script');
+         s.type = 'module';
+         s.text = 'await import(\"./dep.mjs\");';
+         html.appendChild(s);",
+    );
+    while page.engine.run_due_tasks() {}
+    let fetches = page.engine.dom_mut().take_script_fetches();
+    let [dep] = fetches.as_slice() else {
+        panic!("expected one module fetch, got {}", fetches.len());
+    };
+    assert!(page.engine.module_fetched(
+        dep.key,
+        Some(FetchedModule {
+            url: url::Url::parse(&dep.request.url).unwrap(),
+            source: "import 'missing';".to_owned(),
+            referrer_policy: None,
+        }),
+    ));
+    while page.engine.run_due_tasks() {}
+    page.engine.perform_microtask_checkpoint();
+    let thrown = page
+        .events()
+        .into_iter()
+        .find(|(method, _)| method == "Runtime.exceptionThrown")
+        .expect("told")
+        .1["exceptionDetails"]
+        .clone();
+    assert_eq!(thrown["text"], "Uncaught", "{thrown}");
+    assert!(
+        thrown["exception"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("Failed to resolve module specifier \"missing\"")),
+        "{thrown}"
+    );
 }
 
 /// The host's DevTools queue, as the tests fill it: what script paused

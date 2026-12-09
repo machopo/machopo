@@ -215,7 +215,12 @@ impl Place {
         scope: &mut v8::PinScope<'_, '_>,
         stack: Option<v8::Local<'_, v8::StackTrace>>,
     ) -> Self {
-        let Some(top) = stack.and_then(|stack| stack.get_frame(scope, 0)) else {
+        // V8 reads past an empty stack's frames: e.g. a host-built error
+        // such as a bare-specifier module rejection has zero JS frames.
+        let Some(top) = stack
+            .filter(|stack| stack.get_frame_count() > 0)
+            .and_then(|stack| stack.get_frame(scope, 0))
+        else {
             return self;
         };
         let script_id = i32::try_from(top.get_script_id()).unwrap_or(0);
