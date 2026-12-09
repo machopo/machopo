@@ -912,6 +912,8 @@ pub struct IdbObjectStoreMetadata {
 pub struct IdbDatabaseMetadata {
     pub name: IdbString,
     pub version: u64,
+    pub next_store_id: i64,
+    pub next_index_id: i64,
     pub object_stores: Vec<IdbObjectStoreMetadata>,
 }
 
@@ -1018,6 +1020,82 @@ impl IdbWireError {
     }
 }
 
+/// Encoded primary key paired with an opaque serialized record value for
+/// read-time key injection on `autoIncrement` stores with an inline `keyPath`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireRecord {
+    pub key: EncodedIdbKey,
+    pub value: BigBuffer,
+}
+
+/// Single object-store schema or CRUD operation sent over
+/// [`IdbHostRequest::SubmitOp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbWireOp {
+    CreateObjectStore {
+        store_id: i64,
+        name: IdbString,
+        key_path: Option<IdbKeyPath>,
+        auto_increment: bool,
+    },
+    DeleteObjectStore {
+        store_id: i64,
+    },
+    RenameObjectStore {
+        store_id: i64,
+        new_name: IdbString,
+    },
+    Put {
+        store_id: i64,
+        key: Option<EncodedIdbKey>,
+        value: BigBuffer,
+        no_overwrite: bool,
+    },
+    Delete {
+        store_id: i64,
+        range: IdbKeyRange,
+    },
+    Clear {
+        store_id: i64,
+    },
+    Get {
+        store_id: i64,
+        range: IdbKeyRange,
+    },
+    GetKey {
+        store_id: i64,
+        range: IdbKeyRange,
+    },
+    GetAll {
+        store_id: i64,
+        range: IdbKeyRange,
+        count: Option<u32>,
+    },
+    GetAllKeys {
+        store_id: i64,
+        range: IdbKeyRange,
+        count: Option<u32>,
+    },
+    Count {
+        store_id: i64,
+        range: IdbKeyRange,
+    },
+}
+
+/// Successful payload returned inside [`IdbClientEvent::OpResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbWireOpResult {
+    Unit,
+    Key(EncodedIdbKey),
+    OptionalValue(Option<BigBuffer>),
+    OptionalRecord(Option<IdbWireRecord>),
+    OptionalKey(Option<EncodedIdbKey>),
+    Values(Vec<BigBuffer>),
+    Records(Vec<IdbWireRecord>),
+    Keys(Vec<EncodedIdbKey>),
+    Count(u64),
+}
+
 /// Renderer-to-browser IndexedDB request forwarded by `IoThreadHost` directly
 /// to the profile's background `indexed_db` thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1052,6 +1130,12 @@ pub enum IdbHostRequest {
         transaction_id: u64,
         mode: IdbTransactionMode,
         scope: Vec<i64>,
+    },
+    SubmitOp {
+        source: IdbSource,
+        transaction_id: u64,
+        request_id: u64,
+        op: IdbWireOp,
     },
     CommitTransaction {
         source: IdbSource,
@@ -1110,6 +1194,11 @@ pub enum IdbClientEvent {
     DeleteError {
         request_id: u64,
         error: IdbWireError,
+    },
+    OpResult {
+        transaction_id: u64,
+        request_id: u64,
+        result: Result<IdbWireOpResult, IdbWireError>,
     },
     TransactionComplete {
         transaction_id: u64,

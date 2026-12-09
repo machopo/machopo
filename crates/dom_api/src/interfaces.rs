@@ -22,18 +22,20 @@ use crate::typed::{
     FilledView, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
     FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
     FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU64,
-    IdbKeyArg, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptUtf16, IdbRequestObject,
-    IdbRequestResult, IdbStoreNames, IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject,
-    IdleRequestCallback, ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
-    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
-    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
-    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
-    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
-    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
-    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
-    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
-    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
+    HeadersMember, Hidden, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32,
+    IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound,
+    IdbOpenDbRequestObject, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg,
+    IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
+    IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
+    InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
+    IntersectionObserverInitArg, IsNull, JsonData, KeyboardEventObject, Keyframes,
+    LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
+    MediaQueryListEventObject, MediaQueryListObject, MessageEventObject, MessageEventSource,
+    MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names, NamespaceObject,
+    NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement, NewImageData,
+    NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject, NodesOrStrings,
+    NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber, NullableU32,
+    NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
     OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
     OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
     OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
@@ -5693,7 +5695,7 @@ crate::declare! {
     interface IDBRequest : EventTarget [type = IdbRequestObject] {
         attribute result: IdbRequestResult, get = indexed_db::request_result;
         attribute error: IdbDomError, get = indexed_db::request_error;
-        attribute source: Option<EventTarget>, get = indexed_db::request_source;
+        attribute source: IdbRequestSource, get = indexed_db::request_source;
         attribute transaction: Option<IDBTransaction>, get = indexed_db::request_transaction;
         attribute readyState: DomString, get = indexed_db::request_ready_state;
         #[front]
@@ -5731,6 +5733,12 @@ crate::declare! {
         method cmp(first: IdbKeyArg, second: IdbKeyArg) -> i32 = indexed_db::factory_cmp;
     }
 
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary IDBObjectStoreParameters {
+        keyPath: Option<IdbKeyPathMember> = None,
+        autoIncrement: bool = false,
+    }
+
     dictionary IDBTransactionOptions {
         durability: Option<String> = None,
     }
@@ -5748,6 +5756,13 @@ crate::declare! {
         ) -> IDBTransaction = indexed_db::database_transaction;
         #[front]
         method close() = indexed_db::database_close;
+        #[front]
+        method createObjectStore(
+            name: IdbUtf16,
+            options?: IDBObjectStoreParameters
+        ) -> IDBObjectStore = indexed_db::database_create_object_store;
+        #[front]
+        method deleteObjectStore(name: IdbUtf16) = indexed_db::database_delete_object_store;
         #[front]
         attribute onabort: EventHandler,
             get = handlers::port_handler::<{ event_type::ABORT }>,
@@ -5774,6 +5789,7 @@ crate::declare! {
         attribute durability: DomString, get = indexed_db::transaction_durability;
         attribute db: IDBDatabase, get = indexed_db::transaction_db;
         attribute error: IdbDomError, get = indexed_db::transaction_error;
+        method objectStore(name: IdbUtf16) -> IDBObjectStore = indexed_db::transaction_object_store;
         #[front]
         method commit() = indexed_db::transaction_commit;
         #[front]
@@ -5790,5 +5806,37 @@ crate::declare! {
         attribute onerror: EventHandler,
             get = handlers::port_handler::<{ event_type::ERROR }>,
             set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+    }
+
+    #[exposed(Window, Worker)]
+    interface IDBObjectStore [type = dom::IdbObjectStore] {
+        #[front]
+        attribute name: IdbUtf16,
+            get = indexed_db::object_store_name,
+            set = indexed_db::object_store_set_name;
+        attribute keyPath: IdbKeyPathRet, get = indexed_db::object_store_key_path;
+        attribute indexNames: DOMStringList, get = indexed_db::object_store_index_names;
+        attribute transaction: IDBTransaction, get = indexed_db::object_store_transaction;
+        attribute autoIncrement: bool, get = indexed_db::object_store_auto_increment;
+        #[front]
+        method put(value: IdbPutInput) -> IDBRequest = indexed_db::object_store_put;
+        #[front]
+        method add(value: IdbPutInput) -> IDBRequest = indexed_db::object_store_add;
+        #[front]
+        method delete(query: IdbQueryArg) -> IDBRequest = indexed_db::object_store_delete;
+        #[front]
+        method clear() -> IDBRequest = indexed_db::object_store_clear;
+        #[front]
+        method get(query: IdbQueryArg) -> IDBRequest = indexed_db::object_store_get;
+        #[front]
+        method getKey(query: IdbQueryArg) -> IDBRequest = indexed_db::object_store_get_key;
+        #[front]
+        method getAll(query?: IdbOptQueryArg, count?: IdbEnforceRangeU32) -> IDBRequest =
+            indexed_db::object_store_get_all;
+        #[front]
+        method getAllKeys(query?: IdbOptQueryArg, count?: IdbEnforceRangeU32) -> IDBRequest =
+            indexed_db::object_store_get_all_keys;
+        #[front]
+        method count(query?: IdbOptQueryArg) -> IDBRequest = indexed_db::object_store_count;
     }
 }

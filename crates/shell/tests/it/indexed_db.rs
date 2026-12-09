@@ -652,3 +652,591 @@ fn gc_keepalive_for_unreferenced_open_request() {
         "PASS"
     );
 }
+
+#[test]
+fn object_store_schema_create_rename_delete_and_identity() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              let txStoreRef = null;
+              let deletedRef = null;
+              const surrogate = 's\uD800store';
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('schema-db', 1);
+                req.onupgradeneeded = () => {
+                  const d = req.result;
+                  const tx = req.transaction;
+                  assertThrows('SyntaxError', () => d.createObjectStore('bad1', { keyPath: '3bad' }), 'invalid identifier');
+                  assertThrows('SyntaxError', () => d.createObjectStore('bad2', { keyPath: [] }), 'empty keyPath sequence');
+                  assertThrows('SyntaxError', () => d.createObjectStore('bad3', { keyPath: 'a..b' }), 'double dot keyPath');
+                  assertThrows('InvalidAccessError', () => d.createObjectStore('bad4', { keyPath: '', autoIncrement: true }), 'autoIncrement empty keyPath');
+                  assertThrows('InvalidAccessError', () => d.createObjectStore('bad5', { keyPath: ['a'], autoIncrement: true }), 'autoIncrement array keyPath');
+
+                  const books = d.createObjectStore('books', { keyPath: ['org', 'id'] });
+                  assert(books instanceof IDBObjectStore, 'instanceof IDBObjectStore');
+                  assert(books.name === 'books', 'initial name');
+                  assert(books.autoIncrement === false, 'autoIncrement false');
+                  assert(books.transaction === tx, 'transaction back-ref');
+                  assert(books.indexNames.length === 0, 'empty indexNames');
+                  assert(Array.isArray(books.keyPath) && books.keyPath.join(',') === 'org,id', 'array keyPath');
+                  assert(books.keyPath === books.keyPath, 'cached keyPath array identity');
+                  assert(tx.objectStore('books') === books, 'same-tx objectStore identity');
+                  assertThrows('ConstraintError', () => d.createObjectStore('books'), 'duplicate store');
+
+                  const extra = d.createObjectStore(surrogate, { keyPath: null });
+                  assert(extra.keyPath === null, 'null keyPath');
+                  books.name = 'books'; // self-rename no-op
+                  assertThrows('ConstraintError', () => { books.name = surrogate; }, 'rename collision');
+                  books.name = 'novels';
+                  assert(books.name === 'novels', 'renamed store name');
+                  assert(d.objectStoreNames.contains('novels') && !d.objectStoreNames.contains('books'), 'db names updated');
+                  assert(tx.objectStoreNames.contains('novels') && !tx.objectStoreNames.contains('books'), 'tx names updated');
+                  assert(tx.objectStore('novels') === books, 'identity preserved across rename');
+                  txStoreRef = books;
+
+                  const doomed = d.createObjectStore('ephemeral');
+                  d.deleteObjectStore('ephemeral');
+                  deletedRef = doomed;
+                  assertThrows('NotFoundError', () => d.deleteObjectStore('ephemeral'), 'double delete');
+                  assertThrows('InvalidStateError', () => { doomed.name = 'revive'; }, 'rename deleted');
+                  assertThrows('InvalidStateError', () => doomed.get(1), 'get on deleted');
+                  const recreated = d.createObjectStore('ephemeral');
+                  assert(recreated !== doomed, 'recreated store has distinct handle');
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              assertThrows('InvalidStateError', () => db.createObjectStore('late'), 'create outside upgrade');
+              assertThrows('InvalidStateError', () => db.deleteObjectStore('novels'), 'delete outside upgrade');
+              assertThrows('TransactionInactiveError', () => { txStoreRef.name = 'x'; }, 'rename on finished upgrade tx');
+              assert(deletedRef.name === 'ephemeral', 'deleted store keeps name');
+              assert(Array.from({ length: db.objectStoreNames.length }, (_, i) => db.objectStoreNames.item(i)).join('|') === 'ephemeral|novels|' + surrogate, 'sorted UTF-16 names');
+
+              const tx1 = db.transaction('novels', 'readonly');
+              const s1a = tx1.objectStore('novels');
+              const s1b = tx1.objectStore('novels');
+              assert(s1a === s1b, 'same-tx identity in readonly');
+              assertThrows('InvalidStateError', () => { s1a.name = 'x'; }, 'rename outside upgrade tx');
+              assertThrows('NotFoundError', () => tx1.objectStore('ephemeral'), 'out of tx scope');
+              const tx2 = db.transaction(['novels', 'novels'], 'readonly');
+              assert(tx2.objectStoreNames.length === 1, 'deduplicated tx scope');
+              assert(tx2.objectStore('novels') !== s1a, 'distinct handle per tx');
+              await new Promise(r => { tx2.oncomplete = r; });
+              assertThrows('InvalidStateError', () => tx2.objectStore('novels'), 'objectStore after finish');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_upgrade_abort_reverts_metadata_synchronously() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              const db1 = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('rename-abort', 1);
+                req.onupgradeneeded = () => {
+                  const s = req.result.createObjectStore('books', { keyPath: 'id' });
+                  s.add({ id: 1, title: 'Dune' });
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              db1.close();
+
+              let bookStore = null;
+              let createdStore = null;
+              let syncChecksPassed = false;
+              await new Promise((resolve, reject) => {
+                const req = indexedDB.open('rename-abort', 2);
+                req.onupgradeneeded = () => {
+                  try {
+                    const db = req.result;
+                    const tx = req.transaction;
+                    bookStore = tx.objectStore('books');
+                    bookStore.name = 'renamed_books';
+                    createdStore = db.createObjectStore('temp');
+                    createdStore.name = 'temp_renamed';
+                    createdStore.name = 'temp_renamed_again';
+                    tx.abort();
+
+                    assert(bookStore.name === 'books', 'existing store reverted synchronously: ' + bookStore.name);
+                    assert(createdStore.name === 'temp_renamed_again', 'new store keeps last rename: ' + createdStore.name);
+                    assert(createdStore.indexNames.length === 0, 'new store indexNames empty');
+                    assert(db.version === 1, 'db.version reverted synchronously: ' + db.version);
+                    assert(db.objectStoreNames.length === 1 && db.objectStoreNames.item(0) === 'books', 'db.objectStoreNames reverted');
+                    assert(tx.objectStoreNames.length === 1 && tx.objectStoreNames.item(0) === 'books', 'tx.objectStoreNames reverted');
+                    syncChecksPassed = true;
+                  } catch (e) {
+                    reject(e);
+                  }
+                };
+                req.onerror = () => {
+                  if (!syncChecksPassed) {
+                    reject(new Error('synchronous abort revert checks did not finish'));
+                    return;
+                  }
+                  if (req.error.name !== 'AbortError') {
+                    reject(new Error('aborted open error: ' + req.error.name));
+                    return;
+                  }
+                  resolve();
+                };
+                req.onsuccess = () => reject(new Error('expected abort'));
+              });
+
+              const dbReopen = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('rename-abort', 1);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              assert(dbReopen.objectStoreNames.length === 1 && dbReopen.objectStoreNames.item(0) === 'books', 'committed schema intact');
+              const rec = await new Promise((resolve, reject) => {
+                const r = dbReopen.transaction('books', 'readonly').objectStore('books').get(1);
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(rec && rec.title === 'Dune', 'record intact after aborted upgrade');
+              dbReopen.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_crud_inline_out_of_line_and_compound_keys() {
+    assert_eq!(
+        report(
+            r#"
+            const reqP = req => new Promise((resolve, reject) => {
+              req.onsuccess = () => resolve({ req, value: req.result });
+              req.onerror = () => reject(req.error);
+            });
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('crud-db', 1);
+                req.onupgradeneeded = () => {
+                  const d = req.result;
+                  d.createObjectStore('inline', { keyPath: 'meta.id' });
+                  d.createObjectStore('out');
+                  d.createObjectStore('compound', { keyPath: ['org', 'id'] });
+                  d.createObjectStore('selfkey', { keyPath: '' });
+                  d.createObjectStore('strlen', { keyPath: 'label.length' });
+                  d.createObjectStore('arrlen', { keyPath: 'tags.length' });
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              const wtx = db.transaction(['inline', 'out', 'compound', 'selfkey', 'strlen', 'arrlen'], 'readwrite');
+              const inline = wtx.objectStore('inline');
+              const p1 = inline.add({ meta: { id: 1 }, v: 'one' });
+              assert(p1.source === inline, 'request.source points to IDBObjectStore');
+              inline.add({ meta: { id: 2 }, v: 'two' });
+              inline.add({ meta: { id: 3 }, v: 'three' });
+              inline.put({ meta: { id: 2 }, v: 'TWO' });
+
+              const out = wtx.objectStore('out');
+              out.put({ payload: new Uint8Array([1, 2, 3]) }, 'k1');
+              assertThrows('DataError', () => out.put('missing-key'), 'out-of-line missing key');
+              assertThrows('DataError', () => inline.put({ meta: { id: 9 } }, 9), 'inline with explicit key');
+              assertThrows('DataError', () => inline.get(undefined), 'get(undefined)');
+              assertThrows('DataError', () => inline.get(null), 'get(null)');
+              assertThrows('DataError', () => inline.delete(undefined), 'delete(undefined)');
+              assertThrows('TypeError', () => inline.getAll(null, -1), 'negative count');
+              assertThrows('TypeError', () => inline.getAll(null, 0x100000000), 'overflow count');
+              assertThrows('TypeError', () => inline.getAll(null, NaN), 'NaN count');
+
+              wtx.objectStore('compound').add({ org: 'ac', id: 7, name: 'seven' });
+              wtx.objectStore('selfkey').add('hello-key');
+              wtx.objectStore('strlen').add({ label: 'abcd' });
+              wtx.objectStore('arrlen').add({ tags: ['x', 'y', 'z'] });
+              await new Promise((resolve, reject) => { wtx.oncomplete = resolve; wtx.onerror = () => reject(wtx.error); });
+
+              const rtx = db.transaction(['inline', 'out', 'compound', 'selfkey', 'strlen', 'arrlen'], 'readonly');
+              const rInline = rtx.objectStore('inline');
+              // Readonly check must precede StructuredSerializeForStorage.
+              let getterRan = false;
+              assertThrows('ReadOnlyError', () => rInline.put({ get x() { getterRan = true; return () => {}; } }), 'readonly before clone');
+              assert(!getterRan, 'getter must not run on readonly store');
+              assertThrows('ReadOnlyError', () => rInline.delete(1), 'delete on readonly');
+              assertThrows('ReadOnlyError', () => rInline.clear(), 'clear on readonly');
+
+              const got2 = await reqP(rInline.get(2));
+              assert(got2.value.v === 'TWO' && got2.req.result === got2.value, 'get value and cached identity');
+              assert((await reqP(rInline.get(99))).value === undefined, 'missing get');
+              assert((await reqP(rInline.getKey(IDBKeyRange.lowerBound(2, true)))).value === 3, 'getKey lowerBound open');
+              assert((await reqP(rInline.getKey(99))).value === undefined, 'missing getKey');
+              const allLimited = await reqP(rInline.getAll(IDBKeyRange.bound(1, 3), 2));
+              assert(allLimited.value.map(x => x.v).join(',') === 'one,TWO', 'getAll count=2');
+              assert(allLimited.req.result === allLimited.value, 'getAll cached array identity');
+              assert((await reqP(rInline.getAll(null, 0))).value.length === 3, 'getAll count=0 unbounded');
+              assert((await reqP(rInline.getAllKeys(IDBKeyRange.bound(1, 3, true, false)))).value.join(',') === '2,3', 'getAllKeys range');
+              assert((await reqP(rInline.count())).value === 3, 'count all');
+              assert((await reqP(rInline.count(IDBKeyRange.upperBound(2)))).value === 2, 'count upperBound');
+
+              const outVal = (await reqP(rtx.objectStore('out').get('k1'))).value;
+              assert(outVal.payload instanceof Uint8Array && outVal.payload.join(',') === '1,2,3', 'Uint8Array roundtrip');
+              assert((await reqP(rtx.objectStore('compound').get(['ac', 7]))).value.name === 'seven', 'compound key lookup');
+              assert((await reqP(rtx.objectStore('selfkey').get('hello-key'))).value === 'hello-key', 'empty keyPath');
+              assert((await reqP(rtx.objectStore('strlen').get(4))).value.label === 'abcd', 'string.length keyPath');
+              assert((await reqP(rtx.objectStore('arrlen').get(3))).value.tags.length === 3, 'array.length keyPath');
+
+              const dtx = db.transaction('inline', 'readwrite');
+              const dInline = dtx.objectStore('inline');
+              dInline.delete(IDBKeyRange.bound(1, 2));
+              assert((await reqP(dInline.getAllKeys())).value.join(',') === '3', 'range delete');
+              dInline.clear();
+              assert((await reqP(dInline.count())).value === 0, 'clear empties store');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_auto_increment_key_injection_and_getter_once() {
+    assert_eq!(
+        report(
+            r#"
+            const reqP = req => new Promise((resolve, reject) => {
+              req.onsuccess = () => resolve(req.result);
+              req.onerror = () => reject(req.error);
+            });
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('autogen-db', 1);
+                req.onupgradeneeded = () => {
+                  const d = req.result;
+                  d.createObjectStore('items', { keyPath: 'id', autoIncrement: true });
+                  d.createObjectStore('nested', { keyPath: 'a.b.id', autoIncrement: true });
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              const tx = db.transaction(['items', 'nested'], 'readwrite');
+              const items = tx.objectStore('items');
+              const nested = tx.objectStore('nested');
+
+              const rawInput = { name: 'first' };
+              const k1 = await reqP(items.add(rawInput));
+              assert(k1 === 1, 'first generated key');
+              assert(!('id' in rawInput), 'caller input object not mutated');
+
+              let getterCalls = 0;
+              let idGetterCalls = 0;
+              const k2 = await reqP(items.add({
+                get id() { idGetterCalls += 1; return undefined; },
+                get name() { getterCalls += 1; return 'once'; },
+              }));
+              assert(k2 === 2 && getterCalls === 1 && idGetterCalls === 1, 'getters called once: ' + getterCalls + '/' + idGetterCalls);
+
+              const k3 = await reqP(items.add({ id: undefined, name: 'undef-id' }));
+              assert(k3 === 3, 'undefined inline key generates key');
+
+              // Duplicate add with preventDefault() keeps transaction alive and preserves next_key.
+              await new Promise((resolve, reject) => {
+                const dup = items.add({ id: 2, name: 'dup' });
+                dup.onerror = e => {
+                  assert(dup.error.name === 'ConstraintError', 'dup ConstraintError');
+                  e.preventDefault();
+                  resolve();
+                };
+                dup.onsuccess = () => reject(new Error('dup unexpectedly succeeded'));
+              });
+              assert(await reqP(items.add({ name: 'four' })) === 4, 'next_key intact after prevented ConstraintError');
+              assert(await reqP(items.add({ id: 10, name: 'ten' })) === 10, 'explicit numeric key');
+              assert(await reqP(items.add({ id: -5, name: 'neg' })) === -5, 'negative numeric key');
+              assert(await reqP(items.add({ id: 'str', name: 'str' })) === 'str', 'string key');
+              assert(await reqP(items.add({ id: [20], name: 'arr' })) instanceof Array, 'array key');
+              assert(await reqP(items.add({ name: 'eleven' })) === 11, 'generator moved to 11 only');
+
+              // Invalid/uninjectable inline values fail synchronously with DataError.
+              assertThrows('DataError', () => items.put(42), 'primitive uninjectable');
+              assertThrows('DataError', () => items.put({ id: null }), 'null inline key invalid');
+              assertThrows('DataError', () => items.put({ id: {} }), 'object inline key invalid');
+              assertThrows('DataError', () => nested.put({ a: 42 }), 'primitive intermediate');
+              assertThrows('DataError', () => nested.put({ a: undefined }), 'own undefined intermediate');
+
+              // Nested key injection materialized on both get() and getAll().
+              assert(await reqP(nested.add({ label: 'deep' })) === 1, 'nested key 1');
+              const gotNested = await reqP(nested.get(1));
+              assert(gotNested.a.b.id === 1 && gotNested.label === 'deep', 'nested injected on get');
+              const allNested = await reqP(nested.getAll());
+              assert(allNested.length === 1 && allNested[0].a.b.id === 1, 'nested injected on getAll');
+              const gotUndef = await reqP(items.get(3));
+              assert(gotUndef.id === 3 && gotUndef.name === 'undef-id', 'undefined slot injected on get');
+
+              // Re-entrant getter aborting transaction fails with TransactionInactiveError.
+              const abortTx = db.transaction('items', 'readwrite');
+              const abortStore = abortTx.objectStore('items');
+              assertThrows(
+                'TransactionInactiveError',
+                () => abortStore.put({ get boom() { abortTx.abort(); return 1; } }),
+                're-entrant abort during serialization'
+              );
+
+              // Uncanceled ConstraintError aborts transaction with ConstraintError (not AbortError).
+              const errTx = db.transaction('items', 'readwrite');
+              const errStore = errTx.objectStore('items');
+              errStore.add({ id: 99, name: 'rolled-back' });
+              errStore.add({ id: 1, name: 'triggers-abort' });
+              const txErrName = await new Promise((resolve, reject) => {
+                errTx.onabort = () => resolve(errTx.error ? errTx.error.name : 'null');
+                errTx.oncomplete = () => reject(new Error('expected tx abort'));
+              });
+              assert(txErrName === 'ConstraintError', 'uncanceled error sets tx.error=ConstraintError, got ' + txErrName);
+              const check99 = await reqP(db.transaction('items', 'readonly').objectStore('items').get(99));
+              assert(check99 === undefined, 'prior write rolled back on uncanceled ConstraintError');
+
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_explicit_abort_fails_pending_requests_fifo() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('fifo-abort', 1);
+                req.onupgradeneeded = () => req.result.createObjectStore('s');
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const log = [];
+              const tx = db.transaction('s', 'readwrite');
+              const store = tx.objectStore('s');
+              for (const label of ['r1', 'r2', 'r3']) {
+                const r = store.put(label, label);
+                r.onsuccess = () => log.push(label + ':ok');
+                r.onerror = () => log.push(label + ':' + r.error.name);
+              }
+              tx.abort();
+              await new Promise(resolve => {
+                tx.onabort = () => {
+                  assert(tx.error === null, 'explicit abort keeps tx.error null');
+                  log.push('tx-abort');
+                  resolve();
+                };
+              });
+              assert(
+                log.join(',') === 'r1:AbortError,r2:AbortError,r3:AbortError,tx-abort',
+                'abort order: ' + log.join(',')
+              );
+              const count = await new Promise((resolve, reject) => {
+                const r = db.transaction('s', 'readonly').objectStore('s').count();
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(count === 0, 'aborted writes did not persist');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn transaction_deactivation_timing_non_upgrade() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('deactivate-db', 1);
+                req.onupgradeneeded = () => {
+                  const s = req.result.createObjectStore('items');
+                  s.put('v1', 1);
+                  s.put('v2', 2);
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              const tx = db.transaction('items', 'readonly');
+              const txDone = new Promise((resolve, reject) => {
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(new Error('unexpected abort'));
+              });
+              const store = tx.objectStore('items');
+              let microtaskOk = false;
+              let nestedMicrotaskOk = false;
+              let chainedValue = null;
+              let timeoutThrew = false;
+
+              Promise.resolve().then(() => {
+                const r1 = store.get(1);
+                microtaskOk = true;
+                r1.onsuccess = () => {
+                  const r2 = store.get(2);
+                  r2.onsuccess = () => { chainedValue = r2.result; };
+                };
+                return Promise.resolve();
+              }).then(() => {
+                store.count();
+                nestedMicrotaskOk = true;
+              });
+
+              await new Promise(resolve => {
+                setTimeout(() => {
+                  try {
+                    store.get(1);
+                  } catch (e) {
+                    timeoutThrew = e.name === 'TransactionInactiveError';
+                  }
+                  resolve();
+                }, 0);
+              });
+
+              await txDone;
+              assert(microtaskOk && nestedMicrotaskOk, 'tx remained active throughout microtask checkpoint');
+              assert(timeoutThrew, 'tx deactivated after microtask checkpoint');
+              assert(chainedValue === 'v2', 'tx reactivated during onsuccess callback');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_shared_readonly_and_worker_roundtrip() {
+    let worker = Route::ok(
+        "text/javascript",
+        r#"
+        self.onmessage = () => {
+          const req = self.indexedDB.open('worker-crud', 1);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction('notes', 'readwrite');
+            const putReq = tx.objectStore('notes').add({ text: 'from-worker' });
+            putReq.onerror = () => self.postMessage('err:' + putReq.error.name);
+            tx.oncomplete = () => {
+              db.close();
+              self.postMessage('written:' + putReq.result);
+            };
+          };
+          req.onerror = () => self.postMessage('open-err:' + req.error.name);
+        };
+        "#,
+    );
+    assert_eq!(
+        report_with_routes(
+            r#"
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('worker-crud', 1);
+                req.onupgradeneeded = () => {
+                  const s = req.result.createObjectStore('notes', { keyPath: 'id', autoIncrement: true });
+                  s.add({ text: 'seed' });
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+
+              // Interleave two readonly transactions (must not deadlock) while a readwrite waits behind them.
+              const r1 = db.transaction('notes', 'readonly');
+              const r2 = db.transaction('notes', 'readonly');
+              const w = db.transaction('notes', 'readwrite');
+              const seen = [];
+              let r1Done = false;
+              let r2Done = false;
+              const s1 = r1.objectStore('notes');
+              const s2 = r2.objectStore('notes');
+              s1.count().onsuccess = e => {
+                seen.push('r1a:' + e.target.result);
+                if (!r2Done) s1.count().onsuccess = e2 => { seen.push('r1b:' + e2.target.result); };
+                r1Done = true;
+              };
+              s2.count().onsuccess = e => {
+                seen.push('r2a:' + e.target.result);
+                if (!r1Done) s2.count().onsuccess = e2 => { seen.push('r2b:' + e2.target.result); };
+                r2Done = true;
+              };
+              w.objectStore('notes').add({ text: 'from-page' });
+              await new Promise(resolve => { w.oncomplete = resolve; });
+              assert(seen.length >= 2 && seen.every(entry => entry.endsWith(':1')), 'readonly txs saw snapshot before write: ' + seen.join(','));
+
+              const worker = new Worker('/w.js');
+              const msg = await new Promise(resolve => {
+                worker.onmessage = e => resolve(e.data);
+                worker.postMessage('go');
+              });
+              worker.terminate();
+              assert(msg === 'written:3', 'worker inserted key 3: ' + msg);
+
+              const all = await new Promise((resolve, reject) => {
+                const r = db.transaction('notes', 'readonly').objectStore('notes').getAll();
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(
+                all.map(x => x.id + ':' + x.text).join(',') === '1:seed,2:from-page,3:from-worker',
+                'all notes: ' + JSON.stringify(all)
+              );
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#,
+            &[("/w.js", worker)],
+        ),
+        "PASS"
+    );
+}
+
+#[test]
+fn object_store_rejects_unclonable_value_with_data_clone_error() {
+    assert_eq!(
+        report(
+            r#"
+            (async () => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('clone-err', 1);
+                req.onupgradeneeded = () => req.result.createObjectStore('s');
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const tx = db.transaction('s', 'readwrite');
+              const store = tx.objectStore('s');
+              assertThrows('DataCloneError', () => store.put(() => {}, 'fn'), 'function unclonable');
+              assertThrows('DataCloneError', () => store.put(Symbol('s'), 'sym'), 'symbol unclonable');
+              const okVal = await new Promise((resolve, reject) => {
+                store.put('still-alive', 'ok');
+                const r = store.get('ok');
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+              });
+              assert(okVal === 'still-alive', 'tx remains usable after DataCloneError');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}

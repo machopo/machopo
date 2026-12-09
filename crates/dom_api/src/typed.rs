@@ -253,6 +253,19 @@ pub trait DictFront: FrontTypes {
         unreachable!("a front end binding a member with a nullable number reads them")
     }
 
+    /// `dict`'s member `member` as IndexedDB's `(DOMString or sequence<DOMString>)?`
+    /// keyPath in raw UTF-16 code units: `Some(None)` when undefined/missing,
+    /// `Some(Some(None))` when null, `None` when reading or converting threw.
+    fn dict_idb_key_path(
+        &mut self,
+        dict: &Self::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<protocol::indexed_db::IdbKeyPath>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member);
+        unreachable!("a front end binding IndexedDB reads keyPath dictionary members")
+    }
+
     /// `dict`'s member `member` as a `DOMString` (`ToString`, which may run
     /// script): `Some(None)` if it is undefined (missing); `None` if
     /// reading or converting it threw.
@@ -1562,6 +1575,48 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (target, name, message);
         unreachable!("a front end binding IndexedDB materializes DOMException attributes")
+    }
+    /// Reads argument `index` as an IndexedDB key or `IDBKeyRange` query. When
+    /// `optional` is `true`, `undefined` or `null` resolves to an unbounded range.
+    fn idb_query_arg(
+        &mut self,
+        index: usize,
+        optional: bool,
+    ) -> Option<Result<protocol::indexed_db::IdbKeyRange, ()>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (index, optional);
+        unreachable!("a front end binding IndexedDB reads key range query arguments")
+    }
+    /// Reads argument `index` as an optional `[EnforceRange] unsigned long`
+    /// (`IDBObjectStore.getAll` / `getAllKeys`).
+    fn idb_enforce_range_u32_arg(&mut self, index: usize) -> Option<Option<u32>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding IndexedDB enforces unsigned long count arguments")
+    }
+    /// Validates `IDBObjectStore.put` / `add` preconditions in W3C step order,
+    /// serializes `value` (`value_index`), and extracts or checks injectability
+    /// of the key against `key_index` or the store's `keyPath`.
+    fn idb_put_input_arg(
+        &mut self,
+        value_index: usize,
+        key_index: usize,
+    ) -> Option<Result<crate::indexed_db::IdbPreparedPut, crate::indexed_db::IdbPutFailure>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (value_index, key_index);
+        unreachable!("a front end binding IDBObjectStore serializes put/add records")
+    }
+    /// Materializes (and caches when a sequence) `IDBObjectStore.keyPath`.
+    fn finish_idb_key_path(&mut self, store: Persistent<dom::IdbObjectStore>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = store;
+        unreachable!("a front end binding IDBObjectStore returns keyPath values")
+    }
+    /// Completes `IDBRequest.source` with the wrapped `IDBObjectStore`.
+    fn finish_idb_request_source(&mut self, store: Persistent<dom::IdbObjectStore>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = store;
+        unreachable!("a front end binding IDBRequest returns its source object")
     }
     /// `history.state`: the current state's deserialization, made at the
     /// first ask and the same value after.
@@ -8621,6 +8676,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::DomStringList(_) => const { crate::declare::interface_index("DOMStringList") },
         ObjectRef::IdbKeyRange(_) => const { crate::declare::interface_index("IDBKeyRange") },
         ObjectRef::IdbFactory(_) => const { crate::declare::interface_index("IDBFactory") },
+        ObjectRef::IdbObjectStore(_) => const { crate::declare::interface_index("IDBObjectStore") },
     }
 }
 
@@ -10862,6 +10918,200 @@ impl ArgType for IdbKeyArg {
             Ok(key) => Ok(key),
             Err(()) => Err(()),
         })
+    }
+}
+
+impl ObjectType for dom::IdbObjectStore {
+    type Ref<'gc> = Gc<'gc, dom::IdbObjectStore>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::IdbObjectStore>(cx)
+            .expect("the front end's checks: `this` is an IDBObjectStore")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::IdbObjectStore(object)
+    }
+}
+
+/// Optional `(DOMString or sequence<DOMString>)?` dictionary member for
+/// `IDBObjectStoreParameters.keyPath`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IdbKeyPathMember(pub Option<protocol::indexed_db::IdbKeyPath>);
+
+impl DictMember for Option<IdbKeyPathMember> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<IdbKeyPathMember>>> {
+        Some(
+            front
+                .dict_idb_key_path(dict, member)?
+                .map(|value| Some(IdbKeyPathMember(value))),
+        )
+    }
+}
+
+/// Required IndexedDB key or `IDBKeyRange` query parameter.
+pub struct IdbQueryArg;
+
+impl ArgType for IdbQueryArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = Result<protocol::indexed_db::IdbKeyRange, ()>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Result<&'a protocol::indexed_db::IdbKeyRange, ()>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::IdbKeyRange, ()>> {
+        front.idb_query_arg(index, false)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<protocol::indexed_db::IdbKeyRange, ()>,
+        _: usize,
+    ) -> Result<Result<&'a protocol::indexed_db::IdbKeyRange, ()>, ApiError> {
+        Ok(match taken {
+            Ok(range) => Ok(range),
+            Err(()) => Err(()),
+        })
+    }
+}
+
+/// Optional IndexedDB key or `IDBKeyRange` query parameter (`undefined`/`null`
+/// map to an unbounded key range).
+pub struct IdbOptQueryArg;
+
+impl ArgType for IdbOptQueryArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Result<protocol::indexed_db::IdbKeyRange, ()>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Result<&'a protocol::indexed_db::IdbKeyRange, ()>;
+
+    fn take<F: Front>(
+        front: &mut F,
+        index: usize,
+    ) -> Option<Result<protocol::indexed_db::IdbKeyRange, ()>> {
+        front.idb_query_arg(index, true)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Result<protocol::indexed_db::IdbKeyRange, ()>,
+        _: usize,
+    ) -> Result<Result<&'a protocol::indexed_db::IdbKeyRange, ()>, ApiError> {
+        Ok(match taken {
+            Ok(range) => Ok(range),
+            Err(()) => Err(()),
+        })
+    }
+}
+
+/// Optional `[EnforceRange] unsigned long` count parameter for `getAll` and
+/// `getAllKeys`.
+pub struct IdbEnforceRangeU32;
+
+impl ArgType for IdbEnforceRangeU32 {
+    const DESC: TypeDesc = TypeDesc::Double;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<u32>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<u32>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<u32>> {
+        front.idb_enforce_range_u32_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<u32>,
+        _: usize,
+    ) -> Result<Option<u32>, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// Prepared `IDBObjectStore.put(value, key)` / `add(value, key)` payload
+/// reading argument `index` (`value`) and optional argument `index + 1` (`key`).
+pub struct IdbPutInput;
+
+impl ArgType for IdbPutInput {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> =
+        Result<crate::indexed_db::IdbPreparedPut, crate::indexed_db::IdbPutFailure>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> =
+        Result<&'a crate::indexed_db::IdbPreparedPut, crate::indexed_db::IdbPutFailure>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Self::Taken<F>> {
+        front.idb_put_input_arg(index, index.saturating_add(1))
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Self::Taken<O>,
+        _: usize,
+    ) -> Result<Self::Param<'a, 'gc, O>, ApiError> {
+        Ok(match taken {
+            Ok(prepared) => Ok(prepared),
+            Err(failure) => Err(*failure),
+        })
+    }
+}
+
+/// `IDBObjectStore.keyPath` getter return type.
+pub struct IdbKeyPathRet;
+
+impl RetType for IdbKeyPathRet {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Persistent<dom::IdbObjectStore>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Persistent<dom::IdbObjectStore>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Persistent<dom::IdbObjectStore>,
+    ) -> Persistent<dom::IdbObjectStore> {
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, store: Persistent<dom::IdbObjectStore>) {
+        front.finish_idb_key_path(store);
+    }
+}
+
+/// Nullable `IDBRequest.source` getter return type (`IDBObjectStore` or `null`).
+pub struct IdbRequestSource;
+
+impl RetType for IdbRequestSource {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Option<Persistent<dom::IdbObjectStore>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<Persistent<dom::IdbObjectStore>>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: Option<Persistent<dom::IdbObjectStore>>,
+    ) -> Option<Persistent<dom::IdbObjectStore>> {
+        if value.is_none() {
+            op.ret_null();
+        }
+        value
+    }
+
+    fn finish<F: Front>(front: &mut F, store: Option<Persistent<dom::IdbObjectStore>>) {
+        if let Some(store) = store {
+            front.finish_idb_request_source(store);
+        }
     }
 }
 

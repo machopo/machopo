@@ -9,6 +9,7 @@ animationName
 attributeFilter
 attributeOldValue
 attributes
+autoIncrement
 b
 baseURL
 behavior
@@ -80,6 +81,7 @@ isComposing
 keepalive
 key
 keyCode
+keyPath
 lastEventId
 lastModified
 left

@@ -1,0 +1,159 @@
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::"]
+timeout = 600
+
+[[mutant]]
+name = "store_accepts_stale_client_store_id"
+file = "crates/indexed_db/src/store.rs"
+test = ["cargo", "test", "-q", "-p", "indexed_db", "--test", "it"]
+from = '''        if id < self.next_store_id || self.stores.contains_key(&id) {
+            return Err(IdbError::Data.into());
+        }'''
+to = '''        if self.stores.contains_key(&id) {
+            return Err(IdbError::Data.into());
+        }'''
+
+[[mutant]]
+name = "store_skips_key_injection_record_mode"
+file = "crates/indexed_db/src/store.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_auto_increment_key_injection_and_getter_once", "--", "--exact"]
+from = '''        self.stores
+            .get(&store_id)
+            .is_some_and(|s| s.auto_increment && s.key_path.is_some())'''
+to = '''        let _ = store_id;
+        false'''
+
+[[mutant]]
+name = "dom_api_create_store_allows_duplicate_name"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_schema_create_rename_delete_and_identity", "--", "--exact"]
+from = '''            if stores.iter().any(|store| store.name == name_vec) {
+                return Err(dom_error(
+                    ExceptionName::Constraint,
+                    "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.",
+                ));
+            }'''
+to = '''            if false && stores.iter().any(|store| store.name == name_vec) {
+                return Err(dom_error(
+                    ExceptionName::Constraint,
+                    "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.",
+                ));
+            }'''
+
+[[mutant]]
+name = "dom_api_tx_object_store_skips_identity_cache"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_schema_create_rename_delete_and_identity", "--", "--exact"]
+from = '''    if let Some(existing) = cx.idb_tx_find_store(this, meta.id) {
+        return Ok(existing);
+    }'''
+to = '''    if false
+        && let Some(existing) = cx.idb_tx_find_store(this, meta.id)
+    {
+        return Ok(existing);
+    }'''
+
+[[mutant]]
+name = "dom_api_tx_object_store_ignores_scope"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_schema_create_rename_delete_and_identity", "--", "--exact"]
+from = '''                    s.name.as_slice() == name
+                        && (mode == IdbTxMode::VersionChange || allowed_ids.contains(&s.id))'''
+to = '''                    let _ = (mode, &allowed_ids);
+                    s.name.as_slice() == name'''
+
+[[mutant]]
+name = "dom_api_abort_skips_sync_metadata_revert"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_upgrade_abort_reverts_metadata_synchronously", "--", "--exact"]
+from = '''    revert_upgrade_metadata(cx, this);'''
+to = '''    let _ = this;'''
+
+[[mutant]]
+name = "dom_api_uncanceled_error_uses_abort_error"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_auto_increment_key_injection_and_getter_once", "--", "--exact"]
+from = '''                let abort_wire = if threw {
+                    Some(IdbWireError::Abort)
+                } else {
+                    uncanceled_error
+                };'''
+to = '''                let abort_wire = if threw || uncanceled_error.is_some() {
+                    Some(IdbWireError::Abort)
+                } else {
+                    None
+                };'''
+
+[[mutant]]
+name = "dom_api_settle_abort_skips_pending_request_errors"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_explicit_abort_fails_pending_requests_fifo", "--", "--exact"]
+from = '''        for (req_target, req_ev) in aborted_requests {
+            event_target::dispatch(host, &req_target, &req_ev);
+        }'''
+to = '''        let _ = aborted_requests;'''
+
+[[mutant]]
+name = "dom_api_revert_overwrites_created_store_name"
+file = "crates/dom_api/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_upgrade_abort_reverts_metadata_synchronously", "--", "--exact"]
+from = '''            if st.created_in_upgrade {
+                st.deleted = true;
+                st.index_names.clear();
+            }'''
+to = '''            if st.created_in_upgrade {
+                st.name.clear();
+                st.deleted = true;
+                st.index_names.clear();
+            }'''
+
+[[mutant]]
+name = "dom_js_put_skips_readonly_check_before_serialize"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_crud_inline_out_of_line_and_compound_keys", "--", "--exact"]
+from = '''    if mode == IdbTxMode::ReadOnly {
+        return Some(Err(IdbPutFailure::ReadOnly));
+    }'''
+to = '''    if false && mode == IdbTxMode::ReadOnly {
+        return Some(Err(IdbPutFailure::ReadOnly));
+    }'''
+
+[[mutant]]
+name = "dom_js_put_extracts_from_original_instead_of_clone"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_auto_increment_key_injection_and_getter_once", "--", "--exact"]
+from = '''        let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;'''
+to = '''        let clone = value;'''
+
+[[mutant]]
+name = "dom_js_can_inject_accepts_non_object_intermediate"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_auto_increment_key_injection_and_getter_once", "--", "--exact"]
+from = '''    Some(cur.is_object())'''
+to = '''    let _ = cur;
+    Some(true)'''
+
+[[mutant]]
+name = "dom_js_inject_key_skipped"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_auto_increment_key_injection_and_getter_once", "--", "--exact"]
+from = '''        inject_key_if_missing(scope, val, key_val, path);'''
+to = '''        let _ = (key_val, path);'''
+
+[[mutant]]
+name = "dom_js_eval_key_path_skips_string_length"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::object_store_crud_inline_out_of_line_and_compound_keys", "--", "--exact"]
+from = '''            if cur.is_string() {
+                let s = v8::Local::<v8::String>::try_from(cur).ok()?;'''
+to = '''            if false && cur.is_string() {
+                let s = v8::Local::<v8::String>::try_from(cur).ok()?;'''
+
+[[mutant]]
+name = "dom_api_deactivate_context_skips_non_upgrade"
+file = "crates/dom_js/src/indexed_db.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "indexed_db::transaction_deactivation_timing_non_upgrade", "--", "--exact"]
+from = '''    if state.caches.indexed_db.scopes.is_empty() {
+        return;
+    }'''
+to = '''    let _ = state;
+    return;'''

@@ -7,12 +7,16 @@
 use std::collections::HashMap;
 
 use dom::{
-    EventTargetImpl, ExecutionContext, IdbKeyRange, IdbRequestResultKind, IdbTargetState, ObjectRef,
+    EventTargetImpl, ExecutionContext, IdbKeyRange, IdbObjectStore, IdbRequestResultKind,
+    IdbTargetState, IdbTxLifecycle, IdbTxMode, ObjectRef,
 };
+use dom_api::{IdbPreparedPut, IdbPutFailure};
 use elise::{Gc, Persistent};
+use protocol::BigBuffer;
 use protocol::indexed_db::{
-    EncodedIdbKey, IdbDatabaseInfo, IdbHostRequest, IdbKey, IdbString, IdbWireError,
-    MAX_DB_VERSION, MAX_KEY_DEPTH, decode_key,
+    EncodedIdbKey, IdbDatabaseInfo, IdbHostRequest, IdbKey, IdbKeyPath,
+    IdbKeyRange as WireKeyRange, IdbString, IdbWireError, MAX_DB_VERSION, MAX_IPC_PAYLOAD_BYTES,
+    MAX_KEY_DEPTH, decode_key,
 };
 
 use crate::state::{Scope, State};
@@ -173,6 +177,477 @@ pub(crate) fn read_store_names(
         }
     }
     Some(vec![read_utf16_string(scope, value)?])
+}
+
+/// Reads an optional `(DOMString or sequence<DOMString>)?` dictionary member
+/// for `IDBObjectStoreParameters.keyPath` preserving raw UTF-16 code units.
+pub(crate) fn read_idb_key_path(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<Option<IdbKeyPath>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        let method = obj.get(scope, iter_sym.into())?;
+        if !method.is_null_or_undefined() {
+            let names = read_store_names(scope, value)?;
+            return Some(Some(IdbKeyPath::Sequence(
+                names.into_iter().map(IdbString).collect(),
+            )));
+        }
+    }
+    Some(Some(IdbKeyPath::Single(IdbString(read_utf16_string(
+        scope, value,
+    )?))))
+}
+
+/// Reads an optional `[EnforceRange] unsigned long` count for `getAll` /
+/// `getAllKeys` (`undefined` yields `Some(None)`).
+pub(crate) fn read_enforce_range_u32(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Option<Option<u32>> {
+    if value.is_undefined() {
+        return Some(None);
+    }
+    let number = value.to_number(scope)?.value();
+    if !number.is_finite() {
+        crate::throw_type_error(scope, "Value is outside the 'unsigned long' value range.");
+        return None;
+    }
+    let truncated = number.trunc();
+    let normalized = if truncated == 0.0 { 0.0 } else { truncated };
+    if normalized < 0.0 || normalized > f64::from(u32::MAX) {
+        crate::throw_type_error(scope, "Value is outside the 'unsigned long' value range.");
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "normalized is finite, integral, and within [0.0, u32::MAX]"
+    )]
+    Some(Some(normalized as u32))
+}
+
+/// Converts a JS query parameter to a wire [`WireKeyRange`]. When `optional` is
+/// `true`, `null` and `undefined` yield an unbounded range.
+pub(crate) fn read_query_arg<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    value: v8::Local<'s, v8::Value>,
+    optional: bool,
+) -> Option<Result<WireKeyRange, ()>> {
+    if value.is_null_or_undefined() {
+        return Some(if optional {
+            Ok(WireKeyRange::unbounded())
+        } else {
+            Err(())
+        });
+    }
+    if bindings::is_wrapper::<IdbKeyRange>(scope.scope(), value)
+        && let Ok(obj) = v8::Local::<v8::Object>::try_from(value)
+    {
+        let (state, mut no_gc) = scope.state();
+        let data = state.dom.read(|cx| {
+            let range = no_gc.unwrap::<IdbKeyRange>(cx.gc, obj)?;
+            cx.with_idb_key_range(range, Clone::clone)
+        });
+        let Some(data) = data else {
+            return Some(Err(()));
+        };
+        let lower = match data.lower {
+            Some(bytes) => match EncodedIdbKey::from_validated_bytes(bytes) {
+                Ok(key) => Some(key),
+                Err(_) => return Some(Err(())),
+            },
+            None => None,
+        };
+        let upper = match data.upper {
+            Some(bytes) => match EncodedIdbKey::from_validated_bytes(bytes) {
+                Ok(key) => Some(key),
+                Err(_) => return Some(Err(())),
+            },
+            None => None,
+        };
+        let range = WireKeyRange {
+            lower,
+            upper,
+            lower_open: data.lower_open,
+            upper_open: data.upper_open,
+        };
+        return Some(range.validate().map(|()| range).map_err(|_| ()));
+    }
+    match js_value_to_idb_key(scope.scope(), value)? {
+        Ok(key) => Some(Ok(WireKeyRange::only(key))),
+        Err(()) => Some(Err(())),
+    }
+}
+
+const LENGTH_UTF16: [u16; 6] = [
+    b'l' as u16,
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'h' as u16,
+];
+
+enum KeyExtract {
+    Found(EncodedIdbKey),
+    Missing,
+    Invalid,
+}
+
+fn deserialize_stored_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    crate::serialize::deserialize_message(
+        scope,
+        dom::SerializedMessage {
+            bytes,
+            transferred: None,
+            ports: Vec::new(),
+            agent_cluster: None,
+        },
+        Vec::new(),
+    )
+}
+
+/// Evaluates a single IndexedDB key path string on a freshly deserialized clone
+/// (W3C IndexedDB 3.0 §4.7). Returns `None` if V8 threw, `Some(None)` on
+/// evaluation failure (missing own property, primitive receiver, or
+/// `undefined`), and `Some(Some(value))` otherwise.
+fn evaluate_single_key_path<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: v8::Local<'s, v8::Value>,
+    path: &IdbString,
+) -> Option<Option<v8::Local<'s, v8::Value>>> {
+    if path.is_empty() {
+        return Some(Some(root));
+    }
+    let mut cur = root;
+    for seg in path.as_units().split(|&unit| unit == u16::from(b'.')) {
+        if seg == LENGTH_UTF16 {
+            if cur.is_string() {
+                let s = v8::Local::<v8::String>::try_from(cur).ok()?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "V8 string length fits well within IEEE 754 f64 exact integers"
+                )]
+                let len = s.length() as f64;
+                cur = v8::Number::new(scope, len).into();
+                continue;
+            }
+            if cur.is_array() {
+                let arr = v8::Local::<v8::Array>::try_from(cur).ok()?;
+                cur = v8::Number::new(scope, f64::from(arr.length())).into();
+                continue;
+            }
+        }
+        if !cur.is_object() {
+            return Some(None);
+        }
+        let Ok(obj) = v8::Local::<v8::Object>::try_from(cur) else {
+            return Some(None);
+        };
+        let key_str = new_utf16_string(scope, seg)?;
+        if !obj.has_own_property(scope, key_str.into())? {
+            return Some(None);
+        }
+        let next = obj.get(scope, key_str.into())?;
+        if next.is_undefined() {
+            return Some(None);
+        }
+        cur = next;
+    }
+    Some(Some(cur))
+}
+
+fn extract_key_from_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    clone: v8::Local<'s, v8::Value>,
+    key_path: &IdbKeyPath,
+) -> Option<KeyExtract> {
+    match key_path {
+        IdbKeyPath::Single(path) => match evaluate_single_key_path(scope, clone, path)? {
+            None => Some(KeyExtract::Missing),
+            Some(val) => match js_value_to_idb_key(scope, val)? {
+                Ok(key) => Some(KeyExtract::Found(key)),
+                Err(()) => Some(KeyExtract::Invalid),
+            },
+        },
+        IdbKeyPath::Sequence(paths) => {
+            let mut items = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(val) = evaluate_single_key_path(scope, clone, path)? else {
+                    return Some(KeyExtract::Missing);
+                };
+                let Ok(encoded) = js_value_to_idb_key(scope, val)? else {
+                    return Some(KeyExtract::Invalid);
+                };
+                let Ok(decoded) = encoded.decode() else {
+                    return Some(KeyExtract::Invalid);
+                };
+                items.push(decoded);
+            }
+            match IdbKey::Array(items).encode() {
+                Ok(encoded) => Some(KeyExtract::Found(encoded)),
+                Err(_) => Some(KeyExtract::Invalid),
+            }
+        }
+    }
+}
+
+/// Checks whether a generated numeric key could be injected along `path` into
+/// `clone` (W3C IndexedDB 3.0 §4.7).
+fn can_inject_key_into_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    clone: v8::Local<'s, v8::Value>,
+    path: &IdbString,
+) -> Option<bool> {
+    if path.is_empty() {
+        return Some(false);
+    }
+    let segments: Vec<&[u16]> = path
+        .as_units()
+        .split(|&unit| unit == u16::from(b'.'))
+        .collect();
+    let prefix_len = segments.len().saturating_sub(1);
+    let mut cur = clone;
+    for seg in segments.iter().take(prefix_len) {
+        if !cur.is_object() {
+            return Some(false);
+        }
+        let Ok(obj) = v8::Local::<v8::Object>::try_from(cur) else {
+            return Some(false);
+        };
+        let key_str = new_utf16_string(scope, seg)?;
+        if !obj.has_own_property(scope, key_str.into())? {
+            return Some(true);
+        }
+        cur = obj.get(scope, key_str.into())?;
+    }
+    Some(cur.is_object())
+}
+
+/// Injects `key_val` into a freshly deserialized record along `path` when the
+/// serialized snapshot did not already hold a valid inline key (W3C IndexedDB
+/// 3.0 §4.7).
+fn inject_key_if_missing<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: v8::Local<'s, v8::Value>,
+    key_val: v8::Local<'s, v8::Value>,
+    path: &IdbString,
+) {
+    if path.is_empty() || matches!(evaluate_single_key_path(scope, target, path), Some(Some(_))) {
+        return;
+    }
+    let segments: Vec<&[u16]> = path
+        .as_units()
+        .split(|&unit| unit == u16::from(b'.'))
+        .collect();
+    let Some((&last, prefix)) = segments.split_last() else {
+        return;
+    };
+    let mut cur = target;
+    for &seg in prefix {
+        let Ok(obj) = v8::Local::<v8::Object>::try_from(cur) else {
+            return;
+        };
+        let Some(key_str) = new_utf16_string(scope, seg) else {
+            return;
+        };
+        let has_own = obj.has_own_property(scope, key_str.into()).unwrap_or(false);
+        cur = if has_own {
+            let Some(next) = obj.get(scope, key_str.into()) else {
+                return;
+            };
+            next
+        } else {
+            let fresh = v8::Object::new(scope);
+            obj.create_data_property(scope, key_str.into(), fresh.into());
+            fresh.into()
+        };
+    }
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(cur)
+        && let Some(last_str) = new_utf16_string(scope, last)
+    {
+        obj.create_data_property(scope, last_str.into(), key_val);
+    }
+}
+
+/// Validates `IDBObjectStore.put(value, key)` / `add(value, key)` preconditions
+/// in W3C step order before running `StructuredSerializeForStorage(value)` and,
+/// when the store uses inline keys, deserializing the snapshot to extract or
+/// verify injectability of the primary key without re-invoking input getters.
+pub(crate) fn prepare_put_input<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    this_obj: v8::Local<'s, v8::Object>,
+    value: v8::Local<'s, v8::Value>,
+    key_val: v8::Local<'s, v8::Value>,
+) -> Option<Result<IdbPreparedPut, IdbPutFailure>> {
+    let meta = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let store = no_gc.unwrap::<IdbObjectStore>(cx.gc, this_obj)?;
+            let (deleted, key_path_blob, auto_increment) = cx
+                .with_idb_object_store(store, |st| {
+                    (st.deleted, st.key_path_blob.clone(), st.auto_increment)
+                })?;
+            let tx = cx.idb_object_store_transaction(store)?;
+            let (lifecycle, mode) = cx.with_idb_state(tx, |st| match st {
+                IdbTargetState::Transaction {
+                    lifecycle, mode, ..
+                } => (*lifecycle, *mode),
+                _ => (IdbTxLifecycle::Finished, IdbTxMode::ReadOnly),
+            })?;
+            Some((deleted, lifecycle, mode, key_path_blob, auto_increment))
+        })
+    };
+    let Some((deleted, lifecycle, mode, key_path_blob, auto_increment)) = meta else {
+        return Some(Err(IdbPutFailure::Deleted));
+    };
+    if deleted {
+        return Some(Err(IdbPutFailure::Deleted));
+    }
+    if lifecycle != IdbTxLifecycle::Active {
+        return Some(Err(IdbPutFailure::Inactive));
+    }
+    if mode == IdbTxMode::ReadOnly {
+        return Some(Err(IdbPutFailure::ReadOnly));
+    }
+    let key_path = key_path_blob
+        .as_deref()
+        .and_then(|blob| IdbKeyPath::decode_blob(blob).ok());
+    let has_explicit_key = !key_val.is_undefined();
+    if key_path.is_some() && has_explicit_key {
+        return Some(Err(IdbPutFailure::Data(
+            "The object store uses in-line keys and the key parameter was provided.",
+        )));
+    }
+    if key_path.is_none() && !auto_increment && !has_explicit_key {
+        return Some(Err(IdbPutFailure::Data(
+            "The object store uses out-of-line keys and has no key generator and the key parameter was not provided.",
+        )));
+    }
+    let v8_scope = scope.scope();
+    let mut effective_key = if has_explicit_key {
+        match js_value_to_idb_key(v8_scope, key_val)? {
+            Ok(encoded) => Some(encoded),
+            Err(()) => {
+                return Some(Err(IdbPutFailure::Data(
+                    "The parameter is not a valid key.",
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let bytes = crate::serialize::serialize_for_storage(v8_scope, value)?;
+    if bytes.len() > MAX_IPC_PAYLOAD_BYTES {
+        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    }
+    if let Some(ref kp) = key_path {
+        let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;
+        match extract_key_from_value(v8_scope, clone, kp)? {
+            KeyExtract::Found(encoded) => effective_key = Some(encoded),
+            KeyExtract::Invalid => {
+                return Some(Err(IdbPutFailure::Data(
+                    "Evaluating the object store's key path yielded a value that is not a valid key.",
+                )));
+            }
+            KeyExtract::Missing => {
+                let injectable = auto_increment
+                    && matches!(kp, IdbKeyPath::Single(path) if can_inject_key_into_value(v8_scope, clone, path) == Some(true));
+                if !injectable {
+                    return Some(Err(IdbPutFailure::Data(
+                        "Evaluating the object store's key path did not yield a value.",
+                    )));
+                }
+                effective_key = None;
+            }
+        }
+    }
+    if effective_key
+        .as_ref()
+        .is_some_and(|k| k.as_bytes().len() > MAX_IPC_PAYLOAD_BYTES)
+    {
+        return Some(Err(IdbPutFailure::PayloadTooLarge));
+    }
+    Some(Ok(IdbPreparedPut {
+        key: effective_key,
+        value: BigBuffer::from(bytes),
+    }))
+}
+
+/// Materializes and caches `IDBObjectStore.keyPath` (preserving JS `Array`
+/// identity across repeated reads of a sequence key path).
+pub(crate) fn object_store_key_path_value<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    store: &Persistent<IdbObjectStore>,
+) -> v8::Local<'s, v8::Value> {
+    let cached = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let s = store.get(cx.gc);
+            let (edge, computed) = cx.idb_object_store_key_path_cache(s);
+            if computed {
+                Ok(no_gc.strong_value(edge))
+            } else {
+                Err(cx
+                    .with_idb_object_store(s, |st| st.key_path_blob.clone())
+                    .flatten())
+            }
+        })
+    };
+    let blob = match cached {
+        Ok(Some(val)) => return val,
+        Ok(None) | Err(None) => return v8::null(scope.scope()).into(),
+        Err(Some(blob)) => blob,
+    };
+    let v8_scope = scope.scope();
+    let val: v8::Local<'s, v8::Value> = match IdbKeyPath::decode_blob(&blob) {
+        Ok(IdbKeyPath::Single(path)) => new_utf16_string(v8_scope, path.as_units())
+            .map_or_else(|| v8::null(v8_scope).into(), Into::into),
+        Ok(IdbKeyPath::Sequence(paths)) => {
+            let len = i32::try_from(paths.len()).unwrap_or(i32::MAX);
+            let array = v8::Array::new(v8_scope, len);
+            for (idx, path) in paths.iter().enumerate() {
+                if let (Ok(js_idx), Some(s)) = (
+                    u32::try_from(idx),
+                    new_utf16_string(v8_scope, path.as_units()),
+                ) {
+                    array.set_index(v8_scope, js_idx, s.into());
+                }
+            }
+            array.into()
+        }
+        Err(_) => v8::null(v8_scope).into(),
+    };
+    let (state, mut no_gc) = scope.state();
+    state.dom.read(|cx| {
+        let s = store.get(cx.gc);
+        let (edge, _) = cx.idb_object_store_key_path_cache(s);
+        no_gc.set_strong_value(edge, val);
+        cx.mark_idb_object_store_key_path_cached(s);
+    });
+    val
+}
+
+/// Wraps an `IDBObjectStore` returned by `IDBRequest.source`.
+pub(crate) fn request_source_value<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    store: &Persistent<IdbObjectStore>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            crate::listeners::have(&mut no_gc, cx, ObjectRef::IdbObjectStore(store.get(cx.gc)))
+        })
+    };
+    crate::listeners::wrap(scope, obj).into()
 }
 
 /// Reads an optional `[EnforceRange] unsigned long long` bounded to
@@ -496,23 +971,35 @@ pub(crate) fn key_range_bound_value<'s>(
     val
 }
 
-/// Materializes the settled `IDBRequest.result` value.
+/// Materializes and caches the settled `IDBRequest.result` value (applying
+/// read-time primary key injection for `autoIncrement` inline-key stores).
 pub(crate) fn request_result_value<'s>(
     scope: &mut Scope<'_, 's, '_>,
     request: &Persistent<EventTargetImpl>,
 ) -> v8::Local<'s, v8::Value> {
     enum ResultSlot<'s> {
+        Cached(v8::Local<'s, v8::Value>),
         Undefined,
-        Edge(v8::Local<'s, v8::Value>),
         Database(dom::ObjectRoot),
+        Kind(IdbRequestResultKind),
     }
 
     let slot = {
         let (state, mut no_gc) = scope.state();
         state.dom.read(|cx| {
             let req = request.get(cx.gc);
+            if let Some((edge, true)) = cx.idb_result_cache(req) {
+                return no_gc
+                    .strong_value(edge)
+                    .map_or(ResultSlot::Undefined, ResultSlot::Cached);
+            }
             let kind = cx.with_idb_state(req, |st| match st {
-                IdbTargetState::Request { result_kind, .. } => *result_kind,
+                IdbTargetState::Request { result_kind, .. } => match result_kind {
+                    IdbRequestResultKind::Undefined => IdbRequestResultKind::Undefined,
+                    IdbRequestResultKind::Database => IdbRequestResultKind::Database,
+                    IdbRequestResultKind::Edge => IdbRequestResultKind::Edge,
+                    other => std::mem::replace(other, IdbRequestResultKind::Edge),
+                },
                 _ => IdbRequestResultKind::Undefined,
             });
             match kind {
@@ -523,24 +1010,129 @@ pub(crate) fn request_result_value<'s>(
                 Some(IdbRequestResultKind::Edge) => cx
                     .idb_result_edge(req)
                     .and_then(|edge| no_gc.strong_value(edge))
-                    .map_or(ResultSlot::Undefined, ResultSlot::Edge),
-                _ => ResultSlot::Undefined,
+                    .map_or(ResultSlot::Undefined, ResultSlot::Cached),
+                Some(IdbRequestResultKind::Undefined) | None => ResultSlot::Undefined,
+                Some(other) => ResultSlot::Kind(other),
             }
         })
     };
-    match slot {
-        ResultSlot::Undefined => v8::undefined(scope.scope()).into(),
-        ResultSlot::Edge(val) => val,
-        ResultSlot::Database(root) => {
-            let obj = {
-                let (state, mut no_gc) = scope.state();
-                state
-                    .dom
-                    .read(|cx| crate::listeners::have(&mut no_gc, cx, root.get(cx.gc)))
-            };
-            crate::listeners::wrap(scope, obj).into()
+    let val: v8::Local<'s, v8::Value> =
+        match slot {
+            ResultSlot::Cached(val) => return val,
+            ResultSlot::Undefined => return v8::undefined(scope.scope()).into(),
+            ResultSlot::Database(root) => {
+                let obj = {
+                    let (state, mut no_gc) = scope.state();
+                    state
+                        .dom
+                        .read(|cx| crate::listeners::have(&mut no_gc, cx, root.get(cx.gc)))
+                };
+                return crate::listeners::wrap(scope, obj).into();
+            }
+            ResultSlot::Kind(kind) => {
+                let v8_scope = scope.scope();
+                match kind {
+                    IdbRequestResultKind::Key(raw)
+                    | IdbRequestResultKind::OptionalKey(Some(raw)) => decode_key(&raw)
+                        .ok()
+                        .and_then(|key| idb_key_to_js_value(v8_scope, &key))
+                        .unwrap_or_else(|| v8::undefined(v8_scope).into()),
+                    IdbRequestResultKind::OptionalKey(None)
+                    | IdbRequestResultKind::Undefined
+                    | IdbRequestResultKind::Database
+                    | IdbRequestResultKind::Edge => v8::undefined(v8_scope).into(),
+                    IdbRequestResultKind::Value {
+                        bytes,
+                        inject_key,
+                        inject_key_path_blob,
+                    } => deserialize_record_value(
+                        v8_scope,
+                        bytes,
+                        inject_key.as_deref(),
+                        inject_key_path_blob
+                            .as_deref()
+                            .and_then(|b| match IdbKeyPath::decode_blob(b) {
+                                Ok(IdbKeyPath::Single(path)) => Some(path),
+                                _ => None,
+                            })
+                            .as_ref(),
+                    ),
+                    IdbRequestResultKind::Values {
+                        entries,
+                        inject_key_path_blob,
+                    } => {
+                        let single_path = inject_key_path_blob.as_deref().and_then(|b| {
+                            match IdbKeyPath::decode_blob(b) {
+                                Ok(IdbKeyPath::Single(path)) => Some(path),
+                                _ => None,
+                            }
+                        });
+                        let len = i32::try_from(entries.len()).unwrap_or(i32::MAX);
+                        let array = v8::Array::new(v8_scope, len);
+                        for (idx, (bytes, key_bytes)) in entries.into_iter().enumerate() {
+                            if let Ok(js_idx) = u32::try_from(idx) {
+                                let item = deserialize_record_value(
+                                    v8_scope,
+                                    bytes,
+                                    key_bytes.as_deref(),
+                                    single_path.as_ref(),
+                                );
+                                array.set_index(v8_scope, js_idx, item);
+                            }
+                        }
+                        array.into()
+                    }
+                    IdbRequestResultKind::Keys(keys) => {
+                        let len = i32::try_from(keys.len()).unwrap_or(i32::MAX);
+                        let array = v8::Array::new(v8_scope, len);
+                        for (idx, raw) in keys.into_iter().enumerate() {
+                            if let Ok(js_idx) = u32::try_from(idx)
+                                && let Ok(key) = decode_key(&raw)
+                                && let Some(item) = idb_key_to_js_value(v8_scope, &key)
+                            {
+                                array.set_index(v8_scope, js_idx, item);
+                            }
+                        }
+                        array.into()
+                    }
+                    IdbRequestResultKind::Count(count) => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "WebIDL unsigned long long count converts via IEEE 754 Number"
+                        )]
+                        let num = count as f64;
+                        v8::Number::new(v8_scope, num).into()
+                    }
+                }
+            }
+        };
+    let (state, mut no_gc) = scope.state();
+    state.dom.read(|cx| {
+        let req = request.get(cx.gc);
+        if let Some(edge) = cx.idb_result_edge(req) {
+            no_gc.set_strong_value(edge, val);
+            cx.set_idb_result_cached(req, true);
         }
+    });
+    val
+}
+
+fn deserialize_record_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+    inject_key: Option<&[u8]>,
+    inject_path: Option<&IdbString>,
+) -> v8::Local<'s, v8::Value> {
+    let Some(val) = deserialize_stored_bytes(scope, bytes) else {
+        return v8::undefined(scope).into();
+    };
+    if let (Some(raw_key), Some(path)) = (inject_key, inject_path)
+        && let Ok(key) = decode_key(raw_key)
+        && let Some(key_val) = idb_key_to_js_value(scope, &key)
+    {
+        inject_key_if_missing(scope, val, key_val, path);
     }
+    val
 }
 
 /// Materializes and caches a `DOMException` on an `IDBRequest` or

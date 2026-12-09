@@ -144,6 +144,7 @@ pub struct CursorEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxOp {
     CreateObjectStore {
+        store_id: i64,
         name: IdbString,
         key_path: Option<IdbKeyPath>,
         auto_increment: bool,
@@ -247,6 +248,7 @@ pub enum TxOpResult {
     IndexCreated(IdbIndexMetadata),
     Key(EncodedIdbKey),
     OptionalValue(Option<Vec<u8>>),
+    OptionalRecord(Option<RecordEntry>),
     OptionalKey(Option<EncodedIdbKey>),
     Values(Vec<Vec<u8>>),
     Keys(Vec<EncodedIdbKey>),

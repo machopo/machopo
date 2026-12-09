@@ -286,6 +286,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     tx,
                     10 + idx as u64,
                     TxOp::CreateObjectStore {
+                        store_id: (idx + 1) as i64,
                         name: name.clone(),
                         key_path: None,
                         auto_increment: false,
@@ -299,6 +300,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                 }
             }
             // Validation failures and rename rules.
+            let next_store_id = (names_unsorted.len() + 1) as i64;
             assert_eq!(
                 run_op(
                     e,
@@ -306,6 +308,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     tx,
                     50,
                     TxOp::CreateObjectStore {
+                        store_id: next_store_id,
                         name: s(""),
                         key_path: None,
                         auto_increment: false,
@@ -320,6 +323,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     tx,
                     51,
                     TxOp::CreateObjectStore {
+                        store_id: next_store_id,
                         name: s("bad"),
                         key_path: Some(IdbKeyPath::Single(s("3invalid"))),
                         auto_increment: false,
@@ -334,6 +338,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     tx,
                     52,
                     TxOp::CreateObjectStore {
+                        store_id: next_store_id,
                         name: s("bad-auto-empty"),
                         key_path: Some(IdbKeyPath::Single(s(""))),
                         auto_increment: true,
@@ -348,6 +353,7 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                     tx,
                     53,
                     TxOp::CreateObjectStore {
+                        store_id: next_store_id,
                         name: s("bad-auto-seq"),
                         key_path: Some(IdbKeyPath::Sequence(vec![s("a")])),
                         auto_increment: true,
@@ -408,12 +414,29 @@ fn schema_lifecycle_and_utf16_name_ordering() {
                 TxOp::DeleteObjectStore { store_id: first_id },
             )
             .unwrap();
+            // Reject reusing a deleted store_id below next_store_id.
+            assert_eq!(
+                run_op(
+                    e,
+                    client,
+                    tx,
+                    49,
+                    TxOp::CreateObjectStore {
+                        store_id: first_id,
+                        name: s("stale-deleted-id"),
+                        key_path: None,
+                        auto_increment: false,
+                    },
+                ),
+                Err(IdbError::Data)
+            );
             let recreated = run_op(
                 e,
                 client,
                 tx,
                 58,
                 TxOp::CreateObjectStore {
+                    store_id: next_store_id,
                     name: s("temp"),
                     key_path: None,
                     auto_increment: false,
@@ -511,6 +534,7 @@ fn versionchange_abort_and_close_during_upgrade() {
         tx1,
         2,
         TxOp::CreateObjectStore {
+            store_id: 1,
             name: s("s"),
             key_path: None,
             auto_increment: false,
@@ -566,6 +590,7 @@ fn versionchange_abort_and_close_during_upgrade() {
                 tx,
                 11,
                 TxOp::CreateObjectStore {
+                    store_id: 1,
                     name: s("items"),
                     key_path: None,
                     auto_increment: false,
@@ -740,6 +765,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 tx,
                 2,
                 TxOp::CreateObjectStore {
+                    store_id: 1,
                     name: s("auto"),
                     key_path: None,
                     auto_increment: true,
@@ -755,6 +781,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 tx,
                 3,
                 TxOp::CreateObjectStore {
+                    store_id: 2,
                     name: s("manual"),
                     key_path: None,
                     auto_increment: false,
@@ -1123,6 +1150,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 tx,
                 2,
                 TxOp::CreateObjectStore {
+                    store_id: 1,
                     name: s("users"),
                     key_path: None,
                     auto_increment: true,
@@ -1511,6 +1539,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
                 tx,
                 2,
                 TxOp::CreateObjectStore {
+                    store_id: 1,
                     name: s("items"),
                     key_path: None,
                     auto_increment: false,
@@ -1862,6 +1891,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
                 tx,
                 2,
                 TxOp::CreateObjectStore {
+                    store_id: 1,
                     name: s("a"),
                     key_path: None,
                     auto_increment: false,
@@ -1876,6 +1906,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
                 tx,
                 3,
                 TxOp::CreateObjectStore {
+                    store_id: 2,
                     name: s("b"),
                     key_path: None,
                     auto_increment: false,
@@ -2301,6 +2332,7 @@ fn forget_client_aborts_uncommitted_write_and_unblocks_waiter() {
             tx,
             2,
             TxOp::CreateObjectStore {
+                store_id: 1,
                 name: s("s"),
                 key_path: None,
                 auto_increment: false,
@@ -2389,6 +2421,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
                         tx,
                         2,
                         TxOp::CreateObjectStore {
+                            store_id: 1,
                             name: s("s"),
                             key_path: None,
                             auto_increment: false,

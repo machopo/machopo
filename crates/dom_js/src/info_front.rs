@@ -1223,6 +1223,14 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.dict_nullable_number(dict, member))
     }
 
+    fn dict_idb_key_path(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<protocol::indexed_db::IdbKeyPath>>> {
+        self.with_scoped(|scoped| scoped.dict_idb_key_path(dict, member))
+    }
+
     fn dict_string(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -1793,6 +1801,34 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
 
     fn idb_enforce_range_u64_arg(&mut self, index: usize) -> Option<Option<u64>> {
         self.with_scoped(|scoped| scoped.idb_enforce_range_u64_arg(index))
+    }
+
+    fn idb_query_arg(
+        &mut self,
+        index: usize,
+        optional: bool,
+    ) -> Option<Result<protocol::indexed_db::IdbKeyRange, ()>> {
+        self.with_scoped(|scoped| scoped.idb_query_arg(index, optional))
+    }
+
+    fn idb_enforce_range_u32_arg(&mut self, index: usize) -> Option<Option<u32>> {
+        self.with_scoped(|scoped| scoped.idb_enforce_range_u32_arg(index))
+    }
+
+    fn idb_put_input_arg(
+        &mut self,
+        value_index: usize,
+        key_index: usize,
+    ) -> Option<Result<dom_api::IdbPreparedPut, dom_api::IdbPutFailure>> {
+        self.with_scoped(|scoped| scoped.idb_put_input_arg(value_index, key_index))
+    }
+
+    fn finish_idb_key_path(&mut self, store: Persistent<dom::IdbObjectStore>) {
+        self.with_scoped(|scoped| scoped.finish_idb_key_path(store));
+    }
+
+    fn finish_idb_request_source(&mut self, store: Persistent<dom::IdbObjectStore>) {
+        self.with_scoped(|scoped| scoped.finish_idb_request_source(store));
     }
 
     fn finish_idb_utf16(&mut self, units: Vec<u16>) {

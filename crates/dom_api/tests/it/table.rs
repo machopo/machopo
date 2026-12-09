@@ -315,6 +315,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "IDBFactory",
             "IDBDatabase",
             "IDBTransaction",
+            "IDBObjectStore",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -487,6 +488,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "IDBFactory"
                 | "IDBDatabase"
                 | "IDBTransaction"
+                | "IDBObjectStore"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);
@@ -530,6 +532,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "IDBDatabase",
             "IDBFactory",
             "IDBKeyRange",
+            "IDBObjectStore",
             "IDBOpenDBRequest",
             "IDBRequest",
             "IDBTransaction",

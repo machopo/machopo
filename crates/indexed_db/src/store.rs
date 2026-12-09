@@ -270,8 +270,19 @@ impl DatabaseStore {
         IdbDatabaseMetadata {
             name: self.name.clone(),
             version: self.working_version,
+            next_store_id: self.next_store_id,
+            next_index_id: self.next_index_id,
             object_stores,
         }
+    }
+
+    fn source_needs_key_injection(&self, source: QuerySource) -> bool {
+        let store_id = match source {
+            QuerySource::ObjectStore { store_id } | QuerySource::Index { store_id, .. } => store_id,
+        };
+        self.stores
+            .get(&store_id)
+            .is_some_and(|s| s.auto_increment && s.key_path.is_some())
     }
 
     pub(crate) fn begin_read(&mut self) -> Result<(), StoreError> {
@@ -352,11 +363,12 @@ impl DatabaseStore {
     ) -> Result<TxOpResult, StoreError> {
         match op {
             TxOp::CreateObjectStore {
+                store_id,
                 name,
                 key_path,
                 auto_increment,
             } => self
-                .create_object_store(name, key_path, auto_increment)
+                .create_object_store(store_id, name, key_path, auto_increment)
                 .map(TxOpResult::ObjectStoreCreated),
             TxOp::DeleteObjectStore { store_id } => self
                 .delete_object_store(store_id)
@@ -396,7 +408,14 @@ impl DatabaseStore {
                 self.delete(store_id, range).map(|()| TxOpResult::Unit)
             }
             TxOp::Clear { store_id } => self.clear(store_id).map(|()| TxOpResult::Unit),
-            TxOp::Get { source, range } => self.get(source, &range).map(TxOpResult::OptionalValue),
+            TxOp::Get { source, range } => {
+                if self.source_needs_key_injection(source) {
+                    self.get_all_records(source, &range, Some(1))
+                        .map(|mut records| TxOpResult::OptionalRecord(records.pop()))
+                } else {
+                    self.get(source, &range).map(TxOpResult::OptionalValue)
+                }
+            }
             TxOp::GetKey { source, range } => {
                 self.get_key(source, &range).map(TxOpResult::OptionalKey)
             }
@@ -404,7 +423,14 @@ impl DatabaseStore {
                 source,
                 range,
                 count,
-            } => self.get_all(source, &range, count).map(TxOpResult::Values),
+            } => {
+                if self.source_needs_key_injection(source) {
+                    self.get_all_records(source, &range, count)
+                        .map(TxOpResult::Records)
+                } else {
+                    self.get_all(source, &range, count).map(TxOpResult::Values)
+                }
+            }
             TxOp::GetAllKeys {
                 source,
                 range,
@@ -591,10 +617,15 @@ impl DatabaseStore {
 
     fn create_object_store(
         &mut self,
+        id: i64,
         name: IdbString,
         key_path: Option<IdbKeyPath>,
         auto_increment: bool,
     ) -> Result<IdbObjectStoreMetadata, StoreError> {
+        if id < self.next_store_id || self.stores.contains_key(&id) {
+            return Err(IdbError::Data.into());
+        }
+        let next_store_id = id.checked_add(1).ok_or(IdbError::Data)?;
         if let Some(kp) = &key_path {
             if !kp.is_valid() {
                 return Err(IdbError::Syntax.into());
@@ -612,10 +643,6 @@ impl DatabaseStore {
             .map(IdbKeyPath::encode_blob)
             .transpose()
             .map_err(|_| IdbError::Syntax)?;
-        let id = self.next_store_id;
-        let next_store_id = id
-            .checked_add(1)
-            .ok_or_else(|| IdbError::Unknown("object store id overflow".to_owned()))?;
         let auto_inc_flag = i64::from(auto_increment);
 
         self.with_savepoint(|conn| {
@@ -1100,8 +1127,78 @@ impl DatabaseStore {
             .query_map(params_from_iter(bind), |row| row.get::<_, Vec<u8>>(0))
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
         for row in rows {
-            out.push(row.map_err(map_sqlite_err)?);
+            let value = row.map_err(map_sqlite_err)?;
+            total_bytes = total_bytes
+                .checked_add(value.len())
+                .ok_or(IdbError::PayloadTooLarge)?;
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbError::PayloadTooLarge.into());
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    fn get_all_records(
+        &mut self,
+        source: QuerySource,
+        range: &IdbKeyRange,
+        count: Option<u32>,
+    ) -> Result<Vec<RecordEntry>, StoreError> {
+        range.validate().map_err(|_| IdbError::Data)?;
+        self.ensure_source_exists(source)?;
+        let limit = count.filter(|&c| c > 0).map(i64::from);
+        let mut bind = Vec::new();
+        let sql = match source {
+            QuerySource::ObjectStore { store_id } => {
+                bind.push(SqlValue::Integer(store_id));
+                let mut where_sql = String::from("store_id = ?1");
+                append_range_predicates("key", range, &mut where_sql, &mut bind);
+                let mut query =
+                    format!("SELECT key, value FROM records WHERE {where_sql} ORDER BY key ASC");
+                append_limit(limit, &mut query, &mut bind);
+                query
+            }
+            QuerySource::Index { index_id, .. } => {
+                bind.push(SqlValue::Integer(index_id));
+                let mut where_sql = String::from("e.index_id = ?1");
+                append_range_predicates("e.index_key", range, &mut where_sql, &mut bind);
+                let mut query = format!(
+                    "SELECT r.key, r.value FROM index_entries e
+                     JOIN records r ON r.row_id = e.record_row_id
+                     WHERE {where_sql}
+                     ORDER BY e.index_key ASC, e.primary_key ASC"
+                );
+                append_limit(limit, &mut query, &mut bind);
+                query
+            }
+        };
+        let mut stmt = self.db.connection().prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
+        for row in rows {
+            let (raw_key, value) = row.map_err(map_sqlite_err)?;
+            let entry_bytes = raw_key
+                .len()
+                .checked_add(value.len())
+                .ok_or(IdbError::PayloadTooLarge)?;
+            total_bytes = total_bytes
+                .checked_add(entry_bytes)
+                .ok_or(IdbError::PayloadTooLarge)?;
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbError::PayloadTooLarge.into());
+            }
+            out.push(RecordEntry {
+                key: decode_stored_key(raw_key)?,
+                value,
+            });
         }
         Ok(out)
     }
@@ -1144,8 +1241,15 @@ impl DatabaseStore {
             .query_map(params_from_iter(bind), |row| row.get::<_, Vec<u8>>(0))
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
         for row in rows {
             let raw = row.map_err(map_sqlite_err)?;
+            total_bytes = total_bytes
+                .checked_add(raw.len())
+                .ok_or(IdbError::PayloadTooLarge)?;
+            if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                return Err(IdbError::PayloadTooLarge.into());
+            }
             out.push(decode_stored_key(raw)?);
         }
         Ok(out)

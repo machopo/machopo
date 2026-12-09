@@ -195,8 +195,9 @@ pub use image::{
 };
 pub use indexed_db::{
     DomStringList, IdbContextData, IdbFactory, IdbIndexMeta, IdbKeyRange, IdbKeyRangeData,
-    IdbReadyState, IdbRequestResultKind, IdbStoreMeta, IdbTargetData, IdbTargetKind,
-    IdbTargetState, IdbTxDurability, IdbTxLifecycle, IdbTxMode, IdbVersionChangeEventData,
+    IdbObjectStore, IdbObjectStoreState, IdbReadyState, IdbRequestResultKind, IdbStoreMeta,
+    IdbTargetData, IdbTargetKind, IdbTargetState, IdbTxDurability, IdbTxLifecycle, IdbTxMode,
+    IdbUpgradeSnapshot, IdbVersionChangeEventData,
 };
 pub use initiator::{LoadInitiator, StackAsker};
 pub use input::{

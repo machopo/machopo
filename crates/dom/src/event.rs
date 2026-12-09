@@ -396,6 +396,7 @@ pub enum ObjectRef<'gc> {
     DomStringList(Gc<'gc, crate::DomStringList>),
     IdbKeyRange(Gc<'gc, crate::IdbKeyRange>),
     IdbFactory(Gc<'gc, crate::IdbFactory>),
+    IdbObjectStore(Gc<'gc, crate::IdbObjectStore>),
 }
 
 impl<'gc> ObjectRef<'gc> {
@@ -479,6 +480,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomStringList(object) => object.erase(),
             Self::IdbKeyRange(object) => object.erase(),
             Self::IdbFactory(object) => object.erase(),
+            Self::IdbObjectStore(object) => object.erase(),
         }
     }
 }
@@ -498,6 +500,12 @@ impl<'gc> From<Gc<'gc, crate::IdbKeyRange>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::IdbFactory>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::IdbFactory>) -> Self {
         Self::IdbFactory(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::IdbObjectStore>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::IdbObjectStore>) -> Self {
+        Self::IdbObjectStore(object)
     }
 }
 
@@ -1027,6 +1035,7 @@ pub enum ObjectRoot {
     DomStringList(Persistent<crate::DomStringList>),
     IdbKeyRange(Persistent<crate::IdbKeyRange>),
     IdbFactory(Persistent<crate::IdbFactory>),
+    IdbObjectStore(Persistent<crate::IdbObjectStore>),
 }
 
 impl ObjectRoot {
@@ -1121,6 +1130,7 @@ impl ObjectRoot {
             Self::DomStringList(root) => ObjectRef::DomStringList(root.get(cx)),
             Self::IdbKeyRange(root) => ObjectRef::IdbKeyRange(root.get(cx)),
             Self::IdbFactory(root) => ObjectRef::IdbFactory(root.get(cx)),
+            Self::IdbObjectStore(root) => ObjectRef::IdbObjectStore(root.get(cx)),
         }
     }
 }
@@ -2389,6 +2399,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomStringList(list) => self.dom_string_list_wrapper_edge(list),
             ObjectRef::IdbKeyRange(range) => self.idb_key_range_wrapper_edge(range),
             ObjectRef::IdbFactory(factory) => self.idb_factory_wrapper_edge(factory),
+            ObjectRef::IdbObjectStore(store) => self.idb_object_store_wrapper_edge(store),
         }
     }
 
@@ -2577,6 +2588,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::IdbFactory(factory) => {
                 ObjectRoot::IdbFactory(Persistent::new(self.gc, factory))
+            }
+            ObjectRef::IdbObjectStore(store) => {
+                ObjectRoot::IdbObjectStore(Persistent::new(self.gc, store))
             }
         }
     }

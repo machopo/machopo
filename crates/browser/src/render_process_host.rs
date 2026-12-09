@@ -3152,6 +3152,7 @@ impl IoThreadHost {
             | IdbHostRequest::AckVersionChange { source, .. }
             | IdbHostRequest::CloseConnection { source, .. }
             | IdbHostRequest::BeginTransaction { source, .. }
+            | IdbHostRequest::SubmitOp { source, .. }
             | IdbHostRequest::CommitTransaction { source, .. }
             | IdbHostRequest::AbortTransaction { source, .. } => *source,
         };

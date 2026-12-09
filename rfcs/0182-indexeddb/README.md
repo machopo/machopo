@@ -1,7 +1,7 @@
 # RFC 0182：IndexedDB 核心
 
 - 開始日期：2026-12-09
-- 狀態：🚧 進行中（第 2 段，branch `0182`）
+- 狀態：🚧 進行中（第 3 段，branch `0182`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -78,11 +78,14 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 - 新增 `DOMStringList`、`IDBVersionChangeEvent`、`IDBKeyRange`（含完整 JS ↔ `IdbKey` 雙向轉換與 raw UTF-16 `IdbString` 支援）、`IDBRequest`、`IDBOpenDBRequest`、`IDBFactory`（`self.indexedDB` 於 opaque origin 維持存在，`open()`／`deleteDatabase()` 同步擲 `SecurityError`，`databases()` 回傳 rejected `Promise(SecurityError)`，Browser 側仍二次強制拒絕）、`IDBDatabase` 與 `IDBTransaction`（`commit()`、`abort()`、`durability` 字串反映、事件冒泡鏈 `IDBRequest → IDBTransaction → IDBDatabase`、listener 未捕獲例外或未 `preventDefault()` 的 `error` 事件自動 abort）。
 - 於 `dom_js` 的 `perform_microtask_checkpoint()`（主執行緒與 worker 兩處）排空微任務之後呼叫 `deactivate_pending_transactions()`（派發期間以 `dispatch_depth` 保護當前交易不誤關）；GC 保活比照 `xhr` 掛載惰性 `IndexedDbState` 於 `dom::ExecutionContext`。
 
-### 3. 第 3 段：`IDBObjectStore` CRUD 與 schema 操作（細部設計於開工前定案）
+### 3. 第 3 段：`IDBObjectStore` CRUD 與 schema 操作（決定 `3-1A`、`3-2A`）
 
-- `IDBDatabase.createObjectStore`／`deleteObjectStore` 與 `IDBObjectStore.name` rename（含 `versionchange` rollback 時 renderer 端 metadata snapshot 回復）。
-- `put`／`add`／`delete`／`clear`／`get`／`getKey`／`getAll`／`getAllKeys`／`count`。
-- JS 端的 key 抽取（支援字串與序列 `keyPath`、`.length`／`Blob` 等內建邊角）、`autoIncrement` key generator 推進與 key injection 規則。
+- `IdbDatabaseMetadata` 補上 `next_store_id: i64` 與 `next_index_id: i64`（直接來自 `db_meta`），`TxOp::CreateObjectStore` 改由呼叫端帶入 `store_id: i64`（Browser 側嚴格驗證 `store_id >= self.next_store_id`、無重複與無 `i64` 溢位後寫入並推進 `next_store_id = store_id + 1`）。
+- Wire 層於 `crates/protocol/src/indexed_db.rs` 新增 `IdbWireRecord`、`IdbWireOp`（`CreateObjectStore`、`DeleteObjectStore`、`RenameObjectStore`、`Put`、`Delete`、`Clear`、`Get`、`GetKey`、`GetAll`、`GetAllKeys`、`Count`）、`IdbWireOpResult`（所有值 payload 皆採 `BigBuffer`），並於 `IdbHostRequest`／`IdbClientEvent` 各新增單一封裝變體 `SubmitOp` 與 `OpResult`；`crates/browser/src/indexed_db.rs` 驗證名稱、`keyPath`、key bytes、range 與 64 MiB payload 上限（`getAll`／`getAllKeys` 總位元組亦受 64 MiB 上限約束，超限回 `PayloadTooLarge`）。
+- `IDBDatabase` 補上 `createObjectStore(name, options)` 與 `deleteObjectStore(name)`；`IDBTransaction` 補上 `objectStore(name)`（per-transaction 實例快取確保同一交易同 store 回傳同一 `IDBObjectStore` 實例，並供 `versionchange` abort 時立即同步回復 `db.version`、`db.objectStoreNames`、`tx.objectStoreNames` 以及既有／新建 store handle 的名稱與 `deleted` 狀態：既有 store 還原為升級前名稱、本次升級新建的 store 保留最後指定名稱）。
+- 新增 `[Exposed=(Window,Worker)] interface IDBObjectStore`（`name`［可於活躍 `versionchange` 內改名］、`keyPath`［陣列快取維持同實例］、`indexNames`、`transaction`、`autoIncrement`、`put`、`add`、`delete`、`clear`、`get`、`getKey`、`getAll`、`getAllKeys`、`count`），並將 `IDBRequest.source` 連回對應 `IDBObjectStore`；`request.result` 首次反序列化／解碼後快取於 `result_edge`。
+- `put`／`add` 嚴格先驗證 store 未刪除、交易為 `Active`、模式非 `readonly`、inline／out-of-line key 規則與顯式 key 合法性，再呼叫 `serialize_for_storage(value)`；若 store 具 `keyPath`（或第 4 段有 index），於 `dom_js` 以 `deserialize_message` 還原乾淨副本執行 `evaluate_key_path`（支援 `String.length` 與 `Array.length`，確保 getter 只呼叫一次且絕不改動原物件）。具 inline `keyPath` 且 `autoIncrement = true` 缺鍵時同步執行 `can_inject_key_into_value` 驗證（不可注入即同步擲 `DataError`）並送 `key: None` 給 Browser 產生主鍵；`get`／`getAll` 僅於 `auto_increment && key_path.is_some()` 的 store 併回 `primary_key`，renderer 反序列化後若該路徑無有效鍵值再注入。
+- `OpResult` 派發 `success`／`error`（`error` 可冒泡且可取消）時僅於交易仍為 `Inactive` 時暫時重新活化為 `Active`，未 `preventDefault()` 的 `error` 事件以該請求的錯誤中止交易（未捕獲 listener 例外則以 `AbortError` 中止），交易中止時依 FIFO 順序以 `AbortError` 結算所有未決請求後再派發交易 `abort` 事件。
 
 ### 4. 第 4 段：`IDBIndex`、`IDBCursor`、示範與 WPT 收斂（細部設計於開工前定案）
 
@@ -138,10 +141,11 @@ machopo 目前已有持久化的 `localStorage`／`sessionStorage`（[crates/bro
 9. **`2-1A`（IPC 訊息與 `RenderProcessHost` 路由）**：於 `RendererHostMsg`／`RendererMsg` 各新增 1 個封裝 variant（`IndexedDb`），由 `IoThreadHost` 直接驗證並轉送至 `StoragePartition` 的 `IndexedDbContext` 背景執行緒（不繞經 Browser UI thread），worker 回應比照 `ResourceResponse` 直接 `post_to_worker` 繞過 renderer main thread；第 2 段僅加入本段所需 wire 變體，不留未接線死協定，延續 `BigBuffer` 承載二進位欄位。不選 `2-1B`（經 UI thread 增加跳轉且不利 `SharedWorker`）與 `2-1C`（為每個 `ExecutionContext` 動態建 OS IPC 通道成本過高）。
 10. **`2-2A`（`StorageKey` 授權與 `ClientId` 清理粒度）**：wire 訊息不帶 `StorageKey`，僅帶 `IdbSource`（`Document { loader, scope_id }` 或 `Worker(WorkerToken)`），`IoThreadHost` 重用 `loaders` 與 `lookup_worker` 取得權威 `LoaderParams.storage_key`（一次覆蓋 `Window`、`DedicatedWorker`、`SharedWorker`），並為每個 `ExecutionContext` 配置 Browser 端單調 `ClientId`（同 `scope_id` 改綁 `loader` 視為 `BadMessage`；已撤銷 `loader`/`worker` 對晚到 factory 請求回 `Abort`）；opaque origin 採雙層守門（renderer 側依 WPT 同步對 `open()`／`deleteDatabase()` 擲 `SecurityError`、`databases()` 回傳 rejected `Promise`，Browser 側仍以 `serialize() == None` 強制拒絕）。不選 `2-2B`（全行程共用單一 `ClientId` 無法於單頁導覽或 `worker.terminate()` 獨立原子清理）與 `2-2C`（信任 renderer 自報 `StorageKey` 僅核對 `ProcessLock` 粒度過粗）。
 11. **`2-3A`（Microtask auto-commit 與 GC 保活掛勾點）**：在 `dom_js` 主執行緒與 worker 的 `perform_microtask_checkpoint()` 排空微任務之後呼叫 `deactivate_pending_transactions()`，事件派發期間以 `dispatch_depth` 保護外層正在派發的交易，對齊 WPT `transaction-deactivation-timing.any.js` 語意且零新增 `rusty_v8`／`elise` 改動；GC 保活比照 `xhr` 在 `dom::ExecutionContext` 掛載惰性 `IndexedDbState`（`elise` `Member` 追蹤）。不選 `2-3B`（建立交易時排入普通 FIFO microtask 會早於下一行 `Promise.then` 誤關交易）與 `2-3C`（延後至 macrotask 尾端 `after_task` 會使前一個 listener 新建的交易洩漏至下一個 listener）。
+12. **`3-1A`（`keyPath` 抽取、`autoIncrement` key injection 與序列化時機）**：`put`/`add` 通過同步前置檢核後先執行 `StructuredSerializeForStorage(value)`；僅在 store 具 `keyPath`（或第 4 段有 index）時反序列化乾淨副本做 `keyPath` 抽取（確保 getter 僅呼叫一次、免疫 Proxy 副作用且不改動呼叫端原物件）；inline `keyPath` 且 `autoIncrement = true` 缺鍵時同步執行 `can_inject` 檢查並送 `key: None` 給 Browser 端 SQLite 原子配號；讀取端（`get`／`getAll`／第 4 段 `cursor.value`）僅對 `auto_increment && key_path.is_some()` 的 store 併回 `primary_key`，由 renderer 反序列化後若該路徑無有效鍵值再注入（對齊 Chromium `IDBValueWrapper`／`InjectIDBKeyIntoV8Value`，不改 SQLite schema）。不選 `3-1B`（同步或兩段非同步 IPC 預取 `next_key` 會阻塞主執行緒或打亂 FIFO／產生空洞）與 `3-1C`（在無 sandbox 的 Browser 側改寫 V8 serialized bytes 風險高且破壞引擎無關邊界）。
+13. **`3-2A`（`createObjectStore` 同步 `store_id` 配號與 `versionchange` abort snapshot 回復）**：於 `IdbDatabaseMetadata` 補帶 `next_store_id` 與 `next_index_id`（取自既有 `db_meta`），利用 `versionchange` 獨佔資料庫的特性由 renderer 同步遞增配出正式 `store_id` 送進 `TxOp::CreateObjectStore`（Browser 側仍嚴格驗證 `store_id >= self.next_store_id` 且無溢位／重複後推進 `next_store_id = store_id + 1`，對齊 Chromium `max_object_store_id`），並於進入 `upgradeneeded` 時快照 `(old_version, next_store_id, next_index_id, stores)`，於交易中止（含 `transaction.abort()` 同步返回前）立即還原 `db`、`tx` 與既有關聯 `IDBObjectStore` 的 metadata（既有 store 回復原名、該次升級新建 store 保留最後指定名稱）。不選 `3-2B`（負數臨時 ID 映射表增加每筆 op 轉譯狀態）與 `3-2C`（同步 IPC 配號阻塞主執行緒）。
 
 ## 待決定
 
-- **第 3 段開工前**：`keyPath` 抽取／key injection 於 `dom_js` 的序列化順序（依規範 `StructuredSerializeForStorage` 與 `clone` 副本注入）。
 - **第 4 段開工前**：cursor 伺服器端狀態生命週期（交易結束自動釋放、上限與 `nextunique`/`prevunique` 掃描語意）、`IndexedDB/` WPT 納管粒度。
 
 ## 之後的可能

@@ -294,6 +294,7 @@ fn a_guest_gets_the_plain_members() {
             "IDBFactory",
             "IDBDatabase",
             "IDBTransaction",
+            "IDBObjectStore",
         ]
     );
     for interface in interfaces {

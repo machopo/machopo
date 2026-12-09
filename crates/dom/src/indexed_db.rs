@@ -114,6 +114,39 @@ pub enum IdbTxLifecycle {
     Finished,
 }
 
+/// Non-GC state backing an `IDBObjectStore` handle scoped to one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbObjectStoreState {
+    pub store_id: i64,
+    pub name: Vec<u16>,
+    pub key_path_blob: Option<Vec<u8>>,
+    pub auto_increment: bool,
+    pub index_names: Vec<Vec<u16>>,
+    pub deleted: bool,
+    pub created_in_upgrade: bool,
+}
+
+/// WebIDL `IDBObjectStore` (Chromium's `blink::IDBObjectStore`).
+#[derive(GcObject)]
+pub struct IdbObjectStore {
+    state: LocalExternal<Cell<Option<Box<IdbObjectStoreState>>>>,
+    transaction: Member<EventTargetImpl>,
+    key_path_edge: JsEdge,
+    key_path_cached: Cell<bool>,
+    wrapper: JsEdge,
+}
+
+/// Snapshot of a database's committed schema captured when `upgradeneeded`
+/// begins so aborting the `versionchange` transaction restores metadata
+/// synchronously (W3C IndexedDB 3.0 §5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbUpgradeSnapshot {
+    pub old_version: u64,
+    pub next_store_id: i64,
+    pub next_index_id: i64,
+    pub stores: Vec<IdbStoreMeta>,
+}
+
 /// Cached index descriptor mirrored from database metadata without coupling
 /// `dom` to `protocol`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +186,10 @@ pub enum IdbTargetState {
         loader: u64,
         name: Vec<u16>,
         version: u64,
+        next_store_id: i64,
+        next_index_id: i64,
         stores: Vec<IdbStoreMeta>,
+        upgrade_snapshot: Option<IdbUpgradeSnapshot>,
         close_pending: bool,
         closed: bool,
     },
@@ -175,11 +211,24 @@ pub enum IdbTargetState {
 }
 
 /// How an `IDBRequest`'s `result` getter materializes its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdbRequestResultKind {
     Undefined,
     Database,
     Edge,
+    Key(Vec<u8>),
+    OptionalKey(Option<Vec<u8>>),
+    Value {
+        bytes: Vec<u8>,
+        inject_key: Option<Vec<u8>>,
+        inject_key_path_blob: Option<Vec<u8>>,
+    },
+    Values {
+        entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        inject_key_path_blob: Option<Vec<u8>>,
+    },
+    Keys(Vec<Vec<u8>>),
+    Count(u64),
 }
 
 /// Shared GC payload for `IDBRequest`, `IDBOpenDBRequest`, `IDBDatabase`, and
@@ -191,7 +240,11 @@ pub struct IdbTargetData {
     parent: Member<EventTargetImpl>,
     db: Member<EventTargetImpl>,
     transaction: Member<EventTargetImpl>,
+    source_store: Member<IdbObjectStore>,
+    tx_stores: Member<HeapVector<IdbObjectStore>>,
+    tx_requests: Member<HeapVector<EventTargetImpl>>,
     result_edge: JsEdge,
+    result_cached: Cell<bool>,
     error_edge: JsEdge,
     error_cached: Cell<bool>,
     state: LocalExternal<Cell<Option<Box<IdbTargetState>>>>,
@@ -399,6 +452,61 @@ impl<'gc> Cx<'_, 'gc> {
         &factory.into_ref().wrapper
     }
 
+    /// Allocates a new transaction-scoped `IDBObjectStore` wrapper object.
+    pub fn create_idb_object_store(
+        &self,
+        transaction: Gc<'gc, EventTargetImpl>,
+        state: IdbObjectStoreState,
+    ) -> Gc<'gc, IdbObjectStore> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            IdbObjectStoreInit {
+                state: LocalExternal::new(Cell::new(Some(Box::new(state)))),
+                transaction: Some(transaction),
+                key_path_edge: (),
+                key_path_cached: Cell::new(false),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// Exclusively accesses an `IDBObjectStore`'s mutable metadata state.
+    pub fn with_idb_object_store<R>(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+        f: impl FnOnce(&mut IdbObjectStoreState) -> R,
+    ) -> Option<R> {
+        let mut state = store.state.take()?;
+        let out = f(&mut state);
+        store.state.set(Some(state));
+        Some(out)
+    }
+
+    pub fn idb_object_store_transaction(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+    ) -> Option<Gc<'gc, EventTargetImpl>> {
+        store.transaction.get(self.gc)
+    }
+
+    pub fn idb_object_store_key_path_cache(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+    ) -> (&'gc JsEdge, bool) {
+        (&store.into_ref().key_path_edge, store.key_path_cached.get())
+    }
+
+    pub fn mark_idb_object_store_key_path_cached(&self, store: Gc<'gc, IdbObjectStore>) {
+        store.key_path_cached.set(true);
+    }
+
+    pub(crate) fn idb_object_store_wrapper_edge(
+        &self,
+        store: Gc<'gc, IdbObjectStore>,
+    ) -> &'gc JsEdge {
+        &store.into_ref().wrapper
+    }
+
     /// Attaches `IDBVersionChangeEvent` payload fields to `event`.
     pub fn set_idb_version_change_event_data(
         &self,
@@ -446,7 +554,11 @@ impl<'gc> Cx<'_, 'gc> {
                 parent: None,
                 db: None,
                 transaction: None,
+                source_store: None,
+                tx_stores: None,
+                tx_requests: None,
                 result_edge: (),
+                result_cached: Cell::new(false),
                 error_edge: (),
                 error_cached: Cell::new(false),
                 state: LocalExternal::new(Cell::new(Some(Box::new(state)))),
@@ -541,6 +653,127 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn idb_result_edge(&self, target: Gc<'gc, EventTargetImpl>) -> Option<&'gc JsEdge> {
         Some(&target.idb.get(self.gc)?.into_ref().result_edge)
+    }
+
+    pub fn idb_result_cache(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<(&'gc JsEdge, bool)> {
+        let data = target.idb.get(self.gc)?;
+        Some((&data.into_ref().result_edge, data.result_cached.get()))
+    }
+
+    pub fn set_idb_result_cached(&self, target: Gc<'gc, EventTargetImpl>, cached: bool) {
+        if let Some(data) = target.idb.get(self.gc) {
+            data.result_cached.set(cached);
+        }
+    }
+
+    pub fn idb_request_source_store(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Gc<'gc, IdbObjectStore>> {
+        target.idb.get(self.gc)?.source_store.get(self.gc)
+    }
+
+    pub fn set_idb_request_source_store(
+        &self,
+        target: Gc<'gc, EventTargetImpl>,
+        store: Option<Gc<'gc, IdbObjectStore>>,
+    ) {
+        if let Some(data) = target.idb.get(self.gc) {
+            data.source_store.set(self.gc, store);
+        }
+    }
+
+    pub fn idb_tx_find_store(
+        &self,
+        tx: Gc<'gc, EventTargetImpl>,
+        store_id: i64,
+    ) -> Option<Gc<'gc, IdbObjectStore>> {
+        let list = tx.idb.get(self.gc)?.tx_stores.get(self.gc)?;
+        for i in 0..list.len() {
+            let store = list.get(self.gc, i)?;
+            let matched = self.with_idb_object_store(store, |st| st.store_id == store_id)?;
+            if matched {
+                return Some(store);
+            }
+        }
+        None
+    }
+
+    pub fn idb_tx_register_store(
+        &self,
+        tx: Gc<'gc, EventTargetImpl>,
+        store: Gc<'gc, IdbObjectStore>,
+    ) {
+        let Some(data) = tx.idb.get(self.gc) else {
+            return;
+        };
+        let list = match data.tx_stores.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::new(self.gc, 2);
+                data.tx_stores.set(self.gc, Some(list));
+                list
+            }
+        };
+        for i in 0..list.len() {
+            if let Some(existing) = list.get(self.gc, i)
+                && Gc::ptr_eq(existing, store)
+            {
+                return;
+            }
+        }
+        list.push(self.gc, store);
+    }
+
+    pub fn idb_tx_stores(&self, tx: Gc<'gc, EventTargetImpl>) -> Vec<Gc<'gc, IdbObjectStore>> {
+        let Some(list) = tx.idb.get(self.gc).and_then(|d| d.tx_stores.get(self.gc)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for i in 0..list.len() {
+            if let Some(store) = list.get(self.gc, i) {
+                out.push(store);
+            }
+        }
+        out
+    }
+
+    pub fn idb_tx_push_request(
+        &self,
+        tx: Gc<'gc, EventTargetImpl>,
+        request: Gc<'gc, EventTargetImpl>,
+    ) {
+        if let Some(data) = tx.idb.get(self.gc) {
+            vec_push_unique(self, &data.tx_requests, request);
+        }
+    }
+
+    pub fn idb_tx_remove_request(
+        &self,
+        tx: Gc<'gc, EventTargetImpl>,
+        request: Gc<'gc, EventTargetImpl>,
+    ) {
+        if let Some(data) = tx.idb.get(self.gc) {
+            vec_remove(self, &data.tx_requests, request);
+        }
+    }
+
+    pub fn idb_tx_take_requests(
+        &self,
+        tx: Gc<'gc, EventTargetImpl>,
+    ) -> Vec<Gc<'gc, EventTargetImpl>> {
+        let Some(list) = tx.idb.get(self.gc).and_then(|d| d.tx_requests.get(self.gc)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(list.len());
+        while let Some(item) = list.get(self.gc, 0) {
+            list.remove(self.gc, 0);
+            out.push(item);
+        }
+        out
     }
 
     pub fn idb_error_cache(&self, target: Gc<'gc, EventTargetImpl>) -> Option<(&'gc JsEdge, bool)> {
