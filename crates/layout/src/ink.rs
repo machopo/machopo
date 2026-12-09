@@ -41,7 +41,7 @@ pub(crate) fn of_box(fragment: &BoxFragment) -> RectF {
     for child in &fragment.children {
         let inner = &child.fragment;
         // Hidden by layout: neither it nor what is in it is painted.
-        if inner.style.is_stacked() || inner.hidden {
+        if inner.stacked || inner.hidden {
             continue;
         }
         contents = contents.union(&moved(inner.ink, child.offset));

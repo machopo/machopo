@@ -267,6 +267,30 @@ fn a_float_in_a_line_is_painted_before_the_lines() {
     );
 }
 
+/// A float in a positioned flex item or atomic inline is painted once,
+/// with the box, from its stacking context's lists: not also where the
+/// line phase would paint the box whole, were it not stacked.
+#[test]
+fn a_float_in_a_positioned_box_painted_whole_is_painted_with_it() {
+    for html in [
+        "<div style='display: flex'><div style='position: relative; width: 50px; height: 50px'>\
+         <div id=float style='float: left; width: 20px; height: 20px; background: green'></div></div></div>",
+        "<div><span style='display: inline-block; position: relative; width: 50px; height: 50px'>\
+         <div id=float style='float: left; width: 20px; height: 20px; background: green'></div></span></div>",
+    ] {
+        let (_, artifact, ids) = paint_html_at(
+            &format!(
+                "<style>html, body {{ margin: 0 }}</style>{html}\
+                 <div id=after style='height: 10px; background: blue'></div>"
+            ),
+            &Default::default(),
+            1.0,
+        );
+        let clients: Vec<Option<NodeId>> = artifact.items.iter().map(|i| i.client).collect();
+        assert_eq!(clients, [Some(ids["after"]), Some(ids["float"])], "{html}");
+    }
+}
+
 /// A pseudo-element's text is painted as its element's, where it comes:
 /// `::before` before the element's own text.
 #[test]

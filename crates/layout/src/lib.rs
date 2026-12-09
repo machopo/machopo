@@ -1753,6 +1753,7 @@ impl BoxTree {
         let sticky_below = children
             .iter()
             .any(|child| child.fragment.sticky_below || sticky::sticks(&child.fragment));
+        let stacked_below = fragment::stacked_below(&children, &out_of_flow);
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let mut fragment = BoxFragment {
@@ -1792,6 +1793,9 @@ impl BoxTree {
             hidden: b.hidden || b.clamped,
             fixed_to_viewport,
             sticky_below,
+            stacked: b.style.is_stacked(),
+            stacking_context: b.style.is_stacking_context(),
+            stacked_below,
             clip_path: clip_path::box_clip_paths(
                 &b.style,
                 SizeF::new(b.layout.size.width, b.layout.size.height),
@@ -5418,6 +5422,7 @@ mod reach_tests {
             bottom: 0.0,
             left: 0.0,
         };
+        let stacked_below = crate::fragment::stacked_below(&children, &[]);
         Arc::new(BoxFragment {
             reach,
             ink: gfx::RectF::default(),
@@ -5443,6 +5448,9 @@ mod reach_tests {
             hidden: false,
             fixed_to_viewport: false,
             sticky_below: false,
+            stacked: false,
+            stacking_context: false,
+            stacked_below,
             clip_path: None,
             border_collapsed: false,
             background_inside_border: false,

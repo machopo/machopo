@@ -215,7 +215,7 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 - Blink 和 WebKit 一樣：會讓位置不只是平移的子孫都有自己的 layer，祖先的 ink 不算它們，paint 時一個一個 layer 判斷。Firefox 全部算進祖先，但 fixed 例外，out-of-flow 也另外判斷，所以「祖先的一次判斷就跳過整棵」也只涵蓋它自己是 containing block 的部分。
 - machopo 的 paint 照 Blink 的 `PaintLayer` 分：`is_stacked`（定位的四種，或 stacking context：transform、opacity、filter、clip-path、z-index、containment、sticky）的盒子在 stacking context 的清單裡另外畫（`stacking_children`），不跟著父盒子的那幾趟。所以上面四種在 machopo 都是這一種。
-- `stacking_children` 找這些盒子時，每次走過 stacking context 底下所有的 fragment：cull rect 縮短不了這一趟。
+- `stacking_children` 找這些盒子時，每次走過 stacking context 底下所有的 fragment：cull rect 縮短不了這一趟。第 18 條改成只走通往它們的路（「找 stacked 的盒子」）。
 - machopo 沒有在 compositor 上跑的動畫；compositor 會動的只有捲動，和跟著捲動的 sticky、fixed。scrollable overflow（`Reach`）不算 fixed，不看 transform。
 
 ### 文字的 ink
@@ -268,12 +268,24 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 ### Blink 和 cc
 
-- 往外擴 `kCullRectPixelDistanceToExpand`：預設 4000 px（Android 和 Fuchsia 2000），乘上 `1 + (DPR − 1) × kCullRectExpansionDPRCoef`（預設 1）。兩個軸都能捲時各減半（之前讀的）。
+- 往外擴 `kCullRectPixelDistanceToExpand`：預設 4000 px（Android 和 Fuchsia 2000），乘上 `1 + (DPR − 1) × kCullRectExpansionDPRCoef`（預設 1），再乘上 root 到這個空間的近似最小縮放（`SourceToDestinationApproximateMinimumScale`）。
+- `CullRect::ApplyScrollTranslation`（2026-12-10 讀的）：能擴的（`CanExpandForScroll`：使用者捲得動、有東西可捲、不是不偏好合成的 select 和 input）從容器的矩形開始，不管外面的 clip；兩個軸都能捲時各減半，一個軸超出能捲的範圍的那一份給另一個；每個軸夾在最小值和能捲的範圍之間，最後和內容的矩形取交集。
 - 「changed enough」是 `kCullRectChangedEnoughDistance`，預設 512 px：捲動超過這麼多才換 cull rect。最少擴 2 倍（1024），註解寫的理由是不讓沒畫的範圍在重新 paint 之前捲進 scrollport。
-- 小的捲動容器（scrollport 的面積 ≤ 100000 px²、不是 root scroller）只擴最小的。
+- 小的捲動容器（scrollport 的面積 ≤ 100000 px²、不是 root scroller）只擴最小的；它的「changed enough」（`kSmallScrollerChangedEnoughDistance`）也是 512，所以一樣是 1024。
+- 512、1024 也乘上同一個比例，面積乘它的平方（`ChangedEnoughMinimumDistance`、`IsSmallScroller`）；DPR 是 local root 的文件的（`CullRectUpdater` 的 `ExpansionRatio`）。
+- 什麼時候換（2026-12-10 讀的）：`CullRectUpdater::PaintPropertiesChanged` 在 transform、clip、捲動的 property 改變，或捲得夠遠時標記。捲得夠遠（`CullRect::HasScrolledEnough`）從上次換 cull rect 時的位移算起：容器不能擴時任何位移都算；不然兩個軸都不到 512 px 不算，cull rect 已經包住整個內容不算，往 cull rect 沒碰到的內容邊緣捲才算。算出新的之後（`ChangedEnough`）：沒擴的那個軸有任何改變就換；舊的包住新的不換；舊的往外 512 px 包不住新的就換；新的碰到舊的沒碰到的內容邊緣也換。layer 本來就要重畫時順便換成目前的（`ShouldProactivelyUpdate`）。
 - transform：cull rect 用 `GeometryMapper::SourceToDestinationRect` 映射到 transform 底下的空間；compositor 會動的 transform（`RequiresCullRectExpansion`）和捲動一樣往外擴。
 - 不裁（infinite）的：會移動像素的 filter 底下（`ShouldUseInfiniteCullRect`：filter 的輸入可能在 cull rect 外面而輸出在裡面）、有 perspective 的子樹、canvas 的子樹。`cull_rect.cc` 的註解也寫著 effect 不處理。
-- cc 的 layer 知道只記錄了哪裡：`RecordingSource` 的 `recorded_bounds_` 是 layer 的範圍和 display list 的 bounds 的交集；變了時新露出來的和不再有的兩塊都算 invalidation（`UpdateInvalidationForRecordedBounds`）；`PictureLayerImpl` 的 quad 和 `recorded_bounds` 取交集，外面不畫。`ComputeCheckerboardedNeedsRecord` 算看得到的範圍裡有沒有還沒記錄的（它的結果拿去做什麼沒有讀）。
+- cc 的 layer 知道只記錄了哪裡：`RecordingSource` 的 `recorded_bounds_` 是 layer 的範圍和 display list 的 bounds 的交集；變了時新露出來的和不再有的兩塊都算 invalidation（`UpdateInvalidationForRecordedBounds`）；`PictureLayerImpl` 的 quad 和 `recorded_bounds` 取交集，外面不畫。`PictureLayerImpl::ComputeCheckerboardedNeedsRecord` 算看得到的範圍裡有沒有還沒記錄的：display list 裡由 raster 捲動的容器（`raster_inducing_scrolls`），和可見範圍相交的，scrollport 不在它記錄的範圍（`ScrollingContentsCullRect`）裡；或 layer 沒被遮住、有記錄的可見範圍不在 `CalculateCullRectInLayerSpace()` 裡。
+- 它的結果（2026-12-10 讀的）：`LayerTreeHostImpl` 每個 frame 記成 `checkerboarded_needs_record`。在 `kNewContentForCheckerboardedScrolls` 底下，正在捲動時設 `prioritize_new_content_due_to_checkerboarding_`（「每次捲動」的模式設了就留到捲完，「每個 frame」的模式每個 frame 重算）；`ProxyImpl::RenewTreePriority` 因此不進 smoothness 優先（`avoid_entering_smoothness`），讓 main thread 新畫的內容早點上畫面。另外交給 `SubmitInfo` 當量測。
+
+### Firefox 和 WebKit
+
+2026-12-10 讀的（Firefox `main` 的 `modules/libpref/init/StaticPrefList.yaml`、`gfx/layers/apz/src/AsyncPanZoomController.cpp`、`layout/base/DisplayPortUtils.cpp`、`layout/generic/ScrollContainerFrame.cpp`；WebKit `main` 的 `platform/graphics/ca/TileController.{h,mm}`、`platform/graphics/TiledBacking.h`）。
+
+- Firefox 的 displayport 是 composition 的大小乘上倍數（`CalculateDisplayPortSize`）：速度在 `apz.min_skate_speed` 以下用 stationary 的，以上用 skate 的；縱向兩種在桌面都是 3.5、Android 是 1.5，橫向靜止 1.5、捲動中 1.25。倍數超過 1 的部分再除以對齊的倍數（每個軸是容器的 screen 大小 ÷ 250，夾在 1 到 8；`GetDisplayportAlignmentMultiplier`），照速度偏移，換成四邊的 margin。layout 那邊把 scrollport 加上 margin，對齊到 128 乘上對齊的倍數的格線、再多一格（`DisplayPortUtils`；註解：WebRender 移動 displayport 比較貴，對齊得大就少移動），最後夾在能捲的範圍裡。800×600、DPR 1、靜止時：縱向倍數 1 + 2.5 ÷ 2.4 ≈ 2.04，約 1225 px，對齊到 307 px 的格線後是 1536 px。
+- Firefox 的 paint skipping（`apz.paint_skipping.enabled`，預設開；`ScrollContainerFrame` 捲動時）：對齊過的 displayport 沒變，而且捲動是 APZ 做的（或 APZ 接得了），就不重畫，只把捲動的位置帶過去；有 perspective、`background-attachment: local`、filter 裡有 out-of-flow 的照樣重畫。
+- WebKit 不先記錄、直接畫 tile：主 frame 的 tile 涵蓋可見範圍寬的 2 倍、高的 3 倍（`adjustTileCoverageForDesktopPageScrolling`，註解：長頁面、縱向捲動比較常見；可見範圍一次跳開時只有可見範圍），其他 layer 照捲動的速度預測位置，往捲動的方向多一個 tile（512 device px，`kDefaultTileSize`），停著時四邊各多半個（`adjustTileCoverageWithScrollingVelocity`），記憶體緊時只有可見範圍；不在視窗裡時都只有可見範圍。
 
 ### machopo
 
@@ -377,6 +389,34 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 **Firefox**（`gfx/wr/webrender/src/tile_cache/mod.rs`）：picture cache 的 key 是 `SliceId`，「the index of the slice as it was created during scene building」。
 
+## 找 stacked 的盒子
+
+2026-12-10 讀的（README 的第 18 條），都是 `main` 的。
+
+**Blink**
+
+- z-order 清單只在 stacking context 的 layer 上（`PaintLayerStackingNode`）。`RebuildZOrderLists` 走子 layer（`CollectLayers`；不是 layer 的物件不走）：stacked 的照 z-index 的正負放進兩張清單，遇到 stacking context 不往下，最後照 `EffectiveZIndex` 穩定排序。
+- 什麼時候重建：加入或拿掉 layer（`PaintLayer::AddChild`、`RemoveChild` 呼叫 `DirtyStackingContextZOrderLists`），或 style 改變讓它變成或不再是 stacking context、stacked，或 z-index、`order` 變了（`PaintLayerStackingNode::StyleDidChange`），清單清掉、標髒；用到時才重建（`UpdateZOrderLists`）。
+- 重畫一個 layer 時（`PaintLayerPainter::PaintChildren`）：底下沒有 self-painting layer 就直接返回（`HasSelfPaintingLayerDescendant`），不然照清單（`PaintLayerPaintOrderIterator`）一個一個畫子 layer，每個先看能不能整塊沿用（`UseCachedSubsequenceIfPossible`）。
+- LayoutNG 的 fragment 記著底下有沒有要在 float phase 畫的 float（`PhysicalFragment::HasFloatingDescendantsForPaint`），`BoxFragmentPainter::PaintFloatingChildren` 跳過沒有的子 fragment。layer 上另有「曾經有過」的旗標，沒有的 layer 跳過那個 phase（`NeedsPaintPhaseDescendantOutlines`、`NeedsPaintPhaseFloat`：paint invalidation 時設，不清掉）。
+
+**WebKit**（`RenderLayer.cpp`）
+
+- `rebuildZOrderLists` 呼叫 `collectLayers`：走子 layer，normal flow 的 layer 不放進清單，遇到 stacking context 不往下。`dirtyZOrderLists` 清掉清單、標 `m_zOrderListsDirty`（註解：「Ideally, we'd only dirty if the lists changed」），`updateLayerListsIfNeeded` 用到時重建。
+
+**Firefox**（`layout/generic/nsIFrame.cpp`、`layout/painting/nsDisplayList.cpp`）
+
+- 沒有 layer 樹。建 display list 時（`BuildDisplayListForChild`）把定位的和 stacking context 收進 `PositionedDescendants()`；不是 stacking context 的定位盒子把它底下收到的往上交（`extraPositionedDescendants`）。stacking context 最後照 CSS 2 Appendix E 把六張清單接起來，定位的那張先穩定排序（`nsDisplayListCollection::SerializeWithCorrectZOrder`、`SortByZOrder`）。
+- 被裁掉的子樹裡的 out-of-flow：每次建的時候，和 dirty rect 相交的 out-of-flow 從它往上（經過 placeholder）的每個 frame 標 `NS_FRAME_FORCE_DISPLAY_LIST_DESCEND_INTO`（`MarkFrameForDisplay`），走訪時進標了的（`DescendIntoChild`），建完清掉。
+
+**machopo**（第 3 段段尾那次 `--against --sample` 留下的取樣，沒有重跑；一個樣本約 0.02 ms／iteration）
+
+- `stacking_children` 在 paint 裡 90 個樣本：ES6-Webpack-Complex-DOM 27、React-Complex-DOM 29（各是它們 `paint_with` 的 26%、29%），其他的加起來 34。DOM 的 hit test（`dom_api::geometry::element_at`）裡另有 17 個，幾乎都在 NewsSite。float 和 outline 那兩趟合計 7 和 10 個，不用處理。
+- ES6-Webpack 三次合計 84 個裡：71 個在它自己（走樹，`collect` 被 inline），8 個在 `ClipPath::eq`（`is_stacking_context` 讀的），5 個在排序；React 是 85 個裡 66、14、5。
+- 這兩個用 `big-dom.css`：外面那一大片 DOM 的 `.tree-area` 是 `overflow-y: scroll`、不是 stacking context，裡面的盒子在 root stacking context 裡；另外四個 Complex-DOM（Angular、Lit、Preact、Svelte）用 `big-dom-with-stacking-context-scrollable.css`，多了 `isolation: isolate`。todo 清單的 `.main` 是 `position: relative; z-index: 2`（`app.css`），每一步都變，祖先跟著換成新的 fragment，root stacking context 每一步重走。
+- 723 個 tree item 每個有 3 個定位的盒子（Spectrum 的 `.spectrum-TreeView-itemLink:before` 是 absolute，`itemIndicator` 是 relative 加 `z-index: 1`，`itemLabel` 是 relative），巢狀的 `.spectrum-TreeView` 也是 relative；其他 Spectrum 元件（按鈕、checkbox、文字框）大多也定位。
+- 照 ES6-Webpack 的 HTML 粗估（class 對到定位的規則；行內元素和 SVG 的內容不算盒子）：root stacking context 約 3300 個盒子，約 2500 個是 stacked。現在進去 2579 個、看 3313 個子盒子；有「底下有沒有」的 bit 時進去 1021 個，看的子盒子還是 3294 個（每個要讀它的 bit）。
+
 ## 參考資料
 
 - Chromium：`cull_rect.cc`、`cull_rect_updater.cc`、`paint_layer_painter.cc`、`paint_layer.cc`、`paint_controller.cc`、`local_frame_view.cc`（<https://chromium.googlesource.com/chromium/src>）。
@@ -385,4 +425,5 @@ machopo 的 paint 階段照 slice 分（ms）：
 - WebKit：`RenderLayer.cpp`（<https://github.com/WebKit/WebKit>）。
 - 平移表達不了的子孫：Blink 的 `core/layout/physical_box_fragment.cc`、`layout_box.cc`、`layout_object.h`、`core/paint/paint_layer.cc`、`paint_layer_painter.cc`、`box_fragment_painter.cc`、`cull_rect_updater.cc`、`core/style/computed_style.{h,cc}`、`platform/graphics/paint/cull_rect.{h,cc}`、`transform_paint_property_node.{h,cc}`、`platform/graphics/compositing_reasons.h`；WebKit 的 `rendering/RenderBox.cpp`、`RenderBlock.cpp`、`RenderBlockFlow.cpp`、`RenderLayer.cpp`、`RenderBoxModelObject.cpp`、`RenderLayerModelObject.cpp`、`RenderLayerBacking.cpp`、`RenderObject.h`、`RenderElementInlines.h`、`paint/BlockPainter.cpp`、`paint/PaintTransformScope.h`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsContainerFrame.cpp`、`AbsoluteContainingBlock.cpp`、`nsBlockFrame.cpp`、`ViewportFrame.{h,cpp}`、`StickyScrollContainer.cpp`、`layout/painting/nsDisplayList.{h,cpp}`、`layout/base/nsLayoutUtils.cpp`、`layout/svg/SVGIntegrationUtils.cpp`。
 - cull rect 變了時沿用什麼：Chromium tag `47.0.2526.111`、`50.0.2661.102`、`63.0.3239.132` 的 `third_party/WebKit/Source/core/paint/PaintLayerPainter.cpp`，`63.0.3239.132` 的 `core/paint/compositing/CompositedLayerMapping.cpp`，`86.0.4240.198` 的 `third_party/blink/renderer/core/paint/paint_layer_painter.cc`，`main` 的 `core/paint/cull_rect_updater.cc`、`box_fragment_painter.cc`、`platform/runtime_enabled_features.json5`、`web_tests/paint/invalidation/resources/text-based-repaint.js`，Gerrit 的 change 661379；Firefox 的 `layout/generic/ScrollContainerFrame.cpp`、`nsIFrame.cpp`、`layout/painting/RetainedDisplayListBuilder.cpp`；WebKit 的 `rendering/RenderLayerScrollableArea.cpp`；Speedometer（<https://github.com/WebKit/Speedometer>）`1386415` 的 `../third_party/speedometer/resources/tests.mjs`，同一個目錄的 `editors/`、`newssite/`、`todomvc/`。
+- 使用者捲得動的容器、找 stacked 的盒子（2026-12-10）：Chromium 的 `platform/graphics/paint/cull_rect.cc`、`core/paint/cull_rect_updater.cc`、`paint_layer_stacking_node.cc`、`paint_layer_paint_order_iterator.cc`、`paint_layer_painter.cc`、`paint_layer.{h,cc}`、`box_fragment_painter.cc`、`core/layout/physical_fragment.h`、`cc/layers/picture_layer_impl.cc`、`cc/trees/layer_tree_host_impl.{h,cc}`、`proxy_impl.cc`；Firefox 的 `modules/libpref/init/StaticPrefList.yaml`、`gfx/layers/apz/src/AsyncPanZoomController.cpp`、`layout/base/DisplayPortUtils.cpp`、`layout/generic/ScrollContainerFrame.cpp`、`nsIFrame.cpp`、`layout/painting/nsDisplayList.cpp`；WebKit 的 `platform/graphics/ca/TileController.{h,mm}`、`platform/graphics/TiledBacking.h`、`rendering/RenderLayer.cpp`；Speedometer 的 `../third_party/speedometer/resources/todomvc/` 裡 Complex-DOM 的樣式和 ES6-Webpack 的 `index.html`。
 - 盒子和文字的 ink 範圍：Blink 的 `platform/fonts/simple_font_data.cc`、`platform/fonts/font_platform_data.{h,cc}`、`core/layout/inline/fragment_item.{h,cc}`、WebKit 的 `platform/graphics/Font.h`、`FontInlines.h`、`skia/FontSkia.cpp`、`layout/formattingContexts/inline/display/InlineDisplayBox.h`、Firefox 的 `layout/generic/nsIFrame.h`、`dom/canvas/CanvasRenderingContext2D.{h,cpp}`、WebKit 的 `html/canvas/CanvasRenderingContext2DBase.cpp`、Blink 的 `modules/canvas/canvas2d/base_rendering_context_2d.{h,cc}`、`canvas_2d_recorder_context.h`、`core/layout/ink_overflow.{h,cc}`、`core/layout/physical_box_fragment.cc`、`core/paint/paint_layer.cc`、`core/paint/box_fragment_painter.cc`、`platform/fonts/font.cc`、`platform/fonts/shaping/shape_result_view.cc`；WebKit 的 `rendering/RenderOverflow.h`、`rendering/RenderBlock.cpp`、`rendering/paint/BlockPainter.cpp`、`layout/integration/inline/LayoutIntegrationInlineContent.cpp`、`LayoutIntegrationInlineContentBuilder.cpp`、`layout/formattingContexts/inline/InlineItemsBuilder.cpp`、`display/InlineDisplayContentBuilder.cpp`；Firefox 的 `layout/generic/nsIFrame.cpp`、`nsBlockFrame.cpp`、`nsTextFrame.cpp`、`gfx/thebes/gfxFont.{h,cpp}`。

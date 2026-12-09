@@ -1,0 +1,215 @@
+# Mutation test of the fourth stage's first part: fragments keep whether
+# they are stacked and stacking contexts, and whether a stacked box is
+# below them; finding a stacking context's children walks only the paths
+# to them, and paint and hit testing read the bits, not the style:
+# python3 scripts/test.py mutate rfcs/0181-paint-cull-rect/mutants-4a.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "-p", "paint"]
+timeout = 900
+
+# Layout keeps the bits.
+
+[[mutant]]
+name = "a positioned box isn't stacked"
+file = "crates/layout/src/lib.rs"
+from = '''            stacked: b.style.is_stacked(),'''
+to = '''            stacked: b.style.is_stacking_context(),'''
+
+[[mutant]]
+name = "no box is a stacking context"
+file = "crates/layout/src/lib.rs"
+from = '''            stacking_context: b.style.is_stacking_context(),'''
+to = '''            stacking_context: false,'''
+
+[[mutant]]
+name = "nothing is below a box"
+file = "crates/layout/src/lib.rs"
+from = '''        let stacked_below = fragment::stacked_below(&children, &out_of_flow);'''
+to = '''        let stacked_below = false;'''
+
+[[mutant]]
+name = "the out-of-flow boxes a box places aren't below it"
+file = "crates/layout/src/lib.rs"
+from = '''        let stacked_below = fragment::stacked_below(&children, &out_of_flow);'''
+to = '''        let stacked_below = fragment::stacked_below(&children, &[]);'''
+
+[[mutant]]
+name = "only the children are below a box"
+file = "crates/layout/src/fragment.rs"
+from = '''    let leads = |fragment: &BoxFragment| fragment.stacked || fragment.stacked_below;'''
+to = '''    let leads = |fragment: &BoxFragment| fragment.stacked;'''
+
+[[mutant]]
+name = "a stacked child isn't below a box"
+file = "crates/layout/src/fragment.rs"
+from = '''    let leads = |fragment: &BoxFragment| fragment.stacked || fragment.stacked_below;'''
+to = '''    let leads = |fragment: &BoxFragment| fragment.stacked_below;'''
+
+[[mutant]]
+name = "only the out-of-flow boxes a box places are below it"
+file = "crates/layout/src/fragment.rs"
+from = '''    children.iter().any(|child| leads(&child.fragment))'''
+to = '''    false'''
+
+[[mutant]]
+name = "an SVG image's root isn't stacked"
+file = "crates/layout/src/svg.rs"
+from = '''    let (stacked, stacking_context) = (style.is_stacked(), style.is_stacking_context());'''
+to = '''    let (stacked, stacking_context) = (false, style.is_stacking_context());'''
+
+[[mutant]]
+name = "an SVG image's root isn't below its view"
+file = "crates/layout/src/svg.rs"
+from = '''        stacked_below,'''
+to = '''        stacked_below: false,'''
+
+[[mutant]]
+name = "a positioned child's ink is its parent's"
+file = "crates/layout/src/ink.rs"
+from = '''        if inner.stacked || inner.hidden {'''
+to = '''        if inner.stacking_context || inner.hidden {'''
+
+# Finding a stacking context's children.
+
+[[mutant]]
+name = "the walk goes into every box"
+file = "crates/paint/src/lib.rs"
+from = '''            if !child.stacking_context && child.stacked_below {'''
+to = '''            if !child.stacking_context {'''
+
+[[mutant]]
+name = "the walk goes into stacking contexts"
+file = "crates/paint/src/lib.rs"
+from = '''            if !child.stacking_context && child.stacked_below {'''
+to = '''            if child.stacked_below {'''
+
+[[mutant]]
+name = "the walk goes only into stacked boxes"
+file = "crates/paint/src/lib.rs"
+from = '''            if !child.stacking_context && child.stacked_below {'''
+to = '''            if !child.stacking_context && child.stacked {'''
+
+[[mutant]]
+name = "a positioned box isn't found"
+file = "crates/paint/src/lib.rs"
+from = '''            if child.stacked {
+                // Read once, not at each comparison of the sort.'''
+to = '''            if child.stacking_context {
+                // Read once, not at each comparison of the sort.'''
+
+[[mutant]]
+name = "an out-of-flow box is found where its containing block holds it too"
+file = "crates/paint/src/lib.rs"
+from = '''            if (child.stacked || child.stacked_below) && !child.style.is_out_of_flow() {'''
+to = '''            if child.stacked || child.stacked_below {'''
+
+[[mutant]]
+name = "a stacking context with none below it is walked"
+file = "crates/paint/src/lib.rs"
+from = '''    if (root.role == BoxRole::LayoutView || root.stacking_context) && root.stacked_below {'''
+to = '''    if root.role == BoxRole::LayoutView || root.stacking_context {'''
+
+[[mutant]]
+name = "a positioned box that isn't a stacking context has children"
+file = "crates/paint/src/lib.rs"
+from = '''    if (root.role == BoxRole::LayoutView || root.stacking_context) && root.stacked_below {'''
+to = '''    if (root.role == BoxRole::LayoutView || root.stacked) && root.stacked_below {'''
+
+[[mutant]]
+name = "the children aren't sorted"
+file = "crates/paint/src/lib.rs"
+from = '''    out.sort_by_key(|&(level, ..)| level);'''
+to = ''''''
+
+[[mutant]]
+name = "every child's z-index is 0"
+file = "crates/paint/src/lib.rs"
+from = '''                // Read once, not at each comparison of the sort.
+                out.push((child.style.stack_level(), child, node));'''
+to = '''                // Read once, not at each comparison of the sort.
+                out.push((0, child, node));'''
+
+# Paint and hit testing read the bits.
+
+[[mutant]]
+name = "paint puts z-index 0 under the stacking context's content"
+file = "crates/paint/src/lib.rs"
+from = '''        let negative = children.partition_point(|&(level, ..)| level < 0);'''
+to = '''        let negative = children.partition_point(|&(level, ..)| level <= 0);'''
+
+[[mutant]]
+name = "the float phase paints positioned floats"
+file = "crates/paint/src/lib.rs"
+from = '''            if child.stacked {
+                continue;
+            }
+            if child.floating {'''
+to = '''            if child.stacking_context {
+                continue;
+            }
+            if child.floating {'''
+
+[[mutant]]
+name = "the background phase paints positioned boxes"
+file = "crates/paint/src/lib.rs"
+from = '''        if fragment.stacked || fragment.floating {'''
+to = '''        if fragment.stacking_context || fragment.floating {'''
+
+[[mutant]]
+name = "the line phase walks into positioned boxes"
+file = "crates/paint/src/lib.rs"
+from = '''            if child.stacked {
+                continue;
+            }
+            if whole {'''
+to = '''            if child.stacking_context {
+                continue;
+            }
+            if whole {'''
+
+[[mutant]]
+name = "a stacked atomic inline is painted with its line too"
+file = "crates/paint/src/lib.rs"
+from = '''                        if !child.stacked && self.backgrounds(child) {'''
+to = '''                        if self.backgrounds(child) {'''
+
+[[mutant]]
+name = "the outline phase paints positioned boxes"
+file = "crates/paint/src/lib.rs"
+from = '''    fn outlines(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
+        if !is_root && (fragment.stacked || fragment.floating) {'''
+to = '''    fn outlines(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
+        if !is_root && (fragment.stacking_context || fragment.floating) {'''
+
+[[mutant]]
+name = "hit testing finds z-index 0 under the stacking context's content"
+file = "crates/paint/src/hit_test.rs"
+from = '''        let negative = children.partition_point(|&(level, ..)| level < 0);'''
+to = '''        let negative = children.partition_point(|&(level, ..)| level <= 0);'''
+
+[[mutant]]
+name = "hit testing walks into positioned boxes in the line phase"
+file = "crates/paint/src/hit_test.rs"
+from = '''            if child.stacked || whole && self.culled(child) {'''
+to = '''            if child.stacking_context || whole && self.culled(child) {'''
+
+[[mutant]]
+name = "hit testing finds a stacked atomic inline with its line too"
+file = "crates/paint/src/hit_test.rs"
+from = '''                        if atomic.stacked || self.culled(atomic) {'''
+to = '''                        if self.culled(atomic) {'''
+
+[[mutant]]
+name = "hit testing finds positioned boxes in the background phase"
+file = "crates/paint/src/hit_test.rs"
+from = '''        if fragment.stacked || fragment.floating || self.culled(fragment) {'''
+to = '''        if fragment.stacking_context || fragment.floating || self.culled(fragment) {'''
+
+[[mutant]]
+name = "hit testing finds positioned floats in the float phase"
+file = "crates/paint/src/hit_test.rs"
+from = '''            if child.stacked {
+                return None;'''
+to = '''            if child.stacking_context {
+                return None;'''
+

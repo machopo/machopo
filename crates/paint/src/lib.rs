@@ -2277,12 +2277,9 @@ impl Painter<'_> {
     /// it, each judged on its own.
     fn stacking_context_items(&mut self, root: &Arc<BoxFragment>) {
         let children = stacking_children(root, None);
-        let negative = children
-            .iter()
-            .take_while(|(child, _)| child.style.stack_level() < 0)
-            .count();
+        let negative = children.partition_point(|&(level, ..)| level < 0);
         let shows = self.background(root);
-        for (child, _) in &children[..negative] {
+        for &(_, child, _) in &children[..negative] {
             self.stacking_context(child);
         }
         if shows {
@@ -2291,7 +2288,7 @@ impl Painter<'_> {
             self.text(root, true);
             self.outlines(root, true);
         }
-        for (child, _) in &children[negative..] {
+        for &(_, child, _) in &children[negative..] {
             self.stacking_context(child);
         }
     }
@@ -2322,7 +2319,7 @@ impl Painter<'_> {
         let on_lines = children_on_lines(fragment);
         for child in &fragment.children {
             let child = &child.fragment;
-            if child.style.is_stacked() {
+            if child.stacked {
                 continue;
             }
             if child.floating {
@@ -2344,7 +2341,7 @@ impl Painter<'_> {
     /// items, painted whole in the line phase. Whether it may show: not
     /// culled (those it skips may).
     fn backgrounds(&mut self, fragment: &Arc<BoxFragment>) -> bool {
-        if fragment.style.is_stacked() || fragment.floating {
+        if fragment.stacked || fragment.floating {
             return true;
         }
         if !self.background(fragment) {
@@ -2863,9 +2860,13 @@ impl Painter<'_> {
     /// 7.2.1.4; Blink's `PaintAllPhasesAtomically`), and so is a flex item
     /// where it comes (css-flexbox 1, "Flex Item Z-Ordering"): its
     /// backgrounds, then its lines; the stacking contexts in it are its
-    /// stacking context's, as any others.
+    /// stacking context's, as any others. A stacked one isn't: it is
+    /// painted whole from its stacking context's lists, its floats too
+    /// (Blink skips a child with a self-painting `PaintLayer` in every
+    /// phase).
     fn text(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
-        if !is_root && (fragment.style.is_stacked() || fragment.floating) {
+        // A stacked child isn't walked into, below.
+        if !is_root && fragment.floating {
             return;
         }
         if fragment.role != BoxRole::LayoutView {
@@ -2919,15 +2920,19 @@ impl Painter<'_> {
         }
         let whole = paints_children_whole(fragment);
         for child in &fragment.children {
+            let child = &child.fragment;
+            if child.stacked {
+                continue;
+            }
             if whole {
-                if !self.backgrounds(&child.fragment) {
+                if !self.backgrounds(child) {
                     continue;
                 }
-                self.floats(&child.fragment);
+                self.floats(child);
             }
-            self.text(&child.fragment, false);
+            self.text(child, false);
             if whole {
-                self.outlines(&child.fragment, false);
+                self.outlines(child, false);
             }
         }
     }
@@ -3079,7 +3084,9 @@ impl Painter<'_> {
                     LinePart::InlineBox(inline_box) => self.inline_box(inline_box, origin, state),
                     LinePart::Atomic(child) => {
                         let child = &fragment.children[child].fragment;
-                        if self.backgrounds(child) {
+                        // A stacked one is painted from its stacking
+                        // context's lists, as a flex item is.
+                        if !child.stacked && self.backgrounds(child) {
                             self.floats(child);
                             self.text(child, false);
                             self.outlines(child, false);
@@ -3226,7 +3233,7 @@ impl Painter<'_> {
     /// anew each time, not taken from the last paint: outlines are rare,
     /// and their items are under the box's state and its lines'.
     fn outlines(&mut self, fragment: &Arc<BoxFragment>, is_root: bool) {
-        if !is_root && (fragment.style.is_stacked() || fragment.floating) {
+        if !is_root && (fragment.stacked || fragment.floating) {
             return;
         }
         if fragment.role != BoxRole::LayoutView {
@@ -4831,6 +4838,10 @@ pub(crate) fn children_on_lines(fragment: &BoxFragment) -> bool {
     !fragment.lines.is_empty() && !fragment.children.is_empty()
 }
 
+/// A child of a stacking context, as [`stacking_children`] finds them: its
+/// `z-index` (0 for `auto`), its box, and the nearest element around it.
+pub(crate) type StackingChild<'f> = (i32, &'f Arc<BoxFragment>, Option<NodeId>);
+
 /// The child stacking contexts and positioned boxes of the one rooted at
 /// `root`, each with the nearest element around it (`around` above
 /// `root`): in tree order (flex items in `order`-modified order, and what
@@ -4841,23 +4852,56 @@ pub(crate) fn children_on_lines(fragment: &BoxFragment) -> bool {
 /// parent places it, not where its containing block holds it, so it is
 /// the stacking context's it is in, if its containing block is outside
 /// (Blink's `PaintLayer` tree follows the layout tree). The `LayoutView`
-/// roots the outermost stacking context.
+/// roots the outermost stacking context. Walks only into the boxes with a
+/// stacked box below them (`BoxFragment::stacked_below`): the paths to
+/// them, as Blink walks its `PaintLayer` tree, not every box.
 pub(crate) fn stacking_children(
     root: &BoxFragment,
     around: Option<NodeId>,
-) -> Vec<(&Arc<BoxFragment>, Option<NodeId>)> {
+) -> Vec<StackingChild<'_>> {
+    stacking_children_counting(root, around, &mut 0)
+}
+
+/// What [`stacking_children`] finds in the stacking context rooted at
+/// `root`: each one's element (`None` for an anonymous box), in paint
+/// order; and how many boxes it walked into to find them, `root` too. For
+/// tests.
+pub fn stacking_children_walked_for_testing(root: &BoxFragment) -> (Vec<Option<NodeId>>, usize) {
+    let mut entered = 0;
+    let found = stacking_children_counting(root, None, &mut entered);
+    (
+        found.iter().map(|&(_, child, _)| child.node).collect(),
+        entered,
+    )
+}
+
+/// [`stacking_children`], adding to `entered` each box it walks into.
+fn stacking_children_counting<'f>(
+    root: &'f BoxFragment,
+    around: Option<NodeId>,
+    entered: &mut usize,
+) -> Vec<StackingChild<'f>> {
     fn collect<'f>(
         fragment: &'f BoxFragment,
         around: Option<NodeId>,
-        out: &mut Vec<(&'f Arc<BoxFragment>, Option<NodeId>)>,
+        out: &mut Vec<StackingChild<'f>>,
+        entered: &mut usize,
     ) {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "one per box walked into, each held in memory: fewer than usize::MAX"
+        )]
+        {
+            *entered += 1;
+        }
         let node = fragment.node.or(around);
         let mut take = |child: &'f Arc<BoxFragment>| {
-            if child.style.is_stacked() {
-                out.push((child, node));
+            if child.stacked {
+                // Read once, not at each comparison of the sort.
+                out.push((child.style.stack_level(), child, node));
             }
-            if !child.style.is_stacking_context() {
-                collect(child, node, out);
+            if !child.stacking_context && child.stacked_below {
+                collect(child, node, out, entered);
             }
         };
         let mut places = fragment.out_of_flow.iter().peekable();
@@ -4865,20 +4909,88 @@ pub(crate) fn stacking_children(
             while let Some(place) = places.next_if(|place| place.before == i) {
                 take(&place.fragment);
             }
-            // Where its parent places it, above.
+            // Where its parent places it, above; its style read only if it
+            // leads anywhere.
+            let child = &child.fragment;
+            if (child.stacked || child.stacked_below) && !child.style.is_out_of_flow() {
+                take(child);
+            }
+        }
+        places.for_each(|place| take(&place.fragment));
+    }
+    let mut out = Vec::new();
+    if (root.role == BoxRole::LayoutView || root.stacking_context) && root.stacked_below {
+        collect(root, around, &mut out, entered);
+    }
+    // A stable sort.
+    out.sort_by_key(|&(level, ..)| level);
+    #[cfg(debug_assertions)]
+    assert_stacking_children_as_walked(root, around, &out);
+    out
+}
+
+/// Checks what [`stacking_children`] found, walking only into the boxes
+/// with a stacked box below them, against a walk into every box that isn't
+/// a stacking context, asking each one's style; and each box the walk
+/// passes says what its style does.
+#[cfg(debug_assertions)]
+fn assert_stacking_children_as_walked(
+    root: &BoxFragment,
+    around: Option<NodeId>,
+    found: &[StackingChild<'_>],
+) {
+    fn walk<'f>(
+        fragment: &'f BoxFragment,
+        around: Option<NodeId>,
+        out: &mut Vec<StackingChild<'f>>,
+    ) {
+        let node = fragment.node.or(around);
+        let mut take = |child: &'f Arc<BoxFragment>| {
+            assert_eq!(
+                child.stacked,
+                child.style.is_stacked(),
+                "stacked: {:?}",
+                child.node
+            );
+            assert_eq!(
+                child.stacking_context,
+                child.style.is_stacking_context(),
+                "a stacking context: {:?}",
+                child.node
+            );
+            if child.style.is_stacked() {
+                out.push((child.style.stack_level(), child, node));
+            }
+            if !child.style.is_stacking_context() {
+                walk(child, node, out);
+            }
+        };
+        let mut places = fragment.out_of_flow.iter().peekable();
+        for (i, child) in fragment.children.iter().enumerate() {
+            while let Some(place) = places.next_if(|place| place.before == i) {
+                take(&place.fragment);
+            }
             if !child.fragment.style.is_out_of_flow() {
                 take(&child.fragment);
             }
         }
         places.for_each(|place| take(&place.fragment));
     }
-    let mut out = Vec::new();
+    let mut walked = Vec::new();
     if root.role == BoxRole::LayoutView || root.style.is_stacking_context() {
-        collect(root, around, &mut out);
+        walk(root, around, &mut walked);
     }
-    // A stable sort.
-    out.sort_by_key(|(child, _)| child.style.stack_level());
-    out
+    walked.sort_by_key(|&(level, ..)| level);
+    let same = |a: &StackingChild<'_>, b: &StackingChild<'_>| {
+        a.0 == b.0 && Arc::ptr_eq(a.1, b.1) && a.2 == b.2
+    };
+    assert!(
+        walked.len() == found.len() && walked.iter().zip(found).all(|(a, b)| same(a, b)),
+        "the stacked boxes in {:?} found by `stacked_below` aren't all of them: {} of {}",
+        root.node,
+        found.len(),
+        walked.len()
+    );
 }
 
 pub(crate) fn snap(rect: RectF, dsf: f32) -> RectF {

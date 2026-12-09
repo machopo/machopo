@@ -107,6 +107,24 @@ pub struct BoxFragment {
     /// `PropagatedData::sticky_descendants`): what moves as a scrollport
     /// scrolls is found under the boxes that say so.
     pub sticky_below: bool,
+    /// It is stacked (`ComputedStyle::is_stacked`; Blink's
+    /// `LayoutObject::IsStacked`): painted apart from the normal flow, from
+    /// its stacking context's lists. Kept with the fragment, as
+    /// `stacking_context` is: paint and hit testing ask of each box they
+    /// pass, and the style's answer is behind another pointer, and compares
+    /// the clip path.
+    pub stacked: bool,
+    /// It is a stacking context (`ComputedStyle::is_stacking_context`;
+    /// Blink's `LayoutObject::IsStackingContext`).
+    pub stacking_context: bool,
+    /// A stacked box is below it, where its stacking context finds the ones
+    /// in it: through its children that aren't out of flow and the
+    /// out-of-flow boxes it places (where their parents place them), not
+    /// into stacking contexts, which have their own. Finding them walks only
+    /// into the boxes that say so, the paths Blink's `PaintLayer` tree keeps
+    /// (LayoutNG's `HasFloatingDescendantsForPaint` does the same for
+    /// floats). Kept when the fragment is made, from its children's.
+    pub stacked_below: bool,
     /// What its `clip-path` clips it and what is in it to, from its border
     /// box's top left corner; `None` for nothing.
     pub clip_path: Option<crate::ClipPaths>,
@@ -1129,6 +1147,18 @@ pub struct FragmentLink {
     /// From the parent's border-box origin to the child's.
     pub offset: PointF,
     pub fragment: Arc<BoxFragment>,
+}
+
+/// [`BoxFragment::stacked_below`] for a box with `children` and
+/// `out_of_flow`: one of them, or of the out-of-flow boxes it places, is
+/// stacked or has a stacked box below it (a stacking context is stacked
+/// itself). Its out-of-flow children, which its stacking context finds
+/// where their parents place them, count here too: their parents are it
+/// or below it, so that changes nothing.
+pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowPlace]) -> bool {
+    let leads = |fragment: &BoxFragment| fragment.stacked || fragment.stacked_below;
+    children.iter().any(|child| leads(&child.fragment))
+        || out_of_flow.iter().any(|place| leads(&place.fragment))
 }
 
 impl BoxFragment {

@@ -9,7 +9,8 @@
 | 1. 文字真正的 ink 範圍 | 做完 | 2026-12-09 |
 | 2. 盒子的 ink 範圍存在 fragment 上 | 做完 | 2026-12-09 |
 | 3. 照不重新 paint 就不會動的 clip 裁 | 做完 | 2026-12-10 |
-| 4. 使用者捲得動的容器和主 frame 的 viewport | 還沒開始 | |
+| 4a. 找 stacked 的盒子只走通往它們的路 | 做完 | 2026-12-10 |
+| 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | 還沒開始 | |
 
 ## 驗收
 
@@ -26,6 +27,7 @@
 | 整塊沿用 stacking context 時，只算狀態的 node 或它們的祖先和上一次 paint 不同的 cull rect；紀錄跟著整塊沿用的 stacking context 搬 | `cargo test -p paint --test it paint_controller::`；Speedometer 的 `--sample` 上整塊沿用時比 cull rect 的樣本 |
 | compositor 照第一個 item 認 layer：前面有 layer 出現或消失時，後面的保有 id、沿用 display list；第一個 item 換了的照位置對上 | `cargo test -p renderer --lib compositing::` |
 | script 捲這種容器之後畫面、hit test 正確 | `cargo test -p shell --test it documents::what_script_scrolls_into_a_clip_is_drawn wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`；`python3 scripts/test.py wpt css/css-overflow/ css/css-position/ css/css-transforms/ css/cssom-view/`（debug build 的交叉檢查開著） |
+| 盒子是不是 stacked、是不是 stacking context、底下有沒有 stacked 的盒子存在 fragment 上，和 style 一致；stacking context 的子清單只走進通往 stacked 盒子的路，找到的盒子、順序和 `z-index` 和照 style 走全部的一樣 | `cargo test -p layout --test it stacking::`；`cargo test -p paint --test it stacking:: hit_test::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
 | 長的頁面上 paint 的時間不跟著文件的長度走 | 重跑 `details.md` 的「長的頁面」 |
 
 ## 做過的檢查
@@ -460,7 +462,7 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
 - 沒有變的都在使用者捲得動的容器裡，第 4 段的事：NewsSite 的 `#page`（`overflow-x: hidden`，y 算成 `auto`）、TipTap 和 CodeMirror 的 `#editor`（`overflow: auto`）。
 - Complex-DOM 的 artifact 裡每個 iteration 還有約 2480 個 item（之前約 3150；粗略的實驗約 790）。
   - iframe 的 viewport 外沒裁的只有使用者捲得動的容器裡的（和 compositor 會動的、會移動像素的 filter 底下的）。這幾頁上多出來的主要是外面那一大片 DOM 的 `.tree-area`（`overflow-y: scroll`），第 4 段的事。
-  - ES6-Webpack 和 React 兩個（它們的 `.tree-area` 多了 `isolation: isolate`）每個 iteration 進到約 3710 個 stacking context 和定位的盒子，約 3375 個整塊沿用；實驗裡整塊沿用的約 676 個。
+  - ES6-Webpack 和 React 兩個（它們的 `.tree-area` 少了另外四個有的 `isolation: isolate`，不是 stacking context）每個 iteration 進到約 3710 個 stacking context 和定位的盒子，約 3375 個整塊沿用；實驗裡整塊沿用的約 676 個。
 - trace 上的 paint 階段（pre-paint、記錄、分 layer、給 compositor 的區域）合計 48.0 → 42.4 ms／iteration。之前那次和這次中間還有第 1、2 段，各只錄一次，只當參考，時間看下面的比較。
   - 少的在 TodoMVC：不是 Complex-DOM 的六個各約少一半（例如 TodoMVC-Vue 2.0 → 1.1）；Complex-DOM 的四個少 0.4 到 0.6 ms，ES6-Webpack 和 React 兩個 3.7 → 3.7。
   - 粗略的實驗（裁掉 iframe 裡 900 px 以下的一切）是 28.0：差的在 NewsSite、TipTap 和 Complex-DOM 的 `.tree-area`，都在使用者捲得動的容器裡。
@@ -493,7 +495,7 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
   - 再暫時加計數錄 React 和 Angular 兩個（各 2 個 iteration，量完還原）：每次 paint 比 1500 到 1600 次，全部一樣。和上一次 paint 比，transform 和 clip node 每一步只變 0 到 3 個（加 todo 時另外多 101 個 effect node，刪掉時它們變空）；完成全部 todo 那一步一個都沒變。
   - 同一條路上原本就有的 `PaintCache::moved`（整塊沿用時把裡面的 stacking context 一個一個移到新的 paint，也是遞迴查 map）在這六個是 53 → 45 個。
 - ES6-Webpack 和 React 兩個 Complex-DOM 重建的 display list 變多（`display_list` 11 → 25、10 → 30）。暫時把每次分 layer 的結果寫成 trace 的 mark（量完還原），React 每個 iteration 重建的 item 900 → 1716。
-  - 它們的 `.tree-area`（`isolation: isolate`）的內容在 paint 的順序裡被不跟著它捲動的內容隔開，分成三個 layer。夾在第一、二個中間的一個元素（8 個 item）在前兩步整個在 clip 外，第三步（刪掉全部的 todo）才看得到。
+  - 它們的 `.tree-area`（不是 stacking context）的內容在 paint 的順序裡被不跟著它捲動的內容隔開，分成三個 layer。夾在第一、二個中間的一個元素（8 個 item）在前兩步整個在 clip 外，第三步（刪掉全部的 todo）才看得到。
   - 不裁時它照樣記錄，留著一個範圍是空的 layer。裁掉時它沒有 item、沒有 layer，兩邊的 `.tree-area` 的 layer 合成一個，後面的序號都少一；compositor 照（捲動容器、sticky、序號）認 layer，序號錯開之後內容沒變的 layer（536 個 item）也當成新的重建。第三步它出現時再錯開一次，每個 iteration 兩次。
 - `stacking_children`（第 12 條）：96 → 93，`paint_with` 的 8.3% → 9.1%、整套 cycle 的 0.27%；ES6-Webpack 23、React 24（各約是它們 `paint_with` 的兩成）。
 
@@ -534,3 +536,82 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
 - 這兩個 suite 重建 display list 的指令仍約是第 2 段的 1.7 倍（React 23.7 → 40.0 個指令樣本，三次的平均），雖然重建的 item 比較少。推測是那個元素被裁掉和出現時，`.tree-area` 的 layer 合起來又拆開，內容變了，照哪種方式認都要重建（Blink 的 `LayerizeGroup` 把 layer 併回去才避得掉，「之後的可能」）；沒有驗證，要把每個 layer 的內容寫進 trace。兩個 suite 的 paint 整體仍比第 2 段少。
 
 整個階段的檢查：`cargo fmt --check`、`cargo test --workspace`（6690 個通過、1 個 ignored；交叉檢查開著，沒有觸發）、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的七項：通過（改了比法和認 layer 的方法之後重跑；之前那次是 6685 個）。改到的 crate 的測試：`paint` 10 + 342（lib + 整合測試）、`renderer` 169（lib）、`shell` 113 + 14 + 944（lib、`machopo` 執行檔 + 整合測試）。
+
+### 4a（2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
+
+做了什麼：
+
+- `layout` 的 `BoxFragment` 多三個 bit，建 fragment 時記下：
+  - `stacked`、`stacking_context`：照 `ComputedStyle::is_stacked`、`is_stacking_context`；
+  - `stacked_below`：它的子 fragment 和它放的 out-of-flow 盒子（`out_of_flow`）有 stacked 的、或底下有 stacked 的（`fragment::stacked_below`）。
+  - 建 fragment 的三個地方都設：`BoxTree::fragment`，SVG 圖片的根和 view（`svg_image_fragment`）。
+- `paint` 的 `stacking_children`（paint 和 hit test 共用）只走進不是 stacking context、`stacked_below` 的子盒子；子盒子的 style 只在它是 stacked 或底下有的時候讀（是不是 out-of-flow，收到的讀 `z-index`）。底下沒有的 stacking context 不走。
+- paint 和 hit test 其他判斷 stacked 的地方（背景、float、行、outline 那幾趟），和 `layout` 的 ink（stacked 的子盒子不算進 parent），改讀 bit。清單已經照 `z-index` 排好，paint 和 hit test 用 `partition_point` 分出負的，不再各掃一次。
+- debug build 的交叉檢查（`assert_stacking_children_as_walked`）：每次找子清單，照 style 走進每個不是 stacking context 的盒子再找一次，比對找到的盒子、順序、`z-index`、外面最近的元素，和走過的盒子的兩個 bit 和它的 style。
+- `paint::stacking_children_walked_for_testing` 給測試看找到的盒子和走進了幾個盒子。
+
+做到一半改的設計（README 的第 4a 段已改）：
+
+- layout 合 `stacked_below` 原本照 paint 的走法：跳過掛在 containing block 底下的 out-of-flow 子盒子，stacking context 底下的不算。簡化成子 fragment 全部算，結果一樣：out-of-flow 盒子的父盒子是這個盒子或在它底下，它在那裡的位置已經讓那一路標上；stacking context 自己是 stacked。合的時候只讀 bit、不讀 style，交叉檢查每次比。
+
+找到的 bug（從最初的 commit 就有，不是這一段造成的）：
+
+- positioned（stacked、不是 stacking context）的 flex item 和 atomic inline 裡的 float 畫了兩次。flex 容器的行那一趟、行上的 atomic inline 碰到 stacked 的子盒子時，背景那一步跳過它、回答「可能看得到」，接著照樣畫它裡面的 float；它之後在 stacking context 的清單裡又整個畫一次，hit test 也照樣多找一次。兩次畫在同一個位置，後畫的那次順序是對的，平常看不出來，半透明的顏色會疊深。
+- 改法照 Blink（每一趟都跳過有自己 `PaintLayer` 的子盒子：`PaintBlockChildren`、`PaintBoxItem` 的 `HasSelfPaintingLayer`）：paint 和 hit test 走子盒子、行上的 atomic inline 時先跳過 stacked 的。行那一趟開頭對 stacked 的判斷跟著拿掉（叫它的地方都先跳過了）；hit test 的 `whole_culled` 也拿掉，剩下的就是 `culled`（flex、grid item 和 atomic inline 不會是 float）。
+- 怎麼找到的：第一次跑 mutation test，`whole_culled` 的 `stacked` 換成 `stacking_context` 沒被抓到；追它為什麼等價時，看到 hit test 和 paint 一樣，對 stacked 的子盒子照樣找它裡面的 float。
+
+新的測試：
+
+- `layout` 的 `stacking` 的 5 個：
+  - 三個 bit 和 style 一致：relative、opacity、`z-index` 沒作用的（static）和有作用的（flex item）、sticky、`contain: paint`；
+  - 通往 stacked 盒子的路上的盒子都標著（float、flex item 裡的 absolute、atomic inline、stacked 的盒子底下又有的），路外的沒有；
+  - stacking context 記自己裡面的，外面的盒子因為它是 stacked 而標著，它裡面沒有也一樣；
+  - out-of-flow 盒子算在放它的父盒子底下，containing block 在更外面時也是；
+  - SVG 圖片的根照它的 style，view 記它。
+- `paint` 的 `stacking` 的 2 個：子清單照 paint 的順序（`z-index`、tree order、flex 的 `order`、out-of-flow 照父盒子的位置、子 stacking context 裡的不算、positioned 盒子裡的算）；找的時候只走進通往它們的路（走進的盒子數；底下沒有的 stacking context 一個都不走）。
+- `paint` 的 `artifact::a_float_in_a_positioned_box_painted_whole_is_painted_with_it`：上面的 bug，flex item 和 inline-block 各一。
+
+改了的測試：`layout` 的 `reach_tests` 建 `BoxFragment` 時多給三個 bit。
+
+mutation test（`mutants-4a.toml`，30 條，全部抓到；失敗的測試很多時照模組數，兩個 crate 都有的模組寫出 crate）。第一次跑 30 條抓到 28 條：沒抓到的一條是「每個子盒子都讀 style」（只是慢，記在 `docs/test-gaps.md`，從規格拿掉），一條是上面 `whole_culled` 那條。修了 bug 之後，`whole_culled` 和行那一趟開頭的判斷拿掉，改它們的三條換成「跳過 stacked 的子盒子」的四條，整份重跑。hit test 的幾條多半由 debug build 的交叉檢查（`assert_recorded`：hit test 走到的對象和 paint 記的不同）在 paint 的測試裡抓到；「走進每個盒子」和「底下沒有的 stacking context 也走」找到的一樣，只有走進的盒子數抓得到：
+
+| 弄壞了什麼 | 哪個測試失敗 |
+| --- | --- |
+| `stacked` 照 `is_stacking_context` 記（positioned、不是 stacking context 的不算） | 40 個：`layerize::` 7 個、`hit_test::` 6 個、`intersection::` 6 個、`artifact::` 5 個、`layout` 的 `stacking::` 4 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 2 個、`paint` 的 `stacking::` 2 個、`layout` 的 `ink::` 1 個、`tables::` 1 個 |
+| 沒有盒子是 stacking context | 122 個：`layerize::` 31 個、`paint_controller::` 27 個、`hit_test::` 17 個、`artifact::` 15 個、`raster_invalidation::` 8 個、`child_frames::` 7 個、`intersection::` 6 個、`cull::` 4 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`layout` 的 `stacking::` 1 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個 |
+| `stacked_below` 一律是 false | 138 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 20 個、`artifact::` 16 個、`intersection::` 10 個、`child_frames::` 8 個、`raster_invalidation::` 8 個、`cull::` 5 個、`layout` 的 `stacking::` 3 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個 |
+| 盒子放的 out-of-flow 盒子不算進 `stacked_below` | 26 個：`layerize::` 9 個、`intersection::` 5 個、`child_frames::` 3 個、`hit_test::` 3 個、`layout` 的 `stacking::` 2 個、`paint_controller::` 2 個、`artifact::` 1 個、`paint` 的 `stacking::` 1 個 |
+| 只看子盒子自己是不是 stacked，不看它底下 | 137 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 20 個、`artifact::` 16 個、`intersection::` 10 個、`child_frames::` 8 個、`raster_invalidation::` 8 個、`cull::` 5 個、`layout` 的 `stacking::` 2 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個 |
+| 只看子盒子底下，不看它自己是不是 stacked | 139 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 20 個、`artifact::` 16 個、`intersection::` 10 個、`child_frames::` 8 個、`raster_invalidation::` 8 個、`cull::` 5 個、`layout` 的 `stacking::` 4 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個 |
+| 子盒子不算，只算盒子放的 out-of-flow 盒子 | 138 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 20 個、`artifact::` 16 個、`intersection::` 10 個、`child_frames::` 8 個、`raster_invalidation::` 8 個、`cull::` 5 個、`layout` 的 `stacking::` 3 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個 |
+| SVG 圖片的根一律不是 stacked | `stacking::an_svg_images_root_is_stacked_as_its_style_says` |
+| SVG 圖片的 view 不記它底下的根 | 同上 |
+| ink 只排除 stacking context 的子盒子（positioned 的算進 parent） | `ink::a_box_takes_in_its_childrens_ink_but_a_stacked_ones` |
+| 找子清單時走進每個不是 stacking context 的盒子 | `stacking::finding_them_walks_only_the_way_to_them` |
+| 找子清單時也走進子 stacking context | 30 個：`layerize::` 12 個、`paint_controller::` 9 個、`hit_test::` 4 個、`artifact::` 3 個、`cull::` 1 個、`paint` 的 `stacking::` 1 個 |
+| 找子清單時只走進 stacked 的盒子 | 135 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 20 個、`artifact::` 16 個、`intersection::` 10 個、`child_frames::` 8 個、`raster_invalidation::` 8 個、`cull::` 5 個、`paint` 的 `stacking::` 2 個、`theme::` 2 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個 |
+| 只收 stacking context（positioned 的不收） | 35 個：`layerize::` 7 個、`hit_test::` 6 個、`intersection::` 6 個、`artifact::` 5 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 2 個、`paint` 的 `stacking::` 2 個、`tables::` 1 個 |
+| out-of-flow 盒子在 containing block 那裡也收一次 | 33 個：`layerize::` 12 個、`intersection::` 6 個、`hit_test::` 4 個、`artifact::` 3 個、`child_frames::` 3 個、`paint_controller::` 3 個、`cull::` 1 個、`paint` 的 `stacking::` 1 個 |
+| 底下沒有 stacked 盒子的 stacking context 也走 | `stacking::finding_them_walks_only_the_way_to_them` |
+| positioned、不是 stacking context 的盒子也有自己的子清單 | 11 個：`layerize::` 4 個、`artifact::` 2 個、`paint_controller::` 2 個、`cull::` 1 個、`hit_test::` 1 個、`intersection::` 1 個 |
+| 子清單不照 `z-index` 排 | 5 個：`artifact::` 2 個、`hit_test::` 1 個、`raster_invalidation::` 1 個、`paint` 的 `stacking::` 1 個 |
+| 每個的 `z-index` 都當成 0 | 10 個：`artifact::` 4 個、`hit_test::` 3 個、`child_frames::` 1 個、`raster_invalidation::` 1 個、`paint` 的 `stacking::` 1 個 |
+| paint 把 `z-index` 0 的畫在 stacking context 的內容之前 | 116 個：`layerize::` 33 個、`paint_controller::` 28 個、`artifact::` 15 個、`intersection::` 10 個、`hit_test::` 9 個、`raster_invalidation::` 8 個、`child_frames::` 6 個、`cull::` 4 個、`paint` 的 `ink::` 1 個、`tables::` 1 個、`theme::` 1 個 |
+| float 那一趟畫 positioned 的 float | `artifact::out_of_flow_boxes_paint_where_the_tree_places_them`、`cull::stacked_boxes_and_floats_in_a_box_outside_the_clip` |
+| 背景那一趟畫 positioned 的盒子 | 25 個：`intersection::` 6 個、`layerize::` 6 個、`artifact::` 4 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 1 個、`hit_test::` 1 個、`tables::` 1 個 |
+| 行那一趟走進 positioned 的子盒子 | 27 個：`intersection::` 6 個、`layerize::` 6 個、`artifact::` 5 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 2 個、`hit_test::` 1 個、`tables::` 1 個 |
+| stacked 的 atomic inline 也在它的行裡畫 | 4 個：`artifact::` 3 個、`theme::` 1 個 |
+| outline 那一趟畫 positioned 的盒子 | 26 個：`intersection::` 6 個、`layerize::` 6 個、`artifact::` 4 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 2 個、`hit_test::` 1 個、`tables::` 1 個 |
+| hit test 把 `z-index` 0 的放在 stacking context 的內容底下 | 128 個：`layerize::` 33 個、`paint_controller::` 28 個、`hit_test::` 19 個、`artifact::` 15 個、`intersection::` 10 個、`raster_invalidation::` 8 個、`child_frames::` 7 個、`cull::` 4 個、`geometry::` 1 個、`paint` 的 `ink::` 1 個、`tables::` 1 個、`theme::` 1 個 |
+| hit test 的行那一趟走進 positioned 的子盒子 | 8 個：`intersection::` 4 個、`artifact::` 3 個、`paint_controller::` 1 個 |
+| hit test 在行裡也找 stacked 的 atomic inline | `artifact::a_float_in_a_positioned_box_painted_whole_is_painted_with_it`、`artifact::inline_blocks_paint_whole_where_they_come_in_their_line`、`theme::menu_lists` |
+| hit test 的背景那一趟找 positioned 的盒子 | 25 個：`intersection::` 6 個、`layerize::` 6 個、`artifact::` 4 個、`paint_controller::` 4 個、`child_frames::` 2 個、`cull::` 1 個、`hit_test::` 1 個、`tables::` 1 個 |
+| hit test 的 float 那一趟找 positioned 的 float | `artifact::out_of_flow_boxes_paint_where_the_tree_places_them`、`cull::stacked_boxes_and_floats_in_a_box_outside_the_clip` |
+
+跑過的檢查：
+
+- 改到的 crate 的測試：`layout` 72 + 547、`paint` 10 + 345（lib + 整合測試）、`renderer` 169（lib）；`cargo clippy -p layout -p paint --all-targets -- -D warnings`、這兩個 crate 的 `cargo fmt --check`、`sanity.py` 的七項：通過。整個階段的檢查（`cargo test --workspace` 和整個 workspace 的 fmt、clippy）在 4b 做完時跑。
+- `test.py reftest`：168 個都照預期。
+- `test.py wpt` 的 16 個目錄（`css/CSS2/`、`css/css-position/`、`css/css-flexbox/`、`css/css-grid/`、`css/css-contain/`、`css/css-transforms/`、`css/css-masking/`、`css/css-overflow/`、`css/filter-effects/`、`css/compositing/`、`css/cssom-view/`、`css/css-display/`、`css/css-backgrounds/`、`css/css-ui/`、`svg/`、`html/rendering/`）：5125 個測試，debug build 的交叉檢查開著，沒有觸發。和預期不同的 6 個都和這一段無關：
+  - 第 3 段就有的三個：`css/filter-effects/drop-shadow-clipped-001.html`、`will-change-blur-filter-under-clip.html` 失敗，`css/css-contain/contain-paint-clip-002.html` 通過。
+  - 預期結果過時的三個，這一段不改：`css/css-display/display-contents-button.html` 通過（預期結果寫的失敗原因是沒有 `all` shorthand，2026-12-06 已經有了）；`html/rendering/widgets/shadow-dom.html` 的 `<select multiple>`、`<select size=4>` 兩個 subtest 通過（DOM 的 shadow tree，和 paint 無關）。

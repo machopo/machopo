@@ -1633,13 +1633,6 @@ impl<V: WalkVisitor> Walker<'_, V> {
         cull_rect::judge(self.pre, rects, fragment, &properties).culled
     }
 
-    /// Whether paint culls `fragment`, painted whole where it comes: it
-    /// judges it unless it is stacked or a float, whose own phases come
-    /// elsewhere.
-    fn whole_culled(&mut self, fragment: &BoxFragment) -> bool {
-        !fragment.style.is_stacked() && !fragment.floating && self.culled(fragment)
-    }
-
     fn found(&mut self, target: Target<'_>) -> Option<HitTestResult> {
         self.visit.visit(&target).then_some(HitTestResult {
             node: target.node,
@@ -1659,12 +1652,9 @@ impl<V: WalkVisitor> Walker<'_, V> {
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
         let children = stacking_children(root, around);
-        let negative = children
-            .iter()
-            .take_while(|(child, _)| child.style.stack_level() < 0)
-            .count();
+        let negative = children.partition_point(|&(level, ..)| level < 0);
         let node = root.node.or(around);
-        for &(child, around) in children[negative..].iter().rev() {
+        for &(_, child, around) in children[negative..].iter().rev() {
             if let Some(hit) = self.stacking_context(child, around) {
                 return Some(hit);
             }
@@ -1678,7 +1668,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         {
             return Some(hit);
         }
-        for &(child, around) in children[..negative].iter().rev() {
+        for &(_, child, around) in children[..negative].iter().rev() {
             if let Some(hit) = self.stacking_context(child, around) {
                 return Some(hit);
             }
@@ -1699,7 +1689,8 @@ impl<V: WalkVisitor> Walker<'_, V> {
         is_root: bool,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
-        if !is_root && (fragment.style.is_stacked() || fragment.floating || self.culled(fragment)) {
+        // A stacked child isn't walked into, below.
+        if !is_root && (fragment.floating || self.culled(fragment)) {
             return None;
         }
         let node = fragment.node.or(around);
@@ -1712,8 +1703,10 @@ impl<V: WalkVisitor> Walker<'_, V> {
         };
         for child in children.iter().rev() {
             let child = &child.fragment;
-            // Culled whole, all its phases.
-            if whole && self.whole_culled(child) {
+            // A stacked one is found from its stacking context's lists, as
+            // paint paints it; one painted whole and culled, in none of its
+            // phases.
+            if child.stacked || whole && self.culled(child) {
                 continue;
             }
             let hit = self.lines(child, false, node).or_else(|| {
@@ -1800,7 +1793,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
                     }),
                     (LinePart::Atomic(child), None) => {
                         let atomic = &fragment.children[child].fragment;
-                        if self.whole_culled(atomic) {
+                        if atomic.stacked || self.culled(atomic) {
                             None
                         } else {
                             self.lines(atomic, false, node)
@@ -1915,7 +1908,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         fragment: &BoxFragment,
         around: Option<NodeId>,
     ) -> Option<HitTestResult> {
-        if fragment.style.is_stacked() || fragment.floating || self.culled(fragment) {
+        if fragment.stacked || fragment.floating || self.culled(fragment) {
             return None;
         }
         let node = fragment.node.or(around);
@@ -1934,7 +1927,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         let on_lines = children_on_lines(fragment);
         fragment.children.iter().rev().find_map(|child| {
             let child = &child.fragment;
-            if child.style.is_stacked() {
+            if child.stacked {
                 return None;
             }
             let inner = child.node.or(node);

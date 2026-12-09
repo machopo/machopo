@@ -35,6 +35,7 @@ mod position;
 mod scroll_anchor;
 mod shadow;
 mod shaping;
+mod stacking;
 mod sticky;
 mod svg;
 mod tables;

@@ -20,6 +20,7 @@ mod layerize;
 mod page;
 mod paint_controller;
 mod raster_invalidation;
+mod stacking;
 mod svg;
 mod tables;
 mod theme;

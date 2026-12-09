@@ -509,8 +509,9 @@
   - 外面已經沒有 clip 會裁、也沒有要找的 filter 的 output clip 時，不再往外走（`cull_rect`）；
   - 盒子沒有 filter 時不找 filter 外面的狀態（`judged_state`）；
   - stacking context 記判斷用到的狀態時，跳過不在 clip 底下的，和跟它那一段（含裡面的 stacking context 的）的上一筆一樣的（`keep`）；
-  - debug build 的交叉檢查照 paint 裁 hit test 的對象時，flex 和 grid 的 item、atomic inline 整個被裁掉就不往裡面走（`hit_test` 的 `whole_culled`；拿掉時行、float、背景每一趟各自判斷同一個盒子），根的盒子不判斷（它的狀態在根的 clip 底下）。
+  - debug build 的交叉檢查照 paint 裁 hit test 的對象時，flex 和 grid 的 item、atomic inline 整個被裁掉就不往裡面走（`hit_test` 的 `lines` 走子盒子和行上的 atomic inline 時先判斷；拿掉時行、float、背景每一趟各自判斷同一個盒子），根的盒子不判斷（它的狀態在根的 clip 底下）。
   - 拿掉都只是多算、多記，結果一樣。
+- `paint` 找 stacking context 的子清單時，子盒子的 style 只在它是 stacked 或底下有 stacked 的盒子時讀（`stacking_children` 的 `collect`：看它是不是 out-of-flow，是的話在它的父盒子記的位置收）：每個子盒子都讀也一樣，不是 stacked、底下也沒有的子盒子不收、不走進去，只是每個多讀一次 style（走進幾個盒子有計數，`stacking_children_walked_for_testing`；讀 style 的次數沒有）。
 - compositor 照第一個 item 認 layer 時，同一個容器裡第一個 item 一樣的 layer 照順序分開（`renderer` 的 `compositing.rs` 的 `layer_keys` 的 `ordinal`）：拿掉時兩個 layer 的 key 一樣，後面的蓋過前面的紀錄，下一次前面的拿到後面的、後面的是新的，多 raster 一次，id 照樣不重複（每個舊的只被拿走一次）。要同一個元素的同一種 item 開始同一個容器的兩個 layer（例如 bidi 重排把一段文字分在一個 layer 的兩邊），測試沒有這樣的頁面。
 
 **DOM、bindings 和 script**

@@ -446,6 +446,7 @@ pub fn svg_image_fragment(
     };
     let initial = Arc::new(ComputedStyle::initial());
     let style = root.computed_style().unwrap_or_else(|| initial.clone());
+    let (stacked, stacking_context) = (style.is_stacked(), style.is_stacking_context());
     let mut svg = BoxFragment {
         reach: crate::Reach::of_box(size, false, &style, &[], &[]),
         ink: RectF::default(),
@@ -471,6 +472,9 @@ pub fn svg_image_fragment(
         hidden: false,
         fixed_to_viewport: false,
         sticky_below: false,
+        stacked,
+        stacking_context,
+        stacked_below: false,
         clip_path: None,
         border_collapsed: false,
         background_inside_border: false,
@@ -482,6 +486,7 @@ pub fn svg_image_fragment(
         offset: PointF::new(0.0, 0.0),
         fragment: Arc::new(svg),
     }];
+    let stacked_below = crate::fragment::stacked_below(&children, &[]);
     let mut view = BoxFragment {
         reach: crate::Reach::of_box(size, false, &initial, &[], &children),
         ink: RectF::default(),
@@ -507,6 +512,9 @@ pub fn svg_image_fragment(
         hidden: false,
         fixed_to_viewport: false,
         sticky_below: false,
+        stacked: false,
+        stacking_context: false,
+        stacked_below,
         clip_path: None,
         border_collapsed: false,
         background_inside_border: false,
