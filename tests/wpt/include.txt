@@ -76,8 +76,7 @@ cookies/
 html/dom/documents/resource-metadata-management/document-cookie.html
 
 # Dedicated workers, classic and module ones, those made in a worker too.
-# Shared and service workers don't run (`disabled`); what a dedicated
-# worker doesn't have yet (XHR) fails.
+# Shared and service workers don't run (`disabled`).
 workers/
 
 # The navigator's Network Information, Geolocation and Screen Wake Lock.
@@ -6232,7 +6231,13 @@ encoding/utf-32.html
 # omitted `form-submission-0/` files rely on `<frame>`, `DataTransfer`,
 # constraint validation, `javascript:` cancellation, or dynamic input type
 # change during click activation).
-xhr/formdata/
+# `XMLHttpRequest` (async and sync across window and workers, including
+# `xhr/formdata/`), and `Referrer-Policy` 4 KiB header length boundary suites
+# (including `xhr` and `img-tag` crossorigin subresource cases).
+xhr/
+referrer-policy/4K/
+referrer-policy/4K-1/
+referrer-policy/4K+1/
 fetch/origin/
 html/semantics/forms/form-submission-0/FormDataEvent.window.js
 html/semantics/forms/form-submission-0/SubmitEvent.window.js

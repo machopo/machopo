@@ -463,6 +463,17 @@ pub(crate) fn xhr_response_head(
     }
 }
 
+/// Converts a completed [`LoadResult`] into a [`dom_api::SyncXhrOutcome`].
+pub(crate) fn sync_xhr_outcome(result: LoadResult) -> dom_api::SyncXhrOutcome {
+    match result {
+        Ok(response) => dom_api::SyncXhrOutcome::Response {
+            head: xhr_response_head(&response.head),
+            body: response.body.to_vec(),
+        },
+        Err(_) => dom_api::SyncXhrOutcome::NetworkError,
+    }
+}
+
 /// Whether `headers` (names lowercase) say `X-Content-Type-Options:
 /// nosniff`: the first value's first item, without regard to ASCII case
 /// (Fetch's "determine nosniff", Blink's `ParseContentTypeOptionsHeader`).

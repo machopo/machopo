@@ -2556,7 +2556,8 @@ impl RenderThread {
             | RendererMsg::FontFamily { .. }
             | RendererMsg::FontFallback { .. }
             | RendererMsg::FontFiles { .. }
-            | RendererMsg::NewWindowCreated { .. } => {}
+            | RendererMsg::NewWindowCreated { .. }
+            | RendererMsg::SyncResourceResponse { .. } => {}
             RendererMsg::StorageAreaChangeFailed { area, key, value } => {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.storage_change_failed(area, &key, value);

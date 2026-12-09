@@ -1365,3 +1365,175 @@ fn use_cors_preflight_forces_options_for_safelisted_post() {
     let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
     assert_eq!(methods, ["OPTIONS", "POST"]);
 }
+
+#[test]
+fn basic_auth_401_challenge_retry_author_precedence_and_cors_block() {
+    let challenge = |header: &str| {
+        Route::new(401, "denied")
+            .with_header("WWW-Authenticate", header)
+            .with_header("Cache-Control", "no-store")
+    };
+    let page = server(&[
+        (
+            "/auth",
+            challenge(r#"Basic realm="test""#)
+                .then(Route::ok("text/plain", "secret").with_header("Cache-Control", "no-store")),
+        ),
+        (
+            "/multi",
+            challenge(r#"Digest realm="Basic", Basic realm="y""#)
+                .then(Route::ok("text/plain", "multi").with_header("Cache-Control", "no-store")),
+        ),
+        (
+            "/wrong",
+            challenge(r#"Basic realm="test""#).then(
+                challenge(r#"Basic realm="test""#).then(Route::ok("text/plain", "unreachable")),
+            ),
+        ),
+        (
+            "/author",
+            Route::ok("text/plain", "direct").with_header("Cache-Control", "no-store"),
+        ),
+        (
+            "/author-401",
+            challenge(r#"Basic realm="test""#).then(Route::ok("text/plain", "must-not-override")),
+        ),
+        ("/bearer", challenge(r#"Bearer realm="basic", scope=basic"#)),
+        ("/bearer-token", challenge("Bearer basic")),
+        ("/other-scheme", challenge(r#"BasicAuth realm="test""#)),
+        (
+            "/omit",
+            challenge(r#"Basic realm="test""#).then(Route::ok("text/plain", "unreachable")),
+        ),
+    ]);
+    let other = server(&[
+        (
+            "/open-auth",
+            challenge(r#"Basic realm="cross""#)
+                .with_header("Access-Control-Allow-Origin", &origin_of(&page))
+                .with_header("Access-Control-Allow-Credentials", "true")
+                .then(Route::ok("text/plain", "must-not-retry")),
+        ),
+        ("/closed-auth", challenge(r#"Basic realm="cross""#)),
+    ]);
+    let origin = origin_of(&page);
+    let with_creds = |srv: &TestServer, userinfo: &str, path: &str| {
+        let mut parsed = url::Url::parse(&srv.url(path)).unwrap();
+        let (user, pass) = userinfo.split_once(':').unwrap();
+        parsed.set_username(user).unwrap();
+        parsed.set_password(Some(pass)).unwrap();
+        script(parsed.into(), &origin, RequestMode::Cors)
+    };
+    let network = NetworkContext::start(params()).unwrap();
+
+    // 1. Same-origin 401 Basic challenge retries once with percent-decoded creds
+    //    and strips userinfo from `response.head.url`.
+    let resp = load(&network, with_creds(&page, "alice:s:cret", "/auth")).unwrap();
+    assert_eq!(resp.head.status, 200);
+    assert_eq!(resp.body, &b"secret"[..]);
+    assert_eq!(resp.head.url, page.url("/auth"));
+    let auth_reqs: Vec<Option<String>> = page
+        .requests()
+        .into_iter()
+        .filter(|r| r.target == "/auth")
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    // "alice:s:cret" -> "YWxpY2U6czpjcmV0"
+    assert_eq!(auth_reqs, [None, Some("Basic YWxpY2U6czpjcmV0".to_owned())]);
+
+    // 2. Multi-scheme header containing Basic after a quoted Digest parameter retries
+    //    (4-byte "a:pw" also exercises two-character `==` base64 padding).
+    let multi = load(&network, with_creds(&page, "a:pw", "/multi")).unwrap();
+    assert_eq!(multi.head.status, 200);
+    assert_eq!(multi.body, &b"multi"[..]);
+    let multi_auth: Vec<Option<String>> = page
+        .requests()
+        .into_iter()
+        .filter(|r| r.target == "/multi")
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert_eq!(multi_auth, [None, Some("Basic YTpwdw==".to_owned())]);
+
+    // 3. Wrong credentials stop after a single retry and return the second 401
+    //    (8-byte "alice:no" also exercises single-character `=` base64 padding).
+    let wrong = load(&network, with_creds(&page, "alice:no", "/wrong")).unwrap();
+    assert_eq!(wrong.head.status, 401);
+    let wrong_auth: Vec<Option<String>> = page
+        .requests()
+        .into_iter()
+        .filter(|r| r.target == "/wrong")
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert_eq!(wrong_auth, [None, Some("Basic YWxpY2U6bm8=".to_owned())]);
+
+    // 4. Author `Authorization` header takes precedence without waiting for 401.
+    let mut author = with_creds(&page, "urluser:urlpass", "/author");
+    author
+        .headers
+        .push(("Authorization".to_owned(), "Basic YXV0aG9yOnB3".to_owned()));
+    let author_resp = load(&network, author).unwrap();
+    assert_eq!(author_resp.head.status, 200);
+    let author_reqs: Vec<Option<String>> = page
+        .requests()
+        .into_iter()
+        .filter(|r| r.target == "/author")
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert_eq!(author_reqs, [Some("Basic YXV0aG9yOnB3".to_owned())]);
+
+    // 4b. Explicit author `Authorization` that receives 401 must not retry with URL userinfo.
+    let mut author_401 = with_creds(&page, "urluser:urlpass", "/author-401");
+    author_401
+        .headers
+        .push(("Authorization".to_owned(), "Basic YmFkOnB3".to_owned()));
+    assert_eq!(load(&network, author_401).unwrap().head.status, 401);
+    assert_eq!(
+        page.requests()
+            .iter()
+            .filter(|r| r.target == "/author-401")
+            .count(),
+        1
+    );
+
+    // 5. Non-Basic schemes or `basic` inside params / token68 never retry.
+    for path in ["/bearer", "/bearer-token", "/other-scheme"] {
+        let res = load(&network, with_creds(&page, "alice:pw", path)).unwrap();
+        assert_eq!(res.head.status, 401, "{path}");
+        let count = page.requests().iter().filter(|r| r.target == path).count();
+        assert_eq!(count, 1, "{path}");
+    }
+
+    // 6. CredentialsMode::Omit suppresses the 401 Basic retry.
+    let mut omit = with_creds(&page, "alice:pw", "/omit");
+    omit.credentials = CredentialsMode::Omit;
+    assert_eq!(load(&network, omit).unwrap().head.status, 401);
+    assert_eq!(
+        page.requests()
+            .iter()
+            .filter(|r| r.target == "/omit")
+            .count(),
+        1
+    );
+
+    // 7. Cross-origin CORS URL strips embedded credentials and never retries 401.
+    let mut cross = with_creds(&other, "alice:pw", "/open-auth");
+    cross.credentials = CredentialsMode::Include;
+    let cross_resp = load(&network, cross).unwrap();
+    assert_eq!(cross_resp.head.status, 401);
+    assert_eq!(cross_resp.head.url, other.url("/open-auth"));
+    let cross_reqs: Vec<Option<String>> = other
+        .requests()
+        .into_iter()
+        .filter(|r| r.target == "/open-auth")
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert_eq!(cross_reqs, [None]);
+
+    // 8. Cross-origin CORS URL without ACAO fails with a CORS network error.
+    let mut cross_closed = with_creds(&other, "alice:pw", "/closed-auth");
+    cross_closed.credentials = CredentialsMode::Include;
+    assert_eq!(
+        load(&network, cross_closed).unwrap_err().code,
+        NetErrorCode::Failed
+    );
+}

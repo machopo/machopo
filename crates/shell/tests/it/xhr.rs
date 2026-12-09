@@ -1,7 +1,8 @@
-//! End-to-end async `XMLHttpRequest` integration tests across `Window`,
-//! `DedicatedWorker`, `SharedWorker`, streaming `data_pipe` delivery, CORS
-//! preflights with `xhr.upload` listeners, timeouts, `overrideMimeType`,
-//! `responseType` caching, XML/HTML `responseXML`, and DevTools `Network`.
+//! End-to-end async and synchronous `XMLHttpRequest` integration tests across
+//! `Window`, `DedicatedWorker`, `SharedWorker`, streaming `data_pipe` delivery,
+//! CORS preflights with `xhr.upload` listeners, timeouts, `overrideMimeType`,
+//! `responseType` caching, XML/HTML `responseXML`, HTTP Basic `401` challenge
+//! retry, and DevTools `Network`.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -409,14 +410,14 @@ fn send_body_variants_charset_override_and_validation() {
                     const div = document.createElement('div');
                     log.push(await post('/div', div));
 
-                    // Method / header / sync errors.
+                    // Method / header errors before and after `open()`.
                     const errX = new XMLHttpRequest();
                     for (const fn of [
                       () => errX.open('BAD METHOD', '/str'),
                       () => errX.open('TRACE', '/str'),
                       () => errX.open('GET', 'http://[::1'),
-                      () => errX.open('GET', '/str', false),
                       () => errX.setRequestHeader('X-A', '1'),
+                      () => errX.open('GET', '/str', false),
                     ]) {
                       try { fn(); log.push('no-err'); } catch (e) { log.push(e.name); }
                     }
@@ -441,7 +442,7 @@ fn send_body_variants_charset_override_and_validation() {
 
     assert_eq!(
         report(&srv.url("/")),
-        "true | false | true | true | true | true | true | true | true | true | true | SyntaxError | SecurityError | SyntaxError | NotSupportedError | InvalidStateError | SyntaxError"
+        "true | false | true | true | true | true | true | true | true | true | true | SyntaxError | SecurityError | SyntaxError | InvalidStateError | no-err | SyntaxError"
     );
 
     let reqs = srv.requests();
@@ -920,4 +921,396 @@ fn devtools_network_reports_xhr_type_and_body() {
         .find(|r| r.target == "/api")
         .expect("server saw /api");
     assert_eq!(api_req.header("sec-fetch-dest"), Some("empty"));
+}
+
+#[test]
+fn sync_xhr_window_events_redirects_validation_and_devtools() {
+    let cross = server(&[(
+        "/cors-post",
+        Route::ok("text/plain", "cors-ok").with_header("Access-Control-Allow-Origin", "*"),
+    )]);
+    let cross_url = cross.url("/cors-post");
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                html_page(&format!(
+                    r#"
+                    // 1. Sync POST follows redirect, skips upload/progress events.
+                    const ev = [];
+                    const x = new XMLHttpRequest();
+                    xhrEvents(x, ev);
+                    x.open('POST', '/redir', false);
+                    x.send('payload');
+                    log.push('body=' + x.responseText);
+                    log.push('url_end=' + x.responseURL.endsWith('/final'));
+                    log.push('ev=' + ev.join(','));
+
+                    // 2. Sync XHR ignores upload listeners for CORS preflight.
+                    const c = new XMLHttpRequest();
+                    c.upload.addEventListener('progress', () => {{}});
+                    c.open('POST', '{cross_url}', false);
+                    c.send('hi');
+                    log.push('cors=' + c.responseText);
+
+                    // 3. Window sync validation rules.
+                    const errs = [];
+                    const checkErr = (label, fn) => {{
+                      try {{ fn(); errs.push(label + ':ok'); }}
+                      catch (e) {{ errs.push(label + ':' + e.name); }}
+                    }};
+                    const v1 = new XMLHttpRequest();
+                    v1.timeout = 50;
+                    checkErr('open_timeout', () => v1.open('GET', '/final', false));
+                    const v2 = new XMLHttpRequest();
+                    v2.responseType = 'text';
+                    checkErr('open_rt', () => v2.open('GET', '/final', false));
+                    const v3 = new XMLHttpRequest();
+                    v3.open('GET', '/final', false);
+                    checkErr('set_timeout_0', () => {{ v3.timeout = 0; }});
+                    checkErr('set_rt_empty', () => {{ v3.responseType = ''; }});
+                    v3.responseType = 'bogus';
+                    v3.withCredentials = true;
+                    errs.push('wc=' + v3.withCredentials);
+                    v3.send();
+                    checkErr('set_rt_done', () => {{ v3.responseType = 'text'; }});
+                    log.push('val=' + errs.join(','));
+
+                    // 4. Network error on sync XHR sets readyState=4, fires no error events, throws NetworkError.
+                    const errEv = [];
+                    const bad = new XMLHttpRequest();
+                    xhrEvents(bad, errEv);
+                    bad.open('GET', 'data:text/plain;base64,!!!invalid!!!', false);
+                    let thrown = 'none';
+                    try {{ bad.send(); }} catch (e) {{ thrown = e.name; }}
+                    log.push(`err=${{thrown}}:${{bad.readyState}}:${{bad.status}}:${{errEv.join(',')}}`);
+
+                    // 5. Revoked blob URL throws NetworkError synchronously.
+                    const blobUrl = URL.createObjectURL(new Blob(['gone']));
+                    URL.revokeObjectURL(blobUrl);
+                    const rb = new XMLHttpRequest();
+                    rb.open('GET', blobUrl, false);
+                    let rbErr = 'none';
+                    try {{ rb.send(); }} catch (e) {{ rbErr = e.name; }}
+                    log.push('blob=' + rbErr);
+                    "#
+                )),
+            ),
+        ),
+        ("/redir", Route::redirect(307, "/final")),
+        ("/final", Route::ok("text/plain", "hello")),
+        (
+            "/dt",
+            Route::ok("text/html", "<!doctype html><body>dt</body>"),
+        ),
+    ]);
+    let out = report(&srv.url("/"));
+    assert_eq!(
+        out,
+        "body=hello | url_end=true | ev=rs:1,rs:4,load(5,5,true),loadend(5,5,true) | \
+         cors=cors-ok | \
+         val=open_timeout:InvalidAccessError,open_rt:InvalidAccessError,\
+         set_timeout_0:InvalidAccessError,set_rt_empty:InvalidAccessError,wc=true,\
+         set_rt_done:InvalidStateError | \
+         err=NetworkError:4:0:rs:1 | blob=NetworkError"
+    );
+    let cross_methods: Vec<String> = cross.requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(cross_methods, ["POST"]);
+
+    // DevTools reports main-thread sync XHR as "XHR" with redirects and response body.
+    let machopo = Machopo::start();
+    let (mut client, _target) = devtools_page(&machopo);
+    client.call(None, "Network.enable", json!({ "maxPostDataSize": 65536 }));
+    client.call(None, "Page.navigate", json!({ "url": srv.url("/dt") }));
+    let _ = network_events(&mut client, 1);
+    let eval = evaluate(
+        &mut client,
+        "(() => { const x = new XMLHttpRequest(); x.open('GET', '/redir', false); x.send(); return x.responseText; })()",
+        None,
+    );
+    assert_eq!(eval, "hello");
+    let events = network_events(&mut client, 1);
+    let initial = events
+        .iter()
+        .find(|e| {
+            e["method"] == "Network.requestWillBeSent"
+                && e["params"]["request"]["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/redir"))
+        })
+        .expect("initial requestWillBeSent for /redir");
+    assert_eq!(initial["params"]["type"], "XHR");
+    let req_id = initial["params"]["requestId"].clone();
+    assert!(
+        events.iter().any(|e| {
+            e["method"] == "Network.requestWillBeSent"
+                && e["params"]["requestId"] == req_id
+                && e["params"]["redirectResponse"]["status"] == 307
+        }),
+        "expected redirectResponse event: {events:?}"
+    );
+    let body = client.call(
+        None,
+        "Network.getResponseBody",
+        json!({ "requestId": req_id }),
+    );
+    assert_eq!(body["result"]["body"], "hello");
+}
+
+#[test]
+fn sync_xhr_worker_types_timeout_and_concurrent_async() {
+    let worker_js = r#"
+      function runChecks() {
+        const j = new XMLHttpRequest();
+        j.open('GET', '/data.json', false);
+        j.responseType = 'document'; // silently ignored in workers
+        const afterDoc = j.responseType;
+        j.responseType = 'json';
+        j.send();
+
+        const b = new XMLHttpRequest();
+        b.open('GET', '/bin', false);
+        b.responseType = 'arraybuffer';
+        b.send();
+        const bytes = Array.from(new Uint8Array(b.response)).join(',');
+
+        const bl = new XMLHttpRequest();
+        bl.open('GET', '/bin', false);
+        bl.responseType = 'blob';
+        bl.send();
+
+        const t = new XMLHttpRequest();
+        t.open('GET', '/slow', false);
+        t.timeout = 80;
+        let timeoutErr = 'none';
+        try { t.send(); } catch (e) { timeoutErr = e.name; }
+
+        return `doc=${afterDoc},json=${j.response.v},ab=${bytes},blob=${bl.response.size},to=${timeoutErr}:${t.readyState}`;
+      }
+
+      if (typeof onconnect !== 'undefined') {
+        onconnect = (e) => {
+          const port = e.ports[0];
+          port.postMessage(runChecks());
+        };
+      } else {
+        // Wait until the first streaming chunk arms `Consumer::watch`, then
+        // issue a slower synchronous XHR so the second chunk posts
+        // `WorkerTask::XhrBody` while `load_with_timeout` is actively waiting.
+        const asyncXhr = new XMLHttpRequest();
+        let ranSync = false;
+        asyncXhr.open('GET', '/stream', true);
+        asyncXhr.timeout = 1500;
+        asyncXhr.onprogress = () => {
+          if (ranSync) return;
+          ranSync = true;
+          // Yield once so `read_worker_xhr_stream` hits `Read::Empty` and arms
+          // `pipe.watch(...)` before the synchronous XHR blocks the worker.
+          setTimeout(() => {
+            const quick = new XMLHttpRequest();
+            quick.open('GET', '/quick', false);
+            quick.send();
+            if (quick.responseText !== 'fast') {
+              postMessage('bad-quick=' + quick.responseText);
+            }
+          }, 0);
+        };
+        asyncXhr.onload = () => {
+          postMessage(runChecks() + ',stream_len=' + asyncXhr.responseText.length);
+        };
+        asyncXhr.ontimeout = () => postMessage('stream-timeout');
+        asyncXhr.onerror = () => postMessage('stream-error');
+        asyncXhr.send();
+      }
+    "#;
+    let blocker_js = r#"
+      postMessage('starting');
+      const x = new XMLHttpRequest();
+      x.open('GET', '/hang', false);
+      x.send();
+    "#;
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                html_page(
+                    r#"
+                    const dw = await new Promise((resolve) => {
+                      const w = new Worker('/worker.js');
+                      w.onmessage = (e) => resolve(e.data);
+                      w.onerror = () => resolve('dw-err');
+                    });
+                    log.push('dw[' + dw + ']');
+
+                    const sw = await new Promise((resolve) => {
+                      const w = new SharedWorker('/worker.js');
+                      w.port.onmessage = (e) => resolve(e.data);
+                      w.onerror = () => resolve('sw-err');
+                    });
+                    log.push('sw[' + sw + ']');
+
+                    // Terminating a worker blocked inside sync XHR returns cleanly.
+                    const bw = new Worker('/blocker.js');
+                    await new Promise((resolve) => {
+                      bw.onmessage = () => resolve();
+                    });
+                    bw.terminate();
+                    log.push('terminated');
+                    "#,
+                ),
+            ),
+        ),
+        ("/worker.js", Route::ok("text/javascript", worker_js)),
+        ("/blocker.js", Route::ok("text/javascript", blocker_js)),
+        ("/data.json", Route::ok("application/json", r#"{"v":42}"#)),
+        (
+            "/bin",
+            Route::ok("application/octet-stream", vec![1u8, 2, 3]),
+        ),
+        (
+            "/quick",
+            Route::ok("text/plain", "fast").with_delay(Duration::from_millis(220)),
+        ),
+        (
+            "/stream",
+            Route::ok("text/plain", format!("chunk-one{}", "x".repeat(600 * 1024)))
+                .with_pause_in_body(9, Duration::from_millis(80)),
+        ),
+        (
+            "/slow",
+            Route::ok("text/plain", "late").with_delay(Duration::from_millis(600)),
+        ),
+        (
+            "/hang",
+            Route::ok("text/plain", "never").with_delay(Duration::from_secs(5)),
+        ),
+    ]);
+    let out = report(&srv.url("/"));
+    assert_eq!(
+        out,
+        "dw[doc=,json=42,ab=1,2,3,blob=3,to=TimeoutError:4,stream_len=614409] | \
+         sw[doc=,json=42,ab=1,2,3,blob=3,to=TimeoutError:4] | terminated"
+    );
+}
+
+#[test]
+fn xhr_basic_auth_challenge_retry_and_cross_origin_block() {
+    let challenge = Route::new(401, "unauthorized")
+        .with_header("WWW-Authenticate", r#"Basic realm="test""#)
+        .with_header("Cache-Control", "no-store");
+    let other = server(&[(
+        "/cross-auth",
+        challenge.clone().then(
+            Route::ok("text/plain", "must-not-auth").with_header("Cache-Control", "no-store"),
+        ),
+    )]);
+    let cross_open = server(&[(
+        "/cross-401",
+        challenge
+            .clone()
+            .with_header("Access-Control-Allow-Origin", "*")
+            .then(
+                Route::ok("text/plain", "must-not-auth").with_header("Cache-Control", "no-store"),
+            ),
+    )]);
+    let other_url = other.url("/cross-auth");
+    let cross_open_url = cross_open.url("/cross-401");
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                html_page(&format!(
+                    r#"
+                    const s = new XMLHttpRequest();
+                    s.open('GET', '/sync-auth', false, 'user', 'p:ss');
+                    s.send();
+                    log.push(`sync=${{s.status}}:${{s.responseText}}:clean=${{!s.responseURL.includes('@')}}`);
+
+                    const a = await new Promise((resolve) => {{
+                      const x = new XMLHttpRequest();
+                      x.open('GET', '/async-auth', true, 'user', 'p:ss');
+                      x.onload = () => resolve(`${{x.status}}:${{x.responseText}}:clean=${{!x.responseURL.includes('@')}}`);
+                      x.onerror = () => resolve('err');
+                      x.send();
+                    }});
+                    log.push('async=' + a);
+
+                    const h = new XMLHttpRequest();
+                    h.open('GET', '/author-wins', false, 'ignored', 'ignored');
+                    h.setRequestHeader('Authorization', 'Basic YXV0aG9yOnB3');
+                    h.send();
+                    log.push(`author=${{h.status}}:${{h.responseText}}`);
+
+                    // Cross-origin open() with user/pass succeeds; send() fails without contacting host.
+                    const ca = new XMLHttpRequest();
+                    ca.open('GET', '{other_url}', true, 'user', 'pass');
+                    const caOpen = ca.readyState;
+                    const caStatus = await new Promise((resolve) => {{
+                      ca.onloadend = () => resolve(ca.status);
+                      ca.send();
+                    }});
+                    const cs = new XMLHttpRequest();
+                    cs.open('GET', '{other_url}', false, 'user', 'pass');
+                    let csErr = 'none';
+                    try {{ cs.send(); }} catch (e) {{ csErr = e.name; }}
+                    // Cross-origin CORS endpoint with ACAO returns 401 without retrying URL credentials.
+                    const co = new XMLHttpRequest();
+                    co.open('GET', '{cross_open_url}', false, 'user', 'pass');
+                    co.send();
+                    log.push(`cross=${{caOpen}}:${{caStatus}}:${{csErr}}:open401=${{co.status}}`);
+                    "#
+                )),
+            ),
+        ),
+        (
+            "/sync-auth",
+            challenge
+                .clone()
+                .then(Route::ok("text/plain", "sync-ok").with_header("Cache-Control", "no-store")),
+        ),
+        (
+            "/async-auth",
+            challenge
+                .then(Route::ok("text/plain", "async-ok").with_header("Cache-Control", "no-store")),
+        ),
+        (
+            "/author-wins",
+            Route::ok("text/plain", "header-ok").with_header("Cache-Control", "no-store"),
+        ),
+    ]);
+    let out = report(&srv.url("/"));
+    assert_eq!(
+        out,
+        "sync=200:sync-ok:clean=true | async=200:async-ok:clean=true | \
+         author=200:header-ok | cross=1:0:NetworkError:open401=401"
+    );
+    let auth_headers = |path: &str| -> Vec<Option<String>> {
+        srv.requests()
+            .into_iter()
+            .filter(|r| r.target == path)
+            .map(|r| r.header("authorization").map(str::to_owned))
+            .collect()
+    };
+    // "user:p:ss" -> "dXNlcjpwOnNz"
+    assert_eq!(
+        auth_headers("/sync-auth"),
+        [None, Some("Basic dXNlcjpwOnNz".to_owned())]
+    );
+    assert_eq!(
+        auth_headers("/async-auth"),
+        [None, Some("Basic dXNlcjpwOnNz".to_owned())]
+    );
+    assert_eq!(
+        auth_headers("/author-wins"),
+        [Some("Basic YXV0aG9yOnB3".to_owned())]
+    );
+    let cross_open_reqs: Vec<Option<String>> = cross_open
+        .requests()
+        .into_iter()
+        .map(|r| r.header("authorization").map(str::to_owned))
+        .collect();
+    assert_eq!(cross_open_reqs, [None]);
 }

@@ -98,6 +98,20 @@ pub trait LoadSink {
     /// its document gone): no response is wanted.
     fn cancel_fetch(&mut self, request_id: u64);
 
+    /// Performs a synchronous `XMLHttpRequest` fetch on behalf of `frame`,
+    /// blocking until the browser answers (or the local root is destroyed /
+    /// renderer shuts down). Returns [`crate::SyncXhrOutcome::NetworkError`] by
+    /// default.
+    fn fetch_sync(
+        &mut self,
+        frame: crate::FrameId,
+        request: &dom::FetchRequest,
+        origin: &FetchOrigin,
+    ) -> crate::SyncXhrOutcome {
+        let _ = (frame, request, origin);
+        crate::SyncXhrOutcome::NetworkError
+    }
+
     /// The image at `url`, which `document` (`frame`'s, or one no frame
     /// shows) asked for first, by CORS with `cors` (none: no-cors), its
     /// request sent from `request_origin` (HTML's "create a potential-CORS

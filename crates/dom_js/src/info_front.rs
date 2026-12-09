@@ -2483,6 +2483,15 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .with_scope(|mut scope, _| crate::worker::import_script(&mut scope, url))
     }
 
+    fn fetch_xhr_sync(
+        &mut self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> dom_api::SyncXhrOutcome {
+        self.info
+            .with_scope(|mut scope, _| crate::frames::fetch_xhr_sync(&mut scope, request, timeout))
+    }
+
     fn call_node_filter(
         &mut self,
         traversal: &dom::TraversalRoot,

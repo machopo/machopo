@@ -259,9 +259,14 @@ pub(crate) async fn load(
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
-        let hop_referer = current_referrer
-            .as_ref()
-            .and_then(|source| crate::referrer::determine_referrer(source, &url, current_policy));
+        // Extract URL userinfo for a single HTTP Basic 401 challenge retry on
+        // this hop, then strip it from the URL passed to caches, cookies, the
+        // HTTP transport, and `ResponseHead.url` so credentials never leak.
+        let hop_basic_auth = basic_auth_header(&url);
+        let wire_url = strip_credentials(&url);
+        let hop_referer = current_referrer.as_ref().and_then(|source| {
+            crate::referrer::determine_referrer(source, &wire_url, current_policy)
+        });
         // Update the candidate referrer immediately so subsequent redirects can
         // only keep or further strip it, never restore stripped path/query
         // components after a looser `Referrer-Policy` redirect header.
@@ -281,31 +286,37 @@ pub(crate) async fn load(
                     .as_ref()
                     .is_none_or(|cors| cors.tainting == ResponseTainting::Basic),
                 protocol::network::CredentialsMode::Omit => false,
-            } && embedder_policy_allows_credentials(request, embedder, &url_chain, &url);
+            } && embedder_policy_allows_credentials(request, embedder, &url_chain, &wire_url);
         if credentials {
             // The profile's cookies first.
             cookies.wait_for_load().await;
         }
         if credentials
-            && let Some(cookie) = cookies.cookie_header(&url, request.trusted.as_ref(), &method)
+            && let Some(cookie) =
+                cookies.cookie_header(&wire_url, request.trusted.as_ref(), &method)
         {
             sent.push(("cookie".to_owned(), cookie));
         }
         if let Some(cors) = &cors {
-            cors.add_origin(&method, &url, current_policy, &mut sent);
+            cors.add_origin(&method, &wire_url, current_policy, &mut sent);
             // Fetch's "CORS-preflight fetch", for each hop that needs one
             // (no cache): the other origin has to allow the request first.
             if let Some(mut preflight) = cors.preflight(&method, &headers) {
                 if let Some(referer) = &hop_referer {
                     preflight.push(("referer".to_owned(), referer.clone()));
                 }
-                crate::sec_fetch::add_preflight_headers(request, &url_chain, &url, &mut preflight);
+                crate::sec_fetch::add_preflight_headers(
+                    request,
+                    &url_chain,
+                    &wire_url,
+                    &mut preflight,
+                );
                 // Its body isn't read (Chromium's isn't either): one that
                 // never ends mustn't stall the request.
                 let answer = transport
-                    .send("OPTIONS", &url, "*/*", &preflight, None)
+                    .send("OPTIONS", &wire_url, "*/*", &preflight, None)
                     .await?;
-                cors.check_preflight(&url, &answer, &method, &headers)?;
+                cors.check_preflight(&wire_url, &answer, &method, &headers)?;
             }
         } else if request.mode == protocol::network::RequestMode::Navigate
             && !matches!(method.as_str(), "GET" | "HEAD")
@@ -316,12 +327,12 @@ pub(crate) async fn load(
                 .and_then(|trusted| trusted.initiator.as_deref())
                 .or(request.initiator.as_deref())
                 .unwrap_or("null");
-            let tainted = is_redirect_tainted_origin(initiator, &url_chain, &url);
+            let tainted = is_redirect_tainted_origin(initiator, &url_chain, &wire_url);
             crate::cors::append_non_cors_origin(
                 initiator,
                 tainted,
                 &method,
-                &url,
+                &wire_url,
                 current_policy,
                 &mut sent,
             );
@@ -331,7 +342,7 @@ pub(crate) async fn load(
         if let Some(referer) = &hop_referer {
             sent.push(("referer".to_owned(), referer.clone()));
         }
-        crate::sec_fetch::add_headers(request, &url_chain, &url, &mut sent);
+        crate::sec_fetch::add_headers(request, &url_chain, &wire_url, &mut sent);
         let mut raw = crate::http_cache::transaction::send(
             cache,
             transport,
@@ -339,19 +350,59 @@ pub(crate) async fn load(
             crate::http_cache::transaction::Hop {
                 credentials,
                 method: &method,
-                url: &url,
+                url: &wire_url,
                 accept,
                 headers: &sent,
                 body: body.as_deref(),
             },
         )
         .await?;
-        // A redirect's cookies are kept too, before it is followed (or
-        // refused by CORS: the server set them all the same, as
-        // Chromium's `URLRequestHttpJob` keeps them before its checks).
+        // A redirect's or 401 challenge's cookies are kept too, before it is
+        // followed, retried, or refused by CORS (Chromium's `URLRequestHttpJob`
+        // keeps them before its checks).
         if credentials {
-            cookies.set_from_response(&url, request.trusted.as_ref(), &raw.headers);
+            cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers);
         }
+        // Per Fetch §4.5 ("HTTP-network-or-cache fetch"), URL credentials are
+        // only turned into `Authorization: Basic` in response to a `401` Basic
+        // challenge, never preemptively, and an explicit author `Authorization`
+        // header always takes precedence. Retry at most once per hop so wrong
+        // credentials return the second `401` rather than looping.
+        let author_has_authorization = headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let same_origin_hop = cors
+            .as_ref()
+            .is_none_or(|cors| cors.tainting == ResponseTainting::Basic);
+        if raw.status == 401
+            && same_origin_hop
+            && credentials
+            && !author_has_authorization
+            && let Some(auth_value) = hop_basic_auth
+            && has_basic_auth_challenge(&raw.headers)
+        {
+            drop(raw);
+            let mut retry_headers = sent;
+            retry_headers.push(("authorization".to_owned(), auth_value));
+            raw = crate::http_cache::transaction::send(
+                cache,
+                transport,
+                request,
+                crate::http_cache::transaction::Hop {
+                    credentials,
+                    method: &method,
+                    url: &wire_url,
+                    accept,
+                    headers: &retry_headers,
+                    body: body.as_deref(),
+                },
+            )
+            .await?;
+            if credentials {
+                cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers);
+            }
+        }
+        url = wire_url;
         if let Some(cors) = &cors {
             cors.check(&url, &raw)?;
         }
@@ -439,6 +490,143 @@ pub(crate) async fn load(
         NetErrorCode::TooManyRedirects,
         request.url.clone(),
     ))
+}
+
+/// Encodes percent-decoded URL userinfo as an HTTP Basic `Authorization` header
+/// value (`RFC 7617`), returning `None` when `url` carries neither username nor
+/// password.
+fn basic_auth_header(url: &Url) -> Option<String> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let mut raw: Vec<u8> = percent_encoding::percent_decode_str(url.username()).collect();
+    raw.push(b':');
+    if let Some(password) = url.password() {
+        raw.extend(percent_encoding::percent_decode_str(password));
+    }
+    let encoded = encode_base64(&raw);
+    Some(format!("Basic {encoded}"))
+}
+
+/// Encodes `input` with the standard RFC 4648 base64 alphabet and `=` padding.
+fn encode_base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let byte_at = |idx: u8| char::from(ALPHABET.get(usize::from(idx)).copied().unwrap_or(b'='));
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied();
+        let b2 = chunk.get(2).copied();
+        out.push(byte_at(b0 >> 2));
+        out.push(byte_at(((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4)));
+        out.push(match b1 {
+            Some(v1) => byte_at(((v1 & 0x0F) << 2) | (b2.unwrap_or(0) >> 6)),
+            None => '=',
+        });
+        out.push(match b2 {
+            Some(v2) => byte_at(v2 & 0x3F),
+            None => '=',
+        });
+    }
+    out
+}
+
+/// Returns a copy of `url` with any username and password cleared.
+fn strip_credentials(url: &Url) -> Url {
+    let mut stripped = url.clone();
+    if !stripped.username().is_empty() {
+        let _ = stripped.set_username("");
+    }
+    if stripped.password().is_some() {
+        let _ = stripped.set_password(None);
+    }
+    stripped
+}
+
+/// Whether any `WWW-Authenticate` response header advertises an HTTP `Basic`
+/// authentication scheme (`RFC 9110` §11.6.1), ignoring quoted-string values
+/// and `name=value` parameters.
+fn has_basic_auth_challenge(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+        .any(|(_, value)| header_value_has_basic_scheme(value))
+}
+
+fn header_value_has_basic_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut expect_scheme = true;
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b' ' | b'\t') {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b',' {
+            expect_scheme = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'"' {
+            expect_scheme = false;
+            i = skip_quoted_string(bytes, i);
+            continue;
+        }
+        let start = i;
+        while let Some(&ch) = bytes.get(i) {
+            if matches!(ch, b' ' | b'\t' | b',' | b'=' | b'"') {
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        let token = bytes.get(start..i).unwrap_or_default();
+        while let Some(&ch) = bytes.get(i) {
+            if !matches!(ch, b' ' | b'\t') {
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        if bytes.get(i) == Some(&b'=') {
+            // `auth-param`: skip the `=` and its token or quoted-string value.
+            expect_scheme = false;
+            i = i.saturating_add(1);
+            while let Some(&ch) = bytes.get(i) {
+                if !matches!(ch, b' ' | b'\t') {
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            if bytes.get(i) == Some(&b'"') {
+                i = skip_quoted_string(bytes, i);
+            } else {
+                while let Some(&ch) = bytes.get(i) {
+                    if matches!(ch, b' ' | b'\t' | b',') {
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+            continue;
+        }
+        if expect_scheme && token.eq_ignore_ascii_case(b"basic") {
+            return true;
+        }
+        expect_scheme = false;
+    }
+    false
+}
+
+fn skip_quoted_string(bytes: &[u8], quote_start: usize) -> usize {
+    let mut i = quote_start.saturating_add(1);
+    while let Some(&b) = bytes.get(i) {
+        i = i.saturating_add(1);
+        if b == b'\\' {
+            i = i.saturating_add(1);
+        } else if b == b'"' {
+            break;
+        }
+    }
+    i
 }
 
 /// Fetch's "redirect-tainted origin": whether any redirect hop left an origin

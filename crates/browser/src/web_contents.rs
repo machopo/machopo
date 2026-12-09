@@ -8374,6 +8374,8 @@ impl WebContents {
             RendererHostMsg::FetchResource { .. }
             | RendererHostMsg::CancelResource { .. }
             | RendererHostMsg::FollowRedirect { .. }
+            | RendererHostMsg::FetchResourceSync { .. }
+            | RendererHostMsg::CancelSyncResource { .. }
             | RendererHostMsg::DedicatedWorkerCreated { .. }
             | RendererHostMsg::DedicatedWorkerGone { .. }
             | RendererHostMsg::RegisterBlobUrl { .. }

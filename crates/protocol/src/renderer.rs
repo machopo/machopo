@@ -922,6 +922,17 @@ pub enum RendererMsg {
         worker: Option<crate::WorkerToken>,
         status: CompletionStatus,
     },
+    /// The answer to `RendererHostMsg::FetchResourceSync` (a renderer main
+    /// thread synchronous `XMLHttpRequest`; Blink's `SyncLoadContext`).
+    /// Redirects are followed on the browser side so the blocked main thread
+    /// never has to round-trip `FollowRedirect`, and are returned in hop order
+    /// for DevTools reporting. Routed directly to the main thread's sync reply
+    /// waiter rather than queued as a task.
+    SyncResourceResponse {
+        request_id: u64,
+        redirects: Vec<RedirectInfo>,
+        result: LoadResult,
+    },
     /// The main script of the dedicated worker `worker`
     /// (`DedicatedWorkerCreated`'s), loaded, or why it wasn't (Chromium's
     /// `DedicatedWorkerHost`'s `WorkerScriptFetcher`).
@@ -1844,6 +1855,22 @@ pub enum RendererHostMsg {
     FollowRedirect {
         request_id: u64,
         worker: Option<crate::WorkerToken>,
+    },
+    /// A synchronous subresource load from the renderer main thread
+    /// (synchronous `XMLHttpRequest`). Redirects are followed automatically on
+    /// the browser side and answered with `RendererMsg::SyncResourceResponse`
+    /// carrying the same `request_id`. Handled on the IO thread; it never
+    /// reaches the UI thread.
+    FetchResourceSync {
+        request_id: u64,
+        loader: u64,
+        request: ResourceRequest,
+    },
+    /// Cancels an in-flight `FetchResourceSync` after the renderer main thread
+    /// stopped waiting (e.g. its local root was destroyed or the renderer is
+    /// shutting down). Handled on the IO thread; ignored if already finished.
+    CancelSyncResource {
+        request_id: u64,
     },
     /// A dedicated worker the renderer made (`new Worker()`, Chromium's
     /// `DedicatedWorkerHostFactory::CreateWorkerHost`): the browser knows it

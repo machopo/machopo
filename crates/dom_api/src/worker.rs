@@ -147,6 +147,17 @@ pub trait WorkerGlobalHost {
     /// still on its way. No response comes.
     fn cancel_fetch(&self, id: u64);
 
+    /// Performs a synchronous `XMLHttpRequest` fetch on behalf of this worker,
+    /// blocking up to `timeout` (when set) until complete or stopped.
+    fn fetch_xhr_sync(
+        &self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> crate::SyncXhrOutcome {
+        let _ = (request, timeout);
+        crate::SyncXhrOutcome::NetworkError
+    }
+
     /// A module the worker's realm asks for: fetched by CORS with
     /// `credentials`, for its owner's origin if `outside` (one of its
     /// module worker's graph: HTML's outside settings), else its own (an

@@ -486,6 +486,76 @@ pub(crate) fn revoke_blob_url(
     }
 }
 
+fn resolve_fetch_target(
+    state: &mut crate::state::State,
+    request: &dom::FetchRequest,
+) -> Option<(dom_api::FrameId, dom_api::FrameId, dom_api::FetchOrigin)> {
+    let document = request.document?;
+    let (frame, local_root, devtools_token) = state
+        .frames
+        .of_document(&state.dom, document)
+        .and_then(|f| {
+            Some((
+                f.id,
+                state.frames.local_root_of(&state.dom, f.id)?,
+                state.frames.devtools_token(&state.dom, f.id)?,
+            ))
+        })?;
+    state
+        .frames
+        .local_root_data(local_root)?
+        .load_sink
+        .as_ref()?;
+    let (loader, document_url, cache_mode) = state.dom.read(|cx| {
+        let document = cx.node_by_id(document);
+        (
+            document.and_then(|document| cx.document_loader(document)),
+            document
+                .and_then(|document| cx.document_url(document))
+                .map(|url| url.to_str().to_string()),
+            document
+                .map(|document| cx.subresource_cache_mode(document))
+                .unwrap_or_default(),
+        )
+    });
+    let origin = dom_api::FetchOrigin {
+        loader,
+        frame_token: Some(devtools_token.to_string()),
+        document_url,
+        cache_mode,
+        stack: state
+            .dom
+            .take_request_stack(dom::StackAsker::Fetch(request.id)),
+        ..dom_api::FetchOrigin::default()
+    };
+    Some((frame, local_root, origin))
+}
+
+/// Runs a synchronous `XMLHttpRequest` fetch against the current worker host or
+/// the owning local root's `LoadSink`, flushing any queued async starts/cancels
+/// before blocking.
+pub(crate) fn fetch_xhr_sync(
+    scope: &mut Scope<'_, '_, '_>,
+    request: &dom::FetchRequest,
+    timeout: Option<std::time::Duration>,
+) -> dom_api::SyncXhrOutcome {
+    send_fetches(scope);
+    let (state, _) = scope.state_mut();
+    if let Some(host) = state.caches.worker_global_host.as_deref() {
+        return host.fetch_xhr_sync(request, timeout);
+    }
+    let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
+        return dom_api::SyncXhrOutcome::NetworkError;
+    };
+    state
+        .frames
+        .local_root_data_mut(local_root)
+        .and_then(|data| data.load_sink.as_mut())
+        .map_or(dom_api::SyncXhrOutcome::NetworkError, |sink| {
+            sink.fetch_sync(frame, request, &origin)
+        })
+}
+
 /// The `fetch()`es and aborts the operation asked for, handed to each owning
 /// local root's load sink before the call returns.
 pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
@@ -507,47 +577,9 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                 let Some(document) = request.document else {
                     continue;
                 };
-                let Some((frame, local_root, devtools_token)) = state
-                    .frames
-                    .of_document(&state.dom, document)
-                    .and_then(|f| {
-                        Some((
-                            f.id,
-                            state.frames.local_root_of(&state.dom, f.id)?,
-                            state.frames.devtools_token(&state.dom, f.id)?,
-                        ))
-                    })
+                let Some((frame, local_root, origin)) = resolve_fetch_target(state, &request)
                 else {
                     continue;
-                };
-                if state
-                    .frames
-                    .local_root_data(local_root)
-                    .is_none_or(|data| data.load_sink.is_none())
-                {
-                    continue;
-                }
-                let (loader, document_url, cache_mode) = state.dom.read(|cx| {
-                    let document = cx.node_by_id(document);
-                    (
-                        document.and_then(|document| cx.document_loader(document)),
-                        document
-                            .and_then(|document| cx.document_url(document))
-                            .map(|url| url.to_str().to_string()),
-                        document
-                            .map(|document| cx.subresource_cache_mode(document))
-                            .unwrap_or_default(),
-                    )
-                });
-                let origin = dom_api::FetchOrigin {
-                    loader,
-                    frame_token: Some(devtools_token.to_string()),
-                    document_url,
-                    cache_mode,
-                    stack: state
-                        .dom
-                        .take_request_stack(dom::StackAsker::Fetch(request.id)),
-                    ..dom_api::FetchOrigin::default()
                 };
                 let sent = state
                     .frames

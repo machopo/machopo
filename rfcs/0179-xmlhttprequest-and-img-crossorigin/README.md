@@ -1,7 +1,7 @@
 # RFC 0179：`XMLHttpRequest` 與 `<img crossorigin>`
 
 - 開始日期：2026-12-09
-- 狀態：🚧 進行中：2026-12-09
+- 狀態：✅ 已完成：2026-12-09
 - 細節：無
 - 進度：`progress.md`
 
@@ -94,12 +94,18 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
   - 完整非同步狀態機（`UNSENT`/`OPENED`/`HEADERS_RECEIVED`/`LOADING`/`DONE`）：`open`、`setRequestHeader`、`send`（`Blob`/`BufferSource`/`FormData`/`URLSearchParams`/`USVString`/`Document` + `charset=UTF-8` 覆寫）、`abort`、`timeout`、`overrideMimeType`、`withCredentials`、`getResponseHeader`、`getAllResponseHeaders`、`responseURL`（剝除 `#fragment`）、`status`、`statusText`、`responseType`（`""`/`"text"`/`"arraybuffer"`/`"blob"`/`"json"`/`"document"`）、`response`（透過 `JsEdge` 快取 `ArrayBuffer` 與 JSON 值確保 `===`）、`responseText`、`responseXML`。
   - `ResourceRequest`／`Cors::preflight` 補上 `use_cors_preflight`；`data:` 維持 Fetch 現行規則接受所有非禁用 method（`HEAD` 回空 body，見 `xhr/data-uri.htm`）；`form_data::parse_mime_type` 擴充保留 `charset`／參數；`NetworkAgent` 區分 `"XHR"` 與 `"Fetch"`（維持 `Sec-Fetch-Dest: empty`）。
 
-### 3. 第 3 段：同步 `XMLHttpRequest`、Basic Auth 與收尾（細部設計於開工前定案）
+### 3. 第 3 段：同步 `XMLHttpRequest`、Basic Auth 與收尾（已定案：`3-1A` + `3-2A` + `3-3A`）
 
-- Worker 同步 `XMLHttpRequest`（重用 `GlobalHost::load()` + `SequenceManager::next(wanted, timeout)`）。
-- Main thread（`Window`）同步 `XMLHttpRequest`（避免 `TaskQueue::Browser` 與 redirect `FollowRedirect` deadlock，細節於第 3 段開工前拍板）。
-- `open(method, url, async, username, password)` 的 Basic Auth `Authorization` 處理與初始跨源 URL userinfo 檢查。
-- 補上 `about:demo` 示範與 `tests/scenarios/` 情境測試，全站掃描並收斂 WPT metadata，更新 `docs/limitations.md` 並刪除暫存 mutation TOML spec。
+- **同步 `XMLHttpRequest` IPC 與等待機制（決定 `3-1A`）**：
+  - `Window`（main thread）：新增專用 `[Sync]` IPC `RendererHostMsg::FetchResourceSync { request_id, loader, request }`、`RendererHostMsg::CancelSyncResource { request_id }` 與 `RendererMsg::SyncResourceResponse { request_id, redirects, result }`。Browser IO thread（`RenderProcessHost`）沿用 `check_request`、`is_file_url`、`is_blob_url` 與獨立 `LoadKey::SyncResource(request_id)`，在 browser 端直接跟隨 redirect（不經 UI thread，亦不回 main thread 等 `FollowRedirect`）並收集 `RedirectInfo` 供 DevTools 回報；Renderer IO thread 將 `SyncResourceResponse` 直接轉送 `MainThreadScheduler::post_reply`；main thread 呼叫 `scheduler.sync_call_of(Some(local_root), ...)`（絕不 drain `TaskQueue::Browser`、不重入 JS），若因 `DestroyLocalRoot` 或 `Shutdown` 提前喚醒則補送 `CancelSyncResource`。
+  - `Worker`（`DedicatedWorker`／`SharedWorker`）：擴充既有 `GlobalHost::load()` 支援 `timeout: Option<Duration>`，回傳 `Done(LoadResult)`／`TimedOut`／`Stopped`，逾時或 `Stop` 時送 `CancelResource`，並一併暫存 `put_back` 期間抵達的 `WorkerTask::XhrBody` 以免遺失同 worker 非同步 XHR 的串流通知。
+  - `dom_api`／`dom_js`：遵循 WHATWG XHR §4.5，在 `Window` 中對同步 XHR 的非零 `timeout` 或非空 `responseType` 擲 `InvalidAccessError`（`open(..., false)` 與對應 setter）；`send()` 以同步呼叫取得結果後直接套用回應標頭／body，成功時設 `readyState = DONE` 並依序同步派發 `readystatechange` → `load` → `loadend`（不派發中間 `HEADERS_RECEIVED`/`LOADING`/`progress` 與 `upload` 事件），網路錯誤／逾時／中斷時重設回應、設 `readyState = DONE` 並擲出 `NetworkError`／`TimeoutError`（`DOMException`）。
+- **`open(method, url, async, username, password)` 的 Basic Auth（決定 `3-2A`）**：
+  - [crates/net/src/url_loader.rs](../../crates/net/src/url_loader.rs) 抽出並 `percent_decode` URL 的 `username`/`password`，送出前與回報 `response.head.url` 前一律剝除 userinfo；`open()` 本身對跨源 URL 不擲錯，且依 Fetch §4.5 與 WPT `access-control-preflight-credential-{async,sync}.htm`，初始跨源 CORS URL 不在 `Cors::start` 拒絕（跨源 redirect 目標含 userinfo 仍由 `Cors::redirect` 封鎖），而是將 `401 Unauthorized` 的自動 Basic 重試嚴格限於**同源 hop（`ResponseTainting::Basic`）**——當 `WWW-Authenticate` 含 `Basic` challenge、該 hop 允許 `credentials`、作者未設 `Authorization`、URL 含憑證且本 hop 尚未重試時，丟棄 `401` body 後以精簡 RFC 4648 `encode_base64`（避免改動 `Cargo.lock` 內 `net` 的相依邊）加上 `Authorization: Basic <encoded>` 重送一次；跨源 CORS 若伺服器回 `401` 則原樣回傳、絕不送出 URL 憑證。不建 `HttpAuthCache`（記於 `docs/limitations.md`，日後可直接於 `crates/net` 疊加）。
+- **WPT 納管、`about:demo`／情境與收尾（決定 `3-3A`）**：
+  - 於 `tests/wpt/include.txt` 整目錄納管 `xhr/`（取代既有 `xhr/formdata/`）與 `referrer-policy/4K/`、`referrer-policy/4K-1/`、`referrer-policy/4K+1/`，並收斂既有受 sync XHR／Basic Auth 影響之 `.ini` 與過時註解。
+  - 於 `about:demo` 補上精簡互動區塊，並新增 `tests/scenarios/xhr.txt`（與 `tests/scenarios/pages/xhr.html`）驗證 async／sync／worker sync XHR 與 `<img crossorigin>` canvas 讀取。
+  - 更新 `docs/limitations.md`、`tests/wpt/README.md` 與 `progress.md`，刪除暫存 `stage{1,2,3}-mutate.toml`。
 
 ### 測試
 
@@ -108,7 +114,7 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
   - `crates/shell/tests/it/images.rs`：端對端跨源 `<img crossorigin="anonymous">`／`use-credentials`（含帶／不帶 ACAO／ACAC、`Sec-Fetch-Mode: cors`、`Origin` header、cookie、canvas `getImageData` origin-clean vs tainted、同站跨源 iframe 隔離、redirect、CORP）。
   - WPT：收斂 `the-img-element/`（`relevant-mutations.html`、`image-loading-lazy-{crossorigin-change.sub,different-crossorigin}.html`）、`fetch/metadata/generated/element-{img,picture}.https.sub.html`、`cookies/samesite/img.https.html`、`fetch/cross-origin-resource-policy/`、`html/cross-origin-embedder-policy/`、`the-canvas-element/` security 測項，並本機實測 `referrer-policy/{4K,4K-1,4K+1}` 的 `img-tag` 測項。
   - Mutation test：`stage1-mutate.toml`（整份 RFC 完成後刪除並記結果於 `progress.md`）。
-- **第 2／3 段**：單元／整合測試、mutation test、`xhr/` 與 `referrer-policy/` 實測與納管、既有 37 份 XHR `.ini` 收斂、`about:demo` 與情境測試。因第 2 段將新增 `GcObject` 型別，整份 merge 後手動觸發 `gc.yml`。
+- **第 2／3 段**：單元／整合測試、mutation test（暫存 spec 已於收尾移除，結果見 `progress.md`）、`xhr/` 與 `referrer-policy/{4K,4K-1,4K+1}` 納管、既有受影響 `.ini` 收斂、`about:demo`（`#xhr-demo`）與 `tests/scenarios/xhr.txt` 情境測試。因新增 `GcObject` 型別，整份 merge 後手動觸發 `gc.yml`。
 
 ### 分階段
 
@@ -121,7 +127,7 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 - **`ImageCacheKey` 含 `origin`**：跨源 iframe 載入相同公開 `no-cors` 圖片時各自持有一份 `ImageCache` entry（但同源 document 仍共享 decoded `Image`，且跨源隔離為避免 canvas taint 繞過的必要成本）。
 - **`ScriptCors` 含 `Omit` 變體**：重用 `ScriptCors` 供 `<img>` 與 `<link>` 使用時，型別層面仍存在專供 module worker 的 `Omit` 變體（由 `ScriptCors::from_attribute` 保證永不產出）。
 - **`document.domain` 跨文件 `drawImage` 邊角**：為不修改軌道 B 的 `crates/dom_api/src/canvas.rs`，保留 `ImageForCanvas::Image { origin_clean }` 既有介面，僅在兩份同站跨源 iframe 皆設 `document.domain` 且互畫 `no-cors` `<img>` 時與 Chrome 有別。
-- **第 2 段將新增 GC 型別**：`dom::Xhr` 等物件進入 `elise` GC heap（merge 後需觸發 `gc.yml`）。
+- **新增 GC 型別**：`dom::XhrData` 與 `dom::XhrUploadData` 進入 `elise` GC heap（merge 後需觸發 `gc.yml`）。
 
 ## 理由和其他做法
 
@@ -154,9 +160,13 @@ machopo 已具備 `fetch()`（[RFC 0027](../0027-fetch/README.md)）、`Blob`／
 8. **`2-3A`（第 2 段 HTTP/1.1 自訂 `statusText`）**：在 `crates/net/src/http.rs` 對 HTTP/1.x 讀取 `response.extensions().get::<hyper::ext::ReasonPhrase>()` 做 isomorphic decode，無值回退 `canonical_reason()`（先以 `TestServer` 驗證 `reqwest 0.13` 保留行為；若遭剝除則退回 `2-3B`）。不選直接放棄（`2-3B`）或替換 `reqwest`。
 9. **`2-4A`（第 2 段 `xhr.upload` 進度事件）**：於 `ResourceResponseHead` 抵達、`readyState === 1` 時合成單次 `upload.progress(total, total, true)` → `upload.load` → `upload.loadend`，提前 `error`/`abort`/`timeout` 依規範先對 `xhr.upload` 派發再對 `xhr` 派發。實查 WPT `xhr/` 全部 29 份含 `upload` 測項皆無需多段 `loaded < total`，且 `event-timeout-order.any.js`（5 ms timeout 送 12 bytes 到 `delay.py`）要求 `upload.timeout` 而非搶先觸發 `upload.load`；不選 `2-4B`（`reqwest` `stream` 僅量到寫入 TCP buffer，還需額外輪詢節流器避免 timeout 競態與重送處理）。
 
+10. **`3-1A`（第 3 段同步 XHR IPC 與等待機制）**：`Window` 新增專用 `[Sync]` IPC `FetchResourceSync`／`CancelSyncResource`／`SyncResourceResponse`（Browser IO thread 獨立 `LoadKey::SyncResource` 自動跟隨 redirect 並附帶 `RedirectInfo`，Renderer 走 `post_reply` + `scheduler.sync_call_of(Some(local_root), ...)`，零 JS 重入、不搬移 `TaskQueue::Browser`、不經 UI thread，`DestroyLocalRoot`/`Shutdown` 即刻喚醒並取消下載）；`Worker` 沿用既有 `GlobalHost::load()` 擴充 `timeout: Option<Duration>` 並保留 `WorkerTask::XhrBody`。不選 `3-1B`（drain `TaskQueue::Browser` 風險高且搬移同行程大回應）與 `3-1C`（破壞 `RendererSender` 單向收信職責）。
+11. **`3-2A`（第 3 段 Basic Auth 處理）**：採 RFC 9110 / Fetch §4.5 的同源 `401` challenge-response 單次重試（`net::url_loader` `percent_decode` URL userinfo、送出與 `head.url` 一律剝除 userinfo；依 Fetch §4.5 僅於跨源 redirect 由 `Cors::redirect` 封鎖憑證，初始跨源 CORS 請求不於 `Cors::start` 攔截但絕不重試 URL 憑證，僅限同源 `ResponseTainting::Basic` hop 在收到 `401` 且 `WWW-Authenticate` 含 `Basic`、允許 `credentials`、無作者 `Authorization` 時以 `net` 內精簡 RFC 4648 `encode_base64` 重試一次，維持 `Cargo.lock` 零變動）。不建 `HttpAuthCache`（因 WPT 共用 `realm="test"` 需完整 path prefix、`top_level_site` 分區與 session 清除生命週期，留待日後直接在 `crates/net` 疊加，對齊 `3-2B` 且零返工）；不選 `3-2C`（預先送出違反規範且洩漏憑證）。
+12. **`3-3A`（第 3 段 WPT 納管粒度）**：於 `tests/wpt/include.txt` 整目錄納管 `xhr/`（取代 `xhr/formdata/`）與 `referrer-policy/{4K,4K-1,4K+1}`（324/324 全綠，零 `.ini` 成本），同時收斂既有受影響 `.ini`、補 `about:demo` 與 `tests/scenarios/xhr.txt`。不選 `3-3B`（缺少 `4K*` 回歸保護）與 `3-3C`（`css-integration/` 易與軌道 B CSS 交錯）。
+
 ## 待決定
 
-- 第 3 段開工前：Main thread（`Window`）同步 XHR 的 IPC 與 redirect 等待機制、`open(user, pass)` Basic Auth 細節、`xhr/` 與 `referrer-policy/` 的 CI 納管粒度。
+無（三階段設計決定均已定案）。
 
 ## 之後的可能
 

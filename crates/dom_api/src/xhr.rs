@@ -2,11 +2,11 @@
 //! `XMLHttpRequestUpload`; https://xhr.spec.whatwg.org/, Blink's
 //! `core/xmlhttprequest/xml_http_request.cc`).
 //!
-//! Async `XMLHttpRequest` runs across `Window`, `DedicatedWorker`, and
-//! `SharedWorker` realms using the existing `FetchHostRequest` queue with
-//! `is_xhr = true`, receiving response headers and body chunks incrementally
-//! from the browser/network process over an IPC `data_pipe`. Synchronous XHR
-//! (`open(..., false)`) currently throws `NotSupportedError`.
+//! Async and synchronous `XMLHttpRequest` run across `Window`,
+//! `DedicatedWorker`, and `SharedWorker` realms. Async requests use the
+//! `FetchHostRequest` queue with `is_xhr = true` and stream headers and body
+//! chunks from the browser/network process over an IPC `data_pipe`. Synchronous
+//! requests dispatch through `ScriptHost::fetch_xhr_sync`.
 
 use std::sync::Arc;
 
@@ -33,8 +33,7 @@ const PROGRESS_THROTTLE_MS: f64 = 50.0;
 /// constructing an HTML `responseXML` document (HTML §13.2.3.2).
 const HTML_PRESCAN_LIMIT: usize = 1024;
 
-/// Response head delivered when an async `XMLHttpRequest` receives HTTP headers
-/// (before body streaming begins).
+/// Response head delivered when an `XMLHttpRequest` receives HTTP headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XhrResponseHead {
     pub tainting: ResponseTainting,
@@ -42,6 +41,20 @@ pub struct XhrResponseHead {
     pub status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// Final outcome returned synchronously by `ScriptHost::fetch_xhr_sync`
+/// (`LoadSink::fetch_sync` on `Window`, `WorkerGlobalHost::fetch_xhr_sync` on
+/// workers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncXhrOutcome {
+    Response {
+        head: XhrResponseHead,
+        body: Vec<u8>,
+    },
+    NetworkError,
+    Timeout,
+    Aborted,
 }
 
 /// Materialized value returned by `XMLHttpRequest.response` (`typed::XhrResponse`).
@@ -76,12 +89,13 @@ impl ThenScript for OpenScriptRoot {
     }
 }
 
-/// Post-operation work returned by `send()` so synchronous `loadstart` and
-/// `upload.loadstart` events dispatch outside any DOM borrow before enqueueing
-/// the host fetch (so `abort()` inside `onloadstart` leaves no fetch running).
+/// Post-operation work returned by `send()` so async `loadstart` events and
+/// blocking synchronous fetches execute outside any DOM borrow.
 pub(crate) struct SendScript<'gc> {
     xhr: Gc<'gc, EventTargetImpl>,
     generation: u64,
+    synchronous: bool,
+    timeout_ms: u32,
     upload_loadstart: Option<u64>,
     request: FetchRequest,
 }
@@ -89,6 +103,8 @@ pub(crate) struct SendScript<'gc> {
 pub(crate) struct SendScriptRoot {
     xhr: Persistent<EventTargetImpl>,
     generation: u64,
+    synchronous: bool,
+    timeout_ms: u32,
     upload_loadstart: Option<u64>,
     request: FetchRequest,
 }
@@ -100,6 +116,8 @@ impl<'gc> Root<'gc> for SendScript<'gc> {
         SendScriptRoot {
             xhr: Persistent::new(cx.gc, self.xhr),
             generation: self.generation,
+            synchronous: self.synchronous,
+            timeout_ms: self.timeout_ms,
             upload_loadstart: self.upload_loadstart,
             request: self.request,
         }
@@ -108,6 +126,13 @@ impl<'gc> Root<'gc> for SendScript<'gc> {
 
 impl ThenScript for SendScriptRoot {
     fn run<H: ScriptHost>(self, host: &mut H) {
+        if self.synchronous {
+            let timeout = (self.timeout_ms > 0)
+                .then(|| std::time::Duration::from_millis(u64::from(self.timeout_ms)));
+            let outcome = host.fetch_xhr_sync(&self.request, timeout);
+            finish_sync_send(host, &self.xhr, self.generation, &self.request.url, outcome);
+            return;
+        }
         fire_xhr_progress(host, &self.xhr, names::event::LOADSTART, 0, 0);
         if !generation_matches(host, &self.xhr, self.generation) {
             return;
@@ -293,16 +318,23 @@ pub(crate) fn set_timeout<'gc>(
     this: Gc<'gc, EventTargetImpl>,
     value: u32,
 ) -> Result<(), ApiError> {
+    let in_worker = cx.xhr_in_worker(this);
     let reschedule = cx.with_xhr_state(this, |state| {
+        if !in_worker && state.synchronous {
+            return Err(dom_error(
+                ExceptionName::InvalidAccess,
+                "Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.",
+            ));
+        }
         state.timeout_ms = value;
         if state.send_flag && !state.synchronous && state.active_fetch_id.is_some() {
             state.timeout_token = state.timeout_token.wrapping_add(1);
             let due = (value > 0).then(|| state.send_start_ms + f64::from(value));
-            Some((state.timeout_token, due))
+            Ok(Some((state.timeout_token, due)))
         } else {
-            None
+            Ok(None)
         }
-    });
+    })?;
     if let Some((token, due)) = reschedule
         && let Some(context) = cx.xhr_context(this)
     {
@@ -363,7 +395,8 @@ pub(crate) fn set_response_type<'gc>(
         // Invalid WebIDL enum assignments to `responseType` are ignored silently.
         return Ok(());
     };
-    if parsed == XhrResponseType::Document && cx.xhr_in_worker(this) {
+    let in_worker = cx.xhr_in_worker(this);
+    if parsed == XhrResponseType::Document && in_worker {
         return Ok(());
     }
     cx.with_xhr_state(this, |state| {
@@ -374,6 +407,12 @@ pub(crate) fn set_response_type<'gc>(
             return Err(dom_error(
                 ExceptionName::InvalidState,
                 "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.",
+            ));
+        }
+        if !in_worker && state.synchronous {
+            return Err(dom_error(
+                ExceptionName::InvalidAccess,
+                "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.",
             ));
         }
         state.response_type = parsed;
@@ -588,18 +627,23 @@ pub(crate) fn open<'gc>(
                 format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url}'."),
             )
         })?;
-    if !is_async {
-        return Err(dom_error(
-            ExceptionName::NotSupported,
-            "Failed to execute 'open' on 'XMLHttpRequest': Synchronous XMLHttpRequest is not yet supported.",
-        ));
-    }
     if parsed.host().is_some() && !parsed.cannot_be_a_base() {
         if let Some(user) = username {
             let _ = parsed.set_username(user);
         }
         if let Some(pass) = password {
             let _ = parsed.set_password(Some(pass));
+        }
+    }
+    if !is_async && !cx.xhr_in_worker(this) {
+        let forbidden = cx.with_xhr_state(this, |state| {
+            state.timeout_ms != 0 || state.response_type != XhrResponseType::Empty
+        });
+        if forbidden {
+            return Err(dom_error(
+                ExceptionName::InvalidAccess,
+                "Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests from a document must not set a timeout or responseType.",
+            ));
         }
     }
 
@@ -610,7 +654,7 @@ pub(crate) fn open<'gc>(
     let fire_readystatechange = cx.with_xhr_state(this, |state| {
         let prev = state.ready_state;
         state.send_flag = false;
-        state.synchronous = false;
+        state.synchronous = !is_async;
         state.upload_listener = false;
         state.upload_complete = false;
         state.upload_total = 0;
@@ -693,7 +737,7 @@ pub(crate) fn send<'gc, O: OpFront>(
             "Failed to execute 'send' on 'XMLHttpRequest': The object has no execution context.",
         ));
     };
-    let (method, url, mut req_headers, cross_origin_credentials) =
+    let (method, url, mut req_headers, cross_origin_credentials, synchronous, timeout_ms) =
         cx.with_xhr_state(this, |state| {
             if state.ready_state != XhrReadyState::Opened || state.send_flag {
                 return Err(dom_error(
@@ -706,6 +750,8 @@ pub(crate) fn send<'gc, O: OpFront>(
                 state.request_url.clone(),
                 state.author_headers.clone(),
                 state.cross_origin_credentials,
+                state.synchronous,
+                state.timeout_ms,
             ))
         })?;
 
@@ -754,7 +800,9 @@ pub(crate) fn send<'gc, O: OpFront>(
         None
     };
 
-    let upload_listener = cx.xhr_upload_has_listeners(this);
+    // Per WHATWG XHR §4.5.7 step 6, upload listeners are ignored (and do not
+    // force a CORS preflight) when the synchronous flag is set.
+    let upload_listener = !synchronous && cx.xhr_upload_has_listeners(this);
     let upload_total = body_bytes
         .as_ref()
         .map_or(0u64, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -834,7 +882,10 @@ pub(crate) fn send<'gc, O: OpFront>(
     Ok(Some(SendScript {
         xhr: this,
         generation,
-        upload_loadstart: (!upload_complete && upload_listener).then_some(upload_total),
+        synchronous,
+        timeout_ms,
+        upload_loadstart: (!synchronous && !upload_complete && upload_listener)
+            .then_some(upload_total),
         request,
     }))
 }
@@ -1322,6 +1373,124 @@ fn find_active<H: ScriptHost>(
     })
 }
 
+fn apply_response_head(state: &mut XhrState, head: XhrResponseHead) {
+    let response_total_bytes = parse_content_length(&head.headers);
+    let ct_values: Vec<&str> = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let has_ct = !ct_values.is_empty();
+    let extracted_mime = extract_mime_type(&ct_values);
+    let base_headers: Vec<(String, String)> = head
+        .headers
+        .into_iter()
+        .filter(|(name, _)| !header_list::is_forbidden_response_header_name(name))
+        .collect();
+    let filtered = match head.tainting {
+        ResponseTainting::Cors => cors_filtered_headers(
+            base_headers,
+            if state.cross_origin_credentials {
+                CredentialsMode::Include
+            } else {
+                CredentialsMode::SameOrigin
+            },
+        ),
+        _ => base_headers,
+    };
+    state.network_error = false;
+    state.headers_received = true;
+    state.response_url = strip_url_fragment(&head.url);
+    state.status = head.status;
+    state.status_text = head.status_text;
+    state.response_headers = filtered;
+    state.response_total_bytes = response_total_bytes;
+    state.has_response_content_type = has_ct;
+    if let Some(mime) = extracted_mime {
+        state.response_mime_serialized = mime.serialize();
+        state.response_mime_charset = mime.charset().map(str::to_owned);
+        state.response_mime_essence = mime.essence;
+    } else {
+        state.response_mime_serialized.clear();
+        state.response_mime_charset = None;
+        state.response_mime_essence.clear();
+    }
+}
+
+/// Applies the completed result of a synchronous `XMLHttpRequest.send()`
+/// (WHATWG XHR §4.5.7 step 12 and §4.5.6 "request error steps").
+fn finish_sync_send<H: ScriptHost>(
+    host: &mut H,
+    xhr: &Persistent<EventTargetImpl>,
+    generation: u64,
+    url: &str,
+    outcome: SyncXhrOutcome,
+) {
+    match outcome {
+        SyncXhrOutcome::Response { head, body } if head.tainting != ResponseTainting::Opaque => {
+            let progress = host.mutate(|cx| {
+                let xhr_gc = xhr.get(cx.gc);
+                cx.with_xhr_state(xhr_gc, |state| {
+                    if state.generation != generation {
+                        return None;
+                    }
+                    apply_response_head(state, head);
+                    state.received_bytes = body;
+                    state.send_flag = false;
+                    state.ready_state = XhrReadyState::Done;
+                    let loaded = u64::try_from(state.received_bytes.len()).unwrap_or(u64::MAX);
+                    let total = state.response_total_bytes.unwrap_or(0);
+                    Some((loaded, total))
+                })
+            });
+            let Some((loaded, total)) = progress else {
+                return;
+            };
+            fire_simple_event(host, xhr, names::event::READYSTATECHANGE);
+            if !generation_matches(host, xhr, generation) {
+                return;
+            }
+            fire_xhr_progress(host, xhr, names::event::LOAD, loaded, total);
+            if !generation_matches(host, xhr, generation) {
+                return;
+            }
+            fire_xhr_progress(host, xhr, names::event::LOADEND, loaded, total);
+        }
+        other => {
+            let timed_out = matches!(other, SyncXhrOutcome::Timeout);
+            host.mutate(|cx| {
+                let xhr_gc = xhr.get(cx.gc);
+                cx.clear_xhr_response_cache(xhr_gc);
+                cx.with_xhr_state(xhr_gc, |state| {
+                    state.send_flag = false;
+                    state.timed_out = timed_out;
+                    state.reset_response();
+                    state.network_error = true;
+                    state.ready_state = XhrReadyState::Done;
+                });
+            });
+            let error = match other {
+                SyncXhrOutcome::Timeout => dom_error(
+                    ExceptionName::Timeout,
+                    "Failed to execute 'send' on 'XMLHttpRequest': The request timed out.",
+                ),
+                SyncXhrOutcome::Aborted => dom_error(
+                    ExceptionName::Abort,
+                    "Failed to execute 'send' on 'XMLHttpRequest': The request was aborted.",
+                ),
+                SyncXhrOutcome::NetworkError | SyncXhrOutcome::Response { .. } => dom_error(
+                    ExceptionName::Network,
+                    format!(
+                        "Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."
+                    ),
+                ),
+            };
+            host.throw_error(error);
+        }
+    }
+}
+
 /// Host callback invoked when response headers arrive for an active async XHR
 /// (`RendererMsg::ResourceResponseHead`).
 pub fn xhr_did_receive_head<H: ScriptHost>(
@@ -1387,55 +1556,13 @@ pub fn xhr_did_receive_head<H: ScriptHost>(
         }
     }
 
-    let response_total_bytes = parse_content_length(&head.headers);
-    let ct_values: Vec<&str> = head
-        .headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.as_str())
-        .collect();
-    let has_ct = !ct_values.is_empty();
-    let extracted_mime = extract_mime_type(&ct_values);
-
     let transitioned = host.mutate(|cx| {
         let xhr_gc = xhr.get(cx.gc);
         cx.with_xhr_state(xhr_gc, |state| {
             if state.generation != generation || state.active_fetch_id != Some(fetch_id) {
                 return false;
             }
-            let base_headers: Vec<(String, String)> = head
-                .headers
-                .into_iter()
-                .filter(|(name, _)| !header_list::is_forbidden_response_header_name(name))
-                .collect();
-            let filtered = match head.tainting {
-                ResponseTainting::Cors => cors_filtered_headers(
-                    base_headers,
-                    if state.cross_origin_credentials {
-                        CredentialsMode::Include
-                    } else {
-                        CredentialsMode::SameOrigin
-                    },
-                ),
-                _ => base_headers,
-            };
-            state.network_error = false;
-            state.headers_received = true;
-            state.response_url = strip_url_fragment(&head.url);
-            state.status = head.status;
-            state.status_text = head.status_text;
-            state.response_headers = filtered;
-            state.response_total_bytes = response_total_bytes;
-            state.has_response_content_type = has_ct;
-            if let Some(mime) = extracted_mime {
-                state.response_mime_serialized = mime.serialize();
-                state.response_mime_charset = mime.charset().map(str::to_owned);
-                state.response_mime_essence = mime.essence;
-            } else {
-                state.response_mime_serialized.clear();
-                state.response_mime_charset = None;
-                state.response_mime_essence.clear();
-            }
+            apply_response_head(state, head);
             state.ready_state = XhrReadyState::HeadersReceived;
             true
         })

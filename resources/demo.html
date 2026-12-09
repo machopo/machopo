@@ -939,6 +939,34 @@
       }
       reportSizing();
     </script>
+    <div class="script" id="xhr-demo">
+      <p><code>XMLHttpRequest</code> (async and synchronous): click a button to fetch a
+         <code>data:</code> payload without leaving the page.</p>
+      <p>
+        <button id="xhr-async-btn" type="button">Async XHR</button>
+        <button id="xhr-sync-btn" type="button">Sync XHR</button>
+      </p>
+      <p id="xhr-note">No XHR sent yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("xhr-note");
+        document.getElementById("xhr-async-btn").addEventListener("click", () => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("GET", "data:text/plain;charset=utf-8,hello%20async%20xhr", true);
+          xhr.onload = () => {
+            note.textContent = `Async XHR ${xhr.status} (state ${xhr.readyState}): ${xhr.responseText}`;
+          };
+          xhr.send();
+        });
+        document.getElementById("xhr-sync-btn").addEventListener("click", () => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("GET", "data:text/plain;charset=utf-8,hello%20sync%20xhr", false);
+          xhr.send();
+          note.textContent = `Sync XHR ${xhr.status} (state ${xhr.readyState}): ${xhr.responseText}`;
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

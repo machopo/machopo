@@ -2520,6 +2520,9 @@ enum LoadKey {
         worker: Option<WorkerToken>,
         request_id: u64,
     },
+    /// A synchronous subresource load (`FetchResourceSync`) from the main
+    /// thread, keyed independently of asynchronous `FetchResource` ids.
+    SyncResource(u64),
     /// The main script of its dedicated worker (`DedicatedWorkerCreated`),
     /// its redirects followed here (Chromium's `WorkerScriptFetcher`).
     WorkerScript(DedicatedWorkerToken),
@@ -2530,6 +2533,7 @@ impl LoadKey {
     fn worker(self) -> Option<WorkerToken> {
         match self {
             Self::Resource { worker, .. } => worker,
+            Self::SyncResource(_) => None,
             Self::WorkerScript(worker) => Some(WorkerToken::Dedicated(worker)),
         }
     }
@@ -2540,6 +2544,11 @@ impl LoadKey {
             Self::Resource { worker, request_id } => RendererMsg::ResourceResponse {
                 request_id,
                 worker,
+                result,
+            },
+            Self::SyncResource(request_id) => RendererMsg::SyncResourceResponse {
+                request_id,
+                redirects: Vec::new(),
                 result,
             },
             Self::WorkerScript(worker) => RendererMsg::DedicatedWorkerScript { worker, result },
@@ -2670,42 +2679,29 @@ impl IoThreadHost {
                 request_id,
                 worker,
                 loader,
-                mut request,
+                request,
             } => {
-                let load = LoadKey::Resource { worker, request_id };
-                let checked = check_request(
-                    self.renderer_id,
-                    &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
-                    &self.workers,
+                self.handle_fetch_resource(
+                    LoadKey::Resource { worker, request_id },
                     worker,
                     loader,
-                    &request,
+                    request,
                 );
-                let checked = match checked {
-                    Ok(checked) => checked,
-                    Err(reason) => {
-                        let _ = self.to_renderer.send(
-                            None,
-                            load.answer(Err(NetError::new(
-                                NetErrorCode::AccessDenied,
-                                request.url,
-                            ))),
-                        );
-                        (self.forward)(Err(reason));
-                        return;
-                    }
-                };
-                if let Some(checked) = checked {
-                    request.trusted = Some(checked.trusted);
-                    request.referrer = checked.referrer;
-                    self.fetch(load, &checked.blob_partition, request);
-                } else {
-                    // One it didn't make, or gone.
-                    let _ = self.to_renderer.send(
-                        None,
-                        load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
-                    );
-                }
+            }
+            RendererHostMsg::FetchResourceSync {
+                request_id,
+                loader,
+                mut request,
+            } => {
+                // Synchronous loads never stream or outlive their caller.
+                request.stream_response = false;
+                request.keepalive = false;
+                self.handle_fetch_resource(
+                    LoadKey::SyncResource(request_id),
+                    None,
+                    loader,
+                    request,
+                );
             }
             RendererHostMsg::DedicatedWorkerCreated {
                 worker,
@@ -3038,7 +3034,59 @@ impl IoThreadHost {
                     None => {}
                 }
             }
+            RendererHostMsg::CancelSyncResource { request_id } => {
+                if let Some(load) = self
+                    .loads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&LoadKey::SyncResource(request_id))
+                {
+                    load.handle.cancel();
+                }
+            }
             msg => self.forward_on(Routed { local_root, msg }),
+        }
+    }
+
+    /// Validates and starts either an asynchronous `FetchResource` or a
+    /// main-thread synchronous `FetchResourceSync`, always replying with an
+    /// access-denied error on rejection so sync callers never block forever.
+    fn handle_fetch_resource(
+        &self,
+        load: LoadKey,
+        worker: Option<WorkerToken>,
+        loader: u64,
+        mut request: ResourceRequest,
+    ) {
+        let checked = check_request(
+            self.renderer_id,
+            &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
+            &self.workers,
+            worker,
+            loader,
+            &request,
+        );
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(reason) => {
+                let _ = self.to_renderer.send(
+                    None,
+                    load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
+                );
+                (self.forward)(Err(reason));
+                return;
+            }
+        };
+        if let Some(checked) = checked {
+            request.trusted = Some(checked.trusted);
+            request.referrer = checked.referrer;
+            self.fetch(load, &checked.blob_partition, request);
+        } else {
+            // One it didn't make, or gone.
+            let _ = self.to_renderer.send(
+                None,
+                load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
+            );
         }
     }
 
@@ -3265,6 +3313,46 @@ fn fetch_for_renderer(
                         );
                     },
                     done,
+                )
+            }
+            LoadKey::SyncResource(request_id) => {
+                let redirects = Arc::new(Mutex::new(Vec::new()));
+                let recorded = redirects.clone();
+                let follow_loads = loads.clone();
+                let sync_over = loads.clone();
+                let sync_answered = to_renderer.clone();
+                network.fetch_with_redirects(
+                    request,
+                    move |redirect| {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(redirect);
+                        if let Some(held_load) = follow_loads
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(&load)
+                        {
+                            held_load.handle.follow_redirect();
+                        }
+                    },
+                    move |result| {
+                        sync_over
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&load);
+                        let hops = std::mem::take(
+                            &mut *redirects.lock().unwrap_or_else(PoisonError::into_inner),
+                        );
+                        let _ = sync_answered.send(
+                            None,
+                            RendererMsg::SyncResourceResponse {
+                                request_id,
+                                redirects: hops,
+                                result,
+                            },
+                        );
+                    },
                 )
             }
             LoadKey::WorkerScript(_) => network.fetch(request, done),

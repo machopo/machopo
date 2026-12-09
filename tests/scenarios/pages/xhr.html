@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>XHR Scenario</title>
+<p id="result">pending</p>
+<canvas id="c" width="1" height="1"></canvas>
+<script>
+  (async () => {
+    const asyncText = await new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open("GET", "xhr-payload.txt", true);
+      x.onload = () => resolve(`${x.status}:${x.responseText}`);
+      x.onerror = () => reject(new Error("async error"));
+      x.send();
+    });
+    const syncXhr = new XMLHttpRequest();
+    syncXhr.open("GET", "xhr-payload.txt", false);
+    syncXhr.send();
+    const syncText = `${syncXhr.status}:${syncXhr.responseText}`;
+    const workerText = await new Promise((resolve, reject) => {
+      const w = new Worker("xhr-worker.js");
+      w.onmessage = (e) => resolve(e.data);
+      w.onerror = () => reject(new Error("worker error"));
+    });
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("image error"));
+      img.src =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    });
+    const ctx = document.getElementById("c").getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    const px = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+    document.getElementById("result").textContent =
+      `async=${asyncText} sync=${syncText} ${workerText} img=${px}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `error:${err.message}`;
+  });
+</script>

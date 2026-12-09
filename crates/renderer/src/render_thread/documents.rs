@@ -5655,6 +5655,84 @@ impl dom_api::LoadSink for RendererLoadSink {
         );
     }
 
+    fn fetch_sync(
+        &mut self,
+        _: FrameId,
+        request: &dom::FetchRequest,
+        origin: &dom_api::FetchOrigin,
+    ) -> dom_api::SyncXhrOutcome {
+        let Some(document) = request.document else {
+            return dom_api::SyncXhrOutcome::NetworkError;
+        };
+        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
+            return dom_api::SyncXhrOutcome::NetworkError;
+        }
+        let mut resource = crate::loader::fetch_resource_request(request);
+        resource.load_flags = crate::loader::subresource_load_flags(&resource, origin.cache_mode);
+        if self.network_agent.cache_disabled() {
+            resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
+        }
+        // Keep `stream_response` set across `NetworkAgent::will_send` so
+        // DevTools classifies the load as `"XHR"`, then clear it before
+        // sending the whole-body synchronous request.
+        let devtools_id = crate::loader::next_request_id();
+        let devtools_reported = if self.network_agent.enabled()
+            && let (Some(frame_id), Some(document_url)) =
+                (origin.frame_token.clone(), origin.document_url.clone())
+        {
+            let initiator = origin
+                .stack
+                .clone()
+                .filter(|_| self.network_agent.wants_stacks())
+                .map(Initiator::Script);
+            let at = super::network_agent::RequestFrame {
+                frame_id,
+                loader_id: crate::loader::devtools_loader_id(origin.loader, document),
+                document_url,
+            };
+            self.network_agent
+                .will_send(devtools_id, &resource, at, initiator.as_ref());
+            true
+        } else {
+            false
+        };
+        resource.stream_response = false;
+        let mut sync_request_id = 0u64;
+        let reply = self.scheduler.sync_call_of(Some(self.local_root), |id| {
+            sync_request_id = id;
+            let _ = self.to_browser.send(RendererHostMsg::FetchResourceSync {
+                request_id: id,
+                loader,
+                request: resource,
+            });
+        });
+        match reply {
+            Some(protocol::renderer::RendererMsg::SyncResourceResponse {
+                redirects,
+                result,
+                ..
+            }) => {
+                if devtools_reported {
+                    for hop in &redirects {
+                        self.network_agent.did_redirect(devtools_id, hop);
+                    }
+                    self.network_agent.did_finish(devtools_id, &result);
+                }
+                crate::loader::sync_xhr_outcome(result)
+            }
+            _ => {
+                let _ = self.to_browser.send(RendererHostMsg::CancelSyncResource {
+                    request_id: sync_request_id,
+                });
+                if devtools_reported {
+                    self.network_agent.did_cancel(devtools_id);
+                }
+                dom_api::SyncXhrOutcome::Aborted
+            }
+        }
+    }
+
     fn start_image_fetch(
         &mut self,
         _: FrameId,

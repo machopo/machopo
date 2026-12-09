@@ -984,13 +984,35 @@ struct GlobalHost {
     shared: Arc<Shared>,
 }
 
+/// Outcome of blocking on a worker subresource fetch (`GlobalHost::load_with_timeout`).
+enum SyncLoad {
+    Done(Box<LoadResult>),
+    TimedOut,
+    Stopped,
+}
+
 impl GlobalHost {
     /// Loads `request` and waits for it, following its redirects; what
     /// else comes meanwhile put off. None if the worker is stopped first
     /// (its load closed).
     fn load(&self, request: ResourceRequest) -> Option<LoadResult> {
+        match self.load_with_timeout(request, None) {
+            SyncLoad::Done(result) => Some(*result),
+            SyncLoad::TimedOut | SyncLoad::Stopped => None,
+        }
+    }
+
+    /// Loads `request` synchronously up to `timeout` (if set), following its
+    /// redirects while preserving unrelated queued `WorkerQueue::Browser`
+    /// tasks (including streaming `WorkerTask::XhrBody` notifications).
+    fn load_with_timeout(
+        &self,
+        request: ResourceRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> SyncLoad {
         let request_id = self.next_request_id();
         let worker = Some(self.token);
+        let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
         let _ = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker,
@@ -999,20 +1021,26 @@ impl GlobalHost {
         });
         // Only the browser's answers and the order to stop are looked at:
         // its other tasks stay queued, in order. Other loads' answers (a
-        // `fetch()`'s) are taken out meanwhile and put back first, in order.
+        // `fetch()`'s or a concurrent async XHR's pipe wakeups) are taken out
+        // meanwhile and put back first, in order.
         let mut others = Vec::new();
-        let answered = loop {
+        let outcome = loop {
             if self.shared.stopping() {
-                break None;
+                break SyncLoad::Stopped;
+            }
+            let remaining =
+                deadline.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+            if matches!(remaining, Some(d) if d.is_zero()) {
+                break SyncLoad::TimedOut;
             }
             let wanted = |queue| matches!(queue, WorkerQueue::Control | WorkerQueue::Browser);
-            match self.tasks.next(wanted, None) {
+            match self.tasks.next(wanted, remaining) {
                 Some(WorkerTask::Browser(msg)) => match *msg {
                     RendererMsg::ResourceResponse {
                         request_id: answered,
                         result,
                         ..
-                    } if answered == request_id => break Some(result),
+                    } if answered == request_id => break SyncLoad::Done(Box::new(result)),
                     RendererMsg::ReceivedRedirect {
                         request_id: redirected,
                         ..
@@ -1025,20 +1053,25 @@ impl GlobalHost {
                 },
                 // Only to wake it: being stopped is `shared`'s, which its
                 // loop looks at first.
-                Some(WorkerTask::Stop) => break None,
-                _ => {}
+                Some(WorkerTask::Stop) => break SyncLoad::Stopped,
+                Some(other) => others.push(other),
+                None => {
+                    if self.shared.stopping() {
+                        break SyncLoad::Stopped;
+                    }
+                    break SyncLoad::TimedOut;
+                }
             }
         };
         self.tasks.put_back(WorkerQueue::Browser, others);
-        if answered.is_some() {
-            return answered;
+        if !matches!(outcome, SyncLoad::Done(_)) {
+            let _ = self.to_browser.send(RendererHostMsg::CancelResource {
+                request_id,
+                worker,
+                client_gone: false,
+            });
         }
-        let _ = self.to_browser.send(RendererHostMsg::CancelResource {
-            request_id,
-            worker,
-            client_gone: false,
-        });
-        None
+        outcome
     }
 
     fn next_request_id(&self) -> u64 {
@@ -1099,6 +1132,24 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             loader: self.loader,
             request: crate::loader::fetch_resource_request(request),
         });
+    }
+
+    fn fetch_xhr_sync(
+        &self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> dom_api::SyncXhrOutcome {
+        if self.shared.stopping() {
+            return dom_api::SyncXhrOutcome::Aborted;
+        }
+        let mut resource = crate::loader::fetch_resource_request(request);
+        // Synchronous worker loads wait for a single whole-body `ResourceResponse`.
+        resource.stream_response = false;
+        match self.load_with_timeout(resource, timeout) {
+            SyncLoad::Done(result) => crate::loader::sync_xhr_outcome(*result),
+            SyncLoad::TimedOut => dom_api::SyncXhrOutcome::Timeout,
+            SyncLoad::Stopped => dom_api::SyncXhrOutcome::Aborted,
+        }
     }
 
     /// By CORS, with the worker's own destination (`worker` / `sharedworker`)

@@ -1,0 +1,13 @@
+# about:demo's inline XMLHttpRequest panel plus real HTTP async XHR, main-thread
+# sync XHR, worker sync XHR, and crossorigin image canvas readback.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #xhr-demo
+click #xhr-async-btn
+wait-text #xhr-note "Async XHR 200 (state 4): hello async xhr"
+click #xhr-sync-btn
+wait-text #xhr-note "Sync XHR 200 (state 4): hello sync xhr"
+navigate-site a.test pages/xhr.html
+wait-loaded
+wait-text #result "async=200:xhr-http-ok sync=200:xhr-http-ok worker:200:xhr-http-ok img=255,0,0,255"

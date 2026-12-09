@@ -640,6 +640,18 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding a worker's global imports its scripts")
     }
 
+    /// Performs a synchronous `XMLHttpRequest` load in the current window or
+    /// worker realm.
+    fn fetch_xhr_sync(
+        &mut self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> crate::SyncXhrOutcome {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (request, timeout);
+        unreachable!("a front end binding `XMLHttpRequest.send` performs sync fetches")
+    }
+
     /// The iframes' and script elements' steps for what the operation did
     /// to them (`frame::update_elements`), before its custom element
     /// reactions are invoked: HTML's post-connection steps come first, as
@@ -2218,6 +2230,23 @@ pub trait ScriptHost {
         Err(crate::ImportError::Failed)
     }
 
+    /// Performs a synchronous `XMLHttpRequest` fetch in the current realm.
+    fn fetch_xhr_sync(
+        &mut self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> crate::SyncXhrOutcome {
+        let _ = (request, timeout);
+        crate::SyncXhrOutcome::NetworkError
+    }
+
+    /// Throws `error` as the pending exception of the enclosing binding call
+    /// (used by `#[then_script]` steps such as synchronous
+    /// `XMLHttpRequest.send()`).
+    fn throw_error(&mut self, error: ApiError) {
+        let _ = error;
+    }
+
     /// Runs `script`, a classic script, in the realm of the browsing
     /// context `document` is shown in (HTML's "run a classic script"),
     /// reporting what it throws there; nothing if none shows it. None by
@@ -2812,6 +2841,18 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn import_script(&mut self, url: &url::Url) -> Result<(), crate::ImportError> {
         self.0.import_script(url)
+    }
+
+    fn fetch_xhr_sync(
+        &mut self,
+        request: &dom::FetchRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> crate::SyncXhrOutcome {
+        self.0.fetch_xhr_sync(request, timeout)
+    }
+
+    fn throw_error(&mut self, error: ApiError) {
+        self.0.throw(error);
     }
 
     fn compile_event_handler(&mut self, target: &TargetRoot, event_type: NameId) {
