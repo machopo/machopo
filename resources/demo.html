@@ -895,6 +895,50 @@
         demoSharedWorker.port.postMessage("ping");
       }
     </script>
+    <p class="layer-note">CSS sizing: the bar fills its track with <code>width: stretch</code>
+       (with margins kept inside), the pill clamps to <code>fit-content(180px)</code>, the card
+       keeps its <code>aspect-ratio</code> (<code>16 / 9</code>, toggled to <code>1 / 1</code>),
+       and the dashed box uses <code>contain: size</code> with <code>contain-intrinsic-size</code>
+       (<code>160px 64px</code>, toggled to <code>196px 84px</code>) instead of its hidden inner
+       spacer.</p>
+    <style>
+      #sizing-demo { width: 320px; border: 1px solid #dadce0; padding: 8px; box-sizing: border-box; }
+      #sizing-stretch { width: stretch; margin: 0 12px 6px; height: 18px; background: #1a73e8; color: #fff; font-size: 12px; line-height: 18px; text-align: center; }
+      #sizing-fit { width: fit-content(180px); margin-bottom: 6px; padding: 2px 6px; background: #e8f0fe; font-size: 12px; }
+      #sizing-row { display: flex; gap: 10px; align-items: flex-start; }
+      #sizing-ratio { width: 128px; aspect-ratio: 16 / 9; background: #188038; color: #fff; font-size: 12px; padding: 4px; box-sizing: border-box; }
+      #sizing-ratio.square { width: 90px; aspect-ratio: 1 / 1; }
+      #sizing-cis { contain: size; contain-intrinsic-size: 160px 64px; border: 2px dashed #e8710a; background: #fef7e0; overflow: hidden; font-size: 12px; }
+      #sizing-cis.large { contain-intrinsic-size: 196px 84px; }
+    </style>
+    <div id="sizing-demo">
+      <div id="sizing-stretch">stretch</div>
+      <div id="sizing-fit">fit-content(180px) clamps long inline labels cleanly</div>
+      <div id="sizing-row">
+        <div id="sizing-ratio">16 / 9</div>
+        <div id="sizing-cis"><div style="width: 400px; height: 200px; padding: 4px">intrinsic</div></div>
+      </div>
+    </div>
+    <p><span id="sizing-toggle" class="button" onclick="toggleSizing()">Toggle sizing</span>
+       <span id="sizing-note">Initial sizing.</span></p>
+    <script>
+      function reportSizing() {
+        const stretch = document.getElementById("sizing-stretch").getBoundingClientRect();
+        const ratio = document.getElementById("sizing-ratio").getBoundingClientRect();
+        const cis = document.getElementById("sizing-cis").getBoundingClientRect();
+        document.getElementById("sizing-note").textContent =
+          `stretch ${Math.round(stretch.width)}px, ratio ${Math.round(ratio.width)}x${Math.round(ratio.height)}, cis ${Math.round(cis.width)}x${Math.round(cis.height)}.`;
+      }
+      function toggleSizing() {
+        const ratio = document.getElementById("sizing-ratio");
+        const cis = document.getElementById("sizing-cis");
+        const active = ratio.classList.toggle("square");
+        cis.classList.toggle("large", active);
+        ratio.textContent = active ? "1 / 1" : "16 / 9";
+        reportSizing();
+      }
+      reportSizing();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

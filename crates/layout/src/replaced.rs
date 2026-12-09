@@ -270,10 +270,32 @@ impl Replaced {
     /// containing block's width, its height through the ratio (CSS 2 §
     /// 10.3.2, as Chrome does).
     pub(crate) fn fills_width(&self, style: &ComputedStyle) -> bool {
-        self.natural_dimensions() == (None, None)
+        !crate::applied_containment(style).contains(computed_style::Contain::INLINE_SIZE)
+            && self.natural_dimensions() == (None, None)
             && self.ratio().is_some()
             && style.box_data.width.length_percentage().is_none()
             && style.box_data.height.length_percentage().is_none()
+    }
+
+    /// The natural size after applying `size` or `inline-size` containment and
+    /// any `contain-intrinsic-{width,height}` override (css-contain 2;
+    /// css-sizing 4 §5.1). Explicit overrides never synthesize a natural
+    /// aspect ratio.
+    fn contained_natural_size(&self, style: &ComputedStyle) -> Option<SizeF> {
+        use computed_style::Contain;
+        let contain = crate::applied_containment(style);
+        let ciw = style.rare.contain_intrinsic_width.length().unwrap_or(0.0);
+        if contain.contains(Contain::SIZE) {
+            let cih = style.rare.contain_intrinsic_height.length().unwrap_or(0.0);
+            Some(SizeF::new(ciw, cih))
+        } else if contain.contains(Contain::INLINE_SIZE) {
+            Some(SizeF::new(
+                ciw,
+                self.sizing_size().map_or(0.0, |n| n.height),
+            ))
+        } else {
+            self.sizing_size()
+        }
     }
 
     /// A replaced flex or grid item's content size given what is known of it:
@@ -289,7 +311,9 @@ impl Replaced {
         extra_horizontal: f32,
         extra_vertical: f32,
     ) -> SizeF {
-        let natural = self.sizing_size().unwrap_or(SizeF::new(0.0, 0.0));
+        let natural = self
+            .contained_natural_size(style)
+            .unwrap_or(SizeF::new(0.0, 0.0));
         let (ratio, uses_box_sizing) = self.effective_ratio(style);
         let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
         match (width, height) {
@@ -396,11 +420,16 @@ impl Replaced {
         let intrinsic_w = if contain.contains(computed_style::Contain::SIZE)
             || contain.contains(computed_style::Contain::INLINE_SIZE)
         {
-            Some(0.0)
+            Some(style.rare.contain_intrinsic_width.length().unwrap_or(0.0))
         } else if height_auto {
             natural.map(|n| n.width)
         } else {
             Some(size.width)
+        };
+        let intrinsic_h = if contain.contains(computed_style::Contain::SIZE) {
+            Some(style.rare.contain_intrinsic_height.length().unwrap_or(0.0))
+        } else {
+            None
         };
         let (min_w, max_w) = bounds(
             style.box_data.min_width,
@@ -415,7 +444,7 @@ impl Replaced {
             style.box_data.max_height,
             None,
             None,
-            None,
+            intrinsic_h,
             &|h| extra.to_content_height(h),
         );
         let clamp_w = |w: f32| w.clamp(min_w, max_w);
@@ -511,7 +540,6 @@ impl Replaced {
         style: &ComputedStyle,
         percent_base: Option<f32>,
     ) -> SizeF {
-        use computed_style::Contain;
         let extra = Extra::of(style, percent_base.unwrap_or(0.0));
         let width = match style.box_data.width {
             computed_style::Size::Stretch => percent_base.map(|base| {
@@ -529,14 +557,7 @@ impl Replaced {
         };
         let height =
             specified(sized(style.box_data.height), None).map(|h| extra.to_content_height(h));
-        let contain = crate::applied_containment(style);
-        let natural = if contain.contains(Contain::SIZE) {
-            Some(SizeF::new(0.0, 0.0))
-        } else if contain.contains(Contain::INLINE_SIZE) {
-            self.sizing_size().map(|n| SizeF::new(0.0, n.height))
-        } else {
-            self.sizing_size()
-        };
+        let natural = self.contained_natural_size(style);
         let (ratio, uses_box_sizing) = self.effective_ratio(style);
         let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
         let (width, height) = match (width, height) {
@@ -821,6 +842,22 @@ mod tests {
         assert_eq!(m(&flat, None, Some(15.0)), SizeF::new(40.0, 15.0));
         assert_eq!(m(&missing(), None, None), SizeF::new(0.0, 0.0));
         assert_eq!(m(&missing(), Some(5.0), None), SizeF::new(5.0, 0.0));
+        // Size containment replaces the natural size with `contain-intrinsic-*`
+        // without synthesizing a natural aspect ratio.
+        let mut contained = ComputedStyle::initial();
+        contained.rare_mut().contain = computed_style::Contain::SIZE;
+        contained.rare_mut().contain_intrinsic_width =
+            computed_style::ContainIntrinsicSize::Length(50.0);
+        contained.rare_mut().contain_intrinsic_height =
+            computed_style::ContainIntrinsicSize::Length(100.0);
+        assert_eq!(
+            image.measure(&contained, Some(80.0), None, 0.0, 0.0),
+            SizeF::new(80.0, 100.0)
+        );
+        assert_eq!(
+            image.measure(&contained, None, None, 0.0, 0.0),
+            SizeF::new(50.0, 100.0)
+        );
     }
 
     #[test]

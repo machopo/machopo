@@ -1,0 +1,14 @@
+# about:demo's CSS sizing section: `width: stretch`, `fit-content(180px)`,
+# `aspect-ratio` (16 / 9 toggled to 1 / 1), and `contain: size` with
+# `contain-intrinsic-size` (160px 64px toggled to 196px 84px, plus its 2px
+# border on each side).
+navigate about:demo
+wait-loaded
+scroll-to #sizing-demo
+wait-text #sizing-note "stretch 278px, ratio 128x72, cis 164x68."
+screenshot css-sizing-initial
+capture initial
+click #sizing-toggle
+wait-text #sizing-note "stretch 278px, ratio 90x90, cis 200x88."
+expect-differs initial #sizing-demo
+screenshot css-sizing-toggled

@@ -3880,9 +3880,8 @@ css/css-display/display-flow-root-001.html
 
 # `contain` (css/css-contain): the parsing tests and crashtests whole, and
 # the others but those of what machopo hasn't (`ch`, multi-column layout,
-# `<select>`, ruby, vertical writing, quotes, `container-type`,
-# `contain-intrinsic-size`), and those whose scripts time out reaching an
-# element by its `id` as a global. Not `content-visibility`.
+# `<select>`, ruby, vertical writing, quotes, `container-type`), and those whose
+# scripts time out reaching an element by its `id` as a global. Not `content-visibility`.
 css/css-contain/parsing/
 css/css-contain/crashtests/
 css/css-contain/contain-animation-001.html
@@ -6500,3 +6499,38 @@ css/css-sizing/aspect-ratio/zero-or-infinity-008.html
 css/css-sizing/aspect-ratio/zero-or-infinity-009.html
 css/css-sizing/aspect-ratio/zero-or-infinity-010.html
 html/rendering/replaced-elements/attributes-for-embedded-content-and-images/canvas-aspect-ratio.html
+
+# CSS contain-intrinsic-size (excluding content-visibility, writing-mode, multicol, and empty <select> fallback tests).
+css/css-sizing/contain-intrinsic-size/auto-004.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-001.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-002.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-003.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-004.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-005.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-006.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-007.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-008.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-010.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-011.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-012.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-013.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-014.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-015.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-016.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-017.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-018.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-019.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-020.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-021.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-022.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-023.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-024.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-025.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-026.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-027.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-029.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-030.html
+css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-logical-001.html
+css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-computed.html
+css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-invalid.html
+css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-valid.html

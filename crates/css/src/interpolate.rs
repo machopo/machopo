@@ -75,6 +75,8 @@ impl LonghandId {
             | MaxWidth
             | MaxHeight
             | AspectRatio
+            | ContainIntrinsicWidth
+            | ContainIntrinsicHeight
             | MarginTop
             | MarginRight
             | MarginBottom
@@ -379,6 +381,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | ObjectFit
         | ObjectPosition
         | AspectRatio
+        | ContainIntrinsicWidth
+        | ContainIntrinsicHeight
         | Clip
         | ClipPath
         | WebkitBoxOrient
@@ -888,6 +892,20 @@ impl Animate for computed_style::AspectRatio {
         } else {
             Self::Ratio(width, 1.0)
         })
+    }
+}
+
+impl Animate for computed_style::ContainIntrinsicSize {
+    /// Linear pixel interpolation (clamped to `>= 0`) when both endpoints carry
+    /// a length with matching `auto` prefix (css-sizing 4 §5.1).
+    fn animate(&self, other: &Self, progress: f64, _cx: Context<'_>) -> Option<Self> {
+        let step =
+            |a: f32, b: f32| Self::clamp_px(f32_from_f64(lerp(a.into(), b.into(), progress)));
+        match (*self, *other) {
+            (Self::Length(a), Self::Length(b)) => Some(Self::Length(step(a, b))),
+            (Self::AutoLength(a), Self::AutoLength(b)) => Some(Self::AutoLength(step(a, b))),
+            _ => None,
+        }
     }
 }
 
@@ -2080,6 +2098,8 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         WebkitBoxOrdinalGroup => field!(rare.box_ordinal_group),
         WebkitLineClamp => field!(rare.line_clamp),
         Contain => field!(rare.contain),
+        ContainIntrinsicWidth => field!(rare.contain_intrinsic_width),
+        ContainIntrinsicHeight => field!(rare.contain_intrinsic_height),
         FlexDirection => field!(flex.flex_direction),
         FlexWrap => field!(flex.flex_wrap),
         FlexGrow => field!(flex.flex_grow),

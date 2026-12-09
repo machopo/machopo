@@ -114,6 +114,13 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Contain(crate::properties::SpecifiedContain::Each(v)) => {
             crate::properties::contain_to_css(*v, false, dest)
         }
+        Value::ContainIntrinsicNone(false) => keyword(dest, "none"),
+        Value::ContainIntrinsicNone(true) => dest.push_str("auto none"),
+        Value::ContainIntrinsicLength(len) => len.to_css(dest),
+        Value::ContainIntrinsicAutoLength(len) => {
+            dest.push_str("auto ");
+            len.to_css(dest);
+        }
         Value::LineClamp(None) => keyword(dest, "none"),
         Value::LineClamp(Some(v)) => dest.push_str(&v.to_string()),
         Value::FlexDirection(v) => keyword(dest, flex_direction_name(*v)),
@@ -350,7 +357,11 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
             crate::font_features::synthesis_to_css(set, &mut text);
             text
         }
-        Shorthand::Overflow | Shorthand::Gap | Shorthand::Place(_) | Shorthand::Pair(_) => {
+        Shorthand::Overflow
+        | Shorthand::ContainIntrinsicSize
+        | Shorthand::Gap
+        | Shorthand::Place(_)
+        | Shorthand::Pair(_) => {
             if same(0, 1) {
                 text(0)
             } else {

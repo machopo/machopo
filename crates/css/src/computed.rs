@@ -609,6 +609,12 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         WebkitBoxFlex => write_number(dest, style.rare.box_flex.into()),
         WebkitBoxOrdinalGroup => dest.push_str(&style.rare.box_ordinal_group.to_string()),
         Contain => crate::properties::contain_to_css(style.rare.contain, true, dest),
+        ContainIntrinsicWidth => {
+            contain_intrinsic_size_to_css(style.rare.contain_intrinsic_width, dest)
+        }
+        ContainIntrinsicHeight => {
+            contain_intrinsic_size_to_css(style.rare.contain_intrinsic_height, dest)
+        }
         Clip => crate::masking::computed_clip_to_css(style.rare.clip.as_ref(), dest),
         ClipPath => crate::masking::computed_clip_path_to_css(&style.rare.clip_path, dest),
         WebkitLineClamp => match style.rare.line_clamp {
@@ -937,6 +943,19 @@ fn shadows_to_css(
         }
         if shadow.inset {
             dest.push_str(" inset");
+        }
+    }
+}
+
+/// Serializes computed `contain-intrinsic-{width,height}` (css-sizing 4 §5.1).
+fn contain_intrinsic_size_to_css(value: computed_style::ContainIntrinsicSize, dest: &mut String) {
+    match value {
+        computed_style::ContainIntrinsicSize::None => dest.push_str("none"),
+        computed_style::ContainIntrinsicSize::AutoNone => dest.push_str("auto none"),
+        computed_style::ContainIntrinsicSize::Length(len) => px_to_css(len, dest),
+        computed_style::ContainIntrinsicSize::AutoLength(len) => {
+            dest.push_str("auto ");
+            px_to_css(len, dest);
         }
     }
 }

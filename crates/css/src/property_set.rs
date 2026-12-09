@@ -1388,4 +1388,97 @@ mod tests {
             assert_eq!(round_trip(invalid), "", "aspect-ratio: {invalid}");
         }
     }
+
+    #[test]
+    fn contain_intrinsic_size_parse_serialize_and_shorthand() {
+        let round_trip = |prop: &str, val: &str| {
+            let set = CssPropertyValueSet::parse(&format!("{prop}: {val};"));
+            set.property_value(prop)
+        };
+        for prop in [
+            "contain-intrinsic-width",
+            "contain-intrinsic-height",
+            "contain-intrinsic-inline-size",
+            "contain-intrinsic-block-size",
+        ] {
+            for val in ["none", "auto none", "12px", "2em", "auto 12px", "0px"] {
+                assert_eq!(round_trip(prop, val), val, "{prop}: {val}");
+            }
+            for invalid in [
+                "legacy",
+                "auto",
+                "10%",
+                "-1px",
+                "auto -1px",
+                "1px auto",
+                "none auto",
+                "1px 2px",
+                "auto 1px auto",
+            ] {
+                assert_eq!(round_trip(prop, invalid), "", "{prop}: {invalid}");
+            }
+        }
+        assert_eq!(round_trip("contain-intrinsic-size", "none"), "none");
+        assert_eq!(round_trip("contain-intrinsic-size", "5px"), "5px");
+        assert_eq!(round_trip("contain-intrinsic-size", "auto 5px"), "auto 5px");
+        let single = CssPropertyValueSet::parse("contain-intrinsic-size: 5px;");
+        assert_eq!(single.property_value("contain-intrinsic-height"), "5px");
+        assert_eq!(round_trip("contain-intrinsic-size", "none none"), "none");
+        assert_eq!(
+            round_trip("contain-intrinsic-size", "auto none auto none"),
+            "auto none"
+        );
+        assert_eq!(round_trip("contain-intrinsic-size", "5px 5px"), "5px");
+        assert_eq!(
+            round_trip("contain-intrinsic-size", "auto 5px auto 5px"),
+            "auto 5px"
+        );
+        assert_eq!(round_trip("contain-intrinsic-size", "2em 3px"), "2em 3px");
+        assert_eq!(
+            round_trip("contain-intrinsic-size", "1px auto 1px"),
+            "1px auto 1px"
+        );
+        assert_eq!(
+            round_trip("contain-intrinsic-size", "auto 1px 1px"),
+            "auto 1px 1px"
+        );
+        for invalid in [
+            "legacy",
+            "auto",
+            "10%",
+            "-1px",
+            "2em 3px 5px",
+            "1px 1%",
+            "1px auto auto",
+            "1px 1px auto",
+        ] {
+            assert_eq!(
+                round_trip("contain-intrinsic-size", invalid),
+                "",
+                "contain-intrinsic-size: {invalid}"
+            );
+        }
+        // Logical property group keeps relative order on `set_property`.
+        let mut set = CssPropertyValueSet::parse(
+            "contain-intrinsic-width: 10px; contain-intrinsic-inline-size: 20px;",
+        );
+        set.set_property("contain-intrinsic-width", "30px", "");
+        let names: Vec<_> = (0..set.len()).filter_map(|i| set.item(i)).collect();
+        assert_eq!(
+            names,
+            vec!["contain-intrinsic-inline-size", "contain-intrinsic-width"]
+        );
+        // `all: initial` encompasses both physical and logical longhands.
+        let all = CssPropertyValueSet::parse("all: initial;");
+        assert_eq!(all.property_value("contain-intrinsic-width"), "initial");
+        assert_eq!(all.property_value("contain-intrinsic-height"), "initial");
+        assert_eq!(
+            all.property_value("contain-intrinsic-inline-size"),
+            "initial"
+        );
+        assert_eq!(
+            all.property_value("contain-intrinsic-block-size"),
+            "initial"
+        );
+    }
 }

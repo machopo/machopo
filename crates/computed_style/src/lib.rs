@@ -261,6 +261,38 @@ impl AspectRatio {
     }
 }
 
+/// One axis of `contain-intrinsic-size` (css-sizing 4; Blink's
+/// `StyleIntrinsicLength`): `none`, `auto none`, `<length>`, or
+/// `auto <length>`. Stored pixel values are finite, non-negative, and clamped
+/// to [`MAX_CSS_LENGTH`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContainIntrinsicSize {
+    None,
+    AutoNone,
+    Length(f32),
+    AutoLength(f32),
+}
+
+impl ContainIntrinsicSize {
+    /// Normalizes negative, `-0.0`, and out-of-range pixel values into the
+    /// finite non-negative CSS length range.
+    pub fn clamp_px(px: f32) -> f32 {
+        let clamped = clamp_css_length(px).max(0.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    }
+
+    /// The fallback explicit intrinsic inner size in pixels, or `None`.
+    /// Because machopo does not implement `content-visibility` (elements never
+    /// skip their contents), CSS Sizing 4 §5.2 always resolves `auto <length>`
+    /// and `auto none` to this fallback.
+    pub fn length(self) -> Option<f32> {
+        match self {
+            Self::None | Self::AutoNone => None,
+            Self::Length(px) | Self::AutoLength(px) => Some(px),
+        }
+    }
+}
+
 /// `flex-basis`: `content`, or a size as for `width`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FlexBasis {
@@ -3042,6 +3074,8 @@ pub struct RareNonInherited {
     pub object_fit: ObjectFit,
     pub object_position: Position2D,
     pub aspect_ratio: AspectRatio,
+    pub contain_intrinsic_width: ContainIntrinsicSize,
+    pub contain_intrinsic_height: ContainIntrinsicSize,
     /// The `-webkit-box` longhands: they apply to a `-webkit-box` and its
     /// items only.
     pub box_orient: BoxOrient,
@@ -3630,6 +3664,8 @@ impl ComputedStyle {
                 object_fit: ObjectFit::Fill,
                 object_position: Position2D::CENTER,
                 aspect_ratio: AspectRatio::Auto,
+                contain_intrinsic_width: ContainIntrinsicSize::None,
+                contain_intrinsic_height: ContainIntrinsicSize::None,
                 box_orient: BoxOrient::Horizontal,
                 box_direction: BoxDirection::Normal,
                 box_pack: BoxPack::Start,

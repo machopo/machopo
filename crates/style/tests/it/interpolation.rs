@@ -1089,3 +1089,36 @@ fn aspect_ratio_log_space_interpolation() {
         &[(0.49, "auto"), (0.5, "2 / 1")],
     );
 }
+
+#[test]
+fn contain_intrinsic_size_interpolation() {
+    assert!(interpolates("contain-intrinsic-width", "20px", "60px"));
+    assert_at(
+        "contain-intrinsic-width",
+        "20px",
+        "60px",
+        &[(0.0, "20px"), (0.5, "40px"), (1.0, "60px")],
+    );
+    assert_at(
+        "contain-intrinsic-height",
+        "auto 0px",
+        "auto 10px",
+        &[(-0.3, "auto 0px"), (0.5, "auto 5px"), (1.5, "auto 15px")],
+    );
+    assert!(!interpolates("contain-intrinsic-width", "none", "20px"));
+    assert!(!interpolates(
+        "contain-intrinsic-width",
+        "auto 10px",
+        "20px"
+    ));
+    assert!(!interpolates(
+        "contain-intrinsic-width",
+        "auto none",
+        "auto 20px"
+    ));
+    assert!(!interpolates(
+        "contain-intrinsic-width",
+        "none",
+        "auto none"
+    ));
+}

@@ -722,6 +722,8 @@ fn rare_layout_equal(
         object_fit,
         object_position,
         aspect_ratio,
+        contain_intrinsic_width,
+        contain_intrinsic_height,
         box_orient,
         box_direction,
         box_pack,
@@ -768,6 +770,8 @@ fn rare_layout_equal(
         && *object_fit == new.object_fit
         && *object_position == new.object_position
         && *aspect_ratio == new.aspect_ratio
+        && *contain_intrinsic_width == new.contain_intrinsic_width
+        && *contain_intrinsic_height == new.contain_intrinsic_height
         && *box_orient == new.box_orient
         && *box_direction == new.box_direction
         && *box_pack == new.box_pack
@@ -2373,33 +2377,107 @@ impl BoxTree {
     ) -> LayoutOutput {
         let index = usize::from(id);
         // Size containment: what is in the box counts for nothing in its
-        // size (Blink's `ShouldApplySizeContainment`, with no
-        // `contain-intrinsic-size`). Not given a width and with none of
-        // its own, it is as wide as its padding and border: so are its
-        // intrinsic sizes and its shrink-to-fit width (a block in flow is
-        // given its width).
+        // size (Blink's `ShouldApplySizeContainment`), replaced by any
+        // `contain-intrinsic-{width,height}` inner size override (css-sizing 4
+        // §5.1). Without one, it is as wide as its padding and border (or its
+        // empty explicit grid tracks).
         let contain = applied_containment(&self.boxes[index].style);
-        // A grid's is what it would be without its items, its tracks as
-        // they are (css-contain 2, "size containment"; Blink's `LayoutGrid`).
+        let ciw = self.boxes[index]
+            .style
+            .rare
+            .contain_intrinsic_width
+            .length();
+        let cih = self.boxes[index]
+            .style
+            .rare
+            .contain_intrinsic_height
+            .length();
+        let has_aspect_ratio = self.boxes[index]
+            .style
+            .rare
+            .aspect_ratio
+            .layout_ratio()
+            .is_some();
+        // A grid's without an explicit intrinsic override is what it would be
+        // without its items, its tracks as they are (css-contain 2; Blink's
+        // `LayoutGrid`). When an override is set, it sizes the grid container
+        // on that axis instead, even against explicit tracks.
         let grid = self.boxes[index].taffy_style.display == taffy::Display::Grid;
         let mut inputs = inputs;
         if contain.contains(computed_style::Contain::INLINE_SIZE)
             && inputs.known_dimensions.width.is_none()
         {
-            let style = &self.boxes[index].taffy_style;
             let parent = inputs.parent_size.width;
-            let calc = |_, _| 0.0;
-            if style.size.width.maybe_resolve(parent, calc).is_none() {
-                inputs.known_dimensions.width = Some(if grid {
-                    self.empty_grid_size(id, inputs).width
-                } else {
-                    let inset = content_box_inset(style, parent);
-                    contained_size(
-                        inset.left + inset.right,
-                        style.box_sizing,
-                        style.min_size.width.maybe_resolve(parent, calc),
+            let (size_w, min_w, max_w, box_sizing, inset) = {
+                let style = &self.boxes[index].taffy_style;
+                (
+                    style.size.width,
+                    style.min_size.width,
+                    style.max_size.width,
+                    style.box_sizing,
+                    content_box_inset(style, parent),
+                )
+            };
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            if size_w.maybe_resolve(parent, calc).is_none() {
+                let (min_w, max_w) = if inputs.sizing_mode == SizingMode::InherentSize {
+                    (
+                        min_w.maybe_resolve(parent, calc),
+                        max_w.maybe_resolve(parent, calc),
                     )
+                } else {
+                    (None, None)
+                };
+                inputs.known_dimensions.width = Some(match ciw {
+                    Some(intrinsic) => contained_size(
+                        inset.left + inset.right,
+                        intrinsic,
+                        box_sizing,
+                        min_w,
+                        max_w,
+                    ),
+                    None if grid => self.empty_grid_size(id, inputs).width,
+                    None => contained_size(inset.left + inset.right, 0.0, box_sizing, min_w, max_w),
                 });
+            }
+        }
+        // Pass an explicit block intrinsic override into grid layout up front
+        // so `fr` tracks and `auto-fit` repetitions distribute across it.
+        if grid
+            && contain.contains(computed_style::Contain::SIZE)
+            && inputs.known_dimensions.height.is_none()
+            && !has_aspect_ratio
+            && let Some(intrinsic) = cih
+        {
+            let parent = inputs.parent_size.height;
+            let parent_w = inputs.parent_size.width;
+            let (size_h, min_h, max_h, box_sizing, inset) = {
+                let style = &self.boxes[index].taffy_style;
+                (
+                    style.size.height,
+                    style.min_size.height,
+                    style.max_size.height,
+                    style.box_sizing,
+                    content_box_inset(style, parent_w),
+                )
+            };
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            if size_h.maybe_resolve(parent, calc).is_none() {
+                let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
+                    (
+                        min_h.maybe_resolve(parent, calc),
+                        max_h.maybe_resolve(parent, calc),
+                    )
+                } else {
+                    (None, None)
+                };
+                inputs.known_dimensions.height = Some(contained_size(
+                    inset.top + inset.bottom,
+                    intrinsic,
+                    box_sizing,
+                    min_h,
+                    max_h,
+                ));
             }
         }
         // A line clamp container's height is where its clamped line ends,
@@ -2474,32 +2552,59 @@ impl BoxTree {
                 self.clamp_lines(index, lines as usize, &inputs, &mut output);
             }
         }
-        // Size containment: with no height given or of its own, it is as
-        // tall as its padding and border, what is in it laid out (it
-        // overflows).
+        // Size containment: with no height given or of its own, use the
+        // explicit `contain-intrinsic-height` inner size (or 0 / empty grid
+        // tracks), leaving laid-out descendants to overflow.
         if contain.contains(computed_style::Contain::SIZE)
             && inputs.known_dimensions.height.is_none()
+            && !has_aspect_ratio
         {
-            let style = &self.boxes[index].taffy_style;
             let parent = inputs.parent_size.height;
-            let calc = |_, _| 0.0;
-            if style.size.height.maybe_resolve(parent, calc).is_none() {
-                let inset = content_box_inset(style, inputs.parent_size.width);
-                let min = style.min_size.height.maybe_resolve(parent, calc);
-                let box_sizing = style.box_sizing;
-                output.size.height = if grid {
-                    let known = taffy::Size {
-                        width: Some(output.size.width),
-                        height: None,
-                    };
-                    let inputs = LayoutInput {
-                        known_dimensions: known,
-                        ..inputs
-                    };
-                    self.empty_grid_size(id, inputs).height
+            let parent_w = inputs.parent_size.width;
+            let (size_h, min_h, max_h, box_sizing, inset) = {
+                let style = &self.boxes[index].taffy_style;
+                (
+                    style.size.height,
+                    style.min_size.height,
+                    style.max_size.height,
+                    style.box_sizing,
+                    content_box_inset(style, parent_w),
+                )
+            };
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            if size_h.maybe_resolve(parent, calc).is_none() {
+                let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
+                    (
+                        min_h.maybe_resolve(parent, calc),
+                        max_h.maybe_resolve(parent, calc),
+                    )
                 } else {
-                    contained_size(inset.top + inset.bottom, box_sizing, min)
+                    (None, None)
                 };
+                output.size.height = match cih {
+                    Some(intrinsic) => contained_size(
+                        inset.top + inset.bottom,
+                        intrinsic,
+                        box_sizing,
+                        min_h,
+                        max_h,
+                    ),
+                    None if grid => {
+                        let known = taffy::Size {
+                            width: Some(output.size.width),
+                            height: None,
+                        };
+                        let inputs = LayoutInput {
+                            known_dimensions: known,
+                            ..inputs
+                        };
+                        self.empty_grid_size(id, inputs).height
+                    }
+                    None => contained_size(inset.top + inset.bottom, 0.0, box_sizing, min_h, max_h),
+                };
+                if output.size.height > 0.0 {
+                    output.margins_can_collapse_through = false;
+                }
             }
         }
         if inputs.run_mode == RunMode::PerformLayout {
@@ -3486,16 +3591,30 @@ impl taffy::CoreStyle for ContainerStyle<'_> {
     }
 }
 
-/// A size-contained box's border-box size on an axis: its padding and
-/// border `inset`, or `min` (of its box-sizing's box) if more. (A `max`
-/// can't take it under its padding and border, which it already is.)
-fn contained_size(inset: f32, box_sizing: taffy::BoxSizing, min: Option<f32>) -> f32 {
+/// A size-contained box's border-box size on an axis: its padding and border
+/// `inset` plus any explicit `contain-intrinsic-*` inner size `intrinsic`,
+/// clamped by resolved `max` then `min` (in `box_sizing`'s box) and never
+/// below `inset`.
+fn contained_size(
+    inset: f32,
+    intrinsic: f32,
+    box_sizing: taffy::BoxSizing,
+    min: Option<f32>,
+    max: Option<f32>,
+) -> f32 {
     let extra = if box_sizing == taffy::BoxSizing::ContentBox {
         inset
     } else {
         0.0
     };
-    min.map_or(inset, |min| inset.max(min + extra))
+    let mut size = inset + intrinsic;
+    if let Some(max) = max {
+        size = size.min(max + extra);
+    }
+    if let Some(min) = min {
+        size = size.max(min + extra);
+    }
+    size.max(inset)
 }
 
 /// What [`BoxTree::find_clamp_point`] has found.

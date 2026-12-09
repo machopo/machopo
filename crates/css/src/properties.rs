@@ -134,6 +134,8 @@ pub enum LonghandId {
     WebkitBoxOrdinalGroup,
     WebkitLineClamp,
     Contain,
+    ContainIntrinsicWidth,
+    ContainIntrinsicHeight,
     Clip,
     ClipPath,
     FlexDirection,
@@ -305,6 +307,8 @@ pub enum LonghandId {
     MinBlockSize,
     MaxInlineSize,
     MaxBlockSize,
+    ContainIntrinsicInlineSize,
+    ContainIntrinsicBlockSize,
 }
 
 use LonghandId::*;
@@ -347,6 +351,8 @@ macro_rules! logical_longhands {
             | MinBlockSize
             | MaxInlineSize
             | MaxBlockSize
+            | ContainIntrinsicInlineSize
+            | ContainIntrinsicBlockSize
     };
 }
 pub(crate) use logical_longhands;
@@ -532,7 +538,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 253] = [
+    pub const ALL: [Self; 257] = [
         Display,
         BoxSizing,
         Position,
@@ -617,6 +623,8 @@ impl LonghandId {
         WebkitBoxOrdinalGroup,
         WebkitLineClamp,
         Contain,
+        ContainIntrinsicWidth,
+        ContainIntrinsicHeight,
         Clip,
         ClipPath,
         FlexDirection,
@@ -786,6 +794,8 @@ impl LonghandId {
         MinBlockSize,
         MaxInlineSize,
         MaxBlockSize,
+        ContainIntrinsicInlineSize,
+        ContainIntrinsicBlockSize,
     ];
 
     /// Whether this longhand's entire grammar is `<color>` (plus CSS-wide
@@ -895,6 +905,8 @@ impl LonghandId {
             "-webkit-box-ordinal-group" => WebkitBoxOrdinalGroup,
             "-webkit-line-clamp" => WebkitLineClamp,
             "contain" => Contain,
+            "contain-intrinsic-width" => ContainIntrinsicWidth,
+            "contain-intrinsic-height" => ContainIntrinsicHeight,
             "clip" => Clip,
             "clip-path" => ClipPath,
             "flex-direction" => FlexDirection,
@@ -1066,6 +1078,8 @@ impl LonghandId {
             "min-block-size" => MinBlockSize,
             "max-inline-size" => MaxInlineSize,
             "max-block-size" => MaxBlockSize,
+            "contain-intrinsic-inline-size" => ContainIntrinsicInlineSize,
+            "contain-intrinsic-block-size" => ContainIntrinsicBlockSize,
             _ => return None,
         })
     }
@@ -1157,6 +1171,8 @@ impl LonghandId {
             WebkitBoxOrdinalGroup => "-webkit-box-ordinal-group",
             WebkitLineClamp => "-webkit-line-clamp",
             Contain => "contain",
+            ContainIntrinsicWidth => "contain-intrinsic-width",
+            ContainIntrinsicHeight => "contain-intrinsic-height",
             Clip => "clip",
             ClipPath => "clip-path",
             FlexDirection => "flex-direction",
@@ -1326,6 +1342,8 @@ impl LonghandId {
             MinBlockSize => "min-block-size",
             MaxInlineSize => "max-inline-size",
             MaxBlockSize => "max-block-size",
+            ContainIntrinsicInlineSize => "contain-intrinsic-inline-size",
+            ContainIntrinsicBlockSize => "contain-intrinsic-block-size",
         }
     }
 
@@ -1370,6 +1388,8 @@ impl LonghandId {
             MinBlockSize => MinHeight,
             MaxInlineSize => MaxWidth,
             MaxBlockSize => MaxHeight,
+            ContainIntrinsicInlineSize => ContainIntrinsicWidth,
+            ContainIntrinsicBlockSize => ContainIntrinsicHeight,
             _ => self,
         }
     }
@@ -1495,6 +1515,8 @@ impl LonghandId {
             MinBlockSize => size(MinWidth, MinHeight).1,
             MaxInlineSize => size(MaxWidth, MaxHeight).0,
             MaxBlockSize => size(MaxWidth, MaxHeight).1,
+            ContainIntrinsicInlineSize => size(ContainIntrinsicWidth, ContainIntrinsicHeight).0,
+            ContainIntrinsicBlockSize => size(ContainIntrinsicWidth, ContainIntrinsicHeight).1,
             _ => self,
         }
     }
@@ -1521,6 +1543,8 @@ impl LonghandId {
         const SIZE: [LonghandId; 2] = [Width, Height];
         const MIN_SIZE: [LonghandId; 2] = [MinWidth, MinHeight];
         const MAX_SIZE: [LonghandId; 2] = [MaxWidth, MaxHeight];
+        const CONTAIN_INTRINSIC_SIZE: [LonghandId; 2] =
+            [ContainIntrinsicWidth, ContainIntrinsicHeight];
         let physical = self.physical();
         [
             &MARGIN[..],
@@ -1533,6 +1557,7 @@ impl LonghandId {
             &SIZE,
             &MIN_SIZE,
             &MAX_SIZE,
+            &CONTAIN_INTRINSIC_SIZE,
         ]
         .into_iter()
         .find(|group| group.contains(&physical))
@@ -1977,6 +2002,7 @@ impl LonghandId {
             WebkitBoxFlex => Value::Number(parse_number(input)?),
             WebkitBoxOrdinalGroup => Value::Integer(parse_positive_integer(input)?),
             Contain => Value::Contain(parse_contain(input)?),
+            ContainIntrinsicWidth | ContainIntrinsicHeight => parse_contain_intrinsic_size(input)?,
             Clip => Value::Clip(crate::masking::parse_clip(input)?),
             ClipPath => Value::ClipPath(crate::masking::parse_clip_path(input)?),
             // `none | <integer [1,∞]>`.
@@ -3083,6 +3109,35 @@ impl SizeValue {
     }
 }
 
+fn compute_contain_intrinsic_length(
+    len: &Length,
+    has_auto: bool,
+    cx: &ComputeContext,
+) -> computed_style::ContainIntrinsicSize {
+    let px = computed_style::ContainIntrinsicSize::clamp_px(len.to_px(cx));
+    if has_auto {
+        computed_style::ContainIntrinsicSize::AutoLength(px)
+    } else {
+        computed_style::ContainIntrinsicSize::Length(px)
+    }
+}
+
+/// Parses `contain-intrinsic-{width,height,inline-size,block-size}`:
+/// `auto? [ none | <length [0,∞]> ]` (css-sizing 4 §5.1). Stored across flat
+/// [`Value`] variants so [`Value`] stays within 24 bytes without boxing.
+fn parse_contain_intrinsic_size<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Value> {
+    let has_auto = input.try_parse(|i| i.expect_ident_matching("auto")).is_ok();
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(Value::ContainIntrinsicNone(has_auto));
+    }
+    let len = Length::parse(input, false)?;
+    Ok(if has_auto {
+        Value::ContainIntrinsicAutoLength(len)
+    } else {
+        Value::ContainIntrinsicLength(len)
+    })
+}
+
 fn parse_ratio<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, (f32, f32)> {
     let w = computed_style::AspectRatio::normalize(parse_number_at_least(input, 0.0)?);
     let h = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
@@ -3239,6 +3294,12 @@ pub enum Value {
     /// `-webkit-line-clamp`: `None` is `none`.
     LineClamp(Option<i32>),
     Contain(SpecifiedContain),
+    /// `contain-intrinsic-*`: `false` is `none`, `true` is `auto none`.
+    ContainIntrinsicNone(bool),
+    /// `contain-intrinsic-*`: `<length>` (flat on `Value` to preserve niche layout).
+    ContainIntrinsicLength(Length),
+    /// `contain-intrinsic-*`: `auto <length>`.
+    ContainIntrinsicAutoLength(Length),
     Clip(crate::masking::SpecifiedClip),
     ClipPath(crate::masking::SpecifiedClipPath),
     FlexDirection(computed_style::FlexDirection),
@@ -3533,6 +3594,8 @@ pub enum Shorthand {
     /// <'list-style-type'>`, a lone `none` either of the last two (both
     /// if neither is given otherwise).
     ListStyle,
+    /// `contain-intrinsic-size`: width, then height (the same if omitted).
+    ContainIntrinsicSize,
     /// `gap` (and its legacy name `grid-gap`): the row gap, then the
     /// column gap (the same if omitted).
     Gap,
@@ -3633,6 +3696,7 @@ impl Shorthand {
             "flex" => Self::Flex,
             "flex-flow" => Self::FlexFlow,
             "list-style" => Self::ListStyle,
+            "contain-intrinsic-size" => Self::ContainIntrinsicSize,
             "gap" | "grid-gap" => Self::Gap,
             "grid-row" => Self::GridLines(0),
             "grid-column" => Self::GridLines(1),
@@ -3679,6 +3743,7 @@ impl Shorthand {
             Self::Flex => "flex",
             Self::FlexFlow => "flex-flow",
             Self::ListStyle => "list-style",
+            Self::ContainIntrinsicSize => "contain-intrinsic-size",
             Self::Gap => "gap",
             Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].0,
             Self::GridArea => "grid-area",
@@ -3700,7 +3765,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 57] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -3729,6 +3794,7 @@ impl Shorthand {
         Self::Flex,
         Self::FlexFlow,
         Self::ListStyle,
+        Self::ContainIntrinsicSize,
         Self::Gap,
         Self::GridLines(0),
         Self::GridLines(1),
@@ -3866,6 +3932,10 @@ impl Shorthand {
                 f(ListStylePosition);
                 f(ListStyleImage);
                 f(ListStyleType);
+            }
+            Self::ContainIntrinsicSize => {
+                f(ContainIntrinsicWidth);
+                f(ContainIntrinsicHeight);
             }
             Self::Gap => {
                 f(RowGap);
@@ -4172,6 +4242,13 @@ impl Shorthand {
                         Value::ListStyleType(Box::new(computed_style::ListStyleType::Disc))
                     }),
                 ])
+            }
+            Self::ContainIntrinsicSize => {
+                let width = ContainIntrinsicWidth.parse_value(input)?;
+                let height = input
+                    .try_parse(|i| ContainIntrinsicHeight.parse_value(i))
+                    .unwrap_or_else(|_| width.clone());
+                Ok(vec![width, height])
             }
             Self::Gap => {
                 let row = RowGap.parse_value(input)?;
@@ -5189,6 +5266,50 @@ pub fn apply(
             style.rare_mut().line_clamp = v.map(i32::unsigned_abs)
         }
         (Contain, Value::Contain(v)) => style.rare_mut().contain = v.compute(),
+        (ContainIntrinsicWidth, Value::ContainIntrinsicNone(has_auto)) => {
+            let computed = if has_auto {
+                computed_style::ContainIntrinsicSize::AutoNone
+            } else {
+                computed_style::ContainIntrinsicSize::None
+            };
+            if style.rare.contain_intrinsic_width != computed {
+                style.rare_mut().contain_intrinsic_width = computed;
+            }
+        }
+        (ContainIntrinsicWidth, Value::ContainIntrinsicLength(len)) => {
+            let computed = compute_contain_intrinsic_length(&len, false, cx);
+            if style.rare.contain_intrinsic_width != computed {
+                style.rare_mut().contain_intrinsic_width = computed;
+            }
+        }
+        (ContainIntrinsicWidth, Value::ContainIntrinsicAutoLength(len)) => {
+            let computed = compute_contain_intrinsic_length(&len, true, cx);
+            if style.rare.contain_intrinsic_width != computed {
+                style.rare_mut().contain_intrinsic_width = computed;
+            }
+        }
+        (ContainIntrinsicHeight, Value::ContainIntrinsicNone(has_auto)) => {
+            let computed = if has_auto {
+                computed_style::ContainIntrinsicSize::AutoNone
+            } else {
+                computed_style::ContainIntrinsicSize::None
+            };
+            if style.rare.contain_intrinsic_height != computed {
+                style.rare_mut().contain_intrinsic_height = computed;
+            }
+        }
+        (ContainIntrinsicHeight, Value::ContainIntrinsicLength(len)) => {
+            let computed = compute_contain_intrinsic_length(&len, false, cx);
+            if style.rare.contain_intrinsic_height != computed {
+                style.rare_mut().contain_intrinsic_height = computed;
+            }
+        }
+        (ContainIntrinsicHeight, Value::ContainIntrinsicAutoLength(len)) => {
+            let computed = compute_contain_intrinsic_length(&len, true, cx);
+            if style.rare.contain_intrinsic_height != computed {
+                style.rare_mut().contain_intrinsic_height = computed;
+            }
+        }
         (Clip, Value::Clip(v)) => style.rare_mut().clip = crate::masking::compute_clip(&v, cx),
         (ClipPath, Value::ClipPath(v)) => {
             style.rare_mut().clip_path = crate::masking::compute_clip_path(&v, cx)
@@ -5760,6 +5881,16 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         WebkitBoxOrdinalGroup => to.rare_mut().box_ordinal_group = from.rare.box_ordinal_group,
         WebkitLineClamp => to.rare_mut().line_clamp = from.rare.line_clamp,
         Contain => to.rare_mut().contain = from.rare.contain,
+        ContainIntrinsicWidth => {
+            if to.rare.contain_intrinsic_width != from.rare.contain_intrinsic_width {
+                to.rare_mut().contain_intrinsic_width = from.rare.contain_intrinsic_width;
+            }
+        }
+        ContainIntrinsicHeight => {
+            if to.rare.contain_intrinsic_height != from.rare.contain_intrinsic_height {
+                to.rare_mut().contain_intrinsic_height = from.rare.contain_intrinsic_height;
+            }
+        }
         Clip => to.rare_mut().clip = from.rare.clip,
         ClipPath => to.rare_mut().clip_path = from.rare.clip_path.clone(),
         FlexDirection => set_flex!(to, flex_direction, from.flex.flex_direction),
@@ -6019,7 +6150,7 @@ mod tests {
             assert_eq!(id.index(), i, "{id:?}");
         }
         // The last variant is the last one listed.
-        assert_eq!(MaxBlockSize.index(), LonghandId::COUNT - 1);
+        assert_eq!(ContainIntrinsicBlockSize.index(), LonghandId::COUNT - 1);
     }
 
     #[test]
@@ -6084,6 +6215,7 @@ mod tests {
             "flex",
             "flex-flow",
             "list-style",
+            "contain-intrinsic-size",
             "gap",
             "grid-row",
             "grid-area",

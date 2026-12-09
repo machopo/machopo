@@ -1038,3 +1038,41 @@ fn sizing_keywords_and_webkit_aliases_compute_to_standard() {
     assert_eq!(v("c", "min-width"), "min-content");
     assert_eq!(v("c", "max-height"), "fit-content");
 }
+
+#[test]
+fn contain_intrinsic_size_computed_and_logical_mapping() {
+    let html = r#"<style>
+      #a { contain-intrinsic-size: 10px 20px; }
+      #b {
+        font-size: 16px;
+        contain-intrinsic-width: 2em;
+        contain-intrinsic-height: auto 3em;
+      }
+      #c {
+        contain-intrinsic-width: 10px;
+        contain-intrinsic-inline-size: auto none;
+        contain-intrinsic-block-size: calc(-8px);
+      }
+      #d {
+        contain-intrinsic-inline-size: 40px;
+        contain-intrinsic-width: 55px;
+      }
+      #e { contain-intrinsic-size: 15px 15px; }
+      #child { contain-intrinsic-size: inherit; }
+    </style>
+    <div id=a></div><div id=b></div><div id=c></div><div id=d></div>
+    <div id=e><div id=child></div></div>"#;
+    let styles = styles(html);
+    let v = |id: &str, prop: &str| {
+        computed_value(&styles[id], prop).expect("a supported contain-intrinsic-size property")
+    };
+    assert_eq!(v("a", "contain-intrinsic-width"), "10px");
+    assert_eq!(v("a", "contain-intrinsic-height"), "20px");
+    assert_eq!(v("b", "contain-intrinsic-width"), "32px");
+    assert_eq!(v("b", "contain-intrinsic-height"), "auto 48px");
+    assert_eq!(v("c", "contain-intrinsic-width"), "auto none");
+    assert_eq!(v("c", "contain-intrinsic-height"), "0px");
+    assert_eq!(v("d", "contain-intrinsic-width"), "55px");
+    assert_eq!(v("child", "contain-intrinsic-width"), "15px");
+    assert_eq!(v("child", "contain-intrinsic-height"), "15px");
+}

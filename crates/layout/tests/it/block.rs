@@ -641,3 +641,80 @@ fn aspect_ratio_blocks_oof_and_auto_min_height() {
     let updated = page.lay_out();
     assert_eq!(updated.rect("dyn").size(), SizeF::new(100.0, 100.0));
 }
+
+#[test]
+fn contain_intrinsic_size_blocks_grids_replaced_and_bounds() {
+    let mut page = Page::new(&format!(
+        "{RESET}
+         <div id=wrap style='width: max-content; border: 1px solid black'>
+           <div id=empty style='contain: size; contain-intrinsic-size: 111px 222px'></div>
+         </div>
+         <div id=clamped style='display: inline-block; contain: size; padding: 10px; box-sizing: border-box; contain-intrinsic-size: 100px 80px; max-width: 90px; min-height: 120px'></div>
+         <div id=clamped-h style='contain: size; contain-intrinsic-height: 80px; max-height: 50px'></div>
+         <div id=floor style='display: inline-block; contain: size; padding: 10px; box-sizing: border-box; contain-intrinsic-size: 100px 80px; max-width: 10px'></div>
+         <div id=floor-h style='contain: size; padding: 10px; box-sizing: border-box; contain-intrinsic-height: 80px; max-height: 10px'></div>
+         <div id=overflow style='display: inline-block; contain: size; contain-intrinsic-size: 50px 60px'>
+           <div style='width: 300px; height: 400px'></div>
+         </div>
+         <div id=inline-only style='display: inline-block; contain: inline-size; contain-intrinsic-size: 100px 50px'>
+           <div style='width: 40px; height: 20px'></div>
+         </div>
+         <div id=auto-fb style='display: inline-block; contain: size; contain-intrinsic-size: auto 70px auto 90px'></div>
+         <div id=auto-none style='display: inline-block; contain: size; contain-intrinsic-size: auto none'>
+           <div style='width: 40px; height: 20px'></div>
+         </div>
+         <div id=grid-fr style='display: grid; width: max-content; contain: size; contain-intrinsic-size: 70px 90px; grid-template: 1fr 2fr / 3fr 4fr'>
+           <div id=g0></div><div id=g1></div><div id=g2></div><div id=g3></div>
+         </div>
+         <div id=grid-def style='display: grid; width: max-content; contain: size; contain-intrinsic-size: 200px 300px; grid-template: 50px / 60px'>
+           <div></div>
+         </div>
+         <div id=grid-none style='display: grid; width: max-content; contain: size; contain-intrinsic-size: none; grid-template: 50px / 60px'>
+           <div></div>
+         </div>
+         <div style='width: 100px'>
+           <div id=with-ar style='contain: size; aspect-ratio: 2 / 1; contain-intrinsic-size: 50px 80px'></div>
+         </div>
+         <canvas id=cv-block width=60 height=60 style='display: block; contain: size; aspect-ratio: auto; contain-intrinsic-size: 50px 100px; width: 100px'></canvas>
+         <div style='display: flex'>
+           <canvas id=cv-flex width=60 height=60 style='min-width: 0; contain: size; aspect-ratio: auto; contain-intrinsic-size: 50px 100px; width: 100px'></canvas>
+         </div>
+         <canvas id=cv-inline width=60 height=60 style='contain: inline-size; contain-intrinsic-width: 90px'></canvas>
+         <canvas id=cv-minmax width=60 height=60 style='contain: size; contain-intrinsic-size: 50px 80px; width: 120px; max-width: min-content; height: 20px; min-height: max-content'></canvas>
+         <div id=dyn style='display: inline-block; contain: size; contain-intrinsic-size: 40px 50px'></div>",
+    ));
+    let l = page.lay_out();
+    assert_eq!(l.rect("empty").size(), SizeF::new(111.0, 222.0));
+    // Non-zero intrinsic height prevents margins collapsing through the empty block.
+    assert_eq!(l.rect("wrap").size(), SizeF::new(113.0, 224.0));
+    assert_eq!(l.rect("clamped").size(), SizeF::new(90.0, 120.0));
+    assert_eq!(l.rect("clamped-h").height, 50.0);
+    assert_eq!(l.rect("floor").size(), SizeF::new(20.0, 100.0));
+    assert_eq!(l.rect("floor-h").height, 20.0);
+    assert_eq!(l.rect("overflow").size(), SizeF::new(50.0, 60.0));
+    assert_eq!(l.rect("inline-only").size(), SizeF::new(100.0, 20.0));
+    assert_eq!(l.rect("auto-fb").size(), SizeF::new(70.0, 90.0));
+    assert_eq!(l.rect("auto-none").size(), SizeF::new(0.0, 0.0));
+    assert_eq!(l.rect("grid-fr").size(), SizeF::new(70.0, 90.0));
+    assert_eq!(l.rect("g0").size(), SizeF::new(30.0, 30.0));
+    assert_eq!(l.rect("g3").size(), SizeF::new(40.0, 60.0));
+    assert_eq!(l.rect("grid-def").size(), SizeF::new(200.0, 300.0));
+    assert_eq!(l.rect("grid-none").size(), SizeF::new(60.0, 50.0));
+    assert_eq!(l.rect("with-ar").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(l.rect("cv-block").size(), SizeF::new(100.0, 100.0));
+    assert_eq!(l.rect("cv-flex").size(), SizeF::new(100.0, 100.0));
+    assert_eq!(l.rect("cv-inline").size(), SizeF::new(90.0, 60.0));
+    assert_eq!(l.rect("cv-minmax").size(), SizeF::new(50.0, 80.0));
+    assert_eq!(l.rect("dyn").size(), SizeF::new(40.0, 50.0));
+
+    // Mutating `contain-intrinsic-size` invalidates layout via `rare_layout_equal`.
+    page.change(|cx, document| {
+        cx.set_attribute(
+            crate::page::find(cx, document, "dyn"),
+            "style",
+            "display: inline-block; contain: size; contain-intrinsic-size: 85px 95px",
+        );
+    });
+    let updated = page.lay_out();
+    assert_eq!(updated.rect("dyn").size(), SizeF::new(85.0, 95.0));
+}

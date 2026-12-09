@@ -1,7 +1,7 @@
 # RFC 0180：CSS Sizing（Intrinsic／`stretch` 關鍵字、`aspect-ratio` 與 `contain-intrinsic-size`）
 
 - 開始日期：2026-12-09
-- 狀態：🚧 進行中：2026-12-09
+- 狀態：✅ 已完成：2026-12-09（macOS Apple Silicon；驗收與測試結果見 `progress.md`，剩餘已知限制見 `docs/limitations.md`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -59,11 +59,11 @@
   - `width`、`height`、`min-width`、`min-height`、`flex-basis` 共用擴充後的 `computed_style::Size`；`max-width`、`max-height` 使用獨立 `Copy` enum `computed_style::MaxSize`（`None` 取代 `Auto`）。
   - `css::SizeValue` 保留 4 個 `-webkit-*` 前綴 variant（specified value 序列化原樣），`compute()` 統一轉成標準 `Size`／`MaxSize`（computed value 與 layout 100% 等同標準關鍵字）。
   - `../third_party/taffy` 新增 **Patch 1**：將 `Style`／`CoreStyle` 的 `min_size` 與 `max_size` 由 `Size<LengthPercentageAuto>` 改為 `Size<Dimension>`（同為 64-bit `CompactLength`，0 byte 膨脹），並在 `src/compute/` 重用既有 `resolve_sizing_keyword` 解析關鍵字。
-- **第 2 段（`aspect-ratio`，細部選項於開工前確認）**：
-  - 實作 `aspect-ratio: auto || <ratio>`、`RareNonInherited` 儲存、log-space 插值、HTML presentational hint（`<img>` 等 `width`/`height` 屬性）與 `crates/layout` 整合。
-  - `../third_party/taffy` 新增 **Patch 2**：補齊 `block.rs` `known_dimensions` 的 `content-box` `aspect-ratio` 換算與 CSS Sizing 4 §4.3 自動內容最小高度。
-- **第 3 段（`contain-intrinsic-size`，細部選項於開工前確認）**：
-  - 實作 `contain-intrinsic-{width,height,inline-size,block-size}` 與 `contain-intrinsic-size` shorthand、`RareNonInherited` 儲存、插值與 `crates/layout` `contain: size`／`inline-size` 排版整合（零 `taffy` 改動）。
+- **第 2 段（`aspect-ratio`，已定案：`5A`、`6A`、`7A`）**：
+  - 實作扁平 12 B `Copy` `computed_style::AspectRatio`、`RareNonInherited` 儲存、`f64` 對數空間插值、HTML presentational hint（`<img>`、`<input type="image">`、`<canvas>` 的 `width`／`height` 屬性）與 `crates/layout`（含 `replaced.rs` 與 `table.rs`）整合。
+  - `../third_party/taffy` 新增 **Patch 2**（commit `f5fd06c9`，`HEAD` `6f90b06e5583`）：補齊 `box-sizing` `content-box` 換算、`auto <ratio>` 強制 content box、shrink-to-fit 寬度比例轉移與 CSS Sizing 4 §4.3 自動內容最小高度。
+- **第 3 段（`contain-intrinsic-size`，已定案：`8A`）**：
+  - 實作 `computed_style::ContainIntrinsicSize`、`contain-intrinsic-{width,height,inline-size,block-size}`、shorthand `contain-intrinsic-size`、線性插值與 `crates/layout` `contain: size`／`inline-size` 排版整合（`auto <length>`／`auto none` 在無 `content-visibility` 下依規範退回 `<length>`／`none`；零 `taffy` 改動）。
 
 ## 詳細設計
 
@@ -108,7 +108,7 @@
 #### 1.2 `css` 解析、序列化、計算與插值（決定 `3A`、`4C`）
 
 - **檔案**：[crates/css/src/properties.rs](../../crates/css/src/properties.rs)、[crates/css/src/serialize.rs](../../crates/css/src/serialize.rs)、[crates/css/src/computed.rs](../../crates/css/src/computed.rs)、[crates/css/src/interpolate.rs](../../crates/css/src/interpolate.rs)、[crates/css/src/property_set.rs](../../crates/css/src/property_set.rs)。
-- `SizeValue` 擴充（扁平 variant，不加 `Box`，嚴格守住 `size_of::<Value>() <= 24`、`Declaration <= 32`、`PropertyValue <= 40`）：
+- `SizeValue` 與 `Value::FitContentLimit(LengthPercentage)`（扁平 variant，不加 `Box`，嚴格守住 `size_of::<Value>() <= 24`、`Declaration <= 32`、`PropertyValue <= 40`）：
   - `Auto`、`None`（僅 `max-*` 合法）、`LengthPercentage(LengthPercentage)`、`MinContent`、`MaxContent`、`FitContent`、`FitContentLimit(LengthPercentage)`、`Stretch`、`Content`（僅 `flex-basis` 合法）。
   - 4 個前綴 unit variant（決定 `4C`）：`WebkitMinContent`、`WebkitMaxContent`、`WebkitFitContent`、`WebkitFillAvailable`。
 - 解析規則：
@@ -136,20 +136,22 @@
   - 檢查 `compute_inline` 的 `sized_by_content` 條件（對齊 `docs/architecture.md`「快取和增量」指引：`FitContentLimit` 與 `Stretch` 須正確決定斷行寬度，避免 `lines_broken_for_fragments` 重斷）與 `fit_content_width`（flex／grid shrink-to-fit）。
   - 檢查 [crates/layout/src/replaced.rs](../../crates/layout/src/replaced.rs) 與 [crates/layout/src/table.rs](../../crates/layout/src/table.rs) 對 `Size`／`MaxSize` 新 variant 的處理（`stretch` 在 block／flex／grid replaced 與 table 的行為、`min-content`/`max-content`/`fit-content(<lp>)` 在 replaced 與 table 的解析）。
 
-### 2. 第 2 段：`aspect-ratio`（概要；細部選項於第 2 段開工前確認）
+### 2. 第 2 段：`aspect-ratio`（決定 `5A`、`6A`、`7A`）
 
-- `LonghandId::AspectRatio`（非繼承，存於 `RareNonInherited`，不膨脹 `ComputedStyle`），語法 `auto || <ratio>`（`<ratio> = <number [0,∞]> [ / <number [0,∞]> ]?`，退化比例 `0 / x`、`x / 0`、`0 / 0` 保留於 specified／computed value 且 layout 視為無 preferred aspect ratio）。
-- 動畫插值：兩端皆為非退化 `<ratio>`（且同有或同無 `auto`）時依 CSS Values 4 在對數空間（`exp(lerp(ln(a), ln(b), p))`）插值；其餘走離散／`allow-discrete`。
-- HTML presentational hint（[crates/style_resolver/src/hints.rs](../../crates/style_resolver/src/hints.rs)）：`<img>`（與視第 2 段確認之 `<canvas>`／`<input type=image>`／`<video>` 等）的合法 `width`/`height` 屬性映射 `aspect-ratio: auto <w> / <h>`。
-- `../third_party/taffy` **Patch 2**：補齊 `block.rs` `known_dimensions` 的 `box-sizing: content-box` 換算與 CSS Sizing 4 §4.3 自動內容最小高度（`height: auto`、`min-height: auto`、`overflow` 非 scroll container〔`visible`／`clip` 皆套用〕、無 `contain: size` 時不小於內容高度）。
-- `crates/layout`：將有效 `aspect-ratio` 接入 `taffy_style`、`replaced_taffy_style`、`replaced.rs`（`auto <ratio>` 優先取自然比例，無自然比例或有 size containment 時退回 `<ratio>`）、`compute_inline` 與 `table.rs`。
+- 12 B 扁平 `Copy` enum `computed_style::AspectRatio { Auto, Ratio(f32, f32), AutoAndRatio(f32, f32) }` 存於 `RareNonInherited` 與 `css::Value`，`LonghandId::AspectRatio` 語法為 `auto || <ratio>`（沿用 `parse_number_at_least(input, 0.0)`；`NaN`／`-0.0` 正規化為 `0.0`；退化比例保留於 specified／computed value 且 `layout_ratio()` 回 `None`；序列化固定 `auto` 排前並輸出 `w / h`，溢出正無窮大字面值寫 `calc(infinity)`）。
+- 動畫插值：兩端皆為非退化 `<ratio>`（且同有或同無 `auto`）時依 CSS Values 4 在 `f64` 對數空間計算 `exp(lerp(ln(a), ln(b), p))` 並存為 `(width, 1.0)`；其餘走離散／`allow-discrete`。
+- HTML presentational hint（[crates/style_resolver/src/hints.rs](../../crates/style_resolver/src/hints.rs)）：`<img>` 與 `<input type="image">`（`type` ASCII 不分大小寫）採 HTML dimension 規則（排除 `%`）映射 `aspect-ratio: auto <w> / <h>`；`<canvas>` 採 HTML non-negative integer 規則映射且維持不映射 CSS `width`／`height`；`<iframe>` 依規範不映射；`<video>` 與 `<picture>` 的 `<source>` 留待後續。
+- `../third_party/taffy` **Patch 2**（commit `f5fd06c9`）：於 `src/geometry.rs` 新增 `Size::maybe_apply_aspect_ratio_in_box`、`src/style/mod.rs` 新增 `aspect_ratio_uses_content_box`（實作 CSS Sizing 4 §4.1 `auto <ratio>` 強制套用於 content box）、`src/compute/common/mod.rs` 新增 `aspect_ratio_box_adjustment` 與 `applies_aspect_ratio_auto_min_height`（CSS Sizing 4 §4.3，`height: auto`、`min-height: auto`、非 replaced、且 `overflow.y` 非 scroll container〔`visible`／`clip` 皆套用〕時不小於內容高度），串接至 `block.rs`、`leaf.rs`、`oof.rs`（含 shrink-to-fit 寬度比例轉移）。註：原決議簡記 helper 放 `src/util/resolve.rs`，實作時直接放於型別所屬的 `src/geometry.rs` 與 `src/compute/common/mod.rs` 更貼近上游結構。
+- `crates/layout`：`rare_layout_equal` 納入 `aspect_ratio`；`taffy_style()` 轉傳 `aspect_ratio`（排除 internal table box）與 `aspect_ratio_uses_content_box`；`fit_content_width()` 避開已知高度且具比例的框；[crates/layout/src/replaced.rs](../../crates/layout/src/replaced.rs) 與 `replaced_taffy_style()` 以 `effective_ratio()` 處理 containment 抑制自然比例、`box-sizing: border-box`（僅獨立 `<ratio>` 套用）與 auto-auto 顯式 `<ratio>` 寬高轉移；[crates/layout/src/table.rs](../../crates/layout/src/table.rs) 支援由高推寬與 `grid_min_height` 比例下限。
 
-### 3. 第 3 段：`contain-intrinsic-size`（概要；細部選項於第 3 段開工前確認）
+### 3. 第 3 段：`contain-intrinsic-size`（決定 `8A`）
 
-- 新增 4 個非繼承 longhand（`contain-intrinsic-width`、`contain-intrinsic-height`、邏輯 `contain-intrinsic-inline-size`、`contain-intrinsic-block-size`，存於 `RareNonInherited`）與 shorthand `contain-intrinsic-size`（並納入 `all` shorthand 展開）。
-- 語法：`none | <length [0,∞]> | auto <length [0,∞]> | auto none`（shorthand 接受 1 至 2 組，相同時簡寫為 1 組）。
-- 動畫插值：同為 `length` 或同為 `auto length` 時線性插值（clamp `>= 0`）；其餘走離散／`allow-discrete`。
-- `crates/layout`：接入 [crates/layout/src/lib.rs](../../crates/layout/src/lib.rs) 的 `Contain::INLINE_SIZE`／`Contain::SIZE`（含 grid 空軌道與 `min-*`/`max-*` 互動）及 [crates/layout/src/replaced.rs](../../crates/layout/src/replaced.rs) 的 replaced size containment；**零 `taffy` 改動**。
+- 8 B 扁平 `Copy` enum `computed_style::ContainIntrinsicSize { None, AutoNone, Length(f32), AutoLength(f32) }` 存於 `RareNonInherited`（`contain_intrinsic_width`、`contain_intrinsic_height`）；specified value 拆成 `Value::ContainIntrinsicNone(bool)`、`Value::ContainIntrinsicLength(Length)`、`Value::ContainIntrinsicAutoLength(Length)` 三個扁平 variant，免 `Box` 並守住 `Value <= 24 B`（若包成單一 nested enum 會使 `Value` 膨脹至 32 B）。
+- 新增 4 個非繼承 longhand（`contain-intrinsic-width`、`contain-intrinsic-height`、邏輯 `contain-intrinsic-inline-size`、`contain-intrinsic-block-size`，併入 `logical_group()` 與 `all` shorthand 展開）與 shorthand `Shorthand::ContainIntrinsicSize`（展開為 `[ContainIntrinsicWidth, ContainIntrinsicHeight]`，相同時簡寫為 1 組）。
+- 語法：`auto? [ none | <length [0,∞]> ]`（重用 `Length::parse(input, false)` 與 `Length::to_px`，拒絕負數、百分比與尾端 `auto`）。
+- 動畫插值：兩端同為 `Length` 或同為 `AutoLength` 時線性插值並經 `clamp_px` 裁切至 `[0, MAX_CSS_LENGTH]`（消除 `-0.0`）；其餘走離散／`allow-discrete`。
+- `crates/layout`：接入 [crates/layout/src/lib.rs](../../crates/layout/src/lib.rs) 的 `Contain::INLINE_SIZE`／`Contain::SIZE`（`contained_size` 同時處理 `max` 與 `min` clamp 及 padding/border 下限；grid 具明確 `contain-intrinsic-height` 且無 `aspect-ratio` 時事前寫入 `inputs.known_dimensions.height` 供 `fr` 與 `auto-fit` 軌道分配；高度非零時清除 `margins_can_collapse_through` 以避免外層 `max-content` 容器塌陷）及 [crates/layout/src/replaced.rs](../../crates/layout/src/replaced.rs) 的 `contained_natural_size()`（不合成 natural `aspect-ratio`）；因尚未實作 `content-visibility`，依 CSS Sizing 4 §5.2 `auto <length>`／`auto none` 在 layout 一律退回 `<length>`／`none`；**零 `taffy` 改動**。
+- 示範與情境：於 [resources/demo.html](../../resources/demo.html) 加入 CSS Sizing 互動區塊（`width: stretch`、`fit-content(180px)`、`aspect-ratio` 與 `contain: size` + `contain-intrinsic-size`），並新增 [tests/scenarios/css-sizing.txt](../../tests/scenarios/css-sizing.txt)（同步更新 [tests/scenarios/demo-script.txt](../../tests/scenarios/demo-script.txt) 的按鈕清單）。
 
 ### 測試
 
@@ -211,10 +213,11 @@
 6. **`6A` — 扁平 12 B `Copy` enum `AspectRatio { Auto, Ratio(f32, f32), AutoAndRatio(f32, f32) }` 搭配既有 `parse_number_at_least(input, 0.0)` 與 `f64` 對數插值**：specified 與 computed 共用型別（存於 `RareNonInherited` 與 `css::Value`，零 `Box`、`Value <= 24 B`、`ComputedStyle <= 176 B`），對齊 Blink `StyleAspectRatio`；保留原始 `(w, h)`（省略分母補 `1`、`auto` 排前）與退化比例（任一側 `<= 0` 或非有限，`layout_ratio()` 回 `None`）；動畫插值於 `f64` 計算 `exp(lerp(ln(a), ln(b), p))` 並存為 `(res as f32, 1.0)`（兩端皆非退化且 `auto` 狀態相同，其餘離散切換）；純數字 `calc()` 沿用 repo 既有 parse-time 求值慣例。不選 `6B`（單獨為 `aspect-ratio` 新增 specified `calc()` AST `Box`）與 `6C`（單一商數 `f32` 破壞序列化）。
 7. **`7A` — `../third_party/taffy` Patch 2 採兩個最小共用 helper + WPT 驅動收斂**：於 `src/util/resolve.rs` 新增 `maybe_apply_aspect_ratio_in_box(aspect_ratio, box_sizing_adjustment)` 統一修正對 border-box `known_dimensions` 套 `aspect-ratio` 的 `content-box` 換算（`block.rs` 與 `oof.rs` 三處；實跑 WPT 若發現 `flexbox.rs` 的 `transferred_min/max` 等同類小缺口且不破 `taffy` 既有 XML 測試一併切換），並新增 CSS Sizing 4 §4.3 自動內容最小高度 helper 接於 `block.rs` 與 `leaf.rs`；其餘深層多軸 transfer 缺口以 `.ini` 與 `docs/limitations.md` 記錄。不選 `7B`（僅修 `block.rs` 留重複算式與 `oof.rs` 同類 bug）與 `7C`（全面重寫全 93 處）。
 
+8. **`8A` — `contain-intrinsic-size` 的 `auto <length>`／`auto none` 完整支援解析、computed value、序列化與插值，layout 退回 fallback `<length>`／`none`**：依 CSS Sizing 4 §5.2（`#last-remembered`）與 WPT `auto-004.html`，last remembered size 僅於元素 skips its contents（`content-visibility: hidden` 或離屏 `content-visibility: auto`）時套用，單純 `contain: size`／`inline-size` 必須退回 fallback；其餘 18 支 `auto-*` 與 `forget-on-disconnect-in-iframe.html` WPT 均依賴 `content-visibility`。在未實作 `content-visibility` 的前提下，`8A` 已是 100% 符合規範的可觀測行為且零 dead code；不選 `8B`（提前在 `renderer` 維護無法從網頁觀測或由 WPT 驗證的稀疏表）。待後續獨立 `content-visibility` RFC 一併補上 last remembered size。
+
 ## 待決定
 
-- **第 3 段開工前確認（`contain-intrinsic-size`）**：
-  - 在尚無 `content-visibility` 下，`auto <length>`／`auto none` 的 last-remembered size 實作範圍（僅解析／計算／退回 fallback `<length>` vs 順帶實作 `ResizeObserver` timing 的 per-element remembered size）。
+（無；全部 3 段設計決定均已確認。）
 
 ## 之後的可能
 
