@@ -99,21 +99,22 @@ pub trait LoadSink {
     fn cancel_fetch(&mut self, request_id: u64);
 
     /// The image at `url`, which `document` (`frame`'s, or one no frame
-    /// shows) asked for first, its request sent from `request_origin`
-    /// (HTML's "create a potential-CORS request", no-cors: none for an
-    /// opaque origin), `origin` naming where it comes from, as the DOM
-    /// asks (`send_image_fetches`; Blink's `ImageLoader` in its microtask):
-    /// its request's number; none if it went nowhere (a revoked blob
-    /// URL's), which fails it at once. None by default.
+    /// shows) asked for first, by CORS with `cors` (none: no-cors), its
+    /// request sent from `request_origin` (HTML's "create a potential-CORS
+    /// request": none for an opaque origin), `origin` naming where it comes
+    /// from, as the DOM asks (`send_image_fetches`; Blink's `ImageLoader` in
+    /// its microtask): its request's number; none if it went nowhere (a
+    /// revoked blob URL's), which fails it at once. None by default.
     fn start_image_fetch(
         &mut self,
         frame: crate::FrameId,
         document: dom::NodeId,
         url: &str,
+        cors: Option<dom::ScriptCors>,
         request_origin: Option<&str>,
         origin: &FetchOrigin,
     ) -> Option<u64> {
-        let _ = (frame, document, url, request_origin, origin);
+        let _ = (frame, document, url, cors, request_origin, origin);
         None
     }
 

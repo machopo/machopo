@@ -186,6 +186,7 @@ impl dom_api::LoadSink for NullLoadSink {
         _: FrameId,
         _: NodeId,
         _: &str,
+        _: Option<dom::ScriptCors>,
         _: Option<&str>,
         _: &dom_api::FetchOrigin,
     ) -> Option<u64> {

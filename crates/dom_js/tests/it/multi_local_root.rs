@@ -131,6 +131,7 @@ impl LoadSink for RecordingLoadSink {
         frame: FrameId,
         _: NodeId,
         url: &str,
+        _: Option<dom::ScriptCors>,
         _: Option<&str>,
         _: &FetchOrigin,
     ) -> Option<u64> {

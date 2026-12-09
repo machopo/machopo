@@ -38,7 +38,7 @@ fn fetches(env: &mut Env) -> Vec<String> {
     env.dom()
         .take_image_fetches()
         .into_iter()
-        .map(|fetch| fetch.url)
+        .map(|fetch| fetch.key.url)
         .collect()
 }
 

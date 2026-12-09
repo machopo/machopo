@@ -1074,14 +1074,23 @@ fn a_navigated_frames_realm_and_unload() {
     let url = "https://example.test/a/x.png";
     engine.perform_microtask_checkpoint();
     let fetches = engine.dom_mut().take_image_fetches();
-    assert!(fetches.iter().any(|fetch| fetch.url == url), "{fetches:?}");
-    engine.dom_mut().mutate(|cx| {
+    let frame_doc_id = fetches
+        .iter()
+        .find(|fetch| fetch.key.url == url)
+        .map(|fetch| fetch.document)
+        .unwrap_or_else(|| panic!("{fetches:?}"));
+    let frame_doc = engine.dom_mut().mutate(|cx| {
+        let doc = cx.node_by_id(frame_doc_id).expect("frame document");
         let image = dom::Image::Raster(gfx::ImageData::new(vec![0; 4]), gfx::Size::new(1, 1));
         cx.image_fetched(url, Some(image), true);
-        assert!(cx.cached_image(url).is_some());
+        assert!(cx.cached_image_for(doc, url, None).is_some());
+        cx.root(doc)
     });
     let (start, end) = engine.unload_document(frame).expect("a document before");
-    assert!(engine.dom_mut().read(|cx| cx.cached_image(url).is_none()));
+    assert!(engine.dom_mut().read(|cx| {
+        cx.cached_image_for(frame_doc.get(cx.gc), url, None)
+            .is_none()
+    }));
     assert!(start <= end);
     assert_eq!(
         log(&mut engine),
@@ -1121,20 +1130,27 @@ fn a_removed_frames_images_go() {
     );
     engine.perform_microtask_checkpoint();
     let url = "https://example.test/a/x.png";
-    assert!(
-        engine
-            .dom_mut()
-            .take_image_fetches()
-            .iter()
-            .any(|fetch| fetch.url == url)
-    );
-    engine.dom_mut().mutate(|cx| {
+    let fetches = engine.dom_mut().take_image_fetches();
+    let frame_doc_id = fetches
+        .iter()
+        .find(|fetch| fetch.key.url == url)
+        .map(|fetch| fetch.document)
+        .unwrap_or_else(|| panic!("{fetches:?}"));
+    let frame_doc = engine.dom_mut().mutate(|cx| {
+        let doc = cx.node_by_id(frame_doc_id).expect("frame document");
         let image = dom::Image::Raster(gfx::ImageData::new(vec![0; 4]), gfx::Size::new(1, 1));
         cx.image_fetched(url, Some(image), true);
+        cx.root(doc)
     });
-    assert!(engine.dom_mut().read(|cx| cx.cached_image(url).is_some()));
+    assert!(engine.dom_mut().read(|cx| {
+        cx.cached_image_for(frame_doc.get(cx.gc), url, None)
+            .is_some()
+    }));
     run(&mut engine, "f.remove();");
-    assert!(engine.dom_mut().read(|cx| cx.cached_image(url).is_none()));
+    assert!(engine.dom_mut().read(|cx| {
+        cx.cached_image_for(frame_doc.get(cx.gc), url, None)
+            .is_none()
+    }));
 }
 
 /// No listener of a target whose relevant global's document isn't fully

@@ -53,13 +53,36 @@ pub struct ScriptRequest {
 /// attribute: `use-credentials`, ASCII case-insensitively, or anonymous,
 /// any other value), or a module worker's (`WorkerOptions`' `credentials`,
 /// which may omit them too).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScriptCors {
     /// Same-origin.
     Anonymous,
     UseCredentials,
     /// None at all: a module worker's `credentials: "omit"`.
     Omit,
+}
+
+impl ScriptCors {
+    /// Parses a present HTML `crossorigin` content attribute per HTML §2.6.6
+    /// (CORS settings attribute): ASCII case-insensitive `"use-credentials"`
+    /// with no whitespace trimming maps to [`Self::UseCredentials`]; every
+    /// other value (including `""` and invalid keywords) maps to
+    /// [`Self::Anonymous`].
+    pub fn from_attribute(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("use-credentials") {
+            Self::UseCredentials
+        } else {
+            Self::Anonymous
+        }
+    }
+
+    /// Canonical reflected IDL keyword (`"anonymous"` or `"use-credentials"`).
+    pub fn as_keyword(self) -> &'static str {
+        match self {
+            Self::UseCredentials => "use-credentials",
+            Self::Anonymous | Self::Omit => "anonymous",
+        }
+    }
 }
 
 /// A script the host is to fetch (`Dom::take_script_fetches`): its number,

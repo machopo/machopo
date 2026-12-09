@@ -829,7 +829,7 @@ fn image_fetches(page: &mut Page) -> Vec<String> {
         .dom_mut()
         .take_image_fetches()
         .into_iter()
-        .map(|fetch| fetch.url)
+        .map(|fetch| fetch.key.url)
         .collect()
 }
 

@@ -955,9 +955,8 @@ html/user-activation/user-activation-interface.html
 fetch/api/cors/
 
 # Cross-Origin-Resource-Policy, which the network service checks for a
-# no-cors request at each hop. machopo has no SharedWorker and no service
-# worker (those variants error), and `<img crossorigin>` loads by no-cors
-# (its CORS image loads are blocked as no-cors ones).
+# no-cors request at each hop. machopo has no service worker (those variants
+# error).
 fetch/cross-origin-resource-policy/
 
 # Opaque response blocking, as Chromium's ORB v0.1 (the network service
@@ -976,8 +975,8 @@ fetch/corb/
 # those files of `fetch/metadata/` that don't depend on `window.open`,
 # `document.open()`, SVG `<image>`, `<video>`/`<audio>`/`<form>`/`@font-face`/
 # `<link rel=preload>`, or `css-images`'s upstream timeout bug. The `.any.js`
-# files' SharedWorker and service worker variants error, `Sec-Fetch-Storage-Access`
-# isn't implemented, and `<img crossorigin>` loads by `no-cors`.
+# files' service worker variants error, and `Sec-Fetch-Storage-Access` isn't
+# implemented.
 fetch/metadata/fetch.https.sub.any.js
 fetch/metadata/fetch-preflight.https.sub.any.js
 fetch/metadata/trailing-dot.https.sub.any.js

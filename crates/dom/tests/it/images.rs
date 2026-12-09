@@ -67,7 +67,7 @@ fn shows<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<u32> {
 fn fetched_urls(dom: &Dom) -> Vec<String> {
     dom.take_image_fetches()
         .into_iter()
-        .map(|fetch| fetch.url)
+        .map(|fetch| fetch.key.url)
         .collect()
 }
 
@@ -116,16 +116,22 @@ fn a_request_waits_for_its_fetch_and_delays_the_load_event() {
         assert!(tasks(cx, document).is_empty());
     });
     // Its document's, which asked, the element asking.
-    let (id, asker) = dom.read(|cx| {
+    let (id, asker, origin) = dom.read(|cx| {
+        let doc = document.get(cx.gc);
         (
-            cx.node_id(document.get(cx.gc)),
+            cx.node_id(doc),
             cx.node_id(element.get(cx.gc)),
+            cx.image_origin_key(doc),
         )
     });
     assert_eq!(
         dom.take_image_fetches(),
         [dom::ImageFetch {
-            url: "https://example.test/a.png".to_owned(),
+            key: dom::ImageCacheKey {
+                url: "https://example.test/a.png".to_owned(),
+                cors: None,
+                origin,
+            },
             document: id,
             initiator: dom::LoadInitiator::Element(asker),
             referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
@@ -213,17 +219,20 @@ fn an_image_leaves_the_list_with_the_documents_that_used_it() {
         assert_eq!(shows(cx, taken), Some(3), "from the list");
         let url = "https://example.test/a.png";
         cx.release_document_images(first);
-        assert!(cx.cached_image(url).is_some(), "the second uses it");
+        assert!(
+            cx.cached_image_for(second, url, None).is_some(),
+            "the second uses it"
+        );
         cx.release_document_images(second);
-        assert!(cx.cached_image(url).is_none());
+        assert!(cx.cached_image_for(second, url, None).is_none());
         assert_eq!(shows(cx, element), Some(3), "its request holds it");
         // A background's document uses it too.
         let third = window_document(cx);
         assert!(cx.background_image(url, cx.node_id(third), None).is_none());
         cx.image_fetched(url, Some(image(3)), true);
-        assert!(cx.cached_image(url).is_some());
+        assert!(cx.cached_image_for(third, url, None).is_some());
         cx.release_document_images(third);
-        assert!(cx.cached_image(url).is_none());
+        assert!(cx.cached_image_for(third, url, None).is_none());
         // Released while it loads.
         let fourth = window_document(cx);
         let waiting = img(cx, fourth, "b.png");
@@ -231,7 +240,10 @@ fn an_image_leaves_the_list_with_the_documents_that_used_it() {
         cx.release_document_images(fourth);
         cx.image_fetched("https://example.test/b.png", Some(image(5)), true);
         assert_eq!(shows(cx, waiting), Some(5));
-        assert!(cx.cached_image("https://example.test/b.png").is_none());
+        assert!(
+            cx.cached_image_for(fourth, "https://example.test/b.png", None)
+                .is_none()
+        );
     });
 }
 
@@ -1057,4 +1069,366 @@ fn referrerpolicy_relevant_mutations_compare_canonical_state() {
     let fetches = dom.take_image_fetches();
     assert_eq!(fetches.len(), 1);
     assert_eq!(fetches[0].referrer_policy, dom::ReferrerPolicy::Origin);
+}
+
+#[test]
+fn script_cors_from_attribute_and_as_keyword() {
+    for value in [
+        "",
+        "anonymous",
+        "ANONYMOUS",
+        "bogus",
+        // HTML's CORS settings attribute does not strip ASCII whitespace.
+        " use-credentials",
+        "use-credentials ",
+        "\tuse-credentials",
+    ] {
+        let parsed = dom::ScriptCors::from_attribute(value);
+        assert_eq!(parsed, dom::ScriptCors::Anonymous, "{value:?}");
+        assert_eq!(parsed.as_keyword(), "anonymous");
+    }
+    for value in ["use-credentials", "USE-CREDENTIALS", "Use-Credentials"] {
+        let parsed = dom::ScriptCors::from_attribute(value);
+        assert_eq!(parsed, dom::ScriptCors::UseCredentials, "{value:?}");
+        assert_eq!(parsed.as_keyword(), "use-credentials");
+    }
+}
+
+#[test]
+fn crossorigin_relevant_mutations_compare_canonical_state() {
+    let mut dom = crate::run::dom();
+    let element = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let element = img(cx, document, "a.png");
+        run_updates(cx);
+        cx.root(element)
+    });
+    let initial = dom.take_image_fetches();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].key.cors, None);
+    dom.mutate(|cx| cx.image_fetched_for(&initial[0].key, None, true));
+
+    let mut mutate_attr = |value: Option<&str>| -> Option<Option<dom::ScriptCors>> {
+        let queued = dom.mutate(|cx| {
+            let el = element.get(cx.gc);
+            match value {
+                Some(v) => cx.set_attribute(el, "crossorigin", v),
+                None => {
+                    cx.remove_attribute(el, "crossorigin");
+                }
+            }
+            let queued = cx.image_update_queued(el);
+            if queued {
+                run_updates(cx);
+            }
+            queued
+        });
+        if !queued {
+            assert!(dom.take_image_fetches().is_empty());
+            return None;
+        }
+        let fetches = dom.take_image_fetches();
+        assert_eq!(fetches.len(), 1);
+        let cors = fetches[0].key.cors;
+        dom.mutate(|cx| cx.image_fetched_for(&fetches[0].key, None, true));
+        Some(cors)
+    };
+
+    // Absent -> empty switches from No CORS to Anonymous.
+    assert_eq!(
+        mutate_attr(Some("")),
+        Some(Some(dom::ScriptCors::Anonymous))
+    );
+    // Changes inside the Anonymous state do not restart "update the image data".
+    assert_eq!(mutate_attr(Some("anonymous")), None);
+    assert_eq!(mutate_attr(Some("ANONYMOUS")), None);
+    assert_eq!(mutate_attr(Some("invalid")), None);
+    assert_eq!(mutate_attr(Some(" use-credentials ")), None);
+    // Anonymous -> UseCredentials restarts with UseCredentials.
+    assert_eq!(
+        mutate_attr(Some("use-credentials")),
+        Some(Some(dom::ScriptCors::UseCredentials))
+    );
+    // Case-only changes inside UseCredentials stay in the same state.
+    assert_eq!(mutate_attr(Some("USE-CREDENTIALS")), None);
+    assert_eq!(mutate_attr(Some("Use-Credentials")), None);
+    // UseCredentials -> Anonymous (explicit or empty) restarts.
+    assert_eq!(
+        mutate_attr(Some("anonymous")),
+        Some(Some(dom::ScriptCors::Anonymous))
+    );
+    assert_eq!(
+        mutate_attr(Some("use-credentials")),
+        Some(Some(dom::ScriptCors::UseCredentials))
+    );
+    assert_eq!(
+        mutate_attr(Some("")),
+        Some(Some(dom::ScriptCors::Anonymous))
+    );
+    // Removing the attribute switches back to No CORS.
+    assert_eq!(mutate_attr(None), Some(None));
+    // Removing an already-absent attribute is a no-op.
+    assert_eq!(mutate_attr(None), None);
+}
+
+#[test]
+fn image_cache_key_isolates_cors_modes_and_origins() {
+    let mut dom = crate::run::dom();
+    fn origin_clean_of<'gc>(cx: &Cx<'_, 'gc>, el: NodeRef<'gc>) -> bool {
+        match cx.image_for_canvas(el) {
+            dom::ImageForCanvas::Image { origin_clean, .. } => origin_clean,
+            _ => panic!("expected loaded raster image"),
+        }
+    }
+    fn doc_at<'gc>(cx: &Cx<'_, 'gc>, url: &str) -> NodeRef<'gc> {
+        let doc = cx.create_document(true);
+        cx.create_window(doc);
+        cx.set_document_url(doc, url);
+        doc
+    }
+
+    // 1. Same document, same URL under No CORS / Anonymous / UseCredentials:
+    //    3 distinct keys; concurrent responses settle independently with
+    //    their own `origin_clean` flags, and survive `release_document_images`.
+    let (doc_a, no_cors, anon, creds) = dom.mutate(|cx| {
+        let doc = doc_at(cx, "https://a.example.test/page1");
+        let no_cors = img(cx, doc, "https://cdn.example.test/pic.png");
+        let anon = cx.create_element(doc, QualName::html("img"));
+        cx.set_attribute(anon, "crossorigin", "");
+        cx.set_attribute(anon, "src", "https://cdn.example.test/pic.png");
+        let creds = cx.create_element(doc, QualName::html("img"));
+        cx.set_attribute(creds, "crossorigin", "use-credentials");
+        cx.set_attribute(creds, "src", "https://cdn.example.test/pic.png");
+        run_updates(cx);
+        (
+            cx.root(doc),
+            cx.root(no_cors),
+            cx.root(anon),
+            cx.root(creds),
+        )
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 3);
+    assert_eq!(fetches[0].key.cors, None);
+    assert_eq!(fetches[1].key.cors, Some(dom::ScriptCors::Anonymous));
+    assert_eq!(fetches[2].key.cors, Some(dom::ScriptCors::UseCredentials));
+    assert_eq!(fetches[0].key.origin, fetches[1].key.origin);
+    assert_eq!(fetches[1].key.origin, fetches[2].key.origin);
+
+    // Settle `anonymous` first (clean), then `no-cors` (tainted), then `creds` (clean).
+    dom.mutate(|cx| {
+        cx.image_fetched_for(&fetches[1].key, Some(image(2)), true);
+        assert_eq!(shows(cx, anon.get(cx.gc)), Some(2));
+        assert_eq!(shows(cx, no_cors.get(cx.gc)), None);
+        assert_eq!(shows(cx, creds.get(cx.gc)), None);
+
+        cx.image_fetched_for(&fetches[0].key, Some(image(1)), false);
+        cx.image_fetched_for(&fetches[2].key, Some(image(3)), true);
+
+        assert_eq!(shows(cx, no_cors.get(cx.gc)), Some(1));
+        assert_eq!(shows(cx, anon.get(cx.gc)), Some(2));
+        assert_eq!(shows(cx, creds.get(cx.gc)), Some(3));
+        assert!(!origin_clean_of(cx, no_cors.get(cx.gc)));
+        assert!(origin_clean_of(cx, anon.get(cx.gc)));
+        assert!(origin_clean_of(cx, creds.get(cx.gc)));
+    });
+
+    // 2. Same-origin document hits the cache synchronously and preserves `origin_clean`.
+    dom.mutate(|cx| {
+        let same = doc_at(cx, "https://a.example.test/page2");
+        let same_no_cors = img(cx, same, "https://cdn.example.test/pic.png");
+        let same_anon = cx.create_element(same, QualName::html("img"));
+        cx.set_attribute(same_anon, "crossorigin", "anonymous");
+        cx.set_attribute(same_anon, "src", "https://cdn.example.test/pic.png");
+        assert_eq!(shows(cx, same_no_cors), Some(1));
+        assert_eq!(shows(cx, same_anon), Some(2));
+        assert!(!origin_clean_of(cx, same_no_cors));
+        assert!(origin_clean_of(cx, same_anon));
+        run_updates(cx);
+    });
+    assert!(dom.take_image_fetches().is_empty());
+
+    // 3. Cross-origin (even same-site) tuple document sharing the DOM must NOT
+    //    reuse `a`'s `no-cors` entry or its `origin_clean`.
+    let other_img = dom.mutate(|cx| {
+        let doc_cdn = doc_at(cx, "https://cdn.example.test/frame");
+        let clean = img(cx, doc_cdn, "https://cdn.example.test/pic.png");
+        assert_eq!(shows(cx, clean), None, "must not hit a.example.test entry");
+        run_updates(cx);
+        cx.root(clean)
+    });
+    let cdn_fetches = dom.take_image_fetches();
+    assert_eq!(cdn_fetches.len(), 1);
+    assert_ne!(cdn_fetches[0].key.origin, fetches[0].key.origin);
+    dom.mutate(|cx| {
+        cx.image_fetched_for(&cdn_fetches[0].key, Some(image(9)), true);
+        assert_eq!(shows(cx, other_img.get(cx.gc)), Some(9));
+        assert!(origin_clean_of(cx, other_img.get(cx.gc)));
+        // `a`'s no-cors element stays tainted.
+        assert!(!origin_clean_of(cx, no_cors.get(cx.gc)));
+    });
+
+    // 4. `origin_clean` lives on the request and survives `release_document_images`.
+    dom.mutate(|cx| {
+        cx.release_document_images(doc_a.get(cx.gc));
+        assert!(!origin_clean_of(cx, no_cors.get(cx.gc)));
+        assert!(origin_clean_of(cx, anon.get(cx.gc)));
+        assert!(origin_clean_of(cx, creds.get(cx.gc)));
+    });
+}
+
+#[test]
+fn opaque_origin_image_cache_keys_are_stable_and_isolated() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let tuple_parent = cx.create_document(true);
+        cx.create_window(tuple_parent);
+        cx.commit_document_origin(tuple_parent, Some("https://a.example.test/"), false, None);
+        let parent_img = img(cx, tuple_parent, "https://a.example.test/p.png");
+        run_updates(cx);
+        let key = cx.image_cache_key(tuple_parent, "https://a.example.test/p.png".into(), None);
+        cx.image_fetched_for(&key, Some(image(4)), true);
+        assert_eq!(shows(cx, parent_img), Some(4));
+
+        // Sandboxed child of tuple parent gets its own opaque `Document` key.
+        let sandboxed_a = cx.create_document(true);
+        cx.create_window(sandboxed_a);
+        cx.commit_document_origin(
+            sandboxed_a,
+            Some("https://a.example.test/"),
+            true,
+            Some(tuple_parent),
+        );
+        assert_eq!(
+            cx.image_origin_key(sandboxed_a),
+            cx.image_origin_key(sandboxed_a),
+            "opaque key must be stable across calls"
+        );
+        assert_ne!(
+            cx.image_origin_key(sandboxed_a),
+            cx.image_origin_key(tuple_parent)
+        );
+        let first = img(cx, sandboxed_a, "https://a.example.test/p.png");
+        assert_eq!(
+            shows(cx, first),
+            None,
+            "sandboxed child does not hit parent"
+        );
+        run_updates(cx);
+        let key_a = cx.image_cache_key(sandboxed_a, "https://a.example.test/p.png".into(), None);
+        cx.image_fetched_for(&key_a, Some(image(7)), false);
+        assert_eq!(shows(cx, first), Some(7));
+
+        // Same opaque document hits its own cache synchronously.
+        let second = img(cx, sandboxed_a, "https://a.example.test/p.png");
+        assert_eq!(shows(cx, second), Some(7));
+
+        // Non-sandboxed `about:blank` child inherits `sandboxed_a`'s canonical origin.
+        let inherited = cx.create_document(true);
+        cx.create_window(inherited);
+        cx.commit_document_origin(inherited, Some("about:blank"), false, Some(sandboxed_a));
+        assert_eq!(
+            cx.image_origin_key(inherited),
+            cx.image_origin_key(sandboxed_a)
+        );
+        let child_hit = img(cx, inherited, "https://a.example.test/p.png");
+        assert_eq!(shows(cx, child_hit), Some(7));
+
+        // Distinct opaque document does NOT share `sandboxed_a`'s cache.
+        let sandboxed_b = cx.create_document(true);
+        cx.create_window(sandboxed_b);
+        cx.commit_document_origin(sandboxed_b, Some("https://a.example.test/"), true, None);
+        assert_ne!(
+            cx.image_origin_key(sandboxed_b),
+            cx.image_origin_key(sandboxed_a)
+        );
+        let isolated = img(cx, sandboxed_b, "https://a.example.test/p.png");
+        assert_eq!(shows(cx, isolated), None);
+    });
+}
+
+#[test]
+fn lazy_image_respects_crossorigin_cache_and_resets_resuming_on_mutation() {
+    let mut dom = crate::run::dom();
+    let element = dom.mutate(|cx| {
+        let document = window_document(cx);
+        // Populate `no-cors` cache entry for `lazy.png`.
+        let eager = img(cx, document, "lazy.png");
+        run_updates(cx);
+        cx.image_fetched("https://example.test/lazy.png", Some(image(5)), false);
+        assert_eq!(shows(cx, eager), Some(5));
+
+        // A lazy `<img>` with `crossorigin="anonymous"` must NOT hit the `no-cors` cache.
+        let lazy = cx.create_element(document, QualName::html("img"));
+        cx.set_attribute(lazy, "loading", "lazy");
+        cx.set_attribute(lazy, "crossorigin", "anonymous");
+        cx.set_attribute(lazy, "src", "lazy.png");
+        run_updates(cx);
+        assert_eq!(shows(cx, lazy), None);
+        assert!(cx.image_waits_for_lazy_load(lazy));
+        cx.root(lazy)
+    });
+    assert_eq!(fetched_urls(&dom), ["https://example.test/lazy.png"]);
+
+    // Queue a lazy resumption, then mutate `crossorigin` before the microtask runs:
+    // the fresh update resets `resuming`, keeping the new request lazy until resumed again.
+    dom.mutate(|cx| {
+        let lazy = element.get(cx.gc);
+        cx.resume_lazy_image(lazy);
+        cx.set_attribute(lazy, "crossorigin", "use-credentials");
+        run_updates(cx);
+        assert!(cx.image_waits_for_lazy_load(lazy));
+    });
+    assert!(dom.take_image_fetches().is_empty());
+
+    // Resuming now fetches under `use-credentials`.
+    dom.mutate(|cx| {
+        let lazy = element.get(cx.gc);
+        cx.resume_lazy_image(lazy);
+        run_updates(cx);
+        assert!(!cx.image_waits_for_lazy_load(lazy));
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].key.url, "https://example.test/lazy.png");
+    assert_eq!(fetches[0].key.cors, Some(dom::ScriptCors::UseCredentials));
+}
+
+#[test]
+fn stale_inflight_response_with_different_cors_or_origin_does_not_settle_request() {
+    let mut dom = crate::run::dom();
+    let element = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let el = img(cx, document, "race.png");
+        run_updates(cx);
+        // Switch CORS mode while the `no-cors` fetch is still in flight.
+        cx.set_attribute(el, "crossorigin", "anonymous");
+        run_updates(cx);
+        cx.root(el)
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 2);
+    assert_eq!(fetches[0].key.cors, None);
+    assert_eq!(fetches[1].key.cors, Some(dom::ScriptCors::Anonymous));
+
+    dom.mutate(|cx| {
+        let el = element.get(cx.gc);
+        // Late `no-cors` response must be ignored by the element's `anonymous` request.
+        cx.image_fetched_for(&fetches[0].key, Some(image(1)), false);
+        assert_eq!(shows(cx, el), None);
+        assert_eq!(
+            cx.image_request(el).map(|(s, _)| s),
+            Some(ImageRequestState::Unavailable)
+        );
+        // Matching `anonymous` response settles it as origin-clean.
+        cx.image_fetched_for(&fetches[1].key, Some(image(2)), true);
+        assert_eq!(shows(cx, el), Some(2));
+        assert!(matches!(
+            cx.image_for_canvas(el),
+            dom::ImageForCanvas::Image {
+                origin_clean: true,
+                ..
+            }
+        ));
+    });
 }

@@ -1,0 +1,148 @@
+# Mutation testing spec for RFC 0179 Stage 1 (`<img crossorigin>`).
+test = ["cargo", "test", "-q", "-p", "dom", "--test", "it", "images::"]
+timeout = 300
+
+[[mutant]]
+name = "script_cors_from_attribute_always_anonymous"
+file = "crates/dom/src/script.rs"
+from = '''    pub fn from_attribute(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("use-credentials") {
+            Self::UseCredentials
+        } else {
+            Self::Anonymous
+        }
+    }'''
+to = '''    pub fn from_attribute(value: &str) -> Self {
+        let _ = value;
+        Self::Anonymous
+    }'''
+
+[[mutant]]
+name = "script_cors_from_attribute_trims_whitespace"
+file = "crates/dom/src/script.rs"
+from = '''        if value.eq_ignore_ascii_case("use-credentials") {'''
+to = '''        if value.trim().eq_ignore_ascii_case("use-credentials") {'''
+
+[[mutant]]
+name = "script_cors_from_attribute_case_sensitive"
+file = "crates/dom/src/script.rs"
+from = '''        if value.eq_ignore_ascii_case("use-credentials") {'''
+to = '''        if value == "use-credentials" {'''
+
+[[mutant]]
+name = "crossorigin_relevant_mutation_always_updates"
+file = "crates/dom/src/image.rs"
+from = '''            } else if local == names::local::CROSSORIGIN
+                && old.map(ScriptCors::from_attribute) == new.map(ScriptCors::from_attribute)
+            {
+                return;
+            }'''
+to = '''            } else if local == names::local::CROSSORIGIN {
+                let _ = (old, new);
+            }'''
+
+[[mutant]]
+name = "crossorigin_relevant_mutation_raw_string_compare"
+file = "crates/dom/src/image.rs"
+from = '''            } else if local == names::local::CROSSORIGIN
+                && old.map(ScriptCors::from_attribute) == new.map(ScriptCors::from_attribute)'''
+to = '''            } else if local == names::local::CROSSORIGIN && old == new'''
+
+[[mutant]]
+name = "image_cache_key_ignores_cors"
+file = "crates/dom/src/image.rs"
+from = '''        ImageCacheKey {
+            url,
+            cors,
+            origin: self.image_origin_key(document),
+        }'''
+to = '''        let _ = cors;
+        ImageCacheKey {
+            url,
+            cors: None,
+            origin: self.image_origin_key(document),
+        }'''
+
+[[mutant]]
+name = "image_cache_key_ignores_origin"
+file = "crates/dom/src/image.rs"
+from = '''        ImageCacheKey {
+            url,
+            cors,
+            origin: self.image_origin_key(document),
+        }'''
+to = '''        let _ = document;
+        ImageCacheKey {
+            url,
+            cors,
+            origin: ImageOriginKey::Tuple(url::Origin::Tuple(
+                "https".to_owned(),
+                url::Host::Domain("shared.test".to_owned()),
+                443,
+            )),
+        }'''
+
+[[mutant]]
+name = "opaque_origin_ignores_origin_document"
+file = "crates/dom/src/image.rs"
+from = '''                ImageOriginKey::Document(self.node_id(self.origin_document(document)))'''
+to = '''                ImageOriginKey::Document(self.node_id(document))'''
+
+[[mutant]]
+name = "image_request_matches_key_ignores_cors"
+file = "crates/dom/src/image.rs"
+from = '''        self.url == key.url && self.cors == key.cors && self.origin.as_ref() == Some(&key.origin)'''
+to = '''        self.url == key.url && self.origin.as_ref() == Some(&key.origin)'''
+
+[[mutant]]
+name = "update_image_data_keeps_stale_resuming"
+file = "crates/dom/src/image.rs"
+from = '''        loader.reacting.set(false);
+        loader.resuming.set(false);'''
+to = '''        loader.reacting.set(false);'''
+
+[[mutant]]
+name = "image_for_canvas_always_origin_clean"
+file = "crates/dom/src/image.rs"
+from = '''                    Ok((data.clone(), *size, current.density, current.origin_clean))'''
+to = '''                    Ok((data.clone(), *size, current.density, true))'''
+
+[[mutant]]
+name = "select_among_ignores_image_cors"
+file = "crates/dom_api/src/image.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "images::"]
+from = '''    let document = cx.document_of(element);
+    let cors = cx.image_cors(element);'''
+to = '''    let document = cx.document_of(element);
+    let cors = None;'''
+
+[[mutant]]
+name = "start_image_fetch_stays_no_cors"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "images::img_crossorigin_cors_headers_and_canvas_taint"]
+from = '''        // By CORS when `crossorigin` is set, making allowed responses
+        // origin-clean and disallowed ones network errors.
+        if let Some(cors) = cors {
+            request.mode = RequestMode::Cors;
+            request.credentials = crate::loader::script_credentials(cors);
+        }'''
+to = '''        // By CORS when `crossorigin` is set, making allowed responses
+        // origin-clean and disallowed ones network errors.
+        let _ = cors;'''
+
+[[mutant]]
+name = "start_image_fetch_ignores_script_credentials"
+file = "crates/renderer/src/render_thread/documents.rs"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "images::img_crossorigin_cors_headers_and_canvas_taint"]
+from = '''        // By CORS when `crossorigin` is set, making allowed responses
+        // origin-clean and disallowed ones network errors.
+        if let Some(cors) = cors {
+            request.mode = RequestMode::Cors;
+            request.credentials = crate::loader::script_credentials(cors);
+        }'''
+to = '''        // By CORS when `crossorigin` is set, making allowed responses
+        // origin-clean and disallowed ones network errors.
+        if cors.is_some() {
+            request.mode = RequestMode::Cors;
+            request.credentials = crate::loader::script_credentials(dom::ScriptCors::Anonymous);
+        }'''

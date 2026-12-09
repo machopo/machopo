@@ -130,13 +130,7 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
         cx.queue_element_task(script, names::event::ERROR);
         return Prepared::Nothing;
     };
-    let cors = attr(names::local::CROSSORIGIN).map(|value| {
-        if value.eq_ignore_ascii_case("use-credentials") {
-            ScriptCors::UseCredentials
-        } else {
-            ScriptCors::Anonymous
-        }
-    });
+    let cors = attr(names::local::CROSSORIGIN).map(|value| ScriptCors::from_attribute(&value));
     let referrer_policy = crate::image::element_referrer_policy(cx, script)
         .or_fallback(cx.document_referrer_policy(document))
         .effective();
@@ -213,13 +207,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     }
     // HTML's "module script credentials mode", and a classic script's
     // CORS settings.
-    let cors = attr(names::local::CROSSORIGIN).map(|value| {
-        if value.eq_ignore_ascii_case("use-credentials") {
-            ScriptCors::UseCredentials
-        } else {
-            ScriptCors::Anonymous
-        }
-    });
+    let cors = attr(names::local::CROSSORIGIN).map(|value| ScriptCors::from_attribute(&value));
     let Some(src) = src else {
         if !module {
             return Prepared::Inline {
@@ -295,10 +283,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
 pub fn uses_credentials<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> bool {
     cx.attribute_value_by_id(script, names::local::CROSSORIGIN)
         .is_some_and(|value| {
-            value
-                .borrow()
-                .to_str()
-                .eq_ignore_ascii_case("use-credentials")
+            ScriptCors::from_attribute(&value.borrow().to_str()) == ScriptCors::UseCredentials
         })
 }
 

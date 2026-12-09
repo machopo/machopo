@@ -1516,19 +1516,23 @@ impl FrameView {
         }
         if std::mem::take(&mut self.images_came) {
             let Self {
+                document,
                 awaited_backgrounds,
                 background_images,
                 paint_controller,
                 ..
             } = self;
+            let document = document.get(cx.gc);
             let mut showing = Vec::new();
-            awaited_backgrounds.retain(|url, elements| match cx.cached_image(url) {
-                Some(image) => {
-                    background_images.insert(url.clone(), image);
-                    showing.append(elements);
-                    false
+            awaited_backgrounds.retain(|url, elements| {
+                match cx.cached_image_for(document, url, None) {
+                    Some(image) => {
+                        background_images.insert(url.clone(), image);
+                        showing.append(elements);
+                        false
+                    }
+                    None => true,
                 }
-                None => true,
             });
             if !showing.is_empty() {
                 paint_controller.invalidate(showing);
@@ -3863,7 +3867,7 @@ mod tests {
             page.dom
                 .take_image_fetches()
                 .into_iter()
-                .map(|fetch| fetch.url)
+                .map(|fetch| fetch.key.url)
                 .collect::<Vec<_>>(),
             ["https://example.test/a.png"]
         );
@@ -3939,7 +3943,7 @@ mod tests {
             page.dom
                 .take_image_fetches()
                 .into_iter()
-                .map(|fetch| fetch.url)
+                .map(|fetch| fetch.key.url)
                 .collect::<Vec<_>>(),
             ["https://example.test/a.svg"]
         );

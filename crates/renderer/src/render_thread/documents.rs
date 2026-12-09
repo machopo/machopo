@@ -4102,7 +4102,7 @@ impl ActiveRoot<'_> {
     }
 
     /// An image the DOM's list of available images fetched.
-    fn image_loaded(&mut self, url: &str, result: &LoadResult) -> bool {
+    fn image_loaded(&mut self, key: &dom::ImageCacheKey, result: &LoadResult) -> bool {
         if self.engine.is_none() {
             return true;
         }
@@ -4131,7 +4131,7 @@ impl ActiveRoot<'_> {
         let decoded = image.is_some();
         engine
             .dom_mut()
-            .mutate(|cx| cx.image_fetched(url, image, origin_clean));
+            .mutate(|cx| cx.image_fetched_for(key, image, origin_clean));
         if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
             frame.view.images_changed();
         }
@@ -4243,13 +4243,13 @@ impl ActiveRoot<'_> {
             .engine
             .as_mut()
             .and_then(|engine| engine.dom_mut().take_sent_image(request_id));
-        if let Some(dom::SentImage { url, document }) = image {
-            if !self.image_loaded(&url, result) {
+        if let Some(dom::SentImage { key, document }) = image {
+            if !self.image_loaded(&key, result) {
                 let frame = self
                     .frame_of_document(document)
                     .or_else(|| self.root.render_frames.top());
                 if let Some(frame) = frame {
-                    self.note_failed(frame, failed_url(result, Some(&url)));
+                    self.note_failed(frame, failed_url(result, Some(&key.url)));
                 }
             }
             return true;
@@ -5431,6 +5431,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         _: FrameId,
         document: dom::NodeId,
         url: &str,
+        cors: Option<dom::ScriptCors>,
         request_origin: Option<&str>,
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
@@ -5450,6 +5451,12 @@ impl dom_api::LoadSink for RendererLoadSink {
         request.initiator = Some(request_origin.to_owned());
         request.referrer = origin.referrer.clone();
         request.referrer_policy = origin.referrer_policy;
+        // By CORS when `crossorigin` is set, making allowed responses
+        // origin-clean and disallowed ones network errors.
+        if let Some(cors) = cors {
+            request.mode = RequestMode::Cors;
+            request.credentials = crate::loader::script_credentials(cors);
+        }
         let request_id = crate::loader::next_request_id();
         self.send(request_id, document, request, origin);
         Some(request_id)

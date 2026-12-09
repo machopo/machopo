@@ -3311,7 +3311,7 @@ impl ActiveRoot<'_> {
             let dom = self.engine.as_mut()?.dom_mut();
             dom.sent_fetch(request_id)
                 .map(|sent| sent.url)
-                .or_else(|| dom.sent_image(request_id).map(|sent| sent.url))
+                .or_else(|| dom.sent_image(request_id).map(|sent| sent.key.url))
                 .or_else(|| dom.sent_script(request_id).map(|sent| sent.url))
                 .or_else(|| dom.sent_sheet(request_id).map(|sent| sent.url))
         });

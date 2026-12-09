@@ -58,7 +58,7 @@ fn update(dom: &mut TestDom) -> Vec<String> {
     dom.dom()
         .take_image_fetches()
         .into_iter()
-        .map(|fetch| fetch.url)
+        .map(|fetch| fetch.key.url)
         .collect()
 }
 
@@ -395,4 +395,45 @@ fn a_frame_never_laid_out_is_laid_out_first() {
     );
     add(&mut dom, &picture, "img", &[("src", "empty.png")]);
     assert_eq!(update(&mut dom), ["https://example.test/wide.png"]);
+}
+
+/// Responsive `srcset` selection's cached-image preference checks the cache
+/// with the `<img>`'s own CORS mode, not `no-cors`.
+#[test]
+fn srcset_cached_candidate_respects_crossorigin() {
+    let (mut dom, body) = window(800.0, 1.0);
+    // Warm `hi.png` under `no-cors`.
+    let _warm = add(&mut dom, &body, "img", &[("src", "hi.png")]);
+    assert_eq!(update(&mut dom), ["https://example.test/hi.png"]);
+    fetched(&mut dom, "https://example.test/hi.png", 20);
+
+    // At DPR 1.0, a `no-cors` `<img>` prefers already-cached 2x `hi.png`.
+    let no_cors = add(
+        &mut dom,
+        &body,
+        "img",
+        &[("srcset", "lo.png 1x, hi.png 2x")],
+    );
+    assert!(update(&mut dom).is_empty());
+    assert_eq!(
+        requested(&dom, &no_cors).as_deref(),
+        Some("https://example.test/hi.png")
+    );
+
+    // A `crossorigin="anonymous"` `<img>` must NOT treat the `no-cors` entry as
+    // cached, so at DPR 1.0 it selects `lo.png`.
+    let cors = add(
+        &mut dom,
+        &body,
+        "img",
+        &[
+            ("crossorigin", "anonymous"),
+            ("srcset", "lo.png 1x, hi.png 2x"),
+        ],
+    );
+    assert_eq!(update(&mut dom), ["https://example.test/lo.png"]);
+    assert_eq!(
+        requested(&dom, &cors).as_deref(),
+        Some("https://example.test/lo.png")
+    );
 }

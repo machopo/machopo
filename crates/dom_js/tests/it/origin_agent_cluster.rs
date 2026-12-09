@@ -26,6 +26,7 @@ impl LoadSink for NullLoadSink {
         _: FrameId,
         _: NodeId,
         _: &str,
+        _: Option<dom::ScriptCors>,
         _: Option<&str>,
         _: &FetchOrigin,
     ) -> Option<u64> {

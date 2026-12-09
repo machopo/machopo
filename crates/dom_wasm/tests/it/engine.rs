@@ -1386,6 +1386,7 @@ impl dom_api::LoadSink for AskedSink {
         frame: dom_api::FrameId,
         _: dom::NodeId,
         url: &str,
+        _: Option<dom::ScriptCors>,
         _: Option<&str>,
         _: &dom_api::FetchOrigin,
     ) -> Option<u64> {

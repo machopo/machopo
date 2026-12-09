@@ -29,7 +29,30 @@ use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, HeapVector, Member, Persistent};
 
-use crate::{Cx, Dom, NodeId, NodeRef, QualifiedName, names, sites};
+use crate::{Cx, Dom, NodeId, NodeRef, QualifiedName, ScriptCors, names, sites};
+
+/// The origin component of [`ImageCacheKey`]: tuple origins share entries
+/// across same-origin documents in the same `Dom`, while opaque origins and
+/// URL-less documents are keyed by their canonical `origin_document`'s
+/// `NodeId` so repeated lookups in the same document (or an `about:blank` /
+/// `about:srcdoc` child inheriting its `SecurityOrigin`) match without
+/// colliding across distinct opaque documents.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImageOriginKey {
+    Tuple(url::Origin),
+    Document(NodeId),
+}
+
+/// Key for the shared list of available images (HTML §4.8.4.3, extended with
+/// `origin` for `no-cors` as well because one `ImageCache` serves every
+/// document in a `Dom`, preventing cross-origin taint bypass between same-site
+/// iframes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageCacheKey {
+    pub url: String,
+    pub cors: Option<ScriptCors>,
+    pub origin: ImageOriginKey,
+}
 
 /// An image request's state (HTML's; Blink has no partially available
 /// state for a still image either).
@@ -76,6 +99,9 @@ impl Image {
 struct ImageRequest {
     state: ImageRequestState,
     url: String,
+    cors: Option<ScriptCors>,
+    origin: Option<ImageOriginKey>,
+    origin_clean: bool,
     image: Option<Image>,
     density: f64,
     decodes: Vec<u64>,
@@ -86,20 +112,41 @@ struct ImageRequest {
 
 impl Default for ImageRequest {
     fn default() -> Self {
-        Self::new(ImageRequestState::default(), String::new(), None)
+        Self::new(
+            ImageRequestState::default(),
+            String::new(),
+            None,
+            None,
+            true,
+            None,
+        )
     }
 }
 
 impl ImageRequest {
-    fn new(state: ImageRequestState, url: String, image: Option<Image>) -> Self {
+    fn new(
+        state: ImageRequestState,
+        url: String,
+        cors: Option<ScriptCors>,
+        origin: Option<ImageOriginKey>,
+        origin_clean: bool,
+        image: Option<Image>,
+    ) -> Self {
         Self {
             state,
             url,
+            cors,
+            origin,
+            origin_clean,
             image,
             density: 1.0,
             decodes: Vec::new(),
             deferred: false,
         }
+    }
+
+    fn matches_key(&self, key: &ImageCacheKey) -> bool {
+        self.url == key.url && self.cors == key.cors && self.origin.as_ref() == Some(&key.origin)
     }
 
     /// Its image's natural size over its density, rounded: what layout
@@ -202,27 +249,24 @@ pub struct ResponsiveImage {
 /// it through `&Cx`, borrowed within one step, only on an image's path.
 #[derive(Default)]
 pub(crate) struct ImageCache {
-    entries: HashMap<String, CacheEntry>,
-    /// The documents that use each URL's image (an `<img>`'s request that
+    entries: HashMap<ImageCacheKey, CacheEntry>,
+    /// The documents that use each image entry (an `<img>`'s request that
     /// fetched it or took it from the list, a background), by id: an
     /// image no document uses leaves the list (Blink's memory cache is
     /// weak, each document's `ResourceFetcher` keeping what it used till
     /// it shuts down; `release_document_images`). A request that holds
-    /// the image keeps it still.
-    users: HashMap<String, Vec<NodeId>>,
+    /// the image keeps it still, along with its own `origin_clean` flag.
+    users: HashMap<ImageCacheKey, Vec<NodeId>>,
     fetches: Vec<ImageFetch>,
-    /// The URLs loading for a background: their documents' load waits for
-    /// them (an element's request delays it by its count instead).
-    backgrounds: std::collections::HashSet<String>,
-    /// The URLs whose image came from another origin without CORS (an
-    /// opaque response): a canvas that draws it isn't origin-clean after.
-    opaque: std::collections::HashSet<String>,
+    /// The image entries loading for a background: their documents' load waits
+    /// for them (an element's request delays it by its count instead).
+    backgrounds: std::collections::HashSet<ImageCacheKey>,
 }
 
 impl ImageCache {
-    /// `document` uses the image at `url` (once).
-    fn use_image(&mut self, url: &str, document: NodeId) {
-        let documents = self.users.entry(url.to_owned()).or_default();
+    /// `document` uses the image at `key` (once).
+    fn use_image(&mut self, key: &ImageCacheKey, document: NodeId) {
+        let documents = self.users.entry(key.clone()).or_default();
         if !documents.contains(&document) {
             documents.push(document);
         }
@@ -232,15 +276,16 @@ impl ImageCache {
 enum CacheEntry {
     /// Fetching: the elements whose requests wait for it, by id.
     Loading(Vec<NodeId>),
-    Loaded(Image),
+    /// Decoded image together with whether it is origin-clean for `key.origin`.
+    Loaded(Image, bool),
 }
 
-/// An image the host is to fetch (`Dom::take_image_fetches`): its URL, the
-/// document that asked first, and who in it asked (an `<img>`, or a
-/// stylesheet for a background).
+/// An image the host is to fetch (`Dom::take_image_fetches`): its cache key
+/// (`url`, `cors`, `origin`), the document that asked first, and who in it
+/// asked (an `<img>`, or a stylesheet for a background).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageFetch {
-    pub url: String,
+    pub key: ImageCacheKey,
     pub document: NodeId,
     pub initiator: crate::LoadInitiator,
     /// Snapshotted referrer policy (`<img>`'s `referrerpolicy` falling back to
@@ -347,6 +392,46 @@ impl Dom {
 }
 
 impl<'gc> Cx<'_, 'gc> {
+    /// Canonical CORS settings attribute state of `element` (`None` = No CORS).
+    pub fn image_cors(&self, element: NodeRef<'gc>) -> Option<ScriptCors> {
+        self.attribute_value_by_id(element, names::local::CROSSORIGIN)
+            .map(|value| ScriptCors::from_attribute(&value.borrow().to_str()))
+    }
+
+    /// Stable [`ImageOriginKey`] for `document` (reusing its `SecurityOrigin`
+    /// tuple or canonical `origin_document` `NodeId` for opaque / URL-less
+    /// documents).
+    pub fn image_origin_key(&self, document: NodeRef<'gc>) -> ImageOriginKey {
+        match self.document_origin(document) {
+            Some(tuple @ url::Origin::Tuple(..)) => ImageOriginKey::Tuple(tuple),
+            Some(url::Origin::Opaque(_)) | None => {
+                ImageOriginKey::Document(self.node_id(self.origin_document(document)))
+            }
+        }
+    }
+
+    fn image_origin_key_by_id(&self, document: NodeId) -> ImageOriginKey {
+        self.node_by_id(document)
+            .map_or(ImageOriginKey::Document(document), |doc| {
+                self.image_origin_key(doc)
+            })
+    }
+
+    /// Builds the [`ImageCacheKey`] for `url` requested by `document` under
+    /// `cors`.
+    pub fn image_cache_key(
+        &self,
+        document: NodeRef<'gc>,
+        url: String,
+        cors: Option<ScriptCors>,
+    ) -> ImageCacheKey {
+        ImageCacheKey {
+            url,
+            cors,
+            origin: self.image_origin_key(document),
+        }
+    }
+
     /// Whether `element` is an HTML `<img>`.
     pub fn is_img(&self, element: NodeRef<'gc>) -> bool {
         self.qualified_name(element) == Some(QualifiedName::html(names::local::IMG))
@@ -377,6 +462,10 @@ impl<'gc> Cx<'_, 'gc> {
                 if state(old) == state(new) {
                     return;
                 }
+            } else if local == names::local::CROSSORIGIN
+                && old.map(ScriptCors::from_attribute) == new.map(ScriptCors::from_attribute)
+            {
+                return;
             }
             self.update_image_data(element);
         } else if matches!(local, names::local::WIDTH | names::local::HEIGHT)
@@ -610,9 +699,15 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(loader) = self.image_loader(element) else {
             return false;
         };
+        let cors = self.image_cors(element);
+        let origin = self.image_origin_key(self.document_of(element));
         let changed = self.with_requests(loader, |requests| {
             let current = &mut requests.current;
-            if current.url != url || requests.pending.is_some() {
+            if current.url != url
+                || current.cors != cors
+                || current.origin.as_ref() != Some(&origin)
+                || requests.pending.is_some()
+            {
                 return None;
             }
             Some(std::mem::replace(&mut current.density, density) != density)
@@ -700,6 +795,7 @@ impl<'gc> Cx<'_, 'gc> {
         let generation = loader.generation.get().wrapping_add(1);
         loader.generation.set(generation);
         loader.reacting.set(false);
+        loader.resuming.set(false);
         loader.lazy_update.set(self.will_lazy_load(element));
         // Those asked since an earlier update reject: the request they
         // were for won't be (Chrome rejects them as the `src` changes).
@@ -708,29 +804,39 @@ impl<'gc> Cx<'_, 'gc> {
         // With `srcset` or `<picture>`, the source is selected in the
         // microtask (HTML's synchronous part is for a `src` alone).
         let responsive = self.image_uses_srcset_or_picture(element);
+        let document = self.document_of(element);
+        let cors = self.image_cors(element);
         let selected = if responsive {
             None
         } else {
-            self.image_source(element).and_then(Result::ok)
+            self.image_source(element)
+                .and_then(Result::ok)
+                .map(|url| self.image_cache_key(document, url, cors))
         };
         let available = selected
             .as_ref()
-            .and_then(|url| self.take_available_image(url, element));
-        if let (Some(url), Some(image)) = (selected.clone(), available) {
+            .and_then(|key| self.take_available_image(key, element));
+        if let (Some(key), Some((image, origin_clean))) = (selected.clone(), available) {
             // An update's microtask queued before is done with.
             loader.microtask_queued.set(false);
             let (rejected, ready) = self.with_requests(loader, |requests| {
                 // The image it has already: its `decode()` promises stand
                 // (Blink keeps its `ImageResourceContent`).
-                let same = requests.current.url == url
+                let same = requests.current.matches_key(&key)
                     && requests.current.state == ImageRequestState::CompletelyAvailable;
                 let mut rejected = requests
                     .pending
                     .take()
                     .map(|pending| pending.decodes)
                     .unwrap_or_default();
-                let request =
-                    ImageRequest::new(ImageRequestState::CompletelyAvailable, url, Some(image));
+                let request = ImageRequest::new(
+                    ImageRequestState::CompletelyAvailable,
+                    key.url,
+                    key.cors,
+                    Some(key.origin),
+                    origin_clean,
+                    Some(image),
+                );
                 if !same {
                     rejected.extend(requests.replace_current(request));
                 }
@@ -760,11 +866,11 @@ impl<'gc> Cx<'_, 'gc> {
         // One the list is loading: waited for at once too (Blink's
         // `ShouldLoadImmediately`: its memory cache has it), the current
         // request this one, its `load` once it comes.
-        if let Some(url) = selected.clone().filter(|url| self.is_image_loading(url)) {
+        if let Some(key) = selected.clone().filter(|key| self.is_image_loading(key)) {
             // (A microtask queued before finds this request waiting.)
             let waiting = self.with_requests(loader, |requests| {
                 let current = &requests.current;
-                current.url == url && current.state == ImageRequestState::Unavailable
+                current.matches_key(&key) && current.state == ImageRequestState::Unavailable
             });
             if !waiting {
                 let rejected = self.with_requests(loader, |requests| {
@@ -775,13 +881,16 @@ impl<'gc> Cx<'_, 'gc> {
                         .unwrap_or_default();
                     rejected.extend(requests.replace_current(ImageRequest::new(
                         ImageRequestState::Unavailable,
-                        url.clone(),
+                        key.url.clone(),
+                        key.cors,
+                        Some(key.origin.clone()),
+                        true,
                         None,
                     )));
                     rejected
                 });
                 self.reject_decodes(element, &rejected);
-                self.wait_for_image(element, url);
+                self.wait_for_image(element, key);
                 self.set_needs_reattach(element);
             }
             self.set_delaying(loader, element, true);
@@ -810,7 +919,9 @@ impl<'gc> Cx<'_, 'gc> {
             let waiting = requests.pending.as_ref().unwrap_or(&requests.current);
             waiting.state == ImageRequestState::Unavailable
                 && !waiting.url.is_empty()
-                && selected.as_ref() == Some(&waiting.url)
+                && selected
+                    .as_ref()
+                    .is_some_and(|key| waiting.matches_key(key))
         });
         if fetching {
             return;
@@ -820,29 +931,34 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Whether the list of available images is loading `url`.
-    fn is_image_loading(&self, url: &str) -> bool {
+    /// Whether the list of available images is loading `key`.
+    fn is_image_loading(&self, key: &ImageCacheKey) -> bool {
         matches!(
-            self.changes.images.borrow().entries.get(url),
+            self.changes.images.borrow().entries.get(key),
             Some(CacheEntry::Loading(_))
         )
     }
 
-    /// The image the list of available images has for `url`, if loaded.
-    fn available_image(&self, url: &str) -> Option<Image> {
-        match self.changes.images.borrow().entries.get(url)? {
-            CacheEntry::Loaded(image) => Some(image.clone()),
+    /// The image and `origin_clean` flag the list of available images has for
+    /// `key`, if loaded.
+    fn available_image(&self, key: &ImageCacheKey) -> Option<(Image, bool)> {
+        match self.changes.images.borrow().entries.get(key)? {
+            CacheEntry::Loaded(image, origin_clean) => Some((image.clone(), *origin_clean)),
             CacheEntry::Loading(_) => None,
         }
     }
 
     /// [`available_image`](Self::available_image), taken for `element`'s
     /// request: its document uses it from now on.
-    fn take_available_image(&self, url: &str, element: NodeRef<'gc>) -> Option<Image> {
-        let image = self.available_image(url)?;
+    fn take_available_image(
+        &self,
+        key: &ImageCacheKey,
+        element: NodeRef<'gc>,
+    ) -> Option<(Image, bool)> {
+        let entry = self.available_image(key)?;
         let document = self.node_id(self.document_of(element));
-        self.changes.images.borrow_mut().use_image(url, document);
-        Some(image)
+        self.changes.images.borrow_mut().use_image(key, document);
+        Some(entry)
     }
 
     /// `document` shut down (navigated away from, or discarded): the
@@ -852,21 +968,15 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn release_document_images(&self, document: NodeRef<'gc>) {
         let id = self.node_id(document);
         let mut cache = self.changes.images.borrow_mut();
-        let ImageCache {
-            entries,
-            users,
-            opaque,
-            ..
-        } = &mut *cache;
-        users.retain(|url, documents| {
+        let ImageCache { entries, users, .. } = &mut *cache;
+        users.retain(|key, documents| {
             documents.retain(|&user| user != id);
             if !documents.is_empty() {
                 return true;
             }
             // One still loading stays: its requests wait for it.
-            if matches!(entries.get(url), Some(CacheEntry::Loaded(_))) {
-                entries.remove(url);
-                opaque.remove(url);
+            if matches!(entries.get(key), Some(CacheEntry::Loaded(..))) {
+                entries.remove(key);
             }
             false
         });
@@ -938,6 +1048,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .or(selected),
             false => selected,
         };
+        let cors = self.image_cors(element);
         let lazy = self.will_lazy_load(element);
         let density = selected.as_ref().map_or(1.0, |(_, density)| *density);
         let source = selected.map(|(url, _)| self.resolve_image_url(element, &url));
@@ -955,6 +1066,9 @@ impl<'gc> Cx<'_, 'gc> {
                     rejected.extend(requests.replace_current(ImageRequest::new(
                         ImageRequestState::Broken,
                         url,
+                        cors,
+                        None,
+                        true,
                         None,
                     )));
                     rejected
@@ -979,6 +1093,7 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             }
             Some(Ok(url)) => {
+                let key = self.image_cache_key(document, url, cors);
                 // The pending request is for it already: it takes those
                 // asked since. With no window to load it, they reject.
                 let (fetching, upcoming) = self.with_requests(loader, |requests| {
@@ -986,7 +1101,7 @@ impl<'gc> Cx<'_, 'gc> {
                     match requests
                         .pending
                         .as_mut()
-                        .filter(|pending| pending.url == url)
+                        .filter(|pending| pending.matches_key(&key))
                     {
                         Some(pending) if has_window => {
                             pending.decodes.extend(upcoming);
@@ -999,7 +1114,7 @@ impl<'gc> Cx<'_, 'gc> {
                     }
                 });
                 match fetching {
-                    Some(true) => return self.fetch_request(element, loader, url),
+                    Some(true) => return self.fetch_request(element, loader, key),
                     Some(false) => return,
                     None => {}
                 }
@@ -1011,7 +1126,7 @@ impl<'gc> Cx<'_, 'gc> {
                 // those asked since its.
                 let waiting = self.with_requests(loader, |requests| {
                     let current = &mut requests.current;
-                    let waiting = current.url == url
+                    let waiting = current.matches_key(&key)
                         && current.state == ImageRequestState::Unavailable
                         && requests.pending.is_none();
                     if waiting {
@@ -1024,7 +1139,7 @@ impl<'gc> Cx<'_, 'gc> {
                     )
                 });
                 match waiting {
-                    (true, true) => return self.fetch_request(element, loader, url),
+                    (true, true) => return self.fetch_request(element, loader, key),
                     (true, false) => return,
                     _ => {}
                 }
@@ -1033,7 +1148,8 @@ impl<'gc> Cx<'_, 'gc> {
                 // again, at the density selected now.
                 let kept = self.with_requests(loader, |requests| {
                     let current = &mut requests.current;
-                    if current.url != url || current.state != ImageRequestState::CompletelyAvailable
+                    if !current.matches_key(&key)
+                        || current.state != ImageRequestState::CompletelyAvailable
                     {
                         return None;
                     }
@@ -1065,14 +1181,20 @@ impl<'gc> Cx<'_, 'gc> {
                     );
                     return;
                 }
-                let mut request =
-                    ImageRequest::new(ImageRequestState::Unavailable, url.clone(), None);
+                let mut request = ImageRequest::new(
+                    ImageRequestState::Unavailable,
+                    key.url.clone(),
+                    key.cors,
+                    Some(key.origin.clone()),
+                    true,
+                    None,
+                );
                 request.density = density;
                 request.decodes = upcoming;
                 // A lazy one the list of available images doesn't have
                 // waits for its element to near the viewport (Chrome's
                 // `ShouldLoadImmediately` takes one its memory cache has).
-                request.deferred = lazy && !resuming && self.available_image(&url).is_none();
+                request.deferred = lazy && !resuming && self.available_image(&key).is_none();
                 let deferred = request.deferred;
                 // HTML: a current request that has its image keeps it
                 // while the new one loads (the pending request).
@@ -1104,27 +1226,34 @@ impl<'gc> Cx<'_, 'gc> {
                     self.set_needs_reattach(element);
                     return;
                 }
-                self.fetch_request(element, loader, url);
+                self.fetch_request(element, loader, key);
             }
         }
     }
 
-    /// `element`'s request for `url` (not one that waits for its lazy
+    /// `element`'s request for `key` (not one that waits for its lazy
     /// load, or one resumed): taken from the list of available images, or
     /// fetched.
-    fn fetch_request(&self, element: NodeRef<'gc>, loader: Gc<'gc, ImageLoader>, url: String) {
-        match self.take_available_image(&url, element) {
-            Some(image) => self.image_request_done(element, loader, &url, Some(image)),
+    fn fetch_request(
+        &self,
+        element: NodeRef<'gc>,
+        loader: Gc<'gc, ImageLoader>,
+        key: ImageCacheKey,
+    ) {
+        match self.take_available_image(&key, element) {
+            Some((image, origin_clean)) => {
+                self.image_request_done(element, loader, &key, Some(image), origin_clean);
+            }
             None => {
                 self.set_delaying(loader, element, true);
-                self.wait_for_image(element, url);
+                self.wait_for_image(element, key);
                 self.set_needs_reattach(element);
             }
         }
     }
 
-    /// `element`'s request waits for `url`: fetched unless it is already.
-    fn wait_for_image(&self, element: NodeRef<'gc>, url: String) {
+    /// `element`'s request waits for `key`: fetched unless it is already.
+    fn wait_for_image(&self, element: NodeRef<'gc>, key: ImageCacheKey) {
         self.hold_pending_image(element);
         let id = self.node_id(element);
         let doc = self.document_of(element);
@@ -1136,20 +1265,20 @@ impl<'gc> Cx<'_, 'gc> {
             .or_fallback(self.document_referrer_policy(doc))
             .effective();
         let mut cache = self.changes.images.borrow_mut();
-        cache.use_image(&url, document);
-        match cache.entries.get_mut(&url) {
+        cache.use_image(&key, document);
+        match cache.entries.get_mut(&key) {
             Some(CacheEntry::Loading(waiting)) => {
                 if !waiting.contains(&id) {
                     waiting.push(id);
                 }
             }
-            Some(CacheEntry::Loaded(_)) => unreachable!("available images are taken at once"),
+            Some(CacheEntry::Loaded(..)) => unreachable!("available images are taken at once"),
             None => {
                 cache
                     .entries
-                    .insert(url.clone(), CacheEntry::Loading(vec![id]));
+                    .insert(key.clone(), CacheEntry::Loading(vec![id]));
                 cache.fetches.push(ImageFetch {
-                    url,
+                    key,
                     document,
                     initiator: crate::LoadInitiator::Element(id),
                     referrer_policy,
@@ -1186,27 +1315,32 @@ impl<'gc> Cx<'_, 'gc> {
             .map(|doc| self.document_referrer_policy(doc))
             .unwrap_or_default();
         let effective_policy = referrer_policy.or_fallback(doc_policy).effective();
+        let key = ImageCacheKey {
+            url: url.to_owned(),
+            cors: None,
+            origin: self.image_origin_key_by_id(document),
+        };
         let mut cache = self.changes.images.borrow_mut();
-        cache.use_image(url, document);
-        match cache.entries.get(url) {
-            Some(CacheEntry::Loaded(image)) => Some(image.clone()),
+        cache.use_image(&key, document);
+        match cache.entries.get(&key) {
+            Some(CacheEntry::Loaded(image, _)) => Some(image.clone()),
             Some(CacheEntry::Loading(_)) => {
-                cache.backgrounds.insert(url.to_owned());
+                cache.backgrounds.insert(key);
                 None
             }
             None => {
                 cache
                     .entries
-                    .insert(url.to_owned(), CacheEntry::Loading(Vec::new()));
+                    .insert(key.clone(), CacheEntry::Loading(Vec::new()));
                 cache.fetches.push(ImageFetch {
-                    url: url.to_owned(),
+                    key: key.clone(),
                     document,
                     initiator: referrer.map_or(crate::LoadInitiator::Other, |referrer| {
                         crate::LoadInitiator::Stylesheet(referrer.clone())
                     }),
                     referrer_policy: effective_policy,
                 });
-                cache.backgrounds.insert(url.to_owned());
+                cache.backgrounds.insert(key);
                 None
             }
         }
@@ -1219,39 +1353,41 @@ impl<'gc> Cx<'_, 'gc> {
         !self.changes.images.borrow().backgrounds.is_empty()
     }
 
-    /// The image at `url`, if the list of available images has it loaded
-    /// (what paint draws for a background).
-    pub fn cached_image(&self, url: &str) -> Option<Image> {
-        self.available_image(url)
+    /// The image at `(url, cors)` for `document`, if the list of available
+    /// images has it loaded (used by responsive `srcset` selection and
+    /// background painting).
+    pub fn cached_image_for(
+        &self,
+        document: NodeRef<'gc>,
+        url: &str,
+        cors: Option<ScriptCors>,
+    ) -> Option<Image> {
+        let key = self.image_cache_key(document, url.to_owned(), cors);
+        self.available_image(&key).map(|(image, _)| image)
     }
 
-    /// The host fetched `url` (`Dom::take_image_fetches`): its image, or
+    /// The host fetched `key` (`Dom::take_image_fetches`): its image, or
     /// none for one that failed to load or decode, which leaves the list
     /// (Blink drops an errored resource from its memory cache); whether it
-    /// is `origin_clean` (not another origin's without CORS). The requests
-    /// waiting for it are done.
-    pub fn image_fetched(&self, url: &str, image: Option<Image>, origin_clean: bool) {
+    /// is `origin_clean` for `key.origin` (not another origin's without CORS).
+    /// The requests waiting for it are done.
+    pub fn image_fetched_for(&self, key: &ImageCacheKey, image: Option<Image>, origin_clean: bool) {
         let waiting = {
             let mut cache = self.changes.images.borrow_mut();
-            let waiting = match cache.entries.remove(url) {
+            let waiting = match cache.entries.remove(key) {
                 Some(CacheEntry::Loading(waiting)) => waiting,
                 _ => Vec::new(),
             };
-            cache.backgrounds.remove(url);
+            cache.backgrounds.remove(key);
             // Kept while a document uses it (a failed one leaves the list).
-            let used = image.is_some() && cache.users.contains_key(url);
+            let used = image.is_some() && cache.users.contains_key(key);
             if !used {
-                cache.users.remove(url);
-            }
-            if used && !origin_clean {
-                cache.opaque.insert(url.to_owned());
-            } else {
-                cache.opaque.remove(url);
+                cache.users.remove(key);
             }
             if let Some(image) = image.as_ref().filter(|_| used) {
                 cache
                     .entries
-                    .insert(url.to_owned(), CacheEntry::Loaded(image.clone()));
+                    .insert(key.clone(), CacheEntry::Loaded(image.clone(), origin_clean));
             }
             waiting
         };
@@ -1259,12 +1395,12 @@ impl<'gc> Cx<'_, 'gc> {
             let Some(element) = self.node_by_id(id) else {
                 continue;
             };
-            // Its task (queued now, if its request is still for `url`)
+            // Its task (queued now, if its request is still for `key`)
             // holds it from here; unless another of its requests still
-            // waits (its `src` changed meanwhile).
+            // waits (its `src` or `crossorigin` changed meanwhile).
             self.let_go_pending_image(element);
             if let Some(loader) = self.image_loader(element) {
-                self.image_request_done(element, loader, url, image.clone());
+                self.image_request_done(element, loader, key, image.clone(), origin_clean);
                 let waiting = self.with_requests(loader, |requests| {
                     let waits = |request: &ImageRequest| {
                         !request.url.is_empty()
@@ -1280,21 +1416,41 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `element`'s request for `url` (the pending one, or the current) got
+    /// Convenience wrapper over [`Self::image_fetched_for`] for tests that
+    /// settle in-flight `no-cors` fetches by `url` alone.
+    pub fn image_fetched(&self, url: &str, image: Option<Image>, origin_clean: bool) {
+        let keys: Vec<ImageCacheKey> = self
+            .changes
+            .images
+            .borrow()
+            .entries
+            .iter()
+            .filter(|&(key, entry)| {
+                key.url == url && key.cors.is_none() && matches!(entry, CacheEntry::Loading(_))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.image_fetched_for(&key, image.clone(), origin_clean);
+        }
+    }
+
+    /// `element`'s request for `key` (the pending one, or the current) got
     /// its image, or failed: it is the current request (a pending one
-    /// replaces the current), its event queued. Nothing if neither is for
-    /// `url` and waiting by now.
+    /// replaces the current), its event queued. Nothing if neither matches
+    /// `key` and is waiting by now.
     fn image_request_done(
         &self,
         element: NodeRef<'gc>,
         loader: Gc<'gc, ImageLoader>,
-        url: &str,
+        key: &ImageCacheKey,
         image: Option<Image>,
+        origin_clean: bool,
     ) {
         let load = image.is_some();
         let done = self.with_requests(loader, |requests| {
             let waiting = |request: &ImageRequest| {
-                request.url == url && request.state == ImageRequestState::Unavailable
+                request.matches_key(key) && request.state == ImageRequestState::Unavailable
             };
             let finished = |request: &mut ImageRequest| {
                 request.state = if load {
@@ -1302,6 +1458,7 @@ impl<'gc> Cx<'_, 'gc> {
                 } else {
                     ImageRequestState::Broken
                 };
+                request.origin_clean = origin_clean;
                 request.image = image.clone();
             };
             if requests.pending.as_ref().is_some_and(waiting) {
@@ -1552,17 +1709,17 @@ impl<'gc> Cx<'_, 'gc> {
                 (ImageRequestState::CompletelyAvailable, Some(Image::Raster(data, size)))
                     if size.width > 0 && size.height > 0 =>
                 {
-                    Ok((data.clone(), *size, current.density, current.url.clone()))
+                    Ok((data.clone(), *size, current.density, current.origin_clean))
                 }
                 _ => Err(false),
             }
         });
         match found {
-            Ok((data, size, density, url)) => ImageForCanvas::Image {
+            Ok((data, size, density, origin_clean)) => ImageForCanvas::Image {
                 data,
                 size,
                 density,
-                origin_clean: !self.changes.images.borrow().opaque.contains(&url),
+                origin_clean,
             },
             Err(true) => ImageForCanvas::Broken,
             Err(false) => ImageForCanvas::Nothing,

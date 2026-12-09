@@ -173,7 +173,7 @@ fn frames_alone_and_the_parser() {
 #[test]
 fn fetches_say_who_asked() {
     let mut dom = Dom::new();
-    let (img, script, document) = dom.mutate(|cx| {
+    let (img, script, document, origin) = dom.mutate(|cx| {
         let body = page(cx);
         let document = cx.document_of(body);
         let img = cx.create_element(document, QualName::html("img"));
@@ -207,25 +207,42 @@ fn fetches_say_who_asked() {
             LoadInitiator::Import("https://example.test/root.js".into()),
             Some("https://example.test/root.js".into()),
         );
-        (cx.node_id(img), cx.node_id(script), id)
+        (
+            cx.node_id(img),
+            cx.node_id(script),
+            id,
+            cx.image_origin_key(document),
+        )
     });
     assert_eq!(
         dom.take_image_fetches(),
         [
             ImageFetch {
-                url: "https://example.test/a.png".into(),
+                key: dom::ImageCacheKey {
+                    url: "https://example.test/a.png".into(),
+                    cors: None,
+                    origin: origin.clone(),
+                },
                 document,
                 initiator: LoadInitiator::Element(img),
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             },
             ImageFetch {
-                url: "https://example.test/bg.png".into(),
+                key: dom::ImageCacheKey {
+                    url: "https://example.test/bg.png".into(),
+                    cors: None,
+                    origin: origin.clone(),
+                },
                 document,
                 initiator: LoadInitiator::Stylesheet(Arc::from("https://example.test/s.css")),
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             },
             ImageFetch {
-                url: "https://example.test/no.png".into(),
+                key: dom::ImageCacheKey {
+                    url: "https://example.test/no.png".into(),
+                    cors: None,
+                    origin,
+                },
                 document,
                 initiator: LoadInitiator::Other,
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,

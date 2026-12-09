@@ -283,3 +283,177 @@ document.body.append(p);
     browser.navigate(&session, &server.url("/next"));
     assert!(browser.end().success());
 }
+
+/// 1x1 opaque RGBA PNG (identical bytes to the base64 fixture in this file).
+const PNG_1X1: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80, 15, 0, 4,
+    133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn png_route() -> Route {
+    Route::ok("image/png", PNG_1X1)
+}
+
+/// `<img crossorigin>` sends CORS requests (`Sec-Fetch-Mode: cors`, `Origin`,
+/// `same-origin` vs `include` credentials), keeps allowed images origin-clean
+/// for `<canvas>`, rejects disallowed responses, interacts with CORP and
+/// cross-origin redirects, and isolates the DOM image cache across CORS modes
+/// and same-site cross-origin documents.
+#[test]
+fn img_crossorigin_cors_headers_and_canvas_taint() {
+    let redir_target = server(&[
+        ("/closed.png", png_route()),
+        (
+            "/open.png",
+            png_route().with_header("Access-Control-Allow-Origin", "*"),
+        ),
+    ]);
+    let page_html = r#"<!DOCTYPE html><body><script>
+const other = new URLSearchParams(location.search).get("other");
+const probe = (name, url, cors) => new Promise(resolve => {
+  const img = new Image();
+  if (cors !== null) img.setAttribute("crossorigin", cors);
+  img.onload = () => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 1;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    let clean = "clean";
+    try { ctx.getImageData(0, 0, 1, 1); } catch (e) { clean = e.name; }
+    resolve(`${name}:load:${clean}:${img.crossOrigin}`);
+  };
+  img.onerror = () => resolve(`${name}:error:${img.crossOrigin}`);
+  img.src = url;
+});
+(async () => {
+  // First let a same-site cross-origin iframe warm `/same-site.png` as same-origin.
+  const frameReady = new Promise(resolve => {
+    window.addEventListener("message", e => {
+      if (e.data === "frame-ready") resolve();
+    });
+  });
+  const iframe = document.createElement("iframe");
+  iframe.src = other + "/frame.html";
+  document.body.append(iframe);
+  await frameReady;
+
+  const results = await Promise.all([
+    probe("nocors", other + "/closed.png?nocors", null),
+    probe("anon-closed", other + "/closed.png?anon", "anonymous"),
+    probe("anon-open", other + "/open.png?anon", "anonymous"),
+    probe("bogus-open", other + "/open.png?bogus", "invalid-token"),
+    probe("creds-star", other + "/creds-star.png", "use-credentials"),
+    probe("creds-ok", other + "/creds-ok.png", "use-credentials"),
+    probe("shared-nocors", other + "/shared.png", null),
+    probe("shared-anon", other + "/shared.png", "anonymous"),
+    probe("same-site-parent", other + "/same-site.png", null),
+    probe("redir-closed", "/redir-closed.png", "anonymous"),
+    probe("redir-open", "/redir-open.png", "anonymous"),
+    probe("corp-nocors", other + "/corp-open.png?nocors", null),
+    probe("corp-anon", other + "/corp-open.png?anon", "anonymous"),
+  ]);
+  testRunner.reportHarnessResults(results.join("\n"));
+})();
+</script>"#;
+    let page_server = server(&[
+        (
+            "/",
+            Route::ok("text/html", page_html).with_header("Set-Cookie", "sid=1; Path=/"),
+        ),
+        (
+            "/redir-closed.png",
+            Route::redirect(302, &redir_target.url("/closed.png")),
+        ),
+        (
+            "/redir-open.png",
+            Route::redirect(302, &redir_target.url("/open.png")),
+        ),
+    ]);
+    let page_origin = page_server.url("/");
+    let page_origin = page_origin.trim_end_matches('/');
+    let other = server(&[
+        ("/closed.png", png_route()),
+        (
+            "/open.png",
+            png_route().with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        (
+            "/shared.png",
+            png_route().with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        (
+            "/creds-star.png",
+            png_route()
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Credentials", "true"),
+        ),
+        (
+            "/creds-ok.png",
+            png_route()
+                .with_header("Access-Control-Allow-Origin", page_origin)
+                .with_header("Access-Control-Allow-Credentials", "true"),
+        ),
+        (
+            "/corp-open.png",
+            png_route()
+                .with_header("Cross-Origin-Resource-Policy", "same-origin")
+                .with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        (
+            "/frame.html",
+            Route::ok(
+                "text/html",
+                r#"<!DOCTYPE html><img id=i src="/same-site.png"><script>
+const send = () => parent.postMessage("frame-ready", "*");
+if (i.complete && i.naturalWidth) send(); else i.onload = send;
+</script>"#,
+            ),
+        ),
+        ("/same-site.png", png_route()),
+    ]);
+    let url = format!(
+        "{}?other={}",
+        page_server.url("/"),
+        other.url("/").trim_end_matches('/')
+    );
+    let expected = [
+        "nocors:load:SecurityError:null",
+        "anon-closed:error:anonymous",
+        "anon-open:load:clean:anonymous",
+        "bogus-open:load:clean:anonymous",
+        "creds-star:error:use-credentials",
+        "creds-ok:load:clean:use-credentials",
+        "shared-nocors:load:SecurityError:null",
+        "shared-anon:load:clean:anonymous",
+        "same-site-parent:load:SecurityError:null",
+        "redir-closed:error:anonymous",
+        "redir-open:load:clean:anonymous",
+        "corp-nocors:error:null",
+        "corp-anon:load:clean:anonymous",
+    ];
+    assert_eq!(report(&url), expected.join("\n"));
+
+    let requests = other.requests();
+    let find_req = |target: &str| {
+        requests
+            .iter()
+            .find(|r| r.target == target)
+            .unwrap_or_else(|| panic!("missing request {target} in {requests:?}"))
+    };
+
+    let nocors = find_req("/closed.png?nocors");
+    assert_eq!(nocors.header("sec-fetch-mode"), Some("no-cors"));
+    assert_eq!(nocors.header("origin"), None);
+    assert_eq!(nocors.header("cookie"), Some("sid=1"));
+
+    let anon = find_req("/open.png?anon");
+    assert_eq!(anon.header("sec-fetch-mode"), Some("cors"));
+    assert_eq!(anon.header("origin"), Some(page_origin));
+    assert_eq!(anon.header("cookie"), None);
+
+    let creds = find_req("/creds-ok.png");
+    assert_eq!(creds.header("sec-fetch-mode"), Some("cors"));
+    assert_eq!(creds.header("origin"), Some(page_origin));
+    assert_eq!(creds.header("cookie"), Some("sid=1"));
+}

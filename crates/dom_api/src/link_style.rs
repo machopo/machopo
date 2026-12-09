@@ -66,13 +66,9 @@ pub fn send_sheet_fetches(
                 {
                     // HTML's CORS settings attribute: by CORS with one,
                     // `use-credentials` including them.
-                    let cors = cx.get_attribute(at, "crossorigin").map(|value| {
-                        if value.to_str().eq_ignore_ascii_case("use-credentials") {
-                            ScriptCors::UseCredentials
-                        } else {
-                            ScriptCors::Anonymous
-                        }
-                    });
+                    let cors = cx
+                        .get_attribute(at, "crossorigin")
+                        .map(|value| ScriptCors::from_attribute(&value.to_str()));
                     links.push(LinkToLoad {
                         link: cx.root(at),
                         id: cx.node_id(at),

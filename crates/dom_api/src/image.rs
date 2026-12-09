@@ -101,18 +101,19 @@ pub fn send_image_fetches_for(
         match sink.start_image_fetch(
             frame,
             fetch.document,
-            &fetch.url,
+            &fetch.key.url,
+            fetch.key.cors,
             request_origin.as_deref(),
             &origin,
         ) {
             Some(request_id) => dom.note_image_sent(
                 request_id,
                 dom::SentImage {
-                    url: fetch.url,
+                    key: fetch.key,
                     document: fetch.document,
                 },
             ),
-            None => dom.mutate(|cx| cx.image_fetched(&fetch.url, None, true)),
+            None => dom.mutate(|cx| cx.image_fetched_for(&fetch.key, None, true)),
         }
     }
 }
@@ -229,9 +230,11 @@ fn select_among<'gc>(
     size: &dyn Fn(Option<String>) -> f32,
     allows_auto: bool,
 ) -> Option<(String, f64)> {
+    let document = cx.document_of(element);
+    let cors = cx.image_cors(element);
     let cached = |url: &str| {
         cx.resolve_image_url(element, url)
-            .is_ok_and(|url| cx.cached_image(&url).is_some())
+            .is_ok_and(|url| cx.cached_image_for(document, &url, cors).is_some())
     };
     let attribute = |node: NodeRef<'gc>, local| {
         cx.attribute_value_by_id(node, local)
@@ -566,15 +569,7 @@ pub(crate) fn cross_origin<'gc>(
     let Some(value) = cx.attribute_value_by_id(this, names::local::CROSSORIGIN) else {
         return Ok(None);
     };
-    let keyword = if value
-        .borrow()
-        .to_str()
-        .eq_ignore_ascii_case("use-credentials")
-    {
-        "use-credentials"
-    } else {
-        "anonymous"
-    };
+    let keyword = dom::ScriptCors::from_attribute(&value.borrow().to_str()).as_keyword();
     Ok(Some(dom::DomString::new(keyword)))
 }
 

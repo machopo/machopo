@@ -307,11 +307,11 @@ impl crate::Dom {
 }
 
 /// An image's request that the host sent (`Dom::note_image_sent`): its
-/// URL and the document that asked for it. The DOM's own record of it,
-/// which the host reads its response by.
+/// cache key (`url`, `cors`, `origin`) and the document that asked for it.
+/// The DOM's own record of it, which the host reads its response by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentImage {
-    pub url: String,
+    pub key: crate::ImageCacheKey,
     pub document: crate::NodeId,
 }
 

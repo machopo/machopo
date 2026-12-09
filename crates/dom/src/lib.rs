@@ -188,8 +188,8 @@ pub use history::{HashChangeEventData, History, PopStateEventData, SessionHistor
 pub use idle::{IdleCallback, IdleDeadline};
 pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{
-    Image, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader, ImageRequestState,
-    ImageState, ImageTaskAction,
+    Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader,
+    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction,
 };
 pub use initiator::{LoadInitiator, StackAsker};
 pub use input::{

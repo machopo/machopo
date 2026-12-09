@@ -70,6 +70,7 @@ impl LoadSink for Sink {
         _: FrameId,
         _: dom::NodeId,
         url: &str,
+        _: Option<dom::ScriptCors>,
         request_origin: Option<&str>,
         origin: &FetchOrigin,
     ) -> Option<u64> {
