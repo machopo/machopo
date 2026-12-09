@@ -8,12 +8,16 @@ use computed_style::{ComputedStyle, FilterFunction};
 
 /// `style`'s `filter`, `None` for `none`.
 pub(crate) fn image_filter(style: &ComputedStyle) -> Option<ImageFilter> {
-    let filters: Vec<ImageFilter> = style
-        .rare
-        .filter
-        .iter()
-        .map(|function| one(function, style))
-        .collect();
+    build_image_filter(&style.rare.filter, style)
+}
+
+/// `style`'s `backdrop-filter`, `None` for `none`.
+pub(crate) fn backdrop_image_filter(style: &ComputedStyle) -> Option<ImageFilter> {
+    build_image_filter(&style.rare.backdrop_filter, style)
+}
+
+fn build_image_filter(list: &[FilterFunction], style: &ComputedStyle) -> Option<ImageFilter> {
+    let filters: Vec<ImageFilter> = list.iter().map(|function| one(function, style)).collect();
     match filters.len() {
         0 => None,
         1 => filters.into_iter().next(),

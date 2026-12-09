@@ -119,8 +119,17 @@ impl PrePaint {
         // the filter makes cut by the clip-path after it.
         let filter = crate::filter::image_filter(&node.style);
         if node.style.opacity < 1.0 || filter.is_some() {
-            state.effect =
-                self.effect_node(key(NodeRole::SvgEffect), state, node.style.opacity, filter);
+            state.effect = self.effect_node(
+                key(NodeRole::SvgEffect),
+                state,
+                crate::EffectSpec {
+                    opacity: node.style.opacity,
+                    filter,
+                    backdrop_filter: None,
+                    backdrop_filter_bounds: None,
+                    is_backdrop_root: true,
+                },
+            );
         }
         Arc::make_mut(&mut self.svg_states).insert(node as *const SvgNode, state);
         let SvgNodeKind::Container(children) = &node.kind else {

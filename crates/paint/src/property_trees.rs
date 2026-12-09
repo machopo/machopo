@@ -140,6 +140,16 @@ pub struct EffectNode {
     pub opacity: f32,
     /// `filter`, applied before the opacity.
     pub filter: Option<ImageFilter>,
+    /// `backdrop-filter` (filter-effects 2), applied to the parent render
+    /// surface pixels behind `backdrop_filter_bounds`.
+    pub backdrop_filter: Option<ImageFilter>,
+    /// Border box (including `border-radius`) in `transform`'s CSS px space
+    /// clipped to when drawing `backdrop_filter`.
+    pub backdrop_filter_bounds: Option<RRectF>,
+    /// Whether this node forms a Backdrop Root (Filter Effects Level 2 §4.1);
+    /// promoted to an unconditional render surface only when a descendant
+    /// draws an active `backdrop-filter`.
+    pub is_backdrop_root: bool,
     /// The space the filter is in (Blink's `LocalTransformSpace`), and
     /// the clip on what it makes, which reaches past what it filtered
     /// (`OutputClip`): what was painted under it is in clips of its own.
@@ -243,6 +253,9 @@ impl PropertyTrees {
                 parent: None,
                 opacity: 1.0,
                 filter: None,
+                backdrop_filter: None,
+                backdrop_filter_bounds: None,
+                is_backdrop_root: true,
                 transform: TransformNodeId(0),
                 output_clip: ClipNodeId(0),
             }],
@@ -349,6 +362,9 @@ impl PropertyTrees {
             parent: Some(parent),
             opacity,
             filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
+            is_backdrop_root: opacity < 1.0,
             transform: TransformNodeId(0),
             output_clip: ClipNodeId(0),
         });
@@ -462,6 +478,9 @@ pub(crate) enum NodeRole {
     StickyTranslation,
     Transform,
     Effect,
+    /// Inner foreground `filter` node when a box carries both `backdrop-filter`
+    /// and `filter`, keeping `filter` scoped to the box's own content.
+    Filter,
     /// Hidden by layout.
     Hidden,
     /// `clip` and `clip-path` (Blink's `CssClip`, `ClipPathClip`): a
@@ -479,6 +498,9 @@ pub(crate) enum NodeRole {
     /// An iframe's content box clip, its child frame's origin, viewport
     /// scroll translation and viewport.
     FrameClip,
+    /// Backdrop Root boundary isolating an embedded same-process iframe from
+    /// its embedder when a descendant draws `backdrop-filter`.
+    FrameEffect,
     FrameOrigin,
     FrameScrollTranslation,
     FrameScroll,
@@ -693,6 +715,9 @@ impl EffectNode {
         parent: Some(EffectNodeId(0)),
         opacity: 1.0,
         filter: None,
+        backdrop_filter: None,
+        backdrop_filter_bounds: None,
+        is_backdrop_root: false,
         transform: TransformNodeId(0),
         output_clip: ClipNodeId(0),
     };

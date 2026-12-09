@@ -66,6 +66,12 @@ pub enum RenderSurfaceReason {
     /// A filter, which Viz draws on what the render surface drew (cc's
     /// `kFilter`).
     Filter,
+    /// A `backdrop-filter`, which Viz applies to pixels behind the surface
+    /// before compositing its foreground (cc's `kBackdropFilter`).
+    BackdropFilter,
+    /// An ancestor Backdrop Root (Filter Effects Level 2 §4.1) forced to stay
+    /// isolated because a descendant carries an active `backdrop-filter`.
+    BackdropRoot,
     /// A path clip (Blink's synthetic effect, `kClipPath`): the effect's
     /// `clip`, whose bounds the render surface's quad is cut to, its paths
     /// a mask layer's, drawn last in it.
@@ -91,6 +97,12 @@ pub struct EffectNode {
     /// What its render surface drew is drawn through before its opacity
     /// (cc's `filters`), in its space's CSS px.
     pub filter: Option<ImageFilter>,
+    /// Filter Viz applies to pixels already drawn in the parent pass behind
+    /// `backdrop_filter_bounds` (cc's `backdrop_filters`), in its space's CSS px.
+    pub backdrop_filter: Option<ImageFilter>,
+    /// Element border box (including `border-radius`) in `transform`'s CSS px
+    /// space limiting `backdrop_filter` (cc's `backdrop_filter_bounds`).
+    pub backdrop_filter_bounds: Option<RRectF>,
     pub render_surface_reason: Option<RenderSurfaceReason>,
 }
 
@@ -333,6 +345,8 @@ impl Default for PropertyTrees {
                 clip: ClipNodeId(0),
                 opacity: 1.0,
                 filter: None,
+                backdrop_filter: None,
+                backdrop_filter_bounds: None,
                 render_surface_reason: None,
             }],
             scroll: Vec::new(),

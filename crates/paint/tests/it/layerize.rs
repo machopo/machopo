@@ -1866,3 +1866,284 @@ fn hit_test_remote_frame_checks_content_box_clips_overlays_and_transforms() {
         Some((p.ids["rounded_padded"], gfx::PointF::new(50.0, 50.0)))
     );
 }
+
+#[test]
+fn backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div id='glass' style='margin: 40px; width: 80px; height: 40px; border-radius: 10px;
+              transform: rotate(15deg); backdrop-filter: blur(6px)'></div>",
+    );
+    assert_eq!(
+        p.artifact
+            .items
+            .iter()
+            .filter(|i| i.client == Some(p.ids["glass"])
+                && i.kind == paint::DisplayItemKind::BackdropFilter)
+            .count(),
+        1
+    );
+    let layers = layers_of(&p);
+    let glass = layers
+        .iter()
+        .find(|layer| p.pre.trees.effect[layer.effect.0].backdrop_filter.is_some())
+        .expect("empty backdrop-filter element gets its own pending layer");
+    assert!(
+        glass.bounds.is_empty(),
+        "placeholder must not trigger tile bounds even when rotated: {:?}",
+        glass.bounds
+    );
+    let ops = glass.display_list(&p.artifact, &p.pre.trees);
+    assert!(
+        !ops.ops()
+            .iter()
+            .any(|op| matches!(op, PaintOp::DrawRect { .. })),
+        "placeholder item must be skipped during display-list recording: {:?}",
+        ops.ops()
+    );
+    let effect = &p.pre.trees.effect[glass.effect.0];
+    assert_eq!(
+        effect.backdrop_filter,
+        Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
+    );
+    assert_eq!(
+        effect.backdrop_filter_bounds,
+        Some(gfx::RRectF::uniform(RectF::new(0.0, 0.0, 80.0, 40.0), 10.0))
+    );
+}
+
+#[test]
+fn backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div id='zero' style='width: 0; height: 40px; backdrop-filter: blur(6px)'></div>
+         <div id='hidden' style='width: 80px; height: 40px; visibility: hidden; backdrop-filter: blur(7px)'>
+           <div id='child' style='width: 40px; height: 20px; visibility: visible; backdrop-filter: blur(2px)'></div>
+         </div>",
+    );
+    assert!(
+        p.artifact
+            .items
+            .iter()
+            .all(|i| i.client != Some(p.ids["zero"])),
+        "zero-area element emits no BackdropFilter placeholder"
+    );
+    assert!(
+        p.pre.trees.effect.iter().all(|e| {
+            e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
+                && e.backdrop_filter != Some(compositor_paint::ImageFilter::Blur { sigma: 7.0 })
+        }),
+        "zero-size and visibility: hidden boxes must not keep an active backdrop-filter"
+    );
+    let layers = layers_of(&p);
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    assert!(
+        effects
+            .iter()
+            .flatten()
+            .any(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_))),
+        "visibility: hidden backdrop-filter box still acts as a Backdrop Root: {effects:?}"
+    );
+}
+
+#[test]
+fn backdrop_filter_splits_inner_filter_and_keeps_outer_opacity() {
+    let p = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='width: 100px; height: 60px; opacity: 0.5;
+              backdrop-filter: blur(6px); filter: sepia(1)'></div>",
+    );
+    let layers = layers_of(&p);
+    let layer = layers
+        .iter()
+        .find(|layer| p.pre.trees.effect[layer.effect.0].filter.is_some())
+        .expect("inner foreground filter node is handed to compositor");
+    let inner = &p.pre.trees.effect[layer.effect.0];
+    assert_eq!(inner.opacity, 1.0);
+    assert!(inner.backdrop_filter.is_none());
+    let outer_id = inner.parent.expect("outer backdrop-filter node");
+    let outer = &p.pre.trees.effect[outer_id.0];
+    assert_eq!(outer.opacity, 0.5);
+    assert!(outer.filter.is_none());
+    assert_eq!(
+        outer.backdrop_filter,
+        Some(compositor_paint::ImageFilter::Blur { sigma: 6.0 })
+    );
+}
+
+#[test]
+fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
+    // Without a backdrop-filter descendant, none of the triggers promote, and
+    // a plain `isolation: isolate` wrapper emits no `SaveLayerAlpha` and does
+    // not split scrollers into a handed effect.
+    let plain = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='isolation: isolate'>
+           <div style='height: 40px; overflow: auto'><div style='height: 120px; background: red'></div></div>
+           <div style='height: 40px; overflow: auto'><div style='height: 120px; background: blue'></div></div>
+         </div>
+         <div style='opacity: 0.5; width: 40px; height: 40px; background: green'></div>
+         <div style='clip-path: inset(4px); width: 40px; height: 40px; background: yellow'></div>",
+    );
+    let plain_layers = layers_of(&plain);
+    let plain_effects = paint::composited_effects(&plain.pre.trees, &plain_layers);
+    assert!(
+        plain_effects
+            .iter()
+            .flatten()
+            .all(|e| !matches!(e, paint::CompositedEffect::BackdropRoot(_))),
+        "no BackdropRoot promotion without a backdrop-filter descendant: {plain_effects:?}"
+    );
+    assert!(
+        plain_layers.iter().all(|l| l.effect == EffectNodeId(0)),
+        "plain isolation wrapper must not force layers into a handed effect: {plain_layers:?}"
+    );
+    let flat = paint::to_display_list(&plain.artifact, &plain.pre.trees);
+    assert!(
+        !flat
+            .ops()
+            .iter()
+            .any(|op| matches!(op, PaintOp::SaveLayerAlpha { alpha, .. } if *alpha >= 1.0)),
+        "plain Backdrop Root must not emit SaveLayerAlpha(1.0)"
+    );
+
+    // Each non-filter Backdrop Root trigger promotes when wrapping a backdrop-filter.
+    for trigger in [
+        "isolation: isolate",
+        "opacity: 0.5",
+        "clip-path: inset(4px)",
+    ] {
+        let p = paint_html(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='{trigger}'>
+               <div style='width: 50px; height: 50px; backdrop-filter: blur(4px)'></div>
+             </div>"
+        ));
+        let layers = layers_of(&p);
+        let effects = paint::composited_effects(&p.pre.trees, &layers);
+        let promoted = effects
+            .iter()
+            .flatten()
+            .filter(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_)))
+            .count();
+        assert_eq!(
+            promoted, 1,
+            "expected BackdropRoot for `{trigger}`: {effects:?}"
+        );
+    }
+
+    // Nested triggers promote only the nearest Backdrop Root ancestor.
+    let nested = paint_html(
+        "<style>html, body { margin: 0 }</style>
+         <div style='isolation: isolate'>
+           <div style='opacity: 0.5'>
+             <div style='width: 50px; height: 50px; backdrop-filter: blur(4px)'></div>
+           </div>
+         </div>",
+    );
+    let nested_layers = layers_of(&nested);
+    let nested_effects = paint::composited_effects(&nested.pre.trees, &nested_layers);
+    let chain = nested_effects
+        .iter()
+        .find(|chain| {
+            chain.iter().any(|e| {
+                matches!(
+                    e,
+                    paint::CompositedEffect::Effect(id)
+                        if nested.pre.trees.effect[id.0].backdrop_filter.is_some()
+                )
+            })
+        })
+        .expect("backdrop-filter layer chain");
+    assert_eq!(
+        chain.len(),
+        3,
+        "outer effect, inner BackdropRoot, backdrop-filter: {chain:?}"
+    );
+    assert!(matches!(chain[0], paint::CompositedEffect::Effect(_)));
+    match chain[1] {
+        paint::CompositedEffect::BackdropRoot(id) => {
+            assert_eq!(nested.pre.trees.effect[id.0].opacity, 0.5);
+        }
+        other => panic!("expected inner opacity node promoted to BackdropRoot, got {other:?}"),
+    }
+    assert!(matches!(chain[2], paint::CompositedEffect::Effect(_)));
+
+    // Same-process iframe promotes its FrameEffect only when a descendant uses backdrop-filter.
+    for (child_html, expected_promoted) in [
+        (
+            "<div style='width: 40px; height: 40px; background: red'></div>",
+            0,
+        ),
+        (
+            "<div style='width: 40px; height: 40px; backdrop-filter: blur(4px)'></div>",
+            1,
+        ),
+    ] {
+        let (parent_view, parent_ids) = page::lay_out(
+            "<style>html, body { margin: 0 }</style>
+             <iframe id='f' style='display: block; width: 100px; height: 100px; border: 0'></iframe>",
+            VIEWPORT,
+        );
+        let (child_view, _) = page::lay_out(
+            &format!("<style>html, body {{ margin: 0 }}</style>{child_html}"),
+            SizeF::new(100.0, 100.0),
+        );
+        let frames = paint::ChildFrames::from_iter([(
+            parent_ids["f"],
+            paint::ChildFrame {
+                document_size: layout::document_size(&child_view),
+                layout_view: child_view,
+                document: NodeId::from_raw(99_999),
+                viewport_scroll: gfx::PointF::default(),
+                user_scrollable_x: false,
+                user_scrollable_y: false,
+                scroll: Default::default(),
+            },
+        )]);
+        let pre = paint::pre_paint_frame_tree(
+            &parent_view,
+            &Default::default(),
+            &Default::default(),
+            &frames,
+            1.0,
+            gfx::PointF::default(),
+            None,
+        );
+        let artifact = paint::paint(&parent_view, &pre, layout::document_size(&parent_view), &());
+        let layers = paint::layerize(
+            &artifact,
+            &pre.trees,
+            layout::document_size(&parent_view),
+            4096,
+        );
+        let effects = paint::composited_effects(&pre.trees, &layers);
+        let promoted = effects
+            .iter()
+            .flatten()
+            .filter(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_)))
+            .count();
+        assert_eq!(
+            promoted, expected_promoted,
+            "child_html={child_html}: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn backdrop_filter_placeholder_matches_fresh_paint_on_cached_reuse() {
+    let (view, _) = page::lay_out(
+        "<style>html, body { margin: 0 }</style>
+         <div id='glass' style='width: 60px; height: 30px; backdrop-filter: blur(5px)'></div>",
+        VIEWPORT,
+    );
+    let doc_size = layout::document_size(&view);
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let mut controller = paint::PaintController::default();
+    let first = controller.paint(&view, &pre, doc_size, &());
+    let second = controller.paint(&view, &pre, doc_size, &());
+    let fresh = paint::paint(&view, &pre, doc_size, &());
+    assert_eq!(first.items, fresh.items);
+    assert_eq!(second.items, fresh.items);
+    assert_eq!(second.chunks, fresh.chunks);
+}

@@ -2833,14 +2833,49 @@ impl Drawing<'_> {
         } else {
             grow(content, filters_reach(&filters))
         };
+        let backdrop_filters = effect
+            .backdrop_filter
+            .as_ref()
+            .map(|filter| filter_operations(filter, surface.scale))
+            .unwrap_or_default();
+        // Those that keep its axes but not the target's: in its pixels.
+        let effect_to_surface = surface
+            .from_document
+            .then(&Transform::scale(
+                self.tree.device_scale_factor,
+                self.tree.device_scale_factor,
+            ))
+            .then(&trees.to_document(effect.transform, self.offsets));
+        let backdrop_filter_bounds = (!backdrop_filters.is_empty())
+            .then_some(effect.backdrop_filter_bounds)
+            .flatten()
+            .map(|bounds| match surface.space {
+                ClipSpace::Node(_) => surface.rrect(bounds),
+                ClipSpace::Document => RRectF {
+                    rect: map_rect(&effect_to_surface, bounds.rect),
+                    radii: bounds
+                        .radii
+                        .map(|r| SizeF::new(r.width * surface.scale.x, r.height * surface.scale.y)),
+                },
+            });
+        let content = match backdrop_filter_bounds {
+            Some(bounds) if !bounds.rect.is_empty() => {
+                if content.is_empty() {
+                    bounds.rect
+                } else {
+                    content.union(&bounds.rect)
+                }
+            }
+            _ => content,
+        };
         let output_rect = pass_rect(content)?;
         // Its effect's own: Viz keeps its texture while frames have it.
         let id =
             RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
         passes.push(CompositorRenderPass {
             filters,
-            backdrop_filters: Vec::new(),
-            backdrop_filter_bounds: None,
+            backdrop_filters,
+            backdrop_filter_bounds,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -2856,14 +2891,6 @@ impl Drawing<'_> {
             target.space,
             self.offsets,
         );
-        // Those that keep its axes but not the target's: in its pixels.
-        let effect_to_surface = surface
-            .from_document
-            .then(&Transform::scale(
-                self.tree.device_scale_factor,
-                self.tree.device_scale_factor,
-            ))
-            .then(&trees.to_document(effect.transform, self.offsets));
         let rect = match clips.in_layer {
             Some(cut) => output_rect.intersect(&map_rect(&effect_to_surface, cut)),
             None => output_rect,
@@ -6101,6 +6128,8 @@ mod tests {
             clip: ClipNodeId(0),
             opacity,
             filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
             render_surface_reason: reason,
         }
     }
@@ -6316,6 +6345,135 @@ mod tests {
             [protocol::viz::FilterOperation::Blur {
                 sigma: gfx::Vector2dF::new(4.0, 2.0)
             }]
+        );
+    }
+
+    fn empty_layer_in(id: u32, effect: usize) -> PictureLayer {
+        let mut list = compositor_paint::DisplayItemList::new();
+        list.finalize();
+        PictureLayer {
+            id: LayerId(id),
+            bounds: SizeF::new(0.0, 0.0),
+            display_list: Arc::new(list),
+            contents_opaque: false,
+            invalidation: None,
+            properties: LayerProperties {
+                transform: TransformNodeId(0),
+                effect: crate::EffectNodeId(effect),
+                ..Default::default()
+            },
+            ..document_layer(id, 0.0, Color::TRANSPARENT, None)
+        }
+    }
+
+    #[test]
+    fn backdrop_filter_empty_layer_emits_scaled_pass_and_bounds() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::scale(2.0, 1.0),
+            scroll: None,
+            sticky: None,
+        });
+        let bounds = gfx::RRectF {
+            rect: RectF::new(5.0, 10.0, 40.0, 30.0),
+            radii: [SizeF::new(6.0, 4.0); 4],
+        };
+        trees.effect.push(crate::EffectNode {
+            transform: TransformNodeId(1),
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 2.0 }),
+            backdrop_filter_bounds: Some(bounds),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let frame = drawn(trees, vec![empty_layer_in(1, 1)]);
+        assert_eq!(frame.render_pass_list.len(), 2);
+        let pass = &frame.render_pass_list[0];
+        assert!(pass.quad_list.is_empty());
+        assert_eq!(
+            pass.backdrop_filters,
+            [protocol::viz::FilterOperation::Blur {
+                sigma: gfx::Vector2dF::new(4.0, 2.0)
+            }]
+        );
+        assert_eq!(
+            pass.backdrop_filter_bounds,
+            Some(gfx::RRectF {
+                rect: RectF::new(10.0, 10.0, 80.0, 30.0),
+                radii: [SizeF::new(12.0, 4.0); 4],
+            })
+        );
+        assert_eq!(pass.output_rect, RectF::new(10.0, 10.0, 80.0, 30.0));
+        assert_eq!(frame.check(false), Ok(()));
+    }
+
+    #[test]
+    fn backdrop_filter_overflowing_child_enlarges_output_without_expanding_bounds() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        let bounds = gfx::RRectF::uniform(RectF::new(0.0, 0.0, 40.0, 30.0), 8.0);
+        trees.effect.push(crate::EffectNode {
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 3.0 }),
+            backdrop_filter_bounds: Some(bounds),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))];
+        let frame = drawn(trees, layers);
+        let pass = &frame.render_pass_list[0];
+        assert_eq!(pass.output_rect, RectF::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(pass.backdrop_filter_bounds, Some(bounds));
+    }
+
+    #[test]
+    fn backdrop_filter_document_space_translation_maps_bounds_to_surface() {
+        use compositor_paint::ImageFilter;
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::translate(20.25, 10.0),
+            scroll: None,
+            sticky: None,
+        });
+        trees.effect.push(crate::EffectNode {
+            transform: TransformNodeId(1),
+            backdrop_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+            backdrop_filter_bounds: Some(gfx::RRectF::uniform(
+                RectF::new(4.0, 6.0, 20.0, 12.0),
+                3.0,
+            )),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let frame = drawn(trees, vec![empty_layer_in(1, 1)]);
+        let pass = &frame.render_pass_list[0];
+        // `Target::surface` rounds offset `(20.25, 10.0)` to `(20.0, 10.0)`,
+        // keeping the `0.25` px fractional offset in surface-local bounds.
+        assert_eq!(
+            pass.backdrop_filter_bounds,
+            Some(gfx::RRectF::uniform(RectF::new(4.25, 6.0, 20.0, 12.0), 3.0,))
+        );
+        assert_eq!(pass.output_rect, RectF::new(4.0, 6.0, 21.0, 12.0));
+    }
+
+    #[test]
+    fn backdrop_root_forces_render_surface_for_single_layer_with_opacity() {
+        let mut trees = PropertyTrees::default();
+        trees.effect.push(effect(
+            0,
+            0.5,
+            Some(crate::RenderSurfaceReason::BackdropRoot),
+        ));
+        let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(255, 0, 0))];
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.render_pass_list.len(), 2);
+        let root = &frame.render_pass_list[1];
+        let quad = root
+            .quad_list
+            .iter()
+            .find(|q| pass_drawn(q).is_some())
+            .expect("BackdropRoot quad in root pass");
+        assert_eq!(
+            root.shared_quad_state_list[quad.shared_quad_state].opacity,
+            0.5
         );
     }
 
@@ -6997,6 +7155,8 @@ mod tests {
             clip: ClipNodeId(0),
             opacity: 0.0,
             filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
             render_surface_reason: None,
         });
         let singular_tx = TransformNodeId(trees.transform.len());
@@ -7252,6 +7412,8 @@ mod tests {
             clip: ClipNodeId(0),
             opacity: 0.0,
             filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
             render_surface_reason: None,
         });
         let pass_effect = EffectNodeId(trees.effect.len());
@@ -7261,6 +7423,8 @@ mod tests {
             clip: ClipNodeId(0),
             opacity: 0.5,
             filter: None,
+            backdrop_filter: None,
+            backdrop_filter_bounds: None,
             render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
         });
 

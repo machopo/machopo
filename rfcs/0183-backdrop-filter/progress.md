@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. `protocol::viz` 與 `viz` 後端及跨表面隔離 | 做完 | 2026-12-09 |
 | 2. CSS 屬性、computed style、layout containing block 與動畫 | 做完 | 2026-12-09 |
-| 3. `paint`、`compositor` 與 `renderer` 接線及 Backdrop Root | 還沒開始 | |
+| 3. `paint`、`compositor` 與 `renderer` 接線及 Backdrop Root | 做完 | 2026-12-09 |
 | 4. WPT、情境測試、真視窗驗收與文件收尾 | 還沒開始 | |
 
 ## 驗收
@@ -148,4 +148,70 @@ Mutation test（`rfcs/0183-backdrop-filter/mutants-2.toml`，12/12 caught，1m16
 - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings）。
 - `cargo test --workspace`：前 49 個測試套件共 5507 passed、1 ignored，於 `shell` 整合測試 `webdriver::frames_of_another_site_are_worked_in` 失敗 1 項（其餘 `shell` 整合測試 948 passed，詳見上方「不穩定的測試」）。
 - `cargo test -p site -p sql -p style -p style_resolver -p text -p ui -p viz -p viz_platform`（補跑 `cargo test --workspace` 中斷後的其餘 crate）：通過（13 個測試套件，1184 passed、0 failed、0 ignored）。
+- `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+
+### 3（2026-12-09，macOS Apple Silicon，Apple M4）
+
+完成項目：
+- `crates/paint/src/filter.rs`：抽出 `build_image_filter()`，新增 `backdrop_image_filter(style)` 複用既有 filter 轉換邏輯。
+- `crates/paint/src/property_trees.rs`：`EffectNode` 新增 `backdrop_filter: Option<ImageFilter>`、`backdrop_filter_bounds: Option<RRectF>` 與 `is_backdrop_root: bool`（root `EffectNode(0)` 為 `true`，`add_effect` 依 `opacity < 1.0` 設值，`EMPTY` 為 `false`）；`NodeRole` 新增 `Filter` 與 `FrameEffect`。
+- `crates/paint/src/lib.rs` 與 `crates/paint/src/svg.rs`：新增 `EffectSpec` 與 `DisplayItemKind::BackdropFilter`（依決定 `3-1A`）。`PrePaint` 僅在 `style.is_visible() && fragment.size.width > 0.0 && fragment.size.height > 0.0` 時填入 `backdrop_filter` 與 `backdrop_filter_bounds`（`border_rrect`），並依 Filter Effects Level 2 §4.1 將 `opacity < 1.0`、`filter.is_some()`、`!style.rare.backdrop_filter.is_empty()`（含 `visibility: hidden` 與零面積盒）、`isolation: isolate`、`fragment.clip_path.is_some()` 與同 process `<iframe>` 的 `FrameEffect` 標記為 `is_backdrop_root = true`。同時具 `backdrop-filter` 與 `filter` 時拆成外層 `Effect`（`opacity` + `backdrop_filter`）與內層 `Filter`（`opacity = 1.0` + `filter`）。`box_decoration` 對可見且面積非零的 `backdrop-filter` 元素寫入零面積、透明 `DisplayItemKind::BackdropFilter` 佔位 item；`chunks_to_display_list` 跳過 `filter.is_none() && opacity >= 1.0` 的 `SaveLayerAlpha`（`restores = 0`）並跳過 `DisplayItemKind::BackdropFilter` item 錄製。
+- `crates/paint/src/layerize.rs` 與 `crates/paint/src/raster_invalidator.rs`：`CompositedEffect` 新增 `BackdropRoot(EffectNodeId)`；抽出 `mark_backdrop_roots()` 僅升級每個活躍 `backdrop-filter` 最近的非根 `is_backdrop_root` 祖先；`handed_effects()` 強制交接 `backdrop_filter` 節點、其直接子層的 `filter` 節點與必要的 `BackdropRoot`，不讓純 Backdrop Root 在無 `backdrop-filter` 後代時裂層，並以不依賴節點索引順序的迴圈維持 `handed` prefix-closed；`layer_effects()` 將 `backdrop_filter` 與 `BackdropRoot` 皆視為 `definite = true`；`painted_rect()` 跳過 `DisplayItemKind::BackdropFilter`，避免旋轉時 `bleed` 膨脹出 tile bounds；`raster_invalidator.rs` 略過未 handed 且 `opacity >= 1.0 && filter.is_none()` 的純 Backdrop Root。
+- `crates/compositor/src/property_trees.rs` 與 `crates/compositor/src/layer_tree_host_impl.rs`：`RenderSurfaceReason` 新增 `BackdropFilter` 與 `BackdropRoot`（均走既有 `count >= 1` 無條件 render surface 規則）；`EffectNode` 新增 `backdrop_filter` 與 `backdrop_filter_bounds`；`draw_surface()` 依 `surface.scale` 換算 `backdrop_filters`，在 `ClipSpace::Node` 直接使用 `surface.rrect(bounds)`、在 `ClipSpace::Document` 透過 `effect_to_surface` 保留取整偏移後的小數殘差，並在前景 `filters_reach` 擴張後與非空 `backdrop_filter_bounds.rect` 取聯集，使空元素亦產出對應 `CompositorRenderPass` 而溢出前景不擴大 `backdrop_filter_bounds`。
+- `crates/renderer/src/compositing.rs`：將 `CompositedEffect::Effect` 依序映射為 `BackdropFilter` / `Filter` / `Opacity` / `None` 並轉傳 `backdrop_filter` 與 `backdrop_filter_bounds`；將 `CompositedEffect::BackdropRoot` 映射為保留原 `opacity` 的 `Some(RenderSurfaceReason::BackdropRoot)`。
+
+新的測試（共 10 項）：
+- `paint`（`tests/it/layerize.rs`）：
+  - `backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list`
+  - `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter`
+  - `backdrop_filter_splits_inner_filter_and_keeps_outer_opacity`
+  - `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant`
+  - `backdrop_filter_placeholder_matches_fresh_paint_on_cached_reuse`
+- `compositor`（`src/layer_tree_host_impl.rs`）：
+  - `backdrop_filter_empty_layer_emits_scaled_pass_and_bounds`
+  - `backdrop_filter_overflowing_child_enlarges_output_without_expanding_bounds`
+  - `backdrop_filter_document_space_translation_maps_bounds_to_surface`
+  - `backdrop_root_forces_render_surface_for_single_layer_with_opacity`
+- `renderer`（`src/compositing.rs`）：
+  - `backdrop_filter_maps_reasons_inner_filter_and_backdrop_root`
+
+Mutation test（`rfcs/0183-backdrop-filter/mutants-3.toml`，16/16 caught，54s；已確認原檔還原且 `target/mutate/` 為空）：
+
+| 弄壞的項目 | 抓到的測試 | 結果 |
+| --- | --- | --- |
+| `paint`: disable visibility gate for `backdrop_filter` | `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter` | caught |
+| `paint`: disable non-empty size gate for `backdrop_filter` effect | `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter` | caught |
+| `paint`: omit `has_backdrop_filter` from `is_backdrop_root` | `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter` | caught |
+| `paint`: omit `isolation: isolate` from `is_backdrop_root` | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `paint`: omit `clip_path` from `is_backdrop_root` | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `paint`: skip splitting inner `filter` when combined with `backdrop_filter` | `backdrop_filter_splits_inner_filter_and_keeps_outer_opacity` | caught |
+| `paint`: drop `FrameEffect` Backdrop Root on same-process iframe | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `paint`: drop `BackdropFilter` placeholder display item | `backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list` | caught |
+| `paint`: emit `BackdropFilter` placeholder for zero-size box | `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter` | caught |
+| `paint`: emit `SaveLayerAlpha` for opaque Backdrop Root | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `paint`: record `BackdropFilter` placeholder into display list | `backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list` | caught |
+| `layerize`: promote all ancestor Backdrop Roots instead of nearest | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `layerize`: hand plain Backdrop Root across multiple layers without backdrop descendant | `backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant` | caught |
+| `layerize`: include `BackdropFilter` placeholder rect in `painted_rect` | `backdrop_filter_empty_element_gets_zero_bounds_layer_and_skips_display_list` | caught（補強後） |
+| `compositor`: drop `backdrop_filter_bounds` union when pass content is empty | `backdrop_filter_empty_layer_emits_scaled_pass_and_bounds` | caught |
+| `renderer`: demote `BackdropRoot` to `Opacity` render surface reason | `backdrop_filter_maps_reasons_inner_filter_and_backdrop_root` | caught |
+
+- 初跑漏抓的 1 條已補強（無等價 mutant）：`layerize: include BackdropFilter placeholder rect in painted_rect` 原測試元素位於 `(0, 0)`，旋轉 `15deg` 後原點落在 `y < 0` 文件外而被 `.intersect(document)` 裁空；加上 `margin: 40px` 後立即捕獲。
+
+視窗裡的手動確認：
+- 本階段未改動視窗層或 `viz`，端到端真視窗與 WPT 將於階段 4 集中驗收。
+
+找到的 bug／修正：
+- 初跑 `backdrop_filter_with_zero_size_or_visibility_hidden_emits_no_active_filter` 時，發現零寬度元素雖未發佔位 item，但 `PrePaint` 仍把 `backdrop_filter` 寫進 `EffectNode`；補上 `fragment.size.width > 0.0 && fragment.size.height > 0.0` 條件（仍維持 `is_backdrop_root = true`），避免零面積元素因溢出可見子元素白開 `BackdropFilter` surface。
+
+不穩定的測試：
+- `browser` 整合測試 `window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap`（`crates/browser/tests/it/window_open.rs:351`）在全量併發執行時超時失敗 1 次（新分頁導覽 `http://localhost:64634/dest` 尚未回報 commit，`committed None`，兩 renderer 均未 crash）；本階段未改動 `browser`，依指示略過不處理。
+- 備註：階段 2 曾失敗的 `shell` 整合測試 `webdriver::frames_of_another_site_are_worked_in` 於本次全量執行通過（`shell` 整合測試 949/949 passed）。
+
+跑過的檢查與結果：
+- `cargo test -p paint -p compositor -p renderer`：通過（`compositor` 201 passed、`paint` 10 + 321 passed、`renderer` 168 passed，0 failed）。
+- `python3 scripts/test.py mutate rfcs/0183-backdrop-filter/mutants-3.toml`：通過（16/16 caught）。
+- `cargo fmt --check`：通過。
+- `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings）。
+- `cargo test --workspace --no-fail-fast`：63 個測試套件中 6702 passed、1 ignored、1 failed（僅 `browser` 整合測試 `window_open::new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap` 超時，詳見上方「不穩定的測試」）。
 - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。

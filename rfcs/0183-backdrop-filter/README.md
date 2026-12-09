@@ -94,7 +94,7 @@
 - `crates/paint/src/lib.rs`：
   - 當元素同時具有 `filter` 與 `backdrop-filter` 時，建立外層 `EffectNode` 承載 `backdrop-filter`（與 `opacity`）及內層 `EffectNode` 承載 `filter`，使 `filter` 只濾元素自身前景，濾後背景位於濾後前景之下，並同受外層 `opacity` 調變。
   - 依 §4.1 在文件根、`<iframe>` 根、`opacity < 1.0`、`filter.is_some()`、`backdrop_filter.is_some()`、`isolation: isolate` 與 `clip-path != none` 的 `EffectNode` 標記 `is_backdrop_root = true`（`isolation: isolate` 與 `clip-path != none` 若原本沒有 `EffectNode`，於需要時建立）。
-  - 即使帶 `backdrop-filter` 的元素背景透明、無 border 且無子元素，仍記錄一個空的繪製佔位／chunk 綁定該 `EffectNode`，確保 `layerize.rs` 不會把它略過。
+  - 即使帶 `backdrop-filter` 且 border box 面積非零的元素背景透明、無 border 且無子元素，仍於外層 backdrop `EffectNode` 下以 `DisplayItemKind::BackdropFilter` 記錄 1 筆空的佔位 `DisplayItem`（`visual_rect` 寬高為 0、`PaintOp::DrawRect` 透明），在轉為 `PaintList` 時跳過錄製（零 CPU tile raster 成本），守住 `PaintChunk.items` 非空不變式與 `PaintCache` 快取（決定 `3-1A`）。
 - `crates/paint/src/layerize.rs`：
   - 凡 `node.backdrop_filter.is_some()`，強制拆出獨立 `PendingLayer` 並設 `handed[effect.0] = true`、`definite = true`。
   - 由葉往根傳播 `has_backdrop_filter`：凡 `is_backdrop_root` 且 `has_backdrop_filter` 為 `true` 的祖先 `EffectNode`（含原本條件式的 `opacity < 1.0`），強制標為 `handed` 與 `definite`，禁止折疊。
@@ -161,10 +161,11 @@
 5. **5A（屬性／動畫範圍與分階段順序）**：支援 `backdrop-filter` 與 legacy 別名 `-webkit-backdrop-filter`，複用既有 10 個 filter 函式與 main-thread 插值（不含 SVG `url()` filter）；採由下而上 4 階段（`protocol::viz` + `viz` → CSS／style／layout → `paint`／`compositor`／`renderer` → WPT／情境／真視窗／收尾）。
 6. **1-1A（`backdrop_filter_bounds` 驗證）**：`CompositorFrame::check` 對 `backdrop_filters` 沿用 `InvalidFrameSinkMsg::Filters` 檢查；缺失、空（寬高 `<= 0`）或含非有限值的 `backdrop_filter_bounds` 由 `check()` 放行並由 `crates/viz/src/wgpu_renderer.rs` 安全視為 no-op（負半徑夾到 `0.0`），對齊 `SharedQuadState.rounded_clip` 慣例。
 7. **1-2A（結尾 `ColorMatrix` 合併）**：`backdrop_filters` 沿用 `quad_matrices_at` 與 `QuadMatrices`，將結尾最多 8 個 `ColorMatrix` 直接在 backdrop quad 的 fragment shader 乘入，不另開中間 filter pass。
+8. **3-1A（空 `backdrop-filter` 元素佔位記錄）**：於 `paint::DisplayItemKind` 新增 `BackdropFilter`，凡 `backdrop_filter` 非空且 border box 面積非零的元素皆在外層 backdrop `EffectNode` 下寫入 1 筆空 `visual_rect` 與透明 `PaintOp::DrawRect` 的佔位 `DisplayItem`，轉錄 `PaintList` 時跳過該 item（零 CPU tile raster 成本）；不允許空 `PaintChunk`，也不改動 `PaintCache` 快取格式或 `compositor_paint::PaintOp`。
 
 ## 待決定
 
-- 第 3 階段開始前：空 `backdrop-filter` 元素在 `paint` 中以何種最小記錄形式保留 chunk，以同時相容 `paint_controller` 快取與 debug 交叉檢查。
+目前無待決定事項。
 
 ## 之後的可能
 

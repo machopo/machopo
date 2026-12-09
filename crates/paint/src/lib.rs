@@ -145,6 +145,10 @@ pub enum DisplayItemKind {
     /// The canvas background, taken from the root element or `<body>`.
     DocumentBackground,
     BoxDecorationBackground,
+    /// Zero-sized placeholder anchoring a visible box's `backdrop-filter`
+    /// effect chunk when the box otherwise paints nothing; skipped when
+    /// recording into a `DisplayItemList` so empty elements raster no tiles.
+    BackdropFilter,
     /// Glyphs of one text fragment.
     Text,
     /// The background of the selected part of a text fragment (Blink's
@@ -356,6 +360,15 @@ struct Walked {
     /// time, the frame's layout being apart from the iframe's fragment.
     frames_below: bool,
     epoch: u64,
+}
+
+/// Fields passed to [`PrePaintWalk::effect_node`].
+pub(crate) struct EffectSpec {
+    pub(crate) opacity: f32,
+    pub(crate) filter: Option<compositor_paint::ImageFilter>,
+    pub(crate) backdrop_filter: Option<compositor_paint::ImageFilter>,
+    pub(crate) backdrop_filter_bounds: Option<RRectF>,
+    pub(crate) is_backdrop_root: bool,
 }
 
 /// What a fragment's walk depends on but the fragment, and the scroll
@@ -755,23 +768,25 @@ impl PrePaint {
         )
     }
 
-    /// [`Self::transform_node`] for an effect node: `opacity` and
-    /// `filter` on what `state` holds, the filter in its transform's
-    /// space, what it makes cut by its clip.
+    /// [`Self::transform_node`] for an effect node: `spec` on what `state`
+    /// holds, the filters in its transform's space, what it makes cut by its
+    /// clip.
     fn effect_node(
         &mut self,
         key: Option<NodeKey>,
         state: PropertyTreeState,
-        opacity: f32,
-        filter: Option<compositor_paint::ImageFilter>,
+        spec: EffectSpec,
     ) -> EffectNodeId {
         let parent = state.effect;
         let place = self.ids.effect.give(key, Some(parent.0));
         self.walking.push(NodePlace::Effect(place));
         let node = EffectNode {
             parent: Some(parent),
-            opacity,
-            filter,
+            opacity: spec.opacity,
+            filter: spec.filter,
+            backdrop_filter: spec.backdrop_filter,
+            backdrop_filter_bounds: spec.backdrop_filter_bounds,
+            is_backdrop_root: spec.is_backdrop_root,
             transform: state.transform,
             output_clip: state.clip,
         };
@@ -1302,16 +1317,76 @@ impl PrePaint {
                 );
             }
         }
-        // Its opacity and filter on it and all in it, as a group: what the
-        // filter makes reaches past what it filtered, and is cut by those
-        // clips, after them (Blink's effect node's `OutputClip`).
+        // Its opacity, `backdrop-filter`, `filter`, and Backdrop Root boundary
+        // (Filter Effects Level 2 §4.1). When both `backdrop-filter` and
+        // `filter` apply, `backdrop-filter` and `opacity` live on the outer
+        // node and `filter` on an inner node so `filter` affects only the
+        // element's own foreground.
         let filter = filter::image_filter(style);
-        if style.opacity < 1.0 || filter.is_some() {
+        let has_backdrop_filter = !style.rare.backdrop_filter.is_empty();
+        // A `visibility: hidden` box still establishes a Backdrop Root when
+        // `backdrop-filter` is non-`none`, but does not filter its backdrop
+        // even if a descendant overrides `visibility: visible`.
+        let backdrop_filter =
+            (style.is_visible() && fragment.size.width > 0.0 && fragment.size.height > 0.0)
+                .then(|| filter::backdrop_image_filter(style))
+                .flatten();
+        let is_backdrop_root = style.opacity < 1.0
+            || filter.is_some()
+            || has_backdrop_filter
+            || style.rare.isolation == computed_style::Isolation::Isolate
+            || fragment.clip_path.is_some();
+        if backdrop_filter.is_some() && filter.is_some() {
+            let bounds = border_rrect(fragment, offset, self.device_scale_factor);
+            let outer_state = PropertyTreeState {
+                effect: parent.effect,
+                ..local
+            };
+            let outer = self.effect_node(
+                key(NodeRole::Effect),
+                outer_state,
+                EffectSpec {
+                    opacity: style.opacity,
+                    filter: None,
+                    backdrop_filter,
+                    backdrop_filter_bounds: Some(bounds),
+                    is_backdrop_root: true,
+                },
+            );
+            let inner_state = PropertyTreeState {
+                effect: outer,
+                ..local
+            };
+            local.effect = self.effect_node(
+                key(NodeRole::Filter),
+                inner_state,
+                EffectSpec {
+                    opacity: 1.0,
+                    filter,
+                    backdrop_filter: None,
+                    backdrop_filter_bounds: None,
+                    is_backdrop_root: true,
+                },
+            );
+        } else if is_backdrop_root {
+            let bounds = backdrop_filter
+                .is_some()
+                .then(|| border_rrect(fragment, offset, self.device_scale_factor));
             let state = PropertyTreeState {
                 effect: parent.effect,
                 ..local
             };
-            local.effect = self.effect_node(key(NodeRole::Effect), state, style.opacity, filter);
+            local.effect = self.effect_node(
+                key(NodeRole::Effect),
+                state,
+                EffectSpec {
+                    opacity: style.opacity,
+                    filter,
+                    backdrop_filter,
+                    backdrop_filter_bounds: bounds,
+                    is_backdrop_root: true,
+                },
+            );
         }
         // Hidden by layout (a collapsed table row or column's cell): it and
         // what is in it are clipped away, neither painted nor hit (Blink
@@ -1658,6 +1733,21 @@ impl PrePaint {
             contents.transform,
             Transform::translate(snap_to(content_box.x, dsf), snap_to(content_box.y, dsf)),
             false,
+        );
+        state.effect = self.effect_node(
+            key(NodeRole::FrameEffect),
+            PropertyTreeState {
+                transform: origin,
+                clip: state.clip,
+                effect: state.effect,
+            },
+            EffectSpec {
+                opacity: 1.0,
+                filter: None,
+                backdrop_filter: None,
+                backdrop_filter_bounds: None,
+                is_backdrop_root: true,
+            },
         );
         let viewport_scroll = PointF::new(
             snap_to(frame.viewport_scroll.x, dsf),
@@ -2472,6 +2562,23 @@ impl Painter<'_> {
         // `visibility: hidden`: laid out, not painted (its descendants
         // may be).
         if style.is_visible() {
+            if !style.rare.backdrop_filter.is_empty()
+                && fragment.size.width > 0.0
+                && fragment.size.height > 0.0
+            {
+                self.push(
+                    state,
+                    DisplayItem {
+                        client: node,
+                        kind: DisplayItemKind::BackdropFilter,
+                        visual_rect: RectF::new(properties.offset.x, properties.offset.y, 0.0, 0.0),
+                        op: PaintOp::DrawRect {
+                            rect: RectF::default(),
+                            flags: PaintFlags::fill(Color::TRANSPARENT),
+                        },
+                    },
+                );
+            }
             self.box_shadows(node, style, &geometry, false, state);
             // A native look is drawn in place of the CSS background and
             // border (Blink's `ThemePainter::Paint`).
@@ -4775,6 +4882,10 @@ pub(crate) fn chunks_to_display_list(
         for &effect in &effects[common..] {
             let node = &trees.effect[effect.0];
             let Some(filter) = &node.filter else {
+                if node.opacity >= 1.0 {
+                    open_effects.push((effect, 0));
+                    continue;
+                }
                 list.push(
                     PaintOp::SaveLayerAlpha {
                         bounds: None,
@@ -4832,6 +4943,9 @@ pub(crate) fn chunks_to_display_list(
             list.push(PaintOp::SetMatrix { transform: matrix }, None);
         }
         for item in &artifact.items[chunk.items.clone()] {
+            if item.kind == DisplayItemKind::BackdropFilter {
+                continue;
+            }
             list.push(item.op.clone(), Some(matrix.map_rect(item.visual_rect)));
         }
         if transformed {

@@ -617,13 +617,30 @@ impl<'a> PropertyTreeManager<'a> {
                         clip: self.clip(node.output_clip),
                         opacity: node.opacity,
                         filter: node.filter.clone(),
-                        // A filter always has one; an opacity, where it
-                        // controls two or more.
-                        render_surface_reason: if node.filter.is_some() {
+                        backdrop_filter: node.backdrop_filter.clone(),
+                        backdrop_filter_bounds: node.backdrop_filter_bounds,
+                        // `backdrop-filter` and `filter` always create a render
+                        // surface; plain `opacity` only when controlling two or more.
+                        render_surface_reason: if node.backdrop_filter.is_some() {
+                            Some(RenderSurfaceReason::BackdropFilter)
+                        } else if node.filter.is_some() {
                             Some(RenderSurfaceReason::Filter)
                         } else {
                             (node.opacity < 1.0).then_some(RenderSurfaceReason::Opacity)
                         },
+                    }
+                }
+                paint::CompositedEffect::BackdropRoot(id) => {
+                    let node = &paint.effect[id.0];
+                    EffectNode {
+                        parent: Some(parent),
+                        transform: self.transform(node.transform),
+                        clip: self.clip(node.output_clip),
+                        opacity: node.opacity,
+                        filter: None,
+                        backdrop_filter: None,
+                        backdrop_filter_bounds: None,
+                        render_surface_reason: Some(RenderSurfaceReason::BackdropRoot),
                     }
                 }
                 // In the clip's space; the clip itself drawn in it.
@@ -635,6 +652,8 @@ impl<'a> PropertyTreeManager<'a> {
                         clip: self.clip(node.parent.expect("only the root has no parent")),
                         opacity: 1.0,
                         filter: None,
+                        backdrop_filter: None,
+                        backdrop_filter_bounds: None,
                         render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
                     }
                 }
@@ -646,6 +665,8 @@ impl<'a> PropertyTreeManager<'a> {
                     clip: self.clip(id),
                     opacity: 1.0,
                     filter: None,
+                    backdrop_filter: None,
+                    backdrop_filter_bounds: None,
                     render_surface_reason: Some(RenderSurfaceReason::ClipPath),
                 },
                 // Its quad cut to the clip.
@@ -655,6 +676,8 @@ impl<'a> PropertyTreeManager<'a> {
                     clip: self.clip(id),
                     opacity: 1.0,
                     filter: None,
+                    backdrop_filter: None,
+                    backdrop_filter_bounds: None,
                     render_surface_reason: Some(RenderSurfaceReason::RoundedCorner),
                 },
             };
@@ -1056,6 +1079,65 @@ mod tests {
             .filter(|l| l.properties.effect == EffectNodeId(1))
             .count();
         assert_eq!(in_filter, 2, "the scroller's background and content");
+    }
+
+    #[test]
+    fn backdrop_filter_maps_reasons_inner_filter_and_backdrop_root() {
+        use compositor::RenderSurfaceReason;
+        let (layers, trees) = compose(
+            &mut PaintArtifactCompositor::default(),
+            "<style>html, body { margin: 0 }</style>
+             <div style='isolation: isolate'>
+               <div style='opacity: 0.6'>
+                 <div style='width: 80px; height: 40px; border-radius: 8px;
+                      opacity: 0.5; backdrop-filter: blur(4px); filter: sepia(1)'></div>
+               </div>
+             </div>",
+        );
+        let [_, outer, mid, bf, inner] = &trees.effect[..] else {
+            panic!(
+                "expected root, isolate, opacity BackdropRoot, backdrop-filter, inner filter: {:?}",
+                trees.effect
+            );
+        };
+        assert_eq!(outer.render_surface_reason, None);
+        assert_eq!(
+            mid.render_surface_reason,
+            Some(RenderSurfaceReason::BackdropRoot)
+        );
+        assert_eq!(mid.opacity, 0.6);
+        assert_eq!(
+            bf.render_surface_reason,
+            Some(RenderSurfaceReason::BackdropFilter)
+        );
+        assert_eq!(bf.opacity, 0.5);
+        assert!(bf.filter.is_none());
+        assert_eq!(
+            bf.backdrop_filter,
+            Some(compositor_paint::ImageFilter::Blur { sigma: 4.0 })
+        );
+        assert_eq!(
+            bf.backdrop_filter_bounds,
+            Some(gfx::RRectF::uniform(
+                gfx::RectF::new(0.0, 0.0, 80.0, 40.0),
+                8.0,
+            ))
+        );
+        assert_eq!(inner.parent, Some(EffectNodeId(3)));
+        assert_eq!(
+            inner.render_surface_reason,
+            Some(RenderSurfaceReason::Filter)
+        );
+        assert_eq!(inner.opacity, 1.0);
+        assert!(inner.filter.is_some());
+        assert!(inner.backdrop_filter.is_none());
+        assert!(
+            layers
+                .iter()
+                .any(|l| l.properties.effect == EffectNodeId(4)
+                    && l.bounds == SizeF::new(0.0, 0.0)),
+            "empty backdrop-filter element retains a zero-sized picture layer: {layers:?}"
+        );
     }
 
     /// A path clip around layers is the compositor's: an effect

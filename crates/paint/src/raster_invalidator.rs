@@ -192,9 +192,10 @@ impl PaintedLayer {
                 .get(handed..)
                 .unwrap_or_default()
                 .iter()
-                .map(|effect| {
+                .filter_map(|effect| {
                     let node = &trees.effect[effect.0];
-                    (node.opacity, node.filter.clone(), matrix_of(node.transform))
+                    (node.opacity < 1.0 || node.filter.is_some())
+                        .then(|| (node.opacity, node.filter.clone(), matrix_of(node.transform)))
                 })
                 .collect();
             let state = ChunkState {
