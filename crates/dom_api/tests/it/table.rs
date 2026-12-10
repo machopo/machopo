@@ -1281,3 +1281,37 @@ fn pointer_event_interface_of_precedes_mouse_event() {
         assert_eq!(dom_api::INTERFACES[index].name, "PointerEvent");
     });
 }
+
+/// Trusted UI events (including `PointerEvent`) resolve `realm_document` to
+/// their `view` window's document so subframe listeners see that frame's
+/// constructors; untrusted events return `None` to keep their creator realm.
+#[test]
+fn trusted_ui_event_uses_view_document_as_realm() {
+    let mut dom = crate::TestDom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let window = cx.create_window(doc);
+        let make = |trusted: bool| {
+            let flags = dom::EventFlags {
+                trusted,
+                ..dom::EventFlags::default()
+            };
+            let event = cx.create_event(dom::names::event::POINTERDOWN, flags, None);
+            cx.set_pointer_event_data(
+                event,
+                Some(window),
+                &dom::MouseEventInfo::default(),
+                None,
+                &dom::PointerEventInfo::default(),
+                dom::PointerEventLists::default(),
+            );
+            dom::ObjectRef::Event(event)
+        };
+        let trusted = make(true);
+        let untrusted = make(false);
+        assert!(
+            dom_api::realm_document(cx, trusted).is_some_and(|found| elise::Gc::ptr_eq(found, doc))
+        );
+        assert!(dom_api::realm_document(cx, untrusted).is_none());
+    });
+}

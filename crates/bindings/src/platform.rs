@@ -76,8 +76,8 @@ pub fn initialize_with_flags(flags: &str) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        // TODO: ship ICU data (e.g. via `deno_core_icudata`) and call
-        // `v8::icu::set_common_data_*` here so `Intl` works.
+        // ICU data is statically linked into `librusty_v8`, so no explicit
+        // `v8::icu::set_common_data_*` call is required for `Intl`.
         // V8's foreground tasks are the embedder's to schedule
         // (`platform_tasks`), as Blink's `gin::V8Platform`'s are.
         let platform = v8::new_custom_platform(

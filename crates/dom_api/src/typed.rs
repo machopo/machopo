@@ -8508,6 +8508,12 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
             cx.performance_window(target)
         }
         ObjectRef::EventTarget(target) => cx.target_window(dom::TargetRef::EventTarget(target)),
+        // Trusted UI/mouse/pointer/keyboard/focus events wrap in their target
+        // window's realm rather than whichever caller context first invokes a
+        // listener; untrusted events retain their constructing realm.
+        ObjectRef::Event(event) if cx.event_flags(event).trusted => {
+            cx.ui_event_view_and_detail(event).0
+        }
         _ => None,
     };
     if let Some(window) = window {
