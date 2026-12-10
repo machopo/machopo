@@ -72,6 +72,7 @@ use smallvec::SmallVec;
 pub use background::{
     BackgroundImages, Caret, CaretPosition, RemoteFramePaint, SelectionColors, TextSelection,
 };
+pub use cull_rect::Viewport;
 use hit_test::hittable;
 pub use hit_test::{
     AttributedFrame, AttributionRect, AttributionSpace, FrameAttributionRegion, HitTestResult,
@@ -1801,6 +1802,7 @@ pub fn paint(
     document_size: SizeF,
     images: &dyn BackgroundImages,
 ) -> PaintArtifact {
+    let expansions = cull_rect::Expansions::default();
     paint_with(
         layout_view,
         pre,
@@ -1808,7 +1810,7 @@ pub fn paint(
         images,
         None,
         &mut PaintCache::default(),
-        cull_rect::CullRects::default(),
+        cull_rect::CullRects::new(&expansions),
         &cull_rect::Changes::default(),
     )
     .0
@@ -1832,7 +1834,7 @@ fn paint_with(
     images: &dyn BackgroundImages,
     previous: Option<&Previous>,
     cache: &mut PaintCache,
-    cull_rects: cull_rect::CullRects,
+    cull_rects: cull_rect::CullRects<'_>,
     changes: &cull_rect::Changes,
 ) -> (
     PaintArtifact,
@@ -1840,6 +1842,8 @@ fn paint_with(
     Vec<cull_rect::Judged>,
 ) {
     let _span = trace_event::trace_event!("Paint");
+    #[cfg(debug_assertions)]
+    let expansions = cull_rects.expansions();
     let mut painter = Painter {
         pre,
         images,
@@ -1884,7 +1888,7 @@ fn paint_with(
     );
     let mut artifact = painter.artifact;
     #[cfg(debug_assertions)]
-    hit_test::assert_recorded(layout_view, pre, &artifact.hit_test);
+    hit_test::assert_recorded(layout_view, pre, &artifact.hit_test, expansions);
     if let Some(previous) = previous {
         artifact.cached = Some(CachedItems {
             from: previous.artifact.id,
@@ -1909,7 +1913,7 @@ struct Painter<'a> {
     /// The stacking contexts being painted, innermost last.
     stacking: Vec<Stacking>,
     /// This paint's states' cull rects.
-    cull_rects: cull_rect::CullRects,
+    cull_rects: cull_rect::CullRects<'a>,
     /// Which states' cull rects may be other than in the last paint.
     changes: &'a cull_rect::Changes,
     /// The cull rects the stacking contexts judged their own boxes at, in

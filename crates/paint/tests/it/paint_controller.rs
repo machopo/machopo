@@ -34,6 +34,9 @@ struct Page {
     history: Vec<(PaintedLayer, PaintedLayer)>,
     /// What is drawn as selected.
     selected: Selected,
+    /// Where the frame's viewport is scrolled, paint recording what the
+    /// compositor scrolls as the frame does; `None`: all of it.
+    viewport: Option<gfx::PointF>,
 }
 
 /// What is drawn as selected, by text node (and `<br>`), and the caret
@@ -62,6 +65,9 @@ impl paint::BackgroundImages for Selected {
 struct Painted {
     artifact: Arc<PaintArtifact>,
     invalidation: Vec<RectF>,
+    /// Whether a scroller's record changed before it, if paint recorded
+    /// what the compositor scrolls as the frame does.
+    recorded_anew: Option<bool>,
 }
 
 impl Page {
@@ -86,9 +92,25 @@ impl Page {
             layer: None,
             history: Vec::new(),
             selected: Selected::default(),
+            viewport: None,
         };
         page.paint();
         page
+    }
+
+    /// [`Page::new`], paint recording what the compositor scrolls as the
+    /// frame does, the viewport at the document's start.
+    fn recording_near(html: &str) -> Self {
+        let mut page = Self::of(page::Page::new(html));
+        page.viewport = Some(gfx::PointF::new(0.0, 0.0));
+        page.paint();
+        page
+    }
+
+    /// The frame's viewport scrolled to `offset`, then painted.
+    fn scroll_viewport(&mut self, offset: gfx::PointF) -> Painted {
+        self.viewport = Some(offset);
+        self.paint()
     }
 
     fn id(&self, id: &str) -> NodeId {
@@ -161,8 +183,30 @@ impl Page {
             self.pre.take().filter(|_| !self.fresh_pre_paints),
         );
         let document = layout::document_size(&view);
+        let recorded_anew = self.viewport.map(|offset| {
+            let viewport = paint::Viewport {
+                size: VIEWPORT,
+                document,
+                origin: layout::document_origin(&view),
+                user_scrollable_x: true,
+                user_scrollable_y: true,
+                main_frame: true,
+            };
+            let composited = paint::composited_scrollers(&pre.trees);
+            self.controller.update_scroll_records(
+                &pre,
+                &composited,
+                &self.scroll,
+                Some((&viewport, offset)),
+            )
+        });
         let artifact = self.controller.paint(&view, &pre, document, &self.selected);
-        let fresh = Arc::new(paint::paint(&view, &pre, document, &self.selected));
+        let fresh = self.controller.with_same_records_for_testing().paint(
+            &view,
+            &pre,
+            document,
+            &self.selected,
+        );
         assert_eq!(
             artifact.items, fresh.items,
             "the items painting everything gives"
@@ -197,6 +241,7 @@ impl Page {
         Painted {
             artifact,
             invalidation,
+            recorded_anew,
         }
     }
 }
@@ -1490,4 +1535,59 @@ fn what_scrolling_a_clip_walks() {
             assert_eq!((walked, whole, culled), counts, "{html}");
         }
     }
+}
+
+/// The viewport scrolled less than far enough, its record stays: every
+/// stacking context is taken whole. Far enough, the record moves: the
+/// stacking contexts it cuts are walked, only what was culled painted
+/// anew; one in a container that is a layer, whose record stays, is
+/// checked against it and taken whole.
+#[test]
+fn the_viewports_record_moving_walks_what_it_cuts() {
+    let mut page = Page::recording_near(
+        "<style>html, body { margin: 0 } .box { height: 10px; background-color: green }</style>\
+         <div style='overflow: auto; width: 400px; height: 300px'>\
+         <div style='isolation: isolate'><div class=box></div><div style='height: 1000px'></div></div></div>\
+         <div id=far class=box style='margin-top: 4400px'></div>\
+         <div style='height: 9000px'></div>",
+    );
+    let far = page.id("far");
+    let painted = page.scroll_viewport(gfx::PointF::new(0.0, 500.0));
+    assert_eq!(painted.recorded_anew, Some(false));
+    assert!(painted.repainted().is_empty());
+    let (walked, taken) = page.controller.walked_for_testing();
+    assert_eq!((walked, taken), (0, 1));
+    let painted = page.scroll_viewport(gfx::PointF::new(0.0, 600.0));
+    assert_eq!(painted.recorded_anew, Some(true));
+    assert_eq!(painted.repainted(), BTreeSet::from([Some(far)]));
+    let (_, taken) = page.controller.walked_for_testing();
+    assert_eq!(taken, 1, "the container's");
+    assert!(page.controller.rechecked_for_testing() >= 1);
+}
+
+/// A container that is a layer scrolled far enough records anew, and the
+/// stacking context in it is walked, painting anew only what was culled;
+/// the one in another container is taken whole.
+#[test]
+fn a_containers_record_moving_walks_only_what_it_cuts() {
+    let container = |id: &str| {
+        format!(
+            "<div id={id} class=s><div style='isolation: isolate'>\
+             <div class=box></div><div id={id}_far class=box style='margin-top: 4300px'></div>\
+             <div style='height: 10000px'></div></div></div>"
+        )
+    };
+    let mut page = Page::recording_near(&format!(
+        "<style>html, body {{ margin: 0 }} .s {{ overflow: auto; width: 400px; height: 300px }} \
+         .box {{ height: 10px; background-color: green }}</style>{}{}",
+        container("a"),
+        container("b")
+    ));
+    let (a, a_far) = (page.id("a"), page.id("a_far"));
+    page.scroll.insert(a, gfx::PointF::new(0.0, 600.0));
+    let painted = page.paint();
+    assert_eq!(painted.recorded_anew, Some(true));
+    assert_eq!(painted.repainted(), BTreeSet::from([Some(a_far)]));
+    let (_, taken) = page.controller.walked_for_testing();
+    assert_eq!(taken, 1, "b's");
 }

@@ -1692,7 +1692,24 @@ impl FrameView {
         let moved = composited_sticky_keys(&pre.trees, &layers);
         let mut sticky = self.stuck().offsets;
         sticky.retain(|key, _| !moved.contains(key));
-        if !(self.paint_dirty || self.output.is_none() || sticky != self.painted_sticky) {
+        // What paint records of what the compositor scrolls moves only once
+        // it is scrolled far enough toward what isn't recorded: a frame
+        // scrolled less takes the last paint.
+        let viewport = self.cull_viewport();
+        let offsets = self.scroll_offsets();
+        let recorded_anew = self.paint_controller.update_scroll_records(
+            pre,
+            &layers,
+            &offsets,
+            viewport
+                .as_ref()
+                .map(|viewport| (viewport, self.scroll.viewport)),
+        );
+        if !(self.paint_dirty
+            || recorded_anew
+            || self.output.is_none()
+            || sticky != self.painted_sticky)
+        {
             trace_event::in_scope(
                 trace_event::trace_event!("FrameView::take_canvas_textures"),
                 || {
@@ -2585,6 +2602,20 @@ impl FrameView {
             .any(|(element, _)| !self.composited.contains(element));
         self.paint_dirty |= repaint;
         repaint
+    }
+
+    /// The frame's viewport as paint records the document around it: as the
+    /// compositor scrolls it. `None` before the first layout.
+    fn cull_viewport(&self) -> Option<paint::Viewport> {
+        let viewport = self.scroll.viewport_node?;
+        Some(paint::Viewport {
+            size: viewport.node.container_bounds,
+            document: viewport.node.bounds,
+            origin: viewport.origin,
+            user_scrollable_x: viewport.node.user_scrollable_horizontal,
+            user_scrollable_y: viewport.node.user_scrollable_vertical,
+            main_frame: self.is_main_frame,
+        })
     }
 }
 
@@ -4461,6 +4492,51 @@ mod tests {
             .find(|node| node.sticky.is_some())
             .and_then(|node| node.matrix.as_translation());
         assert_eq!(at, Some(PointF::new(0.0, 20.0)));
+    }
+
+    /// Paint records the document only as far as 4000 px past the
+    /// viewport, which the compositor scrolls: scrolled less than far
+    /// enough from where that was worked out, the frame (the scroll steps
+    /// ask for one) takes the last paint; far enough, it records what is
+    /// near where it is. A container that is a layer, likewise.
+    #[test]
+    fn what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=s style='overflow: auto; width: 200px; height: 600px'>\
+             <div id=in style='margin-top: 4700px; height: 10px; background: green'></div>\
+             <div style='height: 9000px'></div></div>\
+             <div id=far style='margin-top: 3600px; height: 10px; background: green'></div>\
+             <div style='height: 9000px'></div>",
+        );
+        let document = page.view.document.clone();
+        let (s, inside, far) = page.dom.read(|cx| {
+            let id = |id| cx.node_id(cx.element_by_id(document.get(cx.gc), id).unwrap());
+            (id("s"), id("in"), id("far"))
+        });
+        let first = page.update(SIZE, 1.0);
+        let painted = |page: &Page, node| {
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            artifact.items.iter().any(|item| item.client == Some(node))
+        };
+        assert!(!painted(&page, far) && !painted(&page, inside));
+        let scroll = |page: &mut Page, viewport: f32, container: f32| {
+            page.view.apply_compositor_scroll(&CompositorScrollDelta {
+                document: page.view.document_id(),
+                viewport: PointF::new(0.0, viewport),
+                containers: vec![(compositing::element_id(s), PointF::new(0.0, container))],
+            })
+        };
+        scroll(&mut page, 500.0, 500.0);
+        let second = page.update(SIZE, 1.0);
+        assert!(Arc::ptr_eq(&first, &second), "nothing painted");
+        scroll(&mut page, 100.0, 0.0);
+        let third = page.update(SIZE, 1.0);
+        assert!(!Arc::ptr_eq(&second, &third), "painted again");
+        assert!(painted(&page, far) && !painted(&page, inside));
+        scroll(&mut page, 0.0, 100.0);
+        page.update(SIZE, 1.0);
+        assert!(painted(&page, inside));
     }
 
     /// A wheel over a child frame scrolls it first, then, at its end, the

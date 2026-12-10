@@ -4,15 +4,18 @@
 //! A state's cull rect is its clips', mapped into its space, out to a
 //! transform the compositor moves (the scroll of a container that is a
 //! layer or of the main frame, a sticky box it moves) or to the output clip
-//! of a filter that moves pixels. (Debug builds check the targets for hit
-//! testing against the fragment tree, culled the same.)
+//! of a filter that moves pixels. Where the compositor scrolls, paint
+//! records as far as a rect around the scrollport, kept until scrolled far
+//! enough, if the frame gives it the scroll offsets first (the renderer
+//! always does). (Debug builds check the targets for hit testing against
+//! the fragment tree, culled the same.)
 
 use std::sync::Arc;
 
 use gfx::{ImageData, PointF, Size, SizeF};
 use paint::{DisplayItemKind, PaintArtifact, PaintController};
 
-use crate::page::{Frames, Page};
+use crate::page::{Frames, Page, find};
 
 const VIEWPORT: SizeF = SizeF::new(800.0, 600.0);
 
@@ -33,6 +36,80 @@ fn paint_scrolled(
     let mut controller = PaintController::default();
     let artifact = controller.paint(&view, &pre, layout::document_size(&view), images);
     (artifact, controller.culled_for_testing())
+}
+
+/// The frame's viewport as a test gives it to paint, which records what
+/// the compositor scrolls around it.
+#[derive(Clone, Copy)]
+struct Frame {
+    size: SizeF,
+    /// Its scroll offset.
+    at: PointF,
+    user_scrollable: bool,
+    main_frame: bool,
+}
+
+impl Frame {
+    /// The main frame's, 800×600, the user scrolling it, scrolled to `y`.
+    fn at(y: f32) -> Self {
+        Self {
+            size: VIEWPORT,
+            at: PointF::new(0.0, y),
+            user_scrollable: true,
+            main_frame: true,
+        }
+    }
+}
+
+/// `page` laid out in `frame`'s viewport (800×600 if none) and painted by
+/// `controller` recording what the compositor scrolls as the frame does:
+/// around its viewport, if it has one (`frame`), and its scroll containers
+/// `scroll`ed (by id). With whether a record changed first.
+fn paint_recording(
+    page: &mut Page,
+    controller: &mut PaintController,
+    frame: Option<Frame>,
+    scroll: &[(&str, PointF)],
+) -> (Arc<PaintArtifact>, bool) {
+    let size = frame.map_or(VIEWPORT, |frame| frame.size);
+    let view = page.lay_out(size);
+    let offsets: paint::ScrollOffsets = scroll
+        .iter()
+        .map(|&(id, offset)| (page.id(id), offset))
+        .collect();
+    let pre = paint::pre_paint(&view, &offsets, 1.0);
+    let document = layout::document_size(&view);
+    let viewport = frame.map(|frame| {
+        let viewport = paint::Viewport {
+            size,
+            document,
+            origin: layout::document_origin(&view),
+            user_scrollable_x: frame.user_scrollable,
+            user_scrollable_y: frame.user_scrollable,
+            main_frame: frame.main_frame,
+        };
+        (viewport, frame.at)
+    });
+    let composited = paint::composited_scrollers(&pre.trees);
+    let viewport = viewport.as_ref().map(|(viewport, at)| (viewport, *at));
+    let recorded_anew = controller.update_scroll_records(&pre, &composited, &offsets, viewport);
+    let artifact = controller.paint(&view, &pre, document, &());
+    (artifact, recorded_anew)
+}
+
+/// `html` painted recording what the compositor scrolls as the main frame
+/// does, its viewport at the document's start, and its page.
+fn paint_near(html: &str) -> (Arc<PaintArtifact>, Page) {
+    paint_near_in(html, Frame::at(0.0))
+}
+
+/// `html` painted recording what the compositor scrolls as a frame with
+/// viewport `frame` does, and its page.
+fn paint_near_in(html: &str, frame: Frame) -> (Arc<PaintArtifact>, Page) {
+    let mut page = Page::new(html);
+    let (artifact, _) =
+        paint_recording(&mut page, &mut PaintController::default(), Some(frame), &[]);
+    (artifact, page)
 }
 
 /// `html` painted, its page, and how many boxes it culled.
@@ -382,5 +459,311 @@ fn a_culled_boxs_caret_is_not_painted() {
             .filter(|item| item.kind == DisplayItemKind::Caret)
             .count();
         assert_eq!(carets, painted, "scrolled {scrolled}");
+    }
+}
+
+const NEAR: &str = "<style>html, body { margin: 0 } \
+    .box { height: 10px; background-color: green }</style>";
+
+/// The frame's viewport, which the user scrolls only down, records the
+/// document as far as 4000 px below it (Blink's default): a box 3 px
+/// farther, as far as snapping may add, isn't painted. Nor one above the
+/// document's start, which no scrolling shows.
+#[test]
+fn the_viewport_records_the_document_near_it() {
+    let (artifact, page) = paint_near(&format!(
+        "{NEAR}<div id=above class=box style='position: absolute; top: -50px; width: 10px'></div>\
+         <div id=top class=box></div>\
+         <div id=near class=box style='margin-top: 4580px'></div>\
+         <div id=far class=box style='margin-top: 23px'></div>\
+         <div style='height: 20000px'></div>"
+    ));
+    let ids = ["above", "top", "near", "far"];
+    assert_eq!(painted(&artifact, &page, &ids), ["top", "near"]);
+}
+
+/// The viewport's record stays where it was until the viewport is scrolled
+/// 512 px from there (Blink's default) toward what it doesn't record,
+/// either way, to where the record reaches more than 512 px past it: then
+/// it records around where it is. Scrolled to where the record reaches the
+/// document's end, though no farther than that past it, it records anew
+/// too: scrolling on would never show more. Not once it reaches all there
+/// is that way.
+#[test]
+fn the_viewports_record_moves_once_scrolled_far_enough() {
+    let mut page = Page::new(&format!(
+        "{NEAR}<div id=top class=box></div>\
+         <div id=far class=box style='margin-top: 4630px'></div>\
+         <div id=end class=box style='margin-top: 4840px'></div>"
+    ));
+    let mut controller = PaintController::default();
+    let ids = ["top", "far", "end"];
+    let mut scroll_to = |y: f32| {
+        let frame = Some(Frame::at(y));
+        let (artifact, recorded_anew) = paint_recording(&mut page, &mut controller, frame, &[]);
+        (painted(&artifact, &page, &ids), recorded_anew)
+    };
+    assert_eq!(scroll_to(0.0), (vec!["top"], true));
+    assert_eq!(scroll_to(511.0), (vec!["top"], false));
+    // Up from there is no farther.
+    assert_eq!(scroll_to(0.0), (vec!["top"], false));
+    // Reaching 5112 px, as far as 4600 and 512.
+    assert_eq!(scroll_to(512.0), (vec!["top"], false));
+    assert_eq!(scroll_to(513.0), (vec!["top", "far"], true));
+    // From 388 px to 8988.
+    assert_eq!(scroll_to(4388.0), (vec!["far"], true));
+    // Reaching the end, 9500 px, as far as 8988 and 512.
+    assert_eq!(scroll_to(4900.0), (vec!["far", "end"], true));
+    assert_eq!(scroll_to(5500.0), (vec!["far", "end"], false));
+    // Back up, toward the start it doesn't reach.
+    assert_eq!(scroll_to(4300.0), (vec!["far"], true));
+    // Reaching the start, as far as 300 and 512.
+    assert_eq!(scroll_to(3788.0), (vec!["top", "far"], true));
+}
+
+/// A viewport the user scrolls both ways records half as far each way,
+/// 2000 px; what one way can't use, as far as it doesn't scroll, goes to
+/// the other.
+#[test]
+fn a_viewport_scrolled_both_ways_records_half_as_far_each_way() {
+    let style = "<style>html, body { margin: 0 } \
+                 .box { position: absolute; width: 10px; height: 10px; background-color: green }</style>";
+    let (artifact, page) = paint_near(&format!(
+        "{style}<div id=right class=box style='left: 2780px; top: 0'></div>\
+         <div id=past_right class=box style='left: 2810px; top: 0'></div>\
+         <div id=below class=box style='left: 0; top: 2580px'></div>\
+         <div id=past_below class=box style='left: 0; top: 2610px'></div>\
+         <div style='width: 5000px; height: 9000px'></div>"
+    ));
+    let ids = ["right", "past_right", "below", "past_below"];
+    assert_eq!(painted(&artifact, &page, &ids), ["right", "below"]);
+    // 300 px to scroll across: the other 1700 go down.
+    let (artifact, page) = paint_near(&format!(
+        "{style}<div id=below class=box style='left: 0; top: 2610px'></div>\
+         <div id=far_below class=box style='left: 0; top: 4280px'></div>\
+         <div id=past_far_below class=box style='left: 0; top: 4310px'></div>\
+         <div style='width: 1100px; height: 9000px'></div>"
+    ));
+    let ids = ["below", "far_below", "past_far_below"];
+    assert_eq!(painted(&artifact, &page, &ids), ["below", "far_below"]);
+    // 300 px to scroll down: the other 1700 go across.
+    let (artifact, page) = paint_near(&format!(
+        "{style}<div id=far_right class=box style='left: 4480px; top: 0'></div>\
+         <div id=past_far_right class=box style='left: 4510px; top: 0'></div>\
+         <div style='width: 9000px; height: 900px'></div>"
+    ));
+    let ids = ["far_right", "past_far_right"];
+    assert_eq!(painted(&artifact, &page, &ids), ["far_right"]);
+}
+
+/// A viewport the user can't scroll (`overflow: hidden`), which script
+/// scrolls, records only what it shows, anew wherever it is scrolled.
+#[test]
+fn a_viewport_the_user_cant_scroll_records_what_it_shows() {
+    let mut page = Page::new(&format!(
+        "{NEAR}<style>html {{ overflow: hidden }}</style>\
+         <div id=top class=box></div>\
+         <div id=below class=box style='margin-top: 600px'></div>\
+         <div style='width: 2000px; height: 9000px'></div>"
+    ));
+    let mut controller = PaintController::default();
+    let ids = ["top", "below"];
+    let mut scroll_to = |x: f32, y: f32| {
+        let frame = Frame {
+            at: PointF::new(x, y),
+            user_scrollable: false,
+            ..Frame::at(y)
+        };
+        let (artifact, recorded_anew) =
+            paint_recording(&mut page, &mut controller, Some(frame), &[]);
+        (painted(&artifact, &page, &ids), recorded_anew)
+    };
+    assert_eq!(scroll_to(0.0, 0.0), (vec!["top"], true));
+    assert_eq!(scroll_to(0.0, 0.0), (vec!["top"], false));
+    assert_eq!(scroll_to(0.0, 1.0), (vec!["top"], true));
+    assert_eq!(scroll_to(1.0, 1.0), (vec!["top"], true));
+    assert_eq!(scroll_to(1.0, 100.0), (vec!["below"], true));
+}
+
+/// A document laid out right to left starts scrolled to its right end,
+/// the scroll origin: the viewport records as far left of it.
+#[test]
+fn a_right_to_left_viewport_records_to_its_left() {
+    let (artifact, page) = paint_near(
+        "<html dir=rtl><style>html, body { margin: 0 } \
+         .box { position: absolute; width: 10px; height: 10px; background-color: green }</style>\
+         <div id=left class=box style='left: -1990px; top: 0'></div>\
+         <div id=past_left class=box style='left: -2030px; top: 0'></div>\
+         <div style='width: 5000px; height: 9000px'></div>",
+    );
+    let ids = ["left", "past_left"];
+    assert_eq!(painted(&artifact, &page, &ids), ["left"]);
+}
+
+/// The viewport of an out-of-process child frame no larger than
+/// 100000 px² is a small scroller's: it records only 1024 px past it. The
+/// main frame's never is.
+#[test]
+fn a_child_frames_small_viewport_records_the_least() {
+    for (main_frame, reach) in [(false, 1324.0), (true, 4300.0)] {
+        let frame = Frame {
+            size: SizeF::new(300.0, 300.0),
+            main_frame,
+            ..Frame::at(0.0)
+        };
+        let (artifact, page) = paint_near_in(
+            &format!(
+                "{NEAR}<div id=near class=box style='margin-top: {}px'></div>\
+                 <div id=far class=box style='margin-top: 23px'></div>\
+                 <div style='height: 20000px'></div>",
+                reach - 10.0
+            ),
+            frame,
+        );
+        let ids = ["near", "far"];
+        assert_eq!(
+            painted(&artifact, &page, &ids),
+            ["near"],
+            "main frame: {main_frame}"
+        );
+    }
+}
+
+/// A scroll container that is a layer records what is in it as far as
+/// 4000 px past its scrollport; one whose scrollport is no larger than
+/// 100000 px², only 1024 px: as far each way if it scrolls both, the least
+/// a record reaches.
+#[test]
+fn a_container_that_is_a_layer_records_what_is_near_its_scrollport() {
+    for (size, reach) in [
+        ("width: 400px; height: 300px", 4300.0),
+        ("width: 400px; height: 250px", 1274.0),
+        ("width: 200px; height: 200px", 1224.0),
+    ] {
+        let (artifact, page) = paint_near(&format!(
+            "{NEAR}<div style='overflow: auto; {size}'>\
+             <div id=near class=box style='margin-top: {}px'></div>\
+             <div id=far class=box style='margin-top: 23px'></div>\
+             <div style='height: 20000px'></div></div>",
+            reach - 10.0
+        ));
+        assert_eq!(
+            painted(&artifact, &page, &["near", "far"]),
+            ["near"],
+            "{size}"
+        );
+    }
+    let (artifact, page) = paint_near(&format!(
+        "{NEAR}<div style='overflow: auto; position: relative; width: 200px; height: 200px'>\
+         <div id=right class=box style='position: absolute; width: 10px; left: 1214px'></div>\
+         <div id=past_right class=box style='position: absolute; width: 10px; left: 1247px'></div>\
+         <div style='width: 5000px; height: 5000px'></div></div>"
+    ));
+    assert_eq!(
+        painted(&artifact, &page, &["right", "past_right"]),
+        ["right"]
+    );
+}
+
+/// A container that is a layer under a scale records as far as 4000 px of
+/// the root's space reach into its own, the least if it is scaled
+/// unevenly: under `scale(0.5)` 8000 px, under `scale(0.5, 2)` 2000. Under
+/// a scale so small that would pass 2^25 px, it is taken as flat, and
+/// records 4000 px.
+#[test]
+fn a_scaled_container_records_as_far_as_the_roots_space_reaches() {
+    for (scale, reach) in [("0.5", 8300.0), ("0.5, 2", 2300.0), ("0.0001", 4300.0)] {
+        let (artifact, page) = paint_near(&format!(
+            "{NEAR}<div style='overflow: auto; width: 400px; height: 300px; \
+             transform: scale({scale}); transform-origin: 0 0'>\
+             <div id=near class=box style='margin-top: {}px'></div>\
+             <div id=far class=box style='margin-top: 23px'></div>\
+             <div style='height: 20000px'></div></div>",
+            reach - 10.0
+        ));
+        assert_eq!(
+            painted(&artifact, &page, &["near", "far"]),
+            ["near"],
+            "scale({scale})"
+        );
+    }
+}
+
+/// A container that is a layer whose bounds changed records anew where it
+/// is. Painted before that, paint not told where to record, nothing past
+/// the container cuts what is in it: no record was worked out for it as it
+/// is.
+#[test]
+fn a_container_that_changed_records_anew() {
+    let mut page = Page::new(&format!(
+        "{NEAR}<div id=s style='overflow: auto; width: 400px; height: 300px'>\
+         <div id=far class=box style='margin-top: 4400px'></div>\
+         <div style='height: 20000px'></div></div>"
+    ));
+    let mut controller = PaintController::default();
+    let frame = Some(Frame::at(0.0));
+    let (artifact, _) = paint_recording(&mut page, &mut controller, frame, &[]);
+    assert!(painted(&artifact, &page, &["far"]).is_empty());
+    page.change(|cx, document| {
+        let style = "overflow: auto; width: 400px; height: 1000px";
+        cx.set_attribute(find(cx, document, "s"), "style", style);
+    });
+    let view = page.lay_out(VIEWPORT);
+    let pre = paint::pre_paint(&view, &paint::ScrollOffsets::default(), 1.0);
+    let artifact = controller.paint(&view, &pre, layout::document_size(&view), &());
+    assert_eq!(painted(&artifact, &page, &["far"]), ["far"]);
+    let (artifact, recorded_anew) = paint_recording(&mut page, &mut controller, frame, &[]);
+    assert_eq!(
+        (painted(&artifact, &page, &["far"]), recorded_anew),
+        (vec!["far"], true)
+    );
+}
+
+/// A record that goes is a change too: a container's once it is no longer
+/// a layer (the user can't scroll it), the viewport's once the frame has
+/// none. A container that isn't a layer has none: scrolled (by script), it
+/// changes no record.
+#[test]
+fn a_record_that_goes_is_a_change() {
+    let mut page = Page::new(&format!(
+        "{NEAR}<div id=s style='overflow: auto; width: 400px; height: 300px'>\
+         <div style='height: 1000px'></div></div>"
+    ));
+    let mut controller = PaintController::default();
+    let mut paint = |page: &mut Page, frame: Option<Frame>, scroll: &[(&str, PointF)]| {
+        paint_recording(page, &mut controller, frame, scroll).1
+    };
+    let frame = Some(Frame::at(0.0));
+    assert!(paint(&mut page, frame, &[]));
+    assert!(!paint(&mut page, frame, &[]));
+    page.change(|cx, document| {
+        let style = "overflow: hidden; width: 400px; height: 300px";
+        cx.set_attribute(find(cx, document, "s"), "style", style);
+    });
+    assert!(paint(&mut page, frame, &[]));
+    assert!(!paint(&mut page, frame, &[("s", PointF::new(0.0, 600.0))]));
+    assert!(paint(&mut page, None, &[]));
+    assert!(!paint(&mut page, None, &[]));
+}
+
+/// What is in a container that is a layer is judged by its record however
+/// the container is scrolled; but all of it is culled if the container is
+/// outside what is recorded around it, the viewport's record: a box
+/// stacked in it isn't painted.
+#[test]
+fn a_container_outside_the_viewports_record_records_nothing() {
+    for (top, shown) in [(4000, true), (5000, false)] {
+        let (artifact, page) = paint_near(&format!(
+            "{NEAR}<div style='height: {top}px'></div>\
+             <div style='overflow: auto; width: 400px; height: 300px'>\
+             <div id=stacked class=box style='position: relative'></div>\
+             <div style='height: 1000px'></div></div>\
+             <div style='height: 5000px'></div>"
+        ));
+        assert_eq!(
+            painted(&artifact, &page, &["stacked"]).len(),
+            usize::from(shown),
+            "{top}"
+        );
     }
 }

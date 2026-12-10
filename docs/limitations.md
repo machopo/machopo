@@ -219,7 +219,7 @@
   - 邊長超過 65,535 的 canvas 畫不出東西。
   - 沒有外框線的彩色 glyph（只有 COLR 的 paint）沒有 ink：`measureText` 的 `actualBoundingBox*` 是 0，頁面上這種 glyph 畫到 text box 外的部分在別的 tile 裡被切掉。
 - raster 的 playback panic 時（沒開 debug assertions 的 build），那個 tile 留成底色，要等它的內容下次失效才重畫；canvas 那一次 flush 剩下的不畫，已經寫回 bitmap 的留著（`putImageData` 之前的，或最後寫到一半的）。DevTools 的 Console 有警告。Rust 預設的 panic hook 每次都印一行到 stderr，不受「第一次和次數翻倍才記」的限制：每次重畫都 panic 的 tile 會一直印。
-- paint 只照不重新 paint 就不會動的 clip 跳過盒子（不是 layer 的捲動容器、使用者捲不動的子 frame 的 viewport 這些）：成為 layer 的捲動容器裡和主 frame 的 viewport 外的，每一步照樣把每個變了的 fragment 都轉成 `PaintOp`，文字的 run 每個 glyph 都放一次（Blink 的 `CullRect` 只畫和可見範圍往外擴一段相交的）。很長的文字（Speedometer 的 Editor-TipTap，23 萬個 glyph，在 `overflow: auto` 的容器裡）每一步在 paint 上約花 2 ms（release），大部分是畫面外的。
+- paint 照盒子跳過看不到的（成為 layer 的捲動容器和 frame 的 viewport 照它們記錄的範圍，其他的照不重新 paint 就不會動的 clip），沒跳過的盒子每一行都畫；Blink 照每一行的 ink 範圍在 block 的方向上跳過。一個 block 裡行很多時（很長的 `<pre>`、沒分段的長文字），記錄的範圍外的行照樣變成 item：一段約 2 萬行（48 萬 px 高）的文字，每次 paint 約 7 萬個 item（Chrome 152 是 595 個），旁邊一個小盒子換顏色時 paint 階段約 20 ms（`perf` profile，Linux；Chrome 0.85 ms），這一段移動時約 35 ms（Chrome 8.7 ms）。
 - script 每個 frame 捲使用者捲不動的容器時，容器所在的 stacking context 每次重走，盒子照舊從上次拿 item（Blink 也重畫它）；裡面整個看得到的 stacking context 也重走，Blink 沿用整個畫完的（`kFullyPainted`）。
 - 比 1 個 device pixel 還薄的背景（例如 `height: 0.25px`）對齊之後可能變成 0，整個不見；Chrome 至少畫 1 個 device pixel。
 - border 寬度只在 paint 時取整到 device pixel，layout 照舊用沒取整的寬度（Blink 在 style 時就取整）：border 和裡面的東西之間可能差不到 1 個 device px（layout 不知道 device scale factor）。
@@ -243,7 +243,7 @@
 ## 捲動
 
 - 沒有捲軸：不畫，也不佔 layout 的寬度。
-- `wheel` 事件：有 blocking listener（不是 passive 的 `wheel` / `mousewheel`）的元素和 flat tree 裡在它底下的元素的盒子是 wheel event handler region（root element 也算 document 和 window 的，shadow tree 最上層的元素也算 shadow root 的），上面的滾輪等 main thread，JS 卡住時捲不動；區域外 compositor 先捲，事件不能取消。區域照盒子的範圍，`pointer-events: none` 的盒子不算；SVG 的文字的每個字元照 `<text>` 的，`<tspan>` 自己的 listener 不算；listener 加減、盒子移動要到下一個 frame 才更新區域（Chrome 也是）。target 已經被回收的 listener 還算「頁面可能有 `wheel` listener」，compositor 照樣把捲過的滾輪轉給 main 分派（多花一點，結果一樣）。`deltaMode` 一律是像素；`wheelDelta` 照 Blink 的建構子從 `deltaY` 算（`-deltaY`），不是平台的刻度；沒有 touchpad 的 phase 和 momentum。
+- `wheel` 事件：有 blocking listener（不是 passive 的 `wheel` / `mousewheel`）的元素和 flat tree 裡在它底下的元素的盒子是 wheel event handler region（root element 也算 document 和 window 的，shadow tree 最上層的元素也算 shadow root 的），上面的滾輪等 main thread，JS 卡住時捲不動；區域外 compositor 先捲，事件不能取消。區域照盒子的範圍，`pointer-events: none` 的盒子不算；SVG 的文字的每個字元照 `<text>` 的，`<tspan>` 自己的 listener 不算；listener 加減、盒子移動要到下一個 frame 才更新區域（Chrome 也是）；paint 只記錄 viewport 和成為 layer 的捲動容器的 scrollport 往外約 4000 px，compositor 一次捲到那之外、main thread 重新 paint 之前，那裡沒有區域，滾輪不等 main thread（Chrome 也是）。target 已經被回收的 listener 還算「頁面可能有 `wheel` listener」，compositor 照樣把捲過的滾輪轉給 main 分派（多花一點，結果一樣）。`deltaMode` 一律是像素；`wheelDelta` 照 Blink 的建構子從 `deltaY` 算（`-deltaY`），不是平台的刻度；沒有 touchpad 的 phase 和 momentum。
 - 沒有捲動動畫，滾輪和鍵盤都一次跳到位。
 - `scrollIntoView` 的置中和 `focus()` 置中算出的捲動位置留著小數（`1710.8`），Chrome 152 取整（`1711`）；`scrollTo` 兩邊都取整。
 - `scrollIntoView`、`focus()` 和連結的捲動照 layout 的位置算，不看 transform 和 sticky 的位移：`translateY(300px)` 裡、在 1500 的元素捲到 1500（Chrome 158 是 1800）；已經黏在頂端的 sticky 元素會把頁面往回捲（Chrome 不動）。

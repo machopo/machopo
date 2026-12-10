@@ -272,7 +272,8 @@ machopo 的 paint 階段照 slice 分（ms）：
 - `CullRect::ApplyScrollTranslation`（2026-12-10 讀的）：能擴的（`CanExpandForScroll`：使用者捲得動、有東西可捲、不是不偏好合成的 select 和 input）從容器的矩形開始，不管外面的 clip；兩個軸都能捲時各減半，一個軸超出能捲的範圍的那一份給另一個；每個軸夾在最小值和能捲的範圍之間，最後和內容的矩形取交集。
 - 「changed enough」是 `kCullRectChangedEnoughDistance`，預設 512 px：捲動超過這麼多才換 cull rect。最少擴 2 倍（1024），註解寫的理由是不讓沒畫的範圍在重新 paint 之前捲進 scrollport。
 - 小的捲動容器（scrollport 的面積 ≤ 100000 px²、不是 root scroller）只擴最小的；它的「changed enough」（`kSmallScrollerChangedEnoughDistance`）也是 512，所以一樣是 1024。
-- 512、1024 也乘上同一個比例，面積乘它的平方（`ChangedEnoughMinimumDistance`、`IsSmallScroller`）；DPR 是 local root 的文件的（`CullRectUpdater` 的 `ExpansionRatio`）。
+- 512、1024 也乘上同一個比例，面積乘它的平方（`ChangedEnoughMinimumDistance`、`IsSmallScroller`）；DPR 是 local root 的文件的（`CullRectUpdater` 的 `ExpansionRatio`）。Blink 的空間是 device pixel，這個比例預設就是 DPR，所以換成 CSS px 就是 4000、512、1024 px 和 100000 px²（2026-12-10 實作時確認）。
+- 「不是 root scroller」是 global root scroller：`IsSmallScroller` 看 scroll translation 的 `RequiresCompositingForRootScroller`，`CompositingReasonFinder::RequiresCompositingForRootScroller` 只給 `IsGlobalRootScroller()` 的（最上層 main frame 的）。跨 process 的子 frame 的 viewport 小的話也只擴最小的（2026-12-10 讀的）。
 - 什麼時候換（2026-12-10 讀的）：`CullRectUpdater::PaintPropertiesChanged` 在 transform、clip、捲動的 property 改變，或捲得夠遠時標記。捲得夠遠（`CullRect::HasScrolledEnough`）從上次換 cull rect 時的位移算起：容器不能擴時任何位移都算；不然兩個軸都不到 512 px 不算，cull rect 已經包住整個內容不算，往 cull rect 沒碰到的內容邊緣捲才算。算出新的之後（`ChangedEnough`）：沒擴的那個軸有任何改變就換；舊的包住新的不換；舊的往外 512 px 包不住新的就換；新的碰到舊的沒碰到的內容邊緣也換。layer 本來就要重畫時順便換成目前的（`ShouldProactivelyUpdate`）。
 - transform：cull rect 用 `GeometryMapper::SourceToDestinationRect` 映射到 transform 底下的空間；compositor 會動的 transform（`RequiresCullRectExpansion`）和捲動一樣往外擴。
 - 不裁（infinite）的：會移動像素的 filter 底下（`ShouldUseInfiniteCullRect`：filter 的輸入可能在 cull rect 外面而輸出在裡面）、有 perspective 的子樹、canvas 的子樹。`cull_rect.cc` 的註解也寫著 effect 不處理。

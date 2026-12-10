@@ -1001,18 +1001,24 @@ fn covered_scrollers(
     (covered, over)
 }
 
-/// Checks that paint recorded in `data` what the walk finds, in paint
-/// order, each in its state and scroll container. The rects by their bits:
+/// Checks that paint recorded in `data` what the walk finds, culled as
+/// paint culls (`expansions` cutting where the compositor scrolls), in
+/// paint order, each in its state and scroll container. The rects by their bits:
 /// layout gives a run on an empty line no position (infinite) and so no
 /// width (NaN).
 #[cfg(debug_assertions)]
-pub(crate) fn assert_recorded(layout_view: &BoxFragment, pre: &PrePaint, data: &HitTestData) {
+pub(crate) fn assert_recorded(
+    layout_view: &BoxFragment,
+    pre: &PrePaint,
+    data: &HitTestData,
+    expansions: &cull_rect::Expansions,
+) {
     let bits = |r: RectF| [r.x, r.y, r.width, r.height].map(f32::to_bits);
     let mut walked = Vec::new();
     Walker {
         pre,
         pointer_events_none: false,
-        cull: Some(CullRects::default()),
+        cull: Some(CullRects::new(expansions)),
         visit: |target: &Target<'_>| {
             walked.push((
                 bits(target.rect.rect),
@@ -1605,7 +1611,7 @@ struct Walker<'a, V> {
     pointer_events_none: bool,
     /// To skip what paint culls, as it does: for checking what it recorded.
     /// Hit testing finds what is under the clips itself.
-    cull: Option<CullRects>,
+    cull: Option<CullRects<'a>>,
     visit: V,
 }
 

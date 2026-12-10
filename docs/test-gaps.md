@@ -636,6 +636,9 @@
 - `paint` 整塊沿用 stacking context 時，在上一次 paint 的紀錄裡找不到它的那一段就不沿用（`take_subsequence` 的 `previous.judged.get`）：走不到。那一段是它在上一次 paint 的位置：那次重走時記下，整塊沿用時連同裡面的跟著搬，只認上一次 paint 的（`Subsequence::paint`）。
 - `paint` 比這次和上一次 paint 的 property tree 時，node 的 parent 還沒標到就當成變了（`cull_rect::changed` 的 `unwrap_or(true)`），紀錄的狀態的 node 不在這次的 tree 裡也當成變了（`Changes::touch` 的 `unwrap_or(true)`）：都走不到。pre-paint 給每個 node 的位置都在它的 parent 之後（`Slots::give`；`paint_controller::a_free_place_before_the_parent_isnt_taken`、`a_node_new_around_another_moves_it_after_it`、`an_outer_scroll_container_moves_an_inner_one_after_it` 檢查空出來的位置、新包在外面的和換到外面的 node）；整塊沿用的 stacking context 從記下之後沒被 pre-paint 重走，它的狀態的 node 都還在（算 cull rect 時本來就照位置讀它們）。
 - `paint` 比 property tree 時，也比 clip 在哪個 transform node 的空間、filter 的 output clip 是哪一個（`CullInputs` 的 clip 的 `transform`、effect 的 `output_clip`）：只有它們變了、其他都一樣的情況碰不到。clip 裁的只有它的盒子裡面的，那些的 transform 在盒子的 transform 底下；盒子換了 transform node，裡面的 node 的 parent 跟著換（或狀態的 node 就是它），已經被標到。output clip 是 filter 的盒子所在的 clip，換了的話 filter 裡面的 clip 鏈也經過新的那個，一樣。留著是讓比的值就是 cull rect 讀的值，不靠這兩個推論。
+- `paint` 記錄成為 layer 的捲動容器和 viewport 附近的範圍時，每邊不超過能捲的範圍（`cull_rect::Scroller::outsets` 的 `min(range_x)` 這些）：拿掉時結果一樣。超過能捲的範圍的那一段在和可捲範圍取交集時切掉，碰不碰到內容的邊緣也一樣；只有捲不動的軸會從 0 變成 1024 px、記成往外擴了，那個軸的位移不會變，用不到。留著是照 Blink（`ApplyScrollTranslation` 最後的修剪），讓「往外擴了」只在擴了的軸上成立。
+- `paint` 判斷捲得夠不夠遠時，往記錄的範圍已經碰到的內容邊緣捲不算（`cull_rect::Recorded::scrolled_far_enough` 的 `!bottom` 這些）：拿掉時結果一樣。往那邊捲，新的範圍那一側停在邊緣、另一側往裡縮，一定包在舊的裡面，接著照樣不換。這是 Blink 的捷徑（`HasScrolledEnough`），省下重算一次。
+- `paint` 判斷重算出來的範圍要不要換時，包在舊的裡面的先排除（`cull_rect::Recorded::changed_enough` 的 `contains(was, new)`）：拿掉時結果一樣。接下來的判斷裡，舊的往外放寬 512 px 一定包得住它；碰到的內容邊緣從還沒取交集的邊算，新的碰到的邊舊的也碰到（取交集之後新的那一邊在邊緣上、又在舊的裡面），所以照樣不換。照 Blink 的順序（`ChangedEnough`）。
 
 **renderer、browser 和自動化**
 

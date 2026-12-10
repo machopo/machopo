@@ -37,11 +37,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
-use gfx::{NodeId, NodeIdHashSet, SizeF};
+use gfx::{NodeId, NodeIdHashSet, PointF, SizeF};
 use layout::BoxFragment;
 use rustc_hash::FxHashMap;
 
-use crate::cull_rect::{self, Changes, CullInputs, CullRects, Judged};
+use crate::cull_rect::{self, Changes, CullInputs, CullRects, Judged, ScrollRecords, Viewport};
 use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part};
 
 /// Which paint an artifact is from: the items it copied say which paint
@@ -427,6 +427,8 @@ pub struct PaintController {
     /// took whole, how many boxes it culled, and how many cull rects the
     /// stacking contexts taken whole had judged at it worked out again.
     walked: (usize, usize, usize, usize),
+    /// Where paint records what the scrollers the compositor scrolls show.
+    scroll_records: ScrollRecords,
 }
 
 impl PaintController {
@@ -458,8 +460,10 @@ impl PaintController {
         }
         self.invalidated.clear();
         self.carets.clear();
-        let moves = cull_rect::moved_by_compositor(&pre.trees);
-        let cull_inputs = CullInputs::of(&pre.trees, &moves);
+        let scrollers = crate::composited_scrollers(&pre.trees);
+        let moves = cull_rect::moved_by_compositor_with(&pre.trees, &scrollers);
+        let expansions = self.scroll_records.expansions(&pre.trees, &scrollers);
+        let cull_inputs = CullInputs::of(&pre.trees, &moves, &expansions);
         let changes = self
             .previous
             .as_ref()
@@ -473,7 +477,7 @@ impl PaintController {
             images,
             self.previous.as_ref(),
             &mut self.cache,
-            CullRects::with_moves(moves),
+            CullRects::with_moves(moves, cull_inputs.expansions()),
             &changes,
         );
         let artifact = Arc::new(artifact);
@@ -488,6 +492,28 @@ impl PaintController {
             cull_inputs,
         });
         artifact
+    }
+
+    /// Before a paint: where it is to record what the scrollers the
+    /// compositor scrolls show, the containers that are layers in `pre`
+    /// (`composited`, by scroll node) scrolled to `offsets` (by element;
+    /// none: the scroll origin), and the frame's `viewport` with its offset.
+    /// Each keeps the record it has until scrolled far enough toward what
+    /// that doesn't record, to where the new one reaches far enough past it
+    /// (Blink's `CullRect::HasScrolledEnough` and `ChangedEnough`); one new,
+    /// or of other bounds, records where it is. Whether a record changed:
+    /// then the frame is to be painted again, and the stacking contexts
+    /// with boxes under that scroller are walked. Without this, paint
+    /// records all a scroller shows.
+    pub fn update_scroll_records(
+        &mut self,
+        pre: &PrePaint,
+        composited: &[bool],
+        offsets: &crate::ScrollOffsets,
+        viewport: Option<(&Viewport, PointF)>,
+    ) -> bool {
+        self.scroll_records
+            .update(&pre.trees, composited, offsets, viewport)
     }
 
     /// The elements in `nodes` paint anew next time, whatever else says
@@ -528,6 +554,16 @@ impl PaintController {
     /// states' nodes, or those they are under, having changed. For tests.
     pub fn rechecked_for_testing(&self) -> usize {
         self.walked.3
+    }
+
+    /// A controller with no last paint, recording what the scrollers the
+    /// compositor scrolls show as this one does: its paint is what painting
+    /// everything gives, with the same records. For tests.
+    pub fn with_same_records_for_testing(&self) -> Self {
+        Self {
+            scroll_records: self.scroll_records.clone(),
+            ..Self::default()
+        }
     }
 
     /// How many boxes' and stacking contexts' paintings are kept for the

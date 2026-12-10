@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- A long page, for long-page.txt: paint records it only as far as
+     4000 px past the viewport, so #far, 10000 px down, is recorded once
+     the page is scrolled near it. Above it, nothing is drawn. #far
+     cancels the wheels over it (a blocking listener), changing nothing
+     for one it can't cancel (the compositor scrolled with it, not waiting
+     for it). -->
+<title>long page</title>
+<style>
+  html, body { margin: 0 }
+  #far { margin-top: 10000px; height: 2000px; background-color: green }
+  #rest { height: 9000px }
+</style>
+<p id="status" hidden>no wheel yet</p>
+<div id="far"></div>
+<div id="rest"></div>
+<script>
+  const status = document.getElementById('status');
+  document.getElementById('far').addEventListener('wheel', e => {
+    if (!e.cancelable) return;
+    e.preventDefault();
+    status.textContent = 'canceled over the far box';
+  });
+</script>

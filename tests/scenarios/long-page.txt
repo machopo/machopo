@@ -1,0 +1,15 @@
+# A long page scrolled by the compositor far past what paint recorded
+# around the viewport (4000 px past it): scrolled 10000 px down at once,
+# it is painted again around where it is. The box there is drawn (the
+# frame differs anywhere from the top's: nothing is drawn above the box),
+# and the compositor knows its blocking wheel listener: a wheel over it
+# waits for it, and is canceled. Nothing else changes the page: the first
+# wheel may reach the box once the main thread has the scroll, but it
+# can't be canceled, and the listener leaves it.
+navigate pages/long-page.html
+wait-loaded
+capture top
+wheel-at 400 300 0 10000
+expect-differs top
+wheel-at 400 300 0 40
+wait-text #status "canceled over the far box"

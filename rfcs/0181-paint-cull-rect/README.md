@@ -80,9 +80,9 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 
 - hit test 的對象每個盒子記一個（Complex-DOM 一次 paint 約 2400 到 2900 個）：裁掉之後跟著變少，本身的設計不動。
 - 沿用的 item 從上一次的 artifact 複製（Blink 是搬動）、有變的 layer 整份重建 display list：裁過之後它們的量有上限，這次不改做法。
-- 一個 block 裡行很多時直接找到第一行（WebKit 的 `boxesForRect`、Firefox 的 line cursor）：第 4 段量到再說。
+- 一個 block 裡行很多時直接找到第一行（WebKit 的 `boxesForRect`、Firefox 的 line cursor）：第 4 段量到再說。量了（`progress.md` 的 4b）：machopo 沒被跳過的盒子每一行都畫，2 萬行的一段每次 paint 7 萬個 item（Chrome 595 個），所以跳過範圍外的行改成在範圍內（4c，第 21 條）；逐行比還是直接找到第一行，4c 開始前定。
 - main thread 的 hit test 用 ink 範圍跳過子樹。
-- Chrome 在長頁面上還跟著文件長的那一段：沒有查是哪一步，第 4 段做完再和它比。
+- Chrome 在長頁面上還跟著文件長的那一段：沒有查是哪一步，第 4 段做完再和它比。比過了（`progress.md` 的 4b）：是記錄那一步，每個子盒子都判斷一次在不在 cull rect 裡（`BoxFragmentPainter::PaintBlockChildren` 對每個子盒子 `ShouldPaint`），machopo 也一樣。
 
 要解決的 `docs/limitations.md` 裡的限制：
 
@@ -94,7 +94,7 @@ machopo 每次 paint 把整份文件都記錄成 display item，所以 paint 的
 
 - 第 1、2 段：layout 多留兩樣資料（每段文字的 ink、每個盒子連同裡面的 ink），paint 的 item 的範圍從它們來。
 - 第 3 段：`overflow: hidden`、`overflow: clip` 的盒子和 `scrolling="no"` 的 iframe 裡，完全在 clip 外面的盒子不記錄。script 捲這種容器（`scrollTop`、`scrollIntoView`、focus）時本來就重新 paint，新露出來的那一段在那次 paint 記錄。
-- 第 4 段：`overflow: auto`、`scroll` 的容器和主 frame 的文件只記錄可見範圍和它前後的一段。compositor 照舊自己捲；捲到離記錄的邊緣夠近時 main thread 重新 paint、把範圍往前移。捲得比 main thread 補得快時會先看到沒畫的部分（Chrome 也是）。
+- 第 4 段：`overflow: auto`、`scroll` 的容器和主 frame 的文件只記錄可見範圍和它前後的一段，一段很長的文字也只記錄那裡的行。compositor 照舊自己捲；捲到離記錄的邊緣夠近時 main thread 重新 paint、把範圍往前移。捲得比 main thread 補得快時會先看到沒畫的部分（Chrome 也是）。
 
 對改程式的人：「這個盒子要不要畫」是 paint 走訪時的一個判斷；沿用上一次的 stacking context 時多比一項（上次判斷盒子時用到的每個狀態，範圍有沒有變）。第 4 段另外多一條路：捲動位移變了 → cull rect 要不要動 → 要的話重新 paint。會畫出新東西的功能要記得讓 fragment 的 ink 範圍包含它（debug build 檢查）。
 
@@ -164,7 +164,7 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 
 ### 4. 使用者捲得動的容器和主 frame 的 viewport
 
-分兩小段（第 19 條）：4a 和裁的範圍無關，先做。
+分三小段（第 19、21 條）：4a 和裁的範圍無關，先做；4c 是 4b 量長頁面時加的。
 
 **4a. 找 stacked 的盒子只走通往它們的路**（第 18 條）：
 
@@ -173,10 +173,12 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 
 **4b. 往外擴、捲得夠遠才重新 paint**（第 16、17 條）：
 
-1. 往外擴多少（第 16 條）：cull rect 經過使用者捲得動的容器（和主 frame 的 viewport）時，從 scrollport 開始（不管外面的 clip）往外擴 4000 px（換到容器的空間：乘上 root 到那裡的縮放）；兩個軸都能捲時各擴一半，一個軸超出能捲的範圍的那一份給另一個；每個軸每一邊至少 1024 px、至多能捲的範圍，最後和內容的範圍取交集。scrollport 的面積在 100000 px² 以下的（主 frame 的 viewport 不算）只擴 1024 px。這些距離都乘上 `1 + (DPR − 1)`（面積乘它的平方）。
-2. 什麼時候換（第 17 條）：每個這種容器記下上次換 cull rect 時的捲動位移。捲動之後（compositor 捲的隨 `BeginMainFrame` 回到 main thread，script 捲的也一樣），任一個軸離那個位移 512 px 以上（一樣乘上 `1 + (DPR − 1)`）、而且往那邊還有沒記錄的內容，才重算；重算出來的超出舊的 512 px 以上、或碰到舊的沒碰到的內容邊緣，才換。這個位移是 paint 開始時比 property tree 的輸入之一（第 13 條）：換了的容器底下用到它的狀態被標到，那些 stacking context 重走，盒子照舊從上次拿。沒捲夠遠的 frame 照舊沿用上一次的 paint（`FrameWidget::painted`）。
-3. compositor 那一側：`PictureLayer` 知道 display list 只涵蓋哪裡（cc 的 `recorded_bounds`：layer 的範圍和 display list 的範圍的交集），外面的 tile 不 raster；範圍變了時，新露出來的和不再有的兩塊都算 invalidation。還沒 raster 好的 tile 現在就不畫、露出底色，沒記錄的地方照這個。不改 `protocol` 和 Viz。
+1. 往外擴多少（第 16 條）：cull rect 經過使用者捲得動的容器（和主 frame 的 viewport）時，從 scrollport 開始（不管外面的 clip）往外擴 4000 px（換到容器的空間：乘上 root 到那裡的縮放）；兩個軸都能捲時各擴一半，一個軸超出能捲的範圍的那一份給另一個；每個軸每一邊至少 1024 px、至多能捲的範圍，最後和內容的範圍取交集。scrollport 的面積在 100000 px² 以下的（主 frame 的 viewport 不算；跨 process 的子 frame 的 viewport 算）只擴 1024 px。這些距離都是 CSS px。原本寫「都乘上 `1 + (DPR − 1)`（面積乘它的平方）」，實作時（2026-12-10）改掉：Blink 的空間是 device pixel，常數乘上 `ExpansionRatio`（`1 + (DPR − 1) × kCullRectExpansionDPRCoef`，係數預設 1，就是 DPR）才換成 device pixel，結果就是這些 CSS px；machopo 的空間是 CSS px，再乘一次就比 Blink 擴得多。Blink 排除的是 global root scroller（`IsSmallScroller` 看 `RequiresCompositingForRootScroller`，`CompositingReasonFinder` 只給最上層 main frame 的），跨 process 的子 frame 的 viewport 不是。
+2. 什麼時候換（第 17 條）：每個這種容器記下上次換 cull rect 時的捲動位移。捲動之後（compositor 捲的隨 `BeginMainFrame` 回到 main thread，script 捲的也一樣），任一個軸離那個位移 512 px 以上、而且往那邊還有沒記錄的內容，才重算；重算出來的超出舊的 512 px 以上、或碰到舊的沒碰到的內容邊緣，才換。這個位移是 paint 開始時比 property tree 的輸入之一（第 13 條）：換了的容器底下用到它的狀態被標到，那些 stacking context 重走，盒子照舊從上次拿。沒捲夠遠的 frame 照舊沿用上一次的 paint（`FrameWidget::painted`）。判斷在 frame 的 paint 開始前（`FrameView::paint`）：compositor 捲了之後，main thread 的 scroll steps 本來就要一個 frame（位移變了要發 `scroll` 事件），Blink 也是在 lifecycle 裡（`CullRectUpdater`）判斷。原本打算讓 `apply_compositor_scroll` 在捲得夠遠時另外要一個 frame，做的時候發現多餘，拿掉了。
+3. compositor 那一側不改（第 20 條）。原本要讓 `PictureLayer` 照 cc 的 `recorded_bounds`（layer 的範圍和 display list 的範圍的交集）不 raster 外面的 tile、範圍變了時新露出來的和不再有的兩塊都算 invalidation；做了一版之後（2026-12-10）發現 machopo 本來就是這樣：沒有 op 畫到的 tile 不 raster，display list 的範圍外一定沒有；raster invalidation 對每個出現、消失、變了的 item 都算舊的和新的範圍，display list 的範圍只因為這些變。範圍外露出的是底色，和還沒 raster 好的 tile 一樣。那一版要跟著改 compositor 的 5 個測試、量不到好處，拿掉了。
 4. main thread 的 hit test 走 fragment tree，不受影響。給 compositor 的區域（wheel listener、要 main thread 捲的、子 frame 的歸屬）只有記錄過的範圍有：捲進來、還沒重新 paint 的那一段，compositor 會當成沒有 listener。Blink 也是；往外擴的距離就是為了這個。
+
+**4c. 一個 block 裡跳過記錄範圍外的行**（第 21 條）：盒子沒被跳過時，照每一行的 ink 範圍在 block 的方向上跳過 cull rect 外的行。4b 之後盒子沒被跳過就每一行都畫，同一段裡約 2 萬行時每次 paint 7 萬個 item（`progress.md` 的 4b）。細節 4c 開始前定。
 
 ### 測試
 
@@ -192,7 +194,8 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
   - reftest 和 WPT：`css/css-overflow`、`css/cssom-view`、`css/css-position`、`css/css-transforms` 跑過；用得到 `overflow: hidden` 加 script 捲動的 reftest 沒有的話補。
 - 第 4 段：
   - 4a：`layout`：三個 bit 照 style 和子 fragment 合上來（out-of-flow 的位置、它的 containing block 在外面的、stacking context 擋住的、float 和 flex item 裡的）；`paint`：stacking context 的子清單和沒有 bit 時一樣（z-index、tree order、flex 的 `order`、out-of-flow 的位置），只進通往 stacked 盒子的路（計數）；hit test 找到的照舊。
-  - 4b：捲動之後新的範圍有記錄、舊的沿用；離邊緣還遠時不重新 paint；範圍外的 tile 不 raster；捲動的情境測試；長頁面的量測重跑一次。
+  - 4b：捲動之後新的範圍有記錄、舊的沿用；離邊緣還遠時不重新 paint；捲動的情境測試；長頁面的量測重跑一次。原本有「範圍外的 tile 不 raster」：第 3 條拿掉之後，這是 compositor 原本的測試（`a_tile_outside_the_content_is_not_rastered`）。
+  - 4c：cull rect 外的行沒有 item，裡面的和跨在邊上的有；ink 超出行的（陰影、大的字、裝飾線）照 ink 判斷；捲夠遠之後新的範圍裡的行有記錄、結果和全部重畫一樣；長頁面的「同一段裡很多行」重量。
 - 每段的新行為跑 mutation test。
 - 量測：每段改之前和之後各錄一次 trace（第 1、2 段看 layout 的時間，第 3、4 段看新記錄的 item 數和 paint 階段的時間）；整套 Speedometer 等使用者要求時跑。
 
@@ -201,7 +204,7 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 1. 文字真正的 ink 範圍。量 layout 多出來的時間。
 2. 盒子的 ink 範圍存在 fragment 上。
 3. 照不會自己動的 clip 裁。量 Speedometer。
-4. 使用者捲得動的容器和主 frame 的 viewport，分兩小段：4a 找 stacked 的盒子只走通往它們的路，4b 往外擴、捲得夠遠才重新 paint。量長的頁面。
+4. 使用者捲得動的容器和主 frame 的 viewport，分三小段：4a 找 stacked 的盒子只走通往它們的路，4b 往外擴、捲得夠遠才重新 paint，4c 一個 block 裡跳過記錄範圍外的行。量長的頁面。
 
 每一段開始前只決定那一段的事。
 
@@ -267,14 +270,18 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 13. （第 3 段）整塊沿用時怎麼比 cull rect（第 11 條）：紀錄照 paint 的順序存成一條（像 item 和 hit test 的對象），stacking context 記自己和裡面的那一段，整塊沿用時掃那一段、照搬到這次的那一條，不再沿 `nested` 一層一層到 `subsequences` 裡找。paint 開始時拿這次和上次 paint 的 property tree 逐個 node 比 cull rect 讀的值（transform 的 parent、matrix、compositor 會不會不重新 paint 就移動它；clip 的 parent、transform、矩形；effect 的 parent、filter 會不會移動像素、它的 output clip），一趟標出自己或祖先變了的 node（node 排在 parent 之後）；一筆紀錄的狀態的三個 node 都沒被標到，cull rect 一定一樣，不算；標到的才算出來比。量到的（第 3 段段尾，`progress.md`）：第 11 條原本的比法每次 paint 整頁比一次，Complex-DOM 每次 paint 約 1500 次、全部一樣，一次約 400 個 cycle（一半遞迴查 map，一半查和算 cull rect），合計約 2.5 ms／iteration，約是那幾個 suite 記錄省下的一半；那時每一步 transform 和 clip node 只變 0 到 3 個。不選只把紀錄存成一條：剩下每次 paint 每個用到的狀態算一次 cull rect，估計只省一半多。不選在 pre-paint 寫 node 的地方記下改變：寫的地方有六種（走訪時三棵樹各一處、`scroll_in_place`、`sticky_in_place`、`empty_unused`、`unscrolled` 改 compositor 捲的容器的 matrix、空位太多時整棵重新編號），漏一個就沿用錯；比 tree 只在 paint 裡，對不對不靠每個寫的地方。不選第 4 段換成 Blink 的 `CullRectUpdater`（cull rect 存在 layer 上，只更新 property 變了而標記的，沒有標記時一開始就返回；paint 不比，`details.md` 的「比 cull rect 的成本和 compositor 怎麼認 layer」）：它圍著 `PaintLayer` 寫（每個 layer 兩個 cull rect、沿 layer 樹走、另外帶 absolute 和 fixed 的 containing block），machopo 沒有，要補一個像 layer 的結構或「哪個 node 變了要重畫哪些 stacking context」的反查表，標記也要接上上面六種地方，還有一串特例（fixed 的盒子跟著 view 的 clip、subframe、SVG 隱藏的容器、暫時換 cull rect 的 paint）；第 4 段「捲得夠遠才換 cull rect」三種做法都要記下每個容器上次用的範圍，不因此變簡單。WebKit 和 Firefox 沒有沿用時比的這一步（第 11 條）。代價：每次 paint 多比一次所有 node（Complex-DOM 約 1900 個；有 compositor 捲的容器時，paint 本來就複製一份 tree），多存一份上次的值。原本估計每次 paint 的比對從約 150 µs 降到 25 µs 左右；做完量到約 70 到 80 µs（第 3 段段尾，`progress.md`）：比 tree 本身便宜（Complex-DOM 的六個約 11 個樣本），但原本的遞迴大半在等記憶體，它讀過的 `subsequences` 項目接著要被 `PaintCache::moved` 改位置，拿掉之後這些 cache miss 改由 `moved` 付（指令沒變，cycle 多了約七成），估的時候沒算到。剩下的照第 15 條。
 14. （第 3 段）compositor 照 layer 的第一個 item 認 layer：從（捲動容器、sticky、序號）改成（捲動容器、sticky、第一個 item 的元素和種類、同樣開頭的第幾個），和 raster invalidation 對 chunk 一樣；這樣找不到的（第一個元素換了）再照原本的序號對上次沒被認走的，不整個重新 raster；document 的 layer 一直是第一個，照舊對上次的。量到的（第 3 段段尾，`progress.md`）：ES6-Webpack 和 React 兩個 Complex-DOM 的 `.tree-area` 的內容被不跟著它捲動的內容隔開、分成三個 layer，夾在中間的一個元素整個在 clip 外時被裁掉、沒有 layer，兩邊的 layer 合成一個、後面的序號錯開，內容沒變的 layer（536 個 item）也重建，每個 iteration 兩次（重建的 item 900 → 1716）。Blink 照第一個 paint chunk 對上次的 layer（`OldPendingLayerMatcher`、`PendingLayer::Matches`），對不上就是新的；WebKit 的 compositing layer 屬於元素的 `RenderLayer`（`RenderLayer::ensureBacking`）；Firefox 的 WebRender 的 picture cache slice 照建立的順序編號（`SliceId`），和現在一樣。不選照 Blink 的 `LayerizeGroup` 把內容併回前面沒有重疊的 layer：這一頁的 `.tree-area` 會一直是一個 layer、layer 也少很多，但改的是每一頁的 layer 數（compositor、raster、記憶體都跟著變），要另外量；它也取代不了這一條（layer 還是會因為別的原因出現或消失，Blink 兩個都有）。列在「之後的可能」，之後另開 RFC。做完量到 React 每個 iteration 重建的 item 1716 → 665（估計約 640，`progress.md`）。
 15. （第 3 段）`PaintCache::moved` 的成本：第 3 段照現在收，不在這一段改 `subsequences` 的存法。第 13 條做完之後，整塊沿用時沿 `nested` 遞迴、一個一個到 map 裡改位置的 `moved`，在 Complex-DOM 的六個從 45 個樣本變成 75 個（指令沒變，多的是等記憶體），和比對剩下的成本差不多（`progress.md`）。不選在這一段照 Blink 的 `SubsequencesData` 照 paint 的順序存、整塊沿用時往後掃、拿掉遞迴：這是另一個設計改變，要另外列選項，WebKit 和 Firefox 怎麼做也還要從原始碼查；`moved` 在第 2 段就有（49 個樣本），第 3 段的目標（裁掉看不到的盒子、layer 不因為序號錯開而重建）都量到了。列在「之後的可能」。
-16. （第 4 段）往外擴多少照 Blink 的預設（4b 的第 1 條）：4000 px；兩個軸都能捲時各一半，一個軸超出能捲的範圍的那一份給另一個；每個軸每一邊至少 1024 px、至多能捲的範圍；scrollport 的面積在 100000 px² 以下的（主 frame 的 viewport 不算）只擴 1024 px；這些距離都乘上 `1 + (DPR − 1)`（`CullRect::ApplyScrollTranslation`、`LocalPixelDistanceToExpand`，`details.md` 的「使用者捲得動的容器：兩邊現在怎麼做」）。machopo 和 Blink 一樣先記錄再 raster：4000 px 遠大於 raster 預先準備的範圍（主 frame 是 viewport 往外一個長邊，子 frame 是看得到的部分往外 256 CSS px），捲過 512 px 才重畫一次；小的容器很多時不會每個都記錄 8000 多 px；每個捲動容器記錄的範圍有上限，長頁面上 paint 的成本不再跟著文件的長度。不選 Firefox 照 viewport 的倍數（桌面縱向 3.5 倍，橫向靜止 1.5 倍、捲動中 1.25 倍；超過 1 的部分再照容器的大小縮小，對齊到 128 到 1024 px 的格線；`AsyncPanZoomController::CalculateDisplayPortSize`、`DisplayPortUtils`）：範圍跟著 viewport 的大小變，800×600 時縱向總共只記約 1536 px，重畫比較頻繁。WebKit 不先記錄、直接畫進 tile（主 frame 的 tile 涵蓋可見範圍寬的 2 倍、高的 3 倍，其他 layer 往捲動的方向多一個 512 px 的 tile；`TileController.mm`），沒有對應的記錄範圍。
+16. （第 4 段）往外擴多少照 Blink 的預設（4b 的第 1 條）：4000 px；兩個軸都能捲時各一半，一個軸超出能捲的範圍的那一份給另一個；每個軸每一邊至少 1024 px、至多能捲的範圍；scrollport 的面積在 100000 px² 以下的（主 frame 的 viewport 不算）只擴 1024 px；這些距離都是 CSS px（`CullRect::ApplyScrollTranslation`、`LocalPixelDistanceToExpand`，`details.md` 的「使用者捲得動的容器：兩邊現在怎麼做」；原本寫的「都乘上 `1 + (DPR − 1)`」是讀錯了，見 4b 的第 1 條）。machopo 和 Blink 一樣先記錄再 raster：4000 px 遠大於 raster 預先準備的範圍（主 frame 是 viewport 往外一個長邊，子 frame 是看得到的部分往外 256 CSS px），捲過 512 px 才重畫一次；小的容器很多時不會每個都記錄 8000 多 px；每個捲動容器記錄的範圍有上限，長頁面上 paint 的成本不再跟著文件的長度。不選 Firefox 照 viewport 的倍數（桌面縱向 3.5 倍，橫向靜止 1.5 倍、捲動中 1.25 倍；超過 1 的部分再照容器的大小縮小，對齊到 128 到 1024 px 的格線；`AsyncPanZoomController::CalculateDisplayPortSize`、`DisplayPortUtils`）：範圍跟著 viewport 的大小變，800×600 時縱向總共只記約 1536 px，重畫比較頻繁。WebKit 不先記錄、直接畫進 tile（主 frame 的 tile 涵蓋可見範圍寬的 2 倍、高的 3 倍，其他 layer 往捲動的方向多一個 512 px 的 tile；`TileController.mm`），沒有對應的記錄範圍。
 17. （第 4 段）捲得夠遠才換 cull rect、重新 paint，照 Blink（4b 的第 2 條）：每個使用者捲得動的容器（含主 frame 的 viewport）記下上次換 cull rect 時的捲動位移；任一個軸離那裡 512 px 以上、往那邊還有沒記錄的內容才重算（`CullRect::HasScrolledEnough`），重算出來的超出舊的 512 px 以上、或碰到舊的沒碰到的內容邊緣才換（`CullRect::ChangedEnough`）。compositor 捲的隨 `BeginMainFrame` 回到 main thread 時判斷，script 捲的走同一條。這個位移當成 paint 開始時比 property tree 的輸入之一（第 13 條）：只有用到那個容器的狀態的 stacking context 重走，盒子照舊從上次拿。每個容器只記一個位移，用不到 Blink 的 `CullRectUpdater`（第 10、13 條沒選，「之後的可能」的那一條不變）。不跟 Blink 的「layer 本來就要重畫時順便換成目前的位移」（`ShouldProactivelyUpdate`）：Blink 的 cull rect 每個 layer 各一個，這裡的位移是整個容器共用的，換了的話底下沒變的 stacking context 也跟著重走。不選 Firefox 對齊格線、對齊後的範圍變了才重畫（`ScrollContainerFrame` 的 paint skipping）：不用記上次的位移，但在格線附近來回捲時，每跨一次就重畫一次。WebKit 的 tile 跟著涵蓋範圍移動、只畫新進來的，沒有記錄這一層。
 18. （第 4 段）`stacking_children` 只走通往 stacked 盒子的路（第 12 條留到這一段，4a）：layout 建 fragment 時記下它是不是 stacked、是不是 stacking context、底下（照 `stacking_children` 走的路，不穿過 stacking context）有沒有 stacked 的盒子，從子 fragment 的合上來，和 `sticky_below`、`ink`、`reach` 一樣：fragment 換新，這幾個就跟著是新的，不必弄髒。`stacking_children`（paint 和 hit test 共用）只進底下有的子盒子，判斷讀 bit、不讀 style。被標記的那幾條路就是 Blink 的 layer 樹：沿著走等於 `PaintLayerStackingNode::CollectLayers` 走子 layer；Blink 的 LayoutNG 對 float 也是這樣（`HasFloatingDescendantsForPaint`，float 的 phase 跳過沒有的子樹）。不選照 Blink 和 WebKit 另建 layer 樹、存 z-order 清單、變髒才重建（`RebuildZOrderLists`、`collectLayers`；加入或拿掉 layer、stacking 相關的 style 改變時弄髒；`details.md` 的「找 stacked 的盒子」）：它們的 layout tree 可變、活得久，清單靠每個改動的地方記得弄髒（WebKit 的註解：「Ideally, we'd only dirty if the lists changed」）；machopo 的 fragment 不可變，變了的那一路整條換新，旁邊另一棵樹要嘛跟著重建（就是這一趟，搬到 layout），要嘛指著每次 layout 都換掉的 fragment、另外同步。量到成本的那一個（root stacking context）每一步都是新的 fragment，存著的清單也每一步重建；Blink 重畫一個 layer 時也照清單一個一個看子 layer 能不能沿用（`PaintLayerPainter::PaintChildren`）。不選 Firefox 建 display list 時順手收、最後排序（`SerializeWithCorrectZOrder`；被裁掉的子樹裡的 out-of-flow 靠每次建時沿路標記 `NS_FRAME_FORCE_DISPLAY_LIST_DESCEND_INTO`）：machopo 照 paint 的順序直接記錄，負的 z-index 在背景之前，要改成每個 phase 各記一張再接起來，cache 記的範圍也要改，換來的只是少走這一趟。也不選把清單存在 stacking context 的 fragment 上（第一次用時算、之後沿用）：只在同一個 fragment 再畫或再 hit test 時有用（4b 捲夠遠時的重畫、DOM 的 hit test），量到成本的那一個每一步都是新的；4b 量長頁面時，剩下的走樹還明顯再提。代價：fragment 多三個 bit。Speedometer 上省得不多：成本集中在 ES6-Webpack 和 React 兩個 Complex-DOM（`stacking_children` 各約是它們 `paint_with` 的 26%、29%），而它們的 root stacking context 裡幾乎都是 stacked 的盒子：外面那一大片 DOM 的 `.tree-area` 只是捲動容器（另外四個 Complex-DOM 用的樣式多了 `isolation: isolate`），723 個 tree item 每個有 3 個 Spectrum 定位的盒子。照 HTML 粗估，那裡約 3300 個盒子有約 2500 個是 stacked 的；進去的盒子 2579 → 1021，看的子盒子還是約 3300 個，省的主要是讀 style（`details.md`）。那兩頁要比 Blink 省，得做到不必一個一個看那些 stacked 的盒子（上次畫在一起、都沒變的一串整段搬過來）；Blink 也是一個一個看，這是 paint 的 cache 怎麼沿用的事，不在這一條。長頁面上 stacked 的盒子不多時，每次 paint 從走整份文件變成只走通往它們的路，這是第 4 段要的。
-19. （第 4 段）分兩小段：4a 是第 18 條，和裁的範圍無關，先做；做完量不量 Speedometer 由使用者決定。4b 是第 16、17 條，加上 compositor 知道 display list 只記錄了哪裡，最後量長頁面。照 Blink 和 cc 做、不另外選的：`PictureLayer` 照 cc 的 `recorded_bounds`（layer 的範圍和 display list 的範圍的交集）不 raster 外面的 tile，範圍變了時新露出的和不再有的兩塊都算 invalidation（`RecordingSource::UpdateInvalidationForRecordedBounds`）；給 compositor 的區域只有記錄過的範圍有（Blink 也是）。cc 的 `ComputeCheckerboardedNeedsRecord`（看得到的範圍裡有沒有沒記錄的）只拿來決定捲動時要不要進「smoothness 優先」（有的話不進，讓 main thread 新畫的早點上畫面；`ProxyImpl` 讀 `PrioritizeNewContentDueToCheckerboarding`，在 `kNewContentForCheckerboardedScrolls` 底下）和送出的量測；machopo 的 compositor 沒有這個模式，這一段不做。
+19. （第 4 段）分兩小段（4b 做完時多了 4c，第 21 條）：4a 是第 18 條，和裁的範圍無關，先做；做完量不量 Speedometer 由使用者決定。4b 是第 16、17 條，最後量長頁面。照 Blink 做、不另外選的：給 compositor 的區域只有記錄過的範圍有（Blink 也是）。原本 4b 還有照 cc 做的「compositor 知道 display list 只記錄了哪裡」：`PictureLayer` 照 cc 的 `recorded_bounds`（layer 的範圍和 display list 的範圍的交集）不 raster 外面的 tile，範圍變了時新露出的和不再有的兩塊都算 invalidation（`RecordingSource::UpdateInvalidationForRecordedBounds`）；做了之後發現 machopo 本來就是這樣，拿掉（第 20 條）。cc 的 `ComputeCheckerboardedNeedsRecord`（看得到的範圍裡有沒有沒記錄的）只拿來決定捲動時要不要進「smoothness 優先」（有的話不進，讓 main thread 新畫的早點上畫面；`ProxyImpl` 讀 `PrioritizeNewContentDueToCheckerboarding`，在 `kNewContentForCheckerboardedScrolls` 底下）和送出的量測；machopo 的 compositor 沒有這個模式，這一段不做。
+20. （第 4 段）compositor 那一側不改，4b 的第 3 條拿掉（4b 做完時）：做了一版照 cc 的 `recorded_bounds` 不 raster 記錄範圍外的 tile、範圍變了時兩塊都算 invalidation，發現 machopo 本來就是這樣（`progress.md` 的 4b）：tile 先看有沒有 op 畫到它，沒有的不 raster，display list 的範圍外一定沒有；raster invalidation 對每個出現、消失、變了的 item 都算舊的和新的範圍，display list 的範圍只因為這些變。範圍外露出的是底色，和還沒 raster 好的 tile 一樣。不選照 cc 做：多一套和上面重複的機制，compositor 的 5 個測試要跟著改，量不到好處。
+21. （第 4 段）多一小段 4c：一個 block 裡的行照每一行的 ink 範圍在 block 的方向上跳過記錄範圍外的（4b 做完時）。4b 量到同一段裡約 2 萬行時，每次 paint 7 萬個 item（Chrome 595 個），旁邊的小盒子換顏色時 paint 階段 20.01 ms（Chrome 0.85），這一段移動時 35.47 ms（Chrome 8.69；`progress.md` 的 4b）：盒子沒被跳過就每一行都畫。三個引擎都跳過範圍外的行（從原始碼查，`progress.md` 的 4b）：Blink 每一行比 ink（`PaintLineBoxChildItems`），WebKit 照平均行高估出第一行再修正（`InlineContent::boxesForRect`），Firefox 從上次的 line cursor 走（`GetFirstLineContaining`）。不選先不做、留在 `docs/limitations.md`：很長的 `<pre>`、純文字檔、log 這類頁面每個有重畫的 frame 多十幾到幾十 ms，第 4 段的目標（paint 的成本不跟著文件的長度走）在它們上面沒有做到。4c 開始前列它要決定的事（每一行的 ink 存在哪裡、逐行比還是直接找到第一行、盒子沿用上次的 item 時怎麼知道畫了哪些行）。
 
 ## 待決定
 
-沒有。
+- 4c 的細節（第 21 條列的三件事）：4c 開始前定。
+
+原本的兩項（4b 的第 3 條、同一段裡很多行）由第 20、21 條決定。
 
 ## 之後的可能
 
@@ -282,6 +289,7 @@ glyph 的範圍是外框控制點的範圍，不往外取整到像素，item 的
 - 沿用的 item 搬動而不是複製。
 - main thread 的 hit test 用 fragment 的 ink 範圍跳過子樹（現在每次走整棵樹；在長頁面上花多少沒有量）。
 - 一個 block 裡行很多時直接找到第一行。
+- 一個 block 的子盒子很多時直接找到第一個畫得到的（Firefox 的 line cursor 的「行」也包含 block 子盒子）：記錄那一步現在每個子盒子判斷一次（Blink 也是），1 萬個段落時約 2.8 ms，Chrome 的 `Paint` 約 2.3 ms（`progress.md` 的 4b）。被跳過的子盒子現在也記下來（後面的 phase 和下一次 paint 要知道），要一起改。
 - paint 的 SVG 形狀的 `visual_rect` 照形狀收緊：填色用 layout 存的緊的 `bbox`（現在是含控制點的 `Path::bounds`），描邊的角照形狀（矩形、圓、橢圓的只到寬度的一半，和 layout 的 stroke bounding box 一樣）；盒子的 ink 跟著收緊、直接用 `bbox`，不再每次重排都重算 path 的範圍（Speedometer 的 React-Stockcharts-SVG 上這一項約 1.5%）；raster invalidation 和 hit test 的範圍也跟著變小。
 - 整個畫完、沒被裁到的 stacking context 在 cull rect 變了時照舊沿用（Blink 的 `kFullyPainted`，第 11 條沒選）：每個 stacking context 記下有沒有東西被裁到，沒有的就沿用，多出來的 item 和 hit test 的對象在 clip 外面；debug build 的交叉檢查和測試的 harness 要允許它們，或者像 Blink 一樣檢查時一律重走。第 4 段裁使用者捲得動的容器時，cull rect 隨捲動改變、重走得更多，那時量了再看。
 - 分 layer 時把內容併回前面沒有重疊的 layer（Blink 的 `LayerizeGroup`，第 14 條沒選）：往回找能併進去的 layer，碰到可能重疊的才停。layer 少很多（估計 Complex-DOM 裡 `.tree-area` 不是 stacking context 的兩個，ES6-Webpack 和 React，每次 paint 7 個變 3 個），中間的內容被裁掉或出現時 layer 也不拆開、合起來；要比每個 chunk 和前面的 layer 的範圍，每一頁的 layer 數、raster 和記憶體都會變。另開 RFC 量。

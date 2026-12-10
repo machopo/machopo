@@ -10,7 +10,8 @@
 | 2. 盒子的 ink 範圍存在 fragment 上 | 做完 | 2026-12-09 |
 | 3. 照不重新 paint 就不會動的 clip 裁 | 做完 | 2026-12-10 |
 | 4a. 找 stacked 的盒子只走通往它們的路 | 做完 | 2026-12-10 |
-| 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | 還沒開始 | |
+| 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | 做完（compositor 那一側的第 3 條拿掉，README 的第 20 條） | 2026-12-10 |
+| 4c. 一個 block 裡跳過記錄範圍外的行 | 還沒開始 | |
 
 ## 驗收
 
@@ -28,6 +29,11 @@
 | compositor 照第一個 item 認 layer：前面有 layer 出現或消失時，後面的保有 id、沿用 display list；第一個 item 換了的照位置對上 | `cargo test -p renderer --lib compositing::` |
 | script 捲這種容器之後畫面、hit test 正確 | `cargo test -p shell --test it documents::what_script_scrolls_into_a_clip_is_drawn wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`；`python3 scripts/test.py wpt css/css-overflow/ css/css-position/ css/css-transforms/ css/cssom-view/`（debug build 的交叉檢查開著） |
 | 盒子是不是 stacked、是不是 stacking context、底下有沒有 stacked 的盒子存在 fragment 上，和 style 一致；stacking context 的子清單只走進通往 stacked 盒子的路，找到的盒子、順序和 `z-index` 和照 style 走全部的一樣 | `cargo test -p layout --test it stacking::`；`cargo test -p paint --test it stacking:: hit_test::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
+| paint 只記錄成為 layer 的捲動容器和 frame 的 viewport 附近的範圍：scrollport 往外擴 4000 px（照縮放換到容器的空間，兩個軸各一半、用不完的給另一個，每邊至少 1024 px、至多能捲的範圍），小的容器和跨 process 的子 frame 的小 viewport 只擴 1024 px；容器在外面的記錄之外時裡面全部不記錄 | `cargo test -p paint --test it cull::` |
+| 記錄的範圍留到捲得夠遠才換（離上次換的地方 512 px 以上、往那邊還有沒記錄的；新的超出舊的 512 px 以上或碰到內容的邊緣），使用者捲不動的捲了就換；容器的範圍變了、不再是 layer、viewport 沒了，也算換了 | `cargo test -p paint --test it cull::` |
+| 記錄換了只重走用到它的 stacking context，其他的整塊沿用；結果和全部重畫一樣 | `cargo test -p paint --test it paint_controller::the_viewports_record_moving_walks_what_it_cuts paint_controller::a_containers_record_moving_walks_only_what_it_cuts` |
+| 記錄沒換的 frame 沿用上一次的 paint，換了才重新 paint | `cargo test -p renderer --lib what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough` |
+| compositor 一次捲到記錄的範圍外之後，那裡重新 paint、畫得出來，wheel listener 的區域跟著有 | `python3 scripts/test.py scenarios long-page` |
 | 長的頁面上 paint 的時間不跟著文件的長度走 | 重跑 `details.md` 的「長的頁面」 |
 
 ## 做過的檢查
@@ -615,3 +621,189 @@ mutation test（`mutants-4a.toml`，30 條，全部抓到；失敗的測試很�
 - `test.py wpt` 的 16 個目錄（`css/CSS2/`、`css/css-position/`、`css/css-flexbox/`、`css/css-grid/`、`css/css-contain/`、`css/css-transforms/`、`css/css-masking/`、`css/css-overflow/`、`css/filter-effects/`、`css/compositing/`、`css/cssom-view/`、`css/css-display/`、`css/css-backgrounds/`、`css/css-ui/`、`svg/`、`html/rendering/`）：5125 個測試，debug build 的交叉檢查開著，沒有觸發。和預期不同的 6 個都和這一段無關：
   - 第 3 段就有的三個：`css/filter-effects/drop-shadow-clipped-001.html`、`will-change-blur-filter-under-clip.html` 失敗，`css/css-contain/contain-paint-clip-002.html` 通過。
   - 預期結果過時的三個，這一段不改：`css/css-display/display-contents-button.html` 通過（預期結果寫的失敗原因是沒有 `all` shorthand，2026-12-06 已經有了）；`html/rendering/widgets/shadow-dom.html` 的 `<select multiple>`、`<select size=4>` 兩個 subtest 通過（DOM 的 shadow tree，和 paint 無關）。
+
+Speedometer（第 19 條：4a 做完量不量由使用者決定，2026-12-10 使用者要量）。第 3 段的 commit `a90ac317` 對 4a 的 commit `e5511a39`，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
+
+時間（`bench.py speedometer --against a90ac317`）：
+
+- 20 個 suite 合計 704.3 → 702.6 ms（−1.7），幾何平均 −0.1%：時間上看不出來。
+- ES6-Webpack 和 React 兩個 Complex-DOM 36.2 → 35.9、29.3 → 29.1（各 −0.7%），三次的範圍重疊。
+- 三次的範圍分得開的只有 TodoMVC-Preact-Complex-DOM（13.3 → 13.6，+2.3%）和 TodoMVC-Lit-Complex-DOM（16.8 → 17.3，+3.0%），都變慢。這兩個各再輪流跑五次（`--suites ... --runs 5`），反過來是 12.9 → 12.4（−3.9%）、17.4 → 17.0（−2.6%），每次的中位數在 12.2 到 13.3、16.7 到 18.1 之間跳；取樣（下面）裡它們的 main thread 也沒有多花：是雜訊。
+- 記憶體 −6.5% 到 +2.2%，沒有一致的方向。
+
+取樣（`--against a90ac317 --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
+
+| 部分 | cycle | 指令 |
+| --- | ---: | ---: |
+| 整套 | 34718 → 34585 | 83069 → 82910 |
+| `FrameView::paint` | 1744 → 1705 | 2636 → 2579 |
+| 其中記錄（`paint_with`） | 969 → 909 | 1284 → 1231 |
+| 其中 `stacking_children` | 107 → 57 | 89 → 22 |
+| hit test | 166 → 165 | 468 → 458 |
+| layout 建 fragment（`BoxTree::fragment`） | 1165 → 1156 | 2424 → 2435 |
+
+- `stacking_children` 的 cycle 少 47%、指令少 75%，幾乎都在 ES6-Webpack 和 React：cycle 28 → 16、25 → 17（指令 14 → 3、17 → 5）。走訪裡（`collect`，三次相加）279 → 182：讀 style 判斷 stacking context 時比 clip path 的 `ClipPath::eq`（34）沒有了，剩下的幾乎都是走訪本身（164），其餘是收集的 `Vec` 長大。走進的盒子變少，走進去的盒子的子盒子還是一個一個看（約 3300 個，第 18 條的估計）。
+- layout 多算三個 bit 看不出來：建 fragment 的 cycle 少 9、指令多 11（約 0.5%），都在雜訊裡。
+- 整套少 133 個 cycle 樣本（−0.4%），在同一個版本兩次的差（第 3 段量到 424）裡面。和第 18 條估的一樣，Speedometer 上省得不多；這一段要的是長頁面上每次 paint 不走整份文件，4b 量長頁面時看。
+
+### 4b（2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
+
+做了什麼：
+
+- `paint` 的 `cull_rect`：
+  - `ScrollRecords`（`PaintController` 留著，跨 paint）：每個成為 layer 的捲動容器（照元素）和 frame 的 viewport 各一個記錄的範圍（`Recorded`：scrollport 往外擴、和可捲範圍取交集的矩形，算它時的位移，哪個軸擴了，碰到可捲範圍的哪幾個邊）。
+  - `Scroller`：算範圍用到的 scroll node（viewport 是 `paint::Viewport`）的值：scrollport、照捲動的原點放的可捲範圍、會不會往外擴（使用者捲得動、有東西可捲）、擴多遠（小的 1024 px，其他 4000 px 照 root 到容器的空間的最小縮放換過去，超過 2^25 px 的當成壓扁、不換）。`outsets` 照 Blink 分給兩個軸，`record_at` 擴出去、取交集。
+  - `Recorded::moved_to`：`scrolled_far_enough`（`HasScrolledEnough`）和 `changed_enough`（`ChangedEnough`），順序和 Blink 一樣。
+  - `PaintController::update_scroll_records`：paint 之前給 pre-paint、哪些容器是 layer、捲動位移、frame 的 viewport 和它的位移，回答有沒有記錄換了。`Scroller` 變了（範圍、可捲範圍、能不能捲）的在原地重算；不再是 layer 的容器、沒了的 viewport，記錄拿掉，也算換了。
+  - `Expansions`：一次 paint 裡記錄在哪個 transform node 裁（容器的在它的 scroll translation，viewport 的在 root），照 node 排好。容器的記錄只在它的 `Scroller` 和這次的一樣時用：沒先 `update_scroll_records` 的 paint，那個容器外面照舊不裁。
+  - `CullRects` 走到 compositor 會動的 transform：那裡有記錄的，先看容器在它外面的狀態的 cull rect 裡有沒有露出來，沒有的話整個清空（Blink 的 `ApplyScrollTranslation` 的「No intersection with container rect」），有的話用記錄裁，之後不再往外裁。clip 鏈走完之後到 root，用 viewport 的記錄裁；不在 clip 底下的狀態，viewport 有記錄時也要算。
+  - `CullInputs` 多存這次的 `Expansions`，`Changes::between` 把記錄變了的 transform node 當成變了：用到它的狀態重算 cull rect 來比，那些 stacking context 重走，盒子照舊從上次拿。
+  - `keep`：不在 clip 底下的狀態也記進 stacking context 的紀錄（viewport 的記錄會裁它們，換了要知道）。
+- `paint::Viewport`：frame 的 viewport 的大小、文件的大小、捲動的原點、使用者能不能捲、是不是主 frame。
+- `renderer` 的 `FrameView::paint`：決定要不要重新 paint 之前先 `update_scroll_records`，記錄換了就重新 paint（`recorded_anew`），沒換的 frame 照舊拿上一次的。`cull_viewport` 從 viewport 的 scroll node 給 `paint::Viewport`。
+- debug build 的 hit test 交叉檢查（`assert_recorded`）照同樣的記錄裁。
+
+做到一半改的設計（README 的第 4b 段、第 16 條已改）：
+
+- 距離不乘 DPR：Blink 的常數乘 `ExpansionRatio`（預設就是 DPR）是換成 device pixel，換回 CSS px 就是 4000、512、1024 px。原本照 README 寫的乘上去，machopo 的空間是 CSS px，等於比 Blink 擴得多。
+- 跨 process 的子 frame 的小 viewport 也算小的：一開始做成每個 frame 的 viewport 都不算，寫 mutation test 時對照 Blink 的 `IsSmallScroller`，它只排除 global root scroller（`CompositingReasonFinder::RequiresCompositingForRootScroller`），改成照 `Viewport::main_frame`。
+- compositor 捲了之後不另外要 frame：原本讓 `apply_compositor_scroll` 在捲得夠遠時要一個，寫情境的 mutation 時發現拿掉它情境照樣通過：位移變了，main thread 的 scroll steps 本來就要一個 frame，在那個 frame 的 paint 之前判斷。
+- 容器的距離不先夾到 1024 px：Blink 在 `LocalPixelDistanceToExpand` 和最後各夾一次，`outsets` 在每個軸上夾，前一次多餘（拿掉的寫成註解）。
+
+第 3 條（compositor 那一側：`PictureLayer` 照 cc 的 `recorded_bounds` 不 raster、不畫記錄的範圍外，範圍變了時兩塊都算 invalidation）沒有做：做了一版之後發現在 machopo 沒有好處，程式拿掉，README 也拿掉了（第 20 條）。
+
+- 範圍外的 tile 本來就不 raster：tile 先看有沒有 op 畫到它，沒有的不 raster（`a_tile_outside_the_content_is_not_rastered`），display list 的範圍外一定沒有。
+- 那兩塊 invalidation 本來就有：raster invalidation 對每個出現、消失、變了的 item 都把舊的和新的範圍算進去，display list 的範圍只會因為這些變。
+- compositor 畫範圍外時沒有東西可畫，露出的和 cc 不畫 quad 時一樣：主 frame 的 layer 和整棵樹的底色都是白的；mask layer 用 `DrawColor` 畫在 clip path 底下，不受影響。
+- 那一版讓 compositor 的 5 個測試要跟著改，量不到好處，所以拿掉。
+
+新的測試：
+
+- `paint` 的 `cull` 的 11 個（測試用 `paint_recording` 照 frame 的做法先給記錄的範圍再 paint）：
+  - `the_viewport_records_the_document_near_it`：往下 4000 px 加對齊多出的 3 px 以內的有記錄，更遠的、文件開頭之上的沒有；
+  - `the_viewports_record_moves_once_scrolled_far_enough`：511、512 px 不換，513 換；捲 512 px、新的範圍碰到結尾或開頭的換（超出舊的不到 512 px 也換）；碰到結尾之後往下捲不換；往上捲照樣換；
+  - `a_viewport_scrolled_both_ways_records_half_as_far_each_way`：兩個軸各 2000 px，一個軸只能捲 300 px 時剩下的給另一個（兩個方向）；
+  - `a_viewport_the_user_cant_scroll_records_what_it_shows`：只記錄看得到的，橫向、縱向捲 1 px 就換；
+  - `a_right_to_left_viewport_records_to_its_left`：從捲動的原點往左記錄；
+  - `a_child_frames_small_viewport_records_the_least`：300×300 的跨 process 子 frame 只擴 1024 px，主 frame 的不會；
+  - `a_container_that_is_a_layer_records_what_is_near_its_scrollport`：4000 px；面積剛好 100000 px² 和更小的 1024 px；小的兩個軸都能捲時各 1024 px；
+  - `a_scaled_container_records_as_far_as_the_roots_space_reaches`：`scale(0.5)` 8000 px，`scale(0.5, 2)` 照小的那個 2000 px，`scale(0.0001)` 當成壓扁、4000 px；
+  - `a_container_that_changed_records_anew`：範圍變了的容器在原地重算；中間沒先給記錄就 paint 的，容器外面不裁；
+  - `a_record_that_goes_is_a_change`：容器不再是 layer、viewport 沒了都回報換了；不是 layer 的容器被捲了不算；
+  - `a_container_outside_the_viewports_record_records_nothing`：容器在 viewport 的記錄之外時，裡面 stacked 的盒子也不記錄。
+- `paint` 的 `paint_controller` 的 2 個（測試的 `Page` 多了 viewport 的位移，每次 paint 照樣和全部重畫比，全部重畫用 `with_same_records_for_testing` 拿同樣的記錄）：
+  - `the_viewports_record_moving_walks_what_it_cuts`：沒捲夠遠時什麼都不重畫；捲夠遠時只重畫新記錄到的盒子，不受影響的容器整塊沿用；
+  - `a_containers_record_moving_walks_only_what_it_cuts`：一個容器的記錄換了，另一個容器裡的 stacking context 整塊沿用。
+- `renderer` 的 `what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough`：compositor 捲 viewport 和容器，沒捲夠遠的 frame 沿用上一次的 paint，夠遠的重新 paint、畫出新記錄到的。
+- 情境 `long-page`：一次捲 10000 px，那裡的盒子畫出來，它的 blocking `wheel` listener 等得到、取消得了滾輪。把 `FrameView::paint` 的 `recorded_anew` 換成 false 時失敗。
+
+mutation test（`mutants-4b.toml`，47 條，44 條抓到；沒抓到的 3 條是等價的，記在 `docs/test-gaps.md`；renderer 的 3 條用 `cargo test -p renderer --lib what_the_compositor_scrolls` 跑）。第一次跑抓到 43 條：「不是 layer 的容器也有記錄」沒抓到（那個容器的記錄因為不再擴而重算，照樣回報換了），`a_record_that_goes_is_a_change` 補上「被 script 捲了的不是 layer 的容器不算」之後抓到。`cargo fmt` 之後原文換了行的「距離不換到容器的空間」照新的原文重跑，照樣抓到。等價的 3 條都是照 Blink 留的：每邊夾在能捲的範圍以內（`ApplyScrollTranslation` 最後的修剪）、往已經碰到的邊緣捲不重算（`HasScrolledEnough` 的捷徑）、包在舊的裡面的先排除（`ChangedEnough` 的順序）。
+
+| 弄壞了什麼 | 哪個測試失敗 |
+| --- | --- |
+| 小的容器擴得和大的一樣遠 | `cull::a_container_that_is_a_layer_records_what_is_near_its_scrollport` |
+| 面積剛好 100000 px² 的 scrollport 不算小 | 同上 |
+| 距離不換到容器的空間（不乘縮放） | `cull::a_scaled_container_records_as_far_as_the_roots_space_reaches` |
+| 縮放取最大的，不取最小的 | 同上 |
+| 縮得太小的不當成壓扁的（超過 2^25 px 也照用） | 同上 |
+| 主 frame 的 viewport 也可能算小的 | `cull::a_child_frames_small_viewport_records_the_least` |
+| 沒有 frame 的 viewport 算小的 | 同上 |
+| 可捲範圍從 scrollport 算起，不照捲動的原點（右到左的文件） | `cull::a_right_to_left_viewport_records_to_its_left` |
+| 使用者捲不動的也往外擴 | `cull::a_viewport_the_user_cant_scroll_records_what_it_shows` |
+| 兩個軸都能捲時不各減半 | `cull::a_right_to_left_viewport_records_to_its_left`、`cull::a_viewport_scrolled_both_ways_records_half_as_far_each_way` |
+| 橫向用不完的不給縱向 | `cull::a_viewport_scrolled_both_ways_records_half_as_far_each_way` |
+| 縱向用不完的不給橫向 | 同上 |
+| 每邊可以少於 1024 px | `cull::a_container_that_is_a_layer_records_what_is_near_its_scrollport` |
+| 每邊可以超過能捲的範圍 | （沒抓到） |
+| 記錄的範圍不和可捲範圍取交集 | `cull::the_viewport_records_the_document_near_it` |
+| 永遠沒碰到開頭的邊緣 | `cull::the_viewports_record_moves_once_scrolled_far_enough` |
+| 剛好碰到結尾不算碰到 | 同上 |
+| 重算出來的一律換上 | 同上 |
+| 不擴的也要捲 512 px 才換 | `cull::a_viewport_the_user_cant_scroll_records_what_it_shows` |
+| 兩個軸都要捲到 512 px 才算 | `cull::the_viewports_record_moves_once_scrolled_far_enough`、`paint_controller::a_containers_record_moving_walks_only_what_it_cuts`、`paint_controller::the_viewports_record_moving_walks_what_it_cuts` |
+| 剛好捲 512 px 不算夠遠 | `cull::the_viewports_record_moves_once_scrolled_far_enough` |
+| 往上捲永遠不算夠遠 | 同上 |
+| 往已經碰到的結尾捲也算夠遠 | （沒抓到） |
+| 沒擴的軸橫向動了不算變 | `cull::a_viewport_the_user_cant_scroll_records_what_it_shows` |
+| 沒擴的軸縱向動了不算變 | 同上 |
+| 包在舊的裡面的不先排除 | （沒抓到） |
+| 舊的不往外放寬 512 px（超出一點就換） | `cull::the_viewports_record_moves_once_scrolled_far_enough` |
+| 超出舊的 512 px 以上不算變 | `cull::the_viewports_record_moves_once_scrolled_far_enough`、`paint_controller::a_containers_record_moving_walks_only_what_it_cuts`、`paint_controller::the_viewports_record_moving_walks_what_it_cuts` |
+| 碰到舊的沒碰到的邊緣不算變 | `cull::the_viewports_record_moves_once_scrolled_far_enough` |
+| 容器的範圍變了照舊留著記錄 | `cull::a_container_that_changed_records_anew` |
+| 換了記錄不回報 | 4 個：`cull::` 2 個、`paint_controller::` 2 個 |
+| 新的記錄不回報 | 4 個：`cull::` 4 個 |
+| 容器一律當成捲在原點 | `paint_controller::a_containers_record_moving_walks_only_what_it_cuts` |
+| 不是 layer 的容器也有記錄 | `cull::a_record_that_goes_is_a_change` |
+| 容器的記錄沒了不回報 | 同上 |
+| viewport 的記錄沒了不回報 | 同上 |
+| 容器變了之後還用舊的記錄裁 | `cull::a_container_that_changed_records_anew` |
+| viewport 的記錄不裁 | 8 個：`cull::` 7 個、`paint_controller::` 1 個 |
+| 不在 clip 底下的不裁（viewport 的記錄也不裁） | 同上 |
+| clip 之後不再用 viewport 的記錄裁 | 同上 |
+| 容器的記錄不裁 | 4 個：`cull::` 3 個、`paint_controller::` 1 個 |
+| 容器在外面的記錄之外時不清空 | `cull::a_container_outside_the_viewports_record_records_nothing` |
+| 記錄換了不標到 node | `paint_controller::a_containers_record_moving_walks_only_what_it_cuts`、`paint_controller::the_viewports_record_moving_walks_what_it_cuts` |
+| 不在 clip 底下的狀態不記進 stacking context 的紀錄 | `paint_controller::the_viewports_record_moving_walks_what_it_cuts` |
+| 記錄換了 frame 不重新 paint | `frame_view::tests::what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough` |
+| 每個 frame 都不當成主 frame | 同上 |
+| viewport 一律當成使用者捲不動 | 同上 |
+
+跑過的檢查：
+
+- `cargo test -p paint`（10 + 358 個）、`cargo test -p renderer --lib`（170 個）全部通過。
+- `test.py reftest scroll/ position/ effects/ invalidation/ frames/ paint/ transforms/`：70 個，沒有和預期不同的。
+- `test.py wpt css/css-overflow/ css/cssom-view/ css/css-position/ css/css-transforms/`：1105 個測試（9510 項），沒有和預期不同的；debug build 的交叉檢查開著。
+- `test.py scenarios long-page` 通過。
+- 整個階段做完時的檢查（4b 做完時先跑，4c 做完再跑一次）：`cargo fmt --check`（`cargo fmt` 整理過 4b 改的四個檔案）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個 binary，6712 個通過，1 個 ignored）。
+
+長的頁面（`details.md` 的「長的頁面」，同樣的頁面和量法；machopo 是 4b 的工作目錄，`perf` profile，加上同樣的暫時的計數，量完拿掉；「開始時」是那裡 2026-12-09 量的 `fdc57b2d`，Chrome 也是那次的）。每個 frame 的 paint 階段（pre-paint、記錄、分 layer，ms）和每次 paint 的 item：
+
+| 頁面 | 改什麼 | item：開始時 → 4b | Chrome | paint 階段：開始時 → 4b | Chrome |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 合成的 30 段（1,814 px） | 顏色 | 208 → 208 | 178 | 0.22 → 0.21 | 0.26 |
+| | 移動 | 208 → 208 | 178 | 0.27 → 0.32 | 0.81 |
+| 合成的 300 段（17,744 px） | 顏色 | 2,071 → 567 | 468 | 1.10 → 0.43 | 0.47 |
+| | 移動 | 2,071 → 564 | 468 | 1.88 → 0.70 | 1.72 |
+| 合成的 3000 段（177,044 px） | 顏色 | 20,701 → 567 | 468 | 6.94 → 1.08 | 0.88 |
+| | 移動 | 20,701 → 564 | 468 | 13.60 → 1.49 | 4.53 |
+| 合成的 10000 段（590,044 px） | 顏色 | 69,001 → 567 | 468 | 25.76 → 2.99 | 2.37 |
+| | 移動 | 69,001 → 564 | 468 | 48.54 → 3.94 | 14.18 |
+| Gutenberg（55,893 px） | 顏色 | 2,819 → 195 | 178 | 1.82 → 0.67 | 0.83 |
+| | 移動 | 2,819 → 195 | 178 | 3.35 → 0.96 | 1.86 |
+
+照 slice 分（4b，ms）：
+
+| 頁面 | 改什麼 | `Paint`（記錄） | `PaintArtifactCompositor::Update`（分 layer） | `PrePaint` |
+| --- | --- | ---: | ---: | ---: |
+| 合成的 300 段 | 顏色 | 0.20 | 0.21 | 0.01 |
+| | 移動 | 0.44 | 0.20 | 0.07 |
+| 合成的 3000 段 | 顏色 | 0.85 | 0.21 | 0.01 |
+| | 移動 | 0.86 | 0.15 | 0.47 |
+| 合成的 10000 段 | 顏色 | 2.83 | 0.14 | 0.01 |
+| | 移動 | 2.04 | 0.11 | 1.78 |
+| Gutenberg | 顏色 | 0.44 | 0.11 | 0.11 |
+| | 移動 | 0.52 | 0.08 | 0.36 |
+
+- item 停在 565 個左右（Chrome 468）：viewport 往下 4000 px 的內容。分 layer 不再跟著文件走（10000 段 13.59 → 0.14 ms）。
+- 移動時每個盒子的位置都變，machopo 的 paint 階段比 Chrome 少（10000 段 3.94 對 14.18 ms）：只重畫記錄範圍裡的，pre-paint（1.78 ms）照樣走整棵樹。
+- 還跟著文件走的是記錄那一步走訪每個盒子：300、3000、10000 段換顏色時 0.20、0.85、2.83 ms，10000 段的比 Chrome 整個 paint 階段的 2.37 慢一點。取樣（`perf`，renderer 的 main thread，`paint_with` 底下 703 個 cycle 樣本）：保留每個盒子畫了什麼（`keep_painted` 的兩個 `HashMap` 插入 17%、放掉上一次的 `PaintedBox` 16%、`Arc<BoxFragment>` 的 clone 4%，盒子大多是被裁掉的，後面的 phase 靠它知道被裁了）約 37%，讀盒子的 pre-paint 資料（`properties` 16%、找 node 13%）約 29%，判斷裁不裁（`judge`、`CullRects::of`）約 7.5%，其餘是後面的 phase 再走一次（文字、outline、float 約 9%）和搬移。Blink 也是每個子盒子判斷一次（`BoxFragmentPainter::PaintLineBoxChildItems`、`PaintBlockChildren`），所以 Chrome 的也跟著長（0.47、0.88、2.37 ms）。
+
+同一段裡很多行（同樣的頁面加上 `one=1`：每一部分的文字照舊，部分之間是 `<br>`，全部在一個 `<p>` 裡；同一天、同樣的 build 和計數，Chrome 也重量）。machopo 照盒子判斷，沒被跳過的盒子每一行都畫；Blink 照每一行的 ink 範圍在 block 的方向上跳過（`BoxFragmentPainter::PaintLineBoxChildItems` 的 `IntersectsVerticalRange`）：
+
+| 頁面 | 改什麼 | item：machopo | Chrome | paint 階段：machopo | Chrome |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 同一段 300 部分（14,452 px） | 顏色 | 2,101 | 595 | 1.12 | 0.39 |
+| | 移動 | 2,101 | 594 | 1.54 | 1.65 |
+| 同一段 3000 部分（144,052 px） | 顏色 | 21,001 | 595 | 5.62 | 0.50 |
+| | 移動 | 21,001 | 594 | 10.19 | 3.60 |
+| 同一段 10000 部分（480,052 px，約 2 萬行） | 顏色 | 70,001 | 595 | 20.01 | 0.85 |
+| | 移動 | 70,001 | 594 | 35.47 | 8.69 |
+
+- machopo 每次 paint 記錄整段：10000 部分換顏色時，記錄（從上一次拿 7 萬個 item）7.61 ms、分 layer 12.38 ms；移動時重畫整段，記錄 20.71 ms、分 layer 14.75 ms。
+- Chrome 的 item 不跟著長度變；移動時跟著長度的是 pre-paint（`Blink.PrePaint.UpdateTime` 0.48、2.32、6.84 ms，沒查是哪一部分）。
+- WebKit 和 Firefox 直接找到第一行（從原始碼查，2026-12-10）：
+  - WebKit 的 `InlineContent::boxesForRect` 照平均行高估出範圍的第一行和最後一行，再往前、往後看相鄰的行的 ink 修正；有一行的 ink 超過相鄰的行（`m_hasMultilinePaintOverlap`）或 block 方向反過來時畫全部。
+  - Firefox 的 `nsBlockFrame` 走完一次時，每一行的 ink 的上緣和下緣都不往回、至少 20 行（`MIN_LINES_NEEDING_CURSOR`）的，記一個 line cursor；下次從 cursor 往前後走到第一個下緣過了範圍上緣的行（`GetFirstLineContaining`），往下走到上緣過了範圍下緣就停。Firefox 的「行」也包含 block 子盒子，很多段落時也從 cursor 開始。
+
+驗收表最後一項（長的頁面上 paint 的時間不跟著文件的長度走）只做到一部分：很多段落的頁面上，記錄的 item 和分 layer 不再跟著長度，記錄那一步照樣走每個盒子（Chrome 也是，每個子盒子判斷一次）；同一段裡很多行的，整段照樣記錄，由 4c 做（README 的第 21 條）。
