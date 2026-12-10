@@ -93,7 +93,34 @@ pub(crate) fn slice_items(
 /// Streams pre-sliced `items` sequentially into `producer` in chunks of at most
 /// `chunk_bytes`. On cancellation, consumer drop, or any file I/O / expected
 /// length failure, returns early so `producer` drops short of `expected_len`.
+///
+/// Keeps `guard` in the outer future frame wrapping [`pump_items_inner`] so any
+/// open `File` handle drops strictly before the final [`ActiveTaskGuard`]
+/// releases its `BlobLease` and signals `closed_by(deadline)`.
 pub(crate) async fn pump_items(
+    guard: Arc<ActiveTaskGuard>,
+    items: Vec<BlobItem>,
+    producer: Producer,
+    runtime: Handle,
+    file_semaphore: Arc<Semaphore>,
+    chunk_bytes: usize,
+    cancelled: Arc<AtomicBool>,
+) {
+    let inner_guard = Arc::clone(&guard);
+    pump_items_inner(
+        items,
+        producer,
+        runtime,
+        file_semaphore,
+        chunk_bytes,
+        cancelled,
+        inner_guard,
+    )
+    .await;
+    drop(guard);
+}
+
+async fn pump_items_inner(
     items: Vec<BlobItem>,
     mut producer: Producer,
     runtime: Handle,
@@ -140,10 +167,7 @@ pub(crate) async fn pump_items(
                     let remaining = len;
                     let result = runtime
                         .spawn_blocking(move || {
-                            // Keep `ActiveTaskGuard` alive until the blocking syscall exits so
-                            // `closed_by(deadline)` never observes completion while `File` is held.
-                            let _guard = bg_guard;
-                            read_file_chunk(
+                            let out = read_file_chunk(
                                 file_in,
                                 bg_path,
                                 offset,
@@ -151,13 +175,17 @@ pub(crate) async fn pump_items(
                                 to_read,
                                 expected_file_size,
                                 &bg_cancelled,
-                            )
+                            );
+                            // Tuple fields drop left-to-right, so even if the `JoinHandle` was
+                            // aborted before collecting the result, any returned `File` closes
+                            // strictly before `bg_guard` releases the lease and wakes `closed_by`.
+                            (out, bg_guard)
                         })
                         .await;
                     // Release the concurrency slot before awaiting consumer backpressure so a
                     // stalled pipe reader cannot starve disk reads for other streams.
                     drop(permit);
-                    let Ok(Some((file_out, chunk))) = result else {
+                    let Ok((Some((file_out, chunk)), _bg_guard)) = result else {
                         return;
                     };
                     let Ok(read_len) = u64::try_from(chunk.len()) else {

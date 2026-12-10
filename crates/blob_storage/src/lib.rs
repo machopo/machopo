@@ -421,12 +421,15 @@ pub(crate) struct ActiveTaskGuard {
     shared: Arc<Shared>,
     task_id: u64,
     renderer: Option<RendererId>,
-    // Field drops after `Drop::drop(&mut self)` releases `shared.lock()`.
-    _lease: BlobLease,
+    // Taken and dropped at the start of `Drop::drop` outside `shared.lock()` so
+    // `closed_by(deadline)` cannot observe completion before any external file
+    // lease held solely by this read finishes dropping.
+    lease: Option<BlobLease>,
 }
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
+        drop(self.lease.take());
         let (removed_pending, removed_active) = {
             let mut state = self.shared.lock();
             let pending = state.pending_tasks.remove(&self.task_id);
@@ -970,7 +973,7 @@ impl BlobStorageContext {
         len: u64,
     ) -> Result<BlobReadStream, BlobError> {
         let end = offset.checked_add(len).ok_or(BlobError::OutOfRange)?;
-        let (sliced, task_id, cancelled) = {
+        let (mut sliced, task_id, cancelled) = {
             let mut state = self.inner.lock();
             if state.closed {
                 return Err(BlobError::ShuttingDown);
@@ -1034,21 +1037,30 @@ impl BlobStorageContext {
             );
             (sliced, task_id, cancelled)
         };
+        // `guard.lease` retains the parent `BlobEntry` (and therefore every
+        // external file lease) until after `pump_items` drops any open `File`.
+        // Clearing cloned leases here outside the lock ensures an unpolled,
+        // aborted task future cannot keep a lease alive past `ActiveTaskGuard`.
+        for item in &mut sliced {
+            if let BlobItem::File { lease, .. } = item {
+                *lease = None;
+            }
+        }
         let (producer, consumer) = data_pipe::create(self.inner.config.pipe_capacity_bytes);
         let guard = Arc::new(ActiveTaskGuard {
             shared: Arc::clone(&self.inner),
             task_id,
             renderer,
-            _lease: lease,
+            lease: Some(lease),
         });
         let future = stream::pump_items(
+            guard,
             sliced,
             producer,
             self.inner.runtime.clone(),
             Arc::clone(&self.inner.file_semaphore),
             self.inner.config.read_chunk_bytes,
             Arc::clone(&cancelled),
-            guard,
         );
         // Spawn strictly outside `self.inner.lock()`: if the injected Tokio
         // runtime is already shut down, `Handle::spawn` drops `future` (and its
