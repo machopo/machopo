@@ -63,6 +63,19 @@ impl Navigations {
         navigations
     }
 
+    /// `root`'s frame client from now on, numbering what it sends.
+    pub(crate) fn numbering_root(engine: &mut dom_js::V8Engine, root: FrameId) -> Self {
+        let navigations = Self {
+            sent: Some(Rc::default()),
+            ..Self::default()
+        };
+        engine
+            .local_root(root)
+            .expect("local root")
+            .set_frame_client(Box::new(navigations.clone()));
+        navigations
+    }
+
     /// The next number, if it numbers them.
     fn send(&self) -> Option<u64> {
         let sent = self.sent.as_ref()?;

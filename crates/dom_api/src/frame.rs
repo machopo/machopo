@@ -11,7 +11,7 @@
 //! (`update_elements`), as Blink does as the operation ends
 //! (`DidNotifySubtreeInsertionsToDocument`).
 
-use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, TargetRoot, names};
+use dom::{ElementChange, FrameOwnerChange, NodeRoot, QualName, QuirksMode, names};
 
 pub use protocol::renderer::{FrameReplicationState, ReplicatedOrigin};
 pub use protocol::viz::SurfaceId;
@@ -191,13 +191,7 @@ pub(crate) fn owner_load_due<H: ScriptHost>(host: &mut H, owner: &NodeRoot, numb
             .is_some_and(|document| cx.owner_load(document) == number)
     });
     if latest {
-        crate::fire_event(
-            host,
-            &TargetRoot::Node(owner.clone()),
-            names::event::LOAD,
-            false,
-            false,
-        );
+        crate::lifecycle::fire_iframe_load(host, owner);
     }
 }
 
@@ -506,13 +500,7 @@ fn process_iframe_attributes<H: ScriptHost>(host: &mut H, owner: &NodeRoot, init
             }
         }
         (None, _) if initial => {
-            crate::fire_event(
-                host,
-                &TargetRoot::Node(owner.clone()),
-                names::event::LOAD,
-                false,
-                false,
-            );
+            crate::lifecycle::fire_iframe_load(host, owner);
             return;
         }
         (None, _) => ChildNavigation::AboutBlank,

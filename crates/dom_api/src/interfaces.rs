@@ -6,7 +6,7 @@ use dom::DomString;
 use dom::names::event as event_type;
 use dom::names::local;
 
-use crate::document_loader::OpenUnused;
+use crate::document_loader::{OpenUnused, WrittenStrings};
 use crate::focus::FocusCaller;
 use crate::frame::WindowOpenUrl;
 use crate::history::{HistoryState, SerializedState};
@@ -2136,15 +2136,20 @@ crate::declare! {
         #[ce_reactions]
         #[calls_script]
         method open(unused1?: OpenUnused, unused2?: OptionalString) -> Document = document_loader::open;
+        // With three arguments it is `window.open()` (HTML keeps it for
+        // the pages that call `open()` in an event handler attribute,
+        // where the document's shadows the window's).
+        #[calls_script]
+        method open(url: WindowOpenUrl, name: DomString, features: DomString) -> Option<WindowProxy> = document_loader::open_window;
         #[ce_reactions]
         #[calls_script]
         method close() = document_loader::close;
         #[ce_reactions]
         #[calls_script]
-        method write(text?: Strings) = document_loader::write;
+        method write(text?: WrittenStrings) = document_loader::write;
         #[ce_reactions]
         #[calls_script]
-        method writeln(text?: Strings) = document_loader::writeln;
+        method writeln(text?: WrittenStrings) = document_loader::writeln;
         attribute charset: DomString, get = document::character_set;
         attribute inputEncoding: DomString, get = document::character_set;
         attribute contentType: DomString, get = document::content_type;

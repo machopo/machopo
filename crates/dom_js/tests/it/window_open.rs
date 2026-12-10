@@ -479,6 +479,78 @@ fn window_open_with_url_sends_navigation_initiated_by_opener() {
     );
 }
 
+/// `document.open()` called with three arguments is `window.open()` of
+/// the document's window (the argument count picks it, an `undefined`
+/// one too); with fewer it opens the document. A document that isn't
+/// fully active (it has no window, or its frame is gone) throws.
+#[test]
+fn document_open_with_three_arguments_is_window_open() {
+    let url = "https://example.test/dir/page";
+    let (mut engine, root, opener_token, client) = setup(url, OpenMode::Allow);
+    let result = eval_in(
+        &mut engine,
+        root,
+        url,
+        "(() => { document.appendChild(document.createElement('html')); \
+         const w = document.open('next.html', 'popup_name', ''); \
+         return [w === document, w.name, w.opener === window, document.lastChild.localName].join('|'); })()",
+    );
+    assert_eq!(result, "false|popup_name|true|html");
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].opener, opener_token);
+    assert_eq!(opens[0].url, "https://example.test/dir/next.html");
+    assert_eq!(opens[0].name, "popup_name");
+    assert!(!opens[0].noopener);
+
+    let result = eval_in(
+        &mut engine,
+        root,
+        url,
+        "String(document.open('next.html', 'quiet', 'noopener'))",
+    );
+    assert_eq!(result, "null");
+    let opens = client.take_opens();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].name, "quiet");
+    assert!(opens[0].noopener);
+
+    let result = eval_in(
+        &mut engine,
+        root,
+        url,
+        "document.open('next.html', 'third', undefined) !== document",
+    );
+    assert_eq!(result, "true");
+    assert_eq!(client.take_opens().len(), 1);
+
+    // No window, and a frame gone: nothing is asked of the host.
+    let result = eval_in(
+        &mut engine,
+        root,
+        url,
+        "(() => { const name = (doc) => { try { doc.open('next.html', '', ''); return 'ok'; } \
+           catch (e) { return e.name; } }; \
+         const parsed = new DOMParser().parseFromString('', 'text/html'); \
+         const f = document.documentElement.appendChild(document.createElement('iframe')); \
+         const gone = f.contentDocument; f.remove(); \
+         return [name(parsed), name(gone)].join('|'); })()",
+    );
+    assert_eq!(result, "InvalidAccessError|InvalidAccessError");
+    assert!(client.take_opens().is_empty());
+
+    // Two arguments open the document.
+    let result = eval_in(
+        &mut engine,
+        root,
+        url,
+        "(() => { const d = document.open('next.html', 'replace'); \
+         return [d === document, String(document.lastChild)].join('|'); })()",
+    );
+    assert_eq!(result, "true|null");
+    assert!(client.take_opens().is_empty());
+}
+
 #[test]
 fn window_open_consumes_transient_user_activation_unless_blocked() {
     let (mut engine, root, _, client) = setup("https://example.test/page", OpenMode::Block);
@@ -1809,4 +1881,31 @@ fn a_child_frames_image_is_asked_for_as_its_frames() {
             (child, "https://example.test/inner.png".to_owned()),
         ]
     );
+}
+
+/// A popup's document that its opener's script opens takes the opener's
+/// URL, less its fragment, if that names an origin: a `file:` one, which
+/// the browser couldn't tell is of the popup's origin from another page,
+/// leaves the popup's as it was.
+#[test]
+fn a_popups_document_opened_takes_its_openers_url_if_it_names_an_origin() {
+    for (opener, taken) in [
+        (
+            "https://example.test/opener?q#f",
+            "https://example.test/opener?q",
+        ),
+        ("file:///d/opener.html", "about:blank"),
+    ] {
+        let (mut engine, root, _, _client) = setup(opener, OpenMode::Allow);
+        run(
+            &mut engine,
+            root,
+            opener,
+            "globalThis.pop = window.open(''); pop.document.open(); pop.document.close();",
+        );
+        assert_eq!(
+            eval_in(&mut engine, root, opener, "pop.document.URL"),
+            taken
+        );
+    }
 }

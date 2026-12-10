@@ -506,6 +506,10 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
         crate::fire_event(host, &target, names::event::ERROR, false, false);
         return;
     };
+    // HTML's ignore-destructive-writes counter, one more while an external
+    // or a module script runs (all that come here are): what it writes
+    // with no insertion point doesn't open its document.
+    host.mutate(|cx| cx.change_ignore_destructive_writes(document.get(cx.gc), true));
     match loaded {
         // HTML's "run a module script" (`currentScript` stays null).
         ScriptResult::Module(root) => host.run_module_script(&document, root),
@@ -551,6 +555,7 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
     // task, so a microtask checkpoint (a module's rejection reported in
     // it), before its `load`.
     host.perform_microtask_checkpoint();
+    host.mutate(|cx| cx.change_ignore_destructive_writes(document.get(cx.gc), false));
     if external {
         crate::fire_event(host, &target, names::event::LOAD, false, false);
     }

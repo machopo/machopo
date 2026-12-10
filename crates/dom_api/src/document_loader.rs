@@ -25,8 +25,11 @@ use html::parser::{Parser, ParserState};
 use crate::encoding::DocumentDecoder;
 use crate::{ClassicScript, FrameId, Prepared, ScriptEngine};
 
-pub use dynamic_markup::OpenUnused;
-pub(crate) use dynamic_markup::{close, open, write, writeln};
+pub use dynamic_markup::{OpenUnused, WrittenStrings};
+pub(crate) use dynamic_markup::{close, end_closed_document, open, open_window, write, writeln};
+
+/// A parser `document.open()` made.
+pub(crate) type ScriptParser = Parser<dyn ScriptEngine>;
 
 /// A frame's document's loading: its decoder, its markup's filter, what
 /// its parser hasn't been given yet, its parser, and its text so far; the
@@ -267,11 +270,34 @@ impl DocumentLoader {
         self.decoder.encoding()
     }
 
+    /// The document's frame navigates on (`abort_for_navigation`): its
+    /// parser, if it still has one, is let go with what it hasn't read,
+    /// and nothing more of its body is read (Blink's
+    /// `Document::CancelParsing` detaches the parser). A run of the
+    /// parser that let script run sees it isn't its parser any more. The
+    /// scripts it waited for and was to run after it, which never run
+    /// now: their pending scripts are the caller's to let go
+    /// (`release_scripts`).
+    fn cancel(&mut self) -> Vec<ParserScript> {
+        let scripts = self
+            .blocking
+            .take()
+            .into_iter()
+            .chain(self.deferred.drain(..))
+            .collect();
+        self.input = ParserInput::default();
+        self.parser = None;
+        self.ended = true;
+        self.generation = self.generation.wrapping_add(1);
+        scripts
+    }
+
     /// The body's next `bytes` (`last`: the end of it), decoded and kept:
     /// its markup at the end of the parser's input.
     pub fn body_data(&mut self, bytes: &[u8], last: bool) {
-        // A parser of script's reads what script writes alone.
-        if self.script_created {
+        // A parser of script's reads what script writes alone; one
+        // cancelled, whose body has ended for it, nothing more.
+        if self.script_created || self.ended {
             return;
         }
         let text = self.decoder.decode(bytes, last);
@@ -1012,6 +1038,9 @@ fn parsed(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
 /// which would only pop the elements open.)
 fn aborted(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
     abort_scripts(engine, frame);
+    engine
+        .dom_mut()
+        .mutate(|cx| cx.set_active_parser_aborted(document.get(cx.gc)));
     // Its load over, before its `readystatechange`: no one waits for it.
     engine
         .dom_mut()
@@ -1028,6 +1057,70 @@ fn aborted(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
     if let Some(root) = engine.local_root_of(frame) {
         schedule_frame(engine, root);
     }
+}
+
+/// Whether a navigation to `url` may bring its frame another document:
+/// its scheme is one the browser loads for a page. Any other (`mailto:`,
+/// an app's) opens outside the frame, or nothing does: the document that
+/// asked isn't aborted for it (Gecko's `nsDocShell::InternalLoad` stops
+/// nothing for an external protocol, and WebKit stops once its policy
+/// lets the load go on; Blink aborts all the same).
+pub(crate) fn loads_a_document(url: &str) -> bool {
+    // Resolved: its scheme is in lower case.
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    matches!(
+        scheme,
+        "http" | "https" | "file" | "blob" | "data" | "about"
+    )
+}
+
+/// `document`'s frame asked to navigate on, and its host took it: the
+/// document is aborted at once (Blink's `Document::Abort` in
+/// `FrameLoader::WillStartNavigation`; Gecko's
+/// `Document::StopDocumentLoad`), what the script that asked does next
+/// included. Its parser, if it still parses, is aborted (`open()` and
+/// `write()` do nothing to it from now on) with what it hasn't read;
+/// the scripts it waited for and its deferred ones never run, nor the
+/// `javascript:` URLs it was to; it is complete with no
+/// `DOMContentLoaded` it hasn't had and no `load`, its load over (the
+/// navigation is what its parent's load waits for now). One whose `load`
+/// is queued or over only has those URLs stopped.
+pub(crate) fn abort_for_navigation<H: crate::ScriptHost>(host: &mut H, document: &NodeRoot) {
+    let (id, progress) = host.mutate(|cx| {
+        let document = document.get(cx.gc);
+        cx.cancel_javascript_urls(document);
+        (cx.node_id(document), cx.load_progress(document))
+    });
+    if matches!(
+        progress,
+        dom::LoadProgress::LoadQueued | dom::LoadProgress::Loaded
+    ) {
+        return;
+    }
+    let parsing = progress == dom::LoadProgress::Loading;
+    host.with_frames(|frames, dom| {
+        let scripts = frames
+            .of_document_mut(dom, id)
+            .and_then(|frame| frame.loader.as_deref_mut())
+            .map(DocumentLoader::cancel)
+            .unwrap_or_default();
+        dom.mutate(|cx| {
+            release_scripts(cx, &scripts);
+            let document = document.get(cx.gc);
+            if parsing {
+                cx.set_active_parser_aborted(document);
+            }
+            // Its load over, before its `readystatechange`: no one waits
+            // for it.
+            cx.set_load_ended(document);
+        });
+    });
+    if parsing {
+        crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Interactive);
+    }
+    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);
+    // The next frame tells its host the load ended.
+    host.read(|cx| cx.lend_layout(document.get(cx.gc), |layout| layout.schedule_frame()));
 }
 
 /// `frame`'s document's deferred scripts run in order, each once fetched

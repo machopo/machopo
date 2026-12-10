@@ -25,6 +25,12 @@ pub enum BadMessageReason {
     CommitOfUnknownFrame,
     /// A navigation within the document of a frame the tab doesn't have.
     SameDocumentOfUnknownFrame,
+    /// A document opened by script (`document.open()`) in a frame the tab
+    /// doesn't have.
+    DocumentOpenedInUnknownFrame,
+    /// A document opened by script that takes a URL of another origin
+    /// than its own.
+    DocumentOpenedAtAnotherOrigin,
     /// A navigation within a document to a URL it can't have without
     /// loading another (HTML's "can have its URL rewritten"; Chromium's
     /// `cross_origin_same_document`).

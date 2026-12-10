@@ -2972,10 +2972,12 @@ pub(crate) fn call_lifecycle_callback(
             }
         }
     }
-    v8::tc_scope!(let tc, scope.scope());
-    if function.call(tc, this.into(), &arguments).is_none() {
-        listeners::report_caught(tc, ReportAt::RealmOf(function.into()));
-    }
+    listeners::in_realm_of(scope, function.into(), |scope| {
+        v8::tc_scope!(let tc, scope.scope());
+        if function.call(tc, this.into(), &arguments).is_none() {
+            listeners::report_caught(tc, ReportAt::RealmOf(function.into()));
+        }
+    });
 }
 
 /// `definition`'s constructor, as a function.

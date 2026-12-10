@@ -867,6 +867,29 @@ impl NavigationController {
         self.did_commit_same_document_with_blobs(tree, frame, url, replace, state, None);
     }
 
+    /// Script opened `frame`'s document, which is at `url` now
+    /// (`DidOpenDocumentInputStream`): the current entry's item for the
+    /// frame takes it, its state kept. Nothing with no entry, or with none
+    /// of the frame's in it.
+    pub(crate) fn did_open_document(
+        &mut self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        url: String,
+    ) {
+        let Some(path) = path(tree, frame) else {
+            return;
+        };
+        let item = self
+            .current
+            .and_then(|current| self.entries.get(current))
+            .and_then(|entry| entry.root.find(&path))
+            .map(|node| node.item);
+        if let Some(item) = item.and_then(|item| self.items.get_mut(&item)) {
+            item.url = url;
+        }
+    }
+
     #[expect(
         clippy::indexing_slicing,
         clippy::expect_used,

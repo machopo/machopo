@@ -426,7 +426,7 @@ fn document_open_needs_the_same_origin_not_the_same_origin_domain() {
     assert_eq!(log(&mut engine), "true / 0 / loading / w / interactive");
     let _ = same_frame;
 
-    let (child_frame, _) = add_child(
+    let (child_frame, child_document) = add_child(
         &mut engine,
         top,
         "f0",
@@ -448,11 +448,15 @@ fn document_open_needs_the_same_origin_not_the_same_origin_domain() {
          log.push(f0.contentDocument !== null,
                   errorName(() => f0.contentDocument.open()),
                   errorName(() => f0.contentDocument.open('text/html', 'replace')),
+                  errorName(() => f0.contentDocument.write('x')),
+                  errorName(() => f0.contentDocument.writeln('x')),
                   f0.contentDocument.body !== null);",
     );
+    // `write()` with no insertion point opens the document: the same
+    // check.
     assert_eq!(
         log(&mut engine),
-        "true / SecurityError / SecurityError / true"
+        "true / SecurityError / SecurityError / SecurityError / SecurityError / true"
     );
     // The entry realm is the realm of the callback the task calls, not
     // the realm of the event's target, in whose task it is dispatched:
@@ -476,6 +480,211 @@ fn document_open_needs_the_same_origin_not_the_same_origin_domain() {
     );
     run_top(&mut engine, top, "log.push(f0.contentWindow.opened);");
     assert_eq!(log(&mut engine), "ok0");
+    // A document that is unloading, or whose parser was aborted, isn't
+    // written, whoever writes: `write()` with no insertion point (closed)
+    // returns before the open steps and their check, which `open()`
+    // makes first.
+    run_in(
+        &mut engine,
+        child_frame,
+        "https://b.example.com:9000/sub",
+        "document.close();",
+    );
+    engine.run_all_due_tasks();
+    let write = "log.push(errorName(() => f0.contentDocument.write('x')),
+                          errorName(() => f0.contentDocument.open()));";
+    run_top(&mut engine, top, write);
+    assert_eq!(log(&mut engine), "SecurityError / SecurityError");
+    engine
+        .dom_mut()
+        .mutate(|cx| cx.change_unload_counter(child_document.get(cx.gc), true));
+    run_top(&mut engine, top, write);
+    assert_eq!(log(&mut engine), "ok / SecurityError");
+    engine.dom_mut().mutate(|cx| {
+        let document = child_document.get(cx.gc);
+        cx.change_unload_counter(document, false);
+        cx.set_active_parser_aborted(document);
+    });
+    run_top(&mut engine, top, write);
+    assert_eq!(log(&mut engine), "ok / SecurityError");
+}
+
+/// Every kind of callback is called in its own realm, the entry realm
+/// while it runs: the top frame's function, given to an API of a child's
+/// window whose document it reaches only through `document.domain`, may
+/// not open that document, as the child's own function may.
+#[test]
+fn every_callback_is_called_in_its_own_realm() {
+    let top = "https://a.example.com:8000/";
+    let child_url = "https://b.example.com:9000/sub";
+    let mut engine = setup_top(top, SandboxFlags::NONE, false, false);
+    let (child, child_document) = add_child(
+        &mut engine,
+        top,
+        "f0",
+        child_url,
+        SandboxFlags::NONE,
+        false,
+        false,
+    );
+    run_in(
+        &mut engine,
+        child,
+        child_url,
+        "document.domain = 'example.com';",
+    );
+    run_top(
+        &mut engine,
+        top,
+        "document.domain = 'example.com';
+         var w = f0.contentWindow, d = f0.contentDocument;
+         var probe = name => () => {
+             log.push(name + ' ' + errorName(() => d.open()) + ' ' + (d.body !== null));
+         };",
+    );
+
+    let mut seen = Vec::new();
+    run_top(&mut engine, top, "w.setTimeout(probe('timer'));");
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+
+    run_top(&mut engine, top, "w.requestAnimationFrame(probe('frame'));");
+    engine.run_animation_frames(Instant::now());
+    seen.push(log(&mut engine));
+
+    // Its microtask after the child's own script, which changed the
+    // tree.
+    run_top(
+        &mut engine,
+        top,
+        "var mutations = new w.MutationObserver(probe('mutation'));
+         mutations.observe(d.body, { childList: true });",
+    );
+    run_in(
+        &mut engine,
+        child,
+        child_url,
+        "document.body.appendChild(document.createElement('p'));",
+    );
+    engine.perform_microtask_checkpoint();
+    // No longer: what it would be told of below is none of this test's.
+    run_top(&mut engine, top, "mutations.disconnect();");
+    seen.push(log(&mut engine));
+
+    run_top(
+        &mut engine,
+        top,
+        "new w.IntersectionObserver(probe('intersection')).observe(d.body);",
+    );
+    let queued = engine.dom_mut().mutate(|cx| {
+        let document = child_document.get(cx.gc);
+        let window = cx.window_of(document).expect("the document's window");
+        let rect = Some(gfx::RectF::new(0.0, 0.0, 10.0, 10.0));
+        let computed: Vec<dom_api::ComputedIntersection<'_>> = cx
+            .window_intersection_observers(window)
+            .into_iter()
+            .map(|observer| dom_api::ComputedIntersection {
+                observer,
+                target: cx.intersection_observations(observer)[0].target,
+                target_rect: rect,
+                intersection_rect: rect,
+                root_bounds: rect,
+                is_visible: false,
+            })
+            .collect();
+        dom_api::update_intersections(&dom_api::ApiCx::new(cx), window, &computed, 2.5)
+    });
+    assert!(queued);
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+
+    run_top(
+        &mut engine,
+        top,
+        "new w.PerformanceObserver(probe('performance')).observe({ type: 'mark' });
+         w.performance.mark('m');",
+    );
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+
+    run_top(
+        &mut engine,
+        top,
+        "new w.ResizeObserver(probe('resize')).observe(d.body);",
+    );
+    engine.gather_and_broadcast_resizes(child, 0);
+    seen.push(log(&mut engine));
+
+    run_top(&mut engine, top, "w.requestIdleCallback(probe('idle'));");
+    engine.start_idle_period();
+    while engine.run_idle_callback(Instant::now() + std::time::Duration::from_millis(50)) {}
+    seen.push(log(&mut engine));
+
+    run_top(
+        &mut engine,
+        top,
+        "w.navigator.geolocation.getCurrentPosition(() => {}, probe('geolocation'));",
+    );
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+
+    run_top(
+        &mut engine,
+        top,
+        "d.body.appendChild(d.createElement('canvas')).toBlob(probe('blob'));",
+    );
+    let encodes = engine.dom_mut().take_canvas_encodes();
+    assert_eq!(encodes.len(), 1);
+    engine
+        .dom_mut()
+        .mutate(|cx| cx.canvas_encoded(encodes[0].id, None));
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+
+    // A custom element's reaction, and a listener script dispatches to:
+    // called with the child's script on the stack.
+    run_top(
+        &mut engine,
+        top,
+        "w.customElements.define('x-probe', class extends w.HTMLElement {
+             connectedCallback() { probe('reaction')(); }
+         });
+         w.addEventListener('probe', probe('listener'));",
+    );
+    run_in(
+        &mut engine,
+        child,
+        child_url,
+        "document.body.appendChild(document.createElement('x-probe'));
+         dispatchEvent(new Event('probe'));",
+    );
+    seen.push(log(&mut engine));
+
+    // The child's own function, the same way, opens it.
+    run_in(
+        &mut engine,
+        child,
+        child_url,
+        "setTimeout(() => parent.log.push('own ' + errorName(() => document.open())));",
+    );
+    engine.run_all_due_tasks();
+    seen.push(log(&mut engine));
+    assert_eq!(
+        seen,
+        [
+            "timer SecurityError true",
+            "frame SecurityError true",
+            "mutation SecurityError true",
+            "intersection SecurityError true",
+            "performance SecurityError true",
+            "resize SecurityError true",
+            "idle SecurityError true",
+            "geolocation SecurityError true",
+            "blob SecurityError true",
+            "reaction SecurityError true / listener SecurityError true",
+            "own ok",
+        ]
+    );
 }
 
 /// The parser `document.open()` makes has scripting as the document's

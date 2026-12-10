@@ -297,7 +297,9 @@
       <!-- document.open() and close(): a script makes an iframe, opens its
            document (which empties it), writes it and closes it; the frame's
            readiness goes loading, interactive as close() returns, then complete
-           and its load in a task after. The iframe is removed once it loaded. -->
+           and its load in a task after. Then a write() with no open() before it
+           (the document has no parser to write into any more) opens it anew:
+           only what that wrote is left. The iframe is removed after. -->
       <p id="open-note">document.open(): waiting for the frame it wrote to load.</p>
       <script>
         (() => {
@@ -308,10 +310,13 @@
           const states = [doc.readyState];
           doc.addEventListener("readystatechange", () => states.push(doc.readyState));
           frame.contentWindow.addEventListener("load", () => {
+            const first = doc.body.textContent;
+            doc.write("<p>a line written after its load</p>");
             document.getElementById("open-note").textContent =
               "document.open() emptied a frame's document, write() filled it with \"" +
-              doc.body.textContent + "\" and close() ended it: its readyState went " +
-              states.join(", ") + ", then its load fired.";
+              first + "\" and close() ended it: its readyState went " +
+              states.join(", ") + ", then its load fired. A write() after that, with no " +
+              "open(), opened it anew: it holds \"" + doc.body.textContent + "\".";
             frame.remove();
           });
           doc.write("<p>a line from its parent</p>");

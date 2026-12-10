@@ -240,17 +240,27 @@ impl ReadArg for Vec<Cow<'_, str>> {
     }
 }
 
-impl WitArg for dom_api::typed::Strings {
-    type Wit = Vec<WasmStr>;
-    type Read<'s> = Vec<Cow<'s, str>>;
+/// WebIDL's variadic `DOMString...`: a list of strings.
+macro_rules! string_lists {
+    ($($ty:ty),*) => {$(
+        impl WitArg for $ty {
+            type Wit = Vec<WasmStr>;
+            type Read<'s> = Vec<Cow<'s, str>>;
 
-    fn read<'s, T: 'static>(
-        wit: &Vec<WasmStr>,
-        store: &'s StoreContextMut<'_, T>,
-    ) -> wasmtime::Result<Vec<Cow<'s, str>>> {
-        wit.iter().map(|wit| read_string(wit, store)).collect()
-    }
+            fn read<'s, T: 'static>(
+                wit: &Vec<WasmStr>,
+                store: &'s StoreContextMut<'_, T>,
+            ) -> wasmtime::Result<Vec<Cow<'s, str>>> {
+                wit.iter().map(|wit| read_string(wit, store)).collect()
+            }
+        }
+    )*};
 }
+
+string_lists!(
+    dom_api::typed::Strings,
+    dom_api::document_loader::WrittenStrings
+);
 
 impl ReadArg for Option<Cow<'_, str>> {
     fn nullable_string(&self) -> Option<Option<&str>> {

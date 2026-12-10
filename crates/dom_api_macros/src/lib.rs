@@ -1311,6 +1311,8 @@ fn not_plain(table: &Table) -> Vec<String> {
                 "Any",
                 "Rest",
                 "Strings",
+                "WrittenStrings",
+                "WindowProxy",
                 "Names",
                 "Slottables",
                 "NodesOrStrings",

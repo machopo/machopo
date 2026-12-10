@@ -36,6 +36,10 @@ fn a_guest_gets_the_plain_members() {
     }
     dom_api::for_each_member!(row);
     let mut skipped = Vec::new();
+    // How many rows of a name came before: an overload's forms (and an
+    // attribute's getter and setter) are rows of one name, in the
+    // description's order, each plain or not by its own types.
+    let mut seen = std::collections::HashMap::new();
     for (interface, member, plain) in rows {
         let member = member.trim_start_matches("r#");
         let desc = desc_of(interface);
@@ -44,11 +48,15 @@ fn a_guest_gets_the_plain_members() {
             .members
             .iter()
             .any(|member_desc| member_desc.name == member);
-        let wit = desc
+        let nth = seen.entry((interface, member)).or_insert(0usize);
+        let member_desc = desc
             .members
             .iter()
             .filter(|member_desc| member_desc.name == if named { member } else { "" })
-            .all(|member_desc| dom_wasm::wit::is_plain(desc, member_desc));
+            .nth(*nth)
+            .unwrap_or_else(|| panic!("{interface}.{member} has a description"));
+        *nth += 1;
+        let wit = dom_wasm::wit::is_plain(desc, member_desc);
         assert_eq!(plain, wit, "{interface}.{member}");
         if !plain {
             skipped.push(format!("{interface}.{member}"));
@@ -324,6 +332,9 @@ fn a_guest_gets_the_plain_members() {
                 "Document" => &[
                     "write",
                     "writeln",
+                    // Its form of three arguments, `window.open()`'s
+                    // (a window).
+                    "open",
                     "constructor",
                     "parseHTMLUnsafe",
                     "styleSheets",

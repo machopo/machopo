@@ -805,6 +805,31 @@ pub(crate) fn run_callback<'s, R>(
     then_checkpoint(scope, |scope| call_function(scope, f))
 }
 
+/// `call` in `callback`'s realm, entered if it isn't the current one:
+/// the entry realm while a callback runs is its own (HTML's "prepare to
+/// run a callback", WebIDL's "invoke a callback function"; Blink enters
+/// the callback's relevant `ScriptState`), not the realm of whatever asked
+/// for it to be called, when a function of another frame was given (a
+/// parent's, for its iframe's `load` or as its timer's).
+pub(crate) fn in_realm_of<'s, R>(
+    scope: &mut Scope<'_, 's, '_>,
+    callback: v8::Local<'s, v8::Object>,
+    call: impl FnOnce(&mut Scope<'_, 's, '_>) -> R,
+) -> R {
+    let current = scope.scope().get_current_context();
+    let realm = callback
+        .get_creation_context(scope.scope())
+        .filter(|realm| *realm != current);
+    match realm {
+        Some(realm) => {
+            let entered = &mut v8::ContextScope::new(scope.scope(), realm);
+            let mut scope = crate::state::scope(entered).expect("the isolate's state");
+            call(&mut scope)
+        }
+        None => call(scope),
+    }
+}
+
 /// `run_callback` for a classic or module script: script, but no call of
 /// a function (its own span is `EvaluateScript`'s or V8's
 /// `Evaluation::evaluate`'s).
@@ -926,13 +951,15 @@ fn call_mutation_callback(
         .map(|record| wrap(scope, record).into())
         .collect();
     let records = v8::Array::new_with_elements(scope.scope(), &records);
-    v8::tc_scope!(let scope, scope.scope());
-    let called = v8::Local::<v8::Function>::try_from(callback)
-        .ok()
-        .and_then(|function| function.call(scope, this.into(), &[records.into(), this.into()]));
-    if called.is_none() {
-        report_caught(scope, ReportAt::RealmOf(callback));
-    }
+    in_realm_of(scope, callback, |scope| {
+        v8::tc_scope!(let scope, scope.scope());
+        let called = v8::Local::<v8::Function>::try_from(callback)
+            .ok()
+            .and_then(|function| function.call(scope, this.into(), &[records.into(), this.into()]));
+        if called.is_none() {
+            report_caught(scope, ReportAt::RealmOf(callback));
+        }
+    });
 }
 
 /// Intersection Observer's "notify intersection observers" for one
@@ -974,13 +1001,15 @@ fn call_intersection_callback(
         .map(|entry| wrap(scope, entry).into())
         .collect();
     let entries = v8::Array::new_with_elements(scope.scope(), &entries);
-    v8::tc_scope!(let scope, scope.scope());
-    let called = v8::Local::<v8::Function>::try_from(callback)
-        .ok()
-        .and_then(|function| function.call(scope, this.into(), &[entries.into(), this.into()]));
-    if called.is_none() {
-        report_caught(scope, ReportAt::RealmOf(callback));
-    }
+    in_realm_of(scope, callback, |scope| {
+        v8::tc_scope!(let scope, scope.scope());
+        let called = v8::Local::<v8::Function>::try_from(callback)
+            .ok()
+            .and_then(|function| function.call(scope, this.into(), &[entries.into(), this.into()]));
+        if called.is_none() {
+            report_caught(scope, ReportAt::RealmOf(callback));
+        }
+    });
 }
 
 /// Performance Timeline's delivery to one observer: its callback called
@@ -1019,19 +1048,21 @@ fn call_performance_callback(
         let value = v8::Integer::new_from_unsigned(scope.scope(), dropped);
         options.create_data_property(scope.scope(), key.into(), value.into());
     }
-    v8::tc_scope!(let scope, scope.scope());
-    let called = v8::Local::<v8::Function>::try_from(callback)
-        .ok()
-        .and_then(|function| {
-            function.call(
-                scope,
-                this.into(),
-                &[list.into(), this.into(), options.into()],
-            )
-        });
-    if called.is_none() {
-        report_caught(scope, ReportAt::RealmOf(callback));
-    }
+    in_realm_of(scope, callback, |scope| {
+        v8::tc_scope!(let scope, scope.scope());
+        let called = v8::Local::<v8::Function>::try_from(callback)
+            .ok()
+            .and_then(|function| {
+                function.call(
+                    scope,
+                    this.into(),
+                    &[list.into(), this.into(), options.into()],
+                )
+            });
+        if called.is_none() {
+            report_caught(scope, ReportAt::RealmOf(callback));
+        }
+    });
 }
 
 /// Resize Observer's "broadcast active resize observations" for one
@@ -1073,13 +1104,15 @@ fn call_resize_callback(
         .map(|entry| wrap(scope, entry).into())
         .collect();
     let entries = v8::Array::new_with_elements(scope.scope(), &entries);
-    v8::tc_scope!(let scope, scope.scope());
-    let called = v8::Local::<v8::Function>::try_from(callback)
-        .ok()
-        .and_then(|function| function.call(scope, this.into(), &[entries.into(), this.into()]));
-    if called.is_none() {
-        report_caught(scope, ReportAt::RealmOf(callback));
-    }
+    in_realm_of(scope, callback, |scope| {
+        v8::tc_scope!(let scope, scope.scope());
+        let called = v8::Local::<v8::Function>::try_from(callback)
+            .ok()
+            .and_then(|function| function.call(scope, this.into(), &[entries.into(), this.into()]));
+        if called.is_none() {
+            report_caught(scope, ReportAt::RealmOf(callback));
+        }
+    });
 }
 
 /// How an event handler's listener is called (HTML's "the event handler
@@ -1163,28 +1196,16 @@ pub(crate) fn call_listener(
     // dispatched it (`entry` false: script is on the stack, no checkpoint).
     let threw = if entry {
         run_callback(scope, |scope| {
-            // The callback's realm is the entry realm while it runs (HTML's
-            // "prepare to run a callback"; Blink enters the callback's
-            // relevant `ScriptState`): not the one this task entered, the
-            // event's target's or its document's, when a function of
-            // another frame listens (a parent's, for its iframe's `load`).
-            let current = scope.scope().get_current_context();
-            let realm = callback
-                .get_creation_context(scope.scope())
-                .filter(|realm| *realm != current);
-            match realm {
-                Some(realm) => {
-                    let entered = &mut v8::ContextScope::new(scope.scope(), realm);
-                    let mut scope = crate::state::scope(entered).expect("the isolate's state");
-                    call_listeners_callback(&mut scope, event, callback, this, argument, handler)
-                }
-                None => call_listeners_callback(scope, event, callback, this, argument, handler),
-            }
+            in_realm_of(scope, callback, |scope| {
+                call_listeners_callback(scope, event, callback, this, argument, handler)
+            })
         })
     } else {
         // Script is on the stack: a call nested in it, never the outermost.
         let _call = trace_event::trace_event!("v8.callFunction");
-        call_listeners_callback(scope, event, callback, this, argument, handler)
+        in_realm_of(scope, callback, |scope| {
+            call_listeners_callback(scope, event, callback, this, argument, handler)
+        })
     };
     if threw {
         let (state, _) = scope.state();
@@ -1456,16 +1477,18 @@ fn call_animation_frame(
     let Some(callback) = callback else {
         return;
     };
-    let scope = scope.scope();
     let Ok(function) = v8::Local::<v8::Function>::try_from(callback) else {
         return;
     };
-    let time = v8::Number::new(scope, time);
-    let this = v8::undefined(scope);
-    v8::tc_scope!(let scope, scope);
-    if function.call(scope, this.into(), &[time.into()]).is_none() {
-        report_caught(scope, ReportAt::RealmOf(function.into()));
-    }
+    in_realm_of(scope, function.into(), |scope| {
+        let scope = scope.scope();
+        let time = v8::Number::new(scope, time);
+        let this = v8::undefined(scope);
+        v8::tc_scope!(let scope, scope);
+        if function.call(scope, this.into(), &[time.into()]).is_none() {
+            report_caught(scope, ReportAt::RealmOf(function.into()));
+        }
+    });
 }
 
 /// An idle callback with its `IdleDeadline` (a wrapper made for it),
@@ -1524,27 +1547,21 @@ fn call_with_object<'s>(
     else {
         return;
     };
-    // A new wrapper in the callback's realm (Blink's callback's relevant
-    // `ScriptState`): another frame's function given an `IdleDeadline`
-    // gets one of its own frame's.
-    let current = scope.scope().get_current_context();
-    let object = match function.get_creation_context(scope.scope()) {
-        Some(context) if context != current => {
-            let scope = &mut v8::ContextScope::new(scope.scope(), context);
-            let mut scope = crate::state::scope(scope).expect("the isolate's state");
-            wrap(&mut scope, object)
+    in_realm_of(scope, function.into(), |scope| {
+        // A new wrapper in the callback's realm (Blink's callback's
+        // relevant `ScriptState`): another frame's function given an
+        // `IdleDeadline` gets one of its own frame's.
+        let object = wrap(scope, object);
+        let scope = scope.scope();
+        let this = v8::undefined(scope);
+        v8::tc_scope!(let scope, scope);
+        if function
+            .call(scope, this.into(), &[object.into()])
+            .is_none()
+        {
+            report_caught(scope, ReportAt::RealmOf(function.into()));
         }
-        _ => wrap(scope, object),
-    };
-    let scope = scope.scope();
-    let this = v8::undefined(scope);
-    v8::tc_scope!(let scope, scope);
-    if function
-        .call(scope, this.into(), &[object.into()])
-        .is_none()
-    {
-        report_caught(scope, ReportAt::RealmOf(function.into()));
-    }
+    });
 }
 
 /// The DOM's pending promise numbered `promise` resolved with `object`'s
@@ -1715,15 +1732,17 @@ fn call_blob_callback(
         Some(blob) => wrap(scope, blob).into(),
         None => v8::null(scope.scope()).into(),
     };
-    let scope = scope.scope();
     let Ok(function) = v8::Local::<v8::Function>::try_from(function) else {
         return;
     };
-    let this = v8::undefined(scope);
-    v8::tc_scope!(let scope, scope);
-    if function.call(scope, this.into(), &[blob]).is_none() {
-        report_caught(scope, ReportAt::RealmOf(function.into()));
-    }
+    in_realm_of(scope, function.into(), |scope| {
+        let scope = scope.scope();
+        let this = v8::undefined(scope);
+        v8::tc_scope!(let scope, scope);
+        if function.call(scope, this.into(), &[blob]).is_none() {
+            report_caught(scope, ReportAt::RealmOf(function.into()));
+        }
+    });
 }
 
 /// HTML's timer task's callback: the timer's function, `this` its window
@@ -1752,9 +1771,9 @@ pub(crate) fn call_timer(
     let (Some(callback), Some(this)) = (callback, this) else {
         return;
     };
-    let scope = scope.scope();
     match v8::Local::<v8::Function>::try_from(callback) {
-        Ok(function) => {
+        Ok(function) => in_realm_of(scope, function.into(), |scope| {
+            let scope = scope.scope();
             let arguments: Vec<v8::Local<'_, v8::Value>> = match arguments {
                 Some(arguments) => {
                     let arguments = v8::Local::<v8::Array>::try_from(arguments)
@@ -1772,12 +1791,13 @@ pub(crate) fn call_timer(
             if function.call(scope, this.into(), &arguments).is_none() {
                 report_caught(scope, ReportAt::RealmOf(function.into()));
             }
-        }
+        }),
         // A string: HTML's timer task runs it as a classic script without
         // a URL (Blink's `ScheduledAction`: its stack says `<anonymous>`),
         // what it throws reported as its document's (its arguments
         // ignored).
         Err(_) => {
+            let scope = scope.scope();
             let url = url.map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
             v8::tc_scope!(let scope, scope);
             let Ok(source) = v8::Local::<v8::String>::try_from(callback) else {

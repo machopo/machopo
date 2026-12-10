@@ -205,6 +205,11 @@ pub enum FrameNavigation {
         state: Option<crate::StoredSerializedValue>,
         pop_state: bool,
     },
+    /// Script opened the document (`document.open()`): its URL is `url`
+    /// now if any (that of the document whose script opened it; none: as
+    /// it was), which its host is told, to stop what the frame was to
+    /// load.
+    DocumentOpened { url: Option<String> },
     /// A hyperlink followed to `url` in a new tab (the browser's), in the
     /// background or not; a new window the page opens (`new_window`: a
     /// target no frame has, Blink's `CreateNewWindow`), else one the

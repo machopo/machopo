@@ -1510,6 +1510,17 @@ pub enum RendererHostMsg {
         resolved_blobs_token: Option<u64>,
         navigation_id: Option<u64>,
     },
+    /// `DidOpenDocumentInputStream`: script opened the document frame
+    /// `frame` shows (`document.open()`, or a `document.write()` that
+    /// opens it). Its URL is now `url`, that of the document whose script
+    /// opened it, which is of its origin (none: as it was, its own script
+    /// opened it); the session history's current entry takes it. What the
+    /// frame's documents asked the browser to load and hasn't committed
+    /// stops, as the user's stop does.
+    DidOpenDocumentInputStream {
+        frame: crate::LocalFrameToken,
+        url: Option<String>,
+    },
     /// The renderer shows another document than the one the browser's
     /// `CommitSameDocumentNavigation` was for: the browser loads the entry
     /// instead.

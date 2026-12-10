@@ -5878,6 +5878,97 @@ document.querySelector('base').setAttribute('href', '/later/');
         web_contents.shutdown();
     }
 
+    /// Script that opens its document (`document.open()`) stops the
+    /// navigation its page asked for, on its way: the browser hears of
+    /// the document opened in the task after the one that asked. The URL
+    /// a document opened by another's script took is the frame's and the
+    /// session history's current entry's; `about:blank` names no origin.
+    /// A navigation of the browser's own (the user's) goes on.
+    #[test]
+    fn opening_a_document_stops_the_navigation_its_page_asked_for() {
+        let html = "<!DOCTYPE html><script>\
+            onload = () => setTimeout(() => {\
+              location.href = '/slow';\
+              setTimeout(() => { document.open(); document.write('written'); document.close(); });\
+            });</script>";
+        let server = server(&[
+            ("/", Route::ok("text/html", html)),
+            (
+                "/slow",
+                Route::ok("text/html", "slow").with_delay(Duration::from_millis(500)),
+            ),
+        ]);
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/"));
+        wait_for(&mut web_contents, &host_rx, |msg| {
+            asked_url(msg)
+                .filter(|url| url.ends_with("/slow"))
+                .map(|_| ())
+        });
+        let asked = web_contents.latest_navigation_id();
+        assert!(web_contents.is_navigating(asked));
+        let root = web_contents.frame_tree().root();
+        let main = web_contents.frame_tree().root_local_token();
+        let url = wait_for(&mut web_contents, &host_rx, |msg| match msg {
+            RendererHostMsg::DidOpenDocumentInputStream { frame, url } if *frame == main => {
+                Some(url.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(url, None, "its own script opened it");
+        assert!(!web_contents.is_navigating(asked));
+        assert_eq!(web_contents.last_committed_url(), Some(&*server.url("/")));
+
+        for url in [server.url("/other?q"), "about:blank".to_owned()] {
+            web_contents.on_renderer_message(&RendererHostMsg::DidOpenDocumentInputStream {
+                frame: main,
+                url: Some(url.clone()),
+            });
+            assert_eq!(web_contents.frame_tree().url(root), Some(&*url));
+            assert_eq!(web_contents.last_committed_url(), Some(&*url));
+            let entries: Vec<_> = web_contents
+                .controller()
+                .entries()
+                .map(|entry| entry.url().to_owned())
+                .collect();
+            assert_eq!(entries, [url]);
+        }
+
+        web_contents.navigate(server.url("/slow"));
+        let users = web_contents.latest_navigation_id();
+        web_contents.on_renderer_message(&RendererHostMsg::DidOpenDocumentInputStream {
+            frame: main,
+            url: None,
+        });
+        assert!(web_contents.is_navigating(users));
+        web_contents.shutdown();
+    }
+
+    /// The renderer hears of the child frame's navigation a document
+    /// opened stopped (`NavigationDropped`): its parent's `load` no longer
+    /// waits for it, and what was written stays.
+    #[test]
+    fn a_child_document_opened_no_longer_holds_its_parents_load() {
+        let html = format!(
+            "{}<iframe src=/slow></iframe><script>\
+               var d = document.querySelector('iframe').contentDocument;\
+               d.open(); d.write('<title>written</title>'); d.close();</script>",
+            after_load("report(document.querySelector('iframe').contentDocument.title)")
+        );
+        let server = server(&[
+            ("/", Route::ok("text/html", html)),
+            (
+                "/slow",
+                Route::ok("text/html", "<title>slow</title>")
+                    .with_delay(Duration::from_millis(300)),
+            ),
+        ]);
+        let (mut web_contents, host_rx) = tab();
+        web_contents.navigate(server.url("/"));
+        assert_eq!(report(&mut web_contents, &host_rx), "written");
+        web_contents.shutdown();
+    }
+
     /// The browser drops a child frame's navigation another of its own
     /// replaced (`NavigationDropped`): the frame waits for the later
     /// still, and its parent's `load` with it.
@@ -5997,7 +6088,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         // A parent not there, a token in use, a frame not there gone, the
         // main frame gone, a navigation of or by a frame not there, a new
         // tab or a traversal by one: each to the renderer of the time.
-        let bads: [fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg; 20] = [
+        let bads: [fn(LocalFrameToken, LocalFrameToken) -> RendererHostMsg; 22] = [
             |_, _| RendererHostMsg::DidCreateChildFrame {
                 parent: LocalFrameToken([0xEE; 16]),
                 frame: LocalFrameToken([0xEF; 16]),
@@ -6101,6 +6192,16 @@ document.querySelector('base').setAttribute('href', '/later/');
                 blobs: Vec::new(),
                 resolved_blobs_token: None,
                 navigation_id: None,
+            },
+            // A document opened by script in a frame not there, or one
+            // that takes a URL of another origin.
+            |_, _| RendererHostMsg::DidOpenDocumentInputStream {
+                frame: LocalFrameToken([0xEE; 16]),
+                url: None,
+            },
+            |main, _| RendererHostMsg::DidOpenDocumentInputStream {
+                frame: main,
+                url: Some("https://elsewhere.test/".into()),
             },
             // A traversal of a frame not there's history.
             |_, _| RendererHostMsg::GoToEntryAtOffset {

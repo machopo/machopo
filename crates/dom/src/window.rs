@@ -147,6 +147,7 @@ pub(crate) const INTERSECTION_OBSERVERS: u8 = 17;
 const PARSE_ON: u8 = 18;
 pub(crate) const IMAGE_BITMAP: u8 = 19;
 const FORM_NAVIGATION: u8 = 20;
+const DOCUMENT_END: u8 = 21;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +191,10 @@ pub enum ElementTaskKind {
     /// manipulation task source, so the element tasks queued before it
     /// run first), its document the task's element.
     WindowLoad,
+    /// The rest of HTML's "the end" of a document no frame shows, the
+    /// task's element, whose parser of script's `document.close()` ended
+    /// (`Cx::queue_document_end`): its `DOMContentLoaded`, then complete.
+    DocumentEnd,
     /// The `javascript:` URLs navigated to in the document, the task's
     /// element, run in order (`Cx::take_javascript_urls`).
     JavaScriptUrls,
@@ -900,6 +905,7 @@ impl<'gc> Cx<'_, 'gc> {
             WINDOW_LOAD => ElementTaskKind::WindowLoad,
             JAVASCRIPT_URLS => ElementTaskKind::JavaScriptUrls,
             PARSE_ON => ElementTaskKind::ParseOn,
+            DOCUMENT_END => ElementTaskKind::DocumentEnd,
             FORM_NAVIGATION => ElementTaskKind::FormNavigation(data),
             INTERSECTION_OBSERVERS => ElementTaskKind::IntersectionObservers,
             STORAGE_EVENT => ElementTaskKind::Storage(
@@ -1297,6 +1303,69 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// Whether `document.write()` with no insertion point does nothing in
+    /// `document` now, rather than open it (HTML's
+    /// ignore-destructive-writes counter above 0): one of its external or
+    /// module scripts is running (Blink's
+    /// `IgnoreDestructiveWriteCountIncrementer`).
+    pub fn ignores_destructive_writes(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.ignore_destructive_writes.get() > 0)
+    }
+
+    /// `document`'s ignore-destructive-writes counter one more
+    /// (`ignores_destructive_writes`), or one fewer.
+    pub fn change_ignore_destructive_writes(&self, document: NodeRef<'gc>, entering: bool) {
+        let data = self.ensure_document_data(document);
+        let count = data.ignore_destructive_writes.get();
+        data.ignore_destructive_writes.set(if entering {
+            count
+                .checked_add(1)
+                .expect("fewer than 2^32 scripts nested")
+        } else {
+            count.saturating_sub(1)
+        });
+    }
+
+    /// HTML's "active parser was aborted" of `document`: its parser
+    /// stopped short of its input's end (`set_active_parser_aborted`), and
+    /// `document.open()` and `write()` do nothing in it since (Blink's
+    /// `ignore_opens_and_writes_for_abort_`: written just after a
+    /// navigation started, they would cancel it otherwise).
+    pub fn active_parser_aborted(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.active_parser_aborted.get())
+    }
+
+    /// `document`'s parser was aborted (`active_parser_aborted`).
+    pub fn set_active_parser_aborted(&self, document: NodeRef<'gc>) {
+        self.ensure_document_data(document)
+            .active_parser_aborted
+            .set(true);
+    }
+
+    /// HTML's "iframe load event steps" begin for `document`, its iframe's
+    /// content document: whether its iframe is to fire `load` at all (not
+    /// if `document.open()` was called in it while an earlier one was
+    /// fired: its "mute iframe load", which keeps a `load` listener that
+    /// writes the document anew from being called for ever); its "iframe
+    /// load in progress" is set then, till `end_iframe_load`.
+    pub fn start_iframe_load(&self, document: NodeRef<'gc>) -> bool {
+        let data = self.ensure_document_data(document);
+        if data.mute_iframe_load.get() {
+            return false;
+        }
+        data.iframe_load_in_progress.set(true);
+        true
+    }
+
+    /// `document`'s iframe fired its `load` (`start_iframe_load`).
+    pub fn end_iframe_load(&self, document: NodeRef<'gc>) {
+        if let Some(data) = self.document_data(document) {
+            data.iframe_load_in_progress.set(false);
+        }
+    }
+
     /// HTML's "document open steps" as far as `document`'s own state goes
     /// (Blink's `Document::open` and `ImplicitOpen`): its readiness is
     /// loading again, with none of "the end" done (its `DOMContentLoaded`,
@@ -1320,6 +1389,11 @@ impl<'gc> Cx<'_, 'gc> {
         data.load_queued.set(false);
         data.load_ended.set(false);
         data.initial_about_blank.set(false);
+        // Opened as its iframe's `load` is fired: the iframe fires none
+        // for it again.
+        if data.iframe_load_in_progress.get() {
+            data.mute_iframe_load.set(true);
+        }
         self.set_quirks_mode(document, crate::QuirksMode::NoQuirks);
     }
 
@@ -1385,7 +1459,9 @@ impl<'gc> Cx<'_, 'gc> {
         debug_assert!(
             data.origin.get(self.gc).is_none_or(|origin| {
                 // One decided from this document's URL: a tuple origin's
-                // document goes to no other origin's URL.
+                // document goes to no other origin's URL; `about:blank`
+                // and `about:srcdoc` name none (those of a child frame
+                // of its origin whose script opened it).
                 match (&*origin.into_ref().origin, &parsed) {
                     (Some(decided @ ::url::Origin::Tuple(..)), Some(parsed))
                         if !origin.sandboxed
@@ -1394,7 +1470,7 @@ impl<'gc> Cx<'_, 'gc> {
                                 .get(self.gc)
                                 .is_some_and(|of| Gc::ptr_eq(of, document)) =>
                     {
-                        *decided == parsed.origin()
+                        *decided == parsed.origin() || parsed.scheme() == "about"
                     }
                     _ => true,
                 }
@@ -1880,6 +1956,17 @@ impl<'gc> Cx<'_, 'gc> {
         Some(self.push_element_task(window, document, crate::names::NONE, PARSE_ON, 0))
     }
 
+    /// A task for the rest of HTML's "the end" of `document`, one no
+    /// frame shows (`ElementTaskKind::DocumentEnd`), queued in its
+    /// relevant window, the one whose script made it; whether it has one.
+    pub fn queue_document_end(&self, document: NodeRef<'gc>) -> bool {
+        let Some(window) = self.document_relevant_window(document) else {
+            return false;
+        };
+        self.push_element_task(window, document, crate::names::NONE, DOCUMENT_END, 0);
+        true
+    }
+
     pub fn queue_window_load(&self, document: NodeRef<'gc>) {
         let Some(window) = self.window_of(document) else {
             return;
@@ -1992,6 +2079,10 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         throw_on_dynamic_markup_insertion: Cell::new(0),
         write_depth: Cell::new(0),
         write_too_deep: Cell::new(false),
+        ignore_destructive_writes: Cell::new(0),
+        active_parser_aborted: Cell::new(false),
+        iframe_load_in_progress: Cell::new(false),
+        mute_iframe_load: Cell::new(false),
         javascript_urls: elise::External::new(Cell::new(Vec::new())),
         javascript_url_task: Cell::new(false),
         responsive_images: None,

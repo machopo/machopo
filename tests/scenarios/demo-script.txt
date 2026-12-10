@@ -36,8 +36,9 @@ wait-text #preload-note "load fired: modulepreload fetched the module import() i
 wait-text #write-note "document.write() put this line here as the parser reached its script. A script it wrote ran before write() returned. Then write() returned."
 # document.open() and close(): a script opened an iframe's document, wrote
 # it and closed it; the frame was interactive as close() returned, and its
-# load came after.
-wait-text #open-note "document.open() emptied a frame's document, write() filled it with \"a line from its parent\" and close() ended it: its readyState went loading, interactive, complete, then its load fired."
+# load came after. A write() then, with no open(), opened the document anew:
+# what it held before is gone.
+wait-text #open-note "document.open() emptied a frame's document, write() filled it with \"a line from its parent\" and close() ended it: its readyState went loading, interactive, complete, then its load fired. A write() after that, with no open(), opened it anew: it holds \"a line written after its load\"."
 # performance.now(), and User Timing's mark and measure. Before anything
 # above it moves, so only its text can change. The
 # button counts its clicks in dataset, which writes data-clicks,

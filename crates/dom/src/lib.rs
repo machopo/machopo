@@ -708,6 +708,21 @@ pub struct DocumentData {
     /// `window`'s `enter_document_write`).
     pub(crate) write_depth: Cell<u32>,
     pub(crate) write_too_deep: Cell<bool>,
+    /// HTML's ignore-destructive-writes counter: above 0 while one of its
+    /// external or module scripts runs, whose `document.write()` with no
+    /// insertion point does nothing rather than open the document
+    /// (`window`'s `ignores_destructive_writes`).
+    pub(crate) ignore_destructive_writes: Cell<u32>,
+    /// HTML's "active parser was aborted": its parser stopped short, and
+    /// `document.open()` and `write()` do nothing in it from then on
+    /// (`window`'s `active_parser_aborted`).
+    pub(crate) active_parser_aborted: Cell<bool>,
+    /// HTML's "iframe load in progress" (its iframe's `load` is being
+    /// fired) and "mute iframe load" (`document.open()` was called
+    /// meanwhile: its iframe fires no `load` for it again); `window`'s
+    /// `start_iframe_load`.
+    pub(crate) iframe_load_in_progress: Cell<bool>,
+    pub(crate) mute_iframe_load: Cell<bool>,
     /// The `javascript:` URLs navigated to in it, to run in its task
     /// (`window`'s `queue_javascript_url`), and whether that is queued
     /// (Blink's `pending_javascript_urls_`, `javascript_url_task_handle_`).

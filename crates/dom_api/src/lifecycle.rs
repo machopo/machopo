@@ -245,6 +245,25 @@ pub(crate) fn end_load<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
     let Some(owner) = owner else {
         return;
     };
+    fire_iframe_load(host, &owner);
+    let parent = host.read(|cx| cx.root(cx.document_of(owner.get(cx.gc))));
+    crate::frame::check_parent_completed(host, &parent);
+}
+
+/// HTML's "iframe load event steps" for `owner`, whose frame is of this
+/// process: its `load`, unless its content document mutes it (opened
+/// while an earlier `load` of its iframe was fired, `Cx::open_document`);
+/// the document's "iframe load in progress" is set meanwhile.
+pub(crate) fn fire_iframe_load<H: ScriptHost>(host: &mut H, owner: &NodeRoot) {
+    let child = host.read(|cx| {
+        cx.content_document(owner.get(cx.gc))
+            .map(|child| cx.root(child))
+    });
+    if let Some(child) = &child
+        && !host.mutate(|cx| cx.start_iframe_load(child.get(cx.gc)))
+    {
+        return;
+    }
     fire_event(
         host,
         &TargetRoot::Node(owner.clone()),
@@ -252,8 +271,9 @@ pub(crate) fn end_load<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
         false,
         false,
     );
-    let parent = host.read(|cx| cx.root(cx.document_of(owner.get(cx.gc))));
-    crate::frame::check_parent_completed(host, &parent);
+    if let Some(child) = child {
+        host.mutate(|cx| cx.end_iframe_load(child.get(cx.gc)));
+    }
 }
 
 /// HTML's "unload a document" of `document` (a window's), as its frame

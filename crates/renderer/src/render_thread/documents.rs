@@ -5476,6 +5476,17 @@ impl dom_api::FrameClient for RendererFrameClient {
                 }
                 return None;
             }
+            FrameNavigation::DocumentOpened { url } => {
+                if let Some(frame) = asked.frame {
+                    let _ = self
+                        .to_browser
+                        .send(RendererHostMsg::DidOpenDocumentInputStream {
+                            frame,
+                            url: url.clone(),
+                        });
+                }
+                return None;
+            }
             // Whichever frame's link: the browser opens the tab, as the
             // frame whose link it is asked.
             FrameNavigation::NewTab {

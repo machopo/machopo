@@ -39,12 +39,25 @@ impl Page {
 
     /// A new document of `mime_type`, none of its body come yet.
     fn of_type(mime_type: &str) -> Self {
+        Self::with(mime_type, false)
+    }
+
+    /// A new document whose frame's host takes the navigations it asks
+    /// for.
+    fn sending() -> Self {
+        Self::with("text/html", true)
+    }
+
+    fn with(mime_type: &str, sends: bool) -> Self {
         let mut engine = Box::new(dom_js::V8Engine::new(EngineSettings { web_tests: true }));
         let tokens = dom::TaskTokens::new();
         engine.dom_mut().set_task_waker(tokens.waker());
         let page = engine.create_page();
         let local = dom_api::new_frame_token();
         let frame = engine.create_local_root(page, local, dom_api::DevToolsFrameToken(local.0));
+        if sends {
+            crate::navigations::Navigations::numbering_root(&mut engine, frame);
+        }
         let document = engine
             .create_window(frame, URL, Instant::now())
             .expect("a window");
@@ -334,29 +347,450 @@ fn calls_nest_only_so_deep() {
     assert_eq!(page.eval("!!document.getElementById('ok')"), "true");
 }
 
-/// With no insertion point it writes nothing: the parser waiting for its
-/// body with none of its scripts running, the document parsed, or a
-/// document no parser fills.
+/// With no insertion point `write()` opens the document first, as
+/// `open()` does: emptied, its listeners erased, loading again, with
+/// what is written in it. Closed, its parser is gone: the next `write()`
+/// opens it anew.
 #[test]
-fn nothing_is_written_with_no_insertion_point() {
+fn write_with_no_insertion_point_opens_the_document() {
+    let mut page = Page::load("<body><p id=old></p>");
+    page.tasks();
+    page.run(&format!(
+        "{LOG_THE_END} document.write('<p id=a></p>'); var state = document.readyState; \
+         document.writeln('<p id=b></p>');"
+    ));
+    assert_eq!(page.eval("state"), "loading");
+    assert_eq!(page.body_children(), "a b \"\\n\"");
+    page.run("document.close();");
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join() + '|' + document.readyState"),
+        "|complete"
+    );
+    page.run("document.write('<p id=again></p>');");
+    assert_eq!(page.body_children(), "again");
+    assert_eq!(page.eval("document.readyState"), "loading");
+}
+
+/// A parser waiting for its body, none of its scripts running (one ran
+/// that wrote another), has no insertion point either: `write()` opens
+/// the document, and the rest of its body is dropped.
+#[test]
+fn write_opens_a_document_that_is_loading() {
     let mut page = Page::new();
-    // Its scripts ran, one that wrote another: none is running now.
     page.body(
         "<body><script>document.write('<script>1<\\/script>')</script><p id=first></p>",
         false,
     );
     assert_eq!(page.parse(), ParseOutcome::WaitsForBody);
-    page.run("document.write('<p id=waiting></p>')");
+    page.run("document.write('<p id=written></p>')");
     page.body("<p id=last></p>", true);
-    assert_eq!(page.parse(), ParseOutcome::Parsed);
-    assert_eq!(page.body_children(), "script script first last");
+    page.parse();
+    assert_eq!(page.body_children(), "written");
+}
+
+/// A document no frame shows (script made it) is opened, written and
+/// closed as a frame's: emptied and loading, its listeners gone; what is
+/// written parsed as `write()` returns, with no script run (`<noscript>`
+/// is markup there); interactive as `close()` returns, its
+/// `DOMContentLoaded` and complete in a task after, and no `load`. Its
+/// URL stays.
+#[test]
+fn a_document_no_frame_shows_is_opened_written_and_closed() {
+    let mut page = Page::load("<body>");
+    page.tasks();
     page.run(
-        "document.write('<p id=parsed></p>'); \
-         var other = document.implementation.createHTMLDocument(''); \
-         other.write('<p id=other></p>');",
+        "var log = []; window.ran = 0; \
+         var other = document.implementation.createHTMLDocument('made'); \
+         other.addEventListener('readystatechange', () => log.push('erased')); \
+         log.push(other.readyState, other.open() === other, other.readyState, \
+                  other.childNodes.length, other.URL); \
+         for (const type of ['readystatechange', 'DOMContentLoaded']) \
+           other.addEventListener(type, () => log.push(type + ':' + other.readyState)); \
+         other.write('<p id=a>one'); \
+         log.push(other.getElementById('a').textContent); \
+         other.write('</p><script>ran = 1;<\\/script><noscript><i>markup</i></noscript>', '<p id=b>'); \
+         log.push(other.body.children.length, other.scripts.length, \
+                  other.querySelector('noscript i') !== null, ran); \
+         other.close(); \
+         log.push('closed', other.readyState, other.title);",
     );
-    assert_eq!(page.body_children(), "script script first last");
-    assert_eq!(page.eval("other.body.childNodes.length"), "0");
+    assert_eq!(
+        page.eval("log.join(' / ')"),
+        "complete / true / loading / 0 / about:blank / one / 4 / 1 / true / 0 / \
+         readystatechange:interactive / closed / interactive / "
+    );
+    page.run("log = []; other.write('<p id=late>'); log.push(other.readyState);");
+    // Written after `close()`: opened anew, before the end of the one
+    // closed came, which then never does.
+    page.tasks();
+    assert_eq!(page.eval("log.join(' / ')"), "loading");
+    assert_eq!(
+        page.eval("other.body.children.length + other.body.firstChild.id"),
+        "1late"
+    );
+    page.run(
+        "for (const type of ['readystatechange', 'DOMContentLoaded']) \
+           other.addEventListener(type, () => log.push(type + ':' + other.readyState)); \
+         addEventListener('load', () => log.push('load')); \
+         other.close(); other.close();",
+    );
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join(' / ')"),
+        "loading / readystatechange:interactive / DOMContentLoaded:interactive / \
+         readystatechange:complete"
+    );
+}
+
+/// A `readystatechange` listener that opens the document again as
+/// `close()` makes it interactive: the end of the one closed never comes.
+#[test]
+fn a_document_no_frame_shows_opened_as_it_closes_has_no_end() {
+    let mut page = Page::load("<body>");
+    page.tasks();
+    page.run(
+        "var log = []; var other = document.implementation.createHTMLDocument(''); \
+         other.open(); \
+         other.addEventListener('readystatechange', () => { \
+           log.push(other.readyState); other.open(); other.write('again'); \
+           other.addEventListener('DOMContentLoaded', () => log.push('end')); \
+         }); \
+         other.close();",
+    );
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join(' / ') + ' / ' + other.readyState + ' / ' + other.body.textContent"),
+        "interactive / loading / again"
+    );
+    // So a `DOMContentLoaded` listener's: it isn't complete after.
+    page.run(
+        "var late = document.implementation.createHTMLDocument(''); late.open(); \
+         late.addEventListener('DOMContentLoaded', () => late.open()); late.close();",
+    );
+    page.tasks();
+    assert_eq!(page.eval("late.readyState"), "loading");
+}
+
+/// Each document no frame shows has its own parser of script's: two open
+/// at once take what is written to each; one opened again while open
+/// starts anew; one closed with nothing written has its elements.
+#[test]
+fn documents_no_frame_shows_each_have_a_parser() {
+    let mut page = Page::load("<body>");
+    page.tasks();
+    page.run(
+        "var make = () => document.implementation.createHTMLDocument(''); \
+         var a = make(), b = make(), empty = make(); \
+         a.open(); b.open(); b.write('<p>b'); a.write('<p>a'); b.write('b'); a.write('a'); \
+         var both = a.body.textContent + '/' + b.body.textContent; \
+         a.close(); b.write('!'); a.write('<p>anew'); b.open(); b.write('<p>again'); \
+         empty.open(); empty.close();",
+    );
+    assert_eq!(
+        page.eval("both + ' ' + a.body.textContent + '/' + b.body.textContent"),
+        "aa/bb anew/again"
+    );
+    assert_eq!(
+        page.eval("empty.body !== null && empty.head !== null"),
+        "true"
+    );
+}
+
+/// The document of an iframe that was removed is one no frame shows: it
+/// is opened and written all the same, with no `load` at its window, and
+/// its URL its own.
+#[test]
+fn the_document_of_a_frame_removed_is_opened_and_written() {
+    let mut page = Page::load("<body>");
+    page.tasks();
+    page.run(
+        "var log = []; var frame = document.body.appendChild(document.createElement('iframe')); \
+         var gone = frame.contentDocument, view = frame.contentWindow; \
+         gone.body.append('before'); frame.remove(); \
+         gone.open(); log.push(gone.childNodes.length, gone.readyState); \
+         view.addEventListener('load', () => log.push('load')); \
+         gone.write('<p>written</p>'); gone.close(); \
+         log.push(gone.body.textContent, gone.readyState, gone.URL);",
+    );
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join(' / ') + ' / ' + gone.readyState"),
+        "0 / loading / written / interactive / about:blank / interactive"
+    );
+}
+
+/// An external script that runs once the parser has no insertion point
+/// (an `async` one) writes nothing, rather than wipe out the document it
+/// is fetched for (HTML's ignore-destructive-writes counter); once it has
+/// run, a `write()` opens the document as ever.
+#[test]
+fn an_external_script_writes_nothing_with_no_insertion_point() {
+    let mut page = Page::new();
+    page.body(
+        "<body><script async src=\"a.js\"></script><p id=end></p>",
+        true,
+    );
+    page.parse();
+    let fetches = page.fetches();
+    assert_eq!(fetches.len(), 1);
+    page.fetched(
+        &fetches[0],
+        "document.write('<p id=late></p>'); var ran = true;",
+    );
+    page.tasks();
+    assert_eq!(page.eval("ran"), "true");
+    assert_eq!(page.body_children(), "script end");
+    page.run("document.write('<p id=after></p>');");
+    assert_eq!(page.body_children(), "after");
+}
+
+/// A module script, inline too, writes nothing either.
+#[test]
+fn a_module_script_writes_nothing_with_no_insertion_point() {
+    let mut page = Page::load(
+        "<body><script type=module>document.write('<p id=late></p>'); \
+         window.ran = true;</script><p id=end></p>",
+    );
+    page.tasks();
+    assert_eq!(page.eval("ran"), "true");
+    assert_eq!(page.body_children(), "script end");
+}
+
+/// Once its parser was aborted (its body stopped short), a document is
+/// neither opened nor written to.
+#[test]
+fn open_and_write_do_nothing_once_the_parser_was_aborted() {
+    let mut page = Page::new();
+    let frame = page.frame;
+    let loader = page.engine().document_loader(frame).expect("its loader");
+    loader.body_data(b"<body><p id=kept></p>", true);
+    loader.body_ended(true);
+    page.parse();
+    page.tasks();
+    page.run(
+        "var same = document.open() === document; document.write('<p id=written></p>'); \
+         document.close();",
+    );
+    assert_eq!(page.eval("same"), "true");
+    assert_eq!(page.body_children(), "kept");
+}
+
+/// A document whose script asks to navigate on, its host taking it, is
+/// aborted as the setter returns: complete, the rest of its body unread,
+/// its other scripts never run, no `DOMContentLoaded` and no `load`; and
+/// `open()` and `write()` do nothing to it.
+#[test]
+fn a_navigation_sent_aborts_the_parser_of_the_document_that_asked() {
+    let mut page = Page::sending();
+    page.body(
+        "<body><p id=before></p><script>var log = []; \
+         document.addEventListener('readystatechange', () => log.push(document.readyState)); \
+         document.addEventListener('DOMContentLoaded', () => log.push('DOMContentLoaded')); \
+         addEventListener('load', () => log.push('load')); \
+         location.href = 'next.html'; log.push('set'); \
+         var same = document.open() === document; document.write('<p id=written></p>'); \
+         document.close();</script><p id=after></p><script>log.push('second');</script>",
+        false,
+    );
+    assert_eq!(page.parse(), ParseOutcome::Stopped);
+    page.tasks();
+    assert_eq!(page.eval("log.join(' / ')"), "interactive / complete / set");
+    assert_eq!(page.eval("same"), "true");
+    assert_eq!(page.body_children(), "before script");
+    // What still comes of its body isn't read, nor kept.
+    page.body("<p id=late></p>", true);
+    page.parse();
+    assert_eq!(page.body_children(), "before script");
+    let frame = page.frame;
+    let loader = page.engine().document_loader(frame).expect("its loader");
+    assert!(!loader.text().contains("late"));
+}
+
+/// As a custom element's constructor asks, the parser lent to its run:
+/// the run's parser isn't the document's when it comes back, and reads
+/// no more. (The run itself reads on to the next script, which doesn't
+/// run: the tokenizer can't be stopped inside it.)
+#[test]
+fn a_navigation_sent_by_a_constructor_the_parser_runs_aborts_it() {
+    let mut page = Page::sending();
+    page.body(
+        "<body><script>customElements.define('x-a', class extends HTMLElement { \
+           constructor() { super(); location.href = 'next.html'; } });</script>\
+         <x-a></x-a><p id=after></p><script>var ran = true;</script><p id=last></p>",
+        true,
+    );
+    assert_eq!(page.parse(), ParseOutcome::Stopped);
+    page.tasks();
+    assert_eq!(page.body_children(), "script x-a after script");
+    assert_eq!(
+        page.eval("typeof ran + ' ' + document.readyState"),
+        "undefined complete"
+    );
+}
+
+/// A reload aborts it too; a navigation its host doesn't take aborts
+/// nothing.
+#[test]
+fn a_reload_aborts_and_a_navigation_not_taken_does_not() {
+    let mut page = Page::sending();
+    page.body(
+        "<body><script>location.reload(); document.write('<p id=written></p>');</script>\
+         <p id=after></p>",
+        true,
+    );
+    page.parse();
+    assert_eq!(page.body_children(), "script");
+    let mut page = Page::new();
+    page.body(
+        "<body><script>location.href = 'next.html'; document.write('<p id=written></p>');\
+         </script><p id=after></p>",
+        true,
+    );
+    assert_eq!(page.parse(), ParseOutcome::Parsed);
+    assert_eq!(page.body_children(), "script written after");
+}
+
+/// A navigation to a scheme the browser loads no document for (a
+/// `mailto:` link, an app's) leaves the document that asked loading.
+#[test]
+fn a_navigation_to_a_scheme_not_loaded_aborts_nothing() {
+    let mut page = Page::sending();
+    page.body(
+        "<body><script>var log = []; \
+         document.addEventListener('readystatechange', () => log.push(document.readyState)); \
+         addEventListener('load', () => log.push('load')); \
+         location.href = 'mailto:someone@example.test'; log.push('set'); \
+         document.write('<p id=written></p>');</script><p id=after></p>",
+        true,
+    );
+    assert_eq!(page.parse(), ParseOutcome::Parsed);
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join(' / ')"),
+        "set / interactive / complete / load"
+    );
+    assert_eq!(page.body_children(), "script written after");
+}
+
+/// One past its parser, its deferred script still on its way: the script
+/// never runs, and it is complete with no `DOMContentLoaded` and no
+/// `load`; `open()` opens it, its parser not aborted.
+#[test]
+fn a_navigation_sent_ends_a_document_that_waits_for_its_deferred_scripts() {
+    let mut page = Page::sending();
+    page.body(
+        "<script defer src=\"d.js\"></script><body><script>var log = []; \
+         document.addEventListener('readystatechange', () => log.push(document.readyState)); \
+         document.addEventListener('DOMContentLoaded', () => log.push('DOMContentLoaded')); \
+         addEventListener('load', () => log.push('load'));</script>",
+        true,
+    );
+    page.parse();
+    let fetches = page.fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(page.eval("log.join(' / ')"), "interactive");
+    page.run("location.href = 'next.html';");
+    page.fetched(&fetches[0], "log.push('deferred');");
+    page.tasks();
+    assert_eq!(page.eval("log.join(' / ')"), "interactive / complete");
+    page.run("document.open(); document.write('<p id=written></p>');");
+    assert_eq!(page.body_children(), "written");
+}
+
+/// One whose `DOMContentLoaded` fired, its `load` waiting for a script:
+/// complete with no `load`.
+#[test]
+fn a_navigation_sent_ends_a_document_that_waits_for_its_load() {
+    let mut page = Page::sending();
+    page.body(
+        "<script async src=\"a.js\"></script><body><script>var log = []; \
+         document.addEventListener('readystatechange', () => log.push(document.readyState)); \
+         document.addEventListener('DOMContentLoaded', () => log.push('DOMContentLoaded')); \
+         addEventListener('load', () => log.push('load'));</script>",
+        true,
+    );
+    page.parse();
+    page.tasks();
+    let fetches = page.fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(
+        page.eval("log.join(' / ')"),
+        "interactive / DOMContentLoaded"
+    );
+    page.run("location.href = 'next.html';");
+    page.fetched(&fetches[0], "");
+    page.tasks();
+    // Nothing delays its `load` now, which was to come: it doesn't.
+    let document = page._document.clone();
+    dom_api::document_loader::finish_load(page.engine(), &document);
+    page.tasks();
+    assert_eq!(
+        page.eval("log.join(' / ')"),
+        "interactive / DOMContentLoaded / complete"
+    );
+}
+
+/// One loaded is left as it is; and a parser of script's is aborted as a
+/// body's is: what is written after the script that navigates isn't read,
+/// and `close()` ends nothing.
+#[test]
+fn a_navigation_sent_leaves_a_loaded_document_and_aborts_a_parser_of_scripts() {
+    let mut page = Page::sending();
+    page.body("<body><p id=kept></p>", true);
+    page.parse();
+    page.tasks();
+    page.run(
+        "var log = []; document.addEventListener('readystatechange', () => log.push(document.readyState)); \
+         location.href = 'next.html'; log.push(document.readyState);",
+    );
+    page.tasks();
+    assert_eq!(page.eval("log.join(' / ')"), "complete");
+    page.run(
+        "document.open(); \
+         document.write('<p id=a></p><script>var log = []; \
+           document.addEventListener(\"readystatechange\", () => log.push(document.readyState)); \
+           addEventListener(\"load\", () => log.push(\"load\")); \
+           location.href = \"other.html\";</' + 'script><p id=b></p>'); \
+         document.close();",
+    );
+    page.tasks();
+    assert_eq!(page.eval("log.join(' / ')"), "interactive / complete");
+    assert_eq!(page.body_children(), "a script");
+}
+
+/// An iframe's `load` listener that writes its document anew is called
+/// once: the document, opened while its iframe's `load` was fired, has
+/// its iframe fire none again (HTML's "mute iframe load"). Its window's
+/// `load` comes all the same.
+#[test]
+fn an_iframe_fires_no_load_for_a_document_opened_in_its_load() {
+    let mut page = Page::load("<body>");
+    page.tasks();
+    page.run(
+        "var loads = 0, windowLoads = 0; var frame = document.createElement('iframe'); \
+         frame.onload = () => { \
+           if (++loads > 5) return; \
+           var doc = frame.contentDocument; doc.open(); \
+           frame.contentWindow.addEventListener('load', () => windowLoads++); \
+           doc.write('<p>written</p>'); doc.close(); \
+         }; \
+         document.body.appendChild(frame);",
+    );
+    page.tasks();
+    assert_eq!(page.eval("loads + '/' + windowLoads"), "1/1");
+    assert_eq!(
+        page.eval("frame.contentDocument.body.textContent"),
+        "written"
+    );
+    // One opened outside its iframe's `load` has it fired as it loads.
+    page.run(
+        "var other = document.createElement('iframe'); var otherLoads = 0; \
+         document.body.appendChild(other); other.onload = () => otherLoads++; \
+         other.contentDocument.open(); other.contentDocument.close();",
+    );
+    page.tasks();
+    assert_eq!(page.eval("otherLoads"), "1");
 }
 
 /// A deferred script, run after the parser finished, has none either.
@@ -621,7 +1055,7 @@ fn open_empties_the_document_for_what_is_written() {
 
 /// `close()` ends the parser `open()` made: the document is interactive
 /// as it returns, and `DOMContentLoaded` and `load` come in tasks after.
-/// Nothing is written after it, and closing again does nothing.
+/// Closing again does nothing.
 #[test]
 fn close_ends_the_parser_and_the_rest_is_a_task() {
     let mut page = Page::load("<body>");
@@ -633,7 +1067,7 @@ fn close_ends_the_parser_and_the_rest_is_a_task() {
     assert_eq!(page.eval("after"), "interactive interactive");
     // The parser closed the open elements.
     assert_eq!(page.body_children(), "a");
-    page.run("document.write('<p id=late></p>'); document.close();");
+    page.run("document.close();");
     page.tasks();
     assert_eq!(
         page.eval("log.join()"),

@@ -1,0 +1,223 @@
+# Stage 3: document.open() with three arguments; a document unloaded once;
+# a document aborted as its frame navigates on.
+# A working file: deleted when the RFC is done.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--",
+        "document_open_", "a_frame_removed_as_its", "a_navigation",
+        "an_iframe_navigated_by_its_src", "a_reload_aborts"]
+timeout = 900
+
+[[mutant]]
+name = "open: with three arguments it still opens the document"
+file = "crates/dom_api/src/interfaces.rs"
+from = '''        method open(url: WindowOpenUrl, name: DomString, features: DomString) -> Option<WindowProxy> = document_loader::open_window;
+'''
+to = ''''''
+
+[[mutant]]
+name = "open: three arguments open a window from a document not fully active"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        crate::history::is_fully_active(cx, document)
+            .then(|| cx.window_of(document))'''
+to = '''        true.then(|| cx.window_of(document))'''
+
+[[mutant]]
+name = "open: a document not fully active throws another error"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            name: ExceptionName::InvalidAccess,'''
+to = '''            name: ExceptionName::InvalidState,'''
+
+[[mutant]]
+name = "open: the window opened is given no name"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    crate::frame::open(host, window, url, Some(name), features)'''
+to = '''    crate::frame::open(host, window, url, None, features)'''
+
+[[mutant]]
+name = "unload: a frame removed as its document unloads is unloaded again"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                cx.is_discarded(document) || cx.unloading(document)'''
+to = '''                cx.is_discarded(document)'''
+
+[[mutant]]
+name = "abort: the parser stays the document's"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        self.parser = None;
+        self.ended = true;
+        self.generation'''
+to = '''        self.ended = true;
+        self.generation'''
+
+[[mutant]]
+name = "abort: what still comes of the body is kept"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        self.parser = None;
+        self.ended = true;
+'''
+to = '''        self.parser = None;
+'''
+
+[[mutant]]
+name = "abort: a run that lent the parser puts it back"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        self.ended = true;
+        self.generation = self.generation.wrapping_add(1);
+        scripts'''
+to = '''        self.ended = true;
+        scripts'''
+
+[[mutant]]
+name = "abort: the body of a parser that ended is still read"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        if self.script_created || self.ended {'''
+to = '''        if self.script_created {'''
+
+[[mutant]]
+name = "abort: a javascript: URL the document was to run still runs"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        cx.cancel_javascript_urls(document);
+        (cx.node_id(document), cx.load_progress(document))'''
+to = '''        (cx.node_id(document), cx.load_progress(document))'''
+
+[[mutant]]
+name = "abort: a loaded document is made complete again"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        dom::LoadProgress::LoadQueued | dom::LoadProgress::Loaded
+    ) {
+        return;
+    }
+    let parsing'''
+to = '''        dom::LoadProgress::LoadQueued | dom::LoadProgress::Loaded
+    ) {
+    }
+    let parsing'''
+
+[[mutant]]
+name = "abort: a parser at work is not marked aborted"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''            if parsing {
+                cx.set_active_parser_aborted(document);
+            }'''
+to = ''''''
+
+[[mutant]]
+name = "abort: a document past its parser is marked aborted too"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''            if parsing {
+                cx.set_active_parser_aborted(document);
+            }'''
+to = '''            cx.set_active_parser_aborted(document);'''
+
+[[mutant]]
+name = "abort: the load of the document is not over"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''            // for it.
+            cx.set_load_ended(document);
+        });
+    });
+    if parsing {'''
+to = '''            // for it.
+        });
+    });
+    if parsing {'''
+
+[[mutant]]
+name = "abort: a parser at work is not interactive first"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''    if parsing {
+        crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Interactive);
+    }
+    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);'''
+to = '''    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);'''
+
+[[mutant]]
+name = "abort: a document past its parser is interactive again"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''    if parsing {
+        crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Interactive);
+    }
+    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);'''
+to = '''    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Interactive);
+    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);'''
+
+[[mutant]]
+name = "abort: the document is not complete"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''    crate::lifecycle::document_ready(host, document, crate::DocumentReadiness::Aborted);
+    // The next frame'''
+to = '''    // The next frame'''
+
+[[mutant]]
+name = "abort: any scheme aborts"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''    matches!(
+        scheme,
+        "http" | "https" | "file" | "blob" | "data" | "about"
+    )'''
+to = '''    let _ = scheme;
+    true'''
+
+[[mutant]]
+name = "abort: no scheme aborts"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''    matches!(
+        scheme,
+        "http" | "https" | "file" | "blob" | "data" | "about"
+    )'''
+to = '''    let _ = scheme;
+    false'''
+
+[[mutant]]
+name = "abort: an iframe navigated by its src keeps its document loading"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    if let Some(document) = sent {
+        crate::document_loader::abort_for_navigation(host, &document);
+    }'''
+to = '''    let _ = sent;'''
+
+[[mutant]]
+name = "abort: an iframe given a src of any scheme has its document aborted"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                if crate::document_loader::loads_a_document(url) {
+                    sent = Some(frame_document);
+                }'''
+to = '''                sent = Some(frame_document);'''
+
+[[mutant]]
+name = "abort: a navigation sent is not said to be"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                found.navigation = Some(Pending::Sent(request));
+            }
+            return true;'''
+to = '''                found.navigation = Some(Pending::Sent(request));
+            }
+            return false;'''
+
+[[mutant]]
+name = "abort: a navigation the host did not take aborts"
+file = "crates/dom_api/src/history.rs"
+from = '''        if sent && leaves {'''
+to = '''        if leaves {'''
+
+[[mutant]]
+name = "abort: a navigation to any scheme aborts"
+file = "crates/dom_api/src/history.rs"
+from = '''        if sent && leaves {'''
+to = '''        if sent {'''
+
+[[mutant]]
+name = "abort: a reload aborts nothing"
+file = "crates/dom_api/src/history.rs"
+from = '''            FrameNavigation::Reload => true,
+            _ => false,
+        };
+        let sent'''
+to = '''            _ => false,
+        };
+        let sent'''
+
+[[mutant]]
+name = "open: the window opened is given no features"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    crate::frame::open(host, window, url, Some(name), features)'''
+to = '''    crate::frame::open(host, window, url, Some(name), String::new())'''

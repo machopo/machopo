@@ -8101,6 +8101,37 @@ impl WebContents {
                 let place = self.controller.current_place(&self.frame_tree, node);
                 self.frame_tree.set_history_place(node, place);
             }
+            RendererHostMsg::DidOpenDocumentInputStream { frame, url } => {
+                let node = match self.frame_tree.lookup_local(renderer, *frame) {
+                    Some(LocalLookup::Current(node)) => node,
+                    Some(LocalLookup::Retired) => return,
+                    Some(LocalLookup::Speculative(_)) | None => {
+                        return self.received_bad_message_from(
+                            hosts,
+                            renderer,
+                            BadMessageReason::DocumentOpenedInUnknownFrame,
+                        );
+                    }
+                };
+                if let Some(url) = url {
+                    if let Err(reason) = self.frame_tree.did_open_document(node, url) {
+                        return self.received_bad_message_from(hosts, renderer, reason);
+                    }
+                    if node == self.frame_tree.root() {
+                        self.committed_url = Some(url.clone());
+                    }
+                    self.controller
+                        .did_open_document(&self.frame_tree, node, url.clone());
+                }
+                // What a page asked the frame to load stops, as the user's
+                // stop does (`Document::open`'s `StopAllLoaders`); one the
+                // user asked for goes on, or a page that opens itself over
+                // and over would keep them where they are.
+                if let Some(navigation) = self.frame_tree.take_renderer_navigation(node) {
+                    self.controller.did_stop(navigation.id);
+                    self.replaced(navigation);
+                }
+            }
             RendererHostMsg::SameDocumentNavigationFailed { navigation_id } => {
                 let failed = self.controller.did_fail_same_document(*navigation_id);
                 let load = failed.and_then(|(frame, index)| {

@@ -739,7 +739,14 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
             fire_pop_state(host, window);
         }
         let same_document = matches!(request.navigation, FrameNavigation::SameDocument { .. });
-        host.with_frames(|frames, dom| {
+        let leaves = match &request.navigation {
+            FrameNavigation::To { url, .. } | FrameNavigation::Post { url, .. } => {
+                crate::document_loader::loads_a_document(url)
+            }
+            FrameNavigation::Reload => true,
+            _ => false,
+        };
+        let sent = host.with_frames(|frames, dom| {
             frames.navigate_with_referrer(
                 dom,
                 &document,
@@ -747,8 +754,14 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
                 request.navigation,
                 request.referrer_policy,
                 request.noreferrer,
-            );
+            )
         });
+        // On its way to another document, the one it leaves is aborted
+        // before the script that asked goes on (Blink's
+        // `FrameLoader::WillStartNavigation`).
+        if sent && leaves {
+            crate::document_loader::abort_for_navigation(host, &document);
+        }
         // Within its document: what changed (its URL, a fragment scrolled
         // to) is drawn at the next frame.
         if same_document {

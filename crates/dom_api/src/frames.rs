@@ -81,6 +81,12 @@ pub struct LocalFrame<E: FrameEngine> {
     /// Its document's loading, the host's to start (`set_document_loader`):
     /// a new document's frame starts with none.
     pub loader: Option<Box<crate::DocumentLoader>>,
+    /// The parsers of script's (`document.open()`) of the documents no
+    /// frame shows that its script opened, each till `document.close()`
+    /// ends it: here, so they go with the frame's document (a parser
+    /// keeps its document's nodes alive, whoever holds it; one written
+    /// and never closed is let go as its opener's document leaves).
+    opened: Vec<(dom::NodeId, crate::document_loader::ScriptParser)>,
     /// Its navigation on its way, booked as it was asked for, till the
     /// host takes it (`ScriptEngine::take_navigation`, `take_commit_here`):
     /// the frame's, so a new document keeps it (the browser's commit of
@@ -657,6 +663,49 @@ impl<E: FrameEngine> Frames<E> {
         self.frames.get_mut(&id)
     }
 
+    /// The parser script opened for `document`, one no frame shows
+    /// (`set_opened`), if it isn't closed yet.
+    pub(crate) fn opened_parser(
+        &mut self,
+        document: dom::NodeId,
+    ) -> Option<&mut crate::document_loader::ScriptParser> {
+        self.frames
+            .values_mut()
+            .flat_map(|frame| frame.opened.iter_mut())
+            .find(|(opened, _)| *opened == document)
+            .map(|(_, parser)| parser)
+    }
+
+    /// The parser script opened for `document` (`set_opened`), taken out:
+    /// it is closed, or opened anew.
+    pub(crate) fn take_opened(
+        &mut self,
+        document: dom::NodeId,
+    ) -> Option<crate::document_loader::ScriptParser> {
+        self.frames.values_mut().find_map(|frame| {
+            let at = frame
+                .opened
+                .iter()
+                .position(|(opened, _)| *opened == document)?;
+            Some(frame.opened.swap_remove(at).1)
+        })
+    }
+
+    /// `parser` is the one script of `owner`'s opened for `document`, one
+    /// no frame shows, in place of any it had.
+    pub(crate) fn set_opened(
+        &mut self,
+        owner: FrameId,
+        document: dom::NodeId,
+        parser: crate::document_loader::ScriptParser,
+    ) {
+        drop(self.take_opened(document));
+        // A frame of this process: a document's, that script runs in.
+        if let Some(frame) = self.frames.get_mut(&owner) {
+            frame.opened.push((document, parser));
+        }
+    }
+
     /// `frame`'s document reached `event` of HTML's "the end": its local
     /// root's title told first, then `event` to that local root's frame
     /// client, by what DevTools knows the frame by.
@@ -1025,6 +1074,7 @@ impl<E: FrameEngine> LocalFrame<E> {
             document,
             initial,
             loader: None,
+            opened: Vec::new(),
             navigation: None,
             told_title: String::new(),
             title_version: 0,

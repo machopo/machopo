@@ -1070,6 +1070,65 @@ fn new_wrappers_are_made_in_their_documents_realm() {
     );
 }
 
+/// An iframe whose `src` its parent sets, the host taking the navigation:
+/// the document it shows is aborted (one still loading is complete, and
+/// `open()` does nothing to it), and the `javascript:` URL it was to run
+/// never runs, though it had loaded. Not for a scheme no document is
+/// loaded for.
+#[test]
+fn an_iframe_navigated_by_its_src_has_its_document_aborted() {
+    let mut engine = engine();
+    let _client = crate::navigations::Navigations::numbering(&mut engine);
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));
+         f.contentWindow.location.href = 'javascript:parent.ran = true';
+         f.src = 'b.html';",
+    );
+    engine.run_all_due_tasks();
+    run(&mut engine, "log.push(String(window.ran));");
+    assert_eq!(log(&mut engine), "undefined");
+    let frame = *crate::child_frames(&mut engine).first().expect("made");
+    engine
+        .create_window(frame, "https://example.test/a/b.html", Instant::now())
+        .expect("its frame");
+    run(
+        &mut engine,
+        "var d = f.contentDocument;
+         d.addEventListener('readystatechange', () => log.push(d.readyState));
+         f.src = 'mailto:someone@example.test'; log.push(d.readyState);
+         f.src = 'c.html';
+         d.open(); d.write('<p>written</p>'); log.push(d.childNodes.length);",
+    );
+    assert_eq!(log(&mut engine), "loading / interactive / complete / 0");
+}
+
+/// A document unloading as its frame navigates on, whose listener removes
+/// the frame: it isn't unloaded a second time for the removal, and, its
+/// window gone with the frame, gets no `unload` after its `pagehide`
+/// (Blink's `Document::DispatchUnloadEvents` returns with no window).
+#[test]
+fn a_frame_removed_as_its_document_unloads_is_unloaded_once() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));",
+    );
+    engine.take_frame_requests();
+    let frame = *crate::child_frames(&mut engine).first().expect("made");
+    engine
+        .create_window(frame, "https://example.test/a/b.html", Instant::now())
+        .expect("its frame");
+    run(
+        &mut engine,
+        "var w = f.contentWindow;
+         w.addEventListener('pagehide', () => { log.push('pagehide'); f.remove(); });
+         w.addEventListener('unload', () => log.push('unload'));",
+    );
+    engine.unload_document(frame);
+    assert_eq!(log(&mut engine), "pagehide");
+}
+
 /// A frame that navigates on: its document before is unloaded first
 /// (`pagehide`, then `unload`, its own frames' after; an initial
 /// `about:blank` isn't), and what its realm's script finds by name stays
@@ -2259,4 +2318,220 @@ fn a_location_is_navigated_by_the_incumbent_realm() {
     );
     assert_eq!(log(&mut engine), "SecurityError / ok / ok / SecurityError");
     assert_eq!(notes(&mut engine).len(), 2);
+}
+
+/// `document.open()` stops the `javascript:` URL navigations of its frame
+/// not run yet, which the browser knows nothing of: one its document was
+/// to run (`location.href`), and one its iframe was to load (`src`).
+#[test]
+fn document_open_stops_javascript_url_navigations() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));
+         f.contentWindow.location.href = 'javascript:parent.ran = true';
+         f.contentDocument.open(); f.contentDocument.close();
+         var j = document.createElement('iframe'); j.src = 'javascript:\"FAIL\"';
+         document.body.appendChild(j);",
+    );
+    let made = created(&mut engine, &[]);
+    let [_, (src, _)] = made[..] else {
+        panic!("{made:?}");
+    };
+    run(
+        &mut engine,
+        "j.contentDocument.open(); j.contentDocument.write('PASS'); j.contentDocument.close();",
+    );
+    assert_eq!(engine.take_commit_here(src), None);
+    // Its parent's `load` no longer waits for it.
+    let navigating = engine.dom_mut().read(|cx| {
+        dom_api::frame_tree::document(cx, src).is_some_and(|document| cx.frame_navigating(document))
+    });
+    assert!(!navigating);
+    // The `javascript:` URL's task.
+    engine.run_all_due_tasks();
+    run(
+        &mut engine,
+        "log.push(String(window.ran), j.contentDocument.body.textContent);",
+    );
+    assert_eq!(log(&mut engine), "undefined / PASS");
+}
+
+/// A navigation sent to the browser stays booked on its frame as the
+/// frame's document is opened: the browser, told of that, drops it.
+#[test]
+fn document_open_leaves_a_navigation_sent_booked() {
+    let mut engine = engine();
+    let _client = crate::navigations::Navigations::numbering(&mut engine);
+    run(
+        &mut engine,
+        "var s = document.body.appendChild(document.createElement('iframe'));
+         s.contentWindow.location.href = 'https://example.test/next'; s.contentDocument.open();",
+    );
+    let [child] = crate::child_frames(&mut engine)[..] else {
+        panic!("one frame made");
+    };
+    assert!(engine.navigation(child).is_some());
+}
+
+/// The parser script opened for a document no frame shows is kept by the
+/// frame whose script opened it, and goes with it: a child frame opens
+/// and writes a document its parent made; once the child is removed the
+/// document has no parser to write to, and a `write()` opens it anew.
+#[test]
+fn a_document_no_frame_shows_loses_its_parser_with_the_frame_that_opened_it() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var other = document.implementation.createHTMLDocument('');
+         var f = document.body.appendChild(document.createElement('iframe'));",
+    );
+    let made = created(&mut engine, &[]);
+    let [(child, _)] = made[..] else {
+        panic!("{made:?}");
+    };
+    run_at(
+        &mut engine,
+        child,
+        "parent.other.open(); parent.other.write('<p>child</p>');",
+    );
+    // Open still: what its maker writes comes after.
+    run(
+        &mut engine,
+        "other.write('<p>parent</p>'); log.push(other.body.textContent);
+         f.remove();",
+    );
+    engine.run_all_due_tasks();
+    run(
+        &mut engine,
+        "other.write('<p>anew</p>'); log.push(other.body.textContent);",
+    );
+    assert_eq!(log(&mut engine), "childparent / anew");
+    // Opened by the function of a frame that is gone, called as a timer:
+    // the frame of the window whose script made the document keeps the
+    // parser.
+    run(
+        &mut engine,
+        "var g = document.body.appendChild(document.createElement('iframe'));
+         var opens = new g.contentWindow.Function('d', 'd.open(); d.write(\"<p>by one gone</p>\");');
+         g.remove();
+         setTimeout(opens, 0, other);",
+    );
+    engine.run_all_due_tasks();
+    run(
+        &mut engine,
+        "other.write('<p>, then its maker</p>'); log.push(other.body.textContent);",
+    );
+    assert_eq!(log(&mut engine), "by one gone, then its maker");
+}
+
+/// `document.open()` gives the document the URL of the entry realm's
+/// document, less its fragment, if that is another one (a parent writing
+/// its iframe's initial `about:blank`), and the frame's client is told of
+/// the document opened, with the URL it took if any: so is it by a
+/// `write()` that opens it.
+#[test]
+fn document_open_takes_the_openers_url_and_tells_the_frame_client() {
+    let mut engine = engine();
+    let client = Client::default();
+    engine.set_frame_client(Box::new(client.clone()));
+    let opened = || -> Vec<String> {
+        std::mem::take(&mut *client.0.borrow_mut())
+            .into_iter()
+            .filter(|told| told.contains("DocumentOpened"))
+            .collect()
+    };
+    run(
+        &mut engine,
+        "history.replaceState(null, '', '?q#top');
+         var f = document.body.appendChild(document.createElement('iframe'));
+         var d = f.contentDocument;
+         log.push(d.URL);
+         d.open();
+         log.push(d.URL, f.contentWindow.location.href, document.URL);
+         d.close();",
+    );
+    let made = created(&mut engine, &[]);
+    let [(child, token)] = made[..] else {
+        panic!("{made:?}");
+    };
+    assert_eq!(
+        log(&mut engine),
+        "about:blank / https://example.test/a/?q / https://example.test/a/?q / https://example.test/a/?q#top"
+    );
+    assert_eq!(
+        opened(),
+        [format!(
+            "navigate {token} DocumentOpened {{ url: Some(\"https://example.test/a/?q\") }}"
+        )]
+    );
+    // Its own script's: its URL as it was, a fragment too.
+    run_at(
+        &mut engine,
+        child,
+        "history.replaceState(null, '', '#own'); document.open(); parent.log.push(document.URL);
+         document.close();",
+    );
+    assert_eq!(log(&mut engine), "https://example.test/a/?q#own");
+    assert_eq!(
+        opened(),
+        [format!("navigate {token} DocumentOpened {{ url: None }}")]
+    );
+    engine.run_all_due_tasks();
+    run(&mut engine, "d.write('written'); log.push(d.URL);");
+    assert_eq!(log(&mut engine), "https://example.test/a/?q");
+    assert_eq!(
+        opened(),
+        [format!(
+            "navigate {token} DocumentOpened {{ url: Some(\"https://example.test/a/?q\") }}"
+        )]
+    );
+    // One no frame shows isn't opened: nothing is told.
+    run(
+        &mut engine,
+        "var other = document.implementation.createHTMLDocument(''); other.open(); log.push(other.URL);",
+    );
+    assert_eq!(log(&mut engine), "about:blank");
+    assert_eq!(opened(), Vec::<String>::new());
+    // The function of a frame that is gone (no page's any more), called
+    // as a timer: its document's `about:blank`, which names no origin,
+    // isn't taken.
+    run(
+        &mut engine,
+        "var g = document.body.appendChild(document.createElement('iframe'));
+         var gone = new g.contentWindow.Function('d', 'd.open(); d.close();');
+         g.remove();
+         setTimeout(gone, 0, d);",
+    );
+    engine.run_all_due_tasks();
+    run(&mut engine, "log.push(d.URL);");
+    assert_eq!(log(&mut engine), "https://example.test/a/?q");
+    assert_eq!(
+        opened(),
+        [format!("navigate {token} DocumentOpened {{ url: None }}")]
+    );
+    // A URL that names no origin (an iframe's `about:blank`) is taken
+    // from a document of the same page.
+    let main = engine.main_token();
+    run(
+        &mut engine,
+        "document.body.appendChild(document.createElement('iframe'));",
+    );
+    let made = created(&mut engine, &[child]);
+    let [(blank, _)] = made[..] else {
+        panic!("{made:?}");
+    };
+    run_at(
+        &mut engine,
+        blank,
+        // Its frame goes with the document's children: no `parent` after.
+        "var up = parent; up.document.open(); up.log.push(up.document.URL);",
+    );
+    assert_eq!(log(&mut engine), "about:blank");
+    assert_eq!(
+        opened(),
+        [format!(
+            "navigate {main} DocumentOpened {{ url: Some(\"about:blank\") }}"
+        )]
+    );
 }

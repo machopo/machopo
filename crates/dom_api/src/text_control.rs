@@ -358,6 +358,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             // before it comes here (none does, but a parser's that parsed
             // on meanwhile).
             (ElementTaskKind::ParseOn, _) => {}
+            (ElementTaskKind::DocumentEnd, Some(document)) => {
+                crate::document_loader::end_closed_document(host, &document);
+            }
             (ElementTaskKind::JavaScriptUrls, Some(document)) => {
                 crate::history::run_javascript_urls(host, &document);
             }
@@ -382,6 +385,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)
                 | ElementTaskKind::WindowLoad
+                | ElementTaskKind::DocumentEnd
                 | ElementTaskKind::JavaScriptUrls
                 | ElementTaskKind::IntersectionObservers
                 | ElementTaskKind::FormNavigation(_),

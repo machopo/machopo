@@ -2003,6 +2003,54 @@ impl FrameTree {
         Ok(())
     }
 
+    /// Script opened `frame`'s document, which takes `url`, that of the
+    /// document whose script opened it (`DidOpenDocumentInputStream`): its
+    /// URL now. A frame the tree doesn't have, or a URL of another origin
+    /// than the frame's document's, is a bad message. `about:blank` and
+    /// `about:srcdoc` name no origin, and load nothing of another's. Any
+    /// other URL that names none (`file:`, `data:`, a page of the
+    /// browser's own) is to be that of a document of the frame's origin
+    /// in the tree, less its fragment: the frame's reload loads it.
+    pub(crate) fn did_open_document(
+        &mut self,
+        frame: FrameTreeNodeId,
+        url: &str,
+    ) -> Result<(), BadMessageReason> {
+        let Some(origin) = self.origin(frame) else {
+            return Err(BadMessageReason::DocumentOpenedInUnknownFrame);
+        };
+        let less_fragment = |url: &str| url.split('#').next().map(str::to_owned);
+        let named = url::Url::parse(url).ok().map(|url| url.origin());
+        let same_origin = match named {
+            _ if matches!(crate::loader::about_path(url), Some("blank" | "srcdoc")) => true,
+            Some(named) if named.is_tuple() => named == *origin,
+            Some(_) => self.all_nodes().any(|(_, other)| {
+                other.origin == *origin
+                    && other.url.as_deref().and_then(less_fragment) == less_fragment(url)
+            }),
+            None => false,
+        };
+        if !same_origin {
+            return Err(BadMessageReason::DocumentOpenedAtAnotherOrigin);
+        }
+        if let Some(node) = self.node_mut(frame) {
+            node.url = Some(url.to_owned());
+        }
+        Ok(())
+    }
+
+    /// `frame`'s navigation taken out, if a page asked for it: script
+    /// that opens the frame's document stops it, not one the user asked
+    /// for.
+    pub(crate) fn take_renderer_navigation(
+        &mut self,
+        frame: FrameTreeNodeId,
+    ) -> Option<NavigationRequest> {
+        self.node_mut(frame)?
+            .navigation
+            .take_if(|navigation| navigation.renderer_initiated)
+    }
+
     /// How many frames there are, the main frame's included.
     pub fn len(&self) -> usize {
         1usize.saturating_add(self.descendants.len())
@@ -2923,6 +2971,58 @@ mod tests {
         assert!(
             tree.did_commit_same_document(f1, "data:text/html,y")
                 .is_err()
+        );
+    }
+
+    /// A document script opened takes a URL of its own origin: one that
+    /// names an origin, the frame's; `about:blank` and `about:srcdoc`,
+    /// which name none; any other that names none only if a document of
+    /// the frame's origin in the tree is at it, whatever its fragment.
+    #[test]
+    fn a_document_opened_takes_a_url_of_its_origin() {
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        let f2 = add(&mut tree, root, 2, "", false, SandboxFlags::NONE).unwrap();
+        commit(&mut tree, root, 1, "https://a.test/p?q#f");
+        commit(&mut tree, f1, 2, "file:///d/f.html#top");
+        tree.node_mut(root).unwrap().origin = url::Url::parse("https://a.test/").unwrap().origin();
+        // `f2`: its initial `about:blank`, of `f1`'s origin.
+        let files = tree.origin(f1).unwrap().clone();
+        tree.node_mut(f2).unwrap().origin = files;
+        let cases = [
+            (root, "https://a.test/other?r", true),
+            (root, "blob:https://a.test/0123", true),
+            (root, "about:blank", true),
+            (root, "about:srcdoc", true),
+            (root, "https://b.test/", false),
+            (root, "http://a.test/", false),
+            (root, "file:///d/f.html", false),
+            (root, "about:demo", false),
+            (root, "not a url", false),
+            (f2, "file:///d/f.html", true),
+            (f2, "file:///d/f.html#other", true),
+            (f2, "file:///d/g.html", false),
+            (f2, "https://a.test/", false),
+        ];
+        for (frame, url, ok) in cases {
+            let expected = if ok {
+                Ok(())
+            } else {
+                Err(BadMessageReason::DocumentOpenedAtAnotherOrigin)
+            };
+            assert_eq!(tree.did_open_document(frame, url), expected, "{url}");
+            if ok {
+                assert_eq!(tree.url(frame), Some(url));
+            }
+        }
+        assert_eq!(
+            tree.url(root),
+            Some("about:srcdoc"),
+            "one refused leaves it"
+        );
+        assert_eq!(
+            tree.did_open_document(FrameTreeNodeId(999_999), "about:blank"),
+            Err(BadMessageReason::DocumentOpenedInUnknownFrame)
         );
     }
 

@@ -156,6 +156,8 @@ html/webappapis/dynamic-markup-insertion/the-outerhtml-property/
 html/webappapis/dynamic-markup-insertion/html-unsafe-methods/
 html/webappapis/dynamic-markup-insertion/document-write/
 html/webappapis/dynamic-markup-insertion/document-writeln/
+html/webappapis/dynamic-markup-insertion/opening-the-input-stream/
+html/webappapis/dynamic-markup-insertion/closing-the-input-stream/
 html/semantics/scripting-1/the-template-element/
 
 # WebIDL's `DOMException`: the whole directory. What fails is the
@@ -298,7 +300,7 @@ css/css-ui/parsing/caret-color-invalid.html
 css/css-ui/parsing/caret-color-valid.html
 
 # The Selection API: the whole directory. What fails waits for what machopo
-# hasn't: `modify()`, `getComposedRanges()`, `document.open()`, the user
+# hasn't: `modify()`, `getComposedRanges()`, the user
 # selecting with the mouse or the keys, typing, text controls' selection
 # events, the text as laid out (`toString()`, `user-select`), the positions
 # Chrome makes canonical (past invisible white space, before a `<br>`),
@@ -357,9 +359,9 @@ html/semantics/scripting-1/the-script-element/script-type-and-language-js.html
 html/semantics/scripting-1/the-script-element/svg-script-fragment-parsed-not-executed-on-clone.html
 
 # With wptserve (2026-10-08): the files of scripts that script inserts left out
-# for wptserve's `.py` and pipes, tried again with wptserve. These run; the rest are still
-# left out, for `document.write` (`load-error-events-3.html` and the three
-# `*-insertion-point*` ones). `moving-between-documents/`, whose helper's
+# for wptserve's `.py` and pipes, tried again with wptserve. These run; the rest
+# (`load-error-events-3.html` and the three `*-insertion-point*` ones) came
+# in with `document.write` (2026-12-11). `moving-between-documents/`, whose helper's
 # iframe says it is ready with `postMessage`, came in whole with it
 # (2026-10-10). With the body parsed as it comes (2026-11-20) all of its
 # tests pass, the two after-prepare iframe ones only usually (their `.ini`).
@@ -372,6 +374,7 @@ html/semantics/scripting-1/the-script-element/async_008.htm
 html/semantics/scripting-1/the-script-element/async_009.htm
 html/semantics/scripting-1/the-script-element/async_010.htm
 html/semantics/scripting-1/the-script-element/load-error-events-1.html
+html/semantics/scripting-1/the-script-element/load-error-events-3.html
 html/semantics/scripting-1/the-script-element/muted-errors.sub.html
 html/semantics/scripting-1/the-script-element/script-charset-01.html
 html/semantics/scripting-1/the-script-element/script-charset-02.html
@@ -379,6 +382,9 @@ html/semantics/scripting-1/the-script-element/script-charset-03.html
 html/semantics/scripting-1/the-script-element/script-crossorigin-network.sub.html
 html/semantics/scripting-1/the-script-element/script-error-status-fires-error.html
 html/semantics/scripting-1/the-script-element/script-not-found-not-executed.html
+html/semantics/scripting-1/the-script-element/script-onerror-insertion-point-1.html
+html/semantics/scripting-1/the-script-element/script-onerror-insertion-point-2.html
+html/semantics/scripting-1/the-script-element/script-onload-insertion-point.html
 html/semantics/scripting-1/the-script-element/script-text-modifications-csp.html
 html/semantics/scripting-1/the-script-element/script-text-modifications.html
 html/semantics/scripting-1/the-script-element/moving-between-documents/

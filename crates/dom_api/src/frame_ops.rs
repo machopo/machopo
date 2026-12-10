@@ -25,7 +25,9 @@ pub fn navigate_child<H: ScriptHost>(
 ) -> Option<url::Url> {
     let wanted = host.with_frames(|_, dom| dom.request_stacks_wanted());
     let stack = wanted.then(|| host.script_stack()).flatten();
-    host.with_frames(|frames, dom| {
+    // The document of the frame here whose navigation its host took.
+    let mut sent = None;
+    let fragment = host.with_frames(|frames, dom| {
         let (owner_id, owner_doc_id, document, has_user_activation) = dom.read(|cx| {
             let owner = owner.get(cx.gc);
             let owner_document = cx.document_of(owner);
@@ -88,6 +90,9 @@ pub fn navigate_child<H: ScriptHost>(
                 if let Some(found) = frames.get_mut(id) {
                     found.navigation = request.map(Pending::Sent);
                 }
+                if crate::document_loader::loads_a_document(url) {
+                    sent = Some(frame_document);
+                }
                 return None;
             }
             return match here? {
@@ -134,7 +139,13 @@ pub fn navigate_child<H: ScriptHost>(
             let _ = client.navigate_child(&asked, dom);
         }
         None
-    })
+    });
+    // The document it navigates from is aborted, as its frame's own
+    // script's navigation aborts it (`history::update_navigations`).
+    if let Some(document) = sent {
+        crate::document_loader::abort_for_navigation(host, &document);
+    }
+    fragment
 }
 
 /// Child frame `document`'s, its iframe removed, unloads, then those in it
@@ -152,12 +163,18 @@ pub fn unload_child<H: FrameHost>(host: &mut H, document: &NodeRoot) {
 }
 
 /// `frame`'s document unloads, then those of the frames in it: no frame
-/// is made in it and none navigates meanwhile (`Cx::unloading`).
+/// is made in it and none navigates meanwhile (`Cx::unloading`). One
+/// unloading already (its frame removed by a listener of its own
+/// `pagehide` or `unload`, as it navigates on) isn't told again (Blink's
+/// `Document::DispatchUnloadEvents` returns past `kPageHideInProgress`).
 fn unload_frame<H: FrameHost>(host: &mut H, frame: FrameId) {
     let found = host.with_frames(|frames, dom| {
         frames.get(frame).map(|found| {
-            let discarded = dom.read(|cx| cx.is_discarded(found.document.get(cx.gc)));
-            (found.document.clone(), found.initial || discarded)
+            let quiet = dom.read(|cx| {
+                let document = found.document.get(cx.gc);
+                cx.is_discarded(document) || cx.unloading(document)
+            });
+            (found.document.clone(), found.initial || quiet)
         })
     });
     let Some((document, quiet)) = found else {
@@ -1244,7 +1261,8 @@ impl<E: FrameEngine> Frames<E> {
     }
 
     /// [`Self::navigate`] carrying an explicit element-level referrer policy
-    /// and `noreferrer` flag (for hyperlink activation).
+    /// and `noreferrer` flag (for hyperlink activation). Whether its host
+    /// took it, to another document: booked on the frame.
     pub fn navigate_with_referrer(
         &mut self,
         dom: &mut Dom,
@@ -1253,7 +1271,7 @@ impl<E: FrameEngine> Frames<E> {
         navigation: dom::FrameNavigation,
         referrer_policy: dom::ReferrerPolicy,
         noreferrer: bool,
-    ) {
+    ) -> bool {
         let (id, by, has_user_activation) = dom.read(|cx| {
             let initiator = initiator.get(cx.gc);
             (
@@ -1267,7 +1285,7 @@ impl<E: FrameEngine> Frames<E> {
             .of_document(dom, id)
             .and_then(|f| Some((f.id, self.local_root_of(dom, f.id)?)))
         else {
-            return;
+            return false;
         };
         let is_top = self.is_main_frame(dom, frame);
         let initiator_document = initiator.clone();
@@ -1278,7 +1296,7 @@ impl<E: FrameEngine> Frames<E> {
                 dom::FrameNavigation::To { .. } | dom::FrameNavigation::Post { .. }
             ) =>
             {
-                return;
+                return false;
             }
             None => frame,
         };
@@ -1330,7 +1348,9 @@ impl<E: FrameEngine> Frames<E> {
             if let Some(found) = self.get_mut(frame) {
                 found.navigation = Some(Pending::Sent(request));
             }
+            return true;
         }
+        false
     }
 
     /// A remote frame of an `<iframe>` in `parent`'s document went with
