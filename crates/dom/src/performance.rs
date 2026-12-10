@@ -176,7 +176,7 @@ pub struct PerformanceEntry {
     /// A mark's or a measure's `detail`, serialized (none: `null`), and its
     /// deserialization, the engine's (the same object each time, made at
     /// the first read: `fresh`).
-    detail: LocalExternal<Option<Vec<u8>>>,
+    detail: LocalExternal<Option<crate::StoredSerializedValue>>,
     detail_value: JsEdge,
     fresh: Cell<bool>,
     wrapper: JsEdge,
@@ -321,7 +321,7 @@ impl<'gc> Cx<'_, 'gc> {
         name: &str,
         start_time: f64,
         duration: f64,
-        detail: Option<Vec<u8>>,
+        detail: Option<crate::StoredSerializedValue>,
     ) -> Gc<'gc, PerformanceEntry> {
         self.gc.alloc_in(
             &sites::OTHER,
@@ -370,8 +370,11 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A mark's or a measure's `detail` serialized (none: `null`).
-    pub fn performance_entry_detail(&self, entry: Gc<'gc, PerformanceEntry>) -> Option<&'gc [u8]> {
-        entry.into_ref().detail.get().as_deref()
+    pub fn performance_entry_detail(
+        &self,
+        entry: Gc<'gc, PerformanceEntry>,
+    ) -> Option<&'gc crate::StoredSerializedValue> {
+        entry.into_ref().detail.get().as_ref()
     }
 
     /// The deserialized `detail`'s edge, and whether the engine made it.

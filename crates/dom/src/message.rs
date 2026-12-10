@@ -39,6 +39,26 @@ pub struct SerializedMessage {
     pub agent_cluster: Option<Box<crate::AgentCluster>>,
 }
 
+/// A value serialized for storage or single-document retention (HTML's
+/// `StructuredSerializeForStorage`, Blink's `SerializedScriptValue` without
+/// transferred ports or agent-cluster-locked entries): raw engine bytes paired
+/// with any cloned `Blob` / `File` side-table entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredSerializedValue {
+    pub bytes: Vec<u8>,
+    pub blobs: Vec<crate::BlobData>,
+}
+
+impl StoredSerializedValue {
+    /// Wraps serialized engine `bytes` carrying no `Blob` / `File` entries.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            blobs: Vec::new(),
+        }
+    }
+}
+
 /// A message waiting to be delivered (HTML's message of a posted message
 /// task, or of a port message queue).
 #[derive(GcObject)]

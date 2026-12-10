@@ -1,7 +1,7 @@
 # RFC 0188：`Blob`/`File` structured clone 與 IndexedDB schema v2 Blob 儲存／GC
 
 - 開始日期：2026-12-10
-- 狀態：🚧 已排程（2026-12-10）
+- 狀態：🚧 進行中（第 1 段，branch `0188`）
 - 細節：無
 - 進度：`progress.md`
 

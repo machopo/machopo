@@ -403,7 +403,7 @@ fn the_hosts_traversal_and_restored_state() {
     assert!(page.engine.traverse_within_document(
         top,
         "https://example.test/a.html#y",
-        Some(state.clone()),
+        Some(state.bytes.clone()),
         true,
         &mut || {}
     ));
@@ -413,7 +413,7 @@ fn the_hosts_traversal_and_restored_state() {
     // At a new document's commit.
     let mut other = Page::new("https://example.test/b.html");
     let top = other.engine.top_frame();
-    other.engine.restore_history(top, Some(state), true);
+    other.engine.restore_history(top, Some(state.bytes), true);
     assert_eq!(
         other.eval("[history.state.n, history.scrollRestoration].join()"),
         "7,manual"

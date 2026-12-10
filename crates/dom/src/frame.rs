@@ -202,7 +202,7 @@ pub enum FrameNavigation {
     SameDocument {
         url: String,
         replace: bool,
-        state: Option<Vec<u8>>,
+        state: Option<crate::StoredSerializedValue>,
         pop_state: bool,
     },
     /// A hyperlink followed to `url` in a new tab (the browser's), in the

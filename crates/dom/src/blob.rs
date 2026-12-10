@@ -357,7 +357,7 @@ impl fmt::Debug for RemoteBlob {
 }
 
 /// Underlying byte storage for a [`BlobData`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobBacking {
     /// Purely renderer-local bytes shared via `Arc` across slices and clones.
     InMemory {
@@ -391,7 +391,7 @@ pub struct Blob {
 
 /// A blob's cached logical length, normalized MIME type, optional `File`
 /// metadata, and backing storage (Blink's `BlobDataHandle`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobData {
     size: u64,
     type_: String,

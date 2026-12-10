@@ -24,11 +24,13 @@ use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 use crate::state::{self, Scope};
 
 /// The tags host objects are written after: a transferred port, a
-/// `DOMException`, a `QuotaExceededError`, a serialized or transferred
+/// `DOMException`, a `QuotaExceededError`, a serialized `Blob` or `File`
+/// (indexed into the out-of-band side table), a serialized or transferred
 /// `ImageBitmap`, and a transferred `OffscreenCanvas`.
 const PORT_TAG: u32 = b'M' as u32;
 const DOM_EXCEPTION_TAG: u32 = b'x' as u32;
 const QUOTA_EXCEEDED_ERROR_TAG: u32 = b'q' as u32;
+const BLOB_INDEX_TAG: u32 = b'b' as u32;
 const IMAGE_BITMAP_TAG: u32 = b'B' as u32;
 const OFFSCREEN_CANVAS_TAG: u32 = b'O' as u32;
 
@@ -182,6 +184,7 @@ struct Transferred {
     wasm_modules: Vec<v8::CompiledWasmModule>,
     bitmaps: Vec<dom::ImageBitmapData>,
     offscreen_canvases: Vec<dom::TransferredOffscreenCanvas>,
+    blobs: Vec<dom::BlobData>,
 }
 
 /// Checks `bitmaps` dimensions and combined RGBA8 byte size against
@@ -264,11 +267,20 @@ pub(crate) fn into_transferable(
     payload: SerializedMessage,
     bridge: &dyn dom_api::PortBridge,
 ) -> dom_api::TransferableMessage {
-    let (buffers, shared, wasm_modules, bitmaps, offscreen_canvases) = payload
+    let (buffers, shared, wasm_modules, bitmaps, offscreen_canvases, blobs) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            || {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            },
             |transferred| {
                 (
                     transferred.buffers,
@@ -276,6 +288,7 @@ pub(crate) fn into_transferable(
                     transferred.wasm_modules,
                     transferred.bitmaps,
                     transferred.offscreen_canvases,
+                    transferred.blobs,
                 )
             },
         );
@@ -284,7 +297,8 @@ pub(crate) fn into_transferable(
         .into_iter()
         .map(|end| bridge.export(end))
         .collect();
-    if !transferred_resizable_within_limit(&buffers)
+    if !blobs.is_empty()
+        || !transferred_resizable_within_limit(&buffers)
         || offscreen_canvases.iter().any(|canvas| {
             canvas.placeholder.is_some()
                 || canvas.width > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
@@ -397,6 +411,7 @@ pub(crate) fn from_transferable(
                 wasm_modules: Vec::new(),
                 bitmaps,
                 offscreen_canvases,
+                blobs: Vec::new(),
             }) as Box<dyn std::any::Any + Send>
         }),
         ports,
@@ -447,6 +462,7 @@ struct ForMessage<'a> {
     transferred_bitmaps: Vec<v8::Global<v8::Object>>,
     offscreen_canvases: Vec<v8::Global<v8::Object>>,
     cloned_bitmaps: Option<&'a Cell<Vec<dom::ImageBitmapData>>>,
+    cloned_blobs: Option<&'a Cell<Vec<dom::BlobData>>>,
     shared: Option<&'a Cell<Vec<v8::SharedRef<v8::BackingStore>>>>,
     wasm_modules: Option<&'a Cell<Vec<v8::CompiledWasmModule>>>,
 }
@@ -571,6 +587,33 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
             throw_data_clone_error(scope, "Too many ImageBitmaps to clone.");
             return None;
         }
+        if bindings::is_wrapper::<dom::Blob>(scope, object.into())
+            && let Some(cloned_blobs) = self.cloned_blobs
+        {
+            let data = state::scope(scope).and_then(|mut dom_scope| {
+                let (state, mut no_gc) = dom_scope.state();
+                state.dom.read(|cx| {
+                    let blob = no_gc.unwrap::<dom::Blob>(cx.gc, object)?;
+                    Some(cx.blob_data(blob).clone())
+                })
+            });
+            let Some(data) = data else {
+                throw_data_clone_error(scope, "A Blob object could not be cloned.");
+                return None;
+            };
+            let mut list = cloned_blobs.take();
+            let id = u32::try_from(list.len()).ok();
+            if let Some(id) = id {
+                list.push(data);
+                cloned_blobs.set(list);
+                value_serializer.write_uint32(BLOB_INDEX_TAG);
+                value_serializer.write_uint32(id);
+                return Some(true);
+            }
+            cloned_blobs.set(list);
+            throw_data_clone_error(scope, "Too many Blobs to clone.");
+            return None;
+        }
         let name = object.get_constructor_name().to_rust_string_lossy(scope);
         let message = if name == "MessagePort" {
             // Blink's message.
@@ -659,6 +702,7 @@ struct FromMessage {
     wasm_modules: Vec<v8::CompiledWasmModule>,
     bitmaps: Cell<Vec<Option<dom::ImageBitmapData>>>,
     offscreen_canvases: Cell<Vec<Option<dom::TransferredOffscreenCanvas>>>,
+    blobs: Vec<dom::BlobData>,
 }
 
 fn take_slot<T>(cell: &Cell<Vec<Option<T>>>, place: u32) -> Option<T> {
@@ -706,6 +750,22 @@ impl v8::ValueDeserializerImpl for FromMessage {
         if tag == PORT_TAG {
             let port = self.ports.get(usize::try_from(place).ok()?)?;
             return Some(v8::Local::new(scope, port));
+        }
+        if tag == BLOB_INDEX_TAG {
+            let data = self.blobs.get(usize::try_from(place).ok()?)?.clone();
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let blob = cx.create_blob(data);
+                    let obj = dom::ObjectRef::Blob(blob);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            return Some(crate::front::wrapper_of(&mut scope, &root, interface));
         }
         if tag == IMAGE_BITMAP_TAG {
             let data = take_slot(&self.bitmaps, place)?;
@@ -840,6 +900,7 @@ pub(crate) fn serialize_message<'s>(
 ) -> Option<(SerializedMessage, Vec<v8::Local<'s, v8::Object>>)> {
     let items = transfer_items(scope.scope(), transfer, form)?;
     let cloned_bitmaps = Cell::new(Vec::new());
+    let cloned_blobs = Cell::new(Vec::new());
     let shared = Cell::new(Vec::new());
     let wasm_modules = Cell::new(Vec::new());
     let mut ports: Vec<(usize, v8::Local<'s, v8::Object>)> = Vec::new();
@@ -939,6 +1000,7 @@ pub(crate) fn serialize_message<'s>(
                 transferred_bitmaps: bitmap_wrappers,
                 offscreen_canvases: canvas_wrappers,
                 cloned_bitmaps: Some(&cloned_bitmaps),
+                cloned_blobs: Some(&cloned_blobs),
                 shared: Some(&shared),
                 wasm_modules: Some(&wasm_modules),
             }),
@@ -1073,6 +1135,7 @@ pub(crate) fn serialize_message<'s>(
                 .collect()
         })
     };
+    let blobs = cloned_blobs.into_inner();
     let shared = shared.into_inner();
     let wasm_modules = wasm_modules.into_inner();
     // Shared memory and compiled WebAssembly modules stay within the sender's
@@ -1086,7 +1149,8 @@ pub(crate) fn serialize_message<'s>(
         || !shared.is_empty()
         || !wasm_modules.is_empty()
         || !all_bitmaps.is_empty()
-        || !transferred_canvases.is_empty();
+        || !transferred_canvases.is_empty()
+        || !blobs.is_empty();
     let transferred = has_transferred.then(|| {
         Box::new(Transferred {
             buffers: stores,
@@ -1094,6 +1158,7 @@ pub(crate) fn serialize_message<'s>(
             wasm_modules,
             bitmaps: all_bitmaps,
             offscreen_canvases: transferred_canvases,
+            blobs,
         }) as Box<dyn Any + Send>
     });
     Some((
@@ -1107,12 +1172,35 @@ pub(crate) fn serialize_message<'s>(
     ))
 }
 
-/// `value` serialized for storage (HTML's `StructuredSerializeForStorage`:
-/// a history's state): nothing transferred, any platform object a
-/// `DataCloneError`. `None` with the exception pending.
+/// `value` serialized for storage (HTML's `StructuredSerializeForStorage`,
+/// retaining any cloned `Blob` / `File` entries in the side table): nothing
+/// transferred, non-storage platform objects throw `DataCloneError`. `None`
+/// with the exception pending.
 pub(crate) fn serialize_for_storage<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
+) -> Option<dom::StoredSerializedValue> {
+    let cloned_blobs = Cell::new(Vec::new());
+    let bytes = serialize_for_storage_inner(scope, value, Some(&cloned_blobs))?;
+    Some(dom::StoredSerializedValue {
+        bytes,
+        blobs: cloned_blobs.into_inner(),
+    })
+}
+
+/// Like [`serialize_for_storage`], rejecting `Blob` / `File` wrappers at visit
+/// time for storage backends that still carry wire bytes alone.
+pub(crate) fn serialize_for_storage_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<Vec<u8>> {
+    serialize_for_storage_inner(scope, value, None)
+}
+
+fn serialize_for_storage_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    cloned_blobs: Option<&Cell<Vec<dom::BlobData>>>,
 ) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
     let serializer = v8::ValueSerializer::new(
@@ -1122,6 +1210,7 @@ pub(crate) fn serialize_for_storage<'s>(
             transferred_bitmaps: Vec::new(),
             offscreen_canvases: Vec::new(),
             cloned_bitmaps: None,
+            cloned_blobs,
             shared: None,
             wasm_modules: None,
         }),
@@ -1131,6 +1220,34 @@ pub(crate) fn serialize_for_storage<'s>(
         Some(true) => Some(serializer.release()),
         _ => None,
     }
+}
+
+/// Deserializes a [`dom::StoredSerializedValue`] produced by
+/// [`serialize_for_storage`] inside `scope`'s current context.
+pub(crate) fn deserialize_stored<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stored: dom::StoredSerializedValue,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let transferred = (!stored.blobs.is_empty()).then(|| {
+        Box::new(Transferred {
+            buffers: Vec::new(),
+            shared: Vec::new(),
+            wasm_modules: Vec::new(),
+            bitmaps: Vec::new(),
+            offscreen_canvases: Vec::new(),
+            blobs: stored.blobs,
+        }) as Box<dyn Any + Send>
+    });
+    deserialize_message(
+        scope,
+        SerializedMessage {
+            bytes: stored.bytes,
+            transferred,
+            ports: Vec::new(),
+            agent_cluster: None,
+        },
+        Vec::new(),
+    )
 }
 
 enum TransferTarget<'s> {
@@ -1179,11 +1296,20 @@ pub(crate) fn deserialize_message<'s>(
     {
         return None;
     }
-    let (stores, shared, wasm_modules, bitmaps, offscreen_canvases) = payload
+    let (stores, shared, wasm_modules, bitmaps, offscreen_canvases, blobs) = payload
         .transferred
         .and_then(|transferred| transferred.downcast::<Transferred>().ok())
         .map_or_else(
-            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            || {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            },
             |transferred| {
                 (
                     transferred.buffers,
@@ -1191,6 +1317,7 @@ pub(crate) fn deserialize_message<'s>(
                     transferred.wasm_modules,
                     transferred.bitmaps,
                     transferred.offscreen_canvases,
+                    transferred.blobs,
                 )
             },
         );
@@ -1219,6 +1346,7 @@ pub(crate) fn deserialize_message<'s>(
             wasm_modules,
             bitmaps: Cell::new(bitmaps.into_iter().map(Some).collect()),
             offscreen_canvases: Cell::new(offscreen_canvases.into_iter().map(Some).collect()),
+            blobs,
         }),
         &payload.bytes,
     );

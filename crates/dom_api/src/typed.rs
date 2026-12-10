@@ -410,7 +410,7 @@ pub trait DictFront: FrontTypes {
         &mut self,
         dict: &Self::Dict,
         member: MemberName,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<Option<dom::StoredSerializedValue>> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (dict, member);
         unreachable!("a front end binding User Timing serializes its detail")
@@ -1045,7 +1045,7 @@ pub trait Front: DictFront {
     /// Argument `index`, a history state serialized for storage (HTML's
     /// `StructuredSerializeForStorage`): `None` if it threw (a
     /// `DataCloneError`).
-    fn serialized_state_arg(&mut self, index: usize) -> Option<Vec<u8>> {
+    fn serialized_state_arg(&mut self, index: usize) -> Option<dom::StoredSerializedValue> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = index;
         unreachable!("a front end binding `pushState` serializes its state")
@@ -10417,7 +10417,7 @@ impl DictMember for Option<StringOrNumber> {
 /// A dictionary member `any` structured-serialized as it is read (User
 /// Timing's `detail`): none if it is missing (its default, `null`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Serialized(pub Vec<u8>);
+pub struct Serialized(pub dom::StoredSerializedValue);
 
 impl DictMember for Option<Serialized> {
     fn read<F: DictFront>(

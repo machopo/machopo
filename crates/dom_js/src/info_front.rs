@@ -1171,7 +1171,7 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
         member: dom_api::typed::MemberName,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<Option<dom::StoredSerializedValue>> {
         self.with_scoped(|scoped| scoped.dict_serialized(dict, member))
     }
 
@@ -2016,7 +2016,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
     // operation (a sequence, a dictionary of its own shape, a structured
     // serialization, keyframes): reading one allocates and may run script,
     // so each is the whole front end's, in a scope.
-    fn serialized_state_arg(&mut self, index: usize) -> Option<Vec<u8>> {
+    fn serialized_state_arg(&mut self, index: usize) -> Option<dom::StoredSerializedValue> {
         self.with_scoped(|scoped| scoped.serialized_state_arg(index))
     }
 

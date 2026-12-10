@@ -704,7 +704,7 @@ pub(crate) fn prepare_put_input<'s>(
     } else {
         None
     };
-    let bytes = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let bytes = crate::serialize::serialize_for_storage_bytes(scope.scope(), value)?;
     let mut total_bytes = bytes.len();
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
@@ -873,7 +873,7 @@ pub(crate) fn prepare_cursor_update_input<'s>(
             "The cursor is a key cursor.",
         )));
     }
-    let bytes = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let bytes = crate::serialize::serialize_for_storage_bytes(scope.scope(), value)?;
     let mut total_bytes = bytes.len();
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));

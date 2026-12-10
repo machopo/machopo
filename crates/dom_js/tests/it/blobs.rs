@@ -202,3 +202,145 @@ fn a_read_settles_in_a_task() {
         Some("micro / before the task / text a")
     );
 }
+
+#[test]
+fn structured_clone_messaging_performance_detail_and_history_state_preserve_blobs_and_files() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    engine
+        .create_window(engine.top_frame(), "https://example.test/", Instant::now())
+        .expect("a window");
+    let run_script = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            engine.top_frame(),
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+    };
+    run_script(
+        &mut engine,
+        r#"
+        try {
+        var out = [];
+        var blob = new Blob(['hello world'], { type: 'Text/Plain' });
+        blob.expando = 42;
+        var sliced = blob.slice(2, 7, 'application/octet-stream');
+        var empty = new Blob([]);
+        var file = new File(['payload!'], 'note.txt', { type: 'text/plain', lastModified: 1700000123456 });
+        file.expando = 99;
+
+        var pair = structuredClone([blob, blob]);
+        out.push('same=' + (pair[0] === pair[1]) + ',diff=' + (pair[0] !== blob));
+        out.push('blob_inst=' + (pair[0] instanceof Blob) + ',not_file=' + (!(pair[0] instanceof File)));
+        out.push('expando=' + pair[0].expando + ',type=' + pair[0].type + ',size=' + pair[0].size);
+
+        var clonedFile = structuredClone(file);
+        out.push('file_inst=' + (clonedFile instanceof File) + ',diff=' + (clonedFile !== file));
+        out.push('file_meta=' + clonedFile.name + ':' + clonedFile.lastModified + ':' + clonedFile.type + ':' + clonedFile.expando);
+
+        var clonedSlice = structuredClone(sliced);
+        var clonedEmpty = structuredClone(empty);
+
+        var transferErr = 'none';
+        try {
+            structuredClone(blob, { transfer: [blob] });
+        } catch (e) {
+            transferErr = e.name;
+        }
+        out.push('transfer=' + transferErr);
+
+        var mark = performance.mark('m1', { detail: { b: sliced, f: file } });
+        out.push('mark_cache=' + (mark.detail === mark.detail) + ',diff=' + (mark.detail.b !== sliced));
+        var measure = performance.measure('ms1', { start: 'm1', detail: file });
+        out.push('measure_inst=' + (measure.detail instanceof File) + ',diff=' + (measure.detail !== file));
+
+        history.pushState({ b: blob, f: file }, '');
+        var h1 = history.state;
+        out.push('hist_cache=' + (h1 === history.state) + ',diff=' + (h1.b !== blob) + ',file=' + (h1.f instanceof File));
+        history.replaceState({ s: sliced }, '');
+        var h2 = history.state;
+        out.push('hist_replace_diff=' + (h2 !== h1));
+
+        var ch = new MessageChannel();
+        var portPromise = new Promise(resolve => {
+            ch.port2.onmessage = e => Promise.all([e.data.b.text(), e.data.f.text()])
+                .then(([bt, ft]) => resolve(bt + '|' + ft + '|' + (e.data.f instanceof File) + '|' + e.data.f.name));
+        });
+        ch.port1.postMessage({ b: sliced, f: file });
+
+        var winPromise = new Promise(resolve => {
+            addEventListener('message', e => Promise.all([e.data.b.text(), e.data.f.text()])
+                .then(([bt, ft]) => resolve(bt + '|' + ft + '|' + (e.data.f instanceof File))));
+        });
+        postMessage({ b: blob, f: file }, '*');
+
+        Promise.all([
+            pair[0].text(),
+            clonedFile.text(),
+            clonedSlice.text(),
+            clonedEmpty.text(),
+            mark.detail.b.text(),
+            measure.detail.text(),
+            h1.b.text(),
+            h2.s.text(),
+            portPromise,
+            winPromise,
+        ]).then(vals => {
+            out.push('texts=' + vals.join('/'));
+            testRunner.reportHarnessResults(out.join(';'));
+        }, err => {
+            testRunner.reportHarnessResults('ERR:' + err);
+        });
+        } catch (e) {
+            testRunner.reportHarnessResults('THROW:' + e + ' @ ' + out.join(';'));
+        }
+        "#,
+    );
+    engine.perform_microtask_checkpoint();
+    while engine.run_due_tasks() {
+        engine.perform_microtask_checkpoint();
+    }
+    assert_eq!(
+        engine.take_harness_results().as_deref(),
+        Some(concat!(
+            "same=true,diff=true;",
+            "blob_inst=true,not_file=true;",
+            "expando=undefined,type=text/plain,size=11;",
+            "file_inst=true,diff=true;",
+            "file_meta=note.txt:1700000123456:text/plain:undefined;",
+            "transfer=DataCloneError;",
+            "mark_cache=true,diff=true;",
+            "measure_inst=true,diff=true;",
+            "hist_cache=true,diff=true,file=true;",
+            "hist_replace_diff=true;",
+            "texts=hello world/payload!/llo w//llo w/payload!/hello world/llo w/llo w|payload!|true|note.txt/hello world|payload!|true"
+        ))
+    );
+}
+
+#[test]
+fn cross_process_blob_message_locks_until_wire_support_exists() {
+    let (mut engine, frame, _, router) = crate::remote_message::subframe();
+    engine.run_classic_script(
+        frame,
+        &ClassicScript {
+            source: "parent.postMessage({ b: new Blob(['x']) }, '*');",
+            url: "https://b.test/",
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
+        },
+    );
+    assert!(engine.run_due_tasks());
+    let sent = router.0.borrow();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].message.locked_to_agent_cluster);
+}

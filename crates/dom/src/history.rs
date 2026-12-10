@@ -18,7 +18,7 @@ pub struct History {
     window: Member<Window>,
     /// The state serialized (HTML's classic history API state); none is
     /// `null`. Taken and put back.
-    serialized: LocalExternal<Cell<Option<Vec<u8>>>>,
+    serialized: LocalExternal<Cell<Option<crate::StoredSerializedValue>>>,
     /// `serialized` deserialized (`history.state`), the engine's value,
     /// which only it reads and writes; `fresh` once it is the current
     /// state's (a new state makes it stale: the engine deserializes it at
@@ -107,7 +107,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `history`'s state serialized; none is `null`.
-    pub fn history_serialized_state(&self, history: Gc<'gc, History>) -> Option<Vec<u8>> {
+    pub fn history_serialized_state(
+        &self,
+        history: Gc<'gc, History>,
+    ) -> Option<crate::StoredSerializedValue> {
         let cell = history.into_ref().serialized.get();
         let state = cell.take();
         cell.set(state.clone());
@@ -116,7 +119,11 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `history`'s state is `serialized` now (`null` for none): its
     /// deserialization is stale.
-    pub fn set_history_state(&self, history: Gc<'gc, History>, serialized: Option<Vec<u8>>) {
+    pub fn set_history_state(
+        &self,
+        history: Gc<'gc, History>,
+        serialized: Option<crate::StoredSerializedValue>,
+    ) {
         history.into_ref().serialized.get().set(serialized);
         history.fresh.set(false);
     }
@@ -124,7 +131,11 @@ impl<'gc> Cx<'_, 'gc> {
     /// `window`'s history's state is `serialized` (none: `null`), if it has
     /// a `History` yet (one made later starts with `null`, as the new
     /// entry's state of a fragment's navigation is).
-    pub fn set_window_history_state(&self, window: Gc<'gc, Window>, serialized: Option<Vec<u8>>) {
+    pub fn set_window_history_state(
+        &self,
+        window: Gc<'gc, Window>,
+        serialized: Option<crate::StoredSerializedValue>,
+    ) {
         if serialized.is_some() || window.history.get(self.gc).is_some() {
             let history = self.window_history(window);
             self.set_history_state(history, serialized);

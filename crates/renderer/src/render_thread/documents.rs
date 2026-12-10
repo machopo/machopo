@@ -5443,7 +5443,12 @@ impl dom_api::FrameClient for RendererFrameClient {
                                 frame,
                                 url: url.clone(),
                                 replace: *replace,
-                                state: state.clone().map(protocol::BigBuffer::from),
+                                // Cross-process history states carrying `Blob` side-table entries
+                                // are omitted from the wire message until history IPC encodes them.
+                                state: state
+                                    .as_ref()
+                                    .filter(|stored| stored.blobs.is_empty())
+                                    .map(|stored| protocol::BigBuffer::from(stored.bytes.clone())),
                                 navigation_id: None,
                             });
                     // A new entry the browser hears of.

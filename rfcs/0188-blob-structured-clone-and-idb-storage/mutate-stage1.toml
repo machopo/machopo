@@ -1,0 +1,59 @@
+timeout = 300
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "dom_js",
+    "--test",
+    "it",
+    "blobs::structured_clone_messaging_performance_detail_and_history_state_preserve_blobs_and_files",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "serialize_into_transferable_skips_blob_lock"
+file = "crates/dom_js/src/serialize.rs"
+from = "    if !blobs.is_empty()\n        || !transferred_resizable_within_limit(&buffers)"
+to = "    if false\n        || !transferred_resizable_within_limit(&buffers)"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "dom_js",
+    "--test",
+    "it",
+    "blobs::cross_process_blob_message_locks_until_wire_support_exists",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "serialize_write_host_object_skips_blob"
+file = "crates/dom_js/src/serialize.rs"
+from = "        if bindings::is_wrapper::<dom::Blob>(scope, object.into())\n            && let Some(cloned_blobs) = self.cloned_blobs"
+to = "        if false && bindings::is_wrapper::<dom::Blob>(scope, object.into())\n            && let Some(cloned_blobs) = self.cloned_blobs"
+
+[[mutant]]
+name = "serialize_read_host_object_skips_blob"
+file = "crates/dom_js/src/serialize.rs"
+from = "        if tag == BLOB_INDEX_TAG {"
+to = "        if tag == BLOB_INDEX_TAG && false {"
+
+[[mutant]]
+name = "serialize_message_has_transferred_ignores_blobs"
+file = "crates/dom_js/src/serialize.rs"
+from = "        || !transferred_canvases.is_empty()\n        || !blobs.is_empty();"
+to = "        || !transferred_canvases.is_empty();"
+
+[[mutant]]
+name = "serialize_for_storage_drops_blobs"
+file = "crates/dom_js/src/serialize.rs"
+from = "    let bytes = serialize_for_storage_inner(scope, value, Some(&cloned_blobs))?;"
+to = "    let bytes = serialize_for_storage_inner(scope, value, None)?;"
+
+[[mutant]]
+name = "deserialize_stored_drops_blobs"
+file = "crates/dom_js/src/serialize.rs"
+from = "    let transferred = (!stored.blobs.is_empty()).then(|| {"
+to = "    let transferred = false.then(|| {"

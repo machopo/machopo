@@ -455,7 +455,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
         member: dom_api::typed::MemberName,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<Option<dom::StoredSerializedValue>> {
         let key = member_key(&mut self.scope, member);
         let scope = self.scope.scope();
         let value = dict.get(scope, key.into())?;
@@ -1032,7 +1032,10 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         crate::serialize::serialize_message(&mut self.scope, value, transfer, form, source)
     }
 
-    pub(crate) fn serialized_state_arg(&mut self, index: usize) -> Option<Vec<u8>> {
+    pub(crate) fn serialized_state_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom::StoredSerializedValue> {
         let value = arg(self.args, index);
         crate::serialize::serialize_for_storage(self.scope.scope(), value)
     }
@@ -2413,18 +2416,7 @@ pub(crate) fn history_state<'s>(
         Err(serialized) => serialized,
     };
     let value = serialized
-        .and_then(|bytes| {
-            crate::serialize::deserialize_message(
-                scope.scope(),
-                dom::SerializedMessage {
-                    bytes,
-                    transferred: None,
-                    ports: Vec::new(),
-                    agent_cluster: None,
-                },
-                Vec::new(),
-            )
-        })
+        .and_then(|stored| crate::serialize::deserialize_stored(scope.scope(), stored))
         .unwrap_or_else(|| v8::null(scope.scope()).into());
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
@@ -2450,7 +2442,7 @@ fn entry_detail<'s>(
             if fresh {
                 Ok(no_gc.strong_value(edge))
             } else {
-                Err(cx.performance_entry_detail(entry).map(<[u8]>::to_vec))
+                Err(cx.performance_entry_detail(entry).cloned())
             }
         })
     };
@@ -2460,18 +2452,7 @@ fn entry_detail<'s>(
         Err(serialized) => serialized,
     };
     let value = serialized
-        .and_then(|bytes| {
-            crate::serialize::deserialize_message(
-                scope.scope(),
-                dom::SerializedMessage {
-                    bytes,
-                    transferred: None,
-                    ports: Vec::new(),
-                    agent_cluster: None,
-                },
-                Vec::new(),
-            )
-        })
+        .and_then(|stored| crate::serialize::deserialize_stored(scope.scope(), stored))
         .unwrap_or_else(|| v8::null(scope.scope()).into());
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
@@ -3617,7 +3598,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> DictFront for Scoped<'a, 's, 'i, 'r, A> {
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
         member: dom_api::typed::MemberName,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<Option<dom::StoredSerializedValue>> {
         Scoped::dict_serialized(self, dict, member)
     }
 

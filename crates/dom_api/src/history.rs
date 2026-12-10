@@ -431,19 +431,19 @@ pub struct SerializedState;
 
 impl ArgType for SerializedState {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Taken<T: FrontTypes> = Vec<u8>;
-    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [u8];
+    type Taken<T: FrontTypes> = dom::StoredSerializedValue;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a dom::StoredSerializedValue;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<u8>> {
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<dom::StoredSerializedValue> {
         front.serialized_state_arg(index)
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
         _: &mut O,
         _: &ApiCx<'_, 'gc>,
-        taken: &'a Vec<u8>,
+        taken: &'a dom::StoredSerializedValue,
         _: usize,
-    ) -> Result<&'a [u8], ApiError> {
+    ) -> Result<&'a dom::StoredSerializedValue, ApiError> {
         Ok(taken)
     }
 }
@@ -452,7 +452,7 @@ impl ArgType for SerializedState {
 pub(crate) fn push_state<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, History>,
-    data: &[u8],
+    data: &dom::StoredSerializedValue,
     _unused: &str,
     url: Option<&str>,
 ) -> Result<(), ApiError> {
@@ -463,7 +463,7 @@ pub(crate) fn push_state<'gc>(
 pub(crate) fn replace_state<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, History>,
-    data: &[u8],
+    data: &dom::StoredSerializedValue,
     _unused: &str,
     url: Option<&str>,
 ) -> Result<(), ApiError> {
@@ -479,7 +479,7 @@ pub(crate) fn replace_state<'gc>(
 fn push_or_replace<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, History>,
-    data: &[u8],
+    data: &dom::StoredSerializedValue,
     url: Option<&str>,
     replace: bool,
 ) -> Result<(), ApiError> {
@@ -510,7 +510,7 @@ fn push_or_replace<'gc>(
         },
     };
     cx.set_document_url(document, new_url.as_str());
-    cx.set_history_state(this, Some(data.to_vec()));
+    cx.set_history_state(this, Some(data.clone()));
     let replace = replace || cx.is_initial_about_blank(document);
     if !replace && let Some(page) = cx.document_page(document) {
         cx.push_page_session_history_entry(page);
@@ -520,7 +520,7 @@ fn push_or_replace<'gc>(
         FrameNavigation::SameDocument {
             url: new_url.into(),
             replace,
-            state: Some(data.to_vec()),
+            state: Some(data.clone()),
             pop_state: false,
         },
     );
@@ -785,7 +785,7 @@ pub fn traverse_within_document<H: ScriptHost>(
         let old_url = document_url(cx, document);
         cx.set_document_url(document, new_url.as_str());
         let history = cx.window_history(window);
-        cx.set_history_state(history, state);
+        cx.set_history_state(history, state.map(dom::StoredSerializedValue::from_bytes));
         cx.set_history_manual_scroll_restoration(history, manual);
         update_target_element(cx, document, &new_url);
         if let Some(old_url) = old_url
@@ -835,7 +835,7 @@ pub fn restore_history<H: ScriptHost>(
             return;
         }
         let history = cx.window_history(window);
-        cx.set_history_state(history, state);
+        cx.set_history_state(history, state.map(dom::StoredSerializedValue::from_bytes));
         cx.set_history_manual_scroll_restoration(history, manual);
     });
 }
