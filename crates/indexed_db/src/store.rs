@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use protocol::blob::{BlobError, MAX_BLOB_ITEMS, WireFileInfo};
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseMetadata, IdbIndexMetadata, IdbKey, IdbKeyPath,
     IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireError, IdbWireIndexKey,
@@ -13,17 +14,21 @@ use protocol::indexed_db::{
 };
 use sql::Database;
 use sql::rusqlite::types::Value as SqlValue;
-use sql::rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
+use sql::rusqlite::{
+    Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, params, params_from_iter,
+};
 
 use crate::{
-    CursorEntry, CursorId, IdbError, IndexBackfillEntry, IndexKeys, MAX_CURSORS_PER_TRANSACTION,
-    QuerySource, RecordEntry, RecordInput, TxOp, TxOpResult,
+    BlobInput, CursorEntry, CursorId, DbInstanceId, IdbError, IndexBackfillEntry, IndexKeys,
+    MAX_CURSORS_PER_TRANSACTION, QuerySource, RecordEntry, RecordInput, StoredBlobRef, StoredValue,
+    TxOp, TxOpResult,
 };
 
 /// Current `PRAGMA user_version` for per-database IndexedDB SQLite files.
-pub(crate) const DB_SCHEMA_VERSION: u32 = 1;
+pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
 
-const DB_MIGRATIONS: &[&str] = &["
+const DB_MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE db_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         storage_key TEXT NOT NULL,
@@ -69,7 +74,33 @@ const DB_MIGRATIONS: &[&str] = &["
         WHERE is_unique = 1;
     CREATE INDEX index_entries_by_record
         ON index_entries (record_row_id);
-"];
+",
+    "
+    ALTER TABLE db_meta
+        ADD COLUMN next_blob_number INTEGER NOT NULL DEFAULT 1;
+    CREATE TABLE blobs (
+        blob_number INTEGER PRIMARY KEY,
+        data BLOB NOT NULL
+    );
+    CREATE TABLE record_blobs (
+        record_row_id INTEGER NOT NULL,
+        store_id INTEGER NOT NULL,
+        slot_index INTEGER NOT NULL,
+        blob_number INTEGER,
+        size INTEGER NOT NULL,
+        content_type TEXT NOT NULL,
+        is_file INTEGER NOT NULL CHECK (is_file IN (0, 1)),
+        file_name TEXT,
+        last_modified INTEGER,
+        PRIMARY KEY (record_row_id, slot_index)
+    ) WITHOUT ROWID;
+    CREATE INDEX record_blobs_by_store
+        ON record_blobs (store_id, record_row_id);
+    CREATE INDEX record_blobs_by_blob
+        ON record_blobs (blob_number)
+        WHERE blob_number IS NOT NULL;
+",
+];
 
 /// Minimal database header read without writing during `Catalog` rebuild.
 pub(crate) struct ReadonlyHeader {
@@ -79,15 +110,15 @@ pub(crate) struct ReadonlyHeader {
 }
 
 /// Reads `db_meta` from an already-opened read-only SQLite connection if its
-/// schema version matches `expected_schema_version`.
+/// schema version lies within `1..=max_schema_version`.
 pub(crate) fn read_readonly_header(
     conn: &Connection,
-    expected_schema_version: u32,
+    max_schema_version: u32,
 ) -> Option<ReadonlyHeader> {
     let schema_version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .ok()?;
-    if schema_version != expected_schema_version {
+    if !(1..=max_schema_version).contains(&schema_version) {
         return None;
     }
     let (storage_key, encoded_name, version_i64): (String, Vec<u8>, i64) = conn
@@ -175,7 +206,289 @@ pub(crate) struct DatabaseStore {
     working_version: u64,
     next_store_id: i64,
     next_index_id: i64,
+    next_blob_number: i64,
     stores: BTreeMap<i64, StoreRecord>,
+}
+
+/// Opens a retired on-disk schema v2 database strictly read-only without
+/// creating missing files or renaming corrupt ones.
+pub(crate) fn open_retired_readonly(path: &Path) -> Result<Connection, BlobError> {
+    if !path.is_file() {
+        return Err(BlobError::NotReadable);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| BlobError::NotReadable)?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|_| BlobError::NotReadable)?;
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| BlobError::NotReadable)?;
+    if version != DB_SCHEMA_VERSION {
+        return Err(BlobError::NotReadable);
+    }
+    Ok(conn)
+}
+
+/// Reads up to `max_len` bytes starting at `offset` from `blobs.data` row
+/// `blob_number` using a short-lived read-only incremental `sqlite3_blob`
+/// handle, failing with [`BlobError::NotReadable`] if the row is missing or
+/// its byte length diverges from `expected_size`.
+pub(crate) fn read_sqlite_blob_chunk(
+    conn: &Connection,
+    blob_number: i64,
+    expected_size: u64,
+    offset: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, BlobError> {
+    if offset > expected_size {
+        return Err(BlobError::OutOfRange);
+    }
+    let blob = conn
+        .blob_open(MAIN_DB, "blobs", "data", blob_number, true)
+        .map_err(|_| BlobError::NotReadable)?;
+    let actual_size = u64::try_from(blob.len()).map_err(|_| BlobError::NotReadable)?;
+    if actual_size != expected_size {
+        return Err(BlobError::NotReadable);
+    }
+    let remaining = expected_size.saturating_sub(offset);
+    let max_u64 = u64::try_from(max_len).unwrap_or(u64::MAX);
+    let to_read = usize::try_from(remaining.min(max_u64)).unwrap_or(max_len);
+    if to_read == 0 {
+        return Ok(Vec::new());
+    }
+    let start = usize::try_from(offset).map_err(|_| BlobError::OutOfRange)?;
+    let mut buf = vec![0_u8; to_read];
+    blob.read_at_exact(&mut buf, start)
+        .map_err(|_| BlobError::NotReadable)?;
+    Ok(buf)
+}
+
+fn validate_blob_inputs(value_len: usize, blobs: &[BlobInput]) -> Result<(), IdbError> {
+    if value_len > MAX_IPC_PAYLOAD_BYTES || blobs.len() > MAX_BLOB_ITEMS {
+        return Err(IdbError::PayloadTooLarge);
+    }
+    let mut total = value_len;
+    for blob in blobs {
+        total = total
+            .checked_add(blob.data.len())
+            .ok_or(IdbError::PayloadTooLarge)?;
+        if total > MAX_IPC_PAYLOAD_BYTES {
+            return Err(IdbError::PayloadTooLarge);
+        }
+    }
+    Ok(())
+}
+
+fn blobs_metadata_bytes(blobs: &[StoredBlobRef]) -> Option<usize> {
+    let mut total: usize = 0;
+    for blob in blobs {
+        total = total.checked_add(blob.content_type.len())?;
+        if let Some(file) = &blob.file {
+            total = total.checked_add(file.name.len())?;
+        }
+    }
+    Some(total)
+}
+
+fn collect_store_blob_numbers(conn: &Connection, store_id: i64) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT blob_number FROM record_blobs
+             WHERE store_id = ?1 AND blob_number IS NOT NULL",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![store_id], |row| row.get::<_, i64>(0))
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_sqlite_err)?);
+    }
+    Ok(out)
+}
+
+fn collect_record_blob_numbers(conn: &Connection, row_id: i64) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT blob_number FROM record_blobs
+             WHERE record_row_id = ?1 AND blob_number IS NOT NULL",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![row_id], |row| row.get::<_, i64>(0))
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_sqlite_err)?);
+    }
+    Ok(out)
+}
+
+fn delete_or_defer_blobs(
+    conn: &Connection,
+    blob_numbers: &[i64],
+    is_blob_active: &dyn Fn(i64) -> bool,
+    deferred: &mut Vec<i64>,
+) -> Result<(), StoreError> {
+    if blob_numbers.is_empty() {
+        return Ok(());
+    }
+    let mut del_stmt = conn
+        .prepare_cached(
+            "DELETE FROM blobs
+             WHERE blob_number = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM record_blobs WHERE blob_number = ?1
+               )",
+        )
+        .map_err(map_sqlite_err)?;
+    for &blob_number in blob_numbers {
+        if is_blob_active(blob_number) {
+            deferred.push(blob_number);
+        } else {
+            del_stmt
+                .execute(params![blob_number])
+                .map_err(map_sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_record_blobs(
+    conn: &Connection,
+    store_id: i64,
+    row_id: i64,
+    blobs: &[BlobInput],
+    initial_next_blob_number: i64,
+) -> Result<i64, StoreError> {
+    if blobs.is_empty() {
+        return Ok(initial_next_blob_number);
+    }
+    let mut next_blob_number = initial_next_blob_number;
+    let mut ins_blob = conn
+        .prepare_cached("INSERT INTO blobs (blob_number, data) VALUES (?1, ?2)")
+        .map_err(map_sqlite_err)?;
+    let mut ins_ref = conn
+        .prepare_cached(
+            "INSERT INTO record_blobs
+             (record_row_id, store_id, slot_index, blob_number, size, content_type, is_file, file_name, last_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .map_err(map_sqlite_err)?;
+    for (slot_index, blob) in blobs.iter().enumerate() {
+        let slot_i64 = i64::try_from(slot_index).map_err(|_| IdbError::PayloadTooLarge)?;
+        let size_i64 = i64::try_from(blob.data.len()).map_err(|_| IdbError::PayloadTooLarge)?;
+        let blob_number = if blob.data.is_empty() {
+            None
+        } else {
+            let assigned = next_blob_number;
+            next_blob_number = next_blob_number
+                .checked_add(1)
+                .ok_or_else(|| IdbError::Unknown("IndexedDB blob_number exhausted".to_owned()))?;
+            ins_blob
+                .execute(params![assigned, blob.data.as_slice()])
+                .map_err(map_sqlite_err)?;
+            Some(assigned)
+        };
+        let (is_file, file_name, last_modified) = match &blob.file {
+            Some(info) => (1_i64, Some(info.name.as_str()), Some(info.last_modified)),
+            None => (0_i64, None, None),
+        };
+        ins_ref
+            .execute(params![
+                row_id,
+                store_id,
+                slot_i64,
+                blob_number,
+                size_i64,
+                blob.content_type.as_str(),
+                is_file,
+                file_name,
+                last_modified,
+            ])
+            .map_err(map_sqlite_err)?;
+    }
+    if next_blob_number != initial_next_blob_number {
+        conn.execute(
+            "UPDATE db_meta SET next_blob_number = ?1 WHERE id = 1",
+            params![next_blob_number],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+    Ok(next_blob_number)
+}
+
+fn load_record_blobs(
+    conn: &Connection,
+    instance_id: DbInstanceId,
+    row_id: i64,
+) -> Result<Vec<StoredBlobRef>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT slot_index, blob_number, size, content_type, is_file, file_name, last_modified
+             FROM record_blobs
+             WHERE record_row_id = ?1
+             ORDER BY slot_index ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map(params![row_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    let mut expected_slot: i64 = 0;
+    for row in rows {
+        let (slot_index, blob_number, size_i64, content_type, is_file, file_name, last_modified) =
+            row.map_err(map_sqlite_err)?;
+        if slot_index != expected_slot {
+            return Err(StoreError::Corrupt(
+                "non-contiguous slot_index in record_blobs".to_owned(),
+            ));
+        }
+        expected_slot = expected_slot
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("slot_index overflow in record_blobs".to_owned()))?;
+        let size = u64::try_from(size_i64)
+            .map_err(|_| StoreError::Corrupt("negative blob size in record_blobs".to_owned()))?;
+        if (size == 0) != blob_number.is_none() {
+            return Err(StoreError::Corrupt(
+                "record_blobs nullability disagrees with blob size".to_owned(),
+            ));
+        }
+        let file = if is_file != 0 {
+            let (Some(name), Some(last_modified)) = (file_name, last_modified) else {
+                return Err(StoreError::Corrupt(
+                    "record_blobs file row missing name or last_modified".to_owned(),
+                ));
+            };
+            Some(WireFileInfo {
+                name,
+                last_modified,
+            })
+        } else {
+            None
+        };
+        out.push(StoredBlobRef {
+            instance_id,
+            blob_number,
+            size,
+            content_type,
+            file,
+        });
+    }
+    Ok(out)
 }
 
 impl DatabaseStore {
@@ -207,8 +520,8 @@ impl DatabaseStore {
                 db.connection()
                     .execute(
                         "INSERT INTO db_meta
-                         (id, storage_key, name, version, next_store_id, next_index_id)
-                         VALUES (1, ?1, ?2, 0, 1, 1)",
+                         (id, storage_key, name, version, next_store_id, next_index_id, next_blob_number)
+                         VALUES (1, ?1, ?2, 0, 1, 1, 1)",
                         params![storage_key, encoded_name],
                     )
                     .map_err(|err| OpenStoreError::Failed(err.to_string()))?;
@@ -231,6 +544,7 @@ impl DatabaseStore {
             working_version: 0,
             next_store_id: 1,
             next_index_id: 1,
+            next_blob_number: 1,
             stores: BTreeMap::new(),
         };
         store.reload_metadata().map_err(|err| match err {
@@ -245,6 +559,83 @@ impl DatabaseStore {
 
     pub(crate) fn committed_version(&self) -> u64 {
         self.committed_version
+    }
+
+    pub(crate) fn next_blob_number(&self) -> i64 {
+        self.next_blob_number
+    }
+
+    /// Raises the in-memory blob ID floor so reopening after idle eviction
+    /// never aliases a blob number still referenced by an active lease from an
+    /// earlier rolled-back transaction.
+    pub(crate) fn raise_next_blob_number(&mut self, floor: i64) {
+        self.next_blob_number = self.next_blob_number.max(floor);
+    }
+
+    /// Deletes any rows in `blobs` no longer referenced by `record_blobs`.
+    /// Must only run when no active blob lease exists for this database instance.
+    pub(crate) fn sweep_orphan_blobs(&mut self) -> Result<(), StoreError> {
+        self.db
+            .connection()
+            .execute(
+                "DELETE FROM blobs
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM record_blobs WHERE record_blobs.blob_number = blobs.blob_number
+                 )",
+                [],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Deletes each candidate blob number no longer referenced by
+    /// `record_blobs` inside a single immediate write transaction. Must only
+    /// run when no IndexedDB transaction is active on this connection.
+    pub(crate) fn delete_unreferenced_blobs(
+        &mut self,
+        blob_numbers: &[i64],
+    ) -> Result<(), StoreError> {
+        if blob_numbers.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .connection()
+            .transaction_with_behavior(sql::rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blobs
+                     WHERE blob_number = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM record_blobs WHERE blob_number = ?1
+                       )",
+                )
+                .map_err(map_sqlite_err)?;
+            for &blob_number in blob_numbers {
+                stmt.execute(params![blob_number]).map_err(map_sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Reads up to `max_len` bytes from row `blob_number` at `offset`.
+    pub(crate) fn read_blob_chunk(
+        &mut self,
+        blob_number: i64,
+        expected_size: u64,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, BlobError> {
+        read_sqlite_blob_chunk(
+            self.db.connection(),
+            blob_number,
+            expected_size,
+            offset,
+            max_len,
+        )
     }
 
     pub(crate) fn has_store(&self, store_id: i64) -> bool {
@@ -359,8 +750,11 @@ impl DatabaseStore {
     /// `next_key` untouched when the transaction stays alive.
     pub(crate) fn execute_op(
         &mut self,
+        instance_id: DbInstanceId,
         op: TxOp,
         cursors: &mut HashMap<CursorId, CursorState>,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
     ) -> Result<TxOpResult, StoreError> {
         match op {
             TxOp::CreateObjectStore {
@@ -372,7 +766,7 @@ impl DatabaseStore {
                 .create_object_store(store_id, name, key_path, auto_increment)
                 .map(TxOpResult::ObjectStoreCreated),
             TxOp::DeleteObjectStore { store_id } => self
-                .delete_object_store(store_id)
+                .delete_object_store(store_id, is_blob_active, deferred_gc)
                 .map(|()| TxOpResult::Unit),
             TxOp::RenameObjectStore { store_id, new_name } => self
                 .rename_object_store(store_id, new_name)
@@ -413,17 +807,22 @@ impl DatabaseStore {
             } => self
                 .rename_index(store_id, index_id, new_name)
                 .map(|()| TxOpResult::Unit),
-            TxOp::Put { store_id, record } => self.put(store_id, record).map(TxOpResult::Key),
-            TxOp::Delete { store_id, range } => {
-                self.delete(store_id, range).map(|()| TxOpResult::Unit)
-            }
-            TxOp::Clear { store_id } => self.clear(store_id).map(|()| TxOpResult::Unit),
+            TxOp::Put { store_id, record } => self
+                .put(store_id, record, is_blob_active, deferred_gc)
+                .map(TxOpResult::Key),
+            TxOp::Delete { store_id, range } => self
+                .delete(store_id, range, is_blob_active, deferred_gc)
+                .map(|()| TxOpResult::Unit),
+            TxOp::Clear { store_id } => self
+                .clear(store_id, is_blob_active, deferred_gc)
+                .map(|()| TxOpResult::Unit),
             TxOp::Get { source, range } => {
                 if self.source_needs_key_injection(source) {
-                    self.get_all_records(source, &range, Some(1))
+                    self.get_all_records(instance_id, source, &range, Some(1))
                         .map(|mut records| TxOpResult::OptionalRecord(records.pop()))
                 } else {
-                    self.get(source, &range).map(TxOpResult::OptionalValue)
+                    self.get(instance_id, source, &range)
+                        .map(TxOpResult::OptionalValue)
                 }
             }
             TxOp::GetKey { source, range } => {
@@ -435,10 +834,11 @@ impl DatabaseStore {
                 count,
             } => {
                 if self.source_needs_key_injection(source) {
-                    self.get_all_records(source, &range, count)
+                    self.get_all_records(instance_id, source, &range, count)
                         .map(TxOpResult::Records)
                 } else {
-                    self.get_all(source, &range, count).map(TxOpResult::Values)
+                    self.get_all(instance_id, source, &range, count)
+                        .map(TxOpResult::Values)
                 }
             }
             TxOp::GetAllKeys {
@@ -449,9 +849,9 @@ impl DatabaseStore {
                 .get_all_keys(source, &range, count)
                 .map(TxOpResult::Keys),
             TxOp::Count { source, range } => self.count(source, &range).map(TxOpResult::Count),
-            TxOp::ScanStoreRecords { store_id } => {
-                self.scan_store_records(store_id).map(TxOpResult::Records)
-            }
+            TxOp::ScanStoreRecords { store_id } => self
+                .scan_store_records(instance_id, store_id)
+                .map(TxOpResult::Records),
             TxOp::OpenCursor {
                 cursor_id,
                 source,
@@ -459,44 +859,62 @@ impl DatabaseStore {
                 direction,
                 key_only,
             } => self
-                .open_cursor(cursors, cursor_id, source, range, direction, key_only)
+                .open_cursor(
+                    instance_id,
+                    cursors,
+                    cursor_id,
+                    source,
+                    range,
+                    direction,
+                    key_only,
+                )
                 .map(TxOpResult::Cursor),
             TxOp::CursorAdvance { cursor_id, count } => self
-                .cursor_advance(cursors, cursor_id, count)
+                .cursor_advance(instance_id, cursors, cursor_id, count)
                 .map(TxOpResult::Cursor),
             TxOp::CursorContinue {
                 cursor_id,
                 key,
                 primary_key,
             } => self
-                .cursor_continue(cursors, cursor_id, key, primary_key)
+                .cursor_continue(instance_id, cursors, cursor_id, key, primary_key)
                 .map(TxOpResult::Cursor),
             TxOp::CursorUpdate {
                 cursor_id,
                 value,
+                blobs,
                 index_keys,
             } => self
-                .cursor_update(cursors, cursor_id, value, index_keys)
+                .cursor_update(
+                    cursors,
+                    cursor_id,
+                    value,
+                    blobs,
+                    index_keys,
+                    is_blob_active,
+                    deferred_gc,
+                )
                 .map(TxOpResult::Key),
             TxOp::CursorDelete { cursor_id } => self
-                .cursor_delete(cursors, cursor_id)
+                .cursor_delete(cursors, cursor_id, is_blob_active, deferred_gc)
                 .map(|()| TxOpResult::Unit),
         }
     }
 
     fn reload_metadata(&mut self) -> Result<(), StoreError> {
-        let (version_i64, next_store_id, next_index_id): (i64, i64, i64) = self
-            .db
-            .connection()
-            .query_row(
-                "SELECT version, next_store_id, next_index_id FROM db_meta WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(map_sqlite_err)?;
+        let (version_i64, next_store_id, next_index_id, next_blob_number): (i64, i64, i64, i64) =
+            self.db
+                .connection()
+                .query_row(
+                    "SELECT version, next_store_id, next_index_id, next_blob_number
+                     FROM db_meta WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(map_sqlite_err)?;
         let version = u64::try_from(version_i64)
             .map_err(|_| StoreError::Corrupt("negative IndexedDB version in db_meta".to_owned()))?;
-        if next_store_id < 1 || next_index_id < 1 {
+        if next_store_id < 1 || next_index_id < 1 || next_blob_number < 1 {
             return Err(StoreError::Corrupt(
                 "non-positive id counter in db_meta".to_owned(),
             ));
@@ -595,6 +1013,10 @@ impl DatabaseStore {
         self.working_version = version;
         self.next_store_id = next_store_id;
         self.next_index_id = next_index_id;
+        // Never move `next_blob_number` backward across a write rollback so a
+        // subsequent transaction cannot alias a blob number already handed out
+        // from an uncommitted read inside the aborted transaction.
+        self.next_blob_number = self.next_blob_number.max(next_blob_number);
         self.stores = stores;
         Ok(())
     }
@@ -691,11 +1113,24 @@ impl DatabaseStore {
         })
     }
 
-    fn delete_object_store(&mut self, store_id: i64) -> Result<(), StoreError> {
+    fn delete_object_store(
+        &mut self,
+        store_id: i64,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
+    ) -> Result<(), StoreError> {
         if !self.stores.contains_key(&store_id) {
             return Err(IdbError::NotFound.into());
         }
-        self.with_savepoint(|conn| {
+        let local_deferred = self.with_savepoint(|conn| {
+            let removed = collect_store_blob_numbers(conn, store_id)?;
+            conn.execute(
+                "DELETE FROM record_blobs WHERE store_id = ?1",
+                params![store_id],
+            )
+            .map_err(map_sqlite_err)?;
+            let mut deferred = Vec::new();
+            delete_or_defer_blobs(conn, &removed, is_blob_active, &mut deferred)?;
             conn.execute(
                 "DELETE FROM index_entries WHERE store_id = ?1",
                 params![store_id],
@@ -707,8 +1142,9 @@ impl DatabaseStore {
                 .map_err(map_sqlite_err)?;
             conn.execute("DELETE FROM object_stores WHERE id = ?1", params![store_id])
                 .map_err(map_sqlite_err)?;
-            Ok(())
+            Ok(deferred)
         })?;
+        deferred_gc.extend(local_deferred);
         self.stores.remove(&store_id);
         Ok(())
     }
@@ -898,10 +1334,14 @@ impl DatabaseStore {
         Ok(())
     }
 
-    fn put(&mut self, store_id: i64, record: RecordInput) -> Result<EncodedIdbKey, StoreError> {
-        if record.value.len() > MAX_IPC_PAYLOAD_BYTES {
-            return Err(IdbError::PayloadTooLarge.into());
-        }
+    fn put(
+        &mut self,
+        store_id: i64,
+        record: RecordInput,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
+    ) -> Result<EncodedIdbKey, StoreError> {
+        validate_blob_inputs(record.value.len(), &record.blobs)?;
         let Some(store) = self.stores.get(&store_id) else {
             return Err(IdbError::NotFound.into());
         };
@@ -964,9 +1404,12 @@ impl DatabaseStore {
         let has_indexes = !store.indexes.is_empty();
         let pk_bytes = primary_key.as_bytes();
         let value_bytes = record.value.as_slice();
+        let blobs = record.blobs.as_slice();
         let no_overwrite = record.no_overwrite;
+        let initial_next_blob_number = self.next_blob_number;
 
-        self.with_savepoint(|conn| {
+        let (updated_next_blob_number, local_deferred) = self.with_savepoint(|conn| {
+            let mut deferred = Vec::new();
             if let Some(new_next_key) = next_key_update {
                 conn.execute(
                     "UPDATE object_stores SET next_key = ?1 WHERE id = ?2",
@@ -987,6 +1430,12 @@ impl DatabaseStore {
             let row_id = match existing_row_id {
                 Some(_) if no_overwrite => return Err(IdbError::Constraint.into()),
                 Some(row_id) => {
+                    let removed = collect_record_blob_numbers(conn, row_id)?;
+                    let mut del_rb = conn
+                        .prepare_cached("DELETE FROM record_blobs WHERE record_row_id = ?1")
+                        .map_err(map_sqlite_err)?;
+                    del_rb.execute(params![row_id]).map_err(map_sqlite_err)?;
+                    delete_or_defer_blobs(conn, &removed, is_blob_active, &mut deferred)?;
                     if has_indexes {
                         let mut del_stmt = conn
                             .prepare_cached("DELETE FROM index_entries WHERE record_row_id = ?1")
@@ -1014,6 +1463,9 @@ impl DatabaseStore {
                 }
             };
 
+            let updated_next =
+                write_record_blobs(conn, store_id, row_id, blobs, initial_next_blob_number)?;
+
             if !grouped_indexes.is_empty() {
                 let mut ins_idx = conn
                     .prepare_cached(
@@ -1037,9 +1489,11 @@ impl DatabaseStore {
                     }
                 }
             }
-            Ok(())
+            Ok((updated_next, deferred))
         })?;
 
+        self.next_blob_number = self.next_blob_number.max(updated_next_blob_number);
+        deferred_gc.extend(local_deferred);
         if let Some(new_next_key) = next_key_update
             && let Some(store) = self.stores.get_mut(&store_id)
         {
@@ -1048,7 +1502,13 @@ impl DatabaseStore {
         Ok(primary_key)
     }
 
-    fn delete(&mut self, store_id: i64, range: IdbKeyRange) -> Result<(), StoreError> {
+    fn delete(
+        &mut self,
+        store_id: i64,
+        range: IdbKeyRange,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
+    ) -> Result<(), StoreError> {
         range.validate().map_err(|_| IdbError::Data)?;
         let Some(store) = self.stores.get(&store_id) else {
             return Err(IdbError::NotFound.into());
@@ -1058,7 +1518,33 @@ impl DatabaseStore {
         let mut bind = vec![SqlValue::Integer(store_id)];
         append_range_predicates("key", &range, &mut where_sql, &mut bind);
 
-        self.with_savepoint(|conn| {
+        let local_deferred = self.with_savepoint(|conn| {
+            let select_blobs_sql = format!(
+                "SELECT blob_number FROM record_blobs
+                 WHERE record_row_id IN (SELECT row_id FROM records WHERE {where_sql})
+                   AND blob_number IS NOT NULL"
+            );
+            let removed = {
+                let mut stmt = conn.prepare(&select_blobs_sql).map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(bind.iter().cloned()), |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(map_sqlite_err)?;
+                let mut nums = Vec::new();
+                for row in rows {
+                    nums.push(row.map_err(map_sqlite_err)?);
+                }
+                nums
+            };
+            let del_rb_sql = format!(
+                "DELETE FROM record_blobs
+                 WHERE record_row_id IN (SELECT row_id FROM records WHERE {where_sql})"
+            );
+            conn.execute(&del_rb_sql, params_from_iter(bind.iter().cloned()))
+                .map_err(map_sqlite_err)?;
+            let mut deferred = Vec::new();
+            delete_or_defer_blobs(conn, &removed, is_blob_active, &mut deferred)?;
             if has_indexes {
                 let idx_sql = format!(
                     "DELETE FROM index_entries
@@ -1070,16 +1556,31 @@ impl DatabaseStore {
             let rec_sql = format!("DELETE FROM records WHERE {where_sql}");
             conn.execute(&rec_sql, params_from_iter(bind.iter().cloned()))
                 .map_err(map_sqlite_err)?;
-            Ok(())
-        })
+            Ok(deferred)
+        })?;
+        deferred_gc.extend(local_deferred);
+        Ok(())
     }
 
-    fn clear(&mut self, store_id: i64) -> Result<(), StoreError> {
+    fn clear(
+        &mut self,
+        store_id: i64,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
+    ) -> Result<(), StoreError> {
         let Some(store) = self.stores.get(&store_id) else {
             return Err(IdbError::NotFound.into());
         };
         let has_indexes = !store.indexes.is_empty();
-        self.with_savepoint(|conn| {
+        let local_deferred = self.with_savepoint(|conn| {
+            let removed = collect_store_blob_numbers(conn, store_id)?;
+            conn.execute(
+                "DELETE FROM record_blobs WHERE store_id = ?1",
+                params![store_id],
+            )
+            .map_err(map_sqlite_err)?;
+            let mut deferred = Vec::new();
+            delete_or_defer_blobs(conn, &removed, is_blob_active, &mut deferred)?;
             if has_indexes {
                 conn.execute(
                     "DELETE FROM index_entries WHERE store_id = ?1",
@@ -1089,16 +1590,19 @@ impl DatabaseStore {
             }
             conn.execute("DELETE FROM records WHERE store_id = ?1", params![store_id])
                 .map_err(map_sqlite_err)?;
-            Ok(())
-        })
+            Ok(deferred)
+        })?;
+        deferred_gc.extend(local_deferred);
+        Ok(())
     }
 
     fn get(
         &mut self,
+        instance_id: DbInstanceId,
         source: QuerySource,
         range: &IdbKeyRange,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut values = self.get_all(source, range, Some(1))?;
+    ) -> Result<Option<StoredValue>, StoreError> {
+        let mut values = self.get_all(instance_id, source, range, Some(1))?;
         Ok(values.pop())
     }
 
@@ -1113,10 +1617,11 @@ impl DatabaseStore {
 
     fn get_all(
         &mut self,
+        instance_id: DbInstanceId,
         source: QuerySource,
         range: &IdbKeyRange,
         count: Option<u32>,
-    ) -> Result<Vec<Vec<u8>>, StoreError> {
+    ) -> Result<Vec<StoredValue>, StoreError> {
         range.validate().map_err(|_| IdbError::Data)?;
         self.ensure_source_exists(source)?;
         let limit = count.filter(|&c| c > 0).map(i64::from);
@@ -1127,7 +1632,7 @@ impl DatabaseStore {
                 let mut where_sql = String::from("store_id = ?1");
                 append_range_predicates("key", range, &mut where_sql, &mut bind);
                 let mut query =
-                    format!("SELECT value FROM records WHERE {where_sql} ORDER BY key ASC");
+                    format!("SELECT row_id, value FROM records WHERE {where_sql} ORDER BY key ASC");
                 append_limit(limit, &mut query, &mut bind);
                 query
             }
@@ -1136,7 +1641,7 @@ impl DatabaseStore {
                 let mut where_sql = String::from("e.index_id = ?1");
                 append_range_predicates("e.index_key", range, &mut where_sql, &mut bind);
                 let mut query = format!(
-                    "SELECT r.value FROM index_entries e
+                    "SELECT r.row_id, r.value FROM index_entries e
                      JOIN records r ON r.row_id = e.record_row_id
                      WHERE {where_sql}
                      ORDER BY e.index_key ASC, e.primary_key ASC"
@@ -1145,27 +1650,45 @@ impl DatabaseStore {
                 query
             }
         };
-        let mut stmt = self.db.connection().prepare(&sql).map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(bind), |row| row.get::<_, Vec<u8>>(0))
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
+        let conn = self.db.connection();
+        let mut raw_rows = Vec::new();
         let mut total_bytes: usize = 0;
-        for row in rows {
-            let value = row.map_err(map_sqlite_err)?;
+        {
+            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (row_id, value) = row.map_err(map_sqlite_err)?;
+                total_bytes = total_bytes
+                    .checked_add(value.len())
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                    return Err(IdbError::PayloadTooLarge.into());
+                }
+                raw_rows.push((row_id, value));
+            }
+        }
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (row_id, value) in raw_rows {
+            let blobs = load_record_blobs(conn, instance_id, row_id)?;
+            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
             total_bytes = total_bytes
-                .checked_add(value.len())
+                .checked_add(meta_bytes)
                 .ok_or(IdbError::PayloadTooLarge)?;
             if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                 return Err(IdbError::PayloadTooLarge.into());
             }
-            out.push(value);
+            out.push(StoredValue { value, blobs });
         }
         Ok(out)
     }
 
     fn get_all_records(
         &mut self,
+        instance_id: DbInstanceId,
         source: QuerySource,
         range: &IdbKeyRange,
         count: Option<u32>,
@@ -1179,8 +1702,9 @@ impl DatabaseStore {
                 bind.push(SqlValue::Integer(store_id));
                 let mut where_sql = String::from("store_id = ?1");
                 append_range_predicates("key", range, &mut where_sql, &mut bind);
-                let mut query =
-                    format!("SELECT key, value FROM records WHERE {where_sql} ORDER BY key ASC");
+                let mut query = format!(
+                    "SELECT row_id, key, value FROM records WHERE {where_sql} ORDER BY key ASC"
+                );
                 append_limit(limit, &mut query, &mut bind);
                 query
             }
@@ -1189,7 +1713,7 @@ impl DatabaseStore {
                 let mut where_sql = String::from("e.index_id = ?1");
                 append_range_predicates("e.index_key", range, &mut where_sql, &mut bind);
                 let mut query = format!(
-                    "SELECT r.key, r.value FROM index_entries e
+                    "SELECT r.row_id, r.key, r.value FROM index_entries e
                      JOIN records r ON r.row_id = e.record_row_id
                      WHERE {where_sql}
                      ORDER BY e.index_key ASC, e.primary_key ASC"
@@ -1198,30 +1722,46 @@ impl DatabaseStore {
                 query
             }
         };
-        let mut stmt = self.db.connection().prepare(&sql).map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(bind), |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
+        let conn = self.db.connection();
+        let mut raw_rows = Vec::new();
         let mut total_bytes: usize = 0;
-        for row in rows {
-            let (raw_key, value) = row.map_err(map_sqlite_err)?;
-            let entry_bytes = raw_key
-                .len()
-                .checked_add(value.len())
-                .ok_or(IdbError::PayloadTooLarge)?;
+        {
+            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (row_id, raw_key, value) = row.map_err(map_sqlite_err)?;
+                let entry_bytes = raw_key
+                    .len()
+                    .checked_add(value.len())
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                total_bytes = total_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                    return Err(IdbError::PayloadTooLarge.into());
+                }
+                raw_rows.push((row_id, decode_stored_key(raw_key)?, value));
+            }
+        }
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (row_id, key, value) in raw_rows {
+            let blobs = load_record_blobs(conn, instance_id, row_id)?;
+            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
             total_bytes = total_bytes
-                .checked_add(entry_bytes)
+                .checked_add(meta_bytes)
                 .ok_or(IdbError::PayloadTooLarge)?;
             if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                 return Err(IdbError::PayloadTooLarge.into());
             }
-            out.push(RecordEntry {
-                key: decode_stored_key(raw_key)?,
-                value,
-            });
+            out.push(RecordEntry { key, value, blobs });
         }
         Ok(out)
     }
@@ -1305,44 +1845,69 @@ impl DatabaseStore {
             .map_err(|_| StoreError::Corrupt("negative COUNT(*) from SQLite".to_owned()))
     }
 
-    fn scan_store_records(&mut self, store_id: i64) -> Result<Vec<RecordEntry>, StoreError> {
+    fn scan_store_records(
+        &mut self,
+        instance_id: DbInstanceId,
+        store_id: i64,
+    ) -> Result<Vec<RecordEntry>, StoreError> {
         if !self.stores.contains_key(&store_id) {
             return Err(IdbError::NotFound.into());
         }
-        let mut stmt = self
-            .db
-            .connection()
-            .prepare_cached("SELECT key, value FROM records WHERE store_id = ?1 ORDER BY key ASC")
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map(params![store_id], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
+        let conn = self.db.connection();
+        let mut raw_rows = Vec::new();
         let mut total_bytes: usize = 0;
-        for row in rows {
-            let (raw_key, value) = row.map_err(map_sqlite_err)?;
-            let entry_bytes = raw_key
-                .len()
-                .checked_add(value.len())
-                .ok_or(IdbError::PayloadTooLarge)?;
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT row_id, key, value FROM records WHERE store_id = ?1 ORDER BY key ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![store_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (row_id, raw_key, value) = row.map_err(map_sqlite_err)?;
+                let entry_bytes = raw_key
+                    .len()
+                    .checked_add(value.len())
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                total_bytes = total_bytes
+                    .checked_add(entry_bytes)
+                    .ok_or(IdbError::PayloadTooLarge)?;
+                if total_bytes > MAX_IPC_PAYLOAD_BYTES {
+                    return Err(IdbError::PayloadTooLarge.into());
+                }
+                raw_rows.push((row_id, decode_stored_key(raw_key)?, value));
+            }
+        }
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (row_id, key, value) in raw_rows {
+            let blobs = load_record_blobs(conn, instance_id, row_id)?;
+            let meta_bytes = blobs_metadata_bytes(&blobs).ok_or(IdbError::PayloadTooLarge)?;
             total_bytes = total_bytes
-                .checked_add(entry_bytes)
+                .checked_add(meta_bytes)
                 .ok_or(IdbError::PayloadTooLarge)?;
             if total_bytes > MAX_IPC_PAYLOAD_BYTES {
                 return Err(IdbError::PayloadTooLarge.into());
             }
-            out.push(RecordEntry {
-                key: decode_stored_key(raw_key)?,
-                value,
-            });
+            out.push(RecordEntry { key, value, blobs });
         }
         Ok(out)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors OpenCursor fields plus the owning DbInstanceId"
+    )]
     fn open_cursor(
         &mut self,
+        instance_id: DbInstanceId,
         cursors: &mut HashMap<CursorId, CursorState>,
         cursor_id: CursorId,
         source: QuerySource,
@@ -1367,7 +1932,7 @@ impl DatabaseStore {
             object_store_position: None,
             exhausted: false,
         };
-        let entry = self.iterate_cursor(&mut state, None, None, 1)?;
+        let entry = self.iterate_cursor(instance_id, &mut state, None, None, 1)?;
         if entry.is_some() {
             cursors.insert(cursor_id, state);
         }
@@ -1376,6 +1941,7 @@ impl DatabaseStore {
 
     fn cursor_advance(
         &mut self,
+        instance_id: DbInstanceId,
         cursors: &mut HashMap<CursorId, CursorState>,
         cursor_id: CursorId,
         count: u32,
@@ -1390,7 +1956,7 @@ impl DatabaseStore {
             return Err(IdbError::InvalidState.into());
         }
         self.ensure_source_exists(state.source)?;
-        let entry = self.iterate_cursor(&mut state, None, None, count)?;
+        let entry = self.iterate_cursor(instance_id, &mut state, None, None, count)?;
         if entry.is_some() {
             cursors.insert(cursor_id, state);
         } else {
@@ -1401,6 +1967,7 @@ impl DatabaseStore {
 
     fn cursor_continue(
         &mut self,
+        instance_id: DbInstanceId,
         cursors: &mut HashMap<CursorId, CursorState>,
         cursor_id: CursorId,
         key: Option<EncodedIdbKey>,
@@ -1432,7 +1999,13 @@ impl DatabaseStore {
         }
         self.ensure_source_exists(state.source)?;
         validate_cursor_target(&state, key.as_ref(), primary_key.as_ref())?;
-        let entry = self.iterate_cursor(&mut state, key.as_ref(), primary_key.as_ref(), 1)?;
+        let entry = self.iterate_cursor(
+            instance_id,
+            &mut state,
+            key.as_ref(),
+            primary_key.as_ref(),
+            1,
+        )?;
         if entry.is_some() {
             cursors.insert(cursor_id, state);
         } else {
@@ -1441,12 +2014,19 @@ impl DatabaseStore {
         Ok(entry)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards CursorUpdate fields and active-blob GC hook to put()"
+    )]
     fn cursor_update(
         &mut self,
         cursors: &HashMap<CursorId, CursorState>,
         cursor_id: CursorId,
         value: Vec<u8>,
+        blobs: Vec<BlobInput>,
         index_keys: Vec<IndexKeys>,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
     ) -> Result<EncodedIdbKey, StoreError> {
         let (store_id, source, primary_key) = positioned_value_cursor(cursors, cursor_id)?;
         self.ensure_source_exists(source)?;
@@ -1462,9 +2042,12 @@ impl DatabaseStore {
             RecordInput {
                 key: Some(primary_key),
                 value,
+                blobs,
                 index_keys: wire_index_keys,
                 no_overwrite: false,
             },
+            is_blob_active,
+            deferred_gc,
         )
     }
 
@@ -1472,14 +2055,22 @@ impl DatabaseStore {
         &mut self,
         cursors: &HashMap<CursorId, CursorState>,
         cursor_id: CursorId,
+        is_blob_active: &dyn Fn(i64) -> bool,
+        deferred_gc: &mut Vec<i64>,
     ) -> Result<(), StoreError> {
         let (store_id, source, primary_key) = positioned_value_cursor(cursors, cursor_id)?;
         self.ensure_source_exists(source)?;
-        self.delete(store_id, IdbKeyRange::only(primary_key))
+        self.delete(
+            store_id,
+            IdbKeyRange::only(primary_key),
+            is_blob_active,
+            deferred_gc,
+        )
     }
 
     fn iterate_cursor(
         &mut self,
+        instance_id: DbInstanceId,
         state: &mut CursorState,
         target_key: Option<&EncodedIdbKey>,
         target_primary_key: Option<&EncodedIdbKey>,
@@ -1518,7 +2109,7 @@ impl DatabaseStore {
                     )
                 } else {
                     format!(
-                        "SELECT key, value FROM records WHERE {where_sql}
+                        "SELECT row_id, key, value FROM records WHERE {where_sql}
                          ORDER BY key {order} LIMIT 1 OFFSET ?{off_idx}"
                     )
                 };
@@ -1533,11 +2124,15 @@ impl DatabaseStore {
                     self.db
                         .connection()
                         .query_row(&sql, params_from_iter(bind), |row| {
-                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, Vec<u8>>(2)?,
+                            ))
                         })
                         .optional()
                         .map_err(map_sqlite_err)?
-                        .map(|(k, v)| (k.clone(), k, Some(v)))
+                        .map(|(row_id, k, v)| (k.clone(), k, Some((row_id, v))))
                 }
             }
             QuerySource::Index { store_id, index_id } => {
@@ -1606,13 +2201,15 @@ impl DatabaseStore {
                             .db
                             .connection()
                             .prepare_cached(
-                                "SELECT value FROM records WHERE store_id = ?1 AND key = ?2",
+                                "SELECT row_id, value FROM records WHERE store_id = ?1 AND key = ?2",
                             )
                             .map_err(map_sqlite_err)?;
-                        let value: Vec<u8> = val_stmt
-                            .query_row(params![store_id, pk.as_slice()], |row| row.get(0))
+                        let (row_id, value): (i64, Vec<u8>) = val_stmt
+                            .query_row(params![store_id, pk.as_slice()], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })
                             .map_err(map_sqlite_err)?;
-                        Some((idx_key, pk, Some(value)))
+                        Some((idx_key, pk, Some((row_id, value))))
                     }
                 }
             }
@@ -1625,7 +2222,14 @@ impl DatabaseStore {
                 state.object_store_position = None;
                 Ok(None)
             }
-            Some((raw_key, raw_pk, value)) => {
+            Some((raw_key, raw_pk, row_and_value)) => {
+                let (value, blobs) = match row_and_value {
+                    Some((row_id, value)) => {
+                        let blobs = load_record_blobs(self.db.connection(), instance_id, row_id)?;
+                        (Some(value), blobs)
+                    }
+                    None => (None, Vec::new()),
+                };
                 let key = decode_stored_key(raw_key)?;
                 let primary_key = decode_stored_key(raw_pk)?;
                 state.position = Some(key.clone());
@@ -1634,6 +2238,7 @@ impl DatabaseStore {
                     key,
                     primary_key,
                     value,
+                    blobs,
                 }))
             }
         }

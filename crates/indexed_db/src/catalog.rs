@@ -18,6 +18,7 @@ use crate::store::{DB_SCHEMA_VERSION, read_readonly_header};
 const CATALOG_NAME: &str = "Catalog";
 const DB_FILE_PREFIX: &str = "db-";
 const DB_FILE_SUFFIX: &str = ".sqlite";
+const DELETED_MARKER: &str = ".deleted-";
 
 const CATALOG_MIGRATIONS: &[&str] = &["CREATE TABLE databases (
         storage_key TEXT NOT NULL,
@@ -49,6 +50,63 @@ pub(crate) fn filename_for(storage_key: &str, encoded_name: &[u8]) -> String {
     }
     out.push_str(DB_FILE_SUFFIX);
     out
+}
+
+/// Builds the retired filename `db-<sha256>.deleted-<gen>.sqlite` used when
+/// deleting a file-backed database that still serves active blob leases.
+pub(crate) fn retired_filename_for(filename: &str, generation: u64) -> String {
+    let stem = filename.strip_suffix(DB_FILE_SUFFIX).unwrap_or(filename);
+    format!("{stem}{DELETED_MARKER}{generation}{DB_FILE_SUFFIX}")
+}
+
+/// Removes leftover `db-*.deleted-*.sqlite*` files left behind in `dir` after
+/// an unclean shutdown.
+pub(crate) fn sweep_retired_files(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(dir = %dir.display(), %err, "failed to scan IndexedDB directory for retired files");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !is_retired_artifact(name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %err, "failed to remove retired IndexedDB artifact");
+        }
+    }
+}
+
+fn is_retired_artifact(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(DB_FILE_PREFIX) else {
+        return false;
+    };
+    let Some((_, after)) = rest.split_once(DELETED_MARKER) else {
+        return false;
+    };
+    after.contains(DB_FILE_SUFFIX)
+}
+
+/// Removes a database file's rollback journal if present, ignoring `NotFound`.
+pub(crate) fn remove_journal_file(dir: &Path, filename: &str) {
+    let mut journal = dir.join(filename).into_os_string();
+    journal.push("-journal");
+    let path = PathBuf::from(journal);
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %err, "failed to remove IndexedDB rollback journal");
+    }
 }
 
 /// Removes a per-database SQLite file and its rollback journal if present.
@@ -240,7 +298,10 @@ impl Catalog {
             let Some(file_name) = file_name_os.to_str() else {
                 continue;
             };
-            if !file_name.starts_with(DB_FILE_PREFIX) || !file_name.ends_with(DB_FILE_SUFFIX) {
+            if !file_name.starts_with(DB_FILE_PREFIX)
+                || !file_name.ends_with(DB_FILE_SUFFIX)
+                || file_name.contains(DELETED_MARKER)
+            {
                 continue;
             }
             let path = entry.path();

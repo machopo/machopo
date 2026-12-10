@@ -1,7 +1,7 @@
 # RFC 0188：`Blob`/`File` structured clone 與 IndexedDB schema v2 Blob 儲存／GC
 
 - 開始日期：2026-12-10
-- 狀態：🚧 進行中（第 2 段，branch `0188`）
+- 狀態：🚧 進行中（第 3 段，branch `0188`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -63,7 +63,7 @@
   - `SharedWorker` 的 `port.postMessage` 自動沿用跨行程 `MessagePort` 管線。
   - 若 renderer 跨行程送出 `blobs.len() > MAX_BLOB_ITEMS` 或 inline 總 bytes 超過 `MAX_INLINE_BLOB_UPLOAD_BYTES`：`postMessage`／`MessagePort` 沿用 `port_bridge::to_protocol` 既有慣例降級為 `messageerror`；`Data` 長度與 `size` 不符、非零 `offset + len > size` 或非法／無權限 `WireBlobId` 於 Browser 側判 `BadMessageReason::InvalidBlobRequest`；單筆 `> 64 KiB` 升格進 `blobs.register_bytes` 若觸發 `256 MiB` 分區預算，降為 0-byte `Broken`（讀取回 `NotReadableError` 而不殺合法 renderer）。
 
-### 3. 第 3 段：`blob_storage` `BlobChunkReader` 與 `indexed_db` schema v2 核心
+### 3. 第 3 段：`blob_storage` `BlobChunkReader` 與 `indexed_db` schema v2 核心（決定 `3-1A`）
 
 - **依賴調整**：根 [Cargo.toml](../../Cargo.toml) 將 `rusqlite` 由 `features = ["bundled"]` 改為 `features = ["bundled", "blob"]`（零新增外部 crate）。
 - **`blob_storage` 擴充**：[crates/blob_storage/src/lib.rs](../../crates/blob_storage/src/lib.rs) 與 [crates/blob_storage/src/stream.rs](../../crates/blob_storage/src/stream.rs) 新增：
@@ -145,6 +145,7 @@
 4. **`0-4A`（遠端 `Blob` 寫入排程與空間回收）**：`IndexedDbHost` 增設 per-transaction FIFO pre-fetch 閘門，純 inline 且前方無 staging op 直接通過零額外 hop，含 `Remote` `BlobLease` 者於共用 Tokio runtime 非同步讀成 `Bytes`（單筆上限沿用 `MAX_IPC_PAYLOAD_BYTES = 64 MiB`）再原序寫入 SQLite，避免自複製同庫 `Blob` 自我死鎖；active lease GC 採 `DELETE ... WHERE NOT EXISTS`（無 lease 即時隨 `SAVEPOINT idb_op` 刪，有 lease 延後至 `tx == None` 刪除 + 開庫清掃孤兒列 + `deleteDatabase` 退休改名 `db-<sha256>.deleted-<gen>.sqlite`），並以 `router → blobs.state` 單向鎖序閉合斷線 `export_to_renderer` 競態；SQLite 維持預設 `auto_vacuum = NONE`。不選 `0-4B`（跨 async `zeroblob` 串流寫入與 `INCREMENTAL` 增加複雜度）與 `0-4C`（此刻啟用 `INCREMENTAL` 造成 v1/v2 縮檔不一致）。
 5. **`0-5A`（分階段切法）**：分 4 段落地（第 1 段同行程 clone + `detail` + 本機 `history.state`；第 2 段跨行程訊息／`SharedWorker`／`history.state`；第 3 段 `BlobItem::Reader` + `indexed_db` schema v2／active lease GC 核心；第 4 段 `IndexedDbHost` 串接、DOM key path／backfill、WPT 納管與文件收尾），不選 `0-5B`（合併第 3、4 段導致單段過重）。
 6. **`2-1A`（跨執行緒 `ResolvedBlob` 保存、IO→UI 交接與斷線匯出閘門）**：於 `crates/browser` 定義輕量 `ResolvedBlobs(Arc<[ResolvedBlob]>)`（以 `BlobLease::id()` 實作 `PartialEq`/`Eq`），[port_router.rs](../../crates/browser/src/port_router.rs) 的 `Queued` 與 `Action::Message` 直接附掛 `Option<ResolvedBlobs>`（不耦合 `BlobStorageContext`），由 `IoThreadHost`／`PortRouting` 在進出邊界（含 `PortReleaseDone` 退回的 `pending`）做 resolve／export 並於 `StoragePartition::close()` 補上 `ports.clear()`；`TransferableMessage` 與 `DidCommitSameDocumentNavigation` 沿用 `PostData::resolved_token` 慣例附掛 `resolved_blobs_token: Option<u64>`（renderer 自填 `Some(_)` 判 `BadMessageReason::InvalidBlobRequest`），經 `StoragePartition::resolved_blobs()` 交接至 `WebContents` 與 `FrameNavigationEntry::state_blobs`；同時於 `StoragePartition` 加入單一共用 `live_renderers: RwLock<HashSet<RendererId>>` 閘門（嚴格鎖序 `live_renderers → blobs.state`），供 `WebContents`、`PortRouting` 與第 4 段 `IndexedDbHost` 共用 `export_blobs_and_send` 防止斷線後重建 `renderers[rid]` 洩漏 grant。不選 `2-1B`（直接將 `BlobStorageContext` 注入 `PortRouter`／`NavigationController` 並改寫 `ContentsEvent` 與 `shell` 轉發層）。
+7. **`3-1A`（`indexed_db` 與 `blob_storage` 的依賴邊界與活躍 Blob 讀取介面）**：維持 `crates/indexed_db` 不依賴 `blob_storage` 與 `tokio`（與 `blob_storage` 保持同層平級，`IndexedDbEngine` 維持純同步決定性狀態機）；讀出紀錄夾帶純資料 `StoredBlobRef { instance_id, blob_number: Option<i64>, size, content_type, file }`（`size == 0` 為 `None`；非 `None` 時由 engine 遞增 `active_blobs[instance_id][blob_number]`），並於 `IndexedDbEngine`／`IndexedDbContext` 提供 `read_blob_chunk(instance_id, blob_number, expected_size, offset, max_len) -> Result<Vec<u8>, BlobError>`（直接複用 `protocol::blob::BlobError`）與 `release_blob(instance_id, blob_number)`；第 4 段再由 [crates/browser/src/indexed_db.rs](../../crates/browser/src/indexed_db.rs) 以薄層 RAII `IdbBlobReader` 實作 `blob_storage::BlobChunkReader` 並於 `Drop` 送出 `release_blob`。同時於 `IndexedDbEngine` 依 `DbInstanceId` 維護單調遞增的 `high_water_blob_number` 防止未提交讀出後 abort／`SAVEPOINT` 回滾造成 `blob_number` aliasing。不選 `3-1B`（讓 `indexed_db` 直接依賴 `blob_storage` 並將 `Engine`／`Context` 事件型別拆分為二或泛型化）。
 
 ## 待決定
 

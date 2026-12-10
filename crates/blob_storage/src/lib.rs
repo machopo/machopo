@@ -78,6 +78,17 @@ pub struct RendererId(pub u64);
 /// active blob reader guard).
 pub type BlobExternalLease = Arc<dyn Any + Send + Sync>;
 
+/// Random-access synchronous byte reader backing [`BlobItem::Reader`].
+///
+/// Invoked on `BlobStorageContext`'s blocking pool under the file-read
+/// concurrency semaphore. Returning `Ok(0)`, a count exceeding `dst.len()`, or
+/// `Err(_)` before the requested byte range finishes terminates the stream
+/// short of `expected_len`.
+pub trait BlobChunkReader: Send + Sync {
+    /// Reads at least one byte starting at `offset` into `dst`.
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, BlobError>;
+}
+
 /// One immutable segment inside a flattened browser blob entry.
 #[derive(Clone)]
 pub enum BlobItem {
@@ -92,6 +103,14 @@ pub enum BlobItem {
         expected_file_size: Option<u64>,
         lease: Option<BlobExternalLease>,
     },
+    /// Slice of an immutable browser-managed random-access stream (such as an
+    /// IndexedDB SQLite blob row read via incremental `sqlite3_blob_read`).
+    Reader {
+        reader: Arc<dyn BlobChunkReader>,
+        offset: u64,
+        len: u64,
+        lease: Option<BlobExternalLease>,
+    },
 }
 
 impl BlobItem {
@@ -99,7 +118,7 @@ impl BlobItem {
     pub fn len(&self) -> u64 {
         match self {
             Self::Bytes(data) => u64::try_from(data.len()).unwrap_or(u64::MAX),
-            Self::File { len, .. } => *len,
+            Self::File { len, .. } | Self::Reader { len, .. } => *len,
         }
     }
 
@@ -128,6 +147,17 @@ impl fmt::Debug for BlobItem {
                 .field("offset", offset)
                 .field("len", len)
                 .field("expected_file_size", expected_file_size)
+                .field("has_lease", &lease.is_some())
+                .finish(),
+            Self::Reader {
+                reader: _,
+                offset,
+                len,
+                lease,
+            } => f
+                .debug_struct("BlobItem::Reader")
+                .field("offset", offset)
+                .field("len", len)
                 .field("has_lease", &lease.is_some())
                 .finish(),
         }
@@ -533,9 +563,31 @@ impl BlobStorageContext {
         }])
     }
 
+    /// Registers an immutable random-access reader slice (with optional
+    /// external RAII lease) for browser-internal use. Does not charge the
+    /// in-memory byte budget.
+    ///
+    /// Pass external resource release guards through `lease` rather than
+    /// `reader`'s `Drop` impl so [`Self::closed_by`] strictly observes every
+    /// lease drop even if an unpolled read task is aborted during shutdown.
+    pub fn register_reader(
+        &self,
+        reader: Arc<dyn BlobChunkReader>,
+        offset: u64,
+        len: u64,
+        lease: Option<BlobExternalLease>,
+    ) -> Result<BlobLease, BlobError> {
+        self.register_items(vec![BlobItem::Reader {
+            reader,
+            offset,
+            len,
+            lease,
+        }])
+    }
+
     /// Registers an already-flat list of browser-internal [`BlobItem`]s.
     ///
-    /// Zero-length items are discarded so unused buffers or external file
+    /// Zero-length items are discarded so unused buffers, readers, or external
     /// leases are released immediately outside the registry lock.
     pub fn register_items(&self, items: Vec<BlobItem>) -> Result<BlobLease, BlobError> {
         let mut kept = Vec::with_capacity(items.len());
@@ -545,19 +597,18 @@ impl BlobStorageContext {
         for item in items {
             let item_len = item.len();
             if item_len == 0 {
-                if let BlobItem::File {
-                    offset, len, lease, ..
-                } = item
+                if let BlobItem::File { offset, len, .. } | BlobItem::Reader { offset, len, .. } =
+                    &item
+                    && offset.checked_add(*len).is_none()
                 {
-                    if offset.checked_add(len).is_none() {
-                        drop(lease);
-                        return Err(BlobError::SizeOverflow);
-                    }
-                    discarded.push(lease);
+                    drop(item);
+                    drop(discarded);
+                    return Err(BlobError::SizeOverflow);
                 }
+                discarded.push(item);
                 continue;
             }
-            if let BlobItem::File { offset, len, .. } = &item
+            if let BlobItem::File { offset, len, .. } | BlobItem::Reader { offset, len, .. } = &item
                 && offset.checked_add(*len).is_none()
             {
                 return Err(BlobError::SizeOverflow);
@@ -1042,7 +1093,7 @@ impl BlobStorageContext {
         // Clearing cloned leases here outside the lock ensures an unpolled,
         // aborted task future cannot keep a lease alive past `ActiveTaskGuard`.
         for item in &mut sliced {
-            if let BlobItem::File { lease, .. } = item {
+            if let BlobItem::File { lease, .. } | BlobItem::Reader { lease, .. } = item {
                 *lease = None;
             }
         }

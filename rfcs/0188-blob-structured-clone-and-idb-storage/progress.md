@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 段：同行程 structured clone、`PerformanceEntry.detail` 與本機 `history.state` | 完成 | 2026-12-10 |
 | 第 2 段：跨行程 `window.postMessage`／`MessagePort`／`SharedWorker` 與 `history.state` | 完成 | 2026-12-10 |
-| 第 3 段：`blob_storage` `BlobItem::Reader` 與 `indexed_db` schema v2／active lease GC 核心 | 待辦 | — |
+| 第 3 段：`blob_storage` `BlobItem::Reader` 與 `indexed_db` schema v2／active lease GC 核心 | 完成 | 2026-12-10 |
 | 第 4 段：`IndexedDbHost` 串接、DOM key path／backfill、WPT 納管與文件定稿 | 待辦 | — |
 
 ## 驗收
@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 同行程 clone | `dom::StoredSerializedValue`、`serialize.rs` `BLOB_INDEX_TAG = b'b'` 與 `Vec<dom::BlobData>` 側表（`[b, b]` 身分保留、`File`/`Blob` 還原、transfer list 仍丟 `DataCloneError`），涵蓋 `structuredClone`、同行程 `postMessage`／`MessagePort`、`DedicatedWorker`、`PerformanceEntry.detail` 與本機 `history.state` | `dom_js --test it blobs::`（7 通過，含 `structured_clone_messaging_performance_detail_and_history_state_preserve_blobs_and_files` 與 `cross_process_blob_message_locks_until_wire_support_exists`）、相關 5 組 `dom_js --test it`（68 通過）、`mutate-stage1.toml`（6/6 抓到）與 18 份 WPT 回歸（1,064 expected、2 skipped、0 unexpected；清掉 156 項 `UNEXPECTED-PASS` 與 2 份 `UNEXPECTED-OK`） |
 | 跨行程與歷史 | `protocol::blob::{BlobDataWire, WireFileInfo, SerializedBlob}`、送端保活 `RemoteBlob`、收端即時領養 `WireBlobId::Host`（含關閉 port 釋放 grant 與 `PortReleaseDone` 雙向 guard）、Browser `ResolvedBlob`（`<= 64 KiB` inline、`> 64 KiB` 進 `BlobStorageContext`）、`LiveRendererGate`、`IoThreadHost`／`PortRouter` 與 `FrameNavigationEntry` | `protocol --lib blob::`（3/3）、`dom_js --test it blobs::`（7/7）、`renderer --lib port_bridge::`（13/13）、`browser --lib` 新增 4 項（4/4）、`shell --test it blob_registry::`（5/5，含跨行程 `window.postMessage`／`MessagePort`／`SharedWorker`／`history.state`）、`mutate-stage2.toml`（13/13 抓到）與定向 79 份 WPT（收斂 `shared.html.ini` 22 項 `UNEXPECTED-PASS` 後複跑 153/153 expected、0 unexpected） |
-| SQLite v2 與 GC | `rusqlite` `"blob"` feature、`blob_storage` `BlobItem::Reader`、IndexedDB `DB_SCHEMA_VERSION = 2`（`next_blob_number`、`blobs`、`record_blobs`、`Catalog` `1..=2`、磁碟與 `:memory:` 同路徑）、`active_blobs` 延遲 `DELETE ... WHERE NOT EXISTS`、開庫孤兒清掃、`deleteDatabase` 退休檔與 LRU 驅逐後惰性重開 | 待第 3 段 |
+| SQLite v2 與 GC | `rusqlite` `"blob"` feature、`blob_storage` `BlobItem::Reader`、IndexedDB `DB_SCHEMA_VERSION = 2`（`next_blob_number`、`blobs`、`record_blobs`、`Catalog` `1..=2`、磁碟與 `:memory:` 同路徑）、`active_blobs` 延遲 `DELETE ... WHERE NOT EXISTS`、`high_water_blob_number` 防 rollback aliasing、開庫孤兒清掃、`deleteDatabase` 退休檔與 LRU 驅逐後惰性重開 | `blob_storage --test it`（9/9，0.04s）、`indexed_db --test it`（17/17，0.13s，覆蓋 v1 catalog 重建與遷移、磁碟／`:memory:` `SAVEPOINT`／abort／`high_water`／延遲 GC、孤兒清掃、退休改名與啟動清掃、LRU 惰性重開與 `expected_size` 驗證及 `IndexedDbContext` 串流讀塊）與 `mutate-stage3.toml`（16/16 抓到） |
 | IDB 串接與 WPT | `IndexedDbHost` per-transaction FIFO pre-fetch 閘門（防自複製死鎖）、`router → blobs.state` 斷線競態閉合、DOM key path `Blob.{size,type}`／`File.{name,lastModified}`、`versionchange` index backfill、跨重啟／刪庫續讀端對端測試、既有 `.ini` 收斂與上游 `IndexedDB/` blob／file WPT 納管 | 待第 4 段 |
 
 ## 做過的檢查
@@ -65,3 +65,34 @@
     - 以 `MACHOPO_UPDATE_EXPECTATIONS=1 --no-build` 移除 `tests/wpt/metadata/workers/semantics/structured-clone/shared.html.ini` 共 22 項新通過子測項（刪減 66 行，LF、無 `if os ==` 殘留），複跑 `workers/semantics/structured-clone/shared.html --no-build`：**153/153 expected（142/152 subtests passed、0 unexpected、OK）**。
   - 靜態與格式檢查：`cargo fmt --check` 通過；`cargo clippy --workspace --all-targets -- -D warnings` 通過（0 warnings，13.89s）；`scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 604 份文件）通過；所有變更檔皆為 LF。
   - 全 workspace 測試：`cargo test --workspace --no-fail-fast` 涵蓋 **67 suites、6,888 通過、0 失敗、2 略過**（一次通過，編譯 3m19s、總耗時 6m58s）。
+- 2026-12-10（Windows 11，Rust `1.99.0`，branch `0188`，基準 `042aad3c`）：第 3 段依決定 `0-3C1`、`0-4A` 與 `3-1A` 完成 `blob_storage` `BlobItem::Reader` 與 `indexed_db` schema v2／active lease GC 核心（13 個已追蹤檔異動 + 新增 `mutate-stage3.toml`；純 safe Rust、零新增 `unsafe`、零新增外部 crate、僅根 `Cargo.toml` 為既有 `rusqlite` 開啟 `"blob"` feature 且 `Cargo.lock` 零變動、`indexed_db` 不依賴 `blob_storage`／`tokio`）：
+  - `Cargo.toml`：`rusqlite` 改為 `features = ["bundled", "blob"]`。
+  - `blob_storage`（`crates/blob_storage/src/{lib,stream}.rs`）：新增 `pub trait BlobChunkReader: Send + Sync`、`BlobItem::Reader { reader, offset, len, lease }` 與 `BlobStorageContext::register_reader(...)`（不計入 `partition_memory_budget_bytes`；委派 `register_items` 統一檢查 `offset + len` 溢位並於鎖外釋放 0-byte 項目；`start_read` 清除 `sliced` 內重複 clone 之 `lease`）；`stream::slice_items` 支援位移裁剪與 composite 展平；`stream::pump_items_inner` 沿用 `file_semaphore`、`read_chunk_bytes` 與 `spawn_blocking`（`drop(bg_reader)` 後才回傳 `(out, bg_guard)`），遇 `Err`、`Ok(0)` 提前 EOF 或 `filled > to_read` 立即提前結束串流。
+  - `indexed_db`（`crates/indexed_db/src/{lib,catalog,store,engine,context}.rs`）：
+    - `lib.rs` 新增 `DbInstanceId`、`BlobInput`、`StoredBlobRef`、`StoredValue` 與 `TxOpResult::for_each_blob`；`RecordInput`／`TxOp::CursorUpdate` 增掛 `blobs: Vec<BlobInput>`，`RecordEntry`／`CursorEntry` 增掛 `blobs: Vec<StoredBlobRef>`，`TxOpResult::{OptionalValue, Values}` 改載 `StoredValue`。
+    - `catalog.rs` 新增 `retired_filename_for`、`sweep_retired_files` 與 `remove_journal_file`，並於 `rebuild_from_dir` 跳過 `.deleted-` 檔案且放寬為讀取 `1..=DB_SCHEMA_VERSION`。
+    - `store.rs` 升版 `DB_SCHEMA_VERSION = 2`（遷移加入 `db_meta.next_blob_number`、`blobs`、`record_blobs`、`record_blobs_by_store`、`record_blobs_by_blob`）；`validate_blob_inputs` 強制 `value.len() + sum(blob.data.len()) <= MAX_IPC_PAYLOAD_BYTES` 與 `blobs.len() <= MAX_BLOB_ITEMS`；`size == 0` 存 `blob_number = NULL` 不占 `blobs` 列；`put` 覆寫、`delete`、`clear`、`delete_object_store`（含 `cursor_update`／`cursor_delete`）於 `SAVEPOINT idb_op` 內對非活躍列即刪、對活躍列送入 `deferred_gc`；全部讀取路徑（`get`、`get_all`、`get_all_records`、`scan_store_records`、object store 與 index cursor）回填 `blobs` metadata（`slot_index` 連貫性與 `size == 0` nullability 驗證）；新增 `open_retired_readonly` 與短生命期唯讀 `read_sqlite_blob_chunk`（`MAIN_DB` + `blob_open(..., true)` 並驗證 `blob.len() == expected_size`）；`reload_metadata` 以 `.max(next_blob_number)` 維持記憶體單調水位。
+    - `engine.rs` 與 `context.rs`：啟動時呼叫 `sweep_retired_files`；維護 `blob_instances`（`active`、`pending_gc`、`high_water_blob_number`）與 `evicted_live_instances`；於所有交易結束轉入 `ActiveTx::None` 與 `release_blob` 時排空 unpinned `pending_gc` 執行 `DELETE ... WHERE NOT EXISTS`；首次開庫（`active` 為空）執行 `sweep_orphan_blobs`，活躍重開跳過清掃並套用 `high_water_blob_number`（若檔案遭 `.corrupt` 置換為 version 0 則作廢舊 `DbInstanceId`）；`deleteDatabase` 遇已提交活躍 lease 時關閉 SQLite handle（磁碟改名為 `db-<sha256>.deleted-<gen>.sqlite`，`:memory:` 將 `Box<DatabaseStore>` 移入 `Retired`），待最終 lease 釋放時移除；LRU 驅逐後 `read_blob_chunk` 與 `release_blob` 皆依檔案存在性惰性重開不造空檔；`IndexedDbContext` 暴露 `read_blob_chunk` 與 `release_blob` 指令往返。
+  - `browser`（`crates/browser/src/indexed_db.rs`）：配合 `indexed_db` 新型別暫以 `blobs: Vec::new()` 與 `.value` 轉接（第 4 段再接上 `IdbBlobReader` 與 pre-fetch 閘門）。
+  - 定向整合測試：`cargo test -p blob_storage --test it` **9/9**（0.04s，含新增 `reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by` 與 10 次 `close()`/`closed_by()` 壓力迴圈）；`cargo test -p indexed_db --test it` **17/17**（0.13s，含新增 `schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records`、`schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory` 與 `schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen`）。
+  - 突變測試（`python scripts/test.py mutate rfcs/0188-blob-structured-clone-and-idb-storage/mutate-stage3.toml --keep-going`，初跑 15/16 抓到，唯一漏網之 `blob_storage_register_reader_skips_overflow` 屬 `register_items` 重複檢查造成的等價突變；移除 `register_reader` 重複前置檢查並改對準 `register_items` 的 `blob_storage_register_items_reader_skips_overflow` 後單獨重跑通過）：**16/16 全數抓到**（原檔已全數還原，`target/mutate/originals` 已不存在）：
+    - `blob_storage_register_items_reader_skips_overflow`（重跑 3s）
+    - `blob_storage_slice_reader_ignores_skip`（3s）
+    - `blob_storage_read_reader_chunk_allows_eof`（4s）
+    - `blob_storage_read_reader_chunk_allows_overshoot`（2s）
+    - `indexed_db_readonly_header_rejects_v1`（4s）
+    - `indexed_db_validate_blob_inputs_skips_value_cap`（4s）
+    - `indexed_db_validate_blob_inputs_ignores_blob_len`（4s）
+    - `indexed_db_read_blob_skips_expected_size`（4s）
+    - `indexed_db_read_blob_skips_offset_check`（4s）
+    - `indexed_db_write_allocates_row_for_empty_blob`（4s）
+    - `indexed_db_delete_or_defer_ignores_active`（4s）
+    - `indexed_db_reload_metadata_rewinds_next_blob_number`（4s）
+    - `indexed_db_startup_skips_retired_sweep`（7s）
+    - `indexed_db_ensure_store_sweeps_when_active`（6s）
+    - `indexed_db_ensure_store_skips_orphan_sweep`（4s）
+    - `indexed_db_destroy_ignores_committed_active`（4s）
+  - 暫存檔 `rfcs/0188-blob-structured-clone-and-idb-storage/mutate-stage3.toml` 留存至第 4 段整份 RFC 收尾時一併刪除。
+  - 靜態與格式檢查：`cargo fmt --check` 通過；`cargo clippy --workspace --all-targets -- -D warnings` 通過（0 warnings，27.54s）；`scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 604 份文件）通過；所有變更檔皆為 LF。
+  - 全 workspace 測試：`cargo test --workspace --no-fail-fast` 涵蓋 67 suites（編譯 59.94s、總耗時 4m44s；初跑 6,891 通過、1 失敗、2 略過；1 筆失敗為 `shell --test it` 於 974 項平行負載下與本段無關之既有時序雜訊 `automation_pipe::the_profiler_samples_the_pages_script` `[20518, 5659]`，單獨執行 `target\debug\deps\it-0c8685b1cbc4b236.exe automation_pipe::the_profiler_samples_the_pages_script --exact` 於 `3.71s` 通過）。合計覆蓋 **67 suites、6,892 通過、0 失敗、2 略過**。
+  - 本段未更動 DOM／renderer／對外協定行為，未重跑 WPT（留待第 4 段接通後一併收斂與納管）。

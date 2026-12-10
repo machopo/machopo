@@ -966,3 +966,193 @@ fn graceful_shutdown_close_and_dropped_runtime_never_panic() {
         assert!(drop_sig.is_dropped());
     }
 }
+
+struct SliceReader {
+    data: Vec<u8>,
+    fail_after: Option<usize>,
+    eof_after: Option<usize>,
+    overshoot: bool,
+}
+
+impl blob_storage::BlobChunkReader for SliceReader {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, BlobError> {
+        let start = usize::try_from(offset).map_err(|_| BlobError::OutOfRange)?;
+        if let Some(limit) = self.fail_after
+            && start >= limit
+        {
+            return Err(BlobError::NotReadable);
+        }
+        if let Some(limit) = self.eof_after
+            && start >= limit
+        {
+            return Ok(0);
+        }
+        if self.overshoot {
+            return Ok(dst.len().saturating_add(1));
+        }
+        let Some(rest) = self.data.get(start..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(dst.len());
+        dst[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by() {
+    let rt = TestRuntime::start();
+    let config = BlobStorageConfig {
+        pipe_capacity_bytes: 8,
+        read_chunk_bytes: 4,
+        ..Default::default()
+    };
+    let ctx = BlobStorageContext::with_config(rt.handle(), config);
+
+    let reader = Arc::new(SliceReader {
+        data: b"0123456789abcdefghijklmno".to_vec(),
+        fail_after: None,
+        eof_after: None,
+        overshoot: false,
+    });
+
+    // Overflowing offset + len is rejected with SizeOverflow.
+    assert_eq!(
+        ctx.register_reader(Arc::clone(&reader) as _, u64::MAX, 1, None)
+            .unwrap_err(),
+        BlobError::SizeOverflow
+    );
+
+    // Zero-length reader drops its external lease immediately outside the lock.
+    let (zero_sig, zero_lease) = DropSignal::new(None);
+    let empty = ctx
+        .register_reader(Arc::clone(&reader) as _, 3, 0, Some(zero_lease))
+        .expect("register zero-length reader");
+    assert!(zero_sig.is_dropped());
+    assert_eq!(empty.len(), 0);
+    drop(empty);
+
+    // Non-empty offset slice streams across multiple 4-byte chunks without charging memory budget.
+    let (sig, ext_lease) = DropSignal::new(None);
+    let lease = ctx
+        .register_reader(Arc::clone(&reader) as _, 3, 18, Some(ext_lease))
+        .expect("register reader slice");
+    assert_eq!(ctx.total_memory_bytes(), 0);
+    assert_eq!(
+        drain_stream(ctx.read_range(&lease, 0, 18).expect("full read")),
+        Ok(b"3456789abcdefghijk".to_vec())
+    );
+    assert_eq!(
+        drain_stream(ctx.read_range(&lease, 5, 6).expect("sub-range read")),
+        Ok(b"89abcd".to_vec())
+    );
+
+    // Composite registration flattens inline bytes with slices of the exported reader blob.
+    let r1 = RendererId(1);
+    let host_id = ctx.export_to_renderer(r1, &lease).expect("export");
+    ctx.register_from_renderer(
+        r1,
+        1,
+        vec![
+            BlobPartWire::Data(BigBuffer::from(b"[".to_vec())),
+            BlobPartWire::Blob {
+                id: host_id,
+                offset: 1,
+                len: 4,
+            },
+            BlobPartWire::Data(BigBuffer::from(b"-".to_vec())),
+            BlobPartWire::Blob {
+                id: host_id,
+                offset: 14,
+                len: 4,
+            },
+            BlobPartWire::Data(BigBuffer::from(b"]".to_vec())),
+        ],
+    )
+    .expect("register composite");
+    assert_eq!(ctx.total_memory_bytes(), 3);
+    assert_eq!(
+        drain_stream(
+            ctx.read_range_for_renderer(r1, WireBlobId::Client(1), 0, 11)
+                .expect("read composite")
+        ),
+        Ok(b"[4567-hijk]".to_vec())
+    );
+    assert!(!sig.is_dropped());
+    ctx.forget_renderer(r1);
+    drop(lease);
+    assert!(sig.is_dropped());
+
+    // Error, premature EOF (`Ok(0)`), and oversized return (`n > dst.len()`) abort short.
+    for (name, bad_reader, expected_partial) in [
+        (
+            "error",
+            SliceReader {
+                data: b"abcdefghijkl".to_vec(),
+                fail_after: Some(4),
+                eof_after: None,
+                overshoot: false,
+            },
+            b"abcd".as_slice(),
+        ),
+        (
+            "eof",
+            SliceReader {
+                data: b"abcdefghijkl".to_vec(),
+                fail_after: None,
+                eof_after: Some(4),
+                overshoot: false,
+            },
+            b"abcd".as_slice(),
+        ),
+        (
+            "overshoot",
+            SliceReader {
+                data: b"abcdefghijkl".to_vec(),
+                fail_after: None,
+                eof_after: None,
+                overshoot: true,
+            },
+            b"".as_slice(),
+        ),
+    ] {
+        let bad = ctx
+            .register_reader(Arc::new(bad_reader), 0, 12, None)
+            .expect("register bad reader");
+        assert_eq!(
+            drain_stream(ctx.read_range(&bad, 0, 12).expect("start bad read")),
+            Err(expected_partial.to_vec()),
+            "case {name} must terminate short"
+        );
+    }
+
+    // `close()` aborts a stalled reader stream and drops `ext_lease` strictly before `closed_by`.
+    for _ in 0..10 {
+        let shutdown_ctx = BlobStorageContext::with_config(
+            rt.handle(),
+            BlobStorageConfig {
+                pipe_capacity_bytes: 4,
+                read_chunk_bytes: 4,
+                ..Default::default()
+            },
+        );
+        let (close_sig, close_lease) = DropSignal::new(None);
+        let big_reader = Arc::new(SliceReader {
+            data: vec![b'R'; 64],
+            fail_after: None,
+            eof_after: None,
+            overshoot: false,
+        });
+        let held = shutdown_ctx
+            .register_reader(big_reader, 0, 64, Some(close_lease))
+            .expect("register stalled reader");
+        let _stalled = shutdown_ctx
+            .read_range(&held, 0, 64)
+            .expect("start stalled reader");
+        drop(held);
+        shutdown_ctx.close();
+        assert!(shutdown_ctx.closed_by(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(shutdown_ctx.active_read_count(), 0);
+        assert!(close_sig.is_dropped());
+    }
+}

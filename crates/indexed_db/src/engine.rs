@@ -6,14 +6,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 
+use protocol::blob::BlobError;
 use protocol::indexed_db::{IdbDatabaseInfo, IdbString, IdbTransactionMode, MAX_DB_VERSION};
 use site::StorageKey;
 
-use crate::catalog::{Catalog, filename_for, remove_db_files};
-use crate::store::{CursorState, DatabaseStore, OpenStoreError, StoreError};
+use crate::catalog::{
+    Catalog, filename_for, remove_db_files, remove_journal_file, retired_filename_for,
+    sweep_retired_files,
+};
+use crate::store::{
+    CursorState, DatabaseStore, OpenStoreError, StoreError, open_retired_readonly,
+    read_sqlite_blob_chunk,
+};
 use crate::{
-    ClientId, ConnectionId, CursorId, IdbError, IdbEvent, QuerySource, RequestId, TargetedEvent,
-    TransactionId, TxOp,
+    ClientId, ConnectionId, CursorId, DbInstanceId, IdbError, IdbEvent, QuerySource, RequestId,
+    TargetedEvent, TransactionId, TxOp, TxOpResult,
 };
 
 // High bit separates engine-allocated `versionchange` transaction ids from
@@ -93,7 +100,74 @@ enum ActiveTx {
     Write(Box<TxState>),
 }
 
+#[derive(Default)]
+struct InstanceBlobState {
+    active: HashMap<i64, usize>,
+    pending_gc: BTreeSet<i64>,
+    high_water_blob_number: i64,
+}
+
+enum RetiredStore {
+    InMemory(Box<DatabaseStore>),
+    File(sql::rusqlite::Connection),
+}
+
+enum InstanceLocation {
+    Live {
+        db_key: DbKey,
+        name: IdbString,
+        filename: String,
+    },
+    Retired {
+        filename: Option<String>,
+        store: Option<RetiredStore>,
+    },
+}
+
+struct BlobInstance {
+    state: InstanceBlobState,
+    location: InstanceLocation,
+}
+
+fn record_op_blobs(
+    blob_instances: &mut HashMap<DbInstanceId, BlobInstance>,
+    instance_id: DbInstanceId,
+    db_info: (&DbKey, &IdbString, &str),
+    next_blob_number: i64,
+    deferred_gc: Vec<i64>,
+    result: &TxOpResult,
+) {
+    let (db_key, name, filename) = db_info;
+    let mut emitted_blobs = Vec::new();
+    result.for_each_blob(|entry| {
+        if let Some(num) = entry.blob_number {
+            emitted_blobs.push(num);
+        }
+    });
+    if deferred_gc.is_empty() && emitted_blobs.is_empty() && next_blob_number <= 1 {
+        return;
+    }
+    let instance = blob_instances
+        .entry(instance_id)
+        .or_insert_with(|| BlobInstance {
+            state: InstanceBlobState::default(),
+            location: InstanceLocation::Live {
+                db_key: db_key.clone(),
+                name: name.clone(),
+                filename: filename.to_owned(),
+            },
+        });
+    instance.state.high_water_blob_number =
+        instance.state.high_water_blob_number.max(next_blob_number);
+    instance.state.pending_gc.extend(deferred_gc);
+    for num in emitted_blobs {
+        let count = instance.state.active.entry(num).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+}
+
 struct DbSlot {
+    instance_id: DbInstanceId,
     name: IdbString,
     filename: String,
     store: Option<DatabaseStore>,
@@ -106,8 +180,9 @@ struct DbSlot {
 }
 
 impl DbSlot {
-    fn new(name: IdbString, filename: String, last_used: u64) -> Self {
+    fn new(instance_id: DbInstanceId, name: IdbString, filename: String, last_used: u64) -> Self {
         Self {
+            instance_id,
             name,
             filename,
             store: None,
@@ -140,14 +215,22 @@ pub struct IndexedDbEngine {
     tx_index: HashMap<TransactionId, (ClientId, DbKey)>,
     next_conn_id: u64,
     next_upgrade_tx_id: u64,
+    next_instance_id: u64,
+    next_retired_gen: u64,
+    blob_instances: HashMap<DbInstanceId, BlobInstance>,
+    evicted_live_instances: HashMap<DbKey, DbInstanceId>,
     lru_tick: u64,
 }
 
 impl IndexedDbEngine {
     /// Creates an engine backed by SQLite files under `dir`, or dedicated
-    /// in-memory databases when `dir` is `None`.
+    /// in-memory databases when `dir` is `None`. Removes leftover retired
+    /// `db-*.deleted-*.sqlite*` files left behind in `dir` at startup.
     #[must_use]
     pub fn new(dir: Option<PathBuf>, max_idle_dbs: usize) -> Self {
+        if let Some(dir) = dir.as_deref() {
+            sweep_retired_files(dir);
+        }
         Self {
             dir,
             max_idle_dbs,
@@ -157,6 +240,10 @@ impl IndexedDbEngine {
             tx_index: HashMap::new(),
             next_conn_id: 1,
             next_upgrade_tx_id: UPGRADE_TX_ID_BASE.saturating_add(1),
+            next_instance_id: 1,
+            next_retired_gen: 1,
+            blob_instances: HashMap::new(),
+            evicted_live_instances: HashMap::new(),
             lru_tick: 0,
         }
     }
@@ -168,6 +255,211 @@ impl IndexedDbEngine {
             .values()
             .filter(|slot| slot.store.is_some())
             .count()
+    }
+
+    /// Returns the total active blob lease reference count held across all live
+    /// and retired database instances.
+    #[must_use]
+    pub fn active_blob_lease_count(&self) -> usize {
+        self.blob_instances
+            .values()
+            .flat_map(|inst| inst.state.active.values().copied())
+            .fold(0_usize, usize::saturating_add)
+    }
+
+    /// Returns the number of deleted databases retained solely to serve still
+    /// active blob leases.
+    #[must_use]
+    pub fn retired_db_count(&self) -> usize {
+        self.blob_instances
+            .values()
+            .filter(|inst| matches!(inst.location, InstanceLocation::Retired { .. }))
+            .count()
+    }
+
+    /// Reads up to `max_len` bytes at `offset` from an active blob lease belonging
+    /// to `instance_id`, lazily reopening evicted or retired disk-backed SQLite
+    /// databases without creating empty placeholder files.
+    pub fn read_blob_chunk(
+        &mut self,
+        instance_id: DbInstanceId,
+        blob_number: i64,
+        expected_size: u64,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, BlobError> {
+        let is_live_ref = self
+            .blob_instances
+            .get(&instance_id)
+            .is_some_and(|inst| inst.state.active.get(&blob_number).copied().unwrap_or(0) > 0);
+        if !is_live_ref {
+            return Err(BlobError::NotReadable);
+        }
+        let live_coords = match self.blob_instances.get_mut(&instance_id) {
+            Some(BlobInstance {
+                location: InstanceLocation::Retired { filename, store },
+                ..
+            }) => {
+                if store.is_none() {
+                    let (Some(dir), Some(fname)) = (self.dir.as_deref(), filename.as_deref())
+                    else {
+                        return Err(BlobError::NotReadable);
+                    };
+                    let conn = open_retired_readonly(&dir.join(fname))?;
+                    *store = Some(RetiredStore::File(conn));
+                }
+                return match store.as_mut() {
+                    Some(RetiredStore::InMemory(db_store)) => {
+                        db_store.read_blob_chunk(blob_number, expected_size, offset, max_len)
+                    }
+                    Some(RetiredStore::File(conn)) => {
+                        read_sqlite_blob_chunk(conn, blob_number, expected_size, offset, max_len)
+                    }
+                    None => Err(BlobError::NotReadable),
+                };
+            }
+            Some(BlobInstance {
+                state,
+                location:
+                    InstanceLocation::Live {
+                        db_key,
+                        name,
+                        filename,
+                    },
+            }) => (
+                db_key.clone(),
+                name.clone(),
+                filename.clone(),
+                state.high_water_blob_number,
+            ),
+            None => return Err(BlobError::NotReadable),
+        };
+        let (db_key, name, filename, high_water) = live_coords;
+        if let Some(slot) = self.dbs.get_mut(&db_key)
+            && slot.instance_id == instance_id
+            && let Some(store) = slot.store.as_mut()
+        {
+            return store.read_blob_chunk(blob_number, expected_size, offset, max_len);
+        }
+        let Some(dir) = self.dir.clone() else {
+            return Err(BlobError::NotReadable);
+        };
+        if !dir.join(&filename).is_file() {
+            return Err(BlobError::NotReadable);
+        }
+        let mut store = DatabaseStore::open(Some(&dir), &filename, &db_key.storage_key, &name)
+            .map_err(|_| BlobError::NotReadable)?;
+        if store.committed_version() == 0 {
+            // Backing file was replaced as `.corrupt` after eviction; drop the
+            // retired instance entry so stale handles stay unreadable.
+            drop(store);
+            self.blob_instances.remove(&instance_id);
+            self.evicted_live_instances.remove(&db_key);
+            return Err(BlobError::NotReadable);
+        }
+        store.raise_next_blob_number(high_water);
+        if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
+            inst.state.high_water_blob_number = inst
+                .state
+                .high_water_blob_number
+                .max(store.next_blob_number());
+        }
+        let result = store.read_blob_chunk(blob_number, expected_size, offset, max_len);
+        if self.max_idle_dbs > 0 {
+            let tick = self.bump_tick();
+            if let Some(slot) = self.dbs.get_mut(&db_key) {
+                if slot.instance_id == instance_id && slot.store.is_none() {
+                    slot.store = Some(store);
+                    slot.last_used = tick;
+                }
+            } else {
+                self.evicted_live_instances.remove(&db_key);
+                let mut slot = DbSlot::new(instance_id, name, filename, tick);
+                slot.store = Some(store);
+                self.dbs.insert(db_key, slot);
+            }
+            self.evict_idle_file_dbs();
+        }
+        result
+    }
+
+    /// Releases one active reference for `(instance_id, blob_number)`. When the
+    /// final reference drops, deletes any unlinked row once no transaction is
+    /// active on that database (or unlinks the retired database file once its
+    /// last active blob lease ends).
+    pub fn release_blob(&mut self, instance_id: DbInstanceId, blob_number: i64) {
+        let Some(inst) = self.blob_instances.get_mut(&instance_id) else {
+            return;
+        };
+        let Some(count) = inst.state.active.get_mut(&blob_number) else {
+            return;
+        };
+        if *count > 1 {
+            *count = count.saturating_sub(1);
+            return;
+        }
+        inst.state.active.remove(&blob_number);
+        let all_released = inst.state.active.is_empty();
+        let has_pending = !inst.state.pending_gc.is_empty();
+        let high_water = inst.state.high_water_blob_number;
+        match &mut inst.location {
+            InstanceLocation::Retired { filename, store } => {
+                if all_released {
+                    let fname = filename.take();
+                    let opened = store.take();
+                    // Close the SQLite handle strictly before removing the file on Windows.
+                    drop(opened);
+                    self.blob_instances.remove(&instance_id);
+                    if let (Some(dir), Some(fname)) = (self.dir.as_deref(), fname.as_deref()) {
+                        let _ = remove_db_files(dir, fname);
+                    }
+                }
+            }
+            InstanceLocation::Live {
+                db_key,
+                name,
+                filename,
+            } => {
+                let db_key = db_key.clone();
+                let name = name.clone();
+                let filename = filename.clone();
+                if self.dbs.contains_key(&db_key) {
+                    let _ = self.try_flush_pending_gc(&db_key);
+                    return;
+                }
+                if has_pending
+                    && let Some(dir) = self.dir.as_deref()
+                    && dir.join(&filename).is_file()
+                    && let Ok(mut store) =
+                        DatabaseStore::open(Some(dir), &filename, &db_key.storage_key, &name)
+                {
+                    if store.committed_version() == 0 {
+                        drop(store);
+                        self.blob_instances.remove(&instance_id);
+                        self.evicted_live_instances.remove(&db_key);
+                        return;
+                    }
+                    store.raise_next_blob_number(high_water);
+                    let ready = self.collect_ready_gc(instance_id);
+                    if store.delete_unreferenced_blobs(&ready).is_ok()
+                        && let Some(inst) = self.blob_instances.get_mut(&instance_id)
+                    {
+                        for num in ready {
+                            inst.state.pending_gc.remove(&num);
+                        }
+                    }
+                }
+                if all_released
+                    && self
+                        .blob_instances
+                        .get(&instance_id)
+                        .is_none_or(|inst| inst.state.pending_gc.is_empty())
+                {
+                    self.blob_instances.remove(&instance_id);
+                    self.evicted_live_instances.remove(&db_key);
+                }
+            }
+        }
     }
 
     pub fn databases(
@@ -260,12 +552,7 @@ impl IndexedDbEngine {
         }
         let db_key = make_db_key(sk, &name);
         let tick = self.bump_tick();
-        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
-        let slot = self
-            .dbs
-            .entry(db_key.clone())
-            .or_insert_with(|| DbSlot::new(name.clone(), filename, tick));
-        slot.last_used = tick;
+        let slot = self.ensure_slot(&db_key, &name, tick);
         slot.connection_queue.push_back(ConnRequest {
             client,
             request_id,
@@ -327,12 +614,7 @@ impl IndexedDbEngine {
             }
         }
         let tick = self.bump_tick();
-        let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
-        let slot = self
-            .dbs
-            .entry(db_key.clone())
-            .or_insert_with(|| DbSlot::new(name.clone(), filename, tick));
-        slot.last_used = tick;
+        let slot = self.ensure_slot(&db_key, &name, tick);
         slot.connection_queue.push_back(ConnRequest {
             client,
             request_id,
@@ -584,6 +866,7 @@ impl IndexedDbEngine {
 
         let backfill_reply = if let Some(slot) = self.dbs.get_mut(&db_key)
             && let DbSlot {
+                instance_id,
                 store: Some(store),
                 active_tx: ActiveTx::Write(tx),
                 ..
@@ -594,7 +877,13 @@ impl IndexedDbEngine {
             && tx.awaiting_backfill == Some(*store_id)
         {
             tx.awaiting_backfill = None;
-            match store.execute_op(op, &mut tx.cursors) {
+            let mut deferred = Vec::new();
+            let active_map = self
+                .blob_instances
+                .get(instance_id)
+                .map(|inst| &inst.state.active);
+            let is_active = |num: i64| active_map.is_some_and(|map| map.contains_key(&num));
+            match store.execute_op(*instance_id, op, &mut tx.cursors, &is_active, &mut deferred) {
                 Ok(_) => BackfillReply::Populated,
                 Err(StoreError::Idb(err)) => BackfillReply::Abort(err),
                 Err(StoreError::Corrupt(msg)) => BackfillReply::Corrupt(msg),
@@ -794,10 +1083,12 @@ impl IndexedDbEngine {
                     }
                 }
             }
+            scratch.clear();
             if drop_new_db_file {
                 let _ = self.destroy_db_backing(&db_key);
+            } else if let Err(msg) = self.try_flush_pending_gc(&db_key) {
+                self.handle_runtime_corruption(&db_key, msg, &mut scratch);
             }
-            scratch.clear();
             self.pump_db(&db_key, &mut scratch);
             for event in scratch.drain(..) {
                 if event.client != client {
@@ -967,6 +1258,9 @@ impl IndexedDbEngine {
 
         if let Some(slot) = self.dbs.get_mut(db_key) {
             let DbSlot {
+                instance_id,
+                name,
+                filename,
                 store: Some(store),
                 active_tx: ActiveTx::ReadOnly(map),
                 ..
@@ -974,6 +1268,7 @@ impl IndexedDbEngine {
             else {
                 return false;
             };
+            let instance_id = *instance_id;
             let ids: Vec<u64> = map.keys().copied().collect();
             for tx_id_raw in ids {
                 let Some(tx) = map.get_mut(&tx_id_raw) else {
@@ -996,19 +1291,44 @@ impl IndexedDbEngine {
                 }
                 while let Some(queued) = tx.queued_ops.pop_front() {
                     progressed = true;
-                    match authorize_op(tx.mode, &tx.scope, &queued.op)
+                    let mut deferred_gc = Vec::new();
+                    let exec_res = authorize_op(tx.mode, &tx.scope, &queued.op)
                         .map_err(StoreError::Idb)
-                        .and_then(|()| store.execute_op(queued.op, &mut tx.cursors))
-                    {
-                        Ok(result) => emit(
-                            out,
-                            tx.client,
-                            IdbEvent::OpResult {
-                                transaction_id: tx.transaction_id,
-                                request_id: queued.request_id,
-                                result: Ok(result),
-                            },
-                        ),
+                        .and_then(|()| {
+                            let active_map = self
+                                .blob_instances
+                                .get(&instance_id)
+                                .map(|inst| &inst.state.active);
+                            let is_active =
+                                |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
+                            store.execute_op(
+                                instance_id,
+                                queued.op,
+                                &mut tx.cursors,
+                                &is_active,
+                                &mut deferred_gc,
+                            )
+                        });
+                    match exec_res {
+                        Ok(result) => {
+                            record_op_blobs(
+                                &mut self.blob_instances,
+                                instance_id,
+                                (db_key, name, filename),
+                                store.next_blob_number(),
+                                deferred_gc,
+                                &result,
+                            );
+                            emit(
+                                out,
+                                tx.client,
+                                IdbEvent::OpResult {
+                                    transaction_id: tx.transaction_id,
+                                    request_id: queued.request_id,
+                                    result: Ok(result),
+                                },
+                            );
+                        }
                         Err(StoreError::Idb(err)) => emit(
                             out,
                             tx.client,
@@ -1063,6 +1383,10 @@ impl IndexedDbEngine {
             self.handle_runtime_corruption(db_key, msg, out);
             return true;
         }
+        if end_snapshot && let Err(msg) = self.try_flush_pending_gc(db_key) {
+            self.handle_runtime_corruption(db_key, msg, out);
+            return true;
+        }
         progressed
     }
 
@@ -1080,6 +1404,9 @@ impl IndexedDbEngine {
                 return false;
             };
             let DbSlot {
+                instance_id,
+                name,
+                filename,
                 store: Some(store),
                 active_tx: ActiveTx::Write(tx),
                 ..
@@ -1087,6 +1414,7 @@ impl IndexedDbEngine {
             else {
                 return false;
             };
+            let instance_id = *instance_id;
             if let Some(err) = tx.abort_requested.take() {
                 Finish::Abort(err)
             } else {
@@ -1101,11 +1429,34 @@ impl IndexedDbEngine {
                             TxOp::ScanStoreRecords { store_id } => Some(*store_id),
                             _ => None,
                         });
-                    match authorize_op(tx.mode, &tx.scope, &queued.op)
+                    let mut deferred_gc = Vec::new();
+                    let exec_res = authorize_op(tx.mode, &tx.scope, &queued.op)
                         .map_err(StoreError::Idb)
-                        .and_then(|()| store.execute_op(queued.op, &mut tx.cursors))
-                    {
+                        .and_then(|()| {
+                            let active_map = self
+                                .blob_instances
+                                .get(&instance_id)
+                                .map(|inst| &inst.state.active);
+                            let is_active =
+                                |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
+                            store.execute_op(
+                                instance_id,
+                                queued.op,
+                                &mut tx.cursors,
+                                &is_active,
+                                &mut deferred_gc,
+                            )
+                        });
+                    match exec_res {
                         Ok(result) => {
+                            record_op_blobs(
+                                &mut self.blob_instances,
+                                instance_id,
+                                (db_key, name, filename),
+                                store.next_blob_number(),
+                                deferred_gc,
+                                &result,
+                            );
                             if let Some(store_id) = scan_store_id {
                                 tx.awaiting_backfill = Some(store_id);
                             }
@@ -1250,6 +1601,9 @@ impl IndexedDbEngine {
                 },
             );
         }
+        if let Err(msg) = self.try_flush_pending_gc(db_key) {
+            self.handle_runtime_corruption(db_key, msg, out);
+        }
     }
 
     fn finish_write_abort(
@@ -1301,6 +1655,8 @@ impl IndexedDbEngine {
                     error: IdbError::Abort,
                 },
             );
+        } else if let Err(msg) = self.try_flush_pending_gc(db_key) {
+            self.handle_runtime_corruption(db_key, msg, out);
         }
     }
 
@@ -1837,16 +2193,57 @@ impl IndexedDbEngine {
             let _ = self.ensure_catalog()?;
         }
         let dir_ref = self.dir.as_deref();
-        let store =
-            DatabaseStore::open(dir_ref, &filename, &db_key.storage_key, name).map_err(|err| {
-                match err {
-                    OpenStoreError::NewerSchema(msg) | OpenStoreError::Failed(msg) => {
-                        tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
-                        IdbError::Unknown(msg)
-                    }
+        let mut store = DatabaseStore::open(dir_ref, &filename, &db_key.storage_key, name)
+            .map_err(|err| match err {
+                OpenStoreError::NewerSchema(msg) | OpenStoreError::Failed(msg) => {
+                    tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
+                    IdbError::Unknown(msg)
                 }
             })?;
         let committed = store.committed_version();
+        let existing_instance_id = self.dbs.get(db_key).map(|slot| slot.instance_id);
+        let mut rotated_instance: Option<DbInstanceId> = None;
+        if committed == 0 {
+            if let Some(id) = existing_instance_id
+                && self.blob_instances.remove(&id).is_some()
+            {
+                rotated_instance = Some(self.alloc_instance_id());
+            }
+        } else {
+            let has_active = existing_instance_id.is_some_and(|id| {
+                self.blob_instances
+                    .get(&id)
+                    .is_some_and(|inst| !inst.state.active.is_empty())
+            });
+            if has_active {
+                if let Some(id) = existing_instance_id
+                    && let Some(inst) = self.blob_instances.get_mut(&id)
+                {
+                    store.raise_next_blob_number(inst.state.high_water_blob_number);
+                    inst.state.high_water_blob_number = inst
+                        .state
+                        .high_water_blob_number
+                        .max(store.next_blob_number());
+                }
+            } else {
+                store.sweep_orphan_blobs().map_err(|err| match err {
+                    StoreError::Corrupt(msg) | StoreError::Idb(IdbError::Unknown(msg)) => {
+                        IdbError::Unknown(msg)
+                    }
+                    StoreError::Idb(other) => other,
+                })?;
+                if let Some(id) = existing_instance_id
+                    && let Some(inst) = self.blob_instances.get_mut(&id)
+                {
+                    inst.state.pending_gc.clear();
+                    store.raise_next_blob_number(inst.state.high_water_blob_number);
+                    inst.state.high_water_blob_number = inst
+                        .state
+                        .high_water_blob_number
+                        .max(store.next_blob_number());
+                }
+            }
+        }
         if self.dir.is_some()
             && let Some(catalog) = self.catalog.as_mut()
         {
@@ -1867,6 +2264,9 @@ impl IndexedDbEngine {
         }
         let tick = self.bump_tick();
         if let Some(slot) = self.dbs.get_mut(db_key) {
+            if let Some(fresh_id) = rotated_instance {
+                slot.instance_id = fresh_id;
+            }
             slot.store = Some(store);
             slot.last_used = tick;
         }
@@ -1875,15 +2275,68 @@ impl IndexedDbEngine {
     }
 
     fn destroy_db_backing(&mut self, db_key: &DbKey) -> Result<(), IdbError> {
-        let filename = self
-            .dbs
-            .get_mut(db_key)
-            .map(|slot| {
-                // Drop the SQLite connection first so Windows releases the handle.
-                slot.store = None;
-                slot.filename.clone()
-            })
-            .unwrap_or_else(|| filename_for(&db_key.storage_key, &db_key.encoded_name));
+        let fresh_id = self.alloc_instance_id();
+        let (instance_id, old_store, filename) = if let Some(slot) = self.dbs.get_mut(db_key) {
+            let old_id = std::mem::replace(&mut slot.instance_id, fresh_id);
+            (old_id, slot.store.take(), slot.filename.clone())
+        } else {
+            let old_id = self
+                .evicted_live_instances
+                .remove(db_key)
+                .unwrap_or(fresh_id);
+            (
+                old_id,
+                None,
+                filename_for(&db_key.storage_key, &db_key.encoded_name),
+            )
+        };
+        let has_committed_active = old_store
+            .as_ref()
+            .is_none_or(|store| store.committed_version() > 0)
+            && self
+                .blob_instances
+                .get(&instance_id)
+                .is_some_and(|inst| !inst.state.active.is_empty());
+        if has_committed_active {
+            if let Some(dir) = self.dir.clone() {
+                // Release SQLite's exclusive lock and Windows handle before renaming.
+                drop(old_store);
+                remove_journal_file(&dir, &filename);
+                let src = dir.join(&filename);
+                let retired_name = retired_filename_for(&filename, self.alloc_retired_gen());
+                let dst = dir.join(&retired_name);
+                match std::fs::rename(&src, &dst) {
+                    Ok(()) => {
+                        if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
+                            inst.location = InstanceLocation::Retired {
+                                filename: Some(retired_name),
+                                store: None,
+                            };
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        self.blob_instances.remove(&instance_id);
+                    }
+                    Err(err) => {
+                        return Err(IdbError::Unknown(format!("{filename}: {err}")));
+                    }
+                }
+                if let Ok(Some(catalog)) = self.ensure_catalog() {
+                    catalog
+                        .remove(&db_key.storage_key, &db_key.encoded_name)
+                        .map_err(|err| IdbError::Unknown(err.into_message()))?;
+                }
+            } else if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
+                inst.location = InstanceLocation::Retired {
+                    filename: None,
+                    store: old_store.map(|s| RetiredStore::InMemory(Box::new(s))),
+                };
+            }
+            return Ok(());
+        }
+        // Drop the SQLite connection first so Windows releases the handle.
+        drop(old_store);
+        self.blob_instances.remove(&instance_id);
         if let Some(dir) = self.dir.clone() {
             remove_db_files(&dir, &filename)
                 .map_err(|err| IdbError::Unknown(format!("{filename}: {err}")))?;
@@ -1905,6 +2358,7 @@ impl IndexedDbEngine {
         tracing::warn!(storage_key = %db_key.storage_key, %reason, "IndexedDB database corrupt at runtime: aborting and razing");
         let err = IdbError::Unknown(reason);
         if let Some(mut slot) = self.dbs.remove(db_key) {
+            self.blob_instances.remove(&slot.instance_id);
             match std::mem::replace(&mut slot.active_tx, ActiveTx::None) {
                 ActiveTx::None => {}
                 ActiveTx::ReadOnly(map) => {
@@ -1986,6 +2440,9 @@ impl IndexedDbEngine {
                 let _ = remove_db_files(dir, &slot.filename);
             }
         }
+        if let Some(evicted_id) = self.evicted_live_instances.remove(db_key) {
+            self.blob_instances.remove(&evicted_id);
+        }
         if let Some(catalog) = self.catalog.as_mut() {
             let _ = catalog.remove(&db_key.storage_key, &db_key.encoded_name);
         }
@@ -2004,7 +2461,7 @@ impl IndexedDbEngine {
             }
         };
         if remove {
-            self.dbs.remove(db_key);
+            self.remove_live_slot(db_key);
         } else if self.dir.is_some() {
             self.evict_idle_file_dbs();
         }
@@ -2034,8 +2491,115 @@ impl IndexedDbEngine {
             let Some((_, victim)) = oldest else {
                 break;
             };
-            self.dbs.remove(&victim);
+            self.remove_live_slot(&victim);
         }
+    }
+
+    fn ensure_slot(&mut self, db_key: &DbKey, name: &IdbString, tick: u64) -> &mut DbSlot {
+        if !self.dbs.contains_key(db_key) {
+            let instance_id = self
+                .evicted_live_instances
+                .remove(db_key)
+                .unwrap_or_else(|| self.alloc_instance_id());
+            let filename = filename_for(&db_key.storage_key, &db_key.encoded_name);
+            self.dbs.insert(
+                db_key.clone(),
+                DbSlot::new(instance_id, name.clone(), filename, tick),
+            );
+        }
+        #[expect(clippy::expect_used, reason = "inserted directly above when absent")]
+        let slot = self.dbs.get_mut(db_key).expect("slot present");
+        slot.last_used = tick;
+        slot
+    }
+
+    fn remove_live_slot(&mut self, db_key: &DbKey) {
+        let Some(slot) = self.dbs.remove(db_key) else {
+            return;
+        };
+        let keep_instance = self.dir.is_some()
+            && self
+                .blob_instances
+                .get(&slot.instance_id)
+                .is_some_and(|inst| {
+                    !inst.state.active.is_empty() || !inst.state.pending_gc.is_empty()
+                });
+        if keep_instance {
+            self.evicted_live_instances
+                .insert(db_key.clone(), slot.instance_id);
+        } else {
+            self.blob_instances.remove(&slot.instance_id);
+        }
+    }
+
+    fn collect_ready_gc(&self, instance_id: DbInstanceId) -> Vec<i64> {
+        let Some(inst) = self.blob_instances.get(&instance_id) else {
+            return Vec::new();
+        };
+        inst.state
+            .pending_gc
+            .iter()
+            .copied()
+            .filter(|num| !inst.state.active.contains_key(num))
+            .collect()
+    }
+
+    fn try_flush_pending_gc(&mut self, db_key: &DbKey) -> Result<(), String> {
+        let instance_id = match self.dbs.get(db_key) {
+            Some(slot) if matches!(slot.active_tx, ActiveTx::None) && slot.store.is_some() => {
+                slot.instance_id
+            }
+            _ => return Ok(()),
+        };
+        let ready = self.collect_ready_gc(instance_id);
+        if ready.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self
+            .dbs
+            .get_mut(db_key)
+            .and_then(|slot| slot.store.as_mut())
+        else {
+            return Ok(());
+        };
+        match store.delete_unreferenced_blobs(&ready) {
+            Ok(()) => {
+                if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
+                    for num in ready {
+                        inst.state.pending_gc.remove(&num);
+                    }
+                }
+                Ok(())
+            }
+            Err(StoreError::Corrupt(msg)) => Err(msg),
+            Err(StoreError::Idb(err)) => {
+                tracing::warn!(
+                    ?err,
+                    "deferred IndexedDB blob GC failed; will retry on reopen"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "monotonic u64 incremented once per database instance cannot wrap in practice"
+    )]
+    fn alloc_instance_id(&mut self) -> DbInstanceId {
+        let id = self.next_instance_id;
+        self.next_instance_id = id.checked_add(1).expect("DbInstanceId counter exhausted");
+        DbInstanceId(id)
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "monotonic u64 incremented once per retired delete cannot wrap in practice"
+    )]
+    fn alloc_retired_gen(&mut self) -> u64 {
+        let gen_id = self.next_retired_gen;
+        self.next_retired_gen = gen_id.checked_add(1).expect("retired DB counter exhausted");
+        gen_id
     }
 
     fn alloc_conn_id(&mut self) -> Option<ConnectionId> {

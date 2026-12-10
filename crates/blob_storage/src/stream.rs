@@ -77,6 +77,25 @@ pub(crate) fn slice_items(
                     lease: lease.clone(),
                 });
             }
+            BlobItem::Reader {
+                reader,
+                offset: reader_offset,
+                len: _,
+                lease,
+            } => {
+                let new_offset = reader_offset
+                    .checked_add(remaining_skip)
+                    .ok_or(BlobError::SizeOverflow)?;
+                if new_offset.checked_add(take).is_none() {
+                    return Err(BlobError::SizeOverflow);
+                }
+                out.push(BlobItem::Reader {
+                    reader: Arc::clone(reader),
+                    offset: new_offset,
+                    len: take,
+                    lease: lease.clone(),
+                });
+            }
         }
         remaining_skip = 0;
         remaining_take = remaining_take.saturating_sub(take);
@@ -201,9 +220,77 @@ async fn pump_items_inner(
                     }
                 }
             }
+            BlobItem::Reader {
+                reader,
+                mut offset,
+                mut len,
+                lease: _lease,
+            } => {
+                while len > 0 {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Ok(permit) = file_semaphore.acquire().await else {
+                        return;
+                    };
+                    let to_read = usize::try_from(len.min(chunk_limit_u64)).unwrap_or(chunk_bytes);
+                    let bg_reader = Arc::clone(&reader);
+                    let bg_cancelled = Arc::clone(&cancelled);
+                    let bg_guard = Arc::clone(&guard);
+                    let result = runtime
+                        .spawn_blocking(move || {
+                            let out = read_reader_chunk(
+                                bg_reader.as_ref(),
+                                offset,
+                                to_read,
+                                &bg_cancelled,
+                            );
+                            // Release the reader clone before the tuple drops `bg_guard` so
+                            // `closed_by(deadline)` never returns while `read_at` state lives.
+                            drop(bg_reader);
+                            (out, bg_guard)
+                        })
+                        .await;
+                    drop(permit);
+                    let Ok((Some(chunk), _bg_guard)) = result else {
+                        return;
+                    };
+                    let Ok(read_len) = u64::try_from(chunk.len()) else {
+                        return;
+                    };
+                    let (Some(next_offset), Some(next_len)) =
+                        (offset.checked_add(read_len), len.checked_sub(read_len))
+                    else {
+                        return;
+                    };
+                    offset = next_offset;
+                    len = next_len;
+                    if producer.write(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
         }
     }
     drop(guard);
+}
+
+fn read_reader_chunk(
+    reader: &dyn crate::BlobChunkReader,
+    offset: u64,
+    to_read: usize,
+    cancelled: &AtomicBool,
+) -> Option<Bytes> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut buf = vec![0_u8; to_read];
+    let filled = reader.read_at(offset, &mut buf).ok()?;
+    if filled == 0 || filled > to_read {
+        return None;
+    }
+    buf.truncate(filled);
+    Some(Bytes::from(buf))
 }
 
 fn read_file_chunk(

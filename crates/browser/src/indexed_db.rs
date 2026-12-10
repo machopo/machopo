@@ -752,6 +752,7 @@ fn validate_and_convert_op(op: IdbWireOp, max_name_units: usize) -> Result<TxOp,
                 record: RecordInput {
                     key,
                     value: Vec::from(value),
+                    blobs: Vec::new(),
                     index_keys,
                     no_overwrite,
                 },
@@ -864,6 +865,7 @@ fn validate_and_convert_op(op: IdbWireOp, max_name_units: usize) -> Result<TxOp,
             TxOp::CursorUpdate {
                 cursor_id: CursorId(cursor_id),
                 value: Vec::from(value),
+                blobs: Vec::new(),
                 index_keys: converted,
             }
         }
@@ -880,7 +882,7 @@ fn to_wire_op_result(result: TxOpResult) -> Option<IdbWireOpResult> {
         }
         TxOpResult::Key(key) => IdbWireOpResult::Key(key),
         TxOpResult::OptionalValue(value) => {
-            IdbWireOpResult::OptionalValue(value.map(BigBuffer::from))
+            IdbWireOpResult::OptionalValue(value.map(|entry| BigBuffer::from(entry.value)))
         }
         TxOpResult::OptionalRecord(record) => {
             IdbWireOpResult::OptionalRecord(record.map(|r| IdbWireRecord {
@@ -889,9 +891,12 @@ fn to_wire_op_result(result: TxOpResult) -> Option<IdbWireOpResult> {
             }))
         }
         TxOpResult::OptionalKey(key) => IdbWireOpResult::OptionalKey(key),
-        TxOpResult::Values(values) => {
-            IdbWireOpResult::Values(values.into_iter().map(BigBuffer::from).collect())
-        }
+        TxOpResult::Values(values) => IdbWireOpResult::Values(
+            values
+                .into_iter()
+                .map(|entry| BigBuffer::from(entry.value))
+                .collect(),
+        ),
         TxOpResult::Records(records) => IdbWireOpResult::Records(
             records
                 .into_iter()

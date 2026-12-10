@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use indexed_db::{
-    ClientId, ConnectionId, CursorEntry, CursorId, DEFAULT_MAX_IDLE_DBS, IdbError, IdbEvent,
-    IndexBackfillEntry, IndexKeys, IndexedDbContext, IndexedDbEngine, MAX_CURSORS_PER_TRANSACTION,
-    QuerySource, RecordEntry, RecordInput, RequestId, TargetedEvent, TransactionId, TxOp,
-    TxOpResult,
+    BlobInput, ClientId, ConnectionId, CursorEntry, CursorId, DEFAULT_MAX_IDLE_DBS, DbInstanceId,
+    IdbError, IdbEvent, IndexBackfillEntry, IndexKeys, IndexedDbContext, IndexedDbEngine,
+    MAX_CURSORS_PER_TRANSACTION, QuerySource, RecordEntry, RecordInput, RequestId, StoredBlobRef,
+    StoredValue, TargetedEvent, TransactionId, TxOp, TxOpResult,
 };
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbKey, IdbKeyPath,
@@ -612,6 +612,7 @@ fn versionchange_abort_and_close_during_upgrade() {
                     record: RecordInput {
                         key: Some(k_num(1.0)),
                         value: b"v1".to_vec(),
+                        blobs: vec![],
                         index_keys: vec![],
                         no_overwrite: false,
                     },
@@ -694,7 +695,9 @@ fn versionchange_abort_and_close_during_upgrade() {
                 range: IdbKeyRange::only(k_num(1.0)),
             },
         ),
-        Ok(TxOpResult::OptionalValue(Some(b"v1".to_vec())))
+        Ok(TxOpResult::OptionalValue(Some(StoredValue::inline(
+            b"v1".to_vec()
+        ))))
     );
     engine.commit_transaction(client, TransactionId(1), &mut events);
     engine.close_connection(client, c2, &mut events);
@@ -818,6 +821,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 record: RecordInput {
                     key: None,
                     value: b"nope".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![],
                     no_overwrite: false,
                 },
@@ -836,6 +840,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 record: RecordInput {
                     key: Some(k_num(1.0)),
                     value: vec![0_u8; MAX_IPC_PAYLOAD_BYTES + 1],
+                    blobs: vec![],
                     index_keys: vec![],
                     no_overwrite: false,
                 },
@@ -854,6 +859,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: None,
                 value: b"one".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: true,
             },
@@ -873,6 +879,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: Some(k_num(1.0)),
                 value: b"dup".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: true,
             },
@@ -889,6 +896,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: None,
                 value: b"two".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -908,6 +916,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: Some(k_num(5.8)),
                 value: b"five-eight".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -924,6 +933,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: Some(k_num(3.0)),
                 value: b"three".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -940,6 +950,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: None,
                 value: b"six".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -985,8 +996,8 @@ fn crud_autoincrement_and_savepoint_rollback() {
             },
         ),
         Ok(TxOpResult::Values(vec![
-            b"three".to_vec(),
-            b"five-eight".to_vec(),
+            StoredValue::inline(b"three".to_vec()),
+            StoredValue::inline(b"five-eight".to_vec()),
         ]))
     );
     assert_eq!(
@@ -1028,6 +1039,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
             record: RecordInput {
                 key: Some(k_num(near_max)),
                 value: b"near".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -1045,6 +1057,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 record: RecordInput {
                     key: None,
                     value: b"at-max".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![],
                     no_overwrite: false,
                 },
@@ -1063,6 +1076,7 @@ fn crud_autoincrement_and_savepoint_rollback() {
                 record: RecordInput {
                     key: None,
                     value: b"overflow".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![],
                     no_overwrite: false,
                 },
@@ -1097,10 +1111,12 @@ fn crud_autoincrement_and_savepoint_rollback() {
             RecordEntry {
                 key: k_num(1.0),
                 value: b"one".to_vec(),
+                blobs: vec![],
             },
             RecordEntry {
                 key: k_num(2.0),
                 value: b"two".to_vec(),
+                blobs: vec![],
             },
         ]))
     );
@@ -1172,6 +1188,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                     record: RecordInput {
                         key: Some(k_num(1.0)),
                         value: b"alice".to_vec(),
+                        blobs: vec![],
                         index_keys: vec![],
                         no_overwrite: false,
                     },
@@ -1188,6 +1205,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                     record: RecordInput {
                         key: Some(k_num(2.0)),
                         value: b"bob".to_vec(),
+                        blobs: vec![],
                         index_keys: vec![],
                         no_overwrite: false,
                     },
@@ -1328,6 +1346,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: Some(k_num(2.0)),
                     value: b"bob-corrupted".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
                         keys: vec![IdbWireIndexKey::Exact(k_str("a@example.test"))],
@@ -1352,7 +1371,9 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 range: IdbKeyRange::only(k_str("b@example.test")),
             },
         ),
-        Ok(TxOpResult::OptionalValue(Some(b"bob".to_vec())))
+        Ok(TxOpResult::OptionalValue(Some(StoredValue::inline(
+            b"bob".to_vec()
+        ))))
     );
 
     // Failed autoIncrement insert at unique index collision must roll back `next_key`.
@@ -1367,6 +1388,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: None,
                     value: b"dup".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
                         keys: vec![IdbWireIndexKey::Exact(k_str("a@example.test"))],
@@ -1390,6 +1412,7 @@ fn indexes_unique_multientry_backfill_and_savepoint() {
                 record: RecordInput {
                     key: None,
                     value: b"carol".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![IdbWireIndexKeys {
                         index_id: uniq_idx,
                         keys: vec![
@@ -1590,6 +1613,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
                         record: RecordInput {
                             key: Some(k_num(pk)),
                             value: format!("{group}-{pk}").into_bytes(),
+                            blobs: vec![],
                             index_keys: vec![IdbWireIndexKeys {
                                 index_id: idx_id,
                                 keys: vec![IdbWireIndexKey::Exact(k_str(group))],
@@ -1760,6 +1784,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
         TxOp::CursorUpdate {
             cursor_id: cid,
             value: b"updated".to_vec(),
+            blobs: vec![],
             index_keys: vec![IndexKeys {
                 index_id: idx_id,
                 keys: vec![k_str("b")],
@@ -1778,7 +1803,9 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
                 range: IdbKeyRange::only(k_num(3.0)),
             },
         ),
-        Ok(TxOpResult::OptionalValue(Some(b"updated".to_vec())))
+        Ok(TxOpResult::OptionalValue(Some(StoredValue::inline(
+            b"updated".to_vec()
+        ))))
     );
     run_op(
         &mut engine,
@@ -1846,6 +1873,7 @@ fn cursors_four_directions_continue_primary_key_and_live_mutation() {
             TxOp::CursorUpdate {
                 cursor_id: key_cid,
                 value: b"x".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
             },
         ),
@@ -1936,6 +1964,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
                     record: RecordInput {
                         key: Some(k_num(1.0)),
                         value: b"init".to_vec(),
+                        blobs: vec![],
                         index_keys: vec![],
                         no_overwrite: false,
                     },
@@ -2032,6 +2061,7 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
             record: RecordInput {
                 key: Some(k_num(1.0)),
                 value: b"updated".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -2122,7 +2152,9 @@ fn transaction_scheduling_parallel_readonly_and_fifo_write() {
         IdbEvent::OpResult {
             transaction_id: ro4,
             request_id: RequestId(13),
-            result: Ok(TxOpResult::OptionalValue(Some(b"updated".to_vec()))),
+            result: Ok(TxOpResult::OptionalValue(Some(StoredValue::inline(
+                b"updated".to_vec()
+            )))),
         }
     );
     ev.clear();
@@ -2372,6 +2404,7 @@ fn forget_client_aborts_uncommitted_write_and_unblocks_waiter() {
             record: RecordInput {
                 key: Some(k_num(1.0)),
                 value: b"uncommitted".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -2449,6 +2482,7 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
                             record: RecordInput {
                                 key: Some(k_str("k")),
                                 value: name.as_bytes().to_vec(),
+                                blobs: vec![],
                                 index_keys: vec![],
                                 no_overwrite: false,
                             },
@@ -2524,7 +2558,9 @@ fn persistence_catalog_rebuild_corrupt_recovery_newer_schema_and_lru() {
                     range: IdbKeyRange::only(k_str("k")),
                 },
             ),
-            Ok(TxOpResult::OptionalValue(Some(b"db1".to_vec())))
+            Ok(TxOpResult::OptionalValue(Some(StoredValue::inline(
+                b"db1".to_vec()
+            ))))
         );
         engine.commit_transaction(client, TransactionId(1), &mut ev);
         engine.close_connection(client, c, &mut ev);
@@ -2794,6 +2830,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
             record: RecordInput {
                 key: None,
                 value: b"row1".to_vec(),
+                blobs: vec![],
                 index_keys: vec![
                     IdbWireIndexKeys {
                         index_id: 2,
@@ -2825,6 +2862,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
                 record: RecordInput {
                     key: Some(k_num(99.0)),
                     value: b"bad".to_vec(),
+                    blobs: vec![],
                     index_keys: vec![IdbWireIndexKeys {
                         index_id: 2,
                         keys: vec![IdbWireIndexKey::GeneratedPrimaryKey],
@@ -2901,6 +2939,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
         TxOpResult::Records(vec![RecordEntry {
             key: k_num(1.0),
             value: b"row1".to_vec(),
+            blobs: vec![],
         }])
     );
     events.clear();
@@ -3016,6 +3055,7 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
             record: RecordInput {
                 key: None,
                 value: b"row2".to_vec(),
+                blobs: vec![],
                 index_keys: vec![],
                 no_overwrite: false,
             },
@@ -3073,5 +3113,1377 @@ fn stale_index_id_generated_placeholders_backfill_barrier_and_cursor_cap() {
             transaction_id: tx2,
             error: IdbError::Constraint,
         }
+    );
+}
+
+fn read_all_blob_chunks(
+    engine: &mut IndexedDbEngine,
+    blob: &StoredBlobRef,
+    chunk_size: usize,
+) -> Result<Vec<u8>, protocol::blob::BlobError> {
+    let Some(blob_number) = blob.blob_number else {
+        assert_eq!(blob.size, 0);
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut offset = 0_u64;
+    while offset < blob.size {
+        let chunk =
+            engine.read_blob_chunk(blob.instance_id, blob_number, blob.size, offset, chunk_size)?;
+        assert!(!chunk.is_empty());
+        offset += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn count_blob_rows(db_path: &std::path::Path) -> i64 {
+    let conn = sql::rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn list_all_files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records() {
+    use protocol::blob::WireFileInfo;
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("v1-migrate");
+    let dir = tmp.path();
+    std::fs::create_dir_all(&dir).unwrap();
+    let sk = origin_key("https://example.test/");
+    let sk_str = sk.serialize().unwrap();
+    let db_name = s("legacy");
+    let encoded_name = db_name.encode_sortable();
+
+    let mut hasher = Sha256::new();
+    hasher.update((sk_str.len() as u64).to_le_bytes());
+    hasher.update(sk_str.as_bytes());
+    hasher.update(&encoded_name);
+    let digest = hasher.finalize();
+    let mut filename = String::from("db-");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut filename, "{byte:02x}");
+    }
+    filename.push_str(".sqlite");
+    let db_path = dir.join(&filename);
+
+    // Seed a genuine PRAGMA user_version = 1 database file without v2 blob tables.
+    {
+        let conn = sql::rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE db_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                storage_key TEXT NOT NULL,
+                name BLOB NOT NULL,
+                version INTEGER NOT NULL,
+                next_store_id INTEGER NOT NULL,
+                next_index_id INTEGER NOT NULL
+            );
+            CREATE TABLE object_stores (
+                id INTEGER PRIMARY KEY,
+                name BLOB NOT NULL UNIQUE,
+                key_path BLOB,
+                auto_increment INTEGER NOT NULL CHECK (auto_increment IN (0, 1)),
+                next_key INTEGER NOT NULL
+            );
+            CREATE TABLE indexes (
+                id INTEGER PRIMARY KEY,
+                store_id INTEGER NOT NULL,
+                name BLOB NOT NULL,
+                key_path BLOB NOT NULL,
+                is_unique INTEGER NOT NULL CHECK (is_unique IN (0, 1)),
+                multi_entry INTEGER NOT NULL CHECK (multi_entry IN (0, 1)),
+                UNIQUE (store_id, name)
+            );
+            CREATE TABLE records (
+                row_id INTEGER PRIMARY KEY,
+                store_id INTEGER NOT NULL,
+                key BLOB NOT NULL,
+                value BLOB NOT NULL,
+                UNIQUE (store_id, key)
+            );
+            CREATE TABLE index_entries (
+                index_id INTEGER NOT NULL,
+                store_id INTEGER NOT NULL,
+                is_unique INTEGER NOT NULL CHECK (is_unique IN (0, 1)),
+                index_key BLOB NOT NULL,
+                primary_key BLOB NOT NULL,
+                record_row_id INTEGER NOT NULL,
+                PRIMARY KEY (index_id, index_key, primary_key)
+            ) WITHOUT ROWID;
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO db_meta VALUES (1, ?1, ?2, 1, 2, 2)",
+            sql::rusqlite::params![sk_str, encoded_name],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO object_stores VALUES (1, ?1, NULL, 0, 1)",
+            sql::rusqlite::params![s("items").encode_sortable()],
+        )
+        .unwrap();
+        let kp = IdbKeyPath::Single(s("tag")).encode_blob().unwrap();
+        conn.execute(
+            "INSERT INTO indexes VALUES (1, 1, ?1, ?2, 0, 0)",
+            sql::rusqlite::params![s("by_tag").encode_sortable(), kp],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO records (row_id, store_id, key, value) VALUES (1, 1, ?1, ?2)",
+            sql::rusqlite::params![k_num(1.0).as_bytes(), b"old-v1".as_slice()],
+        )
+        .unwrap();
+    }
+
+    let client = ClientId(1);
+    let mut engine = IndexedDbEngine::new(Some(dir.clone()), 0);
+    let mut events = Vec::new();
+    // Catalog rebuild with no Catalog file present must retain schema v1 databases.
+    engine.databases(client, RequestId(1), &sk, &mut events);
+    assert_eq!(
+        events[0].event,
+        IdbEvent::DatabasesResult {
+            request_id: RequestId(1),
+            result: Ok(vec![IdbDatabaseInfo {
+                name: db_name.clone(),
+                version: 1,
+            }]),
+        }
+    );
+
+    // Opening migrates v1 -> v2 in place and keeps pre-existing records intact.
+    events.clear();
+    engine.open_database(client, RequestId(2), &sk, db_name, Some(1), &mut events);
+    let IdbEvent::OpenSuccess {
+        connection_id: conn,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected OpenSuccess, got {events:?}");
+    };
+    let tx = TransactionId(1);
+    events.clear();
+    engine.begin_transaction(
+        client,
+        conn,
+        tx,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+    assert_eq!(
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            3,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+        )
+        .unwrap(),
+        TxOpResult::OptionalValue(Some(StoredValue::inline(b"old-v1".to_vec())))
+    );
+
+    // Store one non-empty File and one 0-byte Blob (0-byte must store blob_number = NULL).
+    run_op(
+        &mut engine,
+        client,
+        tx,
+        4,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: Some(k_num(2.0)),
+                value: b"with-blobs".to_vec(),
+                blobs: vec![
+                    BlobInput {
+                        content_type: "text/plain".to_owned(),
+                        file: Some(WireFileInfo {
+                            name: "doc.txt".to_owned(),
+                            last_modified: 1_700_000_000_000,
+                        }),
+                        data: b"migrated-file-body".to_vec(),
+                    },
+                    BlobInput {
+                        content_type: "application/octet-stream".to_owned(),
+                        file: None,
+                        data: Vec::new(),
+                    },
+                ],
+                index_keys: vec![IdbWireIndexKeys {
+                    index_id: 1,
+                    keys: vec![IdbWireIndexKey::Exact(k_str("t"))],
+                }],
+                no_overwrite: false,
+            },
+        },
+    )
+    .unwrap();
+
+    // Verify Get, GetAll, ScanStoreRecords, ObjectStore cursor, and Index cursor all surface blobs.
+    let TxOpResult::OptionalValue(Some(got)) = run_op(
+        &mut engine,
+        client,
+        tx,
+        5,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(2.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected OptionalValue");
+    };
+    assert_eq!(got.value, b"with-blobs");
+    assert_eq!(got.blobs.len(), 2);
+    assert!(got.blobs[0].blob_number.is_some());
+    assert_eq!(got.blobs[0].size, 18);
+    assert_eq!(got.blobs[0].content_type, "text/plain");
+    assert_eq!(
+        got.blobs[0].file,
+        Some(WireFileInfo {
+            name: "doc.txt".to_owned(),
+            last_modified: 1_700_000_000_000,
+        })
+    );
+    assert_eq!(got.blobs[1].blob_number, None);
+    assert_eq!(got.blobs[1].size, 0);
+    assert_eq!(
+        read_all_blob_chunks(&mut engine, &got.blobs[0], 5).unwrap(),
+        b"migrated-file-body"
+    );
+
+    let TxOpResult::Values(all_vals) = run_op(
+        &mut engine,
+        client,
+        tx,
+        6,
+        TxOp::GetAll {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::unbounded(),
+            count: None,
+        },
+    )
+    .unwrap() else {
+        panic!("expected Values");
+    };
+    assert_eq!(all_vals.len(), 2);
+    assert_eq!(all_vals[1].blobs, got.blobs);
+
+    let TxOpResult::Records(scanned) = run_op(
+        &mut engine,
+        client,
+        tx,
+        7,
+        TxOp::ScanStoreRecords { store_id: 1 },
+    )
+    .unwrap() else {
+        panic!("expected Records");
+    };
+    assert_eq!(scanned[1].blobs, got.blobs);
+
+    let TxOpResult::Cursor(Some(obj_cur)) = run_op(
+        &mut engine,
+        client,
+        tx,
+        8,
+        TxOp::OpenCursor {
+            cursor_id: CursorId(1),
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(2.0)),
+            direction: IdbCursorDirection::Next,
+            key_only: false,
+        },
+    )
+    .unwrap() else {
+        panic!("expected object store cursor");
+    };
+    assert_eq!(obj_cur.blobs, got.blobs);
+
+    let TxOpResult::Cursor(Some(idx_cur)) = run_op(
+        &mut engine,
+        client,
+        tx,
+        9,
+        TxOp::OpenCursor {
+            cursor_id: CursorId(2),
+            source: QuerySource::Index {
+                store_id: 1,
+                index_id: 1,
+            },
+            range: IdbKeyRange::only(k_str("t")),
+            direction: IdbCursorDirection::Next,
+            key_only: false,
+        },
+    )
+    .unwrap() else {
+        panic!("expected index cursor");
+    };
+    assert_eq!(idx_cur.blobs, got.blobs);
+
+    for _ in 0..5 {
+        engine.release_blob(got.blobs[0].instance_id, got.blobs[0].blob_number.unwrap());
+    }
+    assert_eq!(engine.active_blob_lease_count(), 0);
+    events.clear();
+    engine.commit_transaction(client, tx, &mut events);
+    engine.close_connection(client, conn, &mut events);
+
+    // Exactly one row exists in `blobs` (0-byte blob did not allocate a row) and version is 2.
+    assert_eq!(engine.open_store_count(), 0);
+    let raw = sql::rusqlite::Connection::open(&db_path).unwrap();
+    let user_version: u32 = raw
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, 2);
+    drop(raw);
+    assert_eq!(count_blob_rows(&db_path), 1);
+}
+
+#[test]
+fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() {
+    use protocol::blob::BlobError;
+
+    for on_disk in [true, false] {
+        let tmp = on_disk.then(|| TempDir::new("blob-gc"));
+        let dir = tmp.as_ref().map(TempDir::path);
+        let sk = origin_key("https://gc.test/");
+        let client = ClientId(1);
+        let mut engine = IndexedDbEngine::new(dir.clone(), 0);
+        let mut next_tx = 1_u64;
+        let mut events = Vec::new();
+
+        let (conn, _) =
+            open_and_upgrade(&mut engine, client, &sk, s("db"), Some(1), 1, |e, tx, _| {
+                run_op(
+                    e,
+                    client,
+                    tx,
+                    10,
+                    TxOp::CreateObjectStore {
+                        store_id: 1,
+                        name: s("s"),
+                        key_path: None,
+                        auto_increment: false,
+                    },
+                )
+                .unwrap();
+                run_op(
+                    e,
+                    client,
+                    tx,
+                    11,
+                    TxOp::CreateIndex {
+                        store_id: 1,
+                        index_id: 1,
+                        name: s("uniq"),
+                        key_path: IdbKeyPath::Single(s("u")),
+                        unique: true,
+                        multi_entry: false,
+                        backfill: vec![],
+                    },
+                )
+                .unwrap();
+                run_op(
+                    e,
+                    client,
+                    tx,
+                    12,
+                    TxOp::CreateObjectStore {
+                        store_id: 2,
+                        name: s("drop_me"),
+                        key_path: None,
+                        auto_increment: false,
+                    },
+                )
+                .unwrap();
+            });
+        let mut next_req = 20_u64;
+
+        let blob_in = |bytes: &[u8]| BlobInput {
+            content_type: "application/octet-stream".to_owned(),
+            file: None,
+            data: bytes.to_vec(),
+        };
+
+        // 1. Write two records and verify payload size cap includes blob bytes.
+        let tx = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx,
+            IdbTransactionMode::ReadWrite,
+            vec![1, 2],
+            &mut events,
+        );
+        let too_big = run_op(
+            &mut engine,
+            client,
+            tx,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(99.0)),
+                    value: vec![1; 16],
+                    blobs: vec![BlobInput {
+                        content_type: String::new(),
+                        file: None,
+                        data: vec![0; MAX_IPC_PAYLOAD_BYTES],
+                    }],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        );
+        next_req += 1;
+        assert_eq!(too_big, Err(IdbError::PayloadTooLarge));
+
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(1.0)),
+                    value: b"r1".to_vec(),
+                    blobs: vec![blob_in(b"alpha-payload")],
+                    index_keys: vec![IdbWireIndexKeys {
+                        index_id: 1,
+                        keys: vec![IdbWireIndexKey::Exact(k_str("u1"))],
+                    }],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        next_req += 1;
+        run_op(
+            &mut engine,
+            client,
+            tx,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(2.0)),
+                    value: b"r2".to_vec(),
+                    blobs: vec![blob_in(b"beta-payload")],
+                    index_keys: vec![IdbWireIndexKeys {
+                        index_id: 1,
+                        keys: vec![IdbWireIndexKey::Exact(k_str("u2"))],
+                    }],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        next_req += 1;
+
+        // 2. SAVEPOINT rollback on unique-index violation while overwriting key 1 keeps alpha-payload intact.
+        let conflict = run_op(
+            &mut engine,
+            client,
+            tx,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(1.0)),
+                    value: b"r1-bad".to_vec(),
+                    blobs: vec![blob_in(b"should-rollback")],
+                    index_keys: vec![IdbWireIndexKeys {
+                        index_id: 1,
+                        keys: vec![IdbWireIndexKey::Exact(k_str("u2"))],
+                    }],
+                    no_overwrite: false,
+                },
+            },
+        );
+        next_req += 1;
+        assert_eq!(conflict, Err(IdbError::Constraint));
+        let TxOpResult::OptionalValue(Some(v1)) = run_op(
+            &mut engine,
+            client,
+            tx,
+            next_req,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+        )
+        .unwrap() else {
+            panic!("expected key 1");
+        };
+        next_req += 1;
+        let b1 = v1.blobs[0].clone();
+        let b1_num = b1.blob_number.unwrap();
+        assert_eq!(
+            read_all_blob_chunks(&mut engine, &b1, 4).unwrap(),
+            b"alpha-payload"
+        );
+        assert_eq!(
+            engine.read_blob_chunk(b1.instance_id, b1_num, b1.size, b1.size + 1, 4),
+            Err(BlobError::OutOfRange)
+        );
+        assert_eq!(
+            engine.read_blob_chunk(b1.instance_id, b1_num, b1.size + 1, 0, 4),
+            Err(BlobError::NotReadable)
+        );
+        events.clear();
+        engine.commit_transaction(client, tx, &mut events);
+
+        // 3. Overwrite key 1 while `b1` is pinned, then abort: `b1` must survive release.
+        let tx_abort = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx_abort,
+            IdbTransactionMode::ReadWrite,
+            vec![1],
+            &mut events,
+        );
+        run_op(
+            &mut engine,
+            client,
+            tx_abort,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(1.0)),
+                    value: b"r1-aborted".to_vec(),
+                    blobs: vec![blob_in(b"aborted-bytes")],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        next_req += 1;
+        // Also test anti-aliasing: write & read uncommitted key 3, then abort `tx_abort`.
+        run_op(
+            &mut engine,
+            client,
+            tx_abort,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(3.0)),
+                    value: b"r3-secret".to_vec(),
+                    blobs: vec![blob_in(b"secret1234")],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        next_req += 1;
+        let TxOpResult::OptionalValue(Some(v3_uncommitted)) = run_op(
+            &mut engine,
+            client,
+            tx_abort,
+            next_req,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(3.0)),
+            },
+        )
+        .unwrap() else {
+            panic!("expected uncommitted key 3");
+        };
+        next_req += 1;
+        let stale_ref = v3_uncommitted.blobs[0].clone();
+        events.clear();
+        engine.abort_transaction(client, tx_abort, IdbError::Abort, &mut events);
+
+        // Uncommitted ref is unreadable immediately after abort, and a new write of identical size
+        // must receive a strictly larger `blob_number` (no aliasing).
+        assert_eq!(
+            engine.read_blob_chunk(
+                stale_ref.instance_id,
+                stale_ref.blob_number.unwrap(),
+                stale_ref.size,
+                0,
+                10,
+            ),
+            Err(BlobError::NotReadable)
+        );
+        let tx_after = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx_after,
+            IdbTransactionMode::ReadWrite,
+            vec![1],
+            &mut events,
+        );
+        run_op(
+            &mut engine,
+            client,
+            tx_after,
+            next_req,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(3.0)),
+                    value: b"r3-fresh".to_vec(),
+                    blobs: vec![blob_in(b"other56789")],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        next_req += 1;
+        let TxOpResult::OptionalValue(Some(v3_fresh)) = run_op(
+            &mut engine,
+            client,
+            tx_after,
+            next_req,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(3.0)),
+            },
+        )
+        .unwrap() else {
+            panic!("expected fresh key 3");
+        };
+        next_req += 1;
+        assert!(v3_fresh.blobs[0].blob_number.unwrap() > stale_ref.blob_number.unwrap());
+        assert_eq!(
+            engine.read_blob_chunk(
+                stale_ref.instance_id,
+                stale_ref.blob_number.unwrap(),
+                stale_ref.size,
+                0,
+                10,
+            ),
+            Err(BlobError::NotReadable)
+        );
+        engine.release_blob(stale_ref.instance_id, stale_ref.blob_number.unwrap());
+        engine.release_blob(
+            v3_fresh.blobs[0].instance_id,
+            v3_fresh.blobs[0].blob_number.unwrap(),
+        );
+        events.clear();
+        engine.commit_transaction(client, tx_after, &mut events);
+
+        // Release `b1` after the aborted overwrite: key 1's blob row must STILL exist and be readable.
+        engine.release_blob(b1.instance_id, b1_num);
+        let tx_check = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx_check,
+            IdbTransactionMode::ReadWrite,
+            vec![1],
+            &mut events,
+        );
+        let TxOpResult::OptionalValue(Some(v1_again)) = run_op(
+            &mut engine,
+            client,
+            tx_check,
+            next_req,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+        )
+        .unwrap() else {
+            panic!("expected key 1 intact");
+        };
+        next_req += 1;
+        let b1_pinned = v1_again.blobs[0].clone();
+        assert_eq!(
+            read_all_blob_chunks(&mut engine, &b1_pinned, 6).unwrap(),
+            b"alpha-payload"
+        );
+
+        // 4. Delete key 1 (pinned -> deferred GC) and key 2 + 3 (unpinned -> immediate delete in savepoint).
+        run_op(
+            &mut engine,
+            client,
+            tx_check,
+            next_req,
+            TxOp::Delete {
+                store_id: 1,
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+        )
+        .unwrap();
+        next_req += 1;
+        run_op(
+            &mut engine,
+            client,
+            tx_check,
+            next_req,
+            TxOp::Clear { store_id: 1 },
+        )
+        .unwrap();
+        next_req += 1;
+        events.clear();
+        engine.commit_transaction(client, tx_check, &mut events);
+
+        // Pinned `b1_pinned` remains readable after Clear + Commit.
+        assert_eq!(
+            read_all_blob_chunks(&mut engine, &b1_pinned, 16).unwrap(),
+            b"alpha-payload"
+        );
+
+        // Release `b1_pinned` while a readonly transaction holds a snapshot; GC flushes once it completes.
+        let tx_ro = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx_ro,
+            IdbTransactionMode::ReadOnly,
+            vec![1],
+            &mut events,
+        );
+        assert_eq!(
+            run_op(
+                &mut engine,
+                client,
+                tx_ro,
+                next_req,
+                TxOp::Count {
+                    source: QuerySource::ObjectStore { store_id: 1 },
+                    range: IdbKeyRange::unbounded(),
+                },
+            )
+            .unwrap(),
+            TxOpResult::Count(0)
+        );
+        next_req += 1;
+        engine.release_blob(b1_pinned.instance_id, b1_pinned.blob_number.unwrap());
+        assert_eq!(engine.active_blob_lease_count(), 0);
+        events.clear();
+        engine.commit_transaction(client, tx_ro, &mut events);
+
+        // 5. delete_object_store cleans up inactive blobs inside store 2.
+        let tx_s2 = TransactionId(next_tx);
+        next_tx += 1;
+        engine.begin_transaction(
+            client,
+            conn,
+            tx_s2,
+            IdbTransactionMode::ReadWrite,
+            vec![2],
+            &mut events,
+        );
+        run_op(
+            &mut engine,
+            client,
+            tx_s2,
+            next_req,
+            TxOp::Put {
+                store_id: 2,
+                record: RecordInput {
+                    key: Some(k_num(1.0)),
+                    value: b"s2".to_vec(),
+                    blobs: vec![blob_in(b"store2-blob")],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+        events.clear();
+        engine.commit_transaction(client, tx_s2, &mut events);
+        engine.close_connection(client, conn, &mut events);
+
+        let (conn2, _) = open_and_upgrade(
+            &mut engine,
+            client,
+            &sk,
+            s("db"),
+            Some(2),
+            900,
+            |e, tx, _| {
+                run_op(e, client, tx, 901, TxOp::DeleteObjectStore { store_id: 2 }).unwrap();
+            },
+        );
+        engine.close_connection(client, conn2, &mut events);
+
+        if let Some(dir) = &dir {
+            assert_eq!(engine.open_store_count(), 0);
+            let files = db_file_names(dir);
+            assert_eq!(files.len(), 1);
+            assert_eq!(count_blob_rows(&dir.join(&files[0])), 0);
+        }
+        assert_eq!(engine.active_blob_lease_count(), 0);
+        let _ = next_tx;
+    }
+}
+
+#[test]
+fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
+    use protocol::blob::BlobError;
+
+    let tmp = TempDir::new("blob-lifecycle");
+    let dir = tmp.path();
+    std::fs::create_dir_all(&dir).unwrap();
+    // Stray retired artifacts left from a simulated crash must be swept on startup.
+    let stray_db = dir.join("db-deadbeef.deleted-7.sqlite");
+    let stray_journal = dir.join("db-deadbeef.deleted-7.sqlite-journal");
+    std::fs::write(&stray_db, b"junk").unwrap();
+    std::fs::write(&stray_journal, b"junk").unwrap();
+
+    let sk = origin_key("https://life.test/");
+    let client = ClientId(1);
+    let mut engine = IndexedDbEngine::new(Some(dir.clone()), 0);
+    assert!(!stray_db.exists());
+    assert!(!stray_journal.exists());
+
+    let (conn, _) = open_and_upgrade(
+        &mut engine,
+        client,
+        &sk,
+        s("main"),
+        Some(1),
+        1,
+        |e, tx, _| {
+            run_op(
+                e,
+                client,
+                tx,
+                2,
+                TxOp::CreateObjectStore {
+                    store_id: 1,
+                    name: s("s"),
+                    key_path: None,
+                    auto_increment: false,
+                },
+            )
+            .unwrap();
+            run_op(
+                e,
+                client,
+                tx,
+                3,
+                TxOp::Put {
+                    store_id: 1,
+                    record: RecordInput {
+                        key: Some(k_num(1.0)),
+                        value: b"v".to_vec(),
+                        blobs: vec![BlobInput {
+                            content_type: "text/plain".to_owned(),
+                            file: None,
+                            data: b"evict-and-reopen-data".to_vec(),
+                        }],
+                        index_keys: vec![],
+                        no_overwrite: false,
+                    },
+                },
+            )
+            .unwrap();
+        },
+    );
+    let mut events = Vec::new();
+    let tx1 = TransactionId(1);
+    engine.begin_transaction(
+        client,
+        conn,
+        tx1,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    let TxOpResult::OptionalValue(Some(val)) = run_op(
+        &mut engine,
+        client,
+        tx1,
+        4,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected blob record");
+    };
+    let pinned = val.blobs[0].clone();
+    events.clear();
+    engine.commit_transaction(client, tx1, &mut events);
+
+    // Delete the record while `pinned` stays active, then close so `max_idle_dbs = 0` evicts it.
+    let tx2 = TransactionId(2);
+    engine.begin_transaction(
+        client,
+        conn,
+        tx2,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+    run_op(&mut engine, client, tx2, 5, TxOp::Clear { store_id: 1 }).unwrap();
+    events.clear();
+    engine.commit_transaction(client, tx2, &mut events);
+    engine.close_connection(client, conn, &mut events);
+    assert_eq!(engine.open_store_count(), 0);
+
+    // Lazy reopen after LRU eviction serves the unlinked pinned blob without sweeping it.
+    assert_eq!(
+        read_all_blob_chunks(&mut engine, &pinned, 7).unwrap(),
+        b"evict-and-reopen-data"
+    );
+    assert_eq!(engine.open_store_count(), 0);
+
+    // Reopening the database through `open_database` while `pinned` stays active
+    // must NOT sweep the unlinked pinned row during `ensure_store_loaded`.
+    events.clear();
+    engine.open_database(client, RequestId(6), &sk, s("main"), Some(1), &mut events);
+    let IdbEvent::OpenSuccess {
+        connection_id: conn_mid,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected mid-lease OpenSuccess");
+    };
+    events.clear();
+    engine.close_connection(client, conn_mid, &mut events);
+    assert_eq!(engine.open_store_count(), 0);
+    assert_eq!(
+        read_all_blob_chunks(&mut engine, &pinned, 7).unwrap(),
+        b"evict-and-reopen-data"
+    );
+
+    // Releasing the final lease while evicted lazily reopens and removes the deferred blob row.
+    let db_path = dir.join(&db_file_names(&dir)[0]);
+    assert_eq!(count_blob_rows(&db_path), 1);
+    engine.release_blob(pinned.instance_id, pinned.blob_number.unwrap());
+    assert_eq!(count_blob_rows(&db_path), 0);
+
+    // Inject an orphan row directly while closed; reopening with zero active leases sweeps it.
+    {
+        let raw = sql::rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "INSERT INTO blobs (blob_number, data) VALUES (999, X'DEADBEEF')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(count_blob_rows(&db_path), 1);
+
+    events.clear();
+    engine.open_database(client, RequestId(10), &sk, s("main"), Some(1), &mut events);
+    let IdbEvent::OpenSuccess {
+        connection_id: conn2,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected reopen OpenSuccess");
+    };
+    let tx3 = TransactionId(3);
+    engine.begin_transaction(
+        client,
+        conn2,
+        tx3,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+    run_op(
+        &mut engine,
+        client,
+        tx3,
+        11,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: Some(k_num(1.0)),
+                value: b"survive-delete".to_vec(),
+                blobs: vec![BlobInput {
+                    content_type: "text/plain".to_owned(),
+                    file: None,
+                    data: b"retired-disk-blob".to_vec(),
+                }],
+                index_keys: vec![],
+                no_overwrite: false,
+            },
+        },
+    )
+    .unwrap();
+    let TxOpResult::OptionalValue(Some(ret_val)) = run_op(
+        &mut engine,
+        client,
+        tx3,
+        12,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected blob before delete");
+    };
+    let retired_ref = ret_val.blobs[0].clone();
+    events.clear();
+    engine.commit_transaction(client, tx3, &mut events);
+    engine.close_connection(client, conn2, &mut events);
+    // Orphan row 999 was swept on open, leaving only `retired-disk-blob`.
+    assert_eq!(count_blob_rows(&db_path), 1);
+
+    // deleteDatabase while `retired_ref` is active renames the file to `*.deleted-*.sqlite`.
+    events.clear();
+    engine.delete_database(client, RequestId(13), &sk, s("main"), &mut events);
+    assert_eq!(
+        events[0].event,
+        IdbEvent::DeleteSuccess {
+            request_id: RequestId(13),
+            old_version: 1,
+        }
+    );
+    assert_eq!(engine.retired_db_count(), 1);
+    assert!(!db_path.exists());
+    let retired_files: Vec<String> = list_all_files(&dir)
+        .into_iter()
+        .filter(|n| n.contains(".deleted-"))
+        .collect();
+    assert_eq!(retired_files.len(), 1);
+
+    // Immediately recreating the same DB name yields a fresh empty DB with a distinct DbInstanceId.
+    let (conn_new, meta_new) = open_and_upgrade(
+        &mut engine,
+        client,
+        &sk,
+        s("main"),
+        Some(1),
+        14,
+        |e, tx, _| {
+            run_op(
+                e,
+                client,
+                tx,
+                15,
+                TxOp::CreateObjectStore {
+                    store_id: 1,
+                    name: s("s"),
+                    key_path: None,
+                    auto_increment: false,
+                },
+            )
+            .unwrap();
+            run_op(
+                e,
+                client,
+                tx,
+                16,
+                TxOp::Put {
+                    store_id: 1,
+                    record: RecordInput {
+                        key: Some(k_num(1.0)),
+                        value: b"new".to_vec(),
+                        blobs: vec![BlobInput {
+                            content_type: "text/plain".to_owned(),
+                            file: None,
+                            data: b"brand-new-payload".to_vec(),
+                        }],
+                        index_keys: vec![],
+                        no_overwrite: false,
+                    },
+                },
+            )
+            .unwrap();
+        },
+    );
+    assert_eq!(meta_new.version, 1);
+    let tx4 = TransactionId(4);
+    engine.begin_transaction(
+        client,
+        conn_new,
+        tx4,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    let TxOpResult::OptionalValue(Some(new_val)) = run_op(
+        &mut engine,
+        client,
+        tx4,
+        17,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected new db record");
+    };
+    let new_ref = new_val.blobs[0].clone();
+    assert_ne!(new_ref.instance_id, retired_ref.instance_id);
+    assert_eq!(
+        read_all_blob_chunks(&mut engine, &retired_ref, 6).unwrap(),
+        b"retired-disk-blob"
+    );
+    assert_eq!(
+        read_all_blob_chunks(&mut engine, &new_ref, 6).unwrap(),
+        b"brand-new-payload"
+    );
+    // Dropping the final retired lease removes the `.deleted-` file from disk.
+    engine.release_blob(retired_ref.instance_id, retired_ref.blob_number.unwrap());
+    assert_eq!(engine.retired_db_count(), 0);
+    assert!(
+        list_all_files(&dir)
+            .into_iter()
+            .all(|n| !n.contains(".deleted-"))
+    );
+    assert_eq!(
+        engine.read_blob_chunk(
+            retired_ref.instance_id,
+            retired_ref.blob_number.unwrap(),
+            retired_ref.size,
+            0,
+            4,
+        ),
+        Err(BlobError::NotReadable)
+    );
+    engine.release_blob(new_ref.instance_id, new_ref.blob_number.unwrap());
+    events.clear();
+    engine.commit_transaction(client, tx4, &mut events);
+    engine.close_connection(client, conn_new, &mut events);
+
+    // Tampered SQLite blob row length after eviction fails `expected_size` check.
+    let (conn3, _) = {
+        events.clear();
+        engine.open_database(client, RequestId(20), &sk, s("main"), Some(1), &mut events);
+        match &events[0].event {
+            IdbEvent::OpenSuccess {
+                connection_id,
+                metadata,
+                ..
+            } => (*connection_id, metadata.clone()),
+            other => panic!("expected OpenSuccess, got {other:?}"),
+        }
+    };
+    let tx5 = TransactionId(5);
+    engine.begin_transaction(
+        client,
+        conn3,
+        tx5,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    let TxOpResult::OptionalValue(Some(tamper_val)) = run_op(
+        &mut engine,
+        client,
+        tx5,
+        21,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected blob to tamper");
+    };
+    let tamper_ref = tamper_val.blobs[0].clone();
+    events.clear();
+    engine.commit_transaction(client, tx5, &mut events);
+    engine.close_connection(client, conn3, &mut events);
+    {
+        let raw = sql::rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE blobs SET data = X'0102' WHERE blob_number = ?1",
+            sql::rusqlite::params![tamper_ref.blob_number.unwrap()],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        engine.read_blob_chunk(
+            tamper_ref.instance_id,
+            tamper_ref.blob_number.unwrap(),
+            tamper_ref.size,
+            0,
+            2,
+        ),
+        Err(BlobError::NotReadable)
+    );
+    engine.release_blob(tamper_ref.instance_id, tamper_ref.blob_number.unwrap());
+
+    // In-memory deleteDatabase retains DatabaseStore until the final active lease releases.
+    let mut mem = IndexedDbEngine::new(None, DEFAULT_MAX_IDLE_DBS);
+    let (mc, _) = open_and_upgrade(&mut mem, client, &sk, s("m"), Some(1), 1, |e, tx, _| {
+        run_op(
+            e,
+            client,
+            tx,
+            2,
+            TxOp::CreateObjectStore {
+                store_id: 1,
+                name: s("s"),
+                key_path: None,
+                auto_increment: false,
+            },
+        )
+        .unwrap();
+        run_op(
+            e,
+            client,
+            tx,
+            3,
+            TxOp::Put {
+                store_id: 1,
+                record: RecordInput {
+                    key: Some(k_num(1.0)),
+                    value: b"m".to_vec(),
+                    blobs: vec![BlobInput {
+                        content_type: "text/plain".to_owned(),
+                        file: None,
+                        data: b"memory-retired".to_vec(),
+                    }],
+                    index_keys: vec![],
+                    no_overwrite: false,
+                },
+            },
+        )
+        .unwrap();
+    });
+    events.clear();
+    mem.begin_transaction(
+        client,
+        mc,
+        TransactionId(1),
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    let TxOpResult::OptionalValue(Some(mv)) = run_op(
+        &mut mem,
+        client,
+        TransactionId(1),
+        4,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap() else {
+        panic!("expected mem blob");
+    };
+    let mref = mv.blobs[0].clone();
+    events.clear();
+    mem.commit_transaction(client, TransactionId(1), &mut events);
+    mem.close_connection(client, mc, &mut events);
+    events.clear();
+    mem.delete_database(client, RequestId(5), &sk, s("m"), &mut events);
+    assert_eq!(mem.retired_db_count(), 1);
+    assert_eq!(
+        read_all_blob_chunks(&mut mem, &mref, 5).unwrap(),
+        b"memory-retired"
+    );
+    mem.release_blob(mref.instance_id, mref.blob_number.unwrap());
+    assert_eq!(mem.retired_db_count(), 0);
+
+    // IndexedDbContext background-thread round-trip and post-close ShuttingDown result.
+    let captured: Arc<Mutex<Vec<IdbEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let ctx = IndexedDbContext::new(None, Arc::new(move |_, ev| sink.lock().unwrap().push(ev)));
+    ctx.open_database(client, RequestId(1), sk, s("ctx"), Some(1));
+    assert!(ctx.flush());
+    let upgrade_tx = match &captured.lock().unwrap()[0] {
+        IdbEvent::UpgradeNeeded { transaction_id, .. } => *transaction_id,
+        other => panic!("expected UpgradeNeeded, got {other:?}"),
+    };
+    ctx.submit_op(
+        client,
+        upgrade_tx,
+        RequestId(2),
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("s"),
+            key_path: None,
+            auto_increment: false,
+        },
+    );
+    ctx.submit_op(
+        client,
+        upgrade_tx,
+        RequestId(3),
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: Some(k_num(1.0)),
+                value: b"c".to_vec(),
+                blobs: vec![BlobInput {
+                    content_type: "text/plain".to_owned(),
+                    file: None,
+                    data: b"context-stream".to_vec(),
+                }],
+                index_keys: vec![],
+                no_overwrite: false,
+            },
+        },
+    );
+    ctx.submit_op(
+        client,
+        upgrade_tx,
+        RequestId(4),
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    );
+    ctx.commit_transaction(client, upgrade_tx);
+    assert!(ctx.flush());
+    let cref = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|ev| match ev {
+            IdbEvent::OpResult {
+                request_id: RequestId(4),
+                result: Ok(TxOpResult::OptionalValue(Some(v))),
+                ..
+            } => Some(v.blobs[0].clone()),
+            _ => None,
+        })
+        .expect("context Get result");
+    let cnum = cref.blob_number.unwrap();
+    assert_eq!(
+        ctx.read_blob_chunk(cref.instance_id, cnum, cref.size, 0, 7),
+        Ok(b"context".to_vec())
+    );
+    assert_eq!(
+        ctx.read_blob_chunk(cref.instance_id, cnum, cref.size, 7, 7),
+        Ok(b"-stream".to_vec())
+    );
+    ctx.release_blob(cref.instance_id, cnum);
+    assert!(ctx.flush());
+    assert_eq!(
+        ctx.read_blob_chunk(cref.instance_id, cnum, cref.size, 0, 1),
+        Err(BlobError::NotReadable)
+    );
+    ctx.close();
+    assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(
+        ctx.read_blob_chunk(DbInstanceId(1), 1, 1, 0, 1),
+        Err(BlobError::ShuttingDown)
     );
 }

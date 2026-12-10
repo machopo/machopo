@@ -1,0 +1,285 @@
+timeout = 300
+
+[[mutant]]
+name = "blob_storage_register_items_reader_skips_overflow"
+file = "crates/blob_storage/src/lib.rs"
+from = '''            if let BlobItem::File { offset, len, .. } | BlobItem::Reader { offset, len, .. } = &item
+                && offset.checked_add(*len).is_none()
+            {
+                return Err(BlobError::SizeOverflow);
+            }'''
+to = '''            if let BlobItem::File { offset, len, .. } = &item
+                && offset.checked_add(*len).is_none()
+            {
+                return Err(BlobError::SizeOverflow);
+            }'''
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "blob_storage",
+    "--test",
+    "it",
+    "reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "blob_storage_slice_reader_ignores_skip"
+file = "crates/blob_storage/src/stream.rs"
+from = '''                let new_offset = reader_offset
+                    .checked_add(remaining_skip)'''
+to = '''                let new_offset = reader_offset
+                    .checked_add(0)'''
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "blob_storage",
+    "--test",
+    "it",
+    "reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "blob_storage_read_reader_chunk_allows_eof"
+file = "crates/blob_storage/src/stream.rs"
+from = "    if filled == 0 || filled > to_read {"
+to = "    if filled > to_read {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "blob_storage",
+    "--test",
+    "it",
+    "reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "blob_storage_read_reader_chunk_allows_overshoot"
+file = "crates/blob_storage/src/stream.rs"
+from = "    if filled == 0 || filled > to_read {"
+to = "    if filled == 0 {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "blob_storage",
+    "--test",
+    "it",
+    "reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_readonly_header_rejects_v1"
+file = "crates/indexed_db/src/store.rs"
+from = "    if !(1..=max_schema_version).contains(&schema_version) {"
+to = "    if schema_version != max_schema_version {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_validate_blob_inputs_skips_value_cap"
+file = "crates/indexed_db/src/store.rs"
+from = "    if value_len > MAX_IPC_PAYLOAD_BYTES || blobs.len() > MAX_BLOB_ITEMS {"
+to = "    if blobs.len() > MAX_BLOB_ITEMS {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "crud_autoincrement_and_savepoint_rollback",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_validate_blob_inputs_ignores_blob_len"
+file = "crates/indexed_db/src/store.rs"
+from = '''        total = total
+            .checked_add(blob.data.len())'''
+to = '''        total = total
+            .checked_add(0)'''
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_read_blob_skips_expected_size"
+file = "crates/indexed_db/src/store.rs"
+from = "    if actual_size != expected_size {"
+to = "    if false && actual_size != expected_size {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_read_blob_skips_offset_check"
+file = "crates/indexed_db/src/store.rs"
+from = "    if offset > expected_size {"
+to = "    if false && offset > expected_size {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_write_allocates_row_for_empty_blob"
+file = "crates/indexed_db/src/store.rs"
+from = "        let blob_number = if blob.data.is_empty() {"
+to = "        let blob_number = if false && blob.data.is_empty() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v1_catalog_rebuild_and_v2_migration_preserve_existing_records",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_delete_or_defer_ignores_active"
+file = "crates/indexed_db/src/store.rs"
+from = "        if is_blob_active(blob_number) {"
+to = "        if false && is_blob_active(blob_number) {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_reload_metadata_rewinds_next_blob_number"
+file = "crates/indexed_db/src/store.rs"
+from = "        self.next_blob_number = self.next_blob_number.max(next_blob_number);"
+to = "        self.next_blob_number = next_blob_number;"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_startup_skips_retired_sweep"
+file = "crates/indexed_db/src/engine.rs"
+from = "            sweep_retired_files(dir);"
+to = "            let _ = dir;"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_ensure_store_sweeps_when_active"
+file = "crates/indexed_db/src/engine.rs"
+from = "            if has_active {"
+to = "            if false && has_active {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_ensure_store_skips_orphan_sweep"
+file = "crates/indexed_db/src/engine.rs"
+from = "                store.sweep_orphan_blobs().map_err(|err| match err {"
+to = "                Ok::<(), StoreError>(()).map_err(|err| match err {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "indexed_db_destroy_ignores_committed_active"
+file = "crates/indexed_db/src/engine.rs"
+from = "        if has_committed_active {"
+to = "        if false && has_committed_active {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "indexed_db",
+    "--test",
+    "it",
+    "schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen",
+    "--",
+    "--exact",
+]

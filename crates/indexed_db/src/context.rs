@@ -9,12 +9,13 @@ use std::thread;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use protocol::blob::BlobError;
 use protocol::indexed_db::{IdbString, IdbTransactionMode};
 use site::StorageKey;
 
 use crate::{
-    ClientId, ConnectionId, DEFAULT_MAX_IDLE_DBS, IdbError, IdbEvent, IndexedDbEngine, RequestId,
-    TransactionId, TxOp,
+    ClientId, ConnectionId, DEFAULT_MAX_IDLE_DBS, DbInstanceId, IdbError, IdbEvent,
+    IndexedDbEngine, RequestId, TransactionId, TxOp,
 };
 
 /// Callback receiving outbound IndexedDB replies and lifecycle events from the
@@ -73,6 +74,18 @@ enum Command {
     },
     ForgetClient {
         client: ClientId,
+    },
+    ReadBlobChunk {
+        instance_id: DbInstanceId,
+        blob_number: i64,
+        expected_size: u64,
+        offset: u64,
+        max_len: usize,
+        reply: Sender<Result<Vec<u8>, BlobError>>,
+    },
+    ReleaseBlob {
+        instance_id: DbInstanceId,
+        blob_number: i64,
     },
     Flush(Sender<()>),
     Close,
@@ -240,6 +253,47 @@ impl IndexedDbContext {
         self.send(Command::ForgetClient { client });
     }
 
+    /// Reads up to `max_len` bytes starting at `offset` from an active blob
+    /// lease on the background thread (intended to run from a blocking worker).
+    pub fn read_blob_chunk(
+        &self,
+        instance_id: DbInstanceId,
+        blob_number: i64,
+        expected_size: u64,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, BlobError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(BlobError::ShuttingDown);
+        }
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        if self
+            .shared
+            .to_thread
+            .send(Command::ReadBlobChunk {
+                instance_id,
+                blob_number,
+                expected_size,
+                offset,
+                max_len,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(BlobError::ShuttingDown);
+        }
+        rx.recv().unwrap_or(Err(BlobError::ShuttingDown))
+    }
+
+    /// Releases one active reference for `(instance_id, blob_number)` on the
+    /// background thread.
+    pub fn release_blob(&self, instance_id: DbInstanceId, blob_number: i64) {
+        self.send(Command::ReleaseBlob {
+            instance_id,
+            blob_number,
+        });
+    }
+
     /// Blocks until every previously queued command has finished running or the
     /// background thread exits.
     pub fn flush(&self) -> bool {
@@ -337,6 +391,26 @@ fn run_loop(mut engine: IndexedDbEngine, rx: Receiver<Command>, on_event: OnEven
                 error,
             } => engine.abort_transaction(client, transaction_id, error, &mut events),
             Command::ForgetClient { client } => engine.forget_client(client, &mut events),
+            Command::ReadBlobChunk {
+                instance_id,
+                blob_number,
+                expected_size,
+                offset,
+                max_len,
+                reply,
+            } => {
+                let _ = reply.send(engine.read_blob_chunk(
+                    instance_id,
+                    blob_number,
+                    expected_size,
+                    offset,
+                    max_len,
+                ));
+            }
+            Command::ReleaseBlob {
+                instance_id,
+                blob_number,
+            } => engine.release_blob(instance_id, blob_number),
             Command::Flush(done) => drop(done),
             Command::Close => break,
         }

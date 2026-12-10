@@ -41,6 +41,7 @@ mod store;
 
 pub use context::{IndexedDbContext, OnEvent};
 pub use engine::IndexedDbEngine;
+use protocol::blob::WireFileInfo;
 use protocol::indexed_db::{
     EncodedIdbKey, IdbCursorDirection, IdbDatabaseInfo, IdbDatabaseMetadata, IdbIndexMetadata,
     IdbKeyPath, IdbKeyRange, IdbObjectStoreMetadata, IdbString, IdbWireIndexKeys,
@@ -77,6 +78,55 @@ pub struct TransactionId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CursorId(pub u64);
 
+/// Monotonic identifier distinguishing one live or retired SQLite database
+/// instance from a later database re-created under the same `(storage_key, name)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DbInstanceId(pub u64);
+
+/// One pre-fetched `Blob` / `File` payload stored alongside a record write in
+/// IndexedDB schema v2. Empty payloads persist metadata only with
+/// `blob_number = NULL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobInput {
+    pub content_type: String,
+    pub file: Option<WireFileInfo>,
+    pub data: Vec<u8>,
+}
+
+/// Metadata and active-lease coordinates returned for one `Blob` / `File` slot
+/// attached to a read record.
+///
+/// When `blob_number` is `Some(n)`, [`IndexedDbEngine`] has incremented the
+/// active reference count for `(instance_id, n)`; the caller must eventually
+/// call `release_blob(instance_id, n)` exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlobRef {
+    pub instance_id: DbInstanceId,
+    pub blob_number: Option<i64>,
+    pub size: u64,
+    pub content_type: String,
+    pub file: Option<WireFileInfo>,
+}
+
+/// Opaque serialized record value paired with its out-of-band schema v2 blob
+/// descriptor side table (`blobs[i]` corresponds to `slot_index = i`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredValue {
+    pub value: Vec<u8>,
+    pub blobs: Vec<StoredBlobRef>,
+}
+
+impl StoredValue {
+    /// Wraps serialized bytes that carry no external `Blob` / `File` slots.
+    #[must_use]
+    pub fn inline(value: Vec<u8>) -> Self {
+        Self {
+            value,
+            blobs: Vec::new(),
+        }
+    }
+}
+
 /// Domain errors mapped directly to IndexedDB `DOMException` names on the
 /// renderer side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,15 +162,18 @@ pub struct IndexKeys {
 pub struct RecordInput {
     pub key: Option<EncodedIdbKey>,
     pub value: Vec<u8>,
+    pub blobs: Vec<BlobInput>,
     pub index_keys: Vec<IdbWireIndexKeys>,
     pub no_overwrite: bool,
 }
 
-/// Primary key and opaque serialized value stored in an object store.
+/// Primary key, opaque serialized value, and schema v2 blob descriptors stored
+/// in an object store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordEntry {
     pub key: EncodedIdbKey,
     pub value: Vec<u8>,
+    pub blobs: Vec<StoredBlobRef>,
 }
 
 /// Existing record's extracted keys supplied when creating or populating an
@@ -144,6 +197,7 @@ pub struct CursorEntry {
     pub key: EncodedIdbKey,
     pub primary_key: EncodedIdbKey,
     pub value: Option<Vec<u8>>,
+    pub blobs: Vec<StoredBlobRef>,
 }
 
 /// Single operation queued onto an IndexedDB transaction.
@@ -240,6 +294,7 @@ pub enum TxOp {
     CursorUpdate {
         cursor_id: CursorId,
         value: Vec<u8>,
+        blobs: Vec<BlobInput>,
         index_keys: Vec<IndexKeys>,
     },
     CursorDelete {
@@ -254,14 +309,46 @@ pub enum TxOpResult {
     ObjectStoreCreated(IdbObjectStoreMetadata),
     IndexCreated(IdbIndexMetadata),
     Key(EncodedIdbKey),
-    OptionalValue(Option<Vec<u8>>),
+    OptionalValue(Option<StoredValue>),
     OptionalRecord(Option<RecordEntry>),
     OptionalKey(Option<EncodedIdbKey>),
-    Values(Vec<Vec<u8>>),
+    Values(Vec<StoredValue>),
     Keys(Vec<EncodedIdbKey>),
     Count(u64),
     Records(Vec<RecordEntry>),
     Cursor(Option<CursorEntry>),
+}
+
+impl TxOpResult {
+    /// Visits every [`StoredBlobRef`] emitted inside this operation result in
+    /// record and slot order.
+    pub fn for_each_blob(&self, mut f: impl FnMut(&StoredBlobRef)) {
+        match self {
+            Self::OptionalValue(Some(entry)) => entry.blobs.iter().for_each(&mut f),
+            Self::OptionalRecord(Some(entry)) => entry.blobs.iter().for_each(&mut f),
+            Self::Values(entries) => {
+                for entry in entries {
+                    entry.blobs.iter().for_each(&mut f);
+                }
+            }
+            Self::Records(entries) => {
+                for entry in entries {
+                    entry.blobs.iter().for_each(&mut f);
+                }
+            }
+            Self::Cursor(Some(entry)) => entry.blobs.iter().for_each(&mut f),
+            Self::Unit
+            | Self::ObjectStoreCreated(_)
+            | Self::IndexCreated(_)
+            | Self::Key(_)
+            | Self::OptionalValue(None)
+            | Self::OptionalRecord(None)
+            | Self::OptionalKey(_)
+            | Self::Keys(_)
+            | Self::Count(_)
+            | Self::Cursor(None) => {}
+        }
+    }
 }
 
 /// Outbound notification targeted at a specific [`ClientId`].
