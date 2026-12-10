@@ -1276,6 +1276,16 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
     #[inline(never)]
     fn throw(&mut self, error: ApiError) {
         K::note_thrown(&mut self.noted);
+        // What the operation left (one that changed the tree before it
+        // failed queued records) is reported before the exception is
+        // thrown, not after: V8 forgets a pending exception at its next
+        // call that may run script (`FunctionTemplate::GetFunction`, by
+        // which the mutation observers' microtask is queued, is one), and
+        // the call would return `undefined`. Script's own exception
+        // (`ApiError::Thrown`) is pending already; nothing is left over
+        // it, as what runs script for an operation reports first
+        // (`state::report_before_script`).
+        self.report();
         // What the operation left before it failed isn't the result.
         self.with_scoped(|scoped| scoped.throw_error(error));
     }
@@ -2474,6 +2484,7 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         element: &Persistent<Node>,
     ) -> bool {
         self.info.with_scope(|mut scope, _| {
+            crate::state::report_before_script(&mut scope);
             crate::listeners::call_constructor(&mut scope, |scope| {
                 front::upgrade_element(scope, definition, element)
             })
@@ -2487,6 +2498,7 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         callback: dom_api::LifecycleCallback,
     ) {
         self.info.with_scope(|mut scope, _| {
+            crate::state::report_before_script(&mut scope);
             crate::listeners::call_function(&mut scope, |scope| {
                 front::call_lifecycle_callback(scope, element, definition, callback);
             });
@@ -2650,17 +2662,13 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         })
     }
 
-    fn update_elements(&mut self) {
-        self.info
-            .with_scope(|mut scope, _| crate::state::update_elements(&mut scope));
-    }
-
     fn run_classic_script(
         &mut self,
         document: &dom::NodeRoot,
         script: &dom_api::ClassicScript<'_>,
     ) {
         self.info.with_scope(|mut scope, _| {
+            crate::state::report_before_script(&mut scope);
             dom_api::ScriptHost::run_classic_script(
                 &mut crate::listeners::Host { scope: &mut scope },
                 document,

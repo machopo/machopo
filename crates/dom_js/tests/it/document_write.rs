@@ -1590,3 +1590,46 @@ fn open_does_nothing_as_the_document_unloads() {
     assert_eq!(page.eval("document.readyState"), "complete");
     assert_eq!(page.body_children(), "kept");
 }
+
+/// A call that fails in a written script throws, with what `write` left
+/// still to report (the mutation observers' microtask, for the nodes it
+/// parsed before the script): the member's own exception, and script's
+/// let through a member. The observers' microtask is queued with the
+/// record, before any the written script queues.
+#[test]
+fn a_call_in_a_written_script_throws_with_records_to_deliver() {
+    let cases = [
+        (
+            "document.createElement('')",
+            "call InvalidCharacterError | before | records | written | after",
+        ),
+        (
+            "walker.nextNode()",
+            "call filtered | before | records | written | after",
+        ),
+        (
+            "customElements.define('x-u', class extends HTMLElement { \
+               static get disabledFeatures() { throw new Error('read'); } })",
+            "call read | before | records | written | after",
+        ),
+    ];
+    for (call, expected) in cases {
+        let mut page = Page::load(&format!(
+            "<body><script>\
+             var log = [];\
+             new MutationObserver(function () {{ log.push('records'); }})\
+               .observe(document, {{ childList: true, subtree: true }});\
+             var walker = document.createTreeWalker(document, 1, function () {{ throw new Error('filtered'); }});\
+             function attempt() {{\
+               try {{ log.push('call returned ' + ({call})); }}\
+               catch (e) {{ log.push('call ' + (e.name === 'Error' ? e.message : e.name)); }}\
+             }}\
+             Promise.resolve().then(function () {{ log.push('before'); }});\
+             document.write('<p>x</p><script>Promise.resolve().then(function () {{ log.push(\"written\"); }});' +\
+               'attempt();<\\/script>');\
+             Promise.resolve().then(function () {{ log.push('after'); }});\
+             </script>"
+        ));
+        assert_eq!(page.eval("log.slice(0, 5).join(' | ')"), expected, "{call}");
+    }
+}

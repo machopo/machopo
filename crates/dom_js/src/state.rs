@@ -408,6 +408,19 @@ pub(crate) fn report(scope: &mut Scope<'_, '_, '_>) {
     report_these(scope, microtasks, used);
 }
 
+/// `report`, as a member's operation is about to run script of its own
+/// (a custom element reaction it left, a script `document.write()`
+/// wrote): what it left so far is done first, not as the member returns.
+/// The mutation observers' microtask comes before any that script queues
+/// (DOM queues it with the first record); the iframes' and script
+/// elements' steps come before the reactions (HTML's post-connection
+/// steps: Blink makes an iframe's frame, and runs a script, as it is
+/// inserted); and a call that script makes finds none of the operation's
+/// left to report as its own.
+pub(crate) fn report_before_script(scope: &mut Scope<'_, '_, '_>) {
+    report(scope);
+}
+
 /// The DOM's used bytes, if they moved enough since V8 was last told
 /// (noted as told).
 #[inline(always)]

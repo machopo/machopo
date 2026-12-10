@@ -501,9 +501,6 @@ pub trait ScriptFront: Front {
     where
         Self: Sized,
     {
-        if self.read(|cx, _| cx.has_element_changes()) {
-            self.update_elements();
-        }
         let Some(queue) = self.mutate(|cx, _| cx.take_left_element_queue()) else {
             return;
         };
@@ -727,13 +724,6 @@ pub trait ScriptFront: Front {
         let _ = (request, timeout);
         unreachable!("a front end binding `XMLHttpRequest.send` performs sync fetches")
     }
-
-    /// The iframes' and script elements' steps for what the operation did
-    /// to them (`frame::update_elements`), before its custom element
-    /// reactions are invoked: HTML's post-connection steps come first, as
-    /// Blink makes an iframe's frame, and runs a script, as it is
-    /// inserted. Nothing by default: a front end with neither.
-    fn update_elements(&mut self) {}
 }
 
 pub trait Front: DictFront {

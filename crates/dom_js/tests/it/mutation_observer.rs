@@ -106,3 +106,116 @@ fn a_node_keeps_its_observer() {
     env.checkpoint();
     assert_eq!(env.eval("calls"), "1");
 }
+
+/// A DOM call that fails inside a custom element reaction throws, with
+/// what the operation that ran the reaction left still to report (the
+/// mutation observers' microtask: it queued the first record), and so does
+/// script's own exception let through a member (a node filter's, a getter
+/// `define` reads). The observers' microtask is queued with the record,
+/// before any the reaction queues.
+#[test]
+fn a_call_in_a_reaction_throws_with_records_to_deliver() {
+    let mut env = Env::window("about:blank");
+    env.eval(
+        "var log = []; \
+         var root = document.documentElement || document.appendChild(document.createElement('html')); \
+         new MutationObserver(function (r) { log.push('records ' + r.length); }) \
+           .observe(root, { childList: true, subtree: true, attributes: true }); \
+         var run; \
+         function attempt(label, call) { \
+           try { log.push(label + ' returned ' + call()); } \
+           catch (e) { log.push(label + ' ' + (e.name === 'Error' ? e.message : e.name)); } \
+         } \
+         customElements.define('x-t', class extends HTMLElement { \
+           static observedAttributes = ['a']; \
+           connectedCallback() { run(); } \
+           attributeChangedCallback() { run(); } \
+         }); \
+         var el = document.createElement('x-t');",
+    );
+    let cases = [
+        // The first call, which found the records to deliver, and the next.
+        (
+            "run = function () { \
+               attempt('first', () => document.createElement('')); \
+               attempt('second', () => document.createElement('')); \
+             }; root.appendChild(el);",
+            "first InvalidCharacterError | second InvalidCharacterError | records 1",
+        ),
+        (
+            "run = function () { attempt('attribute', () => document.createElement('')); }; \
+             el.setAttribute('a', '1');",
+            "attribute InvalidCharacterError | records 1",
+        ),
+        // A getter, which doesn't report after it, throws as well.
+        (
+            "run = function () { attempt('getter', () => new Range().setStart(root, 9)); }; \
+             el.setAttribute('a', '2');",
+            "getter IndexSizeError | records 1",
+        ),
+        // Script's own exception, through the member that called it.
+        (
+            "run = function () { \
+               var walker = document.createTreeWalker(root, 1, function () { throw new Error('filtered'); }); \
+               attempt('filter', () => walker.nextNode()); \
+             }; el.setAttribute('a', '3');",
+            "filter filtered | records 1",
+        ),
+        (
+            "run = function () { \
+               attempt('define', () => customElements.define('x-u', class extends HTMLElement { \
+                 static get disabledFeatures() { throw new Error('read'); } \
+               })); \
+             }; el.setAttribute('a', '4');",
+            "define read | records 1",
+        ),
+        // The observers' microtask was queued with the record: before the
+        // reaction's.
+        (
+            "run = function () { Promise.resolve().then(() => log.push('reaction')); }; \
+             Promise.resolve().then(() => log.push('before')); \
+             el.setAttribute('a', '5'); \
+             Promise.resolve().then(() => log.push('after'));",
+            "before | records 1 | reaction | after",
+        ),
+        // Before an upgrade's constructor too (queued before `super()`,
+        // itself a call that reports).
+        (
+            "customElements.define('x-w', class extends HTMLElement { \
+               constructor() { Promise.resolve().then(() => log.push('constructor')); super(); } \
+             }); \
+             Promise.resolve().then(() => log.push('before')); \
+             el.innerHTML = '<x-w></x-w>'; \
+             Promise.resolve().then(() => log.push('after'));",
+            "before | records 1 | constructor | after",
+        ),
+    ];
+    for (script, expected) in cases {
+        env.eval("log = [];");
+        env.eval(script);
+        env.checkpoint();
+        assert_eq!(env.eval("log.join(' | ')"), expected, "{script}");
+    }
+}
+
+/// An operation that fails after it changed the tree throws, with its own
+/// record to deliver: a range in a comment takes its data out, then can't
+/// put the new parent in.
+#[test]
+fn an_operation_that_fails_after_it_changed_the_tree_throws() {
+    let mut env = Env::window("about:blank");
+    env.eval(
+        "var log = []; var comment = document.createComment('abcdef'); \
+         new MutationObserver(function (r) { log.push('records ' + r.length); }) \
+           .observe(comment, { characterData: true }); \
+         var range = new Range(); range.setStart(comment, 1); range.setEnd(comment, 3); \
+         try { log.push('returned ' + range.surroundContents(document.createElement('span'))); } \
+         catch (e) { log.push(e.name); } \
+         log.push(comment.data);",
+    );
+    env.checkpoint();
+    assert_eq!(
+        env.eval("log.join(' | ')"),
+        "HierarchyRequestError | adef | records 1"
+    );
+}
