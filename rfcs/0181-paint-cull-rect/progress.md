@@ -1153,3 +1153,26 @@ Speedometer（使用者要量，2026-12-10）。4a 的 commit `d3b6c770` 對 4c 
 - 記錄的 item 和分 layer 不再跟著文件的長度。移動時都比 Chrome 快；每個 frame 捲 100 px 時差不多（4c 那一節的「捲動」）；不到兩個畫面高的頁面（合成的 30 段）和開始時一樣（4b 量的）。
 - 還跟著長度的是走訪：很多段落時記錄那一步每個子盒子判斷一次、記下被裁掉的（4b 那一節的取樣），同一段裡很多行時每一行判斷一次。Chrome 也是，但很多段落的頁面換顏色時 machopo 比它慢（10000 段 3.28 對 2.37 ms）；直接找到第一個畫得到的子盒子和行列在 README 的「之後的可能」。
 - 很多段落的頁面上 4c 比 4b 慢約一成，是東西放的位置，使用者接受（4c 那一節，README 的第 25 條）。
+
+### merge 之後重新取樣（2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
+
+整套 Speedometer 和兩邊的取樣（使用者要求），merge 之後的 `main`（`b7d115cf`），同一天接連量；`docs/performance-gaps.md` 照它改寫。`bench.py speedometer`（10 個 iteration）、`--sample --iterations 5`、`--sample --browser chrome --iterations 5`（Fedora 的 Chromium 158.0.8127.88）。
+
+- 計時：machopo 704.2 ms／iteration、Chrome for Testing 152 677.3 ms，各 suite 比值的幾何平均 1.061（2026-12-08 是 711.1 對 671.5，1.09）。
+- 沒有 PGO 的 Chromium 不取樣時 829.1 ms，machopo 對它的幾何平均 0.883（2026-12-08 是 0.895）；它對 Chrome for Testing 每個 suite 1.07 到 1.46 倍，幾何平均 1.202。
+- paint 這一類 47.0 → 34.7 ms（Chromium 48.0 → 50.5）；照 Chrome for Testing 的時間換算，差 +9.1 → −5.7。Chromium 的 paint 裡有 6.6 ms 是 Skia 替文字量 glyph（`ShapeResultView::ComputeInkBounds` 和 HarfBuzz 的 advance 呼叫的），machopo 對應的在文字和 box layout。
+- layout 之後的工作照階段（樣本的 stack 上碰到的第一個階段，machopo 在 `update_lifecycle_and_layers` 底下、Chromium 在 `RequestMainFrameUpdate` 底下；Chromium 的 pre-paint 連同 `PaintLayer::UpdateDescendantDependentFlags`；取樣本身的不算），ms：
+
+| 階段 | 2026-12-08 | 這次 | Chromium |
+| --- | ---: | ---: | ---: |
+| pre-paint | 7.2 | 7.2 | 23.3 |
+| 記錄 display item | 26.5 | 16.7 | 20.2 |
+| 分 layer、raster invalidation | 10.5 | 6.7 | 7.3 |
+| scroll hit test 和 frame 歸屬的區域 | 2.6 | 1.4 | 0.7（在上一列裡） |
+| 其他 | 1.5 | 1.9 | 4.0 |
+| 合計 | 48.3 | 33.9 | 54.7（2026-12-08 是 57.5） |
+
+- 記錄：`text_run` 2.7 → 0.6、`background` 2.6 → 1.1、`memmove` 1.9 → 0.8 ms（樣本最裡面的函式）；丟掉上一次的 `Subsequence` 2.1 沒有變；判斷 cull rect 本身 0.8。分 layer：重建 display list 4.5 → 3.1，raster invalidation 3.35 → 2.0。區域：`frame_attribution_region` 2.0 → 0.9。
+- 其他類別兩次之間也動了幾 ms，Chromium 這一側（同一個 binary）也是：box layout 77.0 → 73.5、DOM 83.2 → 87.5、GC 19.7 → 16.9。machopo 的 box layout 63.3 → 65.4 裡約 1 ms 是 layout 時量的墨水範圍（`layout::ink`），文字的 `fragments_sharing` 2.9（2026-12-07）→ 4.4 是逐 glyph 讀墨水範圍的迴圈 inline 在裡面（第 2 段那一節）。
+- 兩次之間 `main` 上還加了 taffy 0.16.1 和 CSS sizing、backdrop-filter、`XMLHttpRequest`、IndexedDB 等，合計的變化不全是這份 RFC 的；它自己前後互比的是上面的「Speedometer」（幾何平均約 −3.2%）。
+- 順帶看到、沒有改的：「other」裡 1.0 ms 是每次跑完 DOM 的 task 找要抓的樣式表時，先替每個 frame 把 DevTools token 寫成十六進位的字串（`Frames::send_sheet_fetches` 呼叫 `fmt_hex_token`），沒有要抓的也寫。
