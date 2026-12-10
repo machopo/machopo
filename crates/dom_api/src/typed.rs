@@ -8826,8 +8826,14 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::NodeIterator(_) => const { crate::declare::interface_index("NodeIterator") },
         ObjectRef::TreeWalker(_) => const { crate::declare::interface_index("TreeWalker") },
         ObjectRef::Selection(_) => const { crate::declare::interface_index("Selection") },
-        ObjectRef::CssStyleDeclaration(_) => {
-            const { crate::declare::interface_index("CSSStyleProperties") }
+        ObjectRef::CssStyleDeclaration(declaration) => {
+            if let dom::DeclarationOwner::Rule(rule) = cx.style_declaration_owner(declaration)
+                && cx.css_rule_kind(rule) == dom::RuleKind::FontFace
+            {
+                const { crate::declare::interface_index("CSSFontFaceDescriptors") }
+            } else {
+                const { crate::declare::interface_index("CSSStyleProperties") }
+            }
         }
         ObjectRef::MutationObserver(_) => {
             const { crate::declare::interface_index("MutationObserver") }
@@ -8898,6 +8904,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("CSSKeyframesRule") }
             }
             dom::RuleKind::Keyframe => const { crate::declare::interface_index("CSSKeyframeRule") },
+            dom::RuleKind::FontFace => const { crate::declare::interface_index("CSSFontFaceRule") },
         },
         ObjectRef::CssRuleList(_) => const { crate::declare::interface_index("CSSRuleList") },
         ObjectRef::MediaList(_) => const { crate::declare::interface_index("MediaList") },

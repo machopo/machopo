@@ -73,6 +73,19 @@ fn set_rule_block<'gc>(
     cx.set_css_rule(rule, changed);
 }
 
+fn font_face_rule<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssStyleDeclaration>,
+) -> Option<(Gc<'gc, dom::CssRule>, Arc<css::FontFaceRule>)> {
+    let DeclarationOwner::Rule(rule) = cx.style_declaration_owner(this) else {
+        return None;
+    };
+    match cx.css_rule(rule) {
+        css::CssRule::FontFace(font_face) => Some((rule, font_face)),
+        _ => None,
+    }
+}
+
 /// The computed style `this` shows, if it is a computed declaration's:
 /// its element and which of its styles.
 fn computed<'gc>(
@@ -183,6 +196,9 @@ pub(crate) fn css_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssStyleDeclaration>,
 ) -> Result<DomStr<'gc>, ApiError> {
+    if let Some((_, font_face)) = font_face_rule(cx, this) {
+        return Ok(DomStr::fresh(font_face.declarations_css_text()));
+    }
     Ok(DomStr::fresh(read(cx, this, CssPropertyValueSet::css_text)))
 }
 
@@ -194,6 +210,16 @@ pub(crate) fn set_css_text<'gc>(
     value: &str,
 ) -> Result<(), ApiError> {
     writable(cx, this)?;
+    if let Some((rule, _)) = font_face_rule(cx, this) {
+        let mut parsed = css::FontFaceRule::parse_declarations(value);
+        if parsed.has_unresolved_urls()
+            && let Some(base) = base_url(cx, this)
+        {
+            parsed.resolve_urls(&base);
+        }
+        cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(parsed)));
+        return Ok(());
+    }
     let mut block = CssPropertyValueSet::parse(value);
     // A value with no `url()` needs no base URL (an element's is its
     // document's URL parsed).
@@ -220,6 +246,9 @@ pub(crate) fn length<'gc>(
         let names = crate::computed_style::property_names(cx, element, target);
         return Ok(u32::try_from(names.len()).unwrap_or(u32::MAX));
     }
+    if let Some((_, font_face)) = font_face_rule(cx, this) {
+        return Ok(u32::try_from(font_face.len()).unwrap_or(u32::MAX));
+    }
     Ok(read(cx, this, |block| {
         u32::try_from(block.len()).unwrap_or(u32::MAX)
     }))
@@ -240,6 +269,11 @@ pub(crate) fn item<'gc>(
                     .into_iter()
                     .nth(index)
             })
+            .map(DomString::from)
+    } else if let Some((_, font_face)) = font_face_rule(cx, this) {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| font_face.item(index))
             .map(DomString::from)
     } else {
         read(cx, this, |block| {
@@ -263,6 +297,9 @@ pub(crate) fn get_property_value<'gc>(
         let value = crate::computed_style::property_value(cx, element, target, property);
         return Ok(DomStr::fresh(value));
     }
+    if let Some((_, font_face)) = font_face_rule(cx, this) {
+        return Ok(DomStr::fresh(font_face.descriptor_value(property)));
+    }
     Ok(DomStr::fresh(read(cx, this, |block| {
         block.property_value(property)
     })))
@@ -273,6 +310,10 @@ pub(crate) fn get_property_priority<'gc>(
     this: Gc<'gc, CssStyleDeclaration>,
     property: &str,
 ) -> Result<DomStr<'gc>, ApiError> {
+    // `@font-face` descriptors never carry `!important`.
+    if font_face_rule(cx, this).is_some() {
+        return Ok(DomStr::Name(dom::names::NONE));
+    }
     Ok(DomStr::fresh(read(cx, this, |block| {
         block.property_priority(property)
     })))
@@ -289,6 +330,15 @@ pub(crate) fn set_property<'gc>(
     priority: Option<&str>,
 ) -> Result<(), ApiError> {
     writable(cx, this)?;
+    if let Some((rule, font_face)) = font_face_rule(cx, this) {
+        let mut updated = (*font_face).clone();
+        if updated.set_descriptor_resolved(property, value, priority.unwrap_or(""), || {
+            base_url(cx, this)
+        }) {
+            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(updated)));
+        }
+        return Ok(());
+    }
     change(cx, this, |block| {
         (
             (),
@@ -308,6 +358,14 @@ pub(crate) fn remove_property<'gc>(
     property: &str,
 ) -> Result<DomStr<'gc>, ApiError> {
     writable(cx, this)?;
+    if let Some((rule, font_face)) = font_face_rule(cx, this) {
+        let mut updated = (*font_face).clone();
+        let (previous, removed) = updated.remove_descriptor(property);
+        if removed {
+            cx.set_css_rule(rule, css::CssRule::FontFace(Arc::new(updated)));
+        }
+        return Ok(DomStr::fresh(previous));
+    }
     let value = change(cx, this, |block| block.remove_property(property));
     Ok(DomStr::fresh(value))
 }
@@ -368,4 +426,75 @@ pub(crate) fn set_named_property<'gc>(
     };
     set_property(cx, this, property, value, None)?;
     Ok(true)
+}
+
+macro_rules! font_face_descriptor_accessors {
+    ($(($getter:ident, $setter:ident, $name:literal)),* $(,)?) => {
+        $(
+            pub(crate) fn $getter<'gc>(
+                cx: &ApiCx<'_, 'gc>,
+                this: Gc<'gc, CssStyleDeclaration>,
+            ) -> Result<DomStr<'gc>, ApiError> {
+                get_property_value(cx, this, $name)
+            }
+
+            pub(crate) fn $setter<'gc>(
+                cx: &ApiCx<'_, 'gc>,
+                this: Gc<'gc, CssStyleDeclaration>,
+                value: &str,
+            ) -> Result<(), ApiError> {
+                set_property(cx, this, $name, value, None)
+            }
+        )*
+    };
+}
+
+font_face_descriptor_accessors!(
+    (font_face_src, set_font_face_src, "src"),
+    (font_face_family, set_font_face_family, "font-family"),
+    (font_face_style, set_font_face_style, "font-style"),
+    (font_face_weight, set_font_face_weight, "font-weight"),
+    (font_face_stretch, set_font_face_stretch, "font-stretch"),
+    (font_face_width, set_font_face_width, "font-width"),
+    (
+        font_face_unicode_range,
+        set_font_face_unicode_range,
+        "unicode-range"
+    ),
+    (font_face_display, set_font_face_display, "font-display"),
+);
+
+pub(crate) fn font_face_named_property<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssStyleDeclaration>,
+    name: &str,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let Some(descriptor) = css::font_face_dashed_descriptor(name) else {
+        return Ok(None);
+    };
+    get_property_value(cx, this, descriptor).map(Some)
+}
+
+pub(crate) fn set_font_face_named_property<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssStyleDeclaration>,
+    name: &str,
+    value: &str,
+) -> Result<bool, ApiError> {
+    let Some(descriptor) = css::font_face_dashed_descriptor(name) else {
+        return Ok(false);
+    };
+    set_property(cx, this, descriptor, value, None)?;
+    Ok(true)
+}
+
+pub(crate) fn font_face_dashed_names<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, CssStyleDeclaration>,
+) -> Result<Vec<DomString>, ApiError> {
+    Ok(css::font_face_dashed_descriptors()
+        .iter()
+        .copied()
+        .map(DomString::from)
+        .collect())
 }

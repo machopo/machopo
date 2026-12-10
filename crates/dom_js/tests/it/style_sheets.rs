@@ -283,7 +283,7 @@ fn css_rules_and_their_rules() {
         &[
             (
                 "var sheet = new CSSStyleSheet(); \
-                 sheet.replaceSync('.a { color: red } @font-face { font-family: x } .c {}'); \
+                 sheet.replaceSync('.a { color: red } @page { margin: 0 } .c {}'); \
                  var rules = sheet.cssRules; rules.mark = 'kept'; \
                  var a = rules[0]; a.mark = 'kept'; a.style.mark = 'kept'; \
                  [rules === sheet.cssRules, rules.length, rules.item(1).selectorText, \
@@ -337,7 +337,7 @@ fn editing_rules() {
                 "IndexSizeError",
             ),
             (
-                "try { sheet.insertRule('@font-face { font-family: x }'); 'no' } catch (e) { e.name }",
+                "try { sheet.insertRule('@page { margin: 0 }'); 'no' } catch (e) { e.name }",
                 "SyntaxError",
             ),
             (
@@ -759,4 +759,93 @@ fn nesting_cssom_and_url_arc_sync() {
         "nested insertRule with url() broke Arc::ptr_eq sync: {sheet_css}"
     );
     page.check(&[("outer.deleteRule(0); outer.cssRules.length", "3")]);
+}
+
+#[test]
+fn font_face_rule_and_descriptors() {
+    let mut env = Page::new();
+    env.check(&[
+        (
+            "var sheet = new CSSStyleSheet({ baseURL: 'https://example.com/dir/page.html' }); \
+             sheet.replaceSync('@font-face { font-family: \"Inter\"; src: url(inter.woff2) format(woff2); font-stretch: condensed; } @media all {}'); \
+             document.adoptedStyleSheets = [sheet]; \
+             var rule = sheet.cssRules[0]; \
+             var s = rule.style; \
+             rule.mark = 'r'; s.mark = 's'; \
+             [String(rule), rule instanceof CSSFontFaceRule, rule instanceof CSSRule, \
+              rule instanceof CSSGroupingRule, rule.type, CSSRule.FONT_FACE_RULE, \
+              rule.parentStyleSheet === sheet, rule.parentRule, s.parentRule === rule].join('|')",
+            "[object CSSFontFaceRule]|true|true|false|5|5|true||true",
+        ),
+        (
+            "[s === rule.style, s instanceof CSSFontFaceDescriptors, s instanceof CSSStyleDeclaration, \
+              s instanceof CSSStyleProperties, 'cssFloat' in CSSFontFaceDescriptors.prototype, \
+              typeof Object.getOwnPropertyDescriptor(CSSFontFaceDescriptors.prototype, 'fontFamily').get, \
+              typeof Object.getOwnPropertyDescriptor(CSSFontFaceDescriptors.prototype, 'src').set].join('|')",
+            "true|true|true|false|false|function|function",
+        ),
+        (
+            "s.fontWidth = 'expanded'; \
+             s.setProperty('font-display', 'swap'); \
+             s.setProperty('font-display', 'block', 'important'); \
+             s['unicode-range'] = 'u+0041-005a'; \
+             s.color = 'red'; \
+             [s.length, s[0], s.item(2), s.fontFamily, s['font-family'], s['FONT-FAMILY'], \
+              s.fontStretch, s.fontWidth, s.getPropertyValue('FONT-STRETCH'), \
+              s.getPropertyPriority('font-display'), s.fontDisplay, s.unicodeRange, s.color].join('|')",
+            "5|font-family|font-stretch|Inter|Inter||expanded|expanded|expanded||swap|U+41-5A|red",
+        ),
+        (
+            "var removed = s.removeProperty('font-display'); \
+             s.src = null; \
+             s.fontWeight = '900 100'; \
+             s.fontStyle = 'oblique 15deg'; \
+             [removed, s.src, s.fontDisplay, s.getPropertyValue('font-weight'), s.fontStyle, rule.cssText].join('|')",
+            "swap|||900 100|oblique 15deg|@font-face { font-family: Inter; font-stretch: expanded; unicode-range: U+41-5A; font-weight: 900 100; font-style: oblique 15deg; }",
+        ),
+        (
+            "rule.style = 'font-family: Updated; src: url(../fonts/u.woff2) format(\"woff2-variations\");'; \
+             rule.style.fontDisplay = 'fallback'; \
+             var media = sheet.cssRules[1]; \
+             media.insertRule('@font-face { font-family: NestedMedia; src: url(m.woff2); }', 0); \
+             [rule.cssText, media.cssRules[0] instanceof CSSFontFaceRule, media.cssRules[0].parentRule === media].join('|')",
+            "@font-face { font-family: Updated; src: url(\"../fonts/u.woff2\") format(\"woff2-variations\"); font-display: fallback; }|true|true",
+        ),
+    ]);
+    let (resolved, display) = env.engine.dom_mut().read(|cx| {
+        let adopted = cx.adopted_style_sheets(env.document.get(cx.gc));
+        let css::CssRule::FontFace(rule) = &cx.style_sheet_contents(adopted[0]).rules()[0] else {
+            panic!("expected CSSFontFaceRule");
+        };
+        let css::FontFaceSource::Url { url, .. } = &rule.src.as_deref().unwrap()[0] else {
+            panic!("expected url source");
+        };
+        (
+            url.absolute()
+                .map(std::sync::Arc::as_ref)
+                .unwrap_or("")
+                .to_owned(),
+            rule.descriptor_value("font-display"),
+        )
+    });
+    assert_eq!(resolved, "https://example.com/fonts/u.woff2");
+    assert_eq!(
+        display, "fallback",
+        "subsequent edit after font-face set_css_text with relative url() must stay Arc-synced"
+    );
+    let mut gc_env = Env::window("about:blank");
+    gc_env.eval(
+        "var sheet = new CSSStyleSheet(); \
+         sheet.replaceSync('@font-face { font-family: Kept; src: url(k.woff2); }'); \
+         sheet.cssRules[0].mark = 'r'; sheet.cssRules[0].style.mark = 's'; 0",
+    );
+    gc_env.full_gc();
+    gc_env.full_gc();
+    check(
+        &mut gc_env,
+        &[(
+            "[sheet.cssRules[0].mark, sheet.cssRules[0].style.mark].join()",
+            "r,s",
+        )],
+    );
 }

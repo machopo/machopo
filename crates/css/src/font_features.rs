@@ -66,29 +66,35 @@ pub(crate) fn stretch_name(stretch: FontStretch) -> &'static str {
 }
 
 /// `normal | <percentage [0,∞]> | <font-stretch-css3>`.
-pub(crate) fn parse_stretch<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Value> {
+pub(crate) fn parse_stretch_value<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, SpecifiedFontStretch> {
     if input
         .try_parse(|i| i.expect_ident_matching("normal"))
         .is_ok()
     {
-        return Ok(Value::FontStretch(SpecifiedFontStretch::Keyword(
-            FontStretch::Normal,
-        )));
+        return Ok(SpecifiedFontStretch::Keyword(FontStretch::Normal));
     }
     if let Ok(keyword) = input.try_parse(crate::font::parse_font_stretch) {
-        return Ok(Value::FontStretch(SpecifiedFontStretch::Keyword(keyword)));
+        return Ok(SpecifiedFontStretch::Keyword(keyword));
     }
     let percent = match input.try_parse(crate::calc::parse_percentage) {
-        Ok(percent) => percent.max(0.0),
+        Ok(percent) if percent.is_finite() => percent.max(0.0),
+        Ok(_) => return invalid(input),
         Err(_) => {
             let percent = input.expect_percentage()? * 100.0;
-            if percent < 0.0 {
+            if !percent.is_finite() || percent < 0.0 {
                 return invalid(input);
             }
             percent
         }
     };
-    Ok(Value::FontStretch(SpecifiedFontStretch::Percent(percent)))
+    Ok(SpecifiedFontStretch::Percent(percent))
+}
+
+/// `normal | <percentage [0,∞]> | <font-stretch-css3>`.
+pub(crate) fn parse_stretch<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Value> {
+    parse_stretch_value(input).map(Value::FontStretch)
 }
 
 pub(crate) fn stretch_to_css(stretch: SpecifiedFontStretch, dest: &mut String) {

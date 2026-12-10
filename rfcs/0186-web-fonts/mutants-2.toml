@@ -1,0 +1,288 @@
+timeout = 120
+
+[[mutant]]
+name = "font_face: drop font-width alias for font-stretch"
+file = "crates/css/src/font_face.rs"
+from = '''            "font-stretch" | "font-width" => Some(Self::Stretch),'''
+to = '''            "font-stretch" => Some(Self::Stretch),'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::weight_style_stretch_and_font_width_alias"]
+
+[[mutant]]
+name = "font_face: mark embedded-opentype keyword supported"
+file = "crates/css/src/font_face.rs"
+from = '''            Self::Collection | Self::OpenType | Self::TrueType | Self::Woff | Self::Woff2'''
+to = '''            Self::Collection | Self::OpenType | Self::TrueType | Self::Woff | Self::Woff2 | Self::EmbeddedOpenType'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: drop woff2 keyword support"
+file = "crates/css/src/font_face.rs"
+from = '''            Self::Collection | Self::OpenType | Self::TrueType | Self::Woff | Self::Woff2'''
+to = '''            Self::Collection | Self::OpenType | Self::TrueType | Self::Woff'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: drop legacy woff2-variations format string"
+file = "crates/css/src/font_face.rs"
+from = '''                    | "woff-variations"
+                    | "woff2-variations" => true,'''
+to = '''                    | "woff-variations" => true,'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: mark palettes tech supported"
+file = "crates/css/src/font_face.rs"
+from = '''                | Self::ColorSbix
+                | Self::ColorCbdt
+                | Self::Variations'''
+to = '''                | Self::ColorSbix
+                | Self::ColorCbdt
+                | Self::Variations
+                | Self::Palettes'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: drop color-colrv1 tech support"
+file = "crates/css/src/font_face.rs"
+from = '''                | Self::ColorColrV0
+                | Self::ColorColrV1'''
+to = '''                | Self::ColorColrV0'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: accept url source when only one tech entry is supported"
+file = "crates/css/src/font_face.rs"
+from = '''                    && tech.iter().copied().all(FontTech::is_supported)'''
+to = '''                    && (tech.is_empty() || tech.iter().copied().any(FontTech::is_supported))'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: ignore format support check on url source"
+file = "crates/css/src/font_face.rs"
+from = '''                format.as_ref().is_none_or(FontFormat::is_supported)
+                    && tech.iter().copied().all(FontTech::is_supported)'''
+to = '''                let _ = format;
+                tech.iter().copied().all(FontTech::is_supported)'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::src_forgiving_list_format_and_tech_support"]
+
+[[mutant]]
+name = "font_face: treat missing src as valid rule"
+file = "crates/css/src/font_face.rs"
+from = '''        self.family.is_some() && self.src.as_deref().is_some_and(|s| !s.is_empty())'''
+to = '''        self.family.is_some()'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::parses_all_descriptors_and_serializes_in_declaration_order"]
+
+[[mutant]]
+name = "font_face: skip sorting reversed weight range bounds"
+file = "crates/css/src/font_face.rs"
+from = '''                let a = first.to_number();
+                let b = second.to_number();
+                Some((a.min(b), a.max(b)))'''
+to = '''                let a = first.to_number();
+                let b = second.to_number();
+                Some((a, b))'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::weight_style_stretch_and_font_width_alias"]
+
+[[mutant]]
+name = "font_face: do not merge adjacent unicode-range intervals"
+file = "crates/css/src/font_face.rs"
+from = '''                && range.start <= last.end.saturating_add(1)'''
+to = '''                && range.start <= last.end'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::unicode_range_parsing_serialization_and_merging"]
+
+[[mutant]]
+name = "font_face: skip trailing !important guard before forgiving src split"
+file = "crates/css/src/font_face.rs"
+from = '''    if has_trailing_important(input) {
+        return invalid(input);
+    }'''
+to = '''    if false && has_trailing_important(input) {
+        return invalid(input);
+    }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::parses_all_descriptors_and_serializes_in_declaration_order"]
+
+[[mutant]]
+name = "font_face: allow single unquoted generic font-family keyword"
+file = "crates/css/src/font_face.rs"
+from = '''        let forbidden = if reject_generic {
+            is_reserved_family_word(word)
+        } else {
+            is_css_wide_or_default(word)
+        };'''
+to = '''        let _ = reject_generic;
+        let forbidden = is_css_wide_or_default(word);'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_family_and_local_reserved_keyword_rules"]
+
+[[mutant]]
+name = "font_face: reject generic keyword inside local()"
+file = "crates/css/src/font_face.rs"
+from = '''        let forbidden = if reject_generic {
+            is_reserved_family_word(word)
+        } else {
+            is_css_wide_or_default(word)
+        };'''
+to = '''        let _ = reject_generic;
+        let forbidden = is_reserved_family_word(word);'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_family_and_local_reserved_keyword_rules"]
+
+[[mutant]]
+name = "font_face: reject multi-word family name containing CSS-wide keyword"
+file = "crates/css/src/font_face.rs"
+from = '''    if let [word] = words.as_slice() {
+        let forbidden = if reject_generic {
+            is_reserved_family_word(word)
+        } else {
+            is_css_wide_or_default(word)
+        };
+        if forbidden {
+            return invalid(input);
+        }
+    }'''
+to = '''    for word in &words {
+        let forbidden = if reject_generic {
+            is_reserved_family_word(word)
+        } else {
+            is_css_wide_or_default(word)
+        };
+        if forbidden {
+            return invalid(input);
+        }
+    }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_family_and_local_reserved_keyword_rules"]
+
+[[mutant]]
+name = "font_face: allow non-empty priority in set_descriptor_resolved"
+file = "crates/css/src/font_face.rs"
+from = '''        if !priority.is_empty() {
+            return false;
+        }'''
+to = '''        let _ = priority;'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_display_mutation_and_url_resolution"]
+
+[[mutant]]
+name = "font_face: fail to remove descriptor on whitespace-only value"
+file = "crates/css/src/font_face.rs"
+from = '''        if value.trim_matches(is_css_whitespace).is_empty() {'''
+to = '''        if value.is_empty() {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_display_mutation_and_url_resolution"]
+
+[[mutant]]
+name = "font_face: skip URL resolution in set_descriptor_resolved"
+file = "crates/css/src/font_face.rs"
+from = '''            && let Some(context) = base()'''
+to = '''            && let Some(context) = { let _ = base; None::<UrlContext> }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_display_mutation_and_url_resolution"]
+
+[[mutant]]
+name = "font_face: allow literal oblique angle beyond 90deg"
+file = "crates/css/src/font_face.rs"
+from = '''    if (-90.0..=90.0).contains(&degrees) {'''
+to = '''    if (-180.0..=180.0).contains(&degrees) {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::weight_style_stretch_and_font_width_alias"]
+
+[[mutant]]
+name = "font_face: allow unicode-range ending past U+10FFFF"
+file = "crates/css/src/font_face.rs"
+from = '''        if range.start > range.end || range.end > MAX_UNICODE_CODE_POINT {'''
+to = '''        if range.start > range.end {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::unicode_range_parsing_serialization_and_merging"]
+
+[[mutant]]
+name = "font_face: allow reversed unicode-range"
+file = "crates/css/src/font_face.rs"
+from = '''        if range.start > range.end || range.end > MAX_UNICODE_CODE_POINT {'''
+to = '''        if range.end > MAX_UNICODE_CODE_POINT {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::unicode_range_parsing_serialization_and_merging"]
+
+[[mutant]]
+name = "font_face: reject comments between unicode-range tokens"
+file = "crates/css/src/font_face.rs"
+from = '''    while input
+        .try_parse(|i| match i.next_including_whitespace_and_comments() {
+            Ok(Token::Comment(_)) => Ok(()),
+            _ => Err(()),
+        })
+        .is_ok()'''
+to = '''    while false
+        && input
+            .try_parse(|i| match i.next_including_whitespace_and_comments() {
+                Ok(Token::Comment(_)) => Ok(()),
+                _ => Err(()),
+            })
+            .is_ok()'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::unicode_range_parsing_serialization_and_merging"]
+
+[[mutant]]
+name = "font_face: disable following range endpoint after numeric unicode-range prefix"
+file = "crates/css/src/font_face.rs"
+from = '''        Token::Number { has_sign: true, .. } if slice.starts_with('+') => {
+            parse_urange_body(input, &slice[1..], true)
+        }'''
+to = '''        Token::Number { has_sign: true, .. } if slice.starts_with('+') => {
+            parse_urange_body(input, &slice[1..], false)
+        }'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::unicode_range_parsing_serialization_and_merging"]
+
+[[mutant]]
+name = "font_face: match dashed descriptor attribute case-insensitively"
+file = "crates/css/src/font_face.rs"
+from = '''        .find(|&candidate| candidate == name)'''
+to = '''        .find(|&candidate| candidate.eq_ignore_ascii_case(name))'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::font_display_mutation_and_url_resolution"]
+
+[[mutant]]
+name = "stylesheet: accept non-empty @font-face prelude"
+file = "crates/css/src/stylesheet.rs"
+from = '''            "font-face" => {
+                input
+                    .expect_exhausted()
+                    .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?;
+                Ok(AtRulePrelude::FontFace)
+            },'''
+to = '''            "font-face" => {
+                while input.next().is_ok() {}
+                Ok(AtRulePrelude::FontFace)
+            },'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::parses_all_descriptors_and_serializes_in_declaration_order"]
+
+[[mutant]]
+name = "rule_set: collect invalid @font-face missing required descriptors"
+file = "crates/css/src/rule_set.rs"
+from = '''                CssRule::FontFace(font_face) => {
+                    if font_face.is_valid() {'''
+to = '''                CssRule::FontFace(font_face) => {
+                    if true || font_face.is_valid() {'''
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "font_face::tests::rule_set_collects_valid_font_faces_across_media_supports_and_layers"]
+
+[[mutant]]
+name = "dom_api/cssom: return wrong legacy type constant for CSSFontFaceRule"
+file = "crates/dom_api/src/cssom.rs"
+from = '''        RuleKind::FontFace => 5,'''
+to = '''        RuleKind::FontFace => 0,'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "style_sheets::font_face_rule_and_descriptors"]
+
+[[mutant]]
+name = "dom_api/typed: expose CSSFontFaceRule.style as CSSStyleProperties"
+file = "crates/dom_api/src/typed.rs"
+from = '''            if let dom::DeclarationOwner::Rule(rule) = cx.style_declaration_owner(declaration)
+                && cx.css_rule_kind(rule) == dom::RuleKind::FontFace'''
+to = '''            if false
+                && let dom::DeclarationOwner::Rule(rule) = cx.style_declaration_owner(declaration)
+                && cx.css_rule_kind(rule) == dom::RuleKind::FontFace'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "style_sheets::font_face_rule_and_descriptors"]
+
+[[mutant]]
+name = "dom_api/css_style: skip URL resolution in font-face set_css_text"
+file = "crates/dom_api/src/css_style.rs"
+from = '''        if parsed.has_unresolved_urls()
+            && let Some(base) = base_url(cx, this)
+        {
+            parsed.resolve_urls(&base);
+        }'''
+to = '''        if false
+            && parsed.has_unresolved_urls()
+            && let Some(base) = base_url(cx, this)
+        {
+            parsed.resolve_urls(&base);
+        }'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "style_sheets::font_face_rule_and_descriptors"]

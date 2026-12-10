@@ -30,7 +30,7 @@ fn css_texts(rules: &[CssRule]) -> Vec<String> {
 fn parsing_keeps_style_media_and_supports_rules_and_drops_other_at_rules() {
     let contents = StyleSheetContents::parse(
         "@import url(a.css); .a { color: red } @media screen { .b { color: blue } } \
-         ::unknown { color: red } @font-face { font-family: x } \
+         ::unknown { color: red } @page { margin: 0 } \
          @supports (display: grid) { .c { } } .d { }",
         None,
     );
@@ -257,7 +257,8 @@ fn insert_rule_checks_the_index_then_parses_one_rule() {
         ".x {} .y {}",
         ".x { color: red } garbage",
         "@import url(a.css);",
-        "@font-face { font-family: x }",
+        "@page { margin: 0 }",
+        "@font-face extra {}",
         "@supports nonsense { .x {} }",
         "::unknown {}",
     ] {

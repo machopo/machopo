@@ -84,6 +84,11 @@ impl CssUrlData {
         &self.inner.specified
     }
 
+    /// Resolved absolute URL when resolution succeeded against a `UrlContext`.
+    pub fn absolute(&self) -> Option<&Arc<str>> {
+        self.inner.absolute.as_ref()
+    }
+
     /// Resolves it in `context`, unless it was already.
     pub(crate) fn resolve(&mut self, context: &UrlContext) {
         if self.inner.absolute.is_none() {

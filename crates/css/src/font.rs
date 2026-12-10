@@ -74,15 +74,20 @@ fn generic_family(word: &str) -> Option<GenericFamily> {
     }
 }
 
+/// A CSS-wide keyword or `default`, excluded from single-identifier
+/// `<custom-ident>` font names.
+pub(crate) fn is_css_wide_or_default(word: &str) -> bool {
+    match_ignore_ascii_case! { word,
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule"
+            | "default" => true,
+        _ => false,
+    }
+}
+
 /// A word an unquoted family name can't hold: a generic family's, a
 /// CSS-wide keyword, `default`.
-fn is_reserved_family_word(word: &str) -> bool {
-    generic_family(word).is_some()
-        || match_ignore_ascii_case! { word,
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule"
-                | "default" => true,
-            _ => false,
-        }
+pub(crate) fn is_reserved_family_word(word: &str) -> bool {
+    generic_family(word).is_some() || is_css_wide_or_default(word)
 }
 
 fn generic_name(generic: GenericFamily) -> &'static str {

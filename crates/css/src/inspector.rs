@@ -39,6 +39,7 @@ pub enum SourceRuleKind {
     Keyframes,
     /// One of a `@keyframes`' keyframes: its prelude its selectors.
     Keyframe,
+    FontFace,
 }
 
 /// What the parser tells of the rules it keeps, as it parses (Blink's
@@ -306,19 +307,21 @@ mod tests {
     #[test]
     fn rules_are_found_where_they_are() {
         let text = "/* c */ .a ,  b > i { color: red }\n@font-face { font-family: x }\n\
+                    @page { margin: 0 }\n\
                     @media  (min-width: 1px) {\n  :unknown-thing { top: 0 }\n  @supports (display: grid) { p:is(.x, .y) {} }\n}\n\
                     @keyframes k { from { top: 0 } }\n.z{}";
         let rules = rules_for_inspector(text);
         let kinds: Vec<SourceRuleKind> = rules.iter().map(|rule| rule.kind).collect();
         use SourceRuleKind::*;
-        assert_eq!(kinds, [Style, Media, Keyframes, Style]);
+        assert_eq!(kinds, [Style, FontFace, Media, Keyframes, Style]);
         let a = &rules[0];
         assert_eq!(at(text, &a.prelude), ".a ,  b > i");
         let selectors: Vec<&str> = a.selectors.iter().map(|range| at(text, range)).collect();
         // The first to its comma.
         assert_eq!(selectors, [".a ", "b > i"]);
         assert_eq!(at(text, &a.block), " color: red ");
-        let media = &rules[1];
+        assert_eq!(at(text, &rules[1].block), " font-family: x ");
+        let media = &rules[2];
         assert_eq!(at(text, &media.prelude), "(min-width: 1px)");
         assert_eq!(media.rules.len(), 1);
         let supports = &media.rules[0];
@@ -334,14 +337,14 @@ mod tests {
         assert_eq!(selectors, ["p:is(.x, .y)"]);
         assert_eq!(at(text, &nested.block), "");
         assert!(at(text, &media.block).ends_with("{} }\n"));
-        assert_eq!(at(text, &rules[2].prelude), "k");
+        assert_eq!(at(text, &rules[3].prelude), "k");
         // Its keyframes.
-        let keyframes = &rules[2].rules;
+        let keyframes = &rules[3].rules;
         assert_eq!(keyframes.len(), 1);
         assert_eq!(keyframes[0].kind, Keyframe);
         assert_eq!(at(text, &keyframes[0].prelude), "from");
         assert_eq!(at(text, &keyframes[0].block), " top: 0 ");
-        assert_eq!(at(text, &rules[3].prelude), ".z");
+        assert_eq!(at(text, &rules[4].prelude), ".z");
         // As many as the page's parse keeps.
         let contents = crate::StyleSheetContents::parse(text, None);
         assert_eq!(contents.rules().len(), rules.len());

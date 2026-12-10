@@ -175,6 +175,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSLayerStatementRule",
             "CSSKeyframesRule",
             "CSSKeyframeRule",
+            "CSSFontFaceRule",
             "DOMImplementation",
             "HTMLCollection",
             "HTMLAllCollection",
@@ -186,6 +187,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "DOMStringMap",
             "CSSStyleDeclaration",
             "CSSStyleProperties",
+            "CSSFontFaceDescriptors",
             "MutationObserver",
             "MutationRecord",
             "IntersectionObserver",
@@ -369,6 +371,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "DOMStringMap"
                 | "CSSStyleDeclaration"
                 | "CSSStyleProperties"
+                | "CSSFontFaceDescriptors"
                 | "MutationObserver"
                 | "MutationRecord"
                 | "IntersectionObserver"
@@ -465,6 +468,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSLayerStatementRule"
                 | "CSSKeyframesRule"
                 | "CSSKeyframeRule"
+                | "CSSFontFaceRule"
                 | "NamedNodeMap"
                 | "DOMParser"
                 | "TextDecoder"

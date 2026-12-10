@@ -82,13 +82,14 @@ pub(crate) fn parent_style_sheet<'gc>(
     Ok(cx.css_rule_sheet(this))
 }
 
-/// `type`: `STYLE_RULE`, `MEDIA_RULE`, `SUPPORTS_RULE`, `KEYFRAMES_RULE`,
-/// `KEYFRAME_RULE`, or `0` for rules with no legacy constant (`CSSLayerBlockRule`,
-/// `CSSLayerStatementRule`, `CSSNestedDeclarations`).
+/// `type`: `STYLE_RULE`, `MEDIA_RULE`, `FONT_FACE_RULE`, `SUPPORTS_RULE`,
+/// `KEYFRAMES_RULE`, `KEYFRAME_RULE`, or `0` for rules with no legacy constant
+/// (`CSSLayerBlockRule`, `CSSLayerStatementRule`, `CSSNestedDeclarations`).
 pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Result<u32, ApiError> {
     Ok(match cx.css_rule_kind(this) {
         RuleKind::Style => 1,
         RuleKind::Media => 4,
+        RuleKind::FontFace => 5,
         RuleKind::Keyframes => 7,
         RuleKind::Keyframe => 8,
         RuleKind::Supports => 12,

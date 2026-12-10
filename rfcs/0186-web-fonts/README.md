@@ -85,15 +85,15 @@
 
 - 在 `crates/css/src/stylesheet.rs` 新增 `FontFaceRule` 與 `CssRule::FontFace(Arc<FontFaceRule>)`，解析下列描述子（無效宣告忽略該條描述子而不丟棄整條規則，重複描述子採最後一條有效值）：
   - `font-family`：單一 `<family-name>`（字串或自訂識別字，拒絕 CSS-wide 關鍵字與 generic family 關鍵字）。
-  - `src`：逗號分隔的候選清單，支援 `url(<string|url>) [format(<string|ident>)] [tech(<keyword>...)]`（夾帶 stylesheet 的 `CssUrlData`）與 `local(<family-name>)`；語法無效的項目丟棄該候選或依 CSS Fonts 4 拒絕整條 `src`。
-  - `font-weight`：`auto`、單值或兩值範圍（`normal`＝`400`、`bold`＝`700`、數值 `1..=1000`）。
-  - `font-style`：`auto`、`normal`、`italic`、`oblique [ <angle>{1,2} ]`（範圍 `-90deg..=90deg`）。
-  - `font-stretch`（與別名 `font-width` 細節於第 2 階段確認）：`auto`、單值關鍵字／非負百分比或兩值範圍。
-  - `unicode-range`：逗號分隔的 Unicode code point 區間（單點 `U+26`、範圍 `U+0025-00FF`、萬用字元 `U+4??`，依規範正規化並合併／保留有序 `(u32, u32)` 區間；預設 `U+0-10FFFF`）。
+  - `src`：forgiving 逗號分隔候選清單（單一項目語法錯誤僅丟棄該項目，全部無效時才整條失效），支援 `url(<string|url>) [format(<string|ident>)] [tech(<keyword>#)]`（夾帶 stylesheet 的 `CssUrlData`）與 `local(<family-name>)`；解析期保留所有語法合法項目於 CSSOM，第 3 階段挑選來源時再依支援清單過濾（`2-3A`）。
+  - `font-weight`：`auto`、單值或兩值範圍（`normal`＝`400`、`bold`＝`700`、數值 `1..=1000`，允許反序並保留宣告順序供序列化）。
+  - `font-style`：`auto`、`normal`、`italic`、`oblique [ <angle>{1,2} ]`（範圍 `-90deg..=90deg`，允許反序並保留宣告順序）。
+  - `font-stretch`（與別名 `font-width` 共用同一描述子槽位、後寫覆蓋前寫，序列化暫維持 `font-stretch`，`2-1A`）：`auto`、單值關鍵字／非負百分比或兩值範圍。
+  - `unicode-range`：逗號分隔的 Unicode code point 區間（單點 `U+26`、範圍 `U+0025-00FF`、萬用字元 `U+4??`，驗證 `start <= end <= U+10FFFF`，保留宣告序供序列化並提供排序合併後的區間供匹配；預設 `U+0-10FFFF`）。
   - `font-display`：`auto`、`block`、`swap`、`fallback`、`optional`（預設 `auto`）。
-- 在 `crates/css/src/rule_set.rs` 仿照 `ActiveKeyframes` 收集啟用中的 `@font-face`（隨 `@media`／`@supports` 條件生效，保留 cascade layer 優先序與宣告順序）。
+- 在 `crates/css/src/rule_set.rs` 仿照 `ActiveKeyframes` 收集啟用中的有效 `@font-face`（`ActiveFontFace`，隨 `@media`／`@supports` 條件生效，保留 cascade layer 索引與宣告順序）。
 - 巢狀 style rule 內繼續維持既有規則（`insertRule` 丟 `HierarchyRequestError`）；頂層與 `@media`／`@supports`／`@layer` 內的 `insertRule` 接受 `@font-face`。
-- CSSOM：於 JS 端暴露 `CSSFontFaceRule`（繼承 `CSSRule`，`type == 5`），提供 `cssText` 與 `style` 檢視（是否支援經由 `rule.style.setProperty()` 即時修改描述子於第 2 階段開工前確認）；`dom_wasm` 維持不變。
+- CSSOM：於 engine-agnostic `dom_api` 宣告 `CSSFontFaceRule`（繼承 `CSSRule`，`type == 5`）與 `CSSFontFaceDescriptors`（繼承 `CSSStyleDeclaration`，複用 `dom::CssStyleDeclaration`、零新 `GcObject`，camelCase 描述子宣告為明確 `attribute` 並補 dashed named 存取子），支援完整讀寫與 `src` 相對 URL 重解析（`2-2A`）；暫不匯出至 `dom_wasm` WIT。
 
 ### 3. Per-document `DocumentFontSet` 與 `FontSelector` 整合（`crates/text`、`crates/layout`，`3A`）
 
@@ -194,12 +194,14 @@
 6. **`1-1B`（WOFF 2.0 Font Collection 與 Raw TTC）**：同時支援 Raw TTC（`ttcf`）與 WOFF 2.0 Font Collection（`wOF2` 且 `flavor == "ttcf"`，`CollectionHeader` v1／v2，共享實體 table 偏移並重排各 face 升冪 `TableRecord`，v2 的 DSIG 欄位填 `0`），對齊 Chrome 與 W3C WOFF 2.0 §5.4–§5.5（除了單元測試的合成樣本外，第 1 階段亦以 `../third_party/wpt/css/WOFF2/support/` 中的真實 WOFF 2.0 TTC 樣本 `available-002.woff2` 與負面測試 `directory-mismatched-tables-001.woff2` 交叉驗證通過）。不選 `1-1A`（拒絕 WOFF 2.0 Collection 會留下與 Chrome 不一致的例外）。
 7. **`1-2A`（輸入與解壓大小上限）**：原始輸入上限 `32 MiB`、解壓後 SFNT／TTC 輸出上限 `64 MiB`、表數量上限 `256`、TTC face 數量上限 `256`；解壓一律以有界串流讀取至 `limit + 1` 即中止，不盲信 `totalSfntSize` 預配置。足以容納完整單一語系 CJK 靜態與可變字型並對齊 repo 既有 64 MiB 上限慣例。不選 `1-2B`（`30 MiB` 易撞大型未切分 CJK 可變字型或 TTC）與 `1-2C`（`64 MiB / 128 MiB` 峰值過寬）。
 8. **`1-3A`（容器與 SFNT 校驗鬆緊度）**：對齊 Chrome（`ots`＋`woff2`）與 W3C 規範——容器層嚴格拒絕保留欄非 `0`、宣告長度不符、metadata／private 越界重疊、WOFF 1.0 表未嚴格升冪／重疊／非零 4-byte padding（檔尾 metadata 依 §6 `SHOULD` 容許 `0..=3` 個零位元組補齊）／`compLength > origLength`／解壓長度不符、WOFF 2.0 `totalCompressedSize` 與串流尾端不符／`glyf` 與 `loca` 未成對或 transform 不一致／transformed `loca` 的 `origLength` 不符／`hmtx` transform 條件或串流尾端不符（transformed `hmtx` 的 `origLength` 與 `glyf` 同樣僅作提示，輸出長度由 `maxp.numGlyphs` 與 `hhea.numberOfHMetrics` 決定，對齊 Google `woff2` 與 W3C `tabledata-glyf-origlength-003.woff2`）；重組 SFNT／TTC 時統一重算 table checksum 與 `head.checkSumAdjustment`（不因來源 `origChecksum` 誤差拒絕有效字型）；最後以 `read-fonts` 驗證 `head`（`unitsPerEm != 0`）、`maxp` 與 `cmap`。不選 `1-3B`（強制比對舊 `origChecksum` 易誤拒歷史打包字型）與 `1-3C`（寬鬆放行違規容器）。
+9. **`2-1A`（`@font-face` `font-width` 別名）**：`@font-face` 同時接受 `font-stretch` 與 `font-width`（指向同一個 `stretch` 描述子槽位，後寫覆蓋前寫，CSSOM 查詢兩者皆映到同一槽位），序列化鍵名暫維持 `font-stretch` 以與 machopo 既有 `font-stretch` 屬性一致（對齊 Chrome 154 支援與 WPT `css/css-fonts/parsing/font-face-width.html`；日後待通用 CSS `font-width` 屬性一併更名時僅需調整常數）。不選 `2-1B`（忽略 `font-width` 會丟棄新版樣式表寬度範圍）與 `2-1C`（單獨將 `@font-face` 序列化改為 `font-width` 會暫與一般 style 規則不一致）。
+10. **`2-2A`（`CSSFontFaceRule.style` 型別與可寫性）**：在 engine-agnostic `crates/dom_api` 新增 `CSSFontFaceDescriptors : CSSStyleDeclaration`（複用 `dom::CssStyleDeclaration`，零新 `GcObject`，camelCase 描述子宣告為明確 `attribute` 便於日後投影至 WIT，並補 dashed `#[named]` 存取子；暫不加入 `dom_wasm` WIT 匯出清單），掛載於 `CSSFontFaceRule.style`（`[SameObject, PutForwards=cssText]`），支援完整讀寫（`cssText`、`length`、`item`、`parentRule`、`getPropertyValue`、`getPropertyPriority` 恆回空字串、`setProperty` 忽略非空 priority、`removeProperty`）與 `src` 相對 URL 重解析。相容 Chrome 網站寫法（`instanceof CSSStyleDeclaration` 與 `rule.style.src`／`fontFamily` 讀寫）且對齊 CSS Fonts 4／5 規範（Firefox 150+、Safari 26+），不汙染 `CSSStyleProperties`。不選 `2-2B1`（複用 `CSSStyleProperties` 會誤露出 `cssFloat` 且不符 `instanceof`）、`2-2B2`（bare `CSSStyleDeclaration` 缺 `rule.style.src` 等屬性存取）與 `2-2C`（唯讀 stub 不符規範且破壞動態修改與 WPT）。
+11. **`2-3A`（`src` 的 `format()`／`tech()` 過濾時機與支援清單）**：依 CSS Fonts 4 forgiving 逗號清單解析，單一項目語法錯誤僅丟棄該項目；所有語法合法的 `format(<string> | <font-format>)` 與 `tech(<font-tech>#)` 皆保留於 CSSOM（`tech()` 序列化為 ASCII 小寫），延後至載入挑選時以 `is_supported()` 過濾（對齊 Chrome 與 WPT `font-face-src-{format,tech,list}.html`）。`format()` 支援 `woff2`、`woff`、`truetype`、`opentype`、`collection`（ident 與字串皆可），外加舊版 variable font 僅字串別名 `"woff2-variations"`、`"woff-variations"`、`"truetype-variations"`、`"opentype-variations"`（`embedded-opentype`、`svg` 與未知字串略過）。`tech()` 依 machopo 實際能力（`harfrust` 與已啟用 `png` feature 的 `vello_cpu`）支援 `features-opentype`、`features-aat`、`variations`、`color-colrv0`、`color-colrv1`、`color-sbix`、`color-cbdt`（`palettes`、`color-svg`、`features-graphite`、`incremental` 略過）。不選 `2-3B`（過度保守會跳過真實網站的 `format("woff2-variations")` 與可繪製的彩色字型）與 `2-3C`（解析期即移除不支援項會讓語法合法的 WPT 測項讀回空字串）。
 
 ## 待決定
 
 各階段開工前逐段確認以下細部項目（不一次展開）：
 
-- **第 2 階段開工前**：`font-width` 是否作為 `font-stretch` 別名同步支援、`CSSFontFaceRule.style` 採唯讀檢視或支援即時寫入描述子、`format()` 與 `tech()` 的支援關鍵字清單。
 - **第 3 階段開工前**：FOIT `Block` 期透明佔位旗標的掛載位置、背景解碼採獨立惰性執行緒或與 `canvas_encoder.rs` 共用、`local()` 透過 `FontDataService` 查詢的方式（family 名稱或補 full/PostScript 名稱）、`data:` URL 走同步或背景路徑、以及 `font-display` 的 block／swap 逾時毫秒值。
 - **第 4 階段開工前**：Shadow tree 內宣告的 `@font-face` 歸屬策略（對齊 Blink 匯入所屬文件或限縮於 `TreeScope`）。
 

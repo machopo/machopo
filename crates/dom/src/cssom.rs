@@ -112,6 +112,7 @@ pub enum RuleKind {
     LayerStatement,
     Keyframes,
     Keyframe,
+    FontFace,
 }
 
 /// Whose rules: a sheet's, or a rule's (a group rule's, a `@keyframes`').
@@ -686,6 +687,7 @@ impl<'gc> Cx<'_, 'gc> {
             Rule::LayerStatement(_) => RuleKind::LayerStatement,
             Rule::Keyframes(_) => RuleKind::Keyframes,
             Rule::Keyframe(_) => RuleKind::Keyframe,
+            Rule::FontFace(_) => RuleKind::FontFace,
         }
     }
 

@@ -4063,6 +4063,10 @@ crate::declare! {
         attribute style: CSSStyleProperties, get = cssom::style, set: DomString = cssom::set_style;
     }
 
+    interface CSSFontFaceRule : CSSRule [type = dom::CssRule] {
+        attribute style: CSSFontFaceDescriptors, get = cssom::style, set: DomString = cssom::set_style;
+    }
+
     interface DOMImplementation [type = dom::DomImplementation] {
         method createDocumentType(qualifiedName: DomString, publicId: DomString, systemId: DomString) -> DocumentType =
             dom_implementation::create_document_type;
@@ -4212,6 +4216,26 @@ crate::declare! {
         method setter(name: DomString, value: LegacyNullToEmptyString) -> bool = css_style::set_named_property;
         #[named(names)]
         method names() -> Strings = css_style::supported_property_names;
+    }
+
+    // Declaration block of a `CSSFontFaceRule` (CSS Fonts 4/5): camelCase
+    // descriptors are declared as explicit attributes and dashed names are
+    // exposed through the named property hooks.
+    interface CSSFontFaceDescriptors : CSSStyleDeclaration [type = dom::CssStyleDeclaration] {
+        attribute src: LegacyNullToEmptyString, get = css_style::font_face_src, set = css_style::set_font_face_src;
+        attribute fontFamily: LegacyNullToEmptyString, get = css_style::font_face_family, set = css_style::set_font_face_family;
+        attribute fontStyle: LegacyNullToEmptyString, get = css_style::font_face_style, set = css_style::set_font_face_style;
+        attribute fontWeight: LegacyNullToEmptyString, get = css_style::font_face_weight, set = css_style::set_font_face_weight;
+        attribute fontStretch: LegacyNullToEmptyString, get = css_style::font_face_stretch, set = css_style::set_font_face_stretch;
+        attribute fontWidth: LegacyNullToEmptyString, get = css_style::font_face_width, set = css_style::set_font_face_width;
+        attribute unicodeRange: LegacyNullToEmptyString, get = css_style::font_face_unicode_range, set = css_style::set_font_face_unicode_range;
+        attribute fontDisplay: LegacyNullToEmptyString, get = css_style::font_face_display, set = css_style::set_font_face_display;
+        #[named(getter)]
+        method getter(name: DomString) -> Option<DomString> = css_style::font_face_named_property;
+        #[named(setter)]
+        method setter(name: DomString, value: LegacyNullToEmptyString) -> bool = css_style::set_font_face_named_property;
+        #[named(names)]
+        method names() -> Strings = css_style::font_face_dashed_names;
     }
 
     interface MutationObserver [type = dom::MutationObserver] {

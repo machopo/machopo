@@ -655,7 +655,9 @@ impl StyleEngine {
                 .indexes
                 .iter()
                 .filter(|entry| {
-                    !entry.index.set.rules().is_empty() || entry.index.set.has_keyframes()
+                    !entry.index.set.rules().is_empty()
+                        || entry.index.set.has_keyframes()
+                        || entry.index.set.has_font_faces()
                 })
                 .count()
         })

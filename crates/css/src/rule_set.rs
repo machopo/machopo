@@ -28,6 +28,7 @@ use selectors::SelectorList;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
+use crate::font_face::FontFaceRule;
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::property_set::CssPropertyValueSet;
 use crate::selector::{Impl, name_hash};
@@ -376,6 +377,16 @@ pub struct ActiveKeyframes {
     pub local_layer: u16,
 }
 
+/// A valid `@font-face` rule active in a set, tagged with its sheet index and
+/// local cascade layer (`0` = unlayered implicit root) in declaration order
+/// (Blink's `RuleSet::font_face_rules_`).
+#[derive(Clone)]
+pub struct ActiveFontFace {
+    pub rule: Arc<FontFaceRule>,
+    pub sheet: u32,
+    pub local_layer: u16,
+}
+
 /// The selectors of one or more sheets by bucket. Ids and classes are
 /// keyed by their `name_hash`, which is ASCII case-insensitive, whatever
 /// the sheet's case: one sheet may be cascaded in a quirks mode document,
@@ -415,6 +426,9 @@ pub struct RuleSet {
     /// priority after merging its [`CascadeLayerMap`] (Blink's
     /// `RuleSet::keyframes_rules_`).
     keyframes: FxHashMap<Arc<str>, Vec<ActiveKeyframes>>,
+    /// Active valid `@font-face` rules whose conditions held, in declaration
+    /// order. Multiple entries for the same `font-family` coexist.
+    font_faces: Vec<ActiveFontFace>,
     /// Local cascade layer tree for `@layer` rules active in this set.
     layers: CascadeLayerTree,
 }
@@ -518,6 +532,15 @@ impl RuleSet {
                     }
                 }
                 CssRule::Keyframe(_) => {}
+                CssRule::FontFace(font_face) => {
+                    if font_face.is_valid() {
+                        self.font_faces.push(ActiveFontFace {
+                            rule: font_face.clone(),
+                            sheet,
+                            local_layer: current_layer,
+                        });
+                    }
+                }
             }
         }
     }
@@ -589,6 +612,16 @@ impl RuleSet {
     /// Whether it has a `@keyframes`.
     pub fn has_keyframes(&self) -> bool {
         !self.keyframes.is_empty()
+    }
+
+    /// Active valid `@font-face` rules in declaration order.
+    pub fn font_faces(&self) -> &[ActiveFontFace] {
+        &self.font_faces
+    }
+
+    /// Whether it has at least one valid `@font-face`.
+    pub fn has_font_faces(&self) -> bool {
+        !self.font_faces.is_empty()
     }
 
     #[expect(

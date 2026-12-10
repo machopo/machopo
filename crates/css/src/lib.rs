@@ -50,6 +50,7 @@ pub mod cursor;
 pub mod effects;
 pub mod filter;
 pub mod font;
+pub mod font_face;
 pub mod font_features;
 pub mod grid;
 pub mod inspector;
@@ -80,6 +81,11 @@ pub use crate::computed::{
 };
 pub use crate::css_namespace::{escape_identifier, supports_condition, supports_declaration};
 pub use crate::css_url_data::UrlContext;
+pub use crate::font_face::{
+    FontDisplay, FontFaceRule, FontFaceSource, FontFaceStretch, FontFaceStyle, FontFaceWeight,
+    FontFaceWeightValue, FontFormat, FontFormatKeyword, FontTech, UnicodeRange,
+    font_face_dashed_descriptor, font_face_dashed_descriptors,
+};
 pub use crate::property_set::{
     CssPropertyValueSet, InspectorDeclaration, css_property_attributes, css_property_for_attribute,
 };

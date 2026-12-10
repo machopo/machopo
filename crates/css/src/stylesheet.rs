@@ -1,9 +1,9 @@
 //! Parsing stylesheets and declaration blocks with `cssparser`.
 //!
 //! Style rules, the conditional group rules `@media` and `@supports` with
-//! the rules in them, `@layer` block and statement rules, and `@keyframes`
-//! with its keyframes are kept; every other at-rule (`@font-face`,
-//! `@import`, ...) is dropped, as is a rule whose selector we can't parse.
+//! the rules in them, `@layer` block and statement rules, `@keyframes`
+//! with its keyframes, and `@font-face` rules are kept; every other at-rule
+//! (`@import`, ...) is dropped, as is a rule whose selector we can't parse.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use computed_style::AnimationName;
 
 use crate::animation::{animation_name_to_css, is_reserved};
 use crate::css_url_data::UrlContext;
+use crate::font_face::FontFaceRule;
 use crate::inspector::{Recorder, SourceRule, SourceRuleKind};
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::properties::{DeclarationError, LonghandId, Shorthand};
@@ -60,6 +61,7 @@ pub enum CssRule {
     Keyframes(Arc<KeyframesRule>),
     /// Only ever one of a `@keyframes`' rules.
     Keyframe(Arc<KeyframeRule>),
+    FontFace(Arc<FontFaceRule>),
 }
 
 /// Bare declarations appearing after a child rule in a style rule, or inside a
@@ -228,6 +230,7 @@ impl CssRule {
             (Self::LayerStatement(a), Self::LayerStatement(b)) => Arc::ptr_eq(a, b),
             (Self::Keyframes(a), Self::Keyframes(b)) => Arc::ptr_eq(a, b),
             (Self::Keyframe(a), Self::Keyframe(b)) => Arc::ptr_eq(a, b),
+            (Self::FontFace(a), Self::FontFace(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -314,6 +317,7 @@ impl CssRule {
                 out
             }
             Self::Keyframe(rule) => rule.css_text(),
+            Self::FontFace(rule) => rule.css_text(),
         }
     }
 
@@ -325,7 +329,8 @@ impl CssRule {
             | Self::LayerBlock(_)
             | Self::LayerStatement(_)
             | Self::Keyframes(_)
-            | Self::Keyframe(_) => None,
+            | Self::Keyframe(_)
+            | Self::FontFace(_) => None,
             Self::Media(rule) => Some(rule.media.to_css()),
             Self::Supports(rule) => Some(rule.condition.clone()),
         }
@@ -336,7 +341,10 @@ impl CssRule {
     /// statement rule, or a keyframe.
     pub fn child_rules(&self) -> Option<&[CssRule]> {
         match self {
-            Self::NestedDeclarations(_) | Self::LayerStatement(_) | Self::Keyframe(_) => None,
+            Self::NestedDeclarations(_)
+            | Self::LayerStatement(_)
+            | Self::Keyframe(_)
+            | Self::FontFace(_) => None,
             Self::Style(rule) => Some(&rule.rules),
             Self::Media(rule) => Some(&rule.rules),
             Self::Supports(rule) => Some(&rule.rules),
@@ -352,7 +360,10 @@ impl CssRule {
     /// If it is not a grouping rule or `@keyframes`.
     pub fn with_child_rules(&self, rules: Vec<CssRule>) -> CssRule {
         match self {
-            Self::NestedDeclarations(_) | Self::LayerStatement(_) | Self::Keyframe(_) => {
+            Self::NestedDeclarations(_)
+            | Self::LayerStatement(_)
+            | Self::Keyframe(_)
+            | Self::FontFace(_) => {
                 panic!("rule has no child rules")
             }
             Self::Style(rule) => Self::Style(Arc::new(StyleRule {
@@ -886,6 +897,11 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
                 resolve_rule_urls(&mut rules, base);
                 *rule = rule.with_child_rules(rules);
             }
+            CssRule::FontFace(font_face) if font_face.has_unresolved_urls() => {
+                let mut updated = (**font_face).clone();
+                updated.resolve_urls(base);
+                *font_face = Arc::new(updated);
+            }
             _ => {}
         }
     }
@@ -904,6 +920,7 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
         CssRule::LayerBlock(layer) => has_unresolved_urls(&layer.rules),
         CssRule::LayerStatement(_) => false,
         CssRule::Keyframes(keyframes) => has_unresolved_urls(&keyframes.rules),
+        CssRule::FontFace(font_face) => font_face.has_unresolved_urls(),
     })
 }
 
@@ -1095,7 +1112,8 @@ impl Stylesheet {
                     CssRule::NestedDeclarations(_)
                     | CssRule::LayerStatement(_)
                     | CssRule::Keyframes(_)
-                    | CssRule::Keyframe(_) => {}
+                    | CssRule::Keyframe(_)
+                    | CssRule::FontFace(_) => {}
                 }
             }
         })
@@ -1527,7 +1545,9 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                         AtRulePrelude::Media(_) => SourceRuleKind::Media,
                         AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
-                        AtRulePrelude::Keyframes(_) => unreachable!("rejected in parse_prelude"),
+                        AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => {
+                            unreachable!("rejected in parse_prelude")
+                        }
                     },
                     start,
                     start,
@@ -1569,7 +1589,9 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                 name: names.pop(),
                 rules,
             })),
-            AtRulePrelude::Keyframes(_) => unreachable!("rejected in parse_prelude"),
+            AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => {
+                unreachable!("rejected in parse_prelude")
+            }
         }))
     }
 }
@@ -1594,10 +1616,11 @@ enum AtRulePrelude {
     Layer(Vec<LayerName>),
     /// The name.
     Keyframes(Arc<str>),
+    FontFace,
 }
 
-/// `@media`, `@supports`, `@layer` and `@keyframes`; every other at-rule is
-/// rejected.
+/// `@media`, `@supports`, `@layer`, `@keyframes` and `@font-face`; every other
+/// at-rule is rejected.
 impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
     type Prelude = AtRulePrelude;
     type AtRule = CssRule;
@@ -1640,6 +1663,12 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 let name = parse_keyframes_name(input)
                     .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?;
                 Ok(AtRulePrelude::Keyframes(name))
+            },
+            "font-face" => {
+                input
+                    .expect_exhausted()
+                    .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?;
+                Ok(AtRulePrelude::FontFace)
             },
             _ => Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name))),
         }
@@ -1701,6 +1730,14 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
             }
             return Ok(CssRule::Keyframes(Arc::new(KeyframesRule { name, rules })));
         }
+        if matches!(prelude, AtRulePrelude::FontFace) {
+            let rule = FontFaceRule::parse_block(input);
+            let end = input.position().byte_index();
+            if let Some(recorder) = self.recorder.as_deref_mut() {
+                recorder.done = Some(recorder.rule(SourceRuleKind::FontFace, start, end));
+            }
+            return Ok(CssRule::FontFace(Arc::new(rule)));
+        }
         // Its rules' places, apart from those of the list it is in.
         let (rules, sources) = match self.recorder.as_deref_mut() {
             Some(recorder) => {
@@ -1709,7 +1746,9 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                         AtRulePrelude::Media(_) => SourceRuleKind::Media,
                         AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
-                        AtRulePrelude::Keyframes(_) => unreachable!("parsed above"),
+                        AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => {
+                            unreachable!("parsed above")
+                        }
                     },
                     start,
                     start,
@@ -1744,7 +1783,7 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 name: names.pop(),
                 rules,
             })),
-            AtRulePrelude::Keyframes(_) => unreachable!("parsed above"),
+            AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => unreachable!("parsed above"),
         })
     }
 }

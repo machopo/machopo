@@ -226,9 +226,9 @@ impl RuleSetInvalidation {
                         .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
             CssRule::LayerStatement(_) => false,
-            // What an animation-name finds, which any element may have
-            // (Blink styles again those with animations).
-            CssRule::Keyframes(_) | CssRule::Keyframe(_) => false,
+            // What an animation-name or font-family finds, which any element
+            // may reference.
+            CssRule::Keyframes(_) | CssRule::Keyframe(_) | CssRule::FontFace(_) => false,
         }
     }
 
@@ -448,6 +448,7 @@ fn address(rule: &CssRule) -> *const () {
         CssRule::LayerStatement(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframes(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframe(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::FontFace(rule) => Arc::as_ptr(rule).cast(),
     }
 }
 
