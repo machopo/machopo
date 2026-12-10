@@ -1,0 +1,211 @@
+# RFC 0186：`@font-face` Web Fonts
+
+- 開始日期：2026-12-10
+- 狀態：🚧 已排程：2026-12-10
+- 細節：無
+- 進度：`progress.md`
+
+## 摘要
+
+在 machopo 實作 CSS Fonts Level 4 的 `@font-face` Web Fonts 桌面實用核心（決定 `1A`、`2B`、`3A`、`4A`、`5B`）：在 `crates/text` 以純 safe Rust、零新增外部 crate 實作字型容器解碼與驗證（Raw TTF／OTF／TTC、WOFF 1.0 複用既有 `flate2`、WOFF 2.0 複用既有 `brotli-decompressor`，解碼後設大小上限並以 `read-fonts` 驗證 `unitsPerEm != 0`）；在 `crates/css` 解析與序列化 `@font-face`（`font-family`、`src`［`url()`、`format()`、`tech()` 過濾、`local()`］、`font-weight`／`font-style`／`font-stretch` 單值與範圍、`unicode-range`、`font-display`）並於 `RuleSet` 支援 `@media`／`@supports`／`@layer` 收集，同步於 JS 側暴露 `CSSFontFaceRule`（不擴充 `dom_wasm` WIT）；系統字型維持 renderer main thread 共用的 `FontContext`，每份文件各自持有一份不可變 `Arc<DocumentFontSet>`（帶單調 `doc_fonts_id: u64` 納入 `ResolvedFonts` 與 `ShapeContext` 快取鍵）疊在 `FontSelector` 前方；網路端新增 `RequestDestination::Font`（`RequestMode::Cors`、匿名 `same-origin` credentials），於 renderer 端建立 per-renderer 去重快取（`(url, origin_key)`，隨文件卸載釋放引用）並以惰性背景執行緒解碼，完成後更新 `DocumentFontSet` 並重排重繪 DOM／SVG 文字與 `Window` 端 `<canvas>` 2D。全程純 safe Rust、零新增 `unsafe`、不改 `Cargo.lock`、`raster`、`compositor` 或 `viz`，分 4 個階段落地。
+
+## 動機
+
+目前 `docs/limitations.md` 的「Parser 和載入」與「Style」仍忽略所有 `@font-face` 規則，頁面與 `<canvas>` 只能使用系統字型（測試模式僅內建 Ahem 與 Lato）。實際瀏覽現代網站（例如 Google Fonts、Gmail、GitHub 等）時，缺少 Web Fonts 會導致：
+
+1. 圖示字型（Material Icons／Symbols 等）全部退化成缺字方塊或連字純文字。
+2. 正文字型改用系統 fallback 後，字寬、行高與斷行位置明顯偏離設計，連帶影響版面量測與 `<canvas>` `measureText()`。
+
+現有架構已具備大部分底座：
+
+- `crates/gfx/src/lib.rs` 的 `gfx::FontData` 已直接攜帶 `Arc<dyn AsRef<[u8]> + Send + Sync>`、`index` 與 `id`，且 tile raster 與 canvas raster 皆位於 renderer process 內，因此無須改動 `raster`、`compositor`、`viz` 或 `viz_platform`。
+- `Cargo.toml` 的 `[workspace.dependencies]` 已釘選 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`flate2`、`brotli-decompressor`（以及測試用的 `write-fonts`），不須引入新外部 crate 或修改 `Cargo.lock`。
+- `crates/css/src/rule_set.rs` 與 `crates/style/src/lib.rs` 已建立 `@keyframes` 的跨 stylesheet 與 `@layer`／`@media`／`@supports` 收集模式，且 `crates/css/src/css_url_data.rs` 已提供相對 URL 解析所需的 `CssUrlData`。
+- `crates/renderer/src/canvas_encoder.rs` 已驗證 renderer 內惰性單條背景執行緒與 `style::StylePool` 隔離、完成後以 `MainThreadTask` 回報的模式。
+- `crates/renderer/src/render_thread/documents.rs` 與 `crates/dom/src/image.rs` 已建立 per-renderer 去重快取（`ImageCacheKey`）、origin 區隔與文件 unload／discard 釋放引用的慣例。
+
+### 目標
+
+- 支援真實網站普遍使用的 TTF／OTF（含 TTC 檢查）、WOFF 1.0 與 WOFF 2.0 Web Font（含可變字型與 OpenType 連字／圖示字型）。
+- 支援 `unicode-range` 子集切分與惰性下載，避免 Google Fonts 這類多語系宣告表一口氣抓下未使用的字集。
+- 嚴格以文件為邊界隔離 `@font-face`，同站主頁與 `<iframe>` 不互相污染、也不互相洗掉 shaping 快取，導覽或卸載後可正確回收記憶體。
+- 遵循 Fetch／CSS Fonts 4 的 CORS 抓取與 `Sec-Fetch-Dest: font`，並將不可信字型解碼隔離在 sandboxed renderer 的背景執行緒中。
+
+### 不在範圍內（`1A`）
+
+- CSS Font Loading API（`FontFace`、`FontFaceSet`、`document.fonts`、`WorkerGlobalScope.fonts`）與 worker（`DedicatedWorker`／`SharedWorker`）中的 `OffscreenCanvas` Web Font（留作後續 RFC 疊加）。
+- Font metric override descriptor（`size-adjust`、`ascent-override`、`descent-override`、`line-gap-override`）。
+- `@font-face` 內的 `font-feature-settings` 與 `font-variation-settings` descriptor（元素樣式上的 `font-feature-settings`／`font-variation-settings` 維持既有行為）。
+- 舊式或已廢棄格式（EOT、SVG fonts、點陣 OTB）；`dom_wasm` WIT 不擴充 `CSSFontFaceRule`。
+- C++ `ots`（OpenType Sanitizer）式完整表重寫：依賴純 safe Rust 容器解碼的嚴格邊界檢查、解壓上限，以及 `read-fonts`／`skrifa`／`harfrust` 的安全讀取與 `unitsPerEm != 0` 過濾。
+- CSP `font-src` 強制攔截（`crates/net/src/csp.rs` 目前僅強制 `frame-ancestors`，其餘 subresource directive 尚未啟用）。
+
+### 預計解決或縮小的 `docs/limitations.md` 條目
+
+- 字型條目：移除「沒有 web font：`@font-face` 忽略」，改為記錄仍缺 CSS Font Loading API（`document.fonts`、`FontFace`）、metric override descriptor 與 worker Web Font。
+- CSSOM 規則清單條目：補充支援頂層與條件群組規則內的 `@font-face` 與 `CSSFontFaceRule`（仍維持巢狀 style rule 內禁止 `@font-face`）。
+- 若在 renderer 新增獨立的惰性背景字型解碼執行緒，同步更新 `docs/architecture.md` 的 renderer thread 說明。
+
+## 設計概要
+
+網頁作者透過標準 CSS 宣告 `@font-face`（可在 `<style>`、`<link rel="stylesheet">`、`@media`、`@supports`、`@layer` 或 `adoptedStyleSheets` 內）：
+
+```css
+@font-face {
+  font-family: "Inter";
+  src: local("Inter Regular"),
+       url("/fonts/inter-latin.woff2") format("woff2"),
+       url("/fonts/inter-latin.woff") format("woff");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF;
+}
+```
+
+1. 解析階段保留有效的 `@font-face` 規則（缺有效 `font-family` 或 `src` 者無效），並以該 stylesheet 的 base URL（`CssUrlData`）解析相對 `url()`；JS 可透過 `sheet.cssRules` 讀到對應的 `CSSFontFaceRule`（`cssText`、`style` 等；僅對 JS 暴露）。
+2. 頁面排版或 `Window` 的 `<canvas>` 2D 量測／繪製文字時，只有當文字樣式的 `font-family` 列表配對到某筆 `@font-face`，且該段文字的 code point 與其 `unicode-range` 有交集時，才會沿 `src` 順序嘗試載入（`local()` 命中即免抓網路；不支援的 `format()`／`tech()` 直接略過；前一個遠端來源失敗或解碼無效時自動退回下一個候選）。
+3. 抓取期間依 `font-display` 決定暫時呈現方式（block 期以 fallback 度量保留透明佔位 FOIT，swap 期先以 fallback 字型顯示 FOUT），已觸發抓取的字型會延遲文件 `load` 事件至完成或失敗。
+4. 字型於背景執行緒解碼驗證成功後，僅受影響的文件換上新版 `Arc<DocumentFontSet>`（遞增 `doc_fonts_id`），失效對應的 layout／paint 並排程重繪。
+
+## 詳細設計
+
+### 1. 字型容器解碼與驗證（`crates/text`，`2B`）
+
+在 `crates/text` 新增純 safe Rust 的 Web Font 解碼模組（於 `crates/text/Cargo.toml` 複用 workspace 既有的 `flate2` 與 `brotli-decompressor`；`unsafe_code = "deny"`，所有整數運算遵守 `crates/base/README.md`）：
+
+- 入口吃不可變 `&[u8]`（原始下載 bytes），依前 4-byte magic signature 分派：
+  - **Raw SFNT／TTC**（`\x00\x01\x00\x00`、`OTTO`、`true`、`ttcf`）：檢查總大小上限，直接驗證。
+  - **WOFF 1.0**（`wOFF`）：驗證 header、padding（4-byte 邊界零填充或對齊檢查，細節於第 1 階段確認）、表目錄無溢位與無重疊、逐表以 `flate2` 解壓至限定長度（`origLength`）並重組 SFNT header 與 table directory（重算 searchRange／entrySelector／rangeShift）。
+  - **WOFF 2.0**（`wOF2`）：依 W3C WOFF File Format 2.0 規範實作 `UIntBase128`／`255UInt16` 讀取、63 個 known table tag 映射、整包 payload 以 `brotli-decompressor` 有界串流解壓、還原 transformed `glyf` 與 `loca`（含 simple／composite glyph、triplet 座標、bbox stream、instruction stream 與 `head.indexToLocFormat`）、還原 transformed `hmtx`（由重建後的 glyph `xMin` 填補 `lsb`），並組裝合法 SFNT bytes。
+- **解碼上限**：原始輸入與解壓輸出皆施加硬上限（防止 zip／brotli bomb 耗盡記憶體；確切常數與 TTC collection 支援策略於第 1 階段開工前確認）。
+- **結構驗證**：透過 `read-fonts` 驗證表目錄可解析，並沿用 `crates/text/src/fonts.rs` 的 `font_has_usable_em()` 確認具非零 `unitsPerEm` 的可用 `head` 表與有效 face（以及可用 `cmap` 供後續字元選取）；無效檔案一律回傳結構化錯誤（不 panic），由呼叫端推進到下一個 `src` 候選。
+
+### 2. `@font-face` 解析、`RuleSet` 收集與 `CSSFontFaceRule`（`crates/css`、`crates/style`、`crates/dom`、`crates/dom_api`、`crates/dom_js`）
+
+- 在 `crates/css/src/stylesheet.rs` 新增 `FontFaceRule` 與 `CssRule::FontFace(Arc<FontFaceRule>)`，解析下列描述子（無效宣告忽略該條描述子而不丟棄整條規則，重複描述子採最後一條有效值）：
+  - `font-family`：單一 `<family-name>`（字串或自訂識別字，拒絕 CSS-wide 關鍵字與 generic family 關鍵字）。
+  - `src`：逗號分隔的候選清單，支援 `url(<string|url>) [format(<string|ident>)] [tech(<keyword>...)]`（夾帶 stylesheet 的 `CssUrlData`）與 `local(<family-name>)`；語法無效的項目丟棄該候選或依 CSS Fonts 4 拒絕整條 `src`。
+  - `font-weight`：`auto`、單值或兩值範圍（`normal`＝`400`、`bold`＝`700`、數值 `1..=1000`）。
+  - `font-style`：`auto`、`normal`、`italic`、`oblique [ <angle>{1,2} ]`（範圍 `-90deg..=90deg`）。
+  - `font-stretch`（與別名 `font-width` 細節於第 2 階段確認）：`auto`、單值關鍵字／非負百分比或兩值範圍。
+  - `unicode-range`：逗號分隔的 Unicode code point 區間（單點 `U+26`、範圍 `U+0025-00FF`、萬用字元 `U+4??`，依規範正規化並合併／保留有序 `(u32, u32)` 區間；預設 `U+0-10FFFF`）。
+  - `font-display`：`auto`、`block`、`swap`、`fallback`、`optional`（預設 `auto`）。
+- 在 `crates/css/src/rule_set.rs` 仿照 `ActiveKeyframes` 收集啟用中的 `@font-face`（隨 `@media`／`@supports` 條件生效，保留 cascade layer 優先序與宣告順序）。
+- 巢狀 style rule 內繼續維持既有規則（`insertRule` 丟 `HierarchyRequestError`）；頂層與 `@media`／`@supports`／`@layer` 內的 `insertRule` 接受 `@font-face`。
+- CSSOM：於 JS 端暴露 `CSSFontFaceRule`（繼承 `CSSRule`，`type == 5`），提供 `cssText` 與 `style` 檢視（是否支援經由 `rule.style.setProperty()` 即時修改描述子於第 2 階段開工前確認）；`dom_wasm` 維持不變。
+
+### 3. Per-document `DocumentFontSet` 與 `FontSelector` 整合（`crates/text`、`crates/layout`，`3A`）
+
+- **不可變快照**：在 `crates/text` 新增 `DocumentFontSet`，持有：
+  - `id: u64`：由全域單調計數器（`base::SequenceNumber`）配置；無任何 `@font-face` 的文件不掛載快照（視同 `id = 0`）。
+  - 依 ASCII case-insensitive family 名稱分組的 face 清單（維持 `@layer` 與反向宣告序）。每個 face 紀錄：descriptor 範圍（`stretch`、`style`、`weight`）、排序後的 `unicode-range` 切片、唯一 face 識別碼、目前載入狀態（`Unloaded`／`Loading`／`Loaded(Blob<u8>, u32)`／`Failed`），以及有效 `font-display` 渲染階段（`Block`／`Swap`／`Failure`）。
+- **Scoped 掛載與快取鍵隔離**：`FontContext` 維持 renderer main thread 共用一份（`crates/layout/src/text.rs` 的 `TextContext`）。進入某份文件的 layout、SVG 文字擷取或 `Window` `<canvas>` 2D 操作時，以 RAII guard 暫時綁定該文件的 `Option<&Arc<DocumentFontSet>>`。`ResolvedFonts` 與 `ShapeContext` 的查詢鍵併入 `doc_fonts_id: u64`，確保同站主頁與 `<iframe>` 交替排版時嚴格隔離且**不**互相清空 shaping 快取；`doc_fonts_id == 0` 時跳過 author 查詢，維持既有熱路徑成本。
+- **匹配與待載入觸發**：
+  - `FontSelector` 依樣式的 `font-family` 清單逐項比對；遇非 generic 名稱且存在於 `DocumentFontSet` 時，按 CSS Fonts 4 §5.2 的距離演算法（`font-stretch` → `font-style` → `font-weight`）選出最佳候選集合（允許多筆同距離且具不同 `unicode-range` 的 face 依反向宣告序串成 segmented fallback，對齊 Blink `CSSSegmentedFontFace`）。
+  - 對目標 cluster 檢查 `unicode-range` 交集：
+    - `Loaded`：驗證該 `Blob` 的 `cmap` 覆蓋 cluster 後直接回傳 `SelectedFont`（沿用既有 `needs_synthetic_bold()` 與斜體合成規則）。
+    - `Unloaded`：將該 face 識別碼記進本次排版借用的 pending 需求清單（交回 `renderer` 發起抓檔，不在 `text` 內直接做 I/O），並依當前 `font-display` 階段決定 `Block`（透明佔位）或退回下一個 fallback family。
+    - `Loading`：不重複登記，依 `font-display` 階段處理。
+    - `Failed`：略過並繼續下一個 face 或 fallback family。
+  - 命中 `local(name)` 候選時，向共用 `FontContext` 查詢對應已存在系統字型（具體比對策略與 sandbox `FontDataService` 互動細節於第 3 階段開工前確認）。
+- **FOIT 透明佔位**：`font-display` 處於 `Block` 期時，仍以 fallback 字型進行 shaping 與行高計算以維持排版度量，並標記該 run 跳過字形繪製（具體旗標掛載於 `GlyphSpan`／`gfx::GlyphRun` 及其對 `paint` 的最小改動於第 3 階段開工前確認）。
+
+### 4. 網路抓取、去重快取與背景解碼（`crates/protocol`、`crates/net`、`crates/renderer`，`4A`）
+
+- **`RequestDestination::Font`**：擴充 `crates/protocol/src/network.rs` 的 `RequestDestination` 列舉，於 `crates/net/src/sec_fetch.rs` 映成 `"font"`，並同步補齊 `crates/net`、`crates/browser` 與 `crates/renderer`（含 DevTools `network_agent.rs` 資源型別顯示）的窮舉 match。
+- **CORS 抓取**：遠端 `url()` 固定以 `RequestMode::Cors` 與 `same-origin` credentials 發出（`data:` URL 走既有 `net` 解碼或 renderer 本地路徑，於第 3 階段定奪；已撤銷的 `blob:` URL 依既有 `blob_urls.is_revoked()` 立即判失敗，不改動 `blob.rs` 內部實作以避開與 `0185` 的衝突）。
+- **`FontResourceCache`（per-renderer）**：
+  - 鍵值為 `(resolved_url, origin_key)`（tuple origin 或 opaque／無網址文件的 `origin_document` `NodeId`，與 `ImageCacheKey` 一致）。
+  - 狀態為 `Fetching`、`Decoding`、`Loaded(fontique::Blob<u8>, u32)`、`Failed`；每筆記錄引用它的文件與 face waiter 清單。
+  - 文件導覽離開或 `iframe` 移除 discard 時移除該文件登記，引用歸零的項目連同已解碼 `Blob` 一併移除（已在 `Fetching`／`Decoding` 的結果回來若無 waiter 直接丟棄）。
+  - 單筆 `src` 候選下載失敗（網路錯誤、非 2xx、CORS 拒絕、超限）或解碼失敗時，該 face 自動推進到下一個 `src` 候選；全部耗盡才標為 `Failed`。
+- **背景解碼執行緒**：在 `crates/renderer` 新增惰性建立的單條背景字型解碼執行緒（首次收到待解碼字型時才啟動，與 `style::StylePool` 隔離且不與 `canvas_encoder.rs` 的 `toBlob()` 阻塞互相等待；第 3 階段開工前亦可再確認是否獨立或共用）。收到解碼結果後經 `MainThreadTask` 回主執行緒：
+  - 更新 `FontResourceCache` 項目狀態與所有等候中的 face 狀態。
+  - 替受影響文件重建 `Arc<DocumentFontSet>`（取得新 `doc_fonts_id`）。
+  - 標記受影響文件的文字 layout／paint（與相關 `BoxTree` inline 快取）失效，並排程下一個 frame。
+- **`load` 事件與 `font-display` timer**：已觸發且尚未 settle 的 `@font-face` 請求會延遲該文件的 `load` 事件（未命中的 `unicode-range` 或未被引用的 `@font-face` 不會觸發下載，也不延遲 `load`）；`font-display` 的 block／swap 逾時透過既有 renderer timer 驅動階段切換並在必要時重建 `DocumentFontSet` 與重繪（`auto`、`block`、`swap`、`fallback`、`optional` 的具體毫秒值對齊 Chrome，於第 3 階段確認）。
+
+### 5. 動態規則更新與 `Window` `<canvas>` 2D 整合
+
+- 當 `<style>` 內容變更、`<link rel="stylesheet">` 載入／`disabled`／`media` 切換、`CSSStyleSheet.insertRule()`／`deleteRule()`／`replaceSync()`／`replace()` 或 `adoptedStyleSheets` 異動導致文件的有效 `@font-face` 集合改變時，重建該文件的 face 索引（沿用相同 descriptor＋`src` 的既有載入狀態或命中 `FontResourceCache`，避免無故重抓閃爍）並配發新 `doc_fonts_id`。
+- `Window` 端的 `<canvas>` 2D 在 `measureText()`／`fillText()`／`strokeText()` 呼叫 `TextContext` 時同樣綁定所屬文件的 `Arc<DocumentFontSet>`；未載入字型時觸發下載並依規範當下以 fallback 繪製（不回頭重畫已畫好的點陣圖，之後再次繪製即可使用已載入字型）。
+- Shadow tree 內宣告的 `@font-face` 歸屬規則（對齊 Blink 匯入所屬文件或 scoped）與動態移除樣式表的回收細節於第 4 階段對齊 WPT 收斂。
+
+### 測試
+
+- **第 1 階段（`crates/text`）**：
+  - 單元測試覆蓋 Raw TTF／OTF／TTC 驗證、`unitsPerEm == 0` 拒絕、WOFF 1.0 解壓與目錄／重疊／長度不符錯誤、WOFF 2.0 `UIntBase128`／`255UInt16`／known tags／simple & composite `glyf`+`loca` 重建（short 與 long `loca`）／`hmtx` 轉換、截斷資料、整數溢位邊界與解壓總大小上限。
+  - 以 repo 既有測試字型與上游 `../third_party/wpt` 內的 `.woff`／`.woff2` 樣本交叉驗證解碼結果可被 `read-fonts`／`skrifa`／`harfrust` 正常載入與 shaping，並跑 mutation test。
+- **第 2 階段（`crates/css`、`crates/dom_api`、`crates/dom_js`）**：
+  - 單元／整合測試覆蓋全部描述子解析、錯誤容忍、無效規則丟棄、`CssUrlData` 相對網址、`unicode-range` 萬用字元與合併、`@media`／`@supports`／`@layer` 收集、`RuleSet` 快取失效，以及 `CSSFontFaceRule` 的 IDL／`cssText`／`insertRule` 層級限制，並跑 mutation test。
+- **第 3 階段（`crates/protocol`、`crates/net`、`crates/text`、`crates/layout`、`crates/renderer`）**：
+  - `text` 單元測試驗證 CSS Fonts 4 距離匹配、反向宣告序、`unicode-range` 子集切分、`doc_fonts_id` 隔離（同站兩份 `DocumentFontSet` 交替 shaping 不互相污染且不洗掉快取）與 pending face 回報（含 debug build 快取交叉檢查）。
+  - `renderer`／`shell` 整合測試驗證 `RequestDestination::Font` 的 `Sec-Fetch-Dest: font` 與 CORS 拒絕 fallback、同源去重、多候選 `src` 依序 fallback、背景解碼完成後自動重排改變 `getBoundingClientRect().width`、`load` 事件等待、`font-display` 切換、文件卸載回收與 `<canvas>` 2D `measureText()`，並跑 mutation test。
+- **第 4 階段（情境、WPT／reftest 與收尾）**：
+  - 在 `resources/demo.html` 新增英文的 `#web-fonts-demo` 展示區塊（使用內嵌 `data:` URL 或本地測試資源，不依賴外網）與 `tests/scenarios/` 對應情境測試（可視需要於 macOS 真視窗截圖確認）。
+  - 納管上游 `css/css-fonts/` 中適用 `@font-face` 的 WPT 與 reftest 至 `tests/wpt/include.txt`，對照超出範圍（如 `document.fonts`、metric override）的項目加註 `.ini` 或排除。
+- **只能靠審查或後續工具補強的項目**：
+  - 缺乏類似 C++ `ots` 的完整 OpenType 表語意消毒器，以及上游 WOFF 2.0 惡意位元流的全量 fuzz corpus（後續可為解碼入口獨立加入 fuzz target 納入每週 CI）。
+
+### 分階段（`5B`）
+
+按決定 `5B` 分為 4 個階段，每段開始前先確認該段細部決定，每段皆獨立通過測試與 mutation test：
+
+1. **第 1 階段：字型容器解碼與驗證（純 `crates/text`）**
+   - 新增 Raw SFNT／TTC、WOFF 1.0（複用 `flate2`）與 WOFF 2.0（複用 `brotli-decompressor`）純 safe Rust 解碼器、解壓上限與 `read-fonts`／`unitsPerEm != 0` 驗證。
+2. **第 2 階段：`@font-face` 解析、`RuleSet` 收集與 `CSSFontFaceRule`**
+   - 落地 `FontFaceRule`、全部目標描述子解析與序列化、`CssUrlData` 掛載、`@media`/`@supports`/`@layer` 收集與 JS 側 `CSSFontFaceRule`。
+3. **第 3 階段：Per-document 匹配、CORS 抓取與背景解碼管線**
+   - 擴充 `RequestDestination::Font`（`protocol`／`net`／`browser`／`renderer`）、實作 `Arc<DocumentFontSet>` 與 `doc_fonts_id` 快取鍵隔離、`FontSelector` 匹配與 pending 回報、`local()` 查詢、`FontResourceCache`（`(url, origin_key)` 去重與卸載回收）、惰性背景解碼執行緒、`load` 事件延遲、`font-display`（含 FOIT 佔位與 timer）以及 DOM／SVG／`Window` `<canvas>` 2D 重排重繪。
+4. **第 4 階段：動態規則更新、情境／WPT 納管與文件收尾**
+   - 補齊動態 stylesheet／`adoptedStyleSheets`／shadow tree `@font-face` 更新與卸載回收、新增 `about:demo` `#web-fonts-demo` 與情境測試、納管 `css/css-fonts/` 適用 WPT 與 reftest、更新 `docs/limitations.md`／`docs/architecture.md` 與相關 crate `README.md`，並收尾 RFC 文件。
+
+## 缺點
+
+- **自行維護 WOFF 2.0 解碼器（`2B`）**：相較直接引入現成 crate，需在 `crates/text` 維護約數百行的二進位重建程式（`glyf`/`loca` triplet 解碼與 `hmtx` 轉換）；不過 W3C WOFF 2.0 規範自 2018 年起已凍結穩定，不會有持續追蹤規格改版的負擔。
+- **快取鍵略增（`3A`）**：`ResolvedFonts` 與 `ShapeContext` 的鍵多帶一個 `u64`（`doc_fonts_id`），且文件每次有新字型載入完成時會產生新 `id`，舊 shaping 項目需等既有雙世代快取自然淘汰。
+- **多一條惰性背景執行緒（`4A`）**：有使用 `@font-face` 的 renderer process 會常駐一條低負荷的背景字型解碼執行緒，且回應 bytes 到生效之間多一次 main-thread task 往返（未使用 `@font-face` 的頁面不啟動）。
+- **尚未包含 `document.fonts`（`1A`）**：依賴 `await document.fonts.ready` 或 `new FontFace(...)` 主動載入字型的頁面仍無法運作，需待後續 CSS Font Loading API RFC 補上。
+- **安全模型差異**：未使用 C++ `ots` 對所有 OpenType 子表做重寫消毒；雖然 `text`、`read-fonts`、`skrifa`、`harfrust` 與 `vello_cpu` 皆為 Rust 實作且位於 sandboxed renderer process 內，若遇到畸形字型造成下游 panic 風險或效能退化，仍須靠解碼驗證與上限防禦。
+
+## 理由和其他做法
+
+- **為什麼範圍採 `1A` 而非 `1B` 或 `1C`**：`1B` 同時納入 `FontFace`／`FontFaceSet`／worker 與 metric override 會大幅拉長周期並引入 GC Promise 集合與 worker `BufferSource` 邊界（鄰近並行開發的 `0185`）；`1C` 拿掉 `unicode-range` 與 `font-display` 則會讓 Google Fonts／Gmail 這類多子集網站一口氣抓回全部語系並互相覆蓋，無法實用。`1A` 是最小可用且完全可向上相容擴充 `document.fonts` 的核心切點。
+- **為什麼解碼採 `2B`（零新增 crate）而非 `2A` 或 `2C`**：`2C` 缺 WOFF 2.0 會讓絕大多數現代網站失效；`2A` 需引入外部 WOFF2 crate 並變動 `Cargo.lock`、承擔額外維護與 `unsafe` 審查成本。`Cargo.toml` 既已內建 `flate2` 與 `brotli-decompressor`，採 `2B` 可完全守住純 safe Rust 與 `Cargo.lock` 零變動，並直接掌控解壓大小上限。
+- **為什麼隔離採 `3A` 而非 `3B` 或 `3C`**：`3B` 以假 family 名稱寫入共用 `fontique::Collection` 無法回收舊頁與已關閉 `<iframe>` 的字型，且仍須自寫 `unicode-range` 與 `font-display` 層；`3C` 為每份文件複製完整 `TextContext` 會讓多 `<iframe>` 重複系統字型查詢、metrics、`GlyphInk` 與整個 shaping 快取。`3A` 以不可變 `Arc<DocumentFontSet>` 配 `doc_fonts_id` 兼顧嚴格隔離、自然回收與不互洗 shaping 快取。
+- **為什麼抓取與解碼採 `4A` 而非 `4B` 或 `4C`**：`4C` 把不可信字型解析放入 Browser process 會擴大攻擊面並違反快取隔離方向；`4B` 在 main thread 同步解碼雖省掉跨執行緒回傳，但面對數 MiB 的 CJK／可變 `.woff2` 會直接造成掉幀。`4A` 沿用 renderer 既有惰性背景執行緒模式，在無 `@font-face` 頁面零成本下避開主執行緒卡頓。
+- **為什麼分 4 階段（`5B`）而非 3 階段（`5A`）或 2 階段（`5C`）**：WOFF 2.0 二進位重建高度獨立且適合以 `cargo test -p text` 快速反覆驗證；獨立成第 1 階段可控制每段 diff 與 mutation test 規模，並最早驗證 `2B` 的正確性。
+
+## 先例
+
+- **Chromium / Blink**：核心分層與本 RFC 高度一致——`FontCache` 為 per-thread 共用系統字型與底層字型資料，每份 `Document` 各自持有 `CSSFontSelector`（管理 `FontFaceCache`、`CSSSegmentedFontFace` 與 `version_`），匹配順序依 CSS Fonts 4 `stretch` → `style` → `weight` 與 `unicode-range`。抓取端以 `RequestDestination::kFont` 與匿名 CORS 發出並在 renderer `MemoryCache` 去重，解碼／消毒一律留在 sandboxed renderer process 內（傳統上由 `FontResource::LoadFontData()` 同步呼叫 `ots`＋`zlib`＋`woff2`，近年亦推動 off-thread 背景處理）。主要差異在於 Blink 的 `ShapeCache` 掛在每個 `FontFallbackList` 上且 `CSSFontSelector` 為 Oilpan 可變物件，而 machopo 以不可變 `Arc<DocumentFontSet>` 搭配共用的 `ShapeContext` 鍵中 `doc_fonts_id: u64` 達成等價隔離與無互洗效果；另 machopo 以純 safe Rust 邊界檢查取代 C++ `ots`。
+- **Gecko / WebKit**：同樣以文件為單位管理 author `@font-face` 集合、依 `unicode-range` 惰性發起匿名 CORS 請求、支援 WOFF 1.0／WOFF 2.0 與 `font-display` 五種策略。
+
+## 已決定的事項
+
+2026-12-10：
+
+1. **`1A`（功能範圍）**：實作 CSS Fonts 4 `@font-face` 桌面實用核心——解析 `font-family`、`src`（`url()`、`format()`、`tech()` 過濾、`local()`）、`font-weight`／`font-style`／`font-stretch` 單值與範圍、`unicode-range`、`font-display`；支援依字元命中惰性 CORS 抓取、等待已觸發字型再完成 `load`、JS 側 `CSSFontFaceRule`（不擴充 `dom_wasm` WIT），並套用於 DOM／SVG 文字與 `Window` `<canvas>` 2D。暫排除 `document.fonts`／`FontFace`、worker Web Font、metric override descriptor（`size-adjust`／`*-override`）、`@font-face` 內 `font-feature-settings`／`font-variation-settings` 與 EOT／SVG font。不選 `1B`（範圍倍增且鄰近 `0185` worker／`BufferSource` 邊界）與 `1C`（無 `unicode-range` 在多子集真實網站上幾乎不可用）。
+2. **`2B`（字型格式與解碼器）**：零新增外部 crate、不改 `Cargo.lock`，在 `crates/text` 以純 safe Rust 支援 Raw SFNT／TTC、WOFF 1.0（複用既有 `flate2`）與 WOFF 2.0（複用既有 `brotli-decompressor`），含輸入與解壓大小上限及 `read-fonts`／`unitsPerEm != 0` 驗證（不引入 C++ `ots`）。不選 `2A`（需新增外部 WOFF2 相依並審查維護與 `unsafe`）與 `2C`（缺少 `.woff2` 無法涵蓋絕大多數現代網站）。
+3. **`3A`（Per-document 隔離與 `FontSelector` 整合）**：系統字型維持 renderer main thread 共用的 `FontContext`，每份文件持有不可變快照 `Arc<DocumentFontSet>` 疊在 `FontSelector` 前方，以 scoped 方式綁定並把單調遞增 `doc_fonts_id: u64`（無 `@font-face` 為 `0`）併入 `ResolvedFonts` 與 `ShapeContext` 快取鍵，兼顧嚴格隔離、自然回收與多 frame 不互相清空 shaping 快取。不選 `3B`（寫入共用 `fontique::Collection` 無法回收舊頁 family）與 `3C`（每份文件複製完整 `TextContext` 造成記憶體與查詢浪費）。
+4. **`4A`（抓取去重、解碼執行緒與快取邊界）**：新增 `RequestDestination::Font`，遠端字型固定採匿名 CORS（`RequestMode::Cors`、`same-origin` credentials）；於 renderer 端維護 per-renderer `FontResourceCache`（依 `(url, origin_key)` 去重並隨文件卸載釋放引用），於 renderer 內惰性背景執行緒執行純 safe Rust 解碼與驗證，完成後經 `MainThreadTask` 回主執行緒重建 `DocumentFontSet` 並觸發失效重繪。不選 `4B`（大顆 CJK／可變 `.woff2` 會阻塞 main thread）與 `4C`（在 Browser process 解碼不可信字型擴大攻擊面）。
+5. **`5B`（分階段切法）**：拆為 4 個階段落地（第 1 段純 `crates/text` 容器解碼與驗證 → 第 2 段 `css` `@font-face` 解析／收集與 `CSSFontFaceRule` → 第 3 段 `RequestDestination::Font`、`DocumentFontSet` 與 `renderer` 抓取／快取／背景解碼／`font-display`／DOM 與 `<canvas>` 重排 → 第 4 段動態規則更新、`about:demo`／情境、WPT／reftest 納管與文件收尾）。不選 `5A`（第 1 段同時塞進 WOFF 2.0 與 CSSOM 過重）與 `5C`（兩段粒度過粗）。
+
+## 待決定
+
+各階段開工前逐段確認以下細部項目（不一次展開）：
+
+- **第 1 階段開工前**：WOFF 2.0 Font Collection（TTC 標頭與 `ttcIndex`）是否納入或暫拒絕、原始／解壓大小上限確切值（預設 32 MiB／64 MiB）、以及 WOFF 1.0／2.0 嚴格校驗鬆緊度（例如 table padding 非零與 checksum 驗證是否比照 OTS 行為）。
+- **第 2 階段開工前**：`font-width` 是否作為 `font-stretch` 別名同步支援、`CSSFontFaceRule.style` 採唯讀檢視或支援即時寫入描述子、`format()` 與 `tech()` 的支援關鍵字清單。
+- **第 3 階段開工前**：FOIT `Block` 期透明佔位旗標的掛載位置、背景解碼採獨立惰性執行緒或與 `canvas_encoder.rs` 共用、`local()` 透過 `FontDataService` 查詢的方式（family 名稱或補 full/PostScript 名稱）、`data:` URL 走同步或背景路徑、以及 `font-display` 的 block／swap 逾時毫秒值。
+- **第 4 階段開工前**：Shadow tree 內宣告的 `@font-face` 歸屬策略（對齊 Blink 匯入所屬文件或限縮於 `TreeScope`）。
+
+## 之後的可能
+
+- **CSS Font Loading API**：在現有 `DocumentFontSet` 與 `FontResourceCache` 之上補上 `FontFace`、`FontFaceSet` 與 `document.fonts`（`ready`、`load()`、`check()`、`status`、`loading*` 事件）。
+- **Worker Web Fonts**：支援 `DedicatedWorkerGlobalScope.fonts`／`SharedWorkerGlobalScope.fonts` 與 `OffscreenCanvas` 載入字型。
+- **Font metric override descriptors**：補上 `size-adjust`、`ascent-override`、`descent-override` 與 `line-gap-override` 以降低 CLS。
+- **`@font-face` 預設排版特徵**：支援 descriptor 層級的 `font-feature-settings` 與 `font-variation-settings`。
+- **解碼器 Fuzzing**：為 `crates/text` 的 WOFF 1.0／WOFF 2.0 解碼入口新增 fuzz target 納入每週 CI。
+- **CSP `font-src` 強制檢查**：於 `crates/net/src/csp.rs` 擴充 subresource directive 執行時一併接入 `RequestDestination::Font`。
