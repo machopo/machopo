@@ -612,21 +612,52 @@ fn info<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> MouseEventInfo {
         .expect("`this` is a mouse event")
 }
 
+/// Whether a mouse coordinate getter returns an integer CSS px value
+/// (Blink's `PointerEvent::ShouldHaveIntegerCoordinates`): untrusted
+/// script-constructed events keep full `f64`, and trusted pointer/capture
+/// `PointerEvent`s keep fractional CSS px; trusted legacy `MouseEvent`s,
+/// `WheelEvent`s, and `click` / `auxclick` / `contextmenu` round to whole
+/// pixels for web compatibility.
+fn should_have_integer_coordinates<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> bool {
+    cx.event_flags(this).trusted
+        && !matches!(
+            cx.event_type(this),
+            names::event::POINTEROVER
+                | names::event::POINTERENTER
+                | names::event::POINTERDOWN
+                | names::event::POINTERMOVE
+                | names::event::POINTERUP
+                | names::event::POINTERCANCEL
+                | names::event::POINTEROUT
+                | names::event::POINTERLEAVE
+                | names::event::GOTPOINTERCAPTURE
+                | names::event::LOSTPOINTERCAPTURE
+        )
+}
+
+fn floor_if_integer<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>, value: f64) -> f64 {
+    if should_have_integer_coordinates(cx, this) {
+        value.floor()
+    } else {
+        value
+    }
+}
+
 pub(crate) fn screen_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).screen_x)
+    Ok(floor_if_integer(cx, this, info(cx, this).screen_x))
 }
 
 pub(crate) fn screen_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).screen_y)
+    Ok(floor_if_integer(cx, this, info(cx, this).screen_y))
 }
 
 /// `clientX` (and `x`).
 pub(crate) fn client_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).client_x)
+    Ok(floor_if_integer(cx, this, info(cx, this).client_x))
 }
 
 pub(crate) fn client_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).client_y)
+    Ok(floor_if_integer(cx, this, info(cx, this).client_y))
 }
 
 pub(crate) fn movement_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
@@ -927,13 +958,21 @@ fn view_scroll<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> PointF {
         .unwrap_or(PointF::new(0.0, 0.0))
 }
 
+fn raw_page_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> f64 {
+    info(cx, this).client_x + f64::from(view_scroll(cx, this).x)
+}
+
+fn raw_page_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> f64 {
+    info(cx, this).client_y + f64::from(view_scroll(cx, this).y)
+}
+
 /// `pageX`: `clientX` from the document's origin.
 pub(crate) fn page_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).client_x + f64::from(view_scroll(cx, this).x))
+    Ok(floor_if_integer(cx, this, raw_page_x(cx, this)))
 }
 
 pub(crate) fn page_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
-    Ok(info(cx, this).client_y + f64::from(view_scroll(cx, this).y))
+    Ok(floor_if_integer(cx, this, raw_page_y(cx, this)))
 }
 
 /// Where the padding edge of the event's target starts in its viewport,
@@ -961,18 +1000,36 @@ fn padding_origin<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Option<Poin
     .flatten()
 }
 
+fn round_if_integer<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>, value: f64) -> f64 {
+    // Blink rounds `offsetX` / `offsetY` to the nearest integer while flooring
+    // screen, client and page coordinates.
+    if should_have_integer_coordinates(cx, this) {
+        value.round()
+    } else {
+        value
+    }
+}
+
 /// `offsetX`: `clientX` from the target's padding edge; `pageX` for a
 /// target that has none.
 pub(crate) fn offset_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
     match padding_origin(cx, this) {
-        Some(origin) => Ok(info(cx, this).client_x - f64::from(origin.x)),
+        Some(origin) => Ok(round_if_integer(
+            cx,
+            this,
+            info(cx, this).client_x - f64::from(origin.x),
+        )),
         None => page_x(cx, this),
     }
 }
 
 pub(crate) fn offset_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<f64, ApiError> {
     match padding_origin(cx, this) {
-        Some(origin) => Ok(info(cx, this).client_y - f64::from(origin.y)),
+        Some(origin) => Ok(round_if_integer(
+            cx,
+            this,
+            info(cx, this).client_y - f64::from(origin.y),
+        )),
         None => page_y(cx, this),
     }
 }
@@ -1031,7 +1088,7 @@ fn legacy_element<'gc>(
 pub(crate) fn layer_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<i32, ApiError> {
     let x = match layer_origin(cx, this) {
         Some(origin) => info(cx, this).client_x - f64::from(origin.x),
-        None => page_x(cx, this)?,
+        None => raw_page_x(cx, this),
     };
     Ok(to_long(x))
 }
@@ -1039,7 +1096,7 @@ pub(crate) fn layer_x<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<
 pub(crate) fn layer_y<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Event>) -> Result<i32, ApiError> {
     let y = match layer_origin(cx, this) {
         Some(origin) => info(cx, this).client_y - f64::from(origin.y),
-        None => page_y(cx, this)?,
+        None => raw_page_y(cx, this),
     };
     Ok(to_long(y))
 }

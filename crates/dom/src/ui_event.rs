@@ -190,6 +190,31 @@ pub struct PointerEventInfo {
     pub is_primary: bool,
 }
 
+impl PointerEventInfo {
+    /// Defaults for a trusted mouse `PointerEvent` (Pointer Events Level 3):
+    /// `pointerId` 1, `pointerType` `"mouse"`, `isPrimary` true, and
+    /// `pressure` 0.5 while any button is held (0.0 otherwise).
+    pub fn mouse(buttons: u16) -> Self {
+        Self {
+            pointer_id: 1,
+            pressure: if buttons != 0 { 0.5 } else { 0.0 },
+            pointer_type: DomString::new("mouse"),
+            is_primary: true,
+            ..Self::default()
+        }
+    }
+
+    /// Defaults for a synthetic `PointerEvent` (`element.click()`, keyboard
+    /// activation, or a popup menu's `click`): `pointerId` -1, empty
+    /// `pointerType`, `pressure` 0.0, and `isPrimary` false.
+    pub fn synthetic() -> Self {
+        Self {
+            pointer_id: -1,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for PointerEventInfo {
     fn default() -> Self {
         Self {

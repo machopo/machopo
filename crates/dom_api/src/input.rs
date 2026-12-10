@@ -13,7 +13,7 @@ use computed_style::{CursorKeyword, UserSelect};
 use dom::names::event;
 use dom::{
     DomString, Event, EventFlags, KeyboardEventInfo, MouseEventInfo, NameId, NodeRef, NodeRoot,
-    TargetRef, TargetRoot, WheelEventInfo,
+    PointerEventInfo, PointerEventLists, TargetRef, TargetRoot, WheelEventInfo,
 };
 use elise::{Gc, Persistent};
 use gfx::PointF;
@@ -172,15 +172,27 @@ pub struct EventHandler {
     last_mouse: Option<MouseInput>,
 }
 
-/// A frame's mouse state between inputs (Blink's `MouseEventManager`).
+/// A frame's pointer and mouse state between inputs (Blink's
+/// `PointerEventManager` per-frame tracking and `MouseEventManager`).
 #[derive(Default)]
 struct FrameMouse {
+    /// What the pointer was over and its ancestors for pointer boundary
+    /// events, deepest first (Blink's `PointerEventManager::node_under_pointer_`).
+    under_pointer: Vec<NodeRoot>,
     /// What the pointer was over and its ancestors, the deepest first, as
     /// when it got there (Blink's `element_under_mouse_`, which tracks
     /// removals): one taken out of the document since is found by the
     /// nearest of them still in it. An iframe whose child frame the pointer
     /// is in.
     under_mouse: Vec<NodeRoot>,
+    /// Set when `pointerdown` (the first pressed button) is canceled, and
+    /// cleared once the final release (`buttons == 0`) decides `mouseup`
+    /// (Blink's `prevent_mouse_event_for_pointer_type_`).
+    prevent_mouse_event: bool,
+    /// `MouseInput::buttons` observed at the previous press or release, used
+    /// to emit chorded `pointermove` instead of extra `pointerdown` /
+    /// `pointerup` events.
+    last_buttons: u16,
     /// Where each button went down, by `MouseButton::index`.
     pressed: [Option<NodeRoot>; 3],
     /// What a button last went down on, kept after the release: where a
@@ -247,8 +259,10 @@ impl EventHandler {
         self.forget_gone_frames(host, document);
         let last = self.last_mouse.take();
         for index in (0..self.frames.len()).rev() {
-            if self.frames[index].1.under_mouse.is_empty() {
-                self.frames[index].1.last_point = None;
+            if self.frames[index].1.under_pointer.is_empty()
+                && self.frames[index].1.under_mouse.is_empty()
+            {
+                self.frames[index].1.clear_transient();
                 continue;
             }
             let left = self.frames[index].0.clone();
@@ -263,11 +277,10 @@ impl EventHandler {
                 buttons: 0,
                 modifiers: last.map_or(0, |input| input.modifiers),
             };
-            let info = event_info(&synthetic, 0, 0);
             self.frames[index]
                 .1
-                .update_under_mouse(host, &left, None, &info);
-            self.frames[index].1.last_point = None;
+                .update_under_pointer_and_mouse(host, &left, None, &synthetic);
+            self.frames[index].1.clear_transient();
         }
     }
 
@@ -337,15 +350,16 @@ impl EventHandler {
         // (Blink's `HandleMouseLeaveEvent` of the subframe it was in).
         for index in (0..self.frames.len()).rev() {
             if !steps.iter().any(|(at, ..)| *at == index)
-                && !self.frames[index].1.under_mouse.is_empty()
+                && (!self.frames[index].1.under_pointer.is_empty()
+                    || !self.frames[index].1.under_mouse.is_empty())
             {
                 let left = self.frames[index].0.clone();
                 let point =
                     point_in_frame(host, document, &left, input.point).unwrap_or(input.point);
-                let info = event_info(&MouseInput { point, ..*input }, 0, 0);
+                let left_input = MouseInput { point, ..*input };
                 self.frames[index]
                     .1
-                    .update_under_mouse(host, &left, None, &info);
+                    .update_under_pointer_and_mouse(host, &left, None, &left_input);
             }
         }
         for (index, input, target, child) in steps {
@@ -795,8 +809,14 @@ impl FrameMouse {
             }
             _ => {}
         }
-        self.update_under_mouse(host, document, Some(iframe), &event_info(input, 0, 0));
+        self.update_under_pointer_and_mouse(host, document, Some(iframe), input);
         self.last_point = Some(input.point);
+    }
+
+    fn clear_transient(&mut self) {
+        self.last_point = None;
+        self.last_buttons = 0;
+        self.prevent_mouse_event = false;
     }
 
     fn mouse_move<H: ScriptHost>(
@@ -813,16 +833,29 @@ impl FrameMouse {
             movement_y: f64::from(input.point.y - last.y),
             ..event_info(input, 0, 0)
         };
-        self.update_under_mouse(host, document, target.as_ref(), &event_info(input, 0, 0));
+        let mouse_target =
+            self.update_under_pointer_and_mouse(host, document, target.as_ref(), input);
         if !moves {
             return;
         }
-        if let Some(target) = self.still_under_mouse(host, document, target)
-            && fire_mouse(host, &target, event::MOUSEMOVE, &info, None)
+        let pointer_info = MouseEventInfo { button: -1, ..info };
+        if let Some(pointer_target) = still_under(&self.under_pointer, host, document, target) {
+            fire_pointer(
+                host,
+                &pointer_target,
+                event::POINTERMOVE,
+                &pointer_info,
+                &PointerEventInfo::mouse(input.buttons),
+                None,
+            );
+        }
+        if !self.prevent_mouse_event
+            && let Some(mouse_target) = still_under(&self.under_mouse, host, document, mouse_target)
+            && fire_mouse(host, &mouse_target, event::MOUSEMOVE, &info, None)
             && input.buttons & 1 != 0
         {
             // A list box's drag (the primary button held).
-            crate::list_box::mouse_moved(host, &target);
+            crate::list_box::mouse_moved(host, &mouse_target);
         }
         if let Some((field, part)) = &self.spin {
             crate::controls::spin_moved(host, field, part, input.point);
@@ -830,9 +863,11 @@ impl FrameMouse {
     }
 
     /// A button went down: what it went down on, and the elements around
-    /// it, are `:active` (Blink's `HitTestRequest::kActive`), and
-    /// `mousedown` goes there; the secondary button then opens the context
-    /// menu where the platform does it on the press.
+    /// it, are `:active` (Blink's `HitTestRequest::kActive`), `pointerdown`
+    /// (or a chorded `pointermove` when another button is already held) goes
+    /// there, followed by `mousedown` unless `pointerdown` was canceled; the
+    /// secondary button then opens the context menu where the platform does
+    /// it on the press.
     fn mouse_down<H: ScriptHost>(
         &mut self,
         host: &mut H,
@@ -845,21 +880,50 @@ impl FrameMouse {
         if let Some(target) = &target {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), Some(target.get(cx.gc))));
         }
-        self.update_under_mouse(host, document, target.as_ref(), &event_info(input, 0, 0));
+        self.update_under_pointer_and_mouse(host, document, target.as_ref(), input);
+        let was_down = self.last_buttons != 0;
+        self.last_buttons = input.buttons;
         let Some(target) = target else {
             return;
         };
         self.pressed[button.index()] = Some(target.clone());
         self.press_node = Some(target.clone());
-        // HTML's activation-triggering input event.
-        notify_activation(host, &target);
-        if fire_mouse(
-            host,
-            &target,
-            event::MOUSEDOWN,
-            &event_info(input, button.dom(), click_count),
-            None,
-        ) {
+        let pointer_info = event_info(input, button.dom(), 0);
+        let pointer_data = PointerEventInfo::mouse(input.buttons);
+        if !was_down {
+            // HTML's activation-triggering input event (`pointerdown`).
+            notify_activation(host, &target);
+            let not_canceled = fire_pointer(
+                host,
+                &target,
+                event::POINTERDOWN,
+                &pointer_info,
+                &pointer_data,
+                None,
+            );
+            self.prevent_mouse_event = !not_canceled;
+        } else {
+            fire_pointer(
+                host,
+                &target,
+                event::POINTERMOVE,
+                &pointer_info,
+                &pointer_data,
+                None,
+            );
+            if !self.prevent_mouse_event {
+                notify_activation(host, &target);
+            }
+        }
+        if !self.prevent_mouse_event
+            && fire_mouse(
+                host,
+                &target,
+                event::MOUSEDOWN,
+                &event_info(input, button.dom(), click_count),
+                None,
+            )
+        {
             crate::focus::mouse_focus(host, document, &target);
             if button == MouseButton::Primary
                 && !crate::menu_list::mouse_down(host, &target)
@@ -874,12 +938,14 @@ impl FrameMouse {
     }
 
     /// A button went up: with none down, nothing is `:active` and `:hover`
-    /// follows the pointer again; `mouseup` goes where it is, then `click`
-    /// (the primary button) or `auxclick` at what that and where the
-    /// button went down have in common (UI Events; Blink's
-    /// `MouseEventManager::GetClickTarget`), and `dblclick` after the
-    /// second click of a series; the secondary button opens the context
-    /// menu where the platform does it on the release.
+    /// follows the pointer again; `pointerup` (or a chorded `pointermove`
+    /// while another button stays held) goes where it is, then `mouseup`
+    /// unless `pointerdown` was canceled, then `click` (the primary button)
+    /// or `auxclick` as a `PointerEvent` at what that and where the button
+    /// went down have in common (UI Events; Blink's
+    /// `MouseEventManager::GetClickTarget`), and `dblclick` (`MouseEvent`)
+    /// after the second click of a series; the secondary button opens the
+    /// context menu where the platform does it on the release.
     fn mouse_up<H: ScriptHost>(
         &mut self,
         host: &mut H,
@@ -889,10 +955,12 @@ impl FrameMouse {
         click_count: i32,
         released: Option<NodeRoot>,
     ) {
-        if input.buttons == 0 {
+        let last_release = input.buttons == 0;
+        if last_release {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), None));
         }
-        self.update_under_mouse(host, document, released.as_ref(), &event_info(input, 0, 0));
+        self.update_under_pointer_and_mouse(host, document, released.as_ref(), input);
+        self.last_buttons = input.buttons;
         let pressed = self.pressed[button.index()].take();
         let click = match (&pressed, &released) {
             (Some(pressed), Some(released)) => host.mutate(|cx| {
@@ -902,7 +970,30 @@ impl FrameMouse {
             _ => None,
         };
         let info = event_info(input, button.dom(), click_count);
-        if let Some(released) = &released
+        let pointer_info = event_info(input, button.dom(), 0);
+        let pointer_data = PointerEventInfo::mouse(input.buttons);
+        if let Some(released) = &released {
+            let pointer_type = if last_release {
+                event::POINTERUP
+            } else {
+                event::POINTERMOVE
+            };
+            fire_pointer(
+                host,
+                released,
+                pointer_type,
+                &pointer_info,
+                &pointer_data,
+                None,
+            );
+        }
+        let allow_mouse = if last_release {
+            !std::mem::take(&mut self.prevent_mouse_event)
+        } else {
+            !self.prevent_mouse_event
+        };
+        if allow_mouse
+            && let Some(released) = &released
             && fire_mouse(host, released, event::MOUSEUP, &info, None)
             && button == MouseButton::Primary
         {
@@ -918,7 +1009,7 @@ impl FrameMouse {
         });
         if let Some(click) = &click {
             let primary = button == MouseButton::Primary;
-            let (not_canceled, event) = dispatch_mouse(
+            let (not_canceled, event) = dispatch_pointer(
                 host,
                 click,
                 if primary {
@@ -927,6 +1018,7 @@ impl FrameMouse {
                     event::AUXCLICK
                 },
                 &info,
+                &pointer_data,
                 None,
             );
             if not_canceled && primary {
@@ -958,6 +1050,46 @@ impl FrameMouse {
         }
     }
 
+    /// Updates pointer boundary events first, then `:hover` and mouse
+    /// boundary events as separate groups (matching Blink's
+    /// `PointerEventManager::SendMouseAndPointerBoundaryEvents`). Canceling
+    /// `pointerdown` does not suppress mouse boundary events.
+    fn update_under_pointer_and_mouse<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        target: Option<&NodeRoot>,
+        input: &MouseInput,
+    ) -> Option<NodeRoot> {
+        self.update_under_pointer(host, document, target, input);
+        let mouse_target = still_under(&self.under_pointer, host, document, target.cloned());
+        self.update_under_mouse(host, document, mouse_target.as_ref(), input);
+        mouse_target
+    }
+
+    /// Updates `under_pointer` and fires `pointerout` / `pointerleave` /
+    /// `pointerover` / `pointerenter` with `button = -1` and `detail = 0`.
+    fn update_under_pointer<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        target: Option<&NodeRoot>,
+        input: &MouseInput,
+    ) {
+        let chain = host.read(|cx| {
+            target.map_or_else(Vec::new, |target| flat_tree_chain(cx, target.get(cx.gc)))
+        });
+        let old = std::mem::replace(&mut self.under_pointer, chain);
+        let exited = exited(host, document, &old);
+        send_boundary_events(
+            host,
+            BoundaryKind::Pointer,
+            exited,
+            target,
+            &event_info(input, -1, 0),
+        );
+    }
+
     /// The pointer is over `target` (none: nothing of the document): the
     /// hover element, and the boundary events where what it is over
     /// changed (Blink's `MouseEventManager::SetElementUnderMouse` with
@@ -969,7 +1101,7 @@ impl FrameMouse {
         host: &mut H,
         document: &NodeRoot,
         target: Option<&NodeRoot>,
-        info: &MouseEventInfo,
+        input: &MouseInput,
     ) {
         // Recorded before the events, whose listeners may take the nodes
         // out.
@@ -981,32 +1113,41 @@ impl FrameMouse {
                 (element, _) => element,
             };
             cx.set_hover_element(document, hover);
-            element.map_or_else(Vec::new, |element| {
-                std::iter::successors(Some(element), |&node| cx.flat_tree_parent(node))
-                    .map(|node| cx.root(node))
-                    .collect()
-            })
+            element.map_or_else(Vec::new, |element| flat_tree_chain(cx, element))
         });
         let old = std::mem::replace(&mut self.under_mouse, chain);
         let exited = exited(host, document, &old);
-        send_boundary_events(host, exited, target, info);
+        send_boundary_events(
+            host,
+            BoundaryKind::Mouse,
+            exited,
+            target,
+            &event_info(input, 0, 0),
+        );
     }
+}
 
-    /// Where `target`'s event goes once the boundary events are done: a
-    /// listener may have taken it out of its document, and then the
-    /// pointer is in the nearest of its old ancestors still there.
-    fn still_under_mouse<H: ScriptHost>(
-        &self,
-        host: &mut H,
-        document: &NodeRoot,
-        target: Option<NodeRoot>,
-    ) -> Option<NodeRoot> {
-        let target = target?;
-        match exited(host, document, &self.under_mouse) {
-            Some((still, true)) => Some(still),
-            _ => Some(target),
-        }
+/// Where `target`'s event goes once earlier boundary events finish: a
+/// listener may have taken it out of its document, in which case the event
+/// falls back to the nearest ancestor from `chain` still in `document`.
+fn still_under<H: ScriptHost>(
+    chain: &[NodeRoot],
+    host: &mut H,
+    document: &NodeRoot,
+    target: Option<NodeRoot>,
+) -> Option<NodeRoot> {
+    let target = target?;
+    match exited(host, document, chain) {
+        Some((still, true)) => Some(still),
+        _ => Some(target),
     }
+}
+
+/// Inclusive flat-tree ancestors of `node`, deepest first.
+fn flat_tree_chain<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> Vec<NodeRoot> {
+    std::iter::successors(Some(node), |&node| cx.flat_tree_parent(node))
+        .map(|node| cx.root(node))
+        .collect()
 }
 
 /// Where a key's events go (Blink's `EventTargetNodeForDocument`): the
@@ -1165,10 +1306,22 @@ fn notify_activation<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
     host.with_frames(|frames, dom| frames.notify_user_activation(dom, &document));
 }
 
-/// A trusted mouse event of `event_type` at `target` with no position or
-/// button (a select's legacy `mouseup` and `click` after its popup's pick).
+/// A trusted event of `event_type` at `target` with no position or button
+/// (a select's legacy `mouseup` and synthetic `PointerEvent` `click` after
+/// its popup's pick).
 pub(crate) fn fire_plain_mouse<H: ScriptHost>(host: &mut H, target: &NodeRoot, event_type: NameId) {
-    fire_mouse(host, target, event_type, &MouseEventInfo::default(), None);
+    if event_type == event::CLICK {
+        fire_pointer(
+            host,
+            target,
+            event_type,
+            &MouseEventInfo::default(),
+            &PointerEventInfo::synthetic(),
+            None,
+        );
+    } else {
+        fire_mouse(host, target, event_type, &MouseEventInfo::default(), None);
+    }
 }
 
 fn event_info(input: &MouseInput, button: i16, detail: i32) -> MouseEventInfo {
@@ -1217,15 +1370,22 @@ fn exited<H: ScriptHost>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum BoundaryKind {
+    Pointer,
+    Mouse,
+}
+
 /// The boundary events of the pointer leaving `exited` (and whether that
 /// stands in for a node taken out) for `entered` (Blink's
-/// `BoundaryEventDispatcher::SendBoundaryEvents`): `mouseout` at what it
-/// left, `mouseleave` at it and each of its ancestors up to (not
-/// including) the one they share with what it entered, child first,
-/// `mouseover` at what it entered, then `mouseenter` at those of its
-/// ancestors, parent first. Each related target is the other end.
+/// `BoundaryEventDispatcher::SendBoundaryEvents`): `out` at what it left,
+/// `leave` at it and each of its ancestors up to (not including) the one
+/// they share with what it entered, child first, `over` at what it entered,
+/// then `enter` at those of its ancestors, parent first. Each related target
+/// is the other end.
 fn send_boundary_events<H: ScriptHost>(
     host: &mut H,
+    kind: BoundaryKind,
     exited: Option<(NodeRoot, bool)>,
     entered: Option<&NodeRoot>,
     info: &MouseEventInfo,
@@ -1242,14 +1402,10 @@ fn send_boundary_events<H: ScriptHost>(
     if same && !removed {
         return;
     }
-    let (exited_ancestors, entered_ancestors) = host.mutate(|cx| {
+    let (exited_ancestors, entered_ancestors) = host.read(|cx| {
         let chain = |node: Option<&NodeRoot>| -> Vec<NodeRoot> {
-            node.map_or_else(Vec::new, |node| {
-                // The flat tree's, as Blink's boundary events' ancestors.
-                std::iter::successors(Some(node.get(cx.gc)), |&at| cx.flat_tree_parent(at))
-                    .map(|at| cx.root(at))
-                    .collect()
-            })
+            // The flat tree's, as Blink's boundary events' ancestors.
+            node.map_or_else(Vec::new, |node| flat_tree_chain(cx, node.get(cx.gc)))
         };
         (chain(exited.as_ref()), chain(entered))
     });
@@ -1264,30 +1420,89 @@ fn send_boundary_events<H: ScriptHost>(
     });
     let left = exited_ancestors.len().saturating_sub(shared);
     let came = entered_ancestors.len().saturating_sub(shared);
+    let (out_type, leave_type, over_type, enter_type, pointer) = match kind {
+        BoundaryKind::Pointer => (
+            event::POINTEROUT,
+            event::POINTERLEAVE,
+            event::POINTEROVER,
+            event::POINTERENTER,
+            Some(PointerEventInfo::mouse(info.buttons)),
+        ),
+        BoundaryKind::Mouse => (
+            event::MOUSEOUT,
+            event::MOUSELEAVE,
+            event::MOUSEOVER,
+            event::MOUSEENTER,
+            None,
+        ),
+    };
+    let fire = |host: &mut H, node: &NodeRoot, event_type: NameId, related: Option<&NodeRoot>| {
+        match &pointer {
+            Some(pointer) => {
+                fire_pointer(host, node, event_type, info, pointer, related);
+            }
+            None => {
+                fire_mouse(host, node, event_type, info, related);
+            }
+        }
+    };
     if let Some(exited) = exited.as_ref().filter(|_| !removed) {
-        fire_mouse(host, exited, event::MOUSEOUT, info, entered);
+        fire(host, exited, out_type, entered);
     }
     for node in &exited_ancestors[..left] {
-        fire_mouse(host, node, event::MOUSELEAVE, info, entered);
+        fire(host, node, leave_type, entered);
     }
     if let Some(entered) = entered {
-        fire_mouse(host, entered, event::MOUSEOVER, info, exited.as_ref());
+        fire(host, entered, over_type, exited.as_ref());
     }
     for node in entered_ancestors[..came].iter().rev() {
-        fire_mouse(host, node, event::MOUSEENTER, info, exited.as_ref());
+        fire(host, node, enter_type, exited.as_ref());
     }
 }
 
 /// `contextmenu` at `target`, what the pointer is over (Blink's
 /// `EventHandler::SendContextMenuEvent`); there is no menu for it to open.
 fn context_menu<H: ScriptHost>(host: &mut H, target: &NodeRoot, input: &MouseInput) {
-    fire_mouse(
+    fire_pointer(
         host,
         target,
         event::CONTEXTMENU,
         &event_info(input, MouseButton::Secondary.dom(), 0),
+        &PointerEventInfo::mouse(input.buttons),
         None,
     );
+}
+
+/// A trusted `PointerEvent` of `event_type` dispatched at `target`, then a
+/// microtask checkpoint; whether it wasn't canceled.
+fn fire_pointer<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    event_type: NameId,
+    info: &MouseEventInfo,
+    pointer: &PointerEventInfo,
+    related: Option<&NodeRoot>,
+) -> bool {
+    dispatch_pointer(host, target, event_type, info, pointer, related).0
+}
+
+/// `fire_pointer`, returning the dispatched event for default actions.
+fn dispatch_pointer<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    event_type: NameId,
+    info: &MouseEventInfo,
+    pointer: &PointerEventInfo,
+    related: Option<&NodeRoot>,
+) -> (bool, Persistent<Event>) {
+    dispatch_pointer_or_mouse(
+        host,
+        target,
+        event_type,
+        info,
+        PointerPayload::Pointer(pointer),
+        related,
+    )
 }
 
 /// A trusted mouse event of `event_type` dispatched at `target`, its view
@@ -1301,18 +1516,39 @@ fn fire_mouse<H: ScriptHost>(
     info: &MouseEventInfo,
     related: Option<&NodeRoot>,
 ) -> bool {
-    dispatch_mouse(host, target, event_type, info, related).0
+    dispatch_pointer_or_mouse(
+        host,
+        target,
+        event_type,
+        info,
+        PointerPayload::Mouse,
+        related,
+    )
+    .0
 }
 
-/// `fire_mouse`, with the event too, for a default action after it.
-fn dispatch_mouse<H: ScriptHost>(
+enum PointerPayload<'a> {
+    Mouse,
+    Pointer(&'a PointerEventInfo),
+}
+
+fn dispatch_pointer_or_mouse<H: ScriptHost>(
     host: &mut H,
     target: &NodeRoot,
     event_type: NameId,
     info: &MouseEventInfo,
+    payload: PointerPayload<'_>,
     related: Option<&NodeRoot>,
 ) -> (bool, Persistent<Event>) {
-    let boundary_only = matches!(event_type, event::MOUSEENTER | event::MOUSELEAVE);
+    let boundary_only = matches!(
+        event_type,
+        event::MOUSEENTER | event::MOUSELEAVE | event::POINTERENTER | event::POINTERLEAVE
+    );
+    let non_cancelable = boundary_only
+        || matches!(
+            event_type,
+            event::POINTERCANCEL | event::GOTPOINTERCAPTURE | event::LOSTPOINTERCAPTURE
+        );
     let event = host.mutate(|cx| {
         let node = target.get(cx.gc);
         let window = cx.target_window(TargetRef::Node(node));
@@ -1320,14 +1556,24 @@ fn dispatch_mouse<H: ScriptHost>(
             event_type,
             EventFlags {
                 bubbles: !boundary_only,
-                cancelable: !boundary_only,
+                cancelable: !non_cancelable,
                 composed: !boundary_only,
                 trusted: true,
             },
             window.map(|window| cx.window_context(window)),
         );
         let related = related.map(|related| TargetRef::Node(related.get(cx.gc)));
-        cx.set_mouse_event_data(event, window, info, related);
+        match payload {
+            PointerPayload::Mouse => cx.set_mouse_event_data(event, window, info, related),
+            PointerPayload::Pointer(pointer) => cx.set_pointer_event_data(
+                event,
+                window,
+                info,
+                related,
+                pointer,
+                PointerEventLists::default(),
+            ),
+        }
         Persistent::new(cx.gc, event)
     });
     let not_canceled = dispatch(host, &TargetRoot::Node(target.clone()), &event);

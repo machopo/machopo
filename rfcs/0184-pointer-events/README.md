@@ -120,7 +120,7 @@ machopo 的現有輸入與事件底座已相當齊備：
 
 派發要點：
 
-- **一般移動與 `recompute_under_mouse()`**：先處理 pending pointer capture（決定有效 pointer target：若有 `active_capture` 則改導向之，否則用 hit-test `target`）；若有效目標變更，先派發 `pointerout`／`pointerleave`／`pointerover`／`pointerenter`，再於未抑制且未受 `pointerdown` 取消時更新 `:hover` 與 `under_mouse` 並派發 `mouseout`／`mouseleave`／`mouseover`／`mouseenter`（實際交錯／分組順序將於第 2 階段對齊 Blink 與 `pointerevents/` WPT 驗證）。若 `moves == true`，派發 `pointermove`；若 `!prevent_mouse_event`，再派發 `mousemove` 與既有的 listbox／spin 處理。
+- **一般移動與 `recompute_under_mouse()`**：先處理 pending pointer capture（決定有效 pointer target：若有 `active_capture` 則改導向之，否則用 hit-test `target`）；若有效目標變更，依決定 `2-2` `A` 先整組派發 `pointerout`／`pointerleave`／`pointerover`／`pointerenter`，再更新 `:hover` 與 `under_mouse` 並整組派發 `mouseout`／`mouseleave`／`mouseover`／`mouseenter`（依決定 `2-3` `A` 不受 `pointerdown` 取消抑制）。若 `moves == true`，派發 `pointermove`；若 `!prevent_mouse_event`，再派發 `mousemove` 與既有的 listbox／spin 處理。
 - **按下（`mouse_down`）**：先更新 `:active` 與 pointer／mouse 邊界事件。若 `last_buttons == 0`：先呼叫 `notify_activation()`（HTML 規定 `pointerdown` 觸發 transient user activation），更新 local root 的 `active_buttons` 與 `active_document`，派發 `pointerdown`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`、`detail = 0`），並把 `prevent_mouse_event = !not_canceled`；若 `last_buttons != 0`：更新 `active_buttons`，改派發 chorded `pointermove`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`、`detail = 0`）。接著僅當 `!prevent_mouse_event` 時派發 `mousedown` 並執行既有 focus 與控制項處理（`self.pressed[button.index()]` 與 `self.press_node` 仍照常記錄，確保 `pointerdown` 取消後 `click`／`auxclick` 仍能正確計算共同祖先）。`contextmenu` 在平台對應時機派發為 `PointerEvent`。
 - **放開（`mouse_up`）**：先處理 pending pointer capture，決定有效 `pointer_target`。若 `input.buttons == 0`，派發 `pointerup`（`button = button.dom()`、`buttons = 0`、`pressure = 0.0`、`detail = 0`），隨即清零 `active_buttons`、清除 pending capture 並執行隱式釋放（派發 `lostpointercapture` 並將 `under_pointer` 同步回真實 hit-test 目標）；若 `input.buttons != 0`，更新 `active_buttons` 並改派發 chorded `pointermove`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`）。接著依 `!prevent_mouse_event` 決定是否派發 `mouseup`（當 `input.buttons == 0` 時在判斷後重設 `prevent_mouse_event = false`）。最後依既有規則計算 `click`／`auxclick` 目標並派發為 `PointerEvent`（`detail = click_count`），`dblclick` 維持 `MouseEvent`。
 - **離開視窗或離開同行程子 frame（`mouse_leave`／`pass_to_subframe`）**：同步清空 `under_pointer` 並派發 `pointerout`／`pointerleave`，再派發既有 `mouseout`／`mouseleave`。若同行程子 frame 中有 `subframe` 鎖定，既有 `steps` 路由已確保事件續送該子 frame 直到 `buttons == 0`。
@@ -212,12 +212,15 @@ machopo 的現有輸入與事件底座已相當齊備：
 4. **`4A`（座標精度）**：雖 CSSOM View 將座標 WebIDL 型別定為 `double`，為對齊 Chrome 與上游 WPT（`pointerevents/pointerevent_fractional_coordinates.html` 斷言 `pointer*` 含小數而 `click` 不含小數），trusted `pointer*` 事件保留浮點 CSS px，trusted 傳統 `MouseEvent`、`WheelEvent` 與 `click`／`auxclick`／`contextmenu` 取整（安排於第 2 階段實作，並於動工前核對建構子是否保留 `double` 與捨入方向）。不選 `4B`（全部維持不取整會保留 `docs/limitations.md` 差異並讓該 WPT 失敗）。
 5. **`5A`（分階段方式）**：分 3 個階段落地（第 1 段介面與 GC 資料模型 → 第 2 段滑鼠管線、compatibility mouse events 與 `4A` 座標取整 → 第 3 段 pointer capture 狀態機、WPT、情境與文件收尾）。不選 `5B`（兩階段會讓第 2 段 diff 與突變測試過重）。
 
+2026-12-10：
+
+6. **`2-1` `A1`（trusted 座標取整位置與方向）**：在 `crates/dom_api/src/ui_event.rs` 的 getter 裡，對 `isTrusted == true` 且非 10 個 pointer／capture 事件型別的 `MouseEvent`（含傳統 `MouseEvent`、`WheelEvent` 與 `click`／`auxclick`／`contextmenu`），將 `screenX/Y`、`clientX/Y`（含 `x/y`）、`pageX/Y` 以 `floor()` 取整，`offsetX/Y` 在目標具 `padding_origin` 時以 `round()` 取整（無 box 時沿用 `pageX/Y` 的 `floor()`）；trusted 的 10 個 pointer／capture `PointerEvent` 與 script 建構子事件皆保留完整 `f64`，`layerX/Y` 維持既有以未取整 `pageX/Y` 搭 1/64 px snap 後 `floor()` 轉 `i32` 的行為。對齊 repo 實測的 Chrome 行為且避免 `padding_origin`（`f32`）減法落於 `.9999999` 時被直接截低 1 px。不選 `A`（四組統一 `floor()`，`offsetX/Y` 會與 Chrome 差 1 px）、`B`（統一 `trunc()`）與 `C`（建立時僅對 `client`/`screen` 取整，`pageX/Y` 與 `offsetX/Y` 遇小數捲動或 box 仍會露出小數）。
+7. **`2-2` `A`（pointer 與 mouse 邊界事件派發順序）**：採分組派發——先整組送出 `pointerout` → `pointerleave` → `pointerover` → `pointerenter`，再整組送出 `mouseout` → `mouseleave` → `mouseover` → `mouseenter`。對齊 Blink 的 `PointerEventBoundaryEventDispatcher` 與 `MouseEventManager::SetElementUnderMouse` 分離設計、符合 WPT `arePointerEventsBeforeCompatMouseEvents()`，且與第 3 階段 `under_pointer`／`under_mouse` 因 capture 分離時完全相容。不選 `B`（逐事件交錯派發，遇 DOM 異動或 pointer capture 脫鉤時仍得退回兩套路徑）。
+8. **`2-3` `A`（取消 `pointerdown` 的影響）**：僅在首鍵按下（`last_buttons == 0`）派發的 `pointerdown` 被 `preventDefault()` 時設 `prevent_mouse_event = true`，於該次手勢最後一顆鍵放開（`input.buttons == 0`）完成 `mouseup` 判斷後重設為 `false`（取消其他 `pointer*` 事件不抑制任何滑鼠事件）。抑制期間略過 `mousedown`（連帶跳過掛在其後的 `focus::mouse_focus` 與表單控制項 `mouse_down`）、按鍵未全放期間的 `mousemove`（含 `list_box::mouse_moved`）與 `mouseup`（含 `list_box::mouse_up`）；不抑制 `:hover` 更新與 `mouseout`／`mouseleave`／`mouseover`／`mouseenter`、`pressed`／`press_node` 紀錄，以及 `click`／`auxclick`／`dblclick`／`contextmenu`。對齊 Blink 與上游 WPT `compat/pointerevent_mouse-pointer-preventdefault.html`。不選 `B`（連滑鼠邊界事件一併抑制，違反該 WPT）與 `C`（取消 `pointerdown` 仍執行 `mouse_focus`，違背 Chrome 與網頁慣例）。
+
 ## 待決定
 
-- 第 2 階段開始前核對三項與 Chrome／上游 WPT 對齊的實作細節：
-  1. `new MouseEvent(..., { clientX: 1.5 })` 等建構子是否保留浮點值，以及 trusted 座標取整的捨入方向（`floor` 或 `trunc`）。
-  2. Pointer 與 mouse 邊界事件的派發順序（分組或交錯）。
-  3. 取消 `pointerdown` 時 focus 更新與滑鼠邊界事件的精確行為。
+無。
 
 ## 之後的可能
 

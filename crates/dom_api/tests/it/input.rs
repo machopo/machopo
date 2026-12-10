@@ -237,8 +237,8 @@ fn boundary_events_follow_the_pointer() {
             "mousemove HTML"
         ]
     );
-    // A checkpoint after each event.
-    assert_eq!(dom.1.checkpoints.get(), 7 + 6 + 1 + 5 + 4);
+    // A checkpoint after each pointer and mouse event.
+    assert_eq!(dom.1.checkpoints.get(), 2 * (7 + 6 + 1 + 5 + 4));
 }
 
 #[test]
@@ -1579,4 +1579,730 @@ fn set_content_document<'gc>(
         .content_frame(iframe)
         .unwrap_or_else(|| cx.create_child_frame(iframe));
     cx.set_frame_document(frame, document);
+}
+
+const POINTER_TYPES: [&str; 7] = [
+    "pointerover",
+    "pointerout",
+    "pointerenter",
+    "pointerleave",
+    "pointermove",
+    "pointerdown",
+    "pointerup",
+];
+
+const POINTER_CALLBACK_BASE: u64 = 101;
+
+fn pointer_callback(name: &str) -> u64 {
+    let index = POINTER_TYPES
+        .iter()
+        .position(|&event_type| event_type == name)
+        .unwrap();
+    POINTER_CALLBACK_BASE + index as u64
+}
+
+fn attach_pointer_listeners(dom: &mut TestDom, document: &Rc<NodeRoot>, base: u64) {
+    for (index, &event_type) in POINTER_TYPES.iter().enumerate() {
+        let (result, _) = call_on(
+            dom,
+            This::Node(document.clone()),
+            "EventTarget",
+            "addEventListener",
+            dom_api::MemberKind::Method,
+            &[
+                Arg::Str(event_type),
+                Arg::Callback(base + index as u64),
+                Arg::Bool(true),
+            ],
+        );
+        result.unwrap();
+    }
+}
+
+fn pointer_and_mouse_page() -> (TestDom, Vec<Rc<NodeRoot>>) {
+    let (mut dom, nodes) = mouse_page();
+    attach_pointer_listeners(&mut dom, &nodes[0], POINTER_CALLBACK_BASE);
+    (dom, nodes)
+}
+
+fn format_call(call: &crate::Call) -> String {
+    let mut entry = format!("{} {}", call.event_type, call.event_target);
+    if !call.related.is_empty() {
+        entry.push('<');
+        entry.push_str(&call.related);
+    }
+    entry
+}
+
+fn drain_all_calls(dom: &TestDom) -> Vec<crate::Call> {
+    dom.1
+        .log
+        .borrow_mut()
+        .drain(..)
+        .filter(|call| {
+            call.callback <= TYPES.len() as u64
+                || (POINTER_CALLBACK_BASE..POINTER_CALLBACK_BASE + POINTER_TYPES.len() as u64)
+                    .contains(&call.callback)
+        })
+        .collect()
+}
+
+fn all_events(dom: &TestDom) -> Vec<String> {
+    drain_all_calls(dom).iter().map(format_call).collect()
+}
+
+#[test]
+fn pointer_events_follow_grouped_boundary_order_and_flags() {
+    let (mut dom, nodes) = pointer_and_mouse_page();
+    let [document, _, _, _, p, div] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let (p_id, div_id) = (id(&dom, p), id(&dom, div));
+    let mut handler = EventHandler::default();
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(p_id),
+        input(MouseAction::Move, 10.0, 20.0, 0),
+    );
+    let calls = drain_all_calls(&dom);
+    assert_eq!(
+        calls.iter().map(format_call).collect::<Vec<_>>(),
+        [
+            "pointerover P",
+            "pointerenter #document",
+            "pointerenter HTML",
+            "pointerenter BODY",
+            "pointerenter SECTION",
+            "pointerenter P",
+            "mouseover P",
+            "mouseenter #document",
+            "mouseenter HTML",
+            "mouseenter BODY",
+            "mouseenter SECTION",
+            "mouseenter P",
+            "pointermove P",
+            "mousemove P",
+        ]
+    );
+    let expected_pointer = Some(dom::PointerEventInfo::mouse(0));
+    assert_eq!(
+        expected_pointer.as_ref().map(|info| (
+            info.pointer_id,
+            info.pointer_type.to_str().into_owned(),
+            info.is_primary,
+            info.pressure,
+            info.width,
+            info.height,
+        )),
+        Some((1, "mouse".to_owned(), true, 0.0, 1.0, 1.0))
+    );
+    for call in &calls {
+        if call.event_type.starts_with("pointer") {
+            let enter = call.event_type == "pointerenter";
+            assert_eq!(call.interface, "PointerEvent");
+            assert!(call.trusted);
+            assert_eq!(call.bubbles, !enter);
+            assert_eq!(call.cancelable, !enter);
+            assert_eq!(call.composed, !enter);
+            assert_eq!(call.mouse.unwrap().button, -1);
+            assert_eq!(call.mouse.unwrap().detail, 0);
+            assert_eq!(call.pointer, expected_pointer);
+        } else {
+            assert_eq!(call.interface, "MouseEvent");
+            assert_eq!(call.mouse.unwrap().button, 0);
+        }
+    }
+
+    // Moving within the same element forwards movement delta to `pointermove`.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(p_id),
+        input(MouseAction::Move, 13.0, 25.0, 0),
+    );
+    let calls = drain_all_calls(&dom);
+    assert_eq!(
+        calls.iter().map(format_call).collect::<Vec<_>>(),
+        ["pointermove P", "mousemove P"]
+    );
+    assert_eq!(calls[0].mouse.unwrap().movement_x, 3.0);
+    assert_eq!(calls[0].mouse.unwrap().movement_y, 5.0);
+    assert_eq!(calls[0].mouse.unwrap().button, -1);
+
+    // Crossing from `p` (inside `section`) to sibling `div` dispatches all
+    // pointer boundary events before the mouse boundary group.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(MouseAction::Move, 30.0, 25.0, 0),
+    );
+    let calls = drain_all_calls(&dom);
+    assert_eq!(
+        calls.iter().map(format_call).collect::<Vec<_>>(),
+        [
+            "pointerout P<DIV",
+            "pointerleave P<DIV",
+            "pointerleave SECTION<DIV",
+            "pointerover DIV<P",
+            "pointerenter DIV<P",
+            "mouseout P<DIV",
+            "mouseleave P<DIV",
+            "mouseleave SECTION<DIV",
+            "mouseover DIV<P",
+            "mouseenter DIV<P",
+            "pointermove DIV",
+            "mousemove DIV",
+        ]
+    );
+    assert!((calls[0].bubbles, calls[0].cancelable, calls[0].composed) == (true, true, true));
+    assert!((calls[1].bubbles, calls[1].cancelable, calls[1].composed) == (false, false, false));
+
+    // `recompute_under_mouse` updates both boundary groups without move events.
+    fake(&dom, |fake| fake.at = Some(p_id));
+    with_host(&dom, |host| handler.recompute_under_mouse(host, document));
+    assert_eq!(
+        all_events(&dom),
+        [
+            "pointerout DIV<P",
+            "pointerleave DIV<P",
+            "pointerover P<DIV",
+            "pointerenter SECTION<DIV",
+            "pointerenter P<DIV",
+            "mouseout DIV<P",
+            "mouseleave DIV<P",
+            "mouseover P<DIV",
+            "mouseenter SECTION<DIV",
+            "mouseenter P<DIV",
+        ]
+    );
+
+    // Leaving the viewport clears both chains in grouped order.
+    with_host(&dom, |host| handler.mouse_leave(host, document));
+    assert_eq!(
+        all_events(&dom),
+        [
+            "pointerout P",
+            "pointerleave P",
+            "pointerleave SECTION",
+            "pointerleave BODY",
+            "pointerleave HTML",
+            "pointerleave #document",
+            "mouseout P",
+            "mouseleave P",
+            "mouseleave SECTION",
+            "mouseleave BODY",
+            "mouseleave HTML",
+            "mouseleave #document",
+        ]
+    );
+
+    // Detaching the target inside `pointerover` routes subsequent mouse
+    // boundary events and move events to its nearest connected ancestor.
+    let (result, _) = call_on(
+        &mut dom,
+        This::Node(p.clone()),
+        "EventTarget",
+        "addEventListener",
+        dom_api::MemberKind::Method,
+        &[
+            Arg::Str("pointerover"),
+            Arg::Callback(200),
+            Arg::Bool(false),
+        ],
+    );
+    result.unwrap();
+    dom.1.actions.borrow_mut().insert(200, Action::Detach);
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(p_id),
+        input(MouseAction::Move, 10.0, 20.0, 0),
+    );
+    let log = all_events(&dom);
+    assert!(log.iter().any(|entry| entry == "mouseover SECTION"));
+    assert!(log.iter().any(|entry| entry == "pointermove SECTION"));
+    assert!(log.iter().any(|entry| entry == "mousemove SECTION"));
+    assert!(!log.iter().any(|entry| entry == "mouseover P"));
+}
+
+#[test]
+fn pointer_click_chorded_buttons_and_interfaces() {
+    let (mut dom, nodes) = pointer_and_mouse_page();
+    let [document, _, _, _, _, div] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let div_id = id(&dom, div);
+    let mut handler = EventHandler::default();
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(MouseAction::Move, 5.0, 5.0, 0),
+    );
+    drain_all_calls(&dom);
+
+    let down = |button, click_count| MouseAction::Down {
+        button,
+        click_count,
+    };
+    let up = |button, click_count| MouseAction::Up {
+        button,
+        click_count,
+    };
+
+    for count in [1, 2] {
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(div_id),
+            input(down(MouseButton::Primary, count), 5.0, 5.0, 1),
+        );
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(div_id),
+            input(up(MouseButton::Primary, count), 5.0, 5.0, 0),
+        );
+    }
+    let calls = drain_all_calls(&dom);
+    assert_eq!(
+        calls.iter().map(format_call).collect::<Vec<_>>(),
+        [
+            "pointerdown DIV",
+            "mousedown DIV",
+            "pointerup DIV",
+            "mouseup DIV",
+            "click DIV",
+            "pointerdown DIV",
+            "mousedown DIV",
+            "pointerup DIV",
+            "mouseup DIV",
+            "click DIV",
+            "dblclick DIV",
+        ]
+    );
+    assert_eq!(calls[0].interface, "PointerEvent");
+    assert_eq!(calls[0].mouse.unwrap().button, 0);
+    assert_eq!(calls[0].mouse.unwrap().detail, 0);
+    assert_eq!(calls[0].pointer.as_ref().unwrap().pressure, 0.5);
+    assert_eq!(calls[1].interface, "MouseEvent");
+    assert_eq!(calls[1].mouse.unwrap().detail, 1);
+    assert_eq!(calls[2].interface, "PointerEvent");
+    assert_eq!(calls[2].mouse.unwrap().detail, 0);
+    assert_eq!(calls[2].pointer.as_ref().unwrap().pressure, 0.0);
+    assert_eq!(calls[3].interface, "MouseEvent");
+    assert_eq!(calls[4].interface, "PointerEvent");
+    assert_eq!(calls[4].mouse.unwrap().detail, 1);
+    assert_eq!(calls[4].pointer, Some(dom::PointerEventInfo::mouse(0)));
+    assert_eq!(calls[10].interface, "MouseEvent");
+    assert_eq!(calls[10].mouse.unwrap().detail, 2);
+
+    // Chorded secondary press and release emit `pointermove` (with the changed
+    // button and `detail = 0`) rather than duplicate `pointerdown` / `pointerup`.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Primary, 1), 5.0, 5.0, 1),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Secondary, 1), 5.0, 5.0, 3),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(up(MouseButton::Secondary, 1), 5.0, 5.0, 1),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(up(MouseButton::Primary, 1), 5.0, 5.0, 0),
+    );
+    let calls = drain_all_calls(&dom);
+    let summary: Vec<(&str, &str, i16, u16, i32)> = calls
+        .iter()
+        .map(|call| {
+            let m = call.mouse.unwrap();
+            (
+                call.event_type.as_str(),
+                call.interface,
+                m.button,
+                m.buttons,
+                m.detail,
+            )
+        })
+        .collect();
+    let expected = if cfg!(windows) {
+        vec![
+            ("pointerdown", "PointerEvent", 0, 1, 0),
+            ("mousedown", "MouseEvent", 0, 1, 1),
+            ("pointermove", "PointerEvent", 2, 3, 0),
+            ("mousedown", "MouseEvent", 2, 3, 1),
+            ("pointermove", "PointerEvent", 2, 1, 0),
+            ("mouseup", "MouseEvent", 2, 1, 1),
+            ("auxclick", "PointerEvent", 2, 1, 1),
+            ("contextmenu", "PointerEvent", 2, 1, 0),
+            ("pointerup", "PointerEvent", 0, 0, 0),
+            ("mouseup", "MouseEvent", 0, 0, 1),
+            ("click", "PointerEvent", 0, 0, 1),
+        ]
+    } else {
+        vec![
+            ("pointerdown", "PointerEvent", 0, 1, 0),
+            ("mousedown", "MouseEvent", 0, 1, 1),
+            ("pointermove", "PointerEvent", 2, 3, 0),
+            ("mousedown", "MouseEvent", 2, 3, 1),
+            ("contextmenu", "PointerEvent", 2, 3, 0),
+            ("pointermove", "PointerEvent", 2, 1, 0),
+            ("mouseup", "MouseEvent", 2, 1, 1),
+            ("auxclick", "PointerEvent", 2, 1, 1),
+            ("pointerup", "PointerEvent", 0, 0, 0),
+            ("mouseup", "MouseEvent", 0, 0, 1),
+            ("click", "PointerEvent", 0, 0, 1),
+        ]
+    };
+    assert_eq!(summary, expected);
+    assert_eq!(calls[2].pointer.as_ref().unwrap().pressure, 0.5);
+    let release_move = calls
+        .iter()
+        .find(|call| call.event_type == "pointermove" && call.mouse.unwrap().buttons == 1)
+        .unwrap();
+    assert_eq!(release_move.pointer.as_ref().unwrap().pressure, 0.5);
+}
+
+#[test]
+fn canceling_pointerdown_suppresses_compat_mouse_but_keeps_boundaries_and_click() {
+    let (mut dom, nodes) = pointer_and_mouse_page();
+    let [document, _, _, _, p, div] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let _window = dom.mutate(|cx| {
+        cx.set_attribute(div.get(cx.gc), "tabindex", "0");
+        let doc = document.get(cx.gc);
+        let window = cx.create_window(doc);
+        let page = cx.create_page(None, false, false);
+        cx.set_frame_document(cx.create_frame(Some(page)), doc);
+        cx.set_page_focused(window, true);
+        elise::Persistent::new(cx.gc, window)
+    });
+    let (p_id, div_id) = (id(&dom, p), id(&dom, div));
+    fake(&dom, |fake| {
+        let rect = gfx::RectF::new(0.0, 0.0, 50.0, 50.0);
+        fake.boxes.insert(
+            div_id,
+            gfx::ElementBox {
+                border_box: rect,
+                start: gfx::PointF::new(0.0, 0.0),
+                block: None,
+            },
+        );
+    });
+    let mut handler = EventHandler::default();
+
+    let down = |button| MouseAction::Down {
+        button,
+        click_count: 1,
+    };
+    let up = |button| MouseAction::Up {
+        button,
+        click_count: 1,
+    };
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(MouseAction::Move, 5.0, 5.0, 0),
+    );
+    drain_all_calls(&dom);
+
+    dom.1
+        .actions
+        .borrow_mut()
+        .insert(pointer_callback("pointerdown"), Action::Cancel);
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Primary), 5.0, 5.0, 1),
+    );
+    assert_eq!(all_events(&dom), ["pointerdown DIV"]);
+    assert!(dom.read(|cx| cx.focused_element(document.get(cx.gc)).is_none()));
+
+    // Dragging off and back still fires mouse boundary events, but suppresses `mousemove`.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(p_id),
+        input(MouseAction::Move, 10.0, 5.0, 1),
+    );
+    let drag_out = all_events(&dom);
+    assert!(drag_out.contains(&"mouseout DIV<P".to_owned()));
+    assert!(drag_out.contains(&"mouseover P<DIV".to_owned()));
+    assert!(drag_out.contains(&"pointermove P".to_owned()));
+    assert!(!drag_out.contains(&"mousemove P".to_owned()));
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(MouseAction::Move, 5.0, 5.0, 1),
+    );
+    drain_all_calls(&dom);
+
+    // Chorded button press/release stays suppressed until the last button lifts.
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Secondary), 5.0, 5.0, 3),
+    );
+    let chord_down = all_events(&dom);
+    assert!(chord_down.contains(&"pointermove DIV".to_owned()));
+    assert!(!chord_down.contains(&"mousedown DIV".to_owned()));
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(up(MouseButton::Secondary), 5.0, 5.0, 1),
+    );
+    let chord_up = all_events(&dom);
+    assert!(chord_up.contains(&"pointermove DIV".to_owned()));
+    assert!(chord_up.contains(&"auxclick DIV".to_owned()));
+    assert!(!chord_up.contains(&"mouseup DIV".to_owned()));
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(up(MouseButton::Primary), 5.0, 5.0, 0),
+    );
+    assert_eq!(all_events(&dom), ["pointerup DIV", "click DIV"]);
+
+    // Releasing the final button clears suppression for the next gesture.
+    dom.1.actions.borrow_mut().clear();
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(MouseAction::Move, 6.0, 5.0, 0),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Primary), 6.0, 5.0, 1),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(up(MouseButton::Primary), 6.0, 5.0, 0),
+    );
+    assert_eq!(
+        all_events(&dom),
+        [
+            "pointermove DIV",
+            "mousemove DIV",
+            "pointerdown DIV",
+            "mousedown DIV",
+            "pointerup DIV",
+            "mouseup DIV",
+            "click DIV",
+        ]
+    );
+    assert!(dom.read(|cx| {
+        cx.focused_element(document.get(cx.gc))
+            .is_some_and(|focused| elise::Gc::ptr_eq(focused, div.get(cx.gc)))
+    }));
+
+    // Canceling any pointer event other than `pointerdown` suppresses nothing.
+    for event_type in ["pointerover", "pointerout", "pointermove", "pointerup"] {
+        dom.1.actions.borrow_mut().clear();
+        dom.1
+            .actions
+            .borrow_mut()
+            .insert(pointer_callback(event_type), Action::Cancel);
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(p_id),
+            input(MouseAction::Move, 10.0, 5.0, 0),
+        );
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(p_id),
+            input(down(MouseButton::Primary), 10.0, 5.0, 1),
+        );
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(p_id),
+            input(up(MouseButton::Primary), 10.0, 5.0, 0),
+        );
+        mouse(
+            &mut dom,
+            &mut handler,
+            document,
+            Some(div_id),
+            input(MouseAction::Move, 5.0, 5.0, 0),
+        );
+        let log = all_events(&dom);
+        assert!(log.contains(&"mousemove P".to_owned()), "{event_type}");
+        assert!(log.contains(&"mousedown P".to_owned()), "{event_type}");
+        assert!(log.contains(&"mouseup P".to_owned()), "{event_type}");
+    }
+
+    // `mouse_leave` mid-gesture clears `last_buttons` and `prevent_mouse_event`.
+    dom.1.actions.borrow_mut().clear();
+    dom.1
+        .actions
+        .borrow_mut()
+        .insert(pointer_callback("pointerdown"), Action::Cancel);
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Primary), 5.0, 5.0, 1),
+    );
+    with_host(&dom, |host| handler.mouse_leave(host, document));
+    drain_all_calls(&dom);
+    dom.1.actions.borrow_mut().clear();
+    mouse(
+        &mut dom,
+        &mut handler,
+        document,
+        Some(div_id),
+        input(down(MouseButton::Primary), 5.0, 5.0, 1),
+    );
+    let after_leave = all_events(&dom);
+    assert!(after_leave.contains(&"pointerdown DIV".to_owned()));
+    assert!(after_leave.contains(&"mousedown DIV".to_owned()));
+}
+
+#[test]
+fn pointer_boundary_events_cross_subframe() {
+    let (mut dom, nodes, _) = page(false, &["iframe", "span"]);
+    let [parent_doc, _, _, iframe, span] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let (child_doc, child_div) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let html = cx.create_element(doc, dom::QualName::html("html"));
+        cx.append_child(doc, html).unwrap();
+        let body = cx.create_element(doc, dom::QualName::html("body"));
+        cx.append_child(html, body).unwrap();
+        let div = cx.create_element(doc, dom::QualName::html("div"));
+        cx.append_child(body, div).unwrap();
+        set_content_document(cx, iframe.get(cx.gc), doc);
+        (Rc::new(cx.root(doc)), Rc::new(cx.root(div)))
+    });
+    let child_div_id = id(&dom, &child_div);
+    for (doc, mouse_base, pointer_base) in [
+        (parent_doc, 1_u64, POINTER_CALLBACK_BASE),
+        (&child_doc, 21_u64, 121_u64),
+    ] {
+        for (index, &event_type) in TYPES.iter().enumerate() {
+            let (result, _) = call_on(
+                &mut dom,
+                This::Node(doc.clone()),
+                "EventTarget",
+                "addEventListener",
+                dom_api::MemberKind::Method,
+                &[
+                    Arg::Str(event_type),
+                    Arg::Callback(mouse_base + index as u64),
+                    Arg::Bool(true),
+                ],
+            );
+            result.unwrap();
+        }
+        attach_pointer_listeners(&mut dom, doc, pointer_base);
+    }
+    let mut handler = EventHandler::default();
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(child_div_id),
+        input(MouseAction::Move, 5.0, 5.0, 0),
+    );
+    let entered: Vec<String> = dom
+        .1
+        .log
+        .borrow_mut()
+        .drain(..)
+        .map(|c| format_call(&c))
+        .collect();
+    let p_iframe = entered
+        .iter()
+        .position(|e| e == "pointerover IFRAME")
+        .unwrap();
+    let m_iframe = entered
+        .iter()
+        .position(|e| e == "mouseover IFRAME")
+        .unwrap();
+    let p_div = entered.iter().position(|e| e == "pointerover DIV").unwrap();
+    let m_div = entered.iter().position(|e| e == "mouseover DIV").unwrap();
+    assert!(p_iframe < m_iframe && m_iframe < p_div && p_div < m_div);
+
+    let span_id = id(&dom, span);
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(span_id),
+        input(MouseAction::Move, 20.0, 5.0, 0),
+    );
+    let left: Vec<String> = dom
+        .1
+        .log
+        .borrow_mut()
+        .drain(..)
+        .map(|c| format_call(&c))
+        .collect();
+    let p_out_div = left.iter().position(|e| e == "pointerout DIV").unwrap();
+    let m_out_div = left.iter().position(|e| e == "mouseout DIV").unwrap();
+    let p_over_span = left
+        .iter()
+        .position(|e| e == "pointerover SPAN<IFRAME")
+        .unwrap();
+    assert!(p_out_div < m_out_div && m_out_div < p_over_span);
 }

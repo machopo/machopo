@@ -432,3 +432,304 @@ fn pointer_event_global_handlers_work_on_all_hosts() {
         "true,1"
     );
 }
+
+#[test]
+fn trusted_pointer_coordinates_and_activation_match_contract() {
+    use dom_api::{FrameLayout, MouseAction, MouseButton, MouseInput, WheelInput};
+    use gfx::{ElementBox, NodeId, PointF, RectF, SizeF, Viewport};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        hit: Option<NodeId>,
+        box_node: Option<NodeId>,
+        rect: RectF,
+        scroll: PointF,
+    }
+
+    struct FractionalLayout {
+        document: NodeId,
+        state: Rc<Cell<State>>,
+    }
+
+    impl FrameLayout for FractionalLayout {
+        fn shows(&mut self, document: NodeId) -> bool {
+            document == self.document
+        }
+        fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+        fn element_box(&self, node: NodeId) -> Option<ElementBox> {
+            let state = self.state.get();
+            (state.box_node == Some(node)).then_some(ElementBox {
+                border_box: state.rect,
+                start: PointF::new(state.rect.x, state.rect.y),
+                block: None,
+            })
+        }
+        fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+            Vec::new()
+        }
+        fn viewport(&self) -> Viewport {
+            Viewport {
+                size: SizeF::new(800.0, 600.0),
+                device_scale_factor: 1.0,
+                scroll: self.state.get().scroll,
+                content_size: SizeF::new(800.0, 600.0),
+            }
+        }
+        fn window_screen_rect(&self) -> Option<RectF> {
+            None
+        }
+        fn computed_style<'gc>(
+            &self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+        ) -> Option<std::sync::Arc<computed_style::ComputedStyle>> {
+            None
+        }
+        fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+            self.state.get().hit
+        }
+        fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+            Vec::new()
+        }
+        fn scroll_to(&mut self, _: NodeId, _: NodeId, _: PointF) {}
+        fn scroll_into_view<'gc>(
+            &mut self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+            _: gfx::ScrollIntoViewParams,
+        ) {
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    let setup = || {
+        use dom_api::EngineSettings;
+        use std::time::Instant;
+
+        let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+        let top = engine.top_frame();
+        engine
+            .create_window(top, "https://example.test/", Instant::now())
+            .expect("a window");
+        crate::frames::run(
+            &mut engine,
+            "var log = []; \
+             const html = document.documentElement || document.appendChild(document.createElement('html')); \
+             const body = document.body || html.appendChild(document.createElement('body')); \
+             const div = document.createElement('div'); \
+             div.id = 'target'; \
+             body.appendChild(div); \
+             window.__target = div;",
+        );
+        let doc_id = engine.documents_in_tree_order()[0];
+        let div_id = engine.dom_and_layout().0.read(|cx| {
+            let d = cx.node_by_id(doc_id).unwrap();
+            let div = cx.element_by_id(d, "target").unwrap();
+            cx.node_id(div)
+        });
+        let state = Rc::new(Cell::new(State {
+            hit: Some(div_id),
+            box_node: Some(div_id),
+            rect: RectF::new(10.0, 20.0, 100.0, 100.0),
+            scroll: PointF::new(0.875, 0.875),
+        }));
+        engine.set_layout(Box::new(FractionalLayout {
+            document: doc_id,
+            state: Rc::clone(&state),
+        }));
+        (engine, div_id, state)
+    };
+    let eval = |engine: &mut crate::TestEngine, expr: &str| -> String {
+        crate::frames::run(engine, &format!("log = [String(({expr}))];"));
+        crate::frames::log(engine)
+    };
+
+    let (mut env, div_id, state) = setup();
+    crate::frames::run(
+        &mut env,
+        "window.__seen = {}; \
+         window.__ctors = {}; \
+         const all = [ \
+           'pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', \
+           'pointerout', 'pointerleave', \
+           'mouseover', 'mouseenter', 'mousemove', 'mousedown', 'mouseup', \
+           'mouseout', 'mouseleave', 'wheel', 'click', 'auxclick', 'contextmenu', 'dblclick' \
+         ]; \
+         for (const t of all) { \
+           window.__target.addEventListener(t, e => { \
+             window.__seen[t] = [ \
+               e.clientX, e.clientY, e.x, e.y, e.screenX, e.screenY, \
+               e.pageX, e.pageY, e.offsetX, e.offsetY \
+             ].join(','); \
+             window.__ctors[t] = e.constructor.name; \
+           }); \
+         }",
+    );
+    let send = |env: &mut crate::TestEngine, action, x, y, buttons| {
+        env.handle_mouse(&MouseInput {
+            action,
+            point: PointF::new(x, y),
+            buttons,
+            modifiers: 0,
+        });
+    };
+    send(&mut env, MouseAction::Move, 15.75, 25.75, 0);
+    for (button, bits, count) in [
+        (MouseButton::Primary, 1, 1),
+        (MouseButton::Primary, 1, 2),
+        (MouseButton::Auxiliary, 4, 1),
+        (MouseButton::Secondary, 2, 1),
+    ] {
+        send(
+            &mut env,
+            MouseAction::Down {
+                button,
+                click_count: count,
+            },
+            15.75,
+            25.75,
+            bits,
+        );
+        send(
+            &mut env,
+            MouseAction::Up {
+                button,
+                click_count: count,
+            },
+            15.75,
+            25.75,
+            0,
+        );
+    }
+    env.handle_wheel(&WheelInput {
+        point: PointF::new(15.75, 25.75),
+        delta: PointF::new(0.0, 10.0),
+        buttons: 0,
+        modifiers: 0,
+        cancelable: true,
+    });
+    state.set(State {
+        hit: None,
+        ..state.get()
+    });
+    send(&mut env, MouseAction::Move, 15.75, 25.75, 0);
+
+    assert_eq!(
+        eval(
+            &mut env,
+            "(() => { \
+               const frac = '15.75,25.75,15.75,25.75,15.75,25.75,16.625,26.625,6.625,6.625'; \
+               const rounded = '15,25,15,25,15,25,16,26,7,7'; \
+               const ptrTypes = [ \
+                 'pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', \
+                 'pointerout', 'pointerleave' \
+               ]; \
+               const intTypes = [ \
+                 'mouseover', 'mouseenter', 'mousemove', 'mousedown', 'mouseup', \
+                 'mouseout', 'mouseleave', 'wheel', 'click', 'auxclick', 'contextmenu', 'dblclick' \
+               ]; \
+               const ptrOk = ptrTypes.every(t => window.__seen[t] === frac && window.__ctors[t] === 'PointerEvent'); \
+               const intOk = intTypes.every(t => window.__seen[t] === rounded); \
+               const ctorOk = window.__ctors.click === 'PointerEvent' \
+                 && window.__ctors.auxclick === 'PointerEvent' \
+                 && window.__ctors.contextmenu === 'PointerEvent' \
+                 && window.__ctors.dblclick === 'MouseEvent' \
+                 && window.__ctors.wheel === 'WheelEvent'; \
+               return [ptrOk, intOk, ctorOk].join(); \
+             })()"
+        ),
+        "true,true,true"
+    );
+
+    // Negative coordinates floor toward -Infinity (not truncate toward zero).
+    state.set(State {
+        hit: Some(div_id),
+        box_node: Some(div_id),
+        rect: RectF::new(10.0, 20.0, 100.0, 100.0),
+        scroll: PointF::new(0.0, 0.0),
+    });
+    send(&mut env, MouseAction::Move, -2.25, -3.25, 1);
+    assert_eq!(
+        eval(
+            &mut env,
+            "[window.__seen.pointermove.split(',').slice(0, 8).join(','), \
+              window.__seen.mousemove.split(',').slice(0, 8).join(',')].join('|')"
+        ),
+        "-2.25,-3.25,-2.25,-3.25,-2.25,-3.25,-2.25,-3.25|-3,-4,-3,-4,-3,-4,-3,-4"
+    );
+
+    // Without an element box, `offsetX/Y` fall back to floored `pageX/Y`,
+    // while `layerX/Y` keep snapping the raw `pageX/Y` to 1/64 px units.
+    crate::frames::run(
+        &mut env,
+        "window.__layer = ''; \
+         window.__target.addEventListener('mousemove', e => { \
+           window.__layer = [e.offsetX, e.offsetY, e.layerX, e.layerY].join(','); \
+         });",
+    );
+    state.set(State {
+        hit: Some(div_id),
+        box_node: None,
+        rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+        scroll: PointF::new(0.999_999, 0.999_999),
+    });
+    send(&mut env, MouseAction::Move, 14.0, 24.0, 0);
+    assert_eq!(eval(&mut env, "window.__layer"), "14,24,15,25");
+
+    // Untrusted constructors keep full double coordinates, and `element.click()`
+    // emits a synthetic `PointerEvent` with `pointerId === -1`.
+    assert_eq!(
+        eval(
+            &mut env,
+            "(() => { \
+               const m = new MouseEvent('click', { clientX: 15.75, clientY: 25.75, screenX: 15.75, screenY: 25.75 }); \
+               const p = new PointerEvent('click', { clientX: 15.75, clientY: 25.75, screenX: 15.75, screenY: 25.75 }); \
+               let syn = null; \
+               window.__target.addEventListener('click', e => { syn = e; }, { once: true }); \
+               window.__target.click(); \
+               return [m.clientX, m.screenY, p.clientX, p.screenY, \
+                 syn.constructor === PointerEvent, syn.isTrusted, syn.pointerId, \
+                 syn.pointerType, syn.width, syn.height, syn.pressure, syn.isPrimary].join(','); \
+             })()"
+        ),
+        "15.75,25.75,15.75,25.75,true,false,-1,,1,1,0,false"
+    );
+
+    // Trusted `pointerdown` sets transient user activation before dispatch even
+    // when canceled (so `mousedown` never runs).
+    let (mut env, _, _) = setup();
+    crate::frames::run(
+        &mut env,
+        "window.__act = ''; \
+         window.__mousedown = false; \
+         window.__target.addEventListener('pointerdown', e => { \
+           e.preventDefault(); \
+           window.__act = navigator.userActivation.isActive + ',' + navigator.userActivation.hasBeenActive; \
+         }); \
+         window.__target.addEventListener('mousedown', () => { window.__mousedown = true; });",
+    );
+    assert_eq!(
+        eval(
+            &mut env,
+            "navigator.userActivation.isActive + ',' + navigator.userActivation.hasBeenActive"
+        ),
+        "false,false"
+    );
+    env.handle_mouse(&MouseInput {
+        action: MouseAction::Down {
+            button: MouseButton::Primary,
+            click_count: 1,
+        },
+        point: PointF::new(15.0, 25.0),
+        buttons: 1,
+        modifiers: 0,
+    });
+    assert_eq!(
+        eval(&mut env, "window.__act + ':' + window.__mousedown"),
+        "true,true:false"
+    );
+}

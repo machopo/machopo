@@ -634,6 +634,18 @@ fn a_menu_lists_popup() {
             by_keyboard: false,
         },
     );
+    {
+        let log = page.dom.1.log.borrow();
+        let mouseup = log
+            .iter()
+            .find(|call| call.event_type == "mouseup")
+            .unwrap();
+        assert_eq!(mouseup.interface, "MouseEvent");
+        assert!(mouseup.pointer.is_none());
+        let click = log.iter().find(|call| call.event_type == "click").unwrap();
+        assert_eq!(click.interface, "PointerEvent");
+        assert_eq!(click.pointer, Some(dom::PointerEventInfo::synthetic()));
+    }
     assert_eq!(
         (selected_text(&page, &select), events(&page)),
         (

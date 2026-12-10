@@ -220,6 +220,8 @@ pub struct Call {
     /// The event's type.
     pub event_type: String,
     pub passive: bool,
+    pub bubbles: bool,
+    pub composed: bool,
     pub trusted: bool,
     pub cancelable: bool,
     /// An error event's error (`report_exception`'s): the engine word of
@@ -235,6 +237,7 @@ pub struct Call {
     /// A wheel event's deltas, and the interface its wrapper is of
     /// (`interface_of`).
     pub wheel: Option<dom::WheelEventInfo>,
+    pub pointer: Option<dom::PointerEventInfo>,
     pub interface: &'static str,
     /// An input event's data, and a text event's text.
     pub input: Option<dom::InputEventInfo>,
@@ -550,6 +553,8 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
                     .map_or_else(String::new, |target| target_name(cx, target)),
                 event_type: dom::names::get(cx.event_type(event)).to_string(),
                 passive: cx.event_state(event).in_passive_listener,
+                bubbles: cx.event_flags(event).bubbles,
+                composed: cx.event_flags(event).composed,
                 trusted: cx.event_flags(event).trusted,
                 cancelable: cx.event_flags(event).cancelable,
                 error: cx
@@ -570,6 +575,9 @@ impl<'d> dom_api::typed::ScriptFront for TestFront<'d> {
                 wheel: cx
                     .wheel_event_data(event)
                     .map(|data| cx.wheel_event_info(data)),
+                pointer: cx
+                    .pointer_event_data(event)
+                    .map(|data| cx.pointer_event_info(data)),
                 input: cx
                     .input_event_data(event)
                     .map(|data| cx.input_event_info(data)),

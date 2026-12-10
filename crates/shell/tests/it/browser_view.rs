@@ -1262,11 +1262,13 @@ fn clicks_go_to_the_web_view_under_them_in_its_coordinates() {
         let url = server.url("/");
         let mut window = Window::side_by_side(scale, false, &url, &url);
         let (a, b) = window.web_views(false);
-        let at = in_window(b, scale, 30.0, 20.0);
+        // Aim at the CSS pixel center so f32 window-coordinate conversion at
+        // 1.5x stays above the integer edge once trusted `click` floors.
+        let at = in_window(b, scale, 30.5, 20.5);
         // Where automation finds a page's point in the window too.
         let to_window = window
             .view
-            .web_view_to_window(SECOND, RectF::new(30.0, 20.0, 1.0, 1.0))
+            .web_view_to_window(SECOND, RectF::new(30.5, 20.5, 1.0, 1.0))
             .unwrap();
         assert!(
             (to_window.x - at.x).abs() < 0.01 && (to_window.y - at.y).abs() < 0.01,
@@ -1277,10 +1279,10 @@ fn clicks_go_to_the_web_view_under_them_in_its_coordinates() {
         // Between the two: neither (each page has its clicks in order).
         let gap = (a.x + a.width as i32 + b.x) as f32 / 2.0 / scale;
         window.click(gap, at.y);
-        let at = in_window(a, scale, 40.0, 25.0);
+        let at = in_window(a, scale, 40.5, 25.5);
         window.click(at.x, at.y);
         window.until_out(TabId(0), "40,25;");
-        let at = in_window(b, scale, 50.0, 60.0);
+        let at = in_window(b, scale, 50.5, 60.5);
         window.click(at.x, at.y);
         window.until_out(SECOND, "30,20;50,60;");
         window.close();

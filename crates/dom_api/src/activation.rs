@@ -18,7 +18,7 @@ use std::cell::Cell;
 use dom::names::{self, event, local};
 use dom::{
     ClickState, Event, EventFlags, InputKind, MouseEventInfo, NodeId, NodeRef, NodeRoot,
-    QualifiedName, TargetRef, TargetRoot,
+    PointerEventInfo, PointerEventLists, QualifiedName, TargetRef, TargetRoot,
 };
 use elise::{Gc, Persistent};
 
@@ -430,10 +430,9 @@ pub(crate) fn click<H: ScriptHost>(host: &mut H, this: NodeRoot) -> Result<(), A
 }
 
 /// HTML's "fire a synthetic pointer event" named `click` at `element`
-/// (Blink's `DispatchSimulatedClick`; a `MouseEvent`, there being no
-/// `PointerEvent` yet): bubbling, cancelable, composed, its view the
-/// window, `detail` 1 as Blink's; nothing if one is being dispatched at
-/// it already.
+/// (Blink's `DispatchSimulatedClick`, dispatching a `PointerEvent`):
+/// bubbling, cancelable, composed, its view the window, `detail` 1 as
+/// Blink's; nothing if one is being dispatched at it already.
 pub(crate) fn simulated_click<H: ScriptHost>(
     host: &mut H,
     element: &NodeRoot,
@@ -468,7 +467,14 @@ pub(crate) fn simulated_click<H: ScriptHost>(
             modifiers,
             ..MouseEventInfo::default()
         };
-        cx.set_mouse_event_data(event, window, &info, None);
+        cx.set_pointer_event_data(
+            event,
+            window,
+            &info,
+            None,
+            &PointerEventInfo::synthetic(),
+            PointerEventLists::default(),
+        );
         Persistent::new(cx.gc, event)
     });
     dispatch(host, &TargetRoot::Node(element.clone()), &event);
