@@ -1050,6 +1050,66 @@
         });
       })();
     </script>
+    <div class="script" id="pointer-events-demo">
+      <p>Pointer Events: press or drag starting in the pad below to watch
+         <code>PointerEvent</code> dispatch and <code>setPointerCapture()</code> keep
+         tracking until release (<code>navigator.maxTouchPoints</code> reports
+         <code>0</code> on desktop mouse input).</p>
+      <div id="pe-pad" style="width:240px;height:52px;padding:8px 12px;border:2px solid #1a73e8;border-radius:8px;background:#e8f0fe;color:#0f172a;user-select:none;box-sizing:border-box">
+        Press and drag here <span id="pe-pos"></span>
+      </div>
+      <p id="pe-note">No pointer events yet.</p>
+    </div>
+    <script>
+      (() => {
+        const pad = document.getElementById("pe-pad");
+        const pos = document.getElementById("pe-pos");
+        const note = document.getElementById("pe-note");
+        let seq = [];
+        let capturedOnDown = false;
+        let lastClickCtor = "none";
+        const render = (e) => {
+          note.textContent =
+            `${seq.join(" -> ")} (id=${e.pointerId}, type=${e.pointerType}, ` +
+            `button=${e.button}, buttons=${e.buttons}, ` +
+            `captured=${capturedOnDown}->${pad.hasPointerCapture(e.pointerId)}, ` +
+            `click=${lastClickCtor}, maxTouchPoints=${navigator.maxTouchPoints})`;
+        };
+        pad.addEventListener("pointerdown", (e) => {
+          seq = ["pointerdown"];
+          lastClickCtor = "none";
+          pad.setPointerCapture(e.pointerId);
+          capturedOnDown = pad.hasPointerCapture(e.pointerId);
+          render(e);
+        });
+        pad.addEventListener("gotpointercapture", (e) => {
+          seq.push("gotpointercapture");
+          pad.style.borderColor = "#188038";
+          pad.style.background = "#e6f4ea";
+          render(e);
+        });
+        pad.addEventListener("pointermove", (e) => {
+          if (pad.hasPointerCapture(e.pointerId)) {
+            pos.textContent = `(${Math.round(e.clientX)}, ${Math.round(e.clientY)})`;
+          }
+        });
+        pad.addEventListener("pointerup", (e) => {
+          seq.push("pointerup");
+          render(e);
+        });
+        pad.addEventListener("lostpointercapture", (e) => {
+          seq.push("lostpointercapture");
+          pad.style.borderColor = "#1a73e8";
+          pad.style.background = "#e8f0fe";
+          render(e);
+        });
+        pad.addEventListener("click", (e) => {
+          seq.push("click");
+          lastClickCtor = e.constructor.name;
+          render(e);
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

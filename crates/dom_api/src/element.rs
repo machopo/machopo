@@ -382,3 +382,49 @@ pub(crate) fn insert_adjacent_text<'gc>(
     let text = cx.create_text(cx.document_of(this), data);
     insert_adjacent(cx, this, position, text).map(|_| ())
 }
+
+fn pointer_capture_error(error: dom::PointerCaptureError) -> ApiError {
+    let (name, message) = match error {
+        dom::PointerCaptureError::NotFound => (
+            ExceptionName::NotFound,
+            "No active pointer with the given id is found.",
+        ),
+        dom::PointerCaptureError::InvalidState => (
+            ExceptionName::InvalidState,
+            "InvalidStateError: The element is not connected.",
+        ),
+    };
+    ApiError::Dom(crate::DomException {
+        name,
+        message: message.to_owned(),
+    })
+}
+
+/// `setPointerCapture(pointerId)` (Blink's `Element::setPointerCapture`).
+pub(crate) fn set_pointer_capture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    pointer_id: i32,
+) -> Result<(), ApiError> {
+    cx.set_pointer_capture(this, pointer_id)
+        .map_err(pointer_capture_error)
+}
+
+/// `releasePointerCapture(pointerId)` (Blink's `Element::releasePointerCapture`).
+pub(crate) fn release_pointer_capture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    pointer_id: i32,
+) -> Result<(), ApiError> {
+    cx.release_pointer_capture(this, pointer_id)
+        .map_err(pointer_capture_error)
+}
+
+/// `hasPointerCapture(pointerId)` (Blink's `Element::hasPointerCapture`).
+pub(crate) fn has_pointer_capture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    pointer_id: i32,
+) -> Result<bool, ApiError> {
+    Ok(cx.has_pointer_capture(this, pointer_id))
+}

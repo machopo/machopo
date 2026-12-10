@@ -1,7 +1,7 @@
 # RFC 0184：Pointer Events（滑鼠核心）
 
 - 開始日期：2026-12-09
-- 狀態：🚧 已排程：2026-12-09
+- 狀態：✅ 已完成：2026-12-10
 - 細節：無
 - 進度：`progress.md`
 
@@ -122,12 +122,12 @@ machopo 的現有輸入與事件底座已相當齊備：
 
 - **一般移動與 `recompute_under_mouse()`**：先處理 pending pointer capture（決定有效 pointer target：若有 `active_capture` 則改導向之，否則用 hit-test `target`）；若有效目標變更，依決定 `2-2` `A` 先整組派發 `pointerout`／`pointerleave`／`pointerover`／`pointerenter`，再更新 `:hover` 與 `under_mouse` 並整組派發 `mouseout`／`mouseleave`／`mouseover`／`mouseenter`（依決定 `2-3` `A` 不受 `pointerdown` 取消抑制）。若 `moves == true`，派發 `pointermove`；若 `!prevent_mouse_event`，再派發 `mousemove` 與既有的 listbox／spin 處理。
 - **按下（`mouse_down`）**：先更新 `:active` 與 pointer／mouse 邊界事件。若 `last_buttons == 0`：先呼叫 `notify_activation()`（HTML 規定 `pointerdown` 觸發 transient user activation），更新 local root 的 `active_buttons` 與 `active_document`，派發 `pointerdown`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`、`detail = 0`），並把 `prevent_mouse_event = !not_canceled`；若 `last_buttons != 0`：更新 `active_buttons`，改派發 chorded `pointermove`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`、`detail = 0`）。接著僅當 `!prevent_mouse_event` 時派發 `mousedown` 並執行既有 focus 與控制項處理（`self.pressed[button.index()]` 與 `self.press_node` 仍照常記錄，確保 `pointerdown` 取消後 `click`／`auxclick` 仍能正確計算共同祖先）。`contextmenu` 在平台對應時機派發為 `PointerEvent`。
-- **放開（`mouse_up`）**：先處理 pending pointer capture，決定有效 `pointer_target`。若 `input.buttons == 0`，派發 `pointerup`（`button = button.dom()`、`buttons = 0`、`pressure = 0.0`、`detail = 0`），隨即清零 `active_buttons`、清除 pending capture 並執行隱式釋放（派發 `lostpointercapture` 並將 `under_pointer` 同步回真實 hit-test 目標）；若 `input.buttons != 0`，更新 `active_buttons` 並改派發 chorded `pointermove`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`）。接著依 `!prevent_mouse_event` 決定是否派發 `mouseup`（當 `input.buttons == 0` 時在判斷後重設 `prevent_mouse_event = false`）。最後依既有規則計算 `click`／`auxclick` 目標並派發為 `PointerEvent`（`detail = click_count`），`dblclick` 維持 `MouseEvent`。
+- **放開（`mouse_up`）**：先處理 pending pointer capture，決定有效 `pointer_target`。若 `input.buttons == 0`，派發 `pointerup`（`button = button.dom()`、`buttons = 0`、`pressure = 0.0`、`detail = 0`），隨即清零 `active_buttons`、清除 pending capture 並執行隱式釋放（派發 `lostpointercapture` 並將 `under_pointer` 同步回真實 hit-test 目標）；若 `input.buttons != 0`，更新 `active_buttons` 並改派發 chorded `pointermove`（`button = button.dom()`、`buttons = input.buttons`、`pressure = 0.5`）。接著依 `!prevent_mouse_event` 決定是否派發 `mouseup`（當 `input.buttons == 0` 時在判斷後重設 `prevent_mouse_event = false`）。最後計算 `click`／`auxclick` 目標並派發為 `PointerEvent`（`detail = click_count`；若 `pointerup` 時有活躍 capture 且 `pressed` 存在，直接以該 capture 元素為目標，否則依既有共同祖先規則；Windows 放開時機的 `contextmenu` 亦改導向有效目標），`dblclick` 維持 `MouseEvent`。
 - **離開視窗或離開同行程子 frame（`mouse_leave`／`pass_to_subframe`）**：同步清空 `under_pointer` 並派發 `pointerout`／`pointerleave`，再派發既有 `mouseout`／`mouseleave`。若同行程子 frame 中有 `subframe` 鎖定，既有 `steps` 路由已確保事件續送該子 frame 直到 `buttons == 0`。
 
 ### 4. Pointer capture 狀態與生命週期（`3A`）
 
-因為 `EventHandler::handle_mouse()` 在呼叫 `dispatch(host, ...)` 執行 JS listener 期間正以 `&mut self` 借出，active pointer 與 capture override 不能存放在 `EventHandler` 內。本設計在 local root 根文件（`cx.top_document(document)`）的 `DocumentData` 掛載一個惰性 `Option<Member<PointerCaptureState>>`（對應 Blink 掛在 local root `EventHandler` 上的 `PointerEventManager`）：
+因為 `EventHandler::handle_mouse()` 在呼叫 `dispatch(host, ...)` 執行 JS listener 期間正以 `&mut self` 借出，active pointer 與 capture override 不能存放在 `EventHandler` 內。本設計在 local root 根文件（`cx.pointer_capture_root(document)`；經 `local_parent_document()` 優先走無環的 `Frame::parent` 並於遠端 frame 止步、在無 `Frame` 的測試根文件才退回 `frame.owner` 的文件，外加 Floyd 龜兔循環偵測，避免將 `<iframe>` adopt 進自身 `contentDocument` 時在 `detach_frame()` 清空 `frame.owner` 前形成短暫循環——由 `dom_js` 的 `frames::a_removed_iframes_documents_are_discarded` 測出）的 `DocumentData` 掛載一個惰性 `Member<PointerCaptureState>`（對應 Blink 掛在 local root `EventHandler` 上的 `PointerEventManager`）：
 
 - `active_buttons: Cell<u16>`（非 `0` 代表 `pointerId = 1` 處於 active pointer 且具 active buttons state）
 - `mouse_known: Cell<bool>`（曾於此 local root 收到滑鼠事件且尚未 `mouse_leave`，用以區分「已知滑鼠但目前沒按鍵」與「未知 `pointerId`」）
@@ -150,16 +150,17 @@ machopo 的現有輸入與事件底座已相當齊備：
 3. **`hasPointerCapture(pointerId)`**：
    - 僅在 `pointerId == 1` 且 `pending_target` 等於 `this` 時回傳 `true`（不擲錯）。
 4. **節點離樹與文件卸載**：
-   - 在 `crates/dom` 節點自樹上移除的路徑中，先檢查該 local root 根文件是否已有 `PointerCaptureState`（絕大多數無 capture 時僅一次 `Option` 檢查）；若 `pending_target` 變成不再 connected，清除為 `None`；若 `active_target` 變成不再 connected，清除 `active_target` 為 `None` 並將 `lost_document` 記為原文件（僅保留首個未派發紀錄）。
-   - 文件導覽替換或從 frame 分離時，直接丟棄該文件的 capture 紀錄。
+   - 在 `crates/dom/src/style.rs` 的 `removed_connected()` 清除 `CONNECTED` 後呼叫 `pointer_capture_subtree_removed(parent)`（先檢查 local root 根文件是否已有 `PointerCaptureState`，絕大多數無 capture 時僅一次 `Option` 檢查）；若 `pending_target` 不再 connected，清除為 `None`；若 `active_target` 不再 connected，清除 `active_target` 為 `None` 並將 `lost_document` 記為原文件（僅保留首個未派發紀錄）。
+   - 在 `crates/dom/src/frame_tree.rs` 的 `set_frame_document()` 與 `detach_frame()` 解除連結前先取得 `pointer_capture_root`，呼叫 `pointer_capture_document_detached_on()` 直接清除該文件的 capture 紀錄。
 5. **`process_pending_pointer_capture(info, hit_target)`**：
-   - 於每個即將派發的 trusted pointer event 之前執行（`gotpointercapture`、`lostpointercapture`、`click`、`auxclick`、`contextmenu` 除外），並於 `pointerup` 完成後（先設 `pending_target = None`）執行一次。
+   - 於每個即將派發的 trusted pointer event 之前執行（`gotpointercapture`、`lostpointercapture`、`click`、`auxclick`、`contextmenu` 除外），並於 `pointerup` 完成後（先設 `pending_target = None`）與 `mouse_leave()` 執行；純 layout 觸發的 `recompute_under_mouse()` 透過 `recompute_needs_capture()` 在 hit target 未變且無待補發 `lost_document` 時略過 flush。
+   - 同行程 `EventHandler::mouse()` 在 `cx.has_pointer_capture_in(at)` 為真時保留路由於 `at` 而不下潛至子 `<iframe>`。
    - 若 `active_target != pending_target` 或 `lost_document.is_some()`：
      - 先快照並送出 `lostpointercapture`（目標為原 `active_target`，若已離樹則為 `lost_document`；清掉 `lost_document`）。
      - 若 `pending_target` 仍存在且已離樹，先將其清為 `None`。
      - 將 `active_target` 設為 `pending_target`，並立即用新有效目標（`active_target.or(hit_target)`）更新 `under_pointer` 並派發指標邊界事件（對齊規範在 `lostpointercapture` 與 `gotpointercapture` 之間切換邊界）。
      - 若新 `active_target` 為 `Some(el)`，派發 `gotpointercapture` 至 `el`。
-     - 由於 `lostpointercapture`／邊界事件／`gotpointercapture` 的 listener 可能再次呼叫 `setPointerCapture()` 或 `releasePointerCapture()`，重入處理需設有界迴圈或於下一次事件生效（照 Blink `ProcessPendingPointerCapture` 與規範：在 `gotpointercapture` 內新設的 pending 留待下一則 pointer event 前處理，避免無限遞迴）。
+     - 由於 `gotpointercapture` listener 可能同步移除 capture 目標，外層以 `MAX_DISCONNECT_PASSES = 16` 的有界迴圈在 `has_lost_pointer_capture_in()` 為真時立即補發 `lostpointercapture` 至 `lost_document`；在 `gotpointercapture` 內顯式呼叫的 `setPointerCapture()`／`releasePointerCapture()` 則留待下一次 pointer event 前生效，避免無限遞迴。
 
 ### 測試
 
@@ -176,11 +177,11 @@ machopo 的現有輸入與事件底座已相當齊備：
 按決定 `5A` 拆為三個階段，每段皆可獨立通過測試與 mutation test：
 
 1. **第 1 階段：介面、GC 資料模型、`GlobalEventHandlers` 與 `navigator.maxTouchPoints`**
-   - 落地 `PointerEventData`／`PointerEventInfo`／`PointerEventList`、`crates/dom/event_handlers.txt` 與 `crates/dom/dictionary_members.txt`、`PointerEvent`／`PointerEventInit`（含角度換算與 `[SecureContext] getCoalescedEvents()`／`getPredictedEvents()`）、10 個 `on*` 屬性與 `Navigator.maxTouchPoints`。
+   - 落地 `PointerEventData`／`PointerEventInfo`／`PointerEventListNode`／`PointerEventLists`、`crates/dom/event_handlers.txt` 與 `crates/dom/dictionary_members.txt`、`PointerEvent`／`PointerEventInit`（含角度換算與 `[SecureContext] getCoalescedEvents()`／`getPredictedEvents()`）、10 個 `on*` 屬性與 `Navigator.maxTouchPoints`。
 2. **第 2 階段：滑鼠管線、`PointerEvent` 生命週期、compatibility mouse events 與座標取整**
    - 改寫 `crates/dom_api/src/input.rs` 派發 `pointer{over,enter,down,move,up,out,leave}`、chorded buttons、`button = -1`、`pressure`、`pointerdown` user activation 與 `prevent_mouse_event` 抑制規則；將 trusted `click`／`auxclick`／`contextmenu` 與 `activation::simulated_click()`／`fire_plain_mouse()` 的 `click` 升級為 `PointerEvent`；落地決定 `4A` 的 trusted 傳統 `MouseEvent`、`WheelEvent` 與 `click`／`auxclick`／`contextmenu` 座標取整（`pointer*` 維持浮點 CSS px）。
 3. **第 3 階段：Pointer capture 完整狀態機、WPT 收斂、情境與文件收尾**
-   - 落地 `PointerCaptureState`（於 local root 根文件 `DocumentData`）、節點離樹與文件卸載清理、`Element.{set,release,has}PointerCapture` 與 `process_pending_pointer_capture()`（含 `pointerup` 隱式釋放）；補上 `about:demo` 區塊與情境測試、納管 `pointerevents/` WPT，並更新 `docs/limitations.md`、`crates/dom/README.md` 與 `crates/dom_api/README.md`。
+   - 落地 `PointerCaptureState`（於 local root 根文件 `DocumentData`）、節點離樹與文件卸載清理、`Element.{set,release,has}PointerCapture`（`crates/dom_wasm/src/lib.rs` 以空分支略過以維持 WIT 不變）與 `process_pending_pointer_capture()`（含 `pointerup` 隱式釋放）；補上 `about:demo` 區塊與情境測試、納管 `pointerevents/` WPT，並更新 `docs/limitations.md`、`crates/dom/README.md` 與 `crates/dom_api/README.md`。
 
 ## 缺點
 

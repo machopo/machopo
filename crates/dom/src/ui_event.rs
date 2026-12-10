@@ -196,7 +196,7 @@ impl PointerEventInfo {
     /// `pressure` 0.5 while any button is held (0.0 otherwise).
     pub fn mouse(buttons: u16) -> Self {
         Self {
-            pointer_id: 1,
+            pointer_id: crate::MOUSE_POINTER_ID,
             pressure: if buttons != 0 { 0.5 } else { 0.0 },
             pointer_type: DomString::new("mouse"),
             is_primary: true,

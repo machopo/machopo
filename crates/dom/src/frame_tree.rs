@@ -517,6 +517,22 @@ impl<'gc> Cx<'_, 'gc> {
         frame.owner.get(self.gc)
     }
 
+    /// Parent local document in the same local root, preferring the acyclic
+    /// `Frame::parent` link (which remains valid while an `<iframe>` is
+    /// mid-adoption into its own `contentDocument`) and falling back to
+    /// `owner`'s document for frameless unit-test root documents.
+    pub(crate) fn local_parent_document(&self, document: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let frame = self.frame_of_document(document)?;
+        if let Some(parent) = frame.parent.get(self.gc) {
+            return (!parent.remote.get())
+                .then(|| parent.document.get(self.gc))
+                .flatten();
+        }
+        let owner = frame.owner.get(self.gc)?;
+        let parent_doc = self.document_of(owner);
+        (!Gc::ptr_eq(parent_doc, document)).then_some(parent_doc)
+    }
+
     /// The document `frame` shows: none for a remote one.
     pub fn frame_document(&self, frame: Gc<'gc, Frame>) -> Option<NodeRef<'gc>> {
         frame.document.get(self.gc)
@@ -576,6 +592,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         let mut gone = Vec::new();
         if let Some(old) = old {
+            self.pointer_capture_document_detached_on(self.pointer_capture_root(old), old);
             if owner.is_some() {
                 self.keep_about_base_url(old);
             }
@@ -614,6 +631,10 @@ impl<'gc> Cx<'_, 'gc> {
         if frame.detached.get() {
             return Vec::new();
         }
+        let top = frame
+            .document
+            .get(self.gc)
+            .map(|doc| self.pointer_capture_root(doc));
         self.unlink_frame(frame);
         let mut frames = vec![frame];
         let mut next = 0;
@@ -644,6 +665,9 @@ impl<'gc> Cx<'_, 'gc> {
                 data.into_ref().content_frame.set(self.gc, None);
             }
             if let Some(document) = at.document.get(self.gc) {
+                if let Some(top) = top {
+                    self.pointer_capture_document_detached_on(top, document);
+                }
                 if at.owner.get(self.gc).is_some() {
                     self.keep_about_base_url(document);
                 }

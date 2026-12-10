@@ -225,6 +225,12 @@ impl TestEngine {
             .recompute_under_mouse()
     }
 
+    pub(crate) fn mouse_leave(&mut self) {
+        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
+            .expect("local root")
+            .mouse_leave();
+    }
+
     pub(crate) fn handle_wheel(&mut self, input: &dom_api::WheelInput) -> bool {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")

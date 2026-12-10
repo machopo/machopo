@@ -2306,3 +2306,156 @@ fn pointer_boundary_events_cross_subframe() {
         .unwrap();
     assert!(p_out_div < m_out_div && m_out_div < p_over_span);
 }
+
+#[test]
+fn pointer_capture_subframe_recompute_and_detach_semantics() {
+    let (mut dom, nodes, _) = page(false, &["iframe", "span", "div"]);
+    let [parent_doc, _, _, iframe, span, div] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let (child_doc, child_div) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let html = cx.create_element(doc, dom::QualName::html("html"));
+        cx.append_child(doc, html).unwrap();
+        let body = cx.create_element(doc, dom::QualName::html("body"));
+        cx.append_child(html, body).unwrap();
+        let inner = cx.create_element(doc, dom::QualName::html("div"));
+        cx.append_child(body, inner).unwrap();
+        set_content_document(cx, iframe.get(cx.gc), doc);
+        (Rc::new(cx.root(doc)), Rc::new(cx.root(inner)))
+    });
+    let span_id = id(&dom, span);
+    let child_div_id = id(&dom, &child_div);
+    let mut handler = EventHandler::default();
+
+    for (index, &event_type) in ["gotpointercapture", "lostpointercapture", "pointermove"]
+        .iter()
+        .enumerate()
+    {
+        let (result, _) = call_on(
+            &mut dom,
+            This::Node(parent_doc.clone()),
+            "EventTarget",
+            "addEventListener",
+            dom_api::MemberKind::Method,
+            &[
+                Arg::Str(event_type),
+                Arg::Callback(301 + index as u64),
+                Arg::Bool(true),
+            ],
+        );
+        result.unwrap();
+    }
+    attach_pointer_listeners(&mut dom, &child_doc, 401);
+
+    let down = MouseAction::Down {
+        button: MouseButton::Primary,
+        click_count: 1,
+    };
+    let up = MouseAction::Up {
+        button: MouseButton::Primary,
+        click_count: 1,
+    };
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(span_id),
+        input(down, 5.0, 5.0, 1),
+    );
+    // Element in a same-origin sibling document silently ignores capture (no
+    // `NotFoundError`, because the local root knows mouse pointerId 1).
+    dom.mutate(|cx| {
+        assert_eq!(cx.set_pointer_capture(child_div.get(cx.gc), 1), Ok(()));
+        assert!(!cx.has_pointer_capture(child_div.get(cx.gc), 1));
+        assert_eq!(cx.set_pointer_capture(div.get(cx.gc), 1), Ok(()));
+        assert!(cx.has_pointer_capture(div.get(cx.gc), 1));
+    });
+    dom.1.log.borrow_mut().clear();
+
+    // `recompute_under_mouse` with an unchanged hit target does not flush
+    // pending capture before the next pointer event.
+    with_host(&dom, |host| handler.recompute_under_mouse(host, parent_doc));
+    assert!(dom.1.log.borrow().is_empty());
+
+    // Dragging over the child iframe stays routed to `parent_doc`'s capturer
+    // instead of descending into `child_doc`.
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(child_div_id),
+        input(MouseAction::Move, 20.0, 5.0, 1),
+    );
+    let log: Vec<String> = dom
+        .1
+        .log
+        .borrow_mut()
+        .drain(..)
+        .map(|call| format_call(&call))
+        .collect();
+    assert_eq!(log, ["gotpointercapture DIV", "pointermove DIV"]);
+
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(span_id),
+        input(up, 5.0, 5.0, 0),
+    );
+
+    // Capturing inside the child frame silently rejects the parent document and
+    // is cleared when the child frame navigates to a replacement document.
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(child_div_id),
+        input(down, 20.0, 5.0, 1),
+    );
+    dom.mutate(|cx| {
+        assert_eq!(cx.set_pointer_capture(div.get(cx.gc), 1), Ok(()));
+        assert!(!cx.has_pointer_capture(div.get(cx.gc), 1));
+        assert_eq!(cx.set_pointer_capture(child_div.get(cx.gc), 1), Ok(()));
+        assert!(cx.has_pointer_capture(child_div.get(cx.gc), 1));
+        let replacement = cx.create_document(true);
+        set_content_document(cx, iframe.get(cx.gc), replacement);
+        assert!(!cx.has_pointer_capture(child_div.get(cx.gc), 1));
+        assert!(!cx.has_pointer_capture_in(child_doc.get(cx.gc)));
+    });
+    // Detaching a child frame whose document held capture also clears the root
+    // document's capture state.
+    let (grand_doc, grand_div) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let html = cx.create_element(doc, dom::QualName::html("html"));
+        cx.append_child(doc, html).unwrap();
+        let body = cx.create_element(doc, dom::QualName::html("body"));
+        cx.append_child(html, body).unwrap();
+        let inner = cx.create_element(doc, dom::QualName::html("div"));
+        cx.append_child(body, inner).unwrap();
+        set_content_document(cx, iframe.get(cx.gc), doc);
+        (Rc::new(cx.root(doc)), Rc::new(cx.root(inner)))
+    });
+    let grand_div_id = id(&dom, &grand_div);
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(grand_div_id),
+        input(up, 20.0, 5.0, 0),
+    );
+    mouse(
+        &mut dom,
+        &mut handler,
+        parent_doc,
+        Some(grand_div_id),
+        input(down, 20.0, 5.0, 1),
+    );
+    dom.mutate(|cx| {
+        assert_eq!(cx.set_pointer_capture(grand_div.get(cx.gc), 1), Ok(()));
+        assert!(cx.has_pointer_capture_in(grand_doc.get(cx.gc)));
+        let frame = cx.content_frame(iframe.get(cx.gc)).unwrap();
+        cx.detach_frame(frame);
+        assert!(!cx.has_pointer_capture_in(grand_doc.get(cx.gc)));
+    });
+}

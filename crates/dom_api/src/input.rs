@@ -7,7 +7,7 @@
 //! common, unless it is on or in a disabled form control. Each event is
 //! dispatched out of any operation, with a microtask checkpoint after it,
 //! as HTML's "clean up after running script" does once the stack is
-//! empty. No text selection, no pointer capture yet: there is no editing.
+//! empty. No text selection yet.
 
 use computed_style::{CursorKeyword, UserSelect};
 use dom::names::event;
@@ -259,13 +259,18 @@ impl EventHandler {
         self.forget_gone_frames(host, document);
         let last = self.last_mouse.take();
         for index in (0..self.frames.len()).rev() {
-            if self.frames[index].1.under_pointer.is_empty()
+            let left = self.frames[index].0.clone();
+            let has_capture = host.read(|cx| {
+                let doc = left.get(cx.gc);
+                cx.has_pointer_capture_in(doc) || cx.has_lost_pointer_capture_in(doc)
+            });
+            if !has_capture
+                && self.frames[index].1.under_pointer.is_empty()
                 && self.frames[index].1.under_mouse.is_empty()
             {
                 self.frames[index].1.clear_transient();
                 continue;
             }
-            let left = self.frames[index].0.clone();
             let point = last
                 .as_ref()
                 .and_then(|input| point_in_frame(host, document, &left, input.point))
@@ -277,11 +282,18 @@ impl EventHandler {
                 buttons: 0,
                 modifiers: last.map_or(0, |input| input.modifiers),
             };
+            if has_capture {
+                host.mutate(|cx| cx.clear_pending_pointer_capture(left.get(cx.gc)));
+                self.frames[index]
+                    .1
+                    .process_pending_pointer_capture(host, &left, &synthetic, None);
+            }
             self.frames[index]
                 .1
                 .update_under_pointer_and_mouse(host, &left, None, &synthetic);
             self.frames[index].1.clear_transient();
         }
+        host.mutate(|cx| cx.clear_pointer_mouse_state(document.get(cx.gc)));
     }
 
     /// `handle_mouse`, its `mousemove` only if `moves` (not when what is
@@ -330,6 +342,11 @@ impl EventHandler {
                 }),
                 None => target.as_ref().and_then(|target| {
                     host.read(|cx| {
+                        // Active or pending pointer capture keeps routing in
+                        // this document instead of descending into a subframe.
+                        if cx.has_pointer_capture_in(at.get(cx.gc)) {
+                            return None;
+                        }
                         let child = cx.content_document(target.get(cx.gc))?;
                         // The pointer is in the child frame, not on the
                         // iframe's border: what it is over isn't the iframe.
@@ -760,6 +777,9 @@ impl FrameMouse {
         target: Option<NodeRoot>,
         moves: bool,
     ) {
+        if moves {
+            host.mutate(|cx| cx.set_pointer_mouse_state(document.get(cx.gc), input.buttons));
+        }
         // A spin button the primary button holds has the mouse: its moves
         // and release go to it, wherever the pointer is (Blink's
         // `SpinButtonElement` captures the mouse events), and the page
@@ -833,13 +853,22 @@ impl FrameMouse {
             movement_y: f64::from(input.point.y - last.y),
             ..event_info(input, 0, 0)
         };
+        let effective = if moves || self.recompute_needs_capture(host, document, target.as_ref()) {
+            self.process_pending_pointer_capture(host, document, input, target.as_ref())
+        } else {
+            host.read(|cx| {
+                cx.active_pointer_capture_in(document.get(cx.gc))
+                    .map(|node| cx.root(node))
+            })
+            .or(target)
+        };
         let mouse_target =
-            self.update_under_pointer_and_mouse(host, document, target.as_ref(), input);
+            self.update_under_pointer_and_mouse(host, document, effective.as_ref(), input);
         if !moves {
             return;
         }
         let pointer_info = MouseEventInfo { button: -1, ..info };
-        if let Some(pointer_target) = still_under(&self.under_pointer, host, document, target) {
+        if let Some(pointer_target) = still_under(&self.under_pointer, host, document, effective) {
             fire_pointer(
                 host,
                 &pointer_target,
@@ -877,6 +906,7 @@ impl FrameMouse {
         click_count: i32,
         target: Option<NodeRoot>,
     ) {
+        let target = self.process_pending_pointer_capture(host, document, input, target.as_ref());
         if let Some(target) = &target {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), Some(target.get(cx.gc))));
         }
@@ -959,20 +989,20 @@ impl FrameMouse {
         if last_release {
             host.mutate(|cx| cx.set_active_element(document.get(cx.gc), None));
         }
-        self.update_under_pointer_and_mouse(host, document, released.as_ref(), input);
+        let effective =
+            self.process_pending_pointer_capture(host, document, input, released.as_ref());
+        let capture_at_up = host.read(|cx| {
+            cx.active_pointer_capture_in(document.get(cx.gc))
+                .map(|node| cx.root(node))
+        });
+        let mouse_target =
+            self.update_under_pointer_and_mouse(host, document, effective.as_ref(), input);
         self.last_buttons = input.buttons;
         let pressed = self.pressed[button.index()].take();
-        let click = match (&pressed, &released) {
-            (Some(pressed), Some(released)) => host.mutate(|cx| {
-                common_ancestor(cx, pressed.get(cx.gc), released.get(cx.gc))
-                    .map(|node| cx.root(node))
-            }),
-            _ => None,
-        };
         let info = event_info(input, button.dom(), click_count);
         let pointer_info = event_info(input, button.dom(), 0);
         let pointer_data = PointerEventInfo::mouse(input.buttons);
-        if let Some(released) = &released {
+        if let Some(pointer_target) = &effective {
             let pointer_type = if last_release {
                 event::POINTERUP
             } else {
@@ -980,12 +1010,16 @@ impl FrameMouse {
             };
             fire_pointer(
                 host,
-                released,
+                pointer_target,
                 pointer_type,
                 &pointer_info,
                 &pointer_data,
                 None,
             );
+        }
+        if last_release {
+            host.mutate(|cx| cx.clear_pending_pointer_capture(document.get(cx.gc)));
+            self.process_pending_pointer_capture(host, document, input, released.as_ref());
         }
         let allow_mouse = if last_release {
             !std::mem::take(&mut self.prevent_mouse_event)
@@ -993,17 +1027,28 @@ impl FrameMouse {
             !self.prevent_mouse_event
         };
         if allow_mouse
-            && let Some(released) = &released
-            && fire_mouse(host, released, event::MOUSEUP, &info, None)
+            && let Some(mouse_target) = &mouse_target
+            && fire_mouse(host, mouse_target, event::MOUSEUP, &info, None)
             && button == MouseButton::Primary
         {
-            crate::list_box::mouse_up(host, released);
+            crate::list_box::mouse_up(host, mouse_target);
+        }
+        if last_release && capture_at_up.is_some() {
+            self.update_under_mouse(host, document, released.as_ref(), input);
         }
         if button == MouseButton::Primary
             && let Some((field, _)) = self.spin.take()
         {
             crate::controls::spin_released(host, &field);
         }
+        let click = match (&pressed, &capture_at_up, &released) {
+            (Some(_), Some(captured), _) => Some(captured.clone()),
+            (Some(pressed), None, Some(released)) => host.mutate(|cx| {
+                common_ancestor(cx, pressed.get(cx.gc), released.get(cx.gc))
+                    .map(|node| cx.root(node))
+            }),
+            _ => None,
+        };
         let click = click.filter(|click| {
             !host.read(|cx| crate::activation::in_disabled_control(cx, click.get(cx.gc)))
         });
@@ -1044,10 +1089,104 @@ impl FrameMouse {
         }
         if button == MouseButton::Secondary
             && !CONTEXT_MENU_ON_PRESS
-            && let Some(released) = &released
+            && let Some(target) = &effective
         {
-            context_menu(host, released, input);
+            context_menu(host, target, input);
         }
+    }
+
+    /// Whether a layout-driven hover recompute (`moves == false`) would emit a
+    /// pointer boundary event or flush a deferred disconnected capture release.
+    fn recompute_needs_capture<H: ScriptHost>(
+        &self,
+        host: &mut H,
+        document: &NodeRoot,
+        target: Option<&NodeRoot>,
+    ) -> bool {
+        host.read(|cx| {
+            let doc = document.get(cx.gc);
+            if cx.has_lost_pointer_capture_in(doc) {
+                return true;
+            }
+            let effective = cx
+                .active_pointer_capture_in(doc)
+                .or_else(|| target.map(|node| node.get(cx.gc)));
+            match (effective, self.under_pointer.first().map(|n| n.get(cx.gc))) {
+                (Some(a), Some(b)) => !Gc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            }
+        })
+    }
+
+    /// Runs Pointer Events Level 3's "process pending pointer capture" steps
+    /// for `document` (Blink's `PointerEventManager::ProcessPendingPointerCapture`):
+    /// dispatches `lostpointercapture` (or to the former document if the active
+    /// target was removed), commits `pending_target`, updates pointer boundary
+    /// events, and dispatches `gotpointercapture`. New `set`/`release` calls
+    /// made inside `gotpointercapture` wait for the next pointer event to avoid
+    /// ping-pong recursion, while detaching the newly captured target inside
+    /// `gotpointercapture` is flushed before returning (capped for safety).
+    fn process_pending_pointer_capture<H: ScriptHost>(
+        &mut self,
+        host: &mut H,
+        document: &NodeRoot,
+        input: &MouseInput,
+        hit_target: Option<&NodeRoot>,
+    ) -> Option<NodeRoot> {
+        const MAX_DISCONNECT_PASSES: usize = 16;
+        let info = event_info(input, -1, 0);
+        let pointer = PointerEventInfo::mouse(input.buttons);
+        for _ in 0..MAX_DISCONNECT_PASSES {
+            let lost_target = match host.mutate(|cx| {
+                let doc = document.get(cx.gc);
+                match cx.begin_pointer_capture_transition(doc) {
+                    dom::PointerCaptureStep::Unchanged(active) => {
+                        Err(active.map(|node| cx.root(node)))
+                    }
+                    dom::PointerCaptureStep::Transition { lost_target } => {
+                        Ok(lost_target.map(|node| cx.root(node)))
+                    }
+                }
+            }) {
+                Err(active) => return active.or_else(|| hit_target.cloned()),
+                Ok(lost_target) => lost_target,
+            };
+            if let Some(lost) = lost_target {
+                fire_pointer(
+                    host,
+                    &lost,
+                    event::LOSTPOINTERCAPTURE,
+                    &info,
+                    &pointer,
+                    None,
+                );
+            }
+            let next_active = host.mutate(|cx| {
+                cx.commit_pending_pointer_capture(document.get(cx.gc))
+                    .map(|node| cx.root(node))
+            });
+            let effective = next_active.as_ref().or(hit_target);
+            self.update_under_pointer(host, document, effective, input);
+            if let Some(captured) = &next_active {
+                fire_pointer(
+                    host,
+                    captured,
+                    event::GOTPOINTERCAPTURE,
+                    &info,
+                    &pointer,
+                    None,
+                );
+            }
+            if !host.read(|cx| cx.has_lost_pointer_capture_in(document.get(cx.gc))) {
+                return next_active.or_else(|| hit_target.cloned());
+            }
+        }
+        host.read(|cx| {
+            cx.active_pointer_capture_in(document.get(cx.gc))
+                .map(|node| cx.root(node))
+        })
+        .or_else(|| hit_target.cloned())
     }
 
     /// Updates pointer boundary events first, then `:hover` and mouse

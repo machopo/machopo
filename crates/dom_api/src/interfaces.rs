@@ -2618,6 +2618,10 @@ crate::declare! {
         // Web Animations' `Animatable`.
         method animate(keyframes: Keyframes, options?: AnimationOptions) -> Animation = animation::animate;
         method getAnimations(options?: GetAnimationsOptions) -> Sequence<Animation> = animation::element_get_animations;
+        // Pointer Events Level 3.
+        method setPointerCapture(pointerId: i32) = element::set_pointer_capture;
+        method releasePointerCapture(pointerId: i32) = element::release_pointer_capture;
+        method hasPointerCapture(pointerId: i32) -> bool = element::has_pointer_capture;
     }
 
     // HTML's elements: an HTML element's interface by its local name.

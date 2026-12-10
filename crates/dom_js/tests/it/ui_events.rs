@@ -733,3 +733,308 @@ fn trusted_pointer_coordinates_and_activation_match_contract() {
         "true,true:false"
     );
 }
+
+#[test]
+fn pointer_capture_lifecycle_errors_and_disconnect() {
+    use dom_api::{EngineSettings, FrameLayout, MouseAction, MouseButton, MouseInput};
+    use gfx::{ElementBox, NodeId, PointF, RectF, SizeF, Viewport};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    struct HitLayout {
+        document: NodeId,
+        hit: Rc<Cell<Option<NodeId>>>,
+    }
+
+    impl FrameLayout for HitLayout {
+        fn shows(&mut self, document: NodeId) -> bool {
+            document == self.document
+        }
+        fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
+        fn element_box(&self, _: NodeId) -> Option<ElementBox> {
+            None
+        }
+        fn client_rects(&self, _: NodeId) -> Vec<RectF> {
+            Vec::new()
+        }
+        fn viewport(&self) -> Viewport {
+            Viewport {
+                size: SizeF::new(800.0, 600.0),
+                device_scale_factor: 1.0,
+                scroll: PointF::new(0.0, 0.0),
+                content_size: SizeF::new(800.0, 600.0),
+            }
+        }
+        fn window_screen_rect(&self) -> Option<RectF> {
+            None
+        }
+        fn computed_style<'gc>(
+            &self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+        ) -> Option<std::sync::Arc<computed_style::ComputedStyle>> {
+            None
+        }
+        fn element_at(&mut self, _: PointF) -> Option<NodeId> {
+            self.hit.get()
+        }
+        fn elements_at(&mut self, _: PointF) -> Vec<NodeId> {
+            Vec::new()
+        }
+        fn scroll_to(&mut self, _: NodeId, _: NodeId, _: PointF) {}
+        fn scroll_into_view<'gc>(
+            &mut self,
+            _: &dom::Cx<'_, 'gc>,
+            _: dom::NodeRef<'gc>,
+            _: gfx::ScrollIntoViewParams,
+        ) {
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    engine
+        .create_window(top, "https://example.test/", Instant::now())
+        .expect("a window");
+    crate::frames::run(
+        &mut engine,
+        "var log = []; \
+         const html = document.appendChild(document.createElement('html')); \
+         const body = html.appendChild(document.createElement('body')); \
+         for (const id of ['a', 'b', 'c', 'host']) { \
+           const el = document.createElement('div'); \
+           el.id = id; \
+           body.appendChild(el); \
+           window[id] = el; \
+         } \
+         window.detached = document.createElement('div'); \
+         window.shadowRoot = host.attachShadow({ mode: 'open' }); \
+         window.shadowChild = shadowRoot.appendChild(document.createElement('div')); \
+         shadowChild.id = 'shadowChild'; \
+         window.errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };",
+    );
+    let doc_id = engine.documents_in_tree_order()[0];
+    let id_of = |engine: &mut crate::TestEngine, id: &str| {
+        engine.dom_and_layout().0.read(|cx| {
+            let d = cx.node_by_id(doc_id).unwrap();
+            cx.node_id(cx.element_by_id(d, id).unwrap())
+        })
+    };
+    let a_id = id_of(&mut engine, "a");
+    let c_id = id_of(&mut engine, "c");
+    let hit = Rc::new(Cell::new(Some(a_id)));
+    engine.set_layout(Box::new(HitLayout {
+        document: doc_id,
+        hit: Rc::clone(&hit),
+    }));
+    let eval = |engine: &mut crate::TestEngine, expr: &str| -> String {
+        crate::frames::run(engine, &format!("log = [String(({expr}))];"));
+        crate::frames::log(engine)
+    };
+    let send = |engine: &mut crate::TestEngine, action, buttons| {
+        engine.handle_mouse(&MouseInput {
+            action,
+            point: PointF::new(10.0, 10.0),
+            buttons,
+            modifiers: 0,
+        });
+    };
+    let down = MouseAction::Down {
+        button: MouseButton::Primary,
+        click_count: 1,
+    };
+    let up = MouseAction::Up {
+        button: MouseButton::Primary,
+        click_count: 1,
+    };
+
+    // Before any mouse input enters the local root, pointerId 1 is unknown.
+    // `NotFoundError` takes precedence over `InvalidStateError` on detached nodes.
+    assert_eq!(
+        eval(
+            &mut engine,
+            "[errName(() => a.setPointerCapture(1)), \
+              errName(() => detached.setPointerCapture(1)), \
+              errName(() => a.releasePointerCapture(1)), \
+              a.hasPointerCapture(1)].join(',')"
+        ),
+        "NotFoundError,NotFoundError,NotFoundError,false"
+    );
+
+    // Once the mouse hovers (`buttons == 0`), pointerId 1 is known: unknown ids
+    // still throw `NotFoundError`, detached nodes throw `InvalidStateError`, and
+    // connected nodes silently ignore capture while no button is held.
+    send(&mut engine, MouseAction::Move, 0);
+    assert_eq!(
+        eval(
+            &mut engine,
+            "[errName(() => a.setPointerCapture(2)), \
+              errName(() => a.releasePointerCapture(2)), \
+              errName(() => detached.setPointerCapture(1)), \
+              errName(() => a.setPointerCapture(1)), \
+              a.hasPointerCapture(1), \
+              errName(() => a.releasePointerCapture(1))].join(',')"
+        ),
+        "NotFoundError,NotFoundError,InvalidStateError,ok,false,ok"
+    );
+
+    // Acquire capture on `b` during `pointerdown` on `a`, drag over `c`, and
+    // verify boundary order, flags, retargeting, implicit release and `click@b`.
+    crate::frames::run(
+        &mut engine,
+        "window.events = []; \
+         window.flags = {}; \
+         const tracked = ['pointerout', 'pointerleave', 'pointerover', 'pointerenter', \
+           'gotpointercapture', 'lostpointercapture', 'pointermove', 'pointerup', 'click', 'mouseup']; \
+         for (const el of [a, b, c]) { \
+           for (const t of tracked) { \
+             el.addEventListener(t, e => { \
+               if (e.eventPhase === e.AT_TARGET) { \
+                 events.push(t + '@' + el.id); \
+                 if (t === 'gotpointercapture' || t === 'lostpointercapture') { \
+                   flags[t] = [e.bubbles, e.cancelable, e.composed, e.button, e.detail, e.pointerId, e.pointerType].join(','); \
+                 } \
+               } \
+             }); \
+           } \
+         } \
+         const onDown = e => { \
+           b.setPointerCapture(e.pointerId); \
+           window.hasAfterSet = b.hasPointerCapture(1) + ',' + a.hasPointerCapture(1) + ',' + b.hasPointerCapture(2); \
+           /* Releasing a non-capturing element leaves b's pending capture intact. */ \
+           a.releasePointerCapture(e.pointerId); \
+           window.hasAfterOtherRelease = b.hasPointerCapture(1); \
+         }; \
+         a.addEventListener('pointerdown', onDown, { once: true });",
+    );
+    send(&mut engine, down, 1);
+    assert_eq!(
+        eval(&mut engine, "hasAfterSet + ':' + hasAfterOtherRelease"),
+        "true,false,false:true"
+    );
+    hit.set(Some(c_id));
+    send(&mut engine, MouseAction::Move, 1);
+    send(&mut engine, up, 0);
+    assert_eq!(
+        eval(&mut engine, "events.join(' ')"),
+        "pointerout@a pointerleave@a pointerover@b pointerenter@b gotpointercapture@b \
+         pointermove@b pointerup@b lostpointercapture@b \
+         pointerout@b pointerleave@b pointerover@c pointerenter@c mouseup@b click@b"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            "flags.gotpointercapture + '|' + flags.lostpointercapture"
+        ),
+        "true,false,true,-1,0,1,mouse|true,false,true,-1,0,1,mouse"
+    );
+    assert_eq!(eval(&mut engine, "b.hasPointerCapture(1)"), "false");
+
+    // Calling `releasePointerCapture` inside `gotpointercapture` defers
+    // `lostpointercapture` until the next pointer event, and retargeting `b -> c`
+    // emits `lostpointercapture@b` before boundaries and `gotpointercapture@c`.
+    hit.set(Some(a_id));
+    send(&mut engine, MouseAction::Move, 0);
+    crate::frames::run(
+        &mut engine,
+        "events = []; \
+         a.addEventListener('pointerdown', e => b.setPointerCapture(e.pointerId), { once: true }); \
+         b.addEventListener('gotpointercapture', e => { \
+           c.setPointerCapture(e.pointerId); \
+         }, { once: true }); \
+         c.addEventListener('gotpointercapture', e => { \
+           c.releasePointerCapture(e.pointerId); \
+           window.hasAfterRelease = c.hasPointerCapture(1); \
+         }, { once: true });",
+    );
+    send(&mut engine, down, 1);
+    send(&mut engine, MouseAction::Move, 1);
+    assert_eq!(
+        eval(&mut engine, "events.join(' ')"),
+        "pointerout@a pointerleave@a pointerover@b pointerenter@b gotpointercapture@b pointermove@b"
+    );
+    crate::frames::run(&mut engine, "events = [];");
+    send(&mut engine, MouseAction::Move, 1);
+    assert_eq!(
+        eval(&mut engine, "hasAfterRelease + ':' + events.join(' ')"),
+        "false:lostpointercapture@b pointerout@b pointerleave@b pointerover@c pointerenter@c gotpointercapture@c pointermove@c"
+    );
+    crate::frames::run(&mut engine, "events = [];");
+    send(&mut engine, MouseAction::Move, 1);
+    assert_eq!(
+        eval(&mut engine, "events.join(' ')"),
+        "lostpointercapture@c pointerout@c pointerleave@c pointerover@a pointerenter@a pointermove@a"
+    );
+    send(&mut engine, up, 0);
+
+    // Removing the capturing node (including inside a shadow root) inside
+    // `gotpointercapture` clears `hasPointerCapture` immediately, does NOT fire
+    // `lostpointercapture` synchronously or on the removed node, and flushes
+    // `lostpointercapture` at `document` prior to the pending pointer event.
+    crate::frames::run(
+        &mut engine,
+        "window.discLog = []; \
+         document.addEventListener('lostpointercapture', e => { \
+           if (e.target === document) discLog.push('lost@document'); \
+         }); \
+         for (const node of [b, shadowChild]) { \
+           node.addEventListener('lostpointercapture', () => discLog.push('BAD@' + node.id)); \
+           node.addEventListener('pointermove', () => discLog.push('move@' + node.id)); \
+         } \
+         a.addEventListener('pointerdown', e => b.setPointerCapture(e.pointerId), { once: true }); \
+         b.addEventListener('gotpointercapture', () => { \
+           discLog.push('got@b'); \
+           b.remove(); \
+           discLog.push('has=' + b.hasPointerCapture(1)); \
+           discLog.push('afterRemove'); \
+         }, { once: true }); \
+         a.addEventListener('pointermove', () => discLog.push('move@a'), { once: true });",
+    );
+    send(&mut engine, down, 1);
+    send(&mut engine, MouseAction::Move, 1);
+    send(&mut engine, up, 0);
+    assert_eq!(
+        eval(&mut engine, "discLog.join(' ')"),
+        "got@b has=false afterRemove lost@document move@a"
+    );
+
+    crate::frames::run(
+        &mut engine,
+        "discLog = []; \
+         a.addEventListener('pointerdown', e => shadowChild.setPointerCapture(e.pointerId), { once: true }); \
+         shadowChild.addEventListener('gotpointercapture', () => { \
+           discLog.push('got@shadowChild'); \
+           shadowChild.remove(); \
+         }, { once: true }); \
+         a.addEventListener('pointerup', () => discLog.push('up@a'), { once: true });",
+    );
+    send(&mut engine, down, 1);
+    send(&mut engine, up, 0);
+    assert_eq!(
+        eval(&mut engine, "discLog.join(' ')"),
+        "got@shadowChild lost@document up@a"
+    );
+
+    // Removing the pointer from the viewport releases active capture and marks
+    // pointerId 1 unknown again.
+    crate::frames::run(
+        &mut engine,
+        "window.leaveLost = 0; \
+         c.addEventListener('lostpointercapture', () => { leaveLost++; }); \
+         a.addEventListener('pointerdown', e => c.setPointerCapture(e.pointerId), { once: true });",
+    );
+    send(&mut engine, down, 1);
+    send(&mut engine, MouseAction::Move, 1);
+    engine.mouse_leave();
+    assert_eq!(
+        eval(
+            &mut engine,
+            "leaveLost + ':' + errName(() => a.setPointerCapture(1))"
+        ),
+        "1:NotFoundError"
+    );
+}

@@ -1,0 +1,9 @@
+# about:demo's Pointer Events pad acquires pointer capture on pointerdown,
+# dispatches gotpointercapture / pointerup / lostpointercapture in order, and
+# fires click as a PointerEvent with navigator.maxTouchPoints fixed to 0.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #pointer-events-demo
+click #pe-pad
+wait-text #pe-note "pointerdown -> gotpointercapture -> pointerup -> lostpointercapture -> click (id=1, type=mouse, button=0, buttons=0, captured=true->false, click=PointerEvent, maxTouchPoints=0)"

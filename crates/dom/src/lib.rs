@@ -263,6 +263,9 @@ pub use ui_event::{
     TextEventData, UiEventData, WheelEventData, WheelEventInfo, modifiers,
 };
 pub use url::{Url, UrlSearchParams};
+pub use user_action::{
+    MOUSE_POINTER_ID, PointerCaptureError, PointerCaptureState, PointerCaptureStep,
+};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use window::{
     AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, NativeAction,
@@ -807,6 +810,9 @@ pub struct DocumentData {
     /// the focus anyway), and its autofocus processed flag (`frame`).
     pub(crate) autofocus_candidates: External<Cell<Vec<NodeId>>>,
     pub(crate) autofocus_processed: Cell<bool>,
+    /// Lazy per-local-root mouse pointer capture state (`user_action`), stored
+    /// on the root document of a local frame tree.
+    pub(crate) pointer_capture: Member<user_action::PointerCaptureState>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

@@ -1944,6 +1944,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         content_language: LocalExternal::new(RefCell::new(None)),
         autofocus_candidates: elise::External::new(Cell::new(Vec::new())),
         autofocus_processed: Cell::new(false),
+        pointer_capture: None,
     }
 }
 

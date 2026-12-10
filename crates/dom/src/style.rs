@@ -1723,6 +1723,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.name_removed(self.document_of(parent), at);
             }
         });
+        self.pointer_capture_subtree_removed(parent);
         if maybe_recalc_root {
             let document = self.document_of(parent);
             if self
