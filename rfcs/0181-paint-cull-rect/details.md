@@ -149,7 +149,7 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 - 「顏色」那一列 machopo 只新記錄 1 個 item，`Paint` 和 `Update` 還是各佔一半、都跟著文件走：一個是把沿用的 item 複製到新的 artifact，一個是有變的 layer 整份重建 display list。pre-paint 不跟著走（沒變的子樹不走）。
 - 「移動」時每個盒子的位置都變了，machopo 全部重畫；pre-paint 這時才跟著文件走，59 萬 px 是 1.8 ms，比記錄的 29.8 ms 小很多。
-- Chrome 的 item 在 300 段以上停在 468 個（合成的頁面上是 4900 px 左右的內容：畫面 900 加上往外擴的），Gutenberg 是 178 個。它的 paint 階段還是慢慢長（59 萬 px 時顏色 2.4、移動 14.2 ms），哪一步在長沒有查。
+- Chrome 的 item 在 300 段以上停在 468 個（合成的頁面上是 4900 px 左右的內容：畫面 900 加上往外擴的），Gutenberg 是 178 個。它的 paint 階段還是慢慢長（59 萬 px 時顏色 2.4、移動 14.2 ms）：後來查了換顏色的，是記錄那一步每個子盒子判斷一次（`progress.md` 的 4b）；移動的沒有查。
 - 只算 main thread；compositor thread 收 display list 的那一側沒有量。
 - Gutenberg 的頁面高度兩邊差 180 px（字型的度量不同）。
 
@@ -161,7 +161,7 @@ machopo 的 paint 階段照 slice 分（ms）：
 
 - `third_party/blink/renderer/platform/graphics/paint/cull_rect.cc`
   - `CullRect::CanExpandForScroll`：`GetCompositedScrollingPreference() == kNotPreferred`、`!UserScrollable()`、內容不比容器大，三種都回 false。
-  - `CullRect::ApplyScrollTranslation`：不能擴的，`rect_.Intersect(container_rect)` 之後套上捲動位移就結束。能擴的從容器的矩形開始（不看外面的 clip），往外擴 `LocalPixelDistanceToExpand`（`features::kCullRectPixelDistanceToExpand` 乘上比例；預設值沒有查），兩個軸都能捲時各減半、一個軸用不完的給另一個，不超過可以捲的範圍，最後和內容的矩形取交集。
+  - `CullRect::ApplyScrollTranslation`：不能擴的，`rect_.Intersect(container_rect)` 之後套上捲動位移就結束。能擴的從容器的矩形開始（不看外面的 clip），往外擴 `LocalPixelDistanceToExpand`（`features::kCullRectPixelDistanceToExpand` 乘上比例；預設值後來查了，是 4000，README 的第 16 條），兩個軸都能捲時各減半、一個軸用不完的給另一個，不超過可以捲的範圍，最後和內容的矩形取交集。
   - 小的容器（面積不超過 100000 px²、不是 root scroller）用最小的擴張（`kSmallScrollerChangedEnoughDistance` 512 的兩倍）。
 - `third_party/blink/renderer/core/paint/cull_rect_updater.cc`
   - `ExpansionRatio`：`1 + (device pixel ratio − 1) × kCullRectExpansionDPRCoef`。

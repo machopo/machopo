@@ -1,49 +1,58 @@
 # RFC 0181 的進度：paint 只記錄看得到的範圍（cull rect）
 
-開始日期：2026-12-09
+開始日期：2026-12-09。
+完成日期：2026-12-10（Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370；`rust-toolchain.toml` 釘的 toolchain）。
 
 ## 步驟
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1. 文字真正的 ink 範圍 | 做完 | 2026-12-09 |
-| 2. 盒子的 ink 範圍存在 fragment 上 | 做完 | 2026-12-09 |
-| 3. 照不重新 paint 就不會動的 clip 裁 | 做完 | 2026-12-10 |
-| 4a. 找 stacked 的盒子只走通往它們的路 | 做完 | 2026-12-10 |
-| 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | 做完（compositor 那一側的第 3 條拿掉，README 的第 20 條） | 2026-12-10 |
-| 4c. 一個 block 裡跳過記錄範圍外的行 | 做完 | 2026-12-10 |
+| 1. 文字真正的 ink 範圍 | ✅ | 2026-12-09 |
+| 2. 盒子的 ink 範圍存在 fragment 上 | ✅ | 2026-12-09 |
+| 3. 照不重新 paint 就不會動的 clip 裁 | ✅ | 2026-12-10 |
+| 4a. 找 stacked 的盒子只走通往它們的路 | ✅ | 2026-12-10 |
+| 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | ✅（compositor 那一側的第 3 條拿掉，README 的第 20 條） | 2026-12-10 |
+| 4c. 一個 block 裡跳過記錄範圍外的行 | ✅ | 2026-12-10 |
 
 ## 驗收
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| canvas 的 `measureText` 查同一份 glyph 的範圍，結果不變 | `cargo test -p shell --test it canvas::text_is_measured`；`python3 scripts/test.py wpt html/canvas/element/text` |
+| **量測** | |
+| Speedometer 上每個 iteration 新記錄的 item：開始時 21585，做完 9193（沒有 PGO 的 Chromium 7483）；TodoMVC 的十二個和 Editor-TipTap 和 Chromium 差不多，NewsSite 兩個比它少 | 暫時的計數寫成 trace 的 mark，`python3 scripts/bench.py speedometer --trace --browser machopo`（第 3 段、4c 和「整份做完時」） |
+| Speedometer 的時間和取樣：paint 的 cycle 樣本少約四成；各段分開量的時間合起來，幾何平均約 −3% | `python3 scripts/bench.py speedometer --against <之前的 commit>`，取樣加 `--sample`（各段和「整份做完時」） |
+| 長的頁面上記錄的 item 和分 layer 不跟著文件的長度走（很多段落、同一段裡很多行）；還跟著長度的是記錄那一步每個子盒子、每一行判斷一次，Chrome 也是 | 重跑 `details.md` 的「長的頁面」（4b、4c 和「整份做完時」） |
+| layout 多的：每一行都重新斷行時，第 1 段 6% 到 11%、第 2 段 2% 到 3%；Speedometer 上 ink 約是整套 cycle 的 0.6%，4c 每一行的範圍再多約 0.07% | `perf` profile，每個 frame 改寬度的頁面（第 1、2 段）；Speedometer 的 `--sample`（第 2 段、4c） |
+| **`text`** | |
 | glyph 的範圍每個 strike 量一次、到上限整份清掉，跨 layout 留著 | `cargo test -p text ink::`；`cargo test -p layout --test it text_ink::` |
+| **`layout`** | |
 | 文字 fragment 的 ink 是沒被 `text-overflow` 藏起來的 glyph（各在自己的字型、合成的粗斜體）加上文字的框，從 fragment 自己的位置算；省略號和 hyphen 也有 | `cargo test -p layout --test it text_ink::`、`text_overflow::a_cut_runs_ink_is_what_it_shows`；`cargo test -p layout --lib each_glyph_is_measured_where_it_is` |
 | SVG 文字的 ink 是每個 glyph 照它的角度轉過、加上 cell | `cargo test -p layout --test it svg::svg_text_runs_ink_is_their_glyphs_turned` |
-| paint 的文字 item 的範圍是放好的 ink（HTML、SVG 的填色和描邊）；可見的判斷用它（glyph 斜出 text box 的部分也遮住） | `cargo test -p paint --test it artifact::a_runs_visual_rect_is_its_ink svg::svg_text_items_cover_their_ink intersection::what_covers_a_target raster_invalidation::` |
 | 盒子的 ink 是它和它裡面不是 stacked 的子孫畫到的範圍：border box、陰影、outline、行（文字、裝飾線、陰影、選取、行尾的那一格）、行內盒子、SVG 和被替換元素的內容，裁內容的裁到 border box，套上 filter | `cargo test -p layout --test it ink::` |
+| 每一行在 block 方向的範圍（`LineFragment` 的 `ink_top`、`ink_bottom`）是行框、行上畫的（文字和它的陰影、裝飾線、行內盒子、行尾那一格）和跟著這一行畫的 atomic inline 的 ink；stacked 的、被 `text-overflow` 藏起來的 atomic inline 和 line clamp 藏起來的行上的不算 | `cargo test -p layout --test it ink::` |
+| 盒子是不是 stacked、是不是 stacking context、底下有沒有 stacked 的盒子存在 fragment 上，和 style 一致；stacking context 的子清單只走進通往 stacked 盒子的路，找到的盒子、順序和 `z-index` 和照 style 走全部的一樣 | `cargo test -p layout --test it stacking::`；`cargo test -p paint --test it stacking:: hit_test::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
+| box tree 的每個 box 有自己的編號，box 還在時它的 fragment 都帶著同一個 | `cargo test -p layout --test it update::boxes_keep_their_numbers`；測試的 `Page::check` 每次檢查 |
+| **`paint`** | |
+| paint 的文字 item 的範圍是放好的 ink（HTML、SVG 的填色和描邊）；可見的判斷用它（glyph 斜出 text box 的部分也遮住） | `cargo test -p paint --test it artifact::a_runs_visual_rect_is_its_ink svg::svg_text_items_cover_their_ink intersection::what_covers_a_target raster_invalidation::` |
 | paint 記錄的每個 item 都在它的盒子的 ink 範圍裡（對齊 device pixel 多出的 3 個 device pixel 以內） | `cargo test -p paint --test it ink::`；debug build 的交叉檢查，整套測試、`test.py reftest`、`test.py wpt` |
 | 被使用者捲不動的容器裁掉的盒子不記錄 | `cargo test -p paint --test it cull:: paint_controller::`；Speedometer 的 trace 上每次 paint 新記錄的 item 數 |
 | 整塊沿用 stacking context 時，只算狀態的 node 或它們的祖先和上一次 paint 不同的 cull rect；紀錄跟著整塊沿用的 stacking context 搬 | `cargo test -p paint --test it paint_controller::`；Speedometer 的 `--sample` 上整塊沿用時比 cull rect 的樣本 |
-| compositor 照第一個 item 認 layer：前面有 layer 出現或消失時，後面的保有 id、沿用 display list；第一個 item 換了的照位置對上 | `cargo test -p renderer --lib compositing::` |
-| script 捲這種容器之後畫面、hit test 正確 | `cargo test -p shell --test it documents::what_script_scrolls_into_a_clip_is_drawn wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`；`python3 scripts/test.py wpt css/css-overflow/ css/css-position/ css/css-transforms/ css/cssom-view/`（debug build 的交叉檢查開著） |
-| 盒子是不是 stacked、是不是 stacking context、底下有沒有 stacked 的盒子存在 fragment 上，和 style 一致；stacking context 的子清單只走進通往 stacked 盒子的路，找到的盒子、順序和 `z-index` 和照 style 走全部的一樣 | `cargo test -p layout --test it stacking::`；`cargo test -p paint --test it stacking:: hit_test::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
 | paint 只記錄成為 layer 的捲動容器和 frame 的 viewport 附近的範圍：scrollport 往外擴 4000 px（照縮放換到容器的空間，兩個軸各一半、用不完的給另一個，每邊至少 1024 px、至多能捲的範圍），小的容器和跨 process 的子 frame 的小 viewport 只擴 1024 px；容器在外面的記錄之外時裡面全部不記錄 | `cargo test -p paint --test it cull::` |
 | 記錄的範圍留到捲得夠遠才換（離上次換的地方 512 px 以上、往那邊還有沒記錄的；新的超出舊的 512 px 以上或碰到內容的邊緣），使用者捲不動的捲了就換；容器的範圍變了、不再是 layer、viewport 沒了，也算換了 | `cargo test -p paint --test it cull::` |
 | 記錄換了只重走用到它的 stacking context，其他的整塊沿用；結果和全部重畫一樣 | `cargo test -p paint --test it paint_controller::the_viewports_record_moving_walks_what_it_cuts paint_controller::a_containers_record_moving_walks_only_what_it_cuts` |
-| 記錄沒換的 frame 沿用上一次的 paint，換了才重新 paint | `cargo test -p renderer --lib what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough` |
-| compositor 一次捲到記錄的範圍外之後，那裡重新 paint、畫得出來，wheel listener 的區域跟著有 | `python3 scripts/test.py scenarios long-page` |
-| 每一行在 block 方向的範圍（`LineFragment` 的 `ink_top`、`ink_bottom`）是行框、行上畫的（文字和它的陰影、裝飾線、行內盒子、行尾那一格）和跟著這一行畫的 atomic inline 的 ink；stacked 的、被 `text-overflow` 藏起來的 atomic inline 和 line clamp 藏起來的行上的不算 | `cargo test -p layout --test it ink::` |
-| box tree 的每個 box 有自己的編號，box 還在時它的 fragment 都帶著同一個 | `cargo test -p layout --test it update::boxes_keep_their_numbers`；測試的 `Page::check` 每次檢查 |
 | paint 照盒子 contents 的 cull rect 跳過外面的行：它們沒有 item 和 hit test 的對象，跨在邊上的、陰影伸進來的有，outline 也一樣；行上畫的 item 在那一行的範圍裡 | `cargo test -p paint --test it cull:: ink::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
 | 記錄的範圍移動時，跳過了行的盒子兩次都畫的行照搬，只畫新進來的；結果和全部重畫一樣 | `cargo test -p paint --test it paint_controller::a_records_move_paints paint_controller::a_containers_record_moving_paints_the_lines_right_in_it` |
 | raster invalidation 照 item 的 id（元素、種類、畫它的 layout box、第幾行的第幾段、同一個 chunk 裡的第幾個）在整個 layer 裡對：記錄移動、前面的盒子或行被裁掉、有自己狀態的盒子不見時，只有出現、消失和變了的重新 raster；id 在 layer 裡不重複 | `cargo test -p paint --test it raster_invalidation:: paint_controller::` |
-| 長的頁面上 paint 的時間不跟著文件的長度走 | 重跑 `details.md` 的「長的頁面」 |
+| **`renderer`、`shell`** | |
+| compositor 照第一個 item 認 layer：前面有 layer 出現或消失時，後面的保有 id、沿用 display list；第一個 item 換了的照位置對上 | `cargo test -p renderer --lib compositing::` |
+| 記錄沒換的 frame 沿用上一次的 paint，換了才重新 paint | `cargo test -p renderer --lib what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough` |
+| script 捲這種容器之後畫面、hit test 正確 | `cargo test -p shell --test it documents::what_script_scrolls_into_a_clip_is_drawn wheel::a_listener_script_scrolls_into_a_clip_waits_the_wheel`；`python3 scripts/test.py wpt css/css-overflow/ css/css-position/ css/css-transforms/ css/cssom-view/`（debug build 的交叉檢查開著） |
+| compositor 一次捲到記錄的範圍外之後，那裡重新 paint、畫得出來，wheel listener 的區域跟著有 | `python3 scripts/test.py scenarios long-page` |
+| canvas 的 `measureText` 查同一份 glyph 的範圍，結果不變 | `cargo test -p shell --test it canvas::text_is_measured`；`python3 scripts/test.py wpt html/canvas/element/text` |
 
 ## 做過的檢查
 
-每一步一段：日期和平台；新的測試；mutation test（弄壞了什麼、哪個測試失敗、沒抓到的和原因）；視窗裡的手動確認；找到的 bug；不穩定的測試；跑過的檢查和測試數字。
+照做的順序，一段一節：日期和平台；新的測試；mutation test（弄壞了什麼、哪個測試失敗、沒抓到的和原因）；找到的 bug；不穩定的測試；跑過的檢查和測試數字；最後是「整份做完時」。mutation test 的 spec（`mutants-1.toml`、`mutants-2.toml`、`mutants-3.toml`、`mutants-4a.toml`、`mutants-4b.toml`、`mutants-4c.toml`）在 git 的歷史裡（`a5d2baf9` 和它之前），結果記在各節。這份文件裡這份 RFC 自己的 commit 編號是 merge 前 rebase 到 `main`（`dbae6a50`）之後的；量的時候是 rebase 之前、內容相同的 commit。沒有在視窗裡手動確認：看得到的只有 compositor 捲到記錄的範圍外時，那一段等 main thread 重新 paint 才畫出來，由情境 `long-page` 守（視窗裡也跑了，「整份做完時」）。
 
 ### 1（2026-12-09，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
 
@@ -478,7 +487,7 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
   - 少的在 TodoMVC：不是 Complex-DOM 的六個各約少一半（例如 TodoMVC-Vue 2.0 → 1.1）；Complex-DOM 的四個少 0.4 到 0.6 ms，ES6-Webpack 和 React 兩個 3.7 → 3.7。
   - 粗略的實驗（裁掉 iframe 裡 900 px 以下的一切）是 28.0：差的在 NewsSite、TipTap 和 Complex-DOM 的 `.tree-area`，都在使用者捲得動的容器裡。
 
-時間（`bench.py speedometer --against 846e7433`：第 2 段做完時的 commit 對這一步的工作目錄，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數）：
+時間（`bench.py speedometer --against e37142b9`：第 2 段做完時的 commit 對這一步的工作目錄，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數）：
 
 - 20 個 suite 合計 715.7 → 706.9 ms（−8.8），幾何平均 −1.6%。粗略的實驗（上限，連使用者捲得動的容器裡的也裁）是 −21.5 ms、−4.7%。
 - 三次的範圍分得開的三個都變快：TodoMVC-WebComponents 17.2 → 16.0（−6.7%）、TodoMVC-Vue 19.7 → 18.5（−5.9%）、TodoMVC-Lit-Complex-DOM 18.2 → 16.9（−7.4%）。實驗裡 WebComponents 和 Vue 各少 1.6、1.7 ms。
@@ -510,15 +519,15 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
   - 不裁時它照樣記錄，留著一個範圍是空的 layer。裁掉時它沒有 item、沒有 layer，兩邊的 `.tree-area` 的 layer 合成一個，後面的序號都少一；compositor 照（捲動容器、sticky、序號）認 layer，序號錯開之後內容沒變的 layer（536 個 item）也當成新的重建。第三步它出現時再錯開一次，每個 iteration 兩次。
 - `stacking_children`（第 12 條）：96 → 93，`paint_with` 的 8.3% → 9.1%、整套 cycle 的 0.27%；ES6-Webpack 23、React 24（各約是它們 `paint_with` 的兩成）。
 
-第 13、14 條做完之後再量（2026-12-10，同樣的三種量法，`846e7433` 對工作目錄）。
+第 13、14 條做完之後再量（2026-12-10，同樣的三種量法，`e37142b9` 對工作目錄）。
 
-時間（`--against 846e7433`）：
+時間（`--against e37142b9`）：
 
-- 20 個 suite 合計 720.3 → 714.5 ms（−5.8），幾何平均 −1.4%（第一次做的是 −1.6%）。同一個 `846e7433` 兩次量到 715.7、720.3 ms；這次比第一次做的多省的約 1.2 ms／iteration（只在 Complex-DOM 的六個），在這個差裡面，時間上看不出來。
+- 20 個 suite 合計 720.3 → 714.5 ms（−5.8），幾何平均 −1.4%（第一次做的是 −1.6%）。同一個 `e37142b9` 兩次量到 715.7、720.3 ms；這次比第一次做的多省的約 1.2 ms／iteration（只在 Complex-DOM 的六個），在這個差裡面，時間上看不出來。
 - 三次的範圍分得開的三個都變快：TodoMVC-WebComponents 16.8 → 16.1（−3.9%）、TodoMVC-Angular-Complex-DOM 28.6 → 27.7（−3.1%）、TodoMVC-Vue 19.5 → 18.3（−6.2%）。
 - 記憶體 −5.2% 到 +8.5%，沒有一致的方向。
 
-取樣（`--against 846e7433 --sample`，cycle 樣本，各 suite 三次的中位數相加）：
+取樣（`--against e37142b9 --sample`，cycle 樣本，各 suite 三次的中位數相加）：
 
 | 部分 | 第一次做 | 現在 |
 | --- | ---: | ---: |
@@ -532,8 +541,8 @@ Speedometer（使用者同意之後量）。每次 paint 記錄多少，和動�
 | 其中重建 display list | 240 → 211 | 222 → 183 |
 | pre-paint | 471 → 478 | 472 → 475 |
 
-- 整套分不出來：同一個 `846e7433` 兩次差 424 個樣本，單一 suite 也差到上百（Charts-chartjs 2580、2703）；這一段改不到的 suite，前後的差每次跳幾十個。
-- `FrameView::paint` 分得出來：每個 suite 都一樣或更好（ES6-Webpack +4 → −26、React +1 → −13），除了 NewsSite 兩個。NewsSite 的 paint 的指令比第 2 段多約 3%，第一次做和現在一樣：內容在使用者捲得動的 `#page` 裡，這一段沒有東西可裁，只多了判斷和記錄；cycle 的差在同一個版本自己三次的範圍裡（`846e7433` 的 NewsSite-Next 是 154 到 169）。
+- 整套分不出來：同一個 `e37142b9` 兩次差 424 個樣本，單一 suite 也差到上百（Charts-chartjs 2580、2703）；這一段改不到的 suite，前後的差每次跳幾十個。
+- `FrameView::paint` 分得出來：每個 suite 都一樣或更好（ES6-Webpack +4 → −26、React +1 → −13），除了 NewsSite 兩個。NewsSite 的 paint 的指令比第 2 段多約 3%，第一次做和現在一樣：內容在使用者捲得動的 `#page` 裡，這一段沒有東西可裁，只多了判斷和記錄；cycle 的差在同一個版本自己三次的範圍裡（`e37142b9` 的 NewsSite-Next 是 154 到 169）。
 - 比對的成本（第 13 條估計每次 paint 從約 150 µs 降到 25 µs）量到約 70 到 80 µs。Complex-DOM 的六個，三次的平均：
   - 第一次做的 `judges_the_same` 是 121 個 cycle 樣本、54 個指令樣本，大半在等記憶體。現在記錄比第一次做的再少 67 個樣本；paint 開始時比 tree（inline 在 `PaintController::paint` 裡）約 11 個 cycle 樣本、24 個指令樣本。
   - `moved` 的指令 29.0 → 30.7，cycle 44.7 → 75.0；整塊沿用時掃、搬紀錄的迴圈（inline 在 `stacking_context` 裡）cycle 多 25、指令多 7。原本的遞迴先讀過一次同一批 `subsequences` 的項目，`moved` 接著改它們時已經在 cache 裡；拿掉之後由 `moved` 付。這是從 cycle 和指令的差推的，沒有量 cache miss。
@@ -627,16 +636,16 @@ mutation test（`mutants-4a.toml`，30 條，全部抓到；失敗的測試很�
   - 第 3 段就有的三個：`css/filter-effects/drop-shadow-clipped-001.html`、`will-change-blur-filter-under-clip.html` 失敗，`css/css-contain/contain-paint-clip-002.html` 通過。
   - 預期結果過時的三個，這一段不改：`css/css-display/display-contents-button.html` 通過（預期結果寫的失敗原因是沒有 `all` shorthand，2026-12-06 已經有了）；`html/rendering/widgets/shadow-dom.html` 的 `<select multiple>`、`<select size=4>` 兩個 subtest 通過（DOM 的 shadow tree，和 paint 無關）。
 
-Speedometer（第 19 條：4a 做完量不量由使用者決定，2026-12-10 使用者要量）。第 3 段的 commit `a90ac317` 對 4a 的 commit `e5511a39`，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
+Speedometer（第 19 條：4a 做完量不量由使用者決定，2026-12-10 使用者要量）。第 3 段的 commit `226c245e` 對 4a 的 commit `d3b6c770`，輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
 
-時間（`bench.py speedometer --against a90ac317`）：
+時間（`bench.py speedometer --against 226c245e`）：
 
 - 20 個 suite 合計 704.3 → 702.6 ms（−1.7），幾何平均 −0.1%：時間上看不出來。
 - ES6-Webpack 和 React 兩個 Complex-DOM 36.2 → 35.9、29.3 → 29.1（各 −0.7%），三次的範圍重疊。
 - 三次的範圍分得開的只有 TodoMVC-Preact-Complex-DOM（13.3 → 13.6，+2.3%）和 TodoMVC-Lit-Complex-DOM（16.8 → 17.3，+3.0%），都變慢。這兩個各再輪流跑五次（`--suites ... --runs 5`），反過來是 12.9 → 12.4（−3.9%）、17.4 → 17.0（−2.6%），每次的中位數在 12.2 到 13.3、16.7 到 18.1 之間跳；取樣（下面）裡它們的 main thread 也沒有多花：是雜訊。
 - 記憶體 −6.5% 到 +2.2%，沒有一致的方向。
 
-取樣（`--against a90ac317 --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
+取樣（`--against 226c245e --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
 
 | 部分 | cycle | 指令 |
 | --- | ---: | ---: |
@@ -1046,15 +1055,15 @@ mutation test（`mutants-4c.toml`，55 條，52 條抓到；沒抓到的 3 條�
 
 驗收表最後一項（長的頁面上 paint 的時間不跟著文件的長度走）：兩種長的頁面上記錄的 item 和分 layer 都不再跟著長度，捲動時每次 paint 新畫的和 Chrome 差不多。還跟著長度的是走訪，Chrome 也一樣：很多段落時記錄那一步走每個盒子（4b 那一節），同一段裡很多行時逐行判斷。移動時都比 Chrome 快；捲動時差不多（很多段落的 3000、10000 段慢 0.02、0.03 ms 一個 frame）；換顏色時很多段落的比 Chrome 慢（10000 段 3.28 對 2.37 ms，Chrome 是 2026-12-09 量的），是記錄那一步走每個盒子的成本（4b 那一節的取樣）。
 
-Speedometer（使用者要量，2026-12-10）。4a 的 commit `e5511a39` 對 4c 的 `7d3b02df`：4b 做完時沒有量，這是 4b 和 4c 合起來的。輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
+Speedometer（使用者要量，2026-12-10）。4a 的 commit `d3b6c770` 對 4c 的 `42d39e5d`：4b 做完時沒有量，這是 4b 和 4c 合起來的。輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
 
-時間（`bench.py speedometer --against e5511a39`）：
+時間（`bench.py speedometer --against d3b6c770`）：
 
 - 20 個 suite 合計 706.5 → 697.7 ms（−8.8），幾何平均 −1.7%。
 - 三次的範圍分得開的是 Editor-TipTap 34.6 → 31.4（−9.2%；每次 34.4、34.8、34.5 對 31.5、31.4、31.5）和 TodoMVC-Svelte-Complex-DOM 12.9 → 11.9（−7.8%）。其他的 Complex-DOM 和 NewsSite-Nuxt 也是三次的中位數都變快（−0.6% 到 −5.2%），範圍重疊。
 - 記憶體 −4.3% 到 +5.5%，沒有一致的方向。
 
-取樣（`--against e5511a39 --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
+取樣（`--against d3b6c770 --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
 
 | 部分 | cycle | 指令 |
 | --- | ---: | ---: |
@@ -1085,3 +1094,62 @@ Speedometer（使用者要量，2026-12-10）。4a 的 commit `e5511a39` 對 4c 
 
 - 第 3 段留給第 4 段的三種都裁了：TipTap 和 CodeMirror 的 `#editor`、NewsSite 的 `#page` 和 Complex-DOM 外面那一大片 DOM 的 `.tree-area`，都是使用者捲得動、成為 layer 的容器，範圍外的盒子照它們的記錄不記錄。TipTap 新記錄的 item 和 Chromium 差不多，NewsSite 的比 Chromium 少；Complex-DOM 新記錄的本來就差不多，artifact 裡的 item 從約 2480 個變約 855 個（第 3 段的粗略實驗約 790），沿用時複製的、分 layer 和 hit test 的區域跟著少（hit test 的對象 7237–7278 → 1993–2035）。CodeMirror 的 `#editor` 裡沒有記錄的範圍外的盒子，不變。
 - trace 上 `Paint` 的 slice 每個 iteration 合計 19.75 → 13.49 ms。
+
+### 整份做完時
+
+2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370。
+
+**檢查**：
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個測試 binary，6730 個通過、1 個 ignored）在最後一個改程式的 commit（`42d39e5d`）上通過，之後只改文件。`sanity.py` 的 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 通過。
+- 情境全部（`test.py scenarios`，debug build）118 次通過，交叉檢查沒有觸發：4c 的 item 的 id（行尾那一格、caret、選取）和每一行的 ink 在選取、caret、編輯這些 WPT 少碰到的狀態下也對。
+- 真的視窗裡（`test.py scenarios --window`，Wayland，AMD Radeon 890M 的 Vulkan）跑捲動和選取的十一個：`long-page`、`wheel`、`selection`、`caret-editing-host`、`caret-inactive`、`rtl-scroll`、`sidebar-scroll`、`scroll-anchoring`、`position-sticky`、`fixed-into-view` 通過，`caret` 被 runner 跳過（它讓游標閃）。截圖看過，machopo 的 log 沒有警告和錯誤。
+- merge 前 rebase 到 `main`（`dbae6a50`：taffy 換到 `6f90b06e`，加上 backdrop-filter、CSS sizing、`XMLHttpRequest`、IndexedDB）。衝突在文件和 `DisplayItemKind`（兩邊各加了一種 item）；4c 的 `push` 改收 `Drawing`（item 屬於哪個 layout box、哪一行由 painter 補上），`main` 新加的 backdrop-filter 的佔位 item 照著改寫。每個改程式的 commit 都編得過（`cargo check --workspace --all-targets`）。之後上面這幾項再跑一次：`cargo fmt --check`、clippy、`cargo test --workspace`（65 個測試 binary，6850 個通過、1 個 ignored）、`sanity.py` 的七項；WPT 的 `css/filter-effects`、`css/css-sizing`（`main` 新加的，這之前沒有在 cull rect 底下跑過）和 `css/css-overflow`、`css/cssom-view`、`css/css-position`、`css/css-transforms`，reftest 全部，情境全部（debug build，交叉檢查沒有觸發），視窗裡的那十個：都通過，除了三個在 `main` 上單獨跑也一樣失敗、和這份 RFC 無關的。`css/filter-effects/drop-shadow-clipped-001.html` 和 `will-change-blur-filter-under-clip.html` 畫出來像是 filter 的輸入先被它外面的 clip 裁過（paint 這一步兩頁要畫的都記錄了），沒有在這裡改。情境 `scroll-anchoring`：`main` 在 about:demo 的那一段後面加了幾段，頁面變長，捲到按鈕時它上面的盒子出了畫面，按鈕的 script 用 `elementFromPoint` 讀不到盒子的第一行；情境改成捲到盒子，另外一個 commit。
+- backdrop-filter 不放寬 cull rect：它讀的背景由 compositor 裁在元素的 border box（含圓角）裡、邊緣照鏡像補，不讀外面的（Blink 的 `CullRectUpdater` 的 `ShouldUseInfiniteCullRect` 也只看 `filter`，`PaintLayer::ComputeHasFilterThatMovesPixels` 不算 backdrop-filter；2026-12-10 讀），寫在 `docs/architecture.md` 的「快取和增量：加新東西時要跟著改的地方」。它讓盒子成為 stacking context（`is_stacking_context`），fragment 上的 bit 照它；只改它的 style 也重建 fragment。
+
+**Speedometer**：各段分開量的，每次兩邊輪流各三次、每次 10 個 iteration，各 suite 取三次的中位數（細節在各段）。
+
+| 段 | 比的兩個版本 | 20 個 suite 合計（ms） | 幾何平均 | `FrameView::paint` 的 cycle 樣本 |
+| --- | --- | ---: | ---: | ---: |
+| 1、2 | `7d8cdb9e` → 第 2 段做完 | 只取樣：整套 cycle +0.2% | | |
+| 3 | `e37142b9` → 第 3 段做完 | 720.3 → 714.5 | −1.4% | 2066 → 1753 |
+| 4a | `226c245e` → `d3b6c770` | 704.3 → 702.6 | −0.1% | 1744 → 1705 |
+| 4b、4c | `d3b6c770` → `42d39e5d` | 706.5 → 697.7 | −1.7% | 1704 → 1277 |
+
+- 各段相乘（沒有拿開始前和做完的直接比一次）：幾何平均約 −3.2%，`FrameView::paint` 的 cycle 樣本約 −38%。粗略的實驗（可見範圍以下全部不畫）估的上限是 −4.7%。
+- 同一個版本量兩次，整套的 cycle 樣本差到 424 個、時間差到 4.6 ms（`e37142b9` 的 715.7 和 720.3 ms），所以每一段的時間只看三次的範圍分得開的 suite：第 3 段是 TodoMVC-WebComponents、TodoMVC-Vue、TodoMVC-Angular-Complex-DOM（−3% 到 −6%），4b 和 4c 是 Editor-TipTap（−9.2%）和 TodoMVC-Svelte-Complex-DOM（−7.8%），都變快。paint 的樣本每一段都分得出來。
+- layout 多的：第 1、2 段的 ink 約是整套 cycle 的 0.6%（`measureText` 改查同一份，少約 0.4%），4c 每一行的範圍再多約 0.07%。
+
+每次 paint 新記錄的 item（每個 iteration，計時區間裡；暫時的計數寫成 trace 的 mark，量完還原；開始時和 Chromium 是動機那次的 trace）：
+
+| suite | 開始時 | 第 3 段做完 | 做完 | Chromium |
+| --- | ---: | ---: | ---: | ---: |
+| Complex-DOM 的六個 | 679–775 | 69–76 | 69–73 | 52–64 |
+| 其他的 TodoMVC 六個 | 374–770 | 57–74 | 59–74 | 58–68 |
+| NewsSite 兩個 | 2175–2194 | 2174–2201 | 1179–1224 | 1462–1507 |
+| Editor-TipTap | 4009 | 4007 | 513 | 488 |
+| Perf-Dashboard | 282 | 185 | 185 | 140 |
+| 20 個合計 | 21585 | 14668 | 9193 | 7483 |
+
+- 第 3 段裁了 `scrolling="no"` 的 iframe 裡看不到的 todo，第 4 段裁了使用者捲得動的容器裡的：TipTap 和 CodeMirror 的 `#editor`、NewsSite 的 `#page`、Complex-DOM 外面那一大片 DOM 的 `.tree-area`。
+- Complex-DOM 的 artifact 裡的 item（沿用時複製的、分 layer 和 hit test 的區域跟著走）每個 iteration 約 3150 → 2480 → 855。
+- 剩下比 Chromium 多最多的是 React-Stockcharts-SVG（2729 對 821）：裁掉的盒子是 0，圖都在看得到的地方，多的不是範圍的事，沒有查。
+
+**長的頁面**（`details.md` 的「長的頁面」，每個 frame 的 paint 階段：pre-paint、記錄、分 layer，ms；「開始時」是 2026-12-09 的 `fdc57b2d`，同一段裡很多行的頁面那時沒有量，用 4b 的，記錄的 item 和開始時一樣是整段；Chrome：很多段落的是開始時量的，同一段裡很多行的是 4c 時量的）：
+
+| 頁面 | 改什麼 | item：開始時 → 做完 | Chrome | paint 階段：開始時 → 做完 | Chrome |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 合成的 300 段（17,744 px） | 顏色 | 2,071 → 563 | 468 | 1.10 → 0.51 | 0.47 |
+| | 移動 | 2,071 → 562 | 468 | 1.88 → 0.84 | 1.72 |
+| 合成的 3000 段（177,044 px） | 顏色 | 20,701 → 563 | 468 | 6.94 → 1.20 | 0.88 |
+| | 移動 | 20,701 → 562 | 468 | 13.60 → 1.63 | 4.53 |
+| 合成的 10000 段（590,044 px） | 顏色 | 69,001 → 563 | 468 | 25.76 → 3.28 | 2.37 |
+| | 移動 | 69,001 → 562 | 468 | 48.54 → 3.86 | 14.18 |
+| Gutenberg（55,893 px） | 顏色 | 2,819 → 195 | 178 | 1.82 → 0.57 | 0.83 |
+| | 移動 | 2,819 → 195 | 178 | 3.35 → 0.97 | 1.86 |
+| 同一段 10000 部分（480,052 px，約 2 萬行） | 顏色 | 70,001 → 701 | 595 | 20.01 → 0.56 | 0.87 |
+| | 移動 | 70,001 → 699 | 594 | 35.47 → 0.94 | 8.75 |
+
+- 記錄的 item 和分 layer 不再跟著文件的長度。移動時都比 Chrome 快；每個 frame 捲 100 px 時差不多（4c 那一節的「捲動」）；不到兩個畫面高的頁面（合成的 30 段）和開始時一樣（4b 量的）。
+- 還跟著長度的是走訪：很多段落時記錄那一步每個子盒子判斷一次、記下被裁掉的（4b 那一節的取樣），同一段裡很多行時每一行判斷一次。Chrome 也是，但很多段落的頁面換顏色時 machopo 比它慢（10000 段 3.28 對 2.37 ms）；直接找到第一個畫得到的子盒子和行列在 README 的「之後的可能」。
+- 很多段落的頁面上 4c 比 4b 慢約一成，是東西放的位置，使用者接受（4c 那一節，README 的第 25 條）。

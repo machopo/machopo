@@ -164,6 +164,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 | 合計 | 48.3 | 57.5 |
 
 - **記錄的 26.5 ms** 分散：`Painter::text_run` 2.7、`background` 2.6、`memmove` 1.9、`stacking_context` 1.8、`stacking_children::collect` 1.2、`PaintCache::moved` 1.1，其餘每個函式不到 1；另外有 2.1 是丟掉上一次的 `Subsequence`。是不是比 Blink 重畫得多（每個 frame 新記錄的和從快取搬的 item 各多少）沒有數過。
+  - 這次取樣之後數了（2026-12-09）：machopo 每次 paint 記錄整份文件，Chromium 只記錄看得到的，TodoMVC 類每個 iteration 新記錄的 item 是它的 6 到 15 倍。照 Blink 的 cull rect 改成只記錄看得到的範圍（使用者捲不動的容器照它的 clip 裁；捲得動的容器和 viewport 記錄可見範圍往外 4000 px，捲得夠遠才重新 paint；一個 block 裡的行也照範圍跳過）之後，新記錄的 item 合計 21585 → 9193（Chromium 7483）。machopo 前後互比，`FrameView::paint` 的 cycle 樣本少約 38%，20 個 suite 的幾何平均約 −3%（分三次量的，相乘）；上面的表是這之前的，沒有重新取樣。
 - **分 layer 的 10.5 ms**：有變的 layer 整份重建 display list（4.5，其中 `DisplayItemList::finalize` 建 R-tree 2.3）、raster invalidation 記每個 item 的範圍（`PaintedLayer::painted` 2.3、`invalidation` 1.05）、丟掉上一次的 0.8。從快取整塊搬來的 chunk 兩邊都不逐項比（Blink 的 `is_moved_from_cached_subsequence`）。沒有單一的原因，要省得加快取或換 display list 的表示法。
 - **區域的 2.6 ms**：`frame_attribution_region` 2.0（Speedometer 的 suite 在 iframe 裡，每次 paint 都走一遍 hit test chunk，分散在每個 TodoMVC suite）、`main_thread_scroll_hit_test_region` 0.6。Blink 的區域是每個 layer 走一遍自己的 chunk（`LayerPropertiesUpdater::Update`），「有沒有被蓋住」在 compositor thread 收到捲動時才判斷（`InputHandler::IsInitialScrollHitTestReliable`），不在 main thread 預先算。
 - **當天稍早這一節合計是 60 對 58 ms**，區域那兩趟 10.9 ms：TodoMVC 的頁每個 todo 項目裡有一個 `overflow: hidden`、內容溢出的小盒子，那時有東西可捲的容器都成為 layer，一頁就有一百個（TodoMVC-WebComponents 的 205 個 scroll node 裡 102 個是 layer、517 個 hit test chunk），`covered_scrollers` 對每個是 layer 的容器走它之後的每個 chunk。改成只有使用者捲得動的成為 layer（Chromium、WebKit 和 Firefox 的規則）之後，這一趟 8.9 → 0.6、分 layer 13.2 → 10.5，其餘階段沒有變。
@@ -252,6 +253,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
    - **SVG 的元素變成持久的、各自標 dirty 的物件**（Blink 的 `LayoutSVG*`），取代有變動就整棵重抓：抓來源、排版、畫都只做變了的部分。試過只在重排時沿用和上一次相同的節點（Stockcharts 快 3.4%），沒有採用：多一層逐節點比對的機制，只處理了三步裡的一步。
    - 這次取樣之後另外做了一件：每次 layout 之後找捲動容器原本走過整棵 fragment tree（`renderer` 的 `scroll::container_nodes`，取樣裡算在「other」，20 個 suite 合計自己 5.8 ms），改成只查有捲動過的容器。machopo 前後互比，20 個 suite 合計 764.1 → 757.4 ms（幾何平均 −1.0%）；上面「整體」「各類」的數字是這之前的，沒有重新取樣。
 7. **paint**（2026-12-05 取樣 +19 ms；2026-12-08 照階段細看過、做了一輪，類別合計持平，47.0 對 48.0）：使用者捲不動的容器不再成為 layer（「paint 照階段分」）。剩下比 Blink 多的是記錄 display item（約 +6）和分 layer（約 +3），都分散、沒有單一的原因；記錄的那一項沒有數過是不是比 Blink 重畫得多，要再看的話從那裡開始。
+   - 這次取樣之後做了：數過，是重畫得多（記錄整份文件），改成只記錄看得到的範圍之後新記錄的 item 和 Chromium 差不多或更少（「paint 照階段分」的記錄那一項）。剩下的記錄和分 layer 對 Chromium 還差多少，沒有重新取樣。
 
 ## 怎麼重做
 
