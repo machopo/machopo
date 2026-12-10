@@ -1099,24 +1099,37 @@ impl Path {
             .elements
             .iter()
             .find(|element| !matches!(element, PathElement::Close));
-        let origin = match first_segment {
+        let mut corners = match first_segment {
             None | Some(PathElement::MoveTo(_)) => None,
-            Some(_) => Some(PointF::default()),
+            Some(_) => Some((PointF::default(), PointF::default())),
         };
-        let mut points = origin
-            .into_iter()
-            .chain(self.elements.iter().flat_map(|element| match *element {
-                PathElement::MoveTo(p) | PathElement::LineTo(p) => vec![p],
-                PathElement::QuadTo(c, p) | PathElement::ConicTo(c, p, _) => vec![c, p],
-                PathElement::CubicTo(c1, c2, p) => vec![c1, c2, p],
-                PathElement::Close => vec![],
-            }));
-        let first = points.next()?;
-        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-        for p in points {
-            (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+        // Point by point, nothing allocated: canvas asks for this on every
+        // `fill()` and `stroke()`.
+        let mut include = |p: PointF| {
+            corners = Some(match corners {
+                None => (p, p),
+                Some((min, max)) => (
+                    PointF::new(min.x.min(p.x), min.y.min(p.y)),
+                    PointF::new(max.x.max(p.x), max.y.max(p.y)),
+                ),
+            });
+        };
+        for element in &self.elements {
+            match *element {
+                PathElement::MoveTo(p) | PathElement::LineTo(p) => include(p),
+                PathElement::QuadTo(c, p) | PathElement::ConicTo(c, p, _) => {
+                    include(c);
+                    include(p);
+                }
+                PathElement::CubicTo(c1, c2, p) => {
+                    include(c1);
+                    include(c2);
+                    include(p);
+                }
+                PathElement::Close => {}
+            }
         }
-        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+        corners.map(|(min, max)| RectF::new(min.x, min.y, max.x - min.x, max.y - min.y))
     }
 
     /// The bounding box of the curves themselves (`SkPath::computeTight

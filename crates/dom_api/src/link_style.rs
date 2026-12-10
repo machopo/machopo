@@ -9,7 +9,7 @@
 
 use dom::{Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentSheet};
 
-use crate::{FrameId, FrameLayout, LoadSink};
+use crate::{DevToolsFrameToken, FrameId, FrameLayout, LoadSink};
 
 /// A `<link>` whose sheet is to be asked for: its `href`, its CORS
 /// settings (none: no CORS), whether it blocks nothing (an alternate one,
@@ -41,7 +41,7 @@ pub fn send_sheet_fetches(
     mut layout: Option<&mut dyn FrameLayout>,
     sink: &mut dyn LoadSink,
     frame: FrameId,
-    token: Option<String>,
+    token: Option<DevToolsFrameToken>,
     document: &NodeRoot,
 ) {
     let links = dom.read(|cx| {
@@ -117,7 +117,9 @@ pub fn send_sheet_fetches(
         let (mut origin, request_origin) = crate::engine::load_origin(
             dom,
             document_id,
-            token.clone(),
+            // Formatted only here, for a sheet sent: this runs after every
+            // task for every frame, and mostly sends nothing.
+            token.map(|token| token.to_string()),
             Some(document),
             &dom::LoadInitiator::Element(link.id),
         );

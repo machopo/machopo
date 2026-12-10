@@ -900,13 +900,12 @@ impl<E: FrameEngine> Frames<E> {
         else {
             return;
         };
-        let documents: Vec<(FrameId, Option<String>, NodeRoot)> = self
+        let documents: Vec<(FrameId, Option<DevToolsFrameToken>, NodeRoot)> = self
             .iter_in(dom, root)
             .map(|frame| {
                 (
                     frame.id,
-                    self.devtools_token(dom, frame.id)
-                        .map(|token| token.to_string()),
+                    self.devtools_token(dom, frame.id),
                     frame.document.clone(),
                 )
             })

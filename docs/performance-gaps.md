@@ -48,7 +48,7 @@ machopo 和 Chrome 的時間差在哪一種工作、哪幾個函式，以及可�
 - **JS 幾乎持平**（1.03 倍）：照有 PGO 的時間換算看到的 +60 ms 是換算造成的。
 - **paint 比它少三成**（34.7 對 50.5；2026-12-08 是 47.0 對 48.0）：只記錄看得到的範圍之後，記錄 display item、分 layer 和區域都變少（「paint 照階段分」）。還比它多的只剩小的 TodoMVC suite，各 1 ms 以內（TodoMVC-Preact-Complex-DOM +0.9、TodoMVC-Svelte-Complex-DOM +0.7、TodoMVC-Lit-Complex-DOM +0.4）。Chromium 這一類裡有 6.6 ms 是 Skia 替文字量 glyph 的範圍和寬度（`ShapeResultView::ComputeInkBounds` 和 HarfBuzz 要的 advance 呼叫的），machopo 對應的工作算在文字和 box layout；照做的事分，paint 是 34.7 對 43.9。
 - **canvas 不是差距**：Chromium headless 在 Linux 上的 canvas 2D 在 main thread 上 raster，machopo 的在另一條 thread 上。扣掉 canvas，合計是 700.3 對 784.0 ms。
-- 分不到類的（other）machopo 22、Chromium 80 ms。machopo 的裡面最多的是 `gfx::Path::bounds`（4.5）、`gfx::Path::arc_to`（1.5）、`update_style_and_layout_inner`（1.1）、`gfx::Transform::then`（1.0）、把 frame 的 DevTools token 寫成十六進位的字串（`fmt_hex_token`，1.0）、`PaintArtifactCompositor::update`（1.0）：`Path` 的是 canvas 的 `fill` 和 `stroke` 呼叫的；token 的是每次跑完 DOM 的 task 找要抓的樣式表時，先替每個 frame 把 token 寫成字串（`Frames::send_sheet_fetches`），沒有要抓的也寫；其餘是 paint 呼叫的幾何運算。
+- 分不到類的（other）machopo 22、Chromium 80 ms。machopo 的裡面最多的是 `gfx::Path::bounds`（4.5）、`gfx::Path::arc_to`（1.5）、`update_style_and_layout_inner`（1.1）、`gfx::Transform::then`（1.0）、把 frame 的 DevTools token 寫成十六進位的字串（`fmt_hex_token`，1.0）、`PaintArtifactCompositor::update`（1.0）：`Path` 的是 canvas 的 `fill` 和 `stroke` 呼叫的；token 的是每次跑完 DOM 的 task 找要抓的樣式表時，先替每個 frame 把 token 寫成字串（`Frames::send_sheet_fetches`），沒有要抓的也寫；其餘是 paint 呼叫的幾何運算。取樣之後這兩項都改了（Speedometer 沒有重量）：`Path::bounds` 不再替每個元素配置一個陣列，一個點一個點算（單獨量，六個元素的路徑快 8.6 倍，1001 個的快 5.4 倍；Chromium 的取樣裡同一件事在那兩個 suite 合計 0.1 ms）；token 真的送出樣式表時才寫成字串。
 
 **照有 PGO 的 Chrome for Testing 的時間換算**（Chromium 各類的比例乘上 Chrome for Testing 的時間；偏向哪一邊見「量法」：JS 高估，Blink 的 C++ 那幾類低估）：
 
