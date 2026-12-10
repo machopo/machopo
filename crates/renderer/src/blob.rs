@@ -11,7 +11,7 @@ use dom::{
     BlobBacking, BlobData, BodyData, BodyPart, FileInfo, MAX_REMOTE_BLOB_BYTE_LENGTH,
     MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
 };
-use dom_api::{BlobReadEvent, BlobReadSink};
+use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::blob::{
     BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobDataWire, BlobHostRequest, BlobPartWire,
@@ -482,14 +482,58 @@ pub(crate) enum BlobDispatch {
     },
 }
 
+/// Terminal outcome received in `ReadStarted` before a pull-driven caller
+/// submits its first `pull_read`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingStreamOutcome {
+    Eof,
+    Error,
+}
+
+impl PendingStreamOutcome {
+    const fn into_event(self) -> BlobReadEvent {
+        match self {
+            Self::Eof => BlobReadEvent::Eof,
+            Self::Error => BlobReadEvent::Error,
+        }
+    }
+
+    const fn into_pull_result(self) -> BlobPullResult {
+        match self {
+            Self::Eof => BlobPullResult::Eof,
+            Self::Error => BlobPullResult::Error,
+        }
+    }
+}
+
+fn pull_result_to_event(result: BlobPullResult) -> Option<BlobReadEvent> {
+    match result {
+        BlobPullResult::Chunk(bytes) => Some(BlobReadEvent::Chunk(bytes)),
+        BlobPullResult::Eof => Some(BlobReadEvent::Eof),
+        BlobPullResult::Error => Some(BlobReadEvent::Error),
+        BlobPullResult::Pending => None,
+    }
+}
+
+enum ActiveReadMode {
+    Buffered {
+        report_progress: bool,
+        buf: Vec<u8>,
+    },
+    Streaming {
+        read_so_far: u64,
+        pending_max: Option<usize>,
+        early_outcome: Option<PendingStreamOutcome>,
+    },
+}
+
 struct ActiveRead {
     /// Pins the capability grant until the stream terminates or is cancelled.
     _handle: RemoteBlob,
     ipc_request_id: u64,
     expected_len: u64,
-    report_progress: bool,
     consumer: Option<Consumer>,
-    buf: Vec<u8>,
+    mode: ActiveReadMode,
 }
 
 /// Single-threaded owner of in-flight remote blob reads on `CrRendererMain` or
@@ -545,13 +589,39 @@ impl BlobReaderManager {
                     drop(pipe);
                     return BlobDispatch::None;
                 };
-                let (expected_len, wake) = match mgr.active.get(&read_id) {
-                    Some(entry) => (entry.expected_len, Arc::clone(&mgr.wake)),
+                let (expected_len, stream_pending, wake) = match mgr.active.get(&read_id) {
+                    Some(entry) => {
+                        let stream_pending = match &entry.mode {
+                            ActiveReadMode::Buffered { .. } => None,
+                            ActiveReadMode::Streaming { pending_max, .. } => Some(*pending_max),
+                        };
+                        (entry.expected_len, stream_pending, Arc::clone(&mgr.wake))
+                    }
                     None => {
                         drop(pipe);
                         return BlobDispatch::None;
                     }
                 };
+                if let Some(pending_max) = stream_pending {
+                    let (Ok(actual_len), Some(mut consumer)) = (result, pipe) else {
+                        return mgr.finish_early_stream(read_id, PendingStreamOutcome::Error);
+                    };
+                    if actual_len != expected_len {
+                        drop(consumer);
+                        return mgr.finish_early_stream(read_id, PendingStreamOutcome::Error);
+                    }
+                    if expected_len == 0 {
+                        drop(consumer);
+                        return mgr.finish_early_stream(read_id, PendingStreamOutcome::Eof);
+                    }
+                    consumer.watch(move || wake(read_id));
+                    if let Some(entry) = mgr.active.get_mut(&read_id) {
+                        entry.consumer = Some(consumer);
+                    }
+                    return pending_max
+                        .and_then(|max| pull_result_to_event(mgr.poll_stream_locked(read_id, max)))
+                        .map_or(BlobDispatch::None, |ev| BlobDispatch::Read(read_id, ev));
+                }
                 let (Ok(actual_len), Some(mut consumer)) = (result, pipe) else {
                     mgr.active.remove(&read_id);
                     return BlobDispatch::Read(read_id, BlobReadEvent::Error);
@@ -592,7 +662,92 @@ impl BlobReaderManager {
         this.borrow_mut().drain_locked(read_id)
     }
 
+    fn finish_early_stream(&mut self, read_id: u64, outcome: PendingStreamOutcome) -> BlobDispatch {
+        let dispatch_now = match self.active.get_mut(&read_id) {
+            Some(ActiveRead {
+                mode:
+                    ActiveReadMode::Streaming {
+                        pending_max,
+                        early_outcome,
+                        ..
+                    },
+                ..
+            }) => {
+                if pending_max.is_some() {
+                    true
+                } else {
+                    *early_outcome = Some(outcome);
+                    false
+                }
+            }
+            _ => return BlobDispatch::None,
+        };
+        if dispatch_now {
+            self.active.remove(&read_id);
+            BlobDispatch::Read(read_id, outcome.into_event())
+        } else {
+            BlobDispatch::None
+        }
+    }
+
+    fn poll_stream_locked(&mut self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+        let outcome = {
+            let Some(entry) = self.active.get_mut(&read_id) else {
+                return BlobPullResult::Error;
+            };
+            let ActiveReadMode::Streaming {
+                read_so_far,
+                pending_max,
+                ..
+            } = &mut entry.mode
+            else {
+                return BlobPullResult::Error;
+            };
+            let Some(consumer) = entry.consumer.as_mut() else {
+                *pending_max = Some(max_bytes);
+                return BlobPullResult::Pending;
+            };
+            match consumer.read(max_bytes) {
+                Read::Data(chunk) => {
+                    let next = u64::try_from(chunk.len())
+                        .ok()
+                        .and_then(|len| read_so_far.checked_add(len))
+                        .filter(|&sum| sum <= entry.expected_len);
+                    match next {
+                        Some(sum) => {
+                            *read_so_far = sum;
+                            *pending_max = None;
+                            BlobPullResult::Chunk(Vec::from(chunk))
+                        }
+                        None => BlobPullResult::Error,
+                    }
+                }
+                Read::Done => {
+                    if *read_so_far == entry.expected_len {
+                        BlobPullResult::Eof
+                    } else {
+                        BlobPullResult::Error
+                    }
+                }
+                Read::Empty => {
+                    *pending_max = Some(max_bytes);
+                    BlobPullResult::Pending
+                }
+            }
+        };
+        if matches!(outcome, BlobPullResult::Eof | BlobPullResult::Error) {
+            self.active.remove(&read_id);
+        }
+        outcome
+    }
+
     fn drain_locked(&mut self, read_id: u64) -> Option<BlobReadEvent> {
+        if let ActiveReadMode::Streaming { pending_max, .. } = &self.active.get(&read_id)?.mode {
+            // Leave unread bytes in the pipe until the downstream stream asks
+            // for them so the pipe capacity exerts backpressure end to end.
+            let max_bytes = (*pending_max)?;
+            return pull_result_to_event(self.poll_stream_locked(read_id, max_bytes));
+        }
         let mut progressed = false;
         let outcome = {
             let entry = self.active.get_mut(&read_id)?;
@@ -603,27 +758,34 @@ impl BlobReaderManager {
                     return Some(BlobReadEvent::Error);
                 }
             };
+            let ActiveReadMode::Buffered {
+                report_progress,
+                buf,
+            } = &mut entry.mode
+            else {
+                return None;
+            };
             let consumer = entry.consumer.as_mut()?;
             let mut result: Option<Result<(), ()>> = None;
             let mut hit_budget = true;
             for _ in 0..MAX_CHUNKS_PER_DRAIN {
                 match consumer.read(BLOB_READ_CHUNK_BYTES) {
                     Read::Data(chunk) => {
-                        let Some(next_len) = entry.buf.len().checked_add(chunk.len()) else {
+                        let Some(next_len) = buf.len().checked_add(chunk.len()) else {
                             result = Some(Err(()));
                             hit_budget = false;
                             break;
                         };
-                        if next_len > expected || entry.buf.try_reserve(chunk.len()).is_err() {
+                        if next_len > expected || buf.try_reserve(chunk.len()).is_err() {
                             result = Some(Err(()));
                             hit_budget = false;
                             break;
                         }
-                        entry.buf.extend_from_slice(&chunk);
+                        buf.extend_from_slice(&chunk);
                         progressed = true;
                     }
                     Read::Done => {
-                        result = Some(if entry.buf.len() == expected {
+                        result = Some(if buf.len() == expected {
                             Ok(())
                         } else {
                             Err(())
@@ -640,15 +802,18 @@ impl BlobReaderManager {
             (
                 result,
                 hit_budget,
-                entry.report_progress,
-                u64::try_from(entry.buf.len()).unwrap_or(u64::MAX),
+                *report_progress,
+                u64::try_from(buf.len()).unwrap_or(u64::MAX),
                 entry.expected_len,
             )
         };
         match outcome {
             (Some(Ok(())), _, _, _, _) => {
                 let entry = self.active.remove(&read_id)?;
-                Some(BlobReadEvent::Complete(entry.buf))
+                match entry.mode {
+                    ActiveReadMode::Buffered { buf, .. } => Some(BlobReadEvent::Complete(buf)),
+                    ActiveReadMode::Streaming { .. } => None,
+                }
             }
             (Some(Err(())), _, _, _, _) => {
                 self.active.remove(&read_id);
@@ -682,11 +847,68 @@ impl BlobReaderManager {
                 _handle: handle,
                 ipc_request_id,
                 expected_len: len,
-                report_progress,
                 consumer: None,
-                buf: Vec::new(),
+                mode: ActiveReadMode::Buffered {
+                    report_progress,
+                    buf: Vec::new(),
+                },
             },
         );
+    }
+
+    fn start_stream_read(&mut self, read_id: u64, handle: RemoteBlob, offset: u64, len: u64) {
+        let ipc_request_id = self
+            .transport
+            .request_read(self.worker, handle.id(), offset, len);
+        self.ipc_to_read.insert(ipc_request_id, read_id);
+        self.active.insert(
+            read_id,
+            ActiveRead {
+                _handle: handle,
+                ipc_request_id,
+                expected_len: len,
+                consumer: None,
+                mode: ActiveReadMode::Streaming {
+                    read_so_far: 0,
+                    pending_max: None,
+                    early_outcome: None,
+                },
+            },
+        );
+    }
+
+    fn pull_read(&mut self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+        if max_bytes == 0 {
+            self.cancel_read(read_id);
+            return BlobPullResult::Error;
+        }
+        let early = match self.active.get_mut(&read_id) {
+            Some(ActiveRead {
+                consumer,
+                mode:
+                    ActiveReadMode::Streaming {
+                        pending_max,
+                        early_outcome,
+                        ..
+                    },
+                ..
+            }) => {
+                if let Some(outcome) = *early_outcome {
+                    Some(outcome)
+                } else if consumer.is_none() {
+                    *pending_max = Some(max_bytes);
+                    return BlobPullResult::Pending;
+                } else {
+                    None
+                }
+            }
+            _ => return BlobPullResult::Error,
+        };
+        if let Some(outcome) = early {
+            self.active.remove(&read_id);
+            return outcome.into_pull_result();
+        }
+        self.poll_stream_locked(read_id, max_bytes)
     }
 
     fn cancel_read(&mut self, read_id: u64) {
@@ -711,6 +933,16 @@ impl BlobReadSink for RendererBlobReadSink {
         self.0
             .borrow_mut()
             .start_read(read_id, handle, offset, len, report_progress);
+    }
+
+    fn start_stream_read(&self, read_id: u64, handle: RemoteBlob, offset: u64, len: u64) {
+        self.0
+            .borrow_mut()
+            .start_stream_read(read_id, handle, offset, len);
+    }
+
+    fn pull_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+        self.0.borrow_mut().pull_read(read_id, max_bytes)
     }
 
     fn cancel_read(&self, read_id: u64) {
@@ -878,6 +1110,327 @@ mod tests {
             producer2.try_write(bytes::Bytes::from_static(b"x")),
             Err(ipc::data_pipe::TryWriteError::Closed)
         );
+    }
+
+    fn decode_read_request(msg: RendererHostMsg) -> (u64, Option<WorkerToken>, u64, u64) {
+        match msg {
+            RendererHostMsg::Blob(BlobHostRequest::Read {
+                request_id,
+                worker,
+                offset,
+                len,
+                ..
+            }) => (request_id, worker, offset, len),
+            other => panic!("expected BlobHostRequest::Read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_read_applies_backpressure_and_serves_sync_then_async() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let woken_cb = Arc::clone(&woken);
+        let worker = Some(WorkerToken::Dedicated(DedicatedWorkerToken([7; 16])));
+        let mgr = BlobReaderManager::new(
+            Arc::clone(&transport),
+            worker,
+            Arc::new(move |id| woken_cb.lock().unwrap().push(id)),
+        );
+        let sink = BlobReaderManager::sink(&mgr);
+        let blob = transport.adopt_host_blob(WireBlobId::Host(9), 10, String::new());
+        let BlobBacking::Remote { handle, .. } = blob.backing() else {
+            panic!("expected remote");
+        };
+
+        sink.start_stream_read(10, handle.clone(), 3, 5);
+        let (ipc_id, got_worker, offset, len) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!((got_worker, offset, len), (worker, 3, 5));
+
+        let (mut producer, consumer) = ipc::data_pipe::create(5);
+        producer
+            .try_write(bytes::Bytes::from_static(b"hello"))
+            .unwrap();
+        // Without a pending pull, `ReadStarted` and `drain` leave the pipe full.
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(5),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(BlobReaderManager::drain(&mgr, 10), None);
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"!")),
+            Err(ipc::data_pipe::TryWriteError::Full)
+        );
+
+        // Pulling drains synchronously up to `max_bytes`, keeping excess buffered.
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Chunk(b"he".to_vec()));
+        assert_eq!(BlobReaderManager::drain(&mgr, 10), None);
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Chunk(b"ll".to_vec()));
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Chunk(b"o".to_vec()));
+
+        // Hitting an empty pipe returns `Pending` and re-arms `Consumer::watch`.
+        woken.lock().unwrap().clear();
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Pending);
+        assert!(woken.lock().unwrap().is_empty());
+        drop(producer);
+        assert_eq!(woken.lock().unwrap().as_slice(), &[10]);
+        assert_eq!(BlobReaderManager::drain(&mgr, 10), Some(BlobReadEvent::Eof));
+        // Terminal read removes the entry cleanly.
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Error);
+
+        // Pulling before `ReadStarted` parks `pending_max` until the pipe arrives,
+        // then yields asynchronously across subsequent `watch` wakeups.
+        sink.start_stream_read(11, handle.clone(), 0, 5);
+        let (ipc_id2, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(11, 2), BlobPullResult::Pending);
+        let (mut producer2, consumer2) = ipc::data_pipe::create(8);
+        producer2
+            .try_write(bytes::Bytes::from_static(b"abc"))
+            .unwrap();
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id2,
+                    result: Ok(5),
+                    pipe: Some(consumer2),
+                },
+            ),
+            BlobDispatch::Read(11, BlobReadEvent::Chunk(chunk)) if chunk == b"ab"
+        ));
+        // Redundant wakeup posted while already readable must not consume unread bytes.
+        assert_eq!(BlobReaderManager::drain(&mgr, 11), None);
+        assert_eq!(sink.pull_read(11, 4), BlobPullResult::Chunk(b"c".to_vec()));
+
+        woken.lock().unwrap().clear();
+        assert_eq!(sink.pull_read(11, 4), BlobPullResult::Pending);
+        producer2
+            .try_write(bytes::Bytes::from_static(b"de"))
+            .unwrap();
+        assert_eq!(woken.lock().unwrap().as_slice(), &[11]);
+        assert_eq!(
+            BlobReaderManager::drain(&mgr, 11),
+            Some(BlobReadEvent::Chunk(b"de".to_vec()))
+        );
+        assert_eq!(sink.pull_read(11, 4), BlobPullResult::Pending);
+        drop(producer2);
+        assert_eq!(BlobReaderManager::drain(&mgr, 11), Some(BlobReadEvent::Eof));
+    }
+
+    #[test]
+    fn streaming_read_validates_lengths_early_outcomes_and_cancel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let mgr = BlobReaderManager::new(Arc::clone(&transport), None, Arc::new(|_| {}));
+        let sink = BlobReaderManager::sink(&mgr);
+        let blob = transport.adopt_host_blob(WireBlobId::Host(12), 10, String::new());
+        let BlobBacking::Remote { handle, .. } = blob.backing() else {
+            panic!("expected remote");
+        };
+
+        // Zero-length stream: deferred until first pull when no pull is pending.
+        sink.start_stream_read(1, handle.clone(), 0, 0);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        let (_, consumer) = ipc::data_pipe::create(8);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(0),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(sink.pull_read(1, 4), BlobPullResult::Eof);
+
+        // Zero-length stream: dispatched immediately when pull is already pending.
+        sink.start_stream_read(2, handle.clone(), 0, 0);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(2, 4), BlobPullResult::Pending);
+        let (_, consumer) = ipc::data_pipe::create(8);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(0),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::Read(2, BlobReadEvent::Eof)
+        ));
+
+        // Open failure before pull is deferred; with pending pull is dispatched immediately.
+        sink.start_stream_read(3, handle.clone(), 0, 4);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Err(BlobError::NotReadable),
+                    pipe: None,
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(sink.pull_read(3, 4), BlobPullResult::Error);
+
+        sink.start_stream_read(4, handle.clone(), 0, 4);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(4, 4), BlobPullResult::Pending);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Err(BlobError::NotReadable),
+                    pipe: None,
+                },
+            ),
+            BlobDispatch::Read(4, BlobReadEvent::Error)
+        ));
+
+        // Header length mismatch closes the incoming pipe and reports Error.
+        sink.start_stream_read(5, handle.clone(), 0, 4);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(5, 4), BlobPullResult::Pending);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(5),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::Read(5, BlobReadEvent::Error)
+        ));
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"x")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
+
+        // Truncated pipe fails with Error instead of Eof.
+        sink.start_stream_read(6, handle.clone(), 0, 4);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        producer
+            .try_write(bytes::Bytes::from_static(b"abc"))
+            .unwrap();
+        drop(producer);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(4),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(sink.pull_read(6, 4), BlobPullResult::Chunk(b"abc".to_vec()));
+        assert_eq!(sink.pull_read(6, 4), BlobPullResult::Error);
+
+        // Trailing byte beyond `expected_len` fails with Error and drops consumer.
+        sink.start_stream_read(7, handle.clone(), 0, 3);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        producer
+            .try_write(bytes::Bytes::from_static(b"abcd"))
+            .unwrap();
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(3),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(sink.pull_read(7, 4), BlobPullResult::Error);
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"x")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
+
+        // `max_bytes == 0` fails and closes an active stream cleanly.
+        sink.start_stream_read(8, handle.clone(), 0, 3);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(3),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(sink.pull_read(8, 0), BlobPullResult::Error);
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"x")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
+
+        // Mid-stream `cancel_read` drops the consumer and silences late `drain`.
+        sink.start_stream_read(9, handle.clone(), 0, 3);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(9, 2), BlobPullResult::Pending);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(3),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        sink.cancel_read(9);
+        assert_eq!(
+            producer.try_write(bytes::Bytes::from_static(b"x")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
+        assert_eq!(BlobReaderManager::drain(&mgr, 9), None);
+
+        // `pull_read` on a buffered read returns Error without aborting it.
+        sink.start_read(10, handle.clone(), 0, 2, false);
+        let (ipc_id, _, _, _) = decode_read_request(rx.try_recv().unwrap().msg);
+        assert_eq!(sink.pull_read(10, 2), BlobPullResult::Error);
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        producer
+            .try_write(bytes::Bytes::from_static(b"ok"))
+            .unwrap();
+        drop(producer);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(2),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::Read(10, BlobReadEvent::Complete(buf)) if buf == b"ok"
+        ));
     }
 
     #[test]

@@ -13,12 +13,29 @@ use crate::interfaces::BlobPropertyBag;
 use crate::typed::{BlobPart, OpFront, PromiseOf, ScriptHost};
 use crate::{ApiCx, ApiError, DomStr};
 
-/// Asynchronous progress or terminal outcome emitted by the renderer's
+/// Synchronous result of polling the next slice of a pull-driven remote
+/// [`dom::Blob`] stream via [`BlobReadSink::pull_read`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlobPullResult {
+    /// Non-empty slice immediately drained from the pipe (`1..=max_bytes`).
+    Chunk(Vec<u8>),
+    /// Pipe closed cleanly after delivering strictly `expected_len` bytes.
+    Eof,
+    /// Opening or reading failed, or the byte count did not match expectations.
+    Error,
+    /// Pipe is not ready yet; the outcome will arrive asynchronously via
+    /// [`BlobReadEvent`].
+    Pending,
+}
+
+/// Asynchronous progress, chunk, or terminal outcome emitted by the renderer's
 /// `ipc::data_pipe` reader for an active remote [`dom::Blob`] stream.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BlobReadEvent {
     Progress { loaded: u64, total: u64 },
     Complete(Vec<u8>),
+    Chunk(Vec<u8>),
+    Eof,
     Error,
 }
 
@@ -36,6 +53,17 @@ pub trait BlobReadSink {
         len: u64,
         report_progress: bool,
     );
+
+    /// Opens a pull-driven read of `offset..offset + len` of `handle` without
+    /// buffering the full payload; bytes are consumed solely in response to
+    /// [`Self::pull_read`].
+    fn start_stream_read(&self, read_id: u64, handle: dom::RemoteBlob, offset: u64, len: u64);
+
+    /// Pulls up to `max_bytes` from an active pull-driven stream opened with
+    /// [`Self::start_stream_read`]. Returns immediately when buffered data or a
+    /// terminal state is already available, or [`BlobPullResult::Pending`] once
+    /// armed to deliver the outcome asynchronously via `blob_read_event`.
+    fn pull_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult;
 
     /// Cancels an active read immediately, closing its `ipc::data_pipe` consumer.
     fn cancel_read(&self, read_id: u64);

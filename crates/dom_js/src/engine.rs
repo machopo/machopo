@@ -2231,6 +2231,9 @@ impl ScriptEngine for V8Engine {
             dom_api::BlobReadEvent::Complete(bytes) => {
                 self.finish_blob_read(read_id, Some(bytes), &frames);
             }
+            dom_api::BlobReadEvent::Chunk(_) | dom_api::BlobReadEvent::Eof => {
+                // Handled once host-backed readable byte streams are wired.
+            }
             dom_api::BlobReadEvent::Error => {
                 self.finish_blob_read(read_id, None, &frames);
             }

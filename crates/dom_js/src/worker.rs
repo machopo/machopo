@@ -532,6 +532,9 @@ impl WorkerEngine for V8WorkerEngine {
                 });
                 self.perform_microtask_checkpoint();
             }
+            dom_api::BlobReadEvent::Chunk(_) | dom_api::BlobReadEvent::Eof => {
+                // Handled once host-backed readable byte streams are wired.
+            }
             dom_api::BlobReadEvent::Error => {
                 let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {
                     return;
