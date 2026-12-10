@@ -1,0 +1,177 @@
+//! Shared cross-process Blob registry data types and limits (Chromium's
+//! `third_party/blink/public/mojom/blob/`).
+//!
+//! Internal browser entries carry monotonic `BlobId`s inside `blob_storage`;
+//! over IPC each renderer references blobs solely through [`WireBlobId`],
+//! separating browser-exported grants ([`WireBlobId::Host`]) from
+//! renderer-minted fire-and-forget composite registrations
+//! ([`WireBlobId::Client`]). Zero is reserved as invalid in both variants.
+
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+        reason = "tests"
+    )
+)]
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::BigBuffer;
+
+/// Maximum number of flattened items allowed in a single registered blob
+/// (guards against exponential `new Blob([b, b])` expansion).
+pub const MAX_BLOB_ITEMS: usize = 4_096;
+
+/// Maximum logical byte length of a single registered blob (`2^53 - 1`,
+/// matching JavaScript's `Number.MAX_SAFE_INTEGER`).
+pub const MAX_BLOB_BYTE_LENGTH: u64 = (1_u64 << 53) - 1;
+
+/// Maximum combined inline `Bytes` payload allowed inside a single
+/// renderer-initiated blob registration request (64 MiB).
+pub const MAX_INLINE_BLOB_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default per-`StoragePartition` budget for in-memory blob items (256 MiB).
+pub const DEFAULT_PARTITION_MEMORY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Default maximum number of concurrent streaming blob reads per renderer.
+pub const MAX_CONCURRENT_READS_PER_RENDERER: usize = 64;
+
+/// Default capacity of each `ipc::data_pipe` carrying a streaming blob read
+/// (512 KiB).
+pub const BLOB_PIPE_CAPACITY_BYTES: usize = 512 * 1024;
+
+/// Default chunk size emitted when streaming blob items over `ipc::data_pipe`
+/// (64 KiB).
+pub const BLOB_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Per-renderer capability identifier referencing an immutable blob entry in
+/// the browser's `BlobStorageContext`.
+///
+/// Separating `Host` and `Client` grants prevents renderer-allocated
+/// fire-and-forget registration IDs from colliding with browser-exported IDs
+/// and stops a renderer from dropping one namespace's grant through the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireBlobId {
+    /// Grant exported by the browser to this renderer.
+    Host(u64),
+    /// Alias minted by this renderer for an asynchronous `RegisterBlob`.
+    Client(u64),
+}
+
+impl WireBlobId {
+    /// Returns `true` when the underlying numeric identifier is non-zero
+    /// (`0` is reserved as invalid in both namespaces).
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::Host(id) | Self::Client(id) => id != 0,
+        }
+    }
+}
+
+/// One element supplied by a renderer when composing a new blob asynchronously.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobPartWire {
+    /// Fresh inline bytes uploaded with the registration message.
+    Data(BigBuffer),
+    /// Slice of an existing blob already granted to the calling renderer.
+    Blob {
+        id: WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+}
+
+/// Sums the inline byte lengths across `parts`, returning `None` if the sum
+/// overflows `usize` or exceeds `limit`.
+pub fn inline_bytes_total(parts: &[BlobPartWire], limit: usize) -> Option<usize> {
+    let mut total: usize = 0;
+    for part in parts {
+        if let BlobPartWire::Data(bytes) = part {
+            total = total.checked_add(bytes.len())?;
+            if total > limit {
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Operational (non-protocol-violation) error recorded on a broken blob entry
+/// or returned when starting a streaming read (analogous to Chromium's
+/// `BlobStatus` failure states).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobError {
+    /// Requested `offset..offset + len` falls outside the blob's logical size.
+    OutOfRange,
+    /// In-memory blob byte budget for the `StoragePartition` was exceeded.
+    OutOfMemory,
+    /// Flattening composite blob parts exceeded the item-count limit.
+    TooManyItems,
+    /// Logical byte length exceeded [`MAX_BLOB_BYTE_LENGTH`].
+    SizeOverflow,
+    /// Backing data could not be read or ended shorter than expected.
+    NotReadable,
+    /// Calling renderer reached its concurrent streaming read limit.
+    TooManyConcurrentReads,
+    /// `BlobStorageContext` is closing and no longer serves reads.
+    ShuttingDown,
+}
+
+impl fmt::Display for BlobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange => f.write_str("blob read range is out of bounds"),
+            Self::OutOfMemory => f.write_str("blob memory budget exceeded"),
+            Self::TooManyItems => f.write_str("blob contains too many composite items"),
+            Self::SizeOverflow => f.write_str("blob length exceeds maximum safe size"),
+            Self::NotReadable => f.write_str("blob data could not be read"),
+            Self::TooManyConcurrentReads => f.write_str("too many concurrent blob reads"),
+            Self::ShuttingDown => f.write_str("blob storage is shutting down"),
+        }
+    }
+}
+
+impl std::error::Error for BlobError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_blob_id_rejects_zero() {
+        assert!(!WireBlobId::Host(0).is_valid());
+        assert!(!WireBlobId::Client(0).is_valid());
+        assert!(WireBlobId::Host(1).is_valid());
+        assert!(WireBlobId::Client(1).is_valid());
+        assert_ne!(WireBlobId::Host(1), WireBlobId::Client(1));
+    }
+
+    #[test]
+    fn inline_bytes_total_ignores_blob_refs_and_enforces_limit() {
+        let parts = vec![
+            BlobPartWire::Data(BigBuffer::from(vec![1_u8; 4])),
+            BlobPartWire::Blob {
+                id: WireBlobId::Host(7),
+                offset: 0,
+                len: 1024,
+            },
+            BlobPartWire::Data(BigBuffer::from(vec![2_u8; 6])),
+        ];
+        assert_eq!(inline_bytes_total(&parts, 10), Some(10));
+        assert_eq!(inline_bytes_total(&parts, 9), None);
+    }
+}

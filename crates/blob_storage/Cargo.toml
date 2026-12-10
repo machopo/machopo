@@ -1,0 +1,21 @@
+[package]
+name = "blob_storage"
+description = "Browser-side immutable Blob registry, per-renderer capability refcounting, and streaming range reader (Chromium's storage/browser/blob)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+ipc.workspace = true
+protocol.workspace = true
+tokio.workspace = true

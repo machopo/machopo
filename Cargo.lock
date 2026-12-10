@@ -318,6 +318,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blob_storage"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "ipc",
+ "protocol",
+ "tokio",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

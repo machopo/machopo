@@ -276,7 +276,7 @@ RENDERER_SIDE = {
 # What they must not depend on: the browser's side.
 # `ui` too: the renderer draws its own way (Blink), not with the browser's UI
 # framework.
-BROWSER_SIDE = {"browser", "indexed_db", "net", "viz", "viz_platform", "shell", "ui"}
+BROWSER_SIDE = {"blob_storage", "browser", "indexed_db", "net", "viz", "viz_platform", "shell", "ui"}
 # What their code must not name: Viz's whole queue (the renderer gets a
 # `CompositorFrameSinkSender`, bound to its sink), and Viz's context lost
 # observers (the browser tells the renderer, with `CompositorMsg::ContextLost`).

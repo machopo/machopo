@@ -1,7 +1,7 @@
 # RFC 0185：`BlobRegistry`（Browser 側跨行程 Blob 儲存與串流讀取底座）
 
 - 開始日期：2026-12-10
-- 狀態：🚧 已排程：2026-12-10
+- 狀態：🚧 進行中（第 1 段，branch `0185`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -44,15 +44,20 @@
 
 ## 詳細設計
 
-### 1. 第 1 段：`protocol::blob` 與 `blob_storage` 核心
+### 1. 第 1 段：`protocol::blob` 與 `blob_storage` 核心（決定 `1-1A`、`1-2A`、`1-3A'`）
 
-- 細部決定（`BlobId`／client alias 命名空間與重複收到同 ID 的計數對齊、`BlobReader` 窄介面形狀與背景讀取執行緒 chunk 大小、超額資源配額之 `Broken` 錯誤型別）於第 1 段開工前逐條確認後補實於此。
-- 核心不變量：
-  - `BlobStorageContext` 以 `Arc<Mutex<State>>` 管理 `entries: HashMap<BlobId, BlobEntry>`、`renderer_index: HashMap<RendererId, HashSet<BlobId>>` 與全 partition 記憶體型 `total_memory_bytes: u64`。
-  - 每個 `BlobEntry` 存 `state: Ready { items: Arc<[BlobItem]>, total_len: u64, memory_bytes: u64 } | Broken(BlobError)`、`internal_refs: u64` 與 `renderer_refs: HashMap<RendererId, u64>`。
-  - `BlobLease` 為 Browser 內部 RAII handle（`Clone` 增加 `internal_refs`，`Drop` 遞減並於雙重歸零時移除 entry、扣回 `total_memory_bytes` 並 drop `items` 內持有的外部檔 lease）。
-  - 註冊含既有 `BlobId` 切片的 composite blob 時，先核對該 `RendererId` 對每個來源 `BlobId` 的持有權，若任一來源無權則回傳越權錯誤（供 `browser` 判 `BadMessage`）；若任一來源為 `Broken` 或展平後超過 `MAX_BLOB_ITEMS = 4_096`、`total_len > MAX_SAFE_INTEGER`（`2^53 - 1`）或新增 `Bytes` 超過 `256 MiB` 分區配額，則建立 `Broken` entry（佔 0 bytes）。
-  - `read_range(lease, offset, len)` 驗證 `offset..offset+len` 未超出 `total_len`（越界立即回錯；`Broken` 或空長度直接對應回報），建立 `ipc::data_pipe::create(...)` 並將任務送往背景 I/O 執行緒依序寫出 `Bytes` 或透過 `std::fs::File` 讀取 `File` slice（若開啟失敗、遇 `expected_file_size` 不符或提前 EOF 則以明確錯誤訊號中止管線，避免收端誤將截斷資料當成完整 `Done`）。
+- **Wire 型別與 `WireBlobId` 命名空間（`1-1A`）**：於 `protocol::blob` 定義常數（`MAX_BLOB_ITEMS = 4_096`、`MAX_BLOB_BYTE_LENGTH = 2^53 - 1`、`MAX_INLINE_BLOB_UPLOAD_BYTES = 64 MiB`、`DEFAULT_PARTITION_MEMORY_BUDGET_BYTES = 256 MiB`、`MAX_CONCURRENT_READS_PER_RENDERER = 64`、`BLOB_PIPE_CAPACITY_BYTES = 512 KiB`、`BLOB_READ_CHUNK_BYTES = 64 KiB`）、`WireBlobId::{Host(u64), Client(u64)}`（`0` 為無效保留值）、`BlobPartWire::{Data(BigBuffer), Blob { id, offset, len }}`、`BlobError` 與 `inline_bytes_total`。
+- **核心狀態機與 capability 帳本（`0-2A`、`1-1A`）**：
+  - `BlobStorageContext` 以 `Arc<Mutex<State>>` 管理 `entries: HashMap<BlobId, BlobEntry>`、`renderers: HashMap<RendererId, RendererTable>` 與全 partition 記憶體型 `total_memory_bytes: u64`。
+  - 每個 `RendererTable` 分開存放 `host_refs: HashMap<BlobId, u64>`（由 `export_to_renderer` 匯出，僅能以 `WireBlobId::Host` 操作）與 `client_aliases: HashMap<u64, BlobId>`（由 `register_from_renderer` 綁定，每筆各自持有 1 份 ref，僅能以 `WireBlobId::Client` 操作；`DropBlob` 移除後釋放 alias 避免長壽命分頁無界累積），徹底防止同一 `BlobId` 同時以 `Client` 與 `Host` 存在於同 renderer 時互相誤扣。
+  - `BlobEntry` 僅記錄單一 `total_refs: u64`（所有 `BlobLease`、`host_refs` 計數與 `client_aliases` 條目總和）及 `state: Ready { items: Arc<[BlobItem]>, logical_len: u64, memory_bytes: u64 } | Broken { logical_len: u64, error: BlobError }`（`Broken` 仍保留 `logical_len` 以驗證後續切片邊界，佔 0 backing bytes）。
+  - `BlobLease` 為 Browser 內部 RAII handle；所有回收的 `Arc<[BlobItem]>` 一律在釋放 `MutexGuard` **之後**才 `Drop`，避免外部檔 lease 析構造成鎖重入或死鎖。
+  - 註冊含既有 `BlobId` 切片的 composite blob 時，先核對 `client_id != 0`、無活躍重複 `client_id`、inline `Bytes` 總和 `<= 64 MiB`、每個來源 `WireBlobId` 均合法且屬該 `RendererId`，以及 `offset + len <= source.logical_len`（違規回傳 `CapabilityError` 供 `browser` 判 `BadMessage`）；若 `state.closed`、任一來源為 `Broken`、`logical_len > 2^53 - 1`、展平後段數 `> 4_096` 或保守累計之 `Bytes` 超過 `256 MiB` 分區配額，則建立 `Broken` entry（佔 0 bytes，避免殺掉合法觸頂的 renderer）。
+- **串流讀取與共用 runtime 優雅關閉（`1-2A`、`1-3A'`）**：
+  - `net` 不直接依賴 `blob_storage`（第 3 段才於 `net` 定義窄 trait）。`BlobStorageContext::new(runtime: tokio::runtime::Handle)` 採依賴注入（第 2 段接上 `NetworkContext::runtime_handle()`，不新增額外 runtime 或常駐執行緒），內部以 `tokio::sync::Semaphore(4)` 限制同時 `spawn_blocking` 讀檔數，且永不呼叫 `block_on`。
+  - `read_range`／`read_range_for_renderer`（後者另受每 renderer `64` 條併發讀取上限約束）於 `closed`、`Broken` 或越界時直接回 `Err`；合法且 `len == 0` 直接回傳已關閉空 pipe（`expected_len = 0`，不觸碰磁碟、不 spawn task）；`len > 0` 回傳 `BlobReadStream { expected_len, consumer }`（`512 KiB` 容量），`runtime.spawn` 一律在**釋放 `MutexGuard` 後**呼叫以避免對已關閉 runtime spawn 同步 drop future 造成鎖重入死鎖。
+  - 背景 task 依序以 `64 KiB` chunk 零複製切片寫出 `Bytes`，或於 `Semaphore` 保護下以單 chunk `spawn_blocking` 讀取 `File`（開檔驗證 `metadata().len() == expected_file_size`、讀取前檢查 `cancelled: AtomicBool`、於取得下一塊前先釋放 semaphore permit 避免慢速 consumer 佔住讀檔名額、最後一塊返回前再核對一次 `expected_file_size`）。任何開檔失敗、大小不符、I/O 錯誤或提前 EOF 立即中止並 drop `Producer`，收端以 `received == expected_len` 嚴格判別完整成功與 `NotReadable`。
+  - `Arc<ActiveTaskGuard>` 同時持有於外層 async future 與內層 `spawn_blocking` closure；`close()` 設定 `closed = true` 並對所有待登記／進行中 task 置位 `cancelled` 與呼叫 `abort()`，`forget_renderer(r)` 亦同步中止該 renderer 進行中的所有讀取，`closed_by(deadline)` 於 `Condvar` 等待 `active_tasks_live == 0`。
 
 ### 2. 第 2 段：IPC 接線與 `dom::BlobData` `Remote` backing
 
@@ -112,14 +117,13 @@
 3. **`0-2A`（授權、`BlobId` 身份與引用計數模型）**：Browser 配發單調 `BlobId(u64)`，搭配 per-`RendererId` 持有帳本（`HashMap<RendererId, u64>` 與反向索引 `RendererId → HashSet<BlobId>`）嚴格驗證 capability（越權與超額 `DropBlob` 拒絕／`BadMessage`），不綁死 `StorageKey` 以支援跨 origin `postMessage`，Browser 內部持有者統一使用 Rust RAII `BlobLease`，renderer 斷線透過 `forget_renderer` O(N) 回收。不選 UUID ＋ 全域 refcount（崩潰洩漏且易遭過度 `Drop` 攻擊）與綁定 `StorageKey`（違反跨源 `postMessage` 規範）。
 4. **`0-3A`（資料模型、延遲註冊與展平／上限）**：renderer 端 `dom::BlobData` 採 `InMemory`（純本地不發 IPC）與 `Remote { handle, range }`（快取不可變 metadata，本地零 IPC `slice()`）；Browser 端 `BlobEntry` 採不可變扁平 `Arc<[BlobItem]>`（`Bytes` 與預留的 `File { path, offset, len, expected_file_size, lease }`），composite 註冊時立即展平；單 blob 上限 `4_096` 段、邏輯總長上限 `2^53 - 1`、單次 inline 上傳 `64 MiB`、每 `StoragePartition` 記憶體型 `Bytes` 配額 `256 MiB`，暫不做 spill-to-disk。不選巢狀 DAG（易受 billion-laughs 指數膨脹）與立即導入 spill-to-disk（超出本底座範圍）。
 5. **`0-4A`（註冊／讀取協議與消費者接線）**：composite 註冊採非同步 fire-and-forget `RegisterBlob`（資源觸頂記為 `Broken` entry 而不殺 renderer）；`blob.rs`、`file_reader.rs`（含 `abort()` 取消）與 `canvas.rs` 以 `ipc::data_pipe::Consumer` 非同步串流讀取（worker 直送 `post_to_worker`）；`url.rs` 與 `net::BlobUrlRegistry` 直接持有 `BlobLease` 串流回應（支援 `206 Range`）；`body.rs` 與 `form_data.rs`（服務 `request.rs`、`response.rs`、`xhr.rs` 與 `forms.rs`）擴充為結構化片段 `Bytes | RemoteBlob`，上傳由 Browser 直讀，全程零 `ReadBlobSync` 同步 IPC。不選對 `body.rs`／`form_data.rs` 或全部消費者使用 `ReadBlobSync`（阻塞主執行緒、多繞一趟 IPC 並破壞取消與大檔效益）。
+6. **`1-1A`（`WireBlobId` 命名空間與重複匯入計數對齊）**：Browser 內部使用單調 `BlobId(u64)`，IPC 邊界明確區分 `WireBlobId::{Host(u64), Client(u64)}`（`0` 無效），每個 `RendererTable` 分開維護 `host_refs: HashMap<BlobId, u64>` 與 `client_aliases: HashMap<u64, BlobId>`，搭配「1 次匯出／註冊 ＝ +1 refcount ＝ renderer 側 1 個 `Arc<RemoteBlobGuard>` ＝ `Drop` 時恰好送 1 次 `DropBlob`」（對齊 Chromium `pending_receiver`／`scoped_refptr<BlobDataHandle>`）。不選 `1-1B`（`RegisterBlobSync` 阻塞）與 `1-1C`（128-bit UUID 加 renderer 全域 `Weak` table 合併鎖與 ABA 競態）。
+7. **`1-2A`（`ipc::data_pipe` 串流 EOF 與錯誤／截斷區分）**：初始回應回傳 `Result<BlobReadStream { expected_len, consumer }, BlobError>`（`Broken`、越界或 `ShuttingDown` 直接回 `Err` 不開 pipe；`len == 0` 回空 pipe 不觸碰磁碟），背景讀檔遇開檔失敗、`expected_file_size` 不符、I/O 錯誤或提前 EOF 立刻停寫並 drop `Producer`，收端於 `Read::Done` 嚴格比對 `received == expected_len`（不符即視為 `NotReadable`）。不選 `1-2B`（額外 `BlobReadComplete` 控制訊息造成雙通道亂序合流）與 `1-2C`（修改核心 `ipc::data_pipe` frame 原語）。
+8. **`1-3A'`（`net` 依賴邊界與共用 `tokio::runtime::Handle`）**：`net` 不直接依賴 `blob_storage`（第 3 段僅於 `net` 定義窄 trait，由 `browser` 包裝 `BlobLease` 傳入）；`BlobStorageContext::new(runtime: tokio::runtime::Handle)` 採依賴注入（第 2 段由 `StoragePartition` 傳入 `NetworkContext::runtime_handle()`，零新增 runtime 與常駐執行緒），內部以 `Semaphore(4)` 限制併發 `spawn_blocking` 讀檔（每次最多 1 塊 `64 KiB`、`data_pipe` 容量 `512 KiB`、每 renderer 並行上限 `64` 條），`Arc<ActiveTaskGuard>` 同時持於外層 future 與內層 `spawn_blocking` 確保 `close()`／`closed_by(deadline)` 或外部 `Runtime` 先行 drop 時安全釋放且絕不 panic（永不呼叫 `block_on`，`runtime.spawn` 置於 `MutexGuard` 外避免鎖重入）。不選 `1-3A`（每 partition 多建第二個 `current_thread` tokio runtime）、`1-3B`（`net` 直接耦合 `blob_storage`）與 `1-3D`（改動 `ipc::data_pipe` 加 `watch_writable` 並手刻純 `std::thread` 排程器）。
 
 ## 待決定
 
-- **第 1 段開工前**：
-  1. `1-1`：Renderer fire-and-forget 註冊用的 `BlobId` 命名空間／alias 配置與重複匯入同 `BlobId` 時的計數對齊策略。
-  2. `1-2`：`ReadBlob` 透過 `ipc::data_pipe` 串流時，如何明確區分「正常 EOF」與「中途讀檔失敗／`expected_file_size` 不符（截斷）」。
-  3. `1-3`：`net` 讀取 `BlobStorageContext` 的依賴邊界（直接相依 `blob_storage` vs 在 `net` 定義窄 trait `BlobDataSource`）與背景讀取執行緒的 chunk／pipe 容量。
-- **第 2 段開工前**：跨執行緒 `RemoteBlobGuard`（`Window` 與同行程 `DedicatedWorker` 共用）之釋放排程與 `RegisterBlob`／`DropBlob` 順序細節。
+- **第 2 段開工前**：跨執行緒 `RemoteBlobGuard`（`Window` 與同行程 `DedicatedWorker` 共用）之釋放排程、`NetworkContext::runtime_handle()` 啟動同步，與 `RegisterBlob`／`DropBlob` 順序細節。
 - **第 3 段開工前**：`net::ResourceRequest` 與 `protocol::network::PostData` 攜帶 `BodyPart` 時對 `NavigationController` `4 MiB` 重送上限的處理方式，以及測試專用 `Remote` blob 注入點。
 
 ## 之後的可能
