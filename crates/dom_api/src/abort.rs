@@ -83,7 +83,7 @@ pub(crate) fn abort<'gc, O: OpFront>(
 /// DOM's "signal abort" of `signal`, its reason set: it and its dependent
 /// signals aborted, then each one's abort steps, it first: its abort
 /// algorithms, then `abort` (trusted, neither bubbling nor cancelable).
-pub(crate) fn signal_abort<H: ScriptHost>(host: &mut H, signal: &Persistent<EventTargetImpl>) {
+pub fn signal_abort<H: ScriptHost>(host: &mut H, signal: &Persistent<EventTargetImpl>) {
     let aborted: Vec<Persistent<EventTargetImpl>> = host.mutate(|cx| {
         cx.signal_abort(signal.get(cx.gc))
             .into_iter()

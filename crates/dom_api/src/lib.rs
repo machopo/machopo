@@ -68,6 +68,7 @@ pub use custom_elements::{
     process_backup_element_queue, upgradable as check_custom_element_upgradable,
 };
 mod abort;
+pub use abort::signal_abort;
 mod body;
 mod crypto;
 mod dataset;

@@ -5,7 +5,7 @@
 use crate::templates::string as v8_str;
 
 /// Maximum internal field count cached in [`StreamsCache::record_templates`].
-const MAX_RECORD_FIELDS: usize = 16;
+const MAX_RECORD_FIELDS: usize = 32;
 
 /// Exposed interface indices registered lazily onto each JS global object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,10 +16,15 @@ pub(crate) enum InterfaceId {
     ReadableStream = 2,
     ReadableStreamDefaultReader = 3,
     ReadableStreamDefaultController = 4,
+    WritableStream = 5,
+    WritableStreamDefaultWriter = 6,
+    WritableStreamDefaultController = 7,
+    TransformStream = 8,
+    TransformStreamDefaultController = 9,
 }
 
 impl InterfaceId {
-    pub(crate) const COUNT: usize = 5;
+    pub(crate) const COUNT: usize = 10;
 
     pub(crate) const ALL: [(Self, &'static str); Self::COUNT] = [
         (Self::ByteLengthQueuingStrategy, "ByteLengthQueuingStrategy"),
@@ -32,6 +37,20 @@ impl InterfaceId {
         (
             Self::ReadableStreamDefaultController,
             "ReadableStreamDefaultController",
+        ),
+        (Self::WritableStream, "WritableStream"),
+        (
+            Self::WritableStreamDefaultWriter,
+            "WritableStreamDefaultWriter",
+        ),
+        (
+            Self::WritableStreamDefaultController,
+            "WritableStreamDefaultController",
+        ),
+        (Self::TransformStream, "TransformStream"),
+        (
+            Self::TransformStreamDefaultController,
+            "TransformStreamDefaultController",
         ),
     ];
 
@@ -50,6 +69,11 @@ pub(crate) enum Brand {
     ReadableStreamDefaultReader = 4,
     ReadableStreamDefaultController = 5,
     ReadableStreamAsyncIterator = 6,
+    WritableStream = 7,
+    WritableStreamDefaultWriter = 8,
+    WritableStreamDefaultController = 9,
+    TransformStream = 10,
+    TransformStreamDefaultController = 11,
 }
 
 /// Internal field indices on the hidden per-realm registry stored inside
@@ -299,6 +323,17 @@ fn ctor_template<'s>(
         InterfaceId::ReadableStreamDefaultController => {
             super::readable::make_default_controller_template(scope)
         }
+        InterfaceId::WritableStream => super::writable::make_writable_stream_template(scope),
+        InterfaceId::WritableStreamDefaultWriter => {
+            super::writable::make_default_writer_template(scope)
+        }
+        InterfaceId::WritableStreamDefaultController => {
+            super::writable::make_default_controller_template(scope)
+        }
+        InterfaceId::TransformStream => super::transform::make_transform_stream_template(scope),
+        InterfaceId::TransformStreamDefaultController => {
+            super::transform::make_default_controller_template(scope)
+        }
     };
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
@@ -346,6 +381,21 @@ pub(crate) fn ensure_interface<'s>(
         }
         InterfaceId::ReadableStreamDefaultController => {
             super::readable::populate_default_controller_proto(scope, proto);
+        }
+        InterfaceId::WritableStream => {
+            super::writable::populate_writable_stream_proto(scope, proto);
+        }
+        InterfaceId::WritableStreamDefaultWriter => {
+            super::writable::populate_default_writer_proto(scope, proto);
+        }
+        InterfaceId::WritableStreamDefaultController => {
+            super::writable::populate_default_controller_proto(scope, proto);
+        }
+        InterfaceId::TransformStream => {
+            super::transform::populate_transform_stream_proto(scope, proto);
+        }
+        InterfaceId::TransformStreamDefaultController => {
+            super::transform::populate_default_controller_proto(scope, proto);
         }
     }
     Some((ctor, proto))
@@ -641,8 +691,9 @@ pub(crate) fn reject_record(
 /// `%Promise%`.
 pub(crate) fn promise_resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    value: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
+    let value = v8::Local::new(scope, value);
     if let Ok(promise) = v8::Local::<v8::Promise>::try_from(value)
         && promise.get_creation_context(scope) == Some(scope.get_current_context())
         && let Some(realm) = ensure_realm_record(scope)
@@ -674,8 +725,9 @@ pub(crate) fn promise_resolved_undefined<'s>(
 
 pub(crate) fn promise_rejected_with<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    reason: v8::Local<'s, v8::Value>,
+    reason: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
+    let reason = v8::Local::new(scope, reason);
     let resolver = v8::PromiseResolver::new(scope)?;
     let _ = resolver.reject(scope, reason);
     Some(resolver.get_promise(scope))
@@ -993,6 +1045,21 @@ pub(crate) fn fifo_push(
     set_i32(scope, q, Q_TAIL, next_tail);
 }
 
+pub(crate) fn fifo_peek<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    q: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let head = get_i32(scope, q, Q_HEAD);
+    let tail = get_i32(scope, q, Q_TAIL);
+    if head >= tail {
+        return None;
+    }
+    let arr_obj = get_opt_obj(scope, q, Q_ARRAY)?;
+    let arr = v8::Local::<v8::Array>::try_from(arr_obj).ok()?;
+    let head_u32 = u32::try_from(head).ok()?;
+    arr.get_index(scope, head_u32)
+}
+
 pub(crate) fn fifo_pop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     q: v8::Local<'_, v8::Object>,
@@ -1092,6 +1159,18 @@ pub(crate) fn dequeue_value<'s>(
     Some(value)
 }
 
+/// WHATWG Streams §7.1.4 `PeekQueueValue`.
+pub(crate) fn peek_queue_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'_, v8::Object>,
+    queue_slot: usize,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let q = get_opt_obj(scope, container, queue_slot)?;
+    let pair_val = fifo_peek(scope, q)?;
+    let pair = v8::Local::<v8::Object>::try_from(pair_val).ok()?;
+    Some(get_field(scope, pair, PAIR_VALUE))
+}
+
 /// WHATWG Streams §7.1.5 `ResetQueue`.
 pub(crate) fn reset_queue(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1103,4 +1182,84 @@ pub(crate) fn reset_queue(
         fifo_clear(scope, q);
     }
     set_f64(scope, container, total_slot, 0.0);
+}
+
+// --- AbortSignal DOM integration helpers ---
+
+/// Allocates a fresh non-aborted DOM `AbortSignal` owned by the current realm's
+/// execution context and returns its JS wrapper (bypassing page mutations on
+/// `globalThis.AbortController`).
+pub(crate) fn create_abort_signal<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let global = scope.get_current_context().global(scope);
+    let mut s = crate::state::scope(scope)?;
+    let root = {
+        let (state, mut no_gc) = s.state_mut();
+        state.dom.mutate(|cx| {
+            let exec = if let Some(window) = no_gc.unwrap::<dom::Window>(cx.gc, global) {
+                cx.window_context(window)
+            } else {
+                let worker = no_gc.unwrap::<dom::WorkerGlobalScope>(cx.gc, global)?;
+                cx.worker_global_context(worker)
+            };
+            let controller = cx.create_abort_controller(exec);
+            let signal = cx.abort_controller_signal(controller);
+            Some(dom::ObjectRoot::EventTarget(elise::Persistent::new(
+                cx.gc, signal,
+            )))
+        })?
+    };
+    crate::state::report(&mut s);
+    let val = crate::listeners::wrap_object(&mut s, &root)?;
+    v8::Local::<v8::Object>::try_from(val).ok()
+}
+
+/// Runs DOM's "signal abort" on the wrapped `AbortSignal`, synthesizing a new
+/// `AbortError` `DOMException` in the signal's realm when `reason` is
+/// `undefined`. Does nothing if the signal is already aborted.
+pub(crate) fn abort_signal_with_reason(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal_obj: v8::Local<'_, v8::Object>,
+    reason: v8::Local<'_, v8::Value>,
+) {
+    let ctx = relevant_context(scope, signal_obj);
+    let cs = &mut v8::ContextScope::new(scope, ctx);
+    let Some(mut s) = crate::state::scope(cs) else {
+        return;
+    };
+    let signal = {
+        let (state, mut no_gc) = s.state();
+        state.dom.read(|cx| {
+            let target = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj)?;
+            if !cx.is_abort_signal(target) || cx.abort_signal_aborted(target) {
+                return None;
+            }
+            Some(elise::Persistent::new(cx.gc, target))
+        })
+    };
+    let Some(signal) = signal else {
+        return;
+    };
+    let stored_reason = if reason.is_undefined() {
+        let Some(exc) = crate::exception::new_dom_exception(
+            &mut s,
+            "AbortError",
+            "signal is aborted without reason",
+        ) else {
+            return;
+        };
+        exc.into()
+    } else {
+        v8::Local::new(s.scope(), reason)
+    };
+    {
+        let (state, mut no_gc) = s.state();
+        state.dom.read(|cx| {
+            no_gc.set_strong_value(cx.abort_reason_edge(signal.get(cx.gc)), stored_reason);
+        });
+    }
+    let mut host = crate::listeners::Host { scope: &mut s };
+    dom_api::signal_abort(&mut host, &signal);
+    crate::state::report(&mut s);
 }

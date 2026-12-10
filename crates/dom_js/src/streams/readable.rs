@@ -62,6 +62,8 @@ const ALGO_TEE_CANCEL_1: i32 = 3;
 const ALGO_TEE_CANCEL_2: i32 = 4;
 const ALGO_FROM_PULL: i32 = 5;
 const ALGO_FROM_CANCEL: i32 = 6;
+const ALGO_TRANSFORM_PULL: i32 = 7;
+const ALGO_TRANSFORM_CANCEL: i32 = 8;
 
 // --- Tagged ReadRequest records ---
 const REQ_KIND: usize = 0;
@@ -281,6 +283,12 @@ fn invoke_pull_algo<'s>(
             };
             from_pull(scope, from_state, controller)
         }
+        ALGO_TRANSFORM_PULL => {
+            let Some(transform) = get_opt_obj(scope, rec, ALGO_SLOT_1) else {
+                return promise_resolved_undefined(scope);
+            };
+            super::transform::transform_readable_pull(scope, transform)
+        }
         _ => promise_resolved_undefined(scope),
     }
 }
@@ -320,6 +328,10 @@ fn invoke_cancel_algo<'s>(
         ALGO_FROM_CANCEL => {
             let from_state = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
             from_cancel(scope, from_state, reason)
+        }
+        ALGO_TRANSFORM_CANCEL => {
+            let transform = get_opt_obj(scope, rec, ALGO_SLOT_1)?;
+            super::transform::transform_readable_cancel(scope, transform, reason)
         }
         _ => promise_resolved_undefined(scope),
     }
@@ -765,7 +777,22 @@ fn default_reader_read(
 // ReadableStreamDefaultController abstract operations (§4.5.3)
 // ============================================================================
 
-fn can_close_or_enqueue(
+pub(crate) fn rs_controller<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    get_opt_obj(scope, stream, RS_CONTROLLER)
+}
+
+pub(crate) fn rs_stored_error_if_errored<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    (get_i32(scope, stream, RS_STATE) == STATE_ERRORED)
+        .then(|| get_field(scope, stream, RS_STORED_ERROR))
+}
+
+pub(crate) fn can_close_or_enqueue(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
 ) -> bool {
@@ -776,7 +803,7 @@ fn can_close_or_enqueue(
         && get_i32(scope, stream, RS_STATE) == STATE_READABLE
 }
 
-fn get_desired_size(
+pub(crate) fn get_desired_size(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
 ) -> Option<f64> {
@@ -879,7 +906,7 @@ fn pull_or_start_rejected_cb(
     default_controller_error(scope, controller, args.get(0));
 }
 
-fn default_controller_close(
+pub(crate) fn default_controller_close(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
 ) {
@@ -897,7 +924,7 @@ fn default_controller_close(
     }
 }
 
-fn default_controller_enqueue(
+pub(crate) fn default_controller_enqueue(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     chunk: v8::Local<'_, v8::Value>,
@@ -950,7 +977,7 @@ fn default_controller_enqueue(
     Some(())
 }
 
-fn default_controller_error(
+pub(crate) fn default_controller_error(
     scope: &mut v8::PinScope<'_, '_>,
     controller: v8::Local<'_, v8::Object>,
     error: v8::Local<'_, v8::Value>,
@@ -1050,10 +1077,66 @@ fn set_up_default_controller(
             v8::undefined(scope).into()
         };
     let start_promise = promise_resolve(scope, start_result)?;
-    let on_ok = make_closure(scope, controller.into(), start_fulfilled_cb)?;
-    let on_err = make_closure(scope, controller.into(), pull_or_start_rejected_cb)?;
-    upon_promise(scope, start_promise, on_ok, on_err);
+    attach_default_controller_start(scope, controller, start_promise);
     Some(())
+}
+
+fn attach_default_controller_start(
+    scope: &mut v8::PinScope<'_, '_>,
+    controller: v8::Local<'_, v8::Object>,
+    start_promise: v8::Local<'_, v8::Promise>,
+) {
+    if let (Some(on_ok), Some(on_err)) = (
+        make_closure(scope, controller.into(), start_fulfilled_cb),
+        make_closure(scope, controller.into(), pull_or_start_rejected_cb),
+    ) {
+        upon_promise(scope, start_promise, on_ok, on_err);
+    }
+}
+
+/// WHATWG Streams `CreateReadableStream` wired to a `TransformStream`'s shared
+/// `startPromise`, pull algorithm, and cancel algorithm.
+pub(crate) fn create_transform_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    transform: v8::Local<'s, v8::Object>,
+    start_promise: v8::Local<'_, v8::Promise>,
+    hwm: f64,
+    size_algo: Option<v8::Local<'_, v8::Function>>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let stream = new_branded_instance(
+        scope,
+        InterfaceId::ReadableStream,
+        Brand::ReadableStream,
+        RS_FIELDS,
+    )?;
+    initialize_readable_stream(scope, stream);
+    let controller = new_branded_instance(
+        scope,
+        InterfaceId::ReadableStreamDefaultController,
+        Brand::ReadableStreamDefaultController,
+        CTRL_FIELDS,
+    )?;
+    let pull_algo = make_tagged_algo(scope, ALGO_TRANSFORM_PULL, transform)?;
+    let cancel_algo = make_tagged_algo(scope, ALGO_TRANSFORM_CANCEL, transform)?;
+    set_field(controller, CTRL_STREAM, stream.into());
+    let queue = new_fifo(scope)?;
+    set_field(controller, CTRL_QUEUE, queue.into());
+    set_f64(scope, controller, CTRL_QUEUE_TOTAL_SIZE, 0.0);
+    set_bool(scope, controller, CTRL_STARTED, false);
+    set_bool(scope, controller, CTRL_CLOSE_REQUESTED, false);
+    set_bool(scope, controller, CTRL_PULL_AGAIN, false);
+    set_bool(scope, controller, CTRL_PULLING, false);
+    if let Some(size_fn) = size_algo {
+        set_field(controller, CTRL_SIZE_ALGO, size_fn.into());
+    } else {
+        clear_field(scope, controller, CTRL_SIZE_ALGO);
+    }
+    set_f64(scope, controller, CTRL_HWM, hwm);
+    set_field(controller, CTRL_PULL_ALGO, pull_algo);
+    set_field(controller, CTRL_CANCEL_ALGO, cancel_algo);
+    set_field(stream, RS_CONTROLLER, controller.into());
+    attach_default_controller_start(scope, controller, start_promise);
+    Some(stream)
 }
 
 // ============================================================================

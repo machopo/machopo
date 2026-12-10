@@ -459,3 +459,256 @@ fn cross_realm_isolation() {
         "true / true / true / 42 / false / true / true / true"
     );
 }
+
+#[test]
+fn writable_stream_lifecycle_and_backpressure() {
+    assert_eq!(
+        run("var events = [];
+             var resolveStart, resolveWrite;
+             var sink = {
+                 start(c) {
+                     events.push('start:' + (this === sink));
+                     return new Promise(r => { resolveStart = r; });
+                 },
+                 write(chunk) {
+                     events.push('write:' + (this === sink) + ':' + chunk);
+                     if (chunk === 'a') return new Promise(r => { resolveWrite = r; });
+                 },
+                 close() {
+                     events.push('close:' + (this === sink));
+                 }
+             };
+             var ws = new WritableStream(sink, { highWaterMark: 1 });
+             var writer = ws.getWriter();
+             log.push(ws.locked, writer.desiredSize);
+             var readyEvents = [];
+             writer.ready.then(() => readyEvents.push('r0'));
+             var w1 = writer.write('a');
+             log.push(writer.desiredSize);
+             writer.ready.then(() => readyEvents.push('r1'));
+             var w2 = writer.write('b');
+             log.push(writer.desiredSize);
+             var cl = writer.close();
+             // Zero highWaterMark starts under backpressure until released by close.
+             var ws0 = new WritableStream({}, { highWaterMark: 0 });
+             var wr0 = ws0.getWriter();
+             var r0Settled = false;
+             wr0.ready.then(() => { r0Settled = true; }, () => {});
+             // Strategy is evaluated before underlyingSink; non-undefined type throws RangeError.
+             var order = [];
+             log.push(errName(() => new WritableStream(
+                 { get start() { order.push('sink'); return undefined; } },
+                 { get highWaterMark() { order.push('strategy'); throw new SyntaxError(); } }
+             )), order.join(','));
+             log.push(errName(() => new WritableStream({ type: 'bytes' })));
+             (async () => {
+                 await Promise.resolve();
+                 log.push('ws0-pending:' + !r0Settled);
+                 wr0.releaseLock();
+                 resolveStart();
+                 await Promise.resolve();
+                 await Promise.resolve();
+                 resolveWrite();
+                 await Promise.all([w1, w2, cl, writer.closed]);
+                 log.push(events.join(','), readyEvents.join(','), writer.desiredSize);
+             })();"),
+        "true / 1 / 0 / -1 / SyntaxError / strategy / RangeError / ws0-pending:true / \
+         start:true,write:true:a,write:true:b,close:true / r0,r1 / 0"
+    );
+}
+
+#[test]
+fn writable_stream_abort_and_signal() {
+    assert_eq!(
+        run("var ctrl1;
+             var ws1 = new WritableStream({ start(c) { ctrl1 = c; } });
+             var dep = AbortSignal.any([ctrl1.signal]);
+             var seen = [];
+             ctrl1.signal.addEventListener('abort', () => seen.push('src'));
+             dep.addEventListener('abort', () => seen.push('dep'));
+             log.push(ctrl1.signal instanceof AbortSignal, ctrl1.signal.aborted);
+             var a1 = ws1.abort();
+             log.push(ctrl1.signal.aborted, ctrl1.signal.reason instanceof DOMException, ctrl1.signal.reason.name, dep.aborted, seen.join(','));
+             // Reentrant abort inside signal's abort listener overrides stored error.
+             var ctrl2;
+             var e1 = new SyntaxError('first');
+             var e2 = new TypeError('second');
+             var ws2 = new WritableStream({ start(c) { ctrl2 = c; } });
+             var wr2 = ws2.getWriter();
+             var innerAbort;
+             ctrl2.signal.addEventListener('abort', () => { innerAbort = wr2.abort(e2); });
+             var outerAbort = wr2.abort(e1);
+             // controller.error() sets desiredSize to null without aborting signal.
+             var ctrl3;
+             var ws3 = new WritableStream({ start(c) { ctrl3 = c; } });
+             var wr3 = ws3.getWriter();
+             ctrl3.error('err3');
+             log.push(wr3.desiredSize, ctrl3.signal.aborted);
+             Promise.all([
+                 a1,
+                 outerAbort,
+                 innerAbort,
+                 wr2.closed.catch(e => 'closed2:' + e.message),
+                 wr3.closed.catch(e => 'closed3:' + e),
+             ]).then(res => log.push(res.slice(3).join(',')));"),
+        "true / false / true / true / AbortError / true / src,dep / null / false / closed2:second,closed3:err3"
+    );
+}
+
+#[test]
+fn writable_stream_brand_checks_and_errors() {
+    assert_eq!(
+        run("var syncChecks = [
+                 errName(() => WritableStream()),
+                 errName(() => WritableStreamDefaultWriter()),
+                 errName(() => new WritableStreamDefaultWriter({})),
+                 errName(() => new WritableStreamDefaultController()),
+                 errName(() => Object.getOwnPropertyDescriptor(WritableStream.prototype, 'locked').get.call({})),
+                 errName(() => WritableStream.prototype.getWriter.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(WritableStreamDefaultWriter.prototype, 'desiredSize').get.call({})),
+                 errName(() => WritableStreamDefaultWriter.prototype.releaseLock.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(WritableStreamDefaultController.prototype, 'signal').get.call({})),
+                 errName(() => WritableStreamDefaultController.prototype.error.call({})),
+             ];
+             log.push(syncChecks.every(x => x === 'TypeError'));
+             var wsSizeErr = new WritableStream({}, { size() { throw new RangeError('bad-size'); } });
+             var wrSizeErr = wsSizeErr.getWriter();
+             var pSizeErr = wrSizeErr.write('x');
+             var wrRel;
+             var wsRel = new WritableStream({}, { size() { wrRel.releaseLock(); return 1; } });
+             wrRel = wsRel.getWriter();
+             var pRel = wrRel.write('x');
+             log.push(errName(() => wrRel.desiredSize));
+             var wsWriteFail = new WritableStream({ write() { return Promise.reject('write-boom'); } });
+             var wrFail = wsWriteFail.getWriter();
+             var pf1 = wrFail.write(1);
+             var pf2 = wrFail.write(2);
+             Promise.all([
+                 rejName(() => WritableStream.prototype.abort.call({})),
+                 rejName(() => WritableStream.prototype.close.call({})),
+                 rejName(() => Object.getOwnPropertyDescriptor(WritableStreamDefaultWriter.prototype, 'closed').get.call({})),
+                 rejName(() => Object.getOwnPropertyDescriptor(WritableStreamDefaultWriter.prototype, 'ready').get.call({})),
+                 rejName(() => WritableStreamDefaultWriter.prototype.abort.call({})),
+                 rejName(() => WritableStreamDefaultWriter.prototype.close.call({})),
+                 rejName(() => WritableStreamDefaultWriter.prototype.write.call({})),
+                 pSizeErr.catch(e => 'size:' + e.message),
+                 pRel.catch(e => 'rel:' + e.constructor.name),
+                 pf1.catch(e => 'f1:' + e),
+                 pf2.catch(e => 'f2:' + e),
+                 wrFail.closed.catch(e => 'fc:' + e),
+             ]).then(res => log.push(res.join(',')));"),
+        "true / TypeError / \
+         TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,size:bad-size,rel:TypeError,f1:write-boom,f2:write-boom,fc:write-boom"
+    );
+}
+
+#[test]
+fn transform_stream_identity_and_custom() {
+    assert_eq!(
+        run("var id = new TransformStream();
+             var idW = id.writable.getWriter();
+             var idR = id.readable.getReader();
+             var tCtrl;
+             var transformer = {
+                 start(c) { tCtrl = c; log.push('ds0:' + c.desiredSize, 'startThis:' + (this === transformer)); },
+                 transform(chunk, c) {
+                     c.enqueue(chunk.toUpperCase() + ':' + (this === transformer));
+                 },
+                 flush(c) {
+                     c.enqueue('END:' + (this === transformer));
+                 }
+             };
+             var ts = new TransformStream(transformer);
+             log.push(ts.writable.getWriter().desiredSize);
+             ts.writable.locked;
+             var tsR = ts.readable.getReader();
+             // Release not used directly here: grab a fresh writer via second TransformStream check.
+             log.push(errName(() => new TransformStream({ readableType: 'bytes' })));
+             log.push(errName(() => new TransformStream({ writableType: 'bytes' })));
+             log.push(errName(() => TransformStream()));
+             log.push(errName(() => new TransformStreamDefaultController()));
+             (async () => {
+                 idW.write('hi');
+                 idW.close();
+                 var ir1 = await idR.read();
+                 var ir2 = await idR.read();
+                 log.push(ir1.value, ir2.done);
+                 var ts2 = new TransformStream(transformer);
+                 var w2 = ts2.writable.getWriter();
+                 var r2 = ts2.readable.getReader();
+                 var pWrite = w2.write('ok');
+                 var pClose = w2.close();
+                 var o1 = await r2.read();
+                 var o2 = await r2.read();
+                 var o3 = await r2.read();
+                 await Promise.all([pWrite, pClose]);
+                 log.push(o1.value, o2.value, o3.done, tCtrl.desiredSize);
+             })();"),
+        "ds0:0 / startThis:true / 1 / RangeError / RangeError / TypeError / TypeError / \
+         hi / true / ds0:0 / startThis:true / OK:true / END:true / true / 0"
+    );
+}
+
+#[test]
+fn transform_stream_cancel_abort_error_terminate() {
+    assert_eq!(
+        run("var cancelCalls = [];
+             var ts1 = new TransformStream({
+                 cancel(r) { cancelCalls.push('c1:' + r); }
+             });
+             var w1 = ts1.writable.getWriter();
+             var pendingW1 = w1.write('blocked');
+             var pc1 = ts1.readable.cancel('r-stop');
+             var pa1 = w1.abort('w-stop');
+
+             var ts2 = new TransformStream({
+                 cancel(r) { cancelCalls.push('c2:' + r); }
+             });
+             var pa2 = ts2.writable.abort('abort-only');
+
+             var errCtrl;
+             var ts3 = new TransformStream({ start(c) { errCtrl = c; } });
+             errCtrl.error('t-err');
+
+             var termCtrl;
+             var ts4 = new TransformStream({ start(c) { termCtrl = c; } });
+             termCtrl.terminate();
+
+             // controller.error() inside readable strategy.size() wins over a later throw.
+             var sizeCtrl;
+             var firstErrName = errName(() => new TransformStream(
+                 { start(c) { sizeCtrl = c; c.enqueue('a'); } },
+                 undefined,
+                 { size() { sizeCtrl.error(new URIError('first')); throw new Error('second'); } }
+             ));
+
+             // controller.terminate() inside flush() lets writer.close() and writer.closed fulfill.
+             var ts5 = new TransformStream({ flush(c) { c.terminate(); } });
+             var w5 = ts5.writable.getWriter();
+
+             var brandOk = [
+                 errName(() => Object.getOwnPropertyDescriptor(TransformStream.prototype, 'readable').get.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(TransformStream.prototype, 'writable').get.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(TransformStreamDefaultController.prototype, 'desiredSize').get.call({})),
+                 errName(() => TransformStreamDefaultController.prototype.enqueue.call({}, 1)),
+                 errName(() => TransformStreamDefaultController.prototype.error.call({})),
+                 errName(() => TransformStreamDefaultController.prototype.terminate.call({})),
+             ].every(x => x === 'TypeError');
+             log.push(brandOk, firstErrName);
+             Promise.all([
+                 pc1.catch(e => 'pc1:' + e),
+                 pa1.catch(e => 'pa1:' + e),
+                 pendingW1.catch(e => 'pw1:' + e),
+                 pa2,
+                 ts2.readable.getReader().closed.catch(e => 'r2:' + e),
+                 ts3.readable.getReader().closed.catch(e => 'r3:' + e),
+                 ts3.writable.getWriter().closed.catch(e => 'w3:' + e),
+                 ts4.readable.getReader().read().then(r => 'r4:' + r.done),
+                 ts4.writable.getWriter().closed.catch(e => 'w4:' + e.constructor.name),
+                 w5.close().then(() => 'c5:ok'),
+                 w5.closed.then(() => 'wc5:ok'),
+                 ts5.readable.getReader().closed.then(() => 'rc5:ok'),
+             ]).then(res => log.push(cancelCalls.join(','), res.join(',')));"),
+        "true / URIError / c1:r-stop,c2:abort-only / pc1:w-stop,pa1:w-stop,pw1:w-stop,,r2:abort-only,r3:t-err,w3:t-err,r4:true,w4:TypeError,c5:ok,wc5:ok,rc5:ok"
+    );
+}

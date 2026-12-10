@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 第 1 段：底座、Queuing Strategies 與 Default `ReadableStream` | 完成 | 2026-12-10 |
-| 第 2 段：`WritableStream` 與 `TransformStream` | 未開始 | — |
+| 第 2 段：`WritableStream` 與 `TransformStream` | 完成 | 2026-12-10 |
 | 第 3 段：`AbortAlgorithm` 內部 hook 與 `pipeTo()`／`pipeThrough()` | 未開始 | — |
 | 第 4 段：Readable Byte Streams（BYOB）、`idlharness`、WPT 納管與文件收尾 | 未開始 | — |
 
@@ -16,7 +16,7 @@
 | 領域 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
 | Queuing 與 Default Readable | `streams` 模組底座（V8 internal fields + `v8::Private::for_api` brand、per-context `extras_binding_object` 快取、原生 `%Promise%` 雙槽 resolver record、`QueueWithSizes`、Promise reaction helper）、`ByteLengthQueuingStrategy`、`CountQueuingStrategy`、`ReadableStream`（default）、`ReadableStreamDefaultReader`、`ReadableStreamDefaultController`、default `tee()`、`values()`／`[Symbol.asyncIterator]` 與 `ReadableStream.from()` | `cargo test -p dom_js --test it streams::`（10/10）；21 份上游 WPT（`streams/queuing-strategies.any.js`、`streams/queuing-strategies-size-function-per-global.window.js` 與 19 份非 tentative `streams/readable-streams/` 主檔）於 `window`/`worker`/`sharedworker` 扣除第 2／3 段 `WritableStream`/`pipeTo`/`pipeThrough`（9 subtests）後 1,099/1,099 subtests 通過；`rfcs/0190-web-streams/mutate-stage1.toml` 13/13 caught |
-| Writable 與 Transform | `WritableStream`、`WritableStreamDefaultWriter`、`WritableStreamDefaultController`（內嵌既有 `dom::AbortController` 暴露 `.signal`）、`TransformStream` 與 `TransformStreamDefaultController` | 待第 2 段 |
+| Writable 與 Transform | `WritableStream`、`WritableStreamDefaultWriter`、`WritableStreamDefaultController`（內嵌既有 `dom::AbortController` 暴露 `.signal`）、`TransformStream` 與 `TransformStreamDefaultController` | `cargo test -p dom_js --test it streams::`（15/15）；`streams/writable-streams/` 15 份於 `window`/`worker`/`sharedworker` 573/573 subtests 通過；`streams/transform-streams/` 11 份扣除第 3 段 `pipeTo`（18 subtests）與 `whatwg/streams#1296` 規範爭議（9 subtests）後 372/372 subtests 通過；`rfcs/0190-web-streams/mutate-stage2.toml` 12/12 caught |
 | Abort 與 Piping | `dom::AbortAlgorithm` 內部 callback hook（`callback_id` + `elise::JsEdge`、`AbortAction::{Fetch, Callback}`、`ScriptHost::run_abort_callback`）、`ReadableStream.prototype.pipeTo()` 與 `pipeThrough()` | 待第 3 段 |
 | Byte Streams 與收尾 | `ReadableByteStreamController`、`ReadableStreamBYOBReader`（含 `read(view, { min })`）、`ReadableStreamBYOBRequest`（零複製 `BackingStore` 轉移、`autoAllocateChunkSize`、pull-into descriptor 佇列與 byte `tee()`）、`idlharness`、WPT 納管與文件定稿 | 待第 4 段 |
 
@@ -40,3 +40,17 @@
   - `cargo test --workspace --no-fail-fast`（9m58s，67 suites）：首輪 6,941 passed, 2 failed, 3 ignored；2 筆失敗皆屬 `shell --test it` 與 Web Streams 無關之既有 Windows 平行負載時序抖動：
     - `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends`（首輪 `("blob", 3)` 與 `("/doc", 3)` 同計數排序對調；單獨 `--exact` 重跑通過，1.33 s）。
     - `webdriver::a_session_with_a_hung_page_ends_in_time`（首輪逾時牆鐘時間 `4.1419196s`；單獨 `--exact` 重跑通過，2.64 s）。
+- 2026-12-10（第 1 段 commit）：已提交至 branch `0190`（`01a2c9f2`）。
+- 2026-12-10（第 2 段實作）：擴充 `crates/dom_js/src/streams/common.rs` registry 至 10 個介面（`MAX_RECORD_FIELDS = 32`），新增 `fifo_peek`／`peek_queue_value` 與 `create_abort_signal`／`abort_signal_with_reason`（於 `crates/dom_api/src/{abort.rs,lib.rs}` 匯出既有 `signal_abort`，繞過 `globalThis.AbortController` 污染並於 `reason === undefined` 時在 signal 所屬 realm 產生 `AbortError` `DOMException`）；於 `crates/dom_js/src/streams/readable.rs` 開放 `create_transform_readable_stream` 與內部 controller helper；新增 `crates/dom_js/src/streams/writable.rs`（`WritableStream` 四態狀態機、`inFlightWrite`/`inFlightClose`/`pendingAbort`、背壓、`WritableStreamAbort` step 3 重入安全 abort signal 派發）與 `crates/dom_js/src/streams/transform.rs`（`TransformStream`、`TransformStreamDefaultController`、identity／custom `transform`、`flush`、`cancel` 共用 `finishPromise` 與 `terminate()`）。
+- 2026-12-10（第 2 段 `dom_js` 整合測試）：於 `crates/dom_js/tests/it/streams.rs` 新增 5 組測試（`writable_stream_lifecycle_and_backpressure`、`writable_stream_abort_and_signal`、`writable_stream_brand_checks_and_errors`、`transform_stream_identity_and_custom`、`transform_stream_cancel_abort_error_terminate`），`cargo test -p dom_js --test it streams::` 通過 15/15（0.03 s）。
+- 2026-12-10（第 2 段上游 WPT，以 `python scripts/test.py wpt --all --no-build` 試跑，第 4 段再正式納管 `tests/wpt/include.txt`）：
+  - `streams/writable-streams/` 15 份主檔（60 tests / 573 subtests / 633 checks）：首輪即 618 expected、15 unexpected（全為不支援的 `.serviceworker.html` `ERROR`，`window`/`worker`/`sharedworker` 共 573/573 subtests 全過）。
+  - `streams/transform-streams/` 11 份主檔（44 tests / 399 subtests / 443 checks）：首輪 399 expected、44 unexpected（11 份 `.serviceworker.html` `ERROR`；18 筆為第 3 段尚未實作之 `pipeTo`：`backpressure.any.js` 3 × 3、`reentrant-strategies.any.js` 1 × 3、`terminate.any.js` 2 × 3；6 筆為 `transform.rs` 兩個規範漏點；9 筆為上游已知微任務爭議 `whatwg/streams#1296`：`errors.any.js` 第 200／253 行與 `general.any.js` 第 379 行 × 3 globals，因嚴格照 §6.2.3 單次 resolve `startPromise` 與 §6.3.5 step 7.1 `writable.[[state]] === "errored"` 會 reject `finishPromise`，暫保持遵循規範文字並於第 4 段 `.ini` 加註）。
+  - 修正 `tctrl_enqueue_impl`（依 §6.3.4 step 5.2 拋出 `readable.[[storedError]]`）與 `sink_close_fulfilled_cb`（依 §6.3.4 step 5.1 檢查 `readable` 是否 `"errored"` 而非 `writable` `"erroring"`）後，重跑 `errors.any.js`、`terminate.any.js`、`cancel.any.js`（12 tests / 114 subtests / 126 checks）：111 expected、15 unexpected（3 份 `.serviceworker.html` `ERROR`、6 筆 `terminate.any.js` 的 `pipeTo` 與 6 筆 `errors.any.js` 的 `whatwg/streams#1296`）；`cancel.any.js`、`errors.any.js:147` 與 `terminate.any.js:88` 於 3 種 global 全過。合計 `transform-streams/` 372/399 subtests 通過（扣 `pipeTo` 與 `whatwg/streams#1296` 後 372/372）。
+- 2026-12-10（第 2 段 Mutation test：`python scripts/test.py mutate rfcs/0190-web-streams/mutate-stage2.toml --keep-going`，暫存檔保留至第 4 段清理，10m47s）：首輪 12/12 抓到（5 組 baseline `streams::* -- --exact` 皆 1 s 過），跑完確認 `target/mutate/originals` 不存在。
+  - `common_abort_signal_skip_default_abort_error`（caught, 173 s）、`common_abort_signal_skip_dispatch`（caught, 171 s）、`writable_type_non_undefined_allowed`（caught, 169 s）、`writable_backpressure_strict_less_than`（caught, 15 s）、`writable_abort_skip_reentrant_pending_check`（caught, 15 s）、`writable_desired_size_erroring_not_null`（caught, 12 s）、`writable_write_skip_released_check_after_size`（caught, 12 s）、`transform_readable_type_allowed`（caught, 15 s）、`transform_writable_type_allowed`（caught, 15 s）、`transform_default_readable_hwm_one`（caught, 15 s）、`transform_enqueue_rethrow_second_error`（caught, 14 s）、`transform_sink_close_reject_on_writable_erroring`（caught, 14 s）。
+- 2026-12-10（第 2 段收尾驗證）：
+  - `cargo fmt --check`：通過（無差異）。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 warnings，14.59 s）。
+  - `python scripts/sanity.py`：`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 共 7/7 通過；異動／新增文字檔均為 LF（無 CRLF）。
+  - `cargo test --workspace --no-fail-fast`（4m12s，67 suites）：6,948 passed, 0 failed, 3 ignored（零重跑、零失敗）。
