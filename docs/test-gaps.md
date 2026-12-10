@@ -421,6 +421,9 @@
 - 載入只等圖片時送出 style 找到的圖片的請求（`finish_load` 的 `send_image_fetches`）：拿掉時那些請求在這個 task 之後由 renderer 送出（`start_image_fetches`），`load` 本來就要等它們的回應，回應來了再檢查一次（`finish_loads`），只差在請求晚一個 task 出去。留著是照 Blink 在檢查的當下開始它們。
 - parser 的外部 classic script 跑之前的 microtask checkpoint（`execute`）：走到這裡的路（script 的回應、樣式表的 `load` 之後、task 之後的重試、接著 parse 的 task、`Interactive` 之後的 deferred script）在進來之前都做過 checkpoint，佇列是空的；樣式表的 `load` 的 listener 排的 microtask 在 listener 結束時就跑了（`shell` 的 `documents::a_parsers_external_script_runs_after_the_microtasks_before_it` 守著順序）。留著是照 parser 的 script nesting level 是零。
 - parser 中止時放掉它的 deferred script 的 pending script（`abort_scripts` 的 `take_ready_script`）：中止的文件直接設成載入結束、不排 `load`（`aborted`），之後沒有東西讀它的 load delay，deferred script 也不再跑（只在 deferring 時跑）。留著是放掉元素的 root。
+- 頁面要求的導覽送出去、文件被中止時，丟掉 loader 還沒讀的輸入和它的 parser、放掉它等著的和排在 parse 之後的 script 的 pending script（`DocumentLoader::cancel` 的 `input`、`parser`，`abort_for_navigation` 的 `release_scripts`）：文件的載入已經記成結束、不排 `load`，之後來的 body 不收（`ended`），正在跑的那一輪 parser 靠 `generation` 知道自己被換掉；留著的輸入和 script 沒有東西再讀。留著是放掉記憶體和元素的 root。
+- `document.open()` 換掉 parser 時清掉 loader 排著的 parse task（`DocumentLoader::reopen` 的 `parse_task`）：留著的話舊的 task 來時多跑一次 `parse`，新的 parser 沒有輸入，不做事。
+- `document.open()` 清 listener 時把還沒編譯的 event handler 的原始碼也清掉（`dom` 的 `event.rs` 的 `erase_listeners` 的 `uncompiled`）：listener 本身已經拿掉，原始碼不會再被編譯。留著是放掉記憶體。
 
 **renderer 照 frame 的表（`render_thread/render_frame.rs` 的 `RenderFrames`）**
 

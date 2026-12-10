@@ -1,17 +1,19 @@
 # RFC 0187：`document.write`、`document.open` 和 `document.close`
 
 - 開始日期：2026-12-10
-- 狀態：🚧 已排程：2026-12-10
+- 狀態：✅ 已完成：2026-12-11
 - 細節：`details.md`
 - 進度：`progress.md`
 
 ## 摘要
 
-做 HTML 的 dynamic markup insertion 裡還沒有的四個成員：`document.write()`、`document.writeln()`、`document.open()`、`document.close()`。寫進去的文字放在 parser 的 insertion point（還沒讀的網路輸入之前），在 `write()` 這次呼叫裡同步 tokenize、建樹、跑它帶來的 script。做法照 Servo（和 machopo 用同一個 tokenizer，html5ever）：寫進來的文字有自己的佇列，停在 `</script>` 的 parser 由 `write()` 直接餵；被擋住沒讀完的留在那個佇列，排在網路輸入之前。寫進來的 markup 裡有定義的 custom element 先建成普通的元素，餵完再 upgrade（已決定的事項第 3 條）。
+做 HTML 的 dynamic markup insertion 裡還沒有的四個成員：`document.write()`、`document.writeln()`、`document.open()`、`document.close()`。寫進去的文字放在 parser 的 insertion point（還沒讀的網路輸入之前），在 `write()` 這次呼叫裡同步 tokenize、建樹、跑它帶來的 script。做法照 Servo（和 machopo 用同一個 tokenizer，html5ever）：寫進來的文字有自己的佇列，停在 `</script>` 的 parser 由 `write()` 直接餵；被擋住沒讀完的留在那個佇列，排在網路輸入之前。寫進來的 markup 裡有定義的 custom element 先建成普通的元素，餵完再 upgrade（已決定的事項第 3 條）。`open()` 換一個 script 建的 parser，把文件的網址換成呼叫的一方的、停掉 frame 進行中的導覽；三個引數的 `open()` 是 `window.open()`。對 WPT 時另外做了一件相關的事：頁面要求的導覽送出去時，當場中止目前的文件（已決定的事項第 11 條）。
+
+驗收結果在 `progress.md`，還在的限制在 `docs/limitations.md` 的「Script」。
 
 ## 動機
 
-現況：`document.write` 不存在（`docs/limitations.md` 的「Script」：「沒有 `document.write`」）。呼叫它的 script 丟 `TypeError`，後面的程式不跑。
+做之前：`document.write` 不存在（`docs/limitations.md` 的「Script」當時寫「沒有 `document.write`」）。呼叫它的 script 丟 `TypeError`，後面的程式不跑。
 
 - **真實網站**：舊網站、廣告和統計的 script、一些 polyfill 的載入方式還在用。Speedometer 3.1 沒有用到它（2026-12-10 搜過 `../third_party/speedometer` 的全部檔案，含壓縮過的 bundle，沒有一處），所以這份和效能的量測無關。
 - **測試**：WPT 裡有 328 個測試檔呼叫 `document.write`、`writeln` 或 `open`（2026-12-10 數的，不含 `resources/`、`support/`），其中很多是拿它當工具在 iframe 裡造文件，測的是別的功能；專門測這四個成員的有 176 個檔案（`html/webappapis/dynamic-markup-insertion/` 的 `document-write/` 113、`document-writeln/` 2、`opening-the-input-stream/` 59、`closing-the-input-stream/` 2）。
@@ -23,7 +25,7 @@
 - `document.open()`、`document.close()`，和沒有 insertion point 時 `write` 隱含的 `open`（載入完成之後 `write` 會換掉整份文件）。
 - 寫進別的同源文件（`iframe.contentDocument.write(…)`）。
 
-要解決的 `docs/limitations.md` 的限制：
+解決的 `docs/limitations.md` 的限制：
 
 - 「Script」的「沒有 `document.write`：parser 和 script 透過 `RefCell` 共用 DOM，script 執行途中不能再餵 parser。」
 
@@ -34,6 +36,7 @@
 - Trusted Types（`write(TrustedHTML)`）：machopo 沒有 Trusted Types。
 - `machopo:dom` 的 WIT 不加這四個成員：只給 JS。
 - XML 文件：照規範丟 `InvalidStateError`，不寫進去。
+- `window.stop()`，和 `open()` 停導覽時中止文件自己的請求（已決定的事項第 12 條）。
 
 ## 設計概要
 
@@ -57,9 +60,9 @@
 
 ## 詳細設計
 
-### 現況：擋住它的是什麼
+### 做之前：擋住它的是什麼
 
-`docs/limitations.md` 寫的理由（「透過 `RefCell` 共用 DOM」）已經不準確。現在的結構（2026-12-10 讀的）：
+`docs/limitations.md` 當時寫的理由（「透過 `RefCell` 共用 DOM」）已經不準確。動手之前的結構（2026-12-10 讀的）：
 
 - 文件的 parser（`html::parser::Parser`）每碰到一個 `</script>` 就停下來、回到呼叫它的 `dom_api::document_loader::parse`；script 由 `parse` 執行，執行期間 parser 放在那個 frame 的 `DocumentLoader` 裡，沒有人借著它。這和 Servo 一樣，和 Blink 不同（Blink 的 parser 在 script 執行時還在 call stack 上）。
 - 真正的障礙在 sink 要的 host：parser 每一次 run 要借走整個 engine（`Parser::resume(host: Box<dyn ScriptEngine>)`），sink 透過它借 DOM、建 custom element。script 執行途中 engine 正被那個 script 借著，`write()` 這次呼叫手上只有 callback 的 host（`dom_api::ScriptHost`，例如 `dom_js` 的 `Host { scope }`），它借著 V8 的 scope，不是 `'static`，放不進 sink 的 `RefCell<Option<Box<H>>>`。
@@ -107,8 +110,8 @@
 
 - **throw-on-dynamic-markup-insertion counter**：parser 建 custom element 期間加一（constructor 和它的 reaction）；`write` 跑寫進來的元素的 upgrade 時也加一。
 - **write 的遞迴深度**，和「太深了」的旗標。
-- **ignore-destructive-writes counter**：執行外部 script 或 module script 期間加一（HTML 的「execute the script element」）。第 2 階段才加：它只決定沒有 insertion point 時要不要隱含 `open`，第 1 階段那時一律不做事，加了也沒有測得到的效果。
-- **active parser was aborted**：parser 被中止時設（body 沒收完就停：使用者按停止、載入失敗），之後不清掉（Blink 的 `ignore_opens_and_writes_for_abort_`、WebKit 的 `m_activeParserWasAborted` 也都不清）：這份文件之後的 `open` 和 `write` 都不做事。同樣第 2 階段才加。
+- **ignore-destructive-writes counter**：執行外部 script 或 module script 期間加一（HTML 的「execute the script element」）。它只決定沒有 insertion point 時要不要隱含 `open`。
+- **active parser was aborted**：parser 被中止時設（body 沒收完就停：使用者按停止、載入失敗），之後不清掉（Blink 的 `ignore_opens_and_writes_for_abort_`、WebKit 的 `m_activeParserWasAborted` 也都不清）：這份文件之後的 `open` 和 `write` 都不做事。
 - **iframe load in progress**、**mute iframe load**：見下面的「`open` 和 `close`」。
 
 parser 的 **script nesting level** 和 **pause flag** 放在 `DocumentLoader`（`blocking` 有沒有東西就是 pause flag）。
@@ -123,11 +126,11 @@ parser 的 **script nesting level** 和 **pause flag** 放在 `DocumentLoader`�
 
 和規範、四個實作的差別只在 callback 的時機：constructor 和 `connectedCallback` 跑的時候，同一段 markup 後面的節點已經建好，屬性和子節點已經在了（規範是 constructor 先跑、當時沒有屬性和子節點，`connectedCallback` 在子節點之前）。這和「定義比元素晚到」時的 upgrade 一樣。文件的 parser 平常那條路不變，照舊當場建。
 
-### `open` 和 `close`（第 2 階段）
+### `open` 和 `close`
 
 script 建的 parser 就是文件的 `DocumentLoader` 換一個新的 `Parser`：loader 上多三個欄位。`script_created`（HTML 的 script-created parser：不收 body、nesting level 是 0 時也有 insertion point、由 `close()` 結束）、`end_pending`（`close()` 已經同步收完尾，剩下的在它排的 task 裡）、`generation`（`open()` 每換一次 parser 加一，讓正在跑的那一輪 parser 知道自己已經被換掉）。
 
-**`open()`**（frame 自己的文件，2a）照 HTML 的「document open steps」，依序：
+**`open()`**（frame 自己的文件）照 HTML 的「document open steps」，依序：
 
 1. XML 文件、throw-on-dynamic-markup-insertion counter 大於 0：`InvalidStateError`。
 2. 文件和 **entry realm** 的文件不同源：`SecurityError`（同源，不是 same origin-domain：靠 `document.domain` 拿得到的文件不能 `open`）。entry realm 用 `window.open` 的 URL 那個引數既有的寫法取：引數型別在取引數時要 front 記下 entry realm 的視窗（`Front::prepare_entry_window`），operation 裡讀出它的文件。
@@ -153,7 +156,7 @@ script 建的 parser 就是文件的 `DocumentLoader` 換一個新的 `Parser`�
 - **parser 正在執行 script**（寫進來的 script 裡呼叫 `close()`）：只標記。那個 script 是 `write` 的迴圈跑的，就在最外層的 `write` 回傳之前收尾（寫進來、排在那個 script 之後的文字先讀完）；是 `parse` 跑的（等到的外部 script），`parse` 接著讀到「輸入結束」就照平常的路收尾。Blink 的 `HTMLDocumentParser::AttemptToEnd` 也是在執行 script 時延後。
 - **parser 在等 script**：只標記；script 來了之後 `parse` 跑它、讀完剩下的、收尾。
 
-**寫進 script 建的 parser**：insertion point 在 parser 還在時都有定義。不是 parser 的 script（timer、事件）寫進來的 inline script，照規範會被擋 script 的樣式表擋住（那時 nesting level 是 1）：`write` 回傳，parser 等樣式表，之後照「等 script」的路接著跑。parser 自己的 script 寫的（nesting level 大於 1）照第 1 階段，當場跑。
+**寫進 script 建的 parser**：insertion point 在 parser 還在時都有定義。不是 parser 的 script（timer、事件）寫進來的 inline script，照規範會被擋 script 的樣式表擋住（那時 nesting level 是 1）：`write` 回傳，parser 等樣式表，之後照「等 script」的路接著跑。parser 自己的 script 寫的（nesting level 大於 1）照上面「`write` 的步驟」，當場跑。
 
 `write` 的迴圈在 prepare 每個寫進來的 script 之前，先送出它前面的 `<link>` 的樣式表的請求（`ScriptHost::send_sheet_fetches`，成員的 script host 多一個轉交；`parse` 在每個 script 之前做的同一件事）。樣式表要送出請求才算「擋 script」，少了這一步，一次寫進 `<link rel=stylesheet>` 和後面的 inline script 時（`open(); write(整頁); close()` 的常見寫法），請求要到 script 回傳之後才送，那個 script 不會等它。mutation test 抓到的：拿掉「nesting level 大於 1」那個條件沒有測試失敗，追下去才發現條件的另一半在同一次呼叫裡從來不成立。
 
@@ -176,20 +179,31 @@ renderer 這邊配合最後一條：entry 文件的網址不指 origin、而且 
 
 DOM 裡沒有「還排著的導覽請求」要丟：請求在要求它的那個操作結束時就交給 renderer 送出去了（`update_navigations`），`open()` 被呼叫時一律已經在 Browser 那邊。renderer 要求的導覽在要求它的那個 task 結束之前不會 commit（cancellation window），所以同一個 task 裡先導覽再 `open()` 一定停得掉；之後的 task 才 `open()`，commit 已經送出的話是它贏。
 
-沒有做的：規範在停掉導覽時也中止文件自己的請求（XHR 的 `abort`、`fetch` 被拒絕、圖片不再載入）。machopo 沒有「中止一份文件」這件事（停止鍵也只停 body），記成限制。
+沒有做的：規範在停掉導覽時也中止文件自己的請求（XHR 的 `abort`、`fetch` 被拒絕、圖片不再載入）。machopo 沒有「中止一份文件」這件事（停止鍵也只停 body），記成限制（已決定的事項第 12 條、「之後的可能」）。
 
 **mute iframe load**（已決定的事項第 9 條）：文件上兩個旗標，照規範的名字。發 iframe 元素的 `load` 的三個地方都走 `lifecycle::fire_iframe_load`（HTML 的 iframe load event steps）：子文件的「mute iframe load」設著就不發；否則設「iframe load in progress」、發事件、清掉。`Cx::open_document` 看到「iframe load in progress」設著就設「mute iframe load」。子文件自己的 window 的 `load` 不受影響。
 
-**沒有 frame 顯示的文件**（2c；`createHTMLDocument`、`DOMParser` 的 HTML 文件，和 frame 已經移除或已經換成別的文件的）走另一條比較短的路，因為它不跑 script、不收 body、沒有東西擋它：
+**沒有 frame 顯示的文件**（已決定的事項第 4 條；`createHTMLDocument`、`DOMParser` 的 HTML 文件，和 frame 已經移除或已經換成別的文件的）走另一條比較短的路，因為它不跑 script、不收 body、沒有東西擋它：
 
 - **`open()`**：同樣的檢查（XML、custom element、同源）之後，listener 清掉、子節點拿掉、`readyState` 變 `loading`，建一個不跑 script 的 parser（`<noscript>` 裡的是 markup）。文件的網址不變、不通知 Browser（規範只在 fully active 時換網址）。
 - **parser 放在哪**：打開它的那個 frame 的 `LocalFrame` 上的一張小表（文件的編號、parser）；entry 文件不在 frame 裡時（移除了的 iframe 的 function 被呼叫），放在建立這份文件的視窗的 frame。兩者都不在 frame 裡就不打開。那個 frame 換文件或被移除時 `LocalFrame` 整個換掉，表跟著釋放，不用另外寫釋放的程式；之後有人再 `write`，就是沒有 insertion point、重新隱含 `open`。
 - **`write()`**：整段當場讀完；碰到寫進來的 `</script>` 不停（script 不跑），接著讀。
 - **`close()`**：parser 讀到結尾、從表裡拿掉，`readyState` 同步變 `interactive`；`DOMContentLoaded` 和 `complete` 在一個 task 裡（DOM 的 element task，排在文件的 relevant window：建立它的視窗），沒有 `load`（規範：browsing context 是 null 就到此為止）。task 來的時候文件已經被重新打開就不做。frame 已經移除的文件，它的視窗的 task 不再跑，所以停在 `interactive`（規範的 task 也只在 fully active 的文件跑）。
 
-- **導覽送出去時中止文件**（已決定的事項第 11 條）：`history::update_navigations` 送出 script 要求的導覽（`To`、`Post`、`Reload`，host 的 client 收下、記成 `Pending::Sent`）之後，和 `frame_ops::navigate_child`（父文件設 `<iframe src>`）送出之後，呼叫 `document_loader::abort_for_navigation`。它看文件的 `LoadProgress`：`load` 已經排了或結束了的只取消還沒跑的 `javascript:` 網址；其他的把 loader 的 parser 和還沒讀的輸入丟掉（`DocumentLoader::cancel`：`generation` 加一，正在跑的那一輪 parser 回來時發現不是自己的就不放回去；`ended` 設起來，之後來的 body 不收）、還在 parse 的設「active parser was aborted」、`load` 記成結束、`readyState` 照「abort a parser」先 `interactive`（還在 parse 的才有）再 `complete`。沒有新的狀態。這是在要求導覽的那個 API 呼叫結束時做的，所以 script 的下一行已經看得到。網址的 scheme 不是 Browser 會替頁面載入的（`http`、`https`、`file`、`blob`、`data`、`about` 以外）就不中止。
-- **三個引數的 `open(url, name, features)`**：轉給文件的視窗的 `window.open`（表裡是 `open` 的第二個形式，照引數的個數選，第三個是 `undefined` 也算；回傳視窗或 null）。文件不是 fully active（沒有視窗，或它的 frame 已經顯示別的文件、被移除）丟 `InvalidAccessError`。Blink（`Document::open(isolate, url, name, features)`：`!domWindow()` 就丟）、WebKit（`openForBindings`：`!m_domWindow`）和 Gecko（`Document::Open`：沒有 inner window）都一樣，讀原始碼。
-- **沒有 frame 的文件**（`createHTMLDocument`、`DOMParser` 的）也能 `open`、`write`：它的 script 建的 parser 放在打開它的 frame 上，照文件存（已決定的事項第 4 條，細節見上面「沒有 frame 顯示的文件」）。`close()` 讀完就拿掉；打開它的 frame 的文件離開時跟著放掉。
+### 三個引數的 `open`
+
+`open(url, name, features)` 轉給文件的視窗的 `window.open`（表裡是 `open` 的第二個形式，照引數的個數選，第三個是 `undefined` 也算；回傳視窗或 null）。文件不是 fully active（沒有視窗，或它的 frame 已經顯示別的文件、被移除）丟 `InvalidAccessError`。Blink（`Document::open(isolate, url, name, features)`：`!domWindow()` 就丟）、WebKit（`openForBindings`：`!m_domWindow`）和 Gecko（`Document::Open`：沒有 inner window）都一樣，讀原始碼。
+
+### 導覽送出去時中止文件
+
+已決定的事項第 11 條。`history::update_navigations` 送出 script 要求的導覽（`To`、`Post`、`Reload`，host 的 client 收下、記成 `Pending::Sent`）之後，和 `frame_ops::navigate_child`（父文件設 `<iframe src>`）送出之後，呼叫 `document_loader::abort_for_navigation`。它看文件的 `LoadProgress`：
+
+- `load` 已經排了或結束了的：只取消還沒跑的 `javascript:` 網址。
+- 其他的：把 loader 的 parser 和還沒讀的輸入丟掉（`DocumentLoader::cancel`：`generation` 加一，正在跑的那一輪 parser 回來時發現不是自己的就不放回去；`ended` 設起來，之後來的 body 不收）、還在 parse 的設「active parser was aborted」、`load` 記成結束、`readyState` 照「abort a parser」先 `interactive`（還在 parse 的才有）再 `complete`。
+
+沒有新的狀態。這是在要求導覽的那個 API 呼叫結束時做的，所以 script 的下一行已經看得到。網址的 scheme 不是 Browser 會替頁面載入的（`http`、`https`、`file`、`blob`、`data`、`about` 以外）就不中止。
+
+一個做不到的地方：parser 正在建 custom element、它的 constructor 要求導覽時，這一輪已經交給 parser 的內容會讀到下一個 `</script>`（那個 script 不跑），因為 html5ever 的 tokenizer 在一輪裡停不下來；記成限制。
 
 ### 行號
 
@@ -199,13 +213,15 @@ html5ever 的 tokenizer 每讀到一個換行就把行號加一，寫進來的�
 
 - **`html` 的單元測試**（`crates/html/tests/it/`）：`Parser::write` 的順序：寫進去的在網路輸入之前；停在 `</script>` 時剩餘的不丟；`written` 先於 `input`；行號不被寫進來的換行推動。
 - **`dom_api` / `dom_js` 的測試**：上面「`write` 的步驟」每一條各一個（丟的例外、不做事的情況、巢狀的 script、外部 script 擋住後的順序、遞迴深度）。
-- **WPT**：`html/webappapis/dynamic-markup-insertion/` 的 `document-write/`、`document-writeln/`（第 1 階段），`opening-the-input-stream/`、`closing-the-input-stream/`（第 2 階段），逐項和 Chrome 的結果比。已經在清單裡、因為測試檔自己用了 `document.write` 而失敗的測試，重新產生預期結果。
-- **mutation test**：每個階段對新的行為跑。
+- **WPT**：`html/webappapis/dynamic-markup-insertion/` 的 `document-write/`、`document-writeln/`、`opening-the-input-stream/`、`closing-the-input-stream/` 四個目錄收進清單，不通過的逐項看過原因。已經在清單裡、因為測試檔自己用了 `document.write` 或 `open` 而失敗的測試，重新產生預期結果。
+- **mutation test**：每個階段對新的行為跑（結果在 `progress.md`）。
 - 不排效能的量測（Speedometer 沒有用到它）；文件的 parser 那條熱路只多「`written` 是不是空的」一個檢查。
 
 ### 分階段
 
-1. **parser 執行的 script 裡的 `write` 和 `writeln`**：輸入流、`write` 的步驟、throw-on-dynamic-markup-insertion counter 和遞迴深度、行號。沒有 insertion point、又該隱含 `open` 的情況留到第 2 階段；這一階段不單獨 merge（已決定的事項第 2 條）。
+照這個順序做完的（每一段的日期和檢查在 `progress.md`）：
+
+1. **parser 執行的 script 裡的 `write` 和 `writeln`**：輸入流、`write` 的步驟、throw-on-dynamic-markup-insertion counter 和遞迴深度、行號。沒有 insertion point、又該隱含 `open` 的情況在第 2 階段；這一階段不單獨 merge（已決定的事項第 2 條）。
 2. **`open`、`close` 和 script 建的 parser**，分三段，做完和第 1 階段一起 merge：
    - 2a：frame 自己的文件的 `open()` 和 `close()`（document open steps、script 建的 loader、`readyState`、「the end」），和 entry realm 的同源檢查（engine 呼叫事件 listener 時進入 callback 的 realm）。
    - 2b：沒有 insertion point 時 `write` 隱含的 `open`，和決定它做不做的 ignore-destructive-writes counter、active parser was aborted；停掉進行中的導覽；寫進別的同源視窗的文件時文件的網址換成 entry 的（每一種 callback 的 entry realm 一起）；mute iframe load。
@@ -275,7 +291,7 @@ html5ever 的 tokenizer 每讀到一個換行就把行號加一，寫進來的�
 
 10. **兩處照規範、不照 Blink**（2026-12-10）：`write` 只在隱含 `open` 時做同源檢查（WebKit 也是；Blink 每次 `write` 都檢查）；module script 也算進 ignore-destructive-writes counter（Blink 只記 use counter、照樣 `open`）。
 
-11. **頁面要求的導覽送出去時，當場中止目前的文件**（2026-12-11；照 Blink）。Blink 的 `location` setter 同步走到 `FrameLoader::WillStartNavigation` → `Document::Abort()` → `CancelParsing()`（讀原始碼）；Gecko 的 `nsDocShell::InternalLoad` → `StopInternal(STOP_NETWORK)` → `Document::StopDocumentLoad()` 設 `mParserAborted`（讀原始碼）；WebKit 在導覽的 policy 決定之後 `stopAllLoaders()` → `DocumentLoader::stopLoading()` → `cancelParsing()`（讀原始碼）。不選照規範排 task（沒有引擎這樣做，緊接著的 `write()` 還是會寫進去）、不選只擋 `load`（導覽被丟掉時要另外放行，多一個狀態）、不選不做。實作時加的一個例外（照 Gecko，不照 Blink）：導覽到 Browser 不替頁面載入的 scheme 不中止。Gecko 的 `InternalLoad` 對 `javascript:`、下載和外部協定都不停目前的文件（`if (!isJavaScript && !isDownload && !isExternalProtocol)`，讀原始碼），WebKit 要 policy 放行才停；Blink 沒有這個例外（`CancelProvisionalLoaderForNewNavigation` 無條件 `Abort()`，讀原始碼）。理由：`mailto:` 這類連結不該把載入中的頁面停掉，Browser 的導覽測試也靠這種導覽回報結果。
+11. **頁面要求的導覽送出去時，當場中止目前的文件**（2026-12-11；照 Blink）。Blink 的 `location` setter 同步走到 `FrameLoader::WillStartNavigation` → `Document::Abort()` → `CancelParsing()`（讀原始碼）；Gecko 的 `nsDocShell::InternalLoad` → `StopInternal(STOP_NETWORK)` → `Document::StopDocumentLoad()` 設 `mParserAborted`（讀原始碼）；WebKit 在導覽的 policy 決定之後 `stopAllLoaders()` → `DocumentLoader::stopLoading()` → `cancelParsing()`（讀原始碼）。不選照規範排 task（沒有引擎這樣做，緊接著的 `write()` 還是會寫進去）、不選只擋 `load`（導覽被丟掉時要另外放行，多一個狀態）、不選不做。實作時加的一個例外（照 Gecko，不照 Blink）：導覽到 Browser 不替頁面載入的 scheme 不中止。Gecko 的 `InternalLoad` 對 `javascript:`、下載和外部協定都不停目前的文件（`if (!isJavaScript && !isDownload && !isExternalProtocol)`，讀原始碼），WebKit 要 policy 放行才停；Blink 沒有這個例外（`CancelProvisionalLoaderForNewNavigation` 無條件 `Abort()`，讀原始碼）。理由：`mailto:` 這類連結不該把載入中的頁面停掉，Browser 的導覽測試也靠這種導覽回報結果。Blink 沒有例外這一點另外實測過：本機的 Chromium 158.0.8127.88 實測（2026-12-11；iframe 裡載入中的頁面把 `location.href` 設成沒有人處理的 scheme）：setter 回傳時 `readyState` 已經是 `complete`，接著的 `document.write` 不做事，後面的元素和 script 都沒有，`DOMContentLoaded` 和 iframe 的 `load` 都不發。看過這個結果之後確認留著例外（2026-12-11）：中止一份不會被換掉的文件對頁面只有壞處，代價是一份要和 Browser 的 `page_may_navigate_to` 一起維護的 scheme 清單；不選完全照 Blink（拿掉清單、改那 7 個測試的回報方式）。同一次實測看到的另一個差別：Chrome 中止時 `readyState` 從 `loading` 直接到 `complete`，machopo 照規範的「abort a parser」先經過 `interactive`（原本中止 parser 的路就是這樣，沒有改），記成限制。
 
 12. **`window.stop()` 和 `open()` 中止文件的 fetch 不放進這份**（2026-12-11）。Blink 的 `window.stop()` 和 `open()` 停導覽走的是同一個 `FrameLoader::StopAllLoaders`（停子 frame、`CancelParsing`、停子資源、取消導覽，讀原始碼），WebKit 的 `stopAllLoaders` → `DocumentLoader::stopLoading` 也是 `cancelParsing` 加 `stopLoadingSubresources`（讀原始碼）；machopo 沒有「中止一份文件的 fetch」這個動作，要動 renderer 的 fetch 追蹤和 XHR、`fetch()`、圖片各自的中止。之後另開一份一次做（停子資源、`window.stop()`、`open()` 的這一步）。不選現在加只中止 parser 的 `window.stop()`（明知不停子資源的 API，還要多一個取消導覽的訊息）。對應的 WPT（`aborted-parser.window`、`abort-while-navigating.window`、`abort-refresh-immediate.window`）照現況記預期結果。
 
