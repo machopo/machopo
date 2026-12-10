@@ -4,7 +4,9 @@
 window size=800x600
 navigate about:demo
 wait-loaded
-scroll-to #anchor-add
+# The box at the top of the page, the button under it: the button reads
+# the box's top row where it shows (`elementFromPoint`).
+scroll-to #anchor-box
 click #anchor-add
 wait-text #anchor-note "Added 1 line above: New 1 is at the top now, not C1."
 # Two and a half rows down: C2's bottom half at the top.
