@@ -775,6 +775,7 @@ struct RenderThread {
     pages: Vec<PageState>,
     pending_remote_frames: Vec<PendingRemoteFrame>,
     engine: Option<Box<dyn dom_api::ScriptEngine>>,
+    blob_reads: crate::blob::PendingBlobReads,
     thread: ThreadState,
 }
 
@@ -884,6 +885,7 @@ impl RenderThread {
             pages: Vec::new(),
             pending_remote_frames: Vec::new(),
             engine: None,
+            blob_reads: crate::blob::PendingBlobReads::default(),
             thread: ThreadState {
                 shared,
                 canvas_encoder,
@@ -2396,6 +2398,9 @@ impl RenderThread {
             | RendererMsg::IndexedDb {
                 worker: Some(_), ..
             }
+            | RendererMsg::Blob {
+                worker: Some(_), ..
+            }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
             RendererMsg::CreateSharedWorker(init) => {
@@ -2419,6 +2424,12 @@ impl RenderThread {
                     engine.indexed_db_event(scope_id, event);
                     self.send_harness_results();
                 }
+            }
+            RendererMsg::Blob {
+                worker: None,
+                event,
+            } => {
+                self.blob_reads.dispatch(event);
             }
             RendererMsg::UpdateVisualProperties(props) => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {

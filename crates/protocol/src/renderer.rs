@@ -930,6 +930,12 @@ pub enum RendererMsg {
         scope_id: u64,
         event: crate::indexed_db::IdbClientEvent,
     },
+    /// Asynchronous Blob registry stream reply routed directly to the worker
+    /// thread when `worker` is `Some`, or to the renderer main thread otherwise.
+    Blob {
+        worker: Option<crate::WorkerToken>,
+        event: crate::blob::BlobClientEvent,
+    },
     /// The answer to `RendererHostMsg::FetchResourceSync` (a renderer main
     /// thread synchronous `XMLHttpRequest`; Blink's `SyncLoadContext`).
     /// Redirects are followed on the browser side so the blocked main thread
@@ -2036,6 +2042,10 @@ pub enum RendererHostMsg {
     /// state on the IO thread and forwarded to the profile's background
     /// `indexed_db` thread without hopping through the UI thread.
     IndexedDb(crate::indexed_db::IdbHostRequest),
+    /// Renderer-to-browser Blob registry command (`Register`, `Read`, `Drop`)
+    /// validated against this renderer's capability table on the IO thread
+    /// without hopping through the UI thread.
+    Blob(crate::blob::BlobHostRequest),
     /// `BlobURLStore::Revoke`: `url`, within the partition of `loader` (and
     /// `worker`, if a worker asked), no longer stands for its blob. Sent
     /// after the loads asked for before it. Handled on the IO thread and

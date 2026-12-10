@@ -1376,6 +1376,7 @@ impl RenderProcessHost {
         let network = partition.network().clone();
         let host_network = network.clone();
         let dom_storage = partition.dom_storage().clone();
+        let blobs = partition.blobs().clone();
         let indexed_db = partition.indexed_db().clone();
         let host_indexed_db = indexed_db.clone();
         let file_access = Arc::new(AtomicBool::new(false));
@@ -1408,6 +1409,7 @@ impl RenderProcessHost {
                 ports: ports.clone(),
                 renderer_id,
                 network,
+                blobs,
                 dom_storage,
                 indexed_db,
                 idb_scopes: HashMap::new(),
@@ -2609,6 +2611,7 @@ enum IdbScopeKey {
 struct IoThreadHost {
     renderer_id: u64,
     network: NetworkContext,
+    blobs: ::blob_storage::BlobStorageContext,
     dom_storage: crate::dom_storage::DomStorageContext,
     indexed_db: crate::indexed_db::IndexedDbHost,
     /// Browser-allocated IndexedDB `ClientId` per execution context scope
@@ -2954,6 +2957,7 @@ impl IoThreadHost {
                 self.indexed_db.forget_renderer(self.renderer_id);
             }
             RendererHostMsg::IndexedDb(request) => self.handle_indexed_db(request),
+            RendererHostMsg::Blob(request) => self.handle_blob(request),
             // Script's cookies, to the network service at
             // once, in order (the frame's
             // `RestrictedCookieManager`); a bad one answered
@@ -3221,12 +3225,93 @@ impl IoThreadHost {
         );
     }
 
+    fn handle_blob(&self, request: protocol::blob::BlobHostRequest) {
+        use ::blob_storage::{ReadError, RendererId as BlobRendererId};
+        use protocol::blob::{BlobClientEvent, BlobError, BlobHostRequest};
+
+        let rid = BlobRendererId(self.renderer_id);
+        match request {
+            BlobHostRequest::Register { client_id, parts } => {
+                if self
+                    .blobs
+                    .register_from_renderer(rid, client_id, parts)
+                    .is_err()
+                {
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                }
+            }
+            BlobHostRequest::Read {
+                request_id,
+                worker,
+                id,
+                offset,
+                len,
+            } => {
+                if let Some(token) = worker {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    if lookup_worker(&loaders, &self.workers, token).is_none() {
+                        let _ = self.to_renderer.send(
+                            None,
+                            RendererMsg::Blob {
+                                worker: Some(token),
+                                event: BlobClientEvent::ReadStarted {
+                                    request_id,
+                                    result: Err(BlobError::ShuttingDown),
+                                    pipe: None,
+                                },
+                            },
+                        );
+                        return;
+                    }
+                }
+                match self.blobs.read_range_for_renderer(rid, id, offset, len) {
+                    Ok(stream) => {
+                        let _ = self.to_renderer.send(
+                            None,
+                            RendererMsg::Blob {
+                                worker,
+                                event: BlobClientEvent::ReadStarted {
+                                    request_id,
+                                    result: Ok(stream.expected_len),
+                                    pipe: Some(stream.consumer),
+                                },
+                            },
+                        );
+                    }
+                    Err(ReadError::Blob(err)) => {
+                        let _ = self.to_renderer.send(
+                            None,
+                            RendererMsg::Blob {
+                                worker,
+                                event: BlobClientEvent::ReadStarted {
+                                    request_id,
+                                    result: Err(err),
+                                    pipe: None,
+                                },
+                            },
+                        );
+                    }
+                    Err(ReadError::Capability(_)) => {
+                        (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                    }
+                }
+            }
+            BlobHostRequest::Drop { id } => {
+                if self.blobs.drop_renderer_blob(rid, id).is_err() {
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                }
+            }
+        }
+    }
+
     fn on_channel_closed(self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             load.client_gone();
         }
         self.network.revoke_blob_urls_of(self.renderer_id);
+        self.blobs
+            .forget_renderer(::blob_storage::RendererId(self.renderer_id));
         self.dom_storage.forget(self.renderer_id);
         self.indexed_db.forget_renderer(self.renderer_id);
         self.forward_on(Routed {
@@ -4214,6 +4299,114 @@ pub(crate) mod tests {
         host.indexed_db.close();
     }
 
+    #[test]
+    fn blob_registry_register_read_stale_worker_bad_message_and_disconnect() {
+        use ::blob_storage::RendererId as BlobRendererId;
+        use protocol::blob::{BlobClientEvent, BlobHostRequest, BlobPartWire, WireBlobId};
+        use protocol::{DedicatedWorkerToken, WorkerToken};
+
+        let (mut host, forwarded, renderer) = io_thread_host();
+        let rid = BlobRendererId(host.renderer_id);
+        let lease = host
+            .blobs
+            .register_bytes(bytes::Bytes::from_static(b"hello-blob"))
+            .unwrap();
+        let host_id = host.blobs.export_to_renderer(rid, &lease).unwrap();
+        drop(lease);
+
+        // Register a composite client alias, read a slice, and drain the returned data pipe.
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Register {
+            client_id: 1,
+            parts: vec![
+                BlobPartWire::Blob {
+                    id: host_id,
+                    offset: 6,
+                    len: 4,
+                },
+                BlobPartWire::Data(protocol::BigBuffer::from(b"!".to_vec())),
+            ],
+        })));
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
+            request_id: 11,
+            worker: None,
+            id: WireBlobId::Client(1),
+            offset: 0,
+            len: 5,
+        })));
+        let msgs = renderer.drain_browser_messages_for_testing();
+        assert_eq!(msgs.len(), 1);
+        let (_, msg) = msgs.into_iter().next().expect("blob read reply");
+        let RendererMsg::Blob {
+            worker: None,
+            event:
+                BlobClientEvent::ReadStarted {
+                    request_id: 11,
+                    result: Ok(5),
+                    pipe: Some(mut consumer),
+                },
+        } = msg
+        else {
+            panic!("unexpected blob reply: {msg:?}");
+        };
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while received.len() < 5 && std::time::Instant::now() < deadline {
+            match consumer.read(64) {
+                ipc::data_pipe::Read::Data(chunk) => received.extend_from_slice(&chunk),
+                ipc::data_pipe::Read::Empty => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                ipc::data_pipe::Read::Done => break,
+            }
+        }
+        assert_eq!(received, b"blob!");
+        assert!(forwarded.try_recv().is_err());
+
+        // Reading on behalf of an unknown/terminated worker short-circuits
+        // before touching `BlobStorageContext` (so it neither spawns a reader
+        // task nor reports a bad message).
+        let stale_worker = WorkerToken::Dedicated(DedicatedWorkerToken([99; 16]));
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
+            request_id: 12,
+            worker: Some(stale_worker),
+            id: WireBlobId::Host(777_777),
+            offset: 0,
+            len: 5,
+        })));
+        assert!(renderer.drain_browser_messages_for_testing().is_empty());
+        assert!(forwarded.try_recv().is_err());
+
+        // Reading or dropping an ungranted blob reports `BadMessageReason::InvalidBlobRequest`.
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
+            request_id: 13,
+            worker: None,
+            id: WireBlobId::Host(777_777),
+            offset: 0,
+            len: 5,
+        })));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Drop {
+            id: WireBlobId::Host(777_777),
+        })));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+
+        // `ForgetStorageAreas` keeps process-level blob grants alive until channel close.
+        let blobs = host.blobs.clone();
+        host.on_message(routed(RendererHostMsg::ForgetStorageAreas));
+        assert_eq!(blobs.entry_count(), 2);
+
+        host.on_channel_closed();
+        assert_eq!(blobs.entry_count(), 0);
+        blobs.close();
+        assert!(blobs.closed_by(std::time::Instant::now() + std::time::Duration::from_secs(2)));
+    }
+
     /// An `IoThreadHost` with no renderer and no thread: what it passes
     /// on, and the renderer's end of its queue (kept, so sends reach it).
     fn io_thread_host() -> (
@@ -4236,10 +4429,13 @@ pub(crate) mod tests {
         let (to_renderer, _to_compositor, from_browser) = renderer::channel();
         let (forward, forwarded) = crossbeam_channel::unbounded();
         ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
+        let network = NetworkContext::start(net::NetworkContextParams::default()).unwrap();
+        let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
         let host = IoThreadHost {
             ports,
             renderer_id,
-            network: NetworkContext::start(net::NetworkContextParams::default()).unwrap(),
+            network,
+            blobs,
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
             indexed_db: crate::indexed_db::IndexedDbHost::new(&crate::Profile::in_memory()),

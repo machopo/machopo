@@ -30,7 +30,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::BigBuffer;
+use crate::{BigBuffer, WorkerToken};
 
 /// Maximum number of flattened items allowed in a single registered blob
 /// (guards against exponential `new Blob([b, b])` expansion).
@@ -146,6 +146,43 @@ impl fmt::Display for BlobError {
 }
 
 impl std::error::Error for BlobError {}
+
+/// Renderer-to-browser Blob registry message handled directly on the IO thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobHostRequest {
+    /// Fire-and-forget registration of a composite blob under the calling
+    /// renderer's [`WireBlobId::Client`] namespace.
+    Register {
+        client_id: u64,
+        parts: Vec<BlobPartWire>,
+    },
+    /// Starts streaming `offset..offset + len` of `id` over a fresh
+    /// `ipc::data_pipe`. When `worker` is `Some`, the reply is posted straight
+    /// to that worker thread bypassing the renderer main thread.
+    Read {
+        request_id: u64,
+        worker: Option<WorkerToken>,
+        id: WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// Releases one capability reference previously granted via export or
+    /// `Register`.
+    Drop { id: WireBlobId },
+}
+
+/// Browser-to-renderer reply emitted in response to [`BlobHostRequest::Read`].
+#[derive(Debug, Serialize, Deserialize)]
+pub enum BlobClientEvent {
+    /// Outcome of initiating a streaming read. On `Ok(expected_len)`, `pipe`
+    /// carries the stream consumer; the read succeeds iff strictly
+    /// `expected_len` bytes arrive before `Read::Done`.
+    ReadStarted {
+        request_id: u64,
+        result: Result<u64, BlobError>,
+        pipe: Option<ipc::data_pipe::Consumer>,
+    },
+}
 
 #[cfg(test)]
 mod tests {

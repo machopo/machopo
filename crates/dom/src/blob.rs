@@ -1,15 +1,29 @@
-//! File API's `Blob` (Blink's `core/fileapi/blob.cc`): bytes that never
-//! change and a type; of no realm (no window keeps it). A `File` is a blob
-//! with a name and a modification time too (its `FileInfo`), the same GC
-//! type: `Blob`'s members take either, and its interface is the one its
-//! data says.
+//! File API's `Blob` (Blink's `core/fileapi/blob.cc`): immutable byte contents
+//! and a normalized MIME type, unbound to any realm. A `File` shares the same
+//! GC type and attaches [`FileInfo`] (`name` and `last_modified`).
+//!
+//! Purely local blobs stay in memory ([`BlobBacking::InMemory`]) without
+//! issuing browser IPC; browser-managed and composite remote blobs hold a
+//! thread-safe reference-counted [`RemoteBlob`] handle plus a local byte sub-range
+//! so `slice()` needs zero IPC and dropping the final clone releases the grant
+//! directly over the process-wide browser channel from whichever thread drops it.
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, JsEdge};
 
 use crate::{Cx, sites};
+
+/// Mirror of `protocol::blob::MAX_BLOB_BYTE_LENGTH` (`2^53 - 1`), kept here so
+/// `dom` stays decoupled from `protocol`. Checked by a compile-time assertion
+/// in `renderer`.
+pub const MAX_REMOTE_BLOB_BYTE_LENGTH: u64 = (1_u64 << 53) - 1;
+
+/// Mirror of `protocol::blob::MAX_INLINE_BLOB_UPLOAD_BYTES` (64 MiB), checked
+/// by a compile-time assertion in `renderer`.
+pub const MAX_REMOTE_INLINE_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a blob read resolves its promise with (`Cx::queue_blob_read`):
 /// `text()`'s string, or `arrayBuffer()`'s bytes (`bytes()`'s, a
@@ -56,29 +70,135 @@ impl<'gc> Cx<'_, 'gc> {
     }
 }
 
-/// A `Blob`: its bytes and type.
+/// Per-renderer capability identifier mirroring `protocol::blob::WireBlobId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteBlobId {
+    /// Grant exported by the browser process to this renderer.
+    Host(u64),
+    /// Alias minted by this renderer for a fire-and-forget composite register.
+    Client(u64),
+}
+
+/// One serialized part sent through [`RemoteBlobTransport::register_composite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteBlobPart {
+    /// Coalesced inline bytes uploaded alongside remote blob references.
+    Data(Vec<u8>),
+    /// Sub-range of an existing browser-managed blob granted to this renderer.
+    Blob {
+        id: RemoteBlobId,
+        offset: u64,
+        len: u64,
+    },
+}
+
+/// Thread-safe process channel hook used by [`RemoteBlob`] to register
+/// composite blobs synchronously into the ordered outbound IPC queue (before
+/// returning the new handle) and release grants on final `Drop`.
+pub trait RemoteBlobTransport: Send + Sync {
+    /// Mints a fresh non-zero client alias, enqueues the asynchronous register
+    /// message before returning so FIFO ordering precedes any later read or
+    /// drop from any thread, and returns the bound [`RemoteBlobId::Client`].
+    fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> RemoteBlobId;
+
+    /// Releases the single browser capability reference owned by `id`.
+    fn drop_blob(&self, id: RemoteBlobId);
+}
+
+struct RemoteBlobInner {
+    id: RemoteBlobId,
+    transport: Arc<dyn RemoteBlobTransport>,
+}
+
+impl Drop for RemoteBlobInner {
+    fn drop(&mut self) {
+        self.transport.drop_blob(self.id);
+    }
+}
+
+/// Shared RAII handle representing one capability grant in the browser's
+/// `BlobStorageContext` (mirrors Chromium's thread-safe `BlobDataHandle`).
+#[derive(Clone)]
+pub struct RemoteBlob(Arc<RemoteBlobInner>);
+
+impl RemoteBlob {
+    /// Wraps a browser capability grant `id` whose single reference is released
+    /// through `transport` once every clone in this process has been dropped.
+    pub fn new(id: RemoteBlobId, transport: Arc<dyn RemoteBlobTransport>) -> Self {
+        Self(Arc::new(RemoteBlobInner { id, transport }))
+    }
+
+    /// Underlying per-renderer capability identifier.
+    pub fn id(&self) -> RemoteBlobId {
+        self.0.id
+    }
+
+    /// Process transport backing this grant.
+    pub fn transport(&self) -> &Arc<dyn RemoteBlobTransport> {
+        &self.0.transport
+    }
+
+    /// Returns `true` when both handles share the exact same underlying grant.
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+}
+
+impl fmt::Debug for RemoteBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBlob")
+            .field("id", &self.0.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Underlying byte storage for a [`BlobData`].
+#[derive(Debug, Clone)]
+pub enum BlobBacking {
+    /// Purely renderer-local bytes shared via `Arc` across slices and clones.
+    InMemory {
+        bytes: Arc<[u8]>,
+        range: Range<usize>,
+    },
+    /// Browser-managed immutable blob slice identified by capability handle.
+    Remote {
+        handle: RemoteBlob,
+        range: Range<u64>,
+    },
+    /// Blob whose composition hit a local limit (inline bytes cap, maximum safe
+    /// length, or a broken input); holds zero backing bytes and reports a read
+    /// failure when consumed.
+    Broken,
+}
+
+/// One input fragment passed to [`BlobData::compose`].
+#[derive(Clone, Copy)]
+pub enum BlobComposePart<'a> {
+    Bytes(&'a [u8]),
+    Blob(&'a BlobData),
+}
+
+/// A `Blob`: its immutable data handle and JS wrapper edge.
 #[derive(GcObject)]
 pub struct Blob {
     data: External<BlobData>,
     wrapper: JsEdge,
 }
 
-/// A blob's bytes, a range of ones shared with the blob it was sliced from
-/// (and its slices), and its type. Shared by an `Arc`: more than one blob
-/// owns them, and a fetch's body, or a worker's message, takes them to
-/// another thread (Blink's `BlobDataHandle`, which is thread safe for it).
+/// A blob's cached logical length, normalized MIME type, optional `File`
+/// metadata, and backing storage (Blink's `BlobDataHandle`).
 #[derive(Debug, Clone)]
 pub struct BlobData {
-    bytes: Arc<[u8]>,
-    range: Range<usize>,
+    size: u64,
     type_: String,
     /// A `File`'s.
     file: Option<FileInfo>,
+    backing: BlobBacking,
 }
 
 /// What a `File` has beside its bytes and type: its name and its last
 /// modification, in milliseconds since the Unix epoch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfo {
     pub name: String,
     pub last_modified: i64,
@@ -87,25 +207,212 @@ pub struct FileInfo {
 impl BlobData {
     /// Of all of `bytes`, of type `type_` (normalized already).
     pub fn new(bytes: Vec<u8>, type_: String) -> Self {
-        let range = 0..bytes.len();
+        let len = bytes.len();
         Self {
-            bytes: bytes.into(),
-            range,
+            size: u64::try_from(len).unwrap_or(u64::MAX),
             type_,
             file: None,
+            backing: BlobBacking::InMemory {
+                bytes: bytes.into(),
+                range: 0..len,
+            },
         }
     }
 
     /// Of all of `bytes`, shared (a fetch's body's), of type `type_`
     /// (normalized already).
     pub fn from_shared(bytes: Arc<[u8]>, type_: String) -> Self {
-        let range = 0..bytes.len();
+        let len = bytes.len();
         Self {
-            bytes,
-            range,
+            size: u64::try_from(len).unwrap_or(u64::MAX),
             type_,
             file: None,
+            backing: BlobBacking::InMemory {
+                bytes,
+                range: 0..len,
+            },
         }
+    }
+
+    /// Wraps a browser-managed [`RemoteBlob`] of logical length `size`.
+    pub fn from_remote(handle: RemoteBlob, size: u64, type_: String) -> Self {
+        Self {
+            size,
+            type_,
+            file: None,
+            backing: BlobBacking::Remote {
+                handle,
+                range: 0..size,
+            },
+        }
+    }
+
+    /// Creates a locally broken blob carrying logical length `size` and zero
+    /// backing bytes (issues no browser IPC).
+    pub fn broken(size: u64, type_: String) -> Self {
+        Self {
+            size,
+            type_,
+            file: None,
+            backing: BlobBacking::Broken,
+        }
+    }
+
+    /// Composes `parts` using the default remote blob size and inline upload
+    /// limits.
+    pub fn compose_default(parts: &[BlobComposePart<'_>], type_: String) -> Self {
+        Self::compose(
+            parts,
+            type_,
+            MAX_REMOTE_INLINE_UPLOAD_BYTES,
+            MAX_REMOTE_BLOB_BYTE_LENGTH,
+        )
+    }
+
+    /// Composes `parts` into a single [`BlobData`].
+    ///
+    /// Inputs without any `Remote` or `Broken` part stay purely in memory with
+    /// zero IPC. When a `Remote` part is present, consecutive inline fragments
+    /// are coalesced and submitted via `register_composite` before the returned
+    /// handle escapes. Broken inputs, mismatched transports, inline bytes above
+    /// `max_inline_bytes`, or totals exceeding `max_byte_length` yield
+    /// [`BlobBacking::Broken`] locally without sending an invalid IPC message.
+    pub fn compose(
+        parts: &[BlobComposePart<'_>],
+        type_: String,
+        max_inline_bytes: usize,
+        max_byte_length: u64,
+    ) -> Self {
+        let mut total_size: u64 = 0;
+        let mut overflowed = false;
+        let mut has_broken = false;
+        let mut transport: Option<&Arc<dyn RemoteBlobTransport>> = None;
+
+        for part in parts {
+            let part_len = match part {
+                BlobComposePart::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                BlobComposePart::Blob(data) => {
+                    match &data.backing {
+                        BlobBacking::InMemory { .. } => {}
+                        BlobBacking::Remote { handle, .. } => {
+                            if let Some(first) = transport {
+                                if !Arc::ptr_eq(first, handle.transport()) {
+                                    has_broken = true;
+                                }
+                            } else {
+                                transport = Some(handle.transport());
+                            }
+                        }
+                        BlobBacking::Broken => has_broken = true,
+                    }
+                    data.size
+                }
+            };
+            match total_size
+                .checked_add(part_len)
+                .filter(|&sum| sum <= max_byte_length)
+            {
+                Some(next) => total_size = next,
+                None => {
+                    total_size = u64::MAX;
+                    overflowed = true;
+                }
+            }
+        }
+
+        if has_broken || overflowed {
+            return Self::broken(total_size, type_);
+        }
+
+        let Some(transport) = transport else {
+            let Ok(capacity) = usize::try_from(total_size) else {
+                return Self::broken(total_size, type_);
+            };
+            let mut out = Vec::with_capacity(capacity);
+            for part in parts {
+                match part {
+                    BlobComposePart::Bytes(bytes) => out.extend_from_slice(bytes),
+                    BlobComposePart::Blob(data) => {
+                        if let Some(bytes) = data.as_in_memory_bytes() {
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+            }
+            return Self::new(out, type_);
+        };
+
+        let mut wire_parts = Vec::new();
+        let mut pending_inline = Vec::new();
+        let mut inline_total: usize = 0;
+        let mut has_non_empty_remote = false;
+
+        for part in parts {
+            match part {
+                BlobComposePart::Bytes(bytes) => {
+                    let Some(next) = inline_total
+                        .checked_add(bytes.len())
+                        .filter(|&sum| sum <= max_inline_bytes)
+                    else {
+                        return Self::broken(total_size, type_);
+                    };
+                    inline_total = next;
+                    pending_inline.extend_from_slice(bytes);
+                }
+                BlobComposePart::Blob(data) => match &data.backing {
+                    BlobBacking::InMemory { bytes, range } => {
+                        let slice = &bytes[range.clone()];
+                        let Some(next) = inline_total
+                            .checked_add(slice.len())
+                            .filter(|&sum| sum <= max_inline_bytes)
+                        else {
+                            return Self::broken(total_size, type_);
+                        };
+                        inline_total = next;
+                        pending_inline.extend_from_slice(slice);
+                    }
+                    BlobBacking::Remote { handle, range } => {
+                        if data.size == 0 {
+                            continue;
+                        }
+                        if !pending_inline.is_empty() {
+                            wire_parts
+                                .push(RemoteBlobPart::Data(std::mem::take(&mut pending_inline)));
+                        }
+                        has_non_empty_remote = true;
+                        wire_parts.push(RemoteBlobPart::Blob {
+                            id: handle.id(),
+                            offset: range.start,
+                            len: data.size,
+                        });
+                    }
+                    BlobBacking::Broken => return Self::broken(total_size, type_),
+                },
+            }
+        }
+
+        if !has_non_empty_remote {
+            return Self::new(pending_inline, type_);
+        }
+        if !pending_inline.is_empty() {
+            wire_parts.push(RemoteBlobPart::Data(pending_inline));
+        }
+        let id = transport.register_composite(wire_parts);
+        Self::from_remote(
+            RemoteBlob::new(id, Arc::clone(transport)),
+            total_size,
+            type_,
+        )
+    }
+
+    /// Logical byte length of this blob (always available without IPC).
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Underlying backing representation.
+    pub const fn backing(&self) -> &BlobBacking {
+        &self.backing
     }
 
     /// A `File`'s: these bytes and type, with `file`'s name and time.
@@ -121,36 +428,81 @@ impl BlobData {
         self.file.as_ref()
     }
 
-    /// Its bytes, as a buffer of their own to share (the whole buffer, if
-    /// they are all of it): what goes to the browser with a blob URL.
-    pub fn shared_bytes(&self) -> Arc<[u8]> {
-        if self.range == (0..self.bytes.len()) {
-            self.bytes.clone()
-        } else {
-            self.bytes().into()
+    /// Inline bytes if this blob is purely renderer-local; `None` for remote
+    /// or broken blobs.
+    pub fn as_in_memory_bytes(&self) -> Option<&[u8]> {
+        match &self.backing {
+            BlobBacking::InMemory { bytes, range } => Some(&bytes[range.clone()]),
+            BlobBacking::Remote { .. } | BlobBacking::Broken => None,
         }
     }
 
+    /// Its bytes, as a buffer of their own to share (the whole buffer, if
+    /// they are all of it). Returns an empty buffer for remote or broken
+    /// backings; callers supporting browser-backed blobs inspect `backing()`.
+    pub fn shared_bytes(&self) -> Arc<[u8]> {
+        match &self.backing {
+            BlobBacking::InMemory { bytes, range } => {
+                if *range == (0..bytes.len()) {
+                    bytes.clone()
+                } else {
+                    bytes[range.clone()].into()
+                }
+            }
+            BlobBacking::Remote { .. } | BlobBacking::Broken => Arc::from([]),
+        }
+    }
+
+    /// Returns the inline byte slice for renderer-local blobs, or an empty
+    /// slice for remote or broken backings; callers supporting browser-backed
+    /// blobs inspect `backing()` instead.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[self.range.clone()]
+        self.as_in_memory_bytes().unwrap_or(&[])
     }
 
     pub fn type_(&self) -> &str {
         &self.type_
     }
 
-    /// The bytes from `start` to `end` of this one's (clamped to them, none
-    /// if `end` is before `start`), shared; of type `type_`.
-    pub fn slice(&self, start: usize, end: usize, type_: String) -> Self {
-        let len = self.range.len();
-        let (start, end) = (start.min(len), end.min(len));
-        let end = end.max(start);
-        Self {
-            bytes: self.bytes.clone(),
-            range: self.range.start.saturating_add(start)..self.range.start.saturating_add(end),
-            type_,
-            // A slice of a `File` is a `Blob`.
-            file: None,
+    /// The bytes from `start` to `end` of this blob (clamped to its logical
+    /// length, empty if `end <= start`), without issuing IPC; of type `type_`.
+    pub fn slice(&self, start: u64, end: u64, type_: String) -> Self {
+        let start = start.min(self.size);
+        let end = end.min(self.size).max(start);
+        let new_len = end.saturating_sub(start);
+        // A slice of a `File` is always a `Blob`.
+        match &self.backing {
+            BlobBacking::InMemory { bytes, range } => {
+                let start_off = usize::try_from(start).unwrap_or(range.len());
+                let end_off = usize::try_from(end).unwrap_or(range.len());
+                Self {
+                    size: new_len,
+                    type_,
+                    file: None,
+                    backing: BlobBacking::InMemory {
+                        bytes: bytes.clone(),
+                        range: range.start.saturating_add(start_off)
+                            ..range.start.saturating_add(end_off),
+                    },
+                }
+            }
+            BlobBacking::Remote { handle, range } => {
+                if new_len == 0 {
+                    // Avoid pinning a remote lease for an empty slice.
+                    return Self::new(Vec::new(), type_);
+                }
+                let new_start = range.start.saturating_add(start);
+                Self {
+                    size: new_len,
+                    type_,
+                    file: None,
+                    backing: BlobBacking::Remote {
+                        handle: handle.clone(),
+                        range: new_start..new_start.saturating_add(new_len),
+                    },
+                }
+            }
+            BlobBacking::Broken => Self::broken(new_len, type_),
         }
     }
 }
@@ -178,7 +530,32 @@ impl<'gc> Cx<'_, 'gc> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    #[derive(Default)]
+    struct MockTransport {
+        events: Mutex<Vec<String>>,
+        next_id: Mutex<u64>,
+    }
+
+    impl RemoteBlobTransport for MockTransport {
+        fn register_composite(&self, parts: Vec<RemoteBlobPart>) -> RemoteBlobId {
+            let mut next = self.next_id.lock().unwrap();
+            *next += 1;
+            let id = RemoteBlobId::Client(*next);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("register:{id:?}:{parts:?}"));
+            id
+        }
+
+        fn drop_blob(&self, id: RemoteBlobId) {
+            self.events.lock().unwrap().push(format!("drop:{id:?}"));
+        }
+    }
 
     /// A slice's range is within its blob's, which a slice of it is
     /// within in turn.
@@ -187,8 +564,150 @@ mod tests {
         let data = BlobData::new(b"abcdef".to_vec(), String::new());
         let slice = data.slice(1, 5, "x".into());
         assert_eq!(slice.bytes(), b"bcde");
-        assert!(Arc::ptr_eq(&data.bytes, &slice.bytes));
+        let (BlobBacking::InMemory { bytes: a, .. }, BlobBacking::InMemory { bytes: b, .. }) =
+            (data.backing(), slice.backing())
+        else {
+            panic!("expected in-memory backings");
+        };
+        assert!(Arc::ptr_eq(a, b));
         assert_eq!(slice.slice(2, 10, String::new()).bytes(), b"de");
         assert_eq!(slice.slice(3, 1, String::new()).bytes(), b"");
+    }
+
+    #[test]
+    fn remote_slice_is_local_zero_ipc_and_empty_releases_handle() {
+        let transport = Arc::new(MockTransport::default());
+        let handle = RemoteBlob::new(RemoteBlobId::Host(7), transport.clone());
+        let blob = BlobData::from_remote(handle, 100, "application/octet-stream".into()).with_file(
+            FileInfo {
+                name: "big.bin".into(),
+                last_modified: 42,
+            },
+        );
+        let sub = blob.slice(10, 60, "text/plain".into());
+        assert_eq!(sub.size(), 50);
+        assert!(sub.file().is_none());
+        assert!(sub.as_in_memory_bytes().is_none());
+        let sub2 = sub.slice(5, 200, String::new());
+        assert_eq!(sub2.size(), 45);
+        match (blob.backing(), sub2.backing()) {
+            (BlobBacking::Remote { handle: h1, .. }, BlobBacking::Remote { handle: h2, range }) => {
+                assert!(RemoteBlob::ptr_eq(h1, h2));
+                assert_eq!(*range, 15..60);
+            }
+            _ => panic!("expected remote backing"),
+        }
+        // Empty slice drops its reference to the remote handle immediately.
+        let empty = sub2.slice(20, 10, String::new());
+        assert_eq!(empty.size(), 0);
+        assert_eq!(empty.as_in_memory_bytes(), Some(&[][..]));
+        assert!(transport.events.lock().unwrap().is_empty());
+
+        drop(blob);
+        drop(sub);
+        assert!(transport.events.lock().unwrap().is_empty());
+        drop(sub2);
+        assert_eq!(*transport.events.lock().unwrap(), vec!["drop:Host(7)"]);
+    }
+
+    #[test]
+    fn remote_compose_coalesces_inline_and_marks_over_limit_broken_without_ipc() {
+        let transport = Arc::new(MockTransport::default());
+        let remote = BlobData::from_remote(
+            RemoteBlob::new(RemoteBlobId::Host(3), transport.clone()),
+            20,
+            String::new(),
+        );
+        let sub = remote.slice(4, 10, String::new());
+        let local = BlobData::new(b"cd".to_vec(), String::new());
+
+        let composed = BlobData::compose(
+            &[
+                BlobComposePart::Bytes(b"ab"),
+                BlobComposePart::Blob(&local),
+                BlobComposePart::Blob(&sub),
+                BlobComposePart::Bytes(b"!"),
+            ],
+            "text/plain".into(),
+            10,
+            100,
+        );
+        assert_eq!(composed.size(), 11);
+        assert!(matches!(
+            composed.backing(),
+            BlobBacking::Remote { handle, range } if handle.id() == RemoteBlobId::Client(1) && *range == (0..11)
+        ));
+        assert_eq!(
+            transport.events.lock().unwrap().as_slice(),
+            &[format!(
+                "register:Client(1):{:?}",
+                vec![
+                    RemoteBlobPart::Data(b"abcd".to_vec()),
+                    RemoteBlobPart::Blob {
+                        id: RemoteBlobId::Host(3),
+                        offset: 4,
+                        len: 6,
+                    },
+                    RemoteBlobPart::Data(b"!".to_vec()),
+                ]
+            )]
+        );
+
+        // Inline upload exceeding `max_inline_bytes` stays locally broken with zero extra IPC.
+        let over_inline = BlobData::compose(
+            &[
+                BlobComposePart::Bytes(b"12345"),
+                BlobComposePart::Blob(&sub),
+            ],
+            String::new(),
+            4,
+            100,
+        );
+        assert_eq!(over_inline.size(), 11);
+        assert!(matches!(over_inline.backing(), BlobBacking::Broken));
+        assert!(matches!(
+            over_inline.slice(0, 0, String::new()).backing(),
+            BlobBacking::Broken
+        ));
+        assert_eq!(transport.events.lock().unwrap().len(), 1);
+
+        // Exceeding `max_byte_length` or referencing a broken part stays broken with zero extra IPC.
+        let over_len = BlobData::compose(
+            &[BlobComposePart::Blob(&remote), BlobComposePart::Blob(&sub)],
+            String::new(),
+            10,
+            25,
+        );
+        assert!(matches!(over_len.backing(), BlobBacking::Broken));
+        let from_broken = BlobData::compose(
+            &[
+                BlobComposePart::Blob(&over_len),
+                BlobComposePart::Blob(&sub),
+            ],
+            String::new(),
+            10,
+            100,
+        );
+        assert!(matches!(from_broken.backing(), BlobBacking::Broken));
+        assert_eq!(transport.events.lock().unwrap().len(), 1);
+
+        // Mismatched transports produce a broken blob without issuing IPC.
+        let other_transport = Arc::new(MockTransport::default());
+        let other_remote = BlobData::from_remote(
+            RemoteBlob::new(RemoteBlobId::Host(9), other_transport),
+            5,
+            String::new(),
+        );
+        let mixed = BlobData::compose(
+            &[
+                BlobComposePart::Blob(&sub),
+                BlobComposePart::Blob(&other_remote),
+            ],
+            String::new(),
+            10,
+            100,
+        );
+        assert!(matches!(mixed.backing(), BlobBacking::Broken));
+        assert_eq!(transport.events.lock().unwrap().len(), 1);
     }
 }

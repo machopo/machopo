@@ -60,25 +60,61 @@ pub(crate) fn construct<'gc>(
             )));
         }
     };
-    let mut bytes = Vec::new();
-    for part in parts {
+    let has_non_memory = parts.iter().any(|part| {
+        matches!(
+            part,
+            BlobPart::Blob(blob) if cx.blob_data(*blob).as_in_memory_bytes().is_none()
+        )
+    });
+    let type_ = normalize_type(&options.r#type);
+    if !has_non_memory {
+        let mut bytes = Vec::new();
+        for part in parts {
+            match part {
+                BlobPart::String(text) if native => to_native_line_endings(text, &mut bytes),
+                BlobPart::String(text) => bytes.extend_from_slice(text.as_bytes()),
+                BlobPart::Bytes(part) => bytes.extend_from_slice(part),
+                BlobPart::Blob(blob) => bytes.extend_from_slice(cx.blob_data(blob).bytes()),
+            }
+        }
+        return Ok(cx.create_blob(BlobData::new(bytes, type_)));
+    }
+    enum Staged<'a> {
+        Slice(&'a [u8]),
+        Owned(Vec<u8>),
+        Blob(&'a BlobData),
+    }
+    let mut staged = Vec::with_capacity(parts.len());
+    for part in &parts {
         match part {
-            BlobPart::String(text) if native => to_native_line_endings(text, &mut bytes),
-            BlobPart::String(text) => bytes.extend_from_slice(text.as_bytes()),
-            BlobPart::Bytes(part) => bytes.extend_from_slice(part),
-            BlobPart::Blob(blob) => bytes.extend_from_slice(cx.blob_data(blob).bytes()),
+            BlobPart::String(text) if native => {
+                let mut buf = Vec::with_capacity(text.len());
+                to_native_line_endings(text, &mut buf);
+                staged.push(Staged::Owned(buf));
+            }
+            BlobPart::String(text) => staged.push(Staged::Slice(text.as_bytes())),
+            BlobPart::Bytes(part) => staged.push(Staged::Slice(part)),
+            BlobPart::Blob(blob) => staged.push(Staged::Blob(cx.blob_data(*blob))),
         }
     }
-    Ok(cx.create_blob(BlobData::new(bytes, normalize_type(&options.r#type))))
+    let compose_parts: Vec<dom::BlobComposePart<'_>> = staged
+        .iter()
+        .map(|part| match part {
+            Staged::Slice(bytes) => dom::BlobComposePart::Bytes(bytes),
+            Staged::Owned(bytes) => dom::BlobComposePart::Bytes(bytes),
+            Staged::Blob(data) => dom::BlobComposePart::Blob(data),
+        })
+        .collect();
+    Ok(cx.create_blob(BlobData::compose_default(&compose_parts, type_)))
 }
 
-/// `size`: a `double` holds it exactly (no blob is past 2^53 bytes).
+/// `size`: exact for every valid blob (capped at `2^53 - 1`, `Number.MAX_SAFE_INTEGER`).
 pub(crate) fn size<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Blob>) -> Result<f64, ApiError> {
     #[expect(
         clippy::cast_precision_loss,
-        reason = "a blob's bytes, in memory, are far fewer than 2^53"
+        reason = "valid blob lengths are bounded by MAX_REMOTE_BLOB_BYTE_LENGTH (2^53 - 1)"
     )]
-    Ok(cx.blob_data(this).bytes().len() as f64)
+    Ok(cx.blob_data(this).size() as f64)
 }
 
 pub(crate) fn blob_type<'gc>(
@@ -90,14 +126,12 @@ pub(crate) fn blob_type<'gc>(
 
 /// File API's relative position of a `slice()` argument in a blob of
 /// `size` bytes: from the end if negative, clamped to the blob.
-fn relative(position: i64, size: usize) -> usize {
-    let size = i64::try_from(size).unwrap_or(i64::MAX);
-    let position = if position < 0 {
-        size.saturating_add(position).max(0)
+fn relative(position: i64, size: u64) -> u64 {
+    if position < 0 {
+        size.saturating_sub(position.unsigned_abs())
     } else {
-        position.min(size)
-    };
-    usize::try_from(position).unwrap_or(0)
+        position.unsigned_abs().min(size)
+    }
 }
 
 /// `slice(start, end, contentType)`: a new blob of the bytes from `start`
@@ -111,7 +145,7 @@ pub(crate) fn slice<'gc>(
     content_type: Option<&str>,
 ) -> Result<Gc<'gc, Blob>, ApiError> {
     let data = cx.blob_data(this);
-    let size = data.bytes().len();
+    let size = data.size();
     let start = start.map_or(0, |start| relative(start, size));
     let end = end.map_or(size, |end| relative(end, size));
     let type_ = content_type.map_or_else(String::new, normalize_type);
@@ -200,5 +234,8 @@ mod tests {
         assert_eq!(relative(-3, 10), 7);
         assert_eq!(relative(-30, 10), 0);
         assert_eq!(relative(i64::MIN, 10), 0);
+        let over_i64 = i64::MAX.unsigned_abs().saturating_add(100);
+        assert_eq!(relative(-25, over_i64), over_i64.saturating_sub(25));
+        assert_eq!(relative(i64::MIN, over_i64), 99);
     }
 }

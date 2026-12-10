@@ -1877,6 +1877,7 @@ fn run_worker_loop(
     begin_frame: &mut Option<compositor::BeginFrameSubscription>,
 ) -> bool {
     let mut failed = false;
+    let mut blob_reads = crate::blob::PendingBlobReads::default();
     loop {
         if shared.stopping() {
             break;
@@ -2067,6 +2068,9 @@ fn run_worker_loop(
                 }
                 RendererMsg::IndexedDb { event, .. } => {
                     engine.indexed_db_event(event);
+                }
+                RendererMsg::Blob { event, .. } => {
+                    blob_reads.dispatch(event);
                 }
                 // An answer to a load it no longer waits for.
                 _ => {}

@@ -311,6 +311,7 @@ impl NetworkContextParams {
 #[derive(Clone)]
 pub struct NetworkContext {
     jobs: mpsc::UnboundedSender<Job>,
+    runtime_handle: tokio::runtime::Handle,
     blob_urls: blob::BlobUrlRegistry,
     /// The cookie database's thread: the last handle to go closes it, its
     /// changes written, whether or not the `NetworkService` thread has let
@@ -347,6 +348,7 @@ impl NetworkContext {
             }
             None => (http_cache::HttpCache::default(), None),
         };
+        let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("NetworkService".into())
             .spawn(move || {
@@ -359,6 +361,7 @@ impl NetworkContext {
                     .enable_all()
                     .build()
                     .expect("tokio runtime for the network service");
+                let _ = handle_tx.send(runtime.handle().clone());
                 runtime.block_on(async move {
                     let transport = http::HttpTransport::new(&params);
                     // The context's cookies and HTTP cache, which its
@@ -409,12 +412,25 @@ impl NetworkContext {
                     }
                 });
             })?;
+        let runtime_handle = handle_rx.recv().map_err(|_| {
+            std::io::Error::other("network service thread exited before creating tokio runtime")
+        })?;
         Ok(Self {
             jobs,
+            runtime_handle,
             blob_urls: blob::BlobUrlRegistry::default(),
             cookie_store,
             http_cache_store,
         })
+    }
+
+    /// Handle to the `NetworkService` thread's single-threaded Tokio runtime,
+    /// shared with sibling browser-side storage services in the same
+    /// `StoragePartition` (such as `blob_storage`) to avoid spawning an extra
+    /// runtime per partition. Callers must never invoke `block_on` on it from
+    /// inside runtime tasks.
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime_handle.clone()
     }
 
     /// Closes the profile's databases as machopo ends, whichever handles

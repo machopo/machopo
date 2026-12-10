@@ -378,6 +378,7 @@ name = "browser"
 version = "0.0.1"
 dependencies = [
  "base",
+ "blob_storage",
  "bytes",
  "crossbeam-channel",
  "dom_js",

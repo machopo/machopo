@@ -1053,6 +1053,10 @@ impl RendererSender {
             | RendererMsg::IndexedDb {
                 worker: Some(worker),
                 ..
+            }
+            | RendererMsg::Blob {
+                worker: Some(worker),
+                ..
             } => Some(*worker),
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))

@@ -70,6 +70,9 @@ pub enum BadMessageReason {
     /// An IndexedDB document scope reused with a different loader than the one
     /// it was initially authorized against.
     IndexedDbLoaderMismatch,
+    /// A Blob registry request carrying an invalid, unauthorized, duplicate,
+    /// out-of-range, or oversized inline payload.
+    InvalidBlobRequest,
     /// A dedicated worker created with a token already live in the renderer.
     WorkerTokenInUse,
     /// A request with no initiator (Chromium's `kNoInitiator`, which its

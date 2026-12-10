@@ -5,6 +5,7 @@
 use std::time::Instant;
 
 use base::AtomicSequenceNumber;
+use blob_storage::BlobStorageContext;
 use net::{NetworkContext, NetworkContextParams};
 
 use crate::indexed_db::IndexedDbHost;
@@ -27,6 +28,7 @@ const CACHE_DIRNAME: &str = "Cache";
 pub struct StoragePartition {
     id: StoragePartitionId,
     network: NetworkContext,
+    blobs: BlobStorageContext,
     dom_storage: DomStorageContext,
     indexed_db: IndexedDbHost,
     /// The router of the message pipes between its renderers.
@@ -40,13 +42,16 @@ impl StoragePartition {
     /// the profile's folder if it has one, its HTTP cache in the profile's
     /// cache folder (`ProfileImpl`'s `GetUserCacheDirectory`).
     pub fn new(profile: &Profile, network: NetworkContextParams) -> std::io::Result<Self> {
+        let network = NetworkContext::start(NetworkContextParams {
+            data_directory: profile.dir().map(std::path::Path::to_path_buf),
+            http_cache_directory: profile.cache_dir().map(|dir| dir.join(CACHE_DIRNAME)),
+            ..network
+        })?;
+        let blobs = BlobStorageContext::new(network.runtime_handle());
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
-            network: NetworkContext::start(NetworkContextParams {
-                data_directory: profile.dir().map(std::path::Path::to_path_buf),
-                http_cache_directory: profile.cache_dir().map(|dir| dir.join(CACHE_DIRNAME)),
-                ..network
-            })?,
+            network,
+            blobs,
             dom_storage: DomStorageContext::new(profile)?,
             indexed_db: IndexedDbHost::new(profile),
             ports: crate::port_router::PortRouting::default(),
@@ -60,6 +65,10 @@ impl StoragePartition {
 
     pub fn network(&self) -> &NetworkContext {
         &self.network
+    }
+
+    pub fn blobs(&self) -> &BlobStorageContext {
+        &self.blobs
     }
 
     pub fn dom_storage(&self) -> &DomStorageContext {
@@ -96,11 +105,18 @@ impl StoragePartition {
             reason = "seconds from now: within any clock's range"
         )]
         let deadline = start + shutdown::PROFILE_LIMIT;
+        // Abort blob stream reads first so external file handles release before
+        // profile databases finish closing on Windows.
+        self.blobs.close();
         self.content_settings.close();
         self.dom_storage.close();
         self.indexed_db.close();
         self.network.close();
-        let mut late = self.network.closed_by(deadline);
+        let mut late = Vec::new();
+        if !self.blobs.closed_by(deadline) {
+            late.push("the blob stream readers");
+        }
+        late.extend(self.network.closed_by(deadline));
         if !self.dom_storage.closed_by(deadline) {
             late.push("the localStorage database");
         }

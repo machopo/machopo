@@ -30,6 +30,7 @@
     )
 )]
 
+mod blob;
 mod canvas;
 mod canvas_encoder;
 mod canvas_raster;
