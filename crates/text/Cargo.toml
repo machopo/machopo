@@ -16,6 +16,8 @@ workspace = true
 
 [dependencies]
 base.workspace = true
+brotli-decompressor.workspace = true
+flate2.workspace = true
 fontique.workspace = true
 gfx.workspace = true
 harfrust.workspace = true

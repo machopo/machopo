@@ -19,6 +19,7 @@ pub mod fonts;
 pub mod ink;
 pub mod line;
 pub mod shape;
+pub mod web_font;
 
 pub use analysis::{
     AnalysisOptions, AnalysisRun, Analyzer, BaseDirection, BidiAnalysis, CharFlags, LineBreakRule,
@@ -44,4 +45,8 @@ pub use shape::{
     Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, LineRoom, PlainCluster, PlainEnd,
     PlainStretch, RunParts, RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStats, ShapeStyle,
     ShapedGlyph, ShapedRun, ShapedText, SpanCluster, Stretch, StretchPlace, StyleRange, sums_apart,
+};
+pub use web_font::{
+    DecodedWebFont, MAX_WEB_FONT_COLLECTION_FACES, MAX_WEB_FONT_INPUT_BYTES,
+    MAX_WEB_FONT_OUTPUT_BYTES, MAX_WEB_FONT_TABLES, WebFontError, WebFontFormat, decode_web_font,
 };

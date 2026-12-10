@@ -5,7 +5,7 @@
 ## 邊界與相依規則
 
 - 不依賴 `dom`、`css`、`computed_style`、`taffy`、`protocol`、`browser` 或 `ui`（`scripts/sanity.py` 檢查）。
-- 底層使用未修改的 crates.io 上游 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`icu_properties`、`icu_segmenter`、`icu_normalizer` 與 `unicode-bidi`（關閉 `hardcoded-data`，直接以 `icu_properties` 實作 `BidiDataSource`）。
+- 底層使用未修改的 crates.io 上游 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`flate2`、`brotli-decompressor`、`icu_properties`、`icu_segmenter`、`icu_normalizer` 與 `unicode-bidi`（關閉 `hardcoded-data`，直接以 `icu_properties` 實作 `BidiDataSource`）。
 - 沒有 `unsafe`；所有整數運算與轉型遵循 `crates/base/README.md` 的規則。
 
 ## 模組
@@ -26,6 +26,7 @@
     - `ShapedText::stretch(range, until, spacing, backwards)` 是一行的一片文字（一個 run 裡、到樣式換的地方為止的 cluster）的頭尾和寬度：簡單的 run、沒有 spacing、表已經建了時是表上兩個位置相減，和斷行時算的是同一個數；否則（有 spacing、run 不簡單、或表還沒建）逐個 cluster 讀。選哪一條只寫在一個地方（`ShapedText::advance_of`）：哪些文字能讀位置表的條件變了，改那裡。逐個讀的很少：一行先斷了才建，那時表已經在了。
     - 所以同一段文字的寬度，照「加起來」和照「位置相減」差在最後幾個 bit；斷行、量寬度、建行三處讀同一張表，彼此一致。新的讀法要寬度時也從這裡問，不要自己把 cluster 的寬度加起來和行寬比。
 - `line`：單行文字排版（`shape_line`）與單行 cluster 幾何查詢（byte offset ↔ 視覺 x 座標、視覺選取區段）。
+- `web_font`：Web font 容器解碼與結構驗證（對應 Blink `web_font_decoder.cc`）：`decode_web_font()` 接收不可變 `&[u8]`，支援 Raw SFNT（TTF／OTF）、Raw TTC（v1／v2）、WOFF 1.0（`wOFF`，以 `flate2` 有界解壓；檔尾 metadata 依 WOFF 1.0 §6 `SHOULD` 容許 `0..=3` 個零填充位元組）與 WOFF 2.0（`wOF2`，以 `brotli-decompressor` 有界解壓，含 `CollectionHeader` v1／v2 共享表偏移、v2 零化 DSIG 欄、`glyf`／`loca` 重建［含 `OVERLAP_SIMPLE` 與 composite glyph］與 `hmtx` 還原）；套用 `MAX_WEB_FONT_INPUT_BYTES`（32 MiB）、`MAX_WEB_FONT_OUTPUT_BYTES`（64 MiB）、`MAX_WEB_FONT_TABLES`（256）與 `MAX_WEB_FONT_COLLECTION_FACES`（256）上限，重組時依 tag 升冪排列各 face 目錄並統一重算 table checksum 與 `head.checkSumAdjustment`，最後以 `read-fonts` 驗證每個 face 具合法 `head`（`unitsPerEm != 0`）、`maxp` 與 `cmap`。
 - `ink`：glyph 的 ink 範圍（`GlyphInk`，在 `FontContext` 的 `glyph_ink`；Blink 的 `SimpleFontData` 記的 glyph bounds）。每個字型（blob 和 index）、字級、合成粗體和斜體、variation 座標一份（`strike`），每個 glyph 第一次問時才量，以 px 存、相對於它的原點、y 往下：skrifa 取的外框線控制點的範圍，照 `raster` 畫的時候合成粗體和斜體（兩邊用 `gfx` 的 `embolden_side`、`slant`），點陣的 glyph 是它畫的矩形（尺寸從 PNG 的 IHDR 讀），沒有外框線也不是點陣的是空的。256 個 glyph 一頁、頁數到 1 MiB 時整份丟掉；debug build 用記住的那一份時重量比對。查一個 glyph 有兩種：`StrikeInk::kept` 只讀記住的（沒量過的回 `None`，裡面沒有呼叫），`glyph` 沒量過就量（量的那一段是另一個不 inline 的函式）。走一段文字每個 glyph 的迴圈用 `kept`：迴圈裡有呼叫時，即使不會走到，累加的值每個 glyph 都要存進 stack 再讀回來（呼叫會用掉所有浮點 register），沒量過的 glyph（那個 strike 第一次碰到的）另外走一次用 `glyph`。用的人：layout 做文字 fragment 和 SVG 文字時量它們的 ink（`layout` 的 `BoxTree` 排版時把它借走、排完還回來），canvas 的 `measureText`（`ink_bounds`：一串 `gfx::GlyphRun` 的 ink 合起來）。
 
 ## 測試

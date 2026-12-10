@@ -7,7 +7,7 @@
 
 ## 摘要
 
-在 machopo 實作 CSS Fonts Level 4 的 `@font-face` Web Fonts 桌面實用核心（決定 `1A`、`2B`、`3A`、`4A`、`5B`）：在 `crates/text` 以純 safe Rust、零新增外部 crate 實作字型容器解碼與驗證（Raw TTF／OTF／TTC、WOFF 1.0 複用既有 `flate2`、WOFF 2.0 複用既有 `brotli-decompressor`，解碼後設大小上限並以 `read-fonts` 驗證 `unitsPerEm != 0`）；在 `crates/css` 解析與序列化 `@font-face`（`font-family`、`src`［`url()`、`format()`、`tech()` 過濾、`local()`］、`font-weight`／`font-style`／`font-stretch` 單值與範圍、`unicode-range`、`font-display`）並於 `RuleSet` 支援 `@media`／`@supports`／`@layer` 收集，同步於 JS 側暴露 `CSSFontFaceRule`（不擴充 `dom_wasm` WIT）；系統字型維持 renderer main thread 共用的 `FontContext`，每份文件各自持有一份不可變 `Arc<DocumentFontSet>`（帶單調 `doc_fonts_id: u64` 納入 `ResolvedFonts` 與 `ShapeContext` 快取鍵）疊在 `FontSelector` 前方；網路端新增 `RequestDestination::Font`（`RequestMode::Cors`、匿名 `same-origin` credentials），於 renderer 端建立 per-renderer 去重快取（`(url, origin_key)`，隨文件卸載釋放引用）並以惰性背景執行緒解碼，完成後更新 `DocumentFontSet` 並重排重繪 DOM／SVG 文字與 `Window` 端 `<canvas>` 2D。全程純 safe Rust、零新增 `unsafe`、不改 `Cargo.lock`、`raster`、`compositor` 或 `viz`，分 4 個階段落地。
+在 machopo 實作 CSS Fonts Level 4 的 `@font-face` Web Fonts 桌面實用核心（決定 `1A`、`2B`、`3A`、`4A`、`5B`）：在 `crates/text` 以純 safe Rust、零新增外部 crate 實作字型容器解碼與驗證（Raw TTF／OTF／TTC、WOFF 1.0 複用既有 `flate2`、WOFF 2.0 複用既有 `brotli-decompressor`，解碼後設大小上限並以 `read-fonts` 驗證 `unitsPerEm != 0`）；在 `crates/css` 解析與序列化 `@font-face`（`font-family`、`src`［`url()`、`format()`、`tech()` 過濾、`local()`］、`font-weight`／`font-style`／`font-stretch` 單值與範圍、`unicode-range`、`font-display`）並於 `RuleSet` 支援 `@media`／`@supports`／`@layer` 收集，同步於 JS 側暴露 `CSSFontFaceRule`（不擴充 `dom_wasm` WIT）；系統字型維持 renderer main thread 共用的 `FontContext`，每份文件各自持有一份不可變 `Arc<DocumentFontSet>`（帶單調 `doc_fonts_id: u64` 納入 `ResolvedFonts` 與 `ShapeContext` 快取鍵）疊在 `FontSelector` 前方；網路端新增 `RequestDestination::Font`（`RequestMode::Cors`、匿名 `same-origin` credentials），於 renderer 端建立 per-renderer 去重快取（`(url, origin_key)`，隨文件卸載釋放引用）並以惰性背景執行緒解碼，完成後更新 `DocumentFontSet` 並重排重繪 DOM／SVG 文字與 `Window` 端 `<canvas>` 2D。全程純 safe Rust、零新增 `unsafe`、零新增外部 crate、不改 `raster`、`compositor` 或 `viz`，分 4 個階段落地。
 
 ## 動機
 
@@ -19,7 +19,7 @@
 現有架構已具備大部分底座：
 
 - `crates/gfx/src/lib.rs` 的 `gfx::FontData` 已直接攜帶 `Arc<dyn AsRef<[u8]> + Send + Sync>`、`index` 與 `id`，且 tile raster 與 canvas raster 皆位於 renderer process 內，因此無須改動 `raster`、`compositor`、`viz` 或 `viz_platform`。
-- `Cargo.toml` 的 `[workspace.dependencies]` 已釘選 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`flate2`、`brotli-decompressor`（以及測試用的 `write-fonts`），不須引入新外部 crate 或修改 `Cargo.lock`。
+- `Cargo.toml` 的 `[workspace.dependencies]` 已釘選 `fontique`、`harfrust`、`skrifa`、`read-fonts`、`flate2`、`brotli-decompressor`（以及測試用的 `write-fonts`），不須引入新外部 crate（`Cargo.lock` 僅於 `text` 套件的 `dependencies` 補上兩條既有邊）。
 - `crates/css/src/rule_set.rs` 與 `crates/style/src/lib.rs` 已建立 `@keyframes` 的跨 stylesheet 與 `@layer`／`@media`／`@supports` 收集模式，且 `crates/css/src/css_url_data.rs` 已提供相對 URL 解析所需的 `CssUrlData`。
 - `crates/renderer/src/canvas_encoder.rs` 已驗證 renderer 內惰性單條背景執行緒與 `style::StylePool` 隔離、完成後以 `MainThreadTask` 回報的模式。
 - `crates/renderer/src/render_thread/documents.rs` 與 `crates/dom/src/image.rs` 已建立 per-renderer 去重快取（`ImageCacheKey`）、origin 區隔與文件 unload／discard 釋放引用的慣例。
@@ -75,11 +75,11 @@
 在 `crates/text` 新增純 safe Rust 的 Web Font 解碼模組（於 `crates/text/Cargo.toml` 複用 workspace 既有的 `flate2` 與 `brotli-decompressor`；`unsafe_code = "deny"`，所有整數運算遵守 `crates/base/README.md`）：
 
 - 入口吃不可變 `&[u8]`（原始下載 bytes），依前 4-byte magic signature 分派：
-  - **Raw SFNT／TTC**（`\x00\x01\x00\x00`、`OTTO`、`true`、`ttcf`）：檢查總大小上限，直接驗證。
-  - **WOFF 1.0**（`wOFF`）：驗證 header、padding（4-byte 邊界零填充或對齊檢查，細節於第 1 階段確認）、表目錄無溢位與無重疊、逐表以 `flate2` 解壓至限定長度（`origLength`）並重組 SFNT header 與 table directory（重算 searchRange／entrySelector／rangeShift）。
-  - **WOFF 2.0**（`wOF2`）：依 W3C WOFF File Format 2.0 規範實作 `UIntBase128`／`255UInt16` 讀取、63 個 known table tag 映射、整包 payload 以 `brotli-decompressor` 有界串流解壓、還原 transformed `glyf` 與 `loca`（含 simple／composite glyph、triplet 座標、bbox stream、instruction stream 與 `head.indexToLocFormat`）、還原 transformed `hmtx`（由重建後的 glyph `xMin` 填補 `lsb`），並組裝合法 SFNT bytes。
-- **解碼上限**：原始輸入與解壓輸出皆施加硬上限（防止 zip／brotli bomb 耗盡記憶體；確切常數與 TTC collection 支援策略於第 1 階段開工前確認）。
-- **結構驗證**：透過 `read-fonts` 驗證表目錄可解析，並沿用 `crates/text/src/fonts.rs` 的 `font_has_usable_em()` 確認具非零 `unitsPerEm` 的可用 `head` 表與有效 face（以及可用 `cmap` 供後續字元選取）；無效檔案一律回傳結構化錯誤（不 panic），由呼叫端推進到下一個 `src` 候選。
+  - **Raw SFNT／TTC**（`\x00\x01\x00\x00`、`OTTO`、`true`、`ttcf`）：檢查總大小上限（`32 MiB`，`1-2A`；表數／TTC face 數各上限 `256`），直接驗證。
+  - **WOFF 1.0**（`wOFF`）：驗證 header（保留欄為 `0`、宣告 `length` 與輸入一致、metadata／private 區塊合法且不重疊，檔尾 metadata 依 WOFF 1.0 §6 `SHOULD` 容許 `0..=3` 個 `0x00` padding byte）、表目錄按 tag 嚴格升冪且無溢位重疊、4-byte 零填充（`1-3A`）、`compLength <= origLength`、逐表以 `flate2` 有界解壓且實際長度精確等於 `origLength`，並重組 SFNT header 與 table directory（重算 searchRange／entrySelector／rangeShift、各表 checksum 與 `head.checkSumAdjustment`）。
+  - **WOFF 2.0**（`wOF2`）：依 W3C WOFF File Format 2.0 規範實作 `UIntBase128`／`255UInt16` 讀取、63 個 known table tag 映射、header 保留欄與 metadata／private 區塊驗證、單一字型與 Font Collection（`ttcf` v1／v2 `CollectionHeader`，依 `1-1B` 共用實體 table 偏移並以三組 0 填寫 v2 DSIG 欄，每 face 依 tag 升冪重建 `TableRecord`）、整包 payload 以 `brotli-decompressor` 有界串流解壓並驗證精確消耗完畢、per-face 還原 transformed `glyf` 與 `loca`（含 simple／composite glyph、triplet 座標、bbox stream、instruction stream 與 `head.indexToLocFormat`，禁止共享 transformed `glyf` 卻配不同 `loca`）、per-face 還原 transformed `hmtx`（`flags` 至少省略一組 `lsb`，由重建後的 glyph `xMin` 填補），並重組 SFNT／TTC bytes（統一重算 checksum 與 `head.checkSumAdjustment`）。
+- **解碼上限（`1-2A`）**：原始輸入上限 `32 MiB`、解壓後 SFNT／TTC 輸出上限 `64 MiB`、表數量上限 `256`、TTC face 數量上限 `256`；解壓串流一律讀到 `limit + 1` 即中止，絕不盲信 header 的 `totalSfntSize` 直接預配置整塊記憶體。
+- **結構驗證（`1-3A`）**：透過 `read-fonts` 驗證表目錄可解析，並確認目標 face（及 collection 各 face 索引可讀）具合法 `head`（`unitsPerEm != 0`，沿用 `crates/text/src/fonts.rs` 的 `font_has_usable_em()`）、`maxp`（`numGlyphs` 可讀）與 `cmap` 表；不因來源 WOFF 1.0 `origChecksum` 或 Raw SFNT 舊 checksum 誤差拒絕有效字型；無效檔案一律回傳結構化錯誤（不 panic），由呼叫端推進到下一個 `src` 候選。
 
 ### 2. `@font-face` 解析、`RuleSet` 收集與 `CSSFontFaceRule`（`crates/css`、`crates/style`、`crates/dom`、`crates/dom_api`、`crates/dom_js`）
 
@@ -187,16 +187,18 @@
 2026-12-10：
 
 1. **`1A`（功能範圍）**：實作 CSS Fonts 4 `@font-face` 桌面實用核心——解析 `font-family`、`src`（`url()`、`format()`、`tech()` 過濾、`local()`）、`font-weight`／`font-style`／`font-stretch` 單值與範圍、`unicode-range`、`font-display`；支援依字元命中惰性 CORS 抓取、等待已觸發字型再完成 `load`、JS 側 `CSSFontFaceRule`（不擴充 `dom_wasm` WIT），並套用於 DOM／SVG 文字與 `Window` `<canvas>` 2D。暫排除 `document.fonts`／`FontFace`、worker Web Font、metric override descriptor（`size-adjust`／`*-override`）、`@font-face` 內 `font-feature-settings`／`font-variation-settings` 與 EOT／SVG font。不選 `1B`（範圍倍增且鄰近 `0185` worker／`BufferSource` 邊界）與 `1C`（無 `unicode-range` 在多子集真實網站上幾乎不可用）。
-2. **`2B`（字型格式與解碼器）**：零新增外部 crate、不改 `Cargo.lock`，在 `crates/text` 以純 safe Rust 支援 Raw SFNT／TTC、WOFF 1.0（複用既有 `flate2`）與 WOFF 2.0（複用既有 `brotli-decompressor`），含輸入與解壓大小上限及 `read-fonts`／`unitsPerEm != 0` 驗證（不引入 C++ `ots`）。不選 `2A`（需新增外部 WOFF2 相依並審查維護與 `unsafe`）與 `2C`（缺少 `.woff2` 無法涵蓋絕大多數現代網站）。
+2. **`2B`（字型格式與解碼器）**：零新增外部 crate（`Cargo.lock` 僅於 `text` 補上兩條既有相依邊），在 `crates/text` 以純 safe Rust 支援 Raw SFNT／TTC、WOFF 1.0（複用既有 `flate2`）與 WOFF 2.0（複用既有 `brotli-decompressor`），含輸入與解壓大小上限及 `read-fonts`／`unitsPerEm != 0` 驗證（不引入 C++ `ots`）。不選 `2A`（需新增外部 WOFF2 相依並審查維護與 `unsafe`）與 `2C`（缺少 `.woff2` 無法涵蓋絕大多數現代網站）。
 3. **`3A`（Per-document 隔離與 `FontSelector` 整合）**：系統字型維持 renderer main thread 共用的 `FontContext`，每份文件持有不可變快照 `Arc<DocumentFontSet>` 疊在 `FontSelector` 前方，以 scoped 方式綁定並把單調遞增 `doc_fonts_id: u64`（無 `@font-face` 為 `0`）併入 `ResolvedFonts` 與 `ShapeContext` 快取鍵，兼顧嚴格隔離、自然回收與多 frame 不互相清空 shaping 快取。不選 `3B`（寫入共用 `fontique::Collection` 無法回收舊頁 family）與 `3C`（每份文件複製完整 `TextContext` 造成記憶體與查詢浪費）。
 4. **`4A`（抓取去重、解碼執行緒與快取邊界）**：新增 `RequestDestination::Font`，遠端字型固定採匿名 CORS（`RequestMode::Cors`、`same-origin` credentials）；於 renderer 端維護 per-renderer `FontResourceCache`（依 `(url, origin_key)` 去重並隨文件卸載釋放引用），於 renderer 內惰性背景執行緒執行純 safe Rust 解碼與驗證，完成後經 `MainThreadTask` 回主執行緒重建 `DocumentFontSet` 並觸發失效重繪。不選 `4B`（大顆 CJK／可變 `.woff2` 會阻塞 main thread）與 `4C`（在 Browser process 解碼不可信字型擴大攻擊面）。
 5. **`5B`（分階段切法）**：拆為 4 個階段落地（第 1 段純 `crates/text` 容器解碼與驗證 → 第 2 段 `css` `@font-face` 解析／收集與 `CSSFontFaceRule` → 第 3 段 `RequestDestination::Font`、`DocumentFontSet` 與 `renderer` 抓取／快取／背景解碼／`font-display`／DOM 與 `<canvas>` 重排 → 第 4 段動態規則更新、`about:demo`／情境、WPT／reftest 納管與文件收尾）。不選 `5A`（第 1 段同時塞進 WOFF 2.0 與 CSSOM 過重）與 `5C`（兩段粒度過粗）。
+6. **`1-1B`（WOFF 2.0 Font Collection 與 Raw TTC）**：同時支援 Raw TTC（`ttcf`）與 WOFF 2.0 Font Collection（`wOF2` 且 `flavor == "ttcf"`，`CollectionHeader` v1／v2，共享實體 table 偏移並重排各 face 升冪 `TableRecord`，v2 的 DSIG 欄位填 `0`），對齊 Chrome 與 W3C WOFF 2.0 §5.4–§5.5（除了單元測試的合成樣本外，第 1 階段亦以 `../third_party/wpt/css/WOFF2/support/` 中的真實 WOFF 2.0 TTC 樣本 `available-002.woff2` 與負面測試 `directory-mismatched-tables-001.woff2` 交叉驗證通過）。不選 `1-1A`（拒絕 WOFF 2.0 Collection 會留下與 Chrome 不一致的例外）。
+7. **`1-2A`（輸入與解壓大小上限）**：原始輸入上限 `32 MiB`、解壓後 SFNT／TTC 輸出上限 `64 MiB`、表數量上限 `256`、TTC face 數量上限 `256`；解壓一律以有界串流讀取至 `limit + 1` 即中止，不盲信 `totalSfntSize` 預配置。足以容納完整單一語系 CJK 靜態與可變字型並對齊 repo 既有 64 MiB 上限慣例。不選 `1-2B`（`30 MiB` 易撞大型未切分 CJK 可變字型或 TTC）與 `1-2C`（`64 MiB / 128 MiB` 峰值過寬）。
+8. **`1-3A`（容器與 SFNT 校驗鬆緊度）**：對齊 Chrome（`ots`＋`woff2`）與 W3C 規範——容器層嚴格拒絕保留欄非 `0`、宣告長度不符、metadata／private 越界重疊、WOFF 1.0 表未嚴格升冪／重疊／非零 4-byte padding（檔尾 metadata 依 §6 `SHOULD` 容許 `0..=3` 個零位元組補齊）／`compLength > origLength`／解壓長度不符、WOFF 2.0 `totalCompressedSize` 與串流尾端不符／`glyf` 與 `loca` 未成對或 transform 不一致／transformed `loca` 的 `origLength` 不符／`hmtx` transform 條件或串流尾端不符（transformed `hmtx` 的 `origLength` 與 `glyf` 同樣僅作提示，輸出長度由 `maxp.numGlyphs` 與 `hhea.numberOfHMetrics` 決定，對齊 Google `woff2` 與 W3C `tabledata-glyf-origlength-003.woff2`）；重組 SFNT／TTC 時統一重算 table checksum 與 `head.checkSumAdjustment`（不因來源 `origChecksum` 誤差拒絕有效字型）；最後以 `read-fonts` 驗證 `head`（`unitsPerEm != 0`）、`maxp` 與 `cmap`。不選 `1-3B`（強制比對舊 `origChecksum` 易誤拒歷史打包字型）與 `1-3C`（寬鬆放行違規容器）。
 
 ## 待決定
 
 各階段開工前逐段確認以下細部項目（不一次展開）：
 
-- **第 1 階段開工前**：WOFF 2.0 Font Collection（TTC 標頭與 `ttcIndex`）是否納入或暫拒絕、原始／解壓大小上限確切值（預設 32 MiB／64 MiB）、以及 WOFF 1.0／2.0 嚴格校驗鬆緊度（例如 table padding 非零與 checksum 驗證是否比照 OTS 行為）。
 - **第 2 階段開工前**：`font-width` 是否作為 `font-stretch` 別名同步支援、`CSSFontFaceRule.style` 採唯讀檢視或支援即時寫入描述子、`format()` 與 `tech()` 的支援關鍵字清單。
 - **第 3 階段開工前**：FOIT `Block` 期透明佔位旗標的掛載位置、背景解碼採獨立惰性執行緒或與 `canvas_encoder.rs` 共用、`local()` 透過 `FontDataService` 查詢的方式（family 名稱或補 full/PostScript 名稱）、`data:` URL 走同步或背景路徑、以及 `font-display` 的 block／swap 逾時毫秒值。
 - **第 4 階段開工前**：Shadow tree 內宣告的 `@font-face` 歸屬策略（對齊 Blink 匯入所屬文件或限縮於 `TreeScope`）。

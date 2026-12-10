@@ -1,0 +1,241 @@
+timeout = 120
+
+[[mutant]]
+name = "web_font/mod: allow oversized raw input"
+file = "crates/text/src/web_font/mod.rs"
+from = '''    if input.len() > MAX_WEB_FONT_INPUT_BYTES {
+        return Err(WebFontError::TooLarge);
+    }'''
+to = '''    if input.len() == usize::MAX {
+        return Err(WebFontError::TooLarge);
+    }'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::raw_sfnt_and_ttc_validation_and_limits"]
+
+[[mutant]]
+name = "web_font/mod: allow zero unitsPerEm"
+file = "crates/text/src/web_font/mod.rs"
+from = '''    if head.units_per_em() == 0 {
+        return Err(WebFontError::InvalidSfnt);
+    }'''
+to = '''    if head.units_per_em() == u16::MAX {
+        return Err(WebFontError::InvalidSfnt);
+    }'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::raw_sfnt_and_ttc_validation_and_limits"]
+
+[[mutant]]
+name = "web_font/mod: ignore non-zero container padding"
+file = "crates/text/src/web_font/mod.rs"
+from = '''    if pad.iter().all(|&b| b == 0) {
+        Ok(())
+    } else {
+        Err(WebFontError::InvalidPadding)
+    }'''
+to = '''    let _ = pad;
+    Ok(())'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/mod: disallow WOFF 1.0 EOF metadata 4-byte padding"
+file = "crates/text/src/web_font/mod.rs"
+from = '''        if allow_eof_meta_pad4 && pad4(prev_end) == Some(input.len()) {
+            return check_zero_padding(input, prev_end, input.len());
+        }'''
+to = '''        if false && allow_eof_meta_pad4 && pad4(prev_end) == Some(input.len()) {
+            return check_zero_padding(input, prev_end, input.len());
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/mod: skip read_bounded upper limit rejection"
+file = "crates/text/src/web_font/mod.rs"
+from = '''    if out.len() > limit {
+        return Err(WebFontError::TooLarge);
+    }'''
+to = '''    if out.len() == usize::MAX {
+        return Err(WebFontError::TooLarge);
+    }'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/mod: skip clearing head checkSumAdjustment"
+file = "crates/text/src/web_font/mod.rs"
+from = '''            adj.fill(0);
+            head_offsets.push(cursor);'''
+to = '''            let _ = adj;
+            head_offsets.push(cursor);'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/mod: skip sorting face table records by tag"
+file = "crates/text/src/web_font/mod.rs"
+from = '''        indices.sort_by_key(|&idx| tables[idx].0);'''
+to = '''        let _ = &mut indices;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_untransformed_custom_tag_and_collections"]
+
+[[mutant]]
+name = "web_font/mod: allow unreferenced orphan table in collection"
+file = "crates/text/src/web_font/mod.rs"
+from = '''    if !referenced.iter().all(|&used| used) {
+        return Err(WebFontError::InvalidCollection);
+    }'''
+to = '''    let _ = &referenced;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_untransformed_custom_tag_and_collections"]
+
+[[mutant]]
+name = "web_font/mod: emit non-zero TTC v2 DSIG placeholder"
+file = "crates/text/src/web_font/mod.rs"
+from = '''            out.extend_from_slice(&[0u8; 12]);'''
+to = '''            out.extend_from_slice(&[1u8; 12]);'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_untransformed_custom_tag_and_collections"]
+
+[[mutant]]
+name = "web_font/woff1: allow non-zero reserved field"
+file = "crates/text/src/web_font/woff1.rs"
+from = '''    if reserved != 0 {
+        return Err(WebFontError::InvalidHeader);
+    }'''
+to = '''    let _ = reserved;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/woff1: ignore declared totalSfntSize mismatch"
+file = "crates/text/src/web_font/woff1.rs"
+from = '''    if declared_sfnt_size != expected_sfnt_size {
+        return Err(WebFontError::InvalidHeader);
+    }'''
+to = '''    let _ = (declared_sfnt_size, expected_sfnt_size);'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/woff1: allow descending table tags"
+file = "crates/text/src/web_font/woff1.rs"
+from = '''        if let Some(prev) = prev_tag
+            && tag <= prev
+        {'''
+to = '''        if let Some(prev) = prev_tag
+            && tag == prev
+        {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/woff1: allow compLength exceeding origLength"
+file = "crates/text/src/web_font/woff1.rs"
+from = '''        if offset & 3 != 0 || comp_length > orig_length {'''
+to = '''        if offset & 3 != 0 {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff1_round_trip_and_strict_rejections"]
+
+[[mutant]]
+name = "web_font/woff2: allow leading zero byte in UIntBase128"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''        if i == 0 && byte == 0x80 {
+            return Err(WebFontError::InvalidDirectory);
+        }'''
+to = '''        let _ = i;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_varints_and_triplet_table_branches"]
+
+[[mutant]]
+name = "web_font/woff2: skip overflow guard in UIntBase128"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''        if accum & 0xFE00_0000 != 0 {
+            return Err(WebFontError::InvalidDirectory);
+        }'''
+to = '''        if false && accum & 0xFE00_0000 != 0 {
+            return Err(WebFontError::InvalidDirectory);
+        }'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_varints_and_triplet_table_branches"]
+
+[[mutant]]
+name = "web_font/woff2: invert triplet on_curve bit polarity"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''    let on_curve = flag & 0x80 == 0;'''
+to = '''    let on_curve = flag & 0x80 != 0;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_varints_and_triplet_table_branches"]
+
+[[mutant]]
+name = "web_font/woff2: omit +1 base in triplet range 20..84"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''        let dx_mag = (rel & 0x30).wrapping_add(1).wrapping_add(b0 >> 4);'''
+to = '''        let dx_mag = (rel & 0x30).wrapping_add(b0 >> 4);'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_varints_and_triplet_table_branches"]
+
+[[mutant]]
+name = "web_font/woff2: reverse bitmap_bit MSB ordering"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''    let shift = 7usize.wrapping_sub(index & 7);'''
+to = '''    let shift = index & 7;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_transformed_glyf_loca_and_hmtx_round_trip"]
+
+[[mutant]]
+name = "web_font/woff2: drop OVERLAP_SIMPLE flag on point 0"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''        if index == 0 && overlap_simple {
+            flag |= OVERLAP_SIMPLE;
+        }'''
+to = '''        let _ = (index, overlap_simple);'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_transformed_glyf_loca_and_hmtx_round_trip"]
+
+[[mutant]]
+name = "web_font/woff2: allow explicit bbox on empty glyph"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''        if n_contours == 0 {
+            if has_bbox {
+                return Err(err);
+            }'''
+to = '''        if n_contours == 0 {
+            let _ = has_bbox;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_rejects_malformed_headers_and_transforms"]
+
+[[mutant]]
+name = "web_font/woff2: allow composite glyph without bbox"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''            if n_contours != -1 || !has_bbox {'''
+to = '''            if n_contours != -1 {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_rejects_malformed_headers_and_transforms"]
+
+[[mutant]]
+name = "web_font/woff2: allow hmtx transform omitting neither lsb group"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''    if flags & 0xFC != 0 || (!omit_proportional && !omit_monospace) {'''
+to = '''    if flags & 0xFC != 0 {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_rejects_malformed_headers_and_transforms"]
+
+[[mutant]]
+name = "web_font/woff2: allow non-zero transformLength on loca"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''            if &tag == b"loca" && len != 0 {
+                return Err(WebFontError::InvalidTransform);
+            }'''
+to = '''            let _ = len;'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_rejects_malformed_headers_and_transforms"]
+
+[[mutant]]
+name = "web_font/woff2: allow shared transformed glyf with mismatched loca"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''                    if let Some(existing) = &glyf_results[g] {
+                        if existing.loca_index != l
+                            || existing.num_glyphs != num_glyphs
+                            || existing.index_format != index_format
+                        {
+                            return Err(WebFontError::InvalidCollection);
+                        }'''
+to = '''                    if let Some(_existing) = &glyf_results[g] {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_untransformed_custom_tag_and_collections"]
+
+[[mutant]]
+name = "web_font/woff2: allow shared transformed hmtx across distinct glyf tables"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''            if let Some(prev_glyf) = hmtx_owners[h] {
+                if prev_glyf != g {
+                    return Err(WebFontError::InvalidCollection);
+                }'''
+to = '''            if let Some(_prev_glyf) = hmtx_owners[h] {'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_untransformed_custom_tag_and_collections"]
+
+[[mutant]]
+name = "web_font/woff2: ignore trailing bytes in transformed hmtx stream"
+file = "crates/text/src/web_font/woff2.rs"
+from = '''    if !cursor.is_empty() {
+        return Err(err);
+    }'''
+to = '''    let _ = cursor.is_empty();'''
+test = ["cargo", "test", "-q", "-p", "text", "--lib", "web_font::tests::woff2_transformed_glyf_loca_and_hmtx_round_trip"]
