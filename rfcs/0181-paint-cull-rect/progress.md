@@ -11,7 +11,7 @@
 | 3. 照不重新 paint 就不會動的 clip 裁 | 做完 | 2026-12-10 |
 | 4a. 找 stacked 的盒子只走通往它們的路 | 做完 | 2026-12-10 |
 | 4b. 使用者捲得動的容器和主 frame 的 viewport：往外擴、捲得夠遠才重新 paint | 做完（compositor 那一側的第 3 條拿掉，README 的第 20 條） | 2026-12-10 |
-| 4c. 一個 block 裡跳過記錄範圍外的行 | 還沒開始 | |
+| 4c. 一個 block 裡跳過記錄範圍外的行 | 做完 | 2026-12-10 |
 
 ## 驗收
 
@@ -34,6 +34,11 @@
 | 記錄換了只重走用到它的 stacking context，其他的整塊沿用；結果和全部重畫一樣 | `cargo test -p paint --test it paint_controller::the_viewports_record_moving_walks_what_it_cuts paint_controller::a_containers_record_moving_walks_only_what_it_cuts` |
 | 記錄沒換的 frame 沿用上一次的 paint，換了才重新 paint | `cargo test -p renderer --lib what_the_compositor_scrolls_is_painted_again_once_scrolled_far_enough` |
 | compositor 一次捲到記錄的範圍外之後，那裡重新 paint、畫得出來，wheel listener 的區域跟著有 | `python3 scripts/test.py scenarios long-page` |
+| 每一行在 block 方向的範圍（`LineFragment` 的 `ink_top`、`ink_bottom`）是行框、行上畫的（文字和它的陰影、裝飾線、行內盒子、行尾那一格）和跟著這一行畫的 atomic inline 的 ink；stacked 的、被 `text-overflow` 藏起來的 atomic inline 和 line clamp 藏起來的行上的不算 | `cargo test -p layout --test it ink::` |
+| box tree 的每個 box 有自己的編號，box 還在時它的 fragment 都帶著同一個 | `cargo test -p layout --test it update::boxes_keep_their_numbers`；測試的 `Page::check` 每次檢查 |
+| paint 照盒子 contents 的 cull rect 跳過外面的行：它們沒有 item 和 hit test 的對象，跨在邊上的、陰影伸進來的有，outline 也一樣；行上畫的 item 在那一行的範圍裡 | `cargo test -p paint --test it cull:: ink::`；debug build 的交叉檢查（整套測試、`test.py reftest`、`test.py wpt`） |
+| 記錄的範圍移動時，跳過了行的盒子兩次都畫的行照搬，只畫新進來的；結果和全部重畫一樣 | `cargo test -p paint --test it paint_controller::a_records_move_paints paint_controller::a_containers_record_moving_paints_the_lines_right_in_it` |
+| raster invalidation 照 item 的 id（元素、種類、畫它的 layout box、第幾行的第幾段、同一個 chunk 裡的第幾個）在整個 layer 裡對：記錄移動、前面的盒子或行被裁掉、有自己狀態的盒子不見時，只有出現、消失和變了的重新 raster；id 在 layer 裡不重複 | `cargo test -p paint --test it raster_invalidation:: paint_controller::` |
 | 長的頁面上 paint 的時間不跟著文件的長度走 | 重跑 `details.md` 的「長的頁面」 |
 
 ## 做過的檢查
@@ -807,3 +812,236 @@ mutation test（`mutants-4b.toml`，47 條，44 條抓到；沒抓到的 3 條�
   - Firefox 的 `nsBlockFrame` 走完一次時，每一行的 ink 的上緣和下緣都不往回、至少 20 行（`MIN_LINES_NEEDING_CURSOR`）的，記一個 line cursor；下次從 cursor 往前後走到第一個下緣過了範圍上緣的行（`GetFirstLineContaining`），往下走到上緣過了範圍下緣就停。Firefox 的「行」也包含 block 子盒子，很多段落時也從 cursor 開始。
 
 驗收表最後一項（長的頁面上 paint 的時間不跟著文件的長度走）只做到一部分：很多段落的頁面上，記錄的 item 和分 layer 不再跟著長度，記錄那一步照樣走每個盒子（Chrome 也是，每個子盒子判斷一次）；同一段裡很多行的，整段照樣記錄，由 4c 做（README 的第 21 條）。
+
+### 4c（2026-12-10，Linux x86-64，Fedora 45，AMD Ryzen AI 9 HX 370）
+
+做了什麼：
+
+- `layout`：
+  - `LineFragment` 多存 `ink_top`、`ink_bottom`：block 方向的範圍，從 block 的 border box 的原點算，是行框、`line_ink`（文字、行內盒子、行尾那一格）和跟著這一行畫的 atomic inline（不是 stacked、沒被 `text-overflow` 藏起來的；line clamp 藏起來的行上的不算）的 ink 合起來。`ink::set` 算盒子的 ink 時逐行算好存下來（`of_box` 拿合起來的行的 ink），SVG 的兩個盒子也走它。
+  - `BoxFragment` 多存 `layout_box`：box 在 box tree 裡的編號。
+- `paint`：
+  - `cull_rect::LineCull`：照盒子 contents 的狀態的 cull rect 判斷每一行（只比 block 方向，放寬 3 個 device pixel；沒有東西裁時全部畫，cull rect 是空的時全部不畫，NaN 不跳過）。line phase（`Painter::lines`）、outline phase 和 debug build 的 hit test 交叉檢查都用它。
+  - 有行、沒被跳過的盒子，contents 的狀態的 cull rect 也記進 stacking context 的紀錄。
+  - 逐行沿用：跳過了行的盒子在 `PaintedBox` 記下 `LineEnds`（判斷行的 `LineCull`、第一個畫的行，和從那裡到最後一個畫的行每一行的 item 和 hit test 對象到哪裡為止；中間被跳過的行什麼都沒畫，後面被跳過的不記），放在 `Box` 裡（每個畫過的盒子都有一個 `PaintedBox`，跳過了行的很少）。沿用時：`LineCull` 一樣，整段搬、記錄留著；上次沒跳過、這次每一行都畫，整段搬；其他的逐行看（`LinesBefore`），兩次都畫的行照搬，其他的畫。
+  - `DisplayItem` 多一個 `scope`（`ItemScope`：layout box 的編號和第幾行的第幾段，行尾那一格在所有段之後）。`push` 從 `Painter::scope` 拿，畫的人改成給 `Drawing`；盒子的背景、內容、行的每一段、caret、outline（盒子的和每一行的行內盒子的）、table 的 collapsed border、document 的背景各在畫之前設好，沿用的 item 帶著原本的。
+  - `DisplayItemKind::TableCollapsedBorders`（Blink 的 `kTableCollapsedBorders`）。
+  - `PaintController` 把新的 fragment 當成同樣的畫法時，也要是同一個 box（`layout_box` 一樣）。
+  - `raster_invalidator`：chunk 不再有 id，item 照 id（元素、種類、scope、同一個 chunk 裡同樣的第幾個）在整個 layer 裡對；對上的比 chunk 的狀態（照 chunk 對記住最後一對）、內容和先後（對上的舊的位置在前面對上過的之前的算換了順序）；整塊沿用的 chunk 照舊只複製，當成一個比先後，它的舊 item 不進 map、最後也不掃。debug build 檢查 layer 裡的 id 不重複。
+  - debug build 的 ink 交叉檢查多查每一行畫的 item 在那一行的範圍裡（`InkCheck::own_line`）。
+  - hit test 的 walker（debug build 的交叉檢查）照同樣的 `LineCull` 跳過行。
+
+做到一半改的設計（README 的 4c 第 1、4、5 條和第 22、24、25 條已改）：
+
+- 盒子的 ink 不合進行框：原本要合進去，好讓盒子整個在 cull rect 裡時不必逐行看。盒子和它的行比的是不同的 cull rect（盒子比自己的狀態的，行比 contents 的），這條捷徑不成立；合進去也會讓空的行撐大盒子的 ink。逐行比，和 Blink 一樣。
+- table 的 collapsed border 多一個種類：它和 table 自己的背景都是 table 的盒子畫的，table 有自己的 clip 時 cell 的背景在兩者之間、另一個 chunk，id 重複。
+- `PaintController` 比 layout box：圖片來了 box 重建時，原本把新的 fragment 當成同樣的畫法，沿用帶著舊 layout box 的 item，和全部重畫的不同（`an_svg_image_that_arrives_is_painted` 的交叉檢查抓到）。
+- 逐行的記錄放進 `Box`：一開始 `LineCull` 和 `LineEnds` 直接放在 `PaintedBox` 和 `CachedBox` 裡，`PaintedBox` 從 4b 的 208 bytes 變 288 bytes；放進 `Box`（`CachedBox` 的 `LineCull` 也併進 `LineEnds`：沒跳過行的盒子，判斷一樣時一定也每一行都畫，用不到它）之後 232 bytes。
+
+新的測試：
+
+- `layout`：
+  - `ink::each_line_reaches_as_far_as_what_is_painted_with_it`：每一行的範圍是行框、文字的陰影、行內元素的 padding、空的行的行框、inline-block 的陰影；`position: relative` 的 inline-block（stacked）和被 `text-overflow` 藏起來的不算。
+  - `ink::lines_a_line_clamp_hides_are_not_in_the_ink` 多一段：line clamp 藏起來的行只有行框，行上的 inline-block 的陰影不算。
+  - `update::boxes_keep_their_numbers`：每個 box 的編號不同（匿名 block、偽元素的盒子也是），restyle 之後元素的匿名 block 留著編號；測試的 `Page::check` 每次檢查每個 fragment 的編號是它的 box 的（`assert_numbered`）。
+- `paint` 的 `cull` 的 3 個：
+  - `lines_outside_the_cull_rect_record_nothing`：clip 外的行沒有 item 和 hit test 的對象，跨在邊上的和陰影伸進來的有；
+  - `a_clip_with_no_area_culls_every_line`：clip 沒有面積時一行都不畫（第一行在 clip 的邊上，放寬的 3 px 碰得到）；
+  - `the_viewport_records_a_blocks_lines_near_it`：1000 行的 block 只記錄 viewport 往下 4000 px 加 3 px 以內的 231 行，跨這些行的行內元素的 outline 也是。
+- `paint` 的 `ink::an_item_past_its_lines_ink_is_caught`：行的範圍比畫的小 3.2 px 時 debug build 的檢查抓到，2.9 px 時不會（上緣、下緣都試）。
+- `paint` 的 `paint_controller` 的 7 個：
+  - `a_records_move_paints_only_the_lines_newly_in_it`：記錄移動時，長的 block 只畫新進來的行，兩次都畫的照搬；再移回來也是，陰影伸進範圍的那一行跨在邊上；
+  - `a_records_move_paints_the_lines_of_a_box_it_now_cuts`：行都在範圍裡、移動之後也在的盒子整段搬；有行出去的盒子重畫範圍裡的行；
+  - `a_containers_record_moving_paints_the_lines_right_in_it`：成為 layer 的捲動容器裡直接放的文字，捲夠遠之後新進來的行有記錄（它所在的 stacking context 照 contents 的 cull rect 判斷了它的行）；
+  - `a_records_move_rasters_again_only_what_came_or_went`：記錄移動時只有記錄到和不再記錄的重新 raster，viewport 裡的都不：盒子（前面沒有背景，同一個狀態底下第一個畫的換了）、一個 block 的行、跨這些行的行內元素的 outline；
+  - `a_selected_lines_end_is_told_from_its_runs`：選取的行的行尾那一格和行的第一段分得開（中間夾了內容被裁的 inline-block，行尾自己一個 chunk）；
+  - `what_a_box_paints_keeps_its_id_whatever_is_painted_before_it`：`<svg>` 前面多一個盒子、最後多一個盒子時，`<svg>` 的形狀和盒子的 outline 都不重新 raster；
+  - `a_chunk_taken_whole_in_another_order_is_rastered_again`：整塊沿用的 stacking context 換到另一個之後畫時重新 raster，和逐個比的一樣。
+- `paint` 的 `raster_invalidation` 的 5 個：
+  - `chunks_a_box_going_joins_raster_only_it_again`：一個有自己狀態的盒子不見、前後兩段合成一個 chunk 時，只有它畫的重新 raster；
+  - `an_elements_items_in_boxes_of_their_own_are_told_apart`：同一個元素在不同盒子裡、分在不同 chunk 的 item（block 前後的匿名 block 的文字、偽元素的盒子和它後面的匿名 block、偽元素的背景和元素的、block 前後的行內元素的背景）分得開：沒變時都不重新 raster，文字變了只有那一段；
+  - `a_tables_collapsed_borders_are_told_from_its_background`：table 有自己的 clip、cell 的背景夾在中間時，collapsed border 和 table 的背景分得開；
+  - `what_is_painted_before_one_it_was_after_is_rastered_again`：三個分開的盒子，最後一個換到最前面畫時，被它越過的兩個重新 raster，它自己不用（Blink 的 `DisplayItemRasterInvalidator`）；
+  - `two_items_of_a_layer_with_the_same_id_are_caught`：debug build 抓得到 layer 裡兩個 id 一樣的 item。
+- 改的測試（item 照 id 在整個 layer 裡對之後，重新 raster 的變少）：
+  - `paint_controller::a_chunk_changed_anyhow_isnt_taken_whole` 的 opacity 那一步從 4 個矩形變 2 個：兩個盒子新舊的位置一樣，原本 chunk 新舊的範圍各算一個，現在每個 item 一樣的只算一次。
+  - `renderer` 的 `compositing::a_layer_is_known_by_what_it_starts_with` 最後一步從 3 個矩形變 1 個：layer 的第一個盒子藏起來時，原本它開頭的 chunk 換了 id，新舊的範圍都重新 raster，現在只有藏起來的盒子，下一個盒子的 item 照 id 對上、沒變。
+- 照 chunk 對的舊做法跑新的測試，2 個失敗：`a_records_move_rasters_again_only_what_came_or_went`（前面沒有背景的盒子）和 `chunks_a_box_going_joins_raster_only_it_again`。
+
+mutation test（`mutants-4c.toml`，55 條，52 條抓到；沒抓到的 3 條是等價的，記在 `docs/test-gaps.md`；raster invalidation 對 item 的最後 3 條也跑 `renderer` 的 `--lib`）。第一次跑 51 條抓到 41 條，沒抓到的 10 條：
+
+- 「line clamp 藏起來的行上的 atomic inline 算在範圍裡」：`lines_a_line_clamp_hides_are_not_in_the_ink` 補上行上有 inline-block 的陰影的一段，抓到。
+- 「layout 藏起來的 atomic inline 算在行的範圍裡」：layout 藏起來的盒子（`BoxFragment::hidden`）只有 collapse 的 table row 和 cell，不會在行上，這個判斷拿掉，mutation 也拿掉；同一行原文的「stacked 的 atomic inline 算在行的範圍裡」照新的原文重跑，抓到。
+- 「空的 cull rect 照它的位置裁行」：補 `a_clip_with_no_area_culls_every_line`，抓到。
+- 「item 不分畫它的 box」：`an_elements_items_in_boxes_of_their_own_are_told_apart` 補上偽元素的盒子（元素有自己的 clip，偽元素的背景和元素的在不同 chunk），抓到。
+- 「盒子的圖片在前一個 scope 裡」和「盒子的 outline 在前一個 scope 裡」：補 `what_a_box_paints_keeps_its_id_whatever_is_painted_before_it`，抓到。
+- 「inline box 的 outline 在前一個 scope 裡」：`a_records_move_rasters_again_only_what_came_or_went` 補上跨 1000 行的行內元素的 outline，抓到。
+- 「整塊沿用、順序變了的 chunk 不重新 raster」：補 `a_chunk_taken_whole_in_another_order_is_rastered_again`，抓到。
+- 「順序變了的 item 也當成最後對上的」：補 `what_is_painted_before_one_it_was_after_is_rastered_again`，抓到。
+- 「文件的背景在前一個 scope 裡」：等價。main frame 的 document 背景是每次 paint 最先畫的，帶著 `Painter` 建好時的 scope；子 frame 的帶著畫 `<iframe>` 的盒子的，盒子還在就不變。
+
+逐行的記錄放進 `Box` 時改了兩個判斷，各加一條（「跳過了行的盒子不管現在怎麼判斷都整段沿用」、「記下的行的結尾不帶當時怎麼判斷行」）；「上次裁掉的行也從上次拿」的原文跟著改。最後整份重跑一次。之後寫 `docs/test-gaps.md` 時，照 chunk 對的做法留下的等價 mutation 換成現在的對法，補 3 條實際跑：
+
+- 「序號照整個 layer 算，不在每個 chunk 重新算」：抓到。id 不重複時結果一樣，但兩個 item 的元素、種類和 scope 一樣時序號把它們分開，debug build 就查不到重複的 id（`two_items_of_a_layer_with_the_same_id_are_caught`）。
+- 「一個舊的 item 可以對上兩次」、「一個舊的 chunk 可以整塊沿用兩次」：等價。新的 item 的 id 不重複，兩個新的找不到同一個舊的；每個 stacking context 只整塊沿用一次。
+
+| 弄壞了什麼 | 哪個測試失敗 |
+| --- | --- |
+| 行的範圍不含行上文字的 ink | `ink::each_line_reaches_as_far_as_what_is_painted_with_it` |
+| 行的範圍不含行上的 atomic inline | 同上 |
+| `text-overflow` 藏起來的 atomic inline 算在行的範圍裡 | 同上 |
+| line clamp 藏起來的行上的 atomic inline 算在範圍裡 | `ink::lines_a_line_clamp_hides_are_not_in_the_ink` |
+| stacked 的 atomic inline 算在行的範圍裡 | `ink::each_line_reaches_as_far_as_what_is_painted_with_it` |
+| 行的範圍只有 ink，不含行框 | `ink::each_line_reaches_as_far_as_what_is_painted_with_it`、`ink::lines_a_line_clamp_hides_are_not_in_the_ink` |
+| 空的 ink 也把行的範圍擴到它的位置 | 同上 |
+| 每個 box 的編號都一樣 | 135 個：`update::` 123 個、`geometry::` 5 個、`font_selection::` 2 個、`contain::` 1 個、`float::` 1 個、`form_controls::` 1 個、`generated::` 1 個、`layout` 的 `ink::` 1 個 |
+| 不裁行 | 7 個：`paint_controller::` 4 個、`cull::` 3 個 |
+| 空的 cull rect 照它的位置裁行，不全部裁掉 | `cull::a_clip_with_no_area_culls_every_line` |
+| 裁行時不留餘裕 | `paint_controller::a_records_move_paints_the_lines_of_a_box_it_now_cuts` |
+| 裁行時不加盒子的位置（當成在原點） | `cull::nothing_in_a_culled_box_is_painted` |
+| 裁行照盒子自己的狀態的 cull rect，不照 contents 的 | `cull::a_clip_with_no_area_culls_every_line`、`cull::lines_outside_the_cull_rect_record_nothing`、`paint_controller::a_containers_record_moving_paints_the_lines_right_in_it` |
+| line phase 照樣畫裁掉的行 | 7 個：`paint_controller::` 4 個、`cull::` 3 個 |
+| outline phase 每一行都畫 | `cull::the_viewport_records_a_blocks_lines_near_it` |
+| hit test 的走訪不裁行 | 7 個：`paint_controller::` 4 個、`cull::` 3 個 |
+| 判斷行用的 cull rect 不記在 stacking context 上 | `paint_controller::a_containers_record_moving_paints_the_lines_right_in_it` |
+| 跳過了行的盒子不管現在怎麼判斷都整段沿用 | `paint_controller::a_containers_record_moving_paints_the_lines_right_in_it`、`paint_controller::a_records_move_paints_only_the_lines_newly_in_it`、`paint_controller::a_records_move_rasters_again_only_what_came_or_went` |
+| 記下的行的結尾不帶當時怎麼判斷行 | `paint_controller::a_records_move_paints_only_the_lines_newly_in_it` |
+| 上次沒跳過行的盒子這次跳過一些時照樣整段沿用 | 4 個：`paint_controller::` 4 個 |
+| 兩次都沒跳過行的盒子重畫它的行 | 5 個：`paint_controller::` 4 個、`artifact::` 1 個 |
+| 不記下每一行到哪裡為止 | `paint_controller::a_containers_record_moving_paints_the_lines_right_in_it`、`paint_controller::a_records_move_paints_only_the_lines_newly_in_it` |
+| 不從上一次逐行沿用 | 同上 |
+| 上次裁掉的行也從上次拿 | `paint_controller::a_records_move_paints_only_the_lines_newly_in_it` |
+| 兩個畫了的行之間裁掉的行沒有結尾 | 同上 |
+| 第一個畫的行被當成下一行拿 | `paint_controller::a_containers_record_moving_paints_the_lines_right_in_it`、`paint_controller::a_records_move_paints_only_the_lines_newly_in_it`、`paint_controller::a_records_move_rasters_again_only_what_came_or_went` |
+| 從上一次拿的行不帶它的 hit test 對象 | 同上 |
+| 換成別的 box 的新 fragment 拿上一個的 item | `paint_controller::an_svg_image_that_arrives_is_painted` |
+| item 不分畫它的 box | `raster_invalidation::an_elements_items_in_boxes_of_their_own_are_told_apart` |
+| 行上的 item 不分哪一行 | `paint_controller::a_records_move_rasters_again_only_what_came_or_went`、`paint_controller::a_selected_lines_end_is_told_from_its_runs` |
+| 同一行的 item 不分第幾段 | `paint_controller::a_selected_lines_end_is_told_from_its_runs`、`paint_controller::an_inline_block_paints_under_its_own_properties_again`、`raster_invalidation::an_elements_items_in_two_chunks_are_told_apart` |
+| 行上選取的尾端算成第一段 | `paint_controller::a_selected_lines_end_is_told_from_its_runs` |
+| 盒子的背景在前一個 scope 裡 | 6 個：`paint_controller::` 4 個、`raster_invalidation::` 2 個 |
+| 盒子的圖片在前一個 scope 裡 | `paint_controller::what_a_box_paints_keeps_its_id_whatever_is_painted_before_it` |
+| 插入點在它前面的行的 scope 裡 | `paint_controller::a_blinking_caret_paints_only_itself_again` |
+| 盒子的 outline 在前一個 scope 裡 | `paint_controller::what_a_box_paints_keeps_its_id_whatever_is_painted_before_it` |
+| inline box 的 outline 在前一個 scope 裡 | `paint_controller::a_records_move_rasters_again_only_what_came_or_went` |
+| 一行的每一段都在第一段的 scope 裡 | `paint_controller::a_selected_lines_end_is_told_from_its_runs`、`paint_controller::an_inline_block_paints_under_its_own_properties_again`、`raster_invalidation::an_elements_items_in_two_chunks_are_told_apart` |
+| 表格合併的邊框在前一個 scope 裡 | `paint_controller::collapsed_borders_paint_again` |
+| 表格合併的邊框當成它的背景 | `raster_invalidation::a_tables_collapsed_borders_are_told_from_its_background` |
+| 文件的背景在前一個 scope 裡 | （沒抓到） |
+| item 的 id 不含 scope | 13 個：`paint_controller::` 8 個、`raster_invalidation::` 5 個 |
+| 序號跨 scope 數同一元素、同種的 item | `paint_controller::a_records_move_rasters_again_only_what_came_or_went`、`raster_invalidation::chunks_a_box_going_joins_raster_only_it_again` |
+| 不檢查 layer 裡的 item id 不重複 | `raster_invalidation::two_items_of_a_layer_with_the_same_id_are_caught` |
+| 對上的 item 不比 chunk 的狀態 | 4 個：`raster_invalidation::` 3 個、`paint_controller::` 1 個 |
+| 上一對 chunk 狀態比較的結果用在任何一對上 | 9 個：`paint_controller::` 6 個、`raster_invalidation::` 3 個 |
+| 順序變了的 item 不重新 raster | 4 個：`raster_invalidation::` 3 個、`paint_controller::` 1 個 |
+| 整塊沿用、順序變了的 chunk 不重新 raster | `paint_controller::a_chunk_taken_whole_in_another_order_is_rastered_again` |
+| 順序變了的 item 也當成最後對上的 | `raster_invalidation::what_is_painted_before_one_it_was_after_is_rastered_again` |
+| 整塊沿用的 chunk 的 item 又逐個對一次 | 21 個：`paint_controller::` 21 個 |
+| 序號照整個 layer 算，不在每個 chunk 重新算 | `raster_invalidation::two_items_of_a_layer_with_the_same_id_are_caught` |
+| 一個舊的 item 可以對上兩次 | （沒抓到） |
+| 一個舊的 chunk 可以整塊沿用兩次 | （沒抓到） |
+| 行上的 item 不對照那一行的 ink 檢查 | `ink::an_item_past_its_lines_ink_is_caught` |
+| 行的 ink 不加上餘裕 | `artifact::the_baseline_snaps_to_a_device_pixel`、`ink::an_item_past_its_lines_ink_is_caught`、`ink::snapping_stays_in_what_the_check_allows_at_any_scale` |
+
+跑過的檢查：
+
+- `cargo test -p layout`（72 + 549 個）、`cargo test -p paint`（10 + 374 個）、`cargo test -p renderer --lib`（170 個）全部通過。
+- `test.py reftest`（全部，168 個）：沒有和預期不同的。
+- `test.py wpt css/css-text/ css/css-text-decor/ css/css-inline/ css/css-overflow/ css/cssom-view/ css/css-position/ css/css-transforms/ css/css-tables/ css/css-pseudo/ css/css-ui/ css/css-backgrounds/`：2804 個測試（23679 項），沒有和預期不同的；debug build 的交叉檢查開著。
+- `test.py scenarios long-page` 通過。
+- 整個階段做完時的檢查：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（63 個 binary，6730 個通過，1 個 ignored）。第一次跑 `cargo test --workspace` 時 `renderer` 的 `compositing::a_layer_is_known_by_what_it_starts_with` 失敗：它預期的是照 chunk 對的結果，照現在的做法改了（上面的「改的測試」）。
+
+長的頁面（`details.md` 的「長的頁面」，同樣的頁面和量法；machopo 是 4c 的工作目錄，`perf` profile，加上同樣的暫時的計數，量完拿掉）。多量一種改法：
+
+- **捲動**：每個 frame 用 `scrollTo` 往下捲 100 px。兩邊都是捲到離上次記錄的地方夠遠才重新 paint，約 6 個 frame 一次。item 是每次 paint 的，括號裡是其中新畫的（其他的從上一次拿）。
+
+同一段裡很多行（4b 那一節的頁面；4b 的數字是那一節的，Chrome 同一天重量）：
+
+| 頁面 | 改什麼 | item：4b → 4c | Chrome | paint 階段：4b → 4c | Chrome |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 同一段 300 部分（14,452 px） | 顏色 | 2,101 → 701 | 595 | 1.12 → 0.50 | 0.37 |
+| | 移動 | 2,101 → 699 | 594 | 1.54 → 0.69 | 1.46 |
+| 同一段 3000 部分（144,052 px） | 顏色 | 21,001 → 701 | 595 | 5.62 → 0.51 | 0.52 |
+| | 移動 | 21,001 → 699 | 594 | 10.19 → 0.69 | 3.58 |
+| 同一段 10000 部分（480,052 px，約 2 萬行） | 顏色 | 70,001 → 701 | 595 | 20.01 → 0.56 | 0.87 |
+| | 移動 | 70,001 → 699 | 594 | 35.47 → 0.94 | 8.75 |
+
+很多段落（4b 的數字是那一節的，不同時段量的，和 4b 比看後面交錯量的；Chrome 是那一節的，2026-12-09）：
+
+| 頁面 | 改什麼 | item：4b → 4c | Chrome | paint 階段：4b → 4c | Chrome |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 合成的 300 段 | 顏色 | 567 → 563 | 468 | 0.43 → 0.51 | 0.47 |
+| | 移動 | 564 → 562 | 468 | 0.70 → 0.84 | 1.72 |
+| 合成的 3000 段 | 顏色 | 567 → 563 | 468 | 1.08 → 1.20 | 0.88 |
+| | 移動 | 564 → 562 | 468 | 1.49 → 1.63 | 4.53 |
+| 合成的 10000 段 | 顏色 | 567 → 563 | 468 | 2.99 → 3.28 | 2.37 |
+| | 移動 | 564 → 562 | 468 | 3.94 → 3.86 | 14.18 |
+| Gutenberg | 顏色 | 195 → 195 | 178 | 0.67 → 0.57 | 0.83 |
+| | 移動 | 195 → 195 | 178 | 0.96 → 0.97 | 1.86 |
+
+照 slice 分（4c，ms）：
+
+| 頁面 | 改什麼 | `Paint`（記錄） | `PaintArtifactCompositor::Update`（分 layer） | `PrePaint` |
+| --- | --- | ---: | ---: | ---: |
+| 同一段 300 部分 | 顏色 | 0.17 | 0.30 | 0.01 |
+| | 移動 | 0.44 | 0.24 | 0.01 |
+| 同一段 3000 部分 | 顏色 | 0.20 | 0.29 | 0.01 |
+| | 移動 | 0.45 | 0.23 | 0.01 |
+| 同一段 10000 部分 | 顏色 | 0.28 | 0.27 | 0.01 |
+| | 移動 | 0.71 | 0.22 | 0.01 |
+| 合成的 300 段 | 顏色 | 0.24 | 0.25 | 0.01 |
+| | 移動 | 0.51 | 0.23 | 0.08 |
+| 合成的 3000 段 | 顏色 | 0.97 | 0.21 | 0.01 |
+| | 移動 | 0.94 | 0.16 | 0.52 |
+| 合成的 10000 段 | 顏色 | 3.08 | 0.17 | 0.01 |
+| | 移動 | 1.98 | 0.12 | 1.75 |
+| Gutenberg | 顏色 | 0.37 | 0.10 | 0.09 |
+| | 移動 | 0.55 | 0.08 | 0.33 |
+
+捲動（每個 frame 的是 60 個 frame 的平均，每次 paint 的是除以 paint 的次數；ms）：
+
+| 頁面 | item：machopo | Chrome | 每個 frame：machopo | Chrome | 每次 paint：machopo | Chrome |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 同一段 300 部分 | 1,246（88） | 1,032（76） | 0.18 | 0.23 | 1.09 | 1.40 |
+| 同一段 3000 部分 | 1,246（88） | 1,032（76） | 0.18 | 0.24 | 1.11 | 1.43 |
+| 同一段 10000 部分 | 1,246（88） | 1,032（76） | 0.23 | 0.35 | 1.39 | 2.08 |
+| 合成的 300 段 | 999（71） | 813（60） | 0.18 | 0.21 | 1.11 | 1.29 |
+| 合成的 3000 段 | 999（71） | 813（60） | 0.34 | 0.32 | 2.07 | 1.93 |
+| 合成的 10000 段 | 999（71） | 813（60） | 0.78 | 0.75 | 4.65 | 4.53 |
+| Gutenberg | 483（38） | 423（35） | 0.23 | 0.29 | 1.38 | 1.74 |
+
+- 同一段裡很多行的頁面，item 不再跟著長度（701 個，Chrome 595）：記錄範圍外的行不畫。換顏色時那一段整段沿用（判斷行的範圍和上次一樣），移動時重畫範圍裡的行。還跟著長度的是逐行判斷：記錄那一步 10000 部分（約 2 萬行）比 300 部分（約 600 行）多 0.11 ms（換顏色，沿用時查行上的元素有沒有要重畫的、outline phase 判斷每一行，約 6 ns 一行）和 0.27 ms（移動，line phase 也判斷每一行，約 14 ns 一行）。Chrome 也跟著長（換顏色 0.37、0.52、0.87 ms），Blink 也逐行判斷（`BoxFragmentPainter::PaintLineBoxChildItems`）。
+- 捲動時兩次都畫的行照搬，每次 paint 新畫的 item 和 Chrome 差不多（同一段 88 對 76，很多段落 71 對 60）。
+
+逐行沿用關掉再量（README 的第 24 條；4c 的記錄放進 `Box` 之前的 build，只差逐行沿用；同一段裡很多行，捲動；ms）：
+
+| 頁面 | 每次 paint 新畫的 item：逐行沿用 → 關掉 | 每次 paint | `Paint`（記錄）每個 frame |
+| --- | ---: | ---: | ---: |
+| 同一段 300 部分 | 88 → 1,245 | 1.09 → 1.96 | 0.08 → 0.22 |
+| 同一段 3000 部分 | 88 → 1,245 | 1.18 → 2.13 | 0.11 → 0.24 |
+| 同一段 10000 部分 | 88 → 1,245 | 1.43 → 2.01 | 0.15 → 0.25 |
+
+關掉時記錄的範圍一動，跳過了行的那一段範圍裡的行整個重畫：每次 paint 多畫 1,157 個 item，慢 0.58 到 0.95 ms，所以留著。
+
+很多段落的頁面上 4c 比 4b 慢。兩個 build 在同一個時段交錯量（輪流各跑 5 次，每個 frame 的 ms 取中位數，括號裡是 5 次的範圍）：
+
+| 頁面 | 改什麼 | slice | 4b | 4c |
+| --- | --- | --- | ---: | ---: |
+| 合成的 3000 段 | 顏色 | `Paint` | 0.81（0.79–0.91） | 0.97（0.89–1.04） |
+| 合成的 10000 段 | 顏色 | `Paint` | 2.75（2.70–2.90） | 3.03（2.92–3.08） |
+| | 移動 | `Paint` | 1.97（1.86–2.07） | 1.99（1.98–2.15） |
+| | 移動 | `PrePaint` | 1.70（1.59–1.85） | 1.88（1.80–1.92） |
+| Gutenberg | 顏色 | `Paint` | 0.40（0.37–0.44） | 0.41（0.38–0.43） |
+
+4b 只加一個不讀的欄位，同樣交錯量（合成的 10000 段，ms）：
+
+| 4b 加上 | `BoxFragment` | 換顏色的 `Paint`：4b → 加上之後 | 移動的 `PrePaint`：4b → 加上之後 |
+| --- | --- | ---: | ---: |
+| `layout_box: u32` | 360 → 368 bytes | 2.67 → 2.90 | 1.66 → 1.93 |
+| `layout_box: u8`（塞進最後的空隙） | 360 → 360 bytes | 2.73 → 2.60 | 1.74 → 1.66 |
+
+- 只加 `u32` 就有和 4c 差不多的退步，加大小不變的 `u8` 反而快一點：不是 4c 多做了事，是東西放的位置。取樣（`perf`，同樣的條件，`paint_with` 底下）4b 對 4c：cycle 樣本 684 → 750（+9.6%），指令 605 → 626（+3.5%）；cycle 多得比指令多，多出的集中在讀盒子欄位的指令上（例如 `background` 開頭讀 `role`）。
+- 照 `offset_of!` 算每個欄位在 `Arc<BoxFragment>` 裡落在哪一條 cache line：兩版都在 mimalloc 384 bytes 的格子裡（376、384 bytes），不管格子從 cache line 的哪裡開始，每個盒子讀到的 cache line 兩版一樣。是資料還是程式碼的排列造成的，沒有分出來。
+- 使用者決定接受（README 的第 25 條）。
+
+驗收表最後一項（長的頁面上 paint 的時間不跟著文件的長度走）：兩種長的頁面上記錄的 item 和分 layer 都不再跟著長度，捲動時每次 paint 新畫的和 Chrome 差不多。還跟著長度的是走訪，Chrome 也一樣：很多段落時記錄那一步走每個盒子（4b 那一節），同一段裡很多行時逐行判斷。移動時都比 Chrome 快；捲動時差不多（很多段落的 3000、10000 段慢 0.02、0.03 ms 一個 frame）；換顏色時很多段落的比 Chrome 慢（10000 段 3.28 對 2.37 ms，Chrome 是 2026-12-09 量的），是記錄那一步走每個盒子的成本（4b 那一節的取樣）。

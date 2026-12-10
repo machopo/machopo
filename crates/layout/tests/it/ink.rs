@@ -232,18 +232,74 @@ fn a_tables_collapsed_borders_are_in_its_border_box() {
     assert_eq!(table.ink, r(0.0, 0.0, table.size.width, table.size.height));
 }
 
+/// How far each line reaches in the block direction, from its block's
+/// border box: its box, the ink of what is on it (a shadow, an inline
+/// element's padding), and that of the atomic inlines painted on it, not a
+/// stacked one's (painted from its stacking context) or one `text-overflow`
+/// hides; an empty line's box, where it is.
+#[test]
+fn each_line_reaches_as_far_as_what_is_painted_with_it() {
+    let laid = lay_out(&format!(
+        "{PAGE}<style>div {{ font: 20px/1 Ahem; width: 100px }}\
+         i {{ display: inline-block; width: 10px; height: 10px }}</style>\
+         <div id=d>X<br><span style='text-shadow: 0 300px'>X</span><br>\
+         <span style='padding: 30px'>X</span><br><br>\
+         <i style='box-shadow: 0 50px red'></i><br>\
+         <i style='position: relative; box-shadow: 0 500px red'></i></div>\
+         <div id=cut style='width: 40px; white-space: nowrap; overflow: hidden; \
+         text-overflow: ellipsis'>XXXX<i style='box-shadow: 0 50px red'></i></div>"
+    ));
+    let reach = |id| {
+        let lines = &laid.fragment(id).lines;
+        lines
+            .iter()
+            .map(|line| (line.ink_top, line.ink_bottom))
+            .collect::<Vec<_>>()
+    };
+    let d = laid.fragment("d");
+    // The inline-block is the block's first child, on the fifth line.
+    let atomic = d.children[0].offset.y;
+    assert_eq!(
+        reach("d"),
+        [
+            (0.0, 20.0),
+            // The text's shadow 300px down.
+            (20.0, 340.0),
+            // The span's padding past the line.
+            (10.0, 90.0),
+            (60.0, 80.0),
+            // The inline-block's shadow, 50px below it.
+            (80.0, atomic + 60.0),
+            (100.0, 120.0),
+        ]
+    );
+    assert!(atomic + 60.0 > 100.0, "{atomic}");
+    assert_eq!(reach("cut"), [(0.0, 20.0)]);
+}
+
 /// The lines a line clamp hides aren't painted: not in the ink. (The one
 /// it shows reaches past the box by the space it wraps after, where a
-/// selection over it draws.)
+/// selection over it draws.) One reaches only as far as its box, an
+/// inline block's shadow on it too.
 #[test]
 fn lines_a_line_clamp_hides_are_not_in_the_ink() {
     let laid = lay_out(&format!(
-        "{PAGE}<div id=d style='display: -webkit-box; -webkit-box-orient: vertical; \
-         -webkit-line-clamp: 1; font: 20px/1 Ahem; width: 40px'>XX XXXXX</div>"
+        "{PAGE}<style>.clamp {{ display: -webkit-box; -webkit-box-orient: vertical; \
+         -webkit-line-clamp: 1; font: 20px/1 Ahem; width: 40px }}</style>\
+         <div id=d class=clamp>XX XXXXX</div>\
+         <div id=e class=clamp>XX <i style='display: inline-block; width: 10px; height: 10px; \
+         box-shadow: 0 50px red'></i></div>"
     ));
     let d = laid.fragment("d");
     assert_eq!(d.size.height, 20.0);
     assert_eq!(d.ink, r(0.0, 0.0, 60.0, 20.0));
+    let e = laid.fragment("e");
+    let reach: Vec<_> = e
+        .lines
+        .iter()
+        .map(|line| (line.hidden, line.ink_top, line.ink_bottom))
+        .collect();
+    assert_eq!(reach, [(false, 0.0, 20.0), (true, 20.0, 40.0)]);
 }
 
 /// Each decoration line is where paint draws it, before it rounds to

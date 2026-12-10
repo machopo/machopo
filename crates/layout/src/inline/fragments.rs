@@ -775,6 +775,9 @@ impl InlineContent {
                 atomic_inlines,
                 hidden: self.clamp.is_some_and(|clamp| index > clamp),
                 end,
+                // Its block's (`ink::set`).
+                ink_top: 0.0,
+                ink_bottom: 0.0,
             });
         }
         (lines, placed, text)

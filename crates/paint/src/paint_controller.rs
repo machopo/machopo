@@ -41,7 +41,9 @@ use gfx::{NodeId, NodeIdHashSet, PointF, SizeF};
 use layout::BoxFragment;
 use rustc_hash::FxHashMap;
 
-use crate::cull_rect::{self, Changes, CullInputs, CullRects, Judged, ScrollRecords, Viewport};
+use crate::cull_rect::{
+    self, Changes, CullInputs, CullRects, Judged, LineCull, ScrollRecords, Viewport,
+};
 use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part};
 
 /// Which paint an artifact is from: the items it copied say which paint
@@ -79,6 +81,36 @@ pub(crate) struct CachedBox {
     pub(crate) text_hits: Range<usize>,
     /// Its line-phase items held a child frame's: not to take as they were.
     pub(crate) child_frame: bool,
+    /// How it judged its lines and where each ended, if it skipped any.
+    pub(crate) line_ends: Option<Box<LineEnds>>,
+}
+
+/// Where a box's lines' items and targets ended, from the first line it
+/// painted to the last (one between it skipped painting none), placed from
+/// where its line-phase items and targets start: kept for a box that
+/// skipped lines, which, painted again at another cull rect, takes the
+/// items of the lines it paints both times from them, and paints only
+/// those newly in (Blink takes each item from the last paint by its id,
+/// `PaintController::UseCachedItemIfPossible`; Firefox builds only the
+/// display list of what a moved displayport newly takes in). Boxed where
+/// kept: a box of every box painted has room for it, and few skip lines.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LineEnds {
+    /// Which lines it painted.
+    pub(crate) lines: LineCull,
+    pub(crate) first: usize,
+    /// Where line `first` starts, then where each ends.
+    pub(crate) ends: Vec<(usize, usize)>,
+}
+
+impl LineEnds {
+    /// Where line `line`'s items and targets are, if it painted any.
+    pub(crate) fn of(&self, line: usize) -> Option<(Range<usize>, Range<usize>)> {
+        let at = line.checked_sub(self.first)?;
+        let (&(items, hits), &(items_end, hits_end)) =
+            (self.ends.get(at)?, self.ends.get(at.checked_add(1)?)?);
+        Some((items..items_end, hits..hits_end))
+    }
 }
 
 /// What one box painted, and what it painted it from.
@@ -102,6 +134,10 @@ pub(crate) struct PaintedBox {
     pub(crate) hit_testable: bool,
     /// It is an iframe that showed a child frame.
     pub(crate) child_frame: bool,
+    /// Which of its lines it paints, judged with it (all, for one culled
+    /// or without lines), and where each ended if it skipped any.
+    pub(crate) lines: LineCull,
+    pub(crate) line_ends: Option<Box<LineEnds>>,
     /// While painting it: what it took from the last paint.
     pub(crate) cached: Option<CachedBox>,
     /// Nothing of it showed, nor of what is in it but stacked: it painted
@@ -297,11 +333,13 @@ impl Previous {
         let painted = match cache.boxes.get(&address) {
             Some(painted) => painted,
             // A new fragment: the same painting only if it has no lines
-            // (laid out again, or restyled, if it has) and what it paints
-            // itself from is the same. Not a table part's: it paints from
-            // where its children are too (a table's border goes around
-            // its grid, not its captions; a row's background is painted
-            // in its cells; an empty cell may paint nothing).
+            // (laid out again, or restyled, if it has), it is of the same
+            // box (whose items name it: one built again paints anew, as a
+            // new `LayoutObject` does) and what it paints itself from is
+            // the same. Not a table part's: it paints from where its
+            // children are too (a table's border goes around its grid, not
+            // its captions; a row's background is painted in its cells; an
+            // empty cell may paint nothing).
             None if fragment.lines.is_empty()
                 && fragment.pseudo.is_none()
                 && table_part(fragment).is_none() =>
@@ -316,6 +354,7 @@ impl Previous {
                 // sized by its content box). A native look paints its
                 // control's state too, which isn't in its style.
                 let same = a.lines.is_empty()
+                    && a.layout_box == b.layout_box
                     && Arc::ptr_eq(&a.style, &b.style)
                     && a.size == b.size
                     && a.image == b.image
@@ -346,6 +385,7 @@ impl Previous {
             text: at(start.items, &painted.text),
             text_hits: at(start.hits, &painted.text_hits),
             child_frame: painted.child_frame,
+            line_ends: painted.line_ends.clone(),
         })
     }
 

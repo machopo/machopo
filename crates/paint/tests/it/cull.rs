@@ -767,3 +767,93 @@ fn a_container_outside_the_viewports_record_records_nothing() {
         );
     }
 }
+
+/// The bottoms of the lines whose text in element `id` is painted (one run
+/// each), from the document's top: what each line's text item covers, the
+/// glyphs of Ahem as tall as the line.
+fn painted_lines(artifact: &PaintArtifact, page: &Page, id: &str) -> Vec<f32> {
+    let node = page.id(id);
+    let mut bottoms: Vec<f32> = artifact
+        .items
+        .iter()
+        .filter(|item| item.client == Some(node) && item.kind == DisplayItemKind::Text)
+        .map(|item| item.visual_rect.bottom())
+        .collect();
+    bottoms.dedup();
+    bottoms
+}
+
+/// `lines` lines of an `X` each, 20 px tall.
+fn lines(lines: usize) -> String {
+    "X<br>".repeat(lines)
+}
+
+/// Of a box it paints, paint skips the lines whose ink, with what snapping
+/// may add, is outside the cull rect of the box's contents in the block
+/// direction: their items and their targets for hit testing. One across the
+/// edge is painted, and one whose shadow reaches in.
+#[test]
+fn lines_outside_the_cull_rect_record_nothing() {
+    let (artifact, page, culled) = paint(&format!(
+        "<style>html, body {{ margin: 0 }}</style>\
+         <div id=s style='height: 50px; overflow: hidden; font: 20px/1 Ahem'>{}\
+         <span id=shadow style='text-shadow: 0 -93px'>X</span><br>X</div>",
+        lines(6)
+    ));
+    assert_eq!(culled, 0, "the box is in the clip");
+    // The third line, from 40 to 60, reaches into the clip's 53 px; the
+    // seventh's shadow, from 120 - 93 = 27.
+    assert_eq!(painted_lines(&artifact, &page, "s"), [20.0, 40.0, 60.0]);
+    // Its shadow, then its glyphs.
+    assert_eq!(painted_lines(&artifact, &page, "shadow"), [47.0, 140.0]);
+    let targets = &artifact.hit_test.rects;
+    for (y, recorded) in [
+        (0.0, true),
+        (40.0, true),
+        (60.0, false),
+        (120.0, true),
+        (140.0, false),
+    ] {
+        let line = targets
+            .iter()
+            .any(|target| target.y == y && target.height == 20.0);
+        assert_eq!(line, recorded, "the line at {y} in {targets:?}");
+    }
+}
+
+/// A box whose contents a clip with no area hides, its border showing,
+/// paints none of its lines: not the first, at the clip's edge, which the
+/// slack for snapping would reach.
+#[test]
+fn a_clip_with_no_area_culls_every_line() {
+    let (artifact, page, culled) = paint(&format!(
+        "<style>html, body {{ margin: 0 }}</style>\
+         <div id=s style='height: 0; overflow: hidden; border: 10px solid; font: 20px/1 Ahem'>\
+         {}</div>",
+        lines(3)
+    ));
+    assert_eq!(culled, 0, "the box shows its border");
+    assert_eq!(painted_lines(&artifact, &page, "s"), [] as [f32; 0]);
+}
+
+/// The frame's viewport records a long block's lines near it only, and
+/// those of the outline of an inline element across them.
+#[test]
+fn the_viewport_records_a_blocks_lines_near_it() {
+    let (artifact, page) = paint_near(&format!(
+        "<style>html, body {{ margin: 0 }}</style>\
+         <div style='font: 20px/1 Ahem'><span id=s style='outline: 1px solid'>{}</span></div>",
+        lines(1000)
+    ));
+    // Down to 4600 px and the 3 px of snapping: the line from 4600.
+    let bottoms = painted_lines(&artifact, &page, "s");
+    assert_eq!(bottoms.len(), 231);
+    assert_eq!(bottoms.last(), Some(&4620.0));
+    let outlines = artifact
+        .items
+        .iter()
+        .filter(|item| item.kind == DisplayItemKind::Outline)
+        .count();
+    // Four sides of a line's part of the span on each line.
+    assert!((231..=4 * 231).contains(&outlines), "{outlines}");
+}

@@ -92,6 +92,57 @@ fn an_item_past_its_boxs_ink_is_caught() {
     assert!(painting_fails(&within, 3.0).is_some());
 }
 
+/// What a box records for a line past the line's ink in the block
+/// direction by more than snapping may add is caught; by less, it isn't,
+/// above it and below. (Across, a line draws past its ink: a selection
+/// over its end.)
+#[cfg(debug_assertions)]
+#[test]
+fn an_item_past_its_lines_ink_is_caught() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } body { padding: 30px 40px }</style>\
+         <div id=text style='font: 20px/1 Ahem; width: 100px'>XXXXX<br>XX</div>",
+    );
+    let view = page.lay_out(VIEWPORT);
+    let node = page.id("text");
+    for line in [0, 1] {
+        for (top, bottom) in [(3.2, 0.0), (0.0, 3.2)] {
+            let past = with_line_ink(&view, node, line, top, bottom);
+            let message = painting_fails(&past, 1.0);
+            assert!(
+                message
+                    .as_ref()
+                    .is_some_and(|m| m.contains("outside the line's ink")),
+                "line {line}, {top} and {bottom} in: {message:?}"
+            );
+        }
+        for (top, bottom) in [(2.9, 0.0), (0.0, 2.9)] {
+            let within = with_line_ink(&view, node, line, top, bottom);
+            assert_eq!(painting_fails(&within, 1.0), None, "line {line}");
+        }
+    }
+}
+
+/// `fragment`'s tree with line `line` of `node`'s box reaching `top` less
+/// far up and `bottom` less far down.
+fn with_line_ink(
+    fragment: &Arc<BoxFragment>,
+    node: NodeId,
+    line: usize,
+    top: f32,
+    bottom: f32,
+) -> Arc<BoxFragment> {
+    let mut fragment = BoxFragment::clone(fragment);
+    if fragment.node == Some(node) {
+        let line = &mut fragment.lines[line];
+        (line.ink_top, line.ink_bottom) = (line.ink_top + top, line.ink_bottom - bottom);
+    }
+    for child in &mut fragment.children {
+        child.fragment = with_line_ink(&child.fragment, node, line, top, bottom);
+    }
+    Arc::new(fragment)
+}
+
 /// `node`'s box in `fragment`'s tree.
 fn box_of(fragment: &Arc<BoxFragment>, node: NodeId) -> &Arc<BoxFragment> {
     fn find(fragment: &Arc<BoxFragment>, node: NodeId) -> Option<&Arc<BoxFragment>> {

@@ -219,7 +219,6 @@
   - 邊長超過 65,535 的 canvas 畫不出東西。
   - 沒有外框線的彩色 glyph（只有 COLR 的 paint）沒有 ink：`measureText` 的 `actualBoundingBox*` 是 0，頁面上這種 glyph 畫到 text box 外的部分在別的 tile 裡被切掉。
 - raster 的 playback panic 時（沒開 debug assertions 的 build），那個 tile 留成底色，要等它的內容下次失效才重畫；canvas 那一次 flush 剩下的不畫，已經寫回 bitmap 的留著（`putImageData` 之前的，或最後寫到一半的）。DevTools 的 Console 有警告。Rust 預設的 panic hook 每次都印一行到 stderr，不受「第一次和次數翻倍才記」的限制：每次重畫都 panic 的 tile 會一直印。
-- paint 照盒子跳過看不到的（成為 layer 的捲動容器和 frame 的 viewport 照它們記錄的範圍，其他的照不重新 paint 就不會動的 clip），沒跳過的盒子每一行都畫；Blink 照每一行的 ink 範圍在 block 的方向上跳過。一個 block 裡行很多時（很長的 `<pre>`、沒分段的長文字），記錄的範圍外的行照樣變成 item：一段約 2 萬行（48 萬 px 高）的文字，每次 paint 約 7 萬個 item（Chrome 152 是 595 個），旁邊一個小盒子換顏色時 paint 階段約 20 ms（`perf` profile，Linux；Chrome 0.85 ms），這一段移動時約 35 ms（Chrome 8.7 ms）。
 - script 每個 frame 捲使用者捲不動的容器時，容器所在的 stacking context 每次重走，盒子照舊從上次拿 item（Blink 也重畫它）；裡面整個看得到的 stacking context 也重走，Blink 沿用整個畫完的（`kFullyPainted`）。
 - 比 1 個 device pixel 還薄的背景（例如 `height: 0.25px`）對齊之後可能變成 0，整個不見；Chrome 至少畫 1 個 device pixel。
 - border 寬度只在 paint 時取整到 device pixel，layout 照舊用沒取整的寬度（Blink 在 style 時就取整）：border 和裡面的東西之間可能差不到 1 個 device px（layout 不知道 device scale factor）。

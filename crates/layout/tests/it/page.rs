@@ -9,7 +9,8 @@ use std::sync::Arc;
 use dom::{Cx, Dom, LayoutTreeFlags, LocalToken, NodeKind, NodeRef, NodeRoot, QualName};
 use gfx::{NodeId, PointF, RectF, SizeF};
 use layout::{
-    BoxFragment, BoxTree, BoxTreeUpdate, LayoutUpdate, RunFont, TextContext, TextFragment,
+    BoxFragment, BoxTree, BoxTreeUpdate, FragmentLink, LayoutUpdate, OutOfFlowPlace, RunFont,
+    TextContext, TextFragment,
 };
 use style::StyleEngine;
 
@@ -185,12 +186,16 @@ impl Page {
         assert_eq!(tree.texts_for_testing(), fresh.texts_for_testing());
         assert_eq!(tree.inlines_for_testing(), fresh.inlines_for_testing());
         let (got, want) = (tree.layout(*viewport, text), fresh.layout(*viewport, text));
+        // Built anew, the boxes are numbered as they are made; updated, a
+        // box takes the number of one gone.
         assert!(
-            got == want,
+            unnumbered(&got) == unnumbered(&want),
             "updated:\n{}\nbuilt:\n{}",
             got.dump(),
             want.dump()
         );
+        assert_numbered(tree, &got);
+        assert_numbered(&fresh, &want);
         assert_for_geometry(&got);
         assert_found_from_boxes(tree, &got, *viewport);
         assert_texts_found_from_boxes(&fresh, &want, *viewport);
@@ -282,6 +287,44 @@ impl Page {
 
 /// `html` parsed, each form control with its UA shadow tree if
 /// `shadow_trees`.
+/// `fragment` and the fragments in it, their boxes' numbers left out.
+fn unnumbered(fragment: &BoxFragment) -> BoxFragment {
+    let link = |link: &FragmentLink| FragmentLink {
+        offset: link.offset,
+        fragment: Arc::new(unnumbered(&link.fragment)),
+    };
+    let mut copy = fragment.clone();
+    copy.layout_box = 0;
+    copy.children = fragment.children.iter().map(link).collect();
+    copy.out_of_flow = fragment
+        .out_of_flow
+        .iter()
+        .map(|place| OutOfFlowPlace {
+            before: place.before,
+            fragment: Arc::new(unnumbered(&place.fragment)),
+        })
+        .collect();
+    copy
+}
+
+/// Each fragment in `view` is the last of the box its number says, in
+/// `tree`: boxes of one element (an anonymous block's, a pseudo-element's)
+/// are told apart by it.
+fn assert_numbered(tree: &BoxTree, view: &Arc<BoxFragment>) {
+    let kept = tree.fragment_of_box_for_testing(view.layout_box);
+    assert!(
+        kept.is_some_and(|kept| Arc::ptr_eq(kept, view)),
+        "the {:?} box of {:?} ({:?}) isn't box {}",
+        view.role,
+        view.node,
+        view.pseudo,
+        view.layout_box
+    );
+    for child in &view.children {
+        assert_numbered(tree, &child.fragment);
+    }
+}
+
 pub fn parse(html: &str, shadow_trees: bool) -> (Dom, NodeRoot) {
     let mut dom = Dom::new();
     let document = html::parser::parse_document(&mut dom, html, true)

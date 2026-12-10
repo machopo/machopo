@@ -452,6 +452,9 @@ pub fn svg_image_fragment(
         ink: RectF::default(),
         pseudo: None,
         node: Some(root.id()),
+        // The image's document has a layout view and this: its own
+        // numbers, its items in a paint of their own.
+        layout_box: 1,
         role: BoxRole::RootElement,
         style,
         floating: false,
@@ -481,7 +484,7 @@ pub fn svg_image_fragment(
         collapsed_borders: None,
         control_state: None,
     };
-    svg.ink = crate::ink::of_box(&svg);
+    crate::ink::set(&mut svg);
     let children = vec![FragmentLink {
         offset: PointF::new(0.0, 0.0),
         fragment: Arc::new(svg),
@@ -492,6 +495,7 @@ pub fn svg_image_fragment(
         ink: RectF::default(),
         pseudo: None,
         node: None,
+        layout_box: 0,
         role: BoxRole::LayoutView,
         style: initial,
         floating: false,
@@ -521,7 +525,7 @@ pub fn svg_image_fragment(
         collapsed_borders: None,
         control_state: None,
     };
-    view.ink = crate::ink::of_box(&view);
+    crate::ink::set(&mut view);
     Arc::new(view)
 }
 

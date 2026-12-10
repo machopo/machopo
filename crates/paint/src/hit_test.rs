@@ -14,7 +14,7 @@ use computed_style::PointerEvents;
 use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet, PointF, RRectF, RectF, Transform};
 use layout::{BoxFragment, BoxRole, SvgNode, SvgNodeKind, SvgTextCell};
 
-use crate::cull_rect::{self, CullRects};
+use crate::cull_rect::{self, CullRects, LineCull};
 use crate::layerize::{composited_scroller_of, composited_sticky_of};
 use crate::svg::{shape_bounds, shape_hit, text_cell_hit};
 use crate::{
@@ -1756,9 +1756,18 @@ impl<V: WalkVisitor> Walker<'_, V> {
             return None;
         }
         let properties = self.pre.properties(fragment);
+        let lines = match &mut self.cull {
+            Some(rects) => LineCull::of(self.pre, rects, &properties),
+            None => LineCull::All,
+        };
         let origin = properties.offset;
         let at = |r: RectF| RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
         for line in fragment.lines.iter().rev() {
+            // One paint culls has nothing recorded, if this walk skips
+            // what it does.
+            if !lines.paints(line) {
+                continue;
+            }
             // In the reverse of paint order.
             for part in line_parts(line).into_iter().rev() {
                 let rect = match part {

@@ -1,24 +1,23 @@
 //! `blink::RasterInvalidator`: what changed in a layer between two paints,
 //! as the rects of its space to raster again.
 //!
-//! Chunks are matched first, by an id that stays the same across paints
-//! (Blink's `PaintChunk::Id`): the node their first item paints and what it
-//! paints, and which of the chunks starting so they are. A chunk whose
-//! items paint copied, in order, from one old chunk (`PaintController`'s)
-//! under the same transform, clips and opacities paints as it did, and is
-//! taken whole, its items neither placed nor compared again. A chunk now
-//! transformed, clipped or faded differently, one that came or went, or one
-//! that now paints in another order among the others needs all its items
-//! rastered again, where they were and where they are.
-//!
-//! In the other matched chunks, display items are matched by an id
-//! (`blink::DisplayItem::Id`): the node they paint, what they paint, and
-//! which of that node's items of that kind in the chunk they are. An item
-//! that changed, moved, came or went needs its old and its new rect
-//! rastered again; so does one that now paints in another order among the
-//! others. An item paint copied unchanged needs no comparing what it
-//! paints; the others are compared by it. An item gone to another chunk
-//! went from one and came to the other.
+//! Display items are matched across the layer by an id that stays the same
+//! across paints (`blink::DisplayItem::Id`): the element they paint, what
+//! they paint, the box that painted them and where on its lines
+//! (`ItemScope`), and which of those in their chunk they are. Not chunk by
+//! chunk, as Blink matches them (`PaintChunk::Id`): which chunks a paint
+//! has changes with what it culls (a chunk whose first item is culled, the
+//! two on either side of a box culled with its own clip running into one),
+//! while the items in them paint where they did. An item that changed,
+//! moved, came or went, or whose chunk is now transformed, clipped or faded
+//! differently, needs its old and its new rect rastered again; so does one
+//! painted before one it was after (matched before the last matched, as
+//! Blink's `DisplayItemRasterInvalidator` takes it). An item paint copied
+//! unchanged needs no comparing what it paints; the others are compared by
+//! it. A chunk whose items paint copied, in order, from one old chunk
+//! (`PaintController`'s) under the same transform, clips and opacities
+//! paints as it did, and is taken whole, its items neither placed nor
+//! compared again, ordered as one.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -27,16 +26,17 @@ use compositor_paint::ImageFilter;
 use gfx::{NodeId, Path, RRectF, RectF, Transform};
 use rustc_hash::FxHashMap;
 
-use crate::{DisplayItemKind, PaintArtifact, PendingLayer, PropertyTrees};
+use crate::{DisplayItemKind, ItemScope, PaintArtifact, PendingLayer, PropertyTrees};
 
-/// `blink::DisplayItem::Id`, and `blink::PaintChunk::Id` for a chunk's
-/// first item.
+/// `blink::DisplayItem::Id`: unique in a layer (debug builds check).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ItemId {
     client: Option<NodeId>,
     kind: DisplayItemKind,
-    /// The client's items of this kind before it in its chunk; for a
-    /// chunk, the chunks before it starting with the same.
+    scope: ItemScope,
+    /// Its chunk's items with the rest of its id before it: a box's
+    /// decoration, a text's shadows and decorations, in a row under one
+    /// state.
     ordinal: u32,
 }
 
@@ -77,13 +77,14 @@ struct PaintedItem {
     id: ItemId,
     /// Into the artifact's items.
     index: usize,
+    /// Into the layer's chunks.
+    chunk: usize,
     /// What it may touch, in the layer's space, cut by its clips.
     rect: RectF,
 }
 
 #[derive(Debug, Clone)]
 struct PaintedChunk {
-    id: ItemId,
     state: ChunkState,
     /// Into the layer's items.
     items: Range<usize>,
@@ -144,9 +145,8 @@ impl PaintedLayer {
                 .filter(|cached| cached.from == old.artifact.id)
                 .map(|cached| (old, &cached.indices))
         });
-        let mut chunk_ordinals: FxHashMap<(Option<NodeId>, DisplayItemKind), u32> =
+        let mut ordinals: FxHashMap<(Option<NodeId>, DisplayItemKind, ItemScope), u32> =
             FxHashMap::default();
-        let mut ordinals: FxHashMap<(Option<NodeId>, DisplayItemKind), u32> = FxHashMap::default();
         let mut chunks = Vec::new();
         let mut items = Vec::new();
         // Each space's matrix into the layer's, from the root's of only the
@@ -203,23 +203,7 @@ impl PaintedLayer {
                 clips,
                 effects,
             };
-            let first = &artifact.items[chunk.items.start];
-            let ordinal = chunk_ordinals
-                .entry((first.client, first.kind))
-                .or_default();
-            let id = ItemId {
-                client: first.client,
-                kind: first.kind,
-                ordinal: *ordinal,
-            };
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "one per chunk of a client: fewer than 2^32"
-            )]
-            {
-                *ordinal += 1;
-            }
-            let start = items.len();
+            let (position, start) = (chunks.len(), items.len());
             // Its items copied, in order, from one old chunk, under the
             // same state: that one's, placed as they were.
             let taken_from = copied.and_then(|(old, indices)| {
@@ -247,7 +231,11 @@ impl PaintedLayer {
                         old.items[was.items.clone()]
                             .iter()
                             .zip(chunk.items.clone())
-                            .map(|(item, index)| PaintedItem { index, ..*item }),
+                            .map(|(item, index)| PaintedItem {
+                                index,
+                                chunk: position,
+                                ..*item
+                            }),
                     );
                 }
                 None => {
@@ -267,10 +255,13 @@ impl PaintedLayer {
                     ordinals.clear();
                     for index in chunk.items.clone() {
                         let item = &artifact.items[index];
-                        let ordinal = ordinals.entry((item.client, item.kind)).or_default();
+                        let ordinal = ordinals
+                            .entry((item.client, item.kind, item.scope))
+                            .or_default();
                         let id = ItemId {
                             client: item.client,
                             kind: item.kind,
+                            scope: item.scope,
                             ordinal: *ordinal,
                         };
                         #[expect(
@@ -289,17 +280,32 @@ impl PaintedLayer {
                         if reach > 0.0 && !rect.is_empty() {
                             rect = rect.inset(-reach);
                         }
-                        items.push(PaintedItem { id, index, rect });
+                        items.push(PaintedItem {
+                            id,
+                            index,
+                            chunk: position,
+                            rect,
+                        });
                     }
                 }
             }
             chunks.push(PaintedChunk {
-                id,
                 state,
                 items: start..items.len(),
                 artifact_items: chunk.items.clone(),
                 taken_from,
             });
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut ids = rustc_hash::FxHashSet::default();
+            for item in &items {
+                assert!(
+                    ids.insert(item.id),
+                    "two items of the layer have the id {:?}",
+                    item.id
+                );
+            }
         }
         Self {
             artifact: artifact.clone(),
@@ -329,122 +335,97 @@ impl PaintedLayer {
                 rects.push(rect);
             }
         };
+        // The old chunks taken whole, each once: their items are matched
+        // with them, and looked at no further.
         let taken = self.after == Some(old.artifact.id);
-        let old_by_id: FxHashMap<ItemId, usize> = old
+        let mut took = vec![false; old.chunks.len()];
+        let taken_from: Vec<Option<usize>> = self
             .chunks
             .iter()
-            .enumerate()
-            .map(|(position, chunk)| (chunk.id, position))
+            .map(|chunk| {
+                let at = chunk.taken_from.filter(|_| taken)?;
+                (!std::mem::replace(&mut took[at], true)).then_some(at)
+            })
             .collect();
-        let mut matched = vec![false; old.chunks.len()];
-        // The matched chunks, in the old order and in the new.
-        let mut old_order = Vec::new();
-        let mut new_order = Vec::new();
+        let left = || {
+            old.chunks
+                .iter()
+                .zip(&took)
+                .filter(|(_, took)| !**took)
+                .flat_map(|(chunk, _)| chunk.items.clone())
+        };
+        // The other old items, by id: were two the same, the second matches
+        // none, and is rastered again where it was.
+        let mut old_by_id: FxHashMap<ItemId, usize> = FxHashMap::default();
+        for position in left() {
+            old_by_id.entry(old.items[position].id).or_insert(position);
+        }
+        let mut matched = vec![false; old.items.len()];
+        // The last item matched that was painted after those before it,
+        // in the old paint: one matched before it was painted before.
+        let mut last: Option<usize> = None;
+        let mut reordered = |at: Range<usize>| {
+            if last.is_some_and(|last| at.start < last) {
+                true
+            } else {
+                last = at.end.checked_sub(1).or(last);
+                false
+            }
+        };
+        // Whether a new chunk and an old one are drawn the same: the last
+        // pair compared, a chunk's items mostly from one.
+        let mut same_state: Option<(usize, usize, bool)> = None;
         for (position, chunk) in self.chunks.iter().enumerate() {
-            let found = match chunk.taken_from.filter(|_| taken) {
-                Some(at) => Some(at),
-                None => old_by_id.get(&chunk.id).copied(),
-            };
-            let Some(old_position) = found.filter(|&at| !matched[at]) else {
-                self.items[chunk.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-                continue;
-            };
-            matched[old_position] = true;
-            old_order.push(old_position);
-            new_order.push(position);
-            let was = &old.chunks[old_position];
-            if taken && chunk.taken_from == Some(old_position) {
+            if let Some(at) = taken_from[position] {
+                let was = &old.chunks[at];
+                if reordered(was.items.clone()) {
+                    for (was, item) in old.items[was.items.clone()]
+                        .iter()
+                        .zip(&self.items[chunk.items.clone()])
+                    {
+                        push(was.rect);
+                        push(item.rect);
+                    }
+                }
                 continue;
             }
-            if chunk.state != was.state {
-                old.items[was.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-                self.items[chunk.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-                continue;
+            for item in &self.items[chunk.items.clone()] {
+                let Some(at) = old_by_id.get(&item.id).copied().filter(|&at| !matched[at]) else {
+                    push(item.rect);
+                    continue;
+                };
+                matched[at] = true;
+                let was = &old.items[at];
+                let state = match same_state {
+                    Some((new, old_chunk, same)) if new == item.chunk && old_chunk == was.chunk => {
+                        same
+                    }
+                    _ => {
+                        let same = chunk.state == old.chunks[was.chunk].state;
+                        same_state = Some((item.chunk, was.chunk, same));
+                        same
+                    }
+                };
+                // Its rect follows from the two, so it needs no comparing.
+                let same = state
+                    && (self
+                        .artifact
+                        .is_cached_from(item.index, &old.artifact, was.index)
+                        || self.artifact.items[item.index] == old.artifact.items[was.index]);
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "`at` is an old item's position, below `usize::MAX`"
+                )]
+                let reordered = reordered(at..at + 1);
+                if !same || reordered {
+                    push(was.rect);
+                    push(item.rect);
+                }
             }
-            self.chunk_invalidation(chunk, old, was, &mut push);
         }
-        for (old_position, was) in old.chunks.iter().enumerate() {
-            if !matched[old_position] {
-                old.items[was.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-            }
-        }
-        // Painted in another order among the others: what overlaps comes
-        // out differently.
-        old_order.sort_unstable();
-        for (&old_position, &position) in old_order.iter().zip(&new_order) {
-            let (was, chunk) = (&old.chunks[old_position], &self.chunks[position]);
-            if was.id != chunk.id {
-                old.items[was.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-                self.items[chunk.items.clone()]
-                    .iter()
-                    .for_each(|item| push(item.rect));
-            }
+        for position in left().filter(|&position| !matched[position]) {
+            push(old.items[position].rect);
         }
         rects
-    }
-
-    /// What changed between the items of two matched chunks under the same
-    /// state, `chunk` of this and `was` of `old`.
-    fn chunk_invalidation(
-        &self,
-        chunk: &PaintedChunk,
-        old: &PaintedLayer,
-        was: &PaintedChunk,
-        push: &mut impl FnMut(RectF),
-    ) {
-        let (items, old_items) = (
-            &self.items[chunk.items.clone()],
-            &old.items[was.items.clone()],
-        );
-        let old_by_id: FxHashMap<ItemId, usize> = old_items
-            .iter()
-            .enumerate()
-            .map(|(position, item)| (item.id, position))
-            .collect();
-        let mut matched = vec![false; old_items.len()];
-        let mut old_order = Vec::new();
-        let mut new_order = Vec::new();
-        for (position, item) in items.iter().enumerate() {
-            let Some(&old_position) = old_by_id.get(&item.id) else {
-                push(item.rect);
-                continue;
-            };
-            matched[old_position] = true;
-            old_order.push(old_position);
-            new_order.push(position);
-            let was = &old_items[old_position];
-            // Its rect follows from the two, so it needs no comparing.
-            let same = self
-                .artifact
-                .is_cached_from(item.index, &old.artifact, was.index)
-                || self.artifact.items[item.index] == old.artifact.items[was.index];
-            if !same {
-                push(was.rect);
-                push(item.rect);
-            }
-        }
-        for (old_position, was) in old_items.iter().enumerate() {
-            if !matched[old_position] {
-                push(was.rect);
-            }
-        }
-        old_order.sort_unstable();
-        for (&old_position, &position) in old_order.iter().zip(&new_order) {
-            let (was, item) = (&old_items[old_position], &items[position]);
-            if was.id != item.id {
-                push(was.rect);
-                push(item.rect);
-            }
-        }
     }
 }

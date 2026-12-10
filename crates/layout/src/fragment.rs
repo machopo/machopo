@@ -20,6 +20,13 @@ pub struct BoxFragment {
     /// The pseudo-element of `node` that generated it, if one did: hit
     /// testing finds the element, but it isn't the element's own box.
     pub pseudo: Option<PseudoId>,
+    /// Its box's index in its document's box tree (Blink's `LayoutObject`,
+    /// the client of the display items it paints): what tells its items
+    /// from those of the other boxes of its element (an anonymous block
+    /// has the element it is in, a pseudo-element's box its element). The
+    /// same in each of the box's fragments while the box is in the tree;
+    /// a box made after it is gone may take it.
+    pub layout_box: u32,
     pub role: BoxRole,
     pub style: Arc<ComputedStyle>,
     /// It floats (CSS 2 § 9.5): a float in a block container, not a flex or
@@ -229,6 +236,18 @@ pub struct LineFragment {
     /// paints a selected line end as a space's box): `None` for a line
     /// without text.
     pub end: Option<LineEnd>,
+    /// How far it and what is painted with it reach in the block
+    /// direction, from the block's border box's origin: its box (an empty
+    /// one is where it is), the ink of its runs, its inline elements'
+    /// boxes and its end, and that of the atomic inlines painted on it
+    /// (Blink's ink overflow of a line box `FragmentItem`, which its
+    /// painter tests in the block direction only: soft wraps and `<br>`s
+    /// draw past it in the other, `PaintLineBoxChildItems`). Paint skips a
+    /// line outside what it records, as it does a box by its
+    /// `BoxFragment::ink`. Set with the block's ink, once the atomic
+    /// inlines' fragments are made.
+    pub ink_top: f32,
+    pub ink_bottom: f32,
 }
 
 /// How a line ends (`LineFragment::end`), and the box a selection over

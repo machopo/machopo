@@ -3,7 +3,8 @@
 //! `BoxFragment::ink`, which holds what is in it but the stacked boxes) is
 //! outside the cull rect of its state, and all in it but those, which their
 //! stacking contexts judge on their own (Blink's `PaintLayerPainter` and
-//! `BoxFragmentPainter` checks).
+//! `BoxFragmentPainter` checks); and a line of one it paints whose ink is
+//! outside the cull rect of the box's contents' state ([`LineCull`]).
 //!
 //! A state's cull rect is worked out when paint first asks for it, once a
 //! paint: Blink until 2021 mapped the cull rect as paint went down its
@@ -32,7 +33,7 @@
 //! are worked out again to compare.
 
 use gfx::{NodeIdHashMap, PointF, RectF, SizeF, Transform};
-use layout::{BoxFragment, ScrollOffsets};
+use layout::{BoxFragment, LineFragment, ScrollOffsets};
 use rustc_hash::FxHashMap;
 
 use crate::property_trees::{
@@ -894,6 +895,55 @@ pub(crate) fn judge(
     }
 }
 
+/// Which of a box's lines paint: those whose ink (`LineFragment::ink_top`
+/// and `ink_bottom`), with what snapping may add, reaches into the cull
+/// rect of the box's contents' state, in the block direction only (Blink's
+/// `PaintLineBoxChildItems`: soft wraps and `<br>`s draw past a line's ink
+/// in the other). Kept with what the box painted: painted again at the
+/// same, its lines paint as they did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LineCull {
+    /// All of them: nothing cuts.
+    All,
+    /// Those reaching between these, from the box's border box's origin:
+    /// the cull rect's edges, the slack added.
+    Between { top: f32, bottom: f32 },
+}
+
+impl LineCull {
+    /// How paint culls the lines of a box painted at `properties`.
+    pub(crate) fn of(
+        pre: &PrePaint,
+        rects: &mut CullRects,
+        properties: &FragmentProperties,
+    ) -> Self {
+        let Some(cull) = rects.of(&pre.trees, properties.contents) else {
+            return Self::All;
+        };
+        // An empty cull rect shows nothing.
+        if cull.is_empty() {
+            return Self::Between {
+                top: f32::INFINITY,
+                bottom: f32::NEG_INFINITY,
+            };
+        }
+        let slack = SNAP_SLACK / pre.device_scale_factor;
+        let at = properties.offset.y;
+        Self::Between {
+            top: cull.y - slack - at,
+            bottom: cull.bottom() + slack - at,
+        }
+    }
+
+    /// Whether `line` paints; a NaN culls nothing.
+    pub(crate) fn paints(self, line: &LineFragment) -> bool {
+        match self {
+            Self::All => true,
+            Self::Between { top, bottom } => !(line.ink_bottom <= top || bottom <= line.ink_top),
+        }
+    }
+}
+
 /// A cull rect a stacking context judged boxes of its own at, with its
 /// state: of every state, one under no clip too (the viewport's record may
 /// cut it) and one nothing cuts (a record may come to). A paint keeps them
@@ -912,18 +962,19 @@ pub(crate) fn judge(
 /// here a stacking context's are judged in their states.)
 pub(crate) type Judged = (PropertyTreeState, Option<RectF>);
 
-/// Adds the cull rect `judgment` was made at to a paint's, `judged`, in
-/// which the stacking context judging it has those from `from` on. Not if
-/// the last of those is in the same state, the boxes in a row being mostly
-/// in the state of the one before: a state may be there twice, at the same
-/// rect (a paint has one for each).
-pub(crate) fn keep(judged: &mut Vec<Judged>, from: usize, judgment: &Judgment) {
+/// Adds a cull rect boxes were judged at (`Judgment`, or a box's lines at
+/// its contents' state's), with its state, to a paint's, `judged`, in
+/// which the stacking context judging them has those from `from` on. Not
+/// if the last of those is in the same state, the boxes in a row being
+/// mostly in the state of the one before: a state may be there twice, at
+/// the same rect (a paint has one for each).
+pub(crate) fn keep(judged: &mut Vec<Judged>, from: usize, (state, cull): Judged) {
     if judged
         .get(from..)
         .and_then(<[Judged]>::last)
-        .is_some_and(|&(state, _)| state == judgment.state)
+        .is_some_and(|&(last, _)| last == state)
     {
         return;
     }
-    judged.push((judgment.state, judgment.cull));
+    judged.push((state, cull));
 }

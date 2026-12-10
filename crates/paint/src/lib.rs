@@ -72,6 +72,7 @@ use smallvec::SmallVec;
 pub use background::{
     BackgroundImages, Caret, CaretPosition, RemoteFramePaint, SelectionColors, TextSelection,
 };
+use cull_rect::LineCull;
 pub use cull_rect::Viewport;
 use hit_test::hittable;
 pub use hit_test::{
@@ -89,7 +90,7 @@ pub use layerize::{
     composited_scrollers, composited_sticky, layerize, layerize_with,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};
-use paint_controller::{PaintCache, PaintedBox, Previous, Start};
+use paint_controller::{LineEnds, PaintCache, PaintedBox, Previous, Start};
 pub use property_trees::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, PropertyTreeState, PropertyTrees, ScrollNode,
     ScrollNodeId, StickyScroll, StickyTranslation, TransformNode, TransformNodeId,
@@ -146,6 +147,9 @@ pub enum DisplayItemKind {
     /// effect chunk when the box otherwise paints nothing; skipped when
     /// recording into a `DisplayItemList` so empty elements raster no tiles.
     BackdropFilter,
+    /// A table's collapsed borders, over its cells' backgrounds, apart from
+    /// its own (Blink's `kTableCollapsedBorders`).
+    TableCollapsedBorders,
     /// Glyphs of one text fragment.
     Text,
     /// The background of the selected part of a text fragment (Blink's
@@ -188,6 +192,57 @@ pub struct DisplayItem {
     /// What it may touch, in the chunk's transform space.
     pub visual_rect: RectF,
     pub op: PaintOp,
+    /// The box that painted it, and where on its lines.
+    pub scope: ItemScope,
+}
+
+/// Which box painted a display item, and which part of which of its lines
+/// (Blink's `DisplayItem::Id`: its client is the `LayoutObject` painting,
+/// and its fragment, which `ScopedDisplayItemFragment` sets, tells a text's
+/// items on one line from another's). With its element and kind, it tells
+/// the item from the others of its element, which several boxes may paint
+/// (an element's anonymous blocks, its pseudo-elements' boxes), wherever
+/// they are in the layer: raster invalidation finds the item painted last
+/// time by them, whatever else the paints culled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ItemScope {
+    /// The box's number in its document's box tree (`BoxFragment::
+    /// layout_box`).
+    pub layout_box: u32,
+    /// The line and its part (`line_parts`; the box a selection over the
+    /// line's end draws is after them all), if it is on one.
+    pub line: Option<(u32, u32)>,
+}
+
+impl ItemScope {
+    /// What `fragment` paints that isn't on its lines.
+    fn of(fragment: &BoxFragment) -> Self {
+        Self {
+            layout_box: fragment.layout_box,
+            line: None,
+        }
+    }
+
+    /// What `fragment` paints in part `part` of its line `line`. (Past
+    /// `u32::MAX` lines or parts, which no memory holds, they would share
+    /// one: their items then compared by what they draw.)
+    fn on_line(fragment: &BoxFragment, line: usize, part: usize) -> Self {
+        let index = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+        Self {
+            layout_box: fragment.layout_box,
+            line: Some((index(line), index(part))),
+        }
+    }
+}
+
+/// An item as a painter draws it: `Painter::push` records it as a
+/// `DisplayItem` in the scope being painted (Blink's `DrawingRecorder`,
+/// whose item takes its fragment from the `PaintController`).
+struct Drawing {
+    client: Option<NodeId>,
+    kind: DisplayItemKind,
+    visual_rect: RectF,
+    op: PaintOp,
 }
 
 /// A run of display items painted under the same property tree state.
@@ -1867,6 +1922,7 @@ fn paint_with(
         rechecked: 0,
         glyph_ids: Vec::new(),
         glyph_positions: Vec::new(),
+        scope: ItemScope::default(),
         #[cfg(debug_assertions)]
         ink_check: ink_check::InkCheck::default(),
     };
@@ -1937,10 +1993,19 @@ struct Painter<'a> {
     /// run allocates only what it keeps.
     glyph_ids: Vec<u16>,
     glyph_positions: Vec<PointF>,
+    /// The box, line and part the items recorded now are painted in.
+    scope: ItemScope,
     /// The box the items recorded now are for, which debug builds check
     /// they are in the ink of.
     #[cfg(debug_assertions)]
     ink_check: ink_check::InkCheck,
+}
+
+/// What a box painted of its lines last time (`LineEnds`), its line-phase
+/// items and targets starting at `start` there.
+struct LinesBefore {
+    ends: Box<LineEnds>,
+    start: Start,
 }
 
 /// A stacking context being painted (Blink's `SubsequenceRecorder`).
@@ -2004,6 +2069,7 @@ impl Painter<'_> {
             // root element").
             let root = root.expect("the source is the root or its body");
             let at = self.pre.properties(root).offset;
+            self.scope = ItemScope::of(layout_view);
             let geometry = BoxGeometry {
                 border_box: RectF::new(at.x, at.y, root.size.width, root.size.height),
                 border: root.border,
@@ -2024,8 +2090,22 @@ impl Painter<'_> {
         self.skip_background = outer;
     }
 
-    /// Appends an item, starting a new chunk when the state changes.
-    fn push(&mut self, state: PropertyTreeState, item: DisplayItem) {
+    /// Appends an item, in the scope being painted, starting a new chunk
+    /// when the state changes.
+    fn push(&mut self, state: PropertyTreeState, drawing: Drawing) {
+        let Drawing {
+            client,
+            kind,
+            visual_rect,
+            op,
+        } = drawing;
+        let item = DisplayItem {
+            client,
+            kind,
+            visual_rect,
+            op,
+            scope: self.scope,
+        };
         self.push_item(state, item, None);
     }
 
@@ -2390,6 +2470,7 @@ impl Painter<'_> {
         let properties = self.pre.properties(fragment);
         #[cfg(debug_assertions)]
         let outer = self.ink_check.own(self.pre, fragment, &properties);
+        self.scope = ItemScope::of(fragment);
         let origin = properties.offset;
         let dsf = self.pre.device_scale_factor;
         let per_row = (columns + 1) * 2;
@@ -2475,9 +2556,9 @@ impl Painter<'_> {
         if !side.is_visible() || rect.is_empty() {
             return;
         }
-        let item = |op| DisplayItem {
+        let item = |op| Drawing {
             client,
-            kind: DisplayItemKind::BoxDecorationBackground,
+            kind: DisplayItemKind::TableCollapsedBorders,
             visual_rect: rect,
             op,
         };
@@ -2534,7 +2615,8 @@ impl Painter<'_> {
             self.skip_background.is_some() && fragment.node == self.skip_background;
         let judgment = cull_rect::judge(self.pre, &mut self.cull_rects, fragment, &properties);
         let stacking = self.stacking.last_mut().expect("in a stacking context");
-        cull_rect::keep(&mut self.judged, stacking.judged, &judgment);
+        let judged = stacking.judged;
+        cull_rect::keep(&mut self.judged, judged, (judgment.state, judgment.cull));
         if judgment.culled {
             stacking.culled = true;
             let owner = stacking.root;
@@ -2555,12 +2637,24 @@ impl Painter<'_> {
                 text_hits: 0..0,
                 hit_testable: self.hit_testable,
                 child_frame: false,
+                lines: LineCull::All,
+                line_ends: None,
                 cached: None,
                 culled: true,
                 walked: self.artifact.id,
             });
             return false;
         }
+        // Its lines are judged at its contents' state's cull rect: it
+        // judged them there.
+        let lines = if fragment.lines.is_empty() {
+            LineCull::All
+        } else {
+            let state = properties.contents;
+            let cull = self.cull_rects.of(&self.pre.trees, state);
+            cull_rect::keep(&mut self.judged, judged, (state, cull));
+            LineCull::of(self.pre, &mut self.cull_rects, &properties)
+        };
         #[cfg(debug_assertions)]
         let outer = self.ink_check.own(self.pre, fragment, &properties);
         let cached = self.previous.and_then(|previous| {
@@ -2587,6 +2681,7 @@ impl Painter<'_> {
                 {
                     self.painted += 1;
                 }
+                self.scope = ItemScope::of(fragment);
                 self.box_decoration(fragment, &properties, skips_background);
             }
         }
@@ -2635,6 +2730,8 @@ impl Painter<'_> {
             text_hits: relative(hits, hits, from.hits),
             hit_testable: self.hit_testable,
             child_frame: self.pre.child_frame(fragment).is_some(),
+            lines,
+            line_ends: None,
             cached,
             culled: false,
             walked: self.artifact.id,
@@ -2701,7 +2798,7 @@ impl Painter<'_> {
             {
                 self.push(
                     state,
-                    DisplayItem {
+                    Drawing {
                         client: node,
                         kind: DisplayItemKind::BackdropFilter,
                         visual_rect: RectF::new(properties.offset.x, properties.offset.y, 0.0, 0.0),
@@ -2719,7 +2816,7 @@ impl Painter<'_> {
                 for op in ops {
                     self.push(
                         state,
-                        DisplayItem {
+                        Drawing {
                             client: node,
                             kind: DisplayItemKind::BoxDecorationBackground,
                             visual_rect: rect,
@@ -2763,7 +2860,7 @@ impl Painter<'_> {
             {
                 self.push(
                     state,
-                    DisplayItem {
+                    Drawing {
                         client: node,
                         kind: DisplayItemKind::BoxDecorationBackground,
                         visual_rect: rect,
@@ -2875,15 +2972,20 @@ impl Painter<'_> {
         }
         if fragment.role != BoxRole::LayoutView {
             let address = Arc::as_ptr(fragment);
-            let painted = &self.cache.boxes[&address];
+            let painted = self
+                .cache
+                .boxes
+                .get_mut(&address)
+                .expect("looked up in the background phase");
             if painted.culled {
                 return;
             }
-            let (properties, cached) = (painted.properties, painted.cached.clone());
+            let (properties, lines, cached) =
+                (painted.properties, painted.lines, painted.cached.take());
             #[cfg(debug_assertions)]
             let outer = self.ink_check.own(self.pre, fragment, &properties);
             let start = self.start();
-            match cached {
+            let line_ends = match cached {
                 // With atomic inlines, its lines are painted again: they
                 // come between its runs, each under its own properties,
                 // and take what they can from the last paint themselves.
@@ -2897,13 +2999,35 @@ impl Painter<'_> {
                         && !cached.child_frame
                         && fragment.svg.is_none() =>
                 {
-                    for index in cached.text {
-                        self.push_cached(properties.contents, index);
+                    // Its lines judged as they were, or none skipped then
+                    // or now: all it painted, as it was. (Judged as they
+                    // were, none skipped then are none skipped now.)
+                    let same = cached
+                        .line_ends
+                        .as_ref()
+                        .is_some_and(|ends| ends.lines == lines);
+                    if same
+                        || cached.line_ends.is_none()
+                            && fragment.lines.iter().all(|line| lines.paints(line))
+                    {
+                        for index in cached.text {
+                            self.push_cached(properties.contents, index);
+                        }
+                        self.push_hits_cached(cached.text_hits);
+                        cached.line_ends.filter(|_| same)
+                    } else {
+                        let before = cached.line_ends.map(|ends| LinesBefore {
+                            ends,
+                            start: Start {
+                                items: cached.text.start,
+                                hits: cached.text_hits.start,
+                            },
+                        });
+                        self.contents(fragment, &properties, lines, before.as_ref())
                     }
-                    self.push_hits_cached(cached.text_hits);
                 }
-                _ => self.contents(fragment, &properties),
-            }
+                _ => self.contents(fragment, &properties, lines, None),
+            };
             let end = self.start();
             let from = self.stacking.last().expect("in a stacking context").start;
             let painted = self
@@ -2913,8 +3037,10 @@ impl Painter<'_> {
                 .expect("looked up in the background phase");
             painted.text = relative(start.items, end.items, from.items);
             painted.text_hits = relative(start.hits, end.hits, from.hits);
+            painted.line_ends = line_ends;
             // The caret after it all, painted anew each time: taking the
             // box's items from the last paint leaves it out.
+            self.scope = ItemScope::of(fragment);
             self.caret(fragment, &properties);
             #[cfg(debug_assertions)]
             self.ink_check.restore(outer);
@@ -2942,10 +3068,18 @@ impl Painter<'_> {
     }
 
     /// A box's own line-phase items: a replaced element's image, in tree
-    /// order with the lines (Appendix E step 7.1), then its lines. In a
-    /// line, each inline element's background and border go right before
-    /// its first text there, and each atomic inline whole where it comes.
-    fn contents(&mut self, fragment: &BoxFragment, properties: &FragmentProperties) {
+    /// order with the lines (Appendix E step 7.1), then the lines `lines`
+    /// paints, those it painted last time as `before` says taken from then
+    /// (`Self::lines`). Where each line ended, if it skipped any.
+    fn contents(
+        &mut self,
+        fragment: &BoxFragment,
+        properties: &FragmentProperties,
+        lines: LineCull,
+        before: Option<&LinesBefore>,
+    ) -> Option<Box<LineEnds>> {
+        let start = self.start();
+        self.scope = ItemScope::of(fragment);
         let visible = fragment.style.is_visible();
         let (b, p) = (&fragment.border, &fragment.padding);
         let content = RectF::new(
@@ -2982,7 +3116,7 @@ impl Painter<'_> {
             if dst.width > 0.0 && dst.height > 0.0 {
                 self.push(
                     properties.contents,
-                    DisplayItem {
+                    Drawing {
                         client: fragment.node,
                         kind: DisplayItemKind::Image,
                         visual_rect: dst,
@@ -3037,7 +3171,7 @@ impl Painter<'_> {
                     RemoteFramePaint::Live => {
                         self.push(
                             properties.contents,
-                            DisplayItem {
+                            Drawing {
                                 client: Some(node),
                                 kind: DisplayItemKind::RemoteFrame {
                                     hittable: self.hit_testable && hittable(&fragment.style),
@@ -3059,57 +3193,147 @@ impl Painter<'_> {
         // An `<svg>`'s content, where an image would be: each shape says
         // whether it is visible.
         self.svg(fragment, properties.scroll);
+        self.lines(fragment, properties, lines, before, start)
+    }
+
+    /// The lines of `fragment`, at `properties`, that `lines` paints, in
+    /// order: each painted last time, as `before` says, taken from then,
+    /// the others painted. Where each ended, from `start`, if it skipped
+    /// any (and so may paint others at another cull rect).
+    fn lines(
+        &mut self,
+        fragment: &BoxFragment,
+        properties: &FragmentProperties,
+        lines: LineCull,
+        before: Option<&LinesBefore>,
+        start: Start,
+    ) -> Option<Box<LineEnds>> {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "items and targets are only added after `start`"
+        )]
+        let at = |now: Start| (now.items - start.items, now.hits - start.hits);
+        let (mut first, mut ends, mut painted) = (None, Vec::new(), 0);
+        let mut skipped = false;
+        for (index, line) in fragment.lines.iter().enumerate() {
+            if !lines.paints(line) {
+                skipped = true;
+                if first.is_some() {
+                    ends.push(at(self.start()));
+                }
+                continue;
+            }
+            if first.is_none() {
+                first = Some(index);
+                ends.push(at(self.start()));
+            }
+            #[cfg(debug_assertions)]
+            let outer = self.ink_check.own_line(self.pre, properties, line);
+            let taken = before.and_then(|before| {
+                let taken = before
+                    .ends
+                    .lines
+                    .paints(line)
+                    .then(|| before.ends.of(index));
+                Some((taken.flatten()?, before.start))
+            });
+            match taken {
+                Some(((items, hits), from)) => {
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "where the line's items and targets were in the last paint"
+                    )]
+                    let (items, hits) = (
+                        from.items + items.start..from.items + items.end,
+                        from.hits + hits.start..from.hits + hits.end,
+                    );
+                    for index in items {
+                        self.push_cached(properties.contents, index);
+                    }
+                    self.push_hits_cached(hits);
+                }
+                None => self.line(fragment, index, line, properties),
+            }
+            #[cfg(debug_assertions)]
+            self.ink_check.restore_line(outer);
+            ends.push(at(self.start()));
+            painted = ends.len();
+        }
+        if !skipped {
+            return None;
+        }
+        ends.truncate(painted);
+        Some(Box::new(LineEnds {
+            lines,
+            first: first.unwrap_or(0),
+            ends,
+        }))
+    }
+
+    /// One of `fragment`'s lines, at `properties`: in it, each inline
+    /// element's background and border right before its first text there,
+    /// each atomic inline whole where it comes, then the box a selection
+    /// over its end draws.
+    fn line(
+        &mut self,
+        fragment: &BoxFragment,
+        index: usize,
+        line: &LineFragment,
+        properties: &FragmentProperties,
+    ) {
         let (origin, state) = (properties.offset, properties.contents);
-        for line in &fragment.lines {
-            for part in line_parts(line) {
-                // The targets on the line: an inline box, a run of text by
-                // its advance as far as it is visible (`text-overflow` hides
-                // the rest) and the font's ascent and descent around the
-                // baseline.
-                let target = match part {
-                    LinePart::InlineBox(b) if hittable(&b.style) => Some((b.rect, &b.style)),
-                    LinePart::Run(run) if hittable(run.style()) => Some((
-                        RectF::new(
-                            run.x + run.visible_start,
-                            run.baseline - run.ascent(),
-                            run.visible_advance,
-                            run.ascent() + run.descent(),
-                        ),
-                        run.style(),
-                    )),
-                    _ => None,
-                };
-                if let Some((r, style)) = target {
-                    let rect = RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
-                    let wheel = style.inside_blocking_wheel_event_handler;
-                    self.push_hit(rect, state, properties.scroll, None, wheel);
-                }
-                match part {
-                    LinePart::InlineBox(inline_box) => self.inline_box(inline_box, origin, state),
-                    LinePart::Atomic(child) => {
-                        let child = &fragment.children[child].fragment;
-                        // A stacked one is painted from its stacking
-                        // context's lists, as a flex item is.
-                        if !child.stacked && self.backgrounds(child) {
-                            self.floats(child);
-                            self.text(child, false);
-                            self.outlines(child, false);
-                        }
-                    }
-                    LinePart::Run(run) => {
-                        self.text_run(run.node.or(fragment.node), run, line, origin, state)
+        let parts = line_parts(line);
+        let count = parts.len();
+        for (at, part) in parts.into_iter().enumerate() {
+            self.scope = ItemScope::on_line(fragment, index, at);
+            // The targets on the line: an inline box, a run of text by
+            // its advance as far as it is visible (`text-overflow` hides
+            // the rest) and the font's ascent and descent around the
+            // baseline.
+            let target = match part {
+                LinePart::InlineBox(b) if hittable(&b.style) => Some((b.rect, &b.style)),
+                LinePart::Run(run) if hittable(run.style()) => Some((
+                    RectF::new(
+                        run.x + run.visible_start,
+                        run.baseline - run.ascent(),
+                        run.visible_advance,
+                        run.ascent() + run.descent(),
+                    ),
+                    run.style(),
+                )),
+                _ => None,
+            };
+            if let Some((r, style)) = target {
+                let rect = RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
+                let wheel = style.inside_blocking_wheel_event_handler;
+                self.push_hit(rect, state, properties.scroll, None, wheel);
+            }
+            match part {
+                LinePart::InlineBox(inline_box) => self.inline_box(inline_box, origin, state),
+                LinePart::Atomic(child) => {
+                    let child = &fragment.children[child].fragment;
+                    // A stacked one is painted from its stacking
+                    // context's lists, as a flex item is.
+                    if !child.stacked && self.backgrounds(child) {
+                        self.floats(child);
+                        self.text(child, false);
+                        self.outlines(child, false);
                     }
                 }
+                LinePart::Run(run) => {
+                    self.text_run(run.node.or(fragment.node), run, line, origin, state)
+                }
             }
-            if let Some((client, selected)) = self.selected_end(line, origin) {
-                let rect = selected.rect;
-                let op = PaintOp::DrawRect {
-                    rect,
-                    flags: PaintFlags::fill(selected.background),
-                };
-                let item = (client.or(fragment.node), state);
-                self.text_item(item, DisplayItemKind::SelectionBackground, op, rect);
-            }
+        }
+        if let Some((client, selected)) = self.selected_end(line, origin) {
+            self.scope = ItemScope::on_line(fragment, index, count);
+            let rect = selected.rect;
+            let op = PaintOp::DrawRect {
+                rect,
+                flags: PaintFlags::fill(selected.background),
+            };
+            let item = (client.or(fragment.node), state);
+            self.text_item(item, DisplayItemKind::SelectionBackground, op, rect);
         }
     }
 
@@ -3156,7 +3380,7 @@ impl Painter<'_> {
         const MIN_ICON_BOX: f32 = 56.0;
         self.push(
             state,
-            DisplayItem {
+            Drawing {
                 client: Some(node),
                 kind: DisplayItemKind::SadFrame,
                 visual_rect: rect,
@@ -3170,7 +3394,7 @@ impl Painter<'_> {
             let center = PointF::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
             self.push(
                 state,
-                DisplayItem {
+                Drawing {
                     client: Some(node),
                     kind: DisplayItemKind::SadFrame,
                     visual_rect: rect,
@@ -3245,7 +3469,7 @@ impl Painter<'_> {
             if painted.culled {
                 return;
             }
-            let properties = painted.properties;
+            let (properties, lines) = (painted.properties, painted.lines);
             #[cfg(debug_assertions)]
             let outer = self.ink_check.own(self.pre, fragment, &properties);
             let rect = RectF::new(
@@ -3255,6 +3479,7 @@ impl Painter<'_> {
                 fragment.size.height,
             );
             let radii = border_radii(&fragment.style, fragment.size);
+            self.scope = ItemScope::of(fragment);
             self.outline(
                 fragment.node,
                 &fragment.style,
@@ -3263,15 +3488,21 @@ impl Painter<'_> {
                 properties.local,
             );
             let (origin, state) = (properties.offset, properties.contents);
-            for line in &fragment.lines {
-                for part in line_parts(line) {
+            let painted = fragment.lines.iter().enumerate();
+            for (index, line) in painted.filter(|(_, line)| lines.paints(line)) {
+                #[cfg(debug_assertions)]
+                let outer_line = self.ink_check.own_line(self.pre, &properties, line);
+                for (at, part) in line_parts(line).into_iter().enumerate() {
                     if let LinePart::InlineBox(inline_box) = part {
+                        self.scope = ItemScope::on_line(fragment, index, at);
                         let r = inline_box.rect;
                         let rect = RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
                         let radii = border_radii(&inline_box.style, r.size());
                         self.outline(Some(inline_box.node), &inline_box.style, rect, radii, state);
                     }
                 }
+                #[cfg(debug_assertions)]
+                self.ink_check.restore_line(outer_line);
             }
             #[cfg(debug_assertions)]
             self.ink_check.restore(outer);
@@ -3322,7 +3553,7 @@ impl Painter<'_> {
             };
             self.push(
                 state,
-                DisplayItem {
+                Drawing {
                     client,
                     kind: DisplayItemKind::Outline,
                     visual_rect: outer.rect,
@@ -3441,7 +3672,7 @@ impl Painter<'_> {
             };
             self.push(
                 state,
-                DisplayItem {
+                Drawing {
                     client,
                     kind: DisplayItemKind::BoxDecorationBackground,
                     visual_rect,
@@ -3468,7 +3699,7 @@ impl Painter<'_> {
         }
         self.push(
             state,
-            DisplayItem {
+            Drawing {
                 client,
                 kind,
                 visual_rect: rect,
@@ -3888,7 +4119,7 @@ impl Painter<'_> {
         }
         self.push(
             state,
-            DisplayItem {
+            Drawing {
                 client,
                 kind,
                 visual_rect,
@@ -3966,7 +4197,7 @@ impl Painter<'_> {
         if looks.is_empty() {
             return;
         }
-        let item = |op| DisplayItem {
+        let item = |op| Drawing {
             client,
             kind,
             visual_rect: outer.rect,
@@ -4165,7 +4396,7 @@ impl Painter<'_> {
             if painting_area.is_rect() {
                 self.push(
                     state,
-                    DisplayItem {
+                    Drawing {
                         client,
                         kind,
                         visual_rect: paint.rect,
@@ -4211,7 +4442,7 @@ impl Painter<'_> {
         }
         self.push(
             state,
-            DisplayItem {
+            Drawing {
                 client,
                 kind,
                 visual_rect: rrect.rect,
@@ -4234,7 +4465,7 @@ impl Painter<'_> {
         }
         self.push(
             state,
-            DisplayItem {
+            Drawing {
                 client,
                 kind,
                 visual_rect: rect,

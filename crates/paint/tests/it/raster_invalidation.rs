@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use gfx::{RectF, SizeF};
+use layout::BoxFragment;
 use paint::PaintedLayer;
 
 use crate::page::Page;
@@ -19,12 +20,23 @@ thread_local! {
 
 /// Each layer of `html`, painted.
 fn painted(html: &str) -> Vec<PaintedLayer> {
+    painted_view(&laid_out(html))
+}
+
+/// `html` laid out.
+fn laid_out(html: &str) -> Arc<BoxFragment> {
     let text = TEXT
         .take()
         .unwrap_or_else(|| layout::TextContext::new(true));
     let mut page = Page::with_text(html, text, |_, _| {});
     let view = page.lay_out(VIEWPORT);
     TEXT.set(Some(page.text));
+    view
+}
+
+/// Each layer of `view`, painted.
+fn painted_view(view: &Arc<BoxFragment>) -> Vec<PaintedLayer> {
+    let view = view.clone();
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let document = layout::document_size(&view);
     let artifact = Arc::new(paint::paint(&view, &pre, document, &()));
@@ -183,6 +195,24 @@ fn the_same_items_painted_in_another_order_are_rastered_again() {
     );
     let rect = invalidated(&old, &new).expect("rastered again");
     assert!(covers(rect, RectF::new(0.0, 25.0, 100.0, 25.0)), "{rect:?}");
+}
+
+/// Three boxes apart, the last now painted first: the two it was painted
+/// after are each painted before one they were after, and rastered again
+/// (where it were over them, it is now under them); it isn't (Blink's
+/// `DisplayItemRasterInvalidator`).
+#[test]
+fn what_is_painted_before_one_it_was_after_is_rastered_again() {
+    let boxes = |last: i32| {
+        page(&format!(
+            "<div style='position: absolute; left: 0; z-index: 1; background-color: green'></div>\
+             <div style='position: absolute; left: 200px; z-index: 2; background-color: blue'></div>\
+             <div style='position: absolute; left: 400px; z-index: {last}; \
+             background-color: red'></div>"
+        ))
+    };
+    let rect = invalidated(&boxes(3), &boxes(0)).expect("rastered again");
+    assert_eq!(rect, RectF::new(0.0, 0.0, 300.0, 50.0));
 }
 
 /// Each line of an element's text is an item of its own: a change in the
@@ -355,4 +385,99 @@ fn an_elements_items_in_two_chunks_are_told_apart() {
     assert_eq!(invalidated(&text("bbb"), &text("bbb")), None);
     let rect = invalidated(&text("bbb"), &text("bbx")).expect("rastered again");
     assert!(rect.x >= 80.0 && rect.right() <= 140.0, "{rect:?}");
+}
+
+/// A box going from between an element's items, and its chunk with it: the
+/// items on either side, now in one chunk, paint where they did, and only
+/// what the box painted is rastered again.
+#[test]
+fn chunks_a_box_going_joins_raster_only_it_again() {
+    let text = |hidden: &str| {
+        page(&format!(
+            "<p style='font: 20px/1 Ahem; margin: 0'>aaa<span style='display: block; \
+             overflow: hidden; background-color: blue{hidden}'>bbb</span>ccc</p>"
+        ))
+    };
+    assert_eq!(
+        invalidated(&text(""), &text("; visibility: hidden")),
+        Some(RectF::new(0.0, 20.0, 800.0, 20.0))
+    );
+}
+
+/// An element's items in boxes of their own, each box's in a chunk of its
+/// own (a clipped block between them, or the element's clip): text in the
+/// anonymous blocks around a block, in a pseudo-element's box and the
+/// anonymous block after it, the pseudo-element's background and the
+/// element's, and an inline's background on either side of a block in it.
+/// Each is told from the others, so nothing is rastered again when nothing
+/// changed, and only the text that changed when it changed.
+#[test]
+fn an_elements_items_in_boxes_of_their_own_are_told_apart() {
+    let text = |last: &str| {
+        page(&format!(
+            "<style>p {{ font: 20px/1 Ahem; margin: 0 }} \
+             .clip {{ display: block; overflow: hidden; height: 20px }} \
+             #pseudo {{ overflow: hidden; background-color: yellow }} \
+             #pseudo::before {{ content: 'xx'; display: block; background-color: blue }}</style>\
+             <p>aaa<span class=clip>bbb</span>ccc</p>\
+             <p id=pseudo><span class=clip>bbb</span>ccc</p>\
+             <p><span style='background-color: blue'>aaa<span class=clip>bbb</span>{last}</span></p>"
+        ))
+    };
+    assert_eq!(invalidated(&text("ccc"), &text("ccc")), None);
+    let rect = invalidated(&text("ccc"), &text("ccx")).expect("rastered again");
+    // The third paragraph's last line, after its block.
+    assert!(rect.y >= 160.0 && rect.bottom() <= 180.0, "{rect:?}");
+}
+
+/// A table's collapsed borders are told from its own background, both its
+/// box's: in chunks of their own when its cells' backgrounds, under its
+/// clip, are painted between them.
+#[test]
+fn a_tables_collapsed_borders_are_told_from_its_background() {
+    let table = |color: &str| {
+        page(&format!(
+            "<table style='border-collapse: collapse; overflow: hidden; background-color: blue'>\
+             <tr><td style='border: 2px solid {color}; background-color: green; width: 20px; \
+             height: 20px; padding: 0'></td></tr></table>"
+        ))
+    };
+    assert_eq!(invalidated(&table("red"), &table("red")), None);
+}
+
+/// `fragment`'s tree with each anonymous block numbered `number`, as
+/// though one box.
+fn anonymous_blocks_numbered(fragment: &Arc<BoxFragment>, number: u32) -> Arc<BoxFragment> {
+    let mut fragment = BoxFragment::clone(fragment);
+    if fragment.role == layout::BoxRole::AnonymousBlock {
+        fragment.layout_box = number;
+    }
+    for child in &mut fragment.children {
+        child.fragment = anonymous_blocks_numbered(&child.fragment, number);
+    }
+    Arc::new(fragment)
+}
+
+/// Two items of a layer with the same id are caught (debug builds): an
+/// element's text in two anonymous blocks taken for one box, in chunks of
+/// their own (a clipped block between them).
+#[cfg(debug_assertions)]
+#[test]
+fn two_items_of_a_layer_with_the_same_id_are_caught() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let view = laid_out(&page(
+        "<p style='font: 20px/1 Ahem; margin: 0'>aaa<span style='display: block; \
+         overflow: hidden'>bbb</span>ccc</p>",
+    ));
+    painted_view(&view);
+    let same = anonymous_blocks_numbered(&view, 0);
+    let message = catch_unwind(AssertUnwindSafe(|| painted_view(&same)))
+        .err()
+        .and_then(|panic| panic.downcast::<String>().ok());
+    assert!(
+        message
+            .as_ref()
+            .is_some_and(|m| m.contains("two items of the layer have the id")),
+        "{message:?}"
+    );
 }

@@ -1015,8 +1015,8 @@ mod tests {
     /// are side by side, and the document's layer after them is the same,
     /// nothing to raster again. The first box in that one hidden too, it
     /// starts with another and takes the one in its place, rastering again
-    /// the chunk that box began, gone, and the one the next begins, not
-    /// the rest (the box clipped after them).
+    /// only what that box painted: the next box's items, and the rest (the
+    /// box clipped after them), are found as they were.
     #[test]
     fn a_layer_is_known_by_what_it_starts_with() {
         let page = |between: &str, first: &str| {
@@ -1054,8 +1054,8 @@ mod tests {
         let at = |y: f32| gfx::RectF::new(-origin.x, y - origin.y, 100.0, 50.0);
         assert_eq!(
             first_hidden[3].invalidation.as_deref(),
-            Some(&[at(350.0), at(300.0), at(350.0)][..]),
-            "the red box now, the yellow and the red then"
+            Some(&[at(300.0)][..]),
+            "the yellow box then, not the red one"
         );
     }
 

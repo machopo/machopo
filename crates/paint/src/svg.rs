@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use crate::hit_test::cell_bounds;
 use crate::property_trees::{NodeKey, NodeOwner, NodeRole};
-use crate::{DisplayItem, DisplayItemKind, Painter, PrePaint, PropertyTreeState, ScrollNodeId};
+use crate::{DisplayItemKind, Drawing, Painter, PrePaint, PropertyTreeState, ScrollNodeId};
 
 impl PrePaint {
     /// The property nodes of `fragment`'s SVG content (if it has any),
@@ -227,7 +227,7 @@ impl Painter<'_> {
                 continue;
             }
             let svg = &style.svg;
-            let glyphs = |flags: PaintFlags, visual_rect: RectF| DisplayItem {
+            let glyphs = |flags: PaintFlags, visual_rect: RectF| Drawing {
                 client: Some(run.node),
                 kind: DisplayItemKind::SvgText,
                 visual_rect,
@@ -304,7 +304,7 @@ impl Painter<'_> {
         ) {
             self.push(
                 state,
-                DisplayItem {
+                Drawing {
                     client: Some(node.node),
                     kind: DisplayItemKind::SvgShape,
                     visual_rect: bounds,
@@ -344,7 +344,7 @@ impl Painter<'_> {
             let visual_rect = stroke_bounds(bounds, &flags);
             self.push(
                 state,
-                DisplayItem {
+                Drawing {
                     client: Some(node.node),
                     kind: DisplayItemKind::SvgShape,
                     visual_rect,

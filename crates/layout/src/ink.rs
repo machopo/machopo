@@ -21,23 +21,54 @@ use crate::svg::{SvgFragment, SvgNode, SvgNodeKind};
 /// outline color and 1px of white.
 pub const FOCUS_RING_WIDTH: f32 = 3.0;
 
-/// `fragment`'s ink (`BoxFragment::ink`): its border box with its outer
-/// shadows and outline, its lines' ink, its SVG content's or replaced
-/// content's, and the ink of its children that aren't stacked (paint walks
-/// into those from it; a stacked one it paints from its stacking context);
-/// what it clips cut to where it clips it; all of it grown by a `filter`
-/// that moves pixels. Each child has its own already: this looks one level
-/// down, as `Reach::of_box` does.
-pub(crate) fn of_box(fragment: &BoxFragment) -> RectF {
+/// Sets `fragment`'s ink (`BoxFragment::ink`) and how far each of its
+/// lines reaches in the block direction (`LineFragment::ink_top` and
+/// `ink_bottom`): its box's (an empty one's too, judged where it is), its
+/// ink's, and that of the atomic inlines painted on it, which the box takes
+/// in as its children.
+pub(crate) fn set(fragment: &mut BoxFragment) {
+    let mut lines = RectF::default();
+    for line in &mut fragment.lines {
+        let ink = line_ink(line);
+        lines = lines.union(&ink);
+        let (mut top, mut bottom) = (line.rect.y, line.rect.bottom());
+        let mut reach = |rect: RectF| {
+            if !rect.is_empty() {
+                (top, bottom) = (top.min(rect.y), bottom.max(rect.bottom()));
+            }
+        };
+        reach(ink);
+        // One `text-overflow` hides, or a line clamp, isn't painted; a
+        // stacked one is painted from its stacking context.
+        for atomic in line
+            .atomic_inlines
+            .iter()
+            .filter(|a| !a.hidden && !line.hidden)
+        {
+            let child = &fragment.children[atomic.child];
+            if !child.fragment.stacked {
+                reach(moved(child.fragment.ink, child.offset));
+            }
+        }
+        (line.ink_top, line.ink_bottom) = (top, bottom);
+    }
+    fragment.ink = of_box(fragment, lines);
+}
+
+/// `fragment`'s ink (`BoxFragment::ink`), its lines' `lines`: its border
+/// box with its outer shadows and outline, its lines' ink, its SVG
+/// content's or replaced content's, and the ink of its children that aren't
+/// stacked (paint walks into those from it; a stacked one it paints from
+/// its stacking context); what it clips cut to where it clips it; all of it
+/// grown by a `filter` that moves pixels. Each child has its own already:
+/// this looks one level down, as `Reach::of_box` does.
+fn of_box(fragment: &BoxFragment, lines: RectF) -> RectF {
     let style = &fragment.style;
     let border_box = RectF::new(0.0, 0.0, fragment.size.width, fragment.size.height);
     // A table's collapsed borders are in its border box: its own border
     // is half the widest edge along each side.
     let mut ink = effects(border_box, style);
-    let mut contents = RectF::default();
-    for line in &fragment.lines {
-        contents = contents.union(&line_ink(line));
-    }
+    let mut contents = lines;
     for child in &fragment.children {
         let inner = &child.fragment;
         // Hidden by layout: neither it nor what is in it is painted.

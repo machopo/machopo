@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use dom::{Cx, NodeRef, TargetRef, names};
+use dom::{Cx, NodeRef, QualName, TargetRef, names};
 use gfx::{ImageData, RectF, Size, SizeF};
 use gfx::{NodeId, svg::SvgNaturalSize};
 use paint::{PaintArtifact, PaintController, PaintedLayer};
@@ -951,8 +951,8 @@ fn a_chunk_changed_anyhow_isnt_taken_whole() {
     let removed = page.change(|cx, document| cx.remove(find(cx, document, "last")));
     assert_eq!(removed.invalidation.len(), 1);
     let fainter = page.set_style("context", "opacity: 0.4");
-    // Both boxes, where they were and where they are.
-    assert_eq!(fainter.invalidation.len(), 4);
+    // Both boxes, where they were, which is where they are.
+    assert_eq!(fainter.invalidation.len(), 2);
 }
 
 /// Scrolling (its matrices only) and an SVG's content take a stacking
@@ -1140,6 +1140,38 @@ fn a_selection_paints_again_what_it_leaves_and_takes() {
         assert_eq!(painted.repainted(), want, "{selected:?}");
         last = now;
     }
+}
+
+/// A selected line's end is told from what the line paints first: its
+/// first run, selected, then an inline block whose content is clipped,
+/// then the end, under the line's state again, in a chunk of its own.
+/// (Debug builds check that the ids of a layer's items are unique.)
+#[test]
+fn a_selected_lines_end_is_told_from_its_runs() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } p { margin: 0; font: 20px/1 Ahem; width: 100px }</style>\
+         <p id=p>aa<span style='display: inline-block; overflow: hidden; width: 20px; \
+         height: 20px'>b</span>aa aa</p>",
+    );
+    let p = page.id("p");
+    let document = &page.page.document;
+    let texts = page.page.dom.read(|cx| {
+        let p = find(cx, document.get(cx.gc), "p");
+        let (first, last) = (cx.first_child(p), cx.last_child(p));
+        [first, last].map(|text| cx.node_id(text.expect("text")))
+    });
+    let all = paint::TextSelection {
+        range: 0..u32::MAX,
+        active: true,
+    };
+    *page.selected.0.borrow_mut() = texts.map(|text| (text, all.clone())).into();
+    page.controller.invalidate([p]);
+    let painted = page.paint();
+    // Two runs on the first line, and its end.
+    let selected = painted.artifact.items.iter().filter(|item| {
+        item.kind == paint::DisplayItemKind::SelectionBackground && item.visual_rect.y < 20.0
+    });
+    assert_eq!(selected.count(), 3);
 }
 
 /// Painting places glyphs, not clusters: only selected text has its
@@ -1590,4 +1622,182 @@ fn a_containers_record_moving_walks_only_what_it_cuts() {
     assert_eq!(painted.repainted(), BTreeSet::from([Some(a_far)]));
     let (_, taken) = page.controller.walked_for_testing();
     assert_eq!(taken, 1, "b's");
+}
+
+/// The record moving, only what it now records or no longer does is
+/// rastered again, nothing in the viewport: of boxes, though no background
+/// is painted before them (so the first item painted under a state is now
+/// another), and of a block's lines, and of an inline element's outline
+/// across them, though those it paints first are now others.
+#[test]
+fn a_records_move_rasters_again_only_what_came_or_went() {
+    let boxes: String = (0..400)
+        .map(|i| {
+            let green = i % 250;
+            format!("<div style='height: 50px; background-color: rgb(0, {green}, 0)'></div>")
+        })
+        .collect();
+    let lines = format!(
+        "<div style='font: 20px/1 Ahem'>{}</div>",
+        "X<br>".repeat(1000)
+    );
+    let outlined = format!(
+        "<div style='font: 20px/1 Ahem'><span style='outline: 1px solid'>{}</span></div>",
+        "X<br>".repeat(1000)
+    );
+    for content in [boxes, lines, outlined] {
+        let mut page = Page::recording_near(&format!(
+            "<style>html, body {{ margin: 0 }}</style>{content}"
+        ));
+        page.scroll_viewport(gfx::PointF::new(0.0, 5000.0));
+        let painted = page.scroll_viewport(gfx::PointF::new(0.0, 5600.0));
+        assert_eq!(painted.recorded_anew, Some(true));
+        let shown = RectF::new(0.0, 5600.0, 800.0, 600.0);
+        assert!(!painted.invalidation.is_empty());
+        assert!(
+            painted
+                .invalidation
+                .iter()
+                .all(|rect| rect.intersect(&shown).is_empty()),
+            "{:?}",
+            painted.invalidation
+        );
+    }
+}
+
+/// What a box paints keeps its id whatever is painted before it: an
+/// `<svg>`'s shapes when a box comes before the `<svg>`, a box's outline
+/// when one comes after the last (all the lines are painted before the
+/// outlines). Neither is rastered again.
+#[test]
+fn what_a_box_paints_keeps_its_id_whatever_is_painted_before_it() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 }</style>\
+         <div style='outline: 2px solid; width: 50px; height: 20px'></div>\
+         <svg id=svg width=20 height=20 style='display: block'>\
+         <rect width=20 height=20 fill=green></rect></svg>",
+    );
+    let before_svg = page.change(|cx, document| {
+        let svg = find(cx, document, "svg");
+        let body = cx.parent(svg).expect("in the body");
+        let div = cx.create_element(document, QualName::html("div"));
+        cx.pre_insert(body, div, Some(svg)).unwrap();
+    });
+    assert!(
+        before_svg.invalidation.is_empty(),
+        "{:?}",
+        before_svg.invalidation
+    );
+    let last = page.change(|cx, document| {
+        let body = cx.parent(find(cx, document, "svg")).expect("in the body");
+        let div = cx.create_element(document, QualName::html("div"));
+        cx.append_child(body, div).unwrap();
+    });
+    assert!(last.invalidation.is_empty(), "{:?}", last.invalidation);
+}
+
+/// A stacking context taken whole, its chunk of its own (its opacity's),
+/// now painted after one it was before (that one's `z-index` changed): the
+/// chunk is rastered again, as its items would be compared one by one
+/// (the harness compares).
+#[test]
+fn a_chunk_taken_whole_in_another_order_is_rastered_again() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0 } div { position: relative; width: 100px; height: 50px }\
+         </style><div style='z-index: 1; opacity: 0.5; background-color: green'></div>\
+         <div id=b style='z-index: 2; background-color: blue; margin-top: -25px'></div>",
+    );
+    let painted = page.set_style("b", "z-index: 0; background-color: blue; margin-top: -25px");
+    assert_eq!(painted.invalidation, [RectF::new(0.0, 0.0, 100.0, 50.0)]);
+    let (taken, _) = page.layer.as_ref().unwrap().0.chunks_taken_for_testing();
+    assert_eq!(taken, 1, "the first's");
+}
+
+/// The text items in `painted`, by their bottoms (a line's, with Ahem's
+/// glyphs as tall as the line), and whether each was painted anew.
+fn text_painted(painted: &Painted) -> Vec<(f32, bool)> {
+    let cached = painted.artifact.cached.as_ref().expect("painted before");
+    let items = painted.artifact.items.iter().zip(&cached.indices);
+    items
+        .filter(|(item, _)| item.kind == paint::DisplayItemKind::Text)
+        .map(|(item, index)| (item.visual_rect.bottom(), index.is_none()))
+        .collect()
+}
+
+/// Asserts that of `now`'s text items, those `before` painted too are
+/// taken from it, and only those: the others are painted anew. Some of
+/// each.
+fn assert_only_new_lines_painted(before: &[(f32, bool)], now: &[(f32, bool)]) {
+    let was: BTreeSet<u32> = before.iter().map(|(bottom, _)| bottom.to_bits()).collect();
+    for &(bottom, anew) in now {
+        assert_eq!(
+            anew,
+            !was.contains(&bottom.to_bits()),
+            "the line to {bottom}"
+        );
+    }
+    assert!(now.iter().any(|&(_, anew)| anew) && now.iter().any(|&(_, anew)| !anew));
+}
+
+/// The record moving, a long block paints only the lines newly in it,
+/// taking those it painted before from the last paint, then again moving
+/// back: across a line its shadow keeps in while those after it are out.
+#[test]
+fn a_records_move_paints_only_the_lines_newly_in_it() {
+    let mut page = Page::recording_near(&format!(
+        "<style>html, body {{ margin: 0 }}</style><div style='font: 20px/1 Ahem'>{}\
+         <span style='text-shadow: 0 2010px'>X</span><br>{}</div>",
+        "X<br>".repeat(10),
+        "X<br>".repeat(1000)
+    ));
+    let first = text_painted(&page.paint());
+    let painted = page.scroll_viewport(gfx::PointF::new(0.0, 5000.0));
+    assert_eq!(painted.recorded_anew, Some(true));
+    let second = text_painted(&painted);
+    assert_only_new_lines_painted(&first, &second);
+    // The shadowed line, from 200 to 220, its shadow down to 2230; none
+    // after it to 1000 px.
+    assert!(second.iter().any(|&(bottom, _)| bottom == 220.0));
+    assert!(!second.iter().any(|&(bottom, _)| bottom == 240.0));
+    let third = text_painted(&page.scroll_viewport(gfx::PointF::new(0.0, 0.0)));
+    assert_only_new_lines_painted(&second, &third);
+}
+
+/// Boxes whose lines were all in the record and still are take them whole
+/// when the record moves; one some of whose lines go out paints those in.
+#[test]
+fn a_records_move_paints_the_lines_of_a_box_it_now_cuts() {
+    let mut page = Page::recording_near(&format!(
+        "<style>html, body {{ margin: 0 }} p {{ margin: 0; font: 20px/1 Ahem }}</style>\
+         <p id=cut>{}</p><p id=whole>X</p><div style='height: 20000px'></div>",
+        "X<br>".repeat(100)
+    ));
+    let (cut, whole) = (page.id("cut"), page.id("whole"));
+    let painted = page.scroll_viewport(gfx::PointF::new(0.0, 5000.0));
+    assert_eq!(painted.recorded_anew, Some(true));
+    let repainted = painted.repainted();
+    assert!(repainted.contains(&Some(cut)), "{repainted:?}");
+    assert!(!repainted.contains(&Some(whole)), "{repainted:?}");
+    // Below 1000 px less snapping's 3: every line it paints, anew.
+    let lines = text_painted(&painted);
+    assert_eq!(lines.first(), Some(&(1000.0, true)));
+    assert!(lines.iter().all(|&(bottom, anew)| anew || bottom > 2000.0));
+}
+
+/// A container that is a layer with text right in it scrolled far enough:
+/// its record moves, and the lines newly in it are painted (the stacking
+/// context it is in judged its lines at its contents' cull rect).
+#[test]
+fn a_containers_record_moving_paints_the_lines_right_in_it() {
+    let mut page = Page::recording_near(&format!(
+        "<style>html, body {{ margin: 0 }}</style>\
+         <div id=s style='overflow: auto; width: 400px; height: 300px; font: 20px/1 Ahem'>{}</div>",
+        "X<br>".repeat(1000)
+    ));
+    let s = page.id("s");
+    let first = text_painted(&page.paint());
+    page.scroll.insert(s, gfx::PointF::new(0.0, 6000.0));
+    let painted = page.paint();
+    assert_eq!(painted.recorded_anew, Some(true));
+    assert_only_new_lines_painted(&first, &text_painted(&painted));
 }

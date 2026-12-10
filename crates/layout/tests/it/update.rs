@@ -141,6 +141,41 @@ fn give_images(page: &mut Page, ids: &[&str], width: u32, height: u32) -> BoxTre
     })
 }
 
+/// Each box has a number of its own, an element's anonymous blocks and
+/// pseudo-elements' boxes too, and keeps it in the fragments made for it
+/// while it is in the tree (`Page::check` checks each fragment is its
+/// box's): a restyle keeps an element's anonymous blocks. (Not if its
+/// pseudo-elements' styles change: what is in it is built again.)
+#[test]
+fn boxes_keep_their_numbers() {
+    let numbers = |page: &Page| {
+        let view = page.view();
+        let p = &fragments(&view, page)["p"];
+        let mut numbers = vec![p.layout_box];
+        numbers.extend(p.children.iter().map(|child| child.fragment.layout_box));
+        numbers
+    };
+    {
+        // A thread has one page at a time.
+        let page = Page::new(
+            "<style>#p::before { content: 'a'; display: block }</style>\
+             <div id=p>text<p>block</p>more</div>",
+        );
+        // The `::before` box, an anonymous block, the `<p>`, an anonymous
+        // block.
+        let mut distinct = numbers(&page);
+        assert_eq!(distinct.len(), 5);
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 5, "{:?}", numbers(&page));
+    }
+    let mut page = Page::new("<div id=p>text<p>block</p>more</div>");
+    let (before, old) = (numbers(&page), page.view());
+    set_style(&mut page, "p", "color: red");
+    assert!(kept(&page, &old).is_empty(), "the text took the color");
+    assert_eq!(numbers(&page), before);
+}
+
 #[test]
 fn nothing_changed_nothing_done() {
     let mut page = Page::new("<p>Some text <b>here</b></p>");

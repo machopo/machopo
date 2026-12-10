@@ -626,7 +626,7 @@
 - hit test 對被 `text-overflow` 截掉一部分的 run 用它可見的寬度還是完整的寬度（`paint` 的 `hit_test`：run 一定在它元素的 inline 框裡，而 inline 框照沒截的幾何（`offsetWidth` 不變，Blink 也是），在被截掉的位置打到的一樣是那個元素；run 是 block 自己的文字時，打到的是 block 的背景，一樣是 block）。
 - `paint` 的 hit test 在背景階段不跳過 float（float 的階段在背景階段之前，點在 float 上一定先在那裡找到，不在 float 上的背景階段也找不到它）。
 - `paint` 的 `PaintController` 照元素找上一次 paint 的盒子時不排除 pseudo-element 的（`by_node`：pseudo-element 的盒子的 style 和元素的不是同一個 `Arc`，接著比對 style 一定不同，只是少搬一次、照樣重畫，結果一樣；元素和 pseudo-element 哪個留在表裡又看 `HashMap` 的順序，寫成測試也抓不穩）。
-- raster invalidation 的 item 序號不在每個 chunk 重新算（`raster_invalidator` 的 `ordinals.clear()`：前面的 chunk 裡同一個元素和種類的 item 數變了時，後面的 chunk 的 item 對不上、多 raster 一次，不會少；要前面的 chunk 多一個同元素、同種類的 item，後面的 chunk 又不動，沒有構造出這樣的頁面）、一個舊的 chunk 只對上一個新的（`matched` 的篩選：要一個新的 chunk 的 id 剛好是另一個新 chunk 整段搬自的舊 chunk 的，前者照樣逐個比、後者沒變，結果一樣）。
+- raster invalidation 的一個舊的 item 只對上一個新的（`raster_invalidator` 的 `matched` 的篩選：新的 item 的 id 在 layer 裡不重複，debug build 檢查，兩個新的 item 找不到同一個舊的）、一個整塊沿用的舊 chunk 只算一次（`took`：每個 stacking context 只整塊沿用一次，兩個新的 chunk 不會從同一個舊的 chunk 搬來）。
 - 截斷的 run 在給 compositor 的 hit 範圍裡的位置（`paint` 的 `push_hit` 用 `visible_start`）：run 一定在它的 block 或行內盒子的範圍裡（`text-overflow` 要 block 裁切內容），範圍是聯集，結果一樣。
 
 - `paint` 的 cull rect 把主 frame 的 fixed 盒子的 transform 當成 compositor 會動的（`cull_rect::moved_by_compositor` 的 `node.fixed`）：拿掉時結果一樣。fixed 盒子的狀態在根的 clip 底下，本來就不裁；它裡面的 clip 都在它的 transform 底下，往外映射時碰不到它。留著是照它的意思（compositor 捲 viewport 時 fixed 的不動），fixed 盒子的狀態不在根的 clip 底下時就不再等價，那時補測試。
@@ -639,6 +639,7 @@
 - `paint` 記錄成為 layer 的捲動容器和 viewport 附近的範圍時，每邊不超過能捲的範圍（`cull_rect::Scroller::outsets` 的 `min(range_x)` 這些）：拿掉時結果一樣。超過能捲的範圍的那一段在和可捲範圍取交集時切掉，碰不碰到內容的邊緣也一樣；只有捲不動的軸會從 0 變成 1024 px、記成往外擴了，那個軸的位移不會變，用不到。留著是照 Blink（`ApplyScrollTranslation` 最後的修剪），讓「往外擴了」只在擴了的軸上成立。
 - `paint` 判斷捲得夠不夠遠時，往記錄的範圍已經碰到的內容邊緣捲不算（`cull_rect::Recorded::scrolled_far_enough` 的 `!bottom` 這些）：拿掉時結果一樣。往那邊捲，新的範圍那一側停在邊緣、另一側往裡縮，一定包在舊的裡面，接著照樣不換。這是 Blink 的捷徑（`HasScrolledEnough`），省下重算一次。
 - `paint` 判斷重算出來的範圍要不要換時，包在舊的裡面的先排除（`cull_rect::Recorded::changed_enough` 的 `contains(was, new)`）：拿掉時結果一樣。接下來的判斷裡，舊的往外放寬 512 px 一定包得住它；碰到的內容邊緣從還沒取交集的邊算，新的碰到的邊舊的也碰到（取交集之後新的那一邊在邊緣上、又在舊的裡面），所以照樣不換。照 Blink 的順序（`ChangedEnough`）。
+- `paint` 畫 document 的背景之前設 item 的 scope（`Painter::document` 的 `ItemScope::of(layout_view)`）：拿掉時結果一樣。main frame 的 document 背景是每次 paint 最先畫的，帶著 `Painter` 建好時的 scope；子 frame 的是畫 `<iframe>` 的盒子的內容時畫的，帶著那個盒子的（盒子還在就不變）。document 背景的元素和種類在 layer 裡只有它一個，scope 每次一樣就對得上。留著是讓每個畫 item 的地方自己設好：之後在它前面多畫別的東西時，不會帶著那個東西的 scope。
 
 **renderer、browser 和自動化**
 

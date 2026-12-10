@@ -1,0 +1,421 @@
+# Mutation test of the fourth stage's third part: each line's ink, lines
+# outside the cull rect culled, those painted before taken from then, and
+# display items matched across a layer by ids that name the box and the
+# line part that painted them:
+# python3 scripts/test.py mutate --keep-going rfcs/0181-paint-cull-rect/mutants-4c.toml
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "paint", "--lib", "--test", "it"]
+timeout = 900
+
+# Each line's ink (layout).
+
+[[mutant]]
+name = "a line doesn't reach as far as its runs' ink"
+file = "crates/layout/src/ink.rs"
+from = '''        reach(ink);'''
+to = '''        let _ = ink;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "a line doesn't reach as far as its atomic inlines"
+file = "crates/layout/src/ink.rs"
+from = '''                reach(moved(child.fragment.ink, child.offset));'''
+to = '''                let _ = child;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "an atomic inline text-overflow hides is in its line's reach"
+file = "crates/layout/src/ink.rs"
+from = '''.filter(|a| !a.hidden && !line.hidden)'''
+to = '''.filter(|_| !line.hidden)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "an atomic inline on a line a line clamp hides is in its reach"
+file = "crates/layout/src/ink.rs"
+from = '''.filter(|a| !a.hidden && !line.hidden)'''
+to = '''.filter(|a| !a.hidden)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "a stacked atomic inline is in its line's reach"
+file = "crates/layout/src/ink.rs"
+from = '''            if !child.fragment.stacked {'''
+to = '''            if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "a line reaches only as far as its ink, not its box"
+file = "crates/layout/src/ink.rs"
+from = '''        let (mut top, mut bottom) = (line.rect.y, line.rect.bottom());'''
+to = '''        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "an empty ink reaches to where it is"
+file = "crates/layout/src/ink.rs"
+from = '''            if !rect.is_empty() {
+                (top, bottom) = (top.min(rect.y), bottom.max(rect.bottom()));'''
+to = '''            if true {
+                (top, bottom) = (top.min(rect.y), bottom.max(rect.bottom()));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it", "ink::"]
+
+[[mutant]]
+name = "every box has one number"
+file = "crates/layout/src/lib.rs"
+from = '''            layout_box: u32::try_from(usize::from(id)).unwrap_or(u32::MAX),'''
+to = '''            layout_box: 0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+# Lines outside the cull rect culled.
+
+[[mutant]]
+name = "no line is culled"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            Self::Between { top, bottom } => !(line.ink_bottom <= top || bottom <= line.ink_top),'''
+to = '''            Self::Between { .. } => true,'''
+
+[[mutant]]
+name = "an empty cull rect culls lines only where it is"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        if cull.is_empty() {
+            return Self::Between {'''
+to = '''        if false {
+            return Self::Between {'''
+
+[[mutant]]
+name = "lines are culled without the slack"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            top: cull.y - slack - at,
+            bottom: cull.bottom() + slack - at,'''
+to = '''            top: cull.y - at,
+            bottom: cull.bottom() - at,'''
+
+[[mutant]]
+name = "lines are culled as though at the origin"
+file = "crates/paint/src/cull_rect.rs"
+from = '''            top: cull.y - slack - at,
+            bottom: cull.bottom() + slack - at,'''
+to = '''            top: cull.y - slack,
+            bottom: cull.bottom() + slack,'''
+
+[[mutant]]
+name = "lines are culled at the box's own state's cull rect"
+file = "crates/paint/src/cull_rect.rs"
+from = '''        let Some(cull) = rects.of(&pre.trees, properties.contents) else {'''
+to = '''        let Some(cull) = rects.of(&pre.trees, properties.local) else {'''
+
+[[mutant]]
+name = "the line phase paints the lines it culls"
+file = "crates/paint/src/lib.rs"
+from = '''            if !lines.paints(line) {
+                skipped = true;'''
+to = '''            if false {
+                skipped = true;'''
+
+[[mutant]]
+name = "the outline phase paints every line"
+file = "crates/paint/src/lib.rs"
+from = '''            for (index, line) in painted.filter(|(_, line)| lines.paints(line)) {'''
+to = '''            for (index, line) in painted {'''
+
+[[mutant]]
+name = "the hit test walk culls no line"
+file = "crates/paint/src/hit_test.rs"
+from = '''            Some(rects) => LineCull::of(self.pre, rects, &properties),'''
+to = '''            Some(_) => LineCull::All,'''
+
+[[mutant]]
+name = "a box's lines' cull rect isn't kept with the stacking context"
+file = "crates/paint/src/lib.rs"
+from = '''            cull_rect::keep(&mut self.judged, judged, (state, cull));
+            LineCull::of(self.pre, &mut self.cull_rects, &properties)'''
+to = '''            let _ = (state, cull);
+            LineCull::of(self.pre, &mut self.cull_rects, &properties)'''
+
+# The lines painted before taken from then.
+
+[[mutant]]
+name = "a box that skipped lines takes them whole wherever it judges them now"
+file = "crates/paint/src/lib.rs"
+from = '''                    let same = cached
+                        .line_ends
+                        .as_ref()
+                        .is_some_and(|ends| ends.lines == lines);'''
+to = '''                    let same = cached.line_ends.is_some();'''
+
+[[mutant]]
+name = "where a box's lines ended doesn't say how it judged them"
+file = "crates/paint/src/lib.rs"
+from = '''        Some(Box::new(LineEnds {
+            lines,'''
+to = '''        Some(Box::new(LineEnds {
+            lines: LineCull::All,'''
+
+[[mutant]]
+name = "a box that skipped no line is taken whole though it skips some now"
+file = "crates/paint/src/lib.rs"
+from = '''                        || cached.line_ends.is_none()
+                            && fragment.lines.iter().all(|line| lines.paints(line))'''
+to = '''                        || cached.line_ends.is_none()'''
+
+[[mutant]]
+name = "a box that skipped no line and skips none now paints its lines again"
+file = "crates/paint/src/lib.rs"
+from = '''                        || cached.line_ends.is_none()
+                            && fragment.lines.iter().all(|line| lines.paints(line))'''
+to = '''                        || false
+                            && fragment.lines.iter().all(|line| lines.paints(line))'''
+
+[[mutant]]
+name = "where a box's lines ended isn't kept"
+file = "crates/paint/src/lib.rs"
+from = '''            painted.line_ends = line_ends;'''
+to = '''            painted.line_ends = line_ends.and(None);'''
+
+[[mutant]]
+name = "no line is taken from the last paint"
+file = "crates/paint/src/lib.rs"
+from = '''            let taken = before.and_then(|before| {'''
+to = '''            let taken = before.filter(|_| false).and_then(|before| {'''
+
+[[mutant]]
+name = "a line culled last time is taken from then"
+file = "crates/paint/src/lib.rs"
+from = '''                let taken = before
+                    .ends
+                    .lines
+                    .paints(line)
+                    .then(|| before.ends.of(index));'''
+to = '''                let taken = Some(before.ends.of(index));'''
+
+[[mutant]]
+name = "a line culled between two painted has no end"
+file = "crates/paint/src/lib.rs"
+from = '''                if first.is_some() {
+                    ends.push(at(self.start()));
+                }'''
+to = '''                if false {
+                    ends.push(at(self.start()));
+                }'''
+
+[[mutant]]
+name = "the first line painted is taken for the one after it"
+file = "crates/paint/src/lib.rs"
+from = '''                first = Some(index);'''
+to = '''                first = Some(index + 1);'''
+
+[[mutant]]
+name = "a line taken from the last paint leaves its targets"
+file = "crates/paint/src/lib.rs"
+from = '''                    self.push_hits_cached(hits);
+                }
+                None => self.line(fragment, index, line, properties),'''
+to = '''                    let _ = hits;
+                }
+                None => self.line(fragment, index, line, properties),'''
+
+[[mutant]]
+name = "a new fragment of another box takes the last one's items"
+file = "crates/paint/src/paint_controller.rs"
+from = '''                    && a.layout_box == b.layout_box'''
+to = '''                    && true'''
+
+# Display items' ids, matched across a layer.
+
+[[mutant]]
+name = "items aren't told apart by the box that painted them"
+file = "crates/paint/src/lib.rs"
+from = '''            layout_box: fragment.layout_box,
+            line: None,'''
+to = '''            layout_box: 0,
+            line: None,'''
+
+[[mutant]]
+name = "items on lines aren't told apart by line"
+file = "crates/paint/src/lib.rs"
+from = '''            line: Some((index(line), index(part))),'''
+to = '''            line: Some((0, index(part))),'''
+
+[[mutant]]
+name = "items on a line aren't told apart by part"
+file = "crates/paint/src/lib.rs"
+from = '''            line: Some((index(line), index(part))),'''
+to = '''            line: Some((index(line), 0)),'''
+
+[[mutant]]
+name = "a line's selected end is its first part"
+file = "crates/paint/src/lib.rs"
+from = '''            self.scope = ItemScope::on_line(fragment, index, count);'''
+to = '''            self.scope = ItemScope::on_line(fragment, index, 0);'''
+
+[[mutant]]
+name = "a box's background is in the scope before it"
+file = "crates/paint/src/lib.rs"
+from = '''                self.scope = ItemScope::of(fragment);
+                self.box_decoration(fragment, &properties, skips_background);'''
+to = '''                self.box_decoration(fragment, &properties, skips_background);'''
+
+[[mutant]]
+name = "a box's image is in the scope before it"
+file = "crates/paint/src/lib.rs"
+from = '''        let start = self.start();
+        self.scope = ItemScope::of(fragment);
+        let visible = fragment.style.is_visible();'''
+to = '''        let start = self.start();
+        let visible = fragment.style.is_visible();'''
+
+[[mutant]]
+name = "the caret is in the scope of the lines before it"
+file = "crates/paint/src/lib.rs"
+from = '''            self.scope = ItemScope::of(fragment);
+            self.caret(fragment, &properties);'''
+to = '''            self.caret(fragment, &properties);'''
+
+[[mutant]]
+name = "a box's outline is in the scope before it"
+file = "crates/paint/src/lib.rs"
+from = '''            self.scope = ItemScope::of(fragment);
+            self.outline('''
+to = '''            self.outline('''
+
+[[mutant]]
+name = "an inline box's outline is in the scope before it"
+file = "crates/paint/src/lib.rs"
+from = '''                    if let LinePart::InlineBox(inline_box) = part {
+                        self.scope = ItemScope::on_line(fragment, index, at);'''
+to = '''                    if let LinePart::InlineBox(inline_box) = part {'''
+
+[[mutant]]
+name = "the parts of a line are in its first part's scope"
+file = "crates/paint/src/lib.rs"
+from = '''        for (at, part) in parts.into_iter().enumerate() {
+            self.scope = ItemScope::on_line(fragment, index, at);'''
+to = '''        for (at, part) in parts.into_iter().enumerate() {
+            self.scope = ItemScope::on_line(fragment, index, at.min(0));'''
+
+[[mutant]]
+name = "a table's collapsed borders are in the scope before them"
+file = "crates/paint/src/lib.rs"
+from = '''        self.scope = ItemScope::of(fragment);
+        let origin = properties.offset;
+        let dsf = self.pre.device_scale_factor;'''
+to = '''        let origin = properties.offset;
+        let dsf = self.pre.device_scale_factor;'''
+
+[[mutant]]
+name = "a table's collapsed borders are its background"
+file = "crates/paint/src/lib.rs"
+from = '''kind: DisplayItemKind::TableCollapsedBorders,'''
+to = '''kind: DisplayItemKind::BoxDecorationBackground,'''
+
+[[mutant]]
+name = "the document's background is in the scope before it"
+file = "crates/paint/src/lib.rs"
+from = '''            self.scope = ItemScope::of(layout_view);'''
+to = '''            let _ = layout_view;'''
+
+[[mutant]]
+name = "an item's id doesn't name its scope"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                            scope: item.scope,'''
+to = '''                            scope: ItemScope::default(),'''
+
+[[mutant]]
+name = "ordinals count an element's items of a kind in any scope"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                            .entry((item.client, item.kind, item.scope))'''
+to = '''                            .entry((item.client, item.kind, ItemScope::default()))'''
+
+[[mutant]]
+name = "two items of a layer may have one id"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                    ids.insert(item.id),'''
+to = '''                    ids.insert(item.id) || true,'''
+
+[[mutant]]
+name = "a matched item's chunk state isn't compared"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                let same = state
+                    && (self'''
+to = '''                let same = true
+                    && (self'''
+
+[[mutant]]
+name = "the chunk states compared last are taken for any pair"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                    Some((new, old_chunk, same)) if new == item.chunk && old_chunk == was.chunk => {'''
+to = '''                    Some((_, _, same)) => {'''
+
+[[mutant]]
+name = "an item painted in another order isn't rastered again"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                if !same || reordered {'''
+to = '''                if !same {'''
+
+[[mutant]]
+name = "a chunk taken whole in another order isn't rastered again"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                if reordered(was.items.clone()) {'''
+to = '''                if false {'''
+
+[[mutant]]
+name = "an item painted in another order is the last matched"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''            if last.is_some_and(|last| at.start < last) {'''
+to = '''            if last.replace(at.start).is_some_and(|last| at.start < last) {'''
+
+[[mutant]]
+name = "the items of chunks taken whole are matched again"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                .filter(|(_, took)| !**took)'''
+to = '''                .filter(|_| true)'''
+
+[[mutant]]
+name = "ordinals count an element's items of a kind across the layer"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                    ordinals.clear();'''
+to = '''                    let _ = &ordinals;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "paint", "-p", "renderer", "--lib", "--test", "it"]
+
+[[mutant]]
+name = "an old item may be matched twice"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''old_by_id.get(&item.id).copied().filter(|&at| !matched[at]) else {'''
+to = '''old_by_id.get(&item.id).copied() else {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "paint", "-p", "renderer", "--lib", "--test", "it"]
+
+[[mutant]]
+name = "an old chunk may be taken whole twice"
+file = "crates/paint/src/raster_invalidator.rs"
+from = '''                (!std::mem::replace(&mut took[at], true)).then_some(at)'''
+to = '''                {
+                    took[at] = true;
+                    Some(at)
+                }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "paint", "-p", "renderer", "--lib", "--test", "it"]
+
+# The debug check of each line's ink.
+
+[[mutant]]
+name = "items on a line aren't checked against its ink"
+file = "crates/paint/src/ink_check.rs"
+from = '''        let Some(line) = self.line else {'''
+to = '''        let Some(line) = None::<LineOwner> else {'''
+
+[[mutant]]
+name = "a line's ink isn't grown by the slack"
+file = "crates/paint/src/ink_check.rs"
+from = '''            top: at + line.ink_top - slack,'''
+to = '''            top: at + line.ink_top,'''

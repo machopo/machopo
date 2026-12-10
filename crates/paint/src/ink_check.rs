@@ -2,10 +2,11 @@
 //! ink (layout's `BoxFragment::ink`), which tells whether any of it, or of
 //! what paint walks into from it, can show: each item, as far as the clips
 //! between it and the box let it show, give or take what snapping to device
-//! pixels adds.
+//! pixels adds. And what it records for one of its lines, in the line's
+//! (`LineFragment::ink_top` and `ink_bottom`) in the block direction.
 
 use gfx::{PointF, RectF, Transform};
-use layout::BoxFragment;
+use layout::{BoxFragment, LineFragment};
 
 use crate::cull_rect::SNAP_SLACK;
 use crate::property_trees::TransformNodeId;
@@ -20,9 +21,19 @@ pub(crate) struct Owner {
     node: Option<gfx::NodeId>,
 }
 
+/// The line the items recorded now are on: how far it reaches in the block
+/// direction, grown by the slack, in its state's space, and its state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineOwner {
+    top: f32,
+    bottom: f32,
+    state: PropertyTreeState,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct InkCheck {
     owner: Option<Owner>,
+    line: Option<LineOwner>,
     /// Each transform node's matrix to the root: worked out once a paint,
     /// for its first item checked.
     to_root: Option<Vec<Transform>>,
@@ -54,6 +65,27 @@ impl InkCheck {
 
     pub(crate) fn restore(&mut self, owner: Option<Owner>) {
         self.owner = owner;
+    }
+
+    /// Makes `line`, of a box painted at `properties`, the line the items
+    /// recorded next are on; the one before, to put back
+    /// (`Self::restore_line`).
+    pub(crate) fn own_line(
+        &mut self,
+        pre: &PrePaint,
+        properties: &FragmentProperties,
+        line: &LineFragment,
+    ) -> Option<LineOwner> {
+        let (at, slack) = (properties.offset.y, SNAP_SLACK / pre.device_scale_factor);
+        self.line.replace(LineOwner {
+            top: at + line.ink_top - slack,
+            bottom: at + line.ink_bottom + slack,
+            state: properties.contents,
+        })
+    }
+
+    pub(crate) fn restore_line(&mut self, line: Option<LineOwner>) {
+        self.line = line;
     }
 
     /// Panics unless `item`, recorded under `state`, is in its box's ink as
@@ -103,6 +135,40 @@ impl InkCheck {
                 && shown.bottom() <= ink.bottom(),
             "{:?} of {:?} recorded for box {:?} at {shown:?} (visual rect {:?}) is outside its \
              ink, {ink:?} with what snapping may add",
+            item.kind,
+            item.client,
+            owner.node,
+            item.visual_rect,
+        );
+        let Some(line) = self.line else {
+            return;
+        };
+        // In the line's space, if the root's is it moved: else, turned,
+        // its block direction is no axis there.
+        let Some(by) = to_root[line.state.transform.0].as_translation() else {
+            return;
+        };
+        let mut shown = place(state.transform, item.visual_rect);
+        let mut clip = state.clip;
+        while clip != line.state.clip {
+            let node = &trees.clip[clip.0];
+            if let Some(rect) = node.rect {
+                shown = shown.intersect(&place(node.transform, rect));
+            }
+            let Some(parent) = node.parent else {
+                panic!(
+                    "{:?} of {:?} recorded on a line of box {:?} is under a clip outside the \
+                     line's",
+                    item.kind, item.client, owner.node
+                );
+            };
+            clip = parent;
+        }
+        let (top, bottom) = (line.top + by.y, line.bottom + by.y);
+        assert!(
+            shown.is_empty() || shown.y >= top && shown.bottom() <= bottom,
+            "{:?} of {:?} recorded on a line of box {:?} at {shown:?} (visual rect {:?}) is \
+             outside the line's ink, {top} to {bottom} with what snapping may add",
             item.kind,
             item.client,
             owner.node,

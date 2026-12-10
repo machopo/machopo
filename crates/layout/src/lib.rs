@@ -1310,8 +1310,6 @@ impl BoxTree {
         (self.lists.numbered(), self.counters.lists)
     }
 
-    /// How many boxes the tree has room for, in use or not: for tests that
-    /// check an update reuses the room of the boxes it drops.
     /// How many nodes the index of what a selection goes over has
     /// (`BoxTree::texts`), stale ones included.
     pub fn texts_for_testing(&self) -> usize {
@@ -1324,8 +1322,19 @@ impl BoxTree {
         self.inlines.len()
     }
 
+    /// How many boxes the tree has room for, in use or not: for tests that
+    /// check an update reuses the room of the boxes it drops.
     pub fn capacity_for_testing(&self) -> usize {
         self.boxes.len()
+    }
+
+    /// The last fragment of the box numbered `index` (`BoxFragment::
+    /// layout_box`), if it has one.
+    pub fn fragment_of_box_for_testing(&self, index: u32) -> Option<&Arc<BoxFragment>> {
+        self.boxes
+            .get(usize::try_from(index).ok()?)?
+            .fragment
+            .as_ref()
     }
 
     /// Box `index` holds inline `content`: its atomic inlines, out-of-flow
@@ -1761,6 +1770,10 @@ impl BoxTree {
             ink: gfx::RectF::default(),
             node: b.node,
             pseudo: b.pseudo,
+            // A tree of more boxes than `u32` counts doesn't fit in memory:
+            // were one, its last boxes would share a number, and their
+            // items be compared by what they draw.
+            layout_box: u32::try_from(usize::from(id)).unwrap_or(u32::MAX),
             role: b.role,
             floating,
             image: b
@@ -1816,7 +1829,7 @@ impl BoxTree {
             inline_lines: fragment::InlineLines::new(&lines),
             lines,
         };
-        fragment.ink = ink::of_box(&fragment);
+        ink::set(&mut fragment);
         let fragment = Arc::new(fragment);
         b.fragment = Some(fragment.clone());
         b.needs_fragment = false;
@@ -5428,6 +5441,7 @@ mod reach_tests {
             ink: gfx::RectF::default(),
             node: None,
             pseudo: None,
+            layout_box: 0,
             role: BoxRole::Other,
             style: Arc::new(ComputedStyle::initial()),
             floating: false,
