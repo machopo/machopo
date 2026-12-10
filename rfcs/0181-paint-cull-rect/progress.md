@@ -1045,3 +1045,43 @@ mutation test（`mutants-4c.toml`，55 條，52 條抓到；沒抓到的 3 條�
 - 使用者決定接受（README 的第 25 條）。
 
 驗收表最後一項（長的頁面上 paint 的時間不跟著文件的長度走）：兩種長的頁面上記錄的 item 和分 layer 都不再跟著長度，捲動時每次 paint 新畫的和 Chrome 差不多。還跟著長度的是走訪，Chrome 也一樣：很多段落時記錄那一步走每個盒子（4b 那一節），同一段裡很多行時逐行判斷。移動時都比 Chrome 快；捲動時差不多（很多段落的 3000、10000 段慢 0.02、0.03 ms 一個 frame）；換顏色時很多段落的比 Chrome 慢（10000 段 3.28 對 2.37 ms，Chrome 是 2026-12-09 量的），是記錄那一步走每個盒子的成本（4b 那一節的取樣）。
+
+Speedometer（使用者要量，2026-12-10）。4a 的 commit `e5511a39` 對 4c 的 `7d3b02df`：4b 做完時沒有量，這是 4b 和 4c 合起來的。輪流各三次，每次 10 個 iteration；各 suite 取三次的中位數。
+
+時間（`bench.py speedometer --against e5511a39`）：
+
+- 20 個 suite 合計 706.5 → 697.7 ms（−8.8），幾何平均 −1.7%。
+- 三次的範圍分得開的是 Editor-TipTap 34.6 → 31.4（−9.2%；每次 34.4、34.8、34.5 對 31.5、31.4、31.5）和 TodoMVC-Svelte-Complex-DOM 12.9 → 11.9（−7.8%）。其他的 Complex-DOM 和 NewsSite-Nuxt 也是三次的中位數都變快（−0.6% 到 −5.2%），範圍重疊。
+- 記憶體 −4.3% 到 +5.5%，沒有一致的方向。
+
+取樣（`--against e5511a39 --sample`，renderer main thread 在計時區間裡的 cycle 和指令，每一百萬個一個樣本；各 suite 三次的中位數相加）：
+
+| 部分 | cycle | 指令 |
+| --- | ---: | ---: |
+| 整套 | 34670 → 34261 | 83050 → 81994 |
+| `FrameView::paint` | 1704 → 1277 | 2579 → 1571 |
+| 其中記錄（`paint_with`） | 914 → 647 | 1215 → 677 |
+| 其中分 layer（`PaintArtifactCompositor::update`） | 442 → 320 | 787 → 522 |
+| 分 layer 裡記下每個 item 的 id 和範圍（`PaintedLayer`） | 107 → 56 | 194 → 111 |
+| 分 layer 裡的 raster invalidation（`PaintedLayer::invalidation`） | 33 → 32 | 53 → 34 |
+| hit test（`paint::hit_test`：paint 時算的區域和事件的） | 153 → 110 | 467 → 305 |
+| pre-paint（`FrameView::update_pre_paint`） | 544 → 538 | 571 → 568 |
+| layout（`BoxTree::layout`） | 3114 → 3164 | 6628 → 6681 |
+| 其中 ink（`layout::ink`） | 77 → 100 | 250 → 264 |
+
+- paint 少的都在第 3 段留給第 4 段的 suite，內容在使用者捲得動的容器裡：Editor-TipTap 194 → 55（`Painter::text_run` 的指令 237 → 26）、NewsSite 兩個 338 → 232、Complex-DOM 六個 725 → 537（paint 時算的 frame 歸屬區域少了大半，`frame_attribution_region` 的指令 98 → 28）。
+- 其他 11 個 suite 的 paint 447 → 453（+1.3%），整套的 pre-paint 544 → 538：4c 多的（`DisplayItem` 大 16 bytes、item 照 id 在整個 layer 裡對、`BoxFragment` 大 4 bytes）在 Speedometer 上看不出來。
+- layout 多 50（+1.6%，整套的 0.14%）：其中 23 是 `layout::ink`（每一行的範圍，都在建 fragment 裡，建 fragment 的其他部分持平），其餘分散，在雜訊裡。整套少 409（−1.2%），在同一個版本兩次的差（第 3 段量到 424）裡面；分開看，paint 少的（−427）和 layout 多的都在預期的地方。
+
+每次 paint 記錄多少（和第 3 段同一套：暫時的計數寫成 trace 的 mark，量完還原；`bench.py speedometer --trace --browser machopo`，計時區間裡每個 iteration 的合計）。之前是第 3 段做完時的 trace（4a 不改記錄的東西），Chromium 也是那次的：
+
+| suite（每個 iteration） | 新記錄的 item | Chromium | artifact 裡的 item | 走過的盒子 | 裁掉的盒子 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Editor-TipTap | 4009 → 513 | 488 | 4053 → 563 | 625 → 140 | 0 → 447 |
+| NewsSite 兩個 | 2174–2208 → 1179–1224 | 1462–1507 | 2249–2250 → 1252–1266 | 2310–2367 → 1228–1276 | 0–2 → 336–344 |
+| Complex-DOM 的六個 | 69–76 → 69–73 | 52–64 | 2478–2493 → 852–867 | 100–126，不變 | 293–479，不變 |
+| 其他十一個 | 差不多不變 | | | | |
+| 20 個合計 | 14678 → 9193 | 7483 | 30110 → 14872 | 7317 → 4658 | 4386 → 5513 |
+
+- 第 3 段留給第 4 段的三種都裁了：TipTap 和 CodeMirror 的 `#editor`、NewsSite 的 `#page` 和 Complex-DOM 外面那一大片 DOM 的 `.tree-area`，都是使用者捲得動、成為 layer 的容器，範圍外的盒子照它們的記錄不記錄。TipTap 新記錄的 item 和 Chromium 差不多，NewsSite 的比 Chromium 少；Complex-DOM 新記錄的本來就差不多，artifact 裡的 item 從約 2480 個變約 855 個（第 3 段的粗略實驗約 790），沿用時複製的、分 layer 和 hit test 的區域跟著少（hit test 的對象 7237–7278 → 1993–2035）。CodeMirror 的 `#editor` 裡沒有記錄的範圍外的盒子，不變。
+- trace 上 `Paint` 的 slice 每個 iteration 合計 19.75 → 13.49 ms。
