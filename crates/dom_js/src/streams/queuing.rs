@@ -195,21 +195,37 @@ fn get_cached_size_fn(
 
 fn get_byte_length_size(
     scope: &mut v8::PinScope<'_, '_>,
-    _: v8::FunctionCallbackArguments<'_>,
+    args: v8::FunctionCallbackArguments<'_>,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    // Per WHATWG Streams §6.1.4.2, the `size` getter intentionally performs no
-    // receiver brand check and returns the current realm's single cached function.
+    if require_brand(
+        scope,
+        args.this().into(),
+        Brand::ByteLengthQueuingStrategy,
+        "Illegal invocation",
+    )
+    .is_none()
+    {
+        return;
+    }
     get_cached_size_fn(scope, REALM_BYTE_LENGTH_SIZE_FN, 1, byte_length_size_fn, rv);
 }
 
 fn get_count_size(
     scope: &mut v8::PinScope<'_, '_>,
-    _: v8::FunctionCallbackArguments<'_>,
+    args: v8::FunctionCallbackArguments<'_>,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    // Per WHATWG Streams §6.2.4.2, the `size` getter intentionally performs no
-    // receiver brand check and returns the current realm's single cached function.
+    if require_brand(
+        scope,
+        args.this().into(),
+        Brand::CountQueuingStrategy,
+        "Illegal invocation",
+    )
+    .is_none()
+    {
+        return;
+    }
     get_cached_size_fn(scope, REALM_COUNT_SIZE_FN, 0, count_size_fn, rv);
 }
 

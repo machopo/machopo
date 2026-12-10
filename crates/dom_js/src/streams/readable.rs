@@ -8,12 +8,13 @@ use super::common::{
     clear_field, convert_enforce_range_u64, convert_queuing_strategy, create_iter_result,
     define_getter, define_method, dequeue_value, enqueue_value_with_size, ensure_realm_record,
     extract_high_water_mark, fifo_is_empty, fifo_len, fifo_pop, fifo_push, get_bool, get_f64,
-    get_field, get_i32, get_method, get_opt_field, get_opt_obj, get_optional_callback,
+    get_field, get_i32, get_method, get_opt_field, get_opt_obj, get_optional_callback, has_brand,
     make_closure, mark_stored_handled, new_branded_instance, new_fifo, new_promise_pair,
     new_record, promise_rejected_handled, promise_rejected_with, promise_resolve,
     promise_resolved_undefined, reject_record, reject_stored, relevant_context, require_brand,
     reset_queue, resolve_record, resolve_stored, set_array_index, set_bool, set_brand, set_f64,
-    set_field, set_i32, throw_type_error, type_error, upon_promise, upon_rejection,
+    set_field, set_i32, throw_range_error, throw_type_error, type_error, upon_promise,
+    upon_rejection,
 };
 use crate::templates::string as v8_str;
 
@@ -23,18 +24,18 @@ const RS_CONTROLLER: usize = 1;
 const RS_READER: usize = 2;
 const RS_STORED_ERROR: usize = 3;
 const RS_DISTURBED: usize = 4;
-const RS_FIELDS: usize = 5;
+pub(crate) const RS_FIELDS: usize = 5;
 
-const STATE_READABLE: i32 = 0;
-const STATE_CLOSED: i32 = 1;
-const STATE_ERRORED: i32 = 2;
+pub(crate) const STATE_READABLE: i32 = 0;
+pub(crate) const STATE_CLOSED: i32 = 1;
+pub(crate) const STATE_ERRORED: i32 = 2;
 
-// --- ReadableStreamDefaultReader internal slots ---
-const READER_STREAM: usize = 0;
-const READER_CLOSED_RESOLVER: usize = 1;
-const READER_CLOSED_PROMISE: usize = 2;
-const READER_READ_REQUESTS: usize = 3;
-const READER_FIELDS: usize = 4;
+// --- ReadableStream reader shared internal slots ---
+pub(crate) const READER_STREAM: usize = 0;
+pub(crate) const READER_CLOSED_RESOLVER: usize = 1;
+pub(crate) const READER_CLOSED_PROMISE: usize = 2;
+pub(crate) const READER_READ_REQUESTS: usize = 3;
+pub(crate) const READER_FIELDS: usize = 4;
 
 // --- ReadableStreamDefaultController internal slots ---
 const CTRL_STREAM: usize = 0;
@@ -74,6 +75,7 @@ const READ_REQ_DEFAULT: i32 = 0;
 const READ_REQ_TEE: i32 = 1;
 const READ_REQ_ASYNC_ITER: i32 = 2;
 pub(crate) const READ_REQ_PIPE: i32 = 3;
+pub(crate) const READ_REQ_BYTE_TEE: i32 = 4;
 
 // --- ReadableStreamDefaultTee shared state record ---
 const TEE_STREAM: usize = 0;
@@ -344,7 +346,10 @@ fn invoke_cancel_algo<'s>(
 // ReadableStream abstract operations (§4.3)
 // ============================================================================
 
-fn initialize_readable_stream(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_, v8::Object>) {
+pub(crate) fn initialize_readable_stream(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) {
     let undef = v8::undefined(scope);
     for idx in 0..RS_FIELDS {
         stream.set_internal_field(idx, undef.into());
@@ -395,20 +400,23 @@ pub(crate) fn is_readable_stream_locked(
     get_opt_obj(scope, stream, RS_READER).is_some()
 }
 
-fn get_num_read_requests(
+pub(crate) fn get_num_read_requests(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
 ) -> usize {
     let Some(reader) = get_opt_obj(scope, stream, RS_READER) else {
         return 0;
     };
+    if !has_brand(scope, reader.into(), Brand::ReadableStreamDefaultReader) {
+        return 0;
+    }
     let Some(queue) = get_opt_obj(scope, reader, READER_READ_REQUESTS) else {
         return 0;
     };
     fifo_len(scope, queue)
 }
 
-fn add_read_request(
+pub(crate) fn add_read_request(
     scope: &mut v8::PinScope<'_, '_>,
     reader: v8::Local<'_, v8::Object>,
     request: v8::Local<'_, v8::Object>,
@@ -416,6 +424,16 @@ fn add_read_request(
     if let Some(queue) = get_opt_obj(scope, reader, READER_READ_REQUESTS) {
         fifo_push(scope, queue, request.into());
     }
+}
+
+pub(crate) fn shift_read_request<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let reader = get_opt_obj(scope, stream, RS_READER)?;
+    let queue = get_opt_obj(scope, reader, READER_READ_REQUESTS)?;
+    let val = fifo_pop(scope, queue)?;
+    v8::Local::<v8::Object>::try_from(val).ok()
 }
 
 pub(crate) fn make_read_request<'s>(
@@ -429,7 +447,7 @@ pub(crate) fn make_read_request<'s>(
     Some(req)
 }
 
-fn run_read_request_chunk(
+pub(crate) fn run_read_request_chunk(
     scope: &mut v8::PinScope<'_, '_>,
     req: v8::Local<'_, v8::Object>,
     chunk: v8::Local<'_, v8::Value>,
@@ -469,11 +487,19 @@ fn run_read_request_chunk(
                 super::pipe::pipe_on_chunk(scope, pipe_state, chunk);
             }
         }
+        READ_REQ_BYTE_TEE => {
+            if let Ok(tee_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::byte::byte_tee_read_chunk(scope, tee_state, chunk);
+            }
+        }
         _ => {}
     }
 }
 
-fn run_read_request_close(scope: &mut v8::PinScope<'_, '_>, req: v8::Local<'_, v8::Object>) {
+pub(crate) fn run_read_request_close(
+    scope: &mut v8::PinScope<'_, '_>,
+    req: v8::Local<'_, v8::Object>,
+) {
     let data = get_field(scope, req, REQ_DATA);
     match get_i32(scope, req, REQ_KIND) {
         READ_REQ_DEFAULT => {
@@ -504,11 +530,16 @@ fn run_read_request_close(scope: &mut v8::PinScope<'_, '_>, req: v8::Local<'_, v
                 resolve_stored(scope, payload, ITER_REQ_RESOLVER, undef);
             }
         }
+        READ_REQ_BYTE_TEE => {
+            if let Ok(tee_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::byte::byte_tee_read_close(scope, tee_state);
+            }
+        }
         _ => {}
     }
 }
 
-fn run_read_request_error(
+pub(crate) fn run_read_request_error(
     scope: &mut v8::PinScope<'_, '_>,
     req: v8::Local<'_, v8::Object>,
     error: v8::Local<'_, v8::Value>,
@@ -538,11 +569,16 @@ fn run_read_request_error(
                 reject_stored(scope, payload, ITER_REQ_RESOLVER, error);
             }
         }
+        READ_REQ_BYTE_TEE => {
+            if let Ok(tee_state) = v8::Local::<v8::Object>::try_from(data) {
+                super::byte::byte_tee_read_error(scope, tee_state);
+            }
+        }
         _ => {}
     }
 }
 
-fn fulfill_read_request(
+pub(crate) fn fulfill_read_request(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
     chunk: v8::Local<'_, v8::Value>,
@@ -585,7 +621,10 @@ fn error_read_requests(
     }
 }
 
-fn readable_stream_close(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_, v8::Object>) {
+pub(crate) fn readable_stream_close(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) {
     set_i32(scope, stream, RS_STATE, STATE_CLOSED);
     let Some(reader) = get_opt_obj(scope, stream, RS_READER) else {
         return;
@@ -593,6 +632,9 @@ fn readable_stream_close(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_,
     let undef = v8::undefined(scope).into();
     resolve_stored(scope, reader, READER_CLOSED_RESOLVER, undef);
     clear_field(scope, reader, READER_CLOSED_RESOLVER);
+    if !has_brand(scope, reader.into(), Brand::ReadableStreamDefaultReader) {
+        return;
+    }
     let Some(old_queue) = get_opt_obj(scope, reader, READER_READ_REQUESTS) else {
         return;
     };
@@ -606,7 +648,7 @@ fn readable_stream_close(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_,
     }
 }
 
-fn readable_stream_error(
+pub(crate) fn readable_stream_error(
     scope: &mut v8::PinScope<'_, '_>,
     stream: v8::Local<'_, v8::Object>,
     error: v8::Local<'_, v8::Value>,
@@ -619,7 +661,11 @@ fn readable_stream_error(
     reject_stored(scope, reader, READER_CLOSED_RESOLVER, error);
     clear_field(scope, reader, READER_CLOSED_RESOLVER);
     mark_stored_handled(scope, reader, READER_CLOSED_PROMISE);
-    error_read_requests(scope, reader, error);
+    if has_brand(scope, reader.into(), Brand::ReadableStreamBYOBReader) {
+        super::byte::error_read_into_requests(scope, reader, error);
+    } else {
+        error_read_requests(scope, reader, error);
+    }
 }
 
 pub(crate) fn readable_stream_cancel<'s>(
@@ -636,8 +682,21 @@ pub(crate) fn readable_stream_cancel<'s>(
         }
         _ => {
             readable_stream_close(scope, stream);
+            if let Some(reader) = get_opt_obj(scope, stream, RS_READER)
+                && has_brand(scope, reader.into(), Brand::ReadableStreamBYOBReader)
+            {
+                super::byte::close_read_into_requests_with_undefined(scope, reader);
+            }
             let controller = get_opt_obj(scope, stream, RS_CONTROLLER)?;
-            let source_cancel_promise = default_controller_cancel_steps(scope, controller, reason)?;
+            let source_cancel_promise = if has_brand(
+                scope,
+                controller.into(),
+                Brand::ReadableByteStreamController,
+            ) {
+                super::byte::byte_controller_cancel_steps(scope, controller, reason)?
+            } else {
+                default_controller_cancel_steps(scope, controller, reason)?
+            };
             let return_undef =
                 make_closure(scope, v8::undefined(scope).into(), return_undefined_cb)?;
             source_cancel_promise.then(scope, return_undef)
@@ -658,7 +717,7 @@ fn return_undefined_cb(
 // ReadableStreamDefaultReader abstract operations (§4.4–§4.5)
 // ============================================================================
 
-fn reader_generic_initialize(
+pub(crate) fn reader_generic_initialize(
     scope: &mut v8::PinScope<'_, '_>,
     reader: v8::Local<'_, v8::Object>,
     stream: v8::Local<'_, v8::Object>,
@@ -729,7 +788,7 @@ pub(crate) fn acquire_default_reader<'s>(
     Some(reader)
 }
 
-fn reader_generic_cancel<'s>(
+pub(crate) fn reader_generic_cancel<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     reader: v8::Local<'_, v8::Object>,
     reason: v8::Local<'_, v8::Value>,
@@ -757,8 +816,26 @@ pub(crate) fn reader_generic_release(
         set_field(reader, READER_CLOSED_PROMISE, rejected.into());
     }
     mark_stored_handled(scope, reader, READER_CLOSED_PROMISE);
+    if let Some(controller) = get_opt_obj(scope, stream, RS_CONTROLLER)
+        && has_brand(
+            scope,
+            controller.into(),
+            Brand::ReadableByteStreamController,
+        )
+    {
+        super::byte::byte_controller_release_steps(scope, controller);
+    }
     clear_field(scope, stream, RS_READER);
     clear_field(scope, reader, READER_STREAM);
+}
+
+pub(crate) fn default_reader_release(
+    scope: &mut v8::PinScope<'_, '_>,
+    reader: v8::Local<'_, v8::Object>,
+) {
+    reader_generic_release(scope, reader);
+    let err = type_error(scope, "Reader was released.");
+    error_read_requests(scope, reader, err);
 }
 
 pub(crate) fn default_reader_read(
@@ -778,7 +855,15 @@ pub(crate) fn default_reader_read(
         }
         _ => {
             if let Some(controller) = get_opt_obj(scope, stream, RS_CONTROLLER) {
-                default_controller_pull_steps(scope, controller, request);
+                if has_brand(
+                    scope,
+                    controller.into(),
+                    Brand::ReadableByteStreamController,
+                ) {
+                    super::byte::byte_controller_pull_steps(scope, controller, request);
+                } else {
+                    default_controller_pull_steps(scope, controller, request);
+                }
             }
         }
     }
@@ -793,6 +878,31 @@ pub(crate) fn rs_controller<'s>(
     stream: v8::Local<'_, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Object>> {
     get_opt_obj(scope, stream, RS_CONTROLLER)
+}
+
+pub(crate) fn rs_set_controller(
+    stream: v8::Local<'_, v8::Object>,
+    controller: v8::Local<'_, v8::Object>,
+) {
+    set_field(stream, RS_CONTROLLER, controller.into());
+}
+
+pub(crate) fn rs_reader<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    get_opt_obj(scope, stream, RS_READER)
+}
+
+pub(crate) fn rs_state(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_, v8::Object>) -> i32 {
+    get_i32(scope, stream, RS_STATE)
+}
+
+pub(crate) fn rs_stored_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: v8::Local<'_, v8::Object>,
+) -> v8::Local<'s, v8::Value> {
+    get_field(scope, stream, RS_STORED_ERROR)
 }
 
 pub(crate) fn rs_set_disturbed(
@@ -1855,14 +1965,19 @@ fn construct_rs(
 
     // Convert `UnderlyingSource` dictionary members in WebIDL lexicographical
     // order: `autoAllocateChunkSize`, `cancel`, `pull`, `start`, `type`.
-    let (cancel_fn, pull_fn, start_fn, is_bytes) = if source_supplied {
+    let (auto_allocate_chunk_size, cancel_fn, pull_fn, start_fn, is_bytes) = if source_supplied {
         let aacs_key = v8_str(scope, "autoAllocateChunkSize");
         let Some(aacs_val) = underlying_source.get(scope, aacs_key.into()) else {
             return;
         };
-        if !aacs_val.is_undefined() && convert_enforce_range_u64(scope, aacs_val).is_none() {
-            return;
-        }
+        let auto_allocate_chunk_size = if aacs_val.is_undefined() {
+            None
+        } else {
+            let Some(parsed) = convert_enforce_range_u64(scope, aacs_val) else {
+                return;
+            };
+            Some(parsed)
+        };
         let Some(cancel_fn) =
             get_optional_callback(scope, underlying_source, "UnderlyingSource", "cancel")
         else {
@@ -1901,21 +2016,42 @@ fn construct_rs(
                 return;
             }
         };
-        (cancel_fn, pull_fn, start_fn, is_bytes)
+        (
+            auto_allocate_chunk_size,
+            cancel_fn,
+            pull_fn,
+            start_fn,
+            is_bytes,
+        )
     } else {
-        (None, None, None, false)
+        (None, None, None, None, false)
     };
-
-    if is_bytes {
-        throw_type_error(
-            scope,
-            "Failed to construct 'ReadableStream': Readable byte streams are not implemented yet.",
-        );
-        return;
-    }
 
     let this = args.this();
     initialize_readable_stream(scope, this);
+    if is_bytes {
+        if strategy.size.is_some() {
+            throw_range_error(
+                scope,
+                "Failed to construct 'ReadableStream': The strategy for a readable byte stream cannot have a size function.",
+            );
+            return;
+        }
+        let Some(hwm) = extract_high_water_mark(scope, &strategy, 0.0) else {
+            return;
+        };
+        let _ = super::byte::set_up_byte_controller_from_source(
+            scope,
+            this,
+            underlying_source,
+            start_fn,
+            pull_fn,
+            cancel_fn,
+            hwm,
+            auto_allocate_chunk_size,
+        );
+        return;
+    }
     let Some(hwm) = extract_high_water_mark(scope, &strategy, 1.0) else {
         return;
     };
@@ -2113,6 +2249,12 @@ fn rs_get_reader(
                 return;
             };
             let s = mode_str.to_rust_string_lossy(scope);
+            if s == "byob" {
+                if let Some(reader) = super::byte::acquire_byob_reader(scope, stream) {
+                    rv.set(reader.into());
+                }
+                return;
+            }
             throw_type_error(
                 scope,
                 &format!(
@@ -2140,7 +2282,14 @@ fn rs_tee(
     ) else {
         return;
     };
-    if let Some(branches) = readable_stream_default_tee(scope, stream) {
+    let branches = if get_opt_obj(scope, stream, RS_CONTROLLER)
+        .is_some_and(|c| has_brand(scope, c.into(), Brand::ReadableByteStreamController))
+    {
+        super::byte::readable_byte_stream_tee(scope, stream)
+    } else {
+        readable_stream_default_tee(scope, stream)
+    };
+    if let Some(branches) = branches {
         rv.set(branches.into());
     }
 }
@@ -2321,9 +2470,7 @@ fn reader_release_lock(
     if get_opt_obj(scope, reader, READER_STREAM).is_none() {
         return;
     }
-    let err = type_error(scope, "Reader was released.");
-    error_read_requests(scope, reader, err);
-    reader_generic_release(scope, reader);
+    default_reader_release(scope, reader);
 }
 
 fn construct_illegal_controller(

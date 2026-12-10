@@ -8,6 +8,7 @@
 //! `v8::Global` handle to any JS value or context; only isolate-scoped
 //! templates reside in [`StreamsCache`].
 
+mod byte;
 pub(crate) mod common;
 mod pipe;
 mod queuing;

@@ -5,7 +5,7 @@
 use crate::templates::string as v8_str;
 
 /// Maximum internal field count cached in [`StreamsCache::record_templates`].
-const MAX_RECORD_FIELDS: usize = 32;
+const MAX_RECORD_FIELDS: usize = 33;
 
 /// Exposed interface indices registered lazily onto each JS global object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,10 +21,13 @@ pub(crate) enum InterfaceId {
     WritableStreamDefaultController = 7,
     TransformStream = 8,
     TransformStreamDefaultController = 9,
+    ReadableByteStreamController = 10,
+    ReadableStreamBYOBReader = 11,
+    ReadableStreamBYOBRequest = 12,
 }
 
 impl InterfaceId {
-    pub(crate) const COUNT: usize = 10;
+    pub(crate) const COUNT: usize = 13;
 
     pub(crate) const ALL: [(Self, &'static str); Self::COUNT] = [
         (Self::ByteLengthQueuingStrategy, "ByteLengthQueuingStrategy"),
@@ -52,6 +55,12 @@ impl InterfaceId {
             Self::TransformStreamDefaultController,
             "TransformStreamDefaultController",
         ),
+        (
+            Self::ReadableByteStreamController,
+            "ReadableByteStreamController",
+        ),
+        (Self::ReadableStreamBYOBReader, "ReadableStreamBYOBReader"),
+        (Self::ReadableStreamBYOBRequest, "ReadableStreamBYOBRequest"),
     ];
 
     fn from_index(index: usize) -> Option<Self> {
@@ -74,6 +83,9 @@ pub(crate) enum Brand {
     WritableStreamDefaultController = 9,
     TransformStream = 10,
     TransformStreamDefaultController = 11,
+    ReadableByteStreamController = 12,
+    ReadableStreamBYOBReader = 13,
+    ReadableStreamBYOBRequest = 14,
 }
 
 /// Internal field indices on the hidden per-realm registry stored inside
@@ -83,7 +95,9 @@ pub(crate) const REALM_ASYNC_ITER_PROTO: usize = 1;
 pub(crate) const REALM_RS_ASYNC_ITER_PROTO: usize = 2;
 pub(crate) const REALM_BYTE_LENGTH_SIZE_FN: usize = 3;
 pub(crate) const REALM_COUNT_SIZE_FN: usize = 4;
-const REALM_CTOR_BASE: usize = 5;
+pub(crate) const REALM_ARRAY_BUFFER_CTOR: usize = 5;
+pub(crate) const REALM_FLOAT16_ARRAY_CTOR: usize = 6;
+const REALM_CTOR_BASE: usize = 7;
 const REALM_FIELDS: usize = REALM_CTOR_BASE + InterfaceId::COUNT * 2;
 
 const _: () = assert!(REALM_FIELDS <= MAX_RECORD_FIELDS);
@@ -267,6 +281,14 @@ pub(crate) fn ensure_realm_record<'s>(
     if let Some(promise_ctor) = global.get(scope, promise_key.into()) {
         set_field(record, REALM_PROMISE_CTOR, promise_ctor);
     }
+    let ab_key = v8_str(scope, "ArrayBuffer");
+    if let Some(ab_ctor) = global.get(scope, ab_key.into()) {
+        set_field(record, REALM_ARRAY_BUFFER_CTOR, ab_ctor);
+    }
+    let f16_key = v8_str(scope, "Float16Array");
+    if let Some(f16_ctor) = global.get(scope, f16_key.into()) {
+        set_field(record, REALM_FLOAT16_ARRAY_CTOR, f16_ctor);
+    }
     if let Some(async_iter_proto) = capture_async_iterator_prototype(scope) {
         set_field(record, REALM_ASYNC_ITER_PROTO, async_iter_proto.into());
     }
@@ -336,6 +358,11 @@ fn ctor_template<'s>(
         InterfaceId::TransformStreamDefaultController => {
             super::transform::make_default_controller_template(scope)
         }
+        InterfaceId::ReadableByteStreamController => {
+            super::byte::make_byte_controller_template(scope)
+        }
+        InterfaceId::ReadableStreamBYOBReader => super::byte::make_byob_reader_template(scope),
+        InterfaceId::ReadableStreamBYOBRequest => super::byte::make_byob_request_template(scope),
     };
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
@@ -398,6 +425,15 @@ pub(crate) fn ensure_interface<'s>(
         }
         InterfaceId::TransformStreamDefaultController => {
             super::transform::populate_default_controller_proto(scope, proto);
+        }
+        InterfaceId::ReadableByteStreamController => {
+            super::byte::populate_byte_controller_proto(scope, proto);
+        }
+        InterfaceId::ReadableStreamBYOBReader => {
+            super::byte::populate_byob_reader_proto(scope, proto);
+        }
+        InterfaceId::ReadableStreamBYOBRequest => {
+            super::byte::populate_byob_request_proto(scope, proto);
         }
     }
     Some((ctor, proto))

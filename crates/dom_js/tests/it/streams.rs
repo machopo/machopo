@@ -1,7 +1,8 @@
-//! Web Streams integration tests: queuing strategies, default
-//! `ReadableStream`, reader/controller, default `tee()`, async iteration
-//! (`values()` / `[Symbol.asyncIterator]`), `ReadableStream.from()`,
-//! `WritableStream`, `TransformStream`, `pipeTo()`, and `pipeThrough()`.
+//! Web Streams integration tests: queuing strategies, default and byte
+//! `ReadableStream`, default and BYOB readers/controllers/requests, default
+//! and byte `tee()`, async iteration (`values()` / `[Symbol.asyncIterator]`),
+//! `ReadableStream.from()`, `WritableStream`, `TransformStream`, `pipeTo()`,
+//! and `pipeThrough()`.
 
 use std::time::Instant;
 
@@ -72,7 +73,7 @@ fn queuing_strategies() {
              log.push(b1.size({ byteLength: 7 }), b1.size({}), c1.size('anything'));
              var bSizeGet = Object.getOwnPropertyDescriptor(ByteLengthQueuingStrategy.prototype, 'size').get;
              var cSizeGet = Object.getOwnPropertyDescriptor(CountQueuingStrategy.prototype, 'size').get;
-             log.push(bSizeGet.call({}) === b1.size, cSizeGet.call(null) === c1.size);
+             log.push(errName(() => bSizeGet.call({})), errName(() => cSizeGet.call(null)));
              log.push(errName(() => new b1.size({})), errName(() => new c1.size()));
              log.push(errName(() => ByteLengthQueuingStrategy({ highWaterMark: 1 })));
              log.push(errName(() => CountQueuingStrategy({ highWaterMark: 1 })));
@@ -83,7 +84,7 @@ fn queuing_strategies() {
              var bHwmGet = Object.getOwnPropertyDescriptor(ByteLengthQueuingStrategy.prototype, 'highWaterMark').get;
              log.push(errName(() => bHwmGet.call(c1)));"),
         "true / 16 / true / true / true / 1 / size / true / 0 / size / 7 / undefined / 1 / \
-         true / true / TypeError / TypeError / TypeError / TypeError / \
+         TypeError / TypeError / TypeError / TypeError / TypeError / TypeError / \
          TypeError / TypeError / TypeError / TypeError / TypeError"
     );
 }
@@ -160,7 +161,7 @@ fn queue_sizes_and_reentrancy() {
              log.push(errName(() => ReadableStream()));
              log.push(errName(() => new ReadableStreamDefaultController()));"),
         "true / true / none / null / RangeError / null / \
-         RangeError / RangeError / TypeError / TypeError / TypeError / TypeError / TypeError / \
+         RangeError / RangeError / TypeError / TypeError / TypeError / none / TypeError / \
          TypeError / TypeError / closed2:boom / closed3:RangeError"
     );
 }
@@ -931,5 +932,311 @@ fn pipe_through_behavior() {
                  log.push(r1.value, r2.value, r3.done, errMsg, syncErrs.every(x => x === 'TypeError'));
              })();"),
         "true / readable,writable,preventClose / 20 / 30 / true / pipe-through-err / true"
+    );
+}
+
+#[test]
+fn byte_stream_byob_transfer_and_views() {
+    assert_eq!(
+        run("var ctorErrs = [
+                 errName(() => new ReadableStream({ type: 'bytes' }, { size() { return 1; } })),
+                 errName(() => new ReadableStream({ type: 'bytes', autoAllocateChunkSize: 0 })),
+                 errName(() => new ReadableStream({ type: 'bytes' }, { highWaterMark: -1 })),
+                 errName(() => new ReadableStream().getReader({ mode: 'byob' })),
+                 errName(() => new ReadableStreamBYOBReader(new ReadableStream())),
+             ];
+             var rs = new ReadableStream({
+                 start(c) {
+                     c.enqueue(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
+                     c.close();
+                 },
+                 type: 'bytes',
+             });
+             var reader = rs.getReader({ mode: 'byob' });
+             var srcAb = new ArrayBuffer(8);
+             var u16 = new Uint16Array(srcAb, 2, 2); // bytes [2..6], 4 bytes
+
+             // Huge autoAllocateChunkSize rejects with RangeError instead of aborting.
+             var hugeRs = new ReadableStream({ type: 'bytes', autoAllocateChunkSize: Number.MAX_SAFE_INTEGER });
+             var hugeP = hugeRs.getReader().read().then(() => 'ok', e => e.constructor.name);
+
+             // Shared, resizable, detached, zero-length, and non-detachable Wasm buffers are rejected.
+             var SAB = new WebAssembly.Memory({ shared: true, initial: 0, maximum: 0 }).buffer.constructor;
+             var sabView = new Uint8Array(new SAB(4));
+             var rabView = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }));
+             var detAb = new ArrayBuffer(4);
+             var detView = new Uint8Array(detAb);
+             detAb.transfer();
+             var wasmView = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer, 0, 4);
+
+             var enqCtrl;
+             var rsEnq = new ReadableStream({ type: 'bytes', start(c) { enqCtrl = c; } });
+             var enqErrs = [
+                 errName(() => enqCtrl.enqueue(sabView)),
+                 errName(() => enqCtrl.enqueue(rabView)),
+                 errName(() => enqCtrl.enqueue(detView)),
+                 errName(() => enqCtrl.enqueue(wasmView)),
+                 errName(() => enqCtrl.enqueue(new Uint8Array(0))),
+             ];
+             var rRej = rsEnq.getReader({ mode: 'byob' });
+
+             (async () => {
+                 var r1 = await reader.read(u16);
+                 var detached = srcAb.detached && u16.byteLength === 0;
+                 var dv = await reader.read(new DataView(new ArrayBuffer(5), 1, 3));
+                 var f32 = await reader.read(new Float32Array(1));
+                 var f16 = await reader.read(new Float16Array(1));
+                 var sabTouchedMin = false;
+                 var rejErrs = await Promise.all([
+                     hugeP,
+                     rejName(() => rRej.read(sabView, { get min() { sabTouchedMin = true; return 1; } })),
+                     rejName(() => rRej.read(rabView)),
+                     rejName(() => rRej.read(detView)),
+                     rejName(() => rRej.read(wasmView)),
+                     rejName(() => rRej.read(new Uint8Array(0))),
+                 ]);
+                 log.push(
+                     ctorErrs.join(','),
+                     detached,
+                     sabTouchedMin,
+                     r1.value.constructor.name + ':' + r1.value.byteOffset + ':' + r1.value.byteLength + ':' + r1.value.buffer.byteLength,
+                     dv.value.constructor.name + ':' + dv.value.getUint8(0) + ',' + dv.value.getUint8(1) + ',' + dv.value.getUint8(2),
+                     f32.value.constructor.name + ':' + f32.value.byteLength + ':' + f32.done,
+                     f16.value.constructor.name + ':' + f16.value.byteLength + ':' + f16.done,
+                     enqErrs.join(','),
+                     rejErrs.join(',')
+                 );
+             })();"),
+        "RangeError,TypeError,RangeError,TypeError,TypeError / true / false / Uint16Array:2:4:8 / DataView:5,6,7 / Float32Array:4:false / Float16Array:0:true / TypeError,TypeError,TypeError,TypeError,TypeError / RangeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn byte_stream_read_min_and_respond_with_new_view() {
+    assert_eq!(
+        run("// read(view, { min }) accumulates until min elements arrive, leaving unaligned tail queued.
+             var ctrl;
+             var rs = new ReadableStream({
+                 type: 'bytes',
+                 start(c) { ctrl = c; }
+             });
+             var reader = rs.getReader({ mode: 'byob' });
+             var pMin = reader.read(new Uint16Array(4), { min: 2 });
+             ctrl.enqueue(new Uint8Array([10, 20]));
+             ctrl.enqueue(new Uint8Array([30, 40, 50]));
+             var pTail = reader.read(new Uint8Array(2));
+
+             // close() with respond(0) completes pending BYOB read with 0-length transferred view.
+             var closeCtrl;
+             var rsClose = new ReadableStream({
+                 type: 'bytes',
+                 pull(c) {
+                     closeCtrl = c;
+                     c.close();
+                     c.byobRequest.respond(0);
+                 }
+             });
+             var pClose = rsClose.getReader({ mode: 'byob' }).read(new Uint8Array(4));
+
+             // close() with unaligned partially filled multi-byte descriptor errors stream and throws TypeError.
+             var unalignErr = 'none';
+             var rsUnalign = new ReadableStream({
+                 type: 'bytes',
+                 start(c) { ctrl2 = c; }
+             });
+             var ctrl2;
+             var rUnalign = rsUnalign.getReader({ mode: 'byob' });
+             var pUnalign = rUnalign.read(new Uint16Array(2));
+             ctrl2.byobRequest.view[0] = 99;
+             ctrl2.byobRequest.respond(1);
+             unalignErr = errName(() => ctrl2.close());
+
+             // respondWithNewView after detaching original byobRequest buffer, plus bounds RangeErrors.
+             var rangeErrs = [];
+             var rsNew = new ReadableStream({
+                 type: 'bytes',
+                 pull(c) {
+                     var req = c.byobRequest;
+                     var oldBuf = req.view.buffer;
+                     var replacement = oldBuf.transfer();
+                     rangeErrs.push(
+                         errName(() => req.respondWithNewView(new Uint8Array(replacement, 2, 1))),
+                         errName(() => req.respondWithNewView(new Uint8Array(new ArrayBuffer(9), 1, 1))),
+                         errName(() => req.respondWithNewView(new Uint8Array(replacement, 1, 4)))
+                     );
+                     var out = new Uint8Array(replacement, 1, 2);
+                     out.set([7, 8]);
+                     req.respondWithNewView(out);
+                     c.close();
+                 }
+             });
+             var pNew = rsNew.getReader({ mode: 'byob' }).read(new Uint8Array(new ArrayBuffer(6), 1, 3));
+
+             // Releasing lock while pull() holds byobRequest keeps descriptor as readerType='none' and queues bytes.
+             var relCtrl;
+             var rsRel = new ReadableStream({
+                 type: 'bytes',
+                 pull(c) { relCtrl = c; }
+             });
+             var r1 = rsRel.getReader({ mode: 'byob' });
+             var pRel1 = r1.read(new Uint8Array(4)).catch(e => e.constructor.name);
+             (async () => {
+                 await Promise.resolve();
+                 var req = relCtrl.byobRequest;
+                 r1.releaseLock();
+                 req.view.set([42, 43]);
+                 req.respond(2);
+                 var r2 = await rsRel.getReader().read();
+                 var minRes = await pMin;
+                 var tailRes = await pTail;
+                 var closeRes = await pClose;
+                 var newRes = await pNew;
+                 var unalignRej = await pUnalign.catch(e => e.constructor.name);
+                 var minErrs = await Promise.all([
+                     rejName(() => reader.read(new Uint16Array(2), { min: 0 })),
+                     rejName(() => reader.read(new Uint16Array(2), { min: 3 })),
+                     pRel1,
+                 ]);
+                 log.push(
+                     Array.from(new Uint8Array(minRes.value.buffer, minRes.value.byteOffset, minRes.value.byteLength)).join(','),
+                     Array.from(tailRes.value).join(','),
+                     closeRes.done + ':' + closeRes.value.byteLength + ':' + closeRes.value.buffer.byteLength,
+                     unalignErr + ':' + unalignRej,
+                     rangeErrs.join(','),
+                     Array.from(newRes.value).join(',') + ':' + newRes.value.byteOffset,
+                     Array.from(r2.value).join(','),
+                     minErrs.join(',')
+                 );
+             })();"),
+        "10,20,30,40 / 50 / true:0:4 / TypeError:TypeError / RangeError,RangeError,RangeError / 7,8:1 / 42,43 / TypeError,RangeError,TypeError"
+    );
+}
+
+#[test]
+fn byte_stream_auto_allocate_and_default_reader() {
+    assert_eq!(
+        run("var sizes = [];
+             var invalidated = false;
+             var rs = new ReadableStream({
+                 type: 'bytes',
+                 autoAllocateChunkSize: 6,
+                 pull(c) {
+                     var req = c.byobRequest;
+                     sizes.push(req.view.byteLength);
+                     req.view.set([11, 22, 33]);
+                     req.respond(3);
+                     invalidated = req.view === null && c.byobRequest === null;
+                     c.close();
+                 }
+             });
+             var brandOk = [
+                 errName(() => new ReadableByteStreamController()),
+                 errName(() => new ReadableStreamBYOBRequest()),
+                 errName(() => ReadableStreamBYOBReader(rs)),
+                 errName(() => ByteLengthQueuingStrategy.prototype.size),
+                 errName(() => CountQueuingStrategy.prototype.size),
+                 errName(() => Object.getOwnPropertyDescriptor(ReadableByteStreamController.prototype, 'byobRequest').get.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(ReadableByteStreamController.prototype, 'desiredSize').get.call({})),
+                 errName(() => ReadableByteStreamController.prototype.close.call({})),
+                 errName(() => ReadableByteStreamController.prototype.enqueue.call({}, new Uint8Array(1))),
+                 errName(() => ReadableByteStreamController.prototype.error.call({})),
+                 errName(() => Object.getOwnPropertyDescriptor(ReadableStreamBYOBRequest.prototype, 'view').get.call({})),
+                 errName(() => ReadableStreamBYOBRequest.prototype.respond.call({}, 1)),
+                 errName(() => ReadableStreamBYOBRequest.prototype.respondWithNewView.call({}, new Uint8Array(1))),
+                 errName(() => ReadableStreamBYOBReader.prototype.releaseLock.call({})),
+             ].every(x => x === 'TypeError');
+             (async () => {
+                 var reader = rs.getReader();
+                 var r1 = await reader.read();
+                 var r2 = await reader.read();
+                 var iframe = document.createElement('iframe');
+                 var html = document.createElement('html');
+                 var body = document.createElement('body');
+                 document.appendChild(html).appendChild(body).appendChild(iframe);
+                 var xrs = new iframe.contentWindow.ReadableStream({
+                     type: 'bytes',
+                     pull(c) {
+                         var req = c.byobRequest;
+                         req.view.set([88, 89]);
+                         req.respond(2);
+                         c.close();
+                     }
+                 });
+                 var xr = new ReadableStreamBYOBReader(xrs);
+                 var xchunk = await xr.read(new Uint8Array(2));
+                 var xres = Array.from(xchunk.value).join(',') + ':' + (xchunk.value instanceof Uint8Array);
+                 var asyncBrands = await Promise.all([
+                     rejName(() => Object.getOwnPropertyDescriptor(ReadableStreamBYOBReader.prototype, 'closed').get.call({})),
+                     rejName(() => ReadableStreamBYOBReader.prototype.cancel.call({})),
+                     rejName(() => ReadableStreamBYOBReader.prototype.read.call({}, new Uint8Array(1))),
+                 ]);
+                 log.push(
+                     brandOk,
+                     asyncBrands.join(','),
+                     sizes.join(','),
+                     invalidated,
+                     Array.from(r1.value).join(',') + ':' + r1.value.buffer.byteLength,
+                     r2.done,
+                     xres
+                 );
+             })();"),
+        "true / TypeError,TypeError,TypeError / 6 / true / 11,22,33:6 / true / 88,89:true"
+    );
+}
+
+#[test]
+fn byte_stream_tee_default_and_byob() {
+    assert_eq!(
+        run("var sent = false;
+             var rs = new ReadableStream({
+                 type: 'bytes',
+                 pull(c) {
+                     if (!sent) {
+                         sent = true;
+                         var req = c.byobRequest;
+                         if (req) {
+                             req.view.set([5, 6, 7]);
+                             req.respond(3);
+                         } else {
+                             c.enqueue(new Uint8Array([5, 6, 7]));
+                         }
+                     } else {
+                         c.close();
+                         if (c.byobRequest) c.byobRequest.respond(0);
+                     }
+                 }
+             });
+             var [b1, b2] = rs.tee();
+
+             var cancelReason = null;
+             var rsCancel = new ReadableStream({
+                 type: 'bytes',
+                 cancel(r) { cancelReason = r; }
+             });
+             var [c1, c2] = rsCancel.tee();
+             var pc1Done = false;
+             var pc1 = c1.cancel('r1').then(() => { pc1Done = true; });
+             (async () => {
+                 var byob = b1.getReader({ mode: 'byob' });
+                 var def = b2.getReader();
+                 var a1 = await byob.read(new Uint8Array(3));
+                 a1.value[0] = 99;
+                 var d1 = await def.read();
+                 var a2 = await byob.read(new Uint8Array(2));
+                 var d2 = await def.read();
+                 await Promise.resolve();
+                 var midCanceled = pc1Done || cancelReason !== null;
+                 await c2.cancel('r2');
+                 await pc1;
+                 log.push(
+                     Array.from(a1.value).join(','),
+                     Array.from(d1.value).join(','),
+                     a2.done + ':' + a2.value.byteLength,
+                     d2.done,
+                     midCanceled,
+                     cancelReason.join(',')
+                 );
+             })();"),
+        "99,6,7 / 5,6,7 / true:0 / true / false / r1,r2"
     );
 }

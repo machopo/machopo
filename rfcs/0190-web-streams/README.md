@@ -1,7 +1,7 @@
 # RFC 0190：Web Streams 核心
 
 - 開始日期：2026-12-10
-- 狀態：🚧 進行中（第 3 段完成，branch `0190`）
+- 狀態：✅ 已完成：2026-12-11
 - 細節：無
 - 進度：`progress.md`
 
@@ -36,7 +36,7 @@
 
 **相關現況文件**：
 
-- 本 RFC 完成後更新 [docs/architecture.md](../../docs/architecture.md)（補記 `dom_js` 的 Web Streams 子模組與 `AbortAlgorithm` callback 變體）、[docs/limitations.md](../../docs/limitations.md)（更新 `Blob`／`TextDecoder`／Fetch 中關於「尚無 Streams API」的敘述為「已具 Web Streams 核心，各 API 尚未接線」，並記下 Transferable Streams 與 `type: "owning"` 尚未支援），以及 [crates/dom_js/README.md](../../crates/dom_js/README.md) 與 [crates/dom/README.md](../../crates/dom/README.md)。
+- 已同步更新 [docs/architecture.md](../../docs/architecture.md)、[docs/limitations.md](../../docs/limitations.md)、[crates/dom_js/README.md](../../crates/dom_js/README.md) 與 [crates/dom/README.md](../../crates/dom/README.md)；驗收、WPT 與突變測試結果見 [progress.md](progress.md)。
 
 ## 設計概要
 
@@ -49,13 +49,13 @@
 
 ### 共用架構（`crates/dom_js/src/` 下之 `streams` 子模組）
 
-- **Realm 安裝與 per-context 快取**：於 `Window`、[worker.rs](../../crates/dom_js/src/worker.rs) 與 iframe 建立新 V8 context 時，呼叫 `streams::install(scope, global)` 註冊 13 個介面建構子與 prototype，並將每組 per-context template／prototype／`async_iterator_prototype`／cached queuing-strategy `size` function 存於該 context 的內部 slot（或 embedder data），不放跨 realm 全域 `static`。
+- **Realm 安裝與 per-context 快取**：於 `Window`、[worker.rs](../../crates/dom_js/src/worker.rs) 與 iframe 建立新 V8 context 時，由 [templates.rs](../../crates/dom_js/src/templates.rs) 呼叫 `streams::install(scope, global)` 掛上 13 個不可列舉的 lazy interface property，並將 per-context 介面 constructor／prototype 與快照 intrinsic（`%Promise%`、`%AsyncIteratorPrototype%`、`%ArrayBuffer%`、`%Float16Array%` 與 queuing strategy 快取 `size` 函式）存於 `v8::Context::get_extras_binding_object` 的 `v8::Private::for_api("machopo:WebStreamsRealm")` 紀錄（`MAX_RECORD_FIELDS = 33`）；isolate 層 `StreamsCache` 僅保存 `ObjectTemplate`、`FunctionTemplate` 與遞增 `next_abort_callback_id`，不放跨 realm JS 值或 context `v8::Global`。
 - **Brand 與內部槽布局**：
-  - 每個公開介面透過專屬 `v8::ObjectTemplate` 配置固定數量的 internal fields（第 0 欄或專屬 per-isolate `v8::Private::for_api` 標記介面型別），拒絕跨介面偽造與無效建構子直接 `new`（如 `new ReadableStreamDefaultController()` 拋 `TypeError`）。
-  - 內部複合 record（FIFO `QueueWithSizes` 的 entry、read／read-into request、write request、`PullIntoDescriptor`、`TeeState`、`ByteTeeState`、`PipeToState`、`AsyncIteratorState`）均配置為固定 internal-field 的無 prototype V8 內部物件（使用者 script 無法取得參考，亦不受 `Object.prototype` 存取器影響）；FIFO 佇列使用 head index + `v8::Array`（或在 head 超過門檻時前移／清空）以維持攤銷 O(1) `enqueue`／`dequeue`。
-  - Promise reaction（`UponFulfillment`／`UponRejection`）透過 `v8::Function::new_with_data` 將對應內部狀態物件直接綁在 closure `data` 上，Rust 端不保存任何長駐 `v8::Global<v8::Value>`。
+  - 每個公開介面與內部複合 record 共用 `StreamsCache::record_templates` 依槽位數快取的 `v8::ObjectTemplate`，公開實例與 async iterator 另以 per-isolate `v8::Private::for_api("machopo:WebStreamsBrand")` 標記品牌，拒絕跨介面偽造與無效建構子直接 `new`（如 `new ReadableStreamDefaultController()` 拋 `TypeError`）。因 `rusty_v8` 的 `v8::PromiseResolver` 無安全 `TryFrom<v8::Value>`，改以快照之原生 `%Promise%` 建構雙槽 `[resolve, reject]` internal record；因 `rusty_v8` 未提供 `From<Local<Float16Array>> for Local<Value>`，BYOB `Float16Array` 還原亦改走快照之原生 `%Float16Array%`；內部 `ArrayBuffer` 配置走快照之原生 `%ArrayBuffer%` 以便過大 `autoAllocateChunkSize` 拋出 `RangeError` 而非觸發 V8 OOM abort。
+  - 內部複合 record（FIFO `QueueWithSizes` 的 entry、read／read-into request、write request、`PullIntoDescriptor`、`TeeState`、`ByteTeeState`、`PipeToState`、`AsyncIteratorState`）均僅透過 internal fields 存取（使用者 script 無法取得參考，亦不受 `Object.prototype` 存取器影響）；FIFO 佇列使用 head／tail index + `v8::Array` 與壓縮前移以維持攤銷 O(1) `enqueue`／`dequeue`。
+  - Promise reaction（`UponFulfillment`／`UponRejection`）透過 `v8::Function::builder(...).data(...)` 將對應內部狀態物件直接綁在 closure `data` 上，Rust 端不保存任何長駐 `v8::Global<v8::Value>`。
 - **跨 realm 與 primordial 防護**：
-  - 建立錯誤（`TypeError`／`RangeError`）、結果物件（`{ value, done }`）、`Uint8Array` 與內部 `Promise`（`v8::PromiseResolver::new`）時，依規範切入對應物件的 creation context（*relevant Realm*）；內部串接兩個 `Promise` 時嚴格區分「可被使用者 `.then` 攔截的 `PromiseResolve`」與「不可被 `Object.prototype.then` 攔截的 `PerformPromiseThen`」。
+  - 建立錯誤（`TypeError`／`RangeError`）、結果物件（`{ value, done }`）、`Uint8Array`／BYOB view 與內部 `Promise` 時，依規範切入對應物件的 creation context（*relevant Realm*）；內部串接兩個 `Promise` 時嚴格區分「可被使用者 `.then` 攔截的 `PromiseResolve`」與「不可被 `Promise.prototype.then`／`Object.prototype.then` 攔截的原生 `PerformPromiseThen`（callback 一律回傳 `undefined`）」。
   - `QueueWithSizes` 的 `queueTotalSize` 依規範使用 IEEE 754 `f64`，出隊歸空或出現負零／極小誤差導致 `< 0.0` 時重設為 `+0.0`；`ExtractHighWaterMark` 驗證非 `NaN` 且 `>= 0`（否則拋 `RangeError`）；`ExtractSizeAlgorithm` 驗證 `undefined` 或 callable（否則拋 `TypeError`）。
   - 所有 byte offset／length／element size／`minimumFill` 運算一律使用 checked arithmetic（遵循 [crates/base/README.md](../../crates/base/README.md) 規則），禁止無保護轉型或溢位。
 
@@ -63,7 +63,7 @@
 
 - 安裝基礎設施、WebIDL property descriptor helper（`name`、`length`、`Symbol.toStringTag`、enumerable／configurable、accessor getter／setter brand 檢查）、`QueueWithSizes` 與 Promise 反應 helper。
 - `ByteLengthQueuingStrategy({ highWaterMark })` 與 `CountQueuingStrategy({ highWaterMark })`：強制 `init` 含必要欄位 `highWaterMark`（依 WebIDL 轉 `unrestricted double`），每 global 共用唯一一份具名 `size` 函式實例。
-- `ReadableStream(underlyingSource, strategy)`（本段遇 `type: "bytes"` 暫拋 `TypeError`，第 4 段補齊；其他非 `undefined` 值依規範拋 `TypeError`）、`ReadableStreamDefaultReader(stream)` 與 `ReadableStreamDefaultController`（`desiredSize`、`enqueue(chunk)`、`close()`、`error(e)`）。
+- `ReadableStream(underlyingSource, strategy)`（支援 default 與 `type: "bytes"`；其他非 `undefined` 值依規範拋 `TypeError`）、`ReadableStreamDefaultReader(stream)` 與 `ReadableStreamDefaultController`（`desiredSize`、`enqueue(chunk)`、`close()`、`error(e)`）。
 - Default `ReadableStreamTee`（含兩分支 `canceled1`/`canceled2`、`reading`/`readAgain` 重入旗標與共用 `cancelPromise`）。
 - `ReadableStream.prototype.values(options)` 與 `[Symbol.asyncIterator]`（指向同一函式物件，回傳繼承自 `%AsyncIteratorPrototype%` 的 async iterator，支援 `next()`、`return(value)` 與 `preventCancel`，並遵守規範的 `ongoingPromise` 序列化與 release lock 時機）。
 - `ReadableStream.from(asyncIterable)`（支援 `[Symbol.asyncIterator]` 優先回退 `[Symbol.iterator]`、sync-to-async wrapper、pull／cancel 轉發與 `return()` 呼叫）。
@@ -141,9 +141,13 @@
 4. **`0-4A`（`AbortSignal` 整合方式）**：在既有 `dom::AbortAlgorithm` 新增 `callback_id: u64` 與 `callback: elise::JsEdge`，`Cx::run_abort_algorithms` 改回傳保序 `Vec<AbortAction>`，於 `ScriptHost` 新增 `run_abort_callback` 在 `fire_event("abort")` 前執行並隨 `pipeTo` `finalize()` 移除；`WritableStreamDefaultController.signal` 直接內嵌既有 `dom::AbortController` 並複用 `dom_api` 的 `signal_abort`。不選 `0-4B`（`dom_js::State` `HashMap<u64, v8::Global>` 造成強根洩漏）與 `0-4C`（普通 `"abort"` listener 違反規範順序）。
 5. **`0-5A`（分階段切法）**：分 4 段落地（第 1 段底座 + Queuing Strategies + default `ReadableStream`；第 2 段 `WritableStream` + `TransformStream`；第 3 段 `AbortAlgorithm` callback hook + `pipeTo()`／`pipeThrough()`；第 4 段 Readable Byte Streams／BYOB + `idlharness` + WPT 納管與文件收尾）。不選 `0-5B`（3 段過重）與 `0-5C`（5 段拆過細）。
 
+2026-12-11（使用者確認）：
+
+6. **`4-1A`（第 4 段 `tests/wpt/include.txt` 納管範圍）**：正式納管 71 份標準主測、6 份僅依賴核心 Streams 的自足 `crashtests/`（`piping/crashtests/shutdown.html`、`readable-byte-streams/crashtests/tee-locked-stream.any.js`、`readable-byte-streams/crashtests/from-cross-realm.html`、`readable-streams/crashtests/garbage-collection.any.js`、`readable-streams/crashtests/strategy-worker-terminate.html`、`writable-streams/crashtests/garbage-collection.any.js`；其中 `from-cross-realm.html` 若實測僅因 `window.open()` 逾時再排除或加註），以及 `transform-streams/invalid-realm.tentative.window.js`；排除 4 份依賴範圍外 API（Transferable `WritableStream`、OPFS `navigator.storage.getDirectory()`、Fetch streaming `new Response(rs).text()`）的 `crashtests/`。不選 `4-1B`（漏掉現成 GC 與 detached-realm 回歸防護）與 `4-1C`（引入 4 份缺 API 的 `TIMEOUT` 或空殼 `.ini`）。
+
 ## 待決定
 
-各階段開始前若有局部細節（例如第 4 段 `tests/wpt/include.txt` 是否連同 10 份 `crashtests/` 與 `transform-streams/invalid-realm.tentative.window.js` 一併納管），於該段開工前單獨確認。
+無。
 
 ## 之後的可能
 
