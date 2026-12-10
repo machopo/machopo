@@ -450,6 +450,26 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::modules::start_graph(self.scope, document, start);
     }
 
+    fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
+        let state = self.scope.state_mut().0;
+        let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some(root) = state
+            .frames
+            .of_document(&state.dom, id)
+            .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id))
+        else {
+            return;
+        };
+        // The root's layout, for the media of the sheets: lent already (a
+        // script run from within layout), a sheet's media count as
+        // matching.
+        let mut layout = state.layouts.lend_root(root);
+        state
+            .frames
+            .send_sheet_fetches(&mut state.dom, layout.as_deref_mut(), root);
+        state.layouts.restore_root(root, layout);
+    }
+
     fn tell_lifecycle(&mut self, document: &dom::NodeRoot, event: dom_api::DocumentLifecycle) {
         let state = self.scope.state_mut().0;
         let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
@@ -1142,17 +1162,29 @@ pub(crate) fn call_listener(
     // Blink's `V8ScriptRunner::CallFunction` runs them). Not if script
     // dispatched it (`entry` false: script is on the stack, no checkpoint).
     let threw = if entry {
-        run_callback(scope, |scope| match handler {
-            Some(handler) => call_handler(scope, event, callback, this, argument, handler),
-            None => call_callback(scope, callback, this, argument),
+        run_callback(scope, |scope| {
+            // The callback's realm is the entry realm while it runs (HTML's
+            // "prepare to run a callback"; Blink enters the callback's
+            // relevant `ScriptState`): not the one this task entered, the
+            // event's target's or its document's, when a function of
+            // another frame listens (a parent's, for its iframe's `load`).
+            let current = scope.scope().get_current_context();
+            let realm = callback
+                .get_creation_context(scope.scope())
+                .filter(|realm| *realm != current);
+            match realm {
+                Some(realm) => {
+                    let entered = &mut v8::ContextScope::new(scope.scope(), realm);
+                    let mut scope = crate::state::scope(entered).expect("the isolate's state");
+                    call_listeners_callback(&mut scope, event, callback, this, argument, handler)
+                }
+                None => call_listeners_callback(scope, event, callback, this, argument, handler),
+            }
         })
     } else {
         // Script is on the stack: a call nested in it, never the outermost.
         let _call = trace_event::trace_event!("v8.callFunction");
-        match handler {
-            Some(handler) => call_handler(scope, event, callback, this, argument, handler),
-            None => call_callback(scope, callback, this, argument),
-        }
+        call_listeners_callback(scope, event, callback, this, argument, handler)
     };
     if threw {
         let (state, _) = scope.state();
@@ -1208,6 +1240,22 @@ fn leave_current_event(scope: &mut Scope<'_, '_, '_>, current: CurrentEvent<'_>)
             cx.set_window_current_event(window, previous);
         }
     });
+}
+
+/// `call_listener`'s call: an event handler's (`handler`) or a plain
+/// listener's. Whether it threw.
+fn call_listeners_callback<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    event: &Persistent<dom::Event>,
+    callback: v8::Local<'s, v8::Object>,
+    this: v8::Local<'s, v8::Object>,
+    argument: v8::Local<'s, v8::Object>,
+    handler: Option<HandlerCall<'s>>,
+) -> bool {
+    match handler {
+        Some(handler) => call_handler(scope, event, callback, this, argument, handler),
+        None => call_callback(scope, callback, this, argument),
+    }
 }
 
 /// A listener's callback called (`call_listener`'s): a function with

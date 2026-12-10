@@ -2082,6 +2082,39 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// HTML's "erase all event listeners and handlers" of `target`: each
+    /// taken out and marked removed, as `remove_listener` (a dispatch on
+    /// its way skips them).
+    pub fn erase_listeners(&self, target: TargetRef<'gc>) {
+        while let Some(listener) = self.listeners(target).and_then(|listeners| {
+            let last = listeners.len().checked_sub(1)?;
+            listeners.get(self.gc, last)
+        }) {
+            listener.uncompiled.set(self.gc, None);
+            self.remove_listener(target, listener);
+        }
+    }
+
+    /// `erase_listeners` for each shadow-including inclusive descendant of
+    /// `document`, and for its window if it has one, whose document it is
+    /// then (HTML's "document open steps": its relevant global object, if
+    /// the document is that one's).
+    pub fn erase_document_listeners(&self, document: NodeRef<'gc>) {
+        let mut nodes = vec![document];
+        while let Some(node) = nodes.pop() {
+            self.erase_listeners(TargetRef::Node(node));
+            nodes.extend(self.shadow_root(node));
+            let mut child = self.first_child(node);
+            while let Some(node) = child {
+                nodes.push(node);
+                child = self.next_sibling(node);
+            }
+        }
+        if let Some(window) = self.window_of(document) {
+            self.erase_listeners(TargetRef::Window(window));
+        }
+    }
+
     /// An abort signal's `abort` listeners changed: whether its sources
     /// keep it (`abort`'s `update_kept`).
     fn abort_listeners_changed(&self, target: TargetRef<'gc>, event_type: NameId) {

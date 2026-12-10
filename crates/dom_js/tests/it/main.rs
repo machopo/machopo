@@ -22,6 +22,7 @@ mod custom_elements;
 mod devtools;
 mod document_all;
 mod document_domain;
+mod document_write;
 mod documents;
 mod dom_core;
 mod editing;

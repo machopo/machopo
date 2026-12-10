@@ -1,0 +1,308 @@
+# Stage 1: document.write() and writeln() in a script the parser runs.
+# A working file: deleted when the RFC is done.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "document_write::"]
+timeout = 900
+
+# --- html: the parser's two queues and its lines
+
+[[mutant]]
+name = "html: what was left isn't read as the parser goes on"
+file = "crates/html/src/parser.rs"
+from = '''            let written = !self.written.is_empty();'''
+to = '''            let written = false;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: the parser stops once what was left is read"
+file = "crates/html/src/parser.rs"
+from = '''                ParserState::NeedsInput if written => {}'''
+to = '''                ParserState::NeedsInput if written => return ParserState::NeedsInput,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: what is left goes before what was left earlier"
+file = "crates/html/src/parser.rs"
+from = '''            self.written.push_back(text);'''
+to = '''            self.written.push_front(text);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: written lines count as the document's"
+file = "crates/html/src/parser.rs"
+from = '''        if !self.written.get() {'''
+to = '''        if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: a write's text isn't marked written"
+file = "crates/html/src/parser.rs"
+from = '''        lend(dom, || Self::feed(tokenizer, &written.0, true))'''
+to = '''        lend(dom, || Self::feed(tokenizer, &written.0, false))'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: what was left isn't marked written as it is read"
+file = "crates/html/src/parser.rs"
+from = '''            match Self::feed(&self.tokenizer, queue, written) {'''
+to = '''            match Self::feed(&self.tokenizer, queue, false) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+[[mutant]]
+name = "html: the document's line never moves"
+file = "crates/html/src/parser.rs"
+from = '''            let lines = line_number.saturating_sub(before);'''
+to = '''            let lines = line_number.saturating_sub(before).min(0);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "html", "--test", "it", "document_write::"]
+
+# --- dom: the nesting depth and the throw counter
+
+[[mutant]]
+name = "dom: the depth limit is one short"
+file = "crates/dom/src/window.rs"
+from = '''        } else if depth > MAX_WRITE_DEPTH {'''
+to = '''        } else if depth >= MAX_WRITE_DEPTH {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: too deep doesn't last while the calls unwind"
+file = "crates/dom/src/window.rs"
+from = '''        !data.write_too_deep.get()
+    }'''
+to = '''        depth <= MAX_WRITE_DEPTH
+    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: the outermost call doesn't clear too deep"
+file = "crates/dom/src/window.rs"
+from = '''            data.write_too_deep.set(false);'''
+to = '''            data.write_too_deep.set(data.write_too_deep.get());'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: a call that ends leaves its depth"
+file = "crates/dom/src/window.rs"
+from = '''            .set(data.write_depth.get().saturating_sub(1));'''
+to = '''            .set(data.write_depth.get().saturating_sub(0));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: the throw counter goes the wrong way"
+file = "crates/dom/src/window.rs"
+from = '''        data.throw_on_dynamic_markup_insertion.set(if entering {'''
+to = '''        data.throw_on_dynamic_markup_insertion.set(if !entering {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: the throw counter at one doesn't throw"
+file = "crates/dom/src/window.rs"
+from = '''            .is_some_and(|data| data.throw_on_dynamic_markup_insertion.get() > 0)'''
+to = '''            .is_some_and(|data| data.throw_on_dynamic_markup_insertion.get() > 1)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "dom: the queues left come last first"
+file = "crates/dom/src/reactions.rs"
+from = '''        self.changes.reactions.left.take()
+    }'''
+to = '''        self.changes.reactions.left.take().into_iter().rev().collect()
+    }'''
+
+# --- dom_api: the write steps
+
+[[mutant]]
+name = "writeln: no line feed"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    text.push('\n');'''
+to = '''    text.push_str("");'''
+
+[[mutant]]
+name = "write: an XML document doesn't throw"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        cx.is_html_document(document)
+            && cx.document_content_type'''
+to = '''        true
+            && cx.document_content_type'''
+
+[[mutant]]
+name = "write: an XHTML document doesn't throw"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            && cx.document_content_type(document).to_str() != "application/xhtml+xml"'''
+to = '''            && cx.document_content_type(document).to_str() != "application/xhtml"'''
+
+[[mutant]]
+name = "write: no throw while a custom element is constructed"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            && !cx.throws_on_dynamic_markup_insertion(document)'''
+to = '''            && (true || !cx.throws_on_dynamic_markup_insertion(document))'''
+
+[[mutant]]
+name = "write: a call too deep writes"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    if host.mutate(|cx| cx.enter_document_write(document.get(cx.gc))) {'''
+to = '''    if host.mutate(|cx| cx.enter_document_write(document.get(cx.gc)) || true) {'''
+
+[[mutant]]
+name = "write: a call that ends leaves its depth"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    host.mutate(|cx| cx.leave_document_write(document.get(cx.gc)));'''
+to = '''    host.mutate(|cx| cx.node_id(document.get(cx.gc)));'''
+
+[[mutant]]
+name = "insertion point: with none of the parser's scripts running"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        (loader.script_nesting > 0).then_some(frame.id)'''
+to = '''        (loader.script_nesting >= 0).then_some(frame.id)'''
+
+[[mutant]]
+name = "insert: written at once while the parser waits for a script"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            if loader.blocking.is_some() {
+                return None;
+            }
+            Some(loader.parser'''
+to = '''            if false {
+                return None;
+            }
+            Some(loader.parser'''
+
+[[mutant]]
+name = "insert: what isn't read is dropped"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            parser.write_later(written);'''
+to = '''            let _ = (parser, written);'''
+
+[[mutant]]
+name = "insert: what the insertions left isn't run"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        run_reactions_left(host, document);
+        let ParserState::Script'''
+to = '''        let ParserState::Script'''
+
+[[mutant]]
+name = "insert: the nesting level isn't raised for a written script"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        change_script_nesting(host, frame, true);'''
+to = '''        change_script_nesting(host, frame, false);'''
+
+[[mutant]]
+name = "insert: the nesting level isn't lowered after a written script"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        change_script_nesting(host, frame, false);'''
+to = '''        change_script_nesting(host, frame, true);'''
+
+[[mutant]]
+name = "insert: a written inline script is left for the parser"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''                loader.blocking.take()
+            } else {'''
+to = '''                None
+            } else {'''
+
+[[mutant]]
+name = "insert: a written inline script isn't run"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''            crate::script::execute_inline(host, &element, &source, line, base_url.as_deref());'''
+to = '''            let _ = (&element, &source, line, &base_url);'''
+
+[[mutant]]
+name = "left: the reactions run without the throw counter"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    host.mutate(|cx| cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), true));'''
+to = '''    host.mutate(|cx| cx.node_id(document.get(cx.gc)));'''
+
+[[mutant]]
+name = "left: the throw counter stays up"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''    host.mutate(|cx| cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), false));'''
+to = '''    host.mutate(|cx| cx.node_id(document.get(cx.gc)));'''
+
+[[mutant]]
+name = "writing: a written external script isn't asked for"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''                frames.send_script_fetches(dom, root);'''
+to = '''                let _ = (&frames, &dom, root);'''
+
+[[mutant]]
+name = "writing: a written module's graph isn't started"
+file = "crates/dom_api/src/document_loader/dynamic_markup.rs"
+from = '''        self.0.start_module_graph(document, start);'''
+to = '''        let _ = (document, start);'''
+
+# --- dom_api: the parser's own loop, the script run, the member's host
+
+[[mutant]]
+name = "parse: no nesting level while the parser's script runs"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''                loader.script_nesting = loader.script_nesting.saturating_add(1);'''
+to = '''                loader.script_nesting = loader.script_nesting.saturating_add(0);'''
+
+[[mutant]]
+name = "parse: the nesting level stays up after the parser's script"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''                loader.script_nesting = loader.script_nesting.saturating_sub(1);'''
+to = '''                loader.script_nesting = loader.script_nesting.saturating_sub(0);'''
+
+[[mutant]]
+name = "execute_inline: currentScript isn't the written script"
+file = "crates/dom_api/src/script.rs"
+from = '''        let previous = cx
+            .set_current_script(document, current)'''
+to = '''        let previous = cx
+            .set_current_script(document, current.and(None))'''
+
+[[mutant]]
+name = "execute_inline: the writer's currentScript isn't put back"
+file = "crates/dom_api/src/script.rs"
+from = '''            previous.as_ref().map(|previous| previous.get(cx.gc)),'''
+to = '''            previous.as_ref().and_then(|_| None),'''
+
+[[mutant]]
+name = "execute_inline: the script's line is lost"
+file = "crates/dom_api/src/script.rs"
+from = '''            base_url,
+            line,
+            muted: false,'''
+to = '''            base_url,
+            line: line.min(1),
+            muted: false,'''
+
+[[mutant]]
+name = "front host: a written script isn't handed on"
+file = "crates/dom_api/src/typed.rs"
+from = '''        self.0.run_classic_script(document, script);'''
+to = '''        let _ = (&self.0, document, script);'''
+
+[[mutant]]
+name = "front host: a written module's graph isn't handed on"
+file = "crates/dom_api/src/typed.rs"
+from = '''        self.0.start_module_graph(document, start);'''
+to = '''        let _ = (&self.0, document, start);'''
+
+# --- dom_js: the parser's construction
+
+[[mutant]]
+name = "engine: no throw counter around the parser's construction"
+file = "crates/dom_js/src/engine.rs"
+from = '''            cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), true);'''
+to = '''            cx.node_id(document.get(cx.gc));'''
+
+[[mutant]]
+name = "engine: the throw counter stays up after the parser's construction"
+file = "crates/dom_js/src/engine.rs"
+from = '''            cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), false);'''
+to = '''            cx.node_id(document.get(cx.gc));'''

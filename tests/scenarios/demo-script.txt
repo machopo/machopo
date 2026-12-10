@@ -31,6 +31,13 @@ wait-text #module-note "Imported from a data: URL by a module script, whose impo
 # <link rel=modulepreload> fetched the module the import()
 # button imports below, and fired load without running it.
 wait-text #preload-note "load fired: modulepreload fetched the module import() imports, which has run 0 times so far."
+# document.write(): a line a script wrote into the parser's input as the
+# parser stopped at it; the script it wrote ran before write() returned.
+wait-text #write-note "document.write() put this line here as the parser reached its script. A script it wrote ran before write() returned. Then write() returned."
+# document.open() and close(): a script opened an iframe's document, wrote
+# it and closed it; the frame was interactive as close() returned, and its
+# load came after.
+wait-text #open-note "document.open() emptied a frame's document, write() filled it with \"a line from its parent\" and close() ended it: its readyState went loading, interactive, complete, then its load fired."
 # performance.now(), and User Timing's mark and measure. Before anything
 # above it moves, so only its text can change. The
 # button counts its clicks in dataset, which writes data-clicks,

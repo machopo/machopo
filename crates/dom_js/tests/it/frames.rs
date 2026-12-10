@@ -814,6 +814,39 @@ fn a_childs_event_handlers_are_in_its_realm() {
     assert_eq!(log(&mut engine), "true / child");
 }
 
+/// A child frame's initial `about:blank` that `document.open()` opened is
+/// no initial `about:blank` any more: navigated to a document of its
+/// origin, it gets a new window (what was put on the one before gone).
+#[test]
+fn an_opened_initial_about_blank_does_not_keep_its_window() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));
+         var w = f.contentWindow;
+         w.marker = 'kept';
+         f.contentDocument.open();
+         f.contentDocument.write('<p>written</p>');
+         f.contentDocument.close();",
+    );
+    engine.take_frame_requests();
+    let frames = crate::child_frames(&mut engine);
+    let [f] = frames[..] else {
+        panic!("{frames:?}");
+    };
+    engine
+        .create_window(f, "https://example.test/a/b.html", Instant::now())
+        .expect("its frame");
+    run(
+        &mut engine,
+        "log.push(w === f.contentWindow, String(w.marker), w.document.URL);",
+    );
+    assert_eq!(
+        log(&mut engine),
+        "true / undefined / https://example.test/a/b.html"
+    );
+}
+
 /// HTML's `WindowProxy`: a frame's window stays the same object as it
 /// navigates, the window behind it the new document's (what was put on the
 /// one before gone), its own `window` the same one; a child frame's

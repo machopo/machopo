@@ -36,6 +36,29 @@ WPT 的 `custom-elements/parser/parser-constructs-custom-element-in-document-wri
 
 WebKit 的做法（tree builder 停下來、由外面的迴圈建）在 html5ever 上沒有現成的介面：它的 tree builder 只會自己停在 `</script>`，建元素是對 sink 的同步呼叫，要當場回傳 handle。但 sink 可以讓它停：tokenizer 每一步都從呼叫的一方給的 `BufferQueue` 讀，佇列空了 `feed` 就回傳；`BufferQueue` 的方法都是 `&self`（裡面是 `RefCell`），tokenizer 呼叫 sink 的期間不借著它、手上也沒有從佇列拿出來還沒處理的東西（2026-12-10 讀 html5ever 0.40.1 的 `tokenizer/mod.rs`：`run`、`step`、`get_char`、`pop_except_from`、`emit_current_tag`；還沒有跑過）。所以 sink 在處理一個 start tag 的途中把佇列裡還沒讀的收走，`feed` 就會在這個 token 處理完之後回傳，和停在 `</script>` 一樣回到呼叫的一方。這是從實作讀出來的行為，html5ever 的文件沒有把它寫成保證（Servo 沒有這樣用：它的 sink 直接呼叫 constructor），要有測試守著，升級 html5ever 時看它還成不成立。
 
+## 沒有 frame 的文件的 parser
+
+2026-12-10 讀的原始碼（Blink、WebKit、Gecko、Servo 的 `main`；elise 0.3.1；html5ever 0.40.1）。
+
+**其他實作：parser 由文件擁有**
+
+- Blink：`Document::ImplicitOpen` 建 parser，是 GC 物件；`Document::OpenForNavigation` 把同一個 parser 回傳給呼叫的一方（frame 那一側餵網路的 bytes）。
+- WebKit、Gecko：`Document` 的成員（`m_parser`、`mParser`）。Gecko 的 `Document::Open` 裡和 frame 有關的步驟都包在 `if (shell && IsCurrentActiveDocument())` 裡，沒有 frame 的文件走同一條路。WebKit 的 `explicitClose` 對沒有 frame 的文件直接把 `readyState` 設成 `complete`。
+- Servo：`Document` 的 `current_parser: MutNullableDom<ServoParser>`，`ServoParser` 是 DOM 物件、用 `Dom<Document>` 指回文件；`document.write` 沒有 parser 時跑 `Open`，`Open` 呼叫 `ServoParser::parse_html_script_input`，不管文件有沒有 frame。sink 的 `type Handle = Dom<Node>`（裸指標，不是 root）；`components/script_bindings/trace.rs` 的 `unsafe impl CustomTraceable for TreeBuilder<Handle, Sink>` 在 SpiderMonkey 標記 parser 時呼叫 html5ever 的 `trace_handles`。
+
+**machopo：parser 由 frame 的 loader 擁有**
+
+- 歷史：把文件的載入搬到 engine 那一側時（RFC 0115），要跨好幾次呼叫還活著的 parser 只有 frame 的文件有；沒有 frame 的文件都是一次 parse 完就丟掉 parser。
+- crate 的方向：`html` 依賴 `dom`，`dom` 的文件資料叫不出 `html::Parser`；parser 對 host 泛型（`Parser<dyn ScriptEngine>`），engine 的型別在 `dom_api`。
+- GC（主因）：sink 的 handle 是 root（`SinkHandle(Rc<RefCell<Persistent<Node>>>)`），第一個就是文件本身。elise 的物件的欄位只能是 `Member`、`External`、`LocalExternal` 和純資料，追蹤照型別的 layout 表，沒有使用者寫的 trace 函式；html5ever 把 handle 存在自己的 `Vec` 裡，只能是 root。文件擁有一個握著指向自己的 root 的 parser，就永遠不會被回收。
+
+**照 Servo 做為什麼不安全**
+
+- elise 的 scavenge 會把活著的物件複製出 nursery（`heap/young.rs`）；root 是 root table 的一格，GC 會改。html5ever 的 hook 是 `fn trace_handle(&self, node: &Handle)`，唯讀，寫不回新位置。Servo 的 `Dom<Node>` 指的是不會搬動的 Rust 物件。
+- hook 只涵蓋 tree builder 的欄位，不涵蓋它演算法中途放在區域變數裡的 handle。machopo 的 parser 一次 run 裡，sink 的操作都是讀（safepoint 只在 run 開頭，`html` 的 `lend`），所以 run 中途會 GC 的地方是執行 script 的地方：custom element 的 constructor，在 `create_element` 那次 sink 呼叫裡。`insert_element`（html5ever 的 `tree_builder/mod.rs`）在呼叫它之前先算好插入的位置（`appropriate_place_for_insertion`，handle 複製到區域變數 `node1`、`node2`），呼叫之後才用。這些 handle 通常也在開著的元素的 stack 上（hook 看得到），但沒有任何約定保證（foster parenting、template 的內容）。
+- html5ever 自己的註解：新增含 handle 的欄位要加進 `trace_handles`，否則破壞記憶體安全。
+- 沒有查的：Servo 怎麼保證 html5ever 演算法中途不 GC；elise 的 concurrent marking 配上這種 hook 的細節（照它 snapshot-at-the-beginning 的註解推測，在開始標記的 safepoint 掃一次就夠）。
+
 ## machopo 現在的結構（2026-12-10）
 
 - `crates/html/src/parser.rs`：`Parser` 擁有 html5ever 的 tokenizer 和網路輸入的 `BufferQueue`；`resume(host)` 把 engine 借給 sink，跑到輸入用完或下一個 `</script>`；sink 的 `with` 先找 host，沒有就用 `scoped_tls` 借來的 DOM。

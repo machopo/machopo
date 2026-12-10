@@ -11,7 +11,10 @@
 //! (`run_deferred_scripts`). The engine keeps one with each frame's
 //! document, and lends itself to the parser for each run: the parser
 //! takes its host by value, as its sink holds it across the tree
-//! builder's calls.
+//! builder's calls. What script writes into the parser's input
+//! (`document.write()`) is `dynamic_markup`'s.
+
+mod dynamic_markup;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -21,6 +24,9 @@ use html::parser::{Parser, ParserState};
 
 use crate::encoding::DocumentDecoder;
 use crate::{ClassicScript, FrameId, Prepared, ScriptEngine};
+
+pub use dynamic_markup::OpenUnused;
+pub(crate) use dynamic_markup::{close, open, write, writeln};
 
 /// A frame's document's loading: its decoder, its markup's filter, what
 /// its parser hasn't been given yet, its parser, and its text so far; the
@@ -45,6 +51,24 @@ pub struct DocumentLoader {
     /// that will execute when the document has finished parsing".
     blocking: Option<ParserScript>,
     deferred: VecDeque<ParserScript>,
+    /// HTML's "script nesting level" of the parser: how many of its
+    /// scripts are running, one inside another's `document.write()`.
+    /// Above 0, with the parser there, its insertion point is defined:
+    /// what a script writes goes into its input.
+    script_nesting: u32,
+    /// HTML's "script-created parser": `document.open()` made the parser
+    /// (Blink's `ScriptableDocumentParser::WasCreatedByScript`). Its input
+    /// is what script writes alone, its insertion point is defined while
+    /// it is there, and `document.close()` ends it, not the body (what
+    /// still comes of one is dropped).
+    script_created: bool,
+    /// `document.close()` ended the parser and made the document
+    /// interactive in the call: the rest of HTML's "the end" is the task
+    /// it posted (`parse_task`).
+    end_pending: bool,
+    /// How many times `document.open()` made it a new parser: a run of
+    /// the parser that let script run sees it isn't the same one.
+    generation: u32,
     /// The document's source so far (DevTools' `Page.getResourceContent`).
     text: String,
     /// How many times its parser let other work run, and the task it posted
@@ -160,12 +184,75 @@ impl DocumentLoader {
             body_parsed: false,
             blocking: None,
             deferred: VecDeque::new(),
+            script_nesting: 0,
+            script_created: false,
+            end_pending: false,
+            generation: 0,
             text: String::new(),
             yields: 0,
             parse_task: None,
             told_title: None,
             title_version: 0,
         }
+    }
+
+    /// The loading of `document` (a frame's that had none: an initial
+    /// `about:blank`) as `document.open()` starts it, with the `parser` it
+    /// made: no body comes.
+    #[must_use]
+    fn opened(document: &NodeRoot, parser: Parser<dyn ScriptEngine>) -> Self {
+        Self {
+            document: document.clone(),
+            decoder: DocumentDecoder::new("text/html", Some("utf-8"), &[], false, None),
+            markup: MarkupFilter::new("text/html"),
+            input: ParserInput::default(),
+            parser: Some(parser),
+            ended: false,
+            aborted: false,
+            wasm: false,
+            body_parsed: false,
+            blocking: None,
+            deferred: VecDeque::new(),
+            script_nesting: 0,
+            script_created: true,
+            end_pending: false,
+            generation: 0,
+            text: String::new(),
+            yields: 0,
+            parse_task: None,
+            told_title: None,
+            title_version: 0,
+        }
+    }
+
+    /// `document.open()`: `parser`, a new one of script's, takes the
+    /// place of the one it had, with none of its input, its scripts or its
+    /// end (HTML's "document open steps"; Blink's `Document::ImplicitOpen`
+    /// detaches the old parser). What it decoded its text as stays the
+    /// document's. A task it posted to parse on in finds nothing to do.
+    /// The scripts the old parser waited for and was to run after it,
+    /// which never run now: their pending scripts are the caller's to let
+    /// go (`release_scripts`).
+    fn reopen(&mut self, parser: Parser<dyn ScriptEngine>) -> Vec<ParserScript> {
+        let scripts = self
+            .blocking
+            .take()
+            .into_iter()
+            .chain(self.deferred.drain(..))
+            .collect();
+        self.input = ParserInput::default();
+        self.parser = Some(parser);
+        self.ended = false;
+        self.aborted = false;
+        self.body_parsed = false;
+        self.script_nesting = 0;
+        self.script_created = true;
+        self.end_pending = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.text.clear();
+        self.yields = 0;
+        self.parse_task = None;
+        scripts
     }
 
     /// The same, whose scripts are wasm components (a wasm document's).
@@ -183,6 +270,10 @@ impl DocumentLoader {
     /// The body's next `bytes` (`last`: the end of it), decoded and kept:
     /// its markup at the end of the parser's input.
     pub fn body_data(&mut self, bytes: &[u8], last: bool) {
+        // A parser of script's reads what script writes alone.
+        if self.script_created {
+            return;
+        }
         let text = self.decoder.decode(bytes, last);
         let markup = self.markup.push(&text, last);
         self.text.push_str(&text);
@@ -194,6 +285,10 @@ impl DocumentLoader {
     /// the parser finishes once it parsed what came, then the document is
     /// parsed or its parser aborted (HTML's "abort a parser").
     pub fn body_ended(&mut self, aborted: bool) {
+        // `document.close()` ends a parser of script's.
+        if self.script_created {
+            return;
+        }
         self.ended = true;
         self.aborted = aborted;
     }
@@ -228,6 +323,16 @@ pub fn parse(
         return (ParseOutcome::Stopped, engine);
     };
     loader.parse_task = None;
+    // `document.close()` ended the parser in its call: the rest of the
+    // end, in this task.
+    if std::mem::take(&mut loader.end_pending) {
+        if let Some(root) = engine.local_root_of(frame) {
+            engine.local_root_send_sheet_fetches(root);
+        }
+        run_deferred_scripts(engine.as_mut(), frame);
+        return (ParseOutcome::Parsed, engine);
+    }
+    let generation = loader.generation;
     let mut budget = (run.budget)(loader.yields);
     // Whether the run gave the parser a slice: it lets other work go only
     // after (Blink's, after a token).
@@ -252,7 +357,15 @@ pub fn parse(
             else {
                 return (ParseOutcome::Stopped, engine);
             };
+            // The parser's script nesting level is one while it runs: what
+            // it writes goes into the parser's input.
+            if let Some(loader) = engine.document_loader(frame) {
+                loader.script_nesting = loader.script_nesting.saturating_add(1);
+            }
             execute(engine.as_mut(), frame, &document, script);
+            if let Some(loader) = engine.document_loader(frame) {
+                loader.script_nesting = loader.script_nesting.saturating_sub(1);
+            }
             // Having run a script in the body, it is to let other work go
             // soon (Blink's `kHaveTokensAfterScript`).
             if body_parsed(engine.as_mut(), frame) {
@@ -270,6 +383,11 @@ pub fn parse(
         let Some(loader) = engine.document_loader(frame) else {
             return (ParseOutcome::Stopped, engine);
         };
+        // A microtask before a custom element's constructor opened the
+        // document: the parser that ran is no longer its parser.
+        if loader.generation != generation {
+            return (ParseOutcome::Stopped, engine);
+        }
         loader.parser = Some(parser);
         match state {
             ParserState::NeedsInput => {
@@ -326,6 +444,14 @@ pub fn parse(
                 // the parser inserted before the script is prepared
                 // (Blink's `HTMLParserScriptRunner::ProcessScriptElement`).
                 engine.perform_microtask_checkpoint();
+                // A microtask opened the document: the script is no
+                // longer in it, and its parser is another.
+                if engine
+                    .document_loader(frame)
+                    .is_none_or(|loader| loader.generation != generation)
+                {
+                    return (ParseOutcome::Stopped, engine);
+                }
                 let line = u32::try_from(line).unwrap_or(u32::MAX);
                 stopped_at_script(engine.as_mut(), frame, &document, element, line);
             }
@@ -571,21 +697,68 @@ fn note_load_failed(dom: &mut Dom, document: dom::NodeId, url: String) {
     });
 }
 
+/// Who prepares a script the parser stopped at (`stopped_at_script`):
+/// the engine, in a run of the parser (`parse`), or the script host of a
+/// `document.write()` call, which fed the parser itself
+/// (`dynamic_markup`). What the preparing needs of either.
+trait ParserScripts {
+    /// `f` on `frame`'s document's loader, if it has one.
+    fn with_loader<R>(
+        &mut self,
+        frame: FrameId,
+        f: impl FnOnce(&mut DocumentLoader) -> R,
+    ) -> Option<R>;
+
+    /// An operation of the DOM's.
+    fn mutate_dom<R>(&mut self, f: impl for<'gc> FnOnce(&dom::Cx<'_, 'gc>) -> R) -> R;
+
+    /// The scripts queued to fetch sent through `frame`'s local root's
+    /// load sink.
+    fn send_script_fetches(&mut self, frame: FrameId);
+
+    /// `ScriptEngine::start_module_graph`.
+    fn start_module_graph(&mut self, document: &NodeRoot, start: crate::ModuleStart);
+}
+
+impl ParserScripts for dyn ScriptEngine + '_ {
+    fn with_loader<R>(
+        &mut self,
+        frame: FrameId,
+        f: impl FnOnce(&mut DocumentLoader) -> R,
+    ) -> Option<R> {
+        self.document_loader(frame).map(f)
+    }
+
+    fn mutate_dom<R>(&mut self, f: impl for<'gc> FnOnce(&dom::Cx<'_, 'gc>) -> R) -> R {
+        self.dom_mut().mutate(f)
+    }
+
+    fn send_script_fetches(&mut self, frame: FrameId) {
+        if let Some(root) = self.local_root_of(frame) {
+            self.local_root_send_script_fetches(root);
+        }
+    }
+
+    fn start_module_graph(&mut self, document: &NodeRoot, start: crate::ModuleStart) {
+        ScriptEngine::start_module_graph(self, document, start);
+    }
+}
+
 /// The parser stopped at the end tag of `element`, which starts on `line`:
 /// HTML's "prepare the script element" for it, in the document the parser
 /// is for (one script moved to another meanwhile doesn't run); the parser
-/// waits for it, or it runs after parsing, or it waits for no parser.
-fn stopped_at_script(
-    engine: &mut dyn ScriptEngine,
+/// waits for it (the loader's `blocking`, an inline one too: whoever
+/// stopped the parser runs it), or it runs after parsing, or it waits for
+/// no parser.
+fn stopped_at_script<P: ParserScripts + ?Sized>(
+    by: &mut P,
     frame: FrameId,
     document: &NodeRoot,
     element: NodeRoot,
     line: u32,
 ) {
-    let wasm = engine
-        .document_loader(frame)
-        .is_some_and(|loader| loader.wasm);
-    let prepared = engine.dom_mut().mutate(|cx| {
+    let wasm = by.with_loader(frame, |loader| loader.wasm).unwrap_or(false);
+    let prepared = by.mutate_dom(|cx| {
         let script = element.get(cx.gc);
         if cx.node_id(cx.document_of(script)) != cx.node_id(document.get(cx.gc)) {
             return Prepared::Nothing;
@@ -611,13 +784,10 @@ fn stopped_at_script(
         element: element.clone(),
         kind,
     };
-    let root = engine.local_root_of(frame);
     let script = match prepared {
         Prepared::Nothing => return,
         Prepared::Queued => {
-            if let Some(root) = root {
-                engine.local_root_send_script_fetches(root);
-            }
+            by.send_script_fetches(frame);
             return;
         }
         Prepared::Inline { source, base_url } => {
@@ -627,30 +797,21 @@ fn stopped_at_script(
                 line,
                 base_url,
             };
-            if let Some(loader) = engine.document_loader(frame) {
-                loader.blocking = Some(blocking);
-            }
+            by.with_loader(frame, |loader| loader.blocking = Some(blocking));
             return;
         }
         Prepared::Blocking(_) => {
-            if let Some(root) = root {
-                engine.local_root_send_script_fetches(root);
-            }
-            if let Some(loader) = engine.document_loader(frame) {
-                loader.blocking = Some(pending(PendingKind::Classic));
-            }
+            by.send_script_fetches(frame);
+            let blocking = pending(PendingKind::Classic);
+            by.with_loader(frame, |loader| loader.blocking = Some(blocking));
             return;
         }
         Prepared::Defer(_) => {
-            if let Some(root) = root {
-                engine.local_root_send_script_fetches(root);
-            }
+            by.send_script_fetches(frame);
             pending(PendingKind::Classic)
         }
         Prepared::Wasm(_) => {
-            if let Some(root) = root {
-                engine.local_root_send_script_fetches(root);
-            }
+            by.send_script_fetches(frame);
             pending(PendingKind::Wasm)
         }
         Prepared::Module(mut start) => {
@@ -658,16 +819,14 @@ fn stopped_at_script(
                 *at = line;
             }
             let deferred = start.deferred;
-            engine.start_module_graph(document, start);
+            by.start_module_graph(document, start);
             if !deferred {
                 return;
             }
             pending(PendingKind::Module)
         }
     };
-    if let Some(loader) = engine.document_loader(frame) {
-        loader.deferred.push_back(script);
-    }
+    by.with_loader(frame, |loader| loader.deferred.push_back(script));
 }
 
 /// Whether the parser's script `element` (`inline`, or whose pending
@@ -893,6 +1052,14 @@ pub fn run_deferred_scripts(engine: &mut dyn ScriptEngine, frame: FrameId) -> bo
     if !run_deferred(engine, frame) {
         return false;
     }
+    // One of them opened the document: its end comes again, once closed.
+    if engine
+        .dom_mut()
+        .read(|cx| cx.load_progress(document.get(cx.gc)))
+        != dom::LoadProgress::Deferring
+    {
+        return false;
+    }
     content_loaded(engine, frame, &document);
     true
 }
@@ -1020,13 +1187,17 @@ pub fn abort_scripts(engine: &mut dyn ScriptEngine, frame: FrameId) {
         .into_iter()
         .chain(loader.deferred.drain(..))
         .collect();
-    engine.dom_mut().mutate(|cx| {
-        for script in &scripts {
-            if let ParserScript::Pending { element, .. } = script {
-                cx.take_ready_script(element.get(cx.gc));
-            }
+    engine.dom_mut().mutate(|cx| release_scripts(cx, &scripts));
+}
+
+/// The pending scripts of `scripts`, a parser's that never run now, let
+/// go: their document's load no longer waits for them.
+fn release_scripts(cx: &dom::Cx<'_, '_>, scripts: &[ParserScript]) {
+    for script in scripts {
+        if let ParserScript::Pending { element, .. } = script {
+            cx.take_ready_script(element.get(cx.gc));
         }
-    });
+    }
 }
 
 /// A document's text as the HTML parser reads it, a piece at a time as

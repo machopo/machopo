@@ -434,7 +434,13 @@ impl dom_api::ParserHost for V8Engine {
         let context = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         let mut scope = state::scope(scope)?;
-        scope.state_mut().0.dom.mutate(|cx| cx.enter_ce_reactions());
+        // HTML's "create an element for a token": the constructor, and the
+        // reactions of what it and the attributes enqueue, leave the
+        // parser's input alone (`document.write()` throws meanwhile).
+        scope.state_mut().0.dom.mutate(|cx| {
+            cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), true);
+            cx.enter_ce_reactions();
+        });
         let made = crate::listeners::run_constructor(&mut scope, |scope| {
             crate::front::construct_custom_element(scope, &definition, document)
         });
@@ -456,6 +462,9 @@ impl dom_api::ParserHost for V8Engine {
         if left {
             dom_api::invoke_left_ce_reactions(&mut Host { scope: &mut scope });
         }
+        scope.state_mut().0.dom.mutate(|cx| {
+            cx.change_throw_on_dynamic_markup_insertion(document.get(cx.gc), false);
+        });
         state::report(&mut scope);
         element
     }

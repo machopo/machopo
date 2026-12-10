@@ -285,6 +285,39 @@
             onload="document.getElementById('preload-note').textContent =
               'load fired: modulepreload fetched the module import() imports, which has run ' +
               (globalThis.moduleRuns || 0) + ' times so far.'">
+      <!-- document.write(): the line below goes into the parser's input as the
+           parser stops at this script; the script it writes runs before write()
+           returns. -->
+      <script>
+        document.write('<p id="write-note">document.write() put this line here as the parser ' +
+          'reached its script.</p><script>document.getElementById("write-note").append(' +
+          '" A script it wrote ran before write() returned.")<\/script>');
+        document.getElementById("write-note").append(" Then write() returned.");
+      </script>
+      <!-- document.open() and close(): a script makes an iframe, opens its
+           document (which empties it), writes it and closes it; the frame's
+           readiness goes loading, interactive as close() returns, then complete
+           and its load in a task after. The iframe is removed once it loaded. -->
+      <p id="open-note">document.open(): waiting for the frame it wrote to load.</p>
+      <script>
+        (() => {
+          const frame = document.body.appendChild(document.createElement("iframe"));
+          frame.style.display = "none";
+          const doc = frame.contentDocument;
+          doc.open();
+          const states = [doc.readyState];
+          doc.addEventListener("readystatechange", () => states.push(doc.readyState));
+          frame.contentWindow.addEventListener("load", () => {
+            document.getElementById("open-note").textContent =
+              "document.open() emptied a frame's document, write() filled it with \"" +
+              doc.body.textContent + "\" and close() ended it: its readyState went " +
+              states.join(", ") + ", then its load fired.";
+            frame.remove();
+          });
+          doc.write("<p>a line from its parent</p>");
+          doc.close();
+        })();
+      </script>
       <p><span id="stall" class="button" onclick="stall()">Busy for 3 seconds</span>
          <span id="stall-note">Script then keeps the page busy: scroll meanwhile, and the
          page still moves, while the clock and the blue square wait.</span></p>

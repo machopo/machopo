@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dom::{Dom, NodeRoot, QualName, QuirksMode};
-use html::parser::{Parser, ParserState, SinkHandle};
+use html::parser::{Parser, ParserState, SinkHandle, Written};
 
 /// A DOM for the tests, shared by their closures.
 pub fn dom() -> Rc<RefCell<Dom>> {
@@ -126,6 +126,33 @@ impl DocumentParser {
         let (state, host) = parser.resume(self.host.take().expect("the engine"));
         self.host = Some(host);
         state
+    }
+
+    /// `Parser::write`, the parser waiting: the engine's DOM lent alone.
+    pub fn write(&mut self, written: &Written) -> ParserState {
+        let dom = &mut self.host.as_mut().expect("the engine").dom;
+        self.parser
+            .as_mut()
+            .expect("not finished")
+            .write(dom, written)
+    }
+
+    pub fn write_later(&mut self, written: Written) {
+        self.parser
+            .as_mut()
+            .expect("not finished")
+            .write_later(written);
+    }
+
+    /// What the engine was asked to construct and run, so far.
+    pub fn constructed(&mut self) -> Vec<String> {
+        self.host.as_mut().expect("the engine").constructed.clone()
+    }
+
+    /// `Parser::close`: the end of the input, the engine's DOM lent alone.
+    pub fn close(&mut self) {
+        let parser = self.parser.take().expect("not finished");
+        parser.close(&mut self.host.as_mut().expect("the engine").dom);
     }
 
     pub fn finish(&mut self) {

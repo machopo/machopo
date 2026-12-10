@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod document_write;
 mod fast_path;
 mod harness;
 mod parse;

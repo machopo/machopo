@@ -196,6 +196,14 @@ impl<'gc> Cx<'_, 'gc> {
         taken
     }
 
+    /// Every element queue left and not taken yet, the first left first:
+    /// a run of the parser that had no engine to invoke them (what
+    /// `document.write()` wrote) left one for each insertion that
+    /// enqueued a reaction.
+    pub fn take_left_element_queues(&self) -> Vec<Persistent<HeapVector<Node>>> {
+        self.changes.reactions.left.take()
+    }
+
     /// `definition`'s constructor is to run (an upgrade, a synchronous
     /// creation): `HTMLElement`'s constructor finds it first
     /// (`active_constructor`) until `pop_active_constructor`.

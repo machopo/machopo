@@ -692,6 +692,30 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding a worker's global imports its scripts")
     }
 
+    /// `ScriptHost::run_classic_script`, for the scripts `document.write()`
+    /// wrote.
+    fn run_classic_script(&mut self, document: &dom::NodeRoot, script: &crate::ClassicScript<'_>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (document, script);
+        unreachable!("a front end binding `document.write` runs the scripts written")
+    }
+
+    /// `ScriptHost::start_module_graph`, for a module script
+    /// `document.write()` wrote.
+    fn start_module_graph(&mut self, document: &dom::NodeRoot, start: crate::ModuleStart) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (document, start);
+        unreachable!("a front end binding `document.write` fetches the modules written")
+    }
+
+    /// `ScriptHost::send_sheet_fetches`, for the `<link>`s
+    /// `document.write()` wrote.
+    fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = document;
+        unreachable!("a front end binding `document.write` asks for the sheets written")
+    }
+
     /// Performs a synchronous `XMLHttpRequest` load in the current window or
     /// worker realm.
     fn fetch_xhr_sync(
@@ -2541,6 +2565,16 @@ pub trait ScriptHost {
         let _ = (document, start);
     }
 
+    /// The sheets of the `<link>`s of `document`'s local root's frames not
+    /// asked for yet, asked for now (`ScriptEngine`'s
+    /// `local_root_send_sheet_fetches`, as a parser's run does before each
+    /// script it stops at): `document.write()` does before each script
+    /// written, so that a sheet written before it may block it. Nothing by
+    /// default.
+    fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
+        let _ = document;
+    }
+
     /// HTML's processing of `link`, a connected `<link rel=modulepreload>`:
     /// its module fetched into its realm's module map, its `load` or
     /// `error` after. Nothing by default.
@@ -3163,6 +3197,18 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         self.0.mutate(|cx, _| f(cx))
     }
 
+    fn run_classic_script(&mut self, document: &dom::NodeRoot, script: &crate::ClassicScript<'_>) {
+        self.0.run_classic_script(document, script);
+    }
+
+    fn start_module_graph(&mut self, document: &dom::NodeRoot, start: crate::ModuleStart) {
+        self.0.start_module_graph(document, start);
+    }
+
+    fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
+        self.0.send_sheet_fetches(document);
+    }
+
     fn call_listener(&mut self, event: &Persistent<dom::Event>, index: usize) {
         self.0.call_listener(event, index);
     }
@@ -3365,6 +3411,12 @@ impl<'gc, T> Unroot<'gc, T> for T {
 impl<'gc> Unroot<'gc, Option<NodeRef<'gc>>> for Option<NodeRoot> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<NodeRef<'gc>> {
         self.map(|node| node.get(cx.gc))
+    }
+}
+
+impl<'gc> Unroot<'gc, NodeRef<'gc>> for NodeRoot {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> NodeRef<'gc> {
+        self.get(cx.gc)
     }
 }
 

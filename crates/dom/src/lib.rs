@@ -272,8 +272,8 @@ pub use user_action::{
 };
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use window::{
-    AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, NativeAction,
-    NativeTimer, Timer, TimerState, Window,
+    AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, MAX_WRITE_DEPTH,
+    NativeAction, NativeTimer, Timer, TimerState, Window,
 };
 pub use worker::WorkerObjectData;
 pub use worker_global::{GlobalRef, GlobalRoot, WorkerGlobalScope, WorkerKind};
@@ -698,6 +698,16 @@ pub struct DocumentData {
     /// (`window`'s `unloading`), while which it makes no child frame and
     /// navigates nowhere.
     pub(crate) unload_counter: Cell<u32>,
+    /// HTML's throw-on-dynamic-markup-insertion counter: above 0 while
+    /// its parser constructs a custom element, or runs what upgrades one
+    /// it was written (`window`'s `throws_on_dynamic_markup_insertion`).
+    pub(crate) throw_on_dynamic_markup_insertion: Cell<u32>,
+    /// How deep its `document.write()` calls are nested, one writing a
+    /// script that writes, and whether they went too deep (Blink's
+    /// `write_recursion_depth_` and `write_recursion_is_too_deep_`;
+    /// `window`'s `enter_document_write`).
+    pub(crate) write_depth: Cell<u32>,
+    pub(crate) write_too_deep: Cell<bool>,
     /// The `javascript:` URLs navigated to in it, to run in its task
     /// (`window`'s `queue_javascript_url`), and whether that is queued
     /// (Blink's `pending_javascript_urls_`, `javascript_url_task_handle_`).

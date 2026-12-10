@@ -358,3 +358,53 @@ fn a_moved_scripts_turn_is_its_first_documents() {
         assert!(!cx.load_event_delayed(document.get(cx.gc)));
     });
 }
+
+/// `document.write()`'s nesting: a call may write down to
+/// `MAX_WRITE_DEPTH` deep; one deeper may not, nor any until the
+/// outermost returned, the next outermost free again. Each document its
+/// own.
+#[test]
+fn document_writes_nest_only_so_deep() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        let other = cx.create_document(true);
+        for depth in 1..=dom::MAX_WRITE_DEPTH {
+            assert!(cx.enter_document_write(document), "depth {depth}");
+        }
+        assert!(!cx.enter_document_write(document), "one too deep");
+        assert!(cx.enter_document_write(other), "another document's");
+        cx.leave_document_write(other);
+        cx.leave_document_write(document);
+        // Back within the limit, but the calls are still unwinding.
+        cx.leave_document_write(document);
+        assert!(!cx.enter_document_write(document), "still unwinding");
+        for _ in 1..=dom::MAX_WRITE_DEPTH {
+            cx.leave_document_write(document);
+        }
+        assert!(cx.enter_document_write(document), "the outermost returned");
+        cx.leave_document_write(document);
+        // One fewer than entered is no underflow.
+        cx.leave_document_write(document);
+        assert!(cx.enter_document_write(document));
+    });
+}
+
+/// HTML's throw-on-dynamic-markup-insertion counter: above 0 until left
+/// as often as entered.
+#[test]
+fn dynamic_markup_insertion_throws_while_the_counter_is_up() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        assert!(!cx.throws_on_dynamic_markup_insertion(document));
+        cx.change_throw_on_dynamic_markup_insertion(document, true);
+        cx.change_throw_on_dynamic_markup_insertion(document, true);
+        cx.change_throw_on_dynamic_markup_insertion(document, false);
+        assert!(cx.throws_on_dynamic_markup_insertion(document));
+        cx.change_throw_on_dynamic_markup_insertion(document, false);
+        assert!(!cx.throws_on_dynamic_markup_insertion(document));
+        cx.change_throw_on_dynamic_markup_insertion(document, false);
+        assert!(!cx.throws_on_dynamic_markup_insertion(document));
+    });
+}

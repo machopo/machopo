@@ -2654,6 +2654,39 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         self.info
             .with_scope(|mut scope, _| crate::state::update_elements(&mut scope));
     }
+
+    fn run_classic_script(
+        &mut self,
+        document: &dom::NodeRoot,
+        script: &dom_api::ClassicScript<'_>,
+    ) {
+        self.info.with_scope(|mut scope, _| {
+            dom_api::ScriptHost::run_classic_script(
+                &mut crate::listeners::Host { scope: &mut scope },
+                document,
+                script,
+            );
+        });
+    }
+
+    fn start_module_graph(&mut self, document: &dom::NodeRoot, start: dom_api::ModuleStart) {
+        self.info.with_scope(|mut scope, _| {
+            dom_api::ScriptHost::start_module_graph(
+                &mut crate::listeners::Host { scope: &mut scope },
+                document,
+                start,
+            );
+        });
+    }
+
+    fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
+        self.info.with_scope(|mut scope, _| {
+            dom_api::ScriptHost::send_sheet_fetches(
+                &mut crate::listeners::Host { scope: &mut scope },
+                document,
+            );
+        });
+    }
 }
 
 impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {

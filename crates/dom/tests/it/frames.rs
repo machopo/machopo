@@ -658,6 +658,80 @@ fn a_documents_url_does_not_change_to_another_origins() {
     });
 }
 
+/// `open_document`, HTML's "document open steps" as far as the document's
+/// own state goes: loading again with none of its end done, no initial
+/// `about:blank`, in no-quirks mode.
+#[test]
+fn an_opened_document_is_loading_again() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.document_of(page(cx));
+        cx.set_initial_about_blank(document);
+        cx.set_quirks_mode(document, dom::QuirksMode::Quirks);
+        cx.set_ready_state(document, dom::DocumentReadyState::Complete);
+        cx.set_content_loaded(document);
+        cx.queue_window_load(document);
+        assert!(cx.window_load_queued(document));
+        cx.set_load_ended(document);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::Loaded);
+        cx.open_document(document);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::Loading);
+        assert_eq!(cx.ready_state(document), dom::DocumentReadyState::Loading);
+        assert!(!cx.window_load_queued(document));
+        assert!(!cx.is_initial_about_blank(document));
+        assert_eq!(cx.quirks_mode(document), dom::QuirksMode::NoQuirks);
+        // Its end comes again, a step at a time.
+        cx.set_ready_state(document, dom::DocumentReadyState::Interactive);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::Deferring);
+        cx.set_content_loaded(document);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::Parsed);
+        cx.queue_window_load(document);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::LoadQueued);
+        cx.set_load_ended(document);
+        assert_eq!(cx.load_progress(document), dom::LoadProgress::Loaded);
+    });
+}
+
+/// A child frame's initial `about:blank` opened keeps the loader its
+/// subresources went through, its creator's, though it is no initial
+/// `about:blank` any more; a document with a loader of its own keeps
+/// that; one with none has none.
+#[test]
+fn an_opened_initial_about_blank_keeps_its_creators_loader() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let parent = cx.document_of(body);
+        let theirs = dom::DocumentLoader {
+            loader: 7,
+            navigation: Some(3),
+        };
+        cx.set_document_loader(parent, theirs);
+        let iframe = cx.create_element(parent, QualName::html("iframe"));
+        cx.append_child(body, iframe).unwrap();
+        let child = cx.create_document(true);
+        cx.create_window(child);
+        set_content_document(cx, iframe, child);
+        cx.set_initial_about_blank(child);
+        let inherited = Some(dom::DocumentLoader {
+            loader: 7,
+            navigation: None,
+        });
+        assert_eq!(cx.document_loader(child), inherited);
+        cx.open_document(child);
+        assert!(!cx.is_initial_about_blank(child));
+        assert_eq!(cx.document_loader(child), inherited);
+
+        cx.open_document(parent);
+        assert_eq!(cx.document_loader(parent), Some(theirs));
+
+        let alone = cx.create_document(true);
+        cx.create_window(alone);
+        cx.open_document(alone);
+        assert_eq!(cx.document_loader(alone), None);
+    });
+}
+
 /// `document` is `iframe`'s content document now: its frame's (made if
 /// it has none).
 fn set_content_document<'gc>(

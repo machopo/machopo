@@ -319,8 +319,11 @@ fn a_guest_gets_the_plain_members() {
                 // sheet list, collections, a sequence of nodes, the variadic
                 // `(Node or DOMString)...` (`ParentNode`'s and
                 // `ChildNode`'s), a range, the selection and the traversals
-                // (no node's, and the filters are callbacks).
+                // (no node's, and the filters are callbacks), and the
+                // variadic `DOMString...` (`write`'s and `writeln`'s).
                 "Document" => &[
+                    "write",
+                    "writeln",
                     "constructor",
                     "parseHTMLUnsafe",
                     "styleSheets",

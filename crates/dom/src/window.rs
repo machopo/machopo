@@ -1273,6 +1273,90 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// Whether `document.write()`, `open()` and `close()` throw in
+    /// `document` now (HTML's throw-on-dynamic-markup-insertion counter
+    /// above 0): its parser is constructing a custom element, whose
+    /// constructor and reactions must leave the parser's input alone
+    /// (Blink's `ThrowOnDynamicMarkupInsertionCountIncrementer`).
+    pub fn throws_on_dynamic_markup_insertion(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.throw_on_dynamic_markup_insertion.get() > 0)
+    }
+
+    /// `document`'s throw-on-dynamic-markup-insertion counter one more
+    /// (`throws_on_dynamic_markup_insertion`), or one fewer.
+    pub fn change_throw_on_dynamic_markup_insertion(&self, document: NodeRef<'gc>, entering: bool) {
+        let data = self.ensure_document_data(document);
+        let count = data.throw_on_dynamic_markup_insertion.get();
+        data.throw_on_dynamic_markup_insertion.set(if entering {
+            count
+                .checked_add(1)
+                .expect("fewer than 2^32 constructions nested")
+        } else {
+            count.saturating_sub(1)
+        });
+    }
+
+    /// HTML's "document open steps" as far as `document`'s own state goes
+    /// (Blink's `Document::open` and `ImplicitOpen`): its readiness is
+    /// loading again, with none of "the end" done (its `DOMContentLoaded`,
+    /// its window's `load` queued or fired, its load ended: all to come
+    /// once more, after `document.close()`); it is no initial `about:blank`
+    /// any more (its subresources go through the loader they did), and in
+    /// no-quirks mode till its new parser says otherwise. A `load` task
+    /// queued before is dropped as it comes (`window_load_queued`).
+    pub fn open_document(&self, document: NodeRef<'gc>) {
+        // A child frame's initial `about:blank` is found its creator's
+        // loader by being one (`document_loader`): its subresources go
+        // through that one still, so it is the document's own from now.
+        let loader = self.document_loader(document);
+        let data = self.ensure_document_data(document);
+        if data.loader.get().is_none() {
+            data.loader.set(loader.map(|found| found.loader));
+        }
+        data.ready_state
+            .set(ready_state_bits(DocumentReadyState::Loading));
+        data.content_loaded.set(false);
+        data.load_queued.set(false);
+        data.load_ended.set(false);
+        data.initial_about_blank.set(false);
+        self.set_quirks_mode(document, crate::QuirksMode::NoQuirks);
+    }
+
+    /// Whether `document`'s window's `load` task is queued, or ran with
+    /// its load yet to end (`queue_window_load`): not once the document
+    /// was opened since (`open_document`), whose task does nothing.
+    pub fn window_load_queued(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.load_queued.get())
+    }
+
+    /// A `document.write()` call into `document`'s parser begins, one
+    /// deeper than those it is nested in (a written script that writes):
+    /// whether it may write. Past `MAX_WRITE_DEPTH` it may not, nor may
+    /// any after it until the outermost returned (Blink's
+    /// `Document::write`: `write_recursion_is_too_deep_` stays set as the
+    /// calls unwind). `leave_document_write` as it ends, either way.
+    pub fn enter_document_write(&self, document: NodeRef<'gc>) -> bool {
+        let data = self.ensure_document_data(document);
+        let depth = data.write_depth.get().saturating_add(1);
+        data.write_depth.set(depth);
+        if depth == 1 {
+            data.write_too_deep.set(false);
+        } else if depth > MAX_WRITE_DEPTH {
+            data.write_too_deep.set(true);
+        }
+        !data.write_too_deep.get()
+    }
+
+    /// The `document.write()` call last entered (`enter_document_write`)
+    /// ended.
+    pub fn leave_document_write(&self, document: NodeRef<'gc>) {
+        let data = self.ensure_document_data(document);
+        data.write_depth
+            .set(data.write_depth.get().saturating_sub(1));
+    }
+
     /// `document`'s readiness: complete if it has no data (none was set).
     pub fn ready_state(&self, document: NodeRef<'gc>) -> DocumentReadyState {
         match self
@@ -1864,6 +1948,10 @@ fn clamp_timeout(timeout: f64, running: u8) -> f64 {
     }
 }
 
+/// How deep `document.write()` calls nest before they write nothing
+/// (Blink's and WebKit's `kCMaxWriteRecursionDepth`; Gecko's is 20).
+pub const MAX_WRITE_DEPTH: u32 = 21;
+
 /// A document's data with nothing in it yet.
 pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
     DocumentDataInit {
@@ -1901,6 +1989,9 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         frame_navigating: Cell::new(false),
         owner_load: Cell::new(0),
         unload_counter: Cell::new(0),
+        throw_on_dynamic_markup_insertion: Cell::new(0),
+        write_depth: Cell::new(0),
+        write_too_deep: Cell::new(false),
         javascript_urls: elise::External::new(Cell::new(Vec::new())),
         javascript_url_task: Cell::new(false),
         responsive_images: None,

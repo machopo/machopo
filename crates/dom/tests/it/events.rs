@@ -613,3 +613,94 @@ fn wheel_listeners_are_counted_and_block() {
         assert!(cx.document_blocks_wheel(document));
     });
 }
+
+/// HTML's "erase all event listeners and handlers" for a document as it
+/// is opened: those of each shadow-including inclusive descendant, each
+/// marked removed, and its window's; not those of another document's
+/// nodes, nor of a window whose document is another.
+#[test]
+fn a_documents_listeners_and_handlers_are_erased() {
+    use dom::{Cx, NodeRef, TargetRef};
+    use dom::{ListenerFlags, QualName, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
+    /// A new `<div>`, the last child of `parent`.
+    fn child<'gc>(cx: &Cx<'_, 'gc>, parent: NodeRef<'gc>) -> NodeRef<'gc> {
+        let element = cx.create_element(cx.document_of(parent), QualName::html("div"));
+        cx.append_child(parent, element).unwrap();
+        element
+    }
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        let window = cx.create_window(document);
+        let host = child(cx, document);
+        let shadow = cx.attach_shadow(
+            host,
+            ShadowRootInit {
+                mode: ShadowRootMode::Closed,
+                delegates_focus: false,
+                slot_assignment: SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        );
+        let inner = child(cx, shadow);
+        let light = child(cx, host);
+        let targets = [
+            TargetRef::Node(document),
+            TargetRef::Node(host),
+            TargetRef::Node(shadow),
+            TargetRef::Node(inner),
+            TargetRef::Node(light),
+            TargetRef::Window(window),
+        ];
+        let name = dom::names::intern("x");
+        let mut added = Vec::new();
+        for target in targets {
+            added.push(cx.add_listener(target, name, ListenerFlags::default()));
+            added.push(cx.add_listener(
+                target,
+                name,
+                ListenerFlags {
+                    capture: true,
+                    ..ListenerFlags::default()
+                },
+            ));
+            added.push(cx.set_compiled_handler(target, dom::names::event::CLICK));
+        }
+        // Another document's node, and one that isn't in the document.
+        let other = cx.create_document(true);
+        let theirs = TargetRef::Node(child(cx, other));
+        let detached = TargetRef::Node(cx.create_element(document, QualName::html("p")));
+        for target in [theirs, detached] {
+            cx.add_listener(target, name, ListenerFlags::default());
+        }
+
+        cx.erase_document_listeners(document);
+        for target in targets {
+            assert!(
+                cx.listeners(target)
+                    .is_none_or(|listeners| listeners.is_empty())
+            );
+            assert!(cx.event_handler(target, dom::names::event::CLICK).is_none());
+        }
+        assert!(added.iter().all(|listener| cx.listener_removed(*listener)));
+        for target in [theirs, detached] {
+            assert_eq!(
+                cx.listeners(target).map(|listeners| listeners.len()),
+                Some(1)
+            );
+        }
+
+        // A document that isn't its window's (one `createHTMLDocument()`
+        // made: its relevant global is the window that made it) leaves
+        // the window's.
+        let kept = cx.add_listener(TargetRef::Window(window), name, ListenerFlags::default());
+        cx.set_document_relevant_window(other, Some(window));
+        cx.erase_document_listeners(other);
+        assert!(!cx.listener_removed(kept));
+        assert!(
+            cx.listeners(theirs)
+                .is_none_or(|listeners| listeners.is_empty())
+        );
+    });
+}

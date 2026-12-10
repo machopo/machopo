@@ -427,6 +427,62 @@ pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
     });
 }
 
+/// HTML's "execute the script element" for the inline classic `script`
+/// the parser stopped at while script runs (one `document.write()` wrote):
+/// `source` from `line` (its base URL `base_url`), run from its document's
+/// URL in its document's browsing context, `currentScript` it meanwhile
+/// (none in a shadow tree) and the one before after, what it throws
+/// reported there. No microtask checkpoint: the stack isn't empty.
+pub(crate) fn execute_inline<H: ScriptHost>(
+    host: &mut H,
+    script: &NodeRoot,
+    source: &str,
+    line: u32,
+    base_url: Option<&str>,
+) {
+    let (document, previous, url, use_credentials, referrer_policy) = host.mutate(|cx| {
+        let script = script.get(cx.gc);
+        let document = cx.document_of(script);
+        let current = cx
+            .containing_shadow_root(script)
+            .is_none()
+            .then_some(script);
+        let previous = cx
+            .set_current_script(document, current)
+            .map(|previous| cx.root(previous));
+        let url = cx
+            .document_url(document)
+            .map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
+        (
+            cx.root(document),
+            previous,
+            url,
+            uses_credentials(cx, script),
+            crate::element_referrer_policy(cx, script),
+        )
+    });
+    host.run_classic_script(
+        &document,
+        &ClassicScript {
+            source,
+            url: &url,
+            base_url,
+            line,
+            muted: false,
+            use_credentials,
+            referrer_policy,
+        },
+    );
+    // The document it was set on gets it back, if the script moved the
+    // element meanwhile.
+    host.mutate(|cx| {
+        cx.set_current_script(
+            document.get(cx.gc),
+            previous.as_ref().map(|previous| previous.get(cx.gc)),
+        );
+    });
+}
+
 /// An external script whose turn came (`ElementTaskKind::Script`),
 /// executed (HTML's "execute the script element"): nothing if its element
 /// moved to another document since it was prepared; its `error` if the

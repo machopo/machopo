@@ -154,6 +154,8 @@ html/syntax/serializing-html-fragments/
 html/webappapis/dynamic-markup-insertion/the-innerhtml-property/
 html/webappapis/dynamic-markup-insertion/the-outerhtml-property/
 html/webappapis/dynamic-markup-insertion/html-unsafe-methods/
+html/webappapis/dynamic-markup-insertion/document-write/
+html/webappapis/dynamic-markup-insertion/document-writeln/
 html/semantics/scripting-1/the-template-element/
 
 # WebIDL's `DOMException`: the whole directory. What fails is the

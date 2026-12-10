@@ -159,12 +159,22 @@ pub struct Sink<H: ?Sized + ParserHost = dyn ParserHost> {
     errors: Cell<usize>,
     /// A parse with scripting disabled: the scripts it makes never run.
     scripts_never_run: bool,
-    /// The tokenizer's line now, and the one the last script's start tag
-    /// ended on (1-based), where an inline script's text begins: a script
-    /// can't hold another, so the parser stopping at a `</script>` stops at
-    /// the last one's.
+    /// The line of the document's own text the tokenizer is at, and the
+    /// one the last script's start tag ended on (1-based), where an inline
+    /// script's text begins: a script can't hold another, so the parser
+    /// stopping at a `</script>` stops at the last one's.
     current_line: Cell<u64>,
     script_line: Cell<u64>,
+    /// The line the tokenizer last told, which counts what script wrote
+    /// too (`Parser::write`), and whether it is reading that now: a line
+    /// of written text moves `current_line` nowhere, so the document's
+    /// own lines stay its source's (Blink's
+    /// `SegmentedString::SetExcludeLineNumbers`), and what a written
+    /// script holds is on the line its `write` was called at. Told a
+    /// token at a time: a token cut between written text and the
+    /// document's counts its lines as where it ends.
+    tokenizer_line: Cell<u64>,
+    written: Cell<bool>,
 }
 
 impl<H: ?Sized + ParserHost> Sink<H> {
@@ -183,6 +193,8 @@ impl<H: ?Sized + ParserHost> Sink<H> {
             scripts_never_run: false,
             current_line: Cell::new(1),
             script_line: Cell::new(1),
+            tokenizer_line: Cell::new(1),
+            written: Cell::new(false),
         }
     }
 
@@ -516,7 +528,12 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
     }
 
     fn set_current_line(&self, line_number: u64) {
-        self.current_line.set(line_number);
+        let before = self.tokenizer_line.replace(line_number);
+        if !self.written.get() {
+            let lines = line_number.saturating_sub(before);
+            self.current_line
+                .set(self.current_line.get().saturating_add(lines));
+        }
     }
 
     fn get_document(&self) -> SinkHandle {
@@ -1498,10 +1515,31 @@ fn dump_node<'gc>(cx: &Cx<'_, 'gc>, out: &mut String, node: NodeRef<'gc>, depth:
 /// rest is parsed (HTML's "parser pause"; Blink's `HTMLDocumentParser`).
 /// The caller lends it its engine for each run (`resume`, `finish`), so
 /// while it waits the caller uses the DOM, runs script and comes back.
+///
+/// Its input stream is in two queues, as Servo's parser's is
+/// (`script_input`, `network_input`): what script wrote and it hasn't read
+/// (`written`), then what came of the document's body (`input`); the
+/// insertion point is where the tokenizer is, before both. Blink's is one
+/// `SegmentedString` with an `InsertionPointRecord` on the stack.
 pub struct Parser<H: ?Sized + ParserHost = dyn ParserHost> {
     tokenizer:
         html5ever::tokenizer::Tokenizer<html5ever::tree_builder::TreeBuilder<SinkHandle, Sink<H>>>,
     input: html5ever::tokenizer::BufferQueue,
+    /// What `document.write()` gave while the parser couldn't go on (a
+    /// script it wrote is still to come), read before `input`.
+    written: html5ever::tokenizer::BufferQueue,
+}
+
+/// What a `document.write()` call wrote, as far as the parser hasn't read
+/// it (`Parser::write`).
+pub struct Written(html5ever::tokenizer::BufferQueue);
+
+impl Written {
+    pub fn new(text: &str) -> Self {
+        let queue = html5ever::tokenizer::BufferQueue::default();
+        queue.push_back(StrTendril::from_slice(text));
+        Self(queue)
+    }
 }
 
 /// Where a `Parser` stopped.
@@ -1554,6 +1592,7 @@ impl<H: ?Sized + ParserHost> Parser<H> {
         Self {
             tokenizer: html5ever::tokenizer::Tokenizer::new(tree_builder, parse_opts.tokenizer),
             input: html5ever::tokenizer::BufferQueue::default(),
+            written: html5ever::tokenizer::BufferQueue::default(),
         }
     }
 
@@ -1586,18 +1625,80 @@ impl<H: ?Sized + ParserHost> Parser<H> {
         (result, host)
     }
 
+    /// What script wrote first, then the document's own.
     fn run(&mut self) -> ParserState {
         loop {
-            match self.tokenizer.feed(&self.input) {
+            let written = !self.written.is_empty();
+            let queue = if written { &self.written } else { &self.input };
+            match Self::feed(&self.tokenizer, queue, written) {
+                // The written text is spent: on to the document's.
+                ParserState::NeedsInput if written => {}
+                state => return state,
+            }
+        }
+    }
+
+    /// The tokenizer run on `queue` (`written`: what script wrote, whose
+    /// lines aren't the document's) till it stops at a script's end tag
+    /// or has read it all.
+    fn feed(
+        tokenizer: &html5ever::tokenizer::Tokenizer<
+            html5ever::tree_builder::TreeBuilder<SinkHandle, Sink<H>>,
+        >,
+        queue: &html5ever::tokenizer::BufferQueue,
+        written: bool,
+    ) -> ParserState {
+        let sink = &tokenizer.sink.sink;
+        sink.written.set(written);
+        loop {
+            match tokenizer.feed(queue) {
                 html5ever::interface::TokenizerResult::Done => return ParserState::NeedsInput,
                 html5ever::interface::TokenizerResult::Script(element) => {
-                    let line = self.tokenizer.sink.sink.script_line.get();
+                    let line = sink.script_line.get();
                     return ParserState::Script { element, line };
                 }
                 // The document was decoded before parsing.
                 html5ever::interface::TokenizerResult::EncodingIndicator(_) => {}
             }
         }
+    }
+
+    /// HTML's `document.write()` with an insertion point: `written`
+    /// tokenized there, before whatever the parser hasn't read, till a
+    /// script's end tag (what is left of `written` stays in it: the
+    /// caller runs the script, then goes on or leaves the rest to
+    /// `write_later`) or its end (`NeedsInput`). The parser is between
+    /// runs (the script that writes was stopped at), so `dom` is lent
+    /// with no engine: a custom element in what is written is made
+    /// undefined, to be upgraded, and what the insertions leave to run
+    /// (custom element reactions, an iframe's steps) is the caller's to
+    /// run as this returns.
+    pub fn write(&mut self, dom: &mut Dom, written: &Written) -> ParserState {
+        let _span = trace_event::trace_event!("ParseHTML");
+        let tokenizer = &self.tokenizer;
+        lend(dom, || Self::feed(tokenizer, &written.0, true))
+    }
+
+    /// What is left of `written` goes after what script wrote before and
+    /// the parser hasn't read, ahead of the document's own input: the
+    /// parser can't go on now (a script it waits for), and reads it as it
+    /// does (`resume`).
+    pub fn write_later(&mut self, written: Written) {
+        while let Some(text) = written.0.pop_front() {
+            self.written.push_back(text);
+        }
+    }
+
+    /// The end of the input, as script closes a parser it made
+    /// (`document.close()`): closes every open element, with `dom` alone
+    /// lent to the sink, as `write`. What the parser was given it has
+    /// read by now: a parser of script's reads what is written as it is
+    /// written, unless it waits for a script, and then it isn't closed
+    /// yet.
+    pub fn close(self, dom: &mut Dom) {
+        let _span = trace_event::trace_event!("ParseHTML");
+        let tokenizer = &self.tokenizer;
+        lend(dom, || tokenizer.end());
     }
 
     /// The end of the input: parses what is left and closes every open

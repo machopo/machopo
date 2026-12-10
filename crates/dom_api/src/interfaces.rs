@@ -6,6 +6,7 @@ use dom::DomString;
 use dom::names::event as event_type;
 use dom::names::local;
 
+use crate::document_loader::OpenUnused;
 use crate::focus::FocusCaller;
 use crate::frame::WindowOpenUrl;
 use crate::history::{HistoryState, SerializedState};
@@ -61,10 +62,10 @@ use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, canvas, character_data,
     child_node, collection, computed_style, cookie, crypto, css_namespace, css_style,
-    css_style_sheet, cssom, custom_elements, dataset, document, document_type, dom_implementation,
-    effect, element, event, event_target, fetch, file_reader, focus, form_data, forms, frame,
-    geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image, indexed_db,
-    intersection_observer, location, markup, media_query_list, menu_list, message,
+    css_style_sheet, cssom, custom_elements, dataset, document, document_loader, document_type,
+    dom_implementation, effect, element, event, event_target, fetch, file_reader, focus, form_data,
+    forms, frame, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
+    indexed_db, intersection_observer, location, markup, media_query_list, menu_list, message,
     mutation_observer, navigator, node, parent_node, performance, query, range, reflect, request,
     resize_observer, response, script, scroll, select, selection, shadow_root, slot, storage, svg,
     svg_geometry, table, text_control, text_encoding, timer, token_list, traversal, ui_event, url,
@@ -2128,6 +2129,22 @@ crate::declare! {
         // HTML's: the browser's, through the host, which waits for a read.
         #[calls_script]
         attribute cookie: DomString, get = cookie::document_cookie, set = cookie::set_document_cookie;
+        // HTML's dynamic markup insertion: `open()` empties the document
+        // and gives it a parser that reads what script writes, till
+        // `close()`; `write()` goes into its parser's input, the scripts
+        // written run in the call.
+        #[ce_reactions]
+        #[calls_script]
+        method open(unused1?: OpenUnused, unused2?: OptionalString) -> Document = document_loader::open;
+        #[ce_reactions]
+        #[calls_script]
+        method close() = document_loader::close;
+        #[ce_reactions]
+        #[calls_script]
+        method write(text?: Strings) = document_loader::write;
+        #[ce_reactions]
+        #[calls_script]
+        method writeln(text?: Strings) = document_loader::writeln;
         attribute charset: DomString, get = document::character_set;
         attribute inputEncoding: DomString, get = document::character_set;
         attribute contentType: DomString, get = document::content_type;

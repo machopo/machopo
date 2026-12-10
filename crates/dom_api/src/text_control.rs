@@ -334,13 +334,25 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             // parent checked (`lifecycle::end_load`), then the frame client
             // hears of it, and a frame is asked for (the top-level frame's
             // tells the browser the load ended).
+            // Not for a document opened since the task was queued, or in
+            // its `load`: it is loading again, its end to come once closed.
             (ElementTaskKind::WindowLoad, Some(element)) => {
-                crate::lifecycle::document_ready(host, &element, crate::DocumentReadiness::Loaded);
-                crate::lifecycle::end_load(host, &element);
-                host.tell_lifecycle(&element, crate::DocumentLifecycle::Load);
-                host.read(|cx| {
-                    cx.lend_layout(element.get(cx.gc), |layout| layout.schedule_frame());
-                });
+                let queued =
+                    |host: &mut H| host.read(|cx| cx.window_load_queued(element.get(cx.gc)));
+                if queued(host) {
+                    crate::lifecycle::document_ready(
+                        host,
+                        &element,
+                        crate::DocumentReadiness::Loaded,
+                    );
+                }
+                if queued(host) {
+                    crate::lifecycle::end_load(host, &element);
+                    host.tell_lifecycle(&element, crate::DocumentLifecycle::Load);
+                    host.read(|cx| {
+                        cx.lend_layout(element.get(cx.gc), |layout| layout.schedule_frame());
+                    });
+                }
             }
             // A parser's, which `document_loader::run_dom_task` runs
             // before it comes here (none does, but a parser's that parsed

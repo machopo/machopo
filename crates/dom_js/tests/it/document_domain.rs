@@ -396,6 +396,116 @@ fn document_domain_relaxes_and_revokes_cross_origin_access_synchronously() {
     assert_eq!(log(&mut engine), "true / example.com / /sub / true / true");
 }
 
+/// `document.open()` asks for the same origin as the entry realm's
+/// document, not same origin-domain: a document reached only through
+/// `document.domain` throws a `SecurityError` and is left as it is; a
+/// same-origin frame's document (one its host gave no loader) is opened.
+#[test]
+fn document_open_needs_the_same_origin_not_the_same_origin_domain() {
+    let top = "https://a.example.com:8000/";
+    let mut engine = setup_top(top, SandboxFlags::NONE, false, false);
+    let (same_frame, _) = add_child(
+        &mut engine,
+        top,
+        "f1",
+        "https://a.example.com:8000/same",
+        SandboxFlags::NONE,
+        false,
+        false,
+    );
+    run_top(
+        &mut engine,
+        top,
+        "var doc = f1.contentDocument;
+         log.push(doc.open() === doc, doc.childNodes.length, doc.readyState);
+         doc.write('<p id=w></p>');
+         log.push(doc.body.firstChild.id);
+         doc.close();
+         log.push(doc.readyState);",
+    );
+    assert_eq!(log(&mut engine), "true / 0 / loading / w / interactive");
+    let _ = same_frame;
+
+    let (child_frame, _) = add_child(
+        &mut engine,
+        top,
+        "f0",
+        "https://b.example.com:9000/sub",
+        SandboxFlags::NONE,
+        false,
+        false,
+    );
+    run_in(
+        &mut engine,
+        child_frame,
+        "https://b.example.com:9000/sub",
+        "document.domain = 'example.com';",
+    );
+    run_top(
+        &mut engine,
+        top,
+        "document.domain = 'example.com';
+         log.push(f0.contentDocument !== null,
+                  errorName(() => f0.contentDocument.open()),
+                  errorName(() => f0.contentDocument.open('text/html', 'replace')),
+                  f0.contentDocument.body !== null);",
+    );
+    assert_eq!(
+        log(&mut engine),
+        "true / SecurityError / SecurityError / true"
+    );
+    // The entry realm is the realm of the callback the task calls, not
+    // the realm of the event's target, in whose task it is dispatched:
+    // the top frame's function, listening on the child's window.
+    run_top(
+        &mut engine,
+        top,
+        "f0.contentWindow.addEventListener('message', () => {
+             log.push(errorName(() => f0.contentDocument.open()), f0.contentDocument.body !== null);
+         });
+         f0.contentWindow.postMessage('x', '*');",
+    );
+    engine.run_all_due_tasks();
+    assert_eq!(log(&mut engine), "SecurityError / true");
+    // Its own script may open it.
+    run_in(
+        &mut engine,
+        child_frame,
+        "https://b.example.com:9000/sub",
+        "window.opened = errorName(() => document.open()) + document.childNodes.length;",
+    );
+    run_top(&mut engine, top, "log.push(f0.contentWindow.opened);");
+    assert_eq!(log(&mut engine), "ok0");
+}
+
+/// The parser `document.open()` makes has scripting as the document's
+/// sandbox says: in a frame sandboxed without scripts, a script written
+/// doesn't run and `<noscript>`'s contents are markup.
+#[test]
+fn document_open_keeps_the_sandboxs_scripting() {
+    let top = "https://a.example.com:8000/";
+    let mut engine = setup_top(top, SandboxFlags::NONE, false, false);
+    add_child(
+        &mut engine,
+        top,
+        "f0",
+        "https://a.example.com:8000/sandboxed",
+        SandboxFlags::SCRIPTS,
+        false,
+        false,
+    );
+    run_top(
+        &mut engine,
+        top,
+        "var ran = false; var doc = f0.contentDocument;
+         doc.open();
+         doc.write('<script>parent.ran = true<\\/script><noscript><p id=n></p></noscript>');
+         doc.close();
+         log.push(ran, doc.getElementById('n') !== null);",
+    );
+    assert_eq!(log(&mut engine), "false / true");
+}
+
 #[test]
 fn document_domain_shared_origin_document_detached_and_window_reuse() {
     // 1. Shared origin_document (`about:blank` + removed `about:blank`):

@@ -380,6 +380,30 @@ impl WitArg for dom_api::typed::ElementLocalName {
     }
 }
 
+/// `document.open()`'s arguments, which it doesn't use (an optional
+/// `DOMString` with no default each): a string, which a guest always
+/// gives.
+macro_rules! unused_strings {
+    ($($ty:ty),*) => {$(
+        impl WitArg for $ty {
+            type Wit = WasmStr;
+            type Read<'s> = Cow<'s, str>;
+
+            fn read<'s, T: 'static>(
+                wit: &WasmStr,
+                store: &'s StoreContextMut<'_, T>,
+            ) -> wasmtime::Result<Cow<'s, str>> {
+                read_string(wit, store)
+            }
+        }
+    )*};
+}
+
+unused_strings!(
+    dom_api::typed::OptionalString,
+    dom_api::document_loader::OpenUnused
+);
+
 /// An attribute's qualified name: a string.
 impl WitArg for dom_api::typed::AttributeQualifiedName {
     type Wit = WasmStr;
