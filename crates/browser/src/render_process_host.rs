@@ -1377,8 +1377,10 @@ impl RenderProcessHost {
         let host_network = network.clone();
         let dom_storage = partition.dom_storage().clone();
         let blobs = partition.blobs().clone();
+        let live_renderers = partition.live_renderers().clone();
         let test_blobs = partition.test_blobs().clone();
         let resolved_post_bodies = partition.resolved_post_bodies().clone();
+        let resolved_blobs = partition.resolved_blobs().clone();
         let web_tests = flags.web_tests;
         let indexed_db = partition.indexed_db().clone();
         let host_indexed_db = indexed_db.clone();
@@ -1408,13 +1410,16 @@ impl RenderProcessHost {
             let forwarding = forwarding.clone();
             let forward_cb = forward_cb.clone();
             ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
+            live_renderers.register(renderer_id);
             IoThreadHost {
                 ports: ports.clone(),
                 renderer_id,
                 network,
                 blobs,
+                live_renderers,
                 test_blobs,
                 resolved_post_bodies,
+                resolved_blobs,
                 web_tests,
                 dom_storage,
                 indexed_db,
@@ -2271,6 +2276,7 @@ impl Drop for RenderProcessHost {
 pub(crate) struct CommitParams {
     begin_id: Option<u64>,
     history: HistoryEntryParams,
+    history_blobs: Option<crate::storage_partition::ResolvedBlobs>,
     /// When the navigation started (`NavigationRequest`'s
     /// `navigation_start`).
     navigation_start: ipc::TimeTicks,
@@ -2432,6 +2438,7 @@ impl CommitParams {
         Self {
             begin_id,
             history,
+            history_blobs: None,
             navigation_start,
             navigation_type,
             paint_holding: true,
@@ -2445,6 +2452,23 @@ impl CommitParams {
             opener_policy_swap: false,
             initiator: None,
         }
+    }
+
+    /// Attaches browser-owned `Blob` / `File` entries for `self.history` until
+    /// commit exports them to the chosen target renderer.
+    pub(crate) fn set_history_blobs(
+        &mut self,
+        blobs: Option<crate::storage_partition::ResolvedBlobs>,
+    ) {
+        self.history_blobs = blobs;
+    }
+
+    pub(crate) fn take_history_blobs(&mut self) -> Option<crate::storage_partition::ResolvedBlobs> {
+        self.history_blobs.take()
+    }
+
+    pub(crate) fn set_history_blobs_wire(&mut self, blobs: Vec<protocol::blob::SerializedBlob>) {
+        self.history.blobs = blobs;
     }
 
     /// The frame that asked for it, in the renderer it is in.
@@ -2618,8 +2642,10 @@ struct IoThreadHost {
     renderer_id: u64,
     network: NetworkContext,
     blobs: ::blob_storage::BlobStorageContext,
+    live_renderers: crate::storage_partition::LiveRendererGate,
     test_blobs: crate::storage_partition::TestBlobRegistry,
     resolved_post_bodies: crate::storage_partition::ResolvedPostBodies,
+    resolved_blobs: crate::storage_partition::ResolvedBlobStore,
     web_tests: bool,
     dom_storage: crate::dom_storage::DomStorageContext,
     indexed_db: crate::indexed_db::IndexedDbHost,
@@ -2688,6 +2714,27 @@ impl IoThreadHost {
         );
     }
 
+    fn resolve_wire_blobs(
+        &self,
+        blobs: &mut Vec<protocol::blob::SerializedBlob>,
+        resolved_token: Option<u64>,
+    ) -> Result<Option<crate::storage_partition::ResolvedBlobs>, BadMessageReason> {
+        if resolved_token.is_some() {
+            return Err(BadMessageReason::InvalidBlobRequest);
+        }
+        if blobs.is_empty() {
+            return Ok(None);
+        }
+        let resolved = crate::storage_partition::resolve_serialized_blobs(
+            &self.blobs,
+            ::blob_storage::RendererId(self.renderer_id),
+            blobs,
+        )
+        .map_err(|_| BadMessageReason::InvalidBlobRequest)?;
+        blobs.clear();
+        Ok(resolved)
+    }
+
     fn resolve_navigation_post_data(
         &self,
         url: &str,
@@ -2722,14 +2769,34 @@ impl IoThreadHost {
             RendererHostMsg::ExportPort { port, peer } => {
                 return self.route_port(|router| router.export(renderer, port, peer));
             }
-            RendererHostMsg::PostPortMessage { from, message } => {
-                return self.route_port(|router| router.post(renderer, from, message));
+            RendererHostMsg::PostPortMessage { from, mut message } => {
+                let resolved = match self
+                    .resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token)
+                {
+                    Ok(resolved) => resolved,
+                    Err(reason) => return (self.forward)(Err(reason)),
+                };
+                return self.route_port(|router| {
+                    router.post_with_blobs(renderer, from, message, resolved)
+                });
             }
             RendererHostMsg::ReleasePort { port } => {
                 return self.route_port(|router| router.release(renderer, port));
             }
             RendererHostMsg::PortReleaseDone { port, pending } => {
-                return self.route_port(|router| router.release_done(renderer, port, pending));
+                let mut resolved_pending = Vec::with_capacity(pending.len());
+                for mut message in pending {
+                    let resolved = match self
+                        .resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token)
+                    {
+                        Ok(resolved) => resolved,
+                        Err(reason) => return (self.forward)(Err(reason)),
+                    };
+                    resolved_pending.push((message, resolved));
+                }
+                return self.route_port(|router| {
+                    router.release_done_with_blobs(renderer, port, resolved_pending)
+                });
             }
             // Of whatever port: the telling's number says what it answers.
             RendererHostMsg::PortLaneLeft { serial, .. } => {
@@ -3186,6 +3253,83 @@ impl IoThreadHost {
                     Err(reason) => (self.forward)(Err(reason)),
                 }
             }
+            RendererHostMsg::RouteMessageEvent {
+                source,
+                source_origin,
+                target,
+                target_origin,
+                mut message,
+            } => match self.resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token) {
+                Ok(Some(resolved)) => {
+                    let token = self.resolved_blobs.insert(self.renderer_id, resolved);
+                    message.resolved_blobs_token = Some(token);
+                    self.forward_on(Routed {
+                        local_root,
+                        msg: RendererHostMsg::RouteMessageEvent {
+                            source,
+                            source_origin,
+                            target,
+                            target_origin,
+                            message,
+                        },
+                    });
+                }
+                Ok(None) => self.forward_on(Routed {
+                    local_root,
+                    msg: RendererHostMsg::RouteMessageEvent {
+                        source,
+                        source_origin,
+                        target,
+                        target_origin,
+                        message,
+                    },
+                }),
+                Err(reason) => (self.forward)(Err(reason)),
+            },
+            RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame,
+                url,
+                replace,
+                state,
+                mut blobs,
+                mut resolved_blobs_token,
+                navigation_id,
+            } => {
+                if !blobs.is_empty() && (state.is_none() || navigation_id.is_some()) {
+                    return (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                }
+                match self.resolve_wire_blobs(&mut blobs, resolved_blobs_token) {
+                    Ok(Some(resolved)) => {
+                        resolved_blobs_token =
+                            Some(self.resolved_blobs.insert(self.renderer_id, resolved));
+                        self.forward_on(Routed {
+                            local_root,
+                            msg: RendererHostMsg::DidCommitSameDocumentNavigation {
+                                frame,
+                                url,
+                                replace,
+                                state,
+                                blobs,
+                                resolved_blobs_token,
+                                navigation_id,
+                            },
+                        });
+                    }
+                    Ok(None) => self.forward_on(Routed {
+                        local_root,
+                        msg: RendererHostMsg::DidCommitSameDocumentNavigation {
+                            frame,
+                            url,
+                            replace,
+                            state,
+                            blobs,
+                            resolved_blobs_token,
+                            navigation_id,
+                        },
+                    }),
+                    Err(reason) => (self.forward)(Err(reason)),
+                }
+            }
             msg => self.forward_on(Routed { local_root, msg }),
         }
     }
@@ -3487,8 +3631,8 @@ impl IoThreadHost {
             load.client_gone();
         }
         self.network.revoke_blob_urls_of(self.renderer_id);
-        self.blobs
-            .forget_renderer(::blob_storage::RendererId(self.renderer_id));
+        self.live_renderers
+            .unregister_and_forget(self.renderer_id, &self.blobs);
         self.dom_storage.forget(self.renderer_id);
         self.indexed_db.forget_renderer(self.renderer_id);
         self.forward_on(Routed {
@@ -4805,13 +4949,17 @@ pub(crate) mod tests {
         ports.renderer_started(RendererId(renderer_id), to_renderer.clone());
         let network = NetworkContext::start(net::NetworkContextParams::default()).unwrap();
         let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
+        let live_renderers = crate::storage_partition::LiveRendererGate::default();
+        live_renderers.register(renderer_id);
         let host = IoThreadHost {
             ports,
             renderer_id,
             network,
             blobs,
+            live_renderers,
             test_blobs: crate::storage_partition::TestBlobRegistry::default(),
             resolved_post_bodies: crate::storage_partition::ResolvedPostBodies::default(),
+            resolved_blobs: crate::storage_partition::ResolvedBlobStore::default(),
             web_tests: false,
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
@@ -6695,6 +6843,144 @@ pub(crate) mod tests {
             panic!("simulated renderer thread panic");
         }));
         assert!(!panicked_host.shutdown(), "panicked thread returns false");
+    }
+
+    #[test]
+    fn io_thread_validates_blob_tokens_and_same_document_invariants() {
+        use protocol::blob::{BlobDataWire, SerializedBlob, WireBlobId};
+
+        let ports = crate::port_router::PortRouting::default();
+        let (mut host, forwarded, _renderer) = io_thread_host_of(1, ports);
+        let frame = LocalFrameToken([3; 16]);
+        let inline_blob = SerializedBlob {
+            size: 2,
+            content_type: "text/plain".to_owned(),
+            file: None,
+            data: BlobDataWire::Data(protocol::BigBuffer::from(b"hi".to_vec())),
+        };
+        let unknown_blob = SerializedBlob {
+            size: 1,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: WireBlobId::Host(77),
+                offset: 0,
+                len: 1,
+            },
+        };
+        let route_msg = |message| {
+            routed(RendererHostMsg::RouteMessageEvent {
+                source: Some(frame),
+                source_origin: "https://a.test".to_owned(),
+                target: protocol::RemoteFrameToken([4; 16]),
+                target_origin: None,
+                message,
+            })
+        };
+
+        // Forged resolved_blobs_token on RouteMessageEvent is rejected.
+        host.on_message(route_msg(protocol::renderer::TransferableMessage {
+            resolved_blobs_token: Some(1),
+            ..Default::default()
+        }));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+
+        // Unknown WireBlobId on RouteMessageEvent is rejected.
+        host.on_message(route_msg(protocol::renderer::TransferableMessage {
+            blobs: vec![unknown_blob.clone()],
+            ..Default::default()
+        }));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+
+        // Valid inline blob is resolved into the handoff store and stripped from the message.
+        host.on_message(route_msg(protocol::renderer::TransferableMessage {
+            blobs: vec![inline_blob.clone()],
+            ..Default::default()
+        }));
+        match forwarded.try_recv().unwrap().unwrap().msg {
+            RendererHostMsg::RouteMessageEvent { message, .. } => {
+                assert!(message.blobs.is_empty());
+                let token = message.resolved_blobs_token.expect("resolved token");
+                let resolved = host.resolved_blobs.take(token).expect("stored blobs");
+                assert_eq!(resolved.as_slice().len(), 1);
+                assert_eq!(resolved.inline_bytes(), 2);
+            }
+            other => panic!("expected forwarded RouteMessageEvent, got {other:?}"),
+        }
+
+        // DidCommitSameDocumentNavigation rejects forged tokens and blobs without state or on traversal acks.
+        for bad in [
+            RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame,
+                url: "https://a.test/#1".to_owned(),
+                replace: false,
+                state: Some(protocol::BigBuffer::from(vec![1])),
+                blobs: Vec::new(),
+                resolved_blobs_token: Some(1),
+                navigation_id: None,
+            },
+            RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame,
+                url: "https://a.test/#2".to_owned(),
+                replace: false,
+                state: None,
+                blobs: vec![inline_blob.clone()],
+                resolved_blobs_token: None,
+                navigation_id: None,
+            },
+            RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame,
+                url: "https://a.test/#3".to_owned(),
+                replace: false,
+                state: Some(protocol::BigBuffer::from(vec![1])),
+                blobs: vec![inline_blob.clone()],
+                resolved_blobs_token: None,
+                navigation_id: Some(9),
+            },
+            RendererHostMsg::PostPortMessage {
+                from: protocol::PortId([9; 16]),
+                message: protocol::renderer::TransferableMessage {
+                    blobs: vec![unknown_blob],
+                    ..Default::default()
+                },
+            },
+        ] {
+            host.on_message(routed(bad));
+            assert_eq!(
+                forwarded.try_recv().unwrap().err(),
+                Some(BadMessageReason::InvalidBlobRequest)
+            );
+        }
+
+        // Valid history pushState with inline blob forwards a handoff token.
+        host.on_message(routed(RendererHostMsg::DidCommitSameDocumentNavigation {
+            frame,
+            url: "https://a.test/pushed".to_owned(),
+            replace: false,
+            state: Some(protocol::BigBuffer::from(vec![1, 2, 3])),
+            blobs: vec![inline_blob],
+            resolved_blobs_token: None,
+            navigation_id: None,
+        }));
+        match forwarded.try_recv().unwrap().unwrap().msg {
+            RendererHostMsg::DidCommitSameDocumentNavigation {
+                blobs,
+                resolved_blobs_token,
+                ..
+            } => {
+                assert!(blobs.is_empty());
+                let token = resolved_blobs_token.expect("history resolved token");
+                let resolved = host.resolved_blobs.take(token).expect("history blobs");
+                assert_eq!(resolved.inline_bytes(), 2);
+            }
+            other => panic!("expected forwarded DidCommitSameDocumentNavigation, got {other:?}"),
+        }
     }
 }
 

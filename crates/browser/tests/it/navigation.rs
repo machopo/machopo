@@ -6089,6 +6089,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: "about:blank#x".into(),
                 replace: false,
                 state: None,
+                blobs: Vec::new(),
+                resolved_blobs_token: None,
                 navigation_id: None,
             },
             |main, _| RendererHostMsg::DidCommitSameDocumentNavigation {
@@ -6096,6 +6098,8 @@ document.querySelector('base').setAttribute('href', '/later/');
                 url: "https://elsewhere.test/".into(),
                 replace: false,
                 state: None,
+                blobs: Vec::new(),
+                resolved_blobs_token: None,
                 navigation_id: None,
             },
             // A traversal of a frame not there's history.

@@ -180,9 +180,11 @@ pub enum BlobHostRequest {
     },
 }
 
-/// Payload transferred when registering a `blob:` URL with the browser.
+/// Wire representation of a `Blob`'s immutable byte backing when passed across
+/// the process boundary (blob URL registration, structured-cloned messages,
+/// history state, and IndexedDB records).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BlobUrlData {
+pub enum BlobDataWire {
     /// Purely renderer-local bytes uploaded inline.
     Data(BigBuffer),
     /// Slice of an existing browser-managed blob granted to the caller.
@@ -191,9 +193,73 @@ pub enum BlobUrlData {
         offset: u64,
         len: u64,
     },
-    /// Blob marked broken locally before URL creation; fetches fail as a
-    /// network error.
+    /// Blob marked broken locally or evicted over partition budget; reads fail
+    /// as unreadable / network error.
     Broken,
+}
+
+/// Alias kept for `blob:` URL registration payloads sharing [`BlobDataWire`].
+pub type BlobUrlData = BlobDataWire;
+
+/// `File`-specific metadata attached to a [`SerializedBlob`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireFileInfo {
+    pub name: String,
+    pub last_modified: i64,
+}
+
+/// Out-of-band wire entry matching one blob index inside a V8 serialized value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerializedBlob {
+    pub size: u64,
+    pub content_type: String,
+    pub file: Option<WireFileInfo>,
+    pub data: BlobDataWire,
+}
+
+impl SerializedBlob {
+    /// Validates basic structural invariants without consulting capability state.
+    pub fn check(&self) -> bool {
+        if self.size > MAX_BLOB_BYTE_LENGTH {
+            return false;
+        }
+        match &self.data {
+            BlobDataWire::Data(bytes) => u64::try_from(bytes.len()) == Ok(self.size),
+            BlobDataWire::Blob { id, offset, len } => {
+                id.is_valid() && *len == self.size && offset.checked_add(*len).is_some()
+            }
+            BlobDataWire::Broken => true,
+        }
+    }
+}
+
+/// Sums the byte lengths of all inline [`BlobDataWire::Data`] entries in
+/// `blobs`, returning `None` if `blobs.len()` exceeds [`MAX_BLOB_ITEMS`],
+/// addition overflows, or the sum exceeds `limit`.
+pub fn serialized_blobs_inline_bytes_total(
+    blobs: &[SerializedBlob],
+    limit: usize,
+) -> Option<usize> {
+    if blobs.len() > MAX_BLOB_ITEMS {
+        return None;
+    }
+    let mut total: usize = 0;
+    for blob in blobs {
+        if let BlobDataWire::Data(bytes) = &blob.data {
+            total = total.checked_add(bytes.len())?;
+            if total > limit {
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Returns whether every entry in `blobs` passes [`SerializedBlob::check`] and
+/// the count / inline byte sum stay within [`MAX_BLOB_ITEMS`] and `inline_limit`.
+pub fn serialized_blobs_valid(blobs: &[SerializedBlob], inline_limit: usize) -> bool {
+    serialized_blobs_inline_bytes_total(blobs, inline_limit).is_some()
+        && blobs.iter().all(SerializedBlob::check)
 }
 
 /// Browser-to-renderer reply emitted in response to [`BlobHostRequest`].
@@ -241,5 +307,73 @@ mod tests {
         ];
         assert_eq!(inline_bytes_total(&parts, 10), Some(10));
         assert_eq!(inline_bytes_total(&parts, 9), None);
+    }
+
+    #[test]
+    fn serialized_blobs_valid_checks_lengths_ids_and_inline_cap() {
+        let valid = vec![
+            SerializedBlob {
+                size: 4,
+                content_type: "text/plain".to_owned(),
+                file: Some(WireFileInfo {
+                    name: "a.txt".to_owned(),
+                    last_modified: 42,
+                }),
+                data: BlobDataWire::Data(BigBuffer::from(vec![1_u8; 4])),
+            },
+            SerializedBlob {
+                size: 100,
+                content_type: String::new(),
+                file: None,
+                data: BlobDataWire::Blob {
+                    id: WireBlobId::Host(2),
+                    offset: 10,
+                    len: 100,
+                },
+            },
+            SerializedBlob {
+                size: 50,
+                content_type: String::new(),
+                file: None,
+                data: BlobDataWire::Broken,
+            },
+        ];
+        assert!(serialized_blobs_valid(&valid, 4));
+        assert!(!serialized_blobs_valid(&valid, 3));
+
+        let bad_len = vec![SerializedBlob {
+            size: 5,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Data(BigBuffer::from(vec![1_u8; 4])),
+        }];
+        assert!(!serialized_blobs_valid(&bad_len, 10));
+
+        let empty_entry = SerializedBlob {
+            size: 0,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Data(BigBuffer::default()),
+        };
+        assert!(serialized_blobs_valid(
+            &vec![empty_entry.clone(); MAX_BLOB_ITEMS],
+            0
+        ));
+        assert!(!serialized_blobs_valid(
+            &vec![empty_entry; MAX_BLOB_ITEMS + 1],
+            0
+        ));
+
+        let bad_id = vec![SerializedBlob {
+            size: 4,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: WireBlobId::Host(0),
+                offset: 0,
+                len: 4,
+            },
+        }];
+        assert!(!serialized_blobs_valid(&bad_id, 10));
     }
 }

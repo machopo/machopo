@@ -125,6 +125,8 @@ pub struct HistoryEntryParams {
     /// The classic history API's state, as the renderer's engine serialized
     /// it; `None` is `null`.
     pub state: Option<BigBuffer>,
+    /// Serialized `Blob` / `File` side-table entries indexed by `state`.
+    pub blobs: Vec<crate::blob::SerializedBlob>,
     /// Its scroll restoration mode is `"manual"`.
     pub manual_scroll_restoration: bool,
     /// The entry's index, and how many entries there are.
@@ -355,6 +357,13 @@ pub struct TransferableMessage {
     /// The ports it ships, by the ends the router knows: each one its
     /// sender exported (`ExportPort`) or released (`ReleasePort`) just
     /// before, the receiver's once the message reaches it.
+    /// Serialized `Blob` / `File` side-table entries matching the indices
+    /// written after the blob host-object tag.
+    pub blobs: Vec<crate::blob::SerializedBlob>,
+    /// Browser-internal handoff token assigned by the IO thread after resolving
+    /// `blobs` against the sender's capability table; renderers must always
+    /// leave this `None`.
+    pub resolved_blobs_token: Option<u64>,
     pub ports: Vec<crate::PortId>,
     pub locked_to_agent_cluster: bool,
 }
@@ -370,11 +379,19 @@ impl TransferableMessage {
             .fold(self.data.len(), |size, buffer| {
                 size.saturating_add(buffer.data.len())
             });
-        self.image_bitmaps
+        let with_bitmaps = self
+            .image_bitmaps
             .iter()
             .fold(with_buffers, |size, bitmap| {
                 size.saturating_add(bitmap.data.len())
-            })
+            });
+        self.blobs.iter().fold(with_bitmaps, |size, blob| {
+            let inline = match &blob.data {
+                crate::blob::BlobDataWire::Data(bytes) => bytes.len(),
+                crate::blob::BlobDataWire::Blob { .. } | crate::blob::BlobDataWire::Broken => 0,
+            };
+            size.saturating_add(inline)
+        })
     }
 
     /// Checks wire invariants for untrusted renderer messages:
@@ -442,7 +459,11 @@ impl TransferableMessage {
                 return false;
             }
         }
-        true
+        self.resolved_blobs_token.is_none()
+            && crate::blob::serialized_blobs_valid(
+                &self.blobs,
+                crate::blob::MAX_INLINE_BLOB_UPLOAD_BYTES,
+            )
     }
 }
 
@@ -1483,6 +1504,10 @@ pub enum RendererHostMsg {
         url: String,
         replace: bool,
         state: Option<BigBuffer>,
+        blobs: Vec<crate::blob::SerializedBlob>,
+        /// Browser-internal handoff token assigned on the IO thread after
+        /// resolving `blobs`; renderers must always leave this `None`.
+        resolved_blobs_token: Option<u64>,
         navigation_id: Option<u64>,
     },
     /// The renderer shows another document than the one the browser's

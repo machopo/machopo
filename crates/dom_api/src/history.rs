@@ -772,7 +772,7 @@ pub fn traverse_within_document<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
     url: &str,
-    state: Option<Vec<u8>>,
+    state: Option<dom::StoredSerializedValue>,
     manual: bool,
     committed: &mut dyn FnMut(),
 ) -> bool {
@@ -785,7 +785,7 @@ pub fn traverse_within_document<H: ScriptHost>(
         let old_url = document_url(cx, document);
         cx.set_document_url(document, new_url.as_str());
         let history = cx.window_history(window);
-        cx.set_history_state(history, state.map(dom::StoredSerializedValue::from_bytes));
+        cx.set_history_state(history, state);
         cx.set_history_manual_scroll_restoration(history, manual);
         update_target_element(cx, document, &new_url);
         if let Some(old_url) = old_url
@@ -823,7 +823,7 @@ pub fn traverse_within_document<H: ScriptHost>(
 pub fn restore_history<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
-    state: Option<Vec<u8>>,
+    state: Option<dom::StoredSerializedValue>,
     manual: bool,
 ) {
     host.mutate(|cx| {
@@ -835,7 +835,7 @@ pub fn restore_history<H: ScriptHost>(
             return;
         }
         let history = cx.window_history(window);
-        cx.set_history_state(history, state.map(dom::StoredSerializedValue::from_bytes));
+        cx.set_history_state(history, state);
         cx.set_history_manual_scroll_restoration(history, manual);
     });
 }

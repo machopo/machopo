@@ -297,8 +297,7 @@ pub(crate) fn into_transferable(
         .into_iter()
         .map(|end| bridge.export(end))
         .collect();
-    if !blobs.is_empty()
-        || !transferred_resizable_within_limit(&buffers)
+    if !transferred_resizable_within_limit(&buffers)
         || offscreen_canvases.iter().any(|canvas| {
             canvas.placeholder.is_some()
                 || canvas.width > dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
@@ -339,6 +338,7 @@ pub(crate) fn into_transferable(
         array_buffers,
         image_bitmaps,
         offscreen_canvases: wire_canvases,
+        blobs,
         ports,
         locked_to_agent_cluster: !shared.is_empty()
             || !wasm_modules.is_empty()
@@ -400,8 +400,11 @@ pub(crate) fn from_transferable(
             dirty: false,
         })
         .collect();
-    let has_transferred =
-        !buffers.is_empty() || !bitmaps.is_empty() || !offscreen_canvases.is_empty();
+    let blobs = message.blobs;
+    let has_transferred = !buffers.is_empty()
+        || !bitmaps.is_empty()
+        || !offscreen_canvases.is_empty()
+        || !blobs.is_empty();
     SerializedMessage {
         bytes: message.data,
         transferred: has_transferred.then(|| {
@@ -411,7 +414,7 @@ pub(crate) fn from_transferable(
                 wasm_modules: Vec::new(),
                 bitmaps,
                 offscreen_canvases,
-                blobs: Vec::new(),
+                blobs,
             }) as Box<dyn std::any::Any + Send>
         }),
         ports,

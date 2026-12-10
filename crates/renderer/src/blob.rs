@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
 use dom::{
-    BlobBacking, BlobData, BodyData, BodyPart, MAX_REMOTE_BLOB_BYTE_LENGTH,
+    BlobBacking, BlobData, BodyData, BodyPart, FileInfo, MAX_REMOTE_BLOB_BYTE_LENGTH,
     MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
 };
 use dom_api::{BlobReadEvent, BlobReadSink};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::blob::{
-    BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobHostRequest, BlobPartWire, BlobUrlData,
-    MAX_BLOB_BYTE_LENGTH, MAX_INLINE_BLOB_UPLOAD_BYTES, WireBlobId,
+    BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobDataWire, BlobHostRequest, BlobPartWire,
+    BlobUrlData, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS, MAX_INLINE_BLOB_UPLOAD_BYTES,
+    SerializedBlob, WireBlobId, WireFileInfo,
 };
 use protocol::control_channel::BrowserSender;
 use protocol::network::{PostData, RequestBodyPart};
@@ -43,6 +44,159 @@ pub(crate) const fn from_wire_id(id: WireBlobId) -> RemoteBlobId {
         WireBlobId::Host(raw) => RemoteBlobId::Host(raw),
         WireBlobId::Client(raw) => RemoteBlobId::Client(raw),
     }
+}
+
+/// Serializes a structured-clone `Blob`/`File` side table for IPC, returning
+/// both the wire descriptors and keep-alive [`RemoteBlob`] guards that the
+/// caller must drop only after enqueueing the message on the ordered browser
+/// channel. Returns `None` if entry count, byte length, or cumulative inline
+/// byte limits are exceeded.
+pub(crate) fn to_serialized_blobs(
+    blobs: &[BlobData],
+) -> Option<(Vec<SerializedBlob>, Vec<RemoteBlob>)> {
+    if blobs.len() > MAX_BLOB_ITEMS {
+        return None;
+    }
+    let mut inline_total: usize = 0;
+    let mut wire = Vec::with_capacity(blobs.len());
+    let mut guards = Vec::new();
+    for blob in blobs {
+        let size = blob.size();
+        if size > MAX_BLOB_BYTE_LENGTH {
+            return None;
+        }
+        let data = match blob.backing() {
+            BlobBacking::InMemory { .. } => {
+                let shared = blob.shared_bytes();
+                inline_total = inline_total.checked_add(shared.len())?;
+                if inline_total > MAX_INLINE_BLOB_UPLOAD_BYTES {
+                    return None;
+                }
+                BlobDataWire::Data(shared.into())
+            }
+            BlobBacking::Remote { handle, range } => {
+                if size == 0 {
+                    BlobDataWire::Data(BigBuffer::default())
+                } else {
+                    let id = to_wire_id(handle.id());
+                    if !id.is_valid() || range.start.checked_add(size).is_none() {
+                        return None;
+                    }
+                    guards.push(handle.clone());
+                    BlobDataWire::Blob {
+                        id,
+                        offset: range.start,
+                        len: size,
+                    }
+                }
+            }
+            BlobBacking::Broken => BlobDataWire::Broken,
+        };
+        let file = blob.file().map(|info| WireFileInfo {
+            name: info.name.clone(),
+            last_modified: info.last_modified,
+        });
+        wire.push(SerializedBlob {
+            size,
+            content_type: blob.type_().to_owned(),
+            file,
+            data,
+        });
+    }
+    Some((wire, guards))
+}
+
+/// Converts a browser-delivered `SerializedBlob` side table into [`BlobData`]
+/// entries, immediately wrapping every valid wire grant into an RAII
+/// [`RemoteBlob`] so early drops release the browser reference.
+pub(crate) fn from_serialized_blobs(
+    transport: Option<&Arc<RendererBlobTransport>>,
+    blobs: Vec<SerializedBlob>,
+) -> Vec<BlobData> {
+    blobs
+        .into_iter()
+        .map(|entry| {
+            let blob = match entry.data {
+                BlobDataWire::Data(bytes) => {
+                    BlobData::new(bytes.into_bytes().to_vec(), entry.content_type)
+                }
+                BlobDataWire::Blob { id, offset, len } => match transport {
+                    Some(transport) if id.is_valid() => {
+                        let shared: Arc<dyn RemoteBlobTransport> = Arc::clone(transport) as _;
+                        let handle = RemoteBlob::new(from_wire_id(id), shared);
+                        match offset.checked_add(len) {
+                            Some(end) => {
+                                BlobData::from_remote_range(handle, offset..end, entry.content_type)
+                            }
+                            None => {
+                                drop(handle);
+                                BlobData::broken(entry.size, entry.content_type)
+                            }
+                        }
+                    }
+                    _ => BlobData::broken(entry.size, entry.content_type),
+                },
+                BlobDataWire::Broken => BlobData::broken(entry.size, entry.content_type),
+            };
+            match entry.file {
+                Some(info) => blob.with_file(FileInfo {
+                    name: info.name,
+                    last_modified: info.last_modified,
+                }),
+                None => blob,
+            }
+        })
+        .collect()
+}
+
+/// Adopts every valid browser-exported `WireBlobId::Host` entry in `blobs`
+/// into an RAII [`RemoteBlob`] guard without decoding the full descriptor.
+pub(crate) fn adopt_wire_blob_guards(
+    transport: Option<&Arc<RendererBlobTransport>>,
+    blobs: &[SerializedBlob],
+) -> Vec<RemoteBlob> {
+    let Some(transport) = transport else {
+        return Vec::new();
+    };
+    blobs
+        .iter()
+        .filter_map(|entry| match entry.data {
+            BlobDataWire::Blob {
+                id: id @ WireBlobId::Host(_),
+                ..
+            } if id.is_valid() => {
+                let shared: Arc<dyn RemoteBlobTransport> = Arc::clone(transport) as _;
+                Some(RemoteBlob::new(from_wire_id(id), shared))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Releases browser-exported host grants attached to a discarded inbound wire
+/// payload.
+pub(crate) fn drop_unadopted_blobs(
+    transport: Option<&Arc<RendererBlobTransport>>,
+    blobs: &[SerializedBlob],
+) {
+    drop(adopt_wire_blob_guards(transport, blobs));
+}
+
+/// Takes and adopts a [`protocol::renderer::HistoryEntryParams`]'s serialized
+/// state and blob side table immediately at message receipt so discarded
+/// commits and failed traversals never leak host grants.
+pub(crate) fn adopt_history_state(
+    transport: &Arc<RendererBlobTransport>,
+    history: &mut protocol::renderer::HistoryEntryParams,
+) -> Option<dom::StoredSerializedValue> {
+    let blobs = from_serialized_blobs(Some(transport), std::mem::take(&mut history.blobs));
+    history
+        .state
+        .take()
+        .map(|bytes| dom::StoredSerializedValue {
+            bytes: bytes.into_bytes().to_vec(),
+            blobs,
+        })
 }
 
 /// Serializes `data` for `RendererHostMsg::RegisterBlobUrl` without reading

@@ -178,6 +178,9 @@ pub(super) struct ChildCommit<'a> {
     pub(super) origin_source: Option<NodeRoot>,
     /// Its item's state, and where its entry is in the session history.
     pub(super) history: protocol::renderer::HistoryEntryParams,
+    /// History state with immediately adopted browser blob grants extracted
+    /// when `CommitNavigation` was received.
+    pub(super) history_state: Option<dom::StoredSerializedValue>,
     /// The loader the browser gave it.
     pub(super) loader: u64,
     /// What it is sandboxed by, as the browser worked it out.
@@ -418,6 +421,7 @@ impl ActiveRoot<'_> {
         content_language: Option<&str>,
         body: NavigationBody,
         history: &protocol::renderer::HistoryEntryParams,
+        history_state: Option<dom::StoredSerializedValue>,
         time_origin: f64,
         timing: &crate::navigation_timing::NavigationTiming,
         loader: u64,
@@ -587,11 +591,7 @@ impl ActiveRoot<'_> {
                 history.entries_heard,
             ),
         );
-        engine.restore_history(
-            top,
-            history.state.as_deref().map(<[u8]>::to_vec),
-            history.manual_scroll_restoration,
-        );
+        engine.restore_history(top, history_state, history.manual_scroll_restoration);
         let node = engine.dom_mut().read(|cx| cx.node_id(document.get(cx.gc)));
         // Its subresources, its scripts' as it parses too, go through the
         // browser's loader for it.
@@ -1388,6 +1388,7 @@ impl ActiveRoot<'_> {
         document: u64,
         url: &str,
         history: protocol::renderer::HistoryEntryParams,
+        history_state: Option<dom::StoredSerializedValue>,
     ) {
         let frame = self.frame_of_token(token).filter(|frame| {
             self.doc(*frame)
@@ -1426,6 +1427,8 @@ impl ActiveRoot<'_> {
                     url: new_url.as_str().into(),
                     replace: false,
                     state: None,
+                    blobs: Vec::new(),
+                    resolved_blobs_token: None,
                     navigation_id: Some(navigation_id),
                 });
             }
@@ -1433,7 +1436,7 @@ impl ActiveRoot<'_> {
         if !engine.traverse_within_document(
             frame,
             url,
-            history.state.map(Vec::from),
+            history_state,
             history.manual_scroll_restoration,
             &mut committed,
         ) {
@@ -1797,7 +1800,7 @@ impl ActiveRoot<'_> {
             }
             engine.restore_history(
                 frame,
-                history.state.as_deref().map(<[u8]>::to_vec),
+                navigation.history_state.clone(),
                 history.manual_scroll_restoration,
             );
         }
@@ -5332,13 +5335,17 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
+        let (wire, guards) = crate::port_bridge::to_protocol(message.message);
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,
             source_origin: message.source_origin,
             target: message.target,
             target_origin: message.target_origin,
-            message: crate::port_bridge::to_protocol(message.message),
+            message: wire,
         });
+        // Drop remote blob guards only after enqueueing the message in FIFO
+        // order so any `BlobHostRequest::Drop` follows it to the browser.
+        drop(guards);
     }
 
     fn frame_detached(&mut self, frame: protocol::FrameToken) {
@@ -5437,20 +5444,31 @@ impl dom_api::FrameClient for RendererFrameClient {
                 // Every frame's: a child frame's URL is the browser's too
                 // (what its reload loads).
                 if let Some(frame) = asked.frame {
+                    let (wire_state, wire_blobs, blob_guards) = match state.as_ref() {
+                        Some(stored) => match crate::blob::to_serialized_blobs(&stored.blobs) {
+                            Some((blobs, guards)) => (
+                                Some(protocol::BigBuffer::from(stored.bytes.clone())),
+                                blobs,
+                                guards,
+                            ),
+                            None => (None, Vec::new(), Vec::new()),
+                        },
+                        None => (None, Vec::new(), Vec::new()),
+                    };
                     let _ =
                         self.to_browser
                             .send(RendererHostMsg::DidCommitSameDocumentNavigation {
                                 frame,
                                 url: url.clone(),
                                 replace: *replace,
-                                // Cross-process history states carrying `Blob` side-table entries
-                                // are omitted from the wire message until history IPC encodes them.
-                                state: state
-                                    .as_ref()
-                                    .filter(|stored| stored.blobs.is_empty())
-                                    .map(|stored| protocol::BigBuffer::from(stored.bytes.clone())),
+                                state: wire_state,
+                                blobs: wire_blobs,
+                                resolved_blobs_token: None,
                                 navigation_id: None,
                             });
+                    // Drop remote blob guards only after enqueueing the commit
+                    // in FIFO order before any `BlobHostRequest::Drop`.
+                    drop(blob_guards);
                     // A new entry the browser hears of.
                     if !*replace {
                         self.own_history_entries.sent_one();

@@ -1,0 +1,209 @@
+timeout = 300
+
+[[mutant]]
+name = "protocol_serialized_blobs_skips_count_limit"
+file = "crates/protocol/src/blob.rs"
+from = "    if blobs.len() > MAX_BLOB_ITEMS {"
+to = "    if false && blobs.len() > MAX_BLOB_ITEMS {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "protocol",
+    "--lib",
+    "blob::tests::serialized_blobs_valid_checks_lengths_ids_and_inline_cap",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "storage_partition_inline_threshold_off_by_one"
+file = "crates/browser/src/storage_partition.rs"
+from = "                if bytes.len() <= MAX_INLINE_RESOLVED_BLOB_BYTES {"
+to = "                if bytes.len() < MAX_INLINE_RESOLVED_BLOB_BYTES {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "storage_partition::tests::resolve_serialized_blobs_threshold_budget_bounds_and_broken_client",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "storage_partition_over_budget_errors_instead_of_broken"
+file = "crates/browser/src/storage_partition.rs"
+from = "                        Err(_) => ResolvedBlobData::Broken,"
+to = "                        Err(_) => return Err(CapabilityError::OutOfRange),"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "storage_partition::tests::resolve_serialized_blobs_threshold_budget_bounds_and_broken_client",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "storage_partition_broken_client_checked_after_bounds"
+file = "crates/browser/src/storage_partition.rs"
+from = "                if lease.broken_error().is_some() {"
+to = "                if false && lease.broken_error().is_some() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "storage_partition::tests::resolve_serialized_blobs_threshold_budget_bounds_and_broken_client",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "storage_partition_remote_slice_skips_end_check"
+file = "crates/browser/src/storage_partition.rs"
+from = "                } else if end > lease.len() {"
+to = "                } else if false && end > lease.len() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "storage_partition::tests::resolve_serialized_blobs_threshold_budget_bounds_and_broken_client",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "live_renderer_gate_skips_live_check"
+file = "crates/browser/src/storage_partition.rs"
+from = "        if !guard.contains(&renderer_id) {"
+to = "        if false && !guard.contains(&renderer_id) {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "storage_partition::tests::live_renderer_gate_blocks_export_after_unregister_and_forget",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "io_thread_skips_forged_blob_token_check"
+file = "crates/browser/src/render_process_host.rs"
+from = "        if resolved_token.is_some() {"
+to = "        if false && resolved_token.is_some() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "render_process_host::tests::io_thread_validates_blob_tokens_and_same_document_invariants",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "io_thread_same_doc_skips_state_none_guard"
+file = "crates/browser/src/render_process_host.rs"
+from = "                if !blobs.is_empty() && (state.is_none() || navigation_id.is_some()) {"
+to = "                if !blobs.is_empty() && navigation_id.is_some() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "render_process_host::tests::io_thread_validates_blob_tokens_and_same_document_invariants",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "io_thread_same_doc_skips_nav_id_guard"
+file = "crates/browser/src/render_process_host.rs"
+from = "                if !blobs.is_empty() && (state.is_none() || navigation_id.is_some()) {"
+to = "                if !blobs.is_empty() && state.is_none() {"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "render_process_host::tests::io_thread_validates_blob_tokens_and_same_document_invariants",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "port_router_ignores_inline_blob_queue_bytes"
+file = "crates/browser/src/port_router.rs"
+from = "        .saturating_add(blobs.map_or(0, crate::storage_partition::ResolvedBlobs::inline_bytes))"
+to = "        .saturating_add(0)"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "browser",
+    "--lib",
+    "port_router::tests::queued_inline_blobs_count_toward_limit_and_clear_releases_leases",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "port_bridge_closed_port_leaks_blob_grants"
+file = "crates/renderer/src/port_bridge.rs"
+from = "            crate::blob::drop_unadopted_blobs(transport.as_ref(), &message.blobs);"
+to = "            let _ = (&transport, &message.blobs);"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "renderer",
+    "--lib",
+    "port_bridge::tests::port_bridge_blob_grant_lifecycle_on_closed_port_release_and_close",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "port_bridge_releasing_skips_host_blob_guards"
+file = "crates/renderer/src/port_bridge.rs"
+from = "                    crate::blob::adopt_wire_blob_guards(transport.as_ref(), &message.blobs);"
+to = "                    Vec::new();"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "renderer",
+    "--lib",
+    "port_bridge::tests::port_bridge_blob_grant_lifecycle_on_closed_port_release_and_close",
+    "--",
+    "--exact",
+]
+
+[[mutant]]
+name = "port_bridge_close_keeps_blob_transport"
+file = "crates/renderer/src/port_bridge.rs"
+from = "        let blobs = self\n            .blobs\n            .lock()\n            .unwrap_or_else(PoisonError::into_inner)\n            .take();"
+to = "        let blobs = self.blob_transport();"
+test = [
+    "cargo",
+    "test",
+    "-p",
+    "renderer",
+    "--lib",
+    "port_bridge::tests::port_bridge_blob_grant_lifecycle_on_closed_port_release_and_close",
+    "--",
+    "--exact",
+]

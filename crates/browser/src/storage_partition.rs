@@ -2,9 +2,9 @@
 //! `StoragePartition`): its network context (the cookies, the blob URLs),
 //! its `localStorage`, and its per-origin content settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use base::AtomicSequenceNumber;
@@ -12,8 +12,18 @@ use blob_storage::{BlobLease, BlobStorageContext, CapabilityError, RendererId};
 use bytes::Bytes;
 use ipc::data_pipe::Consumer;
 use net::{BlobSource, NetworkContext, NetworkContextParams, UploadBody, UploadBodyPart};
-use protocol::blob::{BlobError, MAX_BLOB_ITEMS};
+use protocol::BigBuffer;
+use protocol::blob::{
+    BlobDataWire, BlobError, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS, MAX_INLINE_BLOB_UPLOAD_BYTES,
+    SerializedBlob, WireFileInfo, serialized_blobs_valid,
+};
 use protocol::network::{RequestBodyPart, request_body_inline_bytes_total};
+
+/// Maximum inline byte size kept directly inside a [`ResolvedBlob`] for
+/// `postMessage`, `MessagePort`, and `history.state` (single IPC hop without
+/// opening a `data_pipe` on readback). Larger inline blobs are registered in
+/// [`BlobStorageContext`] so they stay bounded by the partition memory budget.
+pub(crate) const MAX_INLINE_RESOLVED_BLOB_BYTES: usize = 64 * 1024;
 
 use crate::indexed_db::IndexedDbHost;
 use crate::{ContentSettings, DomStorageContext, Profile, shutdown};
@@ -138,6 +148,298 @@ impl ResolvedPostBodies {
     }
 }
 
+/// Browser-owned backing for one structured-cloned `Blob` / `File` in transit
+/// across processes or held inside session history.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedBlobData {
+    Inline(Bytes),
+    Lease {
+        lease: BlobLease,
+        offset: u64,
+        len: u64,
+    },
+    Broken,
+}
+
+impl PartialEq for ResolvedBlobData {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(left), Self::Inline(right)) => left == right,
+            (
+                Self::Lease {
+                    lease: left_lease,
+                    offset: left_offset,
+                    len: left_len,
+                },
+                Self::Lease {
+                    lease: right_lease,
+                    offset: right_offset,
+                    len: right_len,
+                },
+            ) => {
+                left_lease.id() == right_lease.id()
+                    && left_offset == right_offset
+                    && left_len == right_len
+            }
+            (Self::Broken, Self::Broken) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResolvedBlobData {}
+
+/// One browser-owned `Blob` / `File` side-table entry paired with its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedBlob {
+    pub(crate) size: u64,
+    pub(crate) content_type: String,
+    pub(crate) file: Option<WireFileInfo>,
+    pub(crate) data: ResolvedBlobData,
+}
+
+/// Shared immutable list of [`ResolvedBlob`] entries queued in `PortRouter` or
+/// stored on `FrameNavigationEntry`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedBlobs(Arc<[ResolvedBlob]>);
+
+impl ResolvedBlobs {
+    pub(crate) fn from_vec(entries: Vec<ResolvedBlob>) -> Option<Self> {
+        (!entries.is_empty()).then(|| Self(entries.into()))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[ResolvedBlob] {
+        &self.0
+    }
+
+    /// Total bytes held inline (excluding entries backed by `BlobStorageContext`
+    /// leases, which are already counted against the partition memory budget).
+    pub(crate) fn inline_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .fold(0usize, |total, entry| match &entry.data {
+                ResolvedBlobData::Inline(bytes) => total.saturating_add(bytes.len()),
+                ResolvedBlobData::Lease { .. } | ResolvedBlobData::Broken => total,
+            })
+    }
+}
+
+/// Validates and converts wire [`SerializedBlob`] entries from `renderer` into
+/// browser-owned [`ResolvedBlobs`] in FIFO order on the IO thread.
+///
+/// Inline payloads up to [`MAX_INLINE_RESOLVED_BLOB_BYTES`] stay inline for
+/// single-hop delivery; larger inline payloads are registered in `blobs` (and
+/// downgrade cleanly to [`ResolvedBlobData::Broken`] if the partition memory
+/// budget is exhausted or the context is closing).
+pub(crate) fn resolve_serialized_blobs(
+    blobs: &BlobStorageContext,
+    renderer: RendererId,
+    wire: &[SerializedBlob],
+) -> Result<Option<ResolvedBlobs>, CapabilityError> {
+    if wire.is_empty() {
+        return Ok(None);
+    }
+    if !serialized_blobs_valid(wire, MAX_INLINE_BLOB_UPLOAD_BYTES) {
+        return Err(CapabilityError::InlinePayloadTooLarge);
+    }
+    let mut resolved = Vec::with_capacity(wire.len());
+    for entry in wire {
+        if entry.size > MAX_BLOB_BYTE_LENGTH {
+            return Err(CapabilityError::OutOfRange);
+        }
+        let data = match &entry.data {
+            BlobDataWire::Data(buf) => {
+                if u64::try_from(buf.len()) != Ok(entry.size) {
+                    return Err(CapabilityError::OutOfRange);
+                }
+                let bytes = buf.clone().into_bytes();
+                if bytes.len() <= MAX_INLINE_RESOLVED_BLOB_BYTES {
+                    ResolvedBlobData::Inline(bytes)
+                } else {
+                    match blobs.register_bytes(bytes) {
+                        Ok(lease) => ResolvedBlobData::Lease {
+                            lease,
+                            offset: 0,
+                            len: entry.size,
+                        },
+                        Err(_) => ResolvedBlobData::Broken,
+                    }
+                }
+            }
+            BlobDataWire::Blob { id, offset, len } => {
+                if *len != entry.size {
+                    return Err(CapabilityError::OutOfRange);
+                }
+                let lease = blobs.acquire_from_renderer(renderer, *id)?;
+                let Some(end) = offset.checked_add(*len) else {
+                    return Err(CapabilityError::OutOfRange);
+                };
+                if lease.broken_error().is_some() {
+                    // Asynchronous composite registration may record a 0-byte
+                    // broken entry (e.g. over partition memory budget) while
+                    // the sender still holds the precomputed logical size.
+                    ResolvedBlobData::Broken
+                } else if end > lease.len() {
+                    return Err(CapabilityError::OutOfRange);
+                } else if *len == 0 {
+                    ResolvedBlobData::Inline(Bytes::new())
+                } else {
+                    ResolvedBlobData::Lease {
+                        lease,
+                        offset: *offset,
+                        len: *len,
+                    }
+                }
+            }
+            BlobDataWire::Broken => ResolvedBlobData::Broken,
+        };
+        resolved.push(ResolvedBlob {
+            size: entry.size,
+            content_type: entry.content_type.clone(),
+            file: entry.file.clone(),
+            data,
+        });
+    }
+    Ok(ResolvedBlobs::from_vec(resolved))
+}
+
+/// Browser-internal handoff table bridging `IoThreadHost` and UI-thread
+/// `WebContents` for `RouteMessageEvent` and `DidCommitSameDocumentNavigation`.
+#[derive(Clone)]
+pub(crate) struct ResolvedBlobStore {
+    next_id: Arc<AtomicSequenceNumber<u64>>,
+    entries: Arc<Mutex<HashMap<u64, (u64, ResolvedBlobs)>>>,
+}
+
+impl Default for ResolvedBlobStore {
+    fn default() -> Self {
+        Self {
+            next_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl ResolvedBlobStore {
+    pub(crate) fn insert(&self, renderer_id: u64, blobs: ResolvedBlobs) -> u64 {
+        let token = self.next_id.get_next();
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(token, (renderer_id, blobs));
+        token
+    }
+
+    pub(crate) fn take(&self, token: u64) -> Option<ResolvedBlobs> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&token)
+            .map(|(_, blobs)| blobs)
+    }
+
+    pub(crate) fn forget_renderer(&self, renderer_id: u64) {
+        let mut removed = Vec::new();
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| {
+            if entry.0 == renderer_id {
+                removed.push(entry.1.clone());
+                false
+            } else {
+                true
+            }
+        });
+        drop(guard);
+        drop(removed);
+    }
+
+    fn clear(&self) {
+        let drained: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect();
+        drop(drained);
+    }
+}
+
+/// Synchronizes cross-thread `BlobStorageContext::export_to_renderer` calls
+/// with `IoThreadHost::on_channel_closed` so background or UI threads can never
+/// recreate capability entries for a renderer after `forget_renderer` ran.
+///
+/// Global lock order: `PortRouting` -> `LiveRendererGate` -> `BlobStorageContext`.
+#[derive(Clone, Default)]
+pub(crate) struct LiveRendererGate(Arc<RwLock<HashSet<u64>>>);
+
+impl LiveRendererGate {
+    pub(crate) fn register(&self, renderer_id: u64) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(renderer_id);
+    }
+
+    pub(crate) fn unregister_and_forget(&self, renderer_id: u64, blobs: &BlobStorageContext) {
+        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&renderer_id);
+        blobs.forget_renderer(RendererId(renderer_id));
+    }
+
+    /// Exports `resolved` to `renderer_id` while pinning its membership in the
+    /// live set across `send`. Returns `None` without calling `send` or minting
+    /// any host grants if `resolved` is non-empty and `renderer_id` has already
+    /// disconnected.
+    pub(crate) fn export_blobs_and_send<R>(
+        &self,
+        renderer_id: u64,
+        blobs: &BlobStorageContext,
+        resolved: Option<&ResolvedBlobs>,
+        send: impl FnOnce(Vec<SerializedBlob>) -> R,
+    ) -> Option<R> {
+        let Some(resolved) = resolved.filter(|list| !list.is_empty()) else {
+            return Some(send(Vec::new()));
+        };
+        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if !guard.contains(&renderer_id) {
+            return None;
+        }
+        let target = RendererId(renderer_id);
+        let mut wire = Vec::with_capacity(resolved.as_slice().len());
+        for entry in resolved.as_slice() {
+            let data = match &entry.data {
+                ResolvedBlobData::Inline(bytes) => {
+                    BlobDataWire::Data(BigBuffer::from(bytes.clone()))
+                }
+                ResolvedBlobData::Lease { lease, offset, len } => {
+                    match blobs.export_to_renderer(target, lease) {
+                        Ok(id) => BlobDataWire::Blob {
+                            id,
+                            offset: *offset,
+                            len: *len,
+                        },
+                        Err(_) => BlobDataWire::Broken,
+                    }
+                }
+                ResolvedBlobData::Broken => BlobDataWire::Broken,
+            };
+            wire.push(SerializedBlob {
+                size: entry.size,
+                content_type: entry.content_type.clone(),
+                file: entry.file.clone(),
+                data,
+            });
+        }
+        let out = send(wire);
+        drop(guard);
+        Some(out)
+    }
+}
+
 struct LeaseBlobSource {
     blobs: BlobStorageContext,
     lease: BlobLease,
@@ -222,8 +524,10 @@ pub struct StoragePartition {
     id: StoragePartitionId,
     network: NetworkContext,
     blobs: BlobStorageContext,
+    live_renderers: LiveRendererGate,
     test_blobs: TestBlobRegistry,
     resolved_post_bodies: ResolvedPostBodies,
+    resolved_blobs: ResolvedBlobStore,
     dom_storage: DomStorageContext,
     indexed_db: IndexedDbHost,
     /// The router of the message pipes between its renderers.
@@ -243,15 +547,19 @@ impl StoragePartition {
             ..network
         })?;
         let blobs = BlobStorageContext::new(network.runtime_handle());
+        let live_renderers = LiveRendererGate::default();
+        let ports = crate::port_router::PortRouting::new(blobs.clone(), live_renderers.clone());
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network,
             blobs,
+            live_renderers,
             test_blobs: TestBlobRegistry::default(),
             resolved_post_bodies: ResolvedPostBodies::default(),
+            resolved_blobs: ResolvedBlobStore::default(),
             dom_storage: DomStorageContext::new(profile)?,
             indexed_db: IndexedDbHost::new(profile),
-            ports: crate::port_router::PortRouting::default(),
+            ports,
             content_settings: ContentSettings::new(profile)?,
         })
     }
@@ -272,8 +580,26 @@ impl StoragePartition {
         &self.test_blobs
     }
 
+    pub(crate) fn live_renderers(&self) -> &LiveRendererGate {
+        &self.live_renderers
+    }
+
     pub(crate) fn resolved_post_bodies(&self) -> &ResolvedPostBodies {
         &self.resolved_post_bodies
+    }
+
+    pub(crate) fn resolved_blobs(&self) -> &ResolvedBlobStore {
+        &self.resolved_blobs
+    }
+
+    pub(crate) fn export_blobs_and_send<R>(
+        &self,
+        renderer_id: u64,
+        resolved: Option<&ResolvedBlobs>,
+        send: impl FnOnce(Vec<SerializedBlob>) -> R,
+    ) -> Option<R> {
+        self.live_renderers
+            .export_blobs_and_send(renderer_id, &self.blobs, resolved, send)
     }
 
     /// Registers a named in-memory blob fixture reachable exclusively via
@@ -360,6 +686,8 @@ impl StoragePartition {
         // databases finish closing on Windows.
         self.test_blobs.clear();
         self.resolved_post_bodies.clear();
+        self.resolved_blobs.clear();
+        self.ports.clear();
         self.blobs.close();
         self.content_settings.close();
         self.dom_storage.close();
@@ -382,5 +710,233 @@ impl StoragePartition {
         for what in late {
             shutdown::gave_up(what, "being written", start.elapsed());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::blob_storage::BlobStorageConfig;
+    use protocol::blob::{BlobPartWire, WireBlobId};
+
+    use super::*;
+
+    fn test_network() -> NetworkContext {
+        NetworkContext::start(NetworkContextParams::default()).unwrap()
+    }
+
+    fn inline_wire(len: usize, fill: u8) -> SerializedBlob {
+        SerializedBlob {
+            size: u64::try_from(len).unwrap(),
+            content_type: "application/octet-stream".to_owned(),
+            file: None,
+            data: BlobDataWire::Data(BigBuffer::from(vec![fill; len])),
+        }
+    }
+
+    #[test]
+    fn resolve_serialized_blobs_threshold_budget_bounds_and_broken_client() {
+        let network = test_network();
+        let blobs = BlobStorageContext::with_config(
+            network.runtime_handle(),
+            BlobStorageConfig {
+                partition_memory_budget_bytes: 80 * 1024,
+                ..BlobStorageConfig::default()
+            },
+        );
+        let rid = RendererId(1);
+
+        // Exact 64 KiB boundary remains inline without consuming registry budget.
+        let at_limit = resolve_serialized_blobs(
+            &blobs,
+            rid,
+            &[inline_wire(MAX_INLINE_RESOLVED_BLOB_BYTES, 1)],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            at_limit.as_slice()[0].data,
+            ResolvedBlobData::Inline(ref b) if b.len() == MAX_INLINE_RESOLVED_BLOB_BYTES
+        ));
+        assert_eq!(blobs.total_memory_bytes(), 0);
+
+        // 64 KiB + 1 promotes into BlobStorageContext against the partition budget.
+        let over_len = MAX_INLINE_RESOLVED_BLOB_BYTES + 1;
+        let promoted = resolve_serialized_blobs(&blobs, rid, &[inline_wire(over_len, 2)])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            promoted.as_slice()[0].data,
+            ResolvedBlobData::Lease { offset: 0, len, .. } if len == over_len as u64
+        ));
+        assert_eq!(blobs.total_memory_bytes(), over_len as u64);
+
+        // Exceeding the remaining partition budget degrades to Broken instead of a bad message.
+        let oom = resolve_serialized_blobs(&blobs, rid, &[inline_wire(over_len, 3)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(oom.as_slice()[0].data, ResolvedBlobData::Broken);
+        drop(promoted);
+        assert_eq!(blobs.total_memory_bytes(), 0);
+
+        // Remote slice resolution validates bounds, folds len == 0 to empty Inline, and rejects unknown IDs.
+        let backing = blobs.register_bytes(Bytes::from_static(b"abcdef")).unwrap();
+        let host_id = blobs.export_to_renderer(rid, &backing).unwrap();
+        let slice_wire = SerializedBlob {
+            size: 3,
+            content_type: "text/plain".to_owned(),
+            file: Some(WireFileInfo {
+                name: "a.txt".to_owned(),
+                last_modified: 42,
+            }),
+            data: BlobDataWire::Blob {
+                id: host_id,
+                offset: 2,
+                len: 3,
+            },
+        };
+        let resolved_slice = resolve_serialized_blobs(&blobs, rid, &[slice_wire])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            resolved_slice.as_slice()[0].data,
+            ResolvedBlobData::Lease { ref lease, offset: 2, len: 3 } if lease.id() == backing.id()
+        ));
+        assert_eq!(
+            resolved_slice.as_slice()[0]
+                .file
+                .as_ref()
+                .map(|f| (&*f.name, f.last_modified)),
+            Some(("a.txt", 42))
+        );
+
+        let zero_slice = SerializedBlob {
+            size: 0,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: host_id,
+                offset: 6,
+                len: 0,
+            },
+        };
+        let resolved_zero = resolve_serialized_blobs(&blobs, rid, &[zero_slice])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved_zero.as_slice()[0].data,
+            ResolvedBlobData::Inline(Bytes::new())
+        );
+
+        let out_of_range = SerializedBlob {
+            size: 5,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: host_id,
+                offset: 2,
+                len: 5,
+            },
+        };
+        assert_eq!(
+            resolve_serialized_blobs(&blobs, rid, &[out_of_range]),
+            Err(CapabilityError::OutOfRange)
+        );
+
+        let unknown = SerializedBlob {
+            size: 1,
+            content_type: String::new(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: WireBlobId::Host(999),
+                offset: 0,
+                len: 1,
+            },
+        };
+        assert!(resolve_serialized_blobs(&blobs, rid, &[unknown]).is_err());
+
+        // An async composite client alias that hit OOM is stored as a 0-byte broken entry;
+        // referencing it with its precomputed logical size must downgrade to Broken, not fail.
+        blobs
+            .register_from_renderer(
+                rid,
+                5,
+                vec![BlobPartWire::Data(BigBuffer::from(vec![9; 90 * 1024]))],
+            )
+            .unwrap();
+        let broken_client = SerializedBlob {
+            size: 90 * 1024,
+            content_type: "application/octet-stream".to_owned(),
+            file: None,
+            data: BlobDataWire::Blob {
+                id: WireBlobId::Client(5),
+                offset: 0,
+                len: 90 * 1024,
+            },
+        };
+        let resolved_broken = resolve_serialized_blobs(&blobs, rid, &[broken_client])
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_broken.as_slice()[0].data, ResolvedBlobData::Broken);
+    }
+
+    #[test]
+    fn live_renderer_gate_blocks_export_after_unregister_and_forget() {
+        let network = test_network();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let gate = LiveRendererGate::default();
+        gate.register(7);
+
+        let lease = blobs
+            .register_bytes(Bytes::from_static(b"payload"))
+            .unwrap();
+        let resolved = ResolvedBlobs::from_vec(vec![ResolvedBlob {
+            size: 7,
+            content_type: "text/plain".to_owned(),
+            file: None,
+            data: ResolvedBlobData::Lease {
+                lease,
+                offset: 0,
+                len: 7,
+            },
+        }])
+        .unwrap();
+
+        let exported = gate
+            .export_blobs_and_send(7, &blobs, Some(&resolved), |wire| wire)
+            .expect("live renderer receives exported grant");
+        assert!(matches!(
+            exported.as_slice(),
+            [SerializedBlob {
+                size: 7,
+                data: BlobDataWire::Blob { id: WireBlobId::Host(id), offset: 0, len: 7 },
+                ..
+            }] if *id != 0
+        ));
+        drop(resolved);
+        assert_eq!(blobs.entry_count(), 1);
+
+        gate.unregister_and_forget(7, &blobs);
+        assert_eq!(blobs.entry_count(), 0);
+
+        let fresh = blobs.register_bytes(Bytes::from_static(b"after")).unwrap();
+        let resolved_after = ResolvedBlobs::from_vec(vec![ResolvedBlob {
+            size: 5,
+            content_type: "text/plain".to_owned(),
+            file: None,
+            data: ResolvedBlobData::Lease {
+                lease: fresh,
+                offset: 0,
+                len: 5,
+            },
+        }])
+        .unwrap();
+        let mut called = false;
+        let outcome = gate.export_blobs_and_send(7, &blobs, Some(&resolved_after), |_| {
+            called = true;
+        });
+        assert!(outcome.is_none());
+        assert!(!called);
+        drop(resolved_after);
+        assert_eq!(blobs.entry_count(), 0);
     }
 }

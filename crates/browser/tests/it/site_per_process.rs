@@ -385,6 +385,8 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
             url: format!("{}#spoof", srv.url("/")),
             replace: false,
             state: None,
+            blobs: Vec::new(),
+            resolved_blobs_token: None,
             navigation_id: None,
         },
         RendererHostMsg::BeginNavigation {

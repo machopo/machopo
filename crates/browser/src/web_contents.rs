@@ -1921,16 +1921,25 @@ impl WebContents {
             };
             let kind = NavigationType::HistoryIndex(index);
             let navigation_id = self.navigation_ids.get_next();
-            let history = self.controller.entry_params(&self.frame_tree, frame, kind);
+            let (mut history, history_blobs) =
+                self.controller
+                    .entry_params_with_blobs(&self.frame_tree, frame, kind);
             self.controller.did_start(navigation_id, frame, kind);
             tracing::info!(%url, navigation_id, "navigate within the document");
-            target_handle.send(RendererMsg::CommitSameDocumentNavigation {
-                frame: local_frame,
-                navigation_id,
-                document,
-                url,
-                history,
-            });
+            let _ = self.partition.export_blobs_and_send(
+                target_handle.id().0,
+                history_blobs.as_ref(),
+                |wire| {
+                    history.blobs = wire;
+                    target_handle.send(RendererMsg::CommitSameDocumentNavigation {
+                        frame: local_frame,
+                        navigation_id,
+                        document,
+                        url,
+                        history,
+                    });
+                },
+            );
         }
         true
     }
@@ -1952,7 +1961,9 @@ impl WebContents {
             return self.begin_navigation(hosts, peers, url, kind, asked);
         }
         let navigation_id = self.navigation_ids.get_next();
-        let history = self.controller.entry_params(&self.frame_tree, frame, kind);
+        let history = self
+            .controller
+            .entry_params_with_blobs(&self.frame_tree, frame, kind);
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
@@ -2399,7 +2410,9 @@ impl WebContents {
             BeginNavigationKind::To { .. } => NavigationType::NewEntry,
         };
         let navigation_id = self.navigation_ids.get_next();
-        let history = self.controller.entry_params(&self.frame_tree, frame, kind);
+        let history = self
+            .controller
+            .entry_params_with_blobs(&self.frame_tree, frame, kind);
         self.controller.did_start(navigation_id, frame, kind);
         self.start_navigation(
             hosts,
@@ -3464,7 +3477,9 @@ impl WebContents {
         let navigation_id = self.navigation_ids.get_next();
         self.document_navigation_id = navigation_id;
         let root = self.frame_tree.root();
-        let history = self.controller.entry_params(&self.frame_tree, root, kind);
+        let history = self
+            .controller
+            .entry_params_with_blobs(&self.frame_tree, root, kind);
         self.controller.did_start(navigation_id, root, kind);
         tracing::info!(%url, navigation_id, ?kind, "navigate");
         self.document_navigation_url = Some(url.clone());
@@ -3514,7 +3529,10 @@ impl WebContents {
         navigation_id: u64,
         url: String,
         asked: Asked,
-        history: HistoryEntryParams,
+        history: (
+            HistoryEntryParams,
+            Option<crate::storage_partition::ResolvedBlobs>,
+        ),
         navigation_type: FrameLoadType,
         navigation_start: TimeTicks,
     ) {
@@ -3637,6 +3655,7 @@ impl WebContents {
                 sandbox = sandbox | elsewhere.sandbox;
             }
         }
+        let (history, history_blobs) = history;
         let mut commit_params = CommitParams::new(
             asked.begin.as_ref().map(|begin| begin.id),
             history,
@@ -3644,6 +3663,7 @@ impl WebContents {
             navigation_type,
             sandbox,
         );
+        commit_params.set_history_blobs(history_blobs);
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         if let Some(host) = asked.initiator.and_then(|node| self.frame_tree.host(node)) {
             commit_params.set_initiator(host.renderer_id(), host.local_token);
@@ -5258,13 +5278,26 @@ impl WebContents {
             .copied()
             .unwrap_or(0);
         params.set_history_place(place, heard);
-        let completer =
-            target_handle.commit_navigation(local_frame, params, navigation_id, document, loader);
+        let history_blobs = params.take_history_blobs();
+        let completer = self.partition.export_blobs_and_send(
+            target_handle.id().0,
+            history_blobs.as_ref(),
+            |wire| {
+                params.set_history_blobs_wire(wire);
+                target_handle.commit_navigation(
+                    local_frame,
+                    params,
+                    navigation_id,
+                    document,
+                    loader,
+                )
+            },
+        );
         // The document before is no more: its body stops, and the renderer
         // hears it was aborted after the commit that takes its place (it
         // would commit what it has of it, else).
         drop(before);
-        Some(completer)
+        completer
     }
 
     /// The renderer locked to `lock` was to be given `what` of `requested`'s
@@ -7698,6 +7731,21 @@ impl WebContents {
         target_origin: Option<&str>,
         message: &protocol::renderer::TransferableMessage,
     ) {
+        let resolved_blobs = match message.resolved_blobs_token {
+            Some(token) => match self.partition.resolved_blobs().take(token) {
+                Some(blobs) => Some(blobs),
+                None => {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidBlobRequest,
+                    );
+                }
+            },
+            None => None,
+        };
+        let mut checked_message = message.clone();
+        checked_message.resolved_blobs_token = None;
         let origin = if source_origin == "null" {
             Some(url::Origin::new_opaque())
         } else {
@@ -7719,7 +7767,7 @@ impl WebContents {
                 BadMessageReason::PostMessageInvalidSourceOrigin,
             );
         }
-        if !message.check() {
+        if !checked_message.check() {
             return self.received_bad_message_from(
                 hosts,
                 renderer,
@@ -7791,14 +7839,24 @@ impl WebContents {
         };
         match delivered {
             Some((host, source)) => {
-                let send = || {
-                    host.handle.send(RendererMsg::PostMessageEvent {
-                        target: host.local_token,
-                        source,
-                        source_origin: source_origin.to_owned(),
-                        target_origin: target_origin.map(str::to_owned),
-                        message: message.clone(),
-                    });
+                let mut sent = false;
+                let mut send = || {
+                    let delivered = self.partition.export_blobs_and_send(
+                        host.renderer_id().0,
+                        resolved_blobs.as_ref(),
+                        |wire| {
+                            let mut out = checked_message.clone();
+                            out.blobs = wire;
+                            host.handle.send(RendererMsg::PostMessageEvent {
+                                target: host.local_token,
+                                source,
+                                source_origin: source_origin.to_owned(),
+                                target_origin: target_origin.map(str::to_owned),
+                                message: out,
+                            });
+                        },
+                    );
+                    sent = delivered.is_some();
                 };
                 if message.ports.is_empty() {
                     send();
@@ -7809,6 +7867,9 @@ impl WebContents {
                     // receiver from posting through a port before `arrived_at`
                     // moves it there.
                     ports.deliver_and_arrive(host.renderer_id(), &message.ports, send);
+                    if !sent {
+                        ports.route(|router| router.dropped(&message.ports));
+                    }
                 }
             }
             None => {
@@ -7977,8 +8038,23 @@ impl WebContents {
                 url,
                 replace,
                 state,
+                blobs: _,
+                resolved_blobs_token,
                 navigation_id,
             } => {
+                let state_blobs = match resolved_blobs_token {
+                    Some(token) => match self.partition.resolved_blobs().take(*token) {
+                        Some(blobs) => Some(blobs),
+                        None => {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::InvalidBlobRequest,
+                            );
+                        }
+                    },
+                    None => None,
+                };
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
                     Some(LocalLookup::Retired) => return,
@@ -8013,12 +8089,13 @@ impl WebContents {
                         // since came before it.
                         self.send_history_offset_and_length();
                     }
-                    None => self.controller.did_commit_same_document(
+                    None => self.controller.did_commit_same_document_with_blobs(
                         &self.frame_tree,
                         node,
                         url.clone(),
                         *replace,
                         state.clone(),
+                        state_blobs,
                     ),
                 }
                 let place = self.controller.current_place(&self.frame_tree, node);
@@ -8501,6 +8578,7 @@ impl WebContents {
                 self.partition
                     .resolved_post_bodies()
                     .forget_renderer(renderer.0);
+                self.partition.resolved_blobs().forget_renderer(renderer.0);
                 if let Some(host) = hosts.host_by_id_mut(renderer) {
                     host.ended();
                 }
@@ -9391,6 +9469,7 @@ mod tests {
             None,
             HistoryEntryParams {
                 state: None,
+                blobs: Vec::new(),
                 manual_scroll_restoration: false,
                 index: 0,
                 length: 1,

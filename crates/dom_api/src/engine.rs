@@ -658,6 +658,8 @@ pub struct TransferableMessage {
     pub image_bitmaps: Vec<TransferredImageBitmap>,
     /// Transferred unattached `OffscreenCanvas` dimensions, in transfer-list order.
     pub offscreen_canvases: Vec<TransferredOffscreenCanvas>,
+    /// Serialized `Blob` / `File` entries referenced by host-object tag indices.
+    pub blobs: Vec<dom::BlobData>,
     /// The ports it ships, by the ids their ends have outside this
     /// process (`PortBridge`).
     pub ports: Vec<crate::PortId>,
@@ -1867,7 +1869,7 @@ pub trait ScriptEngine: ParserHost {
         &mut self,
         frame: crate::FrameId,
         url: &str,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
         committed: &mut dyn FnMut(),
     ) -> bool;
@@ -1878,7 +1880,7 @@ pub trait ScriptEngine: ParserHost {
     fn restore_history(
         &mut self,
         frame: crate::FrameId,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
     );
 

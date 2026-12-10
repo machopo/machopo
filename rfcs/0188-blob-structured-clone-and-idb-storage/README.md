@@ -1,7 +1,7 @@
 # RFC 0188：`Blob`/`File` structured clone 與 IndexedDB schema v2 Blob 儲存／GC
 
 - 開始日期：2026-12-10
-- 狀態：🚧 進行中（第 1 段，branch `0188`）
+- 狀態：🚧 進行中（第 2 段，branch `0188`）
 - 細節：無
 - 進度：`progress.md`
 
@@ -53,7 +53,7 @@
 
 （第 1 段實作開始前若有細部邊界選項，屆時單獨確認。）
 
-### 2. 第 2 段：跨行程 `postMessage`／`MessagePort`／`SharedWorker` 與 `history.state`
+### 2. 第 2 段：跨行程 `postMessage`／`MessagePort`／`SharedWorker` 與 `history.state`（決定 `2-1A`）
 
 - **協定擴充**：[crates/protocol/src/blob.rs](../../crates/protocol/src/blob.rs) 統一 `BlobDataWire::{Data(BigBuffer), Blob { id: WireBlobId, offset: u64, len: u64 }, Broken}`、`WireFileInfo`、`SerializedBlob` 與 `serialized_blobs_inline_bytes_total` 驗證輔助函式；[crates/protocol/src/renderer.rs](../../crates/protocol/src/renderer.rs) 與 [crates/dom_api/src/engine.rs](../../crates/dom_api/src/engine.rs) 的 `TransferableMessage`、`DidCommitSameDocumentNavigation`、`HistoryEntryParams` 均增掛 `blobs: Vec<SerializedBlob>`。
 - **Renderer 端生命週期保活**：[crates/renderer/src/port_bridge.rs](../../crates/renderer/src/port_bridge.rs) 與 [crates/renderer/src/render_thread/documents.rs](../../crates/renderer/src/render_thread/documents.rs) 在組裝跨行程訊息時把涉及的 `RemoteBlob` handle 放進送出 guard，直到 `BrowserSender::send` 返回後才 drop；`from_protocol` 注入該 renderer 共用的 `Arc<RendererBlobTransport>` 以即時領養 `WireBlobId::Host`；`port_bridge::on_port_message`（含目標 port 已關閉丟棄分支）確保未派送來訊的 host grant 立即釋放。
@@ -144,6 +144,7 @@
 3. **`0-3C1`（IndexedDB schema v2 儲存結構與讀取路徑）**：磁碟與 `:memory:` 一律將非空 `Blob` 存入單連線 SQLite 的 `blobs (blob_number INTEGER PRIMARY KEY, data BLOB)` 表，搭配 `db_meta.next_blob_number`（不重用 `records.row_id`）、`record_blobs` 1:1 metadata 表（`size == 0` 存 `NULL`）與 `Catalog::rebuild_from_dir` 放寬為 `1..=DB_SCHEMA_VERSION`；為既有 bundled `rusqlite` 加開 `"blob"` feature（零新外部 crate），於 `blob_storage` 新增 `BlobItem::Reader(Arc<dyn BlobChunkReader>)` 分段（64 KiB）`sqlite3_blob_read`；不動 `crates/sql` 的 `EXCLUSIVE` + `TRUNCATE`。不選 `0-3A`（sidecar 檔雙儲存層分裂與小檔稅）、`0-3B`（inline／file 雙分支）與 `0-3C2`（此刻直接改多連線 WAL 拉大範圍）。
 4. **`0-4A`（遠端 `Blob` 寫入排程與空間回收）**：`IndexedDbHost` 增設 per-transaction FIFO pre-fetch 閘門，純 inline 且前方無 staging op 直接通過零額外 hop，含 `Remote` `BlobLease` 者於共用 Tokio runtime 非同步讀成 `Bytes`（單筆上限沿用 `MAX_IPC_PAYLOAD_BYTES = 64 MiB`）再原序寫入 SQLite，避免自複製同庫 `Blob` 自我死鎖；active lease GC 採 `DELETE ... WHERE NOT EXISTS`（無 lease 即時隨 `SAVEPOINT idb_op` 刪，有 lease 延後至 `tx == None` 刪除 + 開庫清掃孤兒列 + `deleteDatabase` 退休改名 `db-<sha256>.deleted-<gen>.sqlite`），並以 `router → blobs.state` 單向鎖序閉合斷線 `export_to_renderer` 競態；SQLite 維持預設 `auto_vacuum = NONE`。不選 `0-4B`（跨 async `zeroblob` 串流寫入與 `INCREMENTAL` 增加複雜度）與 `0-4C`（此刻啟用 `INCREMENTAL` 造成 v1/v2 縮檔不一致）。
 5. **`0-5A`（分階段切法）**：分 4 段落地（第 1 段同行程 clone + `detail` + 本機 `history.state`；第 2 段跨行程訊息／`SharedWorker`／`history.state`；第 3 段 `BlobItem::Reader` + `indexed_db` schema v2／active lease GC 核心；第 4 段 `IndexedDbHost` 串接、DOM key path／backfill、WPT 納管與文件收尾），不選 `0-5B`（合併第 3、4 段導致單段過重）。
+6. **`2-1A`（跨執行緒 `ResolvedBlob` 保存、IO→UI 交接與斷線匯出閘門）**：於 `crates/browser` 定義輕量 `ResolvedBlobs(Arc<[ResolvedBlob]>)`（以 `BlobLease::id()` 實作 `PartialEq`/`Eq`），[port_router.rs](../../crates/browser/src/port_router.rs) 的 `Queued` 與 `Action::Message` 直接附掛 `Option<ResolvedBlobs>`（不耦合 `BlobStorageContext`），由 `IoThreadHost`／`PortRouting` 在進出邊界（含 `PortReleaseDone` 退回的 `pending`）做 resolve／export 並於 `StoragePartition::close()` 補上 `ports.clear()`；`TransferableMessage` 與 `DidCommitSameDocumentNavigation` 沿用 `PostData::resolved_token` 慣例附掛 `resolved_blobs_token: Option<u64>`（renderer 自填 `Some(_)` 判 `BadMessageReason::InvalidBlobRequest`），經 `StoragePartition::resolved_blobs()` 交接至 `WebContents` 與 `FrameNavigationEntry::state_blobs`；同時於 `StoragePartition` 加入單一共用 `live_renderers: RwLock<HashSet<RendererId>>` 閘門（嚴格鎖序 `live_renderers → blobs.state`），供 `WebContents`、`PortRouting` 與第 4 段 `IndexedDbHost` 共用 `export_blobs_and_send` 防止斷線後重建 `renderers[rid]` 洩漏 grant。不選 `2-1B`（直接將 `BlobStorageContext` 注入 `PortRouter`／`NavigationController` 並改寫 `ContentsEvent` 與 `shell` 轉發層）。
 
 ## 待決定
 

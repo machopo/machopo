@@ -27,6 +27,9 @@ pub(super) struct NavigationCommit {
     pub(super) charset: Option<String>,
     pub(super) content_language: Option<String>,
     pub(super) history: HistoryEntryParams,
+    /// History state and immediately adopted browser blob grants extracted
+    /// from `history` upon receiving `CommitNavigation`.
+    pub(super) history_state: Option<dom::StoredSerializedValue>,
     pub(super) navigation_start: ipc::TimeTicks,
     /// Its load as far as its head, with its end once it has one.
     pub(super) loaded: Option<Box<NavigationLoad>>,

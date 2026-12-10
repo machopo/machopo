@@ -856,6 +856,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
                 length: 1,
                 entries_heard: 0,
                 state: None,
+                blobs: Vec::new(),
                 manual_scroll_restoration: false,
             },
             navigation_start: ipc::TimeTicks::now(),

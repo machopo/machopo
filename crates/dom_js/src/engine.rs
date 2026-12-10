@@ -1762,7 +1762,7 @@ impl ScriptEngine for V8Engine {
         &mut self,
         frame: FrameId,
         url: &str,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
         committed: &mut dyn FnMut(),
     ) -> bool {
@@ -1787,7 +1787,7 @@ impl ScriptEngine for V8Engine {
     fn restore_history(
         &mut self,
         frame: FrameId,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
     ) {
         let Some((context, document)) = self.frame_context_and_document(frame) else {

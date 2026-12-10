@@ -602,6 +602,9 @@ struct ThreadState {
     shared: Rc<crate::frame_view::ThreadShared>,
     /// The thread the DOM's `toBlob` files are encoded on, once one is.
     canvas_encoder: Arc<CanvasEncoder>,
+    /// Per-renderer outbound transport shared with `PortBridge` and worker
+    /// threads for adopting and releasing browser-managed `Blob` grants.
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
     /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
     /// Lazy background thread decoding and validating fetched `@font-face`
@@ -855,7 +858,12 @@ impl RenderThread {
         };
         let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
         let canvas_encoder = Arc::new(CanvasEncoder::new(scheduler.clone()));
-        let blob_transport = Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone()));
+        let blob_transport = scheduler
+            .port_bridge()
+            .and_then(|bridge| bridge.blob_transport())
+            .unwrap_or_else(|| {
+                Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone()))
+            });
         let blob_wake_scheduler = Arc::downgrade(&scheduler);
         let blob_readers = crate::blob::BlobReaderManager::new(
             Arc::clone(&blob_transport),
@@ -887,7 +895,7 @@ impl RenderThread {
             worker_agent,
             worker_fonts,
             canvas_encoder.clone(),
-            blob_transport,
+            Arc::clone(&blob_transport),
             scheduler.clone(),
             to_browser.clone(),
         );
@@ -910,6 +918,7 @@ impl RenderThread {
             thread: ThreadState {
                 shared,
                 canvas_encoder,
+                blob_transport,
                 blob_readers,
                 font_decoder,
                 web_fonts,
@@ -2256,13 +2265,17 @@ impl RenderThread {
                 target_origin,
                 message,
             } => {
+                // Adopt browser-exported blob grants immediately so dropping
+                // the message before an engine exists still releases them.
+                let message =
+                    crate::port_bridge::from_protocol(message, Some(&self.thread.blob_transport));
                 if let Some(engine) = &mut self.engine {
                     engine.post_message_event(
                         target,
                         source,
                         source_origin,
                         target_origin,
-                        crate::port_bridge::from_protocol(&message),
+                        message,
                     );
                 }
             }
@@ -2290,7 +2303,7 @@ impl RenderThread {
                 content_language,
                 body,
                 body_pipe,
-                history,
+                mut history,
                 navigation_start,
                 loaded,
                 navigation_type,
@@ -2305,6 +2318,10 @@ impl RenderThread {
                 referrer,
                 referrer_policy,
             } => {
+                // Adopt browser-exported blob grants before any early return so
+                // detached-root or stale commits release them cleanly.
+                let history_state =
+                    crate::blob::adopt_history_state(&self.thread.blob_transport, &mut history);
                 let Some(target) = local_root else {
                     return true;
                 };
@@ -2339,6 +2356,7 @@ impl RenderThread {
                     charset,
                     content_language,
                     history,
+                    history_state,
                     navigation_start,
                     loaded,
                     navigation_type,
@@ -2387,8 +2405,12 @@ impl RenderThread {
                 navigation_id,
                 document,
                 url,
-                history,
+                mut history,
             } => {
+                // Adopt browser-exported blob grants before any early return so
+                // rejected traversals release them cleanly.
+                let history_state =
+                    crate::blob::adopt_history_state(&self.thread.blob_transport, &mut history);
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.commit_same_document_traversal(
                         frame,
@@ -2396,6 +2418,7 @@ impl RenderThread {
                         document,
                         &url,
                         history,
+                        history_state,
                     );
                 }
             }
@@ -2954,6 +2977,7 @@ impl ActiveRoot<'_> {
             charset,
             content_language,
             history,
+            history_state,
             navigation_start,
             loaded,
             navigation_type,
@@ -3015,6 +3039,7 @@ impl ActiveRoot<'_> {
                 content_language.as_deref(),
                 body,
                 &history,
+                history_state,
                 time_origin,
                 timing,
                 loader,
@@ -3050,6 +3075,7 @@ impl ActiveRoot<'_> {
                     url,
                     origin_source: None,
                     history,
+                    history_state,
                     loader,
                     sandbox: sandbox_flags,
                     cross_origin_isolated,
@@ -3125,6 +3151,7 @@ impl ActiveRoot<'_> {
         content_language: Option<&str>,
         body: document_body::NavigationBody,
         history: &HistoryEntryParams,
+        history_state: Option<dom::StoredSerializedValue>,
         time_origin: f64,
         timing: NavigationTiming,
         loader: u64,
@@ -3159,6 +3186,7 @@ impl ActiveRoot<'_> {
             content_language,
             body,
             history,
+            history_state,
             time_origin,
             &timing,
             loader,
@@ -4237,13 +4265,19 @@ mod tests {
             &mut self,
             _: dom_api::FrameId,
             _: &str,
-            _: Option<Vec<u8>>,
+            _: Option<dom::StoredSerializedValue>,
             _: bool,
             _: &mut dyn FnMut(),
         ) -> bool {
             false
         }
-        fn restore_history(&mut self, _: dom_api::FrameId, _: Option<Vec<u8>>, _: bool) {}
+        fn restore_history(
+            &mut self,
+            _: dom_api::FrameId,
+            _: Option<dom::StoredSerializedValue>,
+            _: bool,
+        ) {
+        }
         fn start_pending_animations(&mut self, _: dom_api::FrameId) -> bool {
             false
         }
@@ -4414,6 +4448,7 @@ mod tests {
                 length: 1,
                 entries_heard: 0,
                 state: None,
+                blobs: Vec::new(),
                 manual_scroll_restoration: false,
             },
             navigation_start: ipc::TimeTicks::now(),

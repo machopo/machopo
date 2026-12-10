@@ -1675,7 +1675,7 @@ impl ScriptEngine for WasmEngine {
         &mut self,
         frame: FrameId,
         url: &str,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
         committed: &mut dyn FnMut(),
     ) -> bool {
@@ -1697,7 +1697,7 @@ impl ScriptEngine for WasmEngine {
     fn restore_history(
         &mut self,
         frame: FrameId,
-        state: Option<Vec<u8>>,
+        state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
     ) {
         let Some(document) = self.root_document(frame) else {

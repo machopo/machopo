@@ -325,12 +325,12 @@ fn structured_clone_messaging_performance_detail_and_history_state_preserve_blob
 }
 
 #[test]
-fn cross_process_blob_message_locks_until_wire_support_exists() {
+fn cross_process_blob_message_forwards_blob_side_table() {
     let (mut engine, frame, _, router) = crate::remote_message::subframe();
     engine.run_classic_script(
         frame,
         &ClassicScript {
-            source: "parent.postMessage({ b: new Blob(['x']) }, '*');",
+            source: "parent.postMessage({ b: new Blob(['x'], { type: 'text/plain' }) }, '*');",
             url: "https://b.test/",
             base_url: None,
             line: 1,
@@ -342,5 +342,8 @@ fn cross_process_blob_message_locks_until_wire_support_exists() {
     assert!(engine.run_due_tasks());
     let sent = router.0.borrow();
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].message.locked_to_agent_cluster);
+    assert!(!sent[0].message.locked_to_agent_cluster);
+    assert_eq!(sent[0].message.blobs.len(), 1);
+    assert_eq!(sent[0].message.blobs[0].size(), 1);
+    assert_eq!(sent[0].message.blobs[0].type_(), "text/plain");
 }

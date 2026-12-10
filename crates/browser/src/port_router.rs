@@ -33,7 +33,12 @@ pub(crate) const MAX_PENDING_RELEASES: usize = 64;
 #[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     /// A message for the end with the renderer (`RendererMsg::PortMessage`).
-    Message(RendererId, PortId, TransferableMessage),
+    Message(
+        RendererId,
+        PortId,
+        TransferableMessage,
+        Option<crate::storage_partition::ResolvedBlobs>,
+    ),
     /// The end with the renderer has no other end any more (`PortClosed`).
     Closed(RendererId, PortId),
     /// The renderer gets no more of the end it gives back (`PortReleased`).
@@ -52,7 +57,17 @@ pub(crate) enum Action {
 /// A message that waits, and whose memory it counts as.
 struct Queued {
     message: TransferableMessage,
+    blobs: Option<crate::storage_partition::ResolvedBlobs>,
     sender: RendererId,
+}
+
+fn queued_byte_size(
+    message: &TransferableMessage,
+    blobs: Option<&crate::storage_partition::ResolvedBlobs>,
+) -> usize {
+    message
+        .size()
+        .saturating_add(blobs.map_or(0, crate::storage_partition::ResolvedBlobs::inline_bytes))
 }
 
 /// One end of a pipe. It is with a renderer (`home`), or on its way to one
@@ -188,11 +203,23 @@ impl PortRouter {
     }
 
     /// `PostPortMessage`: `renderer` posted `message` through `from`.
+    #[cfg(test)]
     pub(crate) fn post(
         &mut self,
         renderer: RendererId,
         from: PortId,
         message: TransferableMessage,
+    ) -> Vec<Action> {
+        self.post_with_blobs(renderer, from, message, None)
+    }
+
+    /// `PostPortMessage` carrying pre-resolved browser-owned `blobs`.
+    pub(crate) fn post_with_blobs(
+        &mut self,
+        renderer: RendererId,
+        from: PortId,
+        message: TransferableMessage,
+        blobs: Option<crate::storage_partition::ResolvedBlobs>,
     ) -> Vec<Action> {
         if !message.check() {
             return vec![Action::Bad(renderer)];
@@ -212,7 +239,7 @@ impl PortRouter {
             return vec![Action::Bad(renderer)];
         }
         let to = port.peer;
-        self.deliver(to, message, renderer, &mut actions);
+        self.deliver(to, message, blobs, renderer, &mut actions);
         actions
     }
 
@@ -222,6 +249,7 @@ impl PortRouter {
         &mut self,
         to: PortId,
         message: TransferableMessage,
+        blobs: Option<crate::storage_partition::ResolvedBlobs>,
         sender: RendererId,
         actions: &mut Vec<Action>,
     ) {
@@ -238,11 +266,11 @@ impl PortRouter {
         };
         if let Some(home) = with {
             let shipped = message.ports.clone();
-            actions.push(Action::Message(home, to, message));
+            actions.push(Action::Message(home, to, message, blobs));
             self.arrived(home, &shipped, actions);
             return;
         }
-        let size = message.size();
+        let size = queued_byte_size(&message, blobs.as_ref());
         let by_sender = self.queued_by.get(&sender).copied().unwrap_or(0);
         if port.queued.saturating_add(size) > self.port_limit
             || by_sender.saturating_add(size) > self.sender_limit
@@ -256,7 +284,11 @@ impl PortRouter {
             return;
         }
         port.queued = port.queued.saturating_add(size);
-        port.queue.push_back(Queued { message, sender });
+        port.queue.push_back(Queued {
+            message,
+            blobs,
+            sender,
+        });
         self.queued_by
             .insert(sender, by_sender.saturating_add(size));
     }
@@ -347,10 +379,15 @@ impl PortRouter {
         let queue = std::mem::take(&mut port.queue);
         port.queued = 0;
         let peer_gone = port.peer_gone;
-        for Queued { message, sender } in queue {
-            self.unqueue(sender, message.size());
+        for Queued {
+            message,
+            blobs,
+            sender,
+        } in queue
+        {
+            self.unqueue(sender, queued_byte_size(&message, blobs.as_ref()));
             let shipped = message.ports.clone();
-            actions.push(Action::Message(home, id, message));
+            actions.push(Action::Message(home, id, message, blobs));
             self.arrived(home, &shipped, actions);
         }
         if peer_gone {
@@ -422,13 +459,30 @@ impl PortRouter {
 
     /// `PortReleaseDone`: what reached `renderer` for `port` and no script
     /// took, in order: before whatever came since.
+    #[cfg(test)]
     pub(crate) fn release_done(
         &mut self,
         renderer: RendererId,
         port: PortId,
         pending: Vec<TransferableMessage>,
     ) -> Vec<Action> {
-        if pending.iter().any(|message| !message.check()) {
+        self.release_done_with_blobs(
+            renderer,
+            port,
+            pending.into_iter().map(|message| (message, None)).collect(),
+        )
+    }
+
+    pub(crate) fn release_done_with_blobs(
+        &mut self,
+        renderer: RendererId,
+        port: PortId,
+        pending: Vec<(
+            TransferableMessage,
+            Option<crate::storage_partition::ResolvedBlobs>,
+        )>,
+    ) -> Vec<Action> {
+        if pending.iter().any(|(message, _)| !message.check()) {
             return vec![Action::Bad(renderer)];
         }
         let mut actions = Vec::new();
@@ -436,7 +490,7 @@ impl PortRouter {
         // again, with their messages.
         let shipped: Vec<PortId> = pending
             .iter()
-            .flat_map(|message| message.ports.iter().copied())
+            .flat_map(|(message, _)| message.ports.iter().copied())
             .collect();
         let owned = shipped.iter().all(|id| {
             self.ports
@@ -457,10 +511,11 @@ impl PortRouter {
         found.held = None;
         let peer = found.peer;
         let mut size = 0usize;
-        for message in pending.into_iter().rev() {
-            size = size.saturating_add(message.size());
+        for (message, blobs) in pending.into_iter().rev() {
+            size = size.saturating_add(queued_byte_size(&message, blobs.as_ref()));
             found.queue.push_front(Queued {
                 message,
+                blobs,
                 sender: renderer,
             });
         }
@@ -543,8 +598,13 @@ impl PortRouter {
         let Some(port) = self.ports.remove(&id) else {
             return;
         };
-        for Queued { message, sender } in port.queue {
-            self.unqueue(sender, message.size());
+        for Queued {
+            message,
+            blobs,
+            sender,
+        } in port.queue
+        {
+            self.unqueue(sender, queued_byte_size(&message, blobs.as_ref()));
             self.close_all(&message.ports, actions);
         }
         let Some(peer) = self.ports.get_mut(&port.peer) else {
@@ -582,6 +642,12 @@ pub struct PortRouting(std::sync::Arc<std::sync::Mutex<Routing>>);
 #[derive(Default)]
 struct Routing {
     router: PortRouter,
+    /// Present for partition-owned routers so queued `BlobLease`s are exported
+    /// under `LiveRendererGate` right as a `PortMessage` leaves for `to`.
+    blob_export: Option<(
+        blob_storage::BlobStorageContext,
+        crate::storage_partition::LiveRendererGate,
+    )>,
     /// The way to each renderer that is running.
     renderers: HashMap<RendererId, renderer::RendererSender>,
     /// The lanes there are, by who writes and who reads, and the next
@@ -591,6 +657,24 @@ struct Routing {
 }
 
 impl PortRouting {
+    pub(crate) fn new(
+        blobs: blob_storage::BlobStorageContext,
+        live_renderers: crate::storage_partition::LiveRendererGate,
+    ) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Routing {
+            blob_export: Some((blobs, live_renderers)),
+            ..Routing::default()
+        })))
+    }
+
+    /// Drops every queued port message (and any `BlobLease` it retains) outside
+    /// the router mutex during partition teardown.
+    pub(crate) fn clear(&self) {
+        let mut routing = self.lock();
+        let drained = std::mem::take(&mut routing.router);
+        drop(routing);
+        drop(drained);
+    }
     /// `renderer` is running, reached by `to_renderer`.
     pub(crate) fn renderer_started(
         &self,
@@ -699,8 +783,15 @@ impl Routing {
         let mut fine = true;
         for action in actions {
             match action {
-                Action::Message(to, port, message) => {
-                    self.send(to, RendererMsg::PortMessage { to: port, message });
+                Action::Message(to, port, mut message, blobs) => {
+                    if let Some((context, gate)) = &self.blob_export {
+                        let _ = gate.export_blobs_and_send(to.0, context, blobs.as_ref(), |wire| {
+                            message.blobs = wire;
+                            self.send(to, RendererMsg::PortMessage { to: port, message });
+                        });
+                    } else {
+                        self.send(to, RendererMsg::PortMessage { to: port, message });
+                    }
                 }
                 Action::Closed(to, port) => self.send(to, RendererMsg::PortClosed { port }),
                 Action::Released(to, port) => self.send(to, RendererMsg::PortReleased { port }),
@@ -761,7 +852,7 @@ mod tests {
     }
 
     fn sent(to: RendererId, port: PortId, text: &str, ports: &[PortId]) -> Action {
-        Action::Message(to, port, message(text, ports))
+        Action::Message(to, port, message(text, ports), None)
     }
 
     /// A pipe `A` made, one end with it (`1`) and the other (`2`) with `B`.
@@ -1330,8 +1421,8 @@ mod tests {
                 .filter(|a| matches!(a, Action::Message(..)))
                 .collect::<Vec<_>>(),
             vec![
-                &Action::Message(B, id(2), message("early-1", &[])),
-                &Action::Message(B, id(2), message("early-2", &[])),
+                &Action::Message(B, id(2), message("early-1", &[]), None),
+                &Action::Message(B, id(2), message("early-2", &[]), None),
             ]
         );
 
@@ -1400,7 +1491,7 @@ mod tests {
         let texts: Vec<_> = flushed
             .iter()
             .filter_map(|a| match a {
-                Action::Message(to, port, m) if *to == C && *port == id(2) => {
+                Action::Message(to, port, m, _) if *to == C && *port == id(2) => {
                     Some(String::from_utf8(m.data.to_vec()).unwrap())
                 }
                 _ => None,
@@ -1505,5 +1596,82 @@ mod tests {
         };
         assert_eq!(router.post(A, id(1), bad_bitmap), [Action::Bad(A)]);
         assert_eq!(router.post(A, id(1), bad_canvas), [Action::Bad(A)]);
+    }
+
+    #[test]
+    fn queued_inline_blobs_count_toward_limit_and_clear_releases_leases() {
+        use bytes::Bytes;
+
+        use crate::storage_partition::{
+            LiveRendererGate, ResolvedBlob, ResolvedBlobData, ResolvedBlobs,
+        };
+
+        let network = crate::NetworkContext::start(crate::NetworkContextParams::default()).unwrap();
+        let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
+        let lease = blobs.register_bytes(Bytes::from_static(b"leased")).unwrap();
+        let chunk = Bytes::from(vec![7u8; 64 * 1024]);
+        let mut entries = vec![ResolvedBlob {
+            size: 6,
+            content_type: "text/plain".to_owned(),
+            file: None,
+            data: ResolvedBlobData::Lease {
+                lease,
+                offset: 0,
+                len: 6,
+            },
+        }];
+        for _ in 0..1024 {
+            entries.push(ResolvedBlob {
+                size: 64 * 1024,
+                content_type: String::new(),
+                file: None,
+                data: ResolvedBlobData::Inline(chunk.clone()),
+            });
+        }
+        let full = ResolvedBlobs::from_vec(entries).unwrap();
+        assert_eq!(full.inline_bytes(), PORT_QUEUE_LIMIT);
+
+        let mut router = PortRouter::default();
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        assert!(
+            router
+                .post_with_blobs(A, id(1), message("", &[]), Some(full))
+                .is_empty()
+        );
+        assert_eq!(router.ports[&id(2)].queued, PORT_QUEUE_LIMIT);
+
+        // One extra inline blob byte trips PORT_QUEUE_LIMIT and releases the queued lease.
+        let one_more = ResolvedBlobs::from_vec(vec![ResolvedBlob {
+            size: 1,
+            content_type: String::new(),
+            file: None,
+            data: ResolvedBlobData::Inline(Bytes::from_static(b"x")),
+        }])
+        .unwrap();
+        assert_eq!(
+            router.post_with_blobs(A, id(1), message("", &[]), Some(one_more)),
+            [Action::OverLimit(A), Action::Closed(A, id(1))]
+        );
+        assert_eq!(blobs.entry_count(), 0);
+
+        // PortRouting::clear() drops queued leases during partition teardown.
+        let gate = LiveRendererGate::default();
+        let routing = PortRouting::new(blobs.clone(), gate);
+        let leased = ResolvedBlobs::from_vec(vec![ResolvedBlob {
+            size: 4,
+            content_type: String::new(),
+            file: None,
+            data: ResolvedBlobData::Lease {
+                lease: blobs.register_bytes(Bytes::from_static(b"hold")).unwrap(),
+                offset: 0,
+                len: 4,
+            },
+        }])
+        .unwrap();
+        assert!(routing.route(|r| r.export(A, id(4), id(3))));
+        assert!(routing.route(|r| r.post_with_blobs(A, id(3), message("", &[]), Some(leased))));
+        assert_eq!(blobs.entry_count(), 1);
+        routing.clear();
+        assert_eq!(blobs.entry_count(), 0);
     }
 }

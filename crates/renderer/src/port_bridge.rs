@@ -16,10 +16,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use dom::PortEnd;
+use dom::{PortEnd, RemoteBlob};
 use dom_api::{MessageCodec, PortId};
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::{RendererHostMsg, RendererMsg, TransferableMessage};
+
+use crate::blob::RendererBlobTransport;
+
+/// Wire message paired with keep-alive [`RemoteBlob`] handles pinning its
+/// referenced grants until the message is enqueued back toward the browser.
+type GuardedWireMessage = (TransferableMessage, Vec<RemoteBlob>);
 
 /// An end the bridge holds for a port in another process.
 struct Bridged {
@@ -48,7 +54,7 @@ struct Ports {
     /// The ports this renderer is giving back (`ReleasePort`), queued in FIFO
     /// order so a boomerang transfer (`A -> B -> A -> C`) before the first
     /// `PortReleased` never overwrites the earlier release's pending messages.
-    releasing: HashMap<PortId, VecDeque<Vec<TransferableMessage>>>,
+    releasing: HashMap<PortId, VecDeque<Vec<GuardedWireMessage>>>,
 }
 
 pub(crate) struct PortBridge {
@@ -57,6 +63,11 @@ pub(crate) struct PortBridge {
     /// bridge outlives the main thread (whoever sends the renderer
     /// messages holds its scheduler, which holds the bridge).
     to_browser: Mutex<Option<BrowserSender>>,
+    /// The renderer's single outbound blob registry transport, shared with
+    /// `RenderThread` and every worker thread so `Client` aliases never
+    /// collide. Cleared in `close()` alongside `to_browser` so in-process
+    /// teardown does not keep the channel sender alive.
+    blobs: Mutex<Option<Arc<RendererBlobTransport>>>,
     /// The engine's, once there is one: no port exists before.
     codec: OnceLock<Arc<dyn MessageCodec>>,
     ports: Mutex<Ports>,
@@ -84,65 +95,85 @@ const _: () = assert!(
     protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION == dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
 );
 
-/// A message as the engine has it outside the process, for the channel.
+/// A message as the engine has it outside the process, for the channel,
+/// together with keep-alive [`RemoteBlob`] handles that must stay alive until
+/// the wire message has been enqueued onto the browser channel.
 ///
 /// If a legitimate sender exceeds any cross-process transfer limit (resizable
-/// buffers, `ImageBitmap` pixels, or `OffscreenCanvas` bounds), strips the
-/// payload and marks the message `locked_to_agent_cluster` so the receiver
-/// fires `messageerror` without terminating the sender as a bad message
-/// (exported ports stay attached so the browser router accounts for them
-/// cleanly).
-pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> TransferableMessage {
+/// buffers, `ImageBitmap` pixels, `OffscreenCanvas` bounds, or serialized blob
+/// count/inline-byte limits), strips the payload and marks the message
+/// `locked_to_agent_cluster` so the receiver fires `messageerror` without
+/// terminating the sender as a bad message (exported ports stay attached so
+/// the browser router accounts for them cleanly).
+pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireMessage {
+    let degraded = |ports| {
+        (
+            TransferableMessage {
+                ports,
+                locked_to_agent_cluster: true,
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+    };
     if !dom_api::resizable_buffers_within_limit(&message.array_buffers)
         || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
         || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
     {
-        return TransferableMessage {
+        return degraded(message.ports);
+    }
+    let Some((blobs, guards)) = crate::blob::to_serialized_blobs(&message.blobs) else {
+        return degraded(message.ports);
+    };
+    (
+        TransferableMessage {
+            data: message.data.into(),
+            array_buffers: message
+                .array_buffers
+                .into_iter()
+                .map(|buffer| protocol::renderer::TransferredArrayBuffer {
+                    data: buffer.bytes.into(),
+                    max_byte_length: buffer.max_byte_length,
+                })
+                .collect(),
+            image_bitmaps: message
+                .image_bitmaps
+                .into_iter()
+                .map(|bitmap| protocol::renderer::TransferredImageBitmap {
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    premultiplied: bitmap.premultiplied,
+                    data: bitmap.bytes.into(),
+                })
+                .collect(),
+            offscreen_canvases: message
+                .offscreen_canvases
+                .into_iter()
+                .map(|canvas| protocol::renderer::TransferredOffscreenCanvas {
+                    width: canvas.width,
+                    height: canvas.height,
+                })
+                .collect(),
+            blobs,
+            resolved_blobs_token: None,
             ports: message.ports,
-            locked_to_agent_cluster: true,
-            ..Default::default()
-        };
-    }
-    TransferableMessage {
-        data: message.data.into(),
-        array_buffers: message
-            .array_buffers
-            .into_iter()
-            .map(|buffer| protocol::renderer::TransferredArrayBuffer {
-                data: buffer.bytes.into(),
-                max_byte_length: buffer.max_byte_length,
-            })
-            .collect(),
-        image_bitmaps: message
-            .image_bitmaps
-            .into_iter()
-            .map(|bitmap| protocol::renderer::TransferredImageBitmap {
-                width: bitmap.width,
-                height: bitmap.height,
-                premultiplied: bitmap.premultiplied,
-                data: bitmap.bytes.into(),
-            })
-            .collect(),
-        offscreen_canvases: message
-            .offscreen_canvases
-            .into_iter()
-            .map(|canvas| protocol::renderer::TransferredOffscreenCanvas {
-                width: canvas.width,
-                height: canvas.height,
-            })
-            .collect(),
-        ports: message.ports,
-        locked_to_agent_cluster: message.locked_to_agent_cluster,
-    }
+            locked_to_agent_cluster: message.locked_to_agent_cluster,
+        },
+        guards,
+    )
 }
 
-/// A message from the channel, for the engine.
-pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::TransferableMessage {
+/// A message from the channel, for the engine, immediately adopting any
+/// browser-exported blob capability grants against `transport`.
+pub(crate) fn from_protocol(
+    message: TransferableMessage,
+    transport: Option<&Arc<RendererBlobTransport>>,
+) -> dom_api::TransferableMessage {
     dom_api::TransferableMessage {
         data: message.data.to_vec(),
         array_buffers: message
             .array_buffers
-            .iter()
+            .into_iter()
             .map(|buffer| dom_api::TransferredArrayBuffer {
                 bytes: buffer.data.to_vec(),
                 max_byte_length: buffer.max_byte_length,
@@ -150,7 +181,7 @@ pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::Transfera
             .collect(),
         image_bitmaps: message
             .image_bitmaps
-            .iter()
+            .into_iter()
             .map(|bitmap| dom_api::TransferredImageBitmap {
                 width: bitmap.width,
                 height: bitmap.height,
@@ -160,13 +191,14 @@ pub(crate) fn from_protocol(message: &TransferableMessage) -> dom_api::Transfera
             .collect(),
         offscreen_canvases: message
             .offscreen_canvases
-            .iter()
+            .into_iter()
             .map(|canvas| dom_api::TransferredOffscreenCanvas {
                 width: canvas.width,
                 height: canvas.height,
             })
             .collect(),
-        ports: message.ports.clone(),
+        blobs: crate::blob::from_serialized_blobs(transport, message.blobs),
+        ports: message.ports,
         locked_to_agent_cluster: message.locked_to_agent_cluster,
     }
 }
@@ -175,14 +207,25 @@ impl PortBridge {
     /// `to_browser`: the renderer's own way to the browser (bound to no
     /// local root: the router's messages are the process's).
     pub(crate) fn new(to_browser: BrowserSender) -> Arc<Self> {
+        let blobs = Arc::new(RendererBlobTransport::new(to_browser.clone()));
         Arc::new_cyclic(|this| Self {
             to_browser: Mutex::new(Some(to_browser)),
+            blobs: Mutex::new(Some(blobs)),
             codec: OnceLock::new(),
             ports: Mutex::new(Ports::default()),
             this: this.clone(),
             #[cfg(test)]
             sent_in: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns this renderer's shared [`RendererBlobTransport`] while the
+    /// bridge remains open.
+    pub(crate) fn blob_transport(&self) -> Option<Arc<RendererBlobTransport>> {
+        self.blobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The engine's codec, as the engine is made.
@@ -224,8 +267,15 @@ impl PortBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         drop(to_browser);
+        let blobs = self
+            .blobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(blobs);
         let ports = std::mem::take(&mut *self.lock());
-        // Dropped once the lock is let go: an end dropped wakes the other.
+        // Dropped once the lock is let go: an end dropped wakes the other and
+        // releases any guarded wire messages held for pending port releases.
         drop(ports);
     }
 
@@ -293,12 +343,16 @@ impl PortBridge {
             .unwrap_or_else(PoisonError::into_inner);
         let closed = bridged.end.is_peer_closed();
         for message in bridged.end.drain() {
-            let message = to_protocol(codec.encode(message, self));
+            let (message, guards) = to_protocol(codec.encode(message, self));
             let lane = bridged.lane.lock().unwrap_or_else(PoisonError::into_inner);
             self.send_in_lane(
                 RendererHostMsg::PostPortMessage { from: id, message },
                 *lane,
             );
+            drop(lane);
+            // Drop blob keep-alive guards strictly after enqueueing on the
+            // ordered browser channel so any `BlobHostRequest::Drop` follows.
+            drop(guards);
         }
         closed
     }
@@ -375,10 +429,15 @@ impl PortBridge {
                     next
                 };
                 if let Some(pending) = pending {
+                    let (messages, guards): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
                     self.send(RendererHostMsg::PortReleaseDone {
                         port: *port,
-                        pending,
+                        pending: messages,
                     });
+                    // Drop adopted/outgoing blob guards only after the browser
+                    // release message is queued so host refs stay live until
+                    // the IO thread re-acquires them in FIFO order.
+                    drop(guards);
                 }
             }
             _ => return false,
@@ -393,27 +452,31 @@ impl PortBridge {
     /// (or it would find that memory still taken, and send its next by
     /// the slower way).
     pub(crate) fn on_port_message(&self, to: PortId, message: TransferableMessage) {
+        let transport = self.blob_transport();
         // Sent before the router heard this renderer gave the port back:
-        // it goes back with the rest, the ports it ships with it.
+        // it goes back with the rest, the ports and blob grants it ships with
+        // it guarded until `PortReleaseDone` is enqueued.
         {
             let mut ports = self.lock();
             if let Some(pending) = ports.releasing.get_mut(&to).and_then(VecDeque::front_mut) {
-                pending.push(message);
+                let guards =
+                    crate::blob::adopt_wire_blob_guards(transport.as_ref(), &message.blobs);
+                pending.push((message, guards));
                 return;
             }
         }
         let bridged = self.lock().bridged.get(&to).cloned();
         let (Some(bridged), Some(codec)) = (bridged, self.codec.get()) else {
             // No such port here (closed as the message was on its way):
-            // the ports it ships are nobody's.
+            // the ports and browser blob grants it ships are nobody's.
+            crate::blob::drop_unadopted_blobs(transport.as_ref(), &message.blobs);
             for &port in &message.ports {
                 self.send(RendererHostMsg::ClosePort { port });
             }
             return;
         };
         self.expect(&message.ports);
-        let read = from_protocol(&message);
-        drop(message);
+        let read = from_protocol(message, transport.as_ref());
         let message = codec.decode(read, self);
         // Its port closed: the message is dropped, and the ends of the
         // ports it ships with it (which the bridge then closes).
@@ -1008,13 +1071,15 @@ mod tests {
                 width: 300,
                 height: 150,
             }],
+            blobs: Vec::new(),
             ports: vec![port],
             locked_to_agent_cluster: false,
         };
-        let wire = to_protocol(ok.clone());
+        let (wire, guards) = to_protocol(ok.clone());
+        assert!(guards.is_empty());
         assert!(wire.check());
         assert!(!wire.locked_to_agent_cluster);
-        assert_eq!(from_protocol(&wire), ok);
+        assert_eq!(from_protocol(wire, None), ok);
 
         let over = dom_api::TransferableMessage {
             data: vec![9, 9],
@@ -1025,7 +1090,7 @@ mod tests {
             ports: vec![port],
             ..Default::default()
         };
-        let degraded = to_protocol(over);
+        let (degraded, _) = to_protocol(over);
         assert!(degraded.check());
         assert!(degraded.locked_to_agent_cluster);
         assert!(degraded.data.is_empty());
@@ -1045,10 +1110,107 @@ mod tests {
             ports: vec![port],
             ..Default::default()
         };
-        let degraded_bmp = to_protocol(bad_bitmap);
+        let (degraded_bmp, _) = to_protocol(bad_bitmap);
         assert!(degraded_bmp.check());
         assert!(degraded_bmp.locked_to_agent_cluster);
         assert!(degraded_bmp.image_bitmaps.is_empty());
         assert_eq!(degraded_bmp.ports, vec![port]);
+    }
+
+    #[test]
+    fn port_bridge_blob_grant_lifecycle_on_closed_port_release_and_close() {
+        use protocol::blob::{
+            BlobDataWire, BlobHostRequest, MAX_BLOB_ITEMS, SerializedBlob, WireBlobId,
+        };
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let bridge = PortBridge::new(tx.into());
+        bridge.set_codec(Arc::new(Bytes));
+        let host_msg = |raw_id: u64| TransferableMessage {
+            blobs: vec![SerializedBlob {
+                size: 4,
+                content_type: "text/plain".to_owned(),
+                file: None,
+                data: BlobDataWire::Blob {
+                    id: WireBlobId::Host(raw_id),
+                    offset: 0,
+                    len: 4,
+                },
+            }],
+            ..Default::default()
+        };
+
+        // Inbound message for a closed/unknown port drops its host grant immediately.
+        let unknown = PortId([1; 16]);
+        bridge.on_port_message(unknown, host_msg(11));
+        assert!(matches!(
+            sent(&rx).as_slice(),
+            [RendererHostMsg::Blob(BlobHostRequest::Drop {
+                id: WireBlobId::Host(11)
+            })]
+        ));
+
+        // Inbound message arriving while a port is releasing stays pinned until
+        // PortReleaseDone is enqueued, followed in FIFO order by BlobHostRequest::Drop.
+        let moving = PortId([2; 16]);
+        let page = bridge.accept(moving);
+        assert_eq!(bridge.export(page), moving);
+        assert!(matches!(
+            sent(&rx).as_slice(),
+            [RendererHostMsg::ReleasePort { port }] if *port == moving
+        ));
+        bridge.on_port_message(moving, host_msg(22));
+        assert!(
+            sent(&rx).is_empty(),
+            "grant must stay alive until release completes"
+        );
+
+        assert!(bridge.on_message(&RendererMsg::PortReleased { port: moving }));
+        let drained = sent(&rx);
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(
+            &drained[0],
+            RendererHostMsg::PortReleaseDone { port, pending }
+                if *port == moving
+                    && matches!(
+                        pending.as_slice(),
+                        [TransferableMessage { blobs, .. }]
+                            if matches!(
+                                blobs.as_slice(),
+                                [SerializedBlob {
+                                    data: BlobDataWire::Blob { id: WireBlobId::Host(22), .. },
+                                    ..
+                                }]
+                            )
+                    )
+        ));
+        assert!(matches!(
+            &drained[1],
+            RendererHostMsg::Blob(BlobHostRequest::Drop {
+                id: WireBlobId::Host(22)
+            })
+        ));
+
+        // Exceeding MAX_BLOB_ITEMS degrades cleanly while preserving exported ports.
+        let port = PortId([9; 16]);
+        let too_many = dom_api::TransferableMessage {
+            blobs: vec![dom::BlobData::new(Vec::new(), String::new()); MAX_BLOB_ITEMS + 1],
+            ports: vec![port],
+            ..Default::default()
+        };
+        let (degraded, guards) = to_protocol(too_many);
+        assert!(guards.is_empty());
+        assert!(degraded.locked_to_agent_cluster);
+        assert!(degraded.blobs.is_empty());
+        assert_eq!(degraded.ports, vec![port]);
+
+        // Closing the bridge releases RendererBlobTransport so the channel disconnects.
+        assert!(bridge.blob_transport().is_some());
+        bridge.close();
+        assert!(bridge.blob_transport().is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
     }
 }

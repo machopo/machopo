@@ -3012,6 +3012,8 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
             url: server.url("/#frag"),
             replace: false,
             state: None,
+            blobs: Vec::new(),
+            resolved_blobs_token: None,
             navigation_id: None,
         },
     );

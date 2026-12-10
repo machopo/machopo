@@ -432,6 +432,8 @@ fn blocked_popups_lifecycle_across_navigation_reload_subframe_and_crash() {
         url: srv.url("/#sec"),
         replace: false,
         state: None,
+        blobs: Vec::new(),
+        resolved_blobs_token: None,
         navigation_id: None,
     });
     assert_eq!(tab.blocked_popups().len(), 1);

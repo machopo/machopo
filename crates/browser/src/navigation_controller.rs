@@ -38,6 +38,9 @@ pub struct FrameNavigationEntry {
     /// The classic history API's state, as the renderer serialized it;
     /// `None` is `null` (part of Chromium's `PageState`).
     pub state: Option<protocol::BigBuffer>,
+    /// Browser-resolved `Blob`/`File` side table paired with `state`
+    /// (`blobs[i]` matches `BLOB_INDEX_TAG` index `i`).
+    pub(crate) state_blobs: Option<crate::storage_partition::ResolvedBlobs>,
     /// Its scroll restoration mode is `"manual"`.
     pub manual_scroll_restoration: bool,
     /// A main frame's: the site of the document it committed, which a
@@ -416,21 +419,34 @@ impl NavigationController {
         );
     }
 
-    /// What the renderer is told of the item `frame`'s navigation of
-    /// `kind` will commit to, as things are now: its state, and its entry's
-    /// place.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
-                  keeps those up to it; a history navigation sets it to one it checked is there), \
-                  and so is a history navigation's checked above"
-    )]
+    #[cfg(test)]
     pub(crate) fn entry_params(
         &self,
         tree: &FrameTree,
         frame: FrameTreeNodeId,
         kind: NavigationType,
     ) -> HistoryEntryParams {
+        self.entry_params_with_blobs(tree, frame, kind).0
+    }
+
+    /// What the renderer is told of the item `frame`'s navigation of
+    /// `kind` will commit to, as things are now: its state, resolved blob
+    /// side table, and its entry's place.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`current` is one of `entries`' indices (`push` sets it to the one it pushes and \
+                  keeps those up to it; a history navigation sets it to one it checked is there), \
+                  and so is a history navigation's checked above"
+    )]
+    pub(crate) fn entry_params_with_blobs(
+        &self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        kind: NavigationType,
+    ) -> (
+        HistoryEntryParams,
+        Option<crate::storage_partition::ResolvedBlobs>,
+    ) {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let len = self.entries.len();
         let item_in = |index: usize| {
@@ -444,14 +460,18 @@ impl NavigationController {
             _ => None,
         };
         let (index, length) = self.place(kind);
-        HistoryEntryParams {
-            state: item.and_then(|item| item.state.clone()),
-            manual_scroll_restoration: item.is_some_and(|item| item.manual_scroll_restoration),
-            index: count(index),
-            length: count(length),
-            // `WebContents`'s, which goes in as it commits.
-            entries_heard: 0,
-        }
+        (
+            HistoryEntryParams {
+                state: item.and_then(|item| item.state.clone()),
+                blobs: Vec::new(),
+                manual_scroll_restoration: item.is_some_and(|item| item.manual_scroll_restoration),
+                index: count(index),
+                length: count(length),
+                // `WebContents`'s, which goes in as it commits.
+                entries_heard: 0,
+            },
+            item.and_then(|item| item.state_blobs.clone()),
+        )
     }
 
     /// Where the entry navigation `navigation_id` commits to will be, and
@@ -835,6 +855,18 @@ impl NavigationController {
     /// item's new URL and state. A frame with no place in the current entry
     /// (on its initial `about:blank`, its document the browser's 0: none it
     /// committed) gets one, if its parent has one.
+    #[cfg(test)]
+    pub(crate) fn did_commit_same_document(
+        &mut self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        url: String,
+        replace: bool,
+        state: Option<protocol::BigBuffer>,
+    ) {
+        self.did_commit_same_document_with_blobs(tree, frame, url, replace, state, None);
+    }
+
     #[expect(
         clippy::indexing_slicing,
         clippy::expect_used,
@@ -844,13 +876,14 @@ impl NavigationController {
                   is in `items` (`new_item` puts it there, `sweep` drops only those no place \
                   names)"
     )]
-    pub(crate) fn did_commit_same_document(
+    pub(crate) fn did_commit_same_document_with_blobs(
         &mut self,
         tree: &FrameTree,
         frame: FrameTreeNodeId,
         url: String,
         replace: bool,
         state: Option<protocol::BigBuffer>,
+        state_blobs: Option<crate::storage_partition::ResolvedBlobs>,
     ) {
         let Some(path) = path(tree, frame) else {
             return;
@@ -858,10 +891,9 @@ impl NavigationController {
         let Some(current) = self.current else {
             if path.is_empty() {
                 let entry = self.new_entry(url, 0, false);
-                self.items
-                    .get_mut(&entry.root.item)
-                    .expect("just made")
-                    .state = state;
+                let item = self.items.get_mut(&entry.root.item).expect("just made");
+                item.state = state;
+                item.state_blobs = state_blobs;
                 self.push(entry);
             }
             return;
@@ -876,11 +908,14 @@ impl NavigationController {
                 let item = self.items.get_mut(&before.item).expect("an entry's");
                 item.url = url;
                 item.state = state;
+                item.state_blobs = state_blobs;
                 return;
             }
             None if replace => {
                 let item = self.new_item(url, 0);
-                self.items.get_mut(&item).expect("just made").state = state;
+                let entry_item = self.items.get_mut(&item).expect("just made");
+                entry_item.state = state;
+                entry_item.state_blobs = state_blobs;
                 self.entries[current].root.place(&path, item);
                 return self.sweep();
             }
@@ -897,6 +932,7 @@ impl NavigationController {
                 url,
                 document: before.document,
                 state,
+                state_blobs,
                 manual_scroll_restoration: before.manual_scroll_restoration,
                 // The same document's.
                 site_info: before.site_info,

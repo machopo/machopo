@@ -520,3 +520,172 @@ fn form_multipart_post_streams_remote_file_blob() {
     assert!(body.contains("filename=\"doc.txt\""));
     assert!(body.contains("form-remote-payload"));
 }
+
+#[test]
+fn cross_process_structured_clone_window_port_shared_worker_and_history() {
+    // Prefix "PRE-" + payload "cross-proc-remote" (17 bytes at offset 4) + suffix "-POST".
+    let temp = TempFile::create(b"PRE-cross-proc-remote-POST");
+    let main_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        const assert = (c, m) => { if (!c) throw new Error(m || "assertion failed"); };
+        const bigText = "B".repeat(70 * 1024);
+        (async () => {
+            try {
+                const small = new Blob(["small-ok"], { type: "text/plain" });
+                const file = new File(["file-ok"], "report.txt", {
+                    type: "text/plain",
+                    lastModified: 1700000123456,
+                });
+                const big = new Blob([bigText], { type: "application/octet-stream" });
+                const remote = await testRunner.createTestRemoteBlob("file");
+                const remoteSlice = remote.slice(6, 17, "text/plain");
+                assert(await remoteSlice.text() === "proc-remote", "initial remote slice");
+
+                // 1. Cross-site iframe window.postMessage + transferred MessagePort round-trip.
+                const iframe = document.createElement("iframe");
+                const childOrigin = location.origin.replace("127.0.0.1", "localhost");
+                const portReply = await new Promise((resolve, reject) => {
+                    const ch = new MessageChannel();
+                    ch.port1.onmessage = e => resolve(e.data);
+                    ch.port1.onmessageerror = () => reject(new Error("port1 messageerror"));
+                    window.addEventListener("message", e => {
+                        if (e.data === "child-ready") {
+                            iframe.contentWindow.postMessage(
+                                { pair: [small, small], file, big, remoteSlice, port: ch.port2 },
+                                childOrigin,
+                                [ch.port2],
+                            );
+                        }
+                    });
+                    iframe.src = childOrigin + "/child";
+                    document.body.appendChild(iframe);
+                });
+                assert(portReply.ok === true, "child error: " + portReply.err);
+                assert(portReply.echo instanceof File, "port echo is File");
+                assert(portReply.echo.name === "reply.txt", "port echo name");
+                assert(portReply.echo.lastModified === 4242, "port echo lastModified");
+                assert(await portReply.echo.text() === "from-child", "port echo text");
+                assert(await portReply.composed.text() === "proc-remote:pong", "port composed remote text");
+
+                // 2. Cross-process SharedWorker port round-trip (including transferred MessagePort).
+                const sw = new SharedWorker("/shared.js");
+                const swReply = await new Promise((resolve, reject) => {
+                    const ch = new MessageChannel();
+                    ch.port1.onmessage = e => resolve(e.data);
+                    ch.port1.onmessageerror = () => reject(new Error("sw port1 messageerror"));
+                    sw.port.postMessage(
+                        { small, file, big, remoteSlice, reply: ch.port2 },
+                        [ch.port2],
+                    );
+                });
+                assert(swReply.ok === true, "shared worker error: " + swReply.err);
+                assert(swReply.workerFile instanceof File, "sw file is File");
+                assert(swReply.workerFile.name === "sw.txt", "sw file name");
+                assert(await swReply.workerFile.text() === "proc-remote:sw", "sw file text");
+                assert((await swReply.big.text()).length === bigText.length, "sw big length");
+
+                // 3. Cross-process history.pushState + cross-site navigate + history.back() restore.
+                history.pushState({ pair: [small, small], file, big, remoteSlice }, "", "/restored");
+                location.href = childOrigin + "/bounce";
+            } catch (e) {
+                report("FAIL: " + (e && e.stack ? e.stack : e));
+            }
+        })();
+    </script>"#;
+    let child_page = r#"<!DOCTYPE html><script>
+        const assert = (c, m) => { if (!c) throw new Error(m || "assertion failed"); };
+        window.addEventListener("message", async e => {
+            const { pair, file, big, remoteSlice, port } = e.data;
+            try {
+                assert(pair[0] === pair[1], "pair identity preserved across processes");
+                assert(pair[0] instanceof Blob && !(pair[0] instanceof File), "blob prototype");
+                assert(await pair[0].text() === "small-ok", "small text");
+                assert(file instanceof File, "file prototype");
+                assert(file.name === "report.txt", "file name");
+                assert(file.type === "text/plain", "file type");
+                assert(file.lastModified === 1700000123456, "file lastModified");
+                assert(await file.text() === "file-ok", "file text");
+                const bigStr = await big.text();
+                assert(bigStr.length === 70 * 1024 && bigStr[0] === "B" && bigStr.endsWith("B"), "big promoted blob");
+                assert(await remoteSlice.text() === "proc-remote", "remote slice text");
+                const echo = new File(["from-child"], "reply.txt", { type: "text/plain", lastModified: 4242 });
+                const composed = new Blob([remoteSlice, ":pong"], { type: "text/plain" });
+                port.postMessage({ ok: true, echo, composed });
+            } catch (err) {
+                port.postMessage({ ok: false, err: String(err && err.stack ? err.stack : err) });
+            }
+        });
+        parent.postMessage("child-ready", "*");
+    </script>"#;
+    let shared_worker = r#"
+        self.onconnect = event => {
+            const conn = event.ports[0];
+            conn.onmessage = async e => {
+                const { small, file, big, remoteSlice, reply } = e.data;
+                try {
+                    if (await small.text() !== "small-ok") throw new Error("sw small mismatch");
+                    if (!(file instanceof File) || file.name !== "report.txt") throw new Error("sw file meta mismatch");
+                    if (await file.text() !== "file-ok") throw new Error("sw file text mismatch");
+                    if ((await big.text()).length !== 70 * 1024) throw new Error("sw big len mismatch");
+                    const rt = await remoteSlice.text();
+                    if (rt !== "proc-remote") throw new Error("sw remote mismatch: " + rt);
+                    const workerFile = new File([rt + ":sw"], "sw.txt", { type: "text/plain", lastModified: 99 });
+                    reply.postMessage({ ok: true, workerFile, big });
+                } catch (err) {
+                    reply.postMessage({ ok: false, err: String(err && err.stack ? err.stack : err) });
+                }
+            };
+        };
+    "#;
+    let bounce_page = r#"<!DOCTYPE html><script>history.back();</script>"#;
+    let restored_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        const assert = (c, m) => { if (!c) throw new Error(m || "assertion failed"); };
+        (async () => {
+            try {
+                const st = history.state;
+                assert(st !== null, "history.state restored after cross-site back()");
+                assert(st.pair[0] === st.pair[1], "history pair identity preserved");
+                assert(await st.pair[0].text() === "small-ok", "history small text");
+                assert(st.file instanceof File, "history file prototype");
+                assert(st.file.name === "report.txt", "history file name");
+                assert(st.file.lastModified === 1700000123456, "history file lastModified");
+                assert(await st.file.text() === "file-ok", "history file text");
+                const bigStr = await st.big.text();
+                assert(bigStr.length === 70 * 1024 && bigStr[0] === "B" && bigStr.endsWith("B"), "history big promoted text");
+                assert(await st.remoteSlice.text() === "proc-remote", "history remote slice text");
+                report("PASS");
+            } catch (e) {
+                report("FAIL: " + (e && e.stack ? e.stack : e));
+            }
+        })();
+    </script>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/".to_owned(), Route::ok("text/html", main_page));
+    routes.insert("/child".to_owned(), Route::ok("text/html", child_page));
+    routes.insert(
+        "/shared.js".to_owned(),
+        Route::ok("application/javascript", shared_worker),
+    );
+    routes.insert("/bounce".to_owned(), Route::ok("text/html", bounce_page));
+    routes.insert(
+        "/restored".to_owned(),
+        Route::ok("text/html", restored_page),
+    );
+    let server = TestServer::start(routes).expect("test server starts");
+    let file_path = temp.path.clone();
+    let result = headless::run_testharness_with_partition(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(multi_process()),
+        move |partition| {
+            partition
+                .register_test_blob_file("file", file_path, 4, 17, Some(26), "text/plain")
+                .expect("register remote file fixture");
+        },
+    )
+    .expect("testharness reports");
+    assert_eq!(result, "PASS");
+}
