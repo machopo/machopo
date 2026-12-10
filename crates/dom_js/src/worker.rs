@@ -486,6 +486,84 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
+        self.state().caches.blob_reads.sink = Some(sink);
+    }
+
+    fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {
+        match event {
+            dom_api::BlobReadEvent::Progress { loaded, total } => {
+                let reader_info = {
+                    let state = self.state();
+                    match state.caches.blob_reads.pending.get(&read_id) {
+                        Some(entry) => match &entry.consumer {
+                            dom_api::RemoteBlobConsumer::FileReader { reader, read, .. } => {
+                                (reader.clone(), *read)
+                            }
+                            _ => return,
+                        },
+                        None => return,
+                    }
+                };
+                let consumer = dom_api::RemoteBlobConsumer::FileReader {
+                    reader: reader_info.0,
+                    read: reader_info.1,
+                    total,
+                };
+                self.in_realm(|scope| {
+                    if let Some(mut scope) = state::scope(scope) {
+                        let mut host = crate::listeners::Host { scope: &mut scope };
+                        dom_api::handle_blob_read_progress(&mut host, &consumer, loaded, total);
+                        state::report(&mut scope);
+                    }
+                });
+                self.perform_microtask_checkpoint();
+            }
+            dom_api::BlobReadEvent::Complete(bytes) => {
+                let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {
+                    return;
+                };
+                self.in_realm(|scope| {
+                    if let Some(mut scope) = state::scope(scope) {
+                        let mut host = crate::listeners::Host { scope: &mut scope };
+                        dom_api::handle_blob_read_finish(&mut host, entry.consumer, Some(bytes));
+                        state::report(&mut scope);
+                    }
+                });
+                self.perform_microtask_checkpoint();
+            }
+            dom_api::BlobReadEvent::Error => {
+                let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {
+                    return;
+                };
+                self.in_realm(|scope| {
+                    if let Some(mut scope) = state::scope(scope) {
+                        let mut host = crate::listeners::Host { scope: &mut scope };
+                        dom_api::handle_blob_read_finish(&mut host, entry.consumer, None);
+                        state::report(&mut scope);
+                    }
+                });
+                self.perform_microtask_checkpoint();
+            }
+        }
+    }
+
+    fn test_blob_acquired(&mut self, request_id: u64, blob: Option<dom::BlobData>) {
+        let Some((_, resolver)) = self
+            .state()
+            .caches
+            .blob_reads
+            .pending_test_blobs
+            .remove(&request_id)
+        else {
+            return;
+        };
+        self.in_realm(|scope| {
+            crate::engine::settle_test_blob_promise(scope, resolver, blob);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
         let Some(global) = self.global.clone() else {
             return;

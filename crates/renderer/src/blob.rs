@@ -1,34 +1,35 @@
-//! Process-wide renderer transport for browser-managed `Blob` capability
-//! grants and per-thread pending `ReadBlob` reply routing.
+//! Per-renderer outbound transport for browser-managed `Blob` capability
+//! grants and per-thread incremental `ipc::data_pipe` stream draining.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
 use dom::{
-    BlobData, MAX_REMOTE_BLOB_BYTE_LENGTH, MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob,
-    RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
+    BlobBacking, BlobData, BodyData, BodyPart, MAX_REMOTE_BLOB_BYTE_LENGTH,
+    MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
 };
-use ipc::data_pipe::Consumer;
+use dom_api::{BlobReadEvent, BlobReadSink};
+use ipc::data_pipe::{Consumer, Read};
 use protocol::blob::{
-    BlobClientEvent, BlobError, BlobHostRequest, BlobPartWire, MAX_BLOB_BYTE_LENGTH,
-    MAX_INLINE_BLOB_UPLOAD_BYTES, WireBlobId,
+    BLOB_READ_CHUNK_BYTES, BlobClientEvent, BlobHostRequest, BlobPartWire, BlobUrlData,
+    MAX_BLOB_BYTE_LENGTH, MAX_INLINE_BLOB_UPLOAD_BYTES, WireBlobId,
 };
 use protocol::control_channel::BrowserSender;
+use protocol::network::{PostData, RequestBodyPart};
 use protocol::renderer::RendererHostMsg;
 use protocol::{BigBuffer, WorkerToken};
 
 const _: () = assert!(MAX_REMOTE_BLOB_BYTE_LENGTH == MAX_BLOB_BYTE_LENGTH);
 const _: () = assert!(MAX_REMOTE_INLINE_UPLOAD_BYTES == MAX_INLINE_BLOB_UPLOAD_BYTES);
 
+/// Maximum number of `64 KiB` chunks drained per event-loop turn before
+/// yielding so `FileReader.abort()` and peer tasks remain responsive.
+const MAX_CHUNKS_PER_DRAIN: usize = 16;
+
 /// Converts a `dom`-layer remote blob handle identifier to its IPC wire form.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to DOM blob consumers together with RendererBlobTransport"
-    )
-)]
 pub(crate) const fn to_wire_id(id: RemoteBlobId) -> WireBlobId {
     match id {
         RemoteBlobId::Host(raw) => WireBlobId::Host(raw),
@@ -37,13 +38,6 @@ pub(crate) const fn to_wire_id(id: RemoteBlobId) -> WireBlobId {
 }
 
 /// Converts an IPC wire blob grant identifier into the `dom`-layer form.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to DOM blob consumers together with RendererBlobTransport"
-    )
-)]
 pub(crate) const fn from_wire_id(id: WireBlobId) -> RemoteBlobId {
     match id {
         WireBlobId::Host(raw) => RemoteBlobId::Host(raw),
@@ -51,33 +45,67 @@ pub(crate) const fn from_wire_id(id: WireBlobId) -> RemoteBlobId {
     }
 }
 
-/// Shared outbound Blob registry transport backed by the renderer process's
+/// Serializes `data` for `RendererHostMsg::RegisterBlobUrl` without reading
+/// remote blob bytes back into the renderer.
+pub(crate) fn to_blob_url_data(data: &BlobData) -> BlobUrlData {
+    match data.backing() {
+        BlobBacking::InMemory { .. } => BlobUrlData::Data(data.shared_bytes().into()),
+        BlobBacking::Remote { handle, range } => BlobUrlData::Blob {
+            id: to_wire_id(handle.id()),
+            offset: range.start,
+            len: data.size(),
+        },
+        BlobBacking::Broken => BlobUrlData::Broken,
+    }
+}
+
+/// Converts a structured [`BodyData`] into IPC upload body parts for requests
+/// carrying browser-managed or broken blobs.
+pub(crate) fn to_request_body_parts(body: &BodyData) -> Vec<RequestBodyPart> {
+    match body {
+        BodyData::Bytes(bytes) => vec![RequestBodyPart::Data(BigBuffer::copy_from_slice(bytes))],
+        BodyData::Parts { parts, .. } => parts
+            .iter()
+            .map(|part| match part {
+                BodyPart::Bytes(bytes) => RequestBodyPart::Data(BigBuffer::copy_from_slice(bytes)),
+                BodyPart::Remote { handle, range } => RequestBodyPart::Blob {
+                    id: to_wire_id(handle.id()),
+                    offset: range.start,
+                    len: range.end.saturating_sub(range.start),
+                },
+            })
+            .collect(),
+        BodyData::Broken => vec![RequestBodyPart::Broken],
+    }
+}
+
+/// Encodes an HTML `<form method="post">` body into [`PostData`].
+pub(crate) fn to_post_data(content_type: String, body: &BodyData) -> PostData {
+    match body {
+        BodyData::Bytes(bytes) => PostData::inline(content_type, BigBuffer::copy_from_slice(bytes)),
+        BodyData::Parts { .. } | BodyData::Broken => PostData {
+            content_type,
+            body: BigBuffer::default(),
+            parts: to_request_body_parts(body),
+            resolved_token: None,
+        },
+    }
+}
+
+/// Shared outbound Blob registry transport backed by one renderer instance's
 /// sequence-ordered [`BrowserSender`].
 ///
-/// Safe to share across the renderer main thread and dedicated worker threads:
-/// `register_composite` submits `BlobHostRequest::Register` into `to_browser`
-/// before returning the new `Client` alias, and `drop_blob` sends directly from
-/// whichever thread drops the final [`RemoteBlob`] clone.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to DOM blob consumers once streaming readers attach"
-    )
-)]
+/// One `Arc<RendererBlobTransport>` is shared by the renderer main thread and
+/// all of its worker threads so `Client` alias IDs remain unique within the
+/// browser's per-renderer table. `register_composite` submits
+/// `BlobHostRequest::Register` before returning the alias, and `drop_blob`
+/// sends directly from whichever thread drops the final [`RemoteBlob`] clone.
 pub(crate) struct RendererBlobTransport {
     to_browser: BrowserSender,
     next_client_id: AtomicSequenceNumber<u64>,
     next_read_id: AtomicSequenceNumber<u64>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to DOM blob consumers once streaming readers attach"
-    )
-)]
 impl RendererBlobTransport {
     /// Creates a per-renderer transport sending Blob registry IPC messages on
     /// `to_browser`.
@@ -120,6 +148,22 @@ impl RendererBlobTransport {
             }));
         request_id
     }
+
+    /// Sends a `web_tests`-only request to export a named fixture blob.
+    pub(crate) fn acquire_test_blob(
+        &self,
+        worker: Option<WorkerToken>,
+        request_id: u64,
+        name: String,
+    ) {
+        let _ = self
+            .to_browser
+            .send(RendererHostMsg::Blob(BlobHostRequest::AcquireTestBlob {
+                request_id,
+                worker,
+                name,
+            }));
+    }
 }
 
 impl RemoteBlobTransport for RendererBlobTransport {
@@ -154,48 +198,260 @@ impl RemoteBlobTransport for RendererBlobTransport {
     }
 }
 
-pub(crate) type BlobReadCallback = Box<dyn FnOnce(Result<u64, BlobError>, Option<Consumer>)>;
-
-/// Per-thread table pairing in-flight [`BlobHostRequest::Read`] IDs with the
-/// callback awaiting `BlobClientEvent::ReadStarted`.
-#[derive(Default)]
-pub(crate) struct PendingBlobReads {
-    waiters: HashMap<u64, BlobReadCallback>,
+/// Event yielded to the thread's script engine after updating
+/// [`BlobReaderManager`] (returned outside the `RefCell` borrow so JS handlers
+/// may safely start or cancel reads re-entrantly).
+pub(crate) enum BlobDispatch {
+    None,
+    Read(u64, BlobReadEvent),
+    TestBlob {
+        request_id: u64,
+        blob: Option<BlobData>,
+    },
 }
 
-impl PendingBlobReads {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read consumers register waiters when wired onto ipc::data_pipe"
-        )
-    )]
-    pub(crate) fn insert(&mut self, request_id: u64, callback: BlobReadCallback) {
-        self.waiters.insert(request_id, callback);
+struct ActiveRead {
+    /// Pins the capability grant until the stream terminates or is cancelled.
+    _handle: RemoteBlob,
+    ipc_request_id: u64,
+    expected_len: u64,
+    report_progress: bool,
+    consumer: Option<Consumer>,
+    buf: Vec<u8>,
+}
+
+/// Single-threaded owner of in-flight remote blob reads on `CrRendererMain` or
+/// a dedicated/shared worker thread. Wrapped in `Rc<RefCell<_>>` solely so the
+/// thread-local [`BlobReadSink`] implementation can enqueue and cancel streams
+/// synchronously; borrows are never held across callbacks into script.
+pub(crate) struct BlobReaderManager {
+    transport: Arc<RendererBlobTransport>,
+    worker: Option<WorkerToken>,
+    wake: Arc<dyn Fn(u64) + Send + Sync>,
+    active: HashMap<u64, ActiveRead>,
+    ipc_to_read: HashMap<u64, u64>,
+}
+
+impl BlobReaderManager {
+    pub(crate) fn new(
+        transport: Arc<RendererBlobTransport>,
+        worker: Option<WorkerToken>,
+        wake: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            transport,
+            worker,
+            wake,
+            active: HashMap::new(),
+            ipc_to_read: HashMap::new(),
+        }))
     }
 
-    /// Delivers an inbound `BlobClientEvent` to its registered waiter, dropping
-    /// unmatched replies (such as reads whose requestor already aborted).
-    pub(crate) fn dispatch(&mut self, event: BlobClientEvent) {
-        let BlobClientEvent::ReadStarted {
-            request_id,
-            result,
-            pipe,
-        } = event;
-        if let Some(callback) = self.waiters.remove(&request_id) {
-            callback(result, pipe);
+    /// Creates the [`BlobReadSink`] bridge handed to the thread's script engine.
+    pub(crate) fn sink(this: &Rc<RefCell<Self>>) -> Box<dyn BlobReadSink> {
+        Box::new(RendererBlobReadSink(Rc::clone(this)))
+    }
+
+    /// Handles an inbound [`BlobClientEvent`] directed at this thread.
+    pub(crate) fn on_client_event(
+        this: &Rc<RefCell<Self>>,
+        event: BlobClientEvent,
+    ) -> BlobDispatch {
+        match event {
+            BlobClientEvent::ReadStarted {
+                request_id,
+                result,
+                pipe,
+            } => {
+                let mut mgr = this.borrow_mut();
+                let Some(read_id) = mgr.ipc_to_read.remove(&request_id) else {
+                    // Request was already cancelled; drop the pipe to abort the producer.
+                    drop(pipe);
+                    return BlobDispatch::None;
+                };
+                let (expected_len, wake) = match mgr.active.get(&read_id) {
+                    Some(entry) => (entry.expected_len, Arc::clone(&mgr.wake)),
+                    None => {
+                        drop(pipe);
+                        return BlobDispatch::None;
+                    }
+                };
+                let (Ok(actual_len), Some(mut consumer)) = (result, pipe) else {
+                    mgr.active.remove(&read_id);
+                    return BlobDispatch::Read(read_id, BlobReadEvent::Error);
+                };
+                if actual_len != expected_len {
+                    mgr.active.remove(&read_id);
+                    drop(consumer);
+                    return BlobDispatch::Read(read_id, BlobReadEvent::Error);
+                }
+                if expected_len == 0 {
+                    mgr.active.remove(&read_id);
+                    drop(consumer);
+                    return BlobDispatch::Read(read_id, BlobReadEvent::Complete(Vec::new()));
+                }
+                if usize::try_from(expected_len).is_err() {
+                    mgr.active.remove(&read_id);
+                    drop(consumer);
+                    return BlobDispatch::Read(read_id, BlobReadEvent::Error);
+                }
+                consumer.watch(move || wake(read_id));
+                if let Some(entry) = mgr.active.get_mut(&read_id) {
+                    entry.consumer = Some(consumer);
+                }
+                mgr.drain_locked(read_id)
+                    .map_or(BlobDispatch::None, |ev| BlobDispatch::Read(read_id, ev))
+            }
+            BlobClientEvent::TestBlobAcquired { request_id, result } => {
+                let transport = Arc::clone(&this.borrow().transport);
+                let blob = result
+                    .map(|(id, size, mime_type)| transport.adopt_host_blob(id, size, mime_type));
+                BlobDispatch::TestBlob { request_id, blob }
+            }
         }
+    }
+
+    /// Reads currently buffered bytes for `read_id` when woken by `Consumer::watch`.
+    pub(crate) fn drain(this: &Rc<RefCell<Self>>, read_id: u64) -> Option<BlobReadEvent> {
+        this.borrow_mut().drain_locked(read_id)
+    }
+
+    fn drain_locked(&mut self, read_id: u64) -> Option<BlobReadEvent> {
+        let mut progressed = false;
+        let outcome = {
+            let entry = self.active.get_mut(&read_id)?;
+            let expected = match usize::try_from(entry.expected_len) {
+                Ok(n) => n,
+                Err(_) => {
+                    self.active.remove(&read_id);
+                    return Some(BlobReadEvent::Error);
+                }
+            };
+            let consumer = entry.consumer.as_mut()?;
+            let mut result: Option<Result<(), ()>> = None;
+            let mut hit_budget = true;
+            for _ in 0..MAX_CHUNKS_PER_DRAIN {
+                match consumer.read(BLOB_READ_CHUNK_BYTES) {
+                    Read::Data(chunk) => {
+                        let Some(next_len) = entry.buf.len().checked_add(chunk.len()) else {
+                            result = Some(Err(()));
+                            hit_budget = false;
+                            break;
+                        };
+                        if next_len > expected || entry.buf.try_reserve(chunk.len()).is_err() {
+                            result = Some(Err(()));
+                            hit_budget = false;
+                            break;
+                        }
+                        entry.buf.extend_from_slice(&chunk);
+                        progressed = true;
+                    }
+                    Read::Done => {
+                        result = Some(if entry.buf.len() == expected {
+                            Ok(())
+                        } else {
+                            Err(())
+                        });
+                        hit_budget = false;
+                        break;
+                    }
+                    Read::Empty => {
+                        hit_budget = false;
+                        break;
+                    }
+                }
+            }
+            (
+                result,
+                hit_budget,
+                entry.report_progress,
+                u64::try_from(entry.buf.len()).unwrap_or(u64::MAX),
+                entry.expected_len,
+            )
+        };
+        match outcome {
+            (Some(Ok(())), _, _, _, _) => {
+                let entry = self.active.remove(&read_id)?;
+                Some(BlobReadEvent::Complete(entry.buf))
+            }
+            (Some(Err(())), _, _, _, _) => {
+                self.active.remove(&read_id);
+                Some(BlobReadEvent::Error)
+            }
+            (None, hit_budget, report_progress, loaded, total) => {
+                if hit_budget {
+                    (self.wake)(read_id);
+                }
+                (report_progress && progressed && loaded < total)
+                    .then_some(BlobReadEvent::Progress { loaded, total })
+            }
+        }
+    }
+
+    fn start_read(
+        &mut self,
+        read_id: u64,
+        handle: RemoteBlob,
+        offset: u64,
+        len: u64,
+        report_progress: bool,
+    ) {
+        let ipc_request_id = self
+            .transport
+            .request_read(self.worker, handle.id(), offset, len);
+        self.ipc_to_read.insert(ipc_request_id, read_id);
+        self.active.insert(
+            read_id,
+            ActiveRead {
+                _handle: handle,
+                ipc_request_id,
+                expected_len: len,
+                report_progress,
+                consumer: None,
+                buf: Vec::new(),
+            },
+        );
+    }
+
+    fn cancel_read(&mut self, read_id: u64) {
+        if let Some(entry) = self.active.remove(&read_id) {
+            self.ipc_to_read.remove(&entry.ipc_request_id);
+            drop(entry);
+        }
+    }
+}
+
+struct RendererBlobReadSink(Rc<RefCell<BlobReaderManager>>);
+
+impl BlobReadSink for RendererBlobReadSink {
+    fn start_read(
+        &self,
+        read_id: u64,
+        handle: RemoteBlob,
+        offset: u64,
+        len: u64,
+        report_progress: bool,
+    ) {
+        self.0
+            .borrow_mut()
+            .start_read(read_id, handle, offset, len, report_progress);
+    }
+
+    fn cancel_read(&self, read_id: u64) {
+        self.0.borrow_mut().cancel_read(read_id);
+    }
+
+    fn acquire_test_blob(&self, request_id: u64, name: &str) {
+        let mgr = self.0.borrow();
+        mgr.transport
+            .acquire_test_blob(mgr.worker, request_id, name.to_owned());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     use dom::BlobComposePart;
-    use protocol::blob::WireBlobId;
+    use protocol::blob::{BlobError, WireBlobId};
     use protocol::renderer::RendererMsg;
     use protocol::{DedicatedWorkerToken, WorkerToken};
 
@@ -212,14 +468,13 @@ mod tests {
             String::new(),
         );
         let composed_id = match composed.backing() {
-            dom::BlobBacking::Remote { handle, .. } => handle.id(),
+            BlobBacking::Remote { handle, .. } => handle.id(),
             other => panic!("expected remote backing, got {other:?}"),
         };
         let RemoteBlobId::Client(expected_client_id) = composed_id else {
             panic!("expected client alias");
         };
 
-        // `Register` must already be queued before dropping on another thread.
         let req_id = transport.request_read(None, composed_id, 1, 4);
         std::thread::spawn(move || {
             drop(composed);
@@ -276,31 +531,77 @@ mod tests {
     }
 
     #[test]
-    fn pending_blob_reads_dispatches_and_ignores_unknown_id() {
-        let mut pending = PendingBlobReads::default();
-        let seen = Rc::new(RefCell::new(None));
-        let seen_clone = Rc::clone(&seen);
-        pending.insert(
-            7,
-            Box::new(move |res, pipe| {
-                *seen_clone.borrow_mut() = Some((res, pipe.is_some()));
-            }),
-        );
-        pending.dispatch(BlobClientEvent::ReadStarted {
-            request_id: 99,
-            result: Err(BlobError::NotReadable),
-            pipe: None,
-        });
-        assert!(seen.borrow().is_none());
+    fn blob_reader_manager_detects_truncation_cancel_and_unknown_reply() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let transport = Arc::new(RendererBlobTransport::new(tx.into()));
+        let mgr = BlobReaderManager::new(Arc::clone(&transport), None, Arc::new(|_| {}));
+        let sink = BlobReaderManager::sink(&mgr);
 
-        let (producer, consumer) = ipc::data_pipe::create(16);
+        // Unknown request IDs are silently ignored.
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: 99,
+                    result: Err(BlobError::NotReadable),
+                    pipe: None,
+                },
+            ),
+            BlobDispatch::None
+        ));
+
+        let blob = transport.adopt_host_blob(WireBlobId::Host(2), 5, String::new());
+        let handle = match blob.backing() {
+            BlobBacking::Remote { handle, .. } => handle.clone(),
+            other => panic!("expected remote, got {other:?}"),
+        };
+
+        // Short pipe triggers `BlobReadEvent::Error`.
+        sink.start_read(1, handle.clone(), 0, 5, true);
+        let ipc_id = match rx.try_recv().unwrap().msg {
+            RendererHostMsg::Blob(BlobHostRequest::Read { request_id, .. }) => request_id,
+            other => panic!("{other:?}"),
+        };
+        let (mut producer, consumer) = ipc::data_pipe::create(16);
+        producer
+            .try_write(bytes::Bytes::from_static(b"ab"))
+            .unwrap();
         drop(producer);
-        pending.dispatch(BlobClientEvent::ReadStarted {
-            request_id: 7,
-            result: Ok(0),
-            pipe: Some(consumer),
-        });
-        assert_eq!(*seen.borrow(), Some((Ok(0), true)));
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id,
+                    result: Ok(5),
+                    pipe: Some(consumer),
+                },
+            ),
+            BlobDispatch::Read(1, BlobReadEvent::Error)
+        ));
+
+        // Cancelling before `ReadStarted` drops the incoming pipe silently.
+        sink.start_read(2, handle, 0, 5, false);
+        let ipc_id2 = match rx.try_recv().unwrap().msg {
+            RendererHostMsg::Blob(BlobHostRequest::Read { request_id, .. }) => request_id,
+            other => panic!("{other:?}"),
+        };
+        sink.cancel_read(2);
+        let (mut producer2, consumer2) = ipc::data_pipe::create(16);
+        assert!(matches!(
+            BlobReaderManager::on_client_event(
+                &mgr,
+                BlobClientEvent::ReadStarted {
+                    request_id: ipc_id2,
+                    result: Ok(5),
+                    pipe: Some(consumer2),
+                },
+            ),
+            BlobDispatch::None
+        ));
+        assert_eq!(
+            producer2.try_write(bytes::Bytes::from_static(b"x")),
+            Err(ipc::data_pipe::TryWriteError::Closed)
+        );
     }
 
     #[test]

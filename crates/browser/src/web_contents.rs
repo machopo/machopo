@@ -3726,12 +3726,24 @@ impl WebContents {
             asked.has_user_activation || (!asked.renderer_initiated && asked.elsewhere.is_none());
         trusted.referrer_policy = nav_trusted_policy;
         let is_post = nav_post_data.is_some();
+        let mut upload_body: Option<net::UploadBody> = None;
+        let mut broken_upload = false;
         if let Some(post) = nav_post_data.as_ref() {
             request.method = "POST".to_owned();
             request
                 .headers
                 .push(("content-type".to_owned(), post.content_type.clone()));
-            request.body = Some(post.body.clone());
+            if post.has_blob_parts() {
+                match post
+                    .resolved_token
+                    .and_then(|token| self.partition.resolved_post_bodies().take(token))
+                {
+                    Some(Ok(upload)) => upload_body = Some(upload),
+                    Some(Err(())) | None => broken_upload = true,
+                }
+            } else {
+                request.body = Some(post.body.clone());
+            }
             if trusted.initiator.is_none()
                 && let Some(init) = nav_post_initiator.as_ref()
             {
@@ -3777,9 +3789,9 @@ impl WebContents {
             // Its frame went.
             Err(_) => return,
         }
-        // A blob URL's blob, as it is now (`BlobURLLoaderFactory`), whole.
+        // A blob URL's blob, as it is now (`BlobURLLoaderFactory`); inline
+        // blobs complete immediately while remote sources drain asynchronously.
         if crate::render_process_host::is_blob_url(&request.url) {
-            let result = self.partition.network().load_blob_url(&request, None);
             // Its document's policy container is its maker's, as the blob
             // is now.
             let policy_container = self
@@ -3789,26 +3801,47 @@ impl WebContents {
             if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
                 navigation.blob_policy_container = policy_container;
             }
-            (self.poster())(ContentsEvent::NavigationBlobLoaded {
-                frame,
-                devtools_frame,
-                navigation_id,
-                result,
-            });
+            let post = self.poster();
+            self.partition
+                .network()
+                .load_blob_url_async(&request, None, move |result| {
+                    post(ContentsEvent::NavigationBlobLoaded {
+                        frame,
+                        devtools_frame,
+                        navigation_id,
+                        result,
+                    });
+                });
             return;
         }
         // Its redirects, its response and its end, to the UI thread
         // (`NavigationURLLoader` tells its `NavigationRequest`).
-        let client = NavigationClient {
+        let mut client = NavigationClient {
             frame,
             devtools_frame,
             navigation_id,
             post: self.poster(),
         };
-        let load = self
-            .partition
-            .network()
-            .load(request, net::AtRedirects::Wait, client);
+        if broken_upload {
+            net::UrlLoaderClient::on_complete(
+                &mut client,
+                protocol::network::CompletionStatus {
+                    error: Some(protocol::network::NetError::new(
+                        protocol::network::NetErrorCode::Failed,
+                        format!("{}: blob upload is unreadable", request.url),
+                    )),
+                    encoded_body_length: 0,
+                    completion_time: ipc::TimeTicks::now(),
+                },
+            );
+            return;
+        }
+        let load = self.partition.network().load_with_body(
+            request,
+            upload_body,
+            net::AtRedirects::Wait,
+            client,
+        );
         if let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) {
             navigation.load.set(load);
         }
@@ -8464,6 +8497,9 @@ impl WebContents {
             // What was in flight will never be acknowledged; the next
             // renderer starts with nothing in flight.
             RendererHostMsg::RendererGone => {
+                self.partition
+                    .resolved_post_bodies()
+                    .forget_renderer(renderer.0);
                 if let Some(host) = hosts.host_by_id_mut(renderer) {
                     host.ended();
                 }

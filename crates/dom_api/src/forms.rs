@@ -636,36 +636,50 @@ pub(crate) fn submit_form<H: ScriptHost>(
             return;
         };
 
-        let entries = crate::form_data::snapshot_entries(cx, entry_list.get(cx.gc));
+        let entries = crate::form_data::snapshot_entries_with_blobs(cx, entry_list.get(cx.gc));
         let post_data = match (action_url.scheme(), method) {
             ("http" | "https", "get") => {
-                mutate_action_url(&mut action_url, &entries, encoding);
+                let meta = crate::form_data::metadata_only_entries(&entries);
+                mutate_action_url(&mut action_url, &meta, encoding);
                 None
             }
             ("http" | "https", "post") => {
                 let (content_type, body) = match enctype {
                     "multipart/form-data" => {
                         let boundary = crate::form_data::generate_boundary();
-                        let body =
-                            crate::form_data::serialize_multipart(&entries, encoding, &boundary);
+                        let body = crate::form_data::serialize_multipart_body(
+                            &entries, encoding, &boundary,
+                        );
                         (format!("multipart/form-data; boundary={boundary}"), body)
                     }
-                    "text/plain" => (
-                        "text/plain".to_owned(),
-                        crate::form_data::serialize_text_plain(&entries, encoding),
-                    ),
-                    _ => (
-                        "application/x-www-form-urlencoded".to_owned(),
-                        crate::form_data::serialize_urlencoded(&entries, encoding).into_bytes(),
-                    ),
+                    "text/plain" => {
+                        let meta = crate::form_data::metadata_only_entries(&entries);
+                        (
+                            "text/plain".to_owned(),
+                            dom::BodyData::from_bytes(
+                                crate::form_data::serialize_text_plain(&meta, encoding).into(),
+                            ),
+                        )
+                    }
+                    _ => {
+                        let meta = crate::form_data::metadata_only_entries(&entries);
+                        (
+                            "application/x-www-form-urlencoded".to_owned(),
+                            dom::BodyData::from_bytes(
+                                crate::form_data::serialize_urlencoded(&meta, encoding)
+                                    .into_bytes()
+                                    .into(),
+                            ),
+                        )
+                    }
                 };
-                if body.len() > protocol::network::MAX_FORM_POST_BODY_BYTES {
+                if body
+                    .inline_bytes_len()
+                    .is_none_or(|len| len > protocol::network::MAX_FORM_POST_BODY_BYTES)
+                {
                     return;
                 }
-                Some(FormPostData {
-                    content_type,
-                    body: body.into(),
-                })
+                Some(FormPostData { content_type, body })
             }
             ("data" | "file" | "about" | "blob" | "javascript" | "ftp", "get" | "post") => None,
             _ => return,

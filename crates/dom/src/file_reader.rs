@@ -34,6 +34,7 @@ pub enum ReadStep {
     LoadStart,
     Progress,
     Load,
+    Error,
 }
 
 /// A read's result.
@@ -65,6 +66,13 @@ pub struct FileReaderData {
     /// result's.
     buffer: JsEdge,
     fresh: Cell<bool>,
+    /// Whether the most recent completed read failed with `NotReadableError`.
+    has_error: Cell<bool>,
+    /// Cached `DOMException` wrapper for `FileReader.error`.
+    error_edge: JsEdge,
+    error_fresh: Cell<bool>,
+    /// Active renderer-side remote blob read ID, cancelled on `abort()`.
+    remote_read: Cell<Option<u64>>,
 }
 
 #[derive(GcObject)]
@@ -95,6 +103,10 @@ impl<'gc> Cx<'_, 'gc> {
                 result: LocalExternal::new(Cell::new(FileReaderResult::None)),
                 buffer: (),
                 fresh: Cell::new(false),
+                has_error: Cell::new(false),
+                error_edge: (),
+                error_fresh: Cell::new(false),
+                remote_read: Cell::new(None),
             },
         );
         target.file_reader.set(self.gc, Some(data));
@@ -141,6 +153,9 @@ impl<'gc> Cx<'_, 'gc> {
         state.reading.set(Some((data, how)));
         state.result.set(FileReaderResult::None);
         state.fresh.set(false);
+        state.has_error.set(false);
+        state.error_fresh.set(false);
+        state.remote_read.set(None);
         self.queue_file_read_step(reader, read, ReadStep::LoadStart);
         read
     }
@@ -159,6 +174,7 @@ impl<'gc> Cx<'_, 'gc> {
             ReadStep::LoadStart => 0,
             ReadStep::Progress => 1,
             ReadStep::Load => 2,
+            ReadStep::Error => 3,
         };
         self.push_target_task(
             context,
@@ -198,7 +214,54 @@ impl<'gc> Cx<'_, 'gc> {
         state.reading.set(None);
         state.result.set(result);
         state.fresh.set(false);
+        state.has_error.set(false);
+        state.error_fresh.set(false);
+        state.remote_read.set(None);
         true
+    }
+
+    /// Marks `read` as failed (`DONE`, `result = null`, `error = NotReadableError`)
+    /// if it is still the active read.
+    pub fn fail_file_reader_read(&self, reader: Gc<'gc, EventTargetImpl>, read: u64) -> bool {
+        if !self.file_reader_reading(reader, read) {
+            return false;
+        }
+        let state = self.reader(reader);
+        state.state.set(DONE);
+        state.reading.set(None);
+        state.result.set(FileReaderResult::None);
+        state.fresh.set(false);
+        state.has_error.set(true);
+        state.error_fresh.set(false);
+        state.remote_read.set(None);
+        true
+    }
+
+    /// Records the active remote stream read identifier for `reader`.
+    pub fn set_file_reader_remote_read(&self, reader: Gc<'gc, EventTargetImpl>, id: Option<u64>) {
+        self.reader(reader).remote_read.set(id);
+    }
+
+    /// Takes and clears any active remote stream read identifier on `reader`.
+    pub fn take_file_reader_remote_read(&self, reader: Gc<'gc, EventTargetImpl>) -> Option<u64> {
+        self.reader(reader).remote_read.take()
+    }
+
+    /// Returns `true` when the last read terminated with `NotReadableError`.
+    pub fn file_reader_has_error(&self, reader: Gc<'gc, EventTargetImpl>) -> bool {
+        self.reader(reader).has_error.get()
+    }
+
+    /// Cached `DOMException` wrapper edge for `FileReader.error` and whether
+    /// it reflects the current failure state.
+    pub fn file_reader_error_edge(&self, reader: Gc<'gc, EventTargetImpl>) -> (&'gc JsEdge, bool) {
+        let state = self.reader(reader);
+        (&state.into_ref().error_edge, state.error_fresh.get())
+    }
+
+    /// Marks the engine's cached `FileReader.error` edge as current.
+    pub fn set_file_reader_error_fresh(&self, reader: Gc<'gc, EventTargetImpl>) {
+        self.reader(reader).error_fresh.set(true);
     }
 
     /// `abort()`'s: a read going on stops (`DONE`, a `null` result; its
@@ -213,6 +276,9 @@ impl<'gc> Cx<'_, 'gc> {
         state.reading.set(None);
         state.result.set(FileReaderResult::None);
         state.fresh.set(false);
+        state.has_error.set(false);
+        state.error_fresh.set(false);
+        state.remote_read.set(None);
         true
     }
 

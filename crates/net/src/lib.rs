@@ -60,6 +60,7 @@
 )]
 
 mod blob;
+mod blob_source;
 mod content_encoding;
 pub mod cookies;
 mod corp;
@@ -95,7 +96,12 @@ use protocol::network::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-pub use blob::{BlobPartition, BlobUrlTaken};
+pub use blob::{
+    BlobContent, BlobPartition, BlobUrlTaken, StreamingBlobBody, StreamingBlobResponse,
+};
+pub use blob_source::{
+    BlobSource, UploadBody, UploadBodyPart, drain_consumer_exact, relay_consumer_exact,
+};
 pub use cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
     CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
@@ -169,6 +175,7 @@ enum Job {
 
 struct Load {
     request: ResourceRequest,
+    upload_body: Option<UploadBody>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -405,6 +412,7 @@ impl NetworkContext {
                             cookies,
                             cache,
                             job.request,
+                            job.upload_body,
                             job.listener,
                             job.state.clone(),
                         ));
@@ -472,8 +480,21 @@ impl NetworkContext {
         at_redirects: AtRedirects,
         client: impl UrlLoaderClient + 'static,
     ) -> LoadHandle {
+        self.load_with_body(request, None, at_redirects, client)
+    }
+
+    /// Like [`load`](Self::load), attaching a browser-resolved streaming
+    /// [`UploadBody`] instead of an inline `request.body`.
+    pub fn load_with_body(
+        &self,
+        request: ResourceRequest,
+        upload_body: Option<UploadBody>,
+        at_redirects: AtRedirects,
+        client: impl UrlLoaderClient + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
+            upload_body,
             Listener::Client {
                 client: Box::new(client),
                 at_redirects,
@@ -489,8 +510,20 @@ impl NetworkContext {
         request: ResourceRequest,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
+        self.fetch_with_body(request, None, done)
+    }
+
+    /// Like [`fetch`](Self::fetch), attaching a browser-resolved streaming
+    /// [`UploadBody`].
+    pub fn fetch_with_body(
+        &self,
+        request: ResourceRequest,
+        upload_body: Option<UploadBody>,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
+            upload_body,
             Listener::Whole {
                 on_redirect: None,
                 done: Box::new(done),
@@ -509,8 +542,21 @@ impl NetworkContext {
         on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
         done: impl FnOnce(LoadResult) + Send + 'static,
     ) -> LoadHandle {
+        self.fetch_with_redirects_and_body(request, None, on_redirect, done)
+    }
+
+    /// Like [`fetch_with_redirects`](Self::fetch_with_redirects), attaching a
+    /// browser-resolved streaming [`UploadBody`].
+    pub fn fetch_with_redirects_and_body(
+        &self,
+        request: ResourceRequest,
+        upload_body: Option<UploadBody>,
+        on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) -> LoadHandle {
         self.start_load(
             request,
+            upload_body,
             Listener::Whole {
                 on_redirect: Some(Box::new(on_redirect)),
                 done: Box::new(done),
@@ -518,10 +564,16 @@ impl NetworkContext {
         )
     }
 
-    fn start_load(&self, request: ResourceRequest, listener: Listener) -> LoadHandle {
+    fn start_load(
+        &self,
+        request: ResourceRequest,
+        upload_body: Option<UploadBody>,
+        listener: Listener,
+    ) -> LoadHandle {
         let state = Arc::new(Mutex::new(LoadState::default()));
         let job = Job::Load(Load {
             request,
+            upload_body,
             listener,
             state: state.clone(),
         });
@@ -681,6 +733,33 @@ impl NetworkContext {
         )
     }
 
+    /// Registers a `blob:` URL backed by arbitrary [`BlobContent`] (inline
+    /// bytes, a lazy browser-managed [`BlobSource`], or [`BlobContent::Broken`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
+    pub fn register_blob_url_content(
+        &self,
+        owner_renderer: u64,
+        owner_worker: Option<protocol::WorkerToken>,
+        partition: BlobPartition,
+        url: &str,
+        mime_type: String,
+        content: BlobContent,
+        policy_container: policy_container::PolicyContainer,
+    ) -> Result<(), BlobUrlTaken> {
+        self.blob_urls.register_content(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            content,
+            policy_container,
+        )
+    }
+
     /// The policy container of the document or worker that made the `blob:`
     /// URL `url` (`register_blob_url`'s), which a document or worker of it
     /// inherits: an empty one for one no renderer registered.
@@ -733,6 +812,88 @@ impl NetworkContext {
         })
     }
 
+    /// Opens the `blob:` URL `request` synchronously on the calling thread
+    /// (preserving revoke ordering), returning either inline bytes or a lazy
+    /// streaming `ipc::data_pipe::Consumer`.
+    pub fn open_blob_url(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+    ) -> Result<StreamingBlobResponse, NetError> {
+        let start = ipc::TimeTicks::now();
+        self.blob_urls
+            .open(request, requester, true)
+            .map(|mut response| {
+                response.head.timing = Some(url_loader::local_timing(start));
+                response
+            })
+    }
+
+    /// Loads the `blob:` URL `request`, resolving authorization synchronously on
+    /// the calling thread; inline blobs invoke `done` immediately, while
+    /// streaming sources drain asynchronously on the shared tokio runtime.
+    pub fn load_blob_url_async(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) {
+        self.load_blob_url_async_inner(request, requester, true, done);
+    }
+
+    /// UI-thread-ordered variant of [`Self::load_blob_url_async`] for
+    /// consumers governed by [`Self::forget_blob_url`].
+    pub fn load_blob_url_ui_ordered_async(
+        &self,
+        request: &ResourceRequest,
+        requester: &BlobPartition,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) {
+        self.load_blob_url_async_inner(request, Some(requester), false, done);
+    }
+
+    fn load_blob_url_async_inner(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+        check_revoked: bool,
+        done: impl FnOnce(LoadResult) + Send + 'static,
+    ) {
+        let start = ipc::TimeTicks::now();
+        match self.blob_urls.open(request, requester, check_revoked) {
+            Err(err) => done(Err(err)),
+            Ok(mut opened) => {
+                opened.head.timing = Some(url_loader::local_timing(start));
+                match opened.body {
+                    StreamingBlobBody::Bytes(bytes) => done(Ok(ResourceResponse {
+                        head: opened.head,
+                        encoded_body_length: 0,
+                        body: bytes.into(),
+                    })),
+                    StreamingBlobBody::Pipe(consumer) => {
+                        let url = request.url.clone();
+                        let head = opened.head;
+                        let expected_len = opened.expected_len;
+                        drop(self.runtime_handle.spawn(async move {
+                            let result = match drain_consumer_exact(consumer, expected_len).await {
+                                Ok(bytes) => Ok(ResourceResponse {
+                                    head,
+                                    encoded_body_length: 0,
+                                    body: bytes.into(),
+                                }),
+                                Err(err) => Err(NetError::new(
+                                    NetErrorCode::Failed,
+                                    format!("{url}: {err}"),
+                                )),
+                            };
+                            done(result);
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
     /// Loads the `blob:` URL `request` within `requester`'s partition for a
     /// UI-thread-ordered consumer (such as `SharedWorker` script resolution):
     /// still enforces partition ownership, while relying on UI-thread
@@ -760,6 +921,7 @@ async fn run(
     cookies: cookies::CookieJar,
     cache: http_cache::HttpCache,
     request: ResourceRequest,
+    upload_body: Option<UploadBody>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -772,11 +934,19 @@ async fn run(
                 tell: &mut **tell,
                 state,
             });
-            let result =
-                match url_loader::load(&transport, &cookies, &cache, &request, redirects).await {
-                    Ok(response) => collect(response).await,
-                    Err(err) => Err(err),
-                };
+            let result = match url_loader::load(
+                &transport,
+                &cookies,
+                &cache,
+                &request,
+                upload_body,
+                redirects,
+            )
+            .await
+            {
+                Ok(response) => collect(response).await,
+                Err(err) => Err(err),
+            };
             if let Err(err) = &result {
                 log_failure(&request, err);
             }
@@ -792,7 +962,15 @@ async fn run(
                     tell: &mut tell,
                     state,
                 });
-                url_loader::load(&transport, &cookies, &cache, &request, redirects).await
+                url_loader::load(
+                    &transport,
+                    &cookies,
+                    &cache,
+                    &request,
+                    upload_body,
+                    redirects,
+                )
+                .await
             };
             let status = match result {
                 Ok(response) => stream_body(response, &mut *client).await,

@@ -212,7 +212,7 @@ fn fetch_goes_to_the_host_as_the_script_ends() {
             request.url.as_str(),
             request.method.as_str(),
             request.headers.clone(),
-            request.body.as_deref(),
+            request.body.as_ref().and_then(dom::BodyData::as_bytes),
             request.initiator.as_str()
         ),
         (

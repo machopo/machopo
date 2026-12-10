@@ -602,6 +602,8 @@ struct ThreadState {
     shared: Rc<crate::frame_view::ThreadShared>,
     /// The thread the DOM's `toBlob` files are encoded on, once one is.
     canvas_encoder: Arc<CanvasEncoder>,
+    /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
+    blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
     /// The dedicated workers its documents made (`worker_thread`).
     workers: Rc<crate::worker_thread::Workers>,
     /// Browser-owned `SharedWorker` threads hosted in this renderer process,
@@ -775,7 +777,6 @@ struct RenderThread {
     pages: Vec<PageState>,
     pending_remote_frames: Vec<PendingRemoteFrame>,
     engine: Option<Box<dyn dom_api::ScriptEngine>>,
-    blob_reads: crate::blob::PendingBlobReads,
     thread: ThreadState,
 }
 
@@ -848,12 +849,24 @@ impl RenderThread {
         };
         let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
         let canvas_encoder = Arc::new(CanvasEncoder::new(scheduler.clone()));
+        let blob_transport = Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone()));
+        let blob_wake_scheduler = Arc::downgrade(&scheduler);
+        let blob_readers = crate::blob::BlobReaderManager::new(
+            Arc::clone(&blob_transport),
+            None,
+            Arc::new(move |read_id| {
+                if let Some(scheduler) = blob_wake_scheduler.upgrade() {
+                    scheduler.post_blob_pipe_readable(read_id);
+                }
+            }),
+        );
         let workers = Rc::new(crate::worker_thread::Workers::new(
             script_engine.worker_engine,
             worker_settings,
             worker_agent.clone(),
             worker_fonts.clone(),
             canvas_encoder.clone(),
+            Arc::clone(&blob_transport),
             scheduler.clone(),
             to_browser.clone(),
             crate::worker_thread::Owner::Main,
@@ -866,6 +879,7 @@ impl RenderThread {
             worker_agent,
             worker_fonts,
             canvas_encoder.clone(),
+            blob_transport,
             scheduler.clone(),
             to_browser.clone(),
         );
@@ -885,10 +899,10 @@ impl RenderThread {
             pages: Vec::new(),
             pending_remote_frames: Vec::new(),
             engine: None,
-            blob_reads: crate::blob::PendingBlobReads::default(),
             thread: ThreadState {
                 shared,
                 canvas_encoder,
+                blob_readers,
                 workers,
                 shared_workers,
                 style_pool,
@@ -1236,6 +1250,17 @@ impl RenderThread {
             }
             MainThreadTask::ImageBitmapReady { id, bitmap } => {
                 self.image_bitmap_ready(id, bitmap.map(|b| *b));
+                true
+            }
+            MainThreadTask::BlobPipeReadable { read_id } => {
+                if let Some(event) =
+                    crate::blob::BlobReaderManager::drain(&self.thread.blob_readers, read_id)
+                    && let Some(engine) = self.engine.as_mut()
+                {
+                    engine.blob_read_event(read_id, event);
+                    self.start_canvas_encodes();
+                    self.send_harness_results();
+                }
                 true
             }
             MainThreadTask::FetchFailed { local_root, fetch } => {
@@ -2429,7 +2454,24 @@ impl RenderThread {
                 worker: None,
                 event,
             } => {
-                self.blob_reads.dispatch(event);
+                let dispatch = crate::blob::BlobReaderManager::on_client_event(
+                    &self.thread.blob_readers,
+                    event,
+                );
+                if let Some(engine) = self.engine.as_mut() {
+                    match dispatch {
+                        crate::blob::BlobDispatch::None => {}
+                        crate::blob::BlobDispatch::Read(read_id, event) => {
+                            engine.blob_read_event(read_id, event);
+                            self.start_canvas_encodes();
+                            self.send_harness_results();
+                        }
+                        crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
+                            engine.test_blob_acquired(request_id, blob);
+                            self.send_harness_results();
+                        }
+                    }
+                }
             }
             RendererMsg::UpdateVisualProperties(props) => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {

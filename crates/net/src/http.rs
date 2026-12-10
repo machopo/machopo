@@ -21,6 +21,13 @@ use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
 
+/// Request body passed into [`HttpTransport::send`].
+#[derive(Clone, Copy)]
+pub(crate) enum OutgoingBody<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a crate::blob_source::UploadBody),
+}
+
 /// A response as the wire gave it, before `URLLoader` looks at it: its
 /// head, and its body to come.
 pub(crate) struct RawResponse {
@@ -106,41 +113,28 @@ impl HttpTransport {
         }
     }
 
-    /// A request of `url` by `method` (a token) with `headers` (script's),
-    /// `accept` as `Accept` unless they have one, and `body`. A `POST` or
-    /// `PUT` without a body says `Content-Length: 0` (Fetch's
-    /// "HTTP-network-or-cache fetch"). Answers once the response's head has
-    /// come; its body comes as it is read.
-    pub(crate) async fn send(
-        &self,
-        method: &str,
+    /// Builds a `reqwest::Request` mirroring [`Self::send`] parameters so a
+    /// pooled keep-alive close retry can reconstruct an immutable streaming
+    /// [`crate::blob_source::UploadBody`] without buffering it.
+    fn build_request(
+        client: &reqwest::Client,
+        method: reqwest::Method,
         url: &Url,
         accept: &str,
         headers: &[(String, String)],
-        body: Option<&[u8]>,
-    ) -> Result<RawResponse, NetError> {
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|e| NetError::new(NetErrorCode::Failed, e.clone()))?;
-        // A host written as an address is never resolved, so the resolver's
-        // rules don't see it: one they map to nothing is refused here, as a
-        // name is there (Chromium's rules take either). With `MAP *
-        // ^NOTFOUND` nothing is connected to at all.
-        if let Some(host) = url.host_str()
-            && self.rules.map(host) == Some(HostMapping::NotFound)
-        {
-            return Err(NetError::new(
-                NetErrorCode::NameNotResolved,
-                format!("{host}: not found (host mapping rules)"),
-            ));
-        }
-        let method = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|e| NetError::new(NetErrorCode::Failed, format!("{method}: {e}")))?;
+        body: Option<OutgoingBody<'_>>,
+    ) -> reqwest::RequestBuilder {
         let empty_body = matches!(method, reqwest::Method::POST | reqwest::Method::PUT);
         let mut request = client.request(method, url.as_str());
         match body {
-            Some(body) if !body.is_empty() => request = request.body(body.to_vec()),
+            Some(OutgoingBody::Bytes(body)) if !body.is_empty() => {
+                request = request.body(body.to_vec());
+            }
+            Some(OutgoingBody::Stream(upload)) if !upload.is_empty() => {
+                request = request
+                    .header(reqwest::header::CONTENT_LENGTH, upload.len().to_string())
+                    .body(reqwest::Body::wrap(upload.stream()));
+            }
             // Hyper omits `Content-Length` for an empty body (`None` or
             // `Some(&[])`). Per Fetch §4.5 ("HTTP-network-or-cache fetch"),
             // explicit empty bodies (`send("")`) and bodiless `POST`/`PUT`
@@ -177,13 +171,45 @@ impl HttpTransport {
             let value: Vec<u8> = value.chars().map(|c| c as u8).collect();
             request = request.header(name.as_str(), value);
         }
+        request
+    }
+
+    /// `accept` as `Accept` unless they have one, and `body`. A `POST` or
+    /// `PUT` without a body says `Content-Length: 0` (Fetch's
+    /// "HTTP-network-or-cache fetch"). Answers once the response's head has
+    /// come; its body comes as it is read.
+    pub(crate) async fn send(
+        &self,
+        method: &str,
+        url: &Url,
+        accept: &str,
+        headers: &[(String, String)],
+        body: Option<OutgoingBody<'_>>,
+    ) -> Result<RawResponse, NetError> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|e| NetError::new(NetErrorCode::Failed, e.clone()))?;
+        // A host written as an address is never resolved, so the resolver's
+        // rules don't see it: one they map to nothing is refused here, as a
+        // name is there (Chromium's rules take either). With `MAP *
+        // ^NOTFOUND` nothing is connected to at all.
+        if let Some(host) = url.host_str()
+            && self.rules.map(host) == Some(HostMapping::NotFound)
+        {
+            return Err(NetError::new(
+                NetErrorCode::NameNotResolved,
+                format!("{host}: not found (host mapping rules)"),
+            ));
+        }
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| NetError::new(NetErrorCode::Failed, format!("{method}: {e}")))?;
         let request_start = TimeTicks::now();
         let (response, connecting) = CONNECTING
             .scope(RefCell::new(Connecting::default()), async {
-                let mut request = request;
                 loop {
-                    // The body is bytes: it always clones.
-                    let again = request.try_clone();
+                    let request =
+                        Self::build_request(client, method.clone(), url, accept, headers, body);
                     let response = request.send().await;
                     let connecting = CONNECTING.with(|connecting| *connecting.borrow());
                     // A connection kept alive that the server closed as the
@@ -195,15 +221,15 @@ impl HttpTransport {
                     // server closed it on purpose. So it ends, as
                     // Chromium's does, once the pool runs out of the
                     // connections it kept alive (each that failed is
-                    // dropped).
-                    match (response, again) {
-                        (Err(err), Some(again))
+                    // dropped). Rebuilding re-opens immutable `UploadBody`
+                    // streams cleanly without buffering bytes in memory.
+                    match response {
+                        Err(err)
                             if connecting.connect.is_none() && closed_before_answering(&err) =>
                         {
                             tracing::debug!(%url, error = %error_chain(&err), "sent again");
-                            request = again;
                         }
-                        (response, _) => break (response, connecting),
+                        response => break (response, connecting),
                     }
                 }
             })

@@ -292,7 +292,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         replace: bool,
         referrer_policy: dom::ReferrerPolicy,
         content_type: &str,
-        body: &[u8],
+        body: &dom::BodyData,
     ) {
         let (state, _) = self.scope.state_mut();
         let (document, has_user_activation) = state.dom.read(|cx| {
@@ -618,6 +618,30 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         in_script(self.scope, |scope| {
             crate::front::resolve_promise_with_read(scope, promise, read)
         });
+    }
+
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: dom_api::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        self.scope
+            .state_mut()
+            .0
+            .caches
+            .blob_reads
+            .start_read(handle, offset, len, pending)
+    }
+
+    fn cancel_remote_blob_read(&mut self, read_id: u64) {
+        self.scope
+            .state_mut()
+            .0
+            .caches
+            .blob_reads
+            .cancel_read(read_id);
     }
 
     fn idb_worker_token(&mut self) -> Option<protocol::WorkerToken> {
@@ -1468,6 +1492,19 @@ fn call_with_object<'s>(
 /// The DOM's pending promise numbered `promise` resolved with `object`'s
 /// wrapper (one made for it if it has none); nothing if its resolver is
 /// gone.
+/// Wraps a rooted DOM object for the current realm (reused by `web_tests`
+/// fixture promise settlement).
+pub(crate) fn wrap_object<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    object: &ObjectRoot,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let object = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| have(&mut no_gc, cx, object.get(cx.gc)))
+    };
+    Some(wrap(scope, object).into())
+}
+
 fn resolve_promise_with(scope: &mut Scope<'_, '_, '_>, promise: u64, object: &ObjectRoot) {
     let Some(resolver) = scope.state_mut().0.when_defined.remove(&promise) else {
         return;

@@ -109,8 +109,12 @@ pub struct ResourceRequest {
     pub referrer_policy: ReferrerPolicy,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
-    /// Its body, whole; `None` for a null one.
+    /// Its body, whole inline bytes; `None` for a null body or when
+    /// [`Self::body_parts`] carries a structured remote upload.
     pub body: Option<BigBuffer>,
+    /// Structured upload segments mixing inline buffers and browser-managed
+    /// blob slices. Mutually exclusive with [`Self::body`].
+    pub body_parts: Option<Vec<RequestBodyPart>>,
     pub redirect: RedirectMode,
     /// How it uses the HTTP cache (Chromium's `load_flags`, its cache
     /// bits): a renderer's say what `fetch()`'s `cache` and its document's
@@ -194,17 +198,74 @@ pub const MAX_FORM_POST_BODY_BYTES: usize = 64 << 20;
 /// over IPC.
 pub const MAX_FORM_POST_CONTENT_TYPE_BYTES: usize = 256;
 
+/// One segment of a structured request or HTML form `POST` body crossed over
+/// IPC (analogous to Chromium's `network::DataElement`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequestBodyPart {
+    /// Inline byte slice uploaded with the request message.
+    Data(BigBuffer),
+    /// Slice of a browser-managed blob granted to the sending renderer.
+    Blob {
+        id: crate::blob::WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// Placeholder produced when a locally broken blob was serialized into the
+    /// body; fails the load cleanly as a network error instead of a bad message.
+    Broken,
+}
+
+/// Sums the inline byte lengths across `parts`, returning `None` if the sum
+/// overflows `usize` or exceeds `limit`.
+pub fn request_body_inline_bytes_total(parts: &[RequestBodyPart], limit: usize) -> Option<usize> {
+    let mut total: usize = 0;
+    for part in parts {
+        if let RequestBodyPart::Data(bytes) = part {
+            total = total.checked_add(bytes.len())?;
+            if total > limit {
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
 /// Serialized HTML `<form method="post">` entity body carried across IPC
 /// (`BeginNavigationKind::To`, `RendererHostMsg::CreateNewWindow`) and stored
 /// on `FrameNavigationEntry` for reload / back-forward replay (Chromium's
-/// `network::ResourceRequestBody` + `content_type` single-buffer equivalent).
+/// `network::ResourceRequestBody` + `content_type` equivalent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostData {
     pub content_type: String,
     pub body: BigBuffer,
+    /// Non-empty when a `multipart/form-data` submission includes one or more
+    /// browser-managed or broken blobs (mutually exclusive with a non-empty
+    /// [`Self::body`]). Entries with non-empty `parts` are streamed once and
+    /// not retained for session-history replay.
+    pub parts: Vec<RequestBodyPart>,
+    /// Browser-internal token assigned on the IO thread when resolving
+    /// [`Self::parts`] in FIFO order with `Drop`. Untrusted renderer messages
+    /// must always leave this `None`.
+    #[doc(hidden)]
+    pub resolved_token: Option<u64>,
 }
 
 impl PostData {
+    /// Creates an inline-only `PostData` payload with no remote blob segments.
+    pub fn inline(content_type: String, body: BigBuffer) -> Self {
+        Self {
+            content_type,
+            body,
+            parts: Vec::new(),
+            resolved_token: None,
+        }
+    }
+
+    /// Returns `true` when this submission carries structured blob parts.
+    pub fn has_blob_parts(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
     /// Validates `content_type` and `body` size from an untrusted renderer:
     /// rejects oversized bodies/headers, control characters, and any MIME type
     /// outside the three HTML form submission encodings.
@@ -222,12 +283,8 @@ impl PostData {
         {
             return false;
         }
-        if self.content_type == "application/x-www-form-urlencoded"
-            || self.content_type == "text/plain"
-        {
-            return true;
-        }
-        self.content_type
+        let is_multipart = self
+            .content_type
             .strip_prefix("multipart/form-data; boundary=")
             .is_some_and(|boundary| {
                 !boundary.is_empty()
@@ -235,7 +292,16 @@ impl PostData {
                     && boundary
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
+            });
+        if !self.parts.is_empty() {
+            return is_multipart
+                && self.body.is_empty()
+                && self.parts.len() <= crate::blob::MAX_BLOB_ITEMS
+                && request_body_inline_bytes_total(&self.parts, max_body_bytes).is_some();
+        }
+        is_multipart
+            || self.content_type == "application/x-www-form-urlencoded"
+            || self.content_type == "text/plain"
     }
 
     /// Whether an optional `post_data` payload is valid for a navigation to
@@ -297,6 +363,7 @@ impl ResourceRequest {
             mode: RequestMode::NoCors,
             credentials: CredentialsMode::Include,
             body: None,
+            body_parts: None,
             redirect: RedirectMode::Follow,
             load_flags: LoadFlags::default(),
             keepalive: false,
@@ -855,10 +922,7 @@ mod post_data_tests {
     use super::*;
 
     fn post(ct: &str, body: &[u8]) -> PostData {
-        PostData {
-            content_type: ct.to_owned(),
-            body: BigBuffer::copy_from_slice(body),
-        }
+        PostData::inline(ct.to_owned(), BigBuffer::copy_from_slice(body))
     }
 
     #[test]

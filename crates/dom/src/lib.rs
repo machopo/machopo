@@ -134,8 +134,9 @@ pub use animations::{
     PendingAnimationEvent,
 };
 pub use blob::{
-    Blob, BlobBacking, BlobComposePart, BlobData, BlobRead, FileInfo, MAX_REMOTE_BLOB_BYTE_LENGTH,
-    MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport,
+    Blob, BlobBacking, BlobComposePart, BlobData, BlobRead, BodyData, BodyPart, FileInfo,
+    MAX_REMOTE_BLOB_BYTE_LENGTH, MAX_REMOTE_INLINE_UPLOAD_BYTES, RemoteBlob, RemoteBlobId,
+    RemoteBlobPart, RemoteBlobTransport,
 };
 pub use bloom::{attribute_bloom, class_bloom};
 pub use canvas::{

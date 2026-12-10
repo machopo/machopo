@@ -878,7 +878,8 @@ impl<'gc> Cx<'_, 'gc> {
                 match data & 3 {
                     0 => crate::ReadStep::LoadStart,
                     1 => crate::ReadStep::Progress,
-                    _ => crate::ReadStep::Load,
+                    2 => crate::ReadStep::Load,
+                    _ => crate::ReadStep::Error,
                 },
             ),
             PERFORMANCE_TIMELINE => ElementTaskKind::PerformanceTimeline,

@@ -1377,6 +1377,9 @@ impl RenderProcessHost {
         let host_network = network.clone();
         let dom_storage = partition.dom_storage().clone();
         let blobs = partition.blobs().clone();
+        let test_blobs = partition.test_blobs().clone();
+        let resolved_post_bodies = partition.resolved_post_bodies().clone();
+        let web_tests = flags.web_tests;
         let indexed_db = partition.indexed_db().clone();
         let host_indexed_db = indexed_db.clone();
         let file_access = Arc::new(AtomicBool::new(false));
@@ -1410,6 +1413,9 @@ impl RenderProcessHost {
                 renderer_id,
                 network,
                 blobs,
+                test_blobs,
+                resolved_post_bodies,
+                web_tests,
                 dom_storage,
                 indexed_db,
                 idb_scopes: HashMap::new(),
@@ -2612,6 +2618,9 @@ struct IoThreadHost {
     renderer_id: u64,
     network: NetworkContext,
     blobs: ::blob_storage::BlobStorageContext,
+    test_blobs: crate::storage_partition::TestBlobRegistry,
+    resolved_post_bodies: crate::storage_partition::ResolvedPostBodies,
+    web_tests: bool,
     dom_storage: crate::dom_storage::DomStorageContext,
     indexed_db: crate::indexed_db::IndexedDbHost,
     /// Browser-allocated IndexedDB `ClientId` per execution context scope
@@ -2659,7 +2668,13 @@ impl IoThreadHost {
         }
     }
 
-    fn fetch(&self, load: LoadKey, blob_partition: &BlobPartition, request: ResourceRequest) {
+    fn fetch(
+        &self,
+        load: LoadKey,
+        blob_partition: &BlobPartition,
+        request: ResourceRequest,
+        upload_body: Option<net::UploadBody>,
+    ) {
         fetch_for_renderer(
             &self.network,
             blob_partition,
@@ -2668,8 +2683,35 @@ impl IoThreadHost {
             &self.loads,
             load,
             request,
+            upload_body,
             None,
         );
+    }
+
+    fn resolve_navigation_post_data(
+        &self,
+        url: &str,
+        post: &mut protocol::network::PostData,
+    ) -> Result<(), BadMessageReason> {
+        if post.resolved_token.is_some() {
+            return Err(BadMessageReason::InvalidPostData);
+        }
+        if !post.has_blob_parts() {
+            return Ok(());
+        }
+        if !protocol::network::PostData::check_for_url(url, Some(post)) {
+            return Err(BadMessageReason::InvalidPostData);
+        }
+        let resolved = crate::storage_partition::resolve_request_body_parts(
+            &self.blobs,
+            ::blob_storage::RendererId(self.renderer_id),
+            &post.parts,
+            protocol::network::MAX_FORM_POST_BODY_BYTES,
+        )
+        .map_err(|_| BadMessageReason::InvalidBlobRequest)?;
+        let token = self.resolved_post_bodies.insert(self.renderer_id, resolved);
+        post.resolved_token = Some(token);
+        Ok(())
     }
 
     /// A message from the renderer.
@@ -2808,6 +2850,7 @@ impl IoThreadHost {
                             &self.loads,
                             LoadKey::WorkerScript(worker),
                             request,
+                            None,
                             Some(check),
                         );
                     }
@@ -2878,7 +2921,7 @@ impl IoThreadHost {
                 loader,
                 url,
                 mime_type,
-                bytes,
+                data,
             } => {
                 let checked = check_blob_url(
                     self.renderer_id,
@@ -2892,17 +2935,53 @@ impl IoThreadHost {
                     // A worker gone: nothing.
                     Ok(None) => {}
                     Ok(Some((policy_container, partition))) => {
-                        let registered = self.network.register_blob_url(
-                            self.renderer_id,
-                            worker,
-                            partition,
-                            &url,
-                            mime_type,
-                            bytes.into_bytes(),
-                            policy_container,
-                        );
-                        if registered.is_err() {
-                            (self.forward)(Err(BadMessageReason::BlobUrlTaken));
+                        let content = match data {
+                            protocol::blob::BlobUrlData::Data(bytes) => {
+                                Ok(net::BlobContent::Bytes(bytes.into_bytes()))
+                            }
+                            protocol::blob::BlobUrlData::Blob { id, offset, len } => {
+                                let rid = ::blob_storage::RendererId(self.renderer_id);
+                                self.blobs.acquire_from_renderer(rid, id).map_or(
+                                    Err(BadMessageReason::InvalidBlobRequest),
+                                    |lease| {
+                                        if offset
+                                            .checked_add(len)
+                                            .is_some_and(|end| end <= lease.len())
+                                        {
+                                            let source =
+                                                crate::storage_partition::blob_source_from_lease(
+                                                    &self.blobs,
+                                                    lease,
+                                                );
+                                            Ok(net::BlobContent::Source {
+                                                source,
+                                                offset,
+                                                len,
+                                            })
+                                        } else {
+                                            Err(BadMessageReason::InvalidBlobRequest)
+                                        }
+                                    },
+                                )
+                            }
+                            protocol::blob::BlobUrlData::Broken => Ok(net::BlobContent::Broken),
+                        };
+                        match content {
+                            Ok(content) => {
+                                let registered = self.network.register_blob_url_content(
+                                    self.renderer_id,
+                                    worker,
+                                    partition,
+                                    &url,
+                                    mime_type,
+                                    content,
+                                    policy_container,
+                                );
+                                if registered.is_err() {
+                                    (self.forward)(Err(BadMessageReason::BlobUrlTaken));
+                                }
+                            }
+                            Err(reason) => (self.forward)(Err(reason)),
                         }
                     }
                     Err(reason) => (self.forward)(Err(reason)),
@@ -3080,6 +3159,30 @@ impl IoThreadHost {
                     load.handle.cancel();
                 }
             }
+            mut msg @ (RendererHostMsg::BeginNavigation { .. }
+            | RendererHostMsg::CreateNewWindow { .. }) => {
+                let resolved = match &mut msg {
+                    RendererHostMsg::BeginNavigation {
+                        kind:
+                            protocol::renderer::BeginNavigationKind::To {
+                                url,
+                                post_data: Some(post),
+                                ..
+                            },
+                        ..
+                    }
+                    | RendererHostMsg::CreateNewWindow {
+                        url,
+                        post_data: Some(post),
+                        ..
+                    } => self.resolve_navigation_post_data(url, post),
+                    _ => Ok(()),
+                };
+                match resolved {
+                    Ok(()) => self.forward_on(Routed { local_root, msg }),
+                    Err(reason) => (self.forward)(Err(reason)),
+                }
+            }
             msg => self.forward_on(Routed { local_root, msg }),
         }
     }
@@ -3094,6 +3197,19 @@ impl IoThreadHost {
         loader: u64,
         mut request: ResourceRequest,
     ) {
+        let reply_error = |err: NetError| match load {
+            LoadKey::Resource { worker, request_id } if request.stream_response => {
+                send_streaming_result(&self.to_renderer, request_id, worker, Err(err));
+            }
+            _ => {
+                let _ = self.to_renderer.send(None, load.answer(Err(err)));
+            }
+        };
+        if request.body.is_some() && request.body_parts.is_some() {
+            reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
+            (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+            return;
+        }
         let checked = check_request(
             self.renderer_id,
             &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
@@ -3105,25 +3221,43 @@ impl IoThreadHost {
         let checked = match checked {
             Ok(checked) => checked,
             Err(reason) => {
-                let _ = self.to_renderer.send(
-                    None,
-                    load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
-                );
+                reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
                 (self.forward)(Err(reason));
                 return;
             }
         };
-        if let Some(checked) = checked {
-            request.trusted = Some(checked.trusted);
-            request.referrer = checked.referrer;
-            self.fetch(load, &checked.blob_partition, request);
-        } else {
+        let Some(checked) = checked else {
             // One it didn't make, or gone.
-            let _ = self.to_renderer.send(
-                None,
-                load.answer(Err(NetError::new(NetErrorCode::AccessDenied, request.url))),
-            );
-        }
+            reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
+            return;
+        };
+        let upload_body = if let Some(parts) = request.body_parts.take() {
+            match crate::storage_partition::resolve_request_body_parts(
+                &self.blobs,
+                ::blob_storage::RendererId(self.renderer_id),
+                &parts,
+                protocol::blob::MAX_INLINE_BLOB_UPLOAD_BYTES,
+            ) {
+                Ok(Ok(upload)) => Some(upload),
+                Ok(Err(())) => {
+                    reply_error(NetError::new(
+                        NetErrorCode::Failed,
+                        format!("{}: blob upload is unreadable", request.url),
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        request.trusted = Some(checked.trusted);
+        request.referrer = checked.referrer;
+        self.fetch(load, &checked.blob_partition, request, upload_body);
     }
 
     /// The renderer's channel closed (Chromium's `OnChannelError`): its
@@ -3301,6 +3435,46 @@ impl IoThreadHost {
                     (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
                 }
             }
+            BlobHostRequest::AcquireTestBlob {
+                request_id,
+                worker,
+                name,
+            } => {
+                if !self.web_tests {
+                    (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                    return;
+                }
+                if let Some(token) = worker {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    if lookup_worker(&loaders, &self.workers, token).is_none() {
+                        let _ = self.to_renderer.send(
+                            None,
+                            RendererMsg::Blob {
+                                worker: Some(token),
+                                event: BlobClientEvent::TestBlobAcquired {
+                                    request_id,
+                                    result: None,
+                                },
+                            },
+                        );
+                        return;
+                    }
+                }
+                let result = self.test_blobs.get(&name).and_then(|fixture| {
+                    let size = fixture.lease.len();
+                    self.blobs
+                        .export_to_renderer(rid, &fixture.lease)
+                        .ok()
+                        .map(|wire_id| (wire_id, size, fixture.mime_type))
+                });
+                let _ = self.to_renderer.send(
+                    None,
+                    RendererMsg::Blob {
+                        worker,
+                        event: BlobClientEvent::TestBlobAcquired { request_id, result },
+                    },
+                );
+            }
         }
     }
 
@@ -3442,6 +3616,7 @@ fn fetch_for_renderer(
     loads: &Loads,
     load: LoadKey,
     request: ResourceRequest,
+    upload_body: Option<net::UploadBody>,
     script_check: Option<WorkerScriptCheck>,
 ) {
     let streaming = match load {
@@ -3469,11 +3644,64 @@ fn fetch_for_renderer(
     // A blob URL's blob, as it is now: answered at once, so a revoke after
     // the request doesn't reach it.
     if is_blob_url(&request.url) {
-        let result = checked(network.load_blob_url(&request, Some(blob_partition)));
         if let Some((worker, request_id)) = streaming {
-            send_streaming_result(to_renderer, request_id, worker, result);
+            match network.open_blob_url(&request, Some(blob_partition)) {
+                Err(err) => send_streaming_result(to_renderer, request_id, worker, Err(err)),
+                Ok(opened) => match opened.body {
+                    net::StreamingBlobBody::Bytes(bytes) => send_streaming_result(
+                        to_renderer,
+                        request_id,
+                        worker,
+                        Ok(protocol::network::ResourceResponse {
+                            head: opened.head,
+                            encoded_body_length: 0,
+                            body: bytes.into(),
+                        }),
+                    ),
+                    net::StreamingBlobBody::Pipe(consumer) => {
+                        let (producer, out_consumer) =
+                            ipc::data_pipe::create(protocol::blob::BLOB_PIPE_CAPACITY_BYTES);
+                        let _ = to_renderer.send(
+                            None,
+                            RendererMsg::ResourceResponseHead {
+                                request_id,
+                                worker,
+                                head: Box::new(opened.head),
+                                body: protocol::BigBuffer::default(),
+                                body_pipe: Some(out_consumer),
+                            },
+                        );
+                        let sender = to_renderer.clone();
+                        let url = request.url;
+                        let expected_len = opened.expected_len;
+                        drop(network.runtime_handle().spawn(async move {
+                            let error = net::relay_consumer_exact(consumer, producer, expected_len)
+                                .await
+                                .err()
+                                .map(|err| {
+                                    NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))
+                                });
+                            let _ = sender.send(
+                                None,
+                                RendererMsg::ResourceComplete {
+                                    request_id,
+                                    worker,
+                                    status: CompletionStatus {
+                                        error,
+                                        encoded_body_length: 0,
+                                        completion_time: ipc::TimeTicks::now(),
+                                    },
+                                },
+                            );
+                        }));
+                    }
+                },
+            }
         } else {
-            let _ = to_renderer.send(None, load.answer(result));
+            let answered = to_renderer.clone();
+            network.load_blob_url_async(&request, Some(blob_partition), move |result| {
+                let _ = answered.send(None, load.answer(checked(result)));
+            });
         }
         return;
     }
@@ -3485,8 +3713,9 @@ fn fetch_for_renderer(
     let over = loads.clone();
     let answered = to_renderer.clone();
     let handle = if let Some((worker, request_id)) = streaming {
-        network.load(
+        network.load_with_body(
             request,
+            upload_body,
             AtRedirects::Wait,
             StreamingResourceClient {
                 request_id,
@@ -3504,8 +3733,9 @@ fn fetch_for_renderer(
         match load {
             LoadKey::Resource { worker, request_id } => {
                 let redirected = to_renderer.clone();
-                network.fetch_with_redirects(
+                network.fetch_with_redirects_and_body(
                     request,
+                    upload_body,
                     move |redirect| {
                         let _ = redirected.send(
                             None,
@@ -3525,8 +3755,9 @@ fn fetch_for_renderer(
                 let follow_loads = loads.clone();
                 let sync_over = loads.clone();
                 let sync_answered = to_renderer.clone();
-                network.fetch_with_redirects(
+                network.fetch_with_redirects_and_body(
                     request,
+                    upload_body,
                     move |redirect| {
                         recorded
                             .lock()
@@ -3559,7 +3790,7 @@ fn fetch_for_renderer(
                     },
                 )
             }
-            LoadKey::WorkerScript(_) => network.fetch(request, done),
+            LoadKey::WorkerScript(_) => network.fetch_with_body(request, upload_body, done),
         }
     };
     held.insert(
@@ -4407,6 +4638,146 @@ pub(crate) mod tests {
         assert!(blobs.closed_by(std::time::Instant::now() + std::time::Duration::from_secs(2)));
     }
 
+    #[test]
+    fn blob_test_fixture_rejected_outside_web_tests_and_nav_post_resolved_before_drop() {
+        use ::blob_storage::RendererId as BlobRendererId;
+        use protocol::blob::{BlobHostRequest, WireBlobId};
+        use protocol::network::{PostData, RequestBodyPart};
+        use protocol::renderer::BeginNavigationKind;
+        use protocol::{FrameToken, LocalFrameToken};
+
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        // `web_tests` defaults to false: `AcquireTestBlob` is a bad message.
+        host.on_message(routed(RendererHostMsg::Blob(
+            BlobHostRequest::AcquireTestBlob {
+                request_id: 1,
+                worker: None,
+                name: "secret".to_owned(),
+            },
+        )));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+
+        // Forged `resolved_token` on navigation `PostData` is rejected on the IO thread.
+        let mut forged = PostData::inline("text/plain".to_owned(), protocol::BigBuffer::default());
+        forged.resolved_token = Some(42);
+        let frame = LocalFrameToken([1; 16]);
+        host.on_message(routed(RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(frame),
+            initiator: frame,
+            id: 1,
+            kind: BeginNavigationKind::To {
+                url: "https://example.test/upload".to_owned(),
+                replace: false,
+                post_data: Some(forged),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: true,
+            referrer_policy: Default::default(),
+        }));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidPostData)
+        );
+
+        // `BeginNavigation` with structured blob parts pins the `BlobLease` in
+        // FIFO order on the IO thread even when `Drop` immediately follows.
+        let rid = BlobRendererId(host.renderer_id);
+        let lease = host
+            .blobs
+            .register_bytes(bytes::Bytes::from_static(b"payload"))
+            .unwrap();
+        let host_id = host.blobs.export_to_renderer(rid, &lease).unwrap();
+        drop(lease);
+        let post = PostData {
+            content_type: "multipart/form-data; boundary=abc".to_owned(),
+            body: protocol::BigBuffer::default(),
+            parts: vec![
+                RequestBodyPart::Data(protocol::BigBuffer::from(b"pre-".to_vec())),
+                RequestBodyPart::Blob {
+                    id: host_id,
+                    offset: 0,
+                    len: 7,
+                },
+            ],
+            resolved_token: None,
+        };
+        host.on_message(routed(RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(frame),
+            initiator: frame,
+            id: 2,
+            kind: BeginNavigationKind::To {
+                url: "https://example.test/upload".to_owned(),
+                replace: false,
+                post_data: Some(post),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: true,
+            referrer_policy: Default::default(),
+        }));
+        host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Drop {
+            id: host_id,
+        })));
+        let forwarded_msg = forwarded.try_recv().unwrap().unwrap();
+        let token = match forwarded_msg.msg {
+            RendererHostMsg::BeginNavigation {
+                kind:
+                    BeginNavigationKind::To {
+                        post_data: Some(post),
+                        ..
+                    },
+                ..
+            } => post.resolved_token.expect("resolved token assigned"),
+            other => panic!("unexpected forwarded msg: {other:?}"),
+        };
+        assert_eq!(host.blobs.entry_count(), 1);
+        let upload = host
+            .resolved_post_bodies
+            .take(token)
+            .expect("resolved post body present")
+            .expect("non-broken upload");
+        assert_eq!(upload.len(), 11);
+        drop(upload);
+        assert_eq!(host.blobs.entry_count(), 0);
+        // Unknown wire blob ID in `BeginNavigation.post_data.parts` reports `InvalidBlobRequest`.
+        let bad_post = PostData {
+            content_type: "multipart/form-data; boundary=abc".to_owned(),
+            body: protocol::BigBuffer::default(),
+            parts: vec![RequestBodyPart::Blob {
+                id: WireBlobId::Host(999_999),
+                offset: 0,
+                len: 1,
+            }],
+            resolved_token: None,
+        };
+        host.on_message(routed(RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(frame),
+            initiator: frame,
+            id: 3,
+            kind: BeginNavigationKind::To {
+                url: "https://example.test/upload".to_owned(),
+                replace: false,
+                post_data: Some(bad_post),
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: true,
+            referrer_policy: Default::default(),
+        }));
+        assert_eq!(
+            forwarded.try_recv().ok().and_then(Result::err),
+            Some(BadMessageReason::InvalidBlobRequest)
+        );
+        host.blobs.close();
+    }
+
     /// An `IoThreadHost` with no renderer and no thread: what it passes
     /// on, and the renderer's end of its queue (kept, so sends reach it).
     fn io_thread_host() -> (
@@ -4436,6 +4807,9 @@ pub(crate) mod tests {
             renderer_id,
             network,
             blobs,
+            test_blobs: crate::storage_partition::TestBlobRegistry::default(),
+            resolved_post_bodies: crate::storage_partition::ResolvedPostBodies::default(),
+            web_tests: false,
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
             indexed_db: crate::indexed_db::IndexedDbHost::new(&crate::Profile::in_memory()),
@@ -4478,7 +4852,7 @@ pub(crate) mod tests {
             loader,
             url: url.to_owned(),
             mime_type: "text/plain".to_owned(),
-            bytes: b"blob".into(),
+            data: protocol::blob::BlobUrlData::Data(b"blob".into()),
         }
     }
 
@@ -4525,6 +4899,7 @@ pub(crate) mod tests {
                     request_id: u64::from(n),
                 },
                 request,
+                None,
                 None,
             );
         };

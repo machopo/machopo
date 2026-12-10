@@ -14,48 +14,48 @@ use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
-    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember, ByteString,
-    CanvasImageSource, CanvasStyleValue, CloneValue, Cloned, ConfidenceObject,
-    CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut, Doubles, EffectOptions,
-    ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64,
-    EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined, FileObject, FileReaderObject,
-    FilledView, FiniteDouble, FocusEventObject, FormControlsCollectionObject, FormDataEntryValue,
-    FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
-    FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource,
-    IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject,
-    IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg,
-    IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg,
-    IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg,
-    IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
-    IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
-    InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
-    IntersectionObserverInitArg, IsNull, JsonData, KeyboardEventObject, Keyframes,
-    LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
-    MediaQueryListEventObject, MediaQueryListObject, MessageEventObject, MessageEventSource,
-    MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names, NamespaceObject,
-    NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement, NewImageData,
-    NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject, NodesOrStrings,
-    NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber, NullableU32,
-    NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
-    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
-    OptionOrOptGroup, OptionalClampedI64, OptionalInterface, OptionalPath2dOrString,
-    OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
-    PendingPromise, PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
-    PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
-    PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
-    PopStateEventObject, PositionCallback, PositionErrorCallback, ProgressEventObject, Promise,
-    PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfArrayBuffer, PromiseOfJson,
-    PromiseOfString, PromiseOfUint8Array, PromiseOfUndefined, PromiseRejectionEventObject,
-    RadioNodeListObject, RadioNodeListOrElement, ReaderResult, Records, RelatedTarget,
-    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, Sequence,
-    Serialized, SharedWorkerObject, SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg,
-    TimerHandler, TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray,
-    UnrestrictedDouble, ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow,
-    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
-    XhrUploadObject,
+    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
+    BodyPromiseArrayBuffer, BodyPromiseFormData, BodyPromiseJson, BodyPromiseString,
+    BodyPromiseUint8Array, ByteString, CanvasImageSource, CanvasStyleValue, CloneValue, Cloned,
+    ConfidenceObject, CustomElementConstructor, CustomEventObject, DictOrBool, DictionaryOut,
+    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
+    EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
+    FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject,
+    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
+    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
+    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
+    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
+    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
+    IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
+    IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
+    IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject, IdbUtf16,
+    IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource, InputEventObject,
+    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
+    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
+    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
+    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
+    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
+    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
+    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
+    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalInterface,
+    OptionalPath2dOrString, OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble,
+    OptionsCollectionObject, PendingPromise, PerformanceEntryObject, PerformanceMarkObject,
+    PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
+    PerformanceObserverCallback, PerformanceTimingObject, PointerEventListArg, PointerEventObject,
+    PointerEventSequence, PopStateEventObject, PositionCallback, PositionErrorCallback,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
+    PromiseOfUndefined, PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement,
+    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo,
+    ResizeObserverCallback, Rest, RoundRectRadii, Sequence, Serialized, SharedWorkerObject,
+    SharedWorkerOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, Strings, SubmitEventObject,
+    SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
+    TransitionEventObject, U16Default302, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
+    ViewObject, WakeLockSentinelObject, WebIdlFloat, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -1555,12 +1555,17 @@ crate::declare! {
         attribute duplex: DomString, get = request::duplex;
         method clone() -> Request = request::clone;
         attribute bodyUsed: bool, get = request::body_used;
-        method arrayBuffer() -> PromiseOfArrayBuffer = request::array_buffer;
+        #[realm]
+        method arrayBuffer() -> BodyPromiseArrayBuffer = request::array_buffer;
         method blob() -> Promise<Blob> = request::blob;
-        method bytes() -> PromiseOfUint8Array = request::bytes;
-        method formData() -> Promise<FormData> = request::form_data;
-        method json() -> PromiseOfJson = request::json;
-        method text() -> PromiseOfString = request::text;
+        #[realm]
+        method bytes() -> BodyPromiseUint8Array = request::bytes;
+        #[realm]
+        method formData() -> BodyPromiseFormData = request::form_data;
+        #[realm]
+        method json() -> BodyPromiseJson = request::json;
+        #[realm]
+        method text() -> BodyPromiseString = request::text;
     }
 
     #[exposed(Window, Worker)]
@@ -1585,12 +1590,17 @@ crate::declare! {
         attribute headers: Headers, get = response::headers;
         method clone() -> Response = response::clone;
         attribute bodyUsed: bool, get = response::body_used;
-        method arrayBuffer() -> PromiseOfArrayBuffer = response::array_buffer;
+        #[realm]
+        method arrayBuffer() -> BodyPromiseArrayBuffer = response::array_buffer;
         method blob() -> Promise<Blob> = response::blob;
-        method bytes() -> PromiseOfUint8Array = response::bytes;
-        method formData() -> Promise<FormData> = response::form_data;
-        method json() -> PromiseOfJson = response::json;
-        method text() -> PromiseOfString = response::text;
+        #[realm]
+        method bytes() -> BodyPromiseUint8Array = response::bytes;
+        #[realm]
+        method formData() -> BodyPromiseFormData = response::form_data;
+        #[realm]
+        method json() -> BodyPromiseJson = response::json;
+        #[realm]
+        method text() -> BodyPromiseString = response::text;
     }
 
     // requestIdleCallback's: 0 is no timeout.
@@ -5264,8 +5274,7 @@ crate::declare! {
         constructor() = file_reader::construct;
         attribute readyState: u16, get = file_reader::ready_state;
         attribute result: ReaderResult, get = file_reader::result;
-        // Always `null`: reading bytes in memory doesn't fail.
-        attribute error: AlwaysNull, get = file_reader::error;
+        attribute error: ReaderError, get = file_reader::error;
         #[front]
         attribute onloadstart: EventHandler, get = handlers::port_handler::<{ event_type::LOADSTART }>, set = handlers::set_port_handler::<_, { event_type::LOADSTART }>;
         #[front]

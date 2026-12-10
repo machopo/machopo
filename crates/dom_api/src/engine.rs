@@ -330,7 +330,7 @@ pub trait FrameClient {
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
         content_type: &str,
-        body: &[u8],
+        body: &dom::BodyData,
     ) {
         let _ = (
             target,
@@ -433,7 +433,7 @@ pub struct NewWindowAsked<'a> {
     pub referrer_policy: protocol::network::ReferrerPolicy,
     /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
     /// opens a new window.
-    pub post_data: Option<(&'a str, &'a [u8])>,
+    pub post_data: Option<(&'a str, &'a dom::BodyData)>,
 }
 
 /// What became of a new window script asked for.
@@ -1987,6 +1987,23 @@ pub trait ScriptEngine: ParserHost {
         let _ = (scope_id, event);
     }
 
+    /// Registers the per-thread remote blob streaming sink.
+    fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
+        let _ = sink;
+    }
+
+    /// Delivers a progress or terminal streaming event for remote blob read
+    /// `read_id`.
+    fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
+        let _ = (read_id, event);
+    }
+
+    /// Delivers the browser-exported blob for `testRunner.createTestRemoteBlob`
+    /// request `request_id` (`None` when unknown).
+    fn test_blob_acquired(&mut self, request_id: u64, blob: Option<dom::BlobData>) {
+        let _ = (request_id, blob);
+    }
+
     /// The browser's news of a change to the `localStorage` area `area`,
     /// which this engine's DOM opened (`dom`'s `storage_area_changed`):
     /// taken into the DOM's copy, `storage` events queued at its windows.
@@ -2319,6 +2336,23 @@ pub trait WorkerEngine {
     /// global scope.
     fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
         let _ = event;
+    }
+
+    /// Registers the worker thread's remote blob streaming sink.
+    fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
+        let _ = sink;
+    }
+
+    /// Delivers a progress or terminal streaming event for remote blob read
+    /// `read_id` on this worker thread.
+    fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
+        let _ = (read_id, event);
+    }
+
+    /// Delivers the browser-exported blob for worker
+    /// `testRunner.createTestRemoteBlob` request `request_id`.
+    fn test_blob_acquired(&mut self, request_id: u64, blob: Option<dom::BlobData>) {
+        let _ = (request_id, blob);
     }
 
     /// Runs its engine's platform tasks of `priority` that are due (V8's

@@ -322,7 +322,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 let read = host
                     .read(|cx| cx.take_blob_read(cx.global_context(global.get(cx.gc)), promise));
                 if let Some(read) = read {
-                    host.resolve_promise_with_read(promise, read);
+                    if read == dom::BlobRead::Error {
+                        host.settle_promises(&[promise], Some(crate::blob::not_readable_error()));
+                    } else {
+                        host.resolve_promise_with_read(promise, read);
+                    }
                 }
             }
             // HTML's "the end": complete, the window's `load` (each event

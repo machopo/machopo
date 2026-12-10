@@ -1508,6 +1508,13 @@ pub trait Front: DictFront {
         let _ = entry;
         unreachable!("a front end binding User Timing gives its detail")
     }
+    /// A `FileReader`'s `error`: cached `NotReadableError` `DOMException` when
+    /// the last read failed, or `null`.
+    fn finish_reader_error(&mut self, reader: Persistent<EventTargetImpl>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = reader;
+        unreachable!("a front end binding `FileReader` gives its error")
+    }
     /// A `FileReader`'s `ArrayBuffer` result: made of its bytes at the
     /// first ask, the same buffer after.
     fn finish_reader_buffer(&mut self, reader: Persistent<EventTargetImpl>) {
@@ -2026,6 +2033,19 @@ pub trait OpFront: FrontTypes {
     /// Sends an outbound IndexedDB request on a window execution context.
     fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
         let _ = request;
+    }
+
+    /// Starts an asynchronous remote blob stream read registered against the
+    /// thread's [`crate::BlobReadSink`], returning its read ID if a sink is attached.
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: crate::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        let _ = (handle, offset, len, pending);
+        None
     }
 
     /// The call's result: kept, and made the engine's value after the
@@ -2612,7 +2632,7 @@ pub trait ScriptHost {
         replace: bool,
         referrer_policy: dom::ReferrerPolicy,
         content_type: &str,
-        body: &[u8],
+        body: &dom::BodyData,
     ) {
         let _ = (
             target,
@@ -2795,6 +2815,23 @@ pub trait ScriptHost {
     fn resolve_promise_with_read(&mut self, promise: u64, read: dom::BlobRead) {
         let _ = (promise, read);
         unreachable!("a host reading blobs resolves their promises")
+    }
+
+    /// Starts an asynchronous remote blob stream read (used by `FileReader`).
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: crate::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        let _ = (handle, offset, len, pending);
+        None
+    }
+
+    /// Cancels an active remote blob stream read immediately (e.g. `FileReader.abort()`).
+    fn cancel_remote_blob_read(&mut self, read_id: u64) {
+        let _ = read_id;
     }
 
     /// What the input waiting for the main thread is for (the engine's
@@ -10219,6 +10256,36 @@ impl RetType for Cloned {
     }
 }
 
+/// `FileReader.error`'s nullable `DOMException`: cached per failed read via
+/// `Front::finish_reader_error`.
+pub struct ReaderError;
+
+impl RetType for ReaderError {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Gc<'gc, dom::EventTargetImpl>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Option<Persistent<EventTargetImpl>>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        reader: Gc<'gc, dom::EventTargetImpl>,
+    ) -> Option<Persistent<EventTargetImpl>> {
+        if cx.file_reader_has_error(reader) {
+            Some(Persistent::new(cx.gc, reader))
+        } else {
+            op.ret_null();
+            None
+        }
+    }
+
+    fn finish<F: Front>(front: &mut F, pending: Option<Persistent<EventTargetImpl>>) {
+        if let Some(reader) = pending {
+            front.finish_reader_error(reader);
+        }
+    }
+}
+
 /// `FileReader.result`'s `(DOMString or ArrayBuffer)?` (the reader's
 /// result as it stands): an `ArrayBuffer` the same one each time for a
 /// read (`OpFront::ret_reader_buffer`).
@@ -11841,6 +11908,55 @@ impl<const VIEW: bool> RetType for PromiseOfBytes<VIEW> {
 
 pub type PromiseOfArrayBuffer = PromiseOfBytes<false>;
 pub type PromiseOfUint8Array = PromiseOfBytes<true>;
+
+/// Return value of Fetch body mixin readers (`text()`, `json()`,
+/// `arrayBuffer()`, `bytes()`, `formData()`): immediately resolved when backed
+/// by inline bytes, or linked to a pending promise when streaming a remote blob.
+pub enum BodyOutcome<T> {
+    Ready(T),
+    Pending(u64),
+}
+
+/// Deferred front-end payload accompanying [`BodyOutcome`].
+pub enum BodyOutcomePending<P> {
+    Ready(P),
+    Pending(u64),
+}
+
+/// Adapts an immediately-resolved promise [`RetType`] to also support pending
+/// asynchronous settlement without altering microtask ordering for inline bodies.
+pub struct PromiseOrPending<R>(PhantomData<R>);
+
+impl<R: RetType> RetType for PromiseOrPending<R> {
+    const DESC: TypeDesc = R::DESC;
+    type Ret<'gc> = BodyOutcome<R::Ret<'gc>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = BodyOutcomePending<R::Pending<F>>;
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: BodyOutcome<R::Ret<'gc>>,
+    ) -> BodyOutcomePending<R::Pending<O>> {
+        match value {
+            BodyOutcome::Ready(ready) => BodyOutcomePending::Ready(R::give(op, cx, ready)),
+            BodyOutcome::Pending(id) => BodyOutcomePending::Pending(id),
+        }
+    }
+
+    fn finish<F: Front>(front: &mut F, pending: BodyOutcomePending<R::Pending<F>>) {
+        match pending {
+            BodyOutcomePending::Ready(ready) => R::finish(front, ready),
+            BodyOutcomePending::Pending(id) => front.finish_pending_promise(id, false),
+        }
+    }
+}
+
+pub type BodyPromiseString = PromiseOrPending<PromiseOfString>;
+pub type BodyPromiseJson = PromiseOrPending<PromiseOfJson>;
+pub type BodyPromiseArrayBuffer = PromiseOrPending<PromiseOfArrayBuffer>;
+pub type BodyPromiseUint8Array = PromiseOrPending<PromiseOfUint8Array>;
+pub type BodyPromiseFormData = PromiseOrPending<Promise<crate::interfaces::FormData>>;
 
 /// WebIDL's `optional DOMString x = ""` (`initKeyboardEvent`'s `keyArg`):
 /// undefined is the empty string, null is `"null"`.

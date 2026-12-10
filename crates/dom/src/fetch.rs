@@ -7,7 +7,6 @@
 //! once (no streams). Fetch's algorithms are `dom_api`'s.
 
 use std::cell::Cell;
-use std::sync::Arc;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
@@ -36,8 +35,8 @@ pub struct ResponseData {
     pub redirected: bool,
     pub status: u16,
     pub status_text: String,
-    /// Its body's bytes; none for a null body.
-    pub body: Option<Arc<[u8]>>,
+    /// Its body's payload; none for a null body.
+    pub body: Option<crate::BodyData>,
     /// Whether its body was read (Fetch's "disturbed").
     pub body_used: bool,
 }
@@ -135,8 +134,8 @@ pub struct RequestData {
     pub integrity: String,
     pub keepalive: bool,
     pub priority: RequestPriority,
-    /// Its body's bytes; none for a null body.
-    pub body: Option<Arc<[u8]>>,
+    /// Its body's payload; none for a null body.
+    pub body: Option<crate::BodyData>,
     /// Whether its body was read (Fetch's "disturbed").
     pub body_used: bool,
 }
@@ -215,7 +214,7 @@ pub struct FetchRequest {
     /// One per name, the values joined (Blink's `FetchHeaderList` sends
     /// them so).
     pub headers: Vec<(String, String)>,
-    pub body: Option<Arc<[u8]>>,
+    pub body: Option<crate::BodyData>,
     pub mode: RequestMode,
     pub credentials: RequestCredentials,
     pub redirect: RequestRedirect,

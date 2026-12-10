@@ -99,7 +99,7 @@ impl FrameClient for RecordingClient {
             referrer_policy: asked.referrer_policy,
             post_data: asked
                 .post_data
-                .map(|(ct, body)| (ct.to_owned(), body.to_vec())),
+                .map(|(ct, body)| (ct.to_owned(), body.as_bytes().unwrap_or(&[]).to_vec())),
         });
         NewWindow::Ignored
     }
@@ -131,14 +131,17 @@ impl FrameClient for RecordingClient {
         _: bool,
         referrer_policy: ReferrerPolicy,
         content_type: &str,
-        body: &[u8],
+        body: &dom::BodyData,
     ) {
         self.remote_navs.borrow_mut().push(RecordedRemoteNav {
             target,
             url: url.to_owned(),
             replace,
             referrer_policy,
-            post_data: Some((content_type.to_owned(), body.to_vec())),
+            post_data: Some((
+                content_type.to_owned(),
+                body.as_bytes().unwrap_or(&[]).to_vec(),
+            )),
         });
     }
 }
@@ -642,7 +645,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
                     url: "https://example.test/post".to_owned(),
                     replace: false,
                     content_type: "application/x-www-form-urlencoded".to_owned(),
-                    body: b"k=v".as_slice().into(),
+                    body: dom::BodyData::from_bytes(b"k=v".as_slice().into()),
                 },
                 referrer_policy: ReferrerPolicy::Default,
                 noreferrer: false,
@@ -966,7 +969,7 @@ fn post_submission_enctypes_fragment_and_new_window() {
             url: "https://example.test/u".to_owned(),
             replace: false,
             content_type: "application/x-www-form-urlencoded".to_owned(),
-            body: b"k=%1B%24B%24%22%1B%28B".as_slice().into(),
+            body: dom::BodyData::from_bytes(b"k=%1B%24B%24%22%1B%28B".as_slice().into()),
         }
     );
     assert_eq!(
@@ -975,7 +978,7 @@ fn post_submission_enctypes_fragment_and_new_window() {
             url: "https://example.test/page.html#frag".to_owned(),
             replace: false,
             content_type: "text/plain".to_owned(),
-            body: b"x=a b\r\n".as_slice().into(),
+            body: dom::BodyData::from_bytes(b"x=a b\r\n".as_slice().into()),
         }
     );
     let opens = client.take_opens();

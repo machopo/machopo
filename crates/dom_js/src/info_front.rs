@@ -1737,6 +1737,10 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_entry_detail(entry));
     }
 
+    fn finish_reader_error(&mut self, reader: Persistent<dom::EventTargetImpl>) {
+        self.with_scoped(|scoped| scoped.finish_reader_error(reader));
+    }
+
     fn finish_reader_buffer(&mut self, reader: Persistent<dom::EventTargetImpl>) {
         self.with_scoped(|scoped| scoped.finish_reader_buffer(reader));
     }
@@ -2771,6 +2775,18 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
 
     fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
         self.caches.indexed_db.send(request);
+    }
+
+    fn start_remote_blob_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: dom_api::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        self.caches
+            .blob_reads
+            .start_read(handle, offset, len, pending)
     }
 
     #[inline(always)]

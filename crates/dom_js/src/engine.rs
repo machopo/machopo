@@ -2166,6 +2166,84 @@ impl ScriptEngine for V8Engine {
         self.state().cookie_host = Some(host);
     }
 
+    fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
+        self.state().caches.blob_reads.sink = Some(sink);
+    }
+
+    fn blob_read_event(&mut self, read_id: u64, event: dom_api::BlobReadEvent) {
+        let frames = self.frames_as_made();
+        match event {
+            dom_api::BlobReadEvent::Progress { loaded, total } => {
+                let target = {
+                    let state = self.state();
+                    let Some(entry) = state.caches.blob_reads.pending.get(&read_id) else {
+                        return;
+                    };
+                    let want = &entry.context;
+                    let reader_info = match &entry.consumer {
+                        dom_api::RemoteBlobConsumer::FileReader {
+                            reader,
+                            read,
+                            total: entry_total,
+                        } => (reader.clone(), *read, *entry_total),
+                        _ => return,
+                    };
+                    let v8_context = state.dom.read(|cx| {
+                        let want_ctx = want.get(cx.gc);
+                        frames.iter().find_map(|(_, context, document)| {
+                            let window = cx.window_of(document.get(cx.gc))?;
+                            (elise::Gc::ptr_eq(cx.window_context(window), want_ctx))
+                                .then(|| context.clone())
+                        })
+                    });
+                    v8_context.map(|ctx| (ctx, reader_info))
+                };
+                let Some((v8_context, (reader, read, _))) = target else {
+                    return;
+                };
+                let consumer = dom_api::RemoteBlobConsumer::FileReader {
+                    reader,
+                    read,
+                    total,
+                };
+                self.in_context(&v8_context, |scope| {
+                    if let Some(mut scope) = state::scope(scope) {
+                        dom_api::handle_blob_read_progress(
+                            &mut Host { scope: &mut scope },
+                            &consumer,
+                            loaded,
+                            total,
+                        );
+                        state::report(&mut scope);
+                    }
+                });
+                self.perform_microtask_checkpoint();
+            }
+            dom_api::BlobReadEvent::Complete(bytes) => {
+                self.finish_blob_read(read_id, Some(bytes), &frames);
+            }
+            dom_api::BlobReadEvent::Error => {
+                self.finish_blob_read(read_id, None, &frames);
+            }
+        }
+    }
+
+    fn test_blob_acquired(&mut self, request_id: u64, blob: Option<dom::BlobData>) {
+        let Some((v8_context, resolver)) = self
+            .state()
+            .caches
+            .blob_reads
+            .pending_test_blobs
+            .remove(&request_id)
+        else {
+            return;
+        };
+        self.in_context(&v8_context, |scope| {
+            settle_test_blob_promise(scope, resolver, blob);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn set_indexed_db_sink(&mut self, sink: Box<dyn dom_api::IndexedDbSink>) {
         self.state().caches.indexed_db.sink = Some(sink);
     }
@@ -2588,6 +2666,10 @@ pub(crate) fn install_test_runner(
     let report = report.get_function(scope).expect("a function");
     let name = string(scope, "reportHarnessResults");
     runner.set(scope, name.into(), report.into());
+    let test_blob = v8::FunctionTemplate::new(scope, create_test_remote_blob);
+    let test_blob = test_blob.get_function(scope).expect("a function");
+    let name = string(scope, "createTestRemoteBlob");
+    runner.set(scope, name.into(), test_blob.into());
     let name = string(scope, "testRunner");
     global.define_own_property(
         scope,
@@ -2614,5 +2696,107 @@ fn report_harness_results(
         // Keep the latest report per local root.
         state.harness_results.retain(|(of, _)| *of != local_root);
         state.harness_results.push((local_root, text));
+    }
+}
+
+impl V8Engine {
+    fn finish_blob_read(
+        &mut self,
+        read_id: u64,
+        result: Option<Vec<u8>>,
+        frames: &[(FrameId, v8::Global<v8::Context>, NodeRoot)],
+    ) {
+        let entry = self.state().caches.blob_reads.pending.remove(&read_id);
+        let Some(entry) = entry else {
+            return;
+        };
+        let v8_context = self.state().dom.read(|cx| {
+            let want_ctx = entry.context.get(cx.gc);
+            frames.iter().find_map(|(_, context, document)| {
+                let window = cx.window_of(document.get(cx.gc))?;
+                (elise::Gc::ptr_eq(cx.window_context(window), want_ctx)).then(|| context.clone())
+            })
+        });
+        let Some(v8_context) = v8_context else {
+            if let dom_api::RemoteBlobConsumer::Promise { promise, .. } = entry.consumer {
+                self.state().when_defined.remove(&promise);
+            }
+            return;
+        };
+        self.in_context(&v8_context, |scope| {
+            if let Some(mut scope) = state::scope(scope) {
+                dom_api::handle_blob_read_finish(
+                    &mut Host { scope: &mut scope },
+                    entry.consumer,
+                    result,
+                );
+                state::report(&mut scope);
+            }
+        });
+        self.perform_microtask_checkpoint();
+    }
+}
+
+fn create_test_remote_blob(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    rv.set(resolver.get_promise(scope).into());
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let context = v8::Global::new(scope, scope.get_current_context());
+    let global_resolver = v8::Global::new(scope, resolver);
+    let started = if let Some(state) = bindings::isolate_state_mut::<State>(scope) {
+        let blobs = &mut state.caches.blob_reads;
+        if blobs.sink.is_some() {
+            let id = blobs.next_id();
+            blobs
+                .pending_test_blobs
+                .insert(id, (context, global_resolver));
+            if let Some(sink) = blobs.sink.as_deref() {
+                sink.acquire_test_blob(id, &name);
+            }
+            Ok(())
+        } else {
+            Err(global_resolver)
+        }
+    } else {
+        Err(global_resolver)
+    };
+    if let Err(resolver) = started {
+        let resolver = v8::Local::new(scope, resolver);
+        let msg = string(scope, "test remote blob transport is not attached");
+        let err = v8::Exception::type_error(scope, msg);
+        resolver.reject(scope, err);
+    }
+}
+
+pub(crate) fn settle_test_blob_promise(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Global<v8::PromiseResolver>,
+    blob: Option<dom::BlobData>,
+) {
+    let Some(data) = blob else {
+        let resolver = v8::Local::new(scope, resolver);
+        let msg = string(scope, "unknown test remote blob fixture");
+        let err = v8::Exception::type_error(scope, msg);
+        resolver.reject(scope, err);
+        return;
+    };
+    let Some(mut scoped) = state::scope(scope) else {
+        return;
+    };
+    let root = scoped.state_mut().0.dom.mutate(|cx| {
+        let obj = cx.create_blob(data);
+        cx.root_object(dom::ObjectRef::Blob(obj))
+    });
+    let wrapped = crate::listeners::wrap_object(&mut scoped, &root);
+    let scope = scoped.scope();
+    let resolver = v8::Local::new(scope, resolver);
+    if let Some(val) = wrapped {
+        resolver.resolve(scope, val);
     }
 }

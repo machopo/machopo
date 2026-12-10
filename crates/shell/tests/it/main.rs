@@ -11,6 +11,7 @@
 )]
 
 mod automation_pipe;
+mod blob_registry;
 mod browser_view;
 mod canvas;
 mod css_animations;

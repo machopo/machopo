@@ -4,13 +4,12 @@
 //! bytes as text, JSON (parsed by the front end), a buffer, a view or a
 //! blob, the promise resolved at once.
 
-use std::sync::Arc;
-
-use dom::{DomString, Request, Response};
+use dom::{BodyData, DomString, Request, Response};
 use elise::Gc;
 use protocol::header_list;
 
-use crate::typed::{BodyArg, OpFront};
+use crate::blob::{BlobReadKind, start_promise_blob_read};
+use crate::typed::{BodyArg, BodyOutcome, OpFront};
 use crate::{ApiCx, ApiError};
 
 /// What has a body: a `Request` or a `Response`.
@@ -33,9 +32,9 @@ impl<'gc> Body<'gc> {
         }
     }
 
-    /// Marks the body read and gives its bytes; none for a null body.
-    fn take(self, cx: &ApiCx<'_, 'gc>) -> Option<Arc<[u8]>> {
-        let take = |body: &mut Option<Arc<[u8]>>, used: &mut bool| {
+    /// Marks the body read and gives its payload; none for a null body.
+    fn take(self, cx: &ApiCx<'_, 'gc>) -> Option<BodyData> {
+        let take = |body: &mut Option<BodyData>, used: &mut bool| {
             *used = body.is_some();
             body.clone()
         };
@@ -81,29 +80,29 @@ pub(crate) fn extract<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     body: &BodyArg<O::Node>,
-) -> (Arc<[u8]>, Option<String>) {
+) -> (BodyData, Option<String>) {
     match body {
         BodyArg::Blob(blob) => {
             let data = cx.blob_data(op.object::<dom::Blob>(cx, blob));
             let content_type = (!data.type_().is_empty()).then(|| data.type_().to_owned());
-            (data.shared_bytes(), content_type)
+            (BodyData::from_blob(data), content_type)
         }
         BodyArg::FormData(form_data) => {
             let form_data = op.object::<dom::FormData>(cx, form_data);
-            let (bytes, content_type) = crate::form_data::serialize_for_fetch(cx, form_data);
-            (bytes.into(), Some(content_type))
+            let (body, content_type) = crate::form_data::serialize_for_fetch(cx, form_data);
+            (body, Some(content_type))
         }
-        BodyArg::Bytes(bytes) => (bytes.as_slice().into(), None),
+        BodyArg::Bytes(bytes) => (BodyData::from_bytes(bytes.as_slice().into()), None),
         BodyArg::SearchParams(params) => {
             let params = op.object::<dom::UrlSearchParams>(cx, params);
             let text = cx.with_search_params(params, |list| crate::url::serialize(list));
             (
-                text.into_bytes().into(),
+                BodyData::from_bytes(text.into_bytes().into()),
                 Some("application/x-www-form-urlencoded;charset=UTF-8".to_owned()),
             )
         }
         BodyArg::String(text) => (
-            text.as_bytes().into(),
+            BodyData::from_bytes(text.as_bytes().into()),
             Some("text/plain;charset=UTF-8".to_owned()),
         ),
     }
@@ -118,7 +117,7 @@ pub(crate) fn body_used<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>) -> bool {
 /// Fetch's "consume body", to its bytes: a body read already is a
 /// `TypeError`; a response's whose `fetch()` was aborted rejects with the
 /// reason (its stream errored); a null body is an empty one.
-fn consume<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>, member: &str) -> Result<Arc<[u8]>, ApiError> {
+fn consume<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>, member: &str) -> Result<BodyData, ApiError> {
     if body_used(cx, body) {
         let interface = match body {
             Body::Request(_) => "Request",
@@ -136,55 +135,109 @@ fn consume<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>, member: &str) -> Result<Ar
     {
         return Err(ApiError::aborted(cx, signal));
     }
-    Ok(body.take(cx).unwrap_or_else(|| Arc::from(&[][..])))
+    Ok(body
+        .take(cx)
+        .unwrap_or_else(|| BodyData::from_bytes(std::sync::Arc::from(&[][..]))))
+}
+
+fn consume_async<'gc, O: OpFront, T>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    body: Body<'gc>,
+    member: &str,
+    kind: BlobReadKind,
+    package_inline: impl FnOnce(&[u8]) -> Result<T, ApiError>,
+) -> Result<BodyOutcome<T>, ApiError> {
+    let payload = consume(cx, body, member)?;
+    match &payload {
+        BodyData::Bytes(bytes) => package_inline(bytes).map(BodyOutcome::Ready),
+        BodyData::Broken => Err(ApiError::type_error("Failed to read body")),
+        BodyData::Parts { .. } => {
+            let context = op
+                .current_context(cx)
+                .ok_or_else(|| ApiError::type_error("reading a body needs a realm"))?;
+            let blob = payload.to_blob_data(String::new());
+            let promise = start_promise_blob_read(op, cx, context, &blob, kind)?;
+            Ok(BodyOutcome::Pending(promise))
+        }
+    }
 }
 
 /// Encoding's "UTF-8 decode": a leading BOM goes, an invalid sequence is
 /// U+FFFD.
 fn utf8_decode(bytes: &[u8]) -> DomString {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    DomString::new(&String::from_utf8_lossy(bytes))
+    crate::blob::decode_utf8(bytes)
 }
 
 /// `text()`.
-pub(crate) fn text<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>) -> Result<DomString, ApiError> {
-    Ok(utf8_decode(&consume(cx, body, "text")?))
+pub(crate) fn text<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    body: Body<'gc>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    consume_async(op, cx, body, "text", BlobReadKind::BodyText, |bytes| {
+        Ok(utf8_decode(bytes))
+    })
 }
 
 /// `json()`: the text, which the front end parses.
-pub(crate) fn json<'gc>(cx: &ApiCx<'_, 'gc>, body: Body<'gc>) -> Result<DomString, ApiError> {
-    Ok(utf8_decode(&consume(cx, body, "json")?))
+pub(crate) fn json<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    body: Body<'gc>,
+) -> Result<BodyOutcome<DomString>, ApiError> {
+    consume_async(op, cx, body, "json", BlobReadKind::BodyJson, |bytes| {
+        Ok(utf8_decode(bytes))
+    })
 }
 
 /// `arrayBuffer()` and `bytes()`: a copy of the bytes, the buffer's.
-pub(crate) fn bytes<'gc>(
+pub(crate) fn bytes<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     body: Body<'gc>,
     member: &str,
-) -> Result<Vec<u8>, ApiError> {
-    Ok(consume(cx, body, member)?.to_vec())
+    view: bool,
+) -> Result<BodyOutcome<Vec<u8>>, ApiError> {
+    let kind = if view {
+        BlobReadKind::BodyBytes
+    } else {
+        BlobReadKind::BodyArrayBuffer
+    };
+    consume_async(op, cx, body, member, kind, |bytes| Ok(bytes.to_vec()))
 }
 
-/// `blob()`: a new blob of the bytes (shared, not copied), its type the
-/// `Content-Type` as Chrome has it: the header's value, lowercased (not
-/// Fetch's parsed and serialized MIME type).
+/// `blob()`: a new blob of the body (zero-copy and zero-IPC for inline bytes
+/// or a single remote blob slice), its type the `Content-Type` header value,
+/// lowercased.
 pub(crate) fn blob<'gc>(
     cx: &ApiCx<'_, 'gc>,
     body: Body<'gc>,
 ) -> Result<Gc<'gc, dom::Blob>, ApiError> {
     let type_ = crate::blob::normalize_type(&body.content_type(cx));
-    let bytes = consume(cx, body, "blob")?;
-    Ok(cx.create_blob(dom::BlobData::from_shared(bytes, type_)))
+    let payload = consume(cx, body, "blob")?;
+    Ok(cx.create_blob(payload.to_blob_data(type_)))
 }
 
 /// `formData()`: consumes the body first (so rejections still disturb it),
 /// then parses per Fetch's "package data" using the extracted `Content-Type`.
-pub(crate) fn form_data<'gc>(
+pub(crate) fn form_data<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     body: Body<'gc>,
-) -> Result<Gc<'gc, dom::FormData>, ApiError> {
-    let bytes = consume(cx, body, "formData")?;
+) -> Result<BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
     let values = body.content_type_values(cx);
-    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
-    crate::form_data::parse_body_form_data(cx, &refs, &bytes)
+    consume_async(
+        op,
+        cx,
+        body,
+        "formData",
+        BlobReadKind::BodyFormData {
+            content_type_values: values.clone(),
+        },
+        |bytes| {
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            crate::form_data::parse_body_form_data(cx, &refs, bytes)
+        },
+    )
 }

@@ -46,6 +46,8 @@ pub(crate) enum MainThreadTask {
         id: u64,
         bitmap: Option<Box<canvas::bitmap::ImageBitmapData>>,
     },
+    /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
+    BlobPipeReadable { read_id: u64 },
     /// The DOM's `fetch()` numbered `fetch` went nowhere (a revoked blob
     /// URL's): its network error, in a task of its own, as a response's.
     FetchFailed {
@@ -698,6 +700,14 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_blob_pipe_readable(&self, read_id: u64) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::BlobPipeReadable { read_id },
+            false,
+        );
+    }
+
     /// The network error of the DOM's `fetch()` numbered `fetch`, which
     /// went nowhere: after the browser's messages posted before, as its
     /// response would have been.
@@ -1243,6 +1253,7 @@ mod tests {
             } => "raster failed".to_owned(),
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
+            MainThreadTask::BlobPipeReadable { read_id } => format!("blob pipe {read_id}"),
             MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),

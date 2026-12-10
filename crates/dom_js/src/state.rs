@@ -190,6 +190,51 @@ pub(crate) struct Caches {
     pub(crate) worker_global_host: Option<Box<dyn dom_api::WorkerGlobalHost>>,
     /// Boxed IndexedDB outbound sink, monotonic ids, and active scope roots.
     pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
+    /// Boxed remote blob streaming sink and active consumer roots.
+    pub(crate) blob_reads: Box<RemoteBlobState>,
+}
+
+/// Per-thread outbound remote blob stream sink, in-flight consumer roots, and
+/// `web_tests`-only pending `testRunner.createTestRemoteBlob` promises.
+#[derive(Default)]
+pub(crate) struct RemoteBlobState {
+    pub(crate) sink: Option<Box<dyn dom_api::BlobReadSink>>,
+    next_id: u64,
+    pub(crate) pending: rustc_hash::FxHashMap<u64, dom_api::PendingRemoteBlobRead>,
+    pub(crate) pending_test_blobs:
+        rustc_hash::FxHashMap<u64, (v8::Global<v8::Context>, v8::Global<v8::PromiseResolver>)>,
+}
+
+impl RemoteBlobState {
+    pub(crate) fn next_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    pub(crate) fn start_read(
+        &mut self,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        pending: dom_api::PendingRemoteBlobRead,
+    ) -> Option<u64> {
+        let report_progress = matches!(
+            pending.consumer,
+            dom_api::RemoteBlobConsumer::FileReader { .. }
+        );
+        let id = self.next_id();
+        let sink = self.sink.as_deref()?;
+        self.pending.insert(id, pending);
+        sink.start_read(id, handle, offset, len, report_progress);
+        Some(id)
+    }
+
+    pub(crate) fn cancel_read(&mut self, read_id: u64) {
+        self.pending.remove(&read_id);
+        if let Some(sink) = self.sink.as_deref() {
+            sink.cancel_read(read_id);
+        }
+    }
 }
 
 impl bindings::EmbedderHeapState for State {
@@ -290,6 +335,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 worker_host: None,
                 worker_global_host: None,
                 indexed_db: Box::new(crate::indexed_db::IdbState::default()),
+                blob_reads: Box::new(RemoteBlobState::default()),
             },
             templates: (0..slots).map(|_| None).collect(),
             secure_members: (0..slots).map(|_| None).collect(),

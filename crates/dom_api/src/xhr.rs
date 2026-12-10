@@ -756,7 +756,7 @@ pub(crate) fn send<'gc, O: OpFront>(
         })?;
 
     let ignore_body = matches!(method.as_str(), "GET" | "HEAD");
-    let body_bytes: Option<Arc<[u8]>> = if ignore_body {
+    let body_bytes: Option<dom::BodyData> = if ignore_body {
         None
     } else if let Some(body) = body {
         let (bytes, extracted_ct, rewrite_charset_utf8) = match body {
@@ -765,14 +765,14 @@ pub(crate) fn send<'gc, O: OpFront>(
                 if cx.is_html_document(doc) {
                     let html = html::parser::serialize_children(cx, doc, false);
                     (
-                        Arc::<[u8]>::from(html.into_bytes()),
+                        dom::BodyData::from_bytes(Arc::<[u8]>::from(html.into_bytes())),
                         Some("text/html;charset=UTF-8".to_owned()),
                         true,
                     )
                 } else {
                     let xml = html::parser::serialize_xml_document(cx, doc);
                     (
-                        Arc::<[u8]>::from(xml.into_bytes()),
+                        dom::BodyData::from_bytes(Arc::<[u8]>::from(xml.into_bytes())),
                         Some("application/xml;charset=UTF-8".to_owned()),
                         true,
                     )
@@ -803,9 +803,7 @@ pub(crate) fn send<'gc, O: OpFront>(
     // Per WHATWG XHR §4.5.7 step 6, upload listeners are ignored (and do not
     // force a CORS preflight) when the synchronous flag is set.
     let upload_listener = !synchronous && cx.xhr_upload_has_listeners(this);
-    let upload_total = body_bytes
-        .as_ref()
-        .map_or(0u64, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let upload_total = body_bytes.as_ref().map_or(0u64, dom::BodyData::len);
     // Per WHATWG XHR §4.5.7 and WPT `xhr/send-entity-body-empty.htm`, empty
     // request bodies (`send()` / `send("")` / 0-byte buffers) start with
     // `upload_complete = true` and do not fire `upload.loadstart`.

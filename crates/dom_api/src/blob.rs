@@ -5,12 +5,246 @@
 //! go through a `FileReaderLoader` and resolve in a later task: what
 //! script sees is the same, a reaction in a later microtask).
 
-use dom::{Blob, BlobData, BlobRead, DomString};
-use elise::Gc;
+use dom::{Blob, BlobBacking, BlobData, BlobRead, DomString};
+use elise::{Gc, Persistent};
 
+use crate::exception::{DomException, ExceptionName};
 use crate::interfaces::BlobPropertyBag;
-use crate::typed::{BlobPart, OpFront, PromiseOf};
+use crate::typed::{BlobPart, OpFront, PromiseOf, ScriptHost};
 use crate::{ApiCx, ApiError, DomStr};
+
+/// Asynchronous progress or terminal outcome emitted by the renderer's
+/// `ipc::data_pipe` reader for an active remote [`dom::Blob`] stream.
+#[derive(Debug)]
+pub enum BlobReadEvent {
+    Progress { loaded: u64, total: u64 },
+    Complete(Vec<u8>),
+    Error,
+}
+
+/// Per-thread outbound handle provided by the renderer to stream slices of a
+/// browser-managed [`dom::RemoteBlob`] asynchronously without coupling
+/// `dom_api` or `dom_js` to `ipc` or `protocol`.
+pub trait BlobReadSink {
+    /// Begins reading `offset..offset + len` of `handle`, reporting
+    /// progress/completion via `blob_read_event(read_id, ..)`.
+    fn start_read(
+        &self,
+        read_id: u64,
+        handle: dom::RemoteBlob,
+        offset: u64,
+        len: u64,
+        report_progress: bool,
+    );
+
+    /// Cancels an active read immediately, closing its `ipc::data_pipe` consumer.
+    fn cancel_read(&self, read_id: u64);
+
+    /// Test-only hook (honored solely when `web_tests` is enabled) requesting a
+    /// browser-owned named fixture blob grant asynchronously.
+    fn acquire_test_blob(&self, request_id: u64, name: &str) {
+        let _ = (request_id, name);
+    }
+}
+
+/// Packaging format applied once a promise-returning remote blob/body stream
+/// completes with all expected bytes.
+#[derive(Debug, Clone)]
+pub enum BlobReadKind {
+    Text,
+    ArrayBuffer,
+    Bytes,
+    BodyText,
+    BodyJson,
+    BodyArrayBuffer,
+    BodyBytes,
+    BodyFormData { content_type_values: Vec<String> },
+}
+
+/// Pending DOM consumer waiting on a renderer-managed remote blob read.
+pub enum RemoteBlobConsumer {
+    Promise {
+        promise: u64,
+        kind: BlobReadKind,
+    },
+    FileReader {
+        reader: Persistent<dom::EventTargetImpl>,
+        read: u64,
+        total: u64,
+    },
+    ImageBitmap {
+        job_id: u64,
+        options: canvas::bitmap::ImageBitmapOptions,
+    },
+}
+
+/// Entry held by a script engine for an in-flight remote blob read.
+pub struct PendingRemoteBlobRead {
+    pub context: Persistent<dom::ExecutionContext>,
+    pub consumer: RemoteBlobConsumer,
+}
+
+/// Constructs File API's `NotReadableError` `DOMException`.
+pub(crate) fn not_readable_error() -> ApiError {
+    ApiError::Dom(DomException {
+        name: ExceptionName::NotReadable,
+        message: "The requested file could not be read.".to_owned(),
+    })
+}
+
+/// Encoding's UTF-8 decode (strips a single leading BOM, replaces invalid
+/// byte sequences with U+FFFD).
+pub(crate) fn decode_utf8(bytes: &[u8]) -> DomString {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    DomString::from(String::from_utf8_lossy(bytes).as_ref())
+}
+
+/// Dispatches a progress notification for an active remote blob stream without
+/// consuming the entry.
+pub fn handle_blob_read_progress<H: ScriptHost>(
+    host: &mut H,
+    consumer: &RemoteBlobConsumer,
+    loaded: u64,
+    total: u64,
+) {
+    if let RemoteBlobConsumer::FileReader { reader, read, .. } = consumer {
+        crate::file_reader::on_remote_progress(host, reader, *read, loaded, total);
+    }
+}
+
+/// Dispatches the terminal `Complete` or `Error` outcome for a removed remote
+/// blob read entry.
+pub fn handle_blob_read_finish<H: ScriptHost>(
+    host: &mut H,
+    consumer: RemoteBlobConsumer,
+    result: Option<Vec<u8>>,
+) {
+    match consumer {
+        RemoteBlobConsumer::Promise { promise, kind } => {
+            let Some(bytes) = result else {
+                let err = match kind {
+                    BlobReadKind::Text | BlobReadKind::ArrayBuffer | BlobReadKind::Bytes => {
+                        not_readable_error()
+                    }
+                    BlobReadKind::BodyText
+                    | BlobReadKind::BodyJson
+                    | BlobReadKind::BodyArrayBuffer
+                    | BlobReadKind::BodyBytes
+                    | BlobReadKind::BodyFormData { .. } => {
+                        ApiError::type_error("Failed to read body")
+                    }
+                };
+                host.settle_promises(&[promise], Some(err));
+                return;
+            };
+            match kind {
+                BlobReadKind::Text | BlobReadKind::BodyText => {
+                    host.resolve_promise_with_read(promise, BlobRead::Text(decode_utf8(&bytes)));
+                }
+                BlobReadKind::BodyJson => {
+                    host.resolve_promise_with_read(promise, BlobRead::Json(decode_utf8(&bytes)));
+                }
+                BlobReadKind::ArrayBuffer | BlobReadKind::BodyArrayBuffer => {
+                    host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: false });
+                }
+                BlobReadKind::Bytes | BlobReadKind::BodyBytes => {
+                    host.resolve_promise_with_read(promise, BlobRead::Bytes { bytes, view: true });
+                }
+                BlobReadKind::BodyFormData {
+                    content_type_values,
+                } => {
+                    let parsed = host.mutate(|cx| {
+                        let refs: Vec<&str> =
+                            content_type_values.iter().map(String::as_str).collect();
+                        crate::form_data::parse_body_form_data(cx, &refs, &bytes)
+                            .map(|fd| cx.root_object(dom::ObjectRef::FormData(fd)))
+                    });
+                    match parsed {
+                        Ok(root) => host.resolve_promise_with(promise, &root),
+                        Err(err) => host.settle_promises(&[promise], Some(err)),
+                    }
+                }
+            }
+        }
+        RemoteBlobConsumer::FileReader {
+            reader,
+            read,
+            total,
+        } => {
+            crate::file_reader::on_remote_finish(host, &reader, read, total, result);
+        }
+        RemoteBlobConsumer::ImageBitmap { job_id, options } => {
+            host.mutate(|cx| match result {
+                Some(bytes) => cx.enqueue_image_bitmap_job(dom::ImageBitmapJob {
+                    id: job_id,
+                    source: canvas::bitmap::ImageBitmapSourceData::Encoded {
+                        bytes: std::sync::Arc::new(bytes),
+                        origin_clean: true,
+                    },
+                    options,
+                }),
+                None => cx.image_bitmap_ready(job_id, None),
+            });
+        }
+    }
+}
+
+/// Starts streaming a remote [`BlobData`] slice for `kind`, queuing a failed
+/// read task if no remote sink is attached or the blob is locally broken.
+pub(crate) fn start_promise_blob_read<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, dom::ExecutionContext>,
+    data: &BlobData,
+    kind: BlobReadKind,
+) -> Result<u64, ApiError> {
+    match data.backing() {
+        BlobBacking::Remote { handle, range } => {
+            let promise = cx.new_promise_number();
+            let pending = PendingRemoteBlobRead {
+                context: Persistent::new(cx.gc, context),
+                consumer: RemoteBlobConsumer::Promise { promise, kind },
+            };
+            if op
+                .start_remote_blob_read(handle.clone(), range.start, data.size(), pending)
+                .is_some()
+            {
+                Ok(promise)
+            } else {
+                Err(ApiError::type_error("Failed to read body"))
+            }
+        }
+        BlobBacking::Broken => match kind {
+            BlobReadKind::Text | BlobReadKind::ArrayBuffer | BlobReadKind::Bytes => {
+                Ok(cx.queue_blob_read(context, BlobRead::Error))
+            }
+            BlobReadKind::BodyText
+            | BlobReadKind::BodyJson
+            | BlobReadKind::BodyArrayBuffer
+            | BlobReadKind::BodyBytes
+            | BlobReadKind::BodyFormData { .. } => Err(ApiError::type_error("Failed to read body")),
+        },
+        BlobBacking::InMemory { .. } => {
+            let bytes = data.bytes();
+            let read = match kind {
+                BlobReadKind::Text | BlobReadKind::BodyText => BlobRead::Text(decode_utf8(bytes)),
+                BlobReadKind::BodyJson => BlobRead::Json(decode_utf8(bytes)),
+                BlobReadKind::ArrayBuffer | BlobReadKind::BodyArrayBuffer => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: false,
+                },
+                BlobReadKind::Bytes | BlobReadKind::BodyBytes => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: true,
+                },
+                BlobReadKind::BodyFormData { .. } => {
+                    return Err(ApiError::type_error("Failed to read body"));
+                }
+            };
+            Ok(cx.queue_blob_read(context, read))
+        }
+    }
+}
 
 /// File API's normalization of a type (`new Blob()`'s, `slice()`'s): a
 /// character outside U+0020 to U+007E makes it empty; otherwise it is
@@ -160,10 +394,7 @@ pub(crate) fn text<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Blob>,
 ) -> Result<PromiseOf<'gc>, ApiError> {
-    let bytes = cx.blob_data(this).bytes();
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = DomString::from(String::from_utf8_lossy(bytes).as_ref());
-    read(op, cx, BlobRead::Text(text))
+    read_blob(op, cx, this, BlobReadKind::Text)
 }
 
 /// `arrayBuffer()`: a copy of its bytes, in a task.
@@ -172,8 +403,7 @@ pub(crate) fn array_buffer<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Blob>,
 ) -> Result<PromiseOf<'gc>, ApiError> {
-    let bytes = cx.blob_data(this).bytes().to_vec();
-    read(op, cx, BlobRead::Bytes { bytes, view: false })
+    read_blob(op, cx, this, BlobReadKind::ArrayBuffer)
 }
 
 /// `bytes()`: a copy of its bytes, in a `Uint8Array`, in a task.
@@ -182,23 +412,42 @@ pub(crate) fn bytes<'gc, O: OpFront>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Blob>,
 ) -> Result<PromiseOf<'gc>, ApiError> {
-    let bytes = cx.blob_data(this).bytes().to_vec();
-    read(op, cx, BlobRead::Bytes { bytes, view: true })
+    read_blob(op, cx, this, BlobReadKind::Bytes)
 }
 
-/// File API's "read the blob" (the bytes are all here: no streams): a new
-/// promise resolved with `read` in a task of the blob's relevant realm
-/// (its wrapper's: `#[realm]`; `Cx::queue_blob_read`), so that the
-/// microtasks queued before it run first, as in Chrome.
-fn read<'gc, O: OpFront>(
+fn read_blob<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
-    read: BlobRead,
+    this: Gc<'gc, Blob>,
+    kind: BlobReadKind,
 ) -> Result<PromiseOf<'gc>, ApiError> {
     let context = op
         .current_context(cx)
         .ok_or_else(|| ApiError::type_error("reading a blob needs a realm"))?;
-    Ok(PromiseOf::Pending(cx.queue_blob_read(context, read)))
+    let data = cx.blob_data(this);
+    match data.backing() {
+        BlobBacking::InMemory { .. } => {
+            let bytes = data.bytes();
+            let payload = match kind {
+                BlobReadKind::Text => BlobRead::Text(decode_utf8(bytes)),
+                BlobReadKind::ArrayBuffer => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: false,
+                },
+                BlobReadKind::Bytes => BlobRead::Bytes {
+                    bytes: bytes.to_vec(),
+                    view: true,
+                },
+                _ => BlobRead::Error,
+            };
+            Ok(PromiseOf::Pending(cx.queue_blob_read(context, payload)))
+        }
+        BlobBacking::Remote { .. } | BlobBacking::Broken => {
+            let promise = start_promise_blob_read(op, cx, context, data, kind)
+                .unwrap_or_else(|_| cx.queue_blob_read(context, BlobRead::Error));
+            Ok(PromiseOf::Pending(promise))
+        }
+    }
 }
 
 #[cfg(test)]

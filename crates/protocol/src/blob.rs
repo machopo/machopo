@@ -169,9 +169,34 @@ pub enum BlobHostRequest {
     /// Releases one capability reference previously granted via export or
     /// `Register`.
     Drop { id: WireBlobId },
+    /// Test-only request (accepted solely when the renderer runs with
+    /// `web_tests` enabled) exporting a pre-registered browser fixture blob by
+    /// name so cross-process integration tests exercise the real remote path
+    /// without letting renderers specify filesystem paths.
+    AcquireTestBlob {
+        request_id: u64,
+        worker: Option<WorkerToken>,
+        name: String,
+    },
 }
 
-/// Browser-to-renderer reply emitted in response to [`BlobHostRequest::Read`].
+/// Payload transferred when registering a `blob:` URL with the browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobUrlData {
+    /// Purely renderer-local bytes uploaded inline.
+    Data(BigBuffer),
+    /// Slice of an existing browser-managed blob granted to the caller.
+    Blob {
+        id: WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// Blob marked broken locally before URL creation; fetches fail as a
+    /// network error.
+    Broken,
+}
+
+/// Browser-to-renderer reply emitted in response to [`BlobHostRequest`].
 #[derive(Debug, Serialize, Deserialize)]
 pub enum BlobClientEvent {
     /// Outcome of initiating a streaming read. On `Ok(expected_len)`, `pipe`
@@ -181,6 +206,12 @@ pub enum BlobClientEvent {
         request_id: u64,
         result: Result<u64, BlobError>,
         pipe: Option<ipc::data_pipe::Consumer>,
+    },
+    /// Outcome of [`BlobHostRequest::AcquireTestBlob`]: `Some((id, size, mime))`
+    /// when a matching fixture exists in the partition, or `None` otherwise.
+    TestBlobAcquired {
+        request_id: u64,
+        result: Option<(WireBlobId, u64, String)>,
     },
 }
 

@@ -198,14 +198,7 @@ impl BlobUrls {
     /// Registers `url` for a blob of `mime_type` and `bytes`, which frame
     /// `owner`'s realm made, through its document's `loader`: the browser
     /// hears now, before any load of it.
-    pub(crate) fn register(
-        &self,
-        url: &str,
-        owner: FrameId,
-        loader: u64,
-        mime_type: &str,
-        bytes: std::sync::Arc<[u8]>,
-    ) {
+    pub(crate) fn register(&self, url: &str, owner: FrameId, loader: u64, data: &dom::BlobData) {
         self.state
             .borrow_mut()
             .live
@@ -214,8 +207,8 @@ impl BlobUrls {
             worker: None,
             loader,
             url: url.to_owned(),
-            mime_type: mime_type.to_owned(),
-            bytes: bytes.into(),
+            mime_type: data.type_().to_owned(),
+            data: crate::blob::to_blob_url_data(data),
         });
     }
 
@@ -328,10 +321,15 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> ResourceReq
     resource.initiator = Some(request.initiator.clone());
     resource.referrer.clone_from(&request.referrer);
     resource.referrer_policy = request.referrer_policy;
-    resource.body = request
-        .body
-        .as_ref()
-        .map(|body| protocol::BigBuffer::copy_from_slice(body));
+    match request.body.as_ref() {
+        None => {}
+        Some(dom::BodyData::Bytes(bytes)) => {
+            resource.body = Some(protocol::BigBuffer::copy_from_slice(bytes));
+        }
+        Some(other @ (dom::BodyData::Parts { .. } | dom::BodyData::Broken)) => {
+            resource.body_parts = Some(crate::blob::to_request_body_parts(other));
+        }
+    }
     resource.redirect = match request.redirect {
         dom::RequestRedirect::Follow => RedirectMode::Follow,
         dom::RequestRedirect::Error => RedirectMode::Error,
@@ -651,8 +649,9 @@ mod tests {
         let (to_browser, from_renderer) = crossbeam_channel::unbounded();
         let urls = BlobUrls::new(to_browser.into());
         let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"hi"[..]);
-        urls.register("blob:null/1", FrameId(1), 3, "a/b", bytes.clone());
-        urls.register("blob:null/2", FrameId(2), 4, "a/b", bytes.clone());
+        let blob = dom::BlobData::from_shared(bytes.clone(), "a/b".to_owned());
+        urls.register("blob:null/1", FrameId(1), 3, &blob);
+        urls.register("blob:null/2", FrameId(2), 4, &blob);
         let registered: Vec<(u64, String, String, Vec<u8>)> = from_renderer
             .try_iter()
             .map(|routed| match routed.msg {
@@ -661,7 +660,7 @@ mod tests {
                     loader,
                     url,
                     mime_type,
-                    bytes,
+                    data: protocol::blob::BlobUrlData::Data(bytes),
                 } => (loader, url, mime_type, bytes.to_vec()),
                 other => panic!("{other:?}"),
             })
@@ -725,8 +724,9 @@ mod tests {
                 (3, "blob:https://a.test/from-worker".into()),
             ]
         );
-        urls.register("blob:null/3", FrameId(1), 3, "a/b", bytes.clone());
-        urls.register("blob:null/4", FrameId(3), 5, "a/b", bytes);
+        let blob = dom::BlobData::from_shared(bytes, "a/b".to_owned());
+        urls.register("blob:null/3", FrameId(1), 3, &blob);
+        urls.register("blob:null/4", FrameId(3), 5, &blob);
         let _ = from_renderer.try_iter().count();
         // Another loader revoking frame 3's URL must not drop frame 3's
         // ownership entry before frame 3 unloads.

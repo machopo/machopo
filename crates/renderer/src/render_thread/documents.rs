@@ -1353,13 +1353,7 @@ impl ActiveRoot<'_> {
                         url,
                         data,
                     } => {
-                        self.thread.blob_urls.register(
-                            &url,
-                            frame,
-                            loader,
-                            data.type_(),
-                            data.shared_bytes(),
-                        );
+                        self.thread.blob_urls.register(&url, frame, loader, &data);
                     }
                     FrameRequest::RevokeBlobUrl { loader, url } => {
                         self.thread.blob_urls.revoke(loader, &url);
@@ -4987,7 +4981,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
         content_type: &str,
-        body: &[u8],
+        body: &dom::BodyData,
     ) {
         let id = crate::loader::next_begin_navigation_id();
         let _ = self.to_browser.send(RendererHostMsg::BeginNavigation {
@@ -4997,10 +4991,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             kind: protocol::renderer::BeginNavigationKind::To {
                 url: url.to_owned(),
                 replace,
-                post_data: Some(protocol::network::PostData {
-                    content_type: content_type.to_owned(),
-                    body: protocol::BigBuffer::copy_from_slice(body),
-                }),
+                post_data: Some(crate::blob::to_post_data(content_type.to_owned(), body)),
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -5121,10 +5112,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             } => BeginNavigationKind::To {
                 url: url.clone(),
                 replace: *replace,
-                post_data: Some(protocol::network::PostData {
-                    content_type: content_type.clone(),
-                    body: protocol::BigBuffer::copy_from_slice(body),
-                }),
+                post_data: Some(crate::blob::to_post_data(content_type.clone(), body)),
             },
             FrameNavigation::Reload => BeginNavigationKind::Reload,
             FrameNavigation::SameDocument {
@@ -5287,10 +5275,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     referrer_policy: asked.referrer_policy,
                     post_data: asked
                         .post_data
-                        .map(|(ct, body)| protocol::network::PostData {
-                            content_type: ct.to_owned(),
-                            body: protocol::BigBuffer::copy_from_slice(body),
-                        }),
+                        .map(|(ct, body)| crate::blob::to_post_data(ct.to_owned(), body)),
                 });
             });
         match reply {
@@ -5831,8 +5816,7 @@ impl dom_api::LoadSink for RendererLoadSink {
     }
 
     fn register_blob_url(&self, frame: FrameId, loader: u64, url: &str, data: &dom::BlobData) {
-        self.blob_urls
-            .register(url, frame, loader, data.type_(), data.shared_bytes());
+        self.blob_urls.register(url, frame, loader, data);
     }
 
     fn revoke_blob_url(&self, loader: u64, url: &str) {

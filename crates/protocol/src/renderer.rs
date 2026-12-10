@@ -1952,7 +1952,7 @@ pub enum RendererHostMsg {
         loader: u64,
         url: String,
         mime_type: String,
-        bytes: BigBuffer,
+        data: crate::blob::BlobUrlData,
     },
     /// `localStorage` or `sessionStorage` (`kind`) first used in frame
     /// `frame`'s document (Chromium's `StorageArea` bound for the frame's

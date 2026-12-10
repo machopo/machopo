@@ -39,7 +39,7 @@ use super::request_headers::{ExternalValidation, HeaderFlag, header_flag};
 use super::vary::VaryData;
 use super::{HttpCache, Recorder, Slot};
 use crate::cookies::Time;
-use crate::http::{HttpBody, HttpTransport, RawResponse, headers_value};
+use crate::http::{HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value};
 use crate::url_loader::local_timing;
 
 /// What a hop sends: its request's method, URL, `Accept` (unless the
@@ -52,7 +52,7 @@ pub(crate) struct Hop<'a> {
     pub(crate) url: &'a Url,
     pub(crate) accept: &'a str,
     pub(crate) headers: &'a [(String, String)],
-    pub(crate) body: Option<&'a [u8]>,
+    pub(crate) body: Option<OutgoingBody<'a>>,
 }
 
 /// Sends `hop` of `request` through `cache` over `transport`: the response,

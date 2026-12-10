@@ -80,7 +80,7 @@ fn child() {
                         loader,
                         url,
                         mime_type: "text/html".into(),
-                        bytes: b"<script>steal()</script>".into(),
+                        data: protocol::blob::BlobUrlData::Data(b"<script>steal()</script>".into()),
                     },
                 };
                 let _ = link.send(to_browser::HOST, &msg);

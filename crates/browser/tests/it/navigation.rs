@@ -1736,10 +1736,10 @@ fn invalid_post_data_kills_renderer() {
             kind: BeginNavigationKind::To {
                 url: url.to_owned(),
                 replace: false,
-                post_data: Some(protocol::network::PostData {
-                    content_type: ct.to_owned(),
-                    body: protocol::BigBuffer::copy_from_slice(b"k=v"),
-                }),
+                post_data: Some(protocol::network::PostData::inline(
+                    ct.to_owned(),
+                    protocol::BigBuffer::copy_from_slice(b"k=v"),
+                )),
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -1767,10 +1767,10 @@ fn invalid_post_data_kills_renderer() {
             noopener: true,
             noreferrer: false,
             referrer_policy: Default::default(),
-            post_data: Some(protocol::network::PostData {
-                content_type: ct.to_owned(),
-                body: protocol::BigBuffer::copy_from_slice(b"k=v"),
-            }),
+            post_data: Some(protocol::network::PostData::inline(
+                ct.to_owned(),
+                protocol::BigBuffer::copy_from_slice(b"k=v"),
+            )),
         });
         assert!(web_contents.is_crashed(), "CreateNewWindow {url} {ct}");
         assert!(web_contents.take_new_windows().is_empty(), "{url} {ct}");
@@ -1781,10 +1781,10 @@ fn invalid_post_data_kills_renderer() {
     let (mut web_contents, _host_rx, _viz_rx, _begin_frames) = tab_with_viz();
     web_contents.set_opens_windows(true);
     let main = web_contents.frame_tree().root_local_token();
-    let pd = protocol::network::PostData {
-        content_type: "text/plain".to_owned(),
-        body: protocol::BigBuffer::copy_from_slice(b"hello=world\r\n"),
-    };
+    let pd = protocol::network::PostData::inline(
+        "text/plain".to_owned(),
+        protocol::BigBuffer::copy_from_slice(b"hello=world\r\n"),
+    );
     web_contents.on_renderer_message(&RendererHostMsg::CreateNewWindow {
         request_id: 10,
         opener: main,

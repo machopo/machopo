@@ -1022,7 +1022,11 @@ fn a_worker_s_fetch_goes_to_its_host() {
     let asked: Vec<_> = fetches
         .iter()
         .map(|request| {
-            let body = request.body.as_deref().map(String::from_utf8_lossy);
+            let body = request
+                .body
+                .as_ref()
+                .and_then(dom::BodyData::as_bytes)
+                .map(String::from_utf8_lossy);
             format!(
                 "{} {} {:?} {} {body:?}",
                 request.method, request.url, request.document, request.initiator

@@ -40,7 +40,7 @@ fn initialize<'gc>(
     data: &mut ResponseData,
     headers: Gc<'gc, dom::Headers>,
     init: &ResponseInit,
-    body: Option<(Arc<[u8]>, Option<String>)>,
+    body: Option<(dom::BodyData, Option<String>)>,
     member: &str,
 ) -> Result<(), ApiError> {
     if !(200..=599).contains(&init.status) {
@@ -170,7 +170,7 @@ pub(crate) fn json_static<'gc, O: OpFront>(
     let context = crate::request::current_context(op, cx, "Response")?;
     let headers = cx.create_headers(HeadersGuard::Response);
     let body = (
-        Arc::from(data.as_bytes()),
+        dom::BodyData::from_bytes(Arc::from(data.as_bytes())),
         Some("application/json".to_owned()),
     );
     let mut response = ResponseData::default();
@@ -281,32 +281,36 @@ pub(crate) fn clone<'gc>(
     Ok(clone)
 }
 
-pub(crate) fn text<'gc>(
+pub(crate) fn text<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Response>,
-) -> Result<DomString, ApiError> {
-    body::text(cx, Body::Response(this))
+) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
+    body::text(op, cx, Body::Response(this))
 }
 
-pub(crate) fn json<'gc>(
+pub(crate) fn json<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Response>,
-) -> Result<DomString, ApiError> {
-    body::json(cx, Body::Response(this))
+) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
+    body::json(op, cx, Body::Response(this))
 }
 
-pub(crate) fn array_buffer<'gc>(
+pub(crate) fn array_buffer<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Response>,
-) -> Result<Vec<u8>, ApiError> {
-    body::bytes(cx, Body::Response(this), "arrayBuffer")
+) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(op, cx, Body::Response(this), "arrayBuffer", false)
 }
 
-pub(crate) fn bytes<'gc>(
+pub(crate) fn bytes<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Response>,
-) -> Result<Vec<u8>, ApiError> {
-    body::bytes(cx, Body::Response(this), "bytes")
+) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(op, cx, Body::Response(this), "bytes", true)
 }
 
 pub(crate) fn blob<'gc>(
@@ -316,9 +320,10 @@ pub(crate) fn blob<'gc>(
     body::blob(cx, Body::Response(this))
 }
 
-pub(crate) fn form_data<'gc>(
+pub(crate) fn form_data<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Response>,
-) -> Result<Gc<'gc, dom::FormData>, ApiError> {
-    body::form_data(cx, Body::Response(this))
+) -> Result<crate::typed::BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
+    body::form_data(op, cx, Body::Response(this))
 }

@@ -11,8 +11,8 @@
 
 use base64::Engine as _;
 use dom::{
-    Blob, BlobData, Event, EventFlags, EventTargetImpl, FileInfo, FileReaderResult,
-    FileReaderState, ReadAs, ReadStep, TargetRoot, names,
+    Blob, Event, EventFlags, EventTargetImpl, FileInfo, FileReaderResult, FileReaderState, ReadAs,
+    ReadStep, TargetRoot, names,
 };
 use elise::{Gc, Persistent};
 use encoding_rs::Encoding;
@@ -59,9 +59,13 @@ pub(crate) fn result<'gc>(
     Ok(this)
 }
 
-/// `error`: always `null`, as reading bytes in memory doesn't fail.
-pub(crate) fn error<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, EventTargetImpl>) -> Result<(), ApiError> {
-    Ok(())
+/// `error`: cached `NotReadableError` `DOMException` when the last read failed,
+/// or `null` otherwise.
+pub(crate) fn error<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    Ok(this)
 }
 
 pub(crate) fn read_as_array_buffer<'gc>(
@@ -141,24 +145,80 @@ pub(crate) fn run_read_task<H: ScriptHost>(
     }) else {
         return;
     };
-    let size = data.bytes().len();
+    let size = data.size();
     match step {
-        ReadStep::LoadStart | ReadStep::Progress => {
-            let (event_type, loaded, next) = match step {
-                ReadStep::LoadStart if size > 0 => (names::event::LOADSTART, 0, ReadStep::Progress),
-                ReadStep::LoadStart => (names::event::LOADSTART, 0, ReadStep::Load),
-                _ => (names::event::PROGRESS, size, ReadStep::Load),
+        ReadStep::LoadStart => {
+            fire(host, reader, names::event::LOADSTART, Some((0, size)));
+            let exec_context = host.read(|cx| {
+                let target = reader.get(cx.gc);
+                cx.file_reader_reading(target, read)
+                    .then(|| cx.file_reader_context(target))
+                    .flatten()
+                    .map(|ctx| Persistent::new(cx.gc, ctx))
+            });
+            let Some(exec_context) = exec_context else {
+                return;
             };
-            fire(host, reader, event_type, Some((loaded, size)));
+            match data.backing() {
+                dom::BlobBacking::InMemory { .. } => {
+                    let next = if size > 0 {
+                        ReadStep::Progress
+                    } else {
+                        ReadStep::Load
+                    };
+                    host.mutate(|cx| {
+                        let target = reader.get(cx.gc);
+                        if cx.file_reader_reading(target, read) {
+                            cx.queue_file_read_step(target, read, next);
+                        }
+                    });
+                }
+                dom::BlobBacking::Remote { handle, range } => {
+                    let pending = crate::blob::PendingRemoteBlobRead {
+                        context: exec_context,
+                        consumer: crate::blob::RemoteBlobConsumer::FileReader {
+                            reader: reader.clone(),
+                            read,
+                            total: size,
+                        },
+                    };
+                    let started =
+                        host.start_remote_blob_read(handle.clone(), range.start, size, pending);
+                    host.mutate(|cx| {
+                        let target = reader.get(cx.gc);
+                        if cx.file_reader_reading(target, read) {
+                            if let Some(read_id) = started {
+                                cx.set_file_reader_remote_read(target, Some(read_id));
+                            } else {
+                                cx.queue_file_read_step(target, read, ReadStep::Error);
+                            }
+                        } else if let Some(read_id) = started {
+                            cx.set_file_reader_remote_read(target, None);
+                            let _ = read_id;
+                        }
+                    });
+                }
+                dom::BlobBacking::Broken => {
+                    host.mutate(|cx| {
+                        let target = reader.get(cx.gc);
+                        if cx.file_reader_reading(target, read) {
+                            cx.queue_file_read_step(target, read, ReadStep::Error);
+                        }
+                    });
+                }
+            }
+        }
+        ReadStep::Progress => {
+            fire(host, reader, names::event::PROGRESS, Some((size, size)));
             host.mutate(|cx| {
                 let reader = reader.get(cx.gc);
                 if cx.file_reader_reading(reader, read) {
-                    cx.queue_file_read_step(reader, read, next);
+                    cx.queue_file_read_step(reader, read, ReadStep::Load);
                 }
             });
         }
         ReadStep::Load => {
-            let result = package(&data, &how);
+            let result = package_bytes(data.shared_bytes(), data.type_(), &how);
             if !host.mutate(|cx| cx.finish_file_reader_read(reader.get(cx.gc), read, result)) {
                 return;
             }
@@ -167,6 +227,66 @@ pub(crate) fn run_read_task<H: ScriptHost>(
                 fire(host, reader, names::event::LOADEND, Some((size, size)));
             }
         }
+        ReadStep::Error => {
+            fail_and_dispatch(host, reader, read);
+        }
+    }
+}
+
+/// Fires a streaming `progress` event for an active remote `FileReader` read.
+pub(crate) fn on_remote_progress<H: ScriptHost>(
+    host: &mut H,
+    reader: &Persistent<EventTargetImpl>,
+    read: u64,
+    loaded: u64,
+    total: u64,
+) {
+    if !host.read(|cx| cx.file_reader_reading(reader.get(cx.gc), read)) {
+        return;
+    }
+    fire(host, reader, names::event::PROGRESS, Some((loaded, total)));
+}
+
+/// Completes or fails an active remote `FileReader` read once its stream ends.
+pub(crate) fn on_remote_finish<H: ScriptHost>(
+    host: &mut H,
+    reader: &Persistent<EventTargetImpl>,
+    read: u64,
+    total: u64,
+    bytes: Option<Vec<u8>>,
+) {
+    let Some((data, how)) = host.read(|cx| {
+        let target = reader.get(cx.gc);
+        cx.file_reader_reading(target, read)
+            .then(|| cx.file_reader_read(target))
+            .flatten()
+    }) else {
+        return;
+    };
+    let Some(bytes) = bytes else {
+        fail_and_dispatch(host, reader, read);
+        return;
+    };
+    if total > 0 {
+        fire(host, reader, names::event::PROGRESS, Some((total, total)));
+    }
+    let result = package_bytes(std::sync::Arc::from(bytes), data.type_(), &how);
+    if !host.mutate(|cx| cx.finish_file_reader_read(reader.get(cx.gc), read, result)) {
+        return;
+    }
+    fire(host, reader, names::event::LOAD, Some((total, total)));
+    if host.read(|cx| cx.file_reader_state(reader.get(cx.gc))) != FileReaderState::Loading {
+        fire(host, reader, names::event::LOADEND, Some((total, total)));
+    }
+}
+
+fn fail_and_dispatch<H: ScriptHost>(host: &mut H, reader: &Persistent<EventTargetImpl>, read: u64) {
+    if !host.mutate(|cx| cx.fail_file_reader_read(reader.get(cx.gc), read)) {
+        return;
+    }
+    fire(host, reader, names::event::ERROR, None);
+    if host.read(|cx| cx.file_reader_state(reader.get(cx.gc))) != FileReaderState::Loading {
+        fire(host, reader, names::event::LOADEND, None);
     }
 }
 
@@ -178,8 +298,16 @@ pub(crate) fn abort<H: ScriptHost>(
     host: &mut H,
     this: Persistent<EventTargetImpl>,
 ) -> Result<(), ApiError> {
-    if !host.mutate(|cx| cx.abort_file_reader(this.get(cx.gc))) {
+    let active_remote = host.mutate(|cx| {
+        let target = this.get(cx.gc);
+        let remote = cx.take_file_reader_remote_read(target);
+        cx.abort_file_reader(target).then_some(remote)
+    });
+    let Some(active_remote) = active_remote else {
         return Ok(());
+    };
+    if let Some(read_id) = active_remote {
+        host.cancel_remote_blob_read(read_id);
     }
     fire(host, &this, names::event::ABORT, None);
     if host.read(|cx| cx.file_reader_state(this.get(cx.gc))) != FileReaderState::Loading {
@@ -223,12 +351,12 @@ fn fire<H: ScriptHost>(
     host: &mut H,
     reader: &Persistent<EventTargetImpl>,
     event_type: names::NameId,
-    read: Option<(usize, usize)>,
+    read: Option<(u64, u64)>,
 ) {
     let (loaded, total) = read.unwrap_or_default();
     #[expect(
         clippy::cast_precision_loss,
-        reason = "a double is what script reads, as Blink's are; a blob in memory is far below 2^53 bytes"
+        reason = "a double is what script reads, as Blink's are; valid blobs are bounded by 2^53 - 1 bytes"
     )]
     fire_progress_event(
         host,
@@ -241,25 +369,23 @@ fn fire<H: ScriptHost>(
 }
 
 /// File API's "package data": the read's result.
-fn package(data: &BlobData, how: &ReadAs) -> FileReaderResult {
-    let bytes = data.bytes();
+fn package_bytes(shared: std::sync::Arc<[u8]>, mime_type: &str, how: &ReadAs) -> FileReaderResult {
+    let bytes = shared.as_ref();
     match how {
-        ReadAs::ArrayBuffer => FileReaderResult::Bytes(data.shared_bytes()),
+        ReadAs::ArrayBuffer => FileReaderResult::Bytes(shared),
         ReadAs::BinaryString => {
             FileReaderResult::Text(bytes.iter().map(|&b| char::from(b)).collect())
         }
         ReadAs::DataUrl => {
-            let type_ = if data.type_().is_empty() {
+            let type_ = if mime_type.is_empty() {
                 "application/octet-stream"
             } else {
-                data.type_()
+                mime_type
             };
             let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
             FileReaderResult::Text(format!("data:{type_};base64,{encoded}"))
         }
-        ReadAs::Text(label) => {
-            FileReaderResult::Text(decode(bytes, label.as_deref(), data.type_()))
-        }
+        ReadAs::Text(label) => FileReaderResult::Text(decode(bytes, label.as_deref(), mime_type)),
     }
 }
 

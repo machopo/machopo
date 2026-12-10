@@ -253,6 +253,8 @@ pub(crate) enum WorkerTask {
     /// A streaming `XMLHttpRequest` response `data_pipe` became readable or
     /// closed (`Consumer::watch`).
     XhrBody { request_id: u64 },
+    /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
+    BlobPipeReadable { read_id: u64 },
 }
 
 impl WorkerTask {
@@ -261,7 +263,9 @@ impl WorkerTask {
         match self {
             Self::Stop => WorkerQueue::Control,
             Self::Message(_) | Self::Connect(_) | Self::Child { .. } => WorkerQueue::Owner,
-            Self::Browser(_) | Self::XhrBody { .. } => WorkerQueue::Browser,
+            Self::Browser(_) | Self::XhrBody { .. } | Self::BlobPipeReadable { .. } => {
+                WorkerQueue::Browser
+            }
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -451,6 +455,7 @@ pub(crate) struct Workers {
     /// Process-wide lazy background encoder shared by `toBlob` and
     /// `OffscreenCanvas.convertToBlob`.
     canvas_encoder: Arc<CanvasEncoder>,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
     scheduler: Arc<MainThreadScheduler>,
     /// The browser's end: told of each worker as it starts and goes; what
     /// a worker's thread asks of it goes there too.
@@ -490,6 +495,7 @@ impl Workers {
         agent: Agent,
         fonts: WorkerFonts,
         canvas_encoder: Arc<CanvasEncoder>,
+        blob_transport: Arc<crate::blob::RendererBlobTransport>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
         home: Owner,
@@ -501,6 +507,7 @@ impl Workers {
             agent,
             fonts,
             canvas_encoder,
+            blob_transport,
             scheduler,
             to_browser,
             home,
@@ -646,6 +653,7 @@ impl Workers {
                 let agent = self.agent.clone();
                 let fonts = self.fonts.clone();
                 let canvas_encoder = self.canvas_encoder.clone();
+                let blob_transport = self.blob_transport.clone();
                 let to_browser = self.to_browser.clone();
                 let owner = self.home;
                 let tasks = tasks.clone();
@@ -658,6 +666,7 @@ impl Workers {
                         agent,
                         fonts,
                         canvas_encoder,
+                        blob_transport,
                         make: engine,
                         settings,
                         tasks,
@@ -753,6 +762,7 @@ pub(crate) struct SharedWorkers {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
     scheduler: Arc<MainThreadScheduler>,
     to_browser: BrowserSender,
     running: HashMap<SharedWorkerToken, RunningShared>,
@@ -760,12 +770,17 @@ pub(crate) struct SharedWorkers {
 }
 
 impl SharedWorkers {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared worker registry carries shared renderer handles for spawning worker threads"
+    )]
     pub(crate) fn new(
         engine: Option<WorkerEngineMake>,
         settings: EngineSettings,
         agent: Agent,
         fonts: WorkerFonts,
         canvas_encoder: Arc<CanvasEncoder>,
+        blob_transport: Arc<crate::blob::RendererBlobTransport>,
         scheduler: Arc<MainThreadScheduler>,
         to_browser: BrowserSender,
     ) -> Self {
@@ -775,6 +790,7 @@ impl SharedWorkers {
             agent,
             fonts,
             canvas_encoder,
+            blob_transport,
             scheduler,
             to_browser,
             running: HashMap::new(),
@@ -813,6 +829,7 @@ impl SharedWorkers {
                 let agent = self.agent.clone();
                 let fonts = self.fonts.clone();
                 let canvas_encoder = self.canvas_encoder.clone();
+                let blob_transport = self.blob_transport.clone();
                 move || {
                     run_shared(SharedWorkerThread {
                         token,
@@ -821,6 +838,7 @@ impl SharedWorkers {
                         agent,
                         fonts,
                         canvas_encoder,
+                        blob_transport,
                         make: engine,
                         settings,
                         tasks,
@@ -1234,7 +1252,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             loader: self.loader,
             url: url.to_owned(),
             mime_type: data.type_().to_owned(),
-            bytes: data.shared_bytes().into(),
+            data: crate::blob::to_blob_url_data(data),
         });
     }
 
@@ -1287,6 +1305,7 @@ struct WorkerThread {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
     make: WorkerEngineMake,
     settings: EngineSettings,
     /// Its thread's scheduler.
@@ -1318,6 +1337,7 @@ fn run(thread: WorkerThread) {
         agent,
         fonts,
         canvas_encoder,
+        blob_transport,
         make,
         settings,
         tasks,
@@ -1424,6 +1444,17 @@ fn run(thread: WorkerThread) {
         closing: closing.clone(),
         shared: shared.clone(),
     };
+    let blob_wake_tasks = Arc::downgrade(&tasks);
+    let blob_readers = crate::blob::BlobReaderManager::new(
+        Arc::clone(&blob_transport),
+        Some(WorkerToken::Dedicated(token)),
+        Arc::new(move |read_id| {
+            if let Some(tasks) = blob_wake_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
+            }
+        }),
+    );
+    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
@@ -1452,6 +1483,7 @@ fn run(thread: WorkerThread) {
         agent,
         fonts,
         canvas_encoder.clone(),
+        blob_transport,
         scheduler.clone(),
         to_browser.clone(),
         Owner::Worker(worker_token),
@@ -1503,6 +1535,7 @@ fn run(thread: WorkerThread) {
         &platform_posted,
         &workers,
         &canvas_encoder,
+        &blob_readers,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -1531,6 +1564,7 @@ struct SharedWorkerThread {
     agent: Agent,
     fonts: WorkerFonts,
     canvas_encoder: Arc<CanvasEncoder>,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
     make: WorkerEngineMake,
     settings: EngineSettings,
     tasks: Arc<WorkerScheduler>,
@@ -1547,6 +1581,7 @@ fn run_shared(thread: SharedWorkerThread) {
         agent,
         fonts,
         canvas_encoder,
+        blob_transport,
         make,
         settings,
         tasks,
@@ -1611,6 +1646,17 @@ fn run_shared(thread: SharedWorkerThread) {
         closing: closing.clone(),
         shared: shared.clone(),
     };
+    let blob_wake_tasks = Arc::downgrade(&tasks);
+    let blob_readers = crate::blob::BlobReaderManager::new(
+        Arc::clone(&blob_transport),
+        Some(WorkerToken::Shared(token)),
+        Arc::new(move |read_id| {
+            if let Some(tasks) = blob_wake_tasks.upgrade() {
+                post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
+            }
+        }),
+    );
+    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
@@ -1635,6 +1681,7 @@ fn run_shared(thread: SharedWorkerThread) {
         agent,
         fonts,
         canvas_encoder.clone(),
+        blob_transport,
         scheduler.clone(),
         to_browser.clone(),
         Owner::Worker(worker_token),
@@ -1695,6 +1742,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &platform_posted,
         &workers,
         &canvas_encoder,
+        &blob_readers,
         &fetches,
         &xhr_streams,
         &module_fetches,
@@ -1868,6 +1916,7 @@ fn run_worker_loop(
     platform_posted: &crate::task_queue::PlatformTasksPosted,
     workers: &Workers,
     canvas_encoder: &CanvasEncoder,
+    blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
     fetches: &RefCell<HashMap<u64, u64>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     module_fetches: &RefCell<HashSet<u64>>,
@@ -1877,7 +1926,6 @@ fn run_worker_loop(
     begin_frame: &mut Option<compositor::BeginFrameSubscription>,
 ) -> bool {
     let mut failed = false;
-    let mut blob_reads = crate::blob::PendingBlobReads::default();
     loop {
         if shared.stopping() {
             break;
@@ -1969,6 +2017,11 @@ fn run_worker_loop(
             },
             WorkerTask::XhrBody { request_id } => {
                 read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+            }
+            WorkerTask::BlobPipeReadable { read_id } => {
+                if let Some(event) = crate::blob::BlobReaderManager::drain(blob_readers, read_id) {
+                    engine.blob_read_event(read_id, event);
+                }
             }
             WorkerTask::Browser(msg) => match *msg {
                 RendererMsg::ResourceResponseHead {
@@ -2070,7 +2123,15 @@ fn run_worker_loop(
                     engine.indexed_db_event(event);
                 }
                 RendererMsg::Blob { event, .. } => {
-                    blob_reads.dispatch(event);
+                    match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
+                        crate::blob::BlobDispatch::None => {}
+                        crate::blob::BlobDispatch::Read(read_id, event) => {
+                            engine.blob_read_event(read_id, event);
+                        }
+                        crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
+                            engine.test_blob_acquired(request_id, blob);
+                        }
+                    }
                 }
                 // An answer to a load it no longer waits for.
                 _ => {}
@@ -2256,14 +2317,17 @@ mod tests {
     #[test]
     fn the_renderer_waits_for_its_workers_threads() {
         let scheduler = Arc::new(MainThreadScheduler::default());
+        let to_browser: protocol::control_channel::BrowserSender =
+            crossbeam_channel::unbounded().0.into();
         let workers = Rc::new(Workers::new(
             Some(slow),
             EngineSettings { web_tests: false },
             Agent::default(),
             WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
+            Arc::new(crate::blob::RendererBlobTransport::new(to_browser.clone())),
             scheduler,
-            crossbeam_channel::unbounded().0.into(),
+            to_browser,
             Owner::Main,
             WorkerLoaders::Worker(1),
         ));

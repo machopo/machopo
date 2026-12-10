@@ -600,6 +600,7 @@ impl NavigationController {
             pending.is_post = is_post;
             if is_post
                 && let Some(data) = post_data
+                && !data.has_blob_parts()
                 && data.body.len() <= MAX_HISTORY_POST_BODY_BYTES
             {
                 pending.post_data = Some(data);
@@ -2140,10 +2141,10 @@ mod tests {
         let tree = frames();
         let root = tree.root();
         let mut controller = NavigationController::default();
-        let small = PostData {
-            content_type: "application/x-www-form-urlencoded".to_owned(),
-            body: protocol::BigBuffer::copy_from_slice(b"a=1"),
-        };
+        let small = PostData::inline(
+            "application/x-www-form-urlencoded".to_owned(),
+            protocol::BigBuffer::copy_from_slice(b"a=1"),
+        );
 
         // 1. Committed POST within 4 MiB cap is retained across reload and traversal.
         controller.did_start(1, root, NavigationType::NewEntry);
@@ -2176,10 +2177,10 @@ mod tests {
         );
 
         // 3. Body exceeding `MAX_HISTORY_POST_BODY_BYTES` is dropped while `is_post` stays true.
-        let oversized = PostData {
-            content_type: "text/plain".to_owned(),
-            body: protocol::BigBuffer::from(vec![b'x'; MAX_HISTORY_POST_BODY_BYTES + 1]),
-        };
+        let oversized = PostData::inline(
+            "text/plain".to_owned(),
+            protocol::BigBuffer::from(vec![b'x'; MAX_HISTORY_POST_BODY_BYTES + 1]),
+        );
         controller.did_start(4, root, NavigationType::NewEntry);
         controller.committing_post_data(
             4,
@@ -2196,6 +2197,37 @@ mod tests {
         assert!(
             controller
                 .item_at(&tree, root, 2)
+                .is_some_and(|i| i.is_post)
+        );
+
+        // 3b. Even a small POST containing structured remote blob parts is
+        // discarded from session history so entries never pin blob leases.
+        let with_blob = PostData {
+            content_type: "multipart/form-data; boundary=b".to_owned(),
+            body: protocol::BigBuffer::default(),
+            parts: vec![protocol::network::RequestBodyPart::Blob {
+                id: protocol::blob::WireBlobId::Host(1),
+                offset: 0,
+                len: 4,
+            }],
+            resolved_token: Some(1),
+        };
+        controller.did_start(40, root, NavigationType::NewEntry);
+        controller.committing_post_data(
+            40,
+            true,
+            Some(with_blob),
+            Some("https://a.test".to_owned()),
+        );
+        controller.did_commit(&tree, root, 40, "https://a.test/blob".into());
+        controller.did_start(41, root, NavigationType::Reload);
+        assert_eq!(
+            controller.kept_post_data(&tree, root, 41, "https://a.test/blob"),
+            None
+        );
+        assert!(
+            controller
+                .item_at(&tree, root, 3)
                 .is_some_and(|i| i.is_post)
         );
 

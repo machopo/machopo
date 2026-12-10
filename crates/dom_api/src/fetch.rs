@@ -339,7 +339,8 @@ fn make_response<'gc>(
         redirected: response.redirected,
         status: response.status,
         status_text: response.status_text,
-        body: (!crate::response::is_null_body_status(response.status)).then_some(response.body),
+        body: (!crate::response::is_null_body_status(response.status))
+            .then(|| dom::BodyData::from_bytes(response.body)),
         body_used: false,
     };
     cx.create_response(context, data, immutable)

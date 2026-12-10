@@ -78,6 +78,7 @@ pub fn exception_code(name: ExceptionName) -> u32 {
         ExceptionName::ReadOnly => 31,
         ExceptionName::Version => 32,
         ExceptionName::Unknown => 33,
+        ExceptionName::NotReadable => 34,
     }
 }
 

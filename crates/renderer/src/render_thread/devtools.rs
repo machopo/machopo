@@ -650,6 +650,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     engine.set_indexed_db_sink(Box::new(super::documents::RendererIndexedDbSink {
         to_browser: thread.process_to_browser.clone(),
     }));
+    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&thread.blob_readers));
     engine
         .dom_mut()
         .set_agent(&thread.user_agent, thread.automation);

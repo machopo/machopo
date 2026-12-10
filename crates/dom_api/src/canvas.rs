@@ -1018,6 +1018,31 @@ fn create_image_bitmap_in<'gc, O: OpFront>(
     options: &crate::interfaces::ImageBitmapOptions,
 ) -> Result<u64, ApiError> {
     let options = parse_image_bitmap_options(options, crop)?;
+    if let ImageBitmapSourceParam::Blob(blob) = source {
+        let data = cx.blob_data(blob);
+        match data.backing() {
+            dom::BlobBacking::InMemory { .. } => {}
+            dom::BlobBacking::Remote { handle, range } => {
+                let (job_id, promise) = cx.reserve_image_bitmap(exec_context);
+                let pending = crate::blob::PendingRemoteBlobRead {
+                    context: elise::Persistent::new(cx.gc, exec_context),
+                    consumer: crate::blob::RemoteBlobConsumer::ImageBitmap { job_id, options },
+                };
+                if op
+                    .start_remote_blob_read(handle.clone(), range.start, data.size(), pending)
+                    .is_none()
+                {
+                    cx.image_bitmap_ready(job_id, None);
+                }
+                return Ok(promise);
+            }
+            dom::BlobBacking::Broken => {
+                let (job_id, promise) = cx.reserve_image_bitmap(exec_context);
+                cx.image_bitmap_ready(job_id, None);
+                return Ok(promise);
+            }
+        }
+    }
     let source = snapshot_bitmap_source(op, cx, source)?;
     Ok(cx.request_image_bitmap(exec_context, source, options))
 }

@@ -104,6 +104,7 @@ pub struct DomException {
 pub enum ExceptionName {
     HierarchyRequest,
     NotFound,
+    NotReadable,
     InvalidCharacter,
     InvalidState,
     InvalidAccess,
@@ -139,6 +140,7 @@ impl ExceptionName {
         match self {
             Self::HierarchyRequest => "HierarchyRequestError",
             Self::NotFound => "NotFoundError",
+            Self::NotReadable => "NotReadableError",
             Self::InvalidCharacter => "InvalidCharacterError",
             Self::InvalidState => "InvalidStateError",
             Self::InvalidAccess => "InvalidAccessError",

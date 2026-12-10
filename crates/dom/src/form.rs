@@ -167,7 +167,7 @@ pub enum PlannedFormTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormPostData {
     pub content_type: String,
-    pub body: std::sync::Arc<[u8]>,
+    pub body: crate::BodyData,
 }
 
 /// Payload queued by HTML's "plan to navigate" for a `<form>` element

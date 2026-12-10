@@ -481,29 +481,36 @@ pub(crate) fn body_used<'gc>(
     Ok(body::body_used(cx, Body::Request(this)))
 }
 
-pub(crate) fn text<'gc>(
+pub(crate) fn text<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Request>,
-) -> Result<DomString, ApiError> {
-    body::text(cx, Body::Request(this))
+) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
+    body::text(op, cx, Body::Request(this))
 }
 
-pub(crate) fn json<'gc>(
+pub(crate) fn json<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Request>,
-) -> Result<DomString, ApiError> {
-    body::json(cx, Body::Request(this))
+) -> Result<crate::typed::BodyOutcome<DomString>, ApiError> {
+    body::json(op, cx, Body::Request(this))
 }
 
-pub(crate) fn array_buffer<'gc>(
+pub(crate) fn array_buffer<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Request>,
-) -> Result<Vec<u8>, ApiError> {
-    body::bytes(cx, Body::Request(this), "arrayBuffer")
+) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(op, cx, Body::Request(this), "arrayBuffer", false)
 }
 
-pub(crate) fn bytes<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Request>) -> Result<Vec<u8>, ApiError> {
-    body::bytes(cx, Body::Request(this), "bytes")
+pub(crate) fn bytes<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Request>,
+) -> Result<crate::typed::BodyOutcome<Vec<u8>>, ApiError> {
+    body::bytes(op, cx, Body::Request(this), "bytes", true)
 }
 
 pub(crate) fn blob<'gc>(
@@ -513,9 +520,10 @@ pub(crate) fn blob<'gc>(
     body::blob(cx, Body::Request(this))
 }
 
-pub(crate) fn form_data<'gc>(
+pub(crate) fn form_data<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Request>,
-) -> Result<Gc<'gc, dom::FormData>, ApiError> {
-    body::form_data(cx, Body::Request(this))
+) -> Result<crate::typed::BodyOutcome<Gc<'gc, dom::FormData>>, ApiError> {
+    body::form_data(op, cx, Body::Request(this))
 }

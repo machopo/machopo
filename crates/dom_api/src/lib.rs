@@ -154,6 +154,10 @@ pub use ::computed_style::CursorKeyword;
 pub use animation::{notice_steps, settle_animation_notices, settle_started_animations};
 pub use animation_frame::run_animation_frame_callbacks;
 pub use animations::{AnimationsUpdate, update_animations};
+pub use blob::{
+    BlobReadEvent, BlobReadKind, BlobReadSink, PendingRemoteBlobRead, RemoteBlobConsumer,
+    handle_blob_read_finish, handle_blob_read_progress,
+};
 pub use canvas::flush_dirty_placeholders;
 pub use computed_style::{computed_style_for_devtools, computed_values_for_devtools};
 pub use cookie::{CookieCall, CookieHost, CookieReply};

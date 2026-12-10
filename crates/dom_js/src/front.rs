@@ -1850,6 +1850,11 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(detail);
     }
 
+    pub(crate) fn finish_reader_error(&mut self, reader: Persistent<dom::EventTargetImpl>) {
+        let error = reader_error(&mut self.scope, &reader);
+        self.rv().set(error);
+    }
+
     pub(crate) fn finish_reader_buffer(&mut self, reader: Persistent<dom::EventTargetImpl>) {
         let buffer = reader_buffer(&mut self.scope, &reader);
         self.rv().set(buffer);
@@ -2480,6 +2485,47 @@ fn entry_detail<'s>(
 /// `reader`'s `ArrayBuffer` result: the buffer its edge keeps, or, if it
 /// is stale, one made of the result's bytes in the current context and kept
 /// there: the same one for the read. `null` if the result is none.
+fn reader_error<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    reader: &Persistent<dom::EventTargetImpl>,
+) -> v8::Local<'s, v8::Value> {
+    let kept = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let reader = reader.get(cx.gc);
+            if !cx.file_reader_has_error(reader) {
+                return Ok(None);
+            }
+            let (edge, fresh) = cx.file_reader_error_edge(reader);
+            if fresh {
+                Ok(no_gc.strong_value(edge))
+            } else {
+                Err(())
+            }
+        })
+    };
+    match kept {
+        Ok(Some(value)) => return value,
+        Ok(None) => return v8::null(scope.scope()).into(),
+        Err(()) => {}
+    }
+    let Some(exc) = exception::new_dom_exception(
+        scope,
+        "NotReadableError",
+        "The requested file could not be read.",
+    ) else {
+        return v8::null(scope.scope()).into();
+    };
+    let value: v8::Local<'s, v8::Value> = exc.into();
+    let (state, mut no_gc) = scope.state();
+    state.dom.read(|cx| {
+        let reader = reader.get(cx.gc);
+        no_gc.set_strong_value(cx.file_reader_error_edge(reader).0, value);
+        cx.set_file_reader_error_fresh(reader);
+    });
+    value
+}
+
 fn reader_buffer<'s>(
     scope: &mut Scope<'_, 's, '_>,
     reader: &Persistent<dom::EventTargetImpl>,
@@ -2699,6 +2745,18 @@ pub(crate) fn resolve_promise_with_read(
     let Some(resolver) = scope.state_mut().0.when_defined.remove(&promise) else {
         return;
     };
+    if matches!(read, dom::BlobRead::Error) {
+        if let Some(exc) = exception::new_dom_exception(
+            scope,
+            "NotReadableError",
+            "The requested file could not be read.",
+        ) {
+            let scope = scope.scope();
+            let resolver = v8::Local::new(scope, resolver);
+            resolver.reject(scope, exc.into());
+        }
+        return;
+    }
     let scope = scope.scope();
     let value: v8::Local<'_, v8::Value> = match read {
         dom::BlobRead::Text(text) => match strings::new_string(scope, &text) {
@@ -2712,6 +2770,37 @@ pub(crate) fn resolve_promise_with_read(
                 return;
             }
         },
+        dom::BlobRead::Json(text) => {
+            let Some(string) = strings::new_string(scope, &text) else {
+                let resolver = v8::Local::new(scope, resolver);
+                let message =
+                    v8::String::new(scope, "Invalid string length").expect("a short string");
+                let error = v8::Exception::range_error(scope, message);
+                resolver.reject(scope, error);
+                return;
+            };
+            let parsed = {
+                v8::tc_scope!(let tc, scope);
+                match v8::json::parse(tc, string) {
+                    Some(value) => Ok(value),
+                    None => match tc.exception() {
+                        Some(exc) => Err(exc),
+                        None => return,
+                    },
+                }
+            };
+            let resolver = v8::Local::new(scope, resolver);
+            match parsed {
+                Ok(value) => {
+                    resolver.resolve(scope, value);
+                }
+                Err(exc) => {
+                    resolver.reject(scope, exc);
+                }
+            }
+            return;
+        }
+        dom::BlobRead::Error => return,
         dom::BlobRead::Bytes { bytes, view } => {
             let len = bytes.len();
             let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();

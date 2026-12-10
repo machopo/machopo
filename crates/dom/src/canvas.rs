@@ -1855,13 +1855,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Queues an off-thread `createImageBitmap()` job for `context`, returning
-    /// its promise id.
-    pub fn request_image_bitmap(
-        &self,
-        context: Gc<'gc, ExecutionContext>,
-        source: ImageBitmapSourceData,
-        options: ImageBitmapOptions,
-    ) -> u64 {
+    /// Reserves a pending `createImageBitmap()` entry returning `(job_id,
+    /// promise_id)` without queuing decode work yet (used while asynchronously
+    /// streaming an encoded remote `Blob`).
+    pub fn reserve_image_bitmap(&self, context: Gc<'gc, ExecutionContext>) -> (u64, u64) {
         let promise = self.new_promise_number();
         let made = &self.changes.image_bitmaps_made;
         let id = made.get().wrapping_add(1);
@@ -1882,13 +1879,30 @@ impl<'gc> Cx<'_, 'gc> {
         };
         list.get(self.gc).push(self.gc, pending);
         waiting.set(Some(list));
+        (id, promise)
+    }
+
+    /// Enqueues a prepared off-thread decode job for an id returned by
+    /// [`Self::reserve_image_bitmap`].
+    pub fn enqueue_image_bitmap_job(&self, job: ImageBitmapJob) {
         let mut jobs = self.changes.image_bitmap_jobs.take();
-        jobs.push(ImageBitmapJob {
+        jobs.push(job);
+        self.changes.image_bitmap_jobs.set(jobs);
+    }
+
+    /// its promise id.
+    pub fn request_image_bitmap(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        source: ImageBitmapSourceData,
+        options: ImageBitmapOptions,
+    ) -> u64 {
+        let (id, promise) = self.reserve_image_bitmap(context);
+        self.enqueue_image_bitmap_job(ImageBitmapJob {
             id,
             source,
             options,
         });
-        self.changes.image_bitmap_jobs.set(jobs);
         promise
     }
 

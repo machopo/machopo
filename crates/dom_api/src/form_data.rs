@@ -484,27 +484,62 @@ pub(crate) fn pair<'gc>(
     })
 }
 
-/// Snapshots a `dom::FormData` into detached `(name, SerializedValue)` pairs.
-pub(crate) fn snapshot_entries<'gc>(
+/// One detached entry retaining [`BlobData`] handles without copying remote bytes.
+#[derive(Debug, Clone)]
+pub(crate) enum SnapshotValue {
+    String(String),
+    File {
+        name: String,
+        content_type: String,
+        data: BlobData,
+    },
+}
+
+/// Snapshots a `dom::FormData` into detached `(name, SnapshotValue)` pairs
+/// without reading bytes from browser-managed remote blobs.
+pub(crate) fn snapshot_entries_with_blobs<'gc>(
     cx: &ApiCx<'_, 'gc>,
     form_data: Gc<'gc, FormData>,
-) -> Vec<(String, SerializedValue)> {
+) -> Vec<(String, SnapshotValue)> {
     cx.form_data_entries(form_data)
         .into_iter()
         .map(|(name, value)| {
             let val = match value {
-                FormDataValue::String(s) => SerializedValue::String(s.to_str().into_owned()),
+                FormDataValue::String(s) => SnapshotValue::String(s.to_str().into_owned()),
                 FormDataValue::File(blob) => {
                     let data = cx.blob_data(blob);
                     let file_name = data.file().map_or("", |info| info.name.as_str()).to_owned();
-                    SerializedValue::File {
+                    SnapshotValue::File {
                         name: file_name,
                         content_type: data.type_().to_owned(),
-                        bytes: data.bytes().to_vec(),
+                        data: data.clone(),
                     }
                 }
             };
             (name.to_str().into_owned(), val)
+        })
+        .collect()
+}
+
+/// Projects `entries` for encoders (`GET`, `application/x-www-form-urlencoded`,
+/// `text/plain`) that inspect only a file entry's filename and never its bytes.
+pub(crate) fn metadata_only_entries(
+    entries: &[(String, SnapshotValue)],
+) -> Vec<(String, SerializedValue)> {
+    entries
+        .iter()
+        .map(|(name, value)| {
+            let projected = match value {
+                SnapshotValue::String(s) => SerializedValue::String(s.clone()),
+                SnapshotValue::File {
+                    name, content_type, ..
+                } => SerializedValue::File {
+                    name: name.clone(),
+                    content_type: content_type.clone(),
+                    bytes: Vec::new(),
+                },
+            };
+            (name.clone(), projected)
         })
         .collect()
 }
@@ -578,6 +613,7 @@ fn push_multipart_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// HTML's `multipart/form-data` encoding algorithm
 /// (https://html.spec.whatwg.org/#multipart-form-data).
+#[cfg(test)]
 pub(crate) fn serialize_multipart(
     entries: &[(String, SerializedValue)],
     encoding: &'static Encoding,
@@ -630,16 +666,87 @@ pub(crate) fn serialize_multipart(
     out
 }
 
+/// Structured variant of HTML's `multipart/form-data` encoder preserving
+/// browser-managed [`dom::RemoteBlob`] entries as separate [`dom::BodyPart`]s.
+pub(crate) fn serialize_multipart_body(
+    entries: &[(String, SnapshotValue)],
+    encoding: &'static Encoding,
+    boundary: &str,
+) -> dom::BodyData {
+    let out_encoding = dom::encoding::output_encoding(encoding);
+    let mut parts: Vec<dom::BodyPart> = Vec::new();
+    let mut out = Vec::new();
+    for (name, value) in entries {
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        let norm_name = normalize_newlines_crlf(name);
+        let enc_name = dom::encoding::encode_html(out_encoding, &norm_name);
+        push_multipart_escaped(&mut out, &enc_name);
+        out.push(b'"');
+
+        match value {
+            SnapshotValue::String(text) => {
+                out.extend_from_slice(b"\r\n\r\n");
+                let norm_val = normalize_newlines_crlf(text);
+                let enc_val = dom::encoding::encode_html(out_encoding, &norm_val);
+                out.extend_from_slice(&enc_val);
+                out.extend_from_slice(b"\r\n");
+            }
+            SnapshotValue::File {
+                name: filename,
+                content_type,
+                data,
+            } => {
+                out.extend_from_slice(b"; filename=\"");
+                let enc_filename = dom::encoding::encode_html(out_encoding, filename);
+                push_multipart_escaped(&mut out, &enc_filename);
+                out.extend_from_slice(b"\"\r\nContent-Type: ");
+                if content_type.is_empty() {
+                    out.extend_from_slice(b"application/octet-stream");
+                } else {
+                    out.extend_from_slice(content_type.as_bytes());
+                }
+                out.extend_from_slice(b"\r\n\r\n");
+                match data.backing() {
+                    dom::BlobBacking::InMemory { bytes, range } => {
+                        out.extend_from_slice(&bytes[range.clone()]);
+                    }
+                    dom::BlobBacking::Remote { handle, range } => {
+                        if !out.is_empty() {
+                            parts.push(dom::BodyPart::Bytes(std::mem::take(&mut out).into()));
+                        }
+                        parts.push(dom::BodyPart::Remote {
+                            handle: handle.clone(),
+                            range: range.clone(),
+                        });
+                    }
+                    dom::BlobBacking::Broken => return dom::BodyData::Broken,
+                }
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    if parts.is_empty() {
+        return dom::BodyData::from_bytes(out.into());
+    }
+    parts.push(dom::BodyPart::Bytes(out.into()));
+    dom::BodyData::from_parts(parts)
+}
+
 /// Serializes `form_data` as UTF-8 `multipart/form-data` for Fetch's body
-/// extraction (`BodyArg::FormData`), returning `(bytes, content_type)`.
+/// extraction (`BodyArg::FormData`), returning `(body, content_type)`.
 pub(crate) fn serialize_for_fetch<'gc>(
     cx: &ApiCx<'_, 'gc>,
     form_data: Gc<'gc, FormData>,
-) -> (Vec<u8>, String) {
+) -> (dom::BodyData, String) {
     let boundary = generate_boundary();
-    let entries = snapshot_entries(cx, form_data);
-    let bytes = serialize_multipart(&entries, encoding_rs::UTF_8, &boundary);
-    (bytes, format!("multipart/form-data; boundary={boundary}"))
+    let entries = snapshot_entries_with_blobs(cx, form_data);
+    let body = serialize_multipart_body(&entries, encoding_rs::UTF_8, &boundary);
+    (body, format!("multipart/form-data; boundary={boundary}"))
 }
 
 /// URL Standard §5.2 `application/x-www-form-urlencoded` byte serializer.

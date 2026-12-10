@@ -1,7 +1,7 @@
 # RFC 0185：`BlobRegistry`（Browser 側跨行程 Blob 儲存與串流讀取底座）
 
 - 開始日期：2026-12-10
-- 狀態：🚧 進行中（第 2 段，branch `0185`）
+- 狀態：✅ 已完成（2026-12-10）
 - 細節：無
 - 進度：`progress.md`
 
@@ -72,12 +72,18 @@
   - `dom::BlobData::compose` 維持純 `InMemory` 零 IPC 快路徑；一旦含 `Remote` part，先合併相鄰純文字／bytes part，若含 `Broken` part、混用不同 transport、inline bytes 超出 `64 MiB` 或總長超過 `2^53 - 1` 則於本地直接回傳 `BlobBacking::Broken`（零 IPC，避免誤觸 `BadMessage`），否則於構造返回前同步透過 `RemoteBlobTransport::register_composite`（使用共用單調 `AtomicSequenceNumber<u64>`）入列 `Register` 確保 FIFO 嚴格先於後續 `Read`／composite 引用／`Drop`。
   - `crates/dom_api/src/blob.rs` 的 `construct`、`size` 與 `slice` 改接 `u64` 長度與 `BlobData::compose`；其餘 6 處讀 bytes 消費者先保留對 `InMemory` 的原行為，待第 3 段全面切至非同步 `ipc::data_pipe` 與 `BodyPart`。
 
-### 3. 第 3 段：既有 6 處 `dom_api` 消費者接線與驗證
+### 3. 第 3 段：既有 6 處 `dom_api` 消費者接線與驗證（決定 `3-1A`、`3-2A`）
 
-- 細部決定（含 `ReadBlob` 截斷／錯誤終止傳遞格式與 `PostData` 重送上限處理）於第 3 段開工前確認。
+- **結構化上傳 body 與 `net::BlobSource`（`3-1A`）**：
+  - 於 `protocol::network` 新增 `RequestBodyPart::{Data(BigBuffer), Blob { id: WireBlobId, offset: u64, len: u64 }}`（沿用 `Data` 命名對齊 `BlobPartWire` 並符合 `sanity.py boundary`），供 `ResourceRequest` 與 `PostData` 攜帶零複製遠端 Blob 片段（inline 總量上限維持 `64 MiB`）。
+  - 於 `net` 定義狹窄 `BlobSource: Send + Sync` trait（回報邏輯長度與 `open_range(offset, len) -> Result<ipc::data_pipe::Consumer, BlobError>`），維持 `net` 不依賴 `blob_storage`；`browser` 包裝 `BlobLease` 並於 `IoThreadHost`（子資源與 `blob:` URL）或導覽送出前驗證 capability 轉換為 `Arc<dyn net::BlobSource>`。
+  - `NavigationController` 對純 inline `PostData` 維持 `<= MAX_HISTORY_POST_BODY_BYTES`（`4 MiB`）保留供 reload／back-forward 重送；凡含任何 `Blob` 段落之 `POST`，當次完整串流送出但不留存於 `FrameNavigationEntry`（重播降級為 `GET`），避免歷史條目長期釘住分區記憶體預算或外部檔 `BlobLease`。
+- **測試專用 `Remote` blob 注入點（`3-2A`）**：
+  - 僅於 `web_tests` 啟用：Browser 側透過 `StoragePartition`／測試設定預先登記具名 `(BlobLease, size, mime_type)` fixture 表（renderer 不得傳入檔案路徑）。
+  - `Window` 與 worker 在 `RendererFlags::web_tests == true` 時沿用既有 `testRunner` 暴露非同步 `testRunner.createTestRemoteBlob(name) -> Promise<Blob>`；`IoThreadHost` 查表後執行 `export_to_renderer` 回傳真實 `WireBlobId::Host(id)`、`size` 與 `type_`（與日後正式來源同路徑），非 `web_tests` 模式收到該請求直接回 `BadMessageReason::InvalidBlobRequest`。
 - [blob.rs](../../crates/dom_api/src/blob.rs)（`text()`/`arrayBuffer()`/`bytes()`）、[file_reader.rs](../../crates/dom_api/src/file_reader.rs)（含 `progress` 與 `abort()` 立即 drop `Consumer`）與 [canvas.rs](../../crates/dom_api/src/canvas.rs)（`createImageBitmap`）對 `Remote` blob 非同步消費 `ipc::data_pipe::Consumer`。
-- [url.rs](../../crates/dom_api/src/url.rs) 與 [net/src/blob.rs](../../crates/net/src/blob.rs) 對 `Remote` blob 直接以 `(id, range)` 換取 `BlobLease` 串流回應（保留既有 single `Range` `206` 與雙階段 revoke／forget 語意）。
-- [body.rs](../../crates/dom_api/src/body.rs) 與 [form_data.rs](../../crates/dom_api/src/form_data.rs) 擴充為結構化片段清單 `Bytes(Arc<[u8]>) | RemoteBlob { handle, range }`，連通 `request.rs`、`response.rs`、`xhr.rs`（含非同步與同步 `XHR.send`）與 `forms.rs`；網路／表單上傳於 `IoThreadHost` 驗證 capability 換成 `BlobLease` 後直接在 Browser／`net` 側送出，`new Response(remoteBlob).blob()` 零複製零 IPC 回傳新 `Blob`。
+- [url.rs](../../crates/dom_api/src/url.rs) 與 [net/src/blob.rs](../../crates/net/src/blob.rs) 對 `Remote` blob 直接以 `(id, range)` 換取 `Arc<dyn net::BlobSource>` 串流回應（保留既有 single `Range` `206` 與雙階段 revoke／forget 語意）。
+- [body.rs](../../crates/dom_api/src/body.rs) 與 [form_data.rs](../../crates/dom_api/src/form_data.rs) 擴充為結構化片段清單 `Bytes(Arc<[u8]>) | RemoteBlob { handle, range }`，連通 `request.rs`、`response.rs`、`xhr.rs`（含非同步與同步 `XHR.send`）與 `forms.rs`；網路／表單上傳於 Browser 驗證 capability 換成 `Arc<dyn net::BlobSource>` 後直接在 Browser／`net` 側串流送出，`new Response(remoteBlob).blob()` 零複製零 IPC 回傳新 `Blob`。
 
 ### 測試
 
@@ -127,11 +133,13 @@
 7. **`1-2A`（`ipc::data_pipe` 串流 EOF 與錯誤／截斷區分）**：初始回應回傳 `Result<BlobReadStream { expected_len, consumer }, BlobError>`（`Broken`、越界或 `ShuttingDown` 直接回 `Err` 不開 pipe；`len == 0` 回空 pipe 不觸碰磁碟），背景讀檔遇開檔失敗、`expected_file_size` 不符、I/O 錯誤或提前 EOF 立刻停寫並 drop `Producer`，收端於 `Read::Done` 嚴格比對 `received == expected_len`（不符即視為 `NotReadable`）。不選 `1-2B`（額外 `BlobReadComplete` 控制訊息造成雙通道亂序合流）與 `1-2C`（修改核心 `ipc::data_pipe` frame 原語）。
 8. **`1-3A'`（`net` 依賴邊界與共用 `tokio::runtime::Handle`）**：`net` 不直接依賴 `blob_storage`（第 3 段僅於 `net` 定義窄 trait，由 `browser` 包裝 `BlobLease` 傳入）；`BlobStorageContext::new(runtime: tokio::runtime::Handle)` 採依賴注入（第 2 段由 `StoragePartition` 傳入 `NetworkContext::runtime_handle()`，零新增 runtime 與常駐執行緒），內部以 `Semaphore(4)` 限制併發 `spawn_blocking` 讀檔（每次最多 1 塊 `64 KiB`、`data_pipe` 容量 `512 KiB`、每 renderer 並行上限 `64` 條），`Arc<ActiveTaskGuard>` 同時持於外層 future 與內層 `spawn_blocking` 確保 `close()`／`closed_by(deadline)` 或外部 `Runtime` 先行 drop 時安全釋放且絕不 panic（永不呼叫 `block_on`，`runtime.spawn` 置於 `MutexGuard` 外避免鎖重入）。不選 `1-3A`（每 partition 多建第二個 `current_thread` tokio runtime）、`1-3B`（`net` 直接耦合 `blob_storage`）與 `1-3D`（改動 `ipc::data_pipe` 加 `watch_writable` 並手刻純 `std::thread` 排程器）。
 9. **`2-1A`（`NetworkContext::runtime_handle()` 取得時機與關閉順序）**：在 `NetworkContext::start` 以一次性 `std::sync::mpsc::sync_channel(1)` 同步取得 `NetworkService` 執行緒剛建好的 `tokio::runtime::Handle`（失敗回傳 `io::Error::other`）；`StoragePartition::new` 注入給 `BlobStorageContext::new`，`StoragePartition::close()` 與 `closed_by(deadline)` 最先中止並等待 `self.blobs` 完成，確保外部檔讀取 handle 在關庫前釋放。不選 `2-1B`（`OnceLock` 與啟動前暫存佇列增加無謂狀態機）。
-10. **`2-2A`（`dom::BlobData` `RemoteBlob` 抽象與跨執行緒順序）**：`dom` 維持不依賴 `protocol`／`serde`，於 `crates/dom/src/blob.rs` 定義 `RemoteBlobId`、`RemoteBlobPart`、`RemoteBlobTransport: Send + Sync`、`RemoteBlob(Arc<RemoteBlobInner>)` 與 `BlobBacking::{InMemory, Remote, Broken}`（`size`/`type_`/`file` 快取於 `BlobData`，`slice()` 本地零 IPC 裁剪，`compose` 合併相鄰 inline 片段並對含 `Broken`／超 `64 MiB` inline／超 `2^53 - 1` 直接於本地建 `BlobBacking::Broken` 零 IPC）；`register_composite` 於構造返回前即推進全行程有序 `BrowserSender`（共用單調 `AtomicSequenceNumber<u64>`），`Drop` 於最後一個 `Arc` 釋放所在執行緒直接送 `Drop { id }`（不回彈建立執行緒，避免 worker 終止漏送）。不選 `2-2B`（讓 `dom` 依賴 `protocol` 放大重編面）與 `2-2C`（`Drop` 回彈建立執行緒導致 worker 關閉漏釋放）。
+10. **`2-2A`（`dom::BlobData` `RemoteBlob` 抽象與跨執行緒順序）**：`dom` 維持不依賴 `protocol`／`serde`，於 `crates/dom/src/blob.rs` 定義 `RemoteBlobId`、`RemoteBlobPart`、`RemoteBlobTransport: Send + Sync`、`RemoteBlob(Arc<RemoteBlobInner>)` 與 `BlobBacking::{InMemory, Remote, Broken}`（`size`/`type_`/`file` 快取於 `BlobData`，`slice()` 本地零 IPC 裁剪，`compose` 合併相鄰 inline 片段並對含 `Broken`／超 `64 MiB` inline／超 `2^53 - 1` 直接於本地建 `BlobBacking::Broken` 零 IPC）；`register_composite` 於構造返回前即推進全行程有序 `BrowserSender`（`RendererBlobTransport` 內 per-renderer 單調 `AtomicSequenceNumber<u64>`），`Drop` 於最後一個 `Arc` 釋放所在執行緒直接送 `Drop { id }`（不回彈建立執行緒，避免 worker 終止漏送）。不選 `2-2B`（讓 `dom` 依賴 `protocol` 放大重編面）與 `2-2C`（`Drop` 回彈建立執行緒導致 worker 關閉漏釋放）。
+11. **`3-1A`（結構化上傳 body、`net::BlobSource` 與歷史 `4 MiB` 重送上限）**：於 `protocol::network` 新增 `RequestBodyPart::{Data(BigBuffer), Blob { id: WireBlobId, offset: u64, len: u64 }}`，於 `net` 新增狹窄 `BlobSource: Send + Sync` trait（維持 `net` 不依賴 `blob_storage`，`BlobUrlRegistry` 與 HTTP 上傳共用），Browser 端驗證 capability 後包裝 `BlobLease` 傳入並以串流送出；`NavigationController` 對純 inline `PostData` 維持 `<= MAX_HISTORY_POST_BODY_BYTES`（`4 MiB`）保留重送，凡含任何 `Blob` 段落之 `POST` 當次完整送出但不留存進 `FrameNavigationEntry`（重整／上下頁降級 `GET`），避免歷史紀錄長期釘住記憶體預算或外部檔 `BlobLease`。不選 `3-1B`（於 `NavigationController` 攜帶不可序列化 runtime `BlobLease`）與 `3-1C`（對歷史條目 eager 複製 `<= 4 MiB` 快照並引入非同步競態）。
+12. **`3-2A`（測試專用 `Remote` blob 注入點）**：Browser 側僅於 `web_tests` 模式提供具名 `(BlobLease, size, mime_type)` fixture 註冊表（renderer 不得傳入檔案路徑）；`Window` 與 worker 在 `RendererFlags::web_tests == true` 時沿用既有 `testRunner` 暴露非同步 `testRunner.createTestRemoteBlob(name) -> Promise<Blob>`，由 `IoThreadHost` 查表呼叫 `export_to_renderer` 回傳真實 `WireBlobId::Host(id)` 走完整正式路徑；非 `web_tests` 模式不暴露 JS 介面且 Browser 端收到直接回報 `BadMessageReason::InvalidBlobRequest`。不選 `3-2B`（新增 Cargo feature 破壞 feature unification 快取並偏離現有 `web_tests` 慣例）與 `3-2C`（延後跨行程端對端測試至下一份 RFC）。
 
 ## 待決定
 
-- **第 3 段開工前**：`net::ResourceRequest` 與 `protocol::network::PostData` 攜帶 `BodyPart` 時對 `NavigationController` `4 MiB` 重送上限的處理方式，以及測試專用 `Remote` blob 注入點。
+無。
 
 ## 之後的可能
 

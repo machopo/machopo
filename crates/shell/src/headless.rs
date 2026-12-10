@@ -252,6 +252,34 @@ pub fn run_testharness(
     Ok(results.expect("waited for the results"))
 }
 
+/// Like [`run_testharness`], invoking `setup_partition` on the fresh
+/// [`StoragePartition`] before the initial navigation starts (used by
+/// integration tests to seed browser-owned blob fixtures under `web_tests`).
+#[doc(hidden)]
+pub fn run_testharness_with_partition(
+    url: &str,
+    deadline: Duration,
+    network: NetworkContextParams,
+    launcher: Option<browser::RendererLauncher>,
+    setup_partition: impl FnOnce(&StoragePartition),
+) -> Result<String, String> {
+    let (_, results) = drive_with_partition(
+        url,
+        Size::new(800, 600),
+        1.0,
+        true,
+        &[],
+        crate::SCRIPT_ENGINES,
+        Some(deadline),
+        REFTEST_WAIT_TIMEOUT,
+        network,
+        None,
+        launcher,
+        setup_partition,
+    )?;
+    Ok(results.expect("waited for the results"))
+}
+
 /// What [`run_testharness`] fails with when no results came by the
 /// deadline: a test that timed out.
 pub const NO_TESTHARNESS_RESULTS: &str = "no testharness.js results before the deadline";
@@ -318,6 +346,37 @@ fn drive(
     num_raster_threads: Option<usize>,
     launcher: Option<browser::RendererLauncher>,
 ) -> Result<(Frame, Option<String>), String> {
+    drive_with_partition(
+        url,
+        viewport_size,
+        device_scale_factor,
+        test_fonts,
+        input,
+        script_engine,
+        testharness,
+        reftest_wait_timeout,
+        network,
+        num_raster_threads,
+        launcher,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_with_partition(
+    url: &str,
+    viewport_size: Size,
+    device_scale_factor: f32,
+    test_fonts: bool,
+    input: &[InputEvent],
+    script_engine: browser::ScriptEngineFactory,
+    testharness: Option<Duration>,
+    reftest_wait_timeout: Duration,
+    network: NetworkContextParams,
+    num_raster_threads: Option<usize>,
+    launcher: Option<browser::RendererLauncher>,
+    setup_partition: impl FnOnce(&StoragePartition),
+) -> Result<(Frame, Option<String>), String> {
     let deadline = testharness.map(crate::automation::deadline);
     let mut results = None;
     // Drawn on the process's GPU device, into a texture read back at the
@@ -349,6 +408,9 @@ fn drive(
         browser::RendererLauncher::InProcess(_) => Some(shared_images as Arc<dyn ContextProvider>),
         browser::RendererLauncher::Process { .. } | browser::RendererLauncher::Detached => None,
     };
+    let partition = StoragePartition::new(&browser::Profile::in_memory(), network)
+        .map_err(|e| format!("failed to start the storage and the network service: {e}"))?;
+    setup_partition(&partition);
     let mut hosts = RenderProcessHosts::new();
     let mut web_contents = WebContents::new(
         TabId(0),
@@ -376,8 +438,7 @@ fn drive(
         launcher,
         viz_tx,
         gpu,
-        StoragePartition::new(&browser::Profile::in_memory(), network)
-            .map_err(|e| format!("failed to start the storage and the network service: {e}"))?,
+        partition,
         Box::new(move |_tab, event| {
             let _ = events_tx.send(match event {
                 ContentsEvent::Renderer {

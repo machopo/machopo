@@ -31,7 +31,13 @@ pub const MAX_REMOTE_INLINE_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobRead {
     Text(crate::DomString),
-    Bytes { bytes: Vec<u8>, view: bool },
+    Json(crate::DomString),
+    Bytes {
+        bytes: Vec<u8>,
+        view: bool,
+    },
+    /// Reading a locally broken blob failed (`NotReadableError`).
+    Error,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -144,6 +150,204 @@ impl RemoteBlob {
     }
 }
 
+impl PartialEq for RemoteBlob {
+    fn eq(&self, other: &Self) -> bool {
+        Self::ptr_eq(self, other)
+    }
+}
+
+impl Eq for RemoteBlob {}
+
+/// One segment inside a structured [`BodyData`] payload (used by Fetch
+/// `Request`/`Response`, `XMLHttpRequest`, and `multipart/form-data` form
+/// submissions so browser-managed blobs stream without round-tripping bytes
+/// back into the renderer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyPart {
+    Bytes(Arc<[u8]>),
+    Remote {
+        handle: RemoteBlob,
+        range: Range<u64>,
+    },
+}
+
+/// Structured immutable HTTP/Fetch entity body retaining [`RemoteBlob`] slices
+/// separately from inline bytes (analogous to Blink's `EncodedFormData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyData {
+    /// Purely renderer-local bytes (fast path with zero extra wrapping).
+    Bytes(Arc<[u8]>),
+    /// Non-empty sequence containing at least one [`BodyPart::Remote`] segment.
+    Parts {
+        parts: Vec<BodyPart>,
+        total_len: u64,
+    },
+    /// Contains a locally broken blob; consumers reject or fail cleanly with a
+    /// network/read error without emitting an invalid blob capability ID.
+    Broken,
+}
+
+impl BodyData {
+    /// Wraps a purely in-memory byte buffer.
+    pub fn from_bytes(bytes: Arc<[u8]>) -> Self {
+        Self::Bytes(bytes)
+    }
+
+    /// Creates a body referencing `data` without materialising remote bytes.
+    pub fn from_blob(data: &BlobData) -> Self {
+        match data.backing() {
+            BlobBacking::InMemory { .. } => Self::Bytes(data.shared_bytes()),
+            BlobBacking::Remote { handle, range } => {
+                if data.size() == 0 {
+                    Self::Bytes(Arc::from([]))
+                } else {
+                    Self::Parts {
+                        parts: vec![BodyPart::Remote {
+                            handle: handle.clone(),
+                            range: range.clone(),
+                        }],
+                        total_len: data.size(),
+                    }
+                }
+            }
+            BlobBacking::Broken => Self::Broken,
+        }
+    }
+
+    /// Builds a body from `parts`, staying [`Self::Bytes`] when no remote
+    /// segment is present and returning [`Self::Broken`] on `u64` length
+    /// overflow.
+    pub fn from_parts(parts: Vec<BodyPart>) -> Self {
+        let mut total_len: u64 = 0;
+        let mut has_remote = false;
+        for part in &parts {
+            let part_len = match part {
+                BodyPart::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                BodyPart::Remote { range, .. } => {
+                    let len = range.end.saturating_sub(range.start);
+                    if len > 0 {
+                        has_remote = true;
+                    }
+                    len
+                }
+            };
+            let Some(next) = total_len
+                .checked_add(part_len)
+                .filter(|&sum| sum <= MAX_REMOTE_BLOB_BYTE_LENGTH)
+            else {
+                return Self::Broken;
+            };
+            total_len = next;
+        }
+        if !has_remote {
+            let Ok(cap) = usize::try_from(total_len) else {
+                return Self::Broken;
+            };
+            let mut out = Vec::with_capacity(cap);
+            for part in parts {
+                if let BodyPart::Bytes(bytes) = part {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            return Self::Bytes(out.into());
+        }
+        let filtered: Vec<BodyPart> = parts
+            .into_iter()
+            .filter(|part| match part {
+                BodyPart::Bytes(bytes) => !bytes.is_empty(),
+                BodyPart::Remote { range, .. } => range.end > range.start,
+            })
+            .collect();
+        Self::Parts {
+            parts: filtered,
+            total_len,
+        }
+    }
+
+    /// Logical total byte length (`0` for [`Self::Broken`]).
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Self::Parts { total_len, .. } => *total_len,
+            Self::Broken => 0,
+        }
+    }
+
+    /// Returns `true` when the logical byte length is zero (excluding
+    /// [`Self::Broken`]).
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => bytes.is_empty(),
+            Self::Parts { total_len, .. } => *total_len == 0,
+            Self::Broken => false,
+        }
+    }
+
+    /// Returns the inline byte slice when purely renderer-local.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Parts { .. } | Self::Broken => None,
+        }
+    }
+
+    /// Total length of inline byte segments only (`None` on `usize` overflow).
+    pub fn inline_bytes_len(&self) -> Option<usize> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes.len()),
+            Self::Parts { parts, .. } => {
+                let mut total: usize = 0;
+                for part in parts {
+                    if let BodyPart::Bytes(bytes) = part {
+                        total = total.checked_add(bytes.len())?;
+                    }
+                }
+                Some(total)
+            }
+            Self::Broken => Some(0),
+        }
+    }
+
+    /// Wraps this body as a [`BlobData`] with `content_type`: zero-copy and
+    /// zero-IPC for purely inline payloads or a single remote blob slice.
+    pub fn to_blob_data(&self, content_type: String) -> BlobData {
+        match self {
+            Self::Bytes(bytes) => BlobData::from_shared(bytes.clone(), content_type),
+            Self::Broken => BlobData::broken(0, content_type),
+            Self::Parts { parts, .. } => {
+                if let [BodyPart::Remote { handle, range }] = parts.as_slice() {
+                    return BlobData::from_remote_range(
+                        handle.clone(),
+                        range.clone(),
+                        content_type,
+                    );
+                }
+                let staged: Vec<Option<BlobData>> = parts
+                    .iter()
+                    .map(|part| match part {
+                        BodyPart::Bytes(_) => None,
+                        BodyPart::Remote { handle, range } => Some(BlobData::from_remote_range(
+                            handle.clone(),
+                            range.clone(),
+                            String::new(),
+                        )),
+                    })
+                    .collect();
+                let compose_parts: Vec<BlobComposePart<'_>> = parts
+                    .iter()
+                    .zip(staged.iter())
+                    .map(|(part, blob)| match (part, blob) {
+                        (BodyPart::Bytes(bytes), _) => BlobComposePart::Bytes(bytes),
+                        (_, Some(blob)) => BlobComposePart::Blob(blob),
+                        (BodyPart::Remote { .. }, None) => BlobComposePart::Bytes(&[]),
+                    })
+                    .collect();
+                BlobData::compose_default(&compose_parts, content_type)
+            }
+        }
+    }
+}
+
 impl fmt::Debug for RemoteBlob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteBlob")
@@ -231,6 +435,20 @@ impl BlobData {
                 bytes,
                 range: 0..len,
             },
+        }
+    }
+
+    /// Wraps a browser-managed [`RemoteBlob`] sub-range `range`.
+    pub fn from_remote_range(handle: RemoteBlob, range: Range<u64>, type_: String) -> Self {
+        let size = range.end.saturating_sub(range.start);
+        if size == 0 {
+            return Self::new(Vec::new(), type_);
+        }
+        Self {
+            size,
+            type_,
+            file: None,
+            backing: BlobBacking::Remote { handle, range },
         }
     }
 

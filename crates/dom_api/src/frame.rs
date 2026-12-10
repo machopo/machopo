@@ -729,7 +729,7 @@ pub struct WindowOpen<'a> {
     pub referrer_policy: protocol::network::ReferrerPolicy,
     /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
     /// opens a new window.
-    pub post_data: Option<(&'a str, &'a [u8])>,
+    pub post_data: Option<(&'a str, &'a dom::BodyData)>,
 }
 
 /// What was made of a new window (`frame_ops::open_window`).
@@ -932,7 +932,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             referrer_policy: effective_policy,
             post_data: post_data
                 .as_ref()
-                .map(|data| (data.content_type.as_str(), data.body.as_ref())),
+                .map(|data| (data.content_type.as_str(), &data.body)),
         },
     );
     let new_document = match opened {

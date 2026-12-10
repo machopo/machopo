@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use ipc::data_pipe::Consumer;
 use protocol::WorkerToken;
 use protocol::network::{
     LoadResult, NetError, NetErrorCode, ResourceRequest, ResourceResponse, ResponseHead,
@@ -30,6 +31,7 @@ use protocol::network::{
 use site::StorageKey;
 use url::Url;
 
+use crate::blob_source::BlobSource;
 use crate::mime;
 use crate::policy_container::PolicyContainer;
 
@@ -53,6 +55,48 @@ pub enum BlobPartition {
     },
 }
 
+/// Backing payload stored for a registered `blob:` URL entry.
+#[derive(Clone)]
+pub enum BlobContent {
+    /// Purely inline immutable bytes.
+    Bytes(Bytes),
+    /// Slice of a browser-managed immutable blob streamed lazily on fetch.
+    Source {
+        source: Arc<dyn BlobSource>,
+        offset: u64,
+        len: u64,
+    },
+    /// Entry representing a broken blob whose fetches always fail as a network
+    /// error.
+    Broken,
+}
+
+impl BlobContent {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Self::Source { len, .. } => *len,
+            Self::Broken => 0,
+        }
+    }
+}
+
+/// Body produced when opening a `blob:` URL without forcing remote sources into
+/// memory on the caller's thread.
+pub enum StreamingBlobBody {
+    /// Entire response (or slice) already resident in memory.
+    Bytes(Bytes),
+    /// Streaming pipe yielding strictly `expected_len` bytes before EOF.
+    Pipe(Consumer),
+}
+
+/// Opened `blob:` URL response head and payload source.
+pub struct StreamingBlobResponse {
+    pub head: ResponseHead,
+    pub expected_len: u64,
+    pub body: StreamingBlobBody,
+}
+
 /// A registered URL's blob, its creating owner (for lifetime cleanup), and
 /// its authorisation partition.
 struct Entry {
@@ -60,7 +104,7 @@ struct Entry {
     owner_worker: Option<WorkerToken>,
     partition: BlobPartition,
     mime_type: String,
-    bytes: Bytes,
+    content: BlobContent,
     /// The policy container of the document or worker that made it, which a
     /// document or worker of it inherits (a top-level document its opener
     /// policy too).
@@ -119,6 +163,31 @@ impl BlobUrlRegistry {
         bytes: Bytes,
         policy_container: PolicyContainer,
     ) -> Result<(), BlobUrlTaken> {
+        self.register_content(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            BlobContent::Bytes(bytes),
+            policy_container,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
+    pub(crate) fn register_content(
+        &self,
+        owner_renderer: u64,
+        owner_worker: Option<WorkerToken>,
+        partition: BlobPartition,
+        url: &str,
+        mime_type: String,
+        content: BlobContent,
+        policy_container: PolicyContainer,
+    ) -> Result<(), BlobUrlTaken> {
         let Some(key) = key(url) else {
             return Ok(());
         };
@@ -133,7 +202,7 @@ impl BlobUrlRegistry {
             owner_worker,
             partition,
             mime_type,
-            bytes,
+            content,
             policy_container,
             revoked: false,
         };
@@ -232,15 +301,15 @@ impl BlobUrlRegistry {
         self.load_inner(request, Some(requester), false)
     }
 
-    fn load_inner(
+    pub(crate) fn open(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
         check_revoked: bool,
-    ) -> LoadResult {
+    ) -> Result<StreamingBlobResponse, NetError> {
         let not_found = || NetError::new(NetErrorCode::FileNotFound, request.url.clone());
         let key = key(&request.url).ok_or_else(not_found)?;
-        let (mime_type, bytes) = {
+        let (mime_type, content) = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = entries
                 .get(&key)
@@ -250,7 +319,7 @@ impl BlobUrlRegistry {
                     })
                 })
                 .ok_or_else(not_found)?;
-            (entry.mime_type.clone(), entry.bytes.clone())
+            (entry.mime_type.clone(), entry.content.clone())
         };
         if request.method != "GET" {
             return Err(NetError::new(
@@ -258,15 +327,21 @@ impl BlobUrlRegistry {
                 format!("{}: a blob URL takes only GET", request.url),
             ));
         }
-        // The response shares the blob's bytes, whole or a range of them.
-        let full_length = bytes.len() as u64;
+        if matches!(content, BlobContent::Broken) {
+            return Err(NetError::new(
+                NetErrorCode::Failed,
+                format!("{}: blob is unreadable", request.url),
+            ));
+        }
+        // The response shares or streams the blob's bytes, whole or sliced.
+        let full_length = content.len();
         let range = request
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("range"))
             .map(|(_, value)| value.as_str());
-        let (status, status_text, body, content_range) = match range {
-            None => (200, "OK", bytes.clone(), None),
+        let (status, status_text, start, slice_len, content_range) = match range {
+            None => (200, "OK", 0_u64, full_length, None),
             Some(value) => {
                 let invalid = || {
                     NetError::new(
@@ -294,30 +369,65 @@ impl BlobUrlRegistry {
                 if full_length == 0 {
                     return Err(invalid());
                 }
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "start <= end < full_length, the length of `bytes`: both fit a usize"
-                )]
-                let body = bytes.slice(start as usize..=end as usize);
+                let slice_len = end
+                    .checked_sub(start)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or_else(invalid)?;
                 (
                     206,
                     "Partial Content",
-                    body,
+                    start,
+                    slice_len,
                     Some(format!("bytes {start}-{end}/{full_length}")),
                 )
             }
         };
+        let (body, sniff_sample) = match content {
+            BlobContent::Bytes(bytes) => {
+                let end_exclusive = start.checked_add(slice_len).ok_or_else(|| {
+                    NetError::new(
+                        NetErrorCode::Failed,
+                        format!("{}: range overflow", request.url),
+                    )
+                })?;
+                let start_usize = usize::try_from(start).unwrap_or(bytes.len());
+                let end_usize = usize::try_from(end_exclusive).unwrap_or(bytes.len());
+                let sliced = bytes.slice(start_usize..end_usize);
+                let sample = sliced.clone();
+                (StreamingBlobBody::Bytes(sliced), Some(sample))
+            }
+            BlobContent::Source { source, offset, .. } => {
+                let read_offset = offset.checked_add(start).ok_or_else(|| {
+                    NetError::new(
+                        NetErrorCode::Failed,
+                        format!("{}: range overflow", request.url),
+                    )
+                })?;
+                let consumer = source.open_range(read_offset, slice_len).map_err(|err| {
+                    NetError::new(NetErrorCode::Failed, format!("{}: {err}", request.url))
+                })?;
+                (StreamingBlobBody::Pipe(consumer), None)
+            }
+            BlobContent::Broken => {
+                return Err(NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{}: blob is unreadable", request.url),
+                ));
+            }
+        };
         let mut headers = vec![
-            ("content-length".to_owned(), body.len().to_string()),
+            ("content-length".to_owned(), slice_len.to_string()),
             ("content-type".to_owned(), mime_type.clone()),
         ];
         if let Some(content_range) = content_range {
             headers.push(("content-range".to_owned(), content_range));
         }
-        // A blob of no type is sniffed, as the network sniffs a response
-        // without a `Content-Type`.
-        let (essence, charset) = mime::parse_content_type(&mime_type)
-            .unwrap_or_else(|| (mime::sniff(&body).to_owned(), None));
+        // A blob of no type is sniffed inline when already resident; streaming
+        // entries avoid blocking the IO thread and fall back to sniffing empty.
+        let (essence, charset) = mime::parse_content_type(&mime_type).unwrap_or_else(|| {
+            let sample = sniff_sample.as_deref().unwrap_or(&[]);
+            (mime::sniff(sample).to_owned(), None)
+        });
         let effective_referrer = request
             .referrer
             .as_deref()
@@ -332,7 +442,7 @@ impl BlobUrlRegistry {
                 );
                 crate::referrer::determine_referrer(&src, &dst, policy)
             });
-        Ok(ResourceResponse {
+        Ok(StreamingBlobResponse {
             head: ResponseHead {
                 url: request.url.clone(),
                 status,
@@ -350,9 +460,32 @@ impl BlobUrlRegistry {
                 was_fetched_via_cache: false,
                 effective_referrer,
             },
-            encoded_body_length: 0,
-            body: body.into(),
+            expected_len: slice_len,
+            body,
         })
+    }
+
+    fn load_inner(
+        &self,
+        request: &ResourceRequest,
+        requester: Option<&BlobPartition>,
+        check_revoked: bool,
+    ) -> LoadResult {
+        let opened = self.open(request, requester, check_revoked)?;
+        match opened.body {
+            StreamingBlobBody::Bytes(bytes) => Ok(ResourceResponse {
+                head: opened.head,
+                encoded_body_length: 0,
+                body: bytes.into(),
+            }),
+            StreamingBlobBody::Pipe(_) => Err(NetError::new(
+                NetErrorCode::Failed,
+                format!(
+                    "{}: streaming blob URL requires async open_blob_url",
+                    request.url
+                ),
+            )),
+        }
     }
 }
 
@@ -642,5 +775,55 @@ mod tests {
                 .headers
                 .contains(&("content-range".to_owned(), "bytes 1-3/5".to_owned()))
         );
+    }
+
+    #[test]
+    fn source_range_adds_base_offset() {
+        struct RecordingSource {
+            seen: Mutex<Option<(u64, u64)>>,
+        }
+        impl BlobSource for RecordingSource {
+            fn len(&self) -> u64 {
+                20
+            }
+            fn open_range(
+                &self,
+                offset: u64,
+                len: u64,
+            ) -> Result<Consumer, protocol::blob::BlobError> {
+                *self.seen.lock().unwrap() = Some((offset, len));
+                let (producer, consumer) = ipc::data_pipe::create(16);
+                drop(producer);
+                Ok(consumer)
+            }
+        }
+        let source = Arc::new(RecordingSource {
+            seen: Mutex::new(None),
+        });
+        let registry = BlobUrlRegistry::default();
+        registry
+            .register_content(
+                1,
+                None,
+                partition_a(),
+                "blob:https://a.test/src",
+                "text/plain".into(),
+                BlobContent::Source {
+                    source: source.clone(),
+                    offset: 5,
+                    len: 10,
+                },
+                PolicyContainer::default(),
+            )
+            .unwrap();
+        let mut req = ResourceRequest::new(
+            "blob:https://a.test/src",
+            protocol::network::RequestDestination::Empty,
+        );
+        req.headers.push(("Range".into(), "bytes=2-4".into()));
+        let opened = registry.open(&req, Some(&partition_a()), true).unwrap();
+        assert_eq!(opened.head.status, 206);
+        assert_eq!(opened.expected_len, 3);
+        assert_eq!(*source.seen.lock().unwrap(), Some((7, 3)));
     }
 }

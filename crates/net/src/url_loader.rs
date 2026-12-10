@@ -164,6 +164,7 @@ pub(crate) async fn load(
     cookies: &crate::cookies::CookieJar,
     cache: &crate::http_cache::HttpCache,
     request: &ResourceRequest,
+    mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Option<Redirects<'_>>,
 ) -> Result<Response, NetError> {
     let mut url = Url::parse(&request.url)
@@ -343,6 +344,10 @@ pub(crate) async fn load(
             sent.push(("referer".to_owned(), referer.clone()));
         }
         crate::sec_fetch::add_headers(request, &url_chain, &wire_url, &mut sent);
+        let hop_body = upload_body
+            .as_ref()
+            .map(crate::http::OutgoingBody::Stream)
+            .or_else(|| body.as_deref().map(crate::http::OutgoingBody::Bytes));
         let mut raw = crate::http_cache::transaction::send(
             cache,
             transport,
@@ -353,7 +358,7 @@ pub(crate) async fn load(
                 url: &wire_url,
                 accept,
                 headers: &sent,
-                body: body.as_deref(),
+                body: hop_body,
             },
         )
         .await?;
@@ -394,7 +399,7 @@ pub(crate) async fn load(
                     url: &wire_url,
                     accept,
                     headers: &retry_headers,
-                    body: body.as_deref(),
+                    body: hop_body,
                 },
             )
             .await?;
@@ -449,6 +454,7 @@ pub(crate) async fn load(
                 {
                     method = "GET".to_owned();
                     body = None;
+                    upload_body = None;
                     headers.retain(|(name, _)| !is_request_body_header_name(name));
                 }
                 // Credentials stay with their origin.

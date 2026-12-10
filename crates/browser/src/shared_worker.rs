@@ -335,9 +335,11 @@ impl SharedWorkerService {
                         worker: None,
                     }
                 };
-            let result =
-                network.load_blob_url_ui_ordered(&resource_request, &creator_blob_partition);
-            post_result(result);
+            network.load_blob_url_ui_ordered_async(
+                &resource_request,
+                &creator_blob_partition,
+                post_result,
+            );
             None
         } else {
             Some(network.fetch(resource_request, post_result))

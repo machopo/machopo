@@ -188,7 +188,7 @@ pub enum FrameNavigation {
         url: String,
         replace: bool,
         content_type: String,
-        body: std::sync::Arc<[u8]>,
+        body: crate::BodyData,
     },
     /// `location.reload()`, `history.go(0)`.
     Reload,
