@@ -14,6 +14,8 @@ use crate::task_queue::MainThreadScheduler;
 
 // The text asks for as many files at once as the browser takes.
 const _: () = assert!(text::FONT_FILES_PER_CALL == protocol::font::FONT_FILES_PER_CALL);
+const _: () =
+    assert!(text::FONT_UNIQUE_NAME_MAX_BYTES == protocol::font::FONT_UNIQUE_NAME_MAX_BYTES);
 
 pub(crate) struct BrowserFontDataService {
     pub(crate) to_browser: BrowserSender,
@@ -64,6 +66,22 @@ impl text::FontDataService for BrowserFontDataService {
                 })
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    fn unique_name(&mut self, name: &str) -> Option<(u32, u32)> {
+        if name.is_empty() || name.len() > text::FONT_UNIQUE_NAME_MAX_BYTES {
+            return None;
+        }
+        let reply = self.scheduler.sync_call(|request_id| {
+            let _ = self.to_browser.send(RendererHostMsg::GetFontUniqueName {
+                name: name.to_owned(),
+                request_id,
+            });
+        });
+        match reply {
+            Some(RendererMsg::FontUniqueName { face, .. }) => face,
+            _ => None,
         }
     }
 }

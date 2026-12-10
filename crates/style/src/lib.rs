@@ -1373,6 +1373,25 @@ impl StyleEngine {
         find_keyframes(cx, &self.shadow, author, element, name)
     }
 
+    /// Active valid `@font-face` rules for the document scope in ascending
+    /// cascade order (cascade layer post-order, then sheet order, then
+    /// declaration order).
+    pub fn document_font_faces(&self) -> Vec<Arc<css::FontFaceRule>> {
+        let Some(author) = self.author.as_ref() else {
+            return Vec::new();
+        };
+        let mut collected: Vec<(u16, usize, usize, Arc<css::FontFaceRule>)> = Vec::new();
+        for (index_pos, entry) in author.indexes.iter().enumerate() {
+            let map = entry.layer_map.as_deref();
+            for (decl_pos, active) in entry.index.set.font_faces().iter().enumerate() {
+                let layer = CascadeLayerMap::map_layer(map, active.local_layer);
+                collected.push((layer, index_pos, decl_pos, Arc::clone(&active.rule)));
+            }
+        }
+        collected.sort_by_key(|&(layer, index_pos, decl_pos, _)| (layer, index_pos, decl_pos));
+        collected.into_iter().map(|(_, _, _, rule)| rule).collect()
+    }
+
     /// How many times it collected its document's or a shadow root's sheets
     /// (the sheets may have changed since the last count, or not): what
     /// DevTools' `CSS` lists the sheets again by.

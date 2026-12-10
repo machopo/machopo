@@ -29,9 +29,11 @@ pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextSty
 fn shape_space_metrics(cx: &mut TextContext, style: &CanvasTextStyle) -> gfx::FontMetrics {
     let fams = &style.font.family;
     cx.resolve_text(" ");
-    cx.resolve_families(fams);
+    // Measuring the baseline strut space must not trigger web font downloads
+    // for code points absent from the caller's actual canvas text.
+    let prior_pending = cx.take_pending_web_fonts();
     let (fonts, shaper) = cx.contexts();
-    let family_ids = fonts.resolved_families(fams).to_vec();
+    let family_ids = fonts.resolve_family_stack(fams);
     let mut features = Vec::new();
     caps_features(style.font.variant_caps, &mut features);
     kerning_feature(style.kerning, &mut features);
@@ -40,7 +42,9 @@ fn shape_space_metrics(cx: &mut TextContext, style: &CanvasTextStyle) -> gfx::Fo
         Direction::Ltr => BaseDirection::Ltr,
         Direction::Rtl => BaseDirection::Rtl,
     };
-    shape_line(fonts, shaper, " ", dir, &shape_style, 1.0).primary_gfx_metrics()
+    let metrics = shape_line(fonts, shaper, " ", dir, &shape_style, 1.0).primary_gfx_metrics();
+    fonts.set_pending_web_fonts(prior_pending);
+    metrics
 }
 
 /// The runs and the line's width. No text is nothing.
@@ -50,9 +54,8 @@ fn shape(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> (Vec<Glyp
     }
     let fams = &style.font.family;
     cx.resolve_text(text);
-    cx.resolve_families(fams);
     let (fonts, shaper) = cx.contexts();
-    let family_ids = fonts.resolved_families(fams).to_vec();
+    let family_ids = fonts.resolve_family_stack(fams);
     let mut features = Vec::new();
     caps_features(style.font.variant_caps, &mut features);
     kerning_feature(style.kerning, &mut features);

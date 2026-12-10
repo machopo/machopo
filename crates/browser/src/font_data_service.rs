@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
-use protocol::font::{FONT_FILES_PER_CALL, FaceStyle, FontFace, FontFamilyFaces, FontNames};
+use protocol::font::{
+    FONT_FILES_PER_CALL, FONT_UNIQUE_NAME_MAX_BYTES, FaceStyle, FontFace, FontFamilyFaces,
+    FontNames,
+};
 use protocol::renderer::RendererMsg;
 use renderer::RendererSender;
 use text::{SystemFontManager, SystemFonts};
@@ -29,6 +32,7 @@ pub(crate) enum FontRequest {
     Family { family: u32, request_id: u64 },
     Fallback { script: [u8; 4], request_id: u64 },
     Files { files: Vec<u32>, request_id: u64 },
+    UniqueName { name: String, request_id: u64 },
 }
 
 impl FontRequest {
@@ -47,6 +51,10 @@ impl FontRequest {
             Self::Files { request_id, .. } => RendererMsg::FontFiles {
                 request_id,
                 files: Vec::new(),
+            },
+            Self::UniqueName { request_id, .. } => RendererMsg::FontUniqueName {
+                request_id,
+                face: None,
             },
         }
     }
@@ -141,6 +149,9 @@ impl FontDataService {
                     && files.len() <= FONT_FILES_PER_CALL
                     && files.iter().all(|&file| file < numbered)
             }
+            FontRequest::UniqueName { name, .. } => {
+                !name.is_empty() && name.len() <= FONT_UNIQUE_NAME_MAX_BYTES
+            }
         };
         if !good {
             request.refuse(renderer);
@@ -173,6 +184,10 @@ fn answer(fonts: &mut SystemFontManager, request: FontRequest) -> RendererMsg {
                 .iter()
                 .map(|&file| ipc::file::ReadOnlyFile::open(fonts.file(file)?).ok())
                 .collect(),
+        },
+        FontRequest::UniqueName { name, request_id } => RendererMsg::FontUniqueName {
+            request_id,
+            face: fonts.unique_name(&name),
         },
     }
 }

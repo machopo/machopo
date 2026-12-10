@@ -3123,6 +3123,9 @@ impl IoThreadHost {
             RendererHostMsg::GetFontFiles { files, request_id } => {
                 self.ask_fonts(FontRequest::Files { files, request_id });
             }
+            RendererHostMsg::GetFontUniqueName { name, request_id } => {
+                self.ask_fonts(FontRequest::UniqueName { name, request_id });
+            }
             RendererHostMsg::FollowRedirect { request_id, worker } => {
                 if let Some(load) = self
                     .loads
@@ -5892,6 +5895,7 @@ pub(crate) mod tests {
                 RendererMsg::FontFamily { faces, .. } => assert!(faces.is_none()),
                 RendererMsg::FontFallback { families, .. } => assert!(families.is_empty()),
                 RendererMsg::FontFiles { files, .. } => assert!(files.is_empty()),
+                RendererMsg::FontUniqueName { face, .. } => assert!(face.is_none()),
                 other => panic!("{other:?}"),
             }
         };
@@ -5937,6 +5941,16 @@ pub(crate) mod tests {
             request_id: 7,
         }));
         refused(7);
+        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
+            name: String::new(),
+            request_id: 10,
+        }));
+        refused(10);
+        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
+            name: "a".repeat(protocol::font::FONT_UNIQUE_NAME_MAX_BYTES + 1),
+            request_id: 11,
+        }));
+        refused(11);
         // Sixteen of it is one message's worth.
         host.on_message(routed(RendererHostMsg::GetFontFiles {
             files: vec![file; 16],
@@ -5952,6 +5966,11 @@ pub(crate) mod tests {
             request_id: 9,
         }));
         refused(9);
+        host.on_message(routed(RendererHostMsg::GetFontUniqueName {
+            name: "Ahem".to_owned(),
+            request_id: 12,
+        }));
+        refused(12);
         assert!(forwarded.try_recv().is_err());
     }
 

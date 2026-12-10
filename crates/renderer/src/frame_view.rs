@@ -167,6 +167,11 @@ pub(crate) struct FrameView {
     /// Remote `<iframe>` elements whose `Layer::Surface` can swap to a new
     /// [`protocol::viz::SurfaceId`] or deadline in place without repainting.
     remote_surfaces_updated: Vec<NodeId>,
+    /// Shared main-thread `@font-face` store (cloned across local frames).
+    web_fonts: crate::web_fonts::WebFonts,
+    /// Cached origin partition key for this view's document, refreshed during
+    /// style update so layout and canvas shaping do not need `&Cx`.
+    origin_key: crate::web_fonts::FontOriginKey,
 }
 
 /// Active surface binding and activation deadline for an attached remote
@@ -484,6 +489,8 @@ impl FrameView {
             compositor: Default::default(),
             paint_controller: Default::default(),
             output: None,
+            web_fonts: crate::web_fonts::WebFonts::default(),
+            origin_key: crate::web_fonts::FontOriginKey::Opaque(document_node),
         }
     }
 
@@ -497,6 +504,36 @@ impl FrameView {
 
     pub(crate) fn set_style_pool(&mut self, pool: Arc<style::StylePool>) {
         self.style.set_pool(Some(pool));
+    }
+
+    /// Attaches the renderer main thread's shared `@font-face` store to this
+    /// view and every child view nested beneath it.
+    pub(crate) fn set_web_fonts(&mut self, web_fonts: crate::web_fonts::WebFonts) {
+        for child in &mut self.children {
+            child.set_web_fonts(web_fonts.clone());
+        }
+        self.web_fonts = web_fonts;
+    }
+
+    pub(crate) fn web_fonts(&self) -> &crate::web_fonts::WebFonts {
+        &self.web_fonts
+    }
+
+    fn invalidate_web_fonts(&mut self) {
+        self.box_tree = None;
+        self.needs_layout = true;
+        self.needs_pre_paint = true;
+        self.paint_dirty = true;
+    }
+
+    /// Invalidates text layout and paint only for the frame displaying
+    /// `document` when its `@font-face` snapshot transitions.
+    pub(crate) fn web_fonts_changed(&mut self, document: NodeId) -> bool {
+        let Some(view) = self.view_of_mut(document) else {
+            return false;
+        };
+        view.invalidate_web_fonts();
+        true
     }
 
     pub(crate) fn set_is_main_frame(&mut self, is_main_frame: bool) {
@@ -886,7 +923,7 @@ impl FrameView {
     /// `view` (a child frame's: `into_child`) shown in the frame, this one
     /// or one below, that shows the document whose id is `parent`, if it
     /// has none for that frame yet.
-    pub(crate) fn show_new_child(&mut self, parent: NodeId, view: Self) {
+    pub(crate) fn show_new_child(&mut self, parent: NodeId, mut view: Self) {
         let Some((_, frame)) = view.owner else {
             return;
         };
@@ -894,6 +931,7 @@ impl FrameView {
             return;
         }
         if let Some(at) = self.view_of_mut(parent) {
+            view.set_web_fonts(at.web_fonts.clone());
             at.children.push(view);
             at.paint_dirty = true;
         }
@@ -901,7 +939,7 @@ impl FrameView {
     /// `view` (a child frame's: `into_child`) shown in this view's frame
     /// or the one below that is `parent` (none: this one), replacing the one
     /// it had for the same frame.
-    pub(crate) fn show_child(&mut self, parent: Option<dom_api::FrameId>, view: Self) {
+    pub(crate) fn show_child(&mut self, parent: Option<dom_api::FrameId>, mut view: Self) {
         let Some((_, frame)) = view.owner else {
             return;
         };
@@ -912,6 +950,7 @@ impl FrameView {
             },
             None => self,
         };
+        view.set_web_fonts(at.web_fonts.clone());
         match at
             .children
             .iter_mut()
@@ -1485,6 +1524,9 @@ impl FrameView {
         trace_event::in_scope(trace_event::trace_event!("Document::UpdateStyle"), || {
             style.recalc_style(cx, token, document.get(cx.gc));
         });
+        let doc_ref = document.get(cx.gc);
+        let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
+        let font_rules = style.document_font_faces();
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
         // loads its pending images), and looked for again once some came.
@@ -1539,6 +1581,15 @@ impl FrameView {
                 self.paint_dirty = true;
             }
         }
+        if self
+            .web_fonts
+            .borrow_mut()
+            .sync_rules(self.document_node, font_rules)
+            && self.box_tree.is_some()
+        {
+            self.invalidate_web_fonts();
+        }
+        self.origin_key = origin_key;
     }
 
     /// The viewport a frame not styled yet is given (one whose rendering is
@@ -1578,60 +1629,86 @@ impl FrameView {
             self.style.set_viewport(viewport, device_scale_factor);
         }
         self.update_style(cx, token);
-        let Self {
-            document, box_tree, ..
-        } = self;
+        layout_dirty |= std::mem::take(&mut self.needs_layout);
         let token = &*token;
-        let updated = {
-            let document = document.get(cx.gc);
-            match box_tree {
-                Some(tree) => {
-                    // Anything flagged for the boxes: a change that only took
-                    // content out (built nothing, shaped nothing) counts too.
-                    // When the document has no layout tree flags, skip
-                    // `BoxTree::update` in release builds (debug builds verify
-                    // it produces an empty update).
-                    if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
-                        #[cfg(debug_assertions)]
-                        {
-                            let update = tree.update(cx, token, document, text);
-                            debug_assert!(
-                                !update.full
-                                    && update.built == 0
-                                    && update.shaped == 0
-                                    && update.restyled == 0,
-                                "clean document produced unexpected box tree update: {update:?}"
-                            );
+        let mut final_fragment = None;
+        let mut first_anchoring = None;
+        // Re-run synchronously when matched `Unloaded` faces settle at once via
+        // `local()`, an already-decoded cache hit, or an exhausted source list.
+        const MAX_SYNC_FONT_PASSES: usize = 8;
+        for attempt in 0..MAX_SYNC_FONT_PASSES {
+            let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
+            let (updated, fragment) = text.with_document_fonts(snapshot, |text| {
+                let document = self.document.get(cx.gc);
+                let updated = match &mut self.box_tree {
+                    Some(tree) => {
+                        // Anything flagged for the boxes: a change that only took
+                        // content out (built nothing, shaped nothing) counts too.
+                        // When the document has no layout tree flags, skip
+                        // `BoxTree::update` in release builds (debug builds verify
+                        // it produces an empty update).
+                        if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
+                            #[cfg(debug_assertions)]
+                            {
+                                let update = tree.update(cx, token, document, text);
+                                debug_assert!(
+                                    !update.full
+                                        && update.built == 0
+                                        && update.shaped == 0
+                                        && update.restyled == 0,
+                                    "clean document produced unexpected box tree update: {update:?}"
+                                );
+                            }
+                            false
+                        } else {
+                            let _ = tree.update(cx, token, document, text);
+                            true
                         }
-                        false
-                    } else {
-                        let _ = tree.update(cx, token, document, text);
+                    }
+                    None => {
+                        self.box_tree = Some(BoxTree::build(cx, token, document, text));
                         true
                     }
+                };
+                layout_dirty |= updated;
+                if !layout_dirty {
+                    return (false, None);
                 }
-                None => {
-                    *box_tree = Some(BoxTree::build(cx, token, document, text));
-                    true
+                let box_tree = self.box_tree.as_mut().expect("built with the style");
+                let anchoring = box_tree.take_scroll_anchoring_changes();
+                if first_anchoring.is_none() {
+                    if let Some(last) = &self.fragment {
+                        self.scroll
+                            .pick_scroll_anchors(cx, token, document, last, viewport, &anchoring);
+                    }
+                    first_anchoring = Some(anchoring);
+                }
+                (true, Some(box_tree.layout(viewport, text)))
+            });
+            let pending = text.take_pending_web_fonts();
+            if !pending.is_empty() {
+                let outcome = self.web_fonts.borrow_mut().activate_faces(
+                    self.document_node,
+                    &pending,
+                    &self.origin_key,
+                    std::time::Instant::now(),
+                    |name| text.lookup_local_font(name),
+                );
+                if outcome.sync_resolved && attempt.saturating_add(1) < MAX_SYNC_FONT_PASSES {
+                    self.box_tree = None;
+                    layout_dirty = true;
+                    continue;
                 }
             }
-        };
-        layout_dirty |= updated;
-        if !layout_dirty {
-            return;
+            if !updated {
+                return;
+            }
+            final_fragment = fragment;
+            break;
         }
+        let fragment = final_fragment.expect("built and laid out when layout_dirty");
+        let anchoring = first_anchoring.expect("scroll anchoring collected on first layout pass");
         let box_tree = self.box_tree.as_mut().expect("built with the style");
-        let anchoring = box_tree.take_scroll_anchoring_changes();
-        if let Some(last) = &self.fragment {
-            self.scroll.pick_scroll_anchors(
-                cx,
-                token,
-                self.document.get(cx.gc),
-                last,
-                viewport,
-                &anchoring,
-            );
-        }
-        let fragment = box_tree.layout(viewport, text);
         self.document_size = layout::document_size(&fragment);
         // What can be scrolled may have changed.
         let mut viewport_scroll = scroll::viewport_scroll_node(
@@ -3184,6 +3261,10 @@ impl Frame {
 }
 
 impl dom_api::FrameLayout for Frame {
+    fn has_pending_web_fonts(&self, document: NodeId) -> bool {
+        self.view.web_fonts().borrow().has_pending_load(document)
+    }
+
     fn media_environment(&self, document: NodeId) -> Option<css::media::MediaEnvironment> {
         Frame::media_environment(self, document)
     }
@@ -3298,12 +3379,36 @@ impl dom_api::FrameLayout for Frame {
         style: &computed_style::CanvasTextStyle,
         ink: bool,
     ) -> Option<gfx::ShapedText> {
+        let selected = self.selected();
+        let document = selected.document_node;
+        let web_fonts = selected.web_fonts.clone();
+        let origin_key = selected.origin_key.clone();
+        const MAX_SYNC_FONT_PASSES: usize = 8;
         let shaped = self.shared.with_text(|text_cx| {
-            let mut shaped = layout::shape_canvas_text(text_cx, text, style);
-            if ink {
-                shaped.ink = text_cx.ink_bounds(&shaped.runs);
+            for attempt in 0..MAX_SYNC_FONT_PASSES {
+                let snapshot = web_fonts.borrow().snapshot(document);
+                let mut shaped = text_cx.with_document_fonts(snapshot, |text_cx| {
+                    layout::shape_canvas_text(text_cx, text, style)
+                });
+                let pending = text_cx.take_pending_web_fonts();
+                if !pending.is_empty() {
+                    let outcome = web_fonts.borrow_mut().activate_faces(
+                        document,
+                        &pending,
+                        &origin_key,
+                        std::time::Instant::now(),
+                        |name| text_cx.lookup_local_font(name),
+                    );
+                    if outcome.sync_resolved && attempt.saturating_add(1) < MAX_SYNC_FONT_PASSES {
+                        continue;
+                    }
+                }
+                if ink {
+                    shaped.ink = text_cx.ink_bounds(&shaped.runs);
+                }
+                return shaped;
             }
-            shaped
+            unreachable!("MAX_SYNC_FONT_PASSES is non-zero")
         });
         Some(shaped)
     }

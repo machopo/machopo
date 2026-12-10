@@ -858,8 +858,10 @@ pub struct FontRun<'a> {
 #[derive(Debug, Clone)]
 pub struct RunFont {
     pub font: FontData,
-    /// Synthesized bold, and oblique angle in degrees (0 for none).
+    /// Synthesized bold, FOIT loading-fallback suppression (packed into
+    /// `embolden`'s trailing padding), and oblique angle in degrees.
     pub embolden: bool,
+    pub is_loading_fallback: bool,
     pub skew: f32,
     /// A variable font's axes as the run was shaped with them; empty for
     /// another font.
@@ -876,12 +878,14 @@ impl PartialEq for RunFont {
         let Self {
             font,
             embolden,
+            is_loading_fallback,
             skew,
             variations,
             space_advance: _,
         } = self;
         *font == other.font
             && *embolden == other.embolden
+            && *is_loading_fallback == other.is_loading_fallback
             && *skew == other.skew
             && *variations == other.variations
     }

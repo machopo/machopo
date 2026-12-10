@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 階段：字型容器解碼與驗證（Raw SFNT／TTC、WOFF 1.0、WOFF 2.0） | 已完成 | 2026-12-10 |
 | 第 2 階段：`@font-face` 解析、`RuleSet` 收集與 `CSSFontFaceRule` | 已完成 | 2026-12-10 |
-| 第 3 階段：Per-document 匹配、`RequestDestination::Font`、CORS 抓取、背景解碼與 `font-display` | 待開始 | |
+| 第 3 階段：Per-document 匹配、`RequestDestination::Font`、CORS 抓取、背景解碼與 `font-display` | 已完成 | 2026-12-10 |
 | 第 4 階段：動態規則更新、`about:demo`／情境、WPT／reftest 納管與文件收尾 | 待開始 | |
 
 ## 驗收
@@ -31,6 +31,10 @@
 | `font-display`、relative `url()` 解析、`set_descriptor_resolved`（非空 priority 忽略、空白字串移除、不重複更新）、`remove_descriptor` 與大小寫區分之 dashed attribute 對應 | `cargo test -p css --lib font_face::tests::font_display_mutation_and_url_resolution` |
 | `RuleSet` 依 `@media`／`@supports`／`@layer` 收集有效 `ActiveFontFace`（同 family 共存、過濾缺 `font-family`/`src`）、media 失效偵測，以及頂層／群組規則與巢狀 style rule 的 `insertRule` 限制 | `cargo test -p css --lib font_face::tests::rule_set_collects_valid_font_faces_across_media_supports_and_layers` |
 | `CSSFontFaceRule`（`type == 5`）與 `CSSFontFaceDescriptors`（繼承 `CSSStyleDeclaration`、非 `CSSStyleProperties`、camelCase prototype 屬性、dashed named property、讀寫與 `Arc` URL 同步、`@media` `insertRule`、GC 保留 expando） | `cargo test -p dom_js --test it style_sheets::font_face_rule_and_descriptors` |
+| CSS Fonts 4 §5.2 描述子匹配（`stretch` → `style`［含正／負 oblique 與 `normal`/`oblique 0deg` 等價］→ `weight` → 宣告逆序）、`unicode-range` 篩選與控制字元略過、author family 遮蔽系統字型與顯式 stack 順序、`Unloaded` 不快取且正確切分 `Block`／`Swap` 區間、`doc_fonts_id` 隔離 shaping 快取且不遞增 `generation`、`first_loaded_font()` 不排入 pending、`local()` 大小寫不敏感查詢與 `ServedFonts::unique_name` 長度邊界／快取 | `cargo test -p text --lib document_fonts` |
+| Browser IO thread 拒絕空白、超過 `FONT_UNIQUE_NAME_MAX_BYTES`（256 bytes）或未啟用字型服務之 `GetFontUniqueName`（回覆 `FontUniqueName { face: None }` 並回報 `BadMessageReason::FontRequest`） | `cargo test -p browser --lib render_process_host::tests::the_io_thread_refuses_font_questions_of_nothing_it_gave` |
+| `font-display` 五種模式 × 三階段矩陣（100 ms／3000 ms）、`FontResourceCache` 同 tuple origin 去重與跨源／opaque `NodeId` 隔離、`local()` 命中與候選清單失敗遞進（保留原載入起始計時器）與耗盡解除 `load`、`Failure` 期解除 `load` 並停止遞進／不晚換字型但保留已解碼快取、`sync_rules` `Arc::ptr_eq` 與結構保存、`release_document()` 取消孤兒抓取，以及 DOM／SVG 於 `Block` 期略過 `PaintOp::DrawGlyphs` 且保留 `TextDecoration` | `cargo test -p renderer --lib web_fonts` |
+| 端對端 `@font-face`：同源延遲字型阻擋 `window.onload`、`Sec-Fetch-Dest: font`／`Sec-Fetch-Mode: cors`、跨源缺 `Access-Control-Allow-Origin` 拒絕並回退下一個候選、未使用與不符 `unicode-range` 規則不送出請求、`data:` URL 統一解碼與 `Window` `<canvas>` 2D `measureText()` | `cargo test -p shell --test it web_fonts` |
 
 ## 做過的檢查
 
@@ -68,4 +72,23 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 警告，30.53s）。
   - `cargo test --workspace --no-fail-fast`：65 suites，**6877 passed, 0 failed, 2 ignored**（7m07s）。
   - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過。
+  - 所有變更與新增檔案行尾檢查：`CRLF: []`。
+
+### 第 3 階段（2026-12-10，macOS Apple Silicon）
+
+- **已確認決定**：`3-1A`（在 `text::SelectedFont`、`layout::RunFont`［沿用 `embolden` 後既有 padding］與 `layout::SvgTextRun` 新增 `is_loading_fallback: bool`，僅於 DOM 與 SVG paint 略過 `PaintOp::DrawGlyphs` 並保留 `text-decoration`，`<canvas>` 2D 維持立即繪製 fallback）、`3-2A`（在 `crates/renderer/src/font_decoder.rs` 新增每 renderer 獨立惰性單一背景執行緒 `FontDecoder`，與 `StylePool`、`CanvasEncoder` 隔離）、`3-3B`（新增 `FONT_UNIQUE_NAME_MAX_BYTES = 256` 的 `GetFontUniqueName` IPC，Browser 端 `SystemFontManager` 首次收到 `local()` 查詢時惰性索引 OpenType `name` ID 4 與 ID 6［含 TTC］並回傳 `(file, index)`，沿用 `GetFontFiles`）、`3-4A`（`data:` URL 走統一 `net` 抓取與 `FontDecoder` 解碼管線）、`3-5A`（採 Blink 100 ms／3000 ms 雙門檻 `font-display` 時序，`auto` 比照 `block`；進入 `Failure` 期立即解除 `load` 阻擋並停止後續候選遞進，晚到解碼結果仍留在快取但不替換已逾時文件）。
+- **實作重點與實測修正**：
+  - `crates/protocol/src/{network,devtools_network,font,renderer}.rs`、`crates/net/src/{sec_fetch,url_loader}.rs`、`crates/browser/src/{font_data_service,render_process_host,web_contents}.rs`：新增 `RequestDestination::Font`（`Sec-Fetch-Dest: font`、`Accept: */*`、DevTools `"Font"`）與 `GetFontUniqueName`／`FontUniqueName` IPC 及 IO thread 長度邊界驗證。
+  - `crates/css/src/css_url_data.rs`、`crates/style/src/lib.rs`：開放 `referrer()`／`referrer_policy()`／`computed()` 為 `pub`，並新增依 `(mapped_layer, index_pos, decl_pos)` 升冪排序的 `StyleEngine::document_font_faces()`。
+  - `crates/text/src/{document_fonts,font_service,fonts,lib}.rs`、`crates/text/src/shape/{cache,mod}.rs`：新增不可變 `DocumentFontSet`（由 `WebFontStore` 內的實例 `SequenceNumber<u64>` 供給 `NonZeroU64` 識別碼，經 `sanity.py boundary` 移除原 process 全域 `static` 計數器）、CSS Fonts 4 §5.2 匹配、`FontContext::with_document_fonts()` RAII 守衛、`pending_web_fonts`、`lookup_local_font()`、`ServedFonts::unique_name()` 快取與長度防線、`doc_fonts_id` 快取鍵隔離（不遞增 `generation`），以及 `saw_unloaded` 時略過 `ShapeCache::insert()`。單元測試同時抓出並修正 `positive_oblique_distance()` 中 `target >= 11deg` 時 `0 < max < 11deg` 誤排在 `italic` 之後的規範偏差。
+  - `crates/layout/src/{text,canvas_text,fragment,svg_text}.rs`、`crates/paint/src/{lib,svg}.rs`、`crates/dom_api/src/{layout,lifecycle}.rs`：`ResolvedFonts` 納入 `doc_fonts_id`、傳遞 `is_loading_fallback` 並於 DOM／SVG paint 略過 `PaintOp::DrawGlyphs`、canvas space probe 保留／還原 `pending_web_fonts`，以及於 `check_completed()` 在 `LoadCheck::WaitsForImages` 併入 `has_pending_web_fonts()`。
+  - `crates/renderer/src/{lib,font_data,font_decoder,web_fonts,task_queue,frame_view,render_thread}.rs`、`crates/renderer/src/render_thread/documents.rs`：新增 `BrowserFontDataService::unique_name()`、`FontDecoder` 惰性執行緒、`WebFonts`／`WebFontStore`（同 `(url, origin)` 去重、跨源與 opaque `NodeId` 隔離、匿名 CORS `RequestMode::Cors` + `CredentialsMode::SameOrigin`、revoked `blob:` 檢查、HTTP 2xx／非 `Opaque`／32 MiB 上限檢查、`font-display` 延遲計時器與文件卸載／local root 銷毀時清理孤兒請求與快取）、`FrameView` 單文件失效與最多 8 輪同步字型解決迴圈（含 DOM／SVG 與 `Window` `<canvas>` 2D）。
+  - 更新 `crates/text/README.md` 與 `docs/architecture.md`（補充 `document_fonts`、`unique_name()`、`FontDecoder` 惰性執行緒與 `GetFontUniqueName` IPC）。
+- **Mutation test**（`rfcs/0186-web-fonts/mutants-3.toml`，26 項）：首輪 **25 caught、0 missed、1 build failed**（1m26s；`build failed` 為 `web_fonts: reset display timer when advancing fallback candidate` 替換片段 pattern 未窮舉）。未更動正式程式碼，修正該項替換片段後以 `--only` 補跑 **1/1 攔截**（10s；合計 **26/26 攔截**），已確認原檔還原且 `target/mutate/` 為空。後續僅修正 clippy 純風格／溢位表記提示（`type LocalUniqueCache`、`shape_text` 改接 `Attributes`、移除多餘 `usize::from()`、測試計數器加 `#[expect]`，以及 `saturating_add(1)`／`checked_add(offset)`），未更動任何條件或邏輯分支。
+- **註記**：動態 `@font-face`／CSSOM 規則異動測試、`about:demo` `#web-fonts-demo`、情境測試、WPT／reftest 納管、`docs/limitations.md` 更新與 `mutants-*.toml` 清理留待第 4 階段。
+- **完整檢查**：
+  - `cargo fmt --check`：通過。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通過（0 警告，6.06s）。
+  - `cargo test --workspace --no-fail-fast`：65 suites，**6891 passed, 1 failed, 2 ignored**（6m10s；本階段改動到的全部 crate 均 0 失敗，含 `text` unit `document_fonts` 7/7、`renderer` unit `web_fonts` 7/7、`browser` unit font IPC 驗證、`shell --test it` `web_fonts::web_fonts_load_cors_lazy_data_and_canvas` 通過）。唯一失敗為未改動之 `crates/ipc` 整合測試 `inherited_pipe::children_started_at_once_each_have_their_own_ends_alone`（`crates/ipc/tests/it/inherited_pipe.rs:226:39`，`Os { code: 32, kind: BrokenPipe }`）。
+  - `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過（599 docs）。
   - 所有變更與新增檔案行尾檢查：`CRLF: []`。

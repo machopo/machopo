@@ -16,6 +16,7 @@ pub enum RequestDestination {
     Iframe,
     Style,
     Image,
+    Font,
     Script,
     /// A dedicated worker's script (Fetch's `worker`).
     Worker,

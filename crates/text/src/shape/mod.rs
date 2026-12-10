@@ -941,7 +941,8 @@ impl ShapeContext {
 
         // Looked up before the text is analyzed: a text shaped before has its
         // analysis with it, and most texts were shaped before.
-        let key = CacheKey::new(input, char_line_breaks, self.cache.hasher());
+        let doc_fonts_id = fonts.document_fonts_id();
+        let key = CacheKey::new(input, char_line_breaks, doc_fonts_id, self.cache.hasher());
 
         if let Some(result) = self.cache.get(&key) {
             self.cache.reused = self.cache.reused.saturating_add(1);
@@ -954,10 +955,14 @@ impl ShapeContext {
                     input.analysis,
                     char_line_breaks,
                 );
-                let font_styles = self.cache.font_styles(input.styles, &mut self.words);
+                let font_styles =
+                    self.cache
+                        .font_styles(input.styles, doc_fonts_id, &mut self.words);
                 let was_words = self.words.enabled;
+                let pending_len = fonts.pending_web_fonts.len();
                 self.words.enabled = false;
-                let fresh = self.shape_uncached(fonts, input, analysis, &font_styles, false);
+                let (fresh, _) = self.shape_uncached(fonts, input, analysis, &font_styles, false);
+                fonts.pending_web_fonts.truncate(pending_len);
                 self.words.enabled = was_words;
                 debug_assert!(
                     cache::same_shaping(&fresh, &result),
@@ -971,20 +976,26 @@ impl ShapeContext {
         let analysis =
             self.analyzer
                 .analyze_with_char_rules(input.text, input.analysis, char_line_breaks);
-        let font_styles = self.cache.font_styles(input.styles, &mut self.words);
+        let font_styles = self
+            .cache
+            .font_styles(input.styles, doc_fonts_id, &mut self.words);
 
         #[cfg(debug_assertions)]
         let words_before = (self.words.reused, self.words.shaped, self.words.joined);
 
         #[cfg(debug_assertions)]
         let analyzed = analysis.clone();
-        let shaped = Arc::new(self.shape_uncached(fonts, input, analysis, &font_styles, true));
+        let (shaped, saw_unloaded) =
+            self.shape_uncached(fonts, input, analysis, &font_styles, true);
+        let shaped = Arc::new(shaped);
 
         #[cfg(debug_assertions)]
         if (self.words.reused, self.words.shaped, self.words.joined) != words_before {
             let was_words = self.words.enabled;
+            let pending_len = fonts.pending_web_fonts.len();
             self.words.enabled = false;
-            let whole = self.shape_uncached(fonts, input, analyzed, &font_styles, false);
+            let (whole, _) = self.shape_uncached(fonts, input, analyzed, &font_styles, false);
+            fonts.pending_web_fonts.truncate(pending_len);
             self.words.enabled = was_words;
             debug_assert!(
                 cache::same_shaping(&whole, &shaped),
@@ -993,7 +1004,11 @@ impl ShapeContext {
             );
         }
 
-        self.cache.insert(key, Arc::clone(&shaped));
+        // Skip caching when an `Unloaded` author face was touched so repeated
+        // shaping under the same snapshot still reports the pending face ID.
+        if !saw_unloaded {
+            self.cache.insert(key, Arc::clone(&shaped));
+        }
         shaped
     }
 
@@ -1004,7 +1019,7 @@ impl ShapeContext {
         analysis: TextAnalysis,
         font_styles: &[u32],
         record_selector_stats: bool,
-    ) -> ShapedText {
+    ) -> (ShapedText, bool) {
         let segments = itemize(input, &analysis);
 
         // Most characters are a cluster of one glyph: room for that many up
@@ -1041,9 +1056,10 @@ impl ShapeContext {
             self.fallback_font_queries = self.fallback_font_queries.saturating_add(queries);
         }
 
+        let saw_unloaded = selector.saw_unloaded();
         #[cfg(debug_assertions)]
         shaped.debug_check(input.text.len());
-        shaped
+        (shaped, saw_unloaded)
     }
 
     #[expect(clippy::too_many_arguments, reason = "segment shaping inputs")]

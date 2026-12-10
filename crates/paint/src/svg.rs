@@ -223,7 +223,7 @@ impl Painter<'_> {
         let state = self.pre.svg_states[&(node as *const SvgNode)];
         for run in &text.runs {
             let style = &run.style;
-            if !style.is_visible() || run.glyphs.is_empty() {
+            if !style.is_visible() || run.glyphs.is_empty() || run.is_loading_fallback {
                 continue;
             }
             let svg = &style.svg;

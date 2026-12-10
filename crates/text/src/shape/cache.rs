@@ -57,6 +57,7 @@ pub(crate) struct ShapeCache {
 /// `style`).
 #[derive(PartialEq, Eq, Hash)]
 struct FontStyleKey {
+    doc_fonts_id: u64,
     families: Vec<FamilyId>,
     width: u32,
     weight: u32,
@@ -141,6 +142,7 @@ impl RunStyle {
 }
 
 struct Entry {
+    doc_fonts_id: u64,
     text: Box<str>,
     /// How many characters `text` has.
     chars: usize,
@@ -158,6 +160,7 @@ struct Entry {
 /// `char_line_breaks`). Borrowed from the input, so that looking a text up
 /// copies no style.
 pub(crate) struct CacheKey<'a> {
+    doc_fonts_id: u64,
     text: &'a str,
     scale: u32,
     styles: &'a [ShapeStyle<'a>],
@@ -177,6 +180,7 @@ impl<'a> CacheKey<'a> {
     pub(crate) fn new(
         input: &ShapeInput<'a>,
         char_line_breaks: &'a [LineBreakRule],
+        doc_fonts_id: u64,
         hasher: &impl BuildHasher,
     ) -> Self {
         let chars = input.text.chars().count();
@@ -207,6 +211,7 @@ impl<'a> CacheKey<'a> {
 
         let scale_bits = input.scale.to_bits();
         let mut state = hasher.build_hasher();
+        doc_fonts_id.hash(&mut state);
         input.text.hash(&mut state);
         scale_bits.hash(&mut state);
         input.out_of_flow_boxes.hash(&mut state);
@@ -223,6 +228,7 @@ impl<'a> CacheKey<'a> {
         }
 
         Self {
+            doc_fonts_id,
             text: input.text,
             scale: scale_bits,
             styles: input.styles,
@@ -239,7 +245,8 @@ impl<'a> CacheKey<'a> {
 
 impl Entry {
     fn matches(&self, key: &CacheKey<'_>) -> bool {
-        &*self.text == key.text
+        self.doc_fonts_id == key.doc_fonts_id
+            && &*self.text == key.text
             && self.scale == key.scale
             && self.out_of_flow_boxes == key.out_of_flow_boxes
             && self.analysis == key.analysis
@@ -259,7 +266,12 @@ impl Entry {
 impl ShapeCache {
     /// Assigns stable IDs for the font-selection properties of each style,
     /// resetting IDs together with `words` if the cap is exceeded.
-    pub(crate) fn font_styles(&mut self, styles: &[ShapeStyle<'_>], words: &mut Words) -> Vec<u32> {
+    pub(crate) fn font_styles(
+        &mut self,
+        styles: &[ShapeStyle<'_>],
+        doc_fonts_id: u64,
+        words: &mut Words,
+    ) -> Vec<u32> {
         if self.font_styles.len().saturating_add(styles.len()) > FONT_STYLES {
             self.font_styles.clear();
             words.clear();
@@ -268,6 +280,7 @@ impl ShapeCache {
             .iter()
             .map(|style| {
                 let key = FontStyleKey {
+                    doc_fonts_id,
                     families: style.families.to_vec(),
                     width: style.font_width.ratio().to_bits(),
                     weight: style.font_weight.value().to_bits(),
@@ -326,6 +339,7 @@ impl ShapeCache {
 
     pub(crate) fn insert(&mut self, key: CacheKey<'_>, shaped: Arc<ShapedText>) {
         let entry = Entry {
+            doc_fonts_id: key.doc_fonts_id,
             text: key.text.into(),
             chars: key.chars,
             scale: key.scale,
@@ -359,6 +373,7 @@ pub(crate) fn same_shaping(a: &ShapedText, b: &ShapedText) -> bool {
             let (ba, bb) = (fa.blob.data(), fb.blob.data());
             fa.index == fb.index
                 && fa.synthesis == fb.synthesis
+                && fa.is_loading_fallback == fb.is_loading_fallback
                 && (std::ptr::eq(ba, bb) || ba == bb)
         })
 }
@@ -478,12 +493,12 @@ mod tests {
             .map(|_| Arc::new(ShapedText::default()))
             .collect();
         for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate() {
-            let key = CacheKey::new(input, rules, &OneHash);
+            let key = CacheKey::new(input, rules, 0, &OneHash);
             assert!(cache.get(&key).is_none(), "input {index}");
             cache.insert(key, Arc::clone(shaped));
         }
         for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate() {
-            let key = CacheKey::new(input, rules, &OneHash);
+            let key = CacheKey::new(input, rules, 0, &OneHash);
             let found = cache.get(&key).expect("it was put in");
             assert!(Arc::ptr_eq(&found, shaped), "input {index}");
         }
@@ -493,11 +508,11 @@ mod tests {
         for letter in ['x', 'y'] {
             let text = half(letter);
             let input = ShapeInput::single(&text, &style, AnalysisOptions::default());
-            let key = CacheKey::new(&input, &[], &OneHash);
+            let key = CacheKey::new(&input, &[], 0, &OneHash);
             cache.insert(key, Arc::new(ShapedText::default()));
         }
         for (index, ((input, rules), shaped)) in inputs.iter().zip(&shaped).enumerate().rev() {
-            let key = CacheKey::new(input, rules, &OneHash);
+            let key = CacheKey::new(input, rules, 0, &OneHash);
             let found = cache.get(&key).expect("it was put in");
             assert!(Arc::ptr_eq(&found, shaped), "input {index}, from before");
         }
@@ -508,7 +523,7 @@ mod tests {
         let style = ShapeStyle::new(&[], 20.0);
         let input = ShapeInput::single(text, &style, AnalysisOptions::default());
         let hasher = cache.hasher();
-        let key = CacheKey::new(&input, &[], hasher);
+        let key = CacheKey::new(&input, &[], 0, hasher);
         cache.get(&key).is_some()
     }
 
@@ -516,7 +531,7 @@ mod tests {
         let style = ShapeStyle::new(&[], 20.0);
         let input = ShapeInput::single(text, &style, AnalysisOptions::default());
         let hasher = cache.hasher();
-        let key = CacheKey::new(&input, &[], hasher);
+        let key = CacheKey::new(&input, &[], 0, hasher);
         cache.insert(key, Arc::new(ShapedText::default()));
     }
 

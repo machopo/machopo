@@ -1012,6 +1012,13 @@ pub enum RendererMsg {
         request_id: u64,
         files: Vec<Option<ipc::file::ReadOnlyFile>>,
     },
+    /// The answer to `RendererHostMsg::GetFontUniqueName`: `(file, index)` of
+    /// the matched system face, or none if no indexed face matched. Not a task,
+    /// as `Cookies`.
+    FontUniqueName {
+        request_id: u64,
+        face: Option<(u32, u32)>,
+    },
     /// A change to the `localStorage` area `area`, which this renderer
     /// opened (`StorageAreaObserver::KeyChanged`, `KeyDeleted`,
     /// `AllDeleted`), in the order the browser made them: the value before
@@ -2019,6 +2026,14 @@ pub enum RendererHostMsg {
     /// could give it), or more files, is a bad message.
     GetFontFiles {
         files: Vec<u32>,
+        request_id: u64,
+    },
+    /// Looks up a single system font face by OpenType full font name (ID 4) or
+    /// PostScript name (ID 6), case-insensitively, for `@font-face` `local()`.
+    /// Rejected as a bad message when empty or exceeding
+    /// `font::FONT_UNIQUE_NAME_MAX_BYTES`. Answered with `FontUniqueName`.
+    GetFontUniqueName {
+        name: String,
         request_id: u64,
     },
     /// A change to the area `area` (`LocalStorageOpened`'s), which this

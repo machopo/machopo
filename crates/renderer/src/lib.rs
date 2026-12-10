@@ -39,6 +39,7 @@ mod clock;
 mod compositing;
 mod document;
 mod font_data;
+mod font_decoder;
 mod frame_view;
 mod frame_widget;
 mod idleness_detector;
@@ -55,6 +56,7 @@ mod svg_image;
 mod task_queue;
 #[cfg(test)]
 mod testing;
+mod web_fonts;
 mod worker_thread;
 
 pub use child_process::{ChildExit, ChildInit, run_child_process};

@@ -52,12 +52,16 @@ pub fn check_completed<'gc>(
     {
         return LoadCheck::Waits;
     }
-    if let Some(layout) = layout {
+    let pending_fonts = if let Some(layout) = layout {
         layout.update_style_and_layout(cx);
-    }
-    // Its images that delay it (not a lazy one's, as in Chrome), and the
-    // backgrounds' (Chrome's too).
-    if cx.background_images_loading() || cx.load_event_delayed(document) {
+        layout.has_pending_web_fonts(cx.node_id(document))
+    } else {
+        false
+    };
+    // Its images that delay it (not a lazy one's, as in Chrome), the
+    // backgrounds' (Chrome's too), and triggered `@font-face` loads still
+    // inside their active display period.
+    if cx.background_images_loading() || cx.load_event_delayed(document) || pending_fonts {
         return LoadCheck::WaitsForImages;
     }
     // HTML's "the end": complete and the window's `load` are a task of the

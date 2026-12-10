@@ -48,6 +48,15 @@ pub(crate) enum MainThreadTask {
     },
     /// A streaming remote `Blob` `ipc::data_pipe` became readable or closed.
     BlobPipeReadable { read_id: u64 },
+    /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
+    /// `id` (`None` when decoding or validation rejected the payload).
+    FontDecoded { id: u64, bytes: Option<Vec<u8>> },
+    /// Delayed `font-display` short/long timeout transition for one face.
+    FontDisplayTimeout {
+        document: dom::NodeId,
+        face_id: u64,
+        limit: crate::web_fonts::LoadLimitState,
+    },
     /// The DOM's `fetch()` numbered `fetch` went nowhere (a revoked blob
     /// URL's): its network error, in a task of its own, as a response's.
     FetchFailed {
@@ -708,6 +717,31 @@ impl MainThreadScheduler {
         );
     }
 
+    pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
+        let _ = self.post(
+            TaskQueue::Browser,
+            MainThreadTask::FontDecoded { id, bytes },
+            false,
+        );
+    }
+
+    pub(crate) fn post_font_display_timeout(
+        &self,
+        document: dom::NodeId,
+        face_id: u64,
+        limit: crate::web_fonts::LoadLimitState,
+        at: Instant,
+    ) {
+        self.post_at(
+            TaskQueue::Dom,
+            MainThreadTask::FontDisplayTimeout {
+                document,
+                face_id,
+                limit,
+            },
+            at,
+        );
+    }
     /// The network error of the DOM's `fetch()` numbered `fetch`, which
     /// went nowhere: after the browser's messages posted before, as its
     /// response would have been.
@@ -1084,6 +1118,7 @@ impl RendererSender {
         | RendererMsg::FontFamily { request_id, .. }
         | RendererMsg::FontFallback { request_id, .. }
         | RendererMsg::FontFiles { request_id, .. }
+        | RendererMsg::FontUniqueName { request_id, .. }
         | RendererMsg::NewWindowCreated { request_id, .. }
         | RendererMsg::SyncResourceResponse { request_id, .. } = msg
         {
@@ -1254,6 +1289,10 @@ mod tests {
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
             MainThreadTask::BlobPipeReadable { read_id } => format!("blob pipe {read_id}"),
+            MainThreadTask::FontDecoded { id, .. } => format!("font decoded {id}"),
+            MainThreadTask::FontDisplayTimeout { face_id, .. } => {
+                format!("font display timeout {face_id}")
+            }
             MainThreadTask::FetchFailed { fetch, .. } => format!("fetch failed {fetch}"),
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),

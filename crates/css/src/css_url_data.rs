@@ -104,12 +104,12 @@ impl CssUrlData {
     }
 
     /// Who it is fetched for, if it was resolved.
-    pub(crate) fn referrer(&self) -> Option<&Arc<str>> {
+    pub fn referrer(&self) -> Option<&Arc<str>> {
         self.inner.referrer.as_ref()
     }
 
     /// Referrer policy from the resolving `UrlContext` (`Default` = inherit).
-    pub(crate) fn referrer_policy(&self) -> ReferrerPolicy {
+    pub fn referrer_policy(&self) -> ReferrerPolicy {
         self.inner.referrer_policy
     }
 
@@ -120,7 +120,7 @@ impl CssUrlData {
     /// What it computes to: the URL it resolved to; as written if it was
     /// parsed with no base URL or doesn't resolve, which the renderer then
     /// fails to load.
-    pub(crate) fn computed(&self) -> Arc<str> {
+    pub fn computed(&self) -> Arc<str> {
         self.inner
             .absolute
             .as_ref()

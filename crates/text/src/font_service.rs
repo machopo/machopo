@@ -12,6 +12,8 @@ use fontique::{
     Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfoOverride, FontStyle,
     FontWeight, FontWidth, GenericFamily, Script, SourceCache, SourceKind,
 };
+use read_fonts::types::NameId;
+use read_fonts::{FileRef, FontRef, TableProvider};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::font_families::FamilyLookup;
@@ -64,6 +66,9 @@ pub const FONT_FILES_PER_CALL: usize = 16;
 /// the browser opened).
 pub type FontFileBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
+/// Maximum UTF-8 byte length accepted by [`FontDataService::unique_name`].
+pub const FONT_UNIQUE_NAME_MAX_BYTES: usize = 256;
+
 /// How a renderer asks the browser of the system's fonts (Chromium's
 /// `font_data_service::mojom::FontDataService`): each call waits for its
 /// answer. Asked only for numbers [`FontNames`] or an earlier answer gave.
@@ -76,6 +81,12 @@ pub trait FontDataService {
     /// The bytes of each of `files` (at most [`FONT_FILES_PER_CALL`]), in
     /// order: none for one that couldn't be opened.
     fn files(&mut self, files: &[u32]) -> Vec<Option<FontFileBytes>>;
+    /// The `(file, index)` of a single system font face whose OpenType full
+    /// font name (name ID 4) or PostScript name (name ID 6) matches `name`,
+    /// case-insensitively.
+    fn unique_name(&mut self, _name: &str) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// The system's fonts as the browser answers of them (what Chromium's
@@ -92,6 +103,9 @@ pub struct SystemFontManager {
     /// Each file a face was answered with, by its number.
     files: Vec<PathBuf>,
     file_numbers: FxHashMap<PathBuf, u32>,
+    /// Case-folded OpenType full (ID 4) and PostScript (ID 6) names mapped to
+    /// `(path, face_index)`, populated lazily on the first `unique_name` call.
+    unique_names: Option<FxHashMap<String, (PathBuf, u32)>>,
 }
 
 impl SystemFontManager {
@@ -157,6 +171,7 @@ impl SystemFontManager {
             names,
             files: Vec::new(),
             file_numbers: FxHashMap::default(),
+            unique_names: None,
         }
     }
 
@@ -230,6 +245,45 @@ impl SystemFontManager {
             .get(usize::try_from(file).ok()?)
             .map(PathBuf::as_path)
     }
+
+    /// Looks up a single indexed system face by case-folded OpenType full font
+    /// name (ID 4) or PostScript name (ID 6), assigning its file number if
+    /// found so the caller can fetch bytes through `file()`.
+    pub fn unique_name(&mut self, name: &str) -> Option<(u32, u32)> {
+        if name.is_empty() || name.len() > FONT_UNIQUE_NAME_MAX_BYTES {
+            return None;
+        }
+        if self.unique_names.is_none() {
+            let mut index = FxHashMap::default();
+            let mut seen_paths = FxHashSet::default();
+            for &family_id in &self.families {
+                let Some(info) = self.collection.family(family_id) else {
+                    continue;
+                };
+                for font in info.fonts() {
+                    let SourceKind::Path(path) = font.source().kind() else {
+                        continue;
+                    };
+                    if !seen_paths.insert(path.to_path_buf()) {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(path.as_ref()) else {
+                        continue;
+                    };
+                    for (folded, face_index) in extract_unique_font_names(&bytes) {
+                        index
+                            .entry(folded)
+                            .or_insert_with(|| (path.to_path_buf(), face_index));
+                    }
+                }
+            }
+            self.unique_names = Some(index);
+        }
+        let key = fold(name);
+        let (path, face_index) = self.unique_names.as_ref()?.get(&key)?.clone();
+        let file = self.file_number(&path)?;
+        Some((file, face_index))
+    }
 }
 
 /// A renderer's side (Chromium's `font_data_service::FontManager`): what
@@ -252,6 +306,8 @@ pub struct ServedFonts {
     collections: FxHashMap<u32, Vec<(FamilyId, Vec<u32>)>>,
     /// The scripts whose fallback has been set.
     scripts: FxHashSet<[u8; 4]>,
+    /// Cached `local()` lookups by case-folded full or PostScript name.
+    unique_cache: FxHashMap<String, Option<(Blob<u8>, u32)>>,
 }
 
 /// Latin, which text of no script of its own is shaped as.
@@ -277,6 +333,7 @@ impl ServedFonts {
             files: FxHashMap::default(),
             collections: FxHashMap::default(),
             scripts: FxHashSet::default(),
+            unique_cache: FxHashMap::default(),
         }
     }
 
@@ -289,6 +346,36 @@ impl ServedFonts {
             self.generics_set.len(),
             self.scripts.len(),
         )
+    }
+
+    /// Resolves a `@font-face` `local()` face through `FontDataService`,
+    /// caching misses and reusing previously fetched font file blobs.
+    pub(crate) fn unique_name(&mut self, name: &str) -> Option<(Blob<u8>, u32)> {
+        if name.is_empty() || name.len() > FONT_UNIQUE_NAME_MAX_BYTES {
+            return None;
+        }
+        let key = fold(name);
+        if let Some(cached) = self.unique_cache.get(&key) {
+            return cached.clone();
+        }
+        let resolved = self.service.unique_name(name).and_then(|(file, index)| {
+            let blob = if let Some(existing) = self.files.get(&file) {
+                existing.clone()?
+            } else {
+                let fetched = self
+                    .service
+                    .files(&[file])
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .map(Blob::new);
+                self.files.insert(file, fetched.clone());
+                fetched?
+            };
+            font_has_usable_em(blob.as_ref(), index).then_some((blob, index))
+        });
+        self.unique_cache.insert(key, resolved.clone());
+        resolved
     }
 
     fn family(&mut self, collection: &mut Collection, family: u32) -> Option<FamilyId> {
@@ -479,8 +566,47 @@ impl FamilyLookup for Served<'_> {
     }
 }
 
-fn fold(name: &str) -> String {
+pub(crate) fn fold(name: &str) -> String {
     name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Extracts case-folded OpenType full font names (ID 4) and PostScript names
+/// (ID 6) paired with their face index from a single SFNT or font collection.
+pub(crate) fn extract_unique_font_names(bytes: &[u8]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut collect_face = |font: &FontRef<'_>, face_index: u32| {
+        let Ok(name_table) = font.name() else {
+            return;
+        };
+        let strings = name_table.string_data();
+        for record in name_table.name_record() {
+            if !matches!(
+                record.name_id(),
+                NameId::FULL_NAME | NameId::POSTSCRIPT_NAME
+            ) {
+                continue;
+            }
+            let Ok(text) = record.string(strings) else {
+                continue;
+            };
+            let decoded: String = text.chars().collect();
+            if !decoded.is_empty() {
+                out.push((fold(&decoded), face_index));
+            }
+        }
+    };
+    match FileRef::new(bytes) {
+        Ok(FileRef::Font(font)) => collect_face(&font, 0),
+        Ok(FileRef::Collection(collection)) => {
+            for (idx, face) in collection.iter().enumerate() {
+                if let (Ok(font), Ok(face_index)) = (face, u32::try_from(idx)) {
+                    collect_face(&font, face_index);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    out
 }
 
 fn is_font_collection(bytes: &[u8]) -> bool {

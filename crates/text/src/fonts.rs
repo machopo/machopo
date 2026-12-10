@@ -6,18 +6,22 @@ use std::sync::Arc;
 use fontique::{
     Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfo,
     FontInfoOverride, GenericFamily as FontiqueGenericFamily, Query, QueryFamily, QueryFont,
-    QueryStatus, Script, SourceCache, Synthesis,
+    QueryStatus, Script, SourceCache, SourceKind, Synthesis,
 };
 use icu_properties::CodePointSetData;
 use icu_properties::props::DefaultIgnorableCodePoint;
 use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use skrifa::MetadataProvider;
 use smallvec::SmallVec;
 
+use crate::document_fonts::{AuthorClusterMatch, DocumentFontSet};
 use crate::font_families::{FontFallbackMap, FontFamily};
-use crate::font_service::{FontDataService, FontNames, ServedFonts};
+use crate::font_service::{
+    FONT_UNIQUE_NAME_MAX_BYTES, FontDataService, FontNames, ServedFonts, extract_unique_font_names,
+    fold,
+};
 
 /// Built-in test fonts, shared across tests that need deterministic layout.
 pub static AHEM: &[u8] = include_bytes!("../../../resources/test_fonts/Ahem.ttf");
@@ -228,6 +232,14 @@ pub struct FontContext {
     pub source_cache: SourceCache,
     families: FontFallbackMap,
     served: Option<ServedFonts>,
+    /// Scoped immutable `@font-face` snapshot for the document currently being
+    /// laid out or measured (`None` when the document has no active web fonts).
+    document_fonts: Option<Arc<DocumentFontSet>>,
+    /// Deduplicated IDs of `Unloaded` author faces matched during shaping.
+    pub(crate) pending_web_fonts: Vec<u64>,
+    /// Lazy OpenType full/PostScript name cache used for `local()` when no
+    /// browser `FontDataService` is attached.
+    local_unique_cache: Option<LocalUniqueCache>,
     /// Incremented whenever fonts or generic mappings change so shaping caches
     /// invalidate automatically.
     generation: u64,
@@ -257,6 +269,10 @@ struct KeptMetrics {
 /// variation coordinates.
 type CoordsKey = (u64, u32, u32, SmallVec<[i16; 4]>);
 
+/// Maps case-folded OpenType full/PostScript names to resident `(blob, index)`
+/// entries when `FontContext` queries local fonts without `FontDataService`.
+type LocalUniqueCache = FxHashMap<String, Option<(Blob<u8>, u32)>>;
+
 impl FontContext {
     /// An empty collection with no system fonts (for tests or manually
     /// registered fonts).
@@ -269,6 +285,9 @@ impl FontContext {
             source_cache: SourceCache::default(),
             families: FontFallbackMap::default(),
             served: None,
+            document_fonts: None,
+            pending_web_fonts: Vec::new(),
+            local_unique_cache: None,
             generation: 0,
             metrics: KeptMetrics::default(),
             glyph_ink: crate::GlyphInk::default(),
@@ -301,6 +320,9 @@ impl FontContext {
             source_cache,
             families: FontFallbackMap::default(),
             served: None,
+            document_fonts: None,
+            pending_web_fonts: Vec::new(),
+            local_unique_cache: None,
             generation: 0,
             metrics: KeptMetrics::default(),
             glyph_ink: crate::GlyphInk::default(),
@@ -341,6 +363,7 @@ impl FontContext {
         let registered = self.collection.register_fonts(blob, info_override);
         if !registered.is_empty() {
             self.families.clear();
+            self.local_unique_cache = None;
             self.bump_generation();
         }
         registered
@@ -387,6 +410,125 @@ impl FontContext {
         }
     }
 
+    /// Identifier of the currently bound [`DocumentFontSet`], or `0` when none
+    /// is bound (or the document has no active `@font-face` rules).
+    pub fn document_fonts_id(&self) -> u64 {
+        self.document_fonts.as_ref().map_or(0, |fonts| fonts.id())
+    }
+
+    /// Replaces the active [`DocumentFontSet`] snapshot, returning the prior one.
+    pub fn set_document_fonts(
+        &mut self,
+        fonts: Option<Arc<DocumentFontSet>>,
+    ) -> Option<Arc<DocumentFontSet>> {
+        std::mem::replace(&mut self.document_fonts, fonts)
+    }
+
+    /// Runs `f` with `fonts` temporarily stacked ahead of the shared system
+    /// font collection, restoring the prior snapshot even if `f` unwinds.
+    pub fn with_document_fonts<R>(
+        &mut self,
+        fonts: Option<Arc<DocumentFontSet>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Guard<'a> {
+            cx: &'a mut FontContext,
+            previous: Option<Arc<DocumentFontSet>>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.cx.document_fonts = self.previous.take();
+            }
+        }
+        let previous = self.set_document_fonts(fonts);
+        let guard = Guard { cx: self, previous };
+        f(guard.cx)
+    }
+
+    /// Drains the IDs of `Unloaded` author faces requested during shaping since
+    /// the previous drain.
+    pub fn take_pending_web_fonts(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_web_fonts)
+    }
+
+    /// Restores previously drained pending author face IDs (used around
+    /// auxiliary space-metric probes that must not enqueue or discard requests).
+    pub fn set_pending_web_fonts(&mut self, ids: Vec<u64>) {
+        self.pending_web_fonts = ids;
+    }
+
+    /// Resolves a `@font-face` `local(name)` candidate against the browser's
+    /// `FontDataService` (when present) or the local `fontique::Collection`,
+    /// matching OpenType full font names (ID 4) and PostScript names (ID 6).
+    pub fn lookup_local_font(&mut self, name: &str) -> Option<(Blob<u8>, u32)> {
+        if name.is_empty() || name.len() > FONT_UNIQUE_NAME_MAX_BYTES {
+            return None;
+        }
+        if let Some(served) = &mut self.served {
+            return served.unique_name(name);
+        }
+        if self.local_unique_cache.is_none() {
+            let mut map = FxHashMap::default();
+            let mut seen_paths = FxHashSet::default();
+            let family_ids: Vec<FamilyId> = self.collection.family_ids().collect();
+            for family_id in family_ids {
+                let Some(info) = self.collection.family(family_id) else {
+                    continue;
+                };
+                for font in info.fonts() {
+                    let blob = match font.source().kind() {
+                        SourceKind::Memory(data) => data.clone(),
+                        SourceKind::Path(path) => {
+                            if !seen_paths.insert(path.to_path_buf()) {
+                                continue;
+                            }
+                            let Ok(bytes) = std::fs::read(path.as_ref()) else {
+                                continue;
+                            };
+                            Blob::new(Arc::new(bytes))
+                        }
+                    };
+                    for (folded, face_index) in extract_unique_font_names(blob.as_ref()) {
+                        if font_has_usable_em(blob.as_ref(), face_index) {
+                            map.entry(folded)
+                                .or_insert_with(|| Some((blob.clone(), face_index)));
+                        }
+                    }
+                }
+            }
+            self.local_unique_cache = Some(map);
+        }
+        self.local_unique_cache
+            .as_ref()?
+            .get(&fold(name))
+            .cloned()
+            .flatten()
+    }
+
+    /// Resolves `families` in CSS declaration order, substituting the bound
+    /// [`DocumentFontSet`]'s synthetic `FamilyId` whenever an author
+    /// `@font-face` family matches a named entry (shadowing any system family
+    /// with the same ASCII case-insensitive name per CSS Fonts 4 § 5.2).
+    pub fn resolve_family_stack(&mut self, families: &[FontFamily]) -> Vec<FamilyId> {
+        let Some(doc_fonts) = self.document_fonts.clone() else {
+            self.resolve_families(families);
+            return self.resolved_families(families).to_vec();
+        };
+        let mut out = Vec::with_capacity(families.len());
+        for family in families {
+            if let FontFamily::Named(name) = family
+                && let Some(author_id) = doc_fonts.family_id(name.as_ref())
+            {
+                out.push(author_id);
+                continue;
+            }
+            let single = std::slice::from_ref(family);
+            self.resolve_families(single);
+            out.extend_from_slice(self.resolved_families(single));
+        }
+        out
+    }
+
     /// Returns previously resolved [`FamilyId`]s for `families`.
     pub fn resolved_families(&self, families: &[FontFamily]) -> &[FamilyId] {
         self.families.ids(families)
@@ -429,6 +571,39 @@ impl FontContext {
         families: &[FamilyId],
         attrs: Attributes,
     ) -> Option<SelectedFont> {
+        if let Some(doc_fonts) = &self.document_fonts
+            && families.iter().any(|&id| doc_fonts.slot_of(id).is_some())
+        {
+            for &id in families {
+                if let Some(slot) = doc_fonts.slot_of(id) {
+                    if let Some(font) = doc_fonts.first_loaded_font(slot, attrs) {
+                        return Some(font);
+                    }
+                    continue;
+                }
+                let mut query = self.collection.query(&mut self.source_cache);
+                query.set_families([QueryFamily::Id(id)]);
+                query.set_attributes(attrs);
+                let mut found = None;
+                query.matches_with(|font| {
+                    if font.family.0 != id {
+                        return QueryStatus::Stop;
+                    }
+                    if font.charmap().is_some()
+                        && font_has_usable_em(font.blob.as_ref(), font.index)
+                    {
+                        found = Some(SelectedFont::from_query(font));
+                        QueryStatus::Stop
+                    } else {
+                        QueryStatus::Continue
+                    }
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+            return None;
+        }
         let mut query = self.collection.query(&mut self.source_cache);
         query.set_families(families.iter().copied().map(QueryFamily::Id));
         query.set_attributes(attrs);
@@ -488,7 +663,11 @@ impl FontContext {
 
     /// Starts a font selector query over this context's collection.
     pub(crate) fn selector(&mut self) -> FontSelector<'_> {
-        FontSelector::new(self.collection.query(&mut self.source_cache))
+        FontSelector::new(
+            self.collection.query(&mut self.source_cache),
+            self.document_fonts.as_deref(),
+            &mut self.pending_web_fonts,
+        )
     }
 }
 
@@ -537,6 +716,10 @@ pub struct SelectedFont {
     pub blob: Blob<u8>,
     pub index: u32,
     pub synthesis: Synthesis,
+    /// True when this fallback face stands in for an author `@font-face` in its
+    /// `font-display` block period: shaping keeps its metrics while DOM and SVG
+    /// painting omit emitting glyphs (Blink's `SimpleFontData::IsLoadingFallback`).
+    pub is_loading_fallback: bool,
 }
 
 impl SelectedFont {
@@ -546,7 +729,13 @@ impl SelectedFont {
             blob: font.blob.clone(),
             index: font.index,
             synthesis: font.synthesis,
+            is_loading_fallback: false,
         }
+    }
+
+    fn with_loading_fallback(mut self, is_loading_fallback: bool) -> Self {
+        self.is_loading_fallback = is_loading_fallback;
+        self
     }
 
     /// Converts into `gfx::FontData` sharing the underlying `Blob` allocation.
@@ -558,20 +747,22 @@ impl SelectedFont {
         }
     }
 
-    /// True if two selections refer to the exact same face and synthesis.
+    /// True if two selections refer to the exact same face, synthesis, and
+    /// FOIT loading-fallback visibility.
     pub fn same_face(&self, other: &Self) -> bool {
         self.blob.id() == other.blob.id()
             && self.index == other.index
             && self.synthesis == other.synthesis
+            && self.is_loading_fallback == other.is_loading_fallback
     }
 }
 
 /// How well a font covers a cluster's characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Coverage {
+pub(crate) struct Coverage {
     /// Complete coverage beats partial coverage, which beats none.
-    complete: bool,
-    covered: u32,
+    pub(crate) complete: bool,
+    pub(crate) covered: u32,
 }
 
 impl Coverage {
@@ -580,21 +771,18 @@ impl Coverage {
         covered: 0,
     };
 
-    fn is_complete(self) -> bool {
+    pub(crate) fn is_complete(self) -> bool {
         self.complete
     }
 }
 
-/// Computes `font`'s glyph coverage for `cluster_text` (a single grapheme
-/// cluster). Handles VS15 (`U+FE0E`) / VS16 (`U+FE0F`) variation selectors
-/// and skips default-ignorable code points unless the cluster contains only
-/// ignorables. A control character but a tab is skipped as they are: no font
-/// draws a line feed, and one that had to be covered would send its cluster
-/// through every fallback font to end with the first.
-fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
-    let Some(charmap) = font.charmap() else {
+/// Computes `(blob, index)` glyph coverage for `cluster_text` (shared by both
+/// system `QueryFont` selection and author `DocumentFontSet` matching).
+pub(crate) fn blob_cluster_coverage(blob: &Blob<u8>, index: u32, cluster_text: &str) -> Coverage {
+    let Ok(font_ref) = FontRef::from_index(blob.as_ref(), index) else {
         return Coverage::NONE;
     };
+    let charmap = font_ref.charmap();
     let ignorables = CodePointSetData::new::<DefaultIgnorableCodePoint>();
     let mut chars = cluster_text.chars().peekable();
     let mut total: u32 = 0;
@@ -609,11 +797,10 @@ fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
         {
             let vs = chars.next().expect("peeked");
             total = total.saturating_add(1);
-            let variant_mapped = FontRef::from_index(font.blob.as_ref(), font.index)
-                .ok()
-                .and_then(|f| f.charmap().map_variant(ch, vs))
+            let variant_mapped = charmap
+                .map_variant(ch, vs)
                 .is_some_and(|v| !matches!(v, skrifa::charmap::MapVariant::UseDefault));
-            let mapped = variant_mapped || charmap.map(ch).is_some_and(|g| g != 0);
+            let mapped = variant_mapped || charmap.map(ch).is_some_and(|g| g.to_u32() != 0);
             if mapped {
                 covered = covered.saturating_add(1);
             }
@@ -621,7 +808,7 @@ fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
         }
         if ignorables.contains(ch) || is_undrawn_control(ch) {
             any_ignorable = true;
-            if charmap.map(ch).is_some_and(|g| g != 0) {
+            if charmap.map(ch).is_some_and(|g| g.to_u32() != 0) {
                 ignorable_covered = ignorable_covered.saturating_add(1);
             }
             continue;
@@ -629,7 +816,7 @@ fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
         // Tab is shaped as space later, so check space for `\t`.
         let lookup = if ch == '\t' { ' ' } else { ch };
         total = total.saturating_add(1);
-        if charmap.map(lookup).is_some_and(|g| g != 0) {
+        if charmap.map(lookup).is_some_and(|g| g.to_u32() != 0) {
             covered = covered.saturating_add(1);
         }
     }
@@ -653,6 +840,10 @@ fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
     }
 }
 
+fn cluster_coverage(font: &QueryFont, cluster_text: &str) -> Coverage {
+    blob_cluster_coverage(&font.blob, font.index, cluster_text)
+}
+
 /// A control character no font is asked to have: any but a tab, which is
 /// shaped as a space.
 pub(crate) fn is_undrawn_control(ch: char) -> bool {
@@ -672,6 +863,10 @@ enum LastResort {
 /// query in debug builds.
 pub(crate) struct FontSelector<'a> {
     query: Query<'a>,
+    document_fonts: Option<&'a DocumentFontSet>,
+    pending_web_fonts: &'a mut Vec<u64>,
+    has_author_family: bool,
+    saw_unloaded: bool,
     families: Vec<FamilyId>,
     is_emoji: bool,
     attrs: Attributes,
@@ -689,7 +884,11 @@ pub(crate) struct FontSelector<'a> {
 }
 
 impl<'a> FontSelector<'a> {
-    pub(crate) fn new(mut query: Query<'a>) -> Self {
+    pub(crate) fn new(
+        mut query: Query<'a>,
+        document_fonts: Option<&'a DocumentFontSet>,
+        pending_web_fonts: &'a mut Vec<u64>,
+    ) -> Self {
         // A new query has no script to fall back for: the one a selector
         // starts with is set as any it is given later is, or a text that
         // starts in it would have none of its fallback fonts.
@@ -697,6 +896,10 @@ impl<'a> FontSelector<'a> {
         query.set_fallbacks(FallbackKey::new(script, None));
         Self {
             query,
+            document_fonts,
+            pending_web_fonts,
+            has_author_family: false,
+            saw_unloaded: false,
             families: Vec::new(),
             is_emoji: false,
             attrs: Attributes::default(),
@@ -724,18 +927,24 @@ impl<'a> FontSelector<'a> {
             self.families.clear();
             self.families.extend_from_slice(families);
             self.is_emoji = is_emoji;
-            if is_emoji {
-                let iter = families
-                    .iter()
-                    .copied()
-                    .map(QueryFamily::Id)
-                    .chain(std::iter::once(QueryFamily::Generic(
-                        FontiqueGenericFamily::Emoji,
-                    )));
-                self.query.set_families(iter);
-            } else {
-                self.query
-                    .set_families(families.iter().copied().map(QueryFamily::Id));
+            self.has_author_family = self
+                .document_fonts
+                .is_some_and(|doc| families.iter().any(|&id| doc.slot_of(id).is_some()));
+            if !self.has_author_family {
+                if is_emoji {
+                    let iter =
+                        families
+                            .iter()
+                            .copied()
+                            .map(QueryFamily::Id)
+                            .chain(std::iter::once(QueryFamily::Generic(
+                                FontiqueGenericFamily::Emoji,
+                            )));
+                    self.query.set_families(iter);
+                } else {
+                    self.query
+                        .set_families(families.iter().copied().map(QueryFamily::Id));
+                }
             }
             self.first_font = None;
         }
@@ -772,13 +981,87 @@ impl<'a> FontSelector<'a> {
     /// known what of the text the font lacks, which is read from what it
     /// shaped. [`FontSelector::select`] is asked for what it lacks.
     pub(crate) fn first_font(&mut self) -> Option<SelectedFont> {
+        // Author stacks honor per-cluster `unicode-range` filtering and lazy
+        // load notifications, so skip single-font speculative shaping.
+        if self.has_author_family {
+            return None;
+        }
         let font = SelectedFont::from_query(self.first_usable()?);
         self.fast_path_hits = self.fast_path_hits.wrapping_add(1);
         Some(font)
     }
 
+    pub(crate) fn saw_unloaded(&self) -> bool {
+        self.saw_unloaded
+    }
+
+    fn select_with_author(&mut self, cluster_text: &str) -> Option<SelectedFont> {
+        let doc_fonts = self.document_fonts?;
+        let mut best: Option<(SelectedFont, Coverage)> = None;
+        let mut saw_blocking = false;
+        self.query.set_attributes(self.attrs);
+        for i in 0..self.families.len() {
+            let id = self.families[i];
+            if let Some(slot) = doc_fonts.slot_of(id) {
+                match doc_fonts.match_cluster(
+                    slot,
+                    self.attrs,
+                    cluster_text,
+                    self.pending_web_fonts,
+                ) {
+                    AuthorClusterMatch::Complete(font) => {
+                        return Some(font.with_loading_fallback(saw_blocking));
+                    }
+                    AuthorClusterMatch::Partial(font, cov) => {
+                        if best.as_ref().is_none_or(|(_, prev)| cov > *prev) {
+                            best = Some((font.with_loading_fallback(saw_blocking), cov));
+                        }
+                    }
+                    AuthorClusterMatch::Pending { block, unloaded } => {
+                        self.saw_unloaded |= unloaded;
+                        saw_blocking |= block;
+                    }
+                    AuthorClusterMatch::None => {}
+                }
+                continue;
+            }
+            self.query.set_families([QueryFamily::Id(id)]);
+            if let Some(font) = best_font_in_explicit(&mut self.query, id, cluster_text) {
+                let cov = cluster_coverage(&font, cluster_text);
+                let selected = SelectedFont::from_query(&font).with_loading_fallback(saw_blocking);
+                if cov.is_complete() {
+                    return Some(selected);
+                }
+                if best.as_ref().is_none_or(|(_, prev)| cov > *prev) {
+                    best = Some((selected, cov));
+                }
+            }
+        }
+        if self.is_emoji {
+            self.query
+                .set_families([QueryFamily::Generic(FontiqueGenericFamily::Emoji)]);
+        } else {
+            self.query
+                .set_families(std::iter::empty::<QueryFamily<'_>>());
+        }
+        if let Some(font) = best_font(&mut self.query, cluster_text) {
+            let cov = cluster_coverage(&font, cluster_text);
+            let selected = SelectedFont::from_query(&font).with_loading_fallback(saw_blocking);
+            if cov.is_complete() || best.as_ref().is_none_or(|(_, prev)| cov > *prev) {
+                return Some(selected);
+            }
+        }
+        best.map(|(font, _)| font).or_else(|| {
+            find_any_usable_font(&mut self.query).map(|f| f.with_loading_fallback(saw_blocking))
+        })
+    }
+
     /// Picks the best font for `cluster_text` under the configured query.
     pub(crate) fn select(&mut self, cluster_text: &str) -> Option<SelectedFont> {
+        if self.has_author_family {
+            self.full_queries = self.full_queries.wrapping_add(1);
+            return self.select_with_author(cluster_text);
+        }
         if self.first_usable().is_none() {
             if matches!(self.last_resort, LastResort::Unresolved) {
                 let fallback = find_any_usable_font(&mut self.query);
@@ -836,6 +1119,39 @@ impl<'a> FontSelector<'a> {
     pub(crate) fn stats(&self) -> (usize, usize) {
         (self.fast_path_hits, self.full_queries)
     }
+}
+
+/// Like [`best_font`], restricted strictly to faces belonging to `family_id`
+/// so script fallback families do not preempt a later `@font-face` entry in the
+/// author's CSS `font-family` stack.
+fn best_font_in_explicit(
+    query: &mut Query<'_>,
+    family_id: FamilyId,
+    cluster_text: &str,
+) -> Option<QueryFont> {
+    let mut selected: Option<QueryFont> = None;
+    let mut best_cov = Coverage::NONE;
+    query.matches_with(|font| {
+        if font.family.0 != family_id {
+            return QueryStatus::Stop;
+        }
+        if font.charmap().is_none() || !font_has_usable_em(font.blob.as_ref(), font.index) {
+            return QueryStatus::Continue;
+        }
+        let cov = cluster_coverage(font, cluster_text);
+        if cov.covered > 0 && cov > best_cov {
+            selected = Some(font.clone());
+            best_cov = cov;
+            if cov.is_complete() {
+                return QueryStatus::Stop;
+            }
+        } else if cov.is_complete() && selected.is_none() {
+            selected = Some(font.clone());
+            return QueryStatus::Stop;
+        }
+        QueryStatus::Continue
+    });
+    selected
 }
 
 /// Returns the first usable font that covers `cluster_text` completely, else

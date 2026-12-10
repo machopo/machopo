@@ -108,23 +108,23 @@
     - `Unloaded`：將該 face 識別碼記進本次排版借用的 pending 需求清單（交回 `renderer` 發起抓檔，不在 `text` 內直接做 I/O），並依當前 `font-display` 階段決定 `Block`（透明佔位）或退回下一個 fallback family。
     - `Loading`：不重複登記，依 `font-display` 階段處理。
     - `Failed`：略過並繼續下一個 face 或 fallback family。
-  - 命中 `local(name)` 候選時，向共用 `FontContext` 查詢對應已存在系統字型（具體比對策略與 sandbox `FontDataService` 互動細節於第 3 階段開工前確認）。
-- **FOIT 透明佔位**：`font-display` 處於 `Block` 期時，仍以 fallback 字型進行 shaping 與行高計算以維持排版度量，並標記該 run 跳過字形繪製（具體旗標掛載於 `GlyphSpan`／`gfx::GlyphRun` 及其對 `paint` 的最小改動於第 3 階段開工前確認）。
+  - 命中 `local(name)` 候選時，透過 `GetFontUniqueName` IPC（長度上限 256 byte）向 Browser 端 `SystemFontManager` 查詢（首次收到 `local()` 時惰性索引系統字型［含 TTC］的 OpenType `name` ID 4 full name 與 ID 6 PostScript name），並沿用既有 `GetFontFiles` 編號取回 bytes（未掛 `FontDataService` 的測試環境直接掃描記憶體內 `collection`，`3-3B`）。
+- **FOIT 透明佔位（`3-1A`）**：在 `text::SelectedFont` 新增 `is_loading_fallback: bool`（納入 shaping 分段與快取鍵），並轉帶至 `layout::RunFont` 與 `layout::SvgTextRun`；`font-display` 處於 `Block` 期時仍以 fallback 字型進行 shaping 與度量計算，DOM 與 SVG 繪製端送出 `PaintOp::DrawGlyphs` 時若為 `true` 則略過（比照 Chrome 保留 `text-decoration`，`SingleLine::glyph_runs()` 維持供 `<canvas>` 2D 立即以 fallback 繪製與量測；不動 `gfx::GlyphRun`、`PaintOp`、`raster`、`compositor` 或 `viz`）。
 
 ### 4. 網路抓取、去重快取與背景解碼（`crates/protocol`、`crates/net`、`crates/renderer`，`4A`）
 
 - **`RequestDestination::Font`**：擴充 `crates/protocol/src/network.rs` 的 `RequestDestination` 列舉，於 `crates/net/src/sec_fetch.rs` 映成 `"font"`，並同步補齊 `crates/net`、`crates/browser` 與 `crates/renderer`（含 DevTools `network_agent.rs` 資源型別顯示）的窮舉 match。
-- **CORS 抓取**：遠端 `url()` 固定以 `RequestMode::Cors` 與 `same-origin` credentials 發出（`data:` URL 走既有 `net` 解碼或 renderer 本地路徑，於第 3 階段定奪；已撤銷的 `blob:` URL 依既有 `blob_urls.is_revoked()` 立即判失敗，不改動 `blob.rs` 內部實作以避開與 `0185` 的衝突）。
+- **CORS 抓取**：所有 `url()`（包含 `http(s):`、`blob:` 與 `data:`，`3-4A`）統一走標準 fetch 管線，以 `RequestMode::Cors` 與 `same-origin` credentials 發出（已撤銷的 `blob:` URL 依既有 `blob_urls.is_revoked()` 立即判失敗，不改動 `blob.rs` 內部實作以避開與 `0185` 的衝突）。
 - **`FontResourceCache`（per-renderer）**：
   - 鍵值為 `(resolved_url, origin_key)`（tuple origin 或 opaque／無網址文件的 `origin_document` `NodeId`，與 `ImageCacheKey` 一致）。
   - 狀態為 `Fetching`、`Decoding`、`Loaded(fontique::Blob<u8>, u32)`、`Failed`；每筆記錄引用它的文件與 face waiter 清單。
   - 文件導覽離開或 `iframe` 移除 discard 時移除該文件登記，引用歸零的項目連同已解碼 `Blob` 一併移除（已在 `Fetching`／`Decoding` 的結果回來若無 waiter 直接丟棄）。
   - 單筆 `src` 候選下載失敗（網路錯誤、非 2xx、CORS 拒絕、超限）或解碼失敗時，該 face 自動推進到下一個 `src` 候選；全部耗盡才標為 `Failed`。
-- **背景解碼執行緒**：在 `crates/renderer` 新增惰性建立的單條背景字型解碼執行緒（首次收到待解碼字型時才啟動，與 `style::StylePool` 隔離且不與 `canvas_encoder.rs` 的 `toBlob()` 阻塞互相等待；第 3 階段開工前亦可再確認是否獨立或共用）。收到解碼結果後經 `MainThreadTask` 回主執行緒：
+- **背景解碼執行緒（`3-2A`）**：在 `crates/renderer/src/font_decoder.rs` 新增獨立的惰性單條背景字型解碼執行緒 `FontDecoder`（首次收到待解碼字型時才啟動，與 `style::StylePool` 及 `canvas_encoder.rs` 的 FIFO 佇列隔離，避免互相阻塞）。收到解碼結果後經 `MainThreadTask` 回主執行緒：
   - 更新 `FontResourceCache` 項目狀態與所有等候中的 face 狀態。
   - 替受影響文件重建 `Arc<DocumentFontSet>`（取得新 `doc_fonts_id`）。
   - 標記受影響文件的文字 layout／paint（與相關 `BoxTree` inline 快取）失效，並排程下一個 frame。
-- **`load` 事件與 `font-display` timer**：已觸發且尚未 settle 的 `@font-face` 請求會延遲該文件的 `load` 事件（未命中的 `unicode-range` 或未被引用的 `@font-face` 不會觸發下載，也不延遲 `load`）；`font-display` 的 block／swap 逾時透過既有 renderer timer 驅動階段切換並在必要時重建 `DocumentFontSet` 與重繪（`auto`、`block`、`swap`、`fallback`、`optional` 的具體毫秒值對齊 Chrome，於第 3 階段確認）。
+- **`load` 事件與 `font-display` timer（`3-5A`）**：已觸發且尚未 settle 的 `@font-face` 請求會延遲該文件的 `load` 事件（未命中的 `unicode-range` 或未被引用的 `@font-face` 不會觸發下載，也不延遲 `load`）；`font-display` 採 Blink 的雙門檻 `100 ms`／`3000 ms`（自觸發抓取起算，`auto` 等同 `block`：`auto`/`block` 3000 ms `Block` → 無限 `Swap`、`swap` 0 ms `Block` → 無限 `Swap`、`fallback` 100 ms `Block` → 至 3000 ms `Swap` → `Failure`、`optional` 100 ms `Block` → `Failure`），透過既有 renderer delayed task 驅動（進入 `Failure` 時立即釋放該文件 `load` 等待，快取端仍正常收尾；支援測試注入縮短逾時）。
 
 ### 5. 動態規則更新與 `Window` `<canvas>` 2D 整合
 
@@ -197,12 +197,16 @@
 9. **`2-1A`（`@font-face` `font-width` 別名）**：`@font-face` 同時接受 `font-stretch` 與 `font-width`（指向同一個 `stretch` 描述子槽位，後寫覆蓋前寫，CSSOM 查詢兩者皆映到同一槽位），序列化鍵名暫維持 `font-stretch` 以與 machopo 既有 `font-stretch` 屬性一致（對齊 Chrome 154 支援與 WPT `css/css-fonts/parsing/font-face-width.html`；日後待通用 CSS `font-width` 屬性一併更名時僅需調整常數）。不選 `2-1B`（忽略 `font-width` 會丟棄新版樣式表寬度範圍）與 `2-1C`（單獨將 `@font-face` 序列化改為 `font-width` 會暫與一般 style 規則不一致）。
 10. **`2-2A`（`CSSFontFaceRule.style` 型別與可寫性）**：在 engine-agnostic `crates/dom_api` 新增 `CSSFontFaceDescriptors : CSSStyleDeclaration`（複用 `dom::CssStyleDeclaration`，零新 `GcObject`，camelCase 描述子宣告為明確 `attribute` 便於日後投影至 WIT，並補 dashed `#[named]` 存取子；暫不加入 `dom_wasm` WIT 匯出清單），掛載於 `CSSFontFaceRule.style`（`[SameObject, PutForwards=cssText]`），支援完整讀寫（`cssText`、`length`、`item`、`parentRule`、`getPropertyValue`、`getPropertyPriority` 恆回空字串、`setProperty` 忽略非空 priority、`removeProperty`）與 `src` 相對 URL 重解析。相容 Chrome 網站寫法（`instanceof CSSStyleDeclaration` 與 `rule.style.src`／`fontFamily` 讀寫）且對齊 CSS Fonts 4／5 規範（Firefox 150+、Safari 26+），不汙染 `CSSStyleProperties`。不選 `2-2B1`（複用 `CSSStyleProperties` 會誤露出 `cssFloat` 且不符 `instanceof`）、`2-2B2`（bare `CSSStyleDeclaration` 缺 `rule.style.src` 等屬性存取）與 `2-2C`（唯讀 stub 不符規範且破壞動態修改與 WPT）。
 11. **`2-3A`（`src` 的 `format()`／`tech()` 過濾時機與支援清單）**：依 CSS Fonts 4 forgiving 逗號清單解析，單一項目語法錯誤僅丟棄該項目；所有語法合法的 `format(<string> | <font-format>)` 與 `tech(<font-tech>#)` 皆保留於 CSSOM（`tech()` 序列化為 ASCII 小寫），延後至載入挑選時以 `is_supported()` 過濾（對齊 Chrome 與 WPT `font-face-src-{format,tech,list}.html`）。`format()` 支援 `woff2`、`woff`、`truetype`、`opentype`、`collection`（ident 與字串皆可），外加舊版 variable font 僅字串別名 `"woff2-variations"`、`"woff-variations"`、`"truetype-variations"`、`"opentype-variations"`（`embedded-opentype`、`svg` 與未知字串略過）。`tech()` 依 machopo 實際能力（`harfrust` 與已啟用 `png` feature 的 `vello_cpu`）支援 `features-opentype`、`features-aat`、`variations`、`color-colrv0`、`color-colrv1`、`color-sbix`、`color-cbdt`（`palettes`、`color-svg`、`features-graphite`、`incremental` 略過）。不選 `2-3B`（過度保守會跳過真實網站的 `format("woff2-variations")` 與可繪製的彩色字型）與 `2-3C`（解析期即移除不支援項會讓語法合法的 WPT 測項讀回空字串）。
+12. **`3-1A`（FOIT `Block` 期透明佔位旗標）**：在 `text::SelectedFont` 新增 `is_loading_fallback: bool`（納入 shaping run 分段與 `ShapeContext`／字詞快取鍵），並轉帶至 `layout::RunFont`（利用 `embolden: bool` 後既有 padding，零結構體增肥）與 `layout::SvgTextRun`；`paint` 端在 DOM 與 SVG 送出 `PaintOp::DrawGlyphs` 時略過 `is_loading_fallback == true` 的區段，比照 Chrome 保留 `text-decoration`，`<canvas>` 2D 經 `SingleLine::glyph_runs()` 維持立即繪製與量測 fallback，不動 `gfx::GlyphRun`、`PaintOp`、`raster`、`compositor` 或 `viz`。不選 `3-1B`（DOM 繪製不走 `gfx::GlyphRun`，徒增欄位雜訊）與 `3-1C`（整段 `TextFragment` 粒度過粗，會把同段系統字一起隱藏）。
+13. **`3-2A`（背景字型解碼執行緒）**：在 `crates/renderer/src/font_decoder.rs` 新增獨立的惰性單條背景執行緒 `FontDecoder`（既有 `FontDataService` 位於 Browser process，不可解碼不可信遠端字型）。與 `style::StylePool` 及 `canvas_encoder.rs` 的單一 FIFO 佇列（含阻塞 `wait_ready()`）隔離，避免 head-of-line blocking，未用 `@font-face` 的頁面零執行緒成本。不選 `3-2B`（併入 `CanvasEncoder` 會讓 `toBlob()`、`createImageBitmap()` 與 `.woff2` 解壓互相阻塞且職責混雜）。
+14. **`3-3B`（`local()` 系統字型查詢）**：新增長度受限（256 byte）的 `GetFontUniqueName` IPC，對齊 Chrome 與 CSS Fonts 4 §4.3——Browser 端 `SystemFontManager` 首次收到 `local()` 時惰性以 `read-fonts` 索引 `collection` 內已列出字型檔（含 TTC 各 face）的 OpenType `name` ID 4（full font name）與 ID 6（PostScript name），回傳 `(file_number, face_index)` 並沿用既有 `GetFontFiles` 編號機制取回 bytes（安全邊界不變）；無 `FontDataService` 的測試環境直接掃描記憶體內 `collection`。不選 `3-3A`（僅查 family 名稱會 miss `Roboto-Bold` 等名稱且可能誤選不同字重）與 `3-3C`（一律 miss 違反 `1A`）。
+15. **`3-4A`（`data:` URL 抓取路徑）**：所有 `url()`（`http(s):`、`blob:`、`data:`）統一走既有 `net` fetch（`crates/net/src/data.rs`）與背景 `FontDecoder` 執行緒，與 machopo 現有 `<img>`、`<link rel="stylesheet">` 慣例一致、零新 `Cargo.toml`/`Cargo.lock` 相依邊，且嚴格維持「所有不可信字型解碼皆在背景執行緒」之單一不變量。不選 `3-4B`（僅為字型另開主執行緒同步特例並增 `renderer` 的 `data-url` 相依邊）與 `3-4C`（仍為非同步卻同時分叉管線並增加相依邊）。
+16. **`3-5A`（`font-display` 逾時毫秒值）**：對齊 Chrome `RemoteFontFaceSource` 的雙門檻 `100 ms`／`3000 ms`（自觸發抓取起算，`auto` 等同 `block`：`auto`/`block` 3000 ms `Block` → 無限 `Swap`、`swap` 立即 `Swap`、`fallback` 100 ms `Block` → 至 3000 ms `Swap` → `Failure`、`optional` 100 ms `Block` → `Failure`），以既有 renderer delayed task 驅動，進入 `Failure` 時立即釋放該文件 `load` 等待並讓快取正常收尾；將轉換邏輯抽成純函式並支援測試注入短逾時。不選 `3-5B`（`auto` 映 `swap` 與 Chrome 桌面預設不符）與 `3-5C`（省略 timer 違反 `1A`）。
 
 ## 待決定
 
 各階段開工前逐段確認以下細部項目（不一次展開）：
 
-- **第 3 階段開工前**：FOIT `Block` 期透明佔位旗標的掛載位置、背景解碼採獨立惰性執行緒或與 `canvas_encoder.rs` 共用、`local()` 透過 `FontDataService` 查詢的方式（family 名稱或補 full/PostScript 名稱）、`data:` URL 走同步或背景路徑、以及 `font-display` 的 block／swap 逾時毫秒值。
 - **第 4 階段開工前**：Shadow tree 內宣告的 `@font-face` 歸屬策略（對齊 Blink 匯入所屬文件或限縮於 `TreeScope`）。
 
 ## 之後的可能

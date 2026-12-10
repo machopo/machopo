@@ -49,6 +49,9 @@ pub struct FontFamilyFaces {
 /// message.
 pub const FONT_FILES_PER_CALL: usize = 16;
 
+/// Maximum UTF-8 byte length accepted for a `GetFontUniqueName` lookup.
+pub const FONT_UNIQUE_NAME_MAX_BYTES: usize = 256;
+
 #[cfg(test)]
 mod tests {
     #[test]

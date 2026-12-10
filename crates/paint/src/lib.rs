@@ -3789,6 +3789,11 @@ impl Painter<'_> {
             .chain([ids.len()]);
         let mut glyphs: SmallVec<[(PaintOp, RectF); 1]> = SmallVec::new();
         for (&(font, start), end) in fonts.iter().zip(ends) {
+            // Omit glyph drawing while an author `@font-face` is in its block
+            // period (FOIT); layout metrics and text decorations stay intact.
+            if font.is_loading_fallback {
+                continue;
+            }
             let of = start..end;
             let op = PaintOp::DrawGlyphs {
                 font: font.font.clone(),

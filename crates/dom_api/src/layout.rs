@@ -75,6 +75,13 @@ pub trait FrameLayout: Any {
     /// tells. Nothing by default.
     fn schedule_frame(&mut self) {}
 
+    /// Whether `document` currently has any remote `@font-face` load whose
+    /// `font-display` period has not entered `failure`, delaying `load`
+    /// completion (Blink's `Document::IsLoadCompleted`). False by default.
+    fn has_pending_web_fonts(&self, _document: NodeId) -> bool {
+        false
+    }
+
     /// What the media queries of `document`'s frame see now (its viewport
     /// and device pixel ratio): none for a child frame given no size yet,
     /// or a document no frame shows. None by default.

@@ -614,6 +614,7 @@ impl ActiveRoot<'_> {
             self.thread.system_colors,
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
+        view.set_web_fonts(self.thread.web_fonts.clone());
         view.set_is_main_frame(self.root.is_main_frame);
         let mut lr = engine.local_root(top).expect("local root");
         match lr
@@ -692,6 +693,7 @@ impl ActiveRoot<'_> {
             self.thread.system_colors,
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
+        view.set_web_fonts(self.thread.web_fonts.clone());
         view.set_is_main_frame(self.root.is_main_frame);
         let Some(mut lr) = engine.local_root(top) else {
             return;
@@ -1826,6 +1828,7 @@ impl ActiveRoot<'_> {
             self.thread.system_colors,
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
+        view.set_web_fonts(self.thread.web_fonts.clone());
         let view = view.into_child(frame, owner_id);
         let top = self.root.render_frames.top();
         next.view
@@ -2276,6 +2279,7 @@ impl ActiveRoot<'_> {
         if let Some(engine) = self.engine.as_mut() {
             dom_api::document_loader::finish_load(engine.as_mut(), &document);
         }
+        self.start_font_fetches();
     }
 
     /// The tab's title, the DOM's document's (Blink's
@@ -4065,6 +4069,285 @@ impl ActiveRoot<'_> {
         }
     }
 
+    /// Invalidates affected frames in this local root after a `@font-face`
+    /// state change and re-evaluates deferred `load` events when a blocking
+    /// face settles or enters its `failure` period.
+    pub(super) fn apply_web_font_update(&mut self, update: &crate::web_fonts::WebFontUpdate) {
+        if update.is_empty() {
+            return;
+        }
+        let mut invalidated = false;
+        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            for &doc_id in &update.affected_documents {
+                invalidated |= frame.view.web_fonts_changed(doc_id);
+            }
+        }
+        if invalidated {
+            self.request_main_frame();
+        }
+        if update.recheck_load {
+            self.finish_loads();
+        }
+    }
+
+    /// Cancels orphaned remote font fetches belonging to this local root.
+    fn cancel_orphan_web_font_fetches(&mut self) {
+        let cancels = self
+            .thread
+            .web_fonts
+            .borrow_mut()
+            .take_orphan_cancels_for(self.root.token);
+        for request_id in cancels {
+            cancel_request(
+                &self.root.to_browser,
+                &self.root.network_agent,
+                &self.thread.request_urls,
+                request_id,
+                true,
+            );
+        }
+    }
+
+    /// Drops `@font-face` runtime state and cache references for documents that
+    /// have disappeared or been discarded, cancelling any fetches owned by this
+    /// local root that no longer have references.
+    pub(super) fn release_gone_web_fonts(&mut self) {
+        let doc_ids = self.thread.web_fonts.borrow().document_ids();
+        if !doc_ids.is_empty() {
+            let gone: Vec<dom::NodeId> = match self.engine.as_mut() {
+                Some(engine) => engine.dom_mut().read(|cx| {
+                    doc_ids
+                        .into_iter()
+                        .filter(|&doc_id| {
+                            cx.node_by_id(doc_id).is_none_or(|doc| cx.is_discarded(doc))
+                        })
+                        .collect()
+                }),
+                None => doc_ids,
+            };
+            if !gone.is_empty() {
+                let mut store = self.thread.web_fonts.borrow_mut();
+                for doc_id in gone {
+                    store.release_document(doc_id);
+                }
+            }
+        }
+        self.cancel_orphan_web_font_fetches();
+    }
+
+    /// Schedules queued `font-display` timers and dispatches queued remote
+    /// `@font-face` fetches owned by this local root (using anonymous CORS and
+    /// `RequestDestination::Font`).
+    pub(super) fn start_font_fetches(&mut self) {
+        if !self.thread.web_fonts.borrow().has_queued_work() {
+            return;
+        }
+        self.cancel_orphan_web_font_fetches();
+        let mut combined_update = crate::web_fonts::WebFontUpdate::default();
+        loop {
+            let timers = self.thread.web_fonts.borrow_mut().take_queued_timers();
+            for timer in timers {
+                self.thread.scheduler.post_font_display_timeout(
+                    timer.document,
+                    timer.face_id,
+                    timer.limit,
+                    timer.at,
+                );
+            }
+            let queued = {
+                let root_frame = self.root.root_frame;
+                let engine = self.engine.as_mut();
+                // Claim documents hosted in this local root plus detached or
+                // discarded documents so shared waiters in other roots fail
+                // over instead of hanging in `Queued`.
+                let mut claim_ids = Vec::new();
+                if let Some(engine) = engine {
+                    let candidates = self.thread.web_fonts.borrow().document_ids();
+                    for doc_id in candidates {
+                        let owned_or_gone = match engine.frame_of_document(doc_id) {
+                            Some(frame) => engine.local_root_of(frame) == root_frame,
+                            None => true,
+                        };
+                        if owned_or_gone {
+                            claim_ids.push(doc_id);
+                        }
+                    }
+                    self.thread
+                        .web_fonts
+                        .borrow_mut()
+                        .take_queued_fetches_matching(|doc_id| {
+                            claim_ids.contains(&doc_id)
+                                || engine.frame_of_document(doc_id).is_none()
+                        })
+                } else {
+                    self.thread
+                        .web_fonts
+                        .borrow_mut()
+                        .take_queued_fetches_matching(|_| true)
+                }
+            };
+            if queued.is_empty() {
+                break;
+            }
+            let sink = RendererLoadSink {
+                local_root: self.root.token,
+                to_browser: self.root.to_browser.clone(),
+                scheduler: self.thread.scheduler.clone(),
+                request_urls: self.thread.request_urls.clone(),
+                blob_urls: self.thread.blob_urls.clone(),
+                network_agent: self.root.network_agent.clone(),
+                xhr_streams: self.thread.xhr_streams.clone(),
+            };
+            let frame_token = self
+                .root
+                .render_frames
+                .top_devtools_token()
+                .map(|token| token.to_string());
+            for item in queued {
+                let doc_meta = self.engine.as_mut().and_then(|engine| {
+                    let frame = engine.frame_of_document(item.document)?;
+                    let meta = engine.dom_mut().read(|cx| {
+                        let node = cx.node_by_id(item.document)?;
+                        if cx.is_discarded(node) {
+                            return None;
+                        }
+                        let loader = cx.document_loader(node);
+                        let document_url =
+                            cx.document_url(node).map(|url| url.to_str().into_owned());
+                        let request_origin = match cx.document_origin(node) {
+                            Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
+                            _ => "null".to_owned(),
+                        };
+                        let cache_mode = cx.subresource_cache_mode(node);
+                        let doc_referrer_policy = cx.document_referrer_policy(node);
+                        Some((
+                            frame,
+                            loader,
+                            document_url,
+                            request_origin,
+                            cache_mode,
+                            doc_referrer_policy,
+                        ))
+                    })?;
+                    Some(meta)
+                });
+                let Some((
+                    frame,
+                    mut loader,
+                    document_url,
+                    request_origin,
+                    cache_mode,
+                    doc_referrer_policy,
+                )) = doc_meta
+                else {
+                    let update = self.thread.shared.with_text(|text| {
+                        self.thread.web_fonts.borrow_mut().fail_queued_fetch(
+                            &item.key,
+                            std::time::Instant::now(),
+                            |name| text.lookup_local_font(name),
+                        )
+                    });
+                    combined_update.merge(update);
+                    continue;
+                };
+                if loader.is_none() {
+                    let fallback = self.loader_of(frame);
+                    if fallback != 0 {
+                        loader = Some(dom::DocumentLoader {
+                            loader: fallback,
+                            navigation: None,
+                        });
+                    }
+                }
+                let loader_id = loader.map_or(0, |entry| entry.loader);
+                let parsed = Url::parse(&item.key.url).ok();
+                let revoked_blob = parsed.as_ref().is_none_or(|url| {
+                    url.scheme() == "blob" && self.thread.blob_urls.is_revoked(loader_id, url)
+                });
+                if revoked_blob {
+                    let update = self.thread.shared.with_text(|text| {
+                        self.thread.web_fonts.borrow_mut().fail_queued_fetch(
+                            &item.key,
+                            std::time::Instant::now(),
+                            |name| text.lookup_local_font(name),
+                        )
+                    });
+                    combined_update.merge(update);
+                    continue;
+                }
+                let request_id = crate::loader::next_request_id();
+                if !self.thread.web_fonts.borrow_mut().mark_fetch_sent(
+                    &item.key,
+                    self.root.token,
+                    request_id,
+                ) {
+                    continue;
+                }
+                let http_doc_url = document_url.as_deref().and_then(|raw| {
+                    let mut parsed = Url::parse(raw).ok()?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return None;
+                    }
+                    parsed.set_fragment(None);
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    Some(String::from(parsed))
+                });
+                let referrer = match item.referrer.as_deref() {
+                    Some(sheet_url) => {
+                        if let Ok(parsed) = Url::parse(sheet_url)
+                            && matches!(parsed.scheme(), "http" | "https")
+                        {
+                            Some(String::from(parsed))
+                        } else if sheet_url.is_empty()
+                            || sheet_url.eq_ignore_ascii_case("about:srcdoc")
+                        {
+                            http_doc_url
+                        } else {
+                            None
+                        }
+                    }
+                    None => http_doc_url,
+                };
+                let referrer_policy =
+                    if item.referrer_policy == protocol::network::ReferrerPolicy::Default {
+                        doc_referrer_policy
+                    } else {
+                        item.referrer_policy
+                    };
+                let mut request = ResourceRequest::new(&item.key.url, RequestDestination::Font);
+                request.mode = RequestMode::Cors;
+                request.credentials = protocol::network::CredentialsMode::SameOrigin;
+                request.initiator = Some(request_origin);
+                request.referrer = referrer.clone();
+                request.referrer_policy = referrer_policy;
+                let origin = dom_api::FetchOrigin {
+                    loader,
+                    frame_token: frame_token.clone(),
+                    document_url,
+                    stack: None,
+                    parser_line: None,
+                    stylesheet: item.referrer.map(Arc::from),
+                    importer: None,
+                    cache_mode,
+                    referrer,
+                    referrer_policy,
+                };
+                sink.send(request_id, item.document, request, &origin);
+            }
+        }
+        let timers = self.thread.web_fonts.borrow_mut().take_queued_timers();
+        for timer in timers {
+            self.thread.scheduler.post_font_display_timeout(
+                timer.document,
+                timer.face_id,
+                timer.limit,
+                timer.at,
+            );
+        }
+        self.apply_web_font_update(&combined_update);
+    }
+
     /// Raster panicked drawing `what` and left it out: a warning in the
     /// page's log, with the top-level document's URL, which the thread
     /// that drew doesn't know.
@@ -4365,6 +4648,7 @@ impl ActiveRoot<'_> {
     /// have gone, or were discarded: cancelled, leaving other local roots'
     /// fetches untouched.
     fn cancel_fetches_of_gone_documents(&mut self) {
+        self.release_gone_web_fonts();
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
@@ -4439,6 +4723,35 @@ impl ActiveRoot<'_> {
                 if let Some(frame) = frame {
                     self.note_failed(frame, failed_url(result, Some(&key.url)));
                 }
+            }
+            return true;
+        }
+        if self.thread.web_fonts.borrow().owns_request(request_id) {
+            let valid_bytes = result.as_ref().ok().and_then(|response| {
+                if (200..300).contains(&response.head.status)
+                    && response.head.tainting != ResponseTainting::Opaque
+                    && response.body.len() <= text::MAX_WEB_FONT_INPUT_BYTES
+                {
+                    Some(response.body.to_vec())
+                } else {
+                    None
+                }
+            });
+            if let Some(bytes) = valid_bytes {
+                if let Some(decode_id) = self.thread.web_fonts.borrow_mut().begin_decode(request_id)
+                {
+                    self.thread.font_decoder.send(decode_id, bytes);
+                }
+            } else {
+                let update = self.thread.shared.with_text(|text| {
+                    self.thread.web_fonts.borrow_mut().on_request_failed(
+                        request_id,
+                        std::time::Instant::now(),
+                        |name| text.lookup_local_font(name),
+                    )
+                });
+                self.apply_web_font_update(&update);
+                self.start_font_fetches();
             }
             return true;
         }

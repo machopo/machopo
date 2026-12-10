@@ -13,6 +13,7 @@
 )]
 
 pub mod analysis;
+pub mod document_fonts;
 pub mod font_families;
 pub mod font_service;
 pub mod fonts;
@@ -26,10 +27,14 @@ pub use analysis::{
     TextAnalysis, next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary,
     prev_word_boundary, reorder_visual,
 };
+pub use document_fonts::{
+    AuthorFontDisplayPeriod, AuthorFontFace, AuthorFontState, AuthorFontStyle, AuthorUnicodeRange,
+    DocumentFontSet,
+};
 pub use font_families::{FamilyLookup, FamilyName, FontFallbackMap, FontFamily, GenericFamily};
 pub use font_service::{
-    FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
-    FontNames, ServedFonts, SystemFontManager,
+    FONT_FILES_PER_CALL, FONT_UNIQUE_NAME_MAX_BYTES, FaceStyle, FontDataService, FontFace,
+    FontFamilyFaces, FontFileBytes, FontNames, ServedFonts, SystemFontManager,
 };
 pub use fontique::{
     Attributes, Blob, FamilyId, FontInfoOverride, FontStyle, FontWeight, FontWidth, Script,

@@ -604,6 +604,12 @@ struct ThreadState {
     canvas_encoder: Arc<CanvasEncoder>,
     /// Per-thread manager draining remote `Blob` `ipc::data_pipe` streams.
     blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
+    /// Lazy background thread decoding and validating fetched `@font-face`
+    /// payloads inside the renderer process.
+    font_decoder: Arc<crate::font_decoder::FontDecoder>,
+    /// Per-renderer `@font-face` resource cache and per-document lifecycle
+    /// state shared across all local roots on the main thread.
+    web_fonts: crate::web_fonts::WebFonts,
     /// The dedicated workers its documents made (`worker_thread`).
     workers: Rc<crate::worker_thread::Workers>,
     /// Browser-owned `SharedWorker` threads hosted in this renderer process,
@@ -860,6 +866,8 @@ impl RenderThread {
                 }
             }),
         );
+        let font_decoder = Arc::new(crate::font_decoder::FontDecoder::new(scheduler.clone()));
+        let web_fonts = crate::web_fonts::WebFonts::default();
         let workers = Rc::new(crate::worker_thread::Workers::new(
             script_engine.worker_engine,
             worker_settings,
@@ -903,6 +911,8 @@ impl RenderThread {
                 shared,
                 canvas_encoder,
                 blob_readers,
+                font_decoder,
+                web_fonts,
                 workers,
                 shared_workers,
                 style_pool,
@@ -1069,6 +1079,7 @@ impl RenderThread {
         self.for_each_root(|active| {
             active.handle_frame_requests();
             active.start_image_fetches();
+            active.start_font_fetches();
             active.start_script_fetches();
         });
         self.start_canvas_encodes();
@@ -1240,12 +1251,56 @@ impl RenderThread {
         }
     }
 
+    fn font_decoded(&mut self, decode_id: u64, bytes: Option<Vec<u8>>) {
+        let update = self.thread.shared.with_text(|text| {
+            self.thread.web_fonts.borrow_mut().on_decoded(
+                decode_id,
+                bytes,
+                std::time::Instant::now(),
+                |name| text.lookup_local_font(name),
+            )
+        });
+        self.for_each_root(|active| {
+            active.apply_web_font_update(&update);
+            active.start_font_fetches();
+        });
+    }
+
+    fn font_display_timeout(
+        &mut self,
+        document: dom::NodeId,
+        face_id: u64,
+        limit: crate::web_fonts::LoadLimitState,
+    ) {
+        let update = self
+            .thread
+            .web_fonts
+            .borrow_mut()
+            .on_display_timeout(document, face_id, limit);
+        self.for_each_root(|active| {
+            active.apply_web_font_update(&update);
+            active.start_font_fetches();
+        });
+    }
+
     /// Returns false on shutdown.
     fn run_task(&mut self, task: MainThreadTask) -> bool {
         match task {
             MainThreadTask::Browser { local_root, msg } => self.handle_message(local_root, *msg),
             MainThreadTask::CanvasEncoded { id, file } => {
                 self.canvas_encoded(id, file);
+                true
+            }
+            MainThreadTask::FontDecoded { id, bytes } => {
+                self.font_decoded(id, bytes);
+                true
+            }
+            MainThreadTask::FontDisplayTimeout {
+                document,
+                face_id,
+                limit,
+            } => {
+                self.font_display_timeout(document, face_id, limit);
                 true
             }
             MainThreadTask::ImageBitmapReady { id, bitmap } => {
@@ -1813,6 +1868,7 @@ impl RenderThread {
                 engine.unload_document(top);
             }
             active.cancel_sent_fetches_for_root();
+            active.release_gone_web_fonts();
             for request_id in active.thread.request_urls.take_root(local_root) {
                 active.root.network_agent.did_cancel(request_id);
                 let _ = active
@@ -2622,6 +2678,7 @@ impl RenderThread {
             | RendererMsg::FontFamily { .. }
             | RendererMsg::FontFallback { .. }
             | RendererMsg::FontFiles { .. }
+            | RendererMsg::FontUniqueName { .. }
             | RendererMsg::NewWindowCreated { .. }
             | RendererMsg::SyncResourceResponse { .. } => {}
             RendererMsg::StorageAreaChangeFailed { area, key, value } => {

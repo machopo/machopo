@@ -63,12 +63,6 @@ impl TextContext {
         self.fonts.take_family_names()
     }
 
-    /// Looks `families` up in the fonts, unless it has been, for a layout
-    /// about to be built with it.
-    pub(crate) fn resolve_families(&mut self, families: &[text::FontFamily]) {
-        self.fonts.resolve_families(families);
-    }
-
     /// `text` is about to be shaped: the fonts have what it falls back to.
     /// Only the browser's fonts need it: a collection of the system's own
     /// asks the system as it shapes.
@@ -147,6 +141,39 @@ impl TextContext {
     pub(crate) fn contexts(&mut self) -> (&mut FontContext, &mut ShapeContext) {
         (&mut self.fonts, &mut self.shaper)
     }
+
+    /// Runs `f` with `doc_fonts` temporarily bound to this context's shared
+    /// [`FontContext`], restoring the previous snapshot even on unwind.
+    pub fn with_document_fonts<R>(
+        &mut self,
+        doc_fonts: Option<Arc<text::DocumentFontSet>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Guard<'a> {
+            cx: &'a mut TextContext,
+            previous: Option<Arc<text::DocumentFontSet>>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.cx.fonts.set_document_fonts(self.previous.take());
+            }
+        }
+        let previous = self.fonts.set_document_fonts(doc_fonts);
+        let guard = Guard { cx: self, previous };
+        f(guard.cx)
+    }
+
+    /// Drains the IDs of `Unloaded` author `@font-face` entries encountered
+    /// while shaping since the previous call.
+    pub fn take_pending_web_fonts(&mut self) -> Vec<u64> {
+        self.fonts.take_pending_web_fonts()
+    }
+
+    /// Resolves a `@font-face` `local(name)` face via the underlying
+    /// [`FontContext`].
+    pub fn lookup_local_font(&mut self, name: &str) -> Option<(text::Blob<u8>, u32)> {
+        self.fonts.lookup_local_font(name)
+    }
 }
 
 /// What a font description resolves to among the fonts: what the shaper
@@ -169,8 +196,7 @@ pub(crate) struct OwnedFont {
 impl OwnedFont {
     /// Looks `font` up among `fonts`.
     fn resolve(fonts: &mut FontContext, font: &FontDescription) -> Self {
-        fonts.resolve_families(&font.family);
-        let families = fonts.resolved_families(&font.family).to_vec();
+        let families = fonts.resolve_family_stack(&font.family);
         let font_weight = FontWeight::new(font.weight);
         let font_width = FontWidth::from_ratio(font.stretch / 100.0);
         let font_style = to_text_style(font.style);
@@ -227,6 +253,9 @@ const RESOLVED_FONTS: usize = 1024;
 /// `FontDescription` with the `FontFallbackList` found for it).
 struct ResolvedFont {
     description: Arc<FontDescription>,
+    /// The [`FontContext::document_fonts_id`] it was resolved under, keeping
+    /// per-document `@font-face` snapshots isolated without clearing entries.
+    doc_fonts_id: u64,
     /// The [`FontContext::generation`] it was resolved in: the fonts have
     /// changed since in any other, and it is resolved again.
     generation: u64,
@@ -254,8 +283,9 @@ pub(crate) struct ResolvedFonts {
 
 /// A hash of what mostly tells font descriptions apart; all of them is
 /// compared.
-fn hash_of(description: &FontDescription) -> u64 {
+fn hash_of(description: &FontDescription, doc_fonts_id: u64) -> u64 {
     let mut hasher = FxHasher::default();
+    doc_fonts_id.hash(&mut hasher);
     description.family.hash(&mut hasher);
     description.size.to_bits().hash(&mut hasher);
     description.weight.to_bits().hash(&mut hasher);
@@ -266,26 +296,38 @@ fn hash_of(description: &FontDescription) -> u64 {
 impl ResolvedFonts {
     /// The number of `description`'s font: good until [`Self::trim`].
     fn font(&mut self, fonts: &mut FontContext, description: &Arc<FontDescription>) -> u32 {
+        let doc_fonts_id = fonts.document_fonts_id();
         let found = match self.fonts.get(self.last as usize) {
-            Some(last) if Arc::ptr_eq(&last.description, description) => Some(self.last),
-            _ => self.find(description),
+            Some(last)
+                if last.doc_fonts_id == doc_fonts_id
+                    && Arc::ptr_eq(&last.description, description) =>
+            {
+                Some(self.last)
+            }
+            _ => self.find(description, doc_fonts_id),
         };
         let index = match found {
             Some(index) => {
                 self.refresh(fonts, index, description);
                 index
             }
-            None => self.insert(fonts, description),
+            None => self.insert(fonts, description, doc_fonts_id),
         };
         self.last = index;
         index
     }
 
-    fn find(&self, description: &Arc<FontDescription>) -> Option<u32> {
-        let mut at = self.by_hash.get(&hash_of(description)).copied();
+    fn find(&self, description: &Arc<FontDescription>, doc_fonts_id: u64) -> Option<u32> {
+        let mut at = self
+            .by_hash
+            .get(&hash_of(description, doc_fonts_id))
+            .copied();
         while let Some(index) = at {
             let kept = self.fonts.get(index as usize)?;
-            if Arc::ptr_eq(&kept.description, description) || *kept.description == **description {
+            if kept.doc_fonts_id == doc_fonts_id
+                && (Arc::ptr_eq(&kept.description, description)
+                    || *kept.description == **description)
+            {
                 return Some(index);
             }
             at = kept.next;
@@ -313,14 +355,22 @@ impl ResolvedFonts {
         self.resolved = self.resolved.saturating_add(1);
     }
 
-    fn insert(&mut self, fonts: &mut FontContext, description: &Arc<FontDescription>) -> u32 {
+    fn insert(
+        &mut self,
+        fonts: &mut FontContext,
+        description: &Arc<FontDescription>,
+        doc_fonts_id: u64,
+    ) -> u32 {
         let font = OwnedFont::resolve(fonts, description);
         self.resolved = self.resolved.saturating_add(1);
         // Dropped past `RESOLVED_FONTS` and those one content adds.
         let index = u32::try_from(self.fonts.len()).unwrap_or(u32::MAX);
-        let next = self.by_hash.insert(hash_of(description), index);
+        let next = self
+            .by_hash
+            .insert(hash_of(description, doc_fonts_id), index);
         self.fonts.push(ResolvedFont {
             description: Arc::clone(description),
+            doc_fonts_id,
             generation: fonts.generation(),
             next,
             font,
@@ -473,6 +523,7 @@ impl RunFont {
                     ),
             ),
             skew: crate::font_features::skew(&style.font, font.synthesis.skew()),
+            is_loading_fallback: font.is_loading_fallback,
             variations: crate::font_features::run_variations(run),
             space_advance: OnceLock::new(),
         }
