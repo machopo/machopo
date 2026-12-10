@@ -851,10 +851,10 @@ pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
         });
         for scope_id in forgotten {
             state.caches.indexed_db.scopes.remove(&scope_id);
-            state
-                .caches
-                .indexed_db
-                .send(protocol::indexed_db::IdbHostRequest::ForgetScope { scope_id });
+            state.caches.indexed_db.send(
+                protocol::indexed_db::IdbHostRequest::ForgetScope { scope_id },
+                Vec::new(),
+            );
         }
     }
     reset_detached_tokens(scope.scope(), removed);

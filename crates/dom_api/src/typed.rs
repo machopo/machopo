@@ -2031,8 +2031,12 @@ pub trait OpFront: FrontTypes {
     }
 
     /// Sends an outbound IndexedDB request on a window execution context.
-    fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
-        let _ = request;
+    fn send_indexed_db(
+        &mut self,
+        request: protocol::indexed_db::IdbHostRequest,
+        blobs: Vec<dom::BlobData>,
+    ) {
+        let _ = (request, blobs);
     }
 
     /// Starts an asynchronous remote blob stream read registered against the

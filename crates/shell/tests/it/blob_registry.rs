@@ -689,3 +689,322 @@ fn cross_process_structured_clone_window_port_shared_worker_and_history() {
     .expect("testharness reports");
     assert_eq!(result, "PASS");
 }
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unique temp profile suffix in integration test"
+        )]
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "machopo-blob-idb-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp profile dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths() {
+    let profile_dir = TempDir::create("persist");
+    let fixture = TempFile::create(b"XXXXremote-idb-fixtureYYYY");
+
+    let worker_script = r#"
+        const req = r => new Promise((res, rej) => {
+            r.onsuccess = () => res(r.result);
+            r.onerror = () => rej(r.error);
+        });
+        const txDone = tx => new Promise((res, rej) => {
+            tx.oncomplete = () => res();
+            tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(tx.error || new Error("tx aborted"));
+        });
+        (async () => {
+            try {
+                const open = indexedDB.open("worker-idb-blobs", 1);
+                open.onupgradeneeded = () => open.result.createObjectStore("w");
+                const db = await req(open);
+                const tx = db.transaction("w", "readwrite");
+                const f = new File(["worker-payload"], "w.txt", { type: "text/plain", lastModified: 777 });
+                tx.objectStore("w").put(f, "k");
+                const got = await req(tx.objectStore("w").get("k"));
+                await txDone(tx);
+                if (!(got instanceof File) || got.name !== "w.txt" || got.lastModified !== 777) {
+                    throw new Error("worker file metadata mismatch");
+                }
+                if (await got.text() !== "worker-payload") {
+                    throw new Error("worker file text mismatch");
+                }
+                db.close();
+                self.postMessage("worker-ok");
+            } catch (e) {
+                self.postMessage("WORKER_FAIL: " + (e && e.stack ? e.stack : e));
+            }
+        })();
+    "#;
+
+    let write_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        const assert = (c, m) => { if (!c) throw new Error(m || "assertion failed"); };
+        const req = r => new Promise((res, rej) => {
+            r.onsuccess = () => res(r.result);
+            r.onerror = () => rej(r.error);
+        });
+        const txDone = tx => new Promise((res, rej) => {
+            tx.oncomplete = () => res();
+            tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(tx.error || new Error("tx aborted"));
+        });
+        const readAsText = blob => new Promise((res, rej) => {
+            const fr = new FileReader();
+            fr.onload = () => res(fr.result);
+            fr.onerror = () => rej(fr.error);
+            fr.readAsText(blob);
+        });
+        (async () => {
+            try {
+                const remote = await testRunner.createTestRemoteBlob("file");
+                const open1 = indexedDB.open("persist-db", 1);
+                open1.onupgradeneeded = () => {
+                    const db = open1.result;
+                    db.createObjectStore("items");
+                    const kp = db.createObjectStore("kp");
+                    kp.createIndex("by_size", "size");
+                    kp.createIndex("by_type", "type");
+                    kp.createIndex("by_name", "name");
+                    kp.createIndex("by_lm", "lastModified");
+                    kp.createIndex("by_extra", "extra");
+                };
+                const db = await req(open1);
+
+                const small = new Blob(["hello-idb"], { type: "text/plain" });
+                const file = new File(["file-body"], "doc.txt", {
+                    type: "text/markdown",
+                    lastModified: 1700000555666,
+                });
+                const empty = new Blob([], { type: "application/x-empty" });
+                const bigText = "M".repeat(100 * 1024);
+                const big = new Blob([bigText], { type: "text/plain" });
+
+                const tx1 = db.transaction("items", "readwrite");
+                const store1 = tx1.objectStore("items");
+                store1.put(small, "small");
+                store1.put(file, "file");
+                store1.put(empty, "empty");
+                store1.put([small, small], "pair");
+                store1.put(big, "big");
+                store1.put(remote, "remote");
+                store1.put({ label: "initial" }, "cursor-key");
+                // Self-copy a multi-chunk (>64 KiB) uncommitted IDB blob in the same tx.
+                const fetchedBig = await req(store1.get("big"));
+                store1.put(fetchedBig, "big-copy");
+                await txDone(tx1);
+
+                // Delete original "big" and update "cursor-key" via cursor.update().
+                const tx2 = db.transaction("items", "readwrite");
+                const store2 = tx2.objectStore("items");
+                store2.delete("big");
+                const cursor = await req(store2.openCursor(IDBKeyRange.only("cursor-key")));
+                assert(cursor !== null, "cursor found");
+                cursor.update(new File(["cursor-file"], "cur.txt", { type: "text/plain", lastModified: 321 }));
+                await txDone(tx2);
+
+                // Key paths on Blob.{size,type} and File.{name,lastModified} with expando stripping.
+                const kpBlob = new Blob(["12345"], { type: "text/csv" });
+                kpBlob.extra = "stripped";
+                const kpFile = new File(["abcdef"], "alpha.txt", { type: "text/plain", lastModified: 987654 });
+                kpFile.extra = "stripped";
+                const tx3 = db.transaction("kp", "readwrite");
+                const kpStore = tx3.objectStore("kp");
+                kpStore.put(kpBlob, "b");
+                kpStore.put(kpFile, "f");
+                assert(await req(kpStore.index("by_size").getKey(5)) === "b", "Blob.size index");
+                assert(await req(kpStore.index("by_type").getKey("text/csv")) === "b", "Blob.type index");
+                assert(await req(kpStore.index("by_name").getKey("alpha.txt")) === "f", "File.name index");
+                assert(await req(kpStore.index("by_lm").getKey(987654)) === "f", "File.lastModified index");
+                assert(await req(kpStore.index("by_extra").count()) === 0, "expando stripped before keypath eval");
+                assert(await req(kpStore.index("by_name").count()) === 1, "Blob has no name keypath");
+                assert(await req(kpStore.index("by_lm").count()) === 1, "Blob has no lastModified keypath");
+                await txDone(tx3);
+
+                // Write a remote blob and call db.close() synchronously without awaiting commit first.
+                const txClose = db.transaction("items", "readwrite");
+                txClose.objectStore("items").put(remote, "after-close");
+                const closeCommitted = txDone(txClose);
+                db.close();
+                await closeCommitted;
+
+                // Upgrade to v2 to exercise async metadata-only index backfill over stored blobs.
+                const open2 = indexedDB.open("persist-db", 2);
+                open2.onupgradeneeded = () => {
+                    const s = open2.transaction.objectStore("items");
+                    s.createIndex("backfill_name", "name");
+                };
+                const db2 = await req(open2);
+                const txCheck = db2.transaction("items", "readonly");
+                assert(await req(txCheck.objectStore("items").index("backfill_name").getKey("doc.txt")) === "file", "v2 backfill File.name");
+                assert(await req(txCheck.objectStore("items").index("backfill_name").getKey("cur.txt")) === "cursor-key", "v2 backfill cursor File.name");
+                await txDone(txCheck);
+                db2.close();
+
+                // Held blob remains readable across delete, clear, deleteObjectStore, and deleteDatabase.
+                const ephOpen = indexedDB.open("ephemeral-db", 1);
+                ephOpen.onupgradeneeded = () => ephOpen.result.createObjectStore("s");
+                const eph = await req(ephOpen);
+                const etx1 = eph.transaction("s", "readwrite");
+                etx1.objectStore("s").put(new File(["survives-delete"], "gone.txt", { type: "text/plain" }), 1);
+                etx1.objectStore("s").put(new Blob(["survives-clear"], { type: "text/plain" }), 2);
+                await txDone(etx1);
+
+                const etx2 = eph.transaction("s", "readonly");
+                const held1 = await req(etx2.objectStore("s").get(1));
+                const held2 = await req(etx2.objectStore("s").get(2));
+                await txDone(etx2);
+
+                const etx3 = eph.transaction("s", "readwrite");
+                etx3.objectStore("s").delete(1);
+                etx3.objectStore("s").clear();
+                await txDone(etx3);
+                eph.close();
+
+                const ephDropStore = indexedDB.open("ephemeral-db", 2);
+                ephDropStore.onupgradeneeded = () => ephDropStore.result.deleteObjectStore("s");
+                (await req(ephDropStore)).close();
+                await req(indexedDB.deleteDatabase("ephemeral-db"));
+
+                assert(await readAsText(held1) === "survives-delete", "held1 FileReader after deleteDatabase");
+                assert(await held2.text() === "survives-clear", "held2 text after deleteDatabase");
+                const up = await fetch("/upload-idb", { method: "POST", body: held1 });
+                assert(up.status === 200, "upload held1 status");
+
+                // Dedicated worker round-trip.
+                const workerResult = await new Promise((resolve, reject) => {
+                    const w = new Worker("/worker.js");
+                    w.onmessage = e => resolve(e.data);
+                    w.onerror = e => reject(new Error(e.message || "worker error"));
+                });
+                assert(workerResult === "worker-ok", workerResult);
+
+                report("PASS");
+            } catch (e) {
+                report("FAIL: " + (e && e.stack ? e.stack : e));
+            }
+        })();
+    </script>"#;
+
+    let read_page = r#"<!DOCTYPE html><script>
+        const report = t => testRunner.reportHarnessResults(String(t));
+        const assert = (c, m) => { if (!c) throw new Error(m || "assertion failed"); };
+        const req = r => new Promise((res, rej) => {
+            r.onsuccess = () => res(r.result);
+            r.onerror = () => rej(r.error);
+        });
+        const readAsText = blob => new Promise((res, rej) => {
+            const fr = new FileReader();
+            fr.onload = () => res(fr.result);
+            fr.onerror = () => rej(fr.error);
+            fr.readAsText(blob);
+        });
+        (async () => {
+            try {
+                const db = await req(indexedDB.open("persist-db", 2));
+                const tx = db.transaction("items", "readonly");
+                const s = tx.objectStore("items");
+                const small = await req(s.get("small"));
+                const file = await req(s.get("file"));
+                const empty = await req(s.get("empty"));
+                const pair = await req(s.get("pair"));
+                const missingBig = await req(s.get("big"));
+                const bigCopy = await req(s.get("big-copy"));
+                const remote = await req(s.get("remote"));
+                const cursorFile = await req(s.get("cursor-key"));
+                const afterClose = await req(s.get("after-close"));
+                const backfillKey = await req(s.index("backfill_name").getKey("doc.txt"));
+
+                assert(small instanceof Blob && !(small instanceof File), "small prototype");
+                assert(small.type === "text/plain" && await small.text() === "hello-idb", "small text");
+                assert(file instanceof File && file.name === "doc.txt", "file name");
+                assert(file.type === "text/markdown" && file.lastModified === 1700000555666, "file meta");
+                assert(await readAsText(file) === "file-body", "file FileReader");
+                assert(empty instanceof Blob && empty.size === 0 && empty.type === "application/x-empty", "empty meta");
+                assert(await empty.text() === "", "empty text");
+                assert(pair[0] === pair[1] && await pair[0].text() === "hello-idb", "pair identity across reopen");
+                assert(missingBig === undefined, "deleted big stays gone");
+                const bigStr = await bigCopy.text();
+                assert(bigStr.length === 100 * 1024 && bigStr[0] === "M" && bigStr.endsWith("M"), "bigCopy persisted");
+                const url = URL.createObjectURL(remote);
+                const fetched = await fetch(url);
+                assert(fetched.status === 200 && await fetched.text() === "remote-idb-fixture", "remote blob URL fetch");
+                URL.revokeObjectURL(url);
+                assert(cursorFile instanceof File && cursorFile.name === "cur.txt" && await cursorFile.text() === "cursor-file", "cursor updated file");
+                assert(await afterClose.text() === "remote-idb-fixture", "after-close remote write committed");
+                assert(backfillKey === "file", "backfill index persisted");
+                db.close();
+                report("PASS");
+            } catch (e) {
+                report("FAIL: " + (e && e.stack ? e.stack : e));
+            }
+        })();
+    </script>"#;
+
+    let mut routes = HashMap::new();
+    routes.insert("/write".to_owned(), Route::ok("text/html", write_page));
+    routes.insert("/read".to_owned(), Route::ok("text/html", read_page));
+    routes.insert(
+        "/worker.js".to_owned(),
+        Route::ok("application/javascript", worker_script),
+    );
+    routes.insert("/upload-idb".to_owned(), Route::ok("text/plain", "ok"));
+    let server = TestServer::start(routes).expect("test server starts");
+
+    let file_path = fixture.path.clone();
+    let profile1 = browser::Profile::open(&profile_dir.path).expect("open profile 1");
+    let res1 = headless::run_testharness_in_profile(
+        &profile1,
+        &server.url("/write"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(multi_process()),
+        move |partition| {
+            partition
+                .register_test_blob_file("file", file_path, 4, 18, Some(26), "text/plain")
+                .expect("register remote file fixture");
+        },
+    )
+    .expect("write session reports");
+    assert_eq!(res1, "PASS");
+    drop(profile1);
+
+    let profile2 = browser::Profile::open(&profile_dir.path).expect("open profile 2");
+    let res2 = headless::run_testharness_in_profile(
+        &profile2,
+        &server.url("/read"),
+        Duration::from_secs(30),
+        Default::default(),
+        Some(multi_process()),
+        |_| {},
+    )
+    .expect("read session reports");
+    assert_eq!(res2, "PASS");
+
+    let requests = server.requests();
+    let upload = requests
+        .iter()
+        .find(|r| r.target == "/upload-idb")
+        .expect("missing POST to /upload-idb");
+    assert_eq!(upload.body, b"survives-delete");
+}

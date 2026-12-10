@@ -68,6 +68,16 @@ impl BlobId {
     }
 }
 
+/// Drops a background task spawned on `BlobStorageContext`'s shared Tokio
+/// runtime by aborting it immediately.
+pub struct TaskAbort(AbortHandle);
+
+impl Drop for TaskAbort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Identifies a renderer process owning capability grants in a
 /// [`BlobStorageContext`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -531,6 +541,15 @@ impl BlobStorageContext {
     /// Returns the effective configuration of this registry.
     pub fn config(&self) -> BlobStorageConfig {
         self.inner.config
+    }
+
+    /// Spawns a background task on this registry's shared Tokio runtime and
+    /// returns an RAII guard that aborts the task when dropped.
+    pub fn spawn_abortable(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> TaskAbort {
+        TaskAbort(self.inner.runtime.spawn(future).abort_handle())
     }
 
     /// Registers an immutable in-memory byte buffer for browser-internal use.

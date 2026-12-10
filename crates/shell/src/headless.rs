@@ -263,7 +263,30 @@ pub fn run_testharness_with_partition(
     launcher: Option<browser::RendererLauncher>,
     setup_partition: impl FnOnce(&StoragePartition),
 ) -> Result<String, String> {
+    run_testharness_in_profile(
+        &browser::Profile::in_memory(),
+        url,
+        deadline,
+        network,
+        launcher,
+        setup_partition,
+    )
+}
+
+/// Like [`run_testharness_with_partition`], backed by the caller-supplied
+/// [`browser::Profile`] so integration tests can reopen disk storage across
+/// independent [`StoragePartition`] lifetimes.
+#[doc(hidden)]
+pub fn run_testharness_in_profile(
+    profile: &browser::Profile,
+    url: &str,
+    deadline: Duration,
+    network: NetworkContextParams,
+    launcher: Option<browser::RendererLauncher>,
+    setup_partition: impl FnOnce(&StoragePartition),
+) -> Result<String, String> {
     let (_, results) = drive_with_partition(
+        profile,
         url,
         Size::new(800, 600),
         1.0,
@@ -346,7 +369,9 @@ fn drive(
     num_raster_threads: Option<usize>,
     launcher: Option<browser::RendererLauncher>,
 ) -> Result<(Frame, Option<String>), String> {
+    let in_memory = browser::Profile::in_memory();
     drive_with_partition(
+        &in_memory,
         url,
         viewport_size,
         device_scale_factor,
@@ -364,6 +389,7 @@ fn drive(
 
 #[allow(clippy::too_many_arguments)]
 fn drive_with_partition(
+    profile: &browser::Profile,
     url: &str,
     viewport_size: Size,
     device_scale_factor: f32,
@@ -408,7 +434,7 @@ fn drive_with_partition(
         browser::RendererLauncher::InProcess(_) => Some(shared_images as Arc<dyn ContextProvider>),
         browser::RendererLauncher::Process { .. } | browser::RendererLauncher::Detached => None,
     };
-    let partition = StoragePartition::new(&browser::Profile::in_memory(), network)
+    let partition = StoragePartition::new(profile, network)
         .map_err(|e| format!("failed to start the storage and the network service: {e}"))?;
     setup_partition(&partition);
     let mut hosts = RenderProcessHosts::new();

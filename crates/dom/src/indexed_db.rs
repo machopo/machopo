@@ -182,7 +182,7 @@ pub struct IdbCursorState {
     pub got_value: bool,
     pub key_bytes: Vec<u8>,
     pub primary_key_bytes: Vec<u8>,
-    pub value_bytes: Option<Vec<u8>>,
+    pub value: Option<crate::StoredSerializedValue>,
     pub store_auto_increment: bool,
     pub store_key_path_blob: Option<Vec<u8>>,
 }
@@ -307,12 +307,12 @@ pub enum IdbRequestResultKind {
     Key(Vec<u8>),
     OptionalKey(Option<Vec<u8>>),
     Value {
-        bytes: Vec<u8>,
+        value: crate::StoredSerializedValue,
         inject_key: Option<Vec<u8>>,
         inject_key_path_blob: Option<Vec<u8>>,
     },
     Values {
-        entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        entries: Vec<(crate::StoredSerializedValue, Option<Vec<u8>>)>,
         inject_key_path_blob: Option<Vec<u8>>,
     },
     Keys(Vec<Vec<u8>>),

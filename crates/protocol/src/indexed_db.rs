@@ -1033,12 +1033,21 @@ impl IdbWireError {
     }
 }
 
+/// Opaque serialized IndexedDB value paired with its out-of-band `Blob`/`File`
+/// wire side table (`blobs[i]` matches `BLOB_INDEX_TAG` index `i`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdbWireValue {
+    pub value: BigBuffer,
+    pub blobs: Vec<crate::blob::SerializedBlob>,
+}
+
 /// Encoded primary key paired with an opaque serialized record value for
 /// read-time key injection on `autoIncrement` stores with an inline `keyPath`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdbWireRecord {
     pub key: EncodedIdbKey,
     pub value: BigBuffer,
+    pub blobs: Vec<crate::blob::SerializedBlob>,
 }
 
 /// Extracted index key expression sent with `put` / `add`.
@@ -1234,6 +1243,7 @@ pub struct IdbWireCursorEntry {
     pub key: EncodedIdbKey,
     pub primary_key: EncodedIdbKey,
     pub value: Option<BigBuffer>,
+    pub blobs: Vec<crate::blob::SerializedBlob>,
 }
 
 /// Single object-store, index, or cursor operation sent over
@@ -1279,6 +1289,7 @@ pub enum IdbWireOp {
         store_id: i64,
         key: Option<EncodedIdbKey>,
         value: BigBuffer,
+        blobs: Vec<crate::blob::SerializedBlob>,
         index_keys: Vec<IdbWireIndexKeys>,
         no_overwrite: bool,
     },
@@ -1333,6 +1344,7 @@ pub enum IdbWireOp {
     CursorUpdate {
         cursor_id: u64,
         value: BigBuffer,
+        blobs: Vec<crate::blob::SerializedBlob>,
         index_keys: Vec<IdbWireResolvedIndexKeys>,
     },
     CursorDelete {
@@ -1345,10 +1357,10 @@ pub enum IdbWireOp {
 pub enum IdbWireOpResult {
     Unit,
     Key(EncodedIdbKey),
-    OptionalValue(Option<BigBuffer>),
+    OptionalValue(Option<IdbWireValue>),
     OptionalRecord(Option<IdbWireRecord>),
     OptionalKey(Option<EncodedIdbKey>),
-    Values(Vec<BigBuffer>),
+    Values(Vec<IdbWireValue>),
     Records(Vec<IdbWireRecord>),
     Keys(Vec<EncodedIdbKey>),
     Count(u64),

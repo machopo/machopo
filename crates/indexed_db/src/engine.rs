@@ -100,11 +100,80 @@ enum ActiveTx {
     Write(Box<TxState>),
 }
 
+/// Aggregate memory cap across uncommitted blobs detached on transaction abort
+/// so a loop of `put` + `get` + `abort` cannot grow browser RAM without bound.
+const MAX_DETACHED_BLOB_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Default)]
 struct InstanceBlobState {
     active: HashMap<i64, usize>,
     pending_gc: BTreeSet<i64>,
     high_water_blob_number: i64,
+    /// Snapshots of uncommitted blob rows copied right before `ROLLBACK` when
+    /// script already holds a live lease (W3C IndexedDB snapshot semantics).
+    detached: HashMap<i64, Vec<u8>>,
+}
+
+fn read_detached_chunk(
+    data: &[u8],
+    expected_size: u64,
+    offset: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, BlobError> {
+    if offset > expected_size {
+        return Err(BlobError::OutOfRange);
+    }
+    let actual_size = u64::try_from(data.len()).map_err(|_| BlobError::NotReadable)?;
+    if actual_size != expected_size {
+        return Err(BlobError::NotReadable);
+    }
+    let remaining = expected_size.saturating_sub(offset);
+    let max_u64 = u64::try_from(max_len).unwrap_or(u64::MAX);
+    let to_read = usize::try_from(remaining.min(max_u64)).unwrap_or(max_len);
+    if to_read == 0 {
+        return Ok(Vec::new());
+    }
+    let start = usize::try_from(offset).map_err(|_| BlobError::OutOfRange)?;
+    let end = start.checked_add(to_read).ok_or(BlobError::OutOfRange)?;
+    let slice = data.get(start..end).ok_or(BlobError::NotReadable)?;
+    Ok(slice.to_vec())
+}
+
+fn detach_active_uncommitted_blobs(
+    blob_instances: &mut HashMap<DbInstanceId, BlobInstance>,
+    instance_id: DbInstanceId,
+    store: &mut DatabaseStore,
+) {
+    let cutoff = store.committed_next_blob_number();
+    let candidates: Vec<i64> = match blob_instances.get(&instance_id) {
+        Some(inst) => inst
+            .state
+            .active
+            .iter()
+            .filter_map(|(&num, &refs)| {
+                (refs > 0 && num >= cutoff && !inst.state.detached.contains_key(&num))
+                    .then_some(num)
+            })
+            .collect(),
+        None => return,
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut used = blob_instances
+        .values()
+        .flat_map(|inst| inst.state.detached.values())
+        .fold(0_usize, |acc, buf| acc.saturating_add(buf.len()));
+    let Some(inst) = blob_instances.get_mut(&instance_id) else {
+        return;
+    };
+    for blob_number in candidates {
+        let remaining = MAX_DETACHED_BLOB_BYTES.saturating_sub(used);
+        if let Some(bytes) = store.read_blob_all(blob_number, remaining) {
+            used = used.saturating_add(bytes.len());
+            inst.state.detached.insert(blob_number, bytes);
+        }
+    }
 }
 
 enum RetiredStore {
@@ -295,6 +364,13 @@ impl IndexedDbEngine {
         if !is_live_ref {
             return Err(BlobError::NotReadable);
         }
+        if let Some(data) = self
+            .blob_instances
+            .get(&instance_id)
+            .and_then(|inst| inst.state.detached.get(&blob_number))
+        {
+            return read_detached_chunk(data, expected_size, offset, max_len);
+        }
         let live_coords = match self.blob_instances.get_mut(&instance_id) {
             Some(BlobInstance {
                 location: InstanceLocation::Retired { filename, store },
@@ -399,6 +475,7 @@ impl IndexedDbEngine {
             return;
         }
         inst.state.active.remove(&blob_number);
+        inst.state.detached.remove(&blob_number);
         let all_released = inst.state.active.is_empty();
         let has_pending = !inst.state.pending_gc.is_empty();
         let high_water = inst.state.high_water_blob_number;
@@ -1014,6 +1091,11 @@ impl IndexedDbEngine {
                     let tx_id = upgrade.transaction_id;
                     let conn_id = upgrade.connection_id;
                     if let Some(store) = slot.store.as_mut() {
+                        detach_active_uncommitted_blobs(
+                            &mut self.blob_instances,
+                            slot.instance_id,
+                            store,
+                        );
                         let _ = store.rollback_write();
                     }
                     slot.active_tx = ActiveTx::None;
@@ -1047,6 +1129,11 @@ impl IndexedDbEngine {
                     ActiveTx::Write(tx) if tx.client == client => {
                         let tx_id = tx.transaction_id;
                         if let Some(store) = slot.store.as_mut() {
+                            detach_active_uncommitted_blobs(
+                                &mut self.blob_instances,
+                                slot.instance_id,
+                                store,
+                            );
                             let _ = store.rollback_write();
                         }
                         slot.active_tx = ActiveTx::None;
@@ -1618,12 +1705,13 @@ impl IndexedDbEngine {
         let ActiveTx::Write(mut tx) = std::mem::replace(&mut slot.active_tx, ActiveTx::None) else {
             return;
         };
-        if let Some(store) = slot.store.as_mut()
-            && let Err(StoreError::Corrupt(msg)) = store.rollback_write()
-        {
-            slot.active_tx = ActiveTx::Write(tx);
-            self.handle_runtime_corruption(db_key, msg, out);
-            return;
+        if let Some(store) = slot.store.as_mut() {
+            detach_active_uncommitted_blobs(&mut self.blob_instances, slot.instance_id, store);
+            if let Err(StoreError::Corrupt(msg)) = store.rollback_write() {
+                slot.active_tx = ActiveTx::Write(tx);
+                self.handle_runtime_corruption(db_key, msg, out);
+                return;
+            }
         }
         fail_queued_ops(&mut tx, IdbError::Abort, out);
         let upgrade = slot
@@ -2315,7 +2403,16 @@ impl IndexedDbEngine {
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        self.blob_instances.remove(&instance_id);
+                        if let Some(inst) = self.blob_instances.get_mut(&instance_id)
+                            && !inst.state.detached.is_empty()
+                        {
+                            inst.location = InstanceLocation::Retired {
+                                filename: None,
+                                store: None,
+                            };
+                        } else {
+                            self.blob_instances.remove(&instance_id);
+                        }
                     }
                     Err(err) => {
                         return Err(IdbError::Unknown(format!("{filename}: {err}")));
@@ -2336,7 +2433,16 @@ impl IndexedDbEngine {
         }
         // Drop the SQLite connection first so Windows releases the handle.
         drop(old_store);
-        self.blob_instances.remove(&instance_id);
+        if let Some(inst) = self.blob_instances.get_mut(&instance_id)
+            && !inst.state.detached.is_empty()
+        {
+            inst.location = InstanceLocation::Retired {
+                filename: None,
+                store: None,
+            };
+        } else {
+            self.blob_instances.remove(&instance_id);
+        }
         if let Some(dir) = self.dir.clone() {
             remove_db_files(&dir, &filename)
                 .map_err(|err| IdbError::Unknown(format!("{filename}: {err}")))?;

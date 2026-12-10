@@ -657,9 +657,9 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     fn send_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
         let state = self.scope.state().0;
         if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(request);
+            worker_host.send_indexed_db(request, Vec::new());
         } else {
-            state.caches.indexed_db.send(request);
+            state.caches.indexed_db.send(request, Vec::new());
         }
     }
 

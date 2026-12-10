@@ -3420,7 +3420,7 @@ impl IoThreadHost {
         }
     }
 
-    fn handle_indexed_db(&mut self, request: protocol::indexed_db::IdbHostRequest) {
+    fn handle_indexed_db(&mut self, mut request: protocol::indexed_db::IdbHostRequest) {
         use protocol::indexed_db::{IdbHostRequest, IdbSource};
 
         let source = match &request {
@@ -3498,10 +3498,23 @@ impl IoThreadHost {
             fresh
         };
 
+        let staged_blobs = match crate::indexed_db::resolve_write_blobs(
+            &self.blobs,
+            ::blob_storage::RendererId(self.renderer_id),
+            &mut request,
+        ) {
+            Ok(staged) => staged,
+            Err(_) => {
+                (self.forward)(Err(BadMessageReason::InvalidBlobRequest));
+                return;
+            }
+        };
+
         self.indexed_db.dispatch(
             client,
             storage_key,
             request,
+            staged_blobs,
             &(worker, scope_id, &self.to_renderer),
         );
     }
@@ -4951,6 +4964,11 @@ pub(crate) mod tests {
         let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
         let live_renderers = crate::storage_partition::LiveRendererGate::default();
         live_renderers.register(renderer_id);
+        let indexed_db = crate::indexed_db::IndexedDbHost::new(
+            &crate::Profile::in_memory(),
+            blobs.clone(),
+            live_renderers.clone(),
+        );
         let host = IoThreadHost {
             ports,
             renderer_id,
@@ -4963,7 +4981,7 @@ pub(crate) mod tests {
             web_tests: false,
             dom_storage: crate::dom_storage::DomStorageContext::new(&crate::Profile::in_memory())
                 .unwrap(),
-            indexed_db: crate::indexed_db::IndexedDbHost::new(&crate::Profile::in_memory()),
+            indexed_db,
             idb_scopes: HashMap::new(),
             to_renderer,
             fonts: None,

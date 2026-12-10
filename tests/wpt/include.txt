@@ -6626,9 +6626,10 @@ css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-computed.ht
 css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-invalid.html
 css/css-sizing/contain-intrinsic-size/parsing/contain-intrinsic-size-valid.html
 
-# IndexedDB 3.0 core (excluding Blob/File storage, getAllRecords(), Storage Buckets,
-# BFCache, durability fsync distinctions, concurrent disjoint-store transactions alongside
-# an open readwrite transaction, and heavy stress suites).
+# IndexedDB 3.0 core including Blob/File storage and key path attributes (excluding
+# FileList/<input type=file>, getAllRecords(), Storage Buckets, BFCache, durability fsync
+# distinctions, concurrent disjoint-store transactions alongside an open readwrite
+# transaction, and heavy stress suites).
 IndexedDB/globalscope-indexedDB-SameObject.any.js
 IndexedDB/idbversionchangeevent.any.js
 IndexedDB/idbfactory_cmp.any.js
@@ -6689,6 +6690,13 @@ IndexedDB/idbcursor_delete_objectstore.any.js
 IndexedDB/idbcursor-reused.any.js
 IndexedDB/reading-autoincrement-store-cursors.any.js
 IndexedDB/reading-autoincrement-indexes-cursors.any.js
+IndexedDB/blob-composite-blob-reads.any.js
+IndexedDB/blob-contenttype.any.js
+IndexedDB/blob-delete-objectstore-db.any.js
+IndexedDB/blob-valid-after-abort.any.js
+IndexedDB/blob-valid-after-deletion.any.js
+IndexedDB/blob-valid-before-commit.any.js
+IndexedDB/keypath-special-identifiers.any.js
 
 # Pointer Events mouse core and interface; touch/pen variants are disabled in metadata.
 pointerevents/compat/pointerevent_mouse-pointer-preventdefault-passive.html

@@ -2499,14 +2499,18 @@ impl RenderThread {
             | RendererMsg::ResourceComplete {
                 worker: Some(_), ..
             }
-            | RendererMsg::IndexedDb {
-                worker: Some(_), ..
-            }
             | RendererMsg::Blob {
                 worker: Some(_), ..
             }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. } => {}
+            RendererMsg::IndexedDb {
+                worker: Some(_),
+                event,
+                ..
+            } => {
+                crate::blob::drop_unadopted_idb_event(Some(&self.thread.blob_transport), event);
+            }
             RendererMsg::CreateSharedWorker(init) => {
                 self.thread.shared_workers.create(*init);
             }
@@ -2524,8 +2528,10 @@ impl RenderThread {
                 scope_id,
                 event,
             } => {
+                let adopted =
+                    crate::blob::adopt_idb_client_event(Some(&self.thread.blob_transport), event);
                 if let Some(engine) = self.engine.as_mut() {
-                    engine.indexed_db_event(scope_id, event);
+                    engine.indexed_db_event(scope_id, adopted);
                     self.send_harness_results();
                 }
             }

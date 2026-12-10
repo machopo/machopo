@@ -1854,3 +1854,45 @@ fn cursor_update_delete_live_visibility_and_key_injection() {
         "PASS"
     );
 }
+
+#[test]
+fn blob_and_file_keypath_special_identifiers() {
+    assert_eq!(
+        report(
+            r#"
+            const reqP = r => new Promise((res, rej) => {
+              r.onsuccess = () => res(r.result);
+              r.onerror = () => rej(r.error);
+            });
+            (async () => {
+              const open = indexedDB.open('blob-keypaths', 1);
+              open.onupgradeneeded = () => {
+                const s = open.result.createObjectStore('s');
+                s.createIndex('by_size', 'size');
+                s.createIndex('by_type', 'type');
+                s.createIndex('by_name', 'name');
+                s.createIndex('by_lm', 'lastModified');
+                s.createIndex('by_expando', 'expando');
+              };
+              const db = await reqP(open);
+              const blob = new Blob(['12345'], { type: 'text/csv' });
+              blob.expando = 'nope';
+              const file = new File(['abcdef'], 'note.txt', { type: 'text/plain', lastModified: 123456 });
+              file.expando = 'nope';
+              const tx = db.transaction('s', 'readwrite');
+              const s = tx.objectStore('s');
+              s.put(blob, 'b');
+              s.put(file, 'f');
+              assert(await reqP(s.index('by_size').getKey(5)) === 'b', 'Blob.size');
+              assert(await reqP(s.index('by_type').getKey('text/csv')) === 'b', 'Blob.type');
+              assert(await reqP(s.index('by_name').getKey('note.txt')) === 'f', 'File.name');
+              assert(await reqP(s.index('by_lm').getKey(123456)) === 'f', 'File.lastModified');
+              assert(await reqP(s.index('by_expando').count()) === 0, 'expando stripped');
+              db.close();
+              report('PASS');
+            })().catch(fail);
+            "#
+        ),
+        "PASS"
+    );
+}

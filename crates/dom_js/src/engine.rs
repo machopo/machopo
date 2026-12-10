@@ -2248,7 +2248,7 @@ impl ScriptEngine for V8Engine {
         self.state().caches.indexed_db.sink = Some(sink);
     }
 
-    fn indexed_db_event(&mut self, scope_id: u64, event: protocol::indexed_db::IdbClientEvent) {
+    fn indexed_db_event(&mut self, scope_id: u64, event: dom_api::AdoptedIdbEvent) {
         let frames = self.frames_as_made();
         let target = self.state().dom.read(|cx| {
             frames.iter().find_map(|(_, context, document)| {

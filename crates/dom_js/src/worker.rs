@@ -564,7 +564,7 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
-    fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
+    fn indexed_db_event(&mut self, event: dom_api::AdoptedIdbEvent) {
         let Some(global) = self.global.clone() else {
             return;
         };

@@ -67,9 +67,9 @@ impl IdbState {
         id
     }
 
-    pub(crate) fn send(&self, request: IdbHostRequest) {
+    pub(crate) fn send(&self, request: IdbHostRequest, blobs: Vec<dom::BlobData>) {
         if let Some(sink) = &self.sink {
-            sink.send(request);
+            sink.send(request, blobs);
         }
     }
 }
@@ -100,9 +100,9 @@ pub(crate) fn deactivate_all(state: &mut State) {
     });
     for request in outbound {
         if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(request);
+            worker_host.send_indexed_db(request, Vec::new());
         } else {
-            state.caches.indexed_db.send(request);
+            state.caches.indexed_db.send(request, Vec::new());
         }
     }
 }
@@ -328,6 +328,23 @@ const LENGTH_UTF16: [u16; 6] = [
     b't' as u16,
     b'h' as u16,
 ];
+const SIZE_UTF16: [u16; 4] = [b's' as u16, b'i' as u16, b'z' as u16, b'e' as u16];
+const TYPE_UTF16: [u16; 4] = [b't' as u16, b'y' as u16, b'p' as u16, b'e' as u16];
+const NAME_UTF16: [u16; 4] = [b'n' as u16, b'a' as u16, b'm' as u16, b'e' as u16];
+const LAST_MODIFIED_UTF16: [u16; 12] = [
+    b'l' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b't' as u16,
+    b'M' as u16,
+    b'o' as u16,
+    b'd' as u16,
+    b'i' as u16,
+    b'f' as u16,
+    b'i' as u16,
+    b'e' as u16,
+    b'd' as u16,
+];
 
 enum KeyExtract {
     Found(EncodedIdbKey),
@@ -335,20 +352,23 @@ enum KeyExtract {
     Invalid,
 }
 
-fn deserialize_stored_bytes<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    bytes: Vec<u8>,
-) -> Option<v8::Local<'s, v8::Value>> {
-    crate::serialize::deserialize_message(
-        scope,
-        dom::SerializedMessage {
-            bytes,
-            transferred: None,
-            ports: Vec::new(),
-            agent_cluster: None,
-        },
-        Vec::new(),
-    )
+/// Replaces every backing with `BlobBacking::Broken` while keeping `size`,
+/// `type`, and optional `FileInfo` intact so short-lived clones materialized
+/// solely for key-path evaluation or index backfill never pin browser blob
+/// capability grants until V8 GC collects them.
+fn metadata_only_blob(blob: &dom::BlobData) -> dom::BlobData {
+    let stub = dom::BlobData::broken(blob.size(), blob.type_().to_owned());
+    match blob.file() {
+        Some(info) => stub.with_file(info.clone()),
+        None => stub,
+    }
+}
+
+fn metadata_only_stored(stored: &dom::StoredSerializedValue) -> dom::StoredSerializedValue {
+    dom::StoredSerializedValue {
+        bytes: stored.bytes.clone(),
+        blobs: stored.blobs.iter().map(metadata_only_blob).collect(),
+    }
 }
 
 /// Evaluates a single IndexedDB key path string on a freshly deserialized clone
@@ -388,6 +408,54 @@ fn evaluate_single_key_path<'s>(
         let Ok(obj) = v8::Local::<v8::Object>::try_from(cur) else {
             return Some(None);
         };
+        if (seg == SIZE_UTF16
+            || seg == TYPE_UTF16
+            || seg == NAME_UTF16
+            || seg == LAST_MODIFIED_UTF16)
+            && bindings::is_wrapper::<dom::Blob>(scope, obj.into())
+        {
+            let meta = crate::state::scope(scope).and_then(|mut dom_scope| {
+                let (state, mut no_gc) = dom_scope.state();
+                state.dom.read(|cx| {
+                    let blob = no_gc.unwrap::<dom::Blob>(cx.gc, obj)?;
+                    let data = cx.blob_data(blob);
+                    let file = data
+                        .file()
+                        .map(|info| (info.name.clone(), info.last_modified));
+                    Some((data.size(), data.type_().to_owned(), file))
+                })
+            });
+            if let Some((size, content_type, file)) = meta {
+                if seg == SIZE_UTF16 {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "WebIDL unsigned long long Blob.size converts via IEEE 754 Number"
+                    )]
+                    let num = size as f64;
+                    cur = v8::Number::new(scope, num).into();
+                    continue;
+                }
+                if seg == TYPE_UTF16 {
+                    cur = v8::String::new(scope, &content_type)?.into();
+                    continue;
+                }
+                if let Some((name, last_modified)) = file {
+                    if seg == NAME_UTF16 {
+                        cur = v8::String::new(scope, &name)?.into();
+                        continue;
+                    }
+                    if seg == LAST_MODIFIED_UTF16 {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "WebIDL long long File.lastModified converts via IEEE 754 Number"
+                        )]
+                        let num = last_modified as f64;
+                        cur = v8::Number::new(scope, num).into();
+                        continue;
+                    }
+                }
+            }
+        }
         let key_str = new_utf16_string(scope, seg)?;
         if !obj.has_own_property(scope, key_str.into())? {
             return Some(None);
@@ -704,8 +772,8 @@ pub(crate) fn prepare_put_input<'s>(
     } else {
         None
     };
-    let bytes = crate::serialize::serialize_for_storage_bytes(scope.scope(), value)?;
-    let mut total_bytes = bytes.len();
+    let stored = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let mut total_bytes = stored.bytes.len();
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
@@ -725,7 +793,7 @@ pub(crate) fn prepare_put_input<'s>(
     let mut index_keys = Vec::new();
     let v8_scope = scope.scope();
     if key_path.is_some() || !indexes.is_empty() {
-        let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;
+        let clone = crate::serialize::deserialize_stored(v8_scope, metadata_only_stored(&stored))?;
         if let Some(ref kp) = key_path {
             match extract_key_from_value(v8_scope, clone, kp)? {
                 KeyExtract::Found(encoded) => effective_key = Some(encoded),
@@ -787,7 +855,8 @@ pub(crate) fn prepare_put_input<'s>(
     }
     Some(Ok(IdbPreparedPut {
         key: effective_key,
-        value: BigBuffer::from(bytes),
+        value: BigBuffer::from(stored.bytes),
+        blobs: stored.blobs,
         index_keys,
     }))
 }
@@ -873,8 +942,8 @@ pub(crate) fn prepare_cursor_update_input<'s>(
             "The cursor is a key cursor.",
         )));
     }
-    let bytes = crate::serialize::serialize_for_storage_bytes(scope.scope(), value)?;
-    let mut total_bytes = bytes.len();
+    let stored = crate::serialize::serialize_for_storage(scope.scope(), value)?;
+    let mut total_bytes = stored.bytes.len();
     if total_bytes > MAX_IPC_PAYLOAD_BYTES {
         return Some(Err(IdbPutFailure::PayloadTooLarge));
     }
@@ -895,7 +964,7 @@ pub(crate) fn prepare_cursor_update_input<'s>(
     let mut index_keys = Vec::new();
     let v8_scope = scope.scope();
     if store_key_path.is_some() || !indexes.is_empty() {
-        let clone = deserialize_stored_bytes(v8_scope, bytes.clone())?;
+        let clone = crate::serialize::deserialize_stored(v8_scope, metadata_only_stored(&stored))?;
         if let Some(ref kp) = store_key_path {
             match extract_key_from_value(v8_scope, clone, kp)? {
                 KeyExtract::Found(encoded)
@@ -943,7 +1012,8 @@ pub(crate) fn prepare_cursor_update_input<'s>(
         }
     }
     Some(Ok(IdbPreparedCursorUpdate {
-        value: BigBuffer::from(bytes),
+        value: BigBuffer::from(stored.bytes),
+        blobs: stored.blobs,
         index_keys,
     }))
 }
@@ -967,10 +1037,13 @@ pub(crate) fn extract_index_backfill(
         let inject_key = inject_path.as_ref().map(|_| record.key.as_bytes());
         let val = deserialize_record_value(
             v8_scope,
-            Vec::from(record.value),
+            metadata_only_stored(&record.value),
             inject_key,
             inject_path.as_ref(),
         );
+        // Drop any live browser blob handles deterministically before advancing
+        // to the next scanned record instead of holding the entire batch.
+        drop(record.value);
         let Some(Ok(raw_keys)) =
             extract_wire_index_keys(v8_scope, val, &index_key_path, input.multi_entry, None)
         else {
@@ -1099,7 +1172,7 @@ pub(crate) fn cursor_field_value<'s>(
         Cached(v8::Local<'s, v8::Value>),
         Key(Vec<u8>),
         Value {
-            bytes: Vec<u8>,
+            value: dom::StoredSerializedValue,
             primary_key: Vec<u8>,
             auto_increment: bool,
             store_key_path_blob: Option<Vec<u8>>,
@@ -1124,9 +1197,9 @@ pub(crate) fn cursor_field_value<'s>(
             cx.with_idb_cursor(c, |st| match field {
                 IdbCursorField::Key => RawField::Key(st.key_bytes.clone()),
                 IdbCursorField::PrimaryKey => RawField::Key(st.primary_key_bytes.clone()),
-                IdbCursorField::Value => match st.value_bytes.clone() {
-                    Some(bytes) => RawField::Value {
-                        bytes,
+                IdbCursorField::Value => match st.value.clone() {
+                    Some(value) => RawField::Value {
+                        value,
                         primary_key: st.primary_key_bytes.clone(),
                         auto_increment: st.store_auto_increment,
                         store_key_path_blob: st.store_key_path_blob.clone(),
@@ -1148,7 +1221,7 @@ pub(crate) fn cursor_field_value<'s>(
                 .unwrap_or_else(|| v8::undefined(v8_scope).into())
         }
         RawField::Value {
-            bytes,
+            value,
             primary_key,
             auto_increment,
             store_key_path_blob,
@@ -1157,7 +1230,7 @@ pub(crate) fn cursor_field_value<'s>(
                 .then(|| single_key_path_from_blob(store_key_path_blob.as_deref()))
                 .flatten();
             let inject_key = inject_path.as_ref().map(|_| primary_key.as_slice());
-            deserialize_record_value(scope.scope(), bytes, inject_key, inject_path.as_ref())
+            deserialize_record_value(scope.scope(), value, inject_key, inject_path.as_ref())
         }
     };
     let (state, mut no_gc) = scope.state();
@@ -1581,12 +1654,12 @@ pub(crate) fn request_result_value<'s>(
                     | IdbRequestResultKind::Cursor
                     | IdbRequestResultKind::Edge => v8::undefined(v8_scope).into(),
                     IdbRequestResultKind::Value {
-                        bytes,
+                        value,
                         inject_key,
                         inject_key_path_blob,
                     } => deserialize_record_value(
                         v8_scope,
-                        bytes,
+                        value,
                         inject_key.as_deref(),
                         inject_key_path_blob
                             .as_deref()
@@ -1608,11 +1681,11 @@ pub(crate) fn request_result_value<'s>(
                         });
                         let len = i32::try_from(entries.len()).unwrap_or(i32::MAX);
                         let array = v8::Array::new(v8_scope, len);
-                        for (idx, (bytes, key_bytes)) in entries.into_iter().enumerate() {
+                        for (idx, (value, key_bytes)) in entries.into_iter().enumerate() {
                             if let Ok(js_idx) = u32::try_from(idx) {
                                 let item = deserialize_record_value(
                                     v8_scope,
-                                    bytes,
+                                    value,
                                     key_bytes.as_deref(),
                                     single_path.as_ref(),
                                 );
@@ -1658,11 +1731,11 @@ pub(crate) fn request_result_value<'s>(
 
 fn deserialize_record_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    bytes: Vec<u8>,
+    value: dom::StoredSerializedValue,
     inject_key: Option<&[u8]>,
     inject_path: Option<&IdbString>,
 ) -> v8::Local<'s, v8::Value> {
-    let Some(val) = deserialize_stored_bytes(scope, bytes) else {
+    let Some(val) = crate::serialize::deserialize_stored(scope, value) else {
         return v8::undefined(scope).into();
     };
     if let (Some(raw_key), Some(path)) = (inject_key, inject_path)

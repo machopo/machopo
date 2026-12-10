@@ -1985,7 +1985,7 @@ pub trait ScriptEngine: ParserHost {
 
     /// Delivers an asynchronous IndexedDB reply or notification addressed to
     /// the document scope identified by `scope_id`.
-    fn indexed_db_event(&mut self, scope_id: u64, event: protocol::indexed_db::IdbClientEvent) {
+    fn indexed_db_event(&mut self, scope_id: u64, event: crate::AdoptedIdbEvent) {
         let _ = (scope_id, event);
     }
 
@@ -2336,7 +2336,7 @@ pub trait WorkerEngine {
 
     /// Delivers an asynchronous IndexedDB reply or notification to this worker
     /// global scope.
-    fn indexed_db_event(&mut self, event: protocol::indexed_db::IdbClientEvent) {
+    fn indexed_db_event(&mut self, event: crate::AdoptedIdbEvent) {
         let _ = event;
     }
 

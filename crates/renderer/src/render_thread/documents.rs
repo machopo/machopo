@@ -6249,8 +6249,10 @@ pub(super) struct RendererIndexedDbSink {
 }
 
 impl dom_api::IndexedDbSink for RendererIndexedDbSink {
-    fn send(&self, request: protocol::indexed_db::IdbHostRequest) {
+    fn send(&self, mut request: protocol::indexed_db::IdbHostRequest, blobs: Vec<dom::BlobData>) {
+        let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
         let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+        drop(guards);
     }
 }
 

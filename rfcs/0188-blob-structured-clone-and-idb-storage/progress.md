@@ -1,6 +1,7 @@
 # RFC 0188 的進度：`Blob`/`File` structured clone 與 IndexedDB schema v2 Blob 儲存／GC
 
 - 開始日期：2026-12-10
+- 完成日期：2026-12-10（Windows 11，Rust `1.99.0`，branch `0188`）
 
 ## 步驟
 
@@ -9,7 +10,7 @@
 | 第 1 段：同行程 structured clone、`PerformanceEntry.detail` 與本機 `history.state` | 完成 | 2026-12-10 |
 | 第 2 段：跨行程 `window.postMessage`／`MessagePort`／`SharedWorker` 與 `history.state` | 完成 | 2026-12-10 |
 | 第 3 段：`blob_storage` `BlobItem::Reader` 與 `indexed_db` schema v2／active lease GC 核心 | 完成 | 2026-12-10 |
-| 第 4 段：`IndexedDbHost` 串接、DOM key path／backfill、WPT 納管與文件定稿 | 待辦 | — |
+| 第 4 段：`IndexedDbHost` 串接、DOM key path／backfill、WPT 納管與文件定稿 | 完成 | 2026-12-10 |
 
 ## 驗收
 
@@ -18,7 +19,7 @@
 | 同行程 clone | `dom::StoredSerializedValue`、`serialize.rs` `BLOB_INDEX_TAG = b'b'` 與 `Vec<dom::BlobData>` 側表（`[b, b]` 身分保留、`File`/`Blob` 還原、transfer list 仍丟 `DataCloneError`），涵蓋 `structuredClone`、同行程 `postMessage`／`MessagePort`、`DedicatedWorker`、`PerformanceEntry.detail` 與本機 `history.state` | `dom_js --test it blobs::`（7 通過，含 `structured_clone_messaging_performance_detail_and_history_state_preserve_blobs_and_files` 與 `cross_process_blob_message_locks_until_wire_support_exists`）、相關 5 組 `dom_js --test it`（68 通過）、`mutate-stage1.toml`（6/6 抓到）與 18 份 WPT 回歸（1,064 expected、2 skipped、0 unexpected；清掉 156 項 `UNEXPECTED-PASS` 與 2 份 `UNEXPECTED-OK`） |
 | 跨行程與歷史 | `protocol::blob::{BlobDataWire, WireFileInfo, SerializedBlob}`、送端保活 `RemoteBlob`、收端即時領養 `WireBlobId::Host`（含關閉 port 釋放 grant 與 `PortReleaseDone` 雙向 guard）、Browser `ResolvedBlob`（`<= 64 KiB` inline、`> 64 KiB` 進 `BlobStorageContext`）、`LiveRendererGate`、`IoThreadHost`／`PortRouter` 與 `FrameNavigationEntry` | `protocol --lib blob::`（3/3）、`dom_js --test it blobs::`（7/7）、`renderer --lib port_bridge::`（13/13）、`browser --lib` 新增 4 項（4/4）、`shell --test it blob_registry::`（5/5，含跨行程 `window.postMessage`／`MessagePort`／`SharedWorker`／`history.state`）、`mutate-stage2.toml`（13/13 抓到）與定向 79 份 WPT（收斂 `shared.html.ini` 22 項 `UNEXPECTED-PASS` 後複跑 153/153 expected、0 unexpected） |
 | SQLite v2 與 GC | `rusqlite` `"blob"` feature、`blob_storage` `BlobItem::Reader`、IndexedDB `DB_SCHEMA_VERSION = 2`（`next_blob_number`、`blobs`、`record_blobs`、`Catalog` `1..=2`、磁碟與 `:memory:` 同路徑）、`active_blobs` 延遲 `DELETE ... WHERE NOT EXISTS`、`high_water_blob_number` 防 rollback aliasing、開庫孤兒清掃、`deleteDatabase` 退休檔與 LRU 驅逐後惰性重開 | `blob_storage --test it`（9/9，0.04s）、`indexed_db --test it`（17/17，0.13s，覆蓋 v1 catalog 重建與遷移、磁碟／`:memory:` `SAVEPOINT`／abort／`high_water`／延遲 GC、孤兒清掃、退休改名與啟動清掃、LRU 惰性重開與 `expected_size` 驗證及 `IndexedDbContext` 串流讀塊）與 `mutate-stage3.toml`（16/16 抓到） |
-| IDB 串接與 WPT | `IndexedDbHost` per-transaction FIFO pre-fetch 閘門（防自複製死鎖）、`router → blobs.state` 斷線競態閉合、DOM key path `Blob.{size,type}`／`File.{name,lastModified}`、`versionchange` index backfill、跨重啟／刪庫續讀端對端測試、既有 `.ini` 收斂與上游 `IndexedDB/` blob／file WPT 納管 | 待第 4 段 |
+| IDB 串接與 WPT | `BlobStorageContext::spawn_abortable`、`IndexedDbHost` per-transaction FIFO pre-fetch 閘門（防自複製死鎖、`CloseConnection` 保留已啟動交易佇列）、非擁有 `IdbBlobReader` + 獨立 RAII `IdbBlobLease` 並重用 `LiveRendererGate::export_blobs_and_send`、`indexed_db` `rollback_write()` 前未提交活躍列記憶體快照 `detached`（跨實例上限 `256 MiB`）、`renderer` 編碼／即時領養 `IdbClientEvent`（含 `try_post_to_worker` 失敗釋放）、`dom_js` key path 特殊屬性（`Blob.{size,type}`、`File.{name,lastModified}`）與 metadata-only index backfill、既有 `.ini` 收斂與納管 7 份上游 `IndexedDB/` WPT | `browser --lib indexed_db::`（6/6，0.05s）、`renderer --lib blob::`（4/4，0.00s）、`indexed_db --test it`（17/17，0.14s）、`shell --test it -- blob_registry:: indexed_db::`（29/29，1.47s，含跨行程磁碟重開／自複製／刪庫續讀／keyPath／backfill／worker 與新增同行程 `blob_and_file_keypath_special_identifiers`）、`mutate-stage4.toml`（19/19 抓到，已與 stage 1–3 一併刪除）、定向 14 份納管 WPT（979 checks：初跑 972 expected、4 skipped、3 fail 於 `blob-valid-after-abort`；補上 `detached` 快照後複跑 6/6 expected、1 skipped、0 unexpected；7 份新納管 + 2 份既有 `IndexedDB/` WPT 無任何 subtest `expected: FAIL`）與全 workspace 67 suites（6,901 通過、0 失敗、2 略過） |
 
 ## 做過的檢查
 
@@ -96,3 +97,39 @@
   - 靜態與格式檢查：`cargo fmt --check` 通過；`cargo clippy --workspace --all-targets -- -D warnings` 通過（0 warnings，27.54s）；`scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 604 份文件）通過；所有變更檔皆為 LF。
   - 全 workspace 測試：`cargo test --workspace --no-fail-fast` 涵蓋 67 suites（編譯 59.94s、總耗時 4m44s；初跑 6,891 通過、1 失敗、2 略過；1 筆失敗為 `shell --test it` 於 974 項平行負載下與本段無關之既有時序雜訊 `automation_pipe::the_profiler_samples_the_pages_script` `[20518, 5659]`，單獨執行 `target\debug\deps\it-0c8685b1cbc4b236.exe automation_pipe::the_profiler_samples_the_pages_script --exact` 於 `3.71s` 通過）。合計覆蓋 **67 suites、6,892 通過、0 失敗、2 略過**。
   - 本段未更動 DOM／renderer／對外協定行為，未重跑 WPT（留待第 4 段接通後一併收斂與納管）。
+- 2026-12-10（Windows 11，Rust `1.99.0`，branch `0188`，基準 `3c27499f`）：第 4 段依決定 `4-1A` 完成 IndexedDB `Blob`/`File` 端對端串接、WPT 收斂納管與整份 RFC 收尾（純 safe Rust、零新增 `unsafe`、零新增 `GcObject`、零 `Cargo.toml`/`Cargo.lock` 變動、`dom_wasm` WIT 零擴張）：
+  - `protocol`（`crates/protocol/src/indexed_db.rs`）：新增 `IdbWireValue { value, blobs }`，並為 `IdbWireRecord`、`IdbWireCursorEntry`、`IdbWireOp::{Put, CursorUpdate}` 與 `IdbWireOpResult::{OptionalValue, Values}` 增掛 `blobs: Vec<SerializedBlob>`。
+  - `dom`／`dom_api`（`crates/dom/src/indexed_db.rs`、`crates/dom_api/src/{indexed_db,lib,typed,worker,engine}.rs`）：`IdbCursorState.value` 與 `IdbRequestResultKind::{Value, Values}` 改存 `dom::StoredSerializedValue`（cursor 耗盡 `Cursor(None)` 即時清 `st.value = None` 釋放末筆 grant）；擴充 `IndexedDbSink::send`、`OpFront::send_indexed_db` 與 `WorkerHost::send_indexed_db` 攜帶 `Vec<dom::BlobData>`；新增 `AdoptedIdbEvent` 與 `IdbBackfillRecord`，更新 `ScriptEngine::indexed_db_event`／`WorkerEngine::indexed_db_event`。
+  - `blob_storage`（`crates/blob_storage/src/lib.rs`）：新增 `TaskAbort(AbortHandle)` 與 `BlobStorageContext::spawn_abortable`，讓 `browser` 複用共享 Tokio runtime 而不新增直接 `tokio` 依賴。
+  - `browser`（`crates/browser/src/{indexed_db,storage_partition,render_process_host}.rs`）：`IoThreadHost::handle_indexed_db` 呼叫 `resolve_write_blobs` 依 FIFO 解析寫入 `SerializedBlob`（inline `Data` 直通 `StagedBlobData::Inline`，`Broken` 檢查排於 `end > lease.len()` 之前，違規回報 `BadMessageReason::InvalidBlobRequest`）；`IndexedDbHost` 實作 per-transaction FIFO pre-fetch 閘門（含 monotonic `generation`、`CloseConnection` 保留佇列讓已啟動交易完成 commit、純 inline 無排隊 op 直通零額外 hop、遠端超 `64 MiB`／`Broken`／截斷回 `IdbWireError::Unknown` 不動 SQLite、純 inline 超限回 `PayloadTooLarge`、`StoragePartition::close()` 於 `blobs.close()` 前呼叫 `indexed_db.clear_staging()`）；`on_event` 立即以獨立 RAII `IdbBlobLease` 包裝所有非空 `StoredBlobRef`，搭配非擁有 `IdbBlobReader`（`ctx_slot` 存 `Weak<IndexedDbContext>` 避免未呼叫 `close()` 時洩漏背景執行緒）註冊為 `BlobItem::Reader`，並透過共用 `LiveRendererGate::export_blobs_and_send` 匯出與送訊。
+  - `renderer`（`crates/renderer/src/{blob,render_thread,render_thread/documents,worker_thread,task_queue}.rs`）：新增 `encode_idb_request_blobs`（送出後才 drop 保活 `RemoteBlob` guard；超過上限改附單筆 `BlobDataWire::Broken` 使 host 回 `UnknownError` 而非卡死交易）、`adopt_idb_client_event`、`drop_unadopted_idb_event` 與 `BlobReaderManager::transport`；主執行緒與 worker 入口於任何早退前即領養 host grant，`task_queue::try_post_to_worker`（回傳 `Result<(), Box<RendererMsg>>`）於無 worker 路由時釋放未派送 `RendererMsg::IndexedDb` 的 host grant。
+  - `dom_js`（`crates/dom_js/src/{serialize,indexed_db,engine,worker,info_front,listeners,frames}.rs`）：移除不再使用的 `serialize_for_storage_bytes`；`evaluate_single_key_path` 依 W3C IndexedDB 3.0 §4.7 補上 `Blob.size`、`Blob.type`、`File.name` 與 `File.lastModified`；新增 `metadata_only_blob`／`metadata_only_stored` 供 `prepare_put`、`prepare_cursor_update_input` 與 `extract_index_backfill` 僅以 metadata 建臨時 clone，並在 `extract_index_backfill` 逐筆 `drop(record.value)` 決定性釋放 host grant。
+  - `indexed_db`（`crates/indexed_db/src/{store,engine}.rs`，由 WPT `IndexedDB/blob-valid-after-abort.any.js` 揭露之規範修補）：`DatabaseStore` 記錄 `committed_next_blob_number`（於 `begin_write()` 快照）並新增 `read_blob_all(blob_number, max_bytes)`；`IndexedDbEngine` 於 `rollback_write()` 前呼叫 `detach_active_uncommitted_blobs` 將仍被 script 持有的未提交活躍列複製至 `InstanceBlobState.detached`（跨實例合計上限 `MAX_DETACHED_BLOB_BYTES = 256 MiB`，無未提交活躍 lease 時零配置），於 `read_blob_chunk` 優先走 `read_detached_chunk`、於 `release_blob` 即刻釋放，且 `old_version == 0` 升級中止時仍刪檔並轉為 `InstanceLocation::Retired { filename: None, store: None }` 直到 lease 釋放；同步更新 `crates/indexed_db/tests/it/main.rs` 的 `schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory` 驗證中止後仍可讀回原位元組、無 aliasing 且 `release_blob` 後轉回 `NotReadable`。
+  - 定向單元與整合測試：`browser --lib indexed_db::` **6/6**（0.05s）；`renderer --lib blob::` **4/4**（0.00s，含 `encode_and_adopt_idb_request_and_event_blobs`）；`indexed_db --test it` **17/17**（0.14s）；`shell --test it -- blob_registry:: indexed_db::` **29/29**（1.47s，含透過新增 `#[doc(hidden)] headless::run_testharness_in_profile` 執行的跨行程磁碟重開端對端測試 `indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`，以及隨後補入供突變測試使用之同行程 `indexed_db::blob_and_file_keypath_special_identifiers`）。
+  - 突變測試（`python scripts/test.py mutate rfcs/0188-blob-structured-clone-and-idb-storage/mutate-stage4.toml --keep-going`，總耗時 14m15s；初跑 16/19 抓到，補強 `browser` 3 項測試斷言［`resolve_write_blobs_handles_inline_broken_before_bounds_unknown_and_range` 改測 `len = 64 > logical_len = 32`、`oversized_remote_broken_and_truncated_reads_return_unknown_without_writing_sqlite` 直接斷言 `classify_staged_blobs` 同步短路 `Broken`、`export_after_renderer_unregistered_mints_no_grant_and_releases_idb_lease` 補送 `CommitTransaction(41)` 並驗證 `DeleteSuccess` 與目錄無殘留 `db-*` 檔］後各別以 `--only` 重跑 1m03s 全數通過）：**19/19 全數抓到**（全 RFC 4 段合計 **54/54** 抓到；`mutate-stage1.toml` 至 `mutate-stage4.toml` 已全數刪除，並確認 `target/mutate/originals` 不存在）：
+    - `indexed_db_detach_uncommitted_skips_snapshot`（4s）
+    - `browser_resolve_write_blobs_skips_valid_check`（8s）
+    - `browser_resolve_write_blobs_broken_after_bounds`（重跑 7s）
+    - `browser_resolve_write_blobs_skips_end_check`（7s）
+    - `browser_classify_staged_blobs_remote_over_limit_payload_too_large`（7s）
+    - `browser_classify_staged_blobs_inline_over_limit_unknown`（7s）
+    - `browser_classify_staged_blobs_skips_broken`（重跑 7s）
+    - `browser_read_consumer_exact_accepts_truncation`（9s）
+    - `browser_submit_op_bypasses_nonempty_staging_queue`（9s）
+    - `browser_commit_bypasses_nonempty_staging_queue`（7s）
+    - `browser_abort_leaves_staging_queue`（7s）
+    - `browser_idb_blob_lease_drop_noop`（重跑 9s）
+    - `browser_on_event_skips_live_renderer_gate`（10s）
+    - `renderer_encode_idb_overflow_drops_broken_marker`（7s）
+    - `renderer_adopt_idb_event_skips_cursor`（6s）
+    - `dom_js_keypath_skips_blob_size`（174s）
+    - `dom_js_keypath_skips_blob_type`（78s）
+    - `dom_js_keypath_skips_file_name`（77s）
+    - `dom_js_keypath_skips_file_last_modified`（177s）
+  - WPT 收斂與納管：
+    - 於 `tests/wpt/include.txt` 納管 7 份上游測試（`IndexedDB/blob-composite-blob-reads.any.js`、`IndexedDB/blob-contenttype.any.js`、`IndexedDB/blob-delete-objectstore-db.any.js`、`IndexedDB/blob-valid-after-abort.any.js`、`IndexedDB/blob-valid-after-deletion.any.js`、`IndexedDB/blob-valid-before-commit.any.js`、`IndexedDB/keypath-special-identifiers.any.js`），移除 `clone-before-keypath-eval.any.js.ini` 與 `idbtransaction_abort.any.js.ini` 全部既有 `expected: FAIL`（僅保留 `serviceworker` `disabled`），並為含 `global=window,worker` 之 `blob-valid-after-abort.any.js` 與 `keypath-special-identifiers.any.js` 新增僅停用 `serviceworker` 的 `.ini`。
+    - 定向執行上述 9 份 `IndexedDB/` 與 `webmessaging/Channel_postMessage_Blob.any.js`、`html/infrastructure/safe-passing-of-structured-data/messagechannel.any.js`、`html/infrastructure/safe-passing-of-structured-data/window-postmessage.window.js`、`workers/semantics/structured-clone/{dedicated,shared}.html`（共 35 tests、979 checks，46s）：初跑 **972 expected、4 skipped、3 unexpected fail**（皆為 `/IndexedDB/blob-valid-after-abort.any.{html,worker,sharedworker}.html`，無其他失敗）；註：`html/infrastructure/safe-passing-of-structured-data/structured-clone.any.js` 未在 `tests/wpt/include.txt` 中由 runner 略過。
+    - 補上 `detach_active_uncommitted_blobs` 後重編 `machopo` 複跑 `IndexedDB/blob-valid-after-abort.any.js`（4 tests、7 checks）：**6 expected、1 skipped（`serviceworker`）、0 unexpected（OK）**。
+  - 文件收尾：更新 `docs/architecture.md`、`docs/limitations.md`、`crates/blob_storage/README.md`、`crates/indexed_db/README.md`、`rfcs/README.md`、`rfcs/0188-blob-structured-clone-and-idb-storage/README.md`（狀態改為 `✅ 已完成（2026-12-10）`）與本檔 `progress.md`。
+  - 靜態與格式檢查：`cargo fmt --check` 通過；`cargo clippy --workspace --all-targets -- -D warnings` 通過（0 warnings，11.37s）；`scripts/sanity.py` 全 7 項（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 604 份文件）通過；全部異動檔皆為 LF。
+  - 全 workspace 測試：`cargo test --workspace --no-fail-fast` 涵蓋 67 suites（編譯 6m18s、總耗時 9m59s；初跑 6,898 通過、3 失敗、2 略過；3 筆失敗皆為 `shell --test it` 於 976 項平行負載下與本段無關之時序雜訊：`automation_pipe::the_profiler_samples_the_pages_script` `[20590, 5316]`、`devtools_css::sheets_coming_and_going_are_told` `no CSS.styleSheetRemoved after 3.1s`、`webdriver::a_session_with_a_hung_page_ends_in_time` `4.1747308s`，以 `target\debug\deps\it-0c8685b1cbc4b236.exe <name> --exact` 依序單獨重跑分別於 `3.66s`、`1.43s`、`2.63s` 通過）。合計覆蓋 **67 suites、6,901 通過、0 失敗、2 略過**。

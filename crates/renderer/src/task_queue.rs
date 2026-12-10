@@ -639,12 +639,21 @@ impl MainThreadScheduler {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `msg` to worker `token`'s thread; dropped if it is no more.
-    fn post_to_worker(&self, token: WorkerToken, msg: RendererMsg) {
-        self.send_worker_task(
-            token,
-            crate::worker_thread::WorkerTask::Browser(Box::new(msg)),
-        );
+    /// `msg` to worker `token`'s thread; returns `Err(Box::new(msg))` if no route is registered.
+    fn try_post_to_worker(
+        &self,
+        token: WorkerToken,
+        msg: RendererMsg,
+    ) -> Result<(), Box<RendererMsg>> {
+        if let Some(tasks) = self.lock_routes().get(&token) {
+            crate::worker_thread::post_task(
+                tasks,
+                crate::worker_thread::WorkerTask::Browser(Box::new(msg)),
+            );
+            Ok(())
+        } else {
+            Err(Box::new(msg))
+        }
     }
 
     /// `task` to worker `token`'s thread; dropped if it is no more.
@@ -1108,7 +1117,12 @@ impl RendererSender {
             _ => None,
         };
         if let Some(worker) = worker_target {
-            scheduler.post_to_worker(worker, msg);
+            if let Err(undelivered) = scheduler.try_post_to_worker(worker, msg)
+                && let RendererMsg::IndexedDb { event, .. } = *undelivered
+            {
+                let transport = bridge.and_then(|b| b.blob_transport());
+                crate::blob::drop_unadopted_idb_event(transport.as_ref(), event);
+            }
             return Ok(());
         }
         // An answer the main thread waits for, not a task.

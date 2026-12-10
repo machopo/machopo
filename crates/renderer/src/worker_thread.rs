@@ -1282,8 +1282,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         Some(self.token)
     }
 
-    fn send_indexed_db(&self, request: protocol::indexed_db::IdbHostRequest) {
+    fn send_indexed_db(
+        &self,
+        mut request: protocol::indexed_db::IdbHostRequest,
+        blobs: Vec<dom::BlobData>,
+    ) {
+        let guards = crate::blob::encode_idb_request_blobs(&mut request, &blobs);
         let _ = self.to_browser.send(RendererHostMsg::IndexedDb(request));
+        drop(guards);
     }
 }
 
@@ -2120,7 +2126,9 @@ fn run_worker_loop(
                     });
                 }
                 RendererMsg::IndexedDb { event, .. } => {
-                    engine.indexed_db_event(event);
+                    let transport = blob_readers.borrow().transport();
+                    let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
+                    engine.indexed_db_event(adopted);
                 }
                 RendererMsg::Blob { event, .. } => {
                     match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {

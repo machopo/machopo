@@ -3718,8 +3718,9 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
         events.clear();
         engine.abort_transaction(client, tx_abort, IdbError::Abort, &mut events);
 
-        // Uncommitted ref is unreadable immediately after abort, and a new write of identical size
-        // must receive a strictly larger `blob_number` (no aliasing).
+        // Uncommitted ref retrieved before abort remains readable as a detached
+        // snapshot, and a subsequent write of identical size still receives a
+        // strictly larger `blob_number` (no aliasing).
         assert_eq!(
             engine.read_blob_chunk(
                 stale_ref.instance_id,
@@ -3728,7 +3729,7 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
                 0,
                 10,
             ),
-            Err(BlobError::NotReadable)
+            Ok(b"secret1234".to_vec())
         );
         let tx_after = TransactionId(next_tx);
         next_tx += 1;
@@ -3781,9 +3782,19 @@ fn schema_v2_blobs_savepoint_abort_high_water_and_deferred_gc_disk_and_memory() 
                 0,
                 10,
             ),
-            Err(BlobError::NotReadable)
+            Ok(b"secret1234".to_vec())
         );
         engine.release_blob(stale_ref.instance_id, stale_ref.blob_number.unwrap());
+        assert_eq!(
+            engine.read_blob_chunk(
+                stale_ref.instance_id,
+                stale_ref.blob_number.unwrap(),
+                stale_ref.size,
+                0,
+                10,
+            ),
+            Err(BlobError::NotReadable)
+        );
         engine.release_blob(
             v3_fresh.blobs[0].instance_id,
             v3_fresh.blobs[0].blob_number.unwrap(),

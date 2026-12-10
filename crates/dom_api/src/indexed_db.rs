@@ -18,7 +18,7 @@ use protocol::indexed_db::{
     EncodedIdbKey, IdbClientEvent, IdbCursorDirection, IdbDatabaseMetadata, IdbHostRequest,
     IdbIndexMetadata, IdbKeyPath, IdbKeyRange as WireKeyRange, IdbObjectStoreMetadata, IdbSource,
     IdbString, IdbTransactionMode, IdbWireError, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult,
-    IdbWireQuerySource, IdbWireRecord, IdbWireResolvedIndexKeys,
+    IdbWireQuerySource, IdbWireResolvedIndexKeys,
 };
 
 use crate::event_target;
@@ -32,7 +32,34 @@ use crate::{ApiCx, ApiError};
 /// Process-level outbound IndexedDB sender registered on a main-thread
 /// [`crate::ScriptEngine`].
 pub trait IndexedDbSink {
-    fn send(&self, request: IdbHostRequest);
+    fn send(&self, request: IdbHostRequest, blobs: Vec<dom::BlobData>);
+}
+
+/// Inbound [`IdbClientEvent`] paired with immediately adopted RAII
+/// `dom::BlobData` side tables (one entry per returned record carrying a
+/// value), so dropping the event on any early return releases host grants.
+#[derive(Debug, Clone)]
+pub struct AdoptedIdbEvent {
+    pub event: IdbClientEvent,
+    pub record_blobs: Vec<Vec<dom::BlobData>>,
+}
+
+impl AdoptedIdbEvent {
+    /// Wraps an [`IdbClientEvent`] carrying no browser-exported blob grants.
+    #[must_use]
+    pub fn plain(event: IdbClientEvent) -> Self {
+        Self {
+            event,
+            record_blobs: Vec::new(),
+        }
+    }
+}
+
+/// One scanned store record paired with its adopted blob side table handed to
+/// `ScriptHost::extract_idb_index_backfill`.
+pub struct IdbBackfillRecord {
+    pub key: EncodedIdbKey,
+    pub value: dom::StoredSerializedValue,
 }
 
 /// Cached `DOMException` fields returned by `IDBRequest.error` and
@@ -48,6 +75,7 @@ pub struct IdbDomErrorValue {
 pub struct IdbPreparedPut {
     pub key: Option<EncodedIdbKey>,
     pub value: BigBuffer,
+    pub blobs: Vec<dom::BlobData>,
     pub index_keys: Vec<IdbWireIndexKeys>,
 }
 
@@ -55,6 +83,7 @@ pub struct IdbPreparedPut {
 /// `IDBCursor.update`.
 pub struct IdbPreparedCursorUpdate {
     pub value: BigBuffer,
+    pub blobs: Vec<dom::BlobData>,
     pub index_keys: Vec<IdbWireResolvedIndexKeys>,
 }
 
@@ -81,7 +110,7 @@ pub enum IdbCursorField {
 
 /// Scanned store snapshot handed to `ScriptHost::extract_idb_index_backfill`.
 pub struct IdbBackfillInput {
-    pub records: Vec<IdbWireRecord>,
+    pub records: Vec<IdbBackfillRecord>,
     pub index_key_path_blob: Vec<u8>,
     pub multi_entry: bool,
     pub store_auto_increment: bool,
@@ -191,10 +220,18 @@ fn source_from_op_ids<O: OpFront>(op: &mut O, scope_id: u64, loader: u64) -> Opt
 }
 
 fn send_from_op<O: OpFront>(op: &mut O, request: IdbHostRequest) {
+    send_from_op_with_blobs(op, request, Vec::new());
+}
+
+fn send_from_op_with_blobs<O: OpFront>(
+    op: &mut O,
+    request: IdbHostRequest,
+    blobs: Vec<dom::BlobData>,
+) {
     if let Some(worker_host) = op.worker_global_host() {
-        worker_host.send_indexed_db(request);
+        worker_host.send_indexed_db(request, blobs);
     } else {
-        op.send_indexed_db(request);
+        op.send_indexed_db(request, blobs);
     }
 }
 
@@ -1479,6 +1516,17 @@ fn enqueue_request<'gc, O: OpFront>(
     info: StoreTxContext<'gc>,
     wire_op: IdbWireOp,
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
+    enqueue_request_with_blobs(op, cx, req_source, info, wire_op, Vec::new())
+}
+
+fn enqueue_request_with_blobs<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    req_source: ReqSource<'gc>,
+    info: StoreTxContext<'gc>,
+    wire_op: IdbWireOp,
+    blobs: Vec<dom::BlobData>,
+) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let Some(source) = source_from_op_ids(op, info.scope_id, info.loader) else {
         return Err(dom_error(
             ExceptionName::InvalidState,
@@ -1515,7 +1563,7 @@ fn enqueue_request<'gc, O: OpFront>(
             *pending_requests = pending_requests.saturating_add(1);
         }
     });
-    send_from_op(
+    send_from_op_with_blobs(
         op,
         IdbHostRequest::SubmitOp {
             source,
@@ -1523,6 +1571,7 @@ fn enqueue_request<'gc, O: OpFront>(
             request_id,
             op: wire_op,
         },
+        blobs,
     );
     Ok(request)
 }
@@ -1574,7 +1623,7 @@ fn object_store_write<'gc, O: OpFront>(
     let info = check_store_request_preconditions(cx, this, true, method)?;
     let store_id = info.store_id;
     mark_store_has_writes(cx, info.tx, store_id);
-    enqueue_request(
+    enqueue_request_with_blobs(
         op,
         cx,
         ReqSource::Store(this),
@@ -1583,9 +1632,11 @@ fn object_store_write<'gc, O: OpFront>(
             store_id,
             key: prepared.key.clone(),
             value: prepared.value.clone(),
+            blobs: Vec::new(),
             index_keys: prepared.index_keys.clone(),
             no_overwrite,
         },
+        prepared.blobs.clone(),
     )
 }
 
@@ -1856,7 +1907,7 @@ fn enqueue_open_cursor<'gc, O: OpFront>(
             got_value: false,
             key_bytes: Vec::new(),
             primary_key_bytes: Vec::new(),
-            value_bytes: None,
+            value: None,
             store_auto_increment,
             store_key_path_blob,
         },
@@ -2858,7 +2909,7 @@ fn dispatch_cursor_step<'gc, O: OpFront>(
             *pending_requests = pending_requests.saturating_add(1);
         }
     });
-    send_from_op(
+    send_from_op_with_blobs(
         op,
         IdbHostRequest::SubmitOp {
             source,
@@ -2866,6 +2917,7 @@ fn dispatch_cursor_step<'gc, O: OpFront>(
             request_id,
             op: wire_op,
         },
+        Vec::new(),
     );
     Ok(())
 }
@@ -3042,7 +3094,7 @@ pub(crate) fn cursor_update<'gc, O: OpFront>(
     }
     mark_store_has_writes(cx, info.tx, info.store_id);
     let cursor_id = info.cursor_id;
-    enqueue_request(
+    enqueue_request_with_blobs(
         op,
         cx,
         ReqSource::Cursor(this),
@@ -3057,8 +3109,10 @@ pub(crate) fn cursor_update<'gc, O: OpFront>(
         IdbWireOp::CursorUpdate {
             cursor_id,
             value: prepared.value.clone(),
+            blobs: Vec::new(),
             index_keys: prepared.index_keys.clone(),
         },
+        prepared.blobs.clone(),
     )
 }
 
@@ -3365,8 +3419,12 @@ pub(crate) fn transaction_abort<'gc, O: OpFront>(
 pub fn handle_event<H: ScriptHost>(
     host: &mut H,
     context: &Persistent<ExecutionContext>,
-    event: IdbClientEvent,
+    adopted: AdoptedIdbEvent,
 ) {
+    let AdoptedIdbEvent {
+        event,
+        record_blobs,
+    } = adopted;
     match event {
         IdbClientEvent::DatabasesResult { request_id, result } => {
             let promise_id =
@@ -3718,7 +3776,14 @@ pub fn handle_event<H: ScriptHost>(
             request_id,
             result,
         } => {
-            handle_op_result(host, context, transaction_id, request_id, result);
+            handle_op_result(
+                host,
+                context,
+                transaction_id,
+                request_id,
+                result,
+                record_blobs,
+            );
         }
         IdbClientEvent::TransactionComplete { transaction_id } => {
             settle_transaction(host, context, transaction_id, None);
@@ -3956,6 +4021,7 @@ fn handle_op_result<H: ScriptHost>(
     transaction_id: u64,
     request_id: u64,
     result: Result<IdbWireOpResult, IdbWireError>,
+    record_blobs: Vec<Vec<dom::BlobData>>,
 ) {
     if request_id == 0 {
         if let Err(err) = result {
@@ -3998,10 +4064,21 @@ fn handle_op_result<H: ScriptHost>(
         }
         match result {
             Ok(IdbWireOpResult::Records(records)) => {
+                let mut blob_iter = record_blobs.into_iter();
+                let backfill_records = records
+                    .into_iter()
+                    .map(|rec| IdbBackfillRecord {
+                        key: rec.key,
+                        value: dom::StoredSerializedValue {
+                            bytes: Vec::from(rec.value),
+                            blobs: blob_iter.next().unwrap_or_default(),
+                        },
+                    })
+                    .collect();
                 let entries = host.extract_idb_index_backfill(
                     context,
                     IdbBackfillInput {
-                        records,
+                        records: backfill_records,
                         index_key_path_blob: entry.index_key_path_blob,
                         multi_entry: entry.multi_entry,
                         store_auto_increment: entry.store_auto_increment,
@@ -4115,13 +4192,17 @@ fn handle_op_result<H: ScriptHost>(
             Ok(wire_res) => {
                 let kind = match wire_res {
                     IdbWireOpResult::Cursor(Some(entry)) => {
+                        let blobs = record_blobs.into_iter().next().unwrap_or_default();
                         if let Some(cursor) = cx.idb_request_cursor(req) {
                             cx.with_idb_cursor(cursor, |st| {
                                 st.got_value = true;
                                 st.key_bytes = Vec::from(entry.key.into_big_buffer());
                                 st.primary_key_bytes =
                                     Vec::from(entry.primary_key.into_big_buffer());
-                                st.value_bytes = entry.value.map(Vec::from);
+                                st.value = entry.value.map(|raw| dom::StoredSerializedValue {
+                                    bytes: Vec::from(raw),
+                                    blobs,
+                                });
                             });
                             cx.clear_idb_cursor_caches(cursor);
                             IdbRequestResultKind::Cursor
@@ -4133,12 +4214,13 @@ fn handle_op_result<H: ScriptHost>(
                         if let Some(cursor) = cx.idb_request_cursor(req) {
                             cx.with_idb_cursor(cursor, |st| {
                                 st.got_value = false;
+                                st.value = None;
                             });
                             cx.set_idb_request_cursor(req, None);
                         }
                         IdbRequestResultKind::Null
                     }
-                    other => wire_result_to_kind(other, store_kp_blob),
+                    other => wire_result_to_kind(other, record_blobs, store_kp_blob),
                 };
                 cx.with_idb_state(req, |state| {
                     if let IdbTargetState::Request {
@@ -4204,8 +4286,10 @@ fn handle_op_result<H: ScriptHost>(
 
 fn wire_result_to_kind(
     result: IdbWireOpResult,
+    record_blobs: Vec<Vec<dom::BlobData>>,
     store_key_path_blob: Option<Vec<u8>>,
 ) -> IdbRequestResultKind {
+    let mut blob_iter = record_blobs.into_iter();
     match result {
         IdbWireOpResult::Unit
         | IdbWireOpResult::OptionalValue(None)
@@ -4214,24 +4298,49 @@ fn wire_result_to_kind(
         IdbWireOpResult::OptionalKey(key) => {
             IdbRequestResultKind::OptionalKey(key.map(|k| Vec::from(k.into_big_buffer())))
         }
-        IdbWireOpResult::OptionalValue(Some(value)) => IdbRequestResultKind::Value {
-            bytes: Vec::from(value),
+        IdbWireOpResult::OptionalValue(Some(entry)) => IdbRequestResultKind::Value {
+            value: dom::StoredSerializedValue {
+                bytes: Vec::from(entry.value),
+                blobs: blob_iter.next().unwrap_or_default(),
+            },
             inject_key: None,
             inject_key_path_blob: None,
         },
         IdbWireOpResult::OptionalRecord(Some(rec)) => IdbRequestResultKind::Value {
-            bytes: Vec::from(rec.value),
+            value: dom::StoredSerializedValue {
+                bytes: Vec::from(rec.value),
+                blobs: blob_iter.next().unwrap_or_default(),
+            },
             inject_key: Some(Vec::from(rec.key.into_big_buffer())),
             inject_key_path_blob: store_key_path_blob,
         },
         IdbWireOpResult::Values(values) => IdbRequestResultKind::Values {
-            entries: values.into_iter().map(|v| (Vec::from(v), None)).collect(),
+            entries: values
+                .into_iter()
+                .map(|entry| {
+                    (
+                        dom::StoredSerializedValue {
+                            bytes: Vec::from(entry.value),
+                            blobs: blob_iter.next().unwrap_or_default(),
+                        },
+                        None,
+                    )
+                })
+                .collect(),
             inject_key_path_blob: None,
         },
         IdbWireOpResult::Records(records) => IdbRequestResultKind::Values {
             entries: records
                 .into_iter()
-                .map(|r| (Vec::from(r.value), Some(Vec::from(r.key.into_big_buffer()))))
+                .map(|r| {
+                    (
+                        dom::StoredSerializedValue {
+                            bytes: Vec::from(r.value),
+                            blobs: blob_iter.next().unwrap_or_default(),
+                        },
+                        Some(Vec::from(r.key.into_big_buffer())),
+                    )
+                })
                 .collect(),
             inject_key_path_blob: store_key_path_blob,
         },

@@ -1184,27 +1184,6 @@ pub(crate) fn serialize_for_storage<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> Option<dom::StoredSerializedValue> {
     let cloned_blobs = Cell::new(Vec::new());
-    let bytes = serialize_for_storage_inner(scope, value, Some(&cloned_blobs))?;
-    Some(dom::StoredSerializedValue {
-        bytes,
-        blobs: cloned_blobs.into_inner(),
-    })
-}
-
-/// Like [`serialize_for_storage`], rejecting `Blob` / `File` wrappers at visit
-/// time for storage backends that still carry wire bytes alone.
-pub(crate) fn serialize_for_storage_bytes<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> Option<Vec<u8>> {
-    serialize_for_storage_inner(scope, value, None)
-}
-
-fn serialize_for_storage_inner<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-    cloned_blobs: Option<&Cell<Vec<dom::BlobData>>>,
-) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
     let serializer = v8::ValueSerializer::new(
         scope,
@@ -1213,16 +1192,21 @@ fn serialize_for_storage_inner<'s>(
             transferred_bitmaps: Vec::new(),
             offscreen_canvases: Vec::new(),
             cloned_bitmaps: None,
-            cloned_blobs,
+            cloned_blobs: Some(&cloned_blobs),
             shared: None,
             wasm_modules: None,
         }),
     );
     serializer.write_header();
-    match serializer.write_value(context, value) {
-        Some(true) => Some(serializer.release()),
-        _ => None,
-    }
+    let bytes = match serializer.write_value(context, value) {
+        Some(true) => serializer.release(),
+        _ => return None,
+    };
+    drop(serializer);
+    Some(dom::StoredSerializedValue {
+        bytes,
+        blobs: cloned_blobs.into_inner(),
+    })
 }
 
 /// Deserializes a [`dom::StoredSerializedValue`] produced by

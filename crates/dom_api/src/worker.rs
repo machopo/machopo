@@ -194,8 +194,12 @@ pub trait WorkerGlobalHost {
 
     /// Forwards an IndexedDB request directly from the worker thread to the
     /// browser IO thread.
-    fn send_indexed_db(&self, request: protocol::indexed_db::IdbHostRequest) {
-        let _ = request;
+    fn send_indexed_db(
+        &self,
+        request: protocol::indexed_db::IdbHostRequest,
+        blobs: Vec<dom::BlobData>,
+    ) {
+        let _ = (request, blobs);
     }
 }
 

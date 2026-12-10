@@ -207,6 +207,7 @@ pub(crate) struct DatabaseStore {
     next_store_id: i64,
     next_index_id: i64,
     next_blob_number: i64,
+    committed_next_blob_number: i64,
     stores: BTreeMap<i64, StoreRecord>,
 }
 
@@ -545,6 +546,7 @@ impl DatabaseStore {
             next_store_id: 1,
             next_index_id: 1,
             next_blob_number: 1,
+            committed_next_blob_number: 1,
             stores: BTreeMap::new(),
         };
         store.reload_metadata().map_err(|err| match err {
@@ -621,6 +623,31 @@ impl DatabaseStore {
         Ok(())
     }
 
+    pub(crate) fn committed_next_blob_number(&self) -> i64 {
+        self.committed_next_blob_number
+    }
+
+    /// Reads the entire contents of `blob_number` into memory when its byte
+    /// length fits within `max_bytes`. Used right before rolling back a write
+    /// transaction so uncommitted blobs already returned to script stay
+    /// readable as immutable snapshots after `txn.abort()`.
+    pub(crate) fn read_blob_all(&mut self, blob_number: i64, max_bytes: usize) -> Option<Vec<u8>> {
+        let blob = self
+            .db
+            .connection()
+            .blob_open(MAIN_DB, "blobs", "data", blob_number, true)
+            .ok()?;
+        let len = blob.len();
+        if len > max_bytes {
+            return None;
+        }
+        let mut buf = vec![0_u8; len];
+        if len > 0 {
+            blob.read_at_exact(&mut buf, 0).ok()?;
+        }
+        Some(buf)
+    }
+
     /// Reads up to `max_len` bytes from row `blob_number` at `offset`.
     pub(crate) fn read_blob_chunk(
         &mut self,
@@ -695,7 +722,9 @@ impl DatabaseStore {
         self.db
             .connection()
             .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(map_sqlite_err)
+            .map_err(map_sqlite_err)?;
+        self.committed_next_blob_number = self.next_blob_number;
+        Ok(())
     }
 
     pub(crate) fn commit_write(&mut self) -> Result<(), StoreError> {

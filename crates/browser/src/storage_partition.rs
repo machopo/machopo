@@ -549,6 +549,7 @@ impl StoragePartition {
         let blobs = BlobStorageContext::new(network.runtime_handle());
         let live_renderers = LiveRendererGate::default();
         let ports = crate::port_router::PortRouting::new(blobs.clone(), live_renderers.clone());
+        let indexed_db = IndexedDbHost::new(profile, blobs.clone(), live_renderers.clone());
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network,
@@ -558,7 +559,7 @@ impl StoragePartition {
             resolved_post_bodies: ResolvedPostBodies::default(),
             resolved_blobs: ResolvedBlobStore::default(),
             dom_storage: DomStorageContext::new(profile)?,
-            indexed_db: IndexedDbHost::new(profile),
+            indexed_db,
             ports,
             content_settings: ContentSettings::new(profile)?,
         })
@@ -688,6 +689,7 @@ impl StoragePartition {
         self.resolved_post_bodies.clear();
         self.resolved_blobs.clear();
         self.ports.clear();
+        self.indexed_db.clear_staging();
         self.blobs.close();
         self.content_settings.close();
         self.dom_storage.close();
