@@ -1655,6 +1655,7 @@ pub fn install(
     is_secure_context: bool,
 ) {
     state::install(scope, kind);
+    crate::streams::install(scope, global);
     let window = kind == GlobalKind::Window;
     let names = INTERFACES
         .iter()

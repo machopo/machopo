@@ -40,6 +40,7 @@ mod pairs;
 mod platform_tasks;
 mod serialize;
 mod state;
+mod streams;
 pub mod strings;
 mod templates;
 mod webdriver;

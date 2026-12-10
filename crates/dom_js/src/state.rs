@@ -192,6 +192,8 @@ pub(crate) struct Caches {
     pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
     /// Boxed remote blob streaming sink and active consumer roots.
     pub(crate) blob_reads: Box<RemoteBlobState>,
+    /// Isolate-scoped V8 templates for Web Streams (no per-context roots).
+    pub(crate) streams: Box<crate::streams::StreamsCache>,
 }
 
 /// Per-thread outbound remote blob stream sink, in-flight consumer roots, and
@@ -336,6 +338,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 worker_global_host: None,
                 indexed_db: Box::new(crate::indexed_db::IdbState::default()),
                 blob_reads: Box::new(RemoteBlobState::default()),
+                streams: Box::new(crate::streams::StreamsCache::default()),
             },
             templates: (0..slots).map(|_| None).collect(),
             secure_members: (0..slots).map(|_| None).collect(),
