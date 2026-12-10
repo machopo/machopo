@@ -519,6 +519,20 @@ impl FrameView {
         &self.web_fonts
     }
 
+    /// Releases `@font-face` runtime state and cache references owned by this
+    /// view and every nested child view (when detached or navigated away).
+    pub(crate) fn release_web_fonts_tree(&self) {
+        let mut store = self.web_fonts.borrow_mut();
+        self.release_web_fonts_into(&mut store);
+    }
+
+    fn release_web_fonts_into(&self, store: &mut crate::web_fonts::WebFontStore) {
+        store.release_document(self.document_node);
+        for child in &self.children {
+            child.release_web_fonts_into(store);
+        }
+    }
+
     fn invalidate_web_fonts(&mut self) {
         self.box_tree = None;
         self.needs_layout = true;
@@ -956,7 +970,12 @@ impl FrameView {
             .iter_mut()
             .find(|child| child.owner.is_some_and(|(_, id)| id == frame))
         {
-            Some(old) => *old = view,
+            Some(old) => {
+                if old.document_node != view.document_node {
+                    old.release_web_fonts_tree();
+                }
+                *old = view;
+            }
             None => at.children.push(view),
         }
         at.paint_dirty = true;
@@ -965,8 +984,13 @@ impl FrameView {
     /// Child frame `frame`'s view gone, with those below it.
     pub(crate) fn remove_child(&mut self, frame: dom_api::FrameId) -> bool {
         let before = self.children.len();
-        self.children
-            .retain(|child| child.owner.is_none_or(|(_, id)| id != frame));
+        self.children.retain(|child| {
+            let remove = child.owner.is_some_and(|(_, id)| id == frame);
+            if remove {
+                child.release_web_fonts_tree();
+            }
+            !remove
+        });
         if self.children.len() != before {
             self.paint_dirty = true;
             self.needs_pre_paint = true;
@@ -3044,6 +3068,9 @@ impl Frame {
 
     /// Another document's view, the token and the text kept.
     pub(crate) fn show(&mut self, view: FrameView, document: NodeId) {
+        if self.view.document_node != view.document_node {
+            self.view.release_web_fonts_tree();
+        }
         self.view = view;
         self.document = document;
         self.selected = document;

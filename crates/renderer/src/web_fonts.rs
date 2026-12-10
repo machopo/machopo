@@ -1475,4 +1475,106 @@ mod tests {
         assert!(swap_svg > 0, "SVG DrawGlyphs must render during swap");
         assert!(swap_dec > 0, "DOM text-decoration must render during swap");
     }
+
+    #[test]
+    fn frame_view_replace_and_remove_child_releases_descendant_web_fonts() {
+        let mut dom = dom::Dom::new();
+        let make_doc = |dom: &mut dom::Dom| {
+            let root = html::parser::parse_document(dom, "<!DOCTYPE html>", true)
+                .root()
+                .clone();
+            let id = dom.read(|cx| cx.node_id(root.get(cx.gc)));
+            (root, id)
+        };
+        let (parent_root, parent_id) = make_doc(&mut dom);
+        let (child_root, child_id) = make_doc(&mut dom);
+        let (grand_root, grand_id) = make_doc(&mut dom);
+        let (replacement_root, replacement_id) = make_doc(&mut dom);
+
+        let web_fonts = WebFonts::default();
+        let frame_token = LocalFrameToken([9; 16]);
+        let origin = FontOriginKey::Tuple("https://a.example".into());
+        let now = Instant::now();
+        let mut parent = crate::frame_view::FrameView::new(
+            parent_root,
+            parent_id,
+            crate::frame_view::next_document_id(),
+            gfx::SystemColors::default(),
+        );
+        parent.set_web_fonts(web_fonts.clone());
+        let child_frame = dom_api::FrameId(2);
+        let grand_frame = dom_api::FrameId(3);
+        let mut child = crate::frame_view::FrameView::new(
+            child_root,
+            child_id,
+            crate::frame_view::next_document_id(),
+            gfx::SystemColors::default(),
+        )
+        .into_child(child_frame, doc(100));
+        let grand = crate::frame_view::FrameView::new(
+            grand_root,
+            grand_id,
+            crate::frame_view::next_document_id(),
+            gfx::SystemColors::default(),
+        )
+        .into_child(grand_frame, doc(101));
+        child.show_new_child(child_id, grand);
+        parent.show_new_child(parent_id, child);
+
+        {
+            let mut store = web_fonts.borrow_mut();
+            let r_child = parse_rules(
+                r#"@font-face { font-family: C; src: url("https://a.example/c.ttf"); }"#,
+            );
+            let r_grand = parse_rules(
+                r#"@font-face { font-family: G; src: url("https://a.example/g.ttf"); }"#,
+            );
+            store.sync_rules(child_id, r_child);
+            store.sync_rules(grand_id, r_grand);
+            let cid = face_ids(&store, child_id);
+            let gid = face_ids(&store, grand_id);
+            store.activate_faces(child_id, &cid, &origin, now, |_| None);
+            store.activate_faces(grand_id, &gid, &origin, now, |_| None);
+            for (idx, queued) in store
+                .take_queued_fetches_matching(|_| true)
+                .into_iter()
+                .enumerate()
+            {
+                assert!(store.mark_fetch_sent(&queued.key, frame_token, 500 + idx as u64));
+            }
+            assert_eq!(store.cache_entry_count_for_testing(), 2);
+        }
+
+        // Replacing `child` releases both `child` and nested `grand`.
+        let replacement = crate::frame_view::FrameView::new(
+            replacement_root,
+            replacement_id,
+            crate::frame_view::next_document_id(),
+            gfx::SystemColors::default(),
+        )
+        .into_child(child_frame, doc(100));
+        parent.show_child(None, replacement);
+        {
+            let mut store = web_fonts.borrow_mut();
+            let mut cancels = store.take_orphan_cancels_for(frame_token);
+            cancels.sort_unstable();
+            assert_eq!(cancels, vec![500, 501]);
+            assert_eq!(store.cache_entry_count_for_testing(), 0);
+
+            let r_rep = parse_rules(
+                r#"@font-face { font-family: R; src: url("https://a.example/r.ttf"); }"#,
+            );
+            store.sync_rules(replacement_id, r_rep);
+            let rid = face_ids(&store, replacement_id);
+            store.activate_faces(replacement_id, &rid, &origin, now, |_| None);
+            let queued = store.take_queued_fetches_matching(|_| true);
+            assert!(store.mark_fetch_sent(&queued[0].key, frame_token, 502));
+        }
+
+        // Removing `child_frame` releases `replacement` and queues its cancel.
+        assert!(parent.remove_child(child_frame));
+        let mut store = web_fonts.borrow_mut();
+        assert_eq!(store.take_orphan_cancels_for(frame_token), vec![502]);
+        assert_eq!(store.cache_entry_count_for_testing(), 0);
+    }
 }

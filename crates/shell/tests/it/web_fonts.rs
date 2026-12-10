@@ -12,6 +12,7 @@ use net::test_server::{Route, TestServer};
 use shell::headless;
 
 static AHEM: &[u8] = include_bytes!("../../../../resources/test_fonts/Ahem.ttf");
+static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
 
 fn start_server(routes: &[(&str, Route)]) -> TestServer {
     TestServer::start(
@@ -177,4 +178,177 @@ fn web_fonts_load_cors_lazy_data_and_canvas() {
             "cross-origin font request must include Origin header"
         );
     }
+}
+
+#[test]
+fn web_fonts_dynamic_updates_iframe_isolation_and_shadow_scope() {
+    let html = r#"<!DOCTYPE html>
+<meta charset="utf-8">
+<style id="doc-style">
+  @font-face {
+    font-family: DocShared;
+    src: url("/doc-shared.ttf") format("truetype");
+  }
+  @font-face {
+    font-family: DocForShadow;
+    src: url("/doc-for-shadow.ttf") format("truetype");
+  }
+  span { font-size: 20px; display: inline-block; }
+</style>
+<span id="base" style="font-family: sans-serif">iiii</span>
+<span id="doc-shared" style="font-family: DocShared, sans-serif">iiii</span>
+<span id="dyn" style="font-family: DynFace, sans-serif">iiii</span>
+<span id="adopted" style="font-family: AdoptedFace, sans-serif">iiii</span>
+<span id="frame-leak" style="font-family: IframeOnly, sans-serif">iiii</span>
+<span id="shadow-leak" style="font-family: ShadowOnly, sans-serif">iiii</span>
+<div id="host"></div>
+<iframe id="child" src="/iframe.html"></iframe>
+<script>
+  const w = el => Math.round(el.getBoundingClientRect().width);
+  const waitForWidth = (el, expected) => new Promise(resolve => {
+    const check = () => {
+      if (w(el) === expected) resolve(w(el));
+      else requestAnimationFrame(check);
+    };
+    check();
+  });
+
+  window.addEventListener("load", async () => {
+    const base = w(document.getElementById("base"));
+    const dyn = document.getElementById("dyn");
+    const adopted = document.getElementById("adopted");
+    const frameLeak = document.getElementById("frame-leak");
+    const shadowLeak = document.getElementById("shadow-leak");
+
+    // 1. Dynamically inserted <style> synced with Lato, then mutated via CSSOM to Ahem.
+    const style = document.createElement("style");
+    style.textContent = `@font-face { font-family: DynFace; src: url("/lato.ttf") format("truetype"); }`;
+    document.head.appendChild(style);
+    void w(dyn);
+    const rule = style.sheet.cssRules[0];
+    rule.style.src = 'url("/dyn-ahem.ttf") format("truetype")';
+    const afterMutate = await waitForWidth(dyn, 80);
+
+    // 2. Disabling and re-enabling the stylesheet reverts to fallback and reloads cleanly.
+    style.disabled = true;
+    const afterDisable = w(dyn);
+    style.disabled = false;
+    const afterEnable = await waitForWidth(dyn, 80);
+
+    // 3. deleteRule reverts width back to fallback.
+    style.sheet.deleteRule(0);
+    const afterDelete = w(dyn);
+
+    // 4. Constructed adoptedStyleSheets adds and removes @font-face cleanly.
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`@font-face { font-family: AdoptedFace; src: url("/adopted-ahem.ttf") format("truetype"); }`);
+    document.adoptedStyleSheets = [sheet];
+    const afterAdopt = await waitForWidth(adopted, 80);
+    document.adoptedStyleSheets = [];
+    const afterUnadopt = w(adopted);
+
+    // 5. Same-origin iframe font stays scoped to the child document; removing the iframe stays clean.
+    const childEl = document.getElementById("child");
+    const iframeW = w(childEl.contentDocument.getElementById("inside"));
+    const parentFrameLeak = w(frameLeak);
+    childEl.remove();
+
+    // 6. Shadow DOM lazily triggers and inherits document @font-face; shadow-declared @font-face is ignored and does not leak.
+    const sr = document.getElementById("host").attachShadow({ mode: "open" });
+    sr.innerHTML = `
+      <style>
+        @font-face { font-family: ShadowOnly; src: url("/shadow-only.ttf") format("truetype"); }
+        span { font-size: 20px; display: inline-block; }
+      </style>
+      <span id="s-doc" style="font-family: DocForShadow, sans-serif">iiii</span>
+      <span id="s-own" style="font-family: ShadowOnly, sans-serif">iiii</span>
+    `;
+    const shadowDocW = await waitForWidth(sr.getElementById("s-doc"), 80);
+    const shadowOwnW = w(sr.getElementById("s-own"));
+    const lightShadowLeak = w(shadowLeak);
+
+    testRunner.reportHarnessResults([
+      `base=${base}`,
+      `mutate=${afterMutate}`,
+      `disable=${afterDisable}`,
+      `enable=${afterEnable}`,
+      `del=${afterDelete}`,
+      `adopt=${afterAdopt}`,
+      `unadopt=${afterUnadopt}`,
+      `iframe=${iframeW}`,
+      `frameLeak=${parentFrameLeak}`,
+      `shadowDoc=${shadowDocW}`,
+      `shadowOwn=${shadowOwnW}`,
+      `shadowLeak=${lightShadowLeak}`,
+    ].join(" "));
+  });
+</script>"#;
+    let iframe_html = r#"<!DOCTYPE html>
+<style>
+  @font-face { font-family: DocShared; src: url("/doc-shared.ttf") format("truetype"); }
+  @font-face { font-family: IframeOnly; src: url("/iframe-ahem.ttf") format("truetype"); }
+  span { font-size: 20px; display: inline-block; font-family: IframeOnly, sans-serif; }
+</style>
+<span id="shared" style="font-family: DocShared, sans-serif">iiii</span>
+<span id="inside">iiii</span>"#;
+    let srv = start_server(&[
+        (
+            "/index.html",
+            Route::ok("text/html; charset=utf-8", html.as_bytes().to_vec()),
+        ),
+        (
+            "/iframe.html",
+            Route::ok("text/html; charset=utf-8", iframe_html.as_bytes().to_vec()),
+        ),
+        ("/doc-shared.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+        ("/doc-for-shadow.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+        ("/lato.ttf", Route::ok("font/ttf", LATO.to_vec())),
+        ("/dyn-ahem.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+        ("/adopted-ahem.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+        ("/iframe-ahem.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+        ("/shadow-only.ttf", Route::ok("font/ttf", AHEM.to_vec())),
+    ]);
+    let result = headless::run_testharness(
+        &srv.url("/index.html"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("dynamic font page reports");
+    let parts: HashMap<&str, i32> = result
+        .split_whitespace()
+        .map(|entry| {
+            let (k, v) = entry.split_once('=').expect("key=value entry");
+            (k, v.parse::<i32>().expect("integer width"))
+        })
+        .collect();
+    let base = parts["base"];
+    assert!(
+        base < 60,
+        "expected proportional fallback baseline: {result}"
+    );
+    assert_eq!(parts["mutate"], 80, "{result}");
+    assert_eq!(parts["disable"], base, "{result}");
+    assert_eq!(parts["enable"], 80, "{result}");
+    assert_eq!(parts["del"], base, "{result}");
+    assert_eq!(parts["adopt"], 80, "{result}");
+    assert_eq!(parts["unadopt"], base, "{result}");
+    assert_eq!(parts["iframe"], 80, "{result}");
+    assert_eq!(parts["frameLeak"], base, "{result}");
+    assert_eq!(parts["shadowDoc"], 80, "{result}");
+    assert_eq!(parts["shadowOwn"], base, "{result}");
+    assert_eq!(parts["shadowLeak"], base, "{result}");
+
+    let requests = srv.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.target == "/doc-shared.ttf")
+            .count(),
+        1,
+        "same-origin parent and iframe sharing a @font-face URL must deduplicate in FontResourceCache"
+    );
+    assert!(
+        !requests.iter().any(|r| r.target == "/shadow-only.ttf"),
+        "shadow-declared @font-face must remain ignored and unfetched"
+    );
 }

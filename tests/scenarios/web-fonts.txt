@@ -1,0 +1,15 @@
+# about:demo's @font-face section decodes an embedded WOFF 1.0 data: URL on the
+# background font decoder thread, limits glyphs via unicode-range: U+0069 so
+# "iiii" renders at 72px while "llll" stays in fallback, matches 72px in 2D
+# canvas measureText(), and visibly reverts and restores when toggled via CSSOM.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #web-fonts-demo
+wait-text #wf-status "loaded (72px, range=ok, canvas=72px, rule=5)"
+capture loaded
+click #wf-toggle
+wait-text #wf-status "disabled (rule=5)"
+expect-differs loaded #wf-preview
+click #wf-toggle
+wait-text #wf-status "loaded (72px, range=ok, canvas=72px, rule=5)"

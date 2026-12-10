@@ -1,9 +1,9 @@
 # RFC 0186：`@font-face` Web Fonts
 
 - 開始日期：2026-12-10
-- 狀態：🚧 已排程：2026-12-10
+- 狀態：✅ 已完成：2026-12-10
 - 細節：無
-- 進度：`progress.md`
+- 進度：`progress.md`（完整驗收項目、測試與 mutation test 結果見該檔）
 
 ## 摘要
 
@@ -40,11 +40,10 @@
 - C++ `ots`（OpenType Sanitizer）式完整表重寫：依賴純 safe Rust 容器解碼的嚴格邊界檢查、解壓上限，以及 `read-fonts`／`skrifa`／`harfrust` 的安全讀取與 `unitsPerEm != 0` 過濾。
 - CSP `font-src` 強制攔截（`crates/net/src/csp.rs` 目前僅強制 `frame-ancestors`，其餘 subresource directive 尚未啟用）。
 
-### 預計解決或縮小的 `docs/limitations.md` 條目
+### 已解決或縮小的 `docs/limitations.md` 條目
 
-- 字型條目：移除「沒有 web font：`@font-face` 忽略」，改為記錄仍缺 CSS Font Loading API（`document.fonts`、`FontFace`）、metric override descriptor 與 worker Web Font。
-- CSSOM 規則清單條目：補充支援頂層與條件群組規則內的 `@font-face` 與 `CSSFontFaceRule`（仍維持巢狀 style rule 內禁止 `@font-face`）。
-- 若在 renderer 新增獨立的惰性背景字型解碼執行緒，同步更新 `docs/architecture.md` 的 renderer thread 說明。
+- 已將原「沒有 web font：`@font-face` 忽略」更新為記錄仍缺 CSS Font Loading API（`document.fonts`、`FontFace`）、worker／`OffscreenCanvas` Web Font、shadow root 內宣告的 `@font-face`、metric override descriptor、`@font-face` 內 `font-feature-settings`／`font-variation-settings`、舊格式與 `ots` 重寫消毒（及 `font-style: oblique <angle>` 尚未帶角度）。
+- 已於 at-rule 與 CSSOM 規則清單條目補上 `@font-face`、`CSSFontFaceRule` 與 `CSSFontFaceDescriptors`，並更新 DevTools Styles 敘述與 `docs/architecture.md` 的 `FontDecoder` 惰性執行緒／`GetFontUniqueName` IPC／`ActiveFontFace` 說明。
 
 ## 設計概要
 
@@ -83,7 +82,7 @@
 
 ### 2. `@font-face` 解析、`RuleSet` 收集與 `CSSFontFaceRule`（`crates/css`、`crates/style`、`crates/dom`、`crates/dom_api`、`crates/dom_js`）
 
-- 在 `crates/css/src/stylesheet.rs` 新增 `FontFaceRule` 與 `CssRule::FontFace(Arc<FontFaceRule>)`，解析下列描述子（無效宣告忽略該條描述子而不丟棄整條規則，重複描述子採最後一條有效值）：
+- 在 `crates/css/src/font_face.rs` 與 `crates/css/src/stylesheet.rs` 新增 `FontFaceRule` 與 `CssRule::FontFace(Arc<FontFaceRule>)`（並於 `parse_descriptor_value()` 先檢查尾端 `!important` 再切 forgiving `src`），解析下列描述子（無效宣告忽略該條描述子而不丟棄整條規則，重複描述子採最後一條有效值）：
   - `font-family`：單一 `<family-name>`（字串或自訂識別字，拒絕 CSS-wide 關鍵字與 generic family 關鍵字）。
   - `src`：forgiving 逗號分隔候選清單（單一項目語法錯誤僅丟棄該項目，全部無效時才整條失效），支援 `url(<string|url>) [format(<string|ident>)] [tech(<keyword>#)]`（夾帶 stylesheet 的 `CssUrlData`）與 `local(<family-name>)`；解析期保留所有語法合法項目於 CSSOM，第 3 階段挑選來源時再依支援清單過濾（`2-3A`）。
   - `font-weight`：`auto`、單值或兩值範圍（`normal`＝`400`、`bold`＝`700`、數值 `1..=1000`，允許反序並保留宣告順序供序列化）。
@@ -98,11 +97,11 @@
 ### 3. Per-document `DocumentFontSet` 與 `FontSelector` 整合（`crates/text`、`crates/layout`，`3A`）
 
 - **不可變快照**：在 `crates/text` 新增 `DocumentFontSet`，持有：
-  - `id: u64`：由全域單調計數器（`base::SequenceNumber`）配置；無任何 `@font-face` 的文件不掛載快照（視同 `id = 0`）。
+  - `id: u64`：由每個 renderer 實例 `WebFontStore` 內的 `base::SequenceNumber<u64>` 供給 `NonZeroU64`（不設 process 全域 `static` 計數器，以守住 process 邊界）；無任何 `@font-face` 的文件不掛載快照（視同 `id = 0`）。
   - 依 ASCII case-insensitive family 名稱分組的 face 清單（維持 `@layer` 與反向宣告序）。每個 face 紀錄：descriptor 範圍（`stretch`、`style`、`weight`）、排序後的 `unicode-range` 切片、唯一 face 識別碼、目前載入狀態（`Unloaded`／`Loading`／`Loaded(Blob<u8>, u32)`／`Failed`），以及有效 `font-display` 渲染階段（`Block`／`Swap`／`Failure`）。
 - **Scoped 掛載與快取鍵隔離**：`FontContext` 維持 renderer main thread 共用一份（`crates/layout/src/text.rs` 的 `TextContext`）。進入某份文件的 layout、SVG 文字擷取或 `Window` `<canvas>` 2D 操作時，以 RAII guard 暫時綁定該文件的 `Option<&Arc<DocumentFontSet>>`。`ResolvedFonts` 與 `ShapeContext` 的查詢鍵併入 `doc_fonts_id: u64`，確保同站主頁與 `<iframe>` 交替排版時嚴格隔離且**不**互相清空 shaping 快取；`doc_fonts_id == 0` 時跳過 author 查詢，維持既有熱路徑成本。
 - **匹配與待載入觸發**：
-  - `FontSelector` 依樣式的 `font-family` 清單逐項比對；遇非 generic 名稱且存在於 `DocumentFontSet` 時，按 CSS Fonts 4 §5.2 的距離演算法（`font-stretch` → `font-style` → `font-weight`）選出最佳候選集合（允許多筆同距離且具不同 `unicode-range` 的 face 依反向宣告序串成 segmented fallback，對齊 Blink `CSSSegmentedFontFace`）。
+  - `FontSelector` 依樣式的 `font-family` 清單逐項比對；遇非 generic 名稱且存在於 `DocumentFontSet` 時，按 CSS Fonts 4 §5.2 的距離演算法（`font-stretch` → `font-style`［含第 3 階段單元測試抓出並修正之 `positive_oblique_distance()`：`target >= 11deg` 時 `0 < max < target` 皆排在 `italic` 之前］→ `font-weight`）選出最佳候選集合（允許多筆同距離且具不同 `unicode-range` 的 face 依反向宣告序串成 segmented fallback，對齊 Blink `CSSSegmentedFontFace`）。
   - 對目標 cluster 檢查 `unicode-range` 交集：
     - `Loaded`：驗證該 `Blob` 的 `cmap` 覆蓋 cluster 後直接回傳 `SelectedFont`（沿用既有 `needs_synthetic_bold()` 與斜體合成規則）。
     - `Unloaded`：將該 face 識別碼記進本次排版借用的 pending 需求清單（交回 `renderer` 發起抓檔，不在 `text` 內直接做 I/O），並依當前 `font-display` 階段決定 `Block`（透明佔位）或退回下一個 fallback family。
@@ -130,7 +129,7 @@
 
 - 當 `<style>` 內容變更、`<link rel="stylesheet">` 載入／`disabled`／`media` 切換、`CSSStyleSheet.insertRule()`／`deleteRule()`／`replaceSync()`／`replace()` 或 `adoptedStyleSheets` 異動導致文件的有效 `@font-face` 集合改變時，重建該文件的 face 索引（沿用相同 descriptor＋`src` 的既有載入狀態或命中 `FontResourceCache`，避免無故重抓閃爍）並配發新 `doc_fonts_id`。
 - `Window` 端的 `<canvas>` 2D 在 `measureText()`／`fillText()`／`strokeText()` 呼叫 `TextContext` 時同樣綁定所屬文件的 `Arc<DocumentFontSet>`；未載入字型時觸發下載並依規範當下以 fallback 繪製（不回頭重畫已畫好的點陣圖，之後再次繪製即可使用已載入字型）。
-- Shadow tree 內宣告的 `@font-face` 歸屬規則（對齊 Blink 匯入所屬文件或 scoped）與動態移除樣式表的回收細節於第 4 階段對齊 WPT 收斂。
+- Shadow tree 依決定 `4-1A` 維持只收集 document scope 的 `@font-face`（外層 document 的規則照常套用並可由 shadow tree 內元素惰性觸發抓取；shadow root 內宣告者暫忽略且不外洩至外層或兄弟元件）。文件導覽（`Frame::show`）、子 frame 取代（`FrameView::show_child`）、子 frame 移除（`FrameView::remove_child`）與 local root 銷毀時，皆經 `FrameView::release_web_fonts_tree()` 與 `release_gone_web_fonts()` 釋放文件狀態並取消孤兒請求。
 
 ### 測試
 
@@ -202,12 +201,11 @@
 14. **`3-3B`（`local()` 系統字型查詢）**：新增長度受限（256 byte）的 `GetFontUniqueName` IPC，對齊 Chrome 與 CSS Fonts 4 §4.3——Browser 端 `SystemFontManager` 首次收到 `local()` 時惰性以 `read-fonts` 索引 `collection` 內已列出字型檔（含 TTC 各 face）的 OpenType `name` ID 4（full font name）與 ID 6（PostScript name），回傳 `(file_number, face_index)` 並沿用既有 `GetFontFiles` 編號機制取回 bytes（安全邊界不變）；無 `FontDataService` 的測試環境直接掃描記憶體內 `collection`。不選 `3-3A`（僅查 family 名稱會 miss `Roboto-Bold` 等名稱且可能誤選不同字重）與 `3-3C`（一律 miss 違反 `1A`）。
 15. **`3-4A`（`data:` URL 抓取路徑）**：所有 `url()`（`http(s):`、`blob:`、`data:`）統一走既有 `net` fetch（`crates/net/src/data.rs`）與背景 `FontDecoder` 執行緒，與 machopo 現有 `<img>`、`<link rel="stylesheet">` 慣例一致、零新 `Cargo.toml`/`Cargo.lock` 相依邊，且嚴格維持「所有不可信字型解碼皆在背景執行緒」之單一不變量。不選 `3-4B`（僅為字型另開主執行緒同步特例並增 `renderer` 的 `data-url` 相依邊）與 `3-4C`（仍為非同步卻同時分叉管線並增加相依邊）。
 16. **`3-5A`（`font-display` 逾時毫秒值）**：對齊 Chrome `RemoteFontFaceSource` 的雙門檻 `100 ms`／`3000 ms`（自觸發抓取起算，`auto` 等同 `block`：`auto`/`block` 3000 ms `Block` → 無限 `Swap`、`swap` 立即 `Swap`、`fallback` 100 ms `Block` → 至 3000 ms `Swap` → `Failure`、`optional` 100 ms `Block` → `Failure`），以既有 renderer delayed task 驅動，進入 `Failure` 時立即釋放該文件 `load` 等待並讓快取正常收尾；將轉換邏輯抽成純函式並支援測試注入短逾時。不選 `3-5B`（`auto` 映 `swap` 與 Chrome 桌面預設不符）與 `3-5C`（省略 timer 違反 `1A`）。
+17. **`4-1A`（Shadow tree 內宣告的 `@font-face` 歸屬策略）**：維持只收集 document scope 的 `@font-face`（外層 document 宣告的規則照常套用於 shadow tree 內元素），暫忽略 `shadowRoot` 的 `<style>`／`<link>`／`adoptedStyleSheets` 內宣告的 `@font-face` 並記錄於 `docs/limitations.md`。接近 Blink 長期僅處理 document scope 的實務行為，零 `FontDescription` 體積與跨 crate 成本，且不破壞封裝性（避免外洩覆蓋 light DOM 或其他元件）；日後補完整 `TreeScope` 隔離時無破壞性變更。不選 `4-1B`（匯入所屬文件會違反 CSS Shadow 封裝並外洩覆蓋同名 family，且需額外維持確定性 shadow tree 順序）與 `4-1C`（需為 `FontDescription.family` 貫穿來源 `TreeScope` 標籤，規模接近獨立 RFC，且 `css/css-shadow/font-face-001..009.html` 皆相依本 RFC 範圍外的 `document.fonts.ready`）。
 
 ## 待決定
 
-各階段開工前逐段確認以下細部項目（不一次展開）：
-
-- **第 4 階段開工前**：Shadow tree 內宣告的 `@font-face` 歸屬策略（對齊 Blink 匯入所屬文件或限縮於 `TreeScope`）。
+無（本 RFC 全部 4 個階段的設計決定皆已確認）。
 
 ## 之後的可能
 

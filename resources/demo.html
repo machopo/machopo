@@ -1110,6 +1110,69 @@
         });
       })();
     </script>
+    <div class="script" id="web-fonts-demo">
+      <p>CSS <code>@font-face</code> Web Fonts: decodes an embedded WOFF 1.0 font
+         (<code>data:font/woff;base64</code>, CC0 Ahem) on the renderer font decoder thread,
+         restricts it with <code>unicode-range: U+0069</code> so only <code>"iiii"</code> uses the
+         web font while <code>"llll"</code> stays in the fallback font, reflects the loaded face
+         in 2D <code>&lt;canvas&gt;</code> <code>measureText()</code>, and toggles the sheet via
+         CSSOM.</p>
+      <style id="wf-style">
+        @font-face {
+          font-family: DemoBlock;
+          src: url("data:font/woff;base64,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") format("woff");
+          unicode-range: U+0069;
+          font-display: swap;
+        }
+      </style>
+      <div id="wf-preview" style="display:flex;gap:16px;align-items:center;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc">
+        <span id="wf-matched" style="font-family:DemoBlock,sans-serif;font-size:18px;color:#1a73e8;display:inline-block">iiii</span>
+        <span id="wf-fallback" style="font-family:DemoBlock,sans-serif;font-size:18px;color:#334155;display:inline-block">llll</span>
+        <canvas id="wf-canvas" width="90" height="28" style="border:1px solid #e2e8f0;background:#fff"></canvas>
+      </div>
+      <p>
+        <button id="wf-toggle" type="button">Toggle @font-face</button>
+        <span id="wf-status">Loading...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const styleEl = document.getElementById("wf-style");
+        const matched = document.getElementById("wf-matched");
+        const fallback = document.getElementById("wf-fallback");
+        const canvas = document.getElementById("wf-canvas");
+        const ctx = canvas.getContext("2d");
+        const status = document.getElementById("wf-status");
+        const ruleType = styleEl.sheet && styleEl.sheet.cssRules[0] ? styleEl.sheet.cssRules[0].type : 0;
+        const measure = () => {
+          const mw = Math.round(matched.getBoundingClientRect().width);
+          const fw = Math.round(fallback.getBoundingClientRect().width);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.font = "18px DemoBlock, sans-serif";
+          ctx.fillStyle = "#188038";
+          ctx.fillText("iiii", 6, 21);
+          const cw = Math.round(ctx.measureText("iiii").width);
+          return { mw, fw, cw };
+        };
+        const update = () => {
+          const { mw, fw, cw } = measure();
+          if (styleEl.disabled) {
+            const ok = mw < 60 && cw < 60;
+            status.textContent = ok ? `disabled (rule=${ruleType})` : `unexpected disabled (${mw}, ${cw})`;
+          } else if (mw === 72 && cw === 72 && fw < 60) {
+            status.textContent = `loaded (72px, range=ok, canvas=72px, rule=${ruleType})`;
+          } else {
+            status.textContent = `loading (${mw}, ${fw}, ${cw})`;
+            requestAnimationFrame(update);
+          }
+        };
+        document.getElementById("wf-toggle").addEventListener("click", () => {
+          styleEl.disabled = !styleEl.disabled;
+          update();
+        });
+        window.addEventListener("load", update);
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a
